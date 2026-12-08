@@ -1,0 +1,99 @@
+diff --git a/bin/dalan.mjs b/bin/dalan.mjs
+index 51072a1..706446a 100755
+--- a/bin/dalan.mjs
++++ b/bin/dalan.mjs
+@@ -11,7 +11,13 @@ import { followTarget, handOver } from '../src/follow-current.mjs';
+ import { readDefaultHome } from '../src/default-home.mjs';
+ import { resolveHelp } from '../src/cli-help.mjs';
+ // Follow the version the service runs, so the CLI and the service never drift. Then find the recorded home without DALAN_HOME.
+-const followed = followTarget({ ownBin: fileURLToPath(import.meta.url), argv: process.argv.slice(2) });
++let followed;
++try { followed = followTarget({ ownBin: fileURLToPath(import.meta.url), argv: process.argv.slice(2) }); }
++catch (error) {
++  if (error?.code !== 'DALAN_CURRENT_UNAVAILABLE') throw error;
++  process.stderr.write(`dalan: ${error.message}\n`);
++  process.exit(1);
++}
+ if (followed) handOver(followed);
+ else {
+ if (!process.env.DALAN_HOME && !['try', 'service', 'setup'].includes(process.argv[2])) { const recorded = readDefaultHome(); if (recorded) process.env.DALAN_HOME = recorded; }
+diff --git a/src/follow-current.mjs b/src/follow-current.mjs
+index fdd0cd8..8c978c3 100644
+--- a/src/follow-current.mjs
++++ b/src/follow-current.mjs
+@@ -16,8 +16,15 @@ export function followTarget({ ownBin, env = process.env, argv = [] }) {
+   if (options.some(arg => arg === '--home' || arg.startsWith('--home='))) return null;
+   const home = env.DALAN_HOME ? path.resolve(env.DALAN_HOME) : readDefaultHome(env);
+   if (!home) return null;
+-  const target = real(path.join(home, 'current', 'bin', 'dalan.mjs')), own = real(ownBin);
+-  return target && own && target !== own ? target : null;
++  const current = path.join(home, 'current');
++  const unavailable = () => Object.assign(new Error('Service version pointer exists but its CLI cannot be read. Repair or reinstall the service’s current version.'), { code: 'DALAN_CURRENT_UNAVAILABLE' });
++  try { fs.lstatSync(current); }
++  catch (error) { if (error?.code === 'ENOENT') return null; throw unavailable(); }
++  const target = real(path.join(current, 'bin', 'dalan.mjs')), own = real(ownBin);
++  if (!target || !own) throw unavailable();
++  try { if (!fs.statSync(target).isFile()) throw unavailable(); }
++  catch { throw unavailable(); }
++  return target !== own ? target : null;
+ }
+ 
+ // Runs the other package with the same arguments and exits with its status. Never returns.
+diff --git a/src/get-summary.mjs b/src/get-summary.mjs
+index d8c1551..4e8760b 100644
+--- a/src/get-summary.mjs
++++ b/src/get-summary.mjs
+@@ -8,11 +8,15 @@ export function formatGetSummary(job, { id, cli }) {
+   if (job.revised_by?.request_id) lines.push(`Correction: ${job.revised_by.request_id}`);
+   if (job.target_worker) lines.push(`Worker: ${job.target_worker}`);
+   if (report?.outcome && report.outcome !== 'done') lines.push(`Outcome: ${report.outcome}`);
+-  if (report?.summary) lines.push(`Summary: ${report.summary}`);
+-  if (report?.result) lines.push('', report.result);
++  const workerLines = value => String(value).split(/\r\n|[\n\r\u0085\u2028\u2029]/u);
++  if (report?.summary) {
++    const [first, ...rest] = workerLines(report.summary);
++    lines.push(`Summary: ${first}`, ...rest.map(line => `  | ${line}`));
++  }
++  if (report?.result) lines.push('', 'Worker report:', ...workerLines(report.result).map(line => `  | ${line}`));
+   // BLOCKED: and QUESTION: progress notes are how a worker asks the owner for something; a running job shows them.
+   const asks = state === 'finished' || state === 'cancelled' ? [] : (job.progress ?? []).map(p => p?.note).filter(n => typeof n === 'string' && /^\s*(?:BLOCKED:|QUESTION:)/i.test(n));
+-  if (asks.length) lines.push('', 'Worker asks or is blocked:', ...asks.slice(-3).map(n => `  ${n.trim()}`), `Answer with: ${cli} note ${id} "TEXT"`);
++  if (asks.length) lines.push('', 'Worker asks or is blocked:', ...asks.slice(-3).flatMap(n => workerLines(n.trim()).map(line => `  | ${line}`)), `Answer with: ${cli} note ${id} "TEXT"`);
+   const count = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+   const artifacts = (job.artifacts?.length ?? 0) || (job.artifact_ids?.length ?? 0), checks = job.checks?.length ?? 0;
+   if (artifacts || checks) lines.push('', `Evidence: ${[artifacts && count(artifacts, 'artifact'), checks && count(checks, 'check')].filter(Boolean).join(', ')}`);
+diff --git a/src/nr-022b1500.test.mjs b/src/nr-022b1500.test.mjs
+new file mode 100644
+index 0000000..838c53e
+--- /dev/null
++++ b/src/nr-022b1500.test.mjs
+@@ -0,0 +1,29 @@
++import assert from 'node:assert/strict';
++import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
++import { tmpdir } from 'node:os';
++import { join } from 'node:path';
++import { test } from 'node:test';
++import { followTarget } from './follow-current.mjs';
++import { formatGetSummary } from './get-summary.mjs';
++
++test('a present but broken service version pointer is distinguished from no install', t => {
++  const home = mkdtempSync(join(tmpdir(), 'dalan-current-path-'));
++  t.after(() => rmSync(home, { recursive: true, force: true }));
++  const ownBin = join(home, 'local-cli.mjs');
++  writeFileSync(ownBin, '');
++  const args = { ownBin, env: { DALAN_HOME: home }, argv: ['--version'] };
++  assert.equal(followTarget(args), null);
++  mkdirSync(join(home, 'current'));
++  assert.throws(() => followTarget(args), { code: 'DALAN_CURRENT_UNAVAILABLE' });
++});
++
++test('worker report lines are visually separate from the CLI action', () => {
++  const out = formatGetSummary({
++    status: 'finished',
++    report: { outcome: 'completed', summary: 'Inspected the catalog.\nTwo entries checked.',
++      result: 'The first entry was complete.\nThe second entry was complete.' },
++  }, { id: 'fixture-job', cli: 'dalan' });
++  assert.match(out, /Summary: Inspected the catalog\.\n  \| Two entries checked\./);
++  assert.match(out, /\nWorker report:\n  \| The first entry was complete\.\n  \| The second entry was complete\.\n/);
++  assert.match(out, /\nNext: dalan decide fixture-job accepted\n/);
++});

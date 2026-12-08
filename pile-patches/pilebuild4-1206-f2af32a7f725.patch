@@ -1,0 +1,143 @@
+diff --git a/bin/dot-worker.mjs b/bin/dot-worker.mjs
+index e267007..ba16879 100755
+--- a/bin/dot-worker.mjs
++++ b/bin/dot-worker.mjs
+@@ -643,10 +643,10 @@ async function main() {
+     case 'answer': { if(args.some(a=>a.startsWith('-')&&a!=='--json')) throw new Error('answer accepts only --json as an option');const [id,questionId,...parts]=args.filter(a=>a!=='--json'),text=parts.join(' ');if(!id||!questionId||!text) throw new Error('answer requires request id, question id and text');
+       // Every answer goes through the journal: the key and expected revision are saved before the first send, so a crash or a lost reply is retried with the same envelope.
+       const owner=()=>({'x-owner-capability':receipt(id).token});
+-      result=await answerThroughJournal({receiptsDir:receipts,job:id,questionId,text,
+-        readRevision:async()=>{const got=await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,owner());return Number.isSafeInteger(got.protocol_revision)?got.protocol_revision:null;},
+-        post:envelope=>request('/answer','POST',envelope,owner(),ANSWER_TIMEOUT_MS),
+-        readQuestion:async()=>(await request('/questions?id='+encodeURIComponent(id),'GET',null,owner())).questions.find(q=>q.question_id===questionId)});
++      const readQuestion=async()=>(await request('/questions?id='+encodeURIComponent(id),'GET',null,owner())).questions.find(q=>q.question_id===questionId);
++      result=await answerThroughJournal({receiptsDir:receipts,job:id,questionId,text,readQuestion,readOpenQuestion:readQuestion,
++        readRevision:async()=>{const got=await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,owner());return got.protocol_revision==null?null:got.protocol_revision;},
++        post:envelope=>request('/answer','POST',envelope,owner(),ANSWER_TIMEOUT_MS)});
+       break; }
+     case 'tell': { const worker=option('--worker'),rest=args.filter((a,i)=>a!=='--worker'&&args[i-1]!=='--worker');if(rest.some(a=>a.startsWith('-')&&a!=='--json')) throw new Error('tell accepts --worker NAME and --json');const text=rest.filter(a=>a!=='--json').join(' ');if(!text) throw new Error('tell requires text');result=await request('/tell','POST',{text,...(worker?{worker}:{})});break; }
+     case 'untell': { const worker=option('--worker'),rest=args.filter((a,i)=>a!=='--worker'&&args[i-1]!=='--worker'&&a!=='--json');if(rest.length!==1||rest[0].startsWith('-')) throw new Error('untell requires message ID (optional --worker NAME, --json)');result=await request('/untell','POST',{message_id:rest[0],...(worker?{worker}:{})});break; }
+diff --git a/src/answer-journal.mjs b/src/answer-journal.mjs
+index bdeaf8a..61d3dff 100644
+--- a/src/answer-journal.mjs
++++ b/src/answer-journal.mjs
+@@ -134,12 +134,20 @@ const unknownError = (job, questionId, file, cause) => new AnswerJournalError('a
+   `cannot tell whether the answer to ${questionId} on ${job} was applied: ${cause.message}. The saved attempt was kept and nothing new was prepared`,
+   ['restore access or retention, then run the same answer command again to resume the saved attempt', `the saved attempt is in ${file}`]);
+ 
+-export async function prepare(job, questionId, text, { receiptsDir, readRevision, io = fs }) {
++export async function prepare(job, questionId, text, { receiptsDir, readRevision, readOpenQuestion, io = fs }) {
+   checkInput(job, questionId, text);
+   const file = journalPath(receiptsDir, job, questionId);
+   let entry = readJournal(file, job, questionId);
+   if (!entry) {
+     const expected_revision = await readRevision();
++    if (expected_revision !== null && (!Number.isSafeInteger(expected_revision) || expected_revision < 0))
++      throw new AnswerJournalError('invalid_answer_revision', 'the bridge returned an invalid question revision; nothing was saved or sent');
++    // Only a new CLI attempt preflights availability. Existing durable envelopes keep their exact replay contract.
++    if (readOpenQuestion) {
++      const question = await readOpenQuestion();
++      if (!question || typeof question.answer === 'string' || question.answered_at != null)
++        throw new AnswerJournalError('answer_question_unavailable', 'the question is absent or already answered; nothing was saved or sent');
++    }
+     const fresh = { v: 1, job, question_id: questionId, key: `answer:${questionId}`, text, expected_revision, state: 'prepared' };
+     if (createJournal(file, fresh, io)) entry = fresh;
+     else { entry = readJournal(file, job, questionId); if (!entry) throw new AnswerJournalError('answer_journal_corrupt', 'answer journal vanished while it was created'); }
+diff --git a/src/artifact-journal.mjs b/src/artifact-journal.mjs
+index c6bc8a0..fa40cc2 100644
+--- a/src/artifact-journal.mjs
++++ b/src/artifact-journal.mjs
+@@ -35,6 +35,15 @@ export function createArtifactJournal({db, authorize, inspect}) {
+     const row = db.prepare('SELECT * FROM artifact_journal_heads WHERE job=? AND artifact=?').get(job, artifact);
+     return row ? {...row, sealed:!!row.sealed} : null;
+   };
++  // Validate the live head, not an older append's extent: later chunks may legitimately grow the same file.
++  const verifiedHead = (job, artifact) => {
++    const current = head(job, artifact);
++    if (!current) return null;
++    const observed = inspect({job, artifact, reference:current.reference});
++    if (!observed || observed.reference !== current.reference || observed.size !== current.size || observed.sha256 !== current.sha256)
++      fail('artifact_integrity_mismatch');
++    return current;
++  };
+   function record(command) {
+     if (!db.isTransaction) fail('transaction_required');
+     const {job, artifact, key, subject, worker, claim, epoch, operation, size, sha256, reference} = command;
+@@ -47,7 +56,11 @@ export function createArtifactJournal({db, authorize, inspect}) {
+     const prior = db.prepare('SELECT identity,result FROM artifact_mutation_journal WHERE job=? AND artifact=? AND mutation_key=?').get(job,artifact,key);
+     if (prior) {
+       if (prior.identity !== identity) fail('mutation_conflict');
+-      return JSON.parse(prior.result);
++      const current = verifiedHead(job, artifact);
++      const receipt = JSON.parse(prior.result);
++      if (!current || current.reference !== receipt.reference || current.origin_claim !== receipt.origin_claim || current.origin_epoch !== receipt.origin_epoch)
++        fail('artifact_integrity_mismatch');
++      return receipt;
+     }
+     const previous = head(job,artifact);
+     if (previous?.sealed) fail('artifact_sealed');
+@@ -70,6 +83,6 @@ export function createArtifactJournal({db, authorize, inspect}) {
+     db.prepare('INSERT INTO artifact_mutation_journal VALUES(?,?,?,?,?)').run(job,artifact,key,identity,json(result));
+     return result;
+   }
+-  return {record, get:head};
++  return {record, get:verifiedHead};
+ }
+ export const artifactBytesDigest = bytes => createHash('sha256').update(bytes).digest('hex');
+diff --git a/src/nr-9bc7a261.test.mjs b/src/nr-9bc7a261.test.mjs
+new file mode 100644
+index 0000000..72cf7ea
+--- /dev/null
++++ b/src/nr-9bc7a261.test.mjs
+@@ -0,0 +1,51 @@
++import assert from 'node:assert/strict';
++import { mkdtempSync, existsSync, rmSync } from 'node:fs';
++import { tmpdir } from 'node:os';
++import { join } from 'node:path';
++import { DatabaseSync } from 'node:sqlite';
++import { test } from 'node:test';
++import { answerThroughJournal, journalPath } from './answer-journal.mjs';
++import { artifactBytesDigest, createArtifactJournal, migrateArtifactJournal } from './artifact-journal.mjs';
++
++const job = 'fixture-job', questionId = 'choose';
++function answerDeps(t) {
++  const receiptsDir = mkdtempSync(join(tmpdir(), 'dalan-journal-'));
++  t.after(() => rmSync(receiptsDir, { recursive: true, force: true }));
++  return { receiptsDir, job, questionId, text: 'Yes', readRevision: async () => 3,
++    post: async () => assert.fail('a new answer must not be posted'),
++    readQuestion: async () => undefined };
++}
++
++test('an unavailable question does not create a local prepared answer', async t => {
++  const deps = answerDeps(t);
++  await assert.rejects(answerThroughJournal({ ...deps, readOpenQuestion: deps.readQuestion }),
++    { code: 'answer_question_unavailable' });
++  assert.equal(existsSync(journalPath(deps.receiptsDir, job, questionId)), false);
++});
++
++test('an invalid revision does not create an unreadable local journal', async t => {
++  const deps = answerDeps(t);
++  await assert.rejects(answerThroughJournal({ ...deps, readRevision: async () => -1 }),
++    { code: 'invalid_answer_revision' });
++  assert.equal(existsSync(journalPath(deps.receiptsDir, job, questionId)), false);
++});
++
++test('the artifact journal cannot read or replay unavailable workspace evidence', () => {
++  const db = new DatabaseSync(':memory:');
++  db.exec('BEGIN');
++  try {
++    migrateArtifactJournal(db);
++    const sha256 = artifactBytesDigest('abc');
++    const command = { job, artifact: 'output', key: 'first', subject: 'local', worker: 'test',
++      claim: 'first-claim', epoch: 1, operation: 'upload_seal', reference: 'stored-output',
++      size: 3, sha256, offset: 0, chunkSize: 3, chunkSha256: sha256 };
++    let observed = { reference: command.reference, size: 3, sha256, chunkSha256: sha256 };
++    const journal = createArtifactJournal({ db, authorize: () => true, inspect: () => observed });
++    const result = journal.record(command);
++    assert.deepEqual(journal.record(command), result);
++    assert.equal(journal.get(job, 'output').size, 3);
++    observed = null;
++    assert.throws(() => journal.get(job, 'output'), { code: 'artifact_integrity_mismatch' });
++    assert.throws(() => journal.record(command), { code: 'artifact_integrity_mismatch' });
++  } finally { db.exec('ROLLBACK'); db.close(); }
++});

@@ -1,0 +1,116 @@
+diff --git a/src/store.mjs b/src/store.mjs
+index bb56781..e66807e 100644
+--- a/src/store.mjs
++++ b/src/store.mjs
+@@ -3224,8 +3224,22 @@ export class Store {
+       ON CONFLICT(request_id) DO UPDATE SET at=excluded.at,reported_in=excluded.reported_in,capacity=max(capacity,excluded.capacity),note=excluded.note`);
+     const named=new Set();
+     for(const sentence of text.split(/(?<=[.!?;])\s+|\n+/)) {
+-      if(!claimDenial.test(sentence)||!/\bclaim(?:s|ed|ing)?\b/i.test(sentence)) continue;
+-      for(const rid of queued) if(new RegExp(`(?<![-\\w])${rid}(?![-\\w])`).test(sentence)) { put.run(rid,this.stamp(),reportedIn,Number(/\bcapacity\b/i.test(sentence)),text.slice(0,500),worker); named.add(rid); }
++      const clauses=[];
++      let start=0;
++      for(const separator of sentence.matchAll(/(?:,\s*|\s+)(?:but|and|yet|while|whereas)\s+/gi)) {
++        const end=separator.index+separator[0].length;
++        // Keep coordinated request IDs together; split only between two denial predicates.
++        if(!claimDenial.test(sentence.slice(start,separator.index))||!claimDenial.test(sentence.slice(end)))continue;
++        clauses.push(sentence.slice(start,separator.index));start=end;
++      }
++      clauses.push(sentence.slice(start));
++      for(const clause of clauses) {
++        if(!/\bclaim(?:s|ed|ing)?\b/i.test(clause))continue;
++        const affirmed=[...clause.matchAll(/\b(?:denied|rejected|refused|not approved)\b/gi)].some(m=>
++          !/(?:\b(?:not|never)|n['’]t)\s+(?:(?:been|being|be|yet|ever|[a-z]+ly)\s+){0,3}$/i.test(clause.slice(0,m.index)));
++        if(!affirmed)continue;
++        for(const rid of queued) if(new RegExp(`(?<![-\\w])${rid}(?![-\\w])`).test(clause)) { put.run(rid,this.stamp(),reportedIn,Number(/\bcapacity\b/i.test(clause)),text.slice(0,500),worker); named.add(rid); }
++      }
+     }
+     return [...named];
+   }
+diff --git a/src/claim-denial-clause-regression.test.mjs b/src/claim-denial-clause-regression.test.mjs
+new file mode 100644
+index 0000000..8b527a6
+--- /dev/null
++++ b/src/claim-denial-clause-regression.test.mjs
+@@ -0,0 +1,50 @@
++import assert from 'node:assert/strict';
++import test from 'node:test';
++import {mkdtempSync,rmSync} from 'node:fs';
++import {tmpdir} from 'node:os';
++import {join} from 'node:path';
++import {Store} from './store.mjs';
++
++function fixture(check) {
++  const home=mkdtempSync(join(tmpdir(),'dalan-denial-clause-'));
++  let store;
++  try {
++    store=new Store(join(home,'store.sqlite'),{now:()=>Date.UTC(2026,0,1)});
++    for(const id of ['fixture-early','fixture-late']) {
++      const assignment={schema_version:1,request_id:id,brief:'Synthetic review job',
++        inputs:[],execution_scope:'read-only',expected_output:'fixture report'};
++      store.submit(assignment,{mode:'none'},null,'fixture-owner',false,null,'normal',null,assignment,null,'dot','worker');
++    }
++    check(store);
++  } finally {
++    store?.db.close();rmSync(home,{recursive:true,force:true});
++  }
++}
++
++test('a negated clause cannot hide a different real capacity refusal',()=>fixture(store=>{
++  const note="The claim for fixture-early was not denied, but the claim for fixture-late was refused at capacity.";
++  assert.deepEqual(store.recordClaimDenials('fixture-report',note),['fixture-late']);
++  assert.equal(store.claimDenial('fixture-early'),null);
++  assert.equal(store.claimDenial('fixture-late').capacity,true);
++  assert.ok(store.capacityHoldUntil());
++}));
++
++test('contracted/adverb negation does not make another refusal a capacity hold',()=>fixture(store=>{
++  const note="The claim for fixture-early was rejected, while the claim for fixture-late wasn’t actually denied at capacity.";
++  assert.deepEqual(store.recordClaimDenials('fixture-report',note),['fixture-early']);
++  assert.equal(store.claimDenial('fixture-early').capacity,false);
++  assert.equal(store.claimDenial('fixture-late'),null);
++  assert.equal(store.capacityHoldUntil(),null);
++}));
++
++test('wholly negated claim is not a denial',()=>fixture(store=>{
++  assert.deepEqual(store.recordClaimDenials('fixture-report',
++    "The claim for fixture-late wasn't yet denied at capacity."),[]);
++  assert.equal(store.capacityHoldUntil(),null);
++}));
++
++test('coordinated request IDs can share one affirmative refusal',()=>fixture(store=>{
++  assert.deepEqual(store.recordClaimDenials('fixture-report',
++    "Claims for fixture-early and fixture-late were not approved.").sort(),['fixture-early','fixture-late']);
++  assert.equal(store.claimDenial('fixture-late').capacity,false);
++}));
+diff --git a/src/nr-1eefce3d.test.mjs b/src/nr-1eefce3d.test.mjs
+new file mode 100644
+index 0000000..d6320b2
+--- /dev/null
++++ b/src/nr-1eefce3d.test.mjs
+@@ -0,0 +1,25 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import { Store } from './store.mjs';
++
++test('a note explicitly saying a claim was not denied does not suppress pickup', () => {
++  const store = new Store(':memory:', { capacity: 6 });
++  try {
++    for (const id of ['active-note-1', 'queued-note-2']) {
++      store.submit({
++        schema_version: 1, request_id: id, brief: 'Review the change',
++        inputs: [{ revision: 'abc' }], expected_output: 'one report', execution_scope: 'read-only',
++      }, 'thread-test', 'env-test', 'owner');
++    }
++    const active = store.claim('active-note-1', 'dot', 'local-principal', 6);
++    store.progress('active-note-1', active.claim_id,
++      'The claim of queued-note-2 was not denied for capacity; it is still waiting.');
++    assert.equal(store.claimDenial('queued-note-2'), null);
++    assert.equal(store.capacityHoldUntil(), null);
++    store.progress('active-note-1', active.claim_id,
++      'The claim of queued-note-2 was denied by auto-review for capacity.');
++    assert.equal(store.claimDenial('queued-note-2')?.capacity, true);
++  } finally {
++    store.db.close();
++  }
++});

@@ -1,0 +1,94 @@
+diff --git a/src/t3.mjs b/src/t3.mjs
+index 5a2ec3a..aeb216b 100644
+--- a/src/t3.mjs
++++ b/src/t3.mjs
+@@ -9,7 +9,7 @@ import { dispatchT3Result, T3PreDispatchAuthError } from './t3-transport.mjs';
+ export const sendArgs = (threadId,kind) => ['threads','send','--thread',threadId,'--stdin','--if-busy','steer'];
+ export const marker = id => `[dot-bridge event ${id}]`;
+ // A typed pre-dispatch HTTP401 or the legacy CLI's definite auth refusal is safe to retry.
+-export const preAcceptAuthRejection = error => error instanceof T3PreDispatchAuthError || /invalid session credential/i.test(error?.message ?? '');
++export const preAcceptAuthRejection = error => !error?.cleanupError && (error instanceof T3PreDispatchAuthError || /invalid session credential/i.test(error?.message ?? ''));
+ export const authRetryMax = () => { const n=Number(readEnv('DALAN_T3_AUTH_RETRY_MAX')); return Number.isInteger(n)&&n>=1?n:8; };
+ export const t3Origin = 'http://127.0.0.1:3773';
+ 
+@@ -56,13 +56,21 @@ export function callT3(args,input='',options={}) {
+     child.stdin.on('error',()=>{});
+     child.on('close',async (code,signal)=>{
+       clearTimeout(timer);
++      let cleanupError;
+       if(processGroupId) {
+-        try { process.kill(-processGroupId,'SIGKILL'); } catch(error) { if(error.code!=='ESRCH') return reject(error); }
+-        try { await settleProcessGroup(processGroupId); } catch(error) { return reject(error); }
++        try {
++          try { process.kill(-processGroupId,'SIGKILL'); }
++          catch(error) { if(error.code!=='ESRCH') throw error; }
++          await settleProcessGroup(processGroupId);
++        } catch(error) { cleanupError=error; }
+       }
+-      if(timedOut)return reject(new Error(`t3code timeout after ${timeoutMs}ms`));
+-      if(limitError)return reject(limitError);
+-      if(spawnError)return reject(spawnError);
++      const rejectPrimary=primary=>{
++        if(cleanupError) primary.cleanupError=cleanupError;
++        reject(primary);
++      };
++      if(timedOut)return rejectPrimary(new Error(`t3code timeout after ${timeoutMs}ms`));
++      if(limitError)return rejectPrimary(limitError);
++      if(spawnError)return rejectPrimary(spawnError);
+       if(code!==0) {
+         let parsed;
+         try { parsed=JSON.parse(output||error); } catch {}
+@@ -71,8 +79,9 @@ export function callT3(args,input='',options={}) {
+         err.exitCode=code;
+         if(signal) err.signal=signal;
+         if(parsed?.error?.code) err.t3ErrorCode=parsed.error.code;
+-        return reject(err);
++        return rejectPrimary(err);
+       }
++      if(cleanupError)return reject(cleanupError);
+       try {const parsed=parseJsonBody(output,'t3code output');if(!parsed.ok){const err=new Error(safeDiagnostic(parsed.error?.message||'t3code error',2000));if(parsed.error?.code)err.t3ErrorCode=parsed.error.code;throw err;}resolve(parsed.data);}
+       catch(e){reject(e);}
+     });
+diff --git a/src/nr-7c5d2f7d.test.mjs b/src/nr-7c5d2f7d.test.mjs
+new file mode 100644
+index 0000000..ddbc109
+--- /dev/null
++++ b/src/nr-7c5d2f7d.test.mjs
+@@ -0,0 +1,37 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import { EventEmitter } from 'node:events';
++import childProcess from 'node:child_process';
++import { syncBuiltinESMExports } from 'node:module';
++import { callT3, preAcceptAuthRejection } from './t3.mjs';
++
++test('the failed command remains visible when process cleanup also fails', async t => {
++  if (process.platform === 'win32') return t.skip('no process groups on this platform');
++  const cleanup = Object.assign(new Error('cleanup temporarily unavailable'), { code: 'EIO' });
++  const fake = new EventEmitter();
++  const fakePid = 1001;
++  Object.assign(fake, {
++    pid: fakePid, stdout: new EventEmitter(), stderr: new EventEmitter(),
++    stdin: Object.assign(new EventEmitter(), { end() {
++      queueMicrotask(() => { fake.stderr.emit('data', Buffer.from('invalid session credential')); fake.emit('close', 1, null); });
++    } }),
++  });
++  const spawn = t.mock.method(childProcess, 'spawn', () => fake);
++  const kill = t.mock.method(process, 'kill', (pid, signal) => {
++    assert.equal(pid, -fakePid);
++    assert.equal(signal, 'SIGKILL');
++    throw cleanup;
++  });
++  syncBuiltinESMExports();
++  try {
++    await assert.rejects(callT3([], ''), error => error.exitCode === 1 &&
++      error.cleanupError === cleanup && /t3code exit 1/.test(error.message) &&
++      !preAcceptAuthRejection(error));
++    assert.equal(spawn.mock.callCount(), 1);
++    assert.equal(kill.mock.callCount(), 1);
++  } finally {
++    spawn.mock.restore();
++    kill.mock.restore();
++    syncBuiltinESMExports();
++  }
++});

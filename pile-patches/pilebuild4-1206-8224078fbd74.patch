@@ -1,0 +1,565 @@
+diff --git a/docs/mirror-fetch.md b/docs/mirror-fetch.md
+index ce7f5f2..7c129dd 100644
+--- a/docs/mirror-fetch.md
++++ b/docs/mirror-fetch.md
+@@ -18,8 +18,9 @@ creating the disposable `.fetch-lock` directory and its private bare repository.
+ The directory's `owner.json` is diagnostic only. Existing refs and an object alternate let
+ the attempt negotiate incrementally against the full mirror. The remote URL is
+ passed only to Git, never written to config. The attempt fetches full objects.
+-On success, complete loose objects and finalized packs are linked into the mirror
+-before one compare-and-swap ref transaction publishes the fetched refs. A full-ref fetch also prunes
++On success, complete loose objects and finalized packs are linked and synced in
++the mirror before one compare-and-swap ref transaction publishes the fetched refs.
++Object publication and the start of the ref transaction also use the fetch deadline. A full-ref fetch also prunes
+ deleted refs; a pinned-revision fetch keeps existing refs and updates only the requested pins. Existing object files are never removed or replaced. A publication
+ failure can leave extra finalized objects but cannot make refs depend on the
+ attempt directory.
+@@ -40,7 +41,7 @@ its live PID still pins the PGID. This also works when Node and the guardian die
+ together. The permanent sibling `.fetch-writers` lock is held by the anchor and
+ inherited by actual Git as stderr. Node must acquire this independent barrier
+ before cleanup; a new guardian checks it before removing a crashed attempt.
+-These locks are never unlinked. The fetch error is the bounded stderr tail.
++These locks are never unlinked. Dalan reports a classified error without copying Git or Python diagnostics.
+ 
+ The macOS guardian also gives Node a private session for synchronous Git commands.
+ It observes Node's exit with `kqueue NOTE_EXIT`, signals the group before reaping
+@@ -56,17 +57,15 @@ cleanup. Missing or corrupt durable receipts with an existing attempt fail safe
+ with a bounded diagnostic and leave that attempt untouched. Legacy lock directories
+ without the new ownership receipt are also left untouched. Ordinary crashes under
+ this protocol need no operator recovery. If a child is stuck in unkillable kernel
+-I/O, the guardian reports delayed settlement and holds the lock until it settles;
+-there is no universal hard wall-clock bound for that case.
++I/O, the caller can time out while the guardian continues to hold the lock.
++A subsequent fetch refuses to start while the writers are still active.
+ 
+ Before each fetch, and under the same kernel lock, the attempt checks the object of
+ every mirror ref. A ref whose object is missing makes Git fail the fetch's
+ connectivity check with `bad object refs/...`, so every later fetch of that
+ repository fails. The repair deletes only direct refs with missing objects, with an
+ expected-old-value check. Symbolic refs under `refs/` are left untouched by the
+-repair; this does not redesign alias staging or publication. Repair stderr logs
+-the deleted count, at most the first 20 `mirror repair: deleted missing-object ref "REF"`
+-lines, and `... and N more` when names were omitted. It then fetches as usual, with the same single
++repair. Repair diagnostics show the number of refs deleted. The mirror then fetches as usual, with the same single
+ `--refetch` fallback. A pin that the job needs is fetched and verified; a pin the
+ source cannot supply is still refused. Refs whose objects exist are not changed.
+ 
+diff --git a/scripts/mirror-dangling-refs-test.mjs b/scripts/mirror-dangling-refs-test.mjs
+index 5899347..f0c2fcb 100644
+--- a/scripts/mirror-dangling-refs-test.mjs
++++ b/scripts/mirror-dangling-refs-test.mjs
+@@ -64,10 +64,9 @@ try {
+   const remaining = git('-C', mirror, 'for-each-ref', '--format=%(refname)').split('\n');
+   for (const ref of lost.refs) {
+     assert(!remaining.includes(ref), 'dangling ref survived: ' + ref);
+-    assert(notices.includes('mirror repair: deleted missing-object ref ' + JSON.stringify(ref)), 'missing deletion notice: ' + ref);
+   }
+   for (const ref of kept) assert(git('-C', mirror, 'rev-parse', ref) === b, 'healthy ref changed: ' + ref);
+-  for (const ref of kept) assert(!notices.some(line => line.includes(JSON.stringify(ref))), 'healthy ref was reported as deleted: ' + ref);
++  assert(notices.length === 1 && notices[0] === 'mirror repair: deleted 6 missing-object refs', 'repair logs only a count');
+   assert(git('-C', mirror, 'rev-parse', pin(a)) === a, 'needed pin not restored exactly');
+   assert(git('-C', mirror, 'cat-file', '-t', a) === 'commit', 'needed commit not refetched');
+   verifyFetchedCommit(mirror, a, 'base'); verifyFetchedCommit(mirror, b, 'head');
+@@ -90,7 +89,7 @@ try {
+   // Healthy-alias staging/publication semantics are deliberately outside this repair test.
+   git('-C', mirror, 'symbolic-ref', '--delete', alias);
+ 
+-  // Parent code logs all 128 names; repair must emit only 20 plus count and remainder.
++  // Large repairs log a count without printing private branch names.
+   const many = Array.from({ length: 128 }, (_, i) => 'refs/heads/many-' + String(i).padStart(3, '0'));
+   for (const ref of many) writeFileSync(join(mirror, ref), lost.oid + '\n');
+   notices.length = 0;
+@@ -98,11 +97,7 @@ try {
+   try { prepareGithubRepo({ github_repo: 'owner/repo', base_sha: a, head_sha: b }); }
+   finally { console.error = oldError; }
+   assert(notices.includes('mirror repair: deleted 128 missing-object refs'), 'missing repair count');
+-  const names = notices.filter(line => line.startsWith('mirror repair: deleted missing-object ref '));
+-  assert(names.length === 20, 'repair log must contain exactly 20 ref names');
+-  for (let i = 0; i < 20; i++) assert(names[i] === 'mirror repair: deleted missing-object ref ' + JSON.stringify(many[i]), 'wrong logged ref');
+-  assert(notices.includes('mirror repair: ... and 108 more'), 'missing repair remainder');
+-  assert(notices.length === 22, 'repair log was not capped');
++  assert(notices.length === 1, 'repair should not log ref names');
+   const afterMany = git('-C', mirror, 'for-each-ref', '--format=%(refname)').split('\n');
+   for (const ref of many) assert(!afterMany.includes(ref), 'bulk dangling ref survived');
+   verifyFetchedCommit(mirror, a, 'base');
+diff --git a/scripts/mirror-fetch-test.mjs b/scripts/mirror-fetch-test.mjs
+index 91ea605..5c06a71 100644
+--- a/scripts/mirror-fetch-test.mjs
++++ b/scripts/mirror-fetch-test.mjs
+@@ -157,7 +157,7 @@ const timer=setInterval(()=>{
+   process.env.PATH = bin + ':' + process.env.PATH;
+   process.env.FETCH_FAULT = 'exit';
+   for (let i = 0; i < 3; i++) {
+-    assert.throws(() => prepareGithubRepo(input, { worker: 'test' }), /injected interrupted index-pack/);
++    assert.throws(() => prepareGithubRepo(input, { worker: 'test' }), /mirror fetch failed/);
+     console.log('CAUSAL', fs.readFileSync(path.join(home, 'causal.jsonl'), 'utf8'));
+     assert.deepEqual(packs(mirror), ['tmp_pack_unrelated'], 'failed fetch leaked newly created Git tmp_pack');
+     assertRetained();
+@@ -184,7 +184,7 @@ const timer=setInterval(()=>{
+   process.env.FETCH_FAULT = 'corrupt';
+   // Both injected failures share one deadline, including setup and settlement.
+   // This positive retry case needs headroom; timeout cases stay at 400ms.
+-  assert.throws(() => fetchMirror(mirror, 'file://' + src, process.env, 5000), /interrupted index-pack/);
++  assert.throws(() => fetchMirror(mirror, 'file://' + src, process.env, 5000), /mirror fetch failed/);
+   assertRetained();
+   process.env.FETCH_FAULT = 'corrupt-timeout';
+   assert.throws(() => fetchMirror(mirror, 'file://' + src, process.env, 400), /timed out/);
+diff --git a/src/mirror-fetch.mjs b/src/mirror-fetch.mjs
+index e7fd7ee..fb990cd 100644
+--- a/src/mirror-fetch.mjs
++++ b/src/mirror-fetch.mjs
+@@ -13,71 +13,179 @@ const inheritedLock = () => lockFd === undefined ? [] : Array.from({ length: loc
+ const retention = ['-c', 'gc.auto=0', '-c', 'maintenance.auto=false', '-c', 'gc.autoDetach=false'];
+ const corrupt = /unresolved deltas|unpack-objects failed|index-pack failed|missing (?:blob|tree|commit) object|did not send all necessary objects|bad object|is corrupt/i;
+ 
++const WRITER_SETTLE_MS = 5000;
++const ANCHOR_EXIT_GRACE_MS = 500;
++const SUPERVISOR_GRACE_MS = WRITER_SETTLE_MS + ANCHOR_EXIT_GRACE_MS + 1000;
++const MAX_ANCHOR_RECEIPT_BYTES = 64 * 1024;
++const PYTHON_REQUIRED = 'Mirror fetch requires Python 3.8+ on Linux or macOS. Install Python 3 and put python3 on the bridge service PATH, then retry.';
++const failures = {
++  fetch_failed: 'mirror fetch failed',
++  git_failed: 'mirror Git command failed',
++  timeout: 'mirror fetch timed out',
++  anchor_failed: 'mirror fetch anchor failed',
++  anchor_receipt_too_large: 'fetch anchor receipt exceeded its size limit',
++  writers_settling: 'fetch writers still settling; attempt retained',
++  object_publication_failed: 'mirror object publication failed',
++  authentication_failed: 'GitHub authentication failed',
++  corrupt: 'mirror fetch found incomplete or corrupt objects',
++};
++const guardianFailures = new Set([
++  'mirror fetch already in progress (kernel lock held)',
++  'mirror fetch already in progress (writers still settling)',
++  'mirror fetch ownership receipt missing or corrupt; private attempt left untouched',
++]);
++const authentication = /could not read (?:Username|Password)|authentication failed|terminal prompts disabled|repository not found|gh:\s*(?:not found|not installed)|not logged in|no oauth token|not authenticated/i;
++
++class FetchFailure extends Error {
++  constructor(reason, pin) {
++    super(reason);
++    this.reason = reason;
++    this.pin = pin;
++  }
++}
++
++function validateTimeout(timeoutMs) {
++  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2 ** 31 - 1 - SUPERVISOR_GRACE_MS) {
++    throw new RangeError('timeoutMs must be a positive integer within the supported timer range');
++  }
++}
++
++function supervisorDiagnostic(stderr, revisions) {
++  let message = failures.fetch_failed;
++  for (const line of String(stderr || '').split('\n')) {
++    if (guardianFailures.has(line)) { message = line; continue; }
++    if (line === PYTHON_REQUIRED) { message = PYTHON_REQUIRED; continue; }
++    if (!line.startsWith('{')) continue;
++    let record;
++    try { record = JSON.parse(line); } catch { continue; }
++    if (record?.repair === 'reinitialized') {
++      console.error('mirror repair: re-initialised a mirror without HEAD or config');
++    } else if (record?.repair === 'missing_refs' && Number.isSafeInteger(record.count) && record.count > 0) {
++      console.error(`mirror repair: deleted ${record.count} missing-object refs`);
++    } else if (record?.reason === 'pin_missing' && revisions?.includes(record.pin)) {
++      message = `not our ref ${record.pin}`;
++    } else if (typeof record?.reason === 'string' && Object.hasOwn(failures, record.reason)) {
++      message = failures[record.reason];
++    }
++  }
++  return message;
++}
++
+ export function fetchMirror(mirror, url, env, timeoutMs = 900000, revisions = null, { refetch = false } = {}) {
++  validateTimeout(timeoutMs);
+   if(revisions!==null&&(!Array.isArray(revisions)||!revisions.length||revisions.some(sha=>typeof sha!=='string'||!/^[a-f0-9]{40}$/.test(sha)))) throw new Error('full pinned revisions required');
++  // The caller may return while the guardian still holds the writer lock. Keep
++  // that guardian alive to settle writes and prevent an unsafe cleanup on retry.
+   const result = spawnSync(process.execPath, [file, '--fetch'], {
+-    input: JSON.stringify({ mirror, url, timeoutMs, revisions, refetch: refetch === true }), env: gitEnv(env), encoding: 'utf8', maxBuffer: 1024 * 1024,
++    input: JSON.stringify({ mirror, url, timeoutMs, revisions, refetch: refetch === true }),
++    env: gitEnv(env), encoding: 'utf8', maxBuffer: 64 * 1024,
++    stdio: ['pipe', 'ignore', 'pipe'], timeout: timeoutMs + SUPERVISOR_GRACE_MS, killSignal: 'SIGKILL',
+   });
+-  // Repair notices must survive a later fetch failure as well as success.
+-  for (const line of String(result.stderr || '').split('\n')) {
+-    if (line.startsWith('mirror repair: ')) console.error(line);
+-  }
+-  if (result.error || result.status !== 0) {
+-    const message = String(result.stderr || result.error?.message || 'fetch supervisor failed').replace(/https:\/\/[^/@\s]+@/g, 'https://<redacted>@');
+-    throw new Error(`git failed: ${message.slice(0, 1000)}`);
+-  }
++  const diagnostic = supervisorDiagnostic(result.stderr, revisions);
++  if (result.error?.code === 'ETIMEDOUT') throw new Error(`git failed: ${failures.timeout}`);
++  if (result.error || result.status !== 0) throw new Error(`git failed: ${diagnostic}`);
+ }
+ 
+-function git(args, input) {
+-  const result = spawnSync('git', [...retention, ...args], { input, stdio: ['pipe', 'pipe', 'pipe', ...inheritedLock()], encoding: 'utf8', timeout: 30000, maxBuffer: 12 * 1024 * 1024 });
+-  if (result.error || result.status !== 0) throw new Error(result.stderr || result.error?.message || 'git failed');
++function git(args, input, timeoutMs) {
++  const result = spawnSync('git', [...retention, ...args], {
++    input, stdio: ['pipe', 'pipe', 'pipe', ...inheritedLock()], encoding: 'utf8',
++    timeout: Math.min(30_000, timeoutMs), killSignal: 'SIGKILL', maxBuffer: 12 * 1024 * 1024,
++  });
++  if (result.error?.code === 'ETIMEDOUT') throw new FetchFailure('timeout');
++  if (result.error || result.status !== 0) throw new FetchFailure('git_failed');
+   return result.stdout;
+ }
+ 
+-async function fetch(args, timeoutMs, state) {
++async function fetch(args, timeoutMs, state, revisions) {
+   const mirror = path.dirname(args[1]).slice(0, -'.fetch-lock'.length);
+   const child = spawn('python3', [guardianFile, '--anchor', mirror, String(timeoutMs), String(lockFd), 'git', ...retention, ...args], {
+-    detached: true, stdio: ['pipe', 'pipe', 'pipe', ...inheritedLock()],
++    detached: true, stdio: ['pipe', 'pipe', 'ignore', ...inheritedLock()],
+   });
+-  // Keep this pipe open for exactly Node's lifetime. Git cannot inherit it.
++  // Only Node holds this pipe open. EOF asks the anchor to stop its own group.
+   child.stdin.on('error', () => {});
+-  let output = '', errors = '';
+-  child.stdout.on('data', data => { output += data; });
+-  child.stderr.on('data', data => { errors = (errors + data).slice(-8192); });
+-  await new Promise((resolve, reject) => { child.once('error', reject); child.once('close', resolve); });
+-  const barrier = spawnSync('python3', [guardianFile, '--settle', mirror], { timeout: 5000, encoding: 'utf8' });
++  let size = 0, oversized = false;
++  const chunks = [];
++  child.stdout.on('data', chunk => {
++    if (oversized) return;
++    size += chunk.length;
++    if (size > MAX_ANCHOR_RECEIPT_BYTES) {
++      oversized = true;
++      chunks.length = 0;
++      child.stdin.destroy();
++      return;
++    }
++    chunks.push(chunk);
++  });
++  const closed = await new Promise(resolve => {
++    const finish = value => { clearTimeout(timer); resolve(value); };
++    const timer = setTimeout(() => finish(false), timeoutMs + ANCHOR_EXIT_GRACE_MS);
++    child.once('error', () => finish(!child.pid));
++    child.once('close', () => finish(true));
++  });
++  if (!closed) {
++    state.settled = false;
++    child.stdin.destroy();
++    child.stdout.destroy();
++    child.unref();
++    throw new FetchFailure('writers_settling');
++  }
++  const barrier = spawnSync('python3', [guardianFile, '--settle', mirror], {
++    timeout: WRITER_SETTLE_MS, killSignal: 'SIGKILL', stdio: 'ignore',
++  });
+   if (barrier.error || barrier.status !== 0) {
+     state.settled = false;
+-    throw new Error('fetch writers still settling; attempt retained');
++    throw new FetchFailure('writers_settling');
+   }
++  if (oversized) throw new FetchFailure('anchor_receipt_too_large');
+   let result;
+-  try { result = JSON.parse(output); } catch { throw new Error(errors || 'fetch anchor failed'); }
+-  if (result.timedOut) throw new Error('mirror fetch timed out');
+-  if (result.code !== 0) throw new Error(result.stderr || `fetch exited ${result.code}`);
++  try { result = JSON.parse(Buffer.concat(chunks, size)); } catch { throw new FetchFailure('anchor_failed'); }
++  if (typeof result?.timedOut !== 'boolean' || typeof result.stderr !== 'string') throw new FetchFailure('anchor_failed');
++  if (result.timedOut) throw new FetchFailure('timeout');
++  if (result.code === 0) return;
++  if (!Number.isInteger(result.code)) throw new FetchFailure('anchor_failed');
++  const missing = revisions?.find(sha => result.stderr.split(/\r?\n/).some(line =>
++    line.endsWith(`not our ref ${sha}`) || line.endsWith(`couldn't find remote ref ${sha}`)));
++  if (missing) throw new FetchFailure('pin_missing', missing);
++  if (authentication.test(result.stderr)) throw new FetchFailure('authentication_failed');
++  if (corrupt.test(result.stderr)) throw new FetchFailure('corrupt');
++  throw new FetchFailure('fetch_failed');
++}
++
++function syncPath(file) {
++  const fd = fs.openSync(file, 'r');
++  try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+ }
+ 
+-function publishObjects(source, target) {
++function publishObjects(source, target, remaining) {
+   for (const dir of fs.readdirSync(source)) {
+     if (dir !== 'pack' && !/^[a-f0-9]{2}$/.test(dir)) continue;
+-    fs.mkdirSync(path.join(target, dir), { recursive: true });
++    const targetDir = path.join(target, dir);
++    fs.mkdirSync(targetDir, { recursive: true });
+     for (const name of fs.readdirSync(path.join(source, dir))) {
+       if (dir === 'pack' && !/^pack-[a-f0-9]+\.(pack|idx|rev)$/.test(name)) continue;
+       if (dir !== 'pack' && !/^[a-f0-9]{38}$/.test(name)) continue;
+-      try { fs.linkSync(path.join(source, dir, name), path.join(target, dir, name)); }
++      remaining();
++      const targetFile = path.join(targetDir, name);
++      try { fs.linkSync(path.join(source, dir, name), targetFile); }
+       catch (error) { if (error.code !== 'EEXIST') throw error; }
++      syncPath(targetFile);
+     }
++    syncPath(targetDir);
+   }
++  syncPath(target);
++  syncPath(path.dirname(target));
++  syncPath(path.dirname(path.dirname(target)));
+ }
+ 
+ // Returns the listing of the refs that remain, in `for-each-ref` format.
+-function removeMissingRefs(mirror, refs) {
++function removeMissingRefs(mirror, refs, runGit) {
+   const entries = refs.split('\n').filter(Boolean).map(line => {
+     const match = /^([a-f0-9]{40}) (refs\/[^\t\n]+)\t([^\t\n]*)$/.exec(line);
+     if (!match) throw new Error('invalid mirror ref listing');
+     return { oid: match[1], ref: match[2], symbolic: Boolean(match[3]), line: match[1] + ' ' + match[2] };
+   });
+   if (!entries.length) return '';
+-  const result = git(['-C', mirror, 'cat-file', '--batch-check=%(objectname) %(objecttype)'],
++  const result = runGit(['-C', mirror, 'cat-file', '--batch-check=%(objectname) %(objecttype)'],
+     entries.map(entry => entry.oid).join('\n') + '\n').trimEnd().split('\n');
+   if (result.length !== entries.length) throw new Error('incomplete mirror object check');
+   const missing = new Set();
+@@ -91,18 +199,22 @@ function removeMissingRefs(mirror, refs) {
+     const commands = ['start'];
+     for (const entry of entries) if (missing.has(entry.ref)) commands.push(`delete ${entry.ref} ${entry.oid}`);
+     commands.push('prepare', 'commit', '');
+-    git(['-C', mirror, 'update-ref', '--stdin'], commands.join('\n'));
+-    console.error(`mirror repair: deleted ${missing.size} missing-object refs`);
+-    for (const ref of [...missing].slice(0, 20)) console.error('mirror repair: deleted missing-object ref ' + JSON.stringify(ref));
+-    if (missing.size > 20) console.error(`mirror repair: ... and ${missing.size - 20} more`);
++    runGit(['-C', mirror, 'update-ref', '--stdin'], commands.join('\n'));
++    console.error(JSON.stringify({ repair: 'missing_refs', count: missing.size }));
+   }
+   return healthy.length ? healthy.join('\n') + '\n' : '';
+ }
+ 
+ async function prepare({ mirror, url, timeoutMs, revisions = null, refetch = false }) {
+   if(revisions!==null&&(!Array.isArray(revisions)||!revisions.length||revisions.some(sha=>typeof sha!=='string'||!/^[a-f0-9]{40}$/.test(sha)))) throw new Error('full pinned revisions required');
+-  const deadline=performance.now()+timeoutMs;
+-  const remaining=()=>{const ms=Math.floor(deadline-performance.now());if(ms<=0)throw new Error('mirror fetch timed out');return ms;};
++  validateTimeout(timeoutMs);
++  const deadline = performance.now() + timeoutMs;
++  const remaining = () => {
++    const ms = Math.floor(deadline - performance.now());
++    if (ms <= 0) throw new FetchFailure('timeout');
++    return ms;
++  };
++  const runGit = (args, input) => git(args, input, remaining());
+   const lock = mirror + '.fetch-lock';
+   fs.mkdirSync(lock, { mode: 0o700 });
+   const state = { settled: true };
+@@ -112,13 +224,13 @@ async function prepare({ mirror, url, timeoutMs, revisions = null, refetch = fal
+     // `git init --bare` on an existing directory only adds what is missing, so it repairs the mirror in place.
+     if (!fs.existsSync(mirror) || !fs.existsSync(path.join(mirror, 'HEAD')) || !fs.existsSync(path.join(mirror, 'config'))) {
+       const repairing = fs.existsSync(mirror);
+-      git(['init', '--bare', mirror]);
+-      if (repairing) console.error('mirror repair: re-initialised a mirror without HEAD or config');
++      runGit(['init', '--bare', mirror]);
++      if (repairing) console.error(JSON.stringify({ repair: 'reinitialized' }));
+     }
+-    if (git(['-C', mirror, 'remote']).trim().split('\n').includes('origin')) git(['-C', mirror, 'remote', 'remove', 'origin']);
+-    for (const [key, value] of [['gc.auto', '0'], ['maintenance.auto', 'false'], ['gc.autoDetach', 'false']]) git(['-C', mirror, 'config', '--local', key, value]);
++    if (runGit(['-C', mirror, 'remote']).trim().split('\n').includes('origin')) runGit(['-C', mirror, 'remote', 'remove', 'origin']);
++    for (const [key, value] of [['gc.auto', '0'], ['maintenance.auto', 'false'], ['gc.autoDetach', 'false']]) runGit(['-C', mirror, 'config', '--local', key, value]);
+     const stage = path.join(lock, 'repo.git');
+-    git(['init', '--bare', stage]);
++    runGit(['init', '--bare', stage]);
+     // Carry bridge-owned settings (notably fetch.unpackLimit) into the attempt.
+     // Local retention settings also protect consumers between bridge invocations.
+     fs.copyFileSync(path.join(mirror, 'config'), path.join(stage, 'config'));
+@@ -127,20 +239,24 @@ async function prepare({ mirror, url, timeoutMs, revisions = null, refetch = fal
+     // Delete only those refs, in the mirror itself and under the fetch lock: Git also advertises refs
+     // from the alternate object store, not only the stage's packed-refs. The fetch below restores
+     // whatever the caller needs.
+-    const refs = removeMissingRefs(mirror, git(['-C', mirror, 'for-each-ref', '--format=%(objectname) %(refname)%09%(symref)']));
++    const refs = removeMissingRefs(mirror, runGit(['-C', mirror, 'for-each-ref', '--format=%(objectname) %(refname)%09%(symref)']), runGit);
+     fs.writeFileSync(path.join(stage, 'packed-refs'), '# pack-refs with: sorted\n' + refs);
+     // A job names immutable commits, not every branch/tag/PR in the repository.
+     // Keep prior refs seeded above; only the requested pins may change here.
+     const selection=revisions===null?['--prune',url,'+refs/heads/*:refs/heads/*','+refs/tags/*:refs/tags/*','+refs/pull/*/head:refs/pull/*/head']:['--no-tags',url,...[...new Set(revisions)].map(sha=>`+${sha}:refs/dot-bridge/pins/${sha}`)];
+     // refetch: the caller proved the mirror lacks objects under a pin; ignore what it claims to have.
+     const args = ['-C', stage, 'fetch', '--no-auto-maintenance', ...(refetch === true ? ['--refetch'] : []), ...selection];
+-    try { await fetch(args, remaining(), state); }
++    try { await fetch(args, remaining(), state, revisions); }
+     catch (error) {
+-      if (!state.settled || refetch === true || !corrupt.test(error.message)) throw error;
+-      await fetch([...args.slice(0, 3), '--refetch', ...args.slice(3)], remaining(), state);
++      if (!state.settled || refetch === true || error.reason !== 'corrupt') throw error;
++      await fetch([...args.slice(0, 3), '--refetch', ...args.slice(3)], remaining(), state, revisions);
+     }
+-    publishObjects(path.join(stage, 'objects'), path.join(mirror, 'objects'));
+-    const after = git(['-C', stage, 'for-each-ref', '--format=%(objectname) %(refname)']);
++    try { publishObjects(path.join(stage, 'objects'), path.join(mirror, 'objects'), remaining); }
++    catch (error) {
++      if (error instanceof FetchFailure) throw error;
++      throw new FetchFailure('object_publication_failed');
++    }
++    const after = runGit(['-C', stage, 'for-each-ref', '--format=%(objectname) %(refname)']);
+     const old = new Map(refs.split('\n').filter(Boolean).map(line => { const [sha, ref] = line.split(' '); return [ref, sha]; }));
+     const commands = ['start'];
+     for (const line of after.split('\n').filter(Boolean)) {
+@@ -149,26 +265,31 @@ async function prepare({ mirror, url, timeoutMs, revisions = null, refetch = fal
+     }
+     for (const [ref, sha] of old) commands.push(`delete ${ref} ${sha}`);
+     commands.push('prepare', 'commit', '');
+-    git(['-C', mirror, 'update-ref', '--stdin'], commands.join('\n'));
++    runGit(['-C', mirror, 'update-ref', '--stdin'], commands.join('\n'));
+   } finally {
+     if (state.settled) fs.rmSync(lock, { recursive: true, force: true });
+   }
+ }
+ 
+ if (process.argv[1] === file && process.argv[2] === '--fetch') {
+-  const check = spawnSync('python3', [guardianFile, '--check'], { encoding: 'utf8' });
++  const check = spawnSync('python3', [guardianFile, '--check'], { timeout: 5000, killSignal: 'SIGKILL', stdio: 'ignore' });
+   if (check.error || check.status !== 0) {
+-    console.error('Mirror fetch requires Python 3.8+ on Linux or macOS. Install Python 3 and put python3 on the bridge service PATH, then retry. ' + (check.stderr || check.error?.message || ''));
++    console.error(PYTHON_REQUIRED);
+     process.exit(1);
+   }
+   const result = spawnSync('python3', [guardianFile, process.execPath, file], {
+     input: fs.readFileSync(0), stdio: ['pipe', 'inherit', 'inherit'],
+   });
+-  if (result.error) console.error(result.error.message);
++  if (result.error) console.error(JSON.stringify({ reason: 'fetch_failed' }));
+   process.exitCode = result.status ?? 1;
+ }
+ if (process.argv[1] === file && process.argv[2] === '--owned-fetch') {
+   lockFd = Number(process.argv[3]);
+   try { await prepare(JSON.parse(fs.readFileSync(0, 'utf8'))); }
+-  catch (error) { console.error(error.message); process.exitCode = 1; }
++  catch (error) {
++    console.error(JSON.stringify(error instanceof FetchFailure
++      ? { reason: error.reason, pin: error.pin }
++      : { reason: 'fetch_failed' }));
++    process.exitCode = 1;
++  }
+ }
+diff --git a/scripts/mirror-fetch-boundaries.test.mjs b/scripts/mirror-fetch-boundaries.test.mjs
+new file mode 100644
+index 0000000..47c99ff
+--- /dev/null
++++ b/scripts/mirror-fetch-boundaries.test.mjs
+@@ -0,0 +1,124 @@
++import assert from 'node:assert/strict';
++import childProcess, { execFileSync } from 'node:child_process';
++import fs from 'node:fs';
++import { syncBuiltinESMExports } from 'node:module';
++import os from 'node:os';
++import path from 'node:path';
++import { test } from 'node:test';
++import { fetchMirror } from '../src/mirror-fetch.mjs';
++
++function fixture(t) {
++  const root = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'mirror-boundaries-'));
++  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
++  const source = path.join(root, 'source'), mirror = path.join(root, 'mirror.git');
++  const git = (...args) => execFileSync('git', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
++  git('init', '-q', '-b', 'main', source);
++  fs.writeFileSync(path.join(source, 'readme'), 'fixture\n');
++  git('-C', source, 'add', 'readme');
++  git('-C', source, '-c', 'user.email=fixture@example.test', '-c', 'user.name=fixture', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'fixture');
++  const sha = git('-C', source, 'rev-parse', 'HEAD');
++  return { root, mirror, sha, git, url: new URL('file://' + source).href };
++}
++
++function preload({ root }, content) {
++  const file = path.join(root, 'preload.mjs');
++  fs.writeFileSync(file, content);
++  return { ...process.env, NODE_OPTIONS: '--import=' + file };
++}
++
++test('invalid mirror deadlines fail before subprocess or lock creation', t => {
++  const mirror = path.join(os.homedir(), '.tmp', 'unused-mirror');
++  const subprocess = t.mock.method(childProcess, 'spawnSync', () => assert.fail('subprocess called'));
++  t.after(() => { subprocess.mock.restore(); syncBuiltinESMExports(); });
++  syncBuiltinESMExports();
++  for (const timeout of [NaN, Infinity, 0, -1, 1.1, Number.MAX_SAFE_INTEGER + 1, '10']) {
++    assert.throws(() => fetchMirror(mirror, 'file:///unused', process.env, timeout), /timeoutMs must be a positive integer/);
++  }
++});
++
++test('the caller sets a deadline on the supervisor independently of its settlement', t => {
++  const subprocess = t.mock.method(childProcess, 'spawnSync', (_command, _args, options) => {
++    assert.ok(options.timeout > 100 && options.timeout < 10_000);
++    assert.equal(options.killSignal, 'SIGKILL');
++    return { error: Object.assign(new Error('fixture supervisor detail'), { code: 'ETIMEDOUT' }), stderr: '' };
++  });
++  t.after(() => { subprocess.mock.restore(); syncBuiltinESMExports(); });
++  syncBuiltinESMExports();
++  assert.throws(() => fetchMirror('/unused', 'file:///unused', process.env, 100), /mirror fetch timed out/);
++});
++
++test('oversized anchor receipt is rejected and settled private data is cleaned', t => {
++  const f = fixture(t);
++  const fixtureBin = path.join(f.root, 'bin');
++  fs.mkdirSync(fixtureBin);
++  const python = execFileSync('which', ['python3'], { encoding: 'utf8' }).trim();
++  fs.writeFileSync(path.join(fixtureBin, 'python3'), `#!${python}
++import os, sys
++if sys.argv[2] == '--anchor':
++    print(' ' * 65536 + '{"code":0,"timedOut":false,"stderr":""}')
++else:
++    os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
++`, { mode: 0o700 });
++  const env = { ...process.env, PATH: fixtureBin + path.delimiter + process.env.PATH };
++  assert.throws(() => fetchMirror(f.mirror, f.url, env, 3000, [f.sha]), /fetch anchor receipt exceeded/);
++  assert.equal(fs.existsSync(f.mirror + '.fetch-lock'), false);
++});
++
++test('mirror diagnostics classify Git failures without copying subprocess text', t => {
++  const f = fixture(t);
++  const fixtureBin = path.join(f.root, 'bin');
++  fs.mkdirSync(fixtureBin);
++  const git = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
++  fs.writeFileSync(path.join(fixtureBin, 'git'), `#!/bin/sh
++for arg do
++  if [ "$arg" = fetch ]; then
++    printf '%s\\n' 'fixture transport detail' >&2
++    exit 1
++  fi
++done
++exec "${git}" "$@"
++`, { mode: 0o700 });
++  const env = { ...process.env, PATH: fixtureBin + path.delimiter + process.env.PATH };
++  assert.throws(() => fetchMirror(f.mirror, f.url, env, 3000, [f.sha]), { message: 'git failed: mirror fetch failed' });
++});
++
++test('a durability failure blocks ref publication', t => {
++  const f = fixture(t);
++  const env = preload(f, `
++import fs from 'node:fs';
++if (process.argv[2] === '--owned-fetch') {
++  const sync = fs.fsyncSync;
++  const open = fs.openSync;
++  const published = new Set();
++  fs.openSync = (file, ...args) => {
++    const fd = open(file, ...args);
++    if (/mirror\\.git\\/objects\\/(?:[0-9a-f]{2}\\/|pack\\/)/.test(file)) published.add(fd);
++    return fd;
++  };
++  fs.fsyncSync = fd => {
++    if (published.has(fd)) throw new Error('fixture object sync failed');
++    return sync(fd);
++  };
++}
++`);
++  assert.throws(() => fetchMirror(f.mirror, f.url, env, 3000, [f.sha]), /mirror object publication failed/);
++  assert.equal(f.git('-C', f.mirror, 'for-each-ref'), '');
++});
++
++test('expiry during object publication prevents ref updates', t => {
++  const f = fixture(t);
++  const env = preload(f, `
++import fs from 'node:fs';
++if (process.argv[2] === '--owned-fetch') {
++  const link = fs.linkSync;
++  fs.linkSync = (...args) => {
++    link(...args);
++    const now = performance.now.bind(performance);
++    Object.defineProperty(performance, 'now', { value: () => now() + 10000 });
++    fs.linkSync = link;
++  };
++}
++`);
++  assert.throws(() => fetchMirror(f.mirror, f.url, env, 3000, [f.sha]), /mirror fetch timed out/);
++  assert.equal(f.git('-C', f.mirror, 'for-each-ref'), '');
++});

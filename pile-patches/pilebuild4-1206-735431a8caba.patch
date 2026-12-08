@@ -1,0 +1,36 @@
+diff --git a/scripts/acp-packer-test.mjs b/scripts/acp-packer-test.mjs
+index f0b4a1f..54ab95d 100644
+--- a/scripts/acp-packer-test.mjs
++++ b/scripts/acp-packer-test.mjs
+@@ -173,6 +173,31 @@ try {
+   const custom = await pack();assert.match(custom.brief, /omitted: custom.txt \(sensitive\)/);assert.doesNotMatch(custom.brief, /CUSTOM_DO_NOT_INLINE/);admitted(custom);
+   pass('host policy sensitive_paths use the same exclusion rules');
+ 
++  // Mixed source directory pack: ordinary allowed source survives with exact
++  // bytes, while owner-sensitive, inherited (under an owner-sensitive
++  // directory) and known credential-containing files stay withheld from both
++  // the transferred brief and the patch input inside it.
++  {
++    fs.writeFileSync(policy, JSON.stringify({ version: 1, sensitive_paths: ['custom.txt', 'mixed/owner-only'], exceptions: [] }), { mode: 0o600 });
++    const exact = 'export const exact = "keep  spaces";\n// trailing space \n';
++    write('mixed/allowed.mjs', exact);
++    write('mixed/.env', 'MIXED_DO_NOT_INLINE_ENV\n');
++    write('mixed/owner-only/inherited.txt', 'MIXED_DO_NOT_INLINE_INHERITED\n');
++    write('mixed/known.txt', `ghp_${'Y'.repeat(30)}\n`);
++    const mixed = await pack(), mixedDiff = extractDiff(mixed.brief);
++    assert.ok(mixedDiff.includes('+export const exact = "keep  spaces";\n+// trailing space \n'),
++      'allowed source survives with exact bytes');
++    for (const file of ['mixed/.env', 'mixed/owner-only/inherited.txt', 'mixed/known.txt']) {
++      assert.ok(mixed.brief.includes(`omitted: ${file} (sensitive)`), file);
++    }
++    assert.doesNotMatch(mixed.brief, /MIXED_DO_NOT_INLINE|ghp_Y/);
++    assert.doesNotMatch(mixedDiff, /MIXED_DO_NOT_INLINE|ghp_Y|mixed\/\.env|owner-only|known\.txt/);
++    admitted(mixed);
++    fs.rmSync(join(work, 'mixed'), { recursive: true, force: true });
++    fs.writeFileSync(policy, JSON.stringify({ version: 1, sensitive_paths: ['custom.txt'], exceptions: [] }), { mode: 0o600 });
++    pass('mixed directory pack keeps allowed source exact and withholds sensitive, inherited and credential files');
++  }
++
+   const again = await pack();write('new.txt', 'different context\n');const changed = await pack();
+   assert.notEqual(changed.brief, again.brief);
+   assert.equal(sha256(withoutNote(again.brief)), sha256(withoutNote(changed.brief)));

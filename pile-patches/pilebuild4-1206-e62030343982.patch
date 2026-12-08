@@ -1,0 +1,122 @@
+diff --git a/src/as-store.mjs b/src/as-store.mjs
+index 9a5199e..d619064 100644
+--- a/src/as-store.mjs
++++ b/src/as-store.mjs
+@@ -192,7 +192,17 @@ export class AsStore {
+   close() { this.db.close(); }
+   tx(fn) {
+     this.db.exec('BEGIN IMMEDIATE');
+-    try { const out = fn(); this.db.exec('COMMIT'); return out; } catch (error) { this.db.exec('ROLLBACK'); throw error; }
++    try { const out = fn(); this.db.exec('COMMIT'); return out; }
++    catch (error) {
++      try { this.db.exec('ROLLBACK'); }
++      catch (rollbackError) {
++        // Rollback must not replace the original error or lose its classification.
++        try { Object.defineProperty(error, 'rollbackError', { value: rollbackError }); } catch {
++          // Preserve thrown primitives and frozen errors too.
++        }
++      }
++      throw error;
++    }
+   }
+ 
+   refreshReceipt(token) {
+diff --git a/src/child-exit.mjs b/src/child-exit.mjs
+index fe393b5..d8c696a 100644
+--- a/src/child-exit.mjs
++++ b/src/child-exit.mjs
+@@ -1,18 +1,30 @@
+ // A ChildProcess can emit `error` while its PID is still alive (for example, a failed signal).
+-// Only `close` proves a started process ended. Spawn failure has no PID and needs no wait.
++// An observed exit plus drained output also proves collection when a caller attaches after close.
+ export function waitForChildExit(child, { onError = () => {}, onClose = () => {} } = {}) {
+   return new Promise(resolve => {
+     let settled = false;
++    const output = [child.stdout, child.stderr].filter(Boolean);
+     const finish = (...args) => {
+       if (settled) return;
+       settled = true;
++      child.removeListener?.('exit', finishIfDrained);
++      child.removeListener?.('close', finish);
++      for (const stream of output) stream.removeListener?.('close', finishIfDrained);
+       onClose(...args);
+       resolve();
+     };
+-    child.once('close', (...args) => finish(...args));
++    const finishIfDrained = () => {
++      const knownExit = Number.isInteger(child.exitCode) || typeof child.signalCode === 'string';
++      if (knownExit && output.every(stream => stream.closed === true || stream.readableEnded === true))
++        finish(child.exitCode ?? null, child.signalCode ?? null);
++    };
++    child.once('close', finish);
++    child.once('exit', finishIfDrained);
++    for (const stream of output) stream.once?.('close', finishIfDrained);
+     child.once('error', error => {
+       onError(error);
+       if (!Number.isInteger(child.pid) || child.pid <= 0) finish();
+     });
++    finishIfDrained();
+   });
+ }
+diff --git a/src/child-registry.mjs b/src/child-registry.mjs
+index 2e606b4..8726cbf 100644
+--- a/src/child-registry.mjs
++++ b/src/child-registry.mjs
+@@ -29,8 +29,8 @@ const childMatches = (identity, record) => {
+   if (identity.state === 'absent') return 'gone';
+   if (identity.state !== 'present' || !record.cmd) return 'unknown';
+   if (record.cmd !== identity.command) return 'different';
+-  if (record.start && !identity.start) return 'unknown';
+-  if (record.start && record.start !== identity.start) return 'different';
++  if (!record.start || !identity.start) return 'unknown';
++  if (record.start !== identity.start) return 'different';
+   return 'same';
+ };
+ 
+diff --git a/src/nr-7a6d7a23.test.mjs b/src/nr-7a6d7a23.test.mjs
+new file mode 100644
+index 0000000..4fa2c61
+--- /dev/null
++++ b/src/nr-7a6d7a23.test.mjs
+@@ -0,0 +1,41 @@
++import assert from 'node:assert/strict';
++import { EventEmitter } from 'node:events';
++import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
++import { tmpdir } from 'node:os';
++import { join } from 'node:path';
++import { test } from 'node:test';
++import { setImmediate as turn } from 'node:timers/promises';
++import { AsStore } from './as-store.mjs';
++import { waitForChildExit } from './child-exit.mjs';
++import { sweepChildren } from './child-registry.mjs';
++
++test('rollback failure cannot replace the error that stopped the transaction', () => {
++  const primary = Object.assign(new Error('transaction could not finish'), { code: 'SQLITE_BUSY' });
++  const rollback = new Error('rollback also unavailable');
++  const fake = { db: { exec(sql) { if (sql === 'ROLLBACK') throw rollback; } } };
++  assert.throws(() => AsStore.prototype.tx.call(fake, () => { throw primary; }),
++    error => error === primary && error.rollbackError === rollback);
++});
++
++test('an already-exited child with no open pipes does not wait for a missed close event', async () => {
++  const child = Object.assign(new EventEmitter(), { pid: 100, exitCode: 0, signalCode: null });
++  const result = await Promise.race([
++    waitForChildExit(child).then(() => 'settled'),
++    turn('not settled'),
++  ]);
++  assert.equal(result, 'settled');
++});
++
++test('cleanup never sends a signal when the recorded child start identity is unavailable', async t => {
++  const registry = mkdtempSync(join(tmpdir(), 'dalan-registry-'));
++  t.after(() => rmSync(registry, { recursive: true, force: true }));
++  const file = join(registry, '90.json');
++  writeFileSync(file, JSON.stringify({ pid: 90, owner: 91, cmd: 'fixture bridge', start: null }));
++  const calls = [];
++  await sweepChildren({ registry, processCmd: pid => pid === 91 ? { state: 'absent' } :
++    { state: 'present', command: 'fixture bridge', start: 'measured-start' },
++    kill: (...args) => calls.push(args), graceMs: 0,
++  });
++  assert.deepEqual(calls, []);
++  assert.equal(existsSync(file), true);
++});

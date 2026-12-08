@@ -1,0 +1,12 @@
+diff --git a/scripts/test-segments.json b/scripts/test-segments.json
+index 792971d..3723b14 100644
+--- a/scripts/test-segments.json
++++ b/scripts/test-segments.json
+@@ -181,6 +181,7 @@
+   "node scripts/submission-policy-e2e.mjs",
+   "node --test scripts/scanner-stderr-test.mjs",
+   "node scripts/status-evidence-test.mjs",
++  "node --test scripts/status-running-version-test.mjs",
+   "node scripts/db-read-volume-test.mjs",
+   "node scripts/loopback-probe-test.mjs",
+   "node scripts/pr-preflight-test.mjs",

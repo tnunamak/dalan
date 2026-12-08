@@ -1,0 +1,58 @@
+diff --git a/scripts/acp-crash-points-e2e.mjs b/scripts/acp-crash-points-e2e.mjs
+index 940615c..0b7299c 100644
+--- a/scripts/acp-crash-points-e2e.mjs
++++ b/scripts/acp-crash-points-e2e.mjs
+@@ -6,7 +6,7 @@ import { join } from 'node:path';
+ import { pathToFileURL } from 'node:url';
+ import { fixture, waitFor, sleep } from './acp-probe-fixture.mjs';
+ import { CONTINUE_PROMPT } from '../src/acp-bridge.mjs';
+-for (const point of ['after-submit', 'claimed-hold', 'result-before-delivery', 'recorded-before-delivery', 'session-load-mid-hold']) {
++for (const point of ['after-submit', 'claimed-hold', 'result-before-delivery', 'recorded-before-delivery', 'session-load-mid-hold', 'completed-while-absent']) {
+   await fixture(async f => {
+     const rid = `probe_${point.replaceAll('-', '_')}`, result = `RESULT ${rid}`;
+     let gateReached = false;
+@@ -58,6 +58,15 @@ fs.renameSync = function(from, to) {
+     }
+     assert.ok(!a.rawText('agent_message_chunk').includes(result), 'no delivery before crash');
+     a.kill('SIGKILL'); await a.exited; await old;
++    const absentCompletion = point === 'completed-while-absent';
++    let committedReport;
++    if (absentCompletion) {
++      assert.equal(f.rows.get(rid).report, undefined, 'no report before the originating facade exited');
++      f.finish(rid, result);
++      const row = f.rows.get(rid);
++      row.report.receipt_id = `receipt-${rid}`;
++      committedReport = structuredClone(row.report);
++    }
+     if (crashAt) {
+       // The resumed facade must deliver from its saved receipt: the backend no longer offers the result,
+       // and every wait for it fails. A facade that re-fetched the result instead would never deliver.
+@@ -71,12 +80,12 @@ fs.renameSync = function(from, to) {
+     let settled = false;
+     const resumed = b.prompt(resumeSid, point === 'claimed-hold' ? `[dot-decision:${rid}]\nCrash probe ${point}` : CONTINUE_PROMPT).then(r => { settled = true; return r; });
+     // After a recorded completion the resumed turn replays the saved result; otherwise it re-attaches the same work.
+-    await waitFor(() => b.rawText('agent_message_chunk').includes(crashAt === 'recorded' ? result : `Work ${rid}`), 'same work re-attached');
++    await waitFor(() => b.rawText('agent_message_chunk').includes(crashAt === 'recorded' || absentCompletion ? result : `Work ${rid}`), 'same work re-attached');
+     if (point === 'session-load-mid-hold') {
+       await waitFor(() => b.rawText('agent_thought_chunk').includes('worker claimed'), 'loaded session still held');
+       assert.equal(settled, false);
+     }
+-    if (!crashAt) f.finish(rid, result);
++    if (!crashAt && !absentCompletion) f.finish(rid, result);
+     await waitFor(() => settled, 'one final delivery');
+     assert.equal((await resumed).result?.stopReason, 'end_turn');
+     if (crashAt) assert.ok(b.rawText('agent_message_chunk').includes(result), 'delivered from the saved receipt');
+@@ -86,6 +95,13 @@ fs.renameSync = function(from, to) {
+     assert.equal(deliveries.length, 1, 'exactly one result delivery across processes');
+     assert.equal((await f.state(resumeSid)).pending, null);
+     assert.equal((await f.state(resumeSid)).completed.length, 1);
++    if (absentCompletion) {
++      const snapshot = await f.state(resumeSid);
++      assert.equal(snapshot.completed.at(-1).terminal.text.includes(result), true);
++      assert.deepEqual(f.rows.get(rid).report, committedReport, 'reopen preserved the original report and receipt');
++      assert.deepEqual(await f.state(resumeSid), snapshot, 'a repeated saved-state read is not another consumption');
++      assert.equal([a, b].flatMap(x => x.updates).filter(u => u.sessionUpdate === 'agent_message_chunk' && u.content.text.includes(result)).length, 1);
++    }
+     assert.deepEqual([...a.errors, ...b.errors], []);
+     console.log(`PASS P1b ${point}: submits=1 deliveries=1`);
+   });
