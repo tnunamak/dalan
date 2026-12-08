@@ -95,6 +95,8 @@ test('t3 envelope: newer final runtime text is removed without dropping the requ
   const b = text => ({ type: 'text', text });
   const newer = runtime.replace('images and videos', 'images, video, and audio');
   const info = newer.split('\n\n')[0];
+  const oldInfo = runtime.split('\n\n')[0];
+  assert.equal(promptText([b('bare task'), b(oldInfo)]), 'bare task\n' + oldInfo);
   assert.equal(promptText([b('bare task'), b(info)]), 'bare task');
   assert.equal(promptText([b('bare task'), b(newer)]), 'bare task');
   assert.equal(promptText([b(envelope('wrapped task')), b(info)]), 'wrapped task');
