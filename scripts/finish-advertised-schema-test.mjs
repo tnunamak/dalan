@@ -77,6 +77,17 @@ async function main() {
     console.log(`PASS ${profile}: advertised finish and progress schemas accept what the server repairs`);
   }
 }
-try { await main(); }
+async function checkBatchCapacityFeedback() {
+  const { finish } = await advertised('batch-claim-v1');
+  const validate = new Ajv({ strict: false }).compile(finish.inputSchema);
+  const required = { request_id:'req_00000000',claim_id:'claim_00000000',outcome:'blocked',result:'fixture result' };
+  assert.equal(validate({...required,capacity_feedback:'capacity_rate_limited',retry_after_ms:0}),true);
+  assert.equal(validate({...required,capacity_feedback:'capacity_unavailable',retry_after_ms:900000}),true);
+  assert.equal(validate({...required,capacity_feedback:'unknown'}),false);
+  for(const retry_after_ms of [-1,0.5,900001,'1000']) assert.equal(validate({...required,retry_after_ms}),false);
+  assert.equal(validate({...required,result:undefined,capacity_feedback:'capacity_unavailable'}),false);
+  console.log('PASS batch-claim-v1: advertised capacity feedback is bounded and never replaces the required result');
+}
+try { await main(); await checkBatchCapacityFeedback(); }
 catch (error) { console.error(`FAIL ${error.message}`); process.exitCode = 1; }
 finally { await Promise.all([...children].map(stop)); await Promise.all(homes.map(h => rm(h, { recursive: true, force: true }))); }
