@@ -1141,9 +1141,9 @@ function recordStarvation(step) {
 function ownerOfferStatus(){
   if(!as||!batchClaimProfile)return {};
   return Object.fromEntries(releaseTargets().filter(({worker})=>worker==='dot'||worker==='muse').map(pin=>{
-    const {free_lanes,ready,available}=store.batchClaimRoom(pin.subject,pin.worker,redeliveryLimits.laneCapacity,claimCapacity);
+    const {free_lanes,ready_queued,available}=store.batchClaimRoom(pin.subject,pin.worker,redeliveryLimits.laneCapacity,claimCapacity);
     const eligible_queued=store.listPending(pin.worker,{batch:true,signalCount:true,includeDeferred:true});
-    return [pin.worker,{free_lanes,claimable_lanes:available,ready_queued:ready.length,eligible_queued,last_observed_hint:lastOwnerOffer.get(offerKey(pin))??null}];
+    return [pin.worker,{free_lanes,claimable_lanes:available,ready_queued,eligible_queued,last_observed_hint:lastOwnerOffer.get(offerKey(pin))??null}];
   }));
 }
 function logPendingReply(reply,{worker,subject},callId,batch={}) {
@@ -1155,9 +1155,9 @@ function logPendingReply(reply,{worker,subject},callId,batch={}) {
 // Derive it after the call (and any finish handoff) so it describes remaining capacity.
 function batchRoom(principal,freeSlots,handoffSlots) {
   const {worker,subject}=principal;
-  const {free_lanes,ready,available,gap_wait_ms}=store.batchClaimRoom(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
+  const {free_lanes,ready,ready_queued,available,gap_wait_ms}=store.batchClaimRoom(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
   const {next,evidence}=describePullOffer({declared:freeSlots,advised:available,free:free_lanes,available,ready:ready.length,handoffSlots});
-  return {free_lanes,ready,available,desired:evidence.effective_worker_slots,next,evidence,gap_wait_ms};
+  return {free_lanes,ready,ready_queued,available,desired:evidence.effective_worker_slots,next,evidence,gap_wait_ms};
 }
 function compactPickupEntry(row) {
   if(row.kind==='message') {
@@ -1199,14 +1199,14 @@ function batchCapacityReply(name,reply,principal,callId,onOffer,freeSlots) {
   const handoffs=handoff_claims??(reply.next_job?.claim_id?[{
     request_id:reply.next_job.request_id,claim_id:reply.next_job.claim_id,lease_expires_at:reply.next_job.lease_expires_at,
   }]:[]);
-  const {free_lanes,ready,available,desired,next,evidence,gap_wait_ms}=batchRoom(principal,freeSlots,handoffs.length);
-  const ready_queued=ready.length, demand_source=freeSlots===undefined?'hosted_advice':'worker_declared';
+  const {free_lanes,ready,ready_queued,available,desired,next,evidence,gap_wait_ms}=batchRoom(principal,freeSlots,handoffs.length);
+  const demand_source=freeSlots===undefined?'hosted_advice':'worker_declared';
   const [reason,next_action]=quiescing()?['quiescing',restartQuiesceText]:
     store.paused()?['paused','Claims are paused; call list_pending again later.']:
     next>0?['ready',`claim with next=${next} now`]:
-    gap_wait_ms>0&&ready_queued>0?['claim_gap',`Continue held work. Retry claiming in ${Math.ceil(gap_wait_ms/1000)} seconds.`]:
+    gap_wait_ms>0&&ready.length>0?['claim_gap',`Continue held work. Retry claiming in ${Math.ceil(gap_wait_ms/1000)} seconds.`]:
     available===0?['lanes_full','Continue held work and finish one before claiming more.']:
-    ready_queued>0&&desired===0?['no_worker_slots',freeSlots===0
+    ready.length>0&&desired===0?['no_worker_slots',freeSlots===0
       ?'You declared zero free slots. Continue held work and poll again when you can start another job.'
       :handoffs.length&&freeSlots!==undefined?'The handed jobs use your declared slots.':
       'The worker capacity advice currently has no free slots. If you actually have room, call list_pending with free_slots.']:

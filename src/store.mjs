@@ -3673,7 +3673,7 @@ export class Store {
         return {plan:previous,retry:true};
       }
       if(this.paused()) throw new Error(pausedClaimMessage);
-      const ids=available>0?this.listPending(worker,{batch:true}).filter(item=>!item.blocked)
+      const ids=available>0?this.refillRows(worker)
         .slice(0,Math.min(next,available)).map(item=>item.request_id):[];
       const slots=Array.from({length:next},(_,slot)=>slot<ids.length?
         {slot,request_id:ids[slot],status:'pending'}:
@@ -4124,12 +4124,16 @@ export class Store {
         this.freeLanes(subject,worker,laneCapacity,claimCapacity,reserved.request_id)>0) return reserved.request_id;
     return null;
   }
+  refillRows(worker,ordinary=this.listPending(worker,{batch:true}).filter(item=>!item.blocked)) {
+    return ordinary.filter(item=>!this.handoffLapsed(item.request_id,worker));
+  }
   batchClaimRoom(subject,worker,laneCapacity,claimCapacity) {
-    const ready=this.listPending(worker,{batch:true}).filter(item=>!item.blocked);
+    const ordinary=this.listPending(worker,{batch:true}).filter(item=>!item.blocked);
+    const ready=this.refillRows(worker,ordinary);
     const free_lanes=this.freeLanes(subject,worker,laneCapacity,claimCapacity);
     const reservedId=this.readyReservedLane(subject,worker,ready,laneCapacity,claimCapacity);
     const laneCredit=free_lanes+Number(!!reservedId);
-    return {ready,free_lanes,reservedId,...this.claimRoomWithinGap(subject,worker,laneCredit)};
+    return {ready,ready_queued:ordinary.length,free_lanes,reservedId,...this.claimRoomWithinGap(subject,worker,laneCredit)};
   }
   claimRoomWithinGap(subject,worker,laneCredit) {
     const gap_wait_ms=this.claimGapRemainingMs(null,subject,worker);
