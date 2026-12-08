@@ -231,14 +231,25 @@ async function acquire(s, parsed, ctl) {
   let previewRetries = 0;
   let priorSubmitUncertain = false;
   let conflictExhausted = false;
+  let definitiveConflictRid = null;
   const preparedByAttempt=new Map();
+  const clearDefinitiveConflict = rid => {
+    if (currentTurn(s, ctl) && ctl.pending?.rid === rid && ctl.pending.submission_pending) {
+      ctl.pending = null;
+      publishPending(s, ctl);
+    }
+  };
   for (let attempt = parsed.legacyAttempt ?? 1; attempt <= MAX_ATTEMPTS; attempt++) {
     ctl.abort.signal.throwIfAborted();
     const rid = attemptId(parsed.requestRoot, attempt);
     const row = await readRow(rid, undefined, true);
     if (row) {
       const storedHash = row.assignment.acp_brief_hash ?? sha256(withoutNote(row.assignment.brief ?? ''));
-      if (storedHash !== briefHash) throw new Refusal(`token ${parsed.requestRoot} was already used with a different brief`);
+      if (storedHash !== briefHash) {
+        // A definite conflict plus the competing, owner-readable row means this intent cannot attach.
+        if (definitiveConflictRid === rid && !priorSubmitUncertain) clearDefinitiveConflict(rid);
+        throw new Refusal(`token ${parsed.requestRoot} was already used with a different brief`);
+      }
       assertReadIntent(readIntent,row.assignment);
       if(isKeyedWithdrawal(row,rid)) throw withdrawalRefusal(rid);
       const prepared=preparedByAttempt.get(rid);
@@ -255,7 +266,10 @@ async function acquire(s, parsed, ctl) {
       if (ctl.correction && row.revises?.request_id !== ctl.correction.prior.rid) throw new Refusal('the stored work does not match the requested correction');
       if (ctl.correction && row.status === 'cancelled') throw new Refusal(`correction ${rid} was withdrawn; no new work was submitted`);
       if (row.status === 'cancelled' && !conflictExhausted) continue;
-      if (row.status === 'cancelled') throw new Refusal('request conflict persisted after the submit retry budget', 'adapter_error');
+      if (row.status === 'cancelled') {
+        clearDefinitiveConflict(rid);
+        throw new Refusal('request conflict persisted after the submit retry budget', 'adapter_error');
+      }
       return { root: parsed.requestRoot, rid, attempt, briefHash, admission: attachedAdmission(row),
         ...(row.revises?.request_id ? { revises: row.revises.request_id } : {}),
         ...(expected?{continuing:expected}:{}),...(attachment?{decisionAttachment:attachment}:{}),...(ctl.followup?{follows:ctl.followup.prior}:{}),
@@ -265,6 +279,7 @@ async function acquire(s, parsed, ctl) {
     // On the last conflict still reread once: the same brief may already exist.
     if (conflictExhausted) {
       if(priorSubmitUncertain) throw unconfirmedSubmit();
+      clearDefinitiveConflict(rid);
       throw new Refusal('request conflict persisted after the submit retry budget', 'adapter_error');
     }
     const status = ctl.initialStatus??await call('/status', null);
@@ -360,6 +375,7 @@ async function acquire(s, parsed, ctl) {
     }
     catch (e) {
       if (e.message === 'request_id conflict') {
+        if (e.http_status === 409 && !priorSubmitUncertain) definitiveConflictRid = rid;
         if (priorSubmitUncertain || submitRetries >= SUBMIT_RETRIES) conflictExhausted = true;
         else submitRetries++;
         attempt--; continue;
@@ -434,22 +450,28 @@ function trackBuild(s, row) {
   if (!isBuild(withoutNote(row.assignment?.brief ?? '')) || !art?.artifact_id || !art.size) return;
   s.builds = [...(s.builds ?? []).filter(b => b.rid !== row.request_id), { rid: row.request_id, artifact_id: art.artifact_id, observed: false }].slice(-MAX_TRACKED_BUILDS);
 }
-async function reportPresentPatches(s, ctl) {
-  // The detector marks its inputs. Keep persisted entries intact until notify succeeds.
-  const observed = await detectPresentPatches((s.builds ?? []).map(b => ({ ...b })), s.cwd, {
+async function reportPresentPatches(s, queue) {
+  // The detector marks its input objects. Keep durable records unchanged until the notice is accepted.
+  const builds = (s.builds ?? []).map(build => ({ ...build }));
+  const observed = await detectPresentPatches(builds, s.cwd, {
     fetchPatch: b => adminArtifact(P.socket, b.artifact_id, tokenFor(b.rid)),
     onError: (b, e) => log(`patch observation for ${b.rid} failed: ${e.message}`),
   });
   if (!observed.length) return;
-  ctl.observations.push(observed);
+  const noticed = builds.filter(build => observed.includes(build.rid));
+  queue('agent_message_chunk', `worker: patch for ${observed.join(', ')} matches the working tree; no owner decision recorded.\n\n`, noticed);
 }
-async function flushPresentPatches(s, ctl, say) {
-  for (const observed of ctl.observations.splice(0)) {
-    if (!currentTurn(s, ctl) || ctl.cancelled) return;
-    if (!await say('agent_message_chunk', `worker: patch for ${observed.join(', ')} matches the working tree; no owner decision recorded.\n\n`)) return;
-    if (!currentTurn(s, ctl)) return;
-    s.builds = (s.builds ?? []).filter(b => !observed.includes(b.rid));
-    saveSession(s);
+
+async function flushPatchObservations(s, ctl, say) {
+  for (const [type, message, noticed] of ctl.observations.splice(0)) {
+    if (ctl.cancelled || !currentTurn(s, ctl)) return;
+    if (!await say(type, message) || !currentTurn(s, ctl)) continue;
+    const builds = s.builds ?? [];
+    const remaining = builds.filter(build => !noticed.some(item => item.rid === build.rid && item.artifact_id === build.artifact_id));
+    if (remaining.length !== builds.length) {
+      s.builds = remaining;
+      saveSession(s);
+    }
   }
 }
 
@@ -654,7 +676,7 @@ async function runTurn(s, ctl, text, say, client) {
     const waitLine = !attached && ctl.pending.expectedWaitLine && !['break', 'no_live_subscription'].includes(admission?.worker_state)
       ? `\n${ctl.pending.expectedWaitLine}` : '';
     await say('agent_message_chunk', `Work ${ctl.pending.rid}${attached ? ': re-attached' : ''}${ctl.correction ? ` corrects ${ctl.correction.prior.rid}` : ''}. Admission: ${line}${contextLine}${waitLine}\n\n`);
-    await flushPresentPatches(s, ctl, say);
+    await flushPatchObservations(s, ctl, say);
     // A local interruption leaves the submitted work running. Only a scoped withdrawal changes its authority.
     if (ctl.cancelled) {
       if (ctl.withdrawWork) ctl.cancelDone = Promise.resolve(ctl.cancelDone).then(() => cancelPending(s, ctl));
@@ -977,7 +999,15 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
       throw acp.RequestError.invalidRequest(null, `prompt already active. ${correction}`);
     }
     const ctl = s.ctl = { abort: new AbortController(), cancelled: false, cancelDone: null, pending: null, hostTaskId: params._meta?.delegatedTaskId ?? null, promptRequestId: requestId, generation: s.generation = (s.generation ?? 0) + 1 };
-    const say = (type, text) => !currentTurn(s, ctl) ? Promise.resolve(false) : client.notify(acp.methods.client.session.update, { sessionId: s.id, update: { sessionUpdate: type, content: { type: 'text', text } } }).then(() => true, () => false);
+    const say = async (type, text) => {
+      if (!currentTurn(s, ctl)) return false;
+      try {
+        await client.notify(acp.methods.client.session.update, { sessionId: s.id, update: { sessionUpdate: type, content: { type: 'text', text } } });
+        return true;
+      } catch {
+        return false;
+      }
+    };
     let lock;
     try {
       lock = await lockSession(s.id);
@@ -1072,7 +1102,7 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
         return { stopReason: 'end_turn' };
       }
       ctl.observations = [];
-      await reportPresentPatches(s, ctl);
+      await reportPresentPatches(s, (...notice) => { ctl.observations.push(notice); });
       if (ctl.cancelled) {
         if (ctl.withdrawWork) {
           await Promise.race([cancelPending(s, ctl), sleep(CANCEL_CLEANUP_MS)]);
@@ -1087,7 +1117,7 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
       turn.catch(() => {});
       try { outcome = await Promise.race([turn, cancelled]); }
       catch (e) {
-        await flushPresentPatches(s, ctl, say);
+        await flushPatchObservations(s, ctl, say);
         if (ctl.cancelled) outcome = { cancelled: true };
         else if (e instanceof Refusal) {
           const data={};

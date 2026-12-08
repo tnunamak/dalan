@@ -24,7 +24,8 @@ import { safeRequesterAdvice } from '../src/requester-advice.mjs';
   // Use the entire runTurn block, ending at its next top-level declaration.
   const turnStart = source.indexOf('function currentTurn(');
   const next = source.indexOf('\nasync function ', source.indexOf('\n}', source.indexOf('async function runTurn(')) + 2);
-  const exact = slice('async function flushPresentPatches(', '// ---------------------------------------------------------------- the turn') + slice('function storedRepositoryContext(', '\nfunction admissionText(') + slice('const attachedAdmission =', '\nasync function resultText(') + source.slice(turnStart, next);
+  const exact = slice('async function flushPatchObservations(', '\n// ---------------------------------------------------------------- the turn') +
+    slice('function storedRepositoryContext(', '\nfunction admissionText(') + slice('const attachedAdmission =', '\nasync function resultText(') + source.slice(turnStart, next);
   const parsed = { brief: 'fixture brief', requestRoot: 'fixture_req', priority: 'normal', requirements: [] };
   const row = { status: 'queued', execution: 'none', assignment: { brief: parsed.brief, acp_brief_hash: 'fixture hash' } };
   const repositoryContext = 'Fixture requester repository context.';
@@ -34,7 +35,7 @@ import { safeRequesterAdvice } from '../src/requester-advice.mjs';
   const response = new Promise(resolve => { returnSubmit = resolve; });
   const runTurn = runInNewContext(exact + '\nrunTurn', {
     Date, Buffer, MAX_ATTEMPTS: 2, MAX_EXPIRIES: 2, VALID_MS: 60000, SUBMIT_RETRIES: 0, SUBMIT_DEADLINE_MS: 100,
-    IN_FLIGHT_CAP: 2, WORKER: 'fixture', CONTINUE_PROMPT: 'continue', parsePrompt: () => parsed,
+    IN_FLIGHT_CAP: 2, WORKER: 'fixture', CONTINUE_PROMPT: 'continue', isContinuation: text => text.trim().replace(/\s+/g, ' ') === 'continue', parsePrompt: () => parsed,
     explicitReadIntent, parseNativeFollow, sha256: () => 'fixture hash', withoutNote: value => value, attemptId: root => root,
     readRow: async () => committed ? row : null, readRowOrThrow: async () => row,
     bridgeRefusal: () => null, withExpectedWait: ack => ack,
