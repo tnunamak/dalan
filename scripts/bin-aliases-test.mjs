@@ -1,3 +1,5 @@
+// It runs each command that package.json names.
+'dalan-test: reads sources found at run time';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
