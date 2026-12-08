@@ -5,14 +5,14 @@ import {fetchForPublicHost} from '../src/test-support/public-host-fetch.mjs';
 const fetch=fetchForPublicHost('dot-bridge.example.test');
 
 // Pin the serialized advertised tools, including field order, descriptions and annotations.
-// Modern T3 catalogs use the 90-second wait bound; non-T3 and frozen legacy hashes stay unchanged.
+// Current profiles deliberately advertise worker patch guidance; frozen legacy hashes are unchanged.
 const hashes={
-  'stable/t3-0':'6bcc72c368bba25f527267e870c3c1efba46e39cfb5a1b4cda54ab260252ce86',
-  'stable/t3-1':'460b0f36d8d9554a9f933e2629b996d8a051514848ef8a9b370674ba936e244e',
-  'questions-v1/t3-0':'85a2cef06394b35249156ccc1bf8c3b07e24e03cf821c3a5115daf681c792a22',
-  'questions-v1/t3-1':'cd9704984318b60ff845a5b38d553191125faf707aca6f4695b4c0c96c45bae5',
-  'protocol-v0/t3-0':'a7dff975bf96b3cb6fb0436ae3c597db5543e6cb4cca5b9874f551f2e88f0b12',
-  'protocol-v0/t3-1':'285a609615b623870c525616456a52c28ab698c7cf1679c1fa3be28dcf680fd8',
+  'stable/t3-0':'88459f606f4ad5fe1b9cfe57e1a8ac5adf4ad342e7b73a31f9491253e6254640',
+  'stable/t3-1':'6ab21d4b6768e3bfed28bdd04d0582f127e212d9cd76ded1560e819589ac58a5',
+  'questions-v1/t3-0':'4ea8e890cfe0db50109a2e945a171a7a58a0fa38b7724d07ca0452815074d50c',
+  'questions-v1/t3-1':'3ca69f4e423471f6787de3fce64f1ae97450a41663abb8ffb99083019d484708',
+  'protocol-v0/t3-0':'ecf57f6f56e5d73c093b9726f09c013d7fe36d6caec28c6a6eb3eea5f1662c91',
+  'protocol-v0/t3-1':'5fb982caee7e3a20be2e3bee0c23c694046a6333cfd993e8182791dcf1aac582',
   'legacy-v46/t3-0':'0cbbaf9ab90346d0e06fb1413f62f8e834cd6d61010a48b52d3c6e2b2d8d3cbc',
   'legacy-v46/t3-1':'0cbbaf9ab90346d0e06fb1413f62f8e834cd6d61010a48b52d3c6e2b2d8d3cbc',
 };

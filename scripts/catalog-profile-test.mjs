@@ -76,9 +76,9 @@ try {
     .map(([name,tools])=>[name,createHash('sha256').update(encode(tools)).digest('hex')]));
   console.log('native tools/list',JSON.stringify(catalogHashes));
   assert.deepEqual(catalogHashes,{
-    stable:'566e52e16c2d99c1b71a798999623e88593a0c319170d8e8839f2545e9955967',
-    questions:'92d0b1463853cd7a569d7e39b6ae625fdbcb38c461bb882d02098610361e5bc9',
-    batch:'3831db0a44cef061ede33884762e70d2e9f893a7f806763aad1e1952474bfb13',
+    stable:'eff759742ca7080bd12dcdc73835ec0bb17a2d2d92a16cc114208fc577cf237c',
+    questions:'0dbcf86f4694c0ad196d9166b43056085f38a704a0b9206fb5c6f1dfece60960',
+    batch:'f3a699f4a64b725a4f71db8339105df0821d8e712ea824e69fda818eb286db6c',
   });
   const strict=await start('protocol-v0'),strictCatalog=await snapshot(strict);
   assert(strictCatalog.tools.tools.some(tool=>tool.name==='renew_claim'));
