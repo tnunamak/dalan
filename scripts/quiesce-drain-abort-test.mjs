@@ -16,7 +16,8 @@ const entered=path.join(home,'dispatch-entered');
 const preload=path.join(home,'quiesce-preload.mjs');
 // Test-only loader: hold one admitted synthetic RPC before its tool body. No
 // production test switch or timer threshold is needed.
-const hook=`async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,registryDefinition=null) {
+const dispatchSignature="async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,registryDefinition=null,handoffStartMs=null) {";
+const hook=`${dispatchSignature}
   if(name==='progress'&&a.note==='owned barrier'){
     const fs=await import('node:fs/promises');
     await fs.writeFile(${JSON.stringify(entered)},'admitted');
@@ -31,7 +32,7 @@ registerHooks({load(url,context,next){
   const result=next(url,context);
   if(!url.endsWith('/src/server.mjs'))return result;
   const source=typeof result.source==='string'?result.source:Buffer.from(result.source).toString('utf8');
-  const anchor='async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,registryDefinition=null) {';
+  const anchor=${JSON.stringify(dispatchSignature)};
   if(!source.includes(anchor))throw new Error('quiesce fixture lost its dispatch seam');
   return {...result,source:source.replace(anchor,${JSON.stringify(hook)})};
 }});

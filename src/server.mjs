@@ -35,7 +35,7 @@ import {resolveContinuingWorker} from './workers.mjs';
 import { parsePublishGrant } from './publication-authority.mjs';
 import { parseWorkerRuns, parseWorkerSession } from './worker-runs.mjs';
 import { boundWorkerPinChecks, workerCheckReadiness } from './worker-check-pin.mjs';
-import { Store, HANDOFF_ACQUISITION_PREFIX, QUESTION_PURPOSES, PROVIDER_REFUSAL, nonterminalOutcome, validateProtocol, loadRedeliveryLimits, resumeNudge, pausedClaimMessage } from './store.mjs';
+import { Store, HANDOFF_ACQUISITION_PREFIX, HANDOFF_START_MS, QUESTION_PURPOSES, PROVIDER_REFUSAL, nonterminalOutcome, validateProtocol, loadRedeliveryLimits, resumeNudge, pausedClaimMessage } from './store.mjs';
 import {createArtifactDownloadGuard,protocolArtifactChunk} from './protocol-artifact-commands.mjs';
 import { sendWebhook, validSecret } from './webhooks.mjs';
 import { checkAlerts, publishAlert, redactNote } from './alerts.mjs';
@@ -1005,15 +1005,16 @@ function notifyStalePrCancellation(requestId) {
   }
 }
 // Abandon claims whose lease ran out (Store.sweepStaleLeases): the row is requeued and its lane is free.
-function sweepStaleLeases() {
-  const ids=store.sweepStaleLeases();
-  const idle=[],hard=[];
+function sweepStaleLeases(options) {
+  const ids=store.sweepStaleLeases(20,options);
+  const idle=[],hard=[],unstarted=[];
   for(const id of ids) {
-    const claim=store.db.prepare('SELECT run_timeout_ms,claimed_at,lease_deadline_at FROM claims WHERE request_id=?').get(id);
+    const claim=store.db.prepare('SELECT run_timeout_ms,claimed_at,lease_deadline_at,worker FROM claims WHERE request_id=?').get(id);
     const hardDeadline=claim?.run_timeout_ms!=null&&Date.parse(claim.lease_deadline_at)>=Date.parse(claim.claimed_at)+claim.run_timeout_ms;
-    (hardDeadline?hard:idle).push(id);
+    (claim&&store.handoffLapsed(id,claim.worker)?unstarted:hardDeadline?hard:idle).push(id);
     phaseTrace.expired(id);
   }
+  if(unstarted.length) log({kind:'handoff_start_expired',count:unstarted.length,request_ids:unstarted});
   if(idle.length) log({kind:'claims_lease_expired',count:idle.length,request_ids:idle});
   if(hard.length) log({kind:'claims_run_deadline_reached',count:hard.length,request_ids:hard});
   return ids;
@@ -1243,7 +1244,7 @@ const finishNextGuidance=next=>batchClaimProfile?batchGuidance:`Claim ${next[0].
 // connection checks, one claim per job. The claim carries acquisition_id handoff-<finished claim_id>, so a repeated
 // finish gets the same job back, and a second finish by the same claimant name, which would otherwise count as an
 // exact retry of the first claim, is refused that job and takes the next one.
-// The claim starts on a short idle lease: the worker's finish_handoff.idle_lease_ms (workers.mjs, at most 2 minutes).
+// A grant must record a start by the shorter of the configured idle window and HANDOFF_START_MS.
 const HANDOFF_POLL_MS=500,HANDOFF_MAX_ATTEMPTS=5;
 const nap=(ms,signal)=>new Promise(resolve=>{
   const done=()=>{clearTimeout(timer);signal?.removeEventListener('abort',done);resolve();};
@@ -1262,6 +1263,7 @@ async function handOffNextJob(args) {
 }
 
 const pollHandoffsInFlight=new Map();
+const handoffReplay=(row,store)=>({request_id:row.request_id,claim_id:row.claim_id,epoch:row.epoch,lease_expires_at:store.leaseExpiresAt(row),replay:true});
 async function handOffOnPoll(principal,connectionId,freeSlots,signal) {
   const {worker,subject}=principal;
   const setting=workers.workers.get(worker)?.finishHandoff;
@@ -1269,14 +1271,17 @@ async function handOffOnPoll(principal,connectionId,freeSlots,signal) {
       (!principal.local&&(!principal.builtin||!connectionId||!store.connectionIsLive(connectionId)))||
       signal?.aborted||quiescing()||store.paused()) return null;
   const key=JSON.stringify([worker,subject,connectionId]);
-  if(pollHandoffsInFlight.has(key)) return pollHandoffsInFlight.get(key);
+  if(pollHandoffsInFlight.has(key)) {
+    const offer=await pollHandoffsInFlight.get(key);
+    return offer?.grant?{replay:{...offer.grant,replay:true}}:offer;
+  }
   const offer=async()=>{
     const pending=store.db.prepare(`SELECT c.* FROM claims c JOIN assignments a USING(request_id)
+      JOIN pending_handoff_starts p ON p.request_id=c.request_id AND p.claim_id=c.claim_id AND p.epoch=c.epoch
       WHERE c.worker=? AND c.subject=? AND c.connection_id IS ? AND c.state='active'
-        AND c.acquisition_id LIKE 'handoff-%' AND a.status='claimed' AND a.cancelled_at IS NULL
-        AND c.first_workspace_tool_at IS NULL AND c.last_progress_at IS NULL
+        AND a.status='claimed' AND a.cancelled_at IS NULL
       ORDER BY +c.claimed_at,c.rowid`).all(worker,subject,connectionId).find(c=>!store.leaseExpired(c));
-    if(pending) return {request_id:pending.request_id,claim_id:pending.claim_id,lease_expires_at:store.leaseExpiresAt(pending)};
+    if(pending) return {replay:handoffReplay(pending,store)};
     const pickup=batchRoom(principal,freeSlots);
     if(pickup.next<=0||phaseTrace.handoffBackingOff(worker)) return null;
     const next=pickup.ready.find(row=>!store.handoffLapsed(row.request_id,worker));
@@ -1284,8 +1289,8 @@ async function handOffOnPoll(principal,connectionId,freeSlots,signal) {
     try {
       const grant=await tool('claim',{request_id:next.request_id,claimant:worker,
         acquisition_id:`${HANDOFF_ACQUISITION_PREFIX}poll-${randomUUID()}`,lease_ms:store.handoffWorkingLeaseMs(worker)},
-        principal,undefined,signal);
-      return grant?.claim_id?{request_id:grant.request_id,claim_id:grant.claim_id,lease_expires_at:grant.lease_expires_at}:null;
+        principal,undefined,signal,null,null,Math.min(HANDOFF_START_MS,setting.idleLeaseMs??Infinity));
+      return grant?.claim_id?{grant:{request_id:grant.request_id,claim_id:grant.claim_id,lease_expires_at:grant.lease_expires_at}}:null;
     } catch(error) {
       log({kind:'poll_handoff_error',worker,reason:redactNote(String(error?.message??error))});
       return null;
@@ -1299,28 +1304,29 @@ async function handOffOnPoll(principal,connectionId,freeSlots,signal) {
 // Returns {jobs}, {empty,waited_ms} or {} (no handoff: the caller keeps the old hint). Never throws: the finish is stored.
 // A finish hands over up to maxJobs claimed jobs, never more than the free lanes: the first claim is keyed handoff-<claim_id>,
 // the others handoff-<claim_id>-n<n>, so a repeated finish gets the same jobs back and takes no more.
-async function runHandoff({principal,requestId,claimId,waitMs,maxJobs=1,maxNewJobs=maxJobs,idleLeaseMs,lease,onlyWhenEmpty=false,recoverOnly=false,signal}) {
+async function runHandoff({principal,requestId,claimId,waitMs,maxJobs=1,maxNewJobs=maxJobs,idleLeaseMs,onlyWhenEmpty=false,recoverOnly=false,signal}) {
   const jobs=[]; // claimed so far: an error after a claim must still report it, or the job idles until its lease ends
   try {
     const {worker,subject}=principal;
     const held=store.db.prepare('SELECT claimant FROM claims WHERE request_id=? AND claim_id=?').get(requestId,claimId);
     if(!held) return {};
-    const base=`${HANDOFF_ACQUISITION_PREFIX}${claimId}`,lease_ms=lease==='working'?store.handoffWorkingLeaseMs(worker):Math.min(idleLeaseMs,store.limits.leaseMs);
+    const base=`${HANDOFF_ACQUISITION_PREFIX}${claimId}`,lease_ms=store.handoffWorkingLeaseMs(worker);
+    const startMs=Math.min(HANDOFF_START_MS,idleLeaseMs??Infinity);
+    const connectionId=principal.builtin?(principal.connection_id??''):null;
+    const replay=row=>row.state==='active'&&row.status==='claimed'&&row.cancelled_at===null&&
+      row.connection_id===connectionId&&store.mayAct(worker,row.request_id)&&!store.leaseExpired(row)?handoffReplay(row,store):null;
     const acquisitionFor=n=>n===0?base:`${base}-n${n}`;
     const claim=async(next,acquisition_id)=>{
       try {
-        const job=await tool('claim',{request_id:next,claimant:held.claimant,acquisition_id,lease_ms},principal,undefined,signal);
+        const job=await tool('claim',{request_id:next,claimant:held.claimant,acquisition_id,lease_ms},principal,undefined,signal,null,null,startMs);
         return job&&typeof job.error!=='string'&&job.claim_id?{...job,already_claimed:true}:null;
       } catch { return null; }
     };
     // A repeated finish gets back the jobs its first reply carried. A job that is gone (finished, expired) is not replaced:
     // this finish already had its handoff.
     const ids=Array.from({length:maxJobs},(_,n)=>acquisitionFor(n));
-    const priors=store.db.prepare(`SELECT c.request_id,c.state,c.acquisition_id,a.status FROM claims c JOIN assignments a USING(request_id) WHERE c.worker=? AND c.subject=? AND c.acquisition_id IN (${ids.map(()=>'?').join(',')}) ORDER BY +c.claimed_at,c.rowid`).all(worker,subject,...ids);
-    if(priors.length) {
-      for(const prior of priors) { const job=prior.state==='active'&&prior.status==='claimed'?await claim(prior.request_id,prior.acquisition_id):null; if(job) jobs.push(job); }
-      return jobs.length?{jobs}:{};
-    }
+    const priors=store.db.prepare(`SELECT c.*,a.status,a.cancelled_at FROM claims c JOIN assignments a USING(request_id) WHERE c.worker=? AND c.subject=? AND c.acquisition_id IN (${ids.map(()=>'?').join(',')}) ORDER BY +c.claimed_at,c.rowid`).all(worker,subject,...ids);
+    if(priors.length) return {replays:priors.map(replay).filter(Boolean)};
     if(recoverOnly) return {};
     const started=Date.now(),tried=new Set();
     let sawQueued=false;
@@ -1339,14 +1345,10 @@ async function runHandoff({principal,requestId,claimId,waitMs,maxJobs=1,maxNewJo
         for(let fresh=pick(free_lanes);fresh.length&&tried.size<HANDOFF_MAX_ATTEMPTS+maxNewJobs;) {
           // A claim that errored after it committed leaves a grant under this slot's key. Settle that grant first: take it
           // (an exact retry returns it) or stop. Never claim a different job against an unsettled slot.
-          const slot=acquisitionFor(jobs.length),stuck=store.db.prepare('SELECT request_id,state FROM claims WHERE worker=? AND subject=? AND acquisition_id=?').get(worker,subject,slot);
+          const slot=acquisitionFor(jobs.length),stuck=store.db.prepare('SELECT c.*,a.status,a.cancelled_at FROM claims c JOIN assignments a USING(request_id) WHERE c.worker=? AND c.subject=? AND c.acquisition_id=?').get(worker,subject,slot);
           if(stuck) {
-            const job=stuck.state==='active'?await claim(stuck.request_id,slot):null;
-            if(!job) return jobs.length?{jobs}:{};
-            jobs.push(job); tried.add(stuck.request_id);
-            if(jobs.length>=maxNewJobs) return {jobs};
-            fresh=pick(store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity).free_lanes);
-            continue;
+            const prior=replay(stuck);
+            return {jobs,...(prior?{replays:[prior]}:{})};
           }
           if(signal?.aborted||(batchClaimProfile&&phaseTrace.handoffBackingOff(worker))) return jobs.length?{jobs}:{};
           tried.add(fresh[0].request_id);
@@ -1378,23 +1380,25 @@ async function finishReply(reply,{principal,requestId,claimId,signal}) {
     // A batch worker can opt into multiple successors with its normal working lease.
     // Short idle-lease handoffs still award only one fresh job.
     const workingBatch=batchClaimProfile&&setting.maxJobs>1&&setting.lease==='working';
-    const recoverOnly=batchClaimProfile&&(reply.duplicate===true||(setting.maxJobs>1&&!workingBatch));
+    const recoverOnly=reply.duplicate===true||(batchClaimProfile&&setting.maxJobs>1&&!workingBatch);
     // Poll refill can add the next job after a start. Preserve replay of earlier larger cohorts.
     const maxNewJobs=setting.onPoll?1:setting.maxJobs;
-    const {jobs,empty,waited_ms}=await handOffNextJob({principal,requestId,claimId,waitMs:setting.waitMs,maxJobs:setting.maxJobs,maxNewJobs,idleLeaseMs:setting.idleLeaseMs,lease:setting.lease,onlyWhenEmpty:setting.onlyWhenEmpty,recoverOnly,signal}),job=jobs?.[0];
+    const {jobs,replays,empty,waited_ms}=await handOffNextJob({principal,requestId,claimId,waitMs:setting.waitMs,maxJobs:setting.maxJobs,maxNewJobs,idleLeaseMs:setting.idleLeaseMs,onlyWhenEmpty:setting.onlyWhenEmpty,recoverOnly,signal}),job=jobs?.[0];
     log({kind:'finish_handoff',request_id:requestId,next_request_id:job?.request_id??null,jobs:jobs?.length??0,result:job?'claimed':empty?'empty':'none',waited_ms:waited_ms??0});
     const {next_queued,next_action,...rest}=reply;
+    const recovered=replays?.length?{handoff_replays:replays}:{};
     if(job) {
       const offers=jobs.map(j=>`${j.request_id} (lease ends ${j.lease_expires_at})`).join(', ');
       const guidance=`Already claimed for you: ${offers}. ${batchClaimProfile?'Use next_action only for additional work.':'Do not call claim again.'} Use the supplied claim_id and send progress before its lease expires to renew to the normal working lease. Start the offered work now in this turn and call finish for each job when done.`;
       if(setting.maxJobs>1) {
         const handoff_claims=jobs.map(({request_id,claim_id,lease_expires_at})=>({request_id,claim_id,lease_expires_at}));
         const grants=workingBatch?jobs.map(grant=>({...compactClaimGrant(grant),already_claimed:true})):jobs;
-        return {handoff_claims,...rest,next_job:grants[0],next_jobs:grants,guidance:
+        return {handoff_claims,...recovered,...rest,next_job:grants[0],next_jobs:grants,guidance:
           'Start every handed job that you can work now. Send its own progress before a long check, using the matching request and claim IDs in handoff_claims. '+guidance};
       }
-      return {...rest,next_job:job,guidance};
+      return {...recovered,...rest,next_job:job,guidance};
     }
+    if(replays?.length)return {...recovered,...rest,guidance:'These are replays of existing grants already held, not new handoffs.'};
     const pausedAfterWait=pausedReply();
     if(pausedAfterWait) return pausedAfterWait;
     if(empty) return {...rest,queue_empty:true,waited_ms,guidance:batchClaimProfile?`Nothing was handed off. ${batchGuidance}`:waited_ms>=1000?`No job was queued for ${Math.round(waited_ms/1000)} seconds. Nothing is claimed for you. End this run; a new assignment wakes you.`:'No job is queued. Nothing is claimed for you. End this run; a new assignment wakes you.'};
@@ -1577,7 +1581,7 @@ async function trackRestartEffect(run) {
 }
 
 // Record the call on the claim it names (one UPDATE); a thrown error or a structured {error} result is kept as the last tool error.
-async function tool(name,a,principal,notifyMeta,signal,batchMode=null,registryDefinition=null) {
+async function tool(name,a,principal,notifyMeta,signal,batchMode=null,registryDefinition=null,handoffStartMs=null) {
   if(!registryDefinition&&!toolNames.has(name)) throw new Error('unknown tool');
   if(sealing()||(quiescing()&&toolAnnotations[name]?.readOnlyHint!==true&&
     !(restartPhase==='draining'&&drainingHeldTools.has(name)))) {
@@ -1590,7 +1594,7 @@ async function tool(name,a,principal,notifyMeta,signal,batchMode=null,registryDe
       !holdsLiveGrant(principal.worker,a.request_id,a.claimant,principal.subject,a.acquisition_id)) {
       assertRepoAllowed(principal.worker,store.get(a.request_id).assignment);
     }
-    const result=await dispatchTool(name,a,principal,notifyMeta,signal,batchMode,registryDefinition);
+    const result=await dispatchTool(name,a,principal,notifyMeta,signal,batchMode,registryDefinition,handoffStartMs);
     if(typeof result?.error==='string') error=redactNote(result.error);
     else error=skippedCheckActivity(name,result);
     const worked=(name==='read_file'&&typeof result?.text==='string'&&result.text.length>0)||
@@ -1650,7 +1654,7 @@ function withClaimErrorAdvice(result,args,principal,recovery) {
     structuredContent:{...result.structuredContent,...detail,...room,guidance}};
 }
 
-async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,registryDefinition=null) {
+async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,registryDefinition=null,handoffStartMs=null) {
   const t3Audit=(t3Tools.has(name)||notifyTools.has(name))?await loadT3Audit():null;
   if(t3Audit) t3Audit.admitT3Audit(store.db,principal.worker,principal.subject);
   if(!registryDefinition) store.recordWorkerCall(principal.subject,toolNames.has(name)?name:'unknown',principal.worker);
@@ -1751,6 +1755,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
   if(strictJob&&catalogProfile!=='protocol-v0') throw new Error('protocol jobs require DALAN_CATALOG_PROFILE=protocol-v0');
   if(strictJob)store.assertProtocolAvailable(a.request_id);
   sweepExpired();
+  if(name==='claim'||name==='list_pending')store.sweepStaleLeases(20,{handoffsOnly:true,worker});
   // Strict commands validate authority, replay and revision in their transaction.
   // The legacy implicit touch would mutate activity before a rejected CAS.
   const touchedLease=!strictJob&&typeof a.request_id==='string'&&typeof a.claim_id==='string'&&store.hasAssignment(a.request_id)
@@ -1774,7 +1779,8 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       catch(e) { if(e instanceof RegistryError) throw new Error(e.message.startsWith(e.code)?e.message:`${e.code}: ${e.message}`); throw e; }
     }
     case 'list_pending': {
-      const handed=await handOffOnPoll(principal,connectionId,a.free_slots,signal);
+      const handoff=await handOffOnPoll(principal,connectionId,a.free_slots,signal),handed=handoff?.grant;
+      const replayed=handoff?.replay?{handoff_replays:[handoff.replay]}:{};
       const {free_lanes,worker_max_claims,reserved_request_id}=store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
       const pickup=batchClaimProfile?batchRoom(principal,a.free_slots,handed?1:0):null;
       const pickupIds=pickup?new Set(pickup.ready.slice(0,maxBatchPull).map(row=>row.request_id)):null;
@@ -1799,7 +1805,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       }
       const next=claims_accepted&&!batchClaimProfile?store.nextQueued(free_lanes,null,worker,{reservedId:reserved_request_id??null}):{};
       const claimsNote=claims_accepted?'':quiescing()?restartQuiesceText:'Claims are paused (temporary): do not claim now; call list_pending again later and claim once claims_accepted is true.';
-      return {assignments,policy_work:policyPage(worker),attention:store.attention(subject,worker),free_lanes,...(handed?{handoff_claims:[handed]}:{}),...(worker_max_claims===undefined?{}:{worker_max_claims}),claims_accepted,...(claims_accepted&&reserved_request_id?{reserved_request_id}:{}),...(claims_accepted?next:{next_action:claimsNote}),guidance};
+      return {assignments,policy_work:policyPage(worker),attention:store.attention(subject,worker),free_lanes,...(handed?{handoff_claims:[handed]}:{}),...replayed,...(worker_max_claims===undefined?{}:{worker_max_claims}),claims_accepted,...(claims_accepted&&reserved_request_id?{reserved_request_id}:{}),...(claims_accepted?next:{next_action:claimsNote}),guidance};
     }
     case 'claim': {
       if(Object.hasOwn(a,'next')) {
@@ -1850,7 +1856,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         const idleLease=a.heartbeat_ms===undefined?a.lease_ms:Math.min(a.heartbeat_ms*3,a.lease_ms??store.limits.leaseMs);
         assertNewWorkOpen();
         mark('grant_transaction');
-        const claimed=store.claim(requestId,claimant,subject,claimCapacity,preflight,worker,a.acquisition_id,idleLease,ctx,principal.builtin?(principal.connection_id??''):null,batchMode,a.run_timeout_ms);
+        const claimed=store.claim(requestId,claimant,subject,claimCapacity,preflight,worker,a.acquisition_id,idleLease,ctx,principal.builtin?(principal.connection_id??''):null,batchMode,a.run_timeout_ms,handoffStartMs);
         mark('prepare_reply');
         const grant=store.db.prepare('SELECT * FROM claims WHERE request_id=?').get(requestId);
         if(!retry) phaseTrace.claimed({requestId,worker,subject,claimId:claimed.claim_id,handoff:String(a.acquisition_id??'').startsWith(HANDOFF_ACQUISITION_PREFIX),createdAt:store.db.prepare('SELECT created_at FROM assignments WHERE request_id=?').get(requestId)?.created_at});

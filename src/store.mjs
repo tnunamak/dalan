@@ -102,10 +102,10 @@ export function validateProtocol(value) {
 
 const questionError=(code,message)=>Object.assign(new Error(`${code}: ${message}`),{code});
 // A purpose other than clarification marks a question only a human may answer. SQLite cannot change a CHECK in place, so the schema 67 list below is the whole set.
-// A claim made by a finish handoff starts on a short idle lease: a job handed to a session that never touches it returns to the queue
-// after the worker's finish_handoff.idle_lease_ms (default 2 minutes). The holder's first call on it (any call, `get` included) moves it to the worker's configured lease (or HANDOFF_WORK_LEASE_MS), the lease
+// A bridge handoff starts with a separate short deadline. Observing or replaying the grant never starts it.
+// A fenced start restores its working lease (worker cap or HANDOFF_WORK_LEASE_MS), the lease
 // it ran under before the idle phase existed. The claim's acquisition_id carries the prefix, so the Store needs no extra column.
-export const HANDOFF_ACQUISITION_PREFIX='handoff-', HANDOFF_WORK_LEASE_MS=600000;
+export const HANDOFF_ACQUISITION_PREFIX='handoff-', HANDOFF_WORK_LEASE_MS=600000, HANDOFF_START_MS=90000;
 export const PROVIDER_REFUSAL='refused_by_provider';
 
 // Text recognition is for the terminal report, not a source of routing or capability authority.
@@ -1244,6 +1244,10 @@ export class Store {
       CREATE TABLE IF NOT EXISTS offer_start_evidence(
         request_id TEXT PRIMARY KEY REFERENCES assignments(request_id) ON DELETE CASCADE,
         epoch INTEGER NOT NULL, at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS pending_handoff_starts(
+        request_id TEXT PRIMARY KEY REFERENCES assignments(request_id) ON DELETE CASCADE,
+        claim_id TEXT NOT NULL, epoch INTEGER NOT NULL
       );`);
       this.db.exec(`CREATE TABLE IF NOT EXISTS admission_reservations(
         worker TEXT PRIMARY KEY, request_id TEXT NOT NULL UNIQUE REFERENCES assignments(request_id) ON DELETE CASCADE,
@@ -2250,10 +2254,13 @@ export class Store {
       key:ctx.key,expectedRevision:ctx.revision,operation:ctx.operation,args:ctx.args},mutate,
       {leaseCapMs:this.workerClaimLeaseCap(worker)});
   }
-  setClaimDeadlineInTransaction(id,leaseMs,runTimeoutMs=null) {
-    const claim=this.db.prepare('SELECT last_claim_activity_at,claimed_at FROM claims WHERE request_id=?').get(id);
+  setClaimDeadlineInTransaction(id,leaseMs,runTimeoutMs=null,handoffStartMs=null) {
+    const claim=this.db.prepare('SELECT claim_id,epoch,last_claim_activity_at,claimed_at FROM claims WHERE request_id=?').get(id);
     const activity=Date.parse(claim?.last_claim_activity_at??this.stamp());
-    const deadline=Math.min(activity+leaseMs,runTimeoutMs===null?Infinity:Date.parse(claim.claimed_at)+runTimeoutMs);
+    const deadline=Math.min(activity+leaseMs,handoffStartMs===null?Infinity:activity+handoffStartMs,
+      runTimeoutMs===null?Infinity:Date.parse(claim.claimed_at)+runTimeoutMs);
+    this.db.prepare('DELETE FROM pending_handoff_starts WHERE request_id=?').run(id);
+    if(handoffStartMs!==null)this.db.prepare('INSERT INTO pending_handoff_starts VALUES(?,?,?)').run(id,claim.claim_id,claim.epoch);
     if(!protocolNat(deadline))protocolError('invalid_lease');
     this.db.prepare('UPDATE claims SET lease_deadline_at=?,lease_boot_id=?,lease_deadline_monotonic_ms=?,run_timeout_ms=? WHERE request_id=?')
       .run(iso(deadline),this.leaseBootId,this.monotonicDeadlineFor(deadline),runTimeoutMs,id);
@@ -2728,9 +2735,7 @@ export class Store {
     const c=this.liveHeldClaim(id,claimId,subject,worker);
     if(!c)return false;
     authorize?.(c);
-    // The first call on an idle handoff claim starts the work: it moves to the working lease once. Later
-    // keepalives only record activity; only real work calls renew a claim (recordSuccessfulClaimWork).
-    if(this.handoffWorkLeaseMs(c)!==null) { const deadline=this.refreshClaimActivity(id,claimId); return deadline!==null&&deadline>this.leaseExpiresAt(c); }
+    // Reads and exact retries are observations, even before a handoff starts.
     this.observeClaimActivity(id,claimId);
     return false;
   }
@@ -2760,7 +2765,11 @@ export class Store {
   }
   refreshClaimActivity(id,claimId) {
     const at=this.stamp(), claim=this.db.prepare('SELECT lease_ms,worker,acquisition_id,claimed_at,run_timeout_ms FROM claims WHERE request_id=? AND claim_id=?').get(id,claimId);
-    const leaseMs=Math.min(this.handoffWorkLeaseMs(claim)??claim?.lease_ms??this.limits.leaseMs,this.workerClaimLeaseCap(claim?.worker));
+    if(this.db.prepare('SELECT 1 FROM pending_handoff_starts WHERE request_id=? AND claim_id=?').get(id,claimId)) {
+      this.observeClaimActivity(id,claimId);
+      return null;
+    }
+    const leaseMs=Math.min(claim?.lease_ms??this.limits.leaseMs,this.workerClaimLeaseCap(claim?.worker));
     const deadline=Math.min(Date.parse(at)+leaseMs,claim.run_timeout_ms==null?Infinity:Date.parse(claim.claimed_at)+claim.run_timeout_ms);
     if(this.isProtocolJob(id)) {
       this.db.prepare('UPDATE claims SET last_claim_activity_at=? WHERE request_id=? AND claim_id=?').run(at,id,claimId);
@@ -2775,12 +2784,19 @@ export class Store {
     const cap=this.workerClaimLeaseCap(worker);
     return Math.min(this.limits.leaseMs,Number.isFinite(cap)?cap:HANDOFF_WORK_LEASE_MS);
   }
-  // The working lease for a handoff claim that is still on its idle lease, else null (every other claim keeps its own lease_ms).
-  handoffWorkLeaseMs(claim) {
-    if(!claim?.acquisition_id?.startsWith(HANDOFF_ACQUISITION_PREFIX)) return null;
-    const working=this.handoffWorkingLeaseMs(claim.worker);
-    // Claims that began on the working lease do not need promotion.
-    return claim.lease_ms<working?working:null;
+  handoffAwaitingStart(claim) {
+    return !!this.db.prepare('SELECT 1 FROM pending_handoff_starts WHERE request_id=? AND claim_id=? AND epoch=?')
+      .get(claim.request_id,claim.claim_id,claim.epoch);
+  }
+  startHandoff(claim) {
+    if(this.leaseExpired(claim))return false;
+    const started=this.db.prepare('DELETE FROM pending_handoff_starts WHERE request_id=? AND claim_id=? AND epoch=?')
+      .run(claim.request_id,claim.claim_id,claim.epoch).changes>0;
+    if(started) {
+      this.refreshClaimActivity(claim.request_id,claim.claim_id);
+      this.lifecycle(claim.request_id,'working','system','handoff_started',claim);
+    }
+    return started;
   }
   // The active, unexpired claim this worker holds under claimId, or null. A missing or expired claim is left to the caller's own error.
   liveHeldClaim(id,claimId,subject,worker) {
@@ -2805,8 +2821,7 @@ export class Store {
     this.markNotesSeen(id,subject,worker);
     // The initial holder's get proves activity on this claim. After reclaim, a request ID alone cannot
     // distinguish a delayed get from the previous epoch. Those reads need the current claim ID.
-    if(this.handoffWorkLeaseMs(claim)!==null&&!this.leaseExpired(claim)) this.refreshClaimActivity(id,claim.claim_id);
-    else if(claim.epoch===1&&!this.leaseExpired(claim)) this.observeClaimActivity(id,claim.claim_id);
+    if(claim.epoch===1&&!this.leaseExpired(claim)) this.observeClaimActivity(id,claim.claim_id);
     return true;
   }); }
   // Unfenced: for callers that already proved the holder inside their own claim transaction (exact retry, resume). `get` uses markNotesSeenByHolder.
@@ -2820,6 +2835,7 @@ export class Store {
     this.db.prepare("UPDATE claims SET tool_calls=tool_calls+1,last_tool=?,last_tool_at=?,last_tool_error=?,first_workspace_tool_at=CASE WHEN ? THEN COALESCE(first_workspace_tool_at,?) ELSE first_workspace_tool_at END WHERE request_id=? AND subject=? AND worker=? AND state='active'").run(tool,at,error===null?null:String(error).slice(0,200),workspace?1:0,at,id,subject,worker);
     if(workspace&&error===null&&claimId===claim.claim_id&&!this.leaseExpired(claim)&&
        ['read_file','apply_patch','run_check'].includes(tool)) {
+      this.startHandoff(claim);
       const first=this.db.prepare(`INSERT INTO offer_start_evidence VALUES(?,?,?)
         ON CONFLICT(request_id) DO UPDATE SET epoch=excluded.epoch,at=excluded.at
         WHERE excluded.epoch>offer_start_evidence.epoch`).run(id,claim.epoch,at);
@@ -2836,9 +2852,14 @@ export class Store {
     const a=Store.toolActivity(c), t=x=>x.slice(11,19)+'Z';
     return `lease_expired: ${a.tool_calls} call${a.tool_calls===1?'':'s'}${a.last_tool?`, last ${a.last_tool} at ${t(a.last_tool_at)}`:''}${a.first_workspace_tool_at?`, first workspace tool at ${t(a.first_workspace_tool_at)}`:', no workspace tool'}${a.last_tool_error?`, last error: ${a.last_tool_error.slice(0,80)}`:''}`;
   }
-  // A handed claim that lapsed with no call on it but the claim itself (reason "lease_expired: 1 call, last claim at ..."): the
-  // worker did not take the job when it was pushed to it. A finish does not push that row again while that is its latest abandon; the worker claims it from its own list, and a later claim that ended another way clears it.
-  handoffLapsed(id,worker) { const last=this.db.prepare("SELECT actor,reason FROM lifecycle_events WHERE request_id=? AND worker=? AND type='abandoned' ORDER BY id DESC LIMIT 1").get(id,worker); return last?.actor==='system'&&last.reason?.startsWith('lease_expired: 1 call, last claim at ')===true; }
+  // Do not automatically offer an unstarted handoff again; an ordinary claim from the queue clears this evidence.
+  handoffLapsed(id,worker) {
+    return !!this.db.prepare(`SELECT 1 FROM claims c
+      WHERE c.request_id=? AND c.worker=? AND c.state='abandoned' AND c.abandon_reason='handoff_start_expired'
+      AND EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=c.request_id AND e.worker=c.worker
+        AND e.claim_id=c.claim_id AND e.epoch=c.epoch AND e.actor='system'
+        AND e.type='abandoned' AND e.reason='handoff_start_expired')`).get(id,worker);
+  }
   failureFields(id) {
     const a=this.db.prepare(`SELECT a.status,a.cancelled_reason,r.outcome,r.summary,r.result,
       EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='check_failed') check_failed,
@@ -3543,7 +3564,7 @@ export class Store {
   }
   claimIdleMs(c) { return this.nowMs()-Date.parse(c.last_claim_activity_at??c.claimed_at); }
   // A running check is one long tool call: the claim is busy while it runs, so it is never idle (a resume would fence it).
-  isIdleClaim(c) { const limit=this.resumeIdleMs(); return limit>0&&this.leaseExpired(c)&&this.claimIdleMs(c)>=limit&&!this.db.prepare("SELECT 1 FROM check_jobs WHERE request_id=? AND status='running' LIMIT 1").get(c.request_id); }
+  isIdleClaim(c) { const limit=this.resumeIdleMs(); return limit>0&&!this.handoffAwaitingStart(c)&&this.leaseExpired(c)&&this.claimIdleMs(c)>=limit&&!this.db.prepare("SELECT 1 FROM check_jobs WHERE request_id=? AND status='running' LIMIT 1").get(c.request_id); }
   // This worker's expired claims, eligible only after verified host cessation.
   idleClaims(worker) {
     if(this.resumeIdleMs()<=0) return [];
@@ -3798,11 +3819,7 @@ export class Store {
       note:'The prior lease expired. Call claim(request_id, claimant, acquisition_id) to request a new epoch after old host work has verifiably stopped. Read progress and owner notes with get first.'}));
     if(handoffExclusions!==null) {
       const eligible=resumes.filter(row=>!row.blocked&&row.request_id!==reservedId&&
-        !handoffExclusions.has(row.request_id)&&!this.handoffLapsed(row.request_id,worker)).filter(row=>{
-        const c=this.db.prepare("SELECT acquisition_id,tool_calls,last_tool FROM claims WHERE request_id=? AND worker=? AND state='active'").get(row.request_id,worker);
-        return !(c?.acquisition_id?.startsWith(HANDOFF_ACQUISITION_PREFIX)&&
-          (c.tool_calls===0||(c.tool_calls===1&&c.last_tool==='claim')));
-      });
+        !handoffExclusions.has(row.request_id)&&!this.handoffLapsed(row.request_id,worker));
       return [...eligible,...displayed].slice(0,50);
     }
     return [...resumes,...messages,...displayed].sort((a,b)=>Number(!!a.blocked)-Number(!!b.blocked)||reserveOrder(a,b)||
@@ -3907,7 +3924,7 @@ export class Store {
     } catch(error) { throw this.destinationConfigurationError(id,error); }
     if(digest!==approval.snapshot.connections_digest)throw refuse('Claim retry refused: the approved connection set changed.');
   }
-  claim(id,claimant,subject='local-principal',capacity=1,preflight=null,worker='dot',acquisitionId=null,leaseMs=this.limits.leaseMs,ctx=null,connectionId=null,batchMode=null,runTimeoutMs=null) {
+  claim(id,claimant,subject='local-principal',capacity=1,preflight=null,worker='dot',acquisitionId=null,leaseMs=this.limits.leaseMs,ctx=null,connectionId=null,batchMode=null,runTimeoutMs=null,handoffStartMs=null) {
     const requestedLeaseMs=arguments[7]??null;
     const claim=this.destinationOutcome(this.transaction(()=>{
       if(batchMode==='queued') {
@@ -3917,11 +3934,11 @@ export class Store {
       if(batchMode==='retry'&&!this.isExactClaimRetry(this.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id),claimant,subject,acquisitionId)) throw new Error('batch grant no longer live');
       return this.isProtocolJob(id)
         ?this.protocolClaimInTransaction(id,claimant,subject,capacity,preflight,worker,acquisitionId,leaseMs,ctx?{...ctx,requestedLeaseMs}:ctx,connectionId)
-        :this.claimInTransaction(id,claimant,subject,capacity,preflight,worker,acquisitionId,leaseMs,connectionId,runTimeoutMs,batchMode);
+        :this.claimInTransaction(id,claimant,subject,capacity,preflight,worker,acquisitionId,leaseMs,connectionId,runTimeoutMs,batchMode,handoffStartMs);
     }));
     return nonterminalOutcome(id,{...claim,...this.heartbeatForHeldClaim(id,claim.claim_id,worker)});
   }
-  claimInTransaction(id,claimant,subject='local-principal',capacity=1,preflight=null,worker='dot',acquisitionId=null,leaseMs=this.limits.leaseMs,connectionId=null,runTimeoutMs=null,batchMode=null) {
+  claimInTransaction(id,claimant,subject='local-principal',capacity=1,preflight=null,worker='dot',acquisitionId=null,leaseMs=this.limits.leaseMs,connectionId=null,runTimeoutMs=null,batchMode=null,handoffStartMs=null) {
     if(!this.db.isTransaction)protocolError('transaction_required');
     leaseMs=this.cappedClaimLeaseMs(leaseMs,worker);
     if(runTimeoutMs!==null&&(!Number.isSafeInteger(runTimeoutMs)||runTimeoutMs<1||runTimeoutMs>this.limits.leaseMs)) throw new Error('invalid run_timeout_ms');
@@ -3952,7 +3969,7 @@ export class Store {
     if(old && (old.state!=='active' || this.leaseExpired(old))) this.assertRegrantReady(old);
     if(takeover&&old.subject===subject&&this.isIdleClaim(old)) {
       this.assertClaimGap(id,subject,worker);
-      return this.rotateIdleClaim(old,a,claimant,subject,worker,acquisitionId,leaseMs,connectionId,runTimeoutMs,batchMode);
+      return this.rotateIdleClaim(old,a,claimant,subject,worker,acquisitionId,leaseMs,connectionId,runTimeoutMs,batchMode,handoffStartMs);
     }
     if(takeover) {
       if(!this.leaseExpired(old)&&old.subject===subject&&this.resumeIdleMs()>0) throw new Error(JSON.stringify({error:'claim_busy',message:`Request ${id}: another run of this worker holds it and is active; pick other work or retry after its lease expires. This affects only ${id}.`,request_id:id}));
@@ -3971,14 +3988,19 @@ export class Store {
     this.assertClaimGap(id,subject,worker,active);
     this.recordPrPreflight(id,'claim',JSON.parse(a.payload),preflight,!!old);
     if(preflight) this.clearPrClaimMismatch(id,preflight);
-    if(takeover) { const why=Store.expirySummary(old); this.db.prepare("UPDATE claims SET state='abandoned',abandoned_at=?,abandon_reason=? WHERE request_id=?").run(this.stamp(),why,id); this.lifecycle(id,'abandoned','system',why,old); this.laneFreed(); }
+    if(takeover) {
+      const unstarted=this.handoffAwaitingStart(old),why=unstarted?'handoff_start_expired':Store.expirySummary(old);
+      this.db.prepare("UPDATE claims SET state='abandoned',abandoned_at=?,abandon_reason=? WHERE request_id=?").run(this.stamp(),why,id);
+      this.lifecycle(id,'abandoned','system',why,old);
+      this.laneFreed();
+    }
     const claimId=`claim_${randomUUID()}`;
     const claimedAt=this.stamp(), seen=this.db.prepare('SELECT COALESCE(max(sequence),0) n FROM owner_notes WHERE request_id=?').get(id).n;
     if(old) {
       this.db.prepare("UPDATE claims SET claimant=?,claim_id=?,claimed_at=?,subject=?,last_claim_activity_at=?,last_seen_note_seq=?,last_progress_at=NULL,epoch=epoch+1,state='active',abandoned_at=NULL,abandon_reason=NULL,tool_calls=0,last_tool=NULL,last_tool_at=NULL,last_tool_error=NULL,first_workspace_tool_at=NULL,last_successful_work_at=NULL,lane_key=?,acquisition_id=?,lease_ms=?,connection_id=? WHERE request_id=?").run(claimant,claimId,claimedAt,subject,claimedAt,seen,laneKey,acquisitionId,leaseMs,connectionId??null,id);
       this.rebindClaim(id,claimId);
     } else this.db.prepare('INSERT INTO claims(request_id,claimant,claim_id,claimed_at,subject,last_claim_activity_at,last_seen_note_seq,worker,lane_key,lane_scope,acquisition_id,lease_ms,connection_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id,claimant,claimId,claimedAt,subject,claimedAt,seen,worker,laneKey,laneScope,acquisitionId,leaseMs,connectionId??null);
-    this.setClaimDeadlineInTransaction(id,leaseMs,runTimeoutMs);
+    this.setClaimDeadlineInTransaction(id,leaseMs,runTimeoutMs,handoffStartMs);
     if(a.status==='queued') {
       this.recordPassedOver(id,worker);
       this.db.prepare("UPDATE assignments SET eligible_since=NULL WHERE target_worker=? AND status='queued' AND request_id<>? AND eligible_since IS NOT NULL").run(worker,id);
@@ -3994,7 +4016,7 @@ export class Store {
   // transaction, so a run still alive under the old claim_id is refused on its next call (claim_superseded). Worktree and sealed
   // uploads move with it (rebindClaim). Lifecycle: a 'claimed' event with reason 'resume' (not counted as a new admission; the
   // event type list is closed, so no 'resumed' type). The previous epoch and the idle time go to the progress history.
-  rotateIdleClaim(old,a,claimant,subject,worker,acquisitionId,leaseMs=this.limits.leaseMs,connectionId=null,runTimeoutMs=null,batchMode=null) {
+  rotateIdleClaim(old,a,claimant,subject,worker,acquisitionId,leaseMs=this.limits.leaseMs,connectionId=null,runTimeoutMs=null,batchMode=null,handoffStartMs=null) {
     this.assertRegrantReady(old);
     this.assertLiveConnection(old.request_id,worker,connectionId);
     const id=old.request_id, idleS=Math.floor(this.claimIdleMs(old)/1000);
@@ -4003,7 +4025,7 @@ export class Store {
     const destinationRefusal=this.destinationAdmissionInTransaction(id);
     if(destinationRefusal)return destinationRefusal;
     this.assertNoUncertainDelivery(id);
-    const {claimId,at,epoch}=this.startNextEpoch(old,claimant,acquisitionId,leaseMs,connectionId,runTimeoutMs);
+    const {claimId,at,epoch}=this.startNextEpoch(old,claimant,acquisitionId,leaseMs,connectionId,runTimeoutMs,handoffStartMs);
     this.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)').run(id,`[bridge] run resumed: epoch ${old.epoch} lease expired after ${idleS}s without activity; epoch ${epoch} continues under a new claim`,at,worker);
     this.markBatchGrant(id,acquisitionId,batchMode);
     this.lifecycle(id,'claimed',`worker:${subject}`,'resume',{claim_id:claimId,epoch,worker});
@@ -4018,13 +4040,13 @@ export class Store {
   assertAttachmentRecipientQualified(id) {
     if(hasLocalAttachment(this.db,id))throw Object.assign(new Error('attachment_recipient_unavailable'),{code:'attachment_recipient_unavailable'});
   }
-  startNextEpoch(old,claimant,acquisitionId,leaseMs,connectionId,runTimeoutMs=null) {
+  startNextEpoch(old,claimant,acquisitionId,leaseMs,connectionId,runTimeoutMs=null,handoffStartMs=null) {
     this.assertAttachmentRecipientQualified(old.request_id);
     const id=old.request_id, claimId=`claim_${randomUUID()}`, at=this.stamp(), epoch=old.epoch+1;
     if(!this.isProtocolJob(id))this.assertUnstartedClaimRoom(old.subject,old.worker,id);
     const seen=this.db.prepare('SELECT COALESCE(max(sequence),0) n FROM owner_notes WHERE request_id=?').get(id).n;
     this.db.prepare("UPDATE claims SET claimant=?,claim_id=?,claimed_at=?,last_claim_activity_at=?,last_seen_note_seq=?,last_progress_at=NULL,epoch=?,tool_calls=0,last_tool=NULL,last_tool_at=NULL,last_tool_error=NULL,first_workspace_tool_at=NULL,last_successful_work_at=NULL,acquisition_id=?,lease_ms=?,connection_id=? WHERE request_id=?").run(claimant,claimId,at,at,seen,epoch,acquisitionId,leaseMs,connectionId??null,id);
-    this.setClaimDeadlineInTransaction(id,leaseMs,runTimeoutMs);
+    this.setClaimDeadlineInTransaction(id,leaseMs,runTimeoutMs,handoffStartMs);
     this.rebindClaim(id,claimId);
     return {claimId,at,epoch};
   }
@@ -4059,15 +4081,17 @@ export class Store {
     if(fence && (a.status!=='claimed'||!old||old.claim_id!==fence.claim_id||old.epoch!==fence.epoch||
       old.lease_deadline_at!==fence.lease_deadline_at||old.lease_boot_id!==fence.lease_boot_id||
       old.lease_deadline_monotonic_ms!==fence.lease_deadline_monotonic_ms||
-      !this.leaseExpired(old)||this.heldAfterStart(old))) return null;
+      !this.leaseExpired(old)||(!this.handoffAwaitingStart(old)&&this.heldAfterStart(old)))) return null;
     this.assertNoUncertainDelivery(id);
     const at=this.stamp();
     const expired=reason==='lease_expired'&&this.leaseExpired(old);
-    if(reason==='lease_expired') reason=Store.expirySummary(old);
+    const unstarted=expired&&this.handoffAwaitingStart(old);
+    if(reason==='lease_expired') reason=unstarted?'handoff_start_expired':Store.expirySummary(old);
     this.db.prepare("UPDATE claims SET state='abandoned',abandoned_at=?,abandon_reason=? WHERE request_id=?").run(at,reason,id);
     this.db.prepare("UPDATE assignments SET status='queued',reserve_hold=0 WHERE request_id=?").run(id);
     this.lifecycle(id,'detach',actor,reason,old,{scope:`claim:${old.claim_id}@${old.epoch}`,outcome:'done'});
     this.lifecycle(id,'abandoned',actor,reason,old);
+    this.db.prepare('DELETE FROM pending_handoff_starts WHERE request_id=? AND claim_id=? AND epoch=?').run(id,old.claim_id,old.epoch);
     this.lifecycle(id,'queued',actor,'requeued',null);
     if(this.isProtocolJob(id)) {
       this.advanceProtocolRevisionInTransaction(id);
@@ -4344,8 +4368,12 @@ export class Store {
     this.recordClaimDenials(id,note,worker);
     this.db.prepare('UPDATE claims SET last_progress_at=? WHERE request_id=? AND claim_id=? AND epoch=?').run(at,id,claim.claim_id,claim.epoch);
     if(question&&!protocol)this.db.prepare('UPDATE claims SET last_successful_work_at=? WHERE request_id=? AND claim_id=?').run(at,id,claim.claim_id);
-    if(question||protocol||(handoff?this.hasRecentClaimWork(claim):substantive&&previous?.trim()!==text))this.refreshClaimActivity(id,claim.claim_id);
-    else this.observeClaimActivity(id,claim.claim_id);
+    // An explicit start/progress report is meaningful; dispatcher telemetry is not.
+    const started=(!note.startsWith('dispatched_at=')||question)&&this.startHandoff(claim);
+    if(!started) {
+      if(question||protocol||(handoff?this.hasRecentClaimWork(claim):substantive&&previous?.trim()!==text))this.refreshClaimActivity(id,claim.claim_id);
+      else this.observeClaimActivity(id,claim.claim_id);
+    }
     const isBlocker=blocker||/^\s*(?:BLOCKED:|QUESTION:)/im.test(note);
     this.lifecycle(id,question?'waiting':progressType(note,blocker),`worker:${subject}`,question?`question:ask:${question.questionId}`:null,claim);
     if(isBlocker) {
@@ -4673,10 +4701,14 @@ export class Store {
   // passed while the bridge was down or draining does not requeue work the worker may still be running. A claim touched since
   // the start has no grace. A claim with an uncertain delivery waits for reconcile.
   // Returns the abandoned request ids.
-  sweepStaleLeases(limit=20) {
+  sweepStaleLeases(limit=20,{handoffsOnly=false,worker=null}={}) {
     const done=[];
-    const stale=this.db.prepare("SELECT c.request_id,c.claim_id,c.epoch,c.worker,c.lease_ms,c.lease_deadline_at,c.lease_boot_id,c.lease_deadline_monotonic_ms,c.claimed_at,c.last_claim_activity_at,COALESCE(c.last_claim_activity_at,c.claimed_at) activity FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active'").all()
-      .filter(c=>!this.heldAfterStart(c))
+    const stale=this.db.prepare(`SELECT c.*,COALESCE(c.last_claim_activity_at,c.claimed_at) activity,
+      p.request_id IS NOT NULL AS handoff_pending FROM claims c JOIN assignments a USING(request_id)
+      LEFT JOIN pending_handoff_starts p ON p.request_id=c.request_id AND p.claim_id=c.claim_id AND p.epoch=c.epoch
+      WHERE a.status='claimed' AND c.state='active'${handoffsOnly?' AND p.request_id IS NOT NULL AND c.worker=?':''}`)
+      .all(...(handoffsOnly?[worker]:[]))
+      .filter(c=>c.handoff_pending||!this.heldAfterStart(c))
       .filter(c=>this.leaseExpired(c)).sort((a,b)=>a.activity<b.activity?-1:1).slice(0,limit);
     for(const {request_id,claim_id,epoch,lease_deadline_at,lease_boot_id,lease_deadline_monotonic_ms} of stale) {
       try {

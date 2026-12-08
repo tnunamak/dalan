@@ -235,7 +235,8 @@ await check('default idle resume distinguishes acquisitions, preserves busy stat
       const noteSeq=boundary.store.db.prepare('SELECT max(sequence) n FROM owner_notes WHERE request_id=?').get(id).n;
       boundary.advance(age);
       const retried=boundary.store.claim(id,'dot','owner',6,null,'dot',acquisition);
-      const persisted=boundary.store.db.prepare('SELECT claim_id,epoch,acquisition_id,last_claim_activity_at,last_seen_note_seq FROM claims WHERE request_id=?').get(id);
+      // isIdleClaim needs the same full, request-scoped row as its production callers.
+      const persisted=boundary.store.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id);
       assert.equal(retried.claim_id,first.claim_id,`${label} retry at ${age}ms changed the grant`);
       assert.equal(retried.epoch,first.epoch); assert.equal(retried.duplicate,true); assert.equal(retried.resumed,undefined);
       assert.equal(persisted.claim_id,first.claim_id); assert.equal(persisted.epoch,1);

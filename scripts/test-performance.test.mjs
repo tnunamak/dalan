@@ -182,3 +182,68 @@ test('hosted shards cover every original ordinal once, including identical comma
   assert.deepEqual(planHostedTestShards(source, timings, 16).matrix.include.length, 4);
   assert.throws(() => planHostedTestShards(source, timings, 0), /invalid test shard count/);
 });
+
+for (const {name, mode, cached, staleIndex, expected} of [
+  {name: 'a warm policy install', mode: 'policy', cached: 'package', expected: ['plan:strace', 'offline:strace', 'install:strace']},
+  {name: 'warm shard installs', mode: 'shard', cached: 'package', expected: [
+    'plan:strace', 'offline:strace', 'install:strace', 'plan:golang-go', 'offline:golang-go', 'install:golang-go',
+  ]},
+  {name: 'a cache miss on a current image index', mode: 'policy', expected: [
+    'plan:strace', 'offline:strace', 'download:strace', 'install:strace',
+  ]},
+  {name: 'a rejected archive on an old image index', mode: 'policy', cached: 'invalid archive', staleIndex: true, expected: [
+    'plan:strace', 'offline:strace', 'download:strace', 'update', 'plan:strace', 'download:strace', 'install:strace',
+  ]},
+]) {
+  test('test-tool cache handles ' + name, {skip:process.platform !== 'linux'}, t => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'test-tool-cache-'));
+    t.after(() => rmSync(dir, {recursive:true, force:true}));
+    const bin = path.join(dir, 'bin');
+    const archives = path.join(dir, 'apt-archives');
+    const log = path.join(dir, 'calls');
+    mkdirSync(bin);
+    mkdirSync(archives);
+    if (cached) {
+      for (const pkg of ['strace', 'golang-go']) writeFileSync(path.join(archives, pkg + '_1%3a2_amd64.deb'), cached);
+    }
+    writeFileSync(path.join(bin, 'sudo'), '#!/bin/sh\nexec "$@"\n', {mode:0o755});
+    // Both apt entry points are stand-ins. No repository, package install or network is used.
+    writeFileSync(path.join(bin, 'apt-get'), `#!${process.execPath}
+const fs = require('node:fs');
+const path = require('node:path');
+const args = process.argv.slice(2);
+const log = process.env.APT_FIXTURE_LOG;
+const record = line => fs.appendFileSync(log, line + '\\n');
+if (args.includes('update')) {
+  record('update');
+  fs.writeFileSync(log + '.refreshed', '');
+  process.exit(0);
+}
+const name = args.at(-1);
+if (name === 'golang-go' && !args.includes('--reinstall')) process.exit(2);
+const file = name + '_1%3a2_amd64.deb';
+if (args.includes('--print-uris')) {
+  record('plan:' + name);
+  console.log("'file:/fixture/" + file + "' " + file + ' 7 SHA256:${hash('package')}');
+  process.exit(0);
+}
+const destination = args.find(arg => arg.startsWith('Dir::Cache::archives=')).split('=')[1];
+const target = path.join(destination, file);
+if (args.includes('--no-download')) {
+  record((args.includes('--download-only') ? 'offline:' : 'install:') + name);
+  process.exit(fs.existsSync(target) && fs.readFileSync(target, 'utf8') === 'package' ? 0 : 1);
+}
+if (!args.includes('--download-only')) process.exit(2);
+record('download:' + name);
+if (fs.existsSync(target)) process.exit(2);
+if (process.env.APT_FIXTURE_STALE === '1' && !fs.existsSync(log + '.refreshed')) process.exit(1);
+fs.writeFileSync(target, 'package');
+`, {mode:0o755});
+    execFileSync('bash', [path.join(import.meta.dirname, 'install-ci-test-tools.sh'), mode], {
+      env:{...process.env, PATH:[bin, '/usr/bin', '/bin'].join(path.delimiter), HOME:dir, TMPDIR:dir,
+        APT_FIXTURE_LOG:log, APT_FIXTURE_STALE:staleIndex ? '1' : '0'},
+    });
+    assert.deepEqual(readFileSync(log, 'utf8').trim().split('\n'), expected);
+    assert.equal(readFileSync(path.join(archives, 'strace_1%3a2_amd64.deb'), 'utf8'), 'package');
+  });
+}
