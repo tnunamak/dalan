@@ -504,5 +504,6 @@
   "node --test scripts/result-delivery-evidence.test.mjs scripts/legacy-result-ack-test.mjs",
   "node --test src/pin-offer-readiness.test.mjs src/work-timing.test.mjs",
   "node --test src/as-files.test.mjs",
-  "node --test src/worker-declared-idle.test.mjs"
+  "node --test src/worker-declared-idle.test.mjs",
+  "node --test src/uploaded-apply-patch.test.mjs"
 ]

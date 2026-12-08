@@ -1,0 +1,58 @@
+import { createHash } from 'node:crypto';
+
+const artifactName=/^art_[-\w]{8,128}$/;
+const sha=b=>createHash('sha256').update(b).digest('hex');
+
+// One derivation for legacy client upload aliases and the owner's global download ID.
+export const uploadedArtifactId=(requestId,claimId,name)=>
+  'art_'+sha(Buffer.from(JSON.stringify([requestId,claimId,name]))).slice(0,48);
+
+function reportedUploads(got) {
+  const report=got?.report,claim=got?.claim,assignment=got?.assignment;
+  if(got?.status!=='finished'||got.review||assignment?.execution_scope!=='implementation'||
+    assignment.paged_read_scope===true||report?.late||report?.request_id!==got.request_id||
+    !report?.claim_id||report.claim_id!==claim?.claim_id||!Number.isSafeInteger(claim?.epoch)||
+    !Array.isArray(assignment.inputs)||assignment.inputs.length!==1||
+    !/^[a-f0-9]{40}$/.test(report.workspace_evidence?.base_sha??assignment.inputs[0]?.base_sha??'')) return [];
+  const names=[...new Set(Array.from(String(report.result??'').matchAll(
+    /^Complete unified patch attached as (art_[-\w]{8,128})(?=[ \t(.,;:\r\n]|$)/gm
+  ),found=>found[1]))];
+  if(names.length>8) throw new Error('too many uploaded patch references in this report; inspect the attachments manually');
+  const rows=Array.isArray(got.artifacts)?got.artifacts:[];
+  const seen=new Set();
+  return names.flatMap(name=>{
+    const aliasId=uploadedArtifactId(got.request_id,report.claim_id,name);
+    // Owner /get lists sealed uploads by global ID; legacy upload rows omit kind.
+    const row=rows.find(item=>artifactName.test(item?.id??'')&&(item.id===aliasId||item.id===name)&&
+      (item.kind===undefined||item.kind==='upload')&&item.sealed!==false&&!item.inherited&&
+      item.origin_claim_id===report.claim_id&&item.origin_epoch===claim.epoch&&
+      Number.isSafeInteger(item.size)&&item.size>0&&item.size<=8*1024*1024&&/^[a-f0-9]{64}$/.test(item.sha256??''));
+    if(!row||seen.has(row.id)) return [];
+    seen.add(row.id);
+    return [{artifact_id:row.id,sha256:row.sha256,size:row.size,name}];
+  });
+}
+
+// Owner-initiated apply only. This never reserves, writes the checkout or publishes.
+export async function selectUploadedPatch(got,{fetch,parseFiles,allowsPath}) {
+  const candidates=reportedUploads(got), valid=[];
+  for(const artifact of candidates) {
+    const patch=Buffer.from(await fetch(artifact));
+    if(patch.length!==artifact.size||sha(patch)!==artifact.sha256)
+      throw new Error(`upload ${artifact.name} does not match the sealed report digest or size; not applied`);
+    let text;
+    try { text=new TextDecoder('utf-8',{fatal:true}).decode(patch); }
+    catch { continue; }
+    if(text.includes('\0')||!/^(?:diff --git |--- )/.test(text)||!/^@@ [-+]/m.test(text)) continue;
+    let files;
+    try { files=parseFiles(patch); }
+    catch { continue; }
+    if(!Array.isArray(files)||!files.length) continue;
+    if(allowsPath&&files.some(file=>!allowsPath(file)))
+      throw new Error(`upload ${artifact.name} touches paths outside the assignment; not applied`);
+    valid.push({artifact,patch});
+  }
+  if(valid.length>1) throw new Error('more than one uploaded patch; not applied: '+valid.map(({artifact})=>artifact.name).join(', '));
+  if(!valid.length&&candidates.length) throw new Error('no named sealed upload is a usable unified diff; inspect '+candidates.map(a=>a.name).join(', '));
+  return valid[0]??null;
+}
