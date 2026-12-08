@@ -247,6 +247,32 @@ const withdrawalHelpers=source.slice(withdrawalAt,withdrawalEnd);
   }
 }
 
+// Reopening a terminal keyed withdrawal can read only the original row; it must never acquire a replacement.
+{
+  const start=source.indexOf('\nasync function acquire(');
+  const end=source.indexOf('\nasync function resultText(',start);
+  assert.ok(start>=0&&end>start);
+  const rid='fixture_terminal_withdrawn',brief='A terminal fixture';
+  const row={request_id:rid,status:'cancelled',assignment:{brief},offer:{
+    state:'terminal',status:'cancelled',withdrawal_disposition:'withdrawn_while_queued',
+  }};
+  const reads=[],mutations=[];
+  const acquire=runInNewContext(withdrawalHelpers+source.slice(start,end)+'\nacquire',{
+    MAX_ATTEMPTS:3,Refusal:class extends Error {constructor(message,type){super(message);this.failure_type=type;}},
+    explicitReadIntent:()=>null,assertReadIntent:()=>{},withoutNote:value=>value,sha256:value=>value,
+    attemptId:(root,n)=>n===1?root:`${root}_r${n}`,
+    readRow:async id=>{reads.push(id);return id===rid?row:null;},
+    call:async route=>{mutations.push(route);throw new Error('Unexpected bridge call');},
+  });
+  for(let restart=0;restart<2;restart++) {
+    await assert.rejects(acquire({}, {root:rid,requestRoot:rid,brief}, {abort:new AbortController()}),
+      error=>error.failure_type==='owner_cancelled'&&error.message.includes(rid)&&error.message.includes('No replacement work was submitted'));
+  }
+  assert.deepEqual(reads,[rid,rid]);
+  assert.deepEqual(mutations,[]);
+  assert.equal(row.status,'cancelled');
+}
+
 // Stopping a running turn must survive Continue and a temporary cancel failure.
 for (const failFirst of [false, true]) {
   const start=source.indexOf('\nasync function withdrawSavedCancellation(');
