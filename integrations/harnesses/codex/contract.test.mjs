@@ -38,3 +38,30 @@ test('explicit native template leaves one second between the child and parent ma
   assert.match(files['.codex/agents/dalan.toml'],/at most 1800 seconds/);
   assert.match(codexFiles({sharedDir})['.codex/agents/dalan.toml'],/at most 300 seconds/);
 });
+
+test('one real-length queued wait qualifies; short, ambiguous and interrupted observations do not',async()=>{
+  const {codexHoldReceipt}=await import('./hold-receipt.mjs');
+  const clock_id='fixture-clock',request_id='fixture-job',call_id='wait-1';
+  const exportRows=rows=>rows.map(r=>JSON.stringify(r)).join('\n');
+  const rows=[
+    {event:'native_launch',tool:'spawn_agent',agent_type:'dalan',parent_id:'p',child_id:'c',clock_id},
+    {event:'offer_receipt',actor_id:'c',at_ms:10,request_id,subagent_id:'fixture-handle',clock_id},
+    {event:'mcp_wait_started',actor_id:'c',at_ms:20,tool:'dalan_wait',timeout_seconds:1800,child_budget_seconds:1830,
+      host_budget_seconds:1831,request_id,call_id,clock_id},
+    {event:'mcp_wait_ended',actor_id:'c',at_ms:1800020,observation:'bridge_timeout',job_state:'queued',request_id,call_id,clock_id},
+    {event:'native_terminal',actor_id:'p',child_id:'c',at_ms:1800021,status:'returned_pending',request_id,clock_id},
+    {event:'turn_coverage',actor_id:'c',complete:true,clock_id},
+    {event:'usage_total',actor_id:'p',source:'host-meter',total_tokens:15}
+  ];
+  const success=codexHoldReceipt(exportRows(rows));
+  assert.equal(success.qualified,true);assert.equal(success.elapsed_ms,1800000);assert.equal(success.wrapper_turns,0);
+  assert.deepEqual(success.usage,{parent:{tokens:15,source:'host-meter'},child:null});
+  for(const [timing,observation,status,want] of [[99,'bridge_timeout','returned_pending','short_hold'],
+    [99,'host_deadline','deadline','host_deadline'],[44,'interrupted','interrupted','interrupted'],
+    [1800020,'unknown','returned_pending','ambiguous']]){
+    assert.equal(codexHoldReceipt(exportRows(rows.map(r=>r.event==='mcp_wait_ended'?{...r,at_ms:timing,observation}:
+      r.event==='native_terminal'?{...r,status}:r))).disposition,want);
+  }
+  assert.throws(()=>codexHoldReceipt(exportRows([...rows,rows[0]])),/one native_launch/);
+  assert.throws(()=>codexHoldReceipt(exportRows(rows.map(r=>r.event==='mcp_wait_ended'?{...r,request_id:'foreign'}:r))),/original job/);
+});
