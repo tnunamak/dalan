@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { EventEmitter } from 'node:events';
+import { mock } from 'node:test';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
@@ -16,17 +17,25 @@ import './update-probe-unsettled-scratch-test.mjs';
 const unresponsiveChild = new EventEmitter();
 Object.assign(unresponsiveChild, { pid: 123, exitCode: null, signalCode: null, spawned: true, signals: [] });
 unresponsiveChild.kill = signal => { unresponsiveChild.signals.push(signal); return true; };
-let stopRaceTimer;
-const stopStarted = Date.now();
-const stopOutcome = await Promise.race([
-  stopChild(unresponsiveChild, { termTimeoutMs: 10, killTimeoutMs: 10 }),
-  new Promise(resolve => { stopRaceTimer = setTimeout(() => resolve(null), 100); }),
-]);
-clearTimeout(stopRaceTimer);
-assert.equal(stopOutcome, false, 'an unresponsive probe child must finish bounded shutdown without throwing');
-assert.deepEqual(unresponsiveChild.signals, ['SIGTERM', 'SIGKILL']);
-assert.equal(unresponsiveChild.listenerCount('close'), 0, 'stopChild must remove its close listener after the bounded wait');
-assert.ok(Date.now() - stopStarted < 100);
+mock.timers.enable({ apis: ['setTimeout'] });
+try {
+  const stopping = stopChild(unresponsiveChild, { termTimeoutMs: 10, killTimeoutMs: 10 });
+  assert.deepEqual(unresponsiveChild.signals, ['SIGTERM']);
+  mock.timers.tick(9);
+  await Promise.resolve();
+  assert.deepEqual(unresponsiveChild.signals, ['SIGTERM'], 'allow the full TERM grace before escalating');
+  mock.timers.tick(1);
+  await Promise.resolve();
+  assert.deepEqual(unresponsiveChild.signals, ['SIGTERM', 'SIGKILL']);
+  mock.timers.tick(9);
+  await Promise.resolve();
+  assert.equal(unresponsiveChild.listenerCount('close'), 1, 'the KILL wait still has a close listener');
+  mock.timers.tick(1);
+  assert.equal(await stopping, false, 'an unresponsive probe child must finish bounded shutdown without throwing');
+  assert.equal(unresponsiveChild.listenerCount('close'), 0, 'stopChild must remove its close listener after the bounded wait');
+} finally {
+  mock.timers.reset();
+}
 
 const termResponsiveChild = new EventEmitter();
 Object.assign(termResponsiveChild, { pid: 124, exitCode: null, signalCode: null, spawned: true, signals: [] });
