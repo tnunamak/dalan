@@ -28,7 +28,7 @@ try {
       let attempts=0;
       const rejected=Object.assign(new Error('receiver rejected request'),{notifyOutcome:'not_accepted'});
       await assert.rejects(ledger.send('worker','rejected','definite-rejection',async()=>{attempts++;throw rejected;}),/receiver rejected/);
-      await ledger.send('worker','rejected','definite-rejection',async()=>{attempts++;});
+      await ledger.send('worker','rejected','definite-rejection',async()=>{attempts++;return true;});
       assert.equal(attempts,2,'a definitely rejected publish releases its key for one retry');
     } finally {ledger.close();}
   }
@@ -46,6 +46,7 @@ try {
       assert.deepEqual(await ledger.send('worker','message',mode,async key=>{
         publishes++;
         assert.equal(key,pending[0].key_sha256,'retries keep the receiver idempotency key');
+        return true;
       }),{notified:true});
       assert.equal(publishes,mode==='crash-after-accept'?0:1,
         'confirmed delivery is cached; confirmed non-delivery can retry once');
@@ -60,12 +61,12 @@ try {
 
     const key='retained-after-a-day';
     let published=0;
-    await ledger.send('worker','same body',key,async()=>{published++;});
+    await ledger.send('worker','same body',key,async()=>{published++;return true;});
     const savedNow=Date.now;
     try {
       Date.now=()=>savedNow()+30*24*60*60*1000;
       const reopened=new NotifyLedger(db);
-      try { await reopened.send('worker','same body',key,async()=>{published++;}); }
+      try { await reopened.send('worker','same body',key,async()=>{published++;return true;}); }
       finally {reopened.close();}
     } finally {Date.now=savedNow;}
     assert.equal(published,1,'a wall-clock jump and restart cannot prune a delivered idempotency key');

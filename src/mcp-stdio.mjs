@@ -209,17 +209,24 @@ function runCli(args, { input, timeoutMs = 60_000, env = process.env, signal } =
     let child;
     try { child = spawn(process.execPath, [CLI, ...args, '--json'], { env, stdio: ['pipe', 'pipe', 'pipe'] }); }
     catch { resolve({ code: null, termination: 'exec_failed' }); return; }
-    let stdout = '', stderr = '', done = false;
+    let stdout = '', stderr = '', done = false, timedOut = false, closeTimer;
+    const onStdout = chunk => { stdout += chunk; };
+    const onStderr = chunk => { stderr += chunk; };
     const abort=()=>{finish({code:null,termination:'aborted'});child.kill('SIGTERM');};
-    const finish = value => { if (!done) { done = true; clearTimeout(timer); signal?.removeEventListener('abort',abort); resolve(value); } };
+    const finish = value => {
+      if(done) return;
+      done=true;clearTimeout(timer);clearTimeout(closeTimer);signal?.removeEventListener('abort',abort);
+      child.stdout.off('data',onStdout);child.stderr.off('data',onStderr);resolve(value);
+    };
     const timer = setTimeout(() => {
-      finish({ code: null, termination: 'deadline', timeoutMs });
-      child.kill('SIGKILL');
+      timedOut=true;
+      try { child.kill('SIGKILL'); } catch { /* Wait briefly for the stream close. */ }
+      if(!done) closeTimer=setTimeout(()=>finish({code:null,termination:'deadline',timeoutMs,stdout,stderr}),1500);
     }, timeoutMs);
-    child.stdout.on('data', chunk => { stdout += chunk; });
-    child.stderr.on('data', chunk => { stderr += chunk; });
-    child.on('error', () => finish({ code: null, termination: 'exec_failed' }));
-    child.on('close', (code, signal) => finish({ code, signal, stdout, stderr }));
+    child.stdout.on('data', onStdout);
+    child.stderr.on('data', onStderr);
+    child.on('error', () => { if(!timedOut) finish({code:null,termination:'exec_failed'}); });
+    child.on('close', (code, signal) => finish({code,signal,stdout,stderr,...(timedOut?{termination:'deadline',timeoutMs}:{})}));
     child.stdin.on('error', () => {});
     signal?.addEventListener('abort',abort,{once:true});
     if(signal?.aborted)abort();else child.stdin.end(input ?? '');
@@ -236,13 +243,13 @@ export function cliError(run, label, requestId) {
   const context={action:label,requestId,mutation};
   if(run.termination==='aborted')return {isError:true,value:{code:'wait_interrupted',request_id:requestId,
     status:'pending',cancellation_requested:false,error:'Only this wait was interrupted. Recover the original Dalan request.'}};
-  if (run.termination === 'deadline') {
+  const body=(run.code===null&&run.termination!=='deadline')?undefined:lastJsonLine(run.stderr??'')??lastJsonLine(run.stdout??'');
+  if (run.termination === 'deadline' && (!mutation || !body)) {
     return { isError: true, value: { ...requesterTransportFields(context), code:'cli_deadline', error:`dalan ${label} did not answer within ${Math.round(run.timeoutMs / 1000)}s`, retryable: !mutation } };
   }
   if (run.termination === 'exec_failed') {
     return { isError: true, value: { ...requesterTransportFields(context,{mayHaveReachedBridge:false}), code:'cli_exec_failed', retryable: false } };
   }
-  const body = run.code === null ? undefined : lastJsonLine(run.stderr) ?? lastJsonLine(run.stdout);
   if (body) {
     const advice=safeRequesterAdvice(body.requester_advice);
     if(advice.some(item=>item.code==='owner_access_unavailable'))
