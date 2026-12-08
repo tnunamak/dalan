@@ -10,6 +10,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
+import { DatabaseSync } from 'node:sqlite';
 import { defaultPath } from './paths.mjs';
 import { cliCommand } from './cli-name.mjs';
 import { docsUrl } from './docs-url.mjs';
@@ -103,6 +104,7 @@ const PUBLIC_CALLBACK_ERROR = "--callback is for a local client; a public trial 
 
 export function parseTryArgs(argv) {
   const out = { home: null, port: null, callbacks: [] };
+  const seen = new Map();
   for (let i = 0; i < argv.length; i++) {
     const [flag, value] = [argv[i], argv[i + 1]];
     if (flag === '--local' || flag === '--public') {
@@ -112,7 +114,9 @@ export function parseTryArgs(argv) {
       continue;
     }
     if (!['--home', '--port', '--callback', '--route'].includes(flag)) throw new Error(`unknown option ${JSON.stringify(flag)}\n${USAGE}`);
-    if (value === undefined || value.startsWith('--')) throw new Error(`${flag} needs a value\n${USAGE}`);
+    if (!value || value.startsWith('--')) throw new Error(`${flag} needs a value\n${USAGE}`);
+    if (flag !== '--callback' && seen.has(flag) && seen.get(flag) !== value) throw new Error(`conflicting ${flag} values\n${USAGE}`);
+    seen.set(flag, value);
     i++;
     if (flag === '--home') out.home = value;
     else if (flag === '--callback') out.callbacks.push(value);
@@ -229,6 +233,38 @@ function prepareHome(candidate, realHome) {
   return home;
 }
 
+function storedTrialPort(configDir) {
+  try { return Number(new URL(JSON.parse(fs.readFileSync(path.join(configDir, 'as.json'), 'utf8')).public_url).port) || null; }
+  catch { return null; }
+}
+
+function trialAlreadyRunning(port, shellHome) {
+  const error = new Error(port
+    ? `the trial bridge for this home is already running on http://127.0.0.1:${port}. Use it from another terminal (export DALAN_HOME=${shellHome}), or stop it with Ctrl-C in its terminal first.`
+    : 'a trial is already running for this home. Stop it with Ctrl-C in its terminal first.');
+  error.tryKind = 'already_running';
+  return error;
+}
+
+// Keep the same SQLite inode for the lifetime of the home. A killed process releases the lock.
+function acquireTrialHome(home) {
+  const file = path.join(home, 'trial-owner.sqlite');
+  // Do not open and close an existing file: POSIX close can release this process's SQLite lock.
+  try { fs.closeSync(fs.openSync(file, 'wx', 0o600)); }
+  catch (error) { if (error.code !== 'EEXIST') throw error; }
+  const stat = fs.lstatSync(file);
+  if (!stat.isFile() || (stat.mode & 0o777) !== 0o600 ||
+    (typeof process.getuid === 'function' && stat.uid !== process.getuid())) throw new Error('the trial lock must be a private regular file');
+  const db = new DatabaseSync(file);
+  try { db.exec('PRAGMA busy_timeout=0; BEGIN EXCLUSIVE'); }
+  catch (error) {
+    db.close();
+    if (error.errcode === 5 || error.errcode === 6) throw trialAlreadyRunning(storedTrialPort(defaultPath(home, '.config/dot-bridge')), shellQuote(home));
+    throw error;
+  }
+  return () => db.close();
+}
+
 // A one-commit repository that lives in the trial home. The commit time is fixed, so the revision is the same on every run.
 // Returns the bare repository path and the full revision, or null with a reason when git or python3 (which the mirror
 // fetch needs) is missing.
@@ -297,25 +333,28 @@ export async function runTry({ argv = [], env = process.env, out = process.stdou
   const realHome = fs.realpathSync(os.homedir());
   const home = prepareHome(options.home ?? env.DALAN_HOME ?? path.join(realHome, '.local/share/dalan-trial'), realHome);
   errorContext.home = home;
+  const release = acquireTrialHome(home);
+  try { return await runLocalTrial({ home, options, env, out, input, signal, pickPort, errorContext, clock, beforeCommand, spawnServer }); }
+  finally { release(); }
+}
+
+async function runLocalTrial({ home, options, env, out, input, signal, pickPort, errorContext, clock, beforeCommand, spawnServer }) {
   const say = line => out.write(`${terminalSafe(line)}\n`);
   // Commands the user is told to run: the checkout's own CLI by absolute path (dalan need not be on PATH), with the trial home.
   const cliPath = errorContext.shellCli ?? shellQuote(path.join(repo, 'bin/dalan.mjs'));
   const cli = errorContext.cli ?? `node ${cliPath}`;
   const ownCommand = (...words) => `DALAN_HOME=${shellQuote(home)} ${cli} ${words.join(' ')}`;
-  const started = Date.now();
+  const started = clock.now();
   say(`Dalan trial. Home: ${home}`);
   const shellHome = shellQuote(home);
   errorContext.shellHome = shellHome;
 
   const configDir = defaultPath(home, '.config/dot-bridge');
   const freshHome = !fs.existsSync(path.join(configDir, 'workers.json'));
-  let storedPort = null;
-  try { storedPort = Number(new URL(JSON.parse(fs.readFileSync(path.join(configDir, 'as.json'), 'utf8')).public_url).port) || null; } catch { /* a new home */ }
+  let storedPort = storedTrialPort(configDir);
   // This home's own bridge already holds its port. Say so before anything below touches the running trial's grant or files.
   if (storedPort && !await portFree(storedPort) && await socketAnswers(adminSocketPath(defaultPath(home, '.local/share/dot-bridge')))) {
-    const error = new Error(`the trial bridge for this home is already running on http://127.0.0.1:${storedPort}. Use it from another terminal (export DALAN_HOME=${shellHome}), or stop it with Ctrl-C in its terminal first.`);
-    error.tryKind = 'already_running';
-    throw error;
+    throw trialAlreadyRunning(storedPort, shellHome);
   }
   // The saved public URL names the port and is the issuer; changing it ends every connection. Do not start on another port.
   if (storedPort && options.port && options.port !== storedPort) {
@@ -330,11 +369,10 @@ export async function runTry({ argv = [], env = process.env, out = process.stdou
   let inputEnded = false;
   lines.once('close', () => { inputEnded = true; });
   const stopRequested = () => signal?.aborted || inputEnded;
-  const stopPromise = new Promise(resolve => {
-    if (signal?.aborted) resolve();
-    signal?.addEventListener('abort', resolve, { once: true });
-    lines.once('close', resolve);
-  });
+  const { promise: stopPromise, resolve: requestStop } = Promise.withResolvers();
+  if (signal?.aborted) requestStop();
+  signal?.addEventListener('abort', requestStop, { once: true });
+  lines.once('close', requestStop);
   // A wait for the owner also ends when the bridge process ends: nobody can finish what the owner is being asked about.
   // `stopped` is replaced when the server restarts, so it is read at the time of the wait.
   const untilStopRequested = () => Promise.race([stopPromise, stopped]);
@@ -385,7 +423,6 @@ export async function runTry({ argv = [], env = process.env, out = process.stdou
     } catch (error) {
       clean = false;
       printTryError(out, new Error(`Could not revoke the demo grant (${error.message.split('\n')[0]}).\n${commandBlock('Revoke it with:', ownCommand('worker', 'deny', WORKER, DEMO_REPO))}`), errorContext);
-      process.exitCode = 1;
     }
     try {
       fs.rmSync(path.join(home, 'demo'), { recursive: true, force: true });
@@ -398,16 +435,23 @@ export async function runTry({ argv = [], env = process.env, out = process.stdou
   errorContext.logFile = logFile;
   errorContext.shellLog = shellQuote(logFile);
   let server = null, exited = true, stopped = Promise.resolve();
+  let listening = false, addressInUse = false;
   const startServer = () => {
     const log = fs.openSync(logFile, 'w', 0o600);
-    fs.fchmodSync(log, 0o600);
-    exited = false;
-    fs.closeSync(log);
+    try { fs.fchmodSync(log, 0o600); } finally { fs.closeSync(log); }
+    listening = false;
+    addressInUse = false;
     // Server output is sanitized line by line before it is persisted; a partial line is held until it completes.
     server = spawnServer(process.execPath, [path.join(repo, 'src/server.mjs')], { env: { ...baseEnv, DALAN_PORT: String(port) }, cwd: repo, stdio: ['ignore', 'pipe', 'pipe'] });
+    exited = false;
     const child = server;
     const sinks = [child.stdout, child.stderr].map(stream => {
-      const persist = createLineMasker(text => fs.appendFileSync(logFile, text));
+      const persist = createLineMasker(text => {
+        fs.appendFileSync(logFile, text);
+        // The masker emits complete lines even when the child splits a marker across chunks.
+        listening ||= /^MCP listening(?:[ \t]|$)/m.test(text);
+        addressInUse ||= /(?:^|\n)(?:Error:[ \t]*)?listen EADDRINUSE(?=[: \t\r\n]|$)/.test(text);
+      });
       stream.setEncoding('utf8').on('data', chunk => persist(chunk));
       return persist;
     });
@@ -423,7 +467,7 @@ export async function runTry({ argv = [], env = process.env, out = process.stdou
     if (!exited) { server.kill('SIGKILL'); await stopped; }
   };
   const waitForListening = async () => {
-    for (let waited = 0; !/MCP listening/.test(fs.readFileSync(logFile, 'utf8')); waited += 100) {
+    for (let waited = 0; !listening; waited += 100) {
       if (exited || waited > 20_000) return false;
       signal?.throwIfAborted();
       await sleep(100);
@@ -431,12 +475,12 @@ export async function runTry({ argv = [], env = process.env, out = process.stdou
     return true;
   };
 
-  let cleaned = false, startupCleanupFailed = false;
+  let cleanupOnExit = false, failure;
   try {
     if (!await cleanupTrial()) {
-      startupCleanupFailed = true;
       throw new Error(`Previous trial cleanup failed in ${home}. Correct the cleanup error above.\n${commandBlock('Retry with:', `${cli} try --home ${shellHome}`)}`);
     }
+    cleanupOnExit = true;
     signal?.throwIfAborted();
     demoRepo = await prepareDemoRepository(home, signal, `${cli} try --home ${shellHome}`);
     if (demoRepo.bare) baseEnv[githubCloneOverrideKey(DEMO_REPO)] = demoRepo.bare;
@@ -452,7 +496,7 @@ export async function runTry({ argv = [], env = process.env, out = process.stdou
       const logged = fs.readFileSync(logFile, 'utf8').trim();
       const tail = logged.split('\n').slice(-5).join('\n');
       await stop();
-      if (attempt < 3 && freshHome && !options.port && /(?:^|\n)(?:Error:[ \t]*)?listen EADDRINUSE(?=[: \t\r\n]|$)/.test(logged)) {
+      if (attempt < 3 && freshHome && !options.port && addressInUse) {
         fs.rmSync(configDir, { recursive: true, force: true });
         storedPort = null;
         continue;
@@ -497,7 +541,7 @@ export async function runTry({ argv = [], env = process.env, out = process.stdou
     const done = await job(demoId);
     if (done.status !== 'finished' || done.report?.result !== REPORT) throw new Error(`demo job did not finish as expected: ${done.status}`);
     await dalan(['decide', demoId, 'accepted']);
-    const firstJobSeconds = ((Date.now() - started) / 1000).toFixed(1);
+    const firstJobSeconds = ((clock.now() - started) / 1000).toFixed(1);
     let selfCheck = `a demo worker, approved by this command, finished a job`;
 
     // 2. A repository job: refused before a grant, then finished by the same demo worker through the real claim path.
@@ -633,14 +677,21 @@ export async function runTry({ argv = [], env = process.env, out = process.stdou
       // A command failed because the bridge is gone: say that, with the same recovery as any other unexpected exit.
       const gone = new Error(`the bridge stopped unexpectedly (${String(error.message).split('\n')[0]})`);
       gone.tryKind = 'unexpected';
-      throw gone;
-    } else throw error;
+      failure = gone;
+    } else failure = error;
   } finally {
     lines.close();
-    await stop();
-    if (!startupCleanupFailed) cleaned = await cleanupTrial();
+    signal?.removeEventListener('abort', requestStop);
+    let stoppedCleanly = false;
+    try { await stop(); stoppedCleanly = true; }
+    catch (error) {
+      say(`Could not confirm the trial bridge stopped: ${safeDiagnostic(error.message, 1000)}`);
+      failure ??= new Error('the trial bridge stop could not be confirmed');
+    }
+    if (cleanupOnExit && stoppedCleanly && !await cleanupTrial()) failure ??= new Error('the trial could not be fully cleaned up');
   }
-  say(`Stopped. Trial home kept at ${home}; delete it to start over.${cleaned ? ' The demo grant and files are removed.' : ''}`);
+  if (failure) throw failure;
+  say(`Stopped. Trial home kept at ${home}; delete it to start over. The demo grant and files are removed.`);
   say(`Next steps (connect your own worker, repository jobs, other machines): ${docsUrl('README.md', 'next-steps')}`);
 }
 
@@ -653,10 +704,12 @@ export async function main() {
   const controller = new AbortController();
   // The first signal starts the stop. Later ones are ignored so the cleanup can finish: npx forwards the terminal's
   // Ctrl-C to this process, so one keypress can arrive twice. The stop is bounded (server 5 s, revoke 30 s).
-  for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => controller.abort());
+  const requestStop = () => controller.abort();
+  for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, requestStop);
   const errorContext = { started: false };
   errorContext.shellCli = shellQuote(path.resolve(process.argv[1] ?? path.join(repo, 'bin/dalan.mjs')));
   errorContext.cli = cliCommand(process.argv[1], process.env);
   try { await runTry({ argv: process.argv.slice(3), signal: controller.signal, errorContext }); }
   catch (error) { process.stderr.write(`dalan: ${await describeTryError(error, errorContext)}\n`); process.exitCode = 1; }
+  finally { for (const sig of ['SIGINT', 'SIGTERM']) process.off(sig, requestStop); }
 }
