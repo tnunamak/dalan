@@ -70,6 +70,33 @@ function verifyReservationContention() {
     assert.throws(()=>claim(waiting,'dot'),/capacity_full/);
     assert.throws(()=>claim(first,'lark'),/assignment not found/);
     assert.equal(claim(other,'lark').request_id,other);
+    // A held peer's backlog is neither the primary reservation nor its forecast.
+    const peers=['reservation_peer_one','reservation_peer_two'];
+    const project=(request,worker)=>{
+      const current=answer(request);
+      const reservation=store.admissionReservation(worker);
+      return {id:reservation?.request_id??null,subscription:reservation?.subscription_id??null,
+        reservedUntil:current.reserved_until??null,workerState:current.worker_state,start:current.start,
+        ahead:current.ahead,latency:current.latency,trackRecord:current.track_record};
+    };
+    const assertPrimary=(actual,expected)=>assert.deepEqual(actual,expected,'primary must not read the held peer forecast');
+    const primary=project(first,'dot'), primaryWaiting=project(waiting,'dot');
+    assert.equal(primary.id,first);
+    assert.equal(primary.subscription,subscriptionId('dot'));
+    store.setBreak('fixture peer hold',null,new Date(now+30_000).toISOString(),'lark');
+    try {
+      for(const id of peers) submit(id,'lark');
+      const peer=project(peers[1],'lark');
+      assert.equal(peer.workerState,'break');
+      assert.equal(peer.ahead.count,1);
+      assertPrimary(project(first,'dot'),primary);
+      assertPrimary(project(waiting,'dot'),primaryWaiting);
+      assert.throws(()=>assertPrimary(peer,primary),{name:'AssertionError'});
+      assert.throws(()=>assertPrimary(peer,primaryWaiting),{name:'AssertionError'});
+    } finally {
+      for(const id of peers) store.cancel(id);
+      store.clearBreak('lark');
+    }
     assert.equal(submit(first,'dot').duplicate,true);
     assert.equal(answer(first).reserved_until,admitted.reserved_until);
     const reopened=new Store(db,options);
