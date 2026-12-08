@@ -137,8 +137,8 @@ const continuingAssignment = {
     objective:{type:'string'},stop_rule:{type:'string'},
     inputs:{type:'array',items:{type:'object',properties:{github_repo:{type:'string'},
       base_sha:{type:'string'},head_sha:{type:'string'}}}},
-    scope_paths:{type:'array',items:{type:'string'}},read_paths:{type:'array',items:{type:'string'}},
-    output_paths:{type:'array',items:{type:'string'}},valid_until:{type:'string'},
+    scope_paths:{type:'array',items:{type:'string'},description:'Existing repository files or directories at base_sha the job may read or change. A new file is not allowed here.'},read_paths:{type:'array',items:{type:'string'}},
+    output_paths:{type:'array',items:{type:'string'},description:'NEW files a build may create (exact repository-relative file paths, at most 10; no directories). Use this, not scope_paths, for a file that does not exist yet.'},valid_until:{type:'string'},
   },
 };
 const continuingDestination={destination_revision:{type:'string',pattern:'^sha256:[a-f0-9]{64}$',
