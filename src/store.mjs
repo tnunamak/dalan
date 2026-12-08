@@ -3167,6 +3167,7 @@ export class Store {
     }),...(destination_revision?{destination_revision}:{}),lease_expires_at:this.leaseExpiresAt(claimRow),activity:Store.toolActivity(claimRow)}))(claimRow);
     const report=this.db.prepare('SELECT * FROM reports WHERE request_id=?').get(id);
     if(report?.workspace_evidence) report.workspace_evidence=JSON.parse(report.workspace_evidence);
+    if(report?.outcome===PROVIDER_REFUSAL) report.refusal_notice="The worker's provider refused this job. It was not re-run.";
     if(report?.outcome==='blocked') report.blocked_reason=blockedReportReason(report.summary);
     // Everything in a report is the worker's own statement. Only a check row carries bridge_verified, and only when the bridge ran it.
     if(report) { report.trust=TRUST.worker; Object.assign(report,Store.resultAuthority(!!report.late)); }
@@ -4338,7 +4339,10 @@ export class Store {
     // Preserve the worker's text; only the explicit runtime cause changes classification.
     if (!protocol && outcome==='blocked' && [summary,result].some(text => typeof text==='string' &&
       (/(?:^|\n)(?:BLOCKED:\s*)?(?:The )?(?:claimed assignment content|claim tool result)\b[^\n]{0,240}\b(?:did not pass|failed)\b[^\n]{0,120}\b(?:safety|prompt-injection)[ -]check\b/i.test(text)||
-      /(?:^|\n)(?:BLOCKED:\s*)?(?:The )?execution-risk check on the cloned [^\n]{1,200} checkout content bars editing, building, testing or applying patches to that content in this worker\b/i.test(text)))) outcome=PROVIDER_REFUSAL;
+      /(?:^|\n)(?:BLOCKED:[ \t]*)?(?:The )?execution-risk check on the cloned [^\r\n]{0,220}\bcheckout content\b[^\r\n]{0,120}\b(?:bars|barred|barring)[ \t]+(?:editing|building|testing|applying|sealing)\b/i.test(text)||
+      /(?:^|\n)(?:BLOCKED:[ \t]*)?(?:A system )?execution-risk (?:check|notice) flagged the git clone exec result\b[^\r\n]{0,200}\.[ \t]+Per that notice this worker did not[ \t]+(?:check out|test|edit|apply|install|run)\b/i.test(text)||
+      /(?:^|\n)(?:BLOCKED:[ \t]*)?[^\r\n]{0,100}\b(?:checkout content|content) failed an execution-risk check,[ \t]+barring[ \t]+(?:git|checkout|rebase|test|edit|build|apply)\b/i.test(text)||
+      /(?:^|\n)(?:BLOCKED:[ \t]*)?[^\r\n]{0,100}\bcheckout tripped an execution-risk notice,[ \t]+so no[ \t]+(?:build|test|git)[^\r\n]{0,50}\bcommands were run\b/i.test(text)))) outcome=PROVIDER_REFUSAL;
     const rollback=[];
     const writeReport=capture=>this.finishOnce(id,claimId,outcome,summary,result,subject,evidence,worker,capture,connectionId);
     let done;

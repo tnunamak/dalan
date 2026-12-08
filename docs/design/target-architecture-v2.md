@@ -524,3 +524,7 @@ This proposal narrows the pushed-base-only decisions in §§1.1, 7 and 14 for an
 ## Continuing subagent reconciliation, 2026-12-05
 
 The [v3 continuing subagents amendment](target-architecture-v3.md#continuing-subagents-amendment-2026-12-05) promotes §14 continuity and extends §7's published Git input case to authorized immutable inputs. It governs the requester-facing commitment language in §6 and preserves the job, recipient, verification and publication boundaries. For unpublished repository edits, §15 supplies the exact recipient, retention, tree and publication rules. Host qualification remains separate from the common contract.
+
+## Provider refusals stay terminal, 2026-12-08
+
+A provider refusal ends the job. The bridge retains the worker's refusal text under its existing redaction rules and does not re-run that job, recommend an alternate worker, or provide a resend command for a safety or execution-policy refusal. The classification requires both a refusal signal and a connection to the work; mentioning a check alone is not a refusal.
