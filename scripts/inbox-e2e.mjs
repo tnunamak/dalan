@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { homedir } from 'node:os';
+import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
@@ -14,7 +14,12 @@ import { readLines } from '../src/request-log.mjs';
 import { portFromListeningBanner } from '../src/test-support/port.mjs';
 import { startAdapter } from './acp-client.mjs';
 
-const repo=resolve(new URL('..',import.meta.url).pathname),home=await mkdtemp(join(homedir(),'.tmp/dalan-bridge-inbox-'));
+const repo=resolve(new URL('..',import.meta.url).pathname);
+// Exercise the no-scratch-directory case on every suite run, not just fresh CI hosts.
+const fixtureParent=await mkdtemp(join(tmpdir(),'dalan-inbox-'));
+const scratch=join(fixtureParent,'.tmp');
+await mkdir(scratch,{recursive:true,mode:0o700});
+const home=await mkdtemp(join(scratch,'home-'));
 let port=null;
 const producer='producer-thread-aaaa',other='producer-thread-bbbb';
 const env={...process.env,HOME:home, DALAN_LEGACY_PROFILE: '1',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_PORT:'0',DOT_DRAINED_INTERVAL_MS:'100',PATH:`${join(home,'bin')}:${process.env.PATH}`};
@@ -329,4 +334,4 @@ Native recovery fixture`);
     }
   }
   console.log('PASS inbox: producer scope, --all, finished unread until get, question until answered, expiry reason, restart, no consumed events, window, delivered-as-read, mark-read');
-} finally { if(service&&service.exitCode===null&&service.signalCode===null) { service.kill('SIGTERM'); await new Promise(r=>service.once('exit',r)); } await rm(home,{recursive:true,force:true}); }
+} finally { if(service&&service.exitCode===null&&service.signalCode===null) { service.kill('SIGTERM'); await new Promise(r=>service.once('exit',r)); } await rm(fixtureParent,{recursive:true,force:true}); }
