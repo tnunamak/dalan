@@ -187,17 +187,30 @@ function lookup(input, base) {
 }
 // The `npm` file beside Node is not always JavaScript: mise installs a Bash wrapper there, and
 // running that wrapper under Node fails before npm starts. Find npm's own JavaScript entry point:
-// the running npm (`npm_execpath`), then the layouts Node installers use, then the sibling file.
+// the running npm (`npm_execpath`), then the layouts Node installers use, then a JavaScript sibling.
+// Do not execute or parse shell wrappers: npm always runs under the selected Node binary.
 export function npmCliPath({ execPath = process.execPath, env = process.env } = {}) {
   const binDir = path.dirname(execPath);
   const real = file => { try { return fs.realpathSync(file); } catch { return null; } };
   const entry = file => { const resolved = real(file); return resolved && fs.statSync(resolved).isFile() ? resolved : null; };
   const fromEnv = env.npm_execpath && path.basename(env.npm_execpath) === 'npm-cli.js' ? entry(env.npm_execpath) : null;
   const sibling = path.join(binDir, 'npm');
-  return fromEnv
+  const known = fromEnv
     ?? entry(path.join(binDir, '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'))
-    ?? entry(path.join(binDir, 'node_modules', 'npm', 'bin', 'npm-cli.js'))
-    ?? (path.basename(real(sibling) ?? '') === 'npm-cli.js' ? real(sibling) : sibling);
+    ?? entry(path.join(binDir, 'node_modules', 'npm', 'bin', 'npm-cli.js'));
+  if(known)return known;
+  const direct = entry(sibling);
+  if(direct && path.basename(direct)==='npm-cli.js')return direct;
+  if(direct) {
+    const fd=fs.openSync(direct,'r');
+    try {
+      const prefix=Buffer.alloc(128);
+      const count=fs.readSync(fd,prefix,0,prefix.length,0);
+      if(/^#!\/usr\/bin\/env node\r?\n/.test(prefix.subarray(0,count).toString('utf8')))return direct;
+    } finally { fs.closeSync(fd); }
+  }
+  throw failure('dependencies_install_failed',
+    'npm JavaScript entry point not found for the selected Node; use a Node installation with npm-cli.js');
 }
 export function resolvePreparedNodeModules(sourceDir, options = {}) {
   const input = inputs(sourceDir);
