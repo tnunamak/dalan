@@ -26,9 +26,8 @@ export function measureRefusals(lines,{sinceMs=0,untilMs=Infinity,storedIds=new 
     if(e.status===503){transportEvents++;continue;}
     refusalEvents++;if(e.kind==='submit_deferred'||e.verdict==='defer')deferred++;
     const explicit=Array.isArray(e.reason_codes)?e.reason_codes:null;
-    const guessed=explicit??reasonsFromError(new Error(e.reason??'')).map(r=>r.code);
-    if(!explicit)for(const code of guessed)legacyGuesses[code]=(legacyGuesses[code]??0)+1;
-    const codes=[...new Set(guessed)];
+    if(!explicit)for(const code of new Set(reasonsFromError(new Error(e.reason??'')).map(r=>r.code))) legacyGuesses[code]=(legacyGuesses[code]??0)+1;
+    const codes=[...new Set(explicit??[])];
     for(const code of codes)byCode[code]=(byCode[code]??0)+1;
     if(explicit&&codes.some(c=>policyDenialCodes.has(c)))policyDenialEvents++;
     if(codes.length&&codes.every(c=>preventableCodes.has(c)))preventableEvents++;
