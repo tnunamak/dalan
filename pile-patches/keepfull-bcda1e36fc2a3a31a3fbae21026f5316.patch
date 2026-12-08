@@ -1,0 +1,230 @@
+diff --git a/src/signal.mjs b/src/signal.mjs
+--- a/src/signal.mjs
++++ b/src/signal.mjs
+@@ -14,7 +14,15 @@
+ const MAX_TRACKED_IPS = 4096;
+ const digest = value => createHash('sha256').update(value).digest();
+ 
+-export function createSignal({ dir, store, workerNames, publicUrl, log, now = Date.now }) {
++export function createSignal({ dir, store, workerNames, publicUrl, log, now = Date.now }) {
++  // Process-local, bounded by configured worker names. A valid signal token
++  // identifies a route, never the actor making the request.
++  const observations = new Map();
++  function observe(worker, patch) {
++    if (!workerNames().includes(worker)) return;
++    observations.set(worker, {...observations.get(worker), ...patch});
++  }
++  const stamp = () => new Date(now()).toISOString();
+   // One secret per worker in signal-token.<worker>. A host from before per-worker tokens has a single signal-token file; it keeps
+   // answering for the one configured worker (so a hook already polling that URL survives) and is retired by that worker's rotation.
+   const legacyFile = path.join(dir, 'signal-token');
+@@ -104,10 +112,16 @@
+     const ready_queued = store.signalPendingCount(worker);
+     const body = JSON.stringify({ work: answer, ready_queued });
+     log({ kind: 'signal', status: 200, worker, work: answer });
+-    res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'content-length': Buffer.byteLength(body) });
++    res.once('finish', () => observe(worker, {
++      signalServed: { at: stamp(), work: answer, ready_queued, actor: null },
++    }));
++    res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'content-length': Buffer.byteLength(body) });
+     res.end(body);
+     return true;
+   }
+ 
+-  return { handle, tokenUrl, configured: worker => workerNames().includes(worker) && tokenOf(worker) !== null };
++  return { handle, tokenUrl, configured: worker => workerNames().includes(worker) && tokenOf(worker) !== null,
++    observeWorkerListing: worker => observe(worker, {workerListedAt: stamp()}),
++    observation: worker => observations.get(worker) ?? null,
++  };
+ }
+diff --git a/src/worker-push-status.mjs b/src/worker-push-status.mjs
+--- a/src/worker-push-status.mjs
++++ b/src/worker-push-status.mjs
+@@ -35,4 +35,19 @@
+     last_subscribed_at:iso(last?.verified_at),last_verified_at:iso(last?.verified_at),
+     last_expired_at:iso(lastExpiry),last_expiry_boundary_at:iso(last?.expires_at),
+     last_callback_2xx_at:iso(last?.last_event_2xx_at),last_poll_at:pollingAt};
+-}
++}
++
++// Produced only for owner status. These are independent last observations,
++// not stages correlated to one job or evidence of a remote run beginning.
++export function pickupObservations({now, eligible, signal, lifecycle}) {
++  const served=signal?.signalServed;
++  const readyAt=eligible>0&&Number.isFinite(now)?new Date(now).toISOString():null;
++  return {
++    work_ready_observed_at:readyAt,
++    ready_queued:eligible,
++    signal_served:iso(served?.at)?{at:served.at,work:served.work,ready_queued:served.ready_queued,actor:null}:null,
++    worker_listed_at:iso(signal?.workerListedAt),
++    claim_granted_at:iso(lifecycle?.claimed),
++    authoritative_finish_at:iso(lifecycle?.completed),
++  };
++}
+diff --git a/src/server.mjs b/src/server.mjs
+--- a/src/server.mjs
++++ b/src/server.mjs
+@@ -65,7 +65,8 @@
+ import { logShutdownSignals } from './shutdown-signal.mjs';
+ import { ADVERTISED_SCOPES, canonicalScopes, legacyScopeNames, wireScope } from './scopes.mjs';
+ import { acquireAsOwner, loadAsConfig, loadKeys } from './as-files.mjs';
+-import { createSignal } from './signal.mjs';
++import { createSignal } from './signal.mjs';
++import { pickupObservations } from './worker-push-status.mjs';
+ import { adminSocketPathError, adminSocketPath, ensureAdminSocketDir } from './admin-socket.mjs';
+ import { createToolRegistry, createT3PostHandler, RegistryError } from './tool-registry.mjs';
+ import { WORKER_QUESTION_GUIDANCE } from './worker-instructions.mjs';
+@@ -1651,7 +1652,8 @@
+       const pickupIds=pickup?new Set(pickup.ready.slice(0,maxBatchPull).map(row=>row.request_id)):null;
+       const assignments=store.listPending(worker,{pickupIds});
+       store.recordListed(assignments,pickup?.next??free_lanes+Number(!!reserved_request_id),worker,!quiescing());
+-      phaseTrace.listed(assignments.map(x=>x.request_id));
++      phaseTrace.listed(assignments.map(x=>x.request_id));
++      if(principal.builtin&&connectionId) signal?.observeWorkerListing(worker);
+       const hint=store.claimHint(worker),baseGuidance=hint===null?listGuidance:hintGuidance(hint);
+       const guidance=workers.workers.get(worker)?.guidance==='resume'?`${baseGuidance} ${resumeNudge(store.resumeIdleMs()||undefined)}`:baseGuidance;
+       // Say outright whether a claim would be accepted now: a worker that once saw a pause refusal must not keep listing without claiming.
+@@ -2469,7 +2471,30 @@
+         if(action==='revoke') { toolRegistry.revoke(body.name,body.worker); return json(res,200,{name:body.name,worker:body.worker,granted:false}); }
+       } catch(error) { if(error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
+     }
+-    if(url.pathname==='/status') return json(res,200,{worker_pull_offers:ownerOfferStatus(),owner_features:{continuing_subagents:1},worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : workers.workers.size === 1 ? [...workers.workers.keys()][0] : null,...store.status({limits:redeliveryLimits,capacity:claimCapacity}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null});
++    if(url.pathname==='/status') {
++      const status=store.status({limits:redeliveryLimits,capacity:claimCapacity});
++      if(signal) {
++        const now=store.nowMs();
++        const signalWorkers=[...workers.workers.keys()].filter(worker=>signal.configured(worker));
++        if(signalWorkers.length) {
++          // A finite recent lifecycle tail avoids an unbounded owner-status
++          // scan. Unknown/older grants and finishes are left unobserved.
++          const tail=store.db.prepare(`SELECT worker,type,MAX(at) at FROM
++            (SELECT worker,type,at,claim_id,reason FROM lifecycle_events ORDER BY id DESC LIMIT 2048)
++            WHERE claim_id IS NOT NULL AND (type='completed' OR (type='claimed' AND COALESCE(reason,'')<>'resume'))
++            GROUP BY worker,type`).all();
++          const byWorker=new Map();
++          for(const row of tail) {
++            const fact=byWorker.get(row.worker)??{};
++            fact[row.type]=row.at; byWorker.set(row.worker,fact);
++          }
++          status.signal_pickup_observations=Object.fromEntries(signalWorkers.map(worker=>[worker,pickupObservations({
++            now,eligible:store.signalPendingCount(worker),signal:signal.observation(worker),lifecycle:byWorker.get(worker),
++          })]));
++        }
++      }
++      return json(res,200,{worker_pull_offers:ownerOfferStatus(),owner_features:{continuing_subagents:1},worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : workers.workers.size === 1 ? [...workers.workers.keys()][0] : null,...status,max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null});
++    }
+     if(url.pathname==='/metrics'&&req.method==='GET') return json(res,200,lifecycleMetrics(store,{since:url.searchParams.get('since'),laneCapacity:redeliveryLimits.laneCapacity}));
+     if(['/accept','/reject'].includes(url.pathname)&&req.method==='POST') {
+       const requestId=id(body.id); adminOwner(req,requestId);
+diff --git a/src/worker-push-status.test.mjs b/src/worker-push-status.test.mjs
+--- a/src/worker-push-status.test.mjs
++++ b/src/worker-push-status.test.mjs
+@@ -6,7 +6,7 @@
+ import {Store} from './store.mjs';
+ import {formatStatusSummary} from './status-summary.mjs';
+ import {destinationDisclosure,parseWorkers} from './workers.mjs';
+-import {workerPushStatus} from './worker-push-status.mjs';
++import {pickupObservations,workerPushStatus} from './worker-push-status.mjs';
+ const assignment=request_id=>({schema_version:1,request_id,brief:'Inert status input',inputs:[],execution_scope:'read-only',expected_output:'one observation'});
+ const at=ms=>new Date(ms).toISOString();
+ 
+@@ -115,4 +115,21 @@
+   const noQueue=workerPushStatus({...route,eligible:0,oldestEligibleAt:null});
+   assert.equal(noQueue.pickup_poll.state,'idle');
+   assert.equal(noQueue.alert,null);
+-});
++});
++
++test('pickup status does not infer a worker poll or a claim from work and signal observations',()=>{
++  const idle=pickupObservations({now:50,eligible:0});
++  assert.equal(idle.work_ready_observed_at,null);
++  assert.equal(idle.signal_served,null);
++  const signal={signalServed:{at:at(10),work:false,ready_queued:0,actor:'operator'}};
++  const ready=pickupObservations({now:50,eligible:2,signal});
++  assert.deepEqual(ready,{work_ready_observed_at:at(50),ready_queued:2,
++    signal_served:{at:at(10),work:false,ready_queued:0,actor:null},
++    worker_listed_at:null,claim_granted_at:null,authoritative_finish_at:null});
++  const stopped=pickupObservations({now:90,eligible:0,signal:{...signal,workerListedAt:at(60)},
++    lifecycle:{claimed:at(70),completed:at(80)}});
++  assert.equal(stopped.worker_listed_at,at(60));
++  assert.equal(stopped.claim_granted_at,at(70));
++  assert.equal(stopped.authoritative_finish_at,at(80));
++  assert.equal(stopped.signal_served.at,at(10));
++});
+diff --git a/scripts/signal-endpoint-test.mjs b/scripts/signal-endpoint-test.mjs
+--- a/scripts/signal-endpoint-test.mjs
++++ b/scripts/signal-endpoint-test.mjs
+@@ -204,7 +204,12 @@
+     assert.equal(accepted.admission.ahead.count, 1);
+     assert.equal(accepted.admission.worker_state, 'signal_poll', 'the bound poll route is available without push');
+     assert.equal(accepted.admission.reserved_until, undefined);
+-    const ownedStatus = main.cli(['status', '--json']);
++    const pickup = (bridge, workerName) => {
++      const snapshot = bridge.cli(['status', '--json']);
++      assert.equal(snapshot.code, 0, snapshot.stderr);
++      return JSON.parse(snapshot.stdout).signal_pickup_observations[workerName];
++    };
++    const ownedStatus = main.cli(['status', '--json']);
+     assert.equal(ownedStatus.code, 0, ownedStatus.stderr);
+     const worker = JSON.parse(ownedStatus.stdout).by_worker.muse;
+     assert.equal(worker.subscriptions_active, 0);
+@@ -215,15 +220,37 @@
+     assert.equal(worker.capacity.source, 'signal_policy');
+ 
+     main.advanceClock(60_000);
+-    assert.equal(await signalBody(url), '{"work":true,"ready_queued":2}');
++    assert.equal(await signalBody(url), '{"work":true,"ready_queued":2}');
++    const served = pickup(main, 'muse');
++    assert.deepEqual(served.signal_served, { at: new Date(main.clockNow).toISOString(),
++      work: true, ready_queued: 2, actor: null });
++    assert.equal(served.work_ready_observed_at, new Date(main.clockNow).toISOString());
++    assert.equal(served.worker_listed_at, null, "an operator signal read is not a worker poll");
++    assert.equal(served.claim_granted_at, null);
++    assert.equal((await fetch(signalUrl(main.pub, 'e'.repeat(64)))).status, 404);
++    main.advanceClock(37_000);
++    assert.deepEqual(pickup(main, 'muse').signal_served, served.signal_served);
+     const pending = await main.tool(muse.access, 'list_pending');
+-    assert.deepEqual(pending.value.assignments.map(row => row.request_id), [reqId, nextId]);
++    assert.deepEqual(pending.value.assignments.map(row => row.request_id), [reqId, nextId]);
++    const listed = pickup(main, 'muse');
++    assert.equal(listed.worker_listed_at, new Date(main.clockNow).toISOString());
++    assert.equal(listed.claim_granted_at, null);
++    assert.deepEqual(listed.signal_served, served.signal_served);
++    main.advanceClock(1000);
+     const claim = await main.tool(muse.access, 'claim', { request_id: reqId, claimant: 'muse' });
+-    assert.equal(claim.ok, true, JSON.stringify(claim));
++    assert.equal(claim.ok, true, JSON.stringify(claim));
++    const granted = pickup(main, 'muse');
++    assert.equal(granted.claim_granted_at, new Date(main.clockNow).toISOString());
++    assert.equal(granted.authoritative_finish_at, null);
++    main.advanceClock(1000);
+     const result = 'Exact result from the poll-only job.';
+     const finished = await main.tool(muse.access, 'finish', { request_id:reqId, claim_id:claim.value.claim_id,
+       outcome:'completed', summary:result, result });
+-    assert.equal(finished.ok, true, JSON.stringify(finished));
++    assert.equal(finished.ok, true, JSON.stringify(finished));
++    const completed = pickup(main, 'muse');
++    assert.equal(completed.authoritative_finish_at, new Date(main.clockNow).toISOString());
++    assert.equal(completed.claim_granted_at, granted.claim_granted_at);
++    assert.equal(completed.worker_listed_at, listed.worker_listed_at);
+     const recovered = main.cli(['get', reqId, '--json']);
+     assert.equal(recovered.code, 0, recovered.stderr);
+     assert.equal(JSON.parse(recovered.stdout).report.result, result);
+@@ -320,7 +347,16 @@
+     assert.equal(fs.existsSync(path.join(pair.config, 'signal-token')), false);
+   });
+   await check("work for beta only: alpha's URL stays false, beta's turns true", async () => {
+-    assert.equal(pair.submit(`req_sig_${randomUUID().slice(0, 8)}`, 'beta').code, 0);
++    assert.equal(pair.submit(`req_sig_${randomUUID().slice(0, 8)}`, 'beta').code, 0);
++    const before = pair.cli(['status', '--json']);
++    assert.equal(before.code, 0, before.stderr);
++    const observations = JSON.parse(before.stdout).signal_pickup_observations;
++    assert.equal(observations.alpha.ready_queued, 0);
++    assert.equal(observations.alpha.work_ready_observed_at, null);
++    assert.equal(observations.beta.ready_queued, 1);
++    assert.equal(observations.beta.work_ready_observed_at, new Date(pair.clockNow).toISOString());
++    assert.equal(observations.beta.signal_served, null);
++    assert.equal(observations.beta.worker_listed_at, null);
+     assert.equal(await (await valid(bUrl)).text(), '{"work":true,"ready_queued":1}');
+     const res = await valid(aUrl);
+     assert.equal(await res.text(), '{"work":false,"ready_queued":0}');

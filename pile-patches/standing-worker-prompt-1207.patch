@@ -1,0 +1,198 @@
+diff --git a/bin/dot-worker.mjs b/bin/dot-worker.mjs
+index 7fa9a9c..8214ab9 100755
+--- a/bin/dot-worker.mjs
++++ b/bin/dot-worker.mjs
+@@ -35,7 +35,7 @@ import { connectCommand } from '../src/connect-cli.mjs';
+ import { runAuthCheck } from '../src/auth-check.mjs';
+ import { initAsFiles, rotateKeys } from '../src/as-files.mjs';
+ import { docsUrl } from '../src/docs-url.mjs';
+-import { workerPrompt } from '../src/worker-prompt.mjs';
++import { configuredStandingWorkerPrompt, workerPrompt } from '../src/worker-prompt.mjs';
+ import { stoppedTrialFix } from '../src/try-command.mjs';
+ import { formatGetSummary, formatGetEndNote, formatWaitLine } from '../src/get-summary.mjs';
+ import { cliCommand } from '../src/cli-name.mjs';
+@@ -495,8 +495,14 @@ async function main() {
+     }
+     case 'worker': {
+       const [action,name,repo,...extra]=args.filter(a=>a!=='--json');
+-      if(args.filter(a=>a==='--json').length>1) throw new Error('usage: dalan worker allow|deny NAME OWNER/REPO [--json] | worker list [NAME] [--json]');
++      if(args.filter(a=>a==='--json').length>1) throw new Error('usage: dalan worker allow|deny NAME OWNER/REPO [--json] | worker list [NAME] [--json] | worker prompt NAME [--json]');
+       const file=readEnv('DALAN_WORKERS_FILE')||defaultPath(home,'.config/dot-bridge/workers.json');
++      if(action==='prompt') {
++        if(!name||repo!==undefined||extra.length) throw new Error('usage: dalan worker prompt NAME [--json]');
++        result=configuredStandingWorkerPrompt(loadOwnerWorkers(file),name);
++        if(!json) { result=result.prompt; plainOutput=true; }
++        break;
++      }
+       if(action==='migrate-repos') {
+         if(name!==undefined)throw new Error('usage: dalan worker migrate-repos [--json]; stop the service first');
+         // Read existing history without opening Store or migrating its schema.
+diff --git a/docs/chatgpt-worker-onboarding.md b/docs/chatgpt-worker-onboarding.md
+index 64f699e..17daae2 100644
+--- a/docs/chatgpt-worker-onboarding.md
++++ b/docs/chatgpt-worker-onboarding.md
+@@ -56,6 +56,8 @@ Before a job, inspect the actual connected catalog. The text smoke needs `list_p
+ 
+ For stale schemas, OpenAI documents refreshing the connection and retesting in a new conversation. [Metadata refresh](https://developers.openai.com/plugins/deploy/connect-chatgpt#refresh-metadata) Verify that the refreshed tool catalog exposes optional `acquisition_id`. Do not infer that every client needs, or never needs, a new conversation. Inspect the live `claim` schema and record what actually refreshed; any new Work/Codex task needs its own required authorization.
+ 
++For separately authorized recurring work after the manual smoke, run `dalan worker prompt NAME` and paste its output into the worker's standing instructions. Use the one-job instructions below for the manual smoke; this command does not schedule or start a worker.
++
+ ## 4. One owner-submitted text smoke
+ 
+ Only after the owner authorizes a real trial, create the assignment locally. This generates a unique request ID and harmless nonce; it does not submit anything:
+diff --git a/docs/claude-worker-onboarding.md b/docs/claude-worker-onboarding.md
+index 3d30206..6643f8e 100644
+--- a/docs/claude-worker-onboarding.md
++++ b/docs/claude-worker-onboarding.md
+@@ -62,6 +62,8 @@ Anthropic's test guide says to verify connected state, review **Tool permissions
+ 
+ For this smoke, require `list_pending`, `get`, `claim`, `progress` and `finish`; `ack_message` is only for messages. With global T3 tools disabled, the process-wide catalog omits `t3_thread_*` and still advertises `notify_owner`; the worker's missing `t3` capability must make a direct `notify_owner` call fail. Advertised names do not grant authority. Repository tools may depend on existing host configuration, but are unnecessary and must not be called for the execution-none job. Verify the actual `claim` schema, including optional `acquisition_id`, instead of importing ChatGPT's refresh behavior. Missing tools or excess privileges are owner blockers; do not expand policy.
+ 
++For separately authorized recurring work after the manual smoke, run `dalan worker prompt NAME` and paste its output into the worker's standing instructions. Use the one-job instructions below for the manual smoke; this command does not schedule or start a worker.
++
+ ## 4. One owner-submitted text smoke
+ 
+ Only after the owner authorizes a real trial, create the assignment locally. This generates a unique request ID and harmless nonce; it does not submit anything:
+diff --git a/docs/pull-workers.md b/docs/pull-workers.md
+index eee54f7..c3f2e64 100644
+--- a/docs/pull-workers.md
++++ b/docs/pull-workers.md
+@@ -29,7 +29,7 @@ Each progress note retains up to 4,096 UTF-8 bytes. If a tool reply marks `note_
+ 
+ Finish the assignment through the original requester’s route. A separate message to a T3 thread needs its own thread authorization and delivery confirmation. Report a cancelled or unavailable send as undelivered. If a direct T3 send is unavailable, put the update in `progress` on its original job. Use an operator-registered relay only if discovery shows that grant. A cancelled relay with no delivery attempts did not dispatch a message.
+ 
+-Put this loop in the worker's standing instructions, for example in its scheduled task prompt. The bridge also returns short guidance in each `get` response.
++For an already authorized recurring worker, run `dalan worker prompt NAME` and paste its output into the worker's standing instructions. Use `--json` for a structured response. The optional worker profile setting `max_concurrent` (an integer from 1 to 8, default 1) changes only the prompt's concurrency ceiling. It does not grant capacity, permissions, or create a schedule. The bridge also returns short guidance in each `get` response.
+ 
+ ### Claim several ready assignments in one call
+ 
+diff --git a/src/cli-help.mjs b/src/cli-help.mjs
+index 88fb58a..c07e392 100644
+--- a/src/cli-help.mjs
++++ b/src/cli-help.mjs
+@@ -101,8 +101,8 @@ export const COMMANDS = [
+     detail: ['Applies the patch from a finished job to a directory (default: the current directory) and records the decision "applied" for you, after the patch is written.', 'There is no need to accept the job first.', 'If the write fails, the files are put back and the job stays not applied. If the process dies before the bridge confirms, `dalan get` shows the apply as uncertain; run apply again to resolve it. If the checkout was left partly changed, the error names the files and the recovery steps; "dalan apply ID --release" gives up the uncertain apply on purpose and touches no file.'] },
+   { name: 'mcp', group: 'everyday', summary: 'Serve submit, wait, result and status as local MCP tools over stdio', usage: 'dalan mcp',
+     detail: ['Runs a local MCP server on standard input and output for an agent on this computer (Claude Code, Codex).', 'Tools: dalan_submit, dalan_wait, dalan_result, dalan_status. They run the same CLI commands, with the same access to the admin socket.', 'Only protocol messages go to standard output; logs go to standard error. See docs/local-agent-mcp.md.'] },
+-  { name: 'worker', group: 'operator', summary: 'Choose which repositories a worker may use', usage: 'dalan worker allow|deny NAME OWNER/REPO [--json] | worker list [NAME] [--json] | worker migrate-repos [--json]',
+-    detail: ['Subcommands:', '  allow NAME OWNER/REPO   let a worker use a repository', '  deny NAME OWNER/REPO    stop a worker using it', '  list [NAME]             show each worker\'s repository access', '  migrate-repos           convert an old repository policy; stop the service first'] },
++  { name: 'worker', group: 'operator', summary: 'Choose which repositories a worker may use', usage: 'dalan worker allow|deny NAME OWNER/REPO [--json] | worker list [NAME] [--json] | worker migrate-repos [--json] | worker prompt NAME [--json]',
++    detail: ['Subcommands:', '  allow NAME OWNER/REPO   let a worker use a repository', '  deny NAME OWNER/REPO    stop a worker using it', '  list [NAME]             show each worker\'s repository access', '  prompt NAME             print a standing prompt for an existing worker', '  migrate-repos           convert an old repository policy; stop the service first'] },
+   { name: 'tool', group: 'operator', summary: 'Register tools and choose which workers may call them', usage: 'dalan tool add --file PATH | remove NAME | list | grant NAME WORKER | revoke NAME WORKER [--json]',
+     detail: ['Manages the owner-side tool registry. A worker sees and calls only the tools granted to it. Changing the registry never changes the advertised MCP tool list.', '', 'Subcommands:', '  add --file PATH         register a tool from a JSON file: name, description, class (read|write), inputSchema, handler', '  remove NAME             remove a tool and its grants', '  list                    show tools, classes, schema hashes and granted workers', '  grant NAME WORKER       let a worker call a tool', '  revoke NAME WORKER      stop a worker calling a tool'] },
+   { name: 'doctor', group: 'operator', summary: 'Check the host setup', usage: 'dalan doctor [--checks | --auth [--worker NAME]] [--json]',
+diff --git a/src/worker-prompt.mjs b/src/worker-prompt.mjs
+index abf98d1..479f095 100644
+--- a/src/worker-prompt.mjs
++++ b/src/worker-prompt.mjs
+@@ -2,3 +2,27 @@
+ // the README all give this exact prompt, so it lives here once.
+ export const workerPrompt = requestId =>
+   `Request ${requestId} is your only job: claim it with Dalan, do what its brief asks, report progress and finish it with the claim_id. Stop if it is missing or cancelled. Claim no other job.`;
++
++// This is a local scheduling ceiling, not a grant, a wake source, or a tool permission.
++export function standingWorkerPrompt({ maxConcurrent = 1 } = {}) {
++  if (!Number.isSafeInteger(maxConcurrent) || maxConcurrent < 1 || maxConcurrent > 8) {
++    throw new Error("worker concurrency must be an integer from 1 to 8");
++  }
++  return [
++    "Call list_pending; stop when nothing is claimable and you have no valid continuation or message to handle.",
++    "Read owner messages (dalan tell) using get and acknowledge them with ack_message.",
++    `Claim only work you can start now, at most ${maxConcurrent} concurrent jobs and no more than the bridge offers. Use claim with a stable claimant and a fresh acquisition ID; retry uncertain calls with identical arguments and ID.`,
++    "Use only live grants returned to this run or saved for its exact continuation. Call get with the grant, inspect owner notes and scope, and stop revoked, cancelled or expired work.",
++    "Do only authorized scoped work. Use list_files and read_file for repository work, apply_patch only when edits are authorized, and workspace_result to check the workspace. Never broaden access, run offensive workflows, or start paid or external actions without required approval.",
++    "Send progress after real work with the current claim ID; do not keep idle jobs alive.",
++    "If blocked, send progress with QUESTION: and what you need from the requester. Check the lease before continuing; a question does not pause it.",
++    "Call finish with the result, evidence and limits. If it returns a valid already-claimed handoff, start it with that grant; otherwise repeat from list_pending. Refill only what you can start.",
++  ].join("\n");
++}
++
++export function configuredStandingWorkerPrompt(profile, worker) {
++  const setting = profile.workers.get(worker);
++  if (!setting) throw new Error(`unknown worker "${worker}"`);
++  const maxConcurrent = setting.maxConcurrent ?? 1;
++  return { worker, max_concurrent: maxConcurrent, prompt: standingWorkerPrompt({ maxConcurrent }) };
++}
+diff --git a/src/workers.mjs b/src/workers.mjs
+index 3d2259b..48b343b 100644
+--- a/src/workers.mjs
++++ b/src/workers.mjs
+@@ -94,8 +94,9 @@ export function parseWorkers(value,{builtin=false,builtinConnectionIds}={}) {
+     if(name==='pool'||name==='unknown') fail(`worker name "${name}" is reserved and unsupported`);
+     if(!/^[a-z][a-z0-9_-]{0,31}$/.test(name)) fail('invalid worker name');
+     if(Object.hasOwn(config??{},'pool')) fail(`${name}.pool is not supported`);
+-    object(config,['connections','capabilities','guidance','repos','repo_access','denied_repos','destination','workspaceAllowed','adapter','finish_handoff']);
++    object(config,['connections','capabilities','guidance','repos','repo_access','denied_repos','destination','workspaceAllowed','adapter','finish_handoff','max_concurrent']);
+     const finishHandoff=parseFinishHandoff(config.finish_handoff,name);
++    if(Object.hasOwn(config,'max_concurrent')&&(!Number.isSafeInteger(config.max_concurrent)||config.max_concurrent<1||config.max_concurrent>8)) fail(`${name}.max_concurrent must be an integer from 1 to 8`);
+     if(Object.hasOwn(config,'adapter')&&(typeof config.adapter!=='string'||!Object.hasOwn(ADAPTER_QUALIFICATIONS,config.adapter))) fail(`${name}.adapter must name a qualified adapter: ${Object.keys(ADAPTER_QUALIFICATIONS).join(', ')}`);
+     const repoSettings=normalizeRepoSettings(config,name);
+     if(config.guidance!==undefined&&config.guidance!=='resume') fail(`${name}.guidance may only be "resume"`);
+@@ -115,7 +116,7 @@ export function parseWorkers(value,{builtin=false,builtinConnectionIds}={}) {
+     if(config.workspaceAllowed!==undefined&&typeof config.workspaceAllowed!=='boolean') fail(`${name}.workspaceAllowed must be boolean`);
+     const caps=config.capabilities??[];
+     if(!Array.isArray(caps)||caps.some(c=>c!=='t3')) fail('capabilities may only contain t3');
+-    workers.set(name,{connections,capabilities:new Set(caps),...(config.adapter!==undefined?{adapter:config.adapter}:{}),...(config.workspaceAllowed!==undefined?{workspaceAllowed:config.workspaceAllowed}:{}),...(config.guidance?{guidance:config.guidance}:{}),...(finishHandoff?{finishHandoff}:{}),...repoSettings,
++    workers.set(name,{connections,capabilities:new Set(caps),...(config.adapter!==undefined?{adapter:config.adapter}:{}),...(config.workspaceAllowed!==undefined?{workspaceAllowed:config.workspaceAllowed}:{}),...(config.guidance?{guidance:config.guidance}:{}),...(finishHandoff?{finishHandoff}:{}),...(config.max_concurrent!==undefined?{maxConcurrent:config.max_concurrent}:{}),...repoSettings,
+       ...(Object.hasOwn(config,'destination')?{destination:parseDestinationDeclaration(config.destination)}:{})});
+   }
+   if(!workers.size) fail('workers must not be empty');
+diff --git a/src/standing-worker-prompt.test.mjs b/src/standing-worker-prompt.test.mjs
+new file mode 100644
+index 0000000..905da0c
+--- /dev/null
++++ b/src/standing-worker-prompt.test.mjs
+@@ -0,0 +1,53 @@
++import assert from 'node:assert/strict';
++import test from 'node:test';
++import { spawnSync } from 'node:child_process';
++import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
++import { tmpdir } from 'node:os';
++import { join } from 'node:path';
++import { fileURLToPath } from 'node:url';
++import { configuredStandingWorkerPrompt, standingWorkerPrompt } from './worker-prompt.mjs';
++
++test('standing prompt keeps the work loop short and ordered with bounded grants', () => {
++  const prompt=standingWorkerPrompt({maxConcurrent:3});
++  assert.ok(prompt.split('\n').length<15);
++  let at=0;
++  for(const term of ['list_pending','claim with','Call get','list_files','read_file','apply_patch','workspace_result','Send progress','QUESTION:','Call finish','repeat from list_pending']) {
++    const next=prompt.indexOf(term,at);
++    assert.ok(next>=at,term);
++    at=next+term.length;
++  }
++  assert.match(prompt,/at most 3 concurrent jobs/);
++  assert.match(prompt,/get and acknowledge them with ack_message/);
++  assert.match(prompt,/after real work/);
++  assert.match(standingWorkerPrompt(),/at most 1 concurrent jobs/);
++  assert.throws(()=>standingWorkerPrompt({maxConcurrent:0}),/integer from 1 to 8/);
++});
++
++test('the CLI prompt handler resolves configured capacity and rejects unknown workers', () => {
++  const profile={workers:new Map([['ordinary',{}],['hosted',{maxConcurrent:4}]])};
++  const actual=configuredStandingWorkerPrompt(profile,'hosted');
++  assert.deepEqual(actual,{worker:'hosted',max_concurrent:4,prompt:standingWorkerPrompt({maxConcurrent:4})});
++  assert.equal(configuredStandingWorkerPrompt(profile,'ordinary').max_concurrent,1);
++  assert.throws(()=>configuredStandingWorkerPrompt(profile,'unknown'),/unknown worker/);
++});
++
++test('dalan worker prompt prints a configured worker and rejects an unknown one', () => {
++  const dir=mkdtempSync(join(tmpdir(),'dalan-prompt-'));
++  try {
++    const file=join(dir,'workers.json');
++    writeFileSync(file,JSON.stringify({workers:{hosted:{max_concurrent:4},ordinary:{}}}),{mode:0o600});
++    const env={PATH:process.env.PATH,HOME:dir,DALAN_HOME:dir,DALAN_WORKERS_FILE:file};
++    const cli=fileURLToPath(new URL('../bin/dalan.mjs',import.meta.url));
++    const run=(...args)=>spawnSync(process.execPath,[cli,'worker','prompt',...args],{env,encoding:'utf8'});
++    const plain=run('hosted');
++    assert.equal(plain.status,0,plain.stderr);
++    assert.equal(plain.stdout.trimEnd(),standingWorkerPrompt({maxConcurrent:4}));
++    const structured=run('ordinary','--json');
++    assert.equal(structured.status,0,structured.stderr);
++    assert.deepEqual(JSON.parse(structured.stdout),{worker:'ordinary',max_concurrent:1,prompt:standingWorkerPrompt()});
++    const missing=run('unknown');
++    assert.notEqual(missing.status,0);
++    assert.equal(missing.stdout,'');
++    assert.match(missing.stderr,/unknown worker/);
++  } finally { rmSync(dir,{recursive:true,force:true}); }
++});

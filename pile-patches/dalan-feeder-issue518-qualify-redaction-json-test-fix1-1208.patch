@@ -1,0 +1,50 @@
+diff --git a/src/redaction.mjs b/src/redaction.mjs
+--- a/src/redaction.mjs
++++ b/src/redaction.mjs
+@@ -895,9 +895,15 @@
+-// JSON text bound for a sink: only the structural split check runs here, so ordinary JSON values (identifier keys,
++// JSON text bound for a sink: run structural explicit-field checks first, so ordinary JSON values (identifier keys,
+ // long base64 fields) pass unchanged; the text core then masks the serialized text.
+ function splitJson(value, depth = 0) {
+   if (!value || typeof value !== 'object' || depth > MAX_DEPTH) return value;
+   const keys = Object.keys(value), raws = keys.map(key => value[key]);
+-  const entries = keys.map((key, i) => [key, splitJson(raws[i], depth + 1), false]);
++  const entries = keys.map((key, i) => {
++    const item = raws[i];
++    const explicitScalar = typeof item === 'number' && !/(?:^|_)tokens$/.test(fieldName(key))
++      || typeof item === 'string' && explicitValue(item) && !realValue(item);
++    const mask = isCredentialField(key) && ((item !== null && typeof item === 'object') || explicitScalar);
++    return [key, mask ? '[redacted secret]' : splitJson(item, depth + 1), false];
++  });
+   const out = Array.isArray(value) ? [] : {};
+   for (const [key, clean] of splitSiblings(raws, entries)) out[key] = clean;
+   return out;
+diff --git a/scripts/redaction-json-text-test.mjs b/scripts/redaction-json-text-test.mjs
+new file mode 100644
+--- /dev/null
++++ b/scripts/redaction-json-text-test.mjs
+@@ -0,0 +1,23 @@
++import assert from 'node:assert/strict';
++import {test} from 'node:test';
++import {maskText} from '../src/redaction.mjs';
++
++// JSON text bound for a sink: a credential-named field that holds an object or array is masked whole.
++test('credential field holding an object is masked whole',() => {
++  assert.equal(maskText('{"password": {"a": "fixture-object-value"}}'),'{"password":"[redacted secret]"}');
++});
++test('credential field holding an array is masked whole',() => {
++  assert.equal(maskText('{"password": ["fixture-array-value","bb"]}'),'{"password":"[redacted secret]"}');
++  assert.equal(maskText('{"secrets":[{"k":"fixture-nested-value"}]}'),'{"secrets":"[redacted secret]"}');
++});
++test('ordinary JSON and non-credential names pass unchanged',() => {
++  for(const text of ['{"request_id":{"x":1}}','{"token_count":3}','{"a":{"b":[1,2]}}','{"name":"plain","list":[1,2,3]}'])
++    assert.equal(maskText(text),text);
++});
++
++test('JSON credential scalars are masked without masking usage or identity fields', () => {
++  const input = {otp: 123456, access_token: '42', session_token: 'x', password: null,
++    request_id: 'fixture-id', token_count: 3, idempotency_key: 'fixture-key'};
++  assert.deepEqual(JSON.parse(maskText(JSON.stringify(input))), {...input,
++    otp: '[redacted secret]', access_token: '[redacted secret]', session_token: '[redacted secret]'});
++});
+

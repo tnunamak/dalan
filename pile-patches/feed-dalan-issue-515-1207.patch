@@ -1,0 +1,129 @@
+diff --git a/src/submission-policy.mjs b/src/submission-policy.mjs
+--- a/src/submission-policy.mjs
++++ b/src/submission-policy.mjs
+@@ -858,7 +858,9 @@
+   };
+   const files=regularFiles.filter(path=>within(path,scope)&&!matchesExcluded(key(path)));
+   if(files.some(path=>!isLiteralScopePath(path)||path.split('/').some(part=>part.toLowerCase()==='.git')||hasSecretContent(path))) return null;
+-  // Bound the persisted and machine-readable list independently of the brief.
++  // Cap the UTF-8 JSON encoding of one approved file array (including JSON
++  // punctuation/escaping) at 256 KiB. This is not a bound on the assignment
++  // or on a response: retained read_paths/read_list aliases can duplicate it.
+   return bytes(JSON.stringify(files))<=256*1024?files:null;
+ }
+ export function narrowScope(scope,files,bad) {
+diff --git a/docs/usage.md b/docs/usage.md
+--- a/docs/usage.md
++++ b/docs/usage.md
+@@ -355,7 +355,7 @@
+ 
+ ## Directory scopes and sensitive files
+ 
+-A directory in `scope_paths` can contain protected files the submitter has not named. Implementation scopes keep the directory and record withheld files in `scope_excluded`, so ordinary new files can still be created there. For a read-only directory scope, `dalan submit --exclude-sensitive` narrows the scope around protected paths. A pinned read without a scope selects repository-wide read scope and uses the same exclusions. Large read scopes use paged access when eligible. The submission response and stored assignment record exclusions, and the workspace tools refuse the excluded paths. An explicitly named protected path still refuses submission. A retry returns the exclusions from the original submission.
++A directory in `scope_paths` can contain protected files the submitter has not named. Implementation scopes keep the directory and record withheld files in `scope_excluded`, so ordinary new files can still be created there. For a read-only directory scope, `dalan submit --exclude-sensitive` narrows the scope around protected paths. A pinned read without a scope selects repository-wide read scope and uses the same exclusions. Large read scopes use paged access when eligible. A paged read stores the approved file list rather than excluded names; use `list_files` to see the approved paths. Other submissions that narrow or withhold paths record the exclusions in the submission response and stored assignment, including on retries. The workspace tools refuse paths outside the granted list or explicitly excluded, and an explicitly named protected path still refuses submission.
+ 
+ 
+ **Allow-list in the brief.** The bridge documents the authorized read allow-list in the brief: it appends `Read allow-list (scope_paths; ...)` with every scope path to a free-form brief (structured briefs already have one), subject to the size limits. A brief that mentions an excluded file without naming it gets a submission warning. A retry with the original assignment still matches.
+diff --git a/scripts/test-segments.json b/scripts/test-segments.json
+--- a/scripts/test-segments.json
++++ b/scripts/test-segments.json
+@@ -502,5 +502,6 @@
+   "node --test src/owner-pull-advice.test.mjs src/owner-wait-identity.test.mjs scripts/acp-selection-refusal.test.mjs integrations/harnesses/request-id-contract.test.mjs",
+   "node --test src/test-support/full-snapshot-rewake.test.mjs",
+   "node --test scripts/result-delivery-evidence.test.mjs scripts/legacy-result-ack-test.mjs",
+-  "node --test src/pin-offer-readiness.test.mjs src/work-timing.test.mjs"
++  "node --test src/pin-offer-readiness.test.mjs src/work-timing.test.mjs",
++  "node --test src/paged-read-scope.test.mjs"
+ ]
+diff --git a/scripts/test-qualification-policy.json b/scripts/test-qualification-policy.json
+--- a/scripts/test-qualification-policy.json
++++ b/scripts/test-qualification-policy.json
+@@ -1,5 +1,5 @@
+ {
+-  "manifest_sha256": "0f68dab4642b16e4d5f4cdfa744aef13b95437c1118c1adf11767dcb1b50c545",
++  "manifest_sha256": "f1cc886bf6c432eeb7dba97cedd792f56fd1282e0b6169bab429a68d5caf3c46",
+   "local_lanes": 3,
+   "host": [
+     85,
+diff --git a/src/paged-read-scope.test.mjs b/src/paged-read-scope.test.mjs
+new file mode 100644
+--- /dev/null
++++ b/src/paged-read-scope.test.mjs
+@@ -0,0 +1,77 @@
++import assert from 'node:assert/strict';
++import { mkdtempSync, rmSync } from 'node:fs';
++import { tmpdir } from 'node:os';
++import { join } from 'node:path';
++import { test } from 'node:test';
++import { validateSubmission } from './submission-policy.mjs';
++
++const oneListLimit = 256 * 1024;
++const withheldFixture = 'safe/not-in-this-fixture-grant.txt';
++const approved = Array.from({length: 1024}, (_, i) => {
++  const stem = `safe/fixture-${String(i).padStart(4,'0')}-`;
++  const target = i === 1023 ? 252 : 253;
++  const fill = target - stem.length - '.txt'.length;
++  return stem + 'é'.repeat(Math.floor(fill/2)) + 'a'.repeat(fill%2) + '.txt';
++});
++const oneByteOver = [...approved.slice(0,-1), approved.at(-1) + 'x'];
++const task = paths => ({
++  schema_version: 1,
++  request_id: 'req_paged_read_fixture',
++  brief: 'Review the selected files.',
++  expected_output: 'A summary.',
++  execution_scope: 'read-only',
++  inputs: [{ github_repo: 'example/fixture', base_sha: 'a'.repeat(40) }],
++  scope_paths: paths, read_paths: paths, read_list: paths,
++});
++const options = files => ({
++  worker: 'dot', excludeSensitive: true, allowPagedReadScope: true,
++  inheritedExclusions: [{ path: withheldFixture, reason: 'fixture exclusion' }],
++  // Only synthetic directory entries, never a repository or a file read.
++  scanInput: () => ({
++    files: [...files, withheldFixture], regularFiles: [...files, withheldFixture],
++    diffFiles: [], diff: '', symlinks: [],
++  }),
++});
++
++test('paged read list uses its exact UTF-8 JSON byte boundary and round-trips safely', t => {
++  const home = mkdtempSync(join(tmpdir(),'dalan-paged-read-fixture-'));
++  const previousHome = process.env.HOME;
++  const previousServiceHome = process.env.DALAN_HOME;
++  process.env.HOME = home;
++  process.env.DALAN_HOME = home;
++  t.after(() => {
++    if (previousHome === undefined) delete process.env.HOME;
++    else process.env.HOME = previousHome;
++    if (previousServiceHome === undefined) delete process.env.DALAN_HOME;
++    else process.env.DALAN_HOME = previousServiceHome;
++    rmSync(home,{ recursive: true, force: true });
++  });
++
++  const bytes = files => Buffer.byteLength(JSON.stringify(files),'utf8');
++  assert.equal(bytes(approved), oneListLimit);
++  assert.equal(bytes(oneByteOver), oneListLimit + 1);
++  assert.ok(JSON.stringify(oneByteOver).length < oneListLimit, 'UTF-16 units must not pass the over-limit case');
++
++  const response = validateSubmission(task(['safe']),options(approved));
++  assert.equal(response.paged_read_scope,true);
++  const encoded = JSON.stringify(response);
++  const roundTrip = JSON.parse(encoded);
++  assert.deepEqual(roundTrip,response);
++  for (const field of ['scope_paths','read_paths','read_list']) {
++    assert.deepEqual(roundTrip[field],approved);
++    assert.equal(bytes(roundTrip[field]),oneListLimit);
++  }
++  assert.ok(Buffer.byteLength(encoded,'utf8') > oneListLimit,'the array limit is not a response limit');
++  assert.ok(!Object.hasOwn(roundTrip,'scope_excluded'));
++  assert.ok(!encoded.includes(withheldFixture));
++  assert.throws(() => validateSubmission(task(['safe']),options(oneByteOver)),{code:'scope_representation_limit'});
++
++  const named = [approved[0], approved.at(-1)];
++  const narrow = validateSubmission(task(named),options(approved));
++  assert.equal(narrow.paged_read_scope,undefined);
++  assert.deepEqual(narrow.scope_paths,named);
++  assert.throws(() => validateSubmission(task([withheldFixture]),options(approved)),/the prior assignment excluded this path/);
++  const correction = validateSubmission(task(named),{...options(approved),pagedReadPrior:roundTrip});
++  assert.equal(correction.paged_read_scope,true);
++  for (const field of ['scope_paths','read_paths','read_list']) assert.deepEqual(correction[field],named);
++});

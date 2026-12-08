@@ -1,0 +1,292 @@
+diff --git a/src/mcp-stdio.mjs b/src/mcp-stdio.mjs
+index 1318333..a6d3480 100644
+--- a/src/mcp-stdio.mjs
++++ b/src/mcp-stdio.mjs
+@@ -27,6 +27,7 @@ import { serviceHomeFor } from './default-home.mjs';
+ import { ownerToken, readOrCreateSecret } from './owner-capability.mjs';
+ import { captureRequesterLocalContext, requesterAdvertisedContextLimit, withRequesterLocalContext } from './requester-local-context.mjs';
+ import { isLiteralScopePath, sensitivePolicyPaths } from './submission-policy.mjs';
++import { normalizeRequester, requesterFromEnv } from './requester-identity.mjs';
+ import { createTaskRoute, TaskError, TASKS_CAPABILITIES, TASKS_EXTENSION } from './mcp-tasks.mjs';
+ 
+ const MODERN_VERSION = '2026-07-28';
+@@ -119,6 +120,8 @@ const localSelectionProps = {
+   local_context_file:{type:'string',description:'One relative Markdown or text file in the local operator-configured requester context root.'},
+   require_local_context:{type:'boolean',description:'Refuse without creating a job if no local_context_file is provided.'},
+ };
++// Recorded on the job beside the assignment, never inside it, so the owner can count jobs per requesting agent thread.
++const requesterSelection = {requester:{type:'string',description:'Optional name of the requesting agent thread or session, at most 256 UTF-8 bytes. Defaults to DALAN_REQUESTER, otherwise unknown.'}};
+ function workTool(name,title,description,properties,required,readOnlyHint=false,destructiveHint=false) {
+   return {name,title,description,inputSchema:{type:'object',additionalProperties:false,properties,required},
+     annotations:{title,readOnlyHint,destructiveHint,idempotentHint:true,openWorldHint:false}};
+@@ -147,15 +150,15 @@ const MCP_ARTIFACT_MAX_BYTES = 512 * 1024;
+ const workArtifactId = {type:'string',pattern:'^art_[-\\w]{8,128}$'};
+ const workTools = [
+   workTool('dalan_work_offer','Offer continuing work','Submit immediately and return durable work IDs, without waiting or using native Tasks.',
+-    {...submitProperties,...continuingDestination,assignment:continuingAssignment,subagent_id:handleId,require_native_tasks:nativePolicy,...localSelectionProps},['assignment']),
++    {...submitProperties,...continuingDestination,assignment:continuingAssignment,subagent_id:handleId,require_native_tasks:nativePolicy,...localSelectionProps,...requesterSelection},['assignment']),
+   workTool('dalan_work_recover','Recover continuing work','Read authenticated job history, or the original result for a specified request ID.',
+     {...workIdProps,after:{type:'integer',minimum:0}},['subagent_id'],true),
+   workTool('dalan_work_artifact','Read exact work artifact','Return bounded sealed bytes for this authorized work and subagent, including intermediate artifacts before finish.',
+     {...workIdProps,artifact_id:workArtifactId},['subagent_id','request_id','artifact_id'],true),
+   workTool('dalan_work_follow','Follow up on continuing work','Offer a new request on the same handle after an identified predecessor.',
+-    {...submitProperties,...continuingDestination,assignment:continuingAssignment,subagent_id:handleId,prior_request_id:requestId,require_native_tasks:nativePolicy,...localSelectionProps},['assignment','subagent_id','prior_request_id']),
++    {...submitProperties,...continuingDestination,assignment:continuingAssignment,subagent_id:handleId,prior_request_id:requestId,require_native_tasks:nativePolicy,...localSelectionProps,...requesterSelection},['assignment','subagent_id','prior_request_id']),
+   workTool('dalan_work_correct','Replace active continuing work','Atomically revoke the prior queued or claimed work and queue its linked correction on the same handle. Does not promise physical stop or an immediate worker handoff.',
+-    {assignment:continuingAssignment,subagent_id:handleId,prior_request_id:requestId,require_native_tasks:nativePolicy},
++    {assignment:continuingAssignment,subagent_id:handleId,prior_request_id:requestId,require_native_tasks:nativePolicy,...requesterSelection},
+     ['assignment','subagent_id','prior_request_id'],false,true),
+   workTool('dalan_work_questions','Read continuing work questions','Read current clarification questions using the local owner credential.',
+     workIdProps,['subagent_id','request_id'],true),
+@@ -458,11 +461,16 @@ export function createRequesterWorkRoute({call, credential, capture, remember})
+       throw e;
+     }
+   }
++  const baseSend=send;
+   return async (name,args) => {
+     let mutationSent=false;
+     let pendingOffer=null;
+     const correcting=name==='dalan_work_correct';
++    // Name the requesting thread on /submit only; an older bridge ignores the extra field.
++    let who;
++    const send=(route,auth,method='GET',payload)=>baseSend(route,auth,method,route==='/submit'&&who!==undefined?{...payload,requester:who}:payload);
+     try {
++      if(args.requester!==undefined) { try { who=normalizeRequester(args.requester); } catch(e) { throw fail(e.message); } }
+       let a=args.assignment===undefined?null:normalizedAssignment(args);
+       if(a&&!new RegExp(requestId.pattern).test(a.request_id??'')) throw fail('assignment requires a valid request_id');
+       if(a&&(a.protocol!==undefined||a.routing!==undefined)) throw fail('continuing work requires an ordinary assignment');
+@@ -615,7 +623,9 @@ export function createRequesterWorkRoute({call, credential, capture, remember})
+   };
+ }
+ export async function localRequesterWork(name,args) {
+-  return createRequesterWorkRoute(localWorkLink())(name,args);
++  // The local requester setting names the thread when the tool call does not.
++  const fromEnv=requesterFromEnv();
++  return createRequesterWorkRoute(localWorkLink())(name,fromEnv!==undefined&&args?.requester===undefined?{...args,requester:fromEnv}:args);
+ }
+ 
+ const tasks = createTaskRoute({
+diff --git a/src/server.mjs b/src/server.mjs
+index 9557449..c176c2a 100644
+--- a/src/server.mjs
++++ b/src/server.mjs
+@@ -65,6 +65,7 @@ import { authConfig, assertPublicRouteAuth, isLoopbackBindHost, protectedResourc
+ import { beginMcpOutcome, recordMcpResponse, pathShape, uaToken } from './mcp-outcome.mjs';
+ import { lifecycleMetrics, retainLifecycle, controlScopeText } from './lifecycle.mjs';
+ import { normalizeMeta } from './objectives.mjs';
++import { normalizeRequester } from './requester-identity.mjs';
+ import { createRequestLog } from './request-log.mjs';
+ import { createLoopbackProbe } from './loopback-probe.mjs';
+ import { logShutdownSignals } from './shutdown-signal.mjs';
+@@ -2310,6 +2311,7 @@ const adminServer=http.createServer(async(req,res)=>{
+       assertRepoAllowed(storedTarget??target??'dot',payload);
+       if(body.max_queued!==undefined&&(!Number.isSafeInteger(body.max_queued)||body.max_queued<1)) throw new Error('invalid max_queued');
+       if(body.caller_waiting!==undefined&&typeof body.caller_waiting!=='boolean') throw new Error('invalid caller_waiting');
++      if(body.requester!==undefined) normalizeRequester(body.requester);
+       if(body.review!==undefined&&typeof body.review!=='boolean') throw new Error('invalid review');
+       if(body.background!==undefined&&body.background!==true) throw new Error('invalid background');
+       if(body.allow_main!==undefined&&typeof body.allow_main!=='boolean') throw new Error('invalid allow_main');
+@@ -2430,7 +2432,7 @@ const adminServer=http.createServer(async(req,res)=>{
+         commitTarget=store.get(payload.request_id).target_worker;
+       }
+       mutationMayHaveCommitted=true;
+-      const result=store.submit(payload,delivery,environmentId,owner,body.review===true,preflight,body.background===true?'background':'normal',meta,(()=>{const r=renderAssignment(submitted);return payload.brief!==r.brief||JSON.stringify(payload.scope_paths)!==JSON.stringify(r.scope_paths);})()?submitted:payload,body.max_queued??null,commitTarget,explicitExecution,workers.defaultExecution,requiredCapabilities,defaultValidity?.valid_until??null,commandKey,supersedes,destinationRevision,null,generation??null,body.relationship_id??null,revises,follows,body.caller_waiting,subagentOptions,true);
++      const result=store.submit(payload,delivery,environmentId,owner,body.review===true,preflight,body.background===true?'background':'normal',meta,(()=>{const r=renderAssignment(submitted);return payload.brief!==r.brief||JSON.stringify(payload.scope_paths)!==JSON.stringify(r.scope_paths);})()?submitted:payload,body.max_queued??null,commitTarget,explicitExecution,workers.defaultExecution,requiredCapabilities,defaultValidity?.valid_until??null,commandKey,supersedes,destinationRevision,null,generation??null,body.relationship_id??null,revises,follows,body.caller_waiting,subagentOptions,true,body.requester);
+       // Only a committed first replacement wakes the TARGET's already-attached waiter.
+       if(supersedes&&!result.duplicate) {
+         const targetId=supersedes.target_id,waiter=waiters.get(targetId);
+diff --git a/src/status-evidence.mjs b/src/status-evidence.mjs
+index cc5d45b..03baa08 100644
+--- a/src/status-evidence.mjs
++++ b/src/status-evidence.mjs
+@@ -34,6 +34,7 @@ export function statusEvidence(store) {
+     denial_suspected: summarize(text => denial.test(text)),
+     worker_reported_guardian_wait: summarize(text => denial.test(text) && waiting.test(text)),
+     worker_pause: 'unknown',
++    ...(typeof store.requesterCounts === 'function' ? { requester_counts: store.requesterCounts() } : {}),
+   };
+ }
+ 
+diff --git a/src/store.mjs b/src/store.mjs
+index 75bd8ed..7fd9ace 100644
+--- a/src/store.mjs
++++ b/src/store.mjs
+@@ -9,6 +9,7 @@ import { defaultPath } from './paths.mjs';
+ import { readEnv } from './env.mjs';
+ import { validateOwnerNote } from './submission-policy.mjs';
+ import { redactOutput } from './redaction.mjs';
++import { normalizeRequester, UNKNOWN_REQUESTER } from './requester-identity.mjs';
+ import { statusEvidence } from './status-evidence.mjs';
+ import { assertPreflight } from './pr-preflight.mjs';
+ import { lifecycleSchema, backfillLifecycle, progressType, addControlColumns, controlTypes } from './lifecycle.mjs';
+@@ -1175,6 +1176,11 @@ export class Store {
+       CREATE INDEX IF NOT EXISTS continuing_subagent_history ON continuing_subagent_jobs(subagent_id,seq);`);
+       if(!this.db.prepare("SELECT 1 FROM pragma_table_info('claims') WHERE name='run_timeout_ms'").get())
+         this.db.exec('ALTER TABLE claims ADD COLUMN run_timeout_ms INTEGER');
++      // Who asked for the job (the requesting agent thread or session). Nullable and outside the payload and its intent
++      // hash; rows from before this column read as 'unknown'. Additive and idempotent, so it needs no schema number.
++      if(!this.db.prepare("SELECT 1 FROM pragma_table_info('assignments') WHERE name='requester'").get())
++        this.db.exec('ALTER TABLE assignments ADD COLUMN requester TEXT');
++      this.db.exec('CREATE INDEX IF NOT EXISTS assignments_created_requester ON assignments(created_at,requester)');
+       // Older bridges read every open row of worker_breaks as a primary-worker hold.
+       // Keep secondary-worker holds out of that table so a rollback can still read current data.
+       this.db.exec(`CREATE TABLE IF NOT EXISTS scoped_worker_breaks(
+@@ -1954,7 +1960,7 @@ export class Store {
+       throw Object.assign(new Error('pinned_source_unavailable: the exact revision is not materialized for this worker'),{code:'DOT_BRIDGE_INFRASTRUCTURE'});
+   }
+   submit(...args) { return this.transaction(()=>this.submitInTransaction(...args)); }
+-  submitInTransaction(payload, deliveryOrThreadId, environmentId, ownerToken, review=false, preflight=null, priority='normal', meta=null, identity=payload, maxQueued=null, targetWorker=undefined, execution=null, defaultExecution='host', requiredCapabilities=null, defaultValidUntil=null, commandKey=null, supersedes=null, destinationRevision=null, inheritedOwnerHash=null, parentGeneration=null, relationshipId=null, revises=null, follows=null, callerWaiting=undefined, subagentOptions=undefined, captureAdmission=false) {
++  submitInTransaction(payload, deliveryOrThreadId, environmentId, ownerToken, review=false, preflight=null, priority='normal', meta=null, identity=payload, maxQueued=null, targetWorker=undefined, execution=null, defaultExecution='host', requiredCapabilities=null, defaultValidUntil=null, commandKey=null, supersedes=null, destinationRevision=null, inheritedOwnerHash=null, parentGeneration=null, relationshipId=null, revises=null, follows=null, callerWaiting=undefined, subagentOptions=undefined, captureAdmission=false, requester=undefined) {
+     if(!this.db.isTransaction) throw new Error('transaction_required');
+     if(callerWaiting!==undefined&&typeof callerWaiting!=='boolean') throw new Error('invalid caller_waiting');
+     if(payload.request_id.startsWith(PULL_PAGE_PREFIX)||!inheritedOwnerHash&&this.pullQueue.row(payload.request_id)) throw new Error('request_id reserved for policy work');
+@@ -1967,6 +1973,7 @@ export class Store {
+     if(targetWorker==='pool') throw new Error('worker \"pool\" is not supported');
+     const {delivery,mode:deliveryAdapter,address:deliveryAddress,version:deliveryAdapterVersion,threadId,deliveryValue}=deliveryColumns(deliveryOrThreadId);
+     const m=normalizeMeta(meta);
++    const requesterName=normalizeRequester(requester);
+     if(!['normal','background'].includes(priority)) throw new Error('invalid priority');
+     const retry=this.checkRetry(payload,deliveryOrThreadId,environmentId,ownerToken,review,priority,meta,identity,targetWorker,execution,requiredCapabilities,commandKey,supersedes,destinationRevision,revises,follows,callerWaiting);
+     if(retry) return subagent?{...retry,subagent_id:subagent.id}:retry;
+@@ -2024,6 +2031,7 @@ export class Store {
+     this.db.prepare('INSERT INTO assignments(request_id,payload,payload_hash,thread_id,environment_id,status,created_at,owner_hash,review,delivery,priority,objective_key,revision,task_kind,source,target_worker,execution,required_capabilities,delivery_adapter,delivery_address,delivery_adapter_version,caller_waiting) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id,body,payloadHash,threadId,environmentId??'','queued',this.stamp(),ownerHash,review?1:0,deliveryValue,priority,...metaFields.map(k=>k==='source'?toStoredSource(m[k],this.legacyFixNames):m[k]),targetWorker??'dot',execution??defaultExecution,requiredCapabilities?JSON.stringify(requiredCapabilities):null,deliveryAdapter,deliveryAddress,deliveryAdapterVersion,callerWaiting?1:0);
+     if(typeof parentGeneration==='string')this.db.prepare('UPDATE assignments SET parent_generation=? WHERE request_id=?').run(parentGeneration,id);
+     if(relationship) this.db.prepare('UPDATE assignments SET relationship_id=? WHERE request_id=?').run(relationship.relationship_id,id);
++    this.db.prepare('UPDATE assignments SET requester=? WHERE request_id=?').run(requesterName,id);
+     if(subagent) {
+       const worker=targetWorker??'dot', relation=relationship?.relationship_id??null;
+       if(subagent.binding) {
+@@ -3110,7 +3118,14 @@ export class Store {
+     const timing=summarizeWorkTiming(collectWorkTiming(events),id,a.status);
+     const lifecycle_events=events.map(({type,at,actor,reason})=>({type,at,actor,reason}));
+ 
+-    return {...this.destinationFields(id),...(this.pullQueue.row(id)?{work_order_id:this.pullQueue.row(id).work_order_id,child_request_id:id}:{}),request_id:id,timing,supersedes,superseded_by,revises,...(follows?{follows:{...follows}}:{}),revised_by:this.newerRevision(id),apply:this.applyState(id),target_worker:a.target_worker,assignment:JSON.parse(a.payload),delivery_mode:a.delivery,t3_muted:this.deliveryMuted(id),thread_id:a.thread_id||null,environment_id:a.environment_id||null,parent_generation:a.parent_generation??null,status:a.status,execution:a.execution,required_capabilities:a.required_capabilities?JSON.parse(a.required_capabilities):[],review:!!a.review,created_at:a.created_at,valid_until:a.valid_until??null,valid_until_source:a.valid_until_source??null,expiry_requeues:a.expiry_requeues??0,...this.failureFields(id),cancelled_at:a.cancelled_at,cancelled_reason:a.cancelled_reason??null,cancellation_requested:!!a.cancelled_at,authority_revoked:authorityRevoked,...this.sandboxStop(id,authorityRevoked),claim,progress,lifecycle_events,report:report??null,late_evidence,delivery,...(resultDelivery?{result_delivery:resultDelivery}:{}),watch,owner_notes:this.ownerNotes(id),...this.workerRunsFor(id),publication_authority:this.publicationAuthority(id),worker_break_notices:this.breakNotices(id),claim_denied:this.claimDenial(id),skipped_by_worker:a.skipped_at?{at:a.skipped_at,listed_count:a.listed_count,passed_over:a.passed_over}:null,pr_preflights:this.db.prepare("SELECT phase,evidence FROM pr_preflights WHERE request_id=? ORDER BY CASE phase WHEN 'submit' THEN 0 ELSE 1 END").all(id).map(row=>({phase:row.phase,...JSON.parse(row.evidence)}))};
++    return {...this.destinationFields(id),...(this.pullQueue.row(id)?{work_order_id:this.pullQueue.row(id).work_order_id,child_request_id:id}:{}),request_id:id,timing,supersedes,superseded_by,revises,...(follows?{follows:{...follows}}:{}),revised_by:this.newerRevision(id),apply:this.applyState(id),target_worker:a.target_worker,requester:a.requester??UNKNOWN_REQUESTER,assignment:JSON.parse(a.payload),delivery_mode:a.delivery,t3_muted:this.deliveryMuted(id),thread_id:a.thread_id||null,environment_id:a.environment_id||null,parent_generation:a.parent_generation??null,status:a.status,execution:a.execution,required_capabilities:a.required_capabilities?JSON.parse(a.required_capabilities):[],review:!!a.review,created_at:a.created_at,valid_until:a.valid_until??null,valid_until_source:a.valid_until_source??null,expiry_requeues:a.expiry_requeues??0,...this.failureFields(id),cancelled_at:a.cancelled_at,cancelled_reason:a.cancelled_reason??null,cancellation_requested:!!a.cancelled_at,authority_revoked:authorityRevoked,...this.sandboxStop(id,authorityRevoked),claim,progress,lifecycle_events,report:report??null,late_evidence,delivery,...(resultDelivery?{result_delivery:resultDelivery}:{}),watch,owner_notes:this.ownerNotes(id),...this.workerRunsFor(id),publication_authority:this.publicationAuthority(id),worker_break_notices:this.breakNotices(id),claim_denied:this.claimDenial(id),skipped_by_worker:a.skipped_at?{at:a.skipped_at,listed_count:a.listed_count,passed_over:a.passed_over}:null,pr_preflights:this.db.prepare("SELECT phase,evidence FROM pr_preflights WHERE request_id=? ORDER BY CASE phase WHEN 'submit' THEN 0 ELSE 1 END").all(id).map(row=>({phase:row.phase,...JSON.parse(row.evidence)}))};
++  }
++  // Jobs per requesting agent thread over a recent window. Rows from before the requester column read as 'unknown'.
++  requesterCounts({hours=24,limit=50}={}) {
++    const since=new Date(Date.parse(this.stamp())-hours*3600000).toISOString();
++    const rows=this.db.prepare("SELECT COALESCE(requester,'unknown') name,count(*) n FROM assignments WHERE created_at>=? GROUP BY 1 ORDER BY n DESC,name LIMIT ?").all(since,limit+1);
++    const totals=this.db.prepare("SELECT count(*) total,coalesce(sum(requester IS NULL OR requester='unknown'),0) unnamed FROM assignments WHERE created_at>=?").get(since);
++    return {window_hours:hours,since,total:totals.total,unknown:totals.unnamed,by_requester:Object.fromEntries(rows.slice(0,limit).map(r=>[r.name,r.n])),truncated:rows.length>limit};
+   }
+   // D9: store the worker's own run receipts in the report transaction.
+   recordWorkerRuns(id,claimId,{runs,run_limit}) {
+diff --git a/src/requester-identity.mjs b/src/requester-identity.mjs
+new file mode 100644
+index 0000000..d966f9d
+--- /dev/null
++++ b/src/requester-identity.mjs
+@@ -0,0 +1,20 @@
++// Who asked for a job: the requesting agent thread or session, as the requester names itself. It is stored beside
++// the payload, never inside it or its intent hash, so it never changes retry identity. 'unknown' when none is given.
++export const UNKNOWN_REQUESTER='unknown';
++export const REQUESTER_MAX_BYTES=256;
++const controls=/[\x00-\x1f\x7f]/;
++export function normalizeRequester(value) {
++  if(value===undefined||value===null) return UNKNOWN_REQUESTER;
++  if(typeof value!=='string') throw new Error('invalid requester: use a string');
++  const name=value.trim();
++  if(!name) return UNKNOWN_REQUESTER;
++  if(Buffer.byteLength(name)>REQUESTER_MAX_BYTES||controls.test(name))
++    throw new Error(`invalid requester: use at most ${REQUESTER_MAX_BYTES} UTF-8 bytes and no control characters`);
++  return name;
++}
++// The local requester setting, DALAN_REQUESTER, read by local requester tools. An unusable value is ignored.
++export function requesterFromEnv(env=process.env) {
++  const value=env.DALAN_REQUESTER;
++  if(typeof value!=='string'||!value.trim()) return undefined;
++  try { return normalizeRequester(value); } catch { return undefined; }
++}
+diff --git a/src/requester-identity.test.mjs b/src/requester-identity.test.mjs
+new file mode 100644
+index 0000000..fec40f2
+--- /dev/null
++++ b/src/requester-identity.test.mjs
+@@ -0,0 +1,86 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import { Store } from './store.mjs';
++import { statusEvidence } from './status-evidence.mjs';
++import { createRequesterWorkRoute } from './mcp-stdio.mjs';
++import { normalizeRequester, requesterFromEnv, UNKNOWN_REQUESTER } from './requester-identity.mjs';
++
++const clock=Date.parse('2026-12-07T12:00:00.000Z');
++const job=request_id=>({schema_version:1,request_id,brief:'Read the fixture',inputs:[],expected_output:'fixture result',execution_scope:'read-only'});
++const fresh=()=>new Store(':memory:',{now:()=>clock,capacity:50});
++// Store.submit takes the requester as its last positional argument, after captureAdmission.
++function submit(store,requestId,requester) {
++  const a=job(requestId);
++  return store.submit(a,{mode:'none'},'','fixture-owner',false,null,'normal',null,a,null,undefined,null,'host',
++    null,null,null,null,null,null,null,null,null,null,undefined,undefined,false,requester);
++}
++const handle='sg_'+'A'.repeat(26);
++const unused=()=>'not-a-real-value';
++function fakeBridge() {
++  const posted=[];
++  const call=async(route,{payload}={})=>{
++    if(route.startsWith('/subagent')) return {subagent_id:new URLSearchParams(route.split('?')[1]).get('id'),work:[]};
++    if(route==='/submit') { posted.push(payload); return {request_id:payload.assignment.request_id,subagent_id:payload.subagent_id,status:'queued'}; }
++    return {};
++  };
++  return {posted,call};
++}
++
++test('normalizeRequester trims a name and reads a missing one as unknown',()=>{
++  assert.equal(normalizeRequester(undefined),UNKNOWN_REQUESTER);
++  assert.equal(normalizeRequester(null),UNKNOWN_REQUESTER);
++  assert.equal(normalizeRequester('   '),UNKNOWN_REQUESTER);
++  assert.equal(normalizeRequester('  duet:thread-12 '),'duet:thread-12');
++  assert.throws(()=>normalizeRequester(7),/invalid requester/);
++  assert.throws(()=>normalizeRequester('a\nb'),/invalid requester/);
++  assert.throws(()=>normalizeRequester('x'.repeat(257)),/invalid requester/);
++  assert.equal(requesterFromEnv({DALAN_REQUESTER:' cli-thread '}),'cli-thread');
++  assert.equal(requesterFromEnv({}),undefined);
++  assert.equal(requesterFromEnv({DALAN_REQUESTER:'bad\u0000name'}),undefined);
++});
++
++test('submit records the requester, and a job without one reads unknown',()=>{
++  const store=fresh();
++  submit(store,'req-named','duet:thread-a');
++  submit(store,'req-plain');
++  assert.equal(store.get('req-named').requester,'duet:thread-a');
++  assert.equal(store.get('req-plain').requester,'unknown');
++  assert.throws(()=>submit(store,'req-bad','bad\nname'),/invalid requester/);
++  assert.equal(store.hasAssignment('req-bad'),false);
++});
++
++test('requester counts group recent jobs and count rows from before the column as unknown',()=>{
++  const store=fresh();
++  submit(store,'count-1','duet:thread-a');
++  submit(store,'count-2','duet:thread-a');
++  submit(store,'count-3','duet:thread-b');
++  submit(store,'count-4');
++  store.db.prepare('UPDATE assignments SET requester=NULL WHERE request_id=?').run('count-3');
++  const counts=store.requesterCounts();
++  assert.equal(counts.window_hours,24);
++  assert.equal(counts.total,4);
++  assert.equal(counts.unknown,2);
++  assert.deepEqual(counts.by_requester,{'duet:thread-a':2,unknown:2});
++  assert.equal(counts.truncated,false);
++  assert.equal(store.requesterCounts({limit:1}).truncated,true);
++  assert.deepEqual(statusEvidence(store).requester_counts,counts);
++});
++
++test('a work offer names the requester on /submit only when one is given',async()=>{
++  const plain=fakeBridge();
++  await createRequesterWorkRoute({call:plain.call,credential:unused})('dalan_work_offer',{assignment:job('offer-plain'),subagent_id:handle});
++  assert.equal(plain.posted.length,1);
++  assert.equal(Object.hasOwn(plain.posted[0],'requester'),false);
++  const named=fakeBridge();
++  await createRequesterWorkRoute({call:named.call,credential:unused})('dalan_work_offer',{assignment:job('offer-named'),subagent_id:handle,requester:' duet:thread-a '});
++  assert.equal(named.posted.length,1);
++  assert.equal(named.posted[0].requester,'duet:thread-a');
++});
++
++test('an invalid requester refuses the offer before anything is submitted',async()=>{
++  const bridge=fakeBridge();
++  let outcome;
++  try { outcome=await createRequesterWorkRoute({call:bridge.call,credential:unused})('dalan_work_offer',{assignment:job('offer-bad'),subagent_id:handle,requester:'bad\nname'}); }
++  catch(e) { outcome=e; }
++  assert.equal(bridge.posted.length,0);
++  assert.equal(outcome?.request_id,undefined);

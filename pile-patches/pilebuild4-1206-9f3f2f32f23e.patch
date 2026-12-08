@@ -1,0 +1,160 @@
+diff --git a/bin/dot-worker.mjs b/bin/dot-worker.mjs
+index 7fa9a9c..773cdbe 100755
+--- a/bin/dot-worker.mjs
++++ b/bin/dot-worker.mjs
+@@ -43,7 +43,7 @@ import { applyPatch, listPatchFiles, materialize, readMaterializeGrant, patchMat
+ import { terminalSafe, jsonTerminalSafe } from '../src/terminal-safe.mjs';
+ import { loadOwnerWorkers, parseWorkers, submitTarget, updateWorkerRepoPolicy, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT } from '../src/workers.mjs';
+ import { adminSocketPathError, adminSocketPath } from '../src/admin-socket.mjs';
+-import { answerThroughJournal } from '../src/answer-journal.mjs';
++import { answerThroughJournal, MAX_ANSWER_BYTES } from '../src/answer-journal.mjs';
+ import { SESSION_ID, readJsonPrivate, sessionPath } from '../integrations/t3/acp-kit/src/session-store.mjs';
+ // An answer reply that takes longer than this counts as lost; the journaled envelope is sent again.
+ const ANSWER_TIMEOUT_MS=30000;
+@@ -797,7 +797,23 @@ async function main() {
+     case 'wait': { refuseUnknownOptions('wait',{flags:['--json','--drained'],values:['--timeout','--producer-thread','--max-claimed','--max-queued']}); if(args.includes('--drained')) { result=await waitDrained(); waitOutput=true; process.exitCode=drainedExitCodes[result.status]; break; } const id=args[0]; if(!id||id.startsWith('-')) throw new Error(`wait needs a request ID: ${cli} wait REQUEST_ID (list your jobs with: ${cli} inbox --all)`); result=await waitForAssignment(id,option('--timeout')); indexArtifacts(id,result); waitOutput=true; process.exitCode=waitExitCode(result.status); if(!json&&process.stdout.isTTY) { result=formatWaitLine(result,{id,cli,seconds:option('--timeout')===null?300:Number(option('--timeout'))}); plainOutput=true; } else if(!json) waitTimeoutNote(id,result); break; }
+     case 'note': { if(args.some(a=>a.startsWith('-')&&a!=='--json')) throw new Error('note accepts only --json as an option'); const [id,...parts]=args.filter(a=>a!=='--json'),text=parts.join(' '); if(!id||!text) throw new Error('note requires request id and text'); result=await request('/note','POST',{id,text},{'x-owner-capability':receipt(id).token}); break; }
+     case 'questions': { const ids=args.filter(a=>a!=='--json');if(ids.length!==1||ids[0].startsWith('-')) throw new Error('questions requires one request id (optional --json)');result=await request('/questions?id='+encodeURIComponent(ids[0]),'GET',null,{'x-owner-capability':receipt(ids[0]).token});break; }
+-    case 'answer': { if(args.some(a=>a.startsWith('-')&&a!=='--json')) throw new Error('answer accepts only --json as an option');const [id,questionId,...parts]=args.filter(a=>a!=='--json'),text=parts.join(' ');if(!id||!questionId||!text) throw new Error('answer requires request id, question id and text');
++    case 'answer': {
++      const stdin=args.includes('--stdin');
++      if(args.some(a=>a.startsWith('-')&&a!=='--json'&&!(stdin&&a==='--stdin'))) throw new Error('answer accepts only --stdin and --json as options');
++      const [id,questionId,...parts]=args.filter(a=>a!=='--json'&&a!=='--stdin');
++      if(!id||!questionId||(stdin&&parts.length)) throw new Error('answer requires request id, question id and either text or --stdin');
++      let text=parts.join(' ');
++      if(stdin) {
++        const chunks=[];let bytes=0;
++        for await(const chunk of process.stdin) {
++          bytes+=chunk.length;
++          if(bytes>MAX_ANSWER_BYTES) throw new Error(`answer text exceeds ${MAX_ANSWER_BYTES} UTF-8 bytes; nothing was sent or saved`);
++          chunks.push(chunk);
++        }
++        text=Buffer.concat(chunks).toString('utf8');
++        if(!text.trim()||text.includes('\u0000')) throw new Error('answer text must be nonblank and contain no NUL');
++      }
++      if(!text) throw new Error('answer requires request id, question id and text');
+       // Every answer goes through the journal: the key and expected revision are saved before the first send, so a crash or a lost reply is retried with the same envelope.
+       const owner=()=>({'x-owner-capability':receipt(id).token});
+       result=await answerThroughJournal({receiptsDir:receipts,job:id,questionId,text,
+diff --git a/scripts/answer-journal-e2e.mjs b/scripts/answer-journal-e2e.mjs
+index 5eef32a..62a2e9f 100644
+--- a/scripts/answer-journal-e2e.mjs
++++ b/scripts/answer-journal-e2e.mjs
+@@ -17,10 +17,12 @@ import { answerThroughJournal, prepare, send, reconcile, journalPath, AnswerJour
+ 
+ const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+ const adapter = new DotBridgeAdapter();
+-const cliHome = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'aj-'));
++const tempRoot = process.env.DOT_BRIDGE_TEST_TMP ?? os.tmpdir();
++fs.mkdirSync(tempRoot, { recursive: true });
++const cliHome = fs.mkdtempSync(path.join(tempRoot, 'aj-'));
+ const cliRoot = path.join(cliHome, '.local/share/dot-bridge'), receiptsDir = path.join(cliRoot, 'receipts'), relayPath = path.join(cliRoot, 'admin.sock');
+ fs.mkdirSync(receiptsDir, { recursive: true, mode: 0o700 });
+-const unitDir = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'aj-unit-'));
++const unitDir = fs.mkdtempSync(path.join(tempRoot, 'aj-unit-'));
+ 
+ // ---- relay: forwards to the real admin socket; a rule can cut the connection around a request ----------------
+ let running = null; // the CLI child that a cut kills
+@@ -48,11 +50,13 @@ const relay = http.createServer((req, res) => {
+   });
+ });
+ 
+-function runCli(args) {
++function runCli(args, input) {
+   const before = seen.length;
+   return new Promise(resolve => {
+-    const child = spawn(process.execPath, ['bin/dot-worker.mjs', 'answer', '--json', ...args], { cwd: repo, env: { PATH: process.env.PATH, HOME: cliHome, LANG: 'C.UTF-8' }, stdio: ['ignore', 'pipe', 'pipe'] });
++    const child = spawn(process.execPath, ['bin/dot-worker.mjs', 'answer', '--json', ...args], { cwd: repo, env: { PATH: process.env.PATH, HOME: cliHome, LANG: 'C.UTF-8' }, stdio: ['pipe', 'pipe', 'pipe'] });
+     running = child;
++    child.stdin.on('error', () => {});
++    child.stdin.end(input ?? '');
+     let stdout = '', stderr = '';
+     child.stdout.on('data', b => stdout += b); child.stderr.on('data', b => stderr += b);
+     child.on('close', (code, signal) => { running = null; resolve({ code, signal, stdout, stderr, calls: seen.slice(before) }); });
+@@ -104,6 +108,29 @@ try {
+   await adapter.init(); await adapter.reset();
+   await new Promise(resolve => relay.listen(relayPath, resolve));
+ 
++  // Stdin is verbatim, bounded, and uses the same journal as argv.
++  {
++    const job = await protocolJob('stdin_verbatim');
++    const text = '-1  is right\n--force\tα\n';
++    const first = await runCli([job.id, 'Q', '--stdin'], text);
++    assert.equal(first.code, 0, first.stderr);
++    assert.equal(answerOf(job.id), text);
++    assert.equal(journal(job.id).text, text);
++    assert.equal(JSON.parse(answerCalls(first)[0].body).text, text);
++    const again = await runCli([job.id, 'Q', '--stdin'], text);
++    assert.equal(again.code, 0, again.stderr);
++    assert.equal(answerCalls(again).length, 0, 'exact stdin retry posts nothing');
++    assert.equal(receipts(job.id), 1);
++    for (const invalid of ['', '  ', 'é'.repeat(2049)]) {
++      const refused = await runCli([job.id, 'Q', '--stdin'], invalid);
++      assert.notEqual(refused.code, 0);
++      assert.equal(refused.calls.length, 0);
++    }
++    const mixed = await runCli([job.id, 'Q', '--stdin', 'argv text'], text);
++    assert.notEqual(mixed.code, 0);
++    assert.equal(mixed.calls.length, 0);
++  }
++
+   // 1. Happy path, then the two local rules: same text resumes, different text refuses with no network.
+   {
+     const job = await protocolJob('happy');
+diff --git a/scripts/dalan-mcp-test.mjs b/scripts/dalan-mcp-test.mjs
+index 8363682..782144e 100644
+--- a/scripts/dalan-mcp-test.mjs
++++ b/scripts/dalan-mcp-test.mjs
+@@ -341,7 +341,7 @@ try {
+     [{ id: 'req_unknown_validation', question_id: '../q1', text: 'ok' }, /question_id/],
+     [{ id: 'req_unknown_validation', text: 'ok' }, /question_id/],
+     [{ id: 'req_unknown_validation', question_id: 'q1', text: 42 }, /text/],
+-    [{ id: 'req_unknown_validation', question_id: 'q1', text: '-option' }, /dash/],
++    [{ id: 'req_unknown_validation', question_id: 'q1', text: 'bad\u0000text' }, /NUL/],
+   ]) {
+     const invalid = await call('dalan_answer', args);
+     assert.equal(invalid.isError, true); assert.match(invalid.content[0].text, message);
+@@ -497,7 +497,7 @@ try {
+   assert.notEqual(questions.isError, true);
+   assert.ok(textOf(questions).questions.some(q => q.question_id === questionId));
+   // Exactly 4096 UTF-8 bytes is allowed. Preserve the exact text through the CLI journal.
+-  const answerText = 'é'.repeat(2048);
++  const answerText = '--force  is fine\n' + 'é'.repeat(2040);
+   const answerArgs = { id: requestId, question_id: questionId, text: answerText };
+   const answered = await call('dalan_answer', answerArgs);
+   assert.notEqual(answered.isError, true, JSON.stringify(answered));
+diff --git a/src/mcp-stdio.mjs b/src/mcp-stdio.mjs
+index 1318333..fee11b6 100644
+--- a/src/mcp-stdio.mjs
++++ b/src/mcp-stdio.mjs
+@@ -105,7 +105,7 @@ export const TOOLS = [
+     inputSchema: { type: 'object', additionalProperties: false, required: ['id', 'question_id', 'text'], properties: {
+       id: requestId,
+       question_id: { type: 'string', pattern: '^(?!-)[A-Za-z0-9_.:-]{1,128}$' },
+-      text: { type: 'string', description: `Nonblank answer, at most ${MAX_ANSWER_BYTES} UTF-8 bytes. Text beginning with a dash is not supported by the CLI.` } } },
++      text: { type: 'string', description: `Nonblank answer, at most ${MAX_ANSWER_BYTES} UTF-8 bytes. Whitespace is preserved.` } } },
+     annotations: { title: 'Answer a job question', readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false } },
+   { name: 'dalan_status', title: 'Bridge status',
+     description: 'Show the bridge status (`dalan status --json`): queue, workers and health.',
+@@ -196,7 +196,7 @@ function validate(tool, args) {
+     if (spec.type === 'array' && value.some(item => typeof item !== 'string' || !item || item.includes(',') || item.includes('\u0000'))) throw fail(`argument "${key}" must contain nonempty capability names`);
+     if (spec.enum && !spec.enum.includes(value)) throw fail(`argument "${key}" must be one of ${spec.enum.join(', ')}`);
+     if (spec.pattern && !new RegExp(spec.pattern).test(value)) throw fail(`argument "${key}" is not a valid request id (8-128 letters, digits, _ or -; cannot start with a dash)`);
+-    if (spec.type === 'string' && value.startsWith('--')) throw fail(`argument "${key}" must not start with --`);
++    if (spec.type === 'string' && value.startsWith('--') && !(tool.name === 'dalan_answer' && key === 'text')) throw fail(`argument "${key}" must not start with --`);
+   }
+   return args;
+ }
+@@ -382,10 +382,9 @@ const handlers = {
+   async dalan_answer(args) {
+     if (!args.text.trim()) throw fail('answer text must not be blank');
+     if (Buffer.byteLength(args.text) > MAX_ANSWER_BYTES) throw fail(`answer text exceeds ${MAX_ANSWER_BYTES} UTF-8 bytes; nothing was sent or saved`);
+-    // The CLI treats leading dashes as options and argv cannot carry NUL.
+-    if (args.text.startsWith('-') || args.text.includes('\u0000')) throw fail('answer text must not start with a dash or contain NUL');
++    if (args.text.includes('\u0000')) throw fail('answer text must not contain NUL');
+     if (args.question_id.startsWith('-') || args.question_id.includes('\u0000')) throw fail('question_id must not start with a dash or contain NUL');
+-    const run = await runCli(['answer', args.id, args.question_id, args.text]);
++    const run = await runCli(['answer', args.id, args.question_id, '--stdin'], { input: args.text });
+     const value = run.code === 0 ? parseJson(run.stdout) : undefined;
+     return value !== undefined ? asResult({ value }) : asResult(cliError(run, 'answer', args.id));
+   },

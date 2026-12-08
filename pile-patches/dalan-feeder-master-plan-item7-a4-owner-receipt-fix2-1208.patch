@@ -1,0 +1,103 @@
+diff --git a/src/requester-evidence-offer.mjs b/src/requester-evidence-offer.mjs
+--- a/src/requester-evidence-offer.mjs
++++ b/src/requester-evidence-offer.mjs
+@@ -1,3 +1,4 @@
++import {createHash} from 'node:crypto';
+ import fs from 'node:fs';
+ 
+ const maxAssignmentBytes=1024*1024;
+@@ -75,12 +76,18 @@
+   let assignment;
+   try {
+     assignment=flags.file?read(flags.file):{schema_version:1,request_id:flags.id,brief:flags.brief,inputs:[],execution_scope:'read-only',expected_output:'A plain-text answer.'};
++    if(typeof assignment?.request_id!=='string'||!requestId.test(assignment.request_id))throw new Error('invalid request_id');
+     if(linked&&assignment.request_id===flags.prior)throw new Error('same request');
+     if(!linked&&flags.execution==='worker'&&assignment.execution_scope!=='implementation')
+       return {exitCode:2,value:{code:'implementation_scope_required',error:'Use --execution worker only for an explicitly authorized implementation assignment.',request_certainty:'not_sent'}};
+   } catch {
+     return {exitCode:2,value:{code:'invalid_work_assignment',error:'Select a readable ordinary assignment JSON file.',request_certainty:'not_sent'}};
+   }
++  // These are the caller's original inputs, not IDs or instructions from an
++  // unverified reply. A handle identifies work; it does not authorize a read.
++  const original={request_id:assignment.request_id,
++    subagent_id:linked?flags.handle:'sg_'+createHash('sha256').update(assignment.request_id).digest('base64url')};
++  const recover={...original,recovery:{tool:'dalan_work_recover',arguments:original}};
+   let result;
+   try {
+     result=await work(correct?'dalan_work_correct':follow?'dalan_work_follow':'dalan_work_offer',{
+@@ -91,7 +98,7 @@
+       }:{worker:flags.worker,local_context_file:flags.local_context_file,require_local_context:true}),
+     });
+   } catch {
+-    return {exitCode:1,value:{code:'work_receipt_unconfirmed',error:'The owner route did not return a receipt. Look up the original request before retrying.',request_certainty:'unconfirmed'}};
++    return {exitCode:1,value:{code:'work_receipt_unconfirmed',error:'The owner route did not return a receipt. Look up the original request before retrying.',request_certainty:'unconfirmed',...recover}};
+   }
+   const reply=result?.structuredContent;
+   if(result?.isError===true){
+@@ -101,11 +108,11 @@
+     const error=limitMessage?reply.error:request_certainty==='unconfirmed'?
+       'The offer did not return a verified receipt. Look up the original request before retrying.':
+       'The offer was refused. No new work was created.';
+-    return {exitCode:1,value:{code,request_certainty,error}};
++    return {exitCode:1,value:{code,request_certainty,error,...(request_certainty==='unconfirmed'?recover:{})}};
+   }
+   if(reply?.request_id!==assignment.request_id||!subagentId.test(reply?.subagent_id??'')||(linked&&reply.subagent_id!==flags.handle)||
+     (correct&&(reply.withdraw_prior!==true||reply.require_active_prior!==true||reply.prior_request_id!==flags.prior))){
+-    return {exitCode:1,value:{code:'work_receipt_unconfirmed',error:'The owner route did not return matching IDs. Look up the original request before retrying.',request_certainty:'unconfirmed'}};
++    return {exitCode:1,value:{code:'work_receipt_unconfirmed',error:'The owner route did not return matching IDs. Look up the original request before retrying.',request_certainty:'unconfirmed',...recover}};
+   }
+   return {exitCode:0,value:{request_id:reply.request_id,subagent_id:reply.subagent_id,
+     ...(codeId.test(reply.status??'')?{status:reply.status}:{}),
+diff --git a/src/requester-boundary-repair.test.mjs b/src/requester-boundary-repair.test.mjs
+--- a/src/requester-boundary-repair.test.mjs
++++ b/src/requester-boundary-repair.test.mjs
+@@ -1,3 +1,4 @@
++import {createHash} from 'node:crypto';
+ import {EventEmitter} from 'node:events';
+ import {readFileSync,writeFileSync,mkdtempSync,rmSync} from 'node:fs';
+ import {tmpdir} from 'node:os';
+@@ -8,6 +9,7 @@
+ import {adminRequestContext,ownerAccessError,publicOwnerDenial,requesterErrorFields,requesterTransportFields} from './requester-advice.mjs';
+ import {asFreshAcpIntent,ownerToken} from './owner-capability.mjs';
+ import {cliError} from './mcp-stdio.mjs';
++import {requesterEvidenceOffer} from './requester-evidence-offer.mjs';
+ 
+ test('real CLI HTTP wrapper sees one committed effect and an aborted reply, retaining the exact original action and request ID without retrying',async()=>{
+   const source=readFileSync(new URL('../bin/dot-worker.mjs',import.meta.url),'utf8');
+@@ -72,3 +74,36 @@
+     assert.equal(asFreshAcpIntent({file,requestId,token:'b'.repeat(64)}),false);
+   } finally {rmSync(dir,{recursive:true,force:true});}
+ });
++
++test('evidence CLI preserves only the original identity for read-only recovery of uncertain work',async()=>{
++  const id='fixture_recovery_original';
++  const handle='sg_'+createHash('sha256').update(id).digest('base64url');
++  const args=['--file','inert.json','--context-file','fixture.md','--worker','dot','--execution','none','--json'];
++  const read=()=>({request_id:id,execution_scope:'read-only'});
++  const scenarios=[
++    {work:()=>{throw new Error('synthetic private diagnostic');}},
++    {work:()=>({structuredContent:{request_id:'different_fixture_200',subagent_id:handle}})},
++    {work:()=>({isError:true,structuredContent:{code:'owner_result_unconfirmed',request_id:'different_fixture_200',
++      recovery:{tool:'not_an_owner_read'},owner_token:'synthetic-private-marker'}})},
++    {work:()=>({isError:true,structuredContent:{code:'no_eligible_worker',request_certainty:'declined'}}),declined:true},
++  ];
++  for(const {work,declined} of scenarios){
++    const calls=[];
++    const reply=await requesterEvidenceOffer(args,{read,work:(name,params)=>{
++      calls.push([name,params.assignment.request_id]);return work();
++    }});
++    assert.equal(reply.exitCode,1);
++    assert.deepEqual(calls,[['dalan_work_offer',id]],'do not silently retry or recover the mutation');
++    assert.doesNotMatch(JSON.stringify(reply),/different_fixture|synthetic.private|not_an_owner_read|owner_token/);
++    if(declined) {
++      assert.equal(reply.value.request_certainty,'declined');
++      assert.equal(reply.value.recovery,undefined);
++    } else {
++      const original={request_id:id,subagent_id:handle};
++      assert.equal(reply.value.request_certainty,'unconfirmed');
++      assert.equal(reply.value.request_id,id);
++      assert.equal(reply.value.subagent_id,handle);
++      assert.deepEqual(reply.value.recovery,{tool:'dalan_work_recover',arguments:original});
++    }
++  }
++});

@@ -1,0 +1,107 @@
+diff --git a/scripts/service-update-test.mjs b/scripts/service-update-test.mjs
+--- a/scripts/service-update-test.mjs
++++ b/scripts/service-update-test.mjs
+@@ -640,3 +640,103 @@
+   assert.equal(serviceStatus({home:f.home}).version,release.version);
+   assert(fs.existsSync(path.join(f.home,'update-backup','snapshot')));
+ });
++
++test('a disposable update keeps queued work, live claim identity and the exact owner result through a switch or rollback', async () => {
++  const { Store } = await import('../src/store.mjs');
++  const ids = ['fixture-waiting', 'fixture-active', 'fixture-finished'];
++  const resultText = 'First line\r\nSecond line: café\n';
++  for (const rollback of [false, true]) {
++    const f = fixture();
++    const db = path.join(f.home, '.local', 'share', 'dot-bridge', 'bridge.db');
++    fs.mkdirSync(path.dirname(db), { recursive: true });
++    const useStore = fn => {
++      const store = new Store(db);
++      try { return fn(store); }
++      finally { store.db.close(); }
++    };
++    const enqueue = (store, request_id) => store.submit({
++      schema_version:1, request_id, inputs:[], brief:'Synthetic upgrade continuity record',
++      expected_output:'An exact result', execution_scope:'read-only',
++    }, {mode:'none'}, '', 'fixture-owner');
++    const capture = store => ids.map(id => {
++      const job = store.get(id);
++      return {
++        id:job.request_id, status:job.status, claimId:job.claim?.claim_id ?? null,
++        epoch:job.claim?.epoch ?? null, receiptId:job.report?.receipt_id ?? null,
++        result:job.report?.result ?? null,
++      };
++    });
++    const before = useStore(store => {
++      for (const id of ids) enqueue(store,id);
++      store.claim(ids[1], 'fixture-worker');
++      const done = store.claim(ids[2], 'fixture-worker');
++      store.finish(ids[2],done.claim_id,'completed','Fixture report',resultText);
++      return capture(store);
++    });
++    assert.deepEqual(before.map(x=>x.status), ['queued','claimed','finished']);
++    assert.ok(before[1].claimId && before[2].receiptId);
++    assert.equal(before[2].result,resultText);
++
++    const probe = f.seams.probeService;
++    let inspectedCandidate = false;
++    f.seams.probeService = async (home, receipt) => {
++      const observed = await probe(home, receipt);
++      if (observed.version !== release.version) return observed;
++      useStore(store => {
++        assert.deepEqual(capture(store),before,'records remain readable after candidate selection');
++        if (rollback) enqueue(store,'fixture-candidate-only');
++      });
++      inspectedCandidate = true;
++      // Reject the candidate only after it saw the data and durably wrote its own fixture row.
++      return rollback ? {...observed,version:'0.0.0'} : observed;
++    };
++    if (rollback) {
++      await assert.rejects(updateService({home:f.home},f.seams), /updated service health or worker catalogs failed/);
++      assert.equal(serviceStatus({home:f.home}).last_result.outcome,'rolled_back');
++      assert.equal(fs.realpathSync(path.join(f.home,'current')),f.repo);
++    } else {
++      const applied = await updateService({home:f.home},f.seams);
++      assert.equal(applied.outcome,'updated');
++      assert.equal(serviceStatus({home:f.home}).version,release.version);
++    }
++    assert.ok(inspectedCandidate,'live candidate probe verified the copied state');
++    useStore(store => {
++      assert.deepEqual(capture(store),before);
++      if (rollback) assert.equal(store.hasAssignment('fixture-candidate-only'),false,'restore discarded only the candidate fixture write');
++    });
++  }
++});
++
++test('the offline packed package carries the exact-text requester route from the checked source', () => {
++  const repo = path.resolve(import.meta.dirname, '..');
++  const f = fixture();
++  const scratch = path.join(f.home, 'pack');
++  fs.mkdirSync(scratch);
++  const userRc = path.join(scratch, 'empty-user-npmrc');
++  const globalRc = path.join(scratch, 'empty-global-npmrc');
++  fs.writeFileSync(userRc, '');
++  fs.writeFileSync(globalRc, '');
++  const env = {
++    PATH:process.env.PATH, HOME:scratch, USERPROFILE:scratch, TMPDIR:scratch,
++    ...(process.env.SystemRoot ? {SystemRoot:process.env.SystemRoot} : {}),
++  };
++  const run = (command, args, options = {}) => {
++    const proc = spawnSync(command,args,{cwd:scratch,env,timeout:60_000,maxBuffer:8*1024*1024,...options});
++    assert.ifError(proc.error);
++    assert.equal(proc.status,0,command + ' could not read the local package fixture');
++    return proc.stdout;
++  };
++  const [packed] = JSON.parse(run('npm', [
++    'pack',repo,'--offline','--ignore-scripts','--json','--pack-destination',scratch,
++    '--cache',path.join(scratch,'npm-cache'),'--userconfig',userRc,'--globalconfig',globalRc,
++  ],{encoding:'utf8'}));
++  assert.equal(packed.name,'@tnunamak/dalan');
++  assert.equal(packed.version,JSON.parse(fs.readFileSync(path.join(repo,'package.json'),'utf8')).version);
++  assert.equal(path.basename(packed.filename),packed.filename);
++  const archive = path.join(scratch,packed.filename);
++  for (const file of ['bin/dalan.mjs','src/mcp-stdio.mjs','src/requester-local-context.mjs','src/submission-policy.mjs']) {
++    assert.ok(packed.files.some(entry=>entry.path===file),file + ' is required in the package');
++    const bytes = run('tar',['-xOf',archive,'package/'+file]);
++    assert.ok(bytes.equals(fs.readFileSync(path.join(repo,file))),file + ' differs from the checked source');
++  }
++});

@@ -1,0 +1,374 @@
+diff --git a/src/workers.mjs b/src/workers.mjs
+--- a/src/workers.mjs
++++ b/src/workers.mjs
+@@ -94,8 +94,11 @@
+     if(name==='pool'||name==='unknown') fail(`worker name "${name}" is reserved and unsupported`);
+     if(!/^[a-z][a-z0-9_-]{0,31}$/.test(name)) fail('invalid worker name');
+     if(Object.hasOwn(config??{},'pool')) fail(`${name}.pool is not supported`);
+-    object(config,['connections','capabilities','guidance','repos','repo_access','denied_repos','destination','workspaceAllowed','adapter','finish_handoff']);
+-    const finishHandoff=parseFinishHandoff(config.finish_handoff,name);
++    object(config,['connections','capabilities','guidance','repos','repo_access','denied_repos','destination','workspaceAllowed','adapter','finish_handoff','max_clone_claims_per_session']);
++    const finishHandoff=parseFinishHandoff(config.finish_handoff,name);
++    const maxCloneClaimsPerSession=config.max_clone_claims_per_session;
++    if(maxCloneClaimsPerSession!==undefined&&(!Number.isSafeInteger(maxCloneClaimsPerSession)||maxCloneClaimsPerSession<1))
++      fail(`${name}.max_clone_claims_per_session must be a positive integer`);
+     if(Object.hasOwn(config,'adapter')&&(typeof config.adapter!=='string'||!Object.hasOwn(ADAPTER_QUALIFICATIONS,config.adapter))) fail(`${name}.adapter must name a qualified adapter: ${Object.keys(ADAPTER_QUALIFICATIONS).join(', ')}`);
+     const repoSettings=normalizeRepoSettings(config,name);
+     if(config.guidance!==undefined&&config.guidance!=='resume') fail(`${name}.guidance may only be "resume"`);
+@@ -115,7 +118,7 @@
+     if(config.workspaceAllowed!==undefined&&typeof config.workspaceAllowed!=='boolean') fail(`${name}.workspaceAllowed must be boolean`);
+     const caps=config.capabilities??[];
+     if(!Array.isArray(caps)||caps.some(c=>c!=='t3')) fail('capabilities may only contain t3');
+-    workers.set(name,{connections,capabilities:new Set(caps),...(config.adapter!==undefined?{adapter:config.adapter}:{}),...(config.workspaceAllowed!==undefined?{workspaceAllowed:config.workspaceAllowed}:{}),...(config.guidance?{guidance:config.guidance}:{}),...(finishHandoff?{finishHandoff}:{}),...repoSettings,
++    workers.set(name,{connections,capabilities:new Set(caps),...(config.adapter!==undefined?{adapter:config.adapter}:{}),...(config.workspaceAllowed!==undefined?{workspaceAllowed:config.workspaceAllowed}:{}),...(config.guidance?{guidance:config.guidance}:{}),...(finishHandoff?{finishHandoff}:{}),...(maxCloneClaimsPerSession===undefined?{}:{maxCloneClaimsPerSession}),...repoSettings,
+       ...(Object.hasOwn(config,'destination')?{destination:parseDestinationDeclaration(config.destination)}:{})});
+   }
+   if(!workers.size) fail('workers must not be empty');
+diff --git a/src/store.mjs b/src/store.mjs
+--- a/src/store.mjs
++++ b/src/store.mjs
+@@ -196,6 +196,12 @@
+ // (skipped_at) goes behind the others, then oldest first.
+ // What a coordinator needs to decide which queued jobs can start together: the pinned repository, the execution scope, where the
+ // job may read and write, its priority and whether it is a review. Response data only; long path lists are capped.
++// Limit explicit worker-mode repository work, not host jobs with lazy workspaces.
++function requiresWorkerClone({execution,payload}) {
++  if(execution!=='worker')return false;
++  const job=JSON.parse(payload);
++  return job.execution_scope==='implementation'&&job.inputs?.some(input=>typeof input?.github_repo==='string'&&input.github_repo.length>0)===true;
++}
+ const TRIAGE_PATHS_SHOWN=10,TRIAGE_KEYS=['execution_scope','repos','scope_paths','scope_paths_total','output_paths','output_paths_total','priority','review'];
+ const triageFields=(payload,row)=>{
+   const repos=(Array.isArray(payload.inputs)?payload.inputs:[]).filter(i=>i&&typeof i.github_repo==='string').map(i=>({github_repo:i.github_repo,...(typeof i.base_sha==='string'?{base_sha:i.base_sha}:{})}));
+@@ -2287,6 +2293,20 @@
+   activeClaims(subject,worker,exceptId=null) {
+     return this.db.prepare("SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active' AND c.worker=? AND (c.lane_scope='worker' OR c.lane_key=?) AND c.request_id IS NOT ?").all(worker,subject,exceptId);
+   }
++  cloneClaimRoom(worker,connectionId,exceptId=null) {
++    const max=this.workers.workers.get(worker)?.maxCloneClaimsPerSession;
++    if(max===undefined||!connectionId)return Infinity;
++    const held=this.db.prepare(`SELECT c.*,a.execution,a.payload FROM claims c JOIN assignments a USING(request_id)
++      WHERE a.status='claimed' AND a.cancelled_at IS NULL AND c.state='active'
++        AND c.worker=? AND c.connection_id=? AND c.request_id IS NOT ?`).all(worker,connectionId,exceptId);
++    return Math.max(0,max-held.filter(c=>!this.leaseExpired(c)&&requiresWorkerClone(c)).length);
++  }
++  assertCloneClaimRoom(row,worker,connectionId) {
++    if(this.workers.workers.get(worker)?.maxCloneClaimsPerSession===undefined||!connectionId||!requiresWorkerClone(row))return;
++    if(this.cloneClaimRoom(worker,connectionId,row.request_id)===0)
++      throw new Error(JSON.stringify({error:'clone_claim_limit',request_id:row.request_id,
++        message:'Finish or release a repository implementation claim in this session before taking another.'}));
++  }
+   subscriptionFreeLanes(sub,laneCapacity=this.limits.laneCapacity??6,claimCapacity=this.capacity,requestId=null) {
+     const reserved=this.admissionReservation(sub.worker);
+     const own=reserved&&reserved.subscription_id===sub.id&&reserved.request_id===requestId?requestId:null;
+@@ -3523,7 +3543,7 @@
+         return {plan:previous,retry:true};
+       }
+       if(this.paused()) throw new Error(pausedClaimMessage);
+-      const ids=available>0?this.listPending(worker,{batch:true}).filter(item=>!item.blocked)
++      const ids=available>0?this.listPending(worker,{batch:true,connectionId}).filter(item=>!item.blocked)
+         .slice(0,Math.min(next,available)).map(item=>item.request_id):[];
+       const slots=Array.from({length:next},(_,slot)=>slot<ids.length?
+         {slot,request_id:ids[slot],status:'pending'}:
+@@ -3654,15 +3674,30 @@
+       } catch { return true; }
+     };
+   }
+-  listPending(worker='dot',{batch=false,handoffExclusions=null,signalCount=false,includeDeferred=false,pickupIds=null}={}) {
++  listPending(worker='dot',{batch=false,handoffExclusions=null,signalCount=false,includeDeferred=false,pickupIds=null,connectionId=null}={}) {
+     const blocked=this.destinationBlockRecheck();
+     const reservedId=this.admissionReservation(worker)?.request_id;
+     const reserveOrder=(a,b)=>Number(b.request_id===reservedId)-Number(a.request_id===reservedId);
+     let filler=!includeDeferred&&this.activeCallerReserve(worker)>0?this.fillerRoom(worker):Infinity;
++    let cloneRoom=this.cloneClaimRoom(worker,connectionId);
++    const cloneLimited=cloneRoom!==Infinity;
++    const usesClone=row=>!row.blocked&&cloneLimited&&requiresWorkerClone(row);
++    const acceptClone=row=>{
++      if(!usesClone(row))return true;
++      if(cloneRoom<=0)return false;
++      cloneRoom--;
++      return true;
++    };
+     const assignments=this.db.prepare(`SELECT request_id,payload,target_worker,execution,delivery,created_at,priority,review,caller_waiting,EXISTS(SELECT 1 FROM pr_claim_blocks b WHERE b.request_id=assignments.request_id) stale_pr,EXISTS(SELECT 1 FROM local_attachment_bindings b WHERE b.work=assignments.request_id) attachment_unqualified FROM assignments WHERE status='queued' AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=assignments.request_id) AND ${live(this.nowMs())}${batch&&this.workers.legacy?' AND skipped_at IS NULL':''}${signalCount?' AND target_worker=?':''} ORDER BY ${listOrder(this.workers.legacy)}`).all(...(signalCount?[worker]:[])).filter(a=>!isReleaseProbeRow(a)&&this.mayAct(worker,a.request_id)&&this.protocolListingLive(a.request_id)&&this.repositoryOfferReady(JSON.parse(a.payload),worker)&&(!batch||!this.isProtocolJob(a.request_id)&&!this.pullQueue.row(a.request_id))).map(a=>({...a,blocked:!!a.attachment_unqualified||!!a.stale_pr||blocked(a.request_id,a)}))
+       .sort((a,b)=>Number(a.blocked)-Number(b.blocked)||reserveOrder(a,b))
+       .filter(a=>handoffExclusions===null||!a.blocked&&a.request_id!==reservedId&&!handoffExclusions.has(a.request_id)&&!this.handoffLapsed(a.request_id,worker))
+-      .filter(a=>a.caller_waiting===1||filler-- > 0);
++      .filter(a=>{
++        const clone=usesClone(a);
++        if(clone&&cloneRoom<=0)return false;
++        if(a.caller_waiting!==1&&filler--<=0)return false;
++        if(clone)cloneRoom--;
++        return true;
++      });
+     if(signalCount)return assignments.reduce((n,item)=>n+Number(!item.blocked),0);
+     const displayed=assignments.slice(0,50).map(a=>({kind:'assignment',request_id:a.request_id,title:JSON.parse(a.payload).brief.slice(0,160),created_at:a.created_at,...(a.blocked?{blocked:true,...(a.attachment_unqualified?{block_reason:'attachment_recipient_unavailable'}:a.stale_pr?{block_reason:'pr_head_mismatch'}:{})}:triageFields(JSON.parse(a.payload),a))}));
+     if(batch||handoffExclusions!==null) return displayed;
+@@ -3673,7 +3708,8 @@
+       ...(hasLocalAttachment(this.db,c.request_id)?{blocked:true,block_reason:'attachment_recipient_unavailable'}:
+         blocked(c.request_id)?{blocked:true}:{}),
+       note:'The prior lease expired. Call claim(request_id, claimant, acquisition_id) to request a new epoch after old host work has verifiably stopped. Read progress and owner notes with get first.'}));
+-    return [...resumes,...messages,...displayed].sort((a,b)=>Number(!!a.blocked)-Number(!!b.blocked)||reserveOrder(a,b)||
++    const visibleResumes=cloneLimited?resumes.filter(row=>row.blocked||acceptClone(resumeAssignment.get(row.request_id))):resumes;
++    return [...visibleResumes,...messages,...displayed].sort((a,b)=>Number(!!a.blocked)-Number(!!b.blocked)||reserveOrder(a,b)||
+       (pickupIds?Number(pickupIds.has(b.request_id))-Number(pickupIds.has(a.request_id)):0)).slice(0,50);
+   }
+   // Called for each list_pending answer to the worker: the first freeLanes assignments are the ones it could claim now. One that
+@@ -3835,6 +3871,7 @@
+     const claimLimit=reserved?Math.min(capacity,this.limits.laneCapacity??6):capacity;
+     if(active.length+(reserved&&reserved.request_id!==id?1:0)>=claimLimit) throw new Error('capacity_full');
+     this.assertClaimGap(id,subject,worker,active);
++    this.assertCloneClaimRoom(a,worker,connectionId);
+     this.recordPrPreflight(id,'claim',JSON.parse(a.payload),preflight,!!old);
+     if(preflight) this.clearPrClaimMismatch(id,preflight);
+     if(takeover) { const why=Store.expirySummary(old); this.db.prepare("UPDATE claims SET state='abandoned',abandoned_at=?,abandon_reason=? WHERE request_id=?").run(this.stamp(),why,id); this.lifecycle(id,'abandoned','system',why,old); this.laneFreed(); }
+@@ -3869,6 +3906,7 @@
+     const destinationRefusal=this.destinationAdmissionInTransaction(id);
+     if(destinationRefusal)return destinationRefusal;
+     this.assertNoUncertainDelivery(id);
++    this.assertCloneClaimRoom(a,worker,connectionId);
+     const {claimId,at,epoch}=this.startNextEpoch(old,claimant,acquisitionId,leaseMs,connectionId,runTimeoutMs);
+     this.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)').run(id,`[bridge] run resumed: epoch ${old.epoch} lease expired after ${idleS}s without activity; epoch ${epoch} continues under a new claim`,at,worker);
+     this.markBatchGrant(id,acquisitionId,batchMode);
+@@ -3907,6 +3945,7 @@
+     const destinationRefusal=this.destinationAdmissionInTransaction(id);
+     if(destinationRefusal)return destinationRefusal;
+     this.assertNoUncertainDelivery(id);
++    this.assertCloneClaimRoom(a,old.worker,connectionId??old.connection_id);
+     const {claimId}=this.startNextEpoch(old,old.claimant,old.acquisition_id,this.claimLeaseMs(old),connectionId??old.connection_id,old.run_timeout_ms??null); // resume cannot ask for a lease or an acquisition, so the epoch keeps the ones the worker was granted (its exact retry of a lost reply still matches)
+     this.lifecycle(id,'claimed',`worker:${subject}`,'resume',{claim_id:claimId,epoch:old.epoch+1});
+     if(this.isProtocolJob(id)) {
+@@ -3944,9 +3983,9 @@
+   }); }
+   // Result hints for list_pending and claim. Free lanes are bounded by both the lane capacity and the claim cap, so the
+   // count never invites a claim that capacity_full would refuse.
+-  laneState(subject,worker='dot',laneCapacity=this.limits.laneCapacity??6,claimCapacity=this.capacity) {
+-    const max=this.workerMaxClaims(worker);
+-    const ready=this.listPending(worker).filter(x=>x.kind==='assignment'&&!x.resume&&!x.blocked);
++  laneState(subject,worker='dot',laneCapacity=this.limits.laneCapacity??6,claimCapacity=this.capacity,connectionId=null) {
++    const max=this.workerMaxClaims(worker);
++    const ready=this.listPending(worker,{connectionId}).filter(x=>x.kind==='assignment'&&!x.resume&&!x.blocked);
+     const free_lanes=this.freeLanes(subject,worker,laneCapacity,claimCapacity);
+     const reserved_request_id=this.readyReservedLane(subject,worker,ready,laneCapacity,claimCapacity);
+     return {...(max===null?{}:{worker_max_claims:max}),free_lanes,queued:ready.length,...(reserved_request_id?{reserved_request_id}:{})};
+@@ -3957,8 +3996,8 @@
+         this.freeLanes(subject,worker,laneCapacity,claimCapacity,reserved.request_id)>0) return reserved.request_id;
+     return null;
+   }
+-  batchClaimRoom(subject,worker,laneCapacity,claimCapacity) {
+-    const ready=this.listPending(worker,{batch:true}).filter(item=>!item.blocked);
++  batchClaimRoom(subject,worker,laneCapacity,claimCapacity,connectionId=null) {
++    const ready=this.listPending(worker,{batch:true,connectionId}).filter(item=>!item.blocked);
+     const free_lanes=this.freeLanes(subject,worker,laneCapacity,claimCapacity);
+     const reservedId=this.readyReservedLane(subject,worker,ready,laneCapacity,claimCapacity);
+     const laneCredit=free_lanes+Number(!!reservedId);
+@@ -3981,10 +4020,10 @@
+       .filter(c=>Date.parse(c.last_claim_activity_at??c.claimed_at)>=since).length;
+   }
+   // `applyHint:false` is for the bridge's own picks (a finish handoff), which must see every eligible row: the hint only shapes what a worker is told.
+-  nextQueued(free,exceptId=null,worker='dot',{applyHint=true,handoffExclusions=null,reservedId=null}={}) {
+-    const hint=applyHint?this.claimHint(worker):null,lanesFree=free;
+-    if(!reservedId&&free<=0) return {};
+-    const all=this.listPending(worker,{handoffExclusions}).filter(x=>x.kind==='assignment'&&!x.blocked&&x.request_id!==exceptId);
++  nextQueued(free,exceptId=null,worker='dot',{applyHint=true,handoffExclusions=null,reservedId=null,connectionId=null}={}) {
++    const hint=applyHint?this.claimHint(worker):null,lanesFree=free;
++    if(!reservedId&&free<=0) return {};
++    const all=this.listPending(worker,{handoffExclusions,connectionId}).filter(x=>x.kind==='assignment'&&!x.blocked&&x.request_id!==exceptId);
+     const reserved=reservedId!==null&&all[0]?.request_id===reservedId;
+     free+=Number(reserved);
+     if(hint!==null) free=Math.min(free,Math.max(Number(reserved),hint-this.recentClaimCount(worker)));
+@@ -4330,7 +4369,7 @@
+     this.suppressFinishedQuestions(id);
+     this.db.prepare('INSERT INTO notifications(id,kind,request_id,created_at) VALUES(?,?,?,?)').run(`evt_${randomUUID()}`,this.deliveryKind(id,'t3'),id,this.stamp());
+     this.laneFreed();
+-    return {receipt_id:receipt,request_id:id,duplicate:false,late:false,...Store.resultAuthority(false),...this.nextQueued(this.freeLanes(claim.subject,claim.worker),id,worker)};
++    return {receipt_id:receipt,request_id:id,duplicate:false,late:false,...Store.resultAuthority(false),...this.nextQueued(this.freeLanes(claim.subject,claim.worker),id,worker,{connectionId:claim.connection_id})};
+   }
+   armFacadeWithdrawal(id, intent) {
+     return this.transaction(() => {
+diff --git a/src/server.mjs b/src/server.mjs
+--- a/src/server.mjs
++++ b/src/server.mjs
+@@ -1069,7 +1069,7 @@
+ function ownerOfferStatus(){
+   if(!as||!batchClaimProfile)return {};
+   return Object.fromEntries(releaseTargets().filter(({worker})=>worker==='dot'||worker==='muse').map(pin=>{
+-    const {free_lanes,ready,available}=store.batchClaimRoom(pin.subject,pin.worker,redeliveryLimits.laneCapacity,claimCapacity);
++    const {free_lanes,ready,available}=store.batchClaimRoom(pin.subject,pin.worker,redeliveryLimits.laneCapacity,claimCapacity,pin.connection_id);
+     const eligible_queued=store.listPending(pin.worker,{batch:true,signalCount:true,includeDeferred:true});
+     return [pin.worker,{free_lanes,claimable_lanes:available,ready_queued:ready.length,eligible_queued,last_observed_hint:lastOwnerOffer.get(offerKey(pin))??null}];
+   }));
+@@ -1083,7 +1083,7 @@
+ // Derive it after the call (and any finish handoff) so it describes remaining capacity.
+ function batchRoom(principal,freeSlots,handoffSlots) {
+   const {worker,subject}=principal;
+-  const {free_lanes,ready,available,gap_wait_ms}=store.batchClaimRoom(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
++  const {free_lanes,ready,available,gap_wait_ms}=store.batchClaimRoom(subject,worker,redeliveryLimits.laneCapacity,claimCapacity,principal.builtin?principal.connection_id:null);
+   const {next,evidence}=describePullOffer({declared:freeSlots,advised:available,free:free_lanes,available,ready:ready.length,handoffSlots});
+   return {free_lanes,ready,available,desired:evidence.effective_worker_slots,next,evidence,gap_wait_ms};
+ }
+@@ -1241,7 +1241,7 @@
+ async function runHandoff({principal,requestId,claimId,waitMs,maxJobs=1,maxNewJobs=maxJobs,idleLeaseMs,lease,onlyWhenEmpty=false,recoverOnly=false,signal}) {
+   const jobs=[]; // claimed so far: an error after a claim must still report it, or the job idles until its lease ends
+   try {
+-    const {worker,subject}=principal;
++    const {worker,subject}=principal,connectionId=principal.builtin?principal.connection_id:null;
+     const held=store.db.prepare('SELECT claimant FROM claims WHERE request_id=? AND claim_id=?').get(requestId,claimId);
+     if(!held) return {};
+     const base=`${HANDOFF_ACQUISITION_PREFIX}${claimId}`,lease_ms=lease==='working'?store.handoffWorkingLeaseMs(worker):Math.min(idleLeaseMs,store.limits.leaseMs);
+@@ -1266,10 +1266,10 @@
+     // only_when_empty: work queued at the finish is the worker's to claim; no handoff, and the finish is not held.
+     if(onlyWhenEmpty&&store.hasQueuedFor([worker])) return {};
+     // Rows whose last handoff lapsed untouched are left for the worker's own list_pending: the same rows were handed ten times and never started.
+-    const pick=free=>(store.nextQueued(free,null,worker,{applyHint:false,handoffExclusions:tried}).next_queued??[]);
+-    for(;;) {
+-      if(signal?.aborted||store.paused()||(batchClaimProfile&&phaseTrace.handoffBackingOff(worker))) return jobs.length?{jobs}:{};
+-      const {free_lanes}=store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
++    const pick=free=>(store.nextQueued(free,null,worker,{applyHint:false,handoffExclusions:tried,connectionId}).next_queued??[]);
++    for(;;) {
++      if(signal?.aborted||store.paused()||(batchClaimProfile&&phaseTrace.handoffBackingOff(worker))) return jobs.length?{jobs}:{};
++      const {free_lanes}=store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity,connectionId);
+       if(free_lanes<=0) return jobs.length?{jobs}:{};
+       if(store.hasQueuedFor([worker])) {
+         sawQueued=true;
+@@ -1284,14 +1284,14 @@
+             if(!job) return jobs.length?{jobs}:{};
+             jobs.push(job); tried.add(stuck.request_id);
+             if(jobs.length>=maxNewJobs) return {jobs};
+-            fresh=pick(store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity).free_lanes);
++            fresh=pick(store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity,connectionId).free_lanes);
+             continue;
+           }
+           if(signal?.aborted||(batchClaimProfile&&phaseTrace.handoffBackingOff(worker))) return jobs.length?{jobs}:{};
+           tried.add(fresh[0].request_id);
+           const job=await claim(fresh[0].request_id,slot);
+           if(job) { jobs.push(job); if(jobs.length>=maxNewJobs) return {jobs}; }
+-          const left=store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity).free_lanes;
++          const left=store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity,connectionId).free_lanes;
+           if(left<=0) return jobs.length?{jobs}:{};
+           fresh=pick(left);
+         }
+@@ -1340,7 +1340,7 @@
+   }
+   const hint=batchClaimProfile?null:store.claimHint(principal.worker);
+   if (!reply.receipt_id || store.paused()) return reply;
+-  const { free_lanes, queued } = store.laneState(principal.subject,principal.worker,redeliveryLimits.laneCapacity,claimCapacity);
++  const { free_lanes, queued } = store.laneState(principal.subject,principal.worker,redeliveryLimits.laneCapacity,claimCapacity,principal.builtin?principal.connection_id:null);
+   const hintRoom = hint===null ? Infinity : Math.max(0,hint-store.recentClaimCount(principal.worker));
+   if (free_lanes<=0 || hintRoom===0) {
+     const {next_queued,next_action,...rest}=reply;
+@@ -1705,10 +1705,10 @@
+     }
+     case 'list_pending': {
+       const handed=await handOffOnPoll(principal,connectionId,a.free_slots,signal);
+-      const {free_lanes,worker_max_claims,reserved_request_id}=store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
+-      const pickup=batchClaimProfile?batchRoom(principal,a.free_slots,handed?1:0):null;
+-      const pickupIds=pickup?new Set(pickup.ready.slice(0,maxBatchPull).map(row=>row.request_id)):null;
+-      const assignments=store.listPending(worker,{pickupIds});
++      const {free_lanes,worker_max_claims,reserved_request_id}=store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity,connectionId);
++      const pickup=batchClaimProfile?batchRoom(principal,a.free_slots,handed?1:0):null;
++      const pickupIds=pickup?new Set(pickup.ready.slice(0,maxBatchPull).map(row=>row.request_id)):null;
++      const assignments=store.listPending(worker,{pickupIds,connectionId});
+       store.recordListed(assignments,pickup?.next??free_lanes+Number(!!reserved_request_id),worker,!quiescing());
+       phaseTrace.listed(assignments.map(x=>x.request_id));
+       const hint=store.claimHint(worker),baseGuidance=hint===null?listGuidance:hintGuidance(hint);
+@@ -1717,15 +1717,15 @@
+       const claims_accepted=!quiescing()&&!store.paused();
+       if(batchClaimProfile&&a.free_slots!==undefined)
+         store.recordOrdinaryRewakeCapacity({worker,subject,connectionId:principal.connection_id,freeLanes:a.free_slots,accepting:claims_accepted});
+-      const next=claims_accepted&&!batchClaimProfile?store.nextQueued(free_lanes,null,worker,{reservedId:reserved_request_id??null}):{};
++      const next=claims_accepted&&!batchClaimProfile?store.nextQueued(free_lanes,null,worker,{reservedId:reserved_request_id??null,connectionId}):{};
+       const claimsNote=claims_accepted?'':quiescing()?restartQuiesceText:'Claims are paused (temporary): do not claim now; call list_pending again later and claim once claims_accepted is true.';
+       return {assignments,policy_work:policyPage(worker),attention:store.attention(subject,worker),free_lanes,...(handed?{handoff_claims:[handed]}:{}),...(worker_max_claims===undefined?{}:{worker_max_claims}),claims_accepted,...(claims_accepted&&reserved_request_id?{reserved_request_id}:{}),...(claims_accepted?next:{next_action:claimsNote}),guidance};
+     }
+     case 'claim': {
+       if(Object.hasOwn(a,'next')) {
+         const claimant=str(a.claimant,'claimant',128);
+-        const lanes=()=>store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity).free_lanes;
+-        const {available}=store.batchClaimRoom(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
++        const lanes=()=>store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity,connectionId).free_lanes;
++        const {available}=store.batchClaimRoom(subject,worker,redeliveryLimits.laneCapacity,claimCapacity,connectionId);
+         const {claims,retry,acquisition_receipt}=await store.claimBatch({next:a.next,available,worker,subject,connectionId,claimant,acquisitionId:a.acquisition_id,leaseMs:a.lease_ms,heartbeatMs:a.heartbeat_ms,runTimeoutMs:a.run_timeout_ms},
+           (request_id,acquisition_id,mode)=>signal?.aborted?null:tool('claim',{request_id,claimant,acquisition_id,...(a.lease_ms===undefined?{}:{lease_ms:a.lease_ms}),...(a.heartbeat_ms===undefined?{}:{heartbeat_ms:a.heartbeat_ms,run_timeout_ms:a.run_timeout_ms})},principal,undefined,signal,mode));
+         return {claims,...(retry?{retry:true}:{}),...(acquisition_receipt?{acquisition_receipt}:{}),free_lanes:lanes()};
+@@ -1774,11 +1774,11 @@
+         mark('prepare_reply');
+         const grant=store.db.prepare('SELECT * FROM claims WHERE request_id=?').get(requestId);
+         if(!retry) phaseTrace.claimed({requestId,worker,subject,claimId:claimed.claim_id,handoff:String(a.acquisition_id??'').startsWith(HANDOFF_ACQUISITION_PREFIX),createdAt:store.db.prepare('SELECT created_at FROM assignments WHERE request_id=?').get(requestId)?.created_at});
+-        const {free_lanes,queued,reserved_request_id}=store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
++        const {free_lanes,queued,reserved_request_id}=store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity,connectionId);
+         return withAvailableChecks({...claimed,lease_ms:store.claimLeaseMs(grant),...(grant.run_timeout_ms==null?{}:{
+           heartbeat_interval_ms:Math.max(1,Math.floor(store.claimLeaseMs(grant)/3)),
+           run_deadline_at:new Date(Date.parse(grant.claimed_at)+grant.run_timeout_ms).toISOString()
+-        }),lease_expires_at:claimed.lease_expires_at??store.leaseExpiresAt(grant),queued_after_claim:queued,free_lanes,...store.nextQueued(free_lanes,requestId,worker,{reservedId:reserved_request_id??null}),guidance:`${claimed.guidance} ${store.claimHint(worker)===null?(batchClaimProfile?claimMoreGuidance:plainClaimGuidance(free_lanes,queued)):hintMoreGuidance(store.claimHint(worker))}`},true,worker,subject,workspaceAllowed);
++        }),lease_expires_at:claimed.lease_expires_at??store.leaseExpiresAt(grant),queued_after_claim:queued,free_lanes,...store.nextQueued(free_lanes,requestId,worker,{reservedId:reserved_request_id??null,connectionId}),guidance:`${claimed.guidance} ${store.claimHint(worker)===null?(batchClaimProfile?claimMoreGuidance:plainClaimGuidance(free_lanes,queued)):hintMoreGuidance(store.claimHint(worker))}`},true,worker,subject,workspaceAllowed);
+       },{acquisitionId:!batchMode&&!strictJob?a.acquisition_id:null,inspect:()=>claimObservation(a,principal)});
+     }
+     case 'renew_claim': {
+diff --git a/scripts/claim-capacity-test.mjs b/scripts/claim-capacity-test.mjs
+--- a/scripts/claim-capacity-test.mjs
++++ b/scripts/claim-capacity-test.mjs
+@@ -397,6 +397,44 @@
+   }
+   // END reserve idle minutes fixture
+ 
++  {
++    const connectionA='connection-fixture-a',connectionB='connection-fixture-b',subject='fixture-subject',worker='muse';
++    const profile=cap=>parseWorkers({workers:{muse:{repos:['fixture/repository'],...(cap===undefined?{}:{max_clone_claims_per_session:cap})}}},
++      {builtin:true,builtinConnectionIds:()=>[connectionA,connectionB]});
++    assert.throws(()=>profile(0),/max_clone_claims_per_session.*positive integer/);
++    for(const cap of [1,undefined]) {
++      const workers=profile(cap),s=open(`worker-clones-${cap}`,{workers,capacity:8,connectionIsLive:id=>id===connectionA||id===connectionB});
++      try {
++        // These synthetic grants use only an isolated Store. No repository or remote operation is performed.
++        s.destinationProfile=()=>workers;
++        const enqueue=(id,inputs,execution_scope='implementation',execution='worker')=>{
++          const job={...payload(id),inputs,execution_scope};
++          s.submit(job,{mode:'none'},'','owner',false,null,'normal',null,job,null,worker,execution);
++        };
++        const repo=[{github_repo:'fixture/repository',base_sha:'a'.repeat(40)}];
++        enqueue('clone-one',repo); enqueue('clone-two',repo); enqueue('clone-three',repo);
++        enqueue('nonclone',repo,'read-only');
++        const claim=(id,connection=connectionA)=>s.claim(id,'fixture',subject,8,null,worker,`claim-${id}`,LEASE,null,connection);
++        const batch=connection=>s.listPending(worker,{batch:true,connectionId:connection}).filter(row=>!row.blocked).map(row=>row.request_id);
++        assert.deepEqual(batch(connectionA),cap?[ 'clone-one','nonclone' ]:[ 'clone-one','clone-two','clone-three','nonclone' ]);
++        const first=claim('clone-one');
++        assert.equal(claim('clone-one').claim_id,first.claim_id,'an exact retry keeps the same grant');
++        if(cap) {
++          assert.throws(()=>claim('clone-two'),error=>JSON.parse(error.message).error==='clone_claim_limit');
++          assert.deepEqual(batch(connectionA),['nonclone'],'a full clone quota still offers ordinary nonclone work');
++          assert.ok(claim('nonclone').claim_id);
++          assert.ok(claim('clone-two',connectionB).claim_id,'an independent session has its own quota');
++          s.abandon('clone-one');
++          const third=claim('clone-three');
++          s.finish('clone-three',third.claim_id,'completed','fixture complete','fixture',subject,null,worker,null,null,connectionA);
++          enqueue('clone-four',repo); assert.ok(claim('clone-four').claim_id,'finishing the clone frees that session slot');
++        } else {
++          assert.ok(claim('clone-two').claim_id,'unset does not impose a second cap');
++        }
++      } finally {s.db.close();}
++    }
++    pass('worker clone quota is session-local, replay-safe, and leaves nonclone work available');
++  }
+   console.log('PASS claim capacity test');
+ } catch(error) { console.error(`FAIL ${error.stack||error}`); process.exitCode=1; }
+ finally { rmSync(dir,{recursive:true,force:true}); }
+diff --git a/docs/worker-clone-claim-cap.md b/docs/worker-clone-claim-cap.md
+new file mode 100644
+--- /dev/null
++++ b/docs/worker-clone-claim-cap.md
+@@ -0,0 +1,15 @@
++# Concurrent repository implementation claims
++
++`max_clone_claims_per_session` is an optional positive integer on a worker profile. For example, add this property to the existing worker entry (preserve its other fields):
++
++```json
++{
++  "muse": {
++    "max_clone_claims_per_session": 1
++  }
++}
++```
++
++With this setting on, a worker connection can hold only that many live claims for jobs marked `execution: worker` whose scope is implementation and whose inputs include a repository. The bridge uses this declared combination as its estimate of self-prepared repository work. It does not inspect a worker's checkout, and a missing workspace row is not proof that host or no-execution work needs its own clone. Read-only work and exact claim replays do not consume another slot. Finishing or releasing a claim makes its slot available again.
++
++The default is unset. This cap supplements the ordinary worker and lane limits, and it neither grants access nor changes any preflight, cancellation or review rule. Worker connections identified by the bridge have separate accounting. External callers with no recorded connection retain their existing limits; inventories without a connection are not session-specific offers. At the limit, finish or release one of this session's repository implementation claims before taking another. The setting does not reroute previously blocked work.

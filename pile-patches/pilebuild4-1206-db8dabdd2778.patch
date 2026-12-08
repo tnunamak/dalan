@@ -1,0 +1,66 @@
+diff --git a/bin/dot-acp-agent.mjs b/bin/dot-acp-agent.mjs
+index b6a186e..4dcbfde 100755
+--- a/bin/dot-acp-agent.mjs
++++ b/bin/dot-acp-agent.mjs
+@@ -383,10 +383,19 @@ async function acquire(s, parsed, ctl) {
+       if(info.code==='owner_result_unconfirmed') throw unconfirmedSubmit(info);
+       throw e;
+     }
+-    return { root: parsed.requestRoot, rid, attempt, briefHash, admission: prepared.admission, validUntil, repositoryContext: prepared.repositoryContext,
++    let admission = prepared.admission;
++    let ownStatus = admission?.status;
++    // A queue snapshot includes other jobs even when this one has already started.
++    if (ownStatus !== 'claimed' && ownStatus !== 'finished') {
++      try { ownStatus = (await readRow(rid))?.status ?? ownStatus; }
++      catch { /* keep the admission observation */ }
++    }
++    const started = ownStatus === 'claimed' || ownStatus === 'finished';
++    if (started) admission = { ...admission, status: ownStatus, start: ownStatus };
++    return { root: parsed.requestRoot, rid, attempt, briefHash, admission, validUntil, repositoryContext: prepared.repositoryContext,
+       ...(ctl.correction ? { revises:ctl.correction.prior.rid } : {}),
+       ...(continuing?{continuing}:{}),...(ctl.followup?{follows:ctl.followup.prior}:{}),
+-      expectedWaitLine: withExpectedWait('', status, WORKER, { includeSelf: true }).trimStart(), notes: [], startedAt: Date.now() };
++      expectedWaitLine: started ? 'Expected wait: 0 minutes.' : withExpectedWait('', status, WORKER, { includeSelf: true }).trimStart(), notes: [], startedAt: Date.now() };
+   }
+   throw new Refusal(`no usable assignment after ${MAX_ATTEMPTS} attempts for ${parsed.requestRoot}`);
+ }
+diff --git a/scripts/acp-review-test.mjs b/scripts/acp-review-test.mjs
+index 7d0cba9..41e07c0 100644
+--- a/scripts/acp-review-test.mjs
++++ b/scripts/acp-review-test.mjs
+@@ -1747,6 +1747,35 @@ registerCase(116, async () => fixture(async f => {
+   assert.equal((await bounded(pending)).result.stopReason, 'end_turn');
+ }));
+ 
++registerCase(117, async () => {
++  for (const [rowStatus, desired] of [['queued', 'about 9 min'], ['claimed', '0 minutes'], ['finished', '0 minutes']]) {
++    await fixture(async f => {
++      const id = 'review_wait_' + rowStatus;
++      f.hook(async ({ url, res, body, json }) => {
++        if (url.pathname === '/status') {
++          json(res, { default_worker:'fixture', median_job_minutes:3,
++            by_worker:{fixture:{queued_normal:5, free_lanes:2}} });
++          return true;
++        }
++        if (url.pathname === '/wait' && f.rows.get(id)?.status === 'claimed') { json(res, { status:'timeout' }); return true; }
++        if (url.pathname !== '/submit') return false;
++        f.rows.set(id, { assignment:body.assignment, target_worker:'dot', status:rowStatus,
++          ...(rowStatus === 'finished' ? { report:{ outcome:'completed', result:'WAIT RESULT' } } : {}) });
++        json(res, { status:rowStatus, admission:{ status:'queued' } });
++        return true;
++      });
++      const a = await f.adapter(), sid = (await a.newSession(f.cwd)).sessionId;
++      const prompt = a.prompt(sid, '[dot-decision:' + id + ']\nreport the actual wait');
++      if (rowStatus !== 'finished') {
++        await waitFor(async () => (await f.state(sid))?.pending?.expectedWaitLine, 'wait estimate persisted');
++        f.finish(id, 'WAIT RESULT');
++      }
++      assert.equal((await bounded(prompt)).result?.stopReason, 'end_turn');
++      assert.ok(a.rawText('agent_message_chunk').includes('Expected wait: ' + desired + '.'), rowStatus);
++    });
++  }
++});
++
+ cases.set(108, () => import('./acp-malformed-clarification-accept-test.mjs'));
+ 
+ const only = process.argv[2] ? Number(process.argv[2]) : null;

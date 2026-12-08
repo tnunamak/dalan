@@ -1,0 +1,329 @@
+diff --git a/docs/operations.md b/docs/operations.md
+--- a/docs/operations.md
++++ b/docs/operations.md
+@@ -650,7 +650,7 @@ dalan worker deny alpha example-org/example-project
+ 
+ `repos` contains exact, case-insensitive `OWNER/REPO` entries only. A future repository under an allowed owner stays denied. `owner/*`, `repo_access: "any"`, `denied_repos`, and `--any` are rejected. An explicit empty list denies all repository jobs. Fresh omitted policies also deny all. Existing installations receive a one-time exact list from each worker's retained claims and jobs still queued and live under the service's expiry rules; the profile-less legacy worker stores it without creating a connection profile. Expired queued jobs do not add repositories. The migration journal and its audit commit together, and restarts never reseed. See [the upgrade migration](dalan-upgrade.md#preserve-historical-repositories-on-upgrade). Fresh profiles start with `repos: []`; use `dalan worker allow NAME OWNER/REPO` to grant each exact repository. `deny` on an already-denied repository is a no-op. List and doctor report exact lists; a missing profile reports whether a persisted exact policy exists or repository work is denied. Admission checks policy before fetch, and claims check the current policy again after resolution. Tightening blocks new admission and claims at once. Queued rows remain durable; already-valid grants may finish under unchanged lease, check, epoch and cancellation guards. No running work is forcibly cancelled or mutated.
+ 
+-`dalan worker list --json` includes the latest 20 retained changes from `workers-audit.jsonl`: event ID, timestamp, host operator UID, worker, and exact before/after lists. It reads at most the last 1 MiB of the append-only audit, plus the private one-time migration journal. If history is bounded, incomplete or unreadable, `change_count` is null and `changes_truncated` is true; current policy stays visible. Invalid history produces a diagnostic without echoing its contents. The UID is the host operator identity, separate from the OAuth worker identity. CLI edits write audit entries. A direct edit of `workers.json` is picked up at the next admission or claim check, and no grant applies without an audit record: when the bridge loads the file and finds a repository that its latest audit event does not list, it first appends an event marked `source: config-reconcile` and applies the grant only if that write succeeds (if the audit trail is unwritable or corrupt, the grant stays denied). Lists that predate the audit are recorded the same way once, so upgrades need no config edit. `dalan doctor` and `dalan worker list` report grants that have no audit record yet, and doctor also reports grants the bridge had to record itself, so you can confirm you meant them. Every writer of the audit (the bridge when it loads the file, and `worker allow` and `deny`) holds one lock, `workers-audit-checkpoint.sqlite` in the config directory, across its read, compare and append, so parallel loads write one event and a loader cannot record a list that a concurrent `deny` has since removed. That file also keeps a checkpoint of the audit log (byte length, SHA-256 and last event id), updated with each append. If a checkpoint exists but `workers-audit.jsonl` is missing, shorter than the checkpoint, or its recorded prefix changed, the bridge fails closed: no event from that history is trusted, so every current grant is denied even if its raw list matches an event in the failed history. No grant event is written, and `dalan doctor` and `dalan worker list` report that the audit log failed its checkpoint. To recover, review the current policy. The first `allow` or `deny` drops every current repository grant before applying that explicit change and resetting the checkpoint. Run `dalan worker allow NAME OWNER/REPO` for every other grant you want restored; no event from the failed checkpoint history preserves a grant. Only an install with no checkpoint at all (never audited) has its existing lists recorded once. The checkpoint stops accidental loss and one-sided tampering. A same-user actor who deletes both the checkpoint file and the log looks like a never-audited install; that actor can also rewrite `workers.json` and the queue, so the files are not tamper-proof against a compromised account. Known limit: the checkpoint does not stop a same-user actor from appending a forged event to the log together with a matching `workers.json` edit; such an event looks audited. Only a compromised operator account can do this, and that account can run `dalan worker allow` anyway. `worker allow` and `deny` first record any repository you added by hand as its own `config-reconcile` event, so the event for the command records only the repository you named. A repository grant is recorded in the audit before it takes effect; if the audit write fails, the grant is not applied. A removal takes effect first and reports a missing audit event with nonzero status; repeating a no-op edit does not create an event.
++`dalan worker list --json` includes the latest 20 retained changes from `workers-audit.jsonl`: event ID, timestamp, host operator UID, worker, and exact before/after lists. It reads at most the last 1 MiB of the append-only audit, plus the private one-time migration journal. If history is bounded, incomplete or unreadable, `change_count` is null and `changes_truncated` is true; current policy stays visible. Invalid history produces a diagnostic without echoing its contents. The UID is the host operator identity, separate from the OAuth worker identity. CLI edits write audit entries. A direct edit of `workers.json` is picked up at the next admission or claim check, and no grant applies without an audit record: when the bridge loads the file and finds a repository that its latest audit event does not list, it first appends an event marked `source: config-reconcile` and applies the grant only if that write succeeds (if the audit trail is unwritable or corrupt, the grant stays denied). Lists that predate the audit are recorded the same way once, so upgrades need no config edit. `dalan doctor` and `dalan worker list` report grants that have no audit record yet, and doctor also reports grants the bridge had to record itself, so you can confirm you meant them. Every writer of the audit (the bridge when it loads the file, and `worker allow` and `deny`) holds one lock, `workers-audit-checkpoint.sqlite` in the config directory, across its read, compare and append, so parallel loads write one event and a loader cannot record a list that a concurrent `deny` has since removed. That file also keeps a checkpoint of the audit log (byte length, SHA-256 and last event id), updated with each append. If a checkpoint exists but `workers-audit.jsonl` is missing, shorter than the checkpoint, or its recorded prefix changed, the bridge fails closed: no event from that history is trusted, so every current grant is denied even if its raw list matches an event in the failed history. No grant event is written, and `dalan doctor` and `dalan worker list` report that the audit log failed its checkpoint. Policy edits are paused after a checkpoint failure. Keep the audit log and checkpoint for diagnosis; restore only a verified matching pair from a trusted backup before resuming edits. An unfinished last record also pauses edits. For an intact checkpoint with complete records interspersed with invalid records, unrelated entries in the raw configuration are not included in the command's grant event unless already effective. Only an install with no checkpoint at all (never audited) has its existing lists recorded once. The checkpoint stops accidental loss and one-sided tampering. A same-user actor who deletes both the checkpoint file and the log looks like a never-audited install; that actor can also rewrite `workers.json` and the queue, so the files are not tamper-proof against a compromised account. Known limit: the checkpoint does not stop a same-user actor from appending a forged event to the log together with a matching `workers.json` edit; such an event looks audited. Only a compromised operator account can do this, and that account can run `dalan worker allow` anyway. `worker allow` and `deny` first record any repository you added by hand as its own `config-reconcile` event, so the event for the command records only the repository you named. A repository grant is recorded in the audit before it takes effect; if the audit write fails, the grant is not applied. A removal takes effect first and reports a missing audit event with nonzero status; repeating a no-op edit does not create an event.
+ 
+ #### Legacy repository-policy migration
+ 
+diff --git a/scripts/test-qualification-policy.json b/scripts/test-qualification-policy.json
+--- a/scripts/test-qualification-policy.json
++++ b/scripts/test-qualification-policy.json
+@@ -1,5 +1,5 @@
+ {
+-  "manifest_sha256": "464c419a92fd4752bd84c75d89e24e4da68f9d7109e95deea8b1f5afc2b973c6",
++  "manifest_sha256": "554ac0da46e5f77e83f21e1e866b5035769e95cd59bc8fbb9240610d7f88f825",
+   "local_lanes": 3,
+   "host": [
+     85,
+diff --git a/scripts/test-segments.json b/scripts/test-segments.json
+--- a/scripts/test-segments.json
++++ b/scripts/test-segments.json
+@@ -504,4 +504,5 @@
+   "node --test scripts/result-delivery-evidence.test.mjs scripts/legacy-result-ack-test.mjs",
+   "node --test src/pin-offer-readiness.test.mjs src/work-timing.test.mjs",
+-  "node --test src/as-files.test.mjs"
++  "node --test src/as-files.test.mjs",
++  "node --test src/worker-audit-policy.test.mjs"
+ ]
+diff --git a/scripts/worker-grant-audit-integrity-test.mjs b/scripts/worker-grant-audit-integrity-test.mjs
+--- a/scripts/worker-grant-audit-integrity-test.mjs
++++ b/scripts/worker-grant-audit-integrity-test.mjs
+@@ -6,7 +6,7 @@ import { spawn, spawnSync } from 'node:child_process';
+ import { fileURLToPath } from 'node:url';
+ import { DatabaseSync } from 'node:sqlite';
+ import { randomUUID } from 'node:crypto';
+-import { loadWorkers, updateWorkerRepoPolicy, readWorkerRepoHistory, inspectGrantAudit, withAuditLock, parseWorkers, seedWorkerRepos, workerRepoMigrationFile } from '../src/workers.mjs';
++import { AUDIT_INTEGRITY_HINT, loadWorkers, updateWorkerRepoPolicy, readWorkerRepoHistory, inspectGrantAudit, withAuditLock, parseWorkers, seedWorkerRepos, workerRepoMigrationFile } from '../src/workers.mjs';
+ import { Store } from '../src/store.mjs';
+ 
+ // Serialization and tamper detection for the grant audit: concurrent writers write one event per real change, a
+@@ -74,14 +74,20 @@ try {
+     assert.ok(inspected.unaudited.some(u=>u.repos.includes('octo/evil')));
+     const run=(...args)=>spawnSync(process.execPath,[cli,...args,'--json'],{encoding:'utf8',env:{...process.env,DALAN_WORKERS_FILE:t.file,HOME:t.dir}});
+     const doctor=JSON.parse(run('doctor').stdout);
+-    assert.ok(doctor.repository_access.warnings.some(w=>/audit log/.test(w)&&/dalan worker allow/.test(w)),'doctor tells the operator how to re-approve');
+-    assert.match(JSON.parse(run('worker','list').stdout).workers[0].audit_integrity_error??'',/audit log/);
+-    // Re-approval drops the untrusted grants, applies only the named grant and records a new baseline.
+-    const r=run('worker','allow','acme','octo/cli');assert.equal(r.status,0,r.stderr);
+-    const after=JSON.parse(fs.readFileSync(t.file,'utf8')).workers.acme.repos;
+-    assert.deepEqual(after,['octo/cli'],'the hand-added grant was not re-approved, so it is dropped');
+-    assert.equal(inspectGrantAudit(t.file).integrity_error??null,null);
+-    assert.equal(t.load().allowsRepo('acme','octo/cli'),true);assert.equal(t.load().allowsRepo('acme','octo/evil'),false);
++    assert.ok(doctor.repository_access.warnings.some(w=>w.includes(AUDIT_INTEGRITY_HINT)),'doctor explains that repository changes are paused');
++    const listed=JSON.parse(run('worker','list').stdout).workers[0];
++    assert.ok(listed.audit_integrity_error.includes(AUDIT_INTEGRITY_HINT));
++    const before=fs.readFileSync(t.file);
++    for(const action of ['allow','deny']) {
++      const r=run('worker',action,'acme','octo/cli');
++      assert.equal(r.status,1,r.stderr);
++      assert.ok(JSON.parse(r.stderr).error.includes(AUDIT_INTEGRITY_HINT),r.stderr);
++      assert.deepEqual(fs.readFileSync(t.file),before,'a suspended edit does not modify the configured list');
++      assert.equal(fs.existsSync(t.auditFile),false,'a suspended edit does not recreate an untrusted log');
++    }
++    assert.ok(inspectGrantAudit(t.file).integrity_error);
++    assert.equal(t.load().allowsRepo('acme','octo/cli'),false);
++    assert.equal(t.load().allowsRepo('acme','octo/evil'),false);
+   }
+ 
+   // 4. Truncating the log fails closed.
+@@ -113,7 +119,7 @@ try {
+     t.load();assert.equal(t.events().length,1,'idempotent');
+     assert.equal(inspectGrantAudit(t.file).integrity_error??null,null);
+   }
+-  // 6. A reset after a failed integrity check drops every grant from an untrusted history.
++  // 6. Both policy edits are suspended when history fails integrity.
+   {
+     const t=fresh();dirs.push(t.dir);
+     t.save({workers:{acme:{repos:[]}}});
+@@ -124,15 +130,16 @@ try {
+     const beforeRecovery=t.load();
+     assert.equal(beforeRecovery.allowsRepo('acme','octo/a'),false,'a valid-looking event in a changed prefix cannot retain A');
+     assert.equal(beforeRecovery.allowsRepo('acme','octo/b'),false,'a valid-looking event in a changed prefix cannot retain B');
+-    updateWorkerRepoPolicy(t.file,'acme','allow','octo/c');
+-    const repos=JSON.parse(fs.readFileSync(t.file,'utf8')).workers.acme.repos;
+-    assert.ok(!repos.includes('octo/zzz'),'a repository only the forged log lists is not added');
+-    assert.ok(!repos.includes('octo/a')&&!repos.includes('octo/b'),'untrusted prior grants are dropped on recovery');
+-    assert.deepEqual(repos,['octo/c'],'only the explicit re-approval survives');
+-    const afterRecovery=t.load();
+-    assert.equal(afterRecovery.allowsRepo('acme','octo/c'),true);
+-    assert.equal(afterRecovery.allowsRepo('acme','octo/a'),false,'recovery cannot make a forged earlier event authoritative again');
+-    assert.equal(afterRecovery.allowsRepo('acme','octo/b'),false);
++    const configBefore=fs.readFileSync(t.file),auditBefore=fs.readFileSync(t.auditFile);
++    for(const [action,repo] of [['allow','octo/c'],['deny','octo/a']]) {
++      assert.throws(()=>updateWorkerRepoPolicy(t.file,'acme',action,repo),
++        error=>error.message.includes(AUDIT_INTEGRITY_HINT));
++      assert.deepEqual(fs.readFileSync(t.file),configBefore);
++      assert.deepEqual(fs.readFileSync(t.auditFile),auditBefore);
++    }
++    const after=t.load();
++    for(const repo of ['octo/a','octo/b','octo/c','octo/zzz']) assert.equal(after.allowsRepo('acme',repo),false);
++    assert.ok(inspectGrantAudit(t.file).integrity_error,'the failed checkpoint remains untrusted');
+   }
+ 
+   // A pending seed must not overwrite a later audited revocation when the checkpoint becomes untrustworthy.
+@@ -161,20 +168,24 @@ try {
+     assert.equal(t.load().allowsRepo('acme','octo/a'),false,'an older pending seed cannot revive a revoked A');
+     assert.equal(t.load().allowsRepo('beta','octo/b'),false,'checkpoint failure invalidates every worker grant');
+     assert.ok(inspectGrantAudit(t.file).integrity_error,'the changed prefix remains visible to the owner');
+-    updateWorkerRepoPolicy(t.file,'acme','allow','octo/c');
+-    assert.deepEqual(JSON.parse(fs.readFileSync(t.file,'utf8')).workers.acme.repos,['octo/c'],'recovery applies only the unrelated explicit grant');
+-    assert.deepEqual(JSON.parse(fs.readFileSync(t.file,'utf8')).workers.beta.repos,[],'recovery drops other workers’ untrusted grants too');
+-    const restartProfile={workers:{acme:{repos:['octo/c']},beta:{repos:[]}}};
++    const configBefore=fs.readFileSync(t.file),auditBefore=fs.readFileSync(t.auditFile);
++    assert.throws(()=>updateWorkerRepoPolicy(t.file,'acme','allow','octo/c'),
++      error=>error.message.includes(AUDIT_INTEGRITY_HINT));
++    assert.throws(()=>updateWorkerRepoPolicy(t.file,'beta','deny','octo/b'),
++      error=>error.message.includes(AUDIT_INTEGRITY_HINT));
++    assert.deepEqual(fs.readFileSync(t.file),configBefore);
++    assert.deepEqual(fs.readFileSync(t.auditFile),auditBefore);
++    const restartProfile=JSON.parse(configBefore);
+     const restart=new Store(path.join(t.dir,'recovery.db'),{workers:parseWorkers(restartProfile,{builtin:true})});
+     try {seedWorkerRepos(t.file,restart.db);} finally {restart.db.close();}
+-    assert.equal(JSON.parse(fs.readFileSync(journalFile,'utf8')).entries[0].complete,true,'restart completes the pending journal without restoring A');
+-    assert.deepEqual(JSON.parse(fs.readFileSync(t.file,'utf8')).workers.acme.repos,['octo/c'],'journal retry preserves only the explicit grant');
+-    assert.deepEqual(JSON.parse(fs.readFileSync(t.file,'utf8')).workers.beta.repos,[],'journal retry cannot restore another worker grant');
+-    const recovered=t.load();
+-    assert.equal(recovered.allowsRepo('acme','octo/a'),false,'owner recovery cannot restore the old pending seed');
+-    assert.equal(recovered.allowsRepo('beta','octo/b'),false,'owner recovery cannot restore another worker grant');
+-    assert.equal(recovered.allowsRepo('acme','octo/c'),true,'the explicit recovery grant applies');
+-    assert.equal(inspectGrantAudit(t.file).integrity_error??null,null,'recovery establishes a new checkpoint baseline');
++    assert.equal(JSON.parse(fs.readFileSync(journalFile,'utf8')).entries[0].complete,true,'restart completes the journal without restoring authority');
++    assert.deepEqual(fs.readFileSync(t.file),configBefore);
++    assert.deepEqual(fs.readFileSync(t.auditFile),auditBefore);
++    const after=t.load();
++    assert.equal(after.allowsRepo('acme','octo/a'),false,'journal retry cannot restore the old pending seed');
++    assert.equal(after.allowsRepo('beta','octo/b'),false,'journal retry cannot restore another worker grant');
++    assert.equal(after.allowsRepo('acme','octo/c'),false,'the unexecuted edit is not applied');
++    assert.ok(inspectGrantAudit(t.file).integrity_error,'restart does not rebaseline the failed checkpoint');
+   }
+ 
+   // 7. A hand-added repository gets its own reconcile event before `worker allow` records its own change.
+diff --git a/scripts/worker-repo-policy-test.mjs b/scripts/worker-repo-policy-test.mjs
+--- a/scripts/worker-repo-policy-test.mjs
++++ b/scripts/worker-repo-policy-test.mjs
+@@ -61,16 +61,31 @@ try {
+   fs.appendFileSync(auditFile,'{"private":"DO_NOT_ECHO_SENTINEL"');
+   const incomplete=readWorkerRepoHistory(auditFile);
+   assert.equal(incomplete.complete,false);assert.equal(incomplete.events.length,2);assert.doesNotMatch(JSON.stringify(incomplete),/DO_NOT_ECHO_SENTINEL/);
++  const incompleteAudit=fs.readFileSync(auditFile),configBeforeIncomplete=fs.readFileSync(file);
++  assert.throws(()=>updateWorkerRepoPolicy(file,'alpha','allow','acme/third'),/paused because the audit has an unfinished last record/);
++  assert.throws(()=>updateWorkerRepoPolicy(file,'alpha','deny','acme/project'),/paused because the audit has an unfinished last record/);
++  assert.deepEqual(fs.readFileSync(file),configBeforeIncomplete);
++  assert.deepEqual(fs.readFileSync(auditFile),incompleteAudit);
+   fs.writeFileSync(auditFile,goodAudit,{mode:0o600});
+   save({workers:{alpha:{connections:[],repos:['acme/project']}}});
+   assert.throws(()=>updateWorkerRepoPolicy(file,'alpha','deny','acme/*'),/wildcards are unsupported/);assert.deepEqual(loadOwnerWorkers(file).repoPolicy('alpha').repos,['acme/project']);
+-  // Drop the checkpoint with the log so this exercises an unwritable audit, not the missing-log integrity check.
++  // A readable, verified audit still allows a deny to take effect even if its subsequent append throws.
++  fs.openSync=(...args)=>{
++    if(args[0]===auditFile&&typeof args[1]==='number'&&(args[1]&fs.constants.O_APPEND)!==0) throw new Error('fixture append unavailable');
++    return originalOpen(...args);
++  };
++  try {assert.throws(()=>updateWorkerRepoPolicy(file,'alpha','deny','acme/project'),/policy was updated, but its audit event could not be written/);}
++  finally {fs.openSync=originalOpen;}
++  assert.deepEqual(loadOwnerWorkers(file).repoPolicy('alpha').repos,[],'a deny committed before a later append failure');
++  save({workers:{alpha:{connections:[],repos:['acme/project']}}});
++  // An unreadable audit fails before either policy edit, even with no checkpoint to compare.
+   fs.rmSync(path.join(dir,'workers-audit-checkpoint.sqlite'));
+-  fs.rmSync(path.join(dir,'workers-audit.jsonl'));fs.mkdirSync(path.join(dir,'workers-audit.jsonl'));
+-  assert.throws(()=>updateWorkerRepoPolicy(file,'alpha','deny','acme/project'),/policy was updated, but its audit event could not be written/);
+-  assert.deepEqual(loadOwnerWorkers(file).repoPolicy('alpha').repos,[],'audit failure is reported after the policy commit');
+-  assert.throws(()=>updateWorkerRepoPolicy(file,'alpha','allow','acme/project'),/repository grant not applied/);
+-  assert.deepEqual(loadOwnerWorkers(file).repoPolicy('alpha').repos,[],'an unrecorded grant leaves the profile unchanged');
++  fs.rmSync(auditFile);fs.mkdirSync(auditFile);
++  const configBeforeUnreadable=fs.readFileSync(file);
++  assert.throws(()=>updateWorkerRepoPolicy(file,'alpha','deny','acme/project'),/paused because the audit cannot be read/);
++  assert.throws(()=>updateWorkerRepoPolicy(file,'alpha','allow','acme/third'),/paused because the audit cannot be read/);
++  assert.deepEqual(fs.readFileSync(file),configBeforeUnreadable);
++  assert.ok(fs.statSync(auditFile).isDirectory());
+   fs.rmSync(path.join(dir,'workers-audit.jsonl'),{recursive:true});
+   save({workers:{alpha:{connections:[]}}});
+   save({workers:{alpha:{connections:[{issuer:'https://issuer.example',subject:'owner',client_id:'alpha'}]},beta:{connections:[]}}});
+diff --git a/src/worker-audit-policy.test.mjs b/src/worker-audit-policy.test.mjs
+new file mode 100644
+--- /dev/null
++++ b/src/worker-audit-policy.test.mjs
+@@ -0,0 +1,24 @@
++import assert from 'node:assert/strict';
++import test from 'node:test';
++import {planWorkerRepoPolicyChange} from './workers.mjs';
++
++test('a policy adjustment records only effective authority and retains separate raw intent',()=>{
++  const raw=Object.freeze(['fixture/keep','fixture/remove','fixture/pending']);
++  const effective=Object.freeze(['fixture/keep','fixture/remove']);
++  const change=planWorkerRepoPolicyChange(raw,effective,'deny','fixture/remove');
++  assert.deepEqual(change.before,{mode:'exact',repos:['fixture/keep','fixture/remove']});
++  assert.deepEqual(change.after,{mode:'exact',repos:['fixture/keep']});
++  assert.deepEqual(change.raw,['fixture/keep','fixture/pending']);
++  assert.equal(change.changed,true);
++  assert.deepEqual(raw,['fixture/keep','fixture/remove','fixture/pending']);
++  assert.deepEqual(effective,['fixture/keep','fixture/remove']);
++});
++
++test('a no-op deny cannot add authority or alter configured intent',()=>{
++  const raw=['fixture/keep','fixture/pending'];
++  const change=planWorkerRepoPolicyChange(raw,['fixture/keep'],'deny','fixture/absent');
++  assert.deepEqual(change.before,{mode:'exact',repos:['fixture/keep']});
++  assert.deepEqual(change.after,change.before);
++  assert.deepEqual(change.raw,raw);
++  assert.equal(change.changed,false);
++});
+diff --git a/src/workers.mjs b/src/workers.mjs
+--- a/src/workers.mjs
++++ b/src/workers.mjs
+@@ -311,7 +311,7 @@ const auditFileOf=workersFile=>path.join(path.dirname(workersFile),'workers-audi
+ const checkpointFileOf=workersFile=>path.join(path.dirname(workersFile),'workers-audit-checkpoint.sqlite');
+ const sha256=bytes=>createHash('sha256').update(bytes).digest('hex');
+ const CHECKPOINT_SQL='CREATE TABLE IF NOT EXISTS checkpoint(id INTEGER PRIMARY KEY CHECK(id=1),size INTEGER NOT NULL,sha256 TEXT NOT NULL,last_event_id TEXT)';
+-export const AUDIT_INTEGRITY_HINT='The failed checkpoint makes every existing grant untrusted. Re-approve each grant you want with dalan worker allow NAME OWNER/REPO; the first allow or deny drops every current grant before applying that explicit change and establishing a new baseline.';
++export const AUDIT_INTEGRITY_HINT='The failed checkpoint makes every existing grant untrusted. Repository changes are paused until a verified matching audit log and checkpoint are restored. Preserve both files for diagnosis.';
+ // Serializes read, compare and append for every writer of the audit (loaders and the worker allow/deny commands).
+ export function withAuditLock(workersFile,fn) {
+   if(!fs.existsSync(path.dirname(workersFile))) return fn(null);
+@@ -533,12 +533,13 @@ export function updateWorkerRepoPolicy(file,name,action,repo) {
+   if(repo==='--any') fail('--any is unsupported; provide an exact OWNER/REPO');
+   parseRepoPattern(repo);
+   return withAuditLock(file,db=>{
+-    const recovered=db?resetAfterIntegrityFailure(file,db):null;
+-    // A repository added by hand since the last load gets its own reconcile event first, so this command's event
+-    // records only the repository the operator named.
+-    if(db) evaluateGrants(file,currentGrants(file),true,db);
+-    const result=applyWorkerRepoPolicy(file,name,action,repo,db);
+-    return recovered?.length?{...result,reset_to_audited:recovered}:result;
++    const audited=auditedRepoState(file,db);
++    if(audited.integrity_error) fail(AUDIT_INTEGRITY_HINT);
++    if(!audited.history.complete&&!audited.history.raw) fail('Repository changes are paused because the audit cannot be read.');
++    // Do not turn an unfinished audit record into a complete event by adding a separator.
++    if(audited.history.raw?.length&&audited.history.raw.at(-1)!==10) fail('Repository changes are paused because the audit has an unfinished last record.');
++    const {applied}=evaluateGrants(file,currentGrants(file),Boolean(db),db);
++    return applyWorkerRepoPolicy(file,name,action,repo,db,applied.get(name)??[]);
+   });
+ }
+ // The grants now in the configuration per worker, read without any loader (so no second lock).
+@@ -550,44 +551,27 @@ function currentGrants(file) {
+   const journal=readRepoMigration(file);
+   return new Map((journal?.entries??[]).filter(entry=>entry.kind==='legacy').map(entry=>[entry.worker,entry.repos]));
+ }
+-// After the audit log failed its checkpoint, no event proves the latest grant state. The first allow or deny drops every
+-// current grant, applies only that explicit change, then records a new baseline. Other grants stay denied until
+-// the operator allows them again.
+-function resetAfterIntegrityFailure(file,db) {
+-  const {auditFile,state,integrity_error,history}=auditedRepoState(file,db);
+-  if(!integrity_error) return null;
+-  const dropped=[];
+-  const journal=readRepoMigration(file);
+-  if(fs.existsSync(file)) {
+-    const raw=JSON.parse(fs.readFileSync(file,'utf8'));
+-    for(const [worker,setting] of Object.entries(raw.workers??{})) {
+-      const audited=state.get(worker)??[],listed=Array.isArray(setting.repos)?setting.repos:[];
+-      // Integrity failure provides no trusted grant state, so this intersection removes all current grants.
+-      const kept=listed.filter(repo=>audited.some(k=>repoKey(k)===repoKey(repo)));
+-      if(kept.length!==listed.length) {dropped.push({worker,repos:listed.filter(repo=>!kept.includes(repo))});setting.repos=kept;}
+-    }
+-    if(dropped.length) writeAtomic(fs.realpathSync(file),JSON.stringify(raw,null,2)+'\n');
+-  } else if(journal) {
+-    for(const entry of journal.entries) if(entry.kind==='legacy') {
+-      const audited=state.get(entry.worker)??[];
+-      const kept=entry.repos.filter(repo=>audited.some(k=>repoKey(k)===repoKey(repo)));
+-      if(kept.length!==entry.repos.length) {dropped.push({worker:entry.worker,repos:entry.repos.filter(repo=>!kept.includes(repo))});entry.repos=kept;}
+-    }
+-    if(dropped.length) writeAtomic(workerRepoMigrationFile(file),JSON.stringify(journal,null,2)+'\n');
+-  }
+-  if(history.raw) recordCheckpoint(db,auditFile);
+-  else db.prepare('DELETE FROM checkpoint').run();
+-  return dropped;
+-}
+-function applyWorkerRepoPolicy(file,name,action,repo,db) {
++// Raw configuration retains owner intent; the audit transition carries effective authority only.
++export function planWorkerRepoPolicyChange(rawRepos,effectiveRepos,action,repo) {
++  const change=repos=>{
++    const updated=new Map(repos.map(value=>[repoKey(value),value]));
++    if(action==='allow') updated.set(repoKey(repo),repo); else updated.delete(repoKey(repo));
++    return [...updated.values()];
++  };
++  const raw=change(rawRepos);
++  const baseline=new Set(effectiveRepos.map(repoKey));
++  const before={mode:'exact',repos:rawRepos.filter(value=>baseline.has(repoKey(value)))};
++  const after={mode:'exact',repos:change(before.repos)};
++  const sameList=(a,b)=>a.length===b.length&&a.every((value,index)=>value===b[index]);
++  return {raw,before,after,changed:!sameList(rawRepos,raw)||!sameList(before.repos,after.repos)};
++}
++function applyWorkerRepoPolicy(file,name,action,repo,db,effectiveRepos) {
+   if(!fs.existsSync(file)) {
+     const journal=readRepoMigration(file),entry=journal?.entries.find(item=>item.worker===name&&item.kind==='legacy');
+     if(!entry)fail('no workers.json and no seeded repos-only policy; see docs/operations.md#legacy-repository-policy-migration (existing installs: dalan worker migrate-repos; new installs: dalan init --worker NAME)');
+-    const before={mode:'exact',repos:[...entry.repos]},repos=new Map(entry.repos.map(repo=>[repo.toLowerCase(),repo]));
+-    if(action==='allow')repos.set(repo.toLowerCase(),repo);else repos.delete(repo.toLowerCase());
+-    entry.repos=[...repos.values()];
+-    const after={mode:'exact',repos:[...entry.repos]};
+-    if(JSON.stringify(before.repos)===JSON.stringify(after.repos))return after;
++    const {raw,before,after,changed}=planWorkerRepoPolicyChange(entry.repos,effectiveRepos,action,repo);
++    if(!changed)return after;
++    entry.repos=raw;
+     commitRepoPolicyChange(action,path.join(path.dirname(file),'workers-audit.jsonl'),name,before,after,
+       ()=>writeAtomic(workerRepoMigrationFile(file),JSON.stringify(journal,null,2)+'\n'),db);
+     return after;
+@@ -600,13 +584,11 @@ function applyWorkerRepoPolicy(file,name,action,repo,db) {
+   const profile=parseProfile();
+   if(!profile.workers.has(name)) fail(`unknown worker "${name}"; configured workers: ${[...profile.workers.keys()].join(', ')}`);
+   const selected=raw.workers[name];
+-  const before=normalizeRepoSettings(selected,name);
+-  const repos=new Map(before.repos.map(r=>[r.toLowerCase(),r]));
+-  if(action==='allow') repos.set(repo.toLowerCase(),repo); else repos.delete(repo.toLowerCase());
+-  selected.repos=[...repos.values()];
+-  const after=parseProfile().repoPolicy(name);
+-  if(JSON.stringify(before.repos)===JSON.stringify(after.repos)) return after;
+-  commitRepoPolicyChange(action,path.join(path.dirname(file),'workers-audit.jsonl'),name,{mode:'exact',repos:before.repos},after,()=>{
++  const {raw:rawRepos,before,after,changed}=planWorkerRepoPolicyChange(normalizeRepoSettings(selected,name).repos,effectiveRepos,action,repo);
++  if(!changed)return after;
++  selected.repos=rawRepos;
++  parseProfile();
++  commitRepoPolicyChange(action,path.join(path.dirname(file),'workers-audit.jsonl'),name,before,after,()=>{
+     const temp=`${file}.${process.pid}.${randomUUID()}.tmp`;
+     try {
+       fs.writeFileSync(temp,`${JSON.stringify(raw,null,2)}\n`,{mode:0o600,flag:'wx'});

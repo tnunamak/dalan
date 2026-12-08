@@ -1,0 +1,63 @@
+diff --git a/docs/dalan-upgrade.md b/docs/dalan-upgrade.md
+--- a/docs/dalan-upgrade.md
++++ b/docs/dalan-upgrade.md
+@@ -179,7 +179,7 @@
+ 
+ Fresh installations deny repository inputs unless explicitly allowed. On an existing installation, the first upgrade seeds omitted policies from that worker's retained claims and jobs that are still queued and live under the service's expiry rules, as described below. The legacy profile retains its identity and can use that persisted exact list. `DALAN_LEGACY_PROFILE=1` can permit the existing profile-recovery path, but never grants repository access.
+ 
+-Before upgrading a worker that relied on implicit access, inspect the seeded list with the migration and doctor commands below; add any additional owner-approved repository with `dalan worker allow NAME OWNER/REPO`. Existing exact lists keep their meaning, and denied queued jobs remain queued; an already-valid grant can finish under its existing lease and epoch. See [legacy repository-policy migration](operations.md#legacy-repository-policy-migration).
++Before upgrading a worker that relied on implicit access, inspect the seeded list with the migration and doctor commands in [checklist item 2](#pre-upgrade-checklist); add any additional owner-approved repository with `dalan worker allow NAME OWNER/REPO`. Existing exact lists keep their meaning, and denied queued jobs remain queued; an already-valid grant can finish under its existing lease and epoch. See [legacy repository-policy migration](operations.md#legacy-repository-policy-migration).
+ 
+ ## Same-machine workers over HTTP
+ 
+diff --git a/scripts/test-qualification-policy.json b/scripts/test-qualification-policy.json
+--- a/scripts/test-qualification-policy.json
++++ b/scripts/test-qualification-policy.json
+@@ -1,5 +1,5 @@
+ {
+-  "manifest_sha256": "464c419a92fd4752bd84c75d89e24e4da68f9d7109e95deea8b1f5afc2b973c6",
++  "manifest_sha256": "56574d9caaceb3a78c2b5f458b631c518cee44ae2cf2cd106eac5e5c92be24f5",
+   "local_lanes": 3,
+   "host": [
+     85,
+diff --git a/scripts/test-segments.json b/scripts/test-segments.json
+--- a/scripts/test-segments.json
++++ b/scripts/test-segments.json
+@@ -503,5 +503,6 @@
+   "node --test src/test-support/full-snapshot-rewake.test.mjs",
+   "node --test scripts/result-delivery-evidence.test.mjs scripts/legacy-result-ack-test.mjs",
+   "node --test src/pin-offer-readiness.test.mjs src/work-timing.test.mjs",
+-  "node --test src/as-files.test.mjs"
++  "node --test src/as-files.test.mjs",
++  "node --test src/worker-migration-help.test.mjs"
+ ]
+diff --git a/src/cli-help.mjs b/src/cli-help.mjs
+--- a/src/cli-help.mjs
++++ b/src/cli-help.mjs
+@@ -102,7 +102,7 @@
+   { name: 'mcp', group: 'everyday', summary: 'Serve submit, wait, result and status as local MCP tools over stdio', usage: 'dalan mcp',
+     detail: ['Runs a local MCP server on standard input and output for an agent on this computer (Claude Code, Codex).', 'Tools: dalan_submit, dalan_wait, dalan_result, dalan_status. They run the same CLI commands, with the same access to the admin socket.', 'Only protocol messages go to standard output; logs go to standard error. See docs/local-agent-mcp.md.'] },
+   { name: 'worker', group: 'operator', summary: 'Choose which repositories a worker may use', usage: 'dalan worker allow|deny NAME OWNER/REPO [--json] | worker list [NAME] [--json] | worker migrate-repos [--json]',
+-    detail: ['Subcommands:', '  allow NAME OWNER/REPO   let a worker use a repository', '  deny NAME OWNER/REPO    stop a worker using it', '  list [NAME]             show each worker\'s repository access', '  migrate-repos           convert an old repository policy; stop the service first'] },
++    detail: ['Subcommands:', '  allow NAME OWNER/REPO   let a worker use a repository', '  deny NAME OWNER/REPO    stop a worker using it', '  list [NAME]             show each worker\'s repository access', '  migrate-repos           convert an old repository policy; stop the service first', 'Before migration, make a consistent backup and run under the stopped service’s own HOME and environment. With --json, confirm database and workers_file both point to that service.', 'After migration, use dalan doctor --json and dalan worker list --json to review the result. See docs/dalan-upgrade.md#pre-upgrade-checklist for the full order.'] },
+   { name: 'tool', group: 'operator', summary: 'Register tools and choose which workers may call them', usage: 'dalan tool add --file PATH | remove NAME | list | grant NAME WORKER | revoke NAME WORKER [--json]',
+     detail: ['Manages the owner-side tool registry. A worker sees and calls only the tools granted to it. Changing the registry never changes the advertised MCP tool list.', '', 'Subcommands:', '  add --file PATH         register a tool from a JSON file: name, description, class (read|write), inputSchema, handler', '  remove NAME             remove a tool and its grants', '  list                    show tools, classes, schema hashes and granted workers', '  grant NAME WORKER       let a worker call a tool', '  revoke NAME WORKER      stop a worker calling a tool'] },
+   { name: 'doctor', group: 'operator', summary: 'Check the host setup', usage: 'dalan doctor [--checks | --auth [--worker NAME]] [--json]',
+diff --git a/src/worker-migration-help.test.mjs b/src/worker-migration-help.test.mjs
+new file mode 100644
+--- /dev/null
++++ b/src/worker-migration-help.test.mjs
+@@ -0,0 +1,13 @@
++import assert from 'node:assert/strict';
++import { test } from 'node:test';
++import { commandHelp } from './cli-help.mjs';
++
++test('worker migration help supplies the preflight and result checks without running migration', () => {
++  const help = commandHelp('worker');
++  assert.match(help, /migrate-repos\s+convert an old repository policy; stop the service first/);
++  assert.match(help, /consistent backup/);
++  assert.match(help, /own HOME and environment/);
++  assert.match(help, /database and workers_file both point to that service/);
++  assert.match(help, /dalan doctor --json and dalan worker list --json/);
++  assert.match(help, /docs\/dalan-upgrade\.md#pre-upgrade-checklist/);
++});

@@ -1,0 +1,324 @@
+diff --git a/src/t3.mjs b/src/t3.mjs
+--- a/src/t3.mjs
++++ b/src/t3.mjs
+@@ -31,42 +31,79 @@
+ export function t3Available(bin=t3Bin(),pathVar=process.env.PATH??'') {
+   return !!resolveT3Client(bin,pathVar,bin===t3Bin()&&readEnv('DALAN_T3CODE_BIN')!==undefined);
+ }
+-const clientProbes=new Map();
+-const fixtureMode=()=>process.env.NODE_ENV==='test'||readEnv('DALAN_T3_DRY_RUN')==='1';
+-export function t3ClientStatus() {
+-  const configured=readEnv('DALAN_T3CODE_BIN'), resolved=resolveT3Client(t3Bin(),process.env.PATH??'',configured!==undefined);
+-  return {path:resolved,probe:resolved?(clientProbes.get(resolved)?.state??'not_probed'):(configured===undefined?'not_found':'invalid_config')};
+-}
+-function t3ClientError(state,file) {
+-  const detail=state==='not_cli'?'t3 client is not the command-line client (found the desktop launcher or other program)':
+-    state==='invalid_config'?'configured t3 client must be an absolute executable file':'t3 command-line client not found';
+-  return Object.assign(new Error(`${detail}; path=${JSON.stringify(file)}; set DALAN_T3CODE_BIN to the absolute CLI path`),{code:`t3_client_${state}`});
+-}
+-export async function verifyT3Client(file,run=runT3Process) {
+-  const opts={timeoutMs:2000,maxOutputBytes:8192,raw:true};
+-  try {
+-    const version=await run(file,['--version'],'',opts);
+-    if(!/^v?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(version.trim())) throw new Error('unrecognized version');
+-    const output=await run(file,['--json','config','path'],'',opts);
+-    const parsed=JSON.parse(output);
+-    if(parsed?.ok!==true||typeof parsed.data?.path!=='string'||!path.isAbsolute(parsed.data.path))throw new Error('unrecognized JSON');
+-  } catch { throw t3ClientError('not_cli',file); }
+-  return file;
+-}
+-export async function ensureT3Client() {
+-  const status=t3ClientStatus();
+-  if(!status.path)throw t3ClientError(status.probe,readEnv('DALAN_T3CODE_BIN')??null);
+-  // Historical fixtures already inject fake delivery targets; test the probe separately.
+-  if(fixtureMode())return status.path;
+-  let entry=clientProbes.get(status.path);
+-  if(!entry) {
+-    entry={state:'probing'};
+-    entry.promise=verifyT3Client(status.path).then(path=>{entry.state='verified';return path;},
+-      error=>{entry.state='not_cli';throw error;});
+-    clientProbes.set(status.path,entry);
+-  }
+-  return entry.promise;
+-}
++const fixtureMode=()=>process.env.NODE_ENV==='test'||readEnv('DALAN_T3_DRY_RUN')==='1';
++function resolveConfiguredT3() {
++  const configured=readEnv('DALAN_T3CODE_BIN'), resolved=resolveT3Client(t3Bin(),process.env.PATH??'',configured!==undefined);
++  return {path:resolved,missing:configured===undefined?'not_found':'invalid_config',configured:configured??null};
++}
++function t3ClientError(state,file) {
++  const detail=state==='not_cli'?'t3 client is not the command-line client (found the desktop launcher or other program)':
++    state==='invalid_config'?'configured t3 client must be an absolute executable file':'t3 command-line client not found';
++  return Object.assign(new Error(`${detail}; path=${JSON.stringify(file)}; set DALAN_T3CODE_BIN to the absolute CLI path`),{code:`t3_client_${state}`});
++}
++async function inspectT3Client(file,run=runT3Process) {
++  const opts={timeoutMs:2000,maxOutputBytes:8192,raw:true};
++  try {
++    const version=(await run(file,['--version'],'',opts)).trim();
++    if(!/^v?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(version)) throw new Error('unrecognized version');
++    const output=await run(file,['--json','config','path'],'',opts);
++    const parsed=JSON.parse(output);
++    if(parsed?.ok!==true||typeof parsed.data?.path!=='string'||!path.isAbsolute(parsed.data.path))throw new Error('unrecognized JSON');
++    return version;
++  } catch { throw t3ClientError('not_cli',file); }
++}
++export async function verifyT3Client(file,run) {
++  await inspectT3Client(file,run);
++  return file;
++}
++export function createT3ClientMonitor({resolve=resolveConfiguredT3,inspect=inspectT3Client,clock=()=>new Date().toISOString(),isFixture=fixtureMode}={}) {
++  let last=null, pending=null;
++  function status() {
++    const target=resolve();
++    const same=last?.path===target.path&&last?.configured===target.configured;
++    return {path:target.path,probe:target.path?(same?last.probe:'not_probed'):target.missing,
++      version:same?last.version:null,probed_at:same?last.probed_at:null};
++  }
++  async function ensure({refresh=false}={}) {
++    const target=resolve();
++    if(!target.path) {
++      if(!isFixture())last={...target,probe:target.missing,version:null,probed_at:clock()};
++      throw t3ClientError(target.missing,target.configured);
++    }
++    if(isFixture())return target.path;
++    if(pending) {
++      if(pending.path===target.path&&pending.configured===target.configured)return pending.promise;
++      // Do not run a second executable concurrently when the configured path changes.
++      await pending.promise.catch(()=>{});
++      return ensure({refresh});
++    }
++    if(!refresh&&last?.path===target.path&&last.configured===target.configured) {
++      if(last.probe==='verified')return target.path;
++      throw t3ClientError(last.probe,target.path);
++    }
++    const probe={...target};
++    probe.promise=Promise.resolve().then(()=>inspect(target.path)).then(version=>{
++      last={...target,probe:'verified',version,probed_at:clock()};
++      return target.path;
++    },error=>{
++      last={...target,probe:'not_cli',version:null,probed_at:clock()};
++      throw error;
++    }).finally(()=>{if(pending===probe)pending=null;});
++    pending=probe;
++    return probe.promise;
++  }
++  async function refresh() {
++    if(isFixture())return null;
++    try { await ensure({refresh:true}); } catch {/* report typed last probe below */}
++    const observed=status();
++    return observed.probed_at===null?null:observed;
++  }
++  return {status,ensure,refresh};
++}
++const clientMonitor=createT3ClientMonitor();
++export const t3ClientStatus=clientMonitor.status;
++export const ensureT3Client=clientMonitor.ensure;
++export const refreshT3ClientHealth=clientMonitor.refresh;
+ 
+ export async function callT3(args,input='',options={}) {
+   if (options.resultDelivery) {
+diff --git a/src/server.mjs b/src/server.mjs
+--- a/src/server.mjs
++++ b/src/server.mjs
+@@ -143,15 +143,18 @@
+ const envDeferQueued=readEnv('DALAN_DEFER_QUEUED')===undefined?null:Number(readEnv('DALAN_DEFER_QUEUED'));
+ if(envDeferQueued!==null&&(!Number.isSafeInteger(envDeferQueued)||envDeferQueued<1)) throw new Error('DALAN_DEFER_QUEUED must be a positive integer');
+ loadMainThreadIds();
+-t3ReadToolsOff();
+-if(t3ToolsEnabled&&!legacyProfile) {
+-  const t3Workers=[...workers.workers].filter(([,worker])=>worker.capabilities.has('t3'));
+-  if(t3Workers.length) {
+-    const {ensureT3Client}=await import('./t3.mjs');
+-    if(t3Workers.length)try { await ensureT3Client(); }
+-    catch(error) { console.error(`dalan: startup: ${error.message}`); process.exit(1); }
+-  }
+-}
++t3ReadToolsOff();
++const startupT3Workers=t3ToolsEnabled&&!legacyProfile?[...workers.workers].filter(([,worker])=>worker.capabilities.has('t3')):[];
++if(startupT3Workers.length) {
++  const {ensureT3Client}=await import('./t3.mjs');
++  try { await ensureT3Client(); }
++  catch(error) {
++    const detail=error?.code==='t3_client_not_found'
++      ? `worker ${startupT3Workers[0][0]} has capability t3 but t3code was not found on PATH; install T3 Code or remove the capability`
++      : error.message;
++    console.error(`dalan: startup: ${detail}`); process.exit(1);
++  }
++}
+ function currentRepoPolicy() {
+   if(!legacyProfile&&!fs.existsSync(workersFile)) throw new Error('worker profile disappeared; repository policy is unavailable');
+   return loadWorkers(workersFile,{builtin:builtinMode,auditGrants:true,
+@@ -3009,7 +3012,14 @@
+ const staleDays=(d=>Number.isFinite(d)&&d>0?d:7)(Number(readEnv('DALAN_DECISION_STALE_DAYS')));
+ const sweepStale=()=>{if(sealing())return;try{const ids=store.sweepStaleDecisions(staleDays);if(ids.length)log({kind:'decisions_stale',count:ids.length,request_ids:ids.slice(0,20)});}catch(error){log({kind:'decisions_stale_error',reason:error.message});}};
+ sweepStale(); setInterval(sweepStale,3600000).unref();
+-setInterval(()=>{if(!sealing())void trackRestartEffect(()=>checkAlerts(store,log)).catch(e=>log({kind:'alert_error',reason:e.message}));},60000).unref();
++setInterval(()=>{
++  if(sealing())return;
++  void trackRestartEffect(async()=>{
++    const t3Health=startupT3Workers.length&&!updateWindowOpen()
++      ? await (await import('./t3.mjs')).refreshT3ClientHealth() : null;
++    if(!sealing())await checkAlerts(store,log,{t3Health:updateWindowOpen()?null:t3Health});
++  }).catch(e=>log({kind:'alert_error',reason:e.message}));
++},60000).unref();
+ setInterval(()=>{
+   if(sealing())return;
+   try {
+diff --git a/src/alerts.mjs b/src/alerts.mjs
+--- a/src/alerts.mjs
++++ b/src/alerts.mjs
+@@ -86,14 +86,14 @@
+   }
+ }
+ const activeChecks=new WeakMap();
+-export function checkAlerts(store,log) {
+-  if(activeChecks.has(store)) return activeChecks.get(store);
+-  const run=checkAlertsNow(store,log).finally(()=>activeChecks.delete(store));
+-  activeChecks.set(store,run);
+-  return run;
+-}
+-async function checkAlertsNow(store,log) {
+-  const settings=config(),limits=loadRedeliveryLimits();
++export function checkAlerts(store,log,{t3Health=null}={}) {
++  if(activeChecks.has(store)) return activeChecks.get(store);
++  const run=checkAlertsNow(store,log,t3Health).finally(()=>activeChecks.delete(store));
++  activeChecks.set(store,run);
++  return run;
++}
++async function checkAlertsNow(store,log,t3Health) {
++  const settings=config(),limits=loadRedeliveryLimits();
+   for(const alert of store.pendingDeliveryAlerts()) {
+     const message=`uncertain_delivery: ${alert.request_id?`request ${alert.request_id}`:`message ${alert.message_id??alert.notification_id}`}, notification ${alert.notification_id}: ${redactNote(alert.reason)}. This notice will not be resent automatically. No action is required.`;
+     if(!alert.logged_at) {
+@@ -124,7 +124,11 @@
+     pause_suspected:{active:classes.pause_suspected>0&&queued>0,message:()=>`pause_suspected: no worker tool call for ${minutes(live.worker_silence_ms??live.oldest_unclaimed_event_2xx_age_ms??0)} min while ${queued} assignments are queued (${slots}). Pause cause unconfirmed.`},
+     stale_claims:{active:live.stale_claims.count>0,message:()=>`stale_claims: ${live.stale_claims.count} claimed assignments idle up to ${minutes(live.stale_claims.max_idle_ms)} min (${slots}). Their leases have expired, so another claimant may take them over; the bridge does not abandon them by itself. Inspect with dalan claims.`},
+     unclaimed_queued:{active:(live.unclaimed_after_reannounce?.count??0)>0,message:()=>`unclaimed_queued: ${live.unclaimed_after_reannounce.count} queued assignments outlived the ${minutes(limits.rewakeWindowMs)} min re-wake window without a claim (oldest queued ${minutes(live.unclaimed_after_reannounce.oldest_age_ms??0)} min, ${slots}). They are re-woken at most every ${minutes(limits.rewakeStaleMs??1200000)} min; the bridge does not cancel or park them. Inspect with dalan status --json.`},
+-    transport_failing:{active:classes.transport_failing>0,message:()=>`transport_failing: ${classes.transport_failing} queued assignments never had an event accepted (oldest unclaimed age ${minutes(live.oldest_queue_age_ms??0)} min).`}
++    transport_failing:{active:classes.transport_failing>0,message:()=>`transport_failing: ${classes.transport_failing} queued assignments never had an event accepted (oldest unclaimed age ${minutes(live.oldest_queue_age_ms??0)} min).`},
++    ...(t3Health ? {t3_client_probe_failing:{
++      active:t3Health.probe!=='verified',
++      message:()=>`t3_client_probe_failing: the T3 command-line client did not pass its identity check (${t3Health.probe}). Verify the local executable or set DALAN_T3CODE_BIN to its absolute path; inspect dalan status --json.`
++    }} : {})
+   };
+   for(const [name,{active,message}] of Object.entries(conditions)) {
+     const old=store.db.prepare('SELECT active,started_at,attention_sent_at FROM alert_episodes WHERE condition=?').get(name);
+diff --git a/scripts/t3-tools-e2e.mjs b/scripts/t3-tools-e2e.mjs
+--- a/scripts/t3-tools-e2e.mjs
++++ b/scripts/t3-tools-e2e.mjs
+@@ -19,7 +19,7 @@
+ process.once('exit',()=>rmSync(home,{recursive:true,force:true}));
+ let port=null;
+ const calls=[];
+-const env={...process.env,DALAN_ENABLE_T3_TOOLS:'1',HOME:home, DALAN_LEGACY_PROFILE: '1',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_PORT:'0',PATH:`${join(home,'bin')}:${process.env.PATH}`};
++const env={...process.env,DALAN_T3CODE_BIN:join(home,'bin','t3code'),DALAN_ENABLE_T3_TOOLS:'1',HOME:home, DALAN_LEGACY_PROFILE: '1',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_PORT:'0',PATH:`${join(home,'bin')}:${process.env.PATH}`};
+ 
+ function assert(value,message){if(!value)throw new Error(message);}
+ function run(argv,input){return new Promise(resolve=>{const child=spawn(argv[0],argv.slice(1),{cwd:repo,env,stdio:['pipe','pipe','pipe']});let stdout='',stderr='';child.stdout.on('data',b=>stdout+=b);child.stderr.on('data',b=>stderr+=b);child.on('close',code=>resolve({code,stdout,stderr}));child.stdin.end(input??'');});}
+@@ -35,7 +35,11 @@
+ await mkdir(join(home,'.config','dot-bridge'),{recursive:true});
+ await writeFile(join(home,'.config','dot-bridge','alerts.env'),`NTFY_URL=http://127.0.0.1:${ntfy.address().port}/alert\n`,{mode:0o600});
+ await writeFile(join(home,'bin','t3code'),`#!/usr/bin/env node
+-const args=process.argv.slice(2);
++const args=process.argv.slice(2);
++if(args.length===1&&args[0]==='--version'){console.log('1.2.3');process.exit(0);}
++if(args.length===3&&args[0]==='--json'&&args[1]==='config'&&args[2]==='path'){
++  console.log(JSON.stringify({ok:true,data:{path:process.env.HOME+'/fake-t3-config.json'}}));process.exit(0);
++}
+ const command=args[args.indexOf('threads')+1];
+ if(command==='send' && args[args.indexOf('--thread')+1]==='thread_epipe') {
+   require('fs').writeFileSync(process.env.HOME+'/early-stdin-close','0');
+diff --git a/scripts/t3-top-level-tools-test.mjs b/scripts/t3-top-level-tools-test.mjs
+--- a/scripts/t3-top-level-tools-test.mjs
++++ b/scripts/t3-top-level-tools-test.mjs
+@@ -28,15 +28,20 @@
+   fs.mkdirSync(path.join(home, '.config/dot-bridge'), { recursive: true });
+   const record = path.join(home, 't3code.jsonl');
+   fs.writeFileSync(path.join(home, 'bin', 't3code'), `#!${process.execPath}
+-let stdin = '';
+-process.stdin.on('data', chunk => stdin += chunk);
+-process.stdin.on('end', () => {
+-  require('node:fs').appendFileSync(${JSON.stringify(record)}, JSON.stringify({ args: process.argv.slice(2), stdin }) + '\\n');
+-  console.log(JSON.stringify({ ok: true, data: { thread: { id: 'thread_x' }, message: { messageId: 'message_1' } } }));
+-});
+-`, { mode: 0o755 });
+-  let port = null;
+-  const env = { ...process.env, HOME: home, PATH: `${path.join(home, 'bin')}:${process.env.PATH}`, DALAN_LEGACY_PROFILE: '1', DALAN_CATALOG_PROFILE: 'stable',
++const args=process.argv.slice(2);
++if(args.length===1&&args[0]==='--version'){console.log('1.2.3');process.exit(0);}
++if(args.length===3&&args[0]==='--json'&&args[1]==='config'&&args[2]==='path'){
++  console.log(JSON.stringify({ok:true,data:{path:process.env.HOME+'/fake-t3-config.json'}}));process.exit(0);
++}
++let stdin = '';
++process.stdin.on('data', chunk => stdin += chunk);
++process.stdin.on('end', () => {
++  require('node:fs').appendFileSync(${JSON.stringify(record)}, JSON.stringify({ args: process.argv.slice(2), stdin }) + '\\n');
++  console.log(JSON.stringify({ ok: true, data: { thread: { id: 'thread_x' }, message: { messageId: 'message_1' } } }));
++});
++`, { mode: 0o755 });
++  let port = null;
++  const env = { ...process.env, HOME: home, DALAN_T3CODE_BIN: path.join(home, 'bin', 't3code'), PATH: `${path.join(home, 'bin')}:${process.env.PATH}`, DALAN_LEGACY_PROFILE: '1', DALAN_CATALOG_PROFILE: 'stable',
+     DALAN_ENABLE_T3_TOOLS: enabled ? '1' : '0', DOT_BRIDGE_PORT: '0', DOT_BRIDGE_AUTH_MODE: '', DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1', DOT_BRIDGE_BIND_HOST: '127.0.0.1' };
+   const child = spawn(process.execPath, ['src/server.mjs'], { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'] });
+   let ready = false, output='';
+diff --git a/src/t3-client-probe.test.mjs b/src/t3-client-probe.test.mjs
+--- a/src/t3-client-probe.test.mjs
++++ b/src/t3-client-probe.test.mjs
+@@ -1,6 +1,6 @@
+ import assert from 'node:assert/strict';
+ import {test} from 'node:test';
+-import {t3ClientStatus,verifyT3Client} from './t3.mjs';
++import {createT3ClientMonitor,t3ClientStatus,verifyT3Client} from './t3.mjs';
+ 
+ test('startup logging is not a command-line version and does not reach the JSON probe',async()=>{
+   const calls=[];
+@@ -20,7 +20,7 @@
+   const previous=process.env.DALAN_T3CODE_BIN;
+   try {
+     process.env.DALAN_T3CODE_BIN=process.execPath;
+-    assert.deepEqual(t3ClientStatus(),{path:process.execPath,probe:'not_probed'});
++    assert.deepEqual(t3ClientStatus(),{path:process.execPath,probe:'not_probed',version:null,probed_at:null});
+     const seen=[];
+     assert.equal(await verifyT3Client(process.execPath,async(file,args)=>{
+       assert.equal(file,process.execPath); seen.push(args);
+@@ -28,9 +28,38 @@
+     }),process.execPath);
+     assert.deepEqual(seen,[['--version'],['--json','config','path']]);
+     process.env.DALAN_T3CODE_BIN='relative-fake';
+-    assert.deepEqual(t3ClientStatus(),{path:null,probe:'invalid_config'});
++    assert.deepEqual(t3ClientStatus(),{path:null,probe:'invalid_config',version:null,probed_at:null});
+   } finally {
+     if(previous===undefined)delete process.env.DALAN_T3CODE_BIN;
+     else process.env.DALAN_T3CODE_BIN=previous;
+   }
+-});
++});
++
++test('a client failure clears only on a fresh successful fake probe',async()=>{
++  let broken=false,calls=0,when=0;
++  const file='/fixture/t3code';
++  const monitor=createT3ClientMonitor({
++    resolve:()=>({path:file,missing:'not_found',configured:file}),
++    clock:()=>new Date(++when*1000).toISOString(),
++    isFixture:()=>false,
++    inspect:async(path)=>{
++      assert.equal(path,file); calls++;
++      if(broken)throw Object.assign(new Error('fixture fails'),{code:'t3_client_not_cli'});
++      return '1.2.3';
++    }
++  });
++  assert.equal(await monitor.ensure(),file);
++  assert.deepEqual(monitor.status(),{path:file,probe:'verified',version:'1.2.3',probed_at:'1970-01-01T00:00:01.000Z'});
++  assert.equal(await monitor.ensure(),file);
++  assert.equal(calls,1,'ordinary calls share the successful probe');
++  broken=true;
++  const [failure,other]=await Promise.all([monitor.refresh(),monitor.refresh()]);
++  assert.deepEqual(failure,{path:file,probe:'not_cli',version:null,probed_at:'1970-01-01T00:00:02.000Z'});
++  assert.deepEqual(other,failure);
++  assert.equal(calls,2,'overlapping refreshes share a single probe');
++  await assert.rejects(monitor.ensure(),{code:'t3_client_not_cli'});
++  broken=false;
++  assert.equal((await monitor.refresh()).probe,'verified');
++  assert.equal(await monitor.ensure(),file);
++  assert.equal(calls,3,'recovery came from a new probe, not a cached success');
++});

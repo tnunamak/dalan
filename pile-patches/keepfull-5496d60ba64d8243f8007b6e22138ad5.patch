@@ -1,0 +1,29 @@
+diff --git a/src/worker-adoption-report.test.mjs b/src/worker-adoption-report.test.mjs
+--- a/src/worker-adoption-report.test.mjs
++++ b/src/worker-adoption-report.test.mjs
+@@ -52,3 +52,25 @@
+     assert.doesNotMatch(JSON.stringify(report),/private text|private output|fixture_caller/);
+   }finally{store.db.close();}
+ });
++
++// The daily comparison reports route evidence, not requester use. Keep a
++// completed/accepted result from silently supplying missing route observations.
++test('daily comparison keeps unobserved routes unknown across completion and replay',()=>{
++  const routed={id:'known route',at:b,eligible:true,route:'dalan',request_id:'alpha'};
++  const unavailable={id:'unavailable route',at:b,eligible:true,route:'dalan',request_id:'beta'};
++  const claimed=event('beta','fixture-claim',1,'claimed',b);
++  const completed=event('beta','fixture-claim',1,'completed',c);
++  const accepted=event('beta','fixture-claim',1,'accepted',d);
++  const report=(events,handoffs)=>releaseAdoptionReport({day:'2026-12-05',now:Date.parse(e),jobs,events,claims:[],handoffs});
++  const noReceipt=report([claimed,completed],[]);
++  assert.equal(noReceipt.handoffs.verified_dalan,0);
++  assert.equal(noReceipt.handoffs.denominator,null);
++  const pending=report([claimed],[routed,unavailable]);
++  const settled=report([claimed,completed,accepted],[routed,unavailable]);
++  const replayed=report([claimed,completed,accepted,completed,accepted],[routed,unavailable,routed,unavailable]);
++  const coverage={observed_eligible:2,verified_dalan:1,observed_local:0,unknown_route:1,denominator:null,
++    coverage:'supplied eligible observations only; no fleet-wide denominator'};
++  assert.deepEqual(pending.handoffs,coverage);
++  assert.deepEqual(settled.handoffs,coverage);
++  assert.deepEqual(replayed.handoffs,coverage);
++});
