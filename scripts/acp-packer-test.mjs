@@ -16,18 +16,18 @@ assert.equal(withoutBridgeSuffix(`Brief text\n\n${outputPathsHeading}\nnotes/a.m
 // Exercise only artifact completion with inert emitters and a deterministic clock.
 {
   const source = fs.readFileSync(new URL('../src/acp-bridge.mjs', import.meta.url), 'utf8');
-  const start = source.indexOf('export function adminArtifact(');
+  const start = source.indexOf('const MAX_ARTIFACT_BYTES');
   const end = source.indexOf('\n// ---------------------------------------------------------------- brief and ids', start);
   const req = new EventEmitter(), res = new EventEmitter();
   let deadline, timeoutCleared = false, destroyed = 0, hashes = 0;
   req.setTimeout = () => {};
   req.end = () => {};
   req.destroy = () => { destroyed += 1; req.emit('error', new Error('fixture close')); };
-  const read = runInNewContext(source.slice(start, end).replace(/^export /, '') + '\nadminArtifact', {
+  const read = runInNewContext(source.slice(start, end).replace(/^export /gm, '') + '\nadminArtifact', {
     http: { request(_options, respond) { respond(res); return req; } },
     setTimeout(callback, ms) { deadline = { callback, ms }; return 1; },
     clearTimeout(id) { timeoutCleared = id === 1; },
-    Buffer, sha256() { hashes += 1; return 'fixture'; },
+    Buffer, createHash() { return { update() { hashes += 1; }, digest() { return 'fixture'; } }; },
   });
   res.statusCode = 200; res.headers = { 'x-artifact-sha256': 'fixture' };
   const pending = read('/fixture', 'art_fixture', 'fixture', 5000, 25);
@@ -38,9 +38,10 @@ assert.equal(withoutBridgeSuffix(`Brief text\n\n${outputPathsHeading}\nnotes/a.m
   assert.equal(await pending, null);
   assert.equal(destroyed, 1);
   assert.equal(timeoutCleared, true);
+  const hashedBeforeDeadline = hashes;
   res.emit('data', Buffer.from('late'));
   res.emit('end');
-  assert.equal(hashes, 0, 'late completion does not hash or return bytes');
+  assert.equal(hashes, hashedBeforeDeadline, 'late completion does not hash or return bytes');
 }
 
 // The bridge's output_paths block is a known suffix: the attach guard still recovers the requester's brief.
