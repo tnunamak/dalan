@@ -858,7 +858,9 @@ function pagedReadFiles(regularFiles,scope,dropped) {
   };
   const files=regularFiles.filter(path=>within(path,scope)&&!matchesExcluded(key(path)));
   if(files.some(path=>!isLiteralScopePath(path)||path.split('/').some(part=>part.toLowerCase()==='.git')||hasSecretContent(path))) return null;
-  // Bound the persisted and machine-readable list independently of the brief.
+  // Cap the UTF-8 JSON encoding of one approved file array (including JSON
+  // punctuation/escaping) at 256 KiB. This is not a bound on the assignment
+  // or on a response: retained read_paths/read_list aliases can duplicate it.
   return bytes(JSON.stringify(files))<=256*1024?files:null;
 }
 export function narrowScope(scope,files,bad) {
