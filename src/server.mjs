@@ -1897,7 +1897,13 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
           // Recheck after the last await. The evidence capture below runs inside the finish transaction, after finishOnce's own
           // connection check, so a patch artifact is never committed for a holder that lost the connection.
           workspaceFence();
-          if(workerWorkspaceEnabled&&request.status==='claimed'&&a.outcome==='completed') { await workspace.checkBeforeFinish(requestId,claimId,subject,worker);workspaceFence(); }
+          if(workerWorkspaceEnabled&&request.status==='claimed'&&(a.outcome==='completed'||a.outcome==='blocked')) {
+            // A worker that sent its change as an uploaded file gets it applied here, so checks and the stored patch see it.
+            try { workspace.adoptUploadedPatch(requestId,claimId,subject,worker,a.artifact_ids??[]); }
+            catch(error) { log({kind:'upload_adopt_failed',request_id:requestId,reason:safeDiagnostic(error?.message,200)}); }
+            workspaceFence();
+            await workspace.checkBeforeFinish(requestId,claimId,subject,worker);workspaceFence();
+          }
           if(workerWorkspaceEnabled&&request.status==='claimed'&&(request.assignment.execution_scope==='implementation'||request.assignment.output_paths?.length))
             captureEvidence=onRollback=>workspace.snapshotInTransaction(requestId,claimId,subject,worker,onRollback);
           if(!pagedRead&&request.status==='claimed'&&request.assignment.execution_scope==='read-only') {

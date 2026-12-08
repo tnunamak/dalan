@@ -4,6 +4,7 @@ import {gitEnv} from './git-env.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import zlib from 'node:zlib';
 import { spawnSync, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { checkOutcome } from './lifecycle.mjs';
@@ -1373,6 +1374,48 @@ export class Workspace {
   // check_failed event exists whether or not the worker remembered run_check. A check that cannot start or that fails leaves the
   // worker's report as it was, with a claim-bound reason when no check ran. Only a check still running after the wait stops
   // this finish, with a retryable error: the snapshot cannot be taken while a check runs, and the next finish picks the check up.
+  // A hosted worker often sends its change as an uploaded file instead of
+  // applying it here. When the workspace has no change and the finish names
+  // exactly one uploaded unified diff from this claim, apply it through the
+  // same scope-checked path as apply_patch, so the bridge's checks and the
+  // stored patch see the worker's change. Returns the adopted artifact id.
+  adoptUploadedPatch(requestId,claimId,subject,worker='dot',artifactIds=[]) {
+    if(!artifactIds?.length) return null;
+    const a=this.store.get(requestId);
+    if(a.status!=='claimed'||a.review||a.assignment.execution_scope!=='implementation'||a.assignment.paged_read_scope===true) return null;
+    const {dir,input}=this.ensure(requestId,claimId,subject,false,worker);
+    if(this.diff(dir,input.base_sha).paths.length) return null;
+    const candidates=[];
+    for(const id of new Set(artifactIds)) {
+      const row=this.store.db.prepare("SELECT * FROM artifacts WHERE COALESCE(client_artifact_id,id)=? AND request_id=? AND claim_id=? AND kind='upload' AND sealed=1").get(id,requestId,claimId);
+      if(!row||row.size<=0||row.size>8*1024*1024) continue;
+      let bytes;
+      try { bytes=fs.readFileSync(row.path); } catch { continue; }
+      if(bytes.length!==row.size||sha(bytes)!==row.sha256) continue;
+      if(bytes[0]===0x1f&&bytes[1]===0x8b) { try { bytes=zlib.gunzipSync(bytes,{maxOutputLength:8*1024*1024}); } catch { continue; } }
+      let text;
+      try { text=new TextDecoder('utf-8',{fatal:true}).decode(bytes); } catch { continue; }
+      if(text.includes('\0')||!/^(?:diff --git |--- )/.test(text)||!/^@@ [-+]/m.test(text)) continue;
+      candidates.push({id,text});
+    }
+    if(candidates.length!==1) return null;
+    const [{id,text}]=candidates;
+    this.apply(requestId,claimId,subject,text,worker);
+    this.store.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)')
+      .run(requestId,`[bridge] applied the uploaded patch ${id} to the workspace before checks`,new Date().toISOString(),worker);
+    return id;
+  }
+  // The automatic check runs the job's own tests: an owner-configured test-file
+  // check whose globs match a test file the change adds or edits, else 'default'.
+  finishCheckChoice(repo,dir,changed) {
+    const ids=availableChecks(repo,dir);
+    for(const id of ids) {
+      if(id===CHECK_BEFORE_FINISH) continue;
+      const globs=detectCheckWithOrigin(repo,dir,id)?.spec?.test_path_globs;
+      if(Array.isArray(globs)&&changed.some(file=>globs.some(glob=>path.matchesGlob(file,glob))&&fs.existsSync(path.join(dir,file)))) return id;
+    }
+    return ids.includes(CHECK_BEFORE_FINISH)?CHECK_BEFORE_FINISH:null;
+  }
   async checkBeforeFinish(requestId,claimId,subject,worker='dot',{waitMs=CHECK_BEFORE_FINISH_WAIT_MS}={}) {
     const a=this.store.get(requestId);
     if(a.status!=='claimed'||a.assignment.execution_scope!=='implementation'||!a.assignment.inputs?.some(input=>input.github_repo)) return null;
@@ -1413,15 +1456,17 @@ export class Workspace {
       diffSha=diff.sha256;
       if(covered()) return null;
       if(!diff.paths.length) return skipped('no_changes');
-      if(!availableChecks(input.github_repo,dir).includes(CHECK_BEFORE_FINISH)) return skipped('no_default_check');
+      const checkId=this.finishCheckChoice(input.github_repo,dir,diff.paths);
+      if(!checkId) return skipped('no_default_check');
       // One automatic attempt per diff: when that attempt ended without a completed result, a retried finish stores the report
       // rather than start the same check again.
       const attempt=`${requestId}:${claimId}:${diff.sha256}`;
       if(this.autoChecked.has(attempt)) return skipped('auto_check_already_attempted');
       this.autoChecked.add(attempt);
-      const started=await this.check(requestId,claimId,subject,CHECK_BEFORE_FINISH,worker);
+      const started=await this.check(requestId,claimId,subject,checkId,worker);
       await settle();
-      return {check_id:CHECK_BEFORE_FINISH,started:started?.check_run_id??null};
+      if(started?.status==='capability_not_available'||started?.skipped) return skipped(`${checkId}: ${started.reason??'refused'}`);
+      return {check_id:checkId,started:started?.check_run_id??null};
     } catch(error) {
       if(error instanceof FinishCheckPending) throw error;
       // Cleanup may throw after check() has already persisted a completed result.

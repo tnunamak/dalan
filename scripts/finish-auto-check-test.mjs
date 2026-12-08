@@ -323,6 +323,36 @@ try {
   assert.equal(rows('SELECT COUNT(*) n FROM check_jobs WHERE request_id=?',denied)[0].n,0);
   assert(reported(denied),'a policy-skipped default check does not prevent storing the worker report');
   console.log('PASS a registered default outside the host allowlist is skipped without starting a check job');
+
+  // 14. A worker that only uploads its change as a file gets it applied and checked, and the stored patch carries it.
+  writeCheck('console.log("AUTO_CHECK_RAN")');
+  fs.writeFileSync(path.join(config,'host-check-allowlist.json'),JSON.stringify({version:1,checks:[{repo:'example-owner/fixture',check_id:'default'},{repo:'example-owner/fixture',check_id:'tests'}]}),{mode:0o600});
+  const { createHash } = await import('node:crypto');
+  const upload=async(id,claim,name,text)=>{
+    const bytes=Buffer.from(text);
+    await call('artifact_chunk',{request_id:id,claim_id:claim,artifact_id:name,offset:0,data_base64:bytes.toString('base64'),final:true,sha256:createHash('sha256').update(bytes).digest('hex')});
+  };
+  const up=submit('host'),upClaim=await claimJob(up);
+  await upload(up,upClaim,'art_uploaded_change_01',patch('uploaded.txt'));
+  await call('finish',{request_id:up,claim_id:upClaim,outcome:'completed',summary:'done',result:'Patch uploaded.',artifact_ids:['art_uploaded_change_01']});
+  assert.deepEqual(events(up).map(e=>e.type),['check_started','check_passed'],JSON.stringify(events(up)));
+  const upEvidence=JSON.parse(rows('SELECT workspace_evidence FROM reports WHERE request_id=?',up)[0].workspace_evidence);
+  assert(upEvidence.patch_artifact,'the adopted upload becomes the stored patch: '+JSON.stringify(upEvidence).slice(0,300));
+  assert(rows("SELECT 1 FROM progress WHERE request_id=? AND note LIKE '[bridge] applied the uploaded patch%'",up).length===1);
+  console.log('PASS an uploaded patch is applied before the automatic check and kept as the stored patch');
+
+  // 15. A blocked report with a change also gets its tests run, and the check chosen is the test-file check that matches the change.
+  fs.writeFileSync(path.join(config,'checks.json'),JSON.stringify({'example-owner/fixture':{checks:{
+    default:{argv:['/runtime/node','-e','console.log("DEFAULT_RAN")'],host_budget:budget,timeout_ms:15000,output_bytes:8192},
+    tests:{argv:['/runtime/node','--test','{test_files}'],test_path_globs:['test/*.test.mjs'],host_budget:budget,timeout_ms:15000,output_bytes:8192}}}}),{mode:0o600});
+  const testPatch=`diff --git a/test/own.test.mjs b/test/own.test.mjs\nnew file mode 100644\n--- /dev/null\n+++ b/test/own.test.mjs\n@@ -0,0 +1,2 @@\n+import test from 'node:test';\n+test('own', () => {});\n`;
+  const tf=submit('host'),tfClaim=await claimJob(tf);
+  await call('apply_patch',{request_id:tf,claim_id:tfClaim,patch:testPatch});
+  await call('finish',{request_id:tf,claim_id:tfClaim,outcome:'blocked',summary:'reason: tests_unrunnable could not run tests here',result:'patch applied; tests not run by the worker'});
+  const tfEvents=events(tf);
+  assert.deepEqual(tfEvents.map(e=>e.type),['check_started','check_passed'],JSON.stringify(tfEvents));
+  assert.match(tfEvents[1].reason,/check_id=tests/);
+  console.log('PASS a blocked report with a change runs the test-file check that matches the change');
 } finally {
   await stopChild(service);
   await new Promise(resolve => jwks.close(resolve));
