@@ -14,6 +14,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { portFromListeningBanner, reservedPort } from '../src/test-support/port.mjs';
+import { requesterTransportReceipt } from '../src/requester-transport-receipt.mjs';
 
 const repo = fileURLToPath(new URL('..', import.meta.url));
 const seed = Number(process.env.CLAIM_REPLY_SEED ?? 20261007);
@@ -156,6 +157,9 @@ async function recover(id, claimant, before, occupied) {
   await start();
   assert.deepEqual(inspect(id), before, 'restart changed durable claim/report state');
   assert.equal(await count(), occupied, 'restart changed claimed_outer_count');
+  const receipt = requesterTransportReceipt({ method: 'tools/call', tool: 'claim' });
+  assert.equal(receipt.claim_certainty, 'unconfirmed');
+  assert.equal(receipt.next_action, 'reconcile_same_acquisition');
   const retry = await tool('claim', { request_id: id, claimant, acquisition_id: acquisitionFor(id) });
   assert.ok(retry.claim_id, JSON.stringify(retry));
   assert.equal(retry.duplicate, before.claims.length === 1);
