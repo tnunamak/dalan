@@ -13,7 +13,7 @@ const git=(...args)=>execFileSync('git',args,{cwd:repo,encoding:'utf8'}).trim();
 git('init','-q');git('config','user.name','Fixture');git('config','user.email','fixture@example.invalid');
 fs.writeFileSync(path.join(repo,'hello.txt'),'before\n');git('add','.');git('commit','-qm','base');
 const base=git('rev-parse','HEAD');
-const adapter=new DotBridgeAdapter({serverEnv:{DALAN_WORKERS_FILE:path.join(root,'workers.json'),DALAN_GITHUB_URL_EXAMPLE_OWNER_FIXTURE:repo,DOT_BRIDGE_MIN_FREE_BYTES:'0',DALAN_HOST_CHECKS:'off'}});
+const adapter=new DotBridgeAdapter({serverEnv:{DALAN_WORKERS_FILE:path.join(root,'workers.json'),DALAN_GITHUB_REPO_URL_EXAMPLE_HOWNER_SFIXTURE:repo,DOT_BRIDGE_MIN_FREE_BYTES:'0',DALAN_HOST_CHECKS:'off'}});
 const ok=r=>{assert.equal(r.error,undefined,JSON.stringify(r));return r.value;};
 const refused=(r,pattern)=>assert.match(r.error??'',pattern,JSON.stringify(r));
 const result=JSON.stringify({source:'source',policy:'policy'});

@@ -84,7 +84,7 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
     PATH: process.env.PATH, HOME: home, DALAN_HOME: home,
     DALAN_LEGACY_PROFILE: '1', DALAN_CATALOG_PROFILE: 'batch-claim-v1', DALAN_PORT: '0', DALAN_BIND_HOST: '127.0.0.1', DALAN_AUTH_MODE: 'oauth', DALAN_TEST_OAUTH: '1',
     DALAN_ENABLE_WORKSPACE: '1', DALAN_HOST_CHECKS: 'off', DALAN_ENABLE_T3_TOOLS: '0',
-    DALAN_WORKSPACE_ROOT: join(home, 'workspace'), DALAN_GITHUB_URL_EXAMPLE_OWNER_FIXTURE: repo,
+    DALAN_WORKSPACE_ROOT: join(home, 'workspace'), DALAN_GITHUB_REPO_URL_EXAMPLE_HOWNER_SFIXTURE: repo,
   };
   let service,exited,port;
   const launch=source=>new Promise((resolve,reject)=>{

@@ -37,7 +37,7 @@ const shallowTree = await treeDigest(repo);
 assert.match(shallowTree.sha256, /^[0-9a-f]{40}$/, shallowTree.reason);
 assert.equal(shallowTree.sha256, run('git', ['rev-parse', 'HEAD^{tree}'], repo));
 console.log('PASS shallow clone tree digest does not require parent history');
-process.env.DALAN_GITHUB_URL_EXAMPLE_OWNER_FIXTURE = repo;
+process.env.DALAN_GITHUB_REPO_URL_EXAMPLE_HOWNER_SFIXTURE = repo;
 await import('./require-host-checks.mjs');
 const { Store } = await import('../src/store.mjs');
 const store = new Store(path.join(home, 'db.sqlite'));

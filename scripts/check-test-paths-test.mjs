@@ -62,7 +62,7 @@ try {
   } }));
   run('git', ['add', '.'], repo); run('git', ['commit', '-qm', 'base'], repo);
   const base = run('git', ['rev-parse', 'HEAD'], repo);
-  process.env.DALAN_GITHUB_URL_EXAMPLE_OWNER_FIXTURE = repo;
+  process.env.DALAN_GITHUB_REPO_URL_EXAMPLE_HOWNER_SFIXTURE = repo;
   const store = new Store(path.join(home, 'db.sqlite'));
   const ws = new Workspace(store);
   const sleep = ms => new Promise(r => setTimeout(r, ms));

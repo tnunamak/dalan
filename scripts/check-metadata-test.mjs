@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // Check metadata: prerequisites, readiness_argv and test links per ecosystem, and the regression-test rule.
 import assert from 'node:assert/strict';
+import { test } from 'node:test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { detectCheck, availableChecks } from '../src/projects.mjs';
+import { detectCheck, availableChecks, normalizeCheck, ownerCheck } from '../src/projects.mjs';
 import { regressionTestRule, isTestScopePath, probePrerequisites, versionAtLeast } from '../src/check-readiness.mjs';
 
 const home=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-check-metadata-'));
@@ -12,6 +13,21 @@ process.env.DOT_BRIDGE_CHECKS_FILE=path.join(home,'none.json');
 function fixture(files) { const dir=fs.mkdtempSync(path.join(home,'repo-'));for(const [f,t] of Object.entries(files)) fs.writeFileSync(path.join(dir,f),typeof t==='string'?t:JSON.stringify(t));return dir; }
 const detect=files=>detectCheck('o/r',fixture(files));
 try {
+  await test('a malformed owner check reports the invalid definition', () => {
+    const checksFile=path.join(home,'checks.json');
+    process.env.DALAN_CHECKS_FILE=checksFile;
+    try {
+      fs.writeFileSync(checksFile,JSON.stringify({'fixture/repo':{checks:{broken:{argv:false}}}}),{mode:0o600});
+      assert.equal(ownerCheck('fixture/repo','missing'),null);
+      assert.throws(()=>ownerCheck('fixture/repo','broken'),/owner_check_invalid: check "broken" is invalid/);
+    } finally { delete process.env.DALAN_CHECKS_FILE; }
+  });
+  await test('check validation distinguishes absent, null and malformed install commands', () => {
+    assert.throws(()=>normalizeCheck(null,'fixture'),/invalid/);
+    for(const install_argv of [false,'',[]]) assert.throws(()=>normalizeCheck({argv:['true'],install_argv},'fixture'),/invalid/);
+    assert.equal(normalizeCheck({argv:['true'],install_argv:null},'fixture').install_argv,null);
+  });
+
   // npm: node runtime from engines, lockfile when npm ci is used, test paths from the script.
   let c=detect({'package.json':{scripts:{test:'node --test test/ scripts/a-e2e.mjs'},engines:{node:'>=22.5'}},'package-lock.json':'{}'});
   assert.deepEqual(c.prerequisites,{binaries:[],lockfile:'package-lock.json',runtime:'node>=22.5'});
@@ -40,7 +56,6 @@ try {
   for(const bad of [{prerequisites:'x'},{prerequisites:{binaries:['a/b']}},{prerequisites:{binaries:'sh'}},{prerequisites:{lockfile:'../x'}},{prerequisites:{runtime:'node'}},{readiness_argv:[]},{readiness_argv:'x'},{test_paths:[]},{test_paths:['/abs']},{test_paths:['a/../b']},{test_paths:['not/in/argv.test.mjs']}])
     assert.throws(()=>availableChecks('o/r',fixture({'.dot-bridge.json':{checks:{default:{argv:['true'],...bad}}}})),/invalid/,JSON.stringify(bad));
 
-  const { normalizeCheck } = await import('../src/projects.mjs');
   const basicCheck = { argv:['true'] };
   assert.equal(normalizeCheck({...basicCheck,dependencies:'prepared-npm'},'prepared').dependencies,'prepared-npm');
   assert.equal(normalizeCheck(basicCheck,'undeclared').dependencies,null);

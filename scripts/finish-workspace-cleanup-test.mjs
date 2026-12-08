@@ -45,7 +45,7 @@ fs.writeFileSync(path.join(config, 'oauth.env'), `OAUTH_ISSUER=${issuer}\nOAUTH_
 fs.writeFileSync(path.join(config, 'workers.json'), JSON.stringify({ workers: { dot: {
   connections: [{ issuer, subject: 'dot', client_id: 'fixture' }], repos: ['example-owner/fixture'], workspaceAllowed: true, finish_handoff: { wait_ms: 0 } } }, default_execution: 'none' }), { mode: 0o600 });
 const env = { ...process.env, HOME: home, DALAN_PORT: '0', DALAN_AUTH_MODE: 'oauth', DALAN_TEST_OAUTH: '1',
-  DALAN_ENABLE_WORKSPACE: '1', DALAN_T3_DRY_RUN: '1', DALAN_WORKSPACE_ROOT: workRoot, DALAN_GITHUB_URL_EXAMPLE_OWNER_FIXTURE: repoDir };
+  DALAN_ENABLE_WORKSPACE: '1', DALAN_T3_DRY_RUN: '1', DALAN_WORKSPACE_ROOT: workRoot, DALAN_GITHUB_REPO_URL_EXAMPLE_HOWNER_SFIXTURE: repoDir };
 const server = spawn(process.execPath, ['src/server.mjs'], { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'] });
 let port = null, serverStderr = '';
 server.stdout.on('data', b => { port = portFromListeningBanner(String(b)) ?? port; });
@@ -203,7 +203,7 @@ try {
     const home2 = fs.mkdtempSync(path.join(scratch, 'dfc-unit-')), root2 = path.join(home2, 'work');
     process.env.HOME = home2;
     process.env.DALAN_WORKSPACE_ROOT = root2;
-    process.env.DALAN_GITHUB_URL_EXAMPLE_OWNER_FIXTURE = repoDir;
+    process.env.DALAN_GITHUB_REPO_URL_EXAMPLE_HOWNER_SFIXTURE = repoDir;
     const { Store } = await import('../src/store.mjs');
     const { Workspace } = await import('../src/workspace.mjs');
     const { parseWorkers } = await import('../src/workers.mjs');
