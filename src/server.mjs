@@ -64,6 +64,7 @@ import { createPinOfferReadiness } from './pin-offer-readiness.mjs';
 import { authConfig, assertPublicRouteAuth, isLoopbackBindHost, protectedResource, challenge, verifyBearer, needScope } from './auth.mjs';
 import { beginMcpOutcome, recordMcpResponse, pathShape, uaToken } from './mcp-outcome.mjs';
 import { lifecycleMetrics, retainLifecycle, controlScopeText } from './lifecycle.mjs';
+import { createWorkerIdleReporter } from './worker-declared-idle.mjs';
 import { normalizeMeta } from './objectives.mjs';
 import { createRequestLog } from './request-log.mjs';
 import { createLoopbackProbe } from './loopback-probe.mjs';
@@ -182,6 +183,8 @@ const store = new Store(path.join(dataDir, 'bridge.db'),{
   // Intentional service startup opts past Store's accidental-migration footgun guard.
   deferSubscriptionRetirement:true,markProfileModeSeen:!legacyProfile,allowDefaultHomeMigration:true
 });
+const workerIdle=batchClaimProfile?createWorkerIdleReporter(store):null;
+const workerIdleSourceKey=workerIdle?randomBytes(32):null;
 // An offline worker allow can precede the database. Reconcile named profiles at startup;
 // legacy installations retain their pre-relationship behavior until explicitly enrolled.
 if(!legacyProfile) for(const worker of workers.workers.keys()) ensureWorkerRelationship(store.db,worker);
@@ -1717,6 +1720,16 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       const claims_accepted=!quiescing()&&!store.paused();
       if(batchClaimProfile&&a.free_slots!==undefined)
         store.recordOrdinaryRewakeCapacity({worker,subject,connectionId:principal.connection_id,freeLanes:a.free_slots,accepting:claims_accepted});
+      // Only reuse the already-computed offer for this worker/subject. Exclude
+      // hosted estimates and never change a poll result if reporting fails.
+      if(workerIdle&&workers.workers.has(worker)&&principal.scopes.has('dalan.work')) {
+        try {
+          const source=connectionId?createHmac('sha256',workerIdleSourceKey)
+            .update(JSON.stringify([subject,connectionId])).digest('hex'):'unbound';
+          const known=!!connectionId&&claims_accepted&&Number.isInteger(a.free_slots)&&pickup!==null;
+          workerIdle.observe(worker,{at:store.nowMs(),source,state:known?(pickup.next>0?'idle':'not_idle'):null});
+        } catch { /* reporting is not an admission or dispatch input */ }
+      }
       const next=claims_accepted&&!batchClaimProfile?store.nextQueued(free_lanes,null,worker,{reservedId:reserved_request_id??null}):{};
       const claimsNote=claims_accepted?'':quiescing()?restartQuiesceText:'Claims are paused (temporary): do not claim now; call list_pending again later and claim once claims_accepted is true.';
       return {assignments,policy_work:policyPage(worker),attention:store.attention(subject,worker),free_lanes,...(handed?{handoff_claims:[handed]}:{}),...(worker_max_claims===undefined?{}:{worker_max_claims}),claims_accepted,...(claims_accepted&&reserved_request_id?{reserved_request_id}:{}),...(claims_accepted?next:{next_action:claimsNote}),guidance};
@@ -2570,7 +2583,11 @@ const adminServer=http.createServer(async(req,res)=>{
       } catch(error) { if(error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
     }
     if(url.pathname==='/status') return json(res,200,{worker_pull_offers:ownerOfferStatus(),owner_features:{continuing_subagents:1,active_correction:1},worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : workers.workers.size === 1 ? [...workers.workers.keys()][0] : null,...store.status({limits:redeliveryLimits,capacity:claimCapacity}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null});
-    if(url.pathname==='/metrics'&&req.method==='GET') return json(res,200,lifecycleMetrics(store,{since:url.searchParams.get('since'),laneCapacity:redeliveryLimits.laneCapacity}));
+    if(url.pathname==='/metrics'&&req.method==='GET') {
+      const metrics=lifecycleMetrics(store,{since:url.searchParams.get('since'),laneCapacity:redeliveryLimits.laneCapacity});
+      if(workerIdle)metrics.worker_declared_idle=workerIdle.metrics([...workers.workers.keys()],store.nowMs());
+      return json(res,200,metrics);
+    }
     if(['/accept','/reject'].includes(url.pathname)&&req.method==='POST') {
       const requestId=id(body.id); adminOwner(req,requestId);
       const note=body.note===undefined||body.note===null?null:str(body.note,'note',4096);
