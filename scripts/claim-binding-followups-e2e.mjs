@@ -16,6 +16,7 @@ import {randomUUID,createHash} from 'node:crypto';
 import {AsStore} from '../src/as-store.mjs';
 import {Workspace} from '../src/workspace.mjs';
 import {fullSnapshot,fileSnapshot,changedColumns} from '../src/test-support/full-snapshot.mjs';
+import {verifyWorkerProbe,workerProbePlan} from './worker-probe-canary.mjs';
 
 const code=path.resolve(new URL('..',import.meta.url).pathname);
 const scratch=path.join(os.homedir(),'.tmp');fs.mkdirSync(scratch,{recursive:true});
@@ -801,3 +802,42 @@ for(const native of [false,true]) {
     assert.deepEqual(after.tables.claims,[]);
   });
 }
+
+test('free eligible Dot lane takes its first fixture job without changing its tool catalog',{timeout:60000},async t=>{
+  const f=await fixture(t,{workers:baseWorkers(),native:true});
+  const a=f.connect('first-eligible'), id='req_first_eligible_positive';
+  const catalog=await f.rpc(a,'list_tools');
+  assert.ok(catalog.tools?.some(tool=>tool.name==='claim'&&tool.schema_hash),JSON.stringify(catalog));
+  await f.submit(id);
+  assert.equal(f.state(id).status,'queued');
+  assert.equal(f.state(id).claims.length,0);
+  const claim=await f.rpc(a,'claim',f.claimArgs(id));
+  assert.ok(claim.claim_id,JSON.stringify(claim));
+  const accepted=f.state(id);
+  assert.equal(accepted.status,'claimed');
+  assert.equal(accepted.claims.length,1);
+  assert.equal(accepted.claims[0].claim_id,claim.claim_id);
+  assert.equal(accepted.claims[0].worker,'dot');
+  assert.deepEqual((await f.rpc(a,'list_tools')).tools,catalog.tools);
+});
+
+test('one current Dot release receipt verifies with sealed owner report bytes',()=>{
+  const config={release_id:'a'.repeat(64),activated_at:'2026-01-01T00:00:00.000Z',
+    principals:{dot:{subject:'fixture-dot',connection_id:'fixture-connection'}}};
+  const serving={activation_bound:true,release_id:config.release_id,
+    instructions_sha256:'b'.repeat(64),schema_sha256:'c'.repeat(64)};
+  const plan=workerProbePlan(config,'dot');
+  const claim={claim_id:'fixture-claim',worker:'dot',...config.principals.dot,
+    claimed_at:'2026-01-01T00:02:00.000Z'};
+  const {activation_bound,...stamp}=serving;
+  const result=JSON.stringify(stamp);
+  const artifact=Buffer.from(JSON.stringify({format:'dalan-owner-report',result}));
+  const row={request_id:plan.request_id,target_worker:'dot',status:'finished',
+    assignment:plan,created_at:'2026-01-01T00:01:00.000Z',claim,
+    report:{request_id:plan.request_id,claim_id:claim.claim_id,worker:'dot',result_authority:true,
+      terminal:true,outcome:'completed',receipt_id:'report_fixture',created_at:'2026-01-01T00:03:00.000Z',
+      result,workspace_evidence:{owner_report_artifact:{kind:'owner-report',
+        artifact_id:'fixture-artifact',size:artifact.length,sha256:createHash('sha256').update(artifact).digest('hex')}}}};
+  assert.deepEqual(verifyWorkerProbe(config,serving,'dot',row,artifact),
+    {pass:true,worker:'dot',request_id:plan.request_id,receipt_id:'report_fixture'});
+});
