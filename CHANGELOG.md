@@ -2,6 +2,19 @@
 
 This file lists user-visible changes, newest first. Check the section for your target release before you upgrade.
 
+## 0.9.56
+
+- An agent in Claude Code or Codex can hand a change in a GitHub repository to a worker in one plain sentence. Dalan fills in the latest commit and the whole repository (secret files withheld), and runs the change's tests on the owner's machine before the result comes back. The finished result says which checks ran and whether they passed.
+- If the reply to a request is lost, the asking session recovers the same job by the IDs it already has, instead of asking again.
+- The plugins can cancel a job, including one an earlier session asked for, by its request ID.
+- An agent that sends an offer in a shape Dalan cannot take gets a refusal that names the field and how to fix it, and a repeated repository input is accepted.
+- `dalan apply` applies a patch the worker uploaded as a file.
+- `#N` as a base starts work from pull request N's head commit.
+- Large repositories are accepted: whole-repository reads are paged, up to 1 MiB per page.
+- Workers are offered only work they can do, and a review whose pull request has merged or changed is withdrawn.
+- A finished result whose reply cannot be built stays available for the next wait instead of being lost.
+- The bridge database moves to schema 78. It adds two columns and deletes nothing, but 0.9.55 cannot open a schema-78 database: keep a copy of the data folder if you may need to go back.
+
 ## 0.9.55
 
 - Hosted workers on a job pinned to an exact revision are no longer told to verify a checkout before they start. Before this, a worker with only file reads took that note as a gate and gave up with "nothing applied"; it now returns a patch against the exact revision and says which checks it could not run.
