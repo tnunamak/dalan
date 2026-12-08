@@ -2988,6 +2988,10 @@ const adminServer=http.createServer(async(req,res)=>{
     json(res,404,{error:'not found'});
   } catch(e) {
     if(e.code==='bridge_quiescing')return json(res,503,{...quiesceProblem(),request_certainty:'declined'});
+    if(e.code==='t3_metadata_timeout') {
+      if(rejected) log({kind:'submit_rejected',...rejected,status:503,reason:'t3_metadata_timeout',attempt_latency_ms:Date.now()-requestStartedAt});
+      return json(res,503,{code:'t3_metadata_timeout',error:e.message,request_certainty:mutationMayHaveCommitted?'unconfirmed':'declined'});
+    }
     if(e.code==='unknown_request')return json(res,404,{code:'unknown_request',error:e.message,request_certainty:'not_sent'});
     if(e.code==='owner_unattributable')return json(res,400,{code:'owner_unattributable',error:e.message,request_certainty:'not_sent'});
     if(e.owner_access_unavailable===true) return json(res,400,publicOwnerDenial());

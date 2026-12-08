@@ -86,8 +86,7 @@ export function createT3Destination({store,callT3=t3.callT3,inspectThread=t3.ins
       let inspected;
       try { inspected=await inspectDelivery(delivery,{timeoutMs:3000}); }
       catch(error) {
-        const cause=error.cause;
-        if(cause?.code!=='DALAN_T3_TIMEOUT'&&cause?.t3ErrorCode!=='ETIMEDOUT') throw error;
+        if(error.code!=='t3_metadata_timeout') throw error;
         inspected=await inspectDelivery(delivery);
       }
       return {environmentId:inspected.runtime.environmentId,generation:capture(inspected)};

@@ -247,6 +247,25 @@ await row('legacy delivery tuple migration does not change retry identity or rou
   }
 });
 
+await row('a typed inspect timeout retries once; a persistent timeout never supplies a destination binding',async()=>{
+  const timeout=Object.assign(new Error('fixture timeout'),{code:'DALAN_T3_TIMEOUT'});
+  const timeouts=[];
+  const metadata={thread:{id:thread,status:'active'},runtime:{environmentId:environment}};
+  const transient=createT3Destination({store:{},callT3:async(_argv,_body,options)=>{
+    timeouts.push(options?.timeoutMs??15000);
+    if(timeouts.length===1) throw timeout;
+    return metadata;
+  }});
+  assert.equal((await transient.validate({threadId:thread})).environmentId,environment);
+  assert.deepEqual(timeouts,[3000,15000]);
+  let calls=0;
+  const persistent=createT3Destination({store:{},callT3:async()=>{calls++;throw timeout;}});
+  await assert.rejects(persistent.validate({threadId:thread}),{code:'t3_metadata_timeout'});
+  assert.equal(calls,2);
+  const failed=createT3Destination({store:{},callT3:async()=>{throw new Error('fixture inspect refusal');}});
+  await assert.rejects(failed.validate({threadId:thread}),/fixture inspect refusal/);
+});
+
 // argv: exact t3code argv, blocker steers, others queue.
 for(const kind of ['t3','blocker','watch']) assert.deepEqual(createT3Destination({store:{}}).argv(items[kind],baseRow()),['threads','send','--thread',thread,'--stdin','--if-busy','steer']);
 assert.deepEqual(createT3Destination({store:{}}).argv(items.t3,baseRow()),sendArgs(thread,'t3'));
