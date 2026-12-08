@@ -1708,6 +1708,15 @@ export class Store {
     const stored = candidates.some(candidate => hash(candidate) === ownerHash);
     return { presented, stored };
   }
+  // True when token is one of this home's owner derivations for request id (and
+  // an optional continuing handle). It proves the owner without any stored row.
+  homeOwnerPresented(id, token, handle) {
+    const secret = readOwnerSecret(this.ownerSecretFile);
+    if (!secret || typeof token !== 'string' || !token) return false;
+    const validHandle = typeof handle === 'string' && /^sg_[A-Za-z0-9_-]{22,80}$/.test(handle) ? handle : undefined;
+    return homeOwnerTokens(secret, id, validHandle).some(candidate => candidate.length === token.length &&
+      timingSafeEqual(Buffer.from(candidate), Buffer.from(token)));
+  }
   owner(id, token) {
     const row = this.db.prepare('SELECT owner_hash FROM assignments WHERE request_id=?').get(id)??this.pullQueue.ownerRow(id);
     if (!row) throw ownerAccessError('assignment not found');

@@ -1,0 +1,66 @@
+// Fill in what a plain request leaves out, on the requester side, before any
+// bridge check runs: the full commit for a named repository, the whole
+// repository as scope, and host execution so a build's own tests run. Every
+// filled field is reported back to the caller; nothing here grants authority,
+// and the bridge still applies its own repository, scope and worker checks.
+import { execFile } from 'node:child_process';
+
+const FULL_SHA = /^[a-f0-9]{40}$/i;
+const REPO = /^[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*$/;
+const REF = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/;
+
+function run(file, args, timeout = 20000) {
+  return new Promise(resolve => {
+    execFile(file, args, { timeout, encoding: 'utf8', maxBuffer: 1024 * 1024, env: { ...process.env, GH_PROMPT_DISABLED: '1', GIT_TERMINAL_PROMPT: '0' } },
+      (error, stdout) => resolve(error ? null : String(stdout)));
+  });
+}
+
+// Resolve a branch, tag, short SHA or the default branch (ref undefined) to the
+// full pushed commit SHA. GitHub's API resolves all of these; plain git can
+// resolve only names, so it is the fallback for hosts without the gh CLI.
+export async function resolveGithubCommit(repo, ref) {
+  if (!REPO.test(repo ?? '')) throw Object.assign(new Error('repository must be owner/name'), { code: 'invalid_repo' });
+  if (ref !== undefined && !REF.test(ref)) throw Object.assign(new Error('base must be a commit SHA or branch name'), { code: 'invalid_base' });
+  const viaApi = await run('gh', ['api', `repos/${repo}/commits/${ref ?? 'HEAD'}`, '--jq', '.sha']);
+  const sha = viaApi?.trim();
+  if (sha && FULL_SHA.test(sha)) return sha.toLowerCase();
+  const remote = await run('git', ['ls-remote', `https://github.com/${repo}.git`, ref ?? 'HEAD']);
+  const line = remote?.split('\n').find(row => row.trim());
+  const found = line?.split(/\s+/)[0];
+  if (found && FULL_SHA.test(found)) return found.toLowerCase();
+  throw Object.assign(new Error(`could not resolve ${ref ?? 'the default branch'} of ${repo} to a pushed commit`), { code: 'base_unresolved' });
+}
+
+// Returns {args, filled}. args is a new object; filled names each default used.
+export async function completeRequest(args, { resolve = resolveGithubCommit } = {}) {
+  const filled = [];
+  const out = { ...args, assignment: args.assignment === undefined ? undefined : { ...args.assignment } };
+  if (out.repo !== undefined && !FULL_SHA.test(out.base ?? '')) {
+    const ref = out.base;
+    out.base = await resolve(out.repo, ref);
+    filled.push(`base: ${ref === undefined ? 'default branch' : ref} -> ${out.base}`);
+  }
+  const a = out.assignment;
+  if (a && Array.isArray(a.inputs)) {
+    a.inputs = await Promise.all(a.inputs.map(async input => {
+      if (!input || typeof input.github_repo !== 'string' || FULL_SHA.test(input.base_sha ?? '')) return input;
+      const sha = await resolve(input.github_repo, input.base_sha);
+      filled.push(`base_sha: ${input.base_sha ?? 'default branch'} -> ${sha}`);
+      // A head equal to the old ref named the same commit.
+      return { ...input, base_sha: sha, ...(input.head_sha !== undefined && input.head_sha === input.base_sha ? { head_sha: sha } : {}) };
+    }));
+  }
+  const pinned = out.repo !== undefined || (Array.isArray(a?.inputs) && a.inputs.some(input => input?.github_repo));
+  // An offer that carries a selected local file keeps its explicit writable-scope rule.
+  const attached = out.local_context_file !== undefined || out.require_local_context === true;
+  if (a && pinned && !attached && (!Array.isArray(a.scope_paths) || !a.scope_paths.length) && !a.output_paths?.length) {
+    a.scope_paths = ['.'];
+    filled.push('scope_paths: whole repository (secret files stay withheld)');
+  }
+  if (a && pinned && a.execution_scope === 'implementation' && out.execution === undefined) {
+    out.execution = 'host';
+    filled.push('execution: host (the bridge runs the change\'s tests before the result returns)');
+  }
+  return { args: out, filled };
+}

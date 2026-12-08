@@ -2295,8 +2295,11 @@ const adminServer=http.createServer(async(req,res)=>{
       const explicitExecution=body.execution===undefined?null:parseExecution(body.execution);
       const requiredCapabilities=parseRequiredCapabilities(body.required_capabilities);
       const jobExecution=explicitExecution??workers.defaultExecution;
-      const autoAllowed=delivery.mode==='none'&&payload.execution_scope==='read-only'&&jobExecution==='none'&&
-        body.review!==true&&body.allow_main!==true&&body.sensitive_scope_override===undefined;
+      const quietOffer=delivery.mode==='none'&&body.review!==true&&body.allow_main!==true&&body.sensitive_scope_override===undefined;
+      // Implementation work that names no worker goes only to workers the owner marked auto_implementation.
+      const autoImplementation=quietOffer&&payload.execution_scope==='implementation';
+      const autoAllowed=quietOffer&&(payload.execution_scope==='read-only'&&jobExecution==='none'||autoImplementation);
+      const autoCandidates=()=>[...workers.workers.keys()].filter(w=>!autoImplementation||workers.workers.get(w)?.autoImplementation===true);
       const kind=typeof body.meta?.task_kind==='string'?body.meta.task_kind:payload.execution_scope;
       const priority=body.background===true?'background':'normal';
       const refusals=new Map();
@@ -2338,7 +2341,7 @@ const adminServer=http.createServer(async(req,res)=>{
       const target=continuingSelection&&!legacyContinuing
         ? resolveContinuingWorker({pin:body.worker,boundTarget:routingBinding,autoAllowed,refusals,
             candidates:routingBinding?[]:body.worker!==undefined?[candidate(body.worker)].filter(Boolean):
-              autoAllowed?[...workers.workers.keys()].map(w=>candidate(w,true)).filter(Boolean):[]})
+              autoAllowed?autoCandidates().map(w=>candidate(w,true)).filter(Boolean):[]})
         : retry?(body.worker===undefined?storedTarget:submitTarget(workers,body.worker)):submitTarget(workers,body.worker);
       if(!retry) assertTarget(workers,target??'dot');
       if(existingRequest) {
@@ -2506,6 +2509,11 @@ const adminServer=http.createServer(async(req,res)=>{
         if(url.searchParams.get('peek')==='1'&&url.searchParams.get('admission')==='1'&&
           asFreshAcpIntent({file:process.env.DOT_ACP_SECRET_FILE||path.join(configDir,'acp-secret'),
             requestId, token:req.headers['x-owner-capability']})) throw new Error('assignment not found');
+        // A caller that proves this home's owner credentials for this exact ID (the
+        // derivation a lane of this owner would have used to submit it) may learn
+        // that no such job exists, so a lost submit reply can be resubmitted safely.
+        if(url.searchParams.get('peek')==='1'&&store.homeOwnerPresented(requestId,req.headers['x-owner-capability'],url.searchParams.get('subagent_id')??undefined))
+          throw Object.assign(new Error(`no job "${requestId}" in this bridge home`),{code:'unknown_request'});
         throw ownerAccessError('assignment not found');
       }
       const operatorPeek=!operation&&req.headers['x-operator-key']!==undefined && /^acp-[a-f0-9]{24}(?:_r[2-6])?$/.test(requestId);

@@ -61,6 +61,17 @@ try {
   const unknown = await cancel('cancel_own_nope', sessionBToken('cancel_own_nope'));
   assert.equal(unknown.body.code, 'unknown_request', JSON.stringify(unknown));
 
+  // A lost submit reply: reading a never-stored ID with this owner's derivation
+  // (default handle, or the explicit handle passed along) says it does not exist;
+  // a foreign token still gets the generic denial.
+  const absent = await get('cancel_own_never', defaultHandleToken('cancel_own_never'));
+  assert.equal(absent.status, 404, JSON.stringify(absent));
+  assert.equal(absent.body.code, 'unknown_request');
+  const absentHandle = await h.admin('/get?id=cancel_own_never&peek=1&subagent_id=' + handleA, null, { 'x-owner-capability': sessionAToken });
+  assert.equal(absentHandle.body.code, 'unknown_request', JSON.stringify(absentHandle));
+  const absentForeign = await get('cancel_own_never', createHmac('sha256', randomBytes(32).toString('hex')).update('cancel_own_never').digest('hex'));
+  assert.notEqual(absentForeign.body.code, 'unknown_request', JSON.stringify(absentForeign));
+
   // A job submitted under a receipt token this home cannot derive: the bridge
   // cannot attribute it, and says why in one sentence naming the fix.
   await submit('cancel_own_job_d', randomBytes(32).toString('hex'));

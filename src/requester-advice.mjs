@@ -47,6 +47,7 @@ const facts = new Map(Object.entries({
   lease_expired:['runner','The worker lease ended.','Recover the original work and check whether another attempt holds it.'],
   delivery_unconfirmed:['delivery','Result delivery has not been confirmed.','Read the original result directly and reconcile delivery before sending it again.'],
   delivery_failed:['delivery','A result delivery attempt failed.','Read the original result and inspect its delivery state before any resend.'],
+  unknown_request:['response','No job with this ID exists on the bridge, so nothing was queued.','Resubmit the identical offer with the same request_id and subagent_id.'],
   owner_access_unavailable:['response','The original work is unavailable to this requester.','Use the original owner context and retained work identity to recover it.'],
   owner_response_unavailable:['response','The bridge reply is unavailable.','Restore the bridge connection, then retry the read or check the original request before repeating a mutation.'],
   owner_result_unconfirmed:['response','The owner reply could not be confirmed.','Recover the original request with the same identity before repeating any action.'],
@@ -118,6 +119,13 @@ export function requesterErrorFields(error,{mutationSent=false, action}={}) {
     return {code:uncertain?'owner_result_unconfirmed':'owner_request_refused',cause_code:advice[0].code,verdict:error.verdict,
       request_certainty:mutationSent?(definite?'declined':'unconfirmed'):'not_sent',
       error:advice[0].cause,requester_advice:uncertain?[...advice,adviceFor('owner_result_unconfirmed')]:advice};
+  }
+  // A definite HTTP refusal (the bridge answered and said nothing was stored) is
+  // not uncertain, even when it names no reason this requester knows.
+  const declined=error?.kind==='http'&&[400,409,422].includes(error.http_status)&&error.request_certainty==='declined';
+  if(declined) {
+    const item=adviceFor('owner_request_refused');
+    return {code:item.code,cause_code:item.code,request_certainty:'declined',error:item.cause,requester_advice:[item]};
   }
   const code=mutationSent||error?.kind!=='http'?'owner_result_unconfirmed':'owner_request_refused';
   const item=adviceFor(code);

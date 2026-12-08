@@ -215,7 +215,8 @@ try {
     const listed=()=>s.recordListed(s.listPending('dot'),5);
     listed();
     for(let i=0;i<6;i++) {
-      now+=10*MIN;s.progress('seed_0',active,'still working');
+      // A worker that is really working makes work calls; a heartbeat alone no longer keeps the lease (claims stop renewing without work).
+      now+=10*MIN;s.recordSuccessfulClaimWork('seed_0',active,'local-principal','dot');s.progress('seed_0',active,'still working');
       if(i<5) { listed(); assert(row().eligible_since===null&&row().skipped_at===null,'F3c: a normally busy worker must not skip'); }
     }
     listed();
@@ -234,6 +235,7 @@ try {
     s.recordToolActivity('seed_0','local-principal',active.worker,'read_file',{workspace:true});
     for(let i=0;i<7;i++) {
       now+=10*MIN;
+      s.recordSuccessfulClaimWork('seed_0',active.claim_id,'local-principal',active.worker);
       s.progress('seed_0',active.claim_id,'still working');
       s.recordListed(s.listPending(),5);
       const row=s.db.prepare('SELECT eligible_since,skipped_at FROM assignments WHERE request_id=?').get(id);

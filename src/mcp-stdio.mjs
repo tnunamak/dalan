@@ -17,7 +17,8 @@ import { safeDiagnostic } from './diagnostic.mjs';
 import { encodeRequesterResult } from './owner-report-return.mjs';
 import { OWNER_REPORT_ARTIFACT_LIMIT } from './owner-report-artifact.mjs';
 import { failureTypes } from './failure-type.mjs';
-import { requesterErrorFields, lifecycleAdvice, safeRequesterAdvice } from './requester-advice.mjs';
+import { completeRequest } from './requester-defaults.mjs';
+import { adviceFor, requesterErrorFields, lifecycleAdvice, safeRequesterAdvice } from './requester-advice.mjs';
 import { MAX_ANSWER_BYTES } from './answer-journal.mjs';
 import { adminRequest } from './admin-http-client.mjs';
 import { adminSocketPath } from './admin-socket.mjs';
@@ -320,7 +321,10 @@ function normalizedAssignment(args) {
   return assignment;
 }
 
-async function submit(args, extraFlags = [], {forecast = false} = {}) {
+async function submit(rawArgs, extraFlags = [], {forecast = false} = {}) {
+  let args = rawArgs, filled = [];
+  try { ({ args, filled } = await completeRequest(rawArgs)); }
+  catch (e) { return { isError: true, value: { error: e.message, code: e.code ?? 'request_incomplete', request_certainty: 'not_sent' } }; }
   const assignment = normalizedAssignment(args);
   const flags = [...extraFlags, ...(forecast ? ['--dry-run'] : [])];
   if (args.worker) flags.push('--worker', args.worker);
@@ -331,7 +335,7 @@ async function submit(args, extraFlags = [], {forecast = false} = {}) {
   const run = await runCli(['submit', '--stdin', ...flags], { input: JSON.stringify(assignment) });
   const value = run.code === null ? undefined : parseJson(run.stdout);
   // A dry run exits non-zero for clarify, reject and defer but still prints the verdict on stdout.
-  if (value !== undefined) return { value: projectAnswer(forecast ? forecastAnswer(value) : { ...value, next: SUBMIT_NEXT }), isError: run.code !== 0 && (value.verdict ? value.verdict !== 'admissible' : true) };
+  if (value !== undefined) return { value: { ...projectAnswer(forecast ? forecastAnswer(value) : { ...value, next: SUBMIT_NEXT }), ...(filled.length ? { filled_in: filled } : {}) }, isError: run.code !== 0 && (value.verdict ? value.verdict !== 'admissible' : true) };
   const error = cliError(run, forecast || args.dry_run ? 'forecast' : 'submit', assignment.request_id);
   if (error.value !== undefined) error.value = projectAnswer(forecast && error.value.verdict ? forecastAnswer(error.value) : error.value);
   return error;
@@ -432,7 +436,7 @@ function localWorkLink() {
     },
   };
 }
-export function createRequesterWorkRoute({call, credential, homeCredential, capture, remember}) {
+export function createRequesterWorkRoute({call, credential, homeCredential, capture, remember, complete=completeRequest}) {
   const unavailable=(code,message)=>({kind:'work_error',code,message});
   const esc=encodeURIComponent;
   function receiptStatus(id,token) {
@@ -473,11 +477,16 @@ export function createRequesterWorkRoute({call, credential, homeCredential, capt
       throw e;
     }
   }
-  return async (name,args) => {
+  return async (name,rawArgs) => {
     let mutationSent=false;
     let pendingOffer=null;
     const correcting=name==='dalan_work_correct';
+    let args=rawArgs, filled=[];
     try {
+      if(rawArgs.assignment!==undefined&&(name==='dalan_work_offer'||name==='dalan_work_follow'||correcting)) {
+        try { ({args,filled}=await complete(rawArgs)); }
+        catch(e) { throw unavailable(e?.code==='invalid_repo'||e?.code==='invalid_base'||e?.code==='base_unresolved'?e.code:'request_incomplete',String(e?.message??e).slice(0,300)+' No request was submitted.'); }
+      }
       let a=args.assignment===undefined?null:normalizedAssignment(args);
       if(a&&!new RegExp(requestId.pattern).test(a.request_id??'')) throw fail('assignment requires a valid request_id');
       if(a&&(a.protocol!==undefined||a.routing!==undefined)) throw fail('continuing work requires an ordinary assignment');
@@ -559,7 +568,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential, capt
           (correcting&&(reply.withdraw_prior!==true||reply.require_active_prior!==true))) {
           throw unavailable('work_receipt_unconfirmed','The bridge did not return the matching work receipt. Recover the original request ID before retrying.');
         }
-        return asResult({value:{...pick(reply,['subagent_id','request_id','status','duplicate','admission']),selected_worker:reply.selected_worker??null,...(correcting?{prior_request_id:prior,withdraw_prior:true,require_active_prior:true}:{}),...receiptStatus(a.request_id,token)}});
+        return asResult({value:{...pick(reply,['subagent_id','request_id','status','duplicate','admission']),selected_worker:reply.selected_worker??null,...(filled.length?{filled_in:filled}:{}),...(correcting?{prior_request_id:prior,withdraw_prior:true,require_active_prior:true}:{}),...receiptStatus(a.request_id,token)}});
       }
       if(name==='dalan_work_recover'&&args.request_id===undefined) {
         const result=await history(handle,token,args.after);
@@ -567,7 +576,15 @@ export function createRequesterWorkRoute({call, credential, homeCredential, capt
       }
       const work=args.request_id, suffix='?id='+esc(work), holder={token};
       if(name==='dalan_work_recover') {
-        const result=await sendOwner(work,'/get'+suffix+'&peek=1',token,'GET',undefined,holder);
+        let result;
+        try { result=await sendOwner(work,'/get'+suffix+'&peek=1&subagent_id='+esc(handle),token,'GET',undefined,holder); }
+        catch(e) {
+          // The bridge says no job has this ID (to a caller proving this owner): the
+          // offer never landed, so the identical offer with the same ID is safe.
+          if(e?.code!=='unknown_request') throw e;
+          return asResult({value:{request_id:work,subagent_id:handle,status:'not_found',request_certainty:'absent',
+            requester_advice:[adviceFor('unknown_request')]}});
+        }
         if(result?.request_id!==work||(holder.token===token&&result.subagent_id!==handle))
           throw unavailable('work_receipt_unconfirmed','The owner reply did not identify the original request and subagent.');
         const advice=safeRequesterAdvice(result.requester_advice);
