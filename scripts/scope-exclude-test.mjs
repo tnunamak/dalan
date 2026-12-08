@@ -73,6 +73,22 @@ await test('a pinned PR review pages ordinary source without revealing known sec
   }
 });
 
+await test('a whole-repository read of a large repository is admitted with secret files withheld',()=>{
+  const sources=Array.from({length:7000},(_,i)=>`packages/service-${i%40}/src/modules/feature-${i}/handler.test.ts`);
+  const credentialNamed=Array.from({length:39},(_,i)=>`src/auth/credentials-${i}/token-store.ts`);
+  const secrets=['.env','deploy/id_rsa',...Array.from({length:300},(_,i)=>`packages/service-${i%40}/src/modules/feature-${i}/.env.local`)];
+  const all=[...sources,...credentialNamed,...secrets,'README.md'];
+  const assignment=task(['.'],{brief:'Audit the test suite and run the tests.',inputs:[{github_repo:'o/big',base_sha:'a'.repeat(40)}]});
+  for(const [excludeSensitive,submitted] of [[true,assignment],[false,{...assignment,scope_paths:undefined}]]) {
+    const effective=validateSubmission(submitted,{worker:'dot',excludeSensitive,allowPagedReadScope:true,
+      scanInput:()=>({files:all,regularFiles:all,diffFiles:[],diff:'',symlinks:[]})});
+    assert.equal(effective.paged_read_scope,true);
+    for(const file of [...sources,...credentialNamed,'README.md']) assert(effective.scope_paths.includes(file),file);
+    for(const secret of secrets) assert(!effective.scope_paths.includes(secret),secret);
+    assert(Buffer.byteLength(JSON.stringify(effective.scope_paths))>256*1024);
+  }
+});
+
 await test('pinned source manifest and transfer include only approved immutable bytes',t=>{
   const root=fs.mkdtempSync(join(tmpdir(),'dalan-pinned-source-'));
   t.after(()=>fs.rmSync(root,{recursive:true,force:true}));

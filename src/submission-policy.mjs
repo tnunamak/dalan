@@ -846,6 +846,8 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
 // The scope entries that cover every file under `scope` except `bad`: a directory with no bad file below it stays whole, one with
 // a bad file is replaced by its children. Throws when that needs more entries than a scope should hold.
 const maxNarrowedEntries=200;
+// Large monorepos list thousands of files: 6,000 paths is about 390 KB. 1 MiB matches the other stored-assignment ceiling.
+const pagedReadListLimit=1024*1024;
 function pagedReadFiles(regularFiles,scope,dropped) {
   const key=path=>path.normalize('NFC').toLowerCase();
   const excluded=new Set(dropped.map(entry=>key(entry.path)));
@@ -861,7 +863,7 @@ function pagedReadFiles(regularFiles,scope,dropped) {
   const files=regularFiles.filter(path=>within(path,scope)&&!matchesExcluded(key(path)));
   if(files.some(path=>!isLiteralScopePath(path)||path.split('/').some(part=>part.toLowerCase()==='.git')||hasSecretContent(path))) return null;
   // Bound the persisted and machine-readable list independently of the brief.
-  return bytes(JSON.stringify(files))<=256*1024?files:null;
+  return bytes(JSON.stringify(files))<=pagedReadListLimit?files:null;
 }
 export function narrowScope(scope,files,bad) {
   const badSet=new Set(bad),badDirs=new Set(),children=new Map(),add=(dir,child)=>{if(!children.has(dir)) children.set(dir,new Set());children.get(dir).add(child);};
