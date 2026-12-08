@@ -150,6 +150,7 @@ function download(id,output,ownerHeaders) {
       const done=value=>{ if(settled) return; settled=true; req.setTimeout(0); resolve(value); };
       res.on('error',error=>{ fail(error); req.destroy(); });
       res.on('aborted',()=>{ fail(new Error('artifact download aborted')); req.destroy(); });
+      res.once('close',()=>{ if(!settled) fail(new Error('artifact download interrupted before the response ended')); });
       if(res.statusCode!==200){
         let body='', tooLarge=false;
         res.on('data',chunk=>{
@@ -555,8 +556,11 @@ async function main() {
         // A text-only job: the text is the brief exactly as typed, with no repository and no file access.
         input = JSON.stringify({ schema_version: 1, request_id: `req_${randomUUID()}`, brief: briefText, inputs: [], expected_output: 'A plain-text answer.', execution_scope: 'read-only' });
       } else {
-        try { input = file ? fs.readFileSync(file, 'utf8') : fs.readFileSync(0, 'utf8'); }
+        let bytes;
+        try { bytes = fs.readFileSync(file || 0); }
         catch(e) { if(!file) throw e; throw jobFix(`cannot read the job file ${JSON.stringify(file)}: ${e.code==='ENOENT'?'no such file':e.code==='EISDIR'?'it is a directory':e.message}`, 'check the path, then run the same dalan submit command again'); }
+        try { input = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes); }
+        catch { throw jobFix(`${file ? `the job file ${JSON.stringify(file)}` : 'the job on standard input'} is not valid UTF-8`, 'save the JSON as UTF-8, then run the same dalan submit command again'); }
       }
       const source=briefGiven?'the --brief job':file?`the job file ${JSON.stringify(file)}`:'the job on standard input';
       let body;
