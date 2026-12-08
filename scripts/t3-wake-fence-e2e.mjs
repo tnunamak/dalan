@@ -14,6 +14,7 @@ import { Store } from '../src/store.mjs';
 import { startT3ResultFixture } from '../src/test-support/t3-result-fixture.mjs';
 import { reservedPort } from '../src/test-support/port.mjs';
 import { dispatchT3Result, resultDeliveryIds } from '../src/t3-transport.mjs';
+import { classifyThread } from '../src/t3.mjs';
 import { r4ThreadStates } from './fixtures/t3-r4-thread-states.mjs';
 
 const repo = resolve(new URL('..', import.meta.url).pathname);
@@ -32,6 +33,12 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 const assert = (ok, message) => { if (!ok) throw new Error(message); };
 const log = message => console.log(`PASS ${message}`);
 let service = null, t3Fixture = null, tickets = 0;
+
+for (const status of ['queued', 'starting']) {
+  assert(classifyThread({ status: 'active', latestRun: { status } }).state === 'active', `${status}: wake can queue behind the run`);
+}
+const unknownRun = classifyThread({ status: 'active', latestRun: { status: 'future_unrecognized' } });
+assert(unknownRun.state === 'held' && unknownRun.reason.includes('not recognized'), 'unknown run status must remain held');
 
 function run(argv, input) {
   return new Promise(done => {
