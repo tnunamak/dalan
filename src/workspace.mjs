@@ -134,6 +134,9 @@ function scopeOf(assignment) {
     }
     const sensitive=sensitivePolicyPaths();
     if(sensitive.error) throw new Error('sensitive_policy_unavailable');
+    // Apply the current owner policy with the same canonical ancestor fence as
+    // persisted omissions. Exact file grants must not bypass a policy rotation.
+    for(const denied of sensitive.paths) excluded.add(canonicalPath(denied));
     return {files,dirs,excluded,outputs:new Set(),sensitive};
   }
   const paths=!scope.length||scope.includes('.')?null:scope;

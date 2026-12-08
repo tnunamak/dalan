@@ -12,7 +12,7 @@ import { runInNewContext } from 'node:vm';
 import { test } from 'node:test';
 import { homedir, tmpdir } from 'node:os';
 import { randomUUID, createHash } from 'node:crypto';
-import { narrowScope, validateSubmission, scanGit } from '../src/submission-policy.mjs';
+import { isSensitiveRepoPath, matchesCredentialPathTerm, narrowScope, validateSubmission, scanGit } from '../src/submission-policy.mjs';
 import { excludedPathsAccountedAtBase, excludedPathsAbsent, pinnedScopedSource } from '../src/workspace.mjs';
 import { hostCheckRefusal } from '../src/host-execution-policy.mjs';
 
@@ -71,6 +71,27 @@ await test('a pinned PR review pages ordinary source without revealing known sec
     assert.throws(()=>validateSubmission({...correction,inputs:[{...assignment.inputs[0],head_sha:base}]},
       {...options,pagedReadPrior:effective}),/keep the pinned revision/);
   }
+});
+
+await test('paged reads and listings reapply canonical owner policy to an existing grant',t=>{
+  const root=fs.mkdtempSync(join(tmpdir(),'dalan-paged-policy-'));
+  t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+  const allowed='Project/Public.ts', withdrawn='Project/Restricte\u0301d/Note.ts';
+  for(const file of [allowed,withdrawn]) {
+    fs.mkdirSync(join(root,file,'..'),{recursive:true});
+    fs.writeFileSync(join(root,file),'inert fixture\n');
+  }
+  const source=fs.readFileSync(new URL('../src/workspace.mjs',import.meta.url),'utf8');
+  const functions=source.slice(source.indexOf('export const canonicalPath='),source.indexOf('function patchPaths('))
+    .replaceAll(/^export /gm,'');
+  const {scopeOf,requireScope,guardedFiles}=runInNewContext(functions+'\n({scopeOf,requireScope,guardedFiles})',{
+    fs,path,isSensitiveRepoPath,matchesCredentialPathTerm,
+    sensitivePolicyPaths:()=>({paths:['project/Restrictéd'],error:null}),
+  });
+  const scope=scopeOf({paged_read_scope:true,scope_paths:[allowed,withdrawn]});
+  assert.deepEqual(Array.from(guardedFiles(root,'',200,scope).files),[allowed]);
+  assert.throws(()=>requireScope(withdrawn,scope),/outside scope_paths/);
+  assert.doesNotThrow(()=>requireScope(allowed,scope));
 });
 
 await test('pinned source manifest and transfer include only approved immutable bytes',t=>{
