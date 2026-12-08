@@ -2478,11 +2478,18 @@ export class Store {
     const hasLiveClaim=liveClaims.some(c=>!this.leaseExpired(c));
     const atCapacity=liveSubs.length>0&&liveSubs.every(sub=>this.subscriptionFreeLanes(sub,limits.laneCapacity??6,capacity)===0);
     const hasSubscription=liveSubs.length>0;
-    const items=this.db.prepare(`SELECT request_id,created_at,skipped_at,NOT (${live(now)}) expired FROM assignments WHERE target_worker=? AND status='queued' AND cancelled_at IS NULL AND ${noPrClaimBlock('assignments')} ORDER BY created_at`).all(worker).map(row=>{
+    // Project each queued row and its first successful event in one SQLite statement.
+    const items=this.db.prepare(`SELECT q.*,CASE WHEN q.expired OR (? AND q.skipped_at IS NOT NULL) THEN NULL ELSE (
+        SELECT min(COALESCE(n.attempt_started_at,n.created_at)) FROM notifications n
+        WHERE n.kind='event' AND n.request_id=q.request_id AND n.state='delivered'
+      ) END first_delivered_at
+      FROM (SELECT request_id,created_at,skipped_at,NOT (${live(now)}) expired FROM assignments
+        WHERE target_worker=? AND status='queued' AND cancelled_at IS NULL AND ${noPrClaimBlock('assignments')}) q
+      ORDER BY q.created_at`).all(Number(!!this.workers.legacy),worker).map(row=>{
       // A queued row past its preparation's valid_until, or a protocol row past its retention, is 'expired', never alive_not_claiming: the worker cannot claim it.
       if(row.expired) return {request_id:row.request_id,class:'expired',event_2xx_age_ms:null};
       if(this.workers.legacy&&row.skipped_at!==null) return {request_id:row.request_id,class:null,event_2xx_age_ms:null};
-      const first=this.db.prepare("SELECT min(COALESCE(attempt_started_at,created_at)) at FROM notifications WHERE kind='event' AND request_id=? AND state='delivered'").get(row.request_id).at;
+      const first=row.first_delivered_at;
       const eventAge=first?age(first):null;
       let cls=null;
       if(!hasSubscription) cls=null;
