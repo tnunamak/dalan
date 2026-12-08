@@ -10,8 +10,17 @@ import {main,createRequesterWorkRoute} from './mcp-stdio.mjs';
 import {parseWorkers,resolveContinuingWorker} from "./workers.mjs";
 import {canonicalGithubRepo} from "./submission-policy.mjs";
 import {Store} from "./store.mjs";
-import {sdkHttpExchange,writeSdkHttpExchange} from './mcp-sdk-http.mjs';
+import {decodeMcpRequestBody,sdkHttpExchange,writeSdkHttpExchange} from './mcp-sdk-http.mjs';
 import {sdkDiscovery} from './mcp-sdk-discovery.mjs';
+
+test('MCP text decoding refuses malformed UTF-8 without replacing it or retaining decoder state',()=>{
+  assert.equal(decodeMcpRequestBody(Buffer.from('sample ☕')), 'sample ☕');
+  assert.equal(decodeMcpRequestBody(Buffer.from([0x80])), null);
+  assert.equal(decodeMcpRequestBody(Buffer.from([0xe2,0x82])), null);
+  assert.equal(decodeMcpRequestBody(Buffer.from('another sample')), 'another sample');
+  assert.equal(decodeMcpRequestBody(Buffer.from('\uFEFFsample')), '\uFEFFsample');
+  assert.equal(decodeMcpRequestBody(Buffer.alloc(0)), '');
+});
 const version='2026-07-28', method='server/discover';
 const meta={'io.modelcontextprotocol/protocolVersion':version,
   'io.modelcontextprotocol/clientInfo':{name:'strict-fixture',version:'1.0.0'},'io.modelcontextprotocol/clientCapabilities':{}};

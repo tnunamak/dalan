@@ -81,7 +81,7 @@ import { createToolRegistry, createT3PostHandler, RegistryError } from './tool-r
 import { WORKER_QUESTION_GUIDANCE } from './worker-instructions.mjs';
 import { createServiceVerifier } from '@tnunamak/gozar';
 import { acceptsMcpEventStream } from './mcp-sse.mjs';
-import { sdkHttpExchange, writeSdkHttpExchange, workerHttpResult } from './mcp-sdk-http.mjs';
+import { decodeMcpRequestBody, sdkHttpExchange, writeSdkHttpExchange, workerHttpResult } from './mcp-sdk-http.mjs';
 import { sdkDiscovery } from './mcp-sdk-discovery.mjs';
 
 export async function main({protocolServiceAdapters,loopbackOnly=false}={}) {
@@ -611,15 +611,16 @@ function json(res, status, value, eventStream = null) { if(tryWriteOwnerProblem(
   const body = JSON.stringify(value), bytes = Buffer.byteLength(body);
   if(eventStream) { eventStream.finish(body,streamBytes=>recordMcpResponse(res,value,streamBytes)); return; }
   recordMcpResponse(res,value,bytes); res.writeHead(status, { 'content-type': 'application/json', 'content-length': bytes }); res.end(body); }
-async function readBody(req, outcome) {
+async function readBodyBytes(req, outcome) {
   const chunks = []; let size = 0;
   for await (const chunk of req) {
     size += chunk.length;
     if (size > 1024 * 1024) { if(outcome)outcome.error_type='body_too_large';throw new Error('body too large'); }
     chunks.push(chunk);
   }
-  return Buffer.concat(chunks).toString('utf8');
+  return Buffer.concat(chunks);
 }
+const readBody = async (req, outcome) => (await readBodyBytes(req,outcome)).toString('utf8');
 function rpcError(id, code, message, data) { return { jsonrpc: '2.0', id, error: { code, message, ...(data ? { data } : {}) } }; }
 function str(value, name, max = 65536) { if (typeof value !== 'string' || !value || Buffer.byteLength(value) > max) throw new Error(`invalid ${name}`); return value; }
 function id(value,name='request_id') { const s=str(value,name,128); if(!/^[-\w]{8,128}$/.test(s)) throw new Error(`invalid ${name}`); return s; }
@@ -2218,9 +2219,14 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
     }
     outcome.state.worker=principal.worker;
     outcome.state.phase='body';
-    const body=await readBody(req,outcome.state);
+    const bytes=await readBodyBytes(req,outcome.state);
     if(req.method!=='POST') { res.writeHead(405,{allow:'POST'}); res.end(); return; }
     outcome.state.phase='parse';
+    const body=decodeMcpRequestBody(bytes);
+    if(body===null) {
+      outcome.state.error_type='invalid_utf8';
+      return json(res,400,rpcError(null,-32700,'Parse error',{reason:'invalid_utf8'}));
+    }
     let rpc; try { rpc=JSON.parse(body); } catch { return json(res,400,rpcError(null,-32700,'Parse error')); }
     if(!rpc||typeof rpc!=='object'||Array.isArray(rpc)||rpc.jsonrpc!=='2.0'||typeof rpc.method!=='string') return json(res,400,rpcError(rpc?.id??null,-32600,'Invalid Request'));
     outcome.identify(rpc);

@@ -1,6 +1,14 @@
 import { once } from 'node:events';
 import {PerRequestHTTPServerTransport,WebStandardStreamableHTTPServerTransport} from '@modelcontextprotocol/server';
 
+// Malformed input must not acquire a different meaning via the replacement character.
+// Preserve a BOM as text, as the old decoder did; JSON parsing continues to decide it.
+const mcpBodyDecoder = new TextDecoder('utf-8', {fatal:true,ignoreBOM:true});
+export function decodeMcpRequestBody(bytes) {
+  try { return mcpBodyDecoder.decode(bytes); }
+  catch { return null; }
+}
+
 export function isModernWorkerHttp(rpc,headers){
   return rpc.method!=='initialize'&&(rpc.params?._meta?.['io.modelcontextprotocol/protocolVersion']==='2026-07-28'||
     headers?.['mcp-protocol-version']==='2026-07-28');
