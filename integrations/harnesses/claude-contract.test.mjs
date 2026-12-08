@@ -28,3 +28,21 @@ test('a bounded wait does not imply cancellation or fallback',()=>{
   assert.match(a,/timeout is not cancellation/);
   for(const n of [0,301,1.5,NaN])assert.throws(()=>claudeFiles({waitSeconds:n}),/1\.\.300/);
 });
+
+test('a tool wait does not count as a Claude model turn; an unobservable counter stays unknown',async()=>{
+  const {observeClaudeHold}=await import('./claude/hold-observation.mjs');
+  const rows=[
+    {event:'native_launch',agent_type:'dalan:dalan',parent_id:'p',child_id:'c'},
+    {event:'offer_receipt',actor_id:'c',request_id:'fixture-job',subagent_id:'fixture-handle'},
+    {event:'coverage',actor_id:'c',family:'model_turn',complete:true},
+    {event:'mcp_wait_started',actor_id:'c',at_ms:10,request_id:'fixture-job'},
+    {event:'mcp_wait_finished',actor_id:'c',at_ms:25,request_id:'fixture-job'},
+    {event:'tool_notification',actor_id:'c',at_ms:26},
+    {event:'model_turn_started',actor_id:'c',at_ms:27},
+    {event:'native_terminal',actor_id:'p',child_id:'c',at_ms:30,request_id:'fixture-job',status:'timeout'}
+  ];
+  assert.deepEqual(observeClaudeHold(rows),{request_id:'fixture-job',subagent_id:'fixture-handle',waits:1,
+    elapsed_ms:20,status:'timeout',wrapper_turns:1,wrapper_tokens:null,parent_terminal_observed:true});
+  assert.equal(observeClaudeHold(rows.filter(r=>r.event!=='coverage')).wrapper_turns,null);
+  assert.throws(()=>observeClaudeHold(rows.map(r=>r.event==='mcp_wait_started'?{...r,request_id:'replacement'}:r)),/original job/);
+});
