@@ -1009,9 +1009,9 @@ function sweepStaleLeases(options) {
   const ids=store.sweepStaleLeases(20,options);
   const idle=[],hard=[],unstarted=[];
   for(const id of ids) {
-    const claim=store.db.prepare('SELECT run_timeout_ms,claimed_at,lease_deadline_at,abandon_reason FROM claims WHERE request_id=?').get(id);
+    const claim=store.db.prepare('SELECT run_timeout_ms,claimed_at,lease_deadline_at,worker FROM claims WHERE request_id=?').get(id);
     const hardDeadline=claim?.run_timeout_ms!=null&&Date.parse(claim.lease_deadline_at)>=Date.parse(claim.claimed_at)+claim.run_timeout_ms;
-    (claim?.abandon_reason==='handoff_start_expired'?unstarted:hardDeadline?hard:idle).push(id);
+    (claim&&store.handoffLapsed(id,claim.worker)?unstarted:hardDeadline?hard:idle).push(id);
     phaseTrace.expired(id);
   }
   if(unstarted.length) log({kind:'handoff_start_expired',count:unstarted.length,request_ids:unstarted});

@@ -169,6 +169,7 @@ for(const [configured,global,expected] of [[900000,1200000,900000],[undefined,12
     const hold=(id,start)=>store.claim(id,'fixture-holder','local-principal',3,null,'dot',HANDOFF_ACQUISITION_PREFIX+id,expected,null,null,null,null,start);
     const untouched=hold(ids[0],90000),started=hold(ids[1],90000),ordinary=hold(ids[2],null);
     const row=id=>store.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id);
+    const events=(id,type)=>store.db.prepare('SELECT claim_id,epoch,worker,actor,reason FROM lifecycle_events WHERE request_id=? AND type=? ORDER BY id').all(id,type);
     const deadline=now+90000;
     assert.equal(Date.parse(row(ids[0]).lease_deadline_at),deadline);
     assert.equal(Date.parse(row(ids[2]).lease_deadline_at),now+expected);
@@ -180,17 +181,58 @@ for(const [configured,global,expected] of [[900000,1200000,900000],[undefined,12
     assert.equal(Date.parse(row(ids[0]).lease_deadline_at),deadline);
     store.recordToolActivity(ids[1],'local-principal','dot','read_file',{workspace:true,claimId:started.claim_id});
     assert.equal(Date.parse(row(ids[1]).lease_deadline_at),now+expected);
+    const start=events(ids[1],'working').filter(e=>e.reason==='handoff_started');
+    assert.equal(start.length,1);
+    assert.equal(start[0].claim_id,started.claim_id);
+    assert.equal(start[0].epoch,started.epoch);
+    assert.equal(start[0].worker,'dot');
+    assert.equal(start[0].actor,'system');
+    assert.equal(events(ids[0],'working').some(e=>e.reason==='handoff_started'),false);
     now=deadline;
     assert.deepEqual(store.sweepStaleLeases(20,{handoffsOnly:true,worker:'dot'}),[ids[0]]);
     assert.equal(store.get(ids[0]).status,'queued');
     assert.equal(store.get(ids[1]).claim.claim_id,started.claim_id);
     assert.equal(store.get(ids[2]).claim.claim_id,ordinary.claim_id);
     assert.equal(store.handoffLapsed(ids[0],'dot'),true);
-    assert.equal(store.db.prepare("SELECT count(*) n FROM lifecycle_events WHERE request_id=? AND type='abandoned'").get(ids[0]).n,0);
+    assert.equal(store.handoffLapsed(ids[0],'other-worker'),false);
+    const abandoned=events(ids[0],'abandoned');
+    assert.equal(abandoned.length,1);
+    assert.equal(abandoned[0].reason,'handoff_start_expired');
+    assert.equal(abandoned[0].claim_id,untouched.claim_id);
+    assert.equal(abandoned[0].epoch,untouched.epoch);
+    assert.equal(abandoned[0].worker,'dot');
+    assert.equal(abandoned[0].actor,'system');
+    assert.equal(row(ids[0]).abandon_reason,'handoff_start_expired');
+    assert.deepEqual(events(ids[0],'claimed').map(e=>e.epoch),[untouched.epoch]);
     const reclaimed=store.claim(ids[0],'next-holder','local-principal',3,null,'dot','explicit-reclaim');
     assert.notEqual(reclaimed.claim_id,untouched.claim_id);
     assert.equal(reclaimed.epoch,untouched.epoch+1);
+    assert.deepEqual(events(ids[0],'claimed').map(e=>e.epoch),[untouched.epoch,reclaimed.epoch]);
+    assert.equal(events(ids[0],'abandoned').length,1);
     assert.equal(store.handoffLapsed(ids[0],'dot'),false);
+    store.abandon(ids[2]);
+    assert.deepEqual(events(ids[2],'abandoned').map(e=>e.reason),['abandoned']);
+    assert.equal(store.handoffLapsed(ids[2],'dot'),false);
+  } finally {store.db.close();}
+}
+
+// Direct takeover sees the same expiry reason and must not suppress its new epoch.
+{
+  let now=Date.parse('2026-11-27T00:00:00Z');
+  const store=new Store(':memory:', {now:()=>now});
+  try {
+    const id='req_takeover_unstarted_handoff';
+    store.submit(assignment(id),{mode:'none'},null,'owner');
+    const first=store.claim(id,'fixture-holder','local-principal',3,null,'dot',HANDOFF_ACQUISITION_PREFIX+id,600000,null,null,null,null,90000);
+    now+=90000;
+    const reclaimed=store.claim(id,'next-holder','local-principal',3,null,'dot','direct-takeover');
+    const events=store.db.prepare("SELECT type,reason,claim_id,epoch FROM lifecycle_events WHERE request_id=? AND type IN ('claimed','abandoned') ORDER BY id").all(id);
+    assert.deepEqual(events.map(e=>[e.type,e.reason,e.claim_id,e.epoch]),[
+      ['claimed','new',first.claim_id,first.epoch],
+      ['abandoned','handoff_start_expired',first.claim_id,first.epoch],
+      ['claimed','takeover',reclaimed.claim_id,first.epoch+1],
+    ]);
+    assert.equal(store.handoffLapsed(id,'dot'),false);
   } finally {store.db.close();}
 }
 
@@ -853,7 +895,7 @@ try {
     await b.awaitRequeue(expiring);
     const replay=await b.finish(first);
     assert.equal(replay.receipt_id,done.receipt_id);
-    assert.deepEqual(replay.handoff_claims?.map(job=>job.claim_id),[existing.claim_id]);
+    assert.deepEqual(replay.handoff_replays?.map(job=>job.claim_id),[existing.claim_id]);
     assert.deepEqual(await b.queuedIds(),['req_replay_expired','req_replay_fresh']);
     pass('batch finish replay recovers only a live handoff and leaves expired and fresh work queued');
   }

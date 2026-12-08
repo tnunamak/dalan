@@ -2794,7 +2794,7 @@ export class Store {
       .run(claim.request_id,claim.claim_id,claim.epoch).changes>0;
     if(started) {
       this.refreshClaimActivity(claim.request_id,claim.claim_id);
-      this.lifecycle(claim.request_id,'handoff_started','system',null,claim);
+      this.lifecycle(claim.request_id,'working','system','handoff_started',claim);
     }
     return started;
   }
@@ -2854,8 +2854,11 @@ export class Store {
   }
   // Do not automatically offer an unstarted handoff again; an ordinary claim from the queue clears this evidence.
   handoffLapsed(id,worker) {
-    const last=this.db.prepare("SELECT type FROM lifecycle_events WHERE request_id=? AND worker=? AND type IN ('claimed','abandoned','handoff_start_expired') ORDER BY id DESC LIMIT 1").get(id,worker);
-    return last?.type==='handoff_start_expired';
+    return !!this.db.prepare(`SELECT 1 FROM claims c
+      WHERE c.request_id=? AND c.worker=? AND c.state='abandoned' AND c.abandon_reason='handoff_start_expired'
+      AND EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=c.request_id AND e.worker=c.worker
+        AND e.claim_id=c.claim_id AND e.epoch=c.epoch AND e.actor='system'
+        AND e.type='abandoned' AND e.reason='handoff_start_expired')`).get(id,worker);
   }
   failureFields(id) {
     const a=this.db.prepare(`SELECT a.status,a.cancelled_reason,r.outcome,r.summary,r.result,
@@ -3988,7 +3991,7 @@ export class Store {
     if(takeover) {
       const unstarted=this.handoffAwaitingStart(old),why=unstarted?'handoff_start_expired':Store.expirySummary(old);
       this.db.prepare("UPDATE claims SET state='abandoned',abandoned_at=?,abandon_reason=? WHERE request_id=?").run(this.stamp(),why,id);
-      this.lifecycle(id,unstarted?'handoff_start_expired':'abandoned','system',why,old);
+      this.lifecycle(id,'abandoned','system',why,old);
       this.laneFreed();
     }
     const claimId=`claim_${randomUUID()}`;
@@ -4087,7 +4090,7 @@ export class Store {
     this.db.prepare("UPDATE claims SET state='abandoned',abandoned_at=?,abandon_reason=? WHERE request_id=?").run(at,reason,id);
     this.db.prepare("UPDATE assignments SET status='queued',reserve_hold=0 WHERE request_id=?").run(id);
     this.lifecycle(id,'detach',actor,reason,old,{scope:`claim:${old.claim_id}@${old.epoch}`,outcome:'done'});
-    this.lifecycle(id,unstarted?'handoff_start_expired':'abandoned',actor,reason,old);
+    this.lifecycle(id,'abandoned',actor,reason,old);
     this.db.prepare('DELETE FROM pending_handoff_starts WHERE request_id=? AND claim_id=? AND epoch=?').run(id,old.claim_id,old.epoch);
     this.lifecycle(id,'queued',actor,'requeued',null);
     if(this.isProtocolJob(id)) {
