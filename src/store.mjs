@@ -3749,7 +3749,7 @@ export class Store {
       .filter(a=>a.caller_waiting===1||filler-- > 0);
     if(signalCount)return assignments.reduce((n,item)=>n+Number(!item.blocked),0);
     const displayed=assignments.slice(0,50).map(a=>({kind:'assignment',request_id:a.request_id,title:JSON.parse(a.payload).brief.slice(0,160),created_at:a.created_at,...(a.blocked?{blocked:true,...(a.attachment_unqualified?{block_reason:'attachment_recipient_unavailable'}:a.stale_pr?{block_reason:'pr_head_mismatch'}:{})}:triageFields(JSON.parse(a.payload),a))}));
-    if(batch||handoffExclusions!==null) return displayed;
+    if(batch) return displayed;
     const messages=this.listMessages(worker).map(({preview,...m})=>({kind:'message',request_id:m.message_id,title:preview,...m})).sort((a,b)=>a.created_at.localeCompare(b.created_at));
     const resumeAssignment=this.db.prepare('SELECT request_id,payload,target_worker,execution,delivery FROM assignments WHERE request_id=?');
     const resumes=this.idleClaims(worker).filter(c=>this.protocolListingLive(c.request_id)&&
@@ -3757,6 +3757,15 @@ export class Store {
       ...(hasLocalAttachment(this.db,c.request_id)?{blocked:true,block_reason:'attachment_recipient_unavailable'}:
         blocked(c.request_id)?{blocked:true}:{}),
       note:'The prior lease expired. Call claim(request_id, claimant, acquisition_id) to request a new epoch after old host work has verifiably stopped. Read progress and owner notes with get first.'}));
+    if(handoffExclusions!==null) {
+      const eligible=resumes.filter(row=>!row.blocked&&row.request_id!==reservedId&&
+        !handoffExclusions.has(row.request_id)&&!this.handoffLapsed(row.request_id,worker)).filter(row=>{
+        const c=this.db.prepare("SELECT acquisition_id,tool_calls,last_tool FROM claims WHERE request_id=? AND worker=? AND state='active'").get(row.request_id,worker);
+        return !(c?.acquisition_id?.startsWith(HANDOFF_ACQUISITION_PREFIX)&&
+          (c.tool_calls===0||(c.tool_calls===1&&c.last_tool==='claim')));
+      });
+      return [...eligible,...displayed].slice(0,50);
+    }
     return [...resumes,...messages,...displayed].sort((a,b)=>Number(!!a.blocked)-Number(!!b.blocked)||reserveOrder(a,b)||
       (pickupIds?Number(pickupIds.has(b.request_id))-Number(pickupIds.has(a.request_id)):0)).slice(0,50);
   }
@@ -3897,6 +3906,7 @@ export class Store {
       if(batchMode!=='retry') {this.touchHeldClaim(id,old.claim_id,subject,worker);this.markNotesSeen(id,subject,worker);}
       return {request_id:id,claim_id:old.claim_id,epoch:old.epoch,assignment:JSON.parse(a.payload),owner_notes:this.ownerNotes(id),duplicate:true,guidance:this.guidanceFor(worker,JSON.parse(a.payload)),...this.destinationClaimFields(id)};
     }
+    if(takeover&&this.leaseExpired(old)&&this.db.prepare(`SELECT 1 FROM assignments WHERE request_id=? AND ${expired(this.nowMs())}`).get(id)) throw new Error(expiredError(a.valid_until));
     this.requireRepositoryReady(JSON.parse(a.payload),worker);
     // Exact retries return above. Re-evaluate the required capabilities before granting a new epoch.
     if(a.required_capabilities) this.admitClaimCapabilities?.(worker,a.execution,JSON.parse(a.required_capabilities));
