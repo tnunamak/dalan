@@ -1,0 +1,44 @@
+diff --git a/src/service-update-runtime.mjs b/src/service-update-runtime.mjs
+index 3a02431..2f6d3d3 100644
+--- a/src/service-update-runtime.mjs
++++ b/src/service-update-runtime.mjs
+@@ -396,8 +396,15 @@ export async function probeCandidate(home, receipt, repo, options = {}) {
+     return result;
+   } finally {
+     await stopProbe(child);
+-    if (settled) fs.rmSync(scratch, { recursive: true, force: true });
+-    else {
++    if (settled) {
++      try { fs.rmSync(scratch, { recursive: true, force: true }); }
++      catch {
++        const warning = 'Candidate probe temporary files could not be removed.';
++        if (succeeded) fail(warning);
++        // Keep the initiating error; cleanup is a separate failure.
++        console.warn(warning);
++      }
++    } else {
+       const warning = 'Candidate probe did not confirm child shutdown; temporary files were retained. Stop the remaining probe before removing its temporary files.';
+       if (succeeded) fail(warning);
+       // Preserve the original typed failure and do not print a private path.
+diff --git a/scripts/legwork-79a832b13765.test.mjs b/scripts/legwork-79a832b13765.test.mjs
+new file mode 100644
+index 0000000..1e2fc2e
+--- /dev/null
++++ b/scripts/legwork-79a832b13765.test.mjs
+@@ -0,0 +1,16 @@
++import assert from 'node:assert/strict';
++import fs from 'node:fs';
++import os from 'node:os';
++import path from 'node:path';
++import { EventEmitter } from 'node:events';
++import { runInNewContext } from 'node:vm';
++import { spawnSync } from 'node:child_process';
++import { createHash } from 'node:crypto';
++const root=process.env.DROOT ?? path.resolve(import.meta.dirname, '..');
++const imp=f=>import(path.join(root,f));
++const src=f=>fs.readFileSync(path.join(root,f),'utf8');
++const tmp=()=>fs.mkdtempSync(path.join(os.tmpdir(),'pilot-scale-'));
++const dispose=f=>fs.rmSync(f,{force:true,recursive:true});
++const vmFn=(file,start,end,name,ctx)=>{const s=src(file),i=s.indexOf(start),j=s.indexOf(end,i); assert(i>=0 && j>i,'fixture requires original function boundaries'); return runInNewContext(s.slice(i,j).replace(/^export /,'')+'\n'+name,ctx);};
++const {probeCandidate}=await imp('src/service-update-runtime.mjs');const home=tmp();try{const cfg=path.join(home,'.config','dot-bridge');fs.mkdirSync(cfg,{recursive:true});fs.writeFileSync(path.join(cfg,'as.json'),JSON.stringify({version:1,public_url:'https://example.test',callbacks:[]}));const orig=new Error('inert primary failure');const initial=fs.rmSync;fs.rmSync=(file,opts)=>{if(path.basename(file).startsWith('dalan-candidate-'))throw new Error('fixture scratch cleanup failed');return initial(file,opts);};try{await assert.rejects(probeCandidate(home,{},root,{scratchBase:home,serviceEnvironment:async()=>{throw orig;}}),e=>e===orig);}finally{fs.rmSync=initial;}}finally{dispose(home);}
++console.log('PASS H-79a832b13765');

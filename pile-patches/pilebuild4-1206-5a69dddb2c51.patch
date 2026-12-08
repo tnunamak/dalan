@@ -1,0 +1,13 @@
+diff --git a/integrations/t3/acp-kit/test/other.test.mjs b/integrations/t3/acp-kit/test/other.test.mjs
+index 58b7bdb4a68dc835a9d5e1d9072eb4360d84f64f..ba82b5e2fb520e70bbf0abdca8ea64fc6a54e77d 100644
+--- a/integrations/t3/acp-kit/test/other.test.mjs
++++ b/integrations/t3/acp-kit/test/other.test.mjs
+@@ -95,6 +95,8 @@
+   const b = text => ({ type: 'text', text });
+   const newer = runtime.replace('images and videos', 'images, video, and audio');
+   const info = newer.split('\n\n')[0];
++  const oldInfo = runtime.split('\n\n')[0];
++  assert.equal(promptText([b('bare task'), b(oldInfo)]), 'bare task\n' + oldInfo);
+   assert.equal(promptText([b('bare task'), b(info)]), 'bare task');
+   assert.equal(promptText([b('bare task'), b(newer)]), 'bare task');
+   assert.equal(promptText([b(envelope('wrapped task')), b(info)]), 'wrapped task');

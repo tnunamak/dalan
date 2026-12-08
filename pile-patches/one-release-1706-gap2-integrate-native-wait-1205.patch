@@ -1,0 +1,741 @@
+diff --git a/integrations/harnesses/claude-contract.test.mjs b/integrations/harnesses/claude-contract.test.mjs
+index 3fffa49..e612253 100644
+--- a/integrations/harnesses/claude-contract.test.mjs
++++ b/integrations/harnesses/claude-contract.test.mjs
+@@ -28,3 +28,21 @@ test('a bounded wait does not imply cancellation or fallback',()=>{
+   assert.match(a,/timeout is not cancellation/);
+   for(const n of [0,301,1.5,NaN])assert.throws(()=>claudeFiles({waitSeconds:n}),/1\.\.300/);
+ });
++
++test('a tool wait does not count as a Claude model turn; an unobservable counter stays unknown',async()=>{
++  const {observeClaudeHold}=await import('./claude/hold-observation.mjs');
++  const rows=[
++    {event:'native_launch',agent_type:'dalan:dalan',parent_id:'p',child_id:'c'},
++    {event:'offer_receipt',actor_id:'c',request_id:'fixture-job',subagent_id:'fixture-handle'},
++    {event:'coverage',actor_id:'c',family:'model_turn',complete:true},
++    {event:'mcp_wait_started',actor_id:'c',at_ms:10,request_id:'fixture-job'},
++    {event:'mcp_wait_finished',actor_id:'c',at_ms:25,request_id:'fixture-job'},
++    {event:'tool_notification',actor_id:'c',at_ms:26},
++    {event:'model_turn_started',actor_id:'c',at_ms:27},
++    {event:'native_terminal',actor_id:'p',child_id:'c',at_ms:30,request_id:'fixture-job',status:'timeout'}
++  ];
++  assert.deepEqual(observeClaudeHold(rows),{request_id:'fixture-job',subagent_id:'fixture-handle',waits:1,
++    elapsed_ms:20,status:'timeout',wrapper_turns:1,wrapper_tokens:null,parent_terminal_observed:true});
++  assert.equal(observeClaudeHold(rows.filter(r=>r.event!=='coverage')).wrapper_turns,null);
++  assert.throws(()=>observeClaudeHold(rows.map(r=>r.event==='mcp_wait_started'?{...r,request_id:'replacement'}:r)),/original job/);
++});
+diff --git a/integrations/harnesses/codex/README.md b/integrations/harnesses/codex/README.md
+index d1bd442..80123a1 100644
+--- a/integrations/harnesses/codex/README.md
++++ b/integrations/harnesses/codex/README.md
+@@ -5,6 +5,48 @@ This adapter uses native `spawn_agent`, `followup_task` and Codex's native wait/
+ 1. From the full source tree (including the shared harness package), run `node integrations/harnesses/codex/generate.mjs /path/to/output`. For a different per-tool wait limit, add seconds, between 32 and 1831. Use 1831 only to opt into a single 1800-second bridge wait with a 30-second child-process margin and one further second for the host. The 335-second template retains the previous 300-second documented default slice. Neither setting qualifies a particular native host; measure the exact installed versions before relying on a 30-minute wait. A cancelled wait does not cancel work. Recover the exact IDs across repeat observations.
+ 2. Register the generated local plugin using the operator's existing local marketplace/plugin flow. Its manifest names the canonical skill and plugin MCP declaration. Verify that the installed Dalan bridge advertises the expected tools. Do not register a duplicate parallel Dalan server. Where a supported installation uses user-managed MCP config instead of the bundled server, merge the generated `config/dalan.mcp.toml` stanza into the appropriate existing config only after operator approval; do not overwrite it.
+ 3. Install the single generated `.codex/agents/dalan.toml` under an authorized project's `.codex/agents/` or the operator's `~/.codex/agents/`. The agent file is a separate documented Codex configuration step; the plugin manifest does not claim to install it. Keep other config and credentials untouched.
++For local selected Markdown/text, explicitly opt in by putting
++`DALAN_REQUESTER_CONTEXT_ROOT` in this Dalan MCP server's environment.
++Set it to the owner-approved, narrow absolute directory containing the
++selectable briefs. For user-managed TOML, set the key under
++`[mcp_servers.dalan.env]`; for the plugin's approved server JSON, use
++`mcpServers.dalan.env`. Restart the local MCP server after changing it.
++A variable exported only in the launching shell is not proof it reaches
++the MCP child. A missing root refuses the request before any submission;
++do not select a guessed directory or submit with the attachment omitted.
++
+ 4. On an authorized host, verify that the native spawn tool sees `dalan`, that the child actually sees the configured Dalan MCP, and that native completion delivers the original report digest; use `followup_task` on the same native handle and confirm one linked Dalan request. This is a host gate. Timeout only leaves a pending job; never start a second job on that evidence.
+ 
+ References: [plugin manifest](https://developers.openai.com/plugins/build/plugins), [custom agents](https://learn.chatgpt.com/docs/agent-configuration/subagents), [MCP timeout and tool filtering](https://learn.chatgpt.com/docs/config-file/config-reference). The deterministic fixture checks generation and TOML syntax, not real activation, timing or exact output transport.
++
++### Prepare a queued hold without starting Codex
++
++`node integrations/harnesses/codex/hold-runner.mjs /absolute/pinned/dalan VERSION UNUSED_PORT`
++starts only a private scratch loopback bridge and leaves one repository-free
++job queued. It writes one JSON setup line, streams the scratch bridge log
++to the parent terminal, and stages an isolated project with explicit MCP
++environment and the host wait budget. Ctrl-C stops only that bridge and
++removes its scratch root. Do not pair a worker.
++
++In a different terminal, an authorized operator opens their approved test
++client in the printed project, launches one native `dalan` child with the
++printed durable IDs, and directs it to wait once for 1800 seconds on the
++original request instead of making a new offer. Check the project is trusted
++only for this fixture and that it sees the isolated MCP server. The runner
++never starts Codex, edits a global profile, copies sign-in state, or claims
++native telemetry. This setup alone does not prove the installed 30-minute hold.
++
++### Check the optional 30-minute native hold
++
++On the explicitly approved installed host, capture a metadata-only NDJSON
++export with one monotonic clock, distinct parent/child identities, native
++launch, durable offer, the single 1800-second MCP wait and its actual terminal
++observation. The event names and fields are in the synthetic contract test;
++this is not an importer for undocumented host log formats. Capture only
++observed usage and turn coverage; omit unobservable counters. Run
++`node integrations/harnesses/codex/hold-receipt.mjs CAPTURE.ndjson`.
++Exit 0 qualifies the queued hold, 2 identifies short/ambiguous/host-deadline/
++interrupted observation, and 1 rejects malformed or contradictory evidence.
++The receipt cannot qualify native result delivery or infer model cost from
++wall time alone. Do not include prompts, report bodies, tokens used for sign-in,
++or private paths in the export.
+diff --git a/integrations/harnesses/codex/contract.test.mjs b/integrations/harnesses/codex/contract.test.mjs
+index 7be049c..92d65c4 100644
+--- a/integrations/harnesses/codex/contract.test.mjs
++++ b/integrations/harnesses/codex/contract.test.mjs
+@@ -38,3 +38,74 @@ test('explicit native template leaves one second between the child and parent ma
+   assert.match(files['.codex/agents/dalan.toml'],/at most 1800 seconds/);
+   assert.match(codexFiles({sharedDir})['.codex/agents/dalan.toml'],/at most 300 seconds/);
+ });
++
++test('one real-length queued wait qualifies; short, ambiguous and interrupted observations do not',async()=>{
++  const {codexHoldReceipt}=await import('./hold-receipt.mjs');
++  const clock_id='fixture-clock',request_id='fixture-job',call_id='wait-1';
++  const exportRows=rows=>rows.map(r=>JSON.stringify(r)).join('\n');
++  const rows=[
++    {event:'native_launch',tool:'spawn_agent',agent_type:'dalan',parent_id:'p',child_id:'c',clock_id},
++    {event:'offer_receipt',actor_id:'c',at_ms:10,request_id,subagent_id:'fixture-handle',clock_id},
++    {event:'mcp_wait_started',actor_id:'c',at_ms:20,tool:'dalan_wait',timeout_seconds:1800,child_budget_seconds:1830,
++      host_budget_seconds:1831,request_id,call_id,clock_id},
++    {event:'mcp_wait_ended',actor_id:'c',at_ms:1800020,observation:'bridge_timeout',job_state:'queued',request_id,call_id,clock_id},
++    {event:'native_terminal',actor_id:'p',child_id:'c',at_ms:1800021,status:'returned_pending',request_id,clock_id},
++    {event:'turn_coverage',actor_id:'c',complete:true,clock_id},
++    {event:'usage_total',actor_id:'p',source:'host-meter',total_tokens:15}
++  ];
++  const success=codexHoldReceipt(exportRows(rows));
++  assert.equal(success.qualified,true);assert.equal(success.elapsed_ms,1800000);assert.equal(success.wrapper_turns,0);
++  assert.deepEqual(success.usage,{parent:{tokens:15,source:'host-meter'},child:null});
++  for(const [timing,observation,status,want] of [[99,'bridge_timeout','returned_pending','short_hold'],
++    [99,'host_deadline','deadline','host_deadline'],[44,'interrupted','interrupted','interrupted'],
++    [1800020,'unknown','returned_pending','ambiguous']]){
++    assert.equal(codexHoldReceipt(exportRows(rows.map(r=>r.event==='mcp_wait_ended'?{...r,at_ms:timing,observation}:
++      r.event==='native_terminal'?{...r,status}:r))).disposition,want);
++  }
++  assert.throws(()=>codexHoldReceipt(exportRows([...rows,rows[0]])),/one native_launch/);
++  assert.throws(()=>codexHoldReceipt(exportRows(rows.map(r=>r.event==='mcp_wait_ended'?{...r,request_id:'foreign'}:r))),/original job/);
++});
++
++test('Codex hold setup starts only the scratch bridge and rejects a wrong service directory before start',async()=>{
++  const {prepareCodexHold}=await import('./hold-runner.mjs');
++  const fs=await import('node:fs');
++  const root=mkdtempSync(join(tmpdir(),'codex-hold-pkg-'));
++  const clean=()=>rmSync(root,{recursive:true,force:true});
++  writeFileSync(join(root,'package.json'),JSON.stringify({name:'@tnunamak/dalan',version:'fixture'}));
++  const exercise=async wrong=>{
++    let starts=0,stops=0,home;
++    const runtime={
++      run(argv,{env,input}){
++        home=env.HOME;
++        if(argv.includes('init')){fs.mkdirSync(home);return '{}';}
++        if(argv.includes('paths'))return JSON.stringify({config_dir:wrong?root:join(home,'config'),
++          data_dir:join(home,'data'),state_dir:join(home,'state'),workspace_root:join(home,'workspace')});
++        if(argv.includes('status'))return '{}';
++        if(argv.includes('mcp')){
++          const id=JSON.parse(input).params.arguments.assignment.request_id;
++          return JSON.stringify({result:{structuredContent:{request_id:id,subagent_id:'fixture-handle',status:'queued'}}});
++        }
++        const generated=argv[1];assert.equal(argv[2],'1831');
++        fs.mkdirSync(join(generated,'.codex/agents'),{recursive:true});fs.mkdirSync(join(generated,'config'));
++        writeFileSync(join(generated,'.codex/agents/dalan.toml'),'name = "dalan"\n');
++        writeFileSync(join(generated,'config/dalan.mcp.toml'),'[mcp_servers.dalan]\ncommand = "dalan"\nargs = ["mcp"]\ntool_timeout_sec = 1831\n');
++      },
++      start(argv,env){starts++;assert.deepEqual(argv,[join(root,'src/server.mjs')]);assert.equal(env.DALAN_HOME,home);return {};},
++      async ready(_child,check){check();},
++      async stop(){stops++;}
++    };
++    if(wrong){
++      await assert.rejects(prepareCodexHold({packageRoot:root,version:'fixture',port:18799,runtime}),/service directory/);
++      assert.equal(starts,0);
++    }else{
++      const result=await prepareCodexHold({packageRoot:root,version:'fixture',port:18799,runtime});
++      try{
++        assert.equal(starts,1);assert.equal(result.metadata.host_budget_seconds,1831);
++        assert.match(readFileSync(join(result.metadata.project,'.codex/config.toml'),'utf8'),/DALAN_HOME = /);
++      }finally{await result.close();}
++      assert.equal(stops,1);
++    }
++    assert.equal(fs.existsSync(home),false);
++  };
++  try{await exercise(false);await exercise(true);}finally{clean();}
++});
+diff --git a/src/mcp-stdio-transport.test.mjs b/src/mcp-stdio-transport.test.mjs
+index ca3f345..7b5c303 100644
+--- a/src/mcp-stdio-transport.test.mjs
++++ b/src/mcp-stdio-transport.test.mjs
+@@ -3,7 +3,9 @@ import childProcess from 'node:child_process';
+ import {EventEmitter} from 'node:events';
+ import {syncBuiltinESMExports} from 'node:module';
+ import {test} from 'node:test';
+-import {handleFrame} from './mcp-stdio.mjs';
++import {createRequesterWorkRoute,handleFrame} from './mcp-stdio.mjs';
++import {createHash} from 'node:crypto';
++import {Store} from './store.mjs';
+ 
+ function startWait(t,{seconds=1,signal}={}) {
+   const child = new EventEmitter();
+@@ -115,3 +117,58 @@ test('terminal owner receipt can return before the long deadline',async t=>{
+   assert.equal((await pending).result.structuredContent.report_result,'exact fixture');
+   assert.deepEqual(kills,[]);
+ });
++
++test('a different requester instance recovers the exact durable job after the first wait disconnects',async t=>{
++  const store=new Store(':memory:');t.after(()=>store.db.close());
++  const request_id='req_transport_fixture', owner='synthetic-owner-only';
++  const activity=[];
++  const open=()=>createRequesterWorkRoute({
++    credential:()=>owner,
++    async call(url,{method,token,payload}){
++      const route=new URL(url,'http://fixture.invalid');
++      activity.push(method+' '+route.pathname);
++      if(route.pathname==='/subagent')return store.subagentHistory(route.searchParams.get('id'),token);
++      if(route.pathname==='/submit'){
++        const a=payload.assignment;
++        // Real immutable Store row; only the socket/admin transport is inert.
++        return store.submit(a,{mode:'none'},null,token,false,null,'normal',null,a,null,undefined,'none','none',
++          null,null,payload.command_key,null,null,null,null,null,null,null,false,{id:payload.subagent_id});
++      }
++      if(route.pathname==='/get'){
++        const key=route.searchParams.get('id');store.owner(key,token);
++        const link=store.db.prepare('SELECT subagent_id FROM continuing_subagent_jobs WHERE request_id=?').get(key);
++        return {...store.get(key),...link,owner_report_exact:true};
++      }
++      throw Error('unexpected owner mutation');
++    }
++  });
++  const frame=(seq,name,args,requesterWork)=>handleFrame({jsonrpc:'2.0',id:seq,method:'tools/call',
++    params:{name,arguments:args}},{requesterWork});
++  const a={request_id,schema_version:1,brief:'Read one inert fixture.',inputs:[],expected_output:'One observation.',execution_scope:'read-only'};
++  const first=open();
++  const offered=await frame(1,'dalan_work_offer',{assignment:a,execution:'none'},first);
++  const subagent_id=offered.result.structuredContent.subagent_id;
++  assert.match(subagent_id,/^sg_/);
++  const stop=new AbortController(), wait=startWait(t,{seconds:1800,signal:stop.signal});
++  stop.abort();
++  assert.deepEqual(wait.kills,['SIGTERM']);
++  const interrupted=(await wait.pending).result.structuredContent;
++  assert.equal(interrupted.code,'wait_interrupted');assert.equal(interrupted.cancellation_requested,false);
++  assert.equal(store.get(request_id).status,'queued');
++  assert.equal(store.get(request_id).cancelled_at,null);
++  const next=open();
++  assert.notEqual(next,first);
++  const pending=await frame(2,'dalan_work_recover',{request_id,subagent_id},next);
++  assert.equal(pending.result.structuredContent.status,'queued');
++  const grant=store.claim(request_id,'fixture-worker');
++  const original='Original observation ☕\r\n  end\n';
++  const receipt=store.finish(request_id,grant.claim_id,'completed','finished',original);
++  const recovered=await frame(3,'dalan_work_recover',{request_id,subagent_id},next);
++  const result=recovered.result.structuredContent;
++  assert.equal(result.subagent_id,subagent_id);assert.equal(result.request_id,request_id);
++  assert.equal(result.report.receipt_id,receipt.receipt_id);
++  const digest=x=>createHash('sha256').update(x,'utf8').digest('hex');
++  assert.equal(digest(result.report.result),digest(original));
++  assert.equal(store.db.prepare('SELECT COUNT(*) n FROM assignments').get().n,1);
++  assert.deepEqual(activity,['GET /subagent','POST /submit','GET /get','GET /get']);
++});
+diff --git a/src/mcp-stdio.mjs b/src/mcp-stdio.mjs
+index 70fefd4..d6cdbd2 100644
+--- a/src/mcp-stdio.mjs
++++ b/src/mcp-stdio.mjs
+@@ -405,6 +405,7 @@ function localWorkLink() {
+     },
+   };
+ }
++const contextRootSetup='Set DALAN_REQUESTER_CONTEXT_ROOT in the Dalan MCP server environment to an explicitly approved absolute directory for selected briefs. Restart the MCP server. No request was submitted.';
+ export function createRequesterWorkRoute({call, credential, capture, remember}) {
+   const unavailable=(code,message)=>({kind:'work_error',code,message});
+   const esc=encodeURIComponent;
+@@ -456,12 +457,13 @@ export function createRequesterWorkRoute({call, credential, capture, remember})
+         throw unavailable('context_selection_required','Select one relative local text file before offering this work.');
+       if(args.local_context_file!==undefined) {
+         if(!a||typeof capture!=='function')
+-          throw unavailable('context_root_unavailable','This requester does not have a local text root configured.');
++          throw unavailable('context_root_unavailable',contextRootSetup);
+         try { a=withRequesterLocalContext(a,capture(args.local_context_file)); }
+         catch(e) {
+           const code=typeof e?.code==='string'&&/^context_[a-z_]{1,80}$/.test(e.code)?e.code:'context_selection_unavailable';
+           throw unavailable(code,code==='context_too_large'
+             ? 'Select Markdown or text up to 65,536 UTF-8 bytes. No request was submitted.'
++            : code==='context_root_unavailable'?contextRootSetup
+             : 'The selected local text could not be shared. No request was submitted.');
+         }
+       }
+diff --git a/src/requester-usable-briefs.test.mjs b/src/requester-usable-briefs.test.mjs
+index 7524392..aad7330 100644
+--- a/src/requester-usable-briefs.test.mjs
++++ b/src/requester-usable-briefs.test.mjs
+@@ -62,3 +62,20 @@ test('owner prose cannot grow repository permissions; explicit sensitive scope i
+   assert.deepEqual(validated.scope_paths,['docs/scoped.md']);
+   assert.throws(()=>validateSubmission({...selected,scope_paths:['.env']},{privateOwnerProse:true,scanInput}),/sensitive/);
+ });
++
++test('missing context configuration gives the exact MCP environment action without a submission or local path',async()=>{
++  let io=0;
++  const route=createRequesterWorkRoute({
++    capture:()=>{throw Object.assign(Error('not for display /private/owner/fixture'),{code:'context_root_unavailable'});},
++    credential:()=>{io++;throw Error('credential should not be read');},
++    call:()=>{io++;throw Error('bridge should not be called');}
++  });
++  const r=(await route('dalan_work_offer',{assignment:base,require_local_context:true,local_context_file:'fixture.md'})).structuredContent;
++  assert.equal(r.code,'context_root_unavailable');
++  assert.equal(r.request_certainty,'not_sent');
++  assert.match(r.error,/DALAN_REQUESTER_CONTEXT_ROOT in the Dalan MCP server environment/);
++  assert.match(r.error,/explicitly approved absolute directory/);
++  assert.match(r.error,/No request was submitted/);
++  assert(!JSON.stringify(r).includes('/private/owner/fixture'));
++  assert.equal(io,0);
++});
+diff --git a/src/worker-adoption-report.test.mjs b/src/worker-adoption-report.test.mjs
+index eb86dbe..5ded960 100644
+--- a/src/worker-adoption-report.test.mjs
++++ b/src/worker-adoption-report.test.mjs
+@@ -52,3 +52,29 @@ test('historical report counts the in-day portion of a claim that completed just
+     assert.doesNotMatch(JSON.stringify(report),/private text|private output|fixture_caller/);
+   }finally{store.db.close();}
+ });
++
++test('native metrics keep host usage, cache semantics and absent observations separate',async()=>{
++  const {aggregateNativeMetrics}=await import('./native-wrapper-metrics.mjs');
++  const clock_id='scratch-clock';
++  const events=[
++    {kind:'wait_start',wait_id:'first',at_ms:0,clock_id,tool_output:'withheld'},
++    {kind:'wait_end',wait_id:'first',at_ms:1800000,clock_id},
++    {kind:'wait_start',wait_id:'resumed',at_ms:1810000,clock_id},
++    {kind:'wait_end',wait_id:'resumed',at_ms:1850000,clock_id},
++    {kind:'coverage',actor:'wrapper',metric:'turns',complete:true},
++    {kind:'model_turn',actor:'wrapper',turn_id:'one',source:'host-model-event',note:'withheld'},
++    {kind:'coverage',actor:'wrapper',metric:'usage',complete:true},
++    {kind:'usage_delta',actor:'wrapper',observation_id:'delta',source:'host-meter',cache_semantics:'input_includes_cache_read',
++      input_tokens:12,output_tokens:3,cache_read_tokens:5}
++  ];
++  const result=aggregateNativeMetrics({host:'claude-code',clock_id,events:[...events,events[5],events[7]]});
++  assert.equal(result.elapsed_ms,1840000);assert.equal(result.waits,2);
++  assert.equal(result.wrapper.turns,1);assert.equal(result.wrapper.input_tokens,12);
++  assert.equal(result.wrapper.cache_read_tokens,5);assert.equal(result.wrapper.cache_write_tokens,null);
++  assert.equal(result.parent.turns,null);assert.equal(result.parent.input_tokens,null);
++  assert(!JSON.stringify(result).includes('withheld'));
++  const partial=aggregateNativeMetrics({host:'codex',clock_id,events:events.filter(e=>e.wait_id!=='resumed'||e.kind!=='wait_end')});
++  assert.equal(partial.elapsed_ms,null);assert.equal(partial.timing_complete,false);
++  const mixed=aggregateNativeMetrics({host:'codex',clock_id,events:[...events,{...events[7],observation_id:'delta2',cache_semantics:'input_excludes_cache_read'}]});
++  assert.equal(mixed.wrapper.input_tokens,null);assert.equal(mixed.wrapper.output_tokens,6);
++});
+diff --git a/docs/native-wait-recovery-check.md b/docs/native-wait-recovery-check.md
+new file mode 100644
+index 0000000..8d47499
+--- /dev/null
++++ b/docs/native-wait-recovery-check.md
+@@ -0,0 +1,23 @@
++# Recover the original job after a native wait ends
++
++An interrupted requester can stop waiting without asking its worker to stop.
++Keep the original Dalan request and subagent IDs. Reconnect as the original
++owner, use ordinary recovery with both IDs, and compare the exact final report
++digest and receipt to the bridge's original result. Do not create a replacement
++just because the native child stopped or the parent returned a timeout.
++
++The offline test exercises the real bounded stdio wait interruption, two
++separate requester route instances, and the actual durable Store receipt. It
++runs with inert transports and no installed Claude Code or Codex account.
++It proves that this failure path does not call cancel or submit again. It
++does not prove a particular host notifies an idle parent or retains the same
++native child across restart. Unsupported required MCP Tasks still refuse; do
++not relabel ordinary recovery as Tasks wake.
++
++For the installed check, start one approved synthetic offer, save the native
++child ID and both Dalan IDs, then stop only the requester wait. Observe the
++bridge job still queued or active, reconnect the parent and recover before
++any new offer. Let the authorized inert worker finish once and compare the
++original receipt and bytes received at the parent. Record whether the original
++native child can be reused independently of Dalan's handle. A missing native
++notice is not a failed Dalan result; mark it unobserved and retain the IDs.
+diff --git a/docs/native-wrapper-metrics.md b/docs/native-wrapper-metrics.md
+new file mode 100644
+index 0000000..9c4ff38
+--- /dev/null
++++ b/docs/native-wrapper-metrics.md
+@@ -0,0 +1,15 @@
++# Compare the cost of native Dalan waits
++
++The helper aggregates operator-exported metadata only, for Claude Code and
++Codex. Do not point it at a transcript, account directory or report archive.
++The paired fixture documents event fields. An elapsed clock must be
++monotonic and consistent across one trace. Resumed waits have distinct IDs;
++their active intervals are summed without double-counting overlaps or gaps.
++Send model-turn events separately from tool notifications. Report parent
++and wrapper usage independently, as observed deltas with explicit source and
++cache-read semantics. Do not relabel a cumulative host counter as a delta or
++infer zeros from missing coverage. A host's cached input is not added twice,
++and mixed inclusion conventions do not produce a combined input number.
++Record absent data as null; this helper makes no adoption or usage assumption.
++
++Offline check: `node --test src/worker-adoption-report.test.mjs`.
+diff --git a/integrations/harnesses/claude/hold-observation.mjs b/integrations/harnesses/claude/hold-observation.mjs
+new file mode 100644
+index 0000000..608cc97
+--- /dev/null
++++ b/integrations/harnesses/claude/hold-observation.mjs
+@@ -0,0 +1,28 @@
++// A deliberately small projection of a local operator's host observations.
++// Tool messages and usage are different kinds of observation.
++export function observeClaudeHold(rows){
++  const launch=rows.filter(r=>r.event==='native_launch'&&r.agent_type==='dalan:dalan');
++  if(launch.length!==1||!launch[0].parent_id||!launch[0].child_id||launch[0].parent_id===launch[0].child_id)
++    throw Error('one parent and one distinct native child required');
++  const {parent_id,child_id}=launch[0];
++  const child=rows.filter(r=>r.actor_id===child_id);
++  const offers=child.filter(r=>r.event==='offer_receipt');
++  if(offers.length!==1||!offers[0].request_id||!offers[0].subagent_id)throw Error('one durable job required');
++  const {request_id,subagent_id}=offers[0];
++  const waits=child.filter(r=>r.event==='mcp_wait_started');
++  if(!waits.length||waits.some(r=>r.request_id!==request_id||!Number.isFinite(r.at_ms)))
++    throw Error('wait must refer to the original job');
++  const final=rows.filter(r=>r.event==='native_terminal'&&r.actor_id===parent_id&&r.child_id===child_id);
++  if(final.length!==1||final[0].request_id!==request_id||!Number.isFinite(final[0].at_ms))
++    throw Error('parent terminal observation required');
++  const from=Math.min(...waits.map(r=>r.at_ms));
++  if(!['timeout','completed','interrupted'].includes(final[0].status)||final[0].at_ms<from)
++    throw Error('invalid native terminal observation');
++  const window=child.filter(r=>r.at_ms>=from&&r.at_ms<=final[0].at_ms);
++  const coverage=rows.some(r=>r.event==='coverage'&&r.actor_id===child_id&&r.family==='model_turn'&&r.complete===true);
++  const counts=rows.filter(r=>r.event==='usage_total'&&r.actor_id===child_id);
++  const tokenCount=counts.length===1&&Number.isSafeInteger(counts[0].total_tokens)&&counts[0].total_tokens>=0?counts[0].total_tokens:null;
++  return {request_id,subagent_id,waits:waits.length,elapsed_ms:final[0].at_ms-from,status:final[0].status,
++    wrapper_turns:coverage?window.filter(r=>r.event==='model_turn_started').length:null,
++    wrapper_tokens:tokenCount,parent_terminal_observed:true};
++}
+diff --git a/integrations/harnesses/claude/hold-runbook.md b/integrations/harnesses/claude/hold-runbook.md
+new file mode 100644
+index 0000000..3fea50b
+--- /dev/null
++++ b/integrations/harnesses/claude/hold-runbook.md
+@@ -0,0 +1,63 @@
++# Measure a native Claude Code background hold
++
++This is an operator-only acceptance check. It uses the packaged native
++`dalan:dalan` child and an isolated bridge, with no connected worker and no
++production profile. Do not start Claude or change the owner's account just to
++run the offline fixture. Do not use this to imply native MCP Tasks wake.
++
++In a socket-enabled test environment with an explicitly approved Claude
++test profile, set `REPO` to the exact checkout. Run the following from your
++operator shell. Keep its PID and clean up only that process and scratch home.
++
++```sh
++scratch=$(mktemp -d /tmp/dalan-claude-hold.XXXXXX)
++chmod 700 "$scratch"
++export DALAN_HOME="$scratch/bridge" DALAN_NO_FOLLOW=1
++port=18799                    # choose an unused loopback port
++bin="$REPO/bin/dalan.mjs"
++node "$bin" init --legacy --public-url "http://127.0.0.1:$port"
++env -i PATH="$PATH" HOME="$DALAN_HOME" DALAN_LOOPBACK=1 \
++  DALAN_AUTH_MODE=builtin DALAN_PORT="$port" \
++  node "$REPO/src/server.mjs" >"$scratch/bridge.log" 2>&1 &
++bridge_pid=$!
++trap 'kill "$bridge_pid" 2>/dev/null || :; wait "$bridge_pid" 2>/dev/null || :' EXIT
++node "$bin" paths --json      # config and data must both point into $scratch
++node "$bin" status --json     # stop if the isolated queued count is not zero
++node "$REPO/integrations/harnesses/generate-claude.mjs" "$scratch/plugin" 120
++```
++
++Only in the copied `$scratch/plugin/.mcp.json`, pin command to the verified
++absolute Dalan binary and set the server environment to the exact
++`DALAN_HOME` above, with `DALAN_NO_FOLLOW=1`. Do not add a second MCP
++server or edit installed settings. Start the owner's approved test client
++from an otherwise empty scratch project with `--plugin-dir "$scratch/plugin"`;
++confirm the picker shows `dalan:dalan`. Leave connector enrollment off.
++
++Ask the parent to launch that native child once and offer one explicit
++repository-free, read-only work order using execution none and the fixture
++default worker, omitting the worker field. This scratch-only legacy profile can
++queue the read-only offer without an approved hosted connector; it is not a
++qualification for named-profile worker selection. Before the hold, retain the original request and durable subagent IDs
++from the observed offer; verify one queued job in this scratch bridge. If no
++authorized offer is accepted or the child cannot see the tools, stop and record
++that as the first failure rather than switching destinations or making a
++substitute job. Let the child wait on the same ID (120-second slices of the
++released wrapper). Keep the parent available for independent work. Use a
++prearranged 30-minute host observation window and record the parent's actual
++native timeout, interruption or completion; do not mark a wall-clock timer as
++a host-emitted result. A timed-out wait does not cancel the job.
++
++Record sanitized metadata only: native launch with distinct parent/child IDs,
++offer receipt with request/subagent IDs, wait starts/returns with original ID
++and measured monotonic milliseconds, parent native terminal observation,
++and separately observed usage/turns. A tool return or wait is not a new model
++turn. Mark counter availability explicitly; never infer zero from lack of
++telemetry. `hold-observation.mjs` reduces the documented event shapes shown in
++the short fixture. Do not give it prompts, tool output, credentials or raw
++transcripts. Re-read the original job after the terminal event to confirm it
++was neither cancelled nor replaced. This queued/no-worker check can establish
++wait economics and deadline behavior only; native exact result delivery and
++same-handle SendMessage need a separate approved run with a real synthetic
++finish.
++
++Offline: `node --test integrations/harnesses/claude-contract.test.mjs`.
+diff --git a/integrations/harnesses/codex/hold-receipt.mjs b/integrations/harnesses/codex/hold-receipt.mjs
+new file mode 100644
+index 0000000..c43778c
+--- /dev/null
++++ b/integrations/harnesses/codex/hold-receipt.mjs
+@@ -0,0 +1,60 @@
++import {readFileSync} from 'node:fs';
++import {resolve} from 'node:path';
++import {pathToFileURL} from 'node:url';
++import {requesterWaitMaxSec,requesterWaitChildMarginSec,requesterWaitHostMaxSec} from '../../../src/requester-wait-budget.mjs';
++
++const exactly=(rows,event)=>{
++  const matches=rows.filter(row=>row.event===event);
++  if(matches.length!==1)throw Error('expected one '+event);
++  return matches[0];
++};
++const id=x=>typeof x==='string'&&/^[A-Za-z0-9_-]{1,128}$/.test(x);
++const ms=x=>Number.isSafeInteger(x)&&x>=0;
++
++// Operator export from one elapsed clock, not host transcript or job output.
++export function codexHoldReceipt(ndjson){
++  const rows=ndjson.split(/\r?\n/).filter(Boolean).map(line=>JSON.parse(line));
++  if(!rows.length||rows.some(x=>!x||typeof x.event!=='string'))throw Error('invalid trace rows');
++  const launch=exactly(rows,'native_launch');
++  if(launch.tool!=='spawn_agent'||launch.agent_type!=='dalan'||!id(launch.parent_id)||!id(launch.child_id)||
++     launch.parent_id===launch.child_id||!id(launch.clock_id))throw Error('separate native parent/child and clock required');
++  const child=launch.child_id,parent=launch.parent_id,clock=launch.clock_id;
++  const offer=exactly(rows,'offer_receipt'), begin=exactly(rows,'mcp_wait_started'), end=exactly(rows,'mcp_wait_ended');
++  const terminal=exactly(rows,'native_terminal');
++  for(const row of [offer,begin,end,terminal]){
++    if(row.clock_id!==clock||!ms(row.at_ms))throw Error('one monotonic clock required');
++    if(row.request_id!==offer.request_id)throw Error('original job mismatch');
++  }
++  if([offer,begin,end].some(x=>x.actor_id!==child)||terminal.actor_id!==parent||terminal.child_id!==child||
++     !id(offer.request_id)||!id(offer.subagent_id)||!id(begin.call_id)||end.call_id!==begin.call_id||
++     begin.tool!=='dalan_wait'||begin.timeout_seconds!==requesterWaitMaxSec||
++     begin.child_budget_seconds!==requesterWaitMaxSec+requesterWaitChildMarginSec||
++     begin.host_budget_seconds!==requesterWaitHostMaxSec||!(offer.at_ms<=begin.at_ms&&begin.at_ms<=end.at_ms&&end.at_ms<=terminal.at_ms))
++    throw Error('native wait receipt mismatch');
++  const elapsed=end.at_ms-begin.at_ms;
++  let disposition='ambiguous';
++  if(terminal.status==='deadline'&&end.observation==='host_deadline')disposition='host_deadline';
++  if(terminal.status==='interrupted'&&end.observation==='interrupted')disposition='interrupted';
++  if(terminal.status==='returned_pending'&&end.observation==='bridge_timeout'&&end.job_state==='queued')
++    disposition=elapsed>=requesterWaitMaxSec*1000?'qualified_queued_hold':'short_hold';
++  const usage=actor=>{
++    const evidence=rows.filter(x=>x.actor_id===actor&&x.event==='usage_total');
++    const record=evidence.length===1?evidence[0]:null;
++    return record&&id(record.source)&&ms(record.total_tokens)?{tokens:record.total_tokens,source:record.source}:null;
++  };
++  const coverage=rows.filter(x=>x.event==='turn_coverage'&&x.actor_id===child);
++  const turns=coverage.length===1&&coverage[0].complete===true&&coverage[0].clock_id===clock
++    ?new Set(rows.filter(x=>x.event==='model_turn_started'&&x.actor_id===child&&x.clock_id===clock&&
++      id(x.turn_id)&&ms(x.at_ms)&&x.at_ms>=begin.at_ms&&x.at_ms<=end.at_ms).map(x=>x.turn_id)).size:null;
++  return {qualified:disposition==='qualified_queued_hold',disposition,parent_id:parent,child_id:child,
++    request_id:offer.request_id,subagent_id:offer.subagent_id,elapsed_ms:elapsed,wrapper_turns:turns,
++    usage:{parent:usage(parent),child:usage(child)},job_completion_observed:false};
++}
++
++if(process.argv[1]&&pathToFileURL(resolve(process.argv[1])).href===import.meta.url){
++  try{
++    if(!process.argv[2]||process.argv.length!==3)throw Error('usage: hold-receipt.mjs SANITIZED_CAPTURE.ndjson');
++    const receipt=codexHoldReceipt(readFileSync(process.argv[2],'utf8')); console.log(JSON.stringify(receipt));
++    process.exitCode=receipt.qualified?0:2;
++  }catch(error){console.error(error instanceof SyntaxError?'invalid trace JSON':error.message);process.exitCode=1;}
++}
+diff --git a/integrations/harnesses/codex/hold-runner.mjs b/integrations/harnesses/codex/hold-runner.mjs
+new file mode 100644
+index 0000000..3a6ec96
+--- /dev/null
++++ b/integrations/harnesses/codex/hold-runner.mjs
+@@ -0,0 +1,122 @@
++import {randomUUID} from 'node:crypto';
++import {mkdirSync,mkdtempSync,readFileSync,realpathSync,rmSync,writeFileSync} from 'node:fs';
++import {tmpdir} from 'node:os';
++import {dirname,isAbsolute,join,relative,resolve,sep} from 'node:path';
++import {pathToFileURL} from 'node:url';
++import {spawn,spawnSync} from 'node:child_process';
++import {setTimeout as wait} from 'node:timers/promises';
++import {requesterWaitHostMaxSec} from '../../../src/requester-wait-budget.mjs';
++
++const inside=(root,file)=>{
++  const r=relative(root,file);
++  return !!r&&!r.startsWith('..'+sep)&&r!=='..'&&!isAbsolute(r);
++};
++export function assertFixtureHome(root,home,env,paths){
++  if(!inside(realpathSync(root),realpathSync(home))||env.HOME!==home||env.DALAN_HOME!==home||
++     env.DALAN_LOOPBACK!=='1'||env.DALAN_AUTH_MODE!=='builtin')throw Error('wrong isolated fixture HOME');
++  for(const key of ['config_dir','data_dir','state_dir','workspace_root']){
++    if(typeof paths?.[key]!=='string'||!isAbsolute(paths[key])||!inside(home,resolve(paths[key])))
++      throw Error('wrong isolated service directory');
++    // Directories already created by init must not be aliases out of HOME.
++    let check=paths[key];
++    while(inside(home,check)){
++      try{if(!inside(home,realpathSync(check)))throw Error('wrong isolated service directory');break;}
++      catch(e){if(e.code!=='ENOENT')throw e;check=dirname(check);}
++    }
++  }
++}
++const run=(argv,{env,input})=>{
++  const out=spawnSync(process.execPath,argv,{env,input,encoding:'utf8',timeout:12_000});
++  if(out.status!==0)throw Error('scratch setup command failed');
++  return out.stdout;
++};
++const runtimeDefault={
++  run,
++  start(argv,env,parentLog){
++    const child=spawn(process.execPath,argv,{env,stdio:['ignore','pipe','pipe']});
++    child.once('error',error=>{child.fixtureStartError=error;});
++    child.stdout.pipe(parentLog,{end:false});child.stderr.pipe(parentLog,{end:false});
++    return child;
++  },
++  async ready(child,check,signal){
++    for(let i=0;i<150;i++){
++      signal?.throwIfAborted();
++      if(child.fixtureStartError||child.exitCode!==null||child.signalCode!==null)throw Error('scratch bridge exited before readiness');
++      try{check();return;}catch{await wait(100,undefined,{signal});}
++    }
++    throw Error('scratch bridge did not reach readiness');
++  },
++  async stop(child){
++    if(!child.pid||child.exitCode!==null||child.signalCode!==null)return;
++    const exited=new Promise(r=>child.once('exit',r));
++    child.kill('SIGTERM');
++    const guard=new AbortController();
++    try{
++      if(await Promise.race([exited.then(()=>true),wait(2000,false,{signal:guard.signal})])===false){
++        child.kill('SIGKILL');await exited;
++      }
++    }finally{guard.abort();}
++  },
++};
++
++// No host account command is run here. The operator supplies the native
++// child in their approved installed test client, using the staged project.
++export async function prepareCodexHold({packageRoot,version,port,parentLog=process.stderr,runtime=runtimeDefault,signal}){
++  if(!isAbsolute(packageRoot)||typeof version!=='string'||!Number.isInteger(port)||port<1024||port>65535)
++    throw Error('supply an absolute pinned package, expected version and unused loopback port');
++  signal?.throwIfAborted();
++  const pkg=realpathSync(packageRoot), meta=JSON.parse(readFileSync(join(pkg,'package.json'),'utf8'));
++  if(meta.name!=='@tnunamak/dalan'||meta.version!==version)throw Error('pinned Dalan version mismatch');
++  const root=realpathSync(mkdtempSync(join(tmpdir(),'dalan-codex-hold-')));
++  const home=join(root,'service'),project=join(root,'parent-project'),generated=join(root,'generated');
++  const env={PATH:process.env.PATH, HOME:home,DALAN_HOME:home,DALAN_NO_FOLLOW:'1',
++    DALAN_LOOPBACK:'1',DALAN_AUTH_MODE:'builtin',DALAN_PORT:String(port)};
++  const bin=join(pkg,'bin/dalan.mjs');
++  let child;
++  const close=async()=>{try{if(child){await runtime.stop(child);child=undefined;}}finally{rmSync(root,{recursive:true,force:true});}};
++  try{
++    runtime.run([bin,'init','--legacy','--public-url','http://127.0.0.1:'+port],{env});
++    const paths=JSON.parse(runtime.run([bin,'paths','--json'],{env}));
++    assertFixtureHome(root,home,env,paths);
++    signal?.throwIfAborted();
++    child=runtime.start([join(pkg,'src/server.mjs')],env,parentLog);
++    await runtime.ready(child,()=>JSON.parse(runtime.run([bin,'status','--json'],{env})),signal);
++    signal?.throwIfAborted();
++    const request_id='req_'+randomUUID();
++    const frame={jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'dalan_work_offer',arguments:{execution:'none',
++      assignment:{schema_version:1,request_id,brief:'Keep this repository-free synthetic job queued.',inputs:[],
++        expected_output:'Only a synthetic report if later explicitly requested.',execution_scope:'read-only'}}}};
++    const offered=JSON.parse(runtime.run([bin,'mcp'],{env,input:JSON.stringify(frame)+'\n'}));
++    const receipt=offered.result?.structuredContent;
++    if(offered.result?.isError||receipt?.request_id!==request_id||!receipt.subagent_id||receipt.status!=='queued')
++      throw Error('one original queued work receipt required');
++    runtime.run([join(pkg,'integrations/harnesses/codex/generate.mjs'),generated,String(requesterWaitHostMaxSec)],{env});
++    const agents=join(project,'.codex/agents'); mkdirSync(agents,{recursive:true,mode:0o700});
++    writeFileSync(join(agents,'dalan.toml'),readFileSync(join(generated,'.codex/agents/dalan.toml')),{mode:0o600});
++    let settings=readFileSync(join(generated,'config/dalan.mcp.toml'),'utf8');
++    settings=settings.replace('command = "dalan"', 'command = '+JSON.stringify(process.execPath))
++      .replace('args = ["mcp"]','args = '+JSON.stringify([bin,'mcp']));
++    settings+='\n[mcp_servers.dalan.env]\nDALAN_HOME = '+JSON.stringify(home)+'\nDALAN_NO_FOLLOW = "1"\n';
++    writeFileSync(join(project,'.codex/config.toml'),settings,{mode:0o600});
++    const metadata={version,project,request_id,subagent_id:receipt.subagent_id,host_budget_seconds:requesterWaitHostMaxSec};
++    writeFileSync(join(root,'run.json'),JSON.stringify(metadata,null,2)+'\n',{mode:0o600});
++    return {metadata,close};
++  }catch(error){await close();throw error;}
++}
++
++if(process.argv[1]&&pathToFileURL(resolve(process.argv[1])).href===import.meta.url){
++  try{
++    if(process.argv.length!==5)throw Error('usage: hold-runner.mjs ABSOLUTE_PACKAGE VERSION LOOPBACK_PORT');
++    const control=new AbortController(),stop=()=>control.abort();
++    process.once('SIGINT',stop);process.once('SIGTERM',stop);
++    let prepared;
++    try{
++      prepared=await prepareCodexHold({packageRoot:process.argv[2],version:process.argv[3],port:Number(process.argv[4]),signal:control.signal});
++      console.log(JSON.stringify(prepared.metadata));
++      if(!control.signal.aborted)await new Promise(r=>control.signal.addEventListener('abort',r,{once:true}));
++    }finally{
++      process.off('SIGINT',stop);process.off('SIGTERM',stop);
++      await prepared?.close();
++    }
++  }catch(e){console.error(e.message);process.exitCode=1;}
++}
+diff --git a/src/native-wrapper-metrics.mjs b/src/native-wrapper-metrics.mjs
+new file mode 100644
+index 0000000..ceca455
+--- /dev/null
++++ b/src/native-wrapper-metrics.mjs
+@@ -0,0 +1,70 @@
++// Aggregate only explicitly observed host metadata. Never retain event payloads.
++const nat=n=>Number.isSafeInteger(n)&&n>=0;
++const actors=['parent','wrapper'];
++const suites=['claude-code','codex'];
++const semantic=['input_includes_cache_read','input_excludes_cache_read','unspecified'];
++const validName=s=>typeof s==='string'&&/^[A-Za-z0-9_-]{1,80}$/.test(s);
++
++export function aggregateNativeMetrics({host,clock_id,events}){
++  if(!suites.includes(host)||!validName(clock_id)||!Array.isArray(events))throw Error('invalid capture envelope');
++  const project=e=>{
++    if(!e||typeof e!=='object')throw Error('invalid capture event');
++    switch(e.kind){
++      case 'wait_start':
++      case 'wait_end':
++        if(e.clock_id!==clock_id||!nat(e.at_ms)||!validName(e.wait_id))throw Error('invalid elapsed wait observation');
++        return {kind:e.kind,at_ms:e.at_ms,wait_id:e.wait_id};
++      case 'coverage':
++        if(!actors.includes(e.actor)||!['turns','usage'].includes(e.metric)||typeof e.complete!=='boolean')throw Error('invalid capture coverage');
++        return {kind:e.kind,actor:e.actor,metric:e.metric,complete:e.complete};
++      case 'model_turn':
++        if(!actors.includes(e.actor)||!validName(e.turn_id)||!validName(e.source))throw Error('invalid model observation');
++        return {kind:e.kind,actor:e.actor,turn_id:e.turn_id,source:e.source};
++      case 'usage_delta':
++        if(!actors.includes(e.actor)||!validName(e.observation_id)||!validName(e.source)||!semantic.includes(e.cache_semantics))throw Error('invalid usage provenance');
++        return {kind:e.kind,actor:e.actor,observation_id:e.observation_id,source:e.source,cache_semantics:e.cache_semantics,
++          input:nat(e.input_tokens)?e.input_tokens:null,output:nat(e.output_tokens)?e.output_tokens:null,
++          cache_read:nat(e.cache_read_tokens)?e.cache_read_tokens:null,cache_write:nat(e.cache_write_tokens)?e.cache_write_tokens:null};
++      default: return null;
++    }
++  };
++  const facts=events.map(project).filter(Boolean);
++  const unique=(list,key)=>{
++    const got=new Map();
++    for(const entry of list){
++      const k=key(entry),old=got.get(k);
++      if(old&&JSON.stringify(old)!==JSON.stringify(entry))throw Error('conflicting replay evidence');
++      got.set(k,entry);
++    }
++    return [...got.values()];
++  };
++  const waits=unique(facts.filter(e=>e.kind.startsWith('wait_')),e=>e.wait_id+':'+e.kind);
++  const ids=[...new Set(waits.map(e=>e.wait_id))];
++  const intervals=ids.map(wait_id=>{
++    const start=waits.find(e=>e.wait_id===wait_id&&e.kind==='wait_start');
++    const end=waits.find(e=>e.wait_id===wait_id&&e.kind==='wait_end');
++    if(!start||!end||start.at_ms>end.at_ms)return null;
++    return [start.at_ms,end.at_ms];
++  }).sort((a,b)=>(a?.[0]??Infinity)-(b?.[0]??Infinity));
++  const complete=intervals.every(Boolean);
++  let elapsed_ms=null;
++  if(complete&&intervals.length){
++    let last=0;elapsed_ms=0;
++    for(const [lo,hi] of intervals){elapsed_ms+=Math.max(0,hi-Math.max(last,lo));last=Math.max(last,hi);}
++  }
++  const usage=actor=>{
++    const scoped=facts.filter(e=>e.actor===actor);
++    const coverage=metric=>scoped.some(e=>e.kind==='coverage'&&e.metric===metric&&e.complete)&&
++      !scoped.some(e=>e.kind==='coverage'&&e.metric===metric&&!e.complete);
++    const turns=unique(scoped.filter(e=>e.kind==='model_turn'),e=>e.turn_id);
++    const measurements=unique(scoped.filter(e=>e.kind==='usage_delta'),e=>e.observation_id);
++    const cache=[...new Set(measurements.map(e=>e.cache_semantics))];
++    const sum=k=>coverage('usage')&&measurements.length&&measurements.every(e=>e[k]!==null)
++      ?measurements.reduce((acc,e)=>acc+e[k],0):null;
++    return {turns:coverage('turns')?turns.length:null,turn_sources:[...new Set(turns.map(e=>e.source))].sort(),
++      input_tokens:cache.length===1?sum('input'):null,output_tokens:sum('output'),
++      cache_read_tokens:sum('cache_read'),cache_write_tokens:sum('cache_write'),
++      reported_cache_semantics:cache.sort(),usage_sources:[...new Set(measurements.map(e=>e.source))].sort()};
++  };
++  return {host,waits:ids.length,timing_complete:complete&&ids.length>0,elapsed_ms,parent:usage('parent'),wrapper:usage('wrapper')};
++}

@@ -1,0 +1,599 @@
+diff --git a/package-lock.json b/package-lock.json
+index 0fc6094..c242d0b 100644
+--- a/package-lock.json
++++ b/package-lock.json
+@@ -10,6 +10,7 @@
+       "license": "Apache-2.0",
+       "dependencies": {
+         "@agentclientprotocol/sdk": "1.8.0",
++        "@modelcontextprotocol/server": "2.4.0",
+         "@tnunamak/gozar": "0.5.11",
+         "oidc-provider": "9.13.0"
+       },
+@@ -23,6 +24,7 @@
+         "dalan-worker": "bin/dalan.mjs"
+       },
+       "devDependencies": {
++        "@modelcontextprotocol/client": "2.4.0",
+         "acorn": "8.15.0",
+         "ajv": "8.17.1",
+         "ajv-formats": "3.0.1",
+@@ -41,6 +43,50 @@
+         "zod": "^3.25.0 || ^4.0.0"
+       }
+     },
++    "node_modules/@modelcontextprotocol/client": {
++      "version": "2.4.0",
++      "resolved": "https://registry.npmjs.org/@modelcontextprotocol/client/-/client-2.4.0.tgz",
++      "integrity": "sha512-LgrD2OphHuG12vfKFKz6SOnq7bKHQmhGJIAYdD+MZBn2npHEyry6uD8zvktodtl5CQM85MO0anUyD9JwmUmxww==",
++      "dev": true,
++      "license": "Apache-2.0",
++      "dependencies": {
++        "@modelcontextprotocol/core": "2.4.0",
++        "cross-spawn": "^7.0.5",
++        "eventsource": "^3.0.2",
++        "eventsource-parser": "^3.0.8",
++        "jose": "^6.1.3",
++        "pkce-challenge": "^5.0.0",
++        "zod": "^4.2.0"
++      },
++      "engines": {
++        "node": ">=20"
++      }
++    },
++    "node_modules/@modelcontextprotocol/core": {
++      "version": "2.4.0",
++      "resolved": "https://registry.npmjs.org/@modelcontextprotocol/core/-/core-2.4.0.tgz",
++      "integrity": "sha512-z8QBKqdfXLPzkLQuG4xp8hrVEMm1PZ1IgxMN2sMbJiFiAKOWXnAzogXn2W4aqIBlP1ea6U5yiqVquvUNM1Cj6Q==",
++      "license": "Apache-2.0",
++      "dependencies": {
++        "zod": "^4.2.0"
++      },
++      "engines": {
++        "node": ">=20"
++      }
++    },
++    "node_modules/@modelcontextprotocol/server": {
++      "version": "2.4.0",
++      "resolved": "https://registry.npmjs.org/@modelcontextprotocol/server/-/server-2.4.0.tgz",
++      "integrity": "sha512-rgR9yxSaAJ+bcsi/XroT/S2AfPiIWloXAnrdfYSCms9ivVju0ishu/wW0J21Ho6+ZOR1r7RyeRbjiRuF87ix5Q==",
++      "license": "Apache-2.0",
++      "dependencies": {
++        "@modelcontextprotocol/core": "2.4.0",
++        "zod": "^4.2.0"
++      },
++      "engines": {
++        "node": ">=20"
++      }
++    },
+     "node_modules/@tnunamak/gozar": {
+       "version": "0.5.11",
+       "resolved": "https://registry.npmjs.org/@tnunamak/gozar/-/gozar-0.5.11.tgz",
+@@ -178,6 +224,21 @@
+         "node": ">= 0.8"
+       }
+     },
++    "node_modules/cross-spawn": {
++      "version": "7.1.2",
++      "resolved": "https://registry.npmjs.org/cross-spawn/-/cross-spawn-7.1.2.tgz",
++      "integrity": "sha512-8BPK2r+sKWC8sDinRwLwrFMq2lXTBBwzYYEB9LiCznfMurOi4FOvQflq3XOLGG+HPdMSVpe+k/s96+AtDEOgPg==",
++      "dev": true,
++      "license": "MIT",
++      "dependencies": {
++        "path-key": "^3.1.0",
++        "shebang-command": "^2.0.0",
++        "which": "^2.0.1"
++      },
++      "engines": {
++        "node": ">= 8"
++      }
++    },
+     "node_modules/debug": {
+       "version": "4.4.3",
+       "resolved": "https://registry.npmjs.org/debug/-/debug-4.4.3.tgz",
+@@ -247,6 +308,29 @@
+       "integrity": "sha512-NiSupZ4OeuGwr68lGIeym/ksIZMJodUGOSCZ/FSnTxcrekbvqrgdUxlJOMpijaKZVjAJrWrGs/6Jy8OMuyj9ow==",
+       "license": "MIT"
+     },
++    "node_modules/eventsource": {
++      "version": "3.0.7",
++      "resolved": "https://registry.npmjs.org/eventsource/-/eventsource-3.0.7.tgz",
++      "integrity": "sha512-CRT1WTyuQoD771GW56XEZFQ/ZoSfWid1alKGDYMmkt2yl8UXrVR4pspqWNEcqKvVIzg6PAltWjxcSSPrboA4iA==",
++      "dev": true,
++      "license": "MIT",
++      "dependencies": {
++        "eventsource-parser": "^3.0.1"
++      },
++      "engines": {
++        "node": ">=18.0.0"
++      }
++    },
++    "node_modules/eventsource-parser": {
++      "version": "3.1.1",
++      "resolved": "https://registry.npmjs.org/eventsource-parser/-/eventsource-parser-3.1.1.tgz",
++      "integrity": "sha512-EKN1vKAMcZ8MlYMpaNuxN6R9yakzH6uajHcHVTqWJzvu5pWw9DyhbP35HH8MVBQ+dZjAfDxk+A8NiR9KWaXiyQ==",
++      "dev": true,
++      "license": "MIT",
++      "engines": {
++        "node": ">=18.0.0"
++      }
++    },
+     "node_modules/fast-deep-equal": {
+       "version": "3.1.3",
+       "resolved": "https://registry.npmjs.org/fast-deep-equal/-/fast-deep-equal-3.1.3.tgz",
+@@ -353,6 +437,13 @@
+       "integrity": "sha512-k/vGaX4/Yla3WzyMCvTQOXYeIHvqOKtnqBduzTHpzpQZzAskKMhZ2K+EnBiSM9zGSoIFeMpXKxa4dYeZIQqewQ==",
+       "license": "ISC"
+     },
++    "node_modules/isexe": {
++      "version": "2.0.0",
++      "resolved": "https://registry.npmjs.org/isexe/-/isexe-2.0.0.tgz",
++      "integrity": "sha512-RHxMLp9lnKHGHRng9QFhRCMbYAcVpn69smSGcq3f36xjgVVWThj4qqLbTLlq7Ssj8B+fIQ1EuCEGI2lKsyQeIw==",
++      "dev": true,
++      "license": "ISC"
++    },
+     "node_modules/jose": {
+       "version": "6.2.13",
+       "resolved": "https://registry.npmjs.org/jose/-/jose-6.2.13.tgz",
+@@ -521,6 +612,26 @@
+         "node": ">= 0.8"
+       }
+     },
++    "node_modules/path-key": {
++      "version": "3.1.1",
++      "resolved": "https://registry.npmjs.org/path-key/-/path-key-3.1.1.tgz",
++      "integrity": "sha512-ojmeN0qd+y0jszEtoY48r0Peq5dwMEkIlCOu6Q5f41lfkswXuKtYrhgoTpLnyIcHm24Uhqx+5Tqm2InSwLhE6Q==",
++      "dev": true,
++      "license": "MIT",
++      "engines": {
++        "node": ">=8"
++      }
++    },
++    "node_modules/pkce-challenge": {
++      "version": "5.0.2",
++      "resolved": "https://registry.npmjs.org/pkce-challenge/-/pkce-challenge-5.0.2.tgz",
++      "integrity": "sha512-vCc54+qyIfKC5e2UN28AZKElwqjLINgiIV3RKI8pDu93TjaAJoB3QrgMzEBouy8yOKsXVXdAinO1QArJf9x5WA==",
++      "dev": true,
++      "license": "MIT",
++      "engines": {
++        "node": ">=16.20.0"
++      }
++    },
+     "node_modules/require-from-string": {
+       "version": "2.0.2",
+       "resolved": "https://registry.npmjs.org/require-from-string/-/require-from-string-2.0.2.tgz",
+@@ -537,6 +648,29 @@
+       "integrity": "sha512-E5LDX7Wrp85Kil5bhZv46j8jOeboKq5JMmYM3gVGdGH8xFpPWXUMsNrlODCrkoxMEeNi/XZIwuRvY4XNwYMJpw==",
+       "license": "ISC"
+     },
++    "node_modules/shebang-command": {
++      "version": "2.0.0",
++      "resolved": "https://registry.npmjs.org/shebang-command/-/shebang-command-2.0.0.tgz",
++      "integrity": "sha512-kHxr2zZpYtdmrN1qDjrrX/Z1rR1kG8Dx+gkpK1G4eXmvXswmcE1hTWBWYUzlraYw1/yZp6YuDY77YtvbN0dmDA==",
++      "dev": true,
++      "license": "MIT",
++      "dependencies": {
++        "shebang-regex": "^3.0.0"
++      },
++      "engines": {
++        "node": ">=8"
++      }
++    },
++    "node_modules/shebang-regex": {
++      "version": "3.0.0",
++      "resolved": "https://registry.npmjs.org/shebang-regex/-/shebang-regex-3.0.0.tgz",
++      "integrity": "sha512-7++dFhtcx3353uBaq8DDR4NuxBetBzC7ZQOhmTQInHEd6bSrXdiEyzCvG07Z44UYdLShWUyXt5M/yhz8ekcb1A==",
++      "dev": true,
++      "license": "MIT",
++      "engines": {
++        "node": ">=8"
++      }
++    },
+     "node_modules/statuses": {
+       "version": "2.0.2",
+       "resolved": "https://registry.npmjs.org/statuses/-/statuses-2.0.2.tgz",
+@@ -604,12 +738,27 @@
+         "node": ">= 0.8"
+       }
+     },
++    "node_modules/which": {
++      "version": "2.0.2",
++      "resolved": "https://registry.npmjs.org/which/-/which-2.0.2.tgz",
++      "integrity": "sha512-BLI3Tl1TW3Pvl70l3yq3Y64i+awpwXqsGBYWkkqMtnbXgrMD+yj7rhW0kuEDxzJaYXGjEW5ogapKNMEKNMjibA==",
++      "dev": true,
++      "license": "ISC",
++      "dependencies": {
++        "isexe": "^2.0.0"
++      },
++      "bin": {
++        "node-which": "bin/node-which"
++      },
++      "engines": {
++        "node": ">= 8"
++      }
++    },
+     "node_modules/zod": {
+       "version": "4.6.7",
+       "resolved": "https://registry.npmjs.org/zod/-/zod-4.6.7.tgz",
+       "integrity": "sha512-g8W2D2kU6a8untc053fX1uVBKzM7yqAxW/3zwk83+6RyF2+SKOuV+c0wBDhUwzV1PaGapmZH+rmcUzPf+3CGwg==",
+       "license": "MIT",
+-      "peer": true,
+       "funding": {
+         "url": "https://github.com/sponsors/colinhacks"
+       }
+diff --git a/package.json b/package.json
+index c82f9bc..0c736c7 100644
+--- a/package.json
++++ b/package.json
+@@ -57,10 +57,12 @@
+   },
+   "dependencies": {
+     "@agentclientprotocol/sdk": "1.8.0",
++    "@modelcontextprotocol/server": "2.4.0",
+     "@tnunamak/gozar": "0.5.11",
+     "oidc-provider": "9.13.0"
+   },
+   "devDependencies": {
++    "@modelcontextprotocol/client": "2.4.0",
+     "acorn": "8.15.0",
+     "ajv": "8.17.1",
+     "ajv-formats": "3.0.1",
+diff --git a/scripts/test-segments.json b/scripts/test-segments.json
+index f6027fb..de39451 100644
+--- a/scripts/test-segments.json
++++ b/scripts/test-segments.json
+@@ -57,6 +57,7 @@
+   "node --test scripts/dalan-first-run-output-test.mjs",
+   "timeout --kill-after=5s 180s nice -n 10 node scripts/dalan-mcp-test.mjs",
+   "node --test src/mcp-stdio-transport.test.mjs",
++  "node --test src/mcp-sdk-binding.test.mjs",
+   "node --test scripts/schema-subset-test.mjs",
+   "node scripts/schema-subset-length-test.mjs",
+   "node --test scripts/tool-registry-test.mjs",
+diff --git a/src/mcp-stdio.mjs b/src/mcp-stdio.mjs
+index 26e465d..76407f9 100644
+--- a/src/mcp-stdio.mjs
++++ b/src/mcp-stdio.mjs
+@@ -1,3 +1,6 @@
++import {PassThrough, Writable} from 'node:stream';
++import {StdioServerTransport} from '@modelcontextprotocol/server/stdio';
++import {sdkDiscovery} from './mcp-sdk-discovery.mjs';
+ // `dalan mcp`: a local MCP server on stdio. It lets an agent on the bridge computer submit jobs, wait for them and read
+ // their results as tool calls. It is not the worker-facing endpoint in server.mjs. Each tool runs the matching `dalan`
+ // CLI command with --json, so owner receipts, admin-socket access, assignment checks and verdicts stay in one place.
+@@ -486,7 +489,8 @@ export async function handleFrame(message, {requesterWork=localRequesterWork}={}
+   const { id, method, params } = message;
+   if (id === undefined) return null; // notification
+   const meta = params?._meta;
+-  const modern = method === 'server/discover' || (isRecord(meta) && (Object.hasOwn(meta, VERSION_META) || Object.hasOwn(meta, CLIENT_CAPABILITIES)));
++  // initialize is the legacy bootstrap method even if a client sends modern metadata.
++  const modern = method !== 'initialize' && (method === 'server/discover' || (isRecord(meta) && (Object.hasOwn(meta, VERSION_META) || Object.hasOwn(meta, CLIENT_CAPABILITIES))));
+   const capabilities = meta?.[CLIENT_CAPABILITIES];
+   if (modern) {
+     const version = meta?.[VERSION_META];
+@@ -506,12 +510,16 @@ export async function handleFrame(message, {requesterWork=localRequesterWork}={}
+       return hasTasks ? ok(await tasks.request(method, params, capabilities)) : missingTasks();
+     }
+     switch (method) {
+-      case 'server/discover': return ok({ supportedVersions: [MODERN_VERSION], capabilities: { tools: {}, ...TASKS_CAPABILITIES },
+-        instructions: `${INSTRUCTIONS} Use dalan_delegate to follow a job as an MCP task when the client supports the Tasks extension.` });
++      case 'server/discover': {
++        try {return {jsonrpc:'2.0',id,result:await sdkDiscovery({identity:SERVER_INFO,
++          capabilities:{tools:{},...TASKS_CAPABILITIES},params,
++          instructions:`${INSTRUCTIONS} Use dalan_delegate to follow a job as an MCP task when the client supports the Tasks extension.`})};}
++        catch(error){return rpcError(id,error.code??-32603,error.message,error.data);}
++      }
+       case 'initialize': return ok({ protocolVersion: PROTOCOL_VERSIONS.includes(params?.protocolVersion) ? params.protocolVersion : PROTOCOL_VERSIONS[0],
+         capabilities: { tools: {} }, serverInfo: SERVER_INFO, instructions: INSTRUCTIONS });
+       case 'ping': return ok({});
+-      case 'tools/list': return ok({ tools: modern ? [...TOOLS,...workTools,delegateTool] : [...TOOLS,...workTools] });
++      case 'tools/list': return ok(modern ? {tools:[...TOOLS,...workTools,delegateTool],ttlMs:0,cacheScope:'private'} : {tools:[...TOOLS,...workTools]});
+       case 'tools/call': {
+         if (typeof params?.name !== 'string') return rpcError(id, -32602, 'tools/call requires a tool name');
+         if (params.name === delegateTool.name) {
+@@ -571,19 +579,35 @@ export async function main({ input = process.stdin, output = process.stdout, max
+   if (!Number.isSafeInteger(maxFrameBytes) || maxFrameBytes <= 0 || maxFrameBytes > MAX_INPUT_FRAME_BYTES) {
+     throw new RangeError('invalid stdio frame limit');
+   }
+-  const inflight = new Set();
+-  const write = frame => output.write(`${JSON.stringify(frame)}\n`);
+-  for await (const line of inputFrames(input, maxFrameBytes)) {
+-    if (line === null) { write(rpcError(null, -32600, 'request frame exceeds byte limit')); continue; }
+-    if (!line.trim()) continue;
+-    let message;
+-    try { message = JSON.parse(line); }
+-    catch { write(rpcError(null, -32700, 'parse error')); continue; }
+-    // Requests run concurrently: a long dalan_wait must not block a ping or another tool.
+-    const work = handleFrame(message,{requesterWork}).then(frame => { if (frame) write(frame); }, error => {
+-      process.stderr.write(`dalan mcp: ${safeDiagnostic(error.stack ?? error, 4000)}\n`); write(rpcError(message?.id ?? null, -32603, 'internal error'));
+-    }).finally(() => inflight.delete(work));
++  const inflight=new Set();
++  const admitted=new PassThrough();
++  const wireOutput=typeof output?.listeners==='function'?output:new Writable({
++    write(chunk,encoding,callback){try{output.write(chunk.toString());callback();}catch(error){callback(error);}}
++  });
++  const wire=new StdioServerTransport(admitted,wireOutput,{maxBufferSize:maxFrameBytes+1});
++  const send=frame=>wire.send(frame);
++  wire.onerror=()=>{void send(rpcError(null,-32700,'parse error')).catch(()=>{});};
++  // Use the maintained framing transport but leave Dalan's raw application
++  // extension routing on its exact revision. SDK core negotiation does not
++  // itself supply a server-side Tasks projection.
++  wire.onmessage=message=>{
++    const work=handleFrame(message,{requesterWork}).then(frame=>frame?send(frame):undefined,error=>{
++      process.stderr.write(`dalan mcp: ${safeDiagnostic(error.stack??error,4000)}\n`);
++      return send(rpcError(message?.id??null,-32603,'internal error'));
++    }).finally(()=>inflight.delete(work));
+     inflight.add(work);
++  };
++  await wire.start();
++  try {
++    // Preserve the original per-frame byte fence: oversized frames are refused
++    // without allocation growth or sacrificing the next valid reply.
++    for await(const line of inputFrames(input,maxFrameBytes)){
++      if(line===null){await send(rpcError(null,-32600,'request frame exceeds byte limit'));continue;}
++      if(line.trim())admitted.write(line+'\n');
++    }
++    await Promise.all(inflight);
++  } finally {
++    await wire.close();
++    admitted.destroy();
+   }
+-  await Promise.all(inflight);
+ }
+diff --git a/src/server.mjs b/src/server.mjs
+index 2eb0cd8..d9c9151 100644
+--- a/src/server.mjs
++++ b/src/server.mjs
+@@ -55,7 +55,9 @@ import { adminSocketPathError, adminSocketPath, ensureAdminSocketDir } from './a
+ import { createToolRegistry, createT3PostHandler, RegistryError } from './tool-registry.mjs';
+ import { WORKER_QUESTION_GUIDANCE } from './worker-instructions.mjs';
+ import { createServiceVerifier } from '@tnunamak/gozar';
+-import { acceptsMcpEventStream, beginMcpEventStream } from './mcp-sse.mjs';
++import { acceptsMcpEventStream } from './mcp-sse.mjs';
++import { sdkHttpExchange, writeSdkHttpExchange } from './mcp-sdk-http.mjs';
++import { sdkDiscovery } from './mcp-sdk-discovery.mjs';
+ 
+ export async function main({protocolServiceAdapters,loopbackOnly=false}={}) {
+ if(typeof loopbackOnly!=='boolean')throw new Error('loopbackOnly must be boolean');
+@@ -1660,7 +1662,7 @@ function publicErrorText(error,what) {
+ async function dispatch(message,principal,signal,callId,onOffer) {
+   const p=message.params??{};
+   switch(message.method) {
+-    case 'server/discover': return {ttlMs:0,cacheScope:'private',supportedVersions:['2026-07-28'],capabilities:{tools:{},events:{}},_meta:{'io.modelcontextprotocol/serverInfo':serverInfo}};
++    case 'server/discover': return sdkDiscovery({identity:serverInfo,capabilities:{tools:{},events:{}},params:p});
+     case 'initialize': return {protocolVersion:['2025-11-25','2025-06-18','2025-03-26','2024-11-05'].includes(p.protocolVersion)?p.protocolVersion:'2025-11-25',capabilities:{tools:{},events:{}},serverInfo};
+     case 'ping': return {};
+     // Modern catalogs are process-wide. A worker's capability controls tools/call authority, not its cached schemas.
+@@ -1710,11 +1712,20 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
+     if(!Object.hasOwn(rpc,'id')) { res.writeHead(202); res.end(); return; }
+     if(outcome.state.tool==='claim') phaseTrace.claimAttempt(principal.worker);
+     outcome.state.phase='dispatch';
+-    const eventStream=readEnv('DALAN_TRIAL_SSE')==='1'&&req.method==='POST'&&acceptsMcpEventStream(req.headers.accept)?beginMcpEventStream(res):null;
+-    // A tool that waits (finish with finish_handoff) stops when the client leaves, so nothing is claimed for nobody.
++    const stream=readEnv('DALAN_TRIAL_SSE')==='1'&&acceptsMcpEventStream(req.headers.accept);
++    // Finish handoff must stop at disconnect. The SDK handles stream framing;
++    // Dalan retains authorization, dispatch, receipt accounting and abort fencing.
+     const clientGone=new AbortController();res.once('close',()=>clientGone.abort());if(res.destroyed)clientGone.abort();
+-    try { json(res,200,{jsonrpc:'2.0',id:rpc.id,result:{resultType:'complete',...await dispatch(rpc,principal,clientGone.signal,outcome.state.call_id,offer=>res.once('finish',()=>phaseTrace.offered(offer)))}},eventStream); }
+-    catch(e) { json(res,200,rpcError(rpc.id,e.code||-32602,publicErrorText(e,'request'),e.data),eventStream); }
++    let terminal;
++    const exchange=await sdkHttpExchange({rpc,headers:req.headers,stream,signal:clientGone.signal,
++      onFrame:frame=>{terminal=frame;},
++      dispatch:async message=>{
++        try {
++          const result=await dispatch(message,principal,clientGone.signal,outcome.state.call_id,offer=>res.once('finish',()=>phaseTrace.offered(offer)));
++          return {jsonrpc:'2.0',id:message.id,result:message.method==='initialize'?result:{resultType:'complete',...result}};
++        } catch(error) { const frame=rpcError(message.id,error.code||-32602,publicErrorText(error,'request'),error.data);return {...frame,error:redactOutput(frame.error)}; }
++      }});
++    await writeSdkHttpExchange(res,exchange,{stream,signal:clientGone.signal,beforeEnd:bytes=>recordMcpResponse(res,terminal,bytes)});
+     // Response-byte accounting for the throttle and the break ledger; the response is already written, so a failure only logs.
+     if(outcome.state.tool) try { store.recordResponseBytes(principal.subject,outcome.state.tool,outcome.state.response_bytes,principal.worker); } catch(e) { log({kind:'response_bytes_error',call_id:outcome.state.call_id,reason:e.message}); }
+   } catch(e) { const errorType=e.message==='body too large'?'body_too_large':req.aborted?'request_aborted':'request_error';if(outcome)outcome.state.error_type=errorType;log({kind:'inbound_error',call_id:outcome?.state.call_id,error_type:errorType}); if(!res.headersSent&&!res.destroyed) json(res,400,rpcError(null,-32700,publicErrorText(e,'request'))); }
+diff --git a/src/mcp-sdk-binding.test.mjs b/src/mcp-sdk-binding.test.mjs
+new file mode 100644
+index 0000000..f124c93
+--- /dev/null
++++ b/src/mcp-sdk-binding.test.mjs
+@@ -0,0 +1,90 @@
++import {readFileSync} from 'node:fs';
++import {Readable} from 'node:stream';
++import {test} from 'node:test';
++import assert from 'node:assert/strict';
++import {Client} from '@modelcontextprotocol/client';
++import {StdioClientTransport} from '@modelcontextprotocol/client/stdio';
++import Ajv from 'ajv/dist/2020.js';
++import addFormats from 'ajv-formats';
++import {main} from './mcp-stdio.mjs';
++import {sdkHttpExchange} from './mcp-sdk-http.mjs';
++import {sdkDiscovery} from './mcp-sdk-discovery.mjs';
++const version='2026-07-28', method='server/discover';
++const meta={'io.modelcontextprotocol/protocolVersion':version,
++  'io.modelcontextprotocol/clientInfo':{name:'strict-fixture',version:'1.0.0'},'io.modelcontextprotocol/clientCapabilities':{}};
++const discover={jsonrpc:'2.0',id:1,method,params:{_meta:meta}};
++const schema=JSON.parse(readFileSync(new URL('../test-fixtures/mcp-schema/2026-07-28/schema.json',import.meta.url)));
++const ajv=new Ajv({strict:false});addFormats(ajv);
++const definitions=schema.$defs??schema.definitions??schema;
++const validator=ajv.compile({...schema,$ref:schema.$defs?'#/$defs/DiscoverResultResponse':
++  (schema.definitions?'#/definitions/DiscoverResultResponse':'#/DiscoverResultResponse')});
++function verify(frame){assert(validator(frame),JSON.stringify(validator.errors));assert.equal(frame.result.cacheScope,'private');assert.equal(frame.result.ttlMs,0);}
++function rpc(id,method,params={}){return {jsonrpc:'2.0',id,method,params};}
++async function stdio(messages,{requesterWork,maxFrameBytes}={}){
++  const out=[];
++  await main({input:Readable.from(messages.map(x=>Buffer.from(typeof x==='string'?x:JSON.stringify(x)+'\n'))),
++    output:{write(text){out.push(JSON.parse(text));}},requesterWork,maxFrameBytes});
++  return out;
++}
++
++test('strict vendored discovery schema on both bindings, not a CallToolResult',async()=>{
++  const [frame]=await stdio([discover]);verify(frame);
++  assert.ok(frame.result.capabilities.extensions['io.modelcontextprotocol/tasks']);
++  assert.equal(definitions.DiscoverResultResponse!==undefined,true);
++  const {response,close}=await sdkHttpExchange({rpc:discover,headers:{'mcp-protocol-version':version},
++    dispatch:async m=>({jsonrpc:'2.0',id:m.id,result:await sdkDiscovery({
++      identity:{name:'dalan',version:'0.9.12'},capabilities:{tools:{},events:{}},params:m.params,
++    })})});
++  try{assert.equal(response.status,200);const publicFrame=await response.json();verify(publicFrame);
++    assert.equal(publicFrame.result.capabilities.extensions?.['io.modelcontextprotocol/tasks'],undefined);
++  }finally{await close();}
++});
++for(const mode of ['legacy','auto'])test('official strict stdio client '+mode,async()=>{
++  const client=new Client({name:'strict-fixture',version:'1.0.0'},{versionNegotiation:{mode}});
++  const cwd=new URL('..',import.meta.url).pathname;
++  const transport=new StdioClientTransport({command:process.execPath,args:['bin/dalan.mjs','mcp'],cwd});
++  try {
++    await client.connect(transport,{timeout:4000});
++    const {tools}=await client.listTools();
++    assert(tools.some(t=>t.name==='dalan_work_recover'));
++    assert.equal(tools.some(t=>t.name==='dalan_delegate'),mode==='auto');
++  } finally {await client.close();}
++});
++test('legacy initialize never carries a resultType; required missing Tasks creates no work',async()=>{
++  let calls=0;
++  const a=rpc(1,'initialize',{protocolVersion:'2025-11-25',_meta:meta});
++  const b=rpc(2,'tools/call',{name:'dalan_work_offer',arguments:{assignment:{request_id:'fixture-original'},require_native_tasks:true},_meta:meta});
++  const output=await stdio([a,b],{requesterWork:()=>{calls++;throw Error('should not run');}});
++  assert.equal(output.find(x=>x.id===1).result.protocolVersion,'2025-11-25');
++  assert.equal(output.find(x=>x.id===1).result.resultType,undefined);
++  assert.equal(output.find(x=>x.id===2).error.code,-32021);assert.equal(calls,0);
++});
++test('SDK frame transport keeps the bounded admission fence and can continue after oversized input',async()=>{
++  const a=JSON.stringify(rpc(1,'ping'));
++  const output=await stdio([' '.repeat(a.length+4)+a+'\n',a+'\r\n'],{maxFrameBytes:a.length});
++  assert.equal(output[0].error.code,-32600);
++  assert.deepEqual(output[1],{jsonrpc:'2.0',id:1,result:{}});
++});
++test('SDK stream delivers ordinary result and signals closure',async()=>{
++  const rpcInput=rpc(50,'ping');
++  const {response,close}=await sdkHttpExchange({rpc:rpcInput,stream:true,dispatch:async m=>({jsonrpc:'2.0',id:m.id,result:{ok:true}})});
++  try{assert.match(response.headers.get('content-type'),/text\/event-stream/);assert.match(await response.text(),/"ok":true/);}finally{await close();}
++});
++
++
++test('SDK HTTP disconnect cannot publish a later result frame',async()=>{
++  let publish=0,started;
++  const startedPromise=new Promise(w=>{started=w;});
++  const ac=new AbortController();
++  let resolveDispatch;
++  const dispatchPromise=new Promise(w=>{resolveDispatch=w;});
++  const inFlight=sdkHttpExchange({rpc:rpc(42,'ping',{_meta:meta}),headers:{'mcp-protocol-version':version},
++    signal:ac.signal,dispatch:()=>{started();return dispatchPromise;},onFrame:()=>publish++});
++  await startedPromise;
++  const caught=assert.rejects(inFlight);
++  ac.abort();
++  await caught;
++  resolveDispatch({jsonrpc:'2.0',id:42,result:{}});
++  await new Promise(r=>setImmediate(r));
++  assert.equal(publish,0);
++});
+diff --git a/src/mcp-sdk-discovery.mjs b/src/mcp-sdk-discovery.mjs
+new file mode 100644
+index 0000000..04b697d
+--- /dev/null
++++ b/src/mcp-sdk-discovery.mjs
+@@ -0,0 +1,29 @@
++import {createMcpHandler,Server} from '@modelcontextprotocol/server';
++
++export const DISCOVERY_VERSION='2026-07-28';
++const METHOD='server/discover', VERSION='io.modelcontextprotocol/protocolVersion',
++  CLIENT='io.modelcontextprotocol/clientInfo', CAPABILITIES='io.modelcontextprotocol/clientCapabilities';
++
++// Generate discovery as SDK output; neither advertised capabilities nor a
++// negotiated core revision creates a Dalan claim or enables the Tasks extension.
++export async function sdkDiscovery({identity,capabilities,instructions,params={}}){
++  const handler=createMcpHandler(()=>new Server(identity,{
++    supportedProtocolVersions:[DISCOVERY_VERSION],capabilities,instructions,
++    cacheHints:{[METHOD]:{ttlMs:0,cacheScope:'private'}},
++  }),{legacy:'reject'});
++  const meta=params?._meta??{};
++  const version=meta[VERSION]??DISCOVERY_VERSION;
++  const headers={'content-type':'application/json',accept:'application/json, text/event-stream',
++    'mcp-protocol-version':version,'mcp-method':METHOD};
++  try{
++    const response=await handler.fetch(new Request('http://mcp.internal.invalid/',{method:'POST',headers}),{parsedBody:{
++      jsonrpc:'2.0',id:1,method:METHOD,params:{...params,_meta:{
++        ...meta,[VERSION]:version,[CLIENT]:meta[CLIENT]??{name:'dalan-compat',version:'1'},[CAPABILITIES]:meta[CAPABILITIES]??{},
++      }},
++    }});
++    const frame=await response.json();
++    if(frame.error)throw Object.assign(new Error('MCP discovery rejected'),{code:frame.error.code,data:frame.error.data});
++    if(!frame.result)throw new Error('MCP discovery did not return a result');
++    return frame.result;
++  } finally {await handler.close();}
++}
+diff --git a/src/mcp-sdk-http.mjs b/src/mcp-sdk-http.mjs
+new file mode 100644
+index 0000000..6423928
+--- /dev/null
++++ b/src/mcp-sdk-http.mjs
+@@ -0,0 +1,71 @@
++import { once } from 'node:events';
++import {PerRequestHTTPServerTransport,WebStandardStreamableHTTPServerTransport} from '@modelcontextprotocol/server';
++
++// The caller has already bounded the body, validated the route, and resolved the
++// authenticated principal. Do not pass its bearer/route secret into the transport.
++export async function sdkHttpExchange({rpc,headers,stream=false,signal,dispatch,onFrame=()=>{}}){
++  // The SDK's legacy streamable transport will reject the 2026 header by
++  // design. The per-request transport is its modern binding.
++  const version=rpc.params?._meta?.['io.modelcontextprotocol/protocolVersion'];
++  const header=headers?.['mcp-protocol-version'];
++  const modern=rpc.method!=='initialize'&&(version==='2026-07-28'||header==='2026-07-28');
++  const sdk=modern?new PerRequestHTTPServerTransport({classification:{era:'modern',revision:'2026-07-28'},
++    responseMode:stream?'sse':'auto',keepAliveMs:0}):new WebStandardStreamableHTTPServerTransport({enableJsonResponse:!stream});
++  const normalized=new Headers({accept:'application/json, text/event-stream','content-type':'application/json'});
++  if(!modern&&typeof header==='string')normalized.set('mcp-protocol-version',header);
++  const request=new Request('http://mcp.internal.invalid/',{method:'POST',headers:normalized,signal});
++  sdk.onmessage=message=>{
++    if(message.id===undefined)return;
++    void (async()=>{
++      let response;
++      try{response=await dispatch(message);}
++      catch{response={jsonrpc:'2.0',id:message.id,error:{code:-32603,message:'MCP dispatch did not complete'}};}
++      if(signal?.aborted)return;
++      onFrame(response);
++      await sdk.send(response,{relatedRequestId:message.id});
++    })().catch(()=>sdk.close().catch(()=>{}));
++  };
++  await sdk.start();
++  const abort=()=>{void sdk.close().catch(()=>{});};
++  signal?.addEventListener('abort',abort,{once:true});
++  const close=async()=>{signal?.removeEventListener('abort',abort);await sdk.close();};
++  try{return {response:await (modern?sdk.handleMessage(rpc,{request}):sdk.handleRequest(request,{parsedBody:rpc})),close};}
++  catch(error){await close();throw error;}
++}
++
++export async function writeSdkHttpExchange(res,exchange,{signal,stream=false,beforeEnd=()=>{}}={}){
++  const {response,close}=exchange;
++  let timer,bytes=0;
++  let reader;
++  const write=async chunk=>{
++    if(signal?.aborted||res.destroyed)return;
++    bytes+=Buffer.byteLength(chunk);
++    if(!res.write(chunk))await once(res,'drain',{signal});
++  };
++  try{
++    if(signal?.aborted||res.destroyed)return;
++    const streaming=stream&&response.headers.get('content-type')?.startsWith('text/event-stream');
++    const headers=Object.fromEntries(response.headers);
++    if(streaming)headers['cache-control']='no-cache, no-transform';
++    res.writeHead(response.status,headers);
++    if(streaming){
++      const heartbeat=()=>{if(!res.destroyed&&!signal?.aborted&&!res.writableNeedDrain){bytes+=13;res.write(': keepalive\n\n');}};
++      heartbeat();
++      timer=setInterval(heartbeat,20_000);timer.unref?.();
++    }
++    reader=response.body?.getReader();
++    if(reader){
++      for(;;){
++        const {done,value}=await reader.read();
++        if(done||signal?.aborted||res.destroyed)break;
++        await write(value);
++      }
++    }
++    beforeEnd(bytes);
++    if(!res.destroyed&&!signal?.aborted)res.end();
++  } finally{
++    clearInterval(timer);
++    await reader?.cancel().catch(()=>{});
++    await close();
++  }
++}

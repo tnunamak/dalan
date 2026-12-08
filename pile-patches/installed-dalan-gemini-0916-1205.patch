@@ -1,0 +1,50 @@
+diff --git a/integrations/harnesses/gemini/QUALIFICATION.md b/integrations/harnesses/gemini/QUALIFICATION.md
+new file mode 100644
+index 0000000..ee3008f
+--- /dev/null
++++ b/integrations/harnesses/gemini/QUALIFICATION.md
+@@ -0,0 +1,24 @@
++# Gemini remote agent qualification
++
++Pin the exact Dalan package, the installed host executable/version and the
++private disposable service home. The package-only preflight is:
++
++```sh
++node --test scripts/native-gemini-qualification.test.mjs
++```
++
++Once the separate disposable bridge harness is present, first run
++`node --test scripts/disposable-native-bridge.test.mjs` on a host with Unix socket
++support. That proves the controlled Dalan stdio path, not this host. Do not reuse
++ambient production configuration, launch a paid/model-backed run without the
++owner's approval, or interpret a loopback echo or a mock as installed evidence.
++
++In the approved host Gemini CLI, use the packaged remote-agent profile with the owner-approved existing A2A requester connection. Record the loaded remote entry and observed card/SendMessage/GetTask calls; require distinct Task IDs in the same context and preserve the exact Dalan report receipt and worker.
++
++Complete one inert original job using the fixture's own worker; compare the
++host's structured report receipt and byte digest to the original stored report.
++On an uncertain reply, recover the original. Then complete one explicit follow-up
++with a distinct request/result receipt linked to the same handle or context.
++Record the exact entry, worker and identifiers, native capability observed
++(or explicit unknown), and cleanup. Any absent prerequisite is unqualified,
++not a failing product verdict.
+diff --git a/scripts/native-gemini-qualification.test.mjs b/scripts/native-gemini-qualification.test.mjs
+new file mode 100644
+index 0000000..49f080a
+--- /dev/null
++++ b/scripts/native-gemini-qualification.test.mjs
+@@ -0,0 +1,14 @@
++import assert from 'node:assert/strict';
++import {readFileSync} from 'node:fs';
++import {test} from 'node:test';
++const read=path=>readFileSync(new URL('../integrations/harnesses/'+path,import.meta.url),'utf8');
++const contract=JSON.parse(read('shared/contract.json'));
++
++test('Gemini remote agent: package configuration and original receipt protocol, not installed qualification',()=>{
++  assert.deepEqual(contract.terminal,['report.receipt_id','report.result']);
++  assert.deepEqual(contract.follow,['subagent_id','prior_request_id','assignment.request_id']);
++  const agent=read('gemini/dalan.md');
++  assert.match(agent,/^kind: remote$/m);
++  assert.match(agent,/https:\/\/dalan\.example\.invalid\/a2a\/agent-card/);
++  assert.match(agent,/^  token: \$DALAN_A2A_REQUESTER_BEARER$/m);
++});

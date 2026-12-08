@@ -1,0 +1,127 @@
+diff --git a/scripts/test-qualification-policy.json b/scripts/test-qualification-policy.json
+--- a/scripts/test-qualification-policy.json
++++ b/scripts/test-qualification-policy.json
+@@ -1,5 +1,5 @@
+ {
+-  "manifest_sha256": "464c419a92fd4752bd84c75d89e24e4da68f9d7109e95deea8b1f5afc2b973c6",
++  "manifest_sha256": "4a30ef40a2e752c252602f2281747a86dd060f57670bf210353ab346cb6c07d6",
+   "local_lanes": 3,
+   "host": [
+     85,
+diff --git a/scripts/test-segments.json b/scripts/test-segments.json
+--- a/scripts/test-segments.json
++++ b/scripts/test-segments.json
+@@ -503,5 +503,6 @@
+   "node --test src/test-support/full-snapshot-rewake.test.mjs",
+   "node --test scripts/result-delivery-evidence.test.mjs scripts/legacy-result-ack-test.mjs",
+   "node --test src/pin-offer-readiness.test.mjs src/work-timing.test.mjs",
+-  "node --test src/as-files.test.mjs"
++  "node --test src/as-files.test.mjs",
++  "node --test src/continuing-refusal-detail.test.mjs"
+ ]
+diff --git a/src/continuing-refusal-detail.test.mjs b/src/continuing-refusal-detail.test.mjs
+new file mode 100644
+--- /dev/null
++++ b/src/continuing-refusal-detail.test.mjs
+@@ -0,0 +1,27 @@
++import assert from 'node:assert/strict';
++import {test} from 'node:test';
++import {resolveContinuingWorker} from './workers.mjs';
++
++const hint='Check that a worker can connect and run this request at an approved destination.';
++const refusal = detail => error => {
++  assert.equal(error.continuing_selection_code,'no_eligible_worker');
++  assert.equal(error.continuing_selection_detail,detail);
++  return true;
++};
++
++test('unavailable candidates add one anonymous hint to the existing refusal',()=>{
++  assert.throws(()=>resolveContinuingWorker({unavailableCandidate:true}),refusal(hint));
++  assert.throws(()=>resolveContinuingWorker({pin:'fixture-target',unavailableCandidate:true}),refusal(hint));
++  assert.throws(()=>resolveContinuingWorker({unavailableCandidate:true,refusals:new Map([['visible','ordinary refusal']])}),
++    refusal('visible: ordinary refusal; '+hint));
++});
++
++test('the hint neither approves a worker nor replaces the existing selection and refusal rules',()=>{
++  assert.throws(()=>resolveContinuingWorker({}),refusal(undefined));
++  assert.throws(()=>resolveContinuingWorker({pin:'fixture-target',unavailableCandidate:true,refusals:new Map([['fixture-target','existing reason']])}),
++    refusal('existing reason'));
++  assert.equal(resolveContinuingWorker({unavailableCandidate:true,candidates:[{worker:'eligible',free_lanes:1}]}),'eligible');
++  assert.equal(resolveContinuingWorker({unavailableCandidate:true,boundTarget:'existing'}),'existing');
++  assert.throws(()=>resolveContinuingWorker({autoAllowed:false,unavailableCandidate:true}),error=>
++    error.continuing_selection_code==='worker_pin_required'&&error.continuing_selection_detail===undefined);
++});
+diff --git a/src/server.mjs b/src/server.mjs
+--- a/src/server.mjs
++++ b/src/server.mjs
+@@ -2263,12 +2263,16 @@ const adminServer=http.createServer(async(req,res)=>{
+       const kind=typeof body.meta?.task_kind==='string'?body.meta.task_kind:payload.execution_scope;
+       const priority=body.background===true?'background':'normal';
+       const refusals=new Map();
++      let unavailableCandidate=false;
+       const candidate=(name,rank=false)=>{
+         try{
+           assertTarget(repoPolicyFor(payload),name);
+           assertRepoAllowed(name,payload);
+           const snapshot=store.destinationSnapshot(name,jobExecution,payload);
+-          if(snapshot&&(!snapshot.policy.allowed||snapshot.revision!==destinationRevision))return null;
++          if(snapshot&&(!snapshot.policy.allowed||snapshot.revision!==destinationRevision)) {
++            unavailableCandidate=true;
++            return null;
++          }
+           const required=jobExecution==='host'?requiredCapabilities?.filter(x=>ADAPTER_CAPABILITY_NAMES.includes(x)):requiredCapabilities;
+           const adapter=workers.workers.get(name)?.adapter;
+           admitAdapterCapabilities(adapter,required,catalogProfile,{registryQuestions:adapter==='registry-questions-v1'&&
+@@ -2280,7 +2284,10 @@ const adminServer=http.createServer(async(req,res)=>{
+             : store.activeSubscriptions().filter(x=>x.worker===name).map(x=>({subject:x.principal}));
+           // A no-OAuth single local worker needs no remote OAuth registration.
+           if(!principals.length&&!oauth&&workers.workers.size===1)principals.push({subject:'local-principal'});
+-          if(!principals.length)return null;
++          if(!principals.length) {
++            unavailableCandidate=true;
++            return null;
++          }
+           if(!rank)return {worker:name};
+           const forecast=store.admissionAnswer(name,kind,priority,{callerWaiting:body.caller_waiting===true});
+           return {worker:name,free_lanes:store.holdingBreak(name)?0:Math.max(...principals.map(p=>store.freeLanes(p.subject,name,redeliveryLimits.laneCapacity,claimCapacity))),
+@@ -2301,7 +2308,8 @@ const adminServer=http.createServer(async(req,res)=>{
+       const target=continuingSelection&&!legacyContinuing
+         ? resolveContinuingWorker({pin:body.worker,boundTarget:routingBinding,autoAllowed,refusals,
+             candidates:routingBinding?[]:body.worker!==undefined?[candidate(body.worker)].filter(Boolean):
+-              autoAllowed?[...workers.workers.keys()].map(w=>candidate(w,true)).filter(Boolean):[]})
++              autoAllowed?[...workers.workers.keys()].map(w=>candidate(w,true)).filter(Boolean):[],
++            unavailableCandidate})
+         : retry?(body.worker===undefined?storedTarget:submitTarget(workers,body.worker)):submitTarget(workers,body.worker);
+       if(!retry) assertTarget(workers,target??'dot');
+       if(existingRequest) {
+diff --git a/src/workers.mjs b/src/workers.mjs
+--- a/src/workers.mjs
++++ b/src/workers.mjs
+@@ -682,18 +682,24 @@ export function submitTarget(profile,requested) {
+ 
+ // Pure ranking over candidates whose authorization was checked by the owner
+ // route. Capacity is advisory and never overrides a pin or durable binding.
+-export function resolveContinuingWorker({pin,boundTarget,candidates=[],autoAllowed=true,refusals=new Map()}){
++export function resolveContinuingWorker({pin,boundTarget,candidates=[],autoAllowed=true,refusals=new Map(),unavailableCandidate=false}){
++  // Connection and destination checks share one anonymous hint, never a candidate's name or policy.
++  const availabilityHint=unavailableCandidate?'Check that a worker can connect and run this request at an approved destination.':undefined;
+   const fail=(code,message,detail)=>{throw Object.assign(new Error(message),{continuing_selection_code:code,...(detail?{continuing_selection_detail:detail}:{})});};
+   if(boundTarget){
+     if(pin!==undefined&&pin!==boundTarget)fail('continuing_worker_conflict','Use the worker already bound to this continuing job.');
+     return boundTarget;
+   }
+   if(pin!==undefined){
+-    if(!candidates.some(c=>c.worker===pin))fail('no_eligible_worker','The pinned worker is not eligible for this request.',refusals.get(pin));
++    if(!candidates.some(c=>c.worker===pin))fail('no_eligible_worker','The pinned worker is not eligible for this request.',refusals.get(pin)??availabilityHint);
+     return pin;
+   }
+   if(!autoAllowed)fail('worker_pin_required','Select an approved worker for work outside the automatic read-only route.');
+-  if(!candidates.length)fail('no_eligible_worker','No configured worker is currently eligible for this request.',[...refusals].map(([w,m])=>`${w}: ${m}`).join('; ')||undefined);
++  if(!candidates.length){
++    const detail=[...refusals].map(([w,m])=>`${w}: ${m}`);
++    if(availabilityHint)detail.push(availabilityHint);
++    fail('no_eligible_worker','No configured worker is currently eligible for this request.',detail.join('; ')||undefined);
++  }
+   const score=n=>Number.isFinite(n)&&n>=0?n:Infinity;
+   const capacity=n=>Number.isInteger(n)&&n>=0?n:-1;
+   return [...candidates].sort((a,b)=>capacity(b.free_lanes)-capacity(a.free_lanes)||

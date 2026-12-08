@@ -1,0 +1,240 @@
+diff --git a/src/server.mjs b/src/server.mjs
+--- a/src/server.mjs
++++ b/src/server.mjs
+@@ -77,6 +77,7 @@
+ import { createServiceVerifier } from '@tnunamak/gozar';
+ import { acceptsMcpEventStream } from './mcp-sse.mjs';
+ import { sdkHttpExchange, writeSdkHttpExchange, workerHttpResult } from './mcp-sdk-http.mjs';
++import { createWorkerWait } from './worker-wait.mjs';
+ import { sdkDiscovery } from './mcp-sdk-discovery.mjs';
+ 
+ export async function main({protocolServiceAdapters,loopbackOnly=false}={}) {
+@@ -697,6 +698,7 @@
+     claim_id:string,input_offset:{type:'integer',minimum:0,maximum:SCOPED_SOURCE_MAX_BYTES},input_sha256:hashField,
+   });
+ }
++if(batchClaimProfile&&readEnv('DALAN_ENABLE_WAIT_PROBE')==='1') tools.push({name:'wait_for_work',description:'Wait for claimable work without claiming. Defaults to 600 seconds; observations are recorded.',inputSchema:schema({timeout_s:{type:'integer',minimum:1,maximum:3600}})});
+ // Opt-in compatibility catalog only; grant and lease enforcement are unchanged.
+ if(catalogProfile==='legacy-v46') {
+   const names=new Set(['list_pending','claim','get','ack_message','progress','finish',
+@@ -738,7 +740,7 @@
+ const READ={readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:false};
+ const WRITE=idempotentHint=>({readOnlyHint:false,destructiveHint:false,idempotentHint,openWorldHint:false});
+ const toolAnnotations={
+-  list_pending:READ,get:READ,list_files:READ,read_file:READ,workspace_result:READ,t3_thread_list:READ,t3_thread_read:READ,t3_thread_wait:READ,t3_thread_create:WRITE(false),t3_thread_send:WRITE(false),t3_thread_set:WRITE(true),list_tools:READ,call_tool_read:READ,call_tool_write:WRITE(false),
++  list_pending:READ,wait_for_work:{...READ,idempotentHint:false},get:READ,list_files:READ,read_file:READ,workspace_result:READ,t3_thread_list:READ,t3_thread_read:READ,t3_thread_wait:READ,t3_thread_create:WRITE(false),t3_thread_send:WRITE(false),t3_thread_set:WRITE(true),list_tools:READ,call_tool_read:READ,call_tool_write:WRITE(false),
+   claim:WRITE(true),ack_message:WRITE(true),progress:WRITE(false),ask_question:WRITE(true),consume_answer:WRITE(true),finish:WRITE(true),
+   apply_patch:WRITE(false),run_check:WRITE(false),artifact_chunk:WRITE(true),renew_claim:WRITE(true),
+   notify_owner:{...WRITE(false),openWorldHint:true},
+@@ -1087,6 +1089,16 @@
+   const {next,evidence}=describePullOffer({declared:freeSlots,advised:available,free:free_lanes,available,ready:ready.length,handoffSlots});
+   return {free_lanes,ready,available,desired:evidence.effective_worker_slots,next,evidence,gap_wait_ms};
+ }
++const workerWait=createWorkerWait({
++  begin:(worker,session,timeout)=>store.beginWorkerWait(worker,session,timeout),
++  end:(id,reason,held)=>store.endWorkerWait(id,reason,held),
++  stopping:quiescing,
++});
++function workerWaitIds(principal) {
++  if(store.paused())return [];
++  const {next,ready}=batchRoom(principal);
++  return ready.slice(0,Math.min(next,maxBatchPull)).map(row=>row.request_id);
++}
+ function compactPickupEntry(row) {
+   if(row.kind==='message') {
+     const {title,...rest}=row;
+@@ -1966,7 +1978,7 @@
+   // authenticated rotations; do not credit a previous actor by worker label.
+   return [...workers.workers].flatMap(([worker,profile])=>(profile.connections??[]).map(pin=>({...pin,worker})));
+ }
+-async function dispatch(message,principal,signal,callId,onOffer,onReleaseSent) {
++async function dispatch(message,principal,signal,callId,onOffer,onReleaseSent,stillAuthorizedForWait) {
+   const p=message.params??{};
+   switch(message.method) {
+     case 'server/discover': return sdkDiscovery({identity:serverInfo,capabilities:{tools:oauth&&!principal.local&&principal.scopes.has('dalan.read')?{listChanged:true}:{},events:{}},params:p});
+@@ -1987,6 +1999,15 @@
+           const result={content:[{type:'text',text:JSON.stringify(incompatible)}],structuredContent:incompatible,isError:true};
+           return p.name==='claim'?withClaimErrorAdvice(result,p.arguments??{},principal):result;
+         }
++        if(p.name==='wait_for_work'&&toolNames.has(p.name)){
++          validate(p.name,p.arguments??{});
++          if(oauth)needScope(principal,'dalan.work');
++          if(!stillAuthorizedForWait)throw new Error('wait_authorization_unavailable');
++          const session=createHash('sha256').update(JSON.stringify([principal.issuer??null,principal.subject,principal.client_id??null,principal.connection_id??null])).digest('hex');
++          const result=await workerWait.wait({worker:principal.worker,session,timeout_s:p.arguments?.timeout_s,signal,
++            authorized:stillAuthorizedForWait,ready:()=>workerWaitIds(principal)});
++          return {content:[{type:'text',text:JSON.stringify(result)}],isError:false};
++        }
+         const result=batchCapacityReply(p.name,await tool(p.name,p.arguments??{},principal,notifyTools.has(p.name)?p._meta:undefined,signal),principal,callId,onOffer,p.arguments?.free_slots);
+         if(!sealing()&&compatibleReleaseReply(result,signal?.aborted)&&!incompatible){
+           const work=['read_file','apply_patch','run_check'].includes(p.name)&&typeof p.arguments?.claim_id==='string'&&
+@@ -2133,7 +2154,17 @@
+       dispatch:async message=>{
+         if(tracksClaim)outcome.state.claim_boundary='dispatch';
+         try {
+-          const result=await dispatch(message,principal,clientGone.signal,outcome.state.call_id,offer=>res.once('finish',()=>{if(!sealing())phaseTrace.offered(offer);}),mark=>res.once('finish',()=>{try{if(!sealing())mark();}catch{ /* response already committed */ }}));
++          const result=await dispatch(message,principal,clientGone.signal,outcome.state.call_id,offer=>res.once('finish',()=>{if(!sealing())phaseTrace.offered(offer);}),mark=>res.once('finish',()=>{try{if(!sealing())mark();}catch{ /* response already committed */ }}),
++            message.params?.name==='wait_for_work'?async()=>{
++              if(clientGone.signal.aborted)return false;
++              if(!oauth)return principal.local===true;
++              try{
++                const fresh=as?await as.verifyBearer(req.headers.authorization):await verifyBearer(req.headers.authorization,oauth);
++                return fresh.issuer===principal.issuer&&fresh.subject===principal.subject&&
++                  (fresh.client_id??null)===(principal.client_id??null)&&(fresh.connection_id??null)===(principal.connection_id??null)&&
++                  resolveWorker(workers,fresh)===principal.worker&&fresh.scopes.has('dalan.work');
++              }catch{return false;}
++            }:undefined);
+           const frame={jsonrpc:'2.0',id:message.id,result:workerHttpResult(message,req.headers,result)};
+           if(tracksClaim)outcome.state.claim_boundary='sdk_reply_pending';
+           return frame;
+@@ -2569,7 +2600,7 @@
+         if(action==='revoke') { toolRegistry.revoke(body.name,body.worker); return json(res,200,{name:body.name,worker:body.worker,granted:false}); }
+       } catch(error) { if(error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
+     }
+-    if(url.pathname==='/status') return json(res,200,{worker_pull_offers:ownerOfferStatus(),owner_features:{continuing_subagents:1,active_correction:1},worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : workers.workers.size === 1 ? [...workers.workers.keys()][0] : null,...store.status({limits:redeliveryLimits,capacity:claimCapacity}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null});
++    if(url.pathname==='/status') return json(res,200,{worker_pull_offers:ownerOfferStatus(),owner_features:{continuing_subagents:1,active_correction:1},worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : workers.workers.size === 1 ? [...workers.workers.keys()][0] : null,...store.status({limits:redeliveryLimits,capacity:claimCapacity}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,waiting_sessions:workerWait.sessions(),worker_waits:store.workerWaitSummary(),owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null});
+     if(url.pathname==='/metrics'&&req.method==='GET') return json(res,200,lifecycleMetrics(store,{since:url.searchParams.get('since'),laneCapacity:redeliveryLimits.laneCapacity}));
+     if(['/accept','/reject'].includes(url.pathname)&&req.method==='POST') {
+       const requestId=id(body.id); adminOwner(req,requestId);
+diff --git a/src/store.mjs b/src/store.mjs
+--- a/src/store.mjs
++++ b/src/store.mjs
+@@ -1151,6 +1151,14 @@
+         at TEXT NOT NULL
+       ); PRAGMA user_version=75;`);
+       if(version<76) { migrateLocalAttachments(this.db); this.db.exec('PRAGMA user_version=76;'); }
++      // Additive telemetry, in the guarded startup migration transaction; older readers ignore it.
++      this.db.exec(`CREATE TABLE IF NOT EXISTS worker_wait_calls(
++        id INTEGER PRIMARY KEY, worker TEXT NOT NULL, session_id TEXT NOT NULL,
++        started_at TEXT NOT NULL, ended_at TEXT, end_reason TEXT
++          CHECK(end_reason IN ('job_ready','timeout','client_closed','error')),
++        requested_timeout_s INTEGER NOT NULL CHECK(requested_timeout_s BETWEEN 1 AND 3600),
++        held_ms INTEGER
++      ); CREATE INDEX IF NOT EXISTS worker_wait_calls_owner_window ON worker_wait_calls(worker,id);`);
+       setupContinuingEvents(this.db);
+       this.db.exec(`CREATE TABLE IF NOT EXISTS legacy_result_acks(
+         request_id TEXT PRIMARY KEY REFERENCES assignments(request_id) ON DELETE CASCADE,
+@@ -4994,6 +5002,25 @@
+   deliveryAlertPublished(id) { this.db.prepare('UPDATE uncertain_delivery_alerts SET published_at=? WHERE notification_id=? AND published_at IS NULL').run(this.stamp(),id); }
+   eventResult(subscriptionId,status) { this.db.prepare('UPDATE subscriptions SET last_event_2xx_at=CASE WHEN ? BETWEEN 200 AND 299 THEN ? ELSE last_event_2xx_at END,auth_failures=CASE WHEN ? IN (401,403) THEN auth_failures+1 ELSE 0 END WHERE id=?').run(status,this.stamp(),status,subscriptionId); }
+   adopt(id,ownerToken) { return this.transaction(() => { const row=this.db.prepare('SELECT owner_hash FROM assignments WHERE request_id=?').get(id); if(!row) throw new Error('assignment not found'); if(row.owner_hash) throw new Error('request already owned'); this.db.prepare('UPDATE assignments SET owner_hash=? WHERE request_id=?').run(hash(ownerToken),id); return {request_id:id,adopted:true}; }); }
++  beginWorkerWait(worker,session,timeout) {
++    // Mature closed evidence is a sample, not permanent queue history.
++    this.db.prepare(`DELETE FROM worker_wait_calls WHERE
++      (ended_at IS NOT NULL AND id <= (SELECT COALESCE(MAX(id),0)-8192 FROM worker_wait_calls))
++      OR (ended_at IS NULL AND started_at < ?)`).run(iso(this.nowMs()-86400000));
++    return this.db.prepare('INSERT INTO worker_wait_calls(worker,session_id,started_at,requested_timeout_s) VALUES(?,?,?,?)')
++      .run(worker,session,this.stamp(),timeout).lastInsertRowid;
++  }
++  endWorkerWait(id,reason,held) {
++    this.db.prepare('UPDATE worker_wait_calls SET ended_at=?,end_reason=?,held_ms=? WHERE id=? AND ended_at IS NULL')
++      .run(this.stamp(),reason,held,id);
++  }
++  workerWaitSummary() {
++    const max_held_seconds_by_end_reason=this.db.prepare(`SELECT worker,end_reason,MAX(held_ms)/1000.0 AS seconds
++      FROM worker_wait_calls WHERE ended_at IS NOT NULL GROUP BY worker,end_reason ORDER BY worker,end_reason`).all();
++    const calls_by_session=this.db.prepare(`SELECT worker,session_id,COUNT(*) AS calls,SUM(ended_at IS NULL) AS incomplete
++      FROM worker_wait_calls GROUP BY worker,session_id ORDER BY worker,session_id`).all();
++    return {retained_sample:true,max_held_seconds_by_end_reason,calls_by_session};
++  }
+   status({limits=this.limits,capacity=this.capacity}={}) {
+     // Queued counts are live: rows past valid_until are reported as queued_expired, and protocol jobs past retention are
+     // left out, never counted as queue, cap or throttle room.
+diff --git a/src/worker-rewake.test.mjs b/src/worker-rewake.test.mjs
+--- a/src/worker-rewake.test.mjs
++++ b/src/worker-rewake.test.mjs
+@@ -216,3 +216,31 @@
+   assert.equal(f.tick(),1);
+   assert.deepEqual(JSON.parse(f.list().at(-1).body).data,notification.data);
+ });
++
++test('wait probe reports ready and timeout without issuing any grant',async()=>{
++  const {createWorkerWait}=await import('./worker-wait.mjs');
++  let clock=0,ids=['job_ready_fixture'];const observations=[];
++  const w=createWorkerWait({begin:()=>1,end:(...a)=>observations.push(a),ready:()=>ids,mono:()=>clock,sleepFor:async ms=>{clock+=ms;}});
++  const args={worker:'fixture',session:'local-fixture',timeout_s:1,authorized:async()=>true};
++  assert.deepEqual(await w.wait(args),{ready:true,request_ids:['job_ready_fixture']});
++  ids=[];
++  assert.deepEqual(await w.wait(args),{ready:false});
++  assert.deepEqual(observations,[[1,'job_ready',0],[1,'timeout',1000]]);
++  assert.deepEqual(w.sessions(),{});
++});
++
++test('wait probe records disconnected client and releases its only waiting slot',async()=>{
++  const {createWorkerWait}=await import('./worker-wait.mjs');
++  const controller=new AbortController(), observations=[];
++  let clock=0;
++  const w=createWorkerWait({begin:()=>1,end:(...a)=>observations.push(a),ready:()=>[],mono:()=>clock,
++    sleepFor:(_ms,signal)=>new Promise((_,reject)=>signal.addEventListener('abort',()=>reject(Error('closed')),{once:true}))});
++  const args={worker:'fixture',session:'local-fixture',timeout_s:10,signal:controller.signal};
++  const pending=w.wait(args);
++  assert.deepEqual(w.sessions(),{fixture:1});
++  await assert.rejects(w.wait(args),/wait_capacity_unavailable/);
++  clock=375;controller.abort();
++  assert.deepEqual(await pending,{ready:false});
++  assert.deepEqual(observations,[[1,'client_closed',375]]);
++  assert.deepEqual(w.sessions(),{});
++});
+diff --git a/docs/pull-workers.md b/docs/pull-workers.md
+--- a/docs/pull-workers.md
++++ b/docs/pull-workers.md
+@@ -114,3 +114,9 @@
+ Scheduling and hook support vary by product, account and workspace policy. Check the vendor's current documentation and the controls available in the intended account before choosing a pattern. Dalan supplies neither a scheduler nor a worker-start command. Until that account's scheduled or hook-driven path has completed a real job, use the manual pattern above.
+ 
+ More detail: the "Wake signal for hook-driven workers" section of [portable-auth-profile.md](portable-auth-profile.md) and the hook-driven worker example in [scripts/live-trial/README.md](https://github.com/tnunamak/dalan/blob/main/scripts/live-trial/README.md).
++
++### Opt-in worker wait probe
++
++In the batch-pull catalog, set `DALAN_ENABLE_WAIT_PROBE=1` only on an approved test bridge. `wait_for_work` takes `timeout_s` (1–3600, default 600). Ready means the worker has claimable jobs now, not that it holds them; claim normally afterward. An empty result means the wait ended without IDs. The bridge checks eligibility internally every 500 ms while a wait is held and rechecks authority before reporting ready jobs. The client, reverse proxy or hosted run may end earlier than the requested timeout. Use a shorter timeout confirmed in the actual client, and restart/poll with backoff after disconnect.
++
++Operator `dalan status --json` reports `waiting_sessions` (currently open by worker) and `worker_waits` (retained max observed held seconds by reason and counts by hashed connection). No report text, credential, or job ID is stored in wait history. A whole-process loss shows as incomplete in the retained sample, not an invented client close or timeout. Older catalogs do not advertise this opt-in probe.
+diff --git a/src/worker-wait.mjs b/src/worker-wait.mjs
+new file mode 100644
+--- /dev/null
++++ b/src/worker-wait.mjs
+@@ -0,0 +1,45 @@
++import {setTimeout as sleep} from 'node:timers/promises';
++
++export function createWorkerWait({begin,end,ready,stopping=()=>false,mono=()=>performance.now(),sleepFor=(ms,signal)=>sleep(ms,undefined,{signal}),maxOpen=32,pollMs=500}){
++  const active=new Map();
++  return {
++    sessions(){
++      const counts=new Map();
++      for(const worker of active.values())counts.set(worker,(counts.get(worker)??0)+1);
++      return Object.fromEntries(counts);
++    },
++    async wait({worker,session,timeout_s=600,signal,authorized=async()=>false,ready:observe=ready}){
++      if(!Number.isInteger(timeout_s)||timeout_s<1||timeout_s>3600)throw new Error('invalid_wait_timeout');
++      const key=JSON.stringify([worker,session]);
++      if(active.has(key)||active.size>=maxOpen)throw new Error('wait_capacity_unavailable');
++      // Caller already authenticated; revalidate before exposing any queue IDs after a long wait.
++      const started=mono();
++      const row=begin(worker,session,timeout_s);
++      let ending='error';
++      active.set(key,worker);
++      try{
++        for(;;){
++          if(signal?.aborted){ending='client_closed';return {ready:false};}
++          if(stopping())throw new Error('bridge_quiescing');
++          let ids=observe();
++          if(ids.length){
++            if(!await authorized())throw new Error('wait_authorization_lost');
++            if(signal?.aborted){ending='client_closed';return {ready:false};}
++            if(stopping())throw new Error('bridge_quiescing');
++            ids=observe(); // auth can yield; capacity and eligibility may have changed
++            if(ids.length){ending='job_ready';return {ready:true,request_ids:ids};}
++          }
++          const remaining=timeout_s*1000-(mono()-started);
++          if(remaining<=0){ending='timeout';return {ready:false};}
++          await sleepFor(Math.min(pollMs,remaining),signal);
++        }
++      }catch(e){
++        if(signal?.aborted){ending='client_closed';return {ready:false};}
++        throw e;
++      }finally{
++        active.delete(key);
++        end(row,ending,Math.max(0,Math.round(mono()-started)));
++      }
++    },
++  };
++}

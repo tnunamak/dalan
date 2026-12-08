@@ -1,0 +1,13 @@
+diff --git a/README.md b/README.md
+index be3f3fe..c900fbe 100644
+--- a/README.md
++++ b/README.md
+@@ -84,6 +84,8 @@ Read the answer in `report.result` and its outcome in `report.outcome`. A missin
+ 
+ `wait` defaults to 300 seconds. Exit 0 means finished, 3 a question or blocker, 4 cancelled, 5 the worker is on a usage break, and 124 timed out with the job still open. After a nonzero exit, inspect the job with `dalan get` before you continue. Do not submit again only because the wait timed out.
+ 
++Run `dalan cancel REQUEST_ID` to cancel a job you submitted.
++
+ Only after you read a finished answer and find it useful, record your decision:
+ 
+ ```sh

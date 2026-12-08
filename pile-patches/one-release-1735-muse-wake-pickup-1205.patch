@@ -1,0 +1,73 @@
+diff --git a/src/signal.mjs b/src/signal.mjs
+index 35b3955..48e6af0 100644
+--- a/src/signal.mjs
++++ b/src/signal.mjs
+@@ -9,7 +9,6 @@ import { writeAtomic } from './as-files.mjs';
+ // one of the worker's own claims that has gone idle.
+ const PREFIX = '/signal/';
+ const TOKEN = /^[a-f0-9]{64}$/;
+-const CACHE_MS = 10000;
+ const IP_BURST = 3, IP_REFILL_MS = 5000; // about one request per 5 s with a small burst
+ const GLOBAL_PER_MINUTE = 30;
+ const MAX_TRACKED_IPS = 4096;
+@@ -56,14 +55,9 @@ export function createSignal({ dir, store, workerNames, publicUrl, log, now = Da
+     return { url: new URL(`${PREFIX}${token}`, publicUrl).href, worker: name, rotated: !!rotate };
+   }
+ 
+-  const cached = new Map(); // worker -> { at, work }
+-  const work = worker => {
+-    const at = now(), hit = cached.get(worker);
+-    if (hit && at >= hit.at && at - hit.at < CACHE_MS) return hit.work;
+-    const fresh = { at, work: store.hasWakeFor(worker) };
+-    cached.set(worker, fresh);
+-    return fresh.work;
+-  };
++  // A cached false answer immediately before a worker poll can add an entire poll cycle.
++  // Admission below already bounds lookup volume; always observe current queue/lease state.
++  const work = worker => store.hasWakeFor(worker);
+   // Hash both sides so the compare takes the same time for any input length; a worker without a token matches nothing.
+   // Every configured worker is compared, so timing does not reveal which worker matched.
+   const workerFor = given => {
+diff --git a/src/worker-push-status.test.mjs b/src/worker-push-status.test.mjs
+index 058d263..20594b1 100644
+--- a/src/worker-push-status.test.mjs
++++ b/src/worker-push-status.test.mjs
+@@ -6,6 +6,7 @@ import {tmpdir} from 'node:os';
+ import {Store} from './store.mjs';
+ import {formatStatusSummary} from './status-summary.mjs';
+ import {parseWorkers} from './workers.mjs';
++import {createSignal} from './signal.mjs';
+ import {workerPushStatus} from './worker-push-status.mjs';
+ const assignment=request_id=>({schema_version:1,request_id,brief:'Inert status input',inputs:[],execution_scope:'read-only',expected_output:'one observation'});
+ const at=ms=>new Date(ms).toISOString();
+@@ -55,3 +56,30 @@ test('unmanaged route labels the observation without naming a provider failure',
+   assert.equal(s.alert,'queued_without_known_live_push');
+   assert.equal(s.last_verified_at,null);
+ });
++
++test('Muse poll sees freshly queued work even after a nearby false signal', ()=>{
++  const dir=mkdtempSync(join(tmpdir(),'dalan-muse-poll-'));
++  let now=59000; const store=new Store(':memory:',{now:()=>now});
++  try{
++    const s=createSignal({dir,store,workerNames:()=>['dot','muse'],publicUrl:'http://127.0.0.1:1',now:()=>now,log:()=>{}});
++    const url=new URL(s.tokenUrl({worker:'muse'}).url).pathname;
++    const poll=(expected, ip)=>{
++      let status,body;
++      assert.equal(s.handle({url,method:'GET',socket:{remoteAddress:ip}},{writeHead(code){status=code;},end(value){body=value;}}),true);
++      assert.equal(status,200);
++      assert.deepEqual(JSON.parse(body),{work:expected});
++    };
++    poll(false,'127.0.0.1');
++    now+=500;
++    const a={schema_version:1,request_id:'muse_poll_fixture',brief:'inert',inputs:[],
++      execution_scope:'read-only',expected_output:'inert'};
++    store.submit(a,{mode:'none'},'','fixture-owner',false,null,'normal',{},a,null,'muse','worker','worker');
++    assert.equal(store.hasWakeFor('muse'),true);
++    assert.equal(store.hasWakeFor('dot'),false);
++    now+=500;
++    poll(true,'127.0.0.1');
++    store.cancel(a.request_id);
++    now+=500;
++    poll(false,'127.0.0.1');
++  }finally{store.db.close();rmSync(dir,{recursive:true,force:true});}
++});

@@ -1,0 +1,62 @@
+diff --git a/bin/dot-acp-agent.mjs b/bin/dot-acp-agent.mjs
+--- a/bin/dot-acp-agent.mjs
++++ b/bin/dot-acp-agent.mjs
+@@ -424,10 +424,18 @@
+-async function reportPresentPatches(s, say) {
+-  const observed = await detectPresentPatches(s.builds ?? [], s.cwd, {
+-    fetchPatch: b => adminArtifact(P.socket, b.artifact_id, tokenFor(b.rid)),
+-    onError: (b, e) => log(`patch observation for ${b.rid} failed: ${e.message}`),
+-  });
+-  if (!observed.length) return;
+-  s.builds = s.builds.filter(b => !b.observed);
+-  saveSession(s);
+-  await say('agent_message_chunk', `worker: patch for ${observed.join(', ')} matches the working tree; no owner decision recorded.\n\n`);
+-}
++async function reportPresentPatches(s, ctl) {
++  // The detector marks its inputs. Keep persisted entries intact until notify succeeds.
++  const observed = await detectPresentPatches((s.builds ?? []).map(b => ({ ...b })), s.cwd, {
++    fetchPatch: b => adminArtifact(P.socket, b.artifact_id, tokenFor(b.rid)),
++    onError: (b, e) => log(`patch observation for ${b.rid} failed: ${e.message}`),
++  });
++  if (!observed.length) return;
++  ctl.observations.push(observed);
++}
++async function flushPresentPatches(s, ctl, say) {
++  for (const observed of ctl.observations.splice(0)) {
++    if (!currentTurn(s, ctl) || ctl.cancelled) return;
++    if (!await say('agent_message_chunk', `worker: patch for ${observed.join(', ')} matches the working tree; no owner decision recorded.\n\n`)) return;
++    if (!currentTurn(s, ctl)) return;
++    s.builds = (s.builds ?? []).filter(b => !observed.includes(b.rid));
++    saveSession(s);
++  }
++}
+@@ -636,1 +644,1 @@
+-    for (const [type, message] of ctl.observations.splice(0)) await say(type, message);
++    await flushPresentPatches(s, ctl, say);
+@@ -781,6 +789,11 @@
+-async function relayProgress(s, ctl, say, row) {
+-  const progress = row.progress ?? [];
+-  for (const event of progress.slice(ctl.pending.progress_count ?? 0)) await say('agent_message_chunk', `${event.note}\n\n`);
+-  ctl.pending.progress_count = progress.length;
+-  publishPending(s, ctl);
+-}
++async function relayProgress(s, ctl, say, row) {
++  const progress = row.progress ?? [];
++  const pending = ctl.pending;
++  for (let i = pending.progress_count ?? 0; i < progress.length; i++) {
++    if (!currentTurn(s, ctl) || ctl.cancelled || ctl.pending !== pending) return;
++    if (!await say('agent_message_chunk', `${progress[i].note}\n\n`)) return;
++    if (!currentTurn(s, ctl) || ctl.pending !== pending) return;
++    pending.progress_count = i + 1;
++    publishPending(s, ctl);
++  }
++}
+@@ -921,1 +934,1 @@
+-    const say = (type, text) => !currentTurn(s, ctl) ? Promise.resolve() : client.notify(acp.methods.client.session.update, { sessionId: s.id, update: { sessionUpdate: type, content: { type: 'text', text } } }).catch(() => {});
++    const say = (type, text) => !currentTurn(s, ctl) ? Promise.resolve(false) : client.notify(acp.methods.client.session.update, { sessionId: s.id, update: { sessionUpdate: type, content: { type: 'text', text } } }).then(() => true, () => false);
+@@ -1016,1 +1029,1 @@
+-      await reportPresentPatches(s, async (type, message) => { ctl.observations.push([type, message]); });
++      await reportPresentPatches(s, ctl);
+@@ -1031,1 +1044,1 @@
+-        for (const [type, message] of ctl.observations.splice(0)) await say(type, message);
++        await flushPresentPatches(s, ctl, say);

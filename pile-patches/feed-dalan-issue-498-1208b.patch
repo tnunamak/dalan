@@ -1,0 +1,63 @@
+diff --git a/scripts/destination-revision-admission-e2e.mjs b/scripts/destination-revision-admission-e2e.mjs
+index 09daade..b682c11 100644
+--- a/scripts/destination-revision-admission-e2e.mjs
++++ b/scripts/destination-revision-admission-e2e.mjs
+@@ -95,6 +95,30 @@ try {
+   secret=fs.readFileSync(path.join(config,'env'),'utf8').match(/BRIDGE_PATH_SECRET=(.+)/)[1];
+   db=new DatabaseSync(path.join(data,'bridge.db'),{readOnly:true});
+ 
++  // Exercise the private continuing-offer eligibility path before any worker connects.
++  const refusalDetails={
++    alpha:'The worker destination is not approved for this request.',
++    legacy:'No active worker connection is available.',
++  };
++  for(const worker of ['alpha','legacy',undefined]) {
++    const intent=assignment('req_http_continuing_refusal_'+(worker??'auto'));
++    const owner='owner-'+intent.request_id;
++    const denied=await admin('/submit',{
++      assignment:intent,execution:'none',delivery:'none',owner_token:owner,
++      subagent_id:'sg_'+randomUUID().replaceAll('-',''),continuing_worker_selection:true,
++      ...(worker===undefined?{}:{worker}),
++    },owner);
++    assert.equal(denied.status,400,JSON.stringify(denied));
++    assert.equal(denied.body.code,'no_eligible_worker');
++    assert.equal(denied.body.selected_worker,null);
++    if(worker===undefined) {
++      assert.deepEqual(denied.body.detail?.split('; ').sort(),
++        Object.entries(refusalDetails).map(([name,detail])=>name+': '+detail).sort());
++    } else assert.equal(denied.body.detail,refusalDetails[worker]);
++    assert.equal(count('assignments',intent.request_id),0);
++    assert.equal(count('notifications',intent.request_id),0);
++  }
++
+   const positive=assignment('req_http_destination_positive'),A=await accepted(positive);
+   const assertNoActor=value=>{
+     if(!value||typeof value!=='object')return;
+diff --git a/src/server.mjs b/src/server.mjs
+index ae46c2f..8eede9e 100644
+--- a/src/server.mjs
++++ b/src/server.mjs
+@@ -2281,7 +2281,10 @@ const adminServer=http.createServer(async(req,res)=>{
+           assertTarget(repoPolicyFor(payload),name);
+           assertRepoAllowed(name,payload);
+           const snapshot=store.destinationSnapshot(name,jobExecution,payload);
+-          if(snapshot&&(!snapshot.policy.allowed||snapshot.revision!==destinationRevision))return null;
++          if(snapshot&&(!snapshot.policy.allowed||snapshot.revision!==destinationRevision)) {
++            refusals.set(name,'The worker destination is not approved for this request.');
++            return null;
++          }
+           const required=jobExecution==='host'?requiredCapabilities?.filter(x=>ADAPTER_CAPABILITY_NAMES.includes(x)):requiredCapabilities;
+           const adapter=workers.workers.get(name)?.adapter;
+           admitAdapterCapabilities(adapter,required,catalogProfile,{registryQuestions:adapter==='registry-questions-v1'&&
+@@ -2293,7 +2296,10 @@ const adminServer=http.createServer(async(req,res)=>{
+             : store.activeSubscriptions().filter(x=>x.worker===name).map(x=>({subject:x.principal}));
+           // A no-OAuth single local worker needs no remote OAuth registration.
+           if(!principals.length&&!oauth&&workers.workers.size===1)principals.push({subject:'local-principal'});
+-          if(!principals.length)return null;
++          if(!principals.length) {
++            refusals.set(name,'No active worker connection is available.');
++            return null;
++          }
+           if(!rank)return {worker:name};
+           const forecast=store.admissionAnswer(name,kind,priority,{callerWaiting:body.caller_waiting===true});
+           return {worker:name,free_lanes:store.holdingBreak(name)?0:Math.max(...principals.map(p=>store.freeLanes(p.subject,name,redeliveryLimits.laneCapacity,claimCapacity))),

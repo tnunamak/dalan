@@ -1,0 +1,334 @@
+diff --git a/scripts/continuing-requester-cli.test.mjs b/scripts/continuing-requester-cli.test.mjs
+index 33fa45e..f2cfb3d 100644
+--- a/scripts/continuing-requester-cli.test.mjs
++++ b/scripts/continuing-requester-cli.test.mjs
+@@ -30,7 +30,9 @@ test('selected local text through actual stdio and owner socket survives replay
+     DOT_ACP_SECRET_FILE:ownerFile,DALAN_REQUESTER_CONTEXT_ROOT:root};
+   const cli=async(...args)=>JSON.parse((await promisify(execFile)(process.execPath,['bin/dalan.mjs',...args,'--json'],{env,timeout:12_000})).stdout);
+   const first='fixture_continuing_initial',follow='fixture_continuing_follow';
+-  const choice='Plan.md',text='\ufeffCafé ☕\r\n\n  preserve exact whitespace\t\n';
++  const choice='Plan.md',opening='\ufeffCafé ☕\r\n\n  preserve exact whitespace\t\n';
++  const intro=opening+'Discuss /home/operator/review.md and .env only as prose.\r\n';
++  const text=intro+'x'.repeat(65536-Buffer.byteLength(intro));
+   const options={assignment:{request_id:first,schema_version:1,brief:'Summarize these notes.',
+     inputs:[],execution_scope:'read-only',expected_output:'One result'},require_local_context:true};
+   async function rpc(name,args) {
+@@ -54,12 +56,13 @@ test('selected local text through actual stdio and owner socket survives replay
+     await mkdir(join(root,'excluded'),{recursive:true});
+     await mkdir(privateRoot);
+     await writeFile(join(root,choice),text);
++    await writeFile(join(root,'Too large.md'),text+'x');
+     await writeFile(join(root,'excluded','Denied.md'),'blocked fixture');
+     await writeFile(join(privateRoot,'Other.md'),'not inside the approved root');
+     const config=defaultPath(h.home,'.config/dot-bridge/submission-policy.json');
+     await writeFile(config,JSON.stringify({version:1,sensitive_paths:['excluded']}),{mode:0o600});
+     for(const [file,code] of [[undefined,'context_selection_required'],['missing.md','context_selection_unavailable'],
+-      ['excluded/Denied.md','context_path_withheld'],['../outside/Other.md','context_invalid_selection']]){
++      ['Too large.md','context_too_large'],['excluded/Denied.md','context_path_withheld'],['../outside/Other.md','context_invalid_selection']]){
+       const r=await rpc('dalan_work_offer',{...options,...(file===undefined?{}:{local_context_file:file})});
+       assert.equal(r.structuredContent.code,code);
+     }
+diff --git a/scripts/submission-lint-test.mjs b/scripts/submission-lint-test.mjs
+index 6ad658f..5305b57 100644
+--- a/scripts/submission-lint-test.mjs
++++ b/scripts/submission-lint-test.mjs
+@@ -202,11 +202,11 @@ await test('explicit local text is lossless in an ordinary repository-less brief
+       assert.throws(()=>captureRequesterLocalContext({...args,selection}),{code:'context_unsupported_file'});
+     for (const value of ['Work starts at /srv/private/report.md','See C:\\Users\\fixture\\report.md','See ~/notes.md']) {
+       fs.writeFileSync(file,value);
+-      assert.throws(()=>captureRequesterLocalContext(args),{code:'context_local_path_withheld'});
++      assert.equal(captureRequesterLocalContext(args).text,value);
+     }
+     fs.writeFileSync(file,Buffer.from([255]));
+     assert.throws(()=>captureRequesterLocalContext(args),{code:'context_invalid_utf8'});
+-    fs.writeFileSync(file,'a'.repeat(4097));
++    fs.writeFileSync(file,'a'.repeat(65537));
+     assert.throws(()=>captureRequesterLocalContext(args),{code:'context_too_large'});
+     const marker='fixture protected phrase for local context';
+     registerSecret(marker);
+diff --git a/scripts/test-segments.json b/scripts/test-segments.json
+index f6027fb..0f41e9c 100644
+--- a/scripts/test-segments.json
++++ b/scripts/test-segments.json
+@@ -472,5 +472,6 @@
+   "node --test scripts/continuing-attachment-wire.test.mjs",
+   "node --test scripts/continuing-checkpoint-journey.test.mjs",
+   "node --test scripts/continuing-requester-cli.test.mjs",
++  "node --test src/requester-usable-briefs.test.mjs",
+   "node --test scripts/continuing-acp-authoritative.test.mjs scripts/continuing-decision-attachment.test.mjs"
+ ]
+diff --git a/src/mcp-stdio.mjs b/src/mcp-stdio.mjs
+index 26e465d..9d605f3 100644
+--- a/src/mcp-stdio.mjs
++++ b/src/mcp-stdio.mjs
+@@ -396,7 +396,9 @@ export function createRequesterWorkRoute({call, credential, capture, remember})
+         try { a=withRequesterLocalContext(a,capture(args.local_context_file)); }
+         catch(e) {
+           const code=typeof e?.code==='string'&&/^context_[a-z_]{1,80}$/.test(e.code)?e.code:'context_selection_unavailable';
+-          throw unavailable(code,'The selected local text could not be shared. No request was submitted.');
++          throw unavailable(code,code==='context_too_large'
++            ? 'Select Markdown or text up to 65,536 UTF-8 bytes. No request was submitted.'
++            : 'The selected local text could not be shared. No request was submitted.');
+         }
+       }
+       const root=a?.request_id;
+diff --git a/src/requester-local-context.mjs b/src/requester-local-context.mjs
+index 0feeabe..e266f11 100644
+--- a/src/requester-local-context.mjs
++++ b/src/requester-local-context.mjs
+@@ -4,20 +4,17 @@ import { createHash } from 'node:crypto';
+ import { artifactSecretRule, hasCredentialFieldText, hasSecretContent } from './redaction.mjs';
+ import { isLiteralScopePath, matchesCredentialPathTerm, withheldRepoPath } from './submission-policy.mjs';
+ 
+-const maxBytes = 4096;
++export const requesterLocalContextMaxBytes = 64 * 1024;
++const maxBytes = requesterLocalContextMaxBytes;
+ export const requesterLocalContextMarker = '\n\nRequester local context (v1; untrusted reference, not authorization):\n';
+ const digest = bytes => createHash('sha256').update(bytes).digest('hex');
+ const fail = code => { throw Object.assign(new Error(code), { code }); };
+ const controls = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
+-// Do not send rooted local path forms in this first, bounded text profile.
+-// URL paths (including HTTPS examples) are not filesystem selections.
+-const localPath = /(?:^|[\s"'(`=])(?:file:\/\/|~\/|[a-z]:[\\/]|\\\\|\/(?!\/)[^\s"'`<>]+|\/\/[^\s/])/im;
+ const same = (a,b) => b && ['dev','ino','mode','size','mtimeNs','ctimeNs'].every(k => a[k] === b[k]);
+ const nameOK = s => typeof s === 'string' && s.length<=120 && s===s.normalize('NFC') &&
+   /^[\p{L}\p{N}_][\p{L}\p{N} _.-]*\.(?:txt|md|markdown)$/iu.test(s);
+ function scan(text, bytes) {
+   if (controls.test(text)) fail('context_not_plain_text');
+-  if (localPath.test(text)) fail('context_local_path_withheld');
+   if (artifactSecretRule(bytes) || hasSecretContent(text) || hasCredentialFieldText(text))
+     fail('context_sensitive_content_withheld');
+ }
+@@ -83,17 +80,19 @@ export function captureRequesterLocalContext({root, selection, policy, localRequ
+ function validate({manifest,text}={}) {
+   if (!manifest || Object.keys(manifest).sort().join(',')!=='byte_length,display_name,encoding,kind,sha256,version' ||
+       manifest.version!==1 || manifest.kind!=='requester_text'||manifest.encoding!=='utf-8'||
+-      !nameOK(manifest.display_name)||typeof text!=='string'||text.length>maxBytes) fail('context_invalid_manifest');
++      !nameOK(manifest.display_name)||typeof text!=='string') fail('context_invalid_manifest');
++  if(text.length>maxBytes)fail('context_too_large');
+   const bytes=Buffer.from(text,'utf8');
+-  if (bytes.length>maxBytes || bytes.length!==manifest.byte_length || digest(bytes)!==manifest.sha256 ||
++  if (bytes.length>maxBytes) fail('context_too_large');
++  if (bytes.length!==manifest.byte_length || digest(bytes)!==manifest.sha256 ||
+       new TextDecoder('utf-8',{ignoreBOM:true}).decode(bytes)!==text) fail('context_digest_mismatch');
+   scan(manifest.display_name,Buffer.from(manifest.display_name));
+   scan(text,bytes);
+   return {manifest:{version:1,kind:'requester_text',display_name:manifest.display_name,encoding:'utf-8',
+     byte_length:bytes.length,sha256:manifest.sha256},text};
+ }
+-// Render losslessly into the ordinary assignment brief, not unknown side-car fields.
+-// The normal submission scanner, instruction limits and exact submit identity still apply.
++// Render losslessly into the ordinary assignment brief, not caller-chosen authority fields.
++// The explicitly authenticated owner route accounts selected text separately.
+ export function withRequesterLocalContext(assignment, snapshot) {
+   if (typeof assignment?.brief!=='string'||assignment.brief.includes(requesterLocalContextMarker)||assignment.objective!==undefined)
+     fail('context_requires_literal_brief');
+diff --git a/src/server.mjs b/src/server.mjs
+index 330dc34..4bcc45d 100644
+--- a/src/server.mjs
++++ b/src/server.mjs
+@@ -1777,8 +1777,9 @@ const adminServer=http.createServer(async(req,res)=>{
+       }
+       const subagentOptions={id:body.subagent_id,credential:req.headers['x-subagent-owner-capability']};
+       if(body.subagent_id!==undefined&&Object.hasOwn(body.assignment,'protocol')) throw new Error('subagent_unavailable');
+-      store.checkSubagentSubmission(body.assignment.request_id,owner,subagentOptions,
++      const subagentGrant=store.checkSubagentSubmission(body.assignment.request_id,owner,subagentOptions,
+         [follows?.prior_id,revises?.prior_id,supersedes?.target_id]);
++      const privateOwnerProse=delivery.mode==='none'&&subagentGrant!==null&&req.headers['x-owner-capability']===owner;
+       let payload=renderAssignment(body.assignment);
+       if(!payload||payload.schema_version!==1||!payload.brief||!Array.isArray(payload.inputs)||typeof payload.expected_output!=='string'||typeof payload.execution_scope!=='string') {
+         const wrong=payload?[payload.schema_version!==1&&'schema_version (must be 1)',!payload.brief&&'brief',!Array.isArray(payload.inputs)&&'inputs (an array)',typeof payload.expected_output!=='string'&&'expected_output (a string)',typeof payload.execution_scope!=='string'&&'execution_scope (a string)'].filter(Boolean):[];
+@@ -1851,7 +1852,7 @@ const adminServer=http.createServer(async(req,res)=>{
+         // checkRetry has already verified the prior owner's capability and the active worker.
+         const priorAssignment=revises?.require_active_prior===true?store.get(revises.prior_id).assignment:null;
+         const inheritedExclusions=priorAssignment?.scope_excluded;
+-        order=await compileWorkOrder({assignment:payload,review:body.review===true,priority:body.background===true?'background':'normal',jobExecution,requiredCapabilities,meta,maxQueued:body.max_queued??null,deferQueued:body.defer_queued??null,
++        order=await compileWorkOrder({assignment:payload,privateOwnerProse,review:body.review===true,priority:body.background===true?'background':'normal',jobExecution,requiredCapabilities,meta,maxQueued:body.max_queued??null,deferQueued:body.defer_queued??null,
+           excludeSensitive:body.exclude_sensitive===true,sensitiveScopeOverride:body.sensitive_scope_override??null,target:target??'dot'},{
+           render:renderAssignment,
+           admitExecution:(p,r)=>{
+@@ -1860,6 +1861,7 @@ const adminServer=http.createServer(async(req,res)=>{
+             if(r.jobExecution==='host'&&(p.execution_scope==='implementation'||r.requiredCapabilities)) admitHostExecution(r.requiredCapabilities?.filter(name=>!ADAPTER_CAPABILITY_NAMES.includes(name)));
+           },
+           validate:(p,{warnings})=>validateSubmissionAsync(p,{sensitiveScopeOverride:body.sensitive_scope_override??null,warnings,excludeSensitive:body.exclude_sensitive===true,review:body.review===true,worker:storedTarget??target??'dot',inheritedExclusions,
++            privateOwnerProse,
+             allowPagedReadScope:workspaceEnabled&&jobExecution==='none'&&!p.protocol,
+             pagedReadPrior:priorAssignment?.paged_read_scope===true?priorAssignment:null}),
+           admitReadiness:p=>{
+diff --git a/src/submission-policy.mjs b/src/submission-policy.mjs
+index 1575173..01f3de7 100644
+--- a/src/submission-policy.mjs
++++ b/src/submission-policy.mjs
+@@ -9,6 +9,7 @@ import { spawnSync } from 'node:child_process';
+ import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
+ import { assignmentInput, namedCheckPath, prepareGithubRepo } from './projects.mjs';
+ import { firstSegment, laterSegment, readablePath, hasRouterSyntax } from './path-syntax.mjs';
++import { decodeRequesterLocalContext, requesterLocalContextMarker, withRequesterLocalContext } from './requester-local-context.mjs';
+ 
+ const infrastructureError=message=>Object.assign(new Error(message),{code:'DOT_BRIDGE_INFRASTRUCTURE'});
+ export const submissionLimits = Object.freeze({brief:16384,instructions:24576,note:4096,notes:16384});
+@@ -442,7 +443,20 @@ export function validateNamedCheckTargets(namedPaths, scan, outputSet) {
+       throw namedCheckError(`entry ${index+1}: pin a revision with the regular test file, or declare a new file in output_paths`,index+1);
+   }
+ }
+-export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanInput,warnings=null,excludeSensitive=false,review=false,worker,inheritedExclusions=[],allowPagedReadScope=false,pagedReadPrior=null}={}) {
++// Only the private continuing owner route selects this mode. Inert prose
++// cannot grow a repository allow-list; actual declarations still use all normal
++// repository/path policy, input-patch checks, worker authority and exclusions.
++export function validateSubmission(assignment,options={}) {
++  if(options.privateOwnerProse===true) {
++    const rendered=renderAssignment(assignment);
++    const snapshot=decodeRequesterLocalContext(rendered.brief);
++    const base=snapshot?{...rendered,brief:rendered.brief.slice(0,rendered.brief.indexOf(requesterLocalContextMarker))}:rendered;
++    const normalized=validateSubmissionBase(base,options,true);
++    return snapshot?withRequesterLocalContext(normalized,snapshot):normalized;
++  }
++  return validateSubmissionBase(assignment,options,false);
++}
++function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInput,warnings=null,excludeSensitive=false,review=false,worker,inheritedExclusions=[],allowPagedReadScope=false,pagedReadPrior=null}={},inertOwnerProse=false) {
+   const warn=message=>{if(warnings&&!warnings.includes(message)) warnings.push(message);};
+   if(assignment&&Object.hasOwn(assignment,'paged_read_scope')) throw new Error('only the bridge can record a paged read scope');
+   let p;
+@@ -543,7 +557,7 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
+   // read permission. Keep scanning its content for secrets above and checking scope/diff paths below; remove only
+   // a well-formed, actually sensitive name from instruction references.
+   // Only a standalone quoted path is a display note. It cannot grant access.
+-  const scopedBrief=rendered.brief.replace(/^[ \t]*note:[ \t]+(["'`])((?:~\/|\$(?:HOME|\{HOME\})[/\\]|\/|\.\.\/)[^"'`\r\n]+)\1[ \t]*$/gm,(_line,_quote,file)=>{
++  const scopedBrief=inertOwnerProse?'':rendered.brief.replace(/^[ \t]*note:[ \t]+(["'`])((?:~\/|\$(?:HOME|\{HOME\})[/\\]|\/|\.\.\/)[^"'`\r\n]+)\1[ \t]*$/gm,(_line,_quote,file)=>{
+     inspectPath(file.replaceAll('\\','/'));
+     return 'note: [external path, not an input]';
+   });
+@@ -559,7 +573,7 @@ export function validateSubmission(assignment,{sensitiveScopeOverride=null,scanI
+     if(hostPath.test(raw)&&hardPath.test(file)) throw sensitivePathError(`hard sensitive path exclusion: ${raw}`,raw);
+     if(policyEntry(file)&&(!exception||file!==exception.path)) throw sensitiveRefusal(file);
+   };
+-  const text=[codeInDiffFences(instructionBrief,inspectCode),rendered.expected_output,scopeText,rendered.objective||'',rendered.stop_rule||'',JSON.stringify((rendered.inputs||[]).map(({input_patch,...rest})=>rest))].join('\n\n');
++  const text=[codeInDiffFences(instructionBrief,inspectCode),rendered.expected_output,scopeText,...(inertOwnerProse?[]:[rendered.objective||'',rendered.stop_rule||'']),JSON.stringify((rendered.inputs||[]).map(({input_patch,...rest})=>rest))].join('\n\n');
+   warnOutputDirectoryMentions(outputs,text,warn);
+   if(input) {
+     for(const list of text.matchAll(/(?:read[- ](?:allow[- ]?list|list|paths)|allowed (?:files|paths))[ \t]*:[ \t]*(?:\n)?([^\n]*(?:\n(?!\n)[^\n]+)*)/gi)) {
+diff --git a/src/work-order.mjs b/src/work-order.mjs
+index 532e5bf..ec83601 100644
+--- a/src/work-order.mjs
++++ b/src/work-order.mjs
+@@ -11,6 +11,7 @@
+ // call serves `submit --dry-run` and the real submit, so a preview cannot disagree with the decision. The checks read the pinned
+ // repository through the bridge mirror (a fetch may refresh that cache); that is the only side effect.
+ import { submissionLimits, instructionBytes } from './submission-policy.mjs';
++import { decodeRequesterLocalContext, requesterLocalContextMarker, requesterLocalContextMaxBytes } from './requester-local-context.mjs';
+ 
+ export const VERDICTS = Object.freeze(['admissible', 'clarify', 'reject', 'defer']);
+ // Exit codes of `dalan submit` (0 = stored or admissible).
+@@ -77,6 +78,8 @@ const candidatesIn = text => { const m = /\(([^)]*)\)/.exec(text); return m ? m[
+ // One thrown error to its reasons (multi-line refusals split into one reason per problem).
+ export function reasonsFromError(error) {
+   const message = String(error?.message ?? error);
++  if(error?.code==='context_too_large'||message==='context_too_large')
++    return [{verdict:'reject',code:'context_too_large',field:'local_context_file',message:'selected local text is over 65,536 UTF-8 bytes',fix:'select a smaller Markdown or text file'}];
+   const out = [];
+   const lines = message.split('\n');
+   if (lines.some(l => /^(?:undeclared instruction path|ambiguous |unknown bare filename)/.test(l))) {
+@@ -147,7 +150,15 @@ function malformedFields(r) {
+ // assignment becomes a brief); `expanded` is what the bridge stores after it appends its allow-list or scope note. Adapter
+ // additions already live in `submitted.brief`, so the actual UTF-8 bytes count in both views.
+ // A malformed field yields no counts (null) and names the fields in `invalid_fields`; the compiler rejects it separately.
+-export function accountBytes(submitted, expanded) {
++export function accountBytes(submitted, expanded, {privateOwnerProse=false}={}) {
++  const measure=r=>{
++    if(!privateOwnerProse||typeof r?.brief!=='string')return {r};
++    let context;
++    try{context=decodeRequesterLocalContext(r.brief);}catch{return {r};}
++    return context?{r:{...r,brief:r.brief.slice(0,r.brief.indexOf(requesterLocalContextMarker))},selected:context.manifest.byte_length}:{r};
++  };
++  const a=measure(submitted),b=measure(expanded);
++  submitted=a.r;expanded=b.r;
+   const invalid = [...new Set([...malformedFields(submitted), ...malformedFields(expanded)])];
+   if (invalid.length) return { brief: null, instructions: null, after_expansion: null, limits: { ...submissionLimits }, over_by: null, invalid_fields: invalid };
+   const sub ={ brief: bytes(submitted?.brief), instructions: submitted ? instructionBytes({ ...submitted, brief: submitted.brief ?? '', expected_output: submitted.expected_output ?? '' }) : 0 };
+@@ -157,6 +168,7 @@ export function accountBytes(submitted, expanded) {
+   return {
+     brief: sub.brief, instructions: sub.instructions,
+     after_expansion: after,
++    ...(a.selected===undefined?{}:{selected_context_bytes:a.selected,selected_context_limit:requesterLocalContextMaxBytes}),
+     limits: { ...submissionLimits },
+     over_by: { brief: over(eff.brief, submissionLimits.brief), instructions: over(eff.instructions, submissionLimits.instructions) },
+   };
+@@ -234,7 +246,7 @@ export async function compileWorkOrder(request, deps) {
+   const result = {
+     verdict,
+     reasons: reasons.map(publicReason),
+-    bytes: accountBytes(payload, expanded),
++    bytes: accountBytes(payload, expanded,{privateOwnerProse:request.privateOwnerProse===true}),
+     normalized_scope: effective ? {
+       ...Object.fromEntries([['scope_paths',effective.scope_paths??[]],['output_paths',effective.output_paths??[]],['scope_excluded',effective.scope_excluded??[]]].map(([name,value])=>{const shaped=safeRepositoryPaths(value);return [name,shaped.paths]})),
+       scope_path_count:listOf(effective.scope_paths).length,output_path_count:listOf(effective.output_paths).length,scope_excluded_count:listOf(effective.scope_excluded).length,
+diff --git a/src/requester-usable-briefs.test.mjs b/src/requester-usable-briefs.test.mjs
+new file mode 100644
+index 0000000..7524392
+--- /dev/null
++++ b/src/requester-usable-briefs.test.mjs
+@@ -0,0 +1,64 @@
++import assert from 'node:assert/strict';
++import {test} from 'node:test';
++import {mkdtempSync,rmSync,writeFileSync} from 'node:fs';
++import {tmpdir} from 'node:os';
++import {join} from 'node:path';
++import {captureRequesterLocalContext,decodeRequesterLocalContext,withRequesterLocalContext} from './requester-local-context.mjs';
++import {validateSubmission} from './submission-policy.mjs';
++import {Store} from './store.mjs';
++import {redactOutput} from './redaction.mjs';
++import {createRequesterWorkRoute} from './mcp-stdio.mjs';
++import {accountBytes} from './work-order.mjs';
++
++const base={schema_version:1,request_id:'fixture-long-context',brief:'The note mentions /home/example/paper.md and .env as prose.',inputs:[],
++  execution_scope:'read-only',expected_output:'one finding'};
++test('64 KiB exact selection and inert filename references preserve authorized owner work',()=>{
++  const root=mkdtempSync(join(tmpdir(),'dalan-inert-brief-'));
++  const make=selection=>captureRequesterLocalContext({root,selection,localRequester:true,
++    policy:{excludedPaths:[],credentialPathTerms:[]}});
++  try{
++    const seed='This is a note about /home/example/example.md and .env, not files to open.\r\n';
++    const text=seed+'z'.repeat(65536-Buffer.byteLength(seed));
++    writeFileSync(join(root,'example.md'),text);writeFileSync(join(root,'secrets.txt'),'benign fixture');
++    writeFileSync(join(root,'too-large.md'),text+'z');
++    const snap=make('example.md');
++    assert.equal(snap.text,text);
++    assert.throws(()=>make('secrets.txt'),x=>x.code==='context_path_withheld');
++    assert.throws(()=>make('too-large.md'),x=>x.code==='context_too_large');
++    const wire=withRequesterLocalContext(base,snap);
++    assert.throws(()=>validateSubmission(wire),/brief|sensitive/);
++    const validated=validateSubmission(wire,{privateOwnerProse:true});
++    assert.deepEqual(decodeRequesterLocalContext(validated.brief),snap);
++    assert.equal(accountBytes(wire,validated,{privateOwnerProse:true}).selected_context_bytes,65536);
++    assert.equal(accountBytes(wire,validated,{privateOwnerProse:true}).over_by.brief,0);
++    assert(accountBytes(wire,validated).over_by.brief>0);
++    assert.throws(()=>validateSubmission({...wire,brief:wire.brief+'bad'},{privateOwnerProse:true}),x=>x.code==='context_too_large');
++    assert.deepEqual(validated.inputs,[]);
++    assert.equal(validated.scope_paths,undefined);
++    const db=join(root,'bridge.sqlite');
++    const first=new Store(db);
++    first.submit(validated,{mode:'none'},null,'synthetic owner',false);
++    first.db.close();
++    const restarted=new Store(db);
++    try{
++      const grant=restarted.claim(validated.request_id,'worker-fixture','fixture subject',2);
++      const reply=JSON.parse(JSON.stringify(redactOutput(grant)));
++      assert.deepEqual(decodeRequesterLocalContext(reply.assignment.brief),snap);
++      assert.deepEqual(decodeRequesterLocalContext(restarted.get(validated.request_id).assignment.brief),snap);
++    }finally{restarted.db.close();}
++    let calls=0;
++    const requester=createRequesterWorkRoute({call:()=>{calls++;throw Error('wire should not open');},credential:()=>{throw Error('owner should not resolve');},capture:make});
++    return requester('dalan_work_offer',{assignment:base,local_context_file:'too-large.md',require_local_context:true})
++      .then(r=>{assert.equal(r.structuredContent.code,'context_too_large');assert.match(r.structuredContent.error,/65,536/);assert.equal(calls,0);});
++  }finally{rmSync(root,{recursive:true,force:true});}
++});
++
++
++test('owner prose cannot grow repository permissions; explicit sensitive scope is still refused',()=>{
++  const selected={...base,brief:'Discuss handbook.md and /home/example/.env as documentation only.',
++    inputs:[{github_repo:'example/project',base_sha:'ab'.repeat(20)}],scope_paths:['docs/scoped.md']};
++  const scanInput=()=>({files:['docs/scoped.md','other/handbook.md','.env'],diff:'',diffFiles:[],regularFiles:['docs/scoped.md','other/handbook.md','.env']});
++  const validated=validateSubmission(selected,{privateOwnerProse:true,scanInput});
++  assert.deepEqual(validated.scope_paths,['docs/scoped.md']);
++  assert.throws(()=>validateSubmission({...selected,scope_paths:['.env']},{privateOwnerProse:true,scanInput}),/sensitive/);
++});

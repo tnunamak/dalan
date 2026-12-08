@@ -1,0 +1,93 @@
+diff --git a/scripts/catalog-profile-test.mjs b/scripts/catalog-profile-test.mjs
+--- a/scripts/catalog-profile-test.mjs
++++ b/scripts/catalog-profile-test.mjs
+@@ -76,9 +76,9 @@
+     .map(([name,tools])=>[name,createHash('sha256').update(encode(tools)).digest('hex')]));
+   console.log('native tools/list',JSON.stringify(catalogHashes));
+   assert.deepEqual(catalogHashes,{
+-    stable:'eff759742ca7080bd12dcdc73835ec0bb17a2d2d92a16cc114208fc577cf237c',
+-    questions:'0dbcf86f4694c0ad196d9166b43056085f38a704a0b9206fb5c6f1dfece60960',
+-    batch:'f3a699f4a64b725a4f71db8339105df0821d8e712ea824e69fda818eb286db6c',
++    stable:'566e52e16c2d99c1b71a798999623e88593a0c319170d8e8839f2545e9955967',
++    questions:'92d0b1463853cd7a569d7e39b6ae625fdbcb38c461bb882d02098610361e5bc9',
++    batch:'3831db0a44cef061ede33884762e70d2e9f893a7f806763aad1e1952474bfb13',
+   });
+   const strict=await start('protocol-v0'),strictCatalog=await snapshot(strict);
+   assert(strictCatalog.tools.tools.some(tool=>tool.name==='renew_claim'));
+diff --git a/scripts/fixtures/catalog.golden.json b/scripts/fixtures/catalog.golden.json
+--- a/scripts/fixtures/catalog.golden.json
++++ b/scripts/fixtures/catalog.golden.json
+@@ -185,7 +185,7 @@
+    },
+    {
+     "name": "finish",
+-    "description": "Store a terminal worker report; completion is not owner acceptance. summary is optional: when absent it is the first line of result, and one over 4096 bytes is cut. For implementation assignments, a sealed patch is required. Make the safe, authorized scoped change you can verify. If only part applies, seal that patch and list each unapplied result ID and reason in the report; dispositions never replace the patch. If no safe, authorized patch is possible, finish blocked with a reason code and detail, or state the reason in the detail if a code is unavailable. Do not fabricate changes or test evidence.",
++    "description": "Store a terminal worker report; completion is not owner acceptance. summary is optional: when absent it is the first line of result, and one over 4096 bytes is cut.",
+     "inputSchema": {
+      "type": "object",
+      "properties": {
+diff --git a/scripts/pull-catalog-hash-test.mjs b/scripts/pull-catalog-hash-test.mjs
+--- a/scripts/pull-catalog-hash-test.mjs
++++ b/scripts/pull-catalog-hash-test.mjs
+@@ -5,14 +5,14 @@
+ const fetch=fetchForPublicHost('dot-bridge.example.test');
+ 
+ // Pin the serialized advertised tools, including field order, descriptions and annotations.
+-// Current profiles deliberately advertise worker patch guidance; frozen legacy hashes are unchanged.
++// Modern T3 catalogs use the 90-second wait bound; non-T3 and frozen legacy hashes stay unchanged.
+ const hashes={
+-  'stable/t3-0':'88459f606f4ad5fe1b9cfe57e1a8ac5adf4ad342e7b73a31f9491253e6254640',
+-  'stable/t3-1':'6ab21d4b6768e3bfed28bdd04d0582f127e212d9cd76ded1560e819589ac58a5',
+-  'questions-v1/t3-0':'4ea8e890cfe0db50109a2e945a171a7a58a0fa38b7724d07ca0452815074d50c',
+-  'questions-v1/t3-1':'3ca69f4e423471f6787de3fce64f1ae97450a41663abb8ffb99083019d484708',
+-  'protocol-v0/t3-0':'ecf57f6f56e5d73c093b9726f09c013d7fe36d6caec28c6a6eb3eea5f1662c91',
+-  'protocol-v0/t3-1':'5fb982caee7e3a20be2e3bee0c23c694046a6333cfd993e8182791dcf1aac582',
++  'stable/t3-0':'6bcc72c368bba25f527267e870c3c1efba46e39cfb5a1b4cda54ab260252ce86',
++  'stable/t3-1':'460b0f36d8d9554a9f933e2629b996d8a051514848ef8a9b370674ba936e244e',
++  'questions-v1/t3-0':'85a2cef06394b35249156ccc1bf8c3b07e24e03cf821c3a5115daf681c792a22',
++  'questions-v1/t3-1':'cd9704984318b60ff845a5b38d553191125faf707aca6f4695b4c0c96c45bae5',
++  'protocol-v0/t3-0':'a7dff975bf96b3cb6fb0436ae3c597db5543e6cb4cca5b9874f551f2e88f0b12',
++  'protocol-v0/t3-1':'285a609615b623870c525616456a52c28ab698c7cf1679c1fa3be28dcf680fd8',
+   'legacy-v46/t3-0':'0cbbaf9ab90346d0e06fb1413f62f8e834cd6d61010a48b52d3c6e2b2d8d3cbc',
+   'legacy-v46/t3-1':'0cbbaf9ab90346d0e06fb1413f62f8e834cd6d61010a48b52d3c6e2b2d8d3cbc',
+ };
+diff --git a/src/server.mjs b/src/server.mjs
+--- a/src/server.mjs
++++ b/src/server.mjs
+@@ -1,5 +1,5 @@
+ import {checkFinishResult,finishResultWorkerReply} from './finish-result.mjs';
+-import {IMPLEMENTATION_PATCH_GUIDANCE,implementationSubmissionWarnings} from './implementation-patch-guidance.mjs';
++import {implementationSubmissionWarnings} from './implementation-patch-guidance.mjs';
+ import {skippedCheckActivity} from './check-response.mjs';
+ import { asFreshAcpIntent } from './owner-capability.mjs';
+ import { bindOwnerProblemResponse, ownerOperation, tryWriteOwnerProblem } from './owner-http-problems.mjs';
+@@ -655,7 +655,7 @@
+   { name:'ack_message',description:'Acknowledge a lightweight message after reading it; no claim or finish is needed.',inputSchema:schema({message_id:string},['message_id']) },
+   { name:'progress',description:'Append progress. Set blocker:true or start note with BLOCKED: or QUESTION: to forward a question to the owner thread. A note over 4096 bytes is cut.',inputSchema:schema({request_id:string,claim_id:string,note:message,blocker:bool},['request_id','claim_id','note']) },
+   ...questionDefinitions,
+-  { name:'finish',description:'Store a terminal worker report; completion is not owner acceptance. summary is optional: when absent it is the first line of result, and one over 4096 bytes is cut. '+IMPLEMENTATION_PATCH_GUIDANCE,inputSchema:schema({request_id:string,claim_id:string,outcome:{type:'string',enum:['completed','blocked','failed']},summary:message,result:{type:'string',maxLength:262144},artifact_ids:{type:'array',items:string,maxItems:8},runs:{type:'array',maxItems:8,items:{type:'object'},description:'Worker run receipts: command, exit_code, optional output_tail and source_pin. Set kind to check for an actual verification command, or source_validation for checkout validation alone.'},session:{type:'object'},run_limit:{type:'string',maxLength:1024}},['request_id','claim_id','outcome','result']) },
++  { name:'finish',description:'Store a terminal worker report; completion is not owner acceptance. summary is optional: when absent it is the first line of result, and one over 4096 bytes is cut.',inputSchema:schema({request_id:string,claim_id:string,outcome:{type:'string',enum:['completed','blocked','failed']},summary:message,result:{type:'string',maxLength:262144},artifact_ids:{type:'array',items:string,maxItems:8},runs:{type:'array',maxItems:8,items:{type:'object'},description:'Worker run receipts: command, exit_code, optional output_tail and source_pin. Set kind to check for an actual verification command, or source_validation for checkout validation alone.'},session:{type:'object'},run_limit:{type:'string',maxLength:1024}},['request_id','claim_id','outcome','result']) },
+   { name:'list_files',description:"List files in this assignment's checked-out repository workspace. Read-only; scoped to the assignment. When truncated is true, pass next_cursor as cursor to get the next page.",inputSchema:schema({request_id:string,claim_id:string,path:string,limit:{type:'integer',minimum:1,maximum:200},cursor:{type:'string',maxLength:1024}},['request_id','claim_id']) },
+   { name:'read_file',description:"Read a file from this assignment's checked-out repository workspace. Read-only; scoped to the assignment. The result has end_line (the last line included) and truncated (true when the 32 KiB cap cut the requested window).",inputSchema:schema({request_id:string,claim_id:string,path:string,start_line:{type:'integer',minimum:1},max_lines:{type:'integer',minimum:1,maximum:200}},['request_id','claim_id','path']) },
+   { name:'apply_patch',description:"Apply a unified diff to this assignment's private workspace copy. Changes stay local until the owner reviews them; nothing is pushed.",inputSchema:schema({request_id:string,claim_id:string,patch:{type:'string',maxLength:262144}},['request_id','claim_id','patch']) },
+diff --git a/src/implementation-patch-guidance.test.mjs b/src/implementation-patch-guidance.test.mjs
+--- a/src/implementation-patch-guidance.test.mjs
++++ b/src/implementation-patch-guidance.test.mjs
+@@ -8,12 +8,16 @@
+   assert.match(implementationGuidance('Observe scope.',assignment),/sealed patch is required/);
+   assert.match(implementationGuidance('Observe scope.',assignment),/dispositions never replace/);
+   assert.equal(implementationSubmissionWarnings(assignment)[0]?.code,'implementation_brief_large');
+-  assert.deepEqual(implementationSubmissionWarnings({...assignment,execution_scope:'read-only'}),[]);
++  const review={...assignment,execution_scope:'read-only'};
++  assert.equal(implementationGuidance('Observe scope.',review),'Observe scope.');
++  assert.deepEqual(implementationSubmissionWarnings(review),[]);
+   const notes='result-1 applied\nresult-2 not applied: no longer relevant';
+   const digest='a'.repeat(64);
+   const evidence=(size)=>({diff_bytes:size,diff_sha256:digest,patch_artifact:{kind:'patch',size,sha256:digest}});
+   assert.equal(implementationCompletionWarning(assignment.execution_scope,'completed',evidence(0))?.code,'implementation_patch_not_proven');
+   assert.match(notes,/not applied: no longer relevant/);
+   assert.equal(implementationCompletionWarning(assignment.execution_scope,'completed',evidence(42)),null);
++  assert.equal(implementationCompletionWarning(assignment.execution_scope,'completed',{...evidence(42),diff_sha256:'b'.repeat(64)})?.code,'implementation_patch_not_proven');
++  assert.equal(implementationCompletionWarning(review.execution_scope,'completed',null),null);
+   assert.equal(implementationCompletionWarning(assignment.execution_scope,'blocked',null),null);
+ });
