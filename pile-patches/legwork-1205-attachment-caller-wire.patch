@@ -1,0 +1,158 @@
+diff --git a/bin/dot-worker.mjs b/bin/dot-worker.mjs
+index c1fc40b..dc1eb86 100755
+--- a/bin/dot-worker.mjs
++++ b/bin/dot-worker.mjs
+@@ -22,6 +22,7 @@ import { decideDrained, drainedExitCodes, terminal } from '../src/drained.mjs';
+ import { takeSlot, releaseSlot } from '../src/drained-slot.mjs';
+ import { liveWaiter } from '../src/drained-owner.mjs';
+ import { resolveHelp } from '../src/cli-help.mjs';
++import { localAttachmentCommand } from '../src/local-attachment-cli.mjs';
+ import { readLines } from '../src/request-log.mjs';
+ import { lintChecksFile, formatChecksReport } from '../src/check-lint.mjs';
+ import { parseExecution, parseRequiredCapabilities, hostReadiness, hostBackend } from '../src/execution.mjs';
+@@ -435,6 +436,17 @@ async function main() {
+   const help=resolveHelp([command,...args]);
+   if(help){ if(help.stream==='stdout') console.log(help.text); else console.error(help.text); process.exitCode=help.code; return; }
+   switch (command) {
++    case 'attachment': {
++      result=localAttachmentCommand(args);
++      if(!json) {
++        const lines=[`Local preview for ${result.repo}. Nothing sent; sending is not available.`,
++          `Manifest ${result.manifest_sha256} (${result.patch_bytes} patch bytes)`,
++          ...result.selected.map(({path,disposition})=>`Include ${path}: ${disposition}`),
++          ...result.omitted.map(({path,reason})=>`Omit ${path}: ${reason.replaceAll('_',' ')}`)];
++        result=lines.join('\n');plainOutput=true;
++      }
++      break;
++    }
+     case 'paths': {
+       const selectors={'--workspace-root':()=>workspaceRoot(home),'--config-root':()=>defaultPath(home,'.config/dot-bridge'),'--data-root':()=>root,'--state-root':()=>defaultPath(home,'.local/state/dot-bridge')};
+       if(args.some(arg=>arg!=='--json'&&!Object.hasOwn(selectors,arg))||args.filter(arg=>Object.hasOwn(selectors,arg)).length>1)throw new Error('usage: dalan paths [--json | --workspace-root | --config-root | --data-root | --state-root]');
+diff --git a/src/cli-help.mjs b/src/cli-help.mjs
+index 3a77a2d..46784b0 100644
+--- a/src/cli-help.mjs
++++ b/src/cli-help.mjs
+@@ -6,6 +6,8 @@ import { docsUrl } from './docs-url.mjs';
+ // commands without a group only appear under `dalan help --all`, and internal maintenance commands only under
+ // `dalan help --internal`. Every command runs and has its own help either way.
+ export const COMMANDS = [
++  { name:'attachment', summary:'Preview selected unpublished text locally', usage:'dalan attachment preview --repo OWNER/REPO --base SHA --path FILE [--path FILE ...] [--dir DIR] [--json]',
++    detail:['Shows changed and omitted paths for the specified published base. Nothing is sent. Local attachment sending requires a future compatible bridge route.'] },
+   { name: 'jobs', summary: 'Read a versioned page of jobs', usage: 'dalan jobs --json [--worker W] [--status S] [--since T] [--kind K] [--source S] [--limit N] [--cursor C]', detail: ['Reads local state without changing it. Default page size 100, maximum 1000. Pass next_cursor to --cursor for the next page. --since filters creation time (Nh, Nd, RFC3339, or all). See docs/operations.md#stable-read-interface for fields and compatibility.'] },
+   { name: 'events', summary: 'Read a versioned page of lifecycle events', usage: 'dalan events --json [--since T] [--worker W] [--type TYPE] [--limit N] [--cursor C]', detail: ['Reads retained lifecycle events in ID order without changing state. Default page size 100, maximum 1000. --since takes Nh, Nd, RFC3339, or all. Pass next_cursor to --cursor for the next page. See docs/operations.md#stable-read-interface.'] },
+   { name: 'relationships', group: 'operator', summary: 'Manage relationships and their publication grants', usage: 'dalan relationships list | end RELATIONSHIP_ID | publish RELATIONSHIP_ID (--grant org:NAME|repo:OWNER/NAME)... | publish RELATIONSHIP_ID --revoke [--json]', detail: ['Use publish RELATIONSHIP_ID --revoke to withdraw permission to publish results. Ending a relationship blocks new work. Existing jobs and read grants retain their own lifetimes.'] },
+diff --git a/scripts/local-attachment-cli.test.mjs b/scripts/local-attachment-cli.test.mjs
+new file mode 100644
+index 0000000..f2133e2
+--- /dev/null
++++ b/scripts/local-attachment-cli.test.mjs
+@@ -0,0 +1,57 @@
++import { spawnSync } from 'node:child_process';
++import fs from 'node:fs';
++import os from 'node:os';
++import path from 'node:path';
++import assert from 'node:assert/strict';
++import { test } from 'node:test';
++import { localAttachmentCommand } from '../src/local-attachment-cli.mjs';
++
++const tree='a'.repeat(40), manifestHash='b'.repeat(64);
++test('explicit preview captures once; a send is typed unavailable without touching capture or policy',()=>{
++  let reads=0,captures=0;
++  const deps={cwd:'/fixture',readPolicy(){reads++;return {paths:['local-config']};},capture(options){
++    captures++;assert.deepEqual(options,{checkout:'/fixture',repo:'example/repo',publishedBase:tree,
++      paths:['note.txt','local-config/settings.json'],policy:{excludedPaths:['local-config'],credentialPathTerms:[]}});
++    return {patch:Buffer.from('ordinary fixture bytes never to print'),manifest_sha256:manifestHash,
++      manifest:{entries:[{path:'note.txt',disposition:'modified'}],omissions:[{path:'local-config/settings.json',reason:'withheld_path'}]}};
++  }};
++  const preview=localAttachmentCommand(['preview','--repo','example/repo','--base',tree,
++    '--path','note.txt','--path','local-config/settings.json'],deps);
++  assert.equal(preview.manifest_sha256,manifestHash);assert.equal(preview.sent,false);assert.equal(preview.send_available,false);
++  assert.deepEqual(preview.selected,[{path:'note.txt',disposition:'modified'}]);
++  assert.deepEqual(preview.omitted,[{path:'local-config/settings.json',reason:'withheld_path'}]);
++  assert.doesNotMatch(JSON.stringify(preview),/ordinary fixture bytes/);
++  assert.throws(()=>localAttachmentCommand(['send','--work','req_fixture','--confirm-manifest',manifestHash],deps),
++    {local_code:'local_attachment_send_unavailable'});
++  assert.throws(()=>localAttachmentCommand(['send','--work','req_fixture'],deps),{local_code:'invalid_attachment_arguments'});
++  assert.throws(()=>localAttachmentCommand(['preview','--repo','example/repo','--base',tree],deps),{local_code:'invalid_attachment_arguments'});
++  assert.equal(reads,1);assert.equal(captures,1);
++});
++test('CLI preview produces only metadata from a real inert Git fixture',t=>{
++  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'attachment-cli-'));
++  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
++  const home=path.join(dir,'home'),repo=path.join(dir,'repo');
++  fs.mkdirSync(path.join(home,'.config','dot-bridge'),{recursive:true});
++  fs.mkdirSync(repo);
++  fs.writeFileSync(path.join(home,'.config','dot-bridge','submission-policy.json'),JSON.stringify({version:1,sensitive_paths:['local-config']}),{mode:0o600});
++  const git=(...args)=>{
++    const r=spawnSync('git',['-C',repo,...args],{encoding:'utf8'});assert.equal(r.status,0,r.stderr);return r.stdout.trim();
++  };
++  git('init','-q');git('config','user.name','Fixture');git('config','user.email','fixture@example.invalid');
++  fs.writeFileSync(path.join(repo,'note.txt'),'before\n');git('add','.');git('commit','-qm','base');
++  const base=git('rev-parse','HEAD');
++  fs.writeFileSync(path.join(repo,'note.txt'),'ordinary line to keep local\n');
++  fs.mkdirSync(path.join(repo,'local-config'));
++  fs.writeFileSync(path.join(repo,'local-config','settings.json'),'{"theme":"stone"}');
++  const cli=(...argv)=>spawnSync(process.execPath,[new URL('../bin/dalan.mjs',import.meta.url).pathname,'attachment',...argv],
++    {cwd:repo,encoding:'utf8',env:{PATH:process.env.PATH,HOME:home,DALAN_HOME:home}});
++  const preview=cli('preview','--repo','example/repo','--base',base,'--path','note.txt','--path','local-config/settings.json','--json');
++  assert.equal(preview.status,0,preview.stderr);
++  const p=JSON.parse(preview.stdout);
++  assert.deepEqual(p.omitted,[{path:'local-config/settings.json',reason:'withheld_path'}]);
++  assert.deepEqual(p.selected,[{path:'note.txt',disposition:'modified'}]);
++  assert.doesNotMatch(preview.stdout,/ordinary line to keep local|stone/);
++  const send=cli('send','--work','req_fixture','--confirm-manifest',p.manifest_sha256,'--json');
++  assert.equal(send.status,1);assert.equal(JSON.parse(send.stderr).code,'local_attachment_send_unavailable');
++  assert.equal(git('rev-parse','HEAD'),base);
++});
+diff --git a/src/local-attachment-cli.mjs b/src/local-attachment-cli.mjs
+new file mode 100644
+index 0000000..63fead1
+--- /dev/null
++++ b/src/local-attachment-cli.mjs
+@@ -0,0 +1,46 @@
++import path from 'node:path';
++import { captureLocalAttachment } from './local-attachment-capture.mjs';
++import { sensitivePolicyPaths } from './submission-policy.mjs';
++
++const oid=/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
++const digest=/^[a-f0-9]{64}$/;
++const repo=/^[a-zA-Z0-9][a-zA-Z0-9_.-]*\/[a-zA-Z0-9][a-zA-Z0-9_.-]*$/;
++const fail=(local_code,message)=>{throw Object.assign(new Error(message),{local_code});};
++const invalid=()=>fail('invalid_attachment_arguments','use attachment preview --repo OWNER/REPO --base SHA --path FILE [--path FILE ...], or attachment send --work ID --confirm-manifest SHA256');
++export function localAttachmentCommand(argv,{cwd=process.cwd(),capture=captureLocalAttachment,readPolicy=sensitivePolicyPaths}={}) {
++  const [action,...args]=argv;
++  if(!['preview','send'].includes(action))invalid();
++  const options=new Map(),paths=[];
++  const allowed=action==='preview'?['--repo','--base','--dir','--path']:['--work','--confirm-manifest'];
++  for(let i=0;i<args.length;i++){
++    const flag=args[i];
++    if(flag==='--json'){if(options.has(flag))invalid();options.set(flag,true);continue;}
++    if(!allowed.includes(flag)||options.has(flag))invalid();
++    const value=args[++i];
++    if(!value||value.startsWith('-')||/[\x00-\x1f\x7f]/.test(value))invalid();
++    if(flag==='--path'){paths.push(value);continue;}
++    options.set(flag,value);
++  }
++  if(action==='send'){
++    if(!/^[-\w]{8,128}$/.test(options.get('--work')??'')||!digest.test(options.get('--confirm-manifest')??''))invalid();
++    // No compatible owner/recipient route is advertised in this build. Never turn this into normal submit.
++    fail('local_attachment_send_unavailable','This bridge does not support sending local attachments. Nothing was read or sent.');
++  }
++  const publishedBase=options.get('--base'),name=options.get('--repo');
++  if(!oid.test(publishedBase??'')||!repo.test(name??'')||!paths.length)invalid();
++  const policy=readPolicy();
++  if(!policy||policy.error||!Array.isArray(policy.paths))fail('local_attachment_policy_unavailable','The local attachment policy could not be read. Nothing was sent.');
++  let prepared;
++  try {
++    prepared=capture({checkout:path.resolve(cwd,options.get('--dir')??'.'),repo:name,publishedBase,paths,
++      policy:{excludedPaths:policy.paths,credentialPathTerms:[]}});
++  } catch(e) {
++    fail(/^attachment_[a-z_]+$/.test(e.code??'')?e.code:'local_attachment_preview_failed','Could not freeze the selected local changes. Nothing was sent.');
++  }
++  const {manifest,manifest_sha256}=prepared;
++  // Deliberately return an explicit metadata projection; do not print the patch or the local filesystem root.
++  return {status:'preview',sent:false,send_available:false,repo:name,published_base:publishedBase,
++    manifest_sha256,patch_bytes:prepared.patch.length,
++    selected:manifest.entries.map(({path,disposition})=>({path,disposition})),
++    omitted:manifest.omissions.map(({path,reason})=>({path,reason}))};
++}

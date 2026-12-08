@@ -1,0 +1,277 @@
+diff --git a/scripts/local-attachment-authority.test.mjs b/scripts/local-attachment-authority.test.mjs
+new file mode 100644
+index 0000000..9402bdd
+--- /dev/null
++++ b/scripts/local-attachment-authority.test.mjs
+@@ -0,0 +1,97 @@
++import assert from 'node:assert/strict';
++import fs from 'node:fs';
++import os from 'node:os';
++import path from 'node:path';
++import { createHash } from 'node:crypto';
++import { DatabaseSync } from 'node:sqlite';
++import { test } from 'node:test';
++import { localAttachmentAuthority, migrateLocalAttachments } from '../src/local-attachment-authority.mjs';
++
++const recipient={relationship_side:'fixture requesting side',principal:'fixture worker account',route:'fixture',
++  adapter_binding:'fixture adapter v1',address:'fixture address'};
++const fixtureBytes=Buffer.from('inert fixture selected text');
++const digest=createHash('sha256').update(fixtureBytes).digest('hex');
++const cap=Symbol('inert owner capability'), input='a'.repeat(40), output='b'.repeat(40), result='c'.repeat(64);
++function fixture(t) {
++  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'attachment-authority-'));
++  const file=path.join(dir,'fixture.sqlite');
++  let db=new DatabaseSync(file),now=10,currentEpoch=1,advanceDuringVerify=false;
++  let store;
++  const tx=fn=>{
++    db.exec('BEGIN IMMEDIATE');
++    try {const r=fn();db.exec('COMMIT');return r;}
++    catch(e){db.exec('ROLLBACK');throw e;}
++  };
++  const init=()=>{store=localAttachmentAuthority({
++    db,now:()=>now,retentionMs:100,
++    ownerHasAuthority:(_work,capability)=>capability===cap,
++    workerHasAuthority:({claim_id,epoch,mode})=>claim_id===`fixture-${epoch}`&&(mode==='receipt'||epoch===currentEpoch),
++    findSealedArtifact:({work,artifact_id,mode})=>({work,sealed:artifact_id==='fixture artifact',patch_sha256:digest,expires_at:120,
++      ...(mode==='bytes'?{bytes:fixtureBytes}:{})}),
++    verifyOwnerResult:({verification_id,input_tree,output_tree,result_sha256})=>{
++      if(advanceDuringVerify)now=30;
++      return verification_id==='fixture verification'&&input_tree===input&&output_tree===output&&result_sha256===result;
++    },
++    parentsForWork:id=>({successor:['base'],grandchild:['successor']})[id]??[],
++  });};
++  tx(()=>migrateLocalAttachments(db));init();
++  t.after(()=>{db.close();fs.rmSync(dir,{recursive:true,force:true});});
++  const seal=(work,extra={})=>tx(()=>store.seal({work,capability:cap,recipient,repo:'fixture/repo',published_base:'1'.repeat(40),
++    published_tree:'2'.repeat(40),input_tree:input,manifest_sha256:'3'.repeat(64),artifact_id:'fixture artifact',
++    patch_sha256:digest,expires_at:30,...extra}));
++  const context=(work,epoch=currentEpoch)=>({work,claim_id:`fixture-${epoch}`,epoch,recipient});
++  const finish=(work,extra={})=>tx(()=>store.finish({...context(work),key:'finish-key',input_tree:input,output_tree:output,result_sha256:result,...extra}));
++  const accept=(work,extra={})=>tx(()=>store.accept({work,capability:cap,key:'accept-key',
++    verification_id:'fixture verification',result_sha256:result,...extra}));
++  const revoke=work=>tx(()=>store.revoke({work,capability:cap}));
++  return {tx,seal,context,finish,accept,revoke,get store(){return store;},
++    time:t=>{now=t;}, epoch:e=>{currentEpoch=e;}, advance:()=>{advanceDuringVerify=true;},
++    restart:()=>{db.close();db=new DatabaseSync(file);init();},db:()=>db};
++}
++
++test('immutable recipient and destination, live epoch on every read, and retained served facts',t=>{
++  const f=fixture(t);
++  const binding=f.seal('base');assert.deepEqual(f.seal('base'),binding);
++  for(const [dimension,value] of [['relationship_side','other side'],['principal','other person'],['address','another place'],['adapter_binding','new adapter']]){
++    const changed={...recipient,[dimension]:value};
++    assert.throws(()=>f.store.admit({work:'base',recipient:changed}),{code:'attachment_audience_mismatch'});
++    assert.throws(()=>f.tx(()=>f.store.read({...f.context('base'),recipient:changed})),{code:'attachment_claim_mismatch'});
++    assert.throws(()=>f.seal('base',{recipient:changed}),{code:'attachment_binding_conflict'});
++  }
++  assert.equal(f.store.admit({work:'base',recipient}).binding_sha256,binding.binding_sha256);
++  assert.throws(()=>f.store.read(f.context('base')),{code:'transaction_required'});
++  const one=f.tx(()=>f.store.read(f.context('base')));assert.deepEqual(one.bytes,fixtureBytes);
++  f.epoch(2);f.time(20);
++  assert.throws(()=>f.tx(()=>f.store.read(f.context('base',1))),{code:'attachment_claim_mismatch'});
++  assert.deepEqual(f.tx(()=>f.store.read(f.context('base'))),one);
++  f.restart();
++  const facts=f.store.reopen({work:'base',capability:cap});assert.equal(facts.first_served_at,10);assert.equal(facts.last_served_at,20);
++  assert.equal(facts.worker_access,false);assert(!Object.hasOwn(facts,'bytes'));
++  assert.doesNotMatch(JSON.stringify(f.db().prepare('SELECT binding FROM local_attachment_bindings').get()),/inert fixture selected text/);
++  assert.throws(()=>f.store.reopen({work:'base',capability:'wrong'}),{code:'attachment_owner_required'});
++  assert.throws(()=>f.store.assertStandingPublicationAllowed('grandchild'),{code:'attachment_standing_publication_forbidden'});
++  assert.equal(f.store.assertStandingPublicationAllowed('unrelated'),true);
++});
++test('acceptance and revocation are ordered; exact receipts replay after expiry without new authority',t=>{
++  const f=fixture(t);
++  for(const w of ['accepted','revoked','expired','boundary','rollback'])f.seal(w);
++  assert.equal(f.finish('accepted').authoritative,true);
++  assert.throws(()=>f.accept('accepted',{verification_id:'wrong'}),{code:'attachment_result_unverified'});
++  const accepted=f.accept('accepted');assert.ok(accepted.accepted);
++  assert.throws(()=>f.tx(()=>f.store.read(f.context('accepted'))),{code:'attachment_terminal'});
++  f.revoke('accepted');
++  assert.equal(f.finish('revoked').authoritative,true);
++  f.revoke('revoked');
++  assert.throws(()=>f.accept('revoked'),{code:'attachment_revoked'});
++  assert.equal(f.finish('boundary').authoritative,true);
++  f.advance();
++  assert.throws(()=>f.accept('boundary'),{code:'attachment_expired'});
++  assert.equal(f.finish('expired').authoritative,false);
++  assert.throws(()=>f.accept('expired'),{code:'attachment_expired'});
++  assert.throws(()=>f.tx(()=>f.store.read(f.context('expired'))),{code:'attachment_expired'});
++  const history=f.store.reopen({work:'accepted',capability:cap,includeBytes:true});
++  assert.equal(history.worker_access,false);assert(!Object.hasOwn(history,'bytes'));
++  f.restart();assert.deepEqual(f.accept('accepted'),accepted);
++  assert.throws(()=>f.accept('accepted',{key:'another-key'}),{code:'attachment_receipt_conflict'});
++  assert.equal(f.db().prepare("SELECT count(*) AS n FROM local_attachment_receipts WHERE kind='accept'").get().n,1);
++});
+diff --git a/src/local-attachment-authority.mjs b/src/local-attachment-authority.mjs
+new file mode 100644
+index 0000000..c529add
+--- /dev/null
++++ b/src/local-attachment-authority.mjs
+@@ -0,0 +1,168 @@
++import { createHash } from 'node:crypto';
++import { canonicalJson } from '../packages/job-core/protocol/canonical.mjs';
++
++const id = v => typeof v==='string'&&v.length>0&&v.length<=512&&!/[\x00-\x1f\x7f]/.test(v);
++const digest = v => typeof v==='string'&&/^[a-f0-9]{64}$/.test(v);
++const tree = v => typeof v==='string'&&/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(v);
++const fail = code => { throw Object.assign(new Error(code),{code}); };
++const audience = v => {
++  if(!v||!['relationship_side','principal','route','adapter_binding','address'].every(k=>id(v[k]))) fail('attachment_invalid_audience');
++  return Object.fromEntries(['relationship_side','principal','route','adapter_binding','address'].map(k=>[k,v[k]]));
++};
++const identity = v => createHash('sha256').update(canonicalJson(v)).digest('hex');
++const epoch = v => Number.isSafeInteger(v)&&v>=1;
++const ordinary = v => typeof v==='string'&&v.length>0&&v.length<=512;
++
++// Invoke migration and each state-changing method inside the authoritative Store transaction.
++export function migrateLocalAttachments(db) {
++  if(!db.isTransaction) fail('transaction_required');
++  db.exec(`CREATE TABLE IF NOT EXISTS local_attachment_bindings(
++    work TEXT PRIMARY KEY, identity TEXT NOT NULL, binding TEXT NOT NULL,
++    first_served_at INTEGER, last_served_at INTEGER, revoked_at INTEGER, finished TEXT
++  );
++  CREATE TABLE IF NOT EXISTS local_attachment_receipts(
++    work TEXT NOT NULL, kind TEXT NOT NULL, receipt_key TEXT NOT NULL,
++    intent TEXT NOT NULL, reply TEXT NOT NULL,
++    PRIMARY KEY(work,kind)
++  );`);
++}
++
++// This store never persists bytes or credentials. Callbacks are trusted adapters over the current
++// Store, scoped sealed artifacts, and owner-verification receipts, not caller-supplied claims.
++export function localAttachmentAuthority({db,now,ownerHasAuthority,workerHasAuthority,findSealedArtifact,
++  verifyOwnerResult,parentsForWork,retentionMs}) {
++  if([now,ownerHasAuthority,workerHasAuthority,findSealedArtifact,verifyOwnerResult,parentsForWork].some(f=>typeof f!=='function')||
++     !Number.isSafeInteger(retentionMs)||retentionMs<1) fail('attachment_adapters_required');
++  const tx = () => {if(!db.isTransaction) fail('transaction_required');};
++  const clock = () => {const t=now();if(!Number.isSafeInteger(t)||t<0)fail('attachment_clock_unavailable');return t;};
++  const row = work => db.prepare('SELECT * FROM local_attachment_bindings WHERE work=?').get(work);
++  const required = work => {const r=row(work);if(!r)fail('attachment_missing');return [r,JSON.parse(r.binding)];};
++  const owner = (work,capability) => {if(ownerHasAuthority(work,capability)!==true)fail('attachment_owner_required');};
++  function seal({work,capability,recipient,repo,published_base,published_tree,input_tree,manifest_sha256,artifact_id,patch_sha256,expires_at}) {
++    tx();owner(work,capability);
++    if(!id(work)||!id(artifact_id)||typeof repo!=='string'||!/^[\w.-]+\/[\w.-]+$/.test(repo)||
++       ![published_base,published_tree,input_tree].every(tree)||!digest(manifest_sha256)||!digest(patch_sha256)||!Number.isSafeInteger(expires_at))
++      fail('attachment_invalid_binding');
++    const binding={work,recipient:audience(recipient),repo,published_base,published_tree,input_tree,manifest_sha256,artifact_id,patch_sha256,expires_at};
++    const key=identity(binding),prev=row(work);
++    if(prev){if(prev.identity!==key)fail('attachment_binding_conflict');return {binding_sha256:key,expires_at};}
++    const t=clock();
++    if(expires_at<=t||expires_at-t>retentionMs)fail('attachment_invalid_expiry');
++    const artifact=findSealedArtifact({work,artifact_id,mode:'metadata'});
++    if(artifact?.work!==work||artifact?.sealed!==true||artifact?.patch_sha256!==patch_sha256||artifact?.expires_at<expires_at||!Number.isSafeInteger(artifact?.expires_at))
++      fail('attachment_artifact_mismatch');
++    db.prepare('INSERT INTO local_attachment_bindings(work,identity,binding) VALUES(?,?,?)').run(work,key,canonicalJson(binding));
++    return {binding_sha256:key,expires_at};
++  }
++  function admit({work,recipient}) {
++    const [r,b]=required(work);
++    if(identity(audience(recipient))!==identity(b.recipient))fail('attachment_audience_mismatch');
++    if(r.revoked_at!==null)fail('attachment_revoked');
++    if(clock()>=b.expires_at)fail('attachment_expired');
++    if(r.finished!==null)fail('attachment_terminal');
++    return {binding_sha256:r.identity,expires_at:b.expires_at};
++  }
++  function worker(request,mode) {
++    const [r,b]=required(request.work);
++    if(!id(request.claim_id)||!epoch(request.epoch)||identity(audience(request.recipient))!==identity(b.recipient)||
++       workerHasAuthority({work:request.work,claim_id:request.claim_id,epoch:request.epoch,recipient:b.recipient,mode})!==true)
++      fail('attachment_claim_mismatch');
++    return [r,b];
++  }
++  function live(r,b,t) {
++    if(r.revoked_at!==null)fail('attachment_revoked');
++    if(t>=b.expires_at)fail('attachment_expired');
++    if(r.finished!==null)fail('attachment_terminal');
++  }
++  function bytes(b) {
++    const item=findSealedArtifact({work:b.work,artifact_id:b.artifact_id,mode:'bytes'});
++    if(item?.work!==b.work||item.sealed!==true||item.patch_sha256!==b.patch_sha256||!Buffer.isBuffer(item.bytes)||
++      createHash('sha256').update(item.bytes).digest('hex')!==b.patch_sha256) fail('attachment_artifact_mismatch');
++    return Buffer.from(item.bytes);
++  }
++  function read(request) {
++    tx();
++    const [r,b]=worker(request,'live'),t=clock();
++    live(r,b,t);const data=bytes(b);
++    live(r,b,clock());
++    // “Served” means the bridge made bytes available, not that the worker observed them.
++    db.prepare('UPDATE local_attachment_bindings SET first_served_at=coalesce(first_served_at,?),last_served_at=? WHERE work=?').run(t,t,b.work);
++    return {binding_sha256:r.identity,patch_sha256:b.patch_sha256,bytes:data};
++  }
++  function receipt(work,kind,key,intent) {
++    const found=db.prepare('SELECT * FROM local_attachment_receipts WHERE work=? AND kind=?').get(work,kind);
++    if(!found)return null;
++    if(found.receipt_key!==key||found.intent!==intent)fail('attachment_receipt_conflict');
++    return JSON.parse(found.reply);
++  }
++  function save(work,kind,key,intent,reply) {
++    db.prepare('INSERT INTO local_attachment_receipts VALUES(?,?,?,?,?)').run(work,kind,key,intent,canonicalJson(reply));
++    return JSON.parse(canonicalJson(reply));
++  }
++  function finish(request) {
++    tx();
++    const {work,key,input_tree,output_tree,result_sha256}=request;
++    if(!ordinary(key)||!tree(input_tree)||!tree(output_tree)||!digest(result_sha256))fail('attachment_invalid_finish');
++    const [r,b]=worker(request,rMode(work));
++    if(input_tree!==b.input_tree)fail('attachment_result_basis_mismatch');
++    const intent=identity({input_tree,output_tree,result_sha256,claim:request.claim_id,epoch:request.epoch});
++    const prior=receipt(work,'finish',key,intent);
++    if(prior)return prior;
++    const t=clock(),authoritative=r.revoked_at===null&&t<b.expires_at;
++    const reply={at:t,authoritative,input_tree,output_tree,result_sha256};
++    if(authoritative)db.prepare('UPDATE local_attachment_bindings SET finished=? WHERE work=?').run(canonicalJson(reply),work);
++    return save(work,'finish',key,intent,reply);
++  }
++  function rMode(work) {
++    return db.prepare("SELECT 1 FROM local_attachment_receipts WHERE work=? AND kind='finish'").get(work)?'receipt':'live';
++  }
++  function accept({work,capability,key,verification_id,result_sha256}) {
++    tx();owner(work,capability);
++    if(!ordinary(key)||!id(verification_id)||!digest(result_sha256))fail('attachment_invalid_acceptance');
++    const intent=identity({verification_id,result_sha256}),prior=receipt(work,'accept',key,intent);
++    if(prior)return prior;
++    const [r,b]=required(work);
++    const liveAcceptance=()=>{
++      if(r.revoked_at!==null)fail('attachment_revoked');
++      const t=clock();
++      if(t>=b.expires_at)fail('attachment_expired');
++      return t;
++    };
++    liveAcceptance();
++    const finished=r.finished&&JSON.parse(r.finished);
++    if(!finished||finished.result_sha256!==result_sha256||
++       verifyOwnerResult({work,verification_id,binding_sha256:r.identity,input_tree:b.input_tree,
++         output_tree:finished.output_tree,result_sha256})!==true)fail('attachment_result_unverified');
++    const acceptedAt=liveAcceptance();
++    return save(work,'accept',key,intent,{accepted:true,at:acceptedAt,result_sha256,input_tree:b.input_tree,output_tree:finished.output_tree});
++  }
++  function revoke({work,capability}) {
++    tx();owner(work,capability);
++    const [r]=required(work),t=r.revoked_at??clock();
++    if(r.revoked_at===null)db.prepare('UPDATE local_attachment_bindings SET revoked_at=? WHERE work=?').run(t,work);
++    return {revoked_at:t};
++  }
++  function reopen({work,capability,includeBytes=false}) {
++    owner(work,capability);
++    const [r,b]=required(work);
++    const data=includeBytes&&clock()<b.expires_at?bytes(b):null;
++    return {binding_sha256:r.identity,recipient:b.recipient,manifest_sha256:b.manifest_sha256,
++      expires_at:b.expires_at,revoked_at:r.revoked_at,first_served_at:r.first_served_at,last_served_at:r.last_served_at,
++      worker_access:false,...(data&&clock()<b.expires_at?{bytes:data}:{})};
++  }
++  function assertStandingPublicationAllowed(work) {
++    const visited=new Set(),stack=[work];
++    while(stack.length){
++      const current=stack.pop();
++      if(!id(current)||visited.size>=1024)fail('attachment_lineage_unverified');
++      if(visited.has(current))continue;
++      visited.add(current);
++      if(row(current))fail('attachment_standing_publication_forbidden');
++      const parents=parentsForWork(current);
++      if(!Array.isArray(parents)||parents.length>1024)fail('attachment_lineage_unverified');
++      stack.push(...parents);
++    }
++    return true;
++  }
++  return {seal,admit,read,finish,accept,revoke,reopen,assertStandingPublicationAllowed};
++}

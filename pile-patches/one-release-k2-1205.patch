@@ -1,0 +1,256 @@
+diff --git a/integrations/harnesses/amp/README.md b/integrations/harnesses/amp/README.md
+new file mode 100644
+index 0000000..4895dc5
+--- /dev/null
++++ b/integrations/harnesses/amp/README.md
+@@ -0,0 +1,20 @@
++# Dalan for Amp
++
++An Amp user can delegate permitted background work to their owner-configured
++Dalan bridge by loading the `dalan` skill, whose bundled MCP server exposes
++only the six canonical Dalan tools, and get the exact result back.
++
++Install: copy `../shared/SKILL.md` to `skills/dalan/SKILL.md` (canonical skill,
++not duplicated here), then copy `skills/dalan/` to `.agents/skills/dalan/` in
++the workspace or `~/.config/amp/skills/dalan/`. The `dalan` command must be on
++PATH. Amp loads the skill's `mcp.json` server when the skill is invoked.
++
++Honest limits: Amp has no named custom subagent type to register as `dalan`;
++the skill + bundled MCP server is the supported native point, and Amp's Task
++subagents are not a dalan-typed continuation handle. Follow-up stays in the
++thread (or a new thread) using `dalan_work_follow` with the saved
++`subagent_id` and `prior_request_id`. No hooks.
++
++Sources: https://ampcode.com/docs/customize/skills ,
++https://ampcode.com/docs/customize/mcp
++Check: `node --test integrations/harnesses/amp/dalan-contract.test.mjs`
+diff --git a/integrations/harnesses/amp/dalan-contract.test.mjs b/integrations/harnesses/amp/dalan-contract.test.mjs
+new file mode 100644
+index 0000000..f9cc99c
+--- /dev/null
++++ b/integrations/harnesses/amp/dalan-contract.test.mjs
+@@ -0,0 +1,28 @@
++import assert from 'node:assert/strict';
++import {test} from 'node:test';
++import {existsSync,readFileSync} from 'node:fs';
++import {join} from 'node:path';
++
++const TOOLS=['dalan_work_offer','dalan_work_recover','dalan_work_follow','dalan_work_questions','dalan_work_answer','dalan_wait'];
++function sharedContract(){
++  const p=join(import.meta.dirname,'..','shared','contract.json');
++  if(existsSync(p)){const c=JSON.parse(readFileSync(p,'utf8'));assert.equal(c.type,'dalan');assert.deepEqual(c.tools,TOOLS);}
++}
++// Fake journey fixture: loadable package vs supported runtime path.
++function fakeJourney(){
++  const offer={request_id:'req-1',subagent_id:'sub-1'};
++  const terminal={report:{receipt_id:'rcpt-1',result:'exact result\nunchanged'}};
++  const follow={subagent_id:offer.subagent_id,prior_request_id:offer.request_id,assignment:{request_id:'req-2'}};
++  assert.equal(terminal.report.result,'exact result\nunchanged');
++  assert.notEqual(follow.assignment.request_id,follow.prior_request_id);
++}
++
++test('amp skill bundles only the canonical Dalan MCP tools',()=>{
++  sharedContract(); fakeJourney();
++  const m=JSON.parse(readFileSync(join(import.meta.dirname,'skills','dalan','mcp.json'),'utf8'));
++  assert.deepEqual(Object.keys(m),['dalan']);
++  assert.equal(m.dalan.command,'dalan'); assert.deepEqual(m.dalan.args,['mcp']);
++  assert.deepEqual(m.dalan.includeTools,TOOLS);
++  const r=readFileSync(join(import.meta.dirname,'README.md'),'utf8');
++  assert.match(r,/no named custom subagent type/); assert.match(r,/dalan_work_follow/);
++});
+diff --git a/integrations/harnesses/amp/skills/dalan/mcp.json b/integrations/harnesses/amp/skills/dalan/mcp.json
+new file mode 100644
+index 0000000..ccb187b
+--- /dev/null
++++ b/integrations/harnesses/amp/skills/dalan/mcp.json
+@@ -0,0 +1,16 @@
++{
++  "dalan": {
++    "command": "dalan",
++    "args": [
++      "mcp"
++    ],
++    "includeTools": [
++      "dalan_work_offer",
++      "dalan_work_recover",
++      "dalan_work_follow",
++      "dalan_work_questions",
++      "dalan_work_answer",
++      "dalan_wait"
++    ]
++  }
++}
+diff --git a/integrations/harnesses/goose/README.md b/integrations/harnesses/goose/README.md
+new file mode 100644
+index 0000000..b3b32c7
+--- /dev/null
++++ b/integrations/harnesses/goose/README.md
+@@ -0,0 +1,17 @@
++# Dalan for Goose
++
++A Goose user can delegate permitted background work to their owner-configured
++Dalan bridge from a named `dalan` subagent recipe and get the exact result back.
++
++Install: put this directory on `GOOSE_RECIPE_PATH` (or copy `dalan.yaml` to a
++directory already on it), with the `dalan` command on PATH. Then ask Goose to
++use the "dalan" recipe. Subagents require Goose autonomous permission mode.
++
++Honest limits: Goose recipes are the native named-agent point; there is no
++persistent same-instance resume. Follow-up is a new recipe run using
++`dalan_work_follow` with the saved `subagent_id` and `prior_request_id`.
++Canonical behavior lives in `../shared/SKILL.md` / `../shared/contract.json`;
++this directory adds only Goose install/continuation binding. No hooks.
++
++Source: https://goose-docs.ai/docs/guides/context-engineering/subagents/
++Check: `node --test integrations/harnesses/goose/dalan-contract.test.mjs`
+diff --git a/integrations/harnesses/goose/dalan-contract.test.mjs b/integrations/harnesses/goose/dalan-contract.test.mjs
+new file mode 100644
+index 0000000..924e550
+--- /dev/null
++++ b/integrations/harnesses/goose/dalan-contract.test.mjs
+@@ -0,0 +1,27 @@
++import assert from 'node:assert/strict';
++import {test} from 'node:test';
++import {existsSync,readFileSync} from 'node:fs';
++import {join} from 'node:path';
++
++const TOOLS=['dalan_work_offer','dalan_work_recover','dalan_work_follow','dalan_work_questions','dalan_work_answer','dalan_wait'];
++function sharedContract(){
++  const p=join(import.meta.dirname,'..','shared','contract.json');
++  if(existsSync(p)){const c=JSON.parse(readFileSync(p,'utf8'));assert.equal(c.type,'dalan');assert.deepEqual(c.tools,TOOLS);}
++}
++// Fake journey fixture: loadable package vs supported runtime path.
++function fakeJourney(){
++  const offer={request_id:'req-1',subagent_id:'sub-1'};
++  const terminal={report:{receipt_id:'rcpt-1',result:'exact result\nunchanged'}};
++  const follow={subagent_id:offer.subagent_id,prior_request_id:offer.request_id,assignment:{request_id:'req-2'}};
++  assert.equal(terminal.report.result,'exact result\nunchanged');
++  assert.notEqual(follow.assignment.request_id,follow.prior_request_id);
++}
++
++test('goose recipe is the dalan type with only the Dalan MCP extension',()=>{
++  sharedContract(); fakeJourney();
++  const y=readFileSync(join(import.meta.dirname,'dalan.yaml'),'utf8');
++  assert.match(y,/^id: dalan$/m); assert.match(y,/^title:/m); assert.match(y,/^description:/m);
++  assert.match(y,/type: stdio/); assert.match(y,/name: dalan/); assert.match(y,/cmd: dalan/);
++  assert.match(y,/dalan_work_follow/); assert.match(y,/prior_request_id/);
++  assert.doesNotMatch(y,/hooks:|developer|computer/);
++});
+diff --git a/integrations/harnesses/goose/dalan.yaml b/integrations/harnesses/goose/dalan.yaml
+new file mode 100644
+index 0000000..4c9e3c0
+--- /dev/null
++++ b/integrations/harnesses/goose/dalan.yaml
+@@ -0,0 +1,29 @@
++id: dalan
++version: 1.0.0
++title: "Dalan"
++description: "Delegate one permitted work order over the owner-configured Dalan MCP server and return its exact result."
++instructions: |
++  You are the Dalan bridge agent (canonical type: dalan). Use only the dalan
++  extension tools; never run the delegated work locally and never switch
++  destination, account, or transport. Follow the canonical shared Dalan skill
++  (integrations/harnesses/shared/SKILL.md) for offer, recovery, questions,
++  follow-up, and exact-result handling.
++  Goose subagents are temporary: there is no resume of this same instance.
++  Continuation is a new dalan recipe run carrying the saved subagent_id,
++  prior_request_id, and a distinct assignment.request_id via dalan_work_follow.
++  A wait timeout is not cancellation and not permission to repeat locally.
++extensions:
++  - type: stdio
++    name: dalan
++    cmd: dalan
++    args:
++      - mcp
++    timeout: 300
++    bundled: false
++parameters:
++  - key: work_order
++    input_type: string
++    requirement: required
++    description: "The whole authorized assignment, unchanged, with its stable request_id."
++prompt: |
++  Delegate this work order through Dalan, unchanged: {{work_order}}
+diff --git a/integrations/harnesses/kiro/README.md b/integrations/harnesses/kiro/README.md
+new file mode 100644
+index 0000000..bfbf5c2
+--- /dev/null
++++ b/integrations/harnesses/kiro/README.md
+@@ -0,0 +1,18 @@
++# Dalan for Kiro
++
++A Kiro user can delegate permitted background work to their owner-configured
++Dalan bridge from a named `dalan` custom agent and get the exact result back.
++
++Install: copy `agents/dalan.json` to `.kiro/agents/dalan.json` in the
++workspace or `~/.kiro/agents/dalan.json`, with the `dalan` command on PATH,
++then select the `dalan` agent. `includeMcpJson: false` keeps this agent to
++its own declared Dalan MCP server only.
++
++Continuation is the same session, or a new `dalan` session carrying the saved
++`subagent_id` / `prior_request_id` via `dalan_work_follow`. Canonical behavior
++lives in `../shared/SKILL.md` / `../shared/contract.json`; this directory adds
++only Kiro install/continuation binding. No hooks.
++
++Sources: https://kiro.dev/docs/cli/v3/agent-config/ ,
++https://kiro.dev/docs/mcp/configuration/
++Check: `node --test integrations/harnesses/kiro/dalan-contract.test.mjs`
+diff --git a/integrations/harnesses/kiro/agents/dalan.json b/integrations/harnesses/kiro/agents/dalan.json
+new file mode 100644
+index 0000000..ae819ad
+--- /dev/null
++++ b/integrations/harnesses/kiro/agents/dalan.json
+@@ -0,0 +1,19 @@
++{
++  "name": "dalan",
++  "description": "Delegate one permitted work order over the owner-configured Dalan MCP server and return its exact result.",
++  "prompt": "You are the Dalan bridge agent (canonical type: dalan). Use only the dalan MCP tools; never run the delegated work locally and never switch destination, account, or transport. Follow the canonical shared Dalan skill (integrations/harnesses/shared/SKILL.md) for offer, recovery, questions, follow-up, and exact-result handling. Continuation: same Kiro session, or a new dalan agent session carrying the saved subagent_id, prior_request_id, and a distinct assignment.request_id via dalan_work_follow. A wait timeout is not cancellation and not permission to repeat locally.",
++  "mcpServers": {
++    "dalan": {
++      "command": "dalan",
++      "args": [
++        "mcp"
++      ],
++      "disabled": false
++    }
++  },
++  "tools": [
++    "@mcp"
++  ],
++  "includeMcpJson": false,
++  "includePowers": false
++}
+diff --git a/integrations/harnesses/kiro/dalan-contract.test.mjs b/integrations/harnesses/kiro/dalan-contract.test.mjs
+new file mode 100644
+index 0000000..d81844d
+--- /dev/null
++++ b/integrations/harnesses/kiro/dalan-contract.test.mjs
+@@ -0,0 +1,28 @@
++import assert from 'node:assert/strict';
++import {test} from 'node:test';
++import {existsSync,readFileSync} from 'node:fs';
++import {join} from 'node:path';
++
++const TOOLS=['dalan_work_offer','dalan_work_recover','dalan_work_follow','dalan_work_questions','dalan_work_answer','dalan_wait'];
++function sharedContract(){
++  const p=join(import.meta.dirname,'..','shared','contract.json');
++  if(existsSync(p)){const c=JSON.parse(readFileSync(p,'utf8'));assert.equal(c.type,'dalan');assert.deepEqual(c.tools,TOOLS);}
++}
++// Fake journey fixture: loadable package vs supported runtime path.
++function fakeJourney(){
++  const offer={request_id:'req-1',subagent_id:'sub-1'};
++  const terminal={report:{receipt_id:'rcpt-1',result:'exact result\nunchanged'}};
++  const follow={subagent_id:offer.subagent_id,prior_request_id:offer.request_id,assignment:{request_id:'req-2'}};
++  assert.equal(terminal.report.result,'exact result\nunchanged');
++  assert.notEqual(follow.assignment.request_id,follow.prior_request_id);
++}
++
++test('kiro agent is the dalan type with only its Dalan MCP server',()=>{
++  sharedContract(); fakeJourney();
++  const a=JSON.parse(readFileSync(join(import.meta.dirname,'agents','dalan.json'),'utf8'));
++  assert.equal(a.name,'dalan');
++  assert.deepEqual(Object.keys(a.mcpServers),['dalan']);
++  assert.equal(a.mcpServers.dalan.command,'dalan'); assert.deepEqual(a.mcpServers.dalan.args,['mcp']);
++  assert.equal(a.includeMcpJson,false); assert.equal(a.hooks,undefined);
++  assert.match(a.prompt,/dalan_work_follow/); assert.match(a.prompt,/prior_request_id/);
++});

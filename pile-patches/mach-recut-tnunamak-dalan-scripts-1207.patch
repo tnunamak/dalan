@@ -1,0 +1,106 @@
+diff --git a/scripts/test-segments.json b/scripts/test-segments.json
+--- a/scripts/test-segments.json
++++ b/scripts/test-segments.json
+@@ -1,4 +1,5 @@
+ [
++  "node --test scripts/test-shard-plan-test.mjs",
+   "node --test scripts/full-snapshot-oracle-test.mjs",
+   "node scripts/relationship-lifecycle-e2e.mjs",
+   "node scripts/phase-trace-test.mjs",
+diff --git a/scripts/test-shard-plan-test.mjs b/scripts/test-shard-plan-test.mjs
+new file mode 100644
+index 0000000..5519b87
+--- /dev/null
++++ b/scripts/test-shard-plan-test.mjs
+@@ -0,0 +1,42 @@
++import assert from 'node:assert/strict';
++import { test } from 'node:test';
++
++const cases = [
++  {ordinal:1, command:'repeat', measuredMs:10},
++  {ordinal:2, command:'repeat', measuredMs:10},
++  {ordinal:3, command:'longest', measuredMs:30},
++  {ordinal:4, command:'host-only', measuredMs:100, serial:true},
++  {ordinal:5, command:'small', measuredMs:5},
++  {ordinal:6, command:'unmeasured'},
++];
++const loadPlanner = async () => {
++  try {
++    return await import('./test-shard-plan.mjs');
++  } catch (error) {
++    if (error.code !== 'ERR_MODULE_NOT_FOUND' || !error.url?.endsWith('/test-shard-plan.mjs')) throw error;
++    assert.fail('the opt-in shard planner must be available');
++  }
++};
++
++test('opt-in shard planner is available and schedules stable measured work before the exclusive phase', async () => {
++  const {planTestShards, assertPlanCoverage} = await loadPlanner();
++  const plan = planTestShards(cases, 2);
++  assert.deepEqual(plan, planTestShards([...cases].reverse(), 2));
++  assert.deepEqual(plan.lanes.map(lane => lane.entries.map(x => x.ordinal)), [[3], [1,2,5]]);
++  assert.deepEqual(plan.lanes.map(lane => lane.estimatedMs), [30,25]);
++  assert.deepEqual(plan.exclusive.map(x => x.ordinal), [4,6]);
++  assertPlanCoverage(cases, plan);
++});
++
++test('shard coverage rejects wrong assignments, duplicate ordinals and missing ordinals independently', async () => {
++  const {planTestShards, assertPlanCoverage} = await loadPlanner();
++  const wrong = planTestShards(cases, 2);
++  wrong.lanes[0].entries[0].command = 'different';
++  assert.throws(() => assertPlanCoverage(cases, wrong), /command does not match manifest ordinal/);
++  const duplicate = planTestShards(cases, 2);
++  duplicate.lanes[1].entries.push(duplicate.lanes[0].entries[0]);
++  assert.throws(() => assertPlanCoverage(cases, duplicate), /duplicate planned ordinal/);
++  const missing = planTestShards(cases, 2);
++  missing.lanes[0].entries.pop();
++  assert.throws(() => assertPlanCoverage(cases, missing), /missing planned ordinal/);
++});
+diff --git a/scripts/test-shard-plan.mjs b/scripts/test-shard-plan.mjs
+new file mode 100644
+index 0000000..c157676
+--- /dev/null
++++ b/scripts/test-shard-plan.mjs
+@@ -0,0 +1,43 @@
++// Pure, opt-in planning. The serial runner does not import this module.
++import assert from 'node:assert/strict';
++
++export function planTestShards(entries, laneCount = 4) {
++  assert(Number.isInteger(laneCount) && laneCount >= 1 && laneCount <= 4, 'lane count must be 1–4');
++  const ordinals = new Set();
++  const ranked = [];
++  const exclusive = [];
++  for (const entry of entries) {
++    const { ordinal, command, measuredMs, serial = false } = entry;
++    assert(Number.isInteger(ordinal) && ordinal >= 1 && ordinal <= entries.length, 'ordinal outside manifest');
++    assert(!ordinals.has(ordinal), 'duplicate manifest ordinal');
++    assert(typeof command === 'string' && command.trim(), 'empty segment command');
++    assert(typeof serial === 'boolean', 'invalid serial marker');
++    assert(measuredMs === undefined || (Number.isFinite(measuredMs) && measuredMs >= 0), 'invalid segment duration');
++    ordinals.add(ordinal);
++    const segment = { ordinal, command, measuredMs: measuredMs ?? null };
++    // Unmeasured segments get no estimated speedup and stay in the serial phase.
++    (serial || measuredMs === undefined ? exclusive : ranked).push(segment);
++  }
++  ranked.sort((a,b) => b.measuredMs - a.measuredMs || a.ordinal - b.ordinal);
++  const lanes = Array.from({ length: laneCount }, (_, index) => ({ lane: index + 1, estimatedMs: 0, entries: [] }));
++  for (const entry of ranked) {
++    const lane = lanes.reduce((best,next) => next.estimatedMs < best.estimatedMs ? next : best);
++    lane.entries.push(entry);
++    lane.estimatedMs += entry.measuredMs;
++  }
++  exclusive.sort((a,b) => a.ordinal - b.ordinal);
++  return { lanes, exclusive };
++}
++
++export function assertPlanCoverage(entries, plan) {
++  const expected = new Map(entries.map(({ordinal,command}) => [ordinal,command]));
++  assert.equal(expected.size, entries.length, 'duplicate manifest ordinal');
++  const seen = new Set();
++  for (const entry of [...plan.lanes.flatMap(lane => lane.entries), ...plan.exclusive]) {
++    assert(expected.has(entry.ordinal), 'unexpected planned ordinal');
++    assert(!seen.has(entry.ordinal), 'duplicate planned ordinal');
++    assert.equal(entry.command, expected.get(entry.ordinal), 'command does not match manifest ordinal');
++    seen.add(entry.ordinal);
++  }
++  assert.equal(seen.size, expected.size, 'missing planned ordinal');
++}

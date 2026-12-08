@@ -1,0 +1,356 @@
+diff --git a/scripts/test-segments.json b/scripts/test-segments.json
+index f6027fb..dfcd97b 100644
+--- a/scripts/test-segments.json
++++ b/scripts/test-segments.json
+@@ -57,6 +57,7 @@
+   "node --test scripts/dalan-first-run-output-test.mjs",
+   "timeout --kill-after=5s 180s nice -n 10 node scripts/dalan-mcp-test.mjs",
+   "node --test src/mcp-stdio-transport.test.mjs",
++  "node --test src/continuing-events.test.mjs",
+   "node --test scripts/schema-subset-test.mjs",
+   "node scripts/schema-subset-length-test.mjs",
+   "node --test scripts/tool-registry-test.mjs",
+diff --git a/src/live-claim-questions.mjs b/src/live-claim-questions.mjs
+index d53277f..eca15d8 100644
+--- a/src/live-claim-questions.mjs
++++ b/src/live-claim-questions.mjs
+@@ -2,6 +2,6 @@
+ export function liveClaimQuestions(row, questions, now = Date.now()) {
+   const claim = row.claim;
+   if (row.status !== 'claimed' || claim?.state !== 'active' || !(Date.parse(claim.lease_expires_at) > now)) return [];
+-  return questions.filter(question => !question.answered_at && question.answer == null &&
++  return questions.filter(question => !question.answered_at && question.answer == null && question.disposition!=='declined' &&
+     question.epoch === claim.epoch && question.claim_id === claim.claim_id);
+ }
+diff --git a/src/server.mjs b/src/server.mjs
+index 2eb0cd8..dc56f32 100644
+--- a/src/server.mjs
++++ b/src/server.mjs
+@@ -1923,6 +1923,17 @@ const adminServer=http.createServer(async(req,res)=>{
+       return json(res,200,{...result,admission:observedAdmission,execution:store.db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(payload.request_id).execution,...repositoryReadScope(stored),...(stored.scope_excluded?.length?{scope_excluded:stored.scope_excluded,scope_paths:stored.scope_paths}:{}),...(readiness?{check_readiness:readiness}:{}),...(submissionWarnings.length?{submission_warnings:submissionWarnings}:{})});
+     }
+     if(url.pathname==='/admission'&&req.method==='GET') { const requestId=id(url.searchParams.get('id'));const row=store.db.prepare('SELECT cancelled_reason FROM assignments WHERE request_id=?').get(requestId)??store.pullQueue.row(requestId); return json(res,200,{exists:!!row,...(row?.cancelled_reason==='expired'?{cancelled_reason:'expired'}:{})}); }
++    if(req.method==='GET'&&(url.pathname==='/continuing/events'||url.pathname==='/continuing/questions')) {
++      const requestId=id(url.searchParams.get('id')), owner=req.headers['x-owner-capability'];
++      res.setHeader('Cache-Control','no-store');
++      if(url.pathname==='/continuing/questions')return json(res,200,{request_id:requestId,questions:store.continuingQuestions(requestId,owner)});
++      return json(res,200,store.continuingEvents(requestId,owner,{after:Number(url.searchParams.get('after')??0),
++        limit:Number(url.searchParams.get('limit')??50),kind:url.searchParams.get('kind')}));
++    }
++    if(req.method==='POST'&&url.pathname==='/continuing/decline') {
++      const requestId=id(body.id), questionId=str(body.question_id,'question_id',128);
++      return json(res,200,store.declineContinuingQuestion(requestId,req.headers['x-owner-capability'],questionId));
++    }
+     if(url.pathname==='/subagent'&&req.method==='GET') {
+       res.setHeader('Cache-Control','no-store');
+       const history=store.subagentHistory(url.searchParams.get('id'),req.headers['x-owner-capability'],
+diff --git a/src/store.mjs b/src/store.mjs
+index 1accdac..e13dab4 100644
+--- a/src/store.mjs
++++ b/src/store.mjs
+@@ -1,3 +1,4 @@
++import {attemptRef,continuingEvent,continuingPage,setupContinuingEvents} from './continuing-events.mjs';
+ import {migrateWorkRecovery,isRecoveryCheckpoint,saveWorkCheckpoint,projectWorkRecovery} from './work-recovery.mjs';
+ import {PullQueue,migratePullQueue,PULL_PAGE_PREFIX} from './pull-queue.mjs';
+ import { defaultPath } from './paths.mjs';
+@@ -1140,6 +1141,7 @@ export class Store {
+         at TEXT NOT NULL
+       ); PRAGMA user_version=75;`);
+       if(version<76) { migrateLocalAttachments(this.db); this.db.exec('PRAGMA user_version=76;'); }
++      setupContinuingEvents(this.db);
+       // These owner-only projections need no backfill and leave existing job receipts intact.
+       this.db.exec(`CREATE TABLE IF NOT EXISTS continuing_subagents(
+         subagent_id TEXT PRIMARY KEY, owner_hash TEXT NOT NULL,
+@@ -1506,6 +1508,7 @@ export class Store {
+       request_id=excluded.request_id,subscription_id=excluded.subscription_id,issued_at=excluded.issued_at,
+       expires_at=excluded.expires_at,boot_id=excluded.boot_id,monotonic_deadline_ms=excluded.monotonic_deadline_ms`)
+       .run(worker,id,sub.id,iso(now),iso(expires),this.leaseBootId,this.monotonicDeadlineFor(expires));
++    continuingEvent(this.db,id,'reserved',iso(now),null);
+   }
+   // D14: a hosted worker's own account of one session. A later job in the same session only extends it.
+   recordWorkerSession(worker,subject,session) {
+@@ -1816,6 +1819,14 @@ export class Store {
+     }
+     return {id:subagentId,binding};
+   }
++  continuingEvents(id,ownerToken,options) {
++    this.owner(id,ownerToken);
++    this.assertProtocolAvailable(id);
++    const page=continuingPage(this.db,id,options);
++    const current=this.db.prepare('SELECT claim_id,epoch FROM claims WHERE request_id=?').get(id);
++    return {...page,current_attempt_id:attemptRef(id,current?.epoch,current?.claim_id),
++      offer:this.ownerOfferView(id),history_retention:'retained_lifecycle_at_migration_and_new_events'};
++  }
+   subagentHistory(subagentId, credential, after=0, limit=30) {
+     this.subagentOwner(subagentId,credential);
+     if(!Number.isSafeInteger(after)||after<0||!Number.isSafeInteger(limit)||limit<1||limit>30)
+@@ -2561,9 +2572,10 @@ export class Store {
+     this.db.prepare("UPDATE claims SET tool_calls=tool_calls+1,last_tool=?,last_tool_at=?,last_tool_error=?,first_workspace_tool_at=CASE WHEN ? THEN COALESCE(first_workspace_tool_at,?) ELSE first_workspace_tool_at END WHERE request_id=? AND subject=? AND worker=? AND state='active'").run(tool,at,error===null?null:String(error).slice(0,200),workspace?1:0,at,id,subject,worker);
+     if(workspace&&error===null&&claimId===claim.claim_id&&!this.leaseExpired(claim)&&
+        ['read_file','apply_patch','run_check'].includes(tool)) {
+-      this.db.prepare(`INSERT INTO offer_start_evidence VALUES(?,?,?)
++      const first=this.db.prepare(`INSERT INTO offer_start_evidence VALUES(?,?,?)
+         ON CONFLICT(request_id) DO UPDATE SET epoch=excluded.epoch,at=excluded.at
+         WHERE excluded.epoch>offer_start_evidence.epoch`).run(id,claim.epoch,at);
++      if(first.changes)continuingEvent(this.db,id,'started',at,claim);
+     }
+ 
+   }); }
+@@ -2905,7 +2917,37 @@ export class Store {
+   hasAssignment(id) { return !!this.db.prepare('SELECT 1 FROM assignments WHERE request_id=?').get(id); }
+   ownerNotes(id) { return this.db.prepare('SELECT id,at,text FROM owner_notes WHERE request_id=? ORDER BY sequence').all(id); }
+   // A clarification row keeps the shape it had before purposes existed; a row with another purpose shows it.
+-  questions(id) { this.assertProtocolAvailable(id);return this.db.prepare('SELECT * FROM job_questions WHERE request_id=? ORDER BY rowid').all(id).map(({purpose,...row})=>purpose==='clarification'?row:{...row,purpose}); }
++  questions(id) { this.assertProtocolAvailable(id);return this.db.prepare('SELECT q.*, d.decided_at AS declined_at FROM job_questions q LEFT JOIN continuing_question_declines d USING(request_id,question_id) WHERE q.request_id=? ORDER BY q.rowid').all(id).map(({purpose,declined_at,...row})=>({...row,...(purpose==='clarification'?{}:{purpose}),...(declined_at?{disposition:'declined',decided_at:declined_at}:{})})); }
++  continuingQuestions(id,ownerToken) {
++    this.owner(id,ownerToken);
++    const claim=this.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id);
++    const job=this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id);
++    return this.questions(id).map(q=>{
++      const declined=this.db.prepare('SELECT 1 FROM continuing_question_declines WHERE request_id=? AND question_id=?').get(id,q.question_id);
++      const same=claim&&claim.epoch===q.epoch&&claim.claim_id===q.claim_id;
++      return {question_id:q.question_id,epoch:q.epoch,attempt_id:attemptRef(id,q.epoch,q.claim_id),
++        purpose:q.purpose??'clarification',state:declined?'declined':q.answered_at?'answered':job?.status!=='claimed'?'closed':!same?'superseded':
++          this.leaseExpired(claim)?'timed_out':claim.state==='active'?'open':'superseded',consumed:!!q.consumed_at};
++    });
++  }
++  declineContinuingQuestion(id,ownerToken,questionId) { return this.inTransaction(()=>{
++    this.owner(id,ownerToken);
++    if(this.isProtocolJob(id)||this.pullQueue.row(id))throw questionError('UNSUPPORTED','use the negotiated protocol question route');
++    validateQuestion(questionId);
++    const question=this.db.prepare('SELECT * FROM job_questions WHERE request_id=? AND question_id=?').get(id,questionId);
++    if(!question||(question.purpose??'clarification')!=='clarification')throw questionError('NO_QUESTION','no ordinary clarification for this request');
++    const old=this.db.prepare('SELECT decided_at FROM continuing_question_declines WHERE request_id=? AND question_id=?').get(id,questionId);
++    if(old)return {request_id:id,question_id:questionId,disposition:'declined',at:old.decided_at};
++    if(!this.db.prepare("SELECT 1 FROM assignments WHERE request_id=? AND status='claimed'").get(id))throw questionError('TERMINAL','assignment is terminal');
++    const claim=this.assertQuestionGrant(id,question);
++    if(question.answered_at!==null)throw questionError('ALREADY_ANSWERED','question already has an answer');
++    const at=this.stamp();
++    this.db.prepare('INSERT INTO continuing_question_declines VALUES(?,?,?,?)').run(id,questionId,question.epoch,at);
++    continuingEvent(this.db,id,'question_declined',at,claim,'question:decline:'+questionId);
++    this.notifyQuestionDecision(id,questionId,claim,true);
++    return {request_id:id,question_id:questionId,disposition:'declined',at};
++  }); }
++
+   questionPurpose(id,questionId) { return this.db.prepare('SELECT purpose FROM job_questions WHERE request_id=? AND question_id=?').get(id,questionId)?.purpose??null; }
+   askQuestion(id,claimId,questionId,text,subject='local-principal',worker='dot',ctx=null,connectionId=null,purpose='clarification') {
+     validateQuestion(questionId,text);
+@@ -2935,6 +2977,7 @@ export class Store {
+     const question=this.db.prepare('SELECT * FROM job_questions WHERE request_id=? AND question_id=?').get(id,questionId);
+     if(!question) throw questionError('NO_QUESTION','question does not exist');
+     const claim=this.assertQuestionGrant(id,question);
++    if(this.db.prepare('SELECT 1 FROM continuing_question_declines WHERE request_id=? AND question_id=?').get(id,questionId))throw questionError('ALREADY_ANSWERED','question was declined');
+     if(question.answered_at!==null) {
+       // Replay the same receipt without updating the answer, lifecycle or wake queue.
+       // Keyed protocol commands keep their stricter command-ledger path.
+@@ -2943,17 +2986,20 @@ export class Store {
+     }
+     this.db.prepare('UPDATE job_questions SET answer=?,answered_at=? WHERE request_id=? AND question_id=?').run(text,this.stamp(),id,questionId);
+     this.lifecycle(id,'waiting','owner',`question:answer:${questionId}`,claim);
++    this.notifyQuestionDecision(id,questionId,claim,false);
++    return {request_id:id,question_id:questionId,answered:true};
++  }
++  notifyQuestionDecision(id,questionId,claim,declined) {
+     this.db.prepare(`UPDATE notifications SET state='suppressed',last_error='structured question answered'
+       WHERE request_id=? AND kind IN ('blocker','wait') AND state IN ('pending','failed','waiting')
+       AND CASE WHEN json_valid(body) THEN json_extract(body,'$.question_id') END=?
+       AND CASE WHEN json_valid(body) THEN json_extract(body,'$.epoch') END=?`).run(id,questionId,claim.epoch);
+     for(const sub of this.activeSubscriptions().filter(sub=>sub.worker===claim.worker&&this.mayAct(sub.worker,id))) {
+       const eventId=`evt_${randomUUID()}`;
+-      const body=JSON.stringify({eventId,name:'assignment.available',timestamp:this.stamp(),data:{request_id:id,title:`Answer available for question ${questionId}`},cursor:null});
++      const body=JSON.stringify({eventId,name:'assignment.available',timestamp:this.stamp(),data:{request_id:id,title:`${declined?'Decision':'Answer'} available for question ${questionId}`},cursor:null});
+       this.db.prepare("INSERT INTO notifications(id,kind,request_id,subscription_id,body,created_at,wake_kind) VALUES(?,'event',?,?,?,?,'owner_note')").run(eventId,id,sub.id,body,this.stamp());
+       this.db.prepare('INSERT INTO question_answer_wakes(notification_id,request_id,question_id,epoch) VALUES(?,?,?,?)').run(eventId,id,questionId,claim.epoch);
+     }
+-    return {request_id:id,question_id:questionId,answered:true};
+   }
+   consumeAnswer(id,claimId,questionId,subject='local-principal',worker='dot',ctx=null,connectionId=null) { return this.transaction(()=>{
+     if(!this.isProtocolJob(id)) {
+@@ -2977,13 +3023,14 @@ export class Store {
+     const question=this.db.prepare('SELECT * FROM job_questions WHERE request_id=? AND question_id=?').get(id,questionId);
+     if(!question) throw questionError('NO_QUESTION','question does not exist');
+     if(question.claim_id!==claim.claim_id||question.epoch!==claim.epoch) throw questionError('STALE_EPOCH','question belongs to an earlier grant');
+-    if(question.answered_at===null) throw questionError('NO_ANSWER','question has not been answered');
++    const declined=this.db.prepare('SELECT 1 FROM continuing_question_declines WHERE request_id=? AND question_id=?').get(id,questionId);
++    if(question.answered_at===null&&!declined) throw questionError('NO_ANSWER','question has not been answered');
+     const duplicate=question.consumed_at!==null;
+     if(!duplicate) {
+       this.db.prepare('UPDATE job_questions SET consumed_at=? WHERE request_id=? AND question_id=?').run(this.stamp(),id,questionId);
+       this.lifecycle(id,'working',`worker:${subject}`,`question:consume:${questionId}`,claim);
+     }
+-    return {question_id:questionId,answer:question.answer,duplicate};
++    return {question_id:questionId,answer:question.answer,duplicate,...(declined?{disposition:'declined'}:{})};
+   }
+   assertQuestionsResolved(id,claimId,outcome='completed') {
+     if(['blocked','failed',PROVIDER_REFUSAL].includes(outcome)) return true;
+@@ -2999,7 +3046,8 @@ export class Store {
+     const assignment=this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(wake.request_id);
+     if(assignment?.status!=='claimed') return false;
+     const question=this.db.prepare('SELECT * FROM job_questions WHERE request_id=? AND question_id=?').get(wake.request_id,wake.question_id);
+-    if(!question||question.answered_at===null||question.consumed_at!==null||question.epoch!==wake.epoch) return false;
++    if(!question||question.consumed_at!==null||question.epoch!==wake.epoch) return false;
++    if(question.answered_at===null&&!this.db.prepare('SELECT 1 FROM continuing_question_declines WHERE request_id=? AND question_id=?').get(wake.request_id,wake.question_id))return false;
+     try { this.assertQuestionGrant(row.request_id,question);return true; } catch { return false; }
+   }
+   note(id,text) { return this.transaction(() => this.noteInTransaction(id,text)); }
+diff --git a/src/continuing-events.mjs b/src/continuing-events.mjs
+new file mode 100644
+index 0000000..39fddac
+--- /dev/null
++++ b/src/continuing-events.mjs
+@@ -0,0 +1,59 @@
++import {createHash} from 'node:crypto';
++const eventKinds=['queued','reserved','accepted','started','progress','blocked','completed','abandoned','cancelled','question_open','question_answered','question_declined','question_consumed'];
++const mapped=row=>{
++  const q=/^question:(ask|answer|consume|decline):([\w.:-]{1,128})$/.exec(row.reason??'');
++  if(q)return {kind:{ask:'question_open',answer:'question_answered',consume:'question_consumed',decline:'question_declined'}[q[1]],question_id:q[2]};
++  return {kind:{claimed:'accepted',working:'progress'}[row.kind]??row.kind};
++};
++export const attemptRef=(id,epoch,claimId)=>claimId==null||epoch==null?null:
++  'run_'+createHash('sha256').update(JSON.stringify([id,epoch,claimId])).digest('hex').slice(0,32);
++
++export function setupContinuingEvents(db){
++  db.exec(`
++    CREATE TABLE IF NOT EXISTS continuing_events(
++      seq INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT NOT NULL,
++      claim_id TEXT, epoch INTEGER, kind TEXT NOT NULL, at TEXT NOT NULL,
++      source TEXT NOT NULL, reason TEXT, lifecycle_id INTEGER UNIQUE
++    );
++    CREATE INDEX IF NOT EXISTS continuing_events_by_request ON continuing_events(request_id,seq);
++    CREATE TABLE IF NOT EXISTS continuing_question_declines(
++      request_id TEXT NOT NULL, question_id TEXT NOT NULL, epoch INTEGER NOT NULL, decided_at TEXT NOT NULL,
++      PRIMARY KEY(request_id,question_id),
++      FOREIGN KEY(request_id,question_id) REFERENCES job_questions(request_id,question_id) ON DELETE CASCADE
++    );
++    CREATE TRIGGER IF NOT EXISTS continuing_events_follow_lifecycle AFTER INSERT ON lifecycle_events BEGIN
++      INSERT OR IGNORE INTO continuing_events(request_id,claim_id,epoch,kind,at,source,reason,lifecycle_id)
++        VALUES(NEW.request_id,NEW.claim_id,NEW.epoch,NEW.type,NEW.at,NEW.source,
++          CASE WHEN NEW.reason GLOB 'question:*:*' THEN substr(NEW.reason,1,160) END,NEW.id);
++    END;
++    CREATE TRIGGER IF NOT EXISTS continuing_events_prune_lifecycle AFTER DELETE ON lifecycle_events BEGIN
++      DELETE FROM continuing_events WHERE lifecycle_id=OLD.id;
++    END;`);
++  // Older progress records establish no substantive start or authority.
++  if(!db.prepare("SELECT 1 FROM bridge_state WHERE key='continuing-events-backfill-v1'").get()){
++    db.exec(`
++      INSERT OR IGNORE INTO continuing_events(request_id,claim_id,epoch,kind,at,source,reason,lifecycle_id)
++        SELECT request_id,claim_id,epoch,type,at,'backfill',CASE WHEN reason GLOB 'question:*:*' THEN substr(reason,1,160) END,id FROM lifecycle_events ORDER BY id;
++      INSERT INTO bridge_state(key,value) VALUES('continuing-events-backfill-v1','1');`);
++  }
++}
++
++export function continuingEvent(db,id,kind,at,claim,reason=null){
++  if(!eventKinds.includes(kind))throw Error('invalid continuing event kind');
++  db.prepare("INSERT INTO continuing_events(request_id,claim_id,epoch,kind,at,source,reason) VALUES(?,?,?,?,?,'live',?)")
++    .run(id,claim?.claim_id??null,claim?.epoch??null,kind,at,reason);
++}
++
++export function continuingPage(db,id,{after=0,limit=50,kind=null}={}){
++  if(!Number.isSafeInteger(after)||after<0||!Number.isSafeInteger(limit)||limit<1||limit>100||
++      (kind!==null&&!eventKinds.includes(kind)))throw Error('invalid_continuing_cursor');
++  const rows=db.prepare('SELECT seq,claim_id,epoch,kind,at,source,reason FROM continuing_events WHERE request_id=? AND seq>? ORDER BY seq LIMIT ?').all(id,after,limit+1);
++  const scanned=rows.slice(0,limit), has_more=rows.length>limit;
++  const events=scanned.flatMap(row=>{
++    const projected=mapped(row);
++    if(!eventKinds.includes(projected.kind)||kind!==null&&kind!==projected.kind)return [];
++    return [{seq:row.seq,job_id:id,attempt_id:attemptRef(id,row.epoch,row.claim_id),epoch:row.epoch,at:row.at,
++      source:row.source,...projected}];
++  });
++  return {job_id:id,events,next_cursor:scanned.at(-1)?.seq??after,has_more};
++}
+diff --git a/src/continuing-events.test.mjs b/src/continuing-events.test.mjs
+new file mode 100644
+index 0000000..a098f07
+--- /dev/null
++++ b/src/continuing-events.test.mjs
+@@ -0,0 +1,90 @@
++import assert from 'node:assert/strict';
++import {test} from 'node:test';
++import {mkdtempSync,rmSync} from 'node:fs';
++import {join} from 'node:path';
++import {tmpdir} from 'node:os';
++import {Store} from './store.mjs';
++function fixture(fn){
++  const root=mkdtempSync(join(tmpdir(),'dalan-event-fixture-')), file=join(root,'store.db');
++  try{return fn(file);}finally{rmSync(root,{recursive:true,force:true});}
++}
++const payload=id=>({schema_version:1,request_id:id,brief:'Synthetic case',inputs:[],execution_scope:'read-only',expected_output:'text'});
++const none={mode:'none'}, owner='fixture-owner',subject='fixture-worker';
++test('old retained history is backfilled as history only; a filtered empty page advances',()=>fixture(file=>{
++  let store=new Store(file);
++  const job='fixture_reconnect';
++  store.submit(payload(job),none,null,owner);
++  const grant=store.claim(job,'cli',subject,4);
++  store.progress(job,grant.claim_id,'Inert historical progress note',subject);
++  store.db.exec(`DROP TRIGGER continuing_events_follow_lifecycle; DROP TRIGGER continuing_events_prune_lifecycle;
++    DROP TABLE continuing_events; DROP TABLE continuing_question_declines;
++    DELETE FROM bridge_state WHERE key='continuing-events-backfill-v1';`);
++  store.db.close();
++  store=new Store(file);
++  try{
++    assert.throws(()=>store.continuingEvents(job,'different owner'),/invalid owner capability/);
++    const first=store.continuingEvents(job,owner,{limit:1,kind:'accepted'});
++    assert.deepEqual(first.events,[]);
++    assert.equal(first.has_more,true);
++    assert(first.next_cursor>0);
++    const second=store.continuingEvents(job,owner,{after:first.next_cursor,limit:1,kind:'accepted'});
++    assert.equal(second.events[0].kind,'accepted');
++    assert.equal(second.events[0].source,'backfill');
++    assert.equal(second.current_attempt_id,second.events[0].attempt_id);
++    assert.notEqual(second.current_attempt_id,grant.claim_id);
++    assert.equal(second.offer.state,'accepted');
++    assert.equal(second.offer.started_at,null);
++    store.recordToolActivity(job,subject,'dot','read_file',{workspace:true,claimId:grant.claim_id});
++    const after=store.continuingEvents(job,owner,{after:second.next_cursor});
++    assert.deepEqual(after.events.map(e=>e.kind),['progress','started']);
++    assert(after.events.every(e=>e.attempt_id===second.current_attempt_id));
++    assert.equal(after.offer.state,'started');
++    assert(!JSON.stringify(after).includes('Inert historical progress note'));
++  }finally{store.db.close();}
++}));
++test('accepted then unstarted loss is not a start; stale attempts cannot answer',()=>fixture(file=>{
++  let time=Date.now();
++  const store=new Store(file,{now:()=>time});
++  const job='fixture_late_attempt';
++  try{
++    store.submit(payload(job),none,null,owner);
++    const first=store.claim(job,'cli',subject,4,undefined,'dot',undefined,5);
++    store.askQuestion(job,first.claim_id,'ask-one','Which finite fixture?',subject);
++    time+=600000;
++    assert.equal(store.continuingQuestions(job,owner)[0].state,'timed_out');
++    assert.throws(()=>store.declineContinuingQuestion(job,owner,'ask-one'),/expired|earlier grant/);
++    store.abandon(job,{actor:'system',reason:'lease_expired'});
++    const next=store.claim(job,'cli-next',subject,4);
++    const feed=store.continuingEvents(job,owner);
++    const accepts=feed.events.filter(e=>e.kind==='accepted');
++    assert.equal(accepts.length,2);
++    assert.notEqual(accepts[0].attempt_id,accepts[1].attempt_id);
++    assert.equal(feed.events.some(e=>e.kind==='started'),false);
++    assert.equal(store.continuingQuestions(job,owner)[0].state,'superseded');
++    assert.notEqual(next.claim_id,first.claim_id);
++    assert.throws(()=>store.answerQuestion(job,'ask-one','late'),/earlier grant/);
++  }finally{store.db.close();}
++}));
++test('answer and decline share owner and epoch fencing, exact replay and closed records',()=>fixture(file=>{
++  const store=new Store(file);
++  const job='fixture_decision';
++  try{
++    store.submit(payload(job),none,null,owner);
++    const grant=store.claim(job,'cli',subject,4);
++    const ask=(q,purpose='clarification')=>store.askQuestion(job,grant.claim_id,q,'Inert question?',subject,'dot',null,null,purpose);
++    ask('q-answer');ask('q-decline');ask('q-human','human_decision');
++    const ans=store.answerQuestion(job,'q-answer','inert answer');
++    assert.deepEqual(store.answerQuestion(job,'q-answer','inert answer'),ans);
++    assert.throws(()=>store.declineContinuingQuestion(job,'other','q-decline'),/invalid owner capability/);
++    assert.throws(()=>store.declineContinuingQuestion(job,owner,'q-human'),/no ordinary clarification/);
++    const declined=store.declineContinuingQuestion(job,owner,'q-decline');
++    assert.deepEqual(store.declineContinuingQuestion(job,owner,'q-decline'),declined);
++    assert.throws(()=>store.answerQuestion(job,'q-decline','attempted rewrite'),/declined/);
++    assert.deepEqual(store.consumeAnswer(job,grant.claim_id,'q-decline',subject),
++      {question_id:'q-decline',answer:null,duplicate:false,disposition:'declined'});
++    assert.equal(store.continuingQuestions(job,owner).find(q=>q.question_id==='q-decline').consumed,true);
++    const kinds=store.continuingEvents(job,owner).events.map(e=>e.kind);
++    assert.equal(kinds.filter(k=>k==='question_answered').length,1);
++    assert.equal(kinds.filter(k=>k==='question_declined').length,1);
++  }finally{store.db.close();}
++}));

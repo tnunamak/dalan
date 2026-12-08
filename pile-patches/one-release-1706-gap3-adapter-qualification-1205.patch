@@ -1,0 +1,118 @@
+diff --git a/src/a2a-worker-adapter.test.mjs b/src/a2a-worker-adapter.test.mjs
+index 36348b8..2de632d 100644
+--- a/src/a2a-worker-adapter.test.mjs
++++ b/src/a2a-worker-adapter.test.mjs
+@@ -98,3 +98,32 @@ test('Store binding enforces the original grant and owner answer, then keeps the
+     assert.equal(store.get(payload.request_id).report.result,'result from remote fixture\r\n');
+   } finally {store.db.close();rmSync(tmp,{recursive:true,force:true});}
+ });
++
++test('A2A qualification requires every exact lifecycle receipt including independent stop observation',async()=>{
++  const {evaluateA2aAdapterEvidence}=await import('./a2a-adapter-evidence.mjs');
++  const pin={adapter_id:'a2a-owner-step-v1',revision:'a'.repeat(64),resource_fingerprint:'b'.repeat(64),protocol:'1.0',binding:'JSONRPC',sdk:'a2a-sdk-1.3.0'};
++  const work={request_id:'work-original',remote_task_id:'task-1',remote_context_id:'context-1',lease_id:'lease-1',epoch:1};
++  const stop={...work,request_id:'work-stop',remote_task_id:'task-2',remote_context_id:'context-2',lease_id:'lease-2'};
++  const stages=[
++    ['offer','adapter_admission','offered',{operation_id:'operation-1'}],
++    ['accept','remote_task','accepted',{operation_id:'operation-1'}],
++    ['question','owner_question','identified',{question_id:'q-1'}],
++    ['result','owner_report','sealed',{report_sha256:'c'.repeat(64)}],
++    ['stop_requested','adapter_receipt','requested',{compute_stopped:null}],
++    ['stop_observed','independent_stop_observer','stopped',{compute_stopped:true,request_receipt_id:'receipt-4'}],
++    ['recover','owner_recovery','original',{report_sha256:'c'.repeat(64),original_receipt_id:'receipt-3'}],
++  ];
++  const receipts=stages.map(([stage,issuer,state,extra],sequence)=>({...pin,...(stage.startsWith('stop_')?stop:work),
++    stage,issuer,state,sequence,id:'receipt-'+sequence,...extra}));
++  const whole={...pin,work,stop_case:stop,receipts};
++  assert.deepEqual(evaluateA2aAdapterEvidence(whole,pin),{qualified:true,problems:[]});
++  for(const row of receipts){
++    assert(evaluateA2aAdapterEvidence({...whole,receipts:receipts.filter(r=>r!==row)},pin).problems.includes(row.stage+'_missing'));
++    assert(evaluateA2aAdapterEvidence({...whole,receipts:receipts.map(r=>r===row?{...r,epoch:2}:r)},pin).problems.includes(row.stage+'_receipt_binding_mismatch'));
++  }
++  assert(evaluateA2aAdapterEvidence({...whole,receipts:receipts.map(r=>r.stage==='stop_observed'?{...r,issuer:'remote_ack'}:r)},pin)
++    .problems.includes('stop_observed_receipt_binding_mismatch'));
++  assert(evaluateA2aAdapterEvidence({...whole,receipts:receipts.map(r=>r.stage==='recover'?{...r,original_receipt_id:'substitute'}:r)},pin)
++    .problems.includes('recovery_did_not_return_original_result'));
++  assert.equal(evaluateA2aAdapterEvidence({...whole,protocol:'0.3.0'},pin).qualified,false);
++});
+diff --git a/docs/a2a-adapter-evidence.md b/docs/a2a-adapter-evidence.md
+new file mode 100644
+index 0000000..529c373
+--- /dev/null
++++ b/docs/a2a-adapter-evidence.md
+@@ -0,0 +1,18 @@
++# Check evidence for an outbound worker
++
++The offline evidence checker answers whether a recorded adapter run proves the
++outbound A2A lifecycle you intend to claim. Compare it with a separately
++verified adapter ID, revision, vetted resource fingerprint, SDK version and
++A2A 1.0 JSON-RPC negotiation. Use source-reviewed receipts from the authorized
++probe, not names asserted by a remote agent. The checker does not verify
++signatures, enable a worker, or establish that an arbitrary export is true.
++
++Record one scoped offer and corresponding accepted remote task, an identified
++owner question, a sealed report and recovery of that original receipt/digest.
++In a separate job, record both the stop request and an independently observed
++physical stop. A remote cancellation acknowledgement is not physical stop.
++Missing, duplicate or cross-bound evidence remains unqualified. These are
++offline worker-adapter facts, not a new wire protocol, host capability record
++or admission override.
++
++Run `node --test src/a2a-worker-adapter.test.mjs` for the synthetic controls.
+diff --git a/src/a2a-adapter-evidence.mjs b/src/a2a-adapter-evidence.mjs
+new file mode 100644
+index 0000000..885ca45
+--- /dev/null
++++ b/src/a2a-adapter-evidence.mjs
+@@ -0,0 +1,51 @@
++// Offline evidence gate only. A passing record cannot authorize dispatch.
++const requirements=['offer','accept','question','result','stop_requested','stop_observed','recover'];
++const hex=x=>typeof x==='string'&&/^[a-f0-9]{64}$/.test(x);
++const word=x=>typeof x==='string'&&/^[A-Za-z0-9_.:-]{1,128}$/.test(x);
++const seq=x=>Number.isSafeInteger(x)&&x>=0;
++const types={
++  offer:['adapter_admission','offered'],
++  accept:['remote_task','accepted'],
++  question:['owner_question','identified'],
++  result:['owner_report','sealed'],
++  stop_requested:['adapter_receipt','requested'],
++  stop_observed:['independent_stop_observer','stopped'],
++  recover:['owner_recovery','original'],
++};
++
++export function evaluateA2aAdapterEvidence(record,expected){
++  const problems=[];
++  const base=['adapter_id','revision','resource_fingerprint','protocol','binding','sdk'];
++  if(!word(expected?.adapter_id)||!hex(expected?.revision)||!hex(expected?.resource_fingerprint)||
++     expected?.protocol!=='1.0'||expected?.binding!=='JSONRPC'||!word(expected?.sdk)||
++     !record||base.some(k=>record[k]!==expected[k]))problems.push('adapter_identity_or_negotiation_mismatch');
++  const work=record?.work,stop=record?.stop_case;
++  const validCase=c=>word(c?.request_id)&&word(c?.remote_task_id)&&word(c?.remote_context_id)&&
++    seq(c?.epoch)&&c.epoch>=1&&word(c?.lease_id);
++  if(!validCase(work)||!validCase(stop)||work.request_id===stop.request_id)problems.push('invalid_or_nonindependent_case_binding');
++  const rows=Array.isArray(record?.receipts)?record.receipts:[];
++  if(rows.some(row=>!row||!requirements.includes(row.stage)))problems.push('unexpected_receipt_stage');
++  const byStage={};
++  for(const stage of requirements){
++    const selected=rows.filter(row=>row?.stage===stage);
++    if(selected.length!==1){problems.push(stage+(selected.length?'_ambiguous':'_missing'));continue;}
++    const r=selected[0],bound=stage.startsWith('stop_')?stop:work,[issuer,state]=types[stage];
++    if(!word(r.id)||!seq(r.sequence)||r.issuer!==issuer||r.state!==state||
++      r.adapter_id!==expected?.adapter_id||r.revision!==expected?.revision||r.resource_fingerprint!==expected?.resource_fingerprint||
++      !bound||['request_id','remote_task_id','remote_context_id','lease_id','epoch'].some(k=>r[k]!==bound[k]))
++      problems.push(stage+'_receipt_binding_mismatch');
++    byStage[stage]=r;
++  }
++  const {offer,accept,question,result,recover,stop_requested:requestStop,stop_observed:observedStop}=byStage;
++  if(new Set(Object.values(byStage).map(x=>x.id)).size!==Object.keys(byStage).length)problems.push('duplicate_receipt_identity');
++  if(offer&&accept&&(!word(offer.operation_id)||accept.operation_id!==offer.operation_id||accept.sequence<=offer.sequence))
++    problems.push('accept_did_not_follow_original_offer');
++  if(accept&&question&&result&&(!word(question.question_id)||question.sequence<=accept.sequence||result.sequence<=question.sequence||!hex(result.report_sha256)))
++    problems.push('question_or_authoritative_result_unbound');
++  if(result&&recover&&(recover.original_receipt_id!==result.id||recover.report_sha256!==result.report_sha256||recover.sequence<=result.sequence))
++    problems.push('recovery_did_not_return_original_result');
++  if(requestStop&&observedStop&&(requestStop.id!==observedStop.request_receipt_id||observedStop.sequence<=requestStop.sequence||
++      requestStop.compute_stopped!==null||observedStop.compute_stopped!==true))
++    problems.push('physical_stop_not_independently_observed');
++  return {qualified:problems.length===0,problems};
++}

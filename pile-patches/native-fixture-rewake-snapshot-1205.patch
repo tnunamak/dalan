@@ -1,0 +1,40 @@
+diff --git a/src/test-support/full-snapshot.mjs b/src/test-support/full-snapshot.mjs
+index 9b32e0b..ceacd72 100644
+--- a/src/test-support/full-snapshot.mjs
++++ b/src/test-support/full-snapshot.mjs
+@@ -9,8 +9,9 @@ import {isDeepStrictEqual} from 'node:util';
+ 
+ // Not scoped to one assignment, and written by background timers or by call accounting that runs before any claim
+ // check. An authenticated call can record activity and end its own worker's break even if the claim is refused.
++// ordinary_rewake_capacity is keyed by worker, subject and connection, and gets pruned independently of jobs.
+ const unscopedIgnored=new Set(['alert_cursors','alert_episodes','break_notices','bridge_state','worker_breaks','scoped_worker_breaks','integration_verifications',
+-  'learned_limits','lifecycle_daily','lifecycle_retention','operator_state','protocol_delivery_attempts','schema_migrations',
++  'learned_limits','lifecycle_daily','lifecycle_retention','ordinary_rewake_capacity','operator_state','protocol_delivery_attempts','schema_migrations',
+   'subscription_storage_meta','worker_activity','worker_calls']);
+ // Not scoped to one assignment, but a claim-bound tool call must never write them.
+ const unscopedCompared=new Set(['relationships','continuing_subagents','messages','subscriptions','t3_audit','registered_tools','tool_grants','tool_registry_log',
+diff --git a/src/test-support/full-snapshot-rewake.test.mjs b/src/test-support/full-snapshot-rewake.test.mjs
+new file mode 100644
+index 0000000..324200e
+--- /dev/null
++++ b/src/test-support/full-snapshot-rewake.test.mjs
+@@ -0,0 +1,19 @@
++import assert from 'node:assert/strict';
++import {test} from 'node:test';
++import {Store} from '../store.mjs';
++import {fullSnapshot} from './full-snapshot.mjs';
++
++test('worker rewake observations do not belong to any work snapshot',()=>{
++  const store=new Store(':memory:',{now:()=>1000});
++  try {
++    const id='fixture_snapshot_job';
++    store.submit({schema_version:1,request_id:id,brief:'inert',inputs:[],expected_output:'one report',execution_scope:'read-only'},
++      {mode:'none'},null,'fixture-owner');
++    const before=fullSnapshot(store.db,id);
++    store.recordOrdinaryRewakeCapacity({worker:'dot',subject:'inert',connectionId:'fixture',freeLanes:2,accepting:true});
++    assert.equal(store.db.prepare('SELECT count(*) n FROM ordinary_rewake_capacity').get().n,1);
++    assert.deepEqual(fullSnapshot(store.db,id),before);
++    store.db.exec('CREATE TABLE unknown_fixture_scope(id INTEGER PRIMARY KEY)');
++    assert.throws(()=>fullSnapshot(store.db,id),/cannot scope table unknown_fixture_scope/);
++  } finally { store.db.close(); }
++});
