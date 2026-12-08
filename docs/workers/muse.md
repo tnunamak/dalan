@@ -4,13 +4,21 @@
 Muse is a hosted worker at muse.ai, connected via remote HTTPS MCP. A queued job alone does not launch it.
 ## Unattended settings
 Approved OAuth uses `dalan.read` and `dalan.work`; the client refreshes credentials and separately renews Events before `refreshBefore` if subscribed. Documented text smoke: read-only, executor `none`, no repo grant.
-unknown: current poll cadence or independent subscribed wake; slot ceiling/free capacity, repo grants, capabilities, other executor modes and vendor limits.
+unknown: repo grants, capabilities, other executor modes and vendor limits. Wake mode and measured capacity are below.
+## How a run starts
+A signal hook on Muse's side polls this worker's wake signal (`dalan connect signal-token --worker muse`) and starts a Muse run when `work` is true. Measured cadence: one poll every 30 s (p90 33 s; longest gap 15 min) on 2026-12-07/08. Muse has no Events subscription, so the bridge's webhook wake does not reach it.
+## Measured limits
+Measured on one bridge over the 7 days to 2026-12-08, from lifecycle events; `dalan metrics` shows the same pickup figures per worker (`pickup24h/NAME`, `waited24h/NAME`).
+- Peak of 8 jobs held at once.
+- 5,600 claims of 4,661 jobs; 4,577 completed and 870 blocked reports.
+- Pickup from queued to first claim: p50 4.5 min, p90 30 min; 38% within the 180 s pickup budget.
+- 994 claims (17.8%) ended because the lease expired. A Muse run has a 10-minute turn cap, so a job that needs longer must be resumed by a later run.
 ## Who can change it
 The account holder handles the Muse account sign-in and vendor trigger. The authorized bridge operator manages Dalan profile, approved connection, grants and limits; bridge configuration cannot enable vendor wake.
 ## How to check
 Use `dalan connect list` (`revoked_at: null` for intended built-in connection), `dalan worker list NAME --json` (intended repo grants), and `dalan get REQUEST_ID --json` (actual worker/executor). In `dalan status --json`, look for recent `last_worker_call_at`/`last_list_pending_at`, no `stale_claims`, and pickup when eligible with capacity (`claimed_outer_count`, `max_claimed_outer_assignments`, `queue_classes`). Poll-only needs fresh authenticated pulls; subscribed mode also needs an unexpired subscription and actual wake/pickup.
 ## Known limit
-Dalan cannot start Muse by queueing work alone. A run needs a verified path from an event to a Muse run: Muse subscribes with `events/subscribe` for `assignment.available` on the approved connection, serves a verified HTTPS callback that returns 2xx and the exact challenge, checks signed events, drops duplicate event IDs, starts a fresh poll and claim, and renews before `refreshBefore`. Bridge configuration cannot supply the callback or the vendor start hook, and a 2xx reply proves only transport, not pickup. Nothing here is configured or verified; if Muse has no inbound webhook or start hook, only coarse scheduled polls remain and a pickup under 60 s cannot be promised. Source: src/server.mjs (events/subscribe), docs/codex-to-muse.md, docs/pull-workers.md.
+Dalan cannot start Muse by queueing work alone. A run needs a verified path from an event to a Muse run: Muse subscribes with `events/subscribe` for `assignment.available` on the approved connection, serves a verified HTTPS callback that returns 2xx and the exact challenge, checks signed events, drops duplicate event IDs, starts a fresh poll and claim, and renews before `refreshBefore`. Bridge configuration cannot supply the callback or the vendor start hook, and a 2xx reply proves only transport, not pickup. Muse uses the signal-hook path instead (see How a run starts); the Events path is not configured. Source: src/server.mjs (events/subscribe), docs/codex-to-muse.md, docs/pull-workers.md.
 ## Known faults
-Reported incident: no Muse subscription, claims only on polls. unknown: fix state; check observed wake mode, not merely whether the bridge sent an event.
+Reported incident: no Muse subscription, claims only on polls. Fixed by the signal hook measured above; check observed polls in the request log, not merely whether the bridge sent an event.
 Source: [Muse setup](../codex-to-muse.md), [acceptance sheet](../trials/muse.md), [liveness](../connection-longevity.md).
