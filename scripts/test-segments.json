@@ -448,7 +448,7 @@
   "node --test scripts/service-launchd-test.mjs",
   "node --test scripts/ack-ledger-concurrent-test.mjs",
   "node scripts/design-docs-test.mjs",
-  "node --test src/get-summary-revisions.test.mjs",
+  "node --test src/get-summary-revisions.test.mjs scripts/worker-test-result-origin.test.mjs",
   "node --test src/h0383-defect.test.mjs",
   "node scripts/host-neutrality-test.mjs",
   "node scripts/catalog-switch-inventory-test.mjs",
