@@ -860,7 +860,8 @@ function pagedReadFiles(regularFiles,scope,dropped) {
   };
   const files=regularFiles.filter(path=>within(path,scope)&&!matchesExcluded(key(path)));
   if(files.some(path=>!isLiteralScopePath(path)||path.split('/').some(part=>part.toLowerCase()==='.git')||hasSecretContent(path))) return null;
-  // Bound the persisted and machine-readable list independently of the brief.
+  // Bound one serialized approved-file list, not the complete assignment or any response.
+  // The same list may also be serialized in read_list and read_paths.
   return bytes(JSON.stringify(files))<=256*1024?files:null;
 }
 export function narrowScope(scope,files,bad) {
