@@ -1420,7 +1420,10 @@ export class Workspace {
     const ids=availableChecks(repo,dir);
     for(const id of ids) {
       if(id===CHECK_BEFORE_FINISH) continue;
-      const globs=detectCheckWithOrigin(repo,dir,id)?.spec?.test_path_globs;
+      const found=detectCheckWithOrigin(repo,dir,id);
+      // Only an owner-configured check may replace the default: a check the checkout itself declares would be refused at run time.
+      if(found?.from!=='owner_config') continue;
+      const globs=found.spec?.test_path_globs;
       if(Array.isArray(globs)&&changed.some(file=>globs.some(glob=>path.matchesGlob(file,glob))&&fs.existsSync(path.join(dir,file)))) return id;
     }
     return ids.includes(CHECK_BEFORE_FINISH)?CHECK_BEFORE_FINISH:null;
@@ -1474,10 +1477,19 @@ export class Workspace {
       const attempt=`${requestId}:${claimId}:${diff.sha256}`;
       if(this.autoChecked.has(attempt)) return skipped('auto_check_already_attempted');
       this.autoChecked.add(attempt);
-      const started=await this.check(requestId,claimId,subject,checkId,worker);
+      const unusable=result=>result?.status==='capability_not_available'||result?.skipped;
+      let ran=checkId, started;
+      // A test-file check that cannot run (its selection is refused, say) falls back to the default check once, so the change is still tested.
+      try { started=await this.check(requestId,claimId,subject,checkId,worker); }
+      catch(error) { if(checkId===CHECK_BEFORE_FINISH) throw error; started={skipped:true,reason:checkSkipReason(error)}; }
       await settle();
-      if(started?.status==='capability_not_available'||started?.skipped) return skipped(`${checkId}: ${started.reason??'refused'}`);
-      return {check_id:checkId,started:started?.check_run_id??null};
+      if(unusable(started)&&checkId!==CHECK_BEFORE_FINISH&&availableChecks(input.github_repo,dir).includes(CHECK_BEFORE_FINISH)&&!covered()) {
+        ran=CHECK_BEFORE_FINISH;
+        started=await this.check(requestId,claimId,subject,CHECK_BEFORE_FINISH,worker);
+        await settle();
+      }
+      if(unusable(started)) return skipped(`${ran}: ${started.reason??'refused'}`);
+      return {check_id:ran,started:started?.check_run_id??null};
     } catch(error) {
       if(error instanceof FinishCheckPending) throw error;
       // Cleanup may throw after check() has already persisted a completed result.

@@ -345,6 +345,15 @@ try {
   fs.writeFileSync(path.join(config,'checks.json'),JSON.stringify({'example-owner/fixture':{checks:{
     default:{argv:['/runtime/node','-e','console.log("DEFAULT_RAN")'],host_budget:budget,timeout_ms:15000,output_bytes:8192},
     tests:{argv:['/runtime/node','--test','{test_files}'],test_path_globs:['test/*.test.mjs'],host_budget:budget,timeout_ms:15000,output_bytes:8192}}}}),{mode:0o600});
+  // 15a. A test-file check that cannot run this change (too many matching test files to select) falls back to the default check.
+  const many=Array.from({length:17},(_,i)=>`diff --git a/test/many${i}.test.mjs b/test/many${i}.test.mjs\nnew file mode 100644\n--- /dev/null\n+++ b/test/many${i}.test.mjs\n@@ -0,0 +1,2 @@\n+import test from 'node:test';\n+test('m${i}', () => {});\n`).join('');
+  const fb=submit('host'),fbClaim=await claimJob(fb);
+  await call('apply_patch',{request_id:fb,claim_id:fbClaim,patch:many});
+  await call('finish',{request_id:fb,claim_id:fbClaim,outcome:'completed',summary:'done',result:'seventeen tests added'});
+  const fbEvents=events(fb);
+  assert(fbEvents.some(e=>e.type==='check_passed'&&/check_id=default/.test(e.reason)),JSON.stringify(fbEvents));
+  console.log('PASS a test-file check that cannot select the change falls back to the default check');
+
   const testPatch=`diff --git a/test/own.test.mjs b/test/own.test.mjs\nnew file mode 100644\n--- /dev/null\n+++ b/test/own.test.mjs\n@@ -0,0 +1,2 @@\n+import test from 'node:test';\n+test('own', () => {});\n`;
   const tf=submit('host'),tfClaim=await claimJob(tf);
   await call('apply_patch',{request_id:tf,claim_id:tfClaim,patch:testPatch});
@@ -353,6 +362,7 @@ try {
   assert.deepEqual(tfEvents.map(e=>e.type),['check_started','check_passed'],JSON.stringify(tfEvents));
   assert.match(tfEvents[1].reason,/check_id=tests/);
   console.log('PASS a blocked report with a change runs the test-file check that matches the change');
+
 } finally {
   await stopChild(service);
   await new Promise(resolve => jwks.close(resolve));
