@@ -1011,7 +1011,8 @@ async function main() {
     case 'metrics': {
       if(args.some((a,i)=>a.startsWith('--')&&!['--json','--since'].includes(a)&&args[i-1]!=='--since')) throw new Error('metrics accepts only --since RFC3339 and --json');
       if(args.includes('--since')&&!option('--since')) throw new Error('--since requires an RFC 3339 time');
-      result=await request('/metrics'+(option('--since')?'?since='+encodeURIComponent(option('--since')):''));
+      // A large bridge computes the report on its own thread for minutes; wait for it.
+      result=await request('/metrics'+(option('--since')?'?since='+encodeURIComponent(option('--since')):''),'GET',undefined,{},300000);
       if(!json) { result=explainMetrics(result).replace(/ (?=[\w/]+=)/g,'\n  '); plainOutput=true; }
       break;
     }

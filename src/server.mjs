@@ -64,7 +64,8 @@ import { assignmentInput, loadCapacity, mirrorPath } from './projects.mjs';
 import { createPinOfferReadiness } from './pin-offer-readiness.mjs';
 import { authConfig, assertPublicRouteAuth, isLoopbackBindHost, protectedResource, challenge, verifyBearer, needScope } from './auth.mjs';
 import { beginMcpOutcome, recordMcpResponse, pathShape, uaToken } from './mcp-outcome.mjs';
-import { lifecycleMetrics, retainLifecycle, controlScopeText } from './lifecycle.mjs';
+import { retainLifecycle, controlScopeText } from './lifecycle.mjs';
+import { createMetricsThread } from './metrics-thread.mjs';
 import { createWorkerIdleReporter } from './worker-declared-idle.mjs';
 import {createWorkerStarvation, inspectWorkerStarvation, starvationSampleMs} from './worker-starvation.mjs';
 import { normalizeMeta } from './objectives.mjs';
@@ -186,6 +187,7 @@ const store = new Store(path.join(dataDir, 'bridge.db'),{
   deferSubscriptionRetirement:true,markProfileModeSeen:!legacyProfile,allowDefaultHomeMigration:true,
   ownerSecretFile:process.env.DOT_ACP_SECRET_FILE||path.join(configDir,'acp-secret')
 });
+const metricsThread=createMetricsThread({file:path.join(dataDir,'bridge.db')});
 const workerIdle=batchClaimProfile?createWorkerIdleReporter(store):null;
 const workerIdleSourceKey=workerIdle?randomBytes(32):null;
 // An offline worker allow can precede the database. Reconcile named profiles at startup;
@@ -2687,9 +2689,10 @@ const adminServer=http.createServer(async(req,res)=>{
       // The owner can turn the report off until it no longer blocks the bridge.
       if(process.env.DALAN_METRICS_DISABLED==='1')return json(res,503,{error:'metrics_disabled',
         reason:'The owner turned metrics off on this bridge because computing them stops it from serving workers. Unset DALAN_METRICS_DISABLED to turn them on again.'});
-      const metrics=lifecycleMetrics(store,{since:url.searchParams.get('since'),laneCapacity:redeliveryLimits.laneCapacity});
-      if(workerIdle)metrics.worker_declared_idle=workerIdle.metrics([...workers.workers.keys()],store.nowMs());
-      return json(res,200,metrics);
+      const metrics=await metricsThread.metrics({since:url.searchParams.get('since'),laneCapacity:redeliveryLimits.laneCapacity,
+        limits:{laneCapacity:store.limits.laneCapacity,workerMaxClaims:store.limits.workerMaxClaims},workerNames:[...workers.workers.keys()],
+        expiredClaims:store.claims().filter(c=>c.expired).length,nowMs:store.nowMs()});
+      return json(res,200,workerIdle?{...metrics,worker_declared_idle:workerIdle.metrics([...workers.workers.keys()],store.nowMs())}:metrics);
     }
     if(['/accept','/reject'].includes(url.pathname)&&req.method==='POST') {
       const requestId=id(body.id); adminOwner(req,requestId);
