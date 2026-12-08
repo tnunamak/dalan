@@ -156,8 +156,14 @@ try {
     assert.deepEqual(fs.readFileSync(marker2,'utf8').split('\n').slice(0,2),[fs.realpathSync(fake.cli),'ci'],label); fs.rmSync(marker2);
   }
   const wrapperOnly = fakeNode('wrapper-only',{});
-  assert.equal(npmCliPath({ execPath: wrapperOnly.execPath, env: env2 }), path.join(path.dirname(wrapperOnly.execPath),'npm'));
-  assert.throws(()=>prepareNodeModules(fakeSrc,{ cacheDir: path.join(root,'cache-wrapper-only'), execPath: wrapperOnly.execPath, env: env2 }), error => error.code==='dependencies_install_failed');
+  const missingCli = error => error.code==='dependencies_install_failed' && /npm JavaScript entry point not found/.test(error.message);
+  assert.throws(()=>npmCliPath({ execPath: wrapperOnly.execPath, env: env2 }), missingCli);
+  assert.throws(()=>prepareNodeModules(fakeSrc,{ cacheDir: path.join(root,'cache-wrapper-only'), execPath: wrapperOnly.execPath, env: env2 }), missingCli);
+  assert.equal(fs.existsSync(marker2),false,'no npm entry ran without a JavaScript entry point');
+  const sibling=path.join(path.dirname(wrapperOnly.execPath),'npm');
+  fs.writeFileSync(sibling,'#!/usr/bin/env node\n// inert JavaScript npm fixture\n',{mode:0o755});
+  assert.equal(npmCliPath({execPath:wrapperOnly.execPath,env:env2}),fs.realpathSync(sibling),
+    'an ordinary JavaScript npm sibling remains supported');
   // `npm_execpath` (set when a running npm started this process) wins over the install layout, but only if it is npm's own entry.
   const running = fakeNode('running',{cli:'lib/node_modules/npm/bin/npm-cli.js'}), other = path.join(root,'other','npm-cli.js');
   fs.mkdirSync(path.dirname(other)); fs.writeFileSync(other,fakeNpmCli);
