@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Qualification declarations must match fresh passing observations, not just evidence file names.
 import assert from 'node:assert/strict';
+import {test} from 'node:test';
 import fs from 'node:fs';
 import {spawnSync} from 'node:child_process';
 import {DatabaseSync} from 'node:sqlite';
@@ -16,6 +17,9 @@ const names=[...CAPABILITY_NAMES,...ADAPTER_CAPABILITY_NAMES].sort();
 function gate(record,observations,witness) {
   assert(validate(record),JSON.stringify(validate.errors));
   assert.deepEqual(record.capabilities.map(c=>c.name).sort(),names,'capability vocabulary must be exact and unique');
+  const declared=record.capabilities.filter(capability=>capability.declared!=='unknown');
+  assert.equal(record.qualification.state,declared.length?'passed_for_declared_scope':'not_run',
+    'qualification state differs from capability declarations');
   if (record.capabilities.some(capability=>capability.declared!=='unknown')) {
     const {expected,status}=witness??{};
     assert(/^[a-f0-9]{64}$/.test(expected??'')&&status?.release_id===expected&&status.activation_bound===true,
@@ -123,6 +127,18 @@ for(const change of [{observed:'failed'},{observed:'not_tested'},{evidence_refs:
 }
 const unsupported=structuredClone(protocol);unsupported.capabilities.find(c=>c.name==='identified_questions').declared='no';
 assert.throws(()=>gate(unsupported,[],witness),/no passing observation/,'negative declarations also require observations');
+test('an adapter with no declared capability cannot be recorded as qualified',()=>{
+  const changed=structuredClone(records.find(r=>r.adapter_id==='mcp'));
+  changed.qualification.state='passed_for_declared_scope';
+  changed.pins.catalog_fingerprint=protocol.pins.catalog_fingerprint;
+  changed.qualification.run_refs=protocol.qualification.run_refs;
+  assert.throws(()=>gate(changed,[],witness),/qualification state.*declarations/);
+});
+test('a retained catalog fingerprint matches the tools the current server advertises',()=>{
+  const observed=spawnSync(process.execPath,['scripts/pull-catalog-hash-test.mjs','protocol-v0/t3-0'],{cwd:root,encoding:'utf8',timeout:120000});
+  assert.equal(observed.status,0,observed.stderr);
+  assert.equal(observed.stdout.trim(),protocol.pins.catalog_fingerprint,'catalog fingerprint differs from the advertised tools');
+});
 function runProbe(script) {
   const result=spawnSync(process.execPath,[script],{cwd:root,encoding:'utf8',timeout:120000,maxBuffer:4*1024*1024});
   assert.equal(result.status,0,`${script} failed:\n${result.stdout}\n${result.stderr}`);
