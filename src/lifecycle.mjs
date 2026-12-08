@@ -2,6 +2,7 @@
 // Metrics derive from these rows only; anything the rows cannot show is reported as unknown with a reason, never as zero.
 import {blockedReportReason} from './finish-result.mjs';
 import { fromStoredSource, canonicalObjectiveKey, canonicalKindSql, canonicalKindLabel } from './objectives.mjs';
+import {workLatencyReport} from './work-latency-report.mjs';
 import { resultDeliveryMetrics } from './result-delivery-metrics.mjs';
 // The control vocabulary: what an owner or operator asked to stop, release or withdraw. Each event names the scope it
 // acted on (scope) and whether that effect is known (outcome). A request to something outside the store is 'unknown'
@@ -372,6 +373,7 @@ export function lifecycleMetrics(store,{since=null,laneCapacity=store.limits.lan
     resume_wake:{by_worker:resumeByWorker,duplicate_epoch_claims:metric(duplicateEpochs,'count')},
     window:{since:sinceText,until:new Date(nowMs).toISOString(),wall_ms:wallMs,rolled_up:rolledUp},
     queue_latency:rolledUp?rolled('rolled up'):{...distribution(queueLatency,'no queued event in the window was claimed'),still_queued:metric(stillQueued,'count'),earlier_epoch_unknown:metric(earlierEpochUnknown,'count')},
+    work_latency:workLatencyReport(db,timelines,{since:sinceText,until:new Date(nowMs).toISOString()}),
     claim_to_first_activity:rolledUp?rolled('rolled up'):{...distribution(firstActivityMs,'no claim in the window has recorded activity'),closed_without_activity:metric(noActivity,'count'),awaiting_activity:metric(awaitingActivity,'count')},
     time:{claimed:duration(totals.claimed),working:duration(totals.working),blocked:duration(totals.blocked),waiting:duration(totals.waiting),idle:duration(totals.idle),open_claims:metric(openClaims,'count')},
     utilization:{working_over_claimed:rolledUp?unknown('rolled up'):ratio(totals.working,totals.claimed,'ratio','no claimed time in the window')},

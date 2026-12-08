@@ -514,5 +514,6 @@
   "node scripts/answer-receipt-confirmation-test.mjs",
   "node --test scripts/finding-pilot-test.mjs",
   "node --test scripts/legwork-ddfdd794575b.test.mjs",
-  "node --test scripts/legwork-79a832b13765.test.mjs"
+  "node --test scripts/legwork-79a832b13765.test.mjs",
+  "node --test src/work-latency-report.test.mjs"
 ]
