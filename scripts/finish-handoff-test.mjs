@@ -82,7 +82,16 @@ async function startBridge(label, workerExtra, limits, extraEnv = {}) {
       assert.fail(`claim ${claim_id} for ${request_id} did not requeue after lease expiry`);
     } finally { db.close(); }
   };
-  return { rpc, ok, submit, admin, operator, stop, claimNew, finish, queuedIds, awaitRequeue };
+  const expireFixtureGrant = ({request_id, claim_id}) => {
+    const db = new DatabaseSync(defaultPath(home,'.local/share/dot-bridge','bridge.db'));
+    try {
+      db.exec('PRAGMA busy_timeout=2000');
+      // Advance this fixture grant to an elapsed deadline without polling it or
+      // changing the stored abandonment evidence. Maintenance does the sweep.
+      assert.equal(db.prepare("UPDATE claims SET lease_deadline_at=?,lease_deadline_monotonic_ms=0 WHERE request_id=? AND claim_id=? AND state='active'").run(new Date(Date.now()-1000).toISOString(),request_id,claim_id).changes,1);
+    } finally { db.close(); }
+  };
+  return { rpc, ok, submit, admin, operator, stop, claimNew, finish, queuedIds, awaitRequeue, expireFixtureGrant };
 }
 const pass = message => console.log(`PASS ${message}`);
 
@@ -158,6 +167,61 @@ if (process.env.DALAN_WORKING_HANDOFF_FIXTURE === '1') process.exit(0);
   }
   pass('an opted-in poll fills available lanes and replays existing grants without spending slots twice');
 }
+{
+  const b = await startBridge('poll-during-finish-backoff', {finish_handoff:{wait_ms:0,max_jobs:4,lease:'working',on_poll:true}},
+    {max_claimed_outer_assignments:4,worker_lane_capacity:4},{DALAN_CATALOG_PROFILE:'batch-claim-v1'});
+  try {
+    const lapsedId='req_backoff_old',liveId='req_backoff_live',freshId='req_backoff_fresh';
+    await b.submit(lapsedId); await b.submit(liveId);
+    const initial=(await b.ok('list_pending',{free_slots:2})).handoff_claims;
+    assert.deepEqual(initial.map(x=>x.request_id),[lapsedId,liveId]);
+    const [lapsed,live]=initial;
+    const finishing=await b.claimNew('req_backoff_finishing');
+    b.expireFixtureGrant(lapsed);
+    await b.awaitRequeue(lapsed);
+    await b.submit(freshId);
+    const f=await b.finish(finishing);
+    assert.equal(f.handoff_claims,undefined,'fresh supply does not bypass finish-side backoff');
+    assert.equal(f.next_job,undefined);
+    const pollArgs={free_slots:2};
+    const poll=await b.ok('list_pending',pollArgs);
+    assert.deepEqual(poll.handoff_claims.map(x=>x.request_id),[liveId,freshId]);
+    assert.deepEqual(poll.handoff_claims[0],live,'replay preserves the exact live receipt');
+    assert.deepEqual((await b.ok('list_pending',pollArgs)).handoff_claims,poll.handoff_claims);
+    assert((await b.ok('list_pending',{free_slots:0})).assignments.some(x=>x.request_id===lapsedId));
+    const own=await b.ok('claim',{request_id:lapsedId,claimant:'fixture-worker',acquisition_id:'poll-backoff-manual'});
+    assert.equal(own.epoch,2);
+    assert.notEqual(own.claim_id,lapsed.claim_id);
+  } finally { await b.stop(); }
+  pass('explicit poll stays open for fresh supply during finish backoff and replays only live receipts');
+}
+
+{
+  let now=Date.parse('2026-11-27T00:00:00.000Z');
+  const store=new Store(':memory:',{now:()=>now,elapsedNow:()=>now,capacity:4});
+  try {
+    for(let i=0;i<50;i++) {
+      const id=`req_poll_lapsed_${String(i).padStart(2,'0')}`;
+      store.submit(assignment(id),{mode:'none'},null,'owner');
+      const grant=store.claim(id,'fixture-worker','local-principal',4,null,'dot',HANDOFF_ACQUISITION_PREFIX+id,1000);
+      store.recordToolActivity(id,'local-principal','dot','claim',{claimId:grant.claim_id});
+      now+=1001;
+      assert.deepEqual(store.sweepStaleLeases(),[id]);
+      assert.equal(store.handoffLapsed(id,'dot'),true);
+    }
+    const fresh='req_poll_fresh_after_page';
+    store.submit(assignment(fresh),{mode:'none'},null,'owner');
+    const subject='local-principal';
+    const explicit=store.batchClaimRoom(subject,'dot',4,4);
+    assert.equal(explicit.ready.length,50);
+    assert(!explicit.ready.some(row=>row.request_id===fresh),'the old automatic scan only saw this page');
+    const automatic=store.batchClaimRoom(subject,'dot',4,4,{excludeLapsedHandoffs:true});
+    assert.deepEqual(automatic.ready.map(row=>row.request_id),[fresh],'automatic filtering precedes the page cap');
+    assert.equal(automatic.free_lanes,explicit.free_lanes);
+  } finally { store.db.close(); }
+  pass('a page of expired untouched handoffs does not hide fresh automatic refill');
+}
+
 if (process.env.DALAN_POLL_HANDOFF_FIXTURE === '1') process.exit(0);
 
 // Fake clock and synthetic assignment: exercise persisted idle-to-working

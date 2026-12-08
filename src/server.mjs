@@ -1075,9 +1075,9 @@ function logPendingReply(reply,{worker,subject},callId,batch={}) {
 
 // Put the next acquisition before job detail, including after progress and finish.
 // Derive it after the call (and any finish handoff) so it describes remaining capacity.
-function batchRoom(principal,freeSlots,handoffSlots) {
+function batchRoom(principal,freeSlots,handoffSlots,options) {
   const {worker,subject}=principal;
-  const {free_lanes,ready,available,gap_wait_ms}=store.batchClaimRoom(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
+  const {free_lanes,ready,available,gap_wait_ms}=store.batchClaimRoom(subject,worker,redeliveryLimits.laneCapacity,claimCapacity,options);
   const {next,evidence}=describePullOffer({declared:freeSlots,advised:available,free:free_lanes,available,ready:ready.length,handoffSlots});
   return {free_lanes,ready,available,desired:evidence.effective_worker_slots,next,evidence,gap_wait_ms};
 }
@@ -1206,7 +1206,9 @@ async function handOffOnPoll(principal,connectionId,freeSlots,signal) {
     if(signal?.aborted||quiescing()||store.paused()||
         (!principal.local&&!store.connectionIsLive(connectionId))) return [];
     const receipts=pending().map(receipt);
-    const pickup=batchRoom(principal,freeSlots,receipts.length);
+    // An opted-in poll is new demand even during finish backoff. Find fresh
+    // work before truncating candidates; expired untouched grants stay manual.
+    const pickup=batchRoom(principal,freeSlots,receipts.length,{excludeLapsedHandoffs:true});
     if(pickup.next<=0) return receipts;
     const prefix=`${HANDOFF_ACQUISITION_PREFIX}poll-${randomUUID()}`;
     const lease_ms=store.handoffWorkingLeaseMs(worker);
