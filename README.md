@@ -201,6 +201,7 @@ Replace `REQUEST_ID` with a job's ID.
 | Bridge and queue state | `dalan status --json` |
 | Job notices across all requesters on this host (last 72 hours by default) | `dalan inbox --all` |
 | A full job record | `dalan get REQUEST_ID --json` |
+| A job's open worker questions | `dalan questions REQUEST_ID` |
 | Host diagnostics | `dalan doctor --json` |
 | File locations | `dalan paths --json` |
 | Cancel a job | `dalan cancel REQUEST_ID` |
