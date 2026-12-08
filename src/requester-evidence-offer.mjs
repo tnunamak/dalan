@@ -1,3 +1,4 @@
+import {createHash} from 'node:crypto';
 import fs from 'node:fs';
 
 const maxAssignmentBytes=1024*1024;
@@ -75,12 +76,18 @@ export async function requesterEvidenceOffer(argv, {
   let assignment;
   try {
     assignment=flags.file?read(flags.file):{schema_version:1,request_id:flags.id,brief:flags.brief,inputs:[],execution_scope:'read-only',expected_output:'A plain-text answer.'};
+    if(typeof assignment?.request_id!=='string'||!requestId.test(assignment.request_id))throw new Error('invalid request_id');
     if(linked&&assignment.request_id===flags.prior)throw new Error('same request');
     if(!linked&&flags.execution==='worker'&&assignment.execution_scope!=='implementation')
       return {exitCode:2,value:{code:'implementation_scope_required',error:'Use --execution worker only for an explicitly authorized implementation assignment.',request_certainty:'not_sent'}};
   } catch {
     return {exitCode:2,value:{code:'invalid_work_assignment',error:'Select a readable ordinary assignment JSON file.',request_certainty:'not_sent'}};
   }
+  // These are the caller's original inputs, not IDs or instructions from an
+  // unverified reply. A handle identifies work; it does not authorize a read.
+  const original={request_id:assignment.request_id,
+    subagent_id:linked?flags.handle:'sg_'+createHash('sha256').update(assignment.request_id).digest('base64url')};
+  const recover={...original,recovery:{tool:'dalan_work_recover',arguments:original}};
   let result;
   try {
     result=await work(correct?'dalan_work_correct':follow?'dalan_work_follow':'dalan_work_offer',{
@@ -91,7 +98,7 @@ export async function requesterEvidenceOffer(argv, {
       }:{worker:flags.worker,local_context_file:flags.local_context_file,require_local_context:true}),
     });
   } catch {
-    return {exitCode:1,value:{code:'work_receipt_unconfirmed',error:'The owner route did not return a receipt. Look up the original request before retrying.',request_certainty:'unconfirmed'}};
+    return {exitCode:1,value:{code:'work_receipt_unconfirmed',error:'The owner route did not return a receipt. Look up the original request before retrying.',request_certainty:'unconfirmed',...recover}};
   }
   const reply=result?.structuredContent;
   if(result?.isError===true){
@@ -101,11 +108,11 @@ export async function requesterEvidenceOffer(argv, {
     const error=limitMessage?reply.error:request_certainty==='unconfirmed'?
       'The offer did not return a verified receipt. Look up the original request before retrying.':
       'The offer was refused. No new work was created.';
-    return {exitCode:1,value:{code,request_certainty,error}};
+    return {exitCode:1,value:{code,request_certainty,error,...(request_certainty==='unconfirmed'?recover:{})}};
   }
   if(reply?.request_id!==assignment.request_id||!subagentId.test(reply?.subagent_id??'')||(linked&&reply.subagent_id!==flags.handle)||
     (correct&&(reply.withdraw_prior!==true||reply.require_active_prior!==true||reply.prior_request_id!==flags.prior))){
-    return {exitCode:1,value:{code:'work_receipt_unconfirmed',error:'The owner route did not return matching IDs. Look up the original request before retrying.',request_certainty:'unconfirmed'}};
+    return {exitCode:1,value:{code:'work_receipt_unconfirmed',error:'The owner route did not return matching IDs. Look up the original request before retrying.',request_certainty:'unconfirmed',...recover}};
   }
   return {exitCode:0,value:{request_id:reply.request_id,subagent_id:reply.subagent_id,
     ...(codeId.test(reply.status??'')?{status:reply.status}:{}),
