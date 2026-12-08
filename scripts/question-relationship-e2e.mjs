@@ -2,12 +2,14 @@
 // B4 acceptance trace, registered in test-segments.json after R5 + R6 merged.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { once } from 'node:events';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { DotBridgeAdapter } from './conformance/adapter-dot-bridge.mjs';
 import { startT3ResultFixture } from '../src/test-support/t3-result-fixture.mjs';
 import { createT3Destination } from '../src/destinations/t3.mjs';
+import { classifyThread, threadGeneration } from '../src/t3.mjs';
 import * as journal from '../src/answer-journal.mjs';
 
 const repo = path.resolve(new URL('..', import.meta.url).pathname);
@@ -76,15 +78,21 @@ if(args.includes('inspect')||args.includes('read')) {
     const owner = id => JSON.parse(fs.readFileSync(path.join(receiptsDir, createHash('sha256').update(id).digest('hex') + '.json'))).token;
     async function resume(ordinal, notices) {
       const before = notices();
-      parent('running', ordinal);
-      // R6 checks held wakes on its own timer, separately from the drain scheduler.
-      const deadline = Date.now() + (mode === 't3' ? 3000 : 0);
-      do {
+      const watcher = mode === 't3' ? fs.watch(adapter.home) : null;
+      try {
+        parent('running', ordinal);
+        if (watcher) {
+          // The held-wake recheck drains released wakes on its own schedule.
+          const signal = AbortSignal.timeout(15000);
+          while (notices() <= before) await once(watcher, 'change', { signal });
+        }
         await adapter.tick();
-        if (notices() > before || Date.now() >= deadline) break;
-        await new Promise(resolve => setTimeout(resolve, 25));
-      } while (true);
-      await adapter.tick();
+      } catch (error) {
+        if (error.name !== 'AbortError') throw error;
+        return `held wake did not dispatch after parent resumed at run ${ordinal}`;
+      } finally {
+        watcher?.close();
+      }
     }
     const revision = id => adapter.q1('SELECT revision FROM claim_command_revisions WHERE job=?', id).revision;
     const question = id => adapter.q1('SELECT * FROM job_questions WHERE request_id=? AND question_id=?', id, 'Q');
@@ -107,6 +115,11 @@ if(args.includes('inspect')||args.includes('read')) {
     }
     async function ask(job) {
       await worker('ask_question', job, { question_id: 'Q', text: 'Return JSON or plain text?' });
+    }
+    function answer(job, text, capability = owner(job.id)) {
+      return adapter.admin('POST', '/answer', {
+        id: job.id, question_id: 'Q', text, command_key: 'answer:Q', expected_revision: revision(job.id),
+      }, capability);
     }
     async function finish(job) {
       return worker('finish', job, { outcome: 'completed', summary: `Selected JSON for ${job.id}`,
@@ -183,13 +196,13 @@ if(args.includes('inspect')||args.includes('read')) {
       if (mode === 't3') assert.ok(adapter.q("SELECT * FROM notifications WHERE request_id=? AND kind='wait' AND state='pending'", held.id).length);
     }, mode === 't3' ? 'R6' : '');
     const beforeQuestionResume = messages(held.id).length;
-    await resume(3, () => messages(held.id).length);
+    const questionResumeError = await resume(3, () => messages(held.id).length);
     // PR R6: resume releases the held question once, under its original identity.
     cut(mode, 'held question delivered once on resume', () => {
+      assert.equal(questionResumeError, undefined, questionResumeError);
       assert.equal(messages(held.id).length - beforeQuestionResume, mode === 't3' ? 1 : 0);
     }, mode === 't3' ? 'R6' : '');
-    value(await adapter.admin('POST', '/answer', { id: held.id, question_id: 'Q', text: 'JSON', command_key: 'answer:Q', expected_revision: revision(held.id) },
-      owner(held.id)));
+    value(await answer(held, 'JSON'));
     await worker('consume_answer', held, { question_id: 'Q' });
     parent('interrupted', 4); await finish(held); await adapter.tick(); await adapter.tick();
     cut(mode, 'result retained while parent stopped', () => {
@@ -200,9 +213,10 @@ if(args.includes('inspect')||args.includes('read')) {
       assert.equal(messages(held.id).filter(row => row.text.includes('Fetch full report')).length, 0);
     }, mode === 't3' ? 'R6' : '');
     const beforeResultResume = messages(held.id).filter(row => row.text.includes('Fetch full report')).length;
-    await resume(5, () => messages(held.id).filter(row => row.text.includes('Fetch full report')).length);
+    const resultResumeError = await resume(5, () => messages(held.id).filter(row => row.text.includes('Fetch full report')).length);
     // PR R6: retained result becomes eligible on resume, exactly once.
     cut(mode, 'held result delivered once on resume', () => {
+      assert.equal(resultResumeError, undefined, resultResumeError);
       assert.equal(messages(held.id).filter(row => row.text.includes('Fetch full report')).length - beforeResultResume, mode === 't3' ? 1 : 0);
     }, mode === 't3' ? 'R6' : '');
     if (mode === 'cli') assert.equal(json(await cli(adapter, ['wait', held.id, '--timeout', '1', '--json'])).status, 'finished');
@@ -213,12 +227,41 @@ if(args.includes('inspect')||args.includes('read')) {
       assert.deepEqual(adapter.q1('SELECT * FROM reports WHERE request_id=?', job.id), before);
       assert.equal(adapter.q1('SELECT count(*) n FROM job_questions WHERE request_id=?', followup.id).n, 0);
     });
+    const other = await submit('concurrent');
+    await ask(followup);
+    await ask(other);
+    const wrongOwner = await answer(other, 'JSON', owner(followup.id));
+    cut(mode, 'concurrent questions require their own owner capability', () => {
+      assert.notEqual(owner(followup.id), owner(other.id));
+      assert.match(wrongOwner.error, /invalid owner capability/);
+      assert.equal(question(followup.id).answer, null);
+      assert.equal(question(other.id).answer, null);
+    });
+    value(await answer(followup, 'JSON'));
+    value(await answer(other, 'Plain text'));
+    const followupAnswer = await worker('consume_answer', followup, { question_id: 'Q' });
+    const otherAnswer = await worker('consume_answer', other, { question_id: 'Q' });
+    cut(mode, 'concurrent questions on one parent keep their answers separate', () => {
+      assert.equal(followupAnswer.answer, 'JSON');
+      assert.equal(otherAnswer.answer, 'Plain text');
+    });
     if (mode === 't3') {
-      // PR R6: hosts supply opaque generation and continuation admission through the destination seam.
-      const destination = createT3Destination({ store: {} });
-      cut(mode, 'destination generation interface', () => {
-        assert.equal(typeof destination.readGeneration, 'function');
-        assert.equal(typeof destination.canAdmitContinuation, 'function');
+      const row = adapter.q1('SELECT thread_id, environment_id, parent_generation FROM assignments WHERE request_id=?', job.id);
+      const destination = createT3Destination({
+        store: {},
+        inspectThread: async (id, environmentId) => {
+          assert.equal(id, threadId);
+          assert.equal(environmentId, 'fake-environment');
+          const thread = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+          return { ...classifyThread(thread), generation: threadGeneration(thread, environmentId) };
+        },
+      });
+      const admission = await destination.canAdmitContinuation(row);
+      cut(mode, 'destination reads the saved generation and admits the resumed parent', () => {
+        assert.deepEqual(destination.readGeneration(row), {
+          threadId, environmentId: 'fake-environment', runId: 'run-1', ordinal: 1,
+        });
+        assert.deepEqual(admission, { ok: true });
       }, 'R6');
     }
   } finally {
