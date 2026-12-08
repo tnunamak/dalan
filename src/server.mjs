@@ -30,7 +30,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { randomBytes, randomUUID, createHash, createHmac, timingSafeEqual } from 'node:crypto';
-import { loadWorkers, loadEffectiveOwnerWorkers, hasInstalledDatabase, legacyMarkerPath, seedWorkerRepos, resolveWorker, hasCapability, assertTarget, submitTarget, ensureWorkerRelationship } from './workers.mjs';
+import { loadWorkers, loadEffectiveOwnerWorkers, hasInstalledDatabase, legacyMarkerPath, seedWorkerRepos, resolveWorker, hasCapability, assertTarget, submitTarget, submitFreshExplicitTarget, ensureWorkerRelationship } from './workers.mjs';
 import {resolveContinuingWorker} from './workers.mjs';
 import { parsePublishGrant } from './publication-authority.mjs';
 import { parseWorkerRuns, parseWorkerSession } from './worker-runs.mjs';
@@ -2406,12 +2406,19 @@ const adminServer=http.createServer(async(req,res)=>{
       const routingBinding=storedTarget??subagentGrant?.binding?.target_worker;
       const legacyContinuing=continuingSelection&&workers.legacy&&payload.execution_scope==='read-only';
       const routed=continuingSelection&&!legacyContinuing&&!routingBinding&&body.worker===undefined;
+      // This private single-target route already exposes the configured roster.
+      // Interpret capitalization only for a new explicit selection, never a caller
+      // identity, successor, retained binding, replay, or policy-worker offer.
+      const freshExplicit=!continuingSelection&&!retry&&body.worker!==undefined&&
+        body.subagent_id===undefined&&subagentGrant===null&&follows===null&&revises===null&&supersedes===null&&
+        body.relationship_id===undefined&&commandKey===undefined&&!Object.hasOwn(payload,'protocol');
       const target=continuingSelection&&!legacyContinuing
         ? resolveContinuingWorker({pin:body.worker,boundTarget:routingBinding,autoAllowed,refusals,
             candidates:routingBinding?[]:body.worker!==undefined?[candidate(body.worker)].filter(Boolean):
               autoAllowed?autoCandidates().map(w=>candidate(w,true)).filter(Boolean):[],
             unavailableCandidate})
-        : retry?(body.worker===undefined?storedTarget:submitTarget(workers,body.worker)):submitTarget(workers,body.worker);
+        : retry?(body.worker===undefined?storedTarget:submitTarget(workers,body.worker))
+        : freshExplicit?submitFreshExplicitTarget(workers,body.worker):submitTarget(workers,body.worker);
       if(!retry) assertTarget(workers,target??'dot');
       if(existingRequest) {
         assertRepoAllowed(storedTarget,existingRequest.assignment);

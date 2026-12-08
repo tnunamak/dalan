@@ -2,13 +2,25 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { parseWorkers, loadOwnerWorkers, updateWorkerRepoPolicy, readWorkerRepoHistory } from '../src/workers.mjs';
+import { parseWorkers, submitFreshExplicitTarget, submitTarget, loadOwnerWorkers, updateWorkerRepoPolicy, readWorkerRepoHistory } from '../src/workers.mjs';
 
 const exact=parseWorkers({workers:{alpha:{repos:['acme/project']},beta:{repos:[]}}},{builtin:true});
 assert.equal(exact.allowsRepo('alpha','ACME/PROJECT'),true,'matching is case-insensitive');
 for(const name of ['acme/project/','acme/project.git'])assert.equal(exact.allowsRepo('alpha',name),false,'exact allow-list rejects alternate spelling '+name);
 assert.equal(exact.allowsRepo('alpha','acme/future'),false,'a future repository under the same owner stays denied');
 assert.equal(exact.allowsRepo('beta','acme/project'),false,'same subject connections do not merge worker policies');
+const selectable=parseWorkers({workers:{dot:{},muse:{repos:['acme/project']}}},{builtin:true});
+for(const [supplied,canonical] of [['dot','dot'],['Dot','dot'],['DOT','dot'],['Muse','muse']]) {
+  assert.equal(submitFreshExplicitTarget(selectable,supplied),canonical);
+}
+assert.equal(selectable.allowsRepo(submitFreshExplicitTarget(selectable,'Muse'),'acme/project'),true);
+assert.equal(selectable.allowsRepo(submitFreshExplicitTarget(selectable,'Dot'),'acme/project'),false);
+assert.equal(selectable.allowsRepo('Muse','acme/project'),false,'permission lookup does not fold its input');
+assert.throws(()=>submitTarget(selectable,'Muse'),/unknown worker/,'existing exact selector is still exact');
+const ambiguous={workers:new Map([['dot',{}],['Dot',{}]])};
+for(const [profile,label] of [[selectable,'Muſe'],[selectable,' Muse'],[selectable,'missing'],[selectable,'POOL'],[ambiguous,'DOT']]) {
+  assert.throws(()=>submitFreshExplicitTarget(profile,label),/unknown worker/);
+}
 // Invalid-input controls: wildcard and retired allow-any policy must be rejected.
 for(const config of [
   {repos:['acme/*']},{repo_access:'any'},{denied_repos:['acme/private']},
