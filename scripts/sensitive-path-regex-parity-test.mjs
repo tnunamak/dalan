@@ -177,4 +177,16 @@ assert.equal(withheldRepoPath('src/credentials/',[],{directory:true}),false);
 assert.equal(withheldRepoPath('src/credentials'),true);
 assert.equal(withheldRepoPath('src/credentials',['src/credentials'],{directory:true}),true);
 assert.equal(withheldRepoPath('src/.ssh',[],{directory:true}),true);
+// A directory name alone does not withhold ordinary source below it; the file itself is still judged.
+for(const file of ['apps/site/src/lib/signing/sign.ts','apps/site/src/lib/signing/verify.ts',
+  'src/auth/handler.ts','src/token/handler.ts','src/credential/handler.ts','src/secrets/handler.ts'])
+  assert.equal(withheldRepoPath(file),false,'withheldRepoPath: '+file);
+assert.equal(withheldRepoPath('apps/site/src/lib/signing',[],{directory:true}),false);
+assert.equal(withheldRepoPath('apps/site/src/lib/signing'),true);
+assert.equal(withheldRepoPath('src/secrets',[],{directory:true}),false);
+// Secret material inside such a directory, and an owner-listed path, stay withheld.
+assert.equal(withheldRepoPath('apps/site/src/lib/signing/private-key.pem'),true);
+assert.equal(withheldRepoPath('apps/site/src/lib/signing/.env'),true);
+assert.equal(withheldRepoPath('apps/site/src/lib/signing/sign.ts',['apps/site/src/lib/signing']),true);
+assert.equal(withheldRepoPath('apps/site/src/lib/signing',['apps/site/src/lib/signing'],{directory:true}),true);
 console.log('PASS sensitive path boundaries: '+cases.length+' recorded paths');

@@ -258,6 +258,37 @@ assert.throws(() => validateSubmission(task(['codex-rs']), { scanInput: scan }),
   assert.deepEqual(validateSubmission(task(['src/credentials'],{brief:'Read src/credentials.'}),
     {scanInput,excludeSensitive:true}).scope_paths,['src/credentials/client.py']);
 }
+// A directory name alone does not withhold ordinary source below it: only a file that is itself
+// secret material (or an owner-listed path) is withheld, wherever it sits.
+{
+  const signing = 'apps/site/src/lib/signing';
+  const ordinary = [`${signing}/sign.ts`, `${signing}/verify.ts`];
+  const key = `${signing}/private-key.pem`, env = `${signing}/.env`;
+  const secretsOrdinary = 'apps/site/src/lib/secrets/handler.ts';
+  const tree = [...ordinary, key, env, secretsOrdinary];
+  const scanInput = () => ({ files: tree, diffFiles: [], diff: '', symlinks: [] });
+  // Whole-repository implementation scope: the signing source stays, the key and env files drop.
+  const impl = validateSubmission(task(['.'], { execution_scope: 'implementation', brief: 'Update the signing code.' }), { scanInput });
+  assert.deepEqual(impl.scope_paths, ['.']);
+  assert.deepEqual(impl.scope_excluded.map(({path}) => path).sort(), [env, key].sort());
+  // A signing directory holding only ordinary source is fully readable, unnamed and named.
+  const cleanScan = () => ({ files: ordinary, diffFiles: [], diff: '', symlinks: [] });
+  const read = validateSubmission(task([signing], { brief: `Read ${signing}.` }), { scanInput: cleanScan, excludeSensitive: true });
+  assert.deepEqual(read.scope_paths, [signing]);
+  assert.equal(read.scope_excluded, undefined);
+  // With secret material inside, read-only narrowing keeps the source and drops only that material.
+  const narrowed = validateSubmission(task([signing], { brief: `Read ${signing}.` }), { scanInput, excludeSensitive: true });
+  assert.deepEqual(narrowed.scope_paths, [...ordinary].sort());
+  assert.deepEqual(narrowed.scope_excluded.map(({path}) => path).sort(), [env, key].sort());
+  // An explicitly named protected path still refuses, as does a file itself named signing.
+  for (const f of [key, env]) assert.throws(() => validateSubmission(task([f]), { scanInput }), /hard sensitive path exclusion/, f);
+  assert.throws(() => validateSubmission(task([signing]), { scanInput: () => ({ files: [signing], diffFiles: [], diff: '', symlinks: [] }) }),
+    /hard sensitive path exclusion/, signing);
+  // A directory literally named secrets follows the existing rule: its ordinary files stay readable.
+  const secrets = validateSubmission(task(['apps/site/src/lib/secrets'], { brief: 'Read apps/site/src/lib/secrets.' }), { scanInput, excludeSensitive: true });
+  assert.deepEqual(secrets.scope_paths, ['apps/site/src/lib/secrets']);
+  assert.equal(secrets.scope_excluded, undefined);
+}
 // Known store paths stay denied. Source files with the same topics stay readable.
 {
   const stores=['config/jwt_secret','config/client_secret','auth/passwords.txt','auth/htpasswd','img/recovery-key.png','auth/github-recovery-codes.txt'];
