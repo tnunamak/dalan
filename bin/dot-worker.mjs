@@ -22,7 +22,7 @@ import { decideDrained, drainedExitCodes, terminal } from '../src/drained.mjs';
 import { takeSlot, releaseSlot } from '../src/drained-slot.mjs';
 import { liveWaiter } from '../src/drained-owner.mjs';
 import { resolveHelp } from '../src/cli-help.mjs';
-import { localAttachmentCommand } from '../src/local-attachment-cli.mjs';
+import { localAttachmentCommand, localAttachmentResultCommand } from '../src/local-attachment-cli.mjs';
 import { readLines } from '../src/request-log.mjs';
 import { lintChecksFile, formatChecksReport } from '../src/check-lint.mjs';
 import { parseExecution, parseRequiredCapabilities, hostReadiness, hostBackend } from '../src/execution.mjs';
@@ -437,8 +437,23 @@ async function main() {
   if(help){ if(help.stream==='stdout') console.log(help.text); else console.error(help.text); process.exitCode=help.code; return; }
   switch (command) {
     case 'attachment': {
-      result=localAttachmentCommand(args);
-      if(!json) {
+      result=args[0]==='result'
+        ? await localAttachmentResultCommand(args.slice(1),{recover:async id=>{
+          try { return await request('/attachment/result?id='+encodeURIComponent(id),'GET',null,{'x-owner-capability':receipt(id).token}); }
+          catch(error) {
+            if(error.http_status===404||error.code==='attachment_result_unavailable')
+              throw Object.assign(new Error('No accepted attachment result is available for this work.'),{local_code:'attachment_result_unavailable'});
+            throw error;
+          }
+        }})
+        : localAttachmentCommand(args);
+      if(!json&&args[0]==='result') {
+        const lines=[`Recovered the accepted attachment result for ${result.work}. Nothing applied.`,
+          `Original input tree: ${result.receipt.input_tree}`,`Worker output tree: ${result.receipt.output_tree}`];
+        if(result.verified) lines.push(result.caller_matches ? 'The worker changes verify; the current checkout matches the original.'
+          : 'The worker changes verify; the current checkout has changed and was left alone.');
+        result=lines.join('\n');plainOutput=true;
+      } else if(!json) {
         const lines=[`Local preview for ${result.repo}. Nothing sent; sending is not available.`,
           `Manifest ${result.manifest_sha256} (${result.patch_bytes} patch bytes)`,
           ...result.selected.map(({path,disposition})=>`Include ${path}: ${disposition}`),

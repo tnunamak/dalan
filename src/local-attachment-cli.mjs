@@ -1,4 +1,6 @@
 import path from 'node:path';
+import fs from 'node:fs';
+import { verifyRecoveredLocalAttachmentResult } from './local-attachment-result.mjs';
 import { captureLocalAttachment } from './local-attachment-capture.mjs';
 import { sensitivePolicyPaths } from './submission-policy.mjs';
 
@@ -43,4 +45,50 @@ export function localAttachmentCommand(argv,{cwd=process.cwd(),capture=captureLo
     manifest_sha256,patch_bytes:prepared.patch.length,
     selected:manifest.entries.map(({path,disposition})=>({path,disposition})),
     omitted:manifest.omissions.map(({path,reason})=>({path,reason}))};
+}
+
+/** Receipt-only recovery is local; optional verification reads three explicitly named retained files. */
+export async function localAttachmentResultCommand(argv,{cwd=process.cwd(),recover}={}) {
+  const usage='use attachment result --work ID [--dir CHECKOUT --manifest FILE --input-patch FILE --delta FILE] [--json]';
+  const bad=()=>fail('invalid_attachment_arguments',usage);
+  const options=new Map();
+  for(let i=0;i<argv.length;i++){
+    const flag=argv[i];
+    if(!['--work','--dir','--manifest','--input-patch','--delta','--json'].includes(flag)||options.has(flag))bad();
+    const value=flag==='--json'?true:argv[++i];
+    if(value!==true&&(!value||value.startsWith('-')||/[\x00-\x1f\x7f]/.test(value)))bad();
+    options.set(flag,value);
+  }
+  const work=options.get('--work'),files=['--dir','--manifest','--input-patch','--delta'];
+  const verify=files.some(flag=>options.has(flag));
+  if(!/^[-\w]{8,128}$/.test(work??'')||(verify&&!files.every(flag=>options.has(flag))))bad();
+  if(typeof recover!=='function')fail('attachment_result_unavailable','No accepted attachment result is available.');
+  const recovered=await recover(work);
+  if(!recovered?.receipt?.accepted)fail('attachment_result_unavailable','No accepted attachment result is available.');
+  if(!verify)return {work,receipt:recovered.receipt,verified:false,applied:false};
+  const read=(flag)=>{
+    const fd=fs.openSync(path.resolve(cwd,options.get(flag)),fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK);
+    try {
+      const stat=fs.fstatSync(fd);
+      if(!stat.isFile()||stat.size>4*1024*1024)fail('attachment_result_file_unavailable','A retained result file could not be read safely.');
+      const data=Buffer.alloc(stat.size+1);
+      let n=0;
+      while(n<data.length){
+        const added=fs.readSync(fd,data,n,data.length-n,null);
+        if(!added)break;
+        n+=added;
+      }
+      if(n!==stat.size)fail('attachment_result_file_unavailable','A retained result file could not be read safely.');
+      return data.subarray(0,n);
+    } finally {fs.closeSync(fd);}
+  };
+  try {
+    const result=verifyRecoveredLocalAttachmentResult(recovered,{checkout:path.resolve(cwd,options.get('--dir')),
+      manifest:JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(read('--manifest'))),
+      sealedPatch:read('--input-patch'),outputDelta:read('--delta')});
+    return {work,verified:true,...result};
+  } catch(error) {
+    fail(/^attachment_[a-z_]+$/.test(error.local_code??error.code??'')?error.local_code??error.code:'attachment_result_file_unavailable',
+      'Could not verify the original attachment and worker result. Nothing was applied.');
+  }
 }

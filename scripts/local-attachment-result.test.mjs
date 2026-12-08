@@ -1,4 +1,11 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { canonicalJson } from '../packages/job-core/protocol/canonical.mjs';
+import { captureLocalAttachment } from '../src/local-attachment-capture.mjs';
+import { localAttachmentResultCommand } from '../src/local-attachment-cli.mjs';
 import { Store } from '../src/store.mjs';
 import { localAttachmentAuthority } from '../src/local-attachment-authority.mjs';
 import { makeLocalAttachmentResultConsumer, localAttachmentPublicationRestriction } from '../src/local-attachment-result.mjs';
@@ -37,12 +44,67 @@ test('registered and linked work cannot publish; verified envelopes settle once,
   assert.throws(()=>tx(()=>consumer.finish(context,{...envelope,delta_sha256:'f'.repeat(64)})),{code:'attachment_output_artifact_not_bound'});
   assert.throws(()=>tx(()=>consumer.finish(context,{...envelope,input_tree:output})),{code:'attachment_result_envelope_invalid'});
   const finished=tx(()=>consumer.finish(context,envelope));assert.equal(finished.authoritative,true);
+  assert.throws(()=>consumer.recover({work:job,capability:user}),{code:'attachment_result_unavailable'});
   const accept={work:job,capability:user,key:'accept once'};
   assert.throws(()=>tx(()=>consumer.accept(accept,'fixture check')),{code:'attachment_verification_not_bound'});
   verified={work:job,binding_sha256:binding.binding_sha256,result_sha256:finished.result_sha256};
   const accepted=tx(()=>consumer.accept(accept,'fixture check'));assert.equal(accepted.accepted,true);
+  const recovered=consumer.recover({work:job,capability:user});
+  assert.deepEqual(recovered.receipt,accepted);
+  assert.deepEqual(recovered.envelope,envelope);
+  assert.equal(recovered.binding.manifest_sha256,'e'.repeat(64));
+  assert.throws(()=>consumer.recover({work:job,capability:'wrong owner'}),{code:'attachment_owner_required'});
+  assert.throws(()=>consumer.recover({work:other,capability:user}),{code:'attachment_result_unavailable'});
   ms=31;
+  assert.deepEqual(consumer.recover({work:job,capability:user}),recovered);
   assert.deepEqual(tx(()=>consumer.finish(context,envelope)),finished);
   assert.deepEqual(tx(()=>consumer.accept(accept,'fixture check')),accepted);
   assert.throws(()=>tx(()=>consumer.finish({...context,key:'second'},envelope)),{code:'attachment_receipt_conflict'});
+});
+
+test('owner verifies original input and worker output but never edits the independently changed checkout',async t=>{
+  const scratch=fs.mkdtempSync(path.join(os.tmpdir(),'dlan-attachment-result-'));
+  t.after(()=>fs.rmSync(scratch,{recursive:true,force:true}));
+  const checkout=path.join(scratch,'work');fs.mkdirSync(checkout);
+  const git=(...args)=>{
+    const r=spawnSync('git',args,{cwd:checkout});
+    assert.equal(r.status,0,r.stderr?.toString());
+    return r.stdout;
+  };
+  git('init','-q');git('config','user.email','fixture@example.invalid');git('config','user.name','Fixture');
+  const note=path.join(checkout,'note.txt');
+  fs.writeFileSync(note,'Published fixture.\n');git('add','note.txt');git('commit','-qm','published');
+  const base=git('rev-parse','HEAD').toString().trim();
+  const original='Original local text.\n';fs.writeFileSync(note,original);
+  const captured=captureLocalAttachment({checkout,repo:'fixture/repo',publishedBase:base,paths:['note.txt'],
+    policy:{excludedPaths:[],credentialPathTerms:[]}});
+  git('add','note.txt');
+  assert.equal(git('write-tree').toString().trim(),captured.manifest.input_tree);
+  fs.writeFileSync(note,'Worker fixture revision.\n');
+  const delta=git('diff','--full-index','--no-ext-diff');
+  git('add','note.txt');const next=git('write-tree').toString().trim();
+  git('reset','-q');fs.writeFileSync(note,original);
+  const hash=x=>createHash('sha256').update(x).digest('hex');
+  const envelope={binding_sha256:'c'.repeat(64),input_tree:captured.manifest.input_tree,output_tree:next,
+    delta_artifact_id:'art_fixture_delta',delta_sha256:hash(delta)};
+  const bundle={receipt:{accepted:true,input_tree:envelope.input_tree,output_tree:next,
+    result_sha256:hash(canonicalJson(envelope))},envelope,binding:{repo:'fixture/repo',
+    published_base:base,published_tree:captured.manifest.published_tree,manifest_sha256:captured.manifest_sha256,
+    patch_sha256:captured.manifest.patch_sha256,expires_at:Date.now()+60000}};
+  const localFiles=['manifest.json','original.diff','worker.diff'].map(file=>path.join(scratch,file));
+  fs.writeFileSync(localFiles[0],canonicalJson(captured.manifest));fs.writeFileSync(localFiles[1],captured.patch);
+  fs.writeFileSync(localFiles[2],delta);
+  const args=['--work','req_attachment_local','--dir',checkout,'--manifest',localFiles[0],
+    '--input-patch',localFiles[1],'--delta',localFiles[2]];
+  const run=()=>localAttachmentResultCommand(args,{recover:async()=>bundle});
+  const first=await run();
+  assert.equal(first.verified,true);assert.equal(first.caller_matches,true);assert.equal(first.applied,false);
+  assert.equal(first.output_tree,next);assert.equal(fs.readFileSync(note,'utf8'),original);
+  const independent='Owner independently revised this.\n';fs.writeFileSync(note,independent);
+  const changed=await run();
+  assert.equal(changed.verified,true);assert.equal(changed.caller_matches,false);assert.equal(changed.applied,false);
+  assert.equal(fs.readFileSync(note,'utf8'),independent);
+  fs.writeFileSync(localFiles[2],'Unrelated ordinary input.\n');
+  await assert.rejects(run(),{local_code:'attachment_output_artifact_not_bound'});
+  assert.equal(fs.readFileSync(note,'utf8'),independent);
 });

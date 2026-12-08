@@ -41,6 +41,7 @@ import { preflightPR } from './pr-preflight.mjs';
 import { admitImplementation } from './check-readiness.mjs';
 import { parseExecution, parseRequiredCapabilities, admitHostExecution, admitAdapterCapabilities, ADAPTER_CAPABILITY_NAMES, withEvidence } from './execution.mjs';
 import { assignmentInput, loadCapacity, mirrorPath } from './projects.mjs';
+import { readAcceptedLocalAttachmentResult } from './local-attachment-result.mjs';
 import { authConfig, assertPublicRouteAuth, isLoopbackBindHost, protectedResource, challenge, verifyBearer, needScope } from './auth.mjs';
 import { beginMcpOutcome, recordMcpResponse, pathShape, uaToken } from './mcp-outcome.mjs';
 import { lifecycleMetrics, retainLifecycle, controlScopeText } from './lifecycle.mjs';
@@ -1919,6 +1920,16 @@ const adminServer=http.createServer(async(req,res)=>{
       if(!workspaceEnabled||got.assignment?.execution_scope!=='implementation'||got.available_checks_error==='repository_policy_denied') return json(res,200,got);
       try { return json(res,200,{...got,check_metadata:workspace.checkMetadataFor(got.assignment,got.target_worker)}); }
       catch(error) { return json(res,200,{...got,check_metadata:null,check_metadata_error:publicErrorText(error,'check metadata')}); }
+    }
+    if(url.pathname==='/attachment/result'&&req.method==='GET') {
+      const work=id(url.searchParams.get('id'));
+      adminOwner(req,work);
+      try { return json(res,200,readAcceptedLocalAttachmentResult(store.db,work)); }
+      catch(error) {
+        if(error.code==='attachment_result_unavailable')
+          return json(res,404,{code:error.code,error:'No accepted attachment result is available for this work.'});
+        throw error;
+      }
     }
     if(url.pathname==='/artifact') {
       const artifactId=id(url.searchParams.get('id'),'artifact_id');

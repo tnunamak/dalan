@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { canonicalJson } from '../packages/job-core/protocol/canonical.mjs';
+import { verifyLocalAttachmentResult } from './local-attachment-owner-verify.mjs';
 const digest=v=>typeof v==='string'&&/^[a-f0-9]{64}$/.test(v);
 const tree=v=>typeof v==='string'&&/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(v);
 const fail=code=>{throw Object.assign(new Error(code),{code});};
@@ -31,6 +32,40 @@ export function assertOrdinaryLocalAttachmentBoundary(db,id) {
 
 // Owner-side consumer adapter. The caller supplies existing trusted Store and workspace adapters;
 // neither an unverified worker string nor an arbitrary artifact reference is accepted as evidence.
+// This projection is only for the exact-work owner after the local route authorizes the request.
+export function readAcceptedLocalAttachmentResult(db, work) {
+  const row=db.prepare(`SELECT b.identity,b.binding,b.finished,r.reply FROM local_attachment_bindings b
+    JOIN local_attachment_receipts r ON r.work=b.work AND r.kind='accept' WHERE b.work=?`).get(work);
+  if(!row?.finished)fail('attachment_result_unavailable');
+  const binding=JSON.parse(row.binding),finished=JSON.parse(row.finished),receipt=JSON.parse(row.reply);
+  const envelope=finished.envelope;
+  if(!envelope||receipt.accepted!==true||receipt.result_sha256!==finished.result_sha256||
+     receipt.input_tree!==binding.input_tree||receipt.output_tree!==finished.output_tree||
+     envelope.binding_sha256!==row.identity||envelope.input_tree!==receipt.input_tree||
+     envelope.output_tree!==receipt.output_tree||createHash('sha256').update(canonicalJson(envelope)).digest('hex')!==receipt.result_sha256)
+    fail('attachment_result_unavailable');
+  return {receipt,envelope,binding:{repo:binding.repo,published_base:binding.published_base,
+    published_tree:binding.published_tree,manifest_sha256:binding.manifest_sha256,patch_sha256:binding.patch_sha256,
+    expires_at:binding.expires_at}};
+}
+
+// The owner supplies only the files retained from the original capture and the worker's delta.
+export function verifyRecoveredLocalAttachmentResult(recovered,{checkout,manifest,sealedPatch,outputDelta}) {
+  const {binding,envelope,receipt}=recovered??{};
+  if(receipt?.accepted!==true||!binding||!envelope||envelope.input_tree!==receipt.input_tree||envelope.output_tree!==receipt.output_tree||
+     createHash('sha256').update(canonicalJson(envelope)).digest('hex')!==receipt.result_sha256||
+     manifest?.published_base!==binding.published_base||manifest?.published_tree!==binding.published_tree||
+     manifest?.patch_sha256!==binding.patch_sha256)
+    fail('attachment_result_binding_mismatch');
+  if(!Buffer.isBuffer(outputDelta)||createHash('sha256').update(outputDelta).digest('hex')!==envelope.delta_sha256)
+    fail('attachment_output_artifact_not_bound');
+  const proof=verifyLocalAttachmentResult({checkout,repo:binding.repo,manifest,manifestSha256:binding.manifest_sha256,
+    sealedPatch,expectedInputTree:receipt.input_tree,outputDelta,deltaBase:envelope.input_tree,
+    expectedOutputTree:receipt.output_tree,expiresAtMs:binding.expires_at});
+  return {receipt,input_tree:proof.input_tree,output_tree:proof.output_tree,output_delta_sha256:proof.output_delta_sha256,
+    caller_matches:proof.caller_matches,apply_conflict:proof.apply_conflict,applied:false};
+}
+
 export function makeLocalAttachmentResultConsumer({db,authority,lookupSealedOutput,readVerifiedReceipt}) {
   if([lookupSealedOutput,readVerifiedReceipt].some(f=>typeof f!=='function'))fail('attachment_result_adapters_required');
   const binding=work=>db.prepare('SELECT identity,binding FROM local_attachment_bindings WHERE work=?').get(work);
@@ -48,7 +83,10 @@ export function makeLocalAttachmentResultConsumer({db,authority,lookupSealedOutp
        art?.origin_claim!==context.claim_id||art?.origin_epoch!==context.epoch||art?.sealed!==true)
       fail('attachment_output_artifact_not_bound');
     const result_sha256=createHash('sha256').update(canonicalJson(envelope)).digest('hex');
-    return authority.finish({...context,input_tree:envelope.input_tree,output_tree:envelope.output_tree,result_sha256});
+    const reply=authority.finish({...context,input_tree:envelope.input_tree,output_tree:envelope.output_tree,result_sha256});
+    if(reply.authoritative) db.prepare('UPDATE local_attachment_bindings SET finished=? WHERE work=?')
+      .run(canonicalJson({...reply,envelope}),context.work);
+    return reply;
   }
   function accept(context,verificationId) {
     if(!db.isTransaction)fail('transaction_required');
@@ -58,5 +96,10 @@ export function makeLocalAttachmentResultConsumer({db,authority,lookupSealedOutp
     if(receipt?.work!==context.work||receipt.binding_sha256!==prior.identity||!digest(receipt.result_sha256))fail('attachment_verification_not_bound');
     return authority.accept({...context,verification_id:verificationId,result_sha256:receipt.result_sha256});
   }
-  return {finish,accept};
+  function recover(context) {
+    try { authority.reopen({work:context.work,capability:context.capability}); }
+    catch(error) { if(error.code==='attachment_missing')fail('attachment_result_unavailable'); throw error; }
+    return readAcceptedLocalAttachmentResult(db,context.work);
+  }
+  return {finish,accept,recover};
 }
