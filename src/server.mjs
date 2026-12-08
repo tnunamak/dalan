@@ -1,7 +1,7 @@
 import {checkFinishResult,finishResultWorkerReply} from './finish-result.mjs';
 import {implementationSubmissionWarnings} from './implementation-patch-guidance.mjs';
 import {skippedCheckActivity} from './check-response.mjs';
-import { asFreshAcpIntent } from './owner-capability.mjs';
+import { asFreshAcpIntent, workOfferFingerprint } from './owner-capability.mjs';
 import { bindOwnerProblemResponse, ownerOperation, tryWriteOwnerProblem } from './owner-http-problems.mjs';
 import { createWorkerListenBoundary, isWorkerListen, writeWorkerListen } from './mcp-worker-listen.mjs';
 import { writeOwnerCloudEventsPage, ownerCloudEventsMediaType } from './owner-feed-cloud-events.mjs';
@@ -916,14 +916,28 @@ function activeBreakWait(row) {
   const active=store.holdingBreak(row.target_worker??'dot');
   return active?{...breakWaitReply(active.id,[row.request_id],'The worker is on a usage break.'),request_id:row.request_id,...store.continuingAttribution(row.request_id)}:null;
 }
-// The checks the bridge ran for a job on the owner's machine, and one sentence about them: the worker's report cannot say
-// whether these ran, so without this an asker read a passed check as "no tests ran" (12-08 acceptance run).
-function hostCheckSummary(requestId) {
-  const checks=store.db.prepare("SELECT j.check_id,j.status,r.exit_code,r.timed_out,r.duration_ms FROM check_jobs j LEFT JOIN check_runs r ON r.id=j.id WHERE j.request_id=? ORDER BY j.started_at").all(requestId)
-    .map(c=>({check_id:c.check_id,status:c.status,exit_code:c.exit_code??null,timed_out:c.timed_out==null?null:!!c.timed_out,duration_ms:c.duration_ms??null}));
-  const word=c=>c.status!=='completed'?c.status:c.timed_out?'timed out':c.exit_code===0?'passed':`failed (exit ${c.exit_code})`;
-  const said=checks.map(c=>`${c.check_id} ${word(c)}${c.duration_ms!=null?` in ${(c.duration_ms/1000).toFixed(1)} s`:''}`);
-  return {checks,checks_summary:checks.length?`Checks run on the owner's machine: ${said.join('; ')}.`:'No check ran on the owner\'s machine for this job.'};
+// Only the sealed report snapshot can identify the delivered diff. A job's
+// launch or post-run digest cannot stand in for the check phase's actual input.
+function hostCheckSummary(requestId,report) {
+  const snapshot=report?.workspace_evidence;
+  const digest=value=>typeof value==='string'&&/^[a-f0-9]{64}$/.test(value);
+  const delivered=snapshot?.patch_artifact?.kind==='patch'&&snapshot.patch_artifact.sha256===snapshot.diff_sha256
+    ? snapshot.diff_sha256 : null;
+  const rows=store.db.prepare(`SELECT j.check_id,j.claim_id,j.status,r.phase,r.exit_code,r.timed_out,r.duration_ms,
+    CASE WHEN r.phase='check' AND json_valid(r.evidence) THEN
+      CASE WHEN json_extract(r.evidence,'$.input_phase')='check' THEN json_extract(r.evidence,'$.input_diff_sha256') END
+    END AS checked_diff
+    FROM check_jobs j LEFT JOIN check_runs r ON r.id=j.id
+    WHERE j.request_id=? ORDER BY j.started_at,j.id`).all(requestId);
+  const checks=rows.map(c=>({check_id:c.check_id,status:c.status,phase:c.phase??null,exit_code:c.exit_code??null,
+    timed_out:c.timed_out==null?null:!!c.timed_out,duration_ms:c.duration_ms??null,
+    claim_relation:report?.claim_id&&c.claim_id?(report.claim_id===c.claim_id?'report_claim':'prior_claim'):'unavailable',
+    diff_relation:digest(delivered)&&digest(c.checked_diff)?(delivered===c.checked_diff?'delivered':'earlier'):'unavailable'}));
+  const word=c=>c.status!=='completed'?c.status:c.timed_out?'timed out':c.exit_code===0?(c.phase==='check'?'passed':'completed')
+    :c.exit_code===null?'outcome unavailable':`failed (exit ${c.exit_code})`;
+  const labels={delivered:'delivered diff',earlier:'earlier diff',unavailable:'diff unavailable'};
+  const said=checks.map(c=>`${c.check_id}${c.phase==='install'?' install phase':''} ${word(c)}${c.duration_ms!=null?` in ${(c.duration_ms/1000).toFixed(1)} s`:''} (${labels[c.diff_relation]}${c.claim_relation==='prior_claim'?'; prior claim':''})`);
+  return {checks,checks_summary:checks.length?`Checks recorded on the owner's machine: ${said.join('; ')}.`:'No check ran on the owner\'s machine for this job.'};
 }
 function waitSummary(requestId, attention=null) {
   const row=store.get(requestId);
@@ -936,7 +950,7 @@ function waitSummary(requestId, attention=null) {
   const report = status==='finished' ? row.report : null;
   const refusal = report?.outcome===PROVIDER_REFUSAL ? {outcome:PROVIDER_REFUSAL,refusal_notice:report.refusal_notice} : {};
   const advice=lifecycleAdvice({...row,...failure,status});
-  return {status,request_id:requestId,timing:row.timing,...store.continuingAttribution(requestId),...refusal,...(advice.length?{requester_advice:advice}:{}),owner_report_exact:true,report_summary:report?.summary??null,...(report ? {report_result:report.result,...(report.receipt_id?{receipt_id:report.receipt_id}:{})} : {}),blocker_text:note,artifact_ids:artifactIdsFor(requestId,row.report),...(status==='finished'?hostCheckSummary(requestId):{}),...(status==='cancelled'&&row.cancelled_reason?{cancelled_reason:row.cancelled_reason}:{}),failure_type:failure.failure_type,failure_type_source:failure.failure_type_source,...(failure.failure_type==='expired'?{expired:true}:{})};
+  return {status,request_id:requestId,timing:row.timing,...store.continuingAttribution(requestId),...refusal,...(advice.length?{requester_advice:advice}:{}),owner_report_exact:true,report_summary:report?.summary??null,...(report ? {report_result:report.result,...(report.receipt_id?{receipt_id:report.receipt_id}:{})} : {}),blocker_text:note,artifact_ids:artifactIdsFor(requestId,row.report),...(status==='finished'?hostCheckSummary(requestId,report):{}),...(status==='cancelled'&&row.cancelled_reason?{cancelled_reason:row.cancelled_reason}:{}),failure_type:failure.failure_type,failure_type_source:failure.failure_type_source,...(failure.failure_type==='expired'?{expired:true}:{})};
 }
 function notifyAttachedWaiter(requestId) {
   const waiter=waiters.get(requestId);
@@ -1954,7 +1968,15 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
             try { workspace.adoptUploadedPatch(requestId,claimId,subject,worker,a.artifact_ids??[]); }
             catch(error) { log({kind:'upload_adopt_failed',request_id:requestId,reason:safeDiagnostic(error?.message,200)}); }
             workspaceFence();
-            await workspace.checkBeforeFinish(requestId,claimId,subject,worker,{outcome:a.outcome});workspaceFence();
+            const pending=await workspace.checkBeforeFinish(requestId,claimId,subject,worker,{outcome:a.outcome,deferPending:!strictJob});
+            workspaceFence();
+            if(pending?.checks_pending&&store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(requestId)?.status==='claimed') {
+              store.assertFinishClaim(requestId,claimId,subject,worker);
+              return {request_id:requestId,status:'claimed',terminal:false,deferred:true,reason:'checks_running',
+                ...(pending.check_run_id?{check_run_id:pending.check_run_id}:{}),
+                guidance:'The report was not stored. Poll workspace_result for the check, then call finish with the same arguments after it ends.',
+                ...repaired.marks};
+            }
           }
           if(workerWorkspaceEnabled&&request.status==='claimed'&&(request.assignment.execution_scope==='implementation'||request.assignment.output_paths?.length))
             captureEvidence=onRollback=>workspace.snapshotInTransaction(requestId,claimId,subject,worker,onRollback);
@@ -2346,12 +2368,14 @@ const adminServer=http.createServer(async(req,res)=>{
       if(!body.assignment||typeof body.assignment!=='object'||Array.isArray(body.assignment)) throw new Error('invalid assignment: must be a JSON object');
       if(typeof body.assignment.request_id!=='string'||!/^[-\w]{8,128}$/.test(body.assignment.request_id)) throw new Error('invalid assignment: request_id is required and must be 8-128 letters, digits, _ or -');
       if(!Array.isArray(body.assignment.inputs)) throw new Error('invalid assignment: inputs must be an array (use [] when the assignment has no repository input)');
+      // Bind the original owner wire offer, not the payload after server normalization.
+      const offerFingerprint=body.continuing_worker_selection===true?workOfferFingerprint(body,owner):null;
       for(const input of body.assignment.inputs) if(typeof input?.github_repo==='string') input.github_repo=canonicalGithubRepo(input.github_repo);
       if(Object.hasOwn(body.assignment,'protocol')&&(!retry||store.isProtocolJob(body.assignment.request_id))) {
         if(catalogProfile!=='protocol-v0')throw new Error('protocol jobs require DALAN_CATALOG_PROFILE=protocol-v0');
         validateProtocol(body.assignment.protocol);
       }
-      const subagentOptions={id:body.subagent_id,credential:req.headers['x-subagent-owner-capability']};
+      const subagentOptions={id:body.subagent_id,credential:req.headers['x-subagent-owner-capability'],offerFingerprint};
       if(body.subagent_id!==undefined&&Object.hasOwn(body.assignment,'protocol')) throw ownerAccessError('subagent_unavailable');
       const subagentGrant=store.checkSubagentSubmission(body.assignment.request_id,owner,subagentOptions,
         [follows?.prior_id,revises?.prior_id,supersedes?.target_id]);
@@ -2592,6 +2616,9 @@ const adminServer=http.createServer(async(req,res)=>{
     }
     if(url.pathname==='/get') {
       const requestId=id(url.searchParams.get('id'));
+      const offerFingerprint=url.searchParams.get('offer_fingerprint');
+      if(offerFingerprint!==null&&(req.method!=='GET'||url.searchParams.get('peek')!=='1'||!/^[a-f0-9]{64}$/.test(offerFingerprint)))
+        throw new Error('offer_fingerprint requires a SHA-256 fingerprint and an owner peek');
       if(!store.hasAssignment(requestId)&&!store.pullQueue.row(requestId)) {
         if(operation)throw ownerAccessError('assignment not found');
         if(/^msg_/.test(requestId)&&req.headers['x-owner-capability']===undefined) return json(res,200,{kind:'message',message:store.getMessage(requestId)});
@@ -2609,9 +2636,18 @@ const adminServer=http.createServer(async(req,res)=>{
       if(operatorPeek) adminOperator(req);
       else adminOwner(req,requestId);
       store.assertProtocolAvailable(requestId);
+      if(offerFingerprint!==null) {
+        if(operatorPeek) throw ownerAccessError('offer recovery requires the owner capability');
+        const saved=store.db.prepare(`SELECT json_extract(c.receipt,'$.offer_fingerprint') AS fingerprint
+          FROM owner_submit_commands c JOIN continuing_subagent_jobs j USING(request_id)
+          WHERE c.request_id=? AND j.subagent_id=?`).get(requestId,url.searchParams.get('subagent_id'));
+        if(!saved?.fingerprint) return json(res,409,{code:'work_offer_unverified',error:'The bridge cannot verify this offer.'});
+        if(saved.fingerprint!==offerFingerprint) return json(res,409,{code:'work_offer_conflict',error:'A different job holds this ID.'});
+      }
       store.recordFetched(requestId);
       // Read before recording consumption: the response then matches a peek read, which records no consumption.
       const got=projectedOwnerRead(withAvailableChecks(store.get(requestId)),!operatorPeek);
+      if(offerFingerprint!==null)got.offer_identity_verified=true;
       Object.assign(got,repositoryReadScope(got.assignment));
       const membership=store.db.prepare('SELECT subagent_id FROM continuing_subagent_jobs WHERE request_id=?').get(requestId);
       if(membership)got.subagent_id=membership.subagent_id;

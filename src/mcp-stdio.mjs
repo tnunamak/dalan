@@ -25,7 +25,7 @@ import { adminSocketPath } from './admin-socket.mjs';
 import { defaultPath, ownerReceiptFile } from './paths.mjs';
 import { writeAtomic } from './as-files.mjs';
 import { serviceHomeFor } from './default-home.mjs';
-import { ownerToken, readOrCreateSecret } from './owner-capability.mjs';
+import { ownerToken, readOrCreateSecret, workOfferFingerprint } from './owner-capability.mjs';
 import { captureRequesterLocalContext, requesterAdvertisedContextLimit, withRequesterLocalContext } from './requester-local-context.mjs';
 import { isLiteralScopePath, sensitivePolicyPaths } from './submission-policy.mjs';
 import { createTaskRoute, TaskError, TASKS_CAPABILITIES, TASKS_EXTENSION } from './mcp-tasks.mjs';
@@ -155,11 +155,14 @@ const continuingDestination={destination_revision:{type:'string',pattern:'^sha25
 // Inline only small exact files, well inside the JSON-RPC frame cap after base64 encoding.
 const MCP_ARTIFACT_MAX_BYTES = 512 * 1024;
 const workArtifactId = {type:'string',pattern:'^art_[-\\w]{8,128}$'};
+const offerFingerprintInput = {type:'string',pattern:'^[a-f0-9]{64}$',
+  description:'Exact fingerprint returned in recovery.arguments for an unconfirmed offer; do not guess it.'};
+patternMessages.set(offerFingerprintInput,'is not the fingerprint returned for an unconfirmed offer');
 const workTools = [
   workTool('dalan_work_offer','Offer continuing work','Submit immediately and return durable work IDs, without waiting or using native Tasks.',
     {...submitProperties,...continuingDestination,assignment:continuingAssignment,subagent_id:handleId,require_native_tasks:nativePolicy,...localSelectionProps},['assignment']),
-  workTool('dalan_work_recover','Recover continuing work','Read authenticated job history, or the original result for a specified request ID.',
-    {...workIdProps,after:{type:'integer',minimum:0}},['subagent_id'],true),
+  workTool('dalan_work_recover','Recover continuing work','Read authenticated job history, or the original result for a specified request ID. After an unconfirmed offer, use the complete recovery arguments from its reply.',
+    {...workIdProps,after:{type:'integer',minimum:0},offer_fingerprint:offerFingerprintInput},['subagent_id'],true),
   workTool('dalan_work_artifact','Read exact work artifact','Return bounded sealed bytes for this authorized work and subagent, including intermediate artifacts before finish.',
     {...workIdProps,artifact_id:workArtifactId},['subagent_id','request_id','artifact_id'],true),
   workTool('dalan_work_follow','Follow up on continuing work','Offer a new request on the same handle after an identified predecessor.',
@@ -631,7 +634,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential, capt
           ...(name==='dalan_work_offer'&&!correcting&&filled.length&&a.execution_scope==='implementation'?{meta:{objective_key:'plain-request'}}:{}),
           ...(correcting?{revises:{prior_id:prior,prior_token:token,withdraw_prior:true,require_active_prior:true}}
             :prior?{follows:{prior_id:prior,prior_token:token}}:{})};
-        pendingOffer={subagent_id:handle,request_id:a.request_id};
+        pendingOffer={subagent_id:handle,request_id:a.request_id,offer_fingerprint:workOfferFingerprint(payload,token)};
         mutationSent=true;
         const reply=await send('/submit',token,'POST',payload);
         if(reply?.subagent_id!==handle||reply.request_id!==a.request_id||
@@ -641,20 +644,34 @@ export function createRequesterWorkRoute({call, credential, homeCredential, capt
         return asResult({value:{...pick(reply,['subagent_id','request_id','status','duplicate','admission']),selected_worker:reply.selected_worker??null,...(filled.length?{filled_in:filled}:{}),...(correcting?{prior_request_id:prior,withdraw_prior:true,require_active_prior:true}:{}),...receiptStatus(a.request_id,token)}});
       }
       if(name==='dalan_work_recover'&&args.request_id===undefined) {
+        if(args.offer_fingerprint!==undefined) throw fail('offer_fingerprint requires request_id');
         const result=await history(handle,token,args.after);
         return asResult({value:result,allowOwnerExact:true,ownerHistory:true});
       }
       const work=args.request_id, suffix='?id='+esc(work), holder={token};
       if(name==='dalan_work_recover') {
+        const fingerprint=args.offer_fingerprint;
+        const unverified=()=>asResult({isError:true,value:{request_id:work,subagent_id:handle,
+          code:'work_offer_unverified',error:'The bridge could not verify this offer. No result was returned.'}});
+        const route='/get'+suffix+'&peek=1&subagent_id='+esc(handle)+
+          (fingerprint===undefined?'':'&offer_fingerprint='+esc(fingerprint));
         let result;
-        try { result=await sendOwner(work,'/get'+suffix+'&peek=1&subagent_id='+esc(handle),token,'GET',undefined,holder); }
+        try { result=await sendOwner(work,route,token,'GET',undefined,holder); }
         catch(e) {
+          if(fingerprint!==undefined&&e?.code==='work_offer_conflict')
+            return asResult({isError:true,value:{request_id:work,subagent_id:handle,code:'work_offer_conflict',
+              request_certainty:'declined',error:'A different job holds this ID. Use a new request ID for the new job.'}});
+          if(fingerprint!==undefined&&e?.code==='work_offer_unverified') return unverified();
           // The bridge says no job has this ID (to a caller proving this owner): the
           // offer never landed, so the identical offer with the same ID is safe.
           if(e?.code!=='unknown_request') throw e;
           return asResult({value:{request_id:work,subagent_id:handle,status:'not_found',request_certainty:'absent',
             requester_advice:[adviceFor('unknown_request')]}});
         }
+        // Older bridges ignore the query parameter. Never return an earlier
+        // report unless the bridge confirmed the fingerprint for this handle.
+        if(fingerprint!==undefined&&(result?.offer_identity_verified!==true||
+          result.request_id!==work||result.subagent_id!==handle)) return unverified();
         if(result?.request_id!==work||(holder.token===token&&result.subagent_id!==handle))
           throw unavailable('work_receipt_unconfirmed','The owner reply did not identify the original request and subagent.');
         const advice=safeRequesterAdvice(result.requester_advice);
@@ -704,7 +721,8 @@ export function createRequesterWorkRoute({call, credential, homeCredential, capt
       throw fail('unknown continuing work operation');
     } catch(e) {
       const recoveryFor=fields=>pendingOffer&&fields.request_certainty==='unconfirmed'
-        ?{...pendingOffer,recovery:{tool:'dalan_work_recover',arguments:pendingOffer}}:{};
+        ?{subagent_id:pendingOffer.subagent_id,request_id:pendingOffer.request_id,
+          recovery:{tool:'dalan_work_recover',arguments:pendingOffer}}:{};
       if(e?.kind==='work_error'){
         const fields={code:e.code,error:e.message,request_certainty:mutationSent?'unconfirmed':'not_sent',selected_worker:null,
           ...(mutationSent?{requester_advice:requesterErrorFields(null,{mutationSent}).requester_advice}:{})};

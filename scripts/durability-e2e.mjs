@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 import http from 'node:http';
+import { throws } from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, writeFile, rm, stat } from 'node:fs/promises';
@@ -8,7 +10,7 @@ import { tmpdir } from 'node:os';
 import { randomBytes, randomUUID, createHash } from 'node:crypto';
 import { Store } from '../src/store.mjs';
 import { checkAlerts } from '../src/alerts.mjs';
-import { startT3ResultFixture } from '../src/test-support/t3-result-fixture.mjs';
+import { createFixtureSocketLifecycle, startT3ResultFixture } from '../src/test-support/t3-result-fixture.mjs';
 import { portFromListeningBanner } from '../src/test-support/port.mjs';
 
 const repo=resolve(new URL('..',import.meta.url).pathname),home=await mkdtemp(join(tmpdir(),'dalan-bridge-durability-'));
@@ -22,7 +24,16 @@ let service=null,webhook=null,ntfy=null,t3Fixture=null;
 function run(argv,input) { return new Promise(resolveRun=>{const child=spawn(argv[0],argv.slice(1),{cwd:repo,env,stdio:['pipe','pipe','pipe']});let stdout='',stderr='';child.stdout.on('data',b=>stdout+=b);child.stderr.on('data',b=>stderr+=b);child.on('close',code=>resolveRun({code,stdout,stderr}));child.stdin.end(input);}); }
 async function waitFor(fn,label,timeout=7000) { const start=Date.now();while(Date.now()-start<timeout){if(await fn()) return;await sleep(50);}throw new Error(`timeout: ${label}`); }
 async function start(crash,requestId) { env.DOT_BRIDGE_CRASH_AT=crash||''; env.DOT_BRIDGE_CRASH_REQUEST_ID=requestId||'';port=null;service=spawn(process.execPath,['src/server.mjs'],{cwd:repo,env,stdio:['ignore','pipe','pipe']});let output='';service.stdout.on('data',b=>{output+=String(b);port=portFromListeningBanner(output);});service.stderr.on('data',b=>process.stderr.write(b));await waitFor(()=>port!==null,'server ready');return service; }
-async function stop() { if(!service||service.exitCode!==null) return;const child=service;child.kill('SIGTERM');await new Promise(r=>child.once('exit',r));service=null; }
+async function stop() {
+  if (!service || service.exitCode !== null || service.signalCode !== null) return;
+  const child = service;
+  await t3Fixture.duringExpectedPeerShutdown(async () => {
+    const exited = new Promise(resolveExit => child.once('exit', resolveExit));
+    child.kill('SIGTERM');
+    await exited;
+  });
+  service = null;
+}
 async function cli(...args) {const r=await run([process.execPath,'bin/dalan.mjs',...args,'--json']);return {...r,value:r.stdout?JSON.parse(r.stdout):null};}
 async function admin(route,headers={},method='GET',payload) {return new Promise((resolve,reject)=>{const body=payload?JSON.stringify(payload):'';const req=http.request({socketPath:join(home,'.local/share/dalan/admin.sock'),path:route,method,headers:{...headers,'content-length':Buffer.byteLength(body)}},res=>{let text='';res.on('data',x=>text+=x);res.on('end',()=>resolve({status:res.statusCode,body:JSON.parse(text)}));});req.on('error',reject);req.end(body);});}
 async function rpc(secret,method,params={}) {const response=await fetch(`http://127.0.0.1:${port}/${secret}/mcp`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:randomUUID(),method,params})});return response.json();}
@@ -31,6 +42,25 @@ function payload(id,brief='durability test') {return {schema_version:1,request_i
 async function submit(id,brief) {const r=await run([process.execPath,'bin/dalan.mjs','submit','--thread',thread,'--stdin','--json','--queue-anyway'],JSON.stringify(payload(id,brief)));return {...r,value:r.stdout?JSON.parse(r.stdout):null};}
 async function db() {return new Store(join(home,'.local/share/dalan/bridge.db'));}
 try {
+  const fixtureSockets = createFixtureSocketLifecycle();
+  const socket = new EventEmitter();
+  const duringShutdown = new EventEmitter();
+  const afterShutdown = new EventEmitter();
+  const reset = Object.assign(new Error('local peer reset'), { code: 'ECONNRESET' });
+  const otherError = Object.assign(new Error('unexpected fixture error'), { code: 'EPIPE' });
+  fixtureSockets.observe(socket);
+  throws(() => socket.emit('error', reset), error => error === reset);
+  await fixtureSockets.duringExpectedPeerShutdown(async () => {
+    fixtureSockets.observe(duringShutdown);
+    socket.emit('error', reset);
+    throws(() => socket.emit('error', otherError), error => error === otherError);
+  });
+  // A reset from the same peer may be reported after the process exit.
+  duringShutdown.emit('error', reset);
+  fixtureSockets.observe(afterShutdown);
+  throws(() => afterShutdown.emit('error', reset), error => error === reset);
+  log('restart socket resets are tolerated only for the closing peer');
+
   await mkdir(join(home,'bin'),{recursive:true});
   await writeFile(join(home,'bin','package.json'),'{"type":"commonjs"}');
   await writeFile(join(home,'bin','t3code'),`#!/usr/bin/env node
@@ -125,8 +155,10 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   const claim=await tool(secret,'claim',{request_id:crashId,claimant:'dot'});
   // The drain may crash the process before the finish HTTP response reaches fetch.
   // The durable report, rather than that response, is the oracle for this crash point.
-  await tool(secret,'finish',{request_id:crashId,claim_id:claim.claim_id,outcome:'completed',summary:'done',result:'Result text is data, not a destination'}).catch(()=>{});
-  await waitFor(()=>service.exitCode!==null,'post-send crash');
+  await t3Fixture.duringExpectedPeerShutdown(async () => {
+    await tool(secret,'finish',{request_id:crashId,claim_id:claim.claim_id,outcome:'completed',summary:'done',result:'Result text is data, not a destination'}).catch(()=>{});
+    await waitFor(()=>service.exitCode!==null,'post-send crash');
+  });
   const crashStore=await db();
   assert(crashStore.get(crashId).report?.summary==='done','report missing after post-send crash');
   crashStore.db.close();
@@ -141,16 +173,21 @@ else console.log(JSON.stringify({ok:true,data:{}}));
 
   const reportId=`req_${randomUUID()}`;await submit(reportId);const rc=await tool(secret,'claim',{request_id:reportId,claimant:'dot'});
   await stop();await start('after_report_persistence',reportId);
-  await tool(secret,'finish',{request_id:reportId,claim_id:rc.claim_id,outcome:'blocked',summary:'reason: tests_not_runnable, missing tool',result:'Need tool'}).catch(()=>{});
-  await waitFor(()=>service.exitCode!==null,'report crash');await start();
+  await t3Fixture.duringExpectedPeerShutdown(async () => {
+    await tool(secret,'finish',{request_id:reportId,claim_id:rc.claim_id,outcome:'blocked',summary:'reason: tests_not_runnable, missing tool',result:'Need tool'}).catch(()=>{});
+    await waitFor(()=>service.exitCode!==null,'report crash');
+  });
+  await start();
   await waitFor(async()=>{const x=(await cli('get',reportId)).value;return x.report&&x.delivery.some(n=>n.kind==='t3'&&n.state==='delivered');},'report recovery');
   log('T7 report survives crash before response');
 
   // Event send interrupted after its attempt record is committed.
   const eventCrash=`req_${randomUUID()}`;
   await stop();await start('after_attempt_commit',eventCrash);
-  await submit(eventCrash);
-  await waitFor(()=>service.exitCode!==null,'event pre-send crash');
+  await t3Fixture.duringExpectedPeerShutdown(async () => {
+    await submit(eventCrash);
+    await waitFor(()=>service.exitCode!==null,'event pre-send crash');
+  });
   await start();
   await waitFor(()=>events.some(e=>e.data.request_id===eventCrash),'event retry');
   const eventRow=(await cli('get',eventCrash)).value.delivery.find(n=>n.kind==='event');
