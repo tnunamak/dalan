@@ -338,7 +338,7 @@ async function runHost(bridge, access, baseSha) {
     request_id: requestId,
     claim_id: claim.value.claim_id,
     outcome: 'blocked',
-    summary: 'Host check metadata is invalid.',
+    summary: 'reason: other, host check metadata is invalid.',
     result: 'No host check ran; the report records the blocker.',
   });
   must(finish.ok, 'host blocked finish failed');

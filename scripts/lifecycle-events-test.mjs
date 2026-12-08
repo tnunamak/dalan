@@ -54,10 +54,10 @@ try {
     now+=LEASE+MIN;
     const c4=s.claim('req_a','rival','subject_c',6);
     assert.deepEqual(events(s,'req_a').slice(-2),[{type:'abandoned',actor:'system',source:'live',reason:'lease_expired: 0 calls, no workspace tool',claim_id:c3.claim_id,epoch:3},{type:'claimed',actor:'worker:subject_c',source:'live',reason:'takeover',claim_id:c4.claim_id,epoch:4}]);
-    s.finish('req_a',c4.claim_id,'blocked','could not finish','details','subject_c');
+    s.finish('req_a',c4.claim_id,'blocked','reason: other, could not finish','details','subject_c');
     assert.deepEqual(events(s,'req_a').slice(-2).map(e=>[e.type,e.reason,e.epoch]),[['completed','outcome=blocked',4],['blocked',null,4]]);
     const before=total(s);
-    s.finish('req_a',c4.claim_id,'blocked','could not finish','details','subject_c');
+    s.finish('req_a',c4.claim_id,'blocked','reason: other, could not finish','details','subject_c');
     assert.equal(total(s),before,'a duplicate finish wrote an event');
 
     // cancel, then a late report
@@ -191,7 +191,7 @@ try {
     now+=MIN;
     const blocker=s.db.prepare("SELECT id FROM notifications WHERE request_id='req_b1' AND kind='blocker'").get().id;
     const inFlight=s.startAttempt(blocker,null);
-    s.finish('req_b1',c1.claim_id,'blocked','stuck','r','subject_a');
+    s.finish('req_b1',c1.claim_id,'blocked','reason: other, stuck','r','subject_a');
     const result=s.db.prepare("SELECT id FROM notifications WHERE request_id='req_b1' AND kind='t3'").get().id;
     s.finishAttempt(blocker,inFlight.attempt_id,'uncertain','x'); s.reconciled(blocker,'delivered','marker',deliveryFence(s,blocker));
     s.finishAttempt(result,s.startAttempt(result,null).attempt_id,'delivered');

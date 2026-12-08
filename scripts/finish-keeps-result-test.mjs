@@ -87,10 +87,10 @@ async function main() {
   // 2. Empty and blank summary behave the same.
   for (const blank of ['', '   ']) {
     job = await newClaim(`blank summary ${blank.length}`);
-    finish = await call('finish', { request_id: job.requestId, claim_id: job.claimId, outcome: 'blocked', summary: blank, result: 'Blocked on the missing key' });
+    finish = await call('finish', { request_id: job.requestId, claim_id: job.claimId, outcome: 'blocked', summary: blank, result: 'reason: scope_denied, blocked on the missing key' });
     assert(!finish.isError && finish.data.summary_derived === true, `blank summary refused: ${finish.text}`);
     report = await reportOf(job.requestId);
-    assert(report.outcome === 'blocked' && report.summary === 'Blocked on the missing key', `blank summary report: ${JSON.stringify(report)}`);
+    assert(report.outcome === 'blocked' && report.summary === 'reason: scope_denied, blocked on the missing key', `blank summary report: ${JSON.stringify(report)}`);
   }
   console.log('PASS empty and blank summary');
 

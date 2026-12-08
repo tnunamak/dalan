@@ -122,8 +122,8 @@ try {
   assert.equal(store.db.prepare('SELECT count(*) n FROM artifacts WHERE request_id=?').get(capped).n,0);
   const blocked='owner-report-blocked';store.submit({...assignment,request_id:blocked},{mode:'none'},null,'owner-capability',false);
   const bc=store.claim(blocked,'offline-claimant',subject,20);
-  store.finish(blocked,bc.claim_id,'blocked','blocked','blocked text',subject,null,'dot',null,
-    onRollback=>captureOwnerReportArtifact(store,workspace,{requestId:blocked,claimId:bc.claim_id,outcome:'blocked',summary:'blocked',result:'blocked text',onRollback}));
+  store.finish(blocked,bc.claim_id,'blocked','reason: scope_denied, fixture blocked','blocked text',subject,null,'dot',null,
+    onRollback=>captureOwnerReportArtifact(store,workspace,{requestId:blocked,claimId:bc.claim_id,outcome:'blocked',summary:'reason: scope_denied, fixture blocked',result:'blocked text',onRollback}));
   assert.equal(store.db.prepare('SELECT count(*) n FROM artifacts WHERE request_id=?').get(blocked).n,0);
   const failedOutcome='owner-report-failed';store.submit({...assignment,request_id:failedOutcome},{mode:'none'},null,'owner-capability',false);
   const fc2=store.claim(failedOutcome,'offline-claimant',subject,20);

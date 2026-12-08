@@ -1,5 +1,6 @@
 import {openSync,closeSync,fstatSync,readSync,constants} from 'node:fs';
 import {createHash} from 'node:crypto';
+import {checkBlockedReportReason} from './finish-result.mjs';
 import {createResultBindings} from './result-binding.mjs';
 const fail=code=>{throw Object.assign(new Error(code),{code});};
 function canonical(value) {
@@ -89,6 +90,7 @@ export function finishProtocol(store,id,claimId,outcome,summary,result,subject,e
           source:parsed.source,policy:parsed.policy,...effective,result,artifacts:refs},()=>{
             // A newly committed report cannot already have an owner decision.
             store.assertQuestionsResolved(id,claimId,outcome);
+            checkBlockedReportReason(effective.outcome,effective.summary);
             const captured=captureEvidence?captureEvidence(cleanup=>rollback.push(cleanup)):evidence;
             const native={...store.finishOnce(id,claimId,outcome,summary,result,subject,captured,worker,null,connectionId),acceptance:'unreviewed'};
             store.protocolEventInTransaction(id,'finished',{receipt_id:native.receipt_id,outcome:effective.outcome},claim.epoch);

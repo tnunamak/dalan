@@ -1,5 +1,6 @@
 // Append-only lifecycle events: one row per state change, written in the same transaction as the change.
 // Metrics derive from these rows only; anything the rows cannot show is reported as unknown with a reason, never as zero.
+import {blockedReportReason} from './finish-result.mjs';
 import { fromStoredSource, canonicalObjectiveKey, canonicalKindSql, canonicalKindLabel } from './objectives.mjs';
 import { resultDeliveryMetrics } from './result-delivery-metrics.mjs';
 // The control vocabulary: what an owner or operator asked to stop, release or withdraw. Each event names the scope it
@@ -343,7 +344,16 @@ export function lifecycleMetrics(store,{since=null,laneCapacity=store.limits.lan
   const resumeByWorker=Object.fromEntries(Object.entries(resumeWake).map(([worker,r])=>[worker,{resumed:metric(r.resumed,'count'),lease_expiry_retries:metric(r.lease_expiry_retries,'count'),
     time_to_finish_resumed:distribution(r._resumed,'no resumed request finished in the window'),time_to_finish_lease_expiry:distribution(r._expiry,'no request that went through lease expiry finished in the window')}]));
   const duplicateEpochs=db.prepare("SELECT count(*) n FROM (SELECT request_id,epoch FROM lifecycle_events WHERE claim_id IS NOT NULL AND epoch IS NOT NULL AND source='live' AND request_id IN (SELECT request_id FROM lifecycle_events WHERE at>=?) GROUP BY request_id,epoch HAVING count(DISTINCT claim_id)>1)").get(sinceText).n;
+  const blockedReportCounts=new Map();
+  const blockedRows=db.prepare("SELECT summary FROM reports WHERE outcome='blocked' AND late=0 AND created_at>=? AND created_at<=?")
+    .iterate(sinceText,new Date(nowMs).toISOString());
+  for(const {summary} of blockedRows) {
+    const reason=blockedReportReason(summary)??'not_recorded';
+    blockedReportCounts.set(reason,(blockedReportCounts.get(reason)??0)+1);
+  }
   return {
+    blocked_reports_by_reason:Object.fromEntries([...blockedReportCounts].sort(([a],[b])=>a.localeCompare(b))
+      .map(([key,value])=>[key,metric(value,'count')])),
     resume_wake:{by_worker:resumeByWorker,duplicate_epoch_claims:metric(duplicateEpochs,'count')},
     window:{since:sinceText,until:new Date(nowMs).toISOString(),wall_ms:wallMs,rolled_up:rolledUp},
     queue_latency:rolledUp?rolled('rolled up'):{...distribution(queueLatency,'no queued event in the window was claimed'),still_queued:metric(stillQueued,'count'),earlier_epoch_unknown:metric(earlierEpochUnknown,'count')},
