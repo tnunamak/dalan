@@ -19,3 +19,18 @@ No hooks.
 
 Source: https://goose-docs.ai/docs/guides/context-engineering/subagents/
 Check: `node --test integrations/harnesses/goose/dalan-contract.test.mjs`
+
+Host qualification (installed Goose, not a mock): with the approved Goose
+CLI (>= 1.25.0, for Summon) and `dalan` on PATH and a Goose provider/model
+configured, run from a Dalan checkout:
+
+```sh
+DALAN_GOOSE_QUALIFY=1 DALAN_GOOSE_PROVIDER_CONFIGURED=1 \
+  node --test scripts/native-goose-qualification.test.mjs
+```
+
+It starts a disposable loopback Dalan service, pairs a deterministic
+fixture worker, installs this recipe alone, and requires native Summon
+delegation, the exact original result with worker and handle, and a
+distinct linked follow-up. Without the opt-in it only checks the recipe
+contract and runner logic; a mock transcript cannot qualify the route.

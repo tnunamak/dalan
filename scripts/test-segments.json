@@ -64,7 +64,7 @@
   "node --test src/requester-advice.test.mjs src/requester-boundary-repair.test.mjs src/a2a-worker-adapter.test.mjs src/bridge-telemetry.test.mjs src/mcp-worker-listen.test.mjs integrations/harnesses/pi/contract.test.mjs scripts/worker-probe-canary.test.mjs",
   "node --test src/owner-report-return.test.mjs src/a2a-owner-worker.test.mjs src/a2a-requester.test.mjs src/owner-wake-envelope.test.mjs src/owner-feed-cloud-events.test.mjs",
   "node --test scripts/owner-http-v1-e2e.test.mjs src/owner-feed-cloud-events.socket.test.mjs",
-  "node --test integrations/harnesses/amp/dalan-contract.test.mjs integrations/harnesses/goose/dalan-contract.test.mjs integrations/harnesses/kiro/dalan-contract.test.mjs integrations/harnesses/portable-contract.test.mjs integrations/harnesses/factory/peer-contract.test.mjs integrations/harnesses/cursor/contract.test.mjs",
+  "node --test integrations/harnesses/amp/dalan-contract.test.mjs integrations/harnesses/goose/dalan-contract.test.mjs integrations/harnesses/kiro/dalan-contract.test.mjs integrations/harnesses/portable-contract.test.mjs integrations/harnesses/factory/peer-contract.test.mjs integrations/harnesses/cursor/contract.test.mjs scripts/native-goose-qualification.test.mjs",
   "node --test scripts/schema-subset-test.mjs",
   "node scripts/schema-subset-length-test.mjs",
   "node --test scripts/tool-registry-test.mjs",

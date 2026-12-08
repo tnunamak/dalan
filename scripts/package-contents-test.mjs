@@ -106,6 +106,8 @@ test('the package names the commands it installs', () => {
     'qualification/mcp.json', 'qualification/protocol-v0.json', 'qualification/README.md',
     'contracts/adapter-qualification.schema.json',
     'integrations/harnesses/copilot/.github/agents/dalan.agent.md',
+    'integrations/harnesses/goose/dalan.yaml',
+    'integrations/harnesses/goose/README.md',
     'scripts/worker-probe-canary.mjs', 'scripts/verify-worker-instruction-canary.mjs',
   ]) assert.ok(files.has(required), `${required} ships`);
 });
