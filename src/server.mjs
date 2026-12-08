@@ -2360,6 +2360,7 @@ const adminServer=http.createServer(async(req,res)=>{
       const kind=typeof body.meta?.task_kind==='string'?body.meta.task_kind:payload.execution_scope;
       const priority=body.background===true?'background':'normal';
       const refusals=new Map();
+      let unavailableCandidate=false;
       const candidate=(name,rank=false)=>{
         try{
           assertTarget(repoPolicyFor(payload),name);
@@ -2367,6 +2368,7 @@ const adminServer=http.createServer(async(req,res)=>{
           const snapshot=store.destinationSnapshot(name,jobExecution,payload);
           if(snapshot&&(!snapshot.policy.allowed||snapshot.revision!==destinationRevision)) {
             refusals.set(name,'The worker destination is not approved for this request.');
+            unavailableCandidate=true;
             return null;
           }
           const required=jobExecution==='host'?requiredCapabilities?.filter(x=>ADAPTER_CAPABILITY_NAMES.includes(x)):requiredCapabilities;
@@ -2382,6 +2384,7 @@ const adminServer=http.createServer(async(req,res)=>{
           if(!principals.length&&!oauth&&workers.workers.size===1)principals.push({subject:'local-principal'});
           if(!principals.length) {
             refusals.set(name,'No active worker connection is available.');
+            unavailableCandidate=true;
             return null;
           }
           if(!rank)return {worker:name};
@@ -2404,7 +2407,8 @@ const adminServer=http.createServer(async(req,res)=>{
       const target=continuingSelection&&!legacyContinuing
         ? resolveContinuingWorker({pin:body.worker,boundTarget:routingBinding,autoAllowed,refusals,
             candidates:routingBinding?[]:body.worker!==undefined?[candidate(body.worker)].filter(Boolean):
-              autoAllowed?autoCandidates().map(w=>candidate(w,true)).filter(Boolean):[]})
+              autoAllowed?autoCandidates().map(w=>candidate(w,true)).filter(Boolean):[],
+            unavailableCandidate})
         : retry?(body.worker===undefined?storedTarget:submitTarget(workers,body.worker)):submitTarget(workers,body.worker);
       if(!retry) assertTarget(workers,target??'dot');
       if(existingRequest) {
