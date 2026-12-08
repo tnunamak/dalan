@@ -1458,7 +1458,22 @@ export class Workspace {
     const result=this.result(requestId,claimId,subject,worker),request=this.store.get(requestId);
     const diff=this.diff(row.path,result.base_sha,this.diffFilter(request.assignment),this.diffScope(request));
     const patch=this.saveArtifactInTransaction(requestId,claimId,'patch',Buffer.from(diff.patch),`art_${randomUUID()}`,onRollback);
-    return {...result,artifacts:this.store.sealedUploads(requestId),patch_artifact:patch};
+    let pinnedChecks=[];
+    if(request.execution==='worker'&&diff.bytes>0) {
+      // The candidate's own edits cannot advertise new owner checks.
+      try { pinnedChecks=this.availableChecksFor(request.assignment,worker); } catch { /* advisory; keep the patch */ }
+    }
+    const ownerVerification=pinnedChecks.length
+      ? {
+          reason:'worker_host_check_unavailable',
+          patch_artifact_id:patch.artifact_id,
+          patch_sha256:patch.sha256,
+          patch_base_sha:result.base_sha,
+          check_ids:pinnedChecks,
+        }
+      : null;
+    return {...result,artifacts:this.store.sealedUploads(requestId),patch_artifact:patch,
+      ...(ownerVerification?{owner_verification:ownerVerification}:{})};
   }
   chunk(requestId,claimId,subject,id,offset,base64,final=false,expected,worker='dot',onMutation=null) {
     return this.store.transaction(()=>this.chunkInTransaction(requestId,claimId,subject,id,offset,base64,final,expected,worker,onMutation));

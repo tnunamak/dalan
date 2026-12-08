@@ -208,8 +208,13 @@ export async function loadSealedResult(store,requestId) {
   const baseSha=evidence.base_sha??input?.base_sha;
   if(!fullSha.test(baseSha??'')||input?.base_sha&&input.base_sha!==baseSha) throw new Error('stored patch base SHA is missing or inconsistent');
   if(evidence.patch_artifact.sha256!==artifact.row.sha256) throw new Error('stored report patch digest is inconsistent');
+  const ownerVerification=evidence.owner_verification;
+  if(ownerVerification&&(ownerVerification.patch_artifact_id!==artifactId||
+      ownerVerification.patch_sha256!==artifact.row.sha256||ownerVerification.patch_base_sha!==baseSha||
+      !Array.isArray(ownerVerification.check_ids)||ownerVerification.check_ids.some(id=>typeof id!=='string')))
+    throw new Error('stored owner check handoff does not match the sealed patch');
   return {request_id:requestId,assignment:result.assignment,review:result.review,patch:artifact.bytes,patch_sha256:artifact.row.sha256,patch_base_sha:baseSha,
-    github_repo:input?.github_repo};
+    github_repo:input?.github_repo,...(ownerVerification?{owner_verification:ownerVerification}:{})};
 }
 
 function failedCheck(id,error,issuer='dot-bridge') {
@@ -247,7 +252,7 @@ function isPatchConflict(error) {
   return /not applied:|git apply --check failed|different line of history|not an ancestor|base [0-9a-f]{12} is not in this checkout/i.test(message);
 }
 
-export async function verifySealedResult({store,sealedResult,repoDir,targetBaseRef,scratchRoot=path.join(buildScratch,'integrator')}) {
+export async function verifySealedResult({store,sealedResult,repoDir,targetBaseRef,checkId,scratchRoot=path.join(buildScratch,'integrator')}) {
   if(!store||typeof store.putIntegrationCandidate!=='function'||typeof store.beginIntegrationVerification!=='function') throw new Error('a migration-ready Store is required');
   const requestId=sealedResult?.request_id,assignment=sealedResult?.assignment;
   if(typeof requestId!=='string'||!requestId||!assignment||sealedResult.review===true||assignment.execution_scope!=='implementation') throw new Error('only implementation patch results can be verified');
@@ -262,6 +267,16 @@ export async function verifySealedResult({store,sealedResult,repoDir,targetBaseR
   const baseEnv=makeHostEnv(scratch);
   const repository=resolveCheckout(repoDir,baseEnv);
   const targetSha=resolveTarget(repository,targetBaseRef,baseEnv);
+  let scopedPlan=null;
+  if(checkId!==undefined) {
+    if(typeof checkId!=='string'||!sealedResult.owner_verification?.check_ids?.includes(checkId))
+      throw new Error('check selector not offered for this retained patch');
+    const pinned=defaultEvidencePlan(repoName,repository,patchBaseSha,scratch,baseEnv);
+    const check=pinned.checks.find(entry=>entry.id===checkId);
+    if(!check) throw new Error('check selector is not configured at the pinned patch base');
+    // Naming an offered check is not permission to drop the repository’s other checks.
+    scopedPlan={schema_version:1,checks:[check,...pinned.checks.filter(entry=>entry.id!==checkId)]};
+  }
   const originalId=candidateId(requestId,patchDigest,patchBaseSha,patchBaseSha);
   const originalCandidate={candidate_id:originalId,request_id:requestId,kind:'patch',linked_from:null,patch,patch_digest:patchDigest,
     patch_base_sha:patchBaseSha,target_sha:patchBaseSha,github_repo:repoName};
@@ -280,7 +295,7 @@ export async function verifySealedResult({store,sealedResult,repoDir,targetBaseR
     checkoutDir=checkout.dir;
     const files=validateIntegrationPatch(checkoutDir,patch,assignment);
     applyPatch({dir:checkoutDir,patch,sha256:patchDigest,baseSha:patchBaseSha,env:checkout.env});
-    plan=defaultEvidencePlan(repoName,repository,patchBaseSha,scratch,baseEnv);
+    plan=scopedPlan??defaultEvidencePlan(repoName,repository,patchBaseSha,scratch,baseEnv);
     const changedInputs=changedCheckInputs(files,plan);
     if(changedInputs.length) {
       status='owner_approval_required';
