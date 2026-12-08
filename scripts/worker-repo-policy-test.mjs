@@ -10,15 +10,15 @@ for(const name of ['acme/project/','acme/project.git'])assert.equal(exact.allows
 assert.equal(exact.allowsRepo('alpha','acme/future'),false,'a future repository under the same owner stays denied');
 assert.equal(exact.allowsRepo('beta','acme/project'),false,'same subject connections do not merge worker policies');
 const selectable=parseWorkers({workers:{dot:{},muse:{repos:['acme/project']}}},{builtin:true});
-for(const [supplied,canonical] of [['dot','dot'],['Dot','dot'],['DOT','dot'],['Muse','muse']]) {
+for(const [supplied,canonical] of [['dot','dot'],['Muse','muse'],['MUSE','muse'],['mUSE','muse']]) {
   assert.equal(submitFreshExplicitTarget(selectable,supplied),canonical);
 }
 assert.equal(selectable.allowsRepo(submitFreshExplicitTarget(selectable,'Muse'),'acme/project'),true);
-assert.equal(selectable.allowsRepo(submitFreshExplicitTarget(selectable,'Dot'),'acme/project'),false);
+assert.equal(selectable.allowsRepo(submitFreshExplicitTarget(selectable,'dot'),'acme/project'),false);
 assert.equal(selectable.allowsRepo('Muse','acme/project'),false,'permission lookup does not fold its input');
 assert.throws(()=>submitTarget(selectable,'Muse'),/unknown worker/,'existing exact selector is still exact');
-const ambiguous={workers:new Map([['dot',{}],['Dot',{}]])};
-for(const [profile,label] of [[selectable,'Muſe'],[selectable,' Muse'],[selectable,'missing'],[selectable,'POOL'],[ambiguous,'DOT']]) {
+const ambiguous={workers:new Map([['muse',{}],['Muse',{}]])};
+for(const [profile,label] of [[selectable,'Muſe'],[selectable,' Muse'],[selectable,'missing'],[selectable,'POOL'],[ambiguous,'MUSE']]) {
   assert.throws(()=>submitFreshExplicitTarget(profile,label),/unknown worker/);
 }
 // Invalid-input controls: wildcard and retired allow-any policy must be rejected.
