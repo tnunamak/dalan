@@ -150,6 +150,7 @@ const cases=[
   ['unpaired alias',{base:sha,assignment:{inputs:[],scope_paths}},'invalid_repository_inputs',/github_repo, base_sha/],
   ['base without repository',{assignment:{inputs:[{base_sha:sha}],scope_paths}},'invalid_repository_inputs',/github_repo, base_sha/],
   ['scope without pin',{assignment:{inputs:[],scope_paths}},'invalid_repository_inputs',/github_repo, base_sha/],
+  ['repository inside the assignment',{assignment:{repo:pin.github_repo,inputs:[]}},'invalid_repository_inputs',/top level/],
 ];
 
 for (const [label,args,code,hint] of cases) {

@@ -77,3 +77,12 @@ test('a plain implementation offer is marked so the owner\'s landing tools open 
   await route('dalan_work_offer', { repo: 'o/r', base: SHA, execution: 'worker', assignment: { schema_version: 1, request_id: 'explicit_change_01', brief: 'Fix it.', inputs: [], scope_paths: ['src'], expected_output: 'A patch.', execution_scope: 'implementation' } });
   assert.equal(sent.find(s => s.path === '/submit')?.body?.meta, undefined);
 });
+
+test('a job with no single pinned repository is refused with a named reason the asker can act on', async () => {
+  const { reasonsFromError } = await import('./work-order.mjs');
+  const [reason] = reasonsFromError(new Error('one pinned GitHub input required'));
+  assert.equal(reason.code, 'missing_inputs');
+  const fields = requesterErrorFields({ kind: 'http', http_status: 400, request_certainty: 'declined', verdict: reason.verdict, reasons: [reason] }, { mutationSent: true, action: 'submit' });
+  assert.equal(fields.cause_code, 'missing_inputs');
+  assert.notEqual(fields.error, 'No supported refusal detail was returned.');
+});

@@ -449,6 +449,9 @@ export function workOfferRepositoryRefusal(args) {
   const hint = 'Put github_repo, base_sha and, if different, head_sha together in one assignment.inputs entry.';
   const refused = (code, message, fix) => ({code, error: message + ' This offer was not sent.', fix,
     request_certainty:'not_sent', selected_worker:null});
+  // repo and base belong beside the assignment; inside it they name nothing and the bridge would refuse a job with no repository.
+  if (assignment.repo !== undefined || assignment.base !== undefined)
+    return refused('invalid_repository_inputs','repo and base are top-level arguments of this tool, not assignment fields.','Move repo (and base, if any) out of assignment to the top level and keep assignment.inputs [].');
   const inputs = assignment.inputs;
   const hasAlias = args.repo !== undefined || args.base !== undefined;
   const hasRepo = Array.isArray(inputs) && inputs.some(input=>input?.github_repo !== undefined);
