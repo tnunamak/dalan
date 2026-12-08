@@ -94,8 +94,9 @@ export function parseWorkers(value,{builtin=false,builtinConnectionIds}={}) {
     if(name==='pool'||name==='unknown') fail(`worker name "${name}" is reserved and unsupported`);
     if(!/^[a-z][a-z0-9_-]{0,31}$/.test(name)) fail('invalid worker name');
     if(Object.hasOwn(config??{},'pool')) fail(`${name}.pool is not supported`);
-    object(config,['connections','capabilities','guidance','repos','repo_access','denied_repos','destination','workspaceAllowed','adapter','finish_handoff']);
+    object(config,['connections','capabilities','guidance','repos','repo_access','denied_repos','destination','workspaceAllowed','adapter','finish_handoff','auto_implementation','max_concurrent']);
     const finishHandoff=parseFinishHandoff(config.finish_handoff,name);
+    if(Object.hasOwn(config,'max_concurrent')&&(!Number.isSafeInteger(config.max_concurrent)||config.max_concurrent<1||config.max_concurrent>8)) fail(`${name}.max_concurrent must be an integer from 1 to 8`);
     if(Object.hasOwn(config,'adapter')&&(typeof config.adapter!=='string'||!Object.hasOwn(ADAPTER_QUALIFICATIONS,config.adapter))) fail(`${name}.adapter must name a qualified adapter: ${Object.keys(ADAPTER_QUALIFICATIONS).join(', ')}`);
     const repoSettings=normalizeRepoSettings(config,name);
     if(config.guidance!==undefined&&config.guidance!=='resume') fail(`${name}.guidance may only be "resume"`);
@@ -113,9 +114,11 @@ export function parseWorkers(value,{builtin=false,builtinConnectionIds}={}) {
       return result;
     });
     if(config.workspaceAllowed!==undefined&&typeof config.workspaceAllowed!=='boolean') fail(`${name}.workspaceAllowed must be boolean`);
+    // auto_implementation: the owner lets the bridge pick this worker for implementation work that names no worker.
+    if(config.auto_implementation!==undefined&&typeof config.auto_implementation!=='boolean') fail(`${name}.auto_implementation must be boolean`);
     const caps=config.capabilities??[];
     if(!Array.isArray(caps)||caps.some(c=>c!=='t3')) fail('capabilities may only contain t3');
-    workers.set(name,{connections,capabilities:new Set(caps),...(config.adapter!==undefined?{adapter:config.adapter}:{}),...(config.workspaceAllowed!==undefined?{workspaceAllowed:config.workspaceAllowed}:{}),...(config.guidance?{guidance:config.guidance}:{}),...(finishHandoff?{finishHandoff}:{}),...repoSettings,
+    workers.set(name,{connections,capabilities:new Set(caps),...(config.adapter!==undefined?{adapter:config.adapter}:{}),...(config.workspaceAllowed!==undefined?{workspaceAllowed:config.workspaceAllowed}:{}),...(config.auto_implementation===true?{autoImplementation:true}:{}),...(config.guidance?{guidance:config.guidance}:{}),...(finishHandoff?{finishHandoff}:{}),...(config.max_concurrent!==undefined?{maxConcurrent:config.max_concurrent}:{}),...repoSettings,
       ...(Object.hasOwn(config,'destination')?{destination:parseDestinationDeclaration(config.destination)}:{})});
   }
   if(!workers.size) fail('workers must not be empty');
@@ -311,7 +314,7 @@ const auditFileOf=workersFile=>path.join(path.dirname(workersFile),'workers-audi
 const checkpointFileOf=workersFile=>path.join(path.dirname(workersFile),'workers-audit-checkpoint.sqlite');
 const sha256=bytes=>createHash('sha256').update(bytes).digest('hex');
 const CHECKPOINT_SQL='CREATE TABLE IF NOT EXISTS checkpoint(id INTEGER PRIMARY KEY CHECK(id=1),size INTEGER NOT NULL,sha256 TEXT NOT NULL,last_event_id TEXT)';
-export const AUDIT_INTEGRITY_HINT='The failed checkpoint makes every existing grant untrusted. Re-approve each grant you want with dalan worker allow NAME OWNER/REPO; the first allow or deny drops every current grant before applying that explicit change and establishing a new baseline.';
+export const AUDIT_INTEGRITY_HINT='The failed checkpoint makes every existing grant untrusted. Repository changes are paused until a verified matching audit log and checkpoint are restored. Preserve both files for diagnosis.';
 // Serializes read, compare and append for every writer of the audit (loaders and the worker allow/deny commands).
 export function withAuditLock(workersFile,fn) {
   if(!fs.existsSync(path.dirname(workersFile))) return fn(null);
@@ -533,12 +536,13 @@ export function updateWorkerRepoPolicy(file,name,action,repo) {
   if(repo==='--any') fail('--any is unsupported; provide an exact OWNER/REPO');
   parseRepoPattern(repo);
   return withAuditLock(file,db=>{
-    const recovered=db?resetAfterIntegrityFailure(file,db):null;
-    // A repository added by hand since the last load gets its own reconcile event first, so this command's event
-    // records only the repository the operator named.
-    if(db) evaluateGrants(file,currentGrants(file),true,db);
-    const result=applyWorkerRepoPolicy(file,name,action,repo,db);
-    return recovered?.length?{...result,reset_to_audited:recovered}:result;
+    const audited=auditedRepoState(file,db);
+    if(audited.integrity_error) fail(AUDIT_INTEGRITY_HINT);
+    if(!audited.history.complete&&!audited.history.raw) fail('Repository changes are paused because the audit cannot be read.');
+    // Do not turn an unfinished audit record into a complete event by adding a separator.
+    if(audited.history.raw?.length&&audited.history.raw.at(-1)!==10) fail('Repository changes are paused because the audit has an unfinished last record.');
+    const {applied}=evaluateGrants(file,currentGrants(file),Boolean(db),db);
+    return applyWorkerRepoPolicy(file,name,action,repo,db,applied.get(name)??[]);
   });
 }
 // The grants now in the configuration per worker, read without any loader (so no second lock).
@@ -550,44 +554,27 @@ function currentGrants(file) {
   const journal=readRepoMigration(file);
   return new Map((journal?.entries??[]).filter(entry=>entry.kind==='legacy').map(entry=>[entry.worker,entry.repos]));
 }
-// After the audit log failed its checkpoint, no event proves the latest grant state. The first allow or deny drops every
-// current grant, applies only that explicit change, then records a new baseline. Other grants stay denied until
-// the operator allows them again.
-function resetAfterIntegrityFailure(file,db) {
-  const {auditFile,state,integrity_error,history}=auditedRepoState(file,db);
-  if(!integrity_error) return null;
-  const dropped=[];
-  const journal=readRepoMigration(file);
-  if(fs.existsSync(file)) {
-    const raw=JSON.parse(fs.readFileSync(file,'utf8'));
-    for(const [worker,setting] of Object.entries(raw.workers??{})) {
-      const audited=state.get(worker)??[],listed=Array.isArray(setting.repos)?setting.repos:[];
-      // Integrity failure provides no trusted grant state, so this intersection removes all current grants.
-      const kept=listed.filter(repo=>audited.some(k=>repoKey(k)===repoKey(repo)));
-      if(kept.length!==listed.length) {dropped.push({worker,repos:listed.filter(repo=>!kept.includes(repo))});setting.repos=kept;}
-    }
-    if(dropped.length) writeAtomic(fs.realpathSync(file),JSON.stringify(raw,null,2)+'\n');
-  } else if(journal) {
-    for(const entry of journal.entries) if(entry.kind==='legacy') {
-      const audited=state.get(entry.worker)??[];
-      const kept=entry.repos.filter(repo=>audited.some(k=>repoKey(k)===repoKey(repo)));
-      if(kept.length!==entry.repos.length) {dropped.push({worker:entry.worker,repos:entry.repos.filter(repo=>!kept.includes(repo))});entry.repos=kept;}
-    }
-    if(dropped.length) writeAtomic(workerRepoMigrationFile(file),JSON.stringify(journal,null,2)+'\n');
-  }
-  if(history.raw) recordCheckpoint(db,auditFile);
-  else db.prepare('DELETE FROM checkpoint').run();
-  return dropped;
+// Raw configuration retains owner intent; the audit transition carries effective authority only.
+export function planWorkerRepoPolicyChange(rawRepos,effectiveRepos,action,repo) {
+  const change=repos=>{
+    const updated=new Map(repos.map(value=>[repoKey(value),value]));
+    if(action==='allow') updated.set(repoKey(repo),repo); else updated.delete(repoKey(repo));
+    return [...updated.values()];
+  };
+  const raw=change(rawRepos);
+  const baseline=new Set(effectiveRepos.map(repoKey));
+  const before={mode:'exact',repos:rawRepos.filter(value=>baseline.has(repoKey(value)))};
+  const after={mode:'exact',repos:change(before.repos)};
+  const sameList=(a,b)=>a.length===b.length&&a.every((value,index)=>value===b[index]);
+  return {raw,before,after,changed:!sameList(rawRepos,raw)||!sameList(before.repos,after.repos)};
 }
-function applyWorkerRepoPolicy(file,name,action,repo,db) {
+function applyWorkerRepoPolicy(file,name,action,repo,db,effectiveRepos) {
   if(!fs.existsSync(file)) {
     const journal=readRepoMigration(file),entry=journal?.entries.find(item=>item.worker===name&&item.kind==='legacy');
     if(!entry)fail('no workers.json and no seeded repos-only policy; see docs/operations.md#legacy-repository-policy-migration (existing installs: dalan worker migrate-repos; new installs: dalan init --worker NAME)');
-    const before={mode:'exact',repos:[...entry.repos]},repos=new Map(entry.repos.map(repo=>[repo.toLowerCase(),repo]));
-    if(action==='allow')repos.set(repo.toLowerCase(),repo);else repos.delete(repo.toLowerCase());
-    entry.repos=[...repos.values()];
-    const after={mode:'exact',repos:[...entry.repos]};
-    if(JSON.stringify(before.repos)===JSON.stringify(after.repos))return after;
+    const {raw,before,after,changed}=planWorkerRepoPolicyChange(entry.repos,effectiveRepos,action,repo);
+    if(!changed)return after;
+    entry.repos=raw;
     commitRepoPolicyChange(action,path.join(path.dirname(file),'workers-audit.jsonl'),name,before,after,
       ()=>writeAtomic(workerRepoMigrationFile(file),JSON.stringify(journal,null,2)+'\n'),db);
     return after;
@@ -600,13 +587,11 @@ function applyWorkerRepoPolicy(file,name,action,repo,db) {
   const profile=parseProfile();
   if(!profile.workers.has(name)) fail(`unknown worker "${name}"; configured workers: ${[...profile.workers.keys()].join(', ')}`);
   const selected=raw.workers[name];
-  const before=normalizeRepoSettings(selected,name);
-  const repos=new Map(before.repos.map(r=>[r.toLowerCase(),r]));
-  if(action==='allow') repos.set(repo.toLowerCase(),repo); else repos.delete(repo.toLowerCase());
-  selected.repos=[...repos.values()];
-  const after=parseProfile().repoPolicy(name);
-  if(JSON.stringify(before.repos)===JSON.stringify(after.repos)) return after;
-  commitRepoPolicyChange(action,path.join(path.dirname(file),'workers-audit.jsonl'),name,{mode:'exact',repos:before.repos},after,()=>{
+  const {raw:rawRepos,before,after,changed}=planWorkerRepoPolicyChange(normalizeRepoSettings(selected,name).repos,effectiveRepos,action,repo);
+  if(!changed)return after;
+  selected.repos=rawRepos;
+  parseProfile();
+  commitRepoPolicyChange(action,path.join(path.dirname(file),'workers-audit.jsonl'),name,before,after,()=>{
     const temp=`${file}.${process.pid}.${randomUUID()}.tmp`;
     try {
       fs.writeFileSync(temp,`${JSON.stringify(raw,null,2)}\n`,{mode:0o600,flag:'wx'});
@@ -682,18 +667,24 @@ export function submitTarget(profile,requested) {
 
 // Pure ranking over candidates whose authorization was checked by the owner
 // route. Capacity is advisory and never overrides a pin or durable binding.
-export function resolveContinuingWorker({pin,boundTarget,candidates=[],autoAllowed=true,refusals=new Map()}){
+export function resolveContinuingWorker({pin,boundTarget,candidates=[],autoAllowed=true,refusals=new Map(),unavailableCandidate=false}){
+  // Connection and destination checks share one anonymous hint, never a candidate's name or policy.
+  const availabilityHint=unavailableCandidate?'Check that a worker can connect and run this request at an approved destination.':undefined;
   const fail=(code,message,detail)=>{throw Object.assign(new Error(message),{continuing_selection_code:code,...(detail?{continuing_selection_detail:detail}:{})});};
   if(boundTarget){
     if(pin!==undefined&&pin!==boundTarget)fail('continuing_worker_conflict','Use the worker already bound to this continuing job.');
     return boundTarget;
   }
   if(pin!==undefined){
-    if(!candidates.some(c=>c.worker===pin))fail('no_eligible_worker','The pinned worker is not eligible for this request.',refusals.get(pin));
+    if(!candidates.some(c=>c.worker===pin))fail('no_eligible_worker','The pinned worker is not eligible for this request.',refusals.get(pin)??availabilityHint);
     return pin;
   }
   if(!autoAllowed)fail('worker_pin_required','Select an approved worker for work outside the automatic read-only route.');
-  if(!candidates.length)fail('no_eligible_worker','No configured worker is currently eligible for this request.',[...refusals].map(([w,m])=>`${w}: ${m}`).join('; ')||undefined);
+  if(!candidates.length){
+    const detail=[...refusals].map(([w,m])=>`${w}: ${m}`);
+    if(availabilityHint)detail.push(availabilityHint);
+    fail('no_eligible_worker','No configured worker is currently eligible for this request.',detail.join('; ')||undefined);
+  }
   const score=n=>Number.isFinite(n)&&n>=0?n:Infinity;
   const capacity=n=>Number.isInteger(n)&&n>=0?n:-1;
   return [...candidates].sort((a,b)=>capacity(b.free_lanes)-capacity(a.free_lanes)||

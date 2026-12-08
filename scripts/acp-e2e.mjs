@@ -21,7 +21,7 @@ const repo = resolve(new URL('..', import.meta.url).pathname), home = await mkdt
 let port = null;
 const threadId = '00000000-0000-4000-8000-000000000001';
 const socket = join(home, '.local/share/dot-bridge/admin.sock');
-const env = { ...gitEnv(), HOME: home, DALAN_HOME: home, DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1', DOT_BRIDGE_BIND_HOST: '127.0.0.1', DOT_BRIDGE_PORT: '0', PATH: `${join(home, 'bin')}:${process.env.PATH}` };
+const env = { ...gitEnv(), HOME: home, DALAN_HOME: home, DALAN_CATALOG_PROFILE: 'questions-v1', DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1', DOT_BRIDGE_BIND_HOST: '127.0.0.1', DOT_BRIDGE_PORT: '0', PATH: `${join(home, 'bin')}:${process.env.PATH}` };
 // startAdapter merges process.env; an undefined override removes an inherited key.
 const adapterGitEnv = () => ({
   ...Object.fromEntries(Object.keys(process.env).filter(key => key.startsWith('GIT_')).map(key => [key, undefined])),
@@ -289,6 +289,67 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   assert.deepEqual(a.errors, []);
   console.log('PASS round trip without adapter consumption, peek and normal reads, free session/new, 0600 state and secret, token line stripped, heartbeats, clean stdout');
 
+  for (const unsupported of [true, false]) {
+    const rid = unsupported ? 'dec_question_unsupported' : 'dec_question_retry';
+    const question_id = 'format';
+    const client = adapter();
+    await client.init();
+    const { sessionId } = await client.newSession(noGit);
+    const prompt = client.prompt(sessionId, '[dot-decision:' + rid + ']\nClarify the format');
+    await waitFor(() => status(rid) === 'queued', 'request for the worker');
+    const grant = { request_id: rid, claim_id: await claim(rid) };
+    assert.equal((await rpc('ask_question', { ...grant, question_id, text: 'Which format?' })).question_id, question_id);
+
+    const questions = () => client.requests.filter(request => request.method === 'elicitation/create');
+    const reject = (index, code, message) => client.child.stdin.write(JSON.stringify({
+      jsonrpc: '2.0', id: questions()[index].id, error: { code, message },
+    }) + '\n');
+    const messages = () => client.rawText('agent_message_chunk');
+    const hints = () => client.updates.filter(update =>
+      update.content?.text.includes('To answer it:') && update.content.text.includes(rid));
+    const rounds = () => client.updates.filter(update => update.sessionUpdate === 'agent_thought_chunk' &&
+      update.content.text.startsWith('worker claimed,')).length;
+    const token = ownerToken(readOrCreateSecret(secretFile), rid);
+    const storedQuestion = async () => (await adminRequest(socket, '/questions?id=' + rid, { token })).questions[0];
+
+    await waitFor(() => questions().length === 1, 'first elicitation');
+    const delivery = (await adminRequest(socket, '/get?id=' + rid + '&peek=1', { token })).delivery;
+    assert.deepEqual(delivery.map(event => event.state), ['delivered'], 'the bridge consumed the original question notification');
+    const before = rounds();
+    reject(0, unsupported ? -32601 : -32603, unsupported ? 'Method not found' : 'Internal error');
+    if (unsupported) {
+      await waitFor(() => hints().length === 1, 'manual-answer hint');
+      assert.match(hints()[0].content.text, /this client cannot ask question/);
+      // Give the wait loop another attention event, then let two follow-up waits time out.
+      await rpc('progress', { ...grant, note: 'BLOCKED: awaiting format', blocker: true });
+      await waitFor(() => rounds() >= before + 2 || questions().length > 1, 'later waits with elicitation unavailable');
+      assert.equal(questions().length, 1, 'method not found permits only one attempt');
+      assert.equal(hints().length, 1, 'show the manual-answer hint once');
+      assert.equal((await storedQuestion()).answered_at, null);
+      await adminRequest(socket, '/answer', { method: 'POST', token, payload: { id: rid, question_id, text: 'Markdown' } });
+    } else {
+      await waitFor(() => rounds() >= before + 2 || questions().length > 1, 'first retry or two later completed waits');
+      assert.equal(questions().length, 2, 'retry the same open question on a later wait');
+      assert.match(questions()[1].params.message, /Which format/);
+      assert.equal(rounds(), before, 'the first retry precedes the first later wait heartbeat');
+      reject(1, -32603, 'Internal error');
+      // A question the client failed to show twice is asked no more: one retry only. The hint stays shown once.
+      const afterRetry = rounds();
+      await waitFor(() => rounds() >= afterRetry + 2, 'two later waits after the failed retry');
+      assert.equal(questions().length, 2, 'a second failed prompt is not retried again');
+      assert.equal(hints().length, 1, 'the manual-answer hint is shown once');
+      assert.equal((await storedQuestion()).answered_at, null, 'the question stays open for a manual answer');
+      await adminRequest(socket, '/answer', { method: 'POST', token, payload: { id: rid, question_id, text: 'Markdown' } });
+    }
+    assert.equal((await storedQuestion()).answer, 'Markdown');
+    await rpc('consume_answer', { ...grant, question_id });
+    await finish(rid, grant.claim_id, 'FORMAT RESULT');
+    assert.equal((await prompt).result?.stopReason, 'end_turn');
+    console.log(unsupported
+      ? 'PASS method-not-found keeps the question open and shows one manual-answer hint across later waits'
+      : 'PASS a failed clarification is retried once on a later wait, then left for a manual answer');
+  }
+
   // T3 wraps the brief in <t3_code_instructions> and <user_request>; the adapter unwraps it before reading the token line
   const wrapped = envelope('[dot-decision:dec_wrapped_1]\nwrapped brief');
   const sw = (await a.newSession(noGit)).sessionId, pw = a.promptBlocks(sw, [{ type: 'text', text: wrapped }, { type: 'text', text: runtimeBlock }]);
@@ -361,13 +422,44 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   await finish(root4b, c4b, 'RESULT OF 4b');
   assert.equal((await p4c).result.stopReason, 'end_turn'); assert.equal(c.text('agent_message_chunk'), 'RESULT OF 4b');
   assert.equal(rows(`${root4b}%`).length, 1);
+  // A loaded session can replay its completed result using the exact continuation prompt.
+  c.kill('SIGKILL'); await c.exited;
+  // The same continuation with its whitespace reflowed still replays and adds no work.
+  const reflowed = adapter(); await reflowed.init();
+  assert.ok(!(await reflowed.loadSession(s4b, noGit)).error);
+  assert.equal((await reflowed.prompt(s4b, 'Continue  where you\nleft off.')).result.stopReason, 'end_turn');
+  assert.equal(reflowed.text('agent_message_chunk'), 'RESULT OF 4b');
+  assert.equal(rows(`${root4b}%`).length, 1, 'reflowed continuation never adds work');
+  reflowed.kill('SIGKILL'); await reflowed.exited;
+  const settled = adapter(); await settled.init();
+  assert.ok(!(await settled.loadSession(s4b, noGit)).error);
+  assert.equal((await settled.prompt(s4b, 'Continue where you left off.')).result.stopReason, 'end_turn');
+  assert.equal(settled.text('agent_message_chunk'), 'RESULT OF 4b');
+  assert.equal(rows(`${root4b}%`).length, 1, 'terminal continuation never adds work');
+
+  // The old ID inside a normal follow-up is context, not a request to replay.
+  const followBrief = `Review the next step after ${root4b}.`;
+  // A native session salts its request roots with its own handle, so find the new work by its brief, not by a computed ID.
+  const followRow = () => rows('acp-%').find(row => JSON.parse(row.payload).brief === followBrief);
+  const follow = settled.prompt(s4b, followBrief);
+  await Promise.race([
+    waitFor(() => followRow()?.status === 'queued', 'new follow-up queued'),
+    follow.then(() => assert.fail('ordinary follow-up ended before new work was queued')),
+  ]);
+  const followId = followRow().request_id;
+  assert.notEqual(followId, root4b, 'the old ID inside the brief did not replay the old work');
+  await finish(followId, await claim(followId), 'NEW FOLLOW-UP RESULT');
+  assert.equal((await follow).result.stopReason, 'end_turn');
+  assert.match(settled.rawText('agent_message_chunk'), /NEW FOLLOW-UP RESULT/);
+
   function require_state(id) { return readFileSync(join(home, '.local/state/dot-bridge/acp', `${id}.json`)); }
   console.log('PASS kill mid-wait then restart: same brief re-attaches (new session and session/load), one assignment, one result');
 
   // ---- 5. same token, different brief: refused, never attached
   const root5 = 'dec_conflict_1';
-  const s5 = (await c.newSession(noGit)).sessionId;
-  c.prompt(s5, `[dot-decision:${root5}]\nbrief A`);
+  const c5 = adapter(); await c5.init();
+  const s5 = (await c5.newSession(noGit)).sessionId;
+  c5.prompt(s5, `[dot-decision:${root5}]\nbrief A`);
   await waitFor(() => status(root5) === 'queued', 'queued 5');
   const d = adapter(); await d.init();
   const r5 = await d.prompt((await d.newSession(noGit)).sessionId, `[dot-decision:${root5}]\nbrief B`);

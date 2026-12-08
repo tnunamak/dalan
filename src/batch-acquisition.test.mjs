@@ -37,6 +37,58 @@ const take=(store,opts=options)=>(id,acquisition_id,mode)=>
 const impossible=()=>assert.fail('no callback may create more claims');
 const noGrant=(slot,reason,request_id)=>({slot,...(request_id?{request_id}:{}),status:'not_granted',reason});
 
+test('ordinary progress records liveness but only recent grant work renews its lease',t=>{
+  const a='only_progress_fixture',b='recent_work_fixture';
+  const {store,advance}=fixture(t,[a,b]);
+  const claim=take(store,{leaseMs:3_600_000});
+  const held=claim(a,'idle-work','queued');
+  const active=claim(b,'working','queued');
+  const deadline=id=>store.get(id).claim.lease_expires_at;
+  const original=deadline(a);
+  advance(16*60_000);
+  store.progress(a,held.claim_id,'First note without work',subject,false,worker);
+  assert.equal(deadline(a),original);
+  advance(43*60_000);
+  store.progress(a,held.claim_id,'Still here',subject,false,worker);
+  assert.equal(deadline(a),original);
+  assert.equal(store.get(a).progress.at(-1).note,'Still here');
+  assert.equal(store.recordSuccessfulClaimWork(b,held.claim_id,subject,worker),false);
+  assert.equal(store.recordSuccessfulClaimWork(b,active.claim_id,subject,worker),true);
+  const workDeadline=deadline(b);
+  advance(10_000);
+  store.progress(b,active.claim_id,'Processing checked input',subject,false,worker);
+  assert.ok(deadline(b)>workDeadline);
+  advance(51_000);
+  store.sweepStaleLeases();
+  assert.equal(store.get(a).status,'queued');
+  assert.equal(store.get(b).status,'claimed');
+});
+
+test('ordinary fresh claims fill available slots before any lane reports work',async t=>{
+  const ids=['uncapped_first_fixture','uncapped_second_fixture','uncapped_third_fixture'];
+  const {store}=fixture(t,ids);
+  const reply=await store.claimBatch({...options,next:3,available:3,acquisitionId:'uncapped-fixture'},take(store));
+  assert.deepEqual(reply.claims.map(x=>x.request_id),ids);
+  assert.ok(reply.acquisition_receipt.slots.every(x=>x.status==='granted'));
+});
+
+test('batch unstarted cap is transactional and a duplicate cannot consume another slot',async t=>{
+  const ids=['capped_first_fixture','capped_second_fixture','capped_third_fixture'];
+  // A partial limits object replaces the defaults, so give the lease the default hour explicitly.
+  const {store}=fixture(t,ids,{limits:{leaseMs:3600000,laneCapacity:6,maxUnstartedClaims:2}});
+  const batch={...options,next:3,available:3,acquisitionId:'cap-fixture'};
+  const first=await store.claimBatch(batch,take(store));
+  assert.equal(first.claims.length,2);
+  assert.equal(first.acquisition_receipt.slots[2].reason,'unstarted_claim_limit');
+  const retry=await store.claimBatch(batch,take(store));
+  assert.deepEqual(retry.acquisition_receipt,first.acquisition_receipt);
+  const pending=first.acquisition_receipt.slots[2].request_id;
+  assert.equal(store.get(pending).status,'queued');
+  const started=first.claims[0];
+  assert.equal(store.recordSuccessfulClaimWork(started.request_id,started.claim_id,subject,worker),true);
+  assert.ok(take(store)(pending,'after-start','queued').claim_id);
+});
+
 test('an empty batch replays its original zero-grant receipt with capacity now available',async t=>{
   const {store,open}=fixture(t,['batch_zero_fixture']);
   const empty=await store.claimBatch({...options,available:0},impossible);

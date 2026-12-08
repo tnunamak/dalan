@@ -4,10 +4,13 @@ on:
   pull_request:
   merge_group:
     types: [checks_requested]
+  push:
+    branches: [main]
   workflow_dispatch:
 
 concurrency:
-  group: tests-${{ github.event.pull_request.number || github.ref }}
+  # Each main commit gets its own run, so a red commit is found exactly and never cancelled by the next merge.
+  group: tests-${{ github.event.pull_request.number || (github.event_name == 'push' && github.sha) || github.ref }}
   cancel-in-progress: true
 
 permissions:

@@ -24,7 +24,7 @@ const descriptions={
   'invalid-owner-request':{status:400,title:'Owner request rejected',detail:'Check the documented inputs. If the operation was previously attempted, recover its original receipt before retrying.'},
 };
 export function ownerProblem(status,raw={}){
-  const hidden=raw.code==='owner_access_unavailable'||typeof raw.error==='string'&&/^(?:invalid owner capability|assignment not found|artifact not found|message not found|not found)$/i.test(raw.error);
+  const hidden=['owner_access_unavailable','unknown_request','owner_unattributable'].includes(raw.code)||typeof raw.error==='string'&&/^(?:invalid owner capability|assignment not found|artifact not found|message not found|not found)$/i.test(raw.error);
   const key=raw.code==='bridge_quiescing'?'bridge-quiescing':hidden||status===404?'owner-not-found':status===405?'unsupported-method':
     status>=500?'owner-store-unavailable':'invalid-owner-request';
   // Fixed strings only: do not expose submitted text, keys, URL/query, or

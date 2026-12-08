@@ -10,7 +10,7 @@ import test from 'node:test';
 // inert request and journal seams, without booting a bridge or eliciting a person.
 function questionHandler(deps = {}) {
   const source = readFileSync(new URL('../bin/dot-acp-agent.mjs', import.meta.url), 'utf8');
-  const start = source.indexOf('async function handleQuestions(');
+  const start = source.indexOf('let elicitationUnsupported');
   const end = source.indexOf('\nasync function readRowOrThrow(', start);
   assert.ok(start >= 0 && end > start);
   const fixture = { epoch:1, claim_id:'fixture-claim', question_id: 'q', text: 'Fixture question', purpose: 'clarification' };

@@ -212,7 +212,7 @@ await test('explicit local text is lossless in an ordinary repository-less brief
     registerSecret(marker);
     try {
       fs.writeFileSync(file,marker);
-      assert.equal(captureRequesterLocalContext(args).text,marker);
+      assert.throws(()=>captureRequesterLocalContext(args),{code:'context_sensitive_content_withheld'});
     } finally { unregisterSecret?.(marker); }
     fs.writeFileSync(file,'before');
     const previous=fs.readSync;

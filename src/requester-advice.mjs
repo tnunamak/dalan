@@ -7,12 +7,12 @@ const facts = new Map(Object.entries({
   invalid_schema:['admission','The submission has invalid fields.','Correct the assignment fields and validate the same intended work before offering it again.'],
   invalid_path:['admission','A scope path is not repository-relative.','Use explicit repository-relative file or directory paths.'],
   invalid_output_paths:['admission','The requested output paths are invalid.','Name only the permitted new repository-relative files.'],
-  unknown_scope_path:['admission','A requested scope path is not at the pinned revision.','Check the revision and correct or remove the path.'],
+  unknown_scope_path:['admission','A requested scope path is not at the pinned revision.','Check the revision. A file the job must create is not a scope path: list it in output_paths (exact new files, builds only). To review a head that adds files, give the base and the head in inputs [{github_repo,base_sha,head_sha}].'],
   ambiguous_path:['admission','A path reference is ambiguous.','Use the full repository-relative path.'],
   unknown_path:['admission','A referenced file could not be located at the pin.','Check the pinned revision and use the full repository-relative path.'],
   undeclared_path:['admission','The brief references a path outside its declared scope.','Remove the reference or declare the permitted path explicitly.'],
   contradictory_scope:['admission','The scope declarations disagree.','Use one consistent set of permitted paths.'],
-  diff_outside_scope:['admission','The patch extends beyond the declared scope.','Limit the patch to the permitted scope.'],
+  diff_outside_scope:['admission','The patch extends beyond the declared scope.','Limit the patch to the permitted scope. New files the job may add must be listed in output_paths; for a review, pin the head with inputs head_sha and scope the files the head changes that exist at the head.'],
   sensitive_path:['admission','A path is not permitted in the submission.','Remove the excluded path and its content from the assignment.'],
   sensitive_path_hard:['admission','A path is not permitted in the submission.','Remove the excluded path and its content from the assignment.'],
   secret_content:['admission','The submission was refused by the sensitive-content check.','Remove credential material and use an authorized reference.'],
@@ -47,6 +47,7 @@ const facts = new Map(Object.entries({
   lease_expired:['runner','The worker lease ended.','Recover the original work and check whether another attempt holds it.'],
   delivery_unconfirmed:['delivery','Result delivery has not been confirmed.','Read the original result directly and reconcile delivery before sending it again.'],
   delivery_failed:['delivery','A result delivery attempt failed.','Read the original result and inspect its delivery state before any resend.'],
+  unknown_request:['response','No job with this ID exists on the bridge, so nothing was queued.','Resubmit the identical offer with the same request_id and subagent_id.'],
   owner_access_unavailable:['response','The original work is unavailable to this requester.','Use the original owner context and retained work identity to recover it.'],
   owner_response_unavailable:['response','The bridge reply is unavailable.','Restore the bridge connection, then retry the read or check the original request before repeating a mutation.'],
   owner_result_unconfirmed:['response','The owner reply could not be confirmed.','Recover the original request with the same identity before repeating any action.'],
@@ -100,6 +101,9 @@ export function requesterErrorFields(error,{mutationSent=false, action}={}) {
       ...((action==='submit'||error.action==='submit')?{action:'submit'}:{}),requester_advice:[item]};
   }
 
+  if(['unknown_request','owner_unattributable'].includes(error?.code)&&typeof error?.message==='string') {
+    return {code:error.code,cause_code:error.code,request_certainty:'not_sent',error:error.message.slice(0,400)};
+  }
   const advice=adviceFromVerdict(error);
   const access=error?.owner_access_unavailable===true||
     [401,403,404].includes(error?.http_status)||
@@ -115,6 +119,13 @@ export function requesterErrorFields(error,{mutationSent=false, action}={}) {
     return {code:uncertain?'owner_result_unconfirmed':'owner_request_refused',cause_code:advice[0].code,verdict:error.verdict,
       request_certainty:mutationSent?(definite?'declined':'unconfirmed'):'not_sent',
       error:advice[0].cause,requester_advice:uncertain?[...advice,adviceFor('owner_result_unconfirmed')]:advice};
+  }
+  // A definite HTTP refusal (the bridge answered and said nothing was stored) is
+  // not uncertain, even when it names no reason this requester knows.
+  const declined=error?.kind==='http'&&[400,409,422].includes(error.http_status)&&error.request_certainty==='declined';
+  if(declined) {
+    const item=adviceFor('owner_request_refused');
+    return {code:item.code,cause_code:item.code,request_certainty:'declined',error:item.cause,requester_advice:[item]};
   }
   const code=mutationSent||error?.kind!=='http'?'owner_result_unconfirmed':'owner_request_refused';
   const item=adviceFor(code);

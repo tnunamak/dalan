@@ -74,3 +74,21 @@ test('owner MCP recovery keeps the stored receipt and exact inert text in both s
     }
   } finally {store.db.close();}
 });
+
+import {implementationGuidance,implementationSubmissionWarnings,implementationCompletionWarning} from './implementation-patch-guidance.mjs';
+
+test('multi-result re-cut needs a patch even when dispositions come first',()=>{
+  const idList=Array.from({length:2200},(_,i)=>'result-'+i+': re-derive the intended behavior').join('\n');
+  const assignment={execution_scope:'implementation',brief:'Report every disposition first; patch still-applicable changes.\n'+idList};
+  assert.match(implementationGuidance('Observe scope.',assignment),/sealed patch is required/);
+  assert.match(implementationGuidance('Observe scope.',assignment),/dispositions never replace/);
+  assert.equal(implementationSubmissionWarnings(assignment)[0]?.code,'implementation_brief_large');
+  assert.deepEqual(implementationSubmissionWarnings({...assignment,execution_scope:'read-only'}),[]);
+  const notes='result-1 applied\nresult-2 not applied: no longer relevant';
+  const digest='a'.repeat(64);
+  const evidence=(size)=>({diff_bytes:size,diff_sha256:digest,patch_artifact:{kind:'patch',size,sha256:digest}});
+  assert.equal(implementationCompletionWarning(assignment.execution_scope,'completed',evidence(0))?.code,'implementation_patch_not_proven');
+  assert.match(notes,/not applied: no longer relevant/);
+  assert.equal(implementationCompletionWarning(assignment.execution_scope,'completed',evidence(42)),null);
+  assert.equal(implementationCompletionWarning(assignment.execution_scope,'blocked',null),null);
+});

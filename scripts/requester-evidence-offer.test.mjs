@@ -4,6 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { requesterEvidenceOffer } from '../src/requester-evidence-offer.mjs';
+import {createRequesterWorkRoute, withoutRepeatedRepository, workOfferRepositoryRefusal} from '../src/mcp-stdio.mjs';
 
 const assignment={schema_version:1,request_id:'fixture_offer_1206',brief:'Read a selected fixture.',inputs:[],execution_scope:'read-only',expected_output:'report'};
 const subagent_id='sg_'+'a'.repeat(24);
@@ -135,4 +136,65 @@ test('CLI and standard MCP preserve a scoped implementation offer and recover it
   const escalation=await requesterEvidenceOffer(['--file',file,'--context-file','Evidence.md','--worker','dot','--execution','worker','--json'],{work:route});
   assert.equal(escalation.value.code,'implementation_scope_required');
   assert.equal(submits,3);
+});
+
+// General offers reject malformed repository shapes without touching the bridge. A missing base or scope is filled
+// in by the requester defaults, so it is not refused here.
+const sha='a'.repeat(40);
+const pin={github_repo:'fixture/repo',base_sha:sha};
+const scope_paths=['docs'];
+const cases=[
+  ['second repository',{assignment:{inputs:[pin,{...pin,github_repo:'fixture/another'}],scope_paths}},'multiple_repository_inputs',/separate jobs/],
+  ['aliases without inputs',{repo:pin.github_repo,base:sha,assignment:{scope_paths}},'invalid_repository_inputs',/github_repo, base_sha/],
+  ['mixed aliases with inputs',{repo:pin.github_repo,base:sha,assignment:{inputs:[pin],scope_paths}},'invalid_repository_inputs',/github_repo, base_sha/],
+  ['unpaired alias',{base:sha,assignment:{inputs:[],scope_paths}},'invalid_repository_inputs',/github_repo, base_sha/],
+  ['base without repository',{assignment:{inputs:[{base_sha:sha}],scope_paths}},'invalid_repository_inputs',/github_repo, base_sha/],
+  ['scope without pin',{assignment:{inputs:[],scope_paths}},'invalid_repository_inputs',/github_repo, base_sha/],
+  ['repository inside the assignment',{assignment:{repo:pin.github_repo,inputs:[]}},'invalid_repository_inputs',/top level/],
+];
+
+for (const [label,args,code,hint] of cases) {
+  test(`offer ${label} is refused before any credential or transport use`,async()=>{
+    const forbidden=()=>assert.fail('preflight attempted I/O');
+    const offer=createRequesterWorkRoute({call:forbidden,credential:forbidden,capture:forbidden,remember:forbidden});
+    const result=await offer('dalan_work_offer',{...args,assignment:{request_id:'fixture_preflight',schema_version:1,brief:'Read the scoped docs',expected_output:'A summary',execution_scope:'read-only',...args.assignment}});
+    assert.equal(result.isError,true);
+    assert.equal(result.structuredContent.code,code);
+    assert.equal(result.structuredContent.request_certainty,'not_sent');
+    assert.match(result.structuredContent.error,/This offer was not sent\./);
+    assert.match(result.structuredContent.fix,hint);
+    assert.equal(result.structuredContent.recovery,undefined);
+  });
+}
+
+test('valid repository, compatible shorthand, and non-repository offers are not changed by preflight',()=>{
+  const valid=[
+    {assignment:{inputs:[pin],scope_paths}},
+    {assignment:{inputs:[{...pin,head_sha:'b'.repeat(40)}],scope_paths}},
+    {repo:pin.github_repo,base:sha,assignment:{inputs:[],scope_paths}},
+    {assignment:{inputs:[]}},
+    {assignment:{inputs:[pin]}},
+    {assignment:{inputs:[{github_repo:pin.github_repo}],scope_paths}},
+  ];
+  for (const offer of valid) {
+    const before=structuredClone(offer);
+    assert.equal(workOfferRepositoryRefusal(offer),null);
+    assert.deepEqual(offer,before);
+  }
+});
+
+test('a top-level repo repeated as the only input, with no commit, is the shorthand; any other input is kept as sent',()=>{
+  const repeated={repo:pin.github_repo,assignment:{inputs:[{github_repo:pin.github_repo}]}};
+  const before=structuredClone(repeated);
+  const dropped=withoutRepeatedRepository(repeated);
+  assert.deepEqual(dropped.assignment.inputs,[]);
+  assert.equal(workOfferRepositoryRefusal(dropped),null);
+  assert.deepEqual(repeated,before);
+  for (const kept of [
+    {repo:pin.github_repo,assignment:{inputs:[pin]}},
+    {repo:pin.github_repo,assignment:{inputs:[{github_repo:'fixture/another'}]}},
+    {repo:pin.github_repo,assignment:{inputs:[{github_repo:pin.github_repo},{github_repo:pin.github_repo}]}},
+    {repo:pin.github_repo,assignment:{inputs:[{github_repo:pin.github_repo,path:'docs'}]}},
+    {assignment:{inputs:[{github_repo:pin.github_repo}]}},
+  ]) assert.equal(withoutRepeatedRepository(kept),kept);
 });

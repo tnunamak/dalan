@@ -9,7 +9,7 @@ import { parsePrompt } from '../src/acp-bridge.mjs';
 import { safeRequesterAdvice } from '../src/requester-advice.mjs';
 
 const source = await readFile(new URL('../bin/dot-acp-agent.mjs', import.meta.url), 'utf8');
-const start = source.indexOf('\nasync function waitLoop('), end = source.indexOf('\nasync function readRowOrThrow(', start);
+const start = source.indexOf('\nasync function waitLoop('), end = source.indexOf('\nasync function handleQuestions(', start);
 assert.ok(start >= 0 && end > start, 'waitLoop not found');
 const keepAlive = setInterval(() => {}, 1000); // AbortSignal.timeout timers do not hold the process open
 setTimeout(() => { console.error('FAIL worker-break-wait-test exceeded 10 s (a wait was not bounded)'); process.exit(1); }, 10000).unref();
@@ -22,8 +22,11 @@ function scenario(steps, breakActive = false, confirmMs = 20, {row=()=>({}),canc
   let index = 0, now = 0;
   const ctl = { cancelled: false, pending: { rid: 'fixture' }, abort: new AbortController() };
   const seen = [];
-  const run = runInNewContext(source.slice(start, end) + '\nwaitLoop', {
-    Date: {now: () => now}, AbortSignal, Math, encodeURIComponent, HEARTBEAT_MS: 10, OUTAGE_MS,
+  const currentStart=source.indexOf('function currentTurn('), currentEnd=source.indexOf('\nfunction publishPending(',currentStart);
+  assert.ok(currentStart>=0&&currentEnd>currentStart);
+  const session={ctl};
+  const run = runInNewContext(source.slice(currentStart,currentEnd)+'\n'+source.slice(start, end) + '\nwaitLoop', {
+    Date: {now: () => now}, handleQuestions: async () => {}, path: { join: (...parts) => parts.join('/') }, fs: { existsSync: () => false }, P: { stateDir: '/fixture-state' }, acp: { RequestError: class extends Error {} }, Refusal: class extends Error {}, AbortSignal, Math, encodeURIComponent, HEARTBEAT_MS: 10, OUTAGE_MS,
     sleep, transient: () => false, publishPending: () => {},
     // Signal-aware like the real one: an aborted signal means no reply. The bridge answers after confirmMs.
     heartbeat: async (_s, _c, say, _note, signal) => {
@@ -51,8 +54,28 @@ function scenario(steps, breakActive = false, confirmMs = 20, {row=()=>({}),canc
   const say=async (channel,text)=>{
     seen.push([channel,text]);
     if(cancelOnRelay&&channel==='agent_message_chunk'&&/last update/.test(text)) {ctl.cancelled=true;ctl.abort.abort();}
+    return true;
   };
-  return { completion: run({},ctl,say),seen,ctl };
+  return { completion: run(session,ctl,say),seen,ctl };
+}
+
+// A rejected notification must not advance the durable cursor; retry sends only the unconfirmed suffix.
+{
+  const from=source.indexOf('async function relayProgress('),to=source.indexOf('\nasync function handleQuestions(',from);
+  assert.ok(from>=0&&to>from);
+  const receipts=[];
+  const relay=runInNewContext(source.slice(from,to)+'\nrelayProgress',{
+    currentTurn:(session,ctl)=>session.ctl===ctl,
+    publishPending:(_session,ctl)=>receipts.push(ctl.pending.progress_count),
+  });
+  const ctl={pending:{progress_count:0}},session={ctl};
+  const row={progress:[{note:'one'},{note:'two'}]};
+  const seen=[];
+  await relay(session,ctl,async (_channel,note)=>{seen.push(note.trim());return note.trim()==='one';},row);
+  assert.equal(ctl.pending.progress_count,1);
+  await relay(session,ctl,async (_channel,note)=>{seen.push(note.trim());return true;},row);
+  assert.deepEqual(seen,['one','two','two']);
+  assert.deepEqual(receipts,[1,2]);
 }
 
 // Repeated breaks, quiet polls, and absent recovery evidence never fail the turn.
@@ -128,7 +151,7 @@ for (const active of [true, 'absent', null]) {
     assert.notEqual(store.admissionAnswer('dot','read-only','normal').worker_state,'break');
     const legacyOpen=store.db.prepare('SELECT id FROM worker_breaks WHERE until IS NULL').get();
     assert.equal(legacyOpen,undefined,'older bridge query cannot mistake the sibling hold for a primary hold');
-    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,76);
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,78);
     store.setBreak('primary new hold');
     store.recordWorkerCall('secondary-fixture','list_pending','lark');
     assert.equal(store.holdingBreak('lark'),null);
@@ -200,6 +223,7 @@ const withdrawalHelpers=source.slice(withdrawalAt,withdrawalEnd);
     const {readSession,lockSession,cancellationFile,writeJsonPrivate,readJsonPrivate,
       currentTurn,fs,log,publishPending,readRowOrThrow,resultText,trackBuild,call,sleep,parsePrompt}=seams;
     const CANCEL_BUDGET_MS=1000, CANCEL_GRACE_MS=2000, CONTINUE_PROMPT='Continue', WORKER='dot';
+    const isContinuation = text => text.trim().replace(/\s+/g, ' ') === CONTINUE_PROMPT;
     ${withdrawalHelpers}
     ${sourceSlice}
     return {cancelYieldedSession, replay: typeof completedReplay==='function' ? completedReplay : null};

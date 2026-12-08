@@ -315,20 +315,23 @@ async function verifyFailureDoesNotShortCircuit() {
   const node = "'" + process.execPath.replaceAll("'", "'\"'\"'") + "'";
   const fixture = [
     `${node} -e 'process.exit(7)'`,
+    `${node} -e 'require("node:fs").mkdirSync(process.env.DALAN_TEST_SKIP_REPORT)'`,
     `${node} -e 'process.stdout.write("later segment ran")'`,
     `${node} -e 'process.exit(9)'`
   ];
   const results = [];
   for (const [index, command] of fixture.entries()) {
-    const result = await runCommand(command, { quiet: true });
+    const result = await runSegment(command);
+    if (index === 1) assert.equal(result.error?.message, 'unreadable skip report: EISDIR');
     results.push({ index: index + 1, command, exitCode: exitStatus(result) });
   }
-  assert.deepEqual(results.map(result => result.exitCode), [7, 0, 9]);
+  assert.deepEqual(results.map(result => result.exitCode), [7, 1, 0, 9]);
   const report = failureSummary(results);
-  assert.match(report, /FAIL #1\/3 exit=7/);
-  assert.match(report, /FAIL #3\/3 exit=9/);
-  assert(!report.includes('FAIL #2/3'), 'passing fixture segment was reported as failed');
-  console.log('PASS segment runner continues after failures and reports every failed segment');
+  assert.match(report, /FAIL #1\/4 exit=7/);
+  assert.match(report, /FAIL #2\/4 exit=1/);
+  assert.match(report, /FAIL #4\/4 exit=9/);
+  assert(!report.includes('FAIL #3/4'), 'passing fixture segment was reported as failed');
+  console.log('PASS segment runner continues after command and unreadable skip report failures');
 }
 
 

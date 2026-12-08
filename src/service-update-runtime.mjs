@@ -405,8 +405,15 @@ export async function probeCandidate(home, receipt, repo, options = {}) {
     return result;
   } finally {
     await stopProbe(child);
-    if (settled) fs.rmSync(scratch, { recursive: true, force: true });
-    else {
+    if (settled) {
+      try { fs.rmSync(scratch, { recursive: true, force: true }); }
+      catch {
+        const warning = 'Candidate probe temporary files could not be removed.';
+        if (succeeded) fail(warning);
+        // Keep the initiating error; cleanup is a separate failure.
+        console.warn(warning);
+      }
+    } else {
       const warning = 'Candidate probe did not confirm child shutdown; temporary files were retained. Stop the remaining probe before removing its temporary files.';
       if (succeeded) fail(warning);
       // Preserve the original typed failure and do not print a private path.

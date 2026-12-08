@@ -124,9 +124,9 @@ try {
     assert.equal(receipts(job.id), 1); assert.equal(answerOf(job.id), text);
 
     const again = await runCli([job.id, 'Q', text]);
-    assert.equal(again.code, 0, again.stderr); assert.equal(again.calls.length, 0, 'a committed journal answers locally');
+    assert.equal(again.code, 0, again.stderr); assert.deepEqual(again.calls.map(c => `${c.method} ${c.route.split('?')[0]}`), ['GET /questions'], 'a committed journal checks only that the question is still answerable, then answers locally');
     const changed = await runCli([job.id, 'Q', 'a different answer']);
-    assert.notEqual(changed.code, 0); assert.equal(changed.calls.length, 0, 'different text under a journal makes no network call');
+    assert.notEqual(changed.code, 0); assert.equal(answerCalls(changed).length, 0, 'different text under a journal sends no answer');
     assert.equal(parse(changed.stderr).error.includes('different text'), true);
     assert.equal(answerOf(job.id), text); assert.equal(journal(job.id).text, text);
     console.log('PASS happy path: journal written 0600 with the frozen envelope; same text resumes locally; different text refuses with no network');
@@ -166,7 +166,7 @@ try {
     assert.equal(journal(job.id).state, 'prepared'); assert.equal(journal(job.id).expected_revision, job.revision);
     assert.equal(receipts(job.id), 0); assert.equal(answerOf(job.id), null);
     const changed = await runCli([job.id, 'Q', 'other text']);
-    assert.notEqual(changed.code, 0); assert.equal(changed.calls.length, 0);
+    assert.notEqual(changed.code, 0); assert.equal(answerCalls(changed).length, 0);
     const rerun = await runCli([job.id, 'Q', 'saved answer']);
     assert.equal(rerun.code, 0, rerun.stderr);
     assert(!rerun.calls.some(c => c.route.startsWith('/get?')), 'a resumed attempt never re-reads the revision');
@@ -255,7 +255,8 @@ try {
     console.log('PASS read-back: ALREADY_ANSWERED and command_conflict with equal text confirm; different text surfaces and is never overwritten');
   }
 
-  // 7. Authority or retention loss: state unknown, never re-prepared; resumes when access returns.
+  // 7. Authority or retention loss: the CLI checks the question is still answerable before it touches the journal, so it
+  // refuses with no send, leaves the saved attempt as it was, and resumes it when access returns.
   {
     const job = await protocolJob('auth_loss');
     rule = entry => entry.method === 'POST' && entry.route === '/answer' ? 'kill-before' : 'pass';
@@ -264,18 +265,20 @@ try {
     fs.rmSync(receiptFile(job.id));
     const lost = await runCli([job.id, 'Q', 'pending answer']);
     assert.notEqual(lost.code, 0); assert.equal(lost.calls.length, 0);
-    assert.match(parse(lost.stderr).error, /cannot tell whether the answer/);
-    assert.equal(journal(job.id).state, 'unknown'); assert.deepEqual({ ...journal(job.id), state: 'prepared' }, JSON.parse(before));
+    assert.match(parse(lost.stderr).error, /has no receipt for it/);
+    assert.equal(fs.readFileSync(journalFile(job.id), 'utf8'), before, 'the saved attempt is untouched');
     writeReceipt(job.id, 'wrong-capability');
     const wrong = await runCli([job.id, 'Q', 'pending answer']);
-    assert.notEqual(wrong.code, 0); assert.equal(journal(job.id).state, 'unknown'); assert.equal(receipts(job.id), 0);
-    assert(!wrong.calls.some(c => c.route.startsWith('/get?')), 'unknown never re-prepares');
+    assert.notEqual(wrong.code, 0); assert.match(parse(wrong.stderr).error, /unavailable to this requester/);
+    assert.equal(fs.readFileSync(journalFile(job.id), 'utf8'), before); assert.equal(receipts(job.id), 0);
+    assert.equal(answerCalls(wrong).length, 0, 'nothing is sent without authority');
+    assert(!wrong.calls.some(c => c.route.startsWith('/get?')), 'a saved attempt is never re-prepared');
     writeReceipt(job.id, job.cap);
     const resumed = await runCli([job.id, 'Q', 'pending answer']);
     assert.equal(resumed.code, 0, resumed.stderr); assert.equal(journal(job.id).state, 'committed');
     assert.equal(receipts(job.id), 1); assert.equal(answerOf(job.id), 'pending answer');
     assert.equal(JSON.parse(answerCalls(resumed)[0].body).expected_revision, job.revision);
-    console.log('PASS auth loss: state unknown with nothing re-prepared and no new send; the saved envelope resumes when the capability returns');
+    console.log('PASS auth loss: refused before any send with the saved attempt untouched; the saved envelope resumes when the capability returns');
   }
 
   // 8. A job with no protocol revisions: the key is journaled, no revision is sent, and a landed answer is confirmed by read-back.
@@ -348,7 +351,7 @@ try {
         assert.equal(answerOf(job.id), c.text, 'stored whole, not truncated');
         assert.equal(Buffer.byteLength(answerOf(job.id)), 4096);
       } else {
-        assert.notEqual(run.code, 0); assert.equal(run.calls.length, 0, 'refused locally: no network');
+        assert.notEqual(run.code, 0); assert.equal(answerCalls(run).length, 0, "refused locally: nothing is sent");
         assert.match(parse(run.stderr).error, new RegExp(`${c.bytes} UTF-8 bytes; the limit is 4096 bytes \\(not characters\\)`));
         assert(!fs.existsSync(journalFile(job.id)), 'nothing saved');
         assert.equal(answerOf(job.id), null);

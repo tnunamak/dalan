@@ -4,12 +4,13 @@ import {gitEnv} from './git-env.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import zlib from 'node:zlib';
 import { spawnSync, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { checkOutcome } from './lifecycle.mjs';
 import { checkResponse } from './check-response.mjs';
 import { secretContent, isSensitiveRepoPath, matchesCredentialPathTerm, withheldRepoPath, isSourceExemptionPath, sensitivePolicyPaths } from './submission-policy.mjs';
-import { argvTestFiles, assignmentInput, assignmentNamedCheck, isNamedCheck, prepareGithubRepo, detectCheck, detectCheckWithOrigin, availableChecks, workspaceCheck, mirrorPath, withCheckMetadata, checkSpecsAt, checkSummary } from './projects.mjs';
+import { argvTestFiles, assignmentInput, assignmentNamedCheck, isNamedCheck, prepareGithubRepo, detectCheck, detectCheckWithOrigin, availableChecks, workspaceCheck, mirrorPath, withCheckMetadata, checkSpecsAt, checkSummary, selectCheckTestFiles } from './projects.mjs';
 import { hostBackend, hostReadiness, capabilityNotAvailable, TRUST, withEvidence } from './execution.mjs';
 import { redactSecrets, redactOutput, privateKeyHeader } from './redaction.mjs';
 import { hostCheckRefusal, hostCheckAuthorization, isFilteredHostRead } from './host-execution-policy.mjs';
@@ -20,6 +21,7 @@ import { ownerReportArtifactBytes } from './owner-report-artifact.mjs';
 import { withCheckCoverage } from './check-coverage.mjs';
 import { runHostBudget, parseHostBudget } from './host-budget.mjs';
 import { readVerifiedHostStop, sealHostNotStarted } from './host-budget-receipts.mjs';
+import { uploadedArtifactId } from './uploaded-apply-patch.mjs';
 import { reverifyHostStop } from './host-stop-reverify.mjs';
 
 const sha=b=>createHash('sha256').update(b).digest('hex');
@@ -134,6 +136,9 @@ function scopeOf(assignment) {
     }
     const sensitive=sensitivePolicyPaths();
     if(sensitive.error) throw new Error('sensitive_policy_unavailable');
+    // Apply the current owner policy with the same canonical ancestor fence as
+    // persisted omissions. Exact file grants must not bypass a policy rotation.
+    for(const denied of sensitive.paths) excluded.add(canonicalPath(denied));
     return {files,dirs,excluded,outputs:new Set(),sensitive};
   }
   const paths=!scope.length||scope.includes('.')?null:scope;
@@ -446,13 +451,22 @@ export function sensitiveMasks(dir,repo,copyDir) {
 }
 // Excluded implementation files never enter the runner's source tree. Skip-worktree
 // keeps these deliberate omissions out of the worker's patch without reading blobs.
-function withholdExcludedPaths(dir,assignment) {
+export function withholdExcludedPaths(dir,assignment) {
   if((assignment.execution_scope!=='implementation'&&!isFilteredHostRead(assignment))||!assignment.scope_excluded?.length) return;
   const excluded=assignment.scope_excluded.map(entry=>relative(entry.path));
   for(const file of excluded) {
     const parent=path.posix.dirname(file);
     if(parent!=='.') safePath(dir,parent);
-    fs.rmSync(path.join(dir,file),{force:true});
+    const target=path.join(dir,file), stat=fs.lstatSync(target,{throwIfNoEntry:false});
+    if(stat?.isDirectory()) {
+      // Only an empty directory can be omitted without deleting unlisted descendants.
+      try { fs.rmdirSync(target); }
+      catch(error) {
+        if(error.code==='ENOTEMPTY'||error.code==='EEXIST') throw new Error('excluded directory is not empty',{cause:error});
+        if(error.code!=='ENOENT') throw error;
+      }
+    } else if(stat?.isFile()||stat?.isSymbolicLink()) fs.rmSync(target,{force:true});
+    else if(stat) throw new Error('excluded path has an unsupported file type');
     // Prune empty ancestors too: a sensitive directory name must not remain in
     // the execution checkout after its last withheld file is removed.
     for(let ancestor=parent;ancestor!=='.';ancestor=path.posix.dirname(ancestor)) {
@@ -1195,7 +1209,7 @@ export class Workspace {
       'This record states only what the bridge observed. A command or definition label does not show which program the command ran; owner review of the diff stays necessary.'].filter(Boolean).join(' ');
     return evidence;
   }
-  async check(requestId,claimId,subject,checkId,worker='dot') {
+  async check(requestId,claimId,subject,checkId,worker='dot',testFiles,connectionId=undefined) {
     const context=this.context(requestId,claimId,subject,false,worker);
     const filtered=isFilteredHostRead(context.a.assignment);
     if(!filtered&&context.a.assignment.execution_scope!=='implementation') this.context(requestId,claimId,subject,true,worker);
@@ -1215,6 +1229,9 @@ export class Workspace {
     const readiness=hostReadiness();
     if(!readiness.ready) return refuse(`host_execution (${readiness.reason})`);
     if(this.activeChecks.has(requestId)) {
+      // A template run's ID cannot be reused for a different test selection.
+      if(testFiles!==undefined||hostCheckAuthorization(inputForPolicy.github_repo,checkId,null,context.a.assignment).spec?.test_path_globs)
+        throw new Error('check already running; poll workspace_result');
       const row=this.store.db.prepare("SELECT * FROM check_jobs WHERE request_id=? AND status='running' ORDER BY started_at DESC LIMIT 1").get(requestId);
       const workspace=this.store.db.prepare('SELECT path,base_sha FROM workspaces WHERE request_id=?').get(requestId);
       if(row?.claim_id===claimId&&row.check_id===checkId&&workspace&&row.diff_sha256===this.diff(workspace.path,workspace.base_sha).sha256) return {check_run_id:row.id,status:'running'};
@@ -1224,15 +1241,26 @@ export class Workspace {
     const named=isNamedCheck(checkId)&&Array.isArray(a.assignment.checks)&&a.assignment.checks.length>0;
     const namedAuthorization=named?hostCheckAuthorization(input.github_repo,checkId,null,a.assignment):null;
     if(namedAuthorization?.refusal) return refuse(namedAuthorization.refusal);
-    const origin=named?{spec:namedAuthorization.spec,from:'requester_declared'}:detectCheckWithOrigin(input.github_repo,dir,checkId),spec=origin?.spec;
-    if(!spec) { this.store.transaction(()=>this.store.lifecycle(requestId,'check_skipped',`worker:${subject}`,`check_id=${checkId};no_check_configured`,{claim_id:claimId})); return {check_id:checkId,skipped:true,reason:'no_check_configured',available_checks:availableChecks(input.github_repo,dir)}; }
+    const origin=named?{spec:namedAuthorization.spec,from:'requester_declared'}:detectCheckWithOrigin(input.github_repo,dir,checkId),template=origin?.spec;
+    if(!template) { this.store.transaction(()=>this.store.lifecycle(requestId,'check_skipped',`worker:${subject}`,`check_id=${checkId};no_check_configured`,{claim_id:claimId})); return {check_id:checkId,skipped:true,reason:'no_check_configured',available_checks:availableChecks(input.github_repo,dir)}; }
     let currentAvailable;
     try { currentAvailable=availableChecks(input.github_repo,dir); }
     catch { return refuse('host_check_metadata_unavailable: current check metadata cannot be read'); }
     if(!named&&!currentAvailable.includes(checkId)) return refuse('host_check_not_available: this check is not in the current metadata catalog');
-    const ownerAuthorization=hostCheckAuthorization(input.github_repo,checkId,spec,a.assignment);
+    const ownerAuthorization=hostCheckAuthorization(input.github_repo,checkId,template,a.assignment);
     if((!named&&origin.from!=='owner_config')||ownerAuthorization.refusal) return refuse(ownerAuthorization.refusal||'host_check_owner_definition_required: this check has no current owner-configured definition');
     // A declared test path that is not in this checkout would make the command run a different set than the check promises: refuse before anything runs.
+    let preDiff=null,preDiffError=null,spec;
+    try{preDiff=this.diff(dir,input.base_sha);}catch(error){preDiffError=error.message;}
+    try {
+      const policy=template.test_path_globs?sensitivePolicyPaths():null;
+      const root=template.test_path_globs?fs.realpathSync(dir):null;
+      spec=selectCheckTestFiles(template,testFiles,preDiff?.paths??[],rel=>{
+        if(policy.error||isSensitiveRepoPath(rel,policy.paths)||a.assignment.scope_excluded?.some(entry=>rel===entry.path||rel.startsWith(entry.path+'/'))) return false;
+        const target=path.join(root,rel);
+        try{return fs.lstatSync(target).isFile()&&fs.realpathSync(target)===target;}catch{return false;}
+      });
+    } catch(error) {return refuse(error.message);}
     const missingTestPath=missingDeclaredTestPath(dir,spec,origin);
     if(missingTestPath) {
       const error=`check_test_path_missing: ${missingTestPath}`;
@@ -1253,7 +1281,6 @@ export class Workspace {
     const jobBudget=Object.fromEntries(Object.entries(authorizedBudget).map(([key,value])=>[key,Math.min(value,candidateBudget[key])]));
     const checkRunId=`check_${randomUUID()}`;
     // A diff that git cannot produce (an unreadable path) is recorded as unavailable; the check still runs and its row is kept.
-    let preDiff=null,preDiffError=null;try{preDiff=this.diff(dir,input.base_sha);}catch(error){preDiffError=error.message;}
     const diffSha=preDiff?.sha256??'unavailable';
     let baseTree=null;try{baseTree=git(['-C',dir,'rev-parse','--verify',`${input.base_sha}^{tree}`]).trim();}catch{}
     const commonDir=resolveFrom(dir,git(['-C',dir,'rev-parse','--git-common-dir']).trim());
@@ -1281,10 +1308,10 @@ export class Workspace {
       // One service reservation and one cumulative envelope cover preparation,
       // install and check. Mutations stay in the private tmpfs execution copy.
       assertCurrentAuthority();
-      const launchRefusal=hostCheckRefusal(this.store.get(requestId).assignment,input.github_repo,checkId,spec,excludedPathsAbsent(dir,this.store.get(requestId).assignment));
+      const launchRefusal=hostCheckRefusal(this.store.get(requestId).assignment,input.github_repo,checkId,template,excludedPathsAbsent(dir,this.store.get(requestId).assignment));
       if(launchRefusal) throw new Error(launchRefusal);
       await this.prepareDependencies(dir,input.base_sha);assertCurrentAuthority();
-      const hosted=await this.runConfined(requestId,dir,spec.argv,{...spec,host_budget:jobBudget,maskPaths:masked.paths,sourceExemptions:masked.sourceExemptions},{checkRunId,repo:input.github_repo,checkId,expectedSpec:spec,cancelled:()=>{
+      const hosted=await this.runConfined(requestId,dir,spec.argv,{...spec,host_budget:jobBudget,maskPaths:masked.paths,sourceExemptions:masked.sourceExemptions},{checkRunId,repo:input.github_repo,checkId,expectedSpec:template,cancelled:()=>{
         try { assertCurrentAuthority(); return false; } catch { return true; }
       }});
       hostInvoked=!hosted.notStarted;
@@ -1335,7 +1362,7 @@ export class Workspace {
       const result={id:checkRunId,check_run_id:checkRunId,status:blocker?'failed':'completed',...(blocker?{blocker,error:blocker}:{}),request_id:requestId,claim_id:claimId,check_id:checkId,test_paths:evidence.test_paths,
         phase,exit_code:receipt.exit.code,timed_out:receipt.timedOut,cancelled:receipt.cancelled,output_artifact_id:artifact.artifact_id,
         output_sha256:artifact.sha256,diff_sha256:checkedDiff??diffSha,output_preview:previewHeadTail(redactSecrets(output.toString('utf8')).text),duration_ms:hosted.duration_ms,evidence_ms:evidenceMs,trust:evidence.trust,evidence};
-      const saved=this.recordCheckResult(result,rawCombined,checkedDiff);
+      const saved=this.recordCheckResult(result,rawCombined,checkedDiff,connectionId);
       this.reconcileHostStops(requestId);
       return saved;
     } catch(error) {
@@ -1356,9 +1383,56 @@ export class Workspace {
   // check_failed event exists whether or not the worker remembered run_check. A check that cannot start or that fails leaves the
   // worker's report as it was, with a claim-bound reason when no check ran. Only a check still running after the wait stops
   // this finish, with a retryable error: the snapshot cannot be taken while a check runs, and the next finish picks the check up.
-  async checkBeforeFinish(requestId,claimId,subject,worker='dot',{waitMs=CHECK_BEFORE_FINISH_WAIT_MS}={}) {
+  // A hosted worker often sends its change as an uploaded file instead of
+  // applying it here. When the workspace has no change and the finish names
+  // exactly one uploaded unified diff from this claim, apply it through the
+  // same scope-checked path as apply_patch, so the bridge's checks and the
+  // stored patch see the worker's change. Returns the adopted artifact id.
+  adoptUploadedPatch(requestId,claimId,subject,worker='dot',artifactIds=[]) {
+    if(!artifactIds?.length) return null;
+    const a=this.store.get(requestId);
+    if(a.status!=='claimed'||a.review||a.assignment.execution_scope!=='implementation'||a.assignment.paged_read_scope===true) return null;
+    const {dir,input}=this.ensure(requestId,claimId,subject,false,worker);
+    if(this.diff(dir,input.base_sha).paths.length) return null;
+    const candidates=[];
+    for(const id of new Set(artifactIds)) {
+      const row=this.store.db.prepare("SELECT * FROM artifacts WHERE COALESCE(client_artifact_id,id)=? AND request_id=? AND claim_id=? AND kind='upload' AND sealed=1").get(id,requestId,claimId);
+      if(!row||row.size<=0||row.size>8*1024*1024) continue;
+      let bytes;
+      try { bytes=fs.readFileSync(row.path); } catch { continue; }
+      if(bytes.length!==row.size||sha(bytes)!==row.sha256) continue;
+      if(bytes[0]===0x1f&&bytes[1]===0x8b) { try { bytes=zlib.gunzipSync(bytes,{maxOutputLength:8*1024*1024}); } catch { continue; } }
+      let text;
+      try { text=new TextDecoder('utf-8',{fatal:true}).decode(bytes); } catch { continue; }
+      if(text.includes('\0')||!/^(?:diff --git |--- )/.test(text)||!/^@@ [-+]/m.test(text)) continue;
+      candidates.push({id,text});
+    }
+    if(candidates.length!==1) return null;
+    const [{id,text}]=candidates;
+    this.apply(requestId,claimId,subject,text,worker);
+    this.store.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)')
+      .run(requestId,`[bridge] applied the uploaded patch ${id} to the workspace before checks`,new Date().toISOString(),worker);
+    return id;
+  }
+  // The automatic check runs the job's own tests: an owner-configured test-file
+  // check whose globs match a test file the change adds or edits, else 'default'.
+  finishCheckChoice(repo,dir,changed) {
+    const ids=availableChecks(repo,dir);
+    for(const id of ids) {
+      if(id===CHECK_BEFORE_FINISH) continue;
+      const found=detectCheckWithOrigin(repo,dir,id);
+      // Only an owner-configured check may replace the default: a check the checkout itself declares would be refused at run time.
+      if(found?.from!=='owner_config') continue;
+      const globs=found.spec?.test_path_globs;
+      if(Array.isArray(globs)&&changed.some(file=>globs.some(glob=>path.matchesGlob(file,glob))&&fs.existsSync(path.join(dir,file)))) return id;
+    }
+    return ids.includes(CHECK_BEFORE_FINISH)?CHECK_BEFORE_FINISH:null;
+  }
+  async checkBeforeFinish(requestId,claimId,subject,worker='dot',{waitMs=CHECK_BEFORE_FINISH_WAIT_MS,outcome='completed'}={}) {
     const a=this.store.get(requestId);
     if(a.status!=='claimed'||a.assignment.execution_scope!=='implementation'||!a.assignment.inputs?.some(input=>input.github_repo)) return null;
+    // A blocked report is checked only when the worker left a change in the workspace; it never creates one.
+    if(outcome!=='completed'&&!this.store.db.prepare('SELECT 1 FROM workspaces WHERE request_id=?').get(requestId)) return null;
     let diffSha=null;
     const covered=()=>this.store.db.prepare("SELECT 1 FROM check_jobs j JOIN check_runs r ON r.id=j.id WHERE j.request_id=? AND j.claim_id=? AND j.diff_sha256=? AND j.status='completed' AND r.phase='check' LIMIT 1").get(requestId,claimId,diffSha);
     const skipped=reason=>{
@@ -1396,15 +1470,26 @@ export class Workspace {
       diffSha=diff.sha256;
       if(covered()) return null;
       if(!diff.paths.length) return skipped('no_changes');
-      if(!availableChecks(input.github_repo,dir).includes(CHECK_BEFORE_FINISH)) return skipped('no_default_check');
+      const checkId=this.finishCheckChoice(input.github_repo,dir,diff.paths);
+      if(!checkId) return skipped('no_default_check');
       // One automatic attempt per diff: when that attempt ended without a completed result, a retried finish stores the report
       // rather than start the same check again.
       const attempt=`${requestId}:${claimId}:${diff.sha256}`;
       if(this.autoChecked.has(attempt)) return skipped('auto_check_already_attempted');
       this.autoChecked.add(attempt);
-      const started=await this.check(requestId,claimId,subject,CHECK_BEFORE_FINISH,worker);
+      const unusable=result=>result?.status==='capability_not_available'||result?.skipped;
+      let ran=checkId, started;
+      // A test-file check that cannot run (its selection is refused, say) falls back to the default check once, so the change is still tested.
+      try { started=await this.check(requestId,claimId,subject,checkId,worker); }
+      catch(error) { if(checkId===CHECK_BEFORE_FINISH) throw error; started={skipped:true,reason:checkSkipReason(error)}; }
       await settle();
-      return {check_id:CHECK_BEFORE_FINISH,started:started?.check_run_id??null};
+      if(unusable(started)&&checkId!==CHECK_BEFORE_FINISH&&availableChecks(input.github_repo,dir).includes(CHECK_BEFORE_FINISH)&&!covered()) {
+        ran=CHECK_BEFORE_FINISH;
+        started=await this.check(requestId,claimId,subject,CHECK_BEFORE_FINISH,worker);
+        await settle();
+      }
+      if(unusable(started)) return skipped(`${ran}: ${started.reason??'refused'}`);
+      return {check_id:ran,started:started?.check_run_id??null};
     } catch(error) {
       if(error instanceof FinishCheckPending) throw error;
       // Cleanup may throw after check() has already persisted a completed result.
@@ -1414,7 +1499,7 @@ export class Workspace {
   }
   // Classify original output before redacting metadata and storing the row atomically;
   // preview truncation must not discard skipped-segment metadata.
-  recordCheckResult(result,output,checkedDiff=result.diff_sha256) {
+  recordCheckResult(result,output,checkedDiff=result.diff_sha256,connectionId=undefined) {
     const saved=redactOutput(withCheckCoverage(result,output.toString('utf8')));
     this.store.transaction(()=>{
       const grant=this.store.db.prepare('SELECT subject,worker FROM claims WHERE request_id=? AND claim_id=?').get(saved.request_id,saved.claim_id);if(!grant) throw new Error('invalid claim');this.store.assertClaim(saved.request_id,saved.claim_id,grant.subject,grant.worker);const current=this.store.get(saved.request_id);if(current.status!=='claimed'||current.cancelled_at) throw closedWorkspace(current,saved.request_id,saved.claim_id);
@@ -1424,6 +1509,8 @@ export class Workspace {
         .run(saved.status,saved.blocker??null,saved.output_preview,new Date().toISOString(),saved.id);
       const [type,reason]=saved.blocker?['check_failed',`check_id=${saved.check_id};check_run_id=${saved.id};blocker=${saved.blocker}${saved.check_summary?';'+saved.check_summary:''}`]:checkOutcome(saved,saved);
       this.store.lifecycle(saved.request_id,type,'system',reason,{claim_id:saved.claim_id});
+      if(type==='check_passed'&&connectionId!==undefined)
+        this.store.recordSuccessfulClaimWork(saved.request_id,saved.claim_id,grant.subject,grant.worker,connectionId);
     });
     return saved;
   }
@@ -1457,6 +1544,15 @@ export class Workspace {
     if(isNamedCheck(checkId)&&Array.isArray(this.store.get(requestId).assignment.checks)&&this.store.get(requestId).assignment.checks.length>0) {
       const missing=missingNamedTarget(dir,expectedSpec);
       if(missing) throw new Error(`check_test_path_missing: ${missing}`);
+    }
+    if(expectedSpec?.test_path_globs) {
+      const checkout=fs.realpathSync(dir), policy=sensitivePolicyPaths();
+      const candidate=selectCheckTestFiles(expectedSpec,spec.test_paths,[],rel=>{
+        if(policy.error||isSensitiveRepoPath(rel,policy.paths)) return false;
+        const target=path.join(checkout,rel);
+        try{return fs.lstatSync(target).isFile()&&fs.realpathSync(target)===target;}catch{return false;}
+      });
+      if(JSON.stringify(candidate.argv)!==JSON.stringify(command)) throw new Error('check_test_files_changed_before_launch');
     }
     const budgets=parseHostBudget(spec.host_budget);
     budgets.wall_ms=Math.min(budgets.wall_ms,spec.timeout_ms??budgets.wall_ms);
@@ -1509,10 +1605,10 @@ export class Workspace {
     const patch=this.saveArtifactInTransaction(requestId,claimId,'patch',Buffer.from(diff.patch),`art_${randomUUID()}`,onRollback);
     return {...result,artifacts:this.store.sealedUploads(requestId),patch_artifact:patch};
   }
-  chunk(requestId,claimId,subject,id,offset,base64,final=false,expected,worker='dot',onMutation=null) {
-    return this.store.transaction(()=>this.chunkInTransaction(requestId,claimId,subject,id,offset,base64,final,expected,worker,onMutation));
+  chunk(requestId,claimId,subject,id,offset,base64,final=false,expected,worker='dot',onMutation=null,connectionId=undefined) {
+    return this.store.transaction(()=>this.chunkInTransaction(requestId,claimId,subject,id,offset,base64,final,expected,worker,onMutation,connectionId));
   }
-  chunkInTransaction(requestId,claimId,subject,id,offset,base64,final=false,expected,worker='dot',onMutation=null) {
+  chunkInTransaction(requestId,claimId,subject,id,offset,base64,final=false,expected,worker='dot',onMutation=null,connectionId=undefined) {
     if(!this.store.db.isTransaction) throw new Error('chunk requires a caller-owned transaction');
     if(onMutation!==null&&typeof onMutation!=='function') throw new Error('invalid native upload callback');
     if(!this.store.mayAct(worker,requestId)) throw new Error('assignment not found');
@@ -1539,7 +1635,7 @@ export class Workspace {
     if(row&&row.claim_id!==claimId) throw new Error('artifact binding mismatch');
     if(!row) {
       if(offset!==0) throw new Error('wrong upload offset');
-      const globalId='art_'+sha(Buffer.from(JSON.stringify([requestId,claimId,id]))).slice(0,48);
+      const globalId=uploadedArtifactId(requestId,claimId,id);
       if(this.store.db.prepare('SELECT 1 FROM artifacts WHERE id=?').get(globalId)) throw new Error('artifact id collision');
       const file=path.join(artifacts,globalId);
       this.store.db.prepare('INSERT INTO artifacts(id,request_id,claim_id,kind,path,size,sealed,created_at,retention_until,client_artifact_id,origin_claim_id,origin_epoch) VALUES(?,?,?,?,?,?,0,?,?,?,?,(SELECT epoch FROM claims WHERE request_id=?))')
@@ -1579,6 +1675,9 @@ export class Workspace {
       this.store.db.prepare('UPDATE artifacts SET sha256=?,sealed=1 WHERE id=?').run(digest,row.id);
     }
     publishMutation(!!previous&&previous.size===size&&!!previous.sealed===final);
+    // Replay returns above. Only the first nonempty seal, after digest validation, records work.
+    if(final&&size>0&&connectionId!==undefined)
+      this.store.recordSuccessfulClaimWork(requestId,claimId,subject,worker,connectionId);
     return {artifact_id:id,offset:size,sealed:final,sha256:final?expected:null};
   }
   artifact(id,requestId) { this.store.assertProtocolAvailable(requestId);const row=this.store.db.prepare('SELECT * FROM artifacts WHERE id=? AND request_id=? AND sealed=1').get(id,requestId);if(!row) throw new Error('artifact not found');const bytes=fs.readFileSync(row.path);if(bytes.length!==row.size||sha(bytes)!==row.sha256) throw new Error('artifact integrity failure');return {row,bytes}; }

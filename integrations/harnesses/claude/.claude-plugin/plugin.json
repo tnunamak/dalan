@@ -1,5 +1,5 @@
 {
   "name": "dalan",
-  "description": "Continue authorized Dalan work in one native background agent.",
+  "description": "Hand a whole task (investigation, build, review, test run) to a configured remote worker, which runs it on its own machine and costs no paid quota. You keep working and collect the exact result later.",
   "version": "1.0.0"
 }

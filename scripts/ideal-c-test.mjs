@@ -102,7 +102,7 @@ test('ideal Dalan group c: run receipts, publication grant, session length', asy
     if(row.value.status!=='claimed') return;
     // A failed assertion must not strand this fixture's shared worker lane.
     // Normal assertions still observe the original exact worker receipt.
-    receipt(await tool('finish',{request_id,claim_id,outcome:'blocked',result:'Test fixture stopped before it completed.'}));
+    receipt(await tool('finish',{request_id,claim_id,outcome:'blocked',summary:'reason: other, fixture stopped',result:'Test fixture stopped before it completed.'}));
   };
   const submit=(request_id,route='/submit',extra={})=>admin(route,{owner_token:owner,delivery:'none',...extra,assignment:{
     schema_version:1,request_id,brief:'Inspect the fixture.',inputs:[],expected_output:'Findings',execution_scope:'read-only',
@@ -130,7 +130,7 @@ test('ideal Dalan group c: run receipts, publication grant, session length', asy
     const bare='ideal_c_noshell';
     assert.equal((await submit(bare)).status,200);
     const bareClaim=receipt(await tool('claim',{request_id:bare,claimant:'fixture'}));
-    receipt(await tool('finish',{request_id:bare,claim_id:bareClaim.claim_id,outcome:'blocked',result:'no shell',run_limit:'provider withholds shell and network'}));
+    receipt(await tool('finish',{request_id:bare,claim_id:bareClaim.claim_id,outcome:'blocked',summary:'reason: tests_not_runnable, no shell',result:'no shell',run_limit:'provider withholds shell and network'}));
     const none=(await admin(`/get?id=${bare}&peek=1`)).value;
     assert.deepEqual(none.worker_runs,[]);
     assert.equal(none.worker_run_limit,'provider withholds shell and network');
@@ -233,7 +233,7 @@ test('ideal Dalan group c: run receipts, publication grant, session length', asy
     const missingClaim=receipt(await tool('claim',{request_id:missing,claimant:'fixture-pin-missing'}));
     pinGrants.push([missing,missingClaim.claim_id]);
     receipt(await tool('finish',{request_id:missing,claim_id:missingClaim.claim_id,outcome:'blocked',
-      result:'approved source unavailable',run_limit:'worker_pin_missing'}));
+      summary:'reason: pin_unavailable, approved source unavailable',result:'approved source unavailable',run_limit:'worker_pin_missing'}));
     const withheld=(await admin(`/get?id=${missing}&peek=1`)).value;
     assert.equal(withheld.worker_run_limit,'worker_pin_missing');
     assert.equal(withheld.report.workspace_evidence?.worker_pin_checks,undefined);
@@ -284,7 +284,8 @@ test('ideal Dalan group c: run receipts, publication grant, session length', asy
     const request_id='ideal_c_authority';
     // Enrollment creates the relationship; here the fixture does it before the job is submitted.
     const {DatabaseSync}=await import('node:sqlite');
-    const db=new DatabaseSync(path.join(home,'.local/share/dalan/bridge.db'));
+    // The running bridge may hold a write lock for a moment; wait for it instead of failing at once.
+    const db=new DatabaseSync(path.join(home,'.local/share/dalan/bridge.db'),{timeout:10000});
     db.prepare("INSERT INTO relationships(relationship_id,my_roles,counterpart_ref,pattern,continuity,onward,created_at) VALUES('rel_ideal_c','[\"requester\"]','dot','outbound_only','unknown','none',?)").run(new Date().toISOString());
     db.close();
     assert.equal((await submit(request_id)).status,200);

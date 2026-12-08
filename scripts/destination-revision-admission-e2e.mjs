@@ -75,6 +75,8 @@ async function accepted(a){const p=await preview(a);assert.equal(p.status,200,JS
   assert.equal(s.status,200,JSON.stringify(s));return {revision,receipt:s.body};}
 try {
   fs.mkdirSync(config,{recursive:true});fs.mkdirSync(bin);publish();
+  fs.writeFileSync(path.join(config,'limits.json'),JSON.stringify({worker_caller_reserve:{alpha:1},
+    worker_max_claims:{alpha:2},max_claimed_outer_assignments:2}),{mode:0o600});
   fs.writeFileSync(path.join(config,'oauth.env'),'OAUTH_ISSUER='+issuer+'\nOAUTH_AUDIENCE='+audience+
     '\nOAUTH_JWKS_URI=http://127.0.0.1:'+jwks.address().port+'/jwks\nOAUTH_ALLOWED_SUBJECTS=owner\n',{mode:0o600});
   git(['init','-q',fixture]);git(['-C',fixture,'config','user.name','Fixture']);
@@ -94,6 +96,31 @@ try {
   for(let i=0;i<200&&!port&&!exited;i++)await sleep(25);assert.ok(port,stderr);
   secret=fs.readFileSync(path.join(config,'env'),'utf8').match(/BRIDGE_PATH_SECRET=(.+)/)[1];
   db=new DatabaseSync(path.join(data,'bridge.db'),{readOnly:true});
+
+  // Exercise the private continuing-offer eligibility path before any worker connects.
+  const refusalDetails={
+    alpha:'The worker destination is not approved for this request.',
+    legacy:'No active worker connection is available.',
+  };
+  for(const worker of ['alpha','legacy',undefined]) {
+    const intent=assignment('req_http_continuing_refusal_'+(worker??'auto'));
+    const owner='owner-'+intent.request_id;
+    const denied=await admin('/submit',{
+      assignment:intent,execution:'none',delivery:'none',owner_token:owner,
+      subagent_id:'sg_'+randomUUID().replaceAll('-',''),continuing_worker_selection:true,
+      ...(worker===undefined?{}:{worker}),
+    },owner);
+    assert.equal(denied.status,400,JSON.stringify(denied));
+    assert.equal(denied.body.code,'no_eligible_worker');
+    assert.equal(denied.body.selected_worker,null);
+    if(worker===undefined) {
+      assert.deepEqual(denied.body.detail?.split('; ').sort(),
+        // Automatic selection also adds #532's one anonymous hint after the per-worker reasons.
+        [...Object.entries(refusalDetails).map(([name,detail])=>name+': '+detail),'Check that a worker can connect and run this request at an approved destination.'].sort());
+    } else assert.equal(denied.body.detail,refusalDetails[worker]);
+    assert.equal(count('assignments',intent.request_id),0);
+    assert.equal(count('notifications',intent.request_id),0);
+  }
 
   const positive=assignment('req_http_destination_positive'),A=await accepted(positive);
   const assertNoActor=value=>{
@@ -181,6 +208,18 @@ try {
   assert.ok(legacyClaim.claim_id);assert.equal(legacyClaim.destination_revision,undefined);
   assert.equal((await rpc('claim',{request_id:legacy.request_id,claimant:'legacy'},'legacy')).claim_id,legacyClaim.claim_id);
   assert.equal((await submit(legacy,undefined,'legacy')).body.duplicate,true);
+  publish();
+  const waiting=assignment('req_http_reserve_waiting');
+  const approved=(await preview(waiting)).body.destination_disclosure.revision;
+  const waitingBody={...body(waiting,approved),caller_waiting:true};
+  assert.equal((await admin('/submit',waitingBody)).status,200);
+  publish('Provider B');
+  const normal=assignment('req_http_reserve_normal');
+  await accepted(normal);
+  assert.ok((await rpc('list_pending',{})).assignments.some(a=>a.request_id===normal.request_id));
+  assert.ok((await rpc('claim',{request_id:normal.request_id,claimant:'fixture-worker'})).claim_id);
+  assert.equal((await admin('/submit',waitingBody)).body.duplicate,true);
+
   console.log('PASS destination disclosure and claim admission HTTP; pre-claim disclosure remains possible');
 } finally {
   db?.close();

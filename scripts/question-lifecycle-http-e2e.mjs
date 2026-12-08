@@ -62,7 +62,7 @@ try {
   console.log('PASS cancelled HTTP job cannot receive or consume an answer');
   for(const outcome of ['blocked','failed']) {
     const open=await job('open_'+outcome);await tool('W1','ask_question',open.id,open.grant,{question_id:'Q',text:'missing input'});
-    result=await tool('W1','finish',open.id,open.grant,{outcome,summary:'cannot proceed',result:'missing answer'});assert(result.value);
+    result=await tool('W1','finish',open.id,open.grant,{outcome,summary:outcome==='blocked'?'reason: needs_decision, cannot proceed':'cannot proceed',result:'missing answer'});assert.ok(result.value?.receipt_id,JSON.stringify(result.value));
     const audit=(await adapter.admin('GET','/questions?id='+open.id,undefined,open.cap)).value.questions[0];
     assert.equal(audit.answer,null);assert.equal(audit.answered_at,null);assert.equal(audit.consumed_at,null);
     const before=noMutation(open.id);result=await tool('W1','consume_answer',open.id,open.grant,{question_id:'Q'});assert.match(result.error,/TERMINAL/);assert.equal(noMutation(open.id),before);

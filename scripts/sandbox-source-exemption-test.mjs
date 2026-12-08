@@ -169,7 +169,7 @@ const pin=blobSha(Buffer.from(source));
 const policyFile=path.join(home,'.config/dot-bridge/submission-policy.json');fs.mkdirSync(path.dirname(policyFile),{recursive:true});
 const writePolicy=entries=>fs.writeFileSync(policyFile,JSON.stringify({version:1,sensitive_paths:[sensitive,sqlPath,...protectedPaths],exceptions:[],sandbox_source_exemptions:entries}),{mode:0o600});
 writePolicy([]);
-process.env.DALAN_GITHUB_URL_EXAMPLE_OWNER_FIXTURE=repo;
+process.env.DALAN_GITHUB_REPO_URL_EXAMPLE_HOWNER_SFIXTURE=repo;
 process.env.DOT_BRIDGE_GITHUB_URL_OTHER_FIXTURE=repo;
 const store=new Store(path.join(home,'bridge.sqlite'));
 const ws=new Workspace(store);

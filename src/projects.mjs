@@ -2,6 +2,8 @@ import { defaultPath,workspaceRoot } from './paths.mjs';
 import { readEnv } from './env.mjs';
 import { fetchMirror } from './mirror-fetch.mjs';
 import { gitEnv } from './git-env.mjs';
+import { writeAtomic } from './as-files.mjs';
+import { redactSinkText } from './redaction.mjs';
 import { parseHostBudget } from './host-budget.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -21,7 +23,7 @@ const CHECK_METADATA_MAX_BYTES = 1024 * 1024;
 
 function runGit(args, opts = {}) {
   const result = spawnSync('git', args, { encoding: 'utf8', timeout: 30000, maxBuffer: 12 * 1024 * 1024, ...opts, env: gitEnv(opts.env) });
-  if (result.error || result.status !== 0) throw new Error(`git failed: ${redact((result.stderr || result.error?.message || '').slice(0, 500))}`);
+  if (result.error || result.status !== 0) throw new Error(`git failed: ${redactSinkText(result.stderr || result.error?.message || '').slice(0, 500)}`);
   return result.stdout.trim();
 }
 
@@ -83,9 +85,7 @@ export function githubAuthRecovery(error) {
   return Object.assign(new Error('GitHub authentication failed. Install GitHub CLI, run `gh auth login` as the bridge service user, or set GH_TOKEN in the bridge service environment; confirm `gh` is on the service PATH, then retry the job.'), { code: 'DOT_BRIDGE_INFRASTRUCTURE' });
 }
 
-function redact(value) {
-  return String(value).replace(/https:\/\/[^/@\s]+@/g, 'https://<redacted>@');
-}
+
 
 export function loadCapacity(file = defaultPath(os.homedir(),'.config/dot-bridge/limits.json')) {
   if (!fs.existsSync(file)) return 1;
@@ -107,9 +107,23 @@ export function assignmentInput(assignment) {
   return input;
 }
 
+// Every punctuation character has its own escape in uppercase GitHub names.
+const cloneKeyEscape = { '/': '_S', '-': '_H', '.': '_D', '_': '_U' };
+
+export function githubCloneOverrideKey(repo) {
+  return `DALAN_GITHUB_REPO_URL_${repo.toUpperCase().replace(/[/._-]/g, char => cloneKeyEscape[char])}`;
+}
+
 function cloneUrl(repo) {
-  const key = `DALAN_GITHUB_URL_${repo.toUpperCase().replace(/[^A-Z0-9]/g, '_')}`;
-  const value = readEnv(key) || `${process.env.GITHUB_CLONE_BASE_URL || 'https://github.com'}/${repo}.git`;
+  const key = githubCloneOverrideKey(repo);
+  let value = readEnv(key);
+  if (!value) {
+    const legacy = readEnv(`DALAN_GITHUB_URL_${repo.toUpperCase().replace(/[^A-Z0-9]/g, '_')}`);
+    if (legacy && !/^[a-z0-9]+\/[a-z0-9]+$/i.test(repo)) {
+      throw Object.assign(new Error(`Ambiguous legacy GitHub clone override for ${repo}. Set ${key} to bind the URL to this repository.`), { code: 'DOT_BRIDGE_INFRASTRUCTURE' });
+    }
+    value = legacy || `${process.env.GITHUB_CLONE_BASE_URL || 'https://github.com'}/${repo}.git`;
+  }
   if (/^https:\/\/[^/@\s]+@/.test(value)) throw new Error('GitHub clone URL must not embed credentials');
   return value;
 }
@@ -117,8 +131,7 @@ function cloneUrl(repo) {
 export function hostGitEnv() {
   const askpass = path.join(workspaceRoot(), 'github-askpass');
   fs.mkdirSync(workspaceRoot(), { recursive: true, mode: 0o700 });
-  fs.writeFileSync(askpass, '#!/bin/sh\ncase "$1" in\n  *Username*) printf "x-access-token\\n" ;;\n  *Password*) exec gh auth token ;;\nesac\n', { mode: 0o700 });
-  fs.chmodSync(askpass, 0o700);
+  writeAtomic(askpass, '#!/bin/sh\ncase "$1" in\n  *Username*) printf "x-access-token\\n" ;;\n  *Password*) exec gh auth token ;;\nesac\n', { mode: 0o700 });
   return { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: askpass };
 }
 
@@ -232,6 +245,7 @@ export function prepareGithubRepo(input,{worker}={}) {
   const mirror = mirrorPath(input.github_repo,{worker});
   fs.mkdirSync(path.dirname(mirror), { recursive: true, mode: 0o700 });
   const env = hostGitEnv();
+  const url = cloneUrl(input.github_repo);
   // Fetch attempts isolate temporary packs and publish complete objects before refs.
   // Leave time for pin/tree validation inside the 180-second admission scan.
   // The fetch and its corruption retry share this budget and settle all writers.
@@ -241,12 +255,23 @@ export function prepareGithubRepo(input,{worker}={}) {
   const fetch = options => {
     const budget=Math.floor(deadline-performance.now());
     if(budget<=0) throw Object.assign(new Error('GitHub mirror fetch timed out before the incomplete mirror could be refetched'),{code:'DOT_BRIDGE_INFRASTRUCTURE'});
-    try { fetchMirror(mirror, cloneUrl(input.github_repo), env, budget, pins.map(([,sha])=>sha), options); }
+    try { fetchMirror(mirror, url, env, budget, pins.map(([,sha])=>sha), options); }
     catch (error) {
       const lines=String(error.message).split(/\r?\n/);
       const missing=pins.find(([,sha])=>lines.some(line=>line.endsWith(`not our ref ${sha}`)||line.endsWith(`couldn't find remote ref ${sha}`)));
       if(missing) throw Object.assign(new Error(`${missing[0]} SHA cannot be fetched from the GitHub repository`),{code:'DOT_BRIDGE_INVALID_INPUT'});
-      throw githubAuthRecovery(error) || error;
+      const recovery = githubAuthRecovery(error);
+      if (recovery) throw recovery;
+      // Provider output can include private URLs, paths, or credentials. Keep
+      // the recovery messages we own and use a fixed fallback for other errors.
+      const reason = [
+        'mirror fetch already in progress',
+        'mirror fetch ownership receipt missing or corrupt',
+        'mirror fetch timed out',
+        'fetch writers still settling',
+        'Mirror fetch requires Python 3.8+ on Linux or macOS',
+      ].find(message => lines.some(line => line.includes(message)));
+      throw Object.assign(new Error(reason || 'GitHub mirror fetch failed. Check that the bridge service can read the repository and retry.'), { code: 'DOT_BRIDGE_INFRASTRUCTURE' });
     }
   };
   const verify = () => { for (const [label, sha] of pins) verifyFetchedCommit(mirror, sha, label); };
@@ -327,9 +352,37 @@ export function assignmentNamedCheck(assignment, id, defaultSpec) {
   }, id);
 }
 
+const TEST_SLOT='{test_files}', MAX_SELECTED_TESTS=16;
+const segments=p=>p.split('/').every(x=>x&&x!=='.'&&x!=='..'&&x.toLowerCase()!=='.git');
+const testPath=p=>typeof p==='string'&&p.length<=384&&/^[A-Za-z0-9_][A-Za-z0-9_.@/-]*\.(?:[cm]?[jt]s)$/.test(p)&&segments(p);
+const testGlob=p=>typeof p==='string'&&p.length<=384&&/^[A-Za-z0-9_*][A-Za-z0-9_.@/*?-]*$/.test(p)&&segments(p);
+
+function normalizeTestTemplate(check,id) {
+  if(check.test_path_globs===undefined&&!check.argv.some(a=>a.includes(TEST_SLOT))) return {};
+  const globs=check.test_path_globs;
+  // Only direct Node test execution. The owner controls options; the slot is a final argv element.
+  if(id==='default'||check.test_paths!==undefined||!['node','/runtime/node'].includes(check.argv[0])||
+      !check.argv.includes('--test')||check.argv.at(-1)!==TEST_SLOT||check.argv.slice(0,-1).some(a=>a.includes(TEST_SLOT))||
+      !Array.isArray(globs)||!globs.length||globs.length>MAX_SELECTED_TESTS||!globs.every(testGlob))
+    throw new Error(`invalid test-file template ${id}`);
+  return {test_path_globs:[...new Set(globs)]};
+}
+export function selectCheckTestFiles(spec,named,changed,present) {
+  if(!spec.test_path_globs) {
+    if(named!==undefined) throw new Error('check_test_files_not_supported');
+    return spec;
+  }
+  const permitted=p=>testPath(p)&&spec.test_path_globs.some(g=>path.matchesGlob(p,g));
+  const candidates=named===undefined?changed.filter(p=>permitted(p)&&present(p)):named;
+  if(!Array.isArray(candidates)||!candidates.length||candidates.length>MAX_SELECTED_TESTS||
+      new Set(candidates).size!==candidates.length||!candidates.every(p=>permitted(p)&&present(p)))
+    throw new Error('check_test_files_invalid: choose 1 to 16 existing permitted test files');
+  return {...spec,argv:[...spec.argv.slice(0,-1),'--',...candidates.map(p=>'./'+p)],test_paths:[...candidates],test_paths_reason:null};
+}
+
 export function normalizeCheck(check, id = 'default', derived = {}) {
-  if (!argvOk(check.argv)) throw new Error(`invalid check ${id}`);
-  if (check.install_argv && !argvOk(check.install_argv)) throw new Error(`invalid install ${id}`);
+  if (!check || typeof check !== 'object' || Array.isArray(check) || !argvOk(check.argv)) throw new Error(`invalid check ${id}`);
+  if (check.install_argv != null && !argvOk(check.install_argv)) throw new Error(`invalid install ${id}`);
   if (check.dependencies !== undefined && check.dependencies !== 'prepared-npm') throw new Error(`invalid dependencies ${id}`);
   const timeout_ms = check.timeout_ms ?? 120000;
   const output_bytes = check.output_bytes ?? 262144;
@@ -343,11 +396,12 @@ export function normalizeCheck(check, id = 'default', derived = {}) {
   const prerequisites = normalizePrerequisites(check.prerequisites ?? derived.prerequisites, id);
   const test_paths = (check.test_paths ?? derived.test_paths)?.map(p => p === './...' ? p : p.replace(/^\.\//, '').replace(/\/$/, '')) ?? null;
   return {
-    id, argv: check.argv, install_argv: check.install_argv || null, timeout_ms, output_bytes,
+    id, argv: check.argv, install_argv: check.install_argv ?? null, timeout_ms, output_bytes,
     dependencies: check.dependencies ?? null,
     ...(check.host_budget === undefined ? {} : { host_budget: parseHostBudget(check.host_budget) }),
     prerequisites, prerequisites_reason: prerequisites ? null : derived.prerequisites_reason || 'not declared',
     readiness_argv: check.readiness_argv || null,
+    ...normalizeTestTemplate(check,id),
     test_paths, test_paths_reason: test_paths ? null : derived.test_paths_reason || 'not declared',
   };
 }

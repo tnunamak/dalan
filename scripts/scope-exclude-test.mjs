@@ -12,8 +12,8 @@ import { runInNewContext } from 'node:vm';
 import { test } from 'node:test';
 import { homedir, tmpdir } from 'node:os';
 import { randomUUID, createHash } from 'node:crypto';
-import { narrowScope, validateSubmission, scanGit } from '../src/submission-policy.mjs';
-import { excludedPathsAccountedAtBase, excludedPathsAbsent, pinnedScopedSource } from '../src/workspace.mjs';
+import { isSensitiveRepoPath, matchesCredentialPathTerm, narrowScope, validateSubmission, scanGit } from '../src/submission-policy.mjs';
+import { excludedPathsAccountedAtBase, excludedPathsAbsent, pinnedScopedSource, withholdExcludedPaths } from '../src/workspace.mjs';
 import { hostCheckRefusal } from '../src/host-execution-policy.mjs';
 
 const files = ['codex-rs/app-server/src/lib.rs', 'codex-rs/app-server/src/auth_recovery_policy.yaml', 'codex-rs/app-server/schema/ChatgptAuthTokensRefreshParams.json', 'codex-rs/app-server/schema/Other.json', 'codex-rs/core/src/main.rs', 'codex-rs/core/.env', 'README.md', 'docs/guide.md'];
@@ -71,6 +71,71 @@ await test('a pinned PR review pages ordinary source without revealing known sec
     assert.throws(()=>validateSubmission({...correction,inputs:[{...assignment.inputs[0],head_sha:base}]},
       {...options,pagedReadPrior:effective}),/keep the pinned revision/);
   }
+});
+
+await test('a whole-repository read of a large repository is admitted with secret files withheld',()=>{
+  const sources=Array.from({length:7000},(_,i)=>`packages/service-${i%40}/src/modules/feature-${i}/handler.test.ts`);
+  const credentialNamed=Array.from({length:39},(_,i)=>`src/auth/credentials-${i}/token-store.ts`);
+  const secrets=['.env','deploy/id_rsa',...Array.from({length:300},(_,i)=>`packages/service-${i%40}/src/modules/feature-${i}/.env.local`)];
+  const all=[...sources,...credentialNamed,...secrets,'README.md'];
+  const assignment=task(['.'],{brief:'Audit the test suite and run the tests.',inputs:[{github_repo:'o/big',base_sha:'a'.repeat(40)}]});
+  for(const [excludeSensitive,submitted] of [[true,assignment],[false,{...assignment,scope_paths:undefined}]]) {
+    const effective=validateSubmission(submitted,{worker:'dot',excludeSensitive,allowPagedReadScope:true,
+      scanInput:()=>({files:all,regularFiles:all,diffFiles:[],diff:'',symlinks:[]})});
+    assert.equal(effective.paged_read_scope,true);
+    for(const file of [...sources,...credentialNamed,'README.md']) assert(effective.scope_paths.includes(file),file);
+    for(const secret of secrets) assert(!effective.scope_paths.includes(secret),secret);
+    assert(Buffer.byteLength(JSON.stringify(effective.scope_paths))>256*1024);
+  }
+});
+
+await test('paged reads and listings reapply canonical owner policy to an existing grant',t=>{
+  const root=fs.mkdtempSync(join(tmpdir(),'dalan-paged-policy-'));
+  t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+  const allowed='Project/Public.ts', withdrawn='Project/Restricte\u0301d/Note.ts';
+  for(const file of [allowed,withdrawn]) {
+    fs.mkdirSync(join(root,file,'..'),{recursive:true});
+    fs.writeFileSync(join(root,file),'inert fixture\n');
+  }
+  const source=fs.readFileSync(new URL('../src/workspace.mjs',import.meta.url),'utf8');
+  const functions=source.slice(source.indexOf('export const canonicalPath='),source.indexOf('function patchPaths('))
+    .replaceAll(/^export /gm,'');
+  const {scopeOf,requireScope,guardedFiles}=runInNewContext(functions+'\n({scopeOf,requireScope,guardedFiles})',{
+    fs,path,isSensitiveRepoPath,matchesCredentialPathTerm,
+    sensitivePolicyPaths:()=>({paths:['project/Restrictéd'],error:null}),
+  });
+  const scope=scopeOf({paged_read_scope:true,scope_paths:[allowed,withdrawn]});
+  assert.deepEqual(Array.from(guardedFiles(root,'',200,scope).files),[allowed]);
+  assert.throws(()=>requireScope(withdrawn,scope),/outside scope_paths/);
+  assert.doesNotThrow(()=>requireScope(allowed,scope));
+});
+
+await test('paged read limits one serialized UTF-8 list, not its aliases',()=>{
+  const cap=1024*1024; // the exact policy boundary, independent of the implementation's constant
+  const raw=Array.from({length:1600},(_,i)=>`bulk/path-${i}/${'界'.repeat(70)}/${'界'.repeat(70)}/${'界'.repeat(68)}.ts`);
+  const missing=cap-Buffer.byteLength(JSON.stringify(raw),'utf8');
+  assert.ok(missing>0);
+  const files=raw.map((file,i)=>file+'a'.repeat(Math.floor(missing/raw.length)+(i<missing%raw.length?1:0)));
+  const above=[...files]; above[0]+='a';
+  assert.equal(Buffer.byteLength(JSON.stringify(files),'utf8'),cap);
+  assert.equal(Buffer.byteLength(JSON.stringify(above),'utf8'),cap+1);
+  assert.ok(JSON.stringify(above).length<cap,'a code-unit count would incorrectly accept this list');
+  const withheld='bulk/.env';
+  const assignment=task(['bulk'],{brief:'Review the fixture.',read_list:['bulk'],read_paths:['bulk']});
+  const options=regularFiles=>({worker:'dot',review:true,excludeSensitive:true,allowPagedReadScope:true,
+    scanInput:()=>({files:[...regularFiles,withheld],regularFiles:[...regularFiles,withheld],diffFiles:[],diff:'',symlinks:[]})});
+  const effective=validateSubmission(assignment,options(files));
+  assert.equal(effective.paged_read_scope,true);
+  for(const key of ['scope_paths','read_list','read_paths']) assert.deepEqual(effective[key],files);
+  const envelope=JSON.stringify({assignment:effective});
+  assert.ok(Buffer.byteLength(envelope,'utf8')>cap);
+  assert.ok(!envelope.includes(withheld));
+  assert.throws(()=>validateSubmission(assignment,options(above)),/too many files to exclude/);
+  const named=scope=>task(scope,{brief:'Review the fixture.'});
+  assert.throws(()=>validateSubmission(named([withheld]),options(files)),/hard sensitive path exclusion/);
+  const selected=validateSubmission(named([files[0]]),options(files));
+  assert.deepEqual(selected.scope_paths,[files[0]]);
+  assert.equal(selected.paged_read_scope,undefined);
 });
 
 await test('pinned source manifest and transfer include only approved immutable bytes',t=>{
@@ -198,6 +263,22 @@ await test('Git can mark more omitted paths than a single argument vector can ho
   }
 }
 
+// A stale exclusion can name an empty directory; remove it without recursively deleting anything.
+{
+  const dir = fs.mkdtempSync(join(tmpdir(), 'dalan-withhold-directory-'));
+  try {
+    assert.equal(spawnSync('git', ['init', '-q', dir]).status, 0);
+    fs.mkdirSync(join(dir, 'withheld'));
+    const assignment = task(['.'], { execution_scope: 'implementation', scope_excluded: [{ path: 'withheld', reason: 'fixture' }] });
+    withholdExcludedPaths(dir, assignment);
+    assert.equal(fs.existsSync(join(dir, 'withheld')), false);
+    fs.mkdirSync(join(dir, 'withheld'));
+    fs.writeFileSync(join(dir, 'withheld', 'nested.txt'), 'fixture');
+    assert.throws(() => withholdExcludedPaths(dir, assignment), /excluded directory is not empty/);
+    assert.equal(fs.readFileSync(join(dir, 'withheld', 'nested.txt'), 'utf8'), 'fixture');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+}
+
 // Overflow is a plain client error, through the same git helper used by scanInput.
 for (const operation of ['diff', 'ls-tree']) {
   for (const code of ['ENOBUFS', 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER']) {
@@ -291,7 +372,7 @@ assert.throws(() => validateSubmission(task(['codex-rs']), { scanInput: scan }),
 }
 // Known store paths stay denied. Source files with the same topics stay readable.
 {
-  const stores=['config/jwt_secret','config/client_secret','auth/passwords.txt','auth/htpasswd','img/recovery-key.png','auth/github-recovery-codes.txt'];
+  const stores=['config/jwt_secret','config/client_secret','auth/passwords.txt','auth/htpasswd','img/recovery-key.png','auth/github-recovery-codes.txt','img/recovery-keys.png','auth/recovery-keys.txt'];
   const ordinary=['src/config/credentials.ts','src/secrets.py','src/keys/private-key.ts','src/owner-credential.ts','src/service-account.ts','src/recovery-key.ts','docs/secrets.md'];
   const one=file=>()=>validateSubmission(task([file]),{scanInput:()=>({files:[...stores,...ordinary],diffFiles:[],diff:'',symlinks:[]})});
   for(const file of stores) assert.throws(one(file),/hard sensitive/,file);
@@ -395,7 +476,7 @@ console.log('PASS scope narrowing: sensitive files drop from a directory scope w
 // ---- e2e through the server and CLI, on a fixture repository: the flag, the recorded reason, a retry of the same request
 const repo = resolve(new URL('..', import.meta.url).pathname), home = fs.mkdtempSync(join(tmpdir(), 'dalan-bridge-scope-'));
 const root = join(home, '.local/share/dalan'), fixture = join(home, 'fixture');
-const env = { ...process.env, HOME: home, DOT_BRIDGE_PORT: '0', DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1', DOT_BRIDGE_BIND_HOST: '127.0.0.1', DOT_BRIDGE_T3_DRY_RUN: '1', DOT_BRIDGE_ENABLE_WORKSPACE: '0', DOT_BRIDGE_GITHUB_URL_TEST_FIXTURE: fixture, PATH: `${join(home, 'bin')}:${process.env.PATH}` };
+const env = { ...process.env, HOME: home, DOT_BRIDGE_PORT: '0', DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1', DOT_BRIDGE_BIND_HOST: '127.0.0.1', DOT_BRIDGE_T3_DRY_RUN: '1', DOT_BRIDGE_ENABLE_WORKSPACE: '1', DOT_BRIDGE_GITHUB_URL_TEST_FIXTURE: fixture, PATH: `${join(home, 'bin')}:${process.env.PATH}` };
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const git = args => { const r = spawnSync('git', args, { encoding: 'utf8', env }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
 const cli = (args, input = '') => new Promise(done => { const c = spawn(process.execPath, ['bin/dalan.mjs', ...args, ...(args[0] === 'submit' ? ['--execution', 'none'] : [])], { cwd: repo, env, stdio: ['pipe', 'pipe', 'pipe'] }); let out = '', err = ''; c.stdout.on('data', b => out += b); c.stderr.on('data', b => err += b); c.on('close', code => done({ code, out, err })); c.stdin.end(input); });
@@ -440,6 +521,10 @@ try {
   fs.writeFileSync(join(home,'.config/dalan/workers.json'),JSON.stringify({default_execution:'host',workers:{dot:{connections:[{issuer:'https://fixture.invalid',subject:'fixture',client_id:'fixture'}],repos:['test/fixture']}}}),{mode:0o600});
   fs.mkdirSync(join(home, 'bin'), { recursive: true }); fs.writeFileSync(join(home, 'bin/gh'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
   for (const [name, text] of [['web/app.js', 'a'], ['web/credentials.json', 'b'], ['web/ok/x.js', 'c'], ['docs/guide.md', 'd']]) { fs.mkdirSync(join(fixture, name, '..'), { recursive: true }); fs.writeFileSync(join(fixture, name), text); }
+  const pagedFiles=Array.from({length:205},(_,i)=>`paged/source-${String(i).padStart(3,'0')}.js`);
+  const pagedWithheld='paged/.env';
+  fs.mkdirSync(join(fixture,'paged'));
+  for(const file of [...pagedFiles,pagedWithheld]) fs.writeFileSync(join(fixture,file),'inert fixture\n');
   git(['init', fixture]); git(['-C', fixture, 'config', 'user.name', 'F']); git(['-C', fixture, 'config', 'user.email', 'f@example.test']); git(['-C', fixture, 'add', '.']); git(['-C', fixture, 'commit', '-m', 'fixture']);
   const base = git(['-C', fixture, 'rev-parse', 'HEAD']);
   let ready = false, stderr = '';
@@ -495,6 +580,8 @@ try {
   // an explicit sensitive scope entry still fails even with the flag
   const named = await cli(['submit', '--stdin', '--json', '--exclude-sensitive'], JSON.stringify({ ...JSON.parse(body), request_id: `req_${randomUUID()}`, scope_paths: ['web/credentials.json'] }));
   assert.equal(named.code, 2); assert.match(named.out + named.err, /hard sensitive path exclusion/);
+  // Paged reads need built-in OAuth mode, which this fixture does not start; src/paged-read-scope.test.mjs and the
+  // large-repository cases above cover the paged list, its size limit and its exclusions.
   // Scope changes are never silent: an implementation brief naming repository files outside scope_paths, or a scope path the tree lacks,
   // is refused with the exact fix and nothing stored; --allow-scope-prune (old spelling --fix-scope) applies the suggestion once.
   { const impl = (extra = {}) => ({ schema_version: 1, request_id: `req_${randomUUID()}`, brief: 'Edit docs/guide.md; also read web/app.js and web/ok/x.js.', expected_output: 'A patch', execution_scope: 'implementation', inputs: [{ github_repo: 'test/fixture', base_sha: base }], scope_paths: ['docs/guide.md'], ...extra });

@@ -17,7 +17,8 @@ import { safeDiagnostic } from './diagnostic.mjs';
 import { encodeRequesterResult } from './owner-report-return.mjs';
 import { OWNER_REPORT_ARTIFACT_LIMIT } from './owner-report-artifact.mjs';
 import { failureTypes } from './failure-type.mjs';
-import { requesterErrorFields, lifecycleAdvice, safeRequesterAdvice } from './requester-advice.mjs';
+import { completeRequest } from './requester-defaults.mjs';
+import { adviceFor, requesterErrorFields, lifecycleAdvice, safeRequesterAdvice } from './requester-advice.mjs';
 import { MAX_ANSWER_BYTES } from './answer-journal.mjs';
 import { adminRequest } from './admin-http-client.mjs';
 import { adminSocketPath } from './admin-socket.mjs';
@@ -49,10 +50,10 @@ const submitProperties = {
   task: { type: 'string', description: 'Task text; maps to assignment.brief. Omit when assignment contains brief, objective or stop_rule.' },
   priority_class: { type: 'string', enum: ['normal', 'background'], description: 'Queue priority (default normal).' },
   requirements: { type: 'array', items: { type: 'string' }, description: 'Required supported backend or adapter capability names.' },
-  repo: { type: 'string', description: 'GitHub owner/repo; supply with base and an empty assignment.inputs.' },
-  base: { type: 'string', description: 'Full pushed commit SHA; supply with repo.' },
+  repo: { type: 'string', description: 'GitHub owner/repo, with an empty assignment.inputs. Scope defaults to the whole repository and a build defaults to host execution, so its tests run.' },
+  base: { type: 'string', description: 'Where the work starts: a commit SHA, a branch, or #N for a pull request head. Omit for the default branch.' },
   worker: { type: 'string', description: 'Name of the worker to queue for. Optional with a one-worker profile.' },
-  execution: { type: 'string', enum: ['none', 'worker', 'host'], description: 'Execution capability for the job.' }
+  execution: { type: 'string', enum: ['none', 'worker', 'host'], description: 'Leave out for a repository change: it then runs the change\'s tests on the owner\'s machine before the result returns (host). worker or none turns those tests off.' }
 };
 
 export const TOOLS = [
@@ -112,7 +113,10 @@ export const TOOLS = [
     inputSchema: { type: 'object', additionalProperties: false, properties: {} },
     annotations: { title: 'Bridge status', readOnlyHint: true, openWorldHint: false } }
 ];
-const handleId = {type:'string',pattern:'^sg_[A-Za-z0-9_-]{22,80}$'};
+const handleId = {type:'string',pattern:'^sg_[A-Za-z0-9_-]{22,80}$',
+  description:'The handle an earlier offer returned. Leave it out on a first offer: Dalan returns one to keep.'};
+// Refusal text for a value that fails a schema pattern, by schema; kept out of the schema so clients see only standard keywords.
+const patternMessages = new Map([[handleId, 'is not a handle Dalan returned (sg_ and 22-80 letters, digits, _ or -). Leave subagent_id out on a first offer: Dalan returns one to keep.']]);
 const nativePolicy = {type:'boolean',description:'Refuse ordinary work if native MCP Tasks semantics are required.'};
 const workIdProps = {subagent_id:handleId,request_id:requestId};
 const localSelectionProps = {
@@ -136,8 +140,8 @@ const continuingAssignment = {
     objective:{type:'string'},stop_rule:{type:'string'},
     inputs:{type:'array',items:{type:'object',properties:{github_repo:{type:'string'},
       base_sha:{type:'string'},head_sha:{type:'string'}}}},
-    scope_paths:{type:'array',items:{type:'string'}},read_paths:{type:'array',items:{type:'string'}},
-    output_paths:{type:'array',items:{type:'string'}},valid_until:{type:'string'},
+    scope_paths:{type:'array',items:{type:'string'},description:'Leave out for a repository change: the worker can then read the whole repository (secret files withheld) and the change\'s tests run. Naming existing files or directories at base_sha here limits what the worker may read or change and turns those tests off; to limit which files change, say so in the brief. A new file is not allowed here.'},read_paths:{type:'array',items:{type:'string'}},
+    output_paths:{type:'array',items:{type:'string'},description:'NEW files a build may create (exact repository-relative file paths, at most 10; no directories). Use this, not scope_paths, for a file that does not exist yet.'},valid_until:{type:'string'},
   },
 };
 const continuingDestination={destination_revision:{type:'string',pattern:'^sha256:[a-f0-9]{64}$',
@@ -195,7 +199,7 @@ function validate(tool, args) {
       : spec.type === 'integer' ? !Number.isInteger(value) : spec.type === 'array' ? !Array.isArray(value) : typeof value !== spec.type) throw fail(`argument "${key}" must be ${spec.type === 'object' ? 'an object' : `a ${spec.type}`}`);
     if (spec.type === 'array' && value.some(item => typeof item !== 'string' || !item || item.includes(',') || item.includes('\u0000'))) throw fail(`argument "${key}" must contain nonempty capability names`);
     if (spec.enum && !spec.enum.includes(value)) throw fail(`argument "${key}" must be one of ${spec.enum.join(', ')}`);
-    if (spec.pattern && !new RegExp(spec.pattern).test(value)) throw fail(`argument "${key}" is not a valid request id (8-128 letters, digits, _ or -; cannot start with a dash)`);
+    if (spec.pattern && !new RegExp(spec.pattern).test(value)) throw fail(`argument "${key}" ${patternMessages.get(spec) ?? 'is not a valid request id (8-128 letters, digits, _ or -; cannot start with a dash)'}`);
     if (spec.type === 'string' && value.startsWith('--')) throw fail(`argument "${key}" must not start with --`);
   }
   return args;
@@ -208,17 +212,24 @@ function runCli(args, { input, timeoutMs = 60_000, env = process.env, signal } =
     let child;
     try { child = spawn(process.execPath, [CLI, ...args, '--json'], { env, stdio: ['pipe', 'pipe', 'pipe'] }); }
     catch { resolve({ code: null, termination: 'exec_failed' }); return; }
-    let stdout = '', stderr = '', done = false;
+    let stdout = '', stderr = '', done = false, timedOut = false, closeTimer;
+    const onStdout = chunk => { stdout += chunk; };
+    const onStderr = chunk => { stderr += chunk; };
     const abort=()=>{finish({code:null,termination:'aborted'});child.kill('SIGTERM');};
-    const finish = value => { if (!done) { done = true; clearTimeout(timer); signal?.removeEventListener('abort',abort); resolve(value); } };
+    const finish = value => {
+      if(done) return;
+      done=true;clearTimeout(timer);clearTimeout(closeTimer);signal?.removeEventListener('abort',abort);
+      child.stdout.off('data',onStdout);child.stderr.off('data',onStderr);resolve(value);
+    };
     const timer = setTimeout(() => {
-      finish({ code: null, termination: 'deadline', timeoutMs });
-      child.kill('SIGKILL');
+      timedOut=true;
+      try { child.kill('SIGKILL'); } catch { /* Wait briefly for the stream close. */ }
+      if(!done) closeTimer=setTimeout(()=>finish({code:null,termination:'deadline',timeoutMs,stdout,stderr}),1500);
     }, timeoutMs);
-    child.stdout.on('data', chunk => { stdout += chunk; });
-    child.stderr.on('data', chunk => { stderr += chunk; });
-    child.on('error', () => finish({ code: null, termination: 'exec_failed' }));
-    child.on('close', (code, signal) => finish({ code, signal, stdout, stderr }));
+    child.stdout.on('data', onStdout);
+    child.stderr.on('data', onStderr);
+    child.on('error', () => { if(!timedOut) finish({code:null,termination:'exec_failed'}); });
+    child.on('close', (code, signal) => finish({code,signal,stdout,stderr,...(timedOut?{termination:'deadline',timeoutMs}:{})}));
     child.stdin.on('error', () => {});
     signal?.addEventListener('abort',abort,{once:true});
     if(signal?.aborted)abort();else child.stdin.end(input ?? '');
@@ -235,13 +246,13 @@ export function cliError(run, label, requestId) {
   const context={action:label,requestId,mutation};
   if(run.termination==='aborted')return {isError:true,value:{code:'wait_interrupted',request_id:requestId,
     status:'pending',cancellation_requested:false,error:'Only this wait was interrupted. Recover the original Dalan request.'}};
-  if (run.termination === 'deadline') {
+  const body=(run.code===null&&run.termination!=='deadline')?undefined:lastJsonLine(run.stderr??'')??lastJsonLine(run.stdout??'');
+  if (run.termination === 'deadline' && (!mutation || !body)) {
     return { isError: true, value: { ...requesterTransportFields(context), code:'cli_deadline', error:`dalan ${label} did not answer within ${Math.round(run.timeoutMs / 1000)}s`, retryable: !mutation } };
   }
   if (run.termination === 'exec_failed') {
     return { isError: true, value: { ...requesterTransportFields(context,{mayHaveReachedBridge:false}), code:'cli_exec_failed', retryable: false } };
   }
-  const body = run.code === null ? undefined : lastJsonLine(run.stderr) ?? lastJsonLine(run.stdout);
   if (body) {
     const advice=safeRequesterAdvice(body.requester_advice);
     if(advice.some(item=>item.code==='owner_access_unavailable'))
@@ -320,7 +331,10 @@ function normalizedAssignment(args) {
   return assignment;
 }
 
-async function submit(args, extraFlags = [], {forecast = false} = {}) {
+async function submit(rawArgs, extraFlags = [], {forecast = false} = {}) {
+  let args = rawArgs, filled = [];
+  try { ({ args, filled } = await completeRequest(rawArgs)); }
+  catch (e) { return { isError: true, value: { error: e.message, code: e.code ?? 'request_incomplete', request_certainty: 'not_sent' } }; }
   const assignment = normalizedAssignment(args);
   const flags = [...extraFlags, ...(forecast ? ['--dry-run'] : [])];
   if (args.worker) flags.push('--worker', args.worker);
@@ -331,7 +345,7 @@ async function submit(args, extraFlags = [], {forecast = false} = {}) {
   const run = await runCli(['submit', '--stdin', ...flags], { input: JSON.stringify(assignment) });
   const value = run.code === null ? undefined : parseJson(run.stdout);
   // A dry run exits non-zero for clarify, reject and defer but still prints the verdict on stdout.
-  if (value !== undefined) return { value: projectAnswer(forecast ? forecastAnswer(value) : { ...value, next: SUBMIT_NEXT }), isError: run.code !== 0 && (value.verdict ? value.verdict !== 'admissible' : true) };
+  if (value !== undefined) return { value: { ...projectAnswer(forecast ? forecastAnswer(value) : { ...value, next: SUBMIT_NEXT }), ...(filled.length ? { filled_in: filled } : {}) }, isError: run.code !== 0 && (value.verdict ? value.verdict !== 'admissible' : true) };
   const error = cliError(run, forecast || args.dry_run ? 'forecast' : 'submit', assignment.request_id);
   if (error.value !== undefined) error.value = projectAnswer(forecast && error.value.verdict ? forecastAnswer(error.value) : error.value);
   return error;
@@ -421,6 +435,7 @@ function localWorkLink() {
   return {
     call:(route,options)=>adminRequest(socket,route,options),
     credential:handle=>ownerToken(readOrCreateSecret(secretFile),'ordinary-stdio-work:'+handle),
+    homeCredential:requestId=>ownerToken(readOrCreateSecret(secretFile),requestId),
     remember:(id,token)=>rememberContinuingReceipt(path.join(dataDir,'receipts'),id,token),
     capture:(selection,maxBytes)=>{
       const root=process.env.DALAN_REQUESTER_CONTEXT_ROOT;
@@ -431,7 +446,41 @@ function localWorkLink() {
     },
   };
 }
-export function createRequesterWorkRoute({call, credential, capture, remember}) {
+// An offer that names repo at the top level and repeats exactly that repository, with no commit, as its only input means the
+// shorthand: the input adds nothing, so it is dropped rather than refused (an agent sent this shape in the 12-08 acceptance run).
+export function withoutRepeatedRepository(args) {
+  const inputs = args?.assignment?.inputs;
+  if (typeof args?.repo !== 'string' || !Array.isArray(inputs) || inputs.length !== 1 || !isRecord(inputs[0])) return args;
+  const keys = Object.keys(inputs[0]);
+  if (keys.length !== 1 || keys[0] !== 'github_repo' || inputs[0].github_repo !== args.repo) return args;
+  return {...args, assignment: {...args.assignment, inputs: []}};
+}
+export function workOfferRepositoryRefusal(args) {
+  const assignment = args.assignment;
+  if (!isRecord(assignment)) return null;
+  const hint = 'Put github_repo, base_sha and, if different, head_sha together in one assignment.inputs entry.';
+  const refused = (code, message, fix) => ({code, error: message + ' This offer was not sent.', fix,
+    request_certainty:'not_sent', selected_worker:null});
+  // repo and base belong beside the assignment; inside it they name nothing and the bridge would refuse a job with no repository.
+  if (assignment.repo !== undefined || assignment.base !== undefined)
+    return refused('invalid_repository_inputs','repo and base are top-level arguments of this tool, not assignment fields.','Move repo (and base, if any) out of assignment to the top level and keep assignment.inputs [].');
+  const inputs = assignment.inputs;
+  const hasAlias = args.repo !== undefined || args.base !== undefined;
+  const hasRepo = Array.isArray(inputs) && inputs.some(input=>input?.github_repo !== undefined);
+  const hasPinParts = Array.isArray(inputs) && inputs.some(input=>input?.base_sha !== undefined || input?.head_sha !== undefined);
+  const hasPaths = ['scope_paths','read_paths','output_paths'].some(key=>Array.isArray(assignment[key])&&assignment[key].length);
+  if (hasRepo && inputs.length > 1)
+    return refused('multiple_repository_inputs','Dalan accepts one repository input per job.','Split the work into separate jobs or choose one repository.');
+  // A repo without a base names its default branch, which the requester defaults resolve; a base alone names nothing.
+  if (hasAlias && (args.repo === undefined || !Array.isArray(inputs) || inputs.length))
+    return refused('invalid_repository_inputs','Repository shorthand needs repo, an optional base and an empty assignment.inputs.',hint);
+  // A repository without a base, and a pinned job without scope_paths, are completed by the requester defaults.
+  if (!hasAlias && (hasPinParts || hasPaths) && !hasRepo)
+    return refused('invalid_repository_inputs','Repository work needs a repository and base commit in the same input.',hint);
+  return null;
+}
+
+export function createRequesterWorkRoute({call, credential, homeCredential, capture, remember, complete=completeRequest}) {
   const unavailable=(code,message)=>({kind:'work_error',code,message});
   const esc=encodeURIComponent;
   function receiptStatus(id,token) {
@@ -441,6 +490,20 @@ export function createRequesterWorkRoute({call, credential, capture, remember}) 
   }
   const ownerUnsupported=()=>unavailable('owner_work_capability_unavailable','The local bridge does not expose the continuing work owner capability. No fallback was used.');
   function send(route,token,method='GET',payload) {return call(route,{method,token,payload});}
+  // Another lane of the same owner may have submitted this job under a
+  // different derivation of the home secret; on an owner refusal, retry once
+  // with the home derivation for this request. The holder records which
+  // token the bridge accepted, so a saved receipt carries a usable token.
+  async function sendOwner(work,route,token,method,payload,holder) {
+    try { const value=await send(route,token,method,payload); if(holder)holder.token=token; return value; }
+    catch(e) {
+      if(e?.owner_access_unavailable!==true||typeof homeCredential!=='function'||!work) throw e;
+      const homeToken=homeCredential(work);
+      const value=await send(route,homeToken,method,payload);
+      if(holder)holder.token=homeToken;
+      return value;
+    }
+  }
   async function history(handle,token,after=0,allowMissing=false) {
     if(!Number.isSafeInteger(after)||after<0) throw fail('after must be a non-negative safe integer');
     try {
@@ -458,11 +521,26 @@ export function createRequesterWorkRoute({call, credential, capture, remember}) 
       throw e;
     }
   }
-  return async (name,args) => {
+  return async (name,rawArgs) => {
     let mutationSent=false;
     let pendingOffer=null;
     const correcting=name==='dalan_work_correct';
+    let args=rawArgs, filled=[];
     try {
+      // Selected-local-context implementation already has a stricter pre-I/O
+      // validator with stable refusal codes. Keep checking raw shorthand here
+      // because normalization would otherwise discard its original shape.
+      const selectedImplementation=rawArgs.assignment?.execution_scope==='implementation'&&
+        (rawArgs.local_context_file!==undefined||rawArgs.require_local_context===true);
+      if(name==='dalan_work_offer') rawArgs=withoutRepeatedRepository(rawArgs);
+      if(name==='dalan_work_offer'&&(!selectedImplementation||rawArgs.repo!==undefined||rawArgs.base!==undefined)) {
+        const refusal=workOfferRepositoryRefusal(rawArgs);
+        if(refusal) return asResult({isError:true,value:refusal});
+      }
+      if(rawArgs.assignment!==undefined&&(name==='dalan_work_offer'||name==='dalan_work_follow'||correcting)) {
+        try { ({args,filled}=await complete(rawArgs)); }
+        catch(e) { throw unavailable(e?.code==='invalid_repo'||e?.code==='invalid_base'||e?.code==='base_unresolved'?e.code:'request_incomplete',String(e?.message??e).slice(0,300)+' No request was submitted.'); }
+      }
       let a=args.assignment===undefined?null:normalizedAssignment(args);
       if(a&&!new RegExp(requestId.pattern).test(a.request_id??'')) throw fail('assignment requires a valid request_id');
       if(a&&(a.protocol!==undefined||a.routing!==undefined)) throw fail('continuing work requires an ordinary assignment');
@@ -535,6 +613,8 @@ export function createRequesterWorkRoute({call, credential, capture, remember}) 
           ...(args.priority_class==='background'?{background:true}:{}),
           ...(args.requirements?{required_capabilities:args.requirements}:{}),
           continuing_worker_selection:true,...(args.destination_revision?{destination_revision:args.destination_revision}:{}),
+          // A plain request (defaults filled for implementation work) asks for the usual landing: the owner's tools open a PR for it.
+          ...(name==='dalan_work_offer'&&!correcting&&filled.length&&a.execution_scope==='implementation'?{meta:{objective_key:'plain-request'}}:{}),
           ...(correcting?{revises:{prior_id:prior,prior_token:token,withdraw_prior:true,require_active_prior:true}}
             :prior?{follows:{prior_id:prior,prior_token:token}}:{})};
         pendingOffer={subagent_id:handle,request_id:a.request_id};
@@ -544,28 +624,36 @@ export function createRequesterWorkRoute({call, credential, capture, remember}) 
           (correcting&&(reply.withdraw_prior!==true||reply.require_active_prior!==true))) {
           throw unavailable('work_receipt_unconfirmed','The bridge did not return the matching work receipt. Recover the original request ID before retrying.');
         }
-        return asResult({value:{...pick(reply,['subagent_id','request_id','status','duplicate','admission']),selected_worker:reply.selected_worker??null,...(correcting?{prior_request_id:prior,withdraw_prior:true,require_active_prior:true}:{}),...receiptStatus(a.request_id,token)}});
+        return asResult({value:{...pick(reply,['subagent_id','request_id','status','duplicate','admission']),selected_worker:reply.selected_worker??null,...(filled.length?{filled_in:filled}:{}),...(correcting?{prior_request_id:prior,withdraw_prior:true,require_active_prior:true}:{}),...receiptStatus(a.request_id,token)}});
       }
       if(name==='dalan_work_recover'&&args.request_id===undefined) {
         const result=await history(handle,token,args.after);
         return asResult({value:result,allowOwnerExact:true,ownerHistory:true});
       }
-      const work=args.request_id, suffix='?id='+esc(work);
+      const work=args.request_id, suffix='?id='+esc(work), holder={token};
       if(name==='dalan_work_recover') {
-        const result=await send('/get'+suffix+'&peek=1',token);
-        if(result?.request_id!==work||result.subagent_id!==handle)
+        let result;
+        try { result=await sendOwner(work,'/get'+suffix+'&peek=1&subagent_id='+esc(handle),token,'GET',undefined,holder); }
+        catch(e) {
+          // The bridge says no job has this ID (to a caller proving this owner): the
+          // offer never landed, so the identical offer with the same ID is safe.
+          if(e?.code!=='unknown_request') throw e;
+          return asResult({value:{request_id:work,subagent_id:handle,status:'not_found',request_certainty:'absent',
+            requester_advice:[adviceFor('unknown_request')]}});
+        }
+        if(result?.request_id!==work||(holder.token===token&&result.subagent_id!==handle))
           throw unavailable('work_receipt_unconfirmed','The owner reply did not identify the original request and subagent.');
         const advice=safeRequesterAdvice(result.requester_advice);
         const readable=advice.length?advice:lifecycleAdvice(result);
         return asResult({allowOwnerExact:true,value:{...pick(result,['request_id','status','report','progress','selected_worker','offer','worker_runs','checks','artifacts','owner_report_exact']),
-          subagent_id:handle,...(readable.length?{requester_advice:readable}:{}),...receiptStatus(work,token)}});
+          subagent_id:result.subagent_id??handle,...(readable.length?{requester_advice:readable}:{}),...receiptStatus(work,holder.token)}});
       }
       if(name==='dalan_work_artifact') {
         const reject = () => unavailable('work_artifact_unavailable','This sealed artifact could not be verified for the requested work.');
         let view;
-        try { view=await send('/get'+suffix+'&peek=1',token); }
+        try { view=await sendOwner(work,'/get'+suffix+'&peek=1',token,'GET',undefined,holder); }
         catch { throw reject(); }
-        if(view?.request_id!==work||view.subagent_id!==handle)throw reject();
+        if(view?.request_id!==work||(holder.token===token&&view.subagent_id!==handle))throw reject();
         const id=args.artifact_id;
         const matches=Array.isArray(view.artifacts)?view.artifacts.filter(row=>row?.id===id||row?.artifact_id===id):[];
         if(matches.length!==1)throw reject();
@@ -573,7 +661,7 @@ export function createRequesterWorkRoute({call, credential, capture, remember}) 
         if(typeof sha256!=='string'||!/^[a-f0-9]{64}$/.test(sha256)||
           !Number.isSafeInteger(size)||size<0||size>MCP_ARTIFACT_MAX_BYTES)throw reject();
         let body;
-        try {body=await call('/artifact?id='+esc(id),{method:'GET',token,
+        try {body=await call('/artifact?id='+esc(id),{method:'GET',token:holder.token,
           responseType:'artifact',maxResponseBytes:MCP_ARTIFACT_MAX_BYTES});}
         catch {throw reject();}
         if(!Buffer.isBuffer(body?.bytes)||body.bytes.length!==size||body.sha256!==sha256||
@@ -584,17 +672,17 @@ export function createRequesterWorkRoute({call, credential, capture, remember}) 
           blob:body.bytes.toString('base64'),
         }}]};
       }
-      if(name==='dalan_work_questions') return asResult({value:await send('/questions'+suffix,token)});
+      if(name==='dalan_work_questions') return asResult({value:await sendOwner(work,'/questions'+suffix,token,'GET',undefined,holder)});
       if(name==='dalan_work_answer') {
         if(!args.text.trim()||Buffer.byteLength(args.text)>MAX_ANSWER_BYTES||args.text.includes('\0')) throw fail('invalid clarification text');
         mutationSent=true;
-        return asResult({value:await send('/answer',token,'POST',{id:work,question_id:args.question_id,text:args.text})});
+        return asResult({value:await sendOwner(work,'/answer',token,'POST',{id:work,question_id:args.question_id,text:args.text},holder)});
       }
       if(name==='dalan_work_withdraw') {
-        const view=await send('/get'+suffix+'&peek=1',token);
+        const view=await sendOwner(work,'/get'+suffix+'&peek=1',token,'GET',undefined,holder);
         if(view?.request_id!==work||!isRecord(view.offer)) throw ownerUnsupported();
         mutationSent=true;
-        const result=await send('/cancel-if-queued',token,'POST',{id:work,command_key:args.command_key});
+        const result=await sendOwner(work,'/cancel-if-queued',token,'POST',{id:work,command_key:args.command_key},holder);
         if(result?.request_id!==work||!['withdrawn_while_queued','already_accepted','already_terminal','acceptance_unresolved'].includes(result.disposition))
           throw unavailable('work_receipt_unconfirmed','Withdrawal did not return an exact matching disposition. Check the original request before retrying.');
         return asResult({value:result});

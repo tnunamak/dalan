@@ -303,7 +303,7 @@ try {
       if (args[1] === 'show-environment') return { status: 0, stdout: '', stderr: '' };
       return { status: null, signal: 'SIGTERM', error: new Error('fixture stop timeout') };
     },
-  }), /fixture stop timeout/);
+  }), /disable --now .* could not run \(spawn_failed\)/, 'a failed stop reports the command and a code, never the raw error text');
   assert.deepEqual(failedStopCalls.map(args => args[1]), ['show-environment', 'disable'], 'unconfirmed stop never reaches reload');
   assert.deepEqual(contentsBeforeStop(), unitsBeforeStop);
   assert.equal(fs.readFileSync(receiptFile, 'utf8'), receiptBeforeStop);

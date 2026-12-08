@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Deterministic review reproductions: isolated adapters and a controllable admin socket, never the live service.
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import http from 'node:http';
 import { spawn, spawnSync } from 'node:child_process';
 import { chmodSync, mkdtempSync } from 'node:fs';
@@ -584,7 +585,7 @@ registerCase(18, async () => fixture(async f => {
   assert.equal((await f.state(sid)).pending.rid,'review_cancel_outage');
 }));
 // Worker questions must never end the child turn, and an answer must reach only a live, unanswered question.
-const questionFixture = (f, rid, questions, { onAnswer, onSubmit } = {}) => {
+const questionFixture = (f, rid, questions, { onAnswer, onSubmit, onWait, waitStatus = 'question' } = {}) => {
   const answers = [];
   f.hook(async ({ url, res, json, body }) => {
     const row = f.rows.get(rid);
@@ -593,7 +594,8 @@ const questionFixture = (f, rid, questions, { onAnswer, onSubmit } = {}) => {
     if (url.pathname === '/answer') { answers.push(body); if (onAnswer) return onAnswer({ res, json, body }); json(res, { answered: true }); return true; }
     if (url.pathname === '/wait' && row && row.status !== 'finished') {
       if (row.status === 'queued') Object.assign(row, { status: 'claimed', claim: activeQuestionClaim });
-      await sleep(20); json(res, { status: 'question' }); return true;
+      const status = onWait ? await onWait() : (await sleep(20), waitStatus);
+      json(res, { status: row.status === 'finished' ? 'finished' : status }); return true;
     }
     return false;
   });
@@ -863,7 +865,17 @@ registerCase(34, async () => fixture(async f => {
 // A client without this optional request may answer with JSON-RPC method-not-found.
 const unsupportedQuestion = (rid, code, label) => async () => fixture(async f => {
   const qid = 'manual', qtext = 'Which format?';
-  const answers = questionFixture(f, rid, () => [{ question_id: qid, text: qtext, purpose: 'clarification' }]);
+  const laterWait=deferred(), finishWait=deferred();
+  let waits=0;
+  const answers = questionFixture(f, rid, () => [{ question_id: qid, text: qtext, purpose: 'clarification' }], {
+    onWait: code === -32601 ? undefined : async () => {
+      if (++waits === 1) return 'question';
+      if (waits === 2) return 'timeout';
+      laterWait.resolve();
+      await finishWait.promise;
+      return 'timeout';
+    },
+  });
   const child = spawn(process.execPath, [fileURLToPath(new URL('../bin/dot-acp-agent.mjs', import.meta.url))], {
     env: { ...process.env, HOME: f.home, DALAN_HOME: f.home, DOT_ACP_SOCKET: f.socket,
       DOT_ACP_SECRET_FILE: join(f.home,'secret'), DOT_ACP_STATE_DIR: join(f.home,'state'),
@@ -903,13 +915,17 @@ const unsupportedQuestion = (rid, code, label) => async () => fixture(async f =>
     if (code === -32601) assert.match(wording, /this client cannot ask question/);
     else assert.match(wording, /asking failed \(Internal error\)/);
     assert.match(questions[0].params.message, new RegExp(`${rid}.*manual[\\s\\S]*Which format\\?`));
-    await sleep(150);
-    assert.equal(questions.length, 1);
+    if (code === -32601) await sleep(150);
+    else await bounded(laterWait.promise);
+    assert.equal(questions.length, code === -32601 ? 1 : 2);
+    assert.equal(hint().length, 1, 'retry does not repeat fallback advice');
     assert.equal(answers.length, 0);
     f.finish(rid, 'FALLBACK RESULT');
+    finishWait.resolve();
     await waitFor(() => result(12), 'terminal prompt result');
     assert.equal(result(12).result?.stopReason, 'end_turn');
   } finally {
+    finishWait.resolve();
     child.kill('SIGKILL');
     await bounded(exited);
   }
@@ -1748,6 +1764,270 @@ registerCase(116, async () => fixture(async f => {
 }));
 
 cases.set(108, () => import('./acp-malformed-clarification-accept-test.mjs'));
+
+registerCase(111, async () => fixture(async f => {
+  const rid = 'review_q_saved_during_timeout';
+  const dir = join(f.home, 'state', 'answers', rid + '.answers');
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(dir, 'kept.json'), JSON.stringify({ v: 1, job: rid, question_id: 'kept', key: 'answer:kept', text: 'SAVED', expected_revision: null, state: 'prepared' }) + '\n', { mode: 0o600 });
+  let confirmed = false, a = null, asksBeforeSaved = null;
+  const answers = questionFixture(f, rid, () => [
+    { question_id: 'kept', text: 'Kept?', purpose: 'clarification', ...(confirmed ? { answer: 'SAVED', answered_at: 'fixture' } : {}) },
+    { question_id: 'fresh', text: 'Not yet presented?', purpose: 'clarification' },
+  ], {
+    waitStatus: 'timeout',
+    // The fresh question may be asked later in the turn; the saved answer must go out before anything is asked.
+    onAnswer: ({ res, json }) => { asksBeforeSaved ??= a.requests.length; confirmed = true; json(res, { answered: true }); return true; },
+  });
+  a = await f.adapter(); const sid = (await a.newSession(f.cwd)).sessionId;
+  const pending = a.prompt(sid, '[dot-decision:' + rid + ']\nRecover a saved answer during a quiet wait.');
+  await waitFor(() => answers.length === 1, 'saved answer delivered without a question event');
+  assert.equal(answers[0].text, 'SAVED');
+  assert.equal(asksBeforeSaved, 0, 'quiet recovery never elicits a new answer');
+  f.finish(rid, 'SAVED RESULT');
+  // The fresh question may already have been put to the parent; decline it so the turn can end.
+  const declined = new Set(), decline = setInterval(() => {
+    for (const r of a.requests) if (!declined.has(r.id)) { declined.add(r.id); a.respond(r.id, { action: 'decline' }); }
+  }, 20);
+  try { assert.equal((await bounded(pending)).result?.stopReason, 'end_turn'); } finally { clearInterval(decline); }
+}));
+
+for (const [finding, shape] of [[109, 'missing'], [110, 'cancelled']]) {
+  registerCase(finding, async () => fixture(async f => {
+    let submits = 0, allowSubmit = false;
+    f.hook(async ({url, res, json, body, rid}) => {
+      if (url.pathname !== '/submit') return false;
+      submits++;
+      if (allowSubmit) return false;
+      if (shape === 'cancelled' && submits === 3)
+        f.rows.set(rid, {assignment: body.assignment, status:'cancelled'});
+      json(res, {error:'request_id conflict'}, 409);
+      return true;
+    });
+    const root = 'review_definite_conflict_' + shape;
+    const a = await f.adapter(), sid = (await a.newSession(f.cwd)).sessionId;
+    const brief = '[dot-decision:' + root + ']\nKnown no live work after submit conflict.';
+    const first = await bounded(a.prompt(sid, brief));
+    assert.match(first.error?.message ?? '', /conflict persisted after the submit retry budget/);
+    assert.equal(submits, 3);
+    assert.equal((await f.state(sid))?.pending ?? null, null);
+    allowSubmit = true;
+    const second = a.prompt(sid, brief);
+    const next = bridge.attemptId(root, shape === 'cancelled' ? 2 : 1);
+    await waitFor(() => f.rows.has(next), 'fresh submit after definitive conflict');
+    assert.equal(submits, 4);
+    f.finish(next, 'AFRESH RESULT');
+    assert.equal((await bounded(second)).result?.stopReason, 'end_turn');
+  }));
+}
+
+registerCase(117, async () => fixture(async f => {
+  const rid = 'review_conflicting_owner_row';
+  const next = 'review_after_owner_conflict';
+  const winnerBrief = 'The other session won this request ID.';
+  f.hook(async ({url, res, json, body, rid: requestId}) => {
+    if (url.pathname !== '/submit' || requestId !== rid) return false;
+    // The owner's competing row is committed after our empty read and before this submit.
+    const {acp_brief_hash: _loserHash, ...assignment} = body.assignment;
+    f.rows.set(rid, {assignment: {...assignment, brief: winnerBrief}, status:'queued'});
+    json(res, {error:'request_id conflict'}, 409);
+    return true;
+  });
+  const a = await f.adapter(), sid = (await a.newSession(f.cwd)).sessionId;
+  const first = await bounded(a.prompt(sid, '[dot-decision:' + rid + ']\nLosing brief.'));
+  assert.match(first.error?.message ?? '', /already used with a different brief/);
+  assert.equal((await f.state(sid))?.pending ?? null, null,
+    'a definitive competing row does not leave the losing intent in the session');
+  assert.equal(f.rows.get(rid).assignment.brief, winnerBrief);
+  const follow = a.prompt(sid, '[dot-decision:' + next + ']\nIndependent work.');
+  await waitFor(() => f.rows.has(next), 'new unrelated submission');
+  f.finish(next, 'NEXT RESULT');
+  assert.equal((await bounded(follow)).result?.stopReason, 'end_turn');
+  assert.equal(f.rows.get(rid).status, 'queued', 'the competing row remains untouched');
+}));
+
+registerCase(118, async () => fixture(async f => {
+  const rid = 'review_observation_build', artifactId = 'art_review_observation';
+  const interrupted = 'review_observation_interrupted', next = 'review_observation_next';
+  const target = 'review-patch.txt';
+  const patch = Buffer.from('diff --git a/' + target + ' b/' + target + '\n--- a/' + target +
+    '\n+++ b/' + target + '\n@@ -1 +1 @@\n-before\n+after\n');
+  const hex = createHash('sha256').update(patch).digest('hex');
+  const initialized = spawnSync('git', ['-C', f.cwd, 'init', '-q'], { encoding:'utf8' });
+  assert.equal(initialized.status, 0, initialized.stderr);
+  await writeFile(join(f.cwd, target), 'after\n');
+  const alreadyPresent = spawnSync('git', ['-C', f.cwd, 'apply', '--reverse', '--check'], {input:patch, encoding:'utf8'});
+  assert.equal(alreadyPresent.status, 0, alreadyPresent.stderr);
+  const entered = deferred(), release = deferred();
+  let artifactReads = 0;
+  f.hook(async ({url, res, rid: requestId}) => {
+    if (url.pathname.includes('artifact')) {
+      artifactReads++;
+      res.writeHead(200, {'content-type':'application/octet-stream', 'x-artifact-sha256':hex});
+      res.end(patch);
+      return true;
+    }
+    if (url.pathname === '/get' && requestId === interrupted) {
+      entered.resolve();
+      await release.promise;
+    }
+    return false;
+  });
+  const a = await f.adapter(), sid = (await a.newSession(f.cwd)).sessionId;
+  const stateDir = join(f.home, 'state');
+  await mkdir(stateDir, { recursive:true });
+  await writeFile(join(stateDir, sid + '.json'), JSON.stringify({
+    id:sid, cwd:f.cwd, pending:null, builds:[{ rid, artifact_id:artifactId, observed:false }], completed:[],
+  }), {mode:0o600});
+  const first = a.prompt(sid, '[dot-decision:' + interrupted + ']\nPause before the observation flush.');
+  const notice = 'patch for ' + rid + ' matches the working tree';
+  try {
+    await bounded(entered.promise);
+    assert.equal(artifactReads, 1, 'exact patch was fetched before the blocked acquire');
+    a.cancel(sid, {dalanControl:{intent:'interrupt_wait'}});
+    assert.equal((await bounded(first)).result?.stopReason, 'cancelled');
+    assert.ok(!a.rawText('agent_message_chunk').includes(notice));
+    assert.deepEqual((await f.state(sid))?.builds.map(item => item.rid), [rid],
+      'interrupted turn must not retire an unobserved notice');
+  } finally {
+    release.resolve();
+  }
+  const following = a.prompt(sid, '[dot-decision:' + next + ']\nResume after interruption.');
+  await waitFor(() => f.rows.has(next), 'next acquisition');
+  f.finish(next, 'FOLLOWING RESULT');
+  assert.equal((await bounded(following)).result?.stopReason, 'end_turn');
+  assert.equal(a.rawText('agent_message_chunk').split(notice).length - 1, 1);
+  assert.equal(artifactReads, 2, 'the next turn rediscovered the pending notice');
+  assert.deepEqual((await f.state(sid))?.builds, []);
+}));
+
+registerCase(313, async () => fixture(async f => {
+  let submits = 0, allowSubmit = false;
+  f.hook(async ({ url, res, json }) => {
+    if (url.pathname !== '/submit') return false;
+    submits++;
+    if (allowSubmit) return false;
+    json(res, { error: 'request_id conflict' }, 409);
+    return true;
+  });
+  const a = await f.adapter({ DOT_ACP_RESTART_RETRY_MS: '0' });
+  const sid = (await a.newSession(f.cwd)).sessionId;
+  const rid = 'review_conflict_norow';
+  const first = await bounded(a.prompt(sid, `[dot-decision:${rid}]\nConflicting request, no row`), 5000);
+  assert.equal(first.error?.code, -32000);
+  assert.match(first.error?.message ?? '', /conflict persisted after the submit retry budget/);
+  assert.equal(submits, 3, 'one initial submit and two retries');
+  allowSubmit = true;
+  const second = a.prompt(sid, `[dot-decision:${rid}]\nConflicting request, no row`);
+  await waitFor(() => f.rows.has(rid), 'second prompt submits afresh');
+  assert.equal(submits, 4, 'second prompt submits once more');
+  f.finish(rid, 'AFRESH RESULT');
+  assert.equal((await bounded(second)).result?.stopReason, 'end_turn');
+}));
+registerCase(314, async () => fixture(async f => {
+  let submits = 0, allowSubmit = false;
+  f.hook(async ({ url, res, json, body, rid }) => {
+    if (url.pathname !== '/submit') return false;
+    submits++;
+    if (allowSubmit) return false;
+    if (submits === 3) {
+      // The submit landed server-side and was then cancelled, while this side saw only conflicts.
+      f.rows.set(rid, { assignment: body.assignment, status: 'cancelled' });
+    }
+    json(res, { error: 'request_id conflict' }, 409);
+    return true;
+  });
+  const a = await f.adapter({ DOT_ACP_RESTART_RETRY_MS: '0' });
+  const sid = (await a.newSession(f.cwd)).sessionId;
+  const root = 'review_conflict_cancelled';
+  const first = await bounded(a.prompt(sid, `[dot-decision:${root}]\nConflicting request, cancelled row`), 5000);
+  assert.equal(first.error?.code, -32000);
+  assert.match(first.error?.message ?? '', /conflict persisted after the submit retry budget/);
+  assert.equal(submits, 3, 'one initial submit and two retries');
+  allowSubmit = true;
+  const second = a.prompt(sid, `[dot-decision:${root}]\nConflicting request, cancelled row`);
+  await waitFor(() => f.rows.has(`${root}_r2`), 'second prompt submits a fresh attempt');
+  assert.equal(submits, 4, 'second prompt submits once more');
+  f.finish(`${root}_r2`, 'AFRESH RESULT');
+  assert.equal((await bounded(second)).result?.stopReason, 'end_turn');
+}));
+registerCase(315, async () => fixture(async f => {
+  let submits = 0;
+  f.hook(async ({ url }) => { if (url.pathname === '/submit') submits++; return false; });
+  const a = await f.adapter({ DOT_ACP_RESTART_RETRY_MS: '0' });
+  const sid = (await a.newSession(f.cwd)).sessionId;
+  const rid = 'review_conflict_landed';
+  const first = a.prompt(sid, `[dot-decision:${rid}]\nLanded submit keeps its intent`);
+  await waitFor(() => f.rows.has(rid), 'submit lands');
+  assert.equal(submits, 1);
+  f.finish(rid, 'LANDED RESULT');
+  assert.equal((await bounded(first)).result?.stopReason, 'end_turn');
+  const second = await bounded(a.prompt(sid, `[dot-decision:${rid}]\nLanded submit keeps its intent`), 5000);
+  assert.equal(second.result?.stopReason, 'end_turn');
+  assert.equal(submits, 1, 'follow-up prompt must not submit again');
+}));
+registerCase(317, async () => fixture(async f => {
+  const id = 'review_conflict_other_brief';
+  const nextId = 'review_after_other_brief';
+  let sid;
+  let conflicts = 0;
+  f.hook(async ({ url, body, rid, res, json }) => {
+    if (url.pathname !== '/submit' || rid !== id) return false;
+    assert.equal((await f.state(sid))?.pending?.rid, id);
+    const other = { ...body.assignment, brief: 'Different work owned by the existing result' };
+    delete other.acp_brief_hash;
+    f.rows.set(id, { assignment: other, status: 'queued' });
+    conflicts++;
+    json(res, { error: 'request_id conflict' }, 409);
+    return true;
+  });
+  const adapter = await f.adapter({ DOT_ACP_RESTART_RETRY_MS: '0' });
+  sid = (await adapter.newSession(f.cwd)).sessionId;
+  const refusal = await bounded(adapter.prompt(sid, `[dot-decision:${id}]\nConflicting work from this session`));
+  assert.match(refusal.error?.message ?? '', /already used with a different brief/);
+  assert.equal(conflicts, 1);
+  assert.equal((await f.state(sid))?.pending ?? null, null, 'definitive conflict must clear the durable pending intent');
+  assert.equal(f.rows.get(id)?.status, 'queued', 'the winning request is not adopted or cancelled');
+  const second = adapter.prompt(sid, `[dot-decision:${nextId}]\nUnrelated work from this same session`);
+  await waitFor(() => f.rows.has(nextId), 'the same session submits unrelated work after the conflict');
+  f.finish(nextId, 'UNRELATED RESULT');
+  assert.equal((await bounded(second)).result?.stopReason, 'end_turn');
+}));
+
+registerCase(411, async () => fixture(async f => {
+  const rid = 'review_cancel_observations';
+  f.hook(async ({ url, body, res, json }) => {
+    if (url.pathname !== '/submit') return false;
+    f.rows.set(rid, { assignment: body.assignment, status: 'queued' });
+    json(res, { status: 'queued', admission: { start: 'queued', ahead: { count: 3, oldest_age_ms: 240000 } } }); return true;
+  });
+  const a = await f.adapter({ DOT_ACP_CANCEL_BUDGET_MS: '5000' }), sid = (await a.newSession(f.cwd)).sessionId;
+  const prompt = a.prompt(sid, `[dot-decision:${rid}]\nCancel during the admission notice`);
+  await waitFor(() => f.rows.has(rid), 'submitted');
+  await waitFor(() => a.rawText('agent_message_chunk').includes('Admission:'), 'admission notice emitted');
+  a.cancel(sid);
+  assert.equal((await bounded(prompt)).result?.stopReason, 'cancelled');
+  assert.doesNotMatch(a.rawText('agent_message_chunk'), /patch for .* matches the working tree/,
+    'no observation notice after the cancel');
+}));
+registerCase(412, async () => fixture(async f => {
+  const rid = 'review_cancel_expired', entered = deferred(), release = deferred(); let held = false;
+  f.hook(async ({ url }) => {
+    if (url.pathname !== '/get' || f.rows.get(rid)?.status !== 'cancelled') return false;
+    if (!held) { held = true; entered.resolve(); }
+    await release.promise; return false;
+  });
+  const a = await f.adapter({ DOT_ACP_CANCEL_BUDGET_MS: '5000' }), sid = (await a.newSession(f.cwd)).sessionId;
+  const prompt = a.prompt(sid, `[dot-decision:${rid}]\nCancel as the work expires`);
+  await waitFor(() => f.rows.has(rid), 'submitted');
+  const row = f.rows.get(rid); row.status = 'cancelled'; row.cancelled_reason = 'expired';
+  await bounded(entered.promise);
+  a.cancel(sid); release.resolve();
+  assert.equal((await bounded(prompt)).result?.stopReason, 'cancelled');
+  assert.doesNotMatch(a.rawText('agent_thought_chunk'), /expired unclaimed; resubmitting/,
+    'no expiry notice after the cancel');
+  assert.equal(f.rows.has(`${rid}_r2`), false, 'cancelled work is not resubmitted');
+}));
 
 const only = process.argv[2] ? Number(process.argv[2]) : null;
 for (const [finding, test] of cases) {

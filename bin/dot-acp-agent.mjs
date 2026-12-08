@@ -19,6 +19,8 @@ import {
   prepareAssignmentWithContext, correctionRepositoryContext, explicitReadIntent, nativeContinuingHandle, parseNativeFollow, sizeRefusal, withoutNote, Refusal, verdictRefusal, CONTINUE_PROMPT, promptText, isBuild, materializeBuildResult, decideHint, runBuildProseCheck, adminArtifact, withExpectedWait, workerRunEvidenceLines,
 } from '../src/acp-bridge.mjs';
 
+// ACP hosts may reflow the reserved continuation command.
+const isContinuation = text => text.trim().replace(/\s+/g, ' ') === CONTINUE_PROMPT;
 const num = (name, fallback) => { const v = Number(process.env[name]); return Number.isFinite(v) && v > 0 ? v : fallback; };
 const HEARTBEAT_MS = num('DOT_ACP_HEARTBEAT_MS', 30_000);
 const IN_FLIGHT_CAP = num('DOT_ACP_INFLIGHT_CAP', 10);
@@ -229,14 +231,25 @@ async function acquire(s, parsed, ctl) {
   let previewRetries = 0;
   let priorSubmitUncertain = false;
   let conflictExhausted = false;
+  let definitiveConflictRid = null;
   const preparedByAttempt=new Map();
+  const clearDefinitiveConflict = rid => {
+    if (currentTurn(s, ctl) && ctl.pending?.rid === rid && ctl.pending.submission_pending) {
+      ctl.pending = null;
+      publishPending(s, ctl);
+    }
+  };
   for (let attempt = parsed.legacyAttempt ?? 1; attempt <= MAX_ATTEMPTS; attempt++) {
     ctl.abort.signal.throwIfAborted();
     const rid = attemptId(parsed.requestRoot, attempt);
     const row = await readRow(rid, undefined, true);
     if (row) {
       const storedHash = row.assignment.acp_brief_hash ?? sha256(withoutNote(row.assignment.brief ?? ''));
-      if (storedHash !== briefHash) throw new Refusal(`token ${parsed.requestRoot} was already used with a different brief`);
+      if (storedHash !== briefHash) {
+        // A definite conflict plus the competing, owner-readable row means this intent cannot attach.
+        if (definitiveConflictRid === rid && !priorSubmitUncertain) clearDefinitiveConflict(rid);
+        throw new Refusal(`token ${parsed.requestRoot} was already used with a different brief`);
+      }
       assertReadIntent(readIntent,row.assignment);
       if(isKeyedWithdrawal(row,rid)) throw withdrawalRefusal(rid);
       const prepared=preparedByAttempt.get(rid);
@@ -253,7 +266,10 @@ async function acquire(s, parsed, ctl) {
       if (ctl.correction && row.revises?.request_id !== ctl.correction.prior.rid) throw new Refusal('the stored work does not match the requested correction');
       if (ctl.correction && row.status === 'cancelled') throw new Refusal(`correction ${rid} was withdrawn; no new work was submitted`);
       if (row.status === 'cancelled' && !conflictExhausted) continue;
-      if (row.status === 'cancelled') throw new Refusal('request conflict persisted after the submit retry budget', 'adapter_error');
+      if (row.status === 'cancelled') {
+        clearDefinitiveConflict(rid);
+        throw new Refusal('request conflict persisted after the submit retry budget', 'adapter_error');
+      }
       return { root: parsed.requestRoot, rid, attempt, briefHash, admission: attachedAdmission(row),
         ...(row.revises?.request_id ? { revises: row.revises.request_id } : {}),
         ...(expected?{continuing:expected}:{}),...(attachment?{decisionAttachment:attachment}:{}),...(ctl.followup?{follows:ctl.followup.prior}:{}),
@@ -263,6 +279,7 @@ async function acquire(s, parsed, ctl) {
     // On the last conflict still reread once: the same brief may already exist.
     if (conflictExhausted) {
       if(priorSubmitUncertain) throw unconfirmedSubmit();
+      clearDefinitiveConflict(rid);
       throw new Refusal('request conflict persisted after the submit retry budget', 'adapter_error');
     }
     const status = ctl.initialStatus??await call('/status', null);
@@ -342,11 +359,23 @@ async function acquire(s, parsed, ctl) {
           throw new Refusal('The bridge did not confirm the work binding. Recover the original work before retrying.');
         s.continuing=continuing;
       }
-      prepared.admission=admitted.admission??{status:admitted.status??'queued',execution:admitted.execution,submission_warnings:admitted.submission_warnings};
+      prepared.joined=admitted.duplicate===true;
+      if (prepared.joined) {
+        // A replay may return the original admission estimate even if the joined job is now active or done.
+        // Failure to refresh a known successful join must not cause another submit.
+        const current=await readRow(rid,ctl.abort.signal,true).catch(()=>null);
+        const state=current?.status??admitted.status??'queued';
+        prepared.admission=current ? attachedAdmission(current)
+          : { status:state, execution:admitted.execution,
+            ...(state==='queued' ? admitted.admission : {}), submission_warnings:admitted.submission_warnings };
+      } else {
+        prepared.admission=admitted.admission??{status:admitted.status??'queued',execution:admitted.execution,submission_warnings:admitted.submission_warnings};
+      }
       prepared.repositoryContext=withReadScope(prepared.repositoryContext,admitted.repository_scope?.scope_paths,admitted.repository_scope?.file_count);
     }
     catch (e) {
       if (e.message === 'request_id conflict') {
+        if (e.http_status === 409 && !priorSubmitUncertain) definitiveConflictRid = rid;
         if (priorSubmitUncertain || submitRetries >= SUBMIT_RETRIES) conflictExhausted = true;
         else submitRetries++;
         attempt--; continue;
@@ -386,7 +415,7 @@ async function acquire(s, parsed, ctl) {
     return { root: parsed.requestRoot, rid, attempt, briefHash, admission: prepared.admission, validUntil, repositoryContext: prepared.repositoryContext,
       ...(ctl.correction ? { revises:ctl.correction.prior.rid } : {}),
       ...(continuing?{continuing}:{}),...(ctl.followup?{follows:ctl.followup.prior}:{}),
-      expectedWaitLine: withExpectedWait('', status, WORKER, { includeSelf: true }).trimStart(), notes: [], startedAt: Date.now() };
+      expectedWaitLine: prepared.joined ? '' : withExpectedWait('', status, WORKER, { includeSelf: true }).trimStart(), notes: [], startedAt: Date.now() };
   }
   throw new Refusal(`no usable assignment after ${MAX_ATTEMPTS} attempts for ${parsed.requestRoot}`);
 }
@@ -421,15 +450,29 @@ function trackBuild(s, row) {
   if (!isBuild(withoutNote(row.assignment?.brief ?? '')) || !art?.artifact_id || !art.size) return;
   s.builds = [...(s.builds ?? []).filter(b => b.rid !== row.request_id), { rid: row.request_id, artifact_id: art.artifact_id, observed: false }].slice(-MAX_TRACKED_BUILDS);
 }
-async function reportPresentPatches(s, say) {
-  const observed = await detectPresentPatches(s.builds ?? [], s.cwd, {
+async function reportPresentPatches(s, queue) {
+  // The detector marks its input objects. Keep durable records unchanged until the notice is accepted.
+  const builds = (s.builds ?? []).map(build => ({ ...build }));
+  const observed = await detectPresentPatches(builds, s.cwd, {
     fetchPatch: b => adminArtifact(P.socket, b.artifact_id, tokenFor(b.rid)),
     onError: (b, e) => log(`patch observation for ${b.rid} failed: ${e.message}`),
   });
   if (!observed.length) return;
-  s.builds = s.builds.filter(b => !b.observed);
-  saveSession(s);
-  await say('agent_message_chunk', `worker: patch for ${observed.join(', ')} matches the working tree; no owner decision recorded.\n\n`);
+  const noticed = builds.filter(build => observed.includes(build.rid));
+  queue('agent_message_chunk', `worker: patch for ${observed.join(', ')} matches the working tree; no owner decision recorded.\n\n`, noticed);
+}
+
+async function flushPatchObservations(s, ctl, say) {
+  for (const [type, message, noticed] of ctl.observations.splice(0)) {
+    if (ctl.cancelled || !currentTurn(s, ctl)) return;
+    if (!await say(type, message) || !currentTurn(s, ctl)) continue;
+    const builds = s.builds ?? [];
+    const remaining = builds.filter(build => !noticed.some(item => item.rid === build.rid && item.artifact_id === build.artifact_id));
+    if (remaining.length !== builds.length) {
+      s.builds = remaining;
+      saveSession(s);
+    }
+  }
 }
 
 // ---------------------------------------------------------------- the turn
@@ -600,7 +643,7 @@ async function runTurn(s, ctl, text, say, client) {
     if (ctl.pending) {
       // Attached already (a steer, or T3's continuation prompt after a restart): do not submit; report what was not sent.
       const steerText = text.trim();
-      if (!correctionRetry && steerText && steerText !== CONTINUE_PROMPT && sha256(follow?follow.brief:incoming.brief) !== ctl.pending.briefHash && !ctl.pending.notes.includes(steerText.slice(0, 200))) ctl.pending.notes.push(steerText.slice(0, 200));
+      if (!correctionRetry && steerText && !isContinuation(steerText) && sha256(follow?follow.brief:incoming.brief) !== ctl.pending.briefHash && !ctl.pending.notes.includes(steerText.slice(0, 200))) ctl.pending.notes.push(steerText.slice(0, 200));
     } else {
       // An explicit withdrawal may still have landed despite a failed submit reply; clean up only that scoped request.
       try { ctl.pending = await acquire(s, parsed, ctl); }
@@ -633,7 +676,7 @@ async function runTurn(s, ctl, text, say, client) {
     const waitLine = !attached && ctl.pending.expectedWaitLine && !['break', 'no_live_subscription'].includes(admission?.worker_state)
       ? `\n${ctl.pending.expectedWaitLine}` : '';
     await say('agent_message_chunk', `Work ${ctl.pending.rid}${attached ? ': re-attached' : ''}${ctl.correction ? ` corrects ${ctl.correction.prior.rid}` : ''}. Admission: ${line}${contextLine}${waitLine}\n\n`);
-    for (const [type, message] of ctl.observations.splice(0)) await say(type, message);
+    await flushPatchObservations(s, ctl, say);
     // A local interruption leaves the submitted work running. Only a scoped withdrawal changes its authority.
     if (ctl.cancelled) {
       if (ctl.withdrawWork) ctl.cancelDone = Promise.resolve(ctl.cancelDone).then(() => cancelPending(s, ctl));
@@ -642,6 +685,10 @@ async function runTurn(s, ctl, text, say, client) {
     if (ctl.pending.terminal) return {text:ctl.pending.terminal.text};
     const outcome = await waitLoop(s, ctl, say, client);
     if (outcome.expired) {
+      if (ctl.cancelled) {
+        if (ctl.withdrawWork) ctl.cancelDone = Promise.resolve(ctl.cancelDone).then(() => cancelPending(s, ctl));
+        return { cancelled: true };
+      }
       if(ctl.pending.decisionAttachment?.handle)throw new Refusal('The observed decision expired. This session did not submit replacement work.');
       if(ctl.pending.revises) throw refuse(`correction ${ctl.pending.rid} expired before it was claimed`,{failure_type:'expired',failure_type_source:'bridge_observed_transition'});
       if (expiries + 1 >= MAX_EXPIRIES) throw refuse(`assignment ${ctl.pending.rid} expired ${MAX_EXPIRIES} times before the worker claimed it`,{failure_type:'expired',failure_type_source:'bridge_observed_transition'});
@@ -663,6 +710,7 @@ async function heartbeat(s, ctl, say, note = '', signal = ctl.abort.signal) {
   } catch (e) {
     state = Number.isInteger(e.http_status) ? `status unavailable (HTTP ${e.http_status})` : 'bridge unreachable';
   }
+  if (ctl.cancelled) return reply;
   const age = Math.round((Date.now() - ctl.pending.startedAt) / 1000);
   await say('agent_thought_chunk', `worker ${state}, ${age < 120 ? `${age} s` : `${Math.round(age / 60)} min`}${note}\n`);
   return reply;
@@ -674,9 +722,23 @@ async function waitLoop(s, ctl, say, client) {
   let outageSince = null;
   let reportedWaiterConflict = false;
   let breakActive = false;
+  let recoverSavedAnswers = true;
   for (;;) {
     if (ctl.cancelled) return { cancelled: true };
     const signal = ctl.abort.signal;
+    // A saved answer whose reply was lost is sent again before the next wait: at start, and after every question round.
+    if (recoverSavedAnswers && !ctl.pending.decisionAttachment?.handle) {
+      try { await recoverAnswers(s, ctl, say, client); recoverSavedAnswers = false; }
+      catch (error) {
+        if (ctl.cancelled) return { cancelled: true };
+        const message = String(error?.message ?? error);
+        if (ctl.lastQuestionError !== message) {
+          ctl.lastQuestionError = message;
+          await say('agent_message_chunk', 'A saved worker answer is still awaiting delivery; retrying.\n\n');
+        }
+      }
+      if (ctl.cancelled) return { cancelled: true };
+    }
     let r, row, waiting = true;
     try {
       r = await call(`/wait?id=${encodeURIComponent(ctl.pending.rid)}&timeout=${slice}&peek=1`, ctl.pending.rid, { signal });
@@ -714,6 +776,25 @@ async function waitLoop(s, ctl, say, client) {
     await relayProgress(s, ctl, say, row);
     if (ctl.cancelled) return { cancelled: true };
     if (['finished', 'cancelled'].includes(row.status)) r = {status:row.status};
+    const attention = r.status === 'question' || r.status === 'blocker';
+    if (attention || (row.status === 'claimed' && (r.status === 'timeout' || r.status === 'worker_break'))) {
+      // A question never ends the child turn: the job is still open, so report the failure once and try again next round.
+      recoverSavedAnswers = true;
+      try { if(!ctl.pending.decisionAttachment?.handle)await handleQuestions(s, ctl, say, client, r); }
+      catch (error) {
+        if (ctl.cancelled) return { cancelled: true };
+        if (error instanceof acp.RequestError) throw error;
+        const message = String(error?.message ?? error);
+        if (ctl.lastQuestionError !== message) {
+          ctl.lastQuestionError = message;
+          await say('agent_message_chunk', `Work ${ctl.pending.rid}: a worker question could not be handled: ${message} (child turn held; trying again).\n\n`);
+        }
+      }
+      if (attention) {
+        await sleep(Math.min(1000, HEARTBEAT_MS), signal);
+        continue;
+      }
+    }
     if (r.status === 'worker_break') {
       breakActive = true;
       await say('agent_message_chunk', `Work ${ctl.pending.rid}: worker usage break: ${r.notice ?? ''}; expected end: ${r.until ?? r.expected_end ?? 'unknown'}. The child turn remains held.\n\n`);
@@ -735,21 +816,8 @@ async function waitLoop(s, ctl, say, client) {
       // A poll timeout is only a heartbeat. The bridge owns the job's validity window.
       continue;
     }
-    if (r.status === 'question' || r.status === 'blocker') {
-      // A question never ends the child turn: the job is still open, so report the failure once and try again next round.
-      try { if(!ctl.pending.decisionAttachment?.handle)await handleQuestions(s, ctl, say, client, r); }
-      catch (error) {
-        if (ctl.cancelled) return { cancelled: true };
-        if (error instanceof acp.RequestError) throw error;
-        const message = String(error?.message ?? error);
-        if (ctl.lastQuestionError !== message) {
-          ctl.lastQuestionError = message;
-          await say('agent_message_chunk', `Work ${ctl.pending.rid}: a worker question could not be handled: ${message} (child turn held; trying again).\n\n`);
-        }
-      }
-      await sleep(Math.min(1000, HEARTBEAT_MS), signal);
-      continue;
-    }
+
+
     if (r.status === 'finished') {
       const advice=safeRequesterAdvice(row.requester_advice);
       const text = (await resultText(row, s, !!ctl.pending.decisionAttachment?.handle))
@@ -777,14 +845,26 @@ async function waitLoop(s, ctl, say, client) {
     throw refuse(`unexpected wait status ${r.status}`,{failure_type:'adapter_error',failure_type_source:'dot_acp_adapter'});
   }
 }
+// Send again any answer saved to disk but not confirmed delivered; it never asks the parent anything.
+async function recoverAnswers(s, ctl, say, client) {
+  if (fs.existsSync(path.join(P.stateDir, 'answers', ctl.pending.rid + '.answers')))
+    await handleQuestions(s, ctl, say, client, {}, { savedOnly: true });
+}
 // Progress stays on this child transcript. The cursor survives adapter restarts.
 async function relayProgress(s, ctl, say, row) {
   const progress = row.progress ?? [];
-  for (const event of progress.slice(ctl.pending.progress_count ?? 0)) await say('agent_message_chunk', `${event.note}\n\n`);
-  ctl.pending.progress_count = progress.length;
-  publishPending(s, ctl);
+  const pending = ctl.pending;
+  for (let i = pending.progress_count ?? 0; i < progress.length; i++) {
+    if (!currentTurn(s, ctl) || ctl.cancelled || ctl.pending !== pending) return;
+    if (!await say('agent_message_chunk', `${progress[i].note}\n\n`)) return;
+    if (!currentTurn(s, ctl) || ctl.pending !== pending) return;
+    pending.progress_count = i + 1;
+    publishPending(s, ctl);
+  }
 }
-async function handleQuestions(s, ctl, say, client, notice) {
+// Method-not-found is an ACP-client capability decision, not a per-job failure.
+let elicitationUnsupported = false;
+async function handleQuestions(s, ctl, say, client, notice, { savedOnly = false } = {}) {
   const rid = ctl.pending.rid, receiptsDir = path.join(P.stateDir,'answers');
   const listQuestions = async () => (await call(`/questions?id=${encodeURIComponent(rid)}`, rid)).questions ?? [];
   // Read the question again before each step: the parent may take minutes, and meanwhile the job can finish, be claimed
@@ -801,6 +881,7 @@ async function handleQuestions(s, ctl, say, client, notice) {
     if (!q) continue;
     const purpose = q.purpose ?? 'clarification';
     const expectedRespondent = purpose === 'clarification' ? 'parent_agent' : 'human_owner';
+    if (savedOnly && expectedRespondent !== 'parent_agent') continue;
     const identity = {work_id:rid, question_id:q.question_id, purpose, expected_respondent:expectedRespondent};
     if (expectedRespondent === 'human_owner') {
       if (!ctl.humanNotices?.has(q.question_id)) {
@@ -812,10 +893,12 @@ async function handleQuestions(s, ctl, say, client, notice) {
     // An answer saved before a restart is sent again as saved; the parent is not asked a second time.
     const saved = readJournal(journalPath(receiptsDir, rid, q.question_id), rid, q.question_id);
     let text = saved && saved.state !== 'committed' ? saved.text : null;
+    if (savedOnly && text === null) continue;
     if (text === null) {
       if (saved || ctl.askedQuestions?.has(q.question_id)) continue;
       let response;
       try {
+        if (elicitationUnsupported) throw Object.assign(new Error('method not found'),{code:-32601});
         response = await client.request(acp.methods.client.elicitation.create, {
           sessionId:s.id, mode:'form', message:`${JSON.stringify(identity)}\n${q.text}`,
           requestedSchema:{type:'object', properties:{answer:{type:'string', title:q.question_id, description:q.text}}, required:['answer']},
@@ -823,7 +906,14 @@ async function handleQuestions(s, ctl, say, client, notice) {
       } catch (error) {
         if (ctl.cancelled) return;
         if (!Number.isInteger(error?.code)) throw error;
-        (ctl.askedQuestions ??= new Set()).add(q.question_id);
+        if (error.code === -32601) {
+          elicitationUnsupported = true;
+          (ctl.askedQuestions ??= new Set()).add(q.question_id);
+        } else if (ctl.questionRetryHints?.has(q.question_id)) {
+          (ctl.askedQuestions ??= new Set()).add(q.question_id);
+          continue;
+        }
+        (ctl.questionRetryHints ??= new Set()).add(q.question_id);
         const why = error?.code === -32601 ? 'this client cannot ask question' : `asking failed (${String(error?.message ?? error).slice(0,120)}) for question`;
         await say('agent_message_chunk', `Work ${rid}: ${why} ${q.question_id}. The question is still open. To answer it: dot-worker answer ${rid} ${q.question_id} TEXT\n\n`);
         continue;
@@ -860,7 +950,7 @@ async function handleQuestions(s, ctl, say, client, notice) {
     if (ctl.cancelled) return;
     await say('agent_message_chunk', `Answer recorded for work ${rid}, question ${q.question_id}.\n\n`);
   }
-  if (ctl.cancelled) return;
+  if (ctl.cancelled || savedOnly) return;
   if (!questions.length && notice.blocker_text && ctl.lastBlocker !== notice.blocker_text) {
     ctl.lastBlocker = notice.blocker_text;
     await say('agent_message_chunk', `Work ${rid}: ${notice.blocker_text} (waiting; child turn held).\n\n`);
@@ -918,7 +1008,15 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
       throw acp.RequestError.invalidRequest(null, `prompt already active. ${correction}`);
     }
     const ctl = s.ctl = { abort: new AbortController(), cancelled: false, cancelDone: null, pending: null, hostTaskId: params._meta?.delegatedTaskId ?? null, promptRequestId: requestId, generation: s.generation = (s.generation ?? 0) + 1 };
-    const say = (type, text) => !currentTurn(s, ctl) ? Promise.resolve() : client.notify(acp.methods.client.session.update, { sessionId: s.id, update: { sessionUpdate: type, content: { type: 'text', text } } }).catch(() => {});
+    const say = async (type, text) => {
+      if (!currentTurn(s, ctl)) return false;
+      try {
+        await client.notify(acp.methods.client.session.update, { sessionId: s.id, update: { sessionUpdate: type, content: { type: 'text', text } } });
+        return true;
+      } catch {
+        return false;
+      }
+    };
     let lock;
     try {
       lock = await lockSession(s.id);
@@ -942,7 +1040,7 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
       s.finishedAfterCancel = saved?.finishedAfterCancel === true;
       let intent = readJsonPrivate(cancellationFile(s.id));
       if (intent?.not_before && intent.rid === ctl.pending?.rid) {
-        const followUp = text.trim() !== CONTINUE_PROMPT;
+        const followUp = !isContinuation(text);
         const insideGrace = Date.now() < intent.not_before;
         const kept = intent.bridge
           ? (await askGraceBridge(intent, followUp && insideGrace ? 'keep' : 'state', ctl.abort.signal)).kept
@@ -961,7 +1059,7 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
           await say('agent_message_chunk', completed.terminal.text + (completed.notes ?? []).map(n => `\n\nnot sent to the worker: ${n}`).join(''));
           return { stopReason: 'end_turn' };
         }
-        if ((!ctl.pending && text.trim() === CONTINUE_PROMPT) || ctl.pending?.cancel_requested) {
+        if ((!ctl.pending && isContinuation(text)) || ctl.pending?.cancel_requested) {
           await say('agent_message_chunk', s.cancelledRid
             ? `Wait for work ${s.cancelledRid} was cancelled.\n`
             : 'Cancellation requested; continue to retry if it is not yet confirmed.\n');
@@ -978,13 +1076,13 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
       }
       const recovery=/^(?:Recover|Retrieve|Read) ([-\w]{8,128})$/i.exec(text.trim())?.[1];
       if (!ctl.pending && s.cancelledRid && s.keyedWithdrawal &&
-          (text.trim()===CONTINUE_PROMPT||recovery===s.cancelledRid)) {
+          (isContinuation(text)||recovery===s.cancelledRid)) {
         const original=await readRow(s.cancelledRid,ctl.abort.signal);
         if(isKeyedWithdrawal(original,s.cancelledRid))
           throw refuse(withdrawalText(s.cancelledRid),{failure_type:'owner_cancelled',failure_type_source:'bridge_observed_transition'});
         throw refuse('The bridge could not confirm the original withdrawal. No new work was submitted.',{failure_type:'adapter_error'});
       }
-      if (!ctl.pending && s.cancelledRid && text.trim() === CONTINUE_PROMPT) {
+      if (!ctl.pending && s.cancelledRid && isContinuation(text)) {
         await say('agent_message_chunk', `Wait for work ${s.cancelledRid} was cancelled.\n`);
         return { stopReason: 'cancelled' };
       }
@@ -1013,7 +1111,7 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
         return { stopReason: 'end_turn' };
       }
       ctl.observations = [];
-      await reportPresentPatches(s, async (type, message) => { ctl.observations.push([type, message]); });
+      await reportPresentPatches(s, (...notice) => { ctl.observations.push(notice); });
       if (ctl.cancelled) {
         if (ctl.withdrawWork) {
           await Promise.race([cancelPending(s, ctl), sleep(CANCEL_CLEANUP_MS)]);
@@ -1028,7 +1126,7 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
       turn.catch(() => {});
       try { outcome = await Promise.race([turn, cancelled]); }
       catch (e) {
-        for (const [type, message] of ctl.observations.splice(0)) await say(type, message);
+        await flushPatchObservations(s, ctl, say);
         if (ctl.cancelled) outcome = { cancelled: true };
         else if (e instanceof Refusal) {
           const data={};
@@ -1134,9 +1232,8 @@ function completedReplay(s, text, recovery) {
   const exact=recovery??text.trim();
   const explicitFollow=/^Follow-up(?:\s|$)/i.test(parsePrompt(text,{worker:WORKER}).brief.trim());
   if(explicitFollow)return null;
-  return s.completed.findLast(item=>item.work_id===exact||
-    (!item.continuing&&!item.decisionAttachment&&!recovery&&text.includes(item.work_id))) ??
-    (text.trim() === CONTINUE_PROMPT && (s.loaded || last?.preserved_on_cancel) ? last : null);
+  return s.completed.findLast(item=>item.work_id===exact) ??
+    (isContinuation(text) && (s.loaded || last?.preserved_on_cancel) ? last : null);
 }
 const cancellationRetries = new Map();
 function retryWithdrawal(s, rid) {

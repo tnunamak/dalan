@@ -26,7 +26,7 @@ const jwks=http.createServer((_req,res)=>res.end(JSON.stringify({keys:[jwk]})));
 const jwksPort=jwks.address().port;issuer=`http://127.0.0.1:${jwksPort}/realm`;
 writeWorkers(true);
 fs.writeFileSync(path.join(config,'oauth.env'),`OAUTH_ISSUER=${issuer}\nOAUTH_AUDIENCE=${aud}\nOAUTH_JWKS_URI=http://127.0.0.1:${jwksPort}/jwks\nOAUTH_ALLOWED_SUBJECTS=dot\n`,{mode:0o600});
-const env={...process.env,HOME:home,DOT_BRIDGE_PORT:'0',DOT_BRIDGE_AUTH_MODE:'oauth',DOT_BRIDGE_TEST_OAUTH:'1',DOT_BRIDGE_ENABLE_WORKSPACE:'1',DOT_BRIDGE_WORKSPACE_ROOT:path.join(home,'work'),DALAN_GITHUB_URL_EXAMPLE_OWNER_FIXTURE:repo};
+const env={...process.env,HOME:home,DOT_BRIDGE_PORT:'0',DOT_BRIDGE_AUTH_MODE:'oauth',DOT_BRIDGE_TEST_OAUTH:'1',DOT_BRIDGE_ENABLE_WORKSPACE:'1',DOT_BRIDGE_WORKSPACE_ROOT:path.join(home,'work'),DALAN_GITHUB_REPO_URL_EXAMPLE_HOWNER_SFIXTURE:repo};
 const cwd=path.resolve(new URL('..',import.meta.url).pathname),fetch=fetchForPublicHost('dot-bridge.example.test');
 // This test owns claim expiry and abandonment. Remove the maintenance timer so its
 // sweep cannot revoke the deliberately expired grant before finish checks it.

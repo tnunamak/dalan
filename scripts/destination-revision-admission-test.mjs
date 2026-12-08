@@ -42,6 +42,28 @@ function refusal(fn,code) {
   return thrown.destination;
 }
 
+for(const first of ['list','claim']) test('stale approval releases the last lane at '+first,t=>{
+  const f=fixture(t),{store}=f;
+  store.limits={...store.limits,workerCallerReserve:{alpha:1},workerMaxClaims:{alpha:2}};
+  const publish=provider=>f.set(profile(declaration(provider)));
+  publish('Provider A');
+  submit(f,'req_running');
+  store.claim('req_running','fixture-worker','subject',2,null,'alpha','running',60000);
+  const waiting=assignment('req_waiting'),revision=disclose(f.current).revision;
+  const wait=()=>store.submit(waiting,{mode:'none'},'','owner',false,null,'normal',null,
+    waiting,null,'alpha','worker','worker',null,null,null,null,revision,null,null,null,null,null,true);
+  wait();
+  assert.equal(store.activeCallerReserve('alpha'),1);
+  assert.deepEqual(store.listPending('alpha').map(a=>a.request_id),[waiting.request_id]);
+  publish('Provider B edited');
+  submit(f,'req_normal');
+  if(first==='list') assert.ok(store.listPending('alpha').some(a=>a.request_id==='req_normal'));
+  assert.ok(claim(f,'req_normal').claim_id);
+  assert.equal(store.activeCallerReserve('alpha'),0);
+  assert.equal(wait().duplicate,true);
+  assert.equal(store.destinationFields(waiting.request_id).destination_changed,undefined);
+});
+
 test('versioned disclosure labels assurance; canonical key order does not change identity',()=>{
   const a=declaration(),b=Object.fromEntries(Object.entries(a).reverse());
   const A=disclose(profile(a)),B=disclose(profile(b));
@@ -334,7 +356,7 @@ test('previously approved but newly unavailable destinations do not reserve fill
   const waiting=['req_reserve_destination_a','req_reserve_destination_b'];
   for(const id of waiting) {
     submit(f,id);
-    f.store.db.prepare('UPDATE assignments SET caller_waiting=1 WHERE request_id=?').run(id);
+    f.store.db.prepare('UPDATE assignments SET caller_waiting=1,reserve_hold=1 WHERE request_id=?').run(id);
   }
   assert.equal(f.store.activeCallerReserve('alpha'),2);
   f.set(profile(declaration('Provider B')));

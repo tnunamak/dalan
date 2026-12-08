@@ -165,21 +165,34 @@ async function completeLocalConnection(input, worker, replace, request, headers,
   // callback phase. Do not retry the approval if local notification fails.
   const followUp = phaseSignal();
   const expected = new URL(pairing.redirect_uri);
-  try {
+  return notifyCommittedApproval(result, async () => {
     let step = interaction;
     for (let hop = 0; hop < 5; hop++) {
       const target = nextUrl(await get(step, followUp), step);
       if (sameLocalCallback(target, expected, auth, issuer)) {
         await sendLocalCallback(target, followUp);
-        return { connection_id: result.connection_id };
+        return;
       }
       if (!target || target.origin !== issuer.origin || !target.pathname.startsWith(issuer.pathname + '/auth/')) break;
       step = target;
     }
     throw new Error('No verified local callback was returned.');
-  } catch (cause) {
-    throw new Error(`Connection ${q(result.connection_id)} was approved, but the local callback did not complete. Check the connection before retrying.`, { cause });
+  });
+}
+
+export class PostApprovalCallbackError extends Error {
+  constructor(connectionId) {
+    super(`Approval is already committed for connection ${q(connectionId)}. Callback delivery failed. Run dalan connect list to check the connection; do not approve again.`);
+    this.name = 'PostApprovalCallbackError';
+    this.code = 'post_approval_callback_failed';
+    this.connection_id = connectionId;
   }
+}
+
+export async function notifyCommittedApproval(approval, notify) {
+  try { await notify(); }
+  catch { throw new PostApprovalCallbackError(approval.connection_id); }
+  return { connection_id: approval.connection_id };
 }
 
 export async function connectCommand(args, { request, operator, option, json, signal }) {

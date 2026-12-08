@@ -283,9 +283,22 @@ export async function closeExactRoute(gozar, { home, operationId, handle }) {
     const explanation = explainRouteError({ code: 'cleanup_debt', message: closed.cleanup.message, nextAction: remedy });
     return { removed: false, detail: [explanation.line, explanation.fix].filter(Boolean).join(' ') };
   } catch (error) {
-    // Gozar has no route for this exact handle (given, or observed from the operation): nothing is left to remove.
-    // Callers keep their receipt while removed is false, so reporting it as unremoved would never let a retry finish.
-    if (handle && error?.code === 'route_not_found') return { removed: true, detail: 'Gozar no longer has this route; nothing was left to remove.' };
+    if (handle && error?.code === 'route_not_found') {
+      try {
+        const { routes } = await gozar.listRoutes({ home, owner: OWNER });
+        if (!Array.isArray(routes) || routes.some(view => !view?.handle))
+          return { removed: false, detail: 'Gozar did not return a usable route list for the retained home.' };
+        const matches = routes.filter(view =>
+          (view.handle.id === handle.id && view.handle.kind === handle.kind) ||
+          (operationId && view.operationId === operationId));
+        if (!matches.length) return { removed: true };
+        if (matches.length === 1 && sameRouteHandle(matches[0].handle, handle) && removalConfirmed(matches[0]))
+          return { removed: true };
+        return { removed: false, detail: 'Gozar still lists the retained route or a conflicting generation.' };
+      } catch {
+        return { removed: false, detail: 'Gozar could not verify route absence at the retained home.' };
+      }
+    }
     return { removed: false, detail: explainRouteError(error).line };
   }
 }

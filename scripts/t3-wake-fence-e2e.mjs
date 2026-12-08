@@ -3,6 +3,7 @@
 // Real Store, real src/server.mjs, real SQLite restarts. The T3 side is the fake `t3code` binary that the other
 // e2e scripts use, plus the fake T3 server in src/test-support/t3-result-fixture.mjs (it replays a repeated commandId
 // the way T3 does). The thread states come from the R4 measurement on T3 4643: scripts/fixtures/t3-r4-thread-states.mjs.
+import { rejects } from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
@@ -14,6 +15,7 @@ import { Store } from '../src/store.mjs';
 import { startT3ResultFixture } from '../src/test-support/t3-result-fixture.mjs';
 import { reservedPort } from '../src/test-support/port.mjs';
 import { dispatchT3Result, resultDeliveryIds } from '../src/t3-transport.mjs';
+import { classifyThread } from '../src/t3.mjs';
 import { r4ThreadStates } from './fixtures/t3-r4-thread-states.mjs';
 
 const repo = resolve(new URL('..', import.meta.url).pathname);
@@ -31,14 +33,22 @@ const env = {
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const assert = (ok, message) => { if (!ok) throw new Error(message); };
 const log = message => console.log(`PASS ${message}`);
-let service = null, t3Fixture = null, tickets = 0;
+let service = null, t3Fixture = null, tickets = 0, ticketLimit = Infinity;
+
+for (const status of ['queued', 'starting']) {
+  assert(classifyThread({ status: 'active', latestRun: { status } }).state === 'active', `${status}: wake can queue behind the run`);
+}
+const unknownRun = classifyThread({ status: 'active', latestRun: { status: 'future_unrecognized' } });
+assert(unknownRun.state === 'held' && unknownRun.reason.includes('not recognized'), 'unknown run status must remain held');
 
 function run(argv, input) {
   return new Promise(done => {
     const child = spawn(argv[0], argv.slice(1), { cwd: repo, env, stdio: ['pipe', 'pipe', 'pipe'] });
     let stdout = '', stderr = '';
     child.stdout.on('data', b => stdout += b); child.stderr.on('data', b => stderr += b);
-    child.on('close', code => done({ code, stdout, stderr }));
+    const timer = setTimeout(() => child.kill('SIGKILL'), 15_000);
+    child.once('error', error => { clearTimeout(timer); done({ code: 1, stdout, stderr: String(error) }); });
+    child.once('close', code => { clearTimeout(timer); done({ code, stdout, stderr }); });
     child.stdin.end(input ?? '');
   });
 }
@@ -55,13 +65,19 @@ async function start(crash, requestId) {
   await waitFor(() => output.includes('MCP listening'), 'server ready');
 }
 async function stop() {
-  if (!service || service.exitCode !== null) { service = null; return; }
-  const child = service; child.kill('SIGTERM'); await new Promise(r => child.once('exit', r)); service = null;
+  const child = service;
+  service = null;
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  await new Promise(done => {
+    const timer = setTimeout(() => child.kill('SIGKILL'), 2500);
+    child.once('exit', () => { clearTimeout(timer); done(); });
+    child.kill('SIGTERM');
+  });
 }
 async function cli(...args) { const r = await run([process.execPath, 'bin/dalan.mjs', ...args, '--json']); return { ...r, value: r.stdout ? JSON.parse(r.stdout) : null }; }
 let secret = null;
 async function tool(name, args) {
-  const response = await fetch(`http://127.0.0.1:${port}/${secret}/mcp`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: randomUUID(), method: 'tools/call', params: { name, arguments: args } }) });
+  const response = await fetch(`http://127.0.0.1:${port}/${secret}/mcp`, { method: 'POST', signal: AbortSignal.timeout(5000), headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: randomUUID(), method: 'tools/call', params: { name, arguments: args } }) });
   const r = await response.json();
   return r.result.isError ? { error: r.result.content[0].text } : JSON.parse(r.result.content[0].text);
 }
@@ -104,13 +120,13 @@ if(sub==='inspect'||sub==='read') {
   console.log(JSON.stringify({ok:true,data:{runtime:{environmentId:'${environmentId}'},thread}}));
 } else if(sub==='send') {
   let body='';process.stdin.on('data',x=>body+=x);
-  process.stdin.on('end',()=>{fs.appendFileSync(transcript,JSON.stringify(body)+'\\n');console.log(JSON.stringify({ok:true,data:{}}));});
+  process.stdin.on('end',()=>{fs.appendFileSync(transcript,JSON.stringify(body)+'\\n');if(body.includes('QRECEIPT')&&fs.existsSync(path.join(home,'drop-receipt'))){fs.unlinkSync(path.join(home,'drop-receipt'));process.exit(75);}console.log(JSON.stringify({ok:true,data:{}}));});
 } else {console.error('unexpected t3code call');process.exit(9);}
 `, { mode: 0o755 });
   await mkdir(join(home, '.config/dalan'), { recursive: true, mode: 0o700 });
   await writeFile(join(home, '.config/dalan/limits.json'), JSON.stringify({ max_claimed_outer_assignments: 10 }), { mode: 0o600 });
   await setState('finished');
-  t3Fixture = await startT3ResultFixture({ home, threadId: thread, fakeCommand: join(home, 'bin', 't3code'), messageFile: 'transcript.jsonl', authorizeTicket: () => { tickets++; return true; } });
+  t3Fixture = await startT3ResultFixture({ home, threadId: thread, fakeCommand: join(home, 'bin', 't3code'), messageFile: 'transcript.jsonl', authorizeTicket: () => ++tickets <= ticketLimit });
   Object.assign(env, t3Fixture.env);
   Object.assign(process.env, t3Fixture.env);
   await start();
@@ -160,7 +176,7 @@ if(sub==='inspect'||sub==='read') {
   await stop(); await start('after_t3_send', lost);
   await submit(lost);
   await ask(lost, 'QLOST', 'Which format?');
-  await waitFor(() => service.exitCode !== null, 'crash after T3 send');
+  await waitFor(() => (service.exitCode !== null || service.signalCode !== null), 'crash after T3 send');
   const lostNotice = questionNotice(lost);
   assert(lostNotice && lostNotice.state !== 'delivered', `delivery committed before the crash: ${JSON.stringify(lostNotice)}`);
   assert((await marked(lostNotice.id)).length === 1, 'T3 did not take the message before the crash');
@@ -172,6 +188,43 @@ if(sub==='inspect'||sub==='read') {
   await dispatchT3Result(thread, environmentId, lost, lostNotice.id, 'resend after the crash');
   assert((await marked(lostNotice.id)).length === 1 && !(await transcript()).includes('resend after the crash'), 'resend after the crash dispatched a second time');
   log('lost ack: crash after send, restart, resend of the same commandId: one dispatch');
+
+  // The receiver records the exact event but drops its response, independently of the bridge crash hook.
+  const ambiguous = `req_${randomUUID()}`;
+  await submit(ambiguous);
+  await writeFile(join(home, 'drop-receipt'), '1');
+  ticketLimit = tickets + 1;
+  await ask(ambiguous, 'QRECEIPT', 'Which format should I return?');
+  await waitFor(async () => {
+    const notice = questionNotice(ambiguous);
+    return notice && (await marked(notice.id)).length === 1;
+  }, 'destination accepted wake without returning a response');
+  await stop();
+  const ambiguousNotice = questionNotice(ambiguous);
+  assert(ambiguousNotice.state !== 'delivered', 'the bridge recorded a receipt it never received');
+  ticketLimit = Infinity;
+  await start();
+  // Without a durable acceptance acknowledgment the bridge keeps the wake uncertain and never sends it again.
+  // A later wake delivered after the restart shows the bridge has passed over the uncertain one.
+  const afterRestart = `req_${randomUUID()}`;
+  await submit(afterRestart);
+  await ask(afterRestart, 'QAFTER', 'Question after the restart?');
+  await waitFor(() => questionNotice(afterRestart)?.state === 'delivered', 'a wake after the restart is delivered');
+  assert(questionNotice(ambiguous)?.state === 'uncertain', `an unacknowledged accepted wake must stay uncertain: ${JSON.stringify(questionNotice(ambiguous))}`);
+  assert((await marked(ambiguousNotice.id)).length === 1, 'restart sent the unacknowledged wake a second time');
+  assert(questionNotice(ambiguous).id === ambiguousNotice.id, 'restart changed the event identity');
+  const replayArgs = [thread, environmentId, ambiguous, ambiguousNotice.id, 'duplicate receipt probe'];
+  const beforeReplays = (await transcript()).length;
+  const replay = await dispatchT3Result(...replayArgs);
+  assert(replay?.sequence, 'the exact event did not replay its stored receipt');
+  await rejects(dispatchT3Result(thread, 'other-fixture-environment', ...replayArgs.slice(2)), /environment binding changed/);
+  ticketLimit = tickets;
+  try {
+    await rejects(dispatchT3Result(...replayArgs), /rejected authentication before message dispatch/);
+  } finally { ticketLimit = Infinity; }
+  assert((await marked(ambiguousNotice.id)).length === 1 && (await transcript()).length === beforeReplays,
+    'a receipt replay or a refused retry added a second message');
+  log('a lost destination receipt stays uncertain across a bridge restart; one effect, changed destination and missing authority refused');
 
   // 4. F21/F22/F05: a parent whose latest run is interrupted holds the wake. Stop and interrupt look the same.
   let heldJobs = 0;
@@ -195,12 +248,14 @@ if(sub==='inspect'||sub==='read') {
     assert(reopened.kind === 'wait' && reopened.state === 'pending' && tickets === ticketsBefore && (await transcript()).length === linesBefore, `${state}: restart sent or lost the held wake`);
     assert(JSON.stringify(JSON.parse(query('SELECT parent_generation g FROM assignments WHERE request_id=?', held)[0].g)) === JSON.stringify({ threadId: thread, environmentId, runId: r4ThreadStates.finished.latestRun.runId, ordinal: 1 }), `${state}: generation lost across restart`);
     // F21: the result of this job also reaches an ended parent only as retained evidence.
-    const finished = await tool('finish', { request_id: held, claim_id: claim.claim_id, outcome: 'blocked', summary: 'stopped parent', result: 'result for an ended parent' });
+    const finished = await tool('finish', { request_id: held, claim_id: claim.claim_id, outcome: 'blocked', summary: 'reason: other, stopped parent', result: 'result for an ended parent' });
     assert(!finished.error, `finish: ${JSON.stringify(finished)}`);
     await waitFor(() => notices(held).some(n => n.kind === 'wait' && n.body === null && n.last_error === 'thread held: latest run interrupted'), `${state}: result held`);
     await sleep(300);
     assert(tickets === ticketsBefore && (await transcript()).length === linesBefore, `${state}: the result woke a held parent`);
-    assert((await cli('get', held)).value.report?.summary === 'stopped parent', `${state}: report not retained`);
+    const retained = (await cli('get', held)).value.report;
+    assert(retained?.summary === 'reason: other, stopped parent', `${state}: report not retained`);
+    assert(retained.blocked_reason === 'other', `${state}: blocked reason not retained`);
     log(`F21/F22/F05: latest run ${state} holds the question and the result; both stay queued across a restart`);
     // The user starts a new run: the held result is released once, on the stable command id. The question that the
     // finish superseded stays suppressed.
@@ -307,9 +362,10 @@ if(sub==='inspect'||sub==='read') {
     // The Store keeps the string as given and never parses it: text that is not JSON reads back unchanged.
     reopened.db.prepare('UPDATE assignments SET parent_generation=? WHERE request_id=?').run('opaque, not json', first);
     assert(reopened.get(first).parent_generation === 'opaque, not json', 'the Store changed or parsed the opaque generation');
-    assert(reopened.db.prepare('PRAGMA user_version').get().user_version === 76, 'schema version is not 76');
+    assert(reopened.db.prepare('PRAGMA user_version').get().user_version === 78, 'schema version is not 78');
   } finally { reopened.db.close(); }
-  log('migration 68: both nullable columns added in one step from schema 67, old rows read NULL, then the later steps run and the version is 76');
+  log('migration 68: both nullable columns added in one step from schema 67, old rows read NULL, then the later steps run and the version is 78');
+  t3Fixture.beginPassedTeardown();
   console.log('t3-wake-fence e2e passed');
 } catch (error) { console.error(`FAIL ${error.stack || error}`); process.exitCode = 1; }
 finally {

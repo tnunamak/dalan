@@ -35,7 +35,8 @@ function fixture(output,exit=0,extra={}) {
   const request_id=`req_${randomUUID()}`,id=`check_${randomUUID()}`;
   const payload={schema_version:1,request_id,brief:'synthetic check completion',inputs:[{github_repo:'test/fixture',base_sha:base}],expected_output:'patch',execution_scope:'implementation'};
   store.submit(payload,{mode:'none'},null,'owner',false,null,'normal',null,payload,null,null,'host');
-  const claim_id=store.claim(request_id,'fixture','subject',99).claim_id;
+  // Independent synthetic check rows must not occupy a previous case's subject lanes.
+  const claim_id=store.claim(request_id,'fixture',request_id,99).claim_id;
   const artifact=ws.saveArtifact(request_id,claim_id,'check-output',Buffer.from(output));
   const result={id,check_run_id:id,request_id,claim_id,check_id:'default',status:'completed',phase:'check',exit_code:exit,timed_out:false,cancelled:false,
     output_artifact_id:artifact.artifact_id,output_sha256:artifact.sha256,diff_sha256:'synthetic',output_preview:output,duration_ms:1,
@@ -83,7 +84,7 @@ for(const exit of [0,77]) for(const ending of ['\n','\r\n']) {
     assert.equal(saved.skipped_segments,1);assert.equal(saved.status,'skipped');
     assert.deepEqual(saved.skipped_segment_names,['scripts/npm-question-test.mjs']);
     assert.match(saved.check_summary,/scripts\/npm-question-test\.mjs/);
-    const shown=ws.result(row.request_id,row.claim_id,'subject').checks[0];
+    const shown=ws.result(row.request_id,row.claim_id,row.request_id).checks[0];
     assert.equal(shown.skipped_segments,1);assert.equal(shown.status,'skipped');
     assert.deepEqual(shown.skipped_segment_names,['scripts/npm-question-test.mjs']);
   });
@@ -96,7 +97,7 @@ for(const exit of [0,77]) for(const ending of ['\n','\r\n']) for(const suffix of
     assert.equal(saved.skipped_segments,1);assert.equal(saved.status,'skipped');
     assert.deepEqual(saved.skipped_segment_names,[],'a reason is not a segment name');
     assert.match(saved.check_summary,/1 skipped segment: segment name unavailable/);
-    const shown=ws.result(row.request_id,row.claim_id,'subject').checks[0];
+    const shown=ws.result(row.request_id,row.claim_id,row.request_id).checks[0];
     assert.equal(shown.skipped_segments,1);assert.equal(shown.status,'skipped');
     assert.deepEqual(shown.skipped_segment_names,[]);
   });
@@ -129,7 +130,7 @@ test('N2: a legacy completed exit-77 check is visibly skipped',()=>{
   store.db.prepare("UPDATE check_jobs SET status='completed',output_preview=? WHERE id=?").run(hostSkip,row.id);
   store.db.prepare('INSERT INTO check_runs(id,request_id,claim_id,check_id,exit_code,timed_out,output_artifact_id,output_sha256,duration_ms,created_at,phase,evidence) VALUES(?,?,?,?,?,0,?,?,1,?,?,?)')
     .run(row.id,row.request_id,row.claim_id,row.check_id,77,row.output_artifact_id,row.output_sha256,new Date().toISOString(),'check',JSON.stringify(row.evidence));
-  const shown=ws.result(row.request_id,row.claim_id,'subject').checks[0];
+  const shown=ws.result(row.request_id,row.claim_id,row.request_id).checks[0];
   assert.equal(shown.status,'skipped');
   assert.equal(shown.skipped_segments,1);
   assert.deepEqual(shown.skipped_segment_names,['scripts/npm-question-test.mjs']);
@@ -170,7 +171,7 @@ for(const [name,exit,output,extra,status,event] of [
     assert.equal(events.length,1);assert.equal(events[0].type,event);
     if(result.skipped_segments) assert.match(events[0].reason,/skipped/);
   } finally {db.close();}
-  const worker=ws.result(row.request_id,row.claim_id,'subject').checks[0];
+  const worker=ws.result(row.request_id,row.claim_id,row.request_id).checks[0];
   assert.equal(worker.status,status);assert.equal(worker.skipped_segments,result.skipped_segments);
 });
 
@@ -187,7 +188,7 @@ test('N2: stored coverage survives a preview that omits the skip line',()=>{
   const output='TEST SEGMENTS: 2 total, 1 passed, 0 failed, 1 skipped\nSKIP #2/2: node scripts/optional.mjs\n';
   const row=fixture(output,0);row.output_preview='HEAD\n[omitted]\nTAIL';
   const saved=ws.recordCheckResult(row,Buffer.from(output));
-  const shown=ws.result(row.request_id,row.claim_id,'subject').checks[0];
+  const shown=ws.result(row.request_id,row.claim_id,row.request_id).checks[0];
   assert.equal(shown.skipped_segments,1);
   assert.deepEqual(shown.skipped_segment_names,['scripts/optional.mjs']);
   assert.equal(shown.check_summary,saved.check_summary);

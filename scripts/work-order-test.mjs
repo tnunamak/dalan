@@ -128,7 +128,7 @@ try {
   const ownerEnded=put();store.cancel(ownerEnded,'owner stopped');assert.deepEqual([store.get(ownerEnded).failure_type,store.get(ownerEnded).failure_type_source],['owner_cancelled','bridge_observed_transition']);
   const leaseEnded=put(),leaseClaim=claim(leaseEnded);store.abandon(leaseEnded,{actor:'system',reason:'lease_expired'});store.cancel(leaseEnded,'owner stopped later');assert.deepEqual([store.get(leaseEnded).failure_type,store.get(leaseEnded).failure_type_source],['owner_cancelled','bridge_observed_transition']);
   assert.deepEqual(observeTransition({leaseExpired:true}),{type:'lease_expired',source:'bridge_observed_transition'});
-  const reportEnded=put(),reportClaim=claim(reportEnded);store.finish(reportEnded,reportClaim.claim_id,'blocked','BLOCKED: opaque vendor text','');assert.deepEqual([store.get(reportEnded).failure_type,store.get(reportEnded).failure_type_source],['worker_blocked','worker_text_inference']);
+  const reportEnded=put(),reportClaim=claim(reportEnded);store.finish(reportEnded,reportClaim.claim_id,'blocked','reason: other, opaque vendor text','');assert.deepEqual([store.get(reportEnded).failure_type,store.get(reportEnded).failure_type_source],['worker_blocked','worker_text_inference']);
   const recovered=put(),recoveredClaim=claim(recovered);
   store.lifecycle(recovered,'check_failed','system','earlier failed check',{claim_id:recoveredClaim.claim_id,epoch:1,worker:'dot'});
   store.finish(recovered,recoveredClaim.claim_id,'completed','fixed and verified','result');
@@ -336,7 +336,7 @@ try {
       const g=record.claim(id,'fixture','local-principal',20,null,worker);
       assert.ok(g.claim_id);
       nowTrack+=duration;
-      record.finish(id,g.claim_id,outcome,message,message,'local-principal',null,worker);
+      record.finish(id,g.claim_id,outcome,outcome==='blocked'?`reason: other, ${message}`:message,message,'local-principal',null,worker);
     }
     try {
       const at=nowTrack, day=86400000;
@@ -491,7 +491,7 @@ try {
   assert.deepEqual(store.db.prepare("SELECT name FROM sqlite_schema WHERE name IN ('worker_sessions','worker_runs','worker_run_limits')").all(),[]);
   store.db.exec('DROP INDEX IF EXISTS assignments_worker_status; ALTER TABLE assignments DROP COLUMN valid_until_source; PRAGMA user_version=44;'); store.db.close();
   const upgraded=new Store(path.join(home,'queue.db'),{now:()=>now,capacity:50,backgroundMaxInFlight:50});
-  assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version,76); upgraded.migrate(); assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version,76);
+  assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version,78); upgraded.migrate(); assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version,78);
   assert.equal(upgraded.db.prepare("SELECT name FROM pragma_table_info('assignments') WHERE name='valid_until_source'").get().name,'valid_until_source');
   assert.ok(upgraded.db.prepare('SELECT request_id,valid_until FROM assignments LIMIT 1').get());
   assert.equal(upgraded.db.prepare('SELECT valid_until_source FROM assignments WHERE valid_until IS NOT NULL LIMIT 1').get().valid_until_source,null,'historical deadline provenance remains NULL');

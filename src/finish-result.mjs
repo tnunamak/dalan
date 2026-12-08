@@ -1,14 +1,26 @@
 const PILE_REVIEW_FOOTER='Only supplied pinned evidence reviewed; no commands, tests, edits, or releases.';
 const FIX='send concrete result text or an appropriate blocked report, then call finish again with the same claim_id';
+const BLOCKED_CODES=new Set(['pin_unavailable','patch_does_not_apply','scope_denied','brief_unclear','tests_not_runnable','needs_decision','other']);
+const BLOCKED_FIX=`Start summary with reason: patch_does_not_apply, hunks rejected at the pin (replace the example with your reason and non-empty detail). Codes: ${[...BLOCKED_CODES].join(', ')}. Then call finish again with the same claim_id.`;
 class FinishResultInputError extends Error {
-  constructor(code) {
-    super(JSON.stringify({error:code,message:FIX}));
+  constructor(code,action=FIX) {
+    super(JSON.stringify({error:code,message:action}));
     this.code=code;
+    this.action=action;
   }
+}
+export function blockedReportReason(summary) {
+  if(typeof summary!=='string')return null;
+  const match=/^reason: ([a-z_]+),? ([\s\S]+)$/.exec(summary);
+  return match&&BLOCKED_CODES.has(match[1])&&match[2].trim()&&!match[2].trimStart().startsWith(',')?match[1]:null;
+}
+export function checkBlockedReportReason(outcome,summary) {
+  if(outcome==='blocked'&&!blockedReportReason(summary))
+    throw new FinishResultInputError('blocked_reason_required',BLOCKED_FIX);
 }
 export function finishResultWorkerReply(error) {
   if(!(error instanceof FinishResultInputError)) return null;
-  const refused={ok:false,status:'refused',terminal:false,error_code:error.code,action:FIX,retry_same_claim:true};
+  const refused={ok:false,status:'refused',terminal:false,error_code:error.code,action:error.action,retry_same_claim:true};
   return {content:[{type:'text',text:JSON.stringify(refused)}],structuredContent:refused,isError:false};
 }
 export function checkFinishResult(result,summary,{allowExplicitEmpty=false,allowLegacyReplay=false}={}) {

@@ -37,12 +37,13 @@ export function assertPrivateDir(dir) {
   if (typeof process.getuid === 'function' && stat.uid !== process.getuid()) fail(`directory ${dir} must belong to the bridge user`);
 }
 
-// Publish a complete 0600 file. A create-only writer keeps any existing file.
-export function writeAtomic(file, text, {createOnly=false}={}) {
+// Publish a complete file (0600 by default). A create-only writer keeps any existing file.
+export function writeAtomic(file, text, {createOnly=false,mode=0o600}={}) {
   const temp = `${file}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
-  const fd = fs.openSync(temp, 'wx', 0o600);
+  const fd = fs.openSync(temp, 'wx', mode);
   try {
-    fs.writeSync(fd, text);
+    if (mode !== 0o600) fs.fchmodSync(fd, mode);
+    fs.writeFileSync(fd, text);
     fs.fsyncSync(fd);
   } catch (error) {
     fs.closeSync(fd);

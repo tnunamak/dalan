@@ -331,7 +331,7 @@ await check('denials and capacity holds come only from the target worker: a non-
   // lark names the worker's request, plain and with a capacity claim: nothing is recorded, nothing is held
   store.progress(m1, held.claim_id, `Claim ${a} was denied by the reviewer.`, 'owner', false, 'lark');
   store.progress(m1, held.claim_id, `Claim ${a} was denied: capacity exceeded.`, 'owner', false, 'lark');
-  store.finish(m1, held.claim_id, 'blocked', `Claim ${a} was denied: capacity exceeded.`, 'nothing else', 'owner', null, 'lark');
+  store.finish(m1, held.claim_id, 'blocked', `reason: other, Claim ${a} was denied: capacity exceeded.`, 'nothing else', 'owner', null, 'lark');
   assert.equal(snapshot(), before, 'a non-target report changed a denial or hold');
   assert.equal(store.claimDenial(a), null);
   // the target worker can still report about its own queued work, and the hold stays its own
@@ -1553,13 +1553,13 @@ await check('migration identity is durable from a synthesized schema 34; abandon
   }
   const file=path.join(root,'identity-synthesized.db'),old=new Store(file);preWorkerFixture(old);
   assert.equal(old.db.prepare('PRAGMA user_version').get().user_version,34);old.db.close();
-  const next=new Store(file);assert.equal(next.db.prepare('PRAGMA user_version').get().user_version,76);
+  const next=new Store(file);assert.equal(next.db.prepare('PRAGMA user_version').get().user_version,78);
   assert.equal(next.db.prepare('SELECT identity FROM schema_migrations').get().identity,'s1v2-worker-facts-20261022');next.db.close();
 });
 
 await historicalCheck('migration identity is durable from the pre-public base release',[BASE_COMMIT],async()=>{
   const Old=await baseStore(),file=path.join(root,'identity.db');new Old(file).db.close();
-  const next=new Store(file);assert.equal(next.db.prepare('PRAGMA user_version').get().user_version,76);
+  const next=new Store(file);assert.equal(next.db.prepare('PRAGMA user_version').get().user_version,78);
   assert.equal(next.db.prepare('SELECT identity FROM schema_migrations').get().identity,'s1v2-worker-facts-20261022');next.db.close();
 });
 
@@ -1567,7 +1567,7 @@ await check('an identified review-build version 35 DB drops the obsolete subscri
   const file=path.join(root,'review-v35.db'),old=new Store(file);
   old.db.exec("ALTER TABLE subscriptions ADD COLUMN lane_key TEXT NOT NULL DEFAULT 'old-lane'; CREATE TRIGGER subscriptions_lane_key_immutable BEFORE UPDATE OF lane_key ON subscriptions BEGIN SELECT RAISE(ABORT,'immutable'); END;");old.db.close();
   const next=new Store(file);
-  assert.equal(next.db.prepare('PRAGMA user_version').get().user_version,76);
+  assert.equal(next.db.prepare('PRAGMA user_version').get().user_version,78);
   assert.equal(next.db.prepare("SELECT 1 FROM pragma_table_info('subscriptions') WHERE name='lane_key'").get(),undefined);next.db.close();
 });
 
@@ -1585,7 +1585,7 @@ await historicalCheck('migration marks unsupported base subjects unknown and den
   assert.equal(next.rollingUsage().claims_last_hour,0);assert.equal(next.rollingUsage().tool_calls_last_hour,0);next.db.close();
 });
 
-await historicalCheck('v0.2.0 live claim survives upgrade to schema 76',['v0.2.0'], async () => {
+await historicalCheck('v0.2.0 live claim survives upgrade to schema 78',['v0.2.0'], async () => {
   const OldStore = await baseStore('v0.2.0');
   const file = path.join(root, 'upgrade-020-live-claim.db');
   const now = Date.parse('2026-11-01T00:00:00Z');
@@ -1616,7 +1616,7 @@ await historicalCheck('v0.2.0 live claim survives upgrade to schema 76',['v0.2.0
     old.db.close(); old = null;
 
     current = new Store(file, options);
-    assert.equal(current.db.prepare('PRAGMA user_version').get().user_version,76);
+    assert.equal(current.db.prepare('PRAGMA user_version').get().user_version,78);
     const migrated = current.get(inFlight);
     assert.equal(migrated.status, 'claimed');
     assert.equal(migrated.claim.state, 'active');

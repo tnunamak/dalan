@@ -12,7 +12,7 @@ const subject='subject',worker='dot',owner='owner-capability';
 try{
  const open=()=>new Store(file,{now:()=>now});
  store=open();
- assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,76);
+ assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,78);
  const submit=p=>store.submit(p,{mode:'none'},null,owner,false,null,'normal',null,p,null,worker,'worker');
  const claim=(id,key,revision,acquisition='acquisition',lease=100,who=subject,w=worker)=>store.claim(id,'fixture',who,10,null,w,acquisition,lease,{key,revision});
  const row=id=>store.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id);
@@ -116,12 +116,12 @@ try{
  store.db.close();store=open();
  assert.equal(store.isProtocolJob(historical.request_id),false);
  assert.equal(store.protocolRevision(historical.request_id),null);
- // Legacy stays unregistered and sliding, including across reopen.
+ // Legacy stays unregistered; compatibility get only records liveness.
  const legacy=payload('legacy');delete legacy.protocol;submit(legacy);
  const c=store.claim('legacy','fixture',subject,10,null,worker,'legacy',100);
  assert.equal(Date.parse(row('legacy').lease_deadline_at),now+100);assert.equal(store.isProtocolJob('legacy'),false);
  now+=20;store.touchClaim('legacy',c.claim_id,subject,worker);
- assert.equal(Date.parse(store.leaseExpiresAt(row('legacy'))),now+100);
+ assert.equal(Date.parse(store.leaseExpiresAt(row('legacy'))),now+80);
  assert.equal(store.protocolRevision('legacy'),null);assert.deepEqual(store.protocolFacts('legacy'),[]);
  console.log('Native strict command assertions passed; HTTP and full comparator pending');
 }finally{store?.db.close();rmSync(dir,{recursive:true,force:true});}

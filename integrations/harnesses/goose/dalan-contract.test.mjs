@@ -3,7 +3,7 @@ import {test} from 'node:test';
 import {existsSync,readFileSync} from 'node:fs';
 import {join} from 'node:path';
 
-const TOOLS=['dalan_work_offer','dalan_work_recover','dalan_work_follow','dalan_work_questions','dalan_work_answer','dalan_wait'];
+const TOOLS=['dalan_work_offer','dalan_work_recover','dalan_work_follow','dalan_work_questions','dalan_work_answer','dalan_wait','dalan_cancel'];
 function sharedContract(){
   const p=join(import.meta.dirname,'..','shared','contract.json');
   if(existsSync(p)){const c=JSON.parse(readFileSync(p,'utf8'));assert.equal(c.type,'dalan');assert.deepEqual(c.tools,TOOLS);}

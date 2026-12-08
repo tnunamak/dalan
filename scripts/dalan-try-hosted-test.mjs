@@ -314,7 +314,7 @@ test('a blocked report with the right phrase is not a completed demo', async () 
     const { requestId, phrase } = await run.prompt();
     const call = await openSession(url, token);
     const { claim_id } = await call('claim', { request_id: requestId, claimant: 'x' });
-    await call('finish', { request_id: requestId, claim_id, outcome: 'blocked', summary: phrase, result: phrase });
+    await call('finish', { request_id: requestId, claim_id, outcome: 'blocked', summary: `reason: other, ${phrase}`, result: phrase });
     await run.until(/not as the demo asked \(outcome blocked\)/);
     assert.doesNotMatch(run.out, /Hosted worker completed the demo/);
   } finally { await run.close(); }
@@ -806,6 +806,25 @@ test('denial or input EOF never exposes a route', async () => {
   }
 });
 
+test('failed revocation reports cleanup debt after local server and fixture route close', async () => {
+  let called = 0;
+  const run = await hostedRun('failed-revocation', { revokeWorkerAccess: async () => {
+    called++;
+    throw new Error('private synthetic transport detail');
+  } });
+  try {
+    await run.until(/Waiting for sign-in/);
+    const done = await run.close();
+    assert.equal(called, 1);
+    assert.match(done.error?.message ?? '', /Credential revocation is unconfirmed/);
+    assert.match(run.out, /Credential revocation is unconfirmed for worker/);
+    assert.doesNotMatch(run.out, /private synthetic transport detail|Public route removed\. Bridge stopped\./);
+    assert.equal(run.route.stopped, 1);
+    assert.equal(fs.existsSync(path.join(run.home, 'resource-url')), false);
+    for (const port of [run.route.gatePort, run.errorContext.bindPort]) await assert.rejects(realFetch(`http://127.0.0.1:${port}`));
+  } finally { await run.close(); }
+});
+
 for (const failed of [false, true]) {
   test(`stopping a hosted trial reports only an unconfirmed worker revocation (failed=${failed})`, async () => {
     let revocations = 0;
@@ -817,11 +836,15 @@ for (const failed of [false, true]) {
       },
     });
     try { await run.handoff(); }
-    finally { assert.equal((await run.close()).error, undefined); }
+    finally {
+      const done = await run.close();
+      if (failed) assert.match(done.error?.message ?? '', /Credential revocation is unconfirmed/);
+      else assert.equal(done.error, undefined);
+    }
     assert.equal(revocations, 1);
     assert.equal(run.route.stopped, 1);
     assert.equal(run.errorContext.stopResult?.workerAccessRevocationWarning, failed ? warning : null);
-    assert.equal(run.out.split(warning).length - 1, failed ? 1 : 0);
+    assert.equal(run.out.split('Credential revocation is unconfirmed').length - 1, failed ? 1 : 0);
     assert.doesNotMatch(run.out, /fixture-only revocation failure/);
   });
 }
@@ -897,7 +920,7 @@ test('a handoff cleanup error does not prevent trial shutdown or revocation repo
     assert.equal(revocations, 1);
     assert.equal(run.route.stopped, 1);
     assert.equal(fs.existsSync(path.join(run.home, '.hosted-lock')), false);
-    assert.match(run.out, /worker access revocation not confirmed/);
+    assert.match(run.out, /Credential revocation is unconfirmed/);
   } finally {
     mock.mock.restore();
   }

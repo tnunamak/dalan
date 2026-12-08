@@ -5,6 +5,8 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { loadCapacity } from '../src/projects.mjs';
+import { commandHelp } from '../src/cli-help.mjs';
+import { serviceMain } from '../src/service.mjs';
 import { migrateWorkers } from '../src/service-migrate-workers.mjs';
 import { loadWorkers, loadOwnerWorkers, inspectGrantAudit, updateWorkerRepoPolicy, workerRepoMigrationFile } from '../src/workers.mjs';
 
@@ -12,6 +14,16 @@ fs.mkdirSync(path.join(os.homedir(), '.tmp'), { recursive: true });
 const root = fs.mkdtempSync(path.join(os.homedir(), '.tmp/dalan-service-migrate-'));
 const save = (file, value) => fs.writeFileSync(file, JSON.stringify(value), { mode: 0o600 });
 try {
+  const helpLines = [];
+  for (const args of [['help'], ['migrate-workers', '--help']]) {
+    await serviceMain(args, {out: text => helpLines.push(text)});
+  }
+  for (const help of [commandHelp('service'), ...helpLines]) {
+    assert.match(help, /--source-db DB/);
+    assert.match(help, /--workspace-worker NAME/);
+    assert.match(help, /--json/);
+  }
+  assert.deepEqual(fs.readdirSync(root), [], 'help never creates a migration workspace');
   // Migration may copy only grants backed by source audit evidence, without writing there.
   const snapshot = directory => fs.readdirSync(directory, {withFileTypes: true}).sort((a,b) => a.name.localeCompare(b.name)).flatMap(entry => {
     const file = path.join(directory, entry.name), stat = fs.statSync(file);

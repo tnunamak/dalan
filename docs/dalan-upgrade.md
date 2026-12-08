@@ -179,7 +179,7 @@ Refresh non-legacy connectors after changing the catalog profile or global T3 se
 
 Fresh installations deny repository inputs unless explicitly allowed. On an existing installation, the first upgrade seeds omitted policies from that worker's retained claims and jobs that are still queued and live under the service's expiry rules, as described below. The legacy profile retains its identity and can use that persisted exact list. `DALAN_LEGACY_PROFILE=1` can permit the existing profile-recovery path, but never grants repository access.
 
-Before upgrading a worker that relied on implicit access, inspect the seeded list with the migration and doctor commands below; add any additional owner-approved repository with `dalan worker allow NAME OWNER/REPO`. Existing exact lists keep their meaning, and denied queued jobs remain queued; an already-valid grant can finish under its existing lease and epoch. See [legacy repository-policy migration](operations.md#legacy-repository-policy-migration).
+Before upgrading a worker that relied on implicit access, inspect the seeded list with the migration and doctor commands in [checklist item 2](#pre-upgrade-checklist); add any additional owner-approved repository with `dalan worker allow NAME OWNER/REPO`. Existing exact lists keep their meaning, and denied queued jobs remain queued; an already-valid grant can finish under its existing lease and epoch. See [legacy repository-policy migration](operations.md#legacy-repository-policy-migration).
 
 ## Same-machine workers over HTTP
 

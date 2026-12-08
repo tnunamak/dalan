@@ -188,7 +188,7 @@ function loadPolicy() {
 // Known secret locations and file formats. A word in an ordinary source or
 // documentation filename is not evidence of a secret.
 const secretLocation=/(?:^|\/)(?:\.env[^/]*|\.ssh|\.gnupg|\.aws|\.npmrc|\.netrc|\.git-credentials|\.pgpass|\.pypirc|\.?htpasswd|shadow|kubeconfig(?:\.[^/]*)?|id_(?:rsa|dsa|ed25519|ecdsa)(?:[-_.][^/]*)?|[^/]+\.secrets|\.secrets?|\.credentials?)(?:\/|$)|(?:^|\/)(?:\.docker|\.kube)\/config(?:\.json)?$|\.(?:pem|p12|pfx|key|keystore|jks|ppk|tfstate(?:\.backup)?)$/i;
-const credentialStoreName=String.raw`(?:secrets?|credentials?|passwords?|passwd|private[-_.]?key|gpg[-_.]?secret|service[-_]account|(?:github[-_])?recovery[-_.]?(?:key|codes?)|(?:aws[-_]credentials|(?:[\w.-]+[-_])?credentials?[-_](?:backup|store)|passwords?[-_](?:backup|store))|(?:client|jwt)[-_]secret|signing(?:[-_]key)?|(?:auth|access|refresh|api|bearer|session|oauth|id|gh|github|gitlab|npm|pypi|slack|discord|telegram|bot|personal|service|deploy|registry|vault|jwt)[-_.]?tokens?)`;
+const credentialStoreName=String.raw`(?:secrets?|credentials?|passwords?|passwd|private[-_.]?key|gpg[-_.]?secret|service[-_]account|(?:github[-_])?recovery[-_.]?(?:keys?|codes?)|(?:aws[-_]credentials|(?:[\w.-]+[-_])?credentials?[-_](?:backup|store)|passwords?[-_](?:backup|store))|(?:client|jwt)[-_]secret|signing(?:[-_]key)?|(?:auth|access|refresh|api|bearer|session|oauth|id|gh|github|gitlab|npm|pypi|slack|discord|telegram|bot|personal|service|deploy|registry|vault|jwt)[-_.]?tokens?)`;
 const credentialStoreFormat=String.raw`(?:json|ya?ml|toml|ini|cfg|conf|txt|png|asc|backup|bak|env|properties|csv)`;
 // These whole-name patterns contain recognized qualifiers only. In particular,
 // an unrelated prefix in common-passwords.txt does not name a credential store.
@@ -485,7 +485,8 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
   };
   checkInstructionSize(pagedReadPrior?{...rendered,scope_paths:[]}:rendered);
   if([authority,grantedAuthority].some(pattern=>pattern.test([rendered.brief,rendered.expected_output,scopeText].join('\n')))) throw new Error('live-slot or expanded-authority claim in instructions');
-  if(hasSecretContent(rendered)&&!(inertOwnerProse&&['dot','muse'].includes(worker))) throw new Error('hard sensitive content exclusion');
+  // A caller-provided diff header is not proof that its text came from the pinned source.
+  if(hasSecretContent(rendered)) throw new Error('hard sensitive content exclusion');
   // Labelled values are medium precision: every output sink masks them, so intake warns instead of refusing.
   if(hasCredentialHints(rendered)) warn('the assignment contains a credential-labelled value; output to the worker masks it, so pass credentials through the bridge, not the brief');
   for(const candidate of rendered.inputs??[]) {
@@ -846,6 +847,8 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
 // The scope entries that cover every file under `scope` except `bad`: a directory with no bad file below it stays whole, one with
 // a bad file is replaced by its children. Throws when that needs more entries than a scope should hold.
 const maxNarrowedEntries=200;
+// Large monorepos list thousands of files: 6,000 paths is about 390 KB. 1 MiB matches the other stored-assignment ceiling.
+const pagedReadListLimit=1024*1024;
 function pagedReadFiles(regularFiles,scope,dropped) {
   const key=path=>path.normalize('NFC').toLowerCase();
   const excluded=new Set(dropped.map(entry=>key(entry.path)));
@@ -861,7 +864,7 @@ function pagedReadFiles(regularFiles,scope,dropped) {
   const files=regularFiles.filter(path=>within(path,scope)&&!matchesExcluded(key(path)));
   if(files.some(path=>!isLiteralScopePath(path)||path.split('/').some(part=>part.toLowerCase()==='.git')||hasSecretContent(path))) return null;
   // Bound the persisted and machine-readable list independently of the brief.
-  return bytes(JSON.stringify(files))<=256*1024?files:null;
+  return bytes(JSON.stringify(files))<=pagedReadListLimit?files:null;
 }
 export function narrowScope(scope,files,bad) {
   const badSet=new Set(bad),badDirs=new Set(),children=new Map(),add=(dir,child)=>{if(!children.has(dir)) children.set(dir,new Set());children.get(dir).add(child);};

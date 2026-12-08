@@ -1,12 +1,14 @@
 // Apply a worker build patch to a checkout, or observe a matching tree. Used by `dalan apply` and by the ACP
 // adapter's read-only check. Nothing here talks to the bridge.
 import { spawnSync } from 'node:child_process';
+import { ghEnv } from './gh-env.mjs';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { workGrantProblem } from './publication-authority.mjs';
 import { writableScope } from './workspace.mjs';
+import { selectUploadedPatch } from './uploaded-apply-patch.mjs';
 
 const git = (dir, args, input, env, encoding = 'utf8', timeout) => spawnSync((env ?? process.env).DALAN_GIT || 'git',
   ['-C', dir, ...args], { input, encoding, maxBuffer: 64 * 1024 * 1024, env, timeout, killSignal: timeout ? 'SIGKILL' : undefined });
@@ -206,15 +208,15 @@ async function materializePatch({dir, temp, body, sha256, baseSha, repo, branch,
   if (!materializeRepo.test(repo) || !/^dalan\/[-\w]{8,128}$/.test(branch) || !/^[a-f0-9]{40}$/.test(baseSha)) {
     throw new Error('materialize needs a pinned GitHub repo and a scoped branch');
   }
-  const run = (program, cwd, args, label, cleanup) => {
-    const r = spawnSync(program, args, {cwd, encoding:'utf8', maxBuffer:1024*1024, timeout:Math.min(10000,budget.remaining(cleanup)), killSignal:'SIGKILL'});
+  const run = (program, cwd, args, label, cleanup, env) => {
+    const r = spawnSync(program, args, {cwd, ...(env?{env}:{}), encoding:'utf8', maxBuffer:1024*1024, timeout:Math.min(10000,budget.remaining(cleanup)), killSignal:'SIGKILL'});
     if(r.error?.code==='ETIMEDOUT') throw publicationError('deadline','materialize: '+label+' could not run (timed out)',r.error);
     if(r.error || r.status!==0) throw new Error('materialize: '+label+' failed'+(r.status==null?'':' (exit '+r.status+')'));
     return r.stdout.trim();
   };
-  const gitCmd = (cwd, args, label, cleanup) => run(process.env.DALAN_GIT || 'git',cwd,['-c','core.hooksPath=/dev/null', ...args],label,cleanup);
+  const gitCmd = (cwd, args, label, cleanup, githubAuth=false) => run(process.env.DALAN_GIT || 'git',cwd,['-c','core.hooksPath=/dev/null', ...args],label,cleanup,githubAuth?ghEnv():undefined);
   const ghRepo = 'github.com/' + repo;
-  const ghCmd = (args, label) => run(process.env.DALAN_GH || 'gh',dir,args,label);
+  const ghCmd = (args, label) => run(process.env.DALAN_GH || 'gh',dir,args,label,undefined,{...ghEnv(),GH_HOST:'github.com'});
   // Require a real checkout, including when it is a linked worktree.
   gitCmd(dir,['rev-parse','--show-toplevel'],'verify checkout');
   const urls = new Map();
@@ -226,7 +228,7 @@ async function materializePatch({dir, temp, body, sha256, baseSha, repo, branch,
   const [[, remote]] = urls;
   if(fetchBase && budget.git(dir,['cat-file','-e',baseSha+'^{commit}']).status!==0) {
     // Fetch only from the already matched push URL, even if the remote's fetch URL differs.
-    gitCmd(dir,['fetch','--no-tags',remote,baseSha],'fetch pinned base commit');
+    gitCmd(dir,['fetch','--no-tags',remote,baseSha],'fetch pinned base commit',undefined,true);
   }
   const targetBase = ghCmd(['repo','view',ghRepo,'--json','defaultBranchRef','--jq','.defaultBranchRef.name'],'read repository default branch');
   if(!targetBase || targetBase===branch) throw new Error('materialize cannot target the default branch for a push');
@@ -240,12 +242,12 @@ async function materializePatch({dir, temp, body, sha256, baseSha, repo, branch,
     applyPatch({dir:worktree, patch:body, sha256, baseSha, runGit:budget.git});
     gitCmd(worktree,['add','-A','--','.'],'stage patch');
     gitCmd(worktree,['commit','--no-gpg-sign','-m',title,'-m',introduction],'commit patch with local identity');
-    const tip = gitCmd(worktree,['ls-remote','--heads',remote,ref],'inspect scoped remote branch');
+    const tip = gitCmd(worktree,['ls-remote','--heads',remote,ref],'inspect scoped remote branch',undefined,true);
     if(tip) {
       const cols=tip.split(/\s+/);
       if(cols.length!==2 || !/^[a-f0-9]{40}$/.test(cols[0]) || cols[1]!==ref) throw new Error('materialize received an invalid remote ref');
       branchState = 'observed';
-      gitCmd(worktree,['fetch','--no-tags','--no-write-fetch-head',remote,cols[0]],'read the existing scoped branch');
+      gitCmd(worktree,['fetch','--no-tags','--no-write-fetch-head',remote,cols[0]],'read the existing scoped branch',undefined,true);
       const existing=gitCmd(worktree,['show','-s','--format=%P %T',cols[0]],'read existing branch tree');
       const candidate=gitCmd(worktree,['show','-s','--format=%P %T','HEAD'],'read candidate tree');
       if(existing!==candidate) throw new Error('materialize will not replace the existing branch with different content');
@@ -254,7 +256,7 @@ async function materializePatch({dir, temp, body, sha256, baseSha, repo, branch,
     // Expect absence at the server, even if another publisher races this push.
     if (!tip) {
       branchState = 'push_unconfirmed';
-      gitCmd(worktree,['push','--no-follow-tags','--force-with-lease='+ref+':',remote,'HEAD:'+ref],'create scoped remote branch');
+      gitCmd(worktree,['push','--no-follow-tags','--force-with-lease='+ref+':',remote,'HEAD:'+ref],'create scoped remote branch',undefined,true);
       branchState = 'push_succeeded';
     }
     const expectedHead=tip ? tip.split(/\s+/)[0] : gitCmd(worktree,['rev-parse','HEAD'],'read published commit');
@@ -292,7 +294,7 @@ async function materializePatch({dir, temp, body, sha256, baseSha, repo, branch,
     }
     // The existing scoped branch may have an equivalent tree under a different
     // commit. Report its actual commit, and refuse success if the ref moved.
-    const remoteHead=gitCmd(worktree,['ls-remote','--heads',remote,ref],'verify published head');
+    const remoteHead=gitCmd(worktree,['ls-remote','--heads',remote,ref],'verify published head',undefined,true);
     const [head,remoteRef,...extra]=remoteHead.split(/\s+/);
     if(head!==expectedHead || remoteRef!==ref || extra.length) {
       throw publicationError('identity','materialize published head changed; draft may exist, publication not verified');
@@ -411,6 +413,11 @@ export function listPatchFiles(dir, body, env, runGit=git) {
   // Ask the same parser in reverse too, so rollback captures both endpoints
   // without interpreting a human-readable rename summary or its quoting.
   return [...new Set([...patchPaths(dir, body, env, [], runGit), ...patchPaths(dir, body, env, ['--reverse'], runGit)])];
+}
+
+export function resolveUploadedApplyPatch(got, inspectionDir, fetch) {
+  const allowsPath=got.assignment?.execution_scope==='implementation'?writableScope(got.assignment):null;
+  return selectUploadedPatch(got,{fetch,parseFiles:patch=>listPatchFiles(inspectionDir,patch),allowsPath});
 }
 
 // Checks the digest, the base and `git apply --check`, then applies. Preflight failures touch nothing; a failed apply

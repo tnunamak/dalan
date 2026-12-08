@@ -56,6 +56,8 @@ Before a job, inspect the actual connected catalog. The text smoke needs `list_p
 
 For stale schemas, OpenAI documents refreshing the connection and retesting in a new conversation. [Metadata refresh](https://developers.openai.com/plugins/deploy/connect-chatgpt#refresh-metadata) Verify that the refreshed tool catalog exposes optional `acquisition_id`. Do not infer that every client needs, or never needs, a new conversation. Inspect the live `claim` schema and record what actually refreshed; any new Work/Codex task needs its own required authorization.
 
+For separately authorized recurring work after the manual smoke, run `dalan worker prompt NAME` and paste its output into the worker's standing instructions. Use the one-job instructions below for the manual smoke; this command does not schedule or start a worker.
+
 ## 4. One owner-submitted text smoke
 
 Only after the owner authorizes a real trial, create the assignment locally. This generates a unique request ID and harmless nonce; it does not submit anything:

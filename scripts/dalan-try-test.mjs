@@ -3,6 +3,7 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { EventEmitter } from 'node:events';
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -89,7 +90,7 @@ test('failed leftover cleanup does not start another trial', async () => {
     // The refusal leaves the previous trial's files intact and creates no new demo state.
     assert.equal(fs.readFileSync(log,'utf8'),logText,'the previous log is left intact');
     assert.equal(fs.readFileSync(config,'utf8'),configText,'the previous configuration is left intact');
-    assert.deepEqual(fs.readdirSync(home).sort(),['.config','.dalan-trial','server.log']);
+    assert.deepEqual(fs.readdirSync(home).sort(),['.config','.dalan-trial','server.log','trial-owner.sqlite']);
     assert.ok(!fs.existsSync(path.join(home,'demo')));
     assert.ok(!fs.existsSync(path.join(home,'resource-url')));
     assert.deepEqual(fs.readdirSync(home).filter(name=>/^req_[0-9a-f-]+\.json$/.test(name)),[]);
@@ -566,6 +567,108 @@ test('a port that is in use stops try with a clear message', async () => {
   }
 });
 
+test('local trial rejects conflicting singleton flags and empty values', () => {
+  assert.throws(() => parseTryArgs(['--home', '/one', '--home', '/two']), /conflicting --home/);
+  assert.throws(() => parseTryArgs(['--home', '']), /--home needs a value/);
+});
+
+test('an empty route cannot select public mode', () => {
+  assert.throws(() => parseTryArgs(['--route', '']), /--route needs a value/);
+});
+
+function inertLocalTrial(name, options = {}) {
+  const home = path.join(tmp, name);
+  fs.mkdirSync(home, { mode: 0o700 });
+  fs.writeFileSync(path.join(home, '.dalan-trial'), '');
+  const config = defaultPath(home, '.config/dot-bridge');
+  fs.mkdirSync(config, { recursive: true });
+  fs.writeFileSync(path.join(config, 'workers.json'), '{}');
+  return { home, args: {
+    argv: ['--home', home], env: cleanEnv(), input: new PassThrough(), out: { write() {} },
+    pickPort: async () => 9876, ...options,
+  } };
+}
+
+function inertChild() {
+  return Object.assign(new EventEmitter(), { stdout: new PassThrough(), stderr: new PassThrough() });
+}
+
+test('local trial retains its files when the child stop cannot be confirmed', { timeout: 20_000 }, async t => {
+  const lines = [];
+  let started = false, cleanupAttempted = false;
+  const { home, args } = inertLocalTrial('stop-error', {
+    out: { write: text => lines.push(text) },
+    spawnServer() {
+      started = true;
+      const child = inertChild();
+      child.kill = () => { throw new Error('fixture stop failure'); };
+      queueMicrotask(() => child.stdout.write('MCP listening\n'));
+      return child;
+    },
+  });
+  const remove = fs.rmSync;
+  t.mock.method(fs, 'rmSync', (file, ...args) => {
+    if (started && file === path.join(home, 'demo')) cleanupAttempted = true;
+    return remove(file, ...args);
+  });
+  await assert.rejects(runTry(args), /ENOENT.*env/);
+  assert.match(lines.join(''), /Could not confirm the trial bridge stopped/);
+  assert.equal(started, true, 'the trial reached the child stop path');
+  assert.equal(cleanupAttempted, false, 'do not remove the demo while the child may still be running');
+  assert.doesNotMatch(lines.join(''), /The demo grant and files are removed/);
+});
+
+test('local trial refuses startup if stale demo cleanup failed', async t => {
+  const { home, args } = inertLocalTrial('cleanup-error', {
+    pickPort: async () => assert.fail('port selection starts a new trial'),
+  });
+  const remove = fs.rmSync;
+  t.mock.method(fs, 'rmSync', (file, ...args) => {
+    if (file === path.join(home, 'demo')) throw new Error('fixture cleanup failure');
+    return remove(file, ...args);
+  });
+  await assert.rejects(runTry(args), /Previous trial cleanup failed/);
+});
+
+test('local trial holds its home while awaiting port selection', { timeout: 20_000 }, async () => {
+  const entered = Promise.withResolvers(), end = Promise.withResolvers();
+  const { home, args } = inertLocalTrial('concurrent-trials', {
+    pickPort: async () => { entered.resolve(); return end.promise; },
+  });
+  const first = assert.rejects(runTry(args), /end of first fixture/);
+  try {
+    await entered.promise;
+    await assert.rejects(runTry({ ...args, input: new PassThrough(), pickPort: async () => assert.fail('second trial reached port selection') }), /already running/);
+    assert.ok(fs.existsSync(path.join(home, 'demo', 'hello.git')));
+  } finally {
+    end.reject(new Error('end of first fixture'));
+    await first;
+  }
+});
+
+test('local trial determines startup from the streams without rereading its log', { timeout: 20_000 }, async t => {
+  const { home, args } = inertLocalTrial('streamed-startup', {
+    spawnServer() {
+      const child = inertChild();
+      queueMicrotask(() => {
+        child.stdout.write('MCP list');
+        child.stdout.write('ening\n');
+      });
+      child.kill = () => child.emit('close');
+      return child;
+    },
+  });
+  const read = fs.readFileSync;
+  const log = path.join(home, 'server.log');
+  let logReads = 0;
+  t.mock.method(fs, 'readFileSync', (file, ...args) => {
+    if (file === log) logReads++;
+    return read(file, ...args);
+  });
+  await assert.rejects(runTry(args), /ENOENT.*env/);
+  assert.equal(logReads, 0);
+});
+
 test('a diagnostic mentioning EADDRINUSE does not retry startup', { timeout: 60_000 }, async () => {
   const picks = [];
   const ports = [await reservedPort(), await reservedPort(), await reservedPort()];
@@ -831,7 +934,7 @@ test('one command finishes a demo job, then pairs, runs and accepts a second cli
   assert.ok(!run.stdout.includes('\u001b'), 'plain text output');
 });
 
-test('a local clone can be granted: DALAN_GITHUB_URL_* given to try reaches the bridge, with no network', { timeout: 90_000 }, async () => {
+test('a local clone can be granted: an exact clone override given to try reaches the bridge, with no network', { timeout: 90_000 }, async () => {
   const clone = path.join(tmp, 'my-clone');
   const gitEnv = { PATH: process.env.PATH, HOME: tmp, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.invalid', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.invalid' };
   fs.mkdirSync(clone, { recursive: true });
@@ -839,7 +942,7 @@ test('a local clone can be granted: DALAN_GITHUB_URL_* given to try reaches the 
   for (const args of [['init', '-q', '-b', 'main'], ['add', 'README.md'], ['-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'one']]) assert.equal(spawnSync('git', ['-C', clone, ...args], { env: gitEnv }).status, 0);
   const sha = spawnSync('git', ['-C', clone, 'rev-parse', 'HEAD'], { env: gitEnv, encoding: 'utf8' }).stdout.trim();
   const home = path.join(tmp, 'local-clone-home');
-  const { run, port } = await startAutoTry(home, { env: { DALAN_GITHUB_URL_LOCAL_MY_CLONE: clone, GITHUB_CLONE_BASE_URL: 'http://127.0.0.1:9' } });
+  const { run, port } = await startAutoTry(home, { env: { DALAN_GITHUB_REPO_URL_LOCAL_SMY_HCLONE: clone, GITHUB_CLONE_BASE_URL: 'http://127.0.0.1:9' } });
   try {
     await run.until(/Waiting for your worker/);
     const bridge = { PATH: process.env.PATH, HOME: home, DALAN_LOOPBACK: '1', DALAN_AUTH_MODE: 'builtin', DALAN_PORT: String(port) };
@@ -963,6 +1066,7 @@ test('a worker that never connects gets bounded diagnostics with the exact comma
     while (virtual < 1_800_000) await sleepMs(100); // half an hour of virtual time
     run.input.end();
     await run.finished;
+    assert.match(run.fullOut, /Self-check passed in 0\.0 s:/, 'elapsed time uses the trial clock');
     assert.equal(run.out.match(/Still waiting for your worker/g).length, 3, 'a bounded number of reminders');
     const shellHome = `DALAN_HOME=${run.home}`;
     const cli = ['node', path.resolve(dalanBin)];

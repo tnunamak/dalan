@@ -35,11 +35,11 @@ import { connectCommand } from '../src/connect-cli.mjs';
 import { runAuthCheck } from '../src/auth-check.mjs';
 import { initAsFiles, rotateKeys } from '../src/as-files.mjs';
 import { docsUrl } from '../src/docs-url.mjs';
-import { workerPrompt } from '../src/worker-prompt.mjs';
+import { configuredStandingWorkerPrompt, workerPrompt } from '../src/worker-prompt.mjs';
 import { stoppedTrialFix } from '../src/try-command.mjs';
 import { formatGetSummary, formatGetEndNote, formatWaitLine } from '../src/get-summary.mjs';
 import { cliCommand } from '../src/cli-name.mjs';
-import { applyPatch, listPatchFiles, materialize, readMaterializeGrant, patchMatchesWorktree, worktreeRoot } from '../src/patch-apply.mjs';
+import { applyPatch, listPatchFiles, materialize, readMaterializeGrant, patchMatchesWorktree, worktreeRoot, resolveUploadedApplyPatch } from '../src/patch-apply.mjs';
 import { terminalSafe, jsonTerminalSafe } from '../src/terminal-safe.mjs';
 import { loadOwnerWorkers, parseWorkers, submitTarget, updateWorkerRepoPolicy, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT } from '../src/workers.mjs';
 import { adminSocketPathError, adminSocketPath } from '../src/admin-socket.mjs';
@@ -150,6 +150,7 @@ function download(id,output,ownerHeaders) {
       const done=value=>{ if(settled) return; settled=true; req.setTimeout(0); resolve(value); };
       res.on('error',error=>{ fail(error); req.destroy(); });
       res.on('aborted',()=>{ fail(new Error('artifact download aborted')); req.destroy(); });
+      res.once('close',()=>{ if(!settled) fail(new Error('artifact download interrupted before the response ended')); });
       if(res.statusCode!==200){
         let body='', tooLarge=false;
         res.on('data',chunk=>{
@@ -495,8 +496,14 @@ async function main() {
     }
     case 'worker': {
       const [action,name,repo,...extra]=args.filter(a=>a!=='--json');
-      if(args.filter(a=>a==='--json').length>1) throw new Error('usage: dalan worker allow|deny NAME OWNER/REPO [--json] | worker list [NAME] [--json]');
+      if(args.filter(a=>a==='--json').length>1) throw new Error('usage: dalan worker allow|deny NAME OWNER/REPO [--json] | worker list [NAME] [--json] | worker prompt NAME [--json]');
       const file=readEnv('DALAN_WORKERS_FILE')||defaultPath(home,'.config/dot-bridge/workers.json');
+      if(action==='prompt') {
+        if(!name||repo!==undefined||extra.length) throw new Error('usage: dalan worker prompt NAME [--json]');
+        result=configuredStandingWorkerPrompt(loadOwnerWorkers(file),name);
+        if(!json) { result=result.prompt; plainOutput=true; }
+        break;
+      }
       if(action==='migrate-repos') {
         if(name!==undefined)throw new Error('usage: dalan worker migrate-repos [--json]; stop the service first');
         // Read existing history without opening Store or migrating its schema.
@@ -555,8 +562,11 @@ async function main() {
         // A text-only job: the text is the brief exactly as typed, with no repository and no file access.
         input = JSON.stringify({ schema_version: 1, request_id: `req_${randomUUID()}`, brief: briefText, inputs: [], expected_output: 'A plain-text answer.', execution_scope: 'read-only' });
       } else {
-        try { input = file ? fs.readFileSync(file, 'utf8') : fs.readFileSync(0, 'utf8'); }
+        let bytes;
+        try { bytes = fs.readFileSync(file || 0); }
         catch(e) { if(!file) throw e; throw jobFix(`cannot read the job file ${JSON.stringify(file)}: ${e.code==='ENOENT'?'no such file':e.code==='EISDIR'?'it is a directory':e.message}`, 'check the path, then run the same dalan submit command again'); }
+        try { input = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes); }
+        catch { throw jobFix(`${file ? `the job file ${JSON.stringify(file)}` : 'the job on standard input'} is not valid UTF-8`, 'save the JSON as UTF-8, then run the same dalan submit command again'); }
       }
       const source=briefGiven?'the --brief job':file?`the job file ${JSON.stringify(file)}`:'the job on standard input';
       let body;
@@ -794,16 +804,28 @@ async function main() {
       break;
     }
     case 'inbox': { result=await inbox(); if(!json) { result='marked' in result?`marked ${result.marked} read${result.unknown?` (${result.unknown.length} not owned: ${result.unknown.join(', ')})`:''}`:formatInbox(result); plainOutput=true; } break; }
-    case 'wait': { refuseUnknownOptions('wait',{flags:['--json','--drained'],values:['--timeout','--producer-thread','--max-claimed','--max-queued']}); if(args.includes('--drained')) { result=await waitDrained(); waitOutput=true; process.exitCode=drainedExitCodes[result.status]; break; } const id=args[0]; if(!id||id.startsWith('-')) throw new Error(`wait needs a request ID: ${cli} wait REQUEST_ID (list your jobs with: ${cli} inbox --all)`); result=await waitForAssignment(id,option('--timeout')); indexArtifacts(id,result); waitOutput=true; process.exitCode=waitExitCode(result.status); if(!json&&process.stdout.isTTY) { result=formatWaitLine(result,{id,cli,seconds:option('--timeout')===null?300:Number(option('--timeout'))}); plainOutput=true; } else if(!json) waitTimeoutNote(id,result); break; }
+    case 'wait': { refuseUnknownOptions('wait',{flags:['--json','--drained'],values:['--timeout','--producer-thread','--max-claimed','--max-queued']});
+      if(!args.includes('--drained')) {
+        for(const flag of ['--producer-thread','--max-claimed','--max-queued'])
+          if(args.includes(flag)) throw new Error(`${flag} needs --drained`);
+      }
+      if(args.includes('--drained')) { result=await waitDrained(); waitOutput=true; process.exitCode=drainedExitCodes[result.status]; break; }
+      const id=args[0]; if(!id||id.startsWith('-')) throw new Error(`wait needs a request ID: ${cli} wait REQUEST_ID (list your jobs with: ${cli} inbox --all)`); result=await waitForAssignment(id,option('--timeout')); indexArtifacts(id,result); waitOutput=true; process.exitCode=waitExitCode(result.status); if(!json&&process.stdout.isTTY) { result=formatWaitLine(result,{id,cli,seconds:option('--timeout')===null?300:Number(option('--timeout'))}); plainOutput=true; } else if(!json) waitTimeoutNote(id,result); break; }
     case 'note': { if(args.some(a=>a.startsWith('-')&&a!=='--json')) throw new Error('note accepts only --json as an option'); const [id,...parts]=args.filter(a=>a!=='--json'),text=parts.join(' '); if(!id||!text) throw new Error('note requires request id and text'); result=await request('/note','POST',{id,text},{'x-owner-capability':receipt(id).token}); break; }
     case 'questions': { const ids=args.filter(a=>a!=='--json');if(ids.length!==1||ids[0].startsWith('-')) throw new Error('questions requires one request id (optional --json)');result=await request('/questions?id='+encodeURIComponent(ids[0]),'GET',null,{'x-owner-capability':receipt(ids[0]).token});break; }
     case 'answer': { if(args.some(a=>a.startsWith('-')&&a!=='--json')) throw new Error('answer accepts only --json as an option');const [id,questionId,...parts]=args.filter(a=>a!=='--json'),text=parts.join(' ');if(!id||!questionId||!text) throw new Error('answer requires request id, question id and text');
       // Every answer goes through the journal: the key and expected revision are saved before the first send, so a crash or a lost reply is retried with the same envelope.
       const owner=()=>({'x-owner-capability':receipt(id).token});
+      const questionPath='/questions?id='+encodeURIComponent(id);
+      const unavailable=()=>new Error(`Question ${questionId} is no longer answerable.`);
+      let listing;
+      try { listing=await request(questionPath,'GET',null,owner()); }
+      catch(error) { if([401,403,404,410].includes(error.http_status)) throw unavailable(); throw error; }
+      if(listing?.available===false||!Array.isArray(listing?.questions)||!listing.questions.some(q=>q?.question_id===questionId))throw unavailable();
       result=await answerThroughJournal({receiptsDir:receipts,job:id,questionId,text,
         readRevision:async()=>{const got=await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,owner());return Number.isSafeInteger(got.protocol_revision)?got.protocol_revision:null;},
         post:envelope=>request('/answer','POST',envelope,owner(),ANSWER_TIMEOUT_MS),
-        readQuestion:async()=>(await request('/questions?id='+encodeURIComponent(id),'GET',null,owner())).questions.find(q=>q.question_id===questionId)});
+        readQuestion:async()=>(await request(questionPath,'GET',null,owner())).questions.find(q=>q.question_id===questionId)});
       break; }
     case 'tell': {
       const worker=option('--worker'), work=option('--work'), valued=new Set(['--worker','--work']);
@@ -912,15 +934,27 @@ async function main() {
       // A job revised before any reservation is refused here, and again by the bridge when the apply is reserved. An open
       // reservation is not trusted from this read: it may have been released or taken over since, so every run reserves.
       if(got.revised_by&&!open) throw Object.assign(new Error(`${id} was revised by ${got.revised_by.request_id}; its patch is not applied. Apply the patch of ${got.revised_by.request_id} instead (dalan get ${got.revised_by.request_id}).`),{local_code:'stale_revision'});
-      const ev=got.report?.workspace_evidence, art=ev?.patch_artifact;
-      if(!art?.artifact_id||!art.size) throw new Error('this result has no patch artifact (nothing to apply)');
+      const ev=got.report?.workspace_evidence;
+      let art=ev?.patch_artifact;
       const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'dot-apply-')), file=path.join(tmp,'patch.diff');
       const phase=(name,extra={})=>request('/decide','POST',{id,decision:'applied',phase:name,via:'apply',...extra},headers);
       const reserve=async()=>{ try { return await phase('reserve'); } catch(e) { if(e.http_status===400&&/^stale_revision/.test(e.message)) throw e; throw new Error(`not applied: the bridge did not reserve the apply (${e.message}), so ${dir} is unchanged`); } };
       const confirm=async attempt=>{ try { return await phase('confirm',{attempt}); } catch(e) { throw new Error(`the patch is in ${dir}, but the bridge did not confirm it (${e.message}). ${id} still shows an apply in progress. Run dalan apply ${id} again: if the tree still holds the patch it confirms without writing.`); } };
       try {
-        await download(art.artifact_id,file);
-        const patch=fs.readFileSync(file), patchArgs={dir,patch,sha256:art.sha256,baseSha:ev.base_sha??got.assignment?.inputs?.[0]?.base_sha};
+        let patch;
+        if(art?.artifact_id&&art.size) {
+          await download(art.artifact_id,file,headers);
+          patch=fs.readFileSync(file);
+        } else {
+          const selected=await resolveUploadedApplyPatch(got,tmp,async candidate=>{
+            const target=path.join(tmp,`${candidate.artifact_id}.diff`);
+            await download(candidate.artifact_id,target,headers);
+            return fs.readFileSync(target);
+          });
+          if(!selected) throw new Error('this result has no patch artifact (nothing to apply)');
+          ({artifact:art,patch}=selected);
+        }
+        const patchArgs={dir,patch,sha256:art.sha256,baseSha:ev?.base_sha??got.assignment?.inputs?.[0]?.base_sha};
         // Two phases, so the bridge never records an effect before it happens, and a fencing token so that only the run that
         // reserved last can write or confirm. Every run reserves, fresh or resumed: the bridge's stale check and the new token
         // share one transaction, so a correction that landed since any earlier read makes it refuse and nothing is written. The

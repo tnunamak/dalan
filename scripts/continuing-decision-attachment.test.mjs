@@ -8,7 +8,8 @@ import {
 
 const src=readFileSync(new URL('../bin/dot-acp-agent.mjs',import.meta.url),'utf8');
 const slice=(a,b)=>{const start=src.indexOf(a),end=src.indexOf(b,start+1);assert.ok(start>=0&&end>start);return src.slice(start,end);};
-const code=slice('function assertNativeBinding(', '\nasync function resultText(')+
+const code=slice('async function flushPatchObservations(', '\n// ---------------------------------------------------------------- the turn')+
+  slice('function assertNativeBinding(', '\nasync function resultText(')+
   slice('function currentTurn(', '\nfunction storedRepositoryContext(')+slice('function storedRepositoryContext(', '\nasync function heartbeat(');
 
 const id='dec_fixture_attachment', otherHandle=nativeContinuingHandle('another-session');
@@ -23,7 +24,7 @@ function rig({handle,owner=true,worker='dot',status='queued',override={}}={}){
   const read=async requested=>{assert.equal(requested,id);if(!owner)throw new Refusal('another owner');return row;};
   const waitLoop=async (_s,c)=>({text:c.pending.rid});
   const f=runInNewContext(code+'\n({acquire,runTurn})',{
-    WORKER:'dot', MAX_ATTEMPTS:1, CONTINUE_PROMPT:'Continue', Refusal, Date, parsePrompt, parseNativeFollow,
+    WORKER:'dot', MAX_ATTEMPTS:1, CONTINUE_PROMPT:'Continue', isContinuation:text=>text.trim().replace(/\s+/g,' ')==='Continue', Refusal, Date, parsePrompt, parseNativeFollow,
     nativeContinuingHandle, sha256, withoutNote, explicitReadIntent, attemptId, withReadScope:x=>x,
     readRow:read,readRowOrThrow:read,saveSession:()=>{},waitLoop,
     call:async route=>{calls++;assert.equal(route,'/status');return {default_worker:'dot',owner_features:{continuing_subagents:1}};},

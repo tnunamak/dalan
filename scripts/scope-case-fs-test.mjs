@@ -30,7 +30,7 @@ try {
   fs.writeFileSync(path.join(repo, 'keys/public.txt'), 'ok\n');
   run('git', ['init', '-q']); run('git', ['config', 'user.email', 'test@example.com']); run('git', ['config', 'user.name', 'Test']);
   run('git', ['add', '.']); run('git', ['commit', '-qm', 'base']);
-  process.env.DALAN_GITHUB_URL_EXAMPLE_OWNER_FIXTURE = repo;
+  process.env.DALAN_GITHUB_REPO_URL_EXAMPLE_HOWNER_SFIXTURE = repo;
   const store = new Store(path.join(home, 'db.sqlite')), ws = new Workspace(store), id = `req_${randomUUID()}`;
   store.submit({ schema_version: 1, request_id: id, brief: 'fixture', inputs: [{ github_repo: 'example-owner/fixture', base_sha: run('git', ['rev-parse', 'HEAD']) }],
     expected_output: 'findings', execution_scope: 'read-only', scope_paths: ['keys'],

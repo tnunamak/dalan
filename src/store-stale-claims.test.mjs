@@ -55,7 +55,7 @@ test('suite self-test accepts a Node executable path containing spaces and an ap
   });
   assert.ifError(result.error);
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /PASS segment runner continues after failures/);
+  assert.match(result.stdout, /PASS segment runner continues after command and unreadable skip report failures/);
 });
 
 for (const [name, segments, testScript, diagnostic] of [

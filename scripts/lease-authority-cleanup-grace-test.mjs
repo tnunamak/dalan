@@ -71,17 +71,19 @@ const beforeDeadline=({s,id,c,D})=>{
 const pass=text=>console.log('PASS '+text);
 
 try {
-  // Successful progress moves an ordinary D; use a separate fixture so the
-  // boundary cases below do not accidentally test an already-renewed deadline.
+  // Progress after recent successful work moves an ordinary D; keep this
+  // separate from the untouched-deadline boundary cases below.
   {
     const {s,id,c,D}=make('live-progress');
+    now=D-2;
+    assert.equal(s.recordSuccessfulClaimWork(id,c.claim_id,'subject','dot'),true);
     now=D-1;
     assert.equal(s.progress(id,c.claim_id,'still working','subject').recorded,true);
     assert.equal(s.get(id).claim.last_claim_activity_at,iso(now));
     assert.equal(s.get(id).claim.lease_expires_at,iso(now+LEASE));
     now+=LEASE;expired(s,id,c,now);
     close(s);
-    pass('ordinary progress at D-1 succeeds and extends D; progress at the new D changes nothing');
+    pass('ordinary progress with recent successful work extends D; progress at the new D changes nothing');
   }
   {
     const f=make('no-grace'),{s,id,c,D}=f;

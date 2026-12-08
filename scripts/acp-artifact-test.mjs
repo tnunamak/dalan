@@ -6,7 +6,7 @@ import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { adminArtifact } from '../src/acp-bridge.mjs';
+import { adminArtifact, sha256 } from '../src/acp-bridge.mjs';
 
 async function withServer(t, respond) {
   const dir = await mkdtemp(join(tmpdir(), 'da-'));
@@ -50,4 +50,24 @@ test('an artifact response silent for six seconds hits the five-second stall tim
   assert.equal(await adminArtifact(socket, 'fixture-artifact', 'fixture-token'), null);
   const elapsed = performance.now() - started;
   assert.ok(elapsed >= 4500, `expected the stall bound, got ${elapsed} ms`);
+});
+
+test('the ACP artifact reader bounds declared and streamed bytes', async t => {
+  const limit = 5;
+  const ordinary = Buffer.from('12345'), oversized = Buffer.from('123456');
+  const socket = await withServer(t, (req, res) => {
+    const kind = new URL(req.url, 'http://fixture').searchParams.get('id');
+    const body = kind === 'allowed' || kind === 'bad-digest' ? ordinary : oversized;
+    res.setHeader('x-artifact-sha256', kind === 'bad-digest' ? sha256(oversized) : sha256(body));
+    if (kind === 'chunked') {
+      res.write(body.subarray(0, 3));
+      res.end(body.subarray(3));
+    } else {
+      res.setHeader('content-length', body.length);
+      res.end(body);
+    }
+  });
+  const read = id => adminArtifact(socket, id, 'fixture', 1000, 30_000, { maxBytes: limit });
+  assert.deepEqual(await Promise.all(['allowed', 'declared', 'chunked', 'bad-digest'].map(read)),
+    [ordinary, null, null, null]);
 });

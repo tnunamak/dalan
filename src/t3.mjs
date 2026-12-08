@@ -60,7 +60,7 @@ export function callT3(args,input='',options={}) {
         try { process.kill(-processGroupId,'SIGKILL'); } catch(error) { if(error.code!=='ESRCH') return reject(error); }
         try { await settleProcessGroup(processGroupId); } catch(error) { return reject(error); }
       }
-      if(timedOut)return reject(new Error(`t3code timeout after ${timeoutMs}ms`));
+      if(timedOut)return reject(Object.assign(new Error(`t3code timeout after ${timeoutMs}ms`),{code:'DALAN_T3_TIMEOUT'}));
       if(limitError)return reject(limitError);
       if(spawnError)return reject(spawnError);
       if(code!==0) {
@@ -177,8 +177,8 @@ export function waitArgs({ thread, timeout, detail, max_chars } = {}) {
 
 // Metadata requires a CLI supporting threads inspect. Never fall back to a
 // transcript read: its truncation happens after fetching the whole history.
-export async function inspectMetadata(threadId, invoke=callT3) {
-  try { return await invoke(['threads','inspect','--thread',threadId]); }
+export async function inspectMetadata(threadId, invoke=callT3, options) {
+  try { return await invoke(['threads','inspect','--thread',threadId],'',options); }
   catch(error) { throw new Error('T3 metadata lookup requires supported threads inspect: '+safeDiagnostic(error.message,2000),{cause:error}); }
 }
 export async function inspectThread(threadId, environmentId) {
@@ -191,7 +191,8 @@ export async function inspectThread(threadId, environmentId) {
 // nothing else that tells them apart (measured on T3 4643: docs/t3-wake-fence-r4.md). A wake after either starts a new run.
 // So a latest run in one of these states holds the wake. A held wake over-fences a plain interrupt: it costs a held wake, never a wrong one.
 // A 'failed' run errored on its own, and a wake that restarts it is how a crashed or usage-limited parent resumes, so it is runnable.
-export const runnableRunStatuses=['completed','running','failed'];
+// Queued and starting runs keep the thread active; the wake waits behind the new run.
+export const runnableRunStatuses=['completed','running','queued','starting','failed'];
 export const heldRunStatuses=['interrupted','cancelled','canceled'];
 // The parent generation: the thread, its environment and the latest run seen in one inspect.
 export const threadGeneration=(thread,environmentId)=>({threadId:thread.id,environmentId,runId:thread.latestRun?.runId??null,ordinal:Number.isInteger(thread.latestRun?.ordinal)?thread.latestRun.ordinal:null});

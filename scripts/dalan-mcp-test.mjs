@@ -16,6 +16,7 @@ import { reservedPort } from '../src/test-support/port.mjs';
 import { createRequesterWorkRoute, handleFrame, main, projectAdmission, TOOLS } from '../src/mcp-stdio.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { updateWorkerRepoPolicy } from '../src/workers.mjs';
+process.env.DALAN_TEST_NO_GITHUB = '1';
 
 // This branch executes fully wired stdio dispatch against the fake owner adapter without opening a socket.
 if(process.argv.includes('--continuing-fixture-only')) {
@@ -371,6 +372,9 @@ try {
     assert.equal(refused.isError, true, name);
     assert.match(refused.content[0].text, /is not a valid request id.*cannot start with a dash/, name);
   }
+  const madeUpHandle = await call('dalan_work_offer', { subagent_id: 'codex-dalan-ops-status-sentence', assignment });
+  assert.equal(madeUpHandle.isError, true);
+  assert.match(madeUpHandle.content[0].text, /is not a handle Dalan returned.*Leave subagent_id out on a first offer/);
   const forecast = await call('dalan_forecast', { assignment, execution: 'none' });
   assert.notEqual(forecast.isError, true, JSON.stringify(forecast));
   const forecastAnswer = textOf(forecast);
@@ -473,7 +477,8 @@ try {
   }
   const partialRepo = await call('dalan_submit', { assignment: taskAssignment, repo: 'example/repo' });
   assert.equal(partialRepo.isError, true);
-  assert.match(partialRepo.content[0].text, /repo and base/);
+  // A repository without a base is resolved to its default branch; with no reachable GitHub it is refused before anything is sent.
+  assert.match(partialRepo.content[0].text, /could not resolve the default branch/);
 
   // A resubmission of the same assignment is idempotent, as in the CLI.
   const again = await call('dalan_submit', { assignment, execution: 'none', priority_class: 'background', requirements: [] });

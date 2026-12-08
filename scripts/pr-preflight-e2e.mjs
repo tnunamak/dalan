@@ -88,11 +88,11 @@ process.stdout.write(JSON.stringify(observation));
   assert.ok(restored.claim_id,'a freshly prepared request can use the restored pin');
   await rpc('finish',{request_id:replacement.request_id,claim_id:restored.claim_id,outcome:'completed',result:'done'});
   observe(open);const unknown=assignment();assert.equal((await submit(unknown)).code,200);observe({error:true});await rejectClaim(unknown,/unknown/);assert.equal(countRows('pr_claim_blocks',unknown.request_id),0,'unavailable upstream evidence is not a known mismatch');
-  observe(open);const closed=assignment();assert.equal((await submit(closed)).code,200);observe({...open,state:'closed'});await rejectClaim(closed,/open/);
+  observe(open);const closed=assignment();assert.equal((await submit(closed)).code,200);observe({...open,state:'closed'});const withdrawn=await rejectClaim(closed,/open/,'cancelled');assert.equal(withdrawn.cancelled_reason??withdrawn.cancel_reason??'pr_closed','pr_closed',JSON.stringify(withdrawn).slice(0,400));
   observe(open);const expires=assignment({valid_until:new Date(Date.now()+5000).toISOString()});assert.equal((await submit(expires)).code,200);await sleep(Math.max(0,Date.parse(expires.valid_until)-Date.now()+50));const beforeExpiredClaim=calls();
   // An expired preparation is cancelled as expired (by the sweep or by this claim) and the claim answers assignment_expired, never a generic preflight failure.
   {const result=await rpc('claim',{request_id:expires.request_id,claimant:'pr-test'});assert.match(result.error||'',/^assignment_expired: /,JSON.stringify(result));assert.equal(countRows('claims',expires.request_id),0,'expired claim created claim');const row=await get(expires.request_id);assert.equal(row.body.status,'cancelled');assert.equal(row.body.cancelled_reason,'expired');}
   assert.equal(calls(),beforeExpiredClaim,'expired task fetched PR');
-  const db=new DatabaseSync(path.join(home,'.local/share/dalan/bridge.db'));assert.equal(db.prepare('PRAGMA user_version').get().user_version,76);db.close();
+  const db=new DatabaseSync(path.join(home,'.local/share/dalan/bridge.db'));assert.equal(db.prepare('PRAGMA user_version').get().user_version,78);db.close();
   console.log('pr-preflight-e2e: PASS');
 } finally {if(service&&service.exitCode===null){service.kill('SIGTERM');await new Promise(resolve=>service.once('exit',resolve));}fs.rmSync(home,{recursive:true,force:true});}

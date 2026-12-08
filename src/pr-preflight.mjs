@@ -36,7 +36,10 @@ export async function preflightPR(assignment, { now = Date.now, read = readPullR
   // Check time again after I/O: a response cannot refresh an expired preparation.
   prInput(assignment, now());
   if (!remote || !['open', 'closed'].includes(remote.state) || typeof remote.draft !== 'boolean' || !fullSha.test(remote.head?.sha ?? '')) throw Object.assign(new Error('pr_head_unknown: incomplete GitHub observation'),{code:'DOT_BRIDGE_INFRASTRUCTURE'});
-  if (remote.state !== 'open' || remote.merged === true) throw new Error('PR is no longer open');
+  // A merged or closed PR withdraws the queued job, like a moved head: no worker should be offered it again.
+  if (remote.state !== 'open' || remote.merged === true) throw Object.assign(new Error('PR is no longer open'), {
+    prHeadMismatch: { pinned: input.head_sha, observed: remote.merged === true ? 'merged' : 'closed' },
+  });
   if (remote.head.sha !== input.head_sha) throw Object.assign(new Error('pr_head_mismatch: pinned revision moved'), {
     prHeadMismatch: { pinned: input.head_sha, observed: remote.head.sha },
   });

@@ -23,7 +23,9 @@ async function runUntilSignalled(signal) {
   for (let i = 0; i < 200 && !(port && out.includes('admin socket')); i++) await new Promise(r => setTimeout(r, 50));
   assert.ok(port && out.includes('admin socket'), `server did not start:\n${out}`);
   server.kill(signal);
-  const result = await Promise.race([closed, new Promise(r => setTimeout(() => r(null), 10000))]);
+  let timer;
+  const deadline = new Promise(resolve => { timer = setTimeout(() => resolve(null), 10000); });
+  const result = await Promise.race([closed, deadline]).finally(() => clearTimeout(timer));
   if (!result) { server.kill('SIGKILL'); assert.fail(`server ignored ${signal}`); }
   return { ...result, out };
 }

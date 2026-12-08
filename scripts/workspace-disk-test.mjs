@@ -18,7 +18,7 @@ try {
   for(const [name,envName] of [['fixture','FIXTURE'],['other','OTHER'],['stale','STALE']]) {
     const dir=path.join(home,`repo-${name}`);fs.mkdirSync(dir);run('git',['init','-q'],dir);run('git',['config','user.email','t@example.com'],dir);run('git',['config','user.name','T'],dir);
     fs.writeFileSync(path.join(dir,'a.txt'),'a\n');run('git',['add','.'],dir);run('git',['commit','-qm','base'],dir);
-    repos[name]={full:`example-owner/${name}`,base:run('git',['rev-parse','HEAD'],dir)};process.env[`DALAN_GITHUB_URL_EXAMPLE_OWNER_${envName}`]=dir;
+    repos[name]={full:`example-owner/${name}`,base:run('git',['rev-parse','HEAD'],dir)};process.env[`DALAN_GITHUB_REPO_URL_EXAMPLE_HOWNER_S${envName}`]=dir;
   }
   const workers=parseWorkers({workers:{dot:{capabilities:[]},lark:{capabilities:[]}},default_execution:'host'},{builtin:true});
   const store=new Store(path.join(data,'bridge.db'),{workers}),db=store.db;
@@ -82,8 +82,8 @@ try {
 
   // These distinct repository strings collided under slash-to-double-underscore encoding.
   {
-    process.env.DOT_BRIDGE_GITHUB_URL_A__B_C=path.join(home,'repo-fixture');
-    process.env.DOT_BRIDGE_GITHUB_URL_A_B__C=path.join(home,'repo-fixture');
+    process.env.DALAN_GITHUB_REPO_URL_A_U_UB_SC=path.join(home,'repo-fixture');
+    process.env.DALAN_GITHUB_REPO_URL_A_SB_U_UC=path.join(home,'repo-fixture');
     async function makeInput(full) {
       const id=`req_${randomUUID()}`,payload={schema_version:1,request_id:id,brief:'cache key collision',inputs:[{github_repo:full,base_sha:repos.fixture.base}],expected_output:'patch',execution_scope:'implementation'};
       store.submit(payload,'thread','env','owner',false,null,'normal',null,payload,null,'dot');targets[id]='dot';claims[id]=store.claim(id,'dot','subject',99,null,'dot').claim_id;ws.ensure(id,claims[id],'subject',false,'dot');return id;

@@ -194,6 +194,38 @@ try {
     }
   });
 
+  await step('duplicate admission joins exact work without publishing a stale queue forecast', async () => {
+    const source=fs.readFileSync(new URL('../bin/dot-acp-agent.mjs',import.meta.url),'utf8');
+    const begin=source.indexOf('async function acquire('), end=source.indexOf('\nasync function resultText(',begin);
+    assert.ok(begin>=0 && end>begin);
+    const stale={start:'queued',ahead:{count:99}};
+    for(const current of [{status:'claimed',execution:'none',admission:stale},null]){
+      let reads=0,previews=0,submits=0;
+      const acquire=runInNewContext(source.slice(begin,end)+'\nacquire',{
+        explicitReadIntent:()=>null,sha256:()=> 'fixture',MAX_ATTEMPTS:2,attemptId:x=>x,
+        readRow:async()=>{if(++reads===1)return null;if(!current)throw Error('fixture refresh unavailable');return current;},
+        WORKER:null,IN_FLIGHT_CAP:5,bridgeRefusal:()=>null,VALID_MS:50_000,
+        prepareAssignmentWithContext:async()=>({assignment:{inputs:[],execution_scope:'read-only'}}),
+        tokenFor:()=> 'inert',SUBMIT_DEADLINE_MS:1_000,currentTurn:()=>true,publishPending(){},
+        call:async(route)=>{
+          if(route==='/status')return {default_worker:'dot'};
+          if(route==='/submit-preview'){previews++;return {verdict:'admissible'};}
+          if(route==='/submit'){submits++;return {duplicate:true,status:'claimed',execution:'none',admission:stale};}
+          assert.fail(route);
+        },
+        withReadScope:x=>x,withExpectedWait:()=> 'stale queue estimate',
+        attachedAdmission:r=>({status:r.status,execution:r.execution,...(r.status==='queued'?r.admission:{})}),
+        Refusal:class extends Error{},transient:()=>false,
+      });
+      const result=await acquire({}, {root:true,requestRoot:'req_fixture',brief:'fixture',priority:'normal'},
+        {abort:new AbortController(),promptRequestId:'local',observations:[]});
+      assert.equal(result.admission.status,'claimed');
+      assert.notEqual(result.admission.start,'queued');
+      assert.equal(result.expectedWaitLine,'');
+      assert.equal(reads,2);assert.equal(previews,1);assert.equal(submits,1);
+    }
+  });
+
   await step('a resident session load replays its completed turn without new work', async () => {
     const source = fs.readFileSync(new URL('../bin/dot-acp-agent.mjs', import.meta.url), 'utf8');
     const start = source.indexOf('  .onRequest(acp.methods.agent.session.load,');
@@ -213,7 +245,7 @@ try {
     // The prompt handler calls the module's own completedReplay when it exists; run the real one beside the extracted handlers.
     const replaySource = replayAt >= 0 && replayEnd > replayAt ? ';\n' + source.slice(replayAt, replayEnd) : '';
     runInNewContext('agent' + source.slice(start,end) + replaySource, {
-      agent, acp, AbortController, WORKER:'dot', parsePrompt, CONTINUE_PROMPT: continuation, sessionFile:()=>{}, readJsonPrivate:()=>null, cancellationFile:()=>{}, withdrawSavedCancellation:async()=>null,
+      agent, acp, AbortController, WORKER:'dot', parsePrompt, CONTINUE_PROMPT: continuation, isContinuation:text=>text.trim().replace(/\s+/g,' ')===continuation, sessionFile:()=>{}, readJsonPrivate:()=>null, cancellationFile:()=>{}, withdrawSavedCancellation:async()=>null,
       touchSession:()=>state, configOptions:()=>[], lockSession:async()=>({release(){}}),
       currentTurn:(s,ctl)=>s.ctl===ctl, readSession:()=>({completed:[finished]}),
       promptText:value=>value, saveSession:()=>{saves++;},

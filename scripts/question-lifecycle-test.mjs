@@ -60,14 +60,14 @@ if(process.argv[2]==='--answer-racer') {
     console.log('PASS absent and terminal answer refusals preserve state and cancelled late evidence');
     for(const outcome of ['blocked','failed']) {
       const id='unanswered_'+outcome,grant=job(id);ask(id,grant);
-      const receipt=store.finish(id,grant.claim_id,outcome,'cannot proceed','question remains unanswered','subject-1');
+      const receipt=store.finish(id,grant.claim_id,outcome,outcome==='blocked'?'reason: needs_decision, cannot proceed':'cannot proceed','question remains unanswered','subject-1');
       assert(receipt.receipt_id);const question=store.questions(id)[0];
       assert.equal(question.answer,null);assert.equal(question.answered_at,null);assert.equal(question.consumed_at,null);
       assert.equal(store.get(id).status,'finished');assert.equal(store.get(id).report.outcome,outcome);
       refused('TERMINAL',()=>store.consumeAnswer(id,grant.claim_id,'Q','subject-1'));
       refused('TERMINAL',()=>store.answerQuestion(id,'Q','late answer'));
       assert.throws(()=>store.claim(id,'new holder','subject-2',100),/finished|terminal/);
-      assert.equal(store.finish(id,grant.claim_id,outcome,'cannot proceed','question remains unanswered','subject-1').receipt_id,receipt.receipt_id);
+      assert.equal(store.finish(id,grant.claim_id,outcome,outcome==='blocked'?'reason: needs_decision, cannot proceed':'cannot proceed','question remains unanswered','subject-1').receipt_id,receipt.receipt_id);
     }
     console.log('PASS blocked/failed finish preserves open owner audit question without consumption or further authority');
 
@@ -114,13 +114,13 @@ if(process.argv[2]==='--answer-racer') {
       const id='terminal_wake_'+outcome+'_'+state,grant=job(id);ask(id,grant);store.answerQuestion(id,'Q','saved answer');
       const event=store.db.prepare("SELECT * FROM notifications WHERE request_id=? AND wake_kind='owner_note'").get(id);
       store.db.prepare('UPDATE notifications SET state=? WHERE id=?').run(state,event.id);
-      const receipt=store.finish(id,grant.claim_id,outcome,'cannot continue','unconsumed answer retained','subject-1');
+      const receipt=store.finish(id,grant.claim_id,outcome,outcome==='blocked'?'reason: needs_decision, cannot continue':'cannot continue','unconsumed answer retained','subject-1');
       const question=JSON.stringify(store.questions(id)),history=JSON.stringify(events(id));
       assert.equal(store.startAttempt(event.id),null,'terminal answer wake must not dispatch');
       assert.equal(store.db.prepare('SELECT state FROM notifications WHERE id=?').get(event.id).state,'suppressed');
       assert.equal(JSON.stringify(store.questions(id)),question);assert.equal(JSON.stringify(events(id)),history);
       assert.equal(store.questions(id)[0].answer,'saved answer');assert.equal(store.questions(id)[0].consumed_at,null);
-      assert.equal(store.finish(id,grant.claim_id,outcome,'cannot continue','unconsumed answer retained','subject-1').receipt_id,receipt.receipt_id);
+      assert.equal(store.finish(id,grant.claim_id,outcome,outcome==='blocked'?'reason: needs_decision, cannot continue':'cannot continue','unconsumed answer retained','subject-1').receipt_id,receipt.receipt_id);
     }
     console.log('PASS pending/failed answer wakes suppressed after blocked/failed finish with audit facts and finish retry intact');
 

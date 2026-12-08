@@ -39,7 +39,7 @@ await new Promise(resolve => jwks.listen(0, '127.0.0.1', resolve));
 const jwksPort = jwks.address().port, issuer = `http://127.0.0.1:${jwksPort}/realm`;
 fs.writeFileSync(path.join(config,'workers.json'),JSON.stringify({default_execution:'host',workers:{dot:{workspaceAllowed:true,connections:[{issuer,subject:'dot',client_id:'fixture-client'}],repos:['example-owner/fixture']}}}),{mode:0o600});
 fs.writeFileSync(path.join(config, 'oauth.env'), `OAUTH_ISSUER=${issuer}\nOAUTH_AUDIENCE=${audience}\nOAUTH_JWKS_URI=http://127.0.0.1:${jwksPort}/jwks\nOAUTH_ALLOWED_SUBJECTS=dot\n`, { mode: 0o600 });
-const env = { ...process.env, HOME: home, DOT_BRIDGE_PORT: '0', DOT_BRIDGE_AUTH_MODE: 'oauth', DOT_BRIDGE_TEST_OAUTH: '1', DOT_BRIDGE_ENABLE_WORKSPACE: '1', DOT_BRIDGE_T3_DRY_RUN: '1', DALAN_HOST_CHECKS: '1', DOT_BRIDGE_WORKSPACE_ROOT: path.join(home, 'work'), DALAN_GITHUB_URL_EXAMPLE_OWNER_FIXTURE: repo };
+const env = { ...process.env, HOME: home, DOT_BRIDGE_PORT: '0', DOT_BRIDGE_AUTH_MODE: 'oauth', DOT_BRIDGE_TEST_OAUTH: '1', DOT_BRIDGE_ENABLE_WORKSPACE: '1', DOT_BRIDGE_T3_DRY_RUN: '1', DALAN_HOST_CHECKS: '1', DOT_BRIDGE_WORKSPACE_ROOT: path.join(home, 'work'), DALAN_GITHUB_REPO_URL_EXAMPLE_HOWNER_SFIXTURE: repo };
 const service = spawn(process.execPath, ['src/server.mjs'], { cwd: path.resolve(new URL('..', import.meta.url).pathname), env, stdio: ['ignore', 'pipe', 'pipe'] });
 let ready = false, stderr = '';
 let stdout = '';
@@ -86,7 +86,7 @@ try {
   assert.equal(fs.existsSync(path.join(home, 'SHOULD_NOT_RUN')), false);
   console.log('PASS authenticated HTTP unallowlisted run_check: no runnable advertisement, process, row or artifact');
   if(process.platform==='linux') {
-    await call('finish',{request_id:id,claim_id:claim.claim_id,outcome:'blocked',summary:'Owner authorization is required',result:'The unallowlisted check was refused.'});
+    await call('finish',{request_id:id,claim_id:claim.claim_id,outcome:'blocked',summary:'reason: scope_denied, owner authorization is required',result:'The unallowlisted check was refused.'});
     const budget={cpu_ms:10000,wall_ms:15000,memory_bytes:256*1024**2,processes:32,disk_write_bytes:8*1024**2,output_bytes:8192};
     const check={argv:['/runtime/node','-e','const fs=require("fs");try{fs.writeFileSync("node_modules/new-file","bad");process.exit(9)}catch(e){if(!["EROFS","EACCES"].includes(e.code))throw e}console.log("HTTP_PREPARED_VERIFIED")'],host_budget:budget,timeout_ms:15000,output_bytes:8192};
     fs.writeFileSync(path.join(config,'checks.json'),JSON.stringify({'example-owner/fixture':{checks:{default:check}}}),{mode:0o600});

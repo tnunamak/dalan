@@ -62,6 +62,8 @@ Anthropic's test guide says to verify connected state, review **Tool permissions
 
 For this smoke, require `list_pending`, `get`, `claim`, `progress` and `finish`; `ack_message` is only for messages. With global T3 tools disabled, the process-wide catalog omits `t3_thread_*` and still advertises `notify_owner`; the worker's missing `t3` capability must make a direct `notify_owner` call fail. Advertised names do not grant authority. Repository tools may depend on existing host configuration, but are unnecessary and must not be called for the execution-none job. Verify the actual `claim` schema, including optional `acquisition_id`, instead of importing ChatGPT's refresh behavior. Missing tools or excess privileges are owner blockers; do not expand policy.
 
+For separately authorized recurring work after the manual smoke, run `dalan worker prompt NAME` and paste its output into the worker's standing instructions. Use the one-job instructions below for the manual smoke; this command does not schedule or start a worker.
+
 ## 4. One owner-submitted text smoke
 
 Only after the owner authorizes a real trial, create the assignment locally. This generates a unique request ID and harmless nonce; it does not submit anything:
@@ -104,6 +106,17 @@ dalan get REQUEST_ID --json
 ```
 
 Confirm that the job's status is `finished` and its report outcome is `completed`. Check the intended worker, execution `none` and the exact `SMOKE` value from `first-job.json`. A chat answer without the matching bridge report is not completion. After reviewing the report, run `dalan decide REQUEST_ID accepted`. Stop after this one job; repository work and recurring runs need their own setup.
+
+## Hosted chats act only when messaged
+
+A hosted chat worker, such as a claude.ai or Duet conversation, runs only when it receives a message. It cannot wait in the background and keep checking the queue, so "check again every few minutes" in its instructions does nothing once its reply ends. A worker that finds the queue empty stops there.
+
+To keep it working, choose one:
+
+- **Recurring trigger.** Use the client's own scheduled or recurring check to send the worker the loop from [pull workers](pull-workers.md#what-one-run-does) on a timer. The client may set a minimum interval: one claude.ai (Duet) account allowed hourly at most and refused every 5 minutes. Each run costs a model run even when the queue is empty.
+- **Ping per job.** Send the chat a message (by hand, or from a signal hook that sees `work: true`) each time a job is queued. Nothing runs while the queue is empty.
+
+Either way, each wake should claim at most one job, finish or block it, and then stop. Two wakes that overlap are safe because `claim` is atomic.
 
 ## 5. Limits and owner acceptance record
 

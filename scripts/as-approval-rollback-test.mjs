@@ -34,5 +34,17 @@ try {
   const replaced = store.commitApproval({ code: retry.code, worker: 'lark', grantId: 'retry-grant', snapshot, replace: true });
   assert.equal(replaced.replaced.connection_id, original.connection_id);
   assert.equal(store.activeConnection('lark').connection_id, replaced.connection_id);
+  // A reservation that expired before the final commit is refused and writes nothing.
+  let clock = Date.now();
+  const timed = new AsStore(path.join(home, 'timed.sqlite'), { now: () => clock });
+  try {
+    timed.addStaticClient(snapshot.client_id, { client_id: snapshot.client_id, redirect_uris: [snapshot.redirect_uri], token_endpoint_auth_method: 'none' });
+    const late = timed.pairingFor('interaction-late', snapshot, timed.openWindow('lark', 5));
+    assert.equal(timed.reserve(late.code), true);
+    clock = late.expires_at;
+    assert.throws(() => timed.commitApproval({ code: late.code, worker: 'lark', grantId: 'late-grant', snapshot, replace: false }), /pairing approval expired/);
+    assert.equal(timed.connections().length, 0);
+    assert.equal(timed.pairingByCode(late.code).state, 'approving');
+  } finally { timed.close(); }
   console.log('PASS failed approval replacement rolls back both connection writes; restart and later replacement work');
 } finally { store.close(); fs.rmSync(home, { recursive: true, force: true }); }

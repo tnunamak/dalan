@@ -215,7 +215,8 @@ try {
     const listed=()=>s.recordListed(s.listPending('dot'),5);
     listed();
     for(let i=0;i<6;i++) {
-      now+=10*MIN;s.progress('seed_0',active,'still working');
+      // A worker that is really working makes work calls; a heartbeat alone no longer keeps the lease (claims stop renewing without work).
+      now+=10*MIN;s.recordSuccessfulClaimWork('seed_0',active,'local-principal','dot');s.progress('seed_0',active,'still working');
       if(i<5) { listed(); assert(row().eligible_since===null&&row().skipped_at===null,'F3c: a normally busy worker must not skip'); }
     }
     listed();
@@ -234,6 +235,7 @@ try {
     s.recordToolActivity('seed_0','local-principal',active.worker,'read_file',{workspace:true});
     for(let i=0;i<7;i++) {
       now+=10*MIN;
+      s.recordSuccessfulClaimWork('seed_0',active.claim_id,'local-principal',active.worker);
       s.progress('seed_0',active.claim_id,'still working');
       s.recordListed(s.listPending(),5);
       const row=s.db.prepare('SELECT eligible_since,skipped_at FROM assignments WHERE request_id=?').get(id);
@@ -250,14 +252,16 @@ try {
     now+=HOUR+MIN;
     const resumed=s.resume('seed_0','local-principal');
     assert(resumed.epoch===2,'fixture must use the explicit resume path');
+    // A heartbeat no longer renews a claim without work, so the fresh grace lasts one lease; later heartbeats are refused.
+    const heartbeat=()=>{try{s.progress('seed_0',resumed.claim_id,'still working');}catch(error){if(!/lease_expired/.test(error.message))throw error;}};
     for(let i=0;i<6;i++) {
-      s.progress('seed_0',resumed.claim_id,'still working');
+      heartbeat();
       s.recordListed(s.listPending(),5);
       const row=s.db.prepare('SELECT eligible_since,skipped_at FROM assignments WHERE request_id=?').get(id);
-      assert(row.eligible_since===null&&row.skipped_at===null,'resumed claim lost its fresh grace window');
+      if(i===0) assert(row.eligible_since===null&&row.skipped_at===null,'resumed claim lost its fresh grace window');
       now+=10*MIN;
     }
-    s.progress('seed_0',resumed.claim_id,'still working');
+    heartbeat();
     s.recordListed(s.listPending(),5);
     assert(s.db.prepare('SELECT eligible_since FROM assignments WHERE request_id=?').get(id).eligible_since===iso(now),
       'a resumed heartbeat-only claim must not suppress eligibility forever');
@@ -314,7 +318,7 @@ try {
     const before=snapshot();
     s.db.exec('DROP TABLE policy_work_orders; DROP TABLE destination_blocks; DROP TABLE destination_approvals; ALTER TABLE claims DROP COLUMN connection_id; ALTER TABLE claims DROP COLUMN destination_revision; ALTER TABLE assignments DROP COLUMN expiry_requeues; PRAGMA user_version=58;');s.db.close();
     s=new Store(file,{now:()=>now,limits});
-    assert(s.db.prepare('PRAGMA user_version').get().user_version===76,'F6 expected schema 76');
+    assert(s.db.prepare('PRAGMA user_version').get().user_version===78,'F6 expected schema 78');
     deepStrictEqual(snapshot(),before);
     assert(s.db.prepare('SELECT expiry_requeues FROM assignments').all().every(r=>r.expiry_requeues===0),'F6 existing rows not initialized');
     s.progress('mg_claimed',c.claim_id,'claim survived migration','local-principal');s.db.close();
@@ -325,7 +329,7 @@ try {
   // migration 59 on a fresh database: column present, existing rows default to 0.
   {
     const s=fresh('migration');
-    assert(s.db.prepare('PRAGMA user_version').get().user_version===76,'schema 76 after migration 59');
+    assert(s.db.prepare('PRAGMA user_version').get().user_version===78,'schema 78 after migration 59');
     assert(s.db.prepare("SELECT name FROM pragma_table_info('assignments') WHERE name='expiry_requeues'").get(),'expiry_requeues column missing');
     s.submit(payload('mg_job',iso(now+HOUR)),{mode:'none'},'','owner');
     assert(s.get('mg_job').expiry_requeues===0,'fresh row default: '+s.get('mg_job').expiry_requeues);
