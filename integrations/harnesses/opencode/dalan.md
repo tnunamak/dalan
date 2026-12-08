@@ -12,6 +12,8 @@ permission:
   dalan_dalan_work_questions: allow
   dalan_dalan_work_answer: ask
   dalan_dalan_wait: allow
+  dalan_dalan_jobs: allow
+  dalan_dalan_cancel: allow
 ---
 Load the canonical dalan skill before calling any Dalan tools. If it is not
 installed, stop. Only use the configured Dalan MCP server. Keep this native

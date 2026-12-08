@@ -298,14 +298,14 @@ try {
 
   // tools/list: exact names, schemas and annotations.
   const tools = (await rpc('tools/list', {})).result.tools;
-  assert.deepEqual(tools.map(t => t.name).sort(), ['dalan_accept', 'dalan_answer', 'dalan_cancel', 'dalan_correct', 'dalan_forecast', 'dalan_questions', 'dalan_result', 'dalan_status', 'dalan_submit', 'dalan_wait', 'dalan_work_answer', 'dalan_work_artifact', 'dalan_work_correct', 'dalan_work_follow', 'dalan_work_offer', 'dalan_work_questions', 'dalan_work_recover', 'dalan_work_withdraw']);
+  assert.deepEqual(tools.map(t => t.name).sort(), ['dalan_accept', 'dalan_answer', 'dalan_cancel', 'dalan_correct', 'dalan_forecast', 'dalan_jobs', 'dalan_questions', 'dalan_result', 'dalan_status', 'dalan_submit', 'dalan_wait', 'dalan_work_answer', 'dalan_work_artifact', 'dalan_work_correct', 'dalan_work_follow', 'dalan_work_offer', 'dalan_work_questions', 'dalan_work_recover', 'dalan_work_withdraw']);
   const byName = Object.fromEntries(tools.map(t => [t.name, t]));
   for (const tool of tools) {
     assert.equal(tool.inputSchema.type, 'object', tool.name);
     assert.equal(tool.inputSchema.additionalProperties, false, tool.name);
     assert.ok(tool.description.length > 20, tool.name);
   }
-  for (const name of ['dalan_status', 'dalan_result', 'dalan_wait', 'dalan_questions']) assert.equal(byName[name].annotations.readOnlyHint, true, name);
+  for (const name of ['dalan_status', 'dalan_jobs', 'dalan_result', 'dalan_wait', 'dalan_questions']) assert.equal(byName[name].annotations.readOnlyHint, true, name);
   assert.deepEqual(byName.dalan_submit.inputSchema.properties.priority_class.enum, ['normal', 'background']);
   assert.equal(byName.dalan_submit.inputSchema.properties.requirements.type, 'array');
   assert.equal(byName.dalan_submit.annotations.readOnlyHint, false);
@@ -455,6 +455,11 @@ try {
   assert.notEqual(submitted.isError, true, JSON.stringify(submitted));
   assert.ok(JSON.stringify(textOf(submitted)).includes(requestId), 'submit returns the request id');
   assert.equal(textOf(submitted).recovery.get, `dalan get ${requestId}`);
+  // A later session finds the job's ID in the recent jobs list, newest first, without the ID being handed over.
+  const listed = textOf(await call('dalan_jobs', { status: 'queued' }));
+  assert.ok(listed.jobs.some(job => job.request_id === requestId && job.status === 'queued'), JSON.stringify(listed));
+  assert.ok(listed.jobs.every((job, i) => i === 0 || String(listed.jobs[i - 1].created_at) >= String(job.created_at)));
+  assert.equal((await call('dalan_jobs', { since_hours: 0 })).isError, true);
 
   const db = new DatabaseSync(path.join(home, '.local/share/dalan/bridge.db'), { readOnly: true });
   const stored = db.prepare('SELECT priority, required_capabilities, payload FROM assignments WHERE request_id=?').get(requestId);

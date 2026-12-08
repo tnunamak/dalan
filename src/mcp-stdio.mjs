@@ -108,6 +108,13 @@ export const TOOLS = [
       question_id: { type: 'string', pattern: '^(?!-)[A-Za-z0-9_.:-]{1,128}$' },
       text: { type: 'string', description: `Nonblank answer, at most ${MAX_ANSWER_BYTES} UTF-8 bytes. Text beginning with a dash is not supported by the CLI.` } } },
     annotations: { title: 'Answer a job question', readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false } },
+  { name: 'dalan_jobs', title: 'List recent jobs',
+    description: 'List this bridge\u2019s recent jobs, newest first, with request_id, status, worker and times. Use it to find the request_id of a job an earlier session asked for, for example to cancel it with dalan_cancel.',
+    inputSchema: { type: 'object', additionalProperties: false, properties: {
+      status: { type: 'string', enum: ['queued', 'claimed', 'finished', 'cancelled'], description: 'Only jobs in this state.' },
+      since_hours: { type: 'integer', minimum: 1, maximum: 168, description: 'Only jobs created in the last N hours (default 24).' },
+      limit: { type: 'integer', minimum: 1, maximum: 200, description: 'At most this many jobs (default 50).' } } },
+    annotations: { title: 'List recent jobs', readOnlyHint: true, openWorldHint: false } },
   { name: 'dalan_status', title: 'Bridge status',
     description: 'Show the bridge status (`dalan status --json`): queue, workers and health.',
     inputSchema: { type: 'object', additionalProperties: false, properties: {} },
@@ -402,6 +409,26 @@ const handlers = {
     const run = await runCli(['answer', args.id, args.question_id, args.text]);
     const value = run.code === 0 ? parseJson(run.stdout) : undefined;
     return value !== undefined ? asResult({ value }) : asResult(cliError(run, 'answer', args.id));
+  },
+  async dalan_jobs(args) {
+    const inRange = (value, max) => value === undefined || (Number.isInteger(value) && value >= 1 && value <= max);
+    if (!inRange(args.since_hours, 168)) throw fail('since_hours must be 1 to 168');
+    if (!inRange(args.limit, 200)) throw fail('limit must be 1 to 200');
+    // The page reads oldest first: read every page in the window, then keep the newest.
+    const base = ['jobs', '--since', `${args.since_hours ?? 24}h`, '--limit', '1000', ...(args.status ? ['--status', args.status] : [])];
+    const all = [];
+    let cursor = null;
+    for (let page = 0; page < 50; page++) {
+      const run = await runCli([...base, ...(cursor ? ['--cursor', cursor] : [])]);
+      const value = run.code === 0 ? parseJson(run.stdout) : undefined;
+      if (value === undefined || !Array.isArray(value.jobs)) return asResult(cliError(run, 'jobs'));
+      all.push(...value.jobs);
+      cursor = value.next_cursor ?? null;
+      if (!cursor) break;
+    }
+    const jobs = all.sort((a, b) => String(b.created_at).localeCompare(String(a.created_at))).slice(0, args.limit ?? 50)
+      .map(job => pick(job, ['request_id', 'status', 'worker', 'objective_key', 'created_at', 'claimed_at', 'finished_at', 'outcome']));
+    return asResult({ value: { jobs, ...(cursor ? { truncated: true } : {}) } });
   },
   async dalan_status() {
     const run = await runCli(['status']);
