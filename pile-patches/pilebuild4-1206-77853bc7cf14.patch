@@ -1,0 +1,82 @@
+diff --git a/scripts/as-files-regression.test.mjs b/scripts/as-files-regression.test.mjs
+new file mode 100644
+--- /dev/null
++++ b/scripts/as-files-regression.test.mjs
+@@ -0,0 +1,40 @@
++import assert from 'node:assert/strict';
++import fs from 'node:fs';
++import os from 'node:os';
++import path from 'node:path';
++import test from 'node:test';
++import { writeAtomic } from '../src/as-files.mjs';
++
++function fixtureDir(t) {
++  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-atomic-dummy-'));
++  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
++  return dir;
++}
++
++test('failed publication leaves the previous dummy file and no staging file', t => {
++  const dir = fixtureDir(t);
++  const dest = path.join(dir, 'dummy.txt');
++  fs.writeFileSync(dest, 'before', { mode: 0o600 });
++  const rename = fs.renameSync;
++  const fail = new Error('fixture rename failure');
++  const stub = t.mock.method(fs, 'renameSync', (from, to) => {
++    if (to === dest) throw fail;
++    return rename(from, to);
++  });
++  try {
++    assert.throws(() => writeAtomic(dest, 'after'), error => error === fail);
++  } finally {
++    stub.mock.restore();
++  }
++  assert.equal(fs.readFileSync(dest, 'utf8'), 'before');
++  assert.deepEqual(fs.readdirSync(dir), ['dummy.txt']);
++});
++
++test('create-only publication does not overwrite an existing dummy file', t => {
++  const dir = fixtureDir(t);
++  const dest = path.join(dir, 'dummy.txt');
++  writeAtomic(dest, 'first', { createOnly: true });
++  assert.throws(() => writeAtomic(dest, 'second', { createOnly: true }), { code: 'EEXIST' });
++  assert.equal(fs.readFileSync(dest, 'utf8'), 'first');
++  assert.deepEqual(fs.readdirSync(dir), ['dummy.txt']);
++});
+diff --git a/src/as-files.mjs b/src/as-files.mjs
+--- a/src/as-files.mjs
++++ b/src/as-files.mjs
+@@ -42,18 +42,24 @@
+   const temp = `${file}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+   const fd = fs.openSync(temp, 'wx', 0o600);
+   try {
+-    fs.writeSync(fd, text);
+-    fs.fsyncSync(fd);
++    try {
++      fs.writeSync(fd, text);
++      fs.fsyncSync(fd);
++    } catch (error) {
++      try { fs.closeSync(fd); } catch { /* Keep the write failure. */ }
++      throw error;
++    }
++    fs.closeSync(fd);
++    if (createOnly) {
++      fs.linkSync(temp, file);
++      fs.rmSync(temp, { force: true });
++    } else {
++      fs.renameSync(temp, file);
++    }
+   } catch (error) {
+-    fs.closeSync(fd);
+-    fs.rmSync(temp, { force: true });
++    try { fs.rmSync(temp, { force: true }); } catch { /* Keep the publication failure. */ }
+     throw error;
+   }
+-  fs.closeSync(fd);
+-  if(createOnly) {
+-    try { fs.linkSync(temp, file); }
+-    finally { fs.rmSync(temp, { force: true }); }
+-  } else fs.renameSync(temp, file);
+   const dirFd = fs.openSync(path.dirname(file), 'r');
+   try { fs.fsyncSync(dirFd); } finally { fs.closeSync(dirFd); }
+ }

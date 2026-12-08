@@ -1,0 +1,8 @@
+diff --git a/scripts/claim-binding-followups-e2e.mjs b/scripts/claim-binding-followups-e2e.mjs
+--- a/scripts/claim-binding-followups-e2e.mjs
++++ b/scripts/claim-binding-followups-e2e.mjs
+@@ -535,3 +535,3 @@
+     assert.equal(fs.readFileSync(path.join(dir,'out.txt'),'utf8'),'fixture line\n');
+-    assert.throws(()=>apply(short('other.txt')),/not creatable.*new file mode 100644/);
++    assert.throws(()=>apply(short('other.txt')),/within the writable implementation scope.*new file mode 100644/);
+     assert.equal(fs.existsSync(path.join(dir,'other.txt')),false);

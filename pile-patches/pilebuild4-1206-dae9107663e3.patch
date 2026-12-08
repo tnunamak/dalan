@@ -1,0 +1,36 @@
+diff --git a/scripts/service-launchd-test.mjs b/scripts/service-launchd-test.mjs
+--- a/scripts/service-launchd-test.mjs
++++ b/scripts/service-launchd-test.mjs
+@@ -3,7 +3,18 @@
+ import fs from 'node:fs';
+ import os from 'node:os';
+ import path from 'node:path';
+-import { queryAgent, isLoaded, removeAgents, setUpdateAgent, launchdLabels, MARKER } from '../src/service-launchd.mjs';
++import { queryAgent, isLoaded, removeAgents, setUpdateAgent, launchdLabels, lintPlist, MARKER } from '../src/service-launchd.mjs';
++
++test('plist lint distinguishes an absent linter from other execution failures', () => {
++  const fixture = 'fixture.plist';
++  const error = code => ({ spawn: () => ({ error: { code } }) });
++  assert.equal(lintPlist(fixture, error('ENOENT')), null);
++  for (const code of ['EACCES', 'ETIMEDOUT']) {
++    assert.throws(() => lintPlist(fixture, error(code)), /could not check.*plutil/i);
++  }
++  assert.equal(lintPlist(fixture, { spawn: () => ({ status: 1 }) }), false);
++  assert.equal(lintPlist(fixture, { spawn: () => ({ status: 0 }) }), true);
++});
+ 
+ const label = 'xyz.dalan.fixture';
+ const seams = result => ({ uid: 501, spawn(command, args) {
+diff --git a/src/service-launchd.mjs b/src/service-launchd.mjs
+--- a/src/service-launchd.mjs
++++ b/src/service-launchd.mjs
+@@ -158,7 +158,8 @@
+ 
+ export function lintPlist(file, { spawn = spawnSync } = {}) {
+   const result = spawn('plutil', ['-lint', file], { encoding: 'utf8' });
+-  if (result.error) return null; // plutil is not installed (not macOS): not checked
++  if (result.error?.code === 'ENOENT') return null; // plutil not installed: not checked
++  if (result.error) fail('could not check LaunchAgent property list with plutil');
+   return result.status === 0;
+ }
+ 

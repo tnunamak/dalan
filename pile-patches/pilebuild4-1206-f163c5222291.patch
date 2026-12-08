@@ -1,0 +1,74 @@
+diff --git a/scripts/dalan-try-test.mjs b/scripts/dalan-try-test.mjs
+--- a/scripts/dalan-try-test.mjs
++++ b/scripts/dalan-try-test.mjs
+@@ -19,6 +19,18 @@
+ import { WORKER_INSTRUCTIONS } from '../src/worker-instructions.mjs';
+ 
+ const repo = path.resolve(import.meta.dirname, '..');
++
++test('trial options reject empty values and conflicting singleton arguments', () => {
++  for (const name of ['--route','--home','--port','--callback']) {
++    assert.throws(() => parseTryArgs([name,'']), /needs a value/);
++  }
++  for (const [name, a, b] of [['--route','fixture-a','fixture-b'],['--home','fixture-a','fixture-b'],['--port','9001','9002']]) {
++    assert.throws(() => parseTryArgs([name,a,name,b]), /conflicting .* values/);
++  }
++  assert.equal(parseTryArgs(['--port','9001','--port','9001']).port,9001);
++  assert.deepEqual(parseTryArgs(['--local','--callback','fixture-a','--callback','fixture-b']).callbacks,['fixture-a','fixture-b']);
++});
++
+ test('startup and watcher share bounded public identity metadata validation', async () => {
+   const origin = 'https://fixture.invalid', secret = 'fixture';
+   const resource = `${origin}/${secret}/mcp`;
+diff --git a/scripts/drained-test.mjs b/scripts/drained-test.mjs
+--- a/scripts/drained-test.mjs
++++ b/scripts/drained-test.mjs
+@@ -13,6 +13,7 @@
+   const source = readFileSync(new URL('../bin/dot-worker.mjs', import.meta.url), 'utf8');
+   const start = source.indexOf('async function waitDrained()');
+   const boundary = source.indexOf('  fs.mkdirSync(drainedDir', start);
++  assert.ok(start >= 0 && boundary > start, 'waitDrained fixture boundary is present');
+   const wait = runInNewContext(source.slice(start, boundary) + '\nfs.mkdirSync();\n}\nwaitDrained', {
+     producerId: () => 'fixture-producer', option: () => null,
+     process: { env: { DOT_DRAINED_INTERVAL_MS: 'not-a-number' } },
+@@ -26,15 +27,17 @@
+   const source = readFileSync(new URL('../bin/dot-worker.mjs', import.meta.url), 'utf8');
+   const start = source.indexOf('async function waitDrained()');
+   const boundary = source.indexOf('  fs.mkdirSync(drainedDir', start);
++  assert.ok(start >= 0 && boundary > start, 'waitDrained fixture boundary is present');
+   const makeWait = (env, body) => runInNewContext(source.slice(start, boundary) +
+     '\n' + body + '\n}\nwaitDrained', {
+       producerId: () => 'fixture-producer', option: () => null, process: { env },
+       fs: { mkdirSync: () => assert.fail('invalid unreachable limit reached side effects') },
+     });
+-  for (const value of ['invalid', '0', '-5', '', '2147483648']) {
++  for (const value of ['invalid', '0', '-5', '', '2147483648', 'Infinity', 'NaN', '600000.5']) {
+     await assert.rejects(makeWait({ DOT_DRAINED_UNREACHABLE_MS: value }, 'fs.mkdirSync()')(), /DOT_DRAINED_UNREACHABLE_MS/);
+   }
+   assert.equal(await makeWait({}, 'return unreachableMs')(), 600000);
++  assert.equal(await makeWait({ DOT_DRAINED_UNREACHABLE_MS: '5000' }, 'return unreachableMs')(), 5000);
+ }
+ 
+ // Nothing in flight: refill now.
+diff --git a/src/try.mjs b/src/try.mjs
+--- a/src/try.mjs
++++ b/src/try.mjs
+@@ -102,6 +102,7 @@
+ 
+ export function parseTryArgs(argv) {
+   const out = { home: null, port: null, callbacks: [] };
++  const seen = new Map();
+   for (let i = 0; i < argv.length; i++) {
+     const [flag, value] = [argv[i], argv[i + 1]];
+     if (flag === '--local' || flag === '--public') {
+@@ -111,7 +112,9 @@
+       continue;
+     }
+     if (!['--home', '--port', '--callback', '--route'].includes(flag)) throw new Error(`unknown option ${JSON.stringify(flag)}\n${USAGE}`);
+-    if (value === undefined || value.startsWith('--')) throw new Error(`${flag} needs a value\n${USAGE}`);
++    if (!value || value.startsWith('--')) throw new Error(`${flag} needs a value\n${USAGE}`);
++    if (flag !== '--callback' && seen.has(flag) && seen.get(flag) !== value) throw new Error(`conflicting ${flag} values\n${USAGE}`);
++    seen.set(flag, value);
+     i++;
+     if (flag === '--home') out.home = value;
+     else if (flag === '--callback') out.callbacks.push(value);

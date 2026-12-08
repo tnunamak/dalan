@@ -1,0 +1,25 @@
+diff --git a/scripts/claim-capacity-test.mjs b/scripts/claim-capacity-test.mjs
+--- a/scripts/claim-capacity-test.mjs
++++ b/scripts/claim-capacity-test.mjs
+@@ -162,12 +162,20 @@
+   {
+     const settings=loadRedeliveryLimits(join(dir,'not-created-measured-limits.json'));
+     assert.deepEqual(settings.workerMaxClaims,{muse:3,dot:5,strata:1});
+-    const s=open('measured-cap',{capacity:8,limits:{...settings,laneCapacity:8}});
++    // The fallback profile has only Dot; worker caps do not make a worker visible.
++    const workers=parseWorkers({workers:Object.fromEntries(['dot','muse','strata'].map(worker=>[
++      worker,{connections:[{issuer:'https://fixture.invalid',subject:`fixture-${worker}`,client_id:'fixture-client'}]},
++    ]))});
++    const s=open('measured-cap',{capacity:8,limits:{...settings,laneCapacity:8},workers});
+     try {
+       for(const id of ['measured-one','measured-two','measured-three','measured-four']) {
+         const work=payload(id);
+         s.submit(work,{mode:'none'},'','owner',false,null,'normal',null,work,null,'muse');
+       }
++      const room=s.batchClaimRoom('measured-a','muse',8,8);
++      assert.equal(room.ready.length,4,'the isolated Muse queue has work to offer');
++      assert.equal(room.free_lanes,3,'the measured worker limit, not queue visibility, caps free lanes');
++      assert.equal(room.available,3,'no additional pacing limit applies to this fixture');
+       const next=declared=>{
+         const {free_lanes,ready,available}=s.batchClaimRoom('measured-a','muse',8,8);
+         const {next}=describePullOffer({declared,advised:available,free:free_lanes,available,ready:ready.length});

@@ -1,0 +1,103 @@
+diff --git a/src/store.mjs b/src/store.mjs
+--- a/src/store.mjs
++++ b/src/store.mjs
+@@ -153,2 +153,3 @@
+-const defaultRedeliveryLimits={intervalMs:600000,maxCount:3,silenceMs:1200000,claimIdleWarningMs:900000,leaseMs:3600000,workerClaimLeaseMs:{},workerPostStartHoldMs:{},workerClaimHint:{},workerClaimMinGapMs:{},laneCapacity:6,rewakeMs:90000,rewakeWindowMs:7200000,rewakeStaleMs:1200000,breakSilenceMs:1200000,breakProbeMs:1800000,maxClaimsPerHour:90,maxToolCallsPerHour:1000,maxToolCallsPer24h:10000,maxResponseBytesPerHour:8000000,maxResponseBytesPer24h:100000000};
++const measuredWorkerMaxClaims=Object.freeze({muse:3,dot:5,strata:1});
++const defaultRedeliveryLimits={intervalMs:600000,maxCount:3,silenceMs:1200000,claimIdleWarningMs:900000,leaseMs:3600000,workerClaimLeaseMs:{},workerPostStartHoldMs:{},workerClaimHint:{},workerMaxClaims:measuredWorkerMaxClaims,workerClaimMinGapMs:{},laneCapacity:6,rewakeMs:90000,rewakeWindowMs:7200000,rewakeStaleMs:1200000,breakSilenceMs:1200000,breakProbeMs:1800000,maxClaimsPerHour:90,maxToolCallsPerHour:1000,maxToolCallsPer24h:10000,maxResponseBytesPerHour:8000000,maxResponseBytesPer24h:100000000};
+ const HOUR=3600000, iso=ms=>new Date(ms).toISOString();
+@@ -269,5 +270,7 @@
+-  const workerMaxClaims=value.worker_max_claims??{};
+-  if(value.worker_max_claims===null||typeof workerMaxClaims!=='object'||Array.isArray(workerMaxClaims)||
+-    Object.entries(workerMaxClaims).some(([worker,n])=>!/^[a-z][a-z0-9_-]{0,31}$/.test(worker)||!Number.isInteger(n)||n<1||n>10))
+-    throw new Error('invalid worker_max_claims');
++  // Operator values replace the measured default for that worker only.
++  const configuredWorkerMaxClaims=value.worker_max_claims??{};
++  if(value.worker_max_claims===null||typeof configuredWorkerMaxClaims!=='object'||Array.isArray(configuredWorkerMaxClaims)||
++    Object.entries(configuredWorkerMaxClaims).some(([worker,n])=>!/^[a-z][a-z0-9_-]{0,31}$/.test(worker)||!Number.isInteger(n)||n<1||n>10))
++    throw new Error('invalid worker_max_claims');
++  const workerMaxClaims={...measuredWorkerMaxClaims,...configuredWorkerMaxClaims};
+   const workerCallerReserve=value.worker_caller_reserve??{};
+diff --git a/scripts/claim-capacity-test.mjs b/scripts/claim-capacity-test.mjs
+--- a/scripts/claim-capacity-test.mjs
++++ b/scripts/claim-capacity-test.mjs
+@@ -7,3 +7,4 @@
+ import { Store, countReserveIdleMinutes, loadRedeliveryLimits } from '../src/store.mjs';
++import { describePullOffer } from '../src/pull-pacing.mjs';
+ import { parseWorkers } from '../src/workers.mjs';
+ 
+@@ -132,4 +133,4 @@
+     writeFileSync(file,JSON.stringify({worker_max_claims:{dot:1}}),{mode:0o600}); chmodSync(file,0o600);
+     const workerMaxClaims=loadRedeliveryLimits(file).workerMaxClaims;
+-    assert.deepEqual(workerMaxClaims,{dot:1});
++    assert.deepEqual(workerMaxClaims,{muse:3,dot:1,strata:1});
+     const s=open('named-cap');
+@@ -159,2 +160,38 @@
+   pass('named caps span principals, release at finish, and limit bridge handoff picks without changing another worker');
+ 
++  {
++    const settings=loadRedeliveryLimits(join(dir,'not-created-measured-limits.json'));
++    assert.deepEqual(settings.workerMaxClaims,{muse:3,dot:5,strata:1});
++    const s=open('measured-cap',{capacity:8,limits:{...settings,laneCapacity:8}});
++    try {
++      for(const id of ['measured-one','measured-two','measured-three','measured-four']) {
++        const work=payload(id);
++        s.submit(work,{mode:'none'},'','owner',false,null,'normal',null,work,null,'muse');
++      }
++      const next=declared=>{
++        const {free_lanes,ready,available}=s.batchClaimRoom('measured-a','muse',8,8);
++        const {next}=describePullOffer({declared,advised:available,free:free_lanes,available,ready:ready.length});
++        return next;
++      };
++      assert.equal(next(undefined),3);
++      assert.equal(next(8),3);
++      assert.equal(next(1),1);
++      assert.equal(next(0),0);
++      const first=s.claim('measured-one','holder-a','measured-a',8,null,'muse','measured-original');
++      assert.equal(next(8),2);
++      s.claim('measured-two','holder-b','measured-b',8,null,'muse');
++      s.claim('measured-three','holder-c','measured-c',8,null,'muse');
++      assert.equal(next(8),0);
++      assert.equal(s.batchClaimRoom('measured-d','muse',8,8).available,0);
++      assert.throws(()=>s.claim('measured-four','holder-d','measured-d',8,null,'muse'),
++        err=>JSON.parse(err.message).error==='capacity_full');
++      assert.equal(s.claim('measured-one','holder-a','measured-a',8,null,'muse','measured-original').claim_id,
++        first.claim_id);
++      s.finish('measured-one',first.claim_id,'completed','done','done','measured-a',null,'muse');
++      assert.equal(next(8),1);
++      assert.equal(s.laneState('measured-a','dot',8,8).worker_max_claims,5);
++      assert.equal(s.laneState('measured-a','strata',8,8).worker_max_claims,1);
++    } finally { s.db.close(); }
++  }
++  pass('measured defaults cap offers and repeated fresh claims while respecting lower declared demand');
++
+diff --git a/docs/workers/muse.md b/docs/workers/muse.md
+--- a/docs/workers/muse.md
++++ b/docs/workers/muse.md
+@@ -8,2 +8,6 @@
++## Measured offer concurrency
++Default live claim limit: **3**. Across 85 qualifying hours, measured p50 was 1.17, p90 was 2.63, and max was 4.95.
++From 2026-12-04, count worker-hours per clock hour from claim to completion, using completed jobs only and only hours with at least 30 minutes of queued work for this worker; abandoned and cancelled claims are excluded. The default is the p90 rounded up where the sample is sufficient. The operator can override this worker's ceiling with `worker_max_claims` in `limits.json`; an offer can be smaller, including when the worker reports fewer free slots.
++The earlier rough measure counted claim to report without requiring queued work (Muse p50 0.87, Dot p50 1.1). This is a proxy for concurrency seen finishing, not proof of the safe maximum; revisit as more data arrives.
+ ## Who can change it
+ Tim handles the Muse account sign-in and vendor trigger. The authorized bridge operator manages Dalan profile, approved connection, grants and limits; bridge configuration cannot enable vendor wake.
+diff --git a/docs/workers/dot.md b/docs/workers/dot.md
+--- a/docs/workers/dot.md
++++ b/docs/workers/dot.md
+@@ -8,2 +8,6 @@
++## Measured offer concurrency
++Default live claim limit: **5**. Across 74 qualifying hours, measured p50 was 2.42, p90 was 4.53, and max was 7.41.
++From 2026-12-04, count worker-hours per clock hour from claim to completion, using completed jobs only and only hours with at least 30 minutes of queued work for this worker; abandoned and cancelled claims are excluded. The default is the p90 rounded up where the sample is sufficient. The operator can override this worker's ceiling with `worker_max_claims` in `limits.json`; an offer can be smaller, including when the worker reports fewer free slots.
++The earlier rough measure counted claim to report without requiring queued work (Muse p50 0.87, Dot p50 1.1). This is a proxy for concurrency seen finishing, not proof of the safe maximum; revisit as more data arrives.
+ ## Who can change it
+ Tim handles the worker's ChatGPT sign-in and vendor settings; the authorized bridge operator controls the Dalan profile, connection approval, grants and configured limits.
+diff --git a/docs/workers/strata.md b/docs/workers/strata.md
+--- a/docs/workers/strata.md
++++ b/docs/workers/strata.md
+@@ -8,2 +8,6 @@
++## Measured offer concurrency
++Default live claim limit: **1**, retaining the configured slot because 14 qualifying hours are too few. Measured p50 was 0.00 and max was 0.17.
++From 2026-12-04, count worker-hours per clock hour from claim to completion, using completed jobs only and only hours with at least 30 minutes of queued work for this worker; abandoned and cancelled claims are excluded. The default is the p90 rounded up where the sample is sufficient. The operator can override this worker's ceiling with `worker_max_claims` in `limits.json`; an offer can be smaller, including when the worker reports fewer free slots.
++The earlier rough measure counted claim to report without requiring queued work (Muse p50 0.87, Dot p50 1.1). This is a proxy for concurrency seen finishing, not proof of the safe maximum; revisit as more data arrives.
+ ## Who can change it
+ Tim handles Strata sign-in and any owner-side approval; the authorized bridge operator manages Dalan profile, grants and limits. unknown: who owns the timer or remote worker service.

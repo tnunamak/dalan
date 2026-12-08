@@ -1,0 +1,136 @@
+diff --git a/src/t3.mjs b/src/t3.mjs
+index 5a2ec3a..9235845 100644
+--- a/src/t3.mjs
++++ b/src/t3.mjs
+@@ -8,8 +8,15 @@ import { dispatchT3Result, T3PreDispatchAuthError } from './t3-transport.mjs';
+ 
+ export const sendArgs = (threadId,kind) => ['threads','send','--thread',threadId,'--stdin','--if-busy','steer'];
+ export const marker = id => `[dot-bridge event ${id}]`;
++const cleanupFailureNote = 'T3 process cleanup could not be confirmed.';
++function withCleanupError(primary, cleanupError) {
++  if(!cleanupError)return primary;
++  primary.cleanupError=cleanupError;
++  if(!primary.message.includes(cleanupFailureNote)) primary.message+=' '+cleanupFailureNote;
++  return primary;
++}
+ // A typed pre-dispatch HTTP401 or the legacy CLI's definite auth refusal is safe to retry.
+-export const preAcceptAuthRejection = error => error instanceof T3PreDispatchAuthError || /invalid session credential/i.test(error?.message ?? '');
++export const preAcceptAuthRejection = error => !error?.cleanupError && (error instanceof T3PreDispatchAuthError || /invalid session credential/i.test(error?.message ?? ''));
+ export const authRetryMax = () => { const n=Number(readEnv('DALAN_T3_AUTH_RETRY_MAX')); return Number.isInteger(n)&&n>=1?n:8; };
+ export const t3Origin = 'http://127.0.0.1:3773';
+ 
+@@ -56,13 +63,17 @@ export function callT3(args,input='',options={}) {
+     child.stdin.on('error',()=>{});
+     child.on('close',async (code,signal)=>{
+       clearTimeout(timer);
++      let cleanupError;
+       if(processGroupId) {
+-        try { process.kill(-processGroupId,'SIGKILL'); } catch(error) { if(error.code!=='ESRCH') return reject(error); }
+-        try { await settleProcessGroup(processGroupId); } catch(error) { return reject(error); }
++        try { process.kill(-processGroupId,'SIGKILL'); } catch(error) { if(error.code!=='ESRCH') cleanupError=error; }
++        if(!cleanupError) {
++          try { await settleProcessGroup(processGroupId); } catch(error) { cleanupError=error; }
++        }
+       }
+-      if(timedOut)return reject(new Error(`t3code timeout after ${timeoutMs}ms`));
+-      if(limitError)return reject(limitError);
+-      if(spawnError)return reject(spawnError);
++      const rejectPrimary=primary=>reject(withCleanupError(primary,cleanupError));
++      if(timedOut)return rejectPrimary(new Error(`t3code timeout after ${timeoutMs}ms`));
++      if(limitError)return rejectPrimary(limitError);
++      if(spawnError)return rejectPrimary(spawnError);
+       if(code!==0) {
+         let parsed;
+         try { parsed=JSON.parse(output||error); } catch {}
+@@ -71,8 +82,9 @@ export function callT3(args,input='',options={}) {
+         err.exitCode=code;
+         if(signal) err.signal=signal;
+         if(parsed?.error?.code) err.t3ErrorCode=parsed.error.code;
+-        return reject(err);
++        return rejectPrimary(err);
+       }
++      if(cleanupError)return rejectPrimary(new Error(cleanupFailureNote,{cause:cleanupError}));
+       try {const parsed=parseJsonBody(output,'t3code output');if(!parsed.ok){const err=new Error(safeDiagnostic(parsed.error?.message||'t3code error',2000));if(parsed.error?.code)err.t3ErrorCode=parsed.error.code;throw err;}resolve(parsed.data);}
+       catch(e){reject(e);}
+     });
+@@ -179,7 +191,10 @@ export function waitArgs({ thread, timeout, detail, max_chars } = {}) {
+ // transcript read: its truncation happens after fetching the whole history.
+ export async function inspectMetadata(threadId, invoke=callT3) {
+   try { return await invoke(['threads','inspect','--thread',threadId]); }
+-  catch(error) { throw new Error('T3 metadata lookup requires supported threads inspect: '+safeDiagnostic(error.message,2000),{cause:error}); }
++  catch(error) {
++    const primary=new Error('T3 metadata lookup requires supported threads inspect: '+safeDiagnostic(error.message,2000),{cause:error});
++    throw withCleanupError(primary,error?.cleanupError);
++  }
+ }
+ export async function inspectThread(threadId, environmentId) {
+   const data=await inspectMetadata(threadId);
+diff --git a/src/cleanup-error-wrapper-regression.test.mjs b/src/cleanup-error-wrapper-regression.test.mjs
+new file mode 100644
+index 0000000..2666f63
+--- /dev/null
++++ b/src/cleanup-error-wrapper-regression.test.mjs
+@@ -0,0 +1,63 @@
++import assert from 'node:assert/strict';
++import test from 'node:test';
++import {EventEmitter} from 'node:events';
++import {readFileSync} from 'node:fs';
++import {runInNewContext} from 'node:vm';
++import {inspectMetadata,preAcceptAuthRejection} from './t3.mjs';
++
++const note=/cleanup could not be confirmed/;
++const marker='fixture-private-cleanup-detail';
++test('inspect metadata preserves the primary cause and prevents replay after cleanup failure',async()=>{
++  const primary=Object.assign(new Error('invalid session credential'),{cleanupError:new Error(marker)});
++  await assert.rejects(inspectMetadata('fixture-thread',async()=>{throw primary;}),error=>{
++    assert.equal(error.cause,primary);
++    assert.equal(error.cleanupError,primary.cleanupError);
++    assert.match(error.message,/invalid session credential/);
++    assert.match(error.message,note);
++    assert.ok(!error.message.includes(marker));
++    assert.equal(preAcceptAuthRejection(error),false);
++    return true;
++  });
++  await assert.rejects(inspectMetadata('fixture-thread',async()=>{throw new Error('invalid session credential');}),
++    error=>preAcceptAuthRejection(error)===true);
++});
++
++function callWithFailedCleanup(code,signal,stderr) {
++  const src=readFileSync(new URL('./t3.mjs',import.meta.url),'utf8');
++  const begin=src.indexOf('export function callT3('),end=src.indexOf('async function settleProcessGroup(',begin);
++  const helper=src.indexOf('const cleanupFailureNote ='),classifier=src.indexOf('export const preAcceptAuthRejection');
++  assert.ok(begin>=0&&end>begin);
++  // Inject fake process I/O into the actual CLI handler. No executable, real pid or credential.
++  const body=(helper<0?'':src.slice(helper,classifier))+src.slice(begin,end).replace('export function','function')+'\ncallT3';
++  const spawn=()=>{
++    const child=new EventEmitter();
++    child.pid=123;child.stdout=new EventEmitter();child.stderr=new EventEmitter();child.stdin=new EventEmitter();
++    child.stdin.end=()=>queueMicrotask(()=>{
++      if(stderr)child.stderr.emit('data',Buffer.from(stderr));
++      child.emit('close',code,signal);
++    });
++    return child;
++  };
++  return runInNewContext(body,{t3Bin:()=> 'fixture',t3Origin:'https://example.invalid',spawn,
++    process:{platform:'linux',kill(){throw Object.assign(new Error(marker),{code:'EPERM'});}},
++    setTimeout,clearTimeout,safeDiagnostic:s=>s})(['threads','inspect']);
++}
++
++test('a successful CLI exit never reports success when cleanup is unconfirmed',async()=>{
++  await assert.rejects(callWithFailedCleanup(0,null,''),error=>{
++    assert.match(error.message,note);
++    assert.ok(!error.message.includes(marker));
++    assert.equal(error.cleanupError.message,marker);
++    return true;
++  });
++});
++test('a terminated CLI keeps its signal and adds only a safe cleanup diagnostic',async()=>{
++  await assert.rejects(callWithFailedCleanup(null,'SIGTERM','invalid session credential'),error=>{
++    assert.equal(error.signal,'SIGTERM');
++    assert.match(error.message,/signal SIGTERM/);
++    assert.match(error.message,note);
++    assert.ok(!error.message.includes(marker));
++    assert.equal(preAcceptAuthRejection(error),false);
++    return true;
++  });
++});

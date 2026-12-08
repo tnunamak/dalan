@@ -1,0 +1,34 @@
+diff --git a/scripts/acp-packer-test.mjs b/scripts/acp-packer-test.mjs
+index d90d0e37..4ee914f1 100644
+--- a/scripts/acp-packer-test.mjs
++++ b/scripts/acp-packer-test.mjs
+@@ -91,6 +91,14 @@ try {
+   assert.equal(clean.brief, request.brief);assert.equal(clean.execution_scope, 'read-only');
+   assert.equal(admitted(clean), clean);pass('clean pushed checkout is unchanged');
+ 
++  // Treat a misspelled first-line build directive as an error, not as a read job.
++  await assert.rejects(pack({ brief: '[muse-build] a.txt\n\nUpdate the fixture.' }), /unsupported.*muse-build.*dot-build/i);
++  const discussion = await pack({ brief: 'Explain why [muse-build] is not a build directive.' });
++  assert.equal(discussion.execution_scope, 'read-only');
++  assert.equal(discussion.brief, 'Explain why [muse-build] is not a build directive.');
++  assert.equal((await pack({ brief: 'Review the fixture only.' })).execution_scope, 'read-only');
++  pass('unsupported first-line build marker cannot silently select read-only');
++
+   // Scoped review must use the pinned source, never the dirty checkout fallback.
+   {
+     const pin = `acme/packer@${base}`;
+diff --git a/src/acp-bridge.mjs b/src/acp-bridge.mjs
+index c3d931f3..cbd66093 100644
+--- a/src/acp-bridge.mjs
++++ b/src/acp-bridge.mjs
+@@ -376,6 +376,10 @@ async function prepareUnexplained({ cwd, ...request }, options, env) {
+     if (hostPath) throw new Refusal(`text-only worker: the brief names a local path (${hostPath[0].slice(0, 80)}) that the worker cannot read; paste the needed content into the brief instead`);
+   }
+   const textOnly = env.DOT_ACP_TEXT_ONLY === '1';
++  // Keep the shared build directive explicit instead of silently sending this as a review.
++  if (/^\s*\[muse-build\](?:[ \t]|$)/i.test(request.brief.split(/\r?\n/, 1)[0])) {
++    throw new Refusal('Unsupported [muse-build] directive. Use [dot-build] for builds on any worker.');
++  }
+   const build = isBuild(request.brief);
+   const explicitRead = explicitReadIntent(request.brief);
+   // Without an explicit list, a named repository is allowed when a build of it would be: its owner is in the configured owner

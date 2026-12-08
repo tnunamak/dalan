@@ -1,0 +1,41 @@
+diff --git a/scripts/pr-preflight-e2e.mjs b/scripts/pr-preflight-e2e.mjs
+index 270a04e33989551ff83fa37b925828ae5073ae19..e902e37cebe3189822ed6401d3c74c285d0de8d4 100644
+--- a/scripts/pr-preflight-e2e.mjs
++++ b/scripts/pr-preflight-e2e.mjs
+@@ -73,6 +73,7 @@ process.stdout.write(JSON.stringify(observation));
+   for(const value of ['true',1,'yes',null]) await rejectSubmit(assignment({objective_resolved:value}),/boolean/);
+   await rejectSubmit(assignment({valid_until:new Date(Date.now()+7201000).toISOString()}),/validity/);
+ 
++  const unrelated=assignment();assert.equal((await submit(unrelated)).code,200);
+   const moved=assignment();assert.equal((await submit(moved)).code,200);observe({...open,head:{sha:'a'.repeat(40)}});
+   const stale=await rejectClaim(moved,/pr_head_mismatch/,'cancelled');
+   assert.equal(stale.cancelled_reason,'pr_head_mismatch');
+@@ -81,8 +82,28 @@ process.stdout.write(JSON.stringify(observation));
+   assert(!afterMismatch.assignments.some(item=>item.request_id===moved.request_id),'terminal stale revision in worker inventory');
+   assert(!afterMismatch.next_queued?.some(item=>item.request_id===moved.request_id),'known stale revision advertised as claimable');
+   assert.equal(countRows('pr_claim_blocks',moved.request_id),1);
++  // Restart only the disposable fixture; a known stale revision stays terminal.
++  const exited=new Promise(resolve=>service.once('exit',resolve));
++  service.kill('SIGTERM');await exited;
++  port=null;ready=false;output='';stderr='';
++  service=spawn(process.execPath,['src/server.mjs'],{cwd:repo,env,stdio:['ignore','pipe','pipe']});
++  service.stdout.on('data',b=>{output+=String(b);port=portFromListeningBanner(output);if(port)ready=true;});
++  service.stderr.on('data',b=>stderr+=b);
++  for(let i=0;i<200&&!ready;i++) await sleep(25);assert(ready,stderr);
++  const afterRestart=await rpc('list_pending',{});
++  assert(!afterRestart.assignments.some(item=>item.request_id===moved.request_id),'terminal stale revision returned after restart');
++  assert(!afterRestart.next_queued?.some(item=>item.request_id===moved.request_id),'known stale revision re-advertised after restart');
++  assert(afterRestart.next_queued?.some(item=>item.request_id===unrelated.request_id),'unrelated queued request missing after restart');
++  assert.equal(countRows('pr_claim_blocks',moved.request_id),1);
++  const restartStale=await get(moved.request_id);
++  assert.equal(restartStale.code,200);
++  assert.equal(restartStale.body.cancelled_reason,'pr_head_mismatch');
+   observe(open);
+   await rejectClaim(moved,/assignment cancelled/,'cancelled');
++  const unrelatedClaim=await rpc('claim',{request_id:unrelated.request_id,claimant:'pr-test'});
++  assert.ok(unrelatedClaim.claim_id,'unrelated queued request remains claimable after restart');
++  const unrelatedFinish=await rpc('finish',{request_id:unrelated.request_id,claim_id:unrelatedClaim.claim_id,outcome:'completed',summary:'done',result:'done'});
++  assert.ok(unrelatedFinish.receipt_id,JSON.stringify(unrelatedFinish));
+   const replacement=assignment();assert.equal((await submit(replacement)).code,200);
+   const restored=await rpc('claim',{request_id:replacement.request_id,claimant:'pr-test'});
+   assert.ok(restored.claim_id,'a freshly prepared request can use the restored pin');

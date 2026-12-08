@@ -1,0 +1,52 @@
+diff --git a/scripts/protocol-owner-mutations-test.mjs b/scripts/protocol-owner-mutations-test.mjs
+index 2811d22..e83e190 100644
+--- a/scripts/protocol-owner-mutations-test.mjs
++++ b/scripts/protocol-owner-mutations-test.mjs
+@@ -78,6 +78,13 @@ try {
+   assert.equal(store.questions(cancelId)[0].consumed_at,null);
+   assert.equal(store.questions(cancelId)[0].answered_at,null);
+   const afterCancel=snapshot(cancelId);
++  const checkOriginalCancellation=r=>assert.deepEqual(r,cancelled);
++  // A false receipt guard must fail even if the job remains cancelled.
++  assert.throws(()=>checkOriginalCancellation({...cancelled,authority_revoked:false}),{code:'ERR_ASSERTION'});
++  unchanged(cancelId,()=>answerProtocolQuestion(store,cancelId,'open-question','yes',token,
++    {...cancelCommand,key:'stale-answer-after-cancel'}),/revision_conflict/);
++  unchanged(cancelId,()=>cancelProtocolJob(store,cancelId,'different reason',token,cancelCommand),/command_conflict/);
++  checkOriginalCancellation(cancelProtocolJob(store,cancelId,'stop',token,cancelCommand));
+   assert.deepEqual(cancelProtocolJob(store,cancelId,'stop',token,cancelCommand),cancelled);
+   assert.equal(snapshot(cancelId),afterCancel);
+   unchanged(cancelId,()=>cancelProtocolJob(store,cancelId,'stop',token,context(cancelId,'cancel-again')),/TERMINAL/);
+diff --git a/scripts/test-segments-test.mjs b/scripts/test-segments-test.mjs
+index b28ba8b..aa20457 100644
+--- a/scripts/test-segments-test.mjs
++++ b/scripts/test-segments-test.mjs
+@@ -57,6 +57,29 @@ async function check(name, fn) {
+ }
+ 
+ try {
++  await check('byte-identical commands keep separate ordered profile receipts when the second fails', async () => {
++    const marker = path.join(root, 'identical-command-first-pass');
++    const run = `const fs=require('node:fs'), marker=${JSON.stringify(marker)};if(fs.existsSync(marker))process.exit(7);fs.writeFileSync(marker,'first');`;
++    const command = `${node} -e ${quote(run)}`;
++    const profile = path.join(root, 'identical-command-profile.jsonl');
++    const f = await fixture('profile-identical-command', [command, command], {DALAN_TEST_PROFILE_JSONL:profile});
++    const result = await f.ended;
++    assert.equal(result.code, 1, result.output);
++    assert.match(result.output, /^FAIL #2\/2 exit=7:/m);
++    const rows = (await fs.readFile(profile, 'utf8')).trimEnd().split('\n').map(line => JSON.parse(line));
++    const assertOrdinals = receipts => assert.deepEqual(
++      receipts.map(row => [row.segment, row.total, row.exit_code]),
++      [[1, 2, 0], [2, 2, 7]],
++      'the two receipt ordinals must remain distinct and ordered',
++    );
++    assertOrdinals(rows);
++    assert.equal(rows[0].run_id, rows[1].run_id);
++    assert.equal(rows[0].manifest_sha256, rows[1].manifest_sha256);
++    assert.equal(rows[0].command_sha256, rows[1].command_sha256);
++    const deduplicated = [...new Map(rows.map(row => [row.command_sha256, row])).values()];
++    assert.throws(() => assertOrdinals(deduplicated), /receipt ordinals/);
++  });
++
+   await check('qualification executes exact original ordinals across isolated lanes and serial fallback', async () => {
+     const {runTestQualification, runQualificationLane, validateQualificationReceipts} = await import('./test-segments.mjs?qualification-fixture');
+     const {createHash} = await import('node:crypto');

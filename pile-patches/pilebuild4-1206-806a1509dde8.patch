@@ -1,0 +1,41 @@
+diff --git a/scripts/acp-packer-test.mjs b/scripts/acp-packer-test.mjs
+index d7338c1a174489ce0a80354241fda310a8ee4edd..d9d341e43d1a6c7c07cb20c35fbc877dd336eb90 100644
+--- a/scripts/acp-packer-test.mjs
++++ b/scripts/acp-packer-test.mjs
+@@ -236,6 +236,36 @@
+   const custom = await pack();assert.match(custom.brief, /omitted: custom.txt \(sensitive\)/);assert.doesNotMatch(custom.brief, /CUSTOM_DO_NOT_INLINE/);admitted(custom);
+   pass('host policy sensitive_paths use the same exclusion rules');
+ 
++  // Measure ordinary bytes and policy omissions together on the local test repo.
++  {
++    const previousPolicy = fs.readFileSync(policy);
++    fs.writeFileSync(policy, JSON.stringify({ version: 1,
++      sensitive_paths: ['custom.txt', 'mixed/private.txt', 'mixed/owner-only'], exceptions: [] }), { mode: 0o600 });
++    try {
++      const before = await prepareAssignmentWithContext(request, options);
++      const untrackedOmissions = summary => Number(/\b(\d+) untracked files?:/.exec(summary)?.[1] ?? 0);
++      const exact = 'export const exact = "keep  spaces";\n// trailing space \n';
++      const withheld = ['mixed/private.txt', 'mixed/owner-only/note.txt'];
++      write('mixed/allowed.mjs', exact);
++      for (const file of withheld) write(file, 'policy-only fixture content\n');
++      const { assignment, repositoryContext } = await prepareAssignmentWithContext(request, options);
++      const patch = extractDiff(assignment.brief);
++      assert.ok(patch.includes('+++ b/mixed/allowed.mjs'));
++      assert.ok(patch.includes('+export const exact = "keep  spaces";\n+// trailing space \n'));
++      assert.doesNotMatch(repositoryContext, /mixed\/allowed\.mjs/);
++      for (const file of withheld) {
++        assert.ok(repositoryContext.includes(JSON.stringify(file)), file);
++        assert.ok(!patch.includes('+++ b/' + file), file);
++      }
++      assert.doesNotMatch(assignment.brief, /policy-only fixture content/);
++      assert.equal(untrackedOmissions(repositoryContext) - untrackedOmissions(before.repositoryContext),
++        withheld.length, 'only new policy-denied paths increase the omission count');
++    } finally {
++      fs.writeFileSync(policy, previousPolicy);
++      fs.rmSync(join(work, 'mixed'), { recursive: true, force: true });
++    }
++  }
++
+   const again = await pack();write('new.txt', 'different context\n');const changed = await pack();
+   assert.notEqual(changed.brief, again.brief);
+   assert.equal(sha256(withoutNote(again.brief)), sha256(withoutNote(changed.brief)));

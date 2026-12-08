@@ -1,0 +1,288 @@
+diff --git a/src/store.mjs b/src/store.mjs
+--- a/src/store.mjs
++++ b/src/store.mjs
+@@ -79,5 +79,5 @@
+ }
+ 
+-const SUPPORTED_SCHEMA_VERSION = 76;
++const SUPPORTED_SCHEMA_VERSION = 77;
+ const ADMISSION_RESERVATION_MS = 15_000;
+ const monotonicMs=()=>Number(process.hrtime.bigint())/1e6;
+@@ -253,5 +253,7 @@
+     Object.entries(workerClaimLeaseMs).some(([worker,ms])=>!/^[a-z][a-z0-9_-]{0,31}$/.test(worker)||!Number.isInteger(ms)||ms<60000||ms>604800000))
+     throw new Error('invalid worker_claim_lease_ms');
+-  const workerHeartbeatMs=value.worker_heartbeat_ms??{};
++  const recentClaimWorkMs=value.recent_claim_work_ms??900000;
++  if(!Number.isSafeInteger(recentClaimWorkMs)||recentClaimWorkMs<60000||recentClaimWorkMs>604800000)throw new Error('invalid recent_claim_work_ms');
++  const workerHeartbeatMs=value.worker_heartbeat_ms??{};
+   if(value.worker_heartbeat_ms===null||typeof workerHeartbeatMs!=='object'||Array.isArray(workerHeartbeatMs)||
+     Object.entries(workerHeartbeatMs).some(([worker,ms])=>!/^[a-z][a-z0-9_-]{0,31}$/.test(worker)||!Number.isInteger(ms)||ms<60000||ms>604800000))
+@@ -310,5 +312,5 @@
+   const maxResponseBytesPer24h=value.max_response_bytes_per_24h??defaultRedeliveryLimits.maxResponseBytesPer24h;
+   if(!Number.isInteger(maxResponseBytesPer24h)||maxResponseBytesPer24h<1000000||maxResponseBytesPer24h>10000000000) throw new Error('invalid max_response_bytes_per_24h');
+-  return {intervalMs,maxCount,silenceMs,claimIdleWarningMs,leaseMs,workerClaimLeaseMs,...(Object.keys(workerHeartbeatMs).length?{workerHeartbeatMs}:{}),workerPostStartHoldMs,workerClaimHint,...(Object.keys(workerMaxClaims).length?{workerMaxClaims}:{}),...(Object.keys(workerCallerReserve).length?{workerCallerReserve}:{}),workerClaimMinGapMs,laneCapacity,rewakeMs,rewakeWindowMs,rewakeStaleMs,breakSilenceMs,breakProbeMs,maxClaimsPerHour,maxToolCallsPerHour,maxToolCallsPer24h,maxResponseBytesPer24h,maxResponseBytesPerHour};
++  return {intervalMs,maxCount,silenceMs,claimIdleWarningMs,leaseMs,recentClaimWorkMs,workerClaimLeaseMs,...(Object.keys(workerHeartbeatMs).length?{workerHeartbeatMs}:{}),workerPostStartHoldMs,workerClaimHint,...(Object.keys(workerMaxClaims).length?{workerMaxClaims}:{}),...(Object.keys(workerCallerReserve).length?{workerCallerReserve}:{}),workerClaimMinGapMs,laneCapacity,rewakeMs,rewakeWindowMs,rewakeStaleMs,breakSilenceMs,breakProbeMs,maxClaimsPerHour,maxToolCallsPerHour,maxToolCallsPer24h,maxResponseBytesPer24h,maxResponseBytesPerHour};
+ }
+ 
+@@ -1152,5 +1154,10 @@
+       ); PRAGMA user_version=75;`);
+       if(version<76) { migrateLocalAttachments(this.db); this.db.exec('PRAGMA user_version=76;'); }
+-      setupContinuingEvents(this.db);
++      if(version<77) {
++        if(!this.db.prepare("SELECT 1 FROM pragma_table_info('claims') WHERE name='last_successful_work_at'").get())
++          this.db.exec('ALTER TABLE claims ADD COLUMN last_successful_work_at TEXT');
++        this.db.exec('PRAGMA user_version=77;');
++      }
++      setupContinuingEvents(this.db);
+       this.db.exec(`CREATE TABLE IF NOT EXISTS legacy_result_acks(
+         request_id TEXT PRIMARY KEY REFERENCES assignments(request_id) ON DELETE CASCADE,
+@@ -2647,8 +2654,30 @@
+     if(!c)return false;
+     authorize?.(c);
+-    const deadline=this.refreshClaimActivity(id,claimId);
+-    return deadline!==null&&deadline>this.leaseExpiresAt(c);
++    this.observeClaimActivity(id,claimId);
++    return false;
+   }
+-  refreshClaimActivity(id,claimId) {
++  observeClaimActivity(id,claimId) {
++    this.db.prepare('UPDATE claims SET last_claim_activity_at=? WHERE request_id=? AND claim_id=?').run(this.stamp(),id,claimId);
++  }
++  hasRecentClaimWork(claim) {
++    const age=this.nowMs()-Date.parse(claim.last_successful_work_at);
++    return age>=0&&age<=(this.limits.recentClaimWorkMs??900000);
++  }
++  recordSuccessfulClaimWork(id,claimId,subject,worker,connectionId=null) { return this.inTransaction(()=>{
++    const claim=this.liveHeldClaim(id,claimId,subject,worker);
++    if(!claim||this.isProtocolJob(id))return false;
++    this.assertMutationConnection(id,claim,connectionId);
++    if(!this.db.prepare("SELECT 1 FROM assignments WHERE request_id=? AND status='claimed' AND cancelled_at IS NULL").get(id))return false;
++    this.db.prepare('UPDATE claims SET last_successful_work_at=? WHERE request_id=? AND claim_id=?').run(this.stamp(),id,claimId);
++    this.refreshClaimActivity(id,claimId);
++    return true;
++  }); }
++  assertUnstartedClaimRoom(subject,worker,id) {
++    if(!this.db.isTransaction)throw new Error('unstarted claim check requires a caller-owned transaction');
++    const held=this.db.prepare("SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE c.subject=? AND c.worker=? AND c.request_id<>? AND c.state='active' AND a.status='claimed' AND a.cancelled_at IS NULL AND c.last_successful_work_at IS NULL").all(subject,worker,id);
++    if(held.filter(c=>!this.isProtocolJob(c.request_id)&&!this.leaseExpired(c)).length>=2)
++      throw Object.assign(new Error('unstarted_claim_limit: two claims have no successful work yet; start or finish one before claiming another'),{code:'unstarted_claim_limit'});
++  }
++  refreshClaimActivity(id,claimId) {
+     const at=this.stamp(), claim=this.db.prepare('SELECT lease_ms,worker,acquisition_id,claimed_at,run_timeout_ms FROM claims WHERE request_id=? AND claim_id=?').get(id,claimId);
+     const leaseMs=Math.min(this.handoffWorkLeaseMs(claim)??claim?.lease_ms??this.limits.leaseMs,this.workerClaimLeaseCap(claim?.worker));
+@@ -2697,5 +2726,5 @@
+     // The initial holder's get proves activity on this claim. After reclaim, a request ID alone cannot
+     // distinguish a delayed get from the previous epoch. Those reads need the current claim ID.
+-    if((claim.epoch===1||this.handoffWorkLeaseMs(claim)!==null)&&!this.leaseExpired(claim)) this.refreshClaimActivity(id,claim.claim_id);
++    if((claim.epoch===1||this.handoffWorkLeaseMs(claim)!==null)&&!this.leaseExpired(claim)) this.observeClaimActivity(id,claim.claim_id);
+     return true;
+   }); }
+@@ -3544,5 +3573,5 @@
+     } else {
+       const settle=Promise.resolve().then(async()=>{
+-        const refused=new Set();
++        const refused=new Map();
+         try {
+           for(const [slot,id] of plan.ids.entries()) {
+@@ -3555,9 +3584,11 @@
+                 continue;
+               }
+-            } catch { /* The durable slot tells whether this failure followed a grant. */ }
++            } catch(error) {
++              if(error?.code==='unstarted_claim_limit') refused.set(slot,'unstarted_claim_limit');
++            }
+             // If a grant committed before the reply failed, preserve the issued prefix.
+             // A refusal before commit affects only this slot, not the remaining planned jobs.
+             if(this.batchPlan(key).settlement.slots[slot]?.status!=='pending') break;
+-            refused.add(slot);
++            if(!refused.has(slot))refused.set(slot,'claim_refused');
+           }
+         } finally {this.sealBatchPlan(key,refused);}
+@@ -3597,5 +3628,5 @@
+       if(!plan.settlement||plan.settlement.sealed) return plan;
+       plan.settlement.slots=plan.settlement.slots.map(slot=>slot.status!=='pending'?slot:{
+-        ...slot,status:'not_granted',reason:refused?.has(slot.slot)?'claim_refused':'interrupted'
++        ...slot,status:'not_granted',reason:refused?.get(slot.slot)??'interrupted'
+       });
+       plan.settlement.sealed=true;
+@@ -3830,6 +3861,7 @@
+     // Every new epoch of an existing claim (takeover, claim after abandon) waits for reconcile.
+     if(old) this.assertNoUncertainDelivery(id);
+-    const active=this.activeClaims(subject,worker,id);
+-    this.assertWorkerClaimSlot(worker,id);
++    const active=this.activeClaims(subject,worker,id);
++    this.assertUnstartedClaimRoom(subject,worker,id);
++    this.assertWorkerClaimSlot(worker,id);
+     const reserved=this.admissionReservation(worker);
+     const claimLimit=reserved?Math.min(capacity,this.limits.laneCapacity??6):capacity;
+@@ -3842,5 +3874,5 @@
+     const claimedAt=this.stamp(), seen=this.db.prepare('SELECT COALESCE(max(sequence),0) n FROM owner_notes WHERE request_id=?').get(id).n;
+     if(old) {
+-      this.db.prepare("UPDATE claims SET claimant=?,claim_id=?,claimed_at=?,subject=?,last_claim_activity_at=?,last_seen_note_seq=?,last_progress_at=NULL,epoch=epoch+1,state='active',abandoned_at=NULL,abandon_reason=NULL,tool_calls=0,last_tool=NULL,last_tool_at=NULL,last_tool_error=NULL,first_workspace_tool_at=NULL,lane_key=?,acquisition_id=?,lease_ms=?,connection_id=? WHERE request_id=?").run(claimant,claimId,claimedAt,subject,claimedAt,seen,laneKey,acquisitionId,leaseMs,connectionId??null,id);
++      this.db.prepare("UPDATE claims SET claimant=?,claim_id=?,claimed_at=?,subject=?,last_claim_activity_at=?,last_seen_note_seq=?,last_progress_at=NULL,epoch=epoch+1,state='active',abandoned_at=NULL,abandon_reason=NULL,tool_calls=0,last_tool=NULL,last_tool_at=NULL,last_tool_error=NULL,first_workspace_tool_at=NULL,last_successful_work_at=NULL,lane_key=?,acquisition_id=?,lease_ms=?,connection_id=? WHERE request_id=?").run(claimant,claimId,claimedAt,subject,claimedAt,seen,laneKey,acquisitionId,leaseMs,connectionId??null,id);
+       this.rebindClaim(id,claimId);
+     } else this.db.prepare('INSERT INTO claims(request_id,claimant,claim_id,claimed_at,subject,last_claim_activity_at,last_seen_note_seq,worker,lane_key,lane_scope,acquisition_id,lease_ms,connection_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id,claimant,claimId,claimedAt,subject,claimedAt,seen,worker,laneKey,laneScope,acquisitionId,leaseMs,connectionId??null);
+@@ -3887,7 +3919,8 @@
+   startNextEpoch(old,claimant,acquisitionId,leaseMs,connectionId,runTimeoutMs=null) {
+     this.assertAttachmentRecipientQualified(old.request_id);
+-    const id=old.request_id, claimId=`claim_${randomUUID()}`, at=this.stamp(), epoch=old.epoch+1;
++    const id=old.request_id, claimId=`claim_${randomUUID()}`, at=this.stamp(), epoch=old.epoch+1;
++    if(!this.isProtocolJob(id))this.assertUnstartedClaimRoom(old.subject,old.worker,id);
+     const seen=this.db.prepare('SELECT COALESCE(max(sequence),0) n FROM owner_notes WHERE request_id=?').get(id).n;
+-    this.db.prepare("UPDATE claims SET claimant=?,claim_id=?,claimed_at=?,last_claim_activity_at=?,last_seen_note_seq=?,last_progress_at=NULL,epoch=?,tool_calls=0,last_tool=NULL,last_tool_at=NULL,last_tool_error=NULL,first_workspace_tool_at=NULL,acquisition_id=?,lease_ms=?,connection_id=? WHERE request_id=?").run(claimant,claimId,at,at,seen,epoch,acquisitionId,leaseMs,connectionId??null,id);
++    this.db.prepare("UPDATE claims SET claimant=?,claim_id=?,claimed_at=?,last_claim_activity_at=?,last_seen_note_seq=?,last_progress_at=NULL,epoch=?,tool_calls=0,last_tool=NULL,last_tool_at=NULL,last_tool_error=NULL,first_workspace_tool_at=NULL,last_successful_work_at=NULL,acquisition_id=?,lease_ms=?,connection_id=? WHERE request_id=?").run(claimant,claimId,at,at,seen,epoch,acquisitionId,leaseMs,connectionId??null,id);
+     this.setClaimDeadlineInTransaction(id,leaseMs,runTimeoutMs);
+     this.rebindClaim(id,claimId);
+@@ -4200,6 +4233,8 @@
+     this.recordClaimDenials(id,note,worker);
+     this.db.prepare('UPDATE claims SET last_progress_at=? WHERE request_id=?').run(this.stamp(),id);
+-    this.refreshClaimActivity(id,claim.claim_id);
+-    const isBlocker=blocker||/^\s*(?:BLOCKED:|QUESTION:)/im.test(note);
++    if(question&&!this.isProtocolJob(id))this.db.prepare('UPDATE claims SET last_successful_work_at=? WHERE request_id=? AND claim_id=?').run(this.stamp(),id,claim.claim_id);
++    if(question||this.hasRecentClaimWork(claim)||this.isProtocolJob(id))this.refreshClaimActivity(id,claim.claim_id);
++    else this.observeClaimActivity(id,claim.claim_id);
++    const isBlocker=blocker||/^\s*(?:BLOCKED:|QUESTION:)/im.test(note);
+     this.lifecycle(id,question?'waiting':progressType(note,blocker),`worker:${subject}`,question?`question:ask:${question.questionId}`:null,claim);
+     if(isBlocker) {
+diff --git a/src/server.mjs b/src/server.mjs
+--- a/src/server.mjs
++++ b/src/server.mjs
+@@ -367,5 +367,5 @@
+         const metadata={...manifest,size:bytes.length,...(refusedPaths.length?{refused_paths:refusedPaths}:{})};
+         recordOnRead(()=>store.inTransaction(()=>{
+-          store.touchClaim(requestId,claimId,subject,worker,builtin?(connection_id??''):null);
++          store.recordSuccessfulClaimWork(requestId,claimId,subject,worker,builtin?(connection_id??''):null);
+           store.recordScopedInputChunk(requestId,{
+             epoch:claim.epoch,worker,sha256:hash,metadata,chunk:offset/scopedSourceChunk,
+@@ -1531,7 +1531,14 @@
+     }
+     const result=await dispatchTool(name,a,principal,notifyMeta,signal,batchMode,registryDefinition);
+-    if(typeof result?.error==='string') error=redactNote(result.error);
+-    else error=skippedCheckActivity(name,result);
+-    return result;
++    if(typeof result?.error==='string') error=redactNote(result.error);
++    else error=skippedCheckActivity(name,result);
++    const worked=(name==='read_file'&&typeof result?.text==='string'&&result.text.length>0)||
++      (name==='list_files'&&Array.isArray(result?.files)&&result.files.length>0)||
++      (name==='apply_patch'&&Array.isArray(result?.files)&&result.files.length>0);
++    if(error===null&&worked&&typeof a?.request_id==='string'&&typeof a?.claim_id==='string') {
++      try { store.recordSuccessfulClaimWork(a.request_id,a.claim_id,principal.subject,principal.worker,principal.builtin?(principal.connection_id??''):null); }
++      catch { /* No work stamp if the grant was replaced, cancelled or expired. */ }
++    }
++    return result;
+   } catch(e) { error=redactNote(String(e?.message??e)); if(e.destination&&typeof a?.request_id==='string')notifyAttachedWaiter(a.request_id); throw e; }
+   finally {
+@@ -1922,6 +1929,6 @@
+       return patchResult;
+     }
+-    case 'run_check': await workspace.makeRoom(id(a.request_id));workspaceFence();return workspace.check(id(a.request_id),id(a.claim_id,'claim_id'),subject,a.check_id,worker);
++    case 'run_check': await workspace.makeRoom(id(a.request_id));workspaceFence();return workspace.check(id(a.request_id),id(a.claim_id,'claim_id'),subject,a.check_id,worker,connectionId);
+-    case 'artifact_chunk': return strictJob?protocolArtifactChunk(store,workspace,{requestId:id(a.request_id),claimId:id(a.claim_id,'claim_id'),subject,worker,artifactId:a.artifact_id,offset:a.offset,base64:a.data_base64,final:a.final,expected:a.sha256,expectedSize:a.size,connectionId},commandContext(a.final?'seal':'upload',{})):workspace.chunk(id(a.request_id),id(a.claim_id,'claim_id'),subject,a.artifact_id,a.offset,a.data_base64,a.final,a.sha256,worker);
++    case 'artifact_chunk': return strictJob?protocolArtifactChunk(store,workspace,{requestId:id(a.request_id),claimId:id(a.claim_id,'claim_id'),subject,worker,artifactId:a.artifact_id,offset:a.offset,base64:a.data_base64,final:a.final,expected:a.sha256,expectedSize:a.size,connectionId},commandContext(a.final?'seal':'upload',{})):workspace.chunk(id(a.request_id),id(a.claim_id,'claim_id'),subject,a.artifact_id,a.offset,a.data_base64,a.final,a.sha256,worker,null,connectionId);
+     case 'workspace_result': workspaceFence();return workspace.result(id(a.request_id),id(a.claim_id,'claim_id'),subject,worker);
+   }
+diff --git a/src/batch-acquisition.test.mjs b/src/batch-acquisition.test.mjs
+--- a/src/batch-acquisition.test.mjs
++++ b/src/batch-acquisition.test.mjs
+@@ -36,5 +36,44 @@
+   store.claim(id,claimant,subject,8,null,worker,acquisition_id,opts.leaseMs,undefined,opts.connectionId,mode);
+ const impossible=()=>assert.fail('no callback may create more claims');
+-const noGrant=(slot,reason,request_id)=>({slot,...(request_id?{request_id}:{}),status:'not_granted',reason});
++const noGrant=(slot,reason,request_id)=>({slot,...(request_id?{request_id}:{}),status:'not_granted',reason});
++
++test('ordinary progress records liveness but only recent grant work renews its lease',t=>{
++  const a='only_progress_fixture',b='recent_work_fixture';
++  const {store,advance}=fixture(t,[a,b]);
++  const held=take(store)(a,'idle-work','queued');
++  const active=take(store)(b,'working','queued');
++  const deadline=id=>store.get(id).claim.lease_expires_at;
++  const original=deadline(a);
++  advance(30_000);
++  store.progress(a,held.claim_id,'Still here',subject,false,worker);
++  assert.equal(deadline(a),original);
++  assert.equal(store.get(a).progress.at(-1).note,'Still here');
++  assert.equal(store.recordSuccessfulClaimWork(b,held.claim_id,subject,worker),false);
++  assert.equal(store.recordSuccessfulClaimWork(b,active.claim_id,subject,worker),true);
++  const workDeadline=deadline(b);
++  advance(10_000);
++  store.progress(b,active.claim_id,'Processing checked input',subject,false,worker);
++  assert.ok(deadline(b)>workDeadline);
++  advance(21_000);
++  store.sweepStaleLeases();
++  assert.equal(store.get(a).status,'queued');
++  assert.equal(store.get(b).status,'claimed');
++});
++
++test('batch unstarted cap is transactional and a duplicate cannot consume another slot',async t=>{
++  const ids=['capped_first_fixture','capped_second_fixture','capped_third_fixture'];
++  const {store}=fixture(t,ids);
++  const batch={...options,next:3,available:3,acquisitionId:'cap-fixture'};
++  const first=await store.claimBatch(batch,take(store));
++  assert.equal(first.claims.length,2);
++  assert.equal(first.acquisition_receipt.slots[2].reason,'unstarted_claim_limit');
++  const retry=await store.claimBatch(batch,take(store));
++  assert.deepEqual(retry.acquisition_receipt,first.acquisition_receipt);
++  const pending=first.acquisition_receipt.slots[2].request_id;
++  assert.equal(store.get(pending).status,'queued');
++  const started=first.claims[0];
++  assert.equal(store.recordSuccessfulClaimWork(started.request_id,started.claim_id,subject,worker),true);
++  assert.ok(take(store)(pending,'after-start','queued').claim_id);
++});
+ 
+ test('an empty batch replays its original zero-grant receipt with capacity now available',async t=>{
+diff --git a/src/workspace.mjs b/src/workspace.mjs
+--- a/src/workspace.mjs
++++ b/src/workspace.mjs
+@@ -1196,5 +1196,5 @@
+     return evidence;
+   }
+-  async check(requestId,claimId,subject,checkId,worker='dot') {
++  async check(requestId,claimId,subject,checkId,worker='dot',connectionId=undefined) {
+     const context=this.context(requestId,claimId,subject,false,worker);
+     const filtered=isFilteredHostRead(context.a.assignment);
+@@ -1336,5 +1336,5 @@
+         phase,exit_code:receipt.exit.code,timed_out:receipt.timedOut,cancelled:receipt.cancelled,output_artifact_id:artifact.artifact_id,
+         output_sha256:artifact.sha256,diff_sha256:checkedDiff??diffSha,output_preview:previewHeadTail(redactSecrets(output.toString('utf8')).text),duration_ms:hosted.duration_ms,evidence_ms:evidenceMs,trust:evidence.trust,evidence};
+-      const saved=this.recordCheckResult(result,rawCombined,checkedDiff);
++      const saved=this.recordCheckResult(result,rawCombined,checkedDiff,connectionId);
+       this.reconcileHostStops(requestId);
+       return saved;
+@@ -1415,5 +1415,5 @@
+   // Classify original output before redacting metadata and storing the row atomically;
+   // preview truncation must not discard skipped-segment metadata.
+-  recordCheckResult(result,output,checkedDiff=result.diff_sha256) {
++  recordCheckResult(result,output,checkedDiff=result.diff_sha256,connectionId=undefined) {
+     const saved=redactOutput(withCheckCoverage(result,output.toString('utf8')));
+     this.store.transaction(()=>{
+@@ -1424,5 +1424,7 @@
+         .run(saved.status,saved.blocker??null,saved.output_preview,new Date().toISOString(),saved.id);
+       const [type,reason]=saved.blocker?['check_failed',`check_id=${saved.check_id};check_run_id=${saved.id};blocker=${saved.blocker}${saved.check_summary?';'+saved.check_summary:''}`]:checkOutcome(saved,saved);
+-      this.store.lifecycle(saved.request_id,type,'system',reason,{claim_id:saved.claim_id});
++      this.store.lifecycle(saved.request_id,type,'system',reason,{claim_id:saved.claim_id});
++      if(type==='check_passed'&&connectionId!==undefined)
++        this.store.recordSuccessfulClaimWork(saved.request_id,saved.claim_id,grant.subject,grant.worker,connectionId);
+     });
+     return saved;
+@@ -1510,8 +1512,8 @@
+     return {...result,artifacts:this.store.sealedUploads(requestId),patch_artifact:patch};
+   }
+-  chunk(requestId,claimId,subject,id,offset,base64,final=false,expected,worker='dot',onMutation=null) {
+-    return this.store.transaction(()=>this.chunkInTransaction(requestId,claimId,subject,id,offset,base64,final,expected,worker,onMutation));
+-  }
+-  chunkInTransaction(requestId,claimId,subject,id,offset,base64,final=false,expected,worker='dot',onMutation=null) {
++  chunk(requestId,claimId,subject,id,offset,base64,final=false,expected,worker='dot',onMutation=null,connectionId=undefined) {
++    return this.store.transaction(()=>this.chunkInTransaction(requestId,claimId,subject,id,offset,base64,final,expected,worker,onMutation,connectionId));
++  }
++  chunkInTransaction(requestId,claimId,subject,id,offset,base64,final=false,expected,worker='dot',onMutation=null,connectionId=undefined) {
+     if(!this.store.db.isTransaction) throw new Error('chunk requires a caller-owned transaction');
+     if(onMutation!==null&&typeof onMutation!=='function') throw new Error('invalid native upload callback');
+@@ -1579,5 +1581,8 @@
+       this.store.db.prepare('UPDATE artifacts SET sha256=?,sealed=1 WHERE id=?').run(digest,row.id);
+     }
+-    publishMutation(!!previous&&previous.size===size&&!!previous.sealed===final);
++    publishMutation(!!previous&&previous.size===size&&!!previous.sealed===final);
++    // Replay returns above. Only the first nonempty seal, after digest validation, records work.
++    if(final&&size>0&&connectionId!==undefined)
++      this.store.recordSuccessfulClaimWork(requestId,claimId,subject,worker,connectionId);
+     return {artifact_id:id,offset:size,sealed:final,sha256:final?expected:null};
+   }

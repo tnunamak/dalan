@@ -1,0 +1,41 @@
+diff --git a/scripts/service-update-test.mjs b/scripts/service-update-test.mjs
+index d78471e2..72871c23 100644
+--- a/scripts/service-update-test.mjs
++++ b/scripts/service-update-test.mjs
+@@ -99,6 +99,24 @@ function testReplaceTree() {
+ 
+ try {
+   testReplaceTree();
++  {
++    const cleanupFailure = { code: 'probe_child_not_stopped', pid: 123 };
++    const f = fixture();
++    const probe = f.seams.probeCandidate;
++    f.seams.probeCandidate = async () => ({ ...await probe(), cleanupFailure });
++    await assert.rejects(updateService({ home: f.home, yes: true }, f.seams), error =>
++      /child did not stop/.test(error.message) && error.cleanupFailure === cleanupFailure);
++    assert.equal(fs.realpathSync(path.join(f.home, 'current')), f.repo);
++    assert.deepEqual(f.events, ['install'], 'no stop, reload or restart');
++    assert.equal(serviceStatus({ home: f.home }).last_result.outcome, 'failed');
++  }
++  {
++    const primary = Object.assign(new Error('fixture primary probe error'), { cleanupFailure: { code: 'probe_child_not_stopped', pid: 123 } });
++    const f = fixture({ probeCandidate: async () => { throw primary; } });
++    await assert.rejects(updateService({ home: f.home, yes: true }, f.seams), error => error === primary);
++    assert.equal(fs.realpathSync(path.join(f.home, 'current')), f.repo);
++    assert.deepEqual(f.events, ['install']);
++  }
+   {
+     const f = fixture(), file = path.join(f.home, 'update-result.json');
+     const status = () => serviceStatus({ home: f.home }).last_result;
+diff --git a/src/service-update.mjs b/src/service-update.mjs
+index 763bd0a6..e9123444 100644
+--- a/src/service-update.mjs
++++ b/src/service-update.mjs
+@@ -387,6 +387,7 @@ export async function updateService({ home, check = false, yes = false, retry =
+     const base = await probe(home, receipt), legacy = base.legacy === true;
+     const configBeforeCandidate = configurationDigest(home, receipt);
+     const tested = await candidateProbe(home, receipt, candidate);
++    if (tested.cleanupFailure) throw Object.assign(new Error('candidate self-check child did not stop; the current service was not switched'), { cleanupFailure: tested.cleanupFailure });
+     if (configurationDigest(home, receipt) !== configBeforeCandidate) fail('service configuration changed during candidate self-check; retry update');
+     if (base.version !== oldVersion || tested.version !== r.version) fail('service probe returned an unexpected package version');
+     if (!completeCatalogs(legacy ? tested : base, tested, workers)) fail('candidate self-check failed or worker catalogs are incomplete');

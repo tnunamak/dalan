@@ -1,0 +1,82 @@
+diff --git a/src/t3.mjs b/src/t3.mjs
+--- a/src/t3.mjs
++++ b/src/t3.mjs
+@@ -180,5 +180,14 @@
+ export async function inspectMetadata(threadId, invoke=callT3) {
+   try { return await invoke(['threads','inspect','--thread',threadId]); }
+-  catch(error) { throw new Error('T3 metadata lookup requires supported threads inspect: '+safeDiagnostic(error.message,2000),{cause:error}); }
++  catch(error) {
++    const reason=safeDiagnostic(error.message,2000);
++    const wrapped=new Error('T3 metadata lookup requires supported threads inspect: '+reason,{cause:error});
++    // List summaries do not prove the latest-run ordinal and terminal status.
++    // A transport failure therefore cannot be replaced by a positive list result.
++    if(/^t3code timeout after \d+ms$/.test(error.message)||
++       (typeof error.message==='string'&&error.message.includes(`T3 request failed: GET /api/orchestration/threads/${threadId}`)))
++      wrapped.code='t3_thread_metadata_unverified';
++    throw wrapped;
++  }
+ }
+ export async function inspectThread(threadId, environmentId) {
+diff --git a/src/destinations/t3.mjs b/src/destinations/t3.mjs
+--- a/src/destinations/t3.mjs
++++ b/src/destinations/t3.mjs
+@@ -124,5 +124,20 @@
+           if(crashAt('after_t3_send',item.request_id)&&state==='delivered') exit(72);
+         }
+-      } catch(e) { reason=e.message; state=sendStarted?'uncertain':'pending'; log({kind:'delivery_error',event_id:item.id,reason}); }
++      } catch(e) {
++        reason=e.message;
++        // Only a definite pre-send metadata failure enters the existing held queue.
++        // Positive release still requires a fresh, fully verified inspect.
++        if(!sendStarted&&e.code==='t3_thread_metadata_unverified') {
++          const current=store.get(item.request_id), quietReason=current&&quiet(current);
++          if(quietReason) quietItem(item,quietReason);
++          else if(current&&!store.paused()&&!resolvedBeforeSend(current,item)&&!moot(item)&&
++                  (!store.deliveryAttemptIsCurrent||store.deliveryAttemptIsCurrent(item.id,started.attempt_id))) {
++            reason='t3_thread_metadata_unverified: full thread metadata could not be verified; delivery held';
++            store.holdDelivery(item.id,reason,'t3_thread_metadata_unverified'); notify(item.request_id);
++          }
++          state='pending';
++        } else state=sendStarted?'uncertain':'pending';
++        log({kind:'delivery_error',event_id:item.id,reason});
++      }
+       return {state,reason,sendStarted};
+     },
+diff --git a/src/t3-metadata-unverified.test.mjs b/src/t3-metadata-unverified.test.mjs
+new file mode 100644
+--- /dev/null
++++ b/src/t3-metadata-unverified.test.mjs
+@@ -0,0 +1,19 @@
++import assert from 'node:assert/strict';
++import {test} from 'node:test';
++import {inspectMetadata} from './t3.mjs';
++
++test('a full inspect timeout cannot turn a list summary into delivery authority',async()=>{
++  const calls=[];
++  for(const message of ['t3code timeout after 15000ms','T3 request failed: GET /api/orchestration/threads/fixture-parent']) {
++    await assert.rejects(inspectMetadata('fixture-parent',async args=>{
++      calls.push(args);
++      throw new Error(message);
++    }),error=>error.code==='t3_thread_metadata_unverified');
++  }
++  assert.deepEqual(calls,Array(2).fill(['threads','inspect','--thread','fixture-parent']));
++});
++
++test('a non-transport inspect failure is not relabelled as a retryable missing history',async()=>{
++  await assert.rejects(inspectMetadata('fixture-parent',async()=>{ throw new Error('permission denied'); }),
++    error=>error.code===undefined&&/permission denied/.test(error.message));
++});
+diff --git a/src/store.mjs b/src/store.mjs
+--- a/src/store.mjs
++++ b/src/store.mjs
+@@ -4620,8 +4620,8 @@
+   // UPDATE (quietDelivery moved its kind to 'wait'), so a repeat hold changes nothing and writes nothing.
+-  holdDelivery(id,reason) {
++  holdDelivery(id,reason,reasonCode='parent_stopped') {
+     this.inTransaction(() => {
+       const held=this.db.prepare("UPDATE notifications SET held_kind=kind WHERE id=? AND kind IN ('t3','blocker','watch','break') AND state IN ('pending','failed','sending')").run(id).changes===1;
+       this.quietDelivery(id,reason);
+       const request=held&&this.db.prepare('SELECT request_id FROM notifications WHERE id=?').get(id)?.request_id;
+-      if(request) this.lifecycle(request,'wake_held','system','parent_stopped',undefined,{scope:`wake:${id}`,outcome:'unknown'});
++      if(request) this.lifecycle(request,'wake_held','system',reasonCode,undefined,{scope:`wake:${id}`,outcome:'unknown'});
+     });

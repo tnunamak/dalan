@@ -1,0 +1,61 @@
+diff --git a/scripts/host-budget-callbacks.test.mjs b/scripts/host-budget-callbacks.test.mjs
+new file mode 100644
+--- /dev/null
++++ b/scripts/host-budget-callbacks.test.mjs
+@@ -0,0 +1,28 @@
++import assert from 'node:assert/strict';
++import { readFileSync } from 'node:fs';
++import test from 'node:test';
++import { compileFunction } from 'node:vm';
++
++// Evaluate only the callback adapter, not host setup or process handling.
++const source=readFileSync(new URL('../src/host-budget.mjs',import.meta.url),'utf8');
++const start=source.indexOf('function invokeHostCallback(');
++const end=source.indexOf('async function runHostBudgetAttempt(',start);
++assert(start>=0 && end>start);
++const invoke=compileFunction(source.slice(start,end)+'\nreturn invokeHostCallback;')();
++
++test('a synchronous callback throw is a rejection, not an escaping exception', async () => {
++  const problem=new Error('fixture callback failure');
++  let result;
++  assert.doesNotThrow(()=>{ result=invoke(()=>{ throw problem; },{}); });
++  await assert.rejects(result,error=>error===problem);
++});
++
++test('callback invocation retains synchronous order and follows returned promises', async () => {
++  const event={phase:'fixture-phase'};
++  let observed;
++  const result=invoke(value=>{ observed=value; return Promise.resolve('done'); },event);
++  assert.equal(observed,event);
++  assert.equal(await result,'done');
++  const problem=new Error('fixture asynchronous failure');
++  await assert.rejects(invoke(()=>Promise.reject(problem),event),error=>error===problem);
++});
+diff --git a/src/host-budget.mjs b/src/host-budget.mjs
+--- a/src/host-budget.mjs
++++ b/src/host-budget.mjs
+@@ -102,6 +102,12 @@
+       busyRetries++;
+     }
+   } catch(error) { if(spawned) error.hostInvoked=true;throw error; }
++}
++
++function invokeHostCallback(callback, event) {
++  // Keep invocation ordering, but route a synchronous throw to the same
++  // failure path as a rejected promise.
++  return new Promise(resolve => resolve(callback(event)));
+ }
+ 
+ async function runHostBudgetAttempt({ dir, budgets, phases, maskPaths = [], sourceExemptions = [], checkRunId, receiptDir, cancelled = () => false, onStarted, onOutputStarted, enabled = readEnv('DALAN_HOST_CHECKS') === '1', now = () => performance.now() }, onSpawned) {
+@@ -186,9 +192,9 @@
+         if (event.event === 'pid') pid = event.pid;
+         if (event.event === 'started' && phases.some(p => p.name === event.phase)) {
+           launched.push(event.phase);
+-          if (onStarted) Promise.resolve(onStarted({ pid, unit, phase: event.phase })).catch(e => { callbackError = e; cancel(); });
++          if (onStarted) invokeHostCallback(onStarted, { pid, unit, phase: event.phase }).catch(e => { callbackError = e; cancel(); });
+         }
+-        if (event.event === 'output_started' && onOutputStarted) Promise.resolve(onOutputStarted({ pid, unit, phase: event.phase })).catch(e => { callbackError = e; cancel(); });
++        if (event.event === 'output_started' && onOutputStarted) invokeHostCallback(onOutputStarted, { pid, unit, phase: event.phase }).catch(e => { callbackError = e; cancel(); });
+         if (event.event === 'partial' && launched.includes(event.phase)) {
+           const chunks = partial.get(event.phase) ?? [];
+           chunks.push(Buffer.from(event.output, 'base64'));
