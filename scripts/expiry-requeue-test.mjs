@@ -252,14 +252,16 @@ try {
     now+=HOUR+MIN;
     const resumed=s.resume('seed_0','local-principal');
     assert(resumed.epoch===2,'fixture must use the explicit resume path');
+    // A heartbeat no longer renews a claim without work, so the fresh grace lasts one lease; later heartbeats are refused.
+    const heartbeat=()=>{try{s.progress('seed_0',resumed.claim_id,'still working');}catch(error){if(!/lease_expired/.test(error.message))throw error;}};
     for(let i=0;i<6;i++) {
-      s.progress('seed_0',resumed.claim_id,'still working');
+      heartbeat();
       s.recordListed(s.listPending(),5);
       const row=s.db.prepare('SELECT eligible_since,skipped_at FROM assignments WHERE request_id=?').get(id);
-      assert(row.eligible_since===null&&row.skipped_at===null,'resumed claim lost its fresh grace window');
+      if(i===0) assert(row.eligible_since===null&&row.skipped_at===null,'resumed claim lost its fresh grace window');
       now+=10*MIN;
     }
-    s.progress('seed_0',resumed.claim_id,'still working');
+    heartbeat();
     s.recordListed(s.listPending(),5);
     assert(s.db.prepare('SELECT eligible_since FROM assignments WHERE request_id=?').get(id).eligible_since===iso(now),
       'a resumed heartbeat-only claim must not suppress eligibility forever');
