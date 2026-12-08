@@ -158,18 +158,29 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
         'Published base: `'+base_sha+'`',
         'Sealed patch SHA-256: `'+art.sha256+'`',
       ];
-      if (typeof got.report.receipt_id === 'string' && /^[-\w]+$/u.test(got.report.receipt_id)) {
-        evidence.push('Result receipt: `'+got.report.receipt_id+'`');
-      }
+      const receipt = got.report.receipt_id;
+      const hasReceipt = typeof receipt === 'string' && /^[-\w]+$/u.test(receipt);
+      if (hasReceipt) evidence.push('Result receipt: `'+receipt+'`');
+      // A draft already present must bind the original result, not just an equal Git tree.
+      const draftIdentity = hasReceipt ? evidence.slice(-4) : null;
       const exits=(got.worker_runs ?? []).map(run => run.exit_code).filter(Number.isInteger);
       if (exits.length) evidence.push('Worker-reported exit codes: '+exits.join(', ')+'.');
       const description=[introduction,...evidence].join('\n\n');
       Object.assign(result,await materializePatch({dir,temp,body,sha256:art.sha256,baseSha:base_sha,
-        repo,branch:decision.branch,title,description,introduction,fetchBase,budget,
+        repo,branch:decision.branch,title,description,introduction,draftIdentity,fetchBase,budget,
         rememberCleanup:()=>{ cleanupPending=true; },recheck:async(phase='push')=>{
           const current=await budget.read(signal=>recheck({signal}));
-          const after=phase==='pr' ? 'the branch was pushed, so it exists, but no draft pull request was opened' : 'nothing pushed';
-          if(current?.request_id!==id||current.status!=='finished'||current.revised_by||current.report?.workspace_evidence?.patch_artifact?.sha256!==art.sha256 || (standingOnly && !completed(current))) {
+          const after=phase==='verify' ? 'remote publication was not verified'
+            : phase==='pr' ? 'a scoped branch exists; no new draft was opened in this attempt' : 'nothing pushed';
+          const currentEvidence=current?.report?.workspace_evidence;
+          const currentArtifact=currentEvidence?.patch_artifact;
+          const currentInputs=current?.assignment?.inputs;
+          if(current?.request_id!==id||current.status!=='finished'||current.revised_by||
+            current.report?.receipt_id!==receipt||currentArtifact?.sha256!==art.sha256||
+            currentArtifact?.size!==art.size||currentArtifact?.artifact_id!==art.artifact_id||
+            currentInputs?.length!==1||currentInputs[0].github_repo!==repo||
+            (currentEvidence?.base_sha??currentInputs[0].base_sha)!==base_sha||
+            (standingOnly && !completed(current))) {
             throw new Error('materialize result changed before publication; '+after);
           }
           const currentDecision=materializeDecision(readMaterializeGrant(grantFile),repo,id,current.publication_authority);
@@ -200,7 +211,7 @@ function githubPushRepo(url) {
   return (ssh?.[1] ?? absolute?.[1])?.replace(/\.git$/i, '').toLowerCase();
 }
 
-async function materializePatch({dir, temp, body, sha256, baseSha, repo, branch, title, description, introduction, recheck, fetchBase, budget, rememberCleanup}) {
+async function materializePatch({dir, temp, body, sha256, baseSha, repo, branch, title, description, introduction, draftIdentity, recheck, fetchBase, budget, rememberCleanup}) {
   if(typeof dir!=='string' || !path.isAbsolute(dir)) throw new Error('materialize requires a checkout directory');
   const ref = 'refs/heads/' + branch;
   if (!materializeRepo.test(repo) || !/^dalan\/[-\w]{8,128}$/.test(branch) || !/^[a-f0-9]{40}$/.test(baseSha)) {
@@ -262,18 +273,24 @@ async function materializePatch({dir, temp, body, sha256, baseSha, repo, branch,
     try {
       // The push can finish after the owner changes or withdraws approval.
       await recheck('pr');
-      draftAttempted = true;
-      try {
-        pr_url=ghCmd(['pr','create','--repo',ghRepo,'--draft','--base',targetBase,'--head',branch,
-          '--title',title,'--body',description],'open draft pull request');
-      } catch(error) {
-        // A create call can fail after the draft was opened, and a replay can find the draft
-        // the first publication opened. Look for it before reporting failure.
+      const findDraft = () => ghCmd(['pr','list','--repo',ghRepo,'--state','open','--base',targetBase,'--head',branch,
+        '--json','url,isDraft','--jq','.[] | select(.isDraft) | .url'],'find existing draft pull request');
+      // An existing branch is a reconciliation, not a second create. If lookup is
+      // inconclusive the requester can inspect the branch without a new write.
+      let recovered = Boolean(tip);
+      if (recovered) {
+        pr_url=findDraft();
+        if (!pr_url) throw new Error('materialize found no uniquely recoverable draft for the existing branch');
+      } else {
+        draftAttempted = true;
         try {
-          pr_url=ghCmd(['pr','list','--repo',ghRepo,'--state','open','--base',targetBase,'--head',branch,
-            '--json','url,isDraft','--jq','.[] | select(.isDraft) | .url'],'find existing draft pull request');
-        } catch { throw error; }
-        if(!pr_url) throw error;
+          pr_url=ghCmd(['pr','create','--repo',ghRepo,'--draft','--base',targetBase,'--head',branch,
+            '--title',title,'--body',description],'open draft pull request');
+        } catch(error) {
+          recovered = true;
+          try { pr_url=findDraft(); } catch { throw error; }
+          if(!pr_url) throw error;
+        }
       }
       const prefix='https://github.com/'+repo.toLowerCase()+'/pull/';
       if(!pr_url.toLowerCase().startsWith(prefix) || !/^[1-9]\d*$/.test(pr_url.slice(prefix.length))) {
@@ -285,6 +302,14 @@ async function materializePatch({dir, temp, body, sha256, baseSha, repo, branch,
       if(headRepo?.toLowerCase()!==repo.toLowerCase() || headSha!==expectedHead || headRef!==branch || baseRepo?.toLowerCase()!==repo.toLowerCase() || baseRef!==targetBase || prState!=='open' || isDraft!=='true' || extra.length) {
         throw publicationError('identity','draft identity or state changed; publication not verified');
       }
+      if (recovered) {
+        if (!draftIdentity) throw publicationError('identity','draft result receipt is unavailable');
+        const bodyLines=ghCmd(['api',`repos/${repo}/pulls/${pr_url.slice(prefix.length)}`,
+          '--jq','.body'],'verify draft result identity').split(/\r?\n/u);
+        if (!draftIdentity.every(line => bodyLines.filter(value => value===line).length===1)) {
+          throw publicationError('identity','draft is not bound to the requested result');
+        }
+      }
 
     } catch(error) {
       throw Object.assign(new Error('materialize branch '+branch+' exists; draft pull request not confirmed. '+error.message,
@@ -292,6 +317,7 @@ async function materializePatch({dir, temp, body, sha256, baseSha, repo, branch,
     }
     // The existing scoped branch may have an equivalent tree under a different
     // commit. Report its actual commit, and refuse success if the ref moved.
+    await recheck('verify');
     const remoteHead=gitCmd(worktree,['ls-remote','--heads',remote,ref],'verify published head');
     const [head,remoteRef,...extra]=remoteHead.split(/\s+/);
     if(head!==expectedHead || remoteRef!==ref || extra.length) {

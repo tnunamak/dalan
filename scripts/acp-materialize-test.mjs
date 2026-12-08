@@ -32,24 +32,35 @@ try {
   fs.writeFileSync(path.join(work,'a.txt'),'after\n');
   const patch=Buffer.from(git(work,'diff')+'\n'); git(work,'checkout','--','a.txt');
   git(work,'remote','set-url','origin',remote); git(behind,'remote','set-url','origin',remote);
-  const trace=path.join(root,'git.log'), fail=path.join(root,'fail-gh'),pull=path.join(root,'draft-pull');
+  const trace=path.join(root,'git.log'), ghTrace=path.join(root,'gh.log');
+  const fail=path.join(root,'fail-gh'), pull=path.join(root,'draft-pull'), lost=path.join(root,'lost-draft-reply');
   process.env.DALAN_GIT=path.join(root,'git-stub'); process.env.DALAN_GH=path.join(root,'gh-stub');
   executable(process.env.DALAN_GIT,`const fs=require('node:fs'),{spawnSync}=require('node:child_process');
     const args=process.argv.slice(2);fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(args)+'\\n');
     const r=spawnSync('git',args.map(a=>a===${JSON.stringify(remote)}?${JSON.stringify(bare)}:a),{stdio:'inherit'});process.exit(r.status??1);`);
   executable(process.env.DALAN_GH,`const fs=require('node:fs'),{execFileSync}=require('node:child_process');const a=process.argv.slice(2);
+    fs.appendFileSync(${JSON.stringify(ghTrace)},JSON.stringify(a)+'\\n');
     if(a[0]==='repo') console.log('main');
     else if(fs.existsSync(${JSON.stringify(fail)})) process.exit(17);
     else if(a[1]==='create') {
       const marker=${JSON.stringify(path.join(root,'created-'))}+a[a.indexOf('--head')+1].replaceAll('/','_');
       if(fs.existsSync(marker)) process.exit(1);
       fs.writeFileSync(${JSON.stringify(pull)},JSON.stringify({head:a[a.indexOf('--head')+1],base:a[a.indexOf('--base')+1],body:a[a.indexOf('--body')+1]}));
-      fs.writeFileSync(marker,'created');console.log('https://github.com/example-owner/example-repo/pull/1');
-    } else if(a[1]==='list') console.log('https://github.com/example-owner/example-repo/pull/1');
+      fs.writeFileSync(marker,'created');
+      if(fs.existsSync(${JSON.stringify(lost)})) process.exit(17);
+      console.log('https://github.com/example-owner/example-repo/pull/1');
+    } else if(a[1]==='list') {
+      if(fs.existsSync(${JSON.stringify(lost)})) process.exit(17);
+      const p=fs.existsSync(${JSON.stringify(pull)})&&JSON.parse(fs.readFileSync(${JSON.stringify(pull)},'utf8'));
+      if(p&&p.head===a[a.indexOf('--head')+1]) console.log('https://github.com/example-owner/example-repo/pull/1');
+    }
     else if(a[0]==='api' && a[1]==='repos/example-owner/example-repo/pulls/1') {
       const pull=JSON.parse(fs.readFileSync(${JSON.stringify(pull)},'utf8'));
-      const sha=execFileSync('git',['--git-dir',${JSON.stringify(bare)},'rev-parse','refs/heads/'+pull.head],{encoding:'utf8'}).trim();
-      console.log(['example-owner/example-repo',sha,pull.head,'example-owner/example-repo',pull.base,'open','true'].join(' '));
+      if(a[a.indexOf('--jq')+1]==='.body') console.log(pull.body);
+      else {
+        const sha=execFileSync('git',['--git-dir',${JSON.stringify(bare)},'rev-parse','refs/heads/'+pull.head],{encoding:'utf8'}).trim();
+        console.log(['example-owner/example-repo',sha,pull.head,'example-owner/example-repo',pull.base,'open','true'].join(' '));
+      }
     }
     else process.exit(1);`);
   const grant=path.join(process.env.HOME,'.config/dot-bridge/materialize.json'); fs.mkdirSync(path.dirname(grant),{recursive:true});
@@ -129,6 +140,25 @@ try {
     assert.ok(retained.includes('artifact-test'));
   }
   assert.equal(pushCount(),priorPushes,'typed unsuccessful results never publish automatically');
+  // The forge created the draft, but the requester cannot see its create or list reply yet.
+  const lostRow={...row,request_id:'materialize_acp_lost'};
+  const createCount=()=>fs.readFileSync(ghTrace,'utf8').trim().split('\n')
+    .map(line=>JSON.parse(line)).filter(([noun,verb])=>noun==='pr'&&verb==='create').length;
+  fs.writeFileSync(lost,'publication response lost');
+  assert.match(await answer(lostRow),/A draft pull request may already exist/);
+  fs.unlinkSync(lost);
+  const lostTip=git(root,'--git-dir='+bare,'rev-parse','refs/heads/dalan/materialize_acp_lost');
+  const writeCounts=[pushCount(),createCount()];
+  const recovered=await answer(lostRow);
+  assert.match(recovered,/Branch: dalan\/materialize_acp_lost/);
+  assert.ok(recovered.includes('Draft PR: https://github.com/example-owner/example-repo/pull/1'));
+  assert.ok(recovered.includes('Verified head SHA: '+lostTip));
+  assert.deepEqual([pushCount(),createCount()],writeCounts,'lost reply is recovered without another push or create');
+  const changed={...lostRow,report:{...lostRow.report,receipt_id:'receipt_replacement'}};
+  const rejected=await answer(changed);
+  assert.match(rejected,/Publication unverified: draft identity or state changed/);
+  assert.doesNotMatch(rejected,/Draft PR:|Verified head SHA/);
+  assert.deepEqual([pushCount(),createCount()],writeCounts,'changed result cannot reuse an equal-tree draft');
   assert.equal(git(root,'--git-dir='+bare,'rev-parse','refs/heads/main'),base);
   console.log('PASS ACP materialize: grant, fallback, gh failure, fetch, idempotence, remote ambiguity, stale result');
 } finally {
