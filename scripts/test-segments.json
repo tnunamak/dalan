@@ -416,6 +416,7 @@
   "node scripts/artifact-journal-store-test.mjs",
   "node scripts/claim-command-ledger-test.mjs",
   "node scripts/claim-command-store-test.mjs",
+  "node --test scripts/owner-check-lease-journey.test.mjs",
   "node scripts/durable-waiters-test.mjs",
   "node scripts/durable-waiters-store-test.mjs",
   "node scripts/protocol-waiter-integration-test.mjs",
