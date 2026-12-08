@@ -66,6 +66,7 @@ import { authConfig, assertPublicRouteAuth, isLoopbackBindHost, protectedResourc
 import { beginMcpOutcome, recordMcpResponse, pathShape, uaToken } from './mcp-outcome.mjs';
 import { lifecycleMetrics, retainLifecycle, controlScopeText } from './lifecycle.mjs';
 import { createWorkerIdleReporter } from './worker-declared-idle.mjs';
+import {createWorkerStarvation, inspectWorkerStarvation, starvationSampleMs} from './worker-starvation.mjs';
 import { normalizeMeta } from './objectives.mjs';
 import { createRequestLog } from './request-log.mjs';
 import { createLoopbackProbe } from './loopback-probe.mjs';
@@ -1086,6 +1087,14 @@ const lastOwnerOffer=new Map();
 const offerKey=({worker,connection_id})=>JSON.stringify([worker,connection_id]);
 const ownerBoundOffer=principal=>Boolean(as&&ownerBoundPullWorker(principal,releaseTargets()
   .filter(pin=>pin.worker==='dot'||pin.worker==='muse')));
+// Measure the same admission intersection we advertise, never learned/hosted
+// advice. A verified subscription is required for this historical metric.
+const workerStarvation=createWorkerStarvation(store,demand=>inspectWorkerStarvation(store,demand,{
+  laneCapacity:redeliveryLimits.laneCapacity,claimCapacity,quiescing,
+}));
+function recordStarvation(step) {
+  try {step();} catch {workerStarvation.reset(); log({kind:'worker_starvation_observation_unavailable'});}
+}
 function ownerOfferStatus(){
   if(!as||!batchClaimProfile)return {};
   return Object.fromEntries(releaseTargets().filter(({worker})=>worker==='dot'||worker==='muse').map(pin=>{
@@ -1137,6 +1146,9 @@ function batchCapacityReply(name,reply,principal,callId,onOffer,freeSlots) {
       inbox_action:'Use get with a message request_id to read its contents.',
     }:{})};
   }
+  if((name==='claim'&&(reply.claim_id||reply.claims?.some(claim=>claim.claim_id)))||
+      (name==='finish'&&(reply.next_job?.claim_id||reply.handoff_claims?.length)))
+    workerStarvation.forget(principal.worker);
   if(name==='claim')
     reply=Array.isArray(reply.claims)?{...reply,claims:reply.claims.map(compactClaimGrant)}:compactClaimGrant(reply);
   const {worker,subject}=principal;
@@ -1171,6 +1183,7 @@ function batchCapacityReply(name,reply,principal,callId,onOffer,freeSlots) {
   const response={next_action:action,...(handoffs.length?{handoff_claims:handoffs}:{}),free_lanes,ready_queued,claimable_lanes:available,recommended_claims,dispatch_reason:reason,demand_source,...(claim_command?{claim_command}:{}),...rest,guidance,...(name==='list_pending'?{claim_offer:evidence}:{})};
   if(recordListing) {
     const readyIds=ready.slice(0,recommended_claims).map(item=>item.request_id);
+    recordStarvation(()=>workerStarvation.observe(principal,freeSlots===undefined?undefined:Math.max(0,freeSlots-handoffs.length)));
     logPendingReply(response,principal,callId,{ready_queued,claimable_lanes:available,dispatch_reason:reason,recommended_claims,demand_source,ready_head_ids:readyIds});
     if(ownerBoundOffer(principal)) {
       // Discard a previous connection's receipt rather than crediting its successor.
@@ -3081,7 +3094,11 @@ setInterval(releaseHeldWakes,Number(readEnv('DALAN_T3_HELD_RECHECK_MS'))||15000)
 const reconcile=()=>{if(!sealing())void trackRestartEffect(reconcileTick).catch(e=>log({kind:'reconciliation_error',reason:e.message}));};
 reconcile();
 setInterval(reconcile,60000).unref();
-const retain=()=>{if(sealing())return;try{const r=retainLifecycle(store);if(r.rolled_up)log({kind:'lifecycle_rollup',...r});}catch(error){log({kind:'lifecycle_rollup_error',reason:error.message});}};
+setInterval(()=>{
+  if(sealing()||updateWindowOpen()) {workerStarvation.reset();return;}
+  recordStarvation(()=>workerStarvation.sample());
+},starvationSampleMs).unref();
+const retain=()=>{if(sealing())return;try{store.db.prepare('DELETE FROM worker_starvation_intervals WHERE end_ms<?').run(store.nowMs()-90*86400000);const r=retainLifecycle(store);if(r.rolled_up)log({kind:'lifecycle_rollup',...r});}catch(error){log({kind:'lifecycle_rollup_error',reason:error.message});}};
 retain(); setInterval(retain,3600000).unref();
 const staleDays=(d=>Number.isFinite(d)&&d>0?d:7)(Number(readEnv('DALAN_DECISION_STALE_DAYS')));
 const sweepStale=()=>{if(sealing())return;try{const ids=store.sweepStaleDecisions(staleDays);if(ids.length)log({kind:'decisions_stale',count:ids.length,request_ids:ids.slice(0,20)});}catch(error){log({kind:'decisions_stale_error',reason:error.message});}};

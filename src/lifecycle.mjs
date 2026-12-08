@@ -1,6 +1,7 @@
 // Append-only lifecycle events: one row per state change, written in the same transaction as the change.
 // Metrics derive from these rows only; anything the rows cannot show is reported as unknown with a reason, never as zero.
 import {blockedReportReason} from './finish-result.mjs';
+import {workerStarvationReport} from './worker-starvation.mjs';
 import { fromStoredSource, canonicalObjectiveKey, canonicalKindSql, canonicalKindLabel } from './objectives.mjs';
 import {workLatencyReport} from './work-latency-report.mjs';
 import { resultDeliveryMetrics } from './result-delivery-metrics.mjs';
@@ -378,6 +379,7 @@ export function lifecycleMetrics(store,{since=null,laneCapacity=store.limits.lan
     time:{claimed:duration(totals.claimed),working:duration(totals.working),blocked:duration(totals.blocked),waiting:duration(totals.waiting),idle:duration(totals.idle),open_claims:metric(openClaims,'count')},
     utilization:{working_over_claimed:rolledUp?unknown('rolled up'):ratio(totals.working,totals.claimed,'ratio','no claimed time in the window')},
     lane_utilization:laneUtilization(store,laneCapacity,nowMs,firstEventMs,rolledUpBefore,{workerCapacity:w=>store.limits.workerMaxClaims?.[w]??laneCapacity}),
+    worker_starvation:workerStarvationReport(store,sinceMs,nowMs),
     throughput:{completed:metric(completedTotal,'count'),per_day:metric(Math.round(completedTotal/days*100)/100,'count/day'),by_kind:Object.fromEntries(Object.entries(byKind).map(([k,n])=>[k,metric(n,'count')])),by_day:byDay},
     rework:repeated('rework'),
     duplicates:repeated('duplicates'),
