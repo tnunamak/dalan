@@ -303,27 +303,45 @@ try {
   // finished claim. Retries return the same grant, and an empty queue does not invent a next job.
   {
     const profile = { wait_ms: 0, max_jobs: 1, idle_lease_ms: 30000 };
+    const assertImmediate = (started) => {
+      const elapsed = performance.now() - started;
+      assert.ok(elapsed < 2500, `zero-wait profile took ${elapsed} ms`);
+    };
 
     const immediate = await start('profile-no-only-when-empty', { finish_handoff: profile });
     const first = await immediate.claimNew('req_profile_first');
     await immediate.submit('req_profile_next');
+    const handoffStarted = performance.now();
     const handed = await immediate.finish(first);
+    assertImmediate(handoffStarted);
     assert.equal(handed.next_job?.request_id, 'req_profile_next', JSON.stringify(handed));
     assert.ok(handed.next_job.claim_id, 'the reply contains a real claim');
+    assert.equal(handed.next_job.already_claimed, true);
+    assert.match(handed.guidance, /Do not call claim again/);
+    assert.equal(handed.next_queued, undefined);
+    const left = Date.parse(handed.next_job.lease_expires_at) - Date.now();
+    assert.ok(left > 20000 && left <= 30500, `expected the profile's 30 s idle lease: ${left} ms`);
+    assert.equal(HANDOFF_ACQUISITION_PREFIX, 'handoff-');
     const exactRetry = await immediate.ok('claim', {
       request_id: 'req_profile_next',
       claimant: 'fixture-worker',
-      acquisition_id: `handoff-${first.claim_id}`
+      acquisition_id: `${HANDOFF_ACQUISITION_PREFIX}${first.claim_id}`
     });
     assert.equal(exactRetry.claim_id, handed.next_job.claim_id, 'the claim uses handoff-<finished claim_id>');
+    const rival = await immediate.rpc('claim', { request_id: 'req_profile_next', claimant: 'fixture-worker', acquisition_id: 'handoff-fixture-rival' });
+    assert.equal(rival.isError, true, 'a different acquisition may not take the handoff');
     assert.equal((await immediate.ok('get', { request_id: 'req_profile_next' })).status, 'claimed');
     pass('profile without only_when_empty hands one queued job with acquisition handoff-<claim_id>');
 
     const compatible = await start('profile-only-when-empty', { finish_handoff: { ...profile, only_when_empty: true } });
     const compatFirst = await compatible.claimNew('req_compat_first');
     await compatible.submit('req_compat_next');
+    const compatStarted = performance.now();
     const compatReply = await compatible.finish(compatFirst);
+    assertImmediate(compatStarted);
     assert.equal(compatReply.next_job, undefined, JSON.stringify(compatReply));
+    assert.equal(compatReply.queue_empty, undefined);
+    assert.deepEqual(compatReply.next_queued?.map(row => row.request_id), ['req_compat_next']);
     assert.deepEqual(await compatible.queuedIds(), ['req_compat_next']);
     pass('only_when_empty true preserves queued-work compatibility');
 
@@ -333,15 +351,26 @@ try {
     await retry.submit('req_profile_retry_two');
     const firstReply = await retry.finish(retryFirst);
     const repeatedReply = await retry.finish(retryFirst);
+    assert.equal(repeatedReply.duplicate, true);
     assert.equal(repeatedReply.next_job?.request_id, firstReply.next_job.request_id);
     assert.equal(repeatedReply.next_job?.claim_id, firstReply.next_job.claim_id);
     assert.deepEqual(await retry.queuedIds(), ['req_profile_retry_two'], 'the repeated finish took no second grant');
+    const chained = await retry.finish(firstReply.next_job);
+    assert.equal(chained.next_job?.request_id, 'req_profile_retry_two');
+    await retry.submit('req_profile_retry_three');
+    const late = await retry.finish(retryFirst);
+    assert.equal(late.next_job, undefined, 'a late retry may not acquire more work');
+    assert.deepEqual(await retry.queuedIds(), ['req_profile_retry_three']);
     pass('repeated finish returns the same handed job without a second grant');
 
     const empty = await start('profile-empty', { finish_handoff: profile });
     const emptyFirst = await empty.claimNew('req_profile_empty_first');
+    const emptyStarted = performance.now();
     const emptyReply = await empty.finish(emptyFirst);
+    assertImmediate(emptyStarted);
     assert.equal(emptyReply.next_job, undefined, JSON.stringify(emptyReply));
+    assert.equal(emptyReply.queue_empty, true);
+    assert.ok(emptyReply.receipt_id, 'the completed report still has its receipt');
     pass('empty queue returns no next_job');
   }
 
