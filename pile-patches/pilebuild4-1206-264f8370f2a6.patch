@@ -1,0 +1,134 @@
+diff --git a/scripts/patch-apply-default-test.mjs b/scripts/patch-apply-default-test.mjs
+index e818acd762bdd63d471e04983be67e48182553ec..86a61e54e99f137b0960a93e8ac13ed68b1a3258 100644
+--- a/scripts/patch-apply-default-test.mjs
++++ b/scripts/patch-apply-default-test.mjs
+@@ -1,5 +1,6 @@
+ #!/usr/bin/env node
+ import assert from 'node:assert/strict';
++import test from 'node:test';
+ import { spawnSync } from 'node:child_process';
+ import { createHash } from 'node:crypto';
+ import fs from 'node:fs';
+@@ -71,3 +72,44 @@ try {
+   if (previousNoSystem === undefined) delete process.env.GIT_CONFIG_NOSYSTEM;
+   else process.env.GIT_CONFIG_NOSYSTEM = previousNoSystem;
+ }
++
++// BEGIN inert materialize/rollback checks (no Git, download or worktree)
++test('materialize rejects invalid or oversized sealed lengths before fixture I/O', async () => {
++  const source = fs.readFileSync(new URL('../src/patch-apply.mjs', import.meta.url), 'utf8');
++  const from = source.indexOf('export async function materialize('), end = source.indexOf('  const temp=fs.realpathSync', from);
++  assert.ok(from >= 0 && end > from);
++  const preflight = new Function('readMaterializeGrant', 'materializeDecision', 'publicationBudget',
++    'MAX_MATERIALIZE_PATCH_BYTES', source.slice(from, end).replace('export ', '') + 'return budget; } return materialize;')(
++    () => null, () => ({push: false}), () => 'before fixture I/O', 64 * 1024 * 1024,
++  );
++  const row = size => ({request_id: 'fixture', status: 'finished',
++    report: {workspace_evidence: {patch_artifact: {artifact_id: 'fixture', size, sha256: 'a'.repeat(64)}}},
++    assignment: {inputs: [{github_repo: 'fixture/repo', base_sha: 'b'.repeat(40)}]},
++  });
++  for (const size of [-1, 0, 1.5, '12', Number.MAX_SAFE_INTEGER + 1])
++    await assert.rejects(preflight({id: 'fixture', got: row(size)}), /sealed patch/);
++  await assert.rejects(preflight({id: 'fixture', got: row(64 * 1024 * 1024 + 1)}), /byte limit/);
++  assert.equal(await preflight({id: 'fixture', got: row(64 * 1024 * 1024)}), 'before fixture I/O');
++});
++test('snapshot and rollback preserve filesystem uncertainty', () => {
++  const source = fs.readFileSync(new URL('../src/patch-apply.mjs', import.meta.url), 'utf8');
++  const from = source.indexOf('function statIfPresent(');
++  const start = from >= 0 ? from : source.indexOf('// What the patch can touch');
++  const end = source.indexOf('// The patch must apply onto the job', start);
++  assert.ok(start >= 0 && end > start);
++  const helpers = fake => new Function('fs', 'path', source.slice(start, end) + '\nreturn {snapshot,restore};')(fake, path);
++  const denied = Object.assign(new Error('fixture read denied'), {code: 'EACCES'});
++  assert.throws(() => helpers({lstatSync: () => { throw denied; }}).snapshot('/fixture', ['item.txt']), {code: 'EACCES'});
++  const operations = [];
++  const fake = {
++    lstatSync: () => ({isDirectory: () => true}),
++    rmSync: () => operations.push('recursive remove'),
++    rmdirSync: () => {
++      operations.push('remove empty directory only');
++      throw Object.assign(new Error('synthetic directory was not empty'), {code: 'ENOTEMPTY'});
++    },
++  };
++  assert.deepEqual(helpers(fake).restore({entries: [{target: '/fixture/item.txt', absent: true}], newDirs: []}), ['item.txt']);
++  assert.deepEqual(operations, ['remove empty directory only']);
++});
++// END inert materialize/rollback checks
+diff --git a/src/patch-apply.mjs b/src/patch-apply.mjs
+index 93fa5f019d61d57719def90f733a3c3c5fc42699..130d6d8e7e96bced5f645c46114895ed3bd3efb3 100644
+--- a/src/patch-apply.mjs
++++ b/src/patch-apply.mjs
+@@ -11,6 +11,7 @@ import { writableScope } from './workspace.mjs';
+ const git = (dir, args, input, env, encoding = 'utf8', timeout) => spawnSync((env ?? process.env).DALAN_GIT || 'git',
+   ['-C', dir, ...args], { input, encoding, maxBuffer: 64 * 1024 * 1024, env, timeout, killSignal: timeout ? 'SIGKILL' : undefined });
+ 
++const MAX_MATERIALIZE_PATCH_BYTES = 64 * 1024 * 1024;
+ const materializeName = '[A-Za-z0-9][A-Za-z0-9_.-]*';
+ const materializeRepo = new RegExp('^' + materializeName + '/' + materializeName + '$');
+ const materializeEntry = new RegExp('^(?:org:' + materializeName + '|repo:' + materializeName + '/' + materializeName + ')$');
+@@ -124,7 +125,7 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
+       base_sha:got.assignment?.inputs?.[0]?.base_sha??null,files:[],decision,published:false,reason:decision.reason};
+   }
+   const ev=got.report?.workspace_evidence, art=ev?.patch_artifact, inputs=got.assignment?.inputs;
+-  if(!Array.isArray(inputs)||inputs.length!==1||!art?.artifact_id||!art.size||!/^[a-f0-9]{64}$/.test(art.sha256??'')) {
++  if(!Array.isArray(inputs)||inputs.length!==1||!art?.artifact_id||!Number.isSafeInteger(art.size)||art.size<1||!/^[a-f0-9]{64}$/.test(art.sha256??'')) {
+     throw new Error('materialize needs one repository and a sealed patch');
+   }
+   const repo=inputs[0].github_repo, base_sha=ev.base_sha??inputs[0].base_sha;
+@@ -132,12 +133,14 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
+   const decision=materializeDecision(grant,repo,id,got.publication_authority);
+   const result={request_id:id,repo,base_sha,files:[],decision,published:false,branch:decision.branch,reason:decision.reason};
+   if(standingOnly && !decision.push) return result;
++  if(art.size>MAX_MATERIALIZE_PATCH_BYTES) throw new Error(`materialize patch exceeds the ${MAX_MATERIALIZE_PATCH_BYTES} byte limit`);
+   const budget=publicationBudget(timeoutMs);
+   const temp=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'dalan-materialize-')));
+   let failure, cleanupPending=false;
+   try {
+-    const body=Buffer.from(await budget.read(signal=>download(art,{signal})));
+-    if(createHash('sha256').update(body).digest('hex')!==art.sha256||body.length!==art.size) throw new Error('materialize patch does not match the report');
++    const downloaded=await budget.read(signal=>download(art,{signal}));
++    const body=Buffer.isBuffer(downloaded)?downloaded:Buffer.from(downloaded);
++    if(body.length!==art.size||createHash('sha256').update(body).digest('hex')!==art.sha256) throw new Error('materialize patch does not match the report');
+     result.files=listPatchFiles(temp,body,undefined,budget.git);
+     // The patch may touch only what the work was allowed to change. Anything else is kept as a patch and never pushed.
+     const inScope=got.assignment?.execution_scope?writableScope(got.assignment):null;
+@@ -320,17 +323,21 @@ export function worktreeRoot(dir, env, runGit=git) {
+   return root.status === 0 ? decodePatchPathOutput(root.stdout).replace(/\r?\n$/, '') : null;
+ }
+ 
++function statIfPresent(file) {
++  try { return fs.lstatSync(file); }
++  catch(error) { if(error.code==='ENOENT') return null; throw error; }
++}
++
+ // What the patch can touch, read before it runs: each named file's bytes, mode or link target, or its absence, and the
+ // directories that do not exist yet (a new file may create them).
+ function snapshot(root, files) {
+   const entries = [], newDirs = new Set();
+   for (const file of new Set(files)) {
+     const target = path.join(root, file);
+-    let stat = null;
+-    try { stat = fs.lstatSync(target); } catch {}
++    const stat = statIfPresent(target);
+     if (!stat) {
+       entries.push({ target, absent: true });
+-      for (let parent = path.dirname(target); parent.startsWith(root + path.sep) && !fs.existsSync(parent); parent = path.dirname(parent)) newDirs.add(parent);
++      for (let parent = path.dirname(target); parent.startsWith(root + path.sep) && !statIfPresent(parent); parent = path.dirname(parent)) newDirs.add(parent);
+     } else if (stat.isSymbolicLink()) entries.push({ target, link: fs.readlinkSync(target) });
+     else if (stat.isFile()) entries.push({ target, data: fs.readFileSync(target), mode: stat.mode & 0o7777 });
+     else entries.push({ target, opaque: true });
+@@ -344,9 +351,11 @@ function restore(snap) {
+   const failed = [];
+   for (const entry of snap.entries) {
+     try {
+-      let now = null;
+-      try { now = fs.lstatSync(entry.target); } catch {}
+-      if (entry.absent) { if (now) fs.rmSync(entry.target, { recursive: true, force: true }); }
++      const now = statIfPresent(entry.target);
++      if (entry.absent) {
++        if (now?.isDirectory()) fs.rmdirSync(entry.target);
++        else if (now) fs.unlinkSync(entry.target);
++      }
+       else if (entry.link !== undefined) {
+         if (now?.isSymbolicLink() && fs.readlinkSync(entry.target) === entry.link) continue;
+         if (now) fs.rmSync(entry.target, { force: true });

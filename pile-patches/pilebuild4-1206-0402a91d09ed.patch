@@ -1,0 +1,61 @@
+diff --git a/scripts/conformance/runner-gate-test.mjs b/scripts/conformance/runner-gate-test.mjs
+index 1b47f95fa..14b168399 100644
+--- a/scripts/conformance/runner-gate-test.mjs
++++ b/scripts/conformance/runner-gate-test.mjs
+@@ -1,5 +1,9 @@
+ import assert from 'node:assert/strict';
+ import { spawnSync } from 'node:child_process';
++import { mkdtempSync, rmSync, symlinkSync } from 'node:fs';
++import { tmpdir } from 'node:os';
++import { join } from 'node:path';
++import { fileURLToPath } from 'node:url';
+ import { evaluateGate, REQUIRED_VARIANTS } from './runner.mjs';
+ 
+ const ids = Array.from({ length: 42 }, (_, i) => `T${String(i + 1).padStart(2, '0')}`);
+@@ -24,8 +28,23 @@
+   fails({ ...good, variants: good.variants.map((v, i) => i ? v : { ...v, status }) }, 'variant failure or non-run evidence');
+ }
+ 
+-// Exercise the actual CLI: a one-trace subset must fail for both incomplete selection and missing variants.
+-const cli = spawnSync(process.execPath, ['scripts/conformance/runner.mjs', '--traces', 'T01', '--no-diagnostic'], { encoding: 'utf8', timeout: 120_000 });
+-assert.match(cli.stdout, /GATE FAILURE: incomplete trace selection: expected all 42 manifest traces/);
+-assert.match(cli.stdout, /variant evidence missing/);
+-assert.equal(cli.status, 1, cli.stderr || cli.stdout);
++// Import with a positional label in argv[1], not an entry path.
++const runnerUrl = new URL('./runner.mjs', import.meta.url);
++const imported = spawnSync(process.execPath, ['--input-type=module', '--eval',
++  `await import(${JSON.stringify(runnerUrl.href)}); console.log('import only');`,
++  'positional-label-not-a-file'], { encoding: 'utf8', timeout: 10_000 });
++assert.equal(imported.status, 0, imported.error?.message || imported.stderr);
++assert.equal(imported.stdout.trim(), 'import only');
++
++// A symlink to the actual CLI must still execute the one-trace subset and fail the gate.
++const temp = mkdtempSync(join(tmpdir(), 'dalan runner gate '));
++try {
++  const entry = join(temp, 'runner link.mjs');
++  symlinkSync(fileURLToPath(runnerUrl), entry, 'file');
++  const cli = spawnSync(process.execPath, [entry, '--traces', 'T01', '--no-diagnostic'], { encoding: 'utf8', timeout: 120_000 });
++  assert.match(cli.stdout, /GATE FAILURE: incomplete trace selection: expected all 42 manifest traces/, cli.error?.message || cli.stderr);
++  assert.match(cli.stdout, /variant evidence missing/);
++  assert.equal(cli.status, 1, cli.stderr || cli.stdout);
++} finally {
++  rmSync(temp, { recursive: true, force: true });
++}
+diff --git a/scripts/conformance/runner.mjs b/scripts/conformance/runner.mjs
+index d7f7a5c47..c942c1e28 100644
+--- a/scripts/conformance/runner.mjs
++++ b/scripts/conformance/runner.mjs
+@@ -143,4 +143,12 @@
+ }
+ import { createHash } from 'node:crypto';
+ function sha(b) { return createHash('sha256').update(b).digest('hex'); }
+-if (process.argv[1] && pathToFileURL(fs.realpathSync(process.argv[1])).href === import.meta.url) main().catch(e => { console.error(e); process.exit(3); });
++let invokedUrl;
++if (process.argv[1]) {
++  try {
++    invokedUrl = pathToFileURL(fs.realpathSync(process.argv[1])).href;
++  } catch {
++    // An importer may have a positional label rather than an entry file.
++  }
++}
++if (invokedUrl === import.meta.url) main().catch(e => { console.error(e); process.exit(3); });

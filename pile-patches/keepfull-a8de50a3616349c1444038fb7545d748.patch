@@ -1,0 +1,62 @@
+diff --git a/scripts/finish-auto-check-test.mjs b/scripts/finish-auto-check-test.mjs
+--- a/scripts/finish-auto-check-test.mjs
++++ b/scripts/finish-auto-check-test.mjs
+@@ -10,5 +10,5 @@
+ import http from 'node:http';
+ import { spawn, spawnSync } from 'node:child_process';
+-import { generateKeyPairSync, sign, randomUUID } from 'node:crypto';
++import { createHash, generateKeyPairSync, sign, randomUUID } from 'node:crypto';
+ import { stopChild } from '../src/test-support/process.mjs';
+ import { portFromListeningBanner } from '../src/test-support/port.mjs';
+@@ -197,6 +197,51 @@
+   } finally { reportStore.db.close(); }
+   console.log('PASS a refused check is counted once and remains in the build result');
+ 
++  // A release owner can take a sealed patch from a blocked worker and check those bytes separately.
++  const held=submit('worker'),heldClaim=await claimJob(held);
++  await call('apply_patch',{request_id:held,claim_id:heldClaim,patch:patch('held.txt')});
++  const heldCheck=await call('run_check',{request_id:held,claim_id:heldClaim,check_id:'default'});
++  assert.equal(heldCheck.status,'capability_not_available');
++  const hold=(request_id,claim_id)=>call('finish',{
++    request_id,claim_id,outcome:'blocked',summary:'Could not check the change',result:'Worker checks are unavailable',
++  });
++  await hold(held,heldClaim);
++  const withoutPatch=submit('worker'),withoutPatchClaim=await claimJob(withoutPatch);
++  await hold(withoutPatch,withoutPatchClaim);
++
++  const readHeldPatch=async receipt=>{
++    assert(receipt?.kind==='patch'&&receipt.artifact_id&&receipt.size>0,'missing sealed patch');
++    const response=await fetch(`http://127.0.0.1:${port}/artifact?id=${receipt.artifact_id}`,{
++      headers:{'x-owner-capability':'auto-check-owner'},
++    });
++    assert(response.ok,`owner patch download returned ${response.status}`);
++    const bytes=Buffer.from(await response.arrayBuffer());
++    assert.equal(bytes.length,receipt.size,'patch size mismatch');
++    assert.equal(createHash('sha256').update(bytes).digest('hex'),receipt.sha256,'patch digest mismatch');
++    return bytes.toString('utf8');
++  };
++  const requireHostProof=id=>{
++    assert.deepEqual(events(id).map(e=>e.type),['check_started','check_passed'],'missing host proof');
++    assert.equal(rows("SELECT COUNT(*) n FROM check_jobs WHERE request_id=? AND status='completed'",id)[0].n,1);
++  };
++  const receipt=evidence(held).patch_artifact;
++  assert.equal(evidence(held).checks.length,0);
++  assert.throws(()=>requireHostProof(held),/missing host proof/);
++  await assert.rejects(readHeldPatch(evidence(withoutPatch)?.patch_artifact),/missing sealed patch/);
++  await assert.rejects(readHeldPatch({...receipt,size:receipt.size+1}),/patch size mismatch/);
++  await assert.rejects(readHeldPatch({...receipt,sha256:'0'.repeat(64)}),/patch digest mismatch/);
++  const downloaded=await readHeldPatch(receipt);
++  assert.match(downloaded,/^diff --git a\/held\.txt b\/held\.txt/m);
++
++  writeCheck('const fs=require("node:fs"); if(fs.readFileSync("held.txt","utf8")!=="hello\\n") process.exit(1);');
++  const verify=submit('host'),verifyClaim=await claimJob(verify);
++  await call('apply_patch',{request_id:verify,claim_id:verifyClaim,patch:downloaded});
++  await finish(verify,verifyClaim);
++  await finish(verify,verifyClaim);
++  requireHostProof(verify);
++  writeCheck('console.log("AUTO_CHECK_RAN")');
++  console.log('PASS the owner can download a blocked worker patch and check that exact change once');
++
+   // 5b. A skip caused by an error stores a stable code, never the raw error: a scope violation's JSON body or a path.
+   const { checkSkipReason } = await import('../src/workspace.mjs');
+   assert.equal(checkSkipReason(new Error(JSON.stringify({error:'scope_violation',message:'outside.txt is outside /home/x/work'}))),'scope_violation');

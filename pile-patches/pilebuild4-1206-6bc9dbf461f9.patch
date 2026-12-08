@@ -1,0 +1,22 @@
+diff --git a/scripts/protocol-owner-mutations-test.mjs b/scripts/protocol-owner-mutations-test.mjs
+index 2811d22c..5b33fc05 100644
+--- a/scripts/protocol-owner-mutations-test.mjs
++++ b/scripts/protocol-owner-mutations-test.mjs
+@@ -78,8 +78,16 @@ try {
+   assert.equal(store.questions(cancelId)[0].consumed_at,null);
+   assert.equal(store.questions(cancelId)[0].answered_at,null);
+   const afterCancel=snapshot(cancelId);
+-  assert.deepEqual(cancelProtocolJob(store,cancelId,'stop',token,cancelCommand),cancelled);
++  const assertOriginalCancellation=actual=>
++    assert.deepEqual(actual,cancelled,'exact cancellation receipt is immutable');
++  assert.throws(()=>assertOriginalCancellation({...cancelled,revision:cancelled.revision+1}),
++    /exact cancellation receipt is immutable/);
++  unchanged(cancelId,()=>cancelProtocolJob(store,cancelId,'later request',token,
++    {...cancelCommand,key:'late-stale-cancel'}),/revision_conflict|TERMINAL/);
++  assertOriginalCancellation(cancelProtocolJob(store,cancelId,'stop',token,cancelCommand));
+   assert.equal(snapshot(cancelId),afterCancel);
++  assert.equal(store.protocolFacts(cancelId).filter(x=>x.type==='cancelled').length,1);
++  assert.equal(store.protocolFacts(cancelId).at(-1).state,'cancelled');
+   unchanged(cancelId,()=>cancelProtocolJob(store,cancelId,'stop',token,context(cancelId,'cancel-again')),/TERMINAL/);
+   unchanged(cancelId,()=>answerProtocolQuestion(store,cancelId,'open-question','yes',token,context(cancelId,'answer-after-cancel')),/TERMINAL/);
+   assert.throws(()=>store.finish(cancelId,cancelClaim.claim_id,'blocked','Late evidence','Audit only',subject,null,'dot'),/assignment_cancelled/);

@@ -1,0 +1,211 @@
+diff --git a/bin/dot-worker.mjs b/bin/dot-worker.mjs
+index 7fa9a9cb40bc6df8631c23581416175413059edb..718585ad2bdbf42bd9306f31ddef1c128a1d852a 100755
+--- a/bin/dot-worker.mjs
++++ b/bin/dot-worker.mjs
+@@ -794,16 +794,22 @@
+       break;
+     }
+     case 'inbox': { result=await inbox(); if(!json) { result='marked' in result?`marked ${result.marked} read${result.unknown?` (${result.unknown.length} not owned: ${result.unknown.join(', ')})`:''}`:formatInbox(result); plainOutput=true; } break; }
+-    case 'wait': { refuseUnknownOptions('wait',{flags:['--json','--drained'],values:['--timeout','--producer-thread','--max-claimed','--max-queued']}); if(args.includes('--drained')) { result=await waitDrained(); waitOutput=true; process.exitCode=drainedExitCodes[result.status]; break; } const id=args[0]; if(!id||id.startsWith('-')) throw new Error(`wait needs a request ID: ${cli} wait REQUEST_ID (list your jobs with: ${cli} inbox --all)`); result=await waitForAssignment(id,option('--timeout')); indexArtifacts(id,result); waitOutput=true; process.exitCode=waitExitCode(result.status); if(!json&&process.stdout.isTTY) { result=formatWaitLine(result,{id,cli,seconds:option('--timeout')===null?300:Number(option('--timeout'))}); plainOutput=true; } else if(!json) waitTimeoutNote(id,result); break; }
++    case 'wait': { refuseUnknownOptions('wait',{flags:['--json','--drained'],values:['--timeout','--producer-thread','--max-claimed','--max-queued']});
++      if(!args.includes('--drained')) {
++        for(const flag of ['--producer-thread','--max-claimed','--max-queued'])
++          if(args.includes(flag)) throw new Error(`${flag} needs --drained`);
++      }
++      if(args.includes('--drained')) { result=await waitDrained(); waitOutput=true; process.exitCode=drainedExitCodes[result.status]; break; }
++      const id=args[0]; if(!id||id.startsWith('-')) throw new Error(`wait needs a request ID: ${cli} wait REQUEST_ID (list your jobs with: ${cli} inbox --all)`); result=await waitForAssignment(id,option('--timeout')); indexArtifacts(id,result); waitOutput=true; process.exitCode=waitExitCode(result.status); if(!json&&process.stdout.isTTY) { result=formatWaitLine(result,{id,cli,seconds:option('--timeout')===null?300:Number(option('--timeout'))}); plainOutput=true; } else if(!json) waitTimeoutNote(id,result); break; }
+     case 'note': { if(args.some(a=>a.startsWith('-')&&a!=='--json')) throw new Error('note accepts only --json as an option'); const [id,...parts]=args.filter(a=>a!=='--json'),text=parts.join(' '); if(!id||!text) throw new Error('note requires request id and text'); result=await request('/note','POST',{id,text},{'x-owner-capability':receipt(id).token}); break; }
+     case 'questions': { const ids=args.filter(a=>a!=='--json');if(ids.length!==1||ids[0].startsWith('-')) throw new Error('questions requires one request id (optional --json)');result=await request('/questions?id='+encodeURIComponent(ids[0]),'GET',null,{'x-owner-capability':receipt(ids[0]).token});break; }
+     case 'answer': { if(args.some(a=>a.startsWith('-')&&a!=='--json')) throw new Error('answer accepts only --json as an option');const [id,questionId,...parts]=args.filter(a=>a!=='--json'),text=parts.join(' ');if(!id||!questionId||!text) throw new Error('answer requires request id, question id and text');
+       // Every answer goes through the journal: the key and expected revision are saved before the first send, so a crash or a lost reply is retried with the same envelope.
+       const owner=()=>({'x-owner-capability':receipt(id).token});
+-      result=await answerThroughJournal({receiptsDir:receipts,job:id,questionId,text,
+-        readRevision:async()=>{const got=await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,owner());return Number.isSafeInteger(got.protocol_revision)?got.protocol_revision:null;},
+-        post:envelope=>request('/answer','POST',envelope,owner(),ANSWER_TIMEOUT_MS),
+-        readQuestion:async()=>(await request('/questions?id='+encodeURIComponent(id),'GET',null,owner())).questions.find(q=>q.question_id===questionId)});
++      const readQuestion=async()=>(await request('/questions?id='+encodeURIComponent(id),'GET',null,owner())).questions.find(q=>q.question_id===questionId);
++      result=await answerThroughJournal({receiptsDir:receipts,job:id,questionId,text,readQuestion,readOpenQuestion:readQuestion,
++        readRevision:async()=>{const got=await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,owner());return got.protocol_revision==null?null:got.protocol_revision;},
++        post:envelope=>request('/answer','POST',envelope,owner(),ANSWER_TIMEOUT_MS)});
+       break; }
+     case 'tell': {
+       const worker=option('--worker'), work=option('--work'), valued=new Set(['--worker','--work']);
+diff --git a/scripts/answer-journal-retention-test.mjs b/scripts/answer-journal-retention-test.mjs
+index fc1680e924e43a8e438bd24f491d39ce566c684f..240d8466c5f2a642434487e2d2a074bf8701bf80 100644
+--- a/scripts/answer-journal-retention-test.mjs
++++ b/scripts/answer-journal-retention-test.mjs
+@@ -88,6 +88,8 @@
+       assert.ok(['cli-expired-001','cli-live-001'].includes(id));
+       if(id==='cli-expired-001'){status=410;value={error:'TOMBSTONE'};}
+       else value={protocol_revision:7};
++    }else if(options.method==='GET'&&options.path==='/questions?id=cli-live-001'){
++      value={questions:[{question_id:'Q'}]};
+     }else if(options.method==='POST'&&options.path==='/answer'){
+       // Check write-before-send in the real command, not merely after exit.
+       const saved=JSON.parse(fs.readFileSync(process.env.FAKE_RECEIPTS+'/'+body.id+'.answers/Q.json','utf8'));
+@@ -113,6 +115,21 @@
+     assert.ifError(child.error);assert.equal(child.signal,null);
+     return {...child,calls:fs.readFileSync(callsFile,'utf8').split('\n').filter(Boolean).map(line=>JSON.parse(line))};
+   }
++  function waitCommand(...args) {
++    return spawnSync(process.execPath, ['--import',pathToFileURL(fakeBridge).href,
++      fileURLToPath(new URL('../bin/dot-worker.mjs',import.meta.url)), 'wait', ...args, '--json',
++    ], {encoding:'utf8',timeout:10000,env:{HOME:cliHome,USERPROFILE:cliHome,PATH:process.env.PATH??'',NODE_NO_WARNINGS:'1'}});
++  }
++  for (const [flag, value] of [['--producer-thread','test-producer'],['--max-claimed','0'],['--max-queued','0']]) {
++    const denied = waitCommand('untouched-fixture',flag,value);
++    assert.ifError(denied.error);
++    assert.equal(denied.status,1);
++    assert.equal(JSON.parse(denied.stderr.trim()).error,flag+' needs --drained');
++  }
++  const drained = waitCommand('--drained','--producer-thread','test-producer','--max-claimed','0','--max-queued','101');
++  assert.ifError(drained.error);
++  assert.equal(drained.status,1);
++  assert.equal(JSON.parse(drained.stderr.trim()).error,'--max-queued must be an integer from 0 to 100');
+   const expiredCommand=answerCommand(cliExpired);
+   assert.equal(expiredCommand.status,1);
+   assert.equal(JSON.parse(expiredCommand.stderr.trim()).error,'TOMBSTONE');
+@@ -122,7 +139,9 @@
+   const liveCommand=answerCommand(cliLive);
+   assert.equal(liveCommand.status,0,liveCommand.stderr);
+   assert.equal(JSON.parse(liveCommand.stdout).answered,true);
+-  assert.deepEqual(liveCommand.calls.map(call=>call.method),['GET','POST']); // revision read, then the send; the question is read back only to settle a failed send
++  assert.deepEqual(liveCommand.calls.map(call=>[call.method,call.path]),[
++    ['GET','/get?id='+cliLive+'&peek=1'],['GET','/questions?id='+cliLive],['POST','/answer'],
++  ]);
+   assert.equal(JSON.parse(fs.readFileSync(journalPath(cliReceipts,cliLive,'Q'),'utf8')).state,'committed');
+   // Resuming a saved answer for an expired job is deliberately not gated in the CLI: the server refuses the send itself
+   // (protocol-owner-command.mjs:18 calls assertProtocolAvailable, which throws TOMBSTONE) and answer-journal.mjs:42,113 reads that
+diff --git a/src/answer-journal.mjs b/src/answer-journal.mjs
+index bdeaf8a9d448c436cb665b9a17fe03f0bad7c793..61d3dff617ed2e22396906aabbf6802d06e4b646 100644
+--- a/src/answer-journal.mjs
++++ b/src/answer-journal.mjs
+@@ -134,12 +134,20 @@
+   `cannot tell whether the answer to ${questionId} on ${job} was applied: ${cause.message}. The saved attempt was kept and nothing new was prepared`,
+   ['restore access or retention, then run the same answer command again to resume the saved attempt', `the saved attempt is in ${file}`]);
+ 
+-export async function prepare(job, questionId, text, { receiptsDir, readRevision, io = fs }) {
++export async function prepare(job, questionId, text, { receiptsDir, readRevision, readOpenQuestion, io = fs }) {
+   checkInput(job, questionId, text);
+   const file = journalPath(receiptsDir, job, questionId);
+   let entry = readJournal(file, job, questionId);
+   if (!entry) {
+     const expected_revision = await readRevision();
++    if (expected_revision !== null && (!Number.isSafeInteger(expected_revision) || expected_revision < 0))
++      throw new AnswerJournalError('invalid_answer_revision', 'the bridge returned an invalid question revision; nothing was saved or sent');
++    // Only a new CLI attempt preflights availability. Existing durable envelopes keep their exact replay contract.
++    if (readOpenQuestion) {
++      const question = await readOpenQuestion();
++      if (!question || typeof question.answer === 'string' || question.answered_at != null)
++        throw new AnswerJournalError('answer_question_unavailable', 'the question is absent or already answered; nothing was saved or sent');
++    }
+     const fresh = { v: 1, job, question_id: questionId, key: `answer:${questionId}`, text, expected_revision, state: 'prepared' };
+     if (createJournal(file, fresh, io)) entry = fresh;
+     else { entry = readJournal(file, job, questionId); if (!entry) throw new AnswerJournalError('answer_journal_corrupt', 'answer journal vanished while it was created'); }
+diff --git a/src/artifact-journal.mjs b/src/artifact-journal.mjs
+index c6bc8a027cb19ab6c349f885bd96131fc3efa55b..fa40cc2930ad5f3d24d0199758a20df320e03b6d 100644
+--- a/src/artifact-journal.mjs
++++ b/src/artifact-journal.mjs
+@@ -35,6 +35,15 @@
+     const row = db.prepare('SELECT * FROM artifact_journal_heads WHERE job=? AND artifact=?').get(job, artifact);
+     return row ? {...row, sealed:!!row.sealed} : null;
+   };
++  // Validate the live head, not an older append's extent: later chunks may legitimately grow the same file.
++  const verifiedHead = (job, artifact) => {
++    const current = head(job, artifact);
++    if (!current) return null;
++    const observed = inspect({job, artifact, reference:current.reference});
++    if (!observed || observed.reference !== current.reference || observed.size !== current.size || observed.sha256 !== current.sha256)
++      fail('artifact_integrity_mismatch');
++    return current;
++  };
+   function record(command) {
+     if (!db.isTransaction) fail('transaction_required');
+     const {job, artifact, key, subject, worker, claim, epoch, operation, size, sha256, reference} = command;
+@@ -47,7 +56,11 @@
+     const prior = db.prepare('SELECT identity,result FROM artifact_mutation_journal WHERE job=? AND artifact=? AND mutation_key=?').get(job,artifact,key);
+     if (prior) {
+       if (prior.identity !== identity) fail('mutation_conflict');
+-      return JSON.parse(prior.result);
++      const current = verifiedHead(job, artifact);
++      const receipt = JSON.parse(prior.result);
++      if (!current || current.reference !== receipt.reference || current.origin_claim !== receipt.origin_claim || current.origin_epoch !== receipt.origin_epoch)
++        fail('artifact_integrity_mismatch');
++      return receipt;
+     }
+     const previous = head(job,artifact);
+     if (previous?.sealed) fail('artifact_sealed');
+@@ -70,6 +83,6 @@
+     db.prepare('INSERT INTO artifact_mutation_journal VALUES(?,?,?,?,?)').run(job,artifact,key,identity,json(result));
+     return result;
+   }
+-  return {record, get:head};
++  return {record, get:verifiedHead};
+ }
+ export const artifactBytesDigest = bytes => createHash('sha256').update(bytes).digest('hex');
+diff --git a/src/nr-9bc7a261.test.mjs b/src/nr-9bc7a261.test.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..54df67c6385bcf6da4f04b73ae29be7408d7cd80
+--- /dev/null
++++ b/src/nr-9bc7a261.test.mjs
+@@ -0,0 +1,60 @@
++import assert from 'node:assert/strict';
++import { mkdtempSync, existsSync, rmSync } from 'node:fs';
++import { tmpdir } from 'node:os';
++import { join } from 'node:path';
++import { DatabaseSync } from 'node:sqlite';
++import { test } from 'node:test';
++import { prepare, journalPath } from './answer-journal.mjs';
++import { artifactBytesDigest, createArtifactJournal, migrateArtifactJournal } from './artifact-journal.mjs';
++
++const job = 'fixture-job', questionId = 'choose';
++function answerDeps(t) {
++  const receiptsDir = mkdtempSync(join(tmpdir(), 'dalan-journal-recut-'));
++  t.after(() => rmSync(receiptsDir, { recursive: true, force: true }));
++  return { receiptsDir, readRevision: async () => 3 };
++}
++
++test('an unavailable question does not create a prepared answer', async t => {
++  const deps = answerDeps(t);
++  await assert.rejects(prepare(job, questionId, 'Yes', { ...deps, readOpenQuestion: async () => undefined }),
++    { code: 'answer_question_unavailable' });
++  assert.equal(existsSync(journalPath(deps.receiptsDir, job, questionId)), false);
++});
++
++test('an invalid revision does not create an unreadable journal', async t => {
++  const deps = answerDeps(t);
++  await assert.rejects(prepare(job, questionId, 'Yes', { ...deps, readRevision: async () => -1 }),
++    { code: 'invalid_answer_revision' });
++  assert.equal(existsSync(journalPath(deps.receiptsDir, job, questionId)), false);
++});
++
++test('a saved answer retains the original revision when resumed', async t => {
++  const deps = answerDeps(t);
++  const prepared = await prepare(job, questionId, 'Yes', { ...deps, readOpenQuestion: async () => ({ question_id: questionId }) });
++  const resumed = await prepare(job, questionId, 'Yes', {
++    ...deps,
++    readRevision: () => assert.fail('saved attempts do not query a new revision'),
++    readOpenQuestion: () => assert.fail('saved attempts do not preflight again'),
++  });
++  assert.deepEqual(resumed.entry, prepared.entry);
++});
++
++test('reading an intact fixture artifact checks current evidence', () => {
++  const db = new DatabaseSync(':memory:');
++  db.exec('BEGIN');
++  try {
++    migrateArtifactJournal(db);
++    const sha256 = artifactBytesDigest('abc');
++    const command = { job, artifact: 'output', key: 'fixture-write', subject: 'local', worker: 'fixture',
++      claim: 'fixture-claim', epoch: 1, operation: 'upload_seal', reference: 'fixture-output',
++      size: 3, sha256, offset: 0, chunkSize: 3, chunkSha256: sha256 };
++    let inspected = 0;
++    const journal = createArtifactJournal({ db, authorize: () => true, inspect: () => {
++      inspected++;
++      return { reference: command.reference, size: command.size, sha256, chunkSha256: sha256 };
++    } });
++    const receipt = journal.record(command);
++    assert.deepEqual(journal.get(job, command.artifact), { job, ...receipt });
++    assert.equal(inspected, 2);
++  } finally { db.exec('ROLLBACK'); db.close(); }
++});

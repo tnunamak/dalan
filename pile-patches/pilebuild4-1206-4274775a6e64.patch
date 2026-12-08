@@ -1,0 +1,56 @@
+diff --git a/scripts/publication-grant-test.mjs b/scripts/publication-grant-test.mjs
+index 2b288d2908049711c30c3c44a8244d21d1d95e13..424d55bffe77aa6cae2b3666efb5cb93086db0b4 100644
+--- a/scripts/publication-grant-test.mjs
++++ b/scripts/publication-grant-test.mjs
+@@ -207,6 +207,12 @@
+   fs.writeFileSync(path.join(root,'foreign-pr'),'fixture');
+   await assert.rejects(publish(makeRow('pubgrant_fork_1')), /draft identity or state changed; publication not verified/);
+   fs.unlinkSync(path.join(root,'foreign-pr'));
++  const assertSealedPatchReference = (reply, row) => {
++    const { artifact_id, size, sha256 } = row.report.workspace_evidence.patch_artifact;
++    const reference = `patch: ${size} bytes, sha256 ${sha256}, artifact ${artifact_id}`;
++    assert.ok(reply.split('\n').includes(reference), 'sealed patch reference is missing');
++    assert.ok(reply.includes(`dalan artifact ${artifact_id} --output`), 'sealed patch fetch instruction is missing');
++  };
+   for(const mutation of ['head-ref','base-repo','base-ref','closed','ready']) {
+     fs.writeFileSync(path.join(root,'pr-mutation'),mutation);
+     const row=makeRow('pubgrant_'+mutation.replace('-','_')+'_1');
+@@ -215,6 +221,11 @@
+     assert.match(reply,/Check the existing branch and any draft before retrying/);
+     assert.doesNotMatch(reply,/dalan apply|push only/);
+     assert.doesNotMatch(reply,/Verified head SHA:/);
++    assertSealedPatchReference(reply, row);
++    if (mutation === 'head-ref') {
++      const withoutReference = reply.split('\n').filter(line => !line.startsWith('patch: ')).join('\n');
++      assert.throws(() => assertSealedPatchReference(withoutReference, row), /sealed patch reference is missing/);
++    }
+   }
+   fs.unlinkSync(path.join(root,'pr-mutation'));
+ 
+diff --git a/scripts/service-update-test.mjs b/scripts/service-update-test.mjs
+index ec680651975fb38870b9853ad8cf7cacef0d8357..2a4d72de05a9ade6f7e4c7bcfb65e271328ebb77 100644
+--- a/scripts/service-update-test.mjs
++++ b/scripts/service-update-test.mjs
+@@ -154,14 +154,20 @@
+   }
+   for (const version of [undefined, null, 42, '', '9007199254740992.0.0']) {
+     const f = fixture();
+-    fs.writeFileSync(path.join(f.repo, 'package.json'), JSON.stringify({ version }));
++    const manifest = path.join(f.repo, 'package.json');
++    const before = JSON.stringify({ version });
++    fs.writeFileSync(manifest, before);
+     await assert.rejects(updateService({ home: f.home, check: true }, f.seams), error => {
+       assert(!(error instanceof TypeError), `version ${String(version)} must not produce a TypeError`);
+       assert.equal(error.message, 'installed service version is not a stable semantic version');
+       return true;
+     });
+-    assert.equal(serviceStatus({ home: f.home }).last_result?.phase, 'check_release');
++    const retained = serviceStatus({ home: f.home }).last_result;
++    assert.equal(retained?.phase, 'check_release');
++    assert.equal(retained?.error, 'installed service version is not a stable semantic version');
+     assert.deepEqual(f.events, []);
++    assert.equal(fs.realpathSync(path.join(f.home, 'current')), f.repo);
++    assert.equal(fs.readFileSync(manifest, 'utf8'), before);
+   }
+   {
+     const f = fixture({ latestRelease: async () => ({ ...release, version: '0.6.0' }) });

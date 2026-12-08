@@ -1,0 +1,181 @@
+diff --git a/scripts/acp-client.mjs b/scripts/acp-client.mjs
+index a7a44f3..9d1a2c7 100644
+--- a/scripts/acp-client.mjs
++++ b/scripts/acp-client.mjs
+@@ -9,13 +9,22 @@ const agentPath = resolve(new URL('../bin/dot-acp-agent.mjs', import.meta.url).p
+ export function startAdapter(env, cwd = process.cwd()) {
+   const child = spawn(process.execPath, [agentPath], { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, ...env }, cwd });
+   const pending = new Map(), updates = [], requests = [], errors = [];
+-  let id = 0, stderr = '';
+-  child.stderr.on('data', b => { stderr += b; });
+-  // A dead adapter answers every open request with an error instead of leaving the test waiting forever.
+-  const exited = new Promise(r => child.once('exit', (code, signal) => {
+-    for (const [i, res] of pending) res({ jsonrpc: '2.0', id: i, error: { code: 'adapter_exited', message: `adapter exited (${code ?? signal}): ${stderr.slice(-400)}` } });
+-    pending.clear(); r({ code, signal });
+-  }));
++  let id = 0, stderr = '', closed;
++  const stderrLimit = 16 * 1024;
++  child.stderr.setEncoding('utf8');
++  child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-stderrLimit); });
++  const failed = i => ({jsonrpc:'2.0',id:i,error:{code:'adapter_exited',message:`adapter exited (${closed}): ${stderr.slice(-400)}`}});
++  const close = reason => {
++    if (closed !== undefined) return;
++    closed = reason;
++    for (const [i, res] of pending) res(failed(i));
++    pending.clear();
++  };
++  child.stdin.on('error', () => close('stdin closed'));
++  const exited = new Promise(resolveExit => {
++    child.once('exit', (code, signal) => { close(code ?? signal ?? 'unknown'); resolveExit({code,signal}); });
++    child.once('error', () => { close('spawn failed'); resolveExit({code:null,signal:null}); });
++  });
+   readline.createInterface({ input: child.stdout }).on('line', line => {
+     let m;
+     try { m = JSON.parse(line); } catch { errors.push(`non-JSON stdout line: ${line.slice(0, 120)}`); return; }
+@@ -24,11 +33,23 @@ export function startAdapter(env, cwd = process.cwd()) {
+     else if (m.id !== undefined && m.method) requests.push(m);
+     else if (m.method === 'session/update') updates.push(m.params.update);
+   });
+-  const send = (method, params) => new Promise(res => { const i = ++id; pending.set(i, res); child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: i, method, params }) + '\n'); });
+-  const notify = (method, params) => child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method, params }) + '\n');
++  const write = frame => {
++    if (closed !== undefined) return false;
++    if (child.stdin.destroyed || !child.stdin.writable) { close('stdin closed'); return false; }
++    try {
++      return child.stdin.write(JSON.stringify(frame) + '\n', error => { if (error) close('stdin write failed'); });
++    } catch { close('stdin write failed'); return false; }
++  };
++  const send = (method, params) => new Promise(res => {
++    const i = ++id;
++    if (closed !== undefined) { res(failed(i)); return; }
++    pending.set(i, res);
++    write({jsonrpc:'2.0',id:i,method,params});
++  });
++  const notify = (method, params) => write({jsonrpc:'2.0',method,params});
+   const api = {
+     child, updates, requests, errors, exited, send, notify,
+-    respond: (id, result) => child.stdin.write(JSON.stringify({jsonrpc:"2.0", id, result}) + "\n"), stderr: () => stderr,
++    respond: (id, result) => write({jsonrpc:'2.0',id,result}), stderr: () => stderr,
+     async init() {
+       const r = await send('initialize', { protocolVersion: 2, info: { name: 't3-code', version: '0' }, capabilities: { elicitation: { form: {} } }, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false }, clientInfo: { name: 't3-code', version: '0' } });
+       return r.result;
+diff --git a/scripts/admission-measure.mjs b/scripts/admission-measure.mjs
+index d5cf311..a203770 100644
+--- a/scripts/admission-measure.mjs
++++ b/scripts/admission-measure.mjs
+@@ -26,9 +26,8 @@ export function measureRefusals(lines,{sinceMs=0,untilMs=Infinity,storedIds=new
+     if(e.status===503){transportEvents++;continue;}
+     refusalEvents++;if(e.kind==='submit_deferred'||e.verdict==='defer')deferred++;
+     const explicit=Array.isArray(e.reason_codes)?e.reason_codes:null;
+-    const guessed=explicit??reasonsFromError(new Error(e.reason??'')).map(r=>r.code);
+-    if(!explicit)for(const code of guessed)legacyGuesses[code]=(legacyGuesses[code]??0)+1;
+-    const codes=[...new Set(guessed)];
++    if(!explicit)for(const code of new Set(reasonsFromError(new Error(e.reason??'')).map(r=>r.code))) legacyGuesses[code]=(legacyGuesses[code]??0)+1;
++    const codes=[...new Set(explicit??[])];
+     for(const code of codes)byCode[code]=(byCode[code]??0)+1;
+     if(explicit&&codes.some(c=>policyDenialCodes.has(c)))policyDenialEvents++;
+     if(codes.length&&codes.every(c=>preventableCodes.has(c)))preventableEvents++;
+diff --git a/scripts/require-host-checks.mjs b/scripts/require-host-checks.mjs
+index 9d39ad6..d95f110 100644
+--- a/scripts/require-host-checks.mjs
++++ b/scripts/require-host-checks.mjs
+@@ -9,7 +9,7 @@ import { hostCheckRefusal } from '../src/host-execution-policy.mjs';
+ const reason=hostCheckRefusal({});
+ if(reason) {
+   const home=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-host-refusal-'));
+-  const env={HOME:home,USERPROFILE:home,DALAN_HOME:home,XDG_CONFIG_HOME:path.join(home,'.config')};
++  const env={DALAN_HOST_CHECKS:'0',HOME:home,USERPROFILE:home,DALAN_HOME:home,XDG_CONFIG_HOME:path.join(home,'.config')};
+   const prior=Object.fromEntries(Object.keys(env).map(key=>[key,process.env[key]]));
+   try {
+     Object.assign(process.env,env);
+diff --git a/src/host-execution-policy.mjs b/src/host-execution-policy.mjs
+index 2488f6a..3196dc3 100644
+--- a/src/host-execution-policy.mjs
++++ b/src/host-execution-policy.mjs
+@@ -46,8 +46,8 @@ export function hostCheckRefusal(assignment={}, repo=null, checkId=null, expecte
+   if(assignment.paged_read_scope===true||narrow||(assignment.filtered_host_read===true&&!isFilteredHostRead(assignment))||(assignment.scope_excluded?.length&&!excludedPathsAbsent)) {
+     return 'scope_paths_read_isolation_unavailable: this executor exposes the whole checkout; a check needs an owner-approved repository-wide read grant';
+   }
+-  if(sensitivePolicyPaths().error) return 'sensitive_policy_unavailable: restore a valid mode-0600 submission policy before running host checks';
+   if(readEnv('DALAN_HOST_CHECKS')!=='1') return RESOURCE_LIMITS_UNAVAILABLE;
++  if(sensitivePolicyPaths().error) return 'sensitive_policy_unavailable: restore a valid mode-0600 submission policy before running host checks';
+   if(repo!==null&&checkId!==null) {
+     const authorization=hostCheckAuthorization(repo,checkId,expectedSpec,assignment);
+     if(authorization.refusal) return authorization.refusal;
+diff --git a/src/nr-ffc4c48a.test.mjs b/src/nr-ffc4c48a.test.mjs
+new file mode 100644
+index 0000000..df425ad
+--- /dev/null
++++ b/src/nr-ffc4c48a.test.mjs
+@@ -0,0 +1,71 @@
++import assert from 'node:assert/strict';
++import { once } from 'node:events';
++import fs from 'node:fs';
++import { tmpdir } from 'node:os';
++import path from 'node:path';
++import { spawnSync } from 'node:child_process';
++import { fileURLToPath } from 'node:url';
++import test from 'node:test';
++
++import { startAdapter } from '../scripts/acp-client.mjs';
++import { measureRefusals } from '../scripts/admission-measure.mjs';
++
++const cwd = fileURLToPath(new URL('..', import.meta.url));
++const preload = code => ({NODE_OPTIONS:'--import=data:text/javascript,' + encodeURIComponent(code)});
++
++test('a request after the adapter exits settles without reusing the dead pipe', async t => {
++  const adapter = startAdapter(preload('process.exit(0)'), cwd);
++  t.after(() => adapter.kill());
++  adapter.child.stdin.on('error', () => {});
++  await adapter.exited;
++  let timer;
++  const guard = new Promise(resolve => {timer = setTimeout(() => resolve('still pending'), 500);});
++  try {
++    const reply = await Promise.race([adapter.send('initialize',{}),guard]);
++    assert.equal(reply?.error?.code,'adapter_exited');
++  } finally { clearTimeout(timer); }
++});
++
++test('adapter diagnostics retain a bounded stderr tail after a noisy start', async t => {
++  const adapter = startAdapter(preload(
++    'await new Promise(resolve => process.stderr.write("adapter startup note\\n".repeat(4000) + "diagnostic tail",resolve)); process.exit(0);',
++  ), cwd);
++  t.after(() => adapter.kill());
++  await once(adapter.child,'close');
++  assert.ok(adapter.stderr().endsWith('diagnostic tail'));
++  assert.ok(adapter.stderr().length <= 16 * 1024, 'retain only a bounded diagnostic tail');
++});
++
++test('legacy keyword guesses do not count as typed refusal or observed expansion overflow', () => {
++  const at='2026-12-01T08:30:00.000Z';
++  const result = measureRefusals([
++    {at,kind:'submit_rejected',request_id:'legacy',reason:'brief: 5400 UTF-8 bytes exceeds 5000'},
++    {at,kind:'submit_rejected',request_id:'typed',reason_codes:['missing_scope']},
++  ].map(value=>JSON.stringify(value)));
++  assert.deepEqual(result.legacy_keyword_guesses, {brief_too_large:1});
++  assert.deepEqual(result.by_code, {missing_scope:1});
++  assert.equal(result.preventable_refusal_events, 1);
++  assert.equal(result.post_expansion_overflow.reasons, 0);
++  assert.equal(result.unknown_or_unmapped_events, 1);
++});
++
++test('the disabled host gate is isolated from policy reads without permitting a host check', t => {
++  const home=fs.mkdtempSync(path.join(tmpdir(),'dalan-policy-order-'));
++  t.after(()=>fs.rmSync(home,{force:true,recursive:true}));
++  const config=path.join(home,'.config','dot-bridge');
++  fs.mkdirSync(config,{recursive:true});
++  fs.writeFileSync(path.join(config,'submission-policy.json'),'{bad', {mode:0o600});
++  const env={...process.env,HOME:home,USERPROFILE:home,DALAN_HOME:home,XDG_CONFIG_HOME:path.join(home,'.config')};
++  const program=`import {hostCheckRefusal} from './src/host-execution-policy.mjs'; console.log(hostCheckRefusal({}));`;
++  const refusal = setting => spawnSync(process.execPath,['--input-type=module','-e',program],
++    {cwd,encoding:'utf8',env:{...env,DALAN_HOST_CHECKS:setting}});
++  const disabled=refusal('0'), enabled=refusal('1');
++  assert.equal(disabled.status,0,disabled.stderr);
++  assert.match(disabled.stdout,/^resource_limits_unavailable:/);
++  assert.equal(enabled.status,0,enabled.stderr);
++  assert.match(enabled.stdout,/^sensitive_policy_unavailable:/);
++  const fixture=spawnSync(process.execPath,['scripts/require-host-checks.mjs'],
++    {cwd,encoding:'utf8',env:{...env,DALAN_HOST_CHECKS:'1'}});
++  assert.equal(fixture.status,77,fixture.stderr);
++  assert.match(fixture.stdout,/sensitive_policy_unavailable/);
++});

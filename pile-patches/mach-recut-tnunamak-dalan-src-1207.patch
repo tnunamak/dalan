@@ -1,0 +1,35 @@
+diff --git a/src/get-summary.mjs b/src/get-summary.mjs
+index 56f62ef7a031c51b52aa0cb3eb97af9b8b9b41ae..dd67bf254922a876e85ef74fa3db4ec173781951 100644
+--- a/src/get-summary.mjs
++++ b/src/get-summary.mjs
+@@ -23,6 +23,8 @@
+   const count = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+   const artifacts = (job.artifacts?.length ?? 0) || (job.artifact_ids?.length ?? 0), checks = job.checks?.length ?? 0;
+   if (artifacts || checks) lines.push('', `Evidence: ${[artifacts && count(artifacts, 'artifact'), checks && count(checks, 'check')].filter(Boolean).join(', ')}`);
++  const patchNote = blockedPatchNote(job);
++  if (patchNote) lines.push('', patchNote);
+   const next = correctionAction(job, cli) ?? (state === 'finished' ? (hasSuccessfulReport(job) ? `${cli} decide ${id} accepted` : null)
+     : state === 'cancelled' ? null
+     : `${cli} wait ${id} --timeout 3600, then ${cli} get ${id}`);
+@@ -34,10 +36,20 @@
+ const correctionAction = (job, cli) => job?.revised_by?.request_id ? `${cli} get ${job.revised_by.request_id}` : null;
+ const hasSuccessfulReport = job => ['completed', 'done'].includes(job?.report?.outcome);
+ 
++function blockedPatchNote(job) {
++  if (job?.status !== 'finished' || job.report?.outcome !== 'blocked') return null;
++  const artifact = job.report.workspace_evidence?.patch_artifact;
++  if (typeof artifact?.artifact_id !== 'string' || !artifact.artifact_id.trim() ||
++      !Number.isSafeInteger(artifact.size) || artifact.size <= 0) return null;
++  return `Reported partial patch: ${artifact.size} bytes. The job remains blocked.`;
++}
++
+ // Piped human output retains the full JSON record and adds only this stderr guidance.
+ export function formatGetEndNote(job, { id, cli, decideWords }) {
+   const correction = correctionAction(job, cli);
+-  return correction ? `Next: ${correction}` : job?.status === 'finished' && hasSuccessfulReport(job) ? `decide: ${cli} decide ${id} ${decideWords}` : null;
++  if (correction) return `Next: ${correction}`;
++  if (job?.status === 'finished' && hasSuccessfulReport(job)) return `decide: ${cli} decide ${id} ${decideWords}`;
++  return blockedPatchNote(job);
+ }
+ 
+ // `dalan wait` on a terminal: one line, in place of the JSON status document.

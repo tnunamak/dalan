@@ -1,0 +1,186 @@
+diff --git a/contracts/adapter-qualification.schema.json b/contracts/adapter-qualification.schema.json
+index 99c9b86..dae6143 100644
+--- a/contracts/adapter-qualification.schema.json
++++ b/contracts/adapter-qualification.schema.json
+@@ -145,6 +145,44 @@
+             "items": {
+               "type": "string"
+             }
++          },
++          "live_binding": {
++            "type": "object",
++            "additionalProperties": false,
++            "required": [
++              "mode",
++              "release",
++              "scenario",
++              "issuer",
++              "original_work_id"
++            ],
++            "properties": {
++              "mode": {
++                "type": "string",
++                "minLength": 1,
++                "pattern": "\\S"
++              },
++              "release": {
++                "type": "string",
++                "minLength": 1,
++                "pattern": "\\S"
++              },
++              "scenario": {
++                "type": "string",
++                "minLength": 1,
++                "pattern": "\\S"
++              },
++              "issuer": {
++                "type": "string",
++                "minLength": 1,
++                "pattern": "\\S"
++              },
++              "original_work_id": {
++                "type": "string",
++                "minLength": 1,
++                "pattern": "\\S"
++              }
++            }
+           }
+         }
+       }
+@@ -252,6 +290,58 @@
+           }
+         }
+       }
++    },
++    {
++      "if": {
++        "properties": {
++          "qualification": {
++            "properties": {
++              "evidence_level": {
++                "const": "live_host"
++              }
++            },
++            "required": [
++              "evidence_level"
++            ]
++          }
++        }
++      },
++      "then": {
++        "properties": {
++          "capabilities": {
++            "items": {
++              "if": {
++                "properties": {
++                  "declared": {
++                    "enum": [
++                      "yes",
++                      "no"
++                    ]
++                  }
++                }
++              },
++              "then": {
++                "required": [
++                  "live_binding"
++                ]
++              }
++            }
++          }
++        }
++      },
++      "else": {
++        "properties": {
++          "capabilities": {
++            "items": {
++              "not": {
++                "required": [
++                  "live_binding"
++                ]
++              }
++            }
++          }
++        }
++      }
+     }
+   ]
+ }
+diff --git a/qualification/README.md b/qualification/README.md
+index 7d1d063..dc43be3 100644
+--- a/qualification/README.md
++++ b/qualification/README.md
+@@ -4,7 +4,7 @@ A worker profile may name an `adapter`: `mcp`, `protocol-v0`, or `registry-quest
+ 
+ Records follow [the adapter schema](../contracts/adapter-qualification.schema.json), copied from the handoff schema with adapter naming. `yes` with a passing observation maps to `verified`; `no` with a passing observation maps to `unsupported`; everything else maps to `unknown`. Unknown capabilities never satisfy a submission requirement.
+ 
+-`protocol-v0` qualifies identified question/answer/consume behavior through the local real-server fixture and applies only with the `protocol-v0` catalog profile. `registry-questions-v1` qualifies the keyed question path in the authenticated `batch-claim-v1` fixture. Admission requires current write grants for both `ask_question` and `consume_answer`. Its catalog fingerprint covers the granted registry tools returned to the fixture worker. `mcp` makes no verified capability claims. The records cover local fixtures. Hosted models, native session continuity, activation, and worker sandboxes remain unqualified. The source pins identify the probe baselines.
++`protocol-v0` qualifies identified question/answer/consume behavior through the local real-server fixture and applies only with the `protocol-v0` catalog profile. `registry-questions-v1` qualifies the keyed question path in the authenticated `batch-claim-v1` fixture. Admission requires current write grants for both `ask_question` and `consume_answer`. Its catalog fingerprint covers the granted registry tools returned to the fixture worker. `mcp` makes no verified capability claims. The committed records cover local fixtures only. A live-host record additionally binds each yes/no capability to a typed `live_binding`: mode, pinned worker release, scenario, observation issuer and original work ID. The gate requires all five to equal a passing live observation and never treats a local probe as live evidence. The synthetic live gate cases test the matching rule, not real host qualification. Hosted models, native session continuity, activation, and worker sandboxes remain unqualified. The source pins identify the probe baselines.
+ 
+ Run `node scripts/qualification-gate-test.mjs` to validate the records, compare them with the runtime capability table, and rerun their observations. The gate refuses missing observations, failed probes, mismatched values, duplicate or missing capability names, and unbound evidence. Run `node scripts/adapter-qualification-test.mjs` to exercise actual `/submit` admission and inspect SQLite after refusals. `node scripts/pull-catalog-hash-test.mjs` pins the unchanged worker catalog for all profiles with T3 tools on and off.
+ 
+diff --git a/scripts/qualification-gate-test.mjs b/scripts/qualification-gate-test.mjs
+index f552f05..a2ae8b6 100644
+--- a/scripts/qualification-gate-test.mjs
++++ b/scripts/qualification-gate-test.mjs
+@@ -11,7 +11,13 @@ const root=new URL('..',import.meta.url);
+ const ajv=new Ajv({allErrors:true});addFormats(ajv);
+ const validate=ajv.compile(JSON.parse(fs.readFileSync(new URL('contracts/adapter-qualification.schema.json',root),'utf8')));
+ const names=[...CAPABILITY_NAMES,...ADAPTER_CAPABILITY_NAMES].sort();
++const liveBindingFields=['mode','release','scenario','issuer','original_work_id'];
++function matchesLiveBinding(observed,expected) {
++  return observed!==null&&typeof observed==='object'&&liveBindingFields.every(field=>
++    typeof observed[field]==='string'&&observed[field].trim()&&observed[field]===expected[field]);
++}
+ function gate(record,observations) {
++  const live=record.qualification.evidence_level==='live_host';
+   assert(validate(record),JSON.stringify(validate.errors));
+   assert.deepEqual(record.capabilities.map(c=>c.name).sort(),names,'capability vocabulary must be exact and unique');
+   for(const capability of record.capabilities) {
+@@ -20,7 +26,12 @@ function gate(record,observations) {
+       continue;
+     }
+     assert.equal(capability.observed,'passed',`${record.adapter_id}/${capability.name}: no passing observation`);
+-    const measured=observations.find(o=>o.adapter===record.adapter_id&&o.name===capability.name);
++    if (live) {
++      assert.equal(capability.live_binding.release,record.pins.worker_host_ref,
++        'live observation must name the pinned worker release');
++    }
++    const measured=observations.find(o=>o.adapter===record.adapter_id&&o.name===capability.name&&
++      (live ? matchesLiveBinding(o.live_binding,capability.live_binding) : o.live_binding===undefined));
+     assert(measured,`${record.adapter_id}/${capability.name}: no passing observation`);
+     assert.equal(measured.status,0,'probe suite must pass');
+     assert.equal(measured.declared,capability.declared,'declaration differs from observation');
+@@ -32,7 +43,7 @@ function gate(record,observations) {
+     }
+     assert.equal(record.qualification.state,'passed_for_declared_scope');
+   }
+-  // No native session or activation is qualified by a protocol fixture.
++  // Capability evidence alone does not establish continuity or activation.
+   assert.equal(record.continuity,'unknown');assert.equal(record.activation,'unknown');
+ }
+ const records=Object.keys(ADAPTER_QUALIFICATIONS).map(id=>{
+@@ -54,6 +65,23 @@ assert.throws(()=>gate(protocol,[]),/no passing observation/);
+ assert.throws(()=>gate(protocol,[{...observation,status:1}]),/probe suite must pass/);
+ assert.throws(()=>gate(protocol,[{...observation,declared:'no'}]),/declaration differs/);
+ assert.throws(()=>gate(protocol,[{...observation,adapter:'mcp'}]),/no passing observation/);
++const live=structuredClone(protocol);
++live.qualification.evidence_level='live_host';
++const cap=live.capabilities.find(c=>c.name==='identified_questions');
++assert.throws(()=>gate(live,[observation]),/live_binding/,'declaration cannot substitute for live evidence');
++const binding={mode:'live-host-fixture-control',release:live.pins.worker_host_ref,scenario:'identified-questions',
++  issuer:'fixture-bridge-observer',original_work_id:'work-bound-1'};
++cap.live_binding=binding;
++const witnessed={...observation,live_binding:binding};
++gate(live,[witnessed]);
++assert.throws(()=>gate({...live,continuity:'retained_native'},[witnessed]),/unknown/);
++assert.throws(()=>gate({...live,activation:'host_event'},[witnessed]),/unknown/);
++assert.throws(()=>gate(live,[observation]),/no passing observation/);
++for (const field of liveBindingFields) {
++  assert.throws(()=>gate(live,[{...witnessed,live_binding:{...binding,[field]:'another-'+field}}]),
++    /no passing observation/,`wrong live ${field} cannot qualify the capability`);
++}
++assert.throws(()=>gate(protocol,[witnessed]),/no passing observation/,'local fixtures remain independent of live claims');
+ const duplicate=structuredClone(protocol);duplicate.capabilities.push(duplicate.capabilities[0]);
+ assert.throws(()=>gate(duplicate,[observation]),/exact and unique/);
+ for(const change of [{observed:'failed'},{observed:'not_tested'},{evidence_refs:[]}]) {

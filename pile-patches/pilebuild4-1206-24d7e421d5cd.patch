@@ -1,0 +1,191 @@
+diff --git a/bin/dot-worker.mjs b/bin/dot-worker.mjs
+index 7fa9a9c..c3910c5 100644
+--- a/bin/dot-worker.mjs
++++ b/bin/dot-worker.mjs
+@@ -801,9 +801,9 @@ async function main() {
+       // Every answer goes through the journal: the key and expected revision are saved before the first send, so a crash or a lost reply is retried with the same envelope.
+       const owner=()=>({'x-owner-capability':receipt(id).token});
+       result=await answerThroughJournal({receiptsDir:receipts,job:id,questionId,text,
+-        readRevision:async()=>{const got=await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,owner());return Number.isSafeInteger(got.protocol_revision)?got.protocol_revision:null;},
++        readRevision:async()=>{const got=await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,owner(),ANSWER_TIMEOUT_MS,true);return Number.isSafeInteger(got.protocol_revision)?got.protocol_revision:null;},
+         post:envelope=>request('/answer','POST',envelope,owner(),ANSWER_TIMEOUT_MS),
+-        readQuestion:async()=>(await request('/questions?id='+encodeURIComponent(id),'GET',null,owner())).questions.find(q=>q.question_id===questionId)});
++        readQuestion:async()=>(await request('/questions?id='+encodeURIComponent(id),'GET',null,owner(),ANSWER_TIMEOUT_MS,true)).questions.find(q=>q.question_id===questionId)});
+       break; }
+     case 'tell': {
+       const worker=option('--worker'), work=option('--work'), valued=new Set(['--worker','--work']);
+diff --git a/scripts/answer-journal-e2e.mjs b/scripts/answer-journal-e2e.mjs
+index 5eef32a..37c206e 100644
+--- a/scripts/answer-journal-e2e.mjs
++++ b/scripts/answer-journal-e2e.mjs
+@@ -33,6 +33,7 @@ const relay = http.createServer((req, res) => {
+     const entry = { method: req.method, route: req.url, body, status: null, reply: null };
+     seen.push(entry);
+     const action = rule(entry);
++    if (action === 'withhold') return;
+     if (action === 'kill-before') { running?.kill('SIGKILL'); req.socket.destroy(); return; }
+     const upstream = http.request({ socketPath: adapter.socket, method: req.method, path: req.url, headers: req.headers }, up => {
+       const parts = []; up.on('data', c => parts.push(c));
+@@ -48,14 +49,15 @@ const relay = http.createServer((req, res) => {
+   });
+ });
+ 
+-function runCli(args) {
++function runCli(args, { nodeArgs = [], watchdogMs = 0 } = {}) {
+   const before = seen.length;
+   return new Promise(resolve => {
+-    const child = spawn(process.execPath, ['bin/dot-worker.mjs', 'answer', '--json', ...args], { cwd: repo, env: { PATH: process.env.PATH, HOME: cliHome, LANG: 'C.UTF-8' }, stdio: ['ignore', 'pipe', 'pipe'] });
++    const child = spawn(process.execPath, [...nodeArgs, 'bin/dot-worker.mjs', 'answer', '--json', ...args], { cwd: repo, env: { PATH: process.env.PATH, HOME: cliHome, LANG: 'C.UTF-8' }, stdio: ['ignore', 'pipe', 'pipe'] });
++    const watchdog = watchdogMs ? setTimeout(() => child.kill('SIGKILL'), watchdogMs) : null;
+     running = child;
+     let stdout = '', stderr = '';
+     child.stdout.on('data', b => stdout += b); child.stderr.on('data', b => stderr += b);
+-    child.on('close', (code, signal) => { running = null; resolve({ code, signal, stdout, stderr, calls: seen.slice(before) }); });
++    child.on('close', (code, signal) => { clearTimeout(watchdog); running = null; resolve({ code, signal, stdout, stderr, calls: seen.slice(before) }); });
+   });
+ }
+ const parse = text => JSON.parse(text.trim());
+@@ -442,6 +444,65 @@ try {
+     } finally { fs.rmSync(dir, {recursive: true, force: true}); }
+   }
+   // END isolated answer publish check
++  // Valid punctuation can triple in the legacy encoding. Keep an existing, representable legacy final path.
++  {
++    const longId = ':'.repeat(64)+'.'.repeat(64);
++    const job = await protocolJob('long_question_id', longId);
++    const first = await runCli([job.id, longId, 'long answer']);
++    assert.equal(first.code, 0, first.stderr);
++    assert.equal(JSON.parse(answerCalls(first)[0].body).command_key, 'answer:'+longId);
++    assert.equal(answerOf(job.id, longId), 'long answer');
++    assert(Buffer.byteLength(path.basename(journalFile(job.id, longId))) <= 255);
++    const replay = await runCli([job.id, longId, 'long answer']);
++    assert.equal(replay.code, 0, replay.stderr);
++    assert.equal(replay.calls.length, 0);
++
++    const legacyId = ':'.repeat(82), legacyJob = 'legacy-long-path-fixture';
++    const legacyFile = path.join(unitDir, legacyJob+'.answers', '%3A'.repeat(82)+'.json');
++    fs.mkdirSync(path.dirname(legacyFile), { mode: 0o700 });
++    fs.writeFileSync(legacyFile, JSON.stringify({ v: 1, job: legacyJob, question_id: legacyId,
++      key: 'answer:'+legacyId, text: 'legacy answer', expected_revision: 11, state: 'prepared' }), { mode: 0o600 });
++    const saved = await prepare(legacyJob, legacyId, 'legacy answer', {
++      receiptsDir: unitDir, readRevision: async () => assert.fail('must reuse the legacy final file') });
++    assert.equal(saved.file, legacyFile);
++    await send(saved, { post: async envelope => {
++      assert.equal(envelope.command_key, 'answer:'+legacyId); assert.equal(envelope.expected_revision, 11);
++      return { answered: true };
++    } });
++    assert.equal(JSON.parse(fs.readFileSync(legacyFile, 'utf8')).state, 'committed');
++    console.log('PASS long IDs: bounded paths, exact answer key, existing legacy receipt reused');
++  }
++  // Accelerate the answer read's wall timer in this child only; the parent watchdog detects missing timers.
++  {
++    const fastImport = '--import=data:text/javascript,'+encodeURIComponent(
++      'const native=globalThis.setTimeout; globalThis.setTimeout=(fn,ms,...args)=>native(fn,ms===30000?150:ms,...args);');
++    const deadlineOptions = { nodeArgs: [fastImport], watchdogMs: 6000 };
++    const job = await protocolJob('withheld_prerequisite');
++    rule = entry => entry.route.startsWith('/get?') ? 'withhold' : 'pass';
++    const noGet = await runCli([job.id, 'Q', 'not sent'], deadlineOptions);
++    rule = () => 'pass';
++    assert.equal(noGet.signal, null, 'read deadline must beat the test watchdog');
++    assert.notEqual(noGet.code, 0);
++    assert.equal(parse(noGet.stderr).kind, 'transport');
++    assert.equal(answerCalls(noGet).length, 0);
++    assert(!fs.existsSync(journalFile(job.id)));
++
++    const stale = await protocolJob('withheld_conflict_readback');
++    await prepare(stale.id, 'Q', 'saved answer', { receiptsDir, readRevision: async () => stale.revision });
++    const before = fs.readFileSync(journalFile(stale.id));
++    await invoke('W1', stale.name, command('renew', 'r', { leaseMs: 100 }, {
++      revision: stale.revision, epoch: 1, claim: stale.claim.claim }));
++    rule = entry => entry.route.startsWith('/questions?') ? 'withhold' : 'pass';
++    const noReadback = await runCli([stale.id, 'Q', 'saved answer'], deadlineOptions);
++    rule = () => 'pass';
++    assert.equal(noReadback.signal, null, 'readback deadline must beat the test watchdog');
++    assert.notEqual(noReadback.code, 0);
++    assert.equal(parse(noReadback.stderr).kind, 'transport');
++    assert.equal(answerCalls(noReadback).length, 1);
++    assert(noReadback.calls.some(c => c.route.startsWith('/questions?')));
++    sameBytes(fs.readFileSync(journalFile(stale.id)), before, 'uncertain readback cannot change the saved attempt');
++    console.log('PASS withheld reads: bounded exit and no new POST or journal alteration');
++  }
+   console.log('answer-journal-e2e ok');
+ } finally {
+   relay.closeAllConnections(); await new Promise(resolve => relay.close(resolve));
+diff --git a/src/answer-journal.mjs b/src/answer-journal.mjs
+index bdeaf8a..2f9f197 100644
+--- a/src/answer-journal.mjs
++++ b/src/answer-journal.mjs
+@@ -32,7 +32,7 @@
+ // answer) | "unknown" (the server cannot be asked: retention or authority loss).
+ import fs from 'node:fs';
+ import path from 'node:path';
+-import { randomBytes } from 'node:crypto';
++import { createHash, randomBytes } from 'node:crypto';
+ 
+ const JOB_ID = /^[-\w]{8,128}$/;
+ const QUESTION_ID = /^[A-Za-z0-9_.:-]{1,128}$/;
+@@ -45,8 +45,12 @@ export class AnswerJournalError extends Error {
+   constructor(code, message, fix = []) { super(message); this.code = code; this.kind = 'local'; this.fix = fix; }
+ }
+ 
+-// One file name per question ID, injective, with no path separators and no name made only of periods.
+-const fileStem = questionId => questionId.replace(/[^A-Za-z0-9_-]/g, ch => `%${ch.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')}`);
++// Keep every legacy final basename that fits the filesystem's 255-byte component limit.
++// '@' is outside the legacy encoding alphabet, so overflow paths cannot shadow old receipts.
++const fileStem = questionId => {
++  const legacy = questionId.replace(/[^A-Za-z0-9_-]/g, ch => `%${ch.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')}`);
++  return Buffer.byteLength(legacy+'.json')<=255 ? legacy : `@${createHash('sha256').update(questionId).digest('hex')}`;
++};
+ export function journalPath(receiptsDir, job, questionId) {
+   return path.join(receiptsDir, `${job}.answers`, `${fileStem(questionId)}.json`);
+ }
+@@ -57,7 +61,7 @@ function fsyncDir(dir, io = fs) {
+ }
+ // Write the bytes to a private temp file in the target directory and fsync it. The caller publishes it.
+ function stage(file, entry, io = fs) {
+-  const tmp = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
++  const tmp = path.join(path.dirname(file), `.answer-${process.pid}-${randomBytes(16).toString('hex')}.tmp`);
+   const fd = io.openSync(tmp, 'wx', 0o600);
+   try { io.writeSync(fd, JSON.stringify(entry) + '\n'); io.fsyncSync(fd); } finally { io.closeSync(fd); }
+   return tmp;
+diff --git a/bin/h0384-defect.test.mjs b/bin/h0384-defect.test.mjs
+new file mode 100644
+index 0000000..f799383
+--- /dev/null
++++ b/bin/h0384-defect.test.mjs
+@@ -0,0 +1,35 @@
++import assert from 'node:assert/strict';
++import { readFileSync } from 'node:fs';
++import test from 'node:test';
++
++// The ACP bin binds stdio on import. Exercise its exact question handler with
++// inert request and journal seams, without booting a bridge or eliciting a person.
++function questionHandler() {
++  const source = readFileSync(new URL('./dot-acp-agent.mjs', import.meta.url), 'utf8');
++  const start = source.indexOf('async function handleQuestions(');
++  const end = source.indexOf('\nasync function readRowOrThrow(', start);
++  assert.ok(start >= 0 && end > start);
++  const fixture = { question_id: 'q', text: 'Fixture question', purpose: 'clarification' };
++  return new Function('path','P','call','readRowOrThrow','readJournal','journalPath','acp','liveClaimQuestions',
++    source.slice(start, end) + '\nreturn handleQuestions;')(
++    {join: () => 'fixture'}, {stateDir:'fixture'}, async () => ({questions:[fixture]}),
++    async () => ({status:'claimed'}), () => null, () => 'fixture',
++    {methods:{client:{elicitation:{create:'fixture'}}}}, (_row, questions) => questions,
++  );
++}
++
++test('a question whose first request failed remains askable, a returned decline does not reprompt', async () => {
++  const handle = questionHandler();
++  let calls = 0;
++  const client = { request: async () => {
++    if (++calls === 1) throw new Error('fixture transport interruption');
++    return {action:'decline'};
++  }};
++  const ctl = {pending:{rid:'fixture'}}, session = {id:'fixture'};
++  const invoke = () => handle(session, ctl, async () => {}, client, {});
++  await assert.rejects(invoke, /fixture transport interruption/);
++  await invoke();
++  assert.equal(calls, 2, 'the next round must retry the unconfirmed ask');
++  await invoke();
++  assert.equal(calls, 2, 'a returned decline must not be asked again');
++});
