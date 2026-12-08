@@ -434,15 +434,23 @@ function trackBuild(s, row) {
   if (!isBuild(withoutNote(row.assignment?.brief ?? '')) || !art?.artifact_id || !art.size) return;
   s.builds = [...(s.builds ?? []).filter(b => b.rid !== row.request_id), { rid: row.request_id, artifact_id: art.artifact_id, observed: false }].slice(-MAX_TRACKED_BUILDS);
 }
-async function reportPresentPatches(s, say) {
-  const observed = await detectPresentPatches(s.builds ?? [], s.cwd, {
+async function reportPresentPatches(s, ctl) {
+  // The detector marks its inputs. Keep persisted entries intact until notify succeeds.
+  const observed = await detectPresentPatches((s.builds ?? []).map(b => ({ ...b })), s.cwd, {
     fetchPatch: b => adminArtifact(P.socket, b.artifact_id, tokenFor(b.rid)),
     onError: (b, e) => log(`patch observation for ${b.rid} failed: ${e.message}`),
   });
   if (!observed.length) return;
-  s.builds = s.builds.filter(b => !b.observed);
-  saveSession(s);
-  await say('agent_message_chunk', `worker: patch for ${observed.join(', ')} matches the working tree; no owner decision recorded.\n\n`);
+  ctl.observations.push(observed);
+}
+async function flushPresentPatches(s, ctl, say) {
+  for (const observed of ctl.observations.splice(0)) {
+    if (!currentTurn(s, ctl) || ctl.cancelled) return;
+    if (!await say('agent_message_chunk', `worker: patch for ${observed.join(', ')} matches the working tree; no owner decision recorded.\n\n`)) return;
+    if (!currentTurn(s, ctl)) return;
+    s.builds = (s.builds ?? []).filter(b => !observed.includes(b.rid));
+    saveSession(s);
+  }
 }
 
 // ---------------------------------------------------------------- the turn
@@ -646,7 +654,7 @@ async function runTurn(s, ctl, text, say, client) {
     const waitLine = !attached && ctl.pending.expectedWaitLine && !['break', 'no_live_subscription'].includes(admission?.worker_state)
       ? `\n${ctl.pending.expectedWaitLine}` : '';
     await say('agent_message_chunk', `Work ${ctl.pending.rid}${attached ? ': re-attached' : ''}${ctl.correction ? ` corrects ${ctl.correction.prior.rid}` : ''}. Admission: ${line}${contextLine}${waitLine}\n\n`);
-    for (const [type, message] of ctl.observations.splice(0)) await say(type, message);
+    await flushPresentPatches(s, ctl, say);
     // A local interruption leaves the submitted work running. Only a scoped withdrawal changes its authority.
     if (ctl.cancelled) {
       if (ctl.withdrawWork) ctl.cancelDone = Promise.resolve(ctl.cancelDone).then(() => cancelPending(s, ctl));
@@ -809,9 +817,14 @@ async function waitLoop(s, ctl, say, client) {
 // Progress stays on this child transcript. The cursor survives adapter restarts.
 async function relayProgress(s, ctl, say, row) {
   const progress = row.progress ?? [];
-  for (const event of progress.slice(ctl.pending.progress_count ?? 0)) await say('agent_message_chunk', `${event.note}\n\n`);
-  ctl.pending.progress_count = progress.length;
-  publishPending(s, ctl);
+  const pending = ctl.pending;
+  for (let i = pending.progress_count ?? 0; i < progress.length; i++) {
+    if (!currentTurn(s, ctl) || ctl.cancelled || ctl.pending !== pending) return;
+    if (!await say('agent_message_chunk', `${progress[i].note}\n\n`)) return;
+    if (!currentTurn(s, ctl) || ctl.pending !== pending) return;
+    pending.progress_count = i + 1;
+    publishPending(s, ctl);
+  }
 }
 async function handleQuestions(s, ctl, say, client, notice, { savedOnly = false } = {}) {
   const rid = ctl.pending.rid, receiptsDir = path.join(P.stateDir,'answers');
@@ -949,7 +962,7 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
       throw acp.RequestError.invalidRequest(null, `prompt already active. ${correction}`);
     }
     const ctl = s.ctl = { abort: new AbortController(), cancelled: false, cancelDone: null, pending: null, hostTaskId: params._meta?.delegatedTaskId ?? null, promptRequestId: requestId, generation: s.generation = (s.generation ?? 0) + 1 };
-    const say = (type, text) => !currentTurn(s, ctl) ? Promise.resolve() : client.notify(acp.methods.client.session.update, { sessionId: s.id, update: { sessionUpdate: type, content: { type: 'text', text } } }).catch(() => {});
+    const say = (type, text) => !currentTurn(s, ctl) ? Promise.resolve(false) : client.notify(acp.methods.client.session.update, { sessionId: s.id, update: { sessionUpdate: type, content: { type: 'text', text } } }).then(() => true, () => false);
     let lock;
     try {
       lock = await lockSession(s.id);
@@ -1044,7 +1057,7 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
         return { stopReason: 'end_turn' };
       }
       ctl.observations = [];
-      await reportPresentPatches(s, async (type, message) => { ctl.observations.push([type, message]); });
+      await reportPresentPatches(s, ctl);
       if (ctl.cancelled) {
         if (ctl.withdrawWork) {
           await Promise.race([cancelPending(s, ctl), sleep(CANCEL_CLEANUP_MS)]);
@@ -1059,7 +1072,7 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
       turn.catch(() => {});
       try { outcome = await Promise.race([turn, cancelled]); }
       catch (e) {
-        for (const [type, message] of ctl.observations.splice(0)) await say(type, message);
+        await flushPresentPatches(s, ctl, say);
         if (ctl.cancelled) outcome = { cancelled: true };
         else if (e instanceof Refusal) {
           const data={};
