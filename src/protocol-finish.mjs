@@ -2,12 +2,6 @@ import {openSync,closeSync,fstatSync,readSync,constants} from 'node:fs';
 import {createHash} from 'node:crypto';
 import {checkBlockedReportReason} from './finish-result.mjs';
 import {createResultBindings} from './result-binding.mjs';
-class DeferredFinish extends Error {
-  constructor(reply) {
-    super('finish deferred');
-    this.reply=reply;
-  }
-}
 const fail=code=>{throw Object.assign(new Error(code),{code});};
 function canonical(value) {
   if(value===null||typeof value==='string'||typeof value==='boolean')return value;
@@ -97,19 +91,13 @@ export function finishProtocol(store,id,claimId,outcome,summary,result,subject,e
             // A newly committed report cannot already have an owner decision.
             store.assertQuestionsResolved(id,claimId,outcome);
             checkBlockedReportReason(effective.outcome,effective.summary);
-            const native=store.finishOnce(id,claimId,outcome,summary,result,subject,evidence,worker,
-              captureEvidence?()=>captureEvidence(cleanup=>rollback.push(cleanup)):null,connectionId);
-            // Leave the report, result binding and command receipt uncommitted.
-            if(native.deferred) throw new DeferredFinish(native);
+            const captured=captureEvidence?captureEvidence(cleanup=>rollback.push(cleanup)):evidence;
+            const native={...store.finishOnce(id,claimId,outcome,summary,result,subject,captured,worker,null,connectionId),acceptance:'unreviewed'};
             store.protocolEventInTransaction(id,'finished',{receipt_id:native.receipt_id,outcome:effective.outcome},claim.epoch);
-            return {...native,acceptance:'unreviewed'};
+            return native;
           });
         return bound;
       },connectionId);
     return {...receipt.value,revision:receipt.revision};
-  });} catch(error) {
-    for(const cleanup of rollback)cleanup();
-    if(error instanceof DeferredFinish) return error.reply;
-    throw error;
-  }
+  });} catch(error) {for(const cleanup of rollback)cleanup();throw error;}
 }

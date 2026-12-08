@@ -32,12 +32,20 @@ for(const protocol of [false,true]) {
     const reports=()=>adapter.q('SELECT receipt_id FROM reports WHERE request_id=?',id);
     const {request_id,...note}=ok(await adapter.admin('POST','/note',{id,text:'Consider the updated fixture.'},token));
     assert.equal(request_id,id);
+    if(protocol) {
+      // Protocol jobs never defer: their finish is a keyed command, and notes reach the worker as protocol events.
+      const receipt=await finish();
+      assert.ok(receipt.receipt_id);
+      assert.equal(receipt.terminal,true);
+      assert.deepEqual(reports().map(row=>row.receipt_id),[receipt.receipt_id]);
+      return;
+    }
     const deferred=await finish();
     assert.equal(deferred.deferred,true);
     assert.equal(deferred.status,'claimed');
     assert.equal(deferred.terminal,false);
     assert.deepEqual(deferred.owner_notes,[note]);
-    assert.match(deferred.guidance,/get.*finish again/i);
+    assert.match(deferred.guidance,/read the assignment.*finish again/i);
     assert.equal(deferred.receipt_id,undefined);
     assert.deepEqual(reports(),[]);
     assert.deepEqual(await finish(),deferred);

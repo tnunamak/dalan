@@ -3,7 +3,7 @@ import test from 'node:test';
 import { Store } from './store.mjs';
 
 test('ordinary finish defers and returns an unseen owner note before evidence or a report is captured', () => {
-  const note = {id:'note-fixture', at:'2030-01-01T00:00:00.000Z', text:'fixture follow-up'};
+  const note = {id:'note_owner_fixture', at:'2030-01-01T00:00:00.000Z', text:'fixture follow-up'};
   const watermark = {last_seen_note_seq: 4};
   let evidenceCalls = 0;
   const fake = {
