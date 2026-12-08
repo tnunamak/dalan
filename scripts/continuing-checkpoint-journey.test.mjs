@@ -151,3 +151,52 @@ test('only a current same-recipient claim can read the authoritative prior resul
   store.db.prepare('UPDATE relationships SET ended_at=? WHERE relationship_id=?').run(store.stamp(),'fixture relation');
   assert.equal(current(after,reclaimed).predecessor.reason,'recipient_unavailable');
 });
+
+test('fresh attempt restores the same follow-up context and checkpoint, then seals once',t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'fixture-linked-regrant-'));
+  const db=path.join(dir,'fixture.db');
+  let now=Date.parse('2026-11-18T10:00:00Z');
+  const conn='fixture-connection',owner='fixture owner',subject='fixture-worker-subject';
+  const open=()=>new Store(db,{now:()=>now,connectionIsLive:id=>id===conn,destinationProfile:()=>LEGACY_PROFILE,
+    limits:{leaseMs:1000}});
+  let store=open();
+  t.after(()=>{store.db.close();fs.rmSync(dir,{recursive:true,force:true});});
+  const handle='sg_'+'r'.repeat(30),prior='fixture_linked_prior',work='fixture_linked_interrupted';
+  store.db.prepare('INSERT INTO relationships(relationship_id,my_roles,counterpart_ref,pattern,continuity,onward,created_at) VALUES(?,?,?,?,?,?,?)')
+    .run('fixture-relation','requester','dot','outbound_only','checkpoint_replay','none',store.stamp());
+  const submit=(id,previous=null)=>{
+    const a={schema_version:1,request_id:id,brief:'One inert existing work item.',inputs:[],expected_output:'Exact fixture',
+      execution_scope:'read-only'};
+    store.submit(a,{mode:'none'},null,owner,false,null,'normal',null,a,null,'dot',null,'none',
+      null,null,null,null,null,null,null,'fixture-relation',null,previous?{prior_id:previous,prior_token:owner}:null,undefined,{id:handle});
+  };
+  const claim=(id,attempt)=>store.claim(id,attempt,subject,8,null,'dot',null,store.limits.leaseMs,null,conn);
+  const finish=(id,grant,body)=>store.finish(id,grant.claim_id,'completed','Fixture complete',body,subject,null,'dot',null,null,conn);
+  submit(prior);
+  const priorReceipt=finish(prior,claim(prior,'prior-run'),'Original prior bytes.\r\n');
+  submit(work,prior);
+  const old=claim(work,'interrupted-run');
+  const checkpoint='CHECKPOINT v1: '+JSON.stringify({key:'only-save',summary:'Part one is complete.',artifact_ids:[]});
+  store.progress(work,old.claim_id,checkpoint,subject,false,'dot',null,null,conn);
+  now=Date.parse(store.get(work).claim.lease_expires_at);
+  store.db.close();
+  store=open();
+  const fresh=claim(work,'fresh-run');
+  assert.equal(fresh.epoch,old.epoch+1);
+  assert.notEqual(fresh.claim_id,old.claim_id);
+  assert.equal(store.workerRecovery(work,old.claim_id,subject,'dot',conn),null);
+  const recovered=store.workerRecovery(work,fresh.claim_id,subject,'dot',conn);
+  assert.equal(recovered.checkpoint.summary,'Part one is complete.');
+  assert.equal(recovered.context_availability,'checkpoint_only_no_runtime_state');
+  assert.equal(recovered.prior_runtime_stop,'not_observed_by_bridge_lease');
+  assert.equal(recovered.predecessor.receipt_id,priorReceipt.receipt_id);
+  assert.equal(recovered.predecessor.result,'Original prior bytes.\r\n');
+  assert.equal(recovered.predecessor.runtime_state,'not_resumed');
+  assert.throws(()=>finish(work,old,'discard this stale result'),/claim_superseded|invalid claim/);
+  const terminal=finish(work,fresh,'Exact final bytes ☕\r\n');
+  const history=store.subagentHistory(handle,owner);
+  assert.deepEqual(history.work.map(row=>row.request_id),[prior,work]);
+  assert.equal(history.work[1].report.receipt_id,terminal.receipt_id);
+  assert.equal(history.work[1].report.result,'Exact final bytes ☕\r\n');
+  assert.equal(store.db.prepare('SELECT count(*) n FROM reports WHERE request_id=?').get(work).n,1);
+});
