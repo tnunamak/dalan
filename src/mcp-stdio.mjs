@@ -431,6 +431,31 @@ function localWorkLink() {
     },
   };
 }
+export function workOfferRepositoryRefusal(args) {
+  const assignment = args.assignment;
+  if (!isRecord(assignment)) return null;
+  const hint = 'Put github_repo, base_sha and, if different, head_sha together in one assignment.inputs entry.';
+  const refused = (code, message, fix) => ({code, error: message + ' This offer was not sent.', fix,
+    request_certainty:'not_sent', selected_worker:null});
+  const inputs = assignment.inputs;
+  const hasAlias = args.repo !== undefined || args.base !== undefined;
+  const hasRepo = Array.isArray(inputs) && inputs.some(input=>input?.github_repo !== undefined);
+  const hasPinParts = Array.isArray(inputs) && inputs.some(input=>input?.base_sha !== undefined || input?.head_sha !== undefined);
+  const hasPaths = ['scope_paths','read_paths','output_paths'].some(key=>Array.isArray(assignment[key])&&assignment[key].length);
+  if (hasRepo && inputs.length > 1)
+    return refused('multiple_repository_inputs','Dalan accepts one repository input per job.','Split the work into separate jobs or choose one repository.');
+  if (hasAlias && (args.repo === undefined || args.base === undefined || !Array.isArray(inputs) || inputs.length))
+    return refused('invalid_repository_inputs','Repository shorthand needs both repo and base and an empty assignment.inputs.',hint);
+  if (!hasAlias && (hasRepo || hasPinParts || hasPaths) &&
+      (!hasRepo || typeof inputs[0]?.github_repo !== 'string' || !inputs[0].github_repo.trim() ||
+       typeof inputs[0].base_sha !== 'string' || !inputs[0].base_sha.trim()))
+    return refused('invalid_repository_inputs','Repository work needs a repository and base commit in the same input.',hint);
+  if ((hasRepo || hasAlias) && (!Array.isArray(assignment.scope_paths) ||
+      !assignment.scope_paths.some(value=>typeof value==='string'&&value.trim())))
+    return refused('missing_scope','Repository work needs scope_paths.','List the files or directories the worker may read.');
+  return null;
+}
+
 export function createRequesterWorkRoute({call, credential, capture, remember}) {
   const unavailable=(code,message)=>({kind:'work_error',code,message});
   const esc=encodeURIComponent;
@@ -463,6 +488,15 @@ export function createRequesterWorkRoute({call, credential, capture, remember}) 
     let pendingOffer=null;
     const correcting=name==='dalan_work_correct';
     try {
+      // Selected-local-context implementation already has a stricter pre-I/O
+      // validator with stable refusal codes. Keep checking raw shorthand here
+      // because normalization would otherwise discard its original shape.
+      const selectedImplementation=args.assignment?.execution_scope==='implementation'&&
+        (args.local_context_file!==undefined||args.require_local_context===true);
+      if(name==='dalan_work_offer'&&(!selectedImplementation||args.repo!==undefined||args.base!==undefined)) {
+        const refusal=workOfferRepositoryRefusal(args);
+        if(refusal) return asResult({isError:true,value:refusal});
+      }
       let a=args.assignment===undefined?null:normalizedAssignment(args);
       if(a&&!new RegExp(requestId.pattern).test(a.request_id??'')) throw fail('assignment requires a valid request_id');
       if(a&&(a.protocol!==undefined||a.routing!==undefined)) throw fail('continuing work requires an ordinary assignment');
