@@ -1275,7 +1275,7 @@ async function handOffOnPoll(principal,connectionId,freeSlots,signal) {
       WHERE c.worker=? AND c.subject=? AND c.connection_id IS ? AND c.state='active'
         AND c.acquisition_id LIKE 'handoff-%' AND a.status='claimed' AND a.cancelled_at IS NULL
         AND c.first_workspace_tool_at IS NULL AND c.last_progress_at IS NULL
-      ORDER BY c.claimed_at,c.rowid`).all(worker,subject,connectionId).find(c=>!store.leaseExpired(c));
+      ORDER BY +c.claimed_at,c.rowid`).all(worker,subject,connectionId).find(c=>!store.leaseExpired(c));
     if(pending) return {request_id:pending.request_id,claim_id:pending.claim_id,lease_expires_at:store.leaseExpiresAt(pending)};
     const pickup=batchRoom(principal,freeSlots);
     if(pickup.next<=0||phaseTrace.handoffBackingOff(worker)) return null;
@@ -1316,7 +1316,7 @@ async function runHandoff({principal,requestId,claimId,waitMs,maxJobs=1,maxNewJo
     // A repeated finish gets back the jobs its first reply carried. A job that is gone (finished, expired) is not replaced:
     // this finish already had its handoff.
     const ids=Array.from({length:maxJobs},(_,n)=>acquisitionFor(n));
-    const priors=store.db.prepare(`SELECT c.request_id,c.state,c.acquisition_id,a.status FROM claims c JOIN assignments a USING(request_id) WHERE c.worker=? AND c.subject=? AND c.acquisition_id IN (${ids.map(()=>'?').join(',')}) ORDER BY c.claimed_at,c.rowid`).all(worker,subject,...ids);
+    const priors=store.db.prepare(`SELECT c.request_id,c.state,c.acquisition_id,a.status FROM claims c JOIN assignments a USING(request_id) WHERE c.worker=? AND c.subject=? AND c.acquisition_id IN (${ids.map(()=>'?').join(',')}) ORDER BY +c.claimed_at,c.rowid`).all(worker,subject,...ids);
     if(priors.length) {
       for(const prior of priors) { const job=prior.state==='active'&&prior.status==='claimed'?await claim(prior.request_id,prior.acquisition_id):null; if(job) jobs.push(job); }
       return jobs.length?{jobs}:{};

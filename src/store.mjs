@@ -530,7 +530,8 @@ export class Store {
       CREATE INDEX IF NOT EXISTS notifications_held ON notifications(state) WHERE held_kind IS NOT NULL;
       CREATE INDEX IF NOT EXISTS progress_request ON progress(request_id,id);
       CREATE INDEX IF NOT EXISTS assignments_worker_status ON assignments(target_worker,status,valid_until,valid_until_source,request_id);
-      CREATE INDEX IF NOT EXISTS claims_claimed_at ON claims(claimed_at);`);
+      CREATE INDEX IF NOT EXISTS claims_claimed_at ON claims(claimed_at);
+      CREATE INDEX IF NOT EXISTS claims_acquisition ON claims(acquisition_id);`);
   }
   migrate() {
     this.transaction(() => {
@@ -4208,7 +4209,7 @@ export class Store {
   }
   // Active claims for the operator, with the lease state that decides whether another claimant may take one over.
   claims() {
-    return this.db.prepare("SELECT c.*,a.priority FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active' ORDER BY c.claimed_at").all().map(c=>({
+    return this.db.prepare("SELECT c.*,a.priority FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active' ORDER BY +c.claimed_at").all().map(c=>({
       request_id:c.request_id,claimant:c.claimant,subject:c.subject,claim_id:c.claim_id,epoch:c.epoch,claimed_at:c.claimed_at,last_activity_at:c.last_claim_activity_at??c.claimed_at,
       lease_expires_at:this.leaseExpiresAt(c),expired:this.leaseExpired(c),priority:c.priority,uncertain_deliveries:this.uncertainDeliveries(c.request_id)}));
   }

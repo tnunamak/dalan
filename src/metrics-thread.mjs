@@ -125,7 +125,7 @@ export function snapshotExpiredClaims(db, nowMs, monotonic, bootId) {
   const until = new Date(nowMs).toISOString();
   const claims = db.prepare(`SELECT c.lease_deadline_at, c.lease_boot_id, c.lease_deadline_monotonic_ms
     FROM claims c JOIN assignments a USING(request_id)
-    WHERE a.status='claimed' AND a.created_at<=? AND c.state='active' AND c.claimed_at<=?`).all(until, until);
+    WHERE a.status='claimed' AND a.created_at<=? AND c.state='active' AND +c.claimed_at<=?`).all(until, until);
   return claims.flatMap(claim => {
     const wall = Date.parse(claim.lease_deadline_at), deadline = Number(claim.lease_deadline_monotonic_ms);
     const expired = !Number.isFinite(wall) || (bootId && claim.lease_boot_id === bootId && Number.isFinite(deadline)
