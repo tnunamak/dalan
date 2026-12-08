@@ -64,3 +64,16 @@ test('a pull request number is a valid base reference', async () => {
   assert.deepEqual(seen, ['#42']);
   assert.equal(args.base, SHA);
 });
+
+test('a plain implementation offer is marked so the owner\'s landing tools open a pull request for it', async () => {
+  const sent = [];
+  const route = createRequesterWorkRoute({ credential: () => 'owner-token',
+    call: async (path, { payload: body } = {}) => { sent.push({ path, body }); if (path === '/submit') return { subagent_id: body.subagent_id, request_id: body.assignment.request_id, status: 'queued' }; const handle = new URLSearchParams(path.split('?')[1]).get('id'); return { subagent_id: handle, work: [] }; },
+    complete: args => completeRequest(args, { resolve }) });
+  await route('dalan_work_offer', { repo: 'o/r', assignment: { schema_version: 1, request_id: 'plain_change_01', brief: 'Fix the typo.', inputs: [], expected_output: 'A patch.', execution_scope: 'implementation' } });
+  const submit = sent.find(s => s.path === '/submit');
+  assert.deepEqual(submit?.body?.meta, { objective_key: 'plain-request' });
+  sent.length = 0;
+  await route('dalan_work_offer', { repo: 'o/r', base: SHA, execution: 'worker', assignment: { schema_version: 1, request_id: 'explicit_change_01', brief: 'Fix it.', inputs: [], scope_paths: ['src'], expected_output: 'A patch.', execution_scope: 'implementation' } });
+  assert.equal(sent.find(s => s.path === '/submit')?.body?.meta, undefined);
+});

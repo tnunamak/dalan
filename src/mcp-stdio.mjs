@@ -566,6 +566,8 @@ export function createRequesterWorkRoute({call, credential, homeCredential, capt
           ...(args.priority_class==='background'?{background:true}:{}),
           ...(args.requirements?{required_capabilities:args.requirements}:{}),
           continuing_worker_selection:true,...(args.destination_revision?{destination_revision:args.destination_revision}:{}),
+          // A plain request (defaults filled for implementation work) asks for the usual landing: the owner's tools open a PR for it.
+          ...(name==='dalan_work_offer'&&!correcting&&filled.length&&a.execution_scope==='implementation'?{meta:{objective_key:'plain-request'}}:{}),
           ...(correcting?{revises:{prior_id:prior,prior_token:token,withdraw_prior:true,require_active_prior:true}}
             :prior?{follows:{prior_id:prior,prior_token:token}}:{})};
         pendingOffer={subagent_id:handle,request_id:a.request_id};
