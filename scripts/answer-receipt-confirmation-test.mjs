@@ -1,0 +1,84 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {DotBridgeAdapter} from './conformance/adapter-dot-bridge.mjs';
+
+const originalHome=process.env.HOME;
+const scratch=fs.mkdtempSync(path.join(os.tmpdir(),'answer-receipt-'));
+process.env.HOME=scratch;
+const a=new DotBridgeAdapter();
+const owner='fixture-owner-capability';
+const text='fixture committed answer';
+const question='fixture-question';
+const ok=(r,label)=>{ assert.ok(r?.value,label+': '+(r?.error??'missing reply')); return r.value; };
+async function submit(id) {
+  ok(await a.admin('POST','/submit',{assignment:{schema_version:1,request_id:id,brief:'Inert answer receipt fixture',
+    inputs:[],execution_scope:'read-only',expected_output:'fixture result'},delivery:'none',owner_token:owner}),'submit');
+}
+async function claim(id,subject,acquisition) {
+  const first=ok(await a.mcp(subject,'claim',{request_id:id,claimant:subject,acquisition_id:acquisition,lease_ms:60000}),'claim admission');
+  assert.equal(typeof first.claim_id,'string','claim has a native grant ID');
+  return first;
+}
+const snapshot=id=>[
+  ...['job_questions','reports','lifecycle_events','notifications','question_answer_wakes'].map(table=>
+    a.q('SELECT * FROM '+table+' WHERE request_id=? ORDER BY rowid',id)),
+];
+const reply=(id,cap=owner,body=text)=>a.admin('POST','/answer',{id,question_id:question,text:body},cap);
+const expected=id=>({request_id:id,question_id:question,answered:true});
+
+try {
+  await a.init();
+  await a.reset();
+  const id='req_answer_confirm';
+  await submit(id);
+  const first=await claim(id,'W1','fixture-first');
+  ok(await a.mcp('W1','ask_question',{request_id:id,claim_id:first.claim_id,question_id:question,text:'Please confirm the fixture'}),'ask');
+
+  // Fault at the client boundary: the real owner HTTP call commits, but the caller
+  // does not retain or use the response. Restart before confirming that receipt.
+  await reply(id);
+  assert.equal(a.q1('SELECT answer FROM job_questions WHERE request_id=? AND question_id=?',id,question)?.answer,text);
+  const committed=snapshot(id);
+  await a.control({op:'restart'});
+  assert.deepEqual(ok(await reply(id),'retry after restart'),expected(id));
+  assert.deepEqual(snapshot(id),committed);
+  assert.ok((await reply(id,owner,'different fixture answer')).error,'modified text cannot overwrite the answer');
+  assert.ok((await reply(id,'different-fixture-owner')).error,'a different owner cannot confirm it');
+
+  await a.control({op:'advance',to:61000});
+  await a.tick();
+  const next=await claim(id,'W2','fixture-second');
+  assert.equal(next.epoch,first.epoch+1);
+  const regranted=snapshot(id);
+  assert.deepEqual(ok(await reply(id),'retry after regrant'),expected(id));
+  assert.deepEqual(snapshot(id),regranted);
+  assert.ok((await a.mcp('W1','consume_answer',{request_id:id,claim_id:first.claim_id,question_id:question})).error);
+  assert.ok((await a.mcp('W2','consume_answer',{request_id:id,claim_id:next.claim_id,question_id:question})).error);
+  for (const [who,grant] of [['W1',first],['W2',next]]) {
+    const observed=await a.mcp(who,'get',{request_id:id,claim_id:grant.claim_id});
+    assert.equal(JSON.stringify(observed).includes(text),false,'worker get never replays the old answer');
+  }
+  ok(await a.mcp('W2','finish',{request_id:id,claim_id:next.claim_id,outcome:'completed',
+    summary:'Fixture finished',result:'No external effects'}),'finish');
+  const finished=snapshot(id);
+  assert.deepEqual(ok(await reply(id),'retry after finish'),expected(id));
+  assert.deepEqual(snapshot(id),finished);
+  assert.ok((await reply(id,owner,'different fixture answer')).error);
+
+  const humanId='req_human-confirm';
+  await submit(humanId);
+  const humanClaim=await claim(humanId,'W1','fixture-human');
+  ok(await a.mcp('W1','ask_question',{request_id:humanId,claim_id:humanClaim.claim_id,question_id:question,
+    purpose:'human_decision',text:'Inert human-purpose fixture'}),'human-purpose ask');
+  assert.ok((await reply(humanId)).error,'owner capability alone is not human approval');
+  assert.equal(a.q1('SELECT answered_at FROM job_questions WHERE request_id=? AND question_id=?',humanId,question)?.answered_at,null);
+  console.log('answer-receipt-confirmation-test: ok');
+} finally {
+  try { if(a.jwksServer) await a.close(); }
+  finally {
+    if(originalHome===undefined)delete process.env.HOME;else process.env.HOME=originalHome;
+    fs.rmSync(scratch,{recursive:true,force:true});
+  }
+}
