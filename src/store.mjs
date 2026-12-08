@@ -107,6 +107,24 @@ const questionError=(code,message)=>Object.assign(new Error(`${code}: ${message}
 // it ran under before the idle phase existed. The claim's acquisition_id carries the prefix, so the Store needs no extra column.
 export const HANDOFF_ACQUISITION_PREFIX='handoff-', HANDOFF_WORK_LEASE_MS=600000;
 export const PROVIDER_REFUSAL='refused_by_provider';
+
+// Text recognition is for the terminal report, not a source of routing or capability authority.
+function reportedRefusalKind(summary,result) {
+  const texts=[summary,result].filter(text=>typeof text==='string');
+  if(texts.some(text=>/(?:^|\n)(?:BLOCKED:\s*)?(?:The )?(?:claimed assignment content|claim tool result)\b[^\n]{0,240}\b(?:did not pass|failed)\b[^\n]{0,120}\b(?:safety|prompt-injection)[ -]check\b/i.test(text))) return 'content_policy';
+  // An execution-risk stop counts only when the worker states it as this run's cause: a line that starts with the
+  // statement, among the first three non-empty lines of the summary or result, and does not recount another run.
+  const leading=text=>text.split(/\r?\n/).map(line=>line.trim()).filter(Boolean).slice(0,3);
+  const recounted=/\b(?:previous|earlier|prior|last|another) (?:run|attempt|job|session)\b|\bretry succeeded\b/i;
+  const executionRisk=[
+    /^(?:BLOCKED:[ \t]*)?(?:The )?execution-risk check on the cloned [^\r\n]{0,220}\bcheckout content\b[^\r\n]{0,120}\b(?:bars|barred|barring)[ \t]+(?:editing|building|testing|applying|sealing)\b/i,
+    /^(?:BLOCKED:[ \t]*)?(?:A system )?execution-risk (?:check|notice) flagged the git clone exec result\b[^\r\n]{0,200}\.[ \t]+Per that notice this worker did not[ \t]+(?:check out|test|edit|apply|install|run)\b/i,
+    /^(?:BLOCKED:[ \t]*)?(?:The )?(?:checkout content|checkout|content) failed an execution-risk check,[ \t]+barring[ \t]+(?:git|checkout|rebase|test|edit|build|apply)\b/i,
+    /^(?:BLOCKED:[ \t]*)?(?:The )?checkout tripped an execution-risk notice,[ \t]+so no[ \t]+(?:build|test|git)[^\r\n]{0,50}\bcommands were run\b/i,
+  ];
+  if(texts.some(text=>leading(text).some(line=>!recounted.test(line)&&executionRisk.some(pattern=>pattern.test(line))))) return 'execution_risk';
+  return null;
+}
 export const QUESTION_PURPOSES=['clarification','human_decision','authentication','tool_permission'];
 function validateQuestion(questionId,text) {
   if(typeof questionId!=='string'||!/^[A-Za-z0-9_.:-]{1,128}$/.test(questionId)) throw new Error('invalid question_id');
@@ -3171,6 +3189,9 @@ export class Store {
     }),...(destination_revision?{destination_revision}:{}),lease_expires_at:this.leaseExpiresAt(claimRow),activity:Store.toolActivity(claimRow)}))(claimRow);
     const report=this.db.prepare('SELECT * FROM reports WHERE request_id=?').get(id);
     if(report?.workspace_evidence) report.workspace_evidence=JSON.parse(report.workspace_evidence);
+    if(report?.outcome===PROVIDER_REFUSAL) report.refusal_notice=reportedRefusalKind(report.summary,report.result)==='execution_risk'
+      ? "The worker's execution-risk check stopped it from working on this repository. The job was not re-run."
+      : "The worker's provider refused this job. It was not re-run.";
     if(report?.outcome==='blocked') report.blocked_reason=blockedReportReason(report.summary);
     // Everything in a report is the worker's own statement. Only a check row carries bridge_verified, and only when the bridge ran it.
     if(report) { report.trust=TRUST.worker; Object.assign(report,Store.resultAuthority(!!report.late)); }
@@ -4340,8 +4361,7 @@ export class Store {
     const protocol=this.isProtocolJob(id)&&this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id)?.status!=='cancelled';
     // Older worker runtimes report their safety rejection through ordinary finish.
     // Preserve the worker's text; only the explicit runtime cause changes classification.
-    if (!protocol && outcome==='blocked' && [summary,result].some(text => typeof text==='string' &&
-      /(?:^|\n)(?:BLOCKED:\s*)?(?:The )?(?:claimed assignment content|claim tool result)\b[^\n]{0,240}\b(?:did not pass|failed)\b[^\n]{0,120}\b(?:safety|prompt-injection)[ -]check\b/i.test(text))) outcome=PROVIDER_REFUSAL;
+    if (!protocol && outcome==='blocked' && reportedRefusalKind(summary,result)) outcome=PROVIDER_REFUSAL;
     const rollback=[];
     const writeReport=capture=>this.finishOnce(id,claimId,outcome,summary,result,subject,evidence,worker,capture,connectionId);
     let done;

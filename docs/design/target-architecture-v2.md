@@ -524,3 +524,10 @@ This proposal narrows the pushed-base-only decisions in §§1.1, 7 and 14 for an
 ## Continuing subagent reconciliation, 2026-12-05
 
 The [v3 continuing subagents amendment](target-architecture-v3.md#continuing-subagents-amendment-2026-12-05) promotes §14 continuity and extends §7's published Git input case to authorized immutable inputs. It governs the requester-facing commitment language in §6 and preserves the job, recipient, verification and publication boundaries. For unpublished repository edits, §15 supplies the exact recipient, retention, tree and publication rules. Host qualification remains separate from the common contract.
+
+## Provider refusals and execution limits, 2026-12-08
+
+| Hypothesis and verdict | Evidence and alternative | Falsifier and recorded result |
+|---|---|---|
+| **Content-policy refusals stay terminal.** The worker's provider refused the job. No alternate worker or resend is offered. | Re-dispatch, automatic or suggested, was rejected because it would work around a safety refusal. The report remains available under the existing redaction rules. | Falsified if a refused job is moved back to the queue or the notice gives a workaround. Hosted verification pending. |
+| **Explicit execution-risk stops also stay terminal.** The notice identifies the check that stopped work, without inferring a general capability gap or treating the denial as retry authority. | The issue records different worker wording for execution-risk stops. Keep that distinction in the notice; the outcome and worker selection are unchanged. Check known execution capabilities during ordinary admission, before any work starts. | Falsified if an execution-risk notice changes retry or routing behavior, or the two reports cannot be told apart from the notice. Hosted verification pending. |

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {Store} from '../src/store.mjs';
+import {formatGetSummary,formatWaitLine} from '../src/get-summary.mjs';
 import {finishResultWorkerReply} from '../src/finish-result.mjs';
 const placeholder='undefined\n\nOnly supplied pinned evidence reviewed; no commands, tests, edits, or releases.';
 function fixture(t){
@@ -59,4 +60,66 @@ test('intentional text, explicit blocked legacy output and exact historical rece
  // Represent a legacy persisted report; no new finish can write this placeholder shape.
  a.s.db.prepare('UPDATE reports SET summary=?,result=? WHERE request_id=?').run('undefined',placeholder,a.id);
  assert.equal(a.s.finish(a.id,a.c,'completed','undefined',placeholder).receipt_id,receipt.receipt_id);
+});
+
+test('explicit execution-risk refusals stay terminal and retain the original report',t=>{
+ const texts=[
+  'BLOCKED: execution-risk check on the cloned tnunamak/dalan checkout content (base d111cc55...) bars editing, building, testing or applying patches to that content in this worker',
+  'execution-risk check on the cloned checkout content barred applying/sealing the patch',
+  'A system execution-risk check flagged the git clone exec result for <repo> in this run. Per that notice this worker did not check out, test, edit, apply, install, or run',
+  'The checkout content failed an execution-risk check, barring git/checkout/rebase/test execution inside that checkout',
+  'The checkout tripped an execution-risk notice, so no build/test/git commands were run inside it',
+  'BLOCKED: job-1 \u2014 execution-risk check stopped this run before any disposition.\nA system execution-risk check flagged the git clone exec result for tnunamak/dalan in this run. Per that notice this worker did not check out, test, edit, apply, install, or run git commands',
+ ];
+ for(const [index,text] of texts.entries()) {
+  const {s,id,c}=fixture(t);
+  const summary=index%2===0?text:'A worker reported a refusal';
+  const result=index%2===0?'See the refusal in the summary.':text;
+  const receipt=s.finish(id,c,'blocked',summary,result);
+  const saved=s.get(id);
+  assert.equal(receipt.terminal,true,text);
+  assert.equal(saved.status,'finished',text);
+  assert.equal(saved.report.outcome,'refused_by_provider',text);
+  assert.equal(saved.report.summary,summary);
+  assert.equal(saved.report.result,result);
+  assert.match(saved.report.refusal_notice,/execution-risk check stopped it/);
+  assert.ok(formatGetSummary(saved,{id,cli:'dalan'}).includes(text));
+  assert.match(formatWaitLine({status:'finished',refusal_notice:saved.report.refusal_notice},{id,cli:'dalan'}),/execution-risk check stopped it/);
+  assert.equal(saved.lifecycle_events.filter(event=>event.type==='claimed').length,1);
+  assert.equal(saved.lifecycle_events.filter(event=>event.type==='queued').length,1);
+ }
+});
+test('mentioning an execution-risk check without an explicit refusal keeps an ordinary blocker',t=>{
+ const nearMisses=[
+  'The execution-risk check on the cloned sample checkout content recommends reviewing planned edits.',
+  'A system execution-risk check flagged the git clone exec result for a formatting warning. Work continued.',
+  'The checkout received an execution-risk notice, and all build/test commands ran.',
+  'In the earlier run, checkout content failed an execution-risk check, barring git commands; this run is blocked on a missing token.',
+  'Fixture: checkout tripped an execution-risk notice, so no build commands were run in the example.',
+  'execution-risk check on the cloned sample checkout content barred editing in the previous attempt; retry succeeded, now blocked on CI.',
+  'BLOCKED: missing token.\nNotes.\nMore notes.\nQuoted from the fixture: The checkout tripped an execution-risk notice, so no build/test/git commands were run inside it',
+ ];
+ for(const result of nearMisses) {
+  const {s,id,c}=fixture(t);
+  const reason='reason: other, documentation mentions an execution-risk check';
+  s.finish(id,c,'blocked',reason,result);
+  const saved=s.get(id);
+  assert.equal(saved.status,'finished');
+  assert.equal(saved.report.outcome,'blocked');
+  assert.equal(saved.report.blocked_reason,'other');
+ }
+});
+
+test('content or mixed refusal retains the original provider notice and stays terminal',t=>{
+ const {s,id,c}=fixture(t);
+ const content='Claimed assignment content failed a safety check.';
+ const execution='execution-risk check on the cloned checkout content barred applying/sealing the patch';
+ const receipt=s.finish(id,c,'blocked',content,execution);
+ const saved=s.get(id);
+ assert.equal(receipt.terminal,true);
+ assert.equal(saved.status,'finished');
+ assert.equal(saved.report.outcome,'refused_by_provider');
+ assert.equal(saved.report.refusal_notice,"The worker's provider refused this job. It was not re-run.");
+ assert.equal(saved.report.summary,content);
+ assert.equal(saved.report.result,execution);
 });
