@@ -188,7 +188,9 @@ const store = new Store(path.join(dataDir, 'bridge.db'),{
   deferSubscriptionRetirement:true,markProfileModeSeen:!legacyProfile,allowDefaultHomeMigration:true,
   ownerSecretFile:process.env.DOT_ACP_SECRET_FILE||path.join(configDir,'acp-secret')
 });
-const metricsThread=createMetricsThread({file:path.join(dataDir,'bridge.db')});
+const metricsThread=createMetricsThread({file:path.join(dataDir,'bridge.db'),clock:{
+  offsetMs:store.nowMs()-Number(process.hrtime.bigint())/1e6,bootId:store.leaseBootId,
+}});
 const workerIdle=batchClaimProfile?createWorkerIdleReporter(store):null;
 const workerIdleSourceKey=workerIdle?randomBytes(32):null;
 // An offline worker allow can precede the database. Reconcile named profiles at startup;
@@ -2266,11 +2268,12 @@ const adminServer=http.createServer(async(req,res)=>{
     if(updateWindowOpen()&&!(req.method==='GET'&&url.pathname==='/service-check')) return refuseDuringUpdate(res);
     const quiesceControl=url.pathname==='/quiesce'&&['GET','POST'].includes(req.method);
     const serviceCheck=url.pathname==='/service-check'&&req.method==='GET';
+    const metricsRead=url.pathname==='/metrics'&&req.method==='GET';
     if(!quiesceControl&&!serviceCheck){
       if(sealing()||(quiescing()&&((url.pathname==='/submit'&&!ownsCommittedSubmission(body))||
         (url.pathname==='/a2a-worker/step'&&body.action==='offer'))))
         return json(res,503,{...quiesceProblem(),...(url.pathname==='/submit'?{request_certainty:'declined'}:{})});
-      tracked=true;admittedInFlight++;
+      if(!metricsRead){tracked=true;admittedInFlight++;}
     }
     // The owner Unix socket advertises the same cap used by the authoritative decoder.
     if(req.method==='GET'&&url.pathname==='/requester-capabilities') {
@@ -2690,15 +2693,23 @@ const adminServer=http.createServer(async(req,res)=>{
       } catch(error) { if(error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
     }
     if(url.pathname==='/status') return json(res,200,{worker_pull_offers:ownerOfferStatus(),owner_features:{continuing_subagents:1,active_correction:1},worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : workers.workers.size === 1 ? [...workers.workers.keys()][0] : null,...store.status({limits:redeliveryLimits,capacity:claimCapacity}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null});
-    if(url.pathname==='/metrics'&&req.method==='GET') {
-      // On a large database one computation holds the only thread for minutes, so no worker can claim meanwhile.
-      // The owner can turn the report off until it no longer blocks the bridge.
+    if(metricsRead) {
       if(process.env.DALAN_METRICS_DISABLED==='1')return json(res,503,{error:'metrics_disabled',
         reason:'The owner turned metrics off on this bridge because computing them stops it from serving workers. Unset DALAN_METRICS_DISABLED to turn them on again.'});
-      const metrics=await metricsThread.metrics({since:url.searchParams.get('since'),laneCapacity:redeliveryLimits.laneCapacity,
-        limits:{laneCapacity:store.limits.laneCapacity,workerMaxClaims:store.limits.workerMaxClaims},workerNames:[...workers.workers.keys()],
-        expiredClaims:store.claims().filter(c=>c.expired).length,nowMs:store.nowMs()});
-      return json(res,200,workerIdle?{...metrics,worker_declared_idle:workerIdle.metrics([...workers.workers.keys()],store.nowMs())}:metrics);
+      const controller=new AbortController(), disconnected=()=>controller.abort();
+      res.once('close',disconnected);
+      if(res.destroyed) disconnected();
+      try {
+        const metrics=await metricsThread.metrics({since:url.searchParams.get('since'),laneCapacity:redeliveryLimits.laneCapacity,
+          limits:{laneCapacity:store.limits.laneCapacity,workerMaxClaims:store.limits.workerMaxClaims},
+          workerNames:[...workers.workers.keys()],includeWorkerIdle:!!workerIdle},{signal:controller.signal});
+        if(!controller.signal.aborted) return json(res,200,metrics);
+      } catch(error) {
+        if(controller.signal.aborted) return;
+        if(error.code==='metrics_deadline')return json(res,503,{error:'metrics_deadline',reason:error.message});
+        throw error;
+      } finally {res.off('close',disconnected);}
+      return;
     }
     if(['/accept','/reject'].includes(url.pathname)&&req.method==='POST') {
       const requestId=id(body.id); adminOwner(req,requestId);
