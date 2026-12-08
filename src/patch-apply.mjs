@@ -45,14 +45,37 @@ export function readMaterializeGrant(file) {
   } finally { fs.closeSync(fd); }
 }
 
+export function readRequiredMaterializeGrant(file) {
+  const grant = readMaterializeGrant(file);
+  if (grant === null) {
+    const policy_path = path.resolve(file);
+    throw Object.assign(grantError('materialize_policy_missing',
+      'no owner publication policy is configured for the selected bridge home at ' + policy_path), {policy_path});
+  }
+  return grant;
+}
+
+function materializePolicyCoverage(grant, repo, authority) {
+  const [org] = repo.toLowerCase().split('/');
+  return {
+    repository_allowed: !!grant?.grant.some(entry => ['org:' + org, 'repo:' + repo.toLowerCase()].includes(entry.toLowerCase())),
+    relationship_reason: workGrantProblem(authority, repo),
+  };
+}
+
+export function formatMaterializePolicy(policy) {
+  const repo = policy.repository_allowed ? 'repository covered' : 'repository not covered';
+  const relationship = policy.relationship_allowed ? 'current relationship allows publication'
+    : 'current relationship does not allow publication (' + policy.relationship_reason + ')';
+  return 'Owner publication policy: ' + policy.path + ' (' + policy.mode + '); ' + repo + '; ' + relationship + '.';
+}
+
 export function materializeDecision(grant, repo, requestId, authority) {
   if (typeof repo !== 'string' || !materializeRepo.test(repo) || !/^[-\w]{8,128}$/.test(requestId)) {
     throw grantError('materialize_result_invalid', 'expected one exact repository and a valid request ID');
   }
-  const [org] = repo.toLowerCase().split('/');
-  const ownerPolicyCoversRepo = !!grant?.grant.some(entry => ['org:' + org, 'repo:' + repo.toLowerCase()].includes(entry.toLowerCase()));
   // Both the owner's publication policy and the work's publication grant must cover the repository.
-  const workProblem = workGrantProblem(authority, repo);
+  const {repository_allowed:ownerPolicyCoversRepo,relationship_reason:workProblem}=materializePolicyCoverage(grant,repo,authority);
   const eligible = ownerPolicyCoversRepo && !workProblem;
   const push = eligible && grant.mode === 'standing';
   const needs_approval = eligible && grant.mode === 'per_pr';
@@ -113,7 +136,7 @@ function publicationBudget(timeoutMs) {
 export async function materialize({id, got, dir, grantFile, download, recheck,
   dryRun=false, approve=false, standingOnly=false, fetchBase=false, timeoutMs=30000}) {
   if(got?.request_id!==id) throw new Error('materialize result does not match the requested work');
-  const grant=readMaterializeGrant(grantFile);
+  const grant=dryRun ? readRequiredMaterializeGrant(grantFile) : readMaterializeGrant(grantFile);
   if(got.status!=='finished'||got.revised_by) throw new Error('materialize needs a current, finished result');
   const completed = row => row.report?.outcome === 'completed' && row.report.late !== true && row.report.result_authority !== false;
   // Automatic materialization is only for successful, authoritative results.
@@ -131,6 +154,10 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
   if(!/^[a-f0-9]{40}$/.test(base_sha??'')) throw new Error('materialize needs a pinned base commit');
   const decision=materializeDecision(grant,repo,id,got.publication_authority);
   const result={request_id:id,repo,base_sha,files:[],decision,published:false,branch:decision.branch,reason:decision.reason};
+  if(dryRun) {
+    const coverage=materializePolicyCoverage(grant,repo,got.publication_authority);
+    result.policy={path:path.resolve(grantFile),mode:grant.mode,...coverage,relationship_allowed:coverage.relationship_reason===null};
+  }
   if(standingOnly && !decision.push) return result;
   const budget=publicationBudget(timeoutMs);
   const temp=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'dalan-materialize-')));

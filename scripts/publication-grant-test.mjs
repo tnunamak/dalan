@@ -8,7 +8,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { materialize } from '../src/patch-apply.mjs';
+import { fileURLToPath } from 'node:url';
+import { formatMaterializePolicy, materialize } from '../src/patch-apply.mjs';
+import { defaultPath } from '../src/paths.mjs';
 const root = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'publication-grant-'));
 const saved = { ...process.env };
 const remote = 'https://github.com/example-owner/example-repo.git';
@@ -83,6 +85,48 @@ try {
 
   const ownerGrant=path.join(process.env.HOME,'.config/dot-bridge/materialize.json');
   fs.mkdirSync(path.dirname(ownerGrant),{recursive:true});fs.copyFileSync(installFile,ownerGrant);
+
+  // The ordinary preview tells the owner exactly which local policy it read and separates it from the work grant.
+  const previewRow=makeRow('pubgrant_preview');
+  const alternateHome=path.join(root,'unconfigured-home');
+  fs.mkdirSync(alternateHome);
+  const missingPolicy=defaultPath(alternateHome,'.config/dot-bridge/materialize.json');
+  const beforePreview=[pushes(),drafts()];
+  const preview=await publish(previewRow,undefined,{grantFile:ownerGrant,dryRun:true});
+  assert.deepEqual(preview.policy,{
+    path:ownerGrant,mode:'standing',repository_allowed:true,relationship_allowed:true,relationship_reason:null,
+  });
+  assert.equal(preview.decision.reason,'standing_grant');
+  assert.equal(preview.published,false);
+  assert.equal(formatMaterializePolicy(preview.policy),
+    'Owner publication policy: '+ownerGrant+' (standing); repository covered; current relationship allows publication.');
+  const endedPreview=await publish(makeRow('pubgrant_preview_ended', {
+    publication_authority:{...grantedAuthority,ended:true},
+  }),undefined,{grantFile:ownerGrant,dryRun:true});
+  assert.deepEqual(endedPreview.policy,{
+    path:ownerGrant,mode:'standing',repository_allowed:true,relationship_allowed:false,relationship_reason:'relationship_ended',
+  });
+  assert.equal(endedPreview.decision.reason,'relationship_ended');
+  const restrictivePolicy=path.join(root,'other-repository-policy.json');
+  fs.writeFileSync(restrictivePolicy,JSON.stringify({mode:'standing',grant:['repo:example-owner/other-repo']}),{mode:0o600});
+  const notCovered=await publish(makeRow('pubgrant_preview_wrong_repo'),undefined,{grantFile:restrictivePolicy,dryRun:true});
+  assert.deepEqual(notCovered.policy,{
+    path:restrictivePolicy,mode:'standing',repository_allowed:false,relationship_allowed:true,relationship_reason:null,
+  });
+  assert.equal(notCovered.decision.reason,'no_standing_grant');
+  let absentDownloads=0;
+  await assert.rejects(publish(previewRow,undefined,{
+    grantFile:missingPolicy,dryRun:true,download:async()=>{absentDownloads++;return patch;},
+  }),error=>error.local_code==='materialize_policy_missing' && error.message.includes(missingPolicy));
+  assert.equal(absentDownloads,0,'an unconfigured selected home does not download the patch');
+  const cliMissing=spawnSync(process.execPath,[
+    fileURLToPath(new URL('../bin/dalan.mjs',import.meta.url)), 'materialize', previewRow.request_id, '--dry-run', '--json',
+  ], {env:{...process.env,DALAN_HOME:alternateHome},encoding:'utf8',timeout:10000});
+  assert.equal(cliMissing.status,1,cliMissing.error?.message??cliMissing.stderr);
+  assert.equal(JSON.parse(cliMissing.stderr).code,'materialize_policy_missing');
+  assert.equal(JSON.parse(cliMissing.stderr).policy_path,missingPolicy);
+  assert.equal(fs.existsSync(missingPolicy),false,'a selected home never inherits or creates a publication policy');
+  assert.deepEqual([pushes(),drafts()],beforePreview,'both previews cause no fake publication effects');
 
   const beforeIdentity = [pushes(), drafts()];
   let identityDownloads = 0;
