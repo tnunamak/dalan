@@ -104,13 +104,22 @@ function inspect(expected, acknowledged, subscriptions) {
     assert.equal(db.prepare('PRAGMA foreign_key_check').all().length, 0);
     const active = db.prepare("SELECT id FROM subscriptions WHERE state='active' AND expires_at>?").all(new Date().toISOString());
     assert.deepEqual(active.map(row => row.id).sort(), [...subscriptions].sort());
-    const rows = db.prepare('SELECT request_id,payload,status FROM assignments').all();
+    const rows = db.prepare('SELECT request_id,payload,status,delivery,delivery_adapter,delivery_address,delivery_adapter_version,thread_id,environment_id,parent_generation FROM assignments').all();
     const ids = new Set(rows.map(row => row.request_id));
     for (const id of acknowledged) assert(ids.has(id), 'acknowledged submit vanished: ' + id);
     for (const row of rows) {
       assert(expected.has(row.request_id), 'unexpected assignment: ' + row.request_id);
       assert.deepEqual(JSON.parse(row.payload), expected.get(row.request_id), 'immutable payload changed');
       assert.equal(row.status, 'queued');
+      // Check the stored destination rather than merely accepting a duplicate reply.
+      assert.deepEqual(
+        [row.delivery,row.delivery_adapter,row.delivery_address,row.delivery_adapter_version,row.thread_id,row.environment_id],
+        ['t3:' + thread,'t3',thread,'1',thread,'fake-environment'],
+        'submit/retry changed the durable result destination'
+      );
+      assert.deepEqual(JSON.parse(row.parent_generation),
+        {threadId:thread,environmentId:'fake-environment',runId:null,ordinal:null},
+        'submit/retry changed the verified parent generation');
       const notices = db.prepare("SELECT subscription_id,state,body FROM notifications WHERE request_id=? AND kind='event'").all(row.request_id);
       assert.equal(notices.length, subscriptions.length, 'outbox cardinality: ' + row.request_id);
       for (const sub of subscriptions) {
