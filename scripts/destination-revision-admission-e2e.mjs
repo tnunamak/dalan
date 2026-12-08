@@ -115,7 +115,8 @@ try {
     assert.equal(denied.body.selected_worker,null);
     if(worker===undefined) {
       assert.deepEqual(denied.body.detail?.split('; ').sort(),
-        Object.entries(refusalDetails).map(([name,detail])=>name+': '+detail).sort());
+        // Automatic selection also adds #532's one anonymous hint after the per-worker reasons.
+        [...Object.entries(refusalDetails).map(([name,detail])=>name+': '+detail),'Check that a worker can connect and run this request at an approved destination.'].sort());
     } else assert.equal(denied.body.detail,refusalDetails[worker]);
     assert.equal(count('assignments',intent.request_id),0);
     assert.equal(count('notifications',intent.request_id),0);
