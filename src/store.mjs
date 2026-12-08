@@ -4331,11 +4331,20 @@ export class Store {
       }
       this.db.prepare('INSERT INTO job_questions(request_id,question_id,claim_id,epoch,worker,subject,text,asked_at,purpose) VALUES(?,?,?,?,?,?,?,?,?)').run(id,question.questionId,claimId,claim.epoch,worker,subject,question.text,this.stamp(),question.purpose??'clarification');
     }
-    this.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)').run(id,note,this.stamp(),worker);
+    const protocol=this.isProtocolJob(id),handoff=claim.acquisition_id?.startsWith(HANDOFF_ACQUISITION_PREFIX)===true;
+    const text=typeof note==='string'?note.trim():'';
+    const substantive=!protocol&&!handoff&&!question&&text!==''&&!text.startsWith('dispatched_at=');
+    // The epoch resets last_progress_at. An exact repeat of the most recent
+    // note is kept for audit, but does not extend the lease again.
+    const previous=substantive&&claim.last_progress_at?this.db.prepare(
+      'SELECT note FROM progress WHERE request_id=? AND worker=? AND created_at=? ORDER BY id DESC LIMIT 1'
+    ).get(id,worker,claim.last_progress_at)?.note:null;
+    const at=this.stamp();
+    this.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)').run(id,note,at,worker);
     this.recordClaimDenials(id,note,worker);
-    this.db.prepare('UPDATE claims SET last_progress_at=? WHERE request_id=?').run(this.stamp(),id);
-    if(question&&!this.isProtocolJob(id))this.db.prepare('UPDATE claims SET last_successful_work_at=? WHERE request_id=? AND claim_id=?').run(this.stamp(),id,claim.claim_id);
-    if(question||this.hasRecentClaimWork(claim)||this.isProtocolJob(id))this.refreshClaimActivity(id,claim.claim_id);
+    this.db.prepare('UPDATE claims SET last_progress_at=? WHERE request_id=? AND claim_id=? AND epoch=?').run(at,id,claim.claim_id,claim.epoch);
+    if(question&&!protocol)this.db.prepare('UPDATE claims SET last_successful_work_at=? WHERE request_id=? AND claim_id=?').run(at,id,claim.claim_id);
+    if(question||protocol||(handoff?this.hasRecentClaimWork(claim):substantive&&previous?.trim()!==text))this.refreshClaimActivity(id,claim.claim_id);
     else this.observeClaimActivity(id,claim.claim_id);
     const isBlocker=blocker||/^\s*(?:BLOCKED:|QUESTION:)/im.test(note);
     this.lifecycle(id,question?'waiting':progressType(note,blocker),`worker:${subject}`,question?`question:ask:${question.questionId}`:null,claim);

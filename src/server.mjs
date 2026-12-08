@@ -1884,13 +1884,16 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         try { dispatchClaim=store.db.prepare('SELECT claimed_at,last_progress_at FROM claims WHERE request_id=? AND claim_id=?').get(requestId,claimId); }
         catch { /* Telemetry never changes a tool result. */ }
       }
+      const beforeProgress=!strictJob?store.liveHeldClaim(requestId,claimId,subject,worker):null;
       const receipt=store.progress(requestId,claimId,note,subject,a.blocker===true,worker,null,commandContext('progress',{note,blocker:a.blocker===true}),connectionId);
       if(dispatchClaim?.last_progress_at===null) {
         try { phaseTrace.progress({requestId,claimId,claimedAt:dispatchClaim.claimed_at,first:true,note}); }
         catch { /* Telemetry never changes a tool result. */ }
       }
       notifyAttachedWaiter(requestId);
-      return {...receipt,...(!strictJob?store.workerGetLease(requestId,worker,subject,claimId,connectionId,touchedLease):{}),...repaired.marks};
+      const lease=!strictJob?store.workerGetLease(requestId,worker,subject,claimId,connectionId,touchedLease):{};
+      if(beforeProgress&&lease.claim_lease?.lease_expires_at>store.leaseExpiresAt(beforeProgress))lease.claim_lease.renewed=true;
+      return {...receipt,...lease,...repaired.marks};
     }
     case 'ask_question': {
       const requestId=id(a.request_id),question=str(a.question_id,'question_id',128),text=str(a.text,'text',4096),purpose=questionPurpose(a.purpose),receipt=store.askQuestion(requestId,id(a.claim_id,'claim_id'),question,text,subject,worker,commandContext('ask_question',{question,text,...(purpose==='clarification'?{}:{purpose})}),connectionId,purpose);
