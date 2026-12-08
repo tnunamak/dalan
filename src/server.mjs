@@ -1968,7 +1968,15 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
             try { workspace.adoptUploadedPatch(requestId,claimId,subject,worker,a.artifact_ids??[]); }
             catch(error) { log({kind:'upload_adopt_failed',request_id:requestId,reason:safeDiagnostic(error?.message,200)}); }
             workspaceFence();
-            await workspace.checkBeforeFinish(requestId,claimId,subject,worker,{outcome:a.outcome});workspaceFence();
+            const pending=await workspace.checkBeforeFinish(requestId,claimId,subject,worker,{outcome:a.outcome,deferPending:!strictJob});
+            workspaceFence();
+            if(pending?.checks_pending&&store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(requestId)?.status==='claimed') {
+              store.assertFinishClaim(requestId,claimId,subject,worker);
+              return {request_id:requestId,status:'claimed',terminal:false,deferred:true,reason:'checks_running',
+                ...(pending.check_run_id?{check_run_id:pending.check_run_id}:{}),
+                guidance:'The report was not stored. Poll workspace_result for the check, then call finish with the same arguments after it ends.',
+                ...repaired.marks};
+            }
           }
           if(workerWorkspaceEnabled&&request.status==='claimed'&&(request.assignment.execution_scope==='implementation'||request.assignment.output_paths?.length))
             captureEvidence=onRollback=>workspace.snapshotInTransaction(requestId,claimId,subject,worker,onRollback);
