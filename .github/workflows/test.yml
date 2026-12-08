@@ -25,7 +25,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - run: sudo apt-get update && sudo apt-get install -y strace
+      # A stalled package mirror download is retried after 15 s instead of waiting 30 s per file.
+      - run: |
+          printf 'Acquire::Retries "5";\nAcquire::http::Timeout "15";\nAcquire::https::Timeout "15";\n' | sudo tee /etc/apt/apt.conf.d/80-ci-retries >/dev/null
+          sudo apt-get update && sudo apt-get install -y strace
+        timeout-minutes: 8
       - run: npm ci
       - run: node scripts/check-test-performance.mjs
       - run: node --test scripts/test-performance.test.mjs
@@ -53,7 +57,7 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.test-plan.outputs.matrix) }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 22
     steps:
       - uses: actions/checkout@v4
         with:
@@ -61,8 +65,12 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+      # The runners' package mirror sometimes stalls on single downloads (8 December: 13 to 15 minutes
+      # in four runs). Retry stalled downloads after 15 s, and bound the install apart from the tests.
       - name: Install test tools
+        timeout-minutes: 8
         run: |
+          printf 'Acquire::Retries "5";\nAcquire::http::Timeout "15";\nAcquire::https::Timeout "15";\n' | sudo tee /etc/apt/apt.conf.d/80-ci-retries >/dev/null
           sudo apt-get update
           sudo apt-get install -y zsh bubblewrap lsof strace
           # The offline sandbox invokes /usr/bin/go and mounts /usr, not
