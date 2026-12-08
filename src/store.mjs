@@ -4247,8 +4247,22 @@ export class Store {
       ON CONFLICT(request_id) DO UPDATE SET at=excluded.at,reported_in=excluded.reported_in,capacity=max(capacity,excluded.capacity),note=excluded.note`);
     const named=new Set();
     for(const sentence of text.split(/(?<=[.!?;])\s+|\n+/)) {
-      if(!claimDenial.test(sentence)||!/\bclaim(?:s|ed|ing)?\b/i.test(sentence)) continue;
-      for(const rid of queued) if(new RegExp(`(?<![-\\w])${rid}(?![-\\w])`).test(sentence)) { put.run(rid,this.stamp(),reportedIn,Number(/\bcapacity\b/i.test(sentence)),text.slice(0,500),worker); named.add(rid); }
+      const clauses=[];
+      let start=0;
+      for(const separator of sentence.matchAll(/(?:,\s*|\s+)(?:but|and|yet|while|whereas)\s+/gi)) {
+        const end=separator.index+separator[0].length;
+        // Keep coordinated request IDs together; split only between two denial predicates.
+        if(!claimDenial.test(sentence.slice(start,separator.index))||!claimDenial.test(sentence.slice(end)))continue;
+        clauses.push(sentence.slice(start,separator.index));start=end;
+      }
+      clauses.push(sentence.slice(start));
+      for(const clause of clauses) {
+        if(!/\bclaim(?:s|ed|ing)?\b/i.test(clause))continue;
+        const affirmed=[...clause.matchAll(/\b(?:denied|rejected|refused|not approved)\b/gi)].some(m=>
+          !/(?:\b(?:not|never)|n['’]t)\s+(?:(?:been|being|be|yet|ever|[a-z]+ly)\s+){0,3}$/i.test(clause.slice(0,m.index)));
+        if(!affirmed)continue;
+        for(const rid of queued) if(new RegExp(`(?<![-\\w])${rid}(?![-\\w])`).test(clause)) { put.run(rid,this.stamp(),reportedIn,Number(/\bcapacity\b/i.test(clause)),text.slice(0,500),worker); named.add(rid); }
+      }
     }
     return [...named];
   }
