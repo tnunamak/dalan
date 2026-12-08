@@ -35,7 +35,7 @@ import { connectCommand } from '../src/connect-cli.mjs';
 import { runAuthCheck } from '../src/auth-check.mjs';
 import { initAsFiles, rotateKeys } from '../src/as-files.mjs';
 import { docsUrl } from '../src/docs-url.mjs';
-import { workerPrompt } from '../src/worker-prompt.mjs';
+import { configuredStandingWorkerPrompt, workerPrompt } from '../src/worker-prompt.mjs';
 import { stoppedTrialFix } from '../src/try-command.mjs';
 import { formatGetSummary, formatGetEndNote, formatWaitLine } from '../src/get-summary.mjs';
 import { cliCommand } from '../src/cli-name.mjs';
@@ -495,8 +495,14 @@ async function main() {
     }
     case 'worker': {
       const [action,name,repo,...extra]=args.filter(a=>a!=='--json');
-      if(args.filter(a=>a==='--json').length>1) throw new Error('usage: dalan worker allow|deny NAME OWNER/REPO [--json] | worker list [NAME] [--json]');
+      if(args.filter(a=>a==='--json').length>1) throw new Error('usage: dalan worker allow|deny NAME OWNER/REPO [--json] | worker list [NAME] [--json] | worker prompt NAME [--json]');
       const file=readEnv('DALAN_WORKERS_FILE')||defaultPath(home,'.config/dot-bridge/workers.json');
+      if(action==='prompt') {
+        if(!name||repo!==undefined||extra.length) throw new Error('usage: dalan worker prompt NAME [--json]');
+        result=configuredStandingWorkerPrompt(loadOwnerWorkers(file),name);
+        if(!json) { result=result.prompt; plainOutput=true; }
+        break;
+      }
       if(action==='migrate-repos') {
         if(name!==undefined)throw new Error('usage: dalan worker migrate-repos [--json]; stop the service first');
         // Read existing history without opening Store or migrating its schema.

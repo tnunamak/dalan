@@ -62,6 +62,8 @@ Anthropic's test guide says to verify connected state, review **Tool permissions
 
 For this smoke, require `list_pending`, `get`, `claim`, `progress` and `finish`; `ack_message` is only for messages. With global T3 tools disabled, the process-wide catalog omits `t3_thread_*` and still advertises `notify_owner`; the worker's missing `t3` capability must make a direct `notify_owner` call fail. Advertised names do not grant authority. Repository tools may depend on existing host configuration, but are unnecessary and must not be called for the execution-none job. Verify the actual `claim` schema, including optional `acquisition_id`, instead of importing ChatGPT's refresh behavior. Missing tools or excess privileges are owner blockers; do not expand policy.
 
+For separately authorized recurring work after the manual smoke, run `dalan worker prompt NAME` and paste its output into the worker's standing instructions. Use the one-job instructions below for the manual smoke; this command does not schedule or start a worker.
+
 ## 4. One owner-submitted text smoke
 
 Only after the owner authorizes a real trial, create the assignment locally. This generates a unique request ID and harmless nonce; it does not submit anything:

@@ -29,7 +29,7 @@ Each progress note retains up to 4,096 UTF-8 bytes. If a tool reply marks `note_
 
 Finish the assignment through the original requester’s route. A separate message to a T3 thread needs its own thread authorization and delivery confirmation. Report a cancelled or unavailable send as undelivered. If a direct T3 send is unavailable, put the update in `progress` on its original job. Use an operator-registered relay only if discovery shows that grant. A cancelled relay with no delivery attempts did not dispatch a message.
 
-Put this loop in the worker's standing instructions, for example in its scheduled task prompt. The bridge also returns short guidance in each `get` response.
+For an already authorized recurring worker, run `dalan worker prompt NAME` and paste its output into the worker's standing instructions. Use `--json` for a structured response. The optional worker profile setting `max_concurrent` (an integer from 1 to 8, default 1) changes only the prompt's concurrency ceiling. It does not grant capacity, permissions, or create a schedule. The bridge also returns short guidance in each `get` response.
 
 ### Claim several ready assignments in one call
 
