@@ -501,10 +501,11 @@ const admissionSource=fs.readFileSync(new URL('../src/server.mjs',import.meta.ur
 const admissionStart=admissionSource.indexOf('async function dispatchTool(');
 const admissionEnd=admissionSource.indexOf('  switch(name) {',admissionStart);
 assert.ok(admissionStart>=0&&admissionEnd>admissionStart,'dispatch admission section not found');
-const prepared={state:'expired but untouched'};
+const prepared={state:'expired but untouched',handoffSweeps:[]};
 const runAdmission=runInNewContext(admissionSource.slice(admissionStart,admissionEnd)+'\n}\ndispatchTool',{
   t3Tools:new Set(),notifyTools:new Set(),toolNames:new Set(['list_pending']),
-  store:{recordWorkerCall(){},pullQueue:{row(){return null;}},isProtocolJob(){return false;}},
+  store:{recordWorkerCall(){},pullQueue:{row(){return null;}},isProtocolJob(){return false;},
+    sweepStaleLeases(limit,{handoffsOnly,worker}){prepared.handoffSweeps.push({limit,handoffsOnly,worker});}},
   sweepExpired(){prepared.state='swept';},
   repairArguments(_name,args){return {args};},
   validate(_name,args){if(args.invalid)throw Error('invalid arguments');},
@@ -518,3 +519,5 @@ await assert.rejects(runAdmission('list_pending',{},{worker:'fixture',subject:'f
 assert.equal(prepared.state,'expired but untouched','wrong scope must not sweep');
 await runAdmission('list_pending',{},{worker:'fixture',subject:'fixture',scope:'read'});
 assert.equal(prepared.state,'swept','admitted requests still sweep');
+assert.deepEqual(prepared.handoffSweeps,[{limit:20,handoffsOnly:true,worker:'fixture'}],
+  'only the admitted request sweeps pending starts, scoped to its worker');
