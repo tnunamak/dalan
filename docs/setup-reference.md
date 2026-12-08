@@ -29,6 +29,7 @@ The table lists the common commands. Run `dalan help --all` to see every command
 |---|---|
 | `dalan status --explain` | Explains queue depth and active claims. |
 | `dalan claims` | Lists active worker claims and shows when each lease expires. |
+| `dalan admission-accuracy --json` | Compares admission forecasts with observed starts for jobs submitted in the last seven days. |
 | `dalan doctor --json` | Reports local execution readiness and configuration warnings. |
 | `dalan submit --worker NAME --execution none --deliver none --file job.json --json` | Queues a job without requesting host checks or automatic owner delivery. |
 | `dalan wait REQUEST_ID` | Waits for completion, a question, a blocker, cancellation or timeout. The default timeout is 300 seconds. |
