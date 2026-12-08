@@ -72,17 +72,27 @@ try {
     const next='heartbeat-handoff';
     configured.submit({schema_version:1,request_id:next,brief:'handoff guidance',inputs:[],expected_output:'one',execution_scope:'read-only'},{mode:'none'},null,'owner');
     const acquisition=HANDOFF_ACQUISITION_PREFIX+first.claim_id;
-    const handed=configured.claim(next,'worker','subject',10,null,'dot',acquisition,90000);
+    const workingLeaseMs=configured.handoffWorkingLeaseMs('dot');
+    const handed=configured.claim(next,'worker','subject',10,null,'dot',acquisition,workingLeaseMs,null,null,null,null,90000);
     assert.equal(handed.progress_due_at,new Date(now+90000).toISOString());
     const saved=configured.get(next),idleDeadline=saved.claim.lease_expires_at;
     assert.deepEqual(configured.workerGetHeartbeat(saved,'dot','other-subject'),{});
     assert.equal(configured.markNotesSeenByHolder(next,'subject','dot'),true);
     assert.equal(configured.workerGetHeartbeat(saved,'dot','subject').progress_due_at,handed.progress_due_at);
-    // The holder's first get moves a handed job from its short idle lease to the working lease once.
-    assert.equal(Date.parse(configured.get(next).claim.lease_expires_at),now+480000,'first holder get extends the short lease to the configured worker lease');
+    // A holder read and exact retry are observations, not proof that the handoff started.
+    assert.equal(configured.get(next).claim.lease_expires_at,idleDeadline,'holder get leaves the start deadline in place');
+    const pendingRetry=configured.claim(next,'worker','subject',10,null,'dot',acquisition,workingLeaseMs);
+    assert.equal(pendingRetry.claim_id,handed.claim_id);
+    assert.equal(pendingRetry.progress_due_at,handed.progress_due_at,'pending retry still reports the start deadline');
+    assert.equal(configured.get(next).claim.lease_expires_at,idleDeadline,'exact retry leaves the start deadline unchanged');
+
+    // Mirror the fenced, successful workspace-read accounting without a real workspace.
+    now+=5000;
+    assert.equal(configured.recordSuccessfulClaimWork(next,handed.claim_id,'subject','dot'),true);
+    configured.recordToolActivity(next,'subject','dot','read_file',{workspace:true,claimId:handed.claim_id});
     const deadline=configured.get(next).claim.lease_expires_at;
-    assert.notEqual(deadline,idleDeadline,'holder get changes the handoff lease deadline');
-    const retry=configured.claim(next,'worker','subject',10,null,'dot',acquisition,90000);
+    assert.equal(Date.parse(deadline),now+480000,'first successful workspace read restores the configured working lease');
+    const retry=configured.claim(next,'worker','subject',10,null,'dot',acquisition,workingLeaseMs);
     assert.equal(retry.claim_id,handed.claim_id);
     assert.equal(retry.progress_due_at,new Date(now+120000).toISOString(),'working handoff retry reports the due time');
     assert.equal(configured.get(next).claim.lease_expires_at,deadline,'exact retry leaves the working deadline unchanged');
