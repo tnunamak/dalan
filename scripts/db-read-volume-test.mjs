@@ -32,7 +32,7 @@ const find = (statements, text) => { const hit = statements.find(s => s.sql.incl
 try {
   const store = open('main');
   const indexes = new Set(store.db.prepare("SELECT name FROM sqlite_master WHERE type='index'").all().map(row => row.name));
-  for (const name of ['notifications_due_live', 'notifications_held', 'progress_request', 'assignments_worker_status', 'claims_claimed_at']) assert(indexes.has(name), `missing index ${name}`);
+  for (const name of ['notifications_due_live', 'notifications_held', 'progress_request', 'assignments_worker_status', 'claims_claimed_at', 'claims_acquisition']) assert(indexes.has(name), `missing index ${name}`);
   const version = store.db.prepare('PRAGMA user_version').get().user_version;
   store.db.close();
   const reopened = open('main');
@@ -56,6 +56,10 @@ try {
   assert.deepEqual(fullScans(status.flatMap(x => x.plan)), [], `status() scans no whole table: ${JSON.stringify(fullScans(status.flatMap(x => x.plan)))}`);
   assert(find(status, 'SELECT DISTINCT target_worker').plan.some(p => p.includes('assignments_worker_status')), 'status() reads worker names from the index');
   assert(find(status, 'SELECT max(claimed_at) last_claim').plan.some(p => p.includes('claims_claimed_at')), 'status() finds the last claim from the claim-time index');
+  // Finish hand-offs look up earlier grants by acquisition ID; ordering by claim time must not walk every claim.
+  const handoffPlan = sql => s.db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all('dot', 'subject', 'handoff-x').map(row => row.detail);
+  assert(handoffPlan('SELECT request_id,state FROM claims WHERE worker=? AND subject=? AND acquisition_id=?').some(p => p.includes('claims_acquisition')), 'a hand-off slot is found by acquisition ID');
+  assert(!handoffPlan('SELECT c.request_id,c.state,c.acquisition_id,a.status FROM claims c JOIN assignments a USING(request_id) WHERE c.worker=? AND c.subject=? AND c.acquisition_id IN (?) ORDER BY +c.claimed_at,c.rowid').some(p => /^SCAN c\b/.test(p)), 'earlier hand-off grants are found without scanning every claim');
   for (const q of status.filter(q => /FROM claims c JOIN assignments a/.test(q.sql))) assert(!q.plan.some(p => /^SCAN c\b/.test(p)), `status() must not scan every claim: ${q.sql}`);
   const finish = plansOf(s, () => s.finish('a', claim.claim_id, 'completed', 'done', 'done', 'subject'));
   assert(find(finish, "result superseded question").plan.some(p => p.includes('request_id=?')), 'finish() looks up its own notifications by request_id');
