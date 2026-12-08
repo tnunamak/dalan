@@ -50,7 +50,13 @@ writeFileSync(join(home,'.config','dot-bridge','limits.json'),JSON.stringify({ma
 writeFileSync(join(home,'bin','t3code'),`#!/usr/bin/env node
 const fs=require('fs'); const args=process.argv.slice(2);
 if(args.includes('read')) { console.error('metadata must use threads inspect'); process.exit(2); }
-else if(args.includes('inspect')) console.log(JSON.stringify({ok:true,data:{runtime:{environmentId:'fake-environment'},thread:{id:args[args.indexOf('--thread')+1],status:'active'}}}));
+else if(args.includes('inspect')) {
+  const id=args[args.indexOf('--thread')+1], seen=process.env.HOME+'/inspect-'+id.replace(/[^a-z0-9-]/gi,'_');
+  if(id.startsWith('00000000-0000-4000-8000-00000000009')&&!fs.existsSync(seen)) {
+    fs.writeFileSync(seen,'first inspect timed out');
+    console.log(JSON.stringify({ok:false,error:{code:'ETIMEDOUT',message:'metadata lookup timed out'}}));
+  } else console.log(JSON.stringify({ok:true,data:{runtime:{environmentId:'fake-environment'},thread:{id,status:'active'}}}));
+}
 else if(args.includes('send')) { let text=''; process.stdin.on('data',b=>text+=b); process.stdin.on('end',()=>{fs.appendFileSync(process.env.HOME+'/t3-sends.log',text+'\\n');console.log(JSON.stringify({ok:true,data:{}}));}); }
 else console.log(JSON.stringify({ok:true,data:{}}));
 `,{mode:0o755});
@@ -87,11 +93,20 @@ try {
   const waited=await run([process.execPath,'bin/dalan.mjs','wait',noneId,'--timeout','1','--json']);
   assert.equal(waited.code,0,waited.stderr); assert.equal(JSON.parse(waited.stdout).status,'finished');
 
+  const busyThread='00000000-0000-4000-8000-000000000091', busyId=`req_${randomUUID()}`;
+  const busy=await submit('t3:'+busyThread,busyId);
+  assert.equal(busy.code,0,busy.stderr);
+  const busyGet=JSON.parse((await run([process.execPath,'bin/dalan.mjs','get',busyId,'--json'])).stdout);
+  assert.equal(busyGet.status,'queued','a recovered inspect queues the work');
+  assert.equal(busyGet.delivery_mode,'t3:'+busyThread,'retry does not downgrade delivery');
+  assert.equal(busyGet.environment_id,'fake-environment');
+  assert.ok(existsSync(join(home,'inspect-'+busyThread)),'the first inspect really returned a retryable error');
+
   const aliasId=`req_${randomUUID()}`;
-  const alias=await run([process.execPath,'bin/dalan.mjs','submit','--thread','00000000-0000-4000-8000-000000000001','--stdin','--json'],JSON.stringify(assignment(aliasId)));
+  const alias=await run([process.execPath,'bin/dalan.mjs','submit','--thread','00000000-0000-4000-8000-000000000092','--stdin','--json'],JSON.stringify(assignment(aliasId)));
   assert.equal(alias.code,0,alias.stderr);
   const aliasGet=JSON.parse((await run([process.execPath,'bin/dalan.mjs','get',aliasId,'--json'])).stdout);
-  assert.equal(aliasGet.delivery_mode,'t3:00000000-0000-4000-8000-000000000001','thread alias');
+  assert.equal(aliasGet.delivery_mode,'t3:00000000-0000-4000-8000-000000000092','thread alias retains destination after retry');
 
   for(const threadId of [delegated,provider]) {
     const denied=await submit(`t3:${threadId}`,`req_${randomUUID()}`);
