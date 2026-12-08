@@ -8,34 +8,42 @@ export const attemptKey=e=>JSON.stringify([e.request_id,e.worker,e.claim_id,e.ep
 const usable=e=>typeof e.claim_id==='string'&&e.claim_id.length>0&&Number.isInteger(e.epoch)&&
   typeof e.worker==='string'&&e.worker!=='unknown';
 
+// Callers supply lifecycle rows in journal ID order. Use that order for wall-clock ties.
+const compare=(a,b)=>a.time-b.time||a.order-b.order;
+const earliest=(a,b)=>!a||compare(b,a)<0?b:a;
+
 export function collectWorkTiming(events){
   const claims=new Map(), starts=new Map(), closes=new Map(), jobCloses=new Map();
+  let order=0;
   for(const e of events){
+    const index=order++;
     const t=ms(e.at);
     if(e.source!=='live'||!Number.isFinite(t)||!include(e))continue;
-    if(jobTerminal.has(e.type))jobCloses.set(e.request_id,Math.min(t,jobCloses.get(e.request_id)??Infinity));
+    const point={time:t,order:index};
+    if(jobTerminal.has(e.type))jobCloses.set(e.request_id,earliest(jobCloses.get(e.request_id),point));
     if(!usable(e))continue;
     const k=attemptKey(e);
-    if(e.type==='claimed'&&(!claims.has(k)||t<ms(claims.get(k).at)))claims.set(k,e);
+    if(e.type==='claimed'&&(!claims.has(k)||compare(point,claims.get(k).point)<0))claims.set(k,{entry:e,point});
     if(e.type==='work_started'){
       if(!starts.has(k))starts.set(k,[]);
-      starts.get(k).push(t);
+      starts.get(k).push(point);
     }
     if(attemptTerminal.has(e.type)){
       if(!closes.has(k))closes.set(k,[]);
-      closes.get(k).push(t);
+      closes.get(k).push(point);
     }
   }
   const byJob=new Map();
-  for(const [k,entry] of claims){
-    const claimed=ms(entry.at),jobEnd=jobCloses.get(entry.request_id)??Infinity;
-    const end=Math.min(...(closes.get(k)??[]).filter(t=>t>=claimed&&t<=jobEnd));
-    const started=Math.min(...(starts.get(k)??[]).filter(t=>t>=claimed&&t<=Math.min(jobEnd,end)));
-    const row={key:k,worker:entry.worker,epoch:entry.epoch,claimed,started,end};
+  for(const [k,{entry,point}] of claims){
+    const jobEnd=jobCloses.get(entry.request_id);
+    const between=(event,limit)=>compare(event,point)>=0&&(!limit||compare(event,limit)<=0);
+    const end=(closes.get(k)??[]).filter(event=>between(event,jobEnd)).reduce(earliest,undefined);
+    const started=(starts.get(k)??[]).filter(event=>between(event,end??jobEnd)).reduce(earliest,undefined);
+    const row={key:k,worker:entry.worker,epoch:entry.epoch,claimed:point.time,started:started?.time??Infinity,end:end?.time??Infinity};
     if(!byJob.has(entry.request_id))byJob.set(entry.request_id,[]);
     byJob.get(entry.request_id).push(row);
   }
-  return {byJob,jobCloses};
+  return {byJob,jobCloses:new Map([...jobCloses].map(([id,point])=>[id,point.time]))};
 }
 
 export function summarizeWorkTiming(timing,requestId,status){
