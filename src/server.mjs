@@ -177,7 +177,7 @@ const pinOffers=createPinOfferReadiness();
 const store = new Store(path.join(dataDir, 'bridge.db'),{
   // The caller sees one fixed configuration error; the real one stays in this server's log.
   onConfigError:error=>log({kind:'destination_configuration_error',reason:inspect(error,CONFIG_ERROR_INSPECT)}),
-  workers,destinationProfile:currentRepoPolicy,destinationProfileFile:workersFile,admitClaimCapabilities:admitWorkerAdapter,allowedDotSubjects:externalOauth?externalOauth.OAUTH_ALLOWED_SUBJECTS.split(','):['local-principal'],
+  workers,destinationProfile:currentRepoPolicy,admitClaimCapabilities:admitWorkerAdapter,allowedDotSubjects:externalOauth?externalOauth.OAUTH_ALLOWED_SUBJECTS.split(','):['local-principal'],
   limits:redeliveryLimits,admissionOpen:()=>!quiescing(),repositoryReady:pinOffers.verify,repositoryOfferReady:pinOffers.ready,batchWorkerWakes:batchClaimProfile,
   ...(process.env.CONFORMANCE_CLOCK_FILE?{elapsedNow:Date.now,bootId:'conformance-clock'}:{}),
   skipExpireMs:(h=>Number.isFinite(h)&&h>0?h*3600000:undefined)(Number(readEnv('DALAN_SKIP_EXPIRE_HOURS'))),

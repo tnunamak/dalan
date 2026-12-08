@@ -414,9 +414,6 @@ export class Store {
     this.admitClaimCapabilities=options.admitClaimCapabilities??null;
     this.destinationProfile=options.destinationProfile??null;
     this.admissionOpen=options.admissionOpen??(()=>true);
-    this.destinationProfileFile=options.destinationProfileFile??null;
-    this.reserveSweepRevision=null;
-    this.reserveSweepFallback=null;
     // Server-side diagnostic only: receives the raw configuration error that destinationConfigurationError hides from callers.
     this.onConfigError=options.onConfigError??null;
     this.allowedDotSubjects=options.allowedDotSubjects??null;
@@ -485,16 +482,7 @@ export class Store {
   }
   // Join the caller's transaction (touch runs inside claim admission) or open one, so check and write share one snapshot.
   inTransaction(fn) { return this.db.isTransaction?fn():this.transaction(fn); }
-  transaction(fn) {
-    const reserveSweepRevision=this.reserveSweepRevision;
-    this.db.exec('BEGIN IMMEDIATE');
-    try { const result=fn(); this.db.exec('COMMIT'); return result; }
-    catch(error) {
-      this.reserveSweepRevision=reserveSweepRevision;
-      this.db.exec('ROLLBACK');
-      throw error;
-    }
-  }
+  transaction(fn) { this.db.exec('BEGIN IMMEDIATE'); try { const result=fn(); this.db.exec('COMMIT'); return result; } catch(error) { this.db.exec('ROLLBACK'); throw error; } }
   profileModeSeen() { return this.db.prepare("SELECT 1 FROM bridge_state WHERE key='workers_profile_seen'").get()!==undefined; }
   markProfileModeSeen() { this.db.prepare("INSERT INTO bridge_state(key,value) VALUES('workers_profile_seen','1') ON CONFLICT(key) DO NOTHING").run(); }
   // Record one lifecycle event; callers run it inside the transaction of the state change it describes.
@@ -3762,7 +3750,6 @@ export class Store {
   }
   listPending(worker='dot',{batch=false,handoffExclusions=null,signalCount=false,includeDeferred=false,pickupIds=null}={}) {
     const blocked=this.destinationBlockRecheck();
-    this.sweepStaleReserveHolds(worker);
     const reservedId=this.admissionReservation(worker)?.request_id;
     const reserveOrder=(a,b)=>Number(b.request_id===reservedId)-Number(a.request_id===reservedId);
     let filler=!includeDeferred&&this.activeCallerReserve(worker)>0?this.fillerRoom(worker):Infinity;
@@ -4117,7 +4104,6 @@ export class Store {
   // An exact retry of an already live grant never reaches this gate.
   assertWorkerClaimSlot(worker,id) {
     if(!this.db.isTransaction)protocolError('transaction_required');
-    if(this.limits?.workerCallerReserve?.[worker]>0) this.sweepStaleReserveHolds(worker);
     const max=this.workerMaxClaims(worker);
     const reserved=this.admissionReservation(worker);
     const held=reserved&&reserved.request_id!==id?1:0;
@@ -4137,50 +4123,6 @@ export class Store {
     const reserve=limits.workerCallerReserve??{};
     const requested=Object.hasOwn(reserve,worker)?reserve[worker]:0;
     return Math.min(requested,Math.max(0,this.callerCapacity(worker,limits,capacity)-1));
-  }
-  sweepStaleReserveHolds(worker,resolve=()=>this.destinationProfile()) {
-    if(this.destinationProfile===null||this.callerReserve(worker)<=0)return;
-    let revision=null;
-    if(this.destinationProfileFile) {
-      try {
-        const stat=fs.statSync(this.destinationProfileFile,{bigint:true});
-        if(stat.isFile())revision=`${stat.ino}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.size}`;
-      } catch { /* Fall back to a bounded recheck when a revision is unavailable. */ }
-    }
-
-    const load=()=>{
-      try {
-        const profile=resolve();
-        if(profile&&typeof profile.then==='function') {
-          Promise.resolve(profile).catch(()=>{});
-          return null;
-        }
-        return profile;
-      } catch { return null; }
-    };
-    if(revision!==null&&revision===this.reserveSweepRevision)return;
-    const now=this.nowMs(),fallback=this.reserveSweepFallback;
-    const reuse=fallback?.revision===revision&&now-fallback.at<1000;
-    const profile=reuse?fallback.profile:load();
-    // Missing revisions and failed reads are sampled at most once a second, including after a rollback.
-    if(!reuse)this.reserveSweepFallback=revision===null||!profile?.workers?{revision,at:now,profile}:null;
-    revision??=this.reserveSweepFallback;
-    if(revision===this.reserveSweepRevision||!profile?.workers)return;
-    this.inTransaction(()=>{
-      const held=this.db.prepare("SELECT request_id,payload,target_worker,execution FROM assignments WHERE status='queued' AND reserve_hold=1").all();
-      const clear=this.db.prepare('UPDATE assignments SET reserve_hold=0 WHERE request_id=?');
-      for(const row of held) {
-        const approval=this.destinationApproval(row.request_id);
-        let claimable=false;
-        try {
-          const current=this.destinationSnapshot(row.target_worker,row.execution,JSON.parse(row.payload),
-            {required:!!approval,resolve:()=>profile});
-          claimable=this.destinationClaimable(approval,current);
-        } catch { /* The current profile cannot admit this assignment. */ }
-        if(!claimable)clear.run(row.request_id);
-      }
-      this.reserveSweepRevision=revision;
-    });
   }
   // The reserve is work-conserving: a lane is held back only for a caller that is waiting now. With no waiting caller queued every
   // lane is open to normal jobs; with n waiting callers queued, up to n lanes (never more than the reserve) are held for them. A

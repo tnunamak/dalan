@@ -406,38 +406,6 @@ try {
     } finally {if(s.db.isOpen)s.db.close();}
   }
 
-  {
-    const profileFile=join(dir,'reserve-profile.json');
-    writeFileSync(profileFile,'{}');
-    const s=new Store(':memory:',{destinationProfileFile:profileFile});
-    try {
-      const [worker]=s.workers.workers.keys();
-      s.limits={...limits,workerCallerReserve:{[worker]:1},workerMaxClaims:{[worker]:CAP}};
-      for(let i=0;i<500;i++)submitWaiting(s,'waiting_'+i);
-      let loads=0,stats=0;
-      const stat=fs.statSync;
-      s.destinationProfile=()=>{loads++;return s.workers;};
-      const gate=()=>s.assertWorkerClaimSlot(worker,'waiting_0');
-      s.transaction(gate);
-      assert.equal(loads,1);
-      fs.statSync=(file,...args)=>{
-        if(file===profileFile)stats++;
-        return stat(file,...args);
-      };
-      try {
-        const samples=s.transaction(()=>Array.from({length:501},()=>{
-          const start=performance.now();
-          gate();
-          return performance.now()-start;
-        }));
-        assert.equal(stats,samples.length);
-        assert.equal(loads,1);
-        samples.sort((a,b)=>a-b);
-        pass(`500 waiting callers, median gate ${(samples[250]*1000).toFixed(1)} µs, one stat and zero profile loads per call`);
-      } finally {fs.statSync=stat;}
-    } finally {s.db.close();}
-  }
-
   // BEGIN reserve idle minutes fixture
   {
     // A worker with reserve 2 and no caller job for a simulated hour reports 60 idle minutes for that hour;
