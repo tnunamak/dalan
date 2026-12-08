@@ -6,8 +6,12 @@ import path from 'node:path';
 import {spawn,spawnSync} from 'node:child_process';
 import http from 'node:http';
 import {DatabaseSync} from 'node:sqlite';
+import {SOCKET_PATH_LIMIT} from '../src/admin-socket.mjs';
 
 const root=path.resolve(new URL('..',import.meta.url).pathname);
+// Linux's socket path limit is bytes, not characters, and the fixture adds
+// profile folders below HOME. Keep the randomized private root short on Linux.
+const catalogFixturePrefix=(platform=process.platform,tmp=os.tmpdir())=>path.join(platform==='linux'?'/tmp':tmp,'dc-');
 const packageVersion=JSON.parse(fs.readFileSync(new URL('../package.json',import.meta.url),'utf8')).version;
 // The parent fixture holds the tools that must survive an upgrade. The earlier notification alias is not among them: it was removed,
 // and `notify_owner` is the only notification tool.
@@ -27,15 +31,23 @@ const schemas=tools=>tools.map(({name,inputSchema})=>({name,inputSchema}));
 for(const [index,tool] of parentTools.entries())if(announced[tool.name])parentTools[index]=announced[tool.name](tool);
 const frozen=schemas(parentTools);
 
+test('Linux catalog fixtures do not inherit a long temporary directory',()=>{
+  const prefix=catalogFixturePrefix('linux','/fixture/'+ 'very-long-'.repeat(20));
+  const longest=path.join(prefix+'ABCDEF','without-t3-capability','.local/share/dot-bridge/admin.sock');
+  assert.ok(Buffer.byteLength(longest)<=107);
+});
+
 // This is an explicit opt-in upgrade: no claim is made that an unchanged install keeps T3 enabled.
 test('explicit T3 opt-in allows only announced schema changes; default refuses reverse control',{timeout:45000},async()=>{
- const scratch=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-catalog-')),running=new Set(),notices=[];
+ const scratch=fs.mkdtempSync(catalogFixturePrefix()),running=new Set(),notices=[];
  const ntfy=http.createServer(async(req,res)=>{let body='';for await(const chunk of req)body+=chunk;notices.push(body);res.end('ok');});
  await new Promise(resolve=>ntfy.listen(0,'127.0.0.1',resolve));
  const t3Stub=path.join(scratch,'t3code');
  fs.writeFileSync(t3Stub,'#!/usr/bin/env node\nrequire("fs").writeFileSync(require("path").join(process.env.HOME,"t3-called"),"called");process.exit(99);\n',{mode:0o755});
  const notice=(server,name,text)=>server.rpc('tools/call',{name,arguments:{text},_meta:{'dot-bridge/idempotencyKey':'upgrade-notice'}});
  async function start(codeRoot,home,profile,enable,extra={}) {
+  if(process.platform==='linux')assert.ok(Buffer.byteLength(path.join(home,'.local/share/dot-bridge/admin.sock'))<=SOCKET_PATH_LIMIT,
+    'Linux catalog fixture should fit the ordinary admin socket path without its production fallback');
   const env={HOME:home, DALAN_LEGACY_PROFILE: '1',PATH:process.env.PATH,NODE_ENV:'test',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_PORT:'0',DOT_BRIDGE_CATALOG_PROFILE:profile,DOT_BRIDGE_T3CODE_BIN:t3Stub,...extra};
   if(enable!==undefined)env[profile==='questions-v1'?'DOT_BRIDGE_ENABLE_T3_TOOLS':'DALAN_ENABLE_T3_TOOLS']=enable;
   const child=spawn(process.execPath,['src/server.mjs'],{cwd:codeRoot,env,stdio:['ignore','pipe','pipe']});running.add(child);
@@ -132,7 +144,7 @@ test('explicit T3 opt-in allows only announced schema changes; default refuses r
 
 test('invalid reverse-control values fail before serving',()=>{
  for(const value of ['yes','']) {
-  const home=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-bad-t3-'));
+  const home=fs.mkdtempSync(catalogFixturePrefix());
   try {
    const result=spawnSync(process.execPath,['src/server.mjs'],{cwd:root,env:{HOME:home,DALAN_LEGACY_PROFILE:'1',PATH:process.env.PATH,DALAN_PORT:'0',DALAN_ALLOW_INSECURE_PUBLIC:'1',DALAN_BIND_HOST:'127.0.0.1',DALAN_ENABLE_T3_TOOLS:value},encoding:'utf8',timeout:5000});
    assert.notEqual(result.status,0);assert.match(result.stderr,/DALAN_ENABLE_T3_TOOLS must be 0 or 1/);assert(!result.stdout.includes('MCP listening'));
