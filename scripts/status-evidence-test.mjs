@@ -75,9 +75,41 @@ function checkRewakeHops() {
   }
 }
 
-checkRewakeHops();
+function checkAdmissionEvidence() {
+  let fixtureNow = now;
+  const admissionStore = new Store(path.join(home, 'admission-fixture.db'), { now: () => fixtureNow });
+  try {
+    const measure = () => admissionStore.admissionEvidence('dot', 'read-only');
+    const unavailable = n => ({ n, p50_ms: null, p90_ms: null, insufficient_history: true });
+    const empty = measure();
+    const min = empty.min_samples;
+    assert.ok(min > 1, 'the fixture must exercise a positive below-threshold count');
+    assert.equal(empty.worker, 'dot');
+    assert.equal(empty.kind, 'read-only');
+    assert.deepEqual(empty.claimed, unavailable(0));
+    assert.deepEqual(empty.started, unavailable(0));
+    for (let i = 1; i <= min; i++) {
+      const id = `req_admission_fixture_${i}`;
+      const subject = 'subject-admission';
+      admissionStore.submit(assignment(id), { mode: 'none' }, null, 'fixture-admission-owner');
+      fixtureNow += i * 1000;
+      const claim = admissionStore.claim(id, 'admission-fixture', subject);
+      admissionStore.finish(id, claim.claim_id, 'completed', 'Synthetic receipt', 'No start observation', subject);
+      const observed = measure();
+      assert.deepEqual(observed.claimed, i < min ? unavailable(i) : {
+        n: min, p50_ms: Math.ceil(min * 0.5) * 1000,
+        p90_ms: Math.ceil(min * 0.9) * 1000, insufficient_history: false,
+      });
+      assert.deepEqual(observed.started, unavailable(0));
+      assert.equal(observed.censored.finished_unobserved_start, i);
+    }
+  } finally { admissionStore.db.close(); }
+  console.log('PASS admission claim evidence: zero, below threshold, exact minimum, and no fabricated start samples');
+}
 
 try {
+  checkRewakeHops();
+  checkAdmissionEvidence();
   await mkdir(path.dirname(socket), { recursive: true, mode: 0o700 });
   // A pre-bridge Guardian report need not have a claim row.
   store.submit(assignment('req_denied_fixture'), { mode: 'none' }, null, 'owner-denied');
