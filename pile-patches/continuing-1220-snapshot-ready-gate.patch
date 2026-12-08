@@ -1,0 +1,81 @@
+diff --git a/scripts/continuing-attachment-wire.test.mjs b/scripts/continuing-attachment-wire.test.mjs
+index 910e3f3..d6bebb7 100644
+--- a/scripts/continuing-attachment-wire.test.mjs
++++ b/scripts/continuing-attachment-wire.test.mjs
+@@ -152,3 +152,31 @@ test('runtime lists unqualified attached jobs as blocked and creates no lease, w
+   assert.throws(()=>store.resume(ordinary,'fixture subject'),/attachment_recipient_unavailable/);
+   assert.equal(store.get(ordinary).claim.epoch,grant.epoch);
+ });
++
++test('a withheld binding invalidates an existing reservation and stale wake without hiding ordinary work',t=>{
++  const folder=fs.mkdtempSync(path.join(os.tmpdir(),'attached-wake-fixture-'));
++  const store=new Store(path.join(folder,'bridge.db'));
++  t.after(()=>{store.db.close();fs.rmSync(folder,{recursive:true,force:true});});
++  const sub='fixture_subscription',attached='fixture_withheld',ordinary='fixture_ordinary';
++  const expiry=new Date(store.nowMs()+60_000).toISOString();
++  store.subscribe(sub,'http://127.0.0.1/hook','fixture-secret',expiry);
++  const submit=request_id=>store.submit({schema_version:1,request_id,brief:'Inert fixture work',inputs:[],
++    expected_output:'One result',execution_scope:'read-only'},{mode:'none'},null,'fixture owner');
++  submit(attached);
++  store.db.prepare('INSERT OR REPLACE INTO admission_reservations(worker,request_id,subscription_id,issued_at,expires_at,boot_id,monotonic_deadline_ms) VALUES(?,?,?,?,?,?,?)')
++    .run('dot',attached,sub,store.stamp(),expiry,store.leaseBootId,store.monotonicDeadlineFor(Date.parse(expiry)));
++  assert.equal(store.admissionReservation('dot')?.request_id,attached);
++  const stale=store.db.prepare("SELECT id FROM notifications WHERE request_id=? AND wake_kind='submit'").get(attached).id;
++  store.db.prepare('INSERT INTO local_attachment_bindings(work,identity,binding) VALUES(?,?,?)').run(attached,'fixture marker','{}');
++  assert.equal(store.admissionReservation('dot'),null);
++  assert.equal(store.startAttempt(stale),null);
++  assert.equal(store.listPending('dot').find(x=>x.request_id===attached)?.block_reason,'attachment_recipient_unavailable');
++  assert.equal(store.laneState('local-principal').queued,0);
++  assert.equal(store.batchClaimRoom('local-principal','dot',6,6).ready.length,0);
++  assert.deepEqual(store.rewakeCandidates(sub),[]);
++  submit(ordinary);
++  assert.equal(store.laneState('local-principal').queued,1);
++  assert.deepEqual(store.rewakeCandidates(sub).map(x=>x.request_id),[ordinary]);
++  assert.deepEqual(store.batchClaimRoom('local-principal','dot',6,6).ready.map(x=>x.request_id),[ordinary]);
++  assert.ok(store.claim(ordinary,'dot','local-principal',6).claim_id);
++});
+diff --git a/src/store.mjs b/src/store.mjs
+index e0a4297..67136f5 100644
+--- a/src/store.mjs
++++ b/src/store.mjs
+@@ -1480,7 +1480,7 @@ export class Store {
+     const reservation=this.db.prepare(`SELECT r.* FROM admission_reservations r JOIN assignments a USING(request_id)
+       WHERE r.worker=? AND a.target_worker=r.worker AND a.status='queued'
+         AND r.issued_at<=? AND r.expires_at>? AND ${live(this.nowMs())}`).get(worker,now,now);
+-    if(!reservation||reservation.boot_id!==this.leaseBootId) return null;
++    if(!reservation||hasLocalAttachment(this.db,reservation.request_id)||reservation.boot_id!==this.leaseBootId) return null;
+     if(reservation.boot_id!==null&&!(reservation.monotonic_deadline_ms>this.monotonicNow())) return null;
+     const sub=this.db.prepare('SELECT * FROM subscriptions WHERE id=?').get(reservation.subscription_id);
+     return this.admissionSubscriptionReady(sub)?reservation:null;
+@@ -2179,7 +2179,8 @@ export class Store {
+   }
+   queueEvent(id, sub, force=false, title=null, wakeKind='submit', names=id) {
+     sub=this.db.prepare('SELECT * FROM subscriptions WHERE id=?').get(sub.id);
+-    if(!this.subscriptionActive(sub)||!this.mayAct(sub.worker,id)) return null;
++    if(!this.subscriptionActive(sub)||!this.mayAct(sub.worker,id)||hasLocalAttachment(this.db,id)||
++      (names!==id&&hasLocalAttachment(this.db,names))) return null;
+     // Only assignment wakes (submit, rewake) dedupe: an owner-note event for the item never stands in for one.
+     const existing=this.db.prepare("SELECT id,state FROM notifications WHERE request_id=? AND subscription_id=? AND wake_kind IN ('submit','rewake') AND state IN ('pending','sending','failed','delivered') ORDER BY created_at DESC, rowid DESC LIMIT 1").get(id,sub.id);
+     if (existing && (!force || existing.state!=='delivered')) return existing.id;
+@@ -2750,7 +2751,8 @@ export class Store {
+     const denied=new Set(this.deniedQueued(sub.worker).map(d=>d.request_id));
+     const reservedId=this.admissionReservation(sub.worker)?.request_id;
+     return this.queuedRows().filter(row=>{
+-      if(!this.mayAct(sub.worker,row.request_id)||denied.has(row.request_id)||this.uncertainDeliveries(row.request_id)) return false;
++      if(hasLocalAttachment(this.db,row.request_id)||!this.mayAct(sub.worker,row.request_id)||
++        denied.has(row.request_id)||this.uncertainDeliveries(row.request_id)) return false;
+       const event=latest.get(row.request_id,subscriptionId);
+       if(event?.state==='suppressed'&&/^HTTP 41[03]$/.test(event.last_error??'')) return false;
+       if(this.queuedAgeMs(row.queued_at,now,breaks)<windowMs) return true;
+@@ -4241,6 +4243,11 @@ export class Store {
+       this.db.prepare("UPDATE notifications SET state='suppressed',last_error='protocol retention expired' WHERE id=?").run(id);return null;
+     }
+     if(row.kind==='event'&&(row.wake_kind==='submit'||row.wake_kind==='rewake')) {
++      const named=this.db.prepare("SELECT CASE WHEN json_valid(?) THEN json_extract(?,'$.data.request_id') END AS id").get(row.body,row.body).id;
++      if(hasLocalAttachment(this.db,row.request_id)||(typeof named==='string'&&named!==row.request_id&&hasLocalAttachment(this.db,named))) {
++        this.db.prepare("UPDATE notifications SET state='suppressed',last_error='attachment recipient unavailable' WHERE id=?").run(id);
++        return null;
++      }
+       const blocked=this.db.prepare(`SELECT 1 FROM pr_claim_blocks
+         WHERE request_id IN (?1,CASE WHEN json_valid(?2) THEN json_extract(?2,'$.data.request_id') END)`).get(row.request_id,row.body);
+       if(blocked) {

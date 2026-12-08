@@ -1,0 +1,407 @@
+diff --git a/scripts/owner-report-artifact-e2e.mjs b/scripts/owner-report-artifact-e2e.mjs
+index 32661c6..33d34a7 100644
+--- a/scripts/owner-report-artifact-e2e.mjs
++++ b/scripts/owner-report-artifact-e2e.mjs
+@@ -51,7 +51,7 @@ try {
+   assert(JSON.parse(ownerReportArtifactBytes(prepared).toString()),'a returned byte copy cannot mutate prepared storage bytes');
+   const rawRef=workspace.saveArtifact(rawId,rawClaim.claim_id,'owner-report',prepared);
+   const rawSaved=JSON.parse(workspace.artifact(rawRef.artifact_id,rawId).bytes.toString());
+-  assert.equal(rawSaved.result,'[redacted secret]','structured writer must still redact raw string values');
++  assert.equal(rawSaved.result,secret,'trusted owner-only artifact preserves exact report text');
+   assert.throws(()=>prepareOwnerReportArtifact({...rawDoc,extra:secret}),/invalid owner report artifact document/);
+   const ordinaryRef=workspace.saveArtifact(rawId,rawClaim.claim_id,'check-output',Buffer.from(secret));
+   assert.equal(workspace.artifact(ordinaryRef.artifact_id,rawId).bytes.toString(),'[redacted secret]','other text artifacts retain existing redaction');
+@@ -69,16 +69,10 @@ try {
+       onRollback=>({owner_report_artifact:captureOwnerReportArtifact(store,workspace,{requestId,claimId:grant.claim_id,outcome:'completed',summary,result,onRollback})}));
+     const ref=store.get(requestId).report.workspace_evidence.owner_report_artifact;
+     const doc=JSON.parse(workspace.artifact(ref.artifact_id,requestId).bytes.toString());
+-    // The report is split-checked as one record: fragments that join into armor or URL userinfo across fields are
+-    // masked; a field that is complete on its own is masked on its own.
+-    if(label==='nested') {
+-      assert.equal(doc.summary,summary);assert.equal(doc.result,result);
+-      assert.deepEqual(doc.progress.map(row=>row.text),notes.map(note=>redactSecrets(note).text));
+-    } else {
+-      const fields=[doc.summary,doc.result,...doc.progress.map(row=>row.text)];
+-      for(const piece of [summary,result,...notes]) if(piece.startsWith(dash)||piece.startsWith('PRIVATE')||piece.includes('abcdef')) assert(!fields.includes(piece),`${label}: split fragment kept: ${piece}`);
+-      assert(doc.progress.every(row=>row.at!=='[redacted secret]'),'bridge timestamps stay readable');
+-    }
++    assert.equal(doc.summary,summary);
++    assert.equal(doc.result,result);
++    assert.deepEqual(doc.progress.map(row=>row.text),notes);
++    assert(doc.progress.every(row=>typeof row.at==='string'),'bridge timestamps stay readable');
+   }
+   const receipt=store.finish(id,claim.claim_id,'completed','short summary','short result',subject,null,'dot',null,
+     onRollback=>({owner_report_artifact:captureOwnerReportArtifact(store,workspace,{requestId:id,claimId:claim.claim_id,outcome:'completed',summary:'short summary',result:'short result',onRollback})}));
+@@ -92,7 +86,7 @@ try {
+   const document=JSON.parse(archive.bytes.toString());
+   assert.equal(document.format,'dalan-owner-report');
+   assert.equal(document.summary,'short summary');assert.equal(document.result,'short result');
+-  assert.deepEqual(document.progress.map(note=>note.text),[first.replace(/ghp_[A-Za-z0-9]{20,}/,'[redacted secret]'),second]);
++  assert.deepEqual(document.progress.map(note=>note.text),[first,second]);
+   assert.equal(store.db.prepare("SELECT count(*) n FROM artifacts WHERE request_id=? AND kind='owner-report'").get(id).n,1);
+   assert(OWNER_REPORT_ARTIFACT_LIMIT===8*1024*1024);
+   const replay=store.finish(id,claim.claim_id,'completed','short summary','short result',subject,null,'dot');
+@@ -204,7 +198,7 @@ try {
+     const fetched=await download();assert.equal(fetched.status,200);const bytes=fetched.bytes,document=JSON.parse(bytes.toString());
+     assert.equal(bytes.length,archiveRef.size);assert.equal(createHash('sha256').update(bytes).digest('hex'),archiveRef.sha256);
+     assert.equal(document.summary,'Short investigation summary');assert.equal(document.result,'Short final result');
+-    assert.deepEqual(document.progress.map(note=>note.text),[part1,part2.replace(/ghp_[A-Za-z0-9]{20,}/,'[redacted secret]')]);
++    assert.deepEqual(document.progress.map(note=>note.text),[part1,part2]);
+     assert(!bytes.toString().includes(canaryToken),'secret canary leaked');
+     await stop();await start();
+     const replay=await call('finish',{request_id:httpId,claim_id:claimed.claim_id,outcome:'completed',summary:'Short investigation summary',result:'Short final result'});
+@@ -235,13 +229,10 @@ try {
+     const splitRef=JSON.parse(splitGet.bytes.toString()).artifacts.find(row=>row.kind==='owner-report');
+     const splitDownload=await admin(`/artifact?id=${splitRef.id}`,httpOwner);assert.equal(splitDownload.status,200);
+     const splitDoc=JSON.parse(splitDownload.bytes.toString());
+-    // The archive is split-checked as one record: URL userinfo split between summary and result, and armor split
+-    // between progress notes, are masked.
+-    assert.equal(splitDoc.summary,'[redacted secret]');assert.equal(splitDoc.result,'[redacted secret]');
+-    const archived=splitDoc.progress.map(row=>row.text);
+-    assert(!archived.includes(longOpen)&&!archived.includes(longClose),`split armor fragments kept: ${JSON.stringify(archived)}`);
+-    assert.equal(archived.length,5);
+-    assert(splitDoc.progress.every(row=>!row.text.includes(nestedArmorBody)),'archived nested armor body must be absent');
++    assert.equal(splitDoc.summary,splitSummary);
++    assert.equal(splitDoc.result,splitResult);
++    assert.deepEqual(splitDoc.progress.map(row=>row.text),[longOpen,longClose,oldNestedNote,nestedArmorNote,nestedNote]);
++    assert.notEqual((await admin(`/artifact?id=${splitRef.id}`,'wrong-owner-token')).status,200);
+     console.log('PASS HTTP read-only finish, owner-only archive/download, worker exclusion and restart replay');
+   } finally {await stop();await new Promise(resolve=>jwks.close(resolve));}
+   console.log('PASS owner report archive bytes, ordering, digest, metadata and single-row storage');
+diff --git a/scripts/owner-report-credential-mask-test.mjs b/scripts/owner-report-credential-mask-test.mjs
+index 84d2815..3f77580 100644
+--- a/scripts/owner-report-credential-mask-test.mjs
++++ b/scripts/owner-report-credential-mask-test.mjs
+@@ -1,5 +1,4 @@
+-// A worker can put a credential-shaped string in its finish report. The owner reads it masked over HTTP; the
+-// database keeps the exact text so a retried finish with the same body is still the same finish.
++// Exact replay is private to the original owner; the worker view is still masked. Fixture values are synthetic.
+ import assert from 'node:assert/strict';
+ import { DotBridgeAdapter } from './conformance/adapter-dot-bridge.mjs';
+ 
+@@ -17,11 +16,17 @@ try {
+   const stored = adapter.q('SELECT summary,result FROM reports WHERE request_id=?', id)[0];
+   assert.ok(stored.result.includes(TOKEN), 'the database keeps the exact text');
+   const got = ok(await adapter.admin('GET', `/get?id=${id}&peek=1`, undefined, owner));
+-  assert.ok(!JSON.stringify(got).includes(TOKEN), 'owner get leaks the token');
+-  assert.ok(got.report.result.includes('the key is '), 'the rest of the text is kept');
++  assert.equal(got.report.result,finish.result);
++  assert.equal(got.report.summary,finish.summary);
++  assert.equal(got.owner_report_exact,true);
++  const worker=ok(await adapter.mcp('W1','get',{request_id:id}));
++  assert.ok(!JSON.stringify(worker).includes(TOKEN),'worker get must not expose exact owner report');
+   const waited = ok(await adapter.admin('GET', `/wait?id=${id}&timeout=1&peek=1`, undefined, owner));
+-  assert.ok(!JSON.stringify(waited).includes(TOKEN), 'owner wait leaks the token');
++  assert.equal(waited.report_summary,finish.summary);
++  assert.equal(waited.report_result,finish.result);
++  const wrong=await adapter.admin('GET', `/get?id=${id}&peek=1`,undefined,'wrong-owner-token');
++  assert.ok(!JSON.stringify(wrong).includes(TOKEN),'wrong owner cannot read exact report');
+   const again = await adapter.mcp('W1', 'finish', finish);
+   assert.equal(again.error, undefined, 'a retried finish with the same body is still recognised');
+-  console.log('owner report credential mask: ok');
++  console.log('owner report exact replay and worker masking: ok');
+ } finally { await adapter.close(); }
+diff --git a/src/mcp-stdio.mjs b/src/mcp-stdio.mjs
+index 26e465d..6d6a4d2 100644
+--- a/src/mcp-stdio.mjs
++++ b/src/mcp-stdio.mjs
+@@ -9,6 +9,8 @@ import os from 'node:os';
+ import path from 'node:path';
+ import { redactOutput, redactSinkText } from './redaction.mjs';
+ import { safeDiagnostic } from './diagnostic.mjs';
++import { encodeRequesterResult } from './owner-report-return.mjs';
++import { OWNER_REPORT_ARTIFACT_LIMIT } from './owner-report-artifact.mjs';
+ import { failureTypes } from './failure-type.mjs';
+ import { MAX_ANSWER_BYTES } from './answer-journal.mjs';
+ import { adminRequest } from './acp-bridge.mjs';
+@@ -205,18 +207,28 @@ export function cliError(run, label) {
+   return { isError: true, message: `${label} failed${exit}: ${safeDiagnostic((run.stderr || run.stdout).trim(), 4000) || 'no output'}` };
+ }
+ 
+-function capped(value) {
+-  const text = JSON.stringify(redactOutput(value));
+-  if (Buffer.byteLength(text) <= RESULT_CAP_BYTES) return { text, structured: JSON.parse(text) };
++function capped(value,allowOwnerExact=false,ownerHistory=false) {
++  const rowHistory=ownerHistory&&allowOwnerExact&&Array.isArray(value?.work);
++  const ownerExact=allowOwnerExact&&(value?.owner_report_exact===true||
++    rowHistory&&value.work.some(row=>row?.owner_report_exact===true));
++  const text = rowHistory
++    ? JSON.stringify({...redactOutput({...value,work:[]}),work:value.work.map(row=>JSON.parse(encodeRequesterResult(row,true)))})
++    : encodeRequesterResult(value,ownerExact);
++  const cap=ownerExact?OWNER_REPORT_ARTIFACT_LIMIT:RESULT_CAP_BYTES;
++  if (Buffer.byteLength(text) <= cap) return { text, structured: JSON.parse(text) };
++  if(ownerExact) {
++    const hint={error:'Owner report exceeds the MCP frame limit. Use the verified owner CLI or the sealed owner report artifact.'};
++    return {text:JSON.stringify(hint),structured:hint};
++  }
+   const cut = Buffer.from(text).subarray(0, RESULT_CAP_BYTES).toString('utf8').replace(/�$/, '');
+   // The note is part of the frame the client sees, so it is redacted too.
+   return { text: `${cut}\n${redactSinkText(`[truncated: output was ${Buffer.byteLength(text)} bytes, cap is ${RESULT_CAP_BYTES}. Read the rest with \`dalan get ${value.request_id ?? 'REQUEST_ID'} --json\` or fetch artifacts with \`dalan artifact\`.]`)}` };
+ }
+ 
+ // The one exit for tool results: every message and value is redacted, success or error.
+-const asResult = ({ isError, value, message }) => {
++const asResult = ({ isError, value, message, allowOwnerExact=false, ownerHistory=false }) => {
+   if (message !== undefined) return { content: [{ type: 'text', text: redactSinkText(message) }], isError: true };
+-  const { text, structured } = capped(value);
++  const { text, structured } = capped(value,allowOwnerExact,ownerHistory);
+   return { content: [{ type: 'text', text }], ...(structured && typeof structured === 'object' ? { structuredContent: structured } : {}), ...(isError ? { isError: true } : {}) };
+ };
+ 
+@@ -302,9 +314,9 @@ const handlers = {
+     const run = await runCli(['wait', args.request_id, '--timeout', String(Math.max(1, seconds))], { timeoutMs: (seconds + 30) * 1000 });
+     // wait exits 3, 4, 5 and 124 for non-finished states; the JSON on stdout is the state, not a failure.
+     const value = run.code === null ? undefined : parseJson(run.stdout);
+-    return value !== undefined ? asResult({ value }) : asResult(cliError(run, 'wait'));
++    return value !== undefined ? asResult({ value,allowOwnerExact:true }) : asResult(cliError(run, 'wait'));
+   },
+-  async dalan_result(args) { return asResult(await readJob(args.request_id)); },
++  async dalan_result(args) { return asResult({...await readJob(args.request_id),allowOwnerExact:true}); },
+   async dalan_questions(args) { return asResult(await readQuestions(args.id)); },
+   async dalan_answer(args) {
+     if (!args.text.trim()) throw fail('answer text must not be blank');
+@@ -419,13 +431,16 @@ export function createRequesterWorkRoute({call, credential, capture, remember})
+         }
+         return asResult({value:{...pick(reply,['subagent_id','request_id','status','duplicate','admission']),...receiptStatus(a.request_id,token)}});
+       }
+-      if(name==='dalan_work_recover'&&args.request_id===undefined) return asResult({value:await history(handle,token,args.after)});
++      if(name==='dalan_work_recover'&&args.request_id===undefined) {
++        const result=await history(handle,token,args.after);
++        return asResult({value:result,allowOwnerExact:true,ownerHistory:true});
++      }
+       const work=args.request_id, suffix='?id='+esc(work);
+       if(name==='dalan_work_recover') {
+         const result=await send('/get'+suffix+'&peek=1',token);
+         if(result?.request_id!==work||result.subagent_id!==handle)
+           throw unavailable('work_receipt_unconfirmed','The owner reply did not identify the original request and subagent.');
+-        return asResult({value:{...pick(result,['request_id','status','report','offer','worker_runs','checks','artifacts']),
++        return asResult({allowOwnerExact:true,value:{...pick(result,['request_id','status','report','progress','offer','worker_runs','checks','artifacts','owner_report_exact']),
+           subagent_id:handle,...receiptStatus(work,token)}});
+       }
+       if(name==='dalan_work_questions') return asResult({value:await send('/questions'+suffix,token)});
+diff --git a/src/owner-report-artifact.mjs b/src/owner-report-artifact.mjs
+index 641ea71..404d485 100644
+--- a/src/owner-report-artifact.mjs
++++ b/src/owner-report-artifact.mjs
+@@ -1,14 +1,12 @@
+ import fs from 'node:fs';
+ import path from 'node:path';
+ import {createHash,randomUUID} from 'node:crypto';
+-import {redactSinkText,splitFields} from './redaction.mjs';
+ 
+ export const OWNER_REPORT_ARTIFACT_LIMIT=8*1024*1024;
+-const clean=value=>redactSinkText(value);
+ 
+ const preparedReports=new WeakMap();
+-// Preparing a document performs redaction exactly once. Storage accepts only
+-// this process-local capability, not arbitrary bytes claiming to be prepared.
++// Preparing the exact owner-only document returns a process-local capability.
++// It is not an external delivery format and is never served before owner auth.
+ // New documents carry the neutral id; the original id is still accepted so documents written earlier stay valid.
+ export const ownerReportFormat='dalan-owner-report';
+ const ownerReportFormats=[ownerReportFormat,'dot-bridge-owner-report'];
+@@ -19,14 +17,10 @@ export function prepareOwnerReportArtifact(doc) {
+   if(!closed(doc,['format','version','summary','result','progress'])||!ownerReportFormats.includes(doc.format)||doc.version!==1||
+     typeof doc.summary!=='string'||typeof doc.result!=='string'||!Array.isArray(doc.progress))invalid();
+   for(const row of doc.progress) if(!closed(row,['sequence','at','text'])||!Number.isSafeInteger(row.sequence)||row.sequence<1||typeof row.at!=='string'||typeof row.text!=='string')invalid();
+-  // A report whose raw text is already over the limit is refused before the split check, which reads all of it.
++  // Bound the authenticated archive without applying a log preview limit to prose.
+   const rawTexts=[doc.summary,doc.result,...doc.progress.flatMap(row=>[row.at,row.text])];
+   if(rawTexts.reduce((n,text)=>n+Buffer.byteLength(text),0)>OWNER_REPORT_ARTIFACT_LIMIT)throw new Error('owner report artifact exceeds 8 MiB');
+-  // One split check over every text the worker wrote: a credential split between summary, result and progress is
+-  // masked. Timestamps come from the bridge and take no part.
+-  const [summary,result,...texts]=splitFields([doc.summary,doc.result,...doc.progress.map(row=>row.text)]).map(clean);
+-  const progress=doc.progress.map((row,i)=>({sequence:row.sequence,at:clean(row.at),text:texts[i]}));
+-  const encoded=Buffer.from(JSON.stringify({format:doc.format,version:doc.version,summary,result,progress})+'\n');
++  const encoded=Buffer.from(JSON.stringify({format:doc.format,version:doc.version,summary:doc.summary,result:doc.result,progress:doc.progress})+'\n');
+   if(encoded.length>OWNER_REPORT_ARTIFACT_LIMIT)throw new Error('owner report artifact exceeds 8 MiB');
+   const prepared=Object.freeze({size:encoded.length,sha256:createHash('sha256').update(encoded).digest('hex')});
+   preparedReports.set(prepared,encoded);
+diff --git a/src/server.mjs b/src/server.mjs
+index 330dc34..688c55e 100644
+--- a/src/server.mjs
++++ b/src/server.mjs
+@@ -28,6 +28,7 @@ import { redactOutput, redactSinkText, redactLogEntry, registerSecret } from './
+ import { isCrash, safeDiagnostic } from './diagnostic.mjs';
+ import { Workspace, NOT_IDENTIFIED, pinnedScopedSource, SCOPED_SOURCE_MAX_BYTES } from './workspace.mjs';
+ import { captureOwnerReportArtifact } from './owner-report-artifact.mjs';
++import { ownerReportProjection, isExactOwnerArtifact } from './owner-report-return.mjs';
+ import { loadBackgroundMaxInFlight, loadMainThreadIds, t3ReadToolsOff } from './limits.mjs';
+ import { parseDelivery } from './delivery.mjs';
+ import { createDestinations } from './destinations/index.mjs';
+@@ -481,11 +482,9 @@ function repositoryReadScope(assignment) {
+     :{scope_paths:assignment.scope_paths};
+   return {repository_scope:{github_repo,base_sha,...(head_sha?{head_sha}:{}),...scope,...(input_patch?{includes_local_patch:true}:{})}};
+ }
+-function maskedForOwner(response) {
+-  const out={...response};
+-  if(out.report) out.report={...out.report,summary:maskText(out.report.summary),result:maskText(out.report.result)};
++function projectedOwnerRead(response,exactOwner=false) {
++  const out=ownerReportProjection(response,exactOwner);
+   if(out.late_evidence) out.late_evidence={...out.late_evidence,summary:maskText(out.late_evidence.summary)};
+-  if(Array.isArray(out.progress)) out.progress=out.progress.map(row=>({...row,note:maskText(row.note)}));
+   if(out.claim?.activity) out.claim={...out.claim,activity:{...out.claim.activity,last_tool_error:maskText(out.claim.activity.last_tool_error)}};
+   return out;
+ }
+@@ -823,9 +822,10 @@ function waitSummary(requestId, attention=null) {
+   if(body?.break_id) return breakWaitReply(body.break_id,body.request_ids,note);
+   const status=row.status==='finished'?'finished':row.status==='cancelled'?'cancelled':/^\s*QUESTION:/im.test(note??'')?'question':'blocker';
+   const failure=store.failureFields(requestId);
++  // Only /wait registers these response handles, after exact owner auth.
+   const refusal=status==='finished'&&row.report?.outcome===PROVIDER_REFUSAL
+-    ? {outcome:PROVIDER_REFUSAL,report_result:maskText(row.report.result)}:{};
+-  return {status,...refusal,report_summary:maskText(row.report?.summary??null),blocker_text:maskText(note),artifact_ids:artifactIdsFor(requestId,row.report),...(status==='cancelled'&&row.cancelled_reason?{cancelled_reason:row.cancelled_reason}:{}),failure_type:failure.failure_type,failure_type_source:failure.failure_type_source,...(failure.failure_type==='expired'?{expired:true}:{})};
++    ? {outcome:PROVIDER_REFUSAL,report_result:row.report.result}:{};
++  return {status,...refusal,owner_report_exact:true,report_summary:row.report?.summary??null,blocker_text:note,artifact_ids:artifactIdsFor(requestId,row.report),...(status==='cancelled'&&row.cancelled_reason?{cancelled_reason:row.cancelled_reason}:{}),failure_type:failure.failure_type,failure_type_source:failure.failure_type_source,...(failure.failure_type==='expired'?{expired:true}:{})};
+ }
+ function notifyAttachedWaiter(requestId) {
+   const waiter=waiters.get(requestId);
+@@ -1927,17 +1927,18 @@ const adminServer=http.createServer(async(req,res)=>{
+       res.setHeader('Cache-Control','no-store');
+       const history=store.subagentHistory(url.searchParams.get('id'),req.headers['x-owner-capability'],
+         Number(url.searchParams.get('after')??0),Number(url.searchParams.get('limit')??30));
+-      return json(res,200,{...history,work:history.work.map(maskedForOwner)});
++      return json(res,200,{...history,work:history.work.map(item=>projectedOwnerRead(item,true))});
+     }
+     if(url.pathname==='/get') {
+       const requestId=id(url.searchParams.get('id'));
+       if(!store.hasAssignment(requestId)&&!store.pullQueue.row(requestId)) return json(res,200,{kind:'message',message:store.getMessage(requestId)});
+-      if(req.headers['x-operator-key']!==undefined && /^acp-[a-f0-9]{24}(?:_r[2-6])?$/.test(requestId)) adminOperator(req);
++      const operatorOnly=req.headers['x-operator-key']!==undefined && /^acp-[a-f0-9]{24}(?:_r[2-6])?$/.test(requestId);
++      if(operatorOnly) adminOperator(req);
+       else adminOwner(req,requestId);
+       store.assertProtocolAvailable(requestId);
+       store.recordFetched(requestId);
+       // Read before recording consumption: the response then matches a peek read, which records no consumption.
+-      const got=maskedForOwner(withAvailableChecks(store.get(requestId)));
++      const got=projectedOwnerRead(withAvailableChecks(store.get(requestId)),!operatorOnly);
+       Object.assign(got,repositoryReadScope(got.assignment));
+       const membership=store.db.prepare('SELECT subagent_id FROM continuing_subagent_jobs WHERE request_id=?').get(requestId);
+       if(membership)got.subagent_id=membership.subagent_id;
+@@ -1962,10 +1963,12 @@ const adminServer=http.createServer(async(req,res)=>{
+       const row=store.db.prepare('SELECT request_id FROM artifacts WHERE id=? AND sealed=1').get(artifactId);
+       if(!row) throw new Error('artifact not found');
+       adminOwner(req,row.request_id);
+-      if(store.get(row.request_id).assignment.paged_read_scope===true) throw new Error('paged read scope does not support artifacts');
++      const ownerRow=store.get(row.request_id);
++      if(ownerRow.assignment.paged_read_scope===true) throw new Error('paged read scope does not support artifacts');
+       const artifact=(workspace||new Workspace(store,false)).artifact(artifactId,row.request_id);
+       try {
+-        guardArtifactDownload({id:artifactId,requestId:row.request_id,sha256:artifact.row.sha256,bytes:artifact.bytes});
++        if(!isExactOwnerArtifact(artifact.row,ownerRow.report,artifact.bytes))
++          guardArtifactDownload({id:artifactId,requestId:row.request_id,sha256:artifact.row.sha256,bytes:artifact.bytes});
+       } catch(error) {
+         if(error.code==='artifact_secret_content') return json(res,422,{code:error.code,error:error.message});
+         throw error;
+diff --git a/src/owner-report-return.mjs b/src/owner-report-return.mjs
+new file mode 100644
+index 0000000..73c60c2
+--- /dev/null
++++ b/src/owner-report-return.mjs
+@@ -0,0 +1,52 @@
++import { createHash } from 'node:crypto';
++import { redactOutput } from './redaction.mjs';
++
++// Call only from operations that already proved exact owner authority. The
++// server-generated marker is about this response, not data inside a report.
++export function ownerReportProjection(row, exactOwner = false) {
++  const out={...row};
++  delete out.owner_report_exact;
++  if(out.report&&!exactOwner)out.report={...out.report,summary:redactOutput(out.report.summary),result:redactOutput(out.report.result)};
++  if(Array.isArray(out.progress)&&!exactOwner)out.progress=out.progress.map(item=>({...item,note:redactOutput(item.note)}));
++  if(exactOwner&&(out.report||out.progress?.length))out.owner_report_exact=true;
++  return out;
++}
++
++// Only the selected prose is exempted; all surrounding fields use the ordinary
++// protection. Callers must independently know this was an owner-read operation.
++export function encodeRequesterResult(value, allowOwnerExact = false) {
++  if(!allowOwnerExact||value?.owner_report_exact!==true)return JSON.stringify(redactOutput(value));
++  const prose={};
++  const rest={...value};
++  for(const k of ['report_summary','report_result','blocker_text']) if(typeof rest[k]==='string') {
++    prose[k]=rest[k];delete rest[k];
++  }
++  const fields={};
++  if(rest.report) {
++    rest.report={...rest.report};
++    for(const k of ['summary','result'])if(typeof rest.report[k]==='string') {
++      fields[k]=rest.report[k];delete rest.report[k];
++    }
++  }
++  const notes=[];
++  if(Array.isArray(rest.progress))rest.progress=rest.progress.map((entry,i)=>{
++    if(typeof entry?.note!=='string')return entry;
++    const {note,...metadata}=entry;notes[i]=note;return metadata;
++  });
++  const clean=redactOutput(rest);
++  Object.assign(clean,prose);
++  if(clean.report)Object.assign(clean.report,fields);
++  if(Array.isArray(clean.progress))clean.progress.forEach((entry,i)=>{if(Object.hasOwn(notes,i))entry.note=notes[i];});
++  return JSON.stringify(clean);
++}
++
++// A worker upload cannot acquire this exemption by naming an artifact or
++// placing similarly shaped data in its result. The trusted finish transaction
++// binds the generated id and digest into the authoritative report snapshot.
++export function isExactOwnerArtifact(row,report,bytes) {
++  const ref=report?.workspace_evidence?.owner_report_artifact;
++  return row?.kind==='owner-report'&&report?.request_id===row.request_id&&
++    ref?.kind==='owner-report'&&ref.artifact_id===row.id&&ref.sha256===row.sha256&&
++    ref.size===row.size&&bytes.length===row.size&&
++    createHash('sha256').update(bytes).digest('hex')===ref.sha256;
++}
+diff --git a/src/owner-report-return.test.mjs b/src/owner-report-return.test.mjs
+new file mode 100644
+index 0000000..339c3ca
+--- /dev/null
++++ b/src/owner-report-return.test.mjs
+@@ -0,0 +1,48 @@
++import assert from 'node:assert/strict';
++import {test} from 'node:test';
++import {captureOwnerReportArtifact,ownerReportArtifactBytes,prepareOwnerReportArtifact} from './owner-report-artifact.mjs';
++const fixture=('Public documentation for a queue. Path-like text is not input.\r\n').repeat(405)+'End of report.\n';
++test('sealed owner report keeps a long answer and original note exactly',()=>{
++  const summary='Public documentation fixture';
++  const progress=[{sequence:1,at:'2026-12-05T00:00:00.000Z',text:'Inert [example annotation] and literal blank line\r\n\r\n'}];
++  const doc={format:'dalan-owner-report',version:1,summary,result:fixture,progress};
++  const bytes=ownerReportArtifactBytes(prepareOwnerReportArtifact(doc));
++  assert.equal(JSON.parse(bytes).result,fixture);
++  assert.deepEqual(bytes,Buffer.from(JSON.stringify(doc)+'\n'));
++});
++
++import {createHash} from 'node:crypto';
++import {ownerReportProjection,encodeRequesterResult,isExactOwnerArtifact} from './owner-report-return.mjs';
++
++test('requester formatter keeps only exact-owner prose and only with independent authorization',()=>{
++  const canary='ghp_'+'Q'.repeat(36);
++  const result=fixture.repeat(2)+canary;
++  const note=' leading\r\n'+canary+'\n\n';
++  const row={request_id:'job',report:{result,summary:'summary '+canary,unrelated:canary},progress:[{sequence:2,note}],unrelated:canary,owner_report_exact:true};
++  const owner=ownerReportProjection(row,true);
++  const exact=JSON.parse(encodeRequesterResult(owner,true));
++  assert.equal(exact.report.result,result);
++  assert.equal(exact.report.summary,row.report.summary);
++  assert.equal(exact.progress[0].note,note);
++  assert(!exact.unrelated.includes(canary));
++  assert(!exact.report.unrelated.includes(canary));
++  assert(!encodeRequesterResult(owner,false).includes(canary));
++  const generic=ownerReportProjection(row,false);
++  assert.equal(generic.owner_report_exact,undefined);
++  assert(!encodeRequesterResult(generic,true).includes(canary));
++  const waited=JSON.parse(encodeRequesterResult({owner_report_exact:true,report_result:result,blocker_text:note,notice:canary},true));
++  assert.equal(waited.report_result,result);
++  assert.equal(waited.blocker_text,note);
++  assert(!waited.notice.includes(canary));
++});
++
++test('archive exemption binds owner-generated artifact to the authoritative request and verified bytes',()=>{
++  const bytes=Buffer.from(fixture);
++  const sha256=createHash('sha256').update(bytes).digest('hex');
++  const row={id:'a',kind:'owner-report',request_id:'job',size:bytes.length,sha256};
++  const report={request_id:'job',workspace_evidence:{owner_report_artifact:{kind:'owner-report',artifact_id:'a',size:row.size,sha256}}};
++  assert.equal(isExactOwnerArtifact(row,report,bytes),true);
++  for(const field of ['id','kind','request_id','size','sha256'])assert.equal(isExactOwnerArtifact({...row,[field]:'different'},report,bytes),false);
++  assert.equal(isExactOwnerArtifact(row,{...report,request_id:'other job'},bytes),false);
++  assert.equal(isExactOwnerArtifact(row,report,Buffer.alloc(bytes.length)),false);
++});

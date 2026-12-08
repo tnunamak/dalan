@@ -1,0 +1,303 @@
+diff --git a/scripts/test-segments.json b/scripts/test-segments.json
+index f6027fb..24eb190 100644
+--- a/scripts/test-segments.json
++++ b/scripts/test-segments.json
+@@ -57,6 +57,7 @@
+   "node --test scripts/dalan-first-run-output-test.mjs",
+   "timeout --kill-after=5s 180s nice -n 10 node scripts/dalan-mcp-test.mjs",
+   "node --test src/mcp-stdio-transport.test.mjs",
++  "node --test src/worker-release-instructions.test.mjs",
+   "node --test scripts/schema-subset-test.mjs",
+   "node scripts/schema-subset-length-test.mjs",
+   "node --test scripts/tool-registry-test.mjs",
+diff --git a/src/server.mjs b/src/server.mjs
+index 2eb0cd8..ee88e13 100644
+--- a/src/server.mjs
++++ b/src/server.mjs
+@@ -1,3 +1,4 @@
++import { createWorkerInstructionRelease, releaseMetadataKey } from './worker-release-instructions.mjs';
+ import { createPullPacing, describePullOffer, maxBatchPull } from './pull-pacing.mjs';
+ import { updateWindowOpen, refuseDuringUpdate } from './service-update-gate.mjs';
+ import {routingPolicy,PULL_PAGE_PREFIX} from './pull-queue.mjs';
+@@ -1657,7 +1658,9 @@ function publicErrorText(error,what) {
+   log({kind:'request_error',what,error_id:errorId,detail:safeDiagnostic(error?.stack??error,4000)});
+   return `Error executing ${what} (error id ${errorId}; details are in the request log)`;
+ }
+-async function dispatch(message,principal,signal,callId,onOffer) {
++const workerRelease=createWorkerInstructionRelease(store.db,{version:packageVersion,
++  activation:readEnv('DALAN_RELEASE_ACTIVATION_ID'),tools:advertisedTools});
++async function dispatch(message,principal,signal,callId,onOffer,onReleaseSent) {
+   const p=message.params??{};
+   switch(message.method) {
+     case 'server/discover': return {ttlMs:0,cacheScope:'private',supportedVersions:['2026-07-28'],capabilities:{tools:{},events:{}},_meta:{'io.modelcontextprotocol/serverInfo':serverInfo}};
+@@ -1666,7 +1669,32 @@ async function dispatch(message,principal,signal,callId,onOffer) {
+     // Modern catalogs are process-wide. A worker's capability controls tools/call authority, not its cached schemas.
+     // legacy-v46 keeps its pinned per-worker surface for compatibility.
+     case 'tools/list': return {ttlMs:0,cacheScope:'private',tools:catalogProfile==='legacy-v46'?advertisedTools.filter(t=>!(t3Tools.has(t.name)||notifyTools.has(t.name))||hasCapability(workers,principal.worker,'t3')):advertisedTools};
+-    case 'tools/call': { try { return {content:[{type:'text',text:JSON.stringify(redactOutput(batchCapacityReply(p.name,await tool(p.name,p.arguments??{},principal,notifyTools.has(p.name)?p._meta:undefined,signal),principal,callId,onOffer,p.arguments?.free_slots)))}],isError:false}; } catch(e) { const error={content:[{type:'text',text:publicErrorText(e,`tool ${toolNames.has(p.name)?p.name:'unknown'}`)}],isError:true};if(oauth&&e.message==='insufficient_scope')error._meta={'mcp/www_authenticate':[[challenge(oauth,scopeFor(p.name)),'error="insufficient_scope"','error_description="Required scope is missing"'].join(', ')]};return error; } }
++    case 'tools/call': {
++      try {
++        const claimed=p._meta?.[releaseMetadataKey];
++        const incompatible=workerRelease.refusal(principal,claimed,p.name);
++        if(incompatible&&!['list_pending','get'].includes(p.name))return {content:[{type:'text',text:JSON.stringify(incompatible)}],
++          structuredContent:incompatible,isError:true};
++        const result=batchCapacityReply(p.name,await tool(p.name,p.arguments??{},principal,notifyTools.has(p.name)?p._meta:undefined,signal),principal,callId,onOffer,p.arguments?.free_slots);
++        if(!signal?.aborted){
++          const work=['read_file','apply_patch','run_check'].includes(p.name)&&typeof p.arguments?.claim_id==='string'&&
++            typeof p.arguments?.request_id==='string'&&result?.isError!==true&&result?.error==null&&result?.ok!==false;
++          workerRelease.observed(principal,claimed,{worked:work});
++          if(['claim','get'].includes(p.name)){
++            const instructions=workerRelease.pending(principal);
++            if(instructions&&onReleaseSent){
++              onReleaseSent(()=>workerRelease.sent(principal));
++              return {content:[{type:'text',text:JSON.stringify(redactOutput({...result,worker_release:instructions}))}],isError:false};
++            }
++          }
++        }
++        return {content:[{type:'text',text:JSON.stringify(redactOutput(result))}],isError:false};
++      } catch(e) {
++        const error={content:[{type:'text',text:publicErrorText(e,`tool ${toolNames.has(p.name)?p.name:'unknown'}`)}],isError:true};
++        if(oauth&&e.message==='insufficient_scope')error._meta={'mcp/www_authenticate':[[challenge(oauth,scopeFor(p.name)),'error="insufficient_scope"','error_description="Required scope is missing"'].join(', ')]};
++        return error;
++      }
++    }
+     case 'events/list': return {events:[event]};
+     case 'events/subscribe': if(oauth)needScope(principal,'dalan.read');return subscribe(p,principal);
+     case 'events/unsubscribe': { if(oauth)needScope(principal,'dalan.read');if(!validEventParams(p)) throw new Error('invalid subscription'); store.unsubscribe(subId(p.delivery.url,principal.subject,principal.worker)); return {}; }
+@@ -1713,7 +1741,7 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
+     const eventStream=readEnv('DALAN_TRIAL_SSE')==='1'&&req.method==='POST'&&acceptsMcpEventStream(req.headers.accept)?beginMcpEventStream(res):null;
+     // A tool that waits (finish with finish_handoff) stops when the client leaves, so nothing is claimed for nobody.
+     const clientGone=new AbortController();res.once('close',()=>clientGone.abort());if(res.destroyed)clientGone.abort();
+-    try { json(res,200,{jsonrpc:'2.0',id:rpc.id,result:{resultType:'complete',...await dispatch(rpc,principal,clientGone.signal,outcome.state.call_id,offer=>res.once('finish',()=>phaseTrace.offered(offer)))}},eventStream); }
++    try { json(res,200,{jsonrpc:'2.0',id:rpc.id,result:{resultType:'complete',...await dispatch(rpc,principal,clientGone.signal,outcome.state.call_id,offer=>res.once('finish',()=>phaseTrace.offered(offer)),mark=>res.once('finish',()=>{try{mark();}catch{ /* response already committed */ }}))}},eventStream); }
+     catch(e) { json(res,200,rpcError(rpc.id,e.code||-32602,publicErrorText(e,'request'),e.data),eventStream); }
+     // Response-byte accounting for the throttle and the break ledger; the response is already written, so a failure only logs.
+     if(outcome.state.tool) try { store.recordResponseBytes(principal.subject,outcome.state.tool,outcome.state.response_bytes,principal.worker); } catch(e) { log({kind:'response_bytes_error',call_id:outcome.state.call_id,reason:e.message}); }
+@@ -2027,7 +2055,7 @@ const adminServer=http.createServer(async(req,res)=>{
+         if(action==='revoke') { toolRegistry.revoke(body.name,body.worker); return json(res,200,{name:body.name,worker:body.worker,granted:false}); }
+       } catch(error) { if(error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
+     }
+-    if(url.pathname==='/status') return json(res,200,{owner_features:{continuing_subagents:1},last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : workers.workers.size === 1 ? [...workers.workers.keys()][0] : null,...store.status({limits:redeliveryLimits,capacity:claimCapacity,backgroundMaxInFlight}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,background_max_in_flight:backgroundMaxInFlight,version:packageVersion,owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null});
++    if(url.pathname==='/status') return json(res,200,{owner_features:{continuing_subagents:1},worker_instruction_release:workerRelease.status(['dot','muse']),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : workers.workers.size === 1 ? [...workers.workers.keys()][0] : null,...store.status({limits:redeliveryLimits,capacity:claimCapacity,backgroundMaxInFlight}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,background_max_in_flight:backgroundMaxInFlight,version:packageVersion,owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null});
+     if(url.pathname==='/metrics'&&req.method==='GET') return json(res,200,lifecycleMetrics(store,{since:url.searchParams.get('since'),laneCapacity:redeliveryLimits.laneCapacity}));
+     if(['/accept','/reject'].includes(url.pathname)&&req.method==='POST') {
+       const requestId=id(body.id); adminOwner(req,requestId);
+diff --git a/docs/worker-release-canary.md b/docs/worker-release-canary.md
+new file mode 100644
+index 0000000..5a89fc4
+--- /dev/null
++++ b/docs/worker-release-canary.md
+@@ -0,0 +1,15 @@
++# Verify which worker instructions the serving release actually reached
++
++A worker gets the installed instruction body and release/digest pair with an authenticated claim or get reply, independent of old provider instructions. Receiving an HTTP response or a list-change notification is not evidence that a worker refreshed or used instructions.
++
++At authorized cutover, establish one opaque unique release activation ID in the bridge service environment as DALAN_RELEASE_ACTIVATION_ID. Reuse it across service restart on that same cutover and rotate it on a new deployment, even with identical package bytes. Record the installed package and the bridge's worker_instruction_release.release_id from the private owner status at cutover. Without the activation ID, canary verification deliberately fails.
++
++For Dot and Muse independently, let their already approved client fetch an ordinary existing claim/get state; a canary only needs a later successful read-only get or list_pending with the exact dev.dalan/worker-release metadata. Do not submit new work, start a model session, run code on behalf of the worker, echo for the worker, or fabricate a receipt from the owner. If a client strips or can't echo metadata, keep that worker unverified. Capture owner status JSON privately and run:
++
++    node scripts/verify-worker-instruction-canary.mjs SERVING_RELEASE_ID OWNER_STATUS.json
++
++Require both authenticated later echoes for that exact serving activation; a socket write alone fails. The status separates sent_at, acknowledged_at and work_observed_at; the latter is only an authenticated successful scoped workspace operation, not a guarantee of the worker's internal reasoning. Never treat notification delivery, an old release, or local fixtures as a canary pass.
++
++For current Dot, automatic MCP relisting is unobserved. The documented manual web path is ChatGPT Plugins, open the existing custom MCP connection, Refresh, then a new chat; this does not prove an existing Dot binding updated. For the observed one-shot Muse client, explicitly list tools on its next connection and update its client-side name allowlist if new tool names are expected. It doesn't have a continuous notification listener. Both routes need the new serving evidence above.
++
++For the SDK integration lane, replayCatalogEvent is the session hook: pass the authenticated principal, transport session ID, negotiated listChanged eligibility, and SDK notification sender. The same release produces a stable event ID across reconnect and is deduplicated for each verified session, but an uncertain send can replay the same event. Do not advertise listChanged on the current one-request worker methods solely because this hook exists. A transport that does not hold an eligible session uses the manual path.
+diff --git a/scripts/verify-worker-instruction-canary.mjs b/scripts/verify-worker-instruction-canary.mjs
+new file mode 100644
+index 0000000..1d17165
+--- /dev/null
++++ b/scripts/verify-worker-instruction-canary.mjs
+@@ -0,0 +1,26 @@
++import {readFileSync} from 'node:fs';
++import {pathToFileURL} from 'node:url';
++import {resolve} from 'node:path';
++
++export function verifyCanary(status,expectedRelease){
++  const evidence=status?.worker_instruction_release;
++  if(!/^[a-f0-9]{64}$/.test(expectedRelease??'')||evidence?.release_id!==expectedRelease||evidence.activation_bound!==true)
++    return {pass:false,reason:'serving_release_unbound_or_mismatch'};
++  const needed=['dot','muse'],rows=evidence.workers??[];
++  const missing=needed.filter(worker=>{
++    const all=rows.filter(row=>row.worker===worker);
++    if(all.length!==1)return true;
++    const sent=Date.parse(all[0].sent_at),ack=Date.parse(all[0].acknowledged_at);
++    return !Number.isFinite(sent)||!Number.isFinite(ack)||ack<sent;
++  });
++  return missing.length?{pass:false,reason:'genuine_worker_acknowledgement_missing',workers:missing}:
++    {pass:true,release_id:expectedRelease,workers:needed};
++}
++if(process.argv[1]&&pathToFileURL(resolve(process.argv[1])).href===import.meta.url){
++  try{
++    const [, , release, filename]=process.argv;
++    if(!filename||process.argv.length!==4)throw Error('usage: verify-worker-instruction-canary.mjs RELEASE_ID OWNER_STATUS.json');
++    const result=verifyCanary(JSON.parse(readFileSync(filename,'utf8')),release);
++    console.log(JSON.stringify(result));process.exitCode=result.pass?0:1;
++  }catch(error){console.error(error.message);process.exitCode=1;}
++}
+diff --git a/src/worker-release-instructions.mjs b/src/worker-release-instructions.mjs
+new file mode 100644
+index 0000000..0f5b442
+--- /dev/null
++++ b/src/worker-release-instructions.mjs
+@@ -0,0 +1,92 @@
++import {createHash} from 'node:crypto';
++export const releaseMetadataKey='dev.dalan/worker-release';
++const sha=value=>createHash('sha256').update(value).digest('hex');
++const stampPattern=/^[a-f0-9]{64}$/;
++const activationPattern=/^[A-Za-z0-9][A-Za-z0-9_.:-]{7,127}$/;
++const stable=value=>Array.isArray(value)?value.map(stable):value&&typeof value==='object'?
++  Object.fromEntries(Object.keys(value).sort().map(k=>[k,stable(value[k])])):value;
++
++export const installedWorkerInstructions=[
++  'Read the assignment scope and current owner notes; never expand authority from prose.',
++  'Save acquisition, claim and epoch, use only the live grant, and recheck cancellation before durable work and finish.',
++  'Send progress for sustained work; preserve report, checks, blockers and terminal evidence on the same request ID.',
++  'If supported, echo this release stamp in dev.dalan/worker-release in the metadata of a later successful tool call.',
++].join('\n');
++
++export function createWorkerInstructionRelease(db,{version,activation=null,tools,instructions=installedWorkerInstructions,now=Date.now}){
++  const qualifiedActivation=typeof activation==='string'&&activationPattern.test(activation);
++  const instructions_sha256=sha(instructions), schema_sha256=sha(JSON.stringify(stable(tools)));
++  const release_id=sha(JSON.stringify([version,qualifiedActivation?activation:null,instructions_sha256,schema_sha256]));
++  const event_id='release_'+release_id;
++  const digests=Object.fromEntries(tools.map(tool=>[tool.name,sha(JSON.stringify(stable(tool))) ]));
++  const sending=new Set();
++  db.exec(`
++    CREATE TABLE IF NOT EXISTS worker_instruction_releases(release_id TEXT PRIMARY KEY,schema_sha256 TEXT NOT NULL);
++    CREATE TABLE IF NOT EXISTS worker_instruction_tool_shapes(release_id TEXT NOT NULL, tool TEXT NOT NULL, digest TEXT NOT NULL, PRIMARY KEY(release_id,tool));
++    CREATE TABLE IF NOT EXISTS worker_instruction_receipts(
++      release_id TEXT NOT NULL,worker TEXT NOT NULL,principal_key TEXT NOT NULL,
++      sent_at TEXT,acknowledged_at TEXT,work_observed_at TEXT,
++      PRIMARY KEY(release_id,worker,principal_key)
++    );
++    CREATE TABLE IF NOT EXISTS worker_instruction_session_events(
++      release_id TEXT NOT NULL,principal_key TEXT NOT NULL,session_key TEXT NOT NULL,sent_at TEXT NOT NULL,
++      PRIMARY KEY(release_id,principal_key,session_key)
++    );`);
++  db.prepare('INSERT OR IGNORE INTO worker_instruction_releases VALUES(?,?)').run(release_id,schema_sha256);
++  const insertShape=db.prepare('INSERT OR IGNORE INTO worker_instruction_tool_shapes VALUES(?,?,?)');
++  for(const [tool,digest] of Object.entries(digests))insertShape.run(release_id,tool,digest);
++  const at=()=>new Date(now()).toISOString();
++  const verified=principal=>principal&&!principal.local&&typeof principal.subject==='string'&&
++    typeof principal.worker==='string'&&principal.subject.length>0&&principal.worker.length>0;
++  const key=p=>sha(JSON.stringify([p.issuer??null,p.subject,p.client_id??null,p.connection_id??null]));
++  const metadata={version,release_id,instructions_sha256,schema_sha256,event_id};
++  const pending=principal=>verified(principal)?{...metadata,instructions,delivery:'included_in_response_not_acknowledged'}:null;
++  function sent(principal){
++    if(!verified(principal))return false;
++    db.prepare(`INSERT INTO worker_instruction_receipts(release_id,worker,principal_key,sent_at) VALUES(?,?,?,?)
++      ON CONFLICT(release_id,worker,principal_key) DO UPDATE SET sent_at=COALESCE(sent_at,excluded.sent_at)`)
++      .run(release_id,principal.worker,key(principal),at());
++    return true;
++  }
++  function observed(principal,claimed,{worked=false}={}){
++    if(!verified(principal)||!claimed||claimed.release_id!==release_id||
++      claimed.instructions_sha256!==instructions_sha256||claimed.schema_sha256!==schema_sha256)return false;
++    const observedAt=at();
++    return db.prepare(`UPDATE worker_instruction_receipts SET
++      acknowledged_at=COALESCE(acknowledged_at,?), work_observed_at=COALESCE(work_observed_at,?)
++      WHERE release_id=? AND worker=? AND principal_key=? AND sent_at IS NOT NULL`)
++      .run(observedAt,worked?observedAt:null,release_id,principal.worker,key(principal)).changes===1;
++  }
++  function refusal(principal,claimed,tool){
++    if(!verified(principal)||!claimed||typeof claimed.release_id!=='string'||!stampPattern.test(claimed.release_id))return null;
++    const previous=db.prepare('SELECT schema_sha256 FROM worker_instruction_releases WHERE release_id=?').get(claimed.release_id);
++    if(!previous||claimed.schema_sha256!==previous.schema_sha256||previous.schema_sha256===schema_sha256)return null;
++    const oldShape=db.prepare('SELECT digest FROM worker_instruction_tool_shapes WHERE release_id=? AND tool=?').get(claimed.release_id,tool);
++    if(!oldShape||oldShape.digest===digests[tool])return null;
++    return {code:'refresh_your_tools',accepted:false,message:'The reported tool schema belongs to an older installed release.',
++      fix:'Explicitly refresh or reconnect this MCP client and run tools/list. On ChatGPT web: Plugins → the existing custom MCP connection → Refresh, then open a new chat. A one-shot client must also update its configured tool name allowlist when names changed.',
++      release:metadata};
++  }
++  async function replayCatalogEvent(principal,{sessionId,toolsListChanged=false}={},send){
++    if(!verified(principal)||!toolsListChanged||typeof sessionId!=='string'||!activationPattern.test(sessionId))return false;
++    const scope=key(principal),session=sha(sessionId),sendKey=scope+session;
++    if(db.prepare('SELECT 1 FROM worker_instruction_session_events WHERE release_id=? AND principal_key=? AND session_key=?').get(release_id,scope,session))return false;
++    if(sending.has(sendKey))return false;
++    sending.add(sendKey);
++    try{
++      await send({jsonrpc:'2.0',method:'notifications/tools/list_changed',params:{_meta:{[releaseMetadataKey]:metadata}}});
++      db.prepare('INSERT OR IGNORE INTO worker_instruction_session_events VALUES(?,?,?,?)').run(release_id,scope,session,at());
++      return true;
++    }finally{sending.delete(sendKey);}
++  }
++  function status(workers){
++    const statusWorkers=[...new Set(workers)].sort().map(worker=>{
++      const evidence=db.prepare(`SELECT sent_at,acknowledged_at,work_observed_at FROM worker_instruction_receipts
++        WHERE release_id=? AND worker=? ORDER BY acknowledged_at IS NOT NULL DESC, acknowledged_at DESC, sent_at DESC LIMIT 1`).get(release_id,worker);
++      return {worker,sent_at:null,acknowledged_at:null,work_observed_at:null,...evidence};
++    });
++    return {...metadata,activation_bound:qualifiedActivation,workers:statusWorkers,
++      canary_pass:qualifiedActivation&&statusWorkers.length>0&&statusWorkers.every(w=>w.acknowledged_at!==null)};
++  }
++  return {metadata,pending,sent,observed,refusal,replayCatalogEvent,status};
++}
+diff --git a/src/worker-release-instructions.test.mjs b/src/worker-release-instructions.test.mjs
+new file mode 100644
+index 0000000..cfe3afb
+--- /dev/null
++++ b/src/worker-release-instructions.test.mjs
+@@ -0,0 +1,62 @@
++import assert from 'node:assert/strict';
++import {test} from 'node:test';
++import {mkdtempSync,rmSync} from 'node:fs';
++import {tmpdir} from 'node:os';
++import {join} from 'node:path';
++import {DatabaseSync} from 'node:sqlite';
++import {createWorkerInstructionRelease} from './worker-release-instructions.mjs';
++import {verifyCanary} from '../scripts/verify-worker-instruction-canary.mjs';
++const tools=[{name:'claim',inputSchema:{type:'object'}},{name:'finish',inputSchema:{type:'object'}}];
++const dot={subject:'observed-dot',issuer:'fixture-issuer',worker:'dot',connection_id:'dot-original'},
++  muse={subject:'observed-muse',issuer:'fixture-issuer',worker:'muse',connection_id:'muse-original'};
++const create=(db,extra={})=>createWorkerInstructionRelease(db,{version:'0.9.12',activation:'install-fixture-a',tools,...extra});
++test('same release restarts; receipt and later work are different evidence',()=>{
++  const root=mkdtempSync(join(tmpdir(),'worker-release-fixture-')),file=join(root,'status.db');
++  let db=new DatabaseSync(file),old=create(db);
++  try{
++    assert(old.pending(dot).instructions);
++    assert.equal(old.observed(dot,old.metadata),false);
++    assert.equal(old.sent(dot),true);
++    assert.equal(old.observed({...dot,connection_id:'other'},old.metadata),false);
++    assert.equal(old.observed(dot,old.metadata),true);
++    assert.equal(old.status(['dot','muse']).workers[0].work_observed_at,null);
++    db.close();db=new DatabaseSync(file);
++    const restored=create(db);
++    assert.deepEqual(restored.metadata,old.metadata);
++    assert.equal(restored.observed(dot,restored.metadata,{worked:true}),true);
++    assert.equal(verifyCanary({worker_instruction_release:restored.status(['dot','muse'])},restored.metadata.release_id).pass,false);
++    restored.sent(muse);restored.observed(muse,restored.metadata);
++    assert.equal(verifyCanary({worker_instruction_release:restored.status(['dot','muse'])},restored.metadata.release_id).pass,true);
++    const fresh=create(db,{activation:'install-fixture-b'});
++    assert.notEqual(fresh.metadata.release_id,restored.metadata.release_id);
++    assert.equal(fresh.status(['dot','muse']).canary_pass,false);
++  }finally{db.close();rmSync(root,{recursive:true,force:true});}
++});
++test('only a known incompatible exact schema is refused; absent/unknown legacy metadata still works',()=>{
++  const db=new DatabaseSync(':memory:');
++  try{
++    const old=create(db);
++    const next=create(db,{tools:[{name:'claim',inputSchema:{type:'object',required:['selection']}},tools[1]]});
++    assert.equal(next.refusal(dot,undefined,'claim'),null);
++    assert.equal(next.refusal(dot,{release_id:'0'.repeat(64)},'claim'),null);
++    assert.equal(next.refusal(dot,old.metadata,'finish'),null);
++    assert.equal(next.refusal(dot,old.metadata,'claim').code,'refresh_your_tools');
++    assert.equal(next.refusal(dot,old.metadata,'claim').accepted,false);
++    assert.equal(next.pending({...dot,local:true}),null);
++  }finally{db.close();}
++});
++test('notification replay yields stable ID, is not receipt proof, and needs a live capable session',async()=>{
++  const db=new DatabaseSync(':memory:');
++  try {
++    const a=create(db),seen=[];
++    const send=async frame=>{seen.push(frame);};
++    assert.equal(await a.replayCatalogEvent(dot,{sessionId:'session001'},send),false);
++    await assert.rejects(a.replayCatalogEvent(dot,{sessionId:'session001',toolsListChanged:true},async()=>{throw Error('closed');}));
++    assert.equal(await a.replayCatalogEvent(dot,{sessionId:'session001',toolsListChanged:true},send),true);
++    assert.equal(await create(db).replayCatalogEvent(dot,{sessionId:'session001',toolsListChanged:true},send),false);
++    assert.equal(await a.replayCatalogEvent(dot,{sessionId:'session002',toolsListChanged:true},send),true);
++    assert.deepEqual(seen[0],seen[1]);
++    assert.equal(seen[0].method,'notifications/tools/list_changed');
++    assert.equal(a.status(['dot','muse']).workers[0].acknowledged_at,null);
++  }finally{db.close();}
++});

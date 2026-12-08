@@ -1,0 +1,104 @@
+diff --git a/scripts/acp-crash-points-e2e.mjs b/scripts/acp-crash-points-e2e.mjs
+index 0845799..365be09 100644
+--- a/scripts/acp-crash-points-e2e.mjs
++++ b/scripts/acp-crash-points-e2e.mjs
+@@ -90,3 +90,99 @@ fs.renameSync = function(from, to) {
+     console.log(`PASS P1b ${point}: submits=1 deliveries=1`);
+   });
+ }
++
++// T10 siblings in one session: an acknowledged result, a committed-but-unread
++// result killed between the durable rename and delivery, and a claimed but
++// unfinished sibling that must stay unresolved. Identity is bound by session,
++// request and finish receipt, never by worker-reported timestamps.
++await fixture(async f => {
++  const ackRid = 'probe_t10_ack', committedRid = 'probe_t10_committed', heldRid = 'probe_t10_held';
++  const ackResult = `RESULT ${ackRid}`, committedResult = `RESULT ${committedRid}`;
++  const receiptOf = rid => `receipt-${rid}`;
++  const preload = join(f.home, 'crash-after-committed.mjs');
++  await writeFile(preload, `import fs from 'node:fs';
++const rename = fs.renameSync;
++fs.renameSync = function(from, to) {
++  const result = rename.call(this, from, to);
++  if (String(to).startsWith(process.env.DOT_ACP_STATE_DIR) && String(to).endsWith('.json')) {
++    const saved = JSON.parse(fs.readFileSync(to, 'utf8'));
++    if (saved.pending === null && saved.completed?.some(item => item.rid === process.env.PROBE_CRASH_RID)) {
++      process.kill(process.pid, 'SIGKILL');
++    }
++  }
++  return result;
++};
++`);
++  const a = await f.adapter({ NODE_OPTIONS: `--import=${pathToFileURL(preload).href}`, PROBE_CRASH_RID: committedRid });
++  const sid = (await a.newSession(f.cwd)).sessionId;
++  const drive = async (adapter, rid, result) => {
++    const turn = adapter.prompt(sid, `[dot-decision:${rid}]\nCrash probe ${rid}`);
++    await waitFor(() => f.rows.has(rid), `submitted ${rid}`);
++    f.rows.get(rid).status = 'claimed';
++    await waitFor(() => adapter.rawText('agent_thought_chunk').includes('worker claimed'), `claimed ${rid}`);
++    if (result !== null) {
++      f.finish(rid, result);
++      f.rows.get(rid).report.receipt_id = receiptOf(rid);
++    }
++    return turn;
++  };
++  // Acknowledged sibling: delivered in the original session before the crash.
++  const ackTurn = await drive(a, ackRid, ackResult);
++  assert.equal((await ackTurn).result?.stopReason, 'end_turn');
++  assert.equal(a.updates.filter(u => u.sessionUpdate === 'agent_message_chunk' && u.content.text.includes(ackResult)).length, 1,
++    'acknowledged sibling delivered once');
++  // Committed-unread sibling: killed after the terminal rename, before delivery.
++  const committedTurn = await drive(a, committedRid, committedResult);
++  await waitFor(() => a.child.signalCode === 'SIGKILL', 'crash after committed rename');
++  await a.exited; await committedTurn;
++  await new Promise(r => a.child.stdout.readableEnded ? r() : a.child.stdout.once('end', r)); await sleep(50);
++  assert.ok(!a.rawText('agent_message_chunk').includes(committedResult), 'committed sibling unread before crash');
++  const crashed = await f.state(sid);
++  assert.equal(crashed.id, sid, 'durable state is bound to the original session');
++  assert.equal(crashed.pending, null);
++  assert.deepEqual(crashed.completed.map(item => item.rid), [ackRid, committedRid],
++    'acknowledged and committed siblings are retained in order');
++  for (const item of crashed.completed) {
++    assert.equal(item.work_id, item.rid, 'each sibling keeps its own work identity');
++    assert.equal(item.terminal.report_receipt_id, receiptOf(item.rid),
++      'each sibling is bound to its original finish receipt');
++  }
++  // Resume the original session; the backend no longer offers the result.
++  const committedRow = f.rows.get(committedRid); committedRow.status = 'claimed'; delete committedRow.report;
++  f.hook(async ({ url, res, json }) => (url.pathname === '/wait' || url.pathname === '/get')
++    ? (json(res, { error: 'probe: terminal fetch refused' }, 500), true) : false);
++  const b = await f.adapter();
++  assert.ok(!(await b.loadSession(sid, f.cwd)).error, 'original session resumes');
++  const resumed = await b.prompt(sid, CONTINUE_PROMPT);
++  assert.equal(resumed.result?.stopReason, 'end_turn');
++  const committedDeliveries = [a, b].flatMap(x => x.updates)
++    .filter(u => u.sessionUpdate === 'agent_message_chunk' && u.content.text.includes(committedResult));
++  assert.equal(committedDeliveries.length, 1, 'one delivery for the committed sibling after reopen');
++  f.hook(async () => false);
++  // Claimed-unfinished sibling: held in the same session, left unresolved.
++  let heldSettled = false;
++  const heldTurn = (await drive(b, heldRid, null)).then(r => { heldSettled = true; return r; });
++  void heldTurn;
++  await waitFor(async () => (await f.state(sid))?.pending?.rid === heldRid, 'held sibling recorded pending');
++  await sleep(150);
++  assert.equal(heldSettled, false, 'claimed sibling remains held');
++  const heldState = await f.state(sid);
++  assert.equal(heldState.id, sid);
++  assert.equal(heldState.pending?.rid, heldRid, 'held sibling is the pending work');
++  assert.equal(heldState.pending?.terminal, undefined, 'held sibling has no terminal result');
++  assert.deepEqual(heldState.completed.map(item => item.rid), [ackRid, committedRid],
++    'held sibling is not recorded as completed');
++  assert.ok(!b.rawText('agent_message_chunk').includes(`RESULT ${heldRid}`), 'held sibling is not delivered');
++  // Impossible-state mutation: grafting the committed sibling's terminal onto
++  // the held sibling must fail the receipt binding, not become a result.
++  const mutated = structuredClone(heldState);
++  mutated.pending.terminal = structuredClone(
++    heldState.completed.find(item => item.rid === committedRid).terminal);
++  const bindsReceipt = item => item.terminal?.report_receipt_id === receiptOf(item.rid);
++  assert.ok(heldState.completed.every(bindsReceipt), 'genuine siblings bind to their receipts');
++  assert.equal(bindsReceipt(mutated.pending), false,
++    'a grafted terminal does not bind to the held sibling receipt');
++  assert.notEqual(mutated.pending.terminal.report_receipt_id, receiptOf(heldRid));
++  assert.deepEqual([...a.errors, ...b.errors], []);
++  console.log('PASS P1b t10-siblings: ack=1 committed=1 held=unresolved');
++});

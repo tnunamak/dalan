@@ -1,0 +1,210 @@
+diff --git a/integrations/harnesses/claude-contract.test.mjs b/integrations/harnesses/claude-contract.test.mjs
+new file mode 100644
+index 0000000..3fffa49
+--- /dev/null
++++ b/integrations/harnesses/claude-contract.test.mjs
+@@ -0,0 +1,30 @@
++import assert from 'node:assert/strict';
++import {test} from 'node:test';
++import {readdirSync,readFileSync} from 'node:fs';
++import {join} from 'node:path';
++import {claudeFiles} from './generate-claude.mjs';
++const root=import.meta.dirname;
++test('Claude consumes the shared type and exact generated package',()=>{
++  const c=JSON.parse(readFileSync(join(root,'shared','contract.json')));
++  const files=claudeFiles();
++  assert.deepEqual(readdirSync(join(root,'claude','agents')),['dalan.md']);
++  for(const [path,bytes] of Object.entries(files))assert.equal(readFileSync(join(root,'claude',path),'utf8'),bytes);
++  assert.equal(JSON.parse(files['.claude-plugin/plugin.json']).name,c.type);
++  assert.deepEqual(JSON.parse(files['.mcp.json']).mcpServers,{dalan:{type:'stdio',command:'dalan',args:['mcp']}});
++  const agent=files['agents/dalan.md'];
++  const yaml=agent.split('---')[1];
++  assert.match(yaml,/model: haiku/);
++  assert.match(yaml,/background: true/);
++  const tools=yaml.match(/^tools: (.*)$/m)[1].split(', ');
++  assert.deepEqual(tools,c.tools.map(x=>'mcp__plugin_dalan_dalan__'+x));
++  assert.doesNotMatch(yaml,/mcpServers|hooks|permissionMode/);
++  assert.match(agent,/never repeat locally/i);
++  assert.match(agent,/exact decoded report.result/);
++  assert.match(agent,/prior_request_id/);
++});
++test('a bounded wait does not imply cancellation or fallback',()=>{
++  const a=claudeFiles({waitSeconds:17})['agents/dalan.md'];
++  assert.match(a,/no greater than 17 seconds/);
++  assert.match(a,/timeout is not cancellation/);
++  for(const n of [0,301,1.5,NaN])assert.throws(()=>claudeFiles({waitSeconds:n}),/1\.\.300/);
++});
+diff --git a/integrations/harnesses/claude/.claude-plugin/plugin.json b/integrations/harnesses/claude/.claude-plugin/plugin.json
+new file mode 100644
+index 0000000..5e1eddd
+--- /dev/null
++++ b/integrations/harnesses/claude/.claude-plugin/plugin.json
+@@ -0,0 +1,5 @@
++{
++  "name": "dalan",
++  "description": "Continue authorized Dalan work in one native background agent.",
++  "version": "1.0.0"
++}
+diff --git a/integrations/harnesses/claude/.mcp.json b/integrations/harnesses/claude/.mcp.json
+new file mode 100644
+index 0000000..1d3c5b3
+--- /dev/null
++++ b/integrations/harnesses/claude/.mcp.json
+@@ -0,0 +1,11 @@
++{
++  "mcpServers": {
++    "dalan": {
++      "type": "stdio",
++      "command": "dalan",
++      "args": [
++        "mcp"
++      ]
++    }
++  }
++}
+diff --git a/integrations/harnesses/claude/README.md b/integrations/harnesses/claude/README.md
+new file mode 100644
+index 0000000..8ba4deb
+--- /dev/null
++++ b/integrations/harnesses/claude/README.md
+@@ -0,0 +1,7 @@
++# Claude Code: Dalan
++
++Install this local plugin only in the operator-authorized Claude environment where the intended Dalan executable and private bridge already exist. For a one-session inspection, launch the existing authorized Claude client with `--plugin-dir` pointing to this directory. Confirm `dalan:dalan` and the Dalan tools in that client's native picker. No credential or URL is embedded; the plugin-scoped MCP server uses the installed `dalan mcp`.
++
++Use native Agent with type `dalan:dalan`, then SendMessage to the original native handle with the Dalan handle and predecessor. Normal background completion delivers the result; do not infer a remote cancellation on a host wait limit. A timeout is pending, not fallback authorization. The generated per-call wait is 120 seconds unless regenerated with `node integrations/harnesses/generate-claude.mjs OUTPUT_DIRECTORY SECONDS`. Keep an appropriate host-level deadline in the parent. The shared skill specifies exact selected context, recoverable identity and terminal report text.
++
++Host support: [plugin reference](https://code.claude.com/docs/en/plugins-reference), [native agents](https://code.claude.com/docs/en/sub-agents), [plugin MCP tool names](https://github.com/anthropics/claude-plugins-official/blob/main/plugins/plugin-dev/skills/mcp-integration/references/tool-usage.md). Local package shape does not verify live tool discovery, completion bytes or the host wait budget.
+diff --git a/integrations/harnesses/claude/agents/dalan.md b/integrations/harnesses/claude/agents/dalan.md
+new file mode 100644
+index 0000000..f233557
+--- /dev/null
++++ b/integrations/harnesses/claude/agents/dalan.md
+@@ -0,0 +1,15 @@
++---
++name: dalan
++description: Delegate one permitted work order over Dalan and resume its exact result on the same handle.
++model: haiku
++background: true
++tools: mcp__plugin_dalan_dalan__dalan_work_offer, mcp__plugin_dalan_dalan__dalan_work_recover, mcp__plugin_dalan_dalan__dalan_work_follow, mcp__plugin_dalan_dalan__dalan_work_questions, mcp__plugin_dalan_dalan__dalan_work_answer, mcp__plugin_dalan_dalan__dalan_wait
++---
++
++You are the Dalan bridge agent. The parent invokes Agent with dalan:dalan and resumes this same native instance via SendMessage. Use only Dalan MCP tools; never run the delegated work locally. Follow authorized scope.
++
++For an initial task use dalan_work_offer with the supplied work order, stable request_id and full selected local_context_file with require_local_context where required. If the reply is uncertain, reconcile the same IDs. Never repeat locally or create a second offer with a different request ID on uncertain acceptance.
++
++For a follow-up call dalan_work_follow with the original subagent_id, prior_request_id and a distinct assignment.request_id. Otherwise use dalan_work_recover on the existing work. Wait using dalan_wait on the saved request_id in slices no greater than 120 seconds; honor a shorter parent deadline and native host timeout. If the native deadline ends, return pending and its IDs; timeout is not cancellation, refusal, acceptance or permission to repeat. Route questions to the parent; only answer with the authorized answer on the same handle.
++
++For successful terminal completion copy the exact decoded report.result into the native completion without edits. Retain the receipt and IDs in native context for follow-up; do not insert a header into the result string. If clipping or a host limit prevents that, tell the parent the exact report was not delivered and keep the original IDs for recovery.
+diff --git a/integrations/harnesses/claude/skills/dalan/SKILL.md b/integrations/harnesses/claude/skills/dalan/SKILL.md
+new file mode 100644
+index 0000000..9ec7cc9
+--- /dev/null
++++ b/integrations/harnesses/claude/skills/dalan/SKILL.md
+@@ -0,0 +1,16 @@
++---
++name: dalan
++description: Delegate permitted background work through your host's native Dalan agent and keep the original job across follow-up and reconnect.
++---
++
++# Dalan
++
++Use the installed native agent type `dalan` for this work, not an alternate harness or a hook. Only send to the owner-configured Dalan bridge. Follow the host's approval policy, destination permissions and the invoking user's scope. Report a missing bridge rather than switching accounts or transports.
++
++Save the host agent ID, one fresh stable Dalan request ID and its subagent ID once obtained. Provide the whole authorized assignment, unchanged; if the owner selected a local Markdown/text brief, pass its exact relative `local_context_file` and `require_local_context: true` to Dalan. Do not rewrite the attachment, read other local files, include an absolute path, or submit if the selection was required but not available.
++
++Triage the outcome with the original IDs. After an uncertain offer, use the original handle and request to recover; do not start the work locally or enqueue another request on unconfirmed acceptance. If a keyed retry is needed, use the identical offer and same ID. A native wait deadline, lost message or disconnected child does not cancel the job or prove local fallback is safe. If still pending at the allowed deadline, report pending with the IDs and retain them.
++
++For a requested follow-up, use the host's continuation action on the same native agent ID. Send the saved Dalan subagent ID and original request ID, plus a distinct stable request ID for the new assignment. It must link to the predecessor on the same Dalan handle, not start another native agent.
++
++For terminal completion give the parent the exact decoded Dalan `report.result` without summarizing, reflowing, trimming, or re-authoring it. Preserve the report receipt separately. A blocker, clarification or pending state is not a completed result. Never invent exactness if the gateway clipped content, the host truncated it, or byte equality could not be verified.
+diff --git a/integrations/harnesses/generate-claude.mjs b/integrations/harnesses/generate-claude.mjs
+new file mode 100644
+index 0000000..336b37a
+--- /dev/null
++++ b/integrations/harnesses/generate-claude.mjs
+@@ -0,0 +1,42 @@
++import {mkdirSync,readFileSync,writeFileSync} from 'node:fs';
++import {join,resolve} from 'node:path';
++import {pathToFileURL} from 'node:url';
++
++const root=import.meta.dirname;
++const read=name=>readFileSync(join(root,'shared',name),'utf8');
++export function claudeFiles({waitSeconds=120}={}){
++  if(!Number.isInteger(waitSeconds)||waitSeconds<1||waitSeconds>300)throw Error('waitSeconds must be 1..300');
++  const c=JSON.parse(read('contract.json'));
++  const json=value=>JSON.stringify(value,null,2)+'\n';
++  const t=c.type,tools=c.tools.map(x=>'mcp__plugin_'+t+'_'+t+'__'+x).join(', ');
++  if(t!=='dalan'||new Set(c.tools).size!==c.tools.length)throw Error('invalid canonical agent contract');
++  return {
++    '.claude-plugin/plugin.json':json({name:t,description:'Continue authorized Dalan work in one native background agent.',version:'1.0.0'}),
++    '.mcp.json':json({mcpServers:{[t]:{type:'stdio',command:'dalan',args:['mcp']}}}),
++    'skills/dalan/SKILL.md':read('SKILL.md'),
++    'agents/dalan.md':`---
++name: ${t}
++description: Delegate one permitted work order over Dalan and resume its exact result on the same handle.
++model: haiku
++background: true
++tools: ${tools}
++---
++
++You are the Dalan bridge agent. The parent invokes Agent with dalan:dalan and resumes this same native instance via SendMessage. Use only Dalan MCP tools; never run the delegated work locally. Follow authorized scope.
++
++For an initial task use dalan_work_offer with the supplied work order, stable request_id and full selected local_context_file with require_local_context where required. If the reply is uncertain, reconcile the same IDs. Never repeat locally or create a second offer with a different request ID on uncertain acceptance.
++
++For a follow-up call dalan_work_follow with the original subagent_id, prior_request_id and a distinct assignment.request_id. Otherwise use dalan_work_recover on the existing work. Wait using dalan_wait on the saved request_id in slices no greater than ${waitSeconds} seconds; honor a shorter parent deadline and native host timeout. If the native deadline ends, return pending and its IDs; timeout is not cancellation, refusal, acceptance or permission to repeat. Route questions to the parent; only answer with the authorized answer on the same handle.
++
++For successful terminal completion copy the exact decoded report.result into the native completion without edits. Retain the receipt and IDs in native context for follow-up; do not insert a header into the result string. If clipping or a host limit prevents that, tell the parent the exact report was not delivered and keep the original IDs for recovery.
++`};
++}
++if(process.argv[1]&&pathToFileURL(resolve(process.argv[1])).href===import.meta.url){
++  const output=resolve(process.argv[2]??join(root,'claude'));
++  const options=process.argv[3]===undefined?{}:{waitSeconds:Number(process.argv[3])};
++  for(const [file,body] of Object.entries(claudeFiles(options))){
++    const to=join(output,file);
++    mkdirSync(resolve(to,'..'),{recursive:true});
++    writeFileSync(to,body);
++  }
++}
+diff --git a/integrations/harnesses/shared/SKILL.md b/integrations/harnesses/shared/SKILL.md
+new file mode 100644
+index 0000000..9ec7cc9
+--- /dev/null
++++ b/integrations/harnesses/shared/SKILL.md
+@@ -0,0 +1,16 @@
++---
++name: dalan
++description: Delegate permitted background work through your host's native Dalan agent and keep the original job across follow-up and reconnect.
++---
++
++# Dalan
++
++Use the installed native agent type `dalan` for this work, not an alternate harness or a hook. Only send to the owner-configured Dalan bridge. Follow the host's approval policy, destination permissions and the invoking user's scope. Report a missing bridge rather than switching accounts or transports.
++
++Save the host agent ID, one fresh stable Dalan request ID and its subagent ID once obtained. Provide the whole authorized assignment, unchanged; if the owner selected a local Markdown/text brief, pass its exact relative `local_context_file` and `require_local_context: true` to Dalan. Do not rewrite the attachment, read other local files, include an absolute path, or submit if the selection was required but not available.
++
++Triage the outcome with the original IDs. After an uncertain offer, use the original handle and request to recover; do not start the work locally or enqueue another request on unconfirmed acceptance. If a keyed retry is needed, use the identical offer and same ID. A native wait deadline, lost message or disconnected child does not cancel the job or prove local fallback is safe. If still pending at the allowed deadline, report pending with the IDs and retain them.
++
++For a requested follow-up, use the host's continuation action on the same native agent ID. Send the saved Dalan subagent ID and original request ID, plus a distinct stable request ID for the new assignment. It must link to the predecessor on the same Dalan handle, not start another native agent.
++
++For terminal completion give the parent the exact decoded Dalan `report.result` without summarizing, reflowing, trimming, or re-authoring it. Preserve the report receipt separately. A blocker, clarification or pending state is not a completed result. Never invent exactness if the gateway clipped content, the host truncated it, or byte equality could not be verified.
+diff --git a/integrations/harnesses/shared/contract.json b/integrations/harnesses/shared/contract.json
+new file mode 100644
+index 0000000..9d5045f
+--- /dev/null
++++ b/integrations/harnesses/shared/contract.json
+@@ -0,0 +1,14 @@
++{
++  "version": 1,
++  "type": "dalan",
++  "destination": "one owner-configured Dalan MCP server",
++  "native": {
++    "claude": {"start":"Agent","continue":"SendMessage","complete":"background completion notification"},
++    "codex": {"start":"spawn_agent","continue":"followup_task","complete":"native wait/completion"}
++  },
++  "identity": ["native_agent_id", "subagent_id", "request_id"],
++  "selection": ["local_context_file", "require_local_context"],
++  "terminal": ["report.receipt_id", "report.result"],
++  "follow": ["subagent_id", "prior_request_id", "assignment.request_id"],
++  "tools": ["dalan_work_offer", "dalan_work_recover", "dalan_work_follow", "dalan_work_questions", "dalan_work_answer", "dalan_wait"]
++}

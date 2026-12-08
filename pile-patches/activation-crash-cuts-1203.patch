@@ -1,0 +1,116 @@
+diff --git a/scripts/test-segments.json b/scripts/test-segments.json
+index 7b5ecea..6075f68 100644
+--- a/scripts/test-segments.json
++++ b/scripts/test-segments.json
+@@ -48,6 +48,7 @@
+   "node --test scripts/service-update-test.mjs",
+   "node --test scripts/service-update-runtime-test.mjs",
+   "node --test scripts/service-update-journey-test.mjs",
++  "node --test scripts/activation-crash-model.mjs scripts/activation-crash-cuts-test.mjs",
+   "node scripts/service-update-gate-test.mjs",
+   "node --test scripts/service-update-prepared-rollback.test.mjs",
+   "node scripts/one-bridge-workers-e2e.mjs",
+diff --git a/scripts/activation-crash-cuts-test.mjs b/scripts/activation-crash-cuts-test.mjs
+new file mode 100644
+index 0000000..2bf4dd5
+--- /dev/null
++++ b/scripts/activation-crash-cuts-test.mjs
+@@ -0,0 +1,39 @@
++// The integrated candidate runner is supplied by the owner. This file never
++// starts the user's service manager or substitutes a fake admission as proof.
++import assert from 'node:assert/strict';
++import { spawnSync } from 'node:child_process';
++import { mkdtempSync, rmSync } from 'node:fs';
++import { tmpdir } from 'node:os';
++import { isAbsolute, join } from 'node:path';
++import test from 'node:test';
++
++const runner = process.env.DALAN_ACTIVATION_CANDIDATE_RUNNER;
++const preDecision = new Set(['intent','stop-accepted','stop-receipt','candidate-ready','step-19-before-decision','restore-files','old-health-before-admission','manager-restart-before-decision']);
++const cuts = [...preDecision,'decision','step-20-after-decision','candidate-admission','manager-restart-after-decision'];
++
++test('private-manager activation crash cuts', {
++  skip: runner ? false : 'integrated candidate runner missing; no product admission proof'
++}, () => {
++  assert.ok(isAbsolute(runner),'explicit absolute runner path required');
++  for (const cut of cuts) {
++    const scratch=mkdtempSync(join(tmpdir(),'dalan-activation-cuts-'));
++    try {
++      const run=spawnSync(runner,[cut,scratch],{cwd:scratch,timeout:120_000,encoding:'utf8',
++        env:{PATH:process.env.PATH,HOME:scratch,XDG_CONFIG_HOME:join(scratch,'config'),XDG_RUNTIME_DIR:join(scratch,'runtime')}});
++      if(run.error)throw run.error;
++      assert.equal(run.status,0,run.stderr);
++      const observed=JSON.parse(run.stdout);
++      assert.equal(observed.cut,cut);
++      assert.equal(observed.manager,'private-user-systemd');
++      assert.ok(observed.elapsed_ms>=0 && observed.elapsed_ms<=120_000);
++      if(preDecision.has(cut)){
++        assert.equal(observed.admission?.generation,'OLD');
++        assert.equal(observed.admission?.route,'/submit-preview');
++        assert.equal(observed.admission?.verdict,'admissible');
++        assert.equal(observed.admission?.stored,false);
++      }else assert.equal(observed.durable_generation,'NEW');
++      assert.equal(observed.stale_commit_accepted,false);
++      assert.equal(observed.acknowledged_state_lost,false);
++    } finally { rmSync(scratch,{recursive:true,force:true}); }
++  }
++});
+diff --git a/scripts/activation-crash-model.mjs b/scripts/activation-crash-model.mjs
+new file mode 100644
+index 0000000..a4a9ff9
+--- /dev/null
++++ b/scripts/activation-crash-model.mjs
+@@ -0,0 +1,53 @@
++// Finite activation contract model. Assumptions are stated here, not inferred from a service run.
++import assert from 'node:assert/strict';
++import test from 'node:test';
++
++export const cuts = ['intent','stop-accepted','stop-receipt','candidate-ready','decision','candidate-admission'];
++export const deadlineMs = 120_000;
++const decisions = cuts.indexOf('decision');
++
++// Model a fair independent recovery owner: a turn takes at most ten seconds
++// and one stalled/crashed turn can be replaced. These are model inputs, not a
++// measured production bound. A permanently dead recovery owner is a control.
++function scenario(cut, fault, broken = {}) {
++  const afterDecision = cuts.indexOf(cut) >= decisions;
++  const state = {
++    chosen: afterDecision ? 'NEW' : 'OLD', intent: true, admission: null,
++    oldAcknowledged: 2, oldStored: 2, newAcknowledged: cut === 'candidate-admission' ? 1 : 0, newStored: cut === 'candidate-admission' ? 1 : 0,
++  };
++  const commit = (generation, seq) => {
++    if (!broken.staleCommit && (generation !== state.chosen || generation !== state.admission)) return false;
++    if (generation === 'OLD') { state.oldAcknowledged=seq; state.oldStored=seq; }
++    else { state.newAcknowledged=seq; state.newStored=seq; }
++    return true;
++  };
++  assert.equal(commit(afterDecision?'OLD':'NEW',3),false,'NoStaleCommit violated');
++  // The early safe hold is intentionally not an admission. Delayed StopUnit,
++  // candidate-not-ready and a replaced helper all go through recovery itself.
++  const attempts = fault === 'helper-replaced' ? 2 : 1;
++  for (let turn=0; turn<deadlineMs/10_000; turn++) {
++    if (broken.deadRecovery || turn < attempts) continue;
++    if (!afterDecision && !broken.markerMeansCommit) {
++      state.admission = 'OLD';
++      break;
++    }
++    if (afterDecision && fault !== 'candidate-crash-loop') state.admission='NEW';
++  }
++  if (!afterDecision) assert.equal(state.admission,'OLD','OLD admission not restored under fair recovery');
++  if (afterDecision) {
++    assert.notEqual(state.admission,'OLD','candidate decision rolled back');
++    if (state.admission==='NEW') assert.equal(commit('NEW',1),true);
++  }
++  if (broken.rollbackAfterDecision) state.newStored = 0;
++  assert.ok(state.oldStored>=state.oldAcknowledged && state.newStored>=state.newAcknowledged,'acknowledged state loss');
++}
++
++test('pre-decision faults restore actual OLD admission; committed faults never do',()=>{
++  for (const cut of cuts) for (const fault of ['launcher-crash','helper-replaced','delayed-stop','candidate-never-ready','candidate-crash-loop']) scenario(cut,fault);
++});
++test('negative controls detect marker-as-decision, dead recovery, and stale writer',()=>{
++  assert.throws(()=>scenario('candidate-ready','launcher-crash',{markerMeansCommit:true}),/OLD admission not restored/);
++  assert.throws(()=>scenario('intent','helper-replaced',{deadRecovery:true}),/OLD admission not restored/);
++  assert.throws(()=>scenario('decision','launcher-crash',{staleCommit:true}),/NoStaleCommit/);
++  assert.throws(()=>scenario('candidate-admission','candidate-crash-loop',{rollbackAfterDecision:true}),/acknowledged state loss/);
++});

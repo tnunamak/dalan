@@ -1,0 +1,28 @@
+diff --git a/scripts/worker-break-wait-test.mjs b/scripts/worker-break-wait-test.mjs
+index 39a91bb..013a628 100644
+--- a/scripts/worker-break-wait-test.mjs
++++ b/scripts/worker-break-wait-test.mjs
+@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
+ import { readFile } from 'node:fs/promises';
+ import { runInNewContext } from 'node:vm';
+ import { Store } from '../src/store.mjs';
++import { parsePrompt } from '../src/acp-bridge.mjs';
+ 
+ const source = await readFile(new URL('../bin/dot-acp-agent.mjs', import.meta.url), 'utf8');
+ const start = source.indexOf('\nasync function waitLoop('), end = source.indexOf('\nasync function readRowOrThrow(', start);
+@@ -168,12 +169,12 @@ console.log('worker-break-wait-test: PASS (held-break, worker isolation and canc
+   let marker=null,backendCancels=0,logs=[];
+   const run=new Function('seams',`
+     const {readSession,lockSession,cancellationFile,writeJsonPrivate,readJsonPrivate,
+-      currentTurn,fs,log,publishPending,readRowOrThrow,resultText,trackBuild,call,sleep}=seams;
+-    const CANCEL_BUDGET_MS=1000, CANCEL_GRACE_MS=2000, CONTINUE_PROMPT='Continue';
++      currentTurn,fs,log,publishPending,readRowOrThrow,resultText,trackBuild,call,sleep,parsePrompt}=seams;
++    const CANCEL_BUDGET_MS=1000, CANCEL_GRACE_MS=2000, CONTINUE_PROMPT='Continue', WORKER='dot';
+     ${sourceSlice}
+     return {cancelYieldedSession, replay: typeof completedReplay==='function' ? completedReplay : null};
+   `)({
+-    readSession:()=>saved,lockSession:async()=>({release(){}}),cancellationFile:()=>'/fixture.cancel',
++    parsePrompt,readSession:()=>saved,lockSession:async()=>({release(){}}),cancellationFile:()=>'/fixture.cancel',
+     writeJsonPrivate:(_file,value)=>{marker=value;},readJsonPrivate:()=>marker,
+     currentTurn:(s,ctl)=>s.ctl===ctl,fs:{rmSync(){marker=null;}},log:msg=>logs.push(msg),
+     publishPending(s,ctl){saved.pending=s.pending=ctl.pending;saved.completed=s.completed;saved.cancelledRid=s.cancelledRid;},
