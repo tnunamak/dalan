@@ -958,9 +958,15 @@ export async function publishWorkerRoute({ o, env, gozar, url, secret, urlFile, 
       throw error;
     }
   } catch (error) {
-    error.partialSetup = {
-      phase, ...(retained ?? retainedInstall()), resourceUrlRewritten: false,
-    };
+    const partialSetup = { phase, ...(retained ?? retainedInstall()), resourceUrlRewritten: false };
+    if (phase === 'route_preparation' && partialSetup.homeRetained && partialSetup.serviceRetained) {
+      const failure = new Error('The public route could not be prepared. The service unit and home were left in place. Retry this install’s public check with --retry-public-check.', { cause: error });
+      failure.partialSetup = partialSetup;
+      if (error?.code) failure.code = error.code;
+      if (error?.nextAction) failure.nextAction = error.nextAction;
+      throw failure;
+    }
+    error.partialSetup = partialSetup;
     throw error;
   }
   // The last atomic write occurs only after public verification succeeds.

@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { defaultPath } from '../src/paths.mjs';
-import { run } from './worker-bridge-setup.mjs';
+import { publishWorkerRoute, run } from './worker-bridge-setup.mjs';
 import { githubAuthRecovery } from '../src/projects.mjs';
 import { WORKER_INSTRUCTIONS } from '../src/worker-instructions.mjs';
 // These tests replace the service manager with shims, so no bridge ever opens the admin socket that --start waits for.
@@ -45,6 +45,33 @@ const snapshotTree = dir => {
 };
 
 try {
+  // Exercise only the injected observation seam; no installer or service manager runs.
+  {
+    const home = path.join(root, 'route-observation-fixture');
+    const configHome = path.join(home, 'config');
+    const units = path.join(configHome, 'systemd/user');
+    fs.mkdirSync(units, { recursive: true });
+    fs.writeFileSync(path.join(units, 'dot-bridge-fixture.service'), '# fixture only');
+    const primary = new Error('private synthetic route error');
+    await assert.rejects(publishWorkerRoute({
+      o: { home, worker: 'fixture', port: 18000 },
+      env: { XDG_CONFIG_HOME: configHome },
+      platform: 'linux', gozar: {}, url: 'https://example.invalid',
+      configDir: configHome, urlFile: path.join(home, 'resource-url'), log() {},
+      consent: () => assert.fail('unexpected consent operation'),
+      readReference: () => ({ home, custody: 'fixture', handle: { kind: 'external' } }),
+      observeRoute: async () => { throw primary; },
+      write: () => assert.fail('unexpected route or URL write'),
+    }), error => {
+      assert.equal(error.cause, primary);
+      assert.deepEqual(error.partialSetup, {
+        phase: 'route_preparation', homeRetained: true, serviceRetained: true, resourceUrlRewritten: false,
+      });
+      assert.match(error.message, /left in place.*--retry-public-check/);
+      assert.ok(!error.message.includes(primary.message));
+      return true;
+    });
+  }
   // Foreign/malformed lock paths are never deleted to make installation proceed.
   const testLockRoot=path.join(root,'test-locks'),lockPath=path.join(testLockRoot,'install.lock');
   fs.mkdirSync(testLockRoot,{mode:0o700});
