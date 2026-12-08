@@ -12,6 +12,7 @@ import { randomBytes, randomUUID, createHmac } from 'node:crypto';
 import { Store } from '../src/store.mjs';
 import { completeJsonLines } from './jsonl.mjs';
 import { startT3ResultFixture } from '../src/test-support/t3-result-fixture.mjs';
+import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
 const repo=resolve(new URL('..',import.meta.url).pathname);
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 function listeningPort(stdout) {
@@ -21,14 +22,15 @@ function listeningPort(stdout) {
   assert.ok(Number.isInteger(port)&&port>0&&port<=65535,'server reported an invalid bound port');
   return port;
 }
-export async function harness(label,{legacyHome=false,isolatedServiceHome=false}={}) {
+export async function harness(label,{legacyHome=false,isolatedServiceHome=false,cleanEnvironment=false}={}) {
   const home=await mkdtemp(join(tmpdir(),'dalan-bridge-'+label+'-'));
   if(legacyHome)await mkdir(join(home,'.config/dot-bridge'),{recursive:true});
   const dbPath=defaultPath(home,'.local/share/dot-bridge/bridge.db');
   const thread='00000000-0000-4000-8000-000000000001';
-  const env={...process.env,HOME:home, DALAN_LEGACY_PROFILE: '1',DOT_BRIDGE_AUTH_MODE:'',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_ALLOW_PRIVATE_WEBHOOKS:'1',
+  const inherited=cleanEnvironment?fixtureEnv(home):process.env;
+  const env={...inherited,HOME:home, DALAN_LEGACY_PROFILE: '1',DOT_BRIDGE_AUTH_MODE:'',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_ALLOW_PRIVATE_WEBHOOKS:'1',
     DOT_BRIDGE_ENABLE_WORKSPACE:'0',DOT_BRIDGE_T3_DRY_RUN:'0',DOT_BRIDGE_CRASH_AT:'',DOT_BRIDGE_CRASH_REQUEST_ID:'',
-    PATH:join(home,'bin')+':'+process.env.PATH};
+    PATH:join(home,'bin')+':'+inherited.PATH};
   // Bind in the child, rather than releasing a probe's port before startup.
   if(isolatedServiceHome)env.DALAN_HOME=home;
   env.DOT_BRIDGE_PORT='0';
