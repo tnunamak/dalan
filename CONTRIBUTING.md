@@ -29,6 +29,8 @@ Some upgrade tests also run against the source of releases from before Dalan was
 
 Keep each pull request to one change. For a bug fix, add a failing test first, then fix the bug. Run the tests and state in the pull request which passed, failed, or could not run.
 
+Add reviewed pull requests to the merge queue. GitHub runs the required checks on the combined changes in each merge group against the latest target branch before merging.
+
 Do not include secrets or real hosts in fixtures, logs, issues, or pull requests. Use example.com and RFC 5737 documentation addresses such as 192.0.2.1, 198.51.100.1, and 203.0.113.1.
 
 Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md), not in a public issue.
