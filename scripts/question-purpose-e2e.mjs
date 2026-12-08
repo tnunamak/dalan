@@ -153,7 +153,26 @@ try {
   const r=await protocolJob('restart');
   ok(await r.ask('R1','Sign off?',{args:{purpose:'human_decision'}}));
   await adapter.control({op:'restart'});
+  // Ordinary model approval (owner capability alone) is denied across the
+  // restart and leaves the human question pending, state unchanged.
+  const restartBefore=snapshot(r.id);
   refused(await answer({id:r.id,question_id:'R1',text:'x',command_key:'r-a1',expected_revision:r.revision()},{owner:r.token}),/FORBIDDEN/);
-  ok(await answer({id:r.id,question_id:'R1',text:'signed',command_key:'r-a2',expected_revision:r.revision()},{owner:r.token,operator:operatorKey}));
+  assert.equal(snapshot(r.id),restartBefore,'a denied answer after restart changed state');
+  refused(await r.consume('R1'),/NO_ANSWER/);
+  // Exact answer replay: the same accepted answer (same question, text,
+  // command_key, expected_revision and authorized respondent) returns the
+  // same original disposition and changes no state, unlike a fresh
+  // ALREADY_ANSWERED attempt under a new command_key.
+  const acceptRevision=r.revision();
+  const accepted=ok(await answer({id:r.id,question_id:'R1',text:'signed',command_key:'r-a2',expected_revision:acceptRevision},{owner:r.token,operator:operatorKey}));
+  assert.equal(accepted.answered,true);
+  const afterAccept=snapshot(r.id);
+  const replayed=ok(await answer({id:r.id,question_id:'R1',text:'signed',command_key:'r-a2',expected_revision:acceptRevision},{owner:r.token,operator:operatorKey}));
+  assert.equal(replayed.answered,accepted.answered,'exact replay must keep the original answer disposition');
+  assert.equal(snapshot(r.id),afterAccept,'exact replay changed state');
+  // An old-epoch consume is distinguished from the live claim: refused,
+  // and the original answer is still there for the authorized epoch.
+  refused(await adapter.mcp('W1','consume_answer',{request_id:r.id,claim_id:r.grant.claim_id,question_id:'R1',command_key:'consume-R1-old-epoch',expected_revision:r.revision(),epoch:0}),/./);
+  assert.equal(ok(await r.consume('R1')).answer,'signed');
   console.log('PASS purpose enum in the catalog; human_decision, authentication and tool_permission refused for the owner capability alone, accepted with the operator key, wake text has no answer verb; clarification unchanged (protocol and plain jobs, restart)');
 } finally {await adapter.close();}
