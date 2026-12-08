@@ -163,7 +163,7 @@ try {
 {
   const src=readFileSync(new URL('../src/server.mjs',import.meta.url),'utf8');
   const begin=src.indexOf('const terminalWaiters=new Map();');
-  const end=src.indexOf('// Put the next acquisition',begin);
+  const end=src.indexOf('// Stored only for this process',begin);
   assert.ok(begin>=0&&end>begin);
   const breakBegin=src.indexOf('function activeBreakWait(row) {');
   const breakEnd=src.indexOf('function waitSummary(',breakBegin);

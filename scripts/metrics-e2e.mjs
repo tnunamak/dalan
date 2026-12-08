@@ -90,7 +90,7 @@ try {
   const metrics=await cli('metrics','--json');
   assert.equal(metrics.code,0,metrics.err);
   const m=metrics.value, n=x=>({value:x,unit:'count'});
-  assert.deepEqual(Object.keys(m).sort(),['acceptance','by_kind','checks','claim_to_first_activity','duplicates','lane_utilization','late_evidence','notes','objective_coverage','orphaned_claims','queue_latency','resume_wake','rework','throughput','time','uncertain_deliveries','utilization','window']);
+  assert.deepEqual(Object.keys(m).sort(),['acceptance','by_kind','checks','claim_to_first_activity','duplicates','lane_utilization','late_evidence','notes','objective_coverage','orphaned_claims','queue_latency','resume_wake','rework','throughput','time','uncertain_deliveries','utilization','window','worker_starvation']);
   assert.deepEqual(m.uncertain_deliveries.counts,{receipt_observed:0,uncertain:1,evidence_missing:0});
   assert.equal(m.uncertain_deliveries.rows[0].work_id,id);
   assert.equal(m.uncertain_deliveries.rows[0].route,'inbox');

@@ -39,6 +39,7 @@ test_H0338();
   const capacity=(free,slots,queued=4,reserved=0)=>runInNewContext(source.slice(start,end)
     +'\nbatchCapacityReply("list_pending",{},{},undefined,undefined,slots).next_action',{
     slots,describePullOffer,pullAdvice,pullPacing:{free:()=>1},ownerBoundOffer:()=>false,maxBatchPull,batchClaimProfile:true,quiescing:()=>false,redeliveryLimits:{laneCapacity:4},claimCapacity:4,
+    recordStarvation:step=>step(),workerStarvation:{observe(){},forget(){}},
     store:{batchClaimRoom:()=>({free_lanes:free,ready:Array.from({length:queued},()=>({})),available:free+reserved}),paused:()=>false},
   });
   assert.match(capacity(3,0),/declared zero free slots/);
@@ -69,7 +70,7 @@ test_H0338();
   assert.equal(pacing.free(worker,0),1);
   assert.deepEqual(signals.map(signal=>signal.signal),['completed','capacity_rate_limited','completed','live_idle_lease_lost']);
   const waiting=['fixture-normal-one','fixture-normal-two','fixture-background'];
-  const logged=[];
+  const logged=[],starvationObserved=[];
   const reply=runInNewContext(source.slice(start,end)
     +'\nbatchCapacityReply("list_pending",{assignments:visible},{worker:"dot",subject:"fixture"},"fixture-list",undefined,2)',{
     describePullOffer,pullAdvice,ownerBoundOffer:()=>false,maxBatchPull,batchClaimProfile:true,quiescing:()=>false,redeliveryLimits:{laneCapacity:2},claimCapacity:2,
@@ -77,7 +78,13 @@ test_H0338();
     store:{batchClaimRoom:()=>({free_lanes:2,available:2,ready:waiting.map(request_id=>({request_id})),reservedId:null}),
       claimHint:()=>null,recentClaimCount:()=>0,paused:()=>false},
     logPendingReply:(_reply,_principal,callId,evidence)=>logged.push({callId,evidence}),
+    recordStarvation:step=>step(),
+    workerStarvation:{observe:(principal,slots)=>starvationObserved.push({principal,slots}),forget(){}},
   });
+  assert.equal(starvationObserved.length,1,'list_pending must feed the starvation observer');
+  assert.equal(starvationObserved[0].principal.worker,'dot');
+  assert.equal(starvationObserved[0].principal.subject,'fixture');
+  assert.equal(starvationObserved[0].slots,2,'observer receives the declared slots');
   assert.equal(reply.ready_queued,3);
   assert.equal(reply.claimable_lanes,2);
   assert.equal(reply.recommended_claims,2);

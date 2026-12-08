@@ -1,4 +1,5 @@
 import {recordSubmitAdmission,setupAdmissionAccuracy} from './admission-accuracy.mjs';
+import {starvationSchema} from './worker-starvation.mjs';
 import {checkFinishResult} from './finish-result.mjs';
 import {collectWorkTiming,summarizeWorkTiming} from './work-timing.mjs';
 import {workerPushStatus} from './worker-push-status.mjs';
@@ -1152,6 +1153,7 @@ export class Store {
       ); PRAGMA user_version=75;`);
       if(version<76) { migrateLocalAttachments(this.db); this.db.exec('PRAGMA user_version=76;'); }
       setupContinuingEvents(this.db);
+      this.db.exec(starvationSchema);
       this.db.exec(`CREATE TABLE IF NOT EXISTS legacy_result_acks(
         request_id TEXT PRIMARY KEY REFERENCES assignments(request_id) ON DELETE CASCADE,
         event_id TEXT NOT NULL, report_receipt_id TEXT NOT NULL,
