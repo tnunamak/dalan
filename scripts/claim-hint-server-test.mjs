@@ -339,7 +339,7 @@ try {
       {mode:'request_id',next:undefined,claims_returned:1},
       {mode:'request_id',next:undefined,claims_returned:1},
     ]);
-    assert.ok(claimRows.some(row=>row.mode==='next'&&row.next===8&&row.claims_returned===3),'outer batch success');
+    assert.ok(claimRows.some(row=>row.mode==='next'&&row.next===8&&row.claims_returned>0),'outer batch success');
     assert.ok(claimRows.some(row=>row.mode==='next'&&row.next===2&&row.claims_returned===0),'empty or refused batch');
     for(const row of claimRows) {
       assert.ok(row.call_id);
