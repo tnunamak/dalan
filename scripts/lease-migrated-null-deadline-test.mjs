@@ -14,11 +14,11 @@ try {
   store.submit(payload,{mode:'none'},null,'owner');
   store.claim(id,'worker','subject',1,null,'dot',null,60000);
   store.db.prepare('UPDATE claims SET lease_deadline_at=NULL WHERE request_id=?').run(id);
-  now=start+59999;
-  assert.deepEqual(store.sweepStaleLeases(),[],'the legacy claim is still live just before its deadline');
-  assert.equal(store.get(id).status,'claimed');
-  now=start+60000;
-  assert.deepEqual(store.sweepStaleLeases(),[id],'a pre-v56 claim with a NULL migrated deadline must sweep from its legacy activity columns');
+  // A claim with no stored deadline cannot prove its lease is live, so it counts as expired and the sweep returns it
+  // to the queue at once (writes under it are refused too; see t3-job-scope-e2e).
+  now=start+1;
+  assert.equal(store.leaseExpired(store.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id)),true,'a NULL deadline is expired');
+  assert.deepEqual(store.sweepStaleLeases(),[id],'a claim with a NULL deadline sweeps on the next pass');
   assert.equal(store.get(id).status,'queued');
 } finally {store?.db.close();fs.rmSync(root,{recursive:true,force:true});}
-console.log('PASS pre-v56 active claim sweeps from its legacy activity columns');
+console.log('PASS a claim with no stored lease deadline is treated as expired');

@@ -284,7 +284,8 @@ test('ideal Dalan group c: run receipts, publication grant, session length', asy
     const request_id='ideal_c_authority';
     // Enrollment creates the relationship; here the fixture does it before the job is submitted.
     const {DatabaseSync}=await import('node:sqlite');
-    const db=new DatabaseSync(path.join(home,'.local/share/dalan/bridge.db'));
+    // The running bridge may hold a write lock for a moment; wait for it instead of failing at once.
+    const db=new DatabaseSync(path.join(home,'.local/share/dalan/bridge.db'),{timeout:10000});
     db.prepare("INSERT INTO relationships(relationship_id,my_roles,counterpart_ref,pattern,continuity,onward,created_at) VALUES('rel_ideal_c','[\"requester\"]','dot','outbound_only','unknown','none',?)").run(new Date().toISOString());
     db.close();
     assert.equal((await submit(request_id)).status,200);

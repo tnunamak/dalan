@@ -523,5 +523,7 @@
   "node --test scripts/legwork-8e4674271ceb.test.mjs scripts/legwork-8f2c8d019d22.test.mjs scripts/legwork-e89ac7267977.test.mjs",
   "node --test scripts/finish-owner-note-test.mjs",
   "node --test src/worker-starvation.test.mjs",
-  "node --test src/standing-worker-prompt.test.mjs"
+  "node --test src/standing-worker-prompt.test.mjs",
+  "node scripts/w1-question-route-test.mjs",
+  "node --test src/blocked-build-keeps-patch.test.mjs"
 ]
