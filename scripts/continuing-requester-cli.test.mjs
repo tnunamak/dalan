@@ -106,6 +106,20 @@ test('selected local text through actual stdio and owner socket survives replay 
     assert.equal(recovered.structuredContent.report.result,'Fixture result.');
     assert.equal(recovered.structuredContent.selected_worker,h.inspect(s=>s.get(first).target_worker));
     assert.ok(!JSON.stringify(recovered).includes(localCredential));
+    // Only this authenticated caller can recover the report, and a verified
+    // recovery must identify the exact offer, not just the job ID and handle.
+    const fingerprint=h.inspect(s=>s.db.prepare(
+      "SELECT json_extract(receipt,'$.offer_fingerprint') AS fingerprint FROM owner_submit_commands WHERE request_id=?"
+    ).get(first)?.fingerprint);
+    assert.match(fingerprint,/^[a-f0-9]{64}$/);
+    const key={subagent_id:handle,request_id:first};
+    const verified=await rpc('dalan_work_recover',{...key,offer_fingerprint:fingerprint});
+    assert.equal(verified.structuredContent.report.result,'Fixture result.');
+    const otherFingerprint=createHash('sha256').update('another fixture offer').digest('hex');
+    const conflict=await rpc('dalan_work_recover',{...key,offer_fingerprint:otherFingerprint});
+    assert.equal(conflict.structuredContent.code,'work_offer_conflict');
+    assert.equal(conflict.structuredContent.report,undefined);
+    assert.ok(!JSON.stringify(conflict).includes('Fixture result.'));
     const cliResult=await cli('get',first,'--peek');
     assert.equal(cliResult.report.receipt_id,recovered.structuredContent.report.receipt_id);
     const output=join(h.home,'downloaded-fixture.txt');

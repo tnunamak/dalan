@@ -73,7 +73,7 @@ async function startBridge(label, workerExtra, limits, extraEnv = {}) {
     try {
       const settled=db.prepare(`SELECT 1 FROM assignments a JOIN claims c USING(request_id)
         WHERE a.request_id=? AND c.claim_id=? AND a.status='queued'
-        AND c.state='abandoned' AND c.abandon_reason GLOB 'lease_expired:*'`);
+        AND c.state='abandoned' AND (c.abandon_reason GLOB 'lease_expired:*' OR c.abandon_reason='handoff_start_expired')`);
       const deadline=performance.now()+4500;
       do {
         if(settled.get(request_id,claim_id)) return;
@@ -102,10 +102,10 @@ const pass = message => console.log(`PASS ${message}`);
     assert.equal(result.free_lanes, 0);
     assert.equal(result.next_job.claim_id, result.handoff_claims[0].claim_id);
     assert(result.next_jobs.every(job => job.lease_ms === 600000 && job.assignment.brief === undefined));
-    assert(result.handoff_claims.every(job => Date.parse(job.lease_expires_at) >= before + 590000));
+    assert(result.handoff_claims.every(job => Date.parse(job.lease_expires_at) >= before + 85000 && Date.parse(job.lease_expires_at)<=Date.now()+90000));
     assert((await b.ok('get', {request_id: result.next_job.request_id, claim_id: result.next_job.claim_id})).assignment.brief);
     const replay = await b.finish(held);
-    assert.deepEqual(replay.handoff_claims.map(job => job.claim_id), result.handoff_claims.map(job => job.claim_id));
+    assert.deepEqual(replay.handoff_replays.map(job => job.claim_id), result.handoff_claims.map(job => job.claim_id));
     assert.deepEqual(await b.queuedIds(), queued.slice(8));
   } finally {
     await b.stop();
@@ -123,19 +123,17 @@ if (process.env.DALAN_WORKING_HANDOFF_FIXTURE === '1') process.exit(0);
     await b.submit('req_poll_second');
     assert.equal((await b.ok('list_pending', {free_slots: 0})).handoff_claims, undefined);
     const declared = {free_slots: 1};
-    const [first, replay] = await Promise.all([b.ok('list_pending', declared), b.ok('list_pending', declared)]);
-    for (const reply of [first, replay]) {
-      assert.equal(reply.recommended_claims, 0, 'the handed job uses the declared slot');
-      assert.equal(reply.claim_command, undefined);
-      assert.equal(reply.claim_offer.declared_worker_free_slots, 1);
-      assert.equal(reply.claim_offer.effective_worker_slots, 0);
-    }
-    const twoSlots = await b.ok('list_pending', {free_slots: 2});
-    assert.equal(twoSlots.recommended_claims, 1, 'only the unallocated slot is offered');
-    assert.equal(twoSlots.claim_command.arguments.next, 1);
-    assert.equal(first.handoff_claims?.length, 1);
-    assert.equal(first.handoff_claims[0].request_id, 'req_poll_first');
-    assert.deepEqual(replay.handoff_claims, first.handoff_claims);
+    const replies=await Promise.all([b.ok('list_pending',declared),b.ok('list_pending',declared)]);
+    const first=replies.find(reply=>reply.handoff_claims?.length),replay=replies.find(reply=>reply.handoff_replays?.length);
+    assert.ok(first&&replay,'exactly one response carries a fresh grant');
+    assert.equal(first.recommended_claims,0,'a fresh grant accounts for its declared slot');
+    assert.equal(replay.handoff_claims,undefined);
+    assert.equal(replay.handoff_replays[0].replay,true);
+    assert.equal(replay.handoff_replays[0].claim_id,first.handoff_claims[0].claim_id);
+    assert.equal(replay.handoff_replays[0].lease_expires_at,first.handoff_claims[0].lease_expires_at);
+    const twoSlots=await b.ok('list_pending',{free_slots:2});
+    assert.equal(twoSlots.claim_command.arguments.next,1);
+    assert.equal(first.handoff_claims[0].request_id,'req_poll_first');
     assert.equal(first.free_lanes, 7);
     const {request_id,claim_id}=first.handoff_claims[0];
     await b.ok('progress', {request_id,claim_id,note: 'Started the handed work.'});
@@ -151,8 +149,9 @@ if (process.env.DALAN_WORKING_HANDOFF_FIXTURE === '1') process.exit(0);
     assert.equal(finish.handoff_claims.length, 1, 'poll refill keeps fresh finish handoffs incremental');
     assert.deepEqual(await b.queuedIds(), ['req_poll_fourth']);
     const nextPoll = await b.ok('list_pending', declared);
-    assert.deepEqual(nextPoll.handoff_claims, finish.handoff_claims);
-    assert.equal(nextPoll.recommended_claims, 0);
+    assert.equal(nextPoll.handoff_claims,undefined);
+    assert.equal(nextPoll.handoff_replays[0].claim_id,finish.handoff_claims[0].claim_id);
+    assert.equal(nextPoll.recommended_claims, 1);
   } finally {
     await b.stop();
   }
@@ -160,41 +159,80 @@ if (process.env.DALAN_WORKING_HANDOFF_FIXTURE === '1') process.exit(0);
 }
 if (process.env.DALAN_POLL_HANDOFF_FIXTURE === '1') process.exit(0);
 
-// Fake clock and synthetic assignment: exercise persisted idle-to-working
-// promotion without waiting for the HTTP fixture wall clock.
+// Real Store, synthetic jobs and a fake clock: only a recorded start promotes the lease.
 for(const [configured,global,expected] of [[900000,1200000,900000],[undefined,1200000,600000],[1200000,750000,750000]]) {
   let now=Date.parse('2026-11-27T00:00:00.000Z');
-  const store=new Store(':memory:',{now:()=>now,limits:{intervalMs:60000,maxCount:3,silenceMs:120000,
-    leaseMs:global,...(configured===undefined?{}:{workerClaimLeaseMs:{['dot']:configured}})}});
+  const store=new Store(':memory:',{now:()=>now,limits:{leaseMs:global,...(configured===undefined?{}:{workerClaimLeaseMs:{dot:configured}})}});
   try {
-    const id='req_fixture_work_lease';
-    store.submit(assignment(id),{mode:'none'},null,'owner');
-    const claimed=store.claim(id,'fixture-holder','local-principal',2,null,'dot',HANDOFF_ACQUISITION_PREFIX+'fixture',10000);
-    const lease=()=>store.db.prepare('SELECT lease_ms,lease_deadline_at FROM claims WHERE request_id=?').get(id);
-    assert.equal(lease().lease_ms,10000);
+    const ids=['req_waiting_handoff','req_started_handoff','req_ordinary_grant'];
+    for(const id of ids)store.submit(assignment(id),{mode:'none'},null,'owner');
+    const hold=(id,start)=>store.claim(id,'fixture-holder','local-principal',3,null,'dot',HANDOFF_ACQUISITION_PREFIX+id,expected,null,null,null,null,start);
+    const untouched=hold(ids[0],90000),started=hold(ids[1],90000),ordinary=hold(ids[2],null);
+    const row=id=>store.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id);
+    const events=(id,type)=>store.db.prepare('SELECT claim_id,epoch,worker,actor,reason FROM lifecycle_events WHERE request_id=? AND type=? ORDER BY id').all(id,type);
+    const deadline=now+90000;
+    assert.equal(Date.parse(row(ids[0]).lease_deadline_at),deadline);
+    assert.equal(Date.parse(row(ids[2]).lease_deadline_at),now+expected);
     now+=1000;
-    store.touchClaim(id,claimed.claim_id,'local-principal');
-    const actual=lease();
-    assert.equal(actual.lease_ms,expected);
-    assert.equal(Date.parse(actual.lease_deadline_at)-now,expected);
-  } finally { store.db.close(); }
+    store.touchClaim(ids[0],untouched.claim_id,'local-principal');
+    store.markNotesSeenByHolder(ids[0],'local-principal');
+    store.recordToolActivity(ids[0],'local-principal','dot','read_file',{workspace:true,claimId:untouched.claim_id,error:'synthetic read failed'});
+    store.progress(ids[0],untouched.claim_id,'dispatched_at=synthetic-telemetry');
+    assert.equal(Date.parse(row(ids[0]).lease_deadline_at),deadline);
+    store.recordToolActivity(ids[1],'local-principal','dot','read_file',{workspace:true,claimId:started.claim_id});
+    assert.equal(Date.parse(row(ids[1]).lease_deadline_at),now+expected);
+    const start=events(ids[1],'working').filter(e=>e.reason==='handoff_started');
+    assert.equal(start.length,1);
+    assert.equal(start[0].claim_id,started.claim_id);
+    assert.equal(start[0].epoch,started.epoch);
+    assert.equal(start[0].worker,'dot');
+    assert.equal(start[0].actor,'system');
+    assert.equal(events(ids[0],'working').some(e=>e.reason==='handoff_started'),false);
+    now=deadline;
+    assert.deepEqual(store.sweepStaleLeases(20,{handoffsOnly:true,worker:'dot'}),[ids[0]]);
+    assert.equal(store.get(ids[0]).status,'queued');
+    assert.equal(store.get(ids[1]).claim.claim_id,started.claim_id);
+    assert.equal(store.get(ids[2]).claim.claim_id,ordinary.claim_id);
+    assert.equal(store.handoffLapsed(ids[0],'dot'),true);
+    assert.equal(store.handoffLapsed(ids[0],'other-worker'),false);
+    const abandoned=events(ids[0],'abandoned');
+    assert.equal(abandoned.length,1);
+    assert.equal(abandoned[0].reason,'handoff_start_expired');
+    assert.equal(abandoned[0].claim_id,untouched.claim_id);
+    assert.equal(abandoned[0].epoch,untouched.epoch);
+    assert.equal(abandoned[0].worker,'dot');
+    assert.equal(abandoned[0].actor,'system');
+    assert.equal(row(ids[0]).abandon_reason,'handoff_start_expired');
+    assert.deepEqual(events(ids[0],'claimed').map(e=>e.epoch),[untouched.epoch]);
+    const reclaimed=store.claim(ids[0],'next-holder','local-principal',3,null,'dot','explicit-reclaim');
+    assert.notEqual(reclaimed.claim_id,untouched.claim_id);
+    assert.equal(reclaimed.epoch,untouched.epoch+1);
+    assert.deepEqual(events(ids[0],'claimed').map(e=>e.epoch),[untouched.epoch,reclaimed.epoch]);
+    assert.equal(events(ids[0],'abandoned').length,1);
+    assert.equal(store.handoffLapsed(ids[0],'dot'),false);
+    store.abandon(ids[2]);
+    assert.deepEqual(events(ids[2],'abandoned').map(e=>e.reason),['abandoned']);
+    assert.equal(store.handoffLapsed(ids[2],'dot'),false);
+  } finally {store.db.close();}
 }
 
-// The same duration the finish handler requests survives a three-minute gap without a touch.
+// Direct takeover sees the same expiry reason and must not suppress its new epoch.
 {
-  let now=Date.parse('2026-11-27T00:00:00.000Z');
-  const store=new Store(':memory:',{now:()=>now,limits:{leaseMs:900000,workerClaimLeaseMs:{dot:480000}}});
+  let now=Date.parse('2026-11-27T00:00:00Z');
+  const store=new Store(':memory:', {now:()=>now});
   try {
-    const id='req_fixture_working_handoff';
+    const id='req_takeover_unstarted_handoff';
     store.submit(assignment(id),{mode:'none'},null,'owner');
-    const duration=store.handoffWorkingLeaseMs('dot');
-    assert.equal(duration,480000);
-    const grant=store.claim(id,'fixture-holder','local-principal',2,null,'dot',HANDOFF_ACQUISITION_PREFIX+'working',duration);
-    now+=180000;
-    assert.deepEqual(store.sweepStaleLeases(),[]);
-    assert.equal(store.get(id).status,'claimed');
-    assert.equal(store.get(id).claim.claim_id,grant.claim_id);
-    assert(store.progress(id,grant.claim_id,'started next turn'));
+    const first=store.claim(id,'fixture-holder','local-principal',3,null,'dot',HANDOFF_ACQUISITION_PREFIX+id,600000,null,null,null,null,90000);
+    now+=90000;
+    const reclaimed=store.claim(id,'next-holder','local-principal',3,null,'dot','direct-takeover');
+    const events=store.db.prepare("SELECT type,reason,claim_id,epoch FROM lifecycle_events WHERE request_id=? AND type IN ('claimed','abandoned') ORDER BY id").all(id);
+    assert.deepEqual(events.map(e=>[e.type,e.reason,e.claim_id,e.epoch]),[
+      ['claimed','new',first.claim_id,first.epoch],
+      ['abandoned','handoff_start_expired',first.claim_id,first.epoch],
+      ['claimed','takeover',reclaimed.claim_id,first.epoch+1],
+    ]);
+    assert.equal(store.handoffLapsed(id,'dot'),false);
   } finally {store.db.close();}
 }
 
@@ -253,16 +291,18 @@ for(const [configured,global,expected] of [[900000,1200000,900000],[undefined,12
   } finally {store.db.close();}
 }
 
-// An untouched handed grant is for the worker's own list, even before the expiry sweep.
+// An expired unstarted handoff cannot look like resumed work before its release.
 {
   let now = Date.parse('2026-11-27T01:00:00.000Z');
   const store = new Store(':memory:', {now:()=>now,resumeIdleMs:1000});
   try {
     const id='req_fixture_unswept_handoff';
     store.submit(assignment(id), {mode:'none'}, null, 'owner');
-    store.claim(id,'fixture-worker','local-principal',2,null,'dot',HANDOFF_ACQUISITION_PREFIX+'unswept',1000);
+    store.claim(id,'fixture-worker','local-principal',2,null,'dot',HANDOFF_ACQUISITION_PREFIX+'unswept',600000,null,null,null,null,1000);
     now+=2000;
-    assert.equal(store.listPending().find(row=>row.request_id===id)?.resume,true);
+    assert.equal(store.listPending().some(row=>row.request_id===id),false);
+    assert.deepEqual(store.sweepStaleLeases(20,{handoffsOnly:true,worker:'dot'}),[id]);
+    assert.equal(store.listPending().find(row=>row.request_id===id)?.resume,undefined);
     assert.equal(store.nextQueued(1,null,'dot',{applyHint:false,handoffExclusions:new Set()}).next_queued?.[0]?.request_id,undefined);
   } finally {store.db.close();}
 }
@@ -333,8 +373,8 @@ try {
     await retry.submit('req_profile_retry_two');
     const firstReply = await retry.finish(retryFirst);
     const repeatedReply = await retry.finish(retryFirst);
-    assert.equal(repeatedReply.next_job?.request_id, firstReply.next_job.request_id);
-    assert.equal(repeatedReply.next_job?.claim_id, firstReply.next_job.claim_id);
+    assert.equal(repeatedReply.handoff_replays[0].request_id, firstReply.next_job.request_id);
+    assert.equal(repeatedReply.handoff_replays[0].claim_id, firstReply.next_job.claim_id);
     assert.deepEqual(await retry.queuedIds(), ['req_profile_retry_two'], 'the repeated finish took no second grant');
     pass('repeated finish returns the same handed job without a second grant');
 
@@ -433,8 +473,8 @@ try {
     const one = await b.finish(job);
     const two = await b.finish(job);
     assert.equal(two.duplicate, true);
-    assert.equal(two.next_job?.request_id, one.next_job.request_id, 'same job on retry');
-    assert.equal(two.next_job.claim_id, one.next_job.claim_id, 'same claim on retry');
+    assert.equal(two.handoff_replays[0].request_id, one.next_job.request_id, 'same job on retry');
+    assert.equal(two.handoff_replays[0].claim_id, one.next_job.claim_id, 'same claim on retry');
     assert.equal((await b.queuedIds()).length, 1, 'the retry took no extra job');
     // Once the handed job is finished, a late retry of the first finish must not take another queued job.
     const chained = await b.finish(one.next_job);
@@ -456,8 +496,8 @@ try {
     await sleep(300);
     for (const id of ['req_handoff_rw1', 'req_handoff_rw2']) await b.submit(id);
     const [one, two] = await Promise.all([first, retry]);
-    assert.ok(one.next_job && two.next_job, `both replies carry a job: ${JSON.stringify([one, two])}`);
-    assert.equal(two.next_job.claim_id, one.next_job.claim_id, 'the retry got the first finish\'s claim');
+    assert.ok(one.next_job && two.handoff_replays?.length, `both replies carry a job: ${JSON.stringify([one, two])}`);
+    assert.equal(two.handoff_replays[0].claim_id, one.next_job.claim_id, 'the retry got the first finish\'s claim');
     assert.equal((await b.queuedIds()).length, 1, 'only one job was taken');
     pass('a finish retried during the wait gets the same job; no second job is taken');
   }
@@ -519,20 +559,20 @@ try {
     const handed=(await b.finish(first)).next_job;
     assert.equal(handed.request_id,'req_working_next');
     const left=Date.parse(handed.lease_expires_at)-Date.now();
-    assert(left>470000&&left<=480500,'working lease starts before first holder call: '+left);
+    assert(left>85000&&left<=90000,'working-profile handoff waits on a short start deadline: '+left);
     await b.ok('progress',{request_id:handed.request_id,claim_id:handed.claim_id,note:'first call on working lease'});
     await b.finish(handed);
   }
 
   // 9. A handed job nobody touches goes back to the queue after a short idle lease; the first sign of life from the holder
-  // (any call on it, `get` included) moves it to the working lease, so a started job is not requeued mid-run.
+  // (successful scoped work or explicit progress, not `get`) moves it to the working lease, so a started job is not requeued mid-run.
   {
     const leaseLeft = job => Date.parse(job.lease_expires_at) - Date.now();
     const b = await start('idle', { finish_handoff: { wait_ms: WAIT_MS } }, { max_claimed_outer_assignments: 2 });
     const first = await b.claimNew('req_idle_first');
     for (const id of ['req_idle_a', 'req_idle_b']) await b.submit(id);
     const one = await b.finish(first);
-    assert.ok(leaseLeft(one.next_job) > 100000 && leaseLeft(one.next_job) <= 120500, `idle lease is about 120 s, not 600 s: ${leaseLeft(one.next_job)} ms`);
+    assert.ok(leaseLeft(one.next_job) > 85000 && leaseLeft(one.next_job) <= 90000, `start deadline is about 90 s, not 600 s: ${leaseLeft(one.next_job)} ms`);
     await b.ok('get', { request_id: 'req_idle_a' });
     const worked = await b.ok('progress', { request_id: 'req_idle_a', claim_id: one.next_job.claim_id, note: 'started' });
     assert.ok(worked, 'the holder can use the claim');
@@ -555,7 +595,7 @@ try {
     assert.equal((await s.ok('get', { request_id: 'req_short_stranded' })).status, 'queued', 'the untouched handoff went back to the queue');
     assert.equal((await s.ok('get', { request_id: 'req_short_started' })).status, 'claimed', 'the started handoff stays claimed');
     await s.finish(h2.next_job);
-    pass('handoff lease: about 120 s while idle; an untouched handoff requeues; a started one keeps its claim');
+    pass('handoff lease: about 90 s while unstarted; an untouched handoff requeues; a started one keeps its claim');
   }
 
   // 10. A row whose handoff lapsed untouched is not pushed again. In production the same rows were handed ten times and
@@ -610,7 +650,7 @@ try {
     assert.deepEqual(await b.queuedIds(), ['req_fan_q4', 'req_fan_q5'], 'only three left the queue');
     for (const id of ids) assert.equal((await b.ok('get', { request_id: id })).status, 'claimed');
     const again = await b.finish(first);
-    assert.deepEqual((again.next_jobs ?? []).map(j => j.request_id), ids, 'a repeated finish returns the same jobs and takes no more');
+    assert.deepEqual((again.handoff_replays ?? []).map(j => j.request_id), ids, 'a repeated finish returns the same jobs and takes no more');
     assert.deepEqual(await b.queuedIds(), ['req_fan_q4', 'req_fan_q5']);
     assert.match(done.guidance, /req_fan_q1/); assert.match(done.guidance, /req_fan_q3/);
     // Fewer queued than max_jobs: hand what exists.
@@ -634,7 +674,7 @@ try {
       assert.deepEqual(first.handoff_claims?.map(job=>job.claim_id),[first.next_job.claim_id]);
       assert.match(first.next_action,/^Start all jobs already granted/);
       const replay = await b.finish(held);
-      assert.equal(replay.next_job.claim_id,first.next_job.claim_id);
+      assert.equal(replay.handoff_replays[0].claim_id,first.next_job.claim_id);
       assert.deepEqual(await b.queuedIds(),['req_serial_third']);
       const second = await b.finish(first.next_job);
       assert.equal(second.next_job?.request_id,'req_serial_third');
@@ -791,8 +831,8 @@ try {
     assert.equal(one.next_job?.request_id, 'req_live_r1', JSON.stringify(one));
     const two = await b.finish(job);
     assert.equal(two.duplicate, true);
-    assert.equal(two.next_job?.request_id, one.next_job.request_id, 'same job on retry');
-    assert.equal(two.next_job.claim_id, one.next_job.claim_id, 'same claim on retry');
+    assert.equal(two.handoff_replays[0].request_id, one.next_job.request_id, 'same job on retry');
+    assert.equal(two.handoff_replays[0].claim_id, one.next_job.claim_id, 'same claim on retry');
     assert.deepEqual(await b.queuedIds(), ['req_live_r2'], 'the retry took no extra job');
     // Once the handed job is finished, a late retry of the first finish must not take another queued job.
     const chained = await b.finish(one.next_job);
@@ -855,7 +895,7 @@ try {
     await b.awaitRequeue(expiring);
     const replay=await b.finish(first);
     assert.equal(replay.receipt_id,done.receipt_id);
-    assert.deepEqual(replay.handoff_claims?.map(job=>job.claim_id),[existing.claim_id]);
+    assert.deepEqual(replay.handoff_replays?.map(job=>job.claim_id),[existing.claim_id]);
     assert.deepEqual(await b.queuedIds(),['req_replay_expired','req_replay_fresh']);
     pass('batch finish replay recovers only a live handoff and leaves expired and fresh work queued');
   }

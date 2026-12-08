@@ -139,7 +139,7 @@ function acquisitionRegressions() {
     submit(migrating,'req_legacy');
     const legacyClaim=migrating.claim('req_legacy','stable-worker','sub',6,null,'lark');
     dropEmptyPost54FixtureState(migrating.db);
-    migrating.db.exec('ALTER TABLE claims DROP COLUMN acquisition_id; PRAGMA user_version=42;');
+    migrating.db.exec('DROP INDEX IF EXISTS claims_acquisition; ALTER TABLE claims DROP COLUMN acquisition_id; PRAGMA user_version=42;');
     migrating.db.close();
     const migrated=new Store(migratingFile,{workers,now:()=>now});
     try {

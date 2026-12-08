@@ -15,6 +15,36 @@ function serverFrame(value) {
   const header = Buffer.alloc(10); header[0] = 0x82; header[1] = 127; header.writeBigUInt64BE(BigInt(body.length), 2); return Buffer.concat([header, body]);
 }
 
+export function createFixtureSocketLifecycle() {
+  const sockets = new Set();
+  const expectedResets = new WeakSet();
+  let expectedShutdowns = 0;
+  let passedTeardown = false;
+  return {
+    observe(socket) {
+      sockets.add(socket);
+      if (expectedShutdowns > 0) expectedResets.add(socket);
+      socket.on('close', () => sockets.delete(socket));
+      socket.on('error', error => {
+        if (error.code !== 'ECONNRESET' || !(passedTeardown || expectedResets.has(socket))) throw error;
+      });
+    },
+    async duringExpectedPeerShutdown(operation) {
+      expectedShutdowns += 1;
+      // Retain the permission on those sockets after the child exits: the
+      // kernel may report their reset on the following event-loop turn.
+      for (const socket of sockets) expectedResets.add(socket);
+      try {
+        return await operation();
+      } finally {
+        expectedShutdowns -= 1;
+      }
+    },
+    beginPassedTeardown() { passedTeardown = true; },
+    destroy() { for (const socket of sockets) socket.destroy(); },
+  };
+}
+
 export async function startT3ResultFixture({ home, threadId, fakeCommand, messageFile = 'sends.jsonl', authorizeTicket = () => true }) {
   const runtimeDir = path.join(home, '.t3', 'userdata');
   const authCommand = path.join(home, '.t3', 'fixture-auth');
@@ -22,10 +52,7 @@ export async function startT3ResultFixture({ home, threadId, fakeCommand, messag
   await writeFile(authCommand, `#!/usr/bin/env node\nconst a=process.argv.slice(2);if(a[0]==='--version'){console.log(${JSON.stringify(version)});process.exit(0)}if(a[0]==='auth'&&a[1]==='session'&&a[2]==='issue'){console.log(JSON.stringify({sessionId:'fixture-session',token:${JSON.stringify(token)}}));process.exit(0)}if(a[0]==='auth'&&a[1]==='session'&&a[2]==='revoke')process.exit(0);process.exit(2);\n`, { mode: 0o700 });
   await chmod(authCommand, 0o700);
   const seen = new Map();
-  const sockets = new Set();
-  let passedTeardown = false;
-  // Installed only by an explicit successful-scenario teardown opt-in.
-  const cleanupSocketError = error => { if(error.code !== 'ECONNRESET')throw error; };
+  const sockets = createFixtureSocketLifecycle();
   const server = createServer(async (req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
     res.setHeader('content-type', 'application/json');
@@ -39,8 +66,7 @@ export async function startT3ResultFixture({ home, threadId, fakeCommand, messag
     res.writeHead(404).end();
   });
   server.on('upgrade', (req, socket) => {
-    sockets.add(socket); socket.on('close', () => sockets.delete(socket));
-    if(passedTeardown)socket.on('error',cleanupSocketError);
+    sockets.observe(socket);
     const url = new URL(req.url, 'http://127.0.0.1');
     if (url.pathname !== '/ws' || url.searchParams.get('wsTicket') !== ticket || url.searchParams.get('orchestrationProtocol') !== '2') return socket.destroy();
     const key = req.headers['sec-websocket-key'];
@@ -82,11 +108,8 @@ export async function startT3ResultFixture({ home, threadId, fakeCommand, messag
   await writeFile(path.join(runtimeDir, 'server-runtime.json'), JSON.stringify({ version: 1, origin, serverVersion: version }), { mode: 0o600 });
   return {
     env: { T3CODE_HOME: path.join(home, '.t3'), DOT_BRIDGE_T3_COMMAND: authCommand },
-    beginPassedTeardown: () => {
-      if(passedTeardown)return;
-      passedTeardown=true;
-      for(const socket of sockets)socket.on('error',cleanupSocketError);
-    },
-    close: async () => { for (const socket of sockets) socket.destroy(); await new Promise(resolve => server.close(resolve)); },
+    beginPassedTeardown: sockets.beginPassedTeardown,
+    duringExpectedPeerShutdown: sockets.duringExpectedPeerShutdown,
+    close: async () => { sockets.destroy(); await new Promise(resolve => server.close(resolve)); },
   };
 }

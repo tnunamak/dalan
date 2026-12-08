@@ -51,10 +51,9 @@ try {
     assert.throws(()=>s.progress('req_old_idle',idle.claim_id,'too late','subject_a'),/lease_expired/,'an expired pre-migration claim must be refused at the deadline');
     assert.equal(s.claims().find(c=>c.request_id==='req_old_idle').expired,true,'a refused call did not extend the lease');
     now-=2*LEASE-MIN; // back inside the lease: the pre-migration claim_ids still act
-    const originalDeadline=row(s,'req_old_idle').lease_deadline_at;
-    assert.equal(s.progress('req_old_idle',idle.claim_id,'still here','subject_a').recorded,true,'pre-migration claim_id rejected');
-    assert.equal(row(s,'req_old_idle').lease_deadline_at,originalDeadline,'migrated progress without work changed the deadline');
-    assert.equal(s.claims().find(c=>c.request_id==='req_old_idle').expired,false,'grant remains valid before the original deadline');
+    assert.equal(s.progress('req_old_idle',idle.claim_id,'Reviewed the queued record','subject_a').recorded,true,'pre-migration claim_id rejected');
+    assert.equal(row(s,'req_old_idle').lease_deadline_at,new Date(now+LEASE).toISOString(),'substantive progress renews the migrated claim');
+    assert.equal(s.claims().find(c=>c.request_id==='req_old_idle').expired,false,'grant remains valid after its accepted progress');
     assert.equal(s.claim('req_old_fresh','dot','subject_a',6).claim_id,fresh.claim_id,'pre-migration claim retry changed the claim_id');
     s.db.close();
     s=open('migrate');assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,78);s.db.close();
@@ -215,6 +214,49 @@ try {
     reopened.db.close();
   }
   pass('successful work and recent-work progress renew only until the original run ceiling');
+
+  {
+    const id='req_progress_only',silentId='req_progress_silent',s=open('progress-only',{
+      limits:{...limits,workerClaimLeaseMs:{dot:MIN}},
+    });
+    try {
+      for(const request of [id,silentId])s.submit(payload(request),{mode:'none'},null,'owner');
+      const began=now,grant=s.claim(id,'fixture','subject_a',6,null,'dot','progress-only',LEASE,null,null,null,3*MIN);
+      s.claim(silentId,'fixture','subject_a',6);
+      const deadline=()=>Date.parse(row(s,id).lease_deadline_at);
+      const progress=(note,claimId=grant.claim_id)=>s.progress(id,claimId,note,'subject_a');
+      now=began+20*1000;
+      s.markNotesSeenByHolder(id,'subject_a');
+      s.claim(id,'fixture','subject_a',6,null,'dot','progress-only',LEASE,null,null,null,3*MIN);
+      progress('   ');
+      progress('dispatched_at=fixture-telemetry');
+      assert.equal(deadline(),began+MIN,'read, exact claim retry, blank and dispatch telemetry are not substantive');
+      now=began+50*1000;
+      assert.equal(progress('Reviewed the request handling change.').recorded,true);
+      assert.equal(row(s,id).last_progress_at,new Date(now).toISOString());
+      assert.equal(row(s,id).last_successful_work_at,null,'no workspace operation was recorded');
+      assert.equal(deadline(),now+MIN,'text progress moves the worker-specific idle lease');
+      const extended=deadline();
+      now=began+65*1000;
+      progress('Reviewed the request handling change.');
+      assert.equal(deadline(),extended,'an exact repeated progress note is not fresh work');
+      assert.deepEqual(s.sweepStaleLeases(),[silentId],'silence still expires at the original worker deadline');
+      now=began+105*1000;
+      progress('Checked the read-side behavior.');
+      now=began+160*1000;
+      progress('Wrote the comparison.');
+      assert.equal(deadline(),began+3*MIN,'the original absolute run limit still wins');
+      now=began+3*MIN;
+      assert.deepEqual(s.sweepStaleLeases(),[id]);
+      const next=s.claim(id,'next','subject_a',6);
+      assert.equal(next.epoch,grant.epoch+1);
+      const nextDeadline=deadline();
+      assert.throws(()=>progress('Late progress from the old grant'),/claim_superseded/);
+      assert.equal(deadline(),nextDeadline,'an old epoch cannot renew another holder');
+      assert.equal(row(s,id).last_progress_at,null,'the new epoch still has no progress');
+    } finally {s.db.close();}
+  }
+  pass('ordinary text-only progress renews the worker lease; empty/replayed/stale notes and silence do not');
 
   // ---- expired-lease takeover by another claimant: refused before expiry, fences the old holder after
   {

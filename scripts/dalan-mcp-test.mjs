@@ -4,7 +4,7 @@
 // through the real OAuth flow, finishes the job so the whole submit -> wait -> result loop is exercised.
 import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -12,6 +12,11 @@ import readline from 'node:readline';
 import { Readable } from 'node:stream';
 import { beginPairing, openSession, DEMO_REDIRECT } from '../src/demo-worker.mjs';
 import { reservedPort } from '../src/test-support/port.mjs';
+import { adminRequest } from '../src/admin-http-client.mjs';
+import { adminSocketPath } from '../src/admin-socket.mjs';
+import { defaultPath, ownerReceiptFile } from '../src/paths.mjs';
+import { workOfferFingerprint } from '../src/owner-capability.mjs';
+import { recentReceiptProofs } from '../src/recent-requester-jobs.mjs';
 
 import { createRequesterWorkRoute, handleFrame, main, projectAdmission, TOOLS } from '../src/mcp-stdio.mjs';
 import { DatabaseSync } from 'node:sqlite';
@@ -21,8 +26,8 @@ process.env.DALAN_TEST_NO_GITHUB = '1';
 // This branch executes fully wired stdio dispatch against the fake owner adapter without opening a socket.
 if(process.argv.includes('--continuing-fixture-only')) {
   const ids={first:'fixture_mcp_first',next:'fixture_mcp_next',subagent:'sg_'+ 'A'.repeat(26)};
-  const postCalls=[], ownerJobs=new Map();
-  let legacy=false, offer=true, native=false;
+  const postCalls=[], ownerJobs=new Map(), fingerprints=new Map();
+  let legacy=false, offer=true, native=false, verifyOffer=true;
   const credential=()=> 'fixture qualification';
   const call=async(route,{method,token,payload})=>{
     assert.equal(token,'fixture qualification');
@@ -38,11 +43,17 @@ if(process.argv.includes('--continuing-fixture-only')) {
       assert.equal(payload.owner_token,token);
       if(ownerJobs.has(job.request_id))return {...job,duplicate:true};
       ownerJobs.set(job.request_id,job);
+      fingerprints.set(job.request_id,workOfferFingerprint(payload,token));
       return job;
     }
     if(url.pathname==='/get') {
       assert.equal(url.searchParams.get('peek'),'1');
       const job=ownerJobs.get(url.searchParams.get('id'));
+      const fingerprint=url.searchParams.get('offer_fingerprint');
+      if(fingerprint!==null&&verifyOffer) {
+        if(fingerprint!==fingerprints.get(job?.request_id))throw {code:'work_offer_conflict'};
+        return {...job,offer_identity_verified:true};
+      }
       return {...job,...(offer?{offer:{state:'accepted'}}:{})};
     }
     if(url.pathname==='/questions')return {request_id:url.searchParams.get('id'),questions:[{question_id:'fixture-question'}]};
@@ -117,7 +128,9 @@ if(process.argv.includes('--continuing-fixture-only')) {
     assert.equal(reply.structuredContent.request_certainty,'unconfirmed');
     assert.equal(reply.structuredContent.subagent_id,key.subagent_id);
     assert.equal(reply.structuredContent.request_id,key.request_id);
-    assert.deepEqual(reply.structuredContent.recovery,{tool:'dalan_work_recover',arguments:key});
+    const recovery=reply.structuredContent.recovery;
+    assert.match(recovery.arguments.offer_fingerprint,/^[a-f0-9]{64}$/);
+    assert.deepEqual(recovery,{tool:'dalan_work_recover',arguments:{...key,offer_fingerprint:recovery.arguments.offer_fingerprint}});
     if(loss!=='before_commit') {
       const recovered=await route(reply.structuredContent.recovery.tool,reply.structuredContent.recovery.arguments);
       assert.equal(recovered.structuredContent.status,'queued');
@@ -125,6 +138,24 @@ if(process.argv.includes('--continuing-fixture-only')) {
     assert.equal(posts,1);
     assert.ok(!JSON.stringify(reply).includes('fixture qualification'));
   }
+  let remembered=false;
+  const ambiguous=createRequesterWorkRoute({credential,remember:()=>{remembered=true;},
+    call:async(url,opts)=>{
+      if(url==='/submit')throw new Error('fixture lost offer response');
+      return call(url,opts);
+    }});
+  const reply=await ambiguous('dalan_work_offer',{...initial,assignment:{...assignment,brief:'Read a different sample'}});
+  assert.equal(reply.structuredContent.request_certainty,'unconfirmed');
+  const recovery=reply.structuredContent.recovery;
+  const collision=await ambiguous(recovery.tool,recovery.arguments);
+  assert.equal(collision.structuredContent.code,'work_offer_conflict');
+  assert.equal(collision.structuredContent.report,undefined);
+  assert.equal(remembered,false);
+  verifyOffer=false;
+  const unsupportedBridge=await ambiguous(recovery.tool,recovery.arguments);
+  assert.equal(unsupportedBridge.structuredContent.code,'work_offer_unverified');
+  assert.equal(unsupportedBridge.structuredContent.report,undefined);
+  assert.equal(remembered,false);
   console.log('PASS ordinary stdio offers a durable original ID, reconnects, follows, answers, and fails closed without native or keyed owner capabilities');
   process.exit(0);
 }
@@ -298,7 +329,7 @@ try {
 
   // tools/list: exact names, schemas and annotations.
   const tools = (await rpc('tools/list', {})).result.tools;
-  assert.deepEqual(tools.map(t => t.name).sort(), ['dalan_accept', 'dalan_answer', 'dalan_cancel', 'dalan_correct', 'dalan_forecast', 'dalan_questions', 'dalan_result', 'dalan_status', 'dalan_submit', 'dalan_wait', 'dalan_work_answer', 'dalan_work_artifact', 'dalan_work_correct', 'dalan_work_follow', 'dalan_work_offer', 'dalan_work_questions', 'dalan_work_recover', 'dalan_work_withdraw']);
+  assert.deepEqual(tools.map(t => t.name).sort(), ['dalan_accept', 'dalan_answer', 'dalan_cancel', 'dalan_correct', 'dalan_forecast', 'dalan_jobs', 'dalan_questions', 'dalan_result', 'dalan_status', 'dalan_submit', 'dalan_wait', 'dalan_work_answer', 'dalan_work_artifact', 'dalan_work_correct', 'dalan_work_follow', 'dalan_work_offer', 'dalan_work_questions', 'dalan_work_recover', 'dalan_work_withdraw']);
   const byName = Object.fromEntries(tools.map(t => [t.name, t]));
   for (const tool of tools) {
     assert.equal(tool.inputSchema.type, 'object', tool.name);
@@ -356,6 +387,48 @@ try {
   assert.notEqual(status.isError, true, JSON.stringify(status));
   assert.equal(typeof textOf(status), 'object');
 
+  // Use the real private route over one disposable bridge, with independent receipt homes.
+  const recentSocket = adminSocketPath(defaultPath(home, '.local/share/dot-bridge'));
+  const recentAssignment = brief => ({ schema_version: 1, request_id: `req_${randomUUID()}`,
+    brief, inputs: [], expected_output: 'Text report.', execution_scope: 'read-only' });
+  const older = recentAssignment('Older fixture job\nDo not return older details.');
+  const foreign = recentAssignment('Other home fixture job\nDo not return other details.');
+  const newer = recentAssignment('Newer fixture job\r\nDo not return newer details.');
+  const submitRecent = async assignment => {
+    const reply = await call('dalan_submit', { assignment, execution: 'none' });
+    assert.notEqual(reply.isError, true);
+    assert.equal(textOf(reply).status, 'queued');
+  };
+  await submitRecent(older);
+  const otherHome = fs.mkdtempSync(path.join(home, 'other-requester-'));
+  const otherReceipts = path.join(defaultPath(otherHome, '.local/share/dot-bridge'), 'receipts');
+  fs.mkdirSync(otherReceipts, { mode: 0o700, recursive: true });
+  const otherProof = randomBytes(32).toString('hex');
+  const foreignSubmit = await adminRequest(recentSocket, '/submit', { method: 'POST',
+    payload: { assignment: foreign, owner_token: otherProof, worker: WORKER, execution: 'none' } });
+  assert.equal(foreignSubmit.status, 'queued');
+  fs.writeFileSync(ownerReceiptFile(otherReceipts, foreign.request_id),
+    JSON.stringify({ request_id: foreign.request_id, token: otherProof }), { mode: 0o600 });
+  await submitRecent(newer);
+
+  const recent = await call('dalan_jobs', {});
+  assert.notEqual(recent.isError, true);
+  const listed = textOf(recent).jobs;
+  assert.deepEqual(listed.map(({ request_id, summary }) => [request_id, summary]), [
+    [newer.request_id, 'Newer fixture job'], [older.request_id, 'Older fixture job'],
+  ]);
+  assert.ok(listed[0].created_at > listed[1].created_at, 'newest submission first');
+  for (const row of listed) {
+    assert.deepEqual(Object.keys(row).sort(), ['created_at', 'request_id', 'status', 'summary', 'worker']);
+    assert.equal(row.status, 'queued');
+  }
+  const other = await adminRequest(recentSocket, '/owner-recent-jobs', { method: 'POST',
+    payload: { items: recentReceiptProofs(otherReceipts) } });
+  assert.deepEqual(other.jobs.map(({ request_id, summary }) => [request_id, summary]),
+    [[foreign.request_id, 'Other home fixture job']]);
+  for (const assignment of [older, newer]) assert.notEqual((await call('dalan_cancel', { request_id: assignment.request_id })).isError, true);
+  await adminRequest(recentSocket, '/cancel', { method: 'POST', token: otherProof, payload: { id: foreign.request_id } });
+
   // submit -> worker finishes -> wait -> result
   const requestId = `req_${randomUUID()}`;
   const assignment = { schema_version: 1, request_id: requestId, brief: 'Report the exact phrase: mcp roundtrip report.', inputs: [], expected_output: 'Text report.', execution_scope: 'read-only' };
@@ -374,7 +447,7 @@ try {
   }
   const madeUpHandle = await call('dalan_work_offer', { subagent_id: 'codex-dalan-ops-status-sentence', assignment });
   assert.equal(madeUpHandle.isError, true);
-  assert.match(madeUpHandle.content[0].text, /is not a handle Dalan returned.*Leave subagent_id out on a first offer/);
+  assert.match(madeUpHandle.content[0].text, /is not a handle Dalan returned.*Use dalan_jobs to find your request ID/);
   const forecast = await call('dalan_forecast', { assignment, execution: 'none' });
   assert.notEqual(forecast.isError, true, JSON.stringify(forecast));
   const forecastAnswer = textOf(forecast);

@@ -18,13 +18,13 @@ export function resultDeliveryMetrics(db,since,until) {
   const legacy=db.prepare(`SELECT r.request_id,r.receipt_id,r.created_at,a.delivery,n.id,n.state,n.attempts,
       ack.acknowledged_at
     FROM reports r JOIN assignments a USING(request_id)
-    LEFT JOIN notifications n ON n.request_id=r.request_id AND n.kind IN (${inList(notificationKinds)}) AND n.body IS NULL
+    LEFT JOIN notifications n ON n.request_id=r.request_id AND n.kind IN (${inList(notificationKinds)}) AND n.body IS NULL AND n.created_at<=?
     LEFT JOIN legacy_result_acks ack ON ack.request_id=r.request_id AND ack.event_id=n.id
       AND ack.report_receipt_id=r.receipt_id AND ack.thread_id=a.thread_id AND ack.environment_id=a.environment_id
       AND a.delivery_adapter IN (${inList(adapterNames)})
     WHERE r.late=0 AND r.created_at BETWEEN ? AND ? AND a.status='finished'
       AND NOT EXISTS (SELECT 1 FROM protocol_jobs p WHERE p.request_id=r.request_id)
-    ORDER BY r.request_id,n.id`).iterate(...notificationKinds,...adapterNames,since,until);
+    ORDER BY r.request_id,n.id`).iterate(...notificationKinds,until,...adapterNames,since,until);
   const legacyWorks=new Map();
   for(const row of legacy) {
     const item=legacyWorks.get(row.request_id)??{

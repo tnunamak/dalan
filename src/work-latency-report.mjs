@@ -13,7 +13,7 @@ function record(stat,delay,censored) {
   else stat[censored?'right_censored':'unknown']++;
 }
 
-export function workLatencyReport(db,timelines,{since,until}) {
+export function workLatencyReport(db,timelines,{since,until,statusAt=(_id,status)=>status}) {
   const rows=db.prepare(`SELECT a.request_id,a.status,a.created_at,a.priority,${kindSql} kind,
       r.claim_id result_claim,r.worker result_worker,r.created_at result_at
     FROM assignments a LEFT JOIN reports r ON r.request_id=a.request_id AND r.late=0 AND r.created_at<?
@@ -42,7 +42,8 @@ export function workLatencyReport(db,timelines,{since,until}) {
       e.worker===a.result_worker&&e.ms>=resultAt&&attempts.some(x=>x.key===attemptKey(e)&&x.claimed<=resultAt&&x.end===e.ms));
     // An observed live submission without a result is censored if still in flight or known cancelled.
     // Finished legacy work with a missing milestone is unknown, not a slow or zero observation.
-    const censored=queued&&(a.status!=='finished'&&(a.status!=='cancelled'||Number.isFinite(jobEnd)));
+    const status=statusAt(a.request_id,a.status);
+    const censored=queued&&(status!=='finished'&&(status!=='cancelled'||Number.isFinite(jobEnd)));
     record(group.claimed,firstClaim-created,censored&&!first);
     record(group.started,firstStart-created,censored&&knownAttempts===attempts.length);
     record(group.result,boundResult?resultAt-created:Infinity,censored);

@@ -75,8 +75,22 @@ async function fixture(test) {
       adapters.push(a); await a.init(); return a;
     };
     const state = async id => { try { return JSON.parse(await readFile(join(stateDir, `${id}.json`), 'utf8')); } catch (e) { if (e.code === 'ENOENT') return null; throw e; } };
-    const finish = (rid, text) => { const row = rows.get(rid); row.status = 'finished'; row.report = { outcome: 'completed', result: text }; };
-    await test({ home, socket, cwd, rows, adapter, state, finish, hook: fn => { hook = fn; } });
+    // A persisted intent is written before submission: require both the owner row and the admitted session.
+    const waitForAdmission = async (sid, rid) => {
+      let pending;
+      await waitFor(async () => {
+        if (!rows.get(rid)?.assignment) return false;
+        pending = (await state(sid))?.pending;
+        return pending?.rid === rid && pending.submission_pending !== true;
+      }, `admitted fixture request ${rid}`);
+      return pending;
+    };
+    const finish = (rid, text) => {
+      const row = rows.get(rid);
+      assert.ok(row, `cannot finish fixture request ${rid} before submission`);
+      row.status = 'finished'; row.report = { outcome: 'completed', result: text };
+    };
+    await test({ home, socket, cwd, rows, adapter, state, waitForAdmission, finish, hook: fn => { hook = fn; } });
   } finally {
     for (const a of adapters) a.kill('SIGKILL');
     await Promise.all(adapters.map(a => a.exited));
@@ -142,7 +156,7 @@ registerCase(1, async () => fixture(async f => {
   await entered.promise; a.cancel(sid);
   assert.equal((await bounded(pa)).result?.stopReason, 'cancelled');
   const pb = a.prompt(sid, '[dot-decision:review_turn_b]\nnew brief');
-  await waitFor(async () => (await f.state(sid))?.pending?.rid === 'review_turn_b', 'B persisted');
+  await f.waitForAdmission(sid, 'review_turn_b');
   held.resolve();
   // A was cancelled before its submit, so its acquire stops there: A is never submitted.
   await sleep(300);
@@ -217,8 +231,25 @@ registerCase(4, async () => {
   for (const steer of [false, true]) await fixture(async f => {
     const root = steer ? 'review_expired_steer' : 'review_expired_restore';
     const brief = 'the original assignment', a = await f.adapter(), sid = (await a.newSession(f.cwd)).sessionId;
+    const submitEntered = deferred(), releaseSubmit = deferred();
+    f.hook(async ({ url, rid }) => {
+      if (url.pathname === '/submit' && rid === root) {
+        submitEntered.resolve();
+        await releaseSubmit.promise;
+      }
+      return false;
+    });
     const original = a.prompt(sid, `[dot-decision:${root}]\n${brief}`);
-    await waitFor(async () => (await f.state(sid))?.pending?.rid === root, 'original saved');
+    try {
+      await bounded(submitEntered.promise);
+      const pending = (await f.state(sid))?.pending;
+      assert.equal(pending?.rid, root);
+      assert.equal(pending?.submission_pending, true);
+      assert.equal(f.rows.has(root), false, 'saved intent can exist before its owner row');
+    } finally {
+      releaseSubmit.resolve();
+    }
+    await f.waitForAdmission(sid, root);
     let b;
     if (steer) {
       // A failed cancel leaves queued recovery state in the same process; expiry can precede the steer.
@@ -259,14 +290,14 @@ registerCase(4, async () => {
 registerCase(5, async () => fixture(async f => {
   const a = await f.adapter(), sid = (await a.newSession(f.cwd)).sessionId, root = 'review_process_old';
   const pa = a.prompt(sid, `[dot-decision:${root}]\nold job`);
-  await waitFor(async () => (await f.state(sid))?.pending?.rid === root, 'old job saved');
+  await f.waitForAdmission(sid, root);
   const b = await f.adapter(); await b.loadSession(sid, f.cwd);
   const held = deferred(), entered = deferred(); let first = true;
   f.hook(async ({ url, rid }) => {
     if (url.pathname === '/get' && rid === root && f.rows.get(root).status === 'finished' && first) { first = false; entered.resolve(); await held.promise; }
     return false;
   });
-  f.finish(root, 'OLD RESULT'); await entered.promise;
+  f.finish(root, 'OLD RESULT'); await bounded(entered.promise);
   const competing = await bounded(b.prompt(sid, 'Continue where you left off.'));
   assert.equal(competing.error?.code, -32000, 'a second process cannot own an active session');
   assert.match(competing.error.message, /session.*another adapter/);
@@ -274,13 +305,13 @@ registerCase(5, async () => fixture(async f => {
   held.resolve(); assert.equal((await bounded(pa)).result?.stopReason, 'end_turn');
   // B loaded stale state before A finished. On obtaining ownership it must read the latest state.
   const pb = b.prompt(sid, '[dot-decision:review_process_new]\nnew job');
-  await waitFor(async () => (await f.state(sid))?.pending?.rid === 'review_process_new', 'new process state survives');
+  await f.waitForAdmission(sid, 'review_process_new');
   f.finish('review_process_new', 'NEW RESULT');
   assert.equal((await bounded(pb)).result?.stopReason, 'end_turn');
   assert.equal(b.text('agent_message_chunk'), 'NEW RESULT');
   // A killed owner must leave a lock that the next adapter takes over and leave the saved assignment recoverable.
   const pc = b.prompt(sid, '[dot-decision:review_process_crash]\nsurvive owner crash');
-  await waitFor(async () => (await f.state(sid))?.pending?.rid === 'review_process_crash' && f.rows.has('review_process_crash'), 'admitted crash job saved');
+  await f.waitForAdmission(sid, 'review_process_crash');
   b.kill('SIGKILL'); await b.exited; await pc;
   const c = await f.adapter(); await c.loadSession(sid, f.cwd);
   const pd = c.prompt(sid, 'Continue where you left off.');
@@ -298,7 +329,7 @@ registerCase(5, async () => fixture(async f => {
 registerCase(6, async () => fixture(async f => {
   const a = await f.adapter(), sid = (await a.newSession(f.cwd)).sessionId;
   const p = a.prompt(sid, '[dot-decision:review_external_cancel]\nfirst job');
-  await waitFor(async () => (await f.state(sid))?.pending?.rid === 'review_external_cancel', 'first job persisted');
+  await f.waitForAdmission(sid, 'review_external_cancel');
   f.rows.get('review_external_cancel').status = 'cancelled';
   const terminal = await bounded(p);
   assert.equal(terminal.error?.code, -32000); assert.match(terminal.error.message, /was cancelled/);
@@ -492,8 +523,9 @@ registerCase(14, async () => fixture(async f => {
   f.hook(async({url})=>{if(url.pathname==='/submit')submits++;return false;});
   const a=await f.adapter(),sid=(await a.newSession(f.cwd)).sessionId;
   a.prompt(sid,'[dot-decision:review_recovery]\nOriginal task');
-  await waitFor(async()=> (await f.state(sid))?.pending?.work_id,'identity persisted');
-  const original=(await f.state(sid)).pending.original_prompt_request_id;
+  const admitted = await f.waitForAdmission(sid, 'review_recovery');
+  const original = admitted.original_prompt_request_id;
+  assert.ok(original, 'admitted work has its original prompt identity');
   a.kill('SIGKILL');await a.exited;
   f.finish('review_recovery','STORED TERMINAL');
   f.rows.get('review_recovery').delivery=[{id:'terminal-1',kind:'result'}];
@@ -561,7 +593,8 @@ registerCase(16, async () => fixture(async f => {
 registerCase(17, async () => fixture(async f => {
   const a=await f.adapter(),sid=(await a.newSession(f.cwd)).sessionId;
   const p=a.send('session/prompt',{sessionId:sid,_meta:{delegatedTaskId:'original-host-task'},prompt:[{type:'text',text:'[dot-decision:review_host_ids]\nTask'}]});
-  await waitFor(async()=> (await f.state(sid))?.pending?.original_host_task_id,'host identity persisted');
+  const admitted = await f.waitForAdmission(sid, 'review_host_ids');
+  assert.equal(admitted.original_host_task_id, 'original-host-task');
   f.finish('review_host_ids','TERMINAL');await bounded(p);
   const b=await f.adapter();await b.loadSession(sid,f.cwd);
   assert.equal((await bounded(b.prompt(sid,bridge.CONTINUE_PROMPT))).result.stopReason,'end_turn');
@@ -578,7 +611,7 @@ registerCase(18, async () => fixture(async f => {
   });
   const a=await f.adapter(),sid=(await a.newSession(f.cwd)).sessionId;
   const p=a.prompt(sid,'[dot-decision:review_cancel_outage]\nTask');
-  await waitFor(async()=> (await f.state(sid))?.pending?.rid,'work saved');
+  await f.waitForAdmission(sid, 'review_cancel_outage');
   a.cancel(sid,{dalanControl:{intent:'withdraw_work',scope:'job:review_cancel_outage'}});
   assert.match((await bounded(p)).error?.message ?? '', /withdrawal not yet confirmed/);
   assert.match(a.rawText('agent_message_chunk'),/requester_interrupted: true; worker_state: still_running; work_id: review_cancel_outage; compute_stopped: unknown/);
@@ -796,8 +829,12 @@ registerCase(29, async () => fixture(async f => {
   const a = await f.adapter(), sid = (await a.newSession(f.cwd)).sessionId;
   const prompt = a.prompt(sid, '[dot-decision:review_submit_5xx]\nsubmit then fail');
   await waitFor(() => submits === 1, 'submit reached the bridge');
-  a.cancel(sid, { dalanControl: { intent: 'interrupt_wait' } }); await sleep(300); finishSubmit.resolve();
-  assert.equal((await bounded(prompt)).result?.stopReason, 'cancelled');
+  a.cancel(sid, { dalanControl: { intent: 'interrupt_wait' } });
+  try {
+    assert.equal((await bounded(prompt)).result?.stopReason, 'cancelled', 'interrupt is handled while the submit reply is held');
+  } finally {
+    finishSubmit.resolve();
+  }
   await waitFor(() => f.rows.get('review_submit_5xx')?.status === 'queued', 'late submission remains running after local interruption');
   assert.equal(submits, 1, 'no retry after the interrupt');
 }));
@@ -1514,16 +1551,21 @@ registerCase(98, async () => fixture(async f => {
 }));
 
 registerCase(100, async () => fixture(async f => {
-  const rid='review_cancel_finished_conflict';
+  const rid='review_cancel_finished_conflict'; let attempts = 0;
   f.hook(async ({url,res,json}) => {
     if(url.pathname!=='/cancel')return false;
+    attempts++;
     f.finish(rid,'LATE-RESULT-MUST-NOT-RETURN');
     json(res,{error:'revision_conflict'},409); return true;
   });
   const adapter=await f.adapter(); const sid=(await adapter.newSession(f.cwd)).sessionId;
   const running=adapter.prompt(sid,`[dot-decision:${rid}]\nSuppress the result after withdrawal starts.`);
-  await waitFor(()=>f.rows.has(rid),'original work'); f.rows.get(rid).protocol_revision=1;
-  adapter.cancel(sid); await bounded(running);
+  await f.waitForAdmission(sid, rid);
+  f.rows.get(rid).protocol_revision=1;
+  // Test the withdrawal conflict, not which side of the separate grace timer Continue lands on.
+  adapter.cancel(sid, { dalanControl: { intent: 'withdraw_work', scope: `job:${rid}` } });
+  assert.equal((await bounded(running)).result?.stopReason, 'cancelled');
+  assert.equal(attempts, 1, 'withdrawal observed exactly one conflict with the finished row');
   const resumed=await bounded(adapter.prompt(sid,bridge.CONTINUE_PROMPT));
   assert.equal(resumed.result.stopReason,'cancelled');
   assert.doesNotMatch(adapter.rawText('agent_message_chunk'),/LATE-RESULT-MUST-NOT-RETURN/);
@@ -2011,19 +2053,23 @@ registerCase(411, async () => fixture(async f => {
     'no observation notice after the cancel');
 }));
 registerCase(412, async () => fixture(async f => {
-  const rid = 'review_cancel_expired', entered = deferred(), release = deferred(); let held = false;
-  f.hook(async ({ url }) => {
-    if (url.pathname !== '/get' || f.rows.get(rid)?.status !== 'cancelled') return false;
-    if (!held) { held = true; entered.resolve(); }
+  const rid = 'review_cancel_expired', entered = deferred(), release = deferred();
+  f.hook(async ({ url, rid: requested }) => {
+    if (requested !== rid || url.pathname !== '/get' || f.rows.get(rid)?.status !== 'cancelled') return false;
+    entered.resolve();
     await release.promise; return false;
   });
   const a = await f.adapter({ DOT_ACP_CANCEL_BUDGET_MS: '5000' }), sid = (await a.newSession(f.cwd)).sessionId;
   const prompt = a.prompt(sid, `[dot-decision:${rid}]\nCancel as the work expires`);
-  await waitFor(() => f.rows.has(rid), 'submitted');
-  const row = f.rows.get(rid); row.status = 'cancelled'; row.cancelled_reason = 'expired';
-  await bounded(entered.promise);
-  a.cancel(sid); release.resolve();
-  assert.equal((await bounded(prompt)).result?.stopReason, 'cancelled');
+  try {
+    await f.waitForAdmission(sid, rid);
+    const row = f.rows.get(rid); row.status = 'cancelled'; row.cancelled_reason = 'expired';
+    await bounded(entered.promise);
+    a.cancel(sid);
+    assert.equal((await bounded(prompt, 8000)).result?.stopReason, 'cancelled', 'cancel is handled while the expiry reply is held');
+  } finally {
+    release.resolve();
+  }
   assert.doesNotMatch(a.rawText('agent_thought_chunk'), /expired unclaimed; resubmitting/,
     'no expiry notice after the cancel');
   assert.equal(f.rows.has(`${rid}_r2`), false, 'cancelled work is not resubmitted');
@@ -2032,5 +2078,7 @@ registerCase(412, async () => fixture(async f => {
 const only = process.argv[2] ? Number(process.argv[2]) : null;
 for (const [finding, test] of cases) {
   if (only && finding !== only) continue;
-  await test(); console.log(`PASS ACP review finding ${finding}`);
+  try { await test(); }
+  catch (cause) { throw new Error(`ACP review finding ${finding} failed: ${cause.message}`, { cause }); }
+  console.log(`PASS ACP review finding ${finding}`);
 }

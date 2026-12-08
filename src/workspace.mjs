@@ -8,7 +8,7 @@ import zlib from 'node:zlib';
 import { spawnSync, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { checkOutcome } from './lifecycle.mjs';
-import { checkResponse } from './check-response.mjs';
+import { CHECK_RESPONSE_MS, checkResponse } from './check-response.mjs';
 import { secretContent, isSensitiveRepoPath, matchesCredentialPathTerm, withheldRepoPath, isSourceExemptionPath, sensitivePolicyPaths } from './submission-policy.mjs';
 import { argvTestFiles, assignmentInput, assignmentNamedCheck, isNamedCheck, prepareGithubRepo, detectCheck, detectCheckWithOrigin, availableChecks, workspaceCheck, mirrorPath, withCheckMetadata, checkSpecsAt, checkSummary, selectCheckTestFiles } from './projects.mjs';
 import { hostBackend, hostReadiness, capabilityNotAvailable, TRUST, withEvidence } from './execution.mjs';
@@ -114,7 +114,7 @@ function closedWorkspace(a,requestId,claimId,claimEpoch,currentEpoch) {
   if(a.status==='claimed'&&claimEpoch!==undefined&&currentEpoch!==undefined&&claimEpoch!==currentEpoch) return coded('claim_superseded',`claim ${claimId} for ${requestId} was superseded by epoch ${currentEpoch}; stop using this claim. This affects only ${requestId}.`);
   return coded('assignment_not_claimed',`assignment ${requestId} is not claimed (status ${a.status}); its workspace is not open. This affects only ${requestId}.`);
 }
-const CHECK_GUIDANCE='run_check runs a listed check in the bridge sandbox on this claim\'s workspace, with your applied patches. It does not run on your machine. Call run_check with check_id (not check or name) after apply_patch and before finish. Its receipt is bridge-verified evidence; a test you ran yourself is not. available_check_details says what each id runs. If you finish with a patch and have not run the default check on it, the bridge runs default itself before it stores your report.';
+const CHECK_GUIDANCE='run_check runs a listed check in the bridge sandbox on this claim\'s workspace, with your applied patches. It does not run on your machine. Call run_check with check_id (not check or name) after apply_patch and before finish. Its receipt is bridge-verified evidence; a test you ran yourself is not. available_check_details says what each id runs. For a patch without a matching check, finish runs the configured check before storing the report. If finish starts a check and returns checks_running as its reason, poll workspace_result and send the same finish after the check ends.';
 function git(args,opts={}) { const r=spawnSync('git',args,{encoding:'utf8',timeout:10000,maxBuffer:12*1024*1024,...opts,env:gitEnv(opts.env)}); if(r.error||r.status!==0) throw new Error(`git failed: ${(r.stderr||r.error?.message||'').slice(0,300)}`); return r.stdout; }
 function relative(p,allowDot=false) { if (allowDot && (p===undefined||p==='')) return ''; if(typeof p!=='string'||!p||Buffer.byteLength(p)>1024||p.includes('\0')||path.isAbsolute(p)||p.split('/').some(x=>!x||x==='.'||x==='..'||x.toLowerCase()==='.git'||x.includes('\\'))) throw new Error('invalid project-relative path'); return p; }
 function safePath(dir,p,existing=false) { p=relative(p); let cursor=dir; for(const part of p.split('/')) { cursor=path.join(cursor,part); try { if(fs.lstatSync(cursor).isSymbolicLink()) throw new Error('symlink traversal denied'); } catch(e) { if(e.code!=='ENOENT') throw e; if(existing) throw new Error('file not found'); } } return cursor; }
@@ -1209,7 +1209,7 @@ export class Workspace {
       'This record states only what the bridge observed. A command or definition label does not show which program the command ran; owner review of the diff stays necessary.'].filter(Boolean).join(' ');
     return evidence;
   }
-  async check(requestId,claimId,subject,checkId,worker='dot',testFiles,connectionId=undefined) {
+  async check(requestId,claimId,subject,checkId,worker='dot',testFiles,connectionId=undefined,responseMs=undefined) {
     const context=this.context(requestId,claimId,subject,false,worker);
     const filtered=isFilteredHostRead(context.a.assignment);
     if(!filtered&&context.a.assignment.execution_scope!=='implementation') this.context(requestId,claimId,subject,true,worker);
@@ -1376,7 +1376,10 @@ export class Workspace {
       return {check_run_id:checkRunId,status:'failed',error:error.message};
     } finally {try{if(scratch) fs.rmSync(scratch,{recursive:true,force:true});}finally{this.activeChecks.delete(requestId);this.checkEffects.delete(requestId);}} })();
     this.checkEffects.set(requestId,work);
-    return checkResponse(work,{check_run_id:checkRunId,status:'running'},this.checkResponseOptions);
+    const responseOptions=responseMs===undefined?this.checkResponseOptions:{
+      ...this.checkResponseOptions,responseMs:Math.min(responseMs,this.checkResponseOptions?.responseMs??CHECK_RESPONSE_MS),
+    };
+    return checkResponse(work,{check_run_id:checkRunId,status:'running'},responseOptions);
   }
   // A patch must not reach finish unchecked. When the worker finishes an implementation job on a host repository with a diff and
   // no check has run on that exact diff, the bridge runs the owner's `default` check itself and waits for it, so a check_passed or
@@ -1428,7 +1431,7 @@ export class Workspace {
     }
     return ids.includes(CHECK_BEFORE_FINISH)?CHECK_BEFORE_FINISH:null;
   }
-  async checkBeforeFinish(requestId,claimId,subject,worker='dot',{waitMs=CHECK_BEFORE_FINISH_WAIT_MS,outcome='completed'}={}) {
+  async checkBeforeFinish(requestId,claimId,subject,worker='dot',{waitMs=CHECK_BEFORE_FINISH_WAIT_MS,outcome='completed',deferPending=false}={}) {
     const a=this.store.get(requestId);
     if(a.status!=='claimed'||a.assignment.execution_scope!=='implementation'||!a.assignment.inputs?.some(input=>input.github_repo)) return null;
     // A blocked report is checked only when the worker left a change in the workspace; it never creates one.
@@ -1449,14 +1452,17 @@ export class Workspace {
       return null;
     };
     try {
-      // waitMs bounds the whole step. A check still running when it ends would make the finish snapshot throw 'check still running'
-      // with no hint what to do, so say so plainly: the check keeps going and the next finish picks it up, so nothing is lost.
-      const began=Date.now();
+      // Bound only the reply wait, not the check or its host budgets. A pending reply must never reach the snapshot.
+      const began=Date.now(), replyBudget=deferPending?Math.min(waitMs,CHECK_RESPONSE_MS):waitMs;
+      const remaining=()=>Math.max(0,replyBudget-(Date.now()-began));
+      const start=checkId=>deferPending
+        ?this.check(requestId,claimId,subject,checkId,worker,undefined,undefined,remaining())
+        :this.check(requestId,claimId,subject,checkId,worker);
       const settle=async()=>{
         const work=this.checkEffects.get(requestId);
         if(!work||!this.activeChecks.has(requestId)) return;
         let timer;
-        try { await Promise.race([work.catch(()=>{}),new Promise(resolve=>{timer=setTimeout(resolve,Math.max(0,waitMs-(Date.now()-began)));})]); } finally { clearTimeout(timer); }
+        try { await Promise.race([work.catch(()=>{}),new Promise(resolve=>{timer=setTimeout(resolve,remaining());})]); } finally { clearTimeout(timer); }
         if(this.activeChecks.has(requestId)) throw new FinishCheckPending();
       };
       // A check the worker started (any check id) must end first, whether or not the bridge would start one itself: the snapshot
@@ -1480,18 +1486,22 @@ export class Workspace {
       const unusable=result=>result?.status==='capability_not_available'||result?.skipped;
       let ran=checkId, started;
       // A test-file check that cannot run (its selection is refused, say) falls back to the default check once, so the change is still tested.
-      try { started=await this.check(requestId,claimId,subject,checkId,worker); }
+      try { started=await start(checkId); }
       catch(error) { if(checkId===CHECK_BEFORE_FINISH) throw error; started={skipped:true,reason:checkSkipReason(error)}; }
       await settle();
       if(unusable(started)&&checkId!==CHECK_BEFORE_FINISH&&availableChecks(input.github_repo,dir).includes(CHECK_BEFORE_FINISH)&&!covered()) {
         ran=CHECK_BEFORE_FINISH;
-        started=await this.check(requestId,claimId,subject,CHECK_BEFORE_FINISH,worker);
+        started=await start(CHECK_BEFORE_FINISH);
         await settle();
       }
       if(unusable(started)) return skipped(`${ran}: ${started.reason??'refused'}`);
       return {check_id:ran,started:started?.check_run_id??null};
     } catch(error) {
-      if(error instanceof FinishCheckPending) throw error;
+      if(error instanceof FinishCheckPending) {
+        if(!deferPending) throw error;
+        const pending=this.store.db.prepare("SELECT id FROM check_jobs WHERE request_id=? AND claim_id=? AND status='running' ORDER BY started_at DESC LIMIT 1").get(requestId,claimId);
+        return {checks_pending:true,...(pending?{check_run_id:pending.id}:{})};
+      }
       // Cleanup may throw after check() has already persisted a completed result.
       if(covered()) return null;
       return skipped(checkSkipReason(error));
