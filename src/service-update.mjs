@@ -423,6 +423,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
     const base = await probe(home, receipt), legacy = base.legacy === true;
     const configBeforeCandidate = configurationDigest(home, receipt);
     const tested = await candidateProbe(home, receipt, candidate);
+    if (tested.cleanupFailure) throw Object.assign(new Error('candidate self-check child did not stop; the current service was not switched'), { cleanupFailure: tested.cleanupFailure });
     if (configurationDigest(home, receipt) !== configBeforeCandidate) fail('service configuration changed during candidate self-check; retry update');
     if (base.version !== oldVersion || tested.version !== r.version) fail('service probe returned an unexpected package version');
     if (!completeCatalogs(legacy ? tested : base, tested, workers)) fail('candidate self-check failed or worker catalogs are incomplete');
