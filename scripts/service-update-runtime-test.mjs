@@ -158,6 +158,26 @@ try {
   };
   const receipt = { unit: 'dalan-fixture.service', enable_workspace: false, enable_t3: false };
   {
+    const guard = fakeCandidateSpawn();
+    const child = new EventEmitter();
+    Object.assign(child, { pid: 125, exitCode: null, signalCode: null, spawned: true, signals: [] });
+    child.kill = signal => { child.signals.push(signal); return true; };
+    let scratch;
+    await assert.rejects(probeCandidate(home, receipt, candidate, {
+      serviceEnvironment: () => ({}),
+      scratchBase: tmp,
+      spawn: (command, args, options) => {
+        if (!scratch) { scratch = options.env.HOME; return guard(command, args, options); }
+        return child;
+      },
+      stopBounds: { termTimeoutMs: 1, killTimeoutMs: 1 },
+      probeService: async () => ({ version: '0.6.0', catalogs: {} }),
+    }), { code: 'service_update_probe_cleanup_failed' });
+    assert.deepEqual(child.signals, ['SIGTERM', 'SIGKILL']);
+    assert.equal(child.listenerCount('close'), 1, 'only the original child observer remains');
+    assert.ok(fs.existsSync(scratch), 'unconfirmed shutdown retains the disposable home');
+  }
+  {
     let unitQuery = 0;
     const launchEnvironments = [];
     let launches = 0;
