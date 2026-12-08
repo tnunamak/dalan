@@ -108,8 +108,42 @@ function testApplyReceiptAcrossStoreRestart() {
     fs.rmSync(fixture,{recursive:true,force:true});
   }
 }
+function testApplyProvenanceIsBoundOnce() {
+  const store=new Store(':memory:');
+  try {
+    const id='req_apply_provenance', pin={github_repo:'fixture/repo',base_sha:'a'.repeat(40)};
+    store.submit({schema_version:1,request_id:id,brief:'Isolated accepted patch evidence',inputs:[pin],
+      expected_output:'one patch',execution_scope:'implementation'},'none',null,'synthetic-apply-receipt-owner');
+    const {claim_id}=store.claim(id,'fixture-worker');
+    const digest=sha('accepted patch bytes'), oldDigest=sha('prior nonmatching bytes');
+    const check=(runId, inputDigest, execution='host')=>{
+      store.db.prepare('INSERT INTO check_jobs(id,request_id,claim_id,check_id,diff_sha256,status,started_at) VALUES(?,?,?,?,?,?,?)')
+        .run(runId,id,claim_id,'fixture',inputDigest,'completed',store.stamp());
+      store.db.prepare('INSERT INTO check_runs(id,request_id,claim_id,check_id,exit_code,timed_out,output_artifact_id,output_sha256,duration_ms,created_at,diff_sha256,phase,evidence) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)')
+        .run(runId,id,claim_id,'fixture',0,0,'art_fixture_output',sha('check output'),1,store.stamp(),inputDigest,'check',
+          JSON.stringify({execution,trust:'bridge_verified',input_diff_sha256:inputDigest}));
+    };
+    check('check_worker_only',digest,'worker');
+    check('check_stale_patch',oldDigest);
+    check('check_original_host',digest);
+    const accepted=store.finish(id,claim_id,'completed','fixture report','fixture result',undefined,{
+      diff_sha256:digest,patch_artifact:{artifact_id:'art_fixture_patch',sha256:digest,size:20}
+    });
+    const first=store.reserveApply(id), current=store.reserveApply(id);
+    assert.throws(()=>store.confirmApply(id,{attempt:first.attempt}),/superseded/);
+    const confirmed=store.confirmApply(id,{attempt:current.attempt}).apply_receipt;
+    assert.equal(confirmed.report_receipt_id,accepted.receipt_id);
+    assert.equal(confirmed.patch_sha256,digest);
+    assert.deepEqual(confirmed.host_check_run_ids,['check_original_host']);
+    check('check_after_apply',digest);
+    assert.deepEqual(store.reserveApply(id).apply_receipt,confirmed);
+    assert.deepEqual(store.confirmApply(id,{attempt:current.attempt}).apply_receipt,confirmed);
+    assert.deepEqual(store.applyReceipt(id),confirmed);
+  } finally { store.db.close(); }
+}
 testApplyReceiptAcrossStoreRestart();
 testAuthoritativeApplyReceipt();
+testApplyProvenanceIsBoundOnce();
 
 // A checkout at BASE, and the patch the worker would build there (a.txt one -> uno, plus a new file).
 const main = repo('main'); write(main, 'a.txt', 'one\ntwo\n'); const BASE = commit(main, 'base');
@@ -310,6 +344,8 @@ assert.deepEqual(await detectPresentPatches([{rid:'req_build_cccc'}], mine, {fet
 const home = path.join(base, 'home'), root = path.join(home, '.local/share/dot-bridge'), receipts = path.join(root, 'receipts');
 fs.mkdirSync(receipts, { recursive: true, mode: 0o700 });
 const RID = 'req_applycli0001', ART = 'art_applycli0001';
+const cliApplyReceipt={receipt_id:'apply_durable_fixture',report_receipt_id:'report_durable_fixture',
+  patch_sha256:sha(PATCH),host_check_run_ids:['check_distinct_host_fixture']};
 fs.writeFileSync(path.join(receipts, createHash('sha256').update(RID).digest('hex') + '.json'), JSON.stringify({ request_id: RID, token: 't'.repeat(32), body: 'x', delivery: 'none' }) + '\n');
 let evidenceSha = sha(PATCH), served = PATCH, decided = [], getStatus = 'finished', reportOutcome = 'completed', correctionLandsDuringDownload = false, corrected = false;
 // The fake bridge's apply reservation: null, 'applying', 'applied' or 'released'. dropConfirm loses the confirm; the other flags break one step.
@@ -327,7 +363,7 @@ const server = http.createServer((req, res) => {
     // correction exists, even when the tree already holds the patch); confirm and release need it.
     if (body.phase === 'reserve') {
       if (corrected) return refuse();
-      if (reservation === 'applied') return json(200, { request_id: RID, state: 'applied' });
+      if (reservation === 'applied') return json(200, { request_id: RID, state: 'applied', apply_receipt: cliApplyReceipt });
       const open = reservation === 'applying';
       if (corrected) return refuse();
       log(); reservation = 'applying'; currentAttempt = 'tok' + (++attemptNo); if (correctionAfterReserve) corrected = true;
@@ -338,7 +374,7 @@ const server = http.createServer((req, res) => {
       if (dropConfirm) return req.socket.destroy();
       if (reservation !== 'applying') return json(400, { error: 'no open apply reservation for ' + RID });
       if (body.attempt !== currentAttempt) return json(400, { error: 'superseded apply attempt for ' + RID + ': not the current attempt; reserve again' });
-      log(); reservation = 'applied'; return json(200, { request_id: RID, decision: 'applied' });
+      log(); reservation = 'applied'; return json(200, { request_id: RID, decision: 'applied', apply_receipt: cliApplyReceipt });
     }
     if (body.phase === 'release') {
       if (!body.force && body.attempt !== currentAttempt) return json(400, { error: 'superseded apply attempt for ' + RID + ': not the current attempt' });
@@ -504,6 +540,13 @@ try {
   r = await run('apply', RID, '--dir', cli, '--json');
   assert.equal(r.code, 0, r.stderr); const out = JSON.parse(r.stdout);
   assert.equal(out.applied, true); assert.deepEqual(out.files.sort(), ['a.txt', 'new.txt']); assert.equal(out.decision, 'applied');
+  assert.deepEqual(out.apply_receipt,cliApplyReceipt);
+  const retriesBefore=decided.length;
+  const replay=await run('apply',RID,'--dir',cli,'--json');
+  assert.equal(replay.code,0,replay.stderr);
+  assert.deepEqual(JSON.parse(replay.stdout).apply_receipt,out.apply_receipt);
+  assert.equal(JSON.parse(replay.stdout).already_present,true);
+  assert.equal(decided.length,retriesBefore,'a same-tree retry does not record another decision');
   assert.equal(fs.readFileSync(path.join(cli, 'a.txt'), 'utf8'), 'uno\ntwo\n');
   assert.deepEqual(decided.map(d => [d.id, d.decision, d.phase, d.via, d.token]), [[RID, 'applied', 'reserve', 'apply', 't'.repeat(32)], [RID, 'applied', 'confirm', 'apply', 't'.repeat(32)]], 'reserve, then write, then confirm');
   assert.equal(reservation, 'applied');

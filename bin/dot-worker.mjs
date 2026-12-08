@@ -833,7 +833,9 @@ async function main() {
         // patch is written only with a token from this run (every touched file is restored if the write fails), then confirmed.
         // If the tree already holds the patch (a run died after the write), only the confirm is missing.
         let files=[], written=false;
-        if(open&&patchMatchesWorktree(dir,patch)) {
+        const receiptOf=reply=>reply.apply_receipt?{apply_receipt:reply.apply_receipt}:{};
+        if(createHash('sha256').update(patch).digest('hex')!==art.sha256) throw new Error('patch sha256 does not match the accepted artifact');
+        if((open||got.apply?.state==='applied')&&patchMatchesWorktree(dir,patch)) {
           // The tree already holds the patch. The bridge still checks for a correction: a revised job's result is never recorded.
           let reserved;
           try { reserved=await reserve(); }
@@ -845,8 +847,8 @@ async function main() {
               +`To undo it: git -C ${worktreeRoot(dir)??dir} apply -R ${keep}\n`
               +`Or run dalan apply ${id} --release (it changes no file), then revert the files by hand.`),{local_code:'stale_revision'});
           }
-          if(reserved.state!=='applied') { const decided=await confirm(reserved.attempt); result={request_id:id,applied:true,dir,files,already_present:true,decision:decided.decision}; }
-          else result={request_id:id,applied:true,dir,files,already_present:true,decision:'applied'};
+          if(reserved.state!=='applied') { const decided=await confirm(reserved.attempt); result={request_id:id,applied:true,dir,files,already_present:true,decision:decided.decision,...receiptOf(decided)}; }
+          else result={request_id:id,applied:true,dir,files,already_present:true,decision:'applied',...receiptOf(reserved)};
         } else {
           try { applyPatch({...patchArgs,checkOnly:true}); }
           catch(e) {
@@ -863,7 +865,7 @@ async function main() {
               +`To give up without applying: dalan apply ${id} --release (it changes no file).`);
           }
           const reserved=await reserve();
-          if(reserved.state==='applied') { files=applyPatch(patchArgs); written=true; result={request_id:id,applied:true,dir,files,decision:'applied'}; }
+          if(reserved.state==='applied') { files=applyPatch(patchArgs); written=true; result={request_id:id,applied:true,dir,files,decision:'applied',...receiptOf(reserved)}; }
           else {
             try { files=applyPatch(patchArgs); written=true; }
             catch(e) {
@@ -871,7 +873,7 @@ async function main() {
               throw Object.assign(new Error(`apply_failed: ${e.message}${released?`. ${id} is not applied and can be applied again.`:`. The bridge could not be told; ${id} still shows an apply in progress: run dalan apply ${id} --release, or run it again.`}`),{local_code:'apply_failed'});
             }
             const decided=await confirm(reserved.attempt);
-            result={request_id:id,applied:true,dir,files,already_present:false,decision:decided.decision};
+            result={request_id:id,applied:true,dir,files,already_present:false,decision:decided.decision,...receiptOf(decided)};
           }
         }
       } finally { fs.rmSync(tmp,{recursive:true,force:true}); }

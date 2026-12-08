@@ -1143,6 +1143,12 @@ export class Store {
         input_pins TEXT NOT NULL,
         confirmed_at TEXT NOT NULL
       ); PRAGMA user_version=76;`);
+      // Additive side table: old apply receipts stay readable and never acquire inferred evidence.
+      this.db.exec(`CREATE TABLE IF NOT EXISTS apply_receipt_evidence(
+        request_id TEXT PRIMARY KEY REFERENCES apply_receipts(request_id) ON DELETE CASCADE,
+        patch_sha256 TEXT NOT NULL,
+        host_check_run_ids TEXT NOT NULL
+      );`);
       if(!this.db.prepare("SELECT 1 FROM pragma_table_info('claims') WHERE name='run_timeout_ms'").get())
         this.db.exec('ALTER TABLE claims ADD COLUMN run_timeout_ms INTEGER');
       // Older bridges read every open row of worker_breaks as a primary-worker hold.
@@ -4198,7 +4204,10 @@ export class Store {
       if(a.status!=='finished') throw new Error('only a finished assignment can be decided');
       const open=this.db.prepare("SELECT reserved_at FROM apply_reservations WHERE request_id=? AND state='applying'").get(id);
       const refusal=this.staleRefusal(id,{record:!open}); if(refusal) return {request_id:id,stale_refusal:refusal};
-      if(!open&&this.latestDecision(id)?.decision==='applied') return {request_id:id,state:'applied',resumed:false};
+      if(!open&&this.latestDecision(id)?.decision==='applied') {
+        const apply_receipt=this.applyReceipt(id);
+        return {request_id:id,state:'applied',resumed:false,...(apply_receipt?{apply_receipt}:{})};
+      }
       const at=this.stamp(), attempt=randomBytes(16).toString('hex');
       this.db.prepare("INSERT INTO apply_reservations(request_id,state,reserved_at,attempt) VALUES(?,'applying',?,?) ON CONFLICT(request_id) DO UPDATE SET state='applying',reserved_at=excluded.reserved_at,resolved_at=NULL,reason=NULL,attempt=excluded.attempt").run(id,at,attempt);
       return {request_id:id,state:'applying',resumed:!!open,since:at,attempt};
@@ -4216,7 +4225,11 @@ export class Store {
   }
   applyReceipt(id) {
     const row=this.db.prepare('SELECT * FROM apply_receipts WHERE request_id=?').get(id);
-    return row?{...row,input_pins:JSON.parse(row.input_pins)}:null;
+    if(!row) return null;
+    const evidence=this.db.prepare('SELECT patch_sha256,host_check_run_ids FROM apply_receipt_evidence WHERE request_id=?').get(id);
+    return {...row,input_pins:JSON.parse(row.input_pins),...(evidence?{
+      patch_sha256:evidence.patch_sha256,host_check_run_ids:JSON.parse(evidence.host_check_run_ids)
+    }:{})};
   }
   confirmApply(id,{attempt,note=null,via='apply'}={}) { return this.transaction(() => {
     const {row,current}=this.currentAttempt(id,attempt);
@@ -4229,11 +4242,29 @@ export class Store {
     const result=this.recordDecision(id,'applied',{note,via,fenced:true});
     // Only this fenced confirmation can attest an actual apply. The terminal
     // report and assignment inputs are retained, immutable source records.
-    const source=this.db.prepare('SELECT r.receipt_id,a.payload FROM reports r JOIN assignments a USING(request_id) WHERE r.request_id=? AND r.late=0').get(id);
+    const source=this.db.prepare('SELECT r.receipt_id,r.claim_id,r.workspace_evidence,a.payload FROM reports r JOIN assignments a USING(request_id) WHERE r.request_id=? AND r.late=0').get(id);
     if(source&&!result.duplicate) {
       const pins=triageFields(JSON.parse(source.payload),{}).repos??[];
       this.db.prepare('INSERT INTO apply_receipts(request_id,receipt_id,report_receipt_id,input_pins,confirmed_at) VALUES(?,?,?,?,?)')
         .run(id,`apply_${randomUUID()}`,source.receipt_id,JSON.stringify(pins),result.at);
+      const snapshot=source.workspace_evidence?JSON.parse(source.workspace_evidence):null;
+      const digest=snapshot?.patch_artifact?.sha256;
+      // This is the accepted report's patch, not a receipt supplied by the
+      // requester during confirm. Match a completed bridge-observed check's
+      // input, not whichever check ran last on the assignment.
+      if(typeof digest==='string' && /^[a-f0-9]{64}$/.test(digest) && digest===snapshot.diff_sha256) {
+        const rows=this.db.prepare(`SELECT r.id
+          FROM check_runs r JOIN check_jobs j ON j.id=r.id AND j.request_id=r.request_id AND j.claim_id=r.claim_id
+          WHERE r.request_id=? AND r.claim_id=? AND j.status='completed'
+            AND r.phase='check' AND r.exit_code=0 AND r.timed_out=0
+            AND CASE WHEN json_valid(r.evidence) THEN
+              json_extract(r.evidence,'$.trust')=? AND json_extract(r.evidence,'$.execution')='host'
+              AND json_extract(r.evidence,'$.input_diff_sha256')=? AND COALESCE(json_extract(r.evidence,'$.cancelled'),0)=0
+            ELSE 0 END
+          ORDER BY r.created_at,r.id`).all(id,source.claim_id,TRUST.bridge,digest);
+        this.db.prepare('INSERT INTO apply_receipt_evidence(request_id,patch_sha256,host_check_run_ids) VALUES(?,?,?)')
+          .run(id,digest,JSON.stringify(rows.map(({id})=>id)));
+      }
     }
     return {...result,apply_receipt:this.applyReceipt(id)};
   }); }
