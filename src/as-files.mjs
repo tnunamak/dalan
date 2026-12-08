@@ -53,7 +53,15 @@ export function writeAtomic(file, text, {createOnly=false}={}) {
   if(createOnly) {
     try { fs.linkSync(temp, file); }
     finally { fs.rmSync(temp, { force: true }); }
-  } else fs.renameSync(temp, file);
+  } else {
+    try { fs.renameSync(temp, file); }
+    catch (error) {
+      // Publication failed: remove only our unpublished sibling, without
+      // replacing the original file or masking the rename failure.
+      try { fs.rmSync(temp, { force: true }); } catch { /* best effort */ }
+      throw error;
+    }
+  }
   const dirFd = fs.openSync(path.dirname(file), 'r');
   try { fs.fsyncSync(dirFd); } finally { fs.closeSync(dirFd); }
 }
