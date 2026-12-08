@@ -2263,12 +2263,16 @@ const adminServer=http.createServer(async(req,res)=>{
       const kind=typeof body.meta?.task_kind==='string'?body.meta.task_kind:payload.execution_scope;
       const priority=body.background===true?'background':'normal';
       const refusals=new Map();
+      let unavailableCandidate=false;
       const candidate=(name,rank=false)=>{
         try{
           assertTarget(repoPolicyFor(payload),name);
           assertRepoAllowed(name,payload);
           const snapshot=store.destinationSnapshot(name,jobExecution,payload);
-          if(snapshot&&(!snapshot.policy.allowed||snapshot.revision!==destinationRevision))return null;
+          if(snapshot&&(!snapshot.policy.allowed||snapshot.revision!==destinationRevision)) {
+            unavailableCandidate=true;
+            return null;
+          }
           const required=jobExecution==='host'?requiredCapabilities?.filter(x=>ADAPTER_CAPABILITY_NAMES.includes(x)):requiredCapabilities;
           const adapter=workers.workers.get(name)?.adapter;
           admitAdapterCapabilities(adapter,required,catalogProfile,{registryQuestions:adapter==='registry-questions-v1'&&
@@ -2280,7 +2284,10 @@ const adminServer=http.createServer(async(req,res)=>{
             : store.activeSubscriptions().filter(x=>x.worker===name).map(x=>({subject:x.principal}));
           // A no-OAuth single local worker needs no remote OAuth registration.
           if(!principals.length&&!oauth&&workers.workers.size===1)principals.push({subject:'local-principal'});
-          if(!principals.length)return null;
+          if(!principals.length) {
+            unavailableCandidate=true;
+            return null;
+          }
           if(!rank)return {worker:name};
           const forecast=store.admissionAnswer(name,kind,priority,{callerWaiting:body.caller_waiting===true});
           return {worker:name,free_lanes:store.holdingBreak(name)?0:Math.max(...principals.map(p=>store.freeLanes(p.subject,name,redeliveryLimits.laneCapacity,claimCapacity))),
@@ -2301,7 +2308,8 @@ const adminServer=http.createServer(async(req,res)=>{
       const target=continuingSelection&&!legacyContinuing
         ? resolveContinuingWorker({pin:body.worker,boundTarget:routingBinding,autoAllowed,refusals,
             candidates:routingBinding?[]:body.worker!==undefined?[candidate(body.worker)].filter(Boolean):
-              autoAllowed?[...workers.workers.keys()].map(w=>candidate(w,true)).filter(Boolean):[]})
+              autoAllowed?[...workers.workers.keys()].map(w=>candidate(w,true)).filter(Boolean):[],
+            unavailableCandidate})
         : retry?(body.worker===undefined?storedTarget:submitTarget(workers,body.worker)):submitTarget(workers,body.worker);
       if(!retry) assertTarget(workers,target??'dot');
       if(existingRequest) {

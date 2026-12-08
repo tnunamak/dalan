@@ -682,18 +682,24 @@ export function submitTarget(profile,requested) {
 
 // Pure ranking over candidates whose authorization was checked by the owner
 // route. Capacity is advisory and never overrides a pin or durable binding.
-export function resolveContinuingWorker({pin,boundTarget,candidates=[],autoAllowed=true,refusals=new Map()}){
+export function resolveContinuingWorker({pin,boundTarget,candidates=[],autoAllowed=true,refusals=new Map(),unavailableCandidate=false}){
+  // Connection and destination checks share one anonymous hint, never a candidate's name or policy.
+  const availabilityHint=unavailableCandidate?'Check that a worker can connect and run this request at an approved destination.':undefined;
   const fail=(code,message,detail)=>{throw Object.assign(new Error(message),{continuing_selection_code:code,...(detail?{continuing_selection_detail:detail}:{})});};
   if(boundTarget){
     if(pin!==undefined&&pin!==boundTarget)fail('continuing_worker_conflict','Use the worker already bound to this continuing job.');
     return boundTarget;
   }
   if(pin!==undefined){
-    if(!candidates.some(c=>c.worker===pin))fail('no_eligible_worker','The pinned worker is not eligible for this request.',refusals.get(pin));
+    if(!candidates.some(c=>c.worker===pin))fail('no_eligible_worker','The pinned worker is not eligible for this request.',refusals.get(pin)??availabilityHint);
     return pin;
   }
   if(!autoAllowed)fail('worker_pin_required','Select an approved worker for work outside the automatic read-only route.');
-  if(!candidates.length)fail('no_eligible_worker','No configured worker is currently eligible for this request.',[...refusals].map(([w,m])=>`${w}: ${m}`).join('; ')||undefined);
+  if(!candidates.length){
+    const detail=[...refusals].map(([w,m])=>`${w}: ${m}`);
+    if(availabilityHint)detail.push(availabilityHint);
+    fail('no_eligible_worker','No configured worker is currently eligible for this request.',detail.join('; ')||undefined);
+  }
   const score=n=>Number.isFinite(n)&&n>=0?n:Infinity;
   const capacity=n=>Number.isInteger(n)&&n>=0?n:-1;
   return [...candidates].sort((a,b)=>capacity(b.free_lanes)-capacity(a.free_lanes)||
