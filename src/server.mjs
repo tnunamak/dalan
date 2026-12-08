@@ -1631,6 +1631,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
     sweepExpired();
     const audit=t3Audit.prepareT3Audit(name,a,principal.worker);
     t3Audit.appendT3Audit(store.db,audit,principal.subject,'started');
+    let blockedByThreadGrant=false;
     try {
       if((name==='t3_thread_list'||name==='t3_thread_read')&&t3ReadToolsOff()) {
         t3Audit.appendT3Audit(store.db,audit,principal.subject,'blocked: t3_read_tools=off');
@@ -1645,8 +1646,9 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         const authorize=()=>{
           const threads=toolRegistry.t3Threads(name,principal);
           if(name!=='t3_thread_list' && !threads.has(a.threadId)) {
+            blockedByThreadGrant=true;
             log(control.destinationDeniedEvent(name,principal.worker,audit.call_id));
-            throw new RegistryError('tool_unavailable','tool unavailable');
+            throw new RegistryError('tool_unavailable',"thread not in this worker's grant");
           }
           return threads;
         };
@@ -1670,7 +1672,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       if(result && typeof result==='object' && Object.hasOwn(result,'_audit_ids')) { const {_audit_ids,...publicResult}=result; return publicResult; }
       return result;
     } catch(error) {
-      t3Audit.appendT3Audit(store.db,audit,principal.subject,`error: ${redactSinkText(error.message).slice(0,300)}`);
+      t3Audit.appendT3Audit(store.db,audit,principal.subject,blockedByThreadGrant?'blocked: thread not granted':`error: ${redactSinkText(error.message).slice(0,300)}`);
       throw error;
     }
   }
@@ -2023,6 +2025,8 @@ async function dispatch(message,principal,signal,callId,onOffer,onReleaseSent) {
         const result=quiesceRpcRefusal();
         return p.name==='claim'?withClaimErrorAdvice(result,p.arguments??{},principal):result;
       }
+      const args=p.arguments??{};
+      let claimsReturned=0;
       try {
         const claimed=p._meta?.[releaseMetadataKey];
         const incompatible=workerRelease.refusal(principal,claimed,p.name);
@@ -2030,7 +2034,8 @@ async function dispatch(message,principal,signal,callId,onOffer,onReleaseSent) {
           const result={content:[{type:'text',text:JSON.stringify(incompatible)}],structuredContent:incompatible,isError:true};
           return p.name==='claim'?withClaimErrorAdvice(result,p.arguments??{},principal):result;
         }
-        const result=batchCapacityReply(p.name,await tool(p.name,p.arguments??{},principal,notifyTools.has(p.name)?p._meta:undefined,signal),principal,callId,onOffer,p.arguments?.free_slots);
+        const result=batchCapacityReply(p.name,await tool(p.name,args,principal,notifyTools.has(p.name)?p._meta:undefined,signal),principal,callId,onOffer,p.arguments?.free_slots);
+        if(p.name==='claim') claimsReturned=Array.isArray(result?.claims)?result.claims.length:typeof result?.claim_id==='string'?1:0;
         if(!sealing()&&compatibleReleaseReply(result,signal?.aborted)&&!incompatible){
           const work=['read_file','apply_patch','run_check'].includes(p.name)&&typeof p.arguments?.claim_id==='string'&&
             typeof p.arguments?.request_id==='string'&&result?.isError!==true&&result?.error==null&&result?.ok!==false;
@@ -2061,6 +2066,16 @@ async function dispatch(message,principal,signal,callId,onOffer,onReleaseSent) {
         if(typeof e.code==='string'&&e.code.startsWith('worker_pin_'))error.structuredContent={code:e.code};
         if(oauth&&e.message==='insufficient_scope')error._meta={'mcp/www_authenticate':[[challenge(oauth,scopeFor(p.name)),'error="insufficient_scope"','error_description="Required scope is missing"'].join(', ')]};
         return p.name==='claim'?withClaimErrorAdvice(error,p.arguments??{},principal):error;
+      } finally {
+        // Log the outer RPC once, not the internal single claims in a batch.
+        if(p.name==='claim') {
+          const batch=Object.hasOwn(args,'next');
+          const next=batch&&Number.isSafeInteger(args.next)&&args.next>=1&&args.next<=8?args.next:undefined;
+          try {
+            log({kind:'claim_call',call_id:callId,worker:principal.worker,mode:batch?'next':'request_id',
+              ...(next===undefined?{}:{next}),claims_returned:claimsReturned});
+          } catch { /* Diagnostics must not change the RPC result. */ }
+        }
       }
     }
     case 'events/list': return {events:[event]};

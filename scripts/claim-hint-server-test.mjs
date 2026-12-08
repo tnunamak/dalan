@@ -117,6 +117,7 @@ const batchFixture=process.env.DALAN_BATCH_CLAIM_FIXTURE==='1';
 const plainFixture=process.env.DALAN_PLAIN_CLAIM_GUIDANCE_FIXTURE==='1';
 const env={...fixtureEnv(home),HOME:home,DOT_BRIDGE_PORT:'0',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_T3_DRY_RUN:'1',DOT_BRIDGE_RESUME_IDLE_MS:'0'};
 if(batchFixture) env.DALAN_CATALOG_PROFILE='batch-claim-v1';
+else if(!plainFixture) env.DALAN_ENABLE_T3_TOOLS='1';
 fs.mkdirSync(path.join(home,'.config/dalan'),{recursive:true,mode:0o700});
 fs.writeFileSync(path.join(home,'.config/dalan/limits.json'),JSON.stringify(plainFixture?{max_claimed_outer_assignments:8,worker_lane_capacity:8}:{max_claimed_outer_assignments:4,worker_claim_hint:{dot:batchFixture?3:1},...(batchFixture?{max_unstarted_claims:2}:{})}),{mode:0o600});
 if(batchFixture) fs.writeFileSync(path.join(home,'.config/dalan/workers.json'),JSON.stringify({
@@ -138,6 +139,12 @@ async function rpc(name,args={},method='tools/call') {
   const b=await r.json();assert.equal(r.status,200,JSON.stringify(b));return b.result;
 }
 const parse=r=>{assert.equal(r.isError,false,JSON.stringify(r));return JSON.parse(r.content[0].text);};
+function claimCallLog() {
+  const paths=['dalan','dot-bridge'].map(dir=>path.join(home,'.local/state',dir,'requests.jsonl'));
+  const file=paths.find(candidate=>fs.existsSync(candidate));
+  assert.ok(file,'isolated request log exists');
+  return fs.readFileSync(file,'utf8').trim().split('\n').map(line=>JSON.parse(line)).filter(row=>row.kind==='claim_call');
+}
 const ids=['req_claim_hint_1','req_claim_hint_2','req_claim_hint_3'];
 const assignment=request_id=>({schema_version:1,request_id,brief:'Synthetic fixture',inputs:[],expected_output:'One line',execution_scope:'read-only'});
 const recordFixtureWork=grant=>{
@@ -327,6 +334,17 @@ try {
     assert.deepEqual(remaining.map(x=>x.request_id),readyIds.slice(3));
     assert.equal(parse(await rpc('get',{request_id:skipped})).status,'claimed');
     assert.equal(parse(await rpc('get',{request_id:cancelled})).status,'cancelled');
+    const claimRows=claimCallLog();
+    assert.deepEqual(claimRows.slice(0,2).map(({mode,next,claims_returned})=>({mode,next,claims_returned})),[
+      {mode:'request_id',next:undefined,claims_returned:1},
+      {mode:'request_id',next:undefined,claims_returned:1},
+    ]);
+    assert.ok(claimRows.some(row=>row.mode==='next'&&row.next===8&&row.claims_returned===3),'outer batch success');
+    assert.ok(claimRows.some(row=>row.mode==='next'&&row.next===2&&row.claims_returned===0),'empty or refused batch');
+    for(const row of claimRows) {
+      assert.ok(row.call_id);
+      assert.doesNotMatch(JSON.stringify(row),/batch-worker|fixture-batch|bad-batch|reused-batch|req_batch_/);
+    }
     console.log('PASS batch claim: actual MCP catalogue, guidance, capacity, order, exclusions, retries and single replies');
   } else if(plainFixture) {
     assert.equal(batchFixture,false);
@@ -373,6 +391,9 @@ try {
   assert.equal(done.next_queued.length,1);
   assert.match(done.guidance,/Hold at most 1 claims touched in the last 3 minutes/);
   assert.doesNotMatch(done.guidance,/keep claiming until free_lanes/);
+  const denied=await rpc('t3_thread_wait',{threadId:'11111111-1111-4111-8111-111111111111',timeoutMs:1});
+  assert.equal(denied.isError,true);
+  assert.match(denied.content[0].text,/thread not in this worker's grant/);
   console.log('PASS claim hint: list_pending and claim tell the worker to hold the hinted number of claims; nothing is refused');
   }
 } finally {
