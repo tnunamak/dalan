@@ -632,7 +632,7 @@ test('sink coverage: every output path in the stdio MCP server, git and the rela
   assert.match(mcp,/error: \{ code, message: redactSinkText\(message\),/,'JSON-RPC errors are redacted');
   for(const write of mcp.match(/process\.stderr\.write\([^;]*\);/g)) assert.match(write,/safeDiagnostic\(/,write);
   for(const thrown of src('integrator.mjs').match(/throw new Error\(`git [^;]*;/g)) assert.match(thrown,/safeDiagnostic\(/,thrown);
-  assert.match(src('try.mjs'),/createLineMasker\(text => fs\.appendFileSync\(logFile, text\)\)/);
+  assert.match(src('try.mjs'),/createLineMasker\(text => \{\s*fs\.appendFileSync\(logFile, text\);/,'trial server output is masked before it is logged');
   assert.match(src('owner-report-return.mjs'),/if\(!allowOwnerExact\|\|value\?\.owner_report_exact!==true\)return JSON\.stringify\(redactOutput\(value\)\)/);
   assert.match(src('request-log.mjs'),/redactLogEntry\(/);
   assert.match(src('alerts.mjs'),/sanitizeAlertFields\(rawTitle,rawMessage\)/);
