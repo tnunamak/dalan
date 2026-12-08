@@ -584,7 +584,7 @@ registerCase(18, async () => fixture(async f => {
   assert.equal((await f.state(sid)).pending.rid,'review_cancel_outage');
 }));
 // Worker questions must never end the child turn, and an answer must reach only a live, unanswered question.
-const questionFixture = (f, rid, questions, { onAnswer, onSubmit } = {}) => {
+const questionFixture = (f, rid, questions, { onAnswer, onSubmit, waitStatus = 'question' } = {}) => {
   const answers = [];
   f.hook(async ({ url, res, json, body }) => {
     const row = f.rows.get(rid);
@@ -593,7 +593,7 @@ const questionFixture = (f, rid, questions, { onAnswer, onSubmit } = {}) => {
     if (url.pathname === '/answer') { answers.push(body); if (onAnswer) return onAnswer({ res, json, body }); json(res, { answered: true }); return true; }
     if (url.pathname === '/wait' && row && row.status !== 'finished') {
       if (row.status === 'queued') Object.assign(row, { status: 'claimed', claim: activeQuestionClaim });
-      await sleep(20); json(res, { status: 'question' }); return true;
+      await sleep(20); json(res, { status: waitStatus }); return true;
     }
     return false;
   });
@@ -1748,6 +1748,28 @@ registerCase(116, async () => fixture(async f => {
 }));
 
 cases.set(108, () => import('./acp-malformed-clarification-accept-test.mjs'));
+
+registerCase(111, async () => fixture(async f => {
+  const rid = 'review_q_saved_during_timeout';
+  const dir = join(f.home, 'state', 'answers', rid + '.answers');
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(dir, 'kept.json'), JSON.stringify({ v: 1, job: rid, question_id: 'kept', key: 'answer:kept', text: 'SAVED', expected_revision: null, state: 'prepared' }) + '\n', { mode: 0o600 });
+  let confirmed = false;
+  const answers = questionFixture(f, rid, () => [
+    { question_id: 'kept', text: 'Kept?', purpose: 'clarification', ...(confirmed ? { answer: 'SAVED', answered_at: 'fixture' } : {}) },
+    { question_id: 'fresh', text: 'Not yet presented?', purpose: 'clarification' },
+  ], {
+    waitStatus: 'timeout',
+    onAnswer: ({ res, json }) => { confirmed = true; json(res, { answered: true }); return true; },
+  });
+  const a = await f.adapter(), sid = (await a.newSession(f.cwd)).sessionId;
+  const pending = a.prompt(sid, '[dot-decision:' + rid + ']\nRecover a saved answer during a quiet wait.');
+  await waitFor(() => answers.length === 1, 'saved answer delivered without a question event');
+  assert.equal(answers[0].text, 'SAVED');
+  assert.equal(a.requests.length, 0, 'quiet recovery never elicits a new answer');
+  f.finish(rid, 'SAVED RESULT');
+  assert.equal((await bounded(pending)).result?.stopReason, 'end_turn');
+}));
 
 const only = process.argv[2] ? Number(process.argv[2]) : null;
 for (const [finding, test] of cases) {
