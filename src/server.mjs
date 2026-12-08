@@ -1753,6 +1753,16 @@ function releaseTargets(){
   // authenticated rotations; do not credit a previous actor by worker label.
   return [...workers.workers].flatMap(([worker,profile])=>(profile.connections??[]).map(pin=>({...pin,worker})));
 }
+// Built-in workers may pull without a push subscription. Use only live
+// work-authorized bindings (or the actual owner-local no-OAuth principal).
+store.backgroundAdmissionPrincipals=worker=>{
+  if(as) {
+    const connection=as.store.activeConnection(worker);
+    if(!canonicalScopes(connection?.scopes?.split(/\s+/)??[]).has('dalan.work')) return [];
+    return releaseTargets().filter(p=>p.worker===worker).map(p=>p.subject);
+  }
+  return !oauth&&workers.workers.size===1?['local-principal']:[];
+};
 async function dispatch(message,principal,signal,callId,onOffer,onReleaseSent) {
   const p=message.params??{};
   switch(message.method) {
@@ -2130,6 +2140,10 @@ const adminServer=http.createServer(async(req,res)=>{
       if(dryRun) store.checkRetry(submitted,delivery,environmentId,owner,body.review===true,body.background===true?'background':'normal',meta,submitted,target,explicitExecution,requiredCapabilities,commandKey,supersedes,destinationRevision,revises,follows,body.caller_waiting);
       const disclosure=isNew?store.destinationSnapshot(target??'dot',jobExecution,payload):existingRequest.destination_approval?.snapshot??null;
       if(dryRun) {
+        if(priority==='background'&&!store.hasAssignment(payload.request_id)&&
+            (!order||order.verdict==='admissible'||order.verdict==='defer')&&
+            store.backgroundCapacityFull(assignedWorker,supersedes?.target_id??(revises?.withdraw_prior?revises.prior_id:null)))
+          throw new Error('background_capacity_full');
         log({kind:'submit_dry_run',request_id:submitted.request_id,task_kind:meta.task_kind??null,source:meta.source??null,verdict:order?.verdict??'admissible',reason_codes:(order?.reasons??[]).map(r=>r.code),attempt_latency_ms:Date.now()-requestStartedAt});
         const scope=!order||order.verdict==='admissible'?repositoryReadScope(existingRequest?.assignment??payload):{};
         return json(res,200,{dry_run:true,request_id:submitted.request_id,stored:false,...(payload?{admission:admission()}:{}),...(disclosure?{destination_disclosure:disclosure}:{}),...(order??{verdict:'admissible',reasons:[],duplicate:true}),...scope,...(order?.warnings?.length?{submission_warnings:order.warnings}:{})});
@@ -2509,6 +2523,8 @@ const adminServer=http.createServer(async(req,res)=>{
   } catch(e) {
     if(e.owner_access_unavailable===true) return json(res,400,publicOwnerDenial());
     const infrastructure=e.code==='DOT_BRIDGE_INFRASTRUCTURE'||e.code==='ERR_SQLITE_ERROR'||['EIO','ENOSPC','EMFILE','ENFILE','EROFS','ENOENT','EACCES','EPERM'].includes(e.code);
+    // A Store background refusal is thrown before insertion, inside its rollback boundary.
+    if(e.message==='background_capacity_full') mutationMayHaveCommitted=false;
     // Every refusal of a submit carries typed reasons and a verdict, whichever check threw (the compiler or an earlier request check).
     const reasons=!infrastructure&&rejected?(e.reasons??reasonsFromError(e).map(({verdict,retry,blocking,...r})=>r)):null;
     const verdict=reasons?(e.verdict??strongest(reasonsFromError(e))):null;

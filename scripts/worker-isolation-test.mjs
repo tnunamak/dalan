@@ -684,7 +684,7 @@ await check('queued_without_active_subscription counts only live worker work',as
 });
 
 await check('max_queued and background capacity count only their target worker and still enforce its own cap', async () => {
-  const {store}=await fixture('queue-caps');store.backgroundMaxInFlight=2;
+  const {store}=await fixture('queue-caps');store.backgroundMaxInFlight=2;store.capacity=2;
   const put=(worker,priority='normal',cap=null)=>{
     const payload=assignment(rid('cap'));
     return store.submit(payload,{mode:'none'},null,'owner',false,null,priority,null,payload,cap,worker);
@@ -778,6 +778,65 @@ servers.push(server);
 try {
   assert.notEqual(server.port, null, `server did not start: ${server.stderr}`);
   const t3Names = ['t3_thread_list', 't3_thread_read', 'notify_owner'];
+
+  await check('background admission uses idle worker lanes without outranking the caller', async () => {
+    const lane = await startServer('background-capacity', structuredClone(liveProfile));
+    servers.push(lane);
+    try {
+      assert.notEqual(lane.port,null,lane.stderr);
+      for(const worker of ['dot','lark']) {
+        const sub=await lane.rpc(T[worker],'events/subscribe',{name:'assignment.available',arguments:{},
+          delivery:{mode:'webhook',url:`http://127.0.0.1:${hookServer.address().port}/background`,secret:`whsec_${randomBytes(32).toString('base64')}`}});
+        assert.ok(sub.body?.result?.id,JSON.stringify(sub.body));
+      }
+      const cap=JSON.parse(lane.cli(['status','--json']).stdout).background_max_in_flight;
+      assert.ok(cap>=1);
+      const send=(id,worker,{preview=false,background=true,waiting=false}={})=>new Promise((resolve,reject)=>{
+        const payload=JSON.stringify({assignment:{...assignment(id),inputs:[]},worker,execution:'none',
+          owner_token:'fixture-background-owner',delivery:'none',...(background?{background:true}:{}),
+          ...(waiting?{caller_waiting:true}:{})});
+        const req=http.request({socketPath:adminSocketPath(path.dirname(lane.dbPath)),method:'POST',
+          path:preview?'/submit-preview':'/submit',headers:{'content-type':'application/json','content-length':Buffer.byteLength(payload)}},res=>{
+          let body='';res.on('data',v=>body+=v);res.on('end',()=>resolve({status:res.statusCode,body:JSON.parse(body)}));
+        });
+        req.on('error',reject);req.end(payload);
+      });
+      const put=async (worker,options)=>{const id=rid(worker);const result=await send(id,worker,options);
+        assert.equal(result.status,200,JSON.stringify(result.body));return id;};
+      const claim=async (worker,id)=>{const result=await lane.tool(T[worker],'claim',{request_id:id,claimant:'fixture-capacity'});
+        assert.equal(result.ok,true,result.error);};
+      await claim('dot',await put('dot'));
+      for(let i=1;i<cap;i++) {
+        const stale=await put('dot');
+        const db=new DatabaseSync(lane.dbPath);
+        try { db.prepare("UPDATE assignments SET skipped_at=created_at WHERE request_id=?").run(stale); }
+        finally { db.close(); }
+      }
+      for(let i=0;i<3;i++) await claim('lark',await put('lark',{background:i<cap}));
+      for(let i=3;i<cap;i++) await put('lark');
+      const available=await lane.tool(T.dot,'list_pending');
+      assert.equal(available.value.free_lanes,2);
+      const ids=[rid('capacity-a'),rid('capacity-b'),rid('capacity-c')];
+      const preview=await send(ids[0],'dot',{preview:true});
+      assert.equal(preview.body.verdict,'admissible',JSON.stringify(preview.body));
+      const results=await Promise.all(ids.map(id=>send(id,'dot')));
+      assert.equal(results.filter(x=>x.status===200&&!x.body.duplicate).length,2);
+      assert.equal(results.filter(x=>x.body.reasons?.some(r=>r.code==='background_capacity_full')).length,1);
+      const admitted=ids[results.findIndex(x=>x.status===200)];
+      // Concurrent exact replays recover the same result with the window full.
+      const retries=await Promise.all([send(admitted,'dot'),send(admitted,'dot')]);
+      assert.ok(retries.every(x=>x.status===200&&x.body.duplicate&&x.body.request_id===admitted));
+      const refused=rid('lark-full');
+      for(const preview of [true,false]){
+        const result=await send(refused,'lark',{preview});
+        assert.equal(result.body.verdict,'defer');
+        assert(result.body.reasons.some(r=>r.code==='background_capacity_full'));
+      }
+      const caller=await put('dot',{background:false,waiting:true});
+      const listed=await lane.tool(T.dot,'list_pending');
+      assert.equal(listed.value.assignments[0].request_id,caller,'waiting caller must overtake background jobs');
+    } finally {await lane.stop();}
+  });
 
   await check('status CLI preserves worker-scoped evidence',async()=>{
     const id=rid('status-cli');assert.equal(server.submit(id,'lark').code,0);
