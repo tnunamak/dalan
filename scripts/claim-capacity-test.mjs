@@ -158,6 +158,39 @@ try {
   }
   pass('named caps span principals, release at finish, and limit bridge handoff picks without changing another worker');
 
+  {
+    const file=join(dir,'measured-cap.json');
+    writeFileSync(file,JSON.stringify({worker_max_claims:{muse:3}}),{mode:0o600});
+    chmodSync(file,0o600);
+    const settings=loadRedeliveryLimits(file);
+    const unspecified=loadRedeliveryLimits(join(dir,'no-measured-cap.json'));
+    assert.equal(unspecified.workerMaxClaims?.muse,undefined,'unconfigured workers retain current capacity');
+    const workers=parseWorkers({workers:{muse:{connections:[
+      {issuer:'https://fixture.invalid',subject:'measured-muse',client_id:'fixture-client'},
+    ]}}});
+    const s=open('measured-muse',{capacity:8,limits:{...settings,laneCapacity:8},workers});
+    try {
+      for(const id of ['measured-one','measured-two','measured-three','measured-four']) {
+        const work=payload(id);
+        s.submit(work,{mode:'none'},'','owner',false,null,'normal',null,work,null,'muse');
+      }
+      const room=()=>s.batchClaimRoom('measured-muse','muse',8,8);
+      assert.equal(room().ready.length,4);
+      assert.equal(room().available,3);
+      const first=s.claim('measured-one','first','measured-muse',8,null,'muse','first-acquisition');
+      s.claim('measured-two','second','measured-muse',8,null,'muse');
+      s.claim('measured-three','third','measured-muse',8,null,'muse');
+      assert.equal(room().available,0);
+      assert.throws(()=>s.claim('measured-four','fourth','measured-muse',8,null,'muse'),
+        error=>JSON.parse(error.message).error==='capacity_full');
+      assert.equal(s.claim('measured-one','first','measured-muse',8,null,'muse','first-acquisition').claim_id,
+        first.claim_id,'exact retries survive a full measured ceiling');
+      s.finish('measured-one',first.claim_id,'completed','done','done','measured-muse',null,'muse');
+      assert.equal(room().available,1);
+    } finally { s.db.close(); }
+  }
+  pass('an operator-configured measured ceiling bounds offers and new grants without changing implicit defaults');
+
   // Isolated policy: count worker lanes, not principals or the candidate itself.
   {
     let cap=1, occupied=0, reservation=null;
