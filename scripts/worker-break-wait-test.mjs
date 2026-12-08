@@ -22,7 +22,10 @@ function scenario(steps, breakActive = false, confirmMs = 20, {row=()=>({}),canc
   let index = 0, now = 0;
   const ctl = { cancelled: false, pending: { rid: 'fixture' }, abort: new AbortController() };
   const seen = [];
-  const run = runInNewContext(source.slice(start, end) + '\nwaitLoop', {
+  const currentStart=source.indexOf('function currentTurn('), currentEnd=source.indexOf('\nfunction publishPending(',currentStart);
+  assert.ok(currentStart>=0&&currentEnd>currentStart);
+  const session={ctl};
+  const run = runInNewContext(source.slice(currentStart,currentEnd)+'\n'+source.slice(start, end) + '\nwaitLoop', {
     Date: {now: () => now}, AbortSignal, Math, encodeURIComponent, HEARTBEAT_MS: 10, OUTAGE_MS,
     sleep, transient: () => false, publishPending: () => {},
     // Signal-aware like the real one: an aborted signal means no reply. The bridge answers after confirmMs.
@@ -51,8 +54,28 @@ function scenario(steps, breakActive = false, confirmMs = 20, {row=()=>({}),canc
   const say=async (channel,text)=>{
     seen.push([channel,text]);
     if(cancelOnRelay&&channel==='agent_message_chunk'&&/last update/.test(text)) {ctl.cancelled=true;ctl.abort.abort();}
+    return true;
   };
-  return { completion: run({},ctl,say),seen,ctl };
+  return { completion: run(session,ctl,say),seen,ctl };
+}
+
+// A rejected notification must not advance the durable cursor; retry sends only the unconfirmed suffix.
+{
+  const from=source.indexOf('async function relayProgress('),to=source.indexOf('\nasync function handleQuestions(',from);
+  assert.ok(from>=0&&to>from);
+  const receipts=[];
+  const relay=runInNewContext(source.slice(from,to)+'\nrelayProgress',{
+    currentTurn:(session,ctl)=>session.ctl===ctl,
+    publishPending:(_session,ctl)=>receipts.push(ctl.pending.progress_count),
+  });
+  const ctl={pending:{progress_count:0}},session={ctl};
+  const row={progress:[{note:'one'},{note:'two'}]};
+  const seen=[];
+  await relay(session,ctl,async (_channel,note)=>{seen.push(note.trim());return note.trim()==='one';},row);
+  assert.equal(ctl.pending.progress_count,1);
+  await relay(session,ctl,async (_channel,note)=>{seen.push(note.trim());return true;},row);
+  assert.deepEqual(seen,['one','two','two']);
+  assert.deepEqual(receipts,[1,2]);
 }
 
 // Repeated breaks, quiet polls, and absent recovery evidence never fail the turn.
