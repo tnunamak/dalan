@@ -25,7 +25,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - run: sudo apt-get update && sudo apt-get install -y strace
+      # A stalled package mirror download is retried after 15 s instead of waiting 30 s per file.
+      - run: |
+          printf 'Acquire::Retries "5";\nAcquire::http::Timeout "15";\nAcquire::https::Timeout "15";\n' | sudo tee /etc/apt/apt.conf.d/80-ci-retries >/dev/null
+          sudo apt-get update && sudo apt-get install -y strace
+        timeout-minutes: 8
       - run: npm ci
       - run: node scripts/check-test-performance.mjs
       - run: node --test scripts/test-performance.test.mjs
@@ -53,7 +57,7 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.test-plan.outputs.matrix) }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
         with:
@@ -61,13 +65,26 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+      # The runners' package mirror is sometimes very slow (8 December: 13 to 15 minutes for a few MB,
+      # five runs). Keep the downloaded packages in the Actions cache so most runs download nothing.
+      - id: apt-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/apt-archives
+          # A saved cache never changes; raise v1 when newer packages should be cached.
+          key: test-tools-apt-${{ runner.os }}-${{ runner.arch }}-v1
       - name: Install test tools
+        timeout-minutes: 12
         run: |
+          printf 'Acquire::Retries "5";\nAcquire::http::Timeout "15";\nAcquire::https::Timeout "15";\n' | sudo tee /etc/apt/apt.conf.d/80-ci-retries >/dev/null
+          mkdir -p ~/apt-archives/partial
+          archives="-o Dir::Cache::archives=$HOME/apt-archives -o APT::Keep-Downloaded-Packages=true"
           sudo apt-get update
-          sudo apt-get install -y zsh bubblewrap lsof strace
+          sudo apt-get $archives install -y zsh bubblewrap lsof strace
           # The offline sandbox invokes /usr/bin/go and mounts /usr, not
           # a hosted Go toolcache. Restore the distro package's entrypoint.
-          sudo apt-get install -y --reinstall golang-go
+          sudo apt-get $archives install -y --reinstall golang-go
+          sudo chown -R "$USER" ~/apt-archives
           go_binary="$(readlink -e /usr/bin/go)"
           echo "Offline Go executable: $go_binary"
           case "$go_binary" in
@@ -76,6 +93,13 @@ jobs:
           esac
           test -x "$go_binary"
           env -u GOROOT GOTOOLCHAIN=local /usr/bin/go version
+      # Save right after the install, so a later test failure still keeps the downloads.
+      - if: steps.apt-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: ~/apt-archives
+          key: test-tools-apt-${{ runner.os }}-${{ runner.arch }}-v1
       - run: npm ci --prefer-offline
       - name: Run tests
         env:
