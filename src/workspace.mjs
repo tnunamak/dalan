@@ -1416,9 +1416,11 @@ export class Workspace {
     }
     return ids.includes(CHECK_BEFORE_FINISH)?CHECK_BEFORE_FINISH:null;
   }
-  async checkBeforeFinish(requestId,claimId,subject,worker='dot',{waitMs=CHECK_BEFORE_FINISH_WAIT_MS}={}) {
+  async checkBeforeFinish(requestId,claimId,subject,worker='dot',{waitMs=CHECK_BEFORE_FINISH_WAIT_MS,outcome='completed'}={}) {
     const a=this.store.get(requestId);
     if(a.status!=='claimed'||a.assignment.execution_scope!=='implementation'||!a.assignment.inputs?.some(input=>input.github_repo)) return null;
+    // A blocked report is checked only when the worker left a change in the workspace; it never creates one.
+    if(outcome!=='completed'&&!this.store.db.prepare('SELECT 1 FROM workspaces WHERE request_id=?').get(requestId)) return null;
     let diffSha=null;
     const covered=()=>this.store.db.prepare("SELECT 1 FROM check_jobs j JOIN check_runs r ON r.id=j.id WHERE j.request_id=? AND j.claim_id=? AND j.diff_sha256=? AND j.status='completed' AND r.phase='check' LIMIT 1").get(requestId,claimId,diffSha);
     const skipped=reason=>{

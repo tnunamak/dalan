@@ -22,6 +22,8 @@ function run(file, args, timeout = 20000) {
 export async function resolveGithubCommit(repo, ref) {
   if (!REPO.test(repo ?? '')) throw Object.assign(new Error('repository must be owner/name'), { code: 'invalid_repo' });
   if (ref !== undefined && !REF.test(ref)) throw Object.assign(new Error('base must be a commit SHA or branch name'), { code: 'invalid_base' });
+  // Hermetic tests set this so no network lookup is attempted.
+  if (process.env.DALAN_TEST_NO_GITHUB === '1') throw Object.assign(new Error(`could not resolve ${ref ?? 'the default branch'} of ${repo} to a pushed commit`), { code: 'base_unresolved' });
   const viaApi = await run('gh', ['api', `repos/${repo}/commits/${ref ?? 'HEAD'}`, '--jq', '.sha']);
   const sha = viaApi?.trim();
   if (sha && FULL_SHA.test(sha)) return sha.toLowerCase();

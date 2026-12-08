@@ -74,7 +74,8 @@ test('ordinary fresh claims fill available slots before any lane reports work',a
 
 test('batch unstarted cap is transactional and a duplicate cannot consume another slot',async t=>{
   const ids=['capped_first_fixture','capped_second_fixture','capped_third_fixture'];
-  const {store}=fixture(t,ids,{limits:{maxUnstartedClaims:2}});
+  // A partial limits object replaces the defaults, so give the lease the default hour explicitly.
+  const {store}=fixture(t,ids,{limits:{leaseMs:3600000,laneCapacity:6,maxUnstartedClaims:2}});
   const batch={...options,next:3,available:3,acquisitionId:'cap-fixture'};
   const first=await store.claimBatch(batch,take(store));
   assert.equal(first.claims.length,2);
