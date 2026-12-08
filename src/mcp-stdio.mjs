@@ -122,7 +122,7 @@ export const TOOLS = [
 const handleId = {type:'string',pattern:'^sg_[A-Za-z0-9_-]{22,80}$',
   description:'The handle an earlier offer returned. Leave it out on a first offer: Dalan returns one to keep.'};
 // Refusal text for a value that fails a schema pattern, by schema; kept out of the schema so clients see only standard keywords.
-const patternMessages = new Map([[handleId, 'is not a handle Dalan returned (sg_ and 22-80 letters, digits, _ or -). Leave subagent_id out on a first offer: Dalan returns one to keep.']]);
+const patternMessages = new Map([[handleId, 'is not a handle Dalan returned (sg_ and 22-80 letters, digits, _ or -). Leave subagent_id out on a first offer: Dalan returns one to keep. For a job an earlier session asked for: Use dalan_jobs to find your request ID, then call dalan_result or dalan_cancel with it.']]);
 const nativePolicy = {type:'boolean',description:'Refuse ordinary work if native MCP Tasks semantics are required.'};
 const workIdProps = {subagent_id:handleId,request_id:requestId};
 const localSelectionProps = {
@@ -205,9 +205,6 @@ function validate(tool, args) {
       : spec.type === 'integer' ? !Number.isInteger(value) : spec.type === 'array' ? !Array.isArray(value) : typeof value !== spec.type) throw fail(`argument "${key}" must be ${spec.type === 'object' ? 'an object' : `a ${spec.type}`}`);
     if (spec.type === 'array' && value.some(item => typeof item !== 'string' || !item || item.includes(',') || item.includes('\u0000'))) throw fail(`argument "${key}" must contain nonempty capability names`);
     if (spec.enum && !spec.enum.includes(value)) throw fail(`argument "${key}" must be one of ${spec.enum.join(', ')}`);
-    if (tool.name==='dalan_work_recover' && spec===handleId && !new RegExp(spec.pattern).test(value)) {
-      throw fail('subagent_id is not a handle Dalan returned. Use dalan_jobs to find your request ID, then dalan_result for the job, or use the original sg_ handle.');
-    }
     if (spec.pattern && !new RegExp(spec.pattern).test(value)) throw fail(`argument "${key}" ${patternMessages.get(spec) ?? 'is not a valid request id (8-128 letters, digits, _ or -; cannot start with a dash)'}`);
     if (spec.type === 'string' && value.startsWith('--')) throw fail(`argument "${key}" must not start with --`);
   }
