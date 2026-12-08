@@ -20,6 +20,7 @@ import { ownerReportArtifactBytes } from './owner-report-artifact.mjs';
 import { withCheckCoverage } from './check-coverage.mjs';
 import { runHostBudget, parseHostBudget } from './host-budget.mjs';
 import { readVerifiedHostStop, sealHostNotStarted } from './host-budget-receipts.mjs';
+import { uploadedArtifactId } from './uploaded-apply-patch.mjs';
 import { reverifyHostStop } from './host-stop-reverify.mjs';
 
 const sha=b=>createHash('sha256').update(b).digest('hex');
@@ -1539,7 +1540,7 @@ export class Workspace {
     if(row&&row.claim_id!==claimId) throw new Error('artifact binding mismatch');
     if(!row) {
       if(offset!==0) throw new Error('wrong upload offset');
-      const globalId='art_'+sha(Buffer.from(JSON.stringify([requestId,claimId,id]))).slice(0,48);
+      const globalId=uploadedArtifactId(requestId,claimId,id);
       if(this.store.db.prepare('SELECT 1 FROM artifacts WHERE id=?').get(globalId)) throw new Error('artifact id collision');
       const file=path.join(artifacts,globalId);
       this.store.db.prepare('INSERT INTO artifacts(id,request_id,claim_id,kind,path,size,sealed,created_at,retention_until,client_artifact_id,origin_claim_id,origin_epoch) VALUES(?,?,?,?,?,?,0,?,?,?,?,(SELECT epoch FROM claims WHERE request_id=?))')

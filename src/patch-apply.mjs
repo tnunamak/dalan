@@ -7,6 +7,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { workGrantProblem } from './publication-authority.mjs';
 import { writableScope } from './workspace.mjs';
+import { selectUploadedPatch } from './uploaded-apply-patch.mjs';
 
 const git = (dir, args, input, env, encoding = 'utf8', timeout) => spawnSync((env ?? process.env).DALAN_GIT || 'git',
   ['-C', dir, ...args], { input, encoding, maxBuffer: 64 * 1024 * 1024, env, timeout, killSignal: timeout ? 'SIGKILL' : undefined });
@@ -411,6 +412,11 @@ export function listPatchFiles(dir, body, env, runGit=git) {
   // Ask the same parser in reverse too, so rollback captures both endpoints
   // without interpreting a human-readable rename summary or its quoting.
   return [...new Set([...patchPaths(dir, body, env, [], runGit), ...patchPaths(dir, body, env, ['--reverse'], runGit)])];
+}
+
+export function resolveUploadedApplyPatch(got, inspectionDir, fetch) {
+  const allowsPath=got.assignment?.execution_scope==='implementation'?writableScope(got.assignment):null;
+  return selectUploadedPatch(got,{fetch,parseFiles:patch=>listPatchFiles(inspectionDir,patch),allowsPath});
 }
 
 // Checks the digest, the base and `git apply --check`, then applies. Preflight failures touch nothing; a failed apply
