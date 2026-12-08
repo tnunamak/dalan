@@ -150,7 +150,7 @@ try {
       const id=create(worker,kind); clock+=wait;
       const grant=hist.claim(id,'fixture','local-principal',50,null,worker);
       assert.ok(grant.claim_id);
-      if(work!==null) { clock+=work; hist.progress(id,grant.claim_id,'Started fixture work','local-principal',false,worker); }
+      if(work!==null) { clock+=work; hist.recordToolActivity(id,'local-principal',worker,'read_file',{workspace:true,claimId:grant.claim_id}); }
       return {id,grant};
     };
     try {
@@ -184,7 +184,7 @@ try {
       assert.equal(cut().censored.finished_unobserved_start,1);
       assert.equal(cut().censored.claimed_not_started,3);
     } finally { hist.db.close(); }
-    log('admission evidence: claim vs durable progress, sparse history, separately censored work');
+    log('admission evidence: claim vs scoped work, sparse history, separately censored work');
   }
 
   {
@@ -211,13 +211,13 @@ try {
         if(inboxAt===2000) acknowledge();
         if(workAt!==null) {
           clock=submittedAt+workAt;
-          history.progress(requestId,claim_id,'Started fixture work');
+          history.recordToolActivity(requestId,'local-principal','dot','read_file',{workspace:true,claimId:claim_id});
         }
         history.finish(requestId,claim_id,'completed','done','done');
       }
       const observed=history.admissionEvidence('dot','review');
       assert.deepEqual(observed.started,{n:5,p50_ms:5000,p90_ms:8000,insufficient_history:false},
-        'inbox acknowledgments must not replace the first actual progress');
+        'inbox acknowledgments must not replace scoped work evidence');
       assert.equal(observed.censored.finished_unobserved_start,1,'acknowledgment alone is not an observed start');
     } finally { history.db.close(); }
     log('admission evidence: inbox acknowledgments are displayed without counting as work starts');
