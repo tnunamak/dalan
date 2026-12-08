@@ -1,0 +1,204 @@
+diff --git a/scripts/test-qualification-policy.json b/scripts/test-qualification-policy.json
+index 2c47077..03476ba 100644
+--- a/scripts/test-qualification-policy.json
++++ b/scripts/test-qualification-policy.json
+@@ -1,5 +1,5 @@
+ {
+-  "manifest_sha256": "464c419a92fd4752bd84c75d89e24e4da68f9d7109e95deea8b1f5afc2b973c6",
++  "manifest_sha256": "b70d94fabfccdf68d1435242798fbdf8bc0d3eaf0db2309f08629a47c375b4d4",
+   "local_lanes": 3,
+   "host": [
+     85,
+diff --git a/scripts/test-segments.json b/scripts/test-segments.json
+index b8f05a8..faf7ffc 100644
+--- a/scripts/test-segments.json
++++ b/scripts/test-segments.json
+@@ -503,5 +503,6 @@
+   "node --test src/test-support/full-snapshot-rewake.test.mjs",
+   "node --test scripts/result-delivery-evidence.test.mjs scripts/legacy-result-ack-test.mjs",
+   "node --test src/pin-offer-readiness.test.mjs src/work-timing.test.mjs",
+-  "node --test src/as-files.test.mjs"
++  "node --test src/as-files.test.mjs",
++  "node --test scripts/gh-env-test.mjs"
+ ]
+diff --git a/src/mcp-stdio.mjs b/src/mcp-stdio.mjs
+index 1318333..b66a247 100644
+--- a/src/mcp-stdio.mjs
++++ b/src/mcp-stdio.mjs
+@@ -136,8 +136,8 @@ const continuingAssignment = {
+     objective:{type:'string'},stop_rule:{type:'string'},
+     inputs:{type:'array',items:{type:'object',properties:{github_repo:{type:'string'},
+       base_sha:{type:'string'},head_sha:{type:'string'}}}},
+-    scope_paths:{type:'array',items:{type:'string'}},read_paths:{type:'array',items:{type:'string'}},
+-    output_paths:{type:'array',items:{type:'string'}},valid_until:{type:'string'},
++    scope_paths:{type:'array',items:{type:'string'},description:'Existing repository files or directories at base_sha the job may read or change. A new file is not allowed here.'},read_paths:{type:'array',items:{type:'string'}},
++    output_paths:{type:'array',items:{type:'string'},description:'NEW files a build may create (exact repository-relative file paths, at most 10; no directories). Use this, not scope_paths, for a file that does not exist yet.'},valid_until:{type:'string'},
+   },
+ };
+ const continuingDestination={destination_revision:{type:'string',pattern:'^sha256:[a-f0-9]{64}$',
+diff --git a/src/patch-apply.mjs b/src/patch-apply.mjs
+index 93fa5f0..d566cb3 100644
+--- a/src/patch-apply.mjs
++++ b/src/patch-apply.mjs
+@@ -1,6 +1,7 @@
+ // Apply a worker build patch to a checkout, or observe a matching tree. Used by `dalan apply` and by the ACP
+ // adapter's read-only check. Nothing here talks to the bridge.
+ import { spawnSync } from 'node:child_process';
++import { ghEnv } from './gh-env.mjs';
+ import { createHash } from 'node:crypto';
+ import fs from 'node:fs';
+ import path from 'node:path';
+@@ -206,15 +207,15 @@ async function materializePatch({dir, temp, body, sha256, baseSha, repo, branch,
+   if (!materializeRepo.test(repo) || !/^dalan\/[-\w]{8,128}$/.test(branch) || !/^[a-f0-9]{40}$/.test(baseSha)) {
+     throw new Error('materialize needs a pinned GitHub repo and a scoped branch');
+   }
+-  const run = (program, cwd, args, label, cleanup) => {
+-    const r = spawnSync(program, args, {cwd, encoding:'utf8', maxBuffer:1024*1024, timeout:Math.min(10000,budget.remaining(cleanup)), killSignal:'SIGKILL'});
++  const run = (program, cwd, args, label, cleanup, env) => {
++    const r = spawnSync(program, args, {cwd, ...(env?{env}:{}), encoding:'utf8', maxBuffer:1024*1024, timeout:Math.min(10000,budget.remaining(cleanup)), killSignal:'SIGKILL'});
+     if(r.error?.code==='ETIMEDOUT') throw publicationError('deadline','materialize: '+label+' could not run (timed out)',r.error);
+     if(r.error || r.status!==0) throw new Error('materialize: '+label+' failed'+(r.status==null?'':' (exit '+r.status+')'));
+     return r.stdout.trim();
+   };
+-  const gitCmd = (cwd, args, label, cleanup) => run(process.env.DALAN_GIT || 'git',cwd,['-c','core.hooksPath=/dev/null', ...args],label,cleanup);
++  const gitCmd = (cwd, args, label, cleanup, githubAuth=false) => run(process.env.DALAN_GIT || 'git',cwd,['-c','core.hooksPath=/dev/null', ...args],label,cleanup,githubAuth?ghEnv():undefined);
+   const ghRepo = 'github.com/' + repo;
+-  const ghCmd = (args, label) => run(process.env.DALAN_GH || 'gh',dir,args,label);
++  const ghCmd = (args, label) => run(process.env.DALAN_GH || 'gh',dir,args,label,undefined,{...ghEnv(),GH_HOST:'github.com'});
+   // Require a real checkout, including when it is a linked worktree.
+   gitCmd(dir,['rev-parse','--show-toplevel'],'verify checkout');
+   const urls = new Map();
+@@ -226,7 +227,7 @@ async function materializePatch({dir, temp, body, sha256, baseSha, repo, branch,
+   const [[, remote]] = urls;
+   if(fetchBase && budget.git(dir,['cat-file','-e',baseSha+'^{commit}']).status!==0) {
+     // Fetch only from the already matched push URL, even if the remote's fetch URL differs.
+-    gitCmd(dir,['fetch','--no-tags',remote,baseSha],'fetch pinned base commit');
++    gitCmd(dir,['fetch','--no-tags',remote,baseSha],'fetch pinned base commit',undefined,true);
+   }
+   const targetBase = ghCmd(['repo','view',ghRepo,'--json','defaultBranchRef','--jq','.defaultBranchRef.name'],'read repository default branch');
+   if(!targetBase || targetBase===branch) throw new Error('materialize cannot target the default branch for a push');
+@@ -240,12 +241,12 @@ async function materializePatch({dir, temp, body, sha256, baseSha, repo, branch,
+     applyPatch({dir:worktree, patch:body, sha256, baseSha, runGit:budget.git});
+     gitCmd(worktree,['add','-A','--','.'],'stage patch');
+     gitCmd(worktree,['commit','--no-gpg-sign','-m',title,'-m',introduction],'commit patch with local identity');
+-    const tip = gitCmd(worktree,['ls-remote','--heads',remote,ref],'inspect scoped remote branch');
++    const tip = gitCmd(worktree,['ls-remote','--heads',remote,ref],'inspect scoped remote branch',undefined,true);
+     if(tip) {
+       const cols=tip.split(/\s+/);
+       if(cols.length!==2 || !/^[a-f0-9]{40}$/.test(cols[0]) || cols[1]!==ref) throw new Error('materialize received an invalid remote ref');
+       branchState = 'observed';
+-      gitCmd(worktree,['fetch','--no-tags','--no-write-fetch-head',remote,cols[0]],'read the existing scoped branch');
++      gitCmd(worktree,['fetch','--no-tags','--no-write-fetch-head',remote,cols[0]],'read the existing scoped branch',undefined,true);
+       const existing=gitCmd(worktree,['show','-s','--format=%P %T',cols[0]],'read existing branch tree');
+       const candidate=gitCmd(worktree,['show','-s','--format=%P %T','HEAD'],'read candidate tree');
+       if(existing!==candidate) throw new Error('materialize will not replace the existing branch with different content');
+@@ -254,7 +255,7 @@ async function materializePatch({dir, temp, body, sha256, baseSha, repo, branch,
+     // Expect absence at the server, even if another publisher races this push.
+     if (!tip) {
+       branchState = 'push_unconfirmed';
+-      gitCmd(worktree,['push','--no-follow-tags','--force-with-lease='+ref+':',remote,'HEAD:'+ref],'create scoped remote branch');
++      gitCmd(worktree,['push','--no-follow-tags','--force-with-lease='+ref+':',remote,'HEAD:'+ref],'create scoped remote branch',undefined,true);
+       branchState = 'push_succeeded';
+     }
+     const expectedHead=tip ? tip.split(/\s+/)[0] : gitCmd(worktree,['rev-parse','HEAD'],'read published commit');
+@@ -292,7 +293,7 @@ async function materializePatch({dir, temp, body, sha256, baseSha, repo, branch,
+     }
+     // The existing scoped branch may have an equivalent tree under a different
+     // commit. Report its actual commit, and refuse success if the ref moved.
+-    const remoteHead=gitCmd(worktree,['ls-remote','--heads',remote,ref],'verify published head');
++    const remoteHead=gitCmd(worktree,['ls-remote','--heads',remote,ref],'verify published head',undefined,true);
+     const [head,remoteRef,...extra]=remoteHead.split(/\s+/);
+     if(head!==expectedHead || remoteRef!==ref || extra.length) {
+       throw publicationError('identity','materialize published head changed; draft may exist, publication not verified');
+diff --git a/src/requester-advice.mjs b/src/requester-advice.mjs
+index d419d3a..554a8a0 100644
+--- a/src/requester-advice.mjs
++++ b/src/requester-advice.mjs
+@@ -7,12 +7,12 @@ const facts = new Map(Object.entries({
+   invalid_schema:['admission','The submission has invalid fields.','Correct the assignment fields and validate the same intended work before offering it again.'],
+   invalid_path:['admission','A scope path is not repository-relative.','Use explicit repository-relative file or directory paths.'],
+   invalid_output_paths:['admission','The requested output paths are invalid.','Name only the permitted new repository-relative files.'],
+-  unknown_scope_path:['admission','A requested scope path is not at the pinned revision.','Check the revision and correct or remove the path.'],
++  unknown_scope_path:['admission','A requested scope path is not at the pinned revision.','Check the revision. A file the job must create is not a scope path: list it in output_paths (exact new files, builds only). To review a head that adds files, give the base and the head in inputs [{github_repo,base_sha,head_sha}].'],
+   ambiguous_path:['admission','A path reference is ambiguous.','Use the full repository-relative path.'],
+   unknown_path:['admission','A referenced file could not be located at the pin.','Check the pinned revision and use the full repository-relative path.'],
+   undeclared_path:['admission','The brief references a path outside its declared scope.','Remove the reference or declare the permitted path explicitly.'],
+   contradictory_scope:['admission','The scope declarations disagree.','Use one consistent set of permitted paths.'],
+-  diff_outside_scope:['admission','The patch extends beyond the declared scope.','Limit the patch to the permitted scope.'],
++  diff_outside_scope:['admission','The patch extends beyond the declared scope.','Limit the patch to the permitted scope. New files the job may add must be listed in output_paths; for a review, pin the head with inputs head_sha and scope the files the head changes that exist at the head.'],
+   sensitive_path:['admission','A path is not permitted in the submission.','Remove the excluded path and its content from the assignment.'],
+   sensitive_path_hard:['admission','A path is not permitted in the submission.','Remove the excluded path and its content from the assignment.'],
+   secret_content:['admission','The submission was refused by the sensitive-content check.','Remove credential material and use an authorized reference.'],
+diff --git a/scripts/gh-env-test.mjs b/scripts/gh-env-test.mjs
+new file mode 100644
+index 0000000..677a868
+--- /dev/null
++++ b/scripts/gh-env-test.mjs
+@@ -0,0 +1,45 @@
++import assert from 'node:assert/strict';
++import fs from 'node:fs';
++import os from 'node:os';
++import path from 'node:path';
++import { test } from 'node:test';
++import { ghEnv } from '../src/gh-env.mjs';
++
++const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-gh-env-'));
++const userHome = path.join(root, 'user');
++const bridgeHome = path.join(root, 'bridge');
++fs.mkdirSync(path.join(userHome, '.config', 'gh'), { recursive: true });
++fs.mkdirSync(bridgeHome, { recursive: true });
++fs.writeFileSync(path.join(userHome, '.config', 'gh', 'hosts.yml'), 'github.com:\n  user: fixture\n');
++test.after(() => fs.rmSync(root, { recursive: true, force: true }));
++
++test('a bridge home without its own login borrows the real user gh config directory, never a token', () => {
++  const env = ghEnv({ HOME: bridgeHome }, () => userHome);
++  assert.equal(env.GH_CONFIG_DIR, path.join(userHome, '.config', 'gh'));
++  assert.equal(env.GH_TOKEN, undefined);
++});
++
++// The helper is used only where the host is fixed to github.com (publishing a draft pull request); the mirror askpass keeps the operator-configured service credential.
++test('an explicit login source is left alone', () => {
++  for (const given of [{ GH_TOKEN: 'x' }, { GITHUB_TOKEN: 'x' }, { GH_CONFIG_DIR: '/elsewhere' }, { XDG_CONFIG_HOME: '/elsewhere' }]) {
++    const base = { HOME: bridgeHome, ...given };
++    assert.equal(ghEnv(base, () => userHome), base);
++  }
++});
++
++test('nothing changes when HOME is already the user home or the user has no gh config', () => {
++  const same = { HOME: userHome };
++  assert.equal(ghEnv(same, () => userHome), same);
++  const none = { HOME: bridgeHome };
++  assert.equal(ghEnv(none, () => path.join(root, 'nobody')), none);
++  assert.equal(ghEnv(none, () => { throw new Error('no user'); }), none);
++});
++
++test('a login in the bridge home wins over the user home fallback', () => {
++  const custom = fs.mkdtempSync(path.join(root, 'separate-bridge-'));
++  const config = path.join(custom, '.config', 'gh');
++  fs.mkdirSync(config, { recursive: true });
++  fs.writeFileSync(path.join(config, 'hosts.yml'), 'github.com:\n  user: bridge-fixture\n');
++  const env = { HOME: custom };
++  assert.equal(ghEnv(env, () => userHome), env);
++});
+diff --git a/src/gh-env.mjs b/src/gh-env.mjs
+new file mode 100644
+index 0000000..d48ab41
+--- /dev/null
++++ b/src/gh-env.mjs
+@@ -0,0 +1,16 @@
++// A bridge home runs with HOME set to the home directory of the bridge, which has no GitHub CLI login.
++// When the real user's gh config exists and nothing else tells gh where to look, point gh at it, so the
++// credential stays where the user logged in and is never copied or passed on.
++import fs from 'node:fs';
++import os from 'node:os';
++import path from 'node:path';
++
++export function ghEnv(env = process.env, userHome = () => os.userInfo().homedir) {
++  if (env.GH_TOKEN || env.GITHUB_TOKEN || env.GH_CONFIG_DIR || env.XDG_CONFIG_HOME) return env;
++  let home;
++  try { home = userHome(); } catch { return env; }
++  if (!home || path.resolve(home) === path.resolve(env.HOME || '')) return env;
++  if (env.HOME && fs.existsSync(path.join(env.HOME, '.config', 'gh', 'hosts.yml'))) return env;
++  const dir = path.join(home, '.config', 'gh');
++  return fs.existsSync(path.join(dir, 'hosts.yml')) ? { ...env, GH_CONFIG_DIR: dir } : env;
++}

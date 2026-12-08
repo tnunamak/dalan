@@ -1,0 +1,59 @@
+diff --git a/docs/pull-workers.md b/docs/pull-workers.md
+index eee54f7..89d96dc 100644
+--- a/docs/pull-workers.md
++++ b/docs/pull-workers.md
+@@ -39,6 +39,10 @@ A worker that can send timed heartbeats may pass `heartbeat_ms` and `run_timeout
+ 
+ The bridge offers eligible queued assignments in order up to the current grant capacity. A prior skip is diagnostic on the current batch route. Native protocol jobs and policy work use their existing acquisition paths. Repeating the same batch arguments returns the original sealed slot outcomes, including an empty batch or grants that have since ended. Current grants are separate from that receipt. For more work, call `list_pending` again and use a fresh acquisition ID.
+ 
++Operators can set a per-worker ceiling in `limits.json` with `worker_max_claims`, for example `{"worker_max_claims":{"hosted_worker":3}}`. This is a hard live-grant limit across principals for that worker, not an additional slot budget. An offer may be lower because the worker declares fewer slots, other limits apply, or work is not ready. Unconfigured workers keep their existing capacity.
++
++To estimate a ceiling, group completed claim-to-completion intervals into clock hours and add their overlap within each hour. Compare hours with enough eligible queued demand to exercise capacity (for example, 30 minutes). Exclude abandoned and cancelled claims; use rounded-up p90 only for a sufficient sample, and retain the existing configured capacity for sparse samples. This estimates concurrency observed completing, not a safe maximum or proof of idle time. Verify throughput and tail pickup after a change before expanding it.
++
+ Older profiles and single-request calls are unchanged. Only enable the opt-in catalog after coordinating the deployment pin and refreshing the connector's tool schema. Until both advertise `next`, continue using `request_id`.
+ 
+ ## Ways to start a run
+diff --git a/scripts/claim-capacity-test.mjs b/scripts/claim-capacity-test.mjs
+index 1c4616b..11148b3 100644
+--- a/scripts/claim-capacity-test.mjs
++++ b/scripts/claim-capacity-test.mjs
+@@ -158,6 +158,39 @@ try {
+   }
+   pass('named caps span principals, release at finish, and limit bridge handoff picks without changing another worker');
+ 
++  {
++    const file=join(dir,'measured-cap.json');
++    writeFileSync(file,JSON.stringify({worker_max_claims:{muse:3}}),{mode:0o600});
++    chmodSync(file,0o600);
++    const settings=loadRedeliveryLimits(file);
++    const unspecified=loadRedeliveryLimits(join(dir,'no-measured-cap.json'));
++    assert.equal(unspecified.workerMaxClaims?.muse,undefined,'unconfigured workers retain current capacity');
++    const workers=parseWorkers({workers:{muse:{connections:[
++      {issuer:'https://fixture.invalid',subject:'measured-muse',client_id:'fixture-client'},
++    ]}}});
++    const s=open('measured-muse',{capacity:8,limits:{...settings,laneCapacity:8},workers});
++    try {
++      for(const id of ['measured-one','measured-two','measured-three','measured-four']) {
++        const work=payload(id);
++        s.submit(work,{mode:'none'},'','owner',false,null,'normal',null,work,null,'muse');
++      }
++      const room=()=>s.batchClaimRoom('measured-muse','muse',8,8);
++      assert.equal(room().ready.length,4);
++      assert.equal(room().available,3);
++      const first=s.claim('measured-one','first','measured-muse',8,null,'muse','first-acquisition');
++      s.claim('measured-two','second','measured-muse',8,null,'muse');
++      s.claim('measured-three','third','measured-muse',8,null,'muse');
++      assert.equal(room().available,0);
++      assert.throws(()=>s.claim('measured-four','fourth','measured-muse',8,null,'muse'),
++        error=>JSON.parse(error.message).error==='capacity_full');
++      assert.equal(s.claim('measured-one','first','measured-muse',8,null,'muse','first-acquisition').claim_id,
++        first.claim_id,'exact retries survive a full measured ceiling');
++      s.finish('measured-one',first.claim_id,'completed','done','done','measured-muse',null,'muse');
++      assert.equal(room().available,1);
++    } finally { s.db.close(); }
++  }
++  pass('an operator-configured measured ceiling bounds offers and new grants without changing implicit defaults');
++
+   // Isolated policy: count worker lanes, not principals or the candidate itself.
+   {
+     let cap=1, occupied=0, reservation=null;

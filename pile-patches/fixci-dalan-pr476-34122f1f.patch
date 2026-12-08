@@ -1,0 +1,53 @@
+diff --git a/scripts/test-qualification-policy.json b/scripts/test-qualification-policy.json
+index 2c47077..f1d424f 100644
+--- a/scripts/test-qualification-policy.json
++++ b/scripts/test-qualification-policy.json
+@@ -1,5 +1,5 @@
+ {
+-  "manifest_sha256": "464c419a92fd4752bd84c75d89e24e4da68f9d7109e95deea8b1f5afc2b973c6",
++  "manifest_sha256": "67275b007528432721de059e99700c4e847563ad091a1df7aa82d01ee61fd9c9",
+   "local_lanes": 3,
+   "host": [
+     85,
+diff --git a/scripts/test-segments.json b/scripts/test-segments.json
+index b8f05a8..6615b3d 100644
+--- a/scripts/test-segments.json
++++ b/scripts/test-segments.json
+@@ -503,5 +503,6 @@
+   "node --test src/test-support/full-snapshot-rewake.test.mjs",
+   "node --test scripts/result-delivery-evidence.test.mjs scripts/legacy-result-ack-test.mjs",
+   "node --test src/pin-offer-readiness.test.mjs src/work-timing.test.mjs",
+-  "node --test src/as-files.test.mjs"
++  "node --test src/as-files.test.mjs",
++  "node --test scripts/legwork-ddfdd794575b.test.mjs"
+ ]
+diff --git a/src/service-update.mjs b/src/service-update.mjs
+index b278495..584d897 100644
+--- a/src/service-update.mjs
++++ b/src/service-update.mjs
+@@ -61,7 +61,8 @@ function releaseVersion(r, current) {
+   if (!r || r.name !== PACKAGE || typeof r.version !== 'string' || !/^\d+\.\d+\.\d+$/.test(r.version) || typeof r.dist?.integrity !== 'string' || !r.dist.integrity.startsWith('sha512-')) fail('registry returned invalid stable release metadata');
+   if (typeof current !== 'string' || !/^\d+\.\d+\.\d+$/.test(current)) fail('installed service version is not a stable semantic version');
+   const parts = s => s.split('.').map(Number), a = parts(r.version), b = parts(current);
+-  if (a.some(n => !Number.isSafeInteger(n)) || b.some(n => !Number.isSafeInteger(n))) fail('installed service version is not a stable semantic version');
++  if (a.some(n => !Number.isSafeInteger(n))) fail('registry returned invalid stable release metadata');
++  if (b.some(n => !Number.isSafeInteger(n))) fail('installed service version is not a stable semantic version');
+   return a[0] > b[0] || a[0] === b[0] && (a[1] > b[1] || a[1] === b[1] && a[2] > b[2]);
+ }
+ function atomic(file, text) {
+diff --git a/scripts/legwork-ddfdd794575b.test.mjs b/scripts/legwork-ddfdd794575b.test.mjs
+new file mode 100644
+index 0000000..b69118b
+--- /dev/null
++++ b/scripts/legwork-ddfdd794575b.test.mjs
+@@ -0,0 +1,10 @@
++import assert from 'node:assert/strict';
++import fs from 'node:fs';
++import os from 'node:os';
++import path from 'node:path';
++const root=path.resolve(import.meta.dirname, '..');
++const imp=f=>import(path.join(root,f));
++const tmp=()=>fs.mkdtempSync(path.join(os.tmpdir(),'pilot-scale-'));
++const dispose=f=>fs.rmSync(f,{force:true,recursive:true});
++const {latestRelease}=await imp('src/service-update-runtime.mjs');assert.ok(typeof latestRelease==='function');const {updateService}=await imp('src/service-update.mjs');for(const version of [undefined,null,42,'9007199254740992.0.0']){const home=tmp();try{const repo=path.join(home,'versions','0.6.0','node_modules','@tnunamak','dalan'),cfg=path.join(home,'.config','dot-bridge');fs.mkdirSync(cfg,{recursive:true});fs.mkdirSync(repo,{recursive:true});fs.writeFileSync(path.join(repo,'package.json'),'{"version":"0.6.0"}');fs.symlinkSync(repo,path.join(home,'current'));fs.writeFileSync(path.join(cfg,'service-install.json'),JSON.stringify({schema_version:1,home,unit:'dalan-unit',repo,workers:['codex'],node:process.execPath,unit_dir:path.join(home,'units'),auto_update:true}),{mode:0o600});await assert.rejects(updateService({home,check:true},{latestRelease:async()=>({name:'@tnunamak/dalan',version,dist:{integrity:'sha512-test'}})}),e=>!(e instanceof TypeError)&&/invalid stable release metadata/.test(e.message));}finally{dispose(home);}}
++console.log('PASS H-ddfdd794575b');

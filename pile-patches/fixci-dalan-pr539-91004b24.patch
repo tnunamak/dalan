@@ -1,0 +1,159 @@
+diff --git a/bin/dot-acp-agent.mjs b/bin/dot-acp-agent.mjs
+index b6a186e..b7225f3 100755
+--- a/bin/dot-acp-agent.mjs
++++ b/bin/dot-acp-agent.mjs
+@@ -421,15 +421,23 @@ function trackBuild(s, row) {
+   if (!isBuild(withoutNote(row.assignment?.brief ?? '')) || !art?.artifact_id || !art.size) return;
+   s.builds = [...(s.builds ?? []).filter(b => b.rid !== row.request_id), { rid: row.request_id, artifact_id: art.artifact_id, observed: false }].slice(-MAX_TRACKED_BUILDS);
+ }
+-async function reportPresentPatches(s, say) {
+-  const observed = await detectPresentPatches(s.builds ?? [], s.cwd, {
++async function reportPresentPatches(s, ctl) {
++  // The detector marks its inputs. Keep persisted entries intact until notify succeeds.
++  const observed = await detectPresentPatches((s.builds ?? []).map(b => ({ ...b })), s.cwd, {
+     fetchPatch: b => adminArtifact(P.socket, b.artifact_id, tokenFor(b.rid)),
+     onError: (b, e) => log(`patch observation for ${b.rid} failed: ${e.message}`),
+   });
+   if (!observed.length) return;
+-  s.builds = s.builds.filter(b => !b.observed);
+-  saveSession(s);
+-  await say('agent_message_chunk', `worker: patch for ${observed.join(', ')} matches the working tree; no owner decision recorded.\n\n`);
++  ctl.observations.push(observed);
++}
++async function flushPresentPatches(s, ctl, say) {
++  for (const observed of ctl.observations.splice(0)) {
++    if (!currentTurn(s, ctl) || ctl.cancelled) return;
++    if (!await say('agent_message_chunk', `worker: patch for ${observed.join(', ')} matches the working tree; no owner decision recorded.\n\n`)) return;
++    if (!currentTurn(s, ctl)) return;
++    s.builds = (s.builds ?? []).filter(b => !observed.includes(b.rid));
++    saveSession(s);
++  }
+ }
+ 
+ // ---------------------------------------------------------------- the turn
+@@ -633,7 +641,7 @@ async function runTurn(s, ctl, text, say, client) {
+     const waitLine = !attached && ctl.pending.expectedWaitLine && !['break', 'no_live_subscription'].includes(admission?.worker_state)
+       ? `\n${ctl.pending.expectedWaitLine}` : '';
+     await say('agent_message_chunk', `Work ${ctl.pending.rid}${attached ? ': re-attached' : ''}${ctl.correction ? ` corrects ${ctl.correction.prior.rid}` : ''}. Admission: ${line}${contextLine}${waitLine}\n\n`);
+-    for (const [type, message] of ctl.observations.splice(0)) await say(type, message);
++    await flushPresentPatches(s, ctl, say);
+     // A local interruption leaves the submitted work running. Only a scoped withdrawal changes its authority.
+     if (ctl.cancelled) {
+       if (ctl.withdrawWork) ctl.cancelDone = Promise.resolve(ctl.cancelDone).then(() => cancelPending(s, ctl));
+@@ -780,9 +788,14 @@ async function waitLoop(s, ctl, say, client) {
+ // Progress stays on this child transcript. The cursor survives adapter restarts.
+ async function relayProgress(s, ctl, say, row) {
+   const progress = row.progress ?? [];
+-  for (const event of progress.slice(ctl.pending.progress_count ?? 0)) await say('agent_message_chunk', `${event.note}\n\n`);
+-  ctl.pending.progress_count = progress.length;
+-  publishPending(s, ctl);
++  const pending = ctl.pending;
++  for (let i = pending.progress_count ?? 0; i < progress.length; i++) {
++    if (!currentTurn(s, ctl) || ctl.cancelled || ctl.pending !== pending) return;
++    if (!await say('agent_message_chunk', `${progress[i].note}\n\n`)) return;
++    if (!currentTurn(s, ctl) || ctl.pending !== pending) return;
++    pending.progress_count = i + 1;
++    publishPending(s, ctl);
++  }
+ }
+ async function handleQuestions(s, ctl, say, client, notice) {
+   const rid = ctl.pending.rid, receiptsDir = path.join(P.stateDir,'answers');
+@@ -918,7 +931,7 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
+       throw acp.RequestError.invalidRequest(null, `prompt already active. ${correction}`);
+     }
+     const ctl = s.ctl = { abort: new AbortController(), cancelled: false, cancelDone: null, pending: null, hostTaskId: params._meta?.delegatedTaskId ?? null, promptRequestId: requestId, generation: s.generation = (s.generation ?? 0) + 1 };
+-    const say = (type, text) => !currentTurn(s, ctl) ? Promise.resolve() : client.notify(acp.methods.client.session.update, { sessionId: s.id, update: { sessionUpdate: type, content: { type: 'text', text } } }).catch(() => {});
++    const say = (type, text) => !currentTurn(s, ctl) ? Promise.resolve(false) : client.notify(acp.methods.client.session.update, { sessionId: s.id, update: { sessionUpdate: type, content: { type: 'text', text } } }).then(() => true, () => false);
+     let lock;
+     try {
+       lock = await lockSession(s.id);
+@@ -1013,7 +1026,7 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
+         return { stopReason: 'end_turn' };
+       }
+       ctl.observations = [];
+-      await reportPresentPatches(s, async (type, message) => { ctl.observations.push([type, message]); });
++      await reportPresentPatches(s, ctl);
+       if (ctl.cancelled) {
+         if (ctl.withdrawWork) {
+           await Promise.race([cancelPending(s, ctl), sleep(CANCEL_CLEANUP_MS)]);
+@@ -1028,7 +1041,7 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
+       turn.catch(() => {});
+       try { outcome = await Promise.race([turn, cancelled]); }
+       catch (e) {
+-        for (const [type, message] of ctl.observations.splice(0)) await say(type, message);
++        await flushPresentPatches(s, ctl, say);
+         if (ctl.cancelled) outcome = { cancelled: true };
+         else if (e instanceof Refusal) {
+           const data={};
+diff --git a/scripts/acp-robustness-e2e.mjs b/scripts/acp-robustness-e2e.mjs
+index a410cf2..0ceb654 100644
+--- a/scripts/acp-robustness-e2e.mjs
++++ b/scripts/acp-robustness-e2e.mjs
+@@ -24,7 +24,7 @@ import { safeRequesterAdvice } from '../src/requester-advice.mjs';
+   // Use the entire runTurn block, ending at its next top-level declaration.
+   const turnStart = source.indexOf('function currentTurn(');
+   const next = source.indexOf('\nasync function ', source.indexOf('\n}', source.indexOf('async function runTurn(')) + 2);
+-  const exact = slice('function storedRepositoryContext(', '\nfunction admissionText(') + slice('const attachedAdmission =', '\nasync function resultText(') + source.slice(turnStart, next);
++  const exact = slice('async function flushPresentPatches(', '// ---------------------------------------------------------------- the turn') + slice('function storedRepositoryContext(', '\nfunction admissionText(') + slice('const attachedAdmission =', '\nasync function resultText(') + source.slice(turnStart, next);
+   const parsed = { brief: 'fixture brief', requestRoot: 'fixture_req', priority: 'normal', requirements: [] };
+   const row = { status: 'queued', execution: 'none', assignment: { brief: parsed.brief, acp_brief_hash: 'fixture hash' } };
+   const repositoryContext = 'Fixture requester repository context.';
+diff --git a/scripts/continuing-decision-attachment.test.mjs b/scripts/continuing-decision-attachment.test.mjs
+index c07021b..fe766da 100644
+--- a/scripts/continuing-decision-attachment.test.mjs
++++ b/scripts/continuing-decision-attachment.test.mjs
+@@ -8,7 +8,7 @@ import {
+ 
+ const src=readFileSync(new URL('../bin/dot-acp-agent.mjs',import.meta.url),'utf8');
+ const slice=(a,b)=>{const start=src.indexOf(a),end=src.indexOf(b,start+1);assert.ok(start>=0&&end>start);return src.slice(start,end);};
+-const code=slice('function assertNativeBinding(', '\nasync function resultText(')+
++const code=slice('async function flushPresentPatches(', '// ---------------------------------------------------------------- the turn')+slice('function assertNativeBinding(', '\nasync function resultText(')+
+   slice('function currentTurn(', '\nfunction storedRepositoryContext(')+slice('function storedRepositoryContext(', '\nasync function heartbeat(');
+ 
+ const id='dec_fixture_attachment', otherHandle=nativeContinuingHandle('another-session');
+diff --git a/scripts/worker-break-wait-test.mjs b/scripts/worker-break-wait-test.mjs
+index fdd6467..9a3a5ed 100644
+--- a/scripts/worker-break-wait-test.mjs
++++ b/scripts/worker-break-wait-test.mjs
+@@ -22,7 +22,10 @@ function scenario(steps, breakActive = false, confirmMs = 20, {row=()=>({}),canc
+   let index = 0, now = 0;
+   const ctl = { cancelled: false, pending: { rid: 'fixture' }, abort: new AbortController() };
+   const seen = [];
+-  const run = runInNewContext(source.slice(start, end) + '\nwaitLoop', {
++  const currentStart=source.indexOf('function currentTurn('), currentEnd=source.indexOf('\nfunction publishPending(',currentStart);
++  assert.ok(currentStart>=0&&currentEnd>currentStart);
++  const session={ctl};
++  const run = runInNewContext(source.slice(currentStart,currentEnd)+'\n'+source.slice(start, end) + '\nwaitLoop', {
+     Date: {now: () => now}, AbortSignal, Math, encodeURIComponent, HEARTBEAT_MS: 10, OUTAGE_MS,
+     sleep, transient: () => false, publishPending: () => {},
+     // Signal-aware like the real one: an aborted signal means no reply. The bridge answers after confirmMs.
+@@ -51,8 +54,28 @@ function scenario(steps, breakActive = false, confirmMs = 20, {row=()=>({}),canc
+   const say=async (channel,text)=>{
+     seen.push([channel,text]);
+     if(cancelOnRelay&&channel==='agent_message_chunk'&&/last update/.test(text)) {ctl.cancelled=true;ctl.abort.abort();}
++    return true;
+   };
+-  return { completion: run({},ctl,say),seen,ctl };
++  return { completion: run(session,ctl,say),seen,ctl };
++}
++
++// A rejected notification must not advance the durable cursor; retry sends only the unconfirmed suffix.
++{
++  const from=source.indexOf('async function relayProgress('),to=source.indexOf('\nasync function handleQuestions(',from);
++  assert.ok(from>=0&&to>from);
++  const receipts=[];
++  const relay=runInNewContext(source.slice(from,to)+'\nrelayProgress',{
++    currentTurn:(session,ctl)=>session.ctl===ctl,
++    publishPending:(_session,ctl)=>receipts.push(ctl.pending.progress_count),
++  });
++  const ctl={pending:{progress_count:0}},session={ctl};
++  const row={progress:[{note:'one'},{note:'two'}]};
++  const seen=[];
++  await relay(session,ctl,async (_channel,note)=>{seen.push(note.trim());return note.trim()==='one';},row);
++  assert.equal(ctl.pending.progress_count,1);
++  await relay(session,ctl,async (_channel,note)=>{seen.push(note.trim());return true;},row);
++  assert.deepEqual(seen,['one','two','two']);
++  assert.deepEqual(receipts,[1,2]);
+ }
+ 
+ // Repeated breaks, quiet polls, and absent recovery evidence never fail the turn.

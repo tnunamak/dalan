@@ -1,0 +1,118 @@
+diff --git a/scripts/test-qualification-policy.json b/scripts/test-qualification-policy.json
+index 3e2290d..98e42f1 100644
+--- a/scripts/test-qualification-policy.json
++++ b/scripts/test-qualification-policy.json
+@@ -1,5 +1,5 @@
+ {
+-  "manifest_sha256": "a0483cbf208692480fc4735e59fece82552e66539ac3841983c7089c72ed6cc7",
++  "manifest_sha256": "d339a02fec0fe706063321047049f1c1e461cb25c8b2e33f49cc5ff120861f19",
+   "local_lanes": 3,
+   "host": [
+     85,
+@@ -473,6 +473,7 @@
+     475,
+     476,
+     477,
+-    478
++    478,
++    488
+   ]
+ }
+diff --git a/scripts/test-segments.json b/scripts/test-segments.json
+index 8cf3c63..60a4c14 100644
+--- a/scripts/test-segments.json
++++ b/scripts/test-segments.json
+@@ -485,5 +485,6 @@
+   "node --test src/requester-usable-briefs.test.mjs",
+   "node --test scripts/continuing-acp-authoritative.test.mjs scripts/continuing-decision-attachment.test.mjs",
+   "node --test integrations/harnesses/claude-contract.test.mjs integrations/harnesses/codex/contract.test.mjs",
+-  "node --test src/worker-rewake.test.mjs src/worker-adoption-report.test.mjs src/worker-http-golden.test.mjs"
++  "node --test src/worker-rewake.test.mjs src/worker-adoption-report.test.mjs src/worker-http-golden.test.mjs",
++  "node --test scripts/registered-worker-release-journey.test.mjs"
+ ]
+diff --git a/scripts/registered-worker-release-journey.test.mjs b/scripts/registered-worker-release-journey.test.mjs
+new file mode 100644
+index 0000000..a8bff03
+--- /dev/null
++++ b/scripts/registered-worker-release-journey.test.mjs
+@@ -0,0 +1,80 @@
++import assert from 'node:assert/strict';
++import { sign } from 'node:crypto';
++import { writeFile } from 'node:fs/promises';
++import { join } from 'node:path';
++import { test } from 'node:test';
++import { DotBridgeAdapter } from './conformance/adapter-dot-bridge.mjs';
++
++test('a configured worker recovers its exact routed offer, question and original result', { timeout: 90_000 }, async t => {
++  const bridge = new DotBridgeAdapter();
++  await bridge.init();
++  t.after(() => bridge.close());
++  await bridge.reset();
++  // On this disposable server only, register separate caller and worker
++  // identities with the already-running loopback issuer.
++  await bridge.killServer();
++  const issuer = 'http://127.0.0.1:' + bridge.jwksPort + '/realms/fake';
++  const connect = subject => ({ issuer, subject, client_id: 'fixture-' + subject });
++  await writeFile(join(bridge.home, '.config', 'dot-bridge', 'workers.json'), JSON.stringify({
++    default_execution: 'none',
++    workers: { alpha: { connections: [connect('W1')] }, beta: { connections: [connect('W2')] } },
++  }), { mode: 0o600 });
++  const bareToken = bridge.token.bind(bridge);
++  bridge.token = subject => {
++    const [header, payload] = bareToken(subject).split('.');
++    const claims = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
++    // Each call authenticates independently; reconnect can use a newly issued
++    // token for the same subject and configured client binding.
++    const body = header + '.' + Buffer.from(JSON.stringify({
++      ...claims, azp: 'fixture-' + subject, jti: String(++issued),
++    })).toString('base64url');
++    return body + '.' + sign('RSA-SHA256', Buffer.from(body), bridge.privateKey).toString('base64url');
++  };
++  let issued = 0;
++  await bridge.startServer();
++  const value = (result, step) => {
++    assert.ok(result.value, step + ': ' + (result.error ?? 'empty reply'));
++    return result.value;
++  };
++  const id = bridge.requestId('registered_release_journey');
++  const capability = bridge.ownerToken('registered_release_journey');
++  const call = async (who, tool, args = {}) => value(await bridge.mcp(who, tool, args), tool + ' by ' + who);
++  const owner = async (method, path, body) => value(await bridge.admin(method, path, body, capability), method + ' ' + path);
++  const getOriginal = () => owner('GET', '/get?id=' + encodeURIComponent(id) + '&peek=1');
++  const visible = async who => (await call(who, 'list_pending')).assignments.map(row => row.request_id);
++  await owner('POST', '/submit', {
++    delivery: 'none', owner_token: capability, worker: 'alpha',
++    assignment: { schema_version: 1, request_id: id, brief: 'Bring back one answer.', inputs: [], execution_scope: 'read-only', expected_output: 'one result' },
++  });
++  assert.deepEqual(await visible('W1'), [id], 'the configured worker sees the real offer');
++  assert.deepEqual(await visible('W2'), [], 'another registered worker cannot see the offer');
++  const claimArgs = { request_id: id, claimant: 'release-fixture', acquisition_id: 'first-release-offer' };
++  const refused = await bridge.mcp('W2', 'claim', claimArgs);
++  assert.ok(refused.error, 'another registered worker cannot claim the offer');
++  const claim = await call('W1', 'claim', claimArgs);
++  assert.ok(claim.claim_id);
++  const owned = { request_id: id, claim_id: claim.claim_id };
++  const question = { ...owned, question_id: 'release-question' };
++  await call('W1', 'ask_question', { ...question, text: 'Which result should I bring back?' });
++  await owner('POST', '/answer', { id, question_id: question.question_id, text: 'Bring back the original.' });
++
++  await bridge.killServer();
++  await bridge.startServer();
++  const recovered = await call('W1', 'claim', claimArgs);
++  assert.equal(recovered.claim_id, claim.claim_id, 'reconnect recovers the original grant');
++  await call('W1', 'consume_answer', question);
++  const answered = bridge.q1('SELECT answer, consumed_at FROM job_questions WHERE request_id = ? AND question_id = ?', id, question.question_id);
++  assert.equal(answered.answer, 'Bring back the original.');
++  assert.notEqual(answered.consumed_at, null);
++  const result = 'Exactly the answer from the original offer.';
++  const report = await call('W1', 'finish', { ...owned, outcome: 'completed', summary: 'Done.', result });
++  assert.ok(report.receipt_id);
++  const original = await getOriginal();
++  assert.equal(original.request_id, id);
++  assert.equal(original.target_worker, 'alpha');
++  assert.equal(original.report.result, result);
++  assert.equal(original.report.receipt_id, report.receipt_id);
++  assert.deepEqual(await visible('W1'), []);
++  assert.deepEqual(await visible('W2'), []);
++  assert.equal(bridge.q1('SELECT count(*) AS n FROM assignments').n, 1);
++});

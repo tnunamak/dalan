@@ -1,0 +1,122 @@
+diff --git a/scripts/qualification-gate-test.mjs b/scripts/qualification-gate-test.mjs
+index f552f05..84320ae 100644
+--- a/scripts/qualification-gate-test.mjs
++++ b/scripts/qualification-gate-test.mjs
+@@ -3,6 +3,8 @@
+ import assert from 'node:assert/strict';
+ import fs from 'node:fs';
+ import {spawnSync} from 'node:child_process';
++import {DatabaseSync} from 'node:sqlite';
++import {createWorkerInstructionRelease} from '../src/worker-release-instructions.mjs';
+ import Ajv from 'ajv/dist/2020.js';
+ import addFormats from 'ajv-formats';
+ import {CAPABILITY_NAMES,ADAPTER_CAPABILITY_NAMES,ADAPTER_QUALIFICATIONS} from '../src/execution.mjs';
+@@ -11,9 +13,20 @@ const root=new URL('..',import.meta.url);
+ const ajv=new Ajv({allErrors:true});addFormats(ajv);
+ const validate=ajv.compile(JSON.parse(fs.readFileSync(new URL('contracts/adapter-qualification.schema.json',root),'utf8')));
+ const names=[...CAPABILITY_NAMES,...ADAPTER_CAPABILITY_NAMES].sort();
+-function gate(record,observations) {
++function gate(record,observations,witness) {
+   assert(validate(record),JSON.stringify(validate.errors));
+   assert.deepEqual(record.capabilities.map(c=>c.name).sort(),names,'capability vocabulary must be exact and unique');
++  if (record.capabilities.some(capability=>capability.declared!=='unknown')) {
++    const {expected,status}=witness??{};
++    assert(/^[a-f0-9]{64}$/.test(expected??'')&&status?.release_id===expected&&status.activation_bound===true,
++      'release receipt missing or mismatched');
++    const rows=(status.workers??[]).filter(row=>row.worker===record.adapter_id);
++    assert.equal(rows.length,1,'runtime receipt missing or ambiguous');
++    const [row]=rows;
++    const times=[row.sent_at,row.acknowledged_at,row.work_observed_at].map(Date.parse);
++    assert(row.identity_binding==='current'&&times.every(Number.isFinite)&&times[0]<=times[1]&&times[1]<=times[2],
++      'runtime receipt missing or mismatched');
++  }
+   for(const capability of record.capabilities) {
+     if(capability.declared==='unknown') {
+       assert.equal(capability.observed,'not_tested','unknown capabilities must not imply an observation');
+@@ -49,19 +62,67 @@ const records=Object.keys(ADAPTER_QUALIFICATIONS).map(id=>{
+ assert.deepEqual(fs.readdirSync(new URL('qualification/',root)).filter(f=>f.endsWith('.json')).sort(),records.map(r=>r.adapter_id+'.json').sort(),'every committed adapter must be registered');
+ const protocol=records.find(r=>r.adapter_id==='protocol-v0');
+ const observation={adapter:'protocol-v0',name:'identified_questions',declared:'yes',status:0,script:'scripts/question-lifecycle-http-e2e.mjs'};
+-gate(protocol,[observation]);
+-assert.throws(()=>gate(protocol,[]),/no passing observation/);
+-assert.throws(()=>gate(protocol,[{...observation,status:1}]),/probe suite must pass/);
+-assert.throws(()=>gate(protocol,[{...observation,declared:'no'}]),/declaration differs/);
+-assert.throws(()=>gate(protocol,[{...observation,adapter:'mcp'}]),/no passing observation/);
++// Exercise the release decision on real receipt rows in a disposable store. A
++// passing adapter probe is necessary, but isn't evidence for a different release.
++const routes=['protocol-v0','registry-questions-v1'];
++const actors=routes.map(route=>({worker:route,subject:'qualification-fixture',
++  issuer:'qualification-fixture',client_id:route,connection_id:route}));
++const candidateFixture=(db,activation)=>createWorkerInstructionRelease(db,{
++  version:JSON.parse(fs.readFileSync(new URL('package.json',root),'utf8')).version,
++  activation,tools:[{name:'identified_questions',inputSchema:{type:'object'}}],
++});
++const statusFor=release=>release.status(routes,{currentPrincipals:actors});
++const db=new DatabaseSync(':memory:');
++let witness;
++try {
++  const previous=candidateFixture(db,'qualification-prior');
++  for (const actor of actors) {
++    assert.equal(previous.sent(actor),true);
++    assert.equal(previous.observed(actor,previous.metadata,{worked:true}),true);
++  }
++  const original=statusFor(previous);
++  db.exec('BEGIN');
++  try {
++    const candidate=candidateFixture(db,'qualification-candidate');
++    const expected=candidate.metadata.release_id;
++    const gateFor=(record,observations,status)=>gate(record,observations,{expected,status});
++    assert.notEqual(expected,previous.metadata.release_id);
++    const recordsByRoute=routes.map(route=>records.find(record=>record.adapter_id===route));
++    const byRoute=[observation,{
++      adapter:'registry-questions-v1',name:'identified_questions',declared:'yes',status:0,
++      script:'scripts/adapter-qualification-test.mjs',catalogFingerprint:recordsByRoute[1].pins.catalog_fingerprint,
++    }];
++    for (const [i,record] of recordsByRoute.entries()) {
++      assert.throws(()=>gateFor(record,byRoute,undefined),/release receipt missing or mismatched/);
++      assert.throws(()=>gateFor(record,byRoute,original),/release receipt missing or mismatched/);
++      assert.equal(candidate.sent(actors[i]),true);
++      assert.equal(candidate.observed(actors[i],previous.metadata,{worked:true}),false);
++      assert.throws(()=>gateFor(record,byRoute,statusFor(candidate)),/runtime receipt missing/);
++      assert.equal(candidate.observed(actors[i],candidate.metadata),true);
++      assert.throws(()=>gateFor(record,byRoute,statusFor(candidate)),/runtime receipt missing/);
++      assert.equal(candidate.observed(actors[i],candidate.metadata,{worked:true}),true);
++      gateFor(record,byRoute,statusFor(candidate));
++    }
++    witness={expected,status:statusFor(candidate)};
++  } finally { db.exec('ROLLBACK'); }
++  assert.deepEqual(statusFor(previous),original,'rollback preserves the prior qualified release');
++  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM worker_instruction_releases WHERE release_id=?').get(witness.expected).n,0);
++  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM worker_instruction_receipts WHERE release_id=?').get(witness.expected).n,0);
++} finally { db.close(); }
++console.log('qualification release/runtime witness: PASS (absent, mixed, exact, disposable rollback)');
++gate(protocol,[observation],witness);
++assert.throws(()=>gate(protocol,[],witness),/no passing observation/);
++assert.throws(()=>gate(protocol,[{...observation,status:1}],witness),/probe suite must pass/);
++assert.throws(()=>gate(protocol,[{...observation,declared:'no'}],witness),/declaration differs/);
++assert.throws(()=>gate(protocol,[{...observation,adapter:'mcp'}],witness),/no passing observation/);
+ const duplicate=structuredClone(protocol);duplicate.capabilities.push(duplicate.capabilities[0]);
+-assert.throws(()=>gate(duplicate,[observation]),/exact and unique/);
++assert.throws(()=>gate(duplicate,[observation],witness),/exact and unique/);
+ for(const change of [{observed:'failed'},{observed:'not_tested'},{evidence_refs:[]}]) {
+   const changed=structuredClone(protocol);Object.assign(changed.capabilities.find(c=>c.name==='identified_questions'),change);
+-  assert.throws(()=>gate(changed,[observation]),/no passing observation|evidence must bind/);
++  assert.throws(()=>gate(changed,[observation],witness),/no passing observation|evidence must bind/);
+ }
+ const unsupported=structuredClone(protocol);unsupported.capabilities.find(c=>c.name==='identified_questions').declared='no';
+-assert.throws(()=>gate(unsupported,[]),/no passing observation/,'negative declarations also require observations');
++assert.throws(()=>gate(unsupported,[],witness),/no passing observation/,'negative declarations also require observations');
+ function runProbe(script) {
+   const result=spawnSync(process.execPath,[script],{cwd:root,encoding:'utf8',timeout:120000,maxBuffer:4*1024*1024});
+   assert.equal(result.status,0,`${script} failed:\n${result.stdout}\n${result.stderr}`);
+@@ -77,7 +138,7 @@ const registryObservation={
+   status:registryRun.status,script:registryScript,catalogFingerprint:fingerprints[0][1],
+ };
+ const registry=records.find(r=>r.adapter_id==='registry-questions-v1');
+-assert.throws(()=>gate(registry,[observation]),/no passing observation/);
+-assert.throws(()=>gate(registry,[{...registryObservation,catalogFingerprint:'0'.repeat(64)}]),/registry catalog differs/);
+-for(const record of records)gate(record,[{...observation,status:result.status},registryObservation]);
++assert.throws(()=>gate(registry,[observation],witness),/no passing observation/);
++assert.throws(()=>gate(registry,[{...registryObservation,catalogFingerprint:'0'.repeat(64)}],witness),/registry catalog differs/);
++for(const record of records)gate(record,[{...observation,status:result.status},registryObservation],witness);
+ console.log('qualification-gate-test: PASS (schema, exact vocabulary, both real question probes, missing/failed/mismatched evidence rejected)');

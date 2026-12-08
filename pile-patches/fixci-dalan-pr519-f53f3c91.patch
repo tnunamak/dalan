@@ -1,0 +1,112 @@
+diff --git a/scripts/requester-evidence-offer.test.mjs b/scripts/requester-evidence-offer.test.mjs
+index 8d2e0de..2752be4 100644
+--- a/scripts/requester-evidence-offer.test.mjs
++++ b/scripts/requester-evidence-offer.test.mjs
+@@ -4,6 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+ import { tmpdir } from 'node:os';
+ import { join } from 'node:path';
+ import { requesterEvidenceOffer } from '../src/requester-evidence-offer.mjs';
++import {createRequesterWorkRoute, workOfferRepositoryRefusal} from '../src/mcp-stdio.mjs';
+ 
+ const assignment={schema_version:1,request_id:'fixture_offer_1206',brief:'Read a selected fixture.',inputs:[],execution_scope:'read-only',expected_output:'report'};
+ const subagent_id='sg_'+'a'.repeat(24);
+@@ -136,3 +137,47 @@ test('CLI and standard MCP preserve a scoped implementation offer and recover it
+   assert.equal(escalation.value.code,'implementation_scope_required');
+   assert.equal(submits,3);
+ });
++
++// General offers reject malformed repository shapes without touching the bridge.
++const sha='a'.repeat(40);
++const pin={github_repo:'fixture/repo',base_sha:sha};
++const scope_paths=['docs'];
++const cases=[
++  ['missing scope',{assignment:{inputs:[pin]}},'missing_scope',/files or directories/],
++  ['empty scope',{assignment:{inputs:[pin],scope_paths:[]}},'missing_scope',/files or directories/],
++  ['second repository',{assignment:{inputs:[pin,{...pin,github_repo:'fixture/another'}],scope_paths}},'multiple_repository_inputs',/separate jobs/],
++  ['aliases without inputs',{repo:pin.github_repo,base:sha,assignment:{scope_paths}},'invalid_repository_inputs',/github_repo, base_sha/],
++  ['mixed aliases with inputs',{repo:pin.github_repo,base:sha,assignment:{inputs:[pin],scope_paths}},'invalid_repository_inputs',/github_repo, base_sha/],
++  ['unpaired alias',{base:sha,assignment:{inputs:[],scope_paths}},'invalid_repository_inputs',/github_repo, base_sha/],
++  ['repository without base',{assignment:{inputs:[{github_repo:pin.github_repo}],scope_paths}},'invalid_repository_inputs',/github_repo, base_sha/],
++  ['base without repository',{assignment:{inputs:[{base_sha:sha}],scope_paths}},'invalid_repository_inputs',/github_repo, base_sha/],
++  ['scope without pin',{assignment:{inputs:[],scope_paths}},'invalid_repository_inputs',/github_repo, base_sha/],
++];
++
++for (const [label,args,code,hint] of cases) {
++  test(`offer ${label} is refused before any credential or transport use`,async()=>{
++    const forbidden=()=>assert.fail('preflight attempted I/O');
++    const offer=createRequesterWorkRoute({call:forbidden,credential:forbidden,capture:forbidden,remember:forbidden});
++    const result=await offer('dalan_work_offer',{...args,assignment:{request_id:'fixture_preflight',schema_version:1,brief:'Read the scoped docs',expected_output:'A summary',execution_scope:'read-only',...args.assignment}});
++    assert.equal(result.isError,true);
++    assert.equal(result.structuredContent.code,code);
++    assert.equal(result.structuredContent.request_certainty,'not_sent');
++    assert.match(result.structuredContent.error,/This offer was not sent\./);
++    assert.match(result.structuredContent.fix,hint);
++    assert.equal(result.structuredContent.recovery,undefined);
++  });
++}
++
++test('valid repository, compatible shorthand, and non-repository offers are not changed by preflight',()=>{
++  const valid=[
++    {assignment:{inputs:[pin],scope_paths}},
++    {assignment:{inputs:[{...pin,head_sha:'b'.repeat(40)}],scope_paths}},
++    {repo:pin.github_repo,base:sha,assignment:{inputs:[],scope_paths}},
++    {assignment:{inputs:[]}},
++  ];
++  for (const offer of valid) {
++    const before=structuredClone(offer);
++    assert.equal(workOfferRepositoryRefusal(offer),null);
++    assert.deepEqual(offer,before);
++  }
++});
+diff --git a/src/mcp-stdio.mjs b/src/mcp-stdio.mjs
+index 1318333..a58e800 100644
+--- a/src/mcp-stdio.mjs
++++ b/src/mcp-stdio.mjs
+@@ -431,6 +431,31 @@ function localWorkLink() {
+     },
+   };
+ }
++export function workOfferRepositoryRefusal(args) {
++  const assignment = args.assignment;
++  if (!isRecord(assignment)) return null;
++  const hint = 'Put github_repo, base_sha and, if different, head_sha together in one assignment.inputs entry.';
++  const refused = (code, message, fix) => ({code, error: message + ' This offer was not sent.', fix,
++    request_certainty:'not_sent', selected_worker:null});
++  const inputs = assignment.inputs;
++  const hasAlias = args.repo !== undefined || args.base !== undefined;
++  const hasRepo = Array.isArray(inputs) && inputs.some(input=>input?.github_repo !== undefined);
++  const hasPinParts = Array.isArray(inputs) && inputs.some(input=>input?.base_sha !== undefined || input?.head_sha !== undefined);
++  const hasPaths = ['scope_paths','read_paths','output_paths'].some(key=>Array.isArray(assignment[key])&&assignment[key].length);
++  if (hasRepo && inputs.length > 1)
++    return refused('multiple_repository_inputs','Dalan accepts one repository input per job.','Split the work into separate jobs or choose one repository.');
++  if (hasAlias && (args.repo === undefined || args.base === undefined || !Array.isArray(inputs) || inputs.length))
++    return refused('invalid_repository_inputs','Repository shorthand needs both repo and base and an empty assignment.inputs.',hint);
++  if (!hasAlias && (hasRepo || hasPinParts || hasPaths) &&
++      (!hasRepo || typeof inputs[0]?.github_repo !== 'string' || !inputs[0].github_repo.trim() ||
++       typeof inputs[0].base_sha !== 'string' || !inputs[0].base_sha.trim()))
++    return refused('invalid_repository_inputs','Repository work needs a repository and base commit in the same input.',hint);
++  if ((hasRepo || hasAlias) && (!Array.isArray(assignment.scope_paths) ||
++      !assignment.scope_paths.some(value=>typeof value==='string'&&value.trim())))
++    return refused('missing_scope','Repository work needs scope_paths.','List the files or directories the worker may read.');
++  return null;
++}
++
+ export function createRequesterWorkRoute({call, credential, capture, remember}) {
+   const unavailable=(code,message)=>({kind:'work_error',code,message});
+   const esc=encodeURIComponent;
+@@ -463,6 +488,15 @@ export function createRequesterWorkRoute({call, credential, capture, remember})
+     let pendingOffer=null;
+     const correcting=name==='dalan_work_correct';
+     try {
++      // Selected-local-context implementation already has a stricter pre-I/O
++      // validator with stable refusal codes. Keep checking raw shorthand here
++      // because normalization would otherwise discard its original shape.
++      const selectedImplementation=args.assignment?.execution_scope==='implementation'&&
++        (args.local_context_file!==undefined||args.require_local_context===true);
++      if(name==='dalan_work_offer'&&(!selectedImplementation||args.repo!==undefined||args.base!==undefined)) {
++        const refusal=workOfferRepositoryRefusal(args);
++        if(refusal) return asResult({isError:true,value:refusal});
++      }
+       let a=args.assignment===undefined?null:normalizedAssignment(args);
+       if(a&&!new RegExp(requestId.pattern).test(a.request_id??'')) throw fail('assignment requires a valid request_id');
+       if(a&&(a.protocol!==undefined||a.routing!==undefined)) throw fail('continuing work requires an ordinary assignment');

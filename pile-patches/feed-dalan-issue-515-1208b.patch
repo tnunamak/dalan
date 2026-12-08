@@ -1,0 +1,124 @@
+diff --git a/docs/usage.md b/docs/usage.md
+index 16dd4b6..348ce0b 100644
+--- a/docs/usage.md
++++ b/docs/usage.md
+@@ -357,7 +357,7 @@ After reading a finished result, record your decision with `dalan decide ID WORD
+ 
+ ## Directory scopes and sensitive files
+ 
+-A directory in `scope_paths` can contain protected files the submitter has not named. Implementation scopes keep the directory and record withheld files in `scope_excluded`, so ordinary new files can still be created there. For a read-only directory scope, `dalan submit --exclude-sensitive` narrows the scope around protected paths. A pinned read without a scope selects repository-wide read scope and uses the same exclusions. Large read scopes use paged access when eligible. The submission response and stored assignment record exclusions, and the workspace tools refuse the excluded paths. An explicitly named protected path still refuses submission. A retry returns the exclusions from the original submission.
++A directory in `scope_paths` can contain protected files the submitter has not named. Implementation scopes keep the directory and record withheld files in `scope_excluded`, so ordinary new files can still be created there. For a read-only directory scope, `dalan submit --exclude-sensitive` narrows the scope around protected paths. A pinned read without a scope selects repository-wide read scope and uses the same exclusions. Ordinary narrowing records the excluded paths in the submission response and stored assignment; a retry returns the same exclusions. Large eligible read scopes use paged access instead: the assignment keeps only the approved file list, not withheld names, and the submission response reports its file count. The workspace tools refuse withheld paths in either case. An explicitly named protected path still refuses submission.
+ 
+ 
+ **Allow-list in the brief.** The bridge documents the authorized read allow-list in the brief: it appends `Read allow-list (scope_paths; ...)` with every scope path to a free-form brief (structured briefs already have one), subject to the size limits. A brief that mentions an excluded file without naming it gets a submission warning. A retry with the original assignment still matches.
+diff --git a/scripts/scope-exclude-test.mjs b/scripts/scope-exclude-test.mjs
+index 9a2ea12..48dfdf5 100644
+--- a/scripts/scope-exclude-test.mjs
++++ b/scripts/scope-exclude-test.mjs
+@@ -73,6 +73,34 @@ await test('a pinned PR review pages ordinary source without revealing known sec
+   }
+ });
+ 
++await test('paged read limits one serialized UTF-8 list, not its aliases',()=>{
++  const cap=256*1024; // the exact policy boundary, independent of the implementation's constant
++  const raw=Array.from({length:400},(_,i)=>`bulk/path-${i}/${'界'.repeat(70)}/${'界'.repeat(70)}/${'界'.repeat(68)}.ts`);
++  const missing=cap-Buffer.byteLength(JSON.stringify(raw),'utf8');
++  assert.ok(missing>0);
++  const files=raw.map((file,i)=>file+'a'.repeat(Math.floor(missing/raw.length)+(i<missing%raw.length?1:0)));
++  const above=[...files]; above[0]+='a';
++  assert.equal(Buffer.byteLength(JSON.stringify(files),'utf8'),cap);
++  assert.equal(Buffer.byteLength(JSON.stringify(above),'utf8'),cap+1);
++  assert.ok(JSON.stringify(above).length<cap,'a code-unit count would incorrectly accept this list');
++  const withheld='bulk/.env';
++  const assignment=task(['bulk'],{brief:'Review the fixture.',read_list:['bulk'],read_paths:['bulk']});
++  const options=regularFiles=>({worker:'dot',review:true,excludeSensitive:true,allowPagedReadScope:true,
++    scanInput:()=>({files:[...regularFiles,withheld],regularFiles:[...regularFiles,withheld],diffFiles:[],diff:'',symlinks:[]})});
++  const effective=validateSubmission(assignment,options(files));
++  assert.equal(effective.paged_read_scope,true);
++  for(const key of ['scope_paths','read_list','read_paths']) assert.deepEqual(effective[key],files);
++  const envelope=JSON.stringify({assignment:effective});
++  assert.ok(Buffer.byteLength(envelope,'utf8')>cap);
++  assert.ok(!envelope.includes(withheld));
++  assert.throws(()=>validateSubmission(assignment,options(above)),/too many files to exclude/);
++  const named=scope=>task(scope,{brief:'Review the fixture.'});
++  assert.throws(()=>validateSubmission(named([withheld]),options(files)),/hard sensitive path exclusion/);
++  const selected=validateSubmission(named([files[0]]),options(files));
++  assert.deepEqual(selected.scope_paths,[files[0]]);
++  assert.equal(selected.paged_read_scope,undefined);
++});
++
+ await test('pinned source manifest and transfer include only approved immutable bytes',t=>{
+   const root=fs.mkdtempSync(join(tmpdir(),'dalan-pinned-source-'));
+   t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+@@ -395,7 +423,7 @@ console.log('PASS scope narrowing: sensitive files drop from a directory scope w
+ // ---- e2e through the server and CLI, on a fixture repository: the flag, the recorded reason, a retry of the same request
+ const repo = resolve(new URL('..', import.meta.url).pathname), home = fs.mkdtempSync(join(tmpdir(), 'dalan-bridge-scope-'));
+ const root = join(home, '.local/share/dalan'), fixture = join(home, 'fixture');
+-const env = { ...process.env, HOME: home, DOT_BRIDGE_PORT: '0', DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1', DOT_BRIDGE_BIND_HOST: '127.0.0.1', DOT_BRIDGE_T3_DRY_RUN: '1', DOT_BRIDGE_ENABLE_WORKSPACE: '0', DOT_BRIDGE_GITHUB_URL_TEST_FIXTURE: fixture, PATH: `${join(home, 'bin')}:${process.env.PATH}` };
++const env = { ...process.env, HOME: home, DOT_BRIDGE_PORT: '0', DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1', DOT_BRIDGE_BIND_HOST: '127.0.0.1', DOT_BRIDGE_T3_DRY_RUN: '1', DOT_BRIDGE_ENABLE_WORKSPACE: '1', DOT_BRIDGE_GITHUB_URL_TEST_FIXTURE: fixture, PATH: `${join(home, 'bin')}:${process.env.PATH}` };
+ const sleep = ms => new Promise(r => setTimeout(r, ms));
+ const git = args => { const r = spawnSync('git', args, { encoding: 'utf8', env }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
+ const cli = (args, input = '') => new Promise(done => { const c = spawn(process.execPath, ['bin/dalan.mjs', ...args, ...(args[0] === 'submit' ? ['--execution', 'none'] : [])], { cwd: repo, env, stdio: ['pipe', 'pipe', 'pipe'] }); let out = '', err = ''; c.stdout.on('data', b => out += b); c.stderr.on('data', b => err += b); c.on('close', code => done({ code, out, err })); c.stdin.end(input); });
+@@ -440,6 +468,10 @@ try {
+   fs.writeFileSync(join(home,'.config/dalan/workers.json'),JSON.stringify({default_execution:'host',workers:{dot:{connections:[{issuer:'https://fixture.invalid',subject:'fixture',client_id:'fixture'}],repos:['test/fixture']}}}),{mode:0o600});
+   fs.mkdirSync(join(home, 'bin'), { recursive: true }); fs.writeFileSync(join(home, 'bin/gh'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+   for (const [name, text] of [['web/app.js', 'a'], ['web/credentials.json', 'b'], ['web/ok/x.js', 'c'], ['docs/guide.md', 'd']]) { fs.mkdirSync(join(fixture, name, '..'), { recursive: true }); fs.writeFileSync(join(fixture, name), text); }
++  const pagedFiles=Array.from({length:205},(_,i)=>`paged/source-${String(i).padStart(3,'0')}.js`);
++  const pagedWithheld='paged/.env';
++  fs.mkdirSync(join(fixture,'paged'));
++  for(const file of [...pagedFiles,pagedWithheld]) fs.writeFileSync(join(fixture,file),'inert fixture\n');
+   git(['init', fixture]); git(['-C', fixture, 'config', 'user.name', 'F']); git(['-C', fixture, 'config', 'user.email', 'f@example.test']); git(['-C', fixture, 'add', '.']); git(['-C', fixture, 'commit', '-m', 'fixture']);
+   const base = git(['-C', fixture, 'rev-parse', 'HEAD']);
+   let ready = false, stderr = '';
+@@ -495,6 +527,37 @@ try {
+   // an explicit sensitive scope entry still fails even with the flag
+   const named = await cli(['submit', '--stdin', '--json', '--exclude-sensitive'], JSON.stringify({ ...JSON.parse(body), request_id: `req_${randomUUID()}`, scope_paths: ['web/credentials.json'] }));
+   assert.equal(named.code, 2); assert.match(named.out + named.err, /hard sensitive path exclusion/);
++  // The paged path returns a compact response, persists the exact approved list, and replays the same response shape.
++  {
++    const pagedId=`req_${randomUUID()}`;
++    const pagedBody=JSON.stringify({...JSON.parse(body),request_id:pagedId,brief:'Read the selected source files.',scope_paths:['paged']});
++    const submitPaged=()=>cli(['submit','--stdin','--json','--exclude-sensitive'],pagedBody);
++    const firstPaged=await submitPaged();
++    assert.equal(firstPaged.code,0,firstPaged.err);
++    const receipt=JSON.parse(firstPaged.out);
++    assert.deepEqual(receipt.repository_scope,{github_repo:'test/fixture',base_sha:base,file_count:pagedFiles.length,paged:true});
++    assert.ok(!firstPaged.out.includes(pagedWithheld));
++    assert.equal(receipt.scope_excluded,undefined);
++    const ownerToken=JSON.parse(fs.readFileSync(receiptFor(pagedId),'utf8')).token;
++    const storedRaw=await new Promise((done,fail)=>{
++      const req=http.request({socketPath:adminSocketPath(root),path:`/get?id=${pagedId}`,headers:{'x-owner-capability':ownerToken}},res=>{
++        let text=''; res.setEncoding('utf8'); res.on('data',chunk=>text+=chunk);
++        res.on('error',fail); res.on('end',()=>res.statusCode===200?done(text):fail(new Error(`owner get returned ${res.statusCode}`)));
++      });
++      req.on('error',fail); req.end();
++    });
++    assert.ok(!storedRaw.includes(pagedWithheld));
++    const {assignment}=JSON.parse(storedRaw);
++    assert.equal(assignment.paged_read_scope,true);
++    assert.deepEqual(assignment.scope_paths,pagedFiles);
++    assert.equal(assignment.scope_excluded,undefined);
++    const duplicate=await submitPaged();
++    assert.equal(duplicate.code,0,duplicate.err);
++    const repeat=JSON.parse(duplicate.out);
++    assert.equal(repeat.duplicate,true);
++    assert.deepEqual(repeat.repository_scope,receipt.repository_scope);
++    assert.ok(!duplicate.out.includes(pagedWithheld));
++  }
+   // Scope changes are never silent: an implementation brief naming repository files outside scope_paths, or a scope path the tree lacks,
+   // is refused with the exact fix and nothing stored; --allow-scope-prune (old spelling --fix-scope) applies the suggestion once.
+   { const impl = (extra = {}) => ({ schema_version: 1, request_id: `req_${randomUUID()}`, brief: 'Edit docs/guide.md; also read web/app.js and web/ok/x.js.', expected_output: 'A patch', execution_scope: 'implementation', inputs: [{ github_repo: 'test/fixture', base_sha: base }], scope_paths: ['docs/guide.md'], ...extra });
+diff --git a/src/submission-policy.mjs b/src/submission-policy.mjs
+index 12975d8..078eee4 100644
+--- a/src/submission-policy.mjs
++++ b/src/submission-policy.mjs
+@@ -860,7 +860,8 @@ function pagedReadFiles(regularFiles,scope,dropped) {
+   };
+   const files=regularFiles.filter(path=>within(path,scope)&&!matchesExcluded(key(path)));
+   if(files.some(path=>!isLiteralScopePath(path)||path.split('/').some(part=>part.toLowerCase()==='.git')||hasSecretContent(path))) return null;
+-  // Bound the persisted and machine-readable list independently of the brief.
++  // Bound one serialized approved-file list, not the complete assignment or any response.
++  // The same list may also be serialized in read_list and read_paths.
+   return bytes(JSON.stringify(files))<=256*1024?files:null;
+ }
+ export function narrowScope(scope,files,bad) {

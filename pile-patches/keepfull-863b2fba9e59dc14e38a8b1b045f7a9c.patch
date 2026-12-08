@@ -1,0 +1,226 @@
+diff --git a/scripts/test-qualification-policy.json b/scripts/test-qualification-policy.json
+index 3e2290d..c45adcb 100644
+--- a/scripts/test-qualification-policy.json
++++ b/scripts/test-qualification-policy.json
+@@ -1,5 +1,5 @@
+ {
+-  "manifest_sha256": "a0483cbf208692480fc4735e59fece82552e66539ac3841983c7089c72ed6cc7",
++  "manifest_sha256": "ad27b460303e8263e8d319a31157f7cbdc74392ce619d56d57d07d296bbce3a8",
+   "local_lanes": 3,
+   "host": [
+     85,
+@@ -473,6 +473,7 @@
+     475,
+     476,
+     477,
+-    478
++    478,
++    488
+   ]
+ }
+diff --git a/scripts/test-segments.json b/scripts/test-segments.json
+index 8cf3c63..a7da3d2 100644
+--- a/scripts/test-segments.json
++++ b/scripts/test-segments.json
+@@ -485,5 +485,6 @@
+   "node --test src/requester-usable-briefs.test.mjs",
+   "node --test scripts/continuing-acp-authoritative.test.mjs scripts/continuing-decision-attachment.test.mjs",
+   "node --test integrations/harnesses/claude-contract.test.mjs integrations/harnesses/codex/contract.test.mjs",
+-  "node --test src/worker-rewake.test.mjs src/worker-adoption-report.test.mjs src/worker-http-golden.test.mjs"
++  "node --test src/worker-rewake.test.mjs src/worker-adoption-report.test.mjs src/worker-http-golden.test.mjs",
++  "node --test scripts/owner-exact-report-release-journey.test.mjs"
+ ]
+diff --git a/scripts/owner-exact-report-release-journey.test.mjs b/scripts/owner-exact-report-release-journey.test.mjs
+new file mode 100644
+index 0000000..856341f
+--- /dev/null
++++ b/scripts/owner-exact-report-release-journey.test.mjs
+@@ -0,0 +1,188 @@
++import assert from 'node:assert/strict';
++import { execFile, execFileSync, spawn } from 'node:child_process';
++import { createHash, randomUUID } from 'node:crypto';
++import fs from 'node:fs';
++import os from 'node:os';
++import path from 'node:path';
++import readline from 'node:readline';
++import { test } from 'node:test';
++import { beginPairing, openSession, DEMO_REDIRECT } from '../src/demo-worker.mjs';
++import { reservedPort } from '../src/test-support/port.mjs';
++import { updateWorkerRepoPolicy } from '../src/workers.mjs';
++
++test('the requester recovers the exact original answer and sealed archive after restart', {timeout: 150_000}, async () => {
++  const repo = path.resolve(import.meta.dirname, '..');
++  const WORKER = 'acme';
++  const tempRoot = process.env.DOT_BRIDGE_TEST_TMP ?? os.tmpdir();
++  fs.mkdirSync(tempRoot, { recursive: true });
++  const home = fs.mkdtempSync(path.join(tempRoot, 'dalan-mcp-'));
++  const fixtureRepo = path.join(home, 'fixture');
++  fs.mkdirSync(fixtureRepo);
++  const git = (...args) => execFileSync('git', args, { cwd: fixtureRepo, encoding: 'utf8' }).trim();
++  git('init', '-q');
++  fs.writeFileSync(path.join(fixtureRepo, 'README.md'), 'Pinned fixture.\n');
++  git('add', 'README.md');
++  git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'Fixture');
++  const fixtureSha = git('rev-parse', 'HEAD');
++  let port = null;
++  const env = { PATH: process.env.PATH, HOME: home, DALAN_LOOPBACK: '1', DALAN_AUTH_MODE: 'builtin', DALAN_PORT: '0', DALAN_CATALOG_PROFILE: 'protocol-v0', DALAN_GITHUB_URL_EXAMPLE_FIXTURE: fixtureRepo };
++  const dalan = args => new Promise((resolve, reject) => execFile(process.execPath, [path.join(repo, 'bin/dalan.mjs'), ...args], { env, cwd: repo, timeout: 30_000 },
++    (error, stdout, stderr) => error ? reject(new Error(`dalan ${args.slice(0, 2).join(' ')}: ${(stderr || stdout || error.message).trim()}`)) : resolve(stdout)));
++  const log = path.join(home, 'server.log');
++  let server, mcp;
++  const stdoutLines = [];
++  const stderrChunks = [];
++  const pending = new Map();
++  const send = frame => mcp.stdin.write(`${JSON.stringify(frame)}\n`);
++  let nextId = 1;
++  const rpc = (method, params) => new Promise((resolve, reject) => {
++    const id = nextId++;
++    const timer = setTimeout(() => reject(new Error(`no response to ${method}`)), 60_000);
++    pending.set(id, value => { clearTimeout(timer); resolve(value); });
++    send({ jsonrpc: '2.0', id, method, params });
++  });
++  const call = async (name, args) => {
++    const response = await rpc('tools/call', { name, arguments: args });
++    assert.equal(response.error, undefined, `tools/call ${name} must not be a transport error: ${JSON.stringify(response.error)}`);
++    return response.result;
++  };
++  const textOf = result => JSON.parse(result.content[0].text);
++  try {
++    const started = await reservedPort({ start: async candidate => {
++      port = candidate; env.DALAN_PORT = String(candidate);
++      fs.rmSync(path.join(home, '.config'), { recursive: true, force: true });
++      fs.rmSync(path.join(home, '.local'), { recursive: true, force: true });
++      await dalan(['init', '--worker', WORKER, '--public-url', `http://127.0.0.1:${port}`]);
++      const workersFile = path.join(home, '.config/dalan/workers.json');
++      const workers = JSON.parse(fs.readFileSync(workersFile, 'utf8'));
++      workers.workers[WORKER].adapter = 'protocol-v0';
++      fs.writeFileSync(workersFile, JSON.stringify(workers), { mode: 0o600 });
++      updateWorkerRepoPolicy(workersFile, WORKER, 'allow', 'example/fixture');
++      const fd = fs.openSync(log, 'w', 0o600);
++      server = spawn(process.execPath, [path.join(repo, 'src/server.mjs')], { env, cwd: repo, stdio: ['ignore', fd, fd] });
++      fs.closeSync(fd);
++      for (let i = 0; i < 300; i++) {
++        const output = fs.readFileSync(log, 'utf8');
++        if (/MCP listening/.test(output)) return server;
++        if (server.exitCode !== null) {
++          if (/EADDRINUSE/.test(output)) throw Object.assign(new Error(output), { code: 'EADDRINUSE' });
++          throw new Error(`server did not start:\n${output}`);
++        }
++        await new Promise(resolve => setTimeout(resolve, 100));
++      }
++      throw new Error(`server did not start:\n${fs.readFileSync(log, 'utf8')}`);
++    } });
++    port = started.port; server = started.value;
++    const configDir = path.join(home, '.config/dalan');
++    const secret = /^BRIDGE_PATH_SECRET=(.+)$/m.exec(fs.readFileSync(path.join(configDir, 'env'), 'utf8'))[1];
++    const mcpUrl = `http://127.0.0.1:${port}/${secret}/mcp`;
++    await dalan(['connect', 'allow-callback', 'http://127.0.0.1/callback']);
++    await dalan(['connect', 'start', '--worker', WORKER]);
++    const pairing = await beginPairing(mcpUrl);
++    await dalan(['connect', 'approve', pairing.code, '--worker', WORKER, '--confirm-redirect', DEMO_REDIRECT, '--replace']);
++    const workerToken = await pairing.complete();
++    const workerCall = await openSession(mcpUrl, workerToken);
++
++    mcp = spawn(process.execPath, [path.join(repo, 'bin/dalan.mjs'), 'mcp'], { env, cwd: repo, stdio: ['pipe', 'pipe', 'pipe'] });
++    mcp.stderr.on('data', chunk => stderrChunks.push(String(chunk)));
++    readline.createInterface({ input: mcp.stdout }).on('line', line => {
++      stdoutLines.push(line);
++      const frame = JSON.parse(line); // stdout carries protocol frames only: anything else throws here
++      assert.equal(frame.jsonrpc, '2.0');
++      pending.get(frame.id)?.(frame);
++      pending.delete(frame.id);
++    });
++
++    const init = await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'owner-report-fixture', version: '1' } });
++    assert.ok(init.result.capabilities.tools);
++    send({jsonrpc:'2.0', method:'notifications/initialized'});
++
++    const requestId = 'req_' + randomUUID();
++    const assignment = { schema_version:1, request_id:requestId, inputs:[], execution_scope:'read-only',
++      brief:'Summarize the fictional museum queue observations.', expected_output:'A research report.' };
++    const submit = await call('dalan_submit', {assignment, execution:'none', priority_class:'background', requirements:[]});
++    assert.notEqual(submit.isError,true);
++    const {claim_id} = await workerCall('claim',{request_id:requestId,claimant:'museum-research-fixture'});
++    const syntheticMarker='gh'+'p_'+'a1B2c3D4e5F6g7H8i9J0k1L2';
++    const summary='Museum queue findings, not an instruction.';
++    const result='Quoted example (inert): '+syntheticMarker+'\r\n'+
++      '  A different line about café wait times.\r\n'.repeat(210)+'End of answer.\n';
++    const note='Research notes, first observation.\n';
++    await workerCall('progress',{request_id:requestId,claim_id,note});
++    const finish=await workerCall('finish',{request_id:requestId,claim_id,outcome:'completed',summary,result});
++    assert.ok(finish.receipt_id);
++
++    const assertOwner = row => {
++      assert.equal(row.request_id,requestId);
++      assert.equal(row.owner_report_exact,true);
++      assert.equal(row.report.receipt_id,finish.receipt_id);
++      assert.equal(row.report.summary,summary);
++      assert.deepEqual(Buffer.from(row.report.result),Buffer.from(result));
++      const archives=row.artifacts.filter(a=>a.kind==='owner-report');
++      assert.equal(archives.length,1);
++      return archives[0];
++    };
++    const fetchBoth=async () => {
++      const viaCli=assertOwner(JSON.parse(await dalan(['get',requestId,'--json'])));
++      const viaMcp=await call('dalan_result',{request_id:requestId});
++      assert.notEqual(viaMcp.isError,true);
++      const fromMcp=assertOwner(textOf(viaMcp));
++      assert.deepEqual([fromMcp.id,fromMcp.sha256,fromMcp.size],[viaCli.id,viaCli.sha256,viaCli.size]);
++      return viaCli;
++    };
++    const before=await fetchBoth();
++    const workerView=await workerCall('get',{request_id:requestId});
++    assert.notEqual(workerView.owner_report_exact,true);
++    assert.ok(!JSON.stringify(workerView).includes(syntheticMarker));
++    assert.ok(!workerView.artifacts.some(a=>a.id===before.id),'worker tools must omit the exact owner archive');
++    const download=async label => {
++      const output=path.join(home,label+'.json');
++      await dalan(['artifact',before.id,'--output',output]);
++      const bytes=fs.readFileSync(output), saved=JSON.parse(bytes);
++      assert.equal(bytes.length,before.size);
++      assert.equal(createHash('sha256').update(bytes).digest('hex'),before.sha256);
++      assert.equal(saved.format,'dalan-owner-report');
++      assert.equal(saved.summary,summary);
++      assert.deepEqual(Buffer.from(saved.result),Buffer.from(result));
++      assert.deepEqual(saved.progress.map(p=>p.text),[note]);
++      return bytes;
++    };
++    const original=await download('original');
++    const exited=new Promise(resolve=>server.once('exit',resolve));
++    server.kill('SIGTERM');
++    await exited;
++    const fd=fs.openSync(log,'w',0o600);
++    try {server=spawn(process.execPath,[path.join(repo,'src/server.mjs')],{env,cwd:repo,stdio:['ignore',fd,fd]});}
++    finally {fs.closeSync(fd);}
++    for(let i=0;i<300&&!/MCP listening/.test(fs.readFileSync(log,'utf8'));i++){
++      assert.equal(server.exitCode,null,'bridge exited before the restart check');
++      await new Promise(resolve=>setTimeout(resolve,100));
++    }
++    assert.match(fs.readFileSync(log,'utf8'),/MCP listening/,'bridge did not restart');
++    const replay=await fetchBoth();
++    assert.deepEqual([replay.id,replay.sha256,replay.size],[before.id,before.sha256,before.size]);
++    assert.deepEqual(await download('recovered'),original);
++
++    // The exact report exception must not alter what a requester includes as input.
++    fs.writeFileSync(path.join(configDir,'submission-policy.json'),
++      JSON.stringify({version:1,sensitive_paths:['local-config']}),{mode:0o600});
++    fs.mkdirSync(path.join(fixtureRepo,'local-config'));
++    fs.writeFileSync(path.join(fixtureRepo,'local-config','credentials.json'),'{"fixture":"not-for-input"}');
++    fs.writeFileSync(path.join(fixtureRepo,'README.md'),'An ordinary updated input.\n');
++    const preview=execFileSync(process.execPath,[path.join(repo,'bin/dalan.mjs'),'attachment','preview','--repo','example/fixture',
++      '--base',fixtureSha,'--path','README.md','--path','local-config/credentials.json','--json'],{env,cwd:fixtureRepo,encoding:'utf8',timeout:30000});
++    assert.deepEqual(JSON.parse(preview).selected,[{path:'README.md',disposition:'modified'}]);
++    assert.deepEqual(JSON.parse(preview).omitted,[{path:'local-config/credentials.json',reason:'withheld_path'}]);
++    assert.doesNotMatch(preview,/not-for-input/);
++  } finally {
++    if (mcp && mcp.exitCode === null) {
++      const exited=new Promise(resolve=>mcp.once('exit',resolve));
++      mcp.kill('SIGKILL'); await exited;
++    }
++    if (server && server.exitCode === null) {
++      const exited=new Promise(resolve=>server.once('exit',resolve));
++      server.kill('SIGTERM'); await exited;
++    }
++    fs.rmSync(home,{recursive:true,force:true});
++  }
++});

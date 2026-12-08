@@ -1,0 +1,169 @@
+diff --git a/scripts/test-qualification-policy.json b/scripts/test-qualification-policy.json
+index 3e2290d..90b263e 100644
+--- a/scripts/test-qualification-policy.json
++++ b/scripts/test-qualification-policy.json
+@@ -1,5 +1,5 @@
+ {
+-  "manifest_sha256": "a0483cbf208692480fc4735e59fece82552e66539ac3841983c7089c72ed6cc7",
++  "manifest_sha256": "81e2cfaee85ee3ffc50e9396046ddb33eccd50898e8c263b939cde245ddfc10d",
+   "local_lanes": 3,
+   "host": [
+     85,
+diff --git a/scripts/test-segments.json b/scripts/test-segments.json
+index 8cf3c63..ea08aae 100644
+--- a/scripts/test-segments.json
++++ b/scripts/test-segments.json
+@@ -485,5 +485,6 @@
+   "node --test src/requester-usable-briefs.test.mjs",
+   "node --test scripts/continuing-acp-authoritative.test.mjs scripts/continuing-decision-attachment.test.mjs",
+   "node --test integrations/harnesses/claude-contract.test.mjs integrations/harnesses/codex/contract.test.mjs",
+-  "node --test src/worker-rewake.test.mjs src/worker-adoption-report.test.mjs src/worker-http-golden.test.mjs"
++  "node --test src/worker-rewake.test.mjs src/worker-adoption-report.test.mjs src/worker-http-golden.test.mjs",
++  "node --test scripts/native-copilot-release-journey.test.mjs"
+ ]
+diff --git a/scripts/native-copilot-release-journey.test.mjs b/scripts/native-copilot-release-journey.test.mjs
+new file mode 100644
+index 0000000..ee6c28d
+--- /dev/null
++++ b/scripts/native-copilot-release-journey.test.mjs
+@@ -0,0 +1,140 @@
++import assert from 'node:assert/strict';
++import {execFileSync, spawn} from 'node:child_process';
++import {once} from 'node:events';
++import {cpSync, existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync} from 'node:fs';
++import path from 'node:path';
++import test from 'node:test';
++import {harness} from './fault-cancel-finish-e2e.mjs';
++
++const root = path.resolve(import.meta.dirname, '..');
++const copilot = 'integrations/harnesses/copilot';
++const profileFile = '.github/agents/dalan.agent.md';
++const configFile = 'config/mcp-config.json';
++const skillText = 'integrations/harnesses/shared/SKILL.md';
++const tools = ['dalan_work_offer','dalan_work_recover','dalan_work_follow',
++  'dalan_work_questions','dalan_work_answer','dalan_wait'];
++const readJson = file => JSON.parse(readFileSync(file, 'utf8'));
++
++function stagePackage(home) {
++  const [archive] = JSON.parse(execFileSync('npm', ['pack','--ignore-scripts','--json','--pack-destination',home], {
++    cwd:root, encoding:'utf8', timeout:35000,
++  }));
++  const files = new Set(archive.files.map(file => file.path));
++  for (const name of [copilot + '/' + profileFile, copilot + '/' + configFile, skillText, copilot + '/README.md','bin/dalan.mjs']) {
++    assert.ok(files.has(name), 'release archive lacks ' + name);
++  }
++  assert.ok(!files.has('scripts/native-copilot-release-journey.test.mjs'));
++  execFileSync('tar', ['-xzf',path.join(home,archive.filename),'-C',home], {timeout:10000});
++  const installed = path.join(home, 'package');
++  // Use the test checkout's dependencies without a registry install. Bundled
++  // dependencies already in the tarball are preserved.
++  const addDeps = (from, to, scoped = false) => {
++    mkdirSync(to, {recursive:true});
++    for (const name of readdirSync(from)) {
++      if (name.startsWith('.')) continue;
++      const source = path.join(from,name), target = path.join(to,name);
++      if (name.startsWith('@') && !scoped) addDeps(source,target,true);
++      else if (!existsSync(target)) symlinkSync(source,target);
++    }
++  };
++  addDeps(path.join(root,'node_modules'),path.join(installed,'node_modules'));
++  return installed;
++}
++
++test('Copilot CLI release skill loads its packaged Dalan MCP route and keeps the initial report through continuation', {timeout:110000}, async () => {
++  const h = await harness('copilot-release', {legacyHome:true, isolatedServiceHome:true});
++  try {
++    const installed = stagePackage(h.home);
++    const project = path.join(h.home,'approved-project');
++    const profilePath = path.join(project,profileFile);
++    const target = path.join(project,'.github/skills/dalan');
++    mkdirSync(path.dirname(profilePath),{recursive:true});
++    mkdirSync(target,{recursive:true});
++    const packagedSkill = path.join(installed,skillText);
++    cpSync(packagedSkill,path.join(target,'SKILL.md'));
++    cpSync(path.join(installed,copilot,profileFile),profilePath);
++    assert.deepEqual(readFileSync(path.join(target,'SKILL.md')),readFileSync(packagedSkill));
++    const profile = readFileSync(profilePath,'utf8');
++    assert.match(profile,/^name: dalan$/m);
++    assert.match(profile,/If the host doesn't return a verified resumable native handle/);
++    const namespaced = JSON.parse(profile.match(/^tools: (.+)$/m)?.[1] ?? 'null');
++    assert.deepEqual(namespaced,tools.map(name => 'dalan/' + name));
++    const configured = readJson(path.join(installed,copilot,configFile));
++    assert.deepEqual(Object.keys(configured.mcpServers),['dalan']);
++    const config = path.join(h.home,'mcp-config.json');
++    const unrelated = {command:'owner-configured-unrelated-fixture', type:'local'};
++    writeFileSync(config,JSON.stringify({mcpServers:{unrelated}}));
++    const existing = readJson(config);
++    writeFileSync(config,JSON.stringify({...existing,mcpServers:{...existing.mcpServers,...configured.mcpServers}}));
++    const merged = readJson(config).mcpServers;
++    assert.deepEqual(merged.unrelated,unrelated,'staging does not overwrite existing entries');
++    const route = merged.dalan;
++    assert.deepEqual(route,{command:'dalan',args:['mcp'],type:'local',tools});
++    const pkg = readJson(path.join(installed,'package.json'));
++    const entry = pkg.bin[route.command];
++    assert.equal(entry,'bin/dalan.mjs');
++    const env = {PATH:process.env.PATH,HOME:h.home,DALAN_HOME:h.home,
++      DOT_ACP_SECRET_FILE:path.join(h.home,'owner-fixture')};
++
++    async function rpc(method, params, expectedError) {
++      const cp = spawn(process.execPath,[path.join(installed,entry),...route.args],{
++        cwd:project,env,stdio:['pipe','pipe','pipe'],
++      });
++      let stdout = '', stderr = '';
++      cp.stdout.setEncoding('utf8').on('data', v => stdout += v);
++      cp.stderr.setEncoding('utf8').on('data', v => stderr += v);
++      cp.stdin.end(JSON.stringify({jsonrpc:'2.0',id:1,method,params}) + '\n');
++      const deadline = setTimeout(() => cp.kill('SIGKILL'),12000);
++      try {
++        const [status] = await once(cp,'close');
++        assert.equal(status,0,stderr);
++        const reply = JSON.parse(stdout);
++        if (expectedError !== undefined) {
++          assert.equal(reply.error?.code,expectedError,JSON.stringify(reply));
++          return;
++        }
++        assert.equal(reply.error,undefined,JSON.stringify(reply.error));
++        assert.notEqual(reply.result.isError,true,JSON.stringify(reply.result));
++        return reply.result;
++      } finally { clearTimeout(deadline); }
++    }
++
++    await h.start();
++    const listed = (await rpc('tools/list')).tools.map(tool => tool.name);
++    assert.deepEqual(route.tools.filter(tool => listed.includes(tool)),tools);
++    // This is the allowlist in the shipped MCP configuration, not an assertion that the
++    // unfiltered Dalan stdio server exposes only these names.
++    const call = async (name,args) => {
++      assert.ok(route.tools.includes(name));
++      const reply = await rpc('tools/call',{name,arguments:args});
++      return reply.structuredContent ?? JSON.parse(reply.content[0].text);
++    };
++    const assignment = {schema_version:1, request_id:'fixture_copilot_release_first',brief:'Return one fixture receipt.',
++      inputs:[],expected_output:'One original result',execution_scope:'read-only'};
++    await rpc('tools/call',{name:'dalan_work_offer',arguments:{assignment,require_native_tasks:true}},-32021);
++    assert.equal(h.inspect(store => store.hasAssignment(assignment.request_id)),false);
++    const first = await call('dalan_work_offer',{assignment,execution:'none'});
++    assert.equal(first.request_id,assignment.request_id);
++    assert.match(first.subagent_id,/^sg_/);
++    const exact = 'Copilot CLI fixture result ☕\n  Exact text.\n';
++    h.inspect(store => {
++      const claim = store.claim(first.request_id,'fixture Copilot CLI worker');
++      store.finish(first.request_id,claim.claim_id,'completed','Copilot CLI fixture report',exact,'local-principal');
++    });
++    const waited = await call('dalan_wait',{request_id:first.request_id, timeout_seconds:1});
++    assert.equal(waited.status,'finished');
++    const recovered = await call('dalan_work_recover',{subagent_id:first.subagent_id,request_id:first.request_id});
++    assert.equal(recovered.report.result,exact);
++    assert.ok(recovered.report.receipt_id);
++    const nextId = 'fixture_copilot_release_follow';
++    const next = await call('dalan_work_follow',{subagent_id:first.subagent_id,prior_request_id:first.request_id,
++      assignment:{...assignment,request_id:nextId,brief:'Follow up on the original fixture.'}});
++    assert.equal(next.subagent_id,first.subagent_id);
++    assert.equal(next.request_id,nextId);
++    assert.equal(h.inspect(store => store.db.prepare('SELECT prior_id FROM job_follows WHERE request_id = ?').get(nextId)?.prior_id),first.request_id);
++    const original = await call('dalan_work_recover',{subagent_id:first.subagent_id,request_id:first.request_id});
++    assert.deepEqual([original.report.receipt_id,original.report.result],[recovered.report.receipt_id,exact]);
++    // This harness follows the staged profile; it does not run Copilot CLI.
++    // Do not convert this evidence into a named native Copilot CLI agent qualification.
++  } finally { await h.close(); }
++});

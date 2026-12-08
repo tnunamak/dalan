@@ -1,0 +1,118 @@
+diff --git a/scripts/test-segments.json b/scripts/test-segments.json
+index 8cf3c63..177752b 100644
+--- a/scripts/test-segments.json
++++ b/scripts/test-segments.json
+@@ -482,6 +482,7 @@
+   "node --test scripts/continuing-attachment-wire.test.mjs",
+   "node --test scripts/continuing-checkpoint-journey.test.mjs",
+   "node --test scripts/continuing-requester-cli.test.mjs",
++  "node --test scripts/owner-cancel-work-attribution.test.mjs",
+   "node --test src/requester-usable-briefs.test.mjs",
+   "node --test scripts/continuing-acp-authoritative.test.mjs scripts/continuing-decision-attachment.test.mjs",
+   "node --test integrations/harnesses/claude-contract.test.mjs integrations/harnesses/codex/contract.test.mjs",
+diff --git a/src/server.mjs b/src/server.mjs
+index 1c1d8c0..afa1dec 100644
+--- a/src/server.mjs
++++ b/src/server.mjs
+@@ -2407,7 +2407,12 @@ const adminServer=http.createServer(async(req,res)=>{
+       const requestId=id(body.id); adminOwner(req,requestId);
+       // Read before the cancel: the scope text depends on whether a worker held the job.
+       const wasClaimed=store.db.prepare("SELECT 1 FROM assignments WHERE request_id=? AND status='claimed'").get(requestId)!==undefined;
+-      const result=store.cancel(requestId,body.reason===undefined||body.reason===null?null:str(body.reason,'reason',64),{key:body.command_key,revision:body.expected_revision},req.headers['x-owner-capability']); const waiter=waiters.get(requestId); if(waiter) { waiters.delete(requestId); clearTimeout(waiter.timer); json(waiter.res,200,waitSummary(requestId)); } return json(res,200,{...result,scope:controlScopeText('withdraw_work',{ref:`job:${requestId}`,claimed:wasClaimed})});
++      const result=store.cancel(requestId,body.reason===undefined||body.reason===null?null:str(body.reason,'reason',64),{key:body.command_key,revision:body.expected_revision},req.headers['x-owner-capability']); const waiter=waiters.get(requestId); if(waiter) { waiters.delete(requestId); clearTimeout(waiter.timer); json(waiter.res,200,waitSummary(requestId)); }
++      // Keep the original continuing binding visible on the cancel receipt,
++      // as the owner read does. Attribution is separate from stop evidence:
++      // compute_stopped in the result still says only what was verified.
++      const membership=store.db.prepare('SELECT subagent_id FROM continuing_subagent_jobs WHERE request_id=?').get(requestId);
++      return json(res,200,{...result,...(membership?{subagent_id:membership.subagent_id}:{}),...store.continuingAttribution(requestId),scope:controlScopeText('withdraw_work',{ref:`job:${requestId}`,claimed:wasClaimed})});
+     }
+     if(url.pathname==='/cancel-if-queued'&&req.method==='POST') {
+       const requestId=id(body.id); adminOwner(req,requestId);
+diff --git a/scripts/owner-cancel-work-attribution.test.mjs b/scripts/owner-cancel-work-attribution.test.mjs
+new file mode 100644
+index 0000000..3933085
+--- /dev/null
++++ b/scripts/owner-cancel-work-attribution.test.mjs
+@@ -0,0 +1,82 @@
++import assert from 'node:assert/strict';
++import { test } from 'node:test';
++import { harness } from './fault-cancel-finish-e2e.mjs';
++
++// Cancelling a claimed continuing job must keep the original subagent and
++// selected worker visible in the cancel receipt itself, matching the
++// subsequent owner read. Attribution is not stop evidence: a cancellation
++// request never proves the worker compute stopped.
++test('owner cancellation of a claimed continuing job keeps subagent and worker attribution', { timeout: 55_000 }, async () => {
++  const h = await harness('owner-cancel-attribution', { legacyHome: true, isolatedServiceHome: true });
++  const owner = 'fixture-owner-capability-0123456789abcdef';
++  const handle = 'sg_' + 'b'.repeat(22);
++  const assignment = id => ({
++    schema_version: 1, request_id: id, brief: 'Inspect one inert point.',
++    inputs: [], expected_output: 'One observation.', execution_scope: 'read-only',
++  });
++  try {
++    await h.start();
++    const id = 'fixture_cancel_attribution';
++    const submitted = await h.admin('/submit', {
++      assignment: assignment(id), subagent_id: handle, delivery: 'none',
++      owner_token: owner, command_key: id, continuing_worker_selection: true,
++    }, { 'x-owner-capability': owner });
++    assert.equal(submitted.status, 200, JSON.stringify(submitted.body));
++    assert.equal(submitted.body.subagent_id, handle);
++    const selectedWorker = submitted.body.selected_worker;
++    assert.equal(typeof selectedWorker, 'string');
++    assert.ok(selectedWorker.length > 0);
++
++    // Disposable claimed job: a worker holds it when the owner cancels.
++    h.inspect(s => { s.claim(id, 'fixture runner'); });
++    assert.equal(h.inspect(s => s.get(id).status), 'claimed');
++
++    // A foreign owner learns neither the binding nor the worker, and the
++    // job is untouched.
++    const foreign = await h.admin('/cancel', { id }, { 'x-owner-capability': 'inert incorrect owner' });
++    assert.notEqual(foreign.status, 200);
++    assert.equal(foreign.body.subagent_id, undefined);
++    assert.equal(foreign.body.selected_worker, undefined);
++    assert.equal(h.inspect(s => s.get(id).status), 'claimed');
++
++    const cancelled = await h.admin('/cancel', { id }, { 'x-owner-capability': owner });
++    assert.equal(cancelled.status, 200, JSON.stringify(cancelled.body));
++    assert.equal(cancelled.body.request_id, id);
++    assert.equal(cancelled.body.status, 'cancelled');
++    assert.equal(cancelled.body.subagent_id, handle,
++      'cancel receipt lost the original subagent');
++    assert.equal(cancelled.body.selected_worker, selectedWorker,
++      'cancel receipt lost the selected worker');
++    // Receipt attribution stays separate from stop evidence.
++    assert.equal(cancelled.body.cancellation_requested, true);
++    assert.equal(cancelled.body.authority_revoked, true);
++    assert.equal(cancelled.body.compute_stopped, false,
++      'a cancellation request must not claim physical stop');
++    assert.match(cancelled.body.scope.not_controlled, /worker compute.*may still run/);
++
++    // The subsequent owner read agrees with the cancel receipt.
++    const read = await h.admin(`/get?id=${id}&peek=1`, null, { 'x-owner-capability': owner });
++    assert.equal(read.status, 200, JSON.stringify(read.body));
++    assert.equal(read.body.status, 'cancelled');
++    assert.equal(read.body.subagent_id, cancelled.body.subagent_id);
++    assert.equal(read.body.selected_worker, cancelled.body.selected_worker);
++    assert.equal(read.body.compute_stopped, false);
++
++    // Ordinary legacy work keeps its old cancel shape: no invented
++    // subagent or selected-worker attribution.
++    const legacyId = 'fixture_cancel_legacy';
++    const legacy = await h.admin('/submit', {
++      assignment: assignment(legacyId), delivery: 'none', owner_token: owner,
++    }, { 'x-owner-capability': owner });
++    assert.equal(legacy.status, 200, JSON.stringify(legacy.body));
++    h.inspect(s => { s.claim(legacyId, 'fixture runner'); });
++    const legacyCancelled = await h.admin('/cancel', { id: legacyId }, { 'x-owner-capability': owner });
++    assert.equal(legacyCancelled.status, 200, JSON.stringify(legacyCancelled.body));
++    assert.equal(legacyCancelled.body.status, 'cancelled');
++    assert.equal(legacyCancelled.body.compute_stopped, false);
++    assert.equal(Object.hasOwn(legacyCancelled.body, 'subagent_id'), false);
++    assert.equal(Object.hasOwn(legacyCancelled.body, 'selected_worker'), false);
++  } finally {
++    await h.close();
++  }
++});

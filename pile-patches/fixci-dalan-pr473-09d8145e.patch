@@ -1,0 +1,188 @@
+diff --git a/scripts/test-qualification-policy.json b/scripts/test-qualification-policy.json
+index 2c47077..74d0f0f 100644
+--- a/scripts/test-qualification-policy.json
++++ b/scripts/test-qualification-policy.json
+@@ -1,5 +1,5 @@
+ {
+-  "manifest_sha256": "464c419a92fd4752bd84c75d89e24e4da68f9d7109e95deea8b1f5afc2b973c6",
++  "manifest_sha256": "3a879760f0d2fb3586b9aa71452482941787df69ced62faf306e4b7054631d24",
+   "local_lanes": 3,
+   "host": [
+     85,
+diff --git a/scripts/test-segments.json b/scripts/test-segments.json
+index b8f05a8..0bca4d2 100644
+--- a/scripts/test-segments.json
++++ b/scripts/test-segments.json
+@@ -503,5 +503,6 @@
+   "node --test src/test-support/full-snapshot-rewake.test.mjs",
+   "node --test scripts/result-delivery-evidence.test.mjs scripts/legacy-result-ack-test.mjs",
+   "node --test src/pin-offer-readiness.test.mjs src/work-timing.test.mjs",
+-  "node --test src/as-files.test.mjs"
++  "node --test src/as-files.test.mjs",
++  "node --test scripts/finding-pilot-test.mjs"
+ ]
+diff --git a/scripts/finding-pilot-test.mjs b/scripts/finding-pilot-test.mjs
+new file mode 100644
+index 0000000..c074c0b
+--- /dev/null
++++ b/scripts/finding-pilot-test.mjs
+@@ -0,0 +1,61 @@
++import assert from 'node:assert/strict';
++import test from 'node:test';
++import {planFindings, validateFindingReceipt} from './finding-pilot.mjs';
++
++const base = '1'.repeat(40), head = '2'.repeat(40), testHash = 'a'.repeat(64);
++const scopeHash = 'b'.repeat(64), artifact = 'c'.repeat(64), repo = 'owner/project';
++const selector = 'node --test test/fixture.test.mjs';
++const contract = { repo, base_sha: base, candidate_sha: head, finding_id: 'finding-a',
++  file:'src/a.js', test_sha256:testHash, scope_sha256:scopeHash, artifact_sha256:artifact,
++  selector, expected_assertion:'fixture regression' };
++const run = (revision, exitCode, result, outputTail, sha = null) => ({
++  repo, revision, finding_id:contract.finding_id, file:contract.file, test_sha256:testHash,
++  scope_sha256:scopeHash, artifact_sha256:sha, selector, exit_code: exitCode, result,
++  output_tail:outputTail, source:'bridge_verified' });
++const red = run(base, 1, 'assertion_failed', "fixture regression\n");
++const green = run(head, 0, 'passed', 'fixture passed', artifact);
++
++test('nominated pin, dedup, byte-stable grouping and separate stable recheck sample', () => {
++  const records = Array.from({length:50}, (_,i) => ({ finding_id:'finding-'+String(i).padStart(2,'0'),
++    repo, base_sha:base, file: i < 25 ? 'src/b.js' : 'src/a.js', kind:'functional' }));
++  const duplicates = [...records, records[30], {...records[0], file:'src/other.js'},
++    {...records[1], finding_id:'different-repo', repo:'other/project'},
++    {...records[2], finding_id:'not-functional', kind:'security'},
++    {...records[3], finding_id:'outside', file:'../outside.js'}];
++  const plan = rows => planFindings({repo, base_sha:base, findings:rows});
++  const first = plan(duplicates);
++  assert.deepEqual(first, plan([...duplicates].reverse()));
++  assert.equal(first.candidate_count, 49);
++  assert.equal(first.staged_count, 10);
++  assert.equal(first.batches.length, 1);
++  assert.equal(first.batches[0].file, 'src/a.js');
++  assert.equal(first.independent_recheck.length, 1);
++  assert.ok(first.batches[0].finding_ids.includes(first.independent_recheck[0]));
++  assert.deepEqual(first.conflicts,['finding-00']);
++});
++
++test('same exact assertion red then green binds revisions and artifact', () => {
++  const result = validateFindingReceipt(contract, {baseline:red, candidate:green});
++  assert.equal(result.outcome, 'verified_fix');
++  assert.equal(result.finding_id, contract.finding_id);
++  assert.equal(result.baseline.exit_code, 1);
++  assert.equal(result.candidate.artifact_sha256, artifact);
++  assert.equal(validateFindingReceipt(contract, {baseline:run(base,0,'passed','one passed')}).outcome, 'not_reproduced');
++  assert.equal(validateFindingReceipt(contract, {baseline:{...red,source:'worker_reported'},
++    candidate:{...green,source:'worker_reported'}}).outcome, 'worker_attested_fix');
++});
++
++test('scope drift, missing checks, wrong assertion, setup failure and mixed provenance stay open', () => {
++  for (const evidence of [{baseline:red}, {candidate:green},
++    {baseline:{...red,result:'setup_error'},candidate:green},
++    {baseline:{...red,output_tail:'different assertion'},candidate:green},
++    {baseline:red,candidate:{...green,selector:'unregistered shell text'}},
++    {baseline:red,candidate:{...green,revision:base}},
++    {baseline:red,candidate:{...green,artifact_sha256:scopeHash}},
++    {baseline:red,candidate:{...green,scope_sha256:artifact}},
++    {baseline:red,candidate:{...green,test_sha256:scopeHash}},
++    {baseline:red,candidate:{...green,source:'worker_reported'}},
++    {baseline:red,candidate:{...green,output_tail:'a'.repeat(8193)}}]) {
++    assert.equal(validateFindingReceipt(contract,evidence).outcome,'open');
++  }
++});
+diff --git a/scripts/finding-pilot.mjs b/scripts/finding-pilot.mjs
+new file mode 100644
+index 0000000..b83fce3
+--- /dev/null
++++ b/scripts/finding-pilot.mjs
+@@ -0,0 +1,92 @@
++#!/usr/bin/env node
++// Offline planning and evidence correlation only. Neither branch of this CLI executes a report command.
++import { createHash } from 'node:crypto';
++import { readFileSync } from 'node:fs';
++import { fileURLToPath } from 'node:url';
++
++const revision = value => typeof value === 'string' && /^[0-9a-f]{40}$/.test(value);
++const sha256 = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
++const repository = value => typeof value === 'string' && /^[A-Za-z0-9][\w.-]*\/[A-Za-z0-9][\w.-]*$/.test(value);
++const finding = value => typeof value === 'string' && /^[A-Za-z0-9][\w.-]{0,127}$/.test(value);
++const path = value => typeof value === 'string' && value.length <= 512 &&
++  value.split('/').every(part => part !== '.' && part !== '..' && /^[\w.-][\w .@()+,\[\]-]*$/.test(part));
++const bounded = (value, limit) => typeof value === 'string' && Buffer.byteLength(value) <= limit;
++const byBytes = (a,b) => a === b ? 0 : a < b ? -1 : 1;
++const digest = bits => createHash('sha256').update(JSON.stringify(bits)).digest('hex');
++
++export function planFindings(input) {
++  const { repo, base_sha, findings } = input ?? {};
++  if (!repository(repo) || !revision(base_sha) || !Array.isArray(findings) || findings.length > 10000)
++    throw new Error('expected one repository, a full base SHA and at most 10000 findings');
++  const rows = new Map(), conflicts = new Set();
++  let excluded_count = 0;
++  for (const row of findings) {
++    if (row?.kind !== 'functional' || row.repo !== repo || row.base_sha !== base_sha ||
++        !finding(row.finding_id) || !path(row.file)) {
++      excluded_count++;
++      continue;
++    }
++    if (rows.has(row.finding_id) && rows.get(row.finding_id) !== row.file) conflicts.add(row.finding_id);
++    else rows.set(row.finding_id, row.file);
++  }
++  const eligible = [...rows].filter(([id]) => !conflicts.has(id))
++    .sort(([a,fa],[b,fb]) => byBytes(fa,fb) || byBytes(a,b));
++  const staged = eligible.slice(0,10);
++  const groups = new Map();
++  for (const [id,file] of staged) {
++    if (!groups.has(file)) groups.set(file,[]);
++    groups.get(file).push(id);
++  }
++  // Rank the frozen staged population with a separate seed; round up so even the first ten have a recheck.
++  const independent_recheck = staged.map(([id,file]) => [digest(['independent-recheck',repo,base_sha,file,id]),id])
++    .sort(([a,ai],[b,bi])=>byBytes(a,b)||byBytes(ai,bi)).slice(0, Math.ceil(staged.length * .05)).map(([,id])=>id);
++  return {repo,base_sha,candidate_count:eligible.length,staged_count:staged.length,excluded_count,
++    conflicts:[...conflicts].sort(byBytes), batches:[...groups].map(([file,finding_ids])=>({file,finding_ids})),
++    independent_recheck};
++}
++
++// contract comes from the owner's nominated scope, registered selector and sealed patch, not from the report.
++// Provenance labels must come from authenticated existing run records; this checks their bindings, not their origin.
++export function validateFindingReceipt(contract, evidence) {
++  const c = contract ?? {};
++  const blank = reason => ({outcome:'open',finding_id:finding(c.finding_id) ? c.finding_id : null,reason});
++  if (!repository(c.repo) || !revision(c.base_sha) || !finding(c.finding_id) || !path(c.file) ||
++      !sha256(c.test_sha256) || !sha256(c.scope_sha256) || !bounded(c.selector,512) || !c.selector.trim() ||
++      !bounded(c.expected_assertion,256) || !c.expected_assertion.trim() || /[\r\n]/u.test(c.expected_assertion))
++    return blank('missing trusted selector, assertion or exact finding bindings');
++  const baseline = evidence?.baseline, candidate = evidence?.candidate;
++  const matches = (run, rev, hash) => run && run.repo === c.repo && run.revision === rev &&
++    run.finding_id === c.finding_id && run.file === c.file && run.selector === c.selector &&
++    run.test_sha256 === c.test_sha256 && run.scope_sha256 === c.scope_sha256 && run.artifact_sha256 === hash &&
++    ['bridge_verified','worker_reported'].includes(run.source) && Number.isInteger(run.exit_code) &&
++    run.exit_code >= 0 && run.exit_code <= 255 && bounded(run.output_tail,8192) && typeof run.result === 'string';
++  const safeRun = run => ({repo:run.repo,revision:run.revision,finding_id:run.finding_id,file:run.file,
++    selector:run.selector,test_sha256:run.test_sha256,scope_sha256:run.scope_sha256,artifact_sha256:run.artifact_sha256,
++    source:run.source,exit_code:run.exit_code,result:run.result,output_tail:run.output_tail});
++  if (!matches(baseline,c.base_sha,null)) return blank('missing or mismatched baseline run');
++  const bound = { repo:c.repo, finding_id:c.finding_id, file:c.file, baseline:safeRun(baseline), source:baseline.source };
++  if (baseline.exit_code === 0 && baseline.result === 'passed') return { outcome:'not_reproduced', ...bound };
++  if (baseline.exit_code !== 1 || baseline.result !== 'assertion_failed' ||
++      !baseline.output_tail.split(/\r?\n/u).includes(c.expected_assertion))
++    return blank('baseline did not explicitly fail the nominated assertion');
++  if (!revision(c.candidate_sha) || c.candidate_sha === c.base_sha || !sha256(c.artifact_sha256) ||
++      !matches(candidate,c.candidate_sha,c.artifact_sha256) || candidate.source !== baseline.source)
++    return blank('missing candidate, mismatched scope/selector/artifact or mixed provenance');
++  if (candidate.exit_code !== 0 || candidate.result !== 'passed') return blank('candidate run did not pass');
++  return { outcome:baseline.source === 'bridge_verified' ? 'verified_fix' : 'worker_attested_fix', ...bound,
++    candidate:safeRun(candidate) };
++}
++
++if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
++  try {
++    const op = process.argv[2];
++    if (op !== 'plan' && op !== 'validate') throw new Error('usage: finding-pilot.mjs plan|validate < input.json');
++    const input = JSON.parse(readFileSync(0,'utf8'));
++    const out = op === 'plan' ? planFindings(input) : validateFindingReceipt(input.contract,input.evidence);
++    console.log(JSON.stringify(out,null,2));
++    if (out.outcome === 'open') process.exitCode = 2;
++  } catch (error) {
++    console.error(error.message);
++    process.exitCode = 2;
++  }
++}

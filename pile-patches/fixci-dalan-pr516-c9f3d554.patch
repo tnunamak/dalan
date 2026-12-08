@@ -1,0 +1,434 @@
+diff --git a/docs/usage.md b/docs/usage.md
+index 942c551..8b1e19e 100644
+--- a/docs/usage.md
++++ b/docs/usage.md
+@@ -83,7 +83,7 @@ It lists four groups, each with request ID, worker, status, title (first line of
+ 
+ ### Cancel a job
+ 
+-Withdraw a job with `dalan cancel ID --json`; an existing remote worker turn may continue and report late. With a still-valid claim and lease, a `finish` after cancel is refused with the structured error `assignment_cancelled` (TERMINAL: nothing more is needed for that request, and it is not a denial to work around). The message names the request and the cancel reason.
++Withdraw a job with `dalan cancel ID --json`; an existing remote worker turn may continue and report late. Any session or lane using the same bridge home's owner credentials can read and cancel a job another lane of that owner submitted, even when its session label or producer id differs: the lanes derive different owner tokens from the home secret, and the bridge accepts each derivation for the others' jobs. A different owner is still refused with `owner_access_unavailable`. Cancelling an unknown ID returns `unknown_request`; cancelling a job the bridge cannot attribute to this home's credentials returns `owner_unattributable` with the fix in one sentence. There is no demote or reprioritize command; cancel is the only withdrawal. With a still-valid claim and lease, a `finish` after cancel is refused with the structured error `assignment_cancelled` (TERMINAL: nothing more is needed for that request, and it is not a denial to work around). The message names the request and the cancel reason.
+ 
+ Claim validation runs first: an expired or otherwise invalid claim is refused without writing late evidence. In built-in mode the holding-connection check runs there too: a `finish` from a revoked, replaced or other connection fails with `connection_not_live` and writes no late evidence.
+ 
+diff --git a/scripts/test-qualification-policy.json b/scripts/test-qualification-policy.json
+index 2c47077..976c1df 100644
+--- a/scripts/test-qualification-policy.json
++++ b/scripts/test-qualification-policy.json
+@@ -1,5 +1,5 @@
+ {
+-  "manifest_sha256": "464c419a92fd4752bd84c75d89e24e4da68f9d7109e95deea8b1f5afc2b973c6",
++  "manifest_sha256": "57da18bf6566f1292f59a56aaa66d9e8a9850f9794fcc40e03348c6b5077325c",
+   "local_lanes": 3,
+   "host": [
+     85,
+diff --git a/scripts/test-segments.json b/scripts/test-segments.json
+index b8f05a8..c506c8b 100644
+--- a/scripts/test-segments.json
++++ b/scripts/test-segments.json
+@@ -503,5 +503,6 @@
+   "node --test src/test-support/full-snapshot-rewake.test.mjs",
+   "node --test scripts/result-delivery-evidence.test.mjs scripts/legacy-result-ack-test.mjs",
+   "node --test src/pin-offer-readiness.test.mjs src/work-timing.test.mjs",
+-  "node --test src/as-files.test.mjs"
++  "node --test src/as-files.test.mjs",
++  "node scripts/cancel-own-jobs-test.mjs"
+ ]
+diff --git a/src/admin-http-client.mjs b/src/admin-http-client.mjs
+index b545527..33fdfc8 100644
+--- a/src/admin-http-client.mjs
++++ b/src/admin-http-client.mjs
+@@ -84,6 +84,7 @@ export function adminRequest(socket, route, { method = 'GET', payload, token, su
+             value?.verdict ? { verdict:value.verdict,reasons:value.reasons,bytes:value.bytes,retry_after_seconds:value.retry_after_seconds } : {},
+             ['unconfirmed','declined'].includes(value.request_certainty)?{request_certainty:value.request_certainty}:{},
+             isContinuingSelectionCode(value.code)?{code:value.code,...(typeof value.detail==='string'?{detail:value.detail.slice(0,400)}:{}),...(url.pathname==='/submit'?{action:'submit'}:{})}:{},
++            ['unknown_request','owner_unattributable'].includes(value.code)?{code:value.code}:{},
+             advice.length?{requester_advice:advice,owner_access_unavailable:advice.some(item=>item.code==='owner_access_unavailable')}:{}));
+         }
+         else resolve(value);
+diff --git a/src/mcp-stdio.mjs b/src/mcp-stdio.mjs
+index 1318333..5d38e50 100644
+--- a/src/mcp-stdio.mjs
++++ b/src/mcp-stdio.mjs
+@@ -421,6 +421,7 @@ function localWorkLink() {
+   return {
+     call:(route,options)=>adminRequest(socket,route,options),
+     credential:handle=>ownerToken(readOrCreateSecret(secretFile),'ordinary-stdio-work:'+handle),
++    homeCredential:requestId=>ownerToken(readOrCreateSecret(secretFile),requestId),
+     remember:(id,token)=>rememberContinuingReceipt(path.join(dataDir,'receipts'),id,token),
+     capture:(selection,maxBytes)=>{
+       const root=process.env.DALAN_REQUESTER_CONTEXT_ROOT;
+@@ -431,7 +432,7 @@ function localWorkLink() {
+     },
+   };
+ }
+-export function createRequesterWorkRoute({call, credential, capture, remember}) {
++export function createRequesterWorkRoute({call, credential, homeCredential, capture, remember}) {
+   const unavailable=(code,message)=>({kind:'work_error',code,message});
+   const esc=encodeURIComponent;
+   function receiptStatus(id,token) {
+@@ -441,6 +442,20 @@ export function createRequesterWorkRoute({call, credential, capture, remember})
+   }
+   const ownerUnsupported=()=>unavailable('owner_work_capability_unavailable','The local bridge does not expose the continuing work owner capability. No fallback was used.');
+   function send(route,token,method='GET',payload) {return call(route,{method,token,payload});}
++  // Another lane of the same owner may have submitted this job under a
++  // different derivation of the home secret; on an owner refusal, retry once
++  // with the home derivation for this request. The holder records which
++  // token the bridge accepted, so a saved receipt carries a usable token.
++  async function sendOwner(work,route,token,method,payload,holder) {
++    try { const value=await send(route,token,method,payload); if(holder)holder.token=token; return value; }
++    catch(e) {
++      if(e?.owner_access_unavailable!==true||typeof homeCredential!=='function'||!work) throw e;
++      const homeToken=homeCredential(work);
++      const value=await send(route,homeToken,method,payload);
++      if(holder)holder.token=homeToken;
++      return value;
++    }
++  }
+   async function history(handle,token,after=0,allowMissing=false) {
+     if(!Number.isSafeInteger(after)||after<0) throw fail('after must be a non-negative safe integer');
+     try {
+@@ -550,22 +565,22 @@ export function createRequesterWorkRoute({call, credential, capture, remember})
+         const result=await history(handle,token,args.after);
+         return asResult({value:result,allowOwnerExact:true,ownerHistory:true});
+       }
+-      const work=args.request_id, suffix='?id='+esc(work);
++      const work=args.request_id, suffix='?id='+esc(work), holder={token};
+       if(name==='dalan_work_recover') {
+-        const result=await send('/get'+suffix+'&peek=1',token);
+-        if(result?.request_id!==work||result.subagent_id!==handle)
++        const result=await sendOwner(work,'/get'+suffix+'&peek=1',token,'GET',undefined,holder);
++        if(result?.request_id!==work||(holder.token===token&&result.subagent_id!==handle))
+           throw unavailable('work_receipt_unconfirmed','The owner reply did not identify the original request and subagent.');
+         const advice=safeRequesterAdvice(result.requester_advice);
+         const readable=advice.length?advice:lifecycleAdvice(result);
+         return asResult({allowOwnerExact:true,value:{...pick(result,['request_id','status','report','progress','selected_worker','offer','worker_runs','checks','artifacts','owner_report_exact']),
+-          subagent_id:handle,...(readable.length?{requester_advice:readable}:{}),...receiptStatus(work,token)}});
++          subagent_id:result.subagent_id??handle,...(readable.length?{requester_advice:readable}:{}),...receiptStatus(work,holder.token)}});
+       }
+       if(name==='dalan_work_artifact') {
+         const reject = () => unavailable('work_artifact_unavailable','This sealed artifact could not be verified for the requested work.');
+         let view;
+-        try { view=await send('/get'+suffix+'&peek=1',token); }
++        try { view=await sendOwner(work,'/get'+suffix+'&peek=1',token,'GET',undefined,holder); }
+         catch { throw reject(); }
+-        if(view?.request_id!==work||view.subagent_id!==handle)throw reject();
++        if(view?.request_id!==work||(holder.token===token&&view.subagent_id!==handle))throw reject();
+         const id=args.artifact_id;
+         const matches=Array.isArray(view.artifacts)?view.artifacts.filter(row=>row?.id===id||row?.artifact_id===id):[];
+         if(matches.length!==1)throw reject();
+@@ -573,7 +588,7 @@ export function createRequesterWorkRoute({call, credential, capture, remember})
+         if(typeof sha256!=='string'||!/^[a-f0-9]{64}$/.test(sha256)||
+           !Number.isSafeInteger(size)||size<0||size>MCP_ARTIFACT_MAX_BYTES)throw reject();
+         let body;
+-        try {body=await call('/artifact?id='+esc(id),{method:'GET',token,
++        try {body=await call('/artifact?id='+esc(id),{method:'GET',token:holder.token,
+           responseType:'artifact',maxResponseBytes:MCP_ARTIFACT_MAX_BYTES});}
+         catch {throw reject();}
+         if(!Buffer.isBuffer(body?.bytes)||body.bytes.length!==size||body.sha256!==sha256||
+@@ -584,17 +599,17 @@ export function createRequesterWorkRoute({call, credential, capture, remember})
+           blob:body.bytes.toString('base64'),
+         }}]};
+       }
+-      if(name==='dalan_work_questions') return asResult({value:await send('/questions'+suffix,token)});
++      if(name==='dalan_work_questions') return asResult({value:await sendOwner(work,'/questions'+suffix,token,'GET',undefined,holder)});
+       if(name==='dalan_work_answer') {
+         if(!args.text.trim()||Buffer.byteLength(args.text)>MAX_ANSWER_BYTES||args.text.includes('\0')) throw fail('invalid clarification text');
+         mutationSent=true;
+-        return asResult({value:await send('/answer',token,'POST',{id:work,question_id:args.question_id,text:args.text})});
++        return asResult({value:await sendOwner(work,'/answer',token,'POST',{id:work,question_id:args.question_id,text:args.text},holder)});
+       }
+       if(name==='dalan_work_withdraw') {
+-        const view=await send('/get'+suffix+'&peek=1',token);
++        const view=await sendOwner(work,'/get'+suffix+'&peek=1',token,'GET',undefined,holder);
+         if(view?.request_id!==work||!isRecord(view.offer)) throw ownerUnsupported();
+         mutationSent=true;
+-        const result=await send('/cancel-if-queued',token,'POST',{id:work,command_key:args.command_key});
++        const result=await sendOwner(work,'/cancel-if-queued',token,'POST',{id:work,command_key:args.command_key},holder);
+         if(result?.request_id!==work||!['withdrawn_while_queued','already_accepted','already_terminal','acceptance_unresolved'].includes(result.disposition))
+           throw unavailable('work_receipt_unconfirmed','Withdrawal did not return an exact matching disposition. Check the original request before retrying.');
+         return asResult({value:result});
+diff --git a/src/owner-capability.mjs b/src/owner-capability.mjs
+index 9652ca0..433c476 100644
+--- a/src/owner-capability.mjs
++++ b/src/owner-capability.mjs
+@@ -1,6 +1,6 @@
+ // Reattach capability: HMAC-SHA256(secret, id). The secret is created once (mode 0600, published atomically). The token is
+ // derived, not stored, so it is the same after a requester restart.
+-import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
++import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+ import fs from 'node:fs';
+ import path from 'node:path';
+ 
+@@ -24,6 +24,28 @@ export function readOrCreateSecret(file) {
+ 
+ export const ownerToken = (secret, id) => createHmac('sha256', secret).update(id).digest('hex');
+ 
++// Read an existing secret without creating one; null when absent or unsafe.
++export function readOwnerSecret(file) {
++  try {
++    if (!file || (fs.statSync(file).mode & 0o777) !== 0o600) return null;
++    const secret = fs.readFileSync(file, 'utf8').trim();
++    return secret.length >= 32 ? secret : null;
++  } catch { return null; }
++}
++
++// Every owner token one bridge home's lanes derive for a job from the home
++// secret: the ACP/CLI lane derives HMAC(secret, request_id), the continuing-work
++// lane derives HMAC(secret, 'ordinary-stdio-work:' + handle), where the default
++// handle is sg_ + base64url(sha256(request_id)) and an explicit handle is the
++// submitting session's subagent id. All of them prove the same owner, so a
++// session presenting any one may act on a job stored under any other.
++export function homeOwnerTokens(secret, requestId, handle) {
++  const handles = ['sg_' + createHash('sha256').update(requestId).digest('base64url')];
++  if (typeof handle === 'string' && handle && !handles.includes(handle)) handles.push(handle);
++  return [ownerToken(secret, requestId),
++    ...handles.map(h => ownerToken(secret, 'ordinary-stdio-work:' + h))];
++}
++
+ // A private ACP adapter can ask about the *absence* of a fresh intent only
+ // after proving the same derived capability used when it submits that ID.
+ // The native adapter also accepts router-owned dec_ identities. This
+diff --git a/src/owner-http-problems.mjs b/src/owner-http-problems.mjs
+index 485058c..db5dee2 100644
+--- a/src/owner-http-problems.mjs
++++ b/src/owner-http-problems.mjs
+@@ -24,7 +24,7 @@ const descriptions={
+   'invalid-owner-request':{status:400,title:'Owner request rejected',detail:'Check the documented inputs. If the operation was previously attempted, recover its original receipt before retrying.'},
+ };
+ export function ownerProblem(status,raw={}){
+-  const hidden=raw.code==='owner_access_unavailable'||typeof raw.error==='string'&&/^(?:invalid owner capability|assignment not found|artifact not found|message not found|not found)$/i.test(raw.error);
++  const hidden=['owner_access_unavailable','unknown_request','owner_unattributable'].includes(raw.code)||typeof raw.error==='string'&&/^(?:invalid owner capability|assignment not found|artifact not found|message not found|not found)$/i.test(raw.error);
+   const key=raw.code==='bridge_quiescing'?'bridge-quiescing':hidden||status===404?'owner-not-found':status===405?'unsupported-method':
+     status>=500?'owner-store-unavailable':'invalid-owner-request';
+   // Fixed strings only: do not expose submitted text, keys, URL/query, or
+diff --git a/src/requester-advice.mjs b/src/requester-advice.mjs
+index d419d3a..96e9a59 100644
+--- a/src/requester-advice.mjs
++++ b/src/requester-advice.mjs
+@@ -100,6 +100,9 @@ export function requesterErrorFields(error,{mutationSent=false, action}={}) {
+       ...((action==='submit'||error.action==='submit')?{action:'submit'}:{}),requester_advice:[item]};
+   }
+ 
++  if(['unknown_request','owner_unattributable'].includes(error?.code)&&typeof error?.message==='string') {
++    return {code:error.code,cause_code:error.code,request_certainty:'not_sent',error:error.message.slice(0,400)};
++  }
+   const advice=adviceFromVerdict(error);
+   const access=error?.owner_access_unavailable===true||
+     [401,403,404].includes(error?.http_status)||
+diff --git a/src/server.mjs b/src/server.mjs
+index 9557449..bf8b420 100644
+--- a/src/server.mjs
++++ b/src/server.mjs
+@@ -180,7 +180,8 @@ const store = new Store(path.join(dataDir, 'bridge.db'),{
+   ...(process.env.CONFORMANCE_CLOCK_FILE?{elapsedNow:Date.now,bootId:'conformance-clock'}:{}),
+   skipExpireMs:(h=>Number.isFinite(h)&&h>0?h*3600000:undefined)(Number(readEnv('DALAN_SKIP_EXPIRE_HOURS'))),
+   // Intentional service startup opts past Store's accidental-migration footgun guard.
+-  deferSubscriptionRetirement:true,markProfileModeSeen:!legacyProfile,allowDefaultHomeMigration:true
++  deferSubscriptionRetirement:true,markProfileModeSeen:!legacyProfile,allowDefaultHomeMigration:true,
++  ownerSecretFile:process.env.DOT_ACP_SECRET_FILE||path.join(configDir,'acp-secret')
+ });
+ // An offline worker allow can precede the database. Reconcile named profiles at startup;
+ // legacy installations retain their pre-relationship behavior until explicitly enrolled.
+@@ -614,6 +615,21 @@ function str(value, name, max = 65536) { if (typeof value !== 'string' || !value
+ function id(value,name='request_id') { const s=str(value,name,128); if(!/^[-\w]{8,128}$/.test(s)) throw new Error(`invalid ${name}`); return s; }
+ function authorize(received,expected,label) { const a=Buffer.from(received||''),b=Buffer.from(expected); if(a.length!==b.length||!timingSafeEqual(a,b)) throw new Error(`invalid ${label}`); }
+ function adminOwner(req,idValue) { store.owner(id(idValue),req.headers['x-owner-capability']); }
++// Cancel names its two non-owner outcomes instead of the generic denial: an
++// unknown job is unknown_request, and a job this home's owner credentials
++// cannot be attributed to says why in one sentence naming the fix. A foreign
++// owner still gets the generic owner_access_unavailable denial.
++function cancelOwner(req,requestId) {
++  if(!store.hasAssignment(requestId)&&!store.pullQueue.row(requestId))
++    throw Object.assign(new Error(`no job "${requestId}" in this bridge home`),{code:'unknown_request'});
++  try { adminOwner(req,requestId); }
++  catch(e) {
++    if(e.owner_unattributable===true) throw Object.assign(new Error(
++      `This bridge cannot attribute job ${requestId} to this bridge home's owner credentials, so cancel it from the bridge home that submitted it or restore that job's owner receipt in this home.`),
++      {code:'owner_unattributable'});
++    throw e;
++  }
++}
+ function adminOperator(req) { authorize(req.headers['x-operator-key'],operatorKey,'operator key'); }
+ const questionPurpose=value=>{
+   if(value===undefined) return 'clarification';
+@@ -2743,13 +2759,13 @@ const adminServer=http.createServer(async(req,res)=>{
+       throw new Error('invalid cancellation grace action');
+     }
+     if(url.pathname==='/cancel') {
+-      const requestId=id(body.id); adminOwner(req,requestId);
++      const requestId=id(body.id); cancelOwner(req,requestId);
+       // Read before the cancel: the scope text depends on whether a worker held the job.
+       const wasClaimed=store.db.prepare("SELECT 1 FROM assignments WHERE request_id=? AND status='claimed'").get(requestId)!==undefined;
+       const result=store.cancel(requestId,body.reason===undefined||body.reason===null?null:str(body.reason,'reason',64),{key:body.command_key,revision:body.expected_revision},req.headers['x-owner-capability']); const waiter=waiters.get(requestId); if(waiter) { waiters.delete(requestId); clearTimeout(waiter.timer); json(waiter.res,200,waitSummary(requestId)); } return json(res,200,{...result,scope:controlScopeText('withdraw_work',{ref:`job:${requestId}`,claimed:wasClaimed})});
+     }
+     if(url.pathname==='/cancel-if-queued'&&req.method==='POST') {
+-      const requestId=id(body.id); adminOwner(req,requestId);
++      const requestId=id(body.id); cancelOwner(req,requestId);
+       const result=store.cancelIfQueued(requestId,{key:body.command_key,owner:req.headers['x-owner-capability']});
+       if(result.cancelled) { const waiter=waiters.get(requestId); if(waiter) { waiters.delete(requestId); clearTimeout(waiter.timer); json(waiter.res,200,waitSummary(requestId)); } }
+       return json(res,200,{...result,...(result.cancelled?{scope:controlScopeText('withdraw_work',{ref:`job:${requestId}`,claimed:false})}:{}),...store.continuingAttribution(requestId)});
+@@ -2796,6 +2812,8 @@ const adminServer=http.createServer(async(req,res)=>{
+     json(res,404,{error:'not found'});
+   } catch(e) {
+     if(e.code==='bridge_quiescing')return json(res,503,{...quiesceProblem(),request_certainty:'declined'});
++    if(e.code==='unknown_request')return json(res,404,{code:'unknown_request',error:e.message,request_certainty:'not_sent'});
++    if(e.code==='owner_unattributable')return json(res,400,{code:'owner_unattributable',error:e.message,request_certainty:'not_sent'});
+     if(e.owner_access_unavailable===true) return json(res,400,publicOwnerDenial());
+     const infrastructure=e.code==='DOT_BRIDGE_INFRASTRUCTURE'||e.code==='ERR_SQLITE_ERROR'||['EIO','ENOSPC','EMFILE','ENFILE','EROFS','ENOENT','EACCES','EPERM'].includes(e.code);
+     // Every refusal of a submit carries typed reasons and a verdict, whichever check threw (the compiler or an earlier request check).
+diff --git a/src/store.mjs b/src/store.mjs
+index 75bd8ed..90f7393 100644
+--- a/src/store.mjs
++++ b/src/store.mjs
+@@ -18,6 +18,7 @@ import { LEGACY_PROFILE, canSee, resolveWorker, destinationDisclosure, destinati
+ import { TRUST } from './execution.mjs';
+ import { inferWorkerReport, observeTransition } from './failure-type.mjs';
+ import { ownerAccessError } from './requester-advice.mjs';
++import { homeOwnerTokens, readOwnerSecret } from './owner-capability.mjs';
+ import { DatabaseSync } from 'node:sqlite';
+ import { acquireSubscriptionStorage, SubscriptionCodec } from './subscription-storage.mjs';
+ import { randomUUID, randomBytes, createHash, timingSafeEqual } from 'node:crypto';
+@@ -410,6 +411,9 @@ export class Store {
+     // Server-side diagnostic only: receives the raw configuration error that destinationConfigurationError hides from callers.
+     this.onConfigError=options.onConfigError??null;
+     this.allowedDotSubjects=options.allowedDotSubjects??null;
++    // The bridge home's owner secret file, when the server knows it: lanes of
++    // the same owner derive different tokens from it (see homeOwnerTokens).
++    this.ownerSecretFile=options.ownerSecretFile??null;
+     const wallNow=options.now??Date.now;
+     this.monotonicNow=options.elapsedNow??monotonicMs;
+     this.leaseBootId=options.bootId??(options.now?null:systemBootId());
+@@ -1678,12 +1682,38 @@ export class Store {
+     return {valid_until:iso(this.nowMs()+windowMs),source:'queue_p90',window_ms:Math.round(windowMs),p90_ms:p90,samples:waits.length,min_samples:QUEUE_WINDOW.minSamples,
+       expired_lower_bounds:evidence.expired_lower_bounds,window_days:days,factor:QUEUE_WINDOW.factor,floor_ms:QUEUE_WINDOW.minMs,cap_ms:QUEUE_WINDOW.maxMs,worker,kind};
+   }
++  // Lanes of one owner derive different tokens from the same bridge-home
++  // secret, so the exact stored token is not the only proof of that owner: a
++  // presented home derivation also proves it when the stored hash is itself a
++  // home derivation for this job. A different owner's secret derives neither.
++  homeOwnerProof(id, token, ownerHash) {
++    const secret = readOwnerSecret(this.ownerSecretFile);
++    if (!secret || typeof token !== 'string') return { presented: false, stored: false };
++    let handle;
++    try { handle = this.db.prepare('SELECT subagent_id FROM continuing_subagent_jobs WHERE request_id=?').get(id)?.subagent_id; }
++    catch { handle = undefined; }
++    const candidates = homeOwnerTokens(secret, id, handle);
++    const presented = candidates.some(candidate => candidate.length === token.length &&
++      timingSafeEqual(Buffer.from(candidate), Buffer.from(token)));
++    const stored = candidates.some(candidate => hash(candidate) === ownerHash);
++    return { presented, stored };
++  }
+   owner(id, token) {
+     const row = this.db.prepare('SELECT owner_hash FROM assignments WHERE request_id=?').get(id)??this.pullQueue.ownerRow(id);
+     if (!row) throw ownerAccessError('assignment not found');
+     if (!row.owner_hash) throw ownerAccessError('legacy request requires operator adoption');
+     const got = Buffer.from(hash(token || ''), 'hex'), expected = Buffer.from(row.owner_hash, 'hex');
+-    if (got.length !== expected.length || !timingSafeEqual(got, expected)) throw ownerAccessError('invalid owner capability');
++    if (got.length !== expected.length || !timingSafeEqual(got, expected)) {
++      const proof = this.homeOwnerProof(id, token, row.owner_hash);
++      if (!(proof.presented && proof.stored)) {
++        const error = ownerAccessError('invalid owner capability');
++        // The caller proved this home's owner credentials, but the job was
++        // stored under a token this home cannot derive (for example a receipt
++        // token from another home), so the bridge cannot attribute it here.
++        if (proof.presented) error.owner_unattributable = true;
++        throw error;
++      }
++    }
+     this.assertProtocolAvailable(id);
+   }
+   ackLegacyResult(id,ownerToken,{eventId,receiptId,threadId,environmentId}) {
+@@ -4470,7 +4500,9 @@ export class Store {
+     if(typeof key!=='string'||!key||key.length>128)throw new Error('invalid withdrawal command key');
+     if(this.isProtocolJob(id)||this.pullQueue.row(id))throw new Error('keyed offer withdrawal requires an ordinary assignment');
+     const prior=this.db.prepare('SELECT * FROM offer_withdraw_receipts WHERE request_id=?').get(id);
+-    const keyDigest=hash(key), ownerDigest=hash(owner);
++    // Bind the receipt to the stored owner, not the presented derivation, so a
++    // replay from another lane of the same owner returns the same receipt.
++    const keyDigest=hash(key), ownerDigest=this.db.prepare('SELECT owner_hash FROM assignments WHERE request_id=?').get(id).owner_hash;
+     if(prior) {
+       if(prior.key_digest!==keyDigest||prior.owner_digest!==ownerDigest)throw new Error('KEY_CONFLICT: withdrawal key changed');
+       return JSON.parse(prior.receipt);
+diff --git a/scripts/cancel-own-jobs-test.mjs b/scripts/cancel-own-jobs-test.mjs
+new file mode 100644
+index 0000000..3a62258
+--- /dev/null
++++ b/scripts/cancel-own-jobs-test.mjs
+@@ -0,0 +1,76 @@
++// Issue 512: a lane/session of the same owner (same bridge home secret) can get and
++// cancel jobs another lane of that owner submitted, even though each lane derives a
++// different owner token from the home secret. A different owner is still refused
++// with owner_access_unavailable, an unknown cancel is unknown_request, and a job
++// the bridge cannot attribute to this home says why in one sentence naming the fix.
++import assert from 'node:assert/strict';
++import { createHash, createHmac, randomBytes } from 'node:crypto';
++import { mkdtempSync, writeFileSync } from 'node:fs';
++import { tmpdir } from 'node:os';
++import { join } from 'node:path';
++import { harness } from './fault-cancel-finish-e2e.mjs';
++
++const secret = randomBytes(32).toString('hex');
++const secretDir = mkdtempSync(join(tmpdir(), 'dalan-cancel-own-'));
++const secretFile = join(secretDir, 'acp-secret');
++writeFileSync(secretFile, secret + '\n', { mode: 0o600 });
++process.env.DOT_ACP_SECRET_FILE = secretFile;
++const derive = label => createHmac('sha256', secret).update(label).digest('hex');
++const handleA = 'sg_' + createHash('sha256').update('session-a-lane').digest('base64url');
++const sessionAToken = derive('ordinary-stdio-work:' + handleA); // continuing-work lane
++const sessionBToken = id => derive(id); // CLI/ACP lane, different session label
++const defaultHandleToken = id => derive('ordinary-stdio-work:sg_' + createHash('sha256').update(id).digest('base64url'));
++
++const h = await harness('cancel-own-jobs', { isolatedServiceHome: true });
++const assignment = id => ({ schema_version: 1, request_id: id, brief: 'cancel own jobs fixture', inputs: [], expected_output: 'one report', execution_scope: 'read-only' });
++async function submit(id, ownerToken, extra = {}) {
++  const r = await h.admin('/submit', { delivery: 'none', owner_token: ownerToken, assignment: assignment(id), ...extra },
++    { 'x-owner-capability': ownerToken });
++  assert.equal(r.status, 200, JSON.stringify(r));
++  return r.body;
++}
++const get = (id, token) => h.admin('/get?id=' + encodeURIComponent(id) + '&peek=1', null, { 'x-owner-capability': token });
++const cancel = (id, token) => h.admin('/cancel', { id }, { 'x-owner-capability': token });
++try {
++  await h.start();
++  // Session A submits through its continuing-work handle; session B (same home
++  // secret, different label/derivation) can read and cancel it.
++  await submit('cancel_own_job_a', sessionAToken, { subagent_id: handleA });
++  const read = await get('cancel_own_job_a', sessionBToken('cancel_own_job_a'));
++  assert.equal(read.status, 200, JSON.stringify(read));
++  assert.equal(read.body.request_id, 'cancel_own_job_a');
++  const cancelled = await cancel('cancel_own_job_a', sessionBToken('cancel_own_job_a'));
++  assert.equal(cancelled.status, 200, JSON.stringify(cancelled));
++  assert.equal(cancelled.body.status, 'cancelled');
++
++  // Reverse direction: ACP/CLI derivation submits, default-handle derivation cancels.
++  await submit('cancel_own_job_b', sessionBToken('cancel_own_job_b'));
++  const cancelledB = await cancel('cancel_own_job_b', defaultHandleToken('cancel_own_job_b'));
++  assert.equal(cancelledB.status, 200, JSON.stringify(cancelledB));
++  assert.equal(cancelledB.body.status, 'cancelled');
++
++  // A different owner (different secret) is still refused with the same message.
++  await submit('cancel_own_job_c', sessionAToken, { subagent_id: handleA });
++  const foreign = createHmac('sha256', randomBytes(32).toString('hex')).update('cancel_own_job_c').digest('hex');
++  const refused = await cancel('cancel_own_job_c', foreign);
++  assert.equal(refused.status, 400, JSON.stringify(refused));
++  assert.equal(refused.body.code, 'owner_access_unavailable');
++  assert.equal((await get('cancel_own_job_c', sessionAToken)).body.status, 'queued');
++
++  // Unknown request: unknown_request, not owner_access_unavailable.
++  const unknown = await cancel('cancel_own_nope', sessionBToken('cancel_own_nope'));
++  assert.equal(unknown.body.code, 'unknown_request', JSON.stringify(unknown));
++
++  // A job submitted under a receipt token this home cannot derive: the bridge
++  // cannot attribute it, and says why in one sentence naming the fix.
++  await submit('cancel_own_job_d', randomBytes(32).toString('hex'));
++  const unattributable = await cancel('cancel_own_job_d', sessionBToken('cancel_own_job_d'));
++  assert.equal(unattributable.body.code, 'owner_unattributable', JSON.stringify(unattributable));
++  assert.match(unattributable.body.error, /cannot attribute/);
++  assert.match(unattributable.body.error, /owner receipt|bridge home that submitted/);
++  assert.equal((unattributable.body.error.match(/\./g) || []).length, 1, 'one specific sentence');
++  console.log('PASS same-owner cross-session get/cancel, foreign refused, unknown and unattributable named');
++} finally {
++  await h.close();
++  delete process.env.DOT_ACP_SECRET_FILE;
++}

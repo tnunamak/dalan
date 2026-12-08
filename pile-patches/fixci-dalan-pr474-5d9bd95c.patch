@@ -1,0 +1,130 @@
+diff --git a/bin/dot-worker.mjs b/bin/dot-worker.mjs
+index 7fa9a9c..d980159 100755
+--- a/bin/dot-worker.mjs
++++ b/bin/dot-worker.mjs
+@@ -150,6 +150,7 @@ function download(id,output,ownerHeaders) {
+       const done=value=>{ if(settled) return; settled=true; req.setTimeout(0); resolve(value); };
+       res.on('error',error=>{ fail(error); req.destroy(); });
+       res.on('aborted',()=>{ fail(new Error('artifact download aborted')); req.destroy(); });
++      res.once('close',()=>{ if(!settled) fail(new Error('artifact download interrupted before the response ended')); });
+       if(res.statusCode!==200){
+         let body='', tooLarge=false;
+         res.on('data',chunk=>{
+@@ -555,8 +556,11 @@ async function main() {
+         // A text-only job: the text is the brief exactly as typed, with no repository and no file access.
+         input = JSON.stringify({ schema_version: 1, request_id: `req_${randomUUID()}`, brief: briefText, inputs: [], expected_output: 'A plain-text answer.', execution_scope: 'read-only' });
+       } else {
+-        try { input = file ? fs.readFileSync(file, 'utf8') : fs.readFileSync(0, 'utf8'); }
++        let bytes;
++        try { bytes = fs.readFileSync(file || 0); }
+         catch(e) { if(!file) throw e; throw jobFix(`cannot read the job file ${JSON.stringify(file)}: ${e.code==='ENOENT'?'no such file':e.code==='EISDIR'?'it is a directory':e.message}`, 'check the path, then run the same dalan submit command again'); }
++        try { input = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes); }
++        catch { throw jobFix(`${file ? `the job file ${JSON.stringify(file)}` : 'the job on standard input'} is not valid UTF-8`, 'save the JSON as UTF-8, then run the same dalan submit command again'); }
+       }
+       const source=briefGiven?'the --brief job':file?`the job file ${JSON.stringify(file)}`:'the job on standard input';
+       let body;
+diff --git a/scripts/test-qualification-policy.json b/scripts/test-qualification-policy.json
+index 2c47077..3efdc50 100644
+--- a/scripts/test-qualification-policy.json
++++ b/scripts/test-qualification-policy.json
+@@ -1,5 +1,5 @@
+ {
+-  "manifest_sha256": "464c419a92fd4752bd84c75d89e24e4da68f9d7109e95deea8b1f5afc2b973c6",
++  "manifest_sha256": "d4239d4b7d4b5212c7af609f662b1351b3e3bde0c003d7817def503e16122ff7",
+   "local_lanes": 3,
+   "host": [
+     85,
+diff --git a/scripts/test-segments.json b/scripts/test-segments.json
+index b8f05a8..a754fbb 100644
+--- a/scripts/test-segments.json
++++ b/scripts/test-segments.json
+@@ -503,5 +503,6 @@
+   "node --test src/test-support/full-snapshot-rewake.test.mjs",
+   "node --test scripts/result-delivery-evidence.test.mjs scripts/legacy-result-ack-test.mjs",
+   "node --test src/pin-offer-readiness.test.mjs src/work-timing.test.mjs",
+-  "node --test src/as-files.test.mjs"
++  "node --test src/as-files.test.mjs",
++  "node --test scripts/legwork-8e4674271ceb.test.mjs scripts/legwork-8f2c8d019d22.test.mjs scripts/legwork-e89ac7267977.test.mjs"
+ ]
+diff --git a/src/get-summary.mjs b/src/get-summary.mjs
+index 56f62ef..28a5dd4 100644
+--- a/src/get-summary.mjs
++++ b/src/get-summary.mjs
+@@ -23,7 +23,10 @@ export function formatGetSummary(job, { id, cli }) {
+   const count = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+   const artifacts = (job.artifacts?.length ?? 0) || (job.artifact_ids?.length ?? 0), checks = job.checks?.length ?? 0;
+   if (artifacts || checks) lines.push('', `Evidence: ${[artifacts && count(artifacts, 'artifact'), checks && count(checks, 'check')].filter(Boolean).join(', ')}`);
+-  const next = correctionAction(job, cli) ?? (state === 'finished' ? (hasSuccessfulReport(job) ? `${cli} decide ${id} accepted` : null)
++  const patchId = report?.workspace_evidence?.patch_artifact?.artifact_id;
++  const retrievePatch = state === 'finished' && report?.outcome === 'blocked' && /^art_[a-zA-Z0-9_-]{8,128}$/.test(patchId ?? '')
++    ? `${cli} artifact ${patchId} --output <file>` : null;
++  const next = correctionAction(job, cli) ?? (state === 'finished' ? (hasSuccessfulReport(job) ? `${cli} decide ${id} accepted` : retrievePatch)
+     : state === 'cancelled' ? null
+     : `${cli} wait ${id} --timeout 3600, then ${cli} get ${id}`);
+   if (next) lines.push('', `Next: ${next}`);
+diff --git a/scripts/legwork-8e4674271ceb.test.mjs b/scripts/legwork-8e4674271ceb.test.mjs
+new file mode 100644
+index 0000000..1da2985
+--- /dev/null
++++ b/scripts/legwork-8e4674271ceb.test.mjs
+@@ -0,0 +1,16 @@
++import assert from 'node:assert/strict';
++import fs from 'node:fs';
++import os from 'node:os';
++import path from 'node:path';
++import { EventEmitter } from 'node:events';
++import { runInNewContext } from 'node:vm';
++import { spawnSync } from 'node:child_process';
++import { createHash } from 'node:crypto';
++const root=process.env.DROOT ?? path.resolve(import.meta.dirname, '..');
++const imp=f=>import(path.join(root,f));
++const src=f=>fs.readFileSync(path.join(root,f),'utf8');
++const tmp=()=>fs.mkdtempSync(path.join(os.tmpdir(),'pilot-scale-'));
++const dispose=f=>fs.rmSync(f,{force:true,recursive:true});
++const vmFn=(file,start,end,name,ctx)=>{const s=src(file),i=s.indexOf(start),j=s.indexOf(end,i); assert(i>=0 && j>i,'fixture requires original function boundaries'); return runInNewContext(s.slice(i,j).replace(/^export /,'')+'\n'+name,ctx);};
++const dir=tmp(),out=path.join(dir,'out');try {const req=new EventEmitter(),res=new EventEmitter();req.setTimeout=()=>req;req.destroy=()=>req;req.end=()=>{res.emit('data',Buffer.from('partial'));res.emit('close');res.emit('end');};res.statusCode=200;res.headers={'x-artifact-sha256':'0'.repeat(64)};const download=vmFn('bin/dot-worker.mjs','function download(','const artifactIdPattern','download',{adminSocketPathError:()=>null,socket:'unused',artifactIdPattern:/^art_/,http:{request(_o,cb){cb(res);return req;}},Buffer,createHash,fs});let timer;try {const result=await Promise.race([download('art_abcd1234',out,{}).then(()=> 'success',e=>e.message),new Promise(r=>{timer=setTimeout(()=>r('fixture timeout'),100);})]);assert.match(result,/artifact.*(?:interrupted|ended early|aborted)/i);assert.equal(fs.existsSync(out),false);}finally{clearTimeout(timer);}} finally {dispose(dir);}
++console.log('PASS H-8e4674271ceb');
+diff --git a/scripts/legwork-8f2c8d019d22.test.mjs b/scripts/legwork-8f2c8d019d22.test.mjs
+new file mode 100644
+index 0000000..3367a08
+--- /dev/null
++++ b/scripts/legwork-8f2c8d019d22.test.mjs
+@@ -0,0 +1,16 @@
++import assert from 'node:assert/strict';
++import fs from 'node:fs';
++import os from 'node:os';
++import path from 'node:path';
++import { EventEmitter } from 'node:events';
++import { runInNewContext } from 'node:vm';
++import { spawnSync } from 'node:child_process';
++import { createHash } from 'node:crypto';
++const root=process.env.DROOT ?? path.resolve(import.meta.dirname, '..');
++const imp=f=>import(path.join(root,f));
++const src=f=>fs.readFileSync(path.join(root,f),'utf8');
++const tmp=()=>fs.mkdtempSync(path.join(os.tmpdir(),'pilot-scale-'));
++const dispose=f=>fs.rmSync(f,{force:true,recursive:true});
++const vmFn=(file,start,end,name,ctx)=>{const s=src(file),i=s.indexOf(start),j=s.indexOf(end,i); assert(i>=0 && j>i,'fixture requires original function boundaries'); return runInNewContext(s.slice(i,j).replace(/^export /,'')+'\n'+name,ctx);};
++const {formatGetSummary}=await imp('src/get-summary.mjs');const id='req_fixture',artifact_id='art_fixture1';const job={status:'finished',report:{outcome:'blocked',workspace_evidence:{patch_artifact:{artifact_id,size:21}}}};assert.match(formatGetSummary(job,{id,cli:'dalan'}),/dalan artifact art_fixture1 --output/);
++console.log('PASS H-8f2c8d019d22');
+diff --git a/scripts/legwork-e89ac7267977.test.mjs b/scripts/legwork-e89ac7267977.test.mjs
+new file mode 100644
+index 0000000..ac7ad1d
+--- /dev/null
++++ b/scripts/legwork-e89ac7267977.test.mjs
+@@ -0,0 +1,16 @@
++import assert from 'node:assert/strict';
++import fs from 'node:fs';
++import os from 'node:os';
++import path from 'node:path';
++import { EventEmitter } from 'node:events';
++import { runInNewContext } from 'node:vm';
++import { spawnSync } from 'node:child_process';
++import { createHash } from 'node:crypto';
++const root=process.env.DROOT ?? path.resolve(import.meta.dirname, '..');
++const imp=f=>import(path.join(root,f));
++const src=f=>fs.readFileSync(path.join(root,f),'utf8');
++const tmp=()=>fs.mkdtempSync(path.join(os.tmpdir(),'pilot-scale-'));
++const dispose=f=>fs.rmSync(f,{force:true,recursive:true});
++const vmFn=(file,start,end,name,ctx)=>{const s=src(file),i=s.indexOf(start),j=s.indexOf(end,i); assert(i>=0 && j>i,'fixture requires original function boundaries'); return runInNewContext(s.slice(i,j).replace(/^export /,'')+'\n'+name,ctx);};
++const dir=tmp();try {const file=path.join(dir,'job.json');fs.writeFileSync(file,Buffer.concat([Buffer.from('{"request_id":"req_local_fixture","inputs":[],"brief":"'),Buffer.from([0xff]),Buffer.from('"}')]));const r=spawnSync(process.execPath,[path.join(root,'bin/dot-worker.mjs'),'submit','--file',file,'--execution','bad-fixture-mode'],{encoding:'utf8',env:{PATH:process.env.PATH,HOME:dir,DALAN_HOME:dir}});assert.equal(r.status,1);assert.match(r.stderr,/not valid UTF-8/i);} finally {dispose(dir);}
++console.log('PASS H-e89ac7267977');
