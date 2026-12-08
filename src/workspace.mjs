@@ -1195,7 +1195,7 @@ export class Workspace {
       'This record states only what the bridge observed. A command or definition label does not show which program the command ran; owner review of the diff stays necessary.'].filter(Boolean).join(' ');
     return evidence;
   }
-  async check(requestId,claimId,subject,checkId,worker='dot') {
+  async check(requestId,claimId,subject,checkId,worker='dot',connectionId=undefined) {
     const context=this.context(requestId,claimId,subject,false,worker);
     const filtered=isFilteredHostRead(context.a.assignment);
     if(!filtered&&context.a.assignment.execution_scope!=='implementation') this.context(requestId,claimId,subject,true,worker);
@@ -1335,7 +1335,7 @@ export class Workspace {
       const result={id:checkRunId,check_run_id:checkRunId,status:blocker?'failed':'completed',...(blocker?{blocker,error:blocker}:{}),request_id:requestId,claim_id:claimId,check_id:checkId,test_paths:evidence.test_paths,
         phase,exit_code:receipt.exit.code,timed_out:receipt.timedOut,cancelled:receipt.cancelled,output_artifact_id:artifact.artifact_id,
         output_sha256:artifact.sha256,diff_sha256:checkedDiff??diffSha,output_preview:previewHeadTail(redactSecrets(output.toString('utf8')).text),duration_ms:hosted.duration_ms,evidence_ms:evidenceMs,trust:evidence.trust,evidence};
-      const saved=this.recordCheckResult(result,rawCombined,checkedDiff);
+      const saved=this.recordCheckResult(result,rawCombined,checkedDiff,connectionId);
       this.reconcileHostStops(requestId);
       return saved;
     } catch(error) {
@@ -1414,7 +1414,7 @@ export class Workspace {
   }
   // Classify original output before redacting metadata and storing the row atomically;
   // preview truncation must not discard skipped-segment metadata.
-  recordCheckResult(result,output,checkedDiff=result.diff_sha256) {
+  recordCheckResult(result,output,checkedDiff=result.diff_sha256,connectionId=undefined) {
     const saved=redactOutput(withCheckCoverage(result,output.toString('utf8')));
     this.store.transaction(()=>{
       const grant=this.store.db.prepare('SELECT subject,worker FROM claims WHERE request_id=? AND claim_id=?').get(saved.request_id,saved.claim_id);if(!grant) throw new Error('invalid claim');this.store.assertClaim(saved.request_id,saved.claim_id,grant.subject,grant.worker);const current=this.store.get(saved.request_id);if(current.status!=='claimed'||current.cancelled_at) throw closedWorkspace(current,saved.request_id,saved.claim_id);
@@ -1424,6 +1424,8 @@ export class Workspace {
         .run(saved.status,saved.blocker??null,saved.output_preview,new Date().toISOString(),saved.id);
       const [type,reason]=saved.blocker?['check_failed',`check_id=${saved.check_id};check_run_id=${saved.id};blocker=${saved.blocker}${saved.check_summary?';'+saved.check_summary:''}`]:checkOutcome(saved,saved);
       this.store.lifecycle(saved.request_id,type,'system',reason,{claim_id:saved.claim_id});
+      if(type==='check_passed'&&connectionId!==undefined)
+        this.store.recordSuccessfulClaimWork(saved.request_id,saved.claim_id,grant.subject,grant.worker,connectionId);
     });
     return saved;
   }
@@ -1509,10 +1511,10 @@ export class Workspace {
     const patch=this.saveArtifactInTransaction(requestId,claimId,'patch',Buffer.from(diff.patch),`art_${randomUUID()}`,onRollback);
     return {...result,artifacts:this.store.sealedUploads(requestId),patch_artifact:patch};
   }
-  chunk(requestId,claimId,subject,id,offset,base64,final=false,expected,worker='dot',onMutation=null) {
-    return this.store.transaction(()=>this.chunkInTransaction(requestId,claimId,subject,id,offset,base64,final,expected,worker,onMutation));
+  chunk(requestId,claimId,subject,id,offset,base64,final=false,expected,worker='dot',onMutation=null,connectionId=undefined) {
+    return this.store.transaction(()=>this.chunkInTransaction(requestId,claimId,subject,id,offset,base64,final,expected,worker,onMutation,connectionId));
   }
-  chunkInTransaction(requestId,claimId,subject,id,offset,base64,final=false,expected,worker='dot',onMutation=null) {
+  chunkInTransaction(requestId,claimId,subject,id,offset,base64,final=false,expected,worker='dot',onMutation=null,connectionId=undefined) {
     if(!this.store.db.isTransaction) throw new Error('chunk requires a caller-owned transaction');
     if(onMutation!==null&&typeof onMutation!=='function') throw new Error('invalid native upload callback');
     if(!this.store.mayAct(worker,requestId)) throw new Error('assignment not found');
@@ -1579,6 +1581,9 @@ export class Workspace {
       this.store.db.prepare('UPDATE artifacts SET sha256=?,sealed=1 WHERE id=?').run(digest,row.id);
     }
     publishMutation(!!previous&&previous.size===size&&!!previous.sealed===final);
+    // Replay returns above. Only the first nonempty seal, after digest validation, records work.
+    if(final&&size>0&&connectionId!==undefined)
+      this.store.recordSuccessfulClaimWork(requestId,claimId,subject,worker,connectionId);
     return {artifact_id:id,offset:size,sealed:final,sha256:final?expected:null};
   }
   artifact(id,requestId) { this.store.assertProtocolAvailable(requestId);const row=this.store.db.prepare('SELECT * FROM artifacts WHERE id=? AND request_id=? AND sealed=1').get(id,requestId);if(!row) throw new Error('artifact not found');const bytes=fs.readFileSync(row.path);if(bytes.length!==row.size||sha(bytes)!==row.sha256) throw new Error('artifact integrity failure');return {row,bytes}; }

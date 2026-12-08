@@ -34,11 +34,11 @@ try {
     claim:grant.claim_id,epoch:grant.epoch,operation:'renew',key:'renew-once',expectedRevision:2,args:{leaseMs:100}};
   let calls=0;
   const renew=({command,leaseUntil})=>{
-    // Existing in-transaction native touch uses this claim's fixed 100ms lease.
+    // Successful work uses this compatibility claim's fixed 100ms lease.
     // Variable lease changes need a distinct native hook, not SQL fabrication here.
     store.assertClaim(command.job,command.claim,command.subject,command.worker);
     assert.equal(native().lease_ms,command.args.leaseMs);
-    store.touchClaim(command.job,command.claim,command.subject,command.worker);
+    assert.equal(store.recordSuccessfulClaimWork(command.job,command.claim,command.subject,command.worker),true);
     assert.equal(Date.parse(store.leaseExpiresAt(native())),leaseUntil);
     calls++;return {claim:command.claim,leaseUntil};
   };

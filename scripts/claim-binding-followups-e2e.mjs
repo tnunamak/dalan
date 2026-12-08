@@ -749,15 +749,7 @@ for(const native of [false,true]) {
     const leaseFields=['lease_deadline_at','lease_deadline_monotonic_ms','lease_boot_id','lease_ms'];
     const changed=changedColumns(previous,current);
     assert.deepEqual(changed.filter(key=>!leaseFields.includes(key)).sort(),[...CURSOR_ACTIVITY,'last_claim_activity_at'].sort());
-    if(native) {
-      assert.deepEqual(changed.filter(key=>leaseFields.includes(key)),[],'native get must not implicitly renew the protocol deadline');
-    } else {
-      assert.ok(Date.parse(current.lease_deadline_at)>Date.parse(previous.lease_deadline_at),'compatibility get did not renew the lease');
-      assert.equal(current.lease_ms,previous.lease_ms);
-      assert.equal(current.lease_boot_id,previous.lease_boot_id);
-      if(previous.lease_deadline_monotonic_ms!==null)
-        assert.ok(current.lease_deadline_monotonic_ms>previous.lease_deadline_monotonic_ms,'compatibility get did not advance the monotonic deadline');
-    }
+    assert.deepEqual(changed.filter(key=>leaseFields.includes(key)),[],'get must not renew the deadline');
     for(const table of Object.keys(before.tables).filter(x=>x!=='claims'))assert.deepEqual(after.tables[table],before.tables[table],table);
     assert.deepEqual(after.files,before.files);
   });

@@ -19,7 +19,10 @@ const open=(name,hint)=>{
   now=START;
   return s;
 };
-const claim=(s,id)=>s.claim(id,'holder','subject',CAP,null,'dot',null,LEASE,null);
+const claim=(s,id)=>{
+  const held=s.claim(id,'holder','subject',CAP,null,'dot',null,LEASE,null);
+  assert.equal(s.recordSuccessfulClaimWork(id,held.claim_id,'subject','dot'),true,'synthetic work frees an unstarted slot, not a lane');
+};
 const suggested=s=>s.nextQueued(s.freeLanes('subject','dot',CAP,CAP),null,'dot').next_queued?.length??0;
 
 try {

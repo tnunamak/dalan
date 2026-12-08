@@ -44,10 +44,12 @@ try {
   store.claim('activity-stall','worker','s2',1,null,'dot',null,lease);
   const activityDeadlineBefore=Date.parse(row('activity-stall').lease_deadline_at);
   step=3;
-  store.touchClaim('activity-stall',row('activity-stall').claim_id,'s2','dot');
+  assert.equal(store.touchClaim('activity-stall',row('activity-stall').claim_id,'s2','dot'),false);
+  assert.equal(Date.parse(row('activity-stall').lease_deadline_at),activityDeadlineBefore,'contact alone leaves the deadline unchanged');
+  assert.equal(store.recordSuccessfulClaimWork('activity-stall',row('activity-stall').claim_id,'s2','dot'),true);
   step=0;
-  assert.ok(Date.parse(row('activity-stall').lease_deadline_at)>activityDeadlineBefore,'legacy activity advances the persisted deadline');
-  assertBoundary('activity-stall','legacy touch with stalled clock');
+  assert.ok(Date.parse(row('activity-stall').lease_deadline_at)>activityDeadlineBefore,'successful work advances the persisted deadline');
+  assertBoundary('activity-stall','successful work with stalled clock');
 
   const renewId='renew-stall', subject='s-renew';
   store.submit({...payload(renewId),protocol:{profile:'job-v0',source:'fixture',scope:'fixture',

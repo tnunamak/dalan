@@ -29,7 +29,9 @@ const row=(s,id)=>s.db.prepare('SELECT status,cancelled_reason FROM assignments 
   submit(s,'dead'); submit(s,'live');
   claim(s,'dead'); const live=claim(s,'live');
   assert(lane(s)===0,'both lanes held');
-  now+=50*MIN; s.progress('live',live.claim_id,'still working'); // refreshes only the live claim
+  now+=50*MIN;
+  assert(s.recordSuccessfulClaimWork('live',live.claim_id,'local-principal','dot'),'fixture records successful work for the live grant');
+  s.progress('live',live.claim_id,'still working');
   now+=15*MIN; // dead: 65 min since claim (> 1 h lease); live: 15 min since progress
   assert(JSON.stringify(s.sweepStaleLeases())==='["dead"]','sweep result');
   assert(lane(s)===1,'lane freed: '+lane(s));
@@ -133,11 +135,13 @@ for(const [name,end] of [['break-clear',s=>s.clearBreak()],['break-tool-call',s=
   const code=e=>{try{return JSON.parse(e.message);}catch{return null;}};
   const refused=fn=>{try{fn();}catch(e){const j=code(e);assert(j?.error==='lease_expired','not lease_expired: '+e.message);return j;}throw new Error('call was not refused');};
   const snap=()=>JSON.stringify([s.db.prepare('SELECT * FROM claims WHERE request_id=?').get('f1'),s.db.prepare('SELECT count(*) n FROM progress').get(),s.db.prepare('SELECT count(*) n FROM lifecycle_events').get(),s.db.prepare('SELECT count(*) n FROM reports').get()]);
-  now+=HOUR-1; // one ms before the deadline: allowed, and it extends the lease
+  const original=s.get('f1').claim.lease_expires_at;
+  now+=HOUR-1; // one ms before the deadline: a note is accepted but does not renew without work
   assert(s.progress('f1',c.claim_id,'inside the lease').recorded===true,'allowed one ms before the deadline');
-  const extended=s.db.prepare('SELECT last_claim_activity_at a FROM claims WHERE request_id=?').get('f1').a;
-  assert(extended===iso(now),'progress extended the lease');
-  now+=HOUR; // exactly the new deadline
+  const observed=s.db.prepare('SELECT last_claim_activity_at a FROM claims WHERE request_id=?').get('f1').a;
+  assert(observed===iso(now),'progress recorded liveness');
+  assert(s.get('f1').claim.lease_expires_at===original,'progress without work must not extend the lease');
+  now+=1; // exactly the original deadline
   const before=snap();
   const err=refused(()=>s.progress('f1',c.claim_id,'at the deadline'));
   assert(err.request_id==='f1'&&err.lease_expires_at===iso(now)&&/f1/.test(err.message),'error names the request and deadline: '+JSON.stringify(err));

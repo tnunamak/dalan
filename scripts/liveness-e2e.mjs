@@ -66,9 +66,10 @@ try {
     for(const id of ['c1','c2','q1']){s.submit(payload(id),'t','e','owner');deliver(s,id);}
     const c1=s.claim('c1','dot','local-principal',2),c2=s.claim('c2','dot','local-principal',2);
     now+=30*MIN;assert(klass(s,'q1')==='at_capacity_healthy','at_capacity_healthy missing');
+    assert(s.recordSuccessfulClaimWork('c1',c1.claim_id,'local-principal','dot'),'successful fixture work must be recorded');
     s.progress('c1',c1.claim_id,'working','local-principal');
     now+=30*MIN;
-    assert(klass(s,'q1')==='at_capacity_healthy','fresh progress on one claim should keep capacity healthy');
+    assert(klass(s,'q1')==='at_capacity_healthy','fresh successful work followed by progress on one claim should keep capacity healthy');
     const st=s.status();
     assert(st.stale_claims.count===2&&st.stale_claims.max_idle_ms===60*MIN&&st.oldest_claim_age_ms===60*MIN&&st.oldest_claim_progress_age_ms===60*MIN,'stale claim observations wrong');
     now+=60*MIN;assert(klass(s,'q1')!=='at_capacity_healthy','stale capacity still healthy');
