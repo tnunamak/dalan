@@ -205,7 +205,11 @@ if(sub==='inspect'||sub==='read') {
   ticketLimit = Infinity;
   await start();
   // Without a durable acceptance acknowledgment the bridge keeps the wake uncertain and never sends it again.
-  await sleep(1500);
+  // A later wake delivered after the restart shows the bridge has passed over the uncertain one.
+  const afterRestart = `req_${randomUUID()}`;
+  await submit(afterRestart);
+  await ask(afterRestart, 'QAFTER', 'Question after the restart?');
+  await waitFor(() => questionNotice(afterRestart)?.state === 'delivered', 'a wake after the restart is delivered');
   assert(questionNotice(ambiguous)?.state === 'uncertain', `an unacknowledged accepted wake must stay uncertain: ${JSON.stringify(questionNotice(ambiguous))}`);
   assert((await marked(ambiguousNotice.id)).length === 1, 'restart sent the unacknowledged wake a second time');
   assert(questionNotice(ambiguous).id === ambiguousNotice.id, 'restart changed the event identity');
