@@ -8,7 +8,7 @@ const dayMs=86_400_000;
 const elapsed=(a,b)=>Math.max(0,b-a);
 const clean=Math.round;
 
-export function releaseAdoptionReport({day,now=Date.now(),jobs,events,claims,handoffs=[]}){
+export function releaseAdoptionReport({day,now=Date.now(),jobs,events,claims,handoffs=[],resultEvidence}){
   const start=Date.parse(day+'T00:00:00.000Z');
   if(typeof day!=='string'||!/^\d{4}-\d\d-\d\d$/.test(day)||!Number.isFinite(start)||
     new Date(start).toISOString().slice(0,10)!==day||!Number.isFinite(now)||now<start)throw Error('invalid UTC report day');
@@ -72,7 +72,23 @@ export function releaseAdoptionReport({day,now=Date.now(),jobs,events,claims,han
   }
   return {day,coverage:'retained live claim events; caller-waiting owner-bound subset, not all user work',
     workers:output,excluded_attempts:excluded,unattributed_attempts:unattributed,
+    ...(resultEvidence===undefined?{}:{results:resultEvidenceSummary(resultEvidence,start,end,byJob,fleetFiller)}),
     handoffs:{...counts,coverage:'supplied eligible observations only; no fleet-wide denominator'}};
+}
+
+function resultEvidenceSummary(rows,start,end,byJob,fleetFiller){
+  const reads=new Set(), uses=new Set();
+  for(const row of rows){
+    const at=ms(row.at),job=byJob.get(row.request_id);
+    if(!Number.isFinite(at)||at<start||at>=end||job?.caller_waiting!==1||!job.owner_bound||
+      job.classification==='fleet_filler'||fleetFiller.has(row.request_id)||isProbe(row.request_id)||
+      typeof row.result_id!=='string'||!row.result_id)continue;
+    const key=JSON.stringify([row.request_id,row.result_id]);
+    if(row.kind==='exact_read')reads.add(key);
+    if(row.kind==='explicit_use'&&typeof row.receipt_id==='string'&&row.receipt_id)uses.add(key);
+  }
+  return {unique_exact_reads:reads.size,unique_explicit_uses:uses.size,
+    coverage:'supplied exact result and explicit use evidence only; neither is inferred from claims or delivery'};
 }
 
 export function collectReleaseAdoption(db,{day,now,handoffs}){
