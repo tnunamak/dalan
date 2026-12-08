@@ -526,6 +526,17 @@ test('try refuses the real home before creating anything, and leaves a foreign d
   // A long home is no problem: the admin socket gets a short path (scripts/admin-socket-path-test.mjs).
 });
 
+test('try requires the trial home itself to be a directory', async () => {
+  const target = fs.mkdtempSync(path.join(tmp, 'trial-target-'));
+  const alias = path.join(tmp, 'trial-home-alias');
+  fs.symlinkSync(target, alias, 'dir');
+  await assert.rejects(runTry({
+    argv: ['--home', alias], env: cleanEnv(), out: { write() {} }, input: new PassThrough(),
+    pickPort: async () => { throw new Error('trial setup reached port selection'); },
+  }), /trial home is a symbolic link/);
+  assert.deepEqual(fs.readdirSync(target), []);
+});
+
 test('DALAN_HOME selects the bridge home for other commands, relative paths included, and help lists try', () => {
   const bridgeHome = path.join(tmp, 'named-home');
   const paths = spawnSync(process.execPath, [dalanBin, 'paths', '--json'], { env: cleanEnv({ DALAN_HOME: bridgeHome }), cwd: runCwd, encoding: 'utf8' });

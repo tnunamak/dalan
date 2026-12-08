@@ -49,6 +49,20 @@ test('replaces a target symlink without writing or chmodding its outside referen
   assert.deepEqual(temps(home), []);
 });
 
+test('guidance requires the home itself to be a directory', t => {
+  const { root, home } = fixture(t);
+  const alias = path.join(root, 'home-alias');
+  try { fs.symlinkSync(home, alias, 'dir'); }
+  catch (error) {
+    if (process.platform === 'win32' && ['EPERM', 'EACCES', 'ENOTSUP'].includes(error.code)) {
+      t.skip('symlink creation is unavailable on this Windows host'); return;
+    }
+    throw error;
+  }
+  assert.throws(() => writeWorkerInstructions(alias), /bridge home must be a directory/);
+  assert.deepEqual(fs.readdirSync(home), []);
+});
+
 test('a partial temp write followed by ENOSPC keeps the old target and removes the temp', t => {
   const { home, file } = fixture(t);
   fs.writeFileSync(file, 'old guidance', { mode: 0o600 });
