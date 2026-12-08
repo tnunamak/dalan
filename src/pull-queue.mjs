@@ -68,7 +68,7 @@ export class PullQueue {
     }catch{throw new Error('assignment not found');}
   }
   row(id) { return this.db.prepare('SELECT rowid AS sequence,* FROM policy_work_orders WHERE request_id=?').get(id); }
-  ownerRow(id) { return this.row(id); }
+  ownerRow(id) { return this.db.prepare('SELECT owner_hash FROM policy_work_orders WHERE request_id=?').get(id); }
   inbox(id) {
     const row=this.row(id);if(!row||row.child_request_id)return null;
     const projected=this.project(row);

@@ -76,6 +76,7 @@ import { ADVERTISED_SCOPES, canonicalScopes, legacyScopeNames, wireScope } from 
 import { acquireAsOwner, loadAsConfig, loadKeys } from './as-files.mjs';
 import { createSignal } from './signal.mjs';
 import { adminSocketPathError, adminSocketPath, ensureAdminSocketDir } from './admin-socket.mjs';
+import { recentOwnedJobs } from './recent-requester-jobs.mjs';
 import { createToolRegistry, createT3PostHandler, RegistryError } from './tool-registry.mjs';
 import { WORKER_QUESTION_GUIDANCE } from './worker-instructions.mjs';
 import { createServiceVerifier } from '@tnunamak/gozar';
@@ -2655,6 +2656,11 @@ const adminServer=http.createServer(async(req,res)=>{
         return {request_id:requestId,marked:store.markInboxRead(requestId,'inbox-mark-read')};
       });
       return json(res,200,{results,marked:results.filter(r=>r.marked).length});
+    }
+    // Only this private Unix socket and only jobs with exact owner proofs. No read markers or operator fallback.
+    if(url.pathname==='/owner-recent-jobs'&&req.method==='POST') {
+      res.setHeader('Cache-Control','no-store');
+      return json(res,200,recentOwnedJobs(store,body));
     }
     // Batch owner read for `dalan wait --drained`: status and blocker notes for each owned request plus whether a refill
     // would be held. Unlike /get it records no 'consumed' event, so a polling waiter does not fake owner reads.
