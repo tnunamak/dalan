@@ -2,6 +2,11 @@
 
 This file lists user-visible changes, newest first. Check the section for your target release before you upgrade.
 
+## 0.9.58
+
+- `dalan status`, and anything that polls it, answers much faster on a large bridge. The re-wake part of the report no longer reads every job of the default worker; on a 1.4 GB bridge those queries went from about 430 ms to about 6 ms with the same results (#592).
+- An agent can now find a job that an earlier session sent: `dalan recent-jobs` (MCP `dalan_jobs`) lists this home's recent jobs with their request IDs, so it can wait for, read or cancel them (#585, #589).
+
 ## 0.9.57
 
 - Asking a large bridge for its metrics no longer stops it from serving workers. The expensive part of the report is computed on its own thread, so workers keep claiming and the public address keeps answering while it runs. `dalan metrics` gives up only after the bridge has sent nothing for five minutes.
