@@ -90,7 +90,12 @@ try {
   assert.equal(loadRedeliveryLimits(file).leaseMs, 600000, 'claim_lease_ms wins over the legacy alias');
   write({ stale_claim_ms: 120000 });
   assert.equal(loadRedeliveryLimits(file).leaseMs, 120000, 'legacy stale_claim_ms alias sets the lease');
-  for (const bad of [59999, 604800001, 1.5, '3600000']) { write({ claim_lease_ms: bad }); assert.throws(() => loadRedeliveryLimits(file), /invalid claim_lease_ms/, JSON.stringify(bad)); }
+  for (const bad of [59999, 604800001, 1.5, '3600000']) {
+    write({ claim_lease_ms: bad });
+    assert.throws(() => loadRedeliveryLimits(file), /invalid claim_lease_ms/, JSON.stringify(bad));
+    write({ stale_claim_ms: bad });
+    assert.throws(() => loadRedeliveryLimits(file), /invalid (?:claim_lease_ms|stale_claim_ms)/, `legacy alias: ${JSON.stringify(bad)}`);
+  }
   write({ claim_lease_ms: 604800000 });
   assert.equal(loadRedeliveryLimits(file).leaseMs, 604800000, 'upper lease bound accepted');
   write({ max_claimed_outer_assignments: 6 });
