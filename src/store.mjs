@@ -2996,17 +2996,21 @@ export class Store {
   }
   ordinaryRewakeStatus() {
     const recent=iso(this.nowMs()-24*HOUR);
+    // Re-wake rows are sparse; use them as the outer loop rather than reading every job of the default worker.
     const summary=this.db.prepare(`SELECT count(*) subscriptions_with_intent,coalesce(sum(r.count),0) generations_for_retained_jobs,
       max(r.last_announced_at) last_intent_at
-      FROM assignment_reannouncements r JOIN assignments a USING(request_id) WHERE a.target_worker='dot' AND a.caller_waiting=1`).get();
-    const rows=this.db.prepare(`SELECT n.state,count(*) n FROM notifications n JOIN assignments a USING(request_id)
-      JOIN assignment_reannouncements r ON r.request_id=n.request_id AND r.subscription_id=n.subscription_id
+      FROM assignment_reannouncements r CROSS JOIN assignments a ON a.request_id=r.request_id WHERE a.target_worker='dot' AND a.caller_waiting=1`).get();
+    const rows=this.db.prepare(`SELECT n.state,count(*) n FROM assignment_reannouncements r
+      CROSS JOIN notifications n ON n.request_id=r.request_id AND n.subscription_id=r.subscription_id
+      CROSS JOIN assignments a ON a.request_id=r.request_id
       WHERE a.target_worker='dot' AND a.caller_waiting=1 AND n.wake_kind='rewake' AND n.created_at>=? GROUP BY n.state`).all(recent);
+    // Delay includes delivered re-wakes for all workers and does not filter caller_waiting.
     // Correlate by request before examining claim rows. Unary + keeps the type/at index out of this lookup.
     const hops=this.db.prepare(`SELECT created_at,claim_at FROM (
       SELECT n.created_at,(SELECT min(l.at) FROM lifecycle_events l
         WHERE l.request_id=n.request_id AND +l.type='claimed' AND l.source='live' AND l.at>=n.created_at) claim_at
-      FROM notifications n JOIN assignment_reannouncements r ON r.request_id=n.request_id AND r.subscription_id=n.subscription_id
+      FROM assignment_reannouncements r
+      CROSS JOIN notifications n ON n.request_id=r.request_id AND n.subscription_id=r.subscription_id
       WHERE n.wake_kind='rewake' AND n.created_at>=? AND n.state='delivered') WHERE claim_at IS NOT NULL`).all(recent);
     const delays=hops.map(r=>Date.parse(r.claim_at)-Date.parse(r.created_at)).sort((a,b)=>a-b);
     return {...summary,wake_states_24h:Object.fromEntries(rows.map(r=>[r.state,r.n])),

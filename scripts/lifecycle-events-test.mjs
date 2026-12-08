@@ -22,6 +22,73 @@ const deliveryFence=(s,id)=>{const n=s.db.prepare('SELECT * FROM notifications W
 const pass=message=>console.log(`PASS ${message}`);
 
 try {
+  // Compare the old and candidate status queries against exactly the same private fixture.
+  {
+    const s=open('ordinary-rewake-status');
+    try {
+      const db=s.db, at=minutes=>new Date(now+minutes*MIN).toISOString();
+      const record=(id,worker,waiting)=>db.prepare(`INSERT INTO assignments
+        (request_id,payload,payload_hash,thread_id,environment_id,status,created_at,target_worker,caller_waiting)
+        VALUES(?,?,?,?,?,'finished',?,?,?)`).run(id,JSON.stringify(payload(id)),'fixture','','',at(-30),worker,waiting);
+      record('rewake_waiting','dot',1);
+      record('rewake_background','dot',0);
+      record('rewake_other','muse',1);
+      for(let i=0;i<32;i++) record(`unrelated_${i}`,'dot',1);
+      for(const id of ['intent_one','intent_two','unrelated_sub'])
+        s.subscribe(id,'http://127.0.0.1/hook','test-secret',at(60),id,'dot');
+      const intent=(job,sub,count,minutes)=>db.prepare(`INSERT INTO assignment_reannouncements
+        (request_id,subscription_id,count,last_announced_at) VALUES(?,?,?,?)`).run(job,sub,count,at(minutes));
+      intent('rewake_waiting','intent_one',2,-10);
+      intent('rewake_waiting','intent_two',3,-8);
+      intent('rewake_background','intent_one',7,-4);
+      intent('rewake_other','intent_one',11,-3);
+      let noticeId=0;
+      const notice=(job,sub,state,minutes,kind='rewake')=>db.prepare(`INSERT INTO notifications
+        (id,kind,request_id,subscription_id,state,created_at,wake_kind) VALUES(?,'event',?,?,?,?,?)`)
+        .run(`rewake_fixture_${++noticeId}`,job,sub,state,at(minutes),kind);
+      notice('rewake_waiting','intent_one','delivered',-10);
+      notice('rewake_waiting','intent_two','delivered',-8);
+      notice('rewake_waiting','intent_one','pending',-6);
+      notice('rewake_waiting','intent_one','delivered',-1); // there is no later claim
+      notice('rewake_waiting','unrelated_sub','delivered',-7);
+      notice('rewake_waiting','intent_two','delivered',-11,'submit');
+      notice('rewake_waiting','intent_one','delivered',-1441);
+      notice('rewake_background','intent_one','delivered',-4);
+      notice('rewake_other','intent_one','delivered',-3);
+      const claim=(job,minutes,source='live')=>db.prepare(`INSERT INTO lifecycle_events
+        (request_id,type,at,actor,source) VALUES(?,'claimed',?,'system',?)`).run(job,at(minutes),source);
+      claim('rewake_waiting',-11);
+      claim('rewake_waiting',-9,'backfill');
+      claim('rewake_waiting',-5);
+      claim('rewake_background',-3);
+      claim('rewake_other',-2);
+      const candidate=s.status();
+      assert.deepEqual(candidate.ordinary_dot_rewake,{
+        subscriptions_with_intent:2,generations_for_retained_jobs:5,last_intent_at:at(-8),
+        wake_states_24h:{delivered:3,pending:1},claim_delay_24h:{observed:4,p50_ms:MIN}
+      });
+      s.ordinaryRewakeStatus=function() {
+        const recent=at(-1440);
+        const summary=this.db.prepare(`SELECT count(*) subscriptions_with_intent,coalesce(sum(r.count),0) generations_for_retained_jobs,
+          max(r.last_announced_at) last_intent_at
+          FROM assignment_reannouncements r JOIN assignments a USING(request_id) WHERE a.target_worker='dot' AND a.caller_waiting=1`).get();
+        const rows=this.db.prepare(`SELECT n.state,count(*) n FROM notifications n JOIN assignments a USING(request_id)
+          JOIN assignment_reannouncements r ON r.request_id=n.request_id AND r.subscription_id=n.subscription_id
+          WHERE a.target_worker='dot' AND a.caller_waiting=1 AND n.wake_kind='rewake' AND n.created_at>=? GROUP BY n.state`).all(recent);
+        // Correlate by request before examining claim rows. Unary + keeps the type/at index out of this lookup.
+        const hops=this.db.prepare(`SELECT created_at,claim_at FROM (
+          SELECT n.created_at,(SELECT min(l.at) FROM lifecycle_events l
+            WHERE l.request_id=n.request_id AND +l.type='claimed' AND l.source='live' AND l.at>=n.created_at) claim_at
+          FROM notifications n JOIN assignment_reannouncements r ON r.request_id=n.request_id AND r.subscription_id=n.subscription_id
+          WHERE n.wake_kind='rewake' AND n.created_at>=? AND n.state='delivered') WHERE claim_at IS NOT NULL`).all(recent);
+        const delays=hops.map(r=>Date.parse(r.claim_at)-Date.parse(r.created_at)).sort((a,b)=>a-b);
+        return {...summary,wake_states_24h:Object.fromEntries(rows.map(r=>[r.state,r.n])),
+          claim_delay_24h:{observed:delays.length,p50_ms:delays.length?delays[Math.ceil(delays.length/2)-1]:null}};
+      };
+      assert.deepEqual(s.status(),candidate,'changing the driving tables must not change status');
+    } finally { s.db.close(); }
+  }
+  pass('ordinary re-wake status matches original queries and keeps the all-worker delay population');
   // ---- each transition writes exactly the expected event, with actor and the claim in force
   {
     const s=open('transitions');
