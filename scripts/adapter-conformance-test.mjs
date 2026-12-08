@@ -162,7 +162,8 @@ try {
     if (url.pathname === '/submit-preview') return fake.previewUnsupported?json(res,404,{error:'not found'}):json(res, 200, fake.dryRun ?? { dry_run: true, verdict: 'admissible', reasons: [] });
     if (url.pathname === '/submit') {
       const n = ++fake.submitSeen;
-      if(fake.submitError) return json(res,400,fake.submitError);
+      const submitError = typeof fake.submitError === 'function' ? fake.submitError(n) : fake.submitError;
+      if(submitError) return json(res,400,submitError);
       if (n === 1 && fake.submitDelayMs) await sleep(fake.submitDelayMs);
       const id = parsed.assignment.request_id; fake.rows.set(id, { payload: parsed.assignment, worker: parsed.worker ?? 'dot' }); fake.lastSubmitId = id;
       if (res.destroyed) return;
@@ -188,6 +189,34 @@ try {
     const r=refusal(await b.prompt((await b.newSession(plain)).sessionId,'[dot-decision:dec_conf_submit_changed]\nsmall synthetic task'));
     assert.equal(r.failure_type,'clarification_required');assert.equal(r.verdict,'clarify');assert.equal(r.reasons[0].code,'unknown_scope_path');assert.equal(fake.rows.size,0);
     record('submit refusal after admissible preview',{outcome:'refused',failure_type:r.failure_type,stored:false});
+  }
+
+  {
+    reset();
+    fake.submitError = n => ({error:n <= 3 ? 'request_id conflict' : 'test fixture stopped persistent conflicts'});
+    const b=scripted(); await b.init();
+    const sid=(await b.newSession(plain)).sessionId;
+    const r=await b.prompt(sid,'[dot-decision:dec_persistent_conflict]\nsmall synthetic task');
+    assert.ok(r.error);
+    assert.match(r.error.message, /conflict did not resolve/);
+    assert.equal(fake.submitSeen,3);
+    assert.equal(fake.rows.size,0);
+    // The exhausted conflict stored no work: the next prompt in the session starts a fresh submit.
+    fake.submitError = null;
+    const r2=await b.prompt(sid,'[dot-decision:dec_after_conflict]\nsmall synthetic task');
+    assert.doesNotMatch(r2.error?.message ?? '', /not yet confirmed/);
+    assert.equal(r2.result?.stopReason,'end_turn');
+    assert.ok(fake.submitSeen>3);
+  }
+  {
+    reset();
+    fake.submitError = n => n === 1 ? {error:'request_id conflict'} : null;
+    const b=scripted(); await b.init();
+    const sid=(await b.newSession(plain)).sessionId;
+    const r=await b.prompt(sid,'[dot-decision:dec_one_conflict]\nsmall synthetic task');
+    assert.equal(r.result?.stopReason,'end_turn');
+    assert.equal(fake.submitSeen,2);
+    assert.deepEqual([...fake.rows.keys()],['dec_one_conflict']);
   }
 
   // slow submit: the first submit outlives the deadline; the adapter retries by request id and the turn still ends with the result

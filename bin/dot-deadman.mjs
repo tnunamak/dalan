@@ -62,6 +62,7 @@ try {
     if(args.length!==5||!['initial','reminder'].includes(args[1])||!['sent','unsent'].includes(args[2])||args[3]!=='--evidence')
       throw new Error('usage: dalan-deadman reconcile EPISODE initial|reminder sent|unsent --evidence RECEIPT');
     const episodeId=Number(args[0]);
+    if(!/^[1-9][0-9]*$/.test(args[0])||!Number.isSafeInteger(episodeId))throw new Error('invalid episode id');
     const port=Number(process.env.DOT_DEADMAN_PORT||8788);
     if(!Number.isInteger(port)||port<1||port>65535)throw new Error('invalid dead-man service port');
     const response=await fetch(`http://127.0.0.1:${port}/reconcile`,{
