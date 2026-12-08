@@ -57,3 +57,10 @@ test('an unresolvable base refuses before anything is sent', async () => {
   assert.equal(reply.structuredContent.request_certainty, 'not_sent');
   assert.equal(sent, 0);
 });
+
+test('a pull request number is a valid base reference', async () => {
+  const seen = [];
+  const { args } = await completeRequest({ repo: 'o/r', base: '#42', assignment: { inputs: [], execution_scope: 'implementation' } }, { resolve: async (repo, ref) => { seen.push(ref); return SHA; } });
+  assert.deepEqual(seen, ['#42']);
+  assert.equal(args.base, SHA);
+});

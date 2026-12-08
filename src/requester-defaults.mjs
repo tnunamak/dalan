@@ -7,7 +7,7 @@ import { execFile } from 'node:child_process';
 
 const FULL_SHA = /^[a-f0-9]{40}$/i;
 const REPO = /^[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*$/;
-const REF = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/;
+const REF = /^(?:#\d{1,9}|[A-Za-z0-9][A-Za-z0-9._/-]{0,199})$/;
 
 function run(file, args, timeout = 20000) {
   return new Promise(resolve => {
@@ -24,10 +24,12 @@ export async function resolveGithubCommit(repo, ref) {
   if (ref !== undefined && !REF.test(ref)) throw Object.assign(new Error('base must be a commit SHA or branch name'), { code: 'invalid_base' });
   // Hermetic tests set this so no network lookup is attempted.
   if (process.env.DALAN_TEST_NO_GITHUB === '1') throw Object.assign(new Error(`could not resolve ${ref ?? 'the default branch'} of ${repo} to a pushed commit`), { code: 'base_unresolved' });
-  const viaApi = await run('gh', ['api', `repos/${repo}/commits/${ref ?? 'HEAD'}`, '--jq', '.sha']);
+  // "#123" or "pull/123" names a pull request: the work starts from its current head commit.
+  const pr = /^(?:#|pull\/)(\d{1,9})$/.exec(ref ?? '')?.[1];
+  const viaApi = await run('gh', pr ? ['api', `repos/${repo}/pulls/${pr}`, '--jq', '.head.sha'] : ['api', `repos/${repo}/commits/${ref ?? 'HEAD'}`, '--jq', '.sha']);
   const sha = viaApi?.trim();
   if (sha && FULL_SHA.test(sha)) return sha.toLowerCase();
-  const remote = await run('git', ['ls-remote', `https://github.com/${repo}.git`, ref ?? 'HEAD']);
+  const remote = await run('git', ['ls-remote', `https://github.com/${repo}.git`, pr ? `refs/pull/${pr}/head` : ref ?? 'HEAD']);
   const line = remote?.split('\n').find(row => row.trim());
   const found = line?.split(/\s+/)[0];
   if (found && FULL_SHA.test(found)) return found.toLowerCase();
