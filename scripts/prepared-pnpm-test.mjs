@@ -15,7 +15,7 @@ const root = fs.realpathSync(fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'pnp
 const realHome = process.env.HOME;
 const thaw = dir => { try { const st = fs.lstatSync(dir); if (!st.isDirectory() || st.isSymbolicLink()) return; fs.chmodSync(dir, 0o700); for (const name of fs.readdirSync(dir)) thaw(path.join(dir, name)); } catch {} };
 process.on('exit', () => { thaw(root); fs.rmSync(root, { recursive: true, force: true }); });
-const { preparePnpm, resolvePreparedPnpm, pnpmUnsupportedReason, pnpmUnsupported, pnpmInputFiles, parseLock } = await import('../src/prepared-pnpm.mjs');
+const { preparePnpm, resolvePreparedPnpm, pnpmUnsupportedReason, pnpmUnsupported, pnpmInputFiles, parseLock, workspaceYamlReason } = await import('../src/prepared-pnpm.mjs');
 const { validateTree, freezeTree, npmCliPath } = await import('../src/prepared-node-modules.mjs');
 const { markUsed } = await import('../src/prepared-node-modules.mjs');
 const { pruneNodeStore } = await import('../src/prepared-store-prune.mjs');
@@ -89,6 +89,41 @@ const lockText = (importers = ['.', 'packages/w1']) => `lockfileVersion: '9.0'\n
 const reasonOf = (files) => pnpmUnsupportedReason(name => files[name] === undefined ? null : Buffer.from(files[name]));
 const base = (extra = {}) => ({ 'pnpm-lock.yaml': lockText(), 'package.json': JSON.stringify({ packageManager: 'pnpm@12.0.0' }), 'pnpm-workspace.yaml': 'packages:\n  - "packages/*"\n', ...extra });
 
+
+test('metadata readers refuse YAML features outside the supported literal format', () => {
+  const reason = /YAML anchors, aliases, tags, explicit keys and block scalars are unsupported/;
+  const neutral = [
+    '? color\n: blue', // explicit key
+    '&label color: blue', 'color: &label blue', // anchor at key and value
+    '*label: blue', 'color: *label', // alias at key and value
+    '!!str color: blue', 'color: !!str blue', // tag at key and value
+    'colors:\n  - &label blue', 'colors:\n  - *label', 'colors:\n  - !!str blue',
+    'color: |\n  blue', 'color: >-2\n  blue',
+    'colors: [blue, &label green]', 'colors: {"first":*label}', 'colors: {"first"\n  :*label}', 'colors: {? first: blue}',
+  ];
+  for (const yaml of neutral) {
+    assert.match(parseLock(lockText() + '\n' + yaml + '\n').error, reason, yaml);
+    assert.match(workspaceYamlReason(yaml + '\n'), reason, yaml);
+    assert.match(reasonOf(base({ 'pnpm-workspace.yaml': yaml + '\n' })), reason, yaml);
+  }
+  assert.match(parseLock('---\ncolor: &label blue\n---\n' + lockText()).error, reason, 'the lock guard covers both documents');
+});
+test('workspace metadata requires an unindented mapping before indented content', () => {
+  const reason = /must start with an unindented mapping key/;
+  for (const yaml of ['  packages:\n    - packages/*\n', '# comment\n\n  shade: blue\npackages:\n  - packages/*\n',
+    '---\n  packages:\n    - packages/*\n', '- packages/*\n', 'packages: []\n---\n  shade: blue\n']) {
+    assert.match(workspaceYamlReason(yaml), reason, yaml);
+    assert.match(reasonOf(base({ 'pnpm-workspace.yaml': yaml })), reason, yaml);
+  }
+});
+test('metadata readers keep plain globs, quoted stars and literal indicator characters', () => {
+  const yaml = "# comment: &literal\n---\npackages:\n  - packages/*\n  - '*'\n  - 'packages/!color'\npublicHoistPattern: ['*', \"? * & ! | >\", 'it''s *'] # *literal\n";
+  const lock = lockText().replaceAll('specifier: 1.0.0', "specifier: '*'");
+  assert.equal(workspaceYamlReason(yaml), null);
+  assert.deepEqual(parseLock(lock).importers, ['.', 'packages/w1']);
+  assert.equal(reasonOf(base({ 'pnpm-lock.yaml': lock, 'pnpm-workspace.yaml': yaml })), null);
+});
+
 test('lock parser: importers come from the project document of a two-document lock', () => {
   const two = `---\nlockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    packageManagerDependencies:\n      pnpm:\n        specifier: 12.0.0\n        version: 12.0.0\n\n---\n${lockText(['.', 'apps/site', "'packages/q'"])}`;
   assert.deepEqual(parseLock(two).importers, ['.', 'apps/site', 'packages/q']);
@@ -141,12 +176,114 @@ test('unsupported repositories fail closed with a stated reason', () => {
   assert.equal(reasonOf(base({ 'pnpm-lock.yaml': linked('link:packages/other') })), null, 'a link to a dependency-free workspace package named by the globs');
   assert.match(reasonOf(base({ 'pnpm-lock.yaml': linked('link:../outside') })), /not workspace packages/);
   assert.match(reasonOf(base({ 'pnpm-lock.yaml': linked('link:vendor/x') })), /not workspace packages/);
-  assert.match(reasonOf(base({ 'pnpm-lock.yaml': linked('file:vendor/x.tgz') })), /not workspace packages/);
+  assert.match(reasonOf(base({ 'pnpm-lock.yaml': linked('file:vendor/x.tgz') })), /does not match its pinned package resolution/);
   assert.match(reasonOf(base({ 'pnpm-lock.yaml': lockText() + "  y@file:vendor:\n    resolution: {directory: vendor, type: directory}\n" })), /local file or directory/);
   assert.match(reasonOf(base({ 'pnpm-lock.yaml': lockText() + "  y@file:vendor/y.tgz:\n    resolution: {tarball: file:vendor/y.tgz}\n" })), /local file or directory/);
   // A git-hosted or URL tarball dependency would make fetch run packaging code or contact a host the lock does not vouch for.
   assert.match(reasonOf(base({ 'pnpm-lock.yaml': lockText() + "  z@https://example.com/z.tgz:\n    resolution: {tarball: https://example.com/z.tgz}\n" })), /git and URL dependencies/);
   assert.match(reasonOf(base({ 'pnpm-lock.yaml': lockText() + "  z@git+https://example.com/z.git:\n    resolution: {commit: abc, repo: https://example.com/z.git, type: git}\n" })), /git and URL dependencies/);
+});
+
+const archiveName = '@fixture/vendored';
+const archivePath = 'packages/w1/vendor/vendored.tgz';
+const archiveBytes = Buffer.from('immutable inert archive fixture');
+const archiveSRI = bytes => 'sha512-' + crypto.createHash('sha512').update(bytes).digest('base64');
+function localArchiveFixture() {
+  const integrity = archiveSRI(archiveBytes), dependency = archiveName + '@file:' + archivePath;
+  return {
+    'package.json': { private: true, packageManager: 'pnpm@12.26.0', dependencies: { 'fixture-alias': 'file:' + archivePath } },
+    'packages/w1/package.json': { name: 'w1', dependencies: { [archiveName]: 'file:./vendor/vendored.tgz' } },
+    'pnpm-workspace.yaml': [
+      'packages:', '  - packages/*', 'linkWorkspacePackages: deep', 'preferWorkspacePackages: true',
+      'verifyDepsBeforeRun: false', 'overrides:',
+      "  '" + archiveName + "': file:" + archivePath, 'allowBuilds:',
+      "  '" + dependency + "': false", 'permissions:', "  '" + archiveName + "':", '    build: false', '    skills: false',
+    ].join('\n') + '\n',
+    'pnpm-lock.yaml': [
+      "lockfileVersion: '9.0'", 'settings:', '  integrityTarget: resource', 'overrides:',
+      "  '" + archiveName + "': file:" + archivePath, 'importers:', '  .:', '    dependencies:',
+      '      fixture-alias:', '        specifier: file:' + archivePath, "        version: '" + dependency + "'",
+      '  packages/w1:', '    dependencies:', "      '" + archiveName + "':",
+      '        specifier: file:./vendor/vendored.tgz', '        version: file:' + archivePath, 'packages:',
+      "  '" + dependency + "':", '    resolution: {integrity: ' + integrity + ', tarball: file:' + archivePath + '}',
+      'snapshots:', "  '" + dependency + "':", '    dependencies:',
+      "      '" + archiveName + "': file:" + archivePath, '',
+    ].join('\n'),
+    [archivePath]: archiveBytes,
+  };
+}
+const localRead = files => name => files[name] === undefined ? null : Buffer.isBuffer(files[name]) ? files[name] :
+  Buffer.from(typeof files[name] === 'string' ? files[name] : JSON.stringify(files[name]));
+test('local pnpm archive aliases, specifiers, overrides and snapshots share pinned bytes', () => {
+  const files = localArchiveFixture(), lock = files['pnpm-lock.yaml'];
+  const opened = [];
+  assert.equal(pnpmUnsupportedReason(name => { opened.push(name); return localRead(files)(name); }), null);
+  assert.equal(opened.includes(archivePath), false, 'offer inspection never opens an archive in a mutable checkout');
+  assert.equal(opened.includes('packages/w1/package.json'), false);
+  assert.deepEqual(pnpmInputFiles(Buffer.from(lock)), ['package.json', 'packages/w1/package.json', archivePath, 'pnpm-lock.yaml']);
+  const found = parseLock(lock).archives.get(archivePath);
+  assert.deepEqual(found, { name: archiveName, file: archivePath, integrity: archiveSRI(archiveBytes) });
+  const multiline = lock.replace('    resolution: {integrity: ' + found.integrity + ', tarball: file:' + archivePath + '}',
+    '    resolution:\n      integrity: ' + found.integrity + '\n      tarball: file:' + archivePath);
+  assert.equal(pnpmUnsupportedReason(localRead({ ...files, 'pnpm-lock.yaml': multiline })), null);
+  // An importer may climb to the same tarball through its parent directories, as long as the joined path stays in the repository.
+  const climbing = lock.replace('specifier: file:./vendor/vendored.tgz', 'specifier: file:../../' + archivePath);
+  assert.equal(pnpmUnsupportedReason(localRead({ ...files, 'pnpm-lock.yaml': climbing })), null);
+});
+test('unsupported or inconsistent local pnpm inputs are refused before preparation', () => {
+  const fixture = localArchiveFixture(), lock = fixture['pnpm-lock.yaml'];
+  const reason = extra => pnpmUnsupportedReason(localRead({ ...fixture, ...extra }));
+  for (const suffix of ['../../../vendored.tgz', '/vendor/vendored.tgz', 'vendor/directory', 'vendor/vendored.zip'])
+    assert.match(reason({ 'pnpm-lock.yaml': lock.replace('specifier: file:./vendor/vendored.tgz', 'specifier: file:' + suffix) }), /relative in-tree \.tgz/);
+  assert.match(reason({ 'pnpm-lock.yaml': lock.replace('specifier: file:./vendor/vendored.tgz', 'specifier: file:.hidden/vnd.tgz') }), /cannot be hidden or sensitive/);
+  assert.match(reason({ 'pnpm-lock.yaml': lock.replace('integrity: ' + archiveSRI(archiveBytes) + ', ', '') }), /needs one sha512 integrity/);
+  assert.match(reason({ 'pnpm-lock.yaml': lock.replace('integrityTarget: resource', 'integrityTarget: tar') }), /compressed resource/);
+  assert.match(reason({ 'pnpm-lock.yaml': lock.replace('specifier: file:./vendor/vendored.tgz', 'specifier: file:./vendor/other.tgz') }), /specifier and version disagree/);
+  assert.match(reason({ 'pnpm-workspace.yaml': fixture['pnpm-workspace.yaml'].replace('file:' + archivePath, 'file:vendor/other.tgz') }), /does not match/);
+  assert.match(reason({ 'pnpm-lock.yaml': lock.replace('resolution: {integrity:', 'resolution: {gitHosted: true, integrity:')
+    .replace('tarball: file:' + archivePath, 'tarball: https://example.invalid/fixture.tgz') }), /git-hosted dependencies are unsupported; vendor/);
+  // A bare CR (or NEL, LS, PS) is a YAML line break the line readers would not split on.
+  assert.match(reason({ 'pnpm-workspace.yaml': 'packages: []\rregistry: https://example.invalid/\n' }), /line breaks other than LF/);
+  assert.match(reason({ 'pnpm-lock.yaml': lock.replace('importers:', '# note\rpatchedDependencies: {}\nimporters:') }), /line breaks other than LF/);
+  assert.match(reason({ 'pnpm-workspace.yaml': 'packages: []\u2028registry: https://example.invalid/\n' }), /line breaks other than LF/);
+  // A double-quoted YAML escape spells `tarball` or `file:` in a form these readers would not see; it fails closed.
+  assert.match(reason({ 'pnpm-lock.yaml': lock.replace('resolution: {integrity:', 'resolution: {"tar\\u0062all": https://example.invalid/x.tgz, integrity:') }), /escape sequences/);
+  assert.match(reason({ 'pnpm-workspace.yaml': fixture['pnpm-workspace.yaml'].replace("': file:" + archivePath, "': \"file\\u003a../../outside.tgz\"") }), /escape sequences/);
+});
+test('pnpm workspace link and permissions settings keep the documented bounded shapes', () => {
+  const yaml = localArchiveFixture()['pnpm-workspace.yaml'];
+  assert.equal(workspaceYamlReason(yaml), null);
+  assert.match(workspaceYamlReason(yaml.replace('skills: false', 'other: false')), /unsupported permissions/);
+  assert.match(workspaceYamlReason(yaml.replace('skills: false', 'skills: true')), /cannot enable skill linking/);
+  assert.match(workspaceYamlReason(yaml.replace('linkWorkspacePackages: deep', 'linkWorkspacePackages: maybe')), /unsupported linkWorkspacePackages/);
+});
+function writeLocalFixture(dir, files) {
+  for (const [name, value] of Object.entries(files)) {
+    if (Buffer.isBuffer(value)) {
+      fs.mkdirSync(path.dirname(path.join(dir, name)), { recursive: true });
+      fs.writeFileSync(path.join(dir, name), value);
+    } else put(dir, name, value);
+  }
+}
+test('bad archive bytes and symlinks cannot reach pnpm or the prepared cache', () => {
+  const dir = path.join(root, 'local-tarball-invalid'), cacheDir = cacheOf('local-tarball-invalid-cache');
+  const files = localArchiveFixture(), target = path.join(dir, archivePath);
+  const env = { ...process.env, PATH: path.join(root, 'no-pnpm') };
+  writeLocalFixture(dir, { ...files, [archivePath]: Buffer.from('changed fixture archive') });
+  assert.throws(() => preparePnpm(dir, { cacheDir, env }), { code: 'dependencies_invalid', message: /integrity mismatch/ });
+  fs.unlinkSync(target);
+  assert.throws(() => preparePnpm(dir, { cacheDir, env }), { code: 'dependencies_invalid', message: /regular local \.tgz/ });
+  const importer = 'packages/w1/package.json';
+  fs.writeFileSync(target, archiveBytes);
+  put(dir, importer, { dependencies: { [archiveName]: 'file:vendor/other.tgz' } });
+  assert.throws(() => preparePnpm(dir, { cacheDir, env }), { code: 'dependencies_invalid', message: /manifest specifier does not match/ });
+  put(dir, importer, files[importer]);
+  fs.unlinkSync(target);
+  const outside = path.join(root, 'inert-outside.tgz');
+  fs.writeFileSync(outside, archiveBytes);
+  fs.symlinkSync(outside, target);
+  assert.throws(() => preparePnpm(dir, { cacheDir, env }), { code: 'dependencies_invalid', message: /must not contain links/ });
+  assert.deepEqual(fs.readdirSync(cacheDir), []);
 });
 
 // ---- validateTree link rules (synthetic trees) ----
@@ -195,6 +332,23 @@ test('validateTree: npm behaviour is unchanged (no treeDirs, no cross-tree links
 
 // ---- real preparation against the fixture registry ----
 const real = { skip: !pnpmVersion ? 'pnpm is not installed' : false };
+test('a locally packed archive is copied into offline pnpm preparation and binds its cache entry', real, () => {
+  const dir = path.join(root, 'local-archive-repo'), cacheDir = cacheOf('local-archive-cache');
+  const archive = packTarball('tiny-vendored', '1.0.0', 'module.exports = "inert";\n');
+  const rel = 'vendor/tiny-vendored-1.0.0.tgz';
+  const manifest = { name: 'archive-fixture', private: true, packageManager: `pnpm@${pnpmVersion}`, dependencies: { 'tiny-vendored': 'file:' + rel } };
+  writeLocalFixture(dir, { 'package.json': manifest, [rel]: fs.readFileSync(archive.file) });
+  const env = { ...offlineEnv(), CI: 'true' };
+  const lock = spawnSync('pnpm', ['install', '--lockfile-only', '--ignore-scripts', '--ignore-pnpmfile', '--registry', registryUrl, '--store-dir', path.join(root, 'lock-store')], { cwd: dir, env, encoding: 'utf8' });
+  assert.equal(lock.status, 0, lock.stderr || lock.stdout);
+  assert.equal(pnpmUnsupportedReason(readFrom(dir)), null);
+  const result = preparePnpm(dir, { cacheDir, env });
+  assert.equal(result.local_files[rel], crypto.createHash('sha256').update(fs.readFileSync(archive.file)).digest('hex'));
+  assert.ok(fs.lstatSync(path.join(result.treePath, 'tiny-vendored')).isSymbolicLink());
+  assert.deepEqual(resolvePreparedPnpm(dir, { cacheDir, env }), result);
+  fs.writeFileSync(path.join(dir, rel), 'changed bytes');
+  assert.throws(() => resolvePreparedPnpm(dir, { cacheDir, env }), { code: 'dependencies_invalid' });
+});
 test('copy import keeps the store apart from a frozen tree', real, () => {
   const dir = makeRepo('copy-repo'), store = path.join(root, 'copy-store');
   const env = { ...offlineEnv(), CI: 'true' };
