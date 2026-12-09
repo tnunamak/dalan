@@ -64,7 +64,7 @@ import { assignmentInput, loadCapacity, mirrorPath } from './projects.mjs';
 import { createPinOfferReadiness } from './pin-offer-readiness.mjs';
 import { authConfig, assertPublicRouteAuth, isLoopbackBindHost, protectedResource, challenge, verifyBearer, needScope } from './auth.mjs';
 import { beginMcpOutcome, recordMcpResponse, pathShape, uaToken } from './mcp-outcome.mjs';
-import { retainLifecycle, controlScopeText } from './lifecycle.mjs';
+import { retainLifecycle, controlScopeText, withCheckBusy } from './lifecycle.mjs';
 import { createMetricsThread } from './metrics-thread.mjs';
 import { createWorkerIdleReporter } from './worker-declared-idle.mjs';
 import {createWorkerStarvation, inspectWorkerStarvation, starvationSampleMs} from './worker-starvation.mjs';
@@ -529,7 +529,7 @@ function withAvailableChecks(response,workerSurface=false,worker='dot',subject=n
   // origin_claim_id is a claim capability: worker replies never carry it, and the owner surface keeps it.
   if(workerSurface) for(const artifact of artifacts) delete artifact.origin_claim_id;
   if(!workerSurface) artifacts.push(...store.db.prepare("SELECT id,kind,size,sha256 FROM artifacts WHERE request_id=? AND sealed=1 AND kind='owner-report' ORDER BY created_at,id").all(response.request_id));
-  const checks=store.db.prepare("SELECT j.id check_run_id,j.check_id,CASE WHEN j.status='completed' THEN COALESCE(r.diff_sha256,j.diff_sha256) ELSE j.diff_sha256 END diff_sha256,j.status,j.error,j.output_preview,r.exit_code,r.timed_out,r.output_artifact_id,r.output_sha256,r.duration_ms,r.evidence FROM check_jobs j LEFT JOIN check_runs r ON r.id=j.id WHERE j.request_id=? ORDER BY j.started_at").all(response.request_id).map(withEvidence);
+  const checks=store.db.prepare("SELECT j.id check_run_id,j.check_id,CASE WHEN j.status='completed' THEN COALESCE(r.diff_sha256,j.diff_sha256) ELSE j.diff_sha256 END diff_sha256,j.status,j.error,j.output_preview,r.exit_code,r.timed_out,r.output_artifact_id,r.output_sha256,r.duration_ms,r.evidence FROM check_jobs j LEFT JOIN check_runs r ON r.id=j.id WHERE j.request_id=? ORDER BY j.started_at").all(response.request_id).map(withEvidence).map(withCheckBusy);
   const blocker=workerSurface?null:queuedRepositoryBlocker(response);
   const questionGuidance=workerSurface&&response.claim_id&&response.assignment&&toolNames.has('list_tools')
     ? {guidance:[response.guidance,WORKER_QUESTION_GUIDANCE].filter(Boolean).join(' ')}:{};
@@ -1981,9 +1981,11 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
             workspaceFence();
             if(pending?.checks_pending&&store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(requestId)?.status==='claimed') {
               store.assertFinishClaim(requestId,claimId,subject,worker);
-              return {request_id:requestId,status:'claimed',terminal:false,deferred:true,reason:'checks_running',
-                ...(pending.check_run_id?{check_run_id:pending.check_run_id}:{}),
-                guidance:'The report was not stored. Poll workspace_result for the check, then call finish with the same arguments after it ends.',
+              const busy=pending.reason==='check_busy';
+              return {request_id:requestId,status:'claimed',terminal:false,deferred:true,reason:busy?'check_busy':'checks_running',
+                ...(pending.check_run_id?{check_run_id:pending.check_run_id}:{}),...(busy?{retryable:true}:{}),
+                guidance:busy?'The report was not stored. The check was busy and did not run. Wait briefly, then retry finish with the same arguments.':
+                  'The report was not stored. Poll workspace_result for the check, then call finish with the same arguments after it ends.',
                 ...repaired.marks};
             }
           }

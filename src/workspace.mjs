@@ -7,7 +7,7 @@ import os from 'node:os';
 import zlib from 'node:zlib';
 import { spawnSync, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { checkOutcome } from './lifecycle.mjs';
+import { checkOutcome, withCheckBusy } from './lifecycle.mjs';
 import { CHECK_RESPONSE_MS, checkResponse } from './check-response.mjs';
 import { secretContent, isSensitiveRepoPath, matchesCredentialPathTerm, withheldRepoPath, isSourceExemptionPath, sensitivePolicyPaths } from './submission-policy.mjs';
 import { argvTestFiles, assignmentInput, assignmentNamedCheck, isNamedCheck, prepareGithubRepo, detectCheck, detectCheckWithOrigin, availableChecks, workspaceCheck, mirrorPath, withCheckMetadata, checkSpecsAt, checkSummary, selectCheckTestFiles, isCheckTestPath } from './projects.mjs';
@@ -667,7 +667,7 @@ export function assertWorkspacePins(mirror,input,readGit=git) {
   }
 }
 export class Workspace {
-  constructor(store,recover=true,{freeBytes,checkResponseOptions,stopReverify,requirePreparedMirror=false}={}) { this.requirePreparedMirror=requirePreparedMirror;this.checkResponseOptions=checkResponseOptions;this.stopReverify=stopReverify; if(freeBytes) this.freeBytes=freeBytes; this.store=store;this.activeChecks=new Set();this.autoChecked=new Set();this.checkEffects=new Map();this.cleanupInFlight=new Set();fs.mkdirSync(worktrees,{recursive:true,mode:0o700});fs.mkdirSync(artifacts,{recursive:true,mode:0o700});fs.mkdirSync(caches,{recursive:true,mode:0o700});if(recover) this.sweepDigestScratch();if(recover) store.transaction(()=>{ for(const job of store.db.prepare("SELECT id,request_id,claim_id,check_id FROM check_jobs WHERE status='running'").all()) { store.db.prepare("UPDATE check_jobs SET status='interrupted',stop_verified=NULL,finished_at=? WHERE id=?").run(new Date().toISOString(),job.id); store.lifecycle(job.request_id,'check_failed','system',checkOutcome({...job,status:'interrupted'})[1],{claim_id:job.claim_id}); } });if(recover) this.reconcileHostStops(); }
+  constructor(store,recover=true,{freeBytes,checkResponseOptions,stopReverify,requirePreparedMirror=false}={}) { this.requirePreparedMirror=requirePreparedMirror;this.checkResponseOptions=checkResponseOptions;this.stopReverify=stopReverify; if(freeBytes) this.freeBytes=freeBytes; this.store=store;this.activeChecks=new Set();this.autoChecked=new Map();this.checkEffects=new Map();this.cleanupInFlight=new Set();fs.mkdirSync(worktrees,{recursive:true,mode:0o700});fs.mkdirSync(artifacts,{recursive:true,mode:0o700});fs.mkdirSync(caches,{recursive:true,mode:0o700});if(recover) this.sweepDigestScratch();if(recover) store.transaction(()=>{ for(const job of store.db.prepare("SELECT id,request_id,claim_id,check_id FROM check_jobs WHERE status='running'").all()) { store.db.prepare("UPDATE check_jobs SET status='interrupted',stop_verified=NULL,finished_at=? WHERE id=?").run(new Date().toISOString(),job.id); store.lifecycle(job.request_id,'check_failed','system',checkOutcome({...job,status:'interrupted'})[1],{claim_id:job.claim_id}); } });if(recover) this.reconcileHostStops(); }
   // Only called after expiry/revocation: the host supervisor observes loss of
   // authority and stops the whole unit. Await its receipt and discarded output.
   async quiesce(requestId) {
@@ -1559,7 +1559,7 @@ export class Workspace {
         this.store.assertClaim(requestId,claimId,subject,worker);
         const detail=redactOutput(String(reason)).slice(0,200);
         // A worker refusal already describes a skipped check unless a later check actually started.
-        const recent=this.store.db.prepare("SELECT type,reason FROM lifecycle_events WHERE request_id=? AND claim_id=? AND (type='check_started' OR (type='check_skipped' AND substr(reason,1,9)='check_id=')) ORDER BY id DESC LIMIT 1").get(requestId,claimId);
+        const recent=this.store.db.prepare("SELECT type,reason FROM lifecycle_events WHERE request_id=? AND claim_id=? AND (type='check_started' OR (type='check_skipped' AND substr(reason,1,9)='check_id=' AND reason NOT LIKE '%;check_busy')) ORDER BY id DESC LIMIT 1").get(requestId,claimId);
         if(recent?.type==='check_skipped') return;
         // A retried finish with a different reason must still be recorded.
         const last=this.store.db.prepare("SELECT reason FROM lifecycle_events WHERE request_id=? AND claim_id=? AND type='check_skipped' AND substr(reason,1,9)<>'check_id=' ORDER BY id DESC LIMIT 1").get(requestId,claimId);
@@ -1595,25 +1595,45 @@ export class Workspace {
       const invalidOwnerChecks=new Map();
       const checkId=this.finishCheckChoice(input.github_repo,dir,diff.paths,invalidOwnerChecks);
       if(!checkId) return skipped('no_default_check');
-      // One automatic attempt per diff: when that attempt ended without a completed result, a retried finish stores the report
-      // rather than start the same check again.
+      // A busy host never started the command. Reuse the automatic attempt only
+      // when its exact run (not any earlier manual or stale busy row) proves that.
       const attempt=`${requestId}:${claimId}:${diff.sha256}`;
-      if(this.autoChecked.has(attempt)) return skipped('auto_check_already_attempted');
-      this.autoChecked.add(attempt);
+      const recordedBusy=id=>id&&this.store.db.prepare("SELECT 1 FROM check_jobs WHERE id=? AND request_id=? AND claim_id=? AND diff_sha256=? AND status='busy' AND error='check_busy'").get(id,requestId,claimId,diff.sha256);
+      const prior=this.autoChecked.get(attempt);
+      if(prior?.inFlight) return {checks_pending:true,...(prior.checkRunId?{check_run_id:prior.checkRunId}:{})};
+      if(prior&&!recordedBusy(prior.checkRunId)) return skipped('auto_check_already_attempted');
+      const observed={inFlight:true,checkRunId:null};
+      this.autoChecked.set(attempt,observed);
       const unusable=result=>result?.status==='capability_not_available'||result?.skipped;
-      let ran=checkId, started;
-      // A test-file check that cannot run (its selection is refused, say) falls back to the default check once, so the change is still tested.
-      try { started=await start(checkId); }
-      catch(error) { if(checkId===CHECK_BEFORE_FINISH) throw error; started={skipped:true,reason:checkSkipReason(error)}; }
-      await settle();
-      // Earlier host refusals can mask the invalid-definition reason. The catalog still forbids replacement.
-      if(unusable(started)&&!invalidOwnerChecks.has(checkId)&&!started?.reason?.startsWith('owner_check_invalid:')&&checkId!==CHECK_BEFORE_FINISH&&availableChecks(input.github_repo,dir).includes(CHECK_BEFORE_FINISH)&&!covered()) {
-        ran=CHECK_BEFORE_FINISH;
-        started=await start(CHECK_BEFORE_FINISH);
+      const deferBusy=()=>{
+        this.autoChecked.delete(attempt);
+        return {checks_pending:true,reason:'check_busy',retryable:true,...(observed.checkRunId?{check_run_id:observed.checkRunId}:{})};
+      };
+      const busyAfter=async result=>{
+        observed.checkRunId=result?.check_run_id??null;
+        if(result?.status==='busy') return deferBusy();
         await settle();
-      }
-      if(unusable(started)) return skipped(`${ran}: ${started.reason??'refused'}`);
-      return {check_id:ran,started:started?.check_run_id??null};
+        // A bounded reply may have returned "running" even though its own row
+        // reached busy before this finish could take a snapshot.
+        return result?.status==='running'&&recordedBusy(observed.checkRunId)?deferBusy():null;
+      };
+      let ran=checkId, started;
+      try {
+        // A test-file check that cannot run falls back to the default once. Busy is not a refusal.
+        try { started=await start(checkId); }
+        catch(error) { if(checkId===CHECK_BEFORE_FINISH) throw error; started={skipped:true,reason:checkSkipReason(error)}; }
+        let deferred=await busyAfter(started);
+        if(deferred) return deferred;
+        // Earlier host refusals can mask the invalid-definition reason. The catalog still forbids replacement.
+        if(unusable(started)&&!invalidOwnerChecks.has(checkId)&&!started?.reason?.startsWith('owner_check_invalid:')&&checkId!==CHECK_BEFORE_FINISH&&availableChecks(input.github_repo,dir).includes(CHECK_BEFORE_FINISH)&&!covered()) {
+          ran=CHECK_BEFORE_FINISH;
+          started=await start(CHECK_BEFORE_FINISH);
+          deferred=await busyAfter(started);
+          if(deferred) return deferred;
+        }
+        if(unusable(started)) return skipped(`${ran}: ${started.reason??'refused'}`);
+        return {check_id:ran,started:started?.check_run_id??null};
+      } finally { observed.inFlight=false; }
     } catch(error) {
       if(error instanceof FinishCheckPending) {
         if(!deferPending) throw error;
@@ -1625,13 +1645,23 @@ export class Workspace {
       return skipped(checkSkipReason(error));
     }
   }
-  // Classify original output before redacting metadata and storing the row atomically;
-  // preview truncation must not discard skipped-segment metadata.
   recordHostBudgetBusy(hosted,{requestId,claimId,checkId,checkRunId}) {
     if(hosted.check_busy!==true) return null;
-    this.store.db.prepare("UPDATE check_jobs SET status='busy',error='check_busy',finished_at=? WHERE id=?").run(new Date().toISOString(),checkRunId);
-    return {id:checkRunId,check_run_id:checkRunId,request_id:requestId,claim_id:claimId,check_id:checkId,status:'busy',reason:'check_busy',retryable:true,busy_retries:hosted.busy_retries};
+    this.store.transaction(()=>{
+      const update=this.store.db.prepare("UPDATE check_jobs SET status='busy',error='check_busy',finished_at=? WHERE id=? AND request_id=? AND claim_id=? AND check_id=? AND status='running'")
+        .run(new Date().toISOString(),checkRunId,requestId,claimId,checkId);
+      if(!update.changes) {
+        const prior=this.store.db.prepare("SELECT 1 FROM check_jobs WHERE id=? AND request_id=? AND claim_id=? AND check_id=? AND status='busy' AND error='check_busy'").get(checkRunId,requestId,claimId,checkId);
+        if(!prior) throw new Error('check_busy_receipt_not_current');
+        return;
+      }
+      const [type,reason]=checkOutcome({id:checkRunId,check_id:checkId,status:'busy'});
+      this.store.lifecycle(requestId,type,'system',reason,{claim_id:claimId});
+    });
+    return withCheckBusy({id:checkRunId,check_run_id:checkRunId,request_id:requestId,claim_id:claimId,check_id:checkId,status:'busy',busy_retries:hosted.busy_retries});
   }
+  // Classify original output before redacting metadata and storing the row atomically;
+  // preview truncation must not discard skipped-segment metadata.
   recordCheckResult(result,output,checkedDiff=result.diff_sha256,connectionId=undefined) {
     const saved=redactOutput(withCheckCoverage(result,output.toString('utf8')));
     this.store.transaction(()=>{
@@ -1709,7 +1739,10 @@ export class Workspace {
     const {dir,input}=this.ensure(requestId,claimId,subject,true,worker);
     // A diff git cannot produce (an unreadable path) is reported as unavailable instead of failing the whole result.
     let diff,diffError=null;try{diff=this.diff(dir,input.base_sha,this.diffFilter(a.assignment),this.diffScope(a));}catch(error){if(error.outputViolation||error.scopeViolation) throw error;diffError=error.message;diff={patch:'',sha256:null,bytes:0,omissions:[],paths:[]};}
-    const checks=this.store.db.prepare('SELECT j.id check_run_id,j.status,j.check_id,CASE WHEN j.status=\'completed\' THEN COALESCE(r.diff_sha256,j.diff_sha256) ELSE j.diff_sha256 END diff_sha256,j.error,j.output_preview,r.phase,r.exit_code,r.timed_out,r.output_artifact_id,r.output_sha256,r.duration_ms,r.evidence FROM check_jobs j LEFT JOIN check_runs r ON r.id=j.id WHERE j.request_id=? ORDER BY j.started_at').all(requestId).map(withEvidence).map(check=>({...check,id:check.check_run_id,...(check.status==='busy'?{reason:'check_busy',retryable:true}:{}),applies_to_current_diff:diff.sha256!==null&&(check.evidence?check.evidence.input_diff_sha256:check.diff_sha256)===diff.sha256,matches_current_diff:diff.sha256!==null&&(check.evidence?check.evidence.input_diff_sha256:check.diff_sha256)===diff.sha256}));
+    const checks=this.store.db.prepare('SELECT j.id check_run_id,j.status,j.check_id,CASE WHEN j.status=\'completed\' THEN COALESCE(r.diff_sha256,j.diff_sha256) ELSE j.diff_sha256 END diff_sha256,j.error,j.output_preview,r.phase,r.exit_code,r.timed_out,r.output_artifact_id,r.output_sha256,r.duration_ms,r.evidence FROM check_jobs j LEFT JOIN check_runs r ON r.id=j.id WHERE j.request_id=? ORDER BY j.started_at').all(requestId).map(withEvidence).map(withCheckBusy).map(check=>{
+      const matches=check.status!=='busy'&&diff.sha256!==null&&(check.evidence?check.evidence.input_diff_sha256:check.diff_sha256)===diff.sha256;
+      return {...check,id:check.check_run_id,applies_to_current_diff:matches,matches_current_diff:matches};
+    });
     const checks_skipped=this.store.db.prepare("SELECT reason,at FROM lifecycle_events WHERE request_id=? AND claim_id=? AND type='check_skipped' ORDER BY id").all(requestId,claimId).map(({reason,at})=>({reason:redactOutput(String(reason).replace(/^check_id=[^;]*;/,'')).slice(0,200),at}));
     let display=redactSecrets(diff.patch).text;
     if(/^GIT binary patch$/m.test(diff.patch)) display='[binary diff withheld; owner patch required]';

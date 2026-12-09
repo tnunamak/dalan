@@ -13,6 +13,7 @@ import { detectCheck, availableChecks, normalizeCheck, ownerCheck } from '../src
 import { regressionTestRule, isTestScopePath, probePrerequisites, versionAtLeast } from '../src/check-readiness.mjs';
 import { HOST_BUDGET_CEILINGS, runHostBudget } from '../src/host-budget.mjs';
 import { Workspace as CheckWorkspace } from '../src/workspace.mjs';
+import { withCheckBusy } from '../src/lifecycle.mjs';
 
 const home=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-check-metadata-'));
 process.env.DOT_BRIDGE_CHECKS_FILE=path.join(home,'none.json');
@@ -64,17 +65,102 @@ try {
     assert.equal(hosted.stop.verified,false,'a contention message is not stop evidence');
     const db=new DatabaseSync(':memory:');
     t.after(()=>db.close());
-    db.exec("CREATE TABLE check_jobs(id TEXT PRIMARY KEY,status TEXT,error TEXT,finished_at TEXT); CREATE TABLE lifecycle_events(type TEXT); CREATE TABLE check_runs(id TEXT); INSERT INTO check_jobs(id,status) VALUES('fixture-check','running'); INSERT INTO lifecycle_events VALUES('check_started');");
-    const result=CheckWorkspace.prototype.recordHostBudgetBusy.call({store:{db}},hosted,{
-      requestId:'fixture-request',claimId:'fixture-claim',checkId:'default',checkRunId:'fixture-check',
-    });
+    db.exec(`CREATE TABLE check_jobs(id TEXT PRIMARY KEY,request_id TEXT,claim_id TEXT,check_id TEXT,status TEXT,error TEXT,finished_at TEXT);
+      CREATE TABLE lifecycle_events(type TEXT,reason TEXT); CREATE TABLE check_runs(id TEXT);
+      INSERT INTO check_jobs(id,request_id,claim_id,check_id,status) VALUES('fixture-check','fixture-request','fixture-claim','default','running');
+      INSERT INTO lifecycle_events(type) VALUES('check_started');`);
+    const store={db,transaction:fn=>{
+      db.exec('BEGIN');
+      try {const value=fn();db.exec('COMMIT');return value;}catch(error){db.exec('ROLLBACK');throw error;}
+    },lifecycle:(_request,type,_actor,reason)=>db.prepare("INSERT INTO lifecycle_events VALUES(?,?)").run(type,reason)};
+    const receipt={requestId:'fixture-request',claimId:'fixture-claim',checkId:'default',checkRunId:'fixture-check'};
+    const recordBusy=ids=>CheckWorkspace.prototype.recordHostBudgetBusy.call({store},hosted,ids);
+    assert.throws(()=>recordBusy({...receipt,claimId:'stale-claim'}),/check_busy_receipt_not_current/);
+    assert.equal(db.prepare('SELECT status FROM check_jobs').get().status,'running');
+    const result=recordBusy(receipt);
+    assert.deepEqual(recordBusy(receipt),result,'a replay of the same row does not add another terminal event');
     assert.equal(result.status,'busy');
     assert.equal(result.retryable,true);
     assert.equal(result.reason,'check_busy');
     assert.equal('exit_code' in result,false);
     assert.equal(db.prepare('SELECT status FROM check_jobs').get().status,'busy');
-    assert.equal(db.prepare("SELECT COUNT(*) AS count FROM lifecycle_events WHERE type='check_failed'").get().count,0);
+    assert.deepEqual(db.prepare('SELECT type,reason FROM lifecycle_events ORDER BY rowid').all().map(row=>({...row})),[
+      {type:'check_started',reason:null},{type:'check_skipped',reason:'check_id=default;check_run_id=fixture-check;check_busy'},
+    ]);
     assert.equal(db.prepare('SELECT COUNT(*) AS count FROM check_runs').get().count,0);
+    const row={status:'busy',check_run_id:'fixture-check'};
+    assert.deepEqual(withCheckBusy(row),{...row,reason:'check_busy',retryable:true});
+    const done={status:'completed',check_run_id:'fixture-done'};
+    assert.equal(withCheckBusy(done),done);
+  });
+
+  await test('automatic finish defers busy and retries only the automatic run bound to this claim and diff', async t => {
+    const db=new DatabaseSync(':memory:');
+    t.after(()=>db.close());
+    db.exec(`CREATE TABLE check_jobs(id TEXT PRIMARY KEY,request_id TEXT,claim_id TEXT,check_id TEXT,diff_sha256 TEXT,status TEXT,error TEXT,finished_at TEXT,started_at TEXT);
+      CREATE TABLE check_runs(id TEXT,phase TEXT); CREATE TABLE lifecycle_events(id INTEGER PRIMARY KEY,request_id TEXT,claim_id TEXT,type TEXT,reason TEXT);`);
+    const request='fixture-request',claim='fixture-claim',checkId='default',diff='fixture-diff';
+    const store={db,transaction:fn=>fn(),assertClaim:()=>{},
+      lifecycle:(id,type,_actor,reason,{claim_id})=>db.prepare('INSERT INTO lifecycle_events(request_id,claim_id,type,reason) VALUES(?,?,?,?)').run(id,claim_id,type,reason),
+      get:()=>({status:'claimed',execution:'host',assignment:{execution_scope:'implementation',inputs:[{github_repo:'fixture/repo'}]}}),
+    };
+    const { checkBeforeFinish,recordHostBudgetBusy }=CheckWorkspace.prototype;
+    const insert=(id,status='running',error=null,owner=claim)=>db.prepare("INSERT INTO check_jobs(id,request_id,claim_id,check_id,diff_sha256,status,error,started_at) VALUES(?,?,?,?,?,?,?,'fixture')").run(id,request,owner,checkId,diff,status,error);
+    const direct=(id)=>recordHostBudgetBusy.call({store},{check_busy:true},{requestId:request,claimId:claim,checkId,checkRunId:id});
+    const workspace=check=>({store,check,autoChecked:new Map(),activeChecks:new Set(),checkEffects:new Map(),
+      ensure:()=>({dir:'/fixture',input:{github_repo:'fixture/repo'}}),
+      diff:()=>({paths:['fixture.txt'],sha256:diff}),diffFilter:()=>null,diffScope:()=>null,finishCheckChoice:()=>checkId,
+    });
+    const finish=async(ws,options)=>checkBeforeFinish.call(ws,request,claim,'owner','dot',options);
+    const expected=id=>({checks_pending:true,reason:'check_busy',retryable:true,check_run_id:id});
+    let immediate=0;
+    const strict=workspace(()=>{if(++immediate===1){insert('strict-busy');return direct('strict-busy');}return {status:'completed',check_run_id:'strict-next'};});
+    assert.deepEqual(await finish(strict,{deferPending:false}),expected('strict-busy'));
+    assert.deepEqual(await finish(strict,{deferPending:false}),{check_id:checkId,started:'strict-next'});
+    assert.equal(immediate,2);
+
+    let attempts=0,settled;
+    const delayed=workspace(()=>{
+      if(++attempts>1)return {status:'completed',check_run_id:'after-delay'};
+      insert('delayed');
+      delayed.activeChecks.add(request);
+      delayed.checkEffects.set(request,new Promise(resolve=>{settled=resolve;}));
+      return {status:'running',check_run_id:'delayed'};
+    });
+    assert.deepEqual(await finish(delayed,{deferPending:true,waitMs:0}),{checks_pending:true,check_run_id:'delayed'});
+    const busy=direct('delayed');
+    delayed.checkEffects.delete(request);delayed.activeChecks.delete(request);settled(busy);
+    assert.deepEqual(await finish(delayed,{deferPending:true}),{check_id:checkId,started:'after-delay'});
+    assert.equal(attempts,2);
+
+    const settledBeforeRead=workspace(()=>{
+      insert('settled');direct('settled');
+      return {status:'running',check_run_id:'settled'};
+    });
+    assert.deepEqual(await finish(settledBeforeRead,{deferPending:true}),expected('settled'));
+
+    let failed=0;
+    const stale=workspace(()=>{failed++;insert('actual-failed','failed');return {status:'failed',check_run_id:'actual-failed'};});
+    assert.deepEqual(await finish(stale,{deferPending:true}),{check_id:checkId,started:'actual-failed'});
+    insert('manual-busy','busy','check_busy');insert('other-claim-busy','busy','check_busy','other-claim');
+    assert.equal(await finish(stale,{deferPending:true}),null);
+    assert.equal(failed,1,'neither a manual busy row nor one from another claim releases the failed automatic attempt');
+  });
+
+  await test('workspace results never advertise a busy row as evidence for the current diff', () => {
+    const rows=[
+      {check_run_id:'busy',status:'busy',diff_sha256:'current'},
+      {check_run_id:'complete',status:'completed',diff_sha256:'current'},
+    ];
+    const result=CheckWorkspace.prototype.result.call({
+      store:{mayAct:()=>true,get:()=>({status:'claimed',assignment:{inputs:[{github_repo:'fixture/repo'}]}}),
+        assertClaim:()=>{},db:{prepare:sql=>({all:()=>sql.includes('FROM check_jobs')?rows:[]})}},
+      ensure:()=>({dir:'/fixture',input:{base_sha:'fixture-base'}}),diffFilter:()=>null,diffScope:()=>null,
+      diff:()=>({patch:'',sha256:'current',bytes:0,omissions:[]}),availableChecksResponse:()=>({}),
+    },'request','claim','owner');
+    assert.deepEqual(result.checks.map(check=>[check.id,check.applies_to_current_diff,check.matches_current_diff,check.reason,check.retryable]),[
+      ['busy',false,false,'check_busy',true],['complete',true,true,undefined,undefined],
+    ]);
   });
 
   // npm: node runtime from engines, lockfile when npm ci is used, test paths from the script.
@@ -276,7 +362,7 @@ try {
           assertClaim:()=>{},
           lifecycle:(_id,type,_actor,reason)=>events.push([type,reason]),
         },
-        checkEffects:new Map(),activeChecks:new Set(),autoChecked:new Set(),
+        checkEffects:new Map(),activeChecks:new Set(),autoChecked:new Map(),
         ensure:()=>({dir,input}),diff:()=>({paths:['example.test.mjs'],sha256:'fixture-diff'}),
         diffFilter:()=>null,diffScope:()=>null,finishCheckChoice:Workspace.prototype.finishCheckChoice,
         check:(_id,_claim,_subject,id)=>{
