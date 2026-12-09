@@ -163,7 +163,9 @@ if(args.includes('inspect')||args.includes('read')) {
       const reply = json(replay);
       assert.equal(reply.revision, original.revision, 'replay returns the original receipt');
       const saved = JSON.parse(fs.readFileSync(path.join(receiptsDir, `${job.id}.answers/Q.json`)));
-      assert.equal(saved.expected_revision, savedRevision); assert.equal(saved.key, envelope.command_key); assert.equal(saved.text, 'JSON');
+      assert.equal(saved.expected_revision, savedRevision); assert.equal(saved.key, envelope.command_key);
+      assert.equal(saved.text_sha256, createHash('sha256').update('JSON').digest('hex'));
+      assert.equal(Object.hasOwn(saved, 'text'), false, 'committed journal retains no plaintext');
       assert.equal(saved.state, 'committed');
       assert.equal(revision(job.id), advanced, 'replay does not mutate the job');
     }, 'R5');

@@ -1308,9 +1308,11 @@ registerCase(48, async () => fixture(async f => {
   assert.equal(submissions, 1, 'restart did not create a second child job');
   assert.equal(answers.length, 1);
   const journal = JSON.parse(await readFile(join(f.home, 'state', 'answers', `${rid}.answers`, 'format.json'), 'utf8'));
-  assert.deepEqual({ job: journal.job, question_id: journal.question_id, key: journal.key, text: journal.text,
+  assert.equal(Object.hasOwn(journal, 'text'), false, 'a committed receipt does not retain the answer');
+  assert.deepEqual({ job: journal.job, question_id: journal.question_id, key: journal.key, text_sha256: journal.text_sha256,
     expected_revision: journal.expected_revision, state: journal.state },
-  { job: rid, question_id: 'format', key: 'answer:format', text: 'JSON', expected_revision: 7, state: 'committed' });
+  { job: rid, question_id: 'format', key: 'answer:format', text_sha256: createHash('sha256').update('JSON').digest('hex'),
+    expected_revision: 7, state: 'committed' });
 }));
 
 // D4: a lost answer receipt followed by a facade restart reuses the original keyed envelope byte for byte.
@@ -1358,8 +1360,9 @@ registerCase(49, async () => fixture(async f => {
   assert.equal((await bounded(resumed)).result.stopReason, 'end_turn');
   assert.equal(submissions, 1);
   const journal = JSON.parse(await readFile(join(f.home, 'state', 'answers', `${rid}.answers`, 'format.json'), 'utf8'));
-  assert.deepEqual({ text: journal.text, expected_revision: journal.expected_revision, state: journal.state },
-    { text: 'JSON', expected_revision: 7, state: 'committed' });
+  assert.equal(Object.hasOwn(journal, 'text'), false, 'after the exact retry settles, the receipt retains no answer');
+  assert.deepEqual({ text_sha256: journal.text_sha256, expected_revision: journal.expected_revision, state: journal.state },
+    { text_sha256: createHash('sha256').update('JSON').digest('hex'), expected_revision: 7, state: 'committed' });
 }));
 
 async function storedAdapterFixture(worker, test) {

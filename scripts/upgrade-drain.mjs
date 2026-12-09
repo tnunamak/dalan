@@ -83,7 +83,7 @@ async function main() {
     if(alreadyClosed)console.log('Admission was already quiesced; this drain leaves the gate as it is.');
     else gateClosed=true;
     const supportsPhases=['open','legacy','draining','sealing','sealed'].includes(initial?.phase);
-    const mode=supportsPhases&&!alreadyClosed?'drain':alreadyClosed&&supportsPhases?null:'on';
+    const mode=alreadyClosed?null:supportsPhases?'drain':'on';
     if(mode&&cli('quiesce',mode)?.on!==true)fail(`dalan quiesce ${mode} did not report the gate as closed.`);
     console.log('Admission is quiesced. Live leases survive a restart using the same database and are not waited on.');
     const names=gateCounters;

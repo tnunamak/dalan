@@ -2,10 +2,9 @@
 // are quiesced by the host; Node's path APIs do not provide portable unlinkat.
 import fs from 'node:fs';
 import path from 'node:path';
-import {journalPath} from './answer-journal.mjs';
+import {inspectJournalFile} from './answer-journal.mjs';
 
 const JOB = /^[-\w]{8,128}$/;
-const QUESTION = /^[A-Za-z0-9_.:-]{1,128}$/;
 const fail = code => { throw Object.assign(new Error(code), {code}); };
 const same = (a,b) => a.dev === b.dev && a.ino === b.ino;
 function directoryChain(value) {
@@ -17,12 +16,6 @@ function directoryChain(value) {
     if (stat.isSymbolicLink() || !stat.isDirectory()) fail('unsafe_directory');
   }
   return absolute;
-}
-function journalName(name, receiptsDir, job) {
-  if (!name.endsWith('.json')) return false;
-  let question;
-  try { question = decodeURIComponent(name.slice(0,-5)); } catch { return false; }
-  return QUESTION.test(question) && path.basename(journalPath(receiptsDir,job,question)) === name;
 }
 export function assertJournalAllowed(store, job) {
   // Retained tombstones remain authoritative even if other native rows are gone.
@@ -58,9 +51,7 @@ export function pruneExpiredAnswerJournals({store, receiptsDir}) {
       // staged writes, nested directories and symlinks preserve the whole entry.
       const names=fs.readdirSync(dir).sort();
       const entries=names.map(name=>{
-        if (!journalName(name,root,job)) fail('unexpected_journal_name');
-        const stat=fs.lstatSync(path.join(dir,name));
-        if (!stat.isFile() || stat.isSymbolicLink()) fail('unsafe_journal_entry');
+        const {stat}=inspectJournalFile(root,job,name);
         return {name,stat};
       });
       for (const {name,stat} of entries) {

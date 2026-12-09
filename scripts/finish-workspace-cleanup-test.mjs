@@ -48,12 +48,22 @@ fs.writeFileSync(path.join(config, 'workers.json'), JSON.stringify({ workers: { 
 const env = { ...process.env, HOME: home, DALAN_PORT: '0', DALAN_AUTH_MODE: 'oauth', DALAN_TEST_OAUTH: '1',
   DALAN_ENABLE_WORKSPACE: '1', DALAN_T3_DRY_RUN: '1', DALAN_WORKSPACE_ROOT: workRoot, DALAN_GITHUB_REPO_URL_EXAMPLE_HOWNER_SFIXTURE: repoDir };
 const server = spawn(process.execPath, ['src/server.mjs'], { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'] });
+let childClosed = false;
+const closed = new Promise(resolve => server.once('close', () => { childClosed = true; resolve(true); }));
+function waitForChildClose(ms) {
+  if (childClosed) return Promise.resolve(true);
+  const timeout = new AbortController();
+  return Promise.race([closed, deadline(ms, false, { signal: timeout.signal })])
+    .finally(() => timeout.abort());
+}
 let port = null, serverStderr = '';
 server.stdout.on('data', b => { port = portFromListeningBanner(String(b)) ?? port; });
 server.stderr.on('data', b => { serverStderr += b; process.stderr.write(b); });
 const dataDir = path.join(home, '.local/share/dot-bridge');
 const { DatabaseSync } = await import('node:sqlite');
 let db = null;
+let testFailure;
+let testFailed = false;
 try {
   const deadline = Date.now() + 20000;
   while (!port && server.exitCode === null && Date.now() < deadline) await sleep(50);
@@ -321,19 +331,24 @@ try {
     assert(errors.every(e => e.kind !== 'artifact_cleanup_error'), 'an integrity abort must not be logged as a per-row cleanup failure');
     console.log('PASS an active check defers removal to the sweep; a failed removal leaves the row and the sweep retries it');
   }
+} catch (error) {
+  testFailed = true;
+  testFailure = error;
+  throw error;
 } finally {
-  if (server.exitCode === null && server.signalCode === null) {
-    const stopped = new Promise(r => server.once('exit', r));
-    server.kill('SIGTERM');
-    const timeout = new AbortController();
-    try {
-      await Promise.race([stopped, deadline(5000, undefined, { signal: timeout.signal }).then(() => server.kill('SIGKILL'))]);
-    } finally {
-      timeout.abort();
-    }
+  if (!childClosed && server.exitCode === null && server.signalCode === null) server.kill('SIGTERM');
+  let stopped = await waitForChildClose(5000);
+  if (!stopped) {
+    if (server.exitCode === null && server.signalCode === null) server.kill('SIGKILL');
+    stopped = await waitForChildClose(5000);
   }
-  await new Promise(r => jwks.close(r));
+  await new Promise(r => { jwks.close(r); jwks.closeAllConnections?.(); });
   if (db) try { db.close(); } catch {}
+  if (!stopped) {
+    const cleanup = new Error(`fixture child close was not confirmed; scratch retained at ${home}`);
+    if (testFailed) throw new AggregateError([testFailure, cleanup], cleanup.message);
+    throw cleanup;
+  }
   for (const dir of [workRoot, home]) { try { spawnSync('chmod', ['-R', 'u+w', dir]); } catch {} }
   fs.rmSync(home, { recursive: true, force: true });
 }
