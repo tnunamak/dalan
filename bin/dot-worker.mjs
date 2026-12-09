@@ -78,12 +78,18 @@ const SUBMIT_FLAGS=['--stdin','--json','--review','--wait','--dry-run','--queue-
 const SUBMIT_VALUES=['--eligible','--policy','--file','--brief','--worker','--thread','--deliver','--timeout','--execution','--require-capability','--objective-key','--revision','--task-kind','--source','--revises','--follows','--sensitive-scope-override','--defer-if-queued','--producer-thread'];
 const SUBMIT_OPTIONS=[...SUBMIT_FLAGS,...SUBMIT_VALUES];
 const existingRequestId=/^[-\w]{8,128}$/;
-function refuseUnknownOptions(name,{flags=[],values=[],idFirst=false}) {
+// A single-dash request ID is positional; double-dash words are still options.
+const positionalRequestId=id=>id&&(!id.startsWith('-')||(!id.startsWith('--')&&existingRequestId.test(id)));
+function refuseUnknownOptions(name,{flags=[],values=[],requestId=false}) {
+  let id;
   for(let i=0;i<args.length;i++) {
-    if(values.includes(args[i])) { i++; continue; }
-    if(idFirst&&i===0&&existingRequestId.test(args[i])) continue;
-    if(args[i].startsWith('-')&&!flags.includes(args[i])) throw new Error(`${name}: unknown option ${JSON.stringify(args[i])}. See the options with: dalan ${name} --help`);
+    const arg=args[i];
+    if(values.includes(arg)) { i++; continue; }
+    if(flags.includes(arg)) continue;
+    if(requestId&&id===undefined&&positionalRequestId(arg)) { id=arg; continue; }
+    if(arg.startsWith('-')) throw new Error(`${name}: unknown option ${JSON.stringify(arg)}. See the options with: dalan ${name} --help`);
   }
+  return id;
 }
 // Whether a bridge listens on the admin socket. Only connects; sends nothing.
 function socketListening(file) {
@@ -742,7 +748,7 @@ async function main() {
       if(!json&&!waitOutput&&process.stdout.isTTY) { result=`Request ID: ${id}${briefGiven?`\nSend your worker: ${workerPrompt(id)}`:''}`; plainOutput=true; endNote=endNote.split('\n').filter(l=>!l.startsWith('Request ID: ')&&!l.startsWith('Send your worker: ')).join('\n'); }
       break;
     }
-    case 'get': { refuseUnknownOptions('get',{flags:['--json','--peek'],idFirst:true}); const id=args[0]; if(!id||id.startsWith('--')) throw Object.assign(new Error(`get needs a request ID: ${cli} get REQUEST_ID (list your jobs with: ${cli} inbox --all)`),{fix:[findRecentJobs()]}); const headers=getReadHeaders(id); result=await request('/get?id='+encodeURIComponent(id)+(headers['x-operator-key']||args.includes('--peek')?'&peek=1':''),'GET',null,headers); if(!id.startsWith('msg_')) indexArtifacts(id,result);
+    case 'get': { const id=refuseUnknownOptions('get',{flags:['--json','--peek'],requestId:true}); if(!id) throw Object.assign(new Error(`get needs a request ID: ${cli} get REQUEST_ID (list your jobs with: ${cli} inbox --all)`),{fix:[findRecentJobs()]}); const headers=getReadHeaders(id); result=await request('/get?id='+encodeURIComponent(id)+(headers['x-operator-key']||args.includes('--peek')?'&peek=1':''),'GET',null,headers); if(!id.startsWith('msg_')) indexArtifacts(id,result);
       // Human mode: one extra line on stderr so stdout stays the JSON document.
       if(!json&&result?.claim?.activity) { const a=result.claim.activity, age=a.last_tool_at?Math.max(0,Math.round((Date.now()-Date.parse(a.last_tool_at))/1000)):null;
         console.error(`worker activity: ${a.tool_calls} call${a.tool_calls===1?'':'s'}${a.last_tool?`, last ${a.last_tool} at ${a.last_tool_at.slice(11,19)}Z (${age<90?age+'s':age<5400?Math.round(age/60)+'m':Math.round(age/3600)+'h'} ago)`:''}${a.first_workspace_tool_at?'':', no workspace tool'}${a.last_tool_error?`, last error: ${a.last_tool_error}`:''}`); }
@@ -845,14 +851,14 @@ async function main() {
       break;
     }
     case 'inbox': { result=await inbox(); if(!json) { result='marked' in result?`marked ${result.marked} read${result.unknown?` (${result.unknown.length} not owned: ${result.unknown.join(', ')})`:''}`:formatInbox(result); plainOutput=true; } break; }
-    case 'wait': { refuseUnknownOptions('wait',{flags:['--json','--drained'],values:['--timeout','--producer-thread','--max-claimed','--max-queued'],idFirst:true});
+    case 'wait': { const id=refuseUnknownOptions('wait',{flags:['--json','--drained'],values:['--timeout','--producer-thread','--max-claimed','--max-queued'],requestId:true});
       if(!args.includes('--drained')) {
         for(const flag of ['--producer-thread','--max-claimed','--max-queued'])
           if(args.includes(flag)) throw new Error(`${flag} needs --drained`);
       }
       if(args.includes('--drained')) { result=await waitDrained(); waitOutput=true; process.exitCode=drainedExitCodes[result.status]; break; }
-      const id=args[0]; if(!id||id.startsWith('--')) throw Object.assign(new Error(`wait needs a request ID: ${cli} wait REQUEST_ID (list your jobs with: ${cli} inbox --all)`),{fix:[findRecentJobs()]}); result=await waitForAssignment(id,option('--timeout')); indexArtifacts(id,result); waitOutput=true; process.exitCode=waitExitCode(result.status); if(!json&&process.stdout.isTTY) { result=formatWaitLine(result,{id,cli,seconds:option('--timeout')===null?300:Number(option('--timeout'))}); plainOutput=true; } else if(!json) waitTimeoutNote(id,result); break; }
-    case 'note': { if(args.some(a=>a.startsWith('-')&&a!=='--json')) throw new Error('note accepts only --json as an option'); const [id,...parts]=args.filter(a=>a!=='--json'),text=parts.join(' '); if(!id||!text) throw new Error('note requires request id and text'); result=await request('/note','POST',{id,text},{'x-owner-capability':receipt(id).token}); break; }
+      if(!id) throw Object.assign(new Error(`wait needs a request ID: ${cli} wait REQUEST_ID (list your jobs with: ${cli} inbox --all)`),{fix:[findRecentJobs()]}); result=await waitForAssignment(id,option('--timeout')); indexArtifacts(id,result); waitOutput=true; process.exitCode=waitExitCode(result.status); if(!json&&process.stdout.isTTY) { result=formatWaitLine(result,{id,cli,seconds:option('--timeout')===null?300:Number(option('--timeout'))}); plainOutput=true; } else if(!json) waitTimeoutNote(id,result); break; }
+    case 'note': { const [id,...parts]=args.filter(a=>a!=='--json'); if((id&&!positionalRequestId(id))||parts.some(a=>a.startsWith('-'))) throw new Error('note accepts only --json as an option'); const text=parts.join(' '); if(!id||!text) throw new Error('note requires request id and text'); result=await request('/note','POST',{id,text},{'x-owner-capability':receipt(id).token}); break; }
     case 'questions': { const ids=args.filter(a=>a!=='--json');if(ids.length!==1||!existingRequestId.test(ids[0])) throw new Error('questions requires one request id (optional --json)');result=await request('/questions?id='+encodeURIComponent(ids[0]),'GET',null,{'x-owner-capability':receipt(ids[0]).token});break; }
     case 'answer': {
       if(args.some((a,i)=>a.startsWith('-')&&!['--json','--stdin'].includes(a)&&!(i===0&&existingRequestId.test(a)))) throw new Error('answer accepts only --json and --stdin as options');
@@ -923,10 +929,10 @@ async function main() {
       break;
     }
     case 'claims': { if(args.some(a=>a!=='--json')) throw new Error('claims accepts only --json'); result=await request('/claims','GET',null,{'x-operator-key':operator()}); break; }
-    case 'abandon': { const id=args[0]; if(!id||id.startsWith('-')) throw new Error('abandon requires request id'); if(args.includes('--reason')&&!option('--reason')) throw new Error('--reason requires text'); result=await request('/abandon','POST',{id,...(args.includes('--reason')?{reason:option('--reason')}:{})},{'x-operator-key':operator()}); break; }
+    case 'abandon': { const id=args[0]; if(!positionalRequestId(id)) throw new Error('abandon requires request id'); if(args.includes('--reason')&&!option('--reason')) throw new Error('--reason requires text'); result=await request('/abandon','POST',{id,...(args.includes('--reason')?{reason:option('--reason')}:{})},{'x-operator-key':operator()}); break; }
     case 'accept': case 'reject': { const id=args[0]; if(!id||!existingRequestId.test(id)) throw new Error(`${command} requires request id`); if(args.includes('--note')&&!option('--note')) throw new Error('--note requires text'); result=await request(`/${command}`,'POST',{id,...(args.includes('--note')?{note:option('--note')}:{})},{'x-owner-capability':receipt(id).token}); break; }
     case 'decide': {
-      const [id,decision]=args; if(!id||id.startsWith('-')||!decision||decision.startsWith('-')) throw new Error(`decide requires ID and one of ${decideWords}`);
+      const [id,decision]=args; if(!positionalRequestId(id)||!decision||decision.startsWith('-')) throw new Error(`decide requires ID and one of ${decideWords}`);
       if(!decideWords.split('|').includes(decision)) throw new Error(`unknown decision '${decision}': use ${decideWords}`);
       if(args.includes('--note')&&!option('--note')) throw new Error('--note requires text');
       result=await request('/decide','POST',{id,decision,...(args.includes('--note')?{note:option('--note')}:{})},{'x-owner-capability':receipt(id).token});
@@ -1054,7 +1060,7 @@ async function main() {
       else if(!json) { const {files}=result; result=`applied ${files.length} file${files.length===1?'':'s'} in ${dir}; recorded decision applied for ${id}\n${files.map(f=>'  '+f).join('\n')}`; plainOutput=true; }
       break;
     }
-    case 'integrate': { const id=args[0]; if(!id||id.startsWith('-')) throw new Error('integrate requires request id'); result=await request('/lifecycle','POST',{id,type:'integrated',...(option('--reason')?{reason:option('--reason')}:{})},{'x-operator-key':operator()}); break; }
+    case 'integrate': { const id=args[0]; if(!positionalRequestId(id)) throw new Error('integrate requires request id'); result=await request('/lifecycle','POST',{id,type:'integrated',...(option('--reason')?{reason:option('--reason')}:{})},{'x-operator-key':operator()}); break; }
     case 'metrics': {
       if(args.some((a,i)=>a.startsWith('--')&&!['--json','--since'].includes(a)&&args[i-1]!=='--since')) throw new Error('metrics accepts only --since RFC3339 and --json');
       if(args.includes('--since')&&!option('--since')) throw new Error('--since requires an RFC 3339 time');

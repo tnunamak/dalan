@@ -38,6 +38,16 @@ test('an existing broken install cannot silently fall back to the invoking CLI',
   assert.throws(()=>select(['status']),/DALAN_NO_FOLLOW=1/,'the refusal names the escape hatch');
   for(const argv of [['--help'],['-h'],['help'],['--version'],['-v'],['doctor'],['service','status'],['setup']])
     assert.equal(select(argv),null,`repair command runs this copy despite the broken pointer: ${argv.join(' ')}`);
+  for(const argv of [['submit','--help'],['submit','-h'],['submit','--json','--help']]) {
+    assert.equal(select(argv),null,`recognized command help works with a broken pointer: ${argv.join(' ')}`);
+    const run=spawnSync(process.execPath,['bin/dalan.mjs',...argv],
+      {env:{...process.env,DALAN_HOME:home,DALAN_FOLLOWED:'0',DALAN_NO_FOLLOW:'0'},encoding:'utf8'});
+    assert.equal(run.status,0,run.stderr);
+    assert.match(run.stdout,/dalan submit/);
+    assert.equal(run.stderr,'');
+  }
+  for(const argv of [['note','-fixture-id','text','--help'],['submit','--brief','-h'],['unknown-command','--help']])
+    assert.throws(()=>select(argv),{code:'DALAN_CURRENT_UNAVAILABLE'},`not a recognized help request: ${argv.join(' ')}`);
   assert.equal(select(['--home',home]),null,'an explicit home keeps its existing semantics');
   assert.equal(select([], {DALAN_FOLLOWED:'1'}),null,'the followed CLI does not recurse');
   assert.equal(select([], {DALAN_NO_FOLLOW:'1'}),null,'the explicit local CLI mode is unchanged');
