@@ -54,7 +54,8 @@ test('the disabled host gate is isolated from policy reads without permitting a 
   t.after(()=>fs.rmSync(home,{force:true,recursive:true}));
   const config=path.join(home,'.config','dot-bridge');
   fs.mkdirSync(config,{recursive:true});
-  fs.writeFileSync(path.join(config,'submission-policy.json'),'{bad', {mode:0o600});
+  const policy=path.join(config,'submission-policy.json');
+  fs.writeFileSync(policy,'{bad', {mode:0o600});
   const env={...process.env,HOME:home,USERPROFILE:home,DALAN_HOME:home,XDG_CONFIG_HOME:path.join(home,'.config')};
   const program=`import {hostCheckRefusal} from './src/host-execution-policy.mjs'; console.log(hostCheckRefusal({}));`;
   const refusal = setting => spawnSync(process.execPath,['--input-type=module','-e',program],
@@ -68,4 +69,9 @@ test('the disabled host gate is isolated from policy reads without permitting a 
     {cwd,encoding:'utf8',env:{...env,DALAN_HOST_CHECKS:'1'}});
   assert.equal(fixture.status,77,fixture.stderr);
   assert.match(fixture.stdout,/sensitive_policy_unavailable/);
+  fs.writeFileSync(policy,JSON.stringify({version:1,sensitive_paths:['plans/pricing.csv']}));
+  fs.chmodSync(policy,0o644);
+  const insecure=refusal('1');
+  assert.equal(insecure.status,0,insecure.stderr);
+  assert.match(insecure.stdout,/^sensitive_policy_unavailable:/);
 });

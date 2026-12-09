@@ -188,7 +188,7 @@ export async function inspectMetadata(threadId, invoke=callT3, options) {
   try { return await invoke(['threads','inspect','--thread',threadId],'',options); }
   catch(error) {
     if(error?.code==='DALAN_T3_TIMEOUT'||error?.t3ErrorCode==='ETIMEDOUT')
-      throw Object.assign(new Error('T3 thread metadata lookup timed out; the destination was not verified.',{cause:error}),{code:'t3_metadata_timeout'});
+      throw Object.assign(new Error('T3 thread metadata lookup timed out; the destination was not verified.',{cause:error}),{code:'t3_metadata_timeout',destinationMetadataTimeout:true});
     throw new Error('T3 metadata lookup requires supported threads inspect: '+safeDiagnostic(error.message,2000),{cause:error});
   }
 }

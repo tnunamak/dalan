@@ -5,6 +5,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
+import { EventEmitter } from 'node:events';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -57,6 +58,26 @@ const freePort = reservedPort;
 
 async function eventReceiver({ holdVerification = false } = {}) {
   const events = [];
+  const delivered = new EventEmitter();
+  function waitForEvent(requestId, timeoutMs = 5_000) {
+    if (events.includes(requestId)) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      function cleanup() {
+        clearTimeout(timeout);
+        delivered.off('assignment', onEvent);
+      }
+      function onEvent(id) {
+        if (id !== requestId) return;
+        cleanup();
+        resolve();
+      }
+      const timeout = setTimeout(() => {
+        cleanup();
+        reject(new Error('re-registered receiver did not receive the queued assignment wake'));
+      }, timeoutMs);
+      delivered.on('assignment', onEvent);
+    });
+  }
   let announceVerification, releaseVerification;
   const verificationSeen = new Promise(resolve => { announceVerification = resolve; });
   const verificationGate = new Promise(resolve => { releaseVerification = resolve; });
@@ -68,11 +89,13 @@ async function eventReceiver({ holdVerification = false } = {}) {
       if (holdVerification) await verificationGate;
       return res.end(JSON.stringify({ challenge: message.challenge }));
     }
-    events.push(message.data?.request_id ?? null);
+    const requestId = message.data?.request_id ?? null;
+    events.push(requestId);
+    delivered.emit('assignment', requestId);
     res.end('ok');
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  return { server, events, verificationSeen, releaseVerification, url: `http://127.0.0.1:${server.address().port}/events`, close: () => new Promise(resolve => server.close(resolve)) };
+  return { server, events, waitForEvent, verificationSeen, releaseVerification, url: `http://127.0.0.1:${server.address().port}/events`, close: () => new Promise(resolve => server.close(resolve)) };
 }
 // A raw request: lets a test set the Host header (fetch forbids it).
 function raw(port, { path: p, method = 'GET', headers = {}, body }) {
@@ -1475,8 +1498,7 @@ try {
       assert.equal(recovered.status, 200, 'new connection could not re-register the same receiver');
       assert.equal(recovered.body.result.id, subscriptionId, 're-registration changed the stable subscription ID');
       assert.equal(bridge.bridgeDb('SELECT state FROM subscriptions WHERE id=?', subscriptionId)[0].state, 'active');
-      for (let i = 0; i < 50 && !receiver.events.includes(request); i++) await sleep(100);
-      assert.ok(receiver.events.includes(request), 're-registered receiver did not receive the queued assignment wake');
+      await receiver.waitForEvent(request);
       assert.equal((await bridge.rpc(oldConnection.access, 'tools/list')).status, 401, 're-registration revived the replaced connection');
     } finally { await bridge.stop(); await receiver.close(); }
   });

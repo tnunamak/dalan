@@ -80,7 +80,7 @@ test('owner-prepared dependencies are the only mounted dependency input', {skip:
       try {
         const run=await runHostBudget({dir:source,budgets:budget,enabled:true,sourceExemptions:[overlay],onStarted:()=>{started=true;},phases:check('process.exit(9)')});
         assert.equal(run.exit.code,125,JSON.stringify(run));assert.equal(run.stop.verified,true);
-        assert.match(run.error,/copied dependency inputs changed/);assert.equal(started,false);assert.deepEqual(run.phases,[]);
+        assert.equal(run.error,'host preparation failed: dependency input verification');assert.equal(changed,true);assert.equal(started,false);assert.deepEqual(run.phases,[]);
       } finally {writeJSON(path.join(source,'package-lock.json'),lock);}
     });
     await t.test('receipt directory cannot be a parent of the dependency tree',async()=>{

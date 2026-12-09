@@ -4,7 +4,6 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {spawn,spawnSync} from 'node:child_process';
-import {performance} from 'node:perf_hooks';
 
 // Contract: `scripts/upgrade-drain.mjs --until-quiescent` is the restart-without-drain mode. It closes the admission gate
 // (`dalan quiesce on`), waits only until no admitted RPC, delivery or unverified host check remains, and does NOT wait for live
@@ -338,9 +337,32 @@ test('SIGTERM while busy preserves an operator-owned quiesce gate', {timeout:15_
       calls(root).filter(call=>call==='quiesce status').length>=3;
     // The first status saw the existing gate. A third invocation proves the
     // second (busy) response already returned and the child continued polling.
-    const deadline=performance.now()+8_000;
-    while(!settled&&!inheritedBusy()&&performance.now()<deadline)await new Promise(r=>setTimeout(r,20));
-    assert.ok(!settled&&inheritedBusy(),'no inherited gate plus completed busy poll: '+out+err);
+    let notifyReady, failReadiness;
+    const readiness=new Promise((resolve,reject)=>{notifyReady=resolve;failReadiness=reject;});
+    const checkReady=()=>{
+      try { if(inheritedBusy())notifyReady(true); }
+      catch(error){ failReadiness(error); }
+    };
+    // Watch the directory so this also observes calls.log being created. Both
+    // notifications are needed: either stdout or the log can become ready first.
+    const watcher=fs.watch(root,(_event,file)=>{
+      if(file==null||file==='calls.log')checkReady();
+    });
+    watcher.on('error',failReadiness);
+    drain.stdout.on('data',checkReady);
+    const watchdog=setTimeout(()=>notifyReady(false),8_000);
+    let ready;
+    try {
+      // Recheck only after subscribing, covering changes that already happened.
+      checkReady();
+      ready=await Promise.race([readiness,done.then(()=>false)]);
+    } finally {
+      clearTimeout(watchdog);
+      drain.stdout.off('data',checkReady);
+      watcher.off('error',failReadiness);
+      watcher.close();
+    }
+    assert.ok(ready&&!settled,'no inherited gate plus completed busy poll: '+out+err);
     assert.equal(drain.kill('SIGTERM'),true);
     let timeout;
     const signalDeadline=new Promise((_,reject)=>{

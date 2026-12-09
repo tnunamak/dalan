@@ -466,7 +466,6 @@
   "node --test scripts/ack-ledger-concurrent-test.mjs",
   "node scripts/design-docs-test.mjs",
   "node --test src/get-summary-revisions.test.mjs",
-  "node --test src/blocked-build-keeps-patch.test.mjs",
   "node --test src/h0383-defect.test.mjs",
   "node scripts/host-neutrality-test.mjs",
   "node scripts/catalog-switch-inventory-test.mjs",
@@ -531,5 +530,19 @@
   "node --test src/standing-worker-prompt.test.mjs",
   "node scripts/w1-question-route-test.mjs",
   "node --test src/blocked-build-keeps-patch.test.mjs",
-  "node --test src/continuing-refusal-detail.test.mjs"
+  "node --test src/continuing-refusal-detail.test.mjs",
+  "node --test scripts/answer-journal-io-test.mjs",
+  "node --test scripts/disposable-native-bridge.test.mjs",
+  "node --test scripts/host-budget-callbacks.test.mjs",
+  "node --test scripts/native-amp-qualification.test.mjs",
+  "node --test scripts/native-copilot-qualification.test.mjs",
+  "node --test scripts/native-gemini-qualification.test.mjs",
+  "node --test scripts/native-opencode-qualification.test.mjs",
+  "node --test scripts/native-pi-qualification.test.mjs",
+  "node --test scripts/t3-held-and-privacy-test.mjs",
+  "node --test scripts/tree-digest-deadline-test.mjs",
+  "node --test scripts/whole-repo-read-scope-test.mjs",
+  "node --test src/claim-denial-clause-regression.test.mjs",
+  "node --test src/flexible-pull-capacity.test.mjs",
+  "node --test src/requester-transport-receipt.test.mjs"
 ]

@@ -22,12 +22,12 @@ try {
     JSON.stringify({at,kind:'submit_dry_run',request_id:'preview',verdict:'admissible'})];
   rows.push(JSON.stringify({at:'not-a-time',kind:'submit_rejected',status:400,request_id:'bad-time',reason_codes:['unknown_scope_path']}));
   const m=measureRefusals(rows,{sinceMs:0,untilMs:Date.parse(at)+1,storedIds:new Set(['retry-a'])});
-  assert.equal(m.refusal_events,7); assert.equal(m.request_id_retry_groups,6); assert.equal(m.request_id_proxy_preventable_groups,3);
+  assert.equal(m.refusal_events,7); assert.equal(m.request_id_retry_groups,6); assert.equal(m.request_id_proxy_preventable_groups,2);
   assert.equal(m.declared_objective_cohorts.groups,1); assert.equal(m.declared_objective_cohorts.preventable_events,2); assert.equal(m.declared_objective_cohorts.missing_objective_tuple_events,5);
   assert.deepEqual(m.deduplicated_intent_denominator,{value:null,status:'unknown',missing_binding_events:7,reason:'no authenticated binding establishes that separate requests share one user intent; source and producer labels are not identity'});
-  assert.equal(m.explicit_typed_policy_denial_events,1); assert.equal(m.deferred_events,1); assert.equal(m.unknown_or_unmapped_events,1);
+  assert.equal(m.explicit_typed_policy_denial_events,1); assert.equal(m.deferred_events,1); assert.equal(m.unknown_or_unmapped_events,2);
   assert.equal(m.post_expansion_overflow.reasons,1); assert.equal(m.post_expansion_overflow.events_with_expanded_byte_counts,0); assert.equal(m.transport_events,1); assert.equal(m.dry_run_events,1); assert.equal(m.per_attempt_submit_response_latency_ms.samples,5); assert.equal(m.per_attempt_submit_response_latency_ms.missing,2);
-  assert.equal(m.request_id_proxy_later_stored,1); assert.ok(m.legacy_keyword_guesses.unknown_scope_path>=1); assert.equal(m.missing_timestamp_events,1);
+  assert.equal(m.request_id_proxy_later_stored,1); assert.equal(m.legacy_keyword_guesses.unknown_scope_path,1); assert.equal(m.by_code.unknown_scope_path,2); assert.equal(m.missing_timestamp_events,1);
   const digest=s=>createHash('sha256').update(s).digest('hex');
   const mixed=measureRefusals([rows[0],line({request_id:'hashed-labels',reason_codes:['unknown_scope_path'],task_kind:'review',objective_key_sha256:digest('o1'),revision_sha256:digest('r1')})]);
   assert.equal(mixed.declared_objective_cohorts.groups,1,'digest logs and legacy labels preserve the same declared cohort');
