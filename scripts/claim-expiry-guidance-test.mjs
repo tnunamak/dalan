@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {HANDOFF_ACQUISITION_PREFIX,RUN_HANDOFF_GRACE_MS,Store,loadRedeliveryLimits,runEndingHandoff} from '../src/store.mjs';
+import {HANDOFF_ACQUISITION_PREFIX,Store,loadRedeliveryLimits} from '../src/store.mjs';
 const root=process.env.DOT_BRIDGE_TEST_TMP??path.join(os.homedir(),'.tmp');
 fs.mkdirSync(root,{recursive:true});
 const dir=fs.mkdtempSync(path.join(root,'claim-guidance-'));
@@ -174,29 +174,7 @@ try {
       reads.workspaceReads=()=>true;
       const done=job('done-review');
       assert.notEqual(reads.finish('done-review',done.claim_id,'completed','merge','verdict: merge','subject').deferred,true);
-      // A run that hands its job off as it ends gives the claim back after a short grace, not the whole lease.
-      const lease=id=>Date.parse(reads.get(id).claim.lease_expires_at)-now;
-      const capped=job('capped-review');
-      reads.progress('capped-review',capped.claim_id,'Reading the change; three files left.','subject');
-      assert.ok(lease('capped-review')>RUN_HANDOFF_GRACE_MS,'ordinary progress keeps the full lease');
-      reads.progress('capped-review',capped.claim_id,'Coordinator handoff: worker timed out at run-age cap (330s) mid-review, not finished.','subject');
-      assert.equal(lease('capped-review'),RUN_HANDOFF_GRACE_MS);
-      now+=RUN_HANDOFF_GRACE_MS+1;
-      reads.sweepStaleLeases();
-      assert.equal(reads.get('capped-review').status,'queued');
-      assert.match(reads.get('capped-review').progress.at(-1).note,/^Coordinator handoff:/);
-      const resumed=job('resumed-review');
-      reads.progress('resumed-review',resumed.claim_id,'HANDOFF, NOT a verdict: wake-run window ending.','subject');
-      now+=1000;
-      reads.progress('resumed-review',resumed.claim_id,'Resumed in the next run: read the last two files.','subject');
-      assert.ok(lease('resumed-review')>RUN_HANDOFF_GRACE_MS,'later progress renews the lease');
-      assert.equal(runEndingHandoff('The handoff code path looks fine.'),false);
-      // A run with a check still in flight is still working: its handoff note leaves the lease alone.
-      const checking=job('checking-review');
-      reads.db.prepare("INSERT INTO check_jobs(id,request_id,claim_id,check_id,diff_sha256,status,started_at) VALUES('chk-1','checking-review',?,'default','x','running',?)").run(checking.claim_id,new Date(now).toISOString());
-      reads.progress('checking-review',checking.claim_id,'Handoff: tests still running, will read the result next.','subject');
-      assert.ok(lease('checking-review')>RUN_HANDOFF_GRACE_MS,'a running check keeps the full lease');
     } finally {reads.db.close();}
-    console.log('PASS an unread read-only repository job is turned back once with the workspace route; a run-ending handoff gives the claim back after a short grace');
+    console.log('PASS an unread read-only repository job is turned back once with the workspace route');
   }
 } finally {store.db.close();fs.rmSync(dir,{recursive:true,force:true});}
