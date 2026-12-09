@@ -13,6 +13,7 @@ import { defaultPath } from '../src/paths.mjs';
 import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
 import { parseWorkers } from '../src/workers.mjs';
 import { HANDOFF_ACQUISITION_PREFIX, pausedClaimMessage, Store } from '../src/store.mjs';
+import { Workspace } from '../src/workspace.mjs';
 
 const repo = path.resolve(new URL('..', import.meta.url).pathname);
 const root = process.env.DOT_BRIDGE_TEST_TMP || path.join(os.homedir(), '.tmp');
@@ -259,6 +260,62 @@ for(const [configured,global,expected] of [[900000,1200000,900000],[undefined,12
     now=store.startedMs+90000;
     assert.deepEqual(store.sweepStaleLeases(20,{handoffsOnly:true,worker}),[idle.request_id]);
     assert.equal(count(idle.request_id),0);
+  } finally {store.db.close();}
+}
+
+// Workspace housekeeping can outlast the start window. Hold it without a timer, then move the store clock.
+{
+  const worker='alpha',subject='local-principal';
+  const workers=parseWorkers({workers:{[worker]:{connections:[{issuer:'issuer',subject,client_id:'fixture'}]}}});
+  let now=Date.parse('2026-11-27T00:00:00Z');
+  const store=new Store(':memory:',{now:()=>now,workers,limits:{leaseMs:600000}});
+  const workspace=Object.assign(Object.create(Workspace.prototype),{store,activeChecks:new Set()});
+  const patch='diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-before\n+after\n';
+  const hold=(id,scope_paths=['README.md'])=>{
+    const job={...assignment(id),inputs:[{github_repo:'fixture/repo',base_sha:'a'.repeat(40)}],execution_scope:'implementation',scope_paths};
+    store.submit(job,{mode:'none'},null,'owner',false,null,'normal',null,job,null,worker,'host');
+    return store.claim(id,'fixture-holder',subject,8,null,worker,HANDOFF_ACQUISITION_PREFIX+id,600000,null,null,null,null,90000);
+  };
+  const started=id=>store.db.prepare("SELECT count(*) n FROM lifecycle_events WHERE request_id=? AND type='work_started'").get(id).n;
+  const original=workspace.handoffMutationAdmitted.bind(workspace);
+  // Exercise the same start boundary for a check with an admitted policy decision, without running a host binary or check.
+  workspace.handoffMutationAdmitted=(job,operation)=>operation.checkId==='fixture-check'||original(job,operation);
+  try {
+    for(const [key,operation] of [['patch',{patch}],['check',{checkId:'fixture-check'}]]) {
+      const granted=hold('req_preparation_'+key,key==='check'?['.']:['README.md']);
+      const entered=Promise.withResolvers(),release=Promise.withResolvers();
+      workspace.makeRoom=async id=>{entered.resolve(id);await release.promise;};
+      const preparation=workspace.prepareMutation(granted.request_id,granted.claim_id,subject,worker,null,operation);
+      try {
+        assert.equal(await entered.promise,granted.request_id);
+        now+=91000;
+        assert.equal(store.assertClaim(granted.request_id,granted.claim_id,subject,worker).claim_id,granted.claim_id);
+        assert.equal(started(granted.request_id),1);
+      } finally {
+        release.resolve();
+        await preparation;
+      }
+    }
+    workspace.makeRoom=async()=>{};
+    const invalid=hold('req_preparation_invalid');
+    for(const [caller,claimId,connection,operation] of [
+      [subject,invalid.claim_id,null,{patch:'not a patch'}],
+      [subject,invalid.claim_id,null,{patch:patch.replace('@@ -1 +1 @@','@@ broken @@')}],
+      [subject,invalid.claim_id,null,{patch:patch.split('@@')[0]}],
+      [subject,invalid.claim_id,null,{patch:patch.replaceAll('README.md','elsewhere.md')}],
+      [subject,invalid.claim_id,null,{checkId:'not-allowlisted'}],
+      ['different-subject',invalid.claim_id,null,{patch}],
+      [subject,'claim_different',null,{patch}],
+    ]) {
+      await workspace.prepareMutation(invalid.request_id,claimId,caller,worker,connection,operation);
+      assert.equal(started(invalid.request_id),0);
+    }
+    await assert.rejects(workspace.prepareMutation(invalid.request_id,invalid.claim_id,subject,worker,'other-connection',{patch}),/connection_not_live/);
+    assert.equal(started(invalid.request_id),0);
+    now+=91000;
+    await workspace.prepareMutation(invalid.request_id,invalid.claim_id,subject,worker,null,{patch});
+    assert.equal(started(invalid.request_id),0);
+    assert.throws(()=>store.assertClaim(invalid.request_id,invalid.claim_id,subject,worker),/lease_expired/);
   } finally {store.db.close();}
 }
 

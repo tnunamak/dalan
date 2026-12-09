@@ -704,6 +704,58 @@ export class Workspace {
     for(const name of names) { if(!name.startsWith('digest-')) continue;const full=path.join(dir,name);try{if(Date.now()-fs.statSync(full).mtimeMs>=maxAgeMs){fs.rmSync(full,{recursive:true,force:true});removed++;}}catch{} }
     return removed;
   }
+  // Admit only a valid attempt by the exact live holder before any housekeeping or checkout.
+  // The working lease says preparation began; it does not authorize a patch or check to run.
+  // The original checkout-dependent validation and commit/launch fences still apply below.
+  async prepareMutation(requestId,claimId,subject,worker,connectionId,operation) {
+    const claim=this.store.liveHeldClaim(requestId,claimId,subject,worker);
+    if(claim&&this.store.handoffAwaitingStart(claim)) {
+      this.store.assertClaim(requestId,claimId,subject,worker);
+      this.store.assertMutationConnection(requestId,claim,connectionId);
+      const current=this.store.get(requestId);
+      if(current.status==='claimed'&&!current.cancelled_at&&!this.activeChecks.has(requestId)&&
+         this.handoffMutationAdmitted(current,operation)) {
+        this.store.startHeldHandoff(requestId,claimId,subject,worker,connectionId);
+      }
+    }
+    await this.makeRoom(requestId);
+  }
+  handoffMutationAdmitted(current,{patch,checkId,testFiles}) {
+    try {
+      const {assignment}=current;
+      if(patch!==undefined) {
+        if(current.review||typeof patch!=='string'||Buffer.byteLength(patch)>262144) return false;
+        const files=patchPaths(patch),scope=scopeOf(assignment),outputs=outputsOf(assignment);
+        if(files.some(file=>!inScope(file,scope)||
+          (assignment.execution_scope!=='implementation'&&!outputs.has(file)))) return false;
+        // Git's statistics parser ignores a header-only section and some malformed hunk headers.
+        const sections=patch.split(/^diff --git /m).slice(1);
+        if(sections.some(section=>{
+          const hunks=section.split('\n').filter(line=>line.startsWith('@@'));
+          return hunks.some(line=>!/^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/.test(line))||
+            (!hunks.length&&!/^(?:GIT binary patch|(?:new(?: file)?|deleted file) mode [0-7]{6})$/m.test(section));
+        })) return false;
+        // Parse without touching a checkout. Applicability and on-disk path restrictions remain commit checks.
+        return spawnSync('git',['apply','--numstat','-'],{cwd:os.tmpdir(),input:patch,encoding:'utf8',
+          timeout:10000,maxBuffer:262144,env:gitEnv()}).status===0;
+      }
+      if(typeof checkId!=='string'||current.execution!=='host'||
+         (assignment.execution_scope!=='implementation'&&!isFilteredHostRead(assignment))) return false;
+      const {github_repo:repo}=assignmentInput(assignment);
+      // Before a checkout exists only the policy independent of withholding can be checked. This is not launch authority.
+      if(hostCheckRefusal(assignment,repo,checkId,null,true)||!hostReadiness().ready) return false;
+      if(testFiles!==undefined) {
+        const {spec,refusal}=hostCheckAuthorization(repo,checkId,null,assignment);
+        const policy=sensitivePolicyPaths(),excluded=new Set((assignment.scope_excluded??[]).map(entry=>canonicalPath(entry.path)));
+        if(refusal||policy.error) return false;
+        selectCheckTestFiles(spec,testFiles,[],file=>!isSensitiveRepoPath(file,policy.paths)&&!isExcludedPath(file,excluded));
+      }
+      return true;
+    } catch {
+      // Keep the normal action's refusal and its diagnostic evidence; this attempt did not start the handoff.
+      return false;
+    }
+  }
   context(requestId,claimId,subject,write=false,worker='dot',allowOutputs=false) {
     if(!this.store.mayAct(worker,requestId)) throw new Error('assignment not found');
     const a=this.store.get(requestId),claim=this.store.assertClaim(requestId,claimId,subject,worker);
