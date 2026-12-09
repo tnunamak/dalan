@@ -469,6 +469,8 @@ export function validateSubmission(assignment,options={}) {
   if(options.privateOwnerProse===true) {
     const rendered=renderAssignment(assignment);
     const snapshot=decodeRequesterLocalContext(rendered.brief);
+    // Local context needs a literal brief. Refuse a structured job here, before its rendered brief is sliced and rendered again.
+    if(snapshot&&rendered.objective!==undefined) withRequesterLocalContext(unrenderAssignment(assignment),snapshot);
     const base=snapshot?{...rendered,brief:rendered.brief.slice(0,rendered.brief.indexOf(requesterLocalContextMarker))}:rendered;
     const normalized=validateSubmissionBase(base,options,true,snapshot);
     return snapshot?withRequesterLocalContext(normalized,snapshot):normalized;
