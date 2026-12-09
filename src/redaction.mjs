@@ -4,10 +4,11 @@ import {crc32,gunzipSync,inflateRawSync} from 'node:zlib';
 // Known-prefix families match even glued to a word character; the generic shapes keep a leading word boundary.
 // Token families, then URL userinfo (a password in a URL), which skips local hosts. Output masks every such URL.
 // Admission refuses one only when its host can be a real service: RFC 2606 and RFC 6761 reserved names
-// (*.test, *.example, *.invalid, *.localhost) are fixtures, so a test that writes one is not refused.
+// (*.test, *.example, *.invalid, *.localhost) are fixtures, so a test that writes one is not refused. The reserved
+// name must end the host (a path, port, query, quote or the end follows), so u:p@x.test@real.host is still refused.
 const tokenFamilies=/(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{30,}|AKIA[A-Z0-9]{16}|\bsk-[A-Za-z0-9_-]{24,}|sk_(?:live|test)_[A-Za-z0-9]{16,}|rk_live_[A-Za-z0-9]{16,}|(?:xoxe\.)?(?:xox[abposr]|xapp)-[A-Za-z0-9-]{10,}|xoxe-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{35}|whsec_[A-Za-z0-9+/=_-]{8,}|glpat-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{36}|(?:https:\/\/)?hooks\.slack\.com\/services\/T[A-Z0-9]{8,}\/B[A-Z0-9]{8,}\/[A-Za-z0-9]{20,}|\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|GOCSPX-[A-Za-z0-9_-]{20,}|\bya29\.[A-Za-z0-9_-]{20,}|\b1\/\/[A-Za-z0-9_-]{30,}|\b\d{8,10}:[A-Za-z0-9_-]{35}|\b[A-Za-z0-9_-]{24}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27})\b/i;
 const passwordUrl=/(?<![a-z0-9+.-])\b[a-z][a-z0-9+.-]*:\/\/[^\s:@\/]+:[^\s@\/]+@(?!(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|db|postgres|mysql|redis|mongo|example\.(?:com|org|net)|host\.docker\.internal)\b)[^\s\/]+/i;
-const refusablePasswordUrl=/(?<![a-z0-9+.-])\b[a-z][a-z0-9+.-]*:\/\/[^\s:@\/]+:[^\s@\/]+@(?!(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|db|postgres|mysql|redis|mongo|example\.(?:com|org|net)|host\.docker\.internal)\b|(?:[a-z0-9-]+\.)+(?:test|example|invalid|localhost)(?![a-z0-9.-]))[^\s\/]+/i;
+const refusablePasswordUrl=/(?<![a-z0-9+.-])\b[a-z][a-z0-9+.-]*:\/\/[^\s:@\/]+:[^\s@\/]+@(?!(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|db|postgres|mysql|redis|mongo|example\.(?:com|org|net)|host\.docker\.internal)\b(?!@)|(?:[a-z0-9-]+\.)+(?:test|example|invalid|localhost)\.?(?=$|[\/:?#\s"'`)\]>,;]))[^\s\/]+/i;
 const tokenContent=new RegExp(`${tokenFamilies.source}|${passwordUrl.source}`,'i');
 
 function dashEnd(input,start) {

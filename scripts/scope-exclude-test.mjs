@@ -385,6 +385,10 @@ assert.throws(() => validateSubmission(task(['codex-rs']), { scanInput: scan }),
   for(const host of ['example.test','api.example','x.invalid','db.localhost','example.com'])
     assert.doesNotThrow(withDiff('-    `https://user:' + 'pw@' + host + '/profile`,'),host);
   assert.throws(withDiff('+const url = "https://user:' + 'pw' + '@evil.test.com/x";'), /hard sensitive patch content/);
+  // The reserved name must end the host: a later @, _ or label still names a real host and is refused.
+  for(const host of ['foo.test@evil.com','foo.test_evil.com','localhost@evil.com'])
+    assert.throws(withDiff('+const url = "https://u:' + 'pw@' + host + '/x";'), /hard sensitive patch content/, host);
+  assert.doesNotThrow(withDiff('+const url = "https://u:' + 'pw@foo.test./x";'));
   assert.throws(withDiff('+const slack = "' + 'xoxb-' + '123456789012-abcdefghij";'), /hard sensitive patch content/);
   assert.doesNotThrow(withDiff('+const url = "postgres://postgres:postgres@localhost:5432/test";')); }
 // with it, the sensitive files leave the scope and the rest stays
@@ -672,10 +676,19 @@ console.log('PASS inlined diffs: content and hunk context are code; header paths
     error=>error.message==='hard sensitive content exclusion: brief (line 2, rule password_url)');
   const {withoutExcludedSections}=await import('../src/workspace.mjs');
   const omissions=[];
-  const shown=withoutExcludedSections(diff,reviewed.scope_excluded,omissions);
-  assert.ok(!shown.includes(pw)&&!shown.includes('src/a.ts')&&shown.includes('+export const ok = 1;'),shown);
+  const shown=withoutExcludedSections(diff,reviewed.scope_excluded,omissions,['src/a.ts','src/b c.ts']);
+  assert.ok(!shown.withheld&&!shown.text.includes(pw)&&!shown.text.includes('src/a.ts')&&shown.text.includes('+export const ok = 1;'),shown.text);
   assert.deepEqual(omissions,[{path:'src/a.ts',size:null,reason:'excluded'}]);
-  assert.equal(withoutExcludedSections(diff,[],[]),diff);
+  assert.deepEqual(withoutExcludedSections(diff,[],[]),{text:diff,withheld:false});
+  // Only an exact header or ---/+++ line drops a section: a look-alike path is shown, a quoted one is found.
+  const section=(a,b)=>[`diff --git ${a} ${b}`,`--- ${a}`,`+++ ${b}`,'@@ -1 +1 @@','-x','+y',''].join('\n');
+  const lookalike=section('a/a b/c.txt','b/a b/c.txt')+section('a/x y','b/x y');
+  assert.deepEqual(withoutExcludedSections(lookalike,[{path:'c.txt'},{path:'x'}],[],['a b/c.txt','x y']),{text:lookalike,withheld:false});
+  const quoted=section('"a/caf\\303\\251.txt"','"b/caf\\303\\251.txt"')+section('a/keep.txt','b/keep.txt');
+  const cut=withoutExcludedSections(quoted,[{path:'café.txt'}],[],['café.txt','keep.txt']);
+  assert.ok(!cut.withheld&&!cut.text.includes('caf')&&cut.text.includes('keep.txt'),cut.text);
+  // An excluded file that changed but cannot be found withholds the whole shown diff.
+  assert.equal(withoutExcludedSections(section('a/keep.txt','b/keep.txt'),[{path:'gone.txt'}],[],['gone.txt','keep.txt']).withheld,true);
   console.log('PASS secret in a change: named by file, line and rule; --exclude-sensitive drops the file from a read-only job');
 }
 console.log('PASS scope exclude test');
