@@ -11,11 +11,11 @@ A signal hook on Muse's side polls this worker's wake signal (`dalan connect sig
 The poll interval is not the pickup delay. Until 2026-12-09 every wake started a full Muse run, and all wake runs waited in one serial lane: in the 12 h to 06:00Z, 437 wakes queued and waited about 60 min on average to start (worst 144 min); 412 found nothing to do and 24 hit the 10-minute cap. The real delay was between the wake and the run start, which the 30 s poll did not show.
 
 Since 2026-12-09 about 06:45Z the Muse side runs like this:
-- At most one wake waits per lane, and there are two wake lanes (the second hook starts 15 s after the first).
+- At most one wake waits in each of the two lanes, whose polls are offset by 15 s; a wake on lane 2 can still start before one on lane 1.
 - A wake run lists ready work about every 30 s and claims what is ready. It stops claiming at 6 min 30 s and ends before 8 min.
-- Each claimed job runs in its own parallel Muse worker, which is a child of the wake run. When the wake run ends, its workers are cancelled.
+- Each claimed job runs in its own parallel Muse worker, which is a child of the wake run. Those workers do not reliably outlive the wake run.
 
-Sizing rule that follows: one Muse job must finish in about 6 minutes, or save its progress and hand on. Send long jobs to another worker.
+Sizing rule that follows: finish the job or save its progress and hand on by about 6 minutes from the start of the wake run, not from the claim; a job claimed near the 6 min 30 s cutoff has under 90 s left. Send long jobs to another worker.
 
 The per-run log and the rollbacks are on Muse's side; the account holder manages them.
 ## Measured limits
