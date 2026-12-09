@@ -68,6 +68,30 @@ try {
   assert(handoffPlan('SELECT request_id,state FROM claims WHERE worker=? AND subject=? AND acquisition_id=?').some(p => p.includes('claims_acquisition')), 'a hand-off slot is found by acquisition ID');
   assert(!handoffPlan('SELECT c.request_id,c.state,c.acquisition_id,a.status FROM claims c JOIN assignments a USING(request_id) WHERE c.worker=? AND c.subject=? AND c.acquisition_id IN (?) ORDER BY +c.claimed_at,c.rowid').some(p => /^SCAN c\b/.test(p)), 'earlier hand-off grants are found without scanning every claim');
   for (const q of status.filter(q => /FROM claims c JOIN assignments a/.test(q.sql))) assert(!q.plan.some(p => /^SCAN c\b/.test(p)), `status() must not scan every claim: ${q.sql}`);
+  // Old queued work must seek its own events, not walk all newer queued events
+  // of other requests by type/time for every pending row.
+  const oldNow = now;
+  now += 1_000;
+  s.lifecycle('b', 'queued', 'system', 'expired_requeued', null);
+  const bQueuedAt = s.stamp();
+  now += 1_000;
+  s.lifecycle('c', 'queued', 'system', 'expired_requeued', null);
+  const cQueuedAt = s.stamp();
+  const queue = s.queuedRows();
+  assert.equal(queue.find(row => row.request_id === 'b')?.queued_at, bQueuedAt);
+  assert.equal(queue.find(row => row.request_id === 'c')?.queued_at, cQueuedAt);
+  for (const [name, call] of [
+    ['re-wake candidates', () => s.queuedRows()],
+    ['unclaimed status', () => s.unclaimedAfterReannounce(limits, 'dot')],
+  ]) {
+    const plan = find(plansOf(s, call), 'SELECT max(l.at)').plan;
+    assert(plan.some(detail => /SEARCH l USING (?:COVERING )?INDEX lifecycle_events_request \(request_id=\?\)/.test(detail)),
+      `${name} must seek lifecycle events for the queued request: ${plan.join('; ')}`);
+    assert(!plan.some(detail => detail.includes('lifecycle_events_type_at')), `${name} must not walk the global queued history`);
+  }
+  now = oldNow;
+  pass('re-wake and unclaimed queues seek lifecycle events by request and preserve the last queued time');
+
   const finish = plansOf(s, () => s.finish('a', claim.claim_id, 'completed', 'done', 'done', 'subject'));
   assert(find(finish, "result superseded question").plan.some(p => p.includes('request_id=?')), 'finish() looks up its own notifications by request_id');
   assert.deepEqual(fullScans(find(finish, 'result superseded question').plan), [], 'finish() scans no whole table');
