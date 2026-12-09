@@ -144,7 +144,7 @@ export function nativeSelectionDisposition(error,{priorSubmitUncertain=false}={}
 }
 
 const safeId = value => typeof value === 'string' && /^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}$/.test(value) ? value : undefined;
-const readAdminPosts = new Set(['/submit-preview', '/owner-states']);
+const readAdminPosts = new Set(['/submit-preview', '/owner-states', '/owner-recent-jobs']);
 export function adminRequestContext(route,method,payload) {
   const url = new URL(route,'http://admin.invalid');
   const action = url.pathname.slice(1);

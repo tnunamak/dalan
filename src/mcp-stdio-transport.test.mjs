@@ -9,7 +9,8 @@ import {recentJobCliOptions, recentOwnedJobs, recentReceiptProofs} from './recen
 import {EventEmitter} from 'node:events';
 import {syncBuiltinESMExports} from 'node:module';
 import {test} from 'node:test';
-import {handleFrame} from './mcp-stdio.mjs';
+import {cliError,handleFrame} from './mcp-stdio.mjs';
+import {adminRequestContext,requesterTransportFields} from './requester-advice.mjs';
 
 function startWait(t,{seconds=1,signal}={}) {
   const child = new EventEmitter();
@@ -162,10 +163,12 @@ test('recent-jobs parses the bounded CLI options and reads only private local re
   assert.throws(()=>recentJobCliOptions(['--filter','two\nlines']),/one line/);
   const directory=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-recent-fixture-'));
   t.after(()=>fs.rmSync(directory,{recursive:true,force:true}));
-  const id='request_owned_fixture', proof='a'.repeat(64);
+  const id='-request_owned_fixture', proof='a'.repeat(64);
   // A truncated body makes JSON.parse of the complete receipt fail. Header discovery needs neither the body nor its bytes.
-  fs.writeFileSync(ownerReceiptFile(directory,id), '{"request_id":"'+id+'","token":"'+proof+'","body":', {mode:0o600});
-  fs.writeFileSync(ownerReceiptFile(directory,'request_bad_fixture'), '{}', {mode:0o600});
+  const file=ownerReceiptFile(directory,id);
+  fs.writeFileSync(file, '{"request_id":"'+id+'","token":"'+proof+'","body":', {mode:0o600});
+  fs.utimesSync(file,1,1);
+  for(let i=0;i<81;i++) fs.writeFileSync(ownerReceiptFile(directory,'request_bad_fixture_'+i),'{}',{mode:0o600});
   assert.deepEqual(recentReceiptProofs(directory),[{id,capability:proof}]);
   assert.deepEqual(recentReceiptProofs(path.join(directory,'absent')),[]);
 });
@@ -176,26 +179,44 @@ test('owned recent jobs sort by creation, bound the first line and never return 
     db.exec("CREATE TABLE assignments(request_id TEXT PRIMARY KEY,status TEXT,target_worker TEXT,created_at TEXT,payload TEXT);"+
       "CREATE TABLE claims(request_id TEXT PRIMARY KEY,worker TEXT);"+
       "CREATE TABLE policy_work_orders(request_id TEXT PRIMARY KEY,state TEXT,worker TEXT,created_at TEXT,payload TEXT,routing TEXT,child_request_id TEXT);");
-    const old='request_owned_older', recent='request_owned_recent', long='request_owned_long';
+    const old='-request_owned_older', recent='request_owned_recent', long='request_owned_long';
+    const expired='request_expired_fixture', denied='request_denied_fixture', failed='request_store_failed';
     const insert=db.prepare('INSERT INTO assignments(request_id,status,target_worker,created_at,payload) VALUES (?,?,?,?,?)');
     insert.run(old,'finished','dot','2026-01-01T00:00:00.000Z',JSON.stringify({brief:'Older notes\nomitted second line'}));
     insert.run(long,'claimed','dot','2026-01-02T00:00:00.000Z',JSON.stringify({brief:'A'.repeat(700)}));
     db.prepare('INSERT INTO policy_work_orders VALUES (?, ?, NULL, ?, ?, ?, NULL)').run(recent,'queued','2026-01-03T00:00:00.000Z',
       JSON.stringify({objective:'Newer notes\u2028omitted second line'}),JSON.stringify({deadline_at:'2026-01-05T00:00:00.000Z'}));
     const authenticated=new Set();
-    const store={nowMs:()=>Date.parse('2026-01-04T00:00:00.000Z'),owner(id,token){assert.equal(token,proof);authenticated.add(id);},
-      db:{prepare(sql){const statement=db.prepare(sql);return {get(...binds){assert.ok(authenticated.has(binds.at(-1)));return statement.get(...binds);}};}}};
-    const items=[old,recent,long].map(id=>({id,capability:proof}));
+    const store={nowMs:()=>Date.parse('2026-01-04T00:00:00.000Z'),owner(id,token){
+      assert.equal(token,proof);
+      if(id===expired) throw Object.assign(new Error('TOMBSTONE'),{code:'TOMBSTONE'});
+      if(id===denied) throw Object.assign(new Error('not available'),{owner_access_unavailable:true});
+      if(id===failed) throw new Error('fixture store failure');
+      authenticated.add(id);
+    },db:{prepare(sql){const statement=db.prepare(sql);return {get(...binds){assert.ok(authenticated.has(binds.at(-1)));return statement.get(...binds);}};}}};
+    const items=[expired,denied,old,recent,long].map(id=>({id,capability:proof}));
     assert.deepEqual(recentOwnedJobs(store,{items,limit:3}).jobs,[
       {request_id:recent,status:'queued',worker:null,created_at:'2026-01-03T00:00:00.000Z',summary:'Newer notes'},
       {request_id:long,status:'claimed',worker:'dot',created_at:'2026-01-02T00:00:00.000Z',summary:null},
       {request_id:old,status:'finished',worker:'dot',created_at:'2026-01-01T00:00:00.000Z',summary:'Older notes'},
     ]);
     assert.equal(recentOwnedJobs(store,{items,limit:1,filter:'OLDER'}).jobs[0]?.request_id,old);
+    assert.deepEqual(recentOwnedJobs(store,{items,filter:'2026-01-03'}).jobs.map(row=>row.request_id),[recent]);
+    assert.throws(()=>recentOwnedJobs(store,{items:[...items,{id:failed,capability:proof}]}),/fixture store failure/);
     assert.deepEqual(recentOwnedJobs(store,{items,filter:'omitted second line'}),{jobs:[]});
     assert.deepEqual(recentOwnedJobs(store,{items:[]}),{jobs:[]});
     assert.throws(()=>recentOwnedJobs(store,{items:[{id:recent}]}),/owner receipt proofs/);
   } finally { db.close(); }
+});
+
+test('recent jobs never reports an uncertain mutation for a read failure', () => {
+  const run={code:null,stdout:'',stderr:''};
+  assert.equal(cliError({...run,termination:'deadline',timeoutMs:1000},'recent-jobs').value.retryable,true);
+  assert.equal(cliError(run,'recent-jobs').value.code,'owner_response_unavailable');
+  const context=adminRequestContext('/owner-recent-jobs','POST',{items:[]});
+  assert.equal(context.mutation,false);
+  const fromCli=cliError({code:1,stderr:JSON.stringify(requesterTransportFields(context))},'recent-jobs');
+  assert.equal(fromCli.value.code,'owner_response_unavailable');
 });
 
 test('the local requester jobs tool invokes the receipt-scoped CLI, and recovery explains how to find a lost ID', async t => {
@@ -217,4 +238,6 @@ test('the local requester jobs tool invokes the receipt-scoped CLI, and recovery
   assert.deepEqual(JSON.parse(reply.result.content[0].text),{jobs:[]});
   const bad=await frame('dalan_work_recover',{subagent_id:'not-a-work-handle'});
   assert.match(JSON.stringify(bad), /dalan_jobs.*dalan_result/);
+  const badRequest=await frame('dalan_result',{request_id:'bad'});
+  assert.match(JSON.stringify(badRequest), /dalan_jobs/);
 });

@@ -5,7 +5,8 @@ import { redactSinkText } from './redaction.mjs';
 
 export const recentJobLimit = 50;
 const receiptLimit = 80, lineProbe = 513, previewLimit = 160;
-const requestId = /^\w[-\w]{7,127}$/;
+const receiptScanLimit = 50_000, receiptScanMs = 5_000;
+const requestId = /^[-\w]{8,128}$/;
 const capability = /^[a-f0-9]{64}$/;
 const receiptName = /^[a-f0-9]{64}\.json$/;
 
@@ -70,8 +71,9 @@ function readReceiptHeader(directory,file,uid) {
   } finally { if(fd!==undefined) fs.closeSync(fd); }
 }
 
-// Only the current private OS home. File metadata is scanned by the CLI,
-// not the bridge; only a bounded recent window ever opens receipt headers.
+// Only the current private OS home. Keep the newest valid proofs, not the
+// newest filenames. Never read the rest of a receipt or silently return a
+// partial answer when the scan budget is exhausted.
 export function recentReceiptProofs(directory) {
   const uid=process.getuid();
   let folder;
@@ -79,22 +81,34 @@ export function recentReceiptProofs(directory) {
   catch(error) { if(error.code==='ENOENT') return []; throw error; }
   if(!folder.isDirectory()||folder.uid!==uid||(folder.mode&0o077)!==0) throw new Error('recent jobs requires a private receipt directory owned by this user');
   const latest=[];
+  const deadline=performance.now()+receiptScanMs;
+  let scanned=0;
   const dir=fs.opendirSync(directory);
   try {
     for(let entry;(entry=dir.readSync());) {
-      if(!entry.isFile()||!receiptName.test(entry.name)) continue;
+      if(++scanned>receiptScanLimit||performance.now()>=deadline) throw new Error('recent jobs stopped before it could finish scanning receipts in this home');
+      if(!receiptName.test(entry.name)) continue;
       const file=path.join(directory,entry.name);
       let stat;
       try { stat=fs.lstatSync(file); }
       catch(error) { if(error.code==='ENOENT') continue; throw error; }
       if(!privateFile(stat,uid)) continue;
-      if(latest.length===receiptLimit&&stat.mtimeMs<latest.at(-1).time) continue;
-      latest.push({file,time:stat.mtimeMs});
-      latest.sort((a,b)=>b.time-a.time||b.file.localeCompare(a.file));
+      // Insert in descending order without re-sorting the bounded window.
+      let lo=0,hi=latest.length;
+      while(lo<hi) {
+        const mid=(lo+hi)>>1, previous=latest[mid];
+        if(stat.mtimeMs>previous.time||(stat.mtimeMs===previous.time&&file.localeCompare(previous.file)>0)) hi=mid;
+        else lo=mid+1;
+      }
+      if(lo>=receiptLimit) continue;
+      const proof=readReceiptHeader(directory,file,uid);
+      if(!proof) continue;
+      latest.splice(lo,0,{file,time:stat.mtimeMs,proof});
       if(latest.length>receiptLimit) latest.pop();
     }
   } finally { dir.closeSync(); }
-  return latest.map(x=>readReceiptHeader(directory,x.file,uid)).filter(Boolean);
+  if(performance.now()>=deadline) throw new Error('recent jobs stopped before it could finish scanning receipts in this home');
+  return latest.map(({proof})=>proof);
 }
 
 // No full brief ever crosses the database interface. A long first line is
@@ -133,7 +147,7 @@ export function recentOwnedJobs(store,{items,limit,filter}={}) {
   for(const item of items) {
     if(seen.has(item.id)) continue;
     try { store.owner(item.id,item.capability); }
-    catch(error) { if(error.owner_access_unavailable===true) continue; throw error; }
+    catch(error) { if(error?.owner_access_unavailable===true||error?.code==='TOMBSTONE') continue; throw error; }
     seen.add(item.id);
     const row=select.get(item.id);
     if(row) owned.push({row,statement:summary});
@@ -146,7 +160,7 @@ export function recentOwnedJobs(store,{items,limit,filter}={}) {
   const jobs=[];
   for(const {row,statement} of owned) {
     const preview=oneLine(statement.get(lineProbe,row.request_id)?.first_line);
-    if(options.filter&&![row.request_id,row.status,row.worker,preview].some(part=>part?.toLowerCase().includes(options.filter))) continue;
+    if(options.filter&&![row.request_id,row.status,row.worker,row.created_at,preview].some(part=>part?.toLowerCase().includes(options.filter))) continue;
     jobs.push({...row,summary:preview});
     if(jobs.length===options.limit) break;
   }

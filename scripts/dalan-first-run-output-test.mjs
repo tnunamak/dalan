@@ -260,10 +260,15 @@ test('get and wait fixes name the CLI the way the user ran it; --json keeps plai
   const plain = dalan(['get', 'req_not_a_known_job_01'], fresh('get-real'), { DALAN_HOME: home, ...underNpx });
   assert.equal(plain.status, 1);
   assert.match(plain.stderr, /^dalan: fix: check the ID and DALAN_HOME, or list your jobs with: npx @tnunamak\/dalan inbox --all$/m);
+  assert.match(plain.stderr, /^dalan: fix: find active or earlier jobs in this home with: npx @tnunamak\/dalan recent-jobs$/m);
   const json = dalan(['get', 'req_not_a_known_job_01', '--json'], fresh('get-real'), { DALAN_HOME: home, ...underNpx });
-  assert.deepEqual(JSON.parse(json.stderr).fix, ['check the ID and DALAN_HOME, or list your jobs with: dalan inbox --all']);
+  assert.deepEqual(JSON.parse(json.stderr).fix, [
+    'check the ID and DALAN_HOME, or list your jobs with: dalan inbox --all',
+    'find active or earlier jobs in this home with: dalan recent-jobs',
+  ]);
   const wait = dalan(['wait'], fresh('get-real'), { DALAN_HOME: home, ...onPath });
   assert.match(wait.stderr, /\(list your jobs with: dalan inbox --all\)/);
+  assert.match(wait.stderr, /^dalan: fix: find active or earlier jobs in this home with: dalan recent-jobs$/m);
 });
 
 test('help --all marks accept and reject as decide shorthands; command help points to --all and --internal', () => {
