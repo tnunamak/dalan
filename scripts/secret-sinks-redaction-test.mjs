@@ -792,3 +792,13 @@ test('a secret registered after a submission worker starts is still refused',asy
   registerSecret(late);
   await assert.rejects(pending,/hard sensitive content exclusion/);
 });
+
+test('a password URL on a real host that starts with a local name is masked', () => {
+  const OP = 'Zq9-local-prefix';
+  for (const host of ['localhost.evil.com', 'db.evil.com', 'example.com.evil.com', 'localhost-evil.com', 'localhost:443@evil.com']) {
+    const out = redactSinkText('see https://u:' + OP + '@' + host + '/x now');
+    assert.ok(!out.includes(OP), host + ' -> ' + out);
+  }
+  const local = 'postgres://u:' + OP + '@postgres-db:5432/x';
+  assert.equal(redactSinkText(local), local);
+});

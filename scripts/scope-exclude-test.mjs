@@ -386,11 +386,14 @@ assert.throws(() => validateSubmission(task(['codex-rs']), { scanInput: scan }),
     assert.doesNotThrow(withDiff('-    `https://user:' + 'pw@' + host + '/profile`,'),host);
   assert.throws(withDiff('+const url = "https://user:' + 'pw' + '@evil.test.com/x";'), /hard sensitive patch content/);
   // The reserved name must end the host: a later @, _ or label still names a real host and is refused.
-  for(const host of ['foo.test@evil.com','foo.test_evil.com','localhost@evil.com','x.test:443@evil.com','x.test;@evil.com','x.test,@evil.com','localhost:443@evil.com','x.test\t@evil.com','localhost\n@evil.com'])
+  for(const host of ['foo.test@evil.com','foo.test_evil.com','localhost@evil.com','x.test:443@evil.com','x.test;@evil.com','x.test,@evil.com','localhost:443@evil.com','x.test\t@evil.com','localhost\n@evil.com','localhost.evil.com','db.evil.com','example.com.evil.com','127.0.0.1.evil.com','host.docker.internal.evil.com','localhost-evil.com','db-prod.acme.com'])
     assert.throws(withDiff('+const url = "https://u:' + 'pw@' + host + '/x";'), /hard sensitive patch content/, host);
   assert.doesNotThrow(withDiff('+const url = "https://u:' + 'pw@foo.test./x";'));
   assert.throws(withDiff('+const slack = "' + 'xoxb-' + '123456789012-abcdefghij";'), /hard sensitive patch content/);
-  assert.doesNotThrow(withDiff('+const url = "postgres://postgres:postgres@localhost:5432/test";')); }
+  assert.doesNotThrow(withDiff('+const url = "postgres://postgres:postgres@localhost:5432/test";'));
+  // Single-label local service names (compose style) stay exempt; a dotted suffix does not.
+  for(const host of ['postgres-db:5432','redis_1','localhost.:8080','db'])
+    assert.doesNotThrow(withDiff('+const url = "postgres://u:' + 'pw@' + host + '/x";'), host); }
 // with it, the sensitive files leave the scope and the rest stays
 const warnings = [], out = validateSubmission(task(['codex-rs']), { scanInput: scan, excludeSensitive: true, warnings });
 assert.deepEqual(out.scope_paths, ['codex-rs/app-server', 'codex-rs/core/src']);
