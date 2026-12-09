@@ -312,9 +312,9 @@ try {
   assert.equal((await submit(assignment({objective:'Assess this idea',stop_rule:'Return findings',brief:undefined}))).code,200,'managed input-free task');
   assert.equal((await submit(assignment({inputs:[{revision:'abc'}]}))).code,200,'opaque read-only input retained');
   await denied(assignment({execution_scope:'implementation',inputs:[{revision:'abc'}]}),/github_repo/);
-  const managed=scoped({objective:'Inspect safe.txt',stop_rule:'Return when findings are complete',brief:'discarded free text'});const managedResult=await submit(managed);assert.equal(managedResult.code,200);
+  const managed=scoped({objective:'Inspect safe.txt',stop_rule:'Return when findings are complete',brief:'requester free text'});const managedResult=await submit(managed);assert.equal(managedResult.code,200);
   assert.equal((await submit(scoped({objective:'Inspect safe.txt',stop_rule:'Return findings',brief:undefined}))).code,200,'structured assignment may omit free-text brief');
-  const db=new Store(path.join(home,'.local/share/dot-bridge/bridge.db'));assert.match(db.get(managed.request_id).assignment.brief,/Read allow-list:\nsafe.txt/);assert.doesNotMatch(db.get(managed.request_id).assignment.brief,/discarded/);db.db.close();
+  const db=new Store(path.join(home,'.local/share/dot-bridge/bridge.db'));assert.match(db.get(managed.request_id).assignment.brief,/Read allow-list:\nsafe.txt/);assert.match(db.get(managed.request_id).assignment.brief,/\n\nRequester brief:\nrequester free text$/);db.db.close();
   const noteAssignment=assignment();assert.equal((await submit(noteAssignment)).code,200);const note=text=>admin('/note',{id:noteAssignment.request_id,text},{'x-owner-capability':'policy-test-owner'});
   assert.equal((await note('é'.repeat(2049))).code,400);for(let i=0;i<4;i++) assert.equal((await note('é'.repeat(2048))).code,200);assert.equal((await note('x')).code,400);
   const notesDb=new Store(path.join(home,'.local/share/dot-bridge/bridge.db'));assert.equal(notesDb.ownerNotes(noteAssignment.request_id).length,4,'rejected write mutated history');notesDb.db.close();
