@@ -3662,8 +3662,10 @@ export class Store {
   // A read-only repository job that ends blocked or refused without ever reading its workspace has no verdict:
   // the worker most often stopped on its own clone. Once per claim, the bridge turns that finish back with the
   // route that works. The marker is a bridge note, so the turn-back is durable and visible in owner_notes.
-  unreadRepositoryFinish(id,claim,outcome,worker) {
+  unreadRepositoryFinish(id,claim,outcome,worker,summary) {
     if(outcome!=='blocked'&&outcome!==PROVIDER_REFUSAL) return null;
+    // Reading the workspace cannot change a scope denial, an unclear brief or a decision only the owner can make.
+    if(outcome==='blocked'&&['scope_denied','brief_unclear','needs_decision'].includes(blockedReportReason(summary))) return null;
     if(claim.first_workspace_tool_at!=null||!this.workspaceReadsAvailable(worker,id)) return null;
     const row=this.db.prepare('SELECT payload FROM assignments WHERE request_id=?').get(id);
     if(!row||!repositoryReadJob(JSON.parse(row.payload))) return null;
@@ -4582,7 +4584,7 @@ export class Store {
       if(unseenNotes.length) return {request_id:id,status:'claimed',terminal:false,deferred:true,owner_notes:unseenNotes,
         guidance:'New owner notes arrived. Read the assignment, consider the notes, then finish again.'};
     }
-    const unread=this.unreadRepositoryFinish(id,claim,outcome,worker);
+    const unread=this.unreadRepositoryFinish(id,claim,outcome,worker,summary);
     if(unread) return unread;
     checkBlockedReportReason(outcome,summary);
     if(captureEvidence) evidence=captureEvidence();

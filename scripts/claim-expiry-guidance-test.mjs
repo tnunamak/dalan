@@ -163,6 +163,9 @@ try {
       const read=job('read-review');
       reads.recordToolActivity('read-review','subject','dot','read_file',{workspace:true,claimId:read.claim_id});
       assert.notEqual(blocked('read-review',read).deferred,true);
+      // A scope denial, unclear brief or owner decision is stored at once: reading cannot change it.
+      const denied=job('denied-review');
+      assert.notEqual(reads.finish('denied-review',denied.claim_id,'blocked','reason: scope_denied, the bundle is outside policy','No source bytes returned.','subject').deferred,true);
       const implementation=job('unread-build',{execution_scope:'implementation'});
       assert.notEqual(blocked('unread-build',implementation).deferred,true);
       reads.workspaceReads=()=>false;
