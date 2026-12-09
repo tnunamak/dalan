@@ -383,7 +383,7 @@ assert.throws(() => validateSubmission(task(['codex-rs']), { scanInput: scan }),
   assert.throws(withDiff('+const url = "postgres://admin:' + 'hunter2pw' + '@database.acme-corp.io:5432/app";'), /hard sensitive patch content/);
   // RFC 2606 and RFC 6761 reserved hosts are fixtures: a password URL on one is not a secret.
   for(const host of ['example.test','api.example','x.invalid','db.localhost','example.com'])
-    assert.doesNotThrow(withDiff(`-    \`https://user:${'pw'}@${host}/profile\`,`),host);
+    assert.doesNotThrow(withDiff('-    `https://user:' + 'pw@' + host + '/profile`,'),host);
   assert.throws(withDiff('+const url = "https://user:' + 'pw' + '@evil.test.com/x";'), /hard sensitive patch content/);
   assert.throws(withDiff('+const slack = "' + 'xoxb-' + '123456789012-abcdefghij";'), /hard sensitive patch content/);
   assert.doesNotThrow(withDiff('+const url = "postgres://postgres:postgres@localhost:5432/test";')); }
@@ -655,7 +655,7 @@ console.log('PASS inlined diffs: content and hunk context are code; header paths
 {
   const pw='hunter2' + 'pass';
   const diff=['diff --git a/src/a.ts b/src/a.ts','--- a/src/a.ts','+++ b/src/a.ts','@@ -10,3 +10,3 @@',' keep',
-    `-const u = "https://bob:${pw}@api.acme.io/v1";`,'+const u = process.env.U;',' tail',
+    '-const u = "https://bob:' + pw + '@api.acme.io/v1";','+const u = process.env.U;',' tail',
     'diff --git a/src/b c.ts b/src/b c.ts','--- a/src/b c.ts','+++ b/src/b c.ts','@@ -1,1 +1,2 @@',' a','+export const ok = 1;',''].join('\n');
   const files=['src/a.ts','src/b c.ts','src/d.ts'];
   const job=(extra={})=>task(['src'],{inputs:[{github_repo:'o/r',base_sha:'a'.repeat(40),head_sha:'b'.repeat(40)}],...extra});
@@ -668,7 +668,7 @@ console.log('PASS inlined diffs: content and hunk context are code; header paths
   assert.ok(!reviewed.scope_paths.includes('src/a.ts')&&reviewed.scope_paths.includes('src/d.ts'),JSON.stringify(reviewed.scope_paths));
   assert.throws(()=>validateSubmission(job({execution_scope:'implementation'}),{scanInput:scanDiff,excludeSensitive:true}),/hard sensitive patch content exclusion: src\/a\.ts/);
   // A secret in the brief names the field, line and rule, never the value.
-  assert.throws(()=>validateSubmission(task(['src'],{brief:`Review src.\nUse https://bob:${pw}@api.acme.io/v1 to log in.`}),{scanInput:()=>({files,diffFiles:[],diff:'',symlinks:[]})}),
+  assert.throws(()=>validateSubmission(task(['src'],{brief:'Review src.\nUse https://bob:' + pw + '@api.acme.io/v1 to log in.'}),{scanInput:()=>({files,diffFiles:[],diff:'',symlinks:[]})}),
     error=>error.message==='hard sensitive content exclusion: brief (line 2, rule password_url)');
   const {withoutExcludedSections}=await import('../src/workspace.mjs');
   const omissions=[];

@@ -460,7 +460,7 @@ const NORMAL_TEXT=[
 const NORMAL_LONG=[BASE64,JSON.stringify({artifact:BASE64})];
 const SECRET_TEXT=()=>[
   `Bearer ${OP}`,`api_key=${OP}`,`password: ${OP}`,JSON.stringify({access_token:OP}),`cookie: sid=ok; other=${OP}`,
-  'prefix'+'ghp_'+'A'.repeat(36),`https://user:${OP}@host.acme-corp.io/`,`whsec_${OP}`,`value ${KNOWN} here`,
+  'prefix'+'ghp_'+'A'.repeat(36),'https://user:' + OP + '@host.acme-corp.io/',`whsec_${OP}`,`value ${KNOWN} here`,
   JSON.stringify({a:'Bearer',b:OP}),JSON.stringify(['Bearer',OP]),JSON.stringify(['password=',OP]),
   ...pemBodies().map(p=>p.noBegin),
 ];
