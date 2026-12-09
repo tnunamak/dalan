@@ -460,10 +460,11 @@ const NORMAL_TEXT=[
 const NORMAL_LONG=[BASE64,JSON.stringify({artifact:BASE64})];
 const SECRET_TEXT=()=>[
   `Bearer ${OP}`,`api_key=${OP}`,`password: ${OP}`,JSON.stringify({access_token:OP}),`cookie: sid=ok; other=${OP}`,
-  'prefix'+'ghp_'+'A'.repeat(36),'https://user:' + OP + '@host.acme-corp.io/',`whsec_${OP}`,`value ${KNOWN} here`,
+  'prefix'+'ghp_'+'A'.repeat(36),`https://user:${OP}@host.invalid/`,`whsec_${OP}`,`value ${KNOWN} here`,
   JSON.stringify({a:'Bearer',b:OP}),JSON.stringify(['Bearer',OP]),JSON.stringify(['password=',OP]),
   ...pemBodies().map(p=>p.noBegin),
 ];
+const FIXTURE_HOST=/@[a-z0-9.-]+\.(?:invalid|test|example|localhost)\//;
 const MEDIUM=text=>/^(?:Bearer |api_key=|password: |\{"access_token"|cookie: )/.test(text);
 const SECRET_STRUCTURED=()=>[{access_token:OP},{a:'Bearer',b:OP},['Bearer',OP],['password=',OP],{x:['Bearer',OP]}];
 const leakOf=value=>{
@@ -499,24 +500,21 @@ test('model: normal text passes every sink unchanged and is admitted',() => {
 test('model: secret inputs are masked by every sink and refused at intake',() => {
   registerSecret(KNOWN);
   const failures=[];
-  for(const text of SECRET_TEXT()) {
+  for(const text of [...SECRET_TEXT(),'https://user:' + OP + '@host.acme-corp.io/']) {
     const leak=leakOf(text);
     for(const [name,sink] of Object.entries(TEXT_SINKS)) if(JSON.stringify(sink(text)).includes(leak)) failures.push(`${name} leaks ${text.slice(0,60)}`);
     // Intake refuses known values and strong formats; it warns on labelled (medium-precision) values. A credential
     // split across JSON siblings is a sink concern.
     if(text.startsWith('{"a"')||text.startsWith('["')) continue;
     if(MEDIUM(text)) {if(hasSecretContent({brief:text})||!redaction.hasCredentialHints({brief:text})) failures.push(`intake does not warn-only on ${text.slice(0,60)}`);}
+    // A password URL on an RFC 2606 or RFC 6761 reserved host is a fixture: intake admits it; the sinks above still mask it.
+    else if(FIXTURE_HOST.test(text)) {if(hasSecretContent({brief:text})) failures.push(`intake refuses fixture ${text.slice(0,60)}`);}
     else if(!hasSecretContent({brief:text})) failures.push(`intake admits ${text.slice(0,60)}`);
   }
   for(const value of SECRET_STRUCTURED()) {
     for(const [name,sink] of [['redactOutput',redactOutput],['redactLogEntry',redactLogEntry],['redactSinkText',v=>redactSinkText(JSON.stringify(v))]]) {
       if(JSON.stringify(sink(value)).includes(OP)) failures.push(`${name} leaks ${JSON.stringify(value)}`);
     }
-  }
-  // A password URL on an RFC 2606 or RFC 6761 reserved host is a fixture: intake admits it, every sink still masks it.
-  for(const text of [`https://user:${OP}@host.invalid/`,`https://user:${OP}@example.test/profile`]) {
-    if(hasSecretContent({brief:text})) failures.push(`intake refuses fixture ${text.slice(0,60)}`);
-    for(const [name,sink] of Object.entries(TEXT_SINKS)) if(JSON.stringify(sink(text)).includes(OP)) failures.push(`${name} leaks ${text.slice(0,60)}`);
   }
   assert.deepEqual(failures,[]);
 });
