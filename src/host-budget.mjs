@@ -98,7 +98,7 @@ export async function runHostBudget(options) {
       await waitForHostAdmission(Math.min(deadline,performance.now()+1000+Math.random()*2000),cancelled);
       if (cancelled()) return {...result,cancelled:true,busy_retries:busyRetries};
       if (performance.now() >= deadline) {
-        return {...result,error:`${result.error} (waited ${Math.round(performance.now()-waitStarted)} ms)`,busy_retries:busyRetries};
+        return {...result,check_busy:true,error:`${result.error} (waited ${Math.round(performance.now()-waitStarted)} ms)`,busy_retries:busyRetries};
       }
       busyRetries++;
     }

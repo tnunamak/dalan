@@ -85,8 +85,11 @@ export function controlScopeText(type,{ref,claimed=false}={}) {
   throw new Error(`unknown control type ${type}`);
 }
 
+export const withCheckBusy=check=>check.status==='busy'?{...check,reason:'check_busy',retryable:true}:check;
+
 export const checkOutcome=(job,run)=>{
   const base=`check_id=${job.check_id};check_run_id=${job.id}`;
+  if(job.status==='busy') return ['check_skipped',`${base};check_busy`];
   const skipped=job.skipped_segments??run?.skipped_segments??(run?.exit_code===77?1:0);
   const detail=job.check_summary??run?.check_summary??(skipped?`skipped_segments=${skipped}`:null);
   const suffix=detail?`;${detail}`:'';
