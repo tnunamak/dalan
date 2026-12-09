@@ -724,6 +724,12 @@ if(batchClaimProfile) {
     claim_id:string,input_offset:{type:'integer',minimum:0,maximum:SCOPED_SOURCE_MAX_BYTES},input_sha256:hashField,
   });
 }
+// The frozen legacy-v46 and qualified protocol-v0 catalogs predate the optional test-file selector; the server still accepts it.
+if(catalogProfile==='legacy-v46'||catalogProfile==='protocol-v0') {
+  const check=tools.find(tool=>tool.name==='run_check');
+  check.description='Start a listed repository check. Returns immediately for long checks; poll workspace_result for status and result. Fast checks may return a completed receipt. Unknown check_id returns available IDs.';
+  delete check.inputSchema.properties.test_files;
+}
 // Opt-in compatibility catalog only; grant and lease enforcement are unchanged.
 if(catalogProfile==='legacy-v46') {
   const names=new Set(['list_pending','claim','get','ack_message','progress','finish',

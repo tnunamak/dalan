@@ -9,7 +9,7 @@
     "worker_host_ref": "local OAuth protocol fixture; not a live hosted worker",
     "protocol": "protocol-v0",
     "sdk": null,
-    "catalog_fingerprint": "f9a6456fb0e7ec80bed28b985cab1b4585b645f1ed0111f5338e8cd5737486b5"
+    "catalog_fingerprint": "a7dff975bf96b3cb6fb0436ae3c597db5543e6cb4cca5b9874f551f2e88f0b12"
   },
   "roles": [
     "worker"
