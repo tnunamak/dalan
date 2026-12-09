@@ -6,14 +6,19 @@ import { resolve } from 'node:path';
 
 const agentPath = resolve(new URL('../bin/dot-acp-agent.mjs', import.meta.url).pathname);
 
+const STDERR_LIMIT_BYTES = 4096;
+export function appendAdapterStderr(previous, chunk) {
+  const tail = chunk.subarray(Math.max(0, chunk.length - STDERR_LIMIT_BYTES));
+  const keep = Math.min(previous.length, STDERR_LIMIT_BYTES - tail.length);
+  return Buffer.concat([previous.subarray(previous.length - keep), tail], keep + tail.length);
+}
+
 export function startAdapter(env, cwd = process.cwd()) {
   const child = spawn(process.execPath, [agentPath], { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, ...env }, cwd });
   const pending = new Map(), updates = [], requests = [], errors = [];
-  let id = 0, stderr = '', closed;
-  const stderrLimit = 16 * 1024;
-  child.stderr.setEncoding('utf8');
-  child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-stderrLimit); });
-  const failed = i => ({jsonrpc:'2.0',id:i,error:{code:'adapter_exited',message:`adapter exited (${closed}): ${stderr.slice(-400)}`}});
+  let id = 0, stderr = Buffer.alloc(0), closed;
+  child.stderr.on('data', chunk => { stderr = appendAdapterStderr(stderr, chunk); });
+  const failed = i => ({jsonrpc:'2.0',id:i,error:{code:'adapter_exited',message:`adapter exited (${closed}): ${stderr.subarray(-400).toString('utf8')}`}});
   const close = reason => {
     if (closed !== undefined) return;
     closed = reason;
@@ -49,7 +54,7 @@ export function startAdapter(env, cwd = process.cwd()) {
   const notify = (method, params) => write({jsonrpc:'2.0',method,params});
   const api = {
     child, updates, requests, errors, exited, send, notify,
-    respond: (id, result) => write({jsonrpc:'2.0',id,result}), stderr: () => stderr,
+    respond: (id, result) => write({jsonrpc:'2.0',id,result}), stderr: () => stderr.toString('utf8'),
     async init() {
       const r = await send('initialize', { protocolVersion: 2, info: { name: 't3-code', version: '0' }, capabilities: { elicitation: { form: {} } }, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false }, clientInfo: { name: 't3-code', version: '0' } });
       return r.result;

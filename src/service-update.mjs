@@ -268,8 +268,9 @@ function discardJournal(home, tx) {
 function restoreFromJournal(home, tx) {
   if (tx.phase === 'committed') {
     fs.rmSync(path.join(home, 'update-transaction.json'), { force: true });
-    try { fs.rmSync(path.dirname(tx.snapshot), { recursive: true, force: true }); } catch { /* committed service stays selected */ }
-    return;
+    try { fs.rmSync(path.dirname(tx.snapshot), { recursive: true, force: true }); }
+    catch { return 'backup cleanup failed after recovering a committed update'; }
+    return null;
   }
   if (tx.phase === 'switched') restoreFiles(home, tx);
   discardJournal(home, tx);
@@ -284,8 +285,8 @@ export function recoverService({ home }) {
   try {
     const journal = readJournal(home);
     if (!journal) return { outcome: 'nothing_pending' };
-    restoreFromJournal(home, journal.tx);
-    return { outcome: 'recovered' };
+    const warning = restoreFromJournal(home, journal.tx);
+    return { outcome: 'recovered', ...(warning ? { cleanup_warning: warning } : {}) };
   } finally { release(); }
 }
 async function recover(home, control, probe, healthTimeoutMs) {
@@ -392,9 +393,9 @@ export async function updateService({ home, check = false, yes = false, retry = 
   privateDir(home);
   const releaseLock = acquireUpdateLock(home);
   const resultFile = path.join(home, 'update-result.json');
-  let result, attempted, phase = 'recover';
+  let result, attempted, recoveryWarning, phase = 'recover';
   try {
-    await recover(home, control, probe, healthTimeoutMs);
+    recoveryWarning = await recover(home, control, probe, healthTimeoutMs);
     phase = 'read_install';
     const { value: storedReceipt, file: receiptFile } = readReceipt(home);
     const receipt = adoptInstall(storedReceipt, home);
@@ -525,8 +526,12 @@ export async function updateService({ home, check = false, yes = false, retry = 
     }
     throw error;
   } finally {
-    try { if (result) recordResult(resultFile, result, startedAtMs); }
-    finally { releaseLock(); }
+    try {
+      if (result) {
+        if (recoveryWarning) result.cleanup_warning = [recoveryWarning, result.cleanup_warning].filter(Boolean).join('; ');
+        recordResult(resultFile, result, startedAtMs);
+      }
+    } finally { releaseLock(); }
   }
 }
 

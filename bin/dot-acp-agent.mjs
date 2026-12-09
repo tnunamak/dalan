@@ -156,7 +156,12 @@ function attachExistingDecision(parsed,attempt,row,worker) {
     throw new Refusal('Existing work belongs to a different continuation; no new work was submitted.');
   return decisionMembership(row);
 }
-const attachedAdmission = row => ({ status: row.status, execution: row.execution, ...(row.status === 'queued' ? row.admission : {}) });
+const attachedAdmission = row => ({
+  ...(row.status === 'queued' ? row.admission : {}),
+  status: row.status,
+  execution: row.execution ?? row.admission?.execution,
+  submission_warnings: row.submission_warnings ?? row.admission?.submission_warnings,
+});
 
 function assertReadIntent(intent,assignment) {
   if(!intent) return;
@@ -366,10 +371,9 @@ async function acquire(s, parsed, ctl) {
         const current=await readRow(rid,ctl.abort.signal,true).catch(()=>null);
         const state=current?.status??admitted.status??'queued';
         prepared.admission=current ? attachedAdmission(current)
-          : { status:state, execution:admitted.execution,
-            ...(state==='queued' ? admitted.admission : {}), submission_warnings:admitted.submission_warnings };
+          : attachedAdmission({ ...admitted, status: state });
       } else {
-        prepared.admission=admitted.admission??{status:admitted.status??'queued',execution:admitted.execution,submission_warnings:admitted.submission_warnings};
+        prepared.admission=attachedAdmission({ ...admitted, status: admitted.status ?? 'queued' });
       }
       prepared.repositoryContext=withReadScope(prepared.repositoryContext,admitted.repository_scope?.scope_paths,admitted.repository_scope?.file_count);
     }
@@ -497,8 +501,10 @@ function admissionText(admission, attached) {
   const duration = ms => ms < 1000 ? `${ms} ms` : ms < 60000 ? `${Math.round(ms / 1000)} s` : `${Math.round(ms / 60000)} min`;
   const counts = (record, keys) => keys.filter(key => count(record?.[key])).map(key => `${key.replaceAll('_', ' ')} ${record[key]}`);
   const window = days => count(days) ? `, ${days} days` : '';
-  const line = [start === 'now' && Date.parse(reserved_until)>Date.now() ? 'slot reserved' : ['queued','now'].includes(start) ? 'queued' :
-    ['queued', 'claimed', 'finished', 'cancelled'].includes(status) ? status : attached ? 'attached' : 'queued'];
+  const terminalOrHeld = ['claimed', 'finished', 'cancelled'].includes(status);
+  const line = [terminalOrHeld ? status :
+    start === 'now' && Date.parse(reserved_until)>Date.now() ? 'slot reserved' :
+    status === 'queued' || ['queued','now'].includes(start) ? 'queued' : attached ? 'attached' : 'queued'];
   if (['host', 'worker', 'none'].includes(execution)) line.push(`execution ${execution}`);
   if (count(ahead?.count)) {
     const age = count(ahead.oldest_age_ms) ? ` (oldest ${duration(ahead.oldest_age_ms)})` : '';
