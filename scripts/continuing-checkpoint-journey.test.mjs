@@ -20,6 +20,73 @@ test('ordinary work has a current-claim recovery view, never inferred from a hea
   assert.equal(recovery.checkpoint,null);
 });
 
+function continuationLeaseFixture(t,id) {
+  let now=Date.parse('2026-11-18T09:00:00Z');
+  const store=new Store(':memory:',{now:()=>now,resumeIdleMs:0});
+  t.after(()=>store.db.close());
+  store.submit({schema_version:1,request_id:id,brief:'Fixture work',inputs:[],
+    expected_output:'One result',execution_scope:'read-only'},{mode:'none'},null,'fixture owner');
+  let grant=store.claim(id,'first fixture run');
+  const progress=note=>store.progress(id,grant.claim_id,note);
+  return {
+    progress,
+    checkpoint:(key,summary)=>progress('CHECKPOINT v1: '+JSON.stringify({key,summary,artifact_ids:[]})),
+    deadline:()=>Date.parse(store.get(id).claim.lease_expires_at),
+    advance:ms=>{now+=ms;},
+    recorded:()=>store.db.prepare('SELECT note FROM progress WHERE request_id=? ORDER BY id').all(id).map(row=>row.note),
+    regrant:()=>{
+      now=Date.parse(store.get(id).claim.lease_expires_at)+1;
+      store.sweepStaleLeases();
+      grant=store.claim(id,'second fixture run');
+    },
+  };
+}
+
+test('each new continuation checkpoint renews, but replay and conflict do not',t=>{
+  const f=continuationLeaseFixture(t,'fixture_distinct_checkpoint_lease');
+  const initial=f.deadline();
+  f.advance(30_000);
+  const first=f.checkpoint('first','Saved first fixture result.');
+  assert.equal(first.duplicate,false);
+  assert.ok(f.deadline()>initial,'first accepted checkpoint extends the lease');
+  const firstDeadline=f.deadline();
+  f.advance(30_000);
+  const second=f.checkpoint('second','Saved second fixture result.');
+  assert.ok(second.checkpoint.sequence>first.checkpoint.sequence);
+  assert.ok(f.deadline()>firstDeadline,'later accepted checkpoint extends the lease too');
+  const secondDeadline=f.deadline();
+  f.advance(30_000);
+  assert.deepEqual(f.checkpoint('second','Saved second fixture result.'),{...second,duplicate:true});
+  assert.equal(f.deadline(),secondDeadline,'exact checkpoint replay does not renew the lease');
+  assert.throws(()=>f.checkpoint('second','Different fixture result.'),/work_checkpoint_key_conflict/);
+  assert.equal(f.deadline(),secondDeadline,'conflicting checkpoint does not renew the lease');
+  assert.deepEqual(f.recorded(),Array(2).fill('A continuation checkpoint was accepted.'),'only fixed text reaches the legacy progress log');
+});
+
+test('ordinary progress repeats remain observations across blank and dispatch notes, not across claim epochs',t=>{
+  const f=continuationLeaseFixture(t,'fixture_repeat_progress_lease');
+  f.advance(30_000);
+  f.progress('Reviewed fixture A.');
+  const firstDeadline=f.deadline();
+  for (const noise of ['   ','dispatched_at=2026-11-18T09:02:00Z']) {
+    f.advance(30_000);
+    f.progress(noise);
+    assert.equal(f.deadline(),firstDeadline,'non-work note does not renew the lease');
+    f.advance(30_000);
+    f.progress('  Reviewed fixture A.  ');
+    assert.equal(f.deadline(),firstDeadline,'non-work note does not make repeated progress renew again');
+  }
+  f.advance(30_000);
+  f.progress('Reviewed fixture B.');
+  assert.ok(f.deadline()>firstDeadline,'different ordinary progress still renews');
+  assert.equal(f.recorded().length,6,'all original observations remain in the progress log');
+  f.regrant();
+  const secondClaimDeadline=f.deadline();
+  f.advance(30_000);
+  f.progress('Reviewed fixture B.');
+  assert.ok(f.deadline()>secondClaimDeadline,'repeat marker does not carry into a new claim');
+});
+
 test('expired-host recovery carries only the accepted checkpoint and keeps original result separate',t=>{
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'checkpoint-interrupted-'));
   const dbPath=path.join(dir,'bridge.db');

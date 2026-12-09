@@ -16,7 +16,11 @@ export function migrateWorkRecovery(db) {
     summary TEXT NOT NULL, artifact_refs TEXT NOT NULL, accepted_at TEXT NOT NULL,
     UNIQUE(request_id,epoch,operation)
   );
-  CREATE INDEX IF NOT EXISTS work_checkpoint_latest ON work_checkpoints(request_id,worker,seq);`);
+  CREATE INDEX IF NOT EXISTS work_checkpoint_latest ON work_checkpoints(request_id,worker,seq);
+  CREATE TABLE IF NOT EXISTS claim_progress_dedup(
+    request_id TEXT PRIMARY KEY REFERENCES assignments(request_id) ON DELETE CASCADE,
+    claim_id TEXT NOT NULL, note_digest TEXT NOT NULL
+  );`);
 }
 function parse(note) {
   let value;
@@ -60,7 +64,8 @@ export function saveWorkCheckpoint(store,context,note) {
     .run(work,worker,claim.epoch,value.key,intent,value.summary,JSON.stringify(artifacts),accepted_at);
   // Keep the ordinary progress log useful without duplicating private checkpoint
   // content into the unfenced legacy get projection or its notifications.
-  store.progressInTransaction(work,claimId,'A continuation checkpoint was accepted.',subject,false,worker);
+  // The insert, not the fixed public text, is evidence of a new checkpoint.
+  store.progressInTransaction(work,claimId,'A continuation checkpoint was accepted.',subject,false,worker,null,{acceptedCheckpoint:true});
   return {recorded:true,checkpoint:{sequence:Number(saved.lastInsertRowid),accepted_at,epoch:claim.epoch},duplicate:false};
 }
 
