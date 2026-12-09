@@ -565,7 +565,9 @@ function checkCatalog(repo, dir, invalidOwnerChecks = new Map()) {
       const globs=check?.test_path_globs;
       const test_path_globs=Array.isArray(globs)&&globs.length<=MAX_SELECTED_TESTS?globs.filter(testGlob):[];
       const testTemplate=globs!==undefined||Array.isArray(check?.argv)&&check.argv.some(arg=>typeof arg==='string'&&arg.includes(TEST_SLOT));
-      invalidOwnerChecks.set(id,{reason:error.message,test_path_globs,unknown_test_scope:testTemplate&&!test_path_globs.length});
+      // A surviving glob is only a partial view of the owner's intended test scope.
+      const completeScope=Array.isArray(globs)&&globs.length>0&&test_path_globs.length===globs.length;
+      invalidOwnerChecks.set(id,{reason:error.message,test_path_globs,unknown_test_scope:testTemplate&&!completeScope});
     }
   }
   if (!specs.has('default') && !denied.has('default')) {
