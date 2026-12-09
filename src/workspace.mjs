@@ -579,9 +579,10 @@ function sectionPaths(lines) {
 // omissions. Only the shown text changes; the patch and its digest stay whole for the owner. A changed file under
 // an exclusion whose section cannot be found withholds the whole shown diff, so an exclusion never leaks by a spelling.
 export function withoutExcludedSections(patch,excluded,omissions,changed=[]) {
-  const roots=[...new Set((excluded??[]).map(entry=>entry?.path).filter(file=>typeof file==='string'))];
-  if(!roots.length||!patch) return {text:patch,withheld:false};
-  const isExcluded=file=>roots.some(root=>file===root||file.startsWith(`${root}/`));
+  // The same canonical comparison as read_file's exclusion, so a case or NFC alias of an excluded name is caught too.
+  const roots=new Set((excluded??[]).map(entry=>entry?.path).filter(file=>typeof file==='string').map(canonicalPath));
+  if(!roots.size||!patch) return {text:patch,withheld:false};
+  const isExcluded=file=>isExcludedPath(file,roots);
   let text='';const dropped=new Set();
   for(const section of patch.split(/^(?=diff --git )/m)) {
     if(!section.startsWith('diff --git ')) {text+=section;continue;}
@@ -589,10 +590,10 @@ export function withoutExcludedSections(patch,excluded,omissions,changed=[]) {
     const paths=[...sectionPaths(lines.slice(0,body<0?lines.length:body))];
     const hit=paths.find(isExcluded);
     if(hit===undefined) {text+=section;continue;}
-    for(const path of paths) dropped.add(path);
+    for(const path of paths) dropped.add(canonicalPath(path));
     omissions.push({path:hit,size:null,reason:'excluded'});
   }
-  return {text,withheld:changed.some(file=>isExcluded(file)&&!dropped.has(file))};
+  return {text,withheld:changed.some(file=>isExcluded(file)&&!dropped.has(canonicalPath(file)))};
 }
 // Excluded implementation files never enter the runner's source tree. Skip-worktree
 // keeps these deliberate omissions out of the worker's patch without reading blobs.

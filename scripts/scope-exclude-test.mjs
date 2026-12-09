@@ -386,7 +386,7 @@ assert.throws(() => validateSubmission(task(['codex-rs']), { scanInput: scan }),
     assert.doesNotThrow(withDiff('-    `https://user:' + 'pw@' + host + '/profile`,'),host);
   assert.throws(withDiff('+const url = "https://user:' + 'pw' + '@evil.test.com/x";'), /hard sensitive patch content/);
   // The reserved name must end the host: a later @, _ or label still names a real host and is refused.
-  for(const host of ['foo.test@evil.com','foo.test_evil.com','localhost@evil.com','x.test:443@evil.com','x.test;@evil.com','x.test,@evil.com','localhost:443@evil.com'])
+  for(const host of ['foo.test@evil.com','foo.test_evil.com','localhost@evil.com','x.test:443@evil.com','x.test;@evil.com','x.test,@evil.com','localhost:443@evil.com','x.test\t@evil.com','localhost\n@evil.com'])
     assert.throws(withDiff('+const url = "https://u:' + 'pw@' + host + '/x";'), /hard sensitive patch content/, host);
   assert.doesNotThrow(withDiff('+const url = "https://u:' + 'pw@foo.test./x";'));
   assert.throws(withDiff('+const slack = "' + 'xoxb-' + '123456789012-abcdefghij";'), /hard sensitive patch content/);
@@ -692,6 +692,12 @@ console.log('PASS inlined diffs: content and hunk context are code; header paths
   const underDir=withoutExcludedSections(nested,[{path:'secrets'}],[],['secrets/key.txt','keep.txt']);
   assert.ok(!underDir.withheld&&!underDir.text.includes('secrets/')&&underDir.text.includes('keep.txt'),underDir.text);
   assert.equal(withoutExcludedSections(section('a/keep.txt','b/keep.txt'),[{path:'secrets'}],[],['secrets/key.txt','keep.txt']).withheld,true);
+  // A case or NFC alias of an excluded name is dropped, as read_file refuses it.
+  const alias=section('a/docs/PRIVATE-NOTE.TXT','b/docs/PRIVATE-NOTE.TXT')+section('a/keep.txt','b/keep.txt');
+  const aliased=withoutExcludedSections(alias,[{path:'docs/private-note.txt'}],[],['docs/PRIVATE-NOTE.TXT','keep.txt']);
+  assert.ok(!aliased.withheld&&!aliased.text.includes('PRIVATE')&&aliased.text.includes('keep.txt'),aliased.text);
+  const decomposed='cafe\u0301.txt';
+  assert.equal(withoutExcludedSections(section('a/'+decomposed,'b/'+decomposed),[{path:'caf\u00e9.txt'}],[],[decomposed]).text,'');
   // An excluded file that changed but cannot be found withholds the whole shown diff.
   assert.equal(withoutExcludedSections(section('a/keep.txt','b/keep.txt'),[{path:'gone.txt'}],[],['gone.txt','keep.txt']).withheld,true);
   console.log('PASS secret in a change: named by file, line and rule; --exclude-sensitive drops the file from a read-only job');
