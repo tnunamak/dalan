@@ -10,7 +10,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { checkOutcome } from './lifecycle.mjs';
 import { CHECK_RESPONSE_MS, checkResponse } from './check-response.mjs';
 import { secretContent, isSensitiveRepoPath, matchesCredentialPathTerm, withheldRepoPath, isSourceExemptionPath, sensitivePolicyPaths } from './submission-policy.mjs';
-import { argvTestFiles, assignmentInput, assignmentNamedCheck, isNamedCheck, prepareGithubRepo, detectCheck, detectCheckWithOrigin, availableChecks, workspaceCheck, mirrorPath, withCheckMetadata, checkSpecsAt, checkSummary, selectCheckTestFiles } from './projects.mjs';
+import { argvTestFiles, assignmentInput, assignmentNamedCheck, isNamedCheck, prepareGithubRepo, detectCheck, detectCheckWithOrigin, availableChecks, workspaceCheck, mirrorPath, withCheckMetadata, checkSpecsAt, checkSummary, selectCheckTestFiles, isCheckTestPath } from './projects.mjs';
 import { hostBackend, hostReadiness, capabilityNotAvailable, TRUST, withEvidence } from './execution.mjs';
 import { redactSecrets, redactOutput, privateKeyHeader } from './redaction.mjs';
 import { hostCheckRefusal, hostCheckAuthorization, isFilteredHostRead } from './host-execution-policy.mjs';
@@ -1522,21 +1522,25 @@ export class Workspace {
   }
   // The automatic check runs the job's own tests: an owner-configured test-file
   // check whose globs match a test file the change adds or edits, else 'default'.
-  finishCheckChoice(repo,dir,changed) {
-    const invalidOwnerChecks=new Map(), ids=availableChecks(repo,dir,invalidOwnerChecks);
-    const matches=globs=>Array.isArray(globs)&&changed.some(file=>globs.some(glob=>path.matchesGlob(file,glob))&&fs.existsSync(path.join(dir,file)));
+  finishCheckChoice(repo,dir,changed,invalidOwnerChecks=new Map()) {
+    const ids=availableChecks(repo,dir,invalidOwnerChecks);
+    const present=file=>fs.existsSync(path.join(dir,file));
+    const matches=globs=>Array.isArray(globs)&&changed.some(file=>globs.some(glob=>path.matchesGlob(file,glob))&&present(file));
+    let unknownTestScope=null;
     for(const id of [...ids,...invalidOwnerChecks.keys()].sort()) {
       if(id===CHECK_BEFORE_FINISH) continue;
       const invalid=invalidOwnerChecks.get(id);
       if(invalid) {
         if(matches(invalid.test_path_globs)) return id; // Check the selected id strictly; never substitute another test for an invalid one.
+        if(unknownTestScope===null&&invalid.unknown_test_scope&&changed.some(file=>isCheckTestPath(file)&&present(file))) unknownTestScope=id;
         continue;
       }
       const found=detectCheckWithOrigin(repo,dir,id);
       // Only an owner-configured check may replace the default: a check the checkout itself declares would be refused at run time.
       if(found?.from==='owner_config'&&matches(found.spec?.test_path_globs)) return id;
     }
-    return ids.includes(CHECK_BEFORE_FINISH)||invalidOwnerChecks.has(CHECK_BEFORE_FINISH)?CHECK_BEFORE_FINISH:null;
+    // Unusable selection metadata cannot justify substituting the default for a changed test.
+    return unknownTestScope??(ids.includes(CHECK_BEFORE_FINISH)||invalidOwnerChecks.has(CHECK_BEFORE_FINISH)?CHECK_BEFORE_FINISH:null);
   }
   async checkBeforeFinish(requestId,claimId,subject,worker='dot',{waitMs=CHECK_BEFORE_FINISH_WAIT_MS,outcome='completed',deferPending=false}={}) {
     const a=this.store.get(requestId);
@@ -1583,7 +1587,8 @@ export class Workspace {
       diffSha=diff.sha256;
       if(covered()) return null;
       if(!diff.paths.length) return skipped('no_changes');
-      const checkId=this.finishCheckChoice(input.github_repo,dir,diff.paths);
+      const invalidOwnerChecks=new Map();
+      const checkId=this.finishCheckChoice(input.github_repo,dir,diff.paths,invalidOwnerChecks);
       if(!checkId) return skipped('no_default_check');
       // One automatic attempt per diff: when that attempt ended without a completed result, a retried finish stores the report
       // rather than start the same check again.
@@ -1596,7 +1601,8 @@ export class Workspace {
       try { started=await start(checkId); }
       catch(error) { if(checkId===CHECK_BEFORE_FINISH) throw error; started={skipped:true,reason:checkSkipReason(error)}; }
       await settle();
-      if(unusable(started)&&!started?.reason?.startsWith('owner_check_invalid:')&&checkId!==CHECK_BEFORE_FINISH&&availableChecks(input.github_repo,dir).includes(CHECK_BEFORE_FINISH)&&!covered()) {
+      // Earlier host refusals can mask the invalid-definition reason. The catalog still forbids replacement.
+      if(unusable(started)&&!invalidOwnerChecks.has(checkId)&&!started?.reason?.startsWith('owner_check_invalid:')&&checkId!==CHECK_BEFORE_FINISH&&availableChecks(input.github_repo,dir).includes(CHECK_BEFORE_FINISH)&&!covered()) {
         ran=CHECK_BEFORE_FINISH;
         started=await start(CHECK_BEFORE_FINISH);
         await settle();
