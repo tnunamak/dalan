@@ -109,6 +109,13 @@ export function canonicalGithubRepo(repo) {
   const bare=repo.replace(/^(?:https?:\/\/)?(?:www\.)?github\.com\//i,'').replace(/\/$/,'').replace(/\.git$/,'');
   return bare!==repo&&/^[\w.-]+\/[\w.-]+$/.test(bare)?bare:repo;
 }
+// Rendering can run more than once before a submission is accepted. Remember
+// the requester text, not a template prefix that a requester could write too.
+const requesterBriefByRenderedAssignment=new WeakMap();
+function unrenderAssignment(assignment) {
+  if(!requesterBriefByRenderedAssignment.has(assignment)) return assignment;
+  return {...assignment,brief:requesterBriefByRenderedAssignment.get(assignment)};
+}
 export function renderAssignment(assignment) {
   if(!assignment||typeof assignment!=='object') throw new Error('invalid assignment');
   if(assignment.objective===undefined&&assignment.stop_rule===undefined) return assignment;
@@ -118,7 +125,12 @@ export function renderAssignment(assignment) {
   if(assignment.inputs?.some(i=>i.github_repo)&&!scope.length&&!defaultsToRepository) throw new Error('structured repository assignment requires scope_paths');
   const revisions=(assignment.inputs||[]).map(i=>i.github_repo?`${i.github_repo} at ${i.head_sha||i.base_sha}`:JSON.stringify(i)).join('\n')||'No repository inputs';
   const outs=Array.isArray(assignment.output_paths)&&assignment.output_paths.length&&assignment.output_paths.every(p=>typeof p==='string')?`\n\n${outputBlock(assignment.output_paths)}`:'';
-  return {...assignment,brief:`Objective:\n${assignment.objective}\n\nExact inputs:\n${revisions}\n\n${defaultsToRepository?'Requested scope: pinned repository, subject to read exclusions':`Read allow-list:\n${scope.length?scope.join('\n'):'No repository scope'}`}${outs}\n\nExpected output:\n${assignment.expected_output}\n\nStop rule:\n${assignment.stop_rule}`};
+  const requesterBrief=requesterBriefByRenderedAssignment.has(assignment)
+    ?requesterBriefByRenderedAssignment.get(assignment):assignment.brief;
+  const rendered={...assignment,brief:`Objective:\n${assignment.objective}\n\nExact inputs:\n${revisions}\n\n${defaultsToRepository?'Requested scope: pinned repository, subject to read exclusions':`Read allow-list:\n${scope.length?scope.join('\n'):'No repository scope'}`}${outs}\n\nExpected output:\n${assignment.expected_output}\n\nStop rule:\n${assignment.stop_rule}`};
+  if(typeof requesterBrief==='string'&&requesterBrief.length) rendered.brief+=`\n\nRequester brief:\n${requesterBrief}`;
+  requesterBriefByRenderedAssignment.set(rendered,requesterBrief);
+  return rendered;
 }
 function loadPolicy() {
   const policyName='.config/dot-bridge/submission-policy.json';
@@ -457,6 +469,8 @@ export function validateSubmission(assignment,options={}) {
   if(options.privateOwnerProse===true) {
     const rendered=renderAssignment(assignment);
     const snapshot=decodeRequesterLocalContext(rendered.brief);
+    // Local context needs a literal brief. Refuse a structured job here, before its rendered brief is sliced and rendered again.
+    if(snapshot&&rendered.objective!==undefined) withRequesterLocalContext(unrenderAssignment(assignment),snapshot);
     const base=snapshot?{...rendered,brief:rendered.brief.slice(0,rendered.brief.indexOf(requesterLocalContextMarker))}:rendered;
     const normalized=validateSubmissionBase(base,options,true,snapshot);
     return snapshot?withRequesterLocalContext(normalized,snapshot):normalized;
@@ -832,7 +846,7 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
   const normalized=defaultsToRepository?{...rendered,scope_paths:[...scope],read_paths:[...scope]}:
     !same&&(stored!==undefined||scope.length>0)?{...rendered,scope_paths:[...scope]}:rendered;
   if(!dropped.length) {const done=withOutputPaths(withAllowList(normalized,warn));checkInstructionSize(done);return done;}
-  const final=renderAssignment({...assignment,scope_paths:narrowedScope});
+  const final=renderAssignment({...unrenderAssignment(assignment),scope_paths:narrowedScope});
   const note=`\n\nBridge scope note: ${dropped.length} sensitive file(s) are ${withholdImplementation?'withheld from the workspace':'outside scope_paths'}; do not read them: ${dropped.slice(0,20).map(d=>d.path).join(', ')}${dropped.length>20?`, and ${dropped.length-20} more`:''}.`;
   const brief=final.brief+note;
   const expanded={...final,brief,scope_paths:narrowedScope,scope_excluded:dropped,...(filtered?{filtered_host_read:true}:{}),...(defaultsToRepository||final.read_paths!==undefined?{read_paths:narrowedScope}:{}),...(final.read_list!==undefined?{read_list:narrowedScope}:{})};
@@ -898,7 +912,8 @@ export function narrowScope(scope,files,bad) {
 export async function validateSubmissionAsync(assignment,options={}) {
   if(assignment.execution_scope!=='implementation'&&!assignment.inputs?.some(input=>input.github_repo!==undefined)) return validateSubmission(assignment,options);
   let worker;
-  try { worker=new Worker(new URL(import.meta.url),{workerData:{operation:'submission',assignment,options:{...options,warnings:undefined},secrets:registeredSecrets()}}); }
+  // A worker-thread copy cannot keep the in-memory rendering provenance.
+  try { worker=new Worker(new URL(import.meta.url),{workerData:{operation:'submission',assignment:unrenderAssignment(assignment),options:{...options,warnings:undefined},secrets:registeredSecrets()}}); }
   catch(error) { throw infrastructureError(error.message); }
   return awaitSubmissionScanner(worker, assignment, options);
 }
