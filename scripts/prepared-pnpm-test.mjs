@@ -191,11 +191,14 @@ test('local pnpm archive aliases, specifiers, overrides and snapshots share pinn
   const multiline = lock.replace('    resolution: {integrity: ' + found.integrity + ', tarball: file:' + archivePath + '}',
     '    resolution:\n      integrity: ' + found.integrity + '\n      tarball: file:' + archivePath);
   assert.equal(pnpmUnsupportedReason(localRead({ ...files, 'pnpm-lock.yaml': multiline })), null);
+  // An importer may climb to the same tarball through its parent directories, as long as the joined path stays in the repository.
+  const climbing = lock.replace('specifier: file:./vendor/vendored.tgz', 'specifier: file:../../' + archivePath);
+  assert.equal(pnpmUnsupportedReason(localRead({ ...files, 'pnpm-lock.yaml': climbing })), null);
 });
 test('unsupported or inconsistent local pnpm inputs are refused before preparation', () => {
   const fixture = localArchiveFixture(), lock = fixture['pnpm-lock.yaml'];
   const reason = extra => pnpmUnsupportedReason(localRead({ ...fixture, ...extra }));
-  for (const suffix of ['../vendored.tgz', '/vendor/vendored.tgz', 'vendor/directory', 'vendor/vendored.zip'])
+  for (const suffix of ['../../../vendored.tgz', '/vendor/vendored.tgz', 'vendor/directory', 'vendor/vendored.zip'])
     assert.match(reason({ 'pnpm-lock.yaml': lock.replace('specifier: file:./vendor/vendored.tgz', 'specifier: file:' + suffix) }), /relative in-tree \.tgz/);
   assert.match(reason({ 'pnpm-lock.yaml': lock.replace('specifier: file:./vendor/vendored.tgz', 'specifier: file:.hidden/vnd.tgz') }), /cannot be hidden or sensitive/);
   assert.match(reason({ 'pnpm-lock.yaml': lock.replace('integrity: ' + archiveSRI(archiveBytes) + ', ', '') }), /needs one sha512 integrity/);
@@ -293,8 +296,8 @@ test('a locally packed archive is copied into offline pnpm preparation and binds
   const rel = 'vendor/tiny-vendored-1.0.0.tgz';
   const manifest = { name: 'archive-fixture', private: true, packageManager: `pnpm@${pnpmVersion}`, dependencies: { 'tiny-vendored': 'file:' + rel } };
   writeLocalFixture(dir, { 'package.json': manifest, [rel]: fs.readFileSync(archive.file) });
-  const env = { ...deadRegistryEnv(), CI: 'true', npm_config_userconfig: emptyRc };
-  const lock = spawnSync('pnpm', ['install', '--lockfile-only', '--offline', '--no-frozen-lockfile', '--ignore-scripts', '--ignore-pnpmfile'], { cwd: dir, env, encoding: 'utf8' });
+  const env = { ...offlineEnv(), CI: 'true' };
+  const lock = spawnSync('pnpm', ['install', '--lockfile-only', '--ignore-scripts', '--ignore-pnpmfile', '--registry', registryUrl, '--store-dir', path.join(root, 'lock-store')], { cwd: dir, env, encoding: 'utf8' });
   assert.equal(lock.status, 0, lock.stderr || lock.stdout);
   assert.equal(pnpmUnsupportedReason(readFrom(dir)), null);
   const result = preparePnpm(dir, { cacheDir, env });

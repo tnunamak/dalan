@@ -74,17 +74,20 @@ const scalar = value => {
   return v;
 };
 const mapping = text => {
-  const entry = /^(?:'([^']+)'|"([^"]+)"|([^\s'":#][^:]*)):\s*(.*)$/.exec(text);
-  return entry ? [entry[1] ?? entry[2] ?? entry[3], entry[4]] : null;
+  // pnpm leaves a key unquoted when it can, so `tiny@file:vendor/tiny.tgz:` is one key: an unquoted key ends at the first colon followed by space or end of line.
+  const entry = /^(?:'([^']+)'|"([^"]+)"|([^\s'":#].*?)):(?:\s+(.*)|\s*$)/.exec(text);
+  return entry ? [entry[1] ?? entry[2] ?? entry[3], entry[4] ?? ''] : null;
 };
 function localArchive(value, importer = '.') {
   const spec = scalar(value);
   const match = /^(?:(.+)@)?file:(\S+)$/.exec(spec ?? '');
   const name = match?.[1] ?? null;
   const suffix = match?.[2]?.replace(/^\.\//, '');
-  if (!suffix?.endsWith('.tgz') || !safeImporter(suffix) || name && !PACKAGE_NAME.test(name))
+  // An importer's specifier is relative to the importer and may climb to a tarball elsewhere in the repository
+  // (`file:../../vendor/x.tgz`); after joining, the path must still be a plain repository-relative path.
+  const file = suffix && importer !== '.' && !suffix.startsWith('/') ? path.posix.normalize(importer + '/' + suffix) : suffix;
+  if (!file?.endsWith('.tgz') || !safeImporter(file) || name && !PACKAGE_NAME.test(name))
     throw new Error(UNSUPPORTED_RESOLUTION + ': a file: dependency must name a relative in-tree .tgz');
-  const file = importer === '.' ? suffix : importer + '/' + suffix;
   if (file.split('/').some(part => part.startsWith('.') || part.toLowerCase() === 'node_modules') || withheldRepoPath(file))
     throw new Error('local .tgz archive paths cannot be hidden or sensitive');
   return { name, file };
@@ -186,7 +189,8 @@ export function parseLock(lockText) {
         if (link) links.push({ importer: '.', kind: link[1], target: link[2] });
       }
       if (section === 'snapshots' && LOCAL.test(line)) {
-        if (item && !item[1]) {
+        // A snapshot with no dependencies is written `key: {}`.
+        if (item && /^(?:\{\s*\})?$/.test(item[1])) {
           const value = localArchive(item[0]);
           if (value.name) { references.push({ value }); continue; }
         }
