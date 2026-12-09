@@ -5,7 +5,8 @@ import { redactSinkText } from './redaction.mjs';
 
 export const recentJobLimit = 50;
 const receiptLimit = 80, lineProbe = 513, previewLimit = 160;
-const receiptScanLimit = 50_000, receiptScanMs = 5_000;
+// Time, not entry count, bounds the scan: a home with 69,000 receipts scans in about 1 s.
+const receiptScanMs = 5_000;
 const requestId = /^[-\w]{8,128}$/;
 const capability = /^[a-f0-9]{64}$/;
 const receiptName = /^[a-f0-9]{64}\.json$/;
@@ -82,11 +83,10 @@ export function recentReceiptProofs(directory) {
   if(!folder.isDirectory()||folder.uid!==uid||(folder.mode&0o077)!==0) throw new Error('recent jobs requires a private receipt directory owned by this user');
   const latest=[];
   const deadline=performance.now()+receiptScanMs;
-  let scanned=0;
   const dir=fs.opendirSync(directory);
   try {
     for(let entry;(entry=dir.readSync());) {
-      if(++scanned>receiptScanLimit||performance.now()>=deadline) throw new Error('recent jobs stopped before it could finish scanning receipts in this home');
+      if(performance.now()>=deadline) throw new Error('recent jobs stopped before it could finish scanning receipts in this home');
       if(!receiptName.test(entry.name)) continue;
       const file=path.join(directory,entry.name);
       let stat;
