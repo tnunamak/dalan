@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { followTarget } from '../src/follow-current.mjs';
+import { requesterEvidenceOffer } from '../src/requester-evidence-offer.mjs';
 test('dalan prints help and lists workers without a deprecation notice',()=>{
   const home=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-cli-'));
   try {
@@ -38,15 +39,26 @@ test('an existing broken install cannot silently fall back to the invoking CLI',
   assert.throws(()=>select(['status']),/DALAN_NO_FOLLOW=1/,'the refusal names the escape hatch');
   for(const argv of [['--help'],['-h'],['help'],['--version'],['-v'],['doctor'],['service','status'],['setup']])
     assert.equal(select(argv),null,`repair command runs this copy despite the broken pointer: ${argv.join(' ')}`);
-  for(const argv of [['submit','--help'],['submit','-h'],['submit','--json','--help']]) {
+  for(const argv of [
+    ['submit','--help'],['submit','-h'],['submit','--json','--help'],['submit','--json','-h'],
+    ['submit','--brief','fixture text','-h'],['apply','--release','-h'],
+    ['note','--help'],['answer','--help'],['tell','--help'],
+    ['note','--json','-h'],['answer','--stdin','--json','-h'],['tell','--worker','fixture','-h'],
+    ['tell','--work','-fixture-id','--help'],
+  ]) {
     assert.equal(select(argv),null,`recognized command help works with a broken pointer: ${argv.join(' ')}`);
     const run=spawnSync(process.execPath,['bin/dalan.mjs',...argv],
       {env:{...process.env,DALAN_HOME:home,DALAN_FOLLOWED:'0',DALAN_NO_FOLLOW:'0'},encoding:'utf8'});
     assert.equal(run.status,0,run.stderr);
-    assert.match(run.stdout,/dalan submit/);
+    assert.ok(run.stdout.includes(`Usage: dalan ${argv[0]} `),run.stdout);
     assert.equal(run.stderr,'');
   }
-  for(const argv of [['note','-fixture-id','text','--help'],['submit','--brief','-h'],['unknown-command','--help']])
+  for(const argv of [
+    ['note','-fixture-id','text','--help'],['answer','-fixture-id','question','text','-h'],
+    ['note','-fixture-id','-h'],['answer','-fixture-id','question','--help'],['tell','--work','-fixture-id','text','--help'],
+    ['submit','--brief','-h'],['apply','--dir','-h'],['tell','--worker','-h'],
+    ['unknown-command','--help'],
+  ])
     assert.throws(()=>select(argv),{code:'DALAN_CURRENT_UNAVAILABLE'},`not a recognized help request: ${argv.join(' ')}`);
   assert.equal(select(['--home',home]),null,'an explicit home keeps its existing semantics');
   assert.equal(select([], {DALAN_FOLLOWED:'1'}),null,'the followed CLI does not recurse');
@@ -59,6 +71,33 @@ test('an existing broken install cannot silently fall back to the invoking CLI',
   fs.rmdirSync(target);
   fs.writeFileSync(target,'// inert installed CLI\n');
   assert.equal(select(),fs.realpathSync(target));
+});
+
+test('follow and correct-active pass single-dash IDs through as data, not options',async()=>{
+  const handle='sg_'+'a'.repeat(22),prior='-fixture-prior',id='-fixture-next';
+  const seen=[];
+  const work=async (name,args)=>{
+    seen.push([name,args.prior_request_id,args.assignment.request_id,args.assignment.brief]);
+    return {structuredContent:{subagent_id:handle,request_id:id,prior_request_id:prior,withdraw_prior:true,require_active_prior:true}};
+  };
+  for(const correct of [false,true]) {
+    const result=await requesterEvidenceOffer([handle,prior,'--request-id',id,'--brief','fixture text','--json'],{follow:!correct,correct,work});
+    assert.equal(result.exitCode,0,JSON.stringify(result));
+    assert.equal(result.value.request_id,id);
+  }
+  for(const invalid of [
+    ['-short','--request-id',id,'--brief','fixture text'],
+    [prior,'--request-id','--execution','--brief','fixture text'],
+    [prior,'--request-id',id,'--brief','fixture text','--unknown-option'],
+  ]) {
+    const result=await requesterEvidenceOffer([handle,...invalid,'--json'],{follow:true,work});
+    assert.equal(result.exitCode,2);
+    assert.equal(result.value.request_certainty,'not_sent');
+  }
+  assert.deepEqual(seen,[
+    ['dalan_work_follow',prior,id,'fixture text'],
+    ['dalan_work_correct',prior,id,'fixture text'],
+  ]);
 });
 
 test('dalan version flags print the package version',()=>{

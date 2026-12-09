@@ -20,7 +20,7 @@ export function followTarget({ ownBin, env = process.env, argv = [] }) {
   const current = path.join(home, 'current');
   // Repair and identification commands run this copy when the pointer is broken, so they stay usable to fix it.
   const repair = ['--help', '-h', 'help', '--version', '-v', 'doctor', 'service', 'setup'].includes(argv[0])
-    || (argv.some(arg => arg === '--help' || arg === '-h') && resolveHelp(argv)?.code === 0);
+    || (argv.some(arg => arg === '--help' || arg === '-h') && resolveHelp(argv, { freeTextCommandHelp: true })?.code === 0);
   const unavailable = () => repair ? null : Object.assign(new Error('The service version pointer exists but its CLI cannot be read. Repair or reinstall the service’s current version (dalan doctor, dalan service, or dalan setup), or set DALAN_NO_FOLLOW=1 to use this copy.'), {code:'DALAN_CURRENT_UNAVAILABLE'});
   const fail = () => { const error = unavailable(); if (error) throw error; return null; };
   try { fs.lstatSync(current); }

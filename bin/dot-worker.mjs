@@ -80,13 +80,17 @@ const SUBMIT_OPTIONS=[...SUBMIT_FLAGS,...SUBMIT_VALUES];
 const existingRequestId=/^[-\w]{8,128}$/;
 // A single-dash request ID is positional; double-dash words are still options.
 const positionalRequestId=id=>id&&(!id.startsWith('-')||(!id.startsWith('--')&&existingRequestId.test(id)));
-function refuseUnknownOptions(name,{flags=[],values=[],requestId=false}) {
+function refuseUnknownOptions(name,{flags=[],values=[],requestId=false,multipleIds=false,strictPositionals=false,validateValue}) {
   let id;
   for(let i=0;i<args.length;i++) {
     const arg=args[i];
-    if(values.includes(arg)) { i++; continue; }
+    if(values.includes(arg)) { i++; validateValue?.(arg,args[i]); continue; }
     if(flags.includes(arg)) continue;
-    if(requestId&&id===undefined&&positionalRequestId(arg)) { id=arg; continue; }
+    if(requestId&&positionalRequestId(arg)) {
+      if(id===undefined) { id=arg; continue; }
+      if(multipleIds) continue;
+      if(strictPositionals) throw new Error(`${name}: unexpected argument ${JSON.stringify(arg)}. See the options with: dalan ${name} --help`);
+    }
     if(arg.startsWith('-')) throw new Error(`${name}: unknown option ${JSON.stringify(arg)}. See the options with: dalan ${name} --help`);
   }
   return id;
@@ -393,10 +397,14 @@ async function ownerStates(items,legacy,deadline=null,now=()=>performance.now())
 // A peek at the owner's receipts: finished results nobody read, questions, and cancellations. Records no owner read.
 // With --mark-read it records the owner read, without fetching results, for the listed ids or for items older than --before.
 async function inbox() {
+  const valued=['--producer','--since','--before'];
+  refuseUnknownOptions('inbox',{flags:['--all','--json','--mark-read'],values:valued,requestId:true,multipleIds:true,validateValue:(flag,value)=>{
+    if(!value||value.startsWith('--')) throw new Error(flag==='--producer'?'invalid --producer':`${flag} requires a time`);
+  }});
   const all=args.includes('--all'), explicit=option('--producer');
   if(args.includes('--producer')&&(explicit===null||!producerPattern.test(explicit))) throw new Error('invalid --producer');
-  const markRead=args.includes('--mark-read'), valued=['--producer','--since','--before'];
-  const ids=args.filter((a,i)=>!a.startsWith('-')&&!valued.includes(args[i-1]));
+  const markRead=args.includes('--mark-read');
+  const ids=args.filter((a,i)=>positionalRequestId(a)&&!valued.includes(args[i-1]));
   const before=args.includes('--before')?option('--before'):null;
   if(args.includes('--before')&&!markRead) throw new Error('--before only applies to --mark-read');
   if(ids.length&&!markRead) throw new Error(`unexpected argument '${ids[0]}' (request IDs go after --mark-read)`);
@@ -757,9 +765,9 @@ async function main() {
       else if(!json&&!id.startsWith('msg_')) endNote=formatGetEndNote(result,{id,cli,decideWords});
       break; }
     case 'acknowledge-result': {
-      refuseUnknownOptions('acknowledge-result',{flags:['--json'],values:['--event','--receipt']});
-      const [id]=args,event=option('--event'),reportReceipt=option('--receipt');
-      if(!id||id.startsWith('-')||args.filter(arg=>arg!=='--json').length!==5||
+      const id=refuseUnknownOptions('acknowledge-result',{flags:['--json'],values:['--event','--receipt'],requestId:true}),
+        event=option('--event'),reportReceipt=option('--receipt');
+      if(!id||args.filter(arg=>arg!=='--json').length!==5||
         !/^[-\w]{1,128}$/.test(event??'')||!/^[-\w]{1,128}$/.test(reportReceipt??''))
         throw new Error('usage: dalan acknowledge-result ID --event EVENT_ID --receipt REPORT_RECEIPT_ID [--json]');
       const headers={'x-owner-capability':receipt(id).token};
@@ -786,7 +794,7 @@ async function main() {
           if(!value||!value.trim()||value.startsWith('-')||value.length>128)
             throw new Error(`--command-key requires a nonempty key of at most 128 characters; ${usage}`);
           key=value;
-        } else if(arg.startsWith('-')||id!==undefined)throw new Error(usage);
+        } else if(!positionalRequestId(arg)||id!==undefined)throw new Error(usage);
         else id=arg;
       }
       if(!id)throw new Error(usage);
@@ -800,7 +808,7 @@ async function main() {
       refuseUnknownOptions('status',{flags:['--json','--explain'],values:['--request']});
       if(args.includes('--request')) {
         const id=option('--request');
-        if(!id||id.startsWith('-')||args.filter(arg=>arg!=='--json').length!==2)
+        if(!positionalRequestId(id)||args.filter(arg=>arg!=='--json').length!==2)
           throw new Error('usage: dalan status --request ID [--json]');
         const row=await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,getReadHeaders(id));
         result={request_id:row.request_id,status:row.status,timing:row.timing??null};
@@ -970,8 +978,10 @@ async function main() {
       break;
     }
     case 'apply': {
-      const id=args[0]; if(!id||id.startsWith('-')) throw new Error('apply requires request id (optional --dir PATH, default the current directory; --release gives up an uncertain apply)');
-      if(args.includes('--dir')&&!option('--dir')) throw new Error('--dir requires a path');
+      const id=refuseUnknownOptions('apply',{flags:['--json','--release'],values:['--dir'],requestId:true,strictPositionals:true,validateValue:(_flag,value)=>{
+        if(!value||value.startsWith('--')) throw new Error('--dir requires a path');
+      }});
+      if(!id) throw new Error('apply requires request id (optional --dir PATH, default the current directory; --release gives up an uncertain apply)');
       const headers={'x-owner-capability':receipt(id).token};
       const got=await request('/get?id='+encodeURIComponent(id),'GET',null,headers); indexArtifacts(id,got);
       const open=got.apply?.state==='applying';

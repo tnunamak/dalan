@@ -122,6 +122,10 @@ async function main() {
   };
   const sent=async()=>{try{return completeJsonLines(await readFile(join(home,'sent.jsonl'),'utf8'));}catch(error){if(error.code==='ENOENT')return [];throw error;}};
   const requestId=await submit();
+  for(const text of ['-h','--help']) {
+    const badTell=await run([process.execPath,'bin/dalan.mjs','tell','--work',requestId,'fixture message',text,'--json']);
+    assert(badTell.code!==0&&JSON.parse(badTell.stderr).error.startsWith('tell accepts '),'tell interpreted message text as help');
+  }
   const firstReply=await cli('note',requestId,'first answer');assert(firstReply.code===0,firstReply.stderr);
   const firstNote=JSON.parse(firstReply.stdout);
   const acquisitionId=`note-run-${requestId}`;

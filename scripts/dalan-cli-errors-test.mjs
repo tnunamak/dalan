@@ -179,9 +179,11 @@ test('a one-dash request ID reaches each command as data, not an option', async 
   const config=path.join(home,'.config/dalan');
   fs.mkdirSync(path.join(root,'receipts'),{recursive:true,mode:0o700});
   fs.mkdirSync(config,{recursive:true,mode:0o700});
-  const id='-fixture-request';
-  fs.writeFileSync(path.join(root,'receipts',createHash('sha256').update(id).digest('hex')+'.json'),
-    JSON.stringify({request_id:id,token:'fixture-owner'}),{mode:0o600});
+  const id='-fixture-request', second='-fixture-second';
+  for(const request of [id,second]) {
+    fs.writeFileSync(path.join(root,'receipts',createHash('sha256').update(request).digest('hex')+'.json'),
+      JSON.stringify({request_id:request,token:'fixture-owner'}),{mode:0o600});
+  }
   fs.writeFileSync(path.join(config,'operator.key'),'fixture-operator',{mode:0o600});
   const seen=[];
   const server=http.createServer((req,res)=>{
@@ -191,7 +193,11 @@ test('a one-dash request ID reaches each command as data, not an option', async 
     req.on('end',()=>{
       seen.push([req.method,req.url,text?JSON.parse(text):null,req.headers['x-owner-capability']??req.headers['x-operator-key']]);
       res.setHeader('content-type','application/json');
-      res.end(JSON.stringify({request_id:id,status:'finished'}));
+      const response=req.url==='/owner-mark-read'?{marked:2,results:[]}:
+        {request_id:id,status:'finished',apply:{state:'applying'},owner_report_exact:true,report:{receipt_id:'fixture-receipt'},
+          result_delivery:{event_id:'fixture-event',report_receipt_id:'fixture-receipt'},
+          thread_id:'fixture-thread',environment_id:'fixture-environment',delivery_mode:'t3:fixture-thread'};
+      res.end(JSON.stringify(response));
     });
   });
   const socket=adminSocketPath(root);
@@ -212,19 +218,44 @@ test('a one-dash request ID reaches each command as data, not an option', async 
       ['abandon',id,'--reason','fixture reason','--json'],
       ['decide',id,'accepted','--note','fixture decision','--json'],
       ['integrate',id,'--reason','fixture integration','--json'],
+      ['apply','--release',id,'--json'],
+      ['acknowledge-result','--event','fixture-event',id,'--receipt','fixture-receipt','--json'],
+      ['cancel-if-queued','--command-key','fixture-key',id,'--json'],
+      ['status','--request',id,'--json'],
     ]) {
       const result=await run(args);
       assert.equal(result.status,0,result.stderr);
       assert.equal(JSON.parse(result.stdout).request_id,id);
     }
+    const inbox=await run(['inbox','--mark-read',id,'--json',second]);
+    assert.equal(inbox.status,0,inbox.stderr);
+    assert.deepEqual(JSON.parse(inbox.stdout),{marked:2,requested:2});
+    for(const [args,error] of [
+      [['apply','--dir','--release',id,'--json'],/--dir requires a path/],
+      [['apply','--dir','--json',id],/--dir requires a path/],
+      [['apply','--dir','fixture','--dir','--release',id,'--json'],/--dir requires a path/],
+      [['apply',id,'fixture-extra','--json'],/unexpected argument/],
+      [['apply',id,second,'--json'],/unexpected argument/],
+      [['inbox','--mark-read',id,'--unknown-option','--json'],/unknown option/],
+      [['inbox','--mark-read',id,'--producer','--unknown-option','--json'],/invalid --producer/],
+    ]) {
+      const result=await run(args);
+      assert.equal(result.status,1,args.join(' '));
+      assert.match(JSON.parse(result.stderr).error,error);
+    }
     for(const args of [
+      ['apply','--release','--unknown-option','--json'],
+      ['acknowledge-result','--unknown-option','--event','fixture-event','--receipt','fixture-receipt','--json'],
+      ['cancel-if-queued','-x','--json'],
+      ['status','--request','--unknown-option','--json'],
+      ['inbox','--mark-read','--unknown-option','--json'],
       ['get','--peek','--unknown-option','--json'],
       ['wait','--timeout','2','--json'],
       ['note','--json','--unknown-option','text'],
     ]) {
       const result=await run(args);
       assert.equal(result.status,1,args.join(' '));
-      assert.match(JSON.parse(result.stderr).error,/unknown option|needs a request ID|accepts only --json/);
+      assert.match(JSON.parse(result.stderr).error,/unknown option|needs a request ID|accepts only --json|usage:|--mark-read needs request IDs/);
     }
     assert.deepEqual(seen,[
       ['GET',`/get?id=${id}&peek=1`,null,'fixture-owner'],
@@ -233,6 +264,14 @@ test('a one-dash request ID reaches each command as data, not an option', async 
       ['POST','/abandon',{id,reason:'fixture reason'},'fixture-operator'],
       ['POST','/decide',{id,decision:'accepted',note:'fixture decision'},'fixture-owner'],
       ['POST','/lifecycle',{id,type:'integrated',reason:'fixture integration'},'fixture-operator'],
+      ['GET',`/get?id=${id}`,null,'fixture-owner'],
+      ['POST','/decide',{id,decision:'applied',phase:'release',force:true,reason:'released by the owner (dalan apply --release)',via:'apply'},'fixture-owner'],
+      ['GET',`/get?id=${id}&peek=1`,null,'fixture-owner'],
+      ['POST','/result-ack',{id,event_id:'fixture-event',report_receipt_id:'fixture-receipt',
+        thread_id:'fixture-thread',environment_id:'fixture-environment'},'fixture-owner'],
+      ['POST','/cancel-if-queued',{id,command_key:'fixture-key'},'fixture-owner'],
+      ['GET',`/get?id=${id}&peek=1`,null,'fixture-owner'],
+      ['POST','/owner-mark-read',{items:[{id,capability:'fixture-owner'},{id:second,capability:'fixture-owner'}]},undefined],
     ]);
   } finally { await new Promise(resolve=>server.close(resolve)); }
 });

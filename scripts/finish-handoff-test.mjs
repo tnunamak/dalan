@@ -270,16 +270,20 @@ for(const [configured,global,expected] of [[900000,1200000,900000],[undefined,12
   let now=Date.parse('2026-11-27T00:00:00Z');
   const store=new Store(':memory:',{now:()=>now,workers,limits:{leaseMs:600000}});
   const workspace=Object.assign(Object.create(Workspace.prototype),{store,activeChecks:new Set()});
-  const patch='diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-before\n+after\n';
-  const hold=(id,scope_paths=['README.md'])=>{
-    const job={...assignment(id),inputs:[{github_repo:'fixture/repo',base_sha:'a'.repeat(40)}],execution_scope:'implementation',scope_paths};
+  const patch='diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1,2 +1,2 @@\n-before\n+after\n unchanged\n';
+  const dir=fs.mkdtempSync(path.join(root,'handoff-preflight-'));
+  fs.writeFileSync(path.join(dir,'README.md'),'before\nunchanged\n');
+  let warm=true;
+  workspace.initializedHandoffWorkspace=(_id,_claim,a)=>warm?{a,dir,input:a.assignment.inputs[0]}:null;
+  const hold=(id,scope_paths=['README.md'],extra={})=>{
+    const job={...assignment(id),inputs:[{github_repo:'fixture/repo',base_sha:'a'.repeat(40)}],execution_scope:'implementation',scope_paths,...extra};
     store.submit(job,{mode:'none'},null,'owner',false,null,'normal',null,job,null,worker,'host');
     return store.claim(id,'fixture-holder',subject,8,null,worker,HANDOFF_ACQUISITION_PREFIX+id,600000,null,null,null,null,90000);
   };
   const started=id=>store.db.prepare("SELECT count(*) n FROM lifecycle_events WHERE request_id=? AND type='work_started'").get(id).n;
   const original=workspace.handoffMutationAdmitted.bind(workspace);
   // Exercise the same start boundary for a check with an admitted policy decision, without running a host binary or check.
-  workspace.handoffMutationAdmitted=(job,operation)=>operation.checkId==='fixture-check'||original(job,operation);
+  workspace.handoffMutationAdmitted=(...args)=>args.at(-1).checkId==='fixture-check'||original(...args);
   try {
     for(const [key,operation] of [['patch',{patch}],['check',{checkId:'fixture-check'}]]) {
       const granted=hold('req_preparation_'+key,key==='check'?['.']:['README.md']);
@@ -299,8 +303,9 @@ for(const [configured,global,expected] of [[900000,1200000,900000],[undefined,12
     workspace.makeRoom=async()=>{};
     const invalid=hold('req_preparation_invalid');
     for(const [caller,claimId,connection,operation] of [
+      [subject,invalid.claim_id,null,{patch:patch.replace('-before','-wrong context')}],
       [subject,invalid.claim_id,null,{patch:'not a patch'}],
-      [subject,invalid.claim_id,null,{patch:patch.replace('@@ -1 +1 @@','@@ broken @@')}],
+      [subject,invalid.claim_id,null,{patch:patch.replace('@@ -1,2 +1,2 @@','@@ broken @@')}],
       [subject,invalid.claim_id,null,{patch:patch.split('@@')[0]}],
       [subject,invalid.claim_id,null,{patch:patch.replaceAll('README.md','elsewhere.md')}],
       [subject,invalid.claim_id,null,{checkId:'not-allowlisted'}],
@@ -316,7 +321,19 @@ for(const [configured,global,expected] of [[900000,1200000,900000],[undefined,12
     await workspace.prepareMutation(invalid.request_id,invalid.claim_id,subject,worker,null,{patch});
     assert.equal(started(invalid.request_id),0);
     assert.throws(()=>store.assertClaim(invalid.request_id,invalid.claim_id,subject,worker),/lease_expired/);
-  } finally {store.db.close();}
+
+    const cold=hold('req_preparation_cold');
+    warm=false;
+    await workspace.prepareMutation(cold.request_id,cold.claim_id,subject,worker,null,{patch});
+    assert.equal(started(cold.request_id),0,'without a proven initialized checkout, wait for actual patch admission');
+    warm=true;
+    const withheld=hold('req_preparation_withheld',['.'],{scope_excluded:[{path:'excluded.txt',reason:'fixture omission'}]});
+    assert.equal(store.get(withheld.request_id).assignment.scope_excluded?.[0]?.path,'excluded.txt');
+    fs.writeFileSync(path.join(dir,'excluded.txt'),'ordinary withheld fixture\n');
+    await workspace.prepareMutation(withheld.request_id,withheld.claim_id,subject,worker,null,{checkId:'default'});
+    assert.equal(started(withheld.request_id),0,'a check needs proof that excluded content is absent');
+    assert.equal(fs.readFileSync(path.join(dir,'README.md'),'utf8'), 'before\nunchanged\n', 'preflight never applies the patch');
+  } finally {store.db.close();fs.rmSync(dir,{recursive:true,force:true});}
 }
 
 // Direct takeover sees the same expiry reason and must not suppress its new epoch.
