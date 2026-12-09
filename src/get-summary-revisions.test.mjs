@@ -105,6 +105,27 @@ for (const outcome of ['failed', 'blocked', 'refused_by_provider', undefined]) {
     assert.equal(formatGetEndNote(job, options), null);
   });
 }
+test('a blocked job offers partial patch review, but follows a correction first', () => {
+  const job = { status: 'finished', report: { outcome: 'blocked', workspace_evidence: {
+    patch_artifact: { artifact_id: 'artifact-partial', size: 42 },
+  } } };
+  const summary = formatGetSummary(job, options);
+  assert.match(summary, /Partial patch: 42 bytes \(the build is still blocked; review before applying\)/);
+  assert.match(summary, /Next: dalan apply job-original --dir CHECKOUT/);
+  assert.doesNotMatch(summary, /decide job-original/);
+  assert.equal(formatGetEndNote(job, options), 'Partial patch (build still blocked): dalan apply job-original --dir CHECKOUT');
+
+  const revised = { ...job, revised_by: { request_id: 'job-correction' } };
+  assert.match(formatGetSummary(revised, options), /Next: dalan get job-correction/);
+  assert.doesNotMatch(formatGetSummary(revised, options), /Next: dalan apply/);
+  assert.equal(formatGetEndNote(revised, options), 'Next: dalan get job-correction');
+
+  const invalid = { status: 'finished', report: { outcome: 'blocked', workspace_evidence: {
+    patch_artifact: { artifact_id: 'artifact-empty', size: 0 },
+  } } };
+  assert.doesNotMatch(formatGetSummary(invalid, options), /Partial patch|Next:/);
+  assert.equal(formatGetEndNote(invalid, options), null);
+});
 for (const [status, next] of [
   ['running', 'Next: dalan wait job-original --timeout 3600, then dalan get job-original'],
   ['cancelled', null],

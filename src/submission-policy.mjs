@@ -9,7 +9,7 @@ import { spawnSync } from 'node:child_process';
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
 import { assignmentInput, namedCheckPath, prepareGithubRepo } from './projects.mjs';
 import { firstSegment, laterSegment, readablePath, hasRouterSyntax } from './path-syntax.mjs';
-import { decodeRequesterLocalContext, requesterLocalContextMarker, withRequesterLocalContext } from './requester-local-context.mjs';
+import { assertRequesterLocalContextPath, decodeRequesterLocalContext, requesterLocalContextMarker, withRequesterLocalContext } from './requester-local-context.mjs';
 
 const infrastructureError=message=>Object.assign(new Error(message),{code:'DOT_BRIDGE_INFRASTRUCTURE'});
 export const submissionLimits = Object.freeze({brief:16384,instructions:24576,note:4096,notes:16384});
@@ -458,12 +458,12 @@ export function validateSubmission(assignment,options={}) {
     const rendered=renderAssignment(assignment);
     const snapshot=decodeRequesterLocalContext(rendered.brief);
     const base=snapshot?{...rendered,brief:rendered.brief.slice(0,rendered.brief.indexOf(requesterLocalContextMarker))}:rendered;
-    const normalized=validateSubmissionBase(base,options,true);
+    const normalized=validateSubmissionBase(base,options,true,snapshot);
     return snapshot?withRequesterLocalContext(normalized,snapshot):normalized;
   }
   return validateSubmissionBase(assignment,options,false);
 }
-function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInput,warnings=null,excludeSensitive=false,filteredHostRead=false,review=false,worker,inheritedExclusions=[],allowPagedReadScope=false,pagedReadPrior=null}={},inertOwnerProse=false) {
+function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInput,warnings=null,excludeSensitive=false,filteredHostRead=false,review=false,worker,inheritedExclusions=[],allowPagedReadScope=false,pagedReadPrior=null}={},inertOwnerProse=false,requesterSnapshot=null) {
   const warn=message=>{if(warnings&&!warnings.includes(message)) warnings.push(message);};
   if(assignment&&Object.hasOwn(assignment,'filtered_host_read')) throw new Error('only the bridge can authorize a filtered host check');
   if(assignment&&Object.hasOwn(assignment,'paged_read_scope')) throw new Error('only the bridge can record a paged read scope');
@@ -475,6 +475,9 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
     !Array.isArray(denyTerms)||denyTerms.length>128||denyTerms.some(term=>typeof term!=='string'||!term.trim()||term.length>128||/[\x00-\x1f\x7f]/.test(term)))) {
     throw new Error('invalid deny_path_terms: expected credential path terms for an implementation assignment');
   }
+  if(requesterSnapshot) assertRequesterLocalContextPath(requesterSnapshot.manifest.display_name,{
+    excludedPaths:p.sensitive_paths,credentialPathTerms:denyTerms,
+  });
   const briefBytes=cap(rendered.brief,submissionLimits.brief,'brief');
   const outputBytes=cap(rendered.expected_output,submissionLimits.instructions,'expected output');
   if(rendered.scope_text!==undefined&&typeof rendered.scope_text!=='string') throw new Error('invalid scope_text');

@@ -2478,11 +2478,18 @@ export class Store {
     const hasLiveClaim=liveClaims.some(c=>!this.leaseExpired(c));
     const atCapacity=liveSubs.length>0&&liveSubs.every(sub=>this.subscriptionFreeLanes(sub,limits.laneCapacity??6,capacity)===0);
     const hasSubscription=liveSubs.length>0;
-    const items=this.db.prepare(`SELECT request_id,created_at,skipped_at,NOT (${live(now)}) expired FROM assignments WHERE target_worker=? AND status='queued' AND cancelled_at IS NULL AND ${noPrClaimBlock('assignments')} ORDER BY created_at`).all(worker).map(row=>{
+    // Project each queued row and its first successful event in one SQLite statement.
+    const items=this.db.prepare(`SELECT q.*,CASE WHEN q.expired OR (? AND q.skipped_at IS NOT NULL) THEN NULL ELSE (
+        SELECT min(COALESCE(n.attempt_started_at,n.created_at)) FROM notifications n
+        WHERE n.kind='event' AND n.request_id=q.request_id AND n.state='delivered'
+      ) END first_delivered_at
+      FROM (SELECT request_id,created_at,skipped_at,NOT (${live(now)}) expired FROM assignments
+        WHERE target_worker=? AND status='queued' AND cancelled_at IS NULL AND ${noPrClaimBlock('assignments')}) q
+      ORDER BY q.created_at`).all(Number(!!this.workers.legacy),worker).map(row=>{
       // A queued row past its preparation's valid_until, or a protocol row past its retention, is 'expired', never alive_not_claiming: the worker cannot claim it.
       if(row.expired) return {request_id:row.request_id,class:'expired',event_2xx_age_ms:null};
       if(this.workers.legacy&&row.skipped_at!==null) return {request_id:row.request_id,class:null,event_2xx_age_ms:null};
-      const first=this.db.prepare("SELECT min(COALESCE(attempt_started_at,created_at)) at FROM notifications WHERE kind='event' AND request_id=? AND state='delivered'").get(row.request_id).at;
+      const first=row.first_delivered_at;
       const eventAge=first?age(first):null;
       let cls=null;
       if(!hasSubscription) cls=null;
@@ -3177,7 +3184,10 @@ export class Store {
     const replacing=old&&(old.connection?JSON.stringify(canonical(this.subscriptionConnection(old))):null)!==recordedConnection;
     if(replacing&&(!connection||old.principal!==principal||old.url!==url)) throw new Error('subscription identity conflict');
     if (old && this.subscriptionSecret(old)!==secret) {
-      const pending=this.db.prepare("SELECT count(*) n FROM notifications WHERE subscription_id=? AND state IN ('pending','sending','failed')").get(id).n;
+      // A verified connection replacement suppresses pending/failed old-key events in the same
+      // transaction below, so they cannot block recovery with a fresh secret. A sending event's
+      // receipt is still unknown: rotation stays blocked until that attempt settles.
+      const pending=this.db.prepare(`SELECT count(*) n FROM notifications WHERE subscription_id=? AND state IN (${replacing?"'sending'":"'pending','sending','failed'"})`).get(id).n;
       if (pending) {
         this.db.prepare('UPDATE subscriptions SET rotation_blocked=1 WHERE id=?').run(id);
         throw Object.assign(new Error('signing_key_rotation_blocked'), { pending });
@@ -3188,7 +3198,9 @@ export class Store {
     if(replacing) {
       // A verified re-subscribe creates a new row for the same worker, never updates an immutable connection.
       // Retire unsent events before replaying the queue for the new connection under the stable subscription ID.
-      this.db.prepare("UPDATE notifications SET state='suppressed',last_error='subscription connection replaced' WHERE subscription_id=? AND state IN ('pending','sending','failed')").run(id);
+      // A sending event is not retired: its receipt is unknown, queueEvent dedupes against it, and
+      // finishAttempt can still record the outcome before any retry is queued.
+      this.db.prepare("UPDATE notifications SET state='suppressed',last_error='subscription connection replaced' WHERE subscription_id=? AND state IN ('pending','failed')").run(id);
       this.db.prepare('DELETE FROM assignment_reannouncements WHERE subscription_id=?').run(id);
       this.db.prepare('DELETE FROM subscriptions WHERE id=?').run(id);
     }
@@ -4124,7 +4136,7 @@ export class Store {
     const free_lanes=this.freeLanes(subject,worker,laneCapacity,claimCapacity);
     const reservedId=this.readyReservedLane(subject,worker,ready,laneCapacity,claimCapacity);
     const laneCredit=free_lanes+Number(!!reservedId);
-    return {ready,free_lanes,reservedId,...this.claimRoomWithinGap(subject,worker,laneCredit)};
+    return {ready,ready_queued:ready.length,free_lanes,reservedId,...this.claimRoomWithinGap(subject,worker,laneCredit)};
   }
   claimRoomWithinGap(subject,worker,laneCredit) {
     const gap_wait_ms=this.claimGapRemainingMs(null,subject,worker);
@@ -4292,8 +4304,22 @@ export class Store {
       ON CONFLICT(request_id) DO UPDATE SET at=excluded.at,reported_in=excluded.reported_in,capacity=max(capacity,excluded.capacity),note=excluded.note`);
     const named=new Set();
     for(const sentence of text.split(/(?<=[.!?;])\s+|\n+/)) {
-      if(!claimDenial.test(sentence)||!/\bclaim(?:s|ed|ing)?\b/i.test(sentence)) continue;
-      for(const rid of queued) if(new RegExp(`(?<![-\\w])${rid}(?![-\\w])`).test(sentence)) { put.run(rid,this.stamp(),reportedIn,Number(/\bcapacity\b/i.test(sentence)),text.slice(0,500),worker); named.add(rid); }
+      const clauses=[];
+      let start=0;
+      for(const separator of sentence.matchAll(/(?:,\s*|\s+)(?:but|and|yet|while|whereas)\s+/gi)) {
+        const end=separator.index+separator[0].length;
+        // Keep coordinated request IDs together; split only between two denial predicates.
+        if(!claimDenial.test(sentence.slice(start,separator.index))||!claimDenial.test(sentence.slice(end)))continue;
+        clauses.push(sentence.slice(start,separator.index));start=end;
+      }
+      clauses.push(sentence.slice(start));
+      for(const clause of clauses) {
+        if(!/\bclaim(?:s|ed|ing)?\b/i.test(clause))continue;
+        const affirmed=[...clause.matchAll(/\b(?:denied|rejected|refused|not approved)\b/gi)].some(m=>
+          !/(?:\b(?:not|never)|n['’]t)\s+(?:(?:been|being|be|yet|ever|[a-z]+ly)\s+){0,3}$/i.test(clause.slice(0,m.index)));
+        if(!affirmed)continue;
+        for(const rid of queued) if(new RegExp(`(?<![-\\w])${rid}(?![-\\w])`).test(clause)) { put.run(rid,this.stamp(),reportedIn,Number(/\bcapacity\b/i.test(clause)),text.slice(0,500),worker); named.add(rid); }
+      }
     }
     return [...named];
   }
@@ -4832,6 +4858,10 @@ export class Store {
   // Back to the original kind, pending and due now. A waiter that already took the row (state 'waiting') is not touched.
   releaseHeld(id) {
     return this.db.prepare("UPDATE notifications SET kind=held_kind,held_kind=NULL,state='pending',next_at=0,last_error='' WHERE id=? AND held_kind IS NOT NULL AND state IN ('pending','quiet')").run(id).changes===1;
+  }
+  retireHeld(id,reason,{keepWait=false}={}) {
+    return this.db.prepare("UPDATE notifications SET held_kind=NULL,state=CASE WHEN ? AND kind='wait' THEN 'pending' ELSE 'suppressed' END,last_error=? WHERE id=? AND held_kind IS NOT NULL AND state IN ('pending','quiet')")
+      .run(keepWait?1:0,reason,id).changes===1;
   }
   quarantineDelivery(id,reason) {
     return this.db.prepare("UPDATE notifications SET state='suppressed',last_error=?,uncertain_reason=NULL WHERE id=? AND state IN ('pending','failed')").run(String(reason).slice(0,500),id).changes===1;

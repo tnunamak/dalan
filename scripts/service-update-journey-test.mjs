@@ -78,7 +78,7 @@ test('isolated two-worker bridge stages, switches with consent, and restores dat
   function packageFixture(version, changed) {
     const candidate = path.join(home, 'versions', version, 'node_modules/@tnunamak/dalan');
     fs.mkdirSync(candidate, { recursive: true });
-    for (const relative of ['../src/', '../packages/job-core/', '../scripts/lib/', '../scripts/live-trial/', '../integrations/t3/acp-kit/src/', '../docs/']) {
+    for (const relative of ['../bin/', '../src/', '../packages/job-core/', '../scripts/lib/', '../scripts/live-trial/', '../integrations/t3/acp-kit/src/', '../docs/']) {
       const source = fileURLToPath(new URL(relative, import.meta.url));
       const destination = path.join(candidate, path.relative(repo, source));
       fs.cpSync(source, destination, { recursive: true, filter: file => !file.includes('/node_modules') && !file.includes('/__pycache__') });

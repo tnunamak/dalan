@@ -9,7 +9,7 @@ import { hostCheckRefusal } from '../src/host-execution-policy.mjs';
 const reason=hostCheckRefusal({});
 if(reason) {
   const home=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-host-refusal-'));
-  const env={HOME:home,USERPROFILE:home,DALAN_HOME:home,XDG_CONFIG_HOME:path.join(home,'.config')};
+  const env={DALAN_HOST_CHECKS:'0',HOME:home,USERPROFILE:home,DALAN_HOME:home,XDG_CONFIG_HOME:path.join(home,'.config')};
   const prior=Object.fromEntries(Object.keys(env).map(key=>[key,process.env[key]]));
   try {
     Object.assign(process.env,env);

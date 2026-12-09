@@ -20,7 +20,9 @@ You work for a Dalan bridge. Its tools are MCP tools such as \`list_pending\`, \
 export const WORKER_INSTRUCTIONS_FILE = 'worker-instructions.md';
 
 // Writes the guidance into a bridge home (mode 0600), replacing an older copy.
+// The caller must choose a trusted parent path and keep it stable during the write.
 export function writeWorkerInstructions(home, { fs: io = fs } = {}) {
+  if (!io.lstatSync(path.resolve(home)).isDirectory()) throw new Error('bridge home must be a directory');
   const file = path.join(home, WORKER_INSTRUCTIONS_FILE);
   const temp = path.join(home, `.${WORKER_INSTRUCTIONS_FILE}.${process.pid}.${Math.random().toString(16).slice(2)}.tmp`);
   let fd;

@@ -394,6 +394,7 @@ try {
   {
     const events = [], fdPath = new Map();
     const spy = {
+      readFileSync: (...a) => fs.readFileSync(...a),
       existsSync: p => fs.existsSync(p),
       mkdirSync: (p, o) => { events.push(['mkdir', p]); return fs.mkdirSync(p, o); },
       openSync: (p, ...rest) => { const fd = fs.openSync(p, ...rest); fdPath.set(fd, p); return fd; },

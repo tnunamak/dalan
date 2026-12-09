@@ -41,6 +41,28 @@ function fakeSocket(writeFileSync=()=>{}) {
   }};
 }
 
+test('owner-state reads share a single drained wall-clock deadline', async () => {
+  const start = source.indexOf('async function ownerStates(');
+  const end = source.indexOf('\n// A peek at the owner', start);
+  assert.ok(start >= 0 && end > start);
+  let clock = 0;
+  const calls = [];
+  const read = runInNewContext(source.slice(start,end) + '\nownerStates', {
+    Date: { now: () => clock },
+    request(route, method, payload, _headers, timeout, wallDeadline) {
+      calls.push([route, timeout, wallDeadline, payload.items.length]);
+      clock += 600;
+      return Promise.resolve({ states: [] });
+    },
+  });
+  const rows = Array.from({ length: 1001 }, (_, index) => ({ id: 'fixture-' + index }));
+  await assert.rejects(read(rows, { on: false }, 1000), { code: 'ETIMEDOUT' });
+  assert.deepEqual(calls, [
+    ['/owner-states', 1000, true, 500],
+    ['/owner-states', 400, true, 500],
+  ]);
+});
+
 test('ordinary admin requests time out on a stalled fake socket by default',async()=>{
   const fake=fakeSocket();
   const pending=fake.request('/status');

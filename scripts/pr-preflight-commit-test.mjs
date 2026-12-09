@@ -25,5 +25,29 @@ try {
   assert.equal(store.get(a.request_id).status,'queued');
   assert.equal(store.get(a.request_id).claim,undefined,'expiry at commit created a claim');
   assert.deepEqual(store.get(a.request_id).pr_preflights.map(row=>row.phase),['submit']);
+
+  const stale=assignment('req_pr_stale_uncertain_fixture');
+  const stalePreflight=await preflightPR(stale,{now:()=>now,read:async()=>({state:'open',draft:false,head:{sha:'a'.repeat(40)}})});
+  store.submit(stale,{mode:'none'},null,'owner',false,stalePreflight);
+  store.db.prepare("INSERT INTO notifications(id,kind,request_id,body,state,created_at) VALUES('fixture-pr-uncertain','result',?,'{}','uncertain',?)")
+    .run(stale.request_id,new Date(now).toISOString());
+  assert.equal(store.recordPrClaimMismatch(stale.request_id,{pinned:'a'.repeat(40),observed:'c'.repeat(40)}),false);
+  const block=()=>store.db.prepare('SELECT pinned,observed,checked_at FROM pr_claim_blocks WHERE request_id=?').get(stale.request_id);
+  const terminalEvents=()=>store.db.prepare("SELECT reason FROM lifecycle_events WHERE request_id=? AND type='cancelled'").all(stale.request_id).map(({reason})=>({reason}));
+  const originalBlock=block();
+  assert.equal(originalBlock?.pinned,'a'.repeat(40));
+  assert.deepEqual(store.sweepPrClaimMismatches(),[]);
+  assert.deepEqual(block(),originalBlock);
+  assert.equal(store.get(stale.request_id).status,'queued');
+  assert.deepEqual(terminalEvents(),[]);
+  // Reconcile only this disposable fixture's delivery state.
+  store.db.prepare("UPDATE notifications SET state='delivered' WHERE id='fixture-pr-uncertain'").run();
+  assert.deepEqual(store.sweepPrClaimMismatches(),[stale.request_id]);
+  assert.equal(store.get(stale.request_id).cancelled_reason,'pr_head_mismatch');
+  assert.deepEqual(store.sweepPrClaimMismatches(),[]);
+  const once=events=>assert.deepEqual(events,[{reason:'pr_head_mismatch'}]);
+  const terminal=terminalEvents();
+  once(terminal);
+  assert.throws(()=>once([...terminal,...terminal]),{code:'ERR_ASSERTION'});
   console.log('PASS PR commit guards: invalid/stale/missing proof rolls back submit, stale and expired first claim leave no claim or observation');
 }finally {store.db.close();fs.rmSync(home,{recursive:true,force:true});}

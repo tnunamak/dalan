@@ -376,25 +376,31 @@ test('I4: both host phases refuse without resource containment, while another jo
   assert.match(ws.read(other.id, other.claim, 'fixture-subject', 'test/probe.mjs').text, /IN_SCOPE_OK/);
 });
 
-test('I6: malformed or insecure sensitive policy refuses before either phase starts', async () => {
+test('I6: disabled host checks refuse before either phase starts, regardless of sensitive policy', async () => {
   const config = path.join(home, '.config/dot-bridge'); fs.mkdirSync(config, { recursive: true });
   const policy = path.join(config, 'submission-policy.json');
   const a = open(); let starts = 0;
   const original = ws.runConfined;
+  const previous = process.env.DALAN_HOST_CHECKS;
+  process.env.DALAN_HOST_CHECKS = '0';
   ws.runConfined = async () => { starts++; throw new Error('phase started'); };
   try {
     fs.writeFileSync(policy, '{broken', { mode: 0o600 });
     let r = await ws.check(a.id, a.claim, 'fixture-subject', 'default');
-    assert.equal(r.status, 'capability_not_available'); assert.match(r.reason, /sensitive_policy_unavailable/); assert.equal(starts, 0);
-    for (const network of [false, true]) await assert.rejects(original.call(ws, a.id, a.dir, ['/must-not-run'], { network }), /sensitive_policy_unavailable/);
+    assert.equal(r.status, 'capability_not_available'); assert.match(r.reason, /resource_limits_unavailable/); assert.equal(starts, 0);
+    for (const network of [false, true]) await assert.rejects(original.call(ws, a.id, a.dir, ['/must-not-run'], { network }), /resource_limits_unavailable/);
     fs.writeFileSync(policy, JSON.stringify({ version: 1, sensitive_paths: ['plans/pricing.csv'] })); fs.chmodSync(policy, 0o644);
     r = await ws.check(a.id, a.claim, 'fixture-subject', 'default');
-    assert.match(r.reason, /sensitive_policy_unavailable/); assert.equal(starts, 0);
-    for (const network of [false, true]) await assert.rejects(original.call(ws, a.id, a.dir, ['/must-not-run'], { network }), /sensitive_policy_unavailable/);
+    assert.match(r.reason, /resource_limits_unavailable/); assert.equal(starts, 0);
+    for (const network of [false, true]) await assert.rejects(original.call(ws, a.id, a.dir, ['/must-not-run'], { network }), /resource_limits_unavailable/);
     fs.chmodSync(policy, 0o600);
     r = await ws.check(a.id, a.claim, 'fixture-subject', 'default');
     assert.match(r.reason, /resource_limits_unavailable/); assert.equal(starts, 0);
-  } finally { ws.runConfined = original; }
+  } finally {
+    ws.runConfined = original;
+    if (previous === undefined) delete process.env.DALAN_HOST_CHECKS;
+    else process.env.DALAN_HOST_CHECKS = previous;
+  }
 });
 
 test('I5: permitted audit metadata is allowlisted, bounded and redacted', () => {

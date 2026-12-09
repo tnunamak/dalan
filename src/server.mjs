@@ -81,7 +81,7 @@ import { createToolRegistry, createT3PostHandler, RegistryError } from './tool-r
 import { WORKER_QUESTION_GUIDANCE } from './worker-instructions.mjs';
 import { createServiceVerifier } from '@tnunamak/gozar';
 import { acceptsMcpEventStream } from './mcp-sse.mjs';
-import { sdkHttpExchange, writeSdkHttpExchange, workerHttpResult } from './mcp-sdk-http.mjs';
+import { decodeMcpRequestBody, sdkHttpExchange, writeSdkHttpExchange, workerHttpResult } from './mcp-sdk-http.mjs';
 import { sdkDiscovery } from './mcp-sdk-discovery.mjs';
 
 export async function main({protocolServiceAdapters,loopbackOnly=false}={}) {
@@ -611,15 +611,16 @@ function json(res, status, value, eventStream = null) { if(tryWriteOwnerProblem(
   const body = JSON.stringify(value), bytes = Buffer.byteLength(body);
   if(eventStream) { eventStream.finish(body,streamBytes=>recordMcpResponse(res,value,streamBytes)); return; }
   recordMcpResponse(res,value,bytes); res.writeHead(status, { 'content-type': 'application/json', 'content-length': bytes }); res.end(body); }
-async function readBody(req, outcome) {
+async function readBodyBytes(req, outcome) {
   const chunks = []; let size = 0;
   for await (const chunk of req) {
     size += chunk.length;
     if (size > 1024 * 1024) { if(outcome)outcome.error_type='body_too_large';throw new Error('body too large'); }
     chunks.push(chunk);
   }
-  return Buffer.concat(chunks).toString('utf8');
+  return Buffer.concat(chunks);
 }
+const readBody = async (req, outcome) => (await readBodyBytes(req,outcome)).toString('utf8');
 function rpcError(id, code, message, data) { return { jsonrpc: '2.0', id, error: { code, message, ...(data ? { data } : {}) } }; }
 function str(value, name, max = 65536) { if (typeof value !== 'string' || !value || Buffer.byteLength(value) > max) throw new Error(`invalid ${name}`); return value; }
 function id(value,name='request_id') { const s=str(value,name,128); if(!/^[-\w]{8,128}$/.test(s)) throw new Error(`invalid ${name}`); return s; }
@@ -1141,9 +1142,9 @@ function recordStarvation(step) {
 function ownerOfferStatus(){
   if(!as||!batchClaimProfile)return {};
   return Object.fromEntries(releaseTargets().filter(({worker})=>worker==='dot'||worker==='muse').map(pin=>{
-    const {free_lanes,ready,available}=store.batchClaimRoom(pin.subject,pin.worker,redeliveryLimits.laneCapacity,claimCapacity);
+    const {free_lanes,ready_queued,available}=store.batchClaimRoom(pin.subject,pin.worker,redeliveryLimits.laneCapacity,claimCapacity);
     const eligible_queued=store.listPending(pin.worker,{batch:true,signalCount:true,includeDeferred:true});
-    return [pin.worker,{free_lanes,claimable_lanes:available,ready_queued:ready.length,eligible_queued,last_observed_hint:lastOwnerOffer.get(offerKey(pin))??null}];
+    return [pin.worker,{free_lanes,claimable_lanes:available,ready_queued,eligible_queued,last_observed_hint:lastOwnerOffer.get(offerKey(pin))??null}];
   }));
 }
 function logPendingReply(reply,{worker,subject},callId,batch={}) {
@@ -1155,9 +1156,9 @@ function logPendingReply(reply,{worker,subject},callId,batch={}) {
 // Derive it after the call (and any finish handoff) so it describes remaining capacity.
 function batchRoom(principal,freeSlots,handoffSlots) {
   const {worker,subject}=principal;
-  const {free_lanes,ready,available,gap_wait_ms}=store.batchClaimRoom(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
+  const {free_lanes,ready,ready_queued,available,gap_wait_ms}=store.batchClaimRoom(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
   const {next,evidence}=describePullOffer({declared:freeSlots,advised:available,free:free_lanes,available,ready:ready.length,handoffSlots});
-  return {free_lanes,ready,available,desired:evidence.effective_worker_slots,next,evidence,gap_wait_ms};
+  return {free_lanes,ready,ready_queued,available,desired:evidence.effective_worker_slots,next,evidence,gap_wait_ms};
 }
 function compactPickupEntry(row) {
   if(row.kind==='message') {
@@ -1199,14 +1200,14 @@ function batchCapacityReply(name,reply,principal,callId,onOffer,freeSlots) {
   const handoffs=handoff_claims??(reply.next_job?.claim_id?[{
     request_id:reply.next_job.request_id,claim_id:reply.next_job.claim_id,lease_expires_at:reply.next_job.lease_expires_at,
   }]:[]);
-  const {free_lanes,ready,available,desired,next,evidence,gap_wait_ms}=batchRoom(principal,freeSlots,handoffs.length);
-  const ready_queued=ready.length, demand_source=freeSlots===undefined?'hosted_advice':'worker_declared';
+  const {free_lanes,ready,ready_queued,available,desired,next,evidence,gap_wait_ms}=batchRoom(principal,freeSlots,handoffs.length);
+  const demand_source=freeSlots===undefined?'hosted_advice':'worker_declared';
   const [reason,next_action]=quiescing()?['quiescing',restartQuiesceText]:
     store.paused()?['paused','Claims are paused; call list_pending again later.']:
     next>0?['ready',`claim with next=${next} now`]:
-    gap_wait_ms>0&&ready_queued>0?['claim_gap',`Continue held work. Retry claiming in ${Math.ceil(gap_wait_ms/1000)} seconds.`]:
+    gap_wait_ms>0&&ready.length>0?['claim_gap',`Continue held work. Retry claiming in ${Math.ceil(gap_wait_ms/1000)} seconds.`]:
     available===0?['lanes_full','Continue held work and finish one before claiming more.']:
-    ready_queued>0&&desired===0?['no_worker_slots',freeSlots===0
+    ready.length>0&&desired===0?['no_worker_slots',freeSlots===0
       ?'You declared zero free slots. Continue held work and poll again when you can start another job.'
       :handoffs.length&&freeSlots!==undefined?'The handed jobs use your declared slots.':
       'The worker capacity advice currently has no free slots. If you actually have room, call list_pending with free_slots.']:
@@ -2218,9 +2219,14 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
     }
     outcome.state.worker=principal.worker;
     outcome.state.phase='body';
-    const body=await readBody(req,outcome.state);
+    const bytes=await readBodyBytes(req,outcome.state);
     if(req.method!=='POST') { res.writeHead(405,{allow:'POST'}); res.end(); return; }
     outcome.state.phase='parse';
+    const body=decodeMcpRequestBody(bytes);
+    if(body===null) {
+      outcome.state.error_type='invalid_utf8';
+      return json(res,400,rpcError(null,-32700,'Parse error',{reason:'invalid_utf8'}));
+    }
     let rpc; try { rpc=JSON.parse(body); } catch { return json(res,400,rpcError(null,-32700,'Parse error')); }
     if(!rpc||typeof rpc!=='object'||Array.isArray(rpc)||rpc.jsonrpc!=='2.0'||typeof rpc.method!=='string') return json(res,400,rpcError(rpc?.id??null,-32600,'Invalid Request'));
     outcome.identify(rpc);
@@ -2988,6 +2994,10 @@ const adminServer=http.createServer(async(req,res)=>{
     json(res,404,{error:'not found'});
   } catch(e) {
     if(e.code==='bridge_quiescing')return json(res,503,{...quiesceProblem(),request_certainty:'declined'});
+    if(e.destinationMetadataTimeout===true) {
+      if(rejected) log({kind:'submit_rejected',...rejected,status:503,reason:e.code,attempt_latency_ms:Date.now()-requestStartedAt});
+      return json(res,503,{code:e.code,error:e.message,request_certainty:mutationMayHaveCommitted?'unconfirmed':'declined'});
+    }
     if(e.code==='unknown_request')return json(res,404,{code:'unknown_request',error:e.message,request_certainty:'not_sent'});
     if(e.code==='owner_unattributable')return json(res,400,{code:'owner_unattributable',error:e.message,request_certainty:'not_sent'});
     if(e.owner_access_unavailable===true) return json(res,400,publicOwnerDenial());

@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {test} from 'node:test';
 import {Store} from '../src/store.mjs';
-import {checkAlerts} from '../src/alerts.mjs';
+import {checkAlerts,publishAlert} from '../src/alerts.mjs';
 import {dropEmptyPost54FixtureState} from '../src/test-support/pre-worker-fixture.mjs';
 
 const MIN=60_000,origin=Date.parse('2026-10-27T12:00:00Z');
@@ -23,7 +23,7 @@ async function fixture(run) {
   }),{status});
   globalThis.fetch=async(url,options)=>{
     assert.equal(url,'http://publisher.invalid/fixture','no external requests');
-    const notice={title:options.headers.Title,body:options.body,key:options.headers['X-Idempotency-Key']};attempts.push(notice);
+    const notice={title:options.headers.Title,body:options.body,contentType:options.headers['Content-Type'],key:options.headers['X-Idempotency-Key']};attempts.push(notice);
     if(mode==='lost'){accepted.push(notice);throw new Error('publisher reply lost');}
     if(mode==='fail')return response(503);
     accepted.push(notice);return response(200);
@@ -60,6 +60,30 @@ async function fixture(run) {
     await rm(root,{recursive:true,force:true});
   }
 }
+
+await test('publisher uses UTF-8 text and bounded ASCII title headers without splitting characters',()=>fixture(async h=>{
+  const publish=(title,body)=>publishAlert(title,body,notice=>h.logged.push(notice));
+  const decode=title=>title.split(' ').map(word=>{
+    assert.ok(word.length<=75);
+    const match=/^=\?UTF-8\?B\?([a-zA-Z0-9+/=]+)\?=$/.exec(word);
+    assert.ok(match,'title uses ASCII encoded words');
+    return Buffer.from(match[1],'base64').toString('utf8');
+  }).join('');
+  const title='Café — alert 🚦';
+  assert.equal(await publish(title,'Back online — café 🚦'),true);
+  assert.equal(h.accepted[0].contentType,'text/plain; charset=utf-8');
+  assert.equal(h.accepted[0].body,'Back online — café 🚦');
+  assert.equal(decode(h.accepted[0].title),title);
+  assert.equal(h.logged[0].title,title,'logs retain the readable title');
+  const long='🚦'.repeat(2000);
+  assert.equal(await publish(long,long),true);
+  const bounded=h.accepted[1],displayTitle=decode(bounded.title);
+  assert.ok(Buffer.byteLength(bounded.title)<=1024);
+  assert.ok(Buffer.byteLength(displayTitle)<=512);
+  assert.ok(Buffer.byteLength(bounded.body)<=4096);
+  assert.match(displayTitle,/^🚦+…$/u);
+  assert.match(bounded.body,/^🚦+…$/u);
+}));
 
 await test('lost attention response reuses the durable episode key across restart',()=>fixture(async h=>{
   h.skip(1);await h.tick();h.advance(30*MIN);h.publisher('lost');

@@ -179,3 +179,59 @@ test('ACP selection decline preserves its safe advice, including when a verdict 
     assert.doesNotMatch(JSON.stringify([definite,uncertain]),/private field|untrusted/);
   }
 });
+
+test('pinned-input refusal maps to closed inputs advice with declined certainty on 400 and 422',async()=>{
+  const {requesterErrorFields}=await import('./requester-advice.mjs');
+  const exact='github_repo and full base_sha required';
+  for(const status of [400,422]) {
+    const error=Object.assign(new Error(exact),{kind:'http',http_status:status,verdict:'reject',
+      reasons:[{code:'refused',field:'assignment',message:exact,fix:'private fix'}]});
+    const s=requesterErrorFields(error,{mutationSent:true,action:'submit'});
+    assert.equal(s.code,'owner_request_refused');
+    assert.equal(s.request_certainty,'declined');
+    assert.equal(s.verdict,'clarify');
+    assert.equal(s.field,'inputs');
+    assert.equal(s.cause_code,'missing_inputs');
+    assert.equal(s.requester_advice[0].stage,'admission');
+    assert.equal(s.requester_advice[0].code,'missing_inputs');
+    assert.match(s.requester_advice[0].fix,/exact base revision/);
+    assert.doesNotMatch(JSON.stringify(s),/github_repo and full base_sha required|private/);
+  }
+  // The same exact message at 409 or 5xx, over transport, or as a near miss
+  // proves no definite refusal and stays unconfirmed after a send.
+  for(const error of [
+    Object.assign(new Error(exact),{kind:'http',http_status:409}),
+    Object.assign(new Error(exact),{kind:'http',http_status:503}),
+    Object.assign(new Error(exact),{kind:'transport'}),
+    Object.assign(new Error(`${exact} for private/repo`),{kind:'http',http_status:400}),
+    Object.assign(new Error(exact),{kind:'http',http_status:400,request_certainty:'unconfirmed'}),
+  ]) {
+    const s=requesterErrorFields(error,{mutationSent:true,action:'submit'});
+    assert.equal(s.code,'owner_result_unconfirmed');
+    assert.equal(s.request_certainty,'unconfirmed');
+    assert.doesNotMatch(JSON.stringify(s),/github_repo and full base_sha required|private/);
+  }
+  // Typed 409 defer advice keeps its existing definite handling.
+  const defer=requesterErrorFields(http(409,{verdict:'defer',reasons:[{code:'queue_depth'}]}),{mutationSent:true});
+  assert.equal(defer.code,'owner_request_refused');
+  assert.equal(defer.request_certainty,'declined');
+  assert.equal(defer.cause_code,'queue_depth');
+});
+
+test('pinned-input refusal reaches MCP as a declined clarify on inputs, with no mirrored text',async()=>{
+  const exact='github_repo and full base_sha required';
+  const work=route(async path=>{
+    if(path.startsWith('/subagent'))return {subagent_id:handle,work:[]};
+    throw Object.assign(new Error(exact),{kind:'http',http_status:422,verdict:'reject',
+      reasons:[{code:'refused',field:'assignment',message:exact,fix:'private fix'}]});
+  });
+  const s=(await work('dalan_work_offer',offer)).structuredContent;
+  assert.equal(s.code,'owner_request_refused');
+  assert.equal(s.request_certainty,'declined');
+  assert.equal(s.verdict,'clarify');
+  assert.equal(s.field,'inputs');
+  assert.equal(s.cause_code,'missing_inputs');
+  assert.equal(s.selected_worker,null);
+  assert.match(s.requester_advice[0].fix,/exact base revision/);
+  assert.doesNotMatch(JSON.stringify(s),/github_repo and full base_sha required|private/);
+});

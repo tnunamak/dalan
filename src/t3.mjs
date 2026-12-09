@@ -18,11 +18,18 @@ export function textSummary(text) {
   return { sha256: createHash('sha256').update(text).digest('hex'), first200: text.slice(0, 200) };
 }
 
-// The one place that decides which binary talks to T3 (test mode may point at a fake).
-export const t3Bin = () => (process.env.NODE_ENV==='test'||readEnv('DALAN_T3_DRY_RUN')==='1')&&readEnv('DALAN_T3CODE_BIN')?readEnv('DALAN_T3CODE_BIN'):'t3code';
-// Is T3 usable on this host: the binary resolves (an absolute path as-is, else a PATH search for an executable file). No spawn, no T3 call.
-export function t3Available(bin=t3Bin(),pathVar=process.env.PATH??'') {
-  const executable=file=>{ try { fs.accessSync(file,fs.constants.X_OK); return fs.statSync(file).isFile(); } catch { return false; } };
+const executable=file=>{ try { fs.accessSync(file,fs.constants.X_OK); return fs.statSync(file).isFile(); } catch { return false; } };
+// The production default still uses PATH. An explicit fixture override must name one executable file.
+export function t3Bin() {
+  const configured=(process.env.NODE_ENV==='test'||readEnv('DALAN_T3_DRY_RUN')==='1')?readEnv('DALAN_T3CODE_BIN'):null;
+  if(!configured) return 't3code';
+  if(!path.isAbsolute(configured)||!executable(configured))
+    throw Object.assign(new Error('The configured T3 CLI must be an absolute path to an executable file.'),{code:'DALAN_T3_INVALID_BINARY'});
+  return configured;
+}
+// No spawn or T3 call is needed to check availability.
+export function t3Available(bin,pathVar=process.env.PATH??'') {
+  try { bin??=t3Bin(); } catch(error) { if(error.code==='DALAN_T3_INVALID_BINARY')return false; throw error; }
   return bin.includes('/')?executable(bin):pathVar.split(path.delimiter).some(dir=>dir&&executable(path.join(dir,bin)));
 }
 
@@ -179,11 +186,15 @@ export function waitArgs({ thread, timeout, detail, max_chars } = {}) {
 // transcript read: its truncation happens after fetching the whole history.
 export async function inspectMetadata(threadId, invoke=callT3, options) {
   try { return await invoke(['threads','inspect','--thread',threadId],'',options); }
-  catch(error) { throw new Error('T3 metadata lookup requires supported threads inspect: '+safeDiagnostic(error.message,2000),{cause:error}); }
+  catch(error) {
+    if(error?.code==='DALAN_T3_TIMEOUT'||error?.t3ErrorCode==='ETIMEDOUT')
+      throw Object.assign(new Error('T3 thread metadata lookup timed out; the destination was not verified.',{cause:error}),{code:'t3_metadata_timeout',destinationMetadataTimeout:true});
+    throw new Error('T3 metadata lookup requires supported threads inspect: '+safeDiagnostic(error.message,2000),{cause:error});
+  }
 }
 export async function inspectThread(threadId, environmentId) {
   const data=await inspectMetadata(threadId);
-  if (!data?.thread || data.thread.id!==threadId || data.thread.deletedAt ||
+  if (!data?.thread || data.thread.id!==threadId ||
       !environmentId || !data.runtime?.environmentId || data.runtime.environmentId!==environmentId) return {state:'unavailable'};
   return {...classifyThread(data.thread),generation:threadGeneration(data.thread,data.runtime.environmentId)};
 }

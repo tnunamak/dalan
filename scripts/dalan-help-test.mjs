@@ -6,10 +6,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { COMMANDS } from '../src/cli-help.mjs';
 import { docsUrl } from '../src/docs-url.mjs';
+import { READ_API_COMMANDS } from '../src/read-api.mjs';
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-help-'));
 process.on('exit', () => fs.rmSync(home, { recursive: true, force: true }));
-const dalan = (...args) => spawnSync(process.execPath, ['bin/dalan.mjs', ...args], { env: { ...process.env, HOME: home, DALAN_HOME: '' }, encoding: 'utf8' });
+const runDalan = (args, nodeArgs = []) => spawnSync(process.execPath, [...nodeArgs, 'bin/dalan.mjs', ...args],
+  { env: { ...process.env, HOME: home, DALAN_HOME: '' }, encoding: 'utf8' });
+const dalan = (...args) => runDalan(args);
 
 test('no arguments print grouped help and exit 0', () => {
   const run = dalan();
@@ -76,9 +79,27 @@ test('per-command help prints usage and does not run the command', () => {
   assert.equal(dalan('help', 'bogus').status, 1);
 });
 
+test('admission accuracy help never opens the owner read route', () => {
+  // Trap any attempted socket connection in the fixture child before I/O, rather than starting a bridge.
+  const guard = 'data:text/javascript,' + encodeURIComponent(`
+    import { Socket } from 'node:net';
+    Socket.prototype.connect = function () {
+      process.stderr.write('help attempted to open an admin socket\\n');
+      process.exit(89);
+    };
+  `);
+  for (const args of [['admission-accuracy', '--help'], ['admission-accuracy', '-h'], ['help', 'admission-accuracy']]) {
+    const run = runDalan(args, ['--import', guard]);
+    assert.equal(run.status, 0, `${args.join(' ')}: ${run.stderr}`);
+    assert.equal(run.stderr, '');
+    assert.match(run.stdout, /^Usage: dalan admission-accuracy\b/m);
+  }
+});
+
 test('every command the CLI dispatches has a help entry', () => {
   const source = fs.readFileSync('bin/dot-worker.mjs', 'utf8');
-  const dispatched = new Set(['try', 'setup', 'mcp', 'service', 'forecast', 'correct', 'jobs', 'events', 'admission-accuracy', 'offer', 'follow', 'correct-active']); // bin/dalan.mjs dispatches these before the CLI loads (jobs/events/admission-accuracy via READ_API_COMMANDS)
+  // bin/dalan.mjs dispatches these before the CLI loads, including the shared read commands.
+  const dispatched = new Set(['try', 'setup', 'mcp', 'service', 'forecast', 'correct', ...READ_API_COMMANDS, 'offer', 'follow', 'correct-active']);
   for (const line of source.match(/^ {4}case '[a-z-]+'(?:: case '[a-z-]+')*/gm)) for (const m of line.matchAll(/'([a-z-]+)'/g)) dispatched.add(m[1]);
   const documented = new Set(COMMANDS.map(c => c.name));
   for (const name of dispatched) assert.ok(documented.has(name), `${name} has no entry in src/cli-help.mjs`);

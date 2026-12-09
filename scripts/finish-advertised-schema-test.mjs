@@ -37,16 +37,39 @@ async function advertised(profile) {
   await stop(child);
   return Object.fromEntries(reply.result.tools.filter(t => ['finish', 'progress'].includes(t.name)).map(t => [t.name, t]));
 }
+function assertStructuredFinishShape(schema, profile) {
+  for (const key of ['runs', 'session', 'run_limit']) {
+    assert(Object.hasOwn(schema.properties ?? {}, key), `${profile}: structured finish schema missing ${key}`);
+  }
+}
 async function main() {
   const ajv = new Ajv({ strict: false });
   const base = { request_id: 'req_00000000', claim_id: 'claim_00000000' };
-  for (const profile of ['stable', 'questions-v1', 'protocol-v0']) {
+  for (const profile of ['stable', 'questions-v1', 'protocol-v0', 'batch-claim-v1']) {
     const tools = await advertised(profile);
     const finish = ajv.compile(tools.finish.inputSchema), progress = ajv.compile(tools.progress.inputSchema);
     const accepts = (validate, args, label) => assert(validate(args), `${profile}: ${label} rejected by the advertised schema: ${JSON.stringify(validate.errors)}`);
     accepts(finish, { ...base, outcome: 'completed', result: 'done' }, 'finish without summary');
     accepts(finish, { ...base, outcome: 'completed', summary: 'x'.repeat(5000), result: 'done' }, 'finish with a 5000-character summary');
+    if (profile === 'batch-claim-v1') {
+      const schema = tools.finish.inputSchema;
+      assertStructuredFinishShape(schema, profile);
+      const { runs: _removed, ...properties } = schema.properties;
+      assert.throws(() => assertStructuredFinishShape({ ...schema, properties }, profile),
+        /batch-claim-v1: structured finish schema missing runs/);
+      accepts(finish, { ...base, outcome: 'completed', result: 'done',
+        runs: [{ id: 'run_fixture', outcome: 'completed' }], session: { id: 'session_fixture' }, run_limit: 'fixture_limit',
+      }, 'finish with structured run evidence');
+    }
     accepts(progress, { ...base, note: 'n'.repeat(5000) }, 'progress with a 5000-character note');
+    if (profile === 'batch-claim-v1') {
+      const completed={...base,outcome:'completed',result:'fixture complete'};
+      accepts(finish, {...completed,runs:[{kind:'check',command:'node --test fixture.test.mjs',exit_code:0}],
+        session:{fixture:'session metadata'},run_limit:'fixture time budget'},'finish with worker run, session and limit evidence');
+      assert(!finish({...completed,runs:[0]}),'batch run evidence must be structured');
+      assert(!finish({...completed,session:'fixture'}),'batch session evidence must be structured');
+      assert(!finish({...completed,run_limit:5}),'batch limit evidence must be text');
+    }
     // Everything else stays required: a call without a result or an outcome is still invalid.
     assert(!finish({ ...base, outcome: 'completed' }), `${profile}: finish without result must stay invalid`);
     assert(!finish({ ...base, result: 'done' }), `${profile}: finish without outcome must stay invalid`);
@@ -54,6 +77,17 @@ async function main() {
     console.log(`PASS ${profile}: advertised finish and progress schemas accept what the server repairs`);
   }
 }
-try { await main(); }
+async function checkBatchCapacityFeedback() {
+  const { finish } = await advertised('batch-claim-v1');
+  const validate = new Ajv({ strict: false }).compile(finish.inputSchema);
+  const required = { request_id:'req_00000000',claim_id:'claim_00000000',outcome:'blocked',result:'fixture result' };
+  assert.equal(validate({...required,capacity_feedback:'capacity_rate_limited',retry_after_ms:0}),true);
+  assert.equal(validate({...required,capacity_feedback:'capacity_unavailable',retry_after_ms:900000}),true);
+  assert.equal(validate({...required,capacity_feedback:'unknown'}),false);
+  for(const retry_after_ms of [-1,0.5,900001,'1000']) assert.equal(validate({...required,retry_after_ms}),false);
+  assert.equal(validate({...required,result:undefined,capacity_feedback:'capacity_unavailable'}),false);
+  console.log('PASS batch-claim-v1: advertised capacity feedback is bounded and never replaces the required result');
+}
+try { await main(); await checkBatchCapacityFeedback(); }
 catch (error) { console.error(`FAIL ${error.message}`); process.exitCode = 1; }
 finally { await Promise.all([...children].map(stop)); await Promise.all(homes.map(h => rm(h, { recursive: true, force: true }))); }
