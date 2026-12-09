@@ -83,6 +83,7 @@ It lists four groups, each with request ID, worker, status, title (first line of
 
 ### Cancel a job
 
+`dalan cancel` needs the exact request ID, which `dalan recent-jobs` shows.
 Withdraw a job with `dalan cancel ID --json`; an existing remote worker turn may continue and report late. Any session or lane using the same bridge home's owner credentials can read and cancel a job another lane of that owner submitted, even when its session label or producer id differs: the lanes derive different owner tokens from the home secret, and the bridge accepts each derivation for the others' jobs. A different owner is still refused with `owner_access_unavailable`. Cancelling an unknown ID returns `unknown_request`; cancelling a job the bridge cannot attribute to this home's credentials returns `owner_unattributable` with the fix in one sentence. There is no demote or reprioritize command; cancel is the only withdrawal. With a still-valid claim and lease, a `finish` after cancel is refused with the structured error `assignment_cancelled` (TERMINAL: nothing more is needed for that request, and it is not a denial to work around). The message names the request and the cancel reason.
 
 Claim validation runs first: an expired or otherwise invalid claim is refused without writing late evidence. In built-in mode the holding-connection check runs there too: a `finish` from a revoked, replaced or other connection fails with `connection_not_live` and writes no late evidence.
