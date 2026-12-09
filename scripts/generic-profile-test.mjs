@@ -104,7 +104,9 @@ try {
     await fresh.start();
     const r = fresh.submit('req_gp_single_01');
     assert.equal(r.code, 0, r.stderr);
-    assert.equal(JSON.parse(r.stdout).worker ?? 'lark', 'lark');
+    const stored = fresh.cli(['get', 'req_gp_single_01', '--peek', '--json']);
+    assert.equal(stored.code, 0, stored.stderr);
+    assert.equal(JSON.parse(stored.stdout).target_worker, 'lark');
     await fresh.stop();
   });
   const multi = await host('multi', 'builtin');
@@ -119,7 +121,9 @@ try {
     assert.equal(multi.submit('req_gp_multi_001', 'b').code, 0, 'explicit --worker still works');
     const folded = multi.submit('req_gp_multi_002', 'B');
     assert.equal(folded.code, 0, `a new job's worker name may differ in capitals: ${folded.stderr}`);
-    assert.equal(JSON.parse(folded.stdout).worker ?? 'b', 'b');
+    const stored = multi.cli(['get', 'req_gp_multi_002', '--peek', '--json']);
+    assert.equal(stored.code, 0, stored.stderr);
+    assert.equal(JSON.parse(stored.stdout).target_worker, 'b');
     assert.notEqual(multi.submit('req_gp_multi_003', 'C').code, 0, 'an unknown name is still refused');
     await multi.stop();
   });
