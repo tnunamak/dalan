@@ -107,3 +107,12 @@ test('evidence CLI preserves only the original identity for read-only recovery o
     }
   }
 });
+
+test('owner-only cancellation adds attribution to the requested work after cancellation',()=>{
+  const source=readFileSync(new URL('./server.mjs',import.meta.url),'utf8');
+  const route=source.slice(source.indexOf("if(url.pathname==='/cancel')"),source.indexOf("if(url.pathname==='/cancel-if-queued'"));
+  const authority=route.indexOf('cancelOwner(req,requestId)');
+  const cancel=route.indexOf('store.cancel(requestId');
+  const attribution=route.indexOf('...store.continuingAttribution(requestId)');
+  assert.ok(authority>=0&&cancel>authority&&attribution>cancel);
+});

@@ -49,6 +49,7 @@ test('owner-state reads share a single drained wall-clock deadline', async () =>
   const calls = [];
   const read = runInNewContext(source.slice(start,end) + '\nownerStates', {
     Date: { now: () => clock },
+    performance: { now: () => clock },
     request(route, method, payload, _headers, timeout, wallDeadline) {
       calls.push([route, timeout, wallDeadline, payload.items.length]);
       clock += 600;
@@ -61,6 +62,38 @@ test('owner-state reads share a single drained wall-clock deadline', async () =>
     ['/owner-states', 1000, true, 500],
     ['/owner-states', 400, true, 500],
   ]);
+});
+
+test('owner inbox shares one deadline across pages and the legacy status fallback',async()=>{
+  const start=source.indexOf('async function ownerStates(');
+  const end=source.indexOf('\n// A peek at the owner',start);
+  let now=0;
+  const calls=[];
+  const read=runInNewContext(source.slice(start,end)+'\nownerStates',{
+    performance:{now:()=>now},
+    request(route,_method,_payload,_headers,timeout,wallDeadline){
+      calls.push([route,timeout,wallDeadline]);
+      now+=12000;
+      if(calls.length===2) throw Object.assign(new Error('unsupported'),{http_status:404});
+      return Promise.resolve(route==='/status'?{paused:false}:{states:[]});
+    },
+  });
+  const readResult=await read(Array.from({length:1001},(_,i)=>({id:String(i)})),{on:false});
+  assert.equal(readResult.states.length,1001);
+  assert.deepEqual(calls,[['/owner-states',30000,true],['/owner-states',18000,true],['/status',6000,true]]);
+});
+
+test('answer stdin preserves verbatim UTF-8 and rejects invalid, blank or oversized input',async()=>{
+  const start=source.indexOf('async function readAnswerStdin(');
+  const end=source.indexOf('\nasync function waitForAssignment(',start);
+  assert.ok(start>=0&&end>start);
+  const read=runInNewContext(source.slice(start,end)+'\nreadAnswerStdin',{Buffer,TextDecoder,MAX_ANSWER_BYTES:4096});
+  const bytes=Buffer.from('\uFEFF  résumé\n  second line\n');
+  assert.equal(await read([bytes.subarray(0,1),bytes.subarray(1,8),bytes.subarray(8)]),bytes.toString('utf8'));
+  assert.equal((await read([Buffer.alloc(4096,65)])).length,4096);
+  await assert.rejects(read([Buffer.alloc(4096,65),Buffer.from('x')]),/4096 UTF-8 byte limit/);
+  await assert.rejects(read([Buffer.from([0xff])]),/valid UTF-8/);
+  await assert.rejects(read([Buffer.from('  \n')]),/must not be blank/);
 });
 
 test('ordinary admin requests time out on a stalled fake socket by default',async()=>{
@@ -112,7 +145,7 @@ test('a legacy refill poll leaves finished results untouched when non-consuming 
     assert.fail('unexpected route '+route);
   };
   const excerpt=source.slice(source.indexOf('\nconst transient='),source.indexOf('\n// A peek at the owner'));
-  const poll=runInNewContext(excerpt+'\nownerStates',{request});
+  const poll=runInNewContext(excerpt+'\nownerStates',{request,performance});
   const legacy={on:false};
   const result=await poll([{id:'fixture',token:'fixture-only'}],legacy);
   assert.deepEqual(JSON.parse(JSON.stringify(result.states)),[{request_id:'fixture',error:'unreadable'}]);

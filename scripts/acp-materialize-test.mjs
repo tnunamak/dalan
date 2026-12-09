@@ -75,8 +75,14 @@ try {
   const pushCount=()=>fs.readFileSync(trace,'utf8').split('\n').filter(l=>l.includes('"push"')).length;
   const count=pushCount(); assert.ok((await answer()).includes('Draft PR: https://github.com/example-owner/example-repo/pull/1')); assert.equal(pushCount(),count,'second call pushes nothing');
   assert.equal(git(root,'--git-dir='+bare,'rev-parse','refs/heads/dalan/materialize_acp_1'),tip);
+  const assertSealedFetch = (answer, id) => {
+    const sealed = row.report.workspace_evidence.patch_artifact;
+    assert.ok(answer.includes(`patch: ${sealed.size} bytes, sha256 ${sealed.sha256}, artifact ${sealed.artifact_id}`));
+    assert.ok(answer.includes(`Fetch: dalan get ${id} --json >/dev/null && dalan artifact ${sealed.artifact_id} --output <file>`));
+    assert.ok(!answer.includes('```diff\n') && !answer.includes(patch), 'the patch stays in the sealed artifact');
+  };
   fs.unlinkSync(grant);
-  const noGrant=await answer(); assert.ok(noGrant.includes('Not published: no_standing_grant')); assert.ok(noGrant.includes('```diff\n'+patch));
+  const noGrant=await answer(); assert.ok(noGrant.includes('Not published: no_standing_grant')); assertSealedFetch(noGrant, row.request_id);
   assert.equal(noGrant,bridge.buildResultText(row,'Changed a.txt',patch).replace('\npatch:', '\nNot published: no_standing_grant\npatch:'),'fallback preserves the original answer');
   setGrant('per_pr'); assert.ok((await answer()).includes('Not published: per_pr_approval_required')); assert.equal(pushCount(),count);
   setGrant(); fs.writeFileSync(fail,'fail');
@@ -85,7 +91,7 @@ try {
   assert.match(failed,/Branch push succeeded: dalan\/materialize_acp_fail/);
   assert.match(failed,/A draft pull request may already exist/);
   assert.doesNotMatch(failed,/push only|dalan apply|Verified head SHA/);
-  assert.ok(failed.includes('```diff\n'+patch));
+  assertSealedFetch(failed, 'materialize_acp_fail');
   fs.unlinkSync(fail);
   assert.notEqual(spawnSync('git',['-C',behind,'cat-file','-e',base]).status,0);
   const fetched=await answer({...row,request_id:'materialize_acp_fetch'},behind);
@@ -108,7 +114,7 @@ try {
   assert.match(stale,/Publication unverified: could not verify publication/);
   assert.match(stale,/Observed remote branch: dalan\/materialize_acp_1/);
   assert.doesNotMatch(stale,/push only|dalan apply|Verified head SHA/);
-  assert.ok(stale.includes('```diff\n'+patch));
+  assertSealedFetch(stale, row.request_id);
   // A new-path install keeps the policy in the same resolved root as the CLI.
   fs.unlinkSync(grant);
   const currentGrant=path.join(process.env.HOME,'.config/dalan/materialize.json');

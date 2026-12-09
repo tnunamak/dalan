@@ -107,15 +107,18 @@ try {
   assert.equal(buildExecution({ DOT_ACP_BUILD_EXECUTION: 'host' }), 'host');
   assert.throws(() => buildExecution({ DALAN_ACP_BUILD_EXECUTION: 'cloud' }), /must be none, worker or host/);
   const patch = 'diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1,2 @@\n-old\n+new\n+more\n';
-  const evRow = { request_id: 'dec_b1234567', assignment: { inputs }, report: { workspace_evidence: { base_sha: 'a'.repeat(40), checks: [{ check_id: 'default', status: 'completed', exit_code: 0, diff_sha256: 'f'.repeat(64) }], patch_artifact: { artifact_id: 'art_x1234567', size: patch.length, sha256: 'e'.repeat(64) } } } };
+  const evRow = { request_id: 'dec_b1234567', assignment: { inputs }, report: { workspace_evidence: { base_sha: 'a'.repeat(40), checks: [{ check_id: 'default', status: 'completed', exit_code: 0, diff_sha256: 'f'.repeat(64) }], patch_artifact: { artifact_id: 'art_x1234567', size: Buffer.byteLength(patch), sha256: sha256(patch) } } } };
   const skippedRow={...evRow,report:{workspace_evidence:{checks:[],checks_skipped:[{reason:'no_changes',at:'earlier'},{reason:'execution_not_host',at:'later'}]}}};
   assert.match(buildResultText(skippedRow,'DONE',null),/worker checks: none run \(check not run: execution_not_host\)/);
   assert.match(buildResultText({...evRow,report:{workspace_evidence:{...evRow.report.workspace_evidence,checks_skipped:[{reason:'no_changes'}]}}},'DONE',null),/worker checks: default completed exit 0/);
   const ev = buildResultText(evRow, 'DONE', Buffer.from(patch));
-  assert.match(ev, /worker checks: default completed exit 0 on diff ffffffffffff/); assert.match(ev, /  a\.py \+2 -1/); assert.match(ev, /```diff\ndiff --git/);
+  assert.match(ev, /worker checks: default completed exit 0 on diff ffffffffffff/); assert.match(ev, /  a\.py \+2 -1/);
+  assert.ok(!ev.includes('```diff') && !ev.includes('+more'), 'sealed patch contents must not enter the transcript');
   assert.match(ev, /dalan artifact art_x1234567 --output/);
-  assert.match(buildResultText(evRow, 'DONE', null), /patch: \d+ bytes, sha256 e+, artifact art_x1234567\nFetch:/, 'an unreadable artifact still gives the fetch command');
-  assert.match(buildResultText(evRow, 'DONE', Buffer.from(patch + 'x'.repeat(4000))), /preview omitted/);
+  assert.match(buildResultText(evRow, 'DONE', null), /patch: \d+ bytes, sha256 [a-f0-9]{64}, artifact art_x1234567\nFetch:/, 'an unreadable artifact still gives the fetch command');
+  const wrong = buildResultText(evRow, 'DONE', Buffer.from(patch.replaceAll('a.py', 'b.py')));
+  assert.match(wrong, /dalan artifact art_x1234567 --output/);
+  assert.doesNotMatch(wrong, /[ab]\.py|```diff/, 'same-size mismatched bytes do not supply a diffstat');
   assert.match(buildResultText({ ...evRow, report: { workspace_evidence: { patch_artifact: { artifact_id: 'art_e', size: 0 } } } }, 'DONE', null), /patch: none \(empty diff\)/);
 
   {

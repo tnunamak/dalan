@@ -9,7 +9,7 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { startAdapter } from './acp-client.mjs';
+import { appendAdapterStderr, startAdapter } from './acp-client.mjs';
 import { runtimeBlock, envelope } from './acp-t3-fixtures.mjs';
 import { Store } from '../src/store.mjs';
 import { parseWorkers } from '../src/workers.mjs';
@@ -2074,6 +2074,36 @@ registerCase(412, async () => fixture(async f => {
     'no expiry notice after the cancel');
   assert.equal(f.rows.has(`${rid}_r2`), false, 'cancelled work is not resubmitted');
 }));
+
+registerCase(413, async () => fixture(async f => {
+  const rid = 'review_claimed_not_queue';
+  f.hook(async ({url,body,res,json}) => {
+    if (url.pathname !== '/submit') return false;
+    f.rows.set(rid,{assignment:body.assignment,status:'claimed'});
+    json(res,{status:'claimed',execution:'worker',admission:{status:'queued',start:'now',reserved_until:'2099-01-01T00:00:00Z',ahead:{count:8}}});
+    return true;
+  });
+  const a=await f.adapter(), sid=(await a.newSession(f.cwd)).sessionId;
+  const prompt=a.prompt(sid,`[dot-decision:${rid}]\nReview one fixture.`);
+  await waitFor(()=>a.rawText('agent_message_chunk').includes('Admission:'),'work admission');
+  const notice=a.rawText('agent_message_chunk');
+  assert.match(notice,/Admission: claimed; execution worker/);
+  assert.doesNotMatch(notice,/slot reserved|8 jobs ahead/);
+  f.finish(rid,'fixture complete');
+  assert.equal((await bounded(prompt)).result?.stopReason,'end_turn');
+}));
+
+registerCase(414, async () => {
+  const empty=Buffer.alloc(0);
+  const large=Buffer.from('discarded-'+ 'a'.repeat(5000));
+  const afterLarge=appendAdapterStderr(empty,large);
+  assert.equal(afterLarge.length,4096);
+  assert.equal(afterLarge.toString(),'a'.repeat(4096));
+  const tail=Buffer.from('latest fixture line');
+  const afterTail=appendAdapterStderr(afterLarge,tail);
+  assert.equal(afterTail.length,4096);
+  assert.deepEqual(afterTail.subarray(-tail.length),tail);
+});
 
 const only = process.argv[2] ? Number(process.argv[2]) : null;
 for (const [finding, test] of cases) {

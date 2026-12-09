@@ -78,6 +78,37 @@ function interruptedSwitch(f, { config = 'present', receiptCommitted = false } =
   return { candidate, oldReceipt };
 }
 
+async function testCommittedRecoveryWarning() {
+  const arm = (f) => {
+    const { candidate } = interruptedSwitch(f);
+    const marker = path.join(f.home, 'update-transaction.json');
+    const journal = JSON.parse(fs.readFileSync(marker, 'utf8'));
+    fs.writeFileSync(marker, JSON.stringify({ ...journal, phase: 'committed' }));
+    return { candidate, marker, backup: path.join(f.home, 'update-backup') };
+  };
+  for (const automatic of [false, true]) {
+    const f = fixture();
+    const { candidate, marker, backup } = arm(f);
+    const originalRm = fs.rmSync;
+    fs.rmSync = (target, options) => {
+      if (target === backup) throw new Error('fixture cleanup detail');
+      return originalRm(target, options);
+    };
+    try {
+      const result = automatic
+        ? await updateService({ home: f.home }, f.seams)
+        : recoverService({ home: f.home });
+      assert.equal(result.outcome, automatic ? 'up_to_date' : 'recovered');
+      assert.equal(result.cleanup_warning, 'backup cleanup failed after recovering a committed update');
+      assert.equal(fs.realpathSync(path.join(f.home, 'current')), candidate);
+      assert.equal(fs.existsSync(marker), false);
+      assert.equal(fs.existsSync(backup), true);
+      assert.deepEqual(f.events, []);
+      if (automatic) assert.equal(serviceStatus({ home: f.home }).last_result.cleanup_warning, result.cleanup_warning);
+    } finally { fs.rmSync = originalRm; }
+  }
+}
+
 function testReplaceTree() {
   const home = fs.mkdtempSync(path.join(tmp, 'restore-tree-'));
   const src = path.join(home, 'source'), dst = path.join(home, 'destination');
@@ -124,6 +155,7 @@ function testReplaceTree() {
 
 try {
   testReplaceTree();
+  await testCommittedRecoveryWarning();
   {
     const f = fixture(), file = path.join(f.home, 'update-result.json');
     const status = () => serviceStatus({ home: f.home }).last_result;

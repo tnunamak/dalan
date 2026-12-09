@@ -139,7 +139,7 @@ function workTool(name,title,description,properties,required,readOnlyHint=false,
 const workExecutionScopes = ['read-only','implementation'];
 const continuingAssignment = {
   ...submitProperties.assignment,
-  description:'A complete authorized assignment. Choose execution_scope explicitly; supply brief, top-level task, or objective plus stop_rule.',
+  description:'A complete authorized assignment. Choose execution_scope explicitly. Supply assignment.brief (or top-level task), or both assignment.objective and assignment.stop_rule. Put exact repository pins in assignment.inputs, or use the top-level repository shorthand with empty assignment.inputs.',
   required:['request_id','schema_version','inputs','expected_output','execution_scope'],
   properties:{
     ...submitProperties.assignment.properties,
@@ -491,6 +491,9 @@ export function workOfferRepositoryRefusal(args) {
   const hasPaths = ['scope_paths','read_paths','output_paths'].some(key=>Array.isArray(assignment[key])&&assignment[key].length);
   if (hasRepo && inputs.length > 1)
     return refused('multiple_repository_inputs','Dalan accepts one repository input per job.','Split the work into separate jobs or choose one repository.');
+  if (hasAlias && hasRepo)
+    return refused('invalid_repository_inputs','Do not mix top-level repo/base with a repository pin in assignment.inputs.',
+      'Omit top-level repo and base; put github_repo and base_sha in assignment.inputs[0] and the optional review head in assignment.inputs[0].head_sha.');
   // A repo without a base names its default branch, which the requester defaults resolve; a base alone names nothing.
   if (hasAlias && (args.repo === undefined || !Array.isArray(inputs) || inputs.length))
     return refused('invalid_repository_inputs','Repository shorthand needs repo, an optional base and an empty assignment.inputs.',hint);
@@ -573,7 +576,9 @@ export function createRequesterWorkRoute({call, credential, homeCredential, capt
           !Array.isArray(a.inputs)&&'inputs (use [] when no repo is selected)',
           typeof a.expected_output!=='string'&&'expected_output (a string)',
           !workExecutionScopes.includes(a.execution_scope)&&'execution_scope (choose read-only or implementation explicitly)',
-          (structured?!(nonblank(a.objective)&&nonblank(a.stop_rule)):!nonblank(a.brief))&&'brief (or top-level task, or objective and stop_rule)',
+          (!structured&&!nonblank(a.brief))&&'assignment.brief (or top-level task, or both assignment.objective and assignment.stop_rule)',
+          (structured&&!nonblank(a.objective))&&'assignment.objective (a nonblank string)',
+          (structured&&!nonblank(a.stop_rule))&&'assignment.stop_rule (a nonblank string)',
         ].filter(Boolean);
         if(invalid.length)throw unavailable('invalid_work_assignment','Invalid assignment: '+invalid.join('; ')+'.');
       }
