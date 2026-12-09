@@ -2,6 +2,14 @@
 
 This file lists user-visible changes, newest first. Check the section for your target release before you upgrade.
 
+## 0.9.63
+
+- Repositories that keep packages as tarball files inside the repository (DataConnect) can now have their dependencies prepared, so their checks run. A tarball must sit inside the repository and match the hash in the lock. Dependencies from GitHub or other URLs, outside paths and folders are still refused, and lock or workspace files written in YAML forms pnpm never writes are refused (#640).
+- When a job edits its own package manifest or lockfile, its checks now say which file it changed instead of pointing at a setup command (#642).
+- A busy host no longer reports a failed test: the check comes back busy and retryable, and a finish that meets a busy host waits instead of storing a report with no test run (#637).
+- Request IDs that start with a dash work in every command; a message after a job ID is never taken for a help flag; apply and inbox refuse ambiguous arguments (#638).
+- Later continuation checkpoints keep a worker's job; repair commands work with a broken install; one bad check setting no longer hides the others; fewer history reads; hand-off, CLI and check-verification fixes from recent reviews (#630, #632, #634, #635, #636).
+
 ## 0.9.62
 
 - A job sent with an objective, a stop rule and the requester's own brief now reaches the worker with that brief, word for word, after the objective and stop rule. Before, the brief was silently dropped and workers stopped for lack of steps (#627).
