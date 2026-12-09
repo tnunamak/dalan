@@ -2,6 +2,15 @@
 
 This file lists user-visible changes, newest first. Check the section for your target release before you upgrade.
 
+## 0.9.60
+
+- A bridge no longer slows down or hangs after a restart when workers finish jobs: finding a finishing worker's next job no longer reads every claim the bridge ever made (#605).
+- A worker that keeps reporting progress keeps its job: each new progress note extends the job's lease, up to the existing limit. Before, a worker that reported progress but used no workspace tools lost the job when the lease ran out (#604).
+- A job handed to a worker as it finishes another goes back to the queue if the worker has not started it within 90 seconds, instead of waiting out the full lease (#598).
+- A new job's worker name is accepted in any capitals (#593).
+- Several fixes from reviews: a ChatGPT worker's finish call no longer times out while tests run, recovering a reused job ID says it is a different job, an agent's job-list call is retried like any other read, and the metrics report no longer counts an old cancelled job as using a lane (#611, #613).
+- About 90 smaller fixes and regression tests from earlier worker results, among them a tree digest that keeps to its deadline, a launchd service file that is staged with rollback, and updates that keep queued work and exact results (#612). A broken current-version pointer now stops the CLI instead of silently running an old version.
+
 ## 0.9.59
 
 - After a restart, a large bridge answers its first `dalan status` in under 2 seconds instead of about 8, and status no longer reads every claim the bridge ever made. The first status after start now looks for denial evidence in the newest 5,000 rows of worker notes and reports, not all history; the denial alert is unchanged (#602).
