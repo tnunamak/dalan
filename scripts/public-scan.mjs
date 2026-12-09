@@ -122,6 +122,14 @@ function trackedFiles() {
   return execFileSync('git', ['ls-files', '-z'], { cwd: root, encoding: 'utf8', maxBuffer: 1 << 28 }).split('\0').filter(Boolean);
 }
 
+export function readTrackedFile(root, file, read = readFileSync) {
+  try { return read(path.join(root, file)); }
+  catch (error) {
+    const code = typeof error?.code === 'string' && /^[A-Z0-9_]{1,32}$/u.test(error.code) ? error.code : 'read_error';
+    throw new Error(`cannot read tracked file ${JSON.stringify(file)} (${code})`);
+  }
+}
+
 function main() {
   let rules, denylist;
   try { ({ rules, denylist } = loadRules()); }
@@ -133,7 +141,8 @@ function main() {
   for (const file of trackedFiles()) {
     if (SELF.has(file)) continue;
     let buffer;
-    try { buffer = readFileSync(path.join(root, file)); } catch { continue; }
+    try { buffer = readTrackedFile(root, file); }
+    catch (error) { console.error(`public-scan: ${error.message}`); process.exit(2); }
     for (const [name, body] of scanUnits(file, buffer)) {
       hits.push(...scanText(`${name} (name)`, name, rules).map(h => ({ ...h, line: 0 })));
       if (!body.includes(0)) hits.push(...scanText(name, body.toString('utf8'), rules));

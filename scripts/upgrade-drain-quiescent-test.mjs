@@ -313,7 +313,8 @@ test('a gate that was already closed is left closed when the drain aborts',withR
   const result=runWith(root,['--until-quiescent'],'1000');
   assert.equal(result.status,1,result.stdout+result.stderr);
   assert.match(result.stdout,/already quiesced/);
-  assert.ok(!calls(root).includes('quiesce off'),calls(root).join('|'));
+  assert.ok(calls(root).every(call=>call==='quiesce status'),calls(root).join('|'));
+  assert.equal(fs.readFileSync(path.join(root,'gate'),'utf8'),'true');
 }));
 
 test('SIGTERM while busy preserves an operator-owned quiesce gate', {timeout:15_000}, async()=>{

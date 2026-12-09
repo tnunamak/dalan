@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
-import { GENERIC_RULES, loadRules, parseDenylist, scanText, scanUnits } from './public-scan.mjs';
+import { GENERIC_RULES, loadRules, parseDenylist, readTrackedFile, scanText, scanUnits } from './public-scan.mjs';
 
 const script = fileURLToPath(new URL('./public-scan.mjs', import.meta.url));
 
@@ -104,4 +104,15 @@ test('the scan command: private hits fail only with the deny list; inactive allo
   const missing = run({ DALAN_PUBLIC_SCAN_DENYLIST: path.join(dir, 'missing.txt') });
   assert.equal(missing.status, 2, missing.stdout + missing.stderr);
   assert.match(missing.stderr, /cannot read/);
+
+  rmSync(path.join(repo, 'notes.md'));
+  const unreadable = run({});
+  assert.equal(unreadable.status, 2, unreadable.stdout + unreadable.stderr);
+  assert.match(unreadable.stderr, /cannot read tracked file "notes\.md" \(ENOENT\)/);
 }));
+
+test('a tracked-file read error stops the scan without repeating raw error details', () => {
+  assert.throws(() => readTrackedFile('/fixture', 'notes.md', () => {
+    throw Object.assign(new Error('omit untrusted diagnostic'), { code: 'EIO' });
+  }), { message: 'cannot read tracked file "notes.md" (EIO)' });
+});

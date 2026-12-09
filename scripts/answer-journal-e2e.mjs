@@ -111,7 +111,8 @@ try {
     const first = await runCli([job.id, 'Q', text]);
     assert.equal(first.code, 0, first.stderr);
     assert.equal(parse(first.stdout).answered, true);
-    assert.deepEqual(journal(job.id), { v: 1, job: job.id, question_id: 'Q', key: 'answer:Q', text, expected_revision: job.revision, state: 'committed' });
+    assert.deepEqual(journal(job.id), { v: 1, job: job.id, question_id: 'Q', key: 'answer:Q',
+      text_sha256: createHash('sha256').update(text).digest('hex'), expected_revision: job.revision, state: 'committed' });
     assert.equal(fs.statSync(journalFile(job.id)).mode & 0o777, 0o600);
     assert.equal(fs.statSync(path.dirname(journalFile(job.id))).mode & 0o777, 0o700);
     // The owner-authenticated /get carries the revision the CLI needs; it is the same number the server checks.
@@ -128,7 +129,7 @@ try {
     const changed = await runCli([job.id, 'Q', 'a different answer']);
     assert.notEqual(changed.code, 0); assert.equal(answerCalls(changed).length, 0, 'different text under a journal sends no answer');
     assert.equal(parse(changed.stderr).error.includes('different text'), true);
-    assert.equal(answerOf(job.id), text); assert.equal(journal(job.id).text, text);
+    assert.equal(answerOf(job.id), text); assert.equal(journal(job.id).text, undefined);
     console.log('PASS happy path: journal written 0600 with the frozen envelope; same text resumes locally; different text refuses with no network');
 
     // The server treats a changed text or a changed expected revision under the same key as a conflict.
@@ -398,7 +399,7 @@ try {
       existsSync: p => fs.existsSync(p),
       mkdirSync: (p, o) => { events.push(['mkdir', p]); return fs.mkdirSync(p, o); },
       openSync: (p, ...rest) => { const fd = fs.openSync(p, ...rest); fdPath.set(fd, p); return fd; },
-      writeSync: (fd, ...rest) => fs.writeSync(fd, ...rest),
+      writeFileSync: (fd, ...rest) => fs.writeFileSync(fd, ...rest),
       fsyncSync: fd => { events.push(['fsync', fdPath.get(fd)]); return fs.fsyncSync(fd); },
       closeSync: fd => { fdPath.delete(fd); return fs.closeSync(fd); },
       linkSync: (a, b) => { events.push(['link', b]); return fs.linkSync(a, b); },
@@ -428,6 +429,36 @@ try {
     assert.equal(events.filter(e => e[0] === 'mkdir').length, 0);
     assert(events.some(e => e[0] === 'fsync' && e[1] === answersDir));
     console.log('PASS durable creation: each new directory level and its parent are fsynced before prepare returns, the file is fsynced before it is linked in, and the directory after');
+  }
+  {
+    const job = 'bounded-journal-fixture';
+    const value = 'fixture answer';
+    const save = questionId => prepare(job, questionId, value, { receiptsDir: unitDir, readRevision: async () => 12 });
+    const legacy = await save(':'.repeat(83) + 'x');
+    assert.equal(path.basename(legacy.file), `${'%3A'.repeat(83)}x.json`);
+    assert.equal(Buffer.byteLength(path.basename(legacy.file)), 255);
+    const long = ':'.repeat(128);
+    const bounded = await save(long);
+    assert.match(path.basename(bounded.file), /^~[a-f0-9]{64}\.json$/u);
+    assert.equal((await save(long)).file, bounded.file);
+    assert.notEqual(journalPath(unitDir, job, '.'.repeat(128)), bounded.file);
+    await send(bounded, { post: async () => ({ answered: true }) });
+    assert.equal(JSON.parse(fs.readFileSync(bounded.file, 'utf8')).text, undefined);
+
+    const file = journalPath(unitDir, job, 'flush');
+    const io = { ...fs, fsyncSync: () => { throw new Error('synthetic staging flush failure'); } };
+    const before = fs.readdirSync(path.dirname(file));
+    await assert.rejects(prepare(job, 'flush', value, { receiptsDir: unitDir, readRevision: async () => 12, io }),
+      /synthetic staging flush failure/u);
+    assert.deepEqual(fs.readdirSync(path.dirname(file)), before, 'a failing flush leaves neither plaintext stage nor final file');
+
+    const old = { ...legacy.entry, state: 'committed' };
+    fs.writeFileSync(legacy.file, JSON.stringify(old), { mode: 0o600 });
+    const replay = await save(legacy.questionId);
+    assert.equal(replay.entry.state, 'committed');
+    assert.equal(JSON.parse(fs.readFileSync(legacy.file, 'utf8')).text, undefined);
+    await assert.rejects(prepare(job, legacy.questionId, 'different text', { receiptsDir: unitDir, readRevision: async () => 12 }),
+      /different text/u);
   }
   // BEGIN isolated answer publish check
   {
