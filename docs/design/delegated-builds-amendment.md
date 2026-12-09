@@ -19,6 +19,8 @@ Each of the 203 tests-not-runnable records in the export window was read in full
 
 Counting secondary causes too, "no check route" appears in 152 of 203 jobs. About five in six of these blocks come from the bridge and from how the outcome is defined, not from the worker's environment.
 
+One fresh case shows every failure at once. Job `dot-t3-partial-532-r3` (tnunamak/dotfiles, execution host) ended blocked as tests_not_runnable. The worker's own focused tests had all passed: 5 approval tests, 3 partial-discovery scenarios red on the base and green with the patch, and the syntax checks. The bridge skipped its check with `no_default_check`: dotfiles has eight checks, all for other tools, and no default and no area covering the changed files. The bridge held no copy of the change, because the staged diff stayed in the worker's sandbox. No branch landed. Two earlier offers of the same task failed at intake, first on a path and then on routing fields placed in the wrong object. A finished, tested change was lost to the protocol, not to the work. E3, E5 and E6 each remove one of the three causes.
+
 Two more measurements frame the design:
 - **Execution mode.** Of 730 build jobs, only 211 had any bridge check. 233 ran with execution `none` or `worker`. A pinned build gets `host` by default only on the MCP offer path (`src/requester-defaults.mjs:65`). Every other path takes the profile default, `none` (`src/server.mjs:1520`).
 - **The worker's own safety layer.** Over 72 hours Muse stopped 102 of 229 data-connect jobs, 82 of 281 dalan jobs and 27 of 72 pdpp jobs with an "execution-risk" notice. Almost every notice names a clone that Muse made in its own sandbox. Muse then refuses to run, edit or test code from it.
