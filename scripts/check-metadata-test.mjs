@@ -1,12 +1,18 @@
 #!/usr/bin/env node
 // Check metadata: prerequisites, readiness_argv and test links per ecosystem, and the regression-test rule.
 import assert from 'node:assert/strict';
+import childProcess from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { syncBuiltinESMExports } from 'node:module';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { detectCheck, availableChecks, normalizeCheck, ownerCheck } from '../src/projects.mjs';
 import { regressionTestRule, isTestScopePath, probePrerequisites, versionAtLeast } from '../src/check-readiness.mjs';
+import { HOST_BUDGET_CEILINGS, runHostBudget } from '../src/host-budget.mjs';
+import { Workspace as CheckWorkspace } from '../src/workspace.mjs';
 
 const home=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-check-metadata-'));
 process.env.DOT_BRIDGE_CHECKS_FILE=path.join(home,'none.json');
@@ -26,6 +32,49 @@ try {
     assert.throws(()=>normalizeCheck(null,'fixture'),/invalid/);
     for(const install_argv of [false,'',[]]) assert.throws(()=>normalizeCheck({argv:['true'],install_argv},'fixture'),/invalid/);
     assert.equal(normalizeCheck({argv:['true'],install_argv:null},'fixture').install_argv,null);
+  });
+
+  await test('an occupied host slot records retryable without a failed check or a test receipt', async t => {
+    const priorMode=process.env.NODE_ENV, priorWait=process.env.HOST_CHECK_BUSY_WAIT_MS;
+    const child=new EventEmitter();
+    child.stdin=Object.assign(new EventEmitter(),{write:()=>true,end:()=>{}});
+    child.stdout=new EventEmitter();
+    child.stderr=new EventEmitter();
+    process.env.NODE_ENV='test';
+    process.env.HOST_CHECK_BUSY_WAIT_MS='0';
+    const spawn=t.mock.method(childProcess,'spawn',file=>{
+      assert.equal(file,'/usr/bin/systemd-run');
+      return child;
+    });
+    syncBuiltinESMExports();
+    t.after(()=>{
+      spawn.mock.restore();
+      syncBuiltinESMExports();
+      if(priorMode===undefined) delete process.env.NODE_ENV; else process.env.NODE_ENV=priorMode;
+      if(priorWait===undefined) delete process.env.HOST_CHECK_BUSY_WAIT_MS; else process.env.HOST_CHECK_BUSY_WAIT_MS=priorWait;
+    });
+    const work=runHostBudget({
+      dir:home,enabled:true,budgets:HOST_BUDGET_CEILINGS,
+      phases:[{name:'check',argv:['/usr/bin/true']}],
+    });
+    child.stderr.emit('data',Buffer.from('Failed to start transient service unit: Unit fixture.service was already loaded or has a fragment file'));
+    child.emit('close',1,null);
+    const hosted=await work;
+    assert.equal(hosted.check_busy,true);
+    assert.equal(hosted.stop.verified,false,'a contention message is not stop evidence');
+    const db=new DatabaseSync(':memory:');
+    t.after(()=>db.close());
+    db.exec("CREATE TABLE check_jobs(id TEXT PRIMARY KEY,status TEXT,error TEXT,finished_at TEXT); CREATE TABLE lifecycle_events(type TEXT); CREATE TABLE check_runs(id TEXT); INSERT INTO check_jobs(id,status) VALUES('fixture-check','running'); INSERT INTO lifecycle_events VALUES('check_started');");
+    const result=CheckWorkspace.prototype.recordHostBudgetBusy.call({store:{db}},hosted,{
+      requestId:'fixture-request',claimId:'fixture-claim',checkId:'default',checkRunId:'fixture-check',
+    });
+    assert.equal(result.status,'busy');
+    assert.equal(result.retryable,true);
+    assert.equal(result.reason,'check_busy');
+    assert.equal('exit_code' in result,false);
+    assert.equal(db.prepare('SELECT status FROM check_jobs').get().status,'busy');
+    assert.equal(db.prepare("SELECT COUNT(*) AS count FROM lifecycle_events WHERE type='check_failed'").get().count,0);
+    assert.equal(db.prepare('SELECT COUNT(*) AS count FROM check_runs').get().count,0);
   });
 
   // npm: node runtime from engines, lockfile when npm ci is used, test paths from the script.
