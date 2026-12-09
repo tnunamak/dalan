@@ -15,7 +15,8 @@ import { syncBuiltinESMExports } from 'node:module';
 const home = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'check-adoption-'));
 process.env.HOME = home;
 const { checkSummary } = await import('../src/projects.mjs');
-const { Workspace } = await import('../src/workspace.mjs');
+const { Workspace, comparePinnedDependencyInput } = await import('../src/workspace.mjs');
+const { gitEnv } = await import('../src/git-env.mjs');
 const { resolvePreparedNodeModules, prepareNodeModulesInChild, prepareInChild } = await import('../src/prepared-node-modules.mjs');
 
 try {
@@ -35,7 +36,7 @@ try {
   assert.deepEqual(Workspace.prototype.checkDetails.call(broken, assignment, 'example-owner/fixture', ['alpha'], null, 'dot'), { alpha: 'no summary available' });
 
   // Dependency preparation on demand.
-  const git = (dir, ...args) => { const r = spawnSync('git', ['-C', dir, ...args], { encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
+  const git = (dir, ...args) => { const r = spawnSync('git', ['-C', dir, ...args], { encoding: 'utf8', env: gitEnv() }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
   const repo = fs.realpathSync(fs.mkdtempSync(path.join(home, 'repo-')));
   git(repo, 'init', '-q'); git(repo, 'config', 'user.name', 'Fixture'); git(repo, 'config', 'user.email', 'fixture@example.test');
   const manifest = { name: 'adoption-fixture', version: '1.0.0' };
@@ -49,12 +50,12 @@ try {
 
   // A worker-changed lockfile is never installed by the bridge.
   fs.writeFileSync(path.join(repo, 'package-lock.json'), JSON.stringify({ ...manifest, lockfileVersion: 3, packages: { '': { ...manifest, description: 'changed' } } }));
-  await prepare(repo);
+  await assert.rejects(() => prepare(repo), { code: 'dependencies_changed_by_job', message: /package-lock\.json differs/ });
   assert.throws(() => resolvePreparedNodeModules(repo), { code: 'dependencies_unprepared' }, 'a changed lockfile stays unprepared');
   // A changed manifest likewise.
   git(repo, 'checkout', '-q', '--', 'package-lock.json');
   fs.writeFileSync(path.join(repo, 'package.json'), JSON.stringify({ ...manifest, description: 'changed' }));
-  await prepare(repo);
+  await assert.rejects(() => prepare(repo), { code: 'dependencies_changed_by_job', message: /package\.json differs/ });
   assert.throws(() => resolvePreparedNodeModules(repo), { code: 'dependencies_unprepared' }, 'a changed manifest stays unprepared');
   git(repo, 'checkout', '-q', '--', 'package.json');
 
@@ -82,8 +83,49 @@ try {
   assert(at > 0);
   fs.writeFileSync(path.join(bytes, 'package.json'), Buffer.concat([fffd.subarray(0, at), Buffer.from([0x80]), fffd.subarray(at + 3)]));
   assert.equal(fs.readFileSync(path.join(bytes, 'package.json'), 'utf8'), fffd.toString('utf8'), 'the two files decode to the same text');
-  await Workspace.prototype.prepareDependencies.call({}, bytes, bytesBase);
+  await assert.rejects(() => Workspace.prototype.prepareDependencies.call({}, bytes, bytesBase),
+    { code: 'dependencies_changed_by_job', message: /package\.json differs/ });
   assert.throws(() => resolvePreparedNodeModules(bytes), { code: 'dependencies_unprepared' }, 'different bytes are never prepared');
+
+  // Git installs CRLF text in the checkout although the pinned blob uses LF. Exercise the production
+  // comparison directly: this fixture never prepares or installs dependencies.
+  const crlf = fs.realpathSync(fs.mkdtempSync(path.join(home, 'crlf-')));
+  git(crlf, 'init', '-q'); git(crlf, 'config', 'user.name', 'Fixture'); git(crlf, 'config', 'user.email', 'fixture@example.test');
+  git(crlf, 'config', 'core.autocrlf', 'false');
+  fs.writeFileSync(path.join(crlf, '.gitattributes'), 'package.json text eol=crlf\n');
+  const crlfManifest = path.join(crlf, 'package.json');
+  const originalCrlf = '{\r\n  "name": "crlf-fixture"\r\n}\r\n';
+  fs.writeFileSync(crlfManifest, originalCrlf);
+  git(crlf, 'add', '.'); git(crlf, 'commit', '-qm', 'fixture');
+  const crlfBase = git(crlf, 'rev-parse', 'HEAD');
+  const compare = (name = 'package.json', options) => comparePinnedDependencyInput(crlf, crlfBase, name, options);
+  assert.equal(git(crlf, 'status', '--porcelain', '--', 'package.json'), '', 'the CRLF checkout is clean in Git');
+  assert.equal(fs.readFileSync(crlfManifest, 'utf8'), originalCrlf);
+  assert(!git(crlf, 'show', 'HEAD:package.json').includes('\r'), 'the pinned blob uses LF');
+  assert.equal(compare(), 'unchanged');
+  fs.writeFileSync(crlfManifest, originalCrlf.replace('crlf-fixture', 'actual-edit'));
+  assert.equal(compare(), 'changed');
+  git(crlf, 'add', '--', 'package.json');
+  fs.writeFileSync(crlfManifest, originalCrlf);
+  assert.equal(compare(), 'changed', 'a different staged entry must not be ignored');
+  git(crlf, 'reset', '-q', 'HEAD', '--', 'package.json');
+  fs.chmodSync(crlfManifest, 0o755);
+  assert.equal(compare(), 'changed', 'the Git executable bit is part of the input');
+  fs.chmodSync(crlfManifest, 0o644);
+  assert.equal(compare(), 'unchanged');
+  fs.unlinkSync(crlfManifest);
+  fs.symlinkSync('missing-fixture', crlfManifest);
+  assert.equal(compare(), 'changed', 'a dangling symlink cannot count as the pinned regular file');
+  assert.equal(compare('go.sum', { optional: true }), 'unchanged');
+  fs.symlinkSync('missing-fixture', path.join(crlf, 'go.sum'));
+  assert.equal(compare('go.sum', { optional: true }), 'changed', 'an optional path is absent only if it has no entry at all');
+
+  // A declared but unconfigured clean driver does not grant permission to guess or run a conversion.
+  fs.unlinkSync(crlfManifest);
+  fs.writeFileSync(crlfManifest, originalCrlf);
+  fs.writeFileSync(path.join(crlf, '.gitattributes'), 'package.json text eol=crlf filter=inert-fixture-absent\n');
+  git(crlf, 'add', '--', '.gitattributes'); git(crlf, 'commit', '-qm', 'declare an unconfigured filter');
+  assert.equal(comparePinnedDependencyInput(crlf, git(crlf, 'rev-parse', 'HEAD'), 'package.json'), 'unverified');
 
   // A timeout normally waits for the killed child's close, and cleans before rejecting.
   {

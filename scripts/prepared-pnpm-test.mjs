@@ -318,7 +318,7 @@ test('vite can bundle its config in the sandbox: scratch mount points get a tmpf
   assert.match(await run(), /IMPORTED {"ok":true}/, 'and vite works again'); 
 });
 
-test('a pinned-base checkout is prepared once in a child; a changed lock or a repository .npmrc is not', real, async () => {
+test('a pinned checkout prepares in a child; changed pnpm inputs name the first file and are not installed', real, async () => {
   const dir = makeRepo('repo-workspace'), home = path.join(root, 'workspace-home'), cacheDir = path.join(home, '.dalan', 'prepared-node-modules');
   fs.mkdirSync(path.join(home, '.dalan'), { recursive: true, mode: 0o700 }); fs.chmodSync(home, 0o700);
   const git = (...args) => { const r = spawnSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...args], { encoding: 'utf8' }); if (r.status !== 0) throw new Error(r.stderr); return r.stdout.trim(); };
@@ -329,11 +329,27 @@ test('a pinned-base checkout is prepared once in a child; a changed lock or a re
   Object.assign(process.env, { HOME: home, pnpm_config_registry: registryUrl, pnpm_config_fetch_retries: '0' });
   try {
     assert.equal(Workspace.prototype.dependenciesUnsupported.call({}, {}, dir), null);
-    fs.appendFileSync(path.join(dir, 'pnpm-lock.yaml'), '\n');
-    await Workspace.prototype.prepareDependencies.call({}, dir, baseSha);
-    assert.throws(() => resolvePreparedPnpm(dir, { cacheDir, env: offlineEnv() }), { code: 'dependencies_unprepared' }, 'a lock that differs from the base is never installed');
-    git('checkout', '-q', '--', 'pnpm-lock.yaml');
-    await Workspace.prototype.prepareDependencies.call({}, dir, baseSha);
+    const lock = 'pnpm-lock.yaml', importer = 'packages/w1/package.json', yaml = 'pnpm-workspace.yaml';
+    const check = () => Workspace.prototype.prepareDependencies.call({}, dir, baseSha);
+    const refused = file => assert.rejects(check, {
+      code: 'dependencies_changed_by_job',
+      message: `dependencies_changed_by_job: ${file} differs from the base commit; checks use dependencies prepared from the base commit's manifests and lock only`,
+    });
+    const importerPath = path.join(dir, importer);
+    const original = JSON.parse(fs.readFileSync(importerPath));
+    put(dir, importer, { ...original, dependencies: { ...original.dependencies, 'tiny-a': '1.0.0' } });
+    fs.appendFileSync(path.join(dir, lock), '\n');
+    await refused(importer); // The importer is compared before the lock, so report only the first difference.
+    git('checkout', '-q', '--', importer);
+    await refused(lock);
+    git('checkout', '-q', '--', lock);
+    fs.appendFileSync(path.join(dir, yaml), '# job edit\n');
+    await refused(yaml);
+    git('checkout', '-q', '--', yaml);
+    assert.throws(() => resolvePreparedPnpm(dir, { cacheDir, env: offlineEnv() }), {
+      code: 'dependencies_unprepared', message: /owner recovery: .*prepare-deps.*--pnpm/,
+    }, 'unchanged inputs still use the owner recovery error if preparation is missing');
+    await check();
     assert.equal(resolvePreparedPnpm(dir, { cacheDir, env: offlineEnv() }).kind, 'pnpm');
     fs.writeFileSync(path.join(dir, '.npmrc'), 'registry=https://evil.example/\n');
     assert.match(Workspace.prototype.dependenciesUnsupported.call({}, {}, dir), /\.npmrc/);
