@@ -7,7 +7,7 @@ import { execFileSync } from 'node:child_process';
 const home=fs.mkdtempSync(path.join(os.homedir(),'.tmp','dalan-move2-unit-'));
 process.env.HOME=home;
 const {compileWorkOrder,VERDICT_EXIT,formatVerdict}=await import('../src/work-order.mjs');
-const {validateSubmission,renderAssignment,submissionLimits}=await import('../src/submission-policy.mjs');
+const {validateSubmission,validateSubmissionAsync,renderAssignment,submissionLimits}=await import('../src/submission-policy.mjs');
 const {Store,QUEUE_WINDOW}=await import('../src/store.mjs');
 const {admitAdapterCapabilities}=await import('../src/execution.mjs');
 const {parseWorkers}=await import('../src/workers.mjs');
@@ -78,6 +78,64 @@ try {
   const adapterBrief='Repository note:\n'+'n'.repeat(400)+'\n\nInspect safe.txt';
   order=await compile(assignment({brief:adapterBrief})); assert.equal(order.bytes.brief,Buffer.byteLength(adapterBrief)); assert.ok(order.bytes.instructions>=order.bytes.brief);
   order=await compile(assignment({brief:'x'.repeat(submissionLimits.brief-20),output_paths:['new.md']})); assert.equal(order.verdict,'reject'); assert.ok(order.bytes.after_expansion.brief>submissionLimits.brief); assert.ok(order.bytes.over_by.brief>0);
+  {
+    const structured=assignment({objective:'Inspect the fixture',stop_rule:'Stop after the findings'});
+    delete structured.brief;
+    const template=[
+      'Objective:\nInspect the fixture',
+      `Exact inputs:\ntest/fixture at ${'a'.repeat(40)}`,
+      'Read allow-list:\nsafe.txt',
+      'Expected output:\nfindings',
+      'Stop rule:\nStop after the findings',
+    ].join('\n\n');
+    for(const source of [structured,{...structured,brief:''}]) {
+      assert.deepEqual(Buffer.from(renderAssignment(source).brief),Buffer.from(template),'empty or absent brief must preserve the old bytes');
+    }
+    const literal=assignment();
+    assert.equal(renderAssignment(literal),literal,'free-form assignment remains untouched');
+
+    const section='\n\nRequester brief:\n';
+    const requesterBrief='  Preserve these words: café.\r\n\tAnd the whitespace.  \n';
+    const expected=template+section+requesterBrief;
+    const wire={...structured,brief:requesterBrief};
+    const identity=renderAssignment(wire);
+    assert.deepEqual(Buffer.from(identity.brief),Buffer.from(expected),'the requester text must stay verbatim');
+    assert.deepEqual(renderAssignment(identity),identity,'a repeated render before retry comparison must not nest the template');
+    assert.equal(renderAssignment({...wire,brief:template}).brief,template+section+template,'a template authored by the requester is still literal text');
+
+    const compiled=await compile(identity);
+    assert.equal(compiled.verdict,'admissible');
+    assert.equal(compiled.payload.brief,expected,'the worker-visible brief survives compilation and validation');
+    assert.equal(compiled.bytes.brief,Buffer.byteLength(expected));
+    const narrowed=validateSubmission(renderAssignment({...wire,scope_paths:['.']}),{
+      excludeSensitive:true,scanInput:()=>({...scan(),files:['safe.txt','.env']}),
+    });
+    assert.deepEqual(narrowed.scope_paths,['safe.txt']);
+    assert.ok(narrowed.brief.startsWith(expected+'\n\nBridge scope note:'),'scope narrowing rebuilds the template without nesting it');
+
+    const identityStore=new Store(':memory:');
+    try {
+      identityStore.submit(compiled.payload,{mode:'none'},null,'fixture-owner',false,null,'normal',null,identity);
+      const retry=renderAssignment(JSON.parse(JSON.stringify(wire)));
+      assert.equal(identityStore.submit(retry,{mode:'none'},null,'fixture-owner').duplicate,true);
+      assert.throws(()=>identityStore.checkRetry(renderAssignment({...wire,brief:requesterBrief+' changed'}),{mode:'none'},null,'fixture-owner'),/request_id conflict/);
+
+      const oldWire={...wire,request_id:'req_old_render_fixture'};
+      identityStore.submit({...oldWire,brief:template},{mode:'none'},null,'fixture-owner');
+      assert.throws(()=>identityStore.checkRetry(renderAssignment(oldWire),{mode:'none'},null,'fixture-owner'),/request_id conflict/,'old identity never held this prose');
+    } finally { identityStore.db.close(); }
+
+    const renderedBytes=submissionLimits.brief+1;
+    const wide=renderAssignment({...wire,brief:'é'+'x'.repeat(renderedBytes-Buffer.byteLength(template+section+'é'))});
+    const oversized=await compile(wide);
+    assert.equal(oversized.verdict,'reject');
+    assert.equal(oversized.bytes.brief,renderedBytes);
+    assert.equal(oversized.bytes.over_by.brief,1);
+    await assert.rejects(validateSubmissionAsync(wide),{
+      message:`brief: ${renderedBytes} UTF-8 bytes exceeds ${submissionLimits.brief}; cut at least 1 bytes`,
+    },'the scanner thread also sees exactly one rendered template, refused before repository I/O');
+    log('structured brief: verbatim bytes, scope narrowing, retry identity and rendered size');
+  }
   const requested='2026-10-30T00:00:00.000Z', sized={valid_until:'2026-10-25T00:00:00.000Z',window_ms:900000,p90_ms:300000,samples:5};
   let deadlineCalls=0; order=await compile(assignment({valid_until:requested}),{}, {defaultValidity:()=>{deadlineCalls++;return sized;}}); assert.deepEqual([order.valid_until.source,order.valid_until.value],['requester',requested]); assert.equal(deadlineCalls,0,'explicit caller deadline avoids queue history');
   let defaultCalls=0; order=await compile(assignment(),{}, {defaultValidity:()=>{defaultCalls++;return sized;}}); assert.deepEqual([order.valid_until.source,order.valid_until.value],['queue_p90',sized.valid_until]); assert.equal(defaultCalls,1,'normal default reads queue history once');
