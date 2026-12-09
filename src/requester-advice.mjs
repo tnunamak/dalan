@@ -94,6 +94,13 @@ const continuingSelectionMessages=Object.freeze({
 });
 export const isContinuingSelectionCode=code=>typeof code==='string'&&Object.hasOwn(continuingSelectionMessages,code);
 
+// The pinned-input validator refuses an inputs entry without a full base_sha
+// with this one fixed message, before any job exists. Map only that exact
+// message (never a near miss, and never mirror it) to closed inputs advice.
+const pinnedInputRefusal='github_repo and full base_sha required';
+const isPinnedInputRefusal=error=>error?.message===pinnedInputRefusal||
+  (Array.isArray(error?.reasons)&&error.reasons.some(reason=>reason?.message===pinnedInputRefusal));
+
 export function requesterErrorFields(error,{mutationSent=false, action}={}) {
   if(error?.kind==='http'&&error.http_status===400&&error.request_certainty==='declined'&&isContinuingSelectionCode(error.code)) {
     const item=adviceFor(error.code);
@@ -112,6 +119,15 @@ export function requesterErrorFields(error,{mutationSent=false, action}={}) {
     const item=adviceFor('owner_access_unavailable');
     return {code:item.code,cause_code:item.code,request_certainty:mutationSent?'unconfirmed':'not_sent',
       error:item.cause,requester_advice:[item]};
+  }
+  // A 400/422 carrying that exact refusal is a definite decline: no job was
+  // created. A 409, 5xx or transport error proves no such thing and keeps
+  // the unconfirmed handling below (typed 409 defer advice included).
+  if(error?.kind==='http'&&[400,422].includes(error.http_status)&&
+      error.request_certainty!=='unconfirmed'&&isPinnedInputRefusal(error)) {
+    const item=adviceFor('missing_inputs');
+    return {code:'owner_request_refused',cause_code:item.code,verdict:'clarify',field:'inputs',
+      request_certainty:'declined',error:item.cause,requester_advice:[item]};
   }
   if(advice.length) {
     const definite=error?.kind==='http'&&[400,409,422].includes(error.http_status)&&error.request_certainty!=='unconfirmed';

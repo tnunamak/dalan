@@ -170,11 +170,15 @@ if(args[0]==='quiesce'&&args[1]==='status'){
 }
 else if(args[0]==='quiesce'){if(lie!==args[1]+'-quiesce')fs.writeFileSync(gate,String(args[1]==='on'));out({on:fs.readFileSync(gate,'utf8')==='true',ok:true});}
 else if(args[0]==='status')out({paused:fs.readFileSync(flag,'utf8')==='true',pause_reason:null});
-else if(args[0]==='pause'){if(lie!=='pause')fs.writeFileSync(flag,'true');out({paused:fs.readFileSync(flag,'utf8')==='true'});}
+else if(args[0]==='pause'){
+  if(lie==='pause-error')err({error:'fixture pause failed',kind:'local'});
+  if(lie!=='pause')fs.writeFileSync(flag,'true');out({paused:fs.readFileSync(flag,'utf8')==='true'});
+}
 else if(args[0]==='resume'){if(lie!=='resume')fs.writeFileSync(flag,'false');out({paused:fs.readFileSync(flag,'utf8')==='true'});}
 else if(args[0]==='claims'){
   if(${JSON.stringify(claims)}==='fail')err({error:'claims unavailable',kind:'local'});
   if(${JSON.stringify(claims)}==='malformed'){out({});process.exit(0);}
+  if(${JSON.stringify(claims)}==='null'){out({claims:null});process.exit(0);}
   if(${JSON.stringify(claims)}==='odd'){out({claims:[{request_id:'req_odd',lease_expires_at:0}]});process.exit(0);}
   out({claims:${JSON.stringify(claims)}==='live'?[{request_id:'req_live',lease_expires_at:new Date(Date.now()+3600000).toISOString()}]:[]});
 }
@@ -250,8 +254,8 @@ test('a pause drain that fails after its own pause releases that pause',withRoot
   assert.equal(paused(root),false);
 }));
 
-test('a pause drain whose claims reply has no claims array stops and releases its own pause',withRoot(root=>{
-  service(root,{quiesce:'http404',claims:'malformed'});
+for(const claims of ['malformed','null']) test(`a pause drain refuses a ${claims} claims list and releases its own pause`,withRoot(root=>{
+  service(root,{quiesce:'http404',claims});
   const result=runWith(root,[]);
   assert.equal(result.status,1,result.stdout+result.stderr);
   assert.doesNotMatch(result.stdout,/No unexpired claims/i);
@@ -276,6 +280,25 @@ test('a pause that does not take stops the pause drain and never reports ready',
   assert.doesNotMatch(result.stdout,/No unexpired claims/);
 }));
 
+test('a failed pause command never reads claims or reports a drained queue',withRoot(root=>{
+  service(root,{quiesce:'http404',claims:'empty',lie:'pause-error'});
+  const result=runWith(root,['--pause']);
+  assert.equal(result.status,1,result.stdout+result.stderr);
+  assert.match(result.stderr,/fixture pause failed/);
+  assert.doesNotMatch(result.stdout,/Claims paused|No unexpired claims/);
+  assert.deepEqual(calls(root),['status','pause --reason upgrade drain','resume']);
+  assert.equal(paused(root),false);
+}));
+
+test('an actual empty claims array completes and leaves the pause for the restart',withRoot(root=>{
+  service(root,{quiesce:'http404',claims:'empty'});
+  const result=runWith(root,['--pause']);
+  assert.equal(result.status,0,result.stdout+result.stderr);
+  assert.match(result.stdout,/No unexpired claims remain/);
+  assert.deepEqual(calls(root),['status','pause --reason upgrade drain','claims']);
+  assert.equal(paused(root),true);
+}));
+
 test('a gate reopen whose reply still shows the gate closed is reported as unconfirmed',withRoot(root=>{
   service(root,{quiesce:'busy',lie:'off-quiesce'});
   const result=runWith(root,['--until-quiescent'],'1000');
@@ -292,6 +315,77 @@ test('a gate that was already closed is left closed when the drain aborts',withR
   assert.match(result.stdout,/already quiesced/);
   assert.ok(!calls(root).includes('quiesce off'),calls(root).join('|'));
 }));
+
+test('SIGTERM while busy preserves an operator-owned quiesce gate', {timeout:15_000}, async()=>{
+  const root=scratch();
+  let drain, done, settled=false, out='', err='';
+  try {
+    service(root,{quiesce:'busy'});
+    const gate=path.join(root,'gate');
+    fs.writeFileSync(gate,'true');
+    drain=spawn(process.execPath,[path.join(repo,'scripts/upgrade-drain.mjs'),'--until-quiescent'],{
+      cwd:root,env:{...process.env,DALAN_UPGRADE_DRAIN_TIMEOUT_MS:'60000'},stdio:['ignore','pipe','pipe'],
+    });
+    drain.stdout.on('data',b=>out+=b);
+    drain.stderr.on('data',b=>err+=b);
+    done=new Promise(resolve=>{
+      drain.once('error',error=>{settled=true;resolve({error});});
+      drain.once('close',(code,signal)=>{settled=true;resolve({code,signal});});
+    });
+    const inheritedBusy=()=>out.includes('already quiesced') &&
+      fs.existsSync(path.join(root,'calls.log')) &&
+      calls(root).filter(call=>call==='quiesce status').length>=3;
+    // The first status saw the existing gate. A third invocation proves the
+    // second (busy) response already returned and the child continued polling.
+    let notifyReady, failReadiness;
+    const readiness=new Promise((resolve,reject)=>{notifyReady=resolve;failReadiness=reject;});
+    const checkReady=()=>{
+      try { if(inheritedBusy())notifyReady(true); }
+      catch(error){ failReadiness(error); }
+    };
+    // Watch the directory so this also observes calls.log being created. Both
+    // notifications are needed: either stdout or the log can become ready first.
+    const watcher=fs.watch(root,(_event,file)=>{
+      if(file==null||file==='calls.log')checkReady();
+    });
+    watcher.on('error',failReadiness);
+    drain.stdout.on('data',checkReady);
+    const watchdog=setTimeout(()=>notifyReady(false),8_000);
+    let ready;
+    try {
+      // Recheck only after subscribing, covering changes that already happened.
+      checkReady();
+      ready=await Promise.race([readiness,done.then(()=>false)]);
+    } finally {
+      clearTimeout(watchdog);
+      drain.stdout.off('data',checkReady);
+      watcher.off('error',failReadiness);
+      watcher.close();
+    }
+    assert.ok(ready&&!settled,'no inherited gate plus completed busy poll: '+out+err);
+    assert.equal(drain.kill('SIGTERM'),true);
+    let timeout;
+    const signalDeadline=new Promise((_,reject)=>{
+      timeout=setTimeout(()=>reject(new Error('drain did not exit after SIGTERM')),3_000);
+    });
+    let result;
+    try { result=await Promise.race([done,signalDeadline]); }
+    finally { clearTimeout(timeout); }
+    assert.deepEqual(result,{code:143,signal:null},err);
+    const assertPreserved=(state, trace)=>{
+      assert.equal(state,'true','operator gate must stay closed');
+      assert.ok(!trace.includes('quiesce off'),'drain must not reopen the operator gate');
+    };
+    const trace=calls(root);
+    assertPreserved(fs.readFileSync(gate,'utf8'),trace);
+    assert.throws(()=>assertPreserved('true',[...trace,'quiesce off']),/must not reopen/);
+    assert.throws(()=>assertPreserved('false',trace),/must stay closed/);
+  } finally {
+    if(drain&&!settled)drain.kill('SIGKILL');
+    if(done)await done;
+    fs.rmSync(root,{recursive:true,force:true});
+  }
+});
 
 test('a lease end that is not an ISO timestamp counts as a live lease',withRoot(root=>{
   service(root,{quiesce:'http404',claims:'odd'});

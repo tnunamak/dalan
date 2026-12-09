@@ -414,10 +414,12 @@ export async function probeCandidate(home, receipt, repo, options = {}) {
         console.warn(warning);
       }
     } else {
-      const warning = 'Candidate probe did not confirm child shutdown; temporary files were retained. Stop the remaining probe before removing its temporary files.';
-      if (succeeded) fail(warning);
-      // Preserve the original typed failure and do not print a private path.
-      console.warn(warning);
+      const cleanup = Object.assign(new Error('Candidate probe did not confirm child shutdown; temporary files were retained. Stop the remaining probe before removing its temporary files.'), {
+        code: 'service_update_probe_cleanup_failed',
+      });
+      if (succeeded) throw cleanup;
+      // Report the cleanup failure separately without replacing the initiating error or exposing a private path.
+      console.warn(`${cleanup.code}: ${cleanup.message}`);
     }
   }
 }

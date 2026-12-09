@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
+import test from 'node:test';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
@@ -71,3 +72,44 @@ try {
   if (previousNoSystem === undefined) delete process.env.GIT_CONFIG_NOSYSTEM;
   else process.env.GIT_CONFIG_NOSYSTEM = previousNoSystem;
 }
+
+// BEGIN inert materialize/rollback checks (no Git, download or worktree)
+test('materialize rejects invalid or oversized sealed lengths before fixture I/O', async () => {
+  const source = fs.readFileSync(new URL('../src/patch-apply.mjs', import.meta.url), 'utf8');
+  const from = source.indexOf('export async function materialize('), end = source.indexOf('  const temp=fs.realpathSync', from);
+  assert.ok(from >= 0 && end > from);
+  const preflight = new Function('readMaterializeGrant', 'materializeDecision', 'publicationBudget',
+    'MAX_MATERIALIZE_PATCH_BYTES', source.slice(from, end).replace('export ', '') + 'return budget; } return materialize;')(
+    () => null, () => ({push: false}), () => 'before fixture I/O', 64 * 1024 * 1024,
+  );
+  const row = size => ({request_id: 'fixture', status: 'finished',
+    report: {workspace_evidence: {patch_artifact: {artifact_id: 'fixture', size, sha256: 'a'.repeat(64)}}},
+    assignment: {inputs: [{github_repo: 'fixture/repo', base_sha: 'b'.repeat(40)}]},
+  });
+  for (const size of [-1, 0, 1.5, '12', Number.MAX_SAFE_INTEGER + 1])
+    await assert.rejects(preflight({id: 'fixture', got: row(size)}), /sealed patch/);
+  await assert.rejects(preflight({id: 'fixture', got: row(64 * 1024 * 1024 + 1)}), /byte limit/);
+  assert.equal(await preflight({id: 'fixture', got: row(64 * 1024 * 1024)}), 'before fixture I/O');
+});
+test('snapshot and rollback preserve filesystem uncertainty', () => {
+  const source = fs.readFileSync(new URL('../src/patch-apply.mjs', import.meta.url), 'utf8');
+  const from = source.indexOf('function statIfPresent(');
+  const start = from >= 0 ? from : source.indexOf('// What the patch can touch');
+  const end = source.indexOf('// The patch must apply onto the job', start);
+  assert.ok(start >= 0 && end > start);
+  const helpers = fake => new Function('fs', 'path', source.slice(start, end) + '\nreturn {snapshot,restore};')(fake, path);
+  const denied = Object.assign(new Error('fixture read denied'), {code: 'EACCES'});
+  assert.throws(() => helpers({lstatSync: () => { throw denied; }}).snapshot('/fixture', ['item.txt']), {code: 'EACCES'});
+  const operations = [];
+  const fake = {
+    lstatSync: () => ({isDirectory: () => true}),
+    rmSync: () => operations.push('recursive remove'),
+    rmdirSync: () => {
+      operations.push('remove empty directory only');
+      throw Object.assign(new Error('synthetic directory was not empty'), {code: 'ENOTEMPTY'});
+    },
+  };
+  assert.deepEqual(helpers(fake).restore({entries: [{target: '/fixture/item.txt', absent: true}], newDirs: []}), ['item.txt']);
+  assert.deepEqual(operations, ['remove empty directory only']);
+});
+// END inert materialize/rollback checks

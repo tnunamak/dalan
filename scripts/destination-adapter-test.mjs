@@ -247,6 +247,25 @@ await row('legacy delivery tuple migration does not change retry identity or rou
   }
 });
 
+await row('a typed inspect timeout retries once; a persistent timeout never supplies a destination binding',async()=>{
+  const timeout=Object.assign(new Error('fixture timeout'),{code:'DALAN_T3_TIMEOUT'});
+  const timeouts=[];
+  const metadata={thread:{id:thread,status:'active'},runtime:{environmentId:environment}};
+  const transient=createT3Destination({store:{},callT3:async(_argv,_body,options)=>{
+    timeouts.push(options?.timeoutMs??15000);
+    if(timeouts.length===1) throw timeout;
+    return metadata;
+  }});
+  assert.equal((await transient.validate({threadId:thread})).environmentId,environment);
+  assert.deepEqual(timeouts,[3000,15000]);
+  let calls=0;
+  const persistent=createT3Destination({store:{},callT3:async()=>{calls++;throw timeout;}});
+  await assert.rejects(persistent.validate({threadId:thread}),{code:'t3_metadata_timeout'});
+  assert.equal(calls,2);
+  const failed=createT3Destination({store:{},callT3:async()=>{throw new Error('fixture inspect refusal');}});
+  await assert.rejects(failed.validate({threadId:thread}),/fixture inspect refusal/);
+});
+
 // argv: exact t3code argv, blocker steers, others queue.
 for(const kind of ['t3','blocker','watch']) assert.deepEqual(createT3Destination({store:{}}).argv(items[kind],baseRow()),['threads','send','--thread',thread,'--stdin','--if-busy','steer']);
 assert.deepEqual(createT3Destination({store:{}}).argv(items.t3,baseRow()),sendArgs(thread,'t3'));
@@ -261,11 +280,11 @@ await row('watch on finished / superseded request → suppressed "request resolv
     assert.deepEqual(result,{state:'suppressed',reason:'request resolved',sendStarted:false}); assert.equal(seen.inspects.length,0); expectNoSend(seen);
   }
 });
-await row('dry run → delivered, t3_dry_run log with argv and message, no inspect or send',async()=>{
+await row('dry run → delivered, t3_dry_run log with event ID and state, no inspect or send',async()=>{
   for(const kind of ['t3','blocker']) {
-    const {result,seen,argv}=await run({kind,dryRun:true});
+    const {result,seen}=await run({kind,dryRun:true});
     assert.deepEqual(result,{state:'delivered',reason:'',sendStarted:false});
-    assert.deepEqual(seen.logs,[{kind:'t3_dry_run',event_id:items[kind].id,argv,message:expectMessage(kind)}]);
+    assert.deepEqual(seen.logs,[{kind:'t3_dry_run',event_id:items[kind].id,state:'delivered'}]);
     assert.equal(seen.inspects.length,0); expectNoSend(seen);
   }
 });
@@ -349,7 +368,7 @@ await row('releaseHeld: a held wake goes back to the queue only when its parent 
   const heldRows=[{id:'evt_a',kind:'wait',held_kind:'blocker',request_id:rid,body:'{}'},{id:'evt_b',kind:'wait',held_kind:'t3',request_id:rid,body:null}];
   const sweep=async({inspect,row=baseRow({status:'claimed'}),quietNow=null})=>{
     const released=[],inspected=[],logs=[];
-    const store={heldDeliveries:()=>heldRows,get:()=>row,releaseHeld:id=>{released.push(id);return true;}};
+    const store={heldDeliveries:()=>heldRows,get:()=>row,releaseHeld:id=>{released.push(id);return true;},retireHeld:()=>true};
     const destination=createT3Destination({store,inspectThread:async(t,e)=>{inspected.push([t,e]);const step=inspect;if(step instanceof Error)throw step;return step;},quiet:()=>quietNow,log:e=>logs.push(e),mainThreadIds:()=>[]});
     return {ids:await destination.releaseHeld(),released,inspected,logs};
   };
@@ -475,23 +494,23 @@ await row('delivered + crash hook → exit(72); non-delivered + crash hook → n
 const authError=()=>{ throw new Error('t3code exit 1: Invalid session credential'); };
 await row('pre-accept auth rejection below max → pending, will retry',async()=>{
   const {result}=await run({send:authError,attempts:0});
-  assert.deepEqual(result,{state:'pending',reason:'pre-accept auth rejection (attempt 1/8), will retry: t3code exit 1: Invalid session credential',sendStarted:true});
-  assert.equal((await run({send:authError,attempts:1,maxRetry:3})).result.reason,'pre-accept auth rejection (attempt 2/3), will retry: t3code exit 1: Invalid session credential');
+  assert.deepEqual(result,{state:'pending',reason:'pre-accept auth rejection (attempt 1/8), will retry',sendStarted:true});
+  assert.equal((await run({send:authError,attempts:1,maxRetry:3})).result.reason,'pre-accept auth rejection (attempt 2/3), will retry');
 });
 await row('pre-accept auth rejection at max → uncertain, persisted',async()=>{
   const {result}=await run({send:authError,attempts:7});
-  assert.deepEqual(result,{state:'uncertain',reason:'pre-accept auth rejection persisted for 8 attempts: t3code exit 1: Invalid session credential',sendStarted:true});
-  assert.equal((await run({send:authError,attempts:9})).result.reason,'pre-accept auth rejection persisted for 10 attempts: t3code exit 1: Invalid session credential');
+  assert.deepEqual(result,{state:'uncertain',reason:'pre-accept auth rejection persisted for 8 attempts',sendStarted:true});
+  assert.equal((await run({send:authError,attempts:9})).result.reason,'pre-accept auth rejection persisted for 10 attempts');
 });
-await row('other send error → uncertain with the error message',async()=>{
+await row('other send error → uncertain with a safe reason',async()=>{
   const {result,seen}=await run({send:async()=>{ throw new Error('t3code timeout after 15000ms'); }});
-  assert.deepEqual(result,{state:'uncertain',reason:'t3code timeout after 15000ms',sendStarted:true}); assert.deepEqual(seen.logs,[]);
+  assert.deepEqual(result,{state:'uncertain',reason:'T3 send unconfirmed',sendStarted:true}); assert.deepEqual(seen.logs,[]);
 });
 await row('inspect throws → pending, delivery_error log, never sends',async()=>{
   for(const inspect of [[new Error('t3 down')],[{state:'active'},new Error('t3 down')]]) {
     const {result,seen}=await run({inspect});
-    assert.deepEqual(result,{state:'pending',reason:'t3 down',sendStarted:false});
-    assert.deepEqual(seen.logs,[{kind:'delivery_error',event_id:'evt_t3',reason:'t3 down'}]); expectNoSend(seen);
+    assert.deepEqual(result,{state:'pending',reason:'T3 delivery preparation failed',sendStarted:false});
+    assert.deepEqual(seen.logs,[{kind:'delivery_error',event_id:'evt_t3',reason:'T3 delivery preparation failed'}]); expectNoSend(seen);
   }
 });
 
@@ -499,7 +518,7 @@ await row('inspect throws → pending, delivery_error log, never sends',async()=
 await row('quietReason: muted, protected, policy unavailable, none',async()=>{
   assert.equal(quietReason(baseRow({t3_muted:true}),()=>{ throw new Error('unread'); }),'assignment delivery muted');
   assert.equal(quietReason(baseRow(),()=>[thread]),'protected T3 destination');
-  assert.equal(quietReason(baseRow(),()=>{ throw new Error('bad limits'); }),'delivery policy unavailable: bad limits');
+  assert.equal(quietReason(baseRow(),()=>{ throw new Error('bad limits'); }),'delivery policy unavailable');
   assert.equal(quietReason(baseRow(),()=>['other']),null);
   assert.equal(quietReason(baseRow({thread_id:null}),()=>{ throw new Error('unread'); }),null);
   const d=createT3Destination({store:{},mainThreadIds:()=>[thread]});
@@ -526,9 +545,28 @@ await row('reconcile: passes marker outcome through, error → ambiguous',async(
   const ok=createT3Destination({store:{},reconcileMarker:async(...a)=>{ args.push(a); return {state:'confirmed'}; }});
   assert.deepEqual(await ok.reconcile({id:'evt_t3'},baseRow()),{state:'confirmed'}); assert.deepEqual(args,[[thread,environment,'evt_t3']]);
   const bad=createT3Destination({store:{},reconcileMarker:async()=>{ throw new Error('t3 down'); }});
-  assert.deepEqual(await bad.reconcile({id:'evt_t3'},baseRow()),{state:'ambiguous',reason:'t3 down'});
+  assert.deepEqual(await bad.reconcile({id:'evt_t3'},baseRow()),{state:'ambiguous',reason:'T3 reconciliation unavailable'});
 });
 
+
+await row('explicit T3 CLI override must be an absolute executable file without running it',async()=>{
+  const {t3Available,t3Bin}=await import('../src/t3.mjs');
+  const originalEnv=process.env.NODE_ENV, key='DALAN_T3CODE_BIN', originalBin=process.env[key];
+  try {
+    process.env.NODE_ENV='test';
+    for(const invalid of ['t3code', './fixtures/t3code', path.dirname(process.execPath)]) {
+      process.env[key]=invalid;
+      assert.throws(t3Bin,{code:'DALAN_T3_INVALID_BINARY'});
+      assert.equal(t3Available(),false);
+    }
+    process.env[key]=process.execPath;
+    assert.equal(t3Bin(),process.execPath);
+    assert.equal(t3Available(),true);
+  } finally {
+    if(originalEnv===undefined) delete process.env.NODE_ENV; else process.env.NODE_ENV=originalEnv;
+    if(originalBin===undefined) delete process.env[key]; else process.env[key]=originalBin;
+  }
+});
 
 await row('metadata process: inspect only, fail-closed identity and lifecycle; transcript reconciliation stays read',async()=>{
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'t3-inspect-test-'));
@@ -564,7 +602,7 @@ await row('metadata process: inspect only, fail-closed identity and lifecycle; t
     for(const [fields,state] of [
       [{status:'stopped'},'stopped'],[{status:'settled'},'settled'],[{status:'archived'},'archived'],
       [{status:'deleted'},'deleted'],[{status:'active',archivedAt:'2026-01-01'},'archived'],
-      [{status:'active',deletedAt:'2026-01-01'},'unavailable'],
+      [{status:'active',deletedAt:'2026-01-01'},'deleted'],
       // T3 has no 'stopped' run status: both stop and interrupt end a run 'interrupted' (R4). These are the values T3 emits.
       [{status:'active',latestRun:{status:'interrupted'}},'held'],[{status:'active',latestRun:{status:'cancelled'}},'held'],
       [{status:'unknown'},'uncertain_lifecycle'],[{},'uncertain_lifecycle']]) {

@@ -230,9 +230,10 @@ assert.deepEqual(calls, [], 'missing Gozar refuses before starting or enabling a
 
   const home = path.join(root, 'bridge');
   const bridgeGozar = makeGozar();
+  // The worker command below runs the real CLI, so this fixture's current package must contain it.
   const result = await installService({ home, origin: 'https://bridge.example.test', port: 8787,
     target: '192.0.2.10:8787', lanPort: 8787, workers: ['dot', 'muse', 'duet-default', 'duet-dondo'] }, {
-    gozar: bridgeGozar, env, platform: 'linux', node: '/usr/bin/node', repo: '/opt/dalan', proxy: '/usr/lib/systemd/systemd-socket-proxyd',
+    gozar: bridgeGozar, env, platform: 'linux', node: '/usr/bin/node', repo, proxy: '/usr/lib/systemd/systemd-socket-proxyd',
     spawn, waitForSocket: async () => true,
   });
   assert.equal(result.started, true);
@@ -268,7 +269,7 @@ assert.deepEqual(calls, [], 'missing Gozar refuses before starting or enabling a
   const installState = privateState(home);
   const retryServiceInstall = () => installService({ home, origin: 'https://bridge.example.test', port: 8787,
     target: '192.0.2.10:8787', lanPort: 8787, workers: ['dot', 'muse', 'duet-default', 'duet-dondo'] }, {
-    gozar: bridgeGozar, env, platform: 'linux', node: '/usr/bin/node', repo: '/opt/dalan', proxy: '/usr/lib/systemd/systemd-socket-proxyd',
+    gozar: bridgeGozar, env, platform: 'linux', node: '/usr/bin/node', repo, proxy: '/usr/lib/systemd/systemd-socket-proxyd',
     spawn, waitForSocket: async () => true,
   });
   // Unit preflight must use the receipt it checked, even if a later pathname read fails.

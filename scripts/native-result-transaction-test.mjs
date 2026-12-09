@@ -8,7 +8,8 @@ import {createHash} from 'node:crypto';
 import {Store} from '../src/store.mjs';
 import {migrateResultBindings,createResultBindings} from '../src/result-binding.mjs';
 const dir=mkdtempSync(join(tmpdir(),'native-result-')),file=join(dir,'isolated.sqlite');
-let store,now=Date.UTC(2026,0,1),publishes=0;
+let store,now=Date.UTC(2026,0,1),publishes=0,liveResultAllowed=true;
+const replayModes=[];
 const owner='fixture-owner',subject='fixture-subject',worker='dot';
 const makePayload=id=>({schema_version:1,request_id:id,brief:'Native immutable result integration',
  inputs:[],execution_scope:'implementation',expected_output:'fixture',result_intent:{source:'git:BASE',policy:'P0'}});
@@ -32,6 +33,10 @@ try {
  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,schema);
  const create=()=>createResultBindings({db:store.db,
  authorize:a=>{try{
+   if(!liveResultAllowed&&a.job==='result-job'){
+     replayModes.push(a.mode);
+     if(a.mode!=='receipt')return false;
+   }
    const c=a.mode==='receipt'?store.assertFinishClaim(a.job,a.claim,a.subject,a.worker):store.assertClaim(a.job,a.claim,a.subject,a.worker);
    if(c.epoch!==a.epoch)return false;
    return a.mode==='receipt'||store.get(a.job).status==='claimed';
@@ -78,9 +83,13 @@ try {
  assert.equal(store.db.prepare('SELECT origin_claim_id FROM artifacts WHERE id=?').get('artifact-internal').origin_claim_id,first.claim_id);
  assert.equal(createHash('sha256').update(readFileSync(artifactPath)).digest('hex'),ref.sha256);
  const finished=snapshot(input.job),count=publishes;
+ // Retained result recovery does not require fresh authority to finish.
+ liveResultAllowed=false;
  now+=1000;store.db.close();store=open();bindings=create();
  const duplicate=store.transaction(()=>bindings.bind(input,publish));
+ assert.deepEqual(replayModes,['receipt']);
  assert.equal(duplicate.duplicate,true);assert.equal(duplicate.receipt_id,done.receipt_id);
+ assert.equal(store.get(input.job).report.receipt_id,done.receipt_id);
  assert.equal(publishes,count);assert.equal(snapshot(input.job),finished);
  assert.throws(()=>store.transaction(()=>bindings.bind({...input,artifacts:[]},publish)),/result_conflict/);
  assert.throws(()=>store.transaction(()=>bindings.bind({...input,subject:'other'},publish)),/unauthorized/);

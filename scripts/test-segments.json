@@ -1,4 +1,5 @@
 [
+  "node --test scripts/test-shard-plan-test.mjs",
   "node --test scripts/full-snapshot-oracle-test.mjs",
   "node scripts/relationship-lifecycle-e2e.mjs",
   "node scripts/phase-trace-test.mjs",
@@ -48,6 +49,7 @@
   "node --test scripts/service-update-test.mjs",
   "node --test scripts/service-update-runtime-test.mjs",
   "node --test scripts/service-update-journey-test.mjs",
+  "node --test scripts/activation-crash-model.mjs scripts/activation-crash-cuts-test.mjs",
   "node scripts/service-update-gate-test.mjs",
   "node --test scripts/service-update-prepared-rollback.test.mjs",
   "node scripts/one-bridge-workers-e2e.mjs",
@@ -199,6 +201,7 @@
   "node scripts/pr-preflight-commit-test.mjs",
   "node scripts/pr-preflight-e2e.mjs",
   "node scripts/check-metadata-test.mjs",
+  "node --test src/nr-bf72bd92.test.mjs",
   "node scripts/check-test-paths-test.mjs",
   "node scripts/check-readiness-e2e.mjs",
   "node scripts/deadman-test.mjs",
@@ -527,5 +530,19 @@
   "node --test src/standing-worker-prompt.test.mjs",
   "node scripts/w1-question-route-test.mjs",
   "node --test src/blocked-build-keeps-patch.test.mjs",
-  "node --test src/continuing-refusal-detail.test.mjs"
+  "node --test src/continuing-refusal-detail.test.mjs",
+  "node --test scripts/answer-journal-io-test.mjs",
+  "node --test scripts/disposable-native-bridge.test.mjs",
+  "node --test scripts/host-budget-callbacks.test.mjs",
+  "node --test scripts/native-amp-qualification.test.mjs",
+  "node --test scripts/native-copilot-qualification.test.mjs",
+  "node --test scripts/native-gemini-qualification.test.mjs",
+  "node --test scripts/native-opencode-qualification.test.mjs",
+  "node --test scripts/native-pi-qualification.test.mjs",
+  "node --test scripts/t3-held-and-privacy-test.mjs",
+  "node --test scripts/tree-digest-deadline-test.mjs",
+  "node --test scripts/whole-repo-read-scope-test.mjs",
+  "node --test src/claim-denial-clause-regression.test.mjs",
+  "node --test src/flexible-pull-capacity.test.mjs",
+  "node --test src/requester-transport-receipt.test.mjs"
 ]

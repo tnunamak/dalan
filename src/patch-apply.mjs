@@ -13,6 +13,7 @@ import { selectUploadedPatch } from './uploaded-apply-patch.mjs';
 const git = (dir, args, input, env, encoding = 'utf8', timeout) => spawnSync((env ?? process.env).DALAN_GIT || 'git',
   ['-C', dir, ...args], { input, encoding, maxBuffer: 64 * 1024 * 1024, env, timeout, killSignal: timeout ? 'SIGKILL' : undefined });
 
+const MAX_MATERIALIZE_PATCH_BYTES = 64 * 1024 * 1024;
 const materializeName = '[A-Za-z0-9][A-Za-z0-9_.-]*';
 const materializeRepo = new RegExp('^' + materializeName + '/' + materializeName + '$');
 const materializeEntry = new RegExp('^(?:org:' + materializeName + '|repo:' + materializeName + '/' + materializeName + ')$');
@@ -126,7 +127,7 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
       base_sha:got.assignment?.inputs?.[0]?.base_sha??null,files:[],decision,published:false,reason:decision.reason};
   }
   const ev=got.report?.workspace_evidence, art=ev?.patch_artifact, inputs=got.assignment?.inputs;
-  if(!Array.isArray(inputs)||inputs.length!==1||!art?.artifact_id||!art.size||!/^[a-f0-9]{64}$/.test(art.sha256??'')) {
+  if(!Array.isArray(inputs)||inputs.length!==1||!art?.artifact_id||!Number.isSafeInteger(art.size)||art.size<1||!/^[a-f0-9]{64}$/.test(art.sha256??'')) {
     throw new Error('materialize needs one repository and a sealed patch');
   }
   const repo=inputs[0].github_repo, base_sha=ev.base_sha??inputs[0].base_sha;
@@ -134,12 +135,14 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
   const decision=materializeDecision(grant,repo,id,got.publication_authority);
   const result={request_id:id,repo,base_sha,files:[],decision,published:false,branch:decision.branch,reason:decision.reason};
   if(standingOnly && !decision.push) return result;
+  if(art.size>MAX_MATERIALIZE_PATCH_BYTES) throw new Error(`materialize patch exceeds the ${MAX_MATERIALIZE_PATCH_BYTES} byte limit`);
   const budget=publicationBudget(timeoutMs);
   const temp=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'dalan-materialize-')));
   let failure, cleanupPending=false;
   try {
-    const body=Buffer.from(await budget.read(signal=>download(art,{signal})));
-    if(createHash('sha256').update(body).digest('hex')!==art.sha256||body.length!==art.size) throw new Error('materialize patch does not match the report');
+    const downloaded=await budget.read(signal=>download(art,{signal}));
+    const body=Buffer.isBuffer(downloaded)?downloaded:Buffer.from(downloaded);
+    if(body.length!==art.size||createHash('sha256').update(body).digest('hex')!==art.sha256) throw new Error('materialize patch does not match the report');
     result.files=listPatchFiles(temp,body,undefined,budget.git);
     // The patch may touch only what the work was allowed to change. Anything else is kept as a patch and never pushed.
     const inScope=got.assignment?.execution_scope?writableScope(got.assignment):null;
@@ -322,17 +325,21 @@ export function worktreeRoot(dir, env, runGit=git) {
   return root.status === 0 ? decodePatchPathOutput(root.stdout).replace(/\r?\n$/, '') : null;
 }
 
+function statIfPresent(file) {
+  try { return fs.lstatSync(file); }
+  catch(error) { if(error.code==='ENOENT') return null; throw error; }
+}
+
 // What the patch can touch, read before it runs: each named file's bytes, mode or link target, or its absence, and the
 // directories that do not exist yet (a new file may create them).
 function snapshot(root, files) {
   const entries = [], newDirs = new Set();
   for (const file of new Set(files)) {
     const target = path.join(root, file);
-    let stat = null;
-    try { stat = fs.lstatSync(target); } catch {}
+    const stat = statIfPresent(target);
     if (!stat) {
       entries.push({ target, absent: true });
-      for (let parent = path.dirname(target); parent.startsWith(root + path.sep) && !fs.existsSync(parent); parent = path.dirname(parent)) newDirs.add(parent);
+      for (let parent = path.dirname(target); parent.startsWith(root + path.sep) && !statIfPresent(parent); parent = path.dirname(parent)) newDirs.add(parent);
     } else if (stat.isSymbolicLink()) entries.push({ target, link: fs.readlinkSync(target) });
     else if (stat.isFile()) entries.push({ target, data: fs.readFileSync(target), mode: stat.mode & 0o7777 });
     else entries.push({ target, opaque: true });
@@ -346,9 +353,11 @@ function restore(snap) {
   const failed = [];
   for (const entry of snap.entries) {
     try {
-      let now = null;
-      try { now = fs.lstatSync(entry.target); } catch {}
-      if (entry.absent) { if (now) fs.rmSync(entry.target, { recursive: true, force: true }); }
+      const now = statIfPresent(entry.target);
+      if (entry.absent) {
+        if (now?.isDirectory()) fs.rmdirSync(entry.target);
+        else if (now) fs.unlinkSync(entry.target);
+      }
       else if (entry.link !== undefined) {
         if (now?.isSymbolicLink() && fs.readlinkSync(entry.target) === entry.link) continue;
         if (now) fs.rmSync(entry.target, { force: true });

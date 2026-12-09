@@ -31,6 +31,11 @@ function checkedPolicy(policy) {
       [...policy.excludedPaths,...policy.credentialPathTerms].some(v => typeof v!=='string'||!v))
     fail('context_policy_unavailable');
 }
+// The requester can check the whole selected path. Intake independently checks only the basename carried on the wire.
+export function assertRequesterLocalContextPath(selection, {excludedPaths,credentialPathTerms}) {
+  if (withheldRepoPath(selection,excludedPaths) || matchesCredentialPathTerm(selection,credentialPathTerms) ||
+      hasSecretContent(selection) || hasCredentialFieldText(selection)) fail('context_path_withheld');
+}
 
 // The local requester must provide this explicit selection. No remote worker setting,
 // environment variable, working directory or embedded reference is accepted as a substitute.
@@ -44,9 +49,7 @@ export function captureRequesterLocalContext({root, selection, policy, localRequ
     fail('context_invalid_selection');
   const display_name=path.posix.basename(selection).normalize('NFC');
   if (!nameOK(display_name)) fail('context_unsupported_document');
-  if (withheldRepoPath(selection,policy.excludedPaths) ||
-      matchesCredentialPathTerm(selection,policy.credentialPathTerms) ||
-      hasSecretContent(selection) || hasCredentialFieldText(selection)) fail('context_path_withheld');
+  assertRequesterLocalContextPath(selection,policy);
   let fd;
   try {
     if (fs.realpathSync(root)!==root||!fs.lstatSync(root).isDirectory()) fail('context_invalid_selection');

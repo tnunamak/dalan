@@ -773,6 +773,10 @@ export async function handleFrame(message, {requesterWork=localRequesterWork,sig
   if (!message || typeof message !== 'object' || Array.isArray(message) || message.jsonrpc !== '2.0' || typeof message.method !== 'string') return rpcError(message?.id ?? null, -32600, 'invalid request');
   const { id, method, params } = message;
   if (id === undefined) return null; // notification
+  // Malformed task frames cannot carry negotiation metadata.
+  if ((taskMethods.has(method) || method === 'tasks/result') && !isRecord(params)) {
+    return rpcError(id, -32602, 'Task params must be an object');
+  }
   const meta = params?._meta;
   // initialize is the legacy bootstrap method even if a client sends modern metadata.
   const modern = method !== 'initialize' && (method === 'server/discover' || (isRecord(meta) && (Object.hasOwn(meta, VERSION_META) || Object.hasOwn(meta, CLIENT_CAPABILITIES))));

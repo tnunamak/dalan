@@ -92,20 +92,36 @@ try {
   assert.equal(clean.brief, request.brief);assert.equal(clean.execution_scope, 'read-only');
   assert.equal(admitted(clean), clean);pass('clean pushed checkout is unchanged');
 
+  // Treat a misspelled first-line build directive as an error, not as a read job.
+  await assert.rejects(pack({ brief: '[muse-build] a.txt\n\nUpdate the fixture.' }), /unsupported.*muse-build.*dot-build/i);
+  const discussion = await pack({ brief: 'Explain why [muse-build] is not a build directive.' });
+  assert.equal(discussion.execution_scope, 'read-only');
+  assert.equal(discussion.brief, 'Explain why [muse-build] is not a build directive.');
+  assert.equal((await pack({ brief: 'Review the fixture only.' })).execution_scope, 'read-only');
+  pass('unsupported first-line build marker cannot silently select read-only');
+
   // Scoped review must use the pinned source, never the dirty checkout fallback.
   {
     const pin = `acme/packer@${base}`;
     const scopedFiles=['a.txt','remove.txt','src/first.mjs','src/second.mjs','src/third.mjs','src/fourth.mjs'];
     const line=`[dalan-read] ${pin} ${scopedFiles.join(' ')}`;
     const allow = { ...options, allowedRepos: namedAllowed };
-    write('a.txt', 'uncommitted local content under a separate positive pin\n');
+    const pinnedRequest = { ...request, brief: `${line}\n\nReview the supplied files.` };
+    const marker = 'fixture-local-text-not-in-configured-base';
+    const assertNoLocalMarker = value => assert.ok(!JSON.stringify(value).includes(marker), 'local marker in pinned assignment');
+    const cleanScoped = await prepareAssignment(pinnedRequest, allow);
+    assert.throws(() => assertNoLocalMarker({ ...cleanScoped, brief: `${cleanScoped.brief}\n${marker}` }), /local marker/);
+    assertNoLocalMarker(cleanScoped);
+    write('a.txt', `${marker}\n`);
     try {
-      const scoped = await prepareAssignment({ ...request, brief: `${line}\n\nReview the supplied files.` }, allow);
+      const scoped = await prepareAssignment(pinnedRequest, allow);
+      assert.deepEqual(scoped, cleanScoped);
       assert.deepEqual(scoped.inputs, [{ github_repo: 'acme/packer', base_sha: base, head_sha: base }]);
       assert.deepEqual(scoped.scope_paths,scopedFiles);
       assert.deepEqual(scoped.read_paths, scoped.scope_paths);
       assert.deepEqual(admitted(scoped).scope_paths,scopedFiles);
-      assert.doesNotMatch(scoped.brief, /uncommitted local content/);
+      assertNoLocalMarker(scoped);
+      assert.equal(git('show', `${scoped.inputs[0].base_sha}:a.txt`), 'base');
       assert.throws(() => admitted({ ...scoped, brief: scoped.brief + '\n\nInspect src/neighbor.mjs.' }), /undeclared instruction path/i);
       for(const brief of ['[dalan-read] a.txt',`[dalan-read] acme/packer@${base.slice(0,7)} a.txt`,`Review this.\n${line}`,`${line}\n${line}`,`[dot-build] a.txt\n${line}`,`${line}\n[dot-build] a.txt`]) {
         await assert.rejects(prepareAssignment({...request,brief},allow),/first-line.*dalan-read/i);
@@ -236,6 +252,31 @@ try {
   write('custom.txt', 'CUSTOM_DO_NOT_INLINE');
   const custom = await pack();assert.match(custom.brief, /omitted: custom.txt \(sensitive\)/);assert.doesNotMatch(custom.brief, /CUSTOM_DO_NOT_INLINE/);admitted(custom);
   pass('host policy sensitive_paths use the same exclusion rules');
+
+  // Mixed source directory pack: ordinary allowed source survives with exact
+  // bytes, while owner-sensitive, inherited (under an owner-sensitive
+  // directory) and known credential-containing files stay withheld from both
+  // the transferred brief and the patch input inside it.
+  {
+    fs.writeFileSync(policy, JSON.stringify({ version: 1, sensitive_paths: ['custom.txt', 'mixed/owner-only'], exceptions: [] }), { mode: 0o600 });
+    const exact = 'export const exact = "keep  spaces";\n// trailing space \n';
+    write('mixed/allowed.mjs', exact);
+    write('mixed/.env', 'MIXED_DO_NOT_INLINE_ENV\n');
+    write('mixed/owner-only/inherited.txt', 'MIXED_DO_NOT_INLINE_INHERITED\n');
+    write('mixed/known.txt', `ghp_${'Y'.repeat(30)}\n`);
+    const mixed = await pack(), mixedDiff = extractDiff(mixed.brief);
+    assert.ok(mixedDiff.includes('+export const exact = "keep  spaces";\n+// trailing space \n'),
+      'allowed source survives with exact bytes');
+    for (const file of ['mixed/.env', 'mixed/owner-only/inherited.txt', 'mixed/known.txt']) {
+      assert.ok(mixed.brief.includes(`omitted: ${file} (sensitive)`), file);
+    }
+    assert.doesNotMatch(mixed.brief, /MIXED_DO_NOT_INLINE|ghp_Y/);
+    assert.doesNotMatch(mixedDiff, /MIXED_DO_NOT_INLINE|ghp_Y|mixed\/\.env|owner-only|known\.txt/);
+    admitted(mixed);
+    fs.rmSync(join(work, 'mixed'), { recursive: true, force: true });
+    fs.writeFileSync(policy, JSON.stringify({ version: 1, sensitive_paths: ['custom.txt'], exceptions: [] }), { mode: 0o600 });
+    pass('mixed directory pack keeps allowed source exact and withholds sensitive, inherited and credential files');
+  }
 
   const again = await pack();write('new.txt', 'different context\n');const changed = await pack();
   assert.notEqual(changed.brief, again.brief);

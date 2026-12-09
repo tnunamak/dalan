@@ -29,8 +29,8 @@ const childMatches = (identity, record) => {
   if (identity.state === 'absent') return 'gone';
   if (identity.state !== 'present' || !record.cmd) return 'unknown';
   if (record.cmd !== identity.command) return 'different';
-  if (record.start && !identity.start) return 'unknown';
-  if (record.start && record.start !== identity.start) return 'different';
+  if (!record.start || !identity.start) return 'unknown';
+  if (record.start !== identity.start) return 'different';
   return 'same';
 };
 

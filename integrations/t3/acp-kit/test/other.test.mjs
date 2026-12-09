@@ -77,6 +77,9 @@ test('errors: refuse is -32000 with injected RequestError; cancel budget rule', 
   assert.ok(e instanceof RequestError); assert.equal(e.code, REFUSE_CODE); assert.equal(e.code, -32000); assert.equal(e.data, undefined);
   assert.deepEqual(refuse('x', { code: 'c' }).data, { code: 'c' });
   assert.equal(cancelBudgetMs(undefined), 5000); assert.equal(cancelBudgetMs('2500'), 2500); assert.equal(cancelBudgetMs('-1'), 5000);
+  assert.equal(cancelBudgetMs(9000), CANCEL_BUDGET_MS);
+  assert.equal(cancelBudgetMs(3000), 3000);
+  assert.equal(cancelBudgetMs('invalid'), CANCEL_BUDGET_MS);
   assert.ok(CANCEL_BUDGET_MS + CANCEL_CLEANUP_MS < T3_CANCEL_WINDOW_MS);
 });
 
@@ -95,6 +98,8 @@ test('t3 envelope: newer final runtime text is removed without dropping the requ
   const b = text => ({ type: 'text', text });
   const newer = runtime.replace('images and videos', 'images, video, and audio');
   const info = newer.split('\n\n')[0];
+  const oldInfo = runtime.split('\n\n')[0];
+  assert.equal(promptText([b('bare task'), b(oldInfo)]), 'bare task\n' + oldInfo);
   assert.equal(promptText([b('bare task'), b(info)]), 'bare task');
   assert.equal(promptText([b('bare task'), b(newer)]), 'bare task');
   assert.equal(promptText([b(envelope('wrapped task')), b(info)]), 'wrapped task');

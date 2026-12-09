@@ -342,18 +342,24 @@ const peekInboxPage=(items,timeoutMs)=>request('/owner-states','POST',{items},{}
 const transient=e=>e.kind==='transport'||e.http_status>=500;
 // /owner-states is explicitly non-consuming. A bridge lacking it might also
 // silently ignore /get's peek parameter; do not probe it with an actual receipt.
-async function ownerStates(items,legacy) {
+async function ownerStates(items,legacy,deadline=null) {
+  const read=(route,method,payload)=>{
+    if(deadline===null) return request(route,method,payload);
+    const remaining=deadline-Date.now();
+    if(remaining<=0) throw Object.assign(new Error('owner-state read deadline reached'),{kind:'transport',code:'ETIMEDOUT'});
+    return request(route,method,payload,{},Math.min(30000,remaining),true);
+  };
   if(!legacy.on) try {
     let out=null;
     for(let i=0;i===0||i<items.length;i+=500) { // the route takes at most 500 items
-      const part=await request('/owner-states','POST',{items:items.slice(i,i+500).map(x=>({id:x.id,capability:x.token}))});
+      const part=await read('/owner-states','POST',{items:items.slice(i,i+500).map(x=>({id:x.id,capability:x.token}))});
       out=out?{...part,states:[...out.states,...part.states]}:part;
     }
     return out;
   }
   catch(e) { if(e.http_status!==404) throw e; legacy.on=true; }
   const states=items.map(x=>({request_id:x.id,error:'unreadable'}));
-  const s=await request('/status');
+  const s=await read('/status');
   // Only evidence holds refill: a pause or an owner-confirmed break (not an inferred break, not an estimated limit).
   const held=s.paused?'paused':s.worker_break?.active&&s.worker_break.source==='owner'?'worker_break':null;
   return {states,refill:{held}};
@@ -434,7 +440,7 @@ async function waitDrained() {
   let failingSince=null;
   for(;;) {
     let read=null;
-    try { read=await ownerStates(producerReceipts(producer,cache).filter(x=>!done.has(x.id)),legacy); failingSince=null; }
+    try { read=await ownerStates(producerReceipts(producer,cache).filter(x=>!done.has(x.id)),legacy,deadline); failingSince=null; }
     catch(e) {
       // Keep waiting through a bridge restart; give up with a JSON line only after a sustained outage.
       if(!transient(e)) return {status:'error',producer,error:e.message};

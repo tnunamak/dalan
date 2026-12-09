@@ -189,6 +189,15 @@ await test('explicit local text is lossless in an ordinary repository-less brief
     assert.ok(!projected.brief.includes(root)&&!projected.brief.includes('private-folder'));
     assert.equal(validateSubmission(projected).brief,projected.brief);
     assert.deepEqual(decodeRequesterLocalContext(projected.brief),cap);
+    assert.equal(validateSubmission(projected,{privateOwnerProse:true}).brief,projected.brief);
+    const sensitiveName=withRequesterLocalContext(original,{...cap,manifest:{...cap.manifest,display_name:'credentials.txt'}});
+    assert.throws(()=>validateSubmission(sensitiveName,{privateOwnerProse:true}),{code:'context_path_withheld'});
+    const implementation=task('Update src/app.js and summarize the selected notes.',['src/app.js']);
+    const selectedWithTerm=withRequesterLocalContext({...implementation,deny_path_terms:['planning']},cap);
+    assert.throws(()=>validateSubmission(selectedWithTerm,{privateOwnerProse:true,scanInput:scan}),{code:'context_path_withheld'});
+    const selectedWithoutTerm=withRequesterLocalContext({...implementation,deny_path_terms:['unrelated']},cap);
+    const accepted=validateSubmission(selectedWithoutTerm,{privateOwnerProse:true,scanInput:scan});
+    assert.deepEqual(decodeRequesterLocalContext(accepted.brief),cap);
     assert.throws(()=>decodeRequesterLocalContext(projected.brief+'!'),{code:'context_digest_mismatch'});
     assert.throws(()=>withRequesterLocalContext({...original,objective:'rewrite'},cap),{code:'context_requires_literal_brief'});
     assert.throws(()=>captureRequesterLocalContext({...args,root:'/no/such/path',localRequester:false}),{code:'context_local_requester_required'});
