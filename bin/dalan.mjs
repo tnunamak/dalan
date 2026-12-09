@@ -30,7 +30,7 @@ if (['--version', '-v'].includes(process.argv[2])) {
 const unsupported = unsupportedRuntime();
 if (unsupported) { process.stderr.write(`dalan: ${unsupported}\n`); process.exit(1); }
 // Help requests, no command and unknown commands are answered here, before the trial-home guard and the CLI load.
-const help = resolveHelp(process.argv.slice(2));
+const help = resolveHelp(process.argv.slice(2), { freeTextCommandHelp: true });
 if (help) {
   (help.stream === 'stdout' ? process.stdout : process.stderr).write(`${help.text}\n`);
   process.exitCode = help.code;

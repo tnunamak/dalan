@@ -207,9 +207,10 @@ const FREE_TEXT = new Map([
   ['tell', {flags:['--json'], values:['--worker','--work']}],
 ]);
 
-function wantsHelp(command, rest) {
+function wantsHelp(command, rest, freeTextCommandHelp) {
   if (!rest.includes('--help') && !rest.includes('-h')) return false;
   const freeText = FREE_TEXT.get(command.name);
+  if (freeText && !freeTextCommandHelp) return false;
   // Ordinary commands already accept long help anywhere. Short help is also
   // accepted after flags, but not as a value (e.g. submit --brief -h).
   if (!freeText && rest.includes('--help')) return true;
@@ -228,7 +229,8 @@ function wantsHelp(command, rest) {
 
 // Decide whether argv (after the node and script names) is a help request or an unknown command.
 // Returns null when the command should run normally; otherwise { stream, code, text }.
-export function resolveHelp(argv) {
+// Only public CLI preflight recognizes the leading help flag of a message command.
+export function resolveHelp(argv, { freeTextCommandHelp = false } = {}) {
   const [command, ...rest] = argv;
   if (command === undefined) return { stream: 'stdout', code: 0, text: shortHelp() };
   if (command === '--help' || command === '-h') return { stream: 'stdout', code: 0, text: shortHelp() };
@@ -243,7 +245,7 @@ export function resolveHelp(argv) {
   }
   const definition = find(command);
   if (!definition) return unknown(command, rest.includes('--json'));
-  if (wantsHelp(definition, rest)) return { stream: 'stdout', code: 0, text: commandHelp(command) };
+  if (wantsHelp(definition, rest, freeTextCommandHelp)) return { stream: 'stdout', code: 0, text: commandHelp(command) };
   return null;
 }
 

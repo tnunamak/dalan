@@ -230,6 +230,19 @@ test('a one-dash request ID reaches each command as data, not an option', async 
     const inbox=await run(['inbox','--mark-read',id,'--json',second]);
     assert.equal(inbox.status,0,inbox.stderr);
     assert.deepEqual(JSON.parse(inbox.stdout),{marked:2,requested:2});
+    for(const [args,error] of [
+      [['apply','--dir','--release',id,'--json'],/--dir requires a path/],
+      [['apply','--dir','--json',id],/--dir requires a path/],
+      [['apply','--dir','fixture','--dir','--release',id,'--json'],/--dir requires a path/],
+      [['apply',id,'fixture-extra','--json'],/unexpected argument/],
+      [['apply',id,second,'--json'],/unexpected argument/],
+      [['inbox','--mark-read',id,'--unknown-option','--json'],/unknown option/],
+      [['inbox','--mark-read',id,'--producer','--unknown-option','--json'],/invalid --producer/],
+    ]) {
+      const result=await run(args);
+      assert.equal(result.status,1,args.join(' '));
+      assert.match(JSON.parse(result.stderr).error,error);
+    }
     for(const args of [
       ['apply','--release','--unknown-option','--json'],
       ['acknowledge-result','--unknown-option','--event','fixture-event','--receipt','fixture-receipt','--json'],

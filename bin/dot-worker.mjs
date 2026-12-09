@@ -80,13 +80,17 @@ const SUBMIT_OPTIONS=[...SUBMIT_FLAGS,...SUBMIT_VALUES];
 const existingRequestId=/^[-\w]{8,128}$/;
 // A single-dash request ID is positional; double-dash words are still options.
 const positionalRequestId=id=>id&&(!id.startsWith('-')||(!id.startsWith('--')&&existingRequestId.test(id)));
-function refuseUnknownOptions(name,{flags=[],values=[],requestId=false}) {
+function refuseUnknownOptions(name,{flags=[],values=[],requestId=false,multipleIds=false,strictPositionals=false,validateValue}) {
   let id;
   for(let i=0;i<args.length;i++) {
     const arg=args[i];
-    if(values.includes(arg)) { i++; continue; }
+    if(values.includes(arg)) { i++; validateValue?.(arg,args[i]); continue; }
     if(flags.includes(arg)) continue;
-    if(requestId&&id===undefined&&positionalRequestId(arg)) { id=arg; continue; }
+    if(requestId&&positionalRequestId(arg)) {
+      if(id===undefined) { id=arg; continue; }
+      if(multipleIds) continue;
+      if(strictPositionals) throw new Error(`${name}: unexpected argument ${JSON.stringify(arg)}. See the options with: dalan ${name} --help`);
+    }
     if(arg.startsWith('-')) throw new Error(`${name}: unknown option ${JSON.stringify(arg)}. See the options with: dalan ${name} --help`);
   }
   return id;
@@ -393,9 +397,13 @@ async function ownerStates(items,legacy,deadline=null,now=()=>performance.now())
 // A peek at the owner's receipts: finished results nobody read, questions, and cancellations. Records no owner read.
 // With --mark-read it records the owner read, without fetching results, for the listed ids or for items older than --before.
 async function inbox() {
+  const valued=['--producer','--since','--before'];
+  refuseUnknownOptions('inbox',{flags:['--all','--json','--mark-read'],values:valued,requestId:true,multipleIds:true,validateValue:(flag,value)=>{
+    if(!value||value.startsWith('--')) throw new Error(flag==='--producer'?'invalid --producer':`${flag} requires a time`);
+  }});
   const all=args.includes('--all'), explicit=option('--producer');
   if(args.includes('--producer')&&(explicit===null||!producerPattern.test(explicit))) throw new Error('invalid --producer');
-  const markRead=args.includes('--mark-read'), valued=['--producer','--since','--before'];
+  const markRead=args.includes('--mark-read');
   const ids=args.filter((a,i)=>positionalRequestId(a)&&!valued.includes(args[i-1]));
   const before=args.includes('--before')?option('--before'):null;
   if(args.includes('--before')&&!markRead) throw new Error('--before only applies to --mark-read');
@@ -970,9 +978,10 @@ async function main() {
       break;
     }
     case 'apply': {
-      const id=refuseUnknownOptions('apply',{flags:['--json','--release'],values:['--dir'],requestId:true});
+      const id=refuseUnknownOptions('apply',{flags:['--json','--release'],values:['--dir'],requestId:true,strictPositionals:true,validateValue:(_flag,value)=>{
+        if(!value||value.startsWith('--')) throw new Error('--dir requires a path');
+      }});
       if(!id) throw new Error('apply requires request id (optional --dir PATH, default the current directory; --release gives up an uncertain apply)');
-      if(args.includes('--dir')&&!option('--dir')) throw new Error('--dir requires a path');
       const headers={'x-owner-capability':receipt(id).token};
       const got=await request('/get?id='+encodeURIComponent(id),'GET',null,headers); indexArtifacts(id,got);
       const open=got.apply?.state==='applying';

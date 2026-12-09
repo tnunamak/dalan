@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { followTarget } from '../src/follow-current.mjs';
+import { requesterEvidenceOffer } from '../src/requester-evidence-offer.mjs';
 test('dalan prints help and lists workers without a deprecation notice',()=>{
   const home=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-cli-'));
   try {
@@ -54,6 +55,7 @@ test('an existing broken install cannot silently fall back to the invoking CLI',
   }
   for(const argv of [
     ['note','-fixture-id','text','--help'],['answer','-fixture-id','question','text','-h'],
+    ['note','-fixture-id','-h'],['answer','-fixture-id','question','--help'],['tell','--work','-fixture-id','text','--help'],
     ['submit','--brief','-h'],['apply','--dir','-h'],['tell','--worker','-h'],
     ['unknown-command','--help'],
   ])
@@ -69,6 +71,33 @@ test('an existing broken install cannot silently fall back to the invoking CLI',
   fs.rmdirSync(target);
   fs.writeFileSync(target,'// inert installed CLI\n');
   assert.equal(select(),fs.realpathSync(target));
+});
+
+test('follow and correct-active pass single-dash IDs through as data, not options',async()=>{
+  const handle='sg_'+'a'.repeat(22),prior='-fixture-prior',id='-fixture-next';
+  const seen=[];
+  const work=async (name,args)=>{
+    seen.push([name,args.prior_request_id,args.assignment.request_id,args.assignment.brief]);
+    return {structuredContent:{subagent_id:handle,request_id:id,prior_request_id:prior,withdraw_prior:true,require_active_prior:true}};
+  };
+  for(const correct of [false,true]) {
+    const result=await requesterEvidenceOffer([handle,prior,'--request-id',id,'--brief','fixture text','--json'],{follow:!correct,correct,work});
+    assert.equal(result.exitCode,0,JSON.stringify(result));
+    assert.equal(result.value.request_id,id);
+  }
+  for(const invalid of [
+    ['-short','--request-id',id,'--brief','fixture text'],
+    [prior,'--request-id','--execution','--brief','fixture text'],
+    [prior,'--request-id',id,'--brief','fixture text','--unknown-option'],
+  ]) {
+    const result=await requesterEvidenceOffer([handle,...invalid,'--json'],{follow:true,work});
+    assert.equal(result.exitCode,2);
+    assert.equal(result.value.request_certainty,'not_sent');
+  }
+  assert.deepEqual(seen,[
+    ['dalan_work_follow',prior,id,'fixture text'],
+    ['dalan_work_correct',prior,id,'fixture text'],
+  ]);
 });
 
 test('dalan version flags print the package version',()=>{

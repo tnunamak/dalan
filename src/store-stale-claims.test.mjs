@@ -153,6 +153,16 @@ test('CLI help does not intercept the text argument of note, answer, or tell', a
   const { resolveHelp } = await import('./cli-help.mjs');
   for (const command of ['note', 'answer', 'tell']) {
     assert.equal(resolveHelp([command, '--help']), null);
+    const publicHelp = { freeTextCommandHelp: true };
+    const leading = resolveHelp([command, '--help'], publicHelp);
+    assert.equal(leading?.code, 0);
+    assert.match(leading.text, new RegExp('Usage: dalan ' + command));
+    const prefix = command === 'note' ? ['-fixture-id'] : command === 'answer'
+      ? ['-fixture-id', 'question'] : ['--work', '-fixture-id', 'message'];
+    for (const flag of ['--help', '-h']) {
+      assert.equal(resolveHelp([command, ...prefix, flag], publicHelp), null);
+      assert.equal(resolveHelp([command, ...prefix, 'more text', flag, '--json'], publicHelp), null);
+    }
     const explicit = resolveHelp(['help', command]);
     assert.equal(explicit.stream, 'stdout');
     assert.equal(explicit.code, 0);
