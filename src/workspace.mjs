@@ -114,10 +114,66 @@ function closedWorkspace(a,requestId,claimId,claimEpoch,currentEpoch) {
   if(a.status==='claimed'&&claimEpoch!==undefined&&currentEpoch!==undefined&&claimEpoch!==currentEpoch) return coded('claim_superseded',`claim ${claimId} for ${requestId} was superseded by epoch ${currentEpoch}; stop using this claim. This affects only ${requestId}.`);
   return coded('assignment_not_claimed',`assignment ${requestId} is not claimed (status ${a.status}); its workspace is not open. This affects only ${requestId}.`);
 }
-const CHECK_GUIDANCE='run_check runs a listed check in the bridge sandbox on this claim\'s workspace, with your applied patches. It does not run on your machine. Call run_check with check_id (not check or name) after apply_patch and before finish. If run_check or workspace_result shows check_busy, no test ran; wait briefly and retry the same check. Its receipt is bridge-verified evidence; a test you ran yourself is not. available_check_details says what each id runs. For a patch without a matching check, finish runs the configured check before storing the report. If finish starts a check and returns checks_running as its reason, poll workspace_result and send the same finish after the check ends.';
+const CHECK_GUIDANCE='run_check runs a listed check in the bridge sandbox on this claim\'s workspace, with your applied patches. It does not run on your machine. Call run_check with check_id (not check or name) after apply_patch and before finish. If run_check or workspace_result shows check_busy, no test ran; wait briefly and retry the same check. Its receipt is bridge-verified evidence; a test you ran yourself is not. available_check_details says what each id runs. For a patch without a matching check, finish runs the configured check before storing the report. If finish starts a check and returns checks_running as its reason, poll workspace_result and send the same finish after the check ends. Do not edit package manifests, lockfiles, pnpm-workspace.yaml, go.mod, or go.sum in a job; checks prepare dependencies from the base commit only.';
 function git(args,opts={}) { const r=spawnSync('git',args,{encoding:'utf8',timeout:10000,maxBuffer:12*1024*1024,...opts,env:gitEnv(opts.env)}); if(r.error||r.status!==0) throw new Error(`git failed: ${(r.stderr||r.error?.message||'').slice(0,300)}`); return r.stdout; }
 function relative(p,allowDot=false) { if (allowDot && (p===undefined||p==='')) return ''; if(typeof p!=='string'||!p||Buffer.byteLength(p)>1024||p.includes('\0')||path.isAbsolute(p)||p.split('/').some(x=>!x||x==='.'||x==='..'||x.toLowerCase()==='.git'||x.includes('\\'))) throw new Error('invalid project-relative path'); return p; }
 function safePath(dir,p,existing=false) { p=relative(p); let cursor=dir; for(const part of p.split('/')) { cursor=path.join(cursor,part); try { if(fs.lstatSync(cursor).isSymbolicLink()) throw new Error('symlink traversal denied'); } catch(e) { if(e.code!=='ENOENT') throw e; if(existing) throw new Error('file not found'); } } return cursor; }
+// Dependency inputs are compared without asking Git to clean a worktree file. diff and hash-object --path can invoke filter drivers.
+const TEXT_DEPENDENCY_NAMES=new Set(['package.json','package-lock.json','pnpm-lock.yaml','pnpm-workspace.yaml','go.mod','go.sum']);
+const DEPENDENCY_ATTRIBUTES=['text','eol','filter','working-tree-encoding','ident'];
+function dependencyAttributes(dir,file,baseSha) {
+  const fields=git(['-C',dir,'check-attr',...(baseSha?['--source='+baseSha]:[]),'-z',...DEPENDENCY_ATTRIBUTES,'--',file]).split('\0');
+  if(fields.length!==DEPENDENCY_ATTRIBUTES.length*3+1||fields.at(-1)!=='') return null;
+  const values={};
+  for(const [i,key] of DEPENDENCY_ATTRIBUTES.entries()) {
+    if(fields[i*3]!==file||fields[i*3+1]!==key) return null;
+    values[key]=fields[i*3+2];
+  }
+  return values;
+}
+const gitCrlfToLf=bytes=>Buffer.from(bytes.toString('latin1').replace(/\r\n/g,'\n'),'latin1');
+const missingDependencyEntry=error=>['ENOENT','ENOTDIR','EISDIR','ELOOP'].includes(error.code);
+export function comparePinnedDependencyInput(dir,baseSha,file,{optional=false}={}) {
+  let fd;
+  try {
+    const name=relative(file);
+    const tree=git(['-C',dir,'--literal-pathspecs','ls-tree','--full-tree','-z',baseSha,'--',name]);
+    const index=git(['-C',dir,'--literal-pathspecs','ls-files','--stage','-z','--',name]);
+    const target=path.resolve(dir,name);
+    if(!tree) {
+      if(!optional||index) return 'changed';
+      try{fs.lstatSync(target);return 'changed';}
+      catch(error){return error.code==='ENOENT'?'unchanged':missingDependencyEntry(error)?'changed':'unverified';}
+    }
+    const pinned=/^(100644|100755) blob ([0-9a-f]{40}|[0-9a-f]{64})\t([^\0]+)\0$/.exec(tree);
+    if(!pinned||pinned[3]!==name||index!==pinned[1]+' '+pinned[2]+' 0\t'+name+'\0') return 'changed';
+    // Inspect each path component before opening; an input may not resolve through a link at any level.
+    try{safePath(dir,name,true);}catch(error){
+      return ['symlink traversal denied','file not found'].includes(error.message)||missingDependencyEntry(error)?'changed':'unverified';
+    }
+    if(fs.realpathSync(target)!==target) return 'changed';
+    fd=fs.openSync(target,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK);
+    const stat=fs.fstatSync(fd);
+    if(!stat.isFile()||((stat.mode&0o100)!==0)!==(pinned[1]==='100755')) return 'changed';
+    const current=fs.readFileSync(fd);
+    const base=git(['-C',dir,'cat-file','blob',pinned[2]],{encoding:'buffer'});
+    if(current.equals(base)) return 'unchanged';
+    if(!TEXT_DEPENDENCY_NAMES.has(path.basename(name))) return 'changed';
+    const pinnedAttrs=dependencyAttributes(dir,name,baseSha), currentAttrs=dependencyAttributes(dir,name);
+    if(!pinnedAttrs||!currentAttrs) return 'unverified';
+    // An external filter, recoding or ident expansion cannot be verified here by a bounded byte comparison.
+    for(const attrs of [pinnedAttrs,currentAttrs]) {
+      if(['filter','working-tree-encoding','ident'].some(key=>!['unspecified','unset'].includes(attrs[key]))) return 'unverified';
+    }
+    const {text,eol}=pinnedAttrs;
+    if(text!==currentAttrs.text||eol!==currentAttrs.eol) return 'changed';
+    const explicitText=text==='set'||text==='unspecified'&&['crlf','lf'].includes(eol);
+    if(explicitText&&gitCrlfToLf(current).equals(base)) return 'unchanged';
+    return 'changed';
+  } catch(error) {
+    return missingDependencyEntry(error)?'changed':'unverified';
+  } finally {if(fd!==undefined) fs.closeSync(fd);}
+}
 // scope_paths is the assignment's read/write allow-list (submission-policy `within`). No scope_paths, or the repo-wide
 // scope ".", means unrestricted, as before. Entries are normalised the same way submission-policy normalises them.
 // scope_excluded files (sensitive files a broad --exclude-sensitive scope keeps out) are denied inside any scope.
@@ -1696,9 +1752,14 @@ export class Workspace {
   // an absent entry is built once here instead of failing every check with an owner-only recovery command. A changed
   // manifest or lock is the worker's own input, so it is never installed here: the check fails as before.
   async prepareDependencies(dir,baseSha) {
-    const unchangedFromBase=files=>files.every(file=>{
-      let pinned;try{pinned=git(['-C',dir,'show',`${baseSha}:${file}`],{encoding:'buffer'});}catch{return false;}
-      try{return fs.readFileSync(path.join(dir,file)).equals(pinned);}catch{return false;}
+    const changedByJob=file=>{
+      const code='dependencies_changed_by_job';
+      throw Object.assign(new Error(`${code}: ${file} differs from the base commit; checks use dependencies prepared from the base commit's manifests and lock only`),{code});
+    };
+    const unchangedFromBase=(files,options)=>files.every(file=>{
+      const comparison=comparePinnedDependencyInput(dir,baseSha,file,options);
+      if(comparison==='changed') changedByJob(file);
+      return comparison==='unchanged';
     });
     const unprepared=resolve=>{try{resolve(dir);return false;}catch(error){return error.code==='dependencies_unprepared';}};
     // Workspace manifests and local tarballs are inputs of the prepared tree too: each must equal the pinned base.
@@ -1706,12 +1767,10 @@ export class Workspace {
     if(unprepared(resolvePreparedNodeModules)&&unchangedFromBase(['package.json','package-lock.json'])&&unchangedFromBase(localFiles())) await prepareNodeModulesInChild(dir);
     // A pnpm repository: pnpm-lock.yaml, the root and importer manifests must equal the pinned base; pnpm-workspace.yaml may be absent from the base, and then must be absent here.
     const pnpmInputs=()=>{try{return pnpmInputFiles(fs.readFileSync(path.join(dir,'pnpm-lock.yaml')));}catch{return null;}};
-    const yamlInBase=(()=>{try{git(['-C',dir,'cat-file','-e',`${baseSha}:pnpm-workspace.yaml`]);return true;}catch{return false;}})();
     const pnpmFiles=pnpmInputs();
-    if(pnpmFiles&&unprepared(resolvePreparedPnpm)&&unchangedFromBase(yamlInBase?[...pnpmFiles,'pnpm-workspace.yaml']:pnpmFiles)&&(yamlInBase||!fs.existsSync(path.join(dir,'pnpm-workspace.yaml')))) await preparePnpmInChild(dir);
-    // A Go repository: the module cache and toolchain come from go.mod and go.sum alone, under the same pinned-base rule. go.sum may be absent from the base, and then must be absent here.
-    const sumInBase=(()=>{try{git(['-C',dir,'cat-file','-e',`${baseSha}:go.sum`]);return true;}catch{return false;}})();
-    if(unprepared(resolvePreparedGoModules)&&unchangedFromBase(sumInBase?['go.mod','go.sum']:['go.mod'])&&(sumInBase||!fs.existsSync(path.join(dir,'go.sum')))) await prepareGoModulesInChild(dir);
+    if(pnpmFiles&&unprepared(resolvePreparedPnpm)&&unchangedFromBase(pnpmFiles)&&unchangedFromBase(['pnpm-workspace.yaml'],{optional:true})) await preparePnpmInChild(dir);
+    // go.sum is optional, but absence must agree in the base tree, index, and worktree.
+    if(unprepared(resolvePreparedGoModules)&&unchangedFromBase(['go.mod'])&&unchangedFromBase(['go.sum'],{optional:true})) await prepareGoModulesInChild(dir);
   }
   async runConfined(requestId,dir,command,spec,{cancelled,checkRunId,repo=null,checkId=null,expectedSpec=null}={}) {
     // Policy is rechecked at the only launch boundary; repository metadata
