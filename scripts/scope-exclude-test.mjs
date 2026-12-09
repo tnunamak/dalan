@@ -386,7 +386,7 @@ assert.throws(() => validateSubmission(task(['codex-rs']), { scanInput: scan }),
     assert.doesNotThrow(withDiff('-    `https://user:' + 'pw@' + host + '/profile`,'),host);
   assert.throws(withDiff('+const url = "https://user:' + 'pw' + '@evil.test.com/x";'), /hard sensitive patch content/);
   // The reserved name must end the host: a later @, _ or label still names a real host and is refused.
-  for(const host of ['foo.test@evil.com','foo.test_evil.com','localhost@evil.com'])
+  for(const host of ['foo.test@evil.com','foo.test_evil.com','localhost@evil.com','x.test:443@evil.com','x.test;@evil.com','x.test,@evil.com','localhost:443@evil.com'])
     assert.throws(withDiff('+const url = "https://u:' + 'pw@' + host + '/x";'), /hard sensitive patch content/, host);
   assert.doesNotThrow(withDiff('+const url = "https://u:' + 'pw@foo.test./x";'));
   assert.throws(withDiff('+const slack = "' + 'xoxb-' + '123456789012-abcdefghij";'), /hard sensitive patch content/);
@@ -687,6 +687,11 @@ console.log('PASS inlined diffs: content and hunk context are code; header paths
   const quoted=section('"a/caf\\303\\251.txt"','"b/caf\\303\\251.txt"')+section('a/keep.txt','b/keep.txt');
   const cut=withoutExcludedSections(quoted,[{path:'café.txt'}],[],['café.txt','keep.txt']);
   assert.ok(!cut.withheld&&!cut.text.includes('caf')&&cut.text.includes('keep.txt'),cut.text);
+  // A file below an excluded directory is dropped too, and one that cannot be found withholds the diff.
+  const nested=section('a/secrets/key.txt','b/secrets/key.txt')+section('a/keep.txt','b/keep.txt');
+  const underDir=withoutExcludedSections(nested,[{path:'secrets'}],[],['secrets/key.txt','keep.txt']);
+  assert.ok(!underDir.withheld&&!underDir.text.includes('secrets/')&&underDir.text.includes('keep.txt'),underDir.text);
+  assert.equal(withoutExcludedSections(section('a/keep.txt','b/keep.txt'),[{path:'secrets'}],[],['secrets/key.txt','keep.txt']).withheld,true);
   // An excluded file that changed but cannot be found withholds the whole shown diff.
   assert.equal(withoutExcludedSections(section('a/keep.txt','b/keep.txt'),[{path:'gone.txt'}],[],['gone.txt','keep.txt']).withheld,true);
   console.log('PASS secret in a change: named by file, line and rule; --exclude-sensitive drops the file from a read-only job');

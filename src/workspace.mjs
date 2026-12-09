@@ -547,35 +547,52 @@ export function sensitiveMasks(dir,repo,copyDir) {
   if(maskedPaths.length>MASK_LIMIT) throw new Error(`sensitive_mask_limit: ${maskedPaths.length} sensitive files in the checkout (limit ${MASK_LIMIT}); a check cannot be confined around that many`);
   return {paths:maskedPaths,sourceExemptions,policyError:policy.error};
 }
-// Git's spelling of a path in a diff header: C-quoted when it holds a quote, backslash, control or non-ASCII byte.
-function gitPathSpelling(prefix,file) {
-  const bytes=Buffer.from(prefix+file,'utf8');
-  if(!bytes.some(b=>b<0x20||b===0x22||b===0x5c||b>=0x7f)) return prefix+file;
-  const named={7:'\\a',8:'\\b',9:'\\t',10:'\\n',11:'\\v',12:'\\f',13:'\\r',0x22:'\\"',0x5c:'\\\\'};
-  return '"'+[...bytes].map(b=>named[b]??(b<0x20||b>=0x7f?'\\'+b.toString(8).padStart(3,'0'):String.fromCharCode(b))).join('')+'"';
-}
-// Drop each file section whose own header or ---/+++ line names an excluded path exactly, naming it in omissions.
-// Only the shown text changes; the patch and its digest stay whole for the owner. An excluded path that changed
-// but whose section cannot be found withholds the whole shown diff, so an exclusion never leaks by a spelling.
-export function withoutExcludedSections(patch,excluded,omissions,changed=[]) {
-  const paths=[...new Set((excluded??[]).map(entry=>entry?.path).filter(file=>typeof file==='string'))];
-  if(!paths.length||!patch) return {text:patch,withheld:false};
-  const marks=new Map();
-  for(const file of paths) {
-    const a=gitPathSpelling('a/',file),b=gitPathSpelling('b/',file);
-    for(const line of [`diff --git ${a} ${b}`,`--- ${a}`,`+++ ${b}`]) marks.set(line,file);
+// A path as git writes it in a diff header, read back: C-quoted names are decoded.
+function gitPathRead(text) {
+  if(!text.startsWith('"')) return text;
+  const named={a:7,b:8,t:9,n:10,v:11,f:12,r:13,'"':0x22,'\\':0x5c},bytes=[];
+  for(let i=1;i<text.length-1;i++) {
+    if(text[i]!=='\\') {bytes.push(...Buffer.from(text[i],'utf8'));continue;}
+    const next=text[++i];
+    if(/[0-7]/.test(next)) {bytes.push(parseInt(text.slice(i,i+3),8));i+=2;}
+    else bytes.push(named[next]??next.charCodeAt(0));
   }
+  return Buffer.from(bytes).toString('utf8');
+}
+// The paths one diff section names: its ---/+++ lines, and its header when both sides spell the same path.
+function sectionPaths(lines) {
+  const found=new Set(),strip=(side,value)=>{const path=gitPathRead(value);if(path.startsWith(side))found.add(path.slice(side.length));};
+  for(const line of lines) {
+    if(line.startsWith('--- ')&&line!=='--- /dev/null') strip('a/',line.slice(4));
+    if(line.startsWith('+++ ')&&line!=='+++ /dev/null') strip('b/',line.slice(4));
+  }
+  const rest=lines[0].slice('diff --git '.length);
+  const quoted=/^("(?:[^"\\]|\\.)*") ("(?:[^"\\]|\\.)*")$/.exec(rest);
+  if(quoted) {strip('a/',quoted[1]);strip('b/',quoted[2]);}
+  else if(rest.length%2===1) {
+    const half=(rest.length-1)/2,left=rest.slice(0,half),right=rest.slice(half+1);
+    if(rest[half]===' '&&left.startsWith('a/')&&right.startsWith('b/')&&left.slice(2)===right.slice(2)) found.add(left.slice(2));
+  }
+  return found;
+}
+// Drop each file section that names an excluded path or a file below an excluded directory, naming it in
+// omissions. Only the shown text changes; the patch and its digest stay whole for the owner. A changed file under
+// an exclusion whose section cannot be found withholds the whole shown diff, so an exclusion never leaks by a spelling.
+export function withoutExcludedSections(patch,excluded,omissions,changed=[]) {
+  const roots=[...new Set((excluded??[]).map(entry=>entry?.path).filter(file=>typeof file==='string'))];
+  if(!roots.length||!patch) return {text:patch,withheld:false};
+  const isExcluded=file=>roots.some(root=>file===root||file.startsWith(`${root}/`));
   let text='';const dropped=new Set();
   for(const section of patch.split(/^(?=diff --git )/m)) {
-    const lines=section.startsWith('diff --git ')?section.split('\n'):[];
-    const header=lines.findIndex((line,i)=>i>0&&/^(?:@@ |GIT binary patch$|Binary files )/.test(line));
-    const file=lines.slice(0,header<0?lines.length:header).map(line=>marks.get(line)).find(found=>found!==undefined);
-    if(file===undefined) {text+=section;continue;}
-    dropped.add(file);
-    omissions.push({path:file,size:null,reason:'excluded'});
+    if(!section.startsWith('diff --git ')) {text+=section;continue;}
+    const lines=section.split('\n'),body=lines.findIndex((line,i)=>i>0&&/^(?:@@ |GIT binary patch$|Binary files )/.test(line));
+    const paths=[...sectionPaths(lines.slice(0,body<0?lines.length:body))];
+    const hit=paths.find(isExcluded);
+    if(hit===undefined) {text+=section;continue;}
+    for(const path of paths) dropped.add(path);
+    omissions.push({path:hit,size:null,reason:'excluded'});
   }
-  const changedSet=new Set(changed);
-  return {text,withheld:paths.some(file=>changedSet.has(file)&&!dropped.has(file))};
+  return {text,withheld:changed.some(file=>isExcluded(file)&&!dropped.has(file))};
 }
 // Excluded implementation files never enter the runner's source tree. Skip-worktree
 // keeps these deliberate omissions out of the worker's patch without reading blobs.
