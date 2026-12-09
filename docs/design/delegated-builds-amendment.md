@@ -1,6 +1,6 @@
 # Amendment: where a delegated build is tested, how it lands, and what the caller sees
 
-Status: revised proposal, 2026-12-09, after independent reviews by Dot: of `76158244` (6 P1, 5 P2, 1 P3), of `1560ade7` (5 P1, 3 P2) and of `5b2fd0da` (2 P1, 2 P2), plus a fourth of `43b63850` (2 P1, 2 P2); dispositions in §8. Nothing in it is built. Baseline: Dalan `9cfff16f`, live bridge 0.9.63. It amends [v2 §§1.1 rows 9-10 and 7](target-architecture-v2.md#7-worker-capability-full-native-ability) and [v3 P7](target-architecture-v3.md#decisions-and-falsifiers). It uses their method: each decision is a hypothesis with its evidence and the result that would reject it. Where a decision would reverse an earlier one, it says so and keeps the earlier control until its own falsifiers pass.
+Status: revised proposal, 2026-12-09, after four independent reviews by Dot: of `76158244` (6 P1, 5 P2, 1 P3), of `1560ade7` (5 P1, 3 P2), of `5b2fd0da` (2 P1, 2 P2) and of `43b63850` (2 P1, 2 P2); dispositions in §8. Nothing in it is built. Baseline: Dalan `9cfff16f`, live bridge 0.9.63. It amends [v2 §§1.1 rows 9-10 and 7](target-architecture-v2.md#7-worker-capability-full-native-ability) and [v3 P7](target-architecture-v3.md#decisions-and-falsifiers). It uses their method: each decision is a hypothesis with its evidence and the result that would reject it. Where a decision would reverse an earlier one, it says so and keeps the earlier control until its own falsifiers pass.
 
 ## 1. The problem, measured
 
