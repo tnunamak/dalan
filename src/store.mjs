@@ -531,7 +531,9 @@ export class Store {
       CREATE INDEX IF NOT EXISTS progress_request ON progress(request_id,id);
       CREATE INDEX IF NOT EXISTS assignments_worker_status ON assignments(target_worker,status,valid_until,valid_until_source,request_id);
       CREATE INDEX IF NOT EXISTS claims_claimed_at ON claims(claimed_at);
-      CREATE INDEX IF NOT EXISTS claims_acquisition ON claims(acquisition_id);`);
+      CREATE INDEX IF NOT EXISTS claims_acquisition ON claims(acquisition_id);
+      -- History reads use the expression explicitly, so live lane joins keep their existing access path.
+      CREATE INDEX IF NOT EXISTS claims_worker_time ON claims(CAST(worker AS TEXT), claimed_at);`);
   }
   migrate() {
     this.transaction(() => {
@@ -4248,7 +4250,7 @@ export class Store {
   }
   // Active claims for the operator, with the lease state that decides whether another claimant may take one over.
   claims() {
-    return this.db.prepare("SELECT c.*,a.priority FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active' ORDER BY +c.claimed_at").all().map(c=>({
+    return this.db.prepare("SELECT c.*,a.priority FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active' ORDER BY +c.claimed_at,c.rowid").all().map(c=>({
       request_id:c.request_id,claimant:c.claimant,subject:c.subject,claim_id:c.claim_id,epoch:c.epoch,claimed_at:c.claimed_at,last_activity_at:c.last_claim_activity_at??c.claimed_at,
       lease_expires_at:this.leaseExpiresAt(c),expired:this.leaseExpired(c),priority:c.priority,uncertain_deliveries:this.uncertainDeliveries(c.request_id)}));
   }
@@ -5223,6 +5225,17 @@ export class Store {
   deliveryAlertPublished(id) { this.db.prepare('UPDATE uncertain_delivery_alerts SET published_at=? WHERE notification_id=? AND published_at IS NULL').run(this.stamp(),id); }
   eventResult(subscriptionId,status) { this.db.prepare('UPDATE subscriptions SET last_event_2xx_at=CASE WHEN ? BETWEEN 200 AND 299 THEN ? ELSE last_event_2xx_at END,auth_failures=CASE WHEN ? IN (401,403) THEN auth_failures+1 ELSE 0 END WHERE id=?').run(status,this.stamp(),status,subscriptionId); }
   adopt(id,ownerToken) { return this.transaction(() => { const row=this.db.prepare('SELECT owner_hash FROM assignments WHERE request_id=?').get(id); if(!row) throw new Error('assignment not found'); if(row.owner_hash) throw new Error('request already owned'); this.db.prepare('UPDATE assignments SET owner_hash=? WHERE request_id=?').run(hash(ownerToken),id); return {request_id:id,adopted:true}; }); }
+  claimHistoryTime(worker,latest=false) {
+    return this.db.prepare(`SELECT claimed_at FROM claims WHERE CAST(worker AS TEXT)=? ORDER BY claimed_at ${latest?'DESC':'ASC'} LIMIT 1`).get(worker)?.claimed_at??null;
+  }
+  claimHistoryWorkers() {
+    // Seek past the previous binary-sorted worker rather than scan its claim rows.
+    const first=this.db.prepare('SELECT CAST(worker AS TEXT) worker FROM claims WHERE CAST(worker AS TEXT)>=? ORDER BY CAST(worker AS TEXT) LIMIT 1');
+    const next=this.db.prepare('SELECT CAST(worker AS TEXT) worker FROM claims WHERE CAST(worker AS TEXT)>? ORDER BY CAST(worker AS TEXT) LIMIT 1');
+    const workers=[];
+    for(let row=first.get('');row;row=next.get(row.worker)) workers.push(row.worker);
+    return workers;
+  }
   status({limits=this.limits,capacity=this.capacity}={}) {
     // Queued counts are live: rows past valid_until are reported as queued_expired, and protocol jobs past retention are
     // left out, never counted as queue, cap or throttle room.
@@ -5232,8 +5245,7 @@ export class Store {
     const allActive=this.activeSubscriptions();
     const active=allActive.filter(sub=>sub.worker==='dot');
     const oldest=this.db.prepare(`SELECT min(created_at) oldest FROM assignments WHERE target_worker='dot' AND status='queued' AND ${live(this.nowMs())} AND ${noPrClaimBlock('assignments')}`).get().oldest;
-    // claims_claimed_at serves this max(); it scanned every claim before (0.6-1.7 s per status call on the live bridge).
-    const lastClaim=this.db.prepare("SELECT max(claimed_at) last_claim FROM claims WHERE worker='dot'").get().last_claim;
+    const lastClaim=this.claimHistoryTime('dot',true);
     const uncertain=this.db.prepare("SELECT count(*) n FROM notifications WHERE state='uncertain' AND kind IN ('t3','watch','blocker','break','event')").get().n;
     const pause=this.db.prepare('SELECT paused_at,reason FROM operator_state WHERE id=1').get();
     const queuedByWorker=new Map(this.db.prepare(`WITH live_queue AS (
@@ -5259,7 +5271,7 @@ export class Store {
       oldest_unclaimed_request_id:first?.request_id??null
     });
     const dispatch={scope:legacyScope,...dispatchState(freeLanes,queuedByWorker.get('dot'))};
-    const workerNames=new Set([...this.workers.workers.keys(),...this.db.prepare('SELECT DISTINCT target_worker worker FROM assignments').all().map(r=>r.worker),...this.db.prepare('SELECT DISTINCT worker FROM claims NOT INDEXED').all().map(r=>r.worker)]);
+    const workerNames=new Set([...this.workers.workers.keys(),...this.db.prepare('SELECT DISTINCT target_worker worker FROM assignments').all().map(r=>r.worker),...this.claimHistoryWorkers()]);
     // Work remains eligible while waiting for a lane. Use the same snapshot for worker queue and push status.
     const statusNow=this.nowMs(), blocked=this.destinationBlockRecheck(), eligibleByWorker=new Map();
     const liveQueuedRows=this.queuedRows(blocked);
@@ -5324,7 +5336,7 @@ export class Store {
     // ever queued for the worker.
     const firsts=[this.db.prepare('SELECT min(at) first FROM lifecycle_events WHERE worker=?').get(worker)?.first,
       this.db.prepare('SELECT min(created_at) first FROM assignments WHERE target_worker=?').get(worker)?.first,
-      this.db.prepare('SELECT min(claimed_at) first FROM claims WHERE worker=?').get(worker)?.first]
+      this.claimHistoryTime(worker)]
       .map(at=>typeof at==='string'?Date.parse(at):NaN).filter(Number.isFinite);
     if(!firsts.length) return remember(0);
     const start=Math.max(windowStart,Math.min(...firsts));
