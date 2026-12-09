@@ -220,7 +220,12 @@ function failedCheck(id,error,issuer='dot-bridge') {
 
 function defaultEvidencePlan(repoName,repoDir,baseSha,scratchRoot,env) {
   const metadataCheckout=worktree(repoDir,baseSha,scratchRoot,env,'assignment-checks').dir;
-  const ids=availableChecks(repoName,metadataCheckout);
+  const invalidOwnerChecks=new Map(), ids=availableChecks(repoName,metadataCheckout,invalidOwnerChecks);
+  // Discovery keeps valid siblings usable, but verification cannot silently omit a configured check.
+  if(invalidOwnerChecks.size) {
+    const id=[...invalidOwnerChecks.keys()].sort()[0];
+    throw new Error(invalidOwnerChecks.get(id).reason);
+  }
   const checks=ids.map(id=>{
     const resolved=detectCheckWithOrigin(repoName,metadataCheckout,id);
     if(!resolved?.spec) throw new Error(`assignment check ${id} could not be resolved at ${baseSha}`);

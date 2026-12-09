@@ -10,7 +10,7 @@
 // preflight) and maps what they throw to typed reasons {code, field, message, fix}. It writes nothing to the store: the same
 // call serves `submit --dry-run` and the real submit, so a preview cannot disagree with the decision. The checks read the pinned
 // repository through the bridge mirror (a fetch may refresh that cache); that is the only side effect.
-import { submissionLimits, instructionBytes } from './submission-policy.mjs';
+import { submissionLimits, instructionBytes, malformedSubmissionBytes } from './submission-policy.mjs';
 import { decodeRequesterLocalContext, requesterLocalContextMarker, requesterLocalContextMaxBytes } from './requester-local-context.mjs';
 
 export const VERDICTS = Object.freeze(['admissible', 'clarify', 'reject', 'defer']);
@@ -71,6 +71,7 @@ const rules = [
   [/^background_capacity_full$/, () => ({ verdict: 'defer', code: 'background_capacity_full', field: 'priority', message: 'background lane is full', fix: 'wait for background work to drain', retry: true })],
   [/^invalid (assignment|delivery|max_queued|review|background|allow_main|exclude_sensitive|required_capabilities|execution|sensitive scope override|dry_run|queue_anyway|\w+)\b/, m => ({ verdict: 'reject', code: 'invalid_schema', field: m[1].replace(/ /g, '_'), message: m.input, fix: `correct ${m[1]} (see docs/usage.md, Submit)` })],
   [/^unknown sensitive scope override/, m => ({ verdict: 'reject', code: 'unknown_override', field: 'sensitive_scope_override', message: m.input, fix: 'use an exception id from the submission policy' })],
+  [/^structured assignment brief must be text$/, () => invalidFieldReason('brief')],
   [/^(?:structured assignment requires|scope_text)/, m => ({ verdict: 'reject', code: 'invalid_schema', field: 'assignment', message: m.input, fix: 'give objective and stop_rule, or a plain brief' })],
 ];
 
@@ -140,6 +141,10 @@ function safeRepositoryPaths(value=[]) {
 const TEXT_FIELDS = ['brief', 'expected_output', 'execution_scope', 'scope_text'];
 const LIST_FIELDS = ['scope_paths', 'output_paths', 'scope_excluded', 'inputs'];
 const listOf = value => (Array.isArray(value) ? value : []);
+function invalidFieldReason(field) {
+  const list = LIST_FIELDS.includes(field);
+  return { verdict: 'reject', code: 'invalid_field', field, message: `${field} must be ${list ? 'a list' : 'text'}`, fix: `send ${field} as ${list ? 'a JSON array' : 'a string'} and submit again` };
+}
 function malformedFields(r) {
   if (!r || typeof r !== 'object') return [];
   return [
@@ -162,7 +167,7 @@ export function accountBytes(submitted, expanded, {privateOwnerProse=false}={}) 
   const a=measure(submitted),b=measure(expanded);
   submitted=a.r;expanded=b.r;
   const invalid = [...new Set([...malformedFields(submitted), ...malformedFields(expanded)])];
-  if (invalid.length) return { brief: null, instructions: null, after_expansion: null, limits: { ...submissionLimits }, over_by: null, invalid_fields: invalid };
+  if (invalid.length) return malformedSubmissionBytes(invalid);
   const sub ={ brief: bytes(submitted?.brief), instructions: submitted ? instructionBytes({ ...submitted, brief: submitted.brief ?? '', expected_output: submitted.expected_output ?? '' }) : 0 };
   const after = expanded ? { brief: bytes(expanded.brief), instructions: instructionBytes(expanded) } : null;
   const eff = after ?? sub;
@@ -232,10 +237,7 @@ export async function compileWorkOrder(request, deps) {
     if (request.maxQueued != null && capQueued >= request.maxQueued && !reasons.some(r => r.code === 'queue_depth')) reasons.push({ verdict: 'defer', code: 'queue_full', field: 'max_queued', message: `worker queue is full (${capQueued} queued, in-flight cap ${request.maxQueued})`, fix: 'wait for queued work to drain, or use --refuse-defer to leave it unsubmitted', retry: true });
   }
   // A malformed field cannot be counted or admitted: a typed rejection, not a crash or a success-shaped count.
-  for (const field of new Set([...malformedFields(payload), ...malformedFields(expanded)])) {
-    const list = LIST_FIELDS.includes(field);
-    reasons.push({ verdict: 'reject', code: 'invalid_field', field, message: `${field} must be ${list ? 'a list' : 'text'}`, fix: `send ${field} as ${list ? 'a JSON array' : 'a string'} and submit again` });
-  }
+  for (const field of new Set([...malformedFields(payload), ...malformedFields(expanded)])) reasons.push(invalidFieldReason(field));
   const verdict = strongest(reasons);
   if (verdict === 'defer') retryAfter = deps.retryAfterSeconds?.(request) ?? 300;
   const effective = expanded ?? payload;
@@ -248,7 +250,7 @@ export async function compileWorkOrder(request, deps) {
   const result = {
     verdict,
     reasons: reasons.map(publicReason),
-    bytes: accountBytes(payload, expanded,{privateOwnerProse:request.privateOwnerProse===true}),
+    bytes: (refusal?.code==='invalid_field'&&refusal.field==='brief' ? refusal.bytes : null) ?? accountBytes(payload, expanded,{privateOwnerProse:request.privateOwnerProse===true}),
     normalized_scope: effective ? {
       ...Object.fromEntries([['scope_paths',effective.scope_paths??[]],['output_paths',effective.output_paths??[]],['scope_excluded',effective.scope_excluded??[]]].map(([name,value])=>{const shaped=safeRepositoryPaths(value);return [name,shaped.paths]})),
       scope_path_count:listOf(effective.scope_paths).length,output_path_count:listOf(effective.output_paths).length,scope_excluded_count:listOf(effective.scope_excluded).length,

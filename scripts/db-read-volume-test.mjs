@@ -6,6 +6,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../src/store.mjs';
+import { lifecycleMetrics } from '../src/lifecycle.mjs';
 import { parseWorkers } from '../src/workers.mjs';
 import { statusEvidence, EVIDENCE_LOOKBACK } from '../src/status-evidence.mjs';
 
@@ -17,12 +18,12 @@ const payload = id => ({ schema_version: 1, request_id: id, brief: `read volume 
 const pass = message => console.log(`PASS ${message}`);
 
 // The statements one call runs, each with its query plan.
-function plansOf(store, call) {
+function plansOf(store, call, include = () => true) {
   const seen = [];
   const prepare = store.db.prepare.bind(store.db);
   store.db.prepare = sql => { seen.push(sql); return prepare(sql); };
   try { call(); } finally { store.db.prepare = prepare; }
-  return seen.map(sql => {
+  return seen.filter(include).map(sql => {
     const marks = (sql.match(/\?/g) ?? []).length;
     return { sql: sql.replace(/\s+/g, ' '), plan: prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...Array(marks).fill(null)).map(row => row.detail) };
   });
@@ -97,6 +98,33 @@ try {
   assert.deepEqual(fullScans(find(finish, 'result superseded question').plan), [], 'finish() scans no whole table');
   s.db.close();
   pass('due(), get(), status() and finish() use indexes: no whole-table scan of assignments, notifications, progress or reports');
+
+  const metrics = open('lifecycle-metrics-plans');
+  const metricStart = now;
+  try {
+    metrics.submit({ ...payload('kind-history'), task_kind: 'fixture' }, { mode: 'none' }, null, 'owner');
+    metrics.submit(payload('queue-history'), { mode: 'none' }, null, 'owner');
+    const addEvent = metrics.db.prepare("INSERT INTO lifecycle_events(request_id,type,at,actor,source,reason) VALUES(?,?,?,'owner','live',?)");
+    addEvent.run('kind-history', 'working', metrics.stamp(), null);
+    addEvent.run('kind-history', 'completed', metrics.stamp(), 'outcome=completed');
+    addEvent.run('kind-history', 'check_passed', metrics.stamp(), null);
+    addEvent.run('missing-history', 'completed', metrics.stamp(), 'outcome=completed');
+    now += 1000;
+    let report;
+    const evidence = plansOf(metrics, () => { report = lifecycleMetrics(metrics, { since: new Date(metricStart).toISOString() }); },
+      sql => sql.includes('SELECT e.*') || sql.includes('FROM json_each(?) ids'));
+    const timeline = find(evidence, 'SELECT e.* FROM lifecycle_events e');
+    assert(!timeline.plan.some(p => /\bassignments\b|\ba USING INDEX\b/.test(p)), 'metrics timeline does not read assignments');
+    const kinds = find(evidence, 'FROM json_each(?) ids LEFT JOIN assignments a');
+    assert(kinds.plan.some(p => /SEARCH a USING .*INDEX .*\(request_id=\?\)/.test(p)), 'metrics seeks each relevant assignment by request_id');
+    assert.equal(report.throughput.by_kind['fixture/normal'].value, 1, 'legacy payload kind is preserved');
+    assert.equal(report.by_kind['fixture/normal'].checks.passed.value, 1, 'the same kind covers checks and completions');
+    assert.equal(report.throughput.by_kind['unknown/normal'].value, 1, 'an event with no assignment retains its fallback kind');
+  } finally {
+    now = metricStart;
+    metrics.db.close();
+  }
+  pass('metrics reads kind only for windowed check/completion jobs and preserves legacy and missing kinds');
 
   const initialTime = now;
   const workers = parseWorkers({ workers: {

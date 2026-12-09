@@ -10,14 +10,17 @@ import {verifySealedResult} from '../src/integrator.mjs';
 const fixtureParent=path.join(os.homedir(),'.tmp/dalan-integrator');
 fs.mkdirSync(fixtureParent,{recursive:true});
 const root=fs.mkdtempSync(path.join(fixtureParent,'check-input-'));
-async function scenario(name,files,changed,expected) {
+async function verify(name,files,changed) {
  const repo=path.join(root,name);fs.mkdirSync(repo);
  const git=(...args)=>execFileSync('git',['-C',repo,'-c','user.name=test','-c','user.email=test@example.invalid',...args],{encoding:'utf8'}).trim();
  git('init','-q','-b','main');for(const [f,v] of Object.entries(files))fs.writeFileSync(path.join(repo,f),v);git('add','.');git('commit','-qm','base');const base=git('rev-parse','HEAD');
  for(const [f,v] of Object.entries(changed))fs.writeFileSync(path.join(repo,f),v);git('add','.');const patch=Buffer.from(git('diff','--cached','--binary')+'\n');git('reset','--hard','-q');
- const store=new Store(':memory:');try {const result=await verifySealedResult({store,repoDir:repo,targetBaseRef:base,scratchRoot:root,sealedResult:{request_id:name,assignment:{execution_scope:'implementation',inputs:[{github_repo:'example/repo',base_sha:base}]},patch,patch_sha256:createHash('sha256').update(patch).digest('hex'),patch_base_sha:base}});
- assert.equal(result.status,'owner_approval_required');assert.match(result.verification.error,/patch changes how it is checked/);assert.deepEqual(result.verification.checks[0].changed_inputs,expected);assert.equal(result.verification_recorded,true);
+ const store=new Store(':memory:');try {return await verifySealedResult({store,repoDir:repo,targetBaseRef:base,scratchRoot:root,sealedResult:{request_id:name,assignment:{execution_scope:'implementation',inputs:[{github_repo:'example/repo',base_sha:base}]},patch,patch_sha256:createHash('sha256').update(patch).digest('hex'),patch_base_sha:base}});
  } finally {store.db.close();}
+}
+async function scenario(name,files,changed,expected) {
+ const result=await verify(name,files,changed);
+ assert.equal(result.status,'owner_approval_required');assert.match(result.verification.error,/patch changes how it is checked/);assert.deepEqual(result.verification.checks[0].changed_inputs,expected);assert.equal(result.verification_recorded,true);
 }
 test('changed pinned runner requires owner approval',()=>scenario('runner',{'.dot-bridge.json':JSON.stringify({checks:{trusted:{argv:['/runtime/node','runner.mjs']}}}),'runner.mjs':'process.exit(1)\n'},{'runner.mjs':'process.exit(0)\n'},['runner.mjs']));
 test('changed npm test and lifecycle hooks require owner approval',()=>scenario('npm',{'package.json':JSON.stringify({scripts:{test:'node test.js',pretest:'node pre.js'}}),'test.js':'', 'pre.js':''},{'package.json':JSON.stringify({scripts:{test:'true',pretest:'true'}})},['package.json']));
@@ -37,3 +40,20 @@ for(const [name,files,changed] of [
  ['go',{'go.mod':'module example.invalid/fixture\n'},{'go.mod':'module example.invalid/changed\n'}],
  ['make',{'Makefile':'test:\n\ttrue\n'},{'Makefile':'test:\n\tfalse\n'}],
 ]) test(`derived ${name} check cannot trust changed metadata`,()=>scenario(`derived-${name}`,files,changed,Object.keys(changed)));
+
+test('a malformed configured check fails integration planning instead of disappearing',async()=>{
+ const checksFile=path.join(root,'fixture-checks.json'),saved=process.env.DALAN_CHECKS_FILE;
+ fs.writeFileSync(checksFile,JSON.stringify({'example/repo':{checks:{broken:{argv:['true'],timeout_ms:'fixture-value'}}}}),{mode:0o600});
+ process.env.DALAN_CHECKS_FILE=checksFile;
+ try {
+  // The runner change stops the old plan at owner approval, not at a real host check.
+  const result=await verify('invalid-owner-check',{'.dalan.json':JSON.stringify({checks:{trusted:{argv:['node','runner.mjs']}}}),'runner.mjs':'void 0;\n'},{'runner.mjs':'void 1;\n'});
+  assert.equal(result.status,'failed');
+  assert.equal(result.verification_recorded,true);
+  assert.equal(result.verification.checks[0].status,'failed');
+  assert.match(result.verification.error,/^owner_check_invalid: check "broken" is invalid; review timeout_ms/);
+  assert.doesNotMatch(result.verification.error,/fixture-value/);
+ } finally {
+  if(saved===undefined) delete process.env.DALAN_CHECKS_FILE; else process.env.DALAN_CHECKS_FILE=saved;
+ }
+});

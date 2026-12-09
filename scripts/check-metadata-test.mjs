@@ -196,6 +196,70 @@ try {
     }
   });
 
+  await test('finish refuses a selected invalid check without substituting default', async () => {
+    const checkHome=fs.mkdtempSync(path.join(home,'finish-invalid-'));
+    const config=path.join(checkHome,'.config','dalan');
+    fs.mkdirSync(config,{recursive:true});
+    const checksFile=path.join(config,'checks.json'), savedHome=process.env.HOME, savedChecks=process.env.DALAN_CHECKS_FILE;
+    process.env.HOME=checkHome; process.env.DALAN_CHECKS_FILE=checksFile;
+    try {
+      const repo='fixture/finish-invalid';
+      const budget={cpu_ms:100,wall_ms:1000,memory_bytes:134217728,processes:16,disk_write_bytes:1048576,output_bytes:1024};
+      const good={argv:['true'],host_budget:budget};
+      const template={argv:['node','--test','{test_files}'],test_path_globs:['*.test.mjs'],host_budget:budget};
+      const dir=fixture({'example.test.mjs':'','README.md':''});
+      const write=checks=>fs.writeFileSync(checksFile,JSON.stringify({[repo]:{checks}}),{mode:0o600});
+      write({default:good,lint:good,tests:{...template,host_budget:{...budget,cpu_ms:0}}});
+      fs.writeFileSync(path.join(config,'host-check-allowlist.json'),JSON.stringify({
+        version:1,checks:['default','lint'].map(check_id=>({repo,check_id})),
+      }),{mode:0o600});
+      assert.equal(hostCheckAuthorization(repo,'lint').spec?.id,'lint');
+      const early=hostCheckAuthorization(repo,'tests').refusal;
+      assert.match(early,/^host_check_not_allowlisted:/);
+
+      const calls=[],events=[];
+      const input={github_repo:repo,base_sha:'a'.repeat(40)};
+      const ws={
+        store:{
+          get:()=>({status:'claimed',execution:'host',assignment:{execution_scope:'implementation',inputs:[input]}}),
+          db:{prepare:()=>({get:()=>undefined})},
+          transaction:fn=>fn(),
+          assertClaim:()=>{},
+          lifecycle:(_id,type,_actor,reason)=>events.push([type,reason]),
+        },
+        checkEffects:new Map(),activeChecks:new Set(),autoChecked:new Set(),
+        ensure:()=>({dir,input}),diff:()=>({paths:['example.test.mjs'],sha256:'fixture-diff'}),
+        diffFilter:()=>null,diffScope:()=>null,finishCheckChoice:Workspace.prototype.finishCheckChoice,
+        check:(_id,_claim,_subject,id)=>{
+          calls.push(id);
+          return id==='tests'?{status:'capability_not_available',reason:early}:{status:'completed',check_run_id:'unexpected-default'};
+        },
+      };
+      assert.equal(await Workspace.prototype.checkBeforeFinish.call(ws,'request','claim','owner'),null);
+      assert.deepEqual(calls,['tests'],'an earlier allowlist refusal does not invite a substitute');
+      assert.deepEqual(events,[['check_skipped','tests: '+early]]);
+
+      for(const globs of [Array(17).fill('*.test.mjs'),['[unsupported]']]) {
+        const malformed={...template,test_path_globs:globs};
+        write({default:good,lint:good,tests:malformed});
+        const invalid=new Map();
+        assert.equal(Workspace.prototype.finishCheckChoice(repo,dir,['example.test.mjs'],invalid),'tests');
+        assert.match(invalid.get('tests').reason,/^owner_check_invalid: check "tests" is invalid; review test_path_globs/);
+        assert.deepEqual(invalid.get('tests').test_path_globs,[],'never use malformed or over-budget globs');
+        assert.equal(Workspace.prototype.finishCheckChoice(repo,dir,['README.md']),'default');
+        calls.length=0;events.length=0;ws.autoChecked.clear();
+        assert.equal(await Workspace.prototype.checkBeforeFinish.call(ws,'request','claim','owner'),null);
+        assert.deepEqual(calls,['tests']);
+        assert.deepEqual(events,[['check_skipped','tests: '+early]]);
+        write({default:good,lint:good,tests:malformed,'z-explicit':template});
+        assert.equal(Workspace.prototype.finishCheckChoice(repo,dir,['example.test.mjs']),'z-explicit','unresolved metadata does not hide a valid explicit match');
+      }
+    } finally {
+      if(savedHome===undefined) delete process.env.HOME; else process.env.HOME=savedHome;
+      if(savedChecks===undefined) delete process.env.DALAN_CHECKS_FILE; else process.env.DALAN_CHECKS_FILE=savedChecks;
+    }
+  });
+
   // Regression-test rule: positives (refused).
   const impl=(expected_output,scope_paths)=>({execution_scope:'implementation',expected_output,scope_paths});
   for(const text of ['A patch with a regression test','Add regression tests.','patch + Regression-Test','Write a failing regression test first, then fix'])

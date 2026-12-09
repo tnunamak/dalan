@@ -13,6 +13,7 @@ import { assertRequesterLocalContextPath, decodeRequesterLocalContext, requester
 
 const infrastructureError=message=>Object.assign(new Error(message),{code:'DOT_BRIDGE_INFRASTRUCTURE'});
 export const submissionLimits = Object.freeze({brief:16384,instructions:24576,note:4096,notes:16384});
+export const malformedSubmissionBytes=invalid_fields=>({brief:null,instructions:null,after_expansion:null,limits:{...submissionLimits},over_by:null,invalid_fields});
 function bytes(value) { return Buffer.byteLength(value,'utf8'); }
 // What the worker is told besides the brief: the instruction total that submissionLimits.instructions caps.
 export const instructionBytes=r=>bytes(r.brief)+bytes(r.expected_output)+bytes(r.execution_scope||'')+bytes(typeof r.scope_text==='string'?r.scope_text:'')+bytes((r.scope_paths||[]).join('\n'))+bytes((Array.isArray(r.output_paths)?r.output_paths:[]).join('\n'));
@@ -127,6 +128,8 @@ export function renderAssignment(assignment) {
   const outs=Array.isArray(assignment.output_paths)&&assignment.output_paths.length&&assignment.output_paths.every(p=>typeof p==='string')?`\n\n${outputBlock(assignment.output_paths)}`:'';
   const requesterBrief=requesterBriefByRenderedAssignment.has(assignment)
     ?requesterBriefByRenderedAssignment.get(assignment):assignment.brief;
+  if(requesterBrief!==undefined&&typeof requesterBrief!=='string')
+    throw Object.assign(new Error('structured assignment brief must be text'),{code:'invalid_field',field:'brief',bytes:malformedSubmissionBytes(['brief'])});
   const rendered={...assignment,brief:`Objective:\n${assignment.objective}\n\nExact inputs:\n${revisions}\n\n${defaultsToRepository?'Requested scope: pinned repository, subject to read exclusions':`Read allow-list:\n${scope.length?scope.join('\n'):'No repository scope'}`}${outs}\n\nExpected output:\n${assignment.expected_output}\n\nStop rule:\n${assignment.stop_rule}`};
   if(typeof requesterBrief==='string'&&requesterBrief.length) rendered.brief+=`\n\nRequester brief:\n${requesterBrief}`;
   requesterBriefByRenderedAssignment.set(rendered,requesterBrief);

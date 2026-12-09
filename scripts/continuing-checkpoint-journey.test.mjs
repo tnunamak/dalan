@@ -1,10 +1,12 @@
 import { requesterLocalContextMarker } from '../src/requester-local-context.mjs';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Store } from '../src/store.mjs';
+import { migrateWorkRecovery } from '../src/work-recovery.mjs';
 import { LEGACY_PROFILE } from "../src/workers.mjs";
 
 test('ordinary work has a current-claim recovery view, never inferred from a heartbeat',t=>{
@@ -28,17 +30,22 @@ function continuationLeaseFixture(t,id) {
     expected_output:'One result',execution_scope:'read-only'},{mode:'none'},null,'fixture owner');
   let grant=store.claim(id,'first fixture run');
   const progress=note=>store.progress(id,grant.claim_id,note);
+  const deadline=()=>Date.parse(store.get(id).claim.lease_expires_at);
   return {
     progress,
+    marker:()=>store.db.prepare('SELECT claim_id FROM claim_progress_dedup WHERE request_id=?').get(id)?.claim_id??null,
+    claimId:()=>grant.claim_id,
+    finish:()=>store.finish(id,grant.claim_id,'completed','Fixture complete','Fixture result'),
+    cancel:()=>store.cancel(id,'fixture cancellation'),
+    abandon:()=>store.abandon(id),
+    resume:()=>{grant=store.resume(id);},
     checkpoint:(key,summary)=>progress('CHECKPOINT v1: '+JSON.stringify({key,summary,artifact_ids:[]})),
-    deadline:()=>Date.parse(store.get(id).claim.lease_expires_at),
+    deadline,
     advance:ms=>{now+=ms;},
     recorded:()=>store.db.prepare('SELECT note FROM progress WHERE request_id=? ORDER BY id').all(id).map(row=>row.note),
-    regrant:()=>{
-      now=Date.parse(store.get(id).claim.lease_expires_at)+1;
-      store.sweepStaleLeases();
-      grant=store.claim(id,'second fixture run');
-    },
+    expire:()=>{now=deadline()+1;},
+    sweepExpired:()=>store.sweepStaleLeases(),
+    regrant:()=>{grant=store.claim(id,'second fixture run');},
   };
 }
 
@@ -80,11 +87,71 @@ test('ordinary progress repeats remain observations across blank and dispatch no
   f.progress('Reviewed fixture B.');
   assert.ok(f.deadline()>firstDeadline,'different ordinary progress still renews');
   assert.equal(f.recorded().length,6,'all original observations remain in the progress log');
+  assert.equal(f.marker(),f.claimId());
+  f.expire();
+  assert.deepEqual(f.sweepExpired(),['fixture_repeat_progress_lease']);
+  assert.equal(f.marker(),null,'an expired lease leaves no repeat marker when swept');
   f.regrant();
+  assert.equal(f.marker(),null,'a new claim has not posted any progress yet');
   const secondClaimDeadline=f.deadline();
   f.advance(30_000);
   f.progress('Reviewed fixture B.');
   assert.ok(f.deadline()>secondClaimDeadline,'repeat marker does not carry into a new claim');
+  assert.equal(f.marker(),f.claimId());
+});
+
+for(const terminal of ['finish','cancel','abandon']) {
+  test(`a claim's repeat marker is removed on ${terminal}`,t=>{
+    const f=continuationLeaseFixture(t,`fixture_repeat_progress_${terminal}`);
+    const note='Reviewed the fixture.';
+    f.progress(note);
+    assert.equal(f.marker(),f.claimId());
+    f[terminal]();
+    assert.equal(f.marker(),null);
+    assert.deepEqual(f.recorded(),[note],'repeat-marker removal leaves the progress history alone');
+  });
+}
+
+test('resuming a claim removes the old repeat marker before the new claim writes',t=>{
+  const f=continuationLeaseFixture(t,'fixture_repeat_progress_resume');
+  const priorClaim=f.claimId(),note='Reviewed the fixture.';
+  f.progress(note);
+  assert.equal(f.marker(),priorClaim);
+  assert.throws(f.resume,/claim_busy/);
+  assert.equal(f.marker(),priorClaim,'a refused resume leaves current progress alone');
+  f.expire();
+  f.resume();
+  assert.notEqual(f.claimId(),priorClaim);
+  assert.equal(f.marker(),null);
+  const resumedDeadline=f.deadline();
+  f.advance(30_000);
+  f.progress(note);
+  assert.equal(f.marker(),f.claimId());
+  assert.ok(f.deadline()>resumedDeadline,'the same note counts on the new claim');
+});
+
+test('recovery migration prunes old markers and keeps the live claim fingerprint',t=>{
+  const db=new DatabaseSync(':memory:');
+  t.after(()=>db.close());
+  db.exec(`CREATE TABLE assignments(request_id TEXT PRIMARY KEY,status TEXT NOT NULL);
+    CREATE TABLE claims(request_id TEXT PRIMARY KEY REFERENCES assignments(request_id),claim_id TEXT NOT NULL,state TEXT NOT NULL);
+    INSERT INTO assignments VALUES ('live','claimed'),('rotated','claimed'),('released','queued'),
+      ('done','finished'),('cancelled','cancelled'),('no_claim','queued');
+    INSERT INTO claims VALUES ('live','claim_current','active'),('rotated','claim_current_rotation','active'),
+      ('released','claim_released','abandoned'),('done','claim_done','active'),('cancelled','claim_cancelled','active');
+    CREATE TABLE claim_progress_dedup(
+      request_id TEXT PRIMARY KEY REFERENCES assignments(request_id) ON DELETE CASCADE,
+      claim_id TEXT NOT NULL,note_digest TEXT NOT NULL
+    );
+    INSERT INTO claim_progress_dedup VALUES ('live','claim_current','current digest'),
+      ('rotated','claim_old_rotation','old digest'),('released','claim_released','old digest'),
+      ('done','claim_done','old digest'),('cancelled','claim_cancelled','old digest'),('no_claim','claim_missing','old digest');`);
+  migrateWorkRecovery(db);
+  const markers=()=>db.prepare('SELECT request_id,claim_id,note_digest FROM claim_progress_dedup ORDER BY request_id').all()
+    .map(row=>[row.request_id,row.claim_id,row.note_digest]);
+  assert.deepEqual(markers(),[['live','claim_current','current digest']]);
+  migrateWorkRecovery(db);
+  assert.deepEqual(markers(),[['live','claim_current','current digest']],'opening again does not clear live progress');
 });
 
 test('expired-host recovery carries only the accepted checkpoint and keeps original result separate',t=>{
