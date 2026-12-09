@@ -15,7 +15,8 @@ export function hostCheckAuthorization(repo, checkId, expectedSpec = null, assig
     'host_check_not_allowlisted: allow (repo, named) to run requester-declared checks' :
     'host_check_not_allowlisted: owner allowlist does not permit this repository/check pair' };
   let spec;
-  try { spec = ownerCheck(repo, named?'default':checkId); } catch { return { refusal: 'host_check_owner_definition_unavailable: owner check configuration is invalid or unavailable' }; }
+  try { spec = ownerCheck(repo, named?'default':checkId); }
+  catch (error) { return { refusal: error?.code === 'owner_check_invalid' ? error.message : 'host_check_owner_definition_unavailable: owner check configuration is invalid or unavailable' }; }
   if (!spec) return { refusal: 'host_check_owner_definition_required: this check has no current owner-configured definition' };
   if (!spec.host_budget) return { refusal: 'host_budget_missing: declare host_budget in owner configuration' };
   try { parseHostBudget(spec.host_budget); } catch { return { refusal: 'host_budget_missing: declare a valid host_budget in owner configuration' }; }
