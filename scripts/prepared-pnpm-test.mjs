@@ -89,6 +89,41 @@ const lockText = (importers = ['.', 'packages/w1']) => `lockfileVersion: '9.0'\n
 const reasonOf = (files) => pnpmUnsupportedReason(name => files[name] === undefined ? null : Buffer.from(files[name]));
 const base = (extra = {}) => ({ 'pnpm-lock.yaml': lockText(), 'package.json': JSON.stringify({ packageManager: 'pnpm@12.0.0' }), 'pnpm-workspace.yaml': 'packages:\n  - "packages/*"\n', ...extra });
 
+
+test('metadata readers refuse YAML features outside the supported literal format', () => {
+  const reason = /YAML anchors, aliases, tags, explicit keys and block scalars are unsupported/;
+  const neutral = [
+    '? color\n: blue', // explicit key
+    '&label color: blue', 'color: &label blue', // anchor at key and value
+    '*label: blue', 'color: *label', // alias at key and value
+    '!!str color: blue', 'color: !!str blue', // tag at key and value
+    'colors:\n  - &label blue', 'colors:\n  - *label', 'colors:\n  - !!str blue',
+    'color: |\n  blue', 'color: >-2\n  blue',
+    'colors: [blue, &label green]', 'colors: {"first":*label}', 'colors: {"first"\n  :*label}', 'colors: {? first: blue}',
+  ];
+  for (const yaml of neutral) {
+    assert.match(parseLock(lockText() + '\n' + yaml + '\n').error, reason, yaml);
+    assert.match(workspaceYamlReason(yaml + '\n'), reason, yaml);
+    assert.match(reasonOf(base({ 'pnpm-workspace.yaml': yaml + '\n' })), reason, yaml);
+  }
+  assert.match(parseLock('---\ncolor: &label blue\n---\n' + lockText()).error, reason, 'the lock guard covers both documents');
+});
+test('workspace metadata requires an unindented mapping before indented content', () => {
+  const reason = /must start with an unindented mapping key/;
+  for (const yaml of ['  packages:\n    - packages/*\n', '# comment\n\n  shade: blue\npackages:\n  - packages/*\n',
+    '---\n  packages:\n    - packages/*\n', '- packages/*\n', 'packages: []\n---\n  shade: blue\n']) {
+    assert.match(workspaceYamlReason(yaml), reason, yaml);
+    assert.match(reasonOf(base({ 'pnpm-workspace.yaml': yaml })), reason, yaml);
+  }
+});
+test('metadata readers keep plain globs, quoted stars and literal indicator characters', () => {
+  const yaml = "# comment: &literal\n---\npackages:\n  - packages/*\n  - '*'\n  - 'packages/!color'\npublicHoistPattern: ['*', \"? * & ! | >\", 'it''s *'] # *literal\n";
+  const lock = lockText().replaceAll('specifier: 1.0.0', "specifier: '*'");
+  assert.equal(workspaceYamlReason(yaml), null);
+  assert.deepEqual(parseLock(lock).importers, ['.', 'packages/w1']);
+  assert.equal(reasonOf(base({ 'pnpm-lock.yaml': lock, 'pnpm-workspace.yaml': yaml })), null);
+});
+
 test('lock parser: importers come from the project document of a two-document lock', () => {
   const two = `---\nlockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    packageManagerDependencies:\n      pnpm:\n        specifier: 12.0.0\n        version: 12.0.0\n\n---\n${lockText(['.', 'apps/site', "'packages/q'"])}`;
   assert.deepEqual(parseLock(two).importers, ['.', 'apps/site', 'packages/q']);

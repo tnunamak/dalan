@@ -31,13 +31,57 @@ function workspaceSetting(line) {
 // These readers match literal text. A YAML double-quoted escape (`"tar\u0062all"`) is decoded by pnpm but not by them, so a
 // backslash anywhere in the lock or pnpm-workspace.yaml fails closed; pnpm itself never writes one.
 const YAML_ESCAPE_REASON = 'escape sequences in pnpm-lock.yaml or pnpm-workspace.yaml are unsupported';
+// Inspect token starts, not characters inside a quoted string, comment or plain scalar (such as packages/*).
+// Apply the same narrow guard to the block layout and the inline collections in pnpm's output.
+const YAML_FEATURE_REASON = 'a YAML shape this reader does not understand: YAML anchors, aliases, tags, explicit keys and block scalars are unsupported';
+function yamlFeatureReason(text) {
+  if (text.includes('\\')) return YAML_ESCAPE_REASON;
+  let flowDepth = 0, jsonKey = false;
+  for (const rawLine of text.split(/\r\n?|\n/)) {
+    const line = rawLine.replace(/^\uFEFF/, '').replace(/^---(?=\s|$)/, '');
+    let nodeStart = true;
+    if (!flowDepth) jsonKey = false;
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i], next = line[i + 1] ?? '';
+      if (/\s/.test(ch)) continue;
+      if (ch === '#' && (nodeStart || /\s/.test(line[i - 1] ?? ''))) break;
+      if (nodeStart) {
+        const separated = !next || /\s/.test(next);
+        if ('&*!|>'.includes(ch) || ch === '?' && (separated || flowDepth && /[\[\]{},]/.test(next))) return YAML_FEATURE_REASON;
+        if (ch === '-' && separated) continue;
+        if (ch === "'" || ch === '"') {
+          while (++i < line.length) {
+            if (line[i] !== ch) continue;
+            if (ch === "'" && line[i + 1] === "'") { i++; continue; }
+            break;
+          }
+          if (i === line.length) return 'a YAML shape this reader does not understand: multiline quoted scalars are unsupported';
+          nodeStart = false; jsonKey = true; continue;
+        }
+        if (ch === '{' || ch === '[') { flowDepth++; jsonKey = false; continue; }
+      }
+      if (flowDepth && (ch === '}' || ch === ']')) { flowDepth--; nodeStart = false; jsonKey = true; continue; }
+      if (ch === ':' && (!next || /\s/.test(next) || flowDepth && (jsonKey || /[\[\]{},]/.test(next))) ||
+          flowDepth && ch === ',') {
+        nodeStart = true; jsonKey = false; continue;
+      }
+      nodeStart = false; jsonKey = false;
+    }
+  }
+  return null;
+}
 export function workspaceYamlReason(yaml) {
-  if (String(yaml).includes('\\')) return YAML_ESCAPE_REASON;
-  let current, permission;
+  const text = String(yaml), feature = yamlFeatureReason(text);
+  if (feature) return feature;
+  let current, permission, hasRoot = false;
   const permissionKeys = new Set();
-  for (const line of String(yaml).split(/\r?\n/)) {
-    if (/^\s*(#|$)/.test(line) || /^---\s*$/.test(line)) continue;
+  for (const line of text.split(/\r?\n/)) {
+    if (/^\s*(#|$)/.test(line)) continue;
+    if (/^---\s*$/.test(line)) {
+      current = permission = undefined; hasRoot = false; permissionKeys.clear(); continue;
+    }
     if (/^[ \t]/.test(line) || /^-(\s|$)/.test(line)) {
+      if (!hasRoot) return 'pnpm-workspace.yaml must start with an unindented mapping key';
       if (current !== 'permissions') continue;
       const owner = /^ {2}\S/.test(line) ? mapping(line.slice(2)) : null;
       if (owner && PACKAGE_NAME.test(owner[0]) && !owner[1] && !permissionKeys.has(owner[0])) {
@@ -53,6 +97,7 @@ export function workspaceYamlReason(yaml) {
     }
     const setting = workspaceSetting(line);
     if (!setting) return 'pnpm-workspace.yaml has a shape this reader does not understand';
+    hasRoot = true;
     const [key, value] = setting;
     if (!WORKSPACE_KEYS.has(key)) return 'pnpm-workspace.yaml sets ' + key + ', which is unsupported';
     if ((key === 'verifyDepsBeforeRun' || key === 'preferWorkspacePackages') && !/^(true|false)$/.test(value) ||
@@ -124,8 +169,9 @@ function requireArchive(archives, value, knownName = null) {
 // Only pnpm's explicit v9 forms are accepted: importer specifiers are relative to the importer; versions,
 // overrides, package/resolution and snapshot references are relative to the repository. Unknown local forms refuse.
 export function parseLock(lockText) {
-  const text = String(lockText).replace(/\r\n/g, '\n'), divider = text.lastIndexOf('\n---\n');
-  if (text.includes('\\')) return { error: YAML_ESCAPE_REASON };
+  const raw = String(lockText), feature = yamlFeatureReason(raw);
+  if (feature) return { error: feature };
+  const text = raw.replace(/\r\n/g, '\n'), divider = text.lastIndexOf('\n---\n');
   const environment = divider < 0 ? '' : text.slice(0, divider);
   const lines = text.slice(divider + 1).split('\n');
   const version = lines.find(line => /^lockfileVersion:/.test(line));
@@ -349,15 +395,16 @@ function inspectPnpm(read) {
   const importers = new Set(parsed.importers);
   if (!importers.has('.')) return { unsupported: 'the pnpm lock has no root importer' };
   for (const name of importers) if (name !== '.' && !safeImporter(name)) return { unsupported: 'an importer path is unsupported' };
-  const workspaceYaml = read('pnpm-workspace.yaml'), yaml = workspaceYaml?.toString('utf8') ?? '', globs = workspaceGlobs(yaml);
+  const workspaceYaml = read('pnpm-workspace.yaml'), yaml = workspaceYaml?.toString('utf8') ?? '';
+  const yamlReason = workspaceYamlReason(yaml);
+  if (yamlReason) return { unsupported: yamlReason };
+  const globs = workspaceGlobs(yaml);
   for (const link of parsed.links) {
     const target = link.kind === 'link' && !path.posix.isAbsolute(link.target) && !link.target.includes('\\')
       ? path.posix.normalize(path.posix.join(link.importer, link.target)) : null;
     if (!target || !(importers.has(target) || (safeImporter(target) && inWorkspaceGlobs(globs, target)))) return { unsupported: 'link or file dependencies that are not workspace packages are unsupported' };
   }
   for (const name of SETTINGS_FILES) if (read(name)) return { unsupported: 'a repository ' + name + ' is unsupported' };
-  const yamlReason = workspaceYamlReason(yaml);
-  if (yamlReason) return { unsupported: yamlReason };
   for (const name of Object.keys(packageJson.pnpm ?? {})) if (!MANIFEST_PNPM_KEYS.has(name)) return { unsupported: 'package.json sets pnpm.' + name + ', which is unsupported' };
   try { verifyWorkspaceSpellings(parsed, yaml); verifyManifestSpellings(parsed, packageJson, '.'); }
   catch (error) { return { unsupported: error.message }; }
