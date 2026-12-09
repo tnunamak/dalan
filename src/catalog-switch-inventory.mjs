@@ -5,14 +5,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
-import { journalPath, readJournal } from './answer-journal.mjs';
+import { inspectJournalFile } from './answer-journal.mjs';
 
 function unknownSends(receiptsDir) {
   let directories;
   try { directories = fs.readdirSync(receiptsDir, { withFileTypes: true }); }
   catch (error) { if (error.code === 'ENOENT') return []; throw error; }
   const sends = [];
-  // src/answer-journal.mjs#journalPath: <job>.answers/<encoded question>.json.
+  // src/answer-journal.mjs#journalPath: <job>.answers/<encoded or hashed question>.json.
   for (const directory of directories.sort((a, b) => a.name.localeCompare(b.name))) {
     if (!directory.name.endsWith('.answers')) continue;
     if (!directory.isDirectory()) throw new Error('answer journal directory is not a regular directory');
@@ -20,15 +20,15 @@ function unknownSends(receiptsDir) {
     const dir = path.join(receiptsDir, directory.name);
     for (const file of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
       if (!file.name.endsWith('.json')) continue; // Unpublished stage files are not journal entries.
-      if (!file.isFile()) throw new Error('answer journal is not a regular file');
-      const questionId = decodeURIComponent(file.name.slice(0, -'.json'.length));
-      const filename = path.join(dir, file.name);
-      if (journalPath(receiptsDir, job, questionId) !== filename) throw new Error('noncanonical answer journal filename');
       // Validate the complete envelope, but never expose answer text or command envelopes.
-      const entry = readJournal(filename, job, questionId);
-      if (!entry) throw new Error('answer journal disappeared during inventory; retry with writers stopped');
+      let entry;
+      try { entry = inspectJournalFile(receiptsDir, job, file.name, { validateLegacy: true }); }
+      catch (error) {
+        if (error.code === 'ENOENT') throw new Error('answer journal disappeared during inventory; retry with writers stopped');
+        throw error;
+      }
       if (entry.state !== 'committed') {
-        sends.push({ job: entry.job, question_id: entry.question_id, state: entry.state });
+        sends.push({ job, question_id: entry.questionId, state: entry.state });
       }
     }
   }

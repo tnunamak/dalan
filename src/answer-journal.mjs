@@ -28,7 +28,8 @@
 //
 // File: <receipts>/<job>.answers/<question>.json, mode 0600, fsync on file and directory.
 //   {v:1, job, question_id, key:"answer:<question_id>", text, expected_revision, state}
-// A committed entry uses text_sha256 instead of plaintext. Legacy committed entries remain readable.
+// A committed entry uses text_sha256 instead of plaintext. Legacy committed entries become digest-only
+// when prepare or reconcile touches that question; there is no sweep.
 // state: "prepared" (envelope saved, outcome not known) | "committed" (the server applied it or holds the same
 // answer) | "unknown" (the server cannot be asked: retention or authority loss).
 import fs from 'node:fs';
@@ -74,20 +75,65 @@ function stage(file, entry, io = fs) {
   return tmp;
 }
 
-export function readJournal(file, job, questionId, io = fs) {
-  let text;
-  try { text = io.readFileSync(file, 'utf8'); } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
-  let entry;
-  try { entry = JSON.parse(text); } catch { entry = null; }
+function parseJournal(text) {
+  try { return JSON.parse(text); } catch { return null; }
+}
+
+function corruptJournal(file) {
+  return new AnswerJournalError('answer_journal_corrupt', `the answer journal ${file} is unreadable. It is the only record of an answer that may already be sent, so it was left as it is`,
+    ['read GET /questions with `dalan questions REQUEST_ID` to see whether the question has an answer', 'remove the journal file only after you have checked']);
+}
+
+function validatedJournal(entry, file, job, questionId) {
   const legacyText = entry && typeof entry.text === 'string' && !Object.hasOwn(entry, 'text_sha256');
   const committedDigest = entry?.state === 'committed' && !Object.hasOwn(entry, 'text')
     && typeof entry.text_sha256 === 'string' && /^[a-f0-9]{64}$/u.test(entry.text_sha256);
   const ok = entry && entry.v === 1 && entry.job === job && entry.question_id === questionId && entry.key === `answer:${questionId}`
     && (legacyText || committedDigest) && STATES.has(entry.state)
     && (entry.expected_revision === null || Number.isSafeInteger(entry.expected_revision) && entry.expected_revision >= 0);
-  if (!ok) throw new AnswerJournalError('answer_journal_corrupt', `the answer journal ${file} is unreadable. It is the only record of an answer that may already be sent, so it was left as it is`,
-    ['read GET /questions with `dalan questions REQUEST_ID` to see whether the question has an answer', 'remove the journal file only after you have checked']);
+  if (!ok) throw corruptJournal(file);
   return entry;
+}
+
+export function readJournal(file, job, questionId, io = fs) {
+  let text;
+  try { text = io.readFileSync(file, 'utf8'); } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+  return validatedJournal(parseJournal(text), file, job, questionId);
+}
+
+/** Inspect a directory entry without returning or changing the saved answer. */
+export function inspectJournalFile(receiptsDir, job, name, { validateLegacy = false } = {}) {
+  const badName = () => new AnswerJournalError('unexpected_journal_name', 'noncanonical answer journal filename');
+  const unsafeFile = () => new AnswerJournalError('unsafe_journal_entry', 'answer journal is not a regular file');
+  if (!JOB_ID.test(job) || typeof name !== 'string' || path.basename(name) !== name || !name.endsWith('.json')) throw badName();
+  const file = path.join(receiptsDir, `${job}.answers`, name);
+  const hashed = name.startsWith('~');
+  let questionId;
+  if (hashed) {
+    if (!/^~[a-f0-9]{64}\.json$/u.test(name)) throw badName();
+  } else {
+    try { questionId = decodeURIComponent(name.slice(0, -5)); } catch { throw badName(); }
+    if (!QUESTION_ID.test(questionId) || journalPath(receiptsDir, job, questionId) !== file) throw badName();
+  }
+  const stat = fs.lstatSync(file);
+  if (!stat.isFile() || stat.isSymbolicLink()) throw unsafeFile();
+  // Retention has always pruned canonical encoded names without reading their contents.
+  if (!hashed && !validateLegacy) return { questionId, stat };
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
+  try {
+    // Where O_NOFOLLOW is unavailable, verify the opened identity before any data read.
+    for (const current of [fs.fstatSync(fd), fs.lstatSync(file)]) {
+      if (!current.isFile() || current.isSymbolicLink() || current.dev !== stat.dev || current.ino !== stat.ino) throw unsafeFile();
+    }
+    const parsed = parseJournal(fs.readFileSync(fd, 'utf8'));
+    if (hashed) {
+      questionId = parsed?.question_id;
+      if (typeof questionId !== 'string' || !QUESTION_ID.test(questionId)) throw corruptJournal(file);
+      if (journalPath(receiptsDir, job, questionId) !== file) throw badName();
+    }
+    const { state } = validatedJournal(parsed, file, job, questionId);
+    return { questionId, state, stat };
+  } finally { fs.closeSync(fd); }
 }
 
 // Create every missing directory level and fsync each new directory and its parent, so that after a crash no

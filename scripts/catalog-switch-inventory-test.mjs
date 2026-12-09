@@ -80,6 +80,18 @@ try {
   await send(attempt, { post: async () => ({ answered: true }) }); // Local deterministic dependency, not a server.
   assert.deepEqual(snapshot(), empty, 'all finished and committed');
 
+  const longId = 'Q' + ':'.repeat(127);
+  const longAttempt = await prepare(id, longId, 'synthetic answer', { receiptsDir, readRevision: async () => null });
+  assert.match(path.basename(longAttempt.file), /^~[a-f0-9]{64}\.json$/u);
+  assert.deepEqual(snapshot().unknown_sends, [{ job: id, question_id: longId, state: 'prepared' }]);
+  assert.equal(snapshot().safe_to_switch, false, 'a prepared long question blocks switching');
+  await send(longAttempt, { post: async () => ({ answered: true }) });
+  assert.deepEqual(snapshot(), empty, 'a committed long question does not block an otherwise safe switch');
+  const mismatchedName = journalPath(receiptsDir, id, 'Z' + ':'.repeat(127));
+  fs.renameSync(longAttempt.file, mismatchedName);
+  assert.throws(snapshot, { code: 'unexpected_journal_name' });
+  fs.renameSync(mismatchedName, longAttempt.file);
+
   // src/answer-journal.mjs#readJournal currently rejects unknown states.
   // Future readers that accept another state still hit inventory's != committed gate.
   const committedBytes = fs.readFileSync(attempt.file);

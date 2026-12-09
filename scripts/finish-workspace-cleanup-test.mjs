@@ -62,6 +62,8 @@ server.stderr.on('data', b => { serverStderr += b; process.stderr.write(b); });
 const dataDir = path.join(home, '.local/share/dot-bridge');
 const { DatabaseSync } = await import('node:sqlite');
 let db = null;
+let testFailure;
+let testFailed = false;
 try {
   const deadline = Date.now() + 20000;
   while (!port && server.exitCode === null && Date.now() < deadline) await sleep(50);
@@ -329,6 +331,10 @@ try {
     assert(errors.every(e => e.kind !== 'artifact_cleanup_error'), 'an integrity abort must not be logged as a per-row cleanup failure');
     console.log('PASS an active check defers removal to the sweep; a failed removal leaves the row and the sweep retries it');
   }
+} catch (error) {
+  testFailed = true;
+  testFailure = error;
+  throw error;
 } finally {
   if (!childClosed && server.exitCode === null && server.signalCode === null) server.kill('SIGTERM');
   let stopped = await waitForChildClose(5000);
@@ -338,7 +344,11 @@ try {
   }
   await new Promise(r => { jwks.close(r); jwks.closeAllConnections?.(); });
   if (db) try { db.close(); } catch {}
-  if (!stopped) throw new Error(`fixture child close was not confirmed; scratch retained at ${home}`);
+  if (!stopped) {
+    const cleanup = new Error(`fixture child close was not confirmed; scratch retained at ${home}`);
+    if (testFailed) throw new AggregateError([testFailure, cleanup], cleanup.message);
+    throw cleanup;
+  }
   for (const dir of [workRoot, home]) { try { spawnSync('chmod', ['-R', 'u+w', dir]); } catch {} }
   fs.rmSync(home, { recursive: true, force: true });
 }

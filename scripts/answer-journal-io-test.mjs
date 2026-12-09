@@ -41,7 +41,7 @@ test('send writes and syncs committed state through the injected io', async t =>
     assert.equal(envelope.expected_revision, 7);
     return reply;
   } }), reply);
-  const writes = calls.filter(c => c.op === 'writeSync');
+  const writes = calls.filter(c => c.op === 'writeFileSync');
   assert.equal(writes.length, 1);
   assert.equal(JSON.parse(writes[0].args[1]).state, 'committed');
   const renames = calls.filter(c => c.op === 'renameSync');
@@ -102,7 +102,7 @@ test('reconcile reads and confirms saved state using injected io', async t => {
     receiptsDir, io, readQuestion: async () => ({ answer: text }),
   }), { state: 'confirmed' });
   assert.ok(calls.some(c => c.op === 'readFileSync' && c.args[0] === file));
-  assert.ok(calls.some(c => c.op === 'writeSync' && JSON.parse(c.args[1]).state === 'committed'));
+  assert.ok(calls.some(c => c.op === 'writeFileSync' && JSON.parse(c.args[1]).state === 'committed'));
   assert.equal(calls.filter(c => c.op === 'renameSync').length, 1);
   assert.equal(calls.filter(c => c.op === 'fsyncSync').length, 2);
 });

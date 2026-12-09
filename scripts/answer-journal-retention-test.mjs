@@ -27,7 +27,10 @@ try {
   // Native submit/clock expiry pattern: scripts/protocol-retention-test.mjs#submit.
   const live='live-job-001',expired='expired-job-001',linked='linked-job-001';
   for(const id of [live,expired,linked])submit(id,now+(id===live?10000:100));
+  const longQuestion='Q'+':'.repeat(127);
   await save(live);await save(expired,'Q.:one');
+  const expiredLong=await save(expired,longQuestion);
+  assert.match(path.basename(expiredLong.file),/^~[a-f0-9]{64}\.json$/u);
   const outside=path.join(root,'outside');fs.mkdirSync(outside);
   fs.writeFileSync(path.join(outside,'Q.json'),'outside sentinel');
   fs.symlinkSync(outside,path.join(receiptsDir,linked+'.answers'),'dir');
@@ -56,6 +59,19 @@ try {
   assert.ok(unsafePrune.skipped.some(row=>row.job===odd&&row.reason==='unexpected_journal_name'));
   for(const id of [bad,odd])assert.equal(fs.existsSync(journalPath(receiptsDir,id,'Q')),true,'full preflight prevents partial deletion on unsafe entries');
   assert.equal(fs.readFileSync(path.join(outside,'Q.json'),'utf8'),'outside sentinel');
+  const mismatched='mismatched-journal',malformed='malformed-journal';
+  for(const id of [mismatched,malformed]){submit(id,now+100);await save(id);await save(id,longQuestion);}
+  const mismatchedName=journalPath(receiptsDir,mismatched,'Z'+':'.repeat(127));
+  fs.renameSync(journalPath(receiptsDir,mismatched,longQuestion),mismatchedName);
+  const malformedFile=journalPath(receiptsDir,malformed,longQuestion);
+  fs.writeFileSync(malformedFile,'{broken');
+  now+=100;expire(mismatched);expire(malformed);
+  const invalidHashes=pruneExpiredAnswerJournals({store,receiptsDir});
+  assert.ok(invalidHashes.skipped.some(row=>row.job===mismatched&&row.reason==='unexpected_journal_name'));
+  assert.ok(invalidHashes.skipped.some(row=>row.job===malformed&&row.reason==='answer_journal_corrupt'));
+  for(const id of [mismatched,malformed])assert.equal(fs.existsSync(journalPath(receiptsDir,id,'Q')),true);
+  assert.equal(fs.existsSync(mismatchedName),true);
+  assert.equal(fs.readFileSync(malformedFile,'utf8'),'{broken');
   const alias=path.join(root,'receipts-alias');fs.symlinkSync(receiptsDir,alias,'dir');
   assert.ok(pruneExpiredAnswerJournals({store,receiptsDir:alias}).skipped.every(row=>row.reason==='unsafe_receipts_directory'));
   assert.equal(fs.existsSync(journalPath(receiptsDir,live,'Q')),true);
