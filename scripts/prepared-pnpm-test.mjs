@@ -242,6 +242,10 @@ test('unsupported or inconsistent local pnpm inputs are refused before preparati
   assert.match(reason({ 'pnpm-workspace.yaml': fixture['pnpm-workspace.yaml'].replace('file:' + archivePath, 'file:vendor/other.tgz') }), /does not match/);
   assert.match(reason({ 'pnpm-lock.yaml': lock.replace('resolution: {integrity:', 'resolution: {gitHosted: true, integrity:')
     .replace('tarball: file:' + archivePath, 'tarball: https://example.invalid/fixture.tgz') }), /git-hosted dependencies are unsupported; vendor/);
+  // A bare CR (or NEL, LS, PS) is a YAML line break the line readers would not split on.
+  assert.match(reason({ 'pnpm-workspace.yaml': 'packages: []\rregistry: https://example.invalid/\n' }), /line breaks other than LF/);
+  assert.match(reason({ 'pnpm-lock.yaml': lock.replace('importers:', '# note\rpatchedDependencies: {}\nimporters:') }), /line breaks other than LF/);
+  assert.match(reason({ 'pnpm-workspace.yaml': 'packages: []\u2028registry: https://example.invalid/\n' }), /line breaks other than LF/);
   // A double-quoted YAML escape spells `tarball` or `file:` in a form these readers would not see; it fails closed.
   assert.match(reason({ 'pnpm-lock.yaml': lock.replace('resolution: {integrity:', 'resolution: {"tar\\u0062all": https://example.invalid/x.tgz, integrity:') }), /escape sequences/);
   assert.match(reason({ 'pnpm-workspace.yaml': fixture['pnpm-workspace.yaml'].replace("': file:" + archivePath, "': \"file\\u003a../../outside.tgz\"") }), /escape sequences/);

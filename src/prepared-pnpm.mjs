@@ -34,8 +34,11 @@ const YAML_ESCAPE_REASON = 'escape sequences in pnpm-lock.yaml or pnpm-workspace
 // Inspect token starts, not characters inside a quoted string, comment or plain scalar (such as packages/*).
 // Apply the same narrow guard to the block layout and the inline collections in pnpm's output.
 const YAML_FEATURE_REASON = 'a YAML shape this reader does not understand: YAML anchors, aliases, tags, explicit keys and block scalars are unsupported';
+// The line readers split on LF (and CRLF). YAML also breaks lines on a bare CR, NEL, LS and PS, which would hide a key from them.
+const YAML_BREAK_REASON = 'line breaks other than LF or CRLF in pnpm-lock.yaml or pnpm-workspace.yaml are unsupported';
 function yamlFeatureReason(text) {
   if (text.includes('\\')) return YAML_ESCAPE_REASON;
+  if (/\r(?!\n)|[\u0085\u2028\u2029]/.test(text)) return YAML_BREAK_REASON;
   let flowDepth = 0, jsonKey = false;
   for (const rawLine of text.split(/\r\n?|\n/)) {
     const line = rawLine.replace(/^\uFEFF/, '').replace(/^---(?=\s|$)/, '');
