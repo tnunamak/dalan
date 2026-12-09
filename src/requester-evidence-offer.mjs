@@ -4,7 +4,9 @@ import fs from 'node:fs';
 const maxAssignmentBytes=1024*1024;
 const valueFlags=new Set(['--file','--context-file','--worker','--execution']);
 const workerName=/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
-const requestId=/^\w[-\w]{7,127}$/;
+// Match the store's ID grammar. As in the worker CLI, a double dash still starts an option.
+const requestId=/^[-\w]{8,128}$/;
+const cliRequestId=value=>!value.startsWith('--')&&requestId.test(value);
 const subagentId=/^sg_[A-Za-z0-9_-]{22,80}$/;
 const codeId=/^[a-z][a-z0-9_]{0,79}$/;
 const usage='dalan offer --file ASSIGNMENT.json --context-file RELATIVE.md --worker NAME --execution none|worker --json';
@@ -27,7 +29,7 @@ export function parseEvidenceOffer(argv) {
 const followUsage='dalan follow SUBAGENT_ID PRIOR_REQUEST_ID (--file ASSIGNMENT.json | --request-id ID --brief TEXT) [--context-file RELATIVE.md] --json';
 export function parseEvidenceFollow(argv) {
   const [handle,prior,...rest]=argv;
-  if(!subagentId.test(handle??'')||!requestId.test(prior??''))return null;
+  if(!subagentId.test(handle??'')||!cliRequestId(prior??''))return null;
   const flags=new Map();
   const allowed=new Set(['--file','--request-id','--brief','--context-file','--execution']);
   for(let i=0;i<rest.length;i++){
@@ -36,12 +38,13 @@ export function parseEvidenceFollow(argv) {
     if(flag==='--json'){flags.set(flag,true);continue;}
     if(!allowed.has(flag))return null;
     const value=rest[++i];
-    if(typeof value!=='string'||!value.trim()||value.startsWith('-')||value.includes('\0'))return null;
+    if(typeof value!=='string'||!value.trim()||value.includes('\0')||
+      (flag==='--request-id'?!cliRequestId(value):value.startsWith('-')))return null;
     flags.set(flag,value);
   }
   if(!flags.has('--json')||(flags.has('--execution')&&flags.get('--execution')!=='none'))return null;
   const file=flags.get('--file'), id=flags.get('--request-id'), brief=flags.get('--brief');
-  if(file?(id!==undefined||brief!==undefined):(!requestId.test(id??'')||!brief||id===prior))return null;
+  if(file?(id!==undefined||brief!==undefined):(!id||!brief||id===prior))return null;
   return {handle,prior,file,id,brief,local_context_file:flags.get('--context-file'),execution:'none'};
 }
 function readAssignment(file) {

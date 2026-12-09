@@ -201,13 +201,36 @@ export function suggest(name) {
   return best && best.d <= Math.max(1, Math.min(2, Math.floor(name.length / 3))) ? best.name : null;
 }
 
-const FREE_TEXT = new Set(['note', 'answer', 'tell']);
-// Free-text commands keep rejecting option-like words (`tell --help` is an error); `dalan help tell` shows their usage.
-const wantsHelp = (command, rest) => !FREE_TEXT.has(command) && (rest[0] === '-h' || rest.includes('--help'));
+const FREE_TEXT = new Map([
+  ['note', {flags:['--json'], values:[]}],
+  ['answer', {flags:['--json','--stdin'], values:[]}],
+  ['tell', {flags:['--json'], values:['--worker','--work']}],
+]);
+
+function wantsHelp(command, rest, freeTextCommandHelp) {
+  if (!rest.includes('--help') && !rest.includes('-h')) return false;
+  const freeText = FREE_TEXT.get(command.name);
+  if (freeText && !freeTextCommandHelp) return false;
+  // Ordinary commands already accept long help anywhere. Short help is also
+  // accepted after flags, but not as a value (e.g. submit --brief -h).
+  if (!freeText && rest.includes('--help')) return true;
+  const usage = [command.usage, ...(command.detail ?? [])].join('\n');
+  const values = freeText?.values ?? [...usage.matchAll(/(--[a-z][a-z-]*)[ \t]+(?:[A-Z][A-Z0-9_.:/-]*\b|none\|worker|org:NAME)/g)].map(match => match[1]);
+  for (let i = 0; i < rest.length; i++) {
+    const arg = rest[i];
+    if (arg === '--help' || arg === '-h') return true;
+    if (values.includes(arg)) { i++; continue; }
+    // These commands may have a message after the options. Never reinterpret
+    // its words, or a request ID preceding them, as command help.
+    if (freeText && !freeText.flags.includes(arg)) return false;
+  }
+  return false;
+}
 
 // Decide whether argv (after the node and script names) is a help request or an unknown command.
 // Returns null when the command should run normally; otherwise { stream, code, text }.
-export function resolveHelp(argv) {
+// Only public CLI preflight recognizes the leading help flag of a message command.
+export function resolveHelp(argv, { freeTextCommandHelp = false } = {}) {
   const [command, ...rest] = argv;
   if (command === undefined) return { stream: 'stdout', code: 0, text: shortHelp() };
   if (command === '--help' || command === '-h') return { stream: 'stdout', code: 0, text: shortHelp() };
@@ -220,8 +243,9 @@ export function resolveHelp(argv) {
     }
     return { stream: 'stdout', code: 0, text: rest.includes('--internal') ? internalHelp() : rest.includes('--all') ? fullHelp() : shortHelp() };
   }
-  if (!find(command)) return unknown(command, rest.includes('--json'));
-  if (wantsHelp(command, rest)) return { stream: 'stdout', code: 0, text: commandHelp(command) };
+  const definition = find(command);
+  if (!definition) return unknown(command, rest.includes('--json'));
+  if (wantsHelp(definition, rest, freeTextCommandHelp)) return { stream: 'stdout', code: 0, text: commandHelp(command) };
   return null;
 }
 

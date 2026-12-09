@@ -342,7 +342,7 @@ try {
       const budget={cpu_ms:100,wall_ms:1000,memory_bytes:134217728,processes:16,disk_write_bytes:1048576,output_bytes:1024};
       const good={argv:['true'],host_budget:budget};
       const template={argv:['node','--test','{test_files}'],test_path_globs:['*.test.mjs'],host_budget:budget};
-      const dir=fixture({'example.test.mjs':'','README.md':''});
+      const dir=fixture({'example.test.mjs':'','unmatched.test.mjs':'','README.md':''});
       const write=checks=>fs.writeFileSync(checksFile,JSON.stringify({[repo]:{checks}}),{mode:0o600});
       write({default:good,lint:good,tests:{...template,host_budget:{...budget,cpu_ms:0}}});
       fs.writeFileSync(path.join(config,'host-check-allowlist.json'),JSON.stringify({
@@ -373,6 +373,21 @@ try {
       assert.equal(await Workspace.prototype.checkBeforeFinish.call(ws,'request','claim','owner'),null);
       assert.deepEqual(calls,['tests'],'an earlier allowlist refusal does not invite a substitute');
       assert.deepEqual(events,[['check_skipped','tests: '+early]]);
+
+      // The valid-looking sibling cannot stand in for a rejected part of the owner's scope.
+      const mixed={...template,test_path_globs:['example.test.mjs','[unsupported]']};
+      write({default:good,lint:good,tests:mixed});
+      const mixedInvalid=new Map();
+      assert.equal(Workspace.prototype.finishCheckChoice(repo,dir,['unmatched.test.mjs'],mixedInvalid),'tests');
+      assert.deepEqual(mixedInvalid.get('tests').test_path_globs,['example.test.mjs']);
+      assert.equal(mixedInvalid.get('tests').unknown_test_scope,true);
+      assert.equal(Workspace.prototype.finishCheckChoice(repo,dir,['README.md']),'default');
+      calls.length=0;events.length=0;ws.autoChecked.clear();
+      ws.diff=()=>({paths:['unmatched.test.mjs'],sha256:'fixture-mixed'});
+      assert.equal(await Workspace.prototype.checkBeforeFinish.call(ws,'request','claim','owner'),null);
+      assert.deepEqual(calls,['tests'],'the changed test must not silently run the default');
+      assert.deepEqual(events,[['check_skipped','tests: '+early]]);
+      ws.diff=()=>({paths:['example.test.mjs'],sha256:'fixture-diff'});
 
       for(const globs of [Array(17).fill('*.test.mjs'),['[unsupported]']]) {
         const malformed={...template,test_path_globs:globs};

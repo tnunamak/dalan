@@ -3,7 +3,6 @@ import { readEnv } from './env.mjs';
 import {gitEnv} from './git-env.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
-import os from 'node:os';
 import zlib from 'node:zlib';
 import { spawnSync, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
@@ -236,7 +235,22 @@ function normalizeGrantedNewFiles(dir,patch,scope,implementation) {
   }).join('');
 }
 
-function applyPatchToTree(dir,patch,scope=null,implementation=false,onAdmit=null) {
+function assertAssignedPatchPaths(requestId,dir,assignment,patch) {
+  // A read-only assignment with output_paths may write those files and nothing else: one other file refuses the whole patch.
+  if(assignment.execution_scope!=='implementation') {
+    const outputs=outputsOf(assignment),outside=patchPaths(patch).filter(file=>!outputs.has(file));
+    if(outside.length) throw coded('read_only_assignment',`${requestId} is read-only (execution_scope ${assignment.execution_scope}); apply_patch may only create or edit its output_paths (${[...outputs].join(', ')}). The patch also touches: ${outside.slice(0,10).join(', ')}.${outside.map(file=>outputDirectoryHint(file,outputs)).find(Boolean)||''} Nothing was applied. This affects only this action on ${requestId}.`);
+    // Submit proves output_paths are absent at the pinned revision; this proves it again for an assignment that skipped submit.
+    const existing=patchPaths(patch).filter(file=>existsAtHead(dir,file));
+    if(existing.length) throw coded('output_path_exists',`${existing[0]} already exists at the pinned revision, so it is not a new output file. output_paths declare NEW files only. Nothing was applied. This affects only this action on ${requestId}; choose another path.`);
+  }
+  // A new file under a generated-name directory is build output to diff(), which leaves it out of workspace_result and the finish
+  // patch with no error. Refuse it here instead. A tracked file under such a name is not new and is not refused (see restoreOutsideWritable).
+  const generatedNew=patchPaths(patch).filter(file=>isGenerated(file)&&!existsAtHead(dir,file));
+  if(generatedNew.length) throw coded('generated_path',`${generatedNew[0]} is a new file under a build-output directory. Files under node_modules/.venv/target/__pycache__ are treated as build output and are not included in the patch; choose another path. Nothing was applied. This affects only this action on ${requestId}.`);
+}
+
+function checkPatchToTree(dir,patch,scope,implementation) {
   if(Buffer.byteLength(patch)>262144) throw new Error('patch too large');
   const files=patchPaths(patch);
   for(const p of files) requireScope(p,scope);
@@ -244,6 +258,11 @@ function applyPatchToTree(dir,patch,scope=null,implementation=false,onAdmit=null
   const normalized=normalizeGrantedNewFiles(dir,patch,scope,implementation);
   const check=spawnSync('git',['-C',dir,'apply','--check','-'],{input:normalized,encoding:'utf8',timeout:10000,env:gitEnv()});
   if(check.status!==0) throw new Error(`patch rejected: ${(check.stderr||'').slice(0,200)} ${files.slice(0,3).map(file=>newFilePatchHint(file,scope,implementation)).join('; ')}`);
+  return {files,normalized};
+}
+
+function applyPatchToTree(dir,patch,scope=null,implementation=false,onAdmit=null) {
+  const {files,normalized}=checkPatchToTree(dir,patch,scope,implementation);
   onAdmit?.();
   const applied=spawnSync('git',['-C',dir,'apply','-'],{input:normalized,encoding:'utf8',timeout:10000,env:gitEnv()});
   if(applied.status!==0) throw new Error(`patch apply failed: ${(applied.stderr||'').slice(0,200)}`);
@@ -704,9 +723,9 @@ export class Workspace {
     for(const name of names) { if(!name.startsWith('digest-')) continue;const full=path.join(dir,name);try{if(Date.now()-fs.statSync(full).mtimeMs>=maxAgeMs){fs.rmSync(full,{recursive:true,force:true});removed++;}}catch{} }
     return removed;
   }
-  // Admit only a valid attempt by the exact live holder before any housekeeping or checkout.
-  // The working lease says preparation began; it does not authorize a patch or check to run.
-  // The original checkout-dependent validation and commit/launch fences still apply below.
+  // A warm, initialized checkout lets a valid operation start before housekeeping.
+  // Without that state, let apply/check do their normal validation and start: a
+  // timely arrival alone is not proof and never renews an expired claim.
   async prepareMutation(requestId,claimId,subject,worker,connectionId,operation) {
     const claim=this.store.liveHeldClaim(requestId,claimId,subject,worker);
     if(claim&&this.store.handoffAwaitingStart(claim)) {
@@ -714,43 +733,39 @@ export class Workspace {
       this.store.assertMutationConnection(requestId,claim,connectionId);
       const current=this.store.get(requestId);
       if(current.status==='claimed'&&!current.cancelled_at&&!this.activeChecks.has(requestId)&&
-         this.handoffMutationAdmitted(current,operation)) {
+         this.handoffMutationAdmitted(requestId,claimId,current,operation)) {
         this.store.startHeldHandoff(requestId,claimId,subject,worker,connectionId);
       }
     }
     await this.makeRoom(requestId);
   }
-  handoffMutationAdmitted(current,{patch,checkId,testFiles}) {
+  initializedHandoffWorkspace(requestId,claimId,a) {
+    const row=this.store.db.prepare('SELECT claim_id,base_sha,path,initial_patch_applied FROM workspaces WHERE request_id=?').get(requestId);
+    const dir=path.join(worktrees,requestId),input=assignmentInput(a.assignment);
+    if(row?.claim_id!==claimId||row.base_sha!==input.base_sha||row.path!==dir||row.initial_patch_applied!==1||fs.realpathSync(dir)!==dir) return null;
+    const mirror=savedWorkspaceMirror(dir,requestId);
+    if(!mirror) return null;
+    assertWorkspacePins(mirror,input);
+    const checkoutSha=(a.assignment.execution_scope==='read-only'||a.review)&&input.head_sha?input.head_sha:input.base_sha;
+    if(git(['-C',dir,'rev-parse','HEAD']).trim()!==checkoutSha) return null;
+    return {a,dir,input};
+  }
+  handoffMutationAdmitted(requestId,claimId,current,{patch,checkId,testFiles}) {
     try {
       const {assignment}=current;
+      if(patch!==undefined&&(current.review||typeof patch!=='string'||Buffer.byteLength(patch)>262144)) return false;
+      const prepared=this.initializedHandoffWorkspace(requestId,claimId,current);
+      if(!prepared) return false;
+      const {dir,input}=prepared;
       if(patch!==undefined) {
-        if(current.review||typeof patch!=='string'||Buffer.byteLength(patch)>262144) return false;
-        const files=patchPaths(patch),scope=scopeOf(assignment),outputs=outputsOf(assignment);
-        if(files.some(file=>!inScope(file,scope)||
-          (assignment.execution_scope!=='implementation'&&!outputs.has(file)))) return false;
-        // Git's statistics parser ignores a header-only section and some malformed hunk headers.
-        const sections=patch.split(/^diff --git /m).slice(1);
-        if(sections.some(section=>{
-          const hunks=section.split('\n').filter(line=>line.startsWith('@@'));
-          return hunks.some(line=>!/^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/.test(line))||
-            (!hunks.length&&!/^(?:GIT binary patch|(?:new(?: file)?|deleted file) mode [0-7]{6})$/m.test(section));
-        })) return false;
-        // Parse without touching a checkout. Applicability and on-disk path restrictions remain commit checks.
-        return spawnSync('git',['apply','--numstat','-'],{cwd:os.tmpdir(),input:patch,encoding:'utf8',
-          timeout:10000,maxBuffer:262144,env:gitEnv()}).status===0;
+        assertAssignedPatchPaths(requestId,dir,assignment,patch);
+        checkPatchToTree(dir,patch,scopeOf(assignment),assignment.execution_scope==='implementation');
+        return true;
       }
       if(typeof checkId!=='string'||current.execution!=='host'||
          (assignment.execution_scope!=='implementation'&&!isFilteredHostRead(assignment))) return false;
-      const {github_repo:repo}=assignmentInput(assignment);
-      // Before a checkout exists only the policy independent of withholding can be checked. This is not launch authority.
-      if(hostCheckRefusal(assignment,repo,checkId,null,true)||!hostReadiness().ready) return false;
-      if(testFiles!==undefined) {
-        const {spec,refusal}=hostCheckAuthorization(repo,checkId,null,assignment);
-        const policy=sensitivePolicyPaths(),excluded=new Set((assignment.scope_excluded??[]).map(entry=>canonicalPath(entry.path)));
-        if(refusal||policy.error) return false;
-        selectCheckTestFiles(spec,testFiles,[],file=>!isSensitiveRepoPath(file,policy.paths)&&!isExcludedPath(file,excluded));
-      }
-      return true;
+      if(hostCheckRefusal(assignment,input.github_repo,checkId,null,excludedPathsAbsent(dir,assignment))||!hostReadiness().ready) return false;
+      return this.resolveWorkspaceCheck(prepared,checkId,testFiles).admitted===true;
     } catch {
       // Keep the normal action's refusal and its diagnostic evidence; this attempt did not start the handoff.
       return false;
@@ -892,18 +907,7 @@ export class Workspace {
     return {patch,sha256:sha(patch),bytes:Buffer.byteLength(patch),omissions,paths:[...changed].sort()};
   }
   apply(requestId,claimId,subject,patch,worker='dot',connectionId=undefined) { this.context(requestId,claimId,subject,true,worker,true);if(this.store.get(requestId).review) throw new Error(JSON.stringify({error:'review_mode_read_only',message:'apply_patch is disabled for review submissions; read files, run_check, and report findings with finish.'}));const {dir,input,a}=this.ensure(requestId,claimId,subject,false,worker);
-    // A read-only assignment with output_paths may write those files and nothing else: one other file refuses the whole patch.
-    if(a.assignment.execution_scope!=='implementation') {
-      const outputs=outputsOf(a.assignment),outside=patchPaths(patch).filter(file=>!outputs.has(file));
-      if(outside.length) throw coded('read_only_assignment',`${requestId} is read-only (execution_scope ${a.assignment.execution_scope}); apply_patch may only create or edit its output_paths (${[...outputs].join(', ')}). The patch also touches: ${outside.slice(0,10).join(', ')}.${outside.map(file=>outputDirectoryHint(file,outputs)).find(Boolean)||''} Nothing was applied. This affects only this action on ${requestId}.`);
-      // Submit proves output_paths are absent at the pinned revision; this proves it again for an assignment that skipped submit.
-      const existing=patchPaths(patch).filter(file=>existsAtHead(dir,file));
-      if(existing.length) throw coded('output_path_exists',`${existing[0]} already exists at the pinned revision, so it is not a new output file. output_paths declare NEW files only. Nothing was applied. This affects only this action on ${requestId}; choose another path.`);
-    }
-    // A new file under a generated-name directory is build output to diff(), which leaves it out of workspace_result and the finish
-    // patch with no error. Refuse it here instead. A tracked file under such a name is not new and is not refused (see restoreOutsideWritable).
-    const generatedNew=patchPaths(patch).filter(file=>isGenerated(file)&&!existsAtHead(dir,file));
-    if(generatedNew.length) throw coded('generated_path',`${generatedNew[0]} is a new file under a build-output directory. Files under node_modules/.venv/target/__pycache__ are treated as build output and are not included in the patch; choose another path. Nothing was applied. This affects only this action on ${requestId}.`);
+    assertAssignedPatchPaths(requestId,dir,a.assignment,patch);
     const files=this.store.transaction(()=>{
       const current=this.store.get(requestId);
       this.store.assertClaim(requestId,claimId,subject,worker);
@@ -1306,6 +1310,47 @@ export class Workspace {
       'This record states only what the bridge observed. A command or definition label does not show which program the command ran; owner review of the diff stays necessary.'].filter(Boolean).join(' ');
     return evidence;
   }
+  // Resolve a check's actual command, scope, paths and budget without recording a start or running host phases.
+  resolveWorkspaceCheck({dir,input,a},checkId,testFiles) {
+    const named=isNamedCheck(checkId)&&Array.isArray(a.assignment.checks)&&a.assignment.checks.length>0;
+    const namedAuthorization=named?hostCheckAuthorization(input.github_repo,checkId,null,a.assignment):null;
+    if(namedAuthorization?.refusal) return {refusal:namedAuthorization.refusal};
+    let origin;
+    try { origin=named?{spec:namedAuthorization.spec,from:'requester_declared'}:detectCheckWithOrigin(input.github_repo,dir,checkId); }
+    catch(error) { if(error?.code==='owner_check_invalid')return {refusal:error.message}; throw error; }
+    const template=origin?.spec;
+    if(!template) return {unconfigured:true};
+    let currentAvailable;
+    try { currentAvailable=availableChecks(input.github_repo,dir); }
+    catch { return {refusal:'host_check_metadata_unavailable: current check metadata cannot be read'}; }
+    if(!named&&!currentAvailable.includes(checkId)) return {refusal:'host_check_not_available: this check is not in the current metadata catalog'};
+    const ownerAuthorization=hostCheckAuthorization(input.github_repo,checkId,template,a.assignment);
+    if((!named&&origin.from!=='owner_config')||ownerAuthorization.refusal) return {refusal:ownerAuthorization.refusal||'host_check_owner_definition_required: this check has no current owner-configured definition'};
+    // A declared test path that is not in this checkout would make the command run a different set than the check promises: refuse before anything runs.
+    let preDiff=null,preDiffError=null,spec;
+    try{preDiff=this.diff(dir,input.base_sha);}catch(error){preDiffError=error.message;}
+    try {
+      const policy=template.test_path_globs?sensitivePolicyPaths():null;
+      const root=template.test_path_globs?fs.realpathSync(dir):null;
+      spec=selectCheckTestFiles(template,testFiles,preDiff?.paths??[],rel=>{
+        if(policy.error||isSensitiveRepoPath(rel,policy.paths)||a.assignment.scope_excluded?.some(entry=>rel===entry.path||rel.startsWith(entry.path+'/'))) return false;
+        const target=path.join(root,rel);
+        try{return fs.lstatSync(target).isFile()&&fs.realpathSync(target)===target;}catch{return false;}
+      });
+    } catch(error) {return {refusal:error.message};}
+    const missingTestPath=missingDeclaredTestPath(dir,spec,origin);
+    if(missingTestPath) return {missingTestPath,spec};
+    // The owner definition and budget authorize execution. A repository edit
+    // may lower that budget, but cannot replace the owner command or raise any limit.
+    let authorizedBudget,candidateBudget;
+    try {
+      authorizedBudget=parseHostBudget(ownerAuthorization.spec.host_budget);
+      const candidateSpec=workspaceCheck(input.github_repo,dir,named?'default':checkId);
+      candidateBudget=candidateSpec?.host_budget?parseHostBudget(candidateSpec.host_budget):authorizedBudget;
+    } catch{return {missingBudget:'host_budget_missing: declare a valid host_budget in owner configuration'};}
+    const jobBudget=Object.fromEntries(Object.entries(authorizedBudget).map(([key,value])=>[key,Math.min(value,candidateBudget[key])]));
+    return {admitted:true,named,origin,template,ownerAuthorization,preDiff,preDiffError,spec,jobBudget};
+  }
   async check(requestId,claimId,subject,checkId,worker='dot',testFiles,connectionId=undefined,responseMs=undefined) {
     const context=this.context(requestId,claimId,subject,false,worker);
     const filtered=isFilteredHostRead(context.a.assignment);
@@ -1335,50 +1380,19 @@ export class Workspace {
       throw new Error('check already running');
     }
     const {dir,input,claim,a}=this.ensure(requestId,claimId,subject,false,worker);
-    const named=isNamedCheck(checkId)&&Array.isArray(a.assignment.checks)&&a.assignment.checks.length>0;
-    const namedAuthorization=named?hostCheckAuthorization(input.github_repo,checkId,null,a.assignment):null;
-    if(namedAuthorization?.refusal) return refuse(namedAuthorization.refusal);
-    let origin;
-    try { origin=named?{spec:namedAuthorization.spec,from:'requester_declared'}:detectCheckWithOrigin(input.github_repo,dir,checkId); }
-    catch(error) { if(error?.code==='owner_check_invalid')return refuse(error.message); throw error; }
-    const template=origin?.spec;
-    if(!template) { this.store.transaction(()=>this.store.lifecycle(requestId,'check_skipped',`worker:${subject}`,`check_id=${checkId};no_check_configured`,{claim_id:claimId})); return {check_id:checkId,skipped:true,reason:'no_check_configured',available_checks:availableChecks(input.github_repo,dir)}; }
-    let currentAvailable;
-    try { currentAvailable=availableChecks(input.github_repo,dir); }
-    catch { return refuse('host_check_metadata_unavailable: current check metadata cannot be read'); }
-    if(!named&&!currentAvailable.includes(checkId)) return refuse('host_check_not_available: this check is not in the current metadata catalog');
-    const ownerAuthorization=hostCheckAuthorization(input.github_repo,checkId,template,a.assignment);
-    if((!named&&origin.from!=='owner_config')||ownerAuthorization.refusal) return refuse(ownerAuthorization.refusal||'host_check_owner_definition_required: this check has no current owner-configured definition');
-    // A declared test path that is not in this checkout would make the command run a different set than the check promises: refuse before anything runs.
-    let preDiff=null,preDiffError=null,spec;
-    try{preDiff=this.diff(dir,input.base_sha);}catch(error){preDiffError=error.message;}
-    try {
-      const policy=template.test_path_globs?sensitivePolicyPaths():null;
-      const root=template.test_path_globs?fs.realpathSync(dir):null;
-      spec=selectCheckTestFiles(template,testFiles,preDiff?.paths??[],rel=>{
-        if(policy.error||isSensitiveRepoPath(rel,policy.paths)||a.assignment.scope_excluded?.some(entry=>rel===entry.path||rel.startsWith(entry.path+'/'))) return false;
-        const target=path.join(root,rel);
-        try{return fs.lstatSync(target).isFile()&&fs.realpathSync(target)===target;}catch{return false;}
-      });
-    } catch(error) {return refuse(error.message);}
-    const missingTestPath=missingDeclaredTestPath(dir,spec,origin);
+    const resolved=this.resolveWorkspaceCheck({dir,input,a},checkId,testFiles);
+    if(Object.hasOwn(resolved,'refusal')) return refuse(resolved.refusal);
+    if(resolved.unconfigured) { this.store.transaction(()=>this.store.lifecycle(requestId,'check_skipped',`worker:${subject}`,`check_id=${checkId};no_check_configured`,{claim_id:claimId})); return {check_id:checkId,skipped:true,reason:'no_check_configured',available_checks:availableChecks(input.github_repo,dir)}; }
+    const {missingTestPath,missingBudget,spec,template,named,origin,ownerAuthorization,preDiff,preDiffError,jobBudget}=resolved;
     if(missingTestPath) {
       const error=`check_test_path_missing: ${missingTestPath}`;
       this.store.transaction(()=>this.store.lifecycle(requestId,'check_failed','system',`check_id=${checkId};blocker=${error}`,{claim_id:claimId}));
       return {check_id:checkId,status:'failed',blocker:'check_test_path_missing',error,test_paths:spec.test_paths};
     }
+    if(missingBudget) return capabilityNotAvailable(execution,missingBudget);
     // The same definition resolved from the base commit alone: equal means the candidate did not change what the check is.
     let baseSpec=null;
     try{baseSpec=named?ownerAuthorization.spec:withCheckMetadata(savedWorkspaceMirror(dir,requestId),input.base_sha,base=>detectCheck(input.github_repo,base,checkId));}catch{}
-    // The owner definition and budget authorize execution. A repository edit
-    // may lower that budget, but cannot replace the owner command or raise any limit.
-    let authorizedBudget,candidateBudget;
-    try {
-      authorizedBudget=parseHostBudget(ownerAuthorization.spec.host_budget);
-      const candidateSpec=workspaceCheck(input.github_repo,dir,named?'default':checkId);
-      candidateBudget=candidateSpec?.host_budget?parseHostBudget(candidateSpec.host_budget):authorizedBudget;
-    } catch{return capabilityNotAvailable(execution,'host_budget_missing: declare a valid host_budget in owner configuration');}
-    const jobBudget=Object.fromEntries(Object.entries(authorizedBudget).map(([key,value])=>[key,Math.min(value,candidateBudget[key])]));
     const checkRunId=`check_${randomUUID()}`;
     // A diff that git cannot produce (an unreadable path) is recorded as unavailable; the check still runs and its row is kept.
     const diffSha=preDiff?.sha256??'unavailable';
