@@ -17,14 +17,17 @@ export function followTarget({ ownBin, env = process.env, argv = [] }) {
   const home = env.DALAN_HOME ? path.resolve(env.DALAN_HOME) : readDefaultHome(env);
   if (!home) return null;
   const current = path.join(home, 'current');
-  const unavailable = () => Object.assign(new Error('The service version pointer exists but its CLI cannot be read. Repair or reinstall the service’s current version.'), {code:'DALAN_CURRENT_UNAVAILABLE'});
+  // Repair and identification commands run this copy when the pointer is broken, so they stay usable to fix it.
+  const repair = ['--help', '-h', 'help', '--version', '-v', 'doctor', 'service', 'setup'].includes(argv[0]);
+  const unavailable = () => repair ? null : Object.assign(new Error('The service version pointer exists but its CLI cannot be read. Repair or reinstall the service’s current version (dalan doctor, dalan service, or dalan setup), or set DALAN_NO_FOLLOW=1 to use this copy.'), {code:'DALAN_CURRENT_UNAVAILABLE'});
+  const fail = () => { const error = unavailable(); if (error) throw error; return null; };
   try { fs.lstatSync(current); }
-  catch (error) { if (error?.code === 'ENOENT') return null; throw unavailable(); }
+  catch (error) { if (error?.code === 'ENOENT') return null; return fail(); }
   const target = real(path.join(current, 'bin', 'dalan.mjs')), own = real(ownBin);
-  if (!target || !own) throw unavailable();
+  if (!target || !own) return fail();
   let stat;
-  try { stat = fs.statSync(target); } catch { throw unavailable(); }
-  if (!stat.isFile()) throw unavailable();
+  try { stat = fs.statSync(target); } catch { return fail(); }
+  if (!stat.isFile()) return fail();
   return target !== own ? target : null;
 }
 

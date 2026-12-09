@@ -169,8 +169,14 @@ test('recent-jobs parses the bounded CLI options and reads only private local re
   fs.writeFileSync(file, '{"request_id":"'+id+'","token":"'+proof+'","body":', {mode:0o600});
   fs.utimesSync(file,1,1);
   for(let i=0;i<81;i++) fs.writeFileSync(ownerReceiptFile(directory,'request_bad_fixture_'+i),'{}',{mode:0o600});
-  assert.deepEqual(recentReceiptProofs(directory),[{id,capability:proof}]);
-  assert.deepEqual(recentReceiptProofs(path.join(directory,'absent')),[]);
+  assert.deepEqual(recentReceiptProofs(directory),{items:[{id,capability:proof}],partial:false});
+  assert.deepEqual(recentReceiptProofs(path.join(directory,'absent')),{items:[],partial:false});
+  for(const budget of [{scanMs:0},{maxEntries:1}]) {
+    const capped=recentReceiptProofs(directory,budget);
+    assert.equal(capped.partial,true,'scan budget returns a partial list instead of failing');
+    assert.match(capped.warning,/partial/);
+    assert.ok(capped.items.length<=1);
+  }
 });
 
 test('owned recent jobs sort by creation, bound the first line and never return the receipt or whole payload', () => {

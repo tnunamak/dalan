@@ -5,8 +5,9 @@ import { redactSinkText } from './redaction.mjs';
 
 export const recentJobLimit = 50;
 const receiptLimit = 80, lineProbe = 513, previewLimit = 160;
-// Time, not entry count, bounds the scan: a home with 69,000 receipts scans in about 1 s.
-const receiptScanMs = 5_000;
+// Time and entry count bound the scan: a home with 69,000 receipts scans in about 1 s.
+const receiptScanMs = 5_000, receiptScanEntries = 50_000;
+export const recentJobsPartialWarning = 'recent jobs scan stopped at its budget; this list is partial (newest first among scanned receipts) and may miss jobs in this home';
 const requestId = /^[-\w]{8,128}$/;
 const capability = /^[a-f0-9]{64}$/;
 const receiptName = /^[a-f0-9]{64}\.json$/;
@@ -73,20 +74,22 @@ function readReceiptHeader(directory,file,uid) {
 }
 
 // Only the current private OS home. Keep the newest valid proofs, not the
-// newest filenames. Never read the rest of a receipt or silently return a
-// partial answer when the scan budget is exhausted.
-export function recentReceiptProofs(directory) {
+// newest filenames. Never read the rest of a receipt. When the scan budget
+// is exhausted, return the newest proofs scanned so far, marked partial,
+// instead of failing outright in a large home.
+export function recentReceiptProofs(directory,{scanMs=receiptScanMs,maxEntries=receiptScanEntries}={}) {
   const uid=process.getuid();
   let folder;
   try { folder=fs.lstatSync(directory); }
-  catch(error) { if(error.code==='ENOENT') return []; throw error; }
+  catch(error) { if(error.code==='ENOENT') return {items:[],partial:false}; throw error; }
   if(!folder.isDirectory()||folder.uid!==uid||(folder.mode&0o077)!==0) throw new Error('recent jobs requires a private receipt directory owned by this user');
   const latest=[];
-  const deadline=performance.now()+receiptScanMs;
+  const deadline=performance.now()+scanMs;
+  let partial=false, scanned=0;
   const dir=fs.opendirSync(directory);
   try {
     for(let entry;(entry=dir.readSync());) {
-      if(performance.now()>=deadline) throw new Error('recent jobs stopped before it could finish scanning receipts in this home');
+      if(scanned++>=maxEntries||performance.now()>=deadline) { partial=true; break; }
       if(!receiptName.test(entry.name)) continue;
       const file=path.join(directory,entry.name);
       let stat;
@@ -107,8 +110,8 @@ export function recentReceiptProofs(directory) {
       if(latest.length>receiptLimit) latest.pop();
     }
   } finally { dir.closeSync(); }
-  if(performance.now()>=deadline) throw new Error('recent jobs stopped before it could finish scanning receipts in this home');
-  return latest.map(({proof})=>proof);
+  if(!partial&&performance.now()>=deadline) partial=true;
+  return {items:latest.map(({proof})=>proof),partial,...(partial?{warning:recentJobsPartialWarning}:{})};
 }
 
 // No full brief ever crosses the database interface. A long first line is

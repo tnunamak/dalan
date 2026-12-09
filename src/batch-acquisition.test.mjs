@@ -208,3 +208,15 @@ test('the original connection is required even when the sealed receipt has no li
   live=false;
   await assert.rejects(store.claimBatch(connected,impossible),/claimant connection is not live/);
 });
+
+test('a lapsed unstarted handoff is listed but never batch-recommended or batch-claimed',async t=>{
+  const lapsed='batch_lapsed_handoff',fresh='batch_fresh_handoff';
+  const {store}=fixture(t,[lapsed,fresh]);
+  store.handoffLapsed=id=>id===lapsed;
+  assert.ok(store.listPending(worker).some(row=>row.request_id===lapsed),'explicit individual claim stays possible from the listing');
+  assert.deepEqual(store.nextQueued(2,null,worker).next_queued.map(row=>row.request_id),[fresh]);
+  assert.deepEqual(store.batchClaimRoom(subject,worker,6,6).ready.map(row=>row.request_id),[fresh]);
+  const reply=await store.claimBatch({...options,acquisitionId:'lapsed-handoff-fixture'},take(store));
+  assert.deepEqual(reply.claims.map(x=>x.request_id),[fresh]);
+  assert.equal(store.get(lapsed).status,'queued');
+});

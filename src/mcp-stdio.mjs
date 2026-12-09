@@ -43,6 +43,8 @@ export const MAX_INPUT_FRAME_BYTES = 1024 * 1024 + 1;
 const SUBMIT_NEXT = 'Check dalan_status or dalan_result later, or read the inbox.';
 const CLI = path.join(import.meta.dirname, '../bin/dalan.mjs');
 const requestId = { type: 'string', pattern: '^\\w[-\\w]{7,127}$', description: 'The request_id of a submitted job; it cannot start with a dash.' };
+// Existing jobs may carry a dash-leading ID (older submissions allowed one); lookup tools accept it so dalan_jobs results are usable.
+const existingRequestId = { type: 'string', pattern: '^[-\\w]{8,128}$', description: 'The request_id of an existing job; it may start with a dash.' };
 
 const submitProperties = {
   assignment: { type: 'object', description: 'The assignment: request_id (8-128 letters, digits, _ or -; cannot start with a dash), brief, inputs (array; [] for none), expected_output, and the other fields `dalan submit` accepts.',
@@ -61,7 +63,7 @@ export const TOOLS = [
     description: 'Queue a bounded job for a Dalan worker (same checks as `dalan submit`). Returns the request_id and the bridge verdict. A clarify or reject verdict comes back as an error result with the reasons; fix the assignment and submit again. Resubmitting the same assignment is safe.',
     inputSchema: { type: 'object', additionalProperties: false, required: ['assignment'], properties: {
       ...submitProperties,
-      follows: { ...requestId, description: 'A finished predecessor this bridge home owns. Its result is not copied.' },
+      follows: { ...existingRequestId, description: 'A finished predecessor this bridge home owns. Its result is not copied.' },
       dry_run: { type: 'boolean', description: 'Check the assignment and store nothing.' },
       queue_anyway: { type: 'boolean', description: 'Queue even when the bridge would defer or warn.' },
       refuse_defer: { type: 'boolean', description: 'Fail instead of deferring.' } } },
@@ -71,7 +73,7 @@ export const TOOLS = [
     inputSchema: { type: 'object', additionalProperties: false, required: ['assignment'], properties: submitProperties },
     annotations: { title: 'Forecast a job', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false } },
   { name: 'dalan_jobs', title: 'Find your recent jobs',
-    description: 'Read recent jobs with verified owner receipts in this local bridge home, newest first. Returns only IDs, state, worker, creation time and a redacted preview. Does not cancel or mark jobs read.',
+    description: 'Read recent jobs with verified owner receipts in this local bridge home, newest first. Returns only IDs, state, worker, creation time and a redacted preview; a partial scan adds partial:true and a warning. Does not cancel or mark jobs read.',
     inputSchema: { type: 'object', additionalProperties: false, properties: {
       limit: { type: 'integer', minimum: 1, maximum: 50, description: 'Maximum results (default 15).' },
       filter: { type: 'string', maxLength: 80, description: 'Optional case-insensitive text in the returned fields.' } } },
@@ -79,38 +81,38 @@ export const TOOLS = [
   { name: 'dalan_cancel', title: 'Cancel a job',
     description: 'Stop a queued job or ask the worker on a claimed job to stop. Use dalan_jobs first if you do not know the request ID. The reply states the job’s state.',
     inputSchema: { type: 'object', additionalProperties: false, required: ['request_id'], properties: {
-      request_id: requestId,
+      request_id: existingRequestId,
       reason: { type: 'string', description: 'Optional reason for cancelling the job.' } } },
     annotations: { title: 'Cancel a job', readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false } },
   { name: 'dalan_accept', title: 'Accept or reject a job result',
     description: 'Record an accept or reject verdict for a job result as its requester, using the existing CLI checks.',
     inputSchema: { type: 'object', additionalProperties: false, required: ['request_id', 'verdict'], properties: {
-      request_id: requestId, verdict: { type: 'string', enum: ['accept', 'reject'] },
+      request_id: existingRequestId, verdict: { type: 'string', enum: ['accept', 'reject'] },
       note: { type: 'string', description: 'Optional note explaining the verdict.' } } },
     annotations: { title: 'Accept or reject a job result', readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false } },
   { name: 'dalan_correct', title: 'Correct an earlier job',
     description: 'Submit a new job to correct an earlier job you submitted. This cancels nothing; the earlier job’s result can no longer be accepted. Returns the new request_id and verdict.',
     inputSchema: { type: 'object', additionalProperties: false, required: ['revises', 'assignment'], properties: {
-      revises: requestId, ...submitProperties } },
+      revises: existingRequestId, ...submitProperties } },
     annotations: { title: 'Correct an earlier job', readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false } },
   { name: 'dalan_wait', title: 'Wait for a job',
     description: `Wait for a job to reach a stop (finished, blocker, question, cancelled, worker_break). Returns after at most timeout_seconds (default ${WAIT_DEFAULT}, maximum ${WAIT_MAX}) with the current state; status "timeout" means it is still running, so call again. If dalan_wait reports a waiting question: call dalan_questions, then dalan_answer, then dalan_wait again.`,
     inputSchema: { type: 'object', additionalProperties: false, required: ['request_id'], properties: {
-      request_id: requestId,
+      request_id: existingRequestId,
       timeout_seconds: { type: 'integer', minimum: 1, maximum: WAIT_MAX, default: WAIT_DEFAULT, description: `Seconds to wait; values above ${WAIT_MAX} are lowered to ${WAIT_MAX}.` } } },
     annotations: { title: 'Wait for a job', readOnlyHint: true, openWorldHint: false } },
   { name: 'dalan_result', title: 'Read a job result',
     description: `Read the current state of a job, with the worker's report once it has finished. Secrets are redacted and output is capped at ${RESULT_CAP_BYTES / 1024} KiB.`,
-    inputSchema: { type: 'object', additionalProperties: false, required: ['request_id'], properties: { request_id: requestId } },
+    inputSchema: { type: 'object', additionalProperties: false, required: ['request_id'], properties: { request_id: existingRequestId } },
     annotations: { title: 'Read a job result', readOnlyHint: true, openWorldHint: false } },
   { name: 'dalan_questions', title: 'Read job questions',
     description: 'Read identified questions with the local owner receipt. Several can be open at once; answer each by its question_id, then wait again. Human-only questions still require operator action.',
-    inputSchema: { type: 'object', additionalProperties: false, required: ['id'], properties: { id: requestId } },
+    inputSchema: { type: 'object', additionalProperties: false, required: ['id'], properties: { id: existingRequestId } },
     annotations: { title: 'Read job questions', readOnlyHint: true, openWorldHint: false } },
   { name: 'dalan_answer', title: 'Answer a job question',
     description: 'Answer an identified clarification through the CLI answer journal. Exact retries reuse the saved envelope; different text for the same saved attempt is refused. Then call dalan_wait again. This cannot answer human-only questions with owner authority alone.',
     inputSchema: { type: 'object', additionalProperties: false, required: ['id', 'question_id', 'text'], properties: {
-      id: requestId,
+      id: existingRequestId,
       question_id: { type: 'string', pattern: '^(?!-)[A-Za-z0-9_.:-]{1,128}$' },
       text: { type: 'string', description: `Nonblank answer, at most ${MAX_ANSWER_BYTES} UTF-8 bytes. Text beginning with a dash is not supported by the CLI.` } } },
     annotations: { title: 'Answer a job question', readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false } },
@@ -124,10 +126,11 @@ const handleId = {type:'string',pattern:'^sg_[A-Za-z0-9_-]{22,80}$',
 // Refusal text for a value that fails a schema pattern, by schema; kept out of the schema so clients see only standard keywords.
 const patternMessages = new Map([
   [handleId, 'is not a handle Dalan returned (sg_ and 22-80 letters, digits, _ or -). Leave subagent_id out on a first offer: Dalan returns one to keep. For a job an earlier session asked for: Use dalan_jobs to find your request ID, then call dalan_result or dalan_cancel with it.'],
-  [requestId, 'is not a valid request id (8-128 letters, digits, _ or -; cannot start with a dash). Use dalan_jobs to find a job you asked for.'],
+  [requestId, 'is not a valid request id for a new job (8-128 letters, digits, _ or -; cannot start with a dash). Use dalan_jobs to find a job you asked for.'],
+  [existingRequestId, 'is not a valid request id (8-128 letters, digits, _ or -). Use dalan_jobs to find a job you asked for.'],
 ]);
 const nativePolicy = {type:'boolean',description:'Refuse ordinary work if native MCP Tasks semantics are required.'};
-const workIdProps = {subagent_id:handleId,request_id:requestId};
+const workIdProps = {subagent_id:handleId,request_id:existingRequestId};
 const localSelectionProps = {
   local_context_file:{type:'string',description:'One relative Markdown or text file in the local operator-configured requester context root.'},
   require_local_context:{type:'boolean',description:'Refuse without creating a job if no local_context_file is provided.'},
@@ -169,9 +172,9 @@ const workTools = [
   workTool('dalan_work_artifact','Read exact work artifact','Return bounded sealed bytes for this authorized work and subagent, including intermediate artifacts before finish.',
     {...workIdProps,artifact_id:workArtifactId},['subagent_id','request_id','artifact_id'],true),
   workTool('dalan_work_follow','Follow up on continuing work','Offer a new request on the same handle after an identified predecessor.',
-    {...submitProperties,...continuingDestination,assignment:continuingAssignment,subagent_id:handleId,prior_request_id:requestId,require_native_tasks:nativePolicy,...localSelectionProps},['assignment','subagent_id','prior_request_id']),
+    {...submitProperties,...continuingDestination,assignment:continuingAssignment,subagent_id:handleId,prior_request_id:existingRequestId,require_native_tasks:nativePolicy,...localSelectionProps},['assignment','subagent_id','prior_request_id']),
   workTool('dalan_work_correct','Replace active continuing work','Atomically revoke the prior queued or claimed work and queue its linked correction on the same handle. Does not promise physical stop or an immediate worker handoff.',
-    {assignment:continuingAssignment,subagent_id:handleId,prior_request_id:requestId,require_native_tasks:nativePolicy},
+    {assignment:continuingAssignment,subagent_id:handleId,prior_request_id:existingRequestId,require_native_tasks:nativePolicy},
     ['assignment','subagent_id','prior_request_id'],false,true),
   workTool('dalan_work_questions','Read continuing work questions','Read current clarification questions using the local owner credential.',
     workIdProps,['subagent_id','request_id'],true),
