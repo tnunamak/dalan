@@ -547,6 +547,20 @@ export function sensitiveMasks(dir,repo,copyDir) {
   if(maskedPaths.length>MASK_LIMIT) throw new Error(`sensitive_mask_limit: ${maskedPaths.length} sensitive files in the checkout (limit ${MASK_LIMIT}); a check cannot be confined around that many`);
   return {paths:maskedPaths,sourceExemptions,policyError:policy.error};
 }
+// Drop each file section whose path is excluded, naming it in omissions. Only the shown text changes; the patch
+// and its digest stay whole for the owner.
+export function withoutExcludedSections(patch,excluded,omissions) {
+  const paths=(excluded??[]).map(entry=>entry?.path).filter(file=>typeof file==='string');
+  if(!paths.length||!patch) return patch;
+  let kept='';
+  for(const section of patch.split(/^(?=diff --git )/m)) {
+    const header=section.split('\n',1)[0];
+    const file=section.startsWith('diff --git ')?paths.find(file=>header.endsWith(` b/${file}`)||header.startsWith(`diff --git a/${file} `)):undefined;
+    if(file===undefined) {kept+=section;continue;}
+    omissions.push({path:file,size:null,reason:'excluded'});
+  }
+  return kept;
+}
 // Excluded implementation files never enter the runner's source tree. Skip-worktree
 // keeps these deliberate omissions out of the worker's patch without reading blobs.
 export function withholdExcludedPaths(dir,assignment) {
@@ -1817,8 +1831,10 @@ export class Workspace {
       return {...check,id:check.check_run_id,applies_to_current_diff:matches,matches_current_diff:matches};
     });
     const checks_skipped=this.store.db.prepare("SELECT reason,at FROM lifecycle_events WHERE request_id=? AND claim_id=? AND type='check_skipped' ORDER BY id").all(requestId,claimId).map(({reason,at})=>({reason:redactOutput(String(reason).replace(/^check_id=[^;]*;/,'')).slice(0,200),at}));
-    let display=redactSecrets(diff.patch).text;
-    if(/^GIT binary patch$/m.test(diff.patch)) display='[binary diff withheld; owner patch required]';
+    // A read-only job's excluded files stay out of the diff it is shown, as read_file keeps them out of reach.
+    const shown=a.assignment.execution_scope==='implementation'?diff.patch:withoutExcludedSections(diff.patch,a.assignment.scope_excluded,diff.omissions);
+    let display=redactSecrets(shown).text;
+    if(/^GIT binary patch$/m.test(shown)) display='[binary diff withheld; owner patch required]';
     if(diff.patch) {
       // Ordinary hunks may start inside a PEM body. Inspect complete tracked context
       // before displaying any hunk; the owner-only patch and its digest stay intact.

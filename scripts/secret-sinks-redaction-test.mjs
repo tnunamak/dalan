@@ -460,7 +460,7 @@ const NORMAL_TEXT=[
 const NORMAL_LONG=[BASE64,JSON.stringify({artifact:BASE64})];
 const SECRET_TEXT=()=>[
   `Bearer ${OP}`,`api_key=${OP}`,`password: ${OP}`,JSON.stringify({access_token:OP}),`cookie: sid=ok; other=${OP}`,
-  'prefix'+'ghp_'+'A'.repeat(36),`https://user:${OP}@host.invalid/`,`whsec_${OP}`,`value ${KNOWN} here`,
+  'prefix'+'ghp_'+'A'.repeat(36),`https://user:${OP}@host.acme-corp.io/`,`whsec_${OP}`,`value ${KNOWN} here`,
   JSON.stringify({a:'Bearer',b:OP}),JSON.stringify(['Bearer',OP]),JSON.stringify(['password=',OP]),
   ...pemBodies().map(p=>p.noBegin),
 ];
@@ -512,6 +512,11 @@ test('model: secret inputs are masked by every sink and refused at intake',() =>
     for(const [name,sink] of [['redactOutput',redactOutput],['redactLogEntry',redactLogEntry],['redactSinkText',v=>redactSinkText(JSON.stringify(v))]]) {
       if(JSON.stringify(sink(value)).includes(OP)) failures.push(`${name} leaks ${JSON.stringify(value)}`);
     }
+  }
+  // A password URL on an RFC 2606 or RFC 6761 reserved host is a fixture: intake admits it, every sink still masks it.
+  for(const text of [`https://user:${OP}@host.invalid/`,`https://user:${OP}@example.test/profile`]) {
+    if(hasSecretContent({brief:text})) failures.push(`intake refuses fixture ${text.slice(0,60)}`);
+    for(const [name,sink] of Object.entries(TEXT_SINKS)) if(JSON.stringify(sink(text)).includes(OP)) failures.push(`${name} leaks ${text.slice(0,60)}`);
   }
   assert.deepEqual(failures,[]);
 });

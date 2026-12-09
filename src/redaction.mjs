@@ -2,7 +2,13 @@ import {crc32,gunzipSync,inflateRawSync} from 'node:zlib';
 
 // One content policy for admission and every worker-visible text path.
 // Known-prefix families match even glued to a word character; the generic shapes keep a leading word boundary.
-const tokenContent=/(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{30,}|AKIA[A-Z0-9]{16}|\bsk-[A-Za-z0-9_-]{24,}|sk_(?:live|test)_[A-Za-z0-9]{16,}|rk_live_[A-Za-z0-9]{16,}|(?:xoxe\.)?(?:xox[abposr]|xapp)-[A-Za-z0-9-]{10,}|xoxe-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{35}|whsec_[A-Za-z0-9+/=_-]{8,}|glpat-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{36}|(?:https:\/\/)?hooks\.slack\.com\/services\/T[A-Z0-9]{8,}\/B[A-Z0-9]{8,}\/[A-Za-z0-9]{20,}|\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|GOCSPX-[A-Za-z0-9_-]{20,}|\bya29\.[A-Za-z0-9_-]{20,}|\b1\/\/[A-Za-z0-9_-]{30,}|\b\d{8,10}:[A-Za-z0-9_-]{35}|\b[A-Za-z0-9_-]{24}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27})\b|(?<![a-z0-9+.-])\b[a-z][a-z0-9+.-]*:\/\/[^\s:@\/]+:[^\s@\/]+@(?!(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|db|postgres|mysql|redis|mongo|example\.(?:com|org|net)|host\.docker\.internal)\b)[^\s\/]+/i;
+// Token families, then URL userinfo (a password in a URL), which skips local hosts. Output masks every such URL.
+// Admission refuses one only when its host can be a real service: RFC 2606 and RFC 6761 reserved names
+// (*.test, *.example, *.invalid, *.localhost) are fixtures, so a test that writes one is not refused.
+const tokenFamilies=/(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{30,}|AKIA[A-Z0-9]{16}|\bsk-[A-Za-z0-9_-]{24,}|sk_(?:live|test)_[A-Za-z0-9]{16,}|rk_live_[A-Za-z0-9]{16,}|(?:xoxe\.)?(?:xox[abposr]|xapp)-[A-Za-z0-9-]{10,}|xoxe-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{35}|whsec_[A-Za-z0-9+/=_-]{8,}|glpat-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{36}|(?:https:\/\/)?hooks\.slack\.com\/services\/T[A-Z0-9]{8,}\/B[A-Z0-9]{8,}\/[A-Za-z0-9]{20,}|\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|GOCSPX-[A-Za-z0-9_-]{20,}|\bya29\.[A-Za-z0-9_-]{20,}|\b1\/\/[A-Za-z0-9_-]{30,}|\b\d{8,10}:[A-Za-z0-9_-]{35}|\b[A-Za-z0-9_-]{24}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27})\b/i;
+const passwordUrl=/(?<![a-z0-9+.-])\b[a-z][a-z0-9+.-]*:\/\/[^\s:@\/]+:[^\s@\/]+@(?!(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|db|postgres|mysql|redis|mongo|example\.(?:com|org|net)|host\.docker\.internal)\b)[^\s\/]+/i;
+const refusablePasswordUrl=/(?<![a-z0-9+.-])\b[a-z][a-z0-9+.-]*:\/\/[^\s:@\/]+:[^\s@\/]+@(?!(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|db|postgres|mysql|redis|mongo|example\.(?:com|org|net)|host\.docker\.internal)\b|(?:[a-z0-9-]+\.)+(?:test|example|invalid|localhost)(?![a-z0-9.-]))[^\s\/]+/i;
+const tokenContent=new RegExp(`${tokenFamilies.source}|${passwordUrl.source}`,'i');
 
 function dashEnd(input,start) {
   let end=start+1;
@@ -340,7 +346,16 @@ export const privateKeyHeader=Object.freeze({test(value) {
   for(const marker of legacyArmorMarkers(input)) if(marker.kind==='BEGIN') return true;
   return false;
 }});
-export const secretContent=Object.freeze({test(value) {return knownSecretRanges(String(value)).length>0||privateKeyHeader.test(value)||tokenContent.test(value);}});
+export const secretContent=Object.freeze({test(value) {const text=String(value);return knownSecretRanges(text).length>0||privateKeyHeader.test(text)||tokenFamilies.test(text)||refusablePasswordUrl.test(text);}});
+// The rule secretContent matched, for a refusal that must say why without echoing the value.
+export function secretContentRule(value) {
+  const text=String(value);
+  if(knownSecretRanges(text).length) return 'registered_credential';
+  if(privateKeyHeader.test(text)||pemBodyRanges(text).next().done===false) return 'private_key_armor';
+  if(tokenFamilies.test(text)) return 'token_format';
+  if(refusablePasswordUrl.test(text)) return 'password_url';
+  return null;
+}
 
 // Intake refuses only known values and strong formats (armor, PEM bodies, token families, URL userinfo).
 // Inspect actual string values: JSON serialization hides marker line breaks.

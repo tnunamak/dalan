@@ -516,6 +516,8 @@ function mayPrepareCheckMetadata(response,worker,subject=null) {
     (subject===null||claim.subject===subject)&&!store.leaseExpired(claim);
 }
 function workerWorkspaceAllowed(worker,requestId=null) { const policy=repoPolicyFor({request_id:requestId});return policy.legacy||policy.workers.get(worker)?.workspaceAllowed===true; }
+// Claim guidance and the unread-repository finish check point a worker at workspace reads only when it has them.
+store.workspaceReads=(worker,requestId)=>workspaceEnabled&&workerWorkspaceAllowed(worker,requestId);
 function hasWorkspaceFinishEvidence(requestId) {
   return !!store.db.prepare(`SELECT
     EXISTS(SELECT 1 FROM workspaces WHERE request_id=?) OR
