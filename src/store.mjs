@@ -4368,7 +4368,7 @@ export class Store {
     // Decorate after replay validation too, including receipts stored before this field existed.
     return question?result:nonterminalOutcome(id,{...result,...this.heartbeatForHeldClaim(id,claimId,worker)});
   }
-  progressInTransaction(id,claimId,note,subject='local-principal',blocker=false,worker='dot',question=null) {
+  progressInTransaction(id,claimId,note,subject='local-principal',blocker=false,worker='dot',question=null,{acceptedCheckpoint=false}={}) {
     if(!this.db.isTransaction) throw new Error('progress requires a caller-owned transaction');
     const claim=this.assertClaim(id,claimId,subject,worker);
     const a=this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id);
@@ -4386,12 +4386,16 @@ export class Store {
     }
     const protocol=this.isProtocolJob(id),handoff=claim.acquisition_id?.startsWith(HANDOFF_ACQUISITION_PREFIX)===true;
     const text=typeof note==='string'?note.trim():'';
-    const substantive=!protocol&&!handoff&&!question&&text!==''&&!text.startsWith('dispatched_at=');
-    // The epoch resets last_progress_at. An exact repeat of the most recent
-    // note is kept for audit, but does not extend the lease again.
-    const previous=substantive&&claim.last_progress_at?this.db.prepare(
-      'SELECT note FROM progress WHERE request_id=? AND worker=? AND created_at=? ORDER BY id DESC LIMIT 1'
-    ).get(id,worker,claim.last_progress_at)?.note:null;
+    const substantive=!protocol&&!handoff&&!question&&!acceptedCheckpoint&&text!==''&&!text.startsWith('dispatched_at=');
+    // Only ordinary substantive progress replaces its repeat marker. The
+    // marker survives non-work notes and restarts, but belongs to one claim.
+    const fingerprint=substantive?createHash('sha256').update(text).digest('hex'):null;
+    const prior=fingerprint===null?null:this.db.prepare(
+      'SELECT note_digest FROM claim_progress_dedup WHERE request_id=? AND claim_id=?'
+    ).get(id,claimId)?.note_digest;
+    const changed=fingerprint!==null&&prior!==fingerprint;
+    if(changed)this.db.prepare(`INSERT INTO claim_progress_dedup(request_id,claim_id,note_digest) VALUES(?,?,?)
+      ON CONFLICT(request_id) DO UPDATE SET claim_id=excluded.claim_id,note_digest=excluded.note_digest`).run(id,claimId,fingerprint);
     const at=this.stamp();
     this.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)').run(id,note,at,worker);
     this.recordClaimDenials(id,note,worker);
@@ -4400,7 +4404,7 @@ export class Store {
     // An explicit start/progress report is meaningful; dispatcher telemetry is not.
     const started=(!note.startsWith('dispatched_at=')||question)&&this.startHandoff(claim);
     if(!started) {
-      if(question||protocol||(handoff?this.hasRecentClaimWork(claim):substantive&&previous?.trim()!==text))this.refreshClaimActivity(id,claim.claim_id);
+      if(question||protocol||acceptedCheckpoint||(handoff?this.hasRecentClaimWork(claim):changed))this.refreshClaimActivity(id,claim.claim_id);
       else this.observeClaimActivity(id,claim.claim_id);
     }
     const isBlocker=blocker||/^\s*(?:BLOCKED:|QUESTION:)/im.test(note);
