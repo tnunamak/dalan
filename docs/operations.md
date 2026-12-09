@@ -14,6 +14,7 @@ Fresh homes use Dalan directories; existing installations retain their populated
 
 ## Find a request ID across local sessions
 
+`dalan recent-jobs` lists this home's recent jobs with their request IDs.
 Run `dalan recent-jobs --filter notes --limit 10` or call the local `dalan_jobs` tool. It lists jobs whose private receipts are available to the same bridge home, not general bridge history. It returns request IDs, state, worker, creation time and a redacted one-line preview. Use the exact request ID separately with `dalan get` or, if authorized to stop that job, `dalan cancel`.
 
 ## Stable read interface

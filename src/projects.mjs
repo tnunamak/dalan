@@ -620,7 +620,9 @@ export function withCheckMetadata(mirror, sha, fn) {
 export function checkSummary(spec) {
   const text = argv => argv.map(a => a === '/runtime/node' ? 'node' : a).join(' ');
   const command = `${spec.install_argv ? `${text(spec.install_argv)} && ` : ''}${text(spec.argv)}`;
-  return `${command.length > 200 ? `${command.slice(0, 197)}...` : command} (limit ${Math.round(spec.timeout_ms / 1000)} s)`;
+  const globs = spec.test_path_globs?.join(', ');
+  const selection = globs ? `; optional test_files: 1 to 16 existing files matching ${globs.length > 200 ? `${globs.slice(0, 197)}...` : globs}` : '';
+  return `${command.length > 200 ? `${command.slice(0, 197)}...` : command} (limit ${Math.round(spec.timeout_ms / 1000)} s)${selection}`;
 }
 
 // Every check spec (id -> normalized spec) at a pinned commit.

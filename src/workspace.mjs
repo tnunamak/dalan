@@ -1127,12 +1127,14 @@ export class Workspace {
       const available=[...candidates,...named.map(([id])=>id)];
       const namedRefusals=new Map(named.map(([id])=>[id,noHost||hostCheckRefusal(assignment,repo,id,null,absent)]));
       const {namedDetails,runnable,reason}=summarizeCheckAvailability(candidates,named,noHost,namedMissing,id=>namedRefusals.get(id));
-      const details={...(candidates.length?this.checkDetails(assignment,repo,candidates,dir,worker):{}),...namedDetails};
+      const selectable=[];
+      const details={...(candidates.length?this.checkDetails(assignment,repo,candidates,dir,worker,selectable):{}),...namedDetails};
+      const guidance=selectable.length?`${CHECK_GUIDANCE} For checks that list permitted test globs, pass optional test_files to choose 1 to 16 existing permitted files. Omit it to select matching changed test files.`:CHECK_GUIDANCE;
       // Report every declared check, even when unavailable on this host; leave the runnable list unchanged.
       const available_check_runnable=Object.fromEntries([...ownerRefusals,...namedRefusals].map(([id,refusal])=>[
         id,{runnable:!refusal,reason:refusal?(noHostCode??refusalCode(refusal)):null},
       ]));
-      return {available_checks:available,available_check_runnable,...(available.length?{available_check_details:details,check_guidance:CHECK_GUIDANCE}:{}),
+      return {available_checks:available,available_check_runnable,...(available.length?{available_check_details:details,check_guidance:guidance}:{}),
         host_execution_available:runnable,host_execution_unavailable_reason:reason,
         host_check_availability:{execution,cause:runnable?'ready':noHost&&readinessRefusal&&!baseRefusal?'host_readiness':'check_policy_or_configuration',
           ...(!runnable?{worker_action:'Return the patch and say which checks did not run.',
@@ -1173,11 +1175,12 @@ export class Workspace {
     } catch { return null; }
   }
   // id -> what run_check runs. Best effort: a check whose definition cannot be read is listed without a summary, never withheld.
-  checkDetails(assignment,repo,ids,dir,worker) {
+  checkDetails(assignment,repo,ids,dir,worker,selectable=[]) {
     let specs=null;
     try { specs=dir?null:this.checkMetadataFor(assignment,worker); } catch {}
     return Object.fromEntries(ids.map(id=>{
       let spec=null;try { spec=dir?detectCheck(repo,dir,id):specs?.[id]; } catch {}
+      if(spec?.test_path_globs) selectable.push(id);
       return [id,spec?checkSummary(spec):'no summary available'];
     }));
   }
