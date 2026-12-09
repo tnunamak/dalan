@@ -2,6 +2,12 @@
 
 This file lists user-visible changes, newest first. Check the section for your target release before you upgrade.
 
+## 0.9.62
+
+- A job sent with an objective, a stop rule and the requester's own brief now reaches the worker with that brief, word for word, after the objective and stop rule. Before, the brief was silently dropped and workers stopped for lack of steps (#627).
+- A worker can name up to 16 existing test files for a check that allows selection, so a fix that touches only source files can be proved with the tests that already cover it. The frozen legacy worker catalog is unchanged (#623).
+- Documentation: how to find a request ID for `dalan cancel`, how long a host check waits for another job's check, `dalan recent-jobs`, and how Muse runs now (#621, #624, #625, #626).
+
 ## 0.9.61
 
 - An agent can again find and cancel a job sent from an earlier session on a bridge home with many past jobs. In 0.9.60 the job list (`dalan recent-jobs`, MCP `dalan_jobs`) stopped after 50,000 receipts and refused to answer; it now scans every receipt within its 5-second limit (#619).
