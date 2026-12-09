@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {HANDOFF_ACQUISITION_PREFIX,Store,loadRedeliveryLimits} from '../src/store.mjs';
+import {HANDOFF_ACQUISITION_PREFIX,RUN_HANDOFF_GRACE_MS,Store,loadRedeliveryLimits,runEndingHandoff} from '../src/store.mjs';
 const root=process.env.DOT_BRIDGE_TEST_TMP??path.join(os.homedir(),'.tmp');
 fs.mkdirSync(root,{recursive:true});
 const dir=fs.mkdtempSync(path.join(root,'claim-guidance-'));
@@ -171,7 +171,24 @@ try {
       reads.workspaceReads=()=>true;
       const done=job('done-review');
       assert.notEqual(reads.finish('done-review',done.claim_id,'completed','merge','verdict: merge','subject').deferred,true);
+      // A run that hands its job off as it ends gives the claim back after a short grace, not the whole lease.
+      const lease=id=>Date.parse(reads.get(id).claim.lease_expires_at)-now;
+      const capped=job('capped-review');
+      reads.progress('capped-review',capped.claim_id,'Reading the change; three files left.','subject');
+      assert.ok(lease('capped-review')>RUN_HANDOFF_GRACE_MS,'ordinary progress keeps the full lease');
+      reads.progress('capped-review',capped.claim_id,'Coordinator handoff: worker timed out at run-age cap (330s) mid-review, not finished.','subject');
+      assert.equal(lease('capped-review'),RUN_HANDOFF_GRACE_MS);
+      now+=RUN_HANDOFF_GRACE_MS+1;
+      reads.sweepStaleLeases();
+      assert.equal(reads.get('capped-review').status,'queued');
+      assert.match(reads.get('capped-review').progress.at(-1).note,/^Coordinator handoff:/);
+      const resumed=job('resumed-review');
+      reads.progress('resumed-review',resumed.claim_id,'HANDOFF, NOT a verdict: wake-run window ending.','subject');
+      now+=1000;
+      reads.progress('resumed-review',resumed.claim_id,'Resumed in the next run: read the last two files.','subject');
+      assert.ok(lease('resumed-review')>RUN_HANDOFF_GRACE_MS,'later progress renews the lease');
+      assert.equal(runEndingHandoff('The handoff code path looks fine.'),false);
     } finally {reads.db.close();}
-    console.log('PASS an unread read-only repository job is turned back once with the workspace route; reads, builds and tool-less workers are stored');
+    console.log('PASS an unread read-only repository job is turned back once with the workspace route; a run-ending handoff gives the claim back after a short grace');
   }
 } finally {store.db.close();fs.rmSync(dir,{recursive:true,force:true});}

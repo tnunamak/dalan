@@ -107,6 +107,9 @@ const questionError=(code,message)=>Object.assign(new Error(`${code}: ${message}
 // it ran under before the idle phase existed. The claim's acquisition_id carries the prefix, so the Store needs no extra column.
 export const HANDOFF_ACQUISITION_PREFIX='handoff-', HANDOFF_WORK_LEASE_MS=600000, HANDOFF_START_MS=90000;
 export const PROVIDER_REFUSAL='refused_by_provider';
+// A progress note that opens with "handoff" marks a worker run ending with the job unfinished.
+export const RUN_HANDOFF_GRACE_MS=120000;
+export const runEndingHandoff=text=>/^(?:coordinator\s+)?handoff\b/i.test(text);
 
 // Text recognition is for the terminal report, not a source of routing or capability authority.
 function reportedRefusalKind(summary,result) {
@@ -2269,6 +2272,13 @@ export class Store {
     if(!protocolNat(deadline))protocolError('invalid_lease');
     this.db.prepare('UPDATE claims SET lease_deadline_at=?,lease_boot_id=?,lease_deadline_monotonic_ms=?,run_timeout_ms=? WHERE request_id=?')
       .run(iso(deadline),this.leaseBootId,this.monotonicDeadlineFor(deadline),runTimeoutMs,id);
+  }
+  shortenClaimLeaseInTransaction(id,claimId,graceMs) {
+    const claim=this.db.prepare("SELECT lease_deadline_at FROM claims WHERE request_id=? AND claim_id=? AND state='active'").get(id,claimId);
+    if(!claim)return;
+    const deadline=Math.min(this.nowMs()+graceMs,claim.lease_deadline_at?Date.parse(claim.lease_deadline_at):Infinity);
+    this.db.prepare('UPDATE claims SET lease_deadline_at=?,lease_boot_id=?,lease_deadline_monotonic_ms=? WHERE request_id=? AND claim_id=?')
+      .run(iso(deadline),this.leaseBootId,this.monotonicDeadlineFor(deadline),id,claimId);
   }
   workerClaimLeaseCap(worker) {
     const caps=this.limits.workerClaimLeaseMs;
@@ -4444,6 +4454,10 @@ export class Store {
       if(question||protocol||acceptedCheckpoint||(handoff?this.hasRecentClaimWork(claim):changed))this.refreshClaimActivity(id,claim.claim_id);
       else this.observeClaimActivity(id,claim.claim_id);
     }
+    // A run that hands its job off as it ends (Muse writes "Handoff: ..." or "Coordinator handoff: ..." at its run
+    // cap) leaves the claim with no one working it. Keep only a short grace for a finish from the same run; then the
+    // lease sweep requeues the job, with every note kept for the next claim. Later progress renews the lease as usual.
+    if(!protocol&&!question&&runEndingHandoff(text))this.shortenClaimLeaseInTransaction(id,claim.claim_id,RUN_HANDOFF_GRACE_MS);
     const isBlocker=blocker||/^\s*(?:BLOCKED:|QUESTION:)/im.test(note);
     this.lifecycle(id,question?'waiting':progressType(note,blocker),`worker:${subject}`,question?`question:ask:${question.questionId}`:null,claim);
     if(isBlocker) {
