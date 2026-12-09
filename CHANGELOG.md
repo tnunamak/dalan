@@ -2,6 +2,11 @@
 
 This file lists user-visible changes, newest first. Check the section for your target release before you upgrade.
 
+## 0.9.61
+
+- An agent can again find and cancel a job sent from an earlier session on a bridge home with many past jobs. In 0.9.60 the job list (`dalan recent-jobs`, MCP `dalan_jobs`) stopped after 50,000 receipts and refused to answer; it now scans every receipt within its 5-second limit (#619).
+- Eleven smaller fixes from earlier worker results: clearer advice when a pinned revision or repository field is missing, ACP results that point to the sealed patch instead of copying it into the conversation, bounded owner-state and mirror reads, and kept original errors when cleanup cannot be confirmed (#618).
+
 ## 0.9.60
 
 - A bridge no longer slows down or hangs after a restart when workers finish jobs: finding a finishing worker's next job no longer reads every claim the bridge ever made (#605).
