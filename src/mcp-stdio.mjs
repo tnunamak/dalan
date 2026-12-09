@@ -122,7 +122,10 @@ export const TOOLS = [
 const handleId = {type:'string',pattern:'^sg_[A-Za-z0-9_-]{22,80}$',
   description:'The handle an earlier offer returned. Leave it out on a first offer: Dalan returns one to keep.'};
 // Refusal text for a value that fails a schema pattern, by schema; kept out of the schema so clients see only standard keywords.
-const patternMessages = new Map([[handleId, 'is not a handle Dalan returned (sg_ and 22-80 letters, digits, _ or -). Leave subagent_id out on a first offer: Dalan returns one to keep. For a job an earlier session asked for: Use dalan_jobs to find your request ID, then call dalan_result or dalan_cancel with it.']]);
+const patternMessages = new Map([
+  [handleId, 'is not a handle Dalan returned (sg_ and 22-80 letters, digits, _ or -). Leave subagent_id out on a first offer: Dalan returns one to keep. For a job an earlier session asked for: Use dalan_jobs to find your request ID, then call dalan_result or dalan_cancel with it.'],
+  [requestId, 'is not a valid request id (8-128 letters, digits, _ or -; cannot start with a dash). Use dalan_jobs to find a job you asked for.'],
+]);
 const nativePolicy = {type:'boolean',description:'Refuse ordinary work if native MCP Tasks semantics are required.'};
 const workIdProps = {subagent_id:handleId,request_id:requestId};
 const localSelectionProps = {
@@ -249,7 +252,7 @@ const parseJson = text => { try { return JSON.parse(text); } catch { return unde
 const lastJsonLine = text => text.trim().split('\n').reverse().map(parseJson).find(v => v && typeof v === 'object');
 const hasWaitReport = value => !!value && (Object.hasOwn(value,'receipt_id')||Object.hasOwn(value,'report_result')||value.report_summary!=null);
 
-const RETRYABLE_CLI_READS = new Set(['forecast', 'wait', 'get', 'questions', 'status']);
+const RETRYABLE_CLI_READS = new Set(['forecast', 'wait', 'get', 'questions', 'status', 'recent-jobs']);
 export function cliError(run, label, requestId) {
   const mutation=!RETRYABLE_CLI_READS.has(label);
   const context={action:label,requestId,mutation};

@@ -16,7 +16,7 @@ export function resultDeliveryMetrics(db,since,until) {
   const notificationKinds=[...new Set(ackDestinations.flatMap(destination=>destination.terminalNotificationKinds))];
   const adapterNames=ackDestinations.map(destination=>destination.name);
   const legacy=db.prepare(`SELECT r.request_id,r.receipt_id,r.created_at,a.delivery,n.id,n.state,n.attempts,
-      ack.acknowledged_at
+      n.attempt_started_at,n.last_reconciled_at,n.terminal_at,ack.acknowledged_at
     FROM reports r JOIN assignments a USING(request_id)
     LEFT JOIN notifications n ON n.request_id=r.request_id AND n.kind IN (${inList(notificationKinds)}) AND n.body IS NULL AND n.created_at<=?
     LEFT JOIN legacy_result_acks ack ON ack.request_id=r.request_id AND ack.event_id=n.id
@@ -33,7 +33,16 @@ export function resultDeliveryMetrics(db,since,until) {
     };
     if(row.id!==null) {
       item.delivery_ids.push(row.id);
-      item.transport.push({delivery_id:row.id,state:row.state,attempts:row.attempts});
+      // The notification row is overwritten. A future attempt or transition can
+      // hide its prior state; only expose counts and states with cutoff evidence.
+      const attemptKnown=row.attempts===0||row.attempt_started_at!==null&&row.attempt_started_at<=until;
+      const savedStateAt=row.last_reconciled_at??row.terminal_at;
+      const stateKnown=attemptKnown&&!(row.terminal_at>until)&&!(row.last_reconciled_at>until)&&
+        (savedStateAt!==null&&(!row.attempt_started_at||savedStateAt>=row.attempt_started_at)||
+          row.state==='sending'&&row.attempt_started_at!==null||
+          row.state==='pending'&&row.attempts===0&&!row.attempt_started_at);
+      item.transport.push({delivery_id:row.id,state:stateKnown?row.state:null,attempts:attemptKnown?row.attempts:null,
+        ...(stateKnown?{}:{unknown_reason:'no transport state recorded at the report cutoff'})});
       if(row.acknowledged_at!==null&&row.acknowledged_at<=until) {
         item.state='receipt_observed';
         item.evidence='bound_legacy_host_ack';
@@ -49,11 +58,10 @@ export function resultDeliveryMetrics(db,since,until) {
   // Use their durable delivery IDs, not attempts or repeat event observations.
   // Only finished result events, not questions, progress or cancellation.
   const native=db.prepare(`SELECT d.job,d.delivery_id,d.event_id,d.acknowledged_at,e.at,
-      json_extract(p.settings,'$.destination') destination,t.state transport_state
+      json_extract(p.settings,'$.destination') destination
     FROM protocol_events e JOIN durable_waiter_deliveries d ON d.job=e.request_id AND d.event_seq=e.seq
       AND d.event_id=e.request_id||':'||e.seq
     JOIN protocol_jobs p ON p.request_id=d.job
-    LEFT JOIN protocol_delivery_attempts t ON t.delivery_id=d.delivery_id
     WHERE e.event_type='finished' AND e.at BETWEEN ? AND ?`).all(since,until)
     .map(row=>{
       const observed=row.acknowledged_at!==null&&row.acknowledged_at<=Date.parse(until);
@@ -62,7 +70,7 @@ export function resultDeliveryMetrics(db,since,until) {
         delivery_ids:[row.delivery_id],state:observed?'receipt_observed':'uncertain',
         evidence:observed?'bound_durable_ack':'no_bound_durable_ack',
         ...(observed?{receipt_delivery_id:row.delivery_id}:{}),
-        transport:[{delivery_id:row.delivery_id,state:row.transport_state??'pending'}],
+        transport:[{delivery_id:row.delivery_id,state:null,unknown_reason:'protocol attempt state has no as-of timestamp'}],
       };
     });
   const rows=[...legacyWorks.values(),...native];

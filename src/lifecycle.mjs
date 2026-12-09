@@ -190,20 +190,28 @@ const windows=[['24h','last_24h',86400000],['7d','last_7d',7*86400000]];
 // Time before the first lifecycle event (or before the retention roll-up) is unknown, not idle: it leaves the denominator.
 function laneUtilization(store,laneCapacity,nowMs,firstEventMs,rolledUpBefore,{workerCapacity=()=>laneCapacity,futureStates=new Set()}={}) {
   const db=store.db, startOfAll=nowMs-windows.at(-1)[2], startText=new Date(startOfAll).toISOString(), until=new Date(nowMs).toISOString();
-  const rows=db.prepare(`SELECT request_id,type,at,epoch,source,actor,worker,reason FROM lifecycle_events WHERE at<=? AND request_id IN (SELECT request_id FROM lifecycle_events WHERE at BETWEEN ? AND ? UNION SELECT request_id FROM assignments WHERE created_at<=? AND status IN ('queued','claimed')) ORDER BY request_id,at,id`).all(until,startText,until,until);
+  // A future transition can have changed the current status of a job that held a lane
+  // or waited throughout the window. Fetch its earlier timeline as well.
+  const rows=db.prepare(`SELECT e.request_id,e.type,e.at,e.epoch,e.source,e.actor,e.worker,e.reason,a.target_worker
+    FROM lifecycle_events e LEFT JOIN assignments a ON a.request_id=e.request_id
+    WHERE e.at<=:until AND e.request_id IN (
+      SELECT request_id FROM lifecycle_events WHERE at BETWEEN :start AND :until
+      UNION SELECT request_id FROM assignments WHERE created_at<=:until AND status IN ('queued','claimed')
+      UNION SELECT request_id FROM lifecycle_events WHERE at>:until
+        AND type IN ('queued','claimed','completed','cancelled','abandoned')
+    ) ORDER BY e.request_id,e.at,e.id`).all({until,start:startText});
   const queuedNow=new Set(db.prepare("SELECT request_id FROM assignments WHERE status='queued' AND created_at<=?").all(until).map(a=>a.request_id));
   const timelines=new Map();
   for(const row of rows) { if(row.type==='completed'&&row.source==='backfill'&&row.reason?.endsWith(';late')) continue; row.ms=Date.parse(row.at); (timelines.get(row.request_id)??timelines.set(row.request_id,[]).get(row.request_id)).push(row); }
   // delta = [ms, queued, claims, stale (queued longer than the pickup budget), completion marker, worker active (a claim event by the worker within activeGapMs), owner break]
   const deltas=[], work=[], pickups=[];
   // The same sweep per worker: each job belongs to the worker that claimed it, else the worker it was queued for.
-  const targets=new Map(db.prepare("SELECT request_id,target_worker FROM assignments WHERE created_at<=? AND (status IN ('queued','claimed') OR created_at>=?)").all(until,startText).map(r=>[r.request_id,r.target_worker]));
   const perWorker=new Map();
   const of=w=>perWorker.get(w)??perWorker.set(w,{deltas:[],work:[],pickups:[]}).get(w);
   const queuedSpan=(from,to)=>{ deltas.push([from,1,0,0,0],[to,-1,0,0,0]); if(to-from>pickupBudgetMs) deltas.push([from+pickupBudgetMs,0,0,1,0],[to,0,0,-1,0]); };
   for(const [requestId,events] of timelines) {
     let queuedFrom=null;
-    const owner=[...events].reverse().find(e=>e.type==='claimed'&&e.worker&&e.worker!=='unknown')?.worker??targets.get(requestId)??null;
+    const owner=[...events].reverse().find(e=>e.type==='claimed'&&e.worker&&e.worker!=='unknown')?.worker??events[0]?.target_worker??null;
     const mark=owner?of(owner):null, d0=deltas.length, w0=work.length, p0=pickups.length;
     for(const e of events) {
       if(e.actor?.startsWith('worker:')||e.actor?.startsWith('dot:')) deltas.push([e.ms,0,0,0,0,1,0],[e.ms+activeGapMs,0,0,0,0,-1,0]);
@@ -374,6 +382,7 @@ export function lifecycleMetrics(store,{since=null,laneCapacity=store.limits.lan
     const reason=blockedReportReason(summary)??'not_recorded';
     blockedReportCounts.set(reason,(blockedReportCounts.get(reason)??0)+1);
   }
+  const claimsAtCutoff=store.claims(), unknownClaimExpiry=claimsAtCutoff.filter(c=>c.expiryUnknown).length;
   return {
     blocked_reports_by_reason:Object.fromEntries([...blockedReportCounts].sort(([a],[b])=>a.localeCompare(b))
       .map(([key,value])=>[key,metric(value,'count')])),
@@ -393,7 +402,7 @@ export function lifecycleMetrics(store,{since=null,laneCapacity=store.limits.lan
     objective_coverage:coverage.total?{value:Math.round(coverage.keyed/coverage.total*1000)/1000,unit:'ratio',keyed:coverage.keyed,total:coverage.total,by_source:coverage.by_source}:unknown('no assignment was submitted in the window'),
     // Pre-migration late reports and current late evidence are separate storage paths.
     late_evidence:metric(db.prepare('SELECT (SELECT count(*) FROM late_evidence WHERE created_at BETWEEN ? AND ?) + (SELECT count(*) FROM reports WHERE late=1 AND created_at BETWEEN ? AND ?) n').get(sinceText,until,sinceText,until).n,'count'),
-    orphaned_claims:{current:metric(store.claims().filter(c=>c.expired).length,'count'),lease_expired_takeovers:metric(windowed.filter(e=>e.type==='abandoned'&&/^lease_expired\b/.test(e.reason??'')).length,'count'),abandoned:metric(count('abandoned'),'count')},
+    orphaned_claims:{current:metric(claimsAtCutoff.filter(c=>c.expired).length,'count'),...(unknownClaimExpiry?{expiry_unknown_at_cutoff:metric(unknownClaimExpiry,'count')}:{}),lease_expired_takeovers:metric(windowed.filter(e=>e.type==='abandoned'&&/^lease_expired\b/.test(e.reason??'')).length,'count'),abandoned:metric(count('abandoned'),'count')},
     checks:{passed:metric(passed,'count'),failed:metric(failed,'count'),skipped:metric(skipped,'count'),pass_rate:ratio(passed,passed+failed+skipped,'ratio','no check passed, failed or skipped in the window'),started:metric(count('check_started'),'count')},
     acceptance:{finished:metric(finished,'count'),accepted:metric(verdicts.accepted,'count'),rejected:metric(verdicts.rejected,'count'),consumed_only:metric(verdicts.consumed_only,'count'),unknown:metric(verdicts.unknown,'count'),
       accept_rate:ratio(verdicts.accepted,verdicts.accepted+verdicts.rejected,'ratio','no owner accept or reject in the window'),integrated:metric(count('integrated'),'count')},
@@ -419,7 +428,7 @@ export function explainMetrics(m) {
     `working/claimed=${show(m.utilization.working_over_claimed,percent)} ${laneText(m.lane_utilization)} completed=${show(m.throughput.completed)}(${show(m.throughput.per_day)}/day) `+
     `checks=passed:${show(m.checks.passed)},failed:${show(m.checks.failed)},skipped:${show(m.checks.skipped)} acceptance=accepted:${show(m.acceptance.accepted)},rejected:${show(m.acceptance.rejected)},consumed_only:${show(m.acceptance.consumed_only)},unknown:${show(m.acceptance.unknown)} `+
     `result_delivery=${delivery?`receipt:${delivery.receipt_observed},uncertain:${delivery.uncertain},missing:${delivery.evidence_missing}`:'unknown'} `+
-    `resumed=${Object.entries(m.resume_wake?.by_worker??{}).map(([w,r])=>`${w}:${r.resumed.value}/expiry:${r.lease_expiry_retries.value}/ttf_resumed_p50:${show(r.time_to_finish_resumed.p50,minutes)}/ttf_expiry_p50:${show(r.time_to_finish_lease_expiry.p50,minutes)}`).join(',')||'none'} duplicate_epochs=${show(m.resume_wake?.duplicate_epoch_claims)} orphaned=${show(m.orphaned_claims.current)} rework=${show(m.rework)} duplicates=${show(m.duplicates)} objective_coverage=${m.objective_coverage?.total?`${m.objective_coverage.keyed}/${m.objective_coverage.total}`:'unknown'}`+
+    `resumed=${Object.entries(m.resume_wake?.by_worker??{}).map(([w,r])=>`${w}:${r.resumed.value}/expiry:${r.lease_expiry_retries.value}/ttf_resumed_p50:${show(r.time_to_finish_resumed.p50,minutes)}/ttf_expiry_p50:${show(r.time_to_finish_lease_expiry.p50,minutes)}`).join(',')||'none'} duplicate_epochs=${show(m.resume_wake?.duplicate_epoch_claims)} orphaned=${show(m.orphaned_claims.current)}${m.orphaned_claims.expiry_unknown_at_cutoff?` expiry_unknown_at_cutoff=${show(m.orphaned_claims.expiry_unknown_at_cutoff)}`:''} rework=${show(m.rework)} duplicates=${show(m.duplicates)} objective_coverage=${m.objective_coverage?.total?`${m.objective_coverage.keyed}/${m.objective_coverage.total}`:'unknown'}`+
     Object.entries(m.lane_utilization?.by_worker??{}).map(([w,x])=>{ const d=x.last_24h, c=d.idle_while_waiting_by_cause;
       return ` pickup24h/${w}=p50:${show(d.pickup_wait.p50,minutes)},p90:${show(d.pickup_wait.p90,minutes)},n=${show(d.pickup_wait.n)} waited24h/${w}=worker_active:${show(c.worker_active,percent)},worker_inactive:${show(c.worker_inactive,percent)},owner_break:${show(c.owner_break,percent)}`; }).join('');
 }
