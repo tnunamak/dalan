@@ -30,6 +30,8 @@ test('256 KiB exact selection and inert filename references preserve authorized 
     const wire=withRequesterLocalContext(base,snap);
     assert.throws(()=>validateSubmission(wire),/brief|sensitive/);
     const validated=validateSubmission(wire,{privateOwnerProse:true});
+    const structured={...wire,objective:'Read the note.',stop_rule:'Stop after one finding.'};
+    assert.throws(()=>validateSubmission(structured,{privateOwnerProse:true}),x=>x.code==='context_requires_literal_brief');
     assert.deepEqual(decodeRequesterLocalContext(validated.brief),snap);
     assert.equal(accountBytes(wire,validated,{privateOwnerProse:true}).selected_context_bytes,262144);
     assert.equal(accountBytes(wire,validated,{privateOwnerProse:true}).over_by.brief,0);

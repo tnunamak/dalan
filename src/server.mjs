@@ -685,7 +685,7 @@ const tools = [
   { name:'list_files',description:"List files in this assignment's checked-out repository workspace. Read-only; scoped to the assignment. When truncated is true, pass next_cursor as cursor to get the next page.",inputSchema:schema({request_id:string,claim_id:string,path:string,limit:{type:'integer',minimum:1,maximum:200},cursor:{type:'string',maxLength:1024}},['request_id','claim_id']) },
   { name:'read_file',description:"Read a file from this assignment's checked-out repository workspace. Read-only; scoped to the assignment. The result has end_line (the last line included) and truncated (true when the 32 KiB cap cut the requested window).",inputSchema:schema({request_id:string,claim_id:string,path:string,start_line:{type:'integer',minimum:1},max_lines:{type:'integer',minimum:1,maximum:200}},['request_id','claim_id','path']) },
   { name:'apply_patch',description:"Apply a unified diff to this assignment's private workspace copy. Changes stay local until the owner reviews them; nothing is pushed.",inputSchema:schema({request_id:string,claim_id:string,patch:{type:'string',maxLength:262144}},['request_id','claim_id','patch']) },
-  { name:'run_check',description:'Start a listed repository check. Returns immediately for long checks; poll workspace_result for status and result. Fast checks may return a completed receipt. Unknown check_id returns available IDs.',inputSchema:schema({request_id:string,claim_id:string,check_id:string},['request_id','claim_id','check_id']) },
+  { name:'run_check',description:'Start a listed repository check. For checks that allow selection, optional test_files names 1 to 16 existing permitted test files. Returns immediately for long checks; poll workspace_result for status and result. Fast checks may return a completed receipt. Unknown check_id returns available IDs.',inputSchema:schema({request_id:string,claim_id:string,check_id:string,test_files:{type:'array',items:string,minItems:1,maxItems:16}},['request_id','claim_id','check_id']) },
   { name:'workspace_result',description:'Read the current diff, available_checks, check receipts, and artifact references.',inputSchema:schema({request_id:string,claim_id:string},['request_id','claim_id']) },
   { name:'artifact_chunk',description:'Upload a sealed artifact for any claimed assignment, including read-only assignments.',inputSchema:schema({request_id:string,claim_id:string,artifact_id:string,offset:{type:'integer',minimum:0},data_base64:string,final:{type:'boolean'},sha256:{type:'string',pattern:'^[a-fA-F0-9]{64}$'}},['request_id','claim_id','artifact_id','offset','data_base64']) },
   { name:'t3_thread_list',description:'List T3 threads across projects or filter by project/cwd and status.',inputSchema:schema({projectId:threadId,cwd:short,workspaceMode:short,status:{type:'string',enum:['active','settled','all']}}) },
@@ -723,6 +723,13 @@ if(batchClaimProfile) {
   Object.assign(get.inputSchema.properties,{
     claim_id:string,input_offset:{type:'integer',minimum:0,maximum:SCOPED_SOURCE_MAX_BYTES},input_sha256:hashField,
   });
+}
+// The frozen legacy-v46 catalog predates the optional test-file selector, so it neither advertises nor accepts it.
+// protocol-v0 keeps the stable definitions plus its command fields, so it advertises the selector.
+if(catalogProfile==='legacy-v46') {
+  const check=tools.find(tool=>tool.name==='run_check');
+  check.description='Start a listed repository check. Returns immediately for long checks; poll workspace_result for status and result. Fast checks may return a completed receipt. Unknown check_id returns available IDs.';
+  delete check.inputSchema.properties.test_files;
 }
 // Opt-in compatibility catalog only; grant and lease enforcement are unchanged.
 if(catalogProfile==='legacy-v46') {
@@ -839,7 +846,7 @@ const argumentFixes={
     summary:'summary must be text; call finish again with a string or leave summary out'
   },
   progress:{note:'send note as 1 to 4096 bytes of text; call progress again with a shorter note'},
-  run_check:{check_id:'send check_id, one id from available_check_details or available_checks (the argument is named check_id, not check or name); call run_check again'}
+  run_check:{check_id:'send check_id, one id from available_check_details or available_checks (the argument is named check_id, not check or name); call run_check again',test_files:'pass 1 to 16 existing test file names permitted by this check'}
 };
 const SUMMARY_MAX=4096,NOTE_MAX=4096;
 const clipWithMarker=(text,max,marker)=>`${Store.clipBytes(text,max-Buffer.byteLength(marker))}${marker}`;
@@ -892,7 +899,7 @@ function validate(name,args,definition=tools.find(x=>x.name===name)) { if(!defin
     if(rule.type==='integer'&&(!Number.isInteger(value)||(rule.minimum!==undefined&&value<rule.minimum)||(rule.maximum!==undefined&&value>rule.maximum))) throw refuse('invalid',field);
     if(rule.type==='boolean'&&typeof value!=='boolean') throw refuse('invalid',field);
     if(rule.type==='object'&&(!value||typeof value!=='object'||Array.isArray(value))) throw refuse('invalid',field);
-    if(rule.type==='array'&&(!Array.isArray(value)||value.length>rule.maxItems||value.some(x=>rule.items?.type==='object'?(!x||typeof x!=='object'||Array.isArray(x)):typeof x!=='string'))) throw refuse('invalid',field);
+    if(rule.type==='array'&&(!Array.isArray(value)||value.length<(rule.minItems??0)||value.length>rule.maxItems||value.some(x=>rule.items?.type==='object'?(!x||typeof x!=='object'||Array.isArray(x)):typeof x!=='string'))) throw refuse('invalid',field);
     if(rule.enum&&!rule.enum.includes(value)||rule.pattern&&!new RegExp(rule.pattern).test(value)) throw refuse('invalid',field);
   }
 }
