@@ -13,14 +13,16 @@ import { maxMetricsDeadlineMs, metricsClientTimeoutMs, metricsDeadlineFromEnv } 
 
 const MIN = 60000, HOUR = 60 * MIN;
 
-test('metrics deadline defaults to ten minutes and the client outlasts every allowed value', () => {
+test('metrics deadline defaults to ten minutes and the client outlasts a full queue at the maximum deadline', () => {
   assert.equal(metricsDeadlineFromEnv(''), 600_000);
   assert.equal(metricsDeadlineFromEnv('137000'), 137_000);
   assert.equal(metricsDeadlineFromEnv('999'), 600_000);
   assert.equal(metricsDeadlineFromEnv('1e6'), 600_000);
   assert.equal(metricsDeadlineFromEnv(String(maxMetricsDeadlineMs + 1)), 600_000);
   assert.equal(metricsDeadlineFromEnv(String(maxMetricsDeadlineMs)), maxMetricsDeadlineMs);
-  assert.ok(metricsClientTimeoutMs > maxMetricsDeadlineMs);
+  assert.equal(metricsClientTimeoutMs, (maxQueuedReports + 1) * maxMetricsDeadlineMs + 30_000);
+  const cli = readFileSync(new URL('../bin/dot-worker.mjs', import.meta.url), 'utf8');
+  assert.match(cli, /request\('\/metrics'[^\n]+,metricsClientTimeoutMs\)/);
 });
 
 test('metrics snapshot and store agree for wall, same-boot, foreign-boot and invalid leases', () => {
@@ -190,6 +192,74 @@ test('a report uses its snapshot cutoff for outcomes, checks and queue pickups',
     assert.equal(metrics.acceptance.finished.value, 0);
     assert.equal(metrics.queue_latency.still_queued.value, 1);
     assert.equal(metrics.lane_utilization.last_24h.pickup_wait.n.value, 0);
+  } finally {
+    await thread.close();
+    store.db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('an old queued job and an expired claim stay visible despite later closure', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dalan-metrics-window-'));
+  const file = join(dir, 'bridge.db'), cutoff = Date.parse('2026-10-08T01:00:00.000Z'), week = 7 * 24 * HOUR;
+  let now = cutoff - 8 * 24 * HOUR;
+  const store = new Store(file, { now: () => now, limits: {intervalMs: 10 * MIN, maxCount: 3, silenceMs: 20 * MIN, leaseMs: MIN} });
+  const thread = createMetricsThread({ file });
+  const submit = id => store.submit({ schema_version: 1, request_id: id, brief: 'fixture work',
+    inputs: [], scope_paths: [], execution_scope: 'read-only', expected_output: 'text' }, { mode: 'none' }, null, 'fixture-owner');
+  const read = () => thread.metrics({ since: new Date(cutoff - week).toISOString(), laneCapacity: 6,
+    limits: store.limits, workerNames: [], nowMs: cutoff });
+  try {
+    submit('older-queue-fixture');
+    now = cutoff - 4 * MIN;
+    submit('old-lease-fixture');
+    store.claim('old-lease-fixture', 'fixture-worker', 'local-principal', 6);
+    now = cutoff - 3 * MIN;
+    submit('renewed-lease-fixture');
+    const renewed = store.claim('renewed-lease-fixture', 'fixture-worker', 'local-principal', 6);
+    const before = await read();
+    assert.equal(before.lane_utilization.last_7d.idle_while_queued.ms, week);
+    assert.equal(before.orphaned_claims.current.value, 2);
+    now = cutoff + 1000;
+    store.cancel('older-queue-fixture', 'fixture cancellation');
+    store.abandon('old-lease-fixture', { actor: 'operator', reason: 'fixture detach' });
+    // A legacy renewal overwrites the old deadline without leaving historical lease data.
+    store.refreshClaimActivity('renewed-lease-fixture', renewed.claim_id);
+    const after = await read();
+    assert.deepEqual(after.lane_utilization.last_7d, before.lane_utilization.last_7d);
+    assert.equal(after.orphaned_claims.current.value, 1);
+    assert.equal(after.orphaned_claims.expiry_unknown_at_cutoff.value, 1);
+  } finally {
+    await thread.close();
+    store.db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('the report does not present later transport attempts as cutoff evidence', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dalan-metrics-delivery-'));
+  const file = join(dir, 'bridge.db'), cutoff = Date.parse('2026-10-08T01:00:00.000Z');
+  let now = cutoff - MIN;
+  const store = new Store(file, { now: () => now });
+  const thread = createMetricsThread({ file });
+  const id = 'fixture-result-cutoff';
+  try {
+    store.submit({ schema_version: 1, request_id: id, brief: 'fixture work', inputs: [],
+      execution_scope: 'read-only', expected_output: 'text' },
+    { mode: 't3', threadId: 'c9e992a5-49bc-47ac-ab51-cc22e83602e5' }, 'fixture-environment', 'fixture-owner');
+    const claim = store.claim(id, 'fixture-worker', 'local-principal', 6);
+    store.finish(id, claim.claim_id, 'completed', 'fixture report', 'fixture result');
+    const deliveryId = store.get(id).result_delivery.event_id;
+    now = cutoff + 1000;
+    const attempt = store.startAttempt(deliveryId, []);
+    assert.ok(attempt);
+    store.finishAttempt(deliveryId, attempt.attempt_id, 'delivered');
+    const after = await thread.metrics({ since: new Date(cutoff - HOUR).toISOString(), laneCapacity: 6,
+      limits: store.limits, workerNames: [], nowMs: cutoff });
+    const row = after.uncertain_deliveries.rows.find(row => row.work_id === id);
+    assert.equal(row.state, 'uncertain');
+    assert.deepEqual(row.transport, [{ delivery_id: deliveryId, state: null, attempts: null,
+      unknown_reason: 'no transport state recorded at the report cutoff' }]);
   } finally {
     await thread.close();
     store.db.close();

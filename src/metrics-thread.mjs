@@ -1,12 +1,12 @@
 import { isMainThread, parentPort, Worker, workerData } from 'node:worker_threads';
 import { DatabaseSync } from 'node:sqlite';
 import { lifecycleMetrics } from './lifecycle.mjs';
-import { metricsDeadlineFromEnv } from './metrics-deadline.mjs';
+import { maxQueuedReports, metricsDeadlineFromEnv } from './metrics-deadline.mjs';
+export { maxQueuedReports } from './metrics-deadline.mjs';
 import { createWorkerIdleReporter } from './worker-declared-idle.mjs';
 
 // Reports run serially on a read-only worker. A caller that arrives after a run starts
 // shares only a later snapshot; disconnected callers do not keep a queued or running report alive.
-export const maxQueuedReports = 8;
 export const maxCallersPerReport = 256;
 const monotonicMs = () => Number(process.hrtime.bigint()) / 1e6;
 const metricsError = (code, message) => Object.assign(new Error(message), { code });
@@ -123,10 +123,31 @@ export function createMetricsThread({ file, clock, createWorker = spawnThread, d
 
 export function snapshotExpiredClaims(db, nowMs, monotonic, bootId) {
   const until = new Date(nowMs).toISOString();
-  const claims = db.prepare(`SELECT c.lease_deadline_at, c.lease_boot_id, c.lease_deadline_monotonic_ms
-    FROM claims c JOIN assignments a USING(request_id)
-    WHERE a.status='claimed' AND a.created_at<=? AND c.state='active' AND +c.claimed_at<=?`).all(until, until);
+  const claims = db.prepare(`WITH candidate_ids AS (
+      SELECT c.request_id FROM claims c JOIN assignments a USING(request_id)
+        WHERE a.status='claimed' AND c.state='active' AND +c.claimed_at<=:until
+      UNION SELECT request_id FROM lifecycle_events WHERE at>:until
+        AND type IN ('queued','claimed','completed','cancelled','abandoned')
+      UNION SELECT request_id FROM claims WHERE state='abandoned' AND abandoned_at>:until
+      UNION SELECT request_id FROM assignments WHERE cancelled_at>:until
+    ), candidates AS (
+      SELECT c.lease_deadline_at, c.lease_boot_id, c.lease_deadline_monotonic_ms,
+        c.last_claim_activity_at, c.claimed_at, a.status, c.state, c.abandoned_at, a.cancelled_at,
+        (SELECT max(e.at) FROM protocol_events e WHERE e.request_id=c.request_id AND e.epoch=c.epoch AND e.event_type='renewed') renewed_at,
+        (SELECT e.type FROM lifecycle_events e WHERE e.request_id=c.request_id AND e.at<=:until
+          AND e.type IN ('queued','claimed','completed','cancelled','abandoned')
+          AND NOT (e.type='completed' AND e.source='backfill' AND COALESCE(e.reason,'') LIKE '%;late')
+          ORDER BY e.at DESC,e.id DESC LIMIT 1) status_event
+      FROM candidate_ids ids JOIN claims c USING(request_id) JOIN assignments a USING(request_id)
+      WHERE a.created_at<=:until
+    ) SELECT * FROM candidates WHERE status_event='claimed'
+      OR status_event IS NULL AND claimed_at<=:until AND (
+        status='claimed' AND state='active' OR abandoned_at>:until OR cancelled_at>:until)`).all({ until });
   return claims.flatMap(claim => {
+    // Current rows overwrite their old epoch or lease. Without a durable old deadline
+    // it is not sound to treat that claim as either expired or live at the cutoff.
+    if (claim.claimed_at > until || claim.last_claim_activity_at > until || claim.renewed_at > until)
+      return [{ expiryUnknown: true }];
     const wall = Date.parse(claim.lease_deadline_at), deadline = Number(claim.lease_deadline_monotonic_ms);
     const expired = !Number.isFinite(wall) || (bootId && claim.lease_boot_id === bootId && Number.isFinite(deadline)
       ? monotonic >= deadline : nowMs >= wall);
