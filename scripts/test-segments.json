@@ -544,5 +544,8 @@
   "node --test scripts/whole-repo-read-scope-test.mjs",
   "node --test src/claim-denial-clause-regression.test.mjs",
   "node --test src/flexible-pull-capacity.test.mjs",
-  "node --test src/requester-transport-receipt.test.mjs"
+  "node --test src/requester-transport-receipt.test.mjs",
+  "node --test scripts/artifact-secret-rule-test.mjs",
+  "node --test scripts/deadman-timing-replay-test.mjs",
+  "node --test scripts/service-candidate-config.test.mjs"
 ]
