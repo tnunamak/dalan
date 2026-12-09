@@ -3837,7 +3837,7 @@ export class Store {
     let filler=!includeDeferred&&this.activeCallerReserve(worker)>0?this.fillerRoom(worker):Infinity;
     const assignments=this.db.prepare(`SELECT request_id,payload,target_worker,execution,delivery,created_at,priority,review,reserve_hold,EXISTS(SELECT 1 FROM pr_claim_blocks b WHERE b.request_id=assignments.request_id) stale_pr,EXISTS(SELECT 1 FROM local_attachment_bindings b WHERE b.work=assignments.request_id) attachment_unqualified FROM assignments WHERE status='queued' AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=assignments.request_id) AND ${live(this.nowMs())}${batch&&this.workers.legacy?' AND skipped_at IS NULL':''}${signalCount?' AND target_worker=?':''} ORDER BY ${listOrder(this.workers.legacy)}`).all(...(signalCount?[worker]:[])).filter(a=>!isReleaseProbeRow(a)&&this.mayAct(worker,a.request_id)&&this.protocolListingLive(a.request_id)&&this.repositoryOfferReady(JSON.parse(a.payload),worker)&&(!batch||!this.isProtocolJob(a.request_id)&&!this.pullQueue.row(a.request_id))).map(a=>({...a,blocked:!!a.attachment_unqualified||!!a.stale_pr||blocked(a.request_id,a)}))
       .sort((a,b)=>Number(a.blocked)-Number(b.blocked)||reserveOrder(a,b))
-      .filter(a=>(!batch||!this.handoffLapsed(a.request_id,worker))&&(handoffExclusions===null||!a.blocked&&a.request_id!==reservedId&&!handoffExclusions.has(a.request_id)&&!this.handoffLapsed(a.request_id,worker)))
+      .filter(a=>handoffExclusions===null||!a.blocked&&a.request_id!==reservedId&&!handoffExclusions.has(a.request_id)&&!this.handoffLapsed(a.request_id,worker))
       .filter(a=>a.reserve_hold===1||filler-- > 0);
     if(signalCount)return assignments.reduce((n,item)=>n+Number(!item.blocked),0);
     const displayed=assignments.slice(0,50).map(a=>({kind:'assignment',request_id:a.request_id,title:JSON.parse(a.payload).brief.slice(0,160),created_at:a.created_at,...(a.blocked?{blocked:true,...(a.attachment_unqualified?{block_reason:'attachment_recipient_unavailable'}:a.stale_pr?{block_reason:'pr_head_mismatch'}:{})}:triageFields(JSON.parse(a.payload),a))}));
@@ -4175,7 +4175,7 @@ export class Store {
   nextQueued(free,exceptId=null,worker='dot',{applyHint=true,handoffExclusions=null,reservedId=null}={}) {
     const hint=applyHint?this.claimHint(worker):null,lanesFree=free;
     if(!reservedId&&free<=0) return {};
-    const all=this.listPending(worker,{handoffExclusions}).filter(x=>x.kind==='assignment'&&!x.blocked&&x.request_id!==exceptId&&!this.handoffLapsed(x.request_id,worker));
+    const all=this.listPending(worker,{handoffExclusions}).filter(x=>x.kind==='assignment'&&!x.blocked&&x.request_id!==exceptId);
     const reserved=reservedId!==null&&all[0]?.request_id===reservedId;
     free+=Number(reserved);
     if(hint!==null) free=Math.min(free,Math.max(Number(reserved),hint-this.recentClaimCount(worker)));
