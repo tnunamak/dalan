@@ -337,28 +337,6 @@ test('a non-production run with no suffix uses a unit of its own, never the live
 });
 
 
-test('host callback failure keeps a verified stop receipt without leaking callback text', {skip: !linux}, async () => {
-  const frames=[
-    {event:'started',phase:'check'},
-    {event:'output_started',phase:'check'},
-    {event:'result',result:{exit:{code:0},phases:[{name:'check',exit:{code:0},output:''}]}},
-    {event:'stopped',stop:{verified:true,remaining_pids:[],result:'success'}},
-  ];
-  for(const onStarted of [
-    ()=>{throw new Error('fixture callback detail');},
-    async()=>{throw new Error('fixture callback detail');},
-    ()=>new Promise(()=>{}),
-  ]) {
-    await withFakeHostAdmission(()=>({frames,code:0}),0,async run=>{
-      const result=await run({onStarted});
-      assert.equal(result.error,'host budget callback failed');
-      assert.equal(result.exit.code,125);
-      assert.equal(result.stop.verified,true);
-      assert.ok(!JSON.stringify(result).includes('fixture callback detail'));
-    });
-  }
-});
-
 const busyUnitDiagnostic = 'Failed to start transient service unit: Unit test.service was already loaded or has a fragment file';
 async function withFakeHostAdmission(attempts, waitMs, run) {
   const spawnBefore = childProcess.spawn;

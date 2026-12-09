@@ -164,7 +164,7 @@ async function runHostBudgetAttempt({ dir, budgets, phases, maskPaths = [], sour
   onSpawned();
   child.stdin.write(serialized+'\n');
   let buffer = '', message = null, stopped = null, pid = null, stderr = '', invalidResponse = false;
-  let callbackFailed = false, cancellationSent = false, cpuExceeded = false, childClosed = false;
+  let callbackError = null, cancellationSent = false, cpuExceeded = false, childClosed = false;
   const pendingNotifications = new Set();
   const launched = [];
   const partial = new Map();
@@ -179,8 +179,8 @@ async function runHostBudgetAttempt({ dir, budgets, phases, maskPaths = [], sour
     });
     const invoke = async () => callback(event);
     const notification = Promise.race([invoke(), deadline])
-      .catch(() => {
-        callbackFailed = true;
+      .catch(error => {
+        callbackError ??= error instanceof Error ? error : new Error(`host ${kind} notification failed`, { cause: error });
         cancel();
       }).finally(() => {
         clearTimeout(timer);
@@ -209,7 +209,7 @@ async function runHostBudgetAttempt({ dir, budgets, phases, maskPaths = [], sour
           launched.push(event.phase);
           notify('start', onStarted, event.phase);
         }
-        if (event.event === 'output_started' && launched.includes(event.phase)) notify('output', onOutputStarted, event.phase);
+        if (event.event === 'output_started') notify('output', onOutputStarted, event.phase);
         if (event.event === 'partial' && launched.includes(event.phase)) {
           const chunks = partial.get(event.phase) ?? [];
           chunks.push(Buffer.from(event.output, 'base64'));
@@ -236,6 +236,7 @@ async function runHostBudgetAttempt({ dir, budgets, phases, maskPaths = [], sour
   clearInterval(poll);
   child.stdin.end();
   await Promise.all(pendingNotifications);
+  if (callbackError) throw callbackError;
   // ExecStopPost runs after systemd has killed/reaped every process in the unit,
   // even on OOM, RuntimeMaxSec, or loss of the main supervisor. No PID sweep or
   // application TTL can certify a still-running tree as stopped.
@@ -258,7 +259,6 @@ async function runHostBudgetAttempt({ dir, budgets, phases, maskPaths = [], sour
     error = pid ? 'host budget stop unverified: no service stop receipt' : `host budget admission failed: ${admissionReason}`;
   }
   if (stopped && !stop.verified) error = 'host budget stop unverified';
-  if (callbackFailed && !error) error = 'host budget callback failed';
   const phaseResults = launched.map(name => {
     const p = (message?.phases ?? []).find(result => result.name === name);
     return p ? { ...p, bytes: Buffer.from(p.output, 'base64'), stop } : { name, exit: { code: 125 }, output: '', bytes: Buffer.concat(partial.get(name) ?? []), stop };
