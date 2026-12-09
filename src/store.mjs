@@ -4457,7 +4457,9 @@ export class Store {
     // A run that hands its job off as it ends (Muse writes "Handoff: ..." or "Coordinator handoff: ..." at its run
     // cap) leaves the claim with no one working it. Keep only a short grace for a finish from the same run; then the
     // lease sweep requeues the job, with every note kept for the next claim. Later progress renews the lease as usual.
-    if(!protocol&&!question&&runEndingHandoff(text))this.shortenClaimLeaseInTransaction(id,claim.claim_id,RUN_HANDOFF_GRACE_MS);
+    // A check still running for this job means the run is still working, so the lease stays as it is.
+    if(!protocol&&!question&&runEndingHandoff(text)&&!this.db.prepare("SELECT 1 FROM check_jobs WHERE request_id=? AND status='running'").get(id))
+      this.shortenClaimLeaseInTransaction(id,claim.claim_id,RUN_HANDOFF_GRACE_MS);
     const isBlocker=blocker||/^\s*(?:BLOCKED:|QUESTION:)/im.test(note);
     this.lifecycle(id,question?'waiting':progressType(note,blocker),`worker:${subject}`,question?`question:ask:${question.questionId}`:null,claim);
     if(isBlocker) {

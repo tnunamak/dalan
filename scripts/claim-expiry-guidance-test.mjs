@@ -188,6 +188,11 @@ try {
       reads.progress('resumed-review',resumed.claim_id,'Resumed in the next run: read the last two files.','subject');
       assert.ok(lease('resumed-review')>RUN_HANDOFF_GRACE_MS,'later progress renews the lease');
       assert.equal(runEndingHandoff('The handoff code path looks fine.'),false);
+      // A run with a check still in flight is still working: its handoff note leaves the lease alone.
+      const checking=job('checking-review');
+      reads.db.prepare("INSERT INTO check_jobs(id,request_id,claim_id,check_id,diff_sha256,status,started_at) VALUES('chk-1','checking-review',?,'default','x','running',?)").run(checking.claim_id,new Date(now).toISOString());
+      reads.progress('checking-review',checking.claim_id,'Handoff: tests still running, will read the result next.','subject');
+      assert.ok(lease('checking-review')>RUN_HANDOFF_GRACE_MS,'a running check keeps the full lease');
     } finally {reads.db.close();}
     console.log('PASS an unread read-only repository job is turned back once with the workspace route; a run-ending handoff gives the claim back after a short grace');
   }

@@ -211,5 +211,17 @@ try {
   let checkError=null;try{await ws.check(rid,rc,'subject','default');}catch(e){checkError=e.message;}
   assert(/read_only_assignment/.test(checkError??''),'run_check on read-only with output_paths: '+checkError);
  }
+ // A read-only review whose excluded file holds key material still shows the rest of the change.
+ {
+  run('git',['checkout','-q',base],repo);fs.mkdirSync(path.join(repo,'keys'),{recursive:true});
+  fs.writeFileSync(path.join(repo,'keys','id.pem'),['-----BEGIN '+'PRIVATE KEY-----','synthetic fixture bytes','-----END '+'PRIVATE KEY-----',''].join('\n'));
+  fs.writeFileSync(path.join(repo,'src','a.txt'),'a changed\n');
+  run('git',['add','keys/id.pem','src/a.txt'],repo);run('git',['commit','-qm','key head'],repo);const keyHead=run('git',['rev-parse','HEAD'],repo);run('git',['checkout','-q',base],repo);
+  prepareGithubRepo({github_repo:'example-owner/fixture',base_sha:base,head_sha:keyHead},{worker:'dot'});
+  const review=(extra)=>{const [kid,kc]=openWith({execution_scope:'read-only',scope_paths:['.'],inputs:[{github_repo:'example-owner/fixture',base_sha:base,head_sha:keyHead}],...extra});return ws.result(kid,kc,'subject').diff_preview;};
+  const excluded=review({scope_excluded:[{path:'keys/id.pem',reason:'secret content in this change'}]});
+  assert(excluded.includes('a changed')&&!excluded.includes('PRIVATE KEY')&&!/private key material/.test(excluded),'excluded key file leaves the rest of the diff shown: '+excluded.slice(0,200));
+  assert(/private key material/.test(review({})),'an unexcluded key file still withholds the whole preview');
+ }
  console.log('PASS workspace list/read/apply honour scope_paths and output_paths');
 } finally { fs.rmSync(home,{recursive:true,force:true}); }

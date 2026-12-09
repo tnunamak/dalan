@@ -1875,7 +1875,10 @@ export class Workspace {
       // before displaying any hunk; the owner-only patch and its digest stay intact.
       try {
         const full=git(['-C',dir,'diff','--no-ext-diff','--no-textconv','--unified=2147483647',this.diffFilter(a.assignment)?'HEAD':input.base_sha]);
-        if(privateKeyHeader.test(full)) display='[redacted secret: diff contains private key material; owner patch required]';
+        // A read-only job's excluded files are never shown, so only the sections it may see are scanned.
+        const scanned=a.assignment.execution_scope==='implementation'?{text:full,withheld:false}:withoutExcludedSections(full,a.assignment.scope_excluded,[],diff.paths);
+        if(scanned.withheld) display='[diff withheld: an excluded file could not be separated from it; owner patch required]';
+        else if(privateKeyHeader.test(scanned.text)) display='[redacted secret: diff contains private key material; owner patch required]';
       } catch { display='[diff preview unavailable: complete secret scan failed]'; }
     }
     return redactOutput({base_sha:input.base_sha,head_sha:input.head_sha||null,execution:a.execution,...(checks.some(c=>c.evidence)?{not_identified:NOT_IDENTIFIED}:{}),output_redaction_version:1,diff_sha256:diff.sha256,...(diffError?{diff_unavailable:diffError}:{}),diff_bytes:diff.bytes,diff_omissions:diff.omissions.slice(0,CHANGED_PATHS_SHOWN),diff_omissions_total:diff.omissions.length,diff_preview:display.slice(0,32768),diff_preview_applicable:false,...this.availableChecksResponse(a.assignment,dir,a.execution),checks,checks_skipped,artifacts});
