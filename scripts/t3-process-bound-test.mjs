@@ -3,8 +3,18 @@ import assert from 'node:assert/strict';
 import { mkdtemp, readFile, writeFile, chmod, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { callT3 } from '../src/t3.mjs';
+import { callT3, cliFailureWithUnconfirmedStop, preAcceptAuthRejection } from '../src/t3.mjs';
 import { createT3Destination } from '../src/destinations/t3.mjs';
+
+const failure = Object.assign(new Error('invalid session credential'), { code: 'DALAN_T3_TIMEOUT', t3ErrorCode: 'auth', exitCode: 1 });
+const cleanup = cliFailureWithUnconfirmedStop(failure);
+assert.equal(cleanup.code, failure.code);
+assert.equal(cleanup.t3ErrorCode, failure.t3ErrorCode);
+assert.equal(cleanup.exitCode, failure.exitCode);
+assert.match(cleanup.message, /invalid session credential; T3 process cleanup could not be confirmed/);
+assert.equal(preAcceptAuthRejection(failure), true);
+assert.equal(preAcceptAuthRejection(cleanup), false, 'uncertain cleanup must not enable a retry');
+assert.equal(cliFailureWithUnconfirmedStop().message, 'T3 process cleanup could not be confirmed.');
 
 const dir=await mkdtemp(join(tmpdir(),'t3-process-bound-'));
 const bin=join(dir,'fake-t3'),marker=join(dir,'descendant-survived'),pidfile=join(dir,'descendant.pid');

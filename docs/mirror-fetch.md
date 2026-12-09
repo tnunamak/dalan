@@ -9,7 +9,12 @@ and update that service's PATH if the prerequisite diagnostic appears. The
 supervisor checks `python3` before launching the guardian, independently of host-check execution. This prerequisite applies whenever mirror fetching runs, before creating a mutex, receipt, or disposable attempt.
 No compiler is required. Both platforms use `flock` and a fetch-specific Python group anchor. Linux additionally uses `PR_SET_CHILD_SUBREAPER`; macOS uses
 `kqueue NOTE_EXIT`. A normal fetch has a fixed 15-minute deadline. A corruption error permits one
-`--refetch` with the same deadline (at most two network attempts). The deadline replaces the earlier 120-second normal and 300-second repair limits and needs no operator setting. It bounds an attempt; it does not promise that every repository can transfer in 15 minutes.
+`--refetch` with the same deadline (at most two network attempts). The deadline replaces the earlier 120-second normal and 300-second repair limits and needs no operator setting. It does not promise that every repository can transfer in 15 minutes.
+The remaining deadline also gates publication: it is checked between object operations and caps
+the Git commands that list staged refs and publish their transaction. Expiry before the ref
+transaction can leave reusable complete objects but no newly published refs. Expiry while Git
+is committing does not prove the refs stayed unchanged. Writer settlement and cleanup are safety
+steps, not deadline bypasses that authorize ref publication.
 
 Each mirror has a permanent sibling `.fetch-mutex` inode. A nonblocking kernel
 lock excludes concurrent fetches. The inode is never unlinked or replaced. A

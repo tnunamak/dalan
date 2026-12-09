@@ -145,11 +145,11 @@ const pin={github_repo:'fixture/repo',base_sha:sha};
 const scope_paths=['docs'];
 const cases=[
   ['second repository',{assignment:{inputs:[pin,{...pin,github_repo:'fixture/another'}],scope_paths}},'multiple_repository_inputs',/separate jobs/],
-  ['aliases without inputs',{repo:pin.github_repo,base:sha,assignment:{scope_paths}},'invalid_repository_inputs',/github_repo, base_sha/],
-  ['mixed aliases with inputs',{repo:pin.github_repo,base:sha,assignment:{inputs:[pin],scope_paths}},'invalid_repository_inputs',/github_repo, base_sha/],
-  ['unpaired alias',{base:sha,assignment:{inputs:[],scope_paths}},'invalid_repository_inputs',/github_repo, base_sha/],
-  ['base without repository',{assignment:{inputs:[{base_sha:sha}],scope_paths}},'invalid_repository_inputs',/github_repo, base_sha/],
-  ['scope without pin',{assignment:{inputs:[],scope_paths}},'invalid_repository_inputs',/github_repo, base_sha/],
+  ['aliases without inputs',{repo:pin.github_repo,base:sha,assignment:{scope_paths}},'invalid_repository_inputs',/github_repo(?:,| and) base_sha/],
+  ['mixed aliases with inputs',{repo:pin.github_repo,base:sha,assignment:{inputs:[pin],scope_paths}},'invalid_repository_inputs',/github_repo(?:,| and) base_sha/],
+  ['unpaired alias',{base:sha,assignment:{inputs:[],scope_paths}},'invalid_repository_inputs',/github_repo(?:,| and) base_sha/],
+  ['base without repository',{assignment:{inputs:[{base_sha:sha}],scope_paths}},'invalid_repository_inputs',/github_repo(?:,| and) base_sha/],
+  ['scope without pin',{assignment:{inputs:[],scope_paths}},'invalid_repository_inputs',/github_repo(?:,| and) base_sha/],
   ['repository inside the assignment',{assignment:{repo:pin.github_repo,inputs:[]}},'invalid_repository_inputs',/top level/],
 ];
 

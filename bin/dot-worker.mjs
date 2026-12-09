@@ -45,7 +45,7 @@ import { applyPatch, listPatchFiles, materialize, readMaterializeGrant, patchMat
 import { terminalSafe, jsonTerminalSafe } from '../src/terminal-safe.mjs';
 import { loadOwnerWorkers, parseWorkers, submitTarget, submitFreshExplicitTarget, updateWorkerRepoPolicy, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT } from '../src/workers.mjs';
 import { adminSocketPathError, adminSocketPath } from '../src/admin-socket.mjs';
-import { answerThroughJournal } from '../src/answer-journal.mjs';
+import { answerThroughJournal, MAX_ANSWER_BYTES } from '../src/answer-journal.mjs';
 import { SESSION_ID, readJsonPrivate, sessionPath } from '../integrations/t3/acp-kit/src/session-store.mjs';
 // An answer reply that takes longer than this counts as lost; the journaled envelope is sent again.
 const ANSWER_TIMEOUT_MS=30000;
@@ -237,6 +237,23 @@ function getReadHeaders(id) {
   return {'x-owner-capability':receipt(id).token};
 }
 
+async function readAnswerStdin(input) {
+  const chunks=[];
+  let size=0;
+  for await (const chunk of input) {
+    const b=Buffer.isBuffer(chunk)?chunk:Buffer.from(chunk);
+    size+=b.length;
+    if(size>MAX_ANSWER_BYTES) throw new Error(`answer stdin exceeds the ${MAX_ANSWER_BYTES} UTF-8 byte limit. Nothing was sent or saved; shorten it, it is never truncated`);
+    chunks.push(b);
+  }
+  let text;
+  try { text=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(Buffer.concat(chunks,size)); }
+  catch { throw new Error('answer stdin must be valid UTF-8. Nothing was sent or saved'); }
+  if(!text.trim()) throw new Error('answer text must not be blank');
+  return text;
+}
+
+
 async function waitForAssignment(id, timeout) {
   const seconds=timeout===null?300:Number(timeout);
   if(!Number.isInteger(seconds)||seconds<1||seconds>3600) throw new Error('wait timeout must be an integer from 1 to 3600 seconds');
@@ -342,12 +359,13 @@ const peekInboxPage=(items,timeoutMs)=>request('/owner-states','POST',{items},{}
 const transient=e=>e.kind==='transport'||e.http_status>=500;
 // /owner-states is explicitly non-consuming. A bridge lacking it might also
 // silently ignore /get's peek parameter; do not probe it with an actual receipt.
-async function ownerStates(items,legacy,deadline=null) {
+async function ownerStates(items,legacy,deadline=null,now=()=>performance.now()) {
+  const budget=deadline===null?30000:Math.min(30000,deadline-Date.now());
+  const expires=now()+budget;
   const read=(route,method,payload)=>{
-    if(deadline===null) return request(route,method,payload);
-    const remaining=deadline-Date.now();
+    const remaining=Math.ceil(expires-now());
     if(remaining<=0) throw Object.assign(new Error('owner-state read deadline reached'),{kind:'transport',code:'ETIMEDOUT'});
-    return request(route,method,payload,{},Math.min(30000,remaining),true);
+    return request(route,method,payload,{},remaining,true);
   };
   if(!legacy.on) try {
     let out=null;
@@ -833,7 +851,13 @@ async function main() {
       const id=args[0]; if(!id||id.startsWith('-')) throw Object.assign(new Error(`wait needs a request ID: ${cli} wait REQUEST_ID (list your jobs with: ${cli} inbox --all)`),{fix:[findRecentJobs()]}); result=await waitForAssignment(id,option('--timeout')); indexArtifacts(id,result); waitOutput=true; process.exitCode=waitExitCode(result.status); if(!json&&process.stdout.isTTY) { result=formatWaitLine(result,{id,cli,seconds:option('--timeout')===null?300:Number(option('--timeout'))}); plainOutput=true; } else if(!json) waitTimeoutNote(id,result); break; }
     case 'note': { if(args.some(a=>a.startsWith('-')&&a!=='--json')) throw new Error('note accepts only --json as an option'); const [id,...parts]=args.filter(a=>a!=='--json'),text=parts.join(' '); if(!id||!text) throw new Error('note requires request id and text'); result=await request('/note','POST',{id,text},{'x-owner-capability':receipt(id).token}); break; }
     case 'questions': { const ids=args.filter(a=>a!=='--json');if(ids.length!==1||ids[0].startsWith('-')) throw new Error('questions requires one request id (optional --json)');result=await request('/questions?id='+encodeURIComponent(ids[0]),'GET',null,{'x-owner-capability':receipt(ids[0]).token});break; }
-    case 'answer': { if(args.some(a=>a.startsWith('-')&&a!=='--json')) throw new Error('answer accepts only --json as an option');const [id,questionId,...parts]=args.filter(a=>a!=='--json'),text=parts.join(' ');if(!id||!questionId||!text) throw new Error('answer requires request id, question id and text');
+    case 'answer': {
+      if(args.some(a=>a.startsWith('-')&&!['--json','--stdin'].includes(a))) throw new Error('answer accepts only --json and --stdin as options');
+      const stdinCount=args.filter(a=>a==='--stdin').length;
+      const [id,questionId,...parts]=args.filter(a=>!['--json','--stdin'].includes(a));
+      if(!id||!questionId||stdinCount>1||(stdinCount&&parts.length)||(!stdinCount&&!parts.join(' ')))
+        throw new Error('answer requires request id, question id and exactly one of text or --stdin');
+      const text=stdinCount ? await readAnswerStdin(process.stdin) : parts.join(' ');
       // Every answer goes through the journal: the key and expected revision are saved before the first send, so a crash or a lost reply is retried with the same envelope.
       const owner=()=>({'x-owner-capability':receipt(id).token});
       const questionPath='/questions?id='+encodeURIComponent(id);

@@ -536,7 +536,6 @@ export function buildAssignment({ requestId, brief, inputs, validUntil, build = 
   };
 }
 
-const PREVIEW_BYTES = 3072;
 const CODE_COMMENT = /^(?:\/\/|\/\*|\*|#(?!\s*(?:include\b|!\/))|--|<!--)/;
 function addedProse(patch) {
   const prose = [];
@@ -703,9 +702,10 @@ export function buildResultText(row, text, patch, proseCheck = null, publication
   if (publication?.cleanup_pending) lines.push('Temporary checkout cleanup is pending on the publication host.');
   if (!art?.artifact_id || !art.size) lines.push('patch: none (empty diff). Nothing to apply.');
   else {
-    const body = patch === null || patch === undefined ? null : Buffer.from(patch).toString('utf8');
+    const bytes = patch == null ? null : Buffer.from(patch);
     lines.push(`patch: ${art.size} bytes, sha256 ${art.sha256}, artifact ${art.artifact_id}`);
-    if (body !== null) lines.push(...diffstat(body), body.length <= PREVIEW_BYTES ? `\`\`\`diff\n${body}\`\`\`` : `(preview omitted: over ${PREVIEW_BYTES} bytes)`);
+    // Keep the transcript to evidence. Only count changes in bytes that match this sealed receipt.
+    if (bytes?.length === art.size && sha256(bytes) === art.sha256) lines.push(...diffstat(bytes.toString('utf8')));
     lines.push(`Fetch: dalan get ${rid} --json >/dev/null && dalan artifact ${art.artifact_id} --output <file>`);
   }
   if (published) {

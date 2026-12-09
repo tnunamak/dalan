@@ -28,8 +28,9 @@ export function fetchMirror(mirror, url, env, timeoutMs = 900000, revisions = nu
   }
 }
 
-function git(args, input) {
-  const result = spawnSync('git', [...retention, ...args], { input, stdio: ['pipe', 'pipe', 'pipe', ...inheritedLock()], encoding: 'utf8', timeout: 30000, maxBuffer: 12 * 1024 * 1024 });
+function git(args, input, timeout = 30000, onTimeout = null) {
+  const result = spawnSync('git', [...retention, ...args], { input, stdio: ['pipe', 'pipe', 'pipe', ...inheritedLock()], encoding: 'utf8', timeout, maxBuffer: 12 * 1024 * 1024 });
+  if (result.error?.code === 'ETIMEDOUT' && onTimeout) throw new Error(onTimeout);
   if (result.error || result.status !== 0) throw new Error(result.stderr || result.error?.message || 'git failed');
   return result.stdout;
 }
@@ -56,11 +57,14 @@ async function fetch(args, timeoutMs, state) {
   if (result.code !== 0) throw new Error(result.stderr || `fetch exited ${result.code}`);
 }
 
-function publishObjects(source, target) {
+function publishObjects(source, target, remaining) {
+  remaining();
   for (const dir of fs.readdirSync(source)) {
+    remaining();
     if (dir !== 'pack' && !/^[a-f0-9]{2}$/.test(dir)) continue;
     fs.mkdirSync(path.join(target, dir), { recursive: true });
     for (const name of fs.readdirSync(path.join(source, dir))) {
+      remaining();
       if (dir === 'pack' && !/^pack-[a-f0-9]+\.(pack|idx|rev)$/.test(name)) continue;
       if (dir !== 'pack' && !/^[a-f0-9]{38}$/.test(name)) continue;
       try { fs.linkSync(path.join(source, dir, name), path.join(target, dir, name)); }
@@ -139,8 +143,9 @@ async function prepare({ mirror, url, timeoutMs, revisions = null, refetch = fal
       if (!state.settled || refetch === true || !corrupt.test(error.message)) throw error;
       await fetch([...args.slice(0, 3), '--refetch', ...args.slice(3)], remaining(), state);
     }
-    publishObjects(path.join(stage, 'objects'), path.join(mirror, 'objects'));
-    const after = git(['-C', stage, 'for-each-ref', '--format=%(objectname) %(refname)']);
+    publishObjects(path.join(stage, 'objects'), path.join(mirror, 'objects'), remaining);
+    const after = git(['-C', stage, 'for-each-ref', '--format=%(objectname) %(refname)'], undefined,
+      Math.min(30000, remaining()), 'mirror fetch timed out while listing staged refs');
     const old = new Map(refs.split('\n').filter(Boolean).map(line => { const [sha, ref] = line.split(' '); return [ref, sha]; }));
     const commands = ['start'];
     for (const line of after.split('\n').filter(Boolean)) {
@@ -149,7 +154,8 @@ async function prepare({ mirror, url, timeoutMs, revisions = null, refetch = fal
     }
     for (const [ref, sha] of old) commands.push(`delete ${ref} ${sha}`);
     commands.push('prepare', 'commit', '');
-    git(['-C', mirror, 'update-ref', '--stdin'], commands.join('\n'));
+    git(['-C', mirror, 'update-ref', '--stdin'], commands.join('\n'),
+      Math.min(30000, remaining()), 'mirror fetch timed out while publishing refs; publication is uncertain');
   } finally {
     if (state.settled) fs.rmSync(lock, { recursive: true, force: true });
   }

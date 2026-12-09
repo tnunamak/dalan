@@ -158,7 +158,8 @@ try {
   const assertKeptWithoutPublication = (text, row) => {
     const sealed = row.report.workspace_evidence.patch_artifact;
     assert.ok(text.includes(`patch: ${sealed.size} bytes, sha256 ${sealed.sha256}, artifact ${sealed.artifact_id}`));
-    assert.ok(text.includes(patch.toString('utf8')));
+    assert.ok(text.includes(`Fetch: dalan get ${row.request_id} --json >/dev/null && dalan artifact ${sealed.artifact_id} --output <file>`));
+    assert.ok(!text.includes(patch.toString('utf8')), 'the sealed patch is not copied into the transcript');
     assert.match(text, /Not published: no_work_grant/);
     assert.doesNotMatch(text, /Published and verified by Dalan|^Branch:|^Draft PR:|^Verified head SHA:/m);
   };

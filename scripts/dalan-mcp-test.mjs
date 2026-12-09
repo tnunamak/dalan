@@ -73,6 +73,23 @@ if(process.argv.includes('--continuing-fixture-only')) {
   const assignment={request_id:ids.first,brief:'Read this sample',inputs:[],
     expected_output:'A short report',execution_scope:'read-only',schema_version:1};
   const initial={assignment,subagent_id:ids.subagent};
+  for (const [fields, error] of [
+    [{stop_rule:'Stop after the report.'}, 'Invalid assignment: assignment.objective (a nonblank string).'],
+    [{objective:'Read this sample',stop_rule:' '}, 'Invalid assignment: assignment.stop_rule (a nonblank string).'],
+    [{objective:' ',stop_rule:17}, 'Invalid assignment: assignment.objective (a nonblank string); assignment.stop_rule (a nonblank string).'],
+  ]) {
+    const refused=(await rpc('dalan_work_offer',{...initial,assignment:{...assignment,brief:undefined,...fields}})).result.structuredContent;
+    assert.equal(refused.code,'invalid_work_assignment');
+    assert.equal(refused.error,error);
+    assert.equal(refused.request_certainty,'not_sent');
+  }
+  const nested={github_repo:'example-owner/fixture',base_sha:'a'.repeat(40),head_sha:'b'.repeat(40)};
+  const nestedAssignment={...assignment,request_id:'fixture_nested_pin',inputs:[nested]};
+  const mixed=(await rpc('dalan_work_offer',{...initial,assignment:nestedAssignment,repo:nested.github_repo,base:nested.base_sha})).result.structuredContent;
+  assert.equal(mixed.code,'invalid_repository_inputs');
+  assert.equal(mixed.request_certainty,'not_sent');
+  assert.match(mixed.fix,/assignment\.inputs\[0\]\.head_sha/);
+  assert.equal(postCalls.length,0,'incomplete or mixed repository offers do not submit');
   const first=await rpc('dalan_work_offer',initial);
   assert.equal(first.result.structuredContent.request_id,ids.first);
   assert.equal(first.result.structuredContent.subagent_id,ids.subagent);
@@ -156,6 +173,9 @@ if(process.argv.includes('--continuing-fixture-only')) {
   assert.equal(unsupportedBridge.structuredContent.code,'work_offer_unverified');
   assert.equal(unsupportedBridge.structuredContent.report,undefined);
   assert.equal(remembered,false);
+  const pinned=(await rpc('dalan_work_offer',{...initial,assignment:nestedAssignment})).result.structuredContent;
+  assert.equal(pinned.request_id,nestedAssignment.request_id);
+  assert.deepEqual(postCalls.at(-1)[1].assignment.inputs,[nested],'an unmixed nested pin preserves the distinct head');
   console.log('PASS ordinary stdio offers a durable original ID, reconnects, follows, answers, and fails closed without native or keyed owner capabilities');
   process.exit(0);
 }

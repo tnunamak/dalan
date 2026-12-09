@@ -91,6 +91,9 @@ for(const entry of fs.readdirSync('/dev/fd')) {
 }
 const inherited=Array.from({length:Math.max(2,...fds)-2},(_,i)=>fds.includes(i+3)?i+3:'ignore');
 
+if (args.includes('for-each-ref') && args.includes('--format=%(objectname) %(refname)') && process.env.FETCH_FAULT==='publication-list-timeout') {
+  setInterval(()=>{},1000); await new Promise(()=>{});
+} else
 if (args.includes('update-ref') && process.env.FETCH_FAULT?.startsWith('publish-')) {
  if(process.env.FETCH_FAULT==='publish-after') {
   const r=spawnSync(${JSON.stringify(realGit)},args,{stdio:['inherit','inherit','inherit',...inherited]}); if(r.status!==0)process.exit(r.status??1);
@@ -99,7 +102,7 @@ if (args.includes('update-ref') && process.env.FETCH_FAULT?.startsWith('publish-
  setInterval(()=>{},1000);
  await new Promise(()=>{});
 } else
-if (!args.includes('fetch') || !process.env.FETCH_FAULT || process.env.FETCH_FAULT.startsWith('publish-')) {
+if (!args.includes('fetch') || !process.env.FETCH_FAULT || process.env.FETCH_FAULT.startsWith('publish-') || process.env.FETCH_FAULT==='publication-list-timeout') {
  const r=spawnSync(${JSON.stringify(realGit)},args,{stdio:['inherit','inherit','inherit',...inherited]});process.exit(r.status??1);
 }
 const dir=args[args.indexOf('-C')+1];
@@ -175,6 +178,18 @@ const timer=setInterval(()=>{
   console.log('PASS repeated nonzero fetch, unrelated pack, pinned consumer, retry, noop, incremental, config preservation');
   // Short deadline exercises the same fetch helper used by prepareGithubRepo.
   const { fetchMirror } = await import('../src/mirror-fetch.mjs');
+  fs.writeFileSync(path.join(src, 'deadline-fixture'), 'publish objects first');
+  git('-C', src, 'add', '.'); git('-C', src, 'commit', '-qm', 'publication deadline');
+  const deadlinePin = git('-C', src, 'rev-parse', 'HEAD');
+  const deadlineRef = 'refs/dot-bridge/pins/' + deadlinePin;
+  process.env.FETCH_FAULT = 'publication-list-timeout';
+  assert.throws(() => fetchMirror(mirror, 'file://' + src, process.env, 5000, [deadlinePin]), /mirror fetch timed out/);
+  assert.equal(git('-C', mirror, 'cat-file', '-t', deadlinePin), 'commit', 'object publication preceded ref listing');
+  assert.equal(git('-C', mirror, 'for-each-ref', '--format=%(refname)', deadlineRef), '');
+  assertRetained();
+  delete process.env.FETCH_FAULT;
+  fetchMirror(mirror, 'file://' + src, process.env, 5000, [deadlinePin]);
+  assert.equal(git('-C', mirror, 'rev-parse', deadlineRef), deadlinePin);
   process.env.FETCH_FAULT = 'timeout';
   for (let i = 0; i < 2; i++) {
     assert.throws(() => fetchMirror(mirror, 'file://' + src, process.env, 400), /timed out/);

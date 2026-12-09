@@ -9,7 +9,7 @@ import { dispatchT3Result, T3PreDispatchAuthError } from './t3-transport.mjs';
 export const sendArgs = (threadId,kind) => ['threads','send','--thread',threadId,'--stdin','--if-busy','steer'];
 export const marker = id => `[dot-bridge event ${id}]`;
 // A typed pre-dispatch HTTP401 or the legacy CLI's definite auth refusal is safe to retry.
-export const preAcceptAuthRejection = error => error instanceof T3PreDispatchAuthError || /invalid session credential/i.test(error?.message ?? '');
+export const preAcceptAuthRejection = error => !error?.cleanupUnconfirmed && (error instanceof T3PreDispatchAuthError || /invalid session credential/i.test(error?.message ?? ''));
 export const authRetryMax = () => { const n=Number(readEnv('DALAN_T3_AUTH_RETRY_MAX')); return Number.isInteger(n)&&n>=1?n:8; };
 export const t3Origin = 'http://127.0.0.1:3773';
 
@@ -31,6 +31,16 @@ export function t3Bin() {
 export function t3Available(bin,pathVar=process.env.PATH??'') {
   try { bin??=t3Bin(); } catch(error) { if(error.code==='DALAN_T3_INVALID_BINARY')return false; throw error; }
   return bin.includes('/')?executable(bin):pathVar.split(path.delimiter).some(dir=>dir&&executable(path.join(dir,bin)));
+}
+
+export function cliFailureWithUnconfirmedStop(failure) {
+  const note = 'T3 process cleanup could not be confirmed.';
+  const result = new Error(failure ? `${failure.message}; ${note}` : note);
+  for (const key of ['code', 'exitCode', 'signal', 't3ErrorCode']) {
+    if (failure?.[key] !== undefined) result[key] = failure[key];
+  }
+  result.cleanupUnconfirmed = true;
+  return result;
 }
 
 export function callT3(args,input='',options={}) {
@@ -63,13 +73,17 @@ export function callT3(args,input='',options={}) {
     child.stdin.on('error',()=>{});
     child.on('close',async (code,signal)=>{
       clearTimeout(timer);
+      let cleanupUnconfirmed=false;
       if(processGroupId) {
-        try { process.kill(-processGroupId,'SIGKILL'); } catch(error) { if(error.code!=='ESRCH') return reject(error); }
-        try { await settleProcessGroup(processGroupId); } catch(error) { return reject(error); }
+        try {
+          try { process.kill(-processGroupId,'SIGKILL'); } catch(error) { if(error.code!=='ESRCH') throw error; }
+          await settleProcessGroup(processGroupId);
+        } catch { cleanupUnconfirmed=true; }
       }
-      if(timedOut)return reject(Object.assign(new Error(`t3code timeout after ${timeoutMs}ms`),{code:'DALAN_T3_TIMEOUT'}));
-      if(limitError)return reject(limitError);
-      if(spawnError)return reject(spawnError);
+      const refuse = error => reject(cleanupUnconfirmed ? cliFailureWithUnconfirmedStop(error) : error);
+      if(timedOut)return refuse(Object.assign(new Error(`t3code timeout after ${timeoutMs}ms`),{code:'DALAN_T3_TIMEOUT'}));
+      if(limitError)return refuse(limitError);
+      if(spawnError)return refuse(spawnError);
       if(code!==0) {
         let parsed;
         try { parsed=JSON.parse(output||error); } catch {}
@@ -78,10 +92,14 @@ export function callT3(args,input='',options={}) {
         err.exitCode=code;
         if(signal) err.signal=signal;
         if(parsed?.error?.code) err.t3ErrorCode=parsed.error.code;
-        return reject(err);
+        return refuse(err);
       }
-      try {const parsed=parseJsonBody(output,'t3code output');if(!parsed.ok){const err=new Error(safeDiagnostic(parsed.error?.message||'t3code error',2000));if(parsed.error?.code)err.t3ErrorCode=parsed.error.code;throw err;}resolve(parsed.data);}
-      catch(e){reject(e);}
+      try {
+        const parsed=parseJsonBody(output,'t3code output');
+        if(!parsed.ok){const err=new Error(safeDiagnostic(parsed.error?.message||'t3code error',2000));if(parsed.error?.code)err.t3ErrorCode=parsed.error.code;throw err;}
+        if(cleanupUnconfirmed) return reject(cliFailureWithUnconfirmedStop());
+        resolve(parsed.data);
+      } catch(e){refuse(e);}
     });
     child.stdin.end(input);
   });

@@ -124,6 +124,19 @@ test('shared native HTTP client carries typed advice alongside response certaint
     !JSON.stringify(e.requester_advice).includes('private'));
 });
 
+test('an unavailable exact revision uses closed advice without changing an unconfirmed offer',async()=>{
+  const {requesterErrorFields}=await import('./requester-advice.mjs');
+  const value=requesterErrorFields(http(503,{verdict:'defer',reasons:[
+    {code:'pinned_source_unavailable',cause:'synthetic diagnostic',fix:'a different revision'},
+    {code:'unknown_pin_code'},
+  ]}),{mutationSent:true});
+  assert.equal(value.request_certainty,'unconfirmed');
+  const advice=value.requester_advice.find(item=>item.code==='pinned_source_unavailable');
+  assert.equal(advice?.stage,'admission');
+  assert.match(advice?.fix??'',/Do not substitute another revision/);
+  assert.doesNotMatch(JSON.stringify(value),/synthetic diagnostic|different revision|unknown_pin_code/);
+});
+
 test('definitive continuing selection refusals carry actionable advice and create no work',async()=>{
   for(const code of ['worker_pin_required','no_eligible_worker','continuing_worker_conflict']) {
     const admitted=new Map(), follow={...assignment,request_id:'fixture_corrected_follow'};
