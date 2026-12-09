@@ -146,6 +146,7 @@ try {
   assert.match(selectionDetails.available_check_details.tests,/test_files.*test\/\*\.test\.mjs/);
   assert.match(selectionDetails.check_guidance,/optional test_files/);
   console.log('PASS run_check selects the requested existing test and refuses a missing one');
+  await finish(selection,selectionClaim);
   writeCheck('console.log("AUTO_CHECK_RAN")');
   allow(['default','slow']);
 
