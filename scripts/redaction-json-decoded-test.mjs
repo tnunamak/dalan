@@ -63,10 +63,6 @@ test('prepared owner archive preserves JSON prose bytes including inert escapes;
 });
 
 // Numeric and short credential values in JSON text (from PR 288, issue #518).
-// Copyright The Dalan Contributors
-// SPDX-License-Identifier: Apache-2.0
-
-
 const masked='[redacted secret]';
 
 test('JSON text masks a credential field holding an object as a whole',()=>{

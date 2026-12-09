@@ -10,7 +10,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { checkOutcome } from './lifecycle.mjs';
 import { CHECK_RESPONSE_MS, checkResponse } from './check-response.mjs';
 import { secretContent, isSensitiveRepoPath, matchesCredentialPathTerm, withheldRepoPath, isSourceExemptionPath, sensitivePolicyPaths } from './submission-policy.mjs';
-import { argvTestFiles, assignmentInput, assignmentNamedCheck, isNamedCheck, prepareGithubRepo, detectCheck, detectCheckWithOrigin, availableChecks, workspaceCheck, mirrorPath, withCheckMetadata, checkSpecsAt, checkSummary, selectCheckTestFiles } from './projects.mjs';
+import { argvTestFiles, assignmentInput, assignmentNamedCheck, isNamedCheck, prepareGithubRepo, detectCheck, detectCheckWithOrigin, availableChecks, workspaceCheck, mirrorPath, withCheckMetadata, checkSpecsAt, checkSummary, selectCheckTestFiles, isCheckTestPath } from './projects.mjs';
 import { hostBackend, hostReadiness, capabilityNotAvailable, TRUST, withEvidence } from './execution.mjs';
 import { redactSecrets, redactOutput, privateKeyHeader } from './redaction.mjs';
 import { hostCheckRefusal, hostCheckAuthorization, isFilteredHostRead } from './host-execution-policy.mjs';
@@ -703,6 +703,58 @@ export class Workspace {
     let removed=0;
     for(const name of names) { if(!name.startsWith('digest-')) continue;const full=path.join(dir,name);try{if(Date.now()-fs.statSync(full).mtimeMs>=maxAgeMs){fs.rmSync(full,{recursive:true,force:true});removed++;}}catch{} }
     return removed;
+  }
+  // Admit only a valid attempt by the exact live holder before any housekeeping or checkout.
+  // The working lease says preparation began; it does not authorize a patch or check to run.
+  // The original checkout-dependent validation and commit/launch fences still apply below.
+  async prepareMutation(requestId,claimId,subject,worker,connectionId,operation) {
+    const claim=this.store.liveHeldClaim(requestId,claimId,subject,worker);
+    if(claim&&this.store.handoffAwaitingStart(claim)) {
+      this.store.assertClaim(requestId,claimId,subject,worker);
+      this.store.assertMutationConnection(requestId,claim,connectionId);
+      const current=this.store.get(requestId);
+      if(current.status==='claimed'&&!current.cancelled_at&&!this.activeChecks.has(requestId)&&
+         this.handoffMutationAdmitted(current,operation)) {
+        this.store.startHeldHandoff(requestId,claimId,subject,worker,connectionId);
+      }
+    }
+    await this.makeRoom(requestId);
+  }
+  handoffMutationAdmitted(current,{patch,checkId,testFiles}) {
+    try {
+      const {assignment}=current;
+      if(patch!==undefined) {
+        if(current.review||typeof patch!=='string'||Buffer.byteLength(patch)>262144) return false;
+        const files=patchPaths(patch),scope=scopeOf(assignment),outputs=outputsOf(assignment);
+        if(files.some(file=>!inScope(file,scope)||
+          (assignment.execution_scope!=='implementation'&&!outputs.has(file)))) return false;
+        // Git's statistics parser ignores a header-only section and some malformed hunk headers.
+        const sections=patch.split(/^diff --git /m).slice(1);
+        if(sections.some(section=>{
+          const hunks=section.split('\n').filter(line=>line.startsWith('@@'));
+          return hunks.some(line=>!/^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/.test(line))||
+            (!hunks.length&&!/^(?:GIT binary patch|(?:new(?: file)?|deleted file) mode [0-7]{6})$/m.test(section));
+        })) return false;
+        // Parse without touching a checkout. Applicability and on-disk path restrictions remain commit checks.
+        return spawnSync('git',['apply','--numstat','-'],{cwd:os.tmpdir(),input:patch,encoding:'utf8',
+          timeout:10000,maxBuffer:262144,env:gitEnv()}).status===0;
+      }
+      if(typeof checkId!=='string'||current.execution!=='host'||
+         (assignment.execution_scope!=='implementation'&&!isFilteredHostRead(assignment))) return false;
+      const {github_repo:repo}=assignmentInput(assignment);
+      // Before a checkout exists only the policy independent of withholding can be checked. This is not launch authority.
+      if(hostCheckRefusal(assignment,repo,checkId,null,true)||!hostReadiness().ready) return false;
+      if(testFiles!==undefined) {
+        const {spec,refusal}=hostCheckAuthorization(repo,checkId,null,assignment);
+        const policy=sensitivePolicyPaths(),excluded=new Set((assignment.scope_excluded??[]).map(entry=>canonicalPath(entry.path)));
+        if(refusal||policy.error) return false;
+        selectCheckTestFiles(spec,testFiles,[],file=>!isSensitiveRepoPath(file,policy.paths)&&!isExcludedPath(file,excluded));
+      }
+      return true;
+    } catch {
+      // Keep the normal action's refusal and its diagnostic evidence; this attempt did not start the handoff.
+      return false;
+    }
   }
   context(requestId,claimId,subject,write=false,worker='dot',allowOutputs=false) {
     if(!this.store.mayAct(worker,requestId)) throw new Error('assignment not found');
@@ -1470,21 +1522,25 @@ export class Workspace {
   }
   // The automatic check runs the job's own tests: an owner-configured test-file
   // check whose globs match a test file the change adds or edits, else 'default'.
-  finishCheckChoice(repo,dir,changed) {
-    const invalidOwnerChecks=new Map(), ids=availableChecks(repo,dir,invalidOwnerChecks);
-    const matches=globs=>Array.isArray(globs)&&changed.some(file=>globs.some(glob=>path.matchesGlob(file,glob))&&fs.existsSync(path.join(dir,file)));
+  finishCheckChoice(repo,dir,changed,invalidOwnerChecks=new Map()) {
+    const ids=availableChecks(repo,dir,invalidOwnerChecks);
+    const present=file=>fs.existsSync(path.join(dir,file));
+    const matches=globs=>Array.isArray(globs)&&changed.some(file=>globs.some(glob=>path.matchesGlob(file,glob))&&present(file));
+    let unknownTestScope=null;
     for(const id of [...ids,...invalidOwnerChecks.keys()].sort()) {
       if(id===CHECK_BEFORE_FINISH) continue;
       const invalid=invalidOwnerChecks.get(id);
       if(invalid) {
         if(matches(invalid.test_path_globs)) return id; // Check the selected id strictly; never substitute another test for an invalid one.
+        if(unknownTestScope===null&&invalid.unknown_test_scope&&changed.some(file=>isCheckTestPath(file)&&present(file))) unknownTestScope=id;
         continue;
       }
       const found=detectCheckWithOrigin(repo,dir,id);
       // Only an owner-configured check may replace the default: a check the checkout itself declares would be refused at run time.
       if(found?.from==='owner_config'&&matches(found.spec?.test_path_globs)) return id;
     }
-    return ids.includes(CHECK_BEFORE_FINISH)||invalidOwnerChecks.has(CHECK_BEFORE_FINISH)?CHECK_BEFORE_FINISH:null;
+    // Unusable selection metadata cannot justify substituting the default for a changed test.
+    return unknownTestScope??(ids.includes(CHECK_BEFORE_FINISH)||invalidOwnerChecks.has(CHECK_BEFORE_FINISH)?CHECK_BEFORE_FINISH:null);
   }
   async checkBeforeFinish(requestId,claimId,subject,worker='dot',{waitMs=CHECK_BEFORE_FINISH_WAIT_MS,outcome='completed',deferPending=false}={}) {
     const a=this.store.get(requestId);
@@ -1531,7 +1587,8 @@ export class Workspace {
       diffSha=diff.sha256;
       if(covered()) return null;
       if(!diff.paths.length) return skipped('no_changes');
-      const checkId=this.finishCheckChoice(input.github_repo,dir,diff.paths);
+      const invalidOwnerChecks=new Map();
+      const checkId=this.finishCheckChoice(input.github_repo,dir,diff.paths,invalidOwnerChecks);
       if(!checkId) return skipped('no_default_check');
       // One automatic attempt per diff: when that attempt ended without a completed result, a retried finish stores the report
       // rather than start the same check again.
@@ -1544,7 +1601,8 @@ export class Workspace {
       try { started=await start(checkId); }
       catch(error) { if(checkId===CHECK_BEFORE_FINISH) throw error; started={skipped:true,reason:checkSkipReason(error)}; }
       await settle();
-      if(unusable(started)&&!started?.reason?.startsWith('owner_check_invalid:')&&checkId!==CHECK_BEFORE_FINISH&&availableChecks(input.github_repo,dir).includes(CHECK_BEFORE_FINISH)&&!covered()) {
+      // Earlier host refusals can mask the invalid-definition reason. The catalog still forbids replacement.
+      if(unusable(started)&&!invalidOwnerChecks.has(checkId)&&!started?.reason?.startsWith('owner_check_invalid:')&&checkId!==CHECK_BEFORE_FINISH&&availableChecks(input.github_repo,dir).includes(CHECK_BEFORE_FINISH)&&!covered()) {
         ran=CHECK_BEFORE_FINISH;
         started=await start(CHECK_BEFORE_FINISH);
         await settle();

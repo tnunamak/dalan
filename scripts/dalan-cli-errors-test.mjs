@@ -170,3 +170,69 @@ test('a wait that times out says the job is still open and how to keep waiting, 
     assert.ok(run.stderr.includes(`dalan get ${id}`), run.stderr);
   } finally { await new Promise(resolve => server.close(resolve)); }
 });
+
+test('a one-dash request ID reaches each command as data, not an option', async () => {
+  const home=path.join(tmp,'dash');
+  fs.mkdirSync(home);
+  const opts={DALAN_HOME:home,DALAN_NO_FOLLOW:'1'};
+  const root=path.join(home,'.local/share/dalan');
+  const config=path.join(home,'.config/dalan');
+  fs.mkdirSync(path.join(root,'receipts'),{recursive:true,mode:0o700});
+  fs.mkdirSync(config,{recursive:true,mode:0o700});
+  const id='-fixture-request';
+  fs.writeFileSync(path.join(root,'receipts',createHash('sha256').update(id).digest('hex')+'.json'),
+    JSON.stringify({request_id:id,token:'fixture-owner'}),{mode:0o600});
+  fs.writeFileSync(path.join(config,'operator.key'),'fixture-operator',{mode:0o600});
+  const seen=[];
+  const server=http.createServer((req,res)=>{
+    let text='';
+    req.setEncoding('utf8');
+    req.on('data',part=>{text+=part;});
+    req.on('end',()=>{
+      seen.push([req.method,req.url,text?JSON.parse(text):null,req.headers['x-owner-capability']??req.headers['x-operator-key']]);
+      res.setHeader('content-type','application/json');
+      res.end(JSON.stringify({request_id:id,status:'finished'}));
+    });
+  });
+  const socket=adminSocketPath(root);
+  ensureAdminSocketDir(socket);
+  await new Promise(resolve=>server.listen(socket,resolve));
+  try {
+    const run=args=>new Promise(resolve=>{
+      const child=spawn(process.execPath,['bin/dalan.mjs',...args],{env:env(opts)});
+      let stdout='',stderr='';
+      child.stdout.on('data',b=>{stdout+=b;});
+      child.stderr.on('data',b=>{stderr+=b;});
+      child.on('close',status=>resolve({status,stdout,stderr}));
+    });
+    for(const args of [
+      ['get','--peek','--json',id],
+      ['wait','--timeout','2',id,'--json'],
+      ['note','--json',id,'fixture note'],
+      ['abandon',id,'--reason','fixture reason','--json'],
+      ['decide',id,'accepted','--note','fixture decision','--json'],
+      ['integrate',id,'--reason','fixture integration','--json'],
+    ]) {
+      const result=await run(args);
+      assert.equal(result.status,0,result.stderr);
+      assert.equal(JSON.parse(result.stdout).request_id,id);
+    }
+    for(const args of [
+      ['get','--peek','--unknown-option','--json'],
+      ['wait','--timeout','2','--json'],
+      ['note','--json','--unknown-option','text'],
+    ]) {
+      const result=await run(args);
+      assert.equal(result.status,1,args.join(' '));
+      assert.match(JSON.parse(result.stderr).error,/unknown option|needs a request ID|accepts only --json/);
+    }
+    assert.deepEqual(seen,[
+      ['GET',`/get?id=${id}&peek=1`,null,'fixture-owner'],
+      ['GET',`/wait?id=${id}&timeout=2`,null,'fixture-owner'],
+      ['POST','/note',{id,text:'fixture note'},'fixture-owner'],
+      ['POST','/abandon',{id,reason:'fixture reason'},'fixture-operator'],
+      ['POST','/decide',{id,decision:'accepted',note:'fixture decision'},'fixture-owner'],
+      ['POST','/lifecycle',{id,type:'integrated',reason:'fixture integration'},'fixture-operator'],
+    ]);
+  } finally { await new Promise(resolve=>server.close(resolve)); }
+});

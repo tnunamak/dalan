@@ -2028,7 +2028,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
     case 'read_file': await workspace.makeRoom(id(a.request_id));workspaceFence();return workspace.read(id(a.request_id),id(a.claim_id,'claim_id'),subject,a.path,a.start_line??1,a.max_lines??200,worker);
     case 'apply_patch': {
       const requestId=id(a.request_id),claimId=id(a.claim_id,'claim_id');
-      await workspace.makeRoom(requestId);
+      await workspace.prepareMutation(requestId,claimId,subject,worker,connectionId,{patch:a.patch});
       workspaceFence();
       let patchResult;
       try {
@@ -2047,7 +2047,12 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       } catch(recordError) {log({kind:'patch_attempt_not_recorded',request_id:requestId,reason:safeDiagnostic(recordError?.message,120)});}
       return patchResult;
     }
-    case 'run_check': await workspace.makeRoom(id(a.request_id));workspaceFence();return workspace.check(id(a.request_id),id(a.claim_id,'claim_id'),subject,a.check_id,worker,a.test_files,connectionId);
+    case 'run_check': {
+      const requestId=id(a.request_id),claimId=id(a.claim_id,'claim_id');
+      await workspace.prepareMutation(requestId,claimId,subject,worker,connectionId,{checkId:a.check_id,testFiles:a.test_files});
+      workspaceFence();
+      return workspace.check(requestId,claimId,subject,a.check_id,worker,a.test_files,connectionId);
+    }
     case 'artifact_chunk': return strictJob?protocolArtifactChunk(store,workspace,{requestId:id(a.request_id),claimId:id(a.claim_id,'claim_id'),subject,worker,artifactId:a.artifact_id,offset:a.offset,base64:a.data_base64,final:a.final,expected:a.sha256,expectedSize:a.size,connectionId},commandContext(a.final?'seal':'upload',{})):workspace.chunk(id(a.request_id),id(a.claim_id,'claim_id'),subject,a.artifact_id,a.offset,a.data_base64,a.final,a.sha256,worker,null,connectionId);
     case 'workspace_result': workspaceFence();return workspace.result(id(a.request_id),id(a.claim_id,'claim_id'),subject,worker);
   }

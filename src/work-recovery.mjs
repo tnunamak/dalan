@@ -9,6 +9,8 @@ const fail=code=>{throw Object.assign(new Error(code),{code});};
 const id=v=>typeof v==='string'&&/^art_[A-Za-z0-9_-]{8,128}$/.test(v);
 
 export function migrateWorkRecovery(db) {
+  // Clean up in the transaction ending a job or claim, including a claim-id rotation. Prune
+  // rows left by older versions without forgetting the current claim's last substantive note.
   db.exec(`CREATE TABLE IF NOT EXISTS work_checkpoints(
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     request_id TEXT NOT NULL REFERENCES assignments(request_id) ON DELETE CASCADE,
@@ -20,6 +22,22 @@ export function migrateWorkRecovery(db) {
   CREATE TABLE IF NOT EXISTS claim_progress_dedup(
     request_id TEXT PRIMARY KEY REFERENCES assignments(request_id) ON DELETE CASCADE,
     claim_id TEXT NOT NULL, note_digest TEXT NOT NULL
+  );
+  CREATE TRIGGER IF NOT EXISTS claim_progress_dedup_job_closed
+    AFTER UPDATE OF status ON assignments
+    WHEN NEW.status IN ('finished','cancelled') AND OLD.status IS NOT NEW.status
+    BEGIN DELETE FROM claim_progress_dedup WHERE request_id=OLD.request_id; END;
+  CREATE TRIGGER IF NOT EXISTS claim_progress_dedup_claim_ended
+    AFTER UPDATE OF claim_id,state ON claims
+    WHEN OLD.claim_id IS NOT NEW.claim_id OR (OLD.state='active' AND NEW.state IS NOT 'active')
+    BEGIN DELETE FROM claim_progress_dedup WHERE request_id=OLD.request_id; END;
+  CREATE TRIGGER IF NOT EXISTS claim_progress_dedup_claim_deleted
+    AFTER DELETE ON claims
+    BEGIN DELETE FROM claim_progress_dedup WHERE request_id=OLD.request_id; END;
+  DELETE FROM claim_progress_dedup WHERE NOT EXISTS (
+    SELECT 1 FROM assignments a JOIN claims c USING(request_id)
+    WHERE a.request_id=claim_progress_dedup.request_id AND a.status='claimed'
+      AND c.state='active' AND c.claim_id=claim_progress_dedup.claim_id
   );`);
 }
 function parse(note) {

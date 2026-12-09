@@ -354,7 +354,7 @@ export function assignmentNamedCheck(assignment, id, defaultSpec) {
 
 const TEST_SLOT='{test_files}', MAX_SELECTED_TESTS=16;
 const segments=p=>p.split('/').every(x=>x&&x!=='.'&&x!=='..'&&x.toLowerCase()!=='.git');
-const testPath=p=>typeof p==='string'&&p.length<=384&&/^[A-Za-z0-9_][A-Za-z0-9_.@/-]*\.(?:[cm]?[jt]s)$/.test(p)&&segments(p);
+export const isCheckTestPath=p=>typeof p==='string'&&p.length<=384&&/^[A-Za-z0-9_][A-Za-z0-9_.@/-]*\.(?:[cm]?[jt]s)$/.test(p)&&segments(p);
 const testGlob=p=>typeof p==='string'&&p.length<=384&&/^[A-Za-z0-9_*][A-Za-z0-9_.@/*?-]*$/.test(p)&&segments(p);
 
 function normalizeTestTemplate(check,id) {
@@ -372,7 +372,7 @@ export function selectCheckTestFiles(spec,named,changed,present) {
     if(named!==undefined) throw new Error('check_test_files_not_supported');
     return spec;
   }
-  const permitted=p=>testPath(p)&&spec.test_path_globs.some(g=>path.matchesGlob(p,g));
+  const permitted=p=>isCheckTestPath(p)&&spec.test_path_globs.some(g=>path.matchesGlob(p,g));
   const candidates=named===undefined?changed.filter(p=>permitted(p)&&present(p)):named;
   if(!Array.isArray(candidates)||!candidates.length||candidates.length>MAX_SELECTED_TESTS||
       new Set(candidates).size!==candidates.length||!candidates.every(p=>permitted(p)&&present(p)))
@@ -562,9 +562,10 @@ function checkCatalog(repo, dir, invalidOwnerChecks = new Map()) {
       if (error?.code !== 'owner_check_invalid') throw error;
       denied.add(id);
       specs.delete(id); // An invalid owner definition still shadows any repository definition with the same id.
-      const globs = check?.test_path_globs;
-      invalidOwnerChecks.set(id, {reason:error.message,
-        test_path_globs:Array.isArray(globs)&&globs.length<=MAX_SELECTED_TESTS?globs.filter(testGlob):[]});
+      const globs=check?.test_path_globs;
+      const test_path_globs=Array.isArray(globs)&&globs.length<=MAX_SELECTED_TESTS?globs.filter(testGlob):[];
+      const testTemplate=globs!==undefined||Array.isArray(check?.argv)&&check.argv.some(arg=>typeof arg==='string'&&arg.includes(TEST_SLOT));
+      invalidOwnerChecks.set(id,{reason:error.message,test_path_globs,unknown_test_scope:testTemplate&&!test_path_globs.length});
     }
   }
   if (!specs.has('default') && !denied.has('default')) {

@@ -274,7 +274,7 @@ export function lifecycleMetrics(store,{since=null,laneCapacity=store.limits.lan
   if(sinceMs>=nowMs) throw new Error('since must be in the past');
   const rolledUpBefore=db.prepare('SELECT rolled_up_before FROM lifecycle_retention WHERE id=1').get().rolled_up_before;
   const rolledUp=!!rolledUpBefore&&sinceText<rolledUpBefore;
-  const rows=db.prepare(`SELECT e.*,${kindSql} kind FROM lifecycle_events e LEFT JOIN assignments a ON a.request_id=e.request_id
+  const rows=db.prepare(`SELECT e.* FROM lifecycle_events e
     WHERE e.at<=? AND e.request_id IN (SELECT request_id FROM lifecycle_events WHERE at BETWEEN ? AND ?) ORDER BY e.request_id,e.at,e.id`).all(until,sinceText,until);
   const timelines=new Map();
   for(const row of rows) { row.ms=Date.parse(row.at); (timelines.get(row.request_id)??timelines.set(row.request_id,[]).get(row.request_id)).push(row); }
@@ -307,6 +307,18 @@ export function lifecycleMetrics(store,{since=null,laneCapacity=store.limits.lan
   const rolled=why=>({n:unknown(why),p50:unknown(why),p90:unknown(why)});
   const duration=value=>rolledUp?unknown('rolled up'):metric(value,'ms');
   const windowed=rows.filter(inWindow);
+  // Only these windowed events use a job's kind. Seek each distinct job once,
+  // not once for every event in its full timeline (some kinds read legacy payloads).
+  const kindEvents=windowed.filter(e=>e.type==='completed'||e.type==='check_passed'||e.type==='check_failed'||e.type==='check_skipped');
+  const kindIds=[...new Set(kindEvents.map(e=>e.request_id))];
+  if(kindIds.length) {
+    const kindRows=db.prepare(`SELECT ids.value request_id,${kindSql} kind
+      FROM json_each(?) ids LEFT JOIN assignments a ON a.request_id=ids.value`);
+    const kinds=new Map();
+    for(let i=0;i<kindIds.length;i+=1000)
+      for(const row of kindRows.iterate(JSON.stringify(kindIds.slice(i,i+1000)))) kinds.set(row.request_id,row.kind);
+    for(const e of kindEvents) e.kind=kinds.get(e.request_id);
+  }
   const count=type=>windowed.filter(e=>e.type===type).length;
   const kindTrack=new Map();
   const track=kind=>kindTrack.get(kind)??kindTrack.set(kind,{
