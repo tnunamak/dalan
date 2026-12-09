@@ -142,7 +142,7 @@ function workTool(name,title,description,properties,required,readOnlyHint=false,
 const workExecutionScopes = ['read-only','implementation'];
 const continuingAssignment = {
   ...submitProperties.assignment,
-  description:'A complete authorized assignment. Choose execution_scope explicitly. Supply assignment.brief (or top-level task), or both assignment.objective and assignment.stop_rule. Put exact repository pins in assignment.inputs, or use the top-level repository shorthand with empty assignment.inputs.',
+  description:'A complete authorized assignment. Choose execution_scope explicitly. Supply assignment.brief (or top-level task), or both assignment.objective and assignment.stop_rule. A nonempty assignment.brief supplied with both is kept word for word after the stop rule and counts toward the brief and total instruction size limits. Put exact repository pins in assignment.inputs, or use the top-level repository shorthand with empty assignment.inputs.',
   required:['request_id','schema_version','inputs','expected_output','execution_scope'],
   properties:{
     ...submitProperties.assignment.properties,

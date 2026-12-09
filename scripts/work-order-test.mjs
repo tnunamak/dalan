@@ -6,7 +6,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 const home=fs.mkdtempSync(path.join(os.homedir(),'.tmp','dalan-move2-unit-'));
 process.env.HOME=home;
-const {compileWorkOrder,VERDICT_EXIT,formatVerdict}=await import('../src/work-order.mjs');
+const {compileWorkOrder,VERDICT_EXIT,formatVerdict,reasonsFromError}=await import('../src/work-order.mjs');
 const {validateSubmission,validateSubmissionAsync,renderAssignment,submissionLimits}=await import('../src/submission-policy.mjs');
 const {Store,QUEUE_WINDOW}=await import('../src/store.mjs');
 const {admitAdapterCapabilities}=await import('../src/execution.mjs');
@@ -93,6 +93,23 @@ try {
     }
     const literal=assignment();
     assert.equal(renderAssignment(literal),literal,'free-form assignment remains untouched');
+
+    for(const brief of [0,123,false,null,{},['not text']]) {
+      const malformed={...structured,brief};
+      const reason={code:'invalid_field',field:'brief',message:'brief must be text',fix:'send brief as a string and submit again'};
+      const result=await compile(malformed,{}, {admitExecution:()=>assert.fail('do not admit a malformed brief')});
+      assert.equal(result.verdict,'reject');
+      assert.deepEqual(result.reasons,[reason]);
+      assert.equal(result.bytes.brief,null);
+      assert.equal(result.bytes.instructions,null);
+      assert.deepEqual(result.bytes.invalid_fields,['brief']);
+      // Real submits render before the compiler and map that early exception into the same typed refusal.
+      assert.throws(()=>renderAssignment(malformed),error=>{
+        assert.deepEqual(reasonsFromError(error),[{verdict:'reject',...reason}]);
+        assert.deepEqual(error.bytes,result.bytes);
+        return true;
+      });
+    }
 
     const section='\n\nRequester brief:\n';
     const requesterBrief='  Preserve these words: café.\r\n\tAnd the whitespace.  \n';
