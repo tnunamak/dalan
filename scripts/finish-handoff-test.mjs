@@ -128,6 +128,8 @@ if (process.env.DALAN_WORKING_HANDOFF_FIXTURE === '1') process.exit(0);
     assert.ok(first&&replay,'exactly one response carries a fresh grant');
     assert.equal(first.recommended_claims,0,'a fresh grant accounts for its declared slot');
     assert.equal(replay.handoff_claims,undefined);
+    assert.equal(replay.recommended_claims,0,'a concurrent replay accounts for its declared slot');
+    assert.equal(replay.claim_command,undefined);
     assert.equal(replay.handoff_replays[0].replay,true);
     assert.equal(replay.handoff_replays[0].claim_id,first.handoff_claims[0].claim_id);
     assert.equal(replay.handoff_replays[0].lease_expires_at,first.handoff_claims[0].lease_expires_at);
@@ -151,7 +153,8 @@ if (process.env.DALAN_WORKING_HANDOFF_FIXTURE === '1') process.exit(0);
     const nextPoll = await b.ok('list_pending', declared);
     assert.equal(nextPoll.handoff_claims,undefined);
     assert.equal(nextPoll.handoff_replays[0].claim_id,finish.handoff_claims[0].claim_id);
-    assert.equal(nextPoll.recommended_claims, 1);
+    assert.equal(nextPoll.recommended_claims, 0,'an unstarted finish replay uses the only declared slot');
+    assert.equal(nextPoll.claim_command,undefined);
   } finally {
     await b.stop();
   }
@@ -213,6 +216,49 @@ for(const [configured,global,expected] of [[900000,1200000,900000],[undefined,12
     store.abandon(ids[2]);
     assert.deepEqual(events(ids[2],'abandoned').map(e=>e.reason),['abandoned']);
     assert.equal(store.handoffLapsed(ids[2],'dot'),false);
+  } finally {store.db.close();}
+}
+
+// Keep first-action, duplicate and restart-boundary checks on a fake clock.
+{
+  const worker='alpha',subject='local-principal';
+  const workers=parseWorkers({workers:{[worker]:{connections:[{issuer:'issuer',subject,client_id:'fixture'}]}}});
+  let now=Date.parse('2026-11-27T00:00:00Z');
+  const store=new Store(':memory:',{now:()=>now,workers,limits:{leaseMs:600000}});
+  try {
+    const hold=id=>{
+      store.submit(assignment(id),{mode:'none'},null,'owner',false,null,'normal',null,assignment(id),null,worker);
+      return store.claim(id,'fixture-holder',subject,8,null,worker,HANDOFF_ACQUISITION_PREFIX+id,600000,null,null,null,null,90000);
+    };
+    const count=id=>store.db.prepare("SELECT count(*) n FROM lifecycle_events WHERE request_id=? AND type='work_started'").get(id).n;
+    const accepted=hold('req_checkpoint_handoff'),peek=hold('req_result_handoff'),admitted=hold('req_admitted_handoff'),
+      plain=hold('req_progress_handoff'),idle=hold('req_restart_handoff');
+    const progress=(job,note)=>store.progress(job.request_id,job.claim_id,note,subject,false,worker);
+    const checkpoint='CHECKPOINT v1: {"key":"first","summary":"Saved notes.","artifact_ids":[]}';
+    const result=error=>store.recordToolActivity(peek.request_id,subject,worker,'workspace_result',{workspace:true,error,claimId:peek.claim_id});
+    now+=1000;
+    result('synthetic read failure');
+    assert.equal(count(peek.request_id),0);
+    assert.equal(store.startHeldHandoff(admitted.request_id,peek.claim_id,subject,worker),false);
+    assert.equal(progress(accepted,checkpoint).duplicate,false);
+    assert.equal(progress(accepted,checkpoint).duplicate,true);
+    result(null);
+    assert.equal(store.startHeldHandoff(admitted.request_id,admitted.claim_id,subject,worker),true);
+    assert.equal(store.startHeldHandoff(admitted.request_id,admitted.claim_id,subject,worker),false);
+    progress(plain,'Started this task.');
+    progress(plain,'A second progress report.');
+    for(const job of [accepted,peek,admitted,plain])assert.equal(count(job.request_id),1);
+
+    // Restart close to the old deadline: sweep grace does not revive the expired grant.
+    now+=88000;
+    store.startedMs=now;
+    now+=1000;
+    assert.deepEqual(store.sweepStaleLeases(20,{handoffsOnly:true,worker}),[]);
+    assert.throws(()=>store.assertClaim(idle.request_id,idle.claim_id,subject,worker),/lease_expired/);
+    assert.equal(store.get(admitted.request_id).claim.claim_id,admitted.claim_id);
+    now=store.startedMs+90000;
+    assert.deepEqual(store.sweepStaleLeases(20,{handoffsOnly:true,worker}),[idle.request_id]);
+    assert.equal(count(idle.request_id),0);
   } finally {store.db.close();}
 }
 

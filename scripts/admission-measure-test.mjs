@@ -43,9 +43,10 @@ try {
   const firstRow=s.db.prepare('SELECT * FROM claims WHERE request_id=?').get(recoveredLease);
   assert.throws(()=>s.claim(recoveredLease,'fixture','local-principal',20),/claim_busy: prior lease has not expired/,'reclaim ignored the active lease');
   assert.equal(s.db.prepare('SELECT claim_id,last_claim_activity_at FROM claims WHERE request_id=?').get(recoveredLease).claim_id,first.claim_id,'early reclaim changed the grant');
+  s.lifecycle(recoveredLease,'abandoned','system','handoff_start_expired',{claim_id:first.claim_id,epoch:first.epoch});
   now=Date.parse(firstRow.last_claim_activity_at)+s.limits.leaseMs+1;
   const second=s.claim(recoveredLease,'fixture','local-principal',20);s.finish(recoveredLease,second.claim_id,'completed','later recovered','result');
-  const facts=measureTerminalFacts(s.db,Date.parse(at)-1,Date.parse(at)+1);assert.equal(facts.total,4);assert.equal(facts.expired,1);assert.equal(facts.owner_cancelled,2);assert.equal(facts.lease_expired_operational_events,2,'observed lease events remain counted after later recovery');assert.equal(facts.worker_reported_noncompleted,1);assert.equal(facts.unknown_other,1,'a generic BLOCKED outcome does not establish its cause');assert.equal(facts.expired_share,25,'terminal shares use percent units');assert.match(facts.provenance.worker_reported_noncompleted,/inference, not cause/);
+  const facts=measureTerminalFacts(s.db,Date.parse(at)-1,Date.parse(at)+1);assert.equal(facts.total,4);assert.equal(facts.expired,1);assert.equal(facts.owner_cancelled,2);assert.equal(facts.lease_expired_operational_events,3,'observed lease events remain counted after later recovery');assert.equal(facts.worker_reported_noncompleted,1);assert.equal(facts.unknown_other,1,'a generic BLOCKED outcome does not establish its cause');assert.equal(facts.expired_share,25,'terminal shares use percent units');assert.match(facts.provenance.worker_reported_noncompleted,/inference, not cause/);
   s.db.close();
   const missingLog=spawnSync(process.execPath,['scripts/admission-measure.mjs','--db',path.join(home,'facts.db'),'--log',path.join(home,'absent.jsonl'),'--since','2026-10-23T00:00:00Z','--until','2026-10-25T00:00:00Z'],{encoding:'utf8'});
   assert.equal(missingLog.status,0,missingLog.stderr);

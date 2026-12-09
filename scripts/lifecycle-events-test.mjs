@@ -325,7 +325,7 @@ try {
     at('req_m_b','queued',HOUR); at('req_m_b','claimed',3*HOUR,'new'); at('req_m_b','working',3*HOUR+10*MIN); at('req_m_b','working',5*HOUR); at('req_m_b','waiting',5*HOUR+5*MIN);
     at('req_m_c','queued',2*HOUR);
     // D: claim lost to lease expiry, taken over, a skipped check, failed report
-    at('req_m_d','queued',30*MIN); at('req_m_d','claimed',40*MIN,'new'); at('req_m_d','abandoned',50*MIN,'lease_expired'); at('req_m_d','claimed',50*MIN,'takeover','live',2);
+    at('req_m_d','queued',30*MIN); at('req_m_d','claimed',40*MIN,'new'); at('req_m_d','abandoned',50*MIN,'handoff_start_expired'); at('req_m_d','claimed',50*MIN,'takeover','live',2);
     at('req_m_d','check_skipped',55*MIN,null,'live',2); at('req_m_d','completed',HOUR,'outcome=failed','live',2);
     at('req_m_e','completed',6*HOUR,'outcome=completed'); at('req_m_e','consumed',7*HOUR,'rejected: wrong');
     at('req_m_f','completed',6*HOUR,'outcome=completed'); at('req_m_f','consumed',7*HOUR,'get');

@@ -2807,9 +2807,28 @@ export class Store {
     if(started) {
       this.refreshClaimActivity(claim.request_id,claim.claim_id);
       this.lifecycle(claim.request_id,'working','system','handoff_started',claim);
+      this.recordOfferStart(claim);
     }
     return started;
   }
+  recordOfferStart(claim,at=this.stamp()) {
+    const id=claim.request_id;
+    const first=this.db.prepare(`INSERT INTO offer_start_evidence VALUES(?,?,?)
+      ON CONFLICT(request_id) DO UPDATE SET epoch=excluded.epoch,at=excluded.at
+      WHERE excluded.epoch>offer_start_evidence.epoch`).run(id,claim.epoch,at);
+    if(first.changes){
+      this.lifecycle(id,'work_started','system',null,claim);
+      continuingEvent(this.db,id,'started',at,claim);
+    }
+  }
+  // Only an admitted operation for the exact live holder can start a pending handoff.
+  startHeldHandoff(id,claimId,subject,worker,connectionId=null) { return this.inTransaction(()=>{
+    const claim=this.liveHeldClaim(id,claimId,subject,worker);
+    if(!claim||!this.handoffAwaitingStart(claim))return false;
+    this.assertMutationConnection(id,claim,connectionId);
+    if(!this.db.prepare("SELECT 1 FROM assignments WHERE request_id=? AND status='claimed' AND cancelled_at IS NULL").get(id))return false;
+    return this.startHandoff(claim);
+  }); }
   // The active, unexpired claim this worker holds under claimId, or null. A missing or expired claim is left to the caller's own error.
   liveHeldClaim(id,claimId,subject,worker) {
     if(!this.mayAct(worker,id))return null;
@@ -2846,15 +2865,9 @@ export class Store {
     const at=this.stamp();
     this.db.prepare("UPDATE claims SET tool_calls=tool_calls+1,last_tool=?,last_tool_at=?,last_tool_error=?,first_workspace_tool_at=CASE WHEN ? THEN COALESCE(first_workspace_tool_at,?) ELSE first_workspace_tool_at END WHERE request_id=? AND subject=? AND worker=? AND state='active'").run(tool,at,error===null?null:String(error).slice(0,200),workspace?1:0,at,id,subject,worker);
     if(workspace&&error===null&&claimId===claim.claim_id&&!this.leaseExpired(claim)&&
-       ['read_file','apply_patch','run_check'].includes(tool)) {
+       ['read_file','apply_patch','run_check','workspace_result'].includes(tool)) {
       this.startHandoff(claim);
-      const first=this.db.prepare(`INSERT INTO offer_start_evidence VALUES(?,?,?)
-        ON CONFLICT(request_id) DO UPDATE SET epoch=excluded.epoch,at=excluded.at
-        WHERE excluded.epoch>offer_start_evidence.epoch`).run(id,claim.epoch,at);
-      if(first.changes){
-        this.lifecycle(id,'work_started','system',null,claim);
-        continuingEvent(this.db,id,'started',at,claim);
-      }
+      if(tool!=='workspace_result')this.recordOfferStart(claim,at);
     }
 
   }); }
@@ -2876,7 +2889,7 @@ export class Store {
     const a=this.db.prepare(`SELECT a.status,a.cancelled_reason,r.outcome,r.summary,r.result,
       EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='check_failed') check_failed,
       CASE WHEN a.status='cancelled' THEN (SELECT e.actor FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='cancelled' ORDER BY e.id DESC LIMIT 1) END cancel_actor,
-      (a.status='cancelled' AND EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='abandoned' AND e.actor='system' AND e.reason LIKE 'lease_expired%')) lease_expired
+      (a.status='cancelled' AND EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='abandoned' AND e.actor='system' AND (e.reason LIKE 'lease_expired%' OR e.reason='handoff_start_expired'))) lease_expired
       FROM assignments a LEFT JOIN reports r USING(request_id) WHERE a.request_id=?`).get(id);
     if(!a) {const policy=this.pullQueue.inbox(id);return policy?{failure_type:policy.failure_type,failure_type_source:policy.failure_type_source}:{failure_type:'unknown',failure_type_source:'unknown'};}
     if(a.status==='finished'&&a.outcome===PROVIDER_REFUSAL)
@@ -2909,10 +2922,12 @@ export class Store {
   leaseExpiresAt(claim) { return claim.lease_deadline_at??new Date(Date.parse(claim.last_claim_activity_at??claim.claimed_at)+this.claimLeaseMs(claim)).toISOString(); }
   // True while a claim idle since before this process started is inside its post-start window: its own lease, or the shorter
   // limits.json worker_post_start_hold_ms for its worker.
-  heldAfterStart(claim) {
+  heldAfterStart(claim,handoffPending=false) {
     const activity=Date.parse(claim.activity??claim.last_claim_activity_at??claim.claimed_at);
     const holds=this.limits.workerPostStartHoldMs??{};
-    const hold=Math.min(this.claimLeaseMs(claim),Object.hasOwn(holds,claim.worker)?holds[claim.worker]:Infinity);
+    // A pending handoff gets only its original start window after restart, not a working lease.
+    const lease=handoffPending?Date.parse(claim.lease_deadline_at)-Date.parse(claim.claimed_at):this.claimLeaseMs(claim);
+    const hold=Math.min(lease,Object.hasOwn(holds,claim.worker)?holds[claim.worker]:Infinity);
     return activity<this.startedMs&&this.nowMs()<this.startedMs+hold;
   }
   leaseExpired(claim) {
@@ -4098,7 +4113,7 @@ export class Store {
     if(fence && (a.status!=='claimed'||!old||old.claim_id!==fence.claim_id||old.epoch!==fence.epoch||
       old.lease_deadline_at!==fence.lease_deadline_at||old.lease_boot_id!==fence.lease_boot_id||
       old.lease_deadline_monotonic_ms!==fence.lease_deadline_monotonic_ms||
-      !this.leaseExpired(old)||(!this.handoffAwaitingStart(old)&&this.heldAfterStart(old)))) return null;
+      !this.leaseExpired(old)||this.heldAfterStart(old,this.handoffAwaitingStart(old)))) return null;
     this.assertNoUncertainDelivery(id);
     const at=this.stamp();
     const expired=reason==='lease_expired'&&this.leaseExpired(old);
@@ -4743,7 +4758,7 @@ export class Store {
       LEFT JOIN pending_handoff_starts p ON p.request_id=c.request_id AND p.claim_id=c.claim_id AND p.epoch=c.epoch
       WHERE a.status='claimed' AND c.state='active'${handoffsOnly?' AND p.request_id IS NOT NULL AND c.worker=?':''}`)
       .all(...(handoffsOnly?[worker]:[]))
-      .filter(c=>c.handoff_pending||!this.heldAfterStart(c))
+      .filter(c=>!this.heldAfterStart(c,c.handoff_pending))
       .filter(c=>this.leaseExpired(c)).sort((a,b)=>a.activity<b.activity?-1:1).slice(0,limit);
     for(const {request_id,claim_id,epoch,lease_deadline_at,lease_boot_id,lease_deadline_monotonic_ms} of stale) {
       try {
