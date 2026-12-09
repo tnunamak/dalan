@@ -207,6 +207,9 @@ test('unsupported or inconsistent local pnpm inputs are refused before preparati
   assert.match(reason({ 'pnpm-workspace.yaml': fixture['pnpm-workspace.yaml'].replace('file:' + archivePath, 'file:vendor/other.tgz') }), /does not match/);
   assert.match(reason({ 'pnpm-lock.yaml': lock.replace('resolution: {integrity:', 'resolution: {gitHosted: true, integrity:')
     .replace('tarball: file:' + archivePath, 'tarball: https://example.invalid/fixture.tgz') }), /git-hosted dependencies are unsupported; vendor/);
+  // A double-quoted YAML escape spells `tarball` or `file:` in a form these readers would not see; it fails closed.
+  assert.match(reason({ 'pnpm-lock.yaml': lock.replace('resolution: {integrity:', 'resolution: {"tar\\u0062all": https://example.invalid/x.tgz, integrity:') }), /escape sequences/);
+  assert.match(reason({ 'pnpm-workspace.yaml': fixture['pnpm-workspace.yaml'].replace("': file:" + archivePath, "': \"file\\u003a../../outside.tgz\"") }), /escape sequences/);
 });
 test('pnpm workspace link and permissions settings keep the documented bounded shapes', () => {
   const yaml = localArchiveFixture()['pnpm-workspace.yaml'];

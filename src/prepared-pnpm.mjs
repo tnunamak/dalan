@@ -28,7 +28,11 @@ function workspaceSetting(line) {
   const key = /^(?:'([^']+)'|"([^"]+)"|([A-Za-z][A-Za-z0-9_]*))\s*:(?:\s+(.*)|$)/.exec(line);
   return key ? [key[1] ?? key[2] ?? key[3], key[4] ?? ''] : null;
 }
+// These readers match literal text. A YAML double-quoted escape (`"tar\u0062all"`) is decoded by pnpm but not by them, so a
+// backslash anywhere in the lock or pnpm-workspace.yaml fails closed; pnpm itself never writes one.
+const YAML_ESCAPE_REASON = 'escape sequences in pnpm-lock.yaml or pnpm-workspace.yaml are unsupported';
 export function workspaceYamlReason(yaml) {
+  if (String(yaml).includes('\\')) return YAML_ESCAPE_REASON;
   let current, permission;
   const permissionKeys = new Set();
   for (const line of String(yaml).split(/\r?\n/)) {
@@ -121,6 +125,7 @@ function requireArchive(archives, value, knownName = null) {
 // overrides, package/resolution and snapshot references are relative to the repository. Unknown local forms refuse.
 export function parseLock(lockText) {
   const text = String(lockText).replace(/\r\n/g, '\n'), divider = text.lastIndexOf('\n---\n');
+  if (text.includes('\\')) return { error: YAML_ESCAPE_REASON };
   const environment = divider < 0 ? '' : text.slice(0, divider);
   const lines = text.slice(divider + 1).split('\n');
   const version = lines.find(line => /^lockfileVersion:/.test(line));
