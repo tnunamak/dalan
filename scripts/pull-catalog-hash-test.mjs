@@ -5,16 +5,16 @@ import {fetchForPublicHost} from '../src/test-support/public-host-fetch.mjs';
 const fetch=fetchForPublicHost('dot-bridge.example.test');
 
 // Pin the serialized advertised tools, including field order, descriptions and annotations.
-// Modern T3 catalogs use the 90-second wait bound; non-T3 and frozen legacy hashes stay unchanged.
+// Pin the optional test-file selector across the advertised check catalogs.
 const hashes={
-  'stable/t3-0':'6bcc72c368bba25f527267e870c3c1efba46e39cfb5a1b4cda54ab260252ce86',
-  'stable/t3-1':'460b0f36d8d9554a9f933e2629b996d8a051514848ef8a9b370674ba936e244e',
-  'questions-v1/t3-0':'85a2cef06394b35249156ccc1bf8c3b07e24e03cf821c3a5115daf681c792a22',
-  'questions-v1/t3-1':'cd9704984318b60ff845a5b38d553191125faf707aca6f4695b4c0c96c45bae5',
-  'protocol-v0/t3-0':'a7dff975bf96b3cb6fb0436ae3c597db5543e6cb4cca5b9874f551f2e88f0b12',
-  'protocol-v0/t3-1':'285a609615b623870c525616456a52c28ab698c7cf1679c1fa3be28dcf680fd8',
-  'legacy-v46/t3-0':'0cbbaf9ab90346d0e06fb1413f62f8e834cd6d61010a48b52d3c6e2b2d8d3cbc',
-  'legacy-v46/t3-1':'0cbbaf9ab90346d0e06fb1413f62f8e834cd6d61010a48b52d3c6e2b2d8d3cbc',
+  'stable/t3-0':'a924448ff9602b2fca4265fecd8a1826589be057528fba2257e1714a8943b893',
+  'stable/t3-1':'90848a2cdd3ca87d33d05db0e92ab445a5f9e54fe3d53656cb7a9a3834d4df16',
+  'questions-v1/t3-0':'bad04a26dc893457511511e16f7d20598f93afa8452ad0ca892b69c255a497b2',
+  'questions-v1/t3-1':'f5999b97a9e0e8a29c7d33bdcc523092904619ee8b5a2df1b08fed15602dece9',
+  'protocol-v0/t3-0':'f9a6456fb0e7ec80bed28b985cab1b4585b645f1ed0111f5338e8cd5737486b5',
+  'protocol-v0/t3-1':'a9f93e24d2c6f13a0e8211b01ebe4b472045012fc82b2c4a55cf776bf97efb44',
+  'legacy-v46/t3-0':'31082998792cf186e86428ecd5ddf2f3481374780291f0ee28a12b5d4ac05e1c',
+  'legacy-v46/t3-1':'31082998792cf186e86428ecd5ddf2f3481374780291f0ee28a12b5d4ac05e1c',
 };
 // Qualification reads one observed fingerprint and supplies its own expected value.
 const observedKey=process.argv[2];

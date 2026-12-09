@@ -301,7 +301,7 @@
  },
  {
   "name": "run_check",
-  "description": "Start a listed repository check. Returns immediately for long checks; poll workspace_result for status and result. Fast checks may return a completed receipt. Unknown check_id returns available IDs.",
+  "description": "Start a listed repository check. For checks that allow selection, optional test_files names 1 to 16 existing permitted test files. Returns immediately for long checks; poll workspace_result for status and result. Fast checks may return a completed receipt. Unknown check_id returns available IDs.",
   "inputSchema": {
    "type": "object",
    "properties": {
@@ -313,6 +313,14 @@
     },
     "check_id": {
      "type": "string"
+    },
+    "test_files": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     },
+     "minItems": 1,
+     "maxItems": 16
     }
    },
    "required": [

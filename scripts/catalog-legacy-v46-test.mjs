@@ -20,8 +20,8 @@ const legacyTools = JSON.parse(fs.readFileSync(new URL('./fixtures/catalog.legac
 // Two synthetic worker identities use the same pinned catalog digest.
 // Keep both literal expectations independent of the server response.
 const captures = [
-  { label: 'fixture-a', sha256: '01586cba910a8aafff994ddc945d389f69b2c1c99fa6b29a3d56fbd305fecf0b' },
-  { label: 'fixture-b', sha256: '01586cba910a8aafff994ddc945d389f69b2c1c99fa6b29a3d56fbd305fecf0b' },
+  { label: 'fixture-a', sha256: '77ac6fcb555d8098eb89b97baf9fb7f860f2beebdd45c7b71556cf7e09f83215' },
+  { label: 'fixture-b', sha256: '77ac6fcb555d8098eb89b97baf9fb7f860f2beebdd45c7b71556cf7e09f83215' },
 ];
 const names = ['list_pending', 'claim', 'get', 'ack_message', 'progress', 'finish',
   'list_files', 'read_file', 'apply_patch', 'run_check', 'workspace_result', 'artifact_chunk'];

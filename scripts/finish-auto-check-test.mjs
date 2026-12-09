@@ -29,6 +29,9 @@ fs.writeFileSync(path.join(repo, '.dot-bridge.json'), JSON.stringify({ checks: {
 const manifest={name:'http-prepared-fixture',version:'1.0.0'};
 fs.writeFileSync(path.join(repo,'package.json'),JSON.stringify(manifest));
 fs.writeFileSync(path.join(repo,'package-lock.json'),JSON.stringify({...manifest,lockfileVersion:3,packages:{'':manifest}}));
+fs.mkdirSync(path.join(repo,'test'));
+fs.writeFileSync(path.join(repo,'test/chosen.test.mjs'),"import test from 'node:test';\ntest('chosen fixture',()=>{});\n");
+fs.writeFileSync(path.join(repo,'test/other.test.mjs'),"import test from 'node:test';\ntest('unselected fixture',()=>{throw Error('unselected test ran');});\n");
 git('add', '.'); git('commit', '-qm', 'fixture');
 const base = git('rev-parse', 'HEAD');
 seedPinnedFixtureMirror(repo,path.join(home,'work'),'dot','example-owner/fixture');
@@ -123,6 +126,28 @@ try {
     return (await response.json()).result;
   };
   const reported=id=>rows('SELECT 1 FROM reports WHERE request_id=?',id).length===1;
+
+  // A worker can select an unchanged existing test after a source-only patch.
+  fs.writeFileSync(path.join(config,'checks.json'),JSON.stringify({'example-owner/fixture':{checks:{
+    tests:{argv:['/runtime/node','--test','{test_files}'],test_path_globs:['test/*.test.mjs'],host_budget:budget,timeout_ms:15000,output_bytes:8192}}}}),{mode:0o600});
+  const allow=ids=>fs.writeFileSync(path.join(config,'host-check-allowlist.json'),JSON.stringify({version:1,checks:ids.map(check_id=>({repo:'example-owner/fixture',check_id}))}),{mode:0o600});
+  allow(['tests']);
+  const selection=submit('host'), selectionClaim=await claimJob(selection);
+  await call('apply_patch',{request_id:selection,claim_id:selectionClaim,patch:patch('source.txt')});
+  const selectArgs={request_id:selection,claim_id:selectionClaim,check_id:'tests'};
+  const invalidSelection=await call('run_check',{...selectArgs,test_files:['test/missing.test.mjs']});
+  assert.match(invalidSelection.reason,/check_test_files_invalid/);
+  assert.equal(rows('SELECT count(*) n FROM check_jobs WHERE request_id=?',selection)[0].n,0);
+  const selected=await call('run_check',{...selectArgs,test_files:['test/chosen.test.mjs']});
+  assert.equal(selected.status,'completed',JSON.stringify(selected));
+  assert.equal(selected.exit_code,0,JSON.stringify(selected));
+  assert.deepEqual(selected.test_paths,['test/chosen.test.mjs']);
+  const selectionDetails=await call('get',{request_id:selection});
+  assert.match(selectionDetails.available_check_details.tests,/test_files.*test\/\*\.test\.mjs/);
+  assert.match(selectionDetails.check_guidance,/optional test_files/);
+  console.log('PASS run_check selects the requested existing test and refuses a missing one');
+  writeCheck('console.log("AUTO_CHECK_RAN")');
+  allow(['default','slow']);
 
   // 1. A patch and no run_check: the bridge runs the check and records the outcome.
   const a=submit('host'),aClaim=await claimJob(a);

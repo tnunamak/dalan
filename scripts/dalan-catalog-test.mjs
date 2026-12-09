@@ -21,6 +21,7 @@ const parentTools=JSON.parse(fs.readFileSync(new URL('./fixtures/catalog.pre-dal
 // Announced changes: optional/long finish summary, long progress note, and a 90-second modern T3 wait bound.
 const announcedWait=tool=>({...tool,description:'Wait at most 90 seconds for a T3 turn; returns partial state on timeout.',inputSchema:{...tool.inputSchema,properties:{...tool.inputSchema.properties,timeoutMs:{...tool.inputSchema.properties.timeoutMs,maximum:90000}}}});
 const announced={
+ run_check:tool=>({...tool,inputSchema:{...tool.inputSchema,properties:{...tool.inputSchema.properties,test_files:{type:'array',items:{type:'string'},minItems:1,maxItems:16}}}}),
  t3_thread_wait:announcedWait,
  finish:tool=>({...tool,description:tool.description+' summary is optional: when absent it is the first line of result, and one over 4096 bytes is cut.',inputSchema:{...tool.inputSchema,required:tool.inputSchema.required.filter(name=>name!=='summary'),properties:{...tool.inputSchema.properties,summary:{...tool.inputSchema.properties.summary,maxLength:262144}}}}),
  progress:tool=>({...tool,description:tool.description+' A note over 4096 bytes is cut.',inputSchema:{...tool.inputSchema,properties:{...tool.inputSchema.properties,note:{...tool.inputSchema.properties.note,maxLength:262144}}}}),
