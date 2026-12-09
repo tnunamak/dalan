@@ -257,6 +257,8 @@ function laneUtilization(store,laneCapacity,nowMs,firstEventMs,rolledUpBefore,{w
   return {lanes:metric(laneCapacity,'count'),...summarize(deltas,work,pickups,laneCapacity),by_worker:byWorker};
 }
 
+const leaseExpiryEvent=e=>e.type==='abandoned'&&(e.reason==='handoff_start_expired'||/^lease_expired\b/.test(e.reason??''));
+
 export function lifecycleMetrics(store,{since=null,laneCapacity=store.limits.laneCapacity??6}={}) {
   const db=store.db, nowMs=store.nowMs();
   if (since !== null) {
@@ -359,7 +361,7 @@ export function lifecycleMetrics(store,{since=null,laneCapacity=store.limits.lan
   if(backfilled) notes.push('window includes backfilled history: claims show the current epoch only; consumed, accepted, integrated, abandoned and check_skipped before lifecycle events are unknown');
   if(rolledUp) notes.push(`events before ${rolledUpBefore} are rolled up to daily counts: durations are unknown`);
   // Resume wake, per worker: resumed = 'claimed' events with reason 'resume' (an idle own claim rotated to a new epoch);
-  // lease_expiry_retries = 'abandoned' events whose reason starts lease_expired (sweep or takeover). Time to finish = first
+  // lease_expiry_retries includes ordinary and handoff-start expiries (sweep or takeover). Time to finish = first
   // 'queued' event to 'completed' (submit to finish) for requests that finished in the window; a request that was resumed
   // counts as resumed, one that only went through lease expiry as lease_expiry. duplicate_epoch_claims must be 0: it counts
   // (request, epoch) pairs that more than one claim_id acted under.
@@ -367,7 +369,7 @@ export function lifecycleMetrics(store,{since=null,laneCapacity=store.limits.lan
   const resumeRow=worker=>resumeWake[worker]??={resumed:0,lease_expiry_retries:0,_resumed:[],_expiry:[]};
   for(const events of timelines.values()) {
     const done=events.find(e=>e.type==='completed'&&inWindow(e)), queued=events.find(e=>e.type==='queued');
-    const resumes=events.filter(e=>e.type==='claimed'&&e.reason==='resume'), expiries=events.filter(e=>e.type==='abandoned'&&/^lease_expired\b/.test(e.reason??''));
+    const resumes=events.filter(e=>e.type==='claimed'&&e.reason==='resume'), expiries=events.filter(leaseExpiryEvent);
     for(const e of resumes) if(inWindow(e)) resumeRow(e.worker).resumed++;
     for(const e of expiries) if(inWindow(e)) resumeRow(e.worker).lease_expiry_retries++;
     if(done&&queued&&(resumes.length||expiries.length)) resumeRow(done.worker)[resumes.length?'_resumed':'_expiry'].push(done.ms-queued.ms);
@@ -402,7 +404,7 @@ export function lifecycleMetrics(store,{since=null,laneCapacity=store.limits.lan
     objective_coverage:coverage.total?{value:Math.round(coverage.keyed/coverage.total*1000)/1000,unit:'ratio',keyed:coverage.keyed,total:coverage.total,by_source:coverage.by_source}:unknown('no assignment was submitted in the window'),
     // Pre-migration late reports and current late evidence are separate storage paths.
     late_evidence:metric(db.prepare('SELECT (SELECT count(*) FROM late_evidence WHERE created_at BETWEEN ? AND ?) + (SELECT count(*) FROM reports WHERE late=1 AND created_at BETWEEN ? AND ?) n').get(sinceText,until,sinceText,until).n,'count'),
-    orphaned_claims:{current:metric(claimsAtCutoff.filter(c=>c.expired).length,'count'),...(unknownClaimExpiry?{expiry_unknown_at_cutoff:metric(unknownClaimExpiry,'count')}:{}),lease_expired_takeovers:metric(windowed.filter(e=>e.type==='abandoned'&&/^lease_expired\b/.test(e.reason??'')).length,'count'),abandoned:metric(count('abandoned'),'count')},
+    orphaned_claims:{current:metric(claimsAtCutoff.filter(c=>c.expired).length,'count'),...(unknownClaimExpiry?{expiry_unknown_at_cutoff:metric(unknownClaimExpiry,'count')}:{}),lease_expired_takeovers:metric(windowed.filter(leaseExpiryEvent).length,'count'),abandoned:metric(count('abandoned'),'count')},
     checks:{passed:metric(passed,'count'),failed:metric(failed,'count'),skipped:metric(skipped,'count'),pass_rate:ratio(passed,passed+failed+skipped,'ratio','no check passed, failed or skipped in the window'),started:metric(count('check_started'),'count')},
     acceptance:{finished:metric(finished,'count'),accepted:metric(verdicts.accepted,'count'),rejected:metric(verdicts.rejected,'count'),consumed_only:metric(verdicts.consumed_only,'count'),unknown:metric(verdicts.unknown,'count'),
       accept_rate:ratio(verdicts.accepted,verdicts.accepted+verdicts.rejected,'ratio','no owner accept or reject in the window'),integrated:metric(count('integrated'),'count')},

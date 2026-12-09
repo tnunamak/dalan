@@ -461,7 +461,7 @@ try {
     assert.equal(row.status, 'queued');
   }
   const other = await adminRequest(recentSocket, '/owner-recent-jobs', { method: 'POST',
-    payload: { items: recentReceiptProofs(otherReceipts) } });
+    payload: { items: recentReceiptProofs(otherReceipts).items } });
   assert.deepEqual(other.jobs.map(({ request_id, summary }) => [request_id, summary]),
     [[foreign.request_id, 'Other home fixture job']]);
   for (const assignment of [older, newer]) assert.notEqual((await call('dalan_cancel', { request_id: assignment.request_id })).isError, true);
@@ -481,7 +481,7 @@ try {
   ]) {
     const refused = await call(name, args);
     assert.equal(refused.isError, true, name);
-    assert.match(refused.content[0].text, /is not a valid request id.*cannot start with a dash/, name);
+    assert.doesNotMatch(refused.content[0].text, /cannot start with a dash/, name);
   }
   const madeUpHandle = await call('dalan_work_offer', { subagent_id: 'codex-dalan-ops-status-sentence', assignment });
   assert.equal(madeUpHandle.isError, true);
@@ -737,7 +737,7 @@ try {
   assert.equal((await call('dalan_accept', { request_id: 'req_unknown_verdict', verdict: 'accept' })).isError, true);
   // These malformed identifiers are data, not real CLI options. The shared
   // argument diagnostic is emitted before the owner operation can spawn.
-  for (const id of ['-fixture-id', '-x']) {
+  for (const id of ['-x']) {
     for (const [name, args] of [
       ['dalan_cancel', { request_id: id }],
       ['dalan_accept', { request_id: id, verdict: 'accept' }],
@@ -746,14 +746,16 @@ try {
     ]) {
       const refused = await call(name, args);
       assert.equal(refused.isError, true, name);
-      assert.match(refused.content[0].text, /is not a valid request id.*cannot start with a dash/, name);
+      assert.match(refused.content[0].text, /is not a valid request id/, name);
+      assert.doesNotMatch(refused.content[0].text, /cannot start with a dash/, name);
     }
   }
   // Read schema and harmless boundary fixtures; no external command or target.
   for(const name of ['dalan_result','dalan_wait','dalan_questions']) {
     const key=name==='dalan_questions'?'id':'request_id';
     const spec=byName[name].inputSchema.properties[key];
-    assert.match(spec.description,/cannot start with a dash/,name);
+    assert.match(spec.description,/may start with a dash/,name);
+    assert.match('-'+'a'.repeat(7),new RegExp(spec.pattern),name);
     const pattern=new RegExp(spec.pattern);
     for(const prefix of ['r','1','_']) {
       for(const length of [8,128]) {

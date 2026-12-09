@@ -1207,7 +1207,8 @@ function batchCapacityReply(name,reply,principal,callId,onOffer,freeSlots) {
   const handoffs=handoff_claims??(reply.next_job?.claim_id?[{
     request_id:reply.next_job.request_id,claim_id:reply.next_job.claim_id,lease_expires_at:reply.next_job.lease_expires_at,
   }]:[]);
-  const {free_lanes,ready,ready_queued,available,desired,next,evidence,gap_wait_ms}=batchRoom(principal,freeSlots,handoffs.length);
+  const reserved=handoffs.length+(name==='list_pending'?(reply.handoff_replays?.length??0):0);
+  const {free_lanes,ready,ready_queued,available,desired,next,evidence,gap_wait_ms}=batchRoom(principal,freeSlots,reserved);
   const demand_source=freeSlots===undefined?'hosted_advice':'worker_declared';
   const [reason,next_action]=quiescing()?['quiescing',restartQuiesceText]:
     store.paused()?['paused','Claims are paused; call list_pending again later.']:
@@ -1216,7 +1217,7 @@ function batchCapacityReply(name,reply,principal,callId,onOffer,freeSlots) {
     available===0?['lanes_full','Continue held work and finish one before claiming more.']:
     ready.length>0&&desired===0?['no_worker_slots',freeSlots===0
       ?'You declared zero free slots. Continue held work and poll again when you can start another job.'
-      :handoffs.length&&freeSlots!==undefined?'The handed jobs use your declared slots.':
+      :reserved&&freeSlots!==undefined?'The handed jobs use your declared slots.':
       'The worker capacity advice currently has no free slots. If you actually have room, call list_pending with free_slots.']:
     ['no_ready_work','No ready queued work; call list_pending again later.'];
   const recommended_claims=reason==='ready'?next:0;
@@ -1234,7 +1235,7 @@ function batchCapacityReply(name,reply,principal,callId,onOffer,freeSlots) {
   const response={next_action:action,...(handoffs.length?{handoff_claims:handoffs}:{}),free_lanes,ready_queued,claimable_lanes:available,recommended_claims,dispatch_reason:reason,demand_source,...(claim_command?{claim_command}:{}),...rest,guidance,...(name==='list_pending'?{claim_offer:evidence}:{})};
   if(recordListing) {
     const readyIds=ready.slice(0,recommended_claims).map(item=>item.request_id);
-    recordStarvation(()=>workerStarvation.observe(principal,freeSlots===undefined?undefined:Math.max(0,freeSlots-handoffs.length)));
+    recordStarvation(()=>workerStarvation.observe(principal,freeSlots===undefined?undefined:Math.max(0,freeSlots-reserved)));
     logPendingReply(response,principal,callId,{ready_queued,claimable_lanes:available,dispatch_reason:reason,recommended_claims,demand_source,ready_head_ids:readyIds});
     if(ownerBoundOffer(principal)) {
       // Discard a previous connection's receipt rather than crediting its successor.
@@ -1804,7 +1805,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       const handoff=await handOffOnPoll(principal,connectionId,a.free_slots,signal),handed=handoff?.grant;
       const replayed=handoff?.replay?{handoff_replays:[handoff.replay]}:{};
       const {free_lanes,worker_max_claims,reserved_request_id}=store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
-      const pickup=batchClaimProfile?batchRoom(principal,a.free_slots,handed?1:0):null;
+      const pickup=batchClaimProfile?batchRoom(principal,a.free_slots,handed||handoff?.replay?1:0):null;
       const pickupIds=pickup?new Set(pickup.ready.slice(0,maxBatchPull).map(row=>row.request_id)):null;
       const assignments=store.listPending(worker,{pickupIds});
       store.recordListed(assignments,pickup?.next??free_lanes+Number(!!reserved_request_id),worker,!quiescing());
@@ -2031,7 +2032,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       workspaceFence();
       let patchResult;
       try {
-        patchResult=await workspace.apply(requestId,claimId,subject,a.patch,worker);
+        patchResult=await workspace.apply(requestId,claimId,subject,a.patch,worker,connectionId);
       } catch(error) {
         // If authority changed during the attempt, do not attach evidence to the successor.
         try {store.recordPatchAttempt(requestId,claimId,'rejected',error?.message,subject,worker,connectionId);}

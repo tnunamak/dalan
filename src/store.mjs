@@ -531,7 +531,9 @@ export class Store {
       CREATE INDEX IF NOT EXISTS progress_request ON progress(request_id,id);
       CREATE INDEX IF NOT EXISTS assignments_worker_status ON assignments(target_worker,status,valid_until,valid_until_source,request_id);
       CREATE INDEX IF NOT EXISTS claims_claimed_at ON claims(claimed_at);
-      CREATE INDEX IF NOT EXISTS claims_acquisition ON claims(acquisition_id);`);
+      CREATE INDEX IF NOT EXISTS claims_acquisition ON claims(acquisition_id);
+      -- History reads use the expression explicitly, so live lane joins keep their existing access path.
+      CREATE INDEX IF NOT EXISTS claims_worker_time ON claims(CAST(worker AS TEXT), claimed_at);`);
   }
   migrate() {
     this.transaction(() => {
@@ -2805,9 +2807,28 @@ export class Store {
     if(started) {
       this.refreshClaimActivity(claim.request_id,claim.claim_id);
       this.lifecycle(claim.request_id,'working','system','handoff_started',claim);
+      this.recordOfferStart(claim);
     }
     return started;
   }
+  recordOfferStart(claim,at=this.stamp()) {
+    const id=claim.request_id;
+    const first=this.db.prepare(`INSERT INTO offer_start_evidence VALUES(?,?,?)
+      ON CONFLICT(request_id) DO UPDATE SET epoch=excluded.epoch,at=excluded.at
+      WHERE excluded.epoch>offer_start_evidence.epoch`).run(id,claim.epoch,at);
+    if(first.changes){
+      this.lifecycle(id,'work_started','system',null,claim);
+      continuingEvent(this.db,id,'started',at,claim);
+    }
+  }
+  // Only an admitted operation for the exact live holder can start a pending handoff.
+  startHeldHandoff(id,claimId,subject,worker,connectionId=null) { return this.inTransaction(()=>{
+    const claim=this.liveHeldClaim(id,claimId,subject,worker);
+    if(!claim||!this.handoffAwaitingStart(claim))return false;
+    this.assertMutationConnection(id,claim,connectionId);
+    if(!this.db.prepare("SELECT 1 FROM assignments WHERE request_id=? AND status='claimed' AND cancelled_at IS NULL").get(id))return false;
+    return this.startHandoff(claim);
+  }); }
   // The active, unexpired claim this worker holds under claimId, or null. A missing or expired claim is left to the caller's own error.
   liveHeldClaim(id,claimId,subject,worker) {
     if(!this.mayAct(worker,id))return null;
@@ -2844,15 +2865,9 @@ export class Store {
     const at=this.stamp();
     this.db.prepare("UPDATE claims SET tool_calls=tool_calls+1,last_tool=?,last_tool_at=?,last_tool_error=?,first_workspace_tool_at=CASE WHEN ? THEN COALESCE(first_workspace_tool_at,?) ELSE first_workspace_tool_at END WHERE request_id=? AND subject=? AND worker=? AND state='active'").run(tool,at,error===null?null:String(error).slice(0,200),workspace?1:0,at,id,subject,worker);
     if(workspace&&error===null&&claimId===claim.claim_id&&!this.leaseExpired(claim)&&
-       ['read_file','apply_patch','run_check'].includes(tool)) {
+       ['read_file','apply_patch','run_check','workspace_result'].includes(tool)) {
       this.startHandoff(claim);
-      const first=this.db.prepare(`INSERT INTO offer_start_evidence VALUES(?,?,?)
-        ON CONFLICT(request_id) DO UPDATE SET epoch=excluded.epoch,at=excluded.at
-        WHERE excluded.epoch>offer_start_evidence.epoch`).run(id,claim.epoch,at);
-      if(first.changes){
-        this.lifecycle(id,'work_started','system',null,claim);
-        continuingEvent(this.db,id,'started',at,claim);
-      }
+      if(tool!=='workspace_result')this.recordOfferStart(claim,at);
     }
 
   }); }
@@ -2874,7 +2889,7 @@ export class Store {
     const a=this.db.prepare(`SELECT a.status,a.cancelled_reason,r.outcome,r.summary,r.result,
       EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='check_failed') check_failed,
       CASE WHEN a.status='cancelled' THEN (SELECT e.actor FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='cancelled' ORDER BY e.id DESC LIMIT 1) END cancel_actor,
-      (a.status='cancelled' AND EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='abandoned' AND e.actor='system' AND e.reason LIKE 'lease_expired%')) lease_expired
+      (a.status='cancelled' AND EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='abandoned' AND e.actor='system' AND (e.reason LIKE 'lease_expired%' OR e.reason='handoff_start_expired'))) lease_expired
       FROM assignments a LEFT JOIN reports r USING(request_id) WHERE a.request_id=?`).get(id);
     if(!a) {const policy=this.pullQueue.inbox(id);return policy?{failure_type:policy.failure_type,failure_type_source:policy.failure_type_source}:{failure_type:'unknown',failure_type_source:'unknown'};}
     if(a.status==='finished'&&a.outcome===PROVIDER_REFUSAL)
@@ -2907,10 +2922,12 @@ export class Store {
   leaseExpiresAt(claim) { return claim.lease_deadline_at??new Date(Date.parse(claim.last_claim_activity_at??claim.claimed_at)+this.claimLeaseMs(claim)).toISOString(); }
   // True while a claim idle since before this process started is inside its post-start window: its own lease, or the shorter
   // limits.json worker_post_start_hold_ms for its worker.
-  heldAfterStart(claim) {
+  heldAfterStart(claim,handoffPending=false) {
     const activity=Date.parse(claim.activity??claim.last_claim_activity_at??claim.claimed_at);
     const holds=this.limits.workerPostStartHoldMs??{};
-    const hold=Math.min(this.claimLeaseMs(claim),Object.hasOwn(holds,claim.worker)?holds[claim.worker]:Infinity);
+    // A pending handoff gets only its original start window after restart, not a working lease.
+    const lease=handoffPending?Date.parse(claim.lease_deadline_at)-Date.parse(claim.claimed_at):this.claimLeaseMs(claim);
+    const hold=Math.min(lease,Object.hasOwn(holds,claim.worker)?holds[claim.worker]:Infinity);
     return activity<this.startedMs&&this.nowMs()<this.startedMs+hold;
   }
   leaseExpired(claim) {
@@ -4096,7 +4113,7 @@ export class Store {
     if(fence && (a.status!=='claimed'||!old||old.claim_id!==fence.claim_id||old.epoch!==fence.epoch||
       old.lease_deadline_at!==fence.lease_deadline_at||old.lease_boot_id!==fence.lease_boot_id||
       old.lease_deadline_monotonic_ms!==fence.lease_deadline_monotonic_ms||
-      !this.leaseExpired(old)||(!this.handoffAwaitingStart(old)&&this.heldAfterStart(old)))) return null;
+      !this.leaseExpired(old)||this.heldAfterStart(old,this.handoffAwaitingStart(old)))) return null;
     this.assertNoUncertainDelivery(id);
     const at=this.stamp();
     const expired=reason==='lease_expired'&&this.leaseExpired(old);
@@ -4248,7 +4265,7 @@ export class Store {
   }
   // Active claims for the operator, with the lease state that decides whether another claimant may take one over.
   claims() {
-    return this.db.prepare("SELECT c.*,a.priority FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active' ORDER BY +c.claimed_at").all().map(c=>({
+    return this.db.prepare("SELECT c.*,a.priority FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active' ORDER BY +c.claimed_at,c.rowid").all().map(c=>({
       request_id:c.request_id,claimant:c.claimant,subject:c.subject,claim_id:c.claim_id,epoch:c.epoch,claimed_at:c.claimed_at,last_activity_at:c.last_claim_activity_at??c.claimed_at,
       lease_expires_at:this.leaseExpiresAt(c),expired:this.leaseExpired(c),priority:c.priority,uncertain_deliveries:this.uncertainDeliveries(c.request_id)}));
   }
@@ -4741,7 +4758,7 @@ export class Store {
       LEFT JOIN pending_handoff_starts p ON p.request_id=c.request_id AND p.claim_id=c.claim_id AND p.epoch=c.epoch
       WHERE a.status='claimed' AND c.state='active'${handoffsOnly?' AND p.request_id IS NOT NULL AND c.worker=?':''}`)
       .all(...(handoffsOnly?[worker]:[]))
-      .filter(c=>c.handoff_pending||!this.heldAfterStart(c))
+      .filter(c=>!this.heldAfterStart(c,c.handoff_pending))
       .filter(c=>this.leaseExpired(c)).sort((a,b)=>a.activity<b.activity?-1:1).slice(0,limit);
     for(const {request_id,claim_id,epoch,lease_deadline_at,lease_boot_id,lease_deadline_monotonic_ms} of stale) {
       try {
@@ -5223,6 +5240,17 @@ export class Store {
   deliveryAlertPublished(id) { this.db.prepare('UPDATE uncertain_delivery_alerts SET published_at=? WHERE notification_id=? AND published_at IS NULL').run(this.stamp(),id); }
   eventResult(subscriptionId,status) { this.db.prepare('UPDATE subscriptions SET last_event_2xx_at=CASE WHEN ? BETWEEN 200 AND 299 THEN ? ELSE last_event_2xx_at END,auth_failures=CASE WHEN ? IN (401,403) THEN auth_failures+1 ELSE 0 END WHERE id=?').run(status,this.stamp(),status,subscriptionId); }
   adopt(id,ownerToken) { return this.transaction(() => { const row=this.db.prepare('SELECT owner_hash FROM assignments WHERE request_id=?').get(id); if(!row) throw new Error('assignment not found'); if(row.owner_hash) throw new Error('request already owned'); this.db.prepare('UPDATE assignments SET owner_hash=? WHERE request_id=?').run(hash(ownerToken),id); return {request_id:id,adopted:true}; }); }
+  claimHistoryTime(worker,latest=false) {
+    return this.db.prepare(`SELECT claimed_at FROM claims WHERE CAST(worker AS TEXT)=? ORDER BY claimed_at ${latest?'DESC':'ASC'} LIMIT 1`).get(worker)?.claimed_at??null;
+  }
+  claimHistoryWorkers() {
+    // Seek past the previous binary-sorted worker rather than scan its claim rows.
+    const first=this.db.prepare('SELECT CAST(worker AS TEXT) worker FROM claims WHERE CAST(worker AS TEXT)>=? ORDER BY CAST(worker AS TEXT) LIMIT 1');
+    const next=this.db.prepare('SELECT CAST(worker AS TEXT) worker FROM claims WHERE CAST(worker AS TEXT)>? ORDER BY CAST(worker AS TEXT) LIMIT 1');
+    const workers=[];
+    for(let row=first.get('');row;row=next.get(row.worker)) workers.push(row.worker);
+    return workers;
+  }
   status({limits=this.limits,capacity=this.capacity}={}) {
     // Queued counts are live: rows past valid_until are reported as queued_expired, and protocol jobs past retention are
     // left out, never counted as queue, cap or throttle room.
@@ -5232,8 +5260,7 @@ export class Store {
     const allActive=this.activeSubscriptions();
     const active=allActive.filter(sub=>sub.worker==='dot');
     const oldest=this.db.prepare(`SELECT min(created_at) oldest FROM assignments WHERE target_worker='dot' AND status='queued' AND ${live(this.nowMs())} AND ${noPrClaimBlock('assignments')}`).get().oldest;
-    // claims_claimed_at serves this max(); it scanned every claim before (0.6-1.7 s per status call on the live bridge).
-    const lastClaim=this.db.prepare("SELECT max(claimed_at) last_claim FROM claims WHERE worker='dot'").get().last_claim;
+    const lastClaim=this.claimHistoryTime('dot',true);
     const uncertain=this.db.prepare("SELECT count(*) n FROM notifications WHERE state='uncertain' AND kind IN ('t3','watch','blocker','break','event')").get().n;
     const pause=this.db.prepare('SELECT paused_at,reason FROM operator_state WHERE id=1').get();
     const queuedByWorker=new Map(this.db.prepare(`WITH live_queue AS (
@@ -5259,7 +5286,7 @@ export class Store {
       oldest_unclaimed_request_id:first?.request_id??null
     });
     const dispatch={scope:legacyScope,...dispatchState(freeLanes,queuedByWorker.get('dot'))};
-    const workerNames=new Set([...this.workers.workers.keys(),...this.db.prepare('SELECT DISTINCT target_worker worker FROM assignments').all().map(r=>r.worker),...this.db.prepare('SELECT DISTINCT worker FROM claims NOT INDEXED').all().map(r=>r.worker)]);
+    const workerNames=new Set([...this.workers.workers.keys(),...this.db.prepare('SELECT DISTINCT target_worker worker FROM assignments').all().map(r=>r.worker),...this.claimHistoryWorkers()]);
     // Work remains eligible while waiting for a lane. Use the same snapshot for worker queue and push status.
     const statusNow=this.nowMs(), blocked=this.destinationBlockRecheck(), eligibleByWorker=new Map();
     const liveQueuedRows=this.queuedRows(blocked);
@@ -5324,7 +5351,7 @@ export class Store {
     // ever queued for the worker.
     const firsts=[this.db.prepare('SELECT min(at) first FROM lifecycle_events WHERE worker=?').get(worker)?.first,
       this.db.prepare('SELECT min(created_at) first FROM assignments WHERE target_worker=?').get(worker)?.first,
-      this.db.prepare('SELECT min(claimed_at) first FROM claims WHERE worker=?').get(worker)?.first]
+      this.claimHistoryTime(worker)]
       .map(at=>typeof at==='string'?Date.parse(at):NaN).filter(Number.isFinite);
     if(!firsts.length) return remember(0);
     const start=Math.max(windowStart,Math.min(...firsts));

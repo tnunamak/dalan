@@ -6,12 +6,13 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../src/store.mjs';
+import { parseWorkers } from '../src/workers.mjs';
 import { statusEvidence, EVIDENCE_LOOKBACK } from '../src/status-evidence.mjs';
 
 const dir = mkdtempSync(join(tmpdir(), 'dalan-read-volume-'));
 let now = Date.parse('2026-11-24T00:00:00.000Z');
 const limits = { intervalMs: 600000, maxCount: 3, silenceMs: 1200000, leaseMs: 3600000, laneCapacity: 6 };
-const open = name => new Store(join(dir, `${name}.db`), { now: () => now, random: () => 0.5, capacity: 6, limits });
+const open = (name, options = {}) => new Store(join(dir, `${name}.db`), { now: () => now, random: () => 0.5, capacity: 6, limits, ...options });
 const payload = id => ({ schema_version: 1, request_id: id, brief: `read volume ${id}`, inputs: [], expected_output: 'one result', execution_scope: 'read-only' });
 const pass = message => console.log(`PASS ${message}`);
 
@@ -32,7 +33,7 @@ const find = (statements, text) => { const hit = statements.find(s => s.sql.incl
 try {
   const store = open('main');
   const indexes = new Set(store.db.prepare("SELECT name FROM sqlite_master WHERE type='index'").all().map(row => row.name));
-  for (const name of ['notifications_due_live', 'notifications_held', 'progress_request', 'assignments_worker_status', 'claims_claimed_at', 'claims_acquisition']) assert(indexes.has(name), `missing index ${name}`);
+  for (const name of ['notifications_due_live', 'notifications_held', 'progress_request', 'assignments_worker_status', 'claims_claimed_at', 'claims_acquisition', 'claims_worker_time']) assert(indexes.has(name), `missing index ${name}`);
   const version = store.db.prepare('PRAGMA user_version').get().user_version;
   store.db.close();
   const reopened = open('main');
@@ -55,7 +56,13 @@ try {
   const status = plansOf(s, () => s.status({ limits, capacity: 6 }));
   assert.deepEqual(fullScans(status.flatMap(x => x.plan)), [], `status() scans no whole table: ${JSON.stringify(fullScans(status.flatMap(x => x.plan)))}`);
   assert(find(status, 'SELECT DISTINCT target_worker').plan.some(p => p.includes('assignments_worker_status')), 'status() reads worker names from the index');
-  assert(find(status, 'SELECT max(claimed_at) last_claim').plan.some(p => p.includes('claims_claimed_at')), 'status() finds the last claim from the claim-time index');
+  const indexedWorkerSearch = plan => plan.some(p => /SEARCH claims USING (?:COVERING )?INDEX claims_worker_time \(<expr>[=>]/.test(p));
+  assert(indexedWorkerSearch(find(status, 'ORDER BY claimed_at DESC LIMIT 1').plan), 'status() seeks to the worker before looking for the last claim');
+  assert(indexedWorkerSearch(find(status, 'CAST(worker AS TEXT)>=?').plan), 'status() seeks to the first worker instead of scanning claim rows');
+  assert(indexedWorkerSearch(find(status, 'CAST(worker AS TEXT)>?').plan), 'status() seeks past all of the previous worker’s claims');
+  assert.equal(s.status({ limits, capacity: 6 }).last_claim_at, s.stamp(), 'status publishes the default worker’s newest claim');
+  const reserve = plansOf(s, () => s.reserveIdleMinutes24h('alpha', { ...limits, workerCallerReserve: { alpha: 1 } }, 6));
+  assert(indexedWorkerSearch(find(reserve, 'ORDER BY claimed_at ASC LIMIT 1').plan), 'reserve metrics seek to the worker before looking for its first claim');
   // Finish hand-offs look up earlier grants by acquisition ID; ordering by claim time must not walk every claim.
   const handoffPlan = sql => s.db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all('dot', 'subject', 'handoff-x').map(row => row.detail);
   assert(handoffPlan('SELECT request_id,state FROM claims WHERE worker=? AND subject=? AND acquisition_id=?').some(p => p.includes('claims_acquisition')), 'a hand-off slot is found by acquisition ID');
@@ -66,6 +73,41 @@ try {
   assert.deepEqual(fullScans(find(finish, 'result superseded question').plan), [], 'finish() scans no whole table');
   s.db.close();
   pass('due(), get(), status() and finish() use indexes: no whole-table scan of assignments, notifications, progress or reports');
+
+  const initialTime = now;
+  const workers = parseWorkers({ workers: {
+    alpha: { connections: [{ issuer: 'https://fixture.example', subject: 'fixture-user', client_id: 'client-alpha' }] },
+    beta: { connections: [{ issuer: 'https://fixture.example', subject: 'fixture-user', client_id: 'client-beta' }] },
+  } });
+  const history = open('claim-history', { workers });
+  try {
+    for (const [id, worker] of [['second', 'alpha'], ['first', 'alpha'], ['earlier', 'alpha'], ['other', 'beta']]) {
+      const task = payload(id);
+      history.submit(task, { mode: 'none' }, null, 'owner', false, null, 'normal', null, task, null, worker);
+    }
+    // Claims enter in a different order from their assignments; the earliest timestamp is inserted last.
+    history.claim('first', 'fixture-worker', 'fixture-user', 6, null, 'alpha');
+    history.claim('second', 'fixture-worker', 'fixture-user', 6, null, 'alpha');
+    now -= 1;
+    history.claim('earlier', 'fixture-worker', 'fixture-user', 6, null, 'alpha');
+    now -= 1;
+    history.claim('other', 'fixture-worker', 'fixture-user', 6, null, 'beta');
+    const latest = new Date(initialTime).toISOString();
+    const earliest = new Date(initialTime - 1).toISOString();
+    const otherTime = new Date(now).toISOString();
+    assert.deepEqual(history.claims().map(({ request_id, claimed_at }) => [request_id, claimed_at]),
+      [['other', otherTime], ['earlier', earliest], ['first', latest], ['second', latest]], 'active claims sort by timestamp, then claim insertion');
+    assert.equal(history.claimHistoryTime('alpha'), earliest);
+    assert.equal(history.claimHistoryTime('alpha', true), latest);
+    assert.equal(history.claimHistoryTime('beta', true), otherTime);
+    assert.equal(history.claimHistoryTime('absent', true), null);
+    assert.deepEqual(history.claimHistoryWorkers(), ['alpha', 'beta'], 'each historical worker appears once');
+    assert.equal(history.status({ limits, capacity: 6 }).last_claim_at, null, 'the default status does not borrow another worker’s claim history');
+  } finally {
+    now = initialTime;
+    history.db.close();
+  }
+  pass('claim history preserves timestamp ties and keeps each worker’s history separate');
 
   // statusEvidence reads only new rows. Its answer must equal reading every row each time.
   const e = open('evidence');

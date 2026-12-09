@@ -235,7 +235,7 @@ function normalizeGrantedNewFiles(dir,patch,scope,implementation) {
   }).join('');
 }
 
-function applyPatchToTree(dir,patch,scope=null,implementation=false) {
+function applyPatchToTree(dir,patch,scope=null,implementation=false,onAdmit=null) {
   if(Buffer.byteLength(patch)>262144) throw new Error('patch too large');
   const files=patchPaths(patch);
   for(const p of files) requireScope(p,scope);
@@ -243,6 +243,7 @@ function applyPatchToTree(dir,patch,scope=null,implementation=false) {
   const normalized=normalizeGrantedNewFiles(dir,patch,scope,implementation);
   const check=spawnSync('git',['-C',dir,'apply','--check','-'],{input:normalized,encoding:'utf8',timeout:10000,env:gitEnv()});
   if(check.status!==0) throw new Error(`patch rejected: ${(check.stderr||'').slice(0,200)} ${files.slice(0,3).map(file=>newFilePatchHint(file,scope,implementation)).join('; ')}`);
+  onAdmit?.();
   const applied=spawnSync('git',['-C',dir,'apply','-'],{input:normalized,encoding:'utf8',timeout:10000,env:gitEnv()});
   if(applied.status!==0) throw new Error(`patch apply failed: ${(applied.stderr||'').slice(0,200)}`);
   for(const p of files) {const f=path.join(dir,p);if(fs.existsSync(f))safePath(dir,p,true);}
@@ -837,7 +838,7 @@ export class Workspace {
     }
     return {patch,sha256:sha(patch),bytes:Buffer.byteLength(patch),omissions,paths:[...changed].sort()};
   }
-  apply(requestId,claimId,subject,patch,worker='dot') { this.context(requestId,claimId,subject,true,worker,true);if(this.store.get(requestId).review) throw new Error(JSON.stringify({error:'review_mode_read_only',message:'apply_patch is disabled for review submissions; read files, run_check, and report findings with finish.'}));const {dir,input,a}=this.ensure(requestId,claimId,subject,false,worker);
+  apply(requestId,claimId,subject,patch,worker='dot',connectionId=undefined) { this.context(requestId,claimId,subject,true,worker,true);if(this.store.get(requestId).review) throw new Error(JSON.stringify({error:'review_mode_read_only',message:'apply_patch is disabled for review submissions; read files, run_check, and report findings with finish.'}));const {dir,input,a}=this.ensure(requestId,claimId,subject,false,worker);
     // A read-only assignment with output_paths may write those files and nothing else: one other file refuses the whole patch.
     if(a.assignment.execution_scope!=='implementation') {
       const outputs=outputsOf(a.assignment),outside=patchPaths(patch).filter(file=>!outputs.has(file));
@@ -850,7 +851,20 @@ export class Workspace {
     // patch with no error. Refuse it here instead. A tracked file under such a name is not new and is not refused (see restoreOutsideWritable).
     const generatedNew=patchPaths(patch).filter(file=>isGenerated(file)&&!existsAtHead(dir,file));
     if(generatedNew.length) throw coded('generated_path',`${generatedNew[0]} is a new file under a build-output directory. Files under node_modules/.venv/target/__pycache__ are treated as build output and are not included in the patch; choose another path. Nothing was applied. This affects only this action on ${requestId}.`);
-    const files=this.store.transaction(()=>{const current=this.store.get(requestId);this.store.assertClaim(requestId,claimId,subject,worker);if(current.status!=='claimed'||current.cancelled_at) throw closedWorkspace(current,requestId,claimId);const changed=applyPatchToTree(dir,patch,scopeOf(a.assignment),a.assignment.execution_scope==='implementation');this.noteIgnoredWritten(requestId,dir,changed);return changed;});return {files,diff_sha256:this.diff(dir,input.base_sha).sha256}; }
+    const files=this.store.transaction(()=>{
+      const current=this.store.get(requestId);
+      this.store.assertClaim(requestId,claimId,subject,worker);
+      if(current.status!=='claimed'||current.cancelled_at) throw closedWorkspace(current,requestId,claimId);
+      const changed=applyPatchToTree(dir,patch,scopeOf(a.assignment),a.assignment.execution_scope==='implementation',()=>{
+        // The validation above may have taken time. Check the lease again before writing.
+        this.store.assertClaim(requestId,claimId,subject,worker);
+        if(connectionId!==undefined)this.store.startHeldHandoff(requestId,claimId,subject,worker,connectionId);
+      });
+      this.noteIgnoredWritten(requestId,dir,changed);
+      return changed;
+    });
+    return {files,diff_sha256:this.diff(dir,input.base_sha).sha256};
+  }
   // Paths a patch wrote that git ignores are outside the candidate source (a check can still run them). They are listed, not refused,
   // and kept beside the workspace (never inside it) until the next receipt carries them.
   ignoredWrittenFile(requestId) { return path.join(worktrees,`${requestId}.ignored-written.json`); }
@@ -1309,6 +1323,9 @@ export class Workspace {
     let baseTree=null;try{baseTree=git(['-C',dir,'rev-parse','--verify',`${input.base_sha}^{tree}`]).trim();}catch{}
     const commonDir=resolveFrom(dir,git(['-C',dir,'rev-parse','--git-common-dir']).trim());
     this.store.transaction(()=>{
+      // No wait or host work is started until validation and the current-claim fence pass.
+      this.store.assertClaim(requestId,claimId,subject,worker);
+      if(connectionId!==undefined)this.store.startHeldHandoff(requestId,claimId,subject,worker,connectionId);
       this.store.db.prepare('INSERT INTO check_jobs(id,request_id,claim_id,check_id,diff_sha256,status,started_at,stop_evidence) VALUES(?,?,?,?,?,?,?,?)').run(checkRunId,requestId,claimId,checkId,diffSha,'running',new Date().toISOString(),JSON.stringify({host:{verified:false,receipt_protocol:1,reason:'durable_host_admission_pending'}}));
       this.store.lifecycle(requestId,'check_started',`worker:${subject}`,`check_id=${checkId};check_run_id=${checkRunId}`,{claim_id:claimId});
     });
@@ -1709,9 +1726,11 @@ export class Workspace {
       this.store.db.prepare('UPDATE artifacts SET sha256=?,sealed=1 WHERE id=?').run(digest,row.id);
     }
     publishMutation(!!previous&&previous.size===size&&!!previous.sealed===final);
-    // Replay returns above. Only the first nonempty seal, after digest validation, records work.
-    if(final&&size>0&&connectionId!==undefined)
-      this.store.recordSuccessfulClaimWork(requestId,claimId,subject,worker,connectionId);
+    if(connectionId!==undefined) {
+      // Start only after accepted bytes (or the first nonempty seal), not a repeated or invalid upload.
+      if(size>(previous?.size??0)||(final&&size>0))this.store.startHeldHandoff(requestId,claimId,subject,worker,connectionId);
+      if(final&&size>0)this.store.recordSuccessfulClaimWork(requestId,claimId,subject,worker,connectionId);
+    }
     return {artifact_id:id,offset:size,sealed:final,sha256:final?expected:null};
   }
   artifact(id,requestId) { this.store.assertProtocolAvailable(requestId);const row=this.store.db.prepare('SELECT * FROM artifacts WHERE id=? AND request_id=? AND sealed=1').get(id,requestId);if(!row) throw new Error('artifact not found');const bytes=fs.readFileSync(row.path);if(bytes.length!==row.size||sha(bytes)!==row.sha256) throw new Error('artifact integrity failure');return {row,bytes}; }
