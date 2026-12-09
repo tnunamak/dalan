@@ -92,15 +92,20 @@ export function admitImplementation(assignment, options = {}) {
   const input = assignmentInput(assignment);
   const mirror = fs.existsSync(mirrorPath(input.github_repo,{worker})) ? mirrorPath(input.github_repo,{worker}) : prepareGithubRepo(input,{worker});
   let specs;
-  try { specs = checkSpecsAt(input.github_repo, mirror, input.base_sha); }
+  const invalidOwnerChecks = new Map();
+  try { specs = checkSpecsAt(input.github_repo, mirror, input.base_sha, invalidOwnerChecks); }
   catch (error) { if (execution === 'host') throw new Error(`BLOCKED: check metadata unreadable at ${input.base_sha.slice(0, 12)}: ${error.message}`); specs = {}; }
   let tree = null;
   const treeFiles = () => tree ??= repoFiles(mirror, input.base_sha);
   const rule = regressionTestRule(assignment, specs.default?.test_paths ?? null, treeFiles);
   if (rule) throw new Error(rule);
   if (execution !== 'host') return { probed: [], warnings: [], skipped: [{ what: 'host check prerequisites', reason: `execution=${execution}: the bridge host runs no check for this job` }] };
-  const blocking = [], warnings = [], skipped = [], probed = [];
-  const defaultRunnable = !hostCheckAuthorization(input.github_repo, 'default').refusal;
+  const defaultRefusal = hostCheckAuthorization(input.github_repo, 'default').refusal;
+  const invalidDefault = invalidOwnerChecks.get('default');
+  if (invalidDefault && (defaultRefusal?.startsWith('owner_check_invalid:') || assignment.checks?.length))
+    throw new Error(`BLOCKED: ${invalidDefault.reason}`);
+  const blocking = [], warnings = [...invalidOwnerChecks.values()].map(entry => entry.reason), skipped = [], probed = [];
+  const defaultRunnable = !defaultRefusal;
   for (const [id, spec] of Object.entries(specs)) {
     const result = probePrerequisites(spec, { mirror, sha: input.base_sha, ...probeOptions });
     probed.push(id);

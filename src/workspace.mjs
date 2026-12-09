@@ -101,6 +101,7 @@ const coded=(error,message)=>new Error(JSON.stringify({error,message}));
 // paths, and coded errors carry a JSON body. Short plain messages without path or JSON characters pass through.
 export const checkSkipReason=error=>{
   const message=String(error?.message??'');
+  if(error?.code==='owner_check_invalid')return message;
   if(!message) return 'check_before_finish_error';
   try { const parsed=JSON.parse(message); if(typeof parsed?.error==='string'&&/^[a-z][a-z0-9_]*$/.test(parsed.error)) return parsed.error; } catch {}
   const prefix=/^([a-z][a-z0-9_]+):/.exec(message);
@@ -1101,23 +1102,28 @@ export class Workspace {
     if(this.requirePreparedMirror) throw coded('pinned_source_unavailable','The exact revision is unavailable in this worker mirror.');
     return prepareGithubRepo(input,{worker});
   }
-  availableChecksFor(assignment,worker='dot') {
+  availableChecksFor(assignment,worker='dot',invalidOwnerChecks) {
     const input=assignmentInput(assignment),mirror=this.mirrorFor(input,worker);
-    return withCheckMetadata(mirror,input.base_sha,dir=>availableChecks(input.github_repo,dir));
+    return withCheckMetadata(mirror,input.base_sha,dir=>availableChecks(input.github_repo,dir,invalidOwnerChecks));
   }
   // Catalog data is response enrichment; keep it from discarding a committed claim or finish snapshot.
   // run_check uses the strict reader, so an invalid host check definition still cannot run.
   availableChecksResponse(assignment,dir=null,execution='host',worker='dot') {
     try {
       const repo=assignment.inputs[0].github_repo;
-      const declared=dir?availableChecks(repo,dir):this.availableChecksFor(assignment,worker);
-      if(execution!=='host') return {available_checks:declared,
-        available_check_runnable:Object.fromEntries(declared.map(id=>[id,{runnable:false,reason:'host_execution_unavailable'}])),
+      const invalidOwnerChecks=new Map();
+      const declared=dir?availableChecks(repo,dir,invalidOwnerChecks):this.availableChecksFor(assignment,worker,invalidOwnerChecks);
+      const invalidEntries=[...invalidOwnerChecks].map(([id,entry])=>[id,entry.reason]);
+      const errors=invalidEntries.length?{available_check_errors:Object.fromEntries(invalidEntries)}:{};
+      const unavailable=invalidEntries.map(([id])=>[id,{runnable:false,reason:'owner_check_invalid'}]);
+      if(execution!=='host') return {...errors,available_checks:declared,
+        available_check_runnable:Object.fromEntries([...declared.map(id=>[id,{runnable:false,reason:'host_execution_unavailable'}]),...unavailable]),
         host_check_availability:{execution,cause:'job_execution_mode',
           worker_action:'If you can edit, return the workspace_result patch and say which tests ran.',
           owner_action:'Verify the sealed patch in an authorized checkout, or submit a new job with host execution.'}};
       const namedRequested=assignment.execution_scope==='implementation'&&Array.isArray(assignment.checks)&&assignment.checks.length>0;
-      const defaultSpec=namedRequested?(dir?detectCheck(repo,dir):this.checkMetadataFor(assignment,worker)?.default):null;
+      const invalidDefault=invalidOwnerChecks.get('default')?.reason;
+      const defaultSpec=namedRequested&&!invalidDefault?(dir?detectCheck(repo,dir):this.checkMetadataFor(assignment,worker)?.default):null;
       const named=namedRequested&&defaultSpec?assignment.checks.flatMap((_,index)=>{
         const id=`named/${index+1}`, spec=assignmentNamedCheck(assignment,id,defaultSpec);
         return spec?[[id,spec]]:[];
@@ -1137,18 +1143,19 @@ export class Workspace {
       const ownerIds=namedRequested?declared.filter(id=>!isNamedCheck(id)):declared;
       const ownerRefusals=new Map(ownerIds.map(id=>[id,noHost||hostCheckRefusal(assignment,repo,id,null,absent)]));
       const candidates=ownerIds.filter(id=>!ownerRefusals.get(id));
-      const namedMissing=namedRequested&&!defaultSpec?'named_check_default_missing: configure a default check before declaring checks':null;
+      const namedMissing=namedRequested&&!defaultSpec?(invalidDefault??'named_check_default_missing: configure a default check before declaring checks'):null;
       const available=[...candidates,...named.map(([id])=>id)];
       const namedRefusals=new Map(named.map(([id])=>[id,noHost||hostCheckRefusal(assignment,repo,id,null,absent)]));
-      const {namedDetails,runnable,reason}=summarizeCheckAvailability(candidates,named,noHost,namedMissing,id=>namedRefusals.get(id));
+      const configurationRefusal=namedMissing??invalidEntries[0]?.[1]??null;
+      const {namedDetails,runnable,reason}=summarizeCheckAvailability(candidates,named,noHost,configurationRefusal,id=>namedRefusals.get(id));
       const selectable=[];
       const details={...(candidates.length?this.checkDetails(assignment,repo,candidates,dir,worker,selectable):{}),...namedDetails};
       const guidance=selectable.length?`${CHECK_GUIDANCE} For checks that list permitted test globs, pass optional test_files to choose 1 to 16 existing permitted files. Omit it to select matching changed test files.`:CHECK_GUIDANCE;
       // Report every declared check, even when unavailable on this host; leave the runnable list unchanged.
-      const available_check_runnable=Object.fromEntries([...ownerRefusals,...namedRefusals].map(([id,refusal])=>[
+      const available_check_runnable=Object.fromEntries([...unavailable,...[...ownerRefusals,...namedRefusals].map(([id,refusal])=>[
         id,{runnable:!refusal,reason:refusal?(noHostCode??refusalCode(refusal)):null},
-      ]));
-      return {available_checks:available,available_check_runnable,...(available.length?{available_check_details:details,check_guidance:guidance}:{}),
+      ])]);
+      return {...errors,available_checks:available,available_check_runnable,...(available.length?{available_check_details:details,check_guidance:guidance}:{}),
         host_execution_available:runnable,host_execution_unavailable_reason:reason,
         host_check_availability:{execution,cause:runnable?'ready':noHost&&readinessRefusal&&!baseRefusal?'host_readiness':'check_policy_or_configuration',
           ...(!runnable?{worker_action:'Return the patch and say which checks did not run.',
@@ -1279,7 +1286,10 @@ export class Workspace {
     const named=isNamedCheck(checkId)&&Array.isArray(a.assignment.checks)&&a.assignment.checks.length>0;
     const namedAuthorization=named?hostCheckAuthorization(input.github_repo,checkId,null,a.assignment):null;
     if(namedAuthorization?.refusal) return refuse(namedAuthorization.refusal);
-    const origin=named?{spec:namedAuthorization.spec,from:'requester_declared'}:detectCheckWithOrigin(input.github_repo,dir,checkId),template=origin?.spec;
+    let origin;
+    try { origin=named?{spec:namedAuthorization.spec,from:'requester_declared'}:detectCheckWithOrigin(input.github_repo,dir,checkId); }
+    catch(error) { if(error?.code==='owner_check_invalid')return refuse(error.message); throw error; }
+    const template=origin?.spec;
     if(!template) { this.store.transaction(()=>this.store.lifecycle(requestId,'check_skipped',`worker:${subject}`,`check_id=${checkId};no_check_configured`,{claim_id:claimId})); return {check_id:checkId,skipped:true,reason:'no_check_configured',available_checks:availableChecks(input.github_repo,dir)}; }
     let currentAvailable;
     try { currentAvailable=availableChecks(input.github_repo,dir); }
@@ -1461,16 +1471,20 @@ export class Workspace {
   // The automatic check runs the job's own tests: an owner-configured test-file
   // check whose globs match a test file the change adds or edits, else 'default'.
   finishCheckChoice(repo,dir,changed) {
-    const ids=availableChecks(repo,dir);
-    for(const id of ids) {
+    const invalidOwnerChecks=new Map(), ids=availableChecks(repo,dir,invalidOwnerChecks);
+    const matches=globs=>Array.isArray(globs)&&changed.some(file=>globs.some(glob=>path.matchesGlob(file,glob))&&fs.existsSync(path.join(dir,file)));
+    for(const id of [...ids,...invalidOwnerChecks.keys()].sort()) {
       if(id===CHECK_BEFORE_FINISH) continue;
+      const invalid=invalidOwnerChecks.get(id);
+      if(invalid) {
+        if(matches(invalid.test_path_globs)) return id; // Check the selected id strictly; never substitute another test for an invalid one.
+        continue;
+      }
       const found=detectCheckWithOrigin(repo,dir,id);
       // Only an owner-configured check may replace the default: a check the checkout itself declares would be refused at run time.
-      if(found?.from!=='owner_config') continue;
-      const globs=found.spec?.test_path_globs;
-      if(Array.isArray(globs)&&changed.some(file=>globs.some(glob=>path.matchesGlob(file,glob))&&fs.existsSync(path.join(dir,file)))) return id;
+      if(found?.from==='owner_config'&&matches(found.spec?.test_path_globs)) return id;
     }
-    return ids.includes(CHECK_BEFORE_FINISH)?CHECK_BEFORE_FINISH:null;
+    return ids.includes(CHECK_BEFORE_FINISH)||invalidOwnerChecks.has(CHECK_BEFORE_FINISH)?CHECK_BEFORE_FINISH:null;
   }
   async checkBeforeFinish(requestId,claimId,subject,worker='dot',{waitMs=CHECK_BEFORE_FINISH_WAIT_MS,outcome='completed',deferPending=false}={}) {
     const a=this.store.get(requestId);
@@ -1530,7 +1544,7 @@ export class Workspace {
       try { started=await start(checkId); }
       catch(error) { if(checkId===CHECK_BEFORE_FINISH) throw error; started={skipped:true,reason:checkSkipReason(error)}; }
       await settle();
-      if(unusable(started)&&checkId!==CHECK_BEFORE_FINISH&&availableChecks(input.github_repo,dir).includes(CHECK_BEFORE_FINISH)&&!covered()) {
+      if(unusable(started)&&!started?.reason?.startsWith('owner_check_invalid:')&&checkId!==CHECK_BEFORE_FINISH&&availableChecks(input.github_repo,dir).includes(CHECK_BEFORE_FINISH)&&!covered()) {
         ran=CHECK_BEFORE_FINISH;
         started=await start(CHECK_BEFORE_FINISH);
         await settle();

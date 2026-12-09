@@ -211,7 +211,7 @@ export const QUEUE_WINDOW=Object.freeze({minSamples:5,factor:3,minMs:15*60000,ma
 const queueKindSql=canonicalKindSql("COALESCE(a.task_kind,json_extract(a.payload,'$.task_kind'),CASE WHEN a.review=1 THEN 'review' ELSE json_extract(a.payload,'$.execution_scope') END,'unknown')");
 export const breakNoticeText=ids=>`the worker is on a usage break; do this yourself with a cheap model if it is urgent, or leave it queued (requests: ${ids.slice(0,20).join(', ')}${ids.length>20?` and ${ids.length-20} more`:''})`;
 // When a queued row most recently entered the queue: its latest lifecycle 'queued' event, or created_at if retention removed it.
-const queuedAt="COALESCE((SELECT max(l.at) FROM lifecycle_events l WHERE l.request_id=a.request_id AND l.type='queued'),a.created_at)";
+const queuedAt="COALESCE((SELECT max(l.at) FROM lifecycle_events l INDEXED BY lifecycle_events_request WHERE l.request_id=a.request_id AND l.type='queued'),a.created_at)";
 // The pause is temporary: a worker that gave up after this error never claimed again, so the message says to come back.
 export const pausedClaimMessage='bridge paused (temporary): new claims are refused until the operator resumes. Keep working on jobs you already hold, then call list_pending and claim again later; claims are accepted as soon as the pause ends.';
 // Priority orders list_pending and re-wake; it never hides or refuses work. Within a priority, an item the worker passed over

@@ -461,37 +461,33 @@ export function ownerCheck(repo, checkId) {
 
 function normalizeOwnerCheck(check, id) {
   try { return normalizeCheck(check, id); }
-  catch {
-    // Do not copy an owner command or secrets it may contain into a worker-visible error.
-    throw Object.assign(new Error(`owner_check_invalid: check "${id}" is invalid; review its command and limits in owner configuration`), {code:'owner_check_invalid'});
+  catch (error) {
+    // Only use known validator messages. A command, configured value, or path must never enter a worker-visible error.
+    const message = String(error?.message ?? '');
+    const budget = /^invalid (host_budget\.(?:cpu_ms|wall_ms|memory_bytes|processes|disk_write_bytes|output_bytes)): (expected (?:\d+\.\.\d+|a multiple of 4096))$/.exec(message);
+    const setting = [
+      ['invalid check ', 'argv'], ['invalid install ', 'install_argv'], ['invalid dependencies ', 'dependencies'],
+      ['invalid timeout ', 'timeout_ms'], ['invalid output cap ', 'output_bytes'], ['invalid readiness ', 'readiness_argv'],
+      ['invalid test_paths ', 'test_paths'], ['test_paths ', 'test_paths'], ['invalid prerequisite', 'prerequisites'],
+      ['invalid test-file template ', 'test_path_globs'], ['host_budget requires ', 'host_budget'],
+    ].find(([prefix]) => message.startsWith(prefix))?.[1];
+    const detail = budget ? `${budget[1]}: ${budget[2]}` : setting ? `review ${setting}` : 'review its command and limits';
+    const name = /^[A-Za-z0-9_.\/-]{1,128}$/.test(id) ? `"${id}"` : 'with an unsupported id';
+    throw Object.assign(new Error(`owner_check_invalid: check ${name} is invalid; ${detail} in owner configuration`), {code:'owner_check_invalid'});
   }
 }
 
 const repoCheckFile=dir=>hasCheckMetadata(dir,'.dalan.json')?'.dalan.json':'.dot-bridge.json';
 
 function overrideCheck(repo, dir, checkId) {
-  const ownerFile = overrideFile();
-  for (const file of [ownerFile, path.join(dir, repoCheckFile(dir))]) {
-    const ownerConfig = file === ownerFile;
-    let text;
-    if (ownerConfig) {
-      if (!fs.existsSync(file)) continue;
-      if ((fs.statSync(file).mode & 0o777) !== 0o600) throw new Error('check override file must be mode 0600');
-      try { text = fs.readFileSync(file, 'utf8'); } catch { throw new Error('cannot read check override configuration'); }
-    } else {
-      text = readCheckMetadata(dir, repoCheckFile(dir));
-      if (text === null) continue;
-    }
-    const data = parseCheckMetadata(text);
-    const source = ownerConfig ? data[repo] : data;
-    if (ownerConfig && source?.checks && Object.hasOwn(source.checks, checkId))
-      return { spec: normalizeOwnerCheck(source.checks[checkId], checkId), from: 'owner_config' };
-    if (source?.checks?.[checkId]) {
-      try { return { spec: normalizeCheck(source.checks[checkId], checkId), from: 'workspace_file' }; }
-      catch { throw new Error('invalid check metadata'); }
-    }
-  }
-  return null;
+  const owner = ownerCheck(repo, checkId);
+  if (owner) return { spec: owner, from: 'owner_config' };
+  const text = readCheckMetadata(dir, repoCheckFile(dir));
+  if (text === null) return null;
+  const checks = parseCheckMetadata(text)?.checks;
+  if (!checks?.[checkId]) return null;
+  try { return { spec: normalizeCheck(checks[checkId], checkId), from: 'workspace_file' }; }
+  catch { throw new Error('invalid check metadata'); }
 }
 
 export function detectCheck(repo, dir, checkId = 'default') { return detectCheckWithOrigin(repo, dir, checkId)?.spec ?? null; }
@@ -549,34 +545,37 @@ function detectFromFiles(dir, checkId) {
   return null;
 }
 
-export function availableChecks(repo, dir) {
-  const ids = new Set();
-  const ownerFile = overrideFile();
-  for (const file of [ownerFile, path.join(dir, repoCheckFile(dir))]) {
-    const ownerConfig = file === ownerFile;
-    let text;
-    if (ownerConfig) {
-      if (!fs.existsSync(file)) continue;
-      if ((fs.statSync(file).mode & 0o777) !== 0o600) throw new Error('check override file must be mode 0600');
-      try { text = fs.readFileSync(file, 'utf8'); } catch { throw new Error('cannot read check override configuration'); }
-    } else {
-      text = readCheckMetadata(dir, repoCheckFile(dir));
-      if (text === null) continue;
-    }
-    let source;
+function checkCatalog(repo, dir, invalidOwnerChecks = new Map()) {
+  // A bad file still fails closed. Once it has been read, a bad owner entry poisons only its own id.
+  const owner = ownerChecks()?.[repo]?.checks;
+  const specs = new Map(), denied = new Set();
+  const text = readCheckMetadata(dir, repoCheckFile(dir));
+  if (text !== null) {
     try {
-      const data = parseCheckMetadata(text);
-      source = ownerConfig ? data[repo] : data;
-      for (const [id, check] of Object.entries(source?.checks || {})) {
-        normalizeCheck(check, id);
-        ids.add(id);
-      }
-    } catch {
-      throw new Error('invalid check metadata');
+      for (const [id, check] of Object.entries(parseCheckMetadata(text)?.checks || {}))
+        specs.set(id, normalizeCheck(check, id));
+    } catch { throw new Error('invalid check metadata'); }
+  }
+  for (const [id, check] of Object.entries(owner || {})) {
+    try { specs.set(id, normalizeOwnerCheck(check, id)); }
+    catch (error) {
+      if (error?.code !== 'owner_check_invalid') throw error;
+      denied.add(id);
+      specs.delete(id); // An invalid owner definition still shadows any repository definition with the same id.
+      const globs = check?.test_path_globs;
+      invalidOwnerChecks.set(id, {reason:error.message,
+        test_path_globs:Array.isArray(globs)&&globs.length<=MAX_SELECTED_TESTS?globs.filter(testGlob):[]});
     }
   }
-  if (detectCheck(repo, dir, 'default')) ids.add('default');
-  return [...ids].sort();
+  if (!specs.has('default') && !denied.has('default')) {
+    const detected = detectFromFiles(dir, 'default');
+    if (detected) specs.set('default', detected);
+  }
+  return specs;
+}
+
+export function availableChecks(repo, dir, invalidOwnerChecks) {
+  return [...checkCatalog(repo, dir, invalidOwnerChecks).keys()].sort();
 }
 
 // Check metadata at a pinned commit, read with `git show` into a temp dir (no worktree). Calls fn(dir).
@@ -626,8 +625,8 @@ export function checkSummary(spec) {
 }
 
 // Every check spec (id -> normalized spec) at a pinned commit.
-export function checkSpecsAt(repo, mirror, sha) {
-  return withCheckMetadata(mirror, sha, dir => Object.fromEntries(availableChecks(repo, dir).map(id => [id, detectCheck(repo, dir, id)])));
+export function checkSpecsAt(repo, mirror, sha, invalidOwnerChecks) {
+  return withCheckMetadata(mirror, sha, dir => Object.fromEntries([...checkCatalog(repo, dir, invalidOwnerChecks)].sort(([a],[b]) => a < b ? -1 : a > b ? 1 : 0)));
 }
 
 export function requireGithubAvailable() {

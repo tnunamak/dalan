@@ -150,6 +150,52 @@ try {
   assert.equal(response.host_execution_available,false,'unregistered fixture repository cannot execute');
   assert.equal(typeof response.host_execution_unavailable_reason,'string');
 
+  await test('one invalid owner budget is diagnosed by check and does not hide runnable siblings', () => {
+    const checkHome=fs.mkdtempSync(path.join(home,'owner-catalog-'));
+    const config=path.join(checkHome,'.config','dalan');
+    fs.mkdirSync(config,{recursive:true});
+    const checksFile=path.join(config,'checks.json'), savedHome=process.env.HOME, savedChecks=process.env.DALAN_CHECKS_FILE;
+    process.env.HOME=checkHome;
+    process.env.DALAN_CHECKS_FILE=checksFile;
+    try {
+      const repo='fixture/check-isolation';
+      const budget={cpu_ms:120000,wall_ms:1000,memory_bytes:134217728,processes:16,disk_write_bytes:1048576,output_bytes:1024};
+      const good={argv:['true'],host_budget:budget};
+      const bad={argv:['node','--test','{test_files}'],test_path_globs:['*.test.mjs'],host_budget:{...budget,cpu_ms:240000}};
+      const write=checks=>fs.writeFileSync(checksFile,JSON.stringify({[repo]:{checks}}),{mode:0o600});
+      write({default:good,lint:good,tests:bad});
+      fs.writeFileSync(path.join(config,'host-check-allowlist.json'),JSON.stringify({
+        version:1,checks:['default','lint','tests'].map(check_id=>({repo,check_id})),
+      }),{mode:0o600});
+      const dir=fixture({'.dot-bridge.json':{checks:{tests:good}},'example.test.mjs':''});
+      const invalid=new Map();
+      assert.deepEqual(availableChecks(repo,dir,invalid),['default','lint']);
+      assert.match(invalid.get('tests').reason,/^owner_check_invalid: check "tests" is invalid; host_budget\.cpu_ms: expected 50\.\.120000/);
+      assert.doesNotMatch(invalid.get('tests').reason,/240000|test_files/);
+      assert.throws(()=>detectCheck(repo,dir,'tests'),{code:'owner_check_invalid'},'never fall back to the repository definition');
+      assert.equal(hostCheckAuthorization(repo,'default').spec?.id,'default');
+      assert.equal(hostCheckAuthorization(repo,'lint').spec?.id,'lint');
+      assert.equal(hostCheckAuthorization(repo,'tests').refusal,invalid.get('tests').reason);
+      const metadata=Workspace.prototype.availableChecksResponse.call({
+        dependenciesUnsupported:()=>null,
+        checkDetails:()=>({default:'fixture owner check',lint:'fixture lint'}),
+      },{execution_scope:'implementation',inputs:[{github_repo:repo}],scope_paths:['.']},dir,'worker');
+      assert.equal(metadata.available_check_errors.tests,invalid.get('tests').reason);
+      assert.deepEqual(metadata.available_check_runnable.tests,{runnable:false,reason:'owner_check_invalid'});
+      assert.equal(metadata.available_checks_error,undefined);
+      assert.equal(Workspace.prototype.finishCheckChoice(repo,dir,['lib.mjs']),'default');
+      assert.equal(Workspace.prototype.finishCheckChoice(repo,dir,['example.test.mjs']),'tests','report a refusal for the selected check, not a different test');
+
+      write({default:{...good,host_budget:{...budget,cpu_ms:240000}},lint:good});
+      assert.deepEqual(availableChecks(repo,dir),['lint','tests'],'a broken default does not fall back to detection or remove other checks');
+      assert.equal(Workspace.prototype.finishCheckChoice(repo,dir,['lib.mjs']),'default','an automatic default remains explicitly required');
+      assert.match(hostCheckAuthorization(repo,'default').refusal,/owner_check_invalid: check "default".*host_budget\.cpu_ms/);
+    } finally {
+      if(savedHome===undefined) delete process.env.HOME; else process.env.HOME=savedHome;
+      if(savedChecks===undefined) delete process.env.DALAN_CHECKS_FILE; else process.env.DALAN_CHECKS_FILE=savedChecks;
+    }
+  });
+
   // Regression-test rule: positives (refused).
   const impl=(expected_output,scope_paths)=>({execution_scope:'implementation',expected_output,scope_paths});
   for(const text of ['A patch with a regression test','Add regression tests.','patch + Regression-Test','Write a failing regression test first, then fix'])
