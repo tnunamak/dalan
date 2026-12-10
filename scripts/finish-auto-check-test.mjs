@@ -222,6 +222,12 @@ try {
   assert.equal(evidence(narrow).checks.length,0);
   assert.deepEqual([e,f,narrow].map(id=>evidence(id).checks_skipped?.at(-1)?.reason?.split(':')[0]),['no_changes','execution_not_host','scope_paths_read_isolation_unavailable']);
   assert.deepEqual(events(narrow).map(e=>e.type),['check_skipped']);
+  const scopeDb=new Store(dbPath);
+  try {
+    const scoped=scopeDb.db.prepare("SELECT reason,scope FROM lifecycle_events WHERE request_id=? AND type='check_skipped'").get(narrow);
+    assert.match(scoped.reason,/^check_id=[^;]+;scope_paths_read_isolation_unavailable/);
+    assert.equal(scoped.scope,'check-input:'+evidence(narrow).diff_sha256);
+  } finally {scopeDb.db.close();}
   console.log('PASS narrow scope and non-host builds store the reason no check ran');
   console.log('PASS no patch and no host execution run no automatic check');
 

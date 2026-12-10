@@ -296,10 +296,10 @@ test('workspace finish records the no-default-check fact on the final diff',asyn
     diff:()=>({sha256:finalDiff,paths:['fixture.mjs']}),
     finishCheckChoice:()=>null
   });
-  const actor=store.db.prepare("SELECT actor,reason FROM lifecycle_events WHERE request_id=? AND type='check_skipped' ORDER BY id DESC LIMIT 1");
+  const actor=store.db.prepare("SELECT actor,reason,scope FROM lifecycle_events WHERE request_id=? AND type='check_skipped' ORDER BY id DESC");
   await workspace.checkBeforeFinish(id,claim,subject,worker);
-  assert.equal(actor.get(id)?.actor,'system');
-  assert.equal(actor.get(id)?.reason,diffMarker+'no_default_check');
+  await workspace.checkBeforeFinish(id,claim,subject,worker);
+  assert.deepEqual(actor.all(id).map(event=>({...event})),[{actor:`worker:${subject}`,reason:'no_default_check',scope:'check-input:'+finalDiff}]);
   finish(store,id,claim,{diff_sha256:finalDiff});
   const result=store.get(id).report.delegated_result.verification;
   assert.equal(result.state,'not_run');

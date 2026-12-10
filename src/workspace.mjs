@@ -1479,9 +1479,9 @@ export class Workspace {
     const refuse=reason=>{
       const result=capabilityNotAvailable(execution,reason);
       const exact=initiatedByFinish&&/^[a-f0-9]{64}$/.test(finishDiff??'');
-      const stamp=exact?'diff_sha256='+finishDiff+';':'';
-      this.store.transaction(()=>this.store.lifecycle(requestId,'check_skipped',exact?'system':`worker:${subject}`,
-        `${stamp}check_id=${checkId};${result.reason}`,{claim_id:claimId}));
+      const scope=exact?'check-input:'+finishDiff:null;
+      this.store.transaction(()=>this.store.lifecycle(requestId,'check_skipped',`worker:${subject}`,
+        `check_id=${checkId};${result.reason}`,{claim_id:claimId},{scope}));
       return result;
     };
     if(execution!=='host') return refuse();
@@ -1712,19 +1712,13 @@ export class Workspace {
       this.store.transaction(()=>{
         this.store.assertClaim(requestId,claimId,subject,worker);
         const detail=redactOutput(String(reason)).slice(0,200);
-        if(/^[a-f0-9]{64}$/.test(diffSha??'')) {
-          const stamp='diff_sha256='+diffSha+';';
-          const scoped=stamp+detail;
-          const last=this.store.db.prepare("SELECT reason FROM lifecycle_events WHERE request_id=? AND claim_id=? AND type='check_skipped' AND actor='system' AND substr(reason,1,?)=? ORDER BY id DESC LIMIT 1").get(requestId,claimId,stamp.length,stamp);
-          if(last?.reason!==scoped) this.store.lifecycle(requestId,'check_skipped','system',scoped,{claim_id:claimId});
-          return;
-        }
+        const scope=/^[a-f0-9]{64}$/.test(diffSha??'')?'check-input:'+diffSha:null;
         // A worker refusal already describes a skipped check unless a later check actually started.
         const recent=this.store.db.prepare("SELECT type,reason FROM lifecycle_events WHERE request_id=? AND claim_id=? AND (type='check_started' OR (type='check_skipped' AND substr(reason,1,9)='check_id=' AND reason NOT LIKE '%;check_busy')) ORDER BY id DESC LIMIT 1").get(requestId,claimId);
         if(recent?.type==='check_skipped') return;
         // A retried finish with a different reason must still be recorded.
         const last=this.store.db.prepare("SELECT reason FROM lifecycle_events WHERE request_id=? AND claim_id=? AND type='check_skipped' AND substr(reason,1,9)<>'check_id=' ORDER BY id DESC LIMIT 1").get(requestId,claimId);
-        if(last?.reason!==detail) this.store.lifecycle(requestId,'check_skipped',`worker:${subject}`,detail,{claim_id:claimId});
+        if(last?.reason!==detail) this.store.lifecycle(requestId,'check_skipped',`worker:${subject}`,detail,{claim_id:claimId},{scope});
       });
       return null;
     };

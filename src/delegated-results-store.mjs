@@ -74,10 +74,12 @@ function bridgeVerificationFacts(db, requestId, receipt, finalDiff) {
   const stamp='diff_sha256='+finalDiff+';';
   const skippedByCheck=new Map();
   const skips=db.prepare(`SELECT reason FROM lifecycle_events WHERE request_id=? AND claim_id=?
-    AND type='check_skipped' AND actor='system' AND substr(reason,1,?)=? ORDER BY id DESC`)
-    .all(requestId,identity.claim_id,stamp.length,stamp);
+    AND type='check_skipped' AND (scope=? OR (actor='system' AND substr(reason,1,?)=?)) ORDER BY id DESC`)
+    .all(requestId,identity.claim_id,'check-input:'+finalDiff,stamp.length,stamp);
   for(const row of skips) {
-    const reason=row.reason.slice(stamp.length),id=/^check_id=([^;]+);/.exec(reason)?.[1]??null;
+    // Historical reports may have embedded the digest; new events preserve their reason.
+    const reason=row.reason.startsWith(stamp)?row.reason.slice(stamp.length):row.reason;
+    const id=/^check_id=([^;]+);/.exec(reason)?.[1]??null;
     if(!latest.has(id)&&!skippedByCheck.has(id)) skippedByCheck.set(id,reason);
   }
   const skipped=[...skippedByCheck.values()];
