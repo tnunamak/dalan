@@ -2,6 +2,11 @@
 
 This file lists user-visible changes, newest first. Check the section for your target release before you upgrade.
 
+## 0.9.66
+
+- A finished job's result now carries `delegated_result`: its outcome, whether the bridge verified the change, whether it was published, and what is still owed on it, such as delivering the result. Receipts record the exact change handed back, its dependency preparation, its timings, the checks the bridge ran, its delivery and, later, whether it was applied. The result and this record are saved together. Verification reads `not_run` until owner plans are frozen in a later release. Nothing else a caller or worker sees changes, and nothing new runs or is sent (#659, #661).
+- The bridge database moves to schema 80. Earlier versions refuse to open it, so roll back only from a backup taken before the upgrade.
+
 ## 0.9.65
 
 - A worker handed its next job when it finishes one can start that job again. Since 0.9.63 every such start failed, so each handed job sat unstarted for 90 seconds and went back to the queue. An older bridge database is updated the first time 0.9.65 opens it, and its history is kept (#656).
