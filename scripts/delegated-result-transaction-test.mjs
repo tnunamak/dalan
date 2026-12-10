@@ -168,3 +168,72 @@ test('admission freezes owner requirements, rejects unauthorized checks, and kee
     });
   } finally {store.db.close();}
 });
+
+const planRepo='fixture/planned';
+const pinnedAcceptance=(id,checks)=>({
+  schema_version:1,request_id:id,brief:'Admission fixture',
+  inputs:[{github_repo:planRepo,base_sha:'b'.repeat(40)}],
+  execution_scope:'implementation',expected_output:'one fixture result',
+  ...(checks===undefined?{}:{required_acceptance_checks:checks})
+});
+const plannedConfig=()=>({[planRepo]:{
+  checks:{unit:{argv:['node','check.mjs']}},
+  verification_plan:{id:'rev',version:1,checks:['unit'],acceptance_checks:['unit']}
+}});
+const planSubmit=(store,payload,execution)=>store.submit(payload,{mode:'none'},null,owner,
+  false,null,'normal',null,payload,null,worker,execution);
+
+test('old host jobs tolerate optional bad config; worker jobs do not read it',()=>{
+  let reads=0, mode='malformed';
+  const warnings=[];
+  const store=new Store(':memory:',{readOwnerVerificationConfig:()=>{
+    reads++;
+    if(mode==='unreadable') throw new Error('opaque detail');
+    return {[planRepo]:{verification_plan:{id:'invalid',checks:['unit']}}};
+  },onVerificationConfigWarning:(id,code)=>warnings.push([id,code])});
+  try {
+    planSubmit(store,pinnedAcceptance('optional_bad_plan'),'host');
+    assert.equal(store.get('optional_bad_plan').status,'queued');
+    assert.equal(readFrozenRequirements(store.db,'optional_bad_plan'),null);
+    assert.deepEqual(warnings,[['optional_bad_plan','owner_verification_plan_invalid']]);
+    mode='unreadable';
+    planSubmit(store,pinnedAcceptance('optional_unreadable_worker'),'worker');
+    planSubmit(store,pinnedAcceptance('optional_unreadable_none'),'none');
+    assert.equal(reads,1);
+    planSubmit(store,pinnedAcceptance('optional_unreadable_host'),'host');
+    assert.equal(reads,2);
+    assert.deepEqual(warnings.at(-1),['optional_unreadable_host','owner_verification_config_unavailable']);
+    assert.throws(()=>planSubmit(store,pinnedAcceptance('explicit_unreadable',['unit']),'host'),
+      error=>error.code==='owner_verification_config_unavailable'&&!error.message.includes('opaque'));
+    assert.equal(store.hasAssignment('explicit_unreadable'),false);
+  } finally {store.db.close();}
+});
+
+test('preview and submit both gate explicit scope; duplicates and equivalent defaults are not new requirements',()=>{
+  const current=plannedConfig();
+  const store=new Store(':memory:',{readOwnerVerificationConfig:()=>current});
+  try {
+    const bad=pinnedAcceptance('unauthorized_preview',['different']);
+    for(const attempt of [()=>store.verificationRequirements(bad,'host',{warn:false}),()=>planSubmit(store,bad,'host')])
+      assert.throws(attempt,error=>error.code==='acceptance_check_not_authorized');
+    assert.equal(store.hasAssignment('unauthorized_preview'),false);
+    const duplicate=pinnedAcceptance('deduped',['unit','unit']);
+    assert.deepEqual(store.verificationRequirements(duplicate,'host').acceptance,['unit']);
+    planSubmit(store,duplicate,'host');
+    const frozen=readFrozenRequirements(store.db,'deduped');
+    assert.deepEqual(frozen.acceptance,['unit']);
+
+    current[planRepo].verification_plan.version=2;
+    current[planRepo].verification_plan.acceptance_checks=[];
+    current[planRepo].checks.unit.timeout_ms=120000;
+    assert.equal(isCheckStillPermitted(frozen,current,'unit'),true,'same normalized command, still in owner plan');
+    current[planRepo].verification_plan.id='replacement';
+    assert.equal(isCheckStillPermitted(frozen,current,'unit'),false);
+    current[planRepo].verification_plan.id='rev';
+    current[planRepo].verification_plan.acceptance_checks=['unit'];
+    current[planRepo].checks.unit.argv=[];
+    assert.throws(()=>planSubmit(store,pinnedAcceptance('invalid_authorized',['unit']),'host'),
+      error=>error.code==='owner_verification_plan_invalid');
+    assert.equal(store.hasAssignment('invalid_authorized'),false);
+  } finally {store.db.close();}
+});
