@@ -686,6 +686,7 @@ const tools = [
   { name:'get',description:'Read assignment, available_checks, cancellation, progress, report and delivery facts.',inputSchema:schema({request_id:string},['request_id']) },
   { name:'ack_message',description:'Acknowledge a lightweight message after reading it; no claim or finish is needed.',inputSchema:schema({message_id:string},['message_id']) },
   { name:'progress',description:'Append progress. Set blocker:true or start note with BLOCKED: or QUESTION: to forward a question to the owner thread. A note over 4096 bytes is cut.',inputSchema:schema({request_id:string,claim_id:string,note:message,blocker:bool},['request_id','claim_id','note']) },
+  ...(catalogProfile==='legacy-v46'||catalogProfile==='protocol-v0'?[]:[{name:'release',description:"Give back a live claim when your run is ending without a result. Requires the exact claim and epoch. Do not use for a provider safety refusal.",inputSchema:schema({request_id:string,claim_id:string,epoch:{type:'integer',minimum:1},note:{type:'string',maxLength:4096}},['request_id','claim_id','epoch'])}]),
   ...questionDefinitions,
   { name:'finish',description:'Store a terminal worker report; completion is not owner acceptance. summary is optional: when absent it is the first line of result, and one over 4096 bytes is cut.',inputSchema:schema({request_id:string,claim_id:string,outcome:{type:'string',enum:['completed','blocked','failed']},summary:message,result:{type:'string',maxLength:262144},artifact_ids:{type:'array',items:string,maxItems:8},runs:{type:'array',maxItems:8,items:{type:'object'},description:'Worker run receipts: command, exit_code, optional output_tail and source_pin. Set kind to check for an actual verification command, or source_validation for checkout validation alone.'},session:{type:'object'},run_limit:{type:'string',maxLength:1024}},['request_id','claim_id','outcome','result']) },
   { name:'list_files',description:"List files in this assignment's checked-out repository workspace. Read-only; scoped to the assignment. When truncated is true, pass next_cursor as cursor to get the next page.",inputSchema:schema({request_id:string,claim_id:string,path:string,limit:{type:'integer',minimum:1,maximum:200},cursor:{type:'string',maxLength:1024}},['request_id','claim_id']) },
@@ -773,13 +774,13 @@ if(catalogProfile==='protocol-v0') {
 }
 // Catalog v2: MCP annotations and three fixed registry tools. The four T3 worker tools (create, send, wait, set) stay
 // top-level tools, advertised only with DALAN_ENABLE_T3_TOOLS=1.
-// legacy-v46 stays byte for byte. New abilities are registered tools behind call_tool_read and call_tool_write,
-// never new tool names, descriptions or schemas.
+// legacy-v46 stays byte for byte. New abilities normally use the registry;
+// release is one explicitly additive worker tool in the modern catalogs.
 const READ={readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:false};
 const WRITE=idempotentHint=>({readOnlyHint:false,destructiveHint:false,idempotentHint,openWorldHint:false});
 const toolAnnotations={
   list_pending:READ,get:READ,list_files:READ,read_file:READ,workspace_result:READ,t3_thread_list:READ,t3_thread_read:READ,t3_thread_wait:READ,t3_thread_create:WRITE(false),t3_thread_send:WRITE(false),t3_thread_set:WRITE(true),list_tools:READ,call_tool_read:READ,call_tool_write:WRITE(false),
-  claim:WRITE(true),ack_message:WRITE(true),progress:WRITE(false),ask_question:WRITE(true),consume_answer:WRITE(true),finish:WRITE(true),
+  claim:WRITE(true),ack_message:WRITE(true),progress:WRITE(false),release:WRITE(true),ask_question:WRITE(true),consume_answer:WRITE(true),finish:WRITE(true),
   apply_patch:WRITE(false),run_check:WRITE(false),artifact_chunk:WRITE(true),renew_claim:WRITE(true),
   notify_owner:{...WRITE(false),openWorldHint:true},
 };
@@ -1577,7 +1578,7 @@ async function submitPolicy(body,req,dryRun) {
 
 let admittedInFlight=0;
 const restartQuiesceText='bridge_quiescing: bridge paused for a restart; retry after it reopens.';
-const drainingHeldTools=new Set(['progress','finish','ask_question','consume_answer','renew_claim']);
+const drainingHeldTools=new Set(['progress','release','finish','ask_question','consume_answer','renew_claim']);
 const quiesceProblem=()=>({code:'bridge_quiescing',error:restartQuiesceText,retryable:true});
 const quiesceRpcRefusal=()=>({content:[{type:'text',text:restartQuiesceText}],structuredContent:quiesceProblem(),isError:true});
 function assertNewWorkOpen() {
@@ -1783,7 +1784,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
   if(name==='claim'||name==='list_pending')store.sweepStaleLeases(20,{handoffsOnly:true,worker});
   // Strict commands validate authority, replay and revision in their transaction.
   // The legacy implicit touch would mutate activity before a rejected CAS.
-  const touchedLease=!strictJob&&typeof a.request_id==='string'&&typeof a.claim_id==='string'&&store.hasAssignment(a.request_id)
+  const touchedLease=!strictJob&&name!=='release'&&typeof a.request_id==='string'&&typeof a.claim_id==='string'&&store.hasAssignment(a.request_id)
     ? store.touchClaim(a.request_id,a.claim_id,subject,worker,connectionId) : false;
   if(typeof a.request_id==='string') phaseTrace.action({requestId:a.request_id,tool:name,subject});
   // Workspace tools (every one, reads included) refuse any caller but the live holding connection. Native jobs skip the implicit
@@ -1925,6 +1926,12 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       const lease=!strictJob?store.workerGetLease(requestId,worker,subject,claimId,connectionId,touchedLease):{};
       if(beforeProgress&&lease.claim_lease?.lease_expires_at>store.leaseExpiresAt(beforeProgress))lease.claim_lease.renewed=true;
       return {...receipt,...lease,...repaired.marks};
+    }
+    case 'release': {
+      if(strictJob) throw new Error('release is not available for revisioned protocol jobs');
+      const requestId=id(a.request_id),claimId=id(a.claim_id,'claim_id');
+      const receipt=store.releaseWorkerClaim(requestId,claimId,a.epoch,a.note,{subject,worker,connectionId});
+      return receipt;
     }
     case 'ask_question': {
       const requestId=id(a.request_id),question=str(a.question_id,'question_id',128),text=str(a.text,'text',4096),purpose=questionPurpose(a.purpose),receipt=store.askQuestion(requestId,id(a.claim_id,'claim_id'),question,text,subject,worker,commandContext('ask_question',{question,text,...(purpose==='clarification'?{}:{purpose})}),connectionId,purpose);

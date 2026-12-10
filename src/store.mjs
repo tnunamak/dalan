@@ -4175,7 +4175,9 @@ export class Store {
     return {request_id:id,claim_id:claimId,epoch:old.epoch+1,previous_epoch:old.epoch,assignment:JSON.parse(a.payload),owner_notes:this.ownerNotes(id),guidance:implementationGuidance(workerGuidance,JSON.parse(a.payload)),...this.destinationGrantedInTransaction(id)};
   })); }
   // Withdraw the active claim and requeue the assignment, never while a delivery for it may be in flight or already delivered.
-  abandon(id,{actor='operator',reason='abandoned',fence=null}={}) { return this.transaction(() => {
+  abandon(id,options={}) { return this.transaction(()=>this.abandonInTransaction(id,options)); }
+  abandonInTransaction(id,{actor='operator',reason='abandoned',fence=null}={}) {
+    if(!this.db.isTransaction) throw new Error('claim abandonment requires a transaction');
     const a=this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id); if(!a) throw new Error('assignment not found');
     const old=this.db.prepare("SELECT * FROM claims WHERE request_id=? AND state='active'").get(id);
     if(a.status==='finished'||a.status==='cancelled') throw new Error('assignment is terminal');
@@ -4202,7 +4204,37 @@ export class Store {
     for(const sub of this.activeSubscriptions()) this.queueEvent(id,sub,true);
     this.laneFreed();
     return {request_id:id,status:'queued',abandoned:{claim_id:old.claim_id,epoch:old.epoch,claimant:old.claimant,subject:old.subject,abandoned_at:at,reason,actor}};
-  }); }
+  }
+
+  // Worker release is affirmative, authenticated and epoch-bound. A
+  // progress message, safety refusal, or idle budget observation is not a release.
+  releaseWorkerClaim(id,claimId,epoch,note,{subject='local-principal',worker='dot',connectionId=null}={}) {
+    if(!Number.isSafeInteger(epoch)||epoch<1) throw new Error('invalid claim epoch');
+    if(note!==undefined&&(typeof note!=='string'||Buffer.byteLength(note,'utf8')>4096))
+      throw new Error('release note must be at most 4096 bytes');
+    const actor='worker:'+subject;
+    return this.transaction(()=>{
+      const prior=this.db.prepare(`SELECT 1 FROM lifecycle_events WHERE request_id=? AND claim_id=?
+        AND epoch=? AND worker=? AND actor=? AND type='detach' AND reason='worker_released'`)
+        .get(id,claimId,epoch,worker,actor);
+      if(prior) return {request_id:id,claim_id:claimId,epoch,released:true,duplicate:true};
+      const claim=this.assertClaim(id,claimId,subject,worker);
+      if(claim.epoch!==epoch) throw new Error('claim epoch is not current');
+      this.assertMutationConnection(id,claim,connectionId);
+      if(this.db.prepare(`SELECT 1 FROM check_jobs WHERE request_id=? AND
+        (status='running' OR stop_verified IS NOT 1) LIMIT 1`).get(id))
+        throw new Error('release requires the confined check to be stopped first');
+      if(note?.trim()) this.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)')
+        .run(id,redactOutput(note),this.stamp(),worker);
+      this.abandonInTransaction(id,{actor,reason:'worker_released'});
+      // An authenticated voluntary release ends the grant now. Keep the
+      // ordinary successor check intact, including its host-effect fence.
+      this.db.prepare(`UPDATE claims SET lease_deadline_at=?,lease_boot_id=?,lease_deadline_monotonic_ms=?
+        WHERE request_id=? AND claim_id=? AND epoch=? AND state='abandoned'`)
+        .run(this.stamp(),this.leaseBootId??null,this.leaseBootId?Math.floor(this.monotonicNow()):null,id,claimId,epoch);
+      return {request_id:id,claim_id:claimId,epoch,released:true,duplicate:false};
+    });
+  }
   // Result hints for list_pending and claim. Free lanes are bounded by both the lane capacity and the claim cap, so the
   // count never invites a claim that capacity_full would refuse.
   laneState(subject,worker='dot',laneCapacity=this.limits.laneCapacity??6,claimCapacity=this.capacity) {

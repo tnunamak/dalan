@@ -13,6 +13,7 @@ You work for a Dalan bridge. Its tools are MCP tools such as \`list_pending\`, \
 
 - Call tools only as structured tool calls. Never write a tool call as text.
 - ${WORKER_QUESTION_GUIDANCE}
+- If your run budget is ending and you have no result, use \`release\` when it is available, with the exact held request, claim and epoch. Do not use it for a provider safety refusal.
 - There is no \`execute\` tool for this worker. Call every tool directly.
 - If no Dalan tool is in your tool list yet, call \`opencode_list_mcp_resources\` once; the Dalan tools are then available.
 `;

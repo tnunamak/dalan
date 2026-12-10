@@ -86,7 +86,7 @@ try {
   const listBytes = async () => JSON.stringify((await s.rpc('tools/list')).tools);
   const before = await listBytes();
   const names = JSON.parse(before).map(t => t.name);
-  assert.deepEqual(names, ['list_pending', 'claim', 'get', 'ack_message', 'progress', 'finish', 'list_files', 'read_file', 'apply_patch', 'run_check', 'workspace_result', 'artifact_chunk', 'notify_owner', 'list_tools', 'call_tool_read', 'call_tool_write'], 'pinned advertised tools for (stable, T3 off)');
+  assert.deepEqual(names, ['list_pending', 'claim', 'get', 'ack_message', 'progress', 'release', 'finish', 'list_files', 'read_file', 'apply_patch', 'run_check', 'workspace_result', 'artifact_chunk', 'notify_owner', 'list_tools', 'call_tool_read', 'call_tool_write'], 'pinned advertised tools for (stable, T3 off)');
   assert(!names.includes('owner_message'));
   const listing = async () => JSON.parse((await s.call('list_tools', {})).text);
   const baseline = (await listing()).tools;
