@@ -17,6 +17,7 @@ fs.mkdirSync(process.env.HOME, { recursive: true, mode: 0o700 });
 const thaw = dir => { try { const st = fs.lstatSync(dir); if (!st.isDirectory() || st.isSymbolicLink()) return; fs.chmodSync(dir, 0o700); for (const name of fs.readdirSync(dir)) thaw(path.join(dir, name)); } catch {} };
 process.on('exit', () => { thaw(root); fs.rmSync(root, { recursive: true, force: true }); });
 const { npmCliPath, prepareNodeModules, resolvePreparedNodeModules, addScratchMountpoints, unsupportedDependencies, localInputFiles } = await import('../src/prepared-node-modules.mjs');
+const { rememberBridgePreparation, pruneBridgePreparedStore } = await import('../src/bridge-prepared-retention.mjs');
 const { runHostBudget } = await import('../src/host-budget.mjs');
 const linux = process.platform === 'linux';
 const npm = (cwd, ...args) => { const r = spawnSync(process.execPath, [npmCliPath(), ...args], { cwd, encoding: 'utf8', env: { ...process.env, npm_config_offline: 'true', npm_config_cache: path.join(root, 'npm-cache') } }); if (r.status !== 0) throw new Error(r.stderr || r.stdout); };
@@ -165,4 +166,40 @@ test('the sandbox resolves the root tree, the workspace tree and the workspace l
 test('the sandbox refuses a workspace manifest that differs from the prepared one', { skip: !linux && 'Linux systemd/cgroup backend required' }, async () => {
   fs.appendFileSync(path.join(source, 'packages/b/package.json'), '\n');
   await assert.rejects(runHostBudget({ dir: source, budgets, enabled: true, phases: [{ name: 'check', argv: ['/usr/bin/true'] }] }), { code: 'dependencies_unprepared' });
+});
+
+test('concurrent prepared reuse never loses either repository’s retention protection',t=>{
+  const base=fs.mkdtempSync(path.join(root,'shared-retention-'));
+  const old=('a'.repeat(64)+'/'+ 'b'.repeat(64)), current=('c'.repeat(64)+'/'+ 'd'.repeat(64));
+  const trees=[old,current].map(key=>{
+    const tree=path.join(base,key,'node_modules');
+    fs.mkdirSync(tree,{recursive:true,mode:0o700});
+    fs.writeFileSync(path.join(tree,'package.js'),'fixture',{mode:0o600});
+    const meta=path.join(tree,'..','metadata.json');
+    fs.writeFileSync(meta,'{}',{mode:0o400});
+    return {tree,meta};
+  });
+  const repo='owner/initial', a='owner/reusing-a', b='owner/reusing-b';
+  rememberBridgePreparation(trees[0].tree,repo);
+  rememberBridgePreparation(trees[1].tree,repo);
+  rememberBridgePreparation(trees[1].tree,a);
+  const originalWrite=fs.writeFileSync;
+  let raced=false;
+  const observer=t.mock.method(fs,'writeFileSync',function(file,...args) {
+    if(!raced&&path.basename(file).startsWith('.bridge-usage-')) {
+      raced=true;
+      rememberBridgePreparation(trees[0].tree,b,{allowInitialize:false});
+    }
+    return originalWrite.call(this,file,...args);
+  });
+  try {rememberBridgePreparation(trees[0].tree,a,{allowInitialize:false});}
+  finally {observer.mock.restore();}
+  assert.equal(raced,true);
+  const cold=new Date(Date.now()-7200e3);
+  fs.utimesSync(trees[0].meta,cold,cold);
+  const out=pruneBridgePreparedStore({base,defaults:{[repo]:[current],[a]:[current]},
+    capBytes:1,keep:1,mayEvict:()=>true});
+  assert.equal(out.over_cap,true);
+  assert.deepEqual(out.renamed,[],'repo B has no known default and must protect the shared slot');
+  assert.ok(fs.existsSync(trees[0].tree));
 });

@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { checkDirectory, checkParents, readRegular, thawTree } from './prepared-node-modules.mjs';
 
 const HEX=/^[a-f0-9]{64}$/;
@@ -8,6 +8,8 @@ const REPO=/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const ENTRY=/^[a-f0-9]{64}\/[a-f0-9]{64}$/;
 const HOUR=3600e3;
 const sidecar='.bridge-repositories.json';
+const markerPrefix='.bridge-repository-';
+const markerName=repo=>markerPrefix+createHash('sha256').update(repo).digest('hex');
 const none=()=>({renamed:[],deleted:[],live_bytes:0,unattributed_entries:0,over_cap:false});
 
 function ownerJson(file) {
@@ -17,10 +19,35 @@ function ownerJson(file) {
     return JSON.parse(readRegular(file));
   } catch {return null;}
 }
-function attribution(entry) {
+function baseAttribution(entry) {
   const result=ownerJson(path.join(entry,sidecar));
   return Number.isSafeInteger(result?.size)&&result.size>=0&&Array.isArray(result.repos)&&
     result.repos.length>0&&result.repos.every(repo=>typeof repo==='string'&&REPO.test(repo)) ? result : null;
+}
+function attribution(entry) {
+  const recorded=baseAttribution(entry);
+  if(!recorded) return null;
+  // Additions are independent, write-once records. Concurrent attribution
+  // cannot replace a shared JSON array or erase another repository.
+  const names=new Set(recorded.repos);
+  const markers=fs.readdirSync(entry).filter(name=>name.startsWith(markerPrefix));
+  if(markers.length>64) return null;
+  for(const name of markers) {
+    const repo=ownerJson(path.join(entry,name))?.repo;
+    if(typeof repo!=='string'||!REPO.test(repo)||markerName(repo)!==name) return null;
+    names.add(repo);
+  }
+  return names.size<=64 ? {size:recorded.size,repos:[...names].sort()} : null;
+}
+function writeAttributionOnce(entry,dest,record) {
+  const temporary=path.join(entry,'.bridge-usage-'+randomUUID());
+  try {
+    fs.writeFileSync(temporary,JSON.stringify(record),{mode:0o600,flag:'wx'});
+    // Publish the whole file without replacement, including on an
+    // existing entry at the exact moment another bridge is writing.
+    try {fs.linkSync(temporary,path.join(entry,dest));}
+    catch(error) {if(error.code!=='EEXIST') throw error;}
+  } finally {try {fs.unlinkSync(temporary);} catch {}}
 }
 
 function entryParts(treePath) {
@@ -38,18 +65,18 @@ export function rememberBridgePreparation(treePath, repo, {allowInitialize=true}
   if(typeof repo!=='string'||!REPO.test(repo)) return null;
   const item=entryParts(treePath);
   if(!item) return null;
-  const known=attribution(item.entry);
+  let known=attribution(item.entry);
   const sidecarPath=path.join(item.entry,sidecar);
-  if(!known && (!allowInitialize || fs.existsSync(sidecarPath))) return null;
-  const names=known?.repos??[];
-  if(names.includes(repo)) return item;
-  if(names.length>=64) throw new Error('prepared entry repository limit reached');
-  const record={ repos:[...names,repo].sort(), size:known?.size??treeBytes(item.entry) };
-  const temporary=path.join(item.entry,'.bridge-usage-'+randomUUID());
-  try {
-    fs.writeFileSync(temporary,JSON.stringify(record),{mode:0o600,flag:'wx'});
-    fs.renameSync(temporary,sidecarPath);
-  } finally {try {fs.unlinkSync(temporary);} catch {}}
+  if(!known) {
+    if(!allowInitialize || fs.existsSync(sidecarPath)) return null;
+    writeAttributionOnce(item.entry,sidecar,{repos:[repo],size:treeBytes(item.entry)});
+    known=attribution(item.entry);
+    if(!known) return null;
+  }
+  if(known.repos.includes(repo)) return item;
+  if(known.repos.length>=64) throw new Error('prepared entry repository limit reached');
+  writeAttributionOnce(item.entry,markerName(repo),{repo});
+  if(!attribution(item.entry)?.repos.includes(repo)) return null;
   return item;
 }
 
@@ -131,6 +158,8 @@ export function pruneBridgePreparedStore({base,bases=base?[base]:[],defaults={},
     if(recent&&result.live_bytes<=capBytes) continue;
     if(!mayEvict()) break;
     try {
+      const ownerView=attribution(row.entry);
+      if(!ownerView||ownerView.repos.join('\n')!==row.repos.join('\n')) continue;
       const before=fs.lstatSync(path.join(row.entry,'metadata.json'));
       if(before.ino!==row.meta.ino||before.dev!==row.meta.dev||now-before.mtimeMs<HOUR) continue;
       fs.renameSync(row.entry,path.join(row.root,'.bridge-pruned-'+randomUUID()));
