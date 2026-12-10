@@ -1511,7 +1511,8 @@ export class Workspace {
     });
     // From here every mutation (apply_patch, a second check) is refused until the check ends, so the digest below is of the tree the command starts on.
     this.activeChecks.add(requestId);
-    const finishFacts=initiatedByFinish?{preparation:null,environment:null,host_invoked:false}:null;
+    // An ordinary host check can later satisfy finish; keep observed preparation either way.
+    const finishFacts={preparation:null,environment:null,host_invoked:false};
     const work=(async()=>{ let scratch=null,hostInvoked=false; try {
       const assertCurrentAuthority=()=>{
         const assignment=this.store.get(requestId),currentClaim=this.store.assertClaim(requestId,claimId,subject,worker);
@@ -1551,7 +1552,7 @@ export class Workspace {
       }
       this.store.recordSandboxStop(checkRunId,'host',{...(hosted.notStarted?{verified:true,reason:'host_supervisor_not_started'}:hosted.stop),receipt_protocol:1});
       assertCurrentAuthority(); // Discard output if authority expired while the host ran.
-      const busy=this.recordHostBudgetBusy(hosted,{requestId,claimId,checkId,checkRunId});
+      const busy=this.recordHostBudgetBusy(hosted,{requestId,claimId,checkId,checkRunId,finishFacts});
       if(busy) {
         this.reconcileHostStops(requestId);
         return busy;
@@ -1778,11 +1779,11 @@ export class Workspace {
       return skipped(checkSkipReason(error));
     }
   }
-  recordHostBudgetBusy(hosted,{requestId,claimId,checkId,checkRunId}) {
+  recordHostBudgetBusy(hosted,{requestId,claimId,checkId,checkRunId,finishFacts=null}) {
     if(hosted.check_busy!==true) return null;
     this.store.transaction(()=>{
-      const update=this.store.db.prepare("UPDATE check_jobs SET status='busy',error='check_busy',finished_at=? WHERE id=? AND request_id=? AND claim_id=? AND check_id=? AND status='running'")
-        .run(new Date().toISOString(),checkRunId,requestId,claimId,checkId);
+      const update=this.store.db.prepare("UPDATE check_jobs SET status='busy',error='check_busy',finished_at=?,delegated_finish_facts=? WHERE id=? AND request_id=? AND claim_id=? AND check_id=? AND status='running'")
+        .run(new Date().toISOString(),finishFacts?JSON.stringify({...finishFacts,host_invoked:false}):null,checkRunId,requestId,claimId,checkId);
       if(!update.changes) {
         const prior=this.store.db.prepare("SELECT 1 FROM check_jobs WHERE id=? AND request_id=? AND claim_id=? AND check_id=? AND status='busy' AND error='check_busy'").get(checkRunId,requestId,claimId,checkId);
         if(!prior) throw new Error('check_busy_receipt_not_current');

@@ -33,24 +33,25 @@ export function delegatedCandidate(db,{requestId,claimId,epoch,evidence,scopePat
   };
 }
 
+const MAX_SIDE_EFFECTS = 32;
 function checkFacts(db,requestId,claimId,candidate) {
-  const rows = db.prepare(`SELECT j.id,j.claim_id,j.diff_sha256,j.delegated_finish_facts, r.phase
-    FROM check_jobs j LEFT JOIN check_runs r ON r.id=j.id AND r.request_id=j.request_id AND r.claim_id=j.claim_id
-    WHERE j.request_id=? ORDER BY j.started_at,j.id`).all(requestId);
-  const parsed = rows.map(row=>({...row,facts:row.delegated_finish_facts?JSON.parse(row.delegated_finish_facts):null}));
-  // A queued/denied/busy job is not proof a check launched; record only
-  // observed phases or an existing finish wrapper's recorded host start.
-  const launched = parsed.filter(({phase,facts})=>phase==='check'||phase==='install'||facts?.host_invoked===true);
-  // The old auto-check is not a frozen plan nor an attestation of the
-  // execution copy. Its candidate-input association is telemetry only.
-  const match = candidate&&parsed.findLast(row=>row.claim_id===claimId&&row.diff_sha256===candidate.sha256&&row.facts);
-  const prep = match?.facts?.preparation;
-  const dep = match?.facts?.environment;
+  // Latest exact candidate's host telemetry is not evidence of a frozen plan or its check verdict.
+  const match = candidate && db.prepare(`SELECT id,delegated_finish_facts FROM check_jobs
+    WHERE request_id=? AND claim_id=? AND diff_sha256=? AND delegated_finish_facts IS NOT NULL
+    ORDER BY started_at DESC,id DESC LIMIT 1`).get(requestId,claimId,candidate.sha256);
+  const facts = match ? JSON.parse(match.delegated_finish_facts) : null;
+  const prep = facts?.preparation, dep = facts?.environment;
+  // Look at one extra launched row so the compact receipt can explicitly distinguish a truncated history.
+  const launched = db.prepare(`SELECT j.id FROM check_jobs j
+    LEFT JOIN check_runs r ON r.id=j.id AND r.request_id=j.request_id AND r.claim_id=j.claim_id
+    WHERE j.request_id=? AND (r.phase IN ('check','install') OR json_extract(j.delegated_finish_facts,'$.host_invoked')=1)
+    ORDER BY j.started_at DESC,j.id DESC LIMIT ?`).all(requestId,MAX_SIDE_EFFECTS+1);
   return {
     environment:match&&digest(dep?.lock_sha256)?{check_run_id:match.id,lock_sha256:dep.lock_sha256}:'none',
     preparation:match&&['prepared','reused','failed'].includes(prep?.state)&&bytes(prep.duration_ms)
       ?{check_run_id:match.id,state:prep.state,duration_ms:prep.duration_ms}:'none',
-    side_effects:launched.length?{check_run_ids:launched.map(row=>row.id)}:'none'
+    side_effects:launched.length?{check_run_ids:launched.slice(0,MAX_SIDE_EFFECTS).reverse().map(row=>row.id),
+      ...(launched.length>MAX_SIDE_EFFECTS?{truncated:true}:{})}:'none'
   };
 }
 
