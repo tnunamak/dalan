@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { isMainThread, parentPort, Worker, workerData } from 'node:worker_threads';
 import { gitEnv } from './git-env.mjs';
 
 const sha1 = value => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value);
@@ -180,4 +181,40 @@ export function recheckDelegatedCandidate(root, candidate) {
 /** Only remove the named immediate child of the configured private root. */
 export function removeDelegatedCandidate(root,candidate) {
   return Boolean(candidate?.materialized_path)&&remove(root,candidate.materialized_path);
+}
+
+// Run database-free Git work off the request/lease event loop.
+export function materializeDelegatedCandidateInWorker(args) {
+  return new Promise((resolve,reject)=>{
+    const worker=new Worker(new URL(import.meta.url),{workerData:{operation:'materialize-delegated-candidate',args}});
+    worker.once('message',resolve);
+    worker.once('error',reject);
+    worker.once('exit',()=>reject(new Error('candidate materialization worker stopped before reporting')));
+  });
+}
+if(!isMainThread&&workerData?.operation==='materialize-delegated-candidate') {
+  const args=workerData.args;
+  parentPort.postMessage(materializeDelegatedCandidate({...args,patch:Buffer.from(args.patch)}));
+}
+
+// The in-process metadata key cannot be supplied by a worker JSON payload.
+export const FINISH_MATERIALIZATION = Symbol('finish-materialization');
+const failureCodes = new Set(['sealed_patch_invalid','candidate_root_not_private',
+  'candidate_checkout_unavailable','candidate_base_unavailable','patch_does_not_apply',
+  'candidate_tree_unavailable','candidate_materialization_failed']);
+
+export function bindFinishMaterialization(prepared, {requestId, claimId, epoch, sealedPatch, baseSha}) {
+  if(!prepared || prepared.request_id!==requestId || prepared.claim_id!==claimId || prepared.epoch!==epoch ||
+     !/^report_[a-f0-9-]{36}$/.test(prepared.report_id??'')) return null;
+  if(!sealedPatch) return {report_id:prepared.report_id,candidate:{state:'none',reason:'sealed_patch_unavailable'}};
+  if(prepared.patch_sha256!==sealedPatch.sha256 || prepared.base_sha!==baseSha)
+    return {report_id:prepared.report_id,candidate:{state:'none',reason:'candidate_changed'}};
+  const c=prepared.candidate;
+  if(!c) return {report_id:prepared.report_id,candidate:{state:'none',
+    reason:failureCodes.has(prepared.reason)?prepared.reason:'candidate_materialization_failed'}};
+  if(c.request_id!==requestId||c.report_id!==prepared.report_id||c.base_sha!==baseSha||
+    c.patch_sha256!==sealedPatch.sha256||!sha256(c.tree_digest)||!sha1(c.git_tree)||
+    typeof c.materialized_path!=='string'||!path.isAbsolute(c.materialized_path))
+    return {report_id:prepared.report_id,candidate:{state:'none',reason:'candidate_changed'}};
+  return {report_id:prepared.report_id,candidate:{state:'materialized',...c,artifact_id:sealedPatch.artifact_id}};
 }

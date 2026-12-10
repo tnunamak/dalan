@@ -462,6 +462,15 @@ try {
       record.decide(otherWorker,'accepted');
       assert.equal(record.trackRecord('muse','review').accepted,1);
       add('still_queued');
+      // Each finish above recorded a typed result that the bridge did not verify, so none counts as tested.
+      const typed=record.trackRecord('dot','review');
+      assert.equal(typed.check_passed,0);
+      assert.equal(typed.outcomes.check_passed??0,0);
+      assert.equal(typed.outcomes.checks_failed??0,0);
+      // Remove only the typed-result rows, as a store from before them holds, so the legacy rule stays under test.
+      record.db.exec(`DELETE FROM delegated_result_receipts WHERE request_id LIKE 'track!_%' ESCAPE '!';
+        DELETE FROM delegated_result_obligations WHERE request_id LIKE 'track!_%' ESCAPE '!';
+        DELETE FROM delegated_results WHERE request_id LIKE 'track!_%' ESCAPE '!';`);
       const got=record.trackRecord('dot','review');
       console.log('track record observation',JSON.stringify(got));
       assert.equal(got.accepted,2);

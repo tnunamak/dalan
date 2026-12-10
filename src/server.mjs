@@ -60,6 +60,7 @@ import { preflightPR } from './pr-preflight.mjs';
 import { admitImplementation } from './check-readiness.mjs';
 import { parseExecution, parseRequiredCapabilities, admitHostExecution, admitAdapterCapabilities, ADAPTER_CAPABILITY_NAMES, withEvidence } from './execution.mjs';
 import { isFilteredHostRead } from './host-execution-policy.mjs';
+import { describeHostCheckObservations } from './delegated-result-fields.mjs';
 import { assignmentInput, loadCapacity, mirrorPath, ownerChecks } from './projects.mjs';
 import { createPinOfferReadiness } from './pin-offer-readiness.mjs';
 import { authConfig, assertPublicRouteAuth, isLoopbackBindHost, protectedResource, challenge, verifyBearer, needScope } from './auth.mjs';
@@ -946,11 +947,7 @@ function hostCheckSummary(requestId,report) {
     timed_out:c.timed_out==null?null:!!c.timed_out,duration_ms:c.duration_ms??null,
     claim_relation:report?.claim_id&&c.claim_id?(report.claim_id===c.claim_id?'report_claim':'prior_claim'):'unavailable',
     diff_relation:digest(delivered)&&digest(c.checked_diff)?(delivered===c.checked_diff?'delivered':'earlier'):'unavailable'}));
-  const word=c=>c.status!=='completed'?c.status:c.timed_out?'timed out':c.exit_code===0?(c.phase==='check'?'passed':'completed')
-    :c.exit_code===null?'outcome unavailable':`failed (exit ${c.exit_code})`;
-  const labels={delivered:'delivered diff',earlier:'earlier diff',unavailable:'diff unavailable'};
-  const said=checks.map(c=>`${c.check_id}${c.phase==='install'?' install phase':''} ${word(c)}${c.duration_ms!=null?` in ${(c.duration_ms/1000).toFixed(1)} s`:''} (${labels[c.diff_relation]}${c.claim_relation==='prior_claim'?'; prior claim':''})`);
-  return {checks,checks_summary:checks.length?`Checks recorded on the owner's machine: ${said.join('; ')}.`:'No check ran on the owner\'s machine for this job.'};
+  return describeHostCheckObservations(checks,report?.delegated_result);
 }
 function waitSummary(requestId, attention=null) {
   const row=store.get(requestId);
@@ -1953,7 +1950,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         if(!existing) checkFinishResult(a.result,a.summary);
         store.applyFacadeWithdrawal(requestId);
         const request=existing?null:store.get(requestId);
-        let captureEvidence=null;
+        let captureEvidence=null,workerWorkspaceEnabled=false;
         const workerRuns=parseWorkerRuns(a.runs,a.run_limit,redactOutput), workerSession=parseWorkerSession(a.session,store.nowMs());
         const hasWorkerPin=workerRuns.runs.some(run=>run.source_pin);
         const pinsOf=report=>report?JSON.parse(report.pins??'[]'):undefined;
@@ -1968,7 +1965,6 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
           const needsWorkspace=workspaceEnabled&&(a.artifact_ids?.length||request.assignment.execution_scope==='implementation'||request.assignment.output_paths?.length);
           const assignmentNeedsWorkspace=request.assignment.execution_scope==='implementation'||request.assignment.output_paths?.length;
           const requiredWorkspaceEvidence=!!(a.artifact_ids?.length||request.assignment.output_paths?.length);
-          let workerWorkspaceEnabled=false;
           if(needsWorkspace) {
             try { workerWorkspaceEnabled=workerWorkspaceAllowed(worker,requestId); }
             catch(error) {
@@ -2000,8 +1996,9 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
                 ...repaired.marks};
             }
           }
-          if(workerWorkspaceEnabled&&request.status==='claimed'&&(request.assignment.execution_scope==='implementation'||request.assignment.output_paths?.length))
+          if(workerWorkspaceEnabled&&request.status==='claimed'&&(request.assignment.execution_scope==='implementation'||request.assignment.output_paths?.length)) {
             captureEvidence=onRollback=>workspace.snapshotInTransaction(requestId,claimId,subject,worker,onRollback);
+          }
           if(!pagedRead&&request.status==='claimed'&&request.assignment.execution_scope==='read-only') {
             const archiveWorkspace=workspace??new Workspace(store,false),snapshot=captureEvidence;
             captureEvidence=onRollback=>{
@@ -2033,10 +2030,16 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         if(crashAt('after_report_persistence',a.request_id)) process.exit(73);
         notifyAttachedWaiter(requestId);
         if(repaired.marks.summary_derived||repaired.marks.summary_truncated) log({kind:'finish_summary_repaired',request_id:requestId,...repaired.marks});
-        // The finish is committed: the tree serves nothing further, so clean it now instead of waiting for the
-        // sweep (cleanup is never awaited, and an active check or a failed removal is left to the sweep).
-        cleanupFinishedWorkspace(requestId);
-        return finishReply({...receipt,...repaired.marks},{principal,requestId,claimId,signal}); }
+        // A losing/withdrawn/deferred finish never creates a materialization or
+        // retains a preliminary patch. Only the already-committed report qualifies.
+        const materializing=!receipt.duplicate&&!receipt.late&&workerWorkspaceEnabled&&
+          request?.assignment?.execution_scope==='implementation'
+          ? workspace.scheduleCommittedMaterialization(requestId,receipt.receipt_id):null;
+        if(materializing) void materializing.catch(()=>log({kind:'materialized_candidate_unavailable',request_id:requestId}))
+          .finally(()=>cleanupFinishedWorkspace(requestId));
+        else cleanupFinishedWorkspace(requestId);
+        return finishReply({...receipt,...repaired.marks},{principal,requestId,claimId,signal});
+      }
     case 'list_files': await workspace.makeRoom(id(a.request_id));workspaceFence();return workspace.list(id(a.request_id),id(a.claim_id,'claim_id'),subject,a.path,a.limit??200,worker,a.cursor);
     case 'read_file': await workspace.makeRoom(id(a.request_id));workspaceFence();return workspace.read(id(a.request_id),id(a.claim_id,'claim_id'),subject,a.path,a.start_line??1,a.max_lines??200,worker);
     case 'apply_patch': {
