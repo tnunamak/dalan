@@ -586,7 +586,7 @@ try {
   assert.match(patch.fix,/--exclude-sensitive/);
   const [brief]=reasonsFromError(new Error('hard sensitive content exclusion: expected_output (line 2, rule token_format)'));
   assert.equal(brief.field,'expected_output'); assert.match(brief.message,/^expected_output holds .* \(line 2, rule token_format\)$/);
-  assert.equal(reasonsFromError(new Error('hard sensitive content exclusion: inputs[0].input_patch (line 3, rule password_url)'))[0].field,'inputs');
+  assert.equal(reasonsFromError(new Error('hard sensitive content exclusion: inputs[0].input_patch (line 3, rule password_url)'))[0].field,'inputs[0].input_patch');
   const [bare]=reasonsFromError(new Error('hard sensitive content exclusion'));
   assert.equal(bare.field,'brief'); assert.equal(bare.fix,'remove the secret and refer to it by name');
   log('secret_content refusals name the file or field, line and rule');
