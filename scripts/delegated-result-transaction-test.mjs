@@ -1,0 +1,97 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { projectLegacyResult } from '../src/delegated-result-fields.mjs';
+import { Store } from '../src/store.mjs';
+import { formatGetSummary } from '../src/get-summary.mjs';
+import { ownerReportProjection } from '../src/owner-report-return.mjs';
+
+const owner='fixture-owner', subject='fixture-subject', worker='dot';
+function fixture(t) {
+  const dir=mkdtempSync(join(tmpdir(),'dalan-delegated-results-'));
+  const path=join(dir,'isolated.sqlite');
+  let store=new Store(path);
+  t.after(()=>{store.db.close();rmSync(dir,{recursive:true,force:true});});
+  return {get store(){return store;}, reopen(){store.db.close();store=new Store(path);return store;}};
+}
+function start(store,id) {
+  const p={schema_version:1,request_id:id,brief:'Observe atomic recording of result fields',
+    inputs:[],execution_scope:'implementation',expected_output:'fixture'};
+  store.submit(p,{mode:'none'},null,owner,false,null,'normal',null,p,null,worker,'worker');
+  return store.claim(id,'fixture',subject,10,null,worker,'first',10000).claim_id;
+}
+const finish=(store,id,claim)=>store.finish(id,claim,'blocked',
+  'reason: tests_not_runnable, diagnostic fixture','exact result',subject,null,worker);
+const counts=store=>['reports','delegated_results','delegated_result_obligations'].map(table=>
+  store.db.prepare('SELECT count(*) AS n FROM '+table).get().n);
+
+test('a failure creating obligations rolls back the report and terminal notification',t=>{
+  const {store}=fixture(t), id='record-atomic', claim=start(store,id);
+  const events=()=>store.db.prepare("SELECT id,state FROM notifications WHERE request_id=? ORDER BY id").all(id);
+  const originalEvents=events();
+  store.db.exec(`CREATE TEMP TRIGGER abort_obligation BEFORE INSERT ON delegated_result_obligations
+    WHEN NEW.kind='delivery' BEGIN SELECT RAISE(ABORT,'interruption inside result transaction'); END;`);
+  assert.throws(()=>finish(store,id,claim),/interruption inside result transaction/);
+  assert.deepEqual(counts(store),[0,0,0]);
+  assert.deepEqual(events(),originalEvents);
+  assert.equal(store.get(id).status,'claimed');
+  store.db.exec('DROP TRIGGER abort_obligation');
+  const done=finish(store,id,claim);
+  assert.deepEqual(counts(store),[1,1,3]);
+  assert.equal(finish(store,id,claim).receipt_id,done.receipt_id);
+  assert.deepEqual(counts(store),[1,1,3]);
+
+  const {report, result_delivery}=store.get(id);
+  const {outcome,blocked_reason,summary,result,delegated_result}=report;
+  assert.equal(outcome,'blocked');
+  assert.equal(blocked_reason,'tests_not_runnable');
+  assert.equal(summary,'reason: tests_not_runnable, diagnostic fixture');
+  assert.equal(result,'exact result');
+  assert.deepEqual(projectLegacyResult(delegated_result),{outcome,reason:blocked_reason});
+  assert.equal(delegated_result.verification.state,'not_run');
+  assert.equal(delegated_result.verification.reason,'owner_plan_not_recorded');
+  assert.deepEqual(delegated_result.landing,{state:'not_requested'});
+  const delivery=()=>store.get(id).report.delegated_result.obligations.find(o=>o.kind==='delivery');
+  assert.equal(delivery().operation_id,result_delivery.event_id);
+  const newRead=store.get(id), oldRead={...newRead,report:{...report}};
+  delete oldRead.report.delegated_result;
+  const ownerOld=ownerReportProjection(oldRead,true), ownerNew=ownerReportProjection(newRead,true);
+  const {delegated_result: exposed,...preserved}=ownerNew.report;
+  assert.deepEqual(exposed,delegated_result);
+  assert.equal(JSON.stringify(preserved),JSON.stringify(ownerOld.report));
+  assert.equal(formatGetSummary(newRead,{id,cli:'dalan'}),formatGetSummary(oldRead,{id,cli:'dalan'}));
+  assert.equal(delivery().state,'open');
+  // Observe the existing legacy waiter delivery, without opening a socket or
+  // notifying anyone. Completing the report is not completing its delivery.
+  const attention=store.claimWaiterDelivery(id,0);
+  assert.equal(attention.id,result_delivery.event_id);
+  assert.equal(delivery().state,'open');
+  store.settleWaiterDelivery(attention.id);
+  assert.equal(delivery().state,'done');
+  assert.deepEqual(delivery().receipt,{event_id:attention.id,notification_state:'delivered',attempts:0});
+  assert.equal(delivery().operation_id,result_delivery.event_id);
+});
+
+test('opening a v78 store twice preserves the existing result and lifecycle',t=>{
+  const f=fixture(t), id='old-result', claim=start(f.store,id);
+  finish(f.store,id,claim);
+  const rawReport=()=>f.store.db.prepare('SELECT * FROM reports WHERE request_id=?').get(id);
+  const lifecycle=()=>f.store.db.prepare('SELECT * FROM lifecycle_events WHERE request_id=? ORDER BY id').all(id);
+  const reportBefore=JSON.stringify(rawReport()), lifecycleBefore=JSON.stringify(lifecycle());
+  const {delegated_result,...before}=f.store.get(id).report;
+  // The migration is additive; remove exactly its objects to recreate a v78
+  // database with an existing report, claim, notification and lifecycle.
+  f.store.db.exec(`DROP TRIGGER delegated_result_delivery_state; DROP TABLE delegated_result_obligations;
+    DROP TABLE delegated_results; PRAGMA user_version=78;`);
+  for(let i=0;i<2;i++) {
+    const store=f.reopen();
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,79);
+    assert.equal(JSON.stringify(rawReport()),reportBefore);
+    assert.equal(JSON.stringify(lifecycle()),lifecycleBefore);
+    assert.equal(JSON.stringify(store.get(id).report),JSON.stringify(before));
+    assert.deepEqual(counts(store),[1,0,0]);
+    assert.deepEqual(store.db.prepare('PRAGMA foreign_key_check').all(),[]);
+  }
+});

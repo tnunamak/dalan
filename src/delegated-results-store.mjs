@@ -1,0 +1,79 @@
+import { deriveResultFields } from './delegated-result-fields.mjs';
+
+export function migrateDelegatedResults(db) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS delegated_results (
+      report_id TEXT PRIMARY KEY REFERENCES reports(receipt_id) ON DELETE CASCADE,
+      fields TEXT NOT NULL CHECK(json_valid(fields))
+    );
+    CREATE TABLE IF NOT EXISTS delegated_result_obligations (
+      report_id TEXT NOT NULL REFERENCES delegated_results(report_id) ON DELETE CASCADE,
+      kind TEXT NOT NULL CHECK(kind IN ('verification','landing','delivery')),
+      state TEXT NOT NULL CHECK(state IN ('open','done','failed','refused','unresolved','indeterminate')),
+      operation_id TEXT NOT NULL UNIQUE,
+      receipt TEXT CHECK(receipt IS NULL OR json_valid(receipt)),
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY(report_id,kind)
+    );
+    -- The legacy notification owns delivery. Observe its exact terminal-report
+    -- event, not other events on the request. No new effects are dispatched.
+    CREATE TRIGGER IF NOT EXISTS delegated_result_delivery_state
+    AFTER UPDATE OF state ON notifications
+    WHEN OLD.state IS NOT NEW.state
+    BEGIN
+      UPDATE delegated_result_obligations SET
+        state=CASE NEW.state
+          WHEN 'delivered' THEN 'done'
+          WHEN 'failed' THEN 'failed'
+          WHEN 'suppressed' THEN 'refused'
+          WHEN 'quarantined' THEN 'refused'
+          WHEN 'uncertain' THEN 'unresolved'
+          WHEN 'uncertain_terminal' THEN 'indeterminate'
+          ELSE 'open' END,
+        receipt=CASE WHEN NEW.state IN ('pending','sending','waiting') THEN NULL
+          ELSE json_object('event_id',NEW.id,'notification_state',NEW.state,'attempts',NEW.attempts) END,
+        updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+      WHERE kind='delivery' AND operation_id=NEW.id;
+    END;
+  `);
+}
+
+export function recordDelegatedResult(db,{receipt,notificationId,at,outcome,reason,implementation,evidence}) {
+  if(!db.isTransaction) throw new Error('delegated result requires the report transaction');
+  const patch=evidence?.patch_artifact;
+  const candidateDigest=patch?.kind==='patch' && patch.sealed===true && typeof patch.artifact_id==='string' && patch.artifact_id.length>0 &&
+    Number.isSafeInteger(patch.size) && patch.size>0 && /^[a-f0-9]{64}$/.test(patch.sha256??'') ? patch.sha256 : null;
+  const candidate=candidateDigest ? {hasCandidate:true,candidateDigest} :
+    implementation ? {hasCandidate:false} : {};
+  const noChange=implementation && outcome==='completed' && !candidateDigest &&
+    typeof evidence?.diff_sha256==='string' && evidence.diff_bytes===0 &&
+    evidence.diff_omissions_total===0 && !evidence.diff_unavailable;
+  // Current check_runs lack a frozen owner plan and materialization identity.
+  // Neither an E4 worker-loop check nor the legacy finish check attests to E5.
+  const fields=deriveResultFields({
+    legacyOutcome:outcome,
+    ...(outcome==='blocked'?{legacyReason:reason}:{}),
+    ...candidate,
+    noChange,
+    plan:null,
+    bridgeChecks:[],
+    notApplied:candidateDigest?[{result_id:receipt,reason:'landing_not_requested'}]:[]
+  });
+  db.prepare('INSERT INTO delegated_results(report_id,fields) VALUES(?,?)').run(receipt,JSON.stringify(fields));
+  const insert=db.prepare(`INSERT INTO delegated_result_obligations
+    (report_id,kind,state,operation_id,receipt,created_at,updated_at) VALUES(?,?,?,?,?,?,?)`);
+  insert.run(receipt,'verification',fields.verification.state==='passed'?'done':
+    fields.verification.state==='failed'?'failed':'refused',receipt+':verification',JSON.stringify(fields.verification),at,at);
+  insert.run(receipt,'landing','done',receipt+':landing',JSON.stringify(fields.landing),at,at);
+  insert.run(receipt,'delivery','open',notificationId,null,at,at);
+}
+
+export function readDelegatedResult(db,receipt) {
+  const row=db.prepare('SELECT fields FROM delegated_results WHERE report_id=?').get(receipt);
+  if(!row) return null;
+  const obligations=db.prepare(`SELECT kind,state,operation_id,receipt,created_at,updated_at
+    FROM delegated_result_obligations WHERE report_id=? ORDER BY kind`).all(receipt)
+    .map(entry=>({...entry,receipt:entry.receipt===null?null:JSON.parse(entry.receipt)}));
+  return {...JSON.parse(row.fields),obligations};
+}
