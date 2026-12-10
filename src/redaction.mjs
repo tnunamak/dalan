@@ -768,16 +768,21 @@ export function artifactSecretRule(bytes) {
   catch(error){return archiveRefusal(error.archiveReason??'invalid_archive');}
 }
 
+const opaqueChallengeValue=value=>/[A-Za-z0-9_.~+\/=:\-]{16,}/.test(value);
+const standardMetadataSegments=new Set(['.well-known','oauth-protected-resource','oauth-authorization-server','openid-configuration']);
 export function publicChallengeParameterValue(name,value) {
   if(typeof value!=='string'||/[\r\n]/.test(value)) return false;
   if(/^resource_metadata=$/i.test(name)) {
     if(/\s/.test(value)) return false;
     try {
       const url=new URL(value);
-      return ['http:','https:'].includes(url.protocol)&&Boolean(url.hostname)&&!url.username&&!url.password;
+      if(!['http:','https:'].includes(url.protocol)||!url.hostname||url.username||url.password) return false;
+      const pathname=decodeURIComponent(url.pathname);
+      return !pathname.split('/').some(part=>!standardMetadataSegments.has(part)&&opaqueChallengeValue(part))&&
+        !opaqueChallengeValue(decodeURIComponent(url.search))&&!opaqueChallengeValue(decodeURIComponent(url.hash));
     } catch { return false; }
   }
-  return /^error_description=$/i.test(name)&&!(/^[A-Za-z0-9_.~+\/=-]{32,}$/.test(value));
+  return /^error_description=$/i.test(name)&&!opaqueChallengeValue(value);
 }
 
 function artifactTextRule(bytes) {

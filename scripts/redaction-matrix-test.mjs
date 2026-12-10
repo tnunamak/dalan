@@ -14,6 +14,8 @@ import {publicChallengeParameterValue,registerSecret,redactLogEntry,redactOutput
 // Use ordinary inert text and test the value boundary directly.
 assert.equal(publicChallengeParameterValue('resource_metadata=','https://example.test/metadata'),true);
 assert.equal(publicChallengeParameterValue('resource_metadata=','not a metadata URL'),false);
+assert.equal(publicChallengeParameterValue('resource_metadata=','https://example.invalid/.well-known/oauth-protected-resource'),true);
+assert.equal(publicChallengeParameterValue('error_description=','Read the public docs.'),true);
 assert.equal(publicChallengeParameterValue('error_description=','This request has no usable credential.'),true);
 assert.equal(publicChallengeParameterValue('error_description=','PUBLIC-DIAGNOSTIC-LABEL-WITHOUT-SEPARATION'),false);
 
