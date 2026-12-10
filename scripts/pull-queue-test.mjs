@@ -38,7 +38,12 @@ try {
       const gate=isolated.verificationRequirements;
       try { isolated.verificationRequirements=()=>null;putPolicy(legacy); }
       finally { isolated.verificationRequirements=gate; }
-      isolated.db.prepare("UPDATE policy_work_orders SET options=json_remove(options,'$.acceptedFrozenRequirements') WHERE request_id=?").run(legacy.request_id);
+      // A row written before the gate has no snapshot key at all. The immutability
+      // trigger is lifted only to write that historical shape, then restored.
+      const trigger=isolated.db.prepare("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='policy_work_intent_immutable'").get().sql;
+      isolated.db.exec('DROP TRIGGER policy_work_intent_immutable');
+      try { isolated.db.prepare("UPDATE policy_work_orders SET options=json_remove(options,'$.acceptedFrozenRequirements') WHERE request_id=?").run(legacy.request_id); }
+      finally { isolated.db.exec(trigger); }
       const prior=isolated.pullQueue.row(legacy.request_id);
       assert.throws(()=>putPolicy(legacy,true),{code:'acceptance_check_not_authorized'});
       assert.throws(()=>putPolicy(legacy),{code:'acceptance_check_not_authorized'});
