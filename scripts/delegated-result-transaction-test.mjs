@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { projectLegacyResult } from '../src/delegated-result-fields.mjs';
 import { Store } from '../src/store.mjs';
+import { readFrozenRequirements, isCheckStillPermitted } from '../src/delegated-frozen-requirements.mjs';
 import { formatGetSummary } from '../src/get-summary.mjs';
 import { ownerReportProjection } from '../src/owner-report-return.mjs';
 
@@ -108,16 +109,138 @@ test('opening a v78 store twice preserves the existing result and lifecycle',t=>
   // database with an existing report, claim, notification and lifecycle.
   f.store.db.exec(`DROP TRIGGER delegated_result_delivery_state; DROP TABLE delegated_result_obligations;
     DROP TABLE delegated_result_receipts; DROP TABLE delegated_results;
+    DROP TABLE frozen_requirements;
     ALTER TABLE check_jobs DROP COLUMN delegated_finish_facts; PRAGMA user_version=78;`);
   for(let i=0;i<2;i++) {
     const store=f.reopen();
-    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,80);
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,81);
     assert.equal(JSON.stringify(rawReport()),reportBefore);
     assert.equal(JSON.stringify(lifecycle()),lifecycleBefore);
     assert.equal(JSON.stringify(store.get(id).report),JSON.stringify(before));
     assert.deepEqual(counts(store),[1,0,0]);
     assert.deepEqual(store.db.prepare('PRAGMA foreign_key_check').all(),[]);
   }
+});
+
+
+test('admission freezes owner requirements, rejects unauthorized checks, and keeps older reports unchanged',()=>{
+  const repo='fixture/repository', base_sha='a'.repeat(40);
+  let current={};
+  const store=new Store(':memory:',{readOwnerVerificationConfig:()=>current});
+  const submit=(request_id,required_acceptance_checks)=> {
+    const payload={schema_version:1,request_id,brief:'Validation fixture mentioning a prose-only check',
+      inputs:[{github_repo:repo,base_sha}],execution_scope:'implementation',expected_output:'fixture',
+      ...(required_acceptance_checks===undefined?{}:{required_acceptance_checks})};
+    return store.submit(payload,{mode:'none'},null,owner,false,null,'normal',null,payload,null,worker,'worker');
+  };
+  try {
+    submit('pre_plan');
+    current={[repo]:{
+      checks:{unit:{argv:['node','unit.mjs']},acceptance:{argv:['node','acceptance.mjs']},other:{argv:['node','other.mjs']}},
+      verification_plan:{id:'pinned',version:1,checks:['unit'],acceptance_checks:['acceptance']}
+    }};
+    assert.throws(()=>submit('refused',['other']),error=>error.code==='acceptance_check_not_authorized');
+    assert.equal(store.hasAssignment('refused'),false);
+    assert.equal(readFrozenRequirements(store.db,'refused'),null);
+
+    submit('frozen',['acceptance']);
+    const frozen=readFrozenRequirements(store.db,'frozen');
+    assert.deepEqual(frozen.plan,{id:'pinned',version:1,checks:['unit']});
+    assert.deepEqual(frozen.acceptance,['acceptance']);
+    assert.equal(isCheckStillPermitted(frozen,current,'unit'),true);
+    assert.equal(isCheckStillPermitted(frozen,current,'acceptance'),true);
+    assert.equal(isCheckStillPermitted(frozen,current,'other'),false);
+
+    current[repo].verification_plan.version=2;
+    current[repo].verification_plan.checks=['unit','other'];
+    assert.equal(isCheckStillPermitted(frozen,current,'unit'),true);
+    current[repo].checks.unit.argv[1]='changed.mjs';
+    current[repo].verification_plan.acceptance_checks=[];
+    assert.equal(isCheckStillPermitted(frozen,current,'unit'),false);
+    assert.equal(isCheckStillPermitted(frozen,current,'acceptance'),false);
+    assert.deepEqual(readFrozenRequirements(store.db,'frozen'),frozen);
+    // This is a retry, not a new submission or a replacement plan.
+    submit('frozen',['acceptance']);
+    assert.deepEqual(readFrozenRequirements(store.db,'frozen'),frozen);
+
+    for(const id of ['pre_plan','frozen']) {
+      const claim=store.claim(id,'fixture',subject,10,null,worker,'first',10000).claim_id;
+      finish(store,id,claim);
+    }
+    assert.equal(store.get('pre_plan').report.delegated_result.requirements,undefined);
+    assert.deepEqual(store.get('frozen').report.delegated_result.requirements,{
+      plan:{id:'pinned',version:1,checks:['unit']},acceptance:['acceptance']
+    });
+  } finally {store.db.close();}
+});
+
+const planRepo='fixture/planned';
+const pinnedAcceptance=(id,checks)=>({
+  schema_version:1,request_id:id,brief:'Admission fixture',
+  inputs:[{github_repo:planRepo,base_sha:'b'.repeat(40)}],
+  execution_scope:'implementation',expected_output:'one fixture result',
+  ...(checks===undefined?{}:{required_acceptance_checks:checks})
+});
+const plannedConfig=()=>({[planRepo]:{
+  checks:{unit:{argv:['node','check.mjs']}},
+  verification_plan:{id:'rev',version:1,checks:['unit'],acceptance_checks:['unit']}
+}});
+const planSubmit=(store,payload,execution)=>store.submit(payload,{mode:'none'},null,owner,
+  false,null,'normal',null,payload,null,worker,execution);
+
+test('old host jobs tolerate optional bad config; worker jobs do not read it',()=>{
+  let reads=0, mode='malformed';
+  const warnings=[];
+  const store=new Store(':memory:',{readOwnerVerificationConfig:()=>{
+    reads++;
+    if(mode==='unreadable') throw new Error('opaque detail');
+    return {[planRepo]:{verification_plan:{id:'invalid',checks:['unit']}}};
+  },onVerificationConfigWarning:(id,code)=>warnings.push([id,code])});
+  try {
+    planSubmit(store,pinnedAcceptance('optional_bad_plan'),'host');
+    assert.equal(store.get('optional_bad_plan').status,'queued');
+    assert.equal(readFrozenRequirements(store.db,'optional_bad_plan'),null);
+    assert.deepEqual(warnings,[['optional_bad_plan','owner_verification_plan_invalid']]);
+    mode='unreadable';
+    planSubmit(store,pinnedAcceptance('optional_unreadable_worker'),'worker');
+    planSubmit(store,pinnedAcceptance('optional_unreadable_none'),'none');
+    assert.equal(reads,1);
+    planSubmit(store,pinnedAcceptance('optional_unreadable_host'),'host');
+    assert.equal(reads,2);
+    assert.deepEqual(warnings.at(-1),['optional_unreadable_host','owner_verification_config_unavailable']);
+    assert.throws(()=>planSubmit(store,pinnedAcceptance('explicit_unreadable',['unit']),'host'),
+      error=>error.code==='owner_verification_config_unavailable'&&!error.message.includes('opaque'));
+    assert.equal(store.hasAssignment('explicit_unreadable'),false);
+  } finally {store.db.close();}
+});
+
+test('preview and submit both gate explicit scope; duplicates and equivalent defaults are not new requirements',()=>{
+  const current=plannedConfig();
+  const store=new Store(':memory:',{readOwnerVerificationConfig:()=>current});
+  try {
+    const bad=pinnedAcceptance('unauthorized_preview',['different']);
+    for(const attempt of [()=>store.verificationRequirements(bad,'host',{warn:false}),()=>planSubmit(store,bad,'host')])
+      assert.throws(attempt,error=>error.code==='acceptance_check_not_authorized');
+    assert.equal(store.hasAssignment('unauthorized_preview'),false);
+    const duplicate=pinnedAcceptance('deduped',['unit','unit']);
+    assert.deepEqual(store.verificationRequirements(duplicate,'host').acceptance,['unit']);
+    planSubmit(store,duplicate,'host');
+    const frozen=readFrozenRequirements(store.db,'deduped');
+    assert.deepEqual(frozen.acceptance,['unit']);
+
+    current[planRepo].verification_plan.version=2;
+    current[planRepo].verification_plan.acceptance_checks=[];
+    current[planRepo].checks.unit.timeout_ms=120000;
+    assert.equal(isCheckStillPermitted(frozen,current,'unit'),true,'same normalized command, still in owner plan');
+    current[planRepo].verification_plan.id='replacement';
+    assert.equal(isCheckStillPermitted(frozen,current,'unit'),false);
+    current[planRepo].verification_plan.id='rev';
+    current[planRepo].verification_plan.acceptance_checks=['unit'];
+    current[planRepo].checks.unit.argv=[];
+    assert.throws(()=>planSubmit(store,pinnedAcceptance('invalid_authorized',['unit']),'host'),
+      error=>error.code==='owner_verification_plan_invalid');
+    assert.equal(store.hasAssignment('invalid_authorized'),false);
+  } finally {store.db.close();}
 });
 
 const nativeObservation=(store,id,claim,{checkId='unit',phase=null,timedOut=0,state='failed',error=null,finishReceipt=false}={})=>{
