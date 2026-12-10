@@ -40,6 +40,7 @@ import {defineProtocolRetentionInTransaction,assertProtocolAvailable as checkPro
 import {migrateProtocolDelivery} from './protocol-delivery-driver.mjs';
 import {migrateProtocolStopObserver} from './protocol-stop-observer.mjs';
 import { migrateDelegatedResults, recordDelegatedResult, readDelegatedResult } from './delegated-results-store.mjs';
+import { HOST_CHECK_EVIDENCE_SCOPE, isBridgeVerified } from './delegated-result-fields.mjs';
 import { delegatedCandidate, migrateDelegatedReceipts, recordDelegatedReceipts, recordDelegatedUse } from './delegated-receipts-store.mjs';
 import { bindFinishMaterialization, FINISH_MATERIALIZATION } from './delegated-materialized-candidate.mjs';
 import { evaluateFrozenAdmission, migrateFrozenRequirements, publicFrozenRequirements, readFrozenRequirements, recordFrozenRequirements } from './delegated-frozen-requirements.mjs';
@@ -1647,8 +1648,10 @@ export class Store {
       EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='integrated') integrated,
       EXISTS(SELECT 1 FROM decisions d WHERE d.request_id=a.request_id AND d.decision='applied' AND d.actor='owner') applied,
       EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='check_passed' AND (e.claim_id IS NULL OR e.claim_id=c.claim_id)) check_passed,
-      EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='check_failed' AND (e.claim_id IS NULL OR e.claim_id=c.claim_id)) check_failed
+      EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='check_failed' AND (e.claim_id IS NULL OR e.claim_id=c.claim_id)) check_failed,
+      dr.report_id IS NOT NULL has_delegated_result,json_extract(dr.fields,'$.verification.state') verification_state
       FROM assignments a LEFT JOIN reports r USING(request_id) LEFT JOIN claims c USING(request_id)
+      LEFT JOIN delegated_results dr ON dr.report_id=r.receipt_id
       WHERE COALESCE(
         CASE a.status WHEN 'cancelled' THEN a.cancelled_at ELSE r.created_at END,
         (SELECT MAX(e.at) FROM lifecycle_events e WHERE e.request_id=a.request_id
@@ -1663,14 +1666,16 @@ export class Store {
     // final claim's events (or owner-side events with no claim) count.
     for(const row of rows) {
       accepted+=row.accepted;
-      check_passed+=row.check_passed;
+      const verified=isBridgeVerified(row.has_delegated_result,row.verification_state,row.check_passed);
+      check_passed+=Number(verified);
+      const checkFailed=row.has_delegated_result?row.verification_state==='failed':Boolean(row.check_failed);
       const duration=Date.parse(row.reported_at)-Date.parse(row.claimed_at);
       if(row.status==='finished'&&Number.isFinite(duration)&&duration>=0) durations.push(duration);
       // A plain acceptance is a disposition on a report, not evidence that anything landed.
       if(row.status==='finished'&&row.outcome===PROVIDER_REFUSAL) outcomes.refused_by_provider++;
       else if(row.integrated||row.applied) outcomes.landed++;
-      else if(row.check_passed) outcomes.check_passed++;
-      else if(row.check_failed) outcomes.checks_failed++;
+      else if(verified) outcomes.check_passed++;
+      else if(checkFailed) outcomes.checks_failed++;
       else if(row.status==='finished'&&row.outcome==='completed') outcomes.finished_unchecked++;
       else {
         const {failure_type}=this.failureFields(row.request_id);
@@ -1712,8 +1717,9 @@ export class Store {
       EXISTS(SELECT 1 FROM worker_runs w WHERE w.request_id=a.request_id AND w.claim_id=r.claim_id AND w.kind='check' AND w.exit_code NOT IN (0,77)) worker_fail,
       (EXISTS(SELECT 1 FROM worker_run_limits w WHERE w.request_id=a.request_id AND w.claim_id=r.claim_id) OR
        EXISTS(SELECT 1 FROM worker_runs w WHERE w.request_id=a.request_id AND w.claim_id=r.claim_id AND w.kind='check' AND w.exit_code=77)) worker_unavailable,
-      EXISTS(SELECT 1 FROM worker_runs w WHERE w.request_id=a.request_id AND w.claim_id=r.claim_id AND w.kind IS NULL) worker_unclassified
-      FROM assignments a JOIN reports r USING(request_id)
+      EXISTS(SELECT 1 FROM worker_runs w WHERE w.request_id=a.request_id AND w.claim_id=r.claim_id AND w.kind IS NULL) worker_unclassified,
+      dr.report_id IS NOT NULL has_delegated_result,json_extract(dr.fields,'$.verification.state') verification_state
+      FROM assignments a JOIN reports r USING(request_id) LEFT JOIN delegated_results dr ON dr.report_id=r.receipt_id
       WHERE a.status='finished' AND r.late=0 AND r.created_at>=? AND a.target_worker=? AND ${queueKindSql}=?
         AND json_extract(a.payload,'$.execution_scope')='implementation'`).all(since,worker,kind);
     const outcomes={no_check_run:0,check_failed:0,check_unavailable:0};
@@ -1722,14 +1728,19 @@ export class Store {
     let count=0,unclassified_worker_runs=0;
     for(const row of rows) {
       if(row.worker_unclassified) unclassified_worker_runs++;
-      if(row.bridge_pass||row.bridge_fail||row.bridge_unavailable) evidence[TRUST.bridge]++;
+      const verified=isBridgeVerified(row.has_delegated_result,row.verification_state,row.bridge_pass);
+      // Keep historical evidence counts, but a new typed result must not be
+      const bridgeFailed=row.has_delegated_result?row.verification_state==='failed':Boolean(row.bridge_fail);
+      const bridgeUnavailable=!row.has_delegated_result&&row.bridge_unavailable;
+      // advertised as bridge-verified merely because an old check ran.
+      if(verified||(!row.has_delegated_result&&(row.bridge_fail||row.bridge_unavailable))) evidence[TRUST.bridge]++;
       if(row.worker_pass||row.worker_fail||row.worker_unavailable) evidence[TRUST.worker]++;
-      if(row.bridge_pass||row.worker_pass) {
-        passing[row.bridge_pass?(row.worker_pass?'both':'bridge_verified_only'):'worker_attested_only']++;
+      if(verified||row.worker_pass) {
+        passing[verified?(row.worker_pass?'both':'bridge_verified_only'):'worker_attested_only']++;
       } else {
         count++;
-        if(row.bridge_fail||row.worker_fail) outcomes.check_failed++;
-        else if(row.bridge_unavailable||row.worker_unavailable) outcomes.check_unavailable++;
+        if(bridgeFailed||row.worker_fail) outcomes.check_failed++;
+        else if(bridgeUnavailable||row.worker_unavailable) outcomes.check_unavailable++;
         else outcomes.no_check_run++;
       }
     }
@@ -3280,6 +3291,8 @@ export class Store {
       if(delegated) {
         const requirements=publicFrozenRequirements(readFrozenRequirements(this.db,id));
         report.delegated_result=requirements?{...delegated,requirements}:delegated;
+        // Keep factual timings/exits, but mark their scope where raw evidence is returned.
+        report.check_evidence_scope=HOST_CHECK_EVIDENCE_SCOPE;
       }
     }
     const lateRow=this.db.prepare('SELECT summary,truncated,full_sha256,created_at FROM late_evidence WHERE request_id=? ORDER BY created_at LIMIT 1').get(id);
@@ -3311,7 +3324,8 @@ export class Store {
     const events=this.db.prepare(`SELECT request_id,claim_id,epoch,worker,type,at,outcome,source,actor,reason
       FROM lifecycle_events WHERE request_id=? ORDER BY id`).all(id);
     const timing=summarizeWorkTiming(collectWorkTiming(events),id,a.status);
-    const lifecycle_events=events.map(({type,at,actor,reason})=>({type,at,actor,reason}));
+    const lifecycle_events=events.map(({type,at,actor,reason})=>({type,at,actor,reason,
+      ...(report?.delegated_result&&type.startsWith('check_')?{evidence_scope:HOST_CHECK_EVIDENCE_SCOPE}:{})}));
 
     return {...this.destinationFields(id),...(this.pullQueue.row(id)?{work_order_id:this.pullQueue.row(id).work_order_id,child_request_id:id}:{}),request_id:id,timing,supersedes,superseded_by,revises,...(follows?{follows:{...follows}}:{}),revised_by:this.newerRevision(id),apply:this.applyState(id),target_worker:a.target_worker,assignment:JSON.parse(a.payload),delivery_mode:a.delivery,t3_muted:this.deliveryMuted(id),thread_id:a.thread_id||null,environment_id:a.environment_id||null,parent_generation:a.parent_generation??null,status:a.status,execution:a.execution,required_capabilities:a.required_capabilities?JSON.parse(a.required_capabilities):[],review:!!a.review,created_at:a.created_at,valid_until:a.valid_until??null,valid_until_source:a.valid_until_source??null,expiry_requeues:a.expiry_requeues??0,...this.failureFields(id),cancelled_at:a.cancelled_at,cancelled_reason:a.cancelled_reason??null,cancellation_requested:!!a.cancelled_at,authority_revoked:authorityRevoked,...this.sandboxStop(id,authorityRevoked),claim,progress,lifecycle_events,report:report??null,late_evidence,delivery,...(resultDelivery?{result_delivery:resultDelivery}:{}),watch,owner_notes:this.ownerNotes(id),...this.workerRunsFor(id),publication_authority:this.publicationAuthority(id),worker_break_notices:this.breakNotices(id),claim_denied:this.claimDenial(id),skipped_by_worker:a.skipped_at?{at:a.skipped_at,listed_count:a.listed_count,passed_over:a.passed_over}:null,pr_preflights:this.db.prepare("SELECT phase,evidence FROM pr_preflights WHERE request_id=? ORDER BY CASE phase WHEN 'submit' THEN 0 ELSE 1 END").all(id).map(row=>({phase:row.phase,...JSON.parse(row.evidence)}))};
   }
