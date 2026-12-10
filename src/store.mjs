@@ -40,6 +40,7 @@ import {defineProtocolRetentionInTransaction,assertProtocolAvailable as checkPro
 import {migrateProtocolDelivery} from './protocol-delivery-driver.mjs';
 import {migrateProtocolStopObserver} from './protocol-stop-observer.mjs';
 import { migrateDelegatedResults, recordDelegatedResult, readDelegatedResult } from './delegated-results-store.mjs';
+import { delegatedCandidate, migrateDelegatedReceipts, recordDelegatedReceipts, recordDelegatedUse } from './delegated-receipts-store.mjs';
 import {destinationVersion,validT3ThreadId} from './destinations/index.mjs';
 
 function deliveryColumns(value) {
@@ -83,7 +84,13 @@ function waiterOwnerGone(attemptId) {
   return !!(owner.boot&&owner.start&&current.boot&&current.start&&(owner.boot!==current.boot||owner.start!==current.start));
 }
 
-const SUPPORTED_SCHEMA_VERSION = 79;
+// A receipt is telemetry: a stored scope_paths value that is not a JSON array must never fail a finish.
+function scopePathsOrNull(paths) {
+  if(typeof paths!=='string'||!paths.startsWith('[')) return null;
+  try { return JSON.parse(paths); } catch { return null; }
+}
+
+const SUPPORTED_SCHEMA_VERSION = 80;
 const ADMISSION_RESERVATION_MS = 15_000;
 const monotonicMs=()=>Number(process.hrtime.bigint())/1e6;
 function systemBootId() {
@@ -1198,6 +1205,7 @@ export class Store {
         this.db.exec('PRAGMA user_version=78;');
       }
       if(version<79) { migrateDelegatedResults(this.db); this.db.exec('PRAGMA user_version=79;'); }
+      if(version<80) { migrateDelegatedReceipts(this.db); this.db.exec('PRAGMA user_version=80;'); }
       // The lifecycle type list grows without a schema step of its own (work_started joined after 72). A table built
       // before a type was added rejects every write of it, so widen it on every open; a current table is left as it is.
       addControlColumns(this.db);
@@ -4599,8 +4607,13 @@ export class Store {
     this.suppressFinishedQuestions(id);
     const notificationId=`evt_${randomUUID()}`;
     this.db.prepare('INSERT INTO notifications(id,kind,request_id,created_at) VALUES(?,?,?,?)').run(notificationId,this.deliveryKind(id,'t3'),id,this.stamp());
+    const paths=this.db.prepare("SELECT json_extract(payload,'$.scope_paths') paths FROM assignments WHERE request_id=?").get(id)?.paths;
+    const sealedCandidate=delegatedCandidate(this.db,{requestId:id,claimId,epoch:claim.epoch,evidence,
+      scopePaths:scopePathsOrNull(paths)});
     recordDelegatedResult(this.db,{requestId:id,receipt,notificationId,at:iso(recordedAt),outcome,
-      reason:blockedReportReason(summary),implementation:a.execution_scope==='implementation',evidence});
+      reason:blockedReportReason(summary),implementation:a.execution_scope==='implementation',evidence,sealedCandidate});
+    recordDelegatedReceipts(this.db,{reportId:receipt,requestId:id,claimId,epoch:claim.epoch,
+      notificationId,at:iso(recordedAt),candidate:sealedCandidate});
     this.laneFreed();
     return {...(completionWarning?{completion_warning:completionWarning}:{}),receipt_id:receipt,request_id:id,duplicate:false,late:false,...Store.resultAuthority(false),...this.nextQueued(this.freeLanes(claim.subject,claim.worker),id,worker)};
   }
@@ -5157,8 +5170,10 @@ export class Store {
     if(actor==='owner'&&decision==='applied') this.db.prepare("UPDATE apply_reservations SET state='confirmed',resolved_at=? WHERE request_id=? AND state='applying'").run(at,id);
     if(actor==='owner') {
       this.consumeOnce(id,'decide');
-      if(decision==='accepted'||decision==='applied') this.lifecycle(id,'accepted','owner',decision==='applied'?(note?`applied: ${note}`:'applied'):note);
-      else if(decision==='not_useful') this.lifecycle(id,'consumed','owner',note?`rejected: ${note}`:'rejected');
+      if(decision==='accepted'||decision==='applied') {
+        recordDelegatedUse(this.db,id,decision,at);
+        this.lifecycle(id,'accepted','owner',decision==='applied'?(note?`applied: ${note}`:'applied'):note);
+      } else if(decision==='not_useful') this.lifecycle(id,'consumed','owner',note?`rejected: ${note}`:'rejected');
     }
     return {request_id:id,decision,note,at};
   }

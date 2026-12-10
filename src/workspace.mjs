@@ -1455,7 +1455,7 @@ export class Workspace {
     const jobBudget=Object.fromEntries(Object.entries(authorizedBudget).map(([key,value])=>[key,Math.min(value,candidateBudget[key])]));
     return {admitted:true,named,origin,template,ownerAuthorization,preDiff,preDiffError,spec,jobBudget};
   }
-  async check(requestId,claimId,subject,checkId,worker='dot',testFiles,connectionId=undefined,responseMs=undefined) {
+  async check(requestId,claimId,subject,checkId,worker='dot',testFiles,connectionId=undefined,responseMs=undefined,initiatedByFinish=false) {
     const context=this.context(requestId,claimId,subject,false,worker);
     const filtered=isFilteredHostRead(context.a.assignment);
     if(!filtered&&context.a.assignment.execution_scope!=='implementation') this.context(requestId,claimId,subject,true,worker);
@@ -1511,6 +1511,7 @@ export class Workspace {
     });
     // From here every mutation (apply_patch, a second check) is refused until the check ends, so the digest below is of the tree the command starts on.
     this.activeChecks.add(requestId);
+    const finishFacts=initiatedByFinish?{preparation:null,environment:null,host_invoked:false}:null;
     const work=(async()=>{ let scratch=null,hostInvoked=false; try {
       const assertCurrentAuthority=()=>{
         const assignment=this.store.get(requestId),currentClaim=this.store.assertClaim(requestId,claimId,subject,worker);
@@ -1531,11 +1532,23 @@ export class Workspace {
       assertCurrentAuthority();
       const launchRefusal=hostCheckRefusal(this.store.get(requestId).assignment,input.github_repo,checkId,template,excludedPathsAbsent(dir,this.store.get(requestId).assignment));
       if(launchRefusal) throw new Error(launchRefusal);
-      await this.prepareDependencies(dir,input.base_sha);assertCurrentAuthority();
+      const preparationStarted=Date.now();
+      try {
+        const state=await this.prepareDependencies(dir,input.base_sha);
+        if(finishFacts&&state!=='none') finishFacts.preparation={state,duration_ms:Math.max(0,Date.now()-preparationStarted)};
+      } catch(error) {
+        if(finishFacts) finishFacts.preparation={state:'failed',duration_ms:Math.max(0,Date.now()-preparationStarted)};
+        throw error;
+      }
+      assertCurrentAuthority();
       const hosted=await this.runConfined(requestId,dir,spec.argv,{...spec,host_budget:jobBudget,maskPaths:masked.paths,sourceExemptions:masked.sourceExemptions},{checkRunId,repo:input.github_repo,checkId,expectedSpec:template,cancelled:()=>{
         try { assertCurrentAuthority(); return false; } catch { return true; }
       }});
       hostInvoked=!hosted.notStarted;
+      if(finishFacts) {
+        finishFacts.host_invoked=hostInvoked;
+        finishFacts.environment=hosted.dependencies?{lock_sha256:hosted.dependencies.lock_sha256}:null;
+      }
       this.store.recordSandboxStop(checkRunId,'host',{...(hosted.notStarted?{verified:true,reason:'host_supervisor_not_started'}:hosted.stop),receipt_protocol:1});
       assertCurrentAuthority(); // Discard output if authority expired while the host ran.
       const busy=this.recordHostBudgetBusy(hosted,{requestId,claimId,checkId,checkRunId});
@@ -1588,14 +1601,16 @@ export class Workspace {
       const result={id:checkRunId,check_run_id:checkRunId,status:blocker?'failed':'completed',...(blocker?{blocker,error:blocker}:{}),request_id:requestId,claim_id:claimId,check_id:checkId,test_paths:evidence.test_paths,
         phase,exit_code:receipt.exit.code,timed_out:receipt.timedOut,cancelled:receipt.cancelled,output_artifact_id:artifact.artifact_id,
         output_sha256:artifact.sha256,diff_sha256:checkedDiff??diffSha,output_preview:previewHeadTail(redactSecrets(output.toString('utf8')).text),duration_ms:hosted.duration_ms,evidence_ms:evidenceMs,trust:evidence.trust,evidence};
-      const saved=this.recordCheckResult(result,rawCombined,checkedDiff,connectionId);
+      const saved=this.recordCheckResult(result,rawCombined,checkedDiff,connectionId,finishFacts);
       this.reconcileHostStops(requestId);
       return saved;
     } catch(error) {
       if(error.hostInvoked) hostInvoked=true;
+      if(finishFacts) finishFacts.host_invoked=hostInvoked;
       if(!hostInvoked) this.store.recordSandboxStop(checkRunId,'host',{verified:true,reason:'host_not_started',receipt_protocol:1});
       this.store.transaction(()=>{
-        this.store.db.prepare("UPDATE check_jobs SET status='failed',error=?,finished_at=? WHERE id=?").run(error.message,new Date().toISOString(),checkRunId);
+        this.store.db.prepare("UPDATE check_jobs SET status='failed',error=?,finished_at=?,delegated_finish_facts=? WHERE id=?")
+          .run(error.message,new Date().toISOString(),finishFacts?JSON.stringify(finishFacts):null,checkRunId);
         this.store.lifecycle(requestId,'check_failed','system',checkOutcome({id:checkRunId,check_id:checkId,status:'failed'})[1],{claim_id:claimId});
       });
       this.reconcileHostStops(requestId);
@@ -1690,8 +1705,8 @@ export class Workspace {
       const began=Date.now(), replyBudget=deferPending?Math.min(waitMs,CHECK_RESPONSE_MS):waitMs;
       const remaining=()=>Math.max(0,replyBudget-(Date.now()-began));
       const start=checkId=>deferPending
-        ?this.check(requestId,claimId,subject,checkId,worker,undefined,undefined,remaining())
-        :this.check(requestId,claimId,subject,checkId,worker);
+        ?this.check(requestId,claimId,subject,checkId,worker,undefined,undefined,remaining(),true)
+        :this.check(requestId,claimId,subject,checkId,worker,undefined,undefined,undefined,true);
       const settle=async()=>{
         const work=this.checkEffects.get(requestId);
         if(!work||!this.activeChecks.has(requestId)) return;
@@ -1780,14 +1795,14 @@ export class Workspace {
   }
   // Classify original output before redacting metadata and storing the row atomically;
   // preview truncation must not discard skipped-segment metadata.
-  recordCheckResult(result,output,checkedDiff=result.diff_sha256,connectionId=undefined) {
+  recordCheckResult(result,output,checkedDiff=result.diff_sha256,connectionId=undefined,finishFacts=null) {
     const saved=redactOutput(withCheckCoverage(result,output.toString('utf8')));
     this.store.transaction(()=>{
       const grant=this.store.db.prepare('SELECT subject,worker FROM claims WHERE request_id=? AND claim_id=?').get(saved.request_id,saved.claim_id);if(!grant) throw new Error('invalid claim');this.store.assertClaim(saved.request_id,saved.claim_id,grant.subject,grant.worker);const current=this.store.get(saved.request_id);if(current.status!=='claimed'||current.cancelled_at) throw closedWorkspace(current,saved.request_id,saved.claim_id);
       this.store.db.prepare('INSERT INTO check_runs(id,request_id,claim_id,check_id,exit_code,timed_out,output_artifact_id,output_sha256,duration_ms,created_at,diff_sha256,phase,evidence) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)')
         .run(saved.id,saved.request_id,saved.claim_id,saved.check_id,saved.exit_code,Number(saved.timed_out),saved.output_artifact_id,saved.output_sha256,saved.duration_ms,new Date().toISOString(),checkedDiff,saved.phase,JSON.stringify(saved.evidence));
-      this.store.db.prepare('UPDATE check_jobs SET status=?,error=?,output_preview=?,finished_at=? WHERE id=?')
-        .run(saved.status,saved.blocker??null,saved.output_preview,new Date().toISOString(),saved.id);
+      this.store.db.prepare('UPDATE check_jobs SET status=?,error=?,output_preview=?,finished_at=?,delegated_finish_facts=? WHERE id=?')
+        .run(saved.status,saved.blocker??null,saved.output_preview,new Date().toISOString(),finishFacts?JSON.stringify(finishFacts):null,saved.id);
       const [type,reason]=saved.blocker?['check_failed',`check_id=${saved.check_id};check_run_id=${saved.id};blocker=${saved.blocker}${saved.check_summary?';'+saved.check_summary:''}`]:checkOutcome(saved,saved);
       this.store.lifecycle(saved.request_id,type,'system',reason,{claim_id:saved.claim_id});
       if(type==='check_passed'&&connectionId!==undefined)
@@ -1809,16 +1824,19 @@ export class Workspace {
       if(comparison==='changed') changedByJob(file);
       return comparison==='unchanged';
     });
-    const unprepared=resolve=>{try{resolve(dir);return false;}catch(error){return error.code==='dependencies_unprepared';}};
+    let reused=false, prepared=false;
+    const unprepared=resolve=>{try{if(resolve(dir))reused=true;return false;}catch(error){return error.code==='dependencies_unprepared';}};
+    const prepare=async fn=>{await fn(dir);prepared=true;};
     // Workspace manifests and local tarballs are inputs of the prepared tree too: each must equal the pinned base.
     const localFiles=()=>{try{return localInputFiles(fs.readFileSync(path.join(dir,'package-lock.json')));}catch{return [];}};
-    if(unprepared(resolvePreparedNodeModules)&&unchangedFromBase(['package.json','package-lock.json'])&&unchangedFromBase(localFiles())) await prepareNodeModulesInChild(dir);
+    if(unprepared(resolvePreparedNodeModules)&&unchangedFromBase(['package.json','package-lock.json'])&&unchangedFromBase(localFiles())) await prepare(prepareNodeModulesInChild);
     // A pnpm repository: pnpm-lock.yaml, the root and importer manifests must equal the pinned base; pnpm-workspace.yaml may be absent from the base, and then must be absent here.
     const pnpmInputs=()=>{try{return pnpmInputFiles(fs.readFileSync(path.join(dir,'pnpm-lock.yaml')));}catch{return null;}};
     const pnpmFiles=pnpmInputs();
-    if(pnpmFiles&&unprepared(resolvePreparedPnpm)&&unchangedFromBase(pnpmFiles)&&unchangedFromBase(['pnpm-workspace.yaml'],{optional:true})) await preparePnpmInChild(dir);
+    if(pnpmFiles&&unprepared(resolvePreparedPnpm)&&unchangedFromBase(pnpmFiles)&&unchangedFromBase(['pnpm-workspace.yaml'],{optional:true})) await prepare(preparePnpmInChild);
     // go.sum is optional, but absence must agree in the base tree, index, and worktree.
-    if(unprepared(resolvePreparedGoModules)&&unchangedFromBase(['go.mod'])&&unchangedFromBase(['go.sum'],{optional:true})) await prepareGoModulesInChild(dir);
+    if(unprepared(resolvePreparedGoModules)&&unchangedFromBase(['go.mod'])&&unchangedFromBase(['go.sum'],{optional:true})) await prepare(prepareGoModulesInChild);
+    return prepared?'prepared':reused?'reused':'none';
   }
   async runConfined(requestId,dir,command,spec,{cancelled,checkRunId,repo=null,checkId=null,expectedSpec=null}={}) {
     // Policy is rechecked at the only launch boundary; repository metadata
