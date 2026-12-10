@@ -9,7 +9,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { createFirstPartyBuildCache } from '../src/delegated-build-output-cache.mjs';
+import { createFirstPartyBuildCache, firstPartyBuildKey } from '../src/delegated-build-output-cache.mjs';
 
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'ws-prepared-test-')));
 process.env.HOME = path.join(root, 'home'); // the default prepared store lives under HOME
@@ -112,22 +112,24 @@ test('first-party workspace builds depend on source while third-party preparatio
   const sourceFile=path.join(dir,'packages/b/index.js');
   const base={
     repository:'fixture/workspaces',package_id:'packages/b',
-    dependency_sha256:digest(JSON.stringify([depBefore.lock_sha256,depBefore.manifest_sha256,depBefore.workspaces])),
+    dependency_sha256:digest(JSON.stringify([depBefore.lock_sha256,depBefore.manifest_sha256,depBefore.workspaces,depBefore.local_files,depBefore.runtime])),
     recipe_sha256:digest('fixture recipe'),toolchain_sha256:digest('fixture runtime'),environment_sha256:digest('fixture environment')
   };
   let builds=0;
   const prepare=createFirstPartyBuildCache({
-    buildAndSeal:async ({key})=>{
+    verifyInputs:({inputs})=>inputs.source_tree_sha256===digest(fs.readFileSync(sourceFile)),
+    buildAndSeal:async ({key,inputs})=>{
+      assert.equal(inputs.unkeyed,undefined);
       builds++;
       const content=fs.readFileSync(sourceFile,'utf8').toUpperCase();
       const sha256=digest(content),artifact_id='artifact-'+key;
       generated.set(artifact_id,content);
-      return {artifact_id,sha256};
+      return {artifact_id,sha256,build_key:key};
     },
-    verifyArtifact:({artifact_id,sha256})=>generated.has(artifact_id)&&digest(generated.get(artifact_id))===sha256
+    verifyArtifact:({artifact_id,sha256},{key})=>artifact_id==='artifact-'+key&&generated.has(artifact_id)&&digest(generated.get(artifact_id))===sha256
   });
   const inputs=()=>({...base,source_tree_sha256:digest(fs.readFileSync(sourceFile))});
-  const a=await prepare(inputs());
+  const a=await prepare({...inputs(),unkeyed:'must not reach builder'});
   assert.equal(a.state,'rebuilt');
   assert.equal((await prepare(inputs())).state,'reused');
   assert.equal(builds,1);
@@ -145,6 +147,22 @@ test('first-party workspace builds depend on source while third-party preparatio
   generated.set(b.artifact.artifact_id,'corrupt');
   assert.equal((await prepare(inputs())).state,'rebuilt');
   assert.equal(builds,3);
+  const full=inputs(), key=firstPartyBuildKey(full);
+  for(const field of ['source_tree_sha256','dependency_sha256','recipe_sha256','toolchain_sha256','environment_sha256'])
+    assert.notEqual(firstPartyBuildKey({...full,[field]:digest('different '+field)}),key);
+  assert.equal(firstPartyBuildKey(null),null);
+  const foreign=createFirstPartyBuildCache({
+    verifyInputs:()=>true,
+    buildAndSeal:async()=>({artifact_id:'verified-bytes',sha256:digest('bytes'),build_key:digest('different-key')}),
+    verifyArtifact:()=>true
+  });
+  assert.equal((await foreign(full)).state,'not_run','byte integrity without matching build provenance is insufficient');
+  const unauthorized=createFirstPartyBuildCache({
+    verifyInputs:()=>false,
+    buildAndSeal:async()=>{throw new Error('not authorized');},
+    verifyArtifact:()=>true
+  });
+  assert.deepEqual(await unauthorized(full),{state:'not_run',reason:'first_party_build_inputs_unverified'});
 });
 
 const budgets = { cpu_ms: 60000, wall_ms: 90000, memory_bytes: 1024 * 1024 * 1024, processes: 128, disk_write_bytes: 128 * 1024 * 1024, output_bytes: 65536 };
