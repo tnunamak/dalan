@@ -2097,6 +2097,26 @@ registerCase(413, async () => fixture(async f => {
   assert.equal((await bounded(prompt)).result?.stopReason,'end_turn');
 }));
 
+// A bridge that reads a different ACP secret refuses every id, even a fresh one: name the configuration fault, and
+// never call it someone else's work.
+registerCase(415, async () => fixture(async f => {
+  let submits=0;
+  f.hook(async ({url,res,json}) => {
+    if(url.pathname==='/submit'||url.pathname==='/submit-preview') submits++;
+    if(url.pathname!=='/get') return false;
+    json(res,{error:'The original work is unavailable to this requester.',requester_advice:[{code:'owner_access_unavailable'}]},400); return true;
+  });
+  const a=await f.adapter(), sid=(await a.newSession(f.cwd)).sessionId;
+  const result=await bounded(a.prompt(sid,'[dot-decision:review_fresh_secret]\na new offer'));
+  const message=result.error?.message ?? '';
+  assert.match(message,/does not recognize this adapter's owner secret/);
+  assert.match(message,/DOT_ACP_SECRET_FILE/);
+  assert.doesNotMatch(message,/original work is unavailable/i);
+  assert.equal(result.error?.data?.failure_type,'adapter_error',JSON.stringify(result.error));
+  assert.equal(result.error?.data?.failure_type_source,'dot_acp_config');
+  assert.equal(submits,0,'nothing is submitted under a secret the bridge does not recognize');
+}));
+
 registerCase(414, async () => {
   const empty=Buffer.alloc(0);
   const large=Buffer.from('discarded-'+ 'a'.repeat(5000));
