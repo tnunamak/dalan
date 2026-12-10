@@ -1470,7 +1470,7 @@ export class Workspace {
     const jobBudget=Object.fromEntries(Object.entries(authorizedBudget).map(([key,value])=>[key,Math.min(value,candidateBudget[key])]));
     return {admitted:true,named,origin,template,ownerAuthorization,preDiff,preDiffError,spec:ownerAuthorization.spec.first_party_build?{...spec,first_party_build:ownerAuthorization.spec.first_party_build}:spec,jobBudget};
   }
-  async check(requestId,claimId,subject,checkId,worker='dot',testFiles,connectionId=undefined,responseMs=undefined,initiatedByFinish=false) {
+  async check(requestId,claimId,subject,checkId,worker='dot',testFiles,connectionId=undefined,responseMs=undefined,initiatedByFinish=false,finishDiff=null) {
     const context=this.context(requestId,claimId,subject,false,worker);
     const filtered=isFilteredHostRead(context.a.assignment);
     if(!filtered&&context.a.assignment.execution_scope!=='implementation') this.context(requestId,claimId,subject,true,worker);
@@ -1478,7 +1478,10 @@ export class Workspace {
     const execution=this.store.db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(requestId).execution;
     const refuse=reason=>{
       const result=capabilityNotAvailable(execution,reason);
-      this.store.transaction(()=>this.store.lifecycle(requestId,'check_skipped',`worker:${subject}`,`check_id=${checkId};${result.reason}`,{claim_id:claimId}));
+      const exact=initiatedByFinish&&/^[a-f0-9]{64}$/.test(finishDiff??'');
+      const scope=exact?'check-input:'+finishDiff:null;
+      this.store.transaction(()=>this.store.lifecycle(requestId,'check_skipped',`worker:${subject}`,
+        `check_id=${checkId};${result.reason}`,{claim_id:claimId},{scope}));
       return result;
     };
     if(execution!=='host') return refuse();
@@ -1709,12 +1712,13 @@ export class Workspace {
       this.store.transaction(()=>{
         this.store.assertClaim(requestId,claimId,subject,worker);
         const detail=redactOutput(String(reason)).slice(0,200);
+        const scope=/^[a-f0-9]{64}$/.test(diffSha??'')?'check-input:'+diffSha:null;
         // A worker refusal already describes a skipped check unless a later check actually started.
         const recent=this.store.db.prepare("SELECT type,reason FROM lifecycle_events WHERE request_id=? AND claim_id=? AND (type='check_started' OR (type='check_skipped' AND substr(reason,1,9)='check_id=' AND reason NOT LIKE '%;check_busy')) ORDER BY id DESC LIMIT 1").get(requestId,claimId);
         if(recent?.type==='check_skipped') return;
         // A retried finish with a different reason must still be recorded.
         const last=this.store.db.prepare("SELECT reason FROM lifecycle_events WHERE request_id=? AND claim_id=? AND type='check_skipped' AND substr(reason,1,9)<>'check_id=' ORDER BY id DESC LIMIT 1").get(requestId,claimId);
-        if(last?.reason!==detail) this.store.lifecycle(requestId,'check_skipped',`worker:${subject}`,detail,{claim_id:claimId});
+        if(last?.reason!==detail) this.store.lifecycle(requestId,'check_skipped',`worker:${subject}`,detail,{claim_id:claimId},{scope});
       });
       return null;
     };
@@ -1723,8 +1727,8 @@ export class Workspace {
       const began=Date.now(), replyBudget=deferPending?Math.min(waitMs,CHECK_RESPONSE_MS):waitMs;
       const remaining=()=>Math.max(0,replyBudget-(Date.now()-began));
       const start=checkId=>deferPending
-        ?this.check(requestId,claimId,subject,checkId,worker,undefined,undefined,remaining(),true)
-        :this.check(requestId,claimId,subject,checkId,worker,undefined,undefined,undefined,true);
+        ?this.check(requestId,claimId,subject,checkId,worker,undefined,undefined,remaining(),true,diffSha)
+        :this.check(requestId,claimId,subject,checkId,worker,undefined,undefined,undefined,true,diffSha);
       const settle=async()=>{
         const work=this.checkEffects.get(requestId);
         if(!work||!this.activeChecks.has(requestId)) return;
@@ -1928,7 +1932,7 @@ export class Workspace {
       const matches=check.status!=='busy'&&diff.sha256!==null&&(check.evidence?check.evidence.input_diff_sha256:check.diff_sha256)===diff.sha256;
       return {...check,id:check.check_run_id,applies_to_current_diff:matches,matches_current_diff:matches};
     });
-    const checks_skipped=this.store.db.prepare("SELECT reason,at FROM lifecycle_events WHERE request_id=? AND claim_id=? AND type='check_skipped' ORDER BY id").all(requestId,claimId).map(({reason,at})=>({reason:redactOutput(String(reason).replace(/^check_id=[^;]*;/,'')).slice(0,200),at}));
+    const checks_skipped=this.store.db.prepare("SELECT reason,at FROM lifecycle_events WHERE request_id=? AND claim_id=? AND type='check_skipped' ORDER BY id").all(requestId,claimId).map(({reason,at})=>({reason:redactOutput(String(reason).replace(/^(?:diff_sha256=[a-f0-9]{64};)?(?:check_id=[^;]*;)?/,'')).slice(0,200),at}));
     // A read-only job's excluded files stay out of the diff it is shown, as read_file keeps them out of reach.
     const shown=a.assignment.execution_scope==='implementation'?{text:diff.patch,withheld:false}:withoutExcludedSections(diff.patch,a.assignment.scope_excluded,diff.omissions,diff.paths);
     let display=redactSecrets(shown.text).text;

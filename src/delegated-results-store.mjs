@@ -72,10 +72,17 @@ function bridgeVerificationFacts(db, requestId, receipt, finalDiff) {
   const latest=new Map();
   for(const attempt of attempts) if(!latest.has(attempt.check_id)) latest.set(attempt.check_id,attempt);
   const stamp='diff_sha256='+finalDiff+';';
-  const skipped=db.prepare(`SELECT reason FROM lifecycle_events WHERE request_id=? AND claim_id=?
-    AND type='check_skipped' AND actor='system' AND substr(reason,1,?)=? ORDER BY id DESC`)
-    .all(requestId,identity.claim_id,stamp.length,stamp).map(row=>row.reason.slice(stamp.length))
-    .filter(reason=>!latest.has(/^check_id=([^;]+);/.exec(reason)?.[1]));
+  const skippedByCheck=new Map();
+  const skips=db.prepare(`SELECT reason FROM lifecycle_events WHERE request_id=? AND claim_id=?
+    AND type='check_skipped' AND (scope=? OR (actor='system' AND substr(reason,1,?)=?)) ORDER BY id DESC`)
+    .all(requestId,identity.claim_id,'check-input:'+finalDiff,stamp.length,stamp);
+  for(const row of skips) {
+    // Historical reports may have embedded the digest; new events preserve their reason.
+    const reason=row.reason.startsWith(stamp)?row.reason.slice(stamp.length):row.reason;
+    const id=/^check_id=([^;]+);/.exec(reason)?.[1]??null;
+    if(!latest.has(id)&&!skippedByCheck.has(id)) skippedByCheck.set(id,reason);
+  }
+  const skipped=[...skippedByCheck.values()];
   // Bare worker_runs do not bind an input diff; matching check_job rows
   // can still describe worker-only evidence without counting it as E5.
   return {execution:identity.execution,checks:[...latest.values()],skipped};
