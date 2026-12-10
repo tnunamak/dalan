@@ -1156,8 +1156,10 @@ async function main() {
       if(args.includes('--go')) result=prepareGoModules(source,{replaceInvalid});
       else if(args.includes('--pnpm')||(has('pnpm-lock.yaml')&&!has('package-lock.json'))) result=preparePnpm(source,{replaceInvalid});
       else result=prepareNodeModules(source,{replaceInvalid});
-      // Keep the shared store that was just written bounded: the newest entries stay, and nothing under a day old is touched.
-      try { if(args.includes('--go')) pruneGoStore({}); else pruneNodeStore({}); } catch {}
+      // A bridge-managed child leaves pruning to its parent, which knows the live checks.
+      if(process.env.DALAN_INTERNAL_BRIDGE_PREPARE!=='1') {
+        try { if(args.includes('--go')) pruneGoStore({}); else pruneNodeStore({}); } catch {}
+      }
       break;
     }
     case 'doctor': {

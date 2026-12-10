@@ -65,7 +65,7 @@ try {
     assert.equal(hosted.stop.verified,false,'a contention message is not stop evidence');
     const db=new DatabaseSync(':memory:');
     t.after(()=>db.close());
-    db.exec(`CREATE TABLE check_jobs(id TEXT PRIMARY KEY,request_id TEXT,claim_id TEXT,check_id TEXT,status TEXT,error TEXT,finished_at TEXT);
+    db.exec(`CREATE TABLE check_jobs(id TEXT PRIMARY KEY,request_id TEXT,claim_id TEXT,check_id TEXT,status TEXT,error TEXT,finished_at TEXT,delegated_finish_facts TEXT);
       CREATE TABLE lifecycle_events(type TEXT,reason TEXT); CREATE TABLE check_runs(id TEXT);
       INSERT INTO check_jobs(id,request_id,claim_id,check_id,status) VALUES('fixture-check','fixture-request','fixture-claim','default','running');
       INSERT INTO lifecycle_events(type) VALUES('check_started');`);
@@ -97,7 +97,7 @@ try {
   await test('automatic finish defers busy and retries only the automatic run bound to this claim and diff', async t => {
     const db=new DatabaseSync(':memory:');
     t.after(()=>db.close());
-    db.exec(`CREATE TABLE check_jobs(id TEXT PRIMARY KEY,request_id TEXT,claim_id TEXT,check_id TEXT,diff_sha256 TEXT,status TEXT,error TEXT,finished_at TEXT,started_at TEXT);
+    db.exec(`CREATE TABLE check_jobs(id TEXT PRIMARY KEY,request_id TEXT,claim_id TEXT,check_id TEXT,diff_sha256 TEXT,status TEXT,error TEXT,finished_at TEXT,started_at TEXT,delegated_finish_facts TEXT);
       CREATE TABLE check_runs(id TEXT,phase TEXT); CREATE TABLE lifecycle_events(id INTEGER PRIMARY KEY,request_id TEXT,claim_id TEXT,type TEXT,reason TEXT);`);
     const request='fixture-request',claim='fixture-claim',checkId='default',diff='fixture-diff';
     const store={db,transaction:fn=>fn(),assertClaim:()=>{},

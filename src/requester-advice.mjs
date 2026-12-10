@@ -14,8 +14,8 @@ const facts = new Map(Object.entries({
   undeclared_path:['admission','The brief references a path outside its declared scope.','Remove the reference or declare the permitted path explicitly.'],
   contradictory_scope:['admission','The scope declarations disagree.','Use one consistent set of permitted paths.'],
   diff_outside_scope:['admission','The patch extends beyond the declared scope.','Limit the patch to the permitted scope. New files the job may add must be listed in output_paths; for a review, pin the head with inputs head_sha and scope the files the head changes that exist at the head.'],
-  sensitive_path:['admission','A path is not permitted in the submission.','Remove the excluded path and its content from the assignment.'],
-  sensitive_path_hard:['admission','A path is not permitted in the submission.','Remove the excluded path and its content from the assignment.'],
+  sensitive_path:['admission','A path is not permitted in the submission.','Narrow scope_paths and the brief to permitted files. Use exclusion only for a supported read-only review.'],
+  sensitive_path_hard:['admission','The submission includes a hard-excluded sensitive path.','Remove the protected path and its contents from scope_paths and the brief. Use explicit permitted paths.'],
   secret_content:['admission','The submission was refused by the sensitive-content check.','Remove credential material and use an authorized reference.'],
   authority_claim:['admission','The assignment text does not establish the requested authority.','Remove the authority claim and use the existing owner-approved route.'],
   scope_too_wide:['admission','The repository scope is too broad.','Narrow it to the files needed for the result.'],
@@ -141,6 +141,12 @@ export function requesterErrorFields(error,{mutationSent=false, action}={}) {
   // not uncertain, even when it names no reason this requester knows.
   const declined=error?.kind==='http'&&[400,409,422].includes(error.http_status)&&error.request_certainty==='declined';
   if(declined) {
+    // Some native HTTP refusals keep a typed admission code but carry no reasons array.
+    // Only trust an existing closed admission code; never mirror the raw backend detail.
+    const typed=[error.cause_code,error.code].map(adviceFor).find(item=>item?.stage==='admission');
+    if(typed) return {code:'owner_request_refused',cause_code:typed.code,request_certainty:'declined',
+      ...(typed.code==='sensitive_path'||typed.code==='sensitive_path_hard'?{field:'scope_paths'}:{}),
+      error:typed.cause,requester_advice:[typed]};
     const item=adviceFor('owner_request_refused');
     return {code:item.code,cause_code:item.code,request_certainty:'declined',error:item.cause,requester_advice:[item]};
   }

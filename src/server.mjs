@@ -2880,12 +2880,13 @@ const adminServer=http.createServer(async(req,res)=>{
       if(url.pathname==='/connect/add-client'&&req.method==='POST') return json(res,200,ops.addClient({redirectUri:body.redirect_uri,...(body.name!==undefined?{name:body.name}:{})}));
       if(url.pathname==='/connect/clients'&&req.method==='GET') return json(res,200,ops.clients());
       if(url.pathname==='/connect/remove-client'&&req.method==='POST') return json(res,200,ops.removeClient({clientId:body.client_id}));
+      if(url.pathname==='/connect/cleanup-self-check'&&req.method==='POST') return json(res,200,ops.cleanupSelfCheckClient(body.client_id));
       if(url.pathname==='/connect/start'&&req.method==='POST') return json(res,200,ops.start({worker:body.worker,...(body.minutes!==undefined?{minutes:body.minutes}:{})}));
       if(url.pathname==='/connect/reset'&&req.method==='POST') return json(res,200,ops.reset());
       if(url.pathname==='/connect/stop'&&req.method==='POST') return json(res,200,ops.stop());
       if(url.pathname==='/connect/pending'&&req.method==='GET') return json(res,200,ops.pending());
       if(url.pathname==='/connect/approve'&&req.method==='POST') {
-        const approval=await ops.approve({code:body.code,worker:body.worker,replace:body.replace===true?true:body.replace===undefined?false:body.replace,confirm_redirect:body.confirm_redirect});
+        const approval=await ops.approve({code:body.code,worker:body.worker,replace:body.replace===true?true:body.replace===undefined?false:body.replace,confirm_redirect:body.confirm_redirect,expectedClientId:body.expected_client_id});
         try {ensureWorkerRelationship(store.db,approval.worker);}
         catch(error) {
           try {log({kind:'connection_relationship_enrollment_failed',worker:approval.worker,connection_id:approval.connection_id,reason:safeDiagnostic(error?.message)});}
@@ -2895,7 +2896,7 @@ const adminServer=http.createServer(async(req,res)=>{
         return json(res,200,approval);
       }
       if(url.pathname==='/connect/list'&&req.method==='GET') return json(res,200,ops.list());
-      if(url.pathname==='/connect/revoke'&&req.method==='POST') return json(res,200,ops.revoke({worker:body.worker}));
+      if(url.pathname==='/connect/revoke'&&req.method==='POST') return json(res,200,ops.revoke({worker:body.worker,expectedClientId:body.expected_client_id}));
       if(url.pathname==='/connect/signal-token'&&req.method==='POST') return json(res,200,signal.tokenUrl({worker:body.worker,rotate:body.rotate===true}));
       if(url.pathname==='/connect/allow-callback'&&req.method==='POST') return json(res,200,ops.allowCallback({pattern:body.pattern}));
       return json(res,404,{error:'not found'});

@@ -204,8 +204,12 @@ export class Deadman {
     if (!episode || !this.publisher) return;
     if (episode.initial_state === 'pending' && now >= episode.next_attempt_at) {
       const result = await this.#publish(episode.id, 'initial', episode.initial_publication_id, 'Dalan host heartbeat missed', 'The external dot-deadman monitor has not received a timely health heartbeat. Check the bridge host and network.');
-      if (result.state === 'sent') this.db.prepare("UPDATE episodes SET initial_state='sent',initial_sent_at=?,reminder_state='waiting',last_error=NULL WHERE id=? AND initial_state='sending'").run(now, episode.id);
-      else if (result.state === 'safe_failure') this.db.prepare("UPDATE episodes SET initial_state='pending',next_attempt_at=?,last_error=? WHERE id=? AND initial_state='sending'").run(now + this.config.retryMs, result.reason, episode.id);
+      if (result.state === 'sent') this.db.prepare(`UPDATE episodes SET initial_state='sent',initial_sent_at=?,
+        reminder_state=CASE WHEN closed_at IS NULL THEN 'waiting' ELSE 'suppressed_recovered' END,
+        last_error=NULL WHERE id=? AND initial_state='sending'`).run(now, episode.id);
+      else if (result.state === 'safe_failure') this.db.prepare(`UPDATE episodes SET
+        initial_state=CASE WHEN closed_at IS NULL THEN 'pending' ELSE 'suppressed_recovered' END,
+        next_attempt_at=?,last_error=? WHERE id=? AND initial_state='sending'`).run(now + this.config.retryMs, result.reason, episode.id);
       else if (result.state === 'configuration_error') this.db.prepare("UPDATE episodes SET initial_state='configuration_error',last_error=? WHERE id=? AND initial_state='sending'").run(result.reason, episode.id);
       else this.db.prepare("UPDATE episodes SET initial_state='uncertain',uncertain_at=?,last_error='publisher outcome uncertain' WHERE id=? AND initial_state='sending'").run(now, episode.id);
       return;
@@ -214,7 +218,9 @@ export class Deadman {
     if (fresh.initial_state === 'sent' && fresh.reminder_state === 'waiting' && now >= fresh.next_attempt_at && now - fresh.initial_sent_at >= this.config.reminderMs) {
       const result = await this.#publish(episode.id, 'reminder', fresh.reminder_publication_id, 'Dalan still unreachable', 'The Dalan heartbeat is still unresolved two hours after the initial alert.');
       if (result.state === 'sent') this.db.prepare("UPDATE episodes SET reminder_state='sent',last_error=NULL WHERE id=? AND reminder_state='sending'").run(episode.id);
-      else if (result.state === 'safe_failure') this.db.prepare("UPDATE episodes SET reminder_state='waiting',next_attempt_at=?,last_error=? WHERE id=? AND reminder_state='sending'").run(now + this.config.retryMs, result.reason, episode.id);
+      else if (result.state === 'safe_failure') this.db.prepare(`UPDATE episodes SET
+        reminder_state=CASE WHEN closed_at IS NULL THEN 'waiting' ELSE 'suppressed_recovered' END,
+        next_attempt_at=?,last_error=? WHERE id=? AND reminder_state='sending'`).run(now + this.config.retryMs, result.reason, episode.id);
       else if (result.state === 'configuration_error') this.db.prepare("UPDATE episodes SET reminder_state='configuration_error',last_error=? WHERE id=? AND reminder_state='sending'").run(result.reason, episode.id);
       else this.db.prepare("UPDATE episodes SET reminder_state='uncertain',uncertain_at=?,last_error='publisher reminder outcome uncertain' WHERE id=? AND reminder_state='sending'").run(now, episode.id);
     }

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { deriveResultFields, projectLegacyResult } from '../src/delegated-result-fields.mjs';
+import { verifyMaterializedCandidate } from '../src/delegated-candidate-verifier.mjs';
 
 const candidateDigest = 'a'.repeat(64);
 const plan = Object.freeze({ id: 'owner-plan', version: 7, checks: Object.freeze(['unit', 'integration']) });
@@ -117,4 +118,98 @@ test('new outcome and unapplied result facts are additive and do not imply landi
   assert.deepEqual(facts.not_applied, [{ result_id: 'one', reason: 'scope_denied' }, { result_id: 'three', reason: 'not_observed' }]);
   assert.deepEqual(facts.landing, { state: 'not_requested' });
   assert.deepEqual(facts.verification.acceptance, []);
+});
+
+const materialized = Object.freeze({
+  request_id: 'request', report_id: 'report', base_sha: 'a'.repeat(40),
+  patch_sha256: 'b'.repeat(64), tree_digest: 'c'.repeat(64), materialized_path: '/owner/sealed/fixture'
+});
+const frozen = Object.freeze({
+  plan: Object.freeze({ id: 'frozen', version: 2, checks: Object.freeze(['unit', 'integration']) }),
+  acceptance: Object.freeze(['acceptance'])
+});
+
+const verifyFixture = async ({ exits = {}, permissions = {}, digests = [], ...overrides } = {}) => {
+  const started = [];
+  const result = await verifyMaterializedCandidate({
+    frozen, candidate: materialized,
+    stillPermitted: async checkId => permissions[checkId] ?? true,
+    readTreeDigest: async seal => {
+      assert.equal(seal.materialized_path, materialized.materialized_path);
+      return digests.length ? digests.shift() : materialized.tree_digest;
+    },
+    runCheck: async args => {
+      started.push(args);
+      assert.equal(args.materialized_path, materialized.materialized_path);
+      return Object.hasOwn(exits, args.check_id) ? exits[args.check_id] : {state: 'exited', exit_code: 0};
+    },
+    ...overrides
+  });
+  return { ...result, started };
+};
+
+test('materialized verification does not count a green shard as the whole owner plan', async () => {
+  const {verification, receipts} = await verifyFixture({ exits: { integration: {state: 'timeout'} } });
+  assert.equal(verification.state, 'not_run');
+  assert.equal(verification.checks[0].state, 'passed');
+  assert.equal(verification.checks[1].state, 'not_run');
+  assert.equal(receipts[1].exit_code, null);
+});
+
+test('mandatory acceptance is reported separately and a measured nonzero exit fails verification', async () => {
+  const {verification} = await verifyFixture({ exits: { acceptance: {state: 'exited', exit_code: 3} } });
+  assert.deepEqual(verification.checks.map(check => check.state), ['passed', 'passed']);
+  assert.equal(verification.acceptance[0].check_id, 'acceptance');
+  assert.equal(verification.acceptance[0].state, 'failed');
+  assert.equal(verification.state, 'failed');
+});
+
+test('a changed materialization invalidates a green exit and prevents later invocations', async () => {
+  const changed = 'd'.repeat(64);
+  const {verification, receipts, started} = await verifyFixture({ digests: [materialized.tree_digest, changed] });
+  assert.equal(verification.state, 'not_run');
+  assert.equal(verification.reason, 'candidate_changed');
+  assert.equal(verification.checks[0].reason, 'candidate_changed');
+  assert.equal(verification.checks[1].reason, 'candidate_changed');
+  assert.deepEqual(started.map(run => run.check_id), ['unit']);
+  assert.deepEqual(receipts.map(row => [row.exit_code, row.start_tree_digest, row.end_tree_digest]),
+    [[0, materialized.tree_digest, changed]]);
+});
+
+test('a withdrawn owner check is never invoked and is not replaced by a weaker plan', async () => {
+  const {verification, started} = await verifyFixture({ permissions: { integration: false } });
+  assert.equal(verification.state, 'not_run');
+  assert.deepEqual(verification.checks[1], {
+    check_id: 'integration', state: 'not_run', reason: 'permission_withdrawn',
+    check_run_id: null, receipt_ids: []
+  });
+  assert.deepEqual(started.map(run => run.check_id), ['unit', 'acceptance']);
+});
+
+test('all required check receipts bind the exact materialization and a check listed twice runs once', async () => {
+  const {verification, receipts, started} = await verifyFixture({
+    frozen: {...frozen, acceptance: ['integration', 'acceptance']}
+  });
+  assert.equal(verification.state, 'passed');
+  assert.equal(receipts.length, 3);
+  assert.deepEqual(receipts.map(row => row.check_id), ['unit', 'integration', 'acceptance']);
+  assert.equal(new Set(receipts.map(row => row.run_id)).size, 3);
+  assert.equal(verification.acceptance[0].check_run_id, verification.checks[1].check_run_id);
+  for (const [index, row] of receipts.entries()) {
+    assert.equal(row.request_id, materialized.request_id);
+    assert.equal(row.report_id, materialized.report_id);
+    assert.equal(row.run_id, started[index].run_id);
+    assert.deepEqual([row.plan_id, row.plan_version, row.exit_code], ['frozen', 2, 0]);
+    assert.equal(row.start_tree_digest, materialized.tree_digest);
+    assert.equal(row.end_tree_digest, materialized.tree_digest);
+  }
+});
+
+test('a damaged requirements record or missing tree identity never starts verification', async () => {
+  const missing = await verifyFixture({ frozen: { plan: frozen.plan } });
+  assert.equal(missing.verification.reason, 'owner_requirements_invalid');
+  assert.deepEqual(missing.started, []);
+  const unmeasured = await verifyFixture({ digests: [null] });
+  assert.equal(unmeasured.verification.reason, 'candidate_digest_unavailable');
+  assert.deepEqual(unmeasured.started, []);
 });
