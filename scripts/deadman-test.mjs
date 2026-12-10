@@ -125,6 +125,32 @@ try {
   assert.equal(flapNotices.length, 1, 'flap does not duplicate initial alert');
   await m.close();
 
+  // Two processes can observe the same episode while the first publisher still waits for a reply.
+  let enteredPublish, releasePublish;
+  const entered=new Promise(resolve=>{enteredPublish=resolve;});
+  const delayed=new Promise(resolve=>{releasePublish=resolve;});
+  const delayedMonitor=monitor('late-publish-closed.sqlite',async()=>{enteredPublish();return delayed;});
+  const recoveryMonitor=monitor('late-publish-closed.sqlite',async()=>assert.fail('a closed episode cannot send a reminder'));
+  const publishing=tick(delayedMonitor,5*minute+1);
+  await entered;
+  try {
+    await heartbeat(recoveryMonitor);
+    await recoverSteadily(recoveryMonitor);
+    advance(minute);
+    await heartbeat(recoveryMonitor);
+    assert.equal(recoveryMonitor.status().active_episode_id,null);
+    releasePublish({accepted:true});
+    await publishing;
+    const closed=delayedMonitor.status().episodes[0];
+    assert.equal(closed.initial_state,'sent','keep evidence of the actual late publication');
+    assert.equal(closed.reminder_state,'suppressed_recovered','late publication must not reopen reminder work');
+  } finally {
+    releasePublish({accepted:true});
+    await publishing;
+    await delayedMonitor.close();
+    await recoveryMonitor.close();
+  }
+
   m = monitor('late-heartbeat.sqlite', async () => ({ accepted: true }));
   await tick(m, 5 * minute + 1);
   await heartbeat(m);

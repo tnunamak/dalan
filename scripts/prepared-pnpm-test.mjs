@@ -485,9 +485,10 @@ test('a pinned checkout prepares in a child; changed pnpm inputs name the first 
   // --version with the pinned version and records every call, passing anything else
   // to the real pnpm found before the shim was added.
   const realPnpm = process.env.PATH.split(path.delimiter).map(part => path.join(part, 'pnpm')).find(candidate => { try { fs.accessSync(candidate, fs.constants.X_OK); return true; } catch { return false; } });
-  const shimBin = path.join(root, 'pinned-pnpm-bin'), shimLog = path.join(root, 'pinned-pnpm.log');
+  const shimBin = path.join(root, 'pinned-pnpm-bin'), shimLog = path.join(root, "pinned-pnpm's.log");
   fs.mkdirSync(shimBin, { recursive: true });
-  fs.writeFileSync(path.join(shimBin, 'pnpm'), `#!/bin/sh\necho "ARGS $*" >> '${shimLog}'\nif [ "$1" = "--version" ]; then echo ${pnpmVersion}; exit 0; fi\n${realPnpm ? `exec '${realPnpm}' "$@"` : `echo "no host pnpm for $*" >&2; exit 1`}\n`);
+  const shellWord = value => "'" + value.replaceAll("'", "'\\''") + "'";
+  fs.writeFileSync(path.join(shimBin, 'pnpm'), `#!/bin/sh\necho "ARGS $*" >> ${shellWord(shimLog)}\nif [ "$1" = "--version" ]; then echo ${pnpmVersion}; exit 0; fi\n${realPnpm ? `exec ${shellWord(realPnpm)} "$@"` : `echo "no host pnpm for $*" >&2; exit 1`}\n`);
   fs.chmodSync(path.join(shimBin, 'pnpm'), 0o755);
   process.env.PATH = `${shimBin}${path.delimiter}${process.env.PATH}`;
   try {
