@@ -264,6 +264,28 @@ try {
       s.db.close();
       pass('partial CHECK upgrades accept every lifecycleTypes member');
     }
+    // (4) A database already past the control step whose table lacks a type added later (work_started, the live 0.9.63
+    // shape) is widened on open, so a handed job's first progress records its start instead of failing.
+    {
+      const { path, raw, version } = oldShape('late-type', { types: lifecycleTypes.filter(t => t !== 'work_started'), extraColumn: ', scope TEXT, outcome TEXT', rows: 2 });
+      raw.exec(`PRAGMA user_version=${version}`);
+      assert.throws(() => raw.exec("INSERT INTO lifecycle_events(request_id,type,at,actor,source) VALUES('x','work_started','t','a','live')"), /CHECK constraint failed/, 'the late-type table rejects work_started');
+      raw.close();
+      const s = new Store(path);
+      assert.ok(lifecycleTypes.every(t => s.db.prepare("SELECT sql FROM sqlite_master WHERE name='lifecycle_events'").get().sql.includes(`'${t}'`)), 'the reopened table lists every type');
+      assert.equal(s.db.prepare("SELECT count(*) n FROM lifecycle_events WHERE request_id='req_edge'").get().n, 2, 'existing events survive');
+      s.submit(payload('req_handed'), { mode: 'none' }, null, 'owner');
+      const handed = s.claim('req_handed', 'dot', 'subject_h', 6, null, 'dot', 'handoff-late-type', 600000, null, null, null, null, 90000);
+      assert.equal(s.handoffAwaitingStart(s.db.prepare("SELECT * FROM claims WHERE request_id='req_handed'").get()), true, 'the handed claim waits for its start');
+      s.progress('req_handed', handed.claim_id, 'Starting the handed job.', 'subject_h', false, 'dot');
+      assert.equal(s.handoffAwaitingStart(s.db.prepare("SELECT * FROM claims WHERE request_id='req_handed'").get()), false, 'progress started the handed job');
+      assert.equal(events(s, 'req_handed', 'work_started').length, 1, 'the start is recorded as work_started');
+      s.db.close();
+      const again = new Store(path);
+      assert.equal(again.db.prepare('PRAGMA user_version').get().user_version, version, 'reopening a current table changes nothing');
+      again.db.close();
+      pass('a table missing a later lifecycle type is widened on open, and a handed job starts on its first progress');
+    }
   }
 } finally {
   rmSync(dir, { recursive: true, force: true });
