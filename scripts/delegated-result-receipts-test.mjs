@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
@@ -9,7 +9,6 @@ import { Store } from '../src/store.mjs';
 import { Workspace } from '../src/workspace.mjs';
 import { gitEnv } from '../src/git-env.mjs';
 import { FINISH_MATERIALIZATION, materializeDelegatedCandidate, materializeDelegatedCandidateInWorker, recheckDelegatedCandidate, removeDelegatedCandidate } from '../src/delegated-materialized-candidate.mjs';
-import { Workspace } from '../src/workspace.mjs';
 import { readPrivateMaterializedCandidate } from '../src/delegated-results-store.mjs';
 
 const subject='fixture-subject', worker='dot', sha='a'.repeat(64), lock='b'.repeat(64);
@@ -175,7 +174,7 @@ test('schema 79 upgrade preserves preexisting results, receipts are not invented
   assert.equal(receipts(f.store,id),undefined);
 });
 
-function materializationFixture(t) {
+function materializationFixture(t,{links=false}={}) {
   const scratch=mkdtempSync(join(tmpdir(),'dalan-materialization-'));
   const mirror=join(scratch,'local-repo'), root=join(scratch,'private'), workerWorkspace=join(scratch,'working');
   for(const directory of [mirror,root,workerWorkspace]) mkdirSync(directory,{mode:0o700});
@@ -185,6 +184,14 @@ function materializationFixture(t) {
   writeFileSync(join(mirror,'example.txt'),'before\n');
   git(mirror,'add','--','example.txt');
   git(mirror,'-c','user.name=Fixture','-c','user.email=fixture@invalid','commit','--quiet','-m','base');
+  let gitlink;
+  if(links) {
+    gitlink=git(mirror,'rev-parse','HEAD');
+    symlinkSync('missing-target',join(mirror,'link'));
+    git(mirror,'add','--','link');
+    git(mirror,'update-index','--add','--cacheinfo','160000,'+gitlink+',submodule');
+    git(mirror,'-c','user.name=Fixture','-c','user.email=fixture@invalid','commit','--quiet','-m','base with links');
+  }
   const base_sha=git(mirror,'rev-parse','HEAD');
   writeFileSync(join(mirror,'example.txt'),'after\n');
   git(mirror,'add','--','example.txt');
@@ -193,7 +200,7 @@ function materializationFixture(t) {
   writeFileSync(join(workerWorkspace,'example.txt'),'worker\n');
   const request={root,mirror,workerWorkspace,request_id:'fixture',report_id:'report_fixture',base_sha,patch,
     patch_sha256:createHash('sha256').update(patch).digest('hex')};
-  return {root,workerWorkspace,expectedTree,request};
+  return {root,workerWorkspace,expectedTree,request,git,gitlink};
 }
 
 test('the sealed patch materializes on its pinned base independently of subsequent worker edits',t=>{
@@ -287,4 +294,55 @@ test('materialization cannot start without a matching durable report receipt',as
   assert.equal(await missing,null);
   assert.equal(launched,false);
   assert.equal(store.db.prepare('SELECT count(*) n FROM artifacts WHERE request_id=?').get(id).n,0);
+});
+
+test('the seal rejects exact Git metadata and tree changes before interpreting config',t=>{
+  const {root,request}=materializationFixture(t);
+  const {candidate}=materializeDelegatedCandidate(request);
+  assert.ok(candidate);
+  for(const name of ['config','index','HEAD']) {
+    const file=join(candidate.materialized_path,'.git',name), before=readFileSync(file);
+    writeFileSync(file,Buffer.concat([before,Buffer.from('\n')]));
+    assert.equal(recheckDelegatedCandidate(root,candidate).ok,false,name);
+    writeFileSync(file,before);
+    assert.equal(recheckDelegatedCandidate(root,candidate).ok,true,name);
+  }
+  assert.equal(recheckDelegatedCandidate(root,{...candidate,git_tree:'0'.repeat(40)}).ok,false);
+});
+
+test('raw symlinks and gitlinks are sealed without following or initializing them',t=>{
+  const {root,request,expectedTree,git,gitlink}=materializationFixture(t,{links:true});
+  const {candidate,reason}=materializeDelegatedCandidate(request);
+  assert.equal(reason,null);
+  assert.equal(candidate.git_tree,expectedTree);
+  const link=join(candidate.materialized_path,'link');
+  assert.equal(readlinkSync(link),'missing-target');
+  assert.deepEqual(readdirSync(join(candidate.materialized_path,'submodule')),[]);
+  assert.equal(recheckDelegatedCandidate(root,candidate).ok,true);
+  git(candidate.materialized_path,'update-index','--cacheinfo','160000,'+request.base_sha+',submodule');
+  assert.equal(recheckDelegatedCandidate(root,candidate).ok,false);
+  git(candidate.materialized_path,'update-index','--cacheinfo','160000,'+gitlink+',submodule');
+  // A real Git command can also rewrite index cache metadata. Make a fresh
+  // candidate to independently test only the symlink bytes.
+  const fresh=materializeDelegatedCandidate(request).candidate;
+  const otherLink=join(fresh.materialized_path,'link');
+  unlinkSync(otherLink);
+  symlinkSync('another-target',otherLink);
+  assert.equal(recheckDelegatedCandidate(root,fresh).ok,false);
+});
+
+test('a renameable root ancestor, overlapping mirror, or missing cleanup root fails closed',t=>{
+  const {root,request}=materializationFixture(t);
+  const other=join(root,'embedded-mirror');
+  mkdirSync(other,{mode:0o700});
+  assert.equal(materializeDelegatedCandidate({...request,mirror:other}).reason,'candidate_root_not_private');
+  const shared=join(root,'..','shared'), nested=join(shared,'nested');
+  mkdirSync(shared,{mode:0o777});
+  chmodSync(shared,0o777);
+  mkdirSync(nested,{mode:0o700});
+  assert.equal(materializeDelegatedCandidate({...request,root:nested}).candidate,null);
+  const {candidate}=materializeDelegatedCandidate(request);
+  assert.equal(removeDelegatedCandidate(join(root,'missing'),candidate),false);
+  assert.equal(removeDelegatedCandidate(root,candidate),true);
+  assert.equal(removeDelegatedCandidate(root,candidate),true);
 });

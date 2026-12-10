@@ -9,7 +9,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { createFirstPartyBuildCache } from '../src/delegated-build-output-cache.mjs';
+import { createFirstPartyBuildCache, firstPartyBuildKey } from '../src/delegated-build-output-cache.mjs';
 
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'ws-prepared-test-')));
 process.env.HOME = path.join(root, 'home'); // the default prepared store lives under HOME
@@ -17,6 +17,7 @@ fs.mkdirSync(process.env.HOME, { recursive: true, mode: 0o700 });
 const thaw = dir => { try { const st = fs.lstatSync(dir); if (!st.isDirectory() || st.isSymbolicLink()) return; fs.chmodSync(dir, 0o700); for (const name of fs.readdirSync(dir)) thaw(path.join(dir, name)); } catch {} };
 process.on('exit', () => { thaw(root); fs.rmSync(root, { recursive: true, force: true }); });
 const { npmCliPath, prepareNodeModules, resolvePreparedNodeModules, addScratchMountpoints, unsupportedDependencies, localInputFiles } = await import('../src/prepared-node-modules.mjs');
+const { rememberBridgePreparation, pruneBridgePreparedStore } = await import('../src/bridge-prepared-retention.mjs');
 const { runHostBudget } = await import('../src/host-budget.mjs');
 const linux = process.platform === 'linux';
 const npm = (cwd, ...args) => { const r = spawnSync(process.execPath, [npmCliPath(), ...args], { cwd, encoding: 'utf8', env: { ...process.env, npm_config_offline: 'true', npm_config_cache: path.join(root, 'npm-cache') } }); if (r.status !== 0) throw new Error(r.stderr || r.stdout); };
@@ -111,22 +112,24 @@ test('first-party workspace builds depend on source while third-party preparatio
   const sourceFile=path.join(dir,'packages/b/index.js');
   const base={
     repository:'fixture/workspaces',package_id:'packages/b',
-    dependency_sha256:digest(JSON.stringify([depBefore.lock_sha256,depBefore.manifest_sha256,depBefore.workspaces])),
+    dependency_sha256:digest(JSON.stringify([depBefore.lock_sha256,depBefore.manifest_sha256,depBefore.workspaces,depBefore.local_files,depBefore.runtime])),
     recipe_sha256:digest('fixture recipe'),toolchain_sha256:digest('fixture runtime'),environment_sha256:digest('fixture environment')
   };
   let builds=0;
   const prepare=createFirstPartyBuildCache({
-    buildAndSeal:async ({key})=>{
+    verifyInputs:({inputs})=>inputs.source_tree_sha256===digest(fs.readFileSync(sourceFile)),
+    buildAndSeal:async ({key,inputs})=>{
+      assert.equal(inputs.unkeyed,undefined);
       builds++;
       const content=fs.readFileSync(sourceFile,'utf8').toUpperCase();
       const sha256=digest(content),artifact_id='artifact-'+key;
       generated.set(artifact_id,content);
-      return {artifact_id,sha256};
+      return {artifact_id,sha256,build_key:key};
     },
-    verifyArtifact:({artifact_id,sha256})=>generated.has(artifact_id)&&digest(generated.get(artifact_id))===sha256
+    verifyArtifact:({artifact_id,sha256},{key})=>artifact_id==='artifact-'+key&&generated.has(artifact_id)&&digest(generated.get(artifact_id))===sha256
   });
   const inputs=()=>({...base,source_tree_sha256:digest(fs.readFileSync(sourceFile))});
-  const a=await prepare(inputs());
+  const a=await prepare({...inputs(),unkeyed:'must not reach builder'});
   assert.equal(a.state,'rebuilt');
   assert.equal((await prepare(inputs())).state,'reused');
   assert.equal(builds,1);
@@ -144,6 +147,22 @@ test('first-party workspace builds depend on source while third-party preparatio
   generated.set(b.artifact.artifact_id,'corrupt');
   assert.equal((await prepare(inputs())).state,'rebuilt');
   assert.equal(builds,3);
+  const full=inputs(), key=firstPartyBuildKey(full);
+  for(const field of ['source_tree_sha256','dependency_sha256','recipe_sha256','toolchain_sha256','environment_sha256'])
+    assert.notEqual(firstPartyBuildKey({...full,[field]:digest('different '+field)}),key);
+  assert.equal(firstPartyBuildKey(null),null);
+  const foreign=createFirstPartyBuildCache({
+    verifyInputs:()=>true,
+    buildAndSeal:async()=>({artifact_id:'verified-bytes',sha256:digest('bytes'),build_key:digest('different-key')}),
+    verifyArtifact:()=>true
+  });
+  assert.equal((await foreign(full)).state,'not_run','byte integrity without matching build provenance is insufficient');
+  const unauthorized=createFirstPartyBuildCache({
+    verifyInputs:()=>false,
+    buildAndSeal:async()=>{throw new Error('not authorized');},
+    verifyArtifact:()=>true
+  });
+  assert.deepEqual(await unauthorized(full),{state:'not_run',reason:'first_party_build_inputs_unverified'});
 });
 
 const budgets = { cpu_ms: 60000, wall_ms: 90000, memory_bytes: 1024 * 1024 * 1024, processes: 128, disk_write_bytes: 128 * 1024 * 1024, output_bytes: 65536 };
@@ -165,4 +184,40 @@ test('the sandbox resolves the root tree, the workspace tree and the workspace l
 test('the sandbox refuses a workspace manifest that differs from the prepared one', { skip: !linux && 'Linux systemd/cgroup backend required' }, async () => {
   fs.appendFileSync(path.join(source, 'packages/b/package.json'), '\n');
   await assert.rejects(runHostBudget({ dir: source, budgets, enabled: true, phases: [{ name: 'check', argv: ['/usr/bin/true'] }] }), { code: 'dependencies_unprepared' });
+});
+
+test('concurrent prepared reuse never loses either repository’s retention protection',t=>{
+  const base=fs.mkdtempSync(path.join(root,'shared-retention-'));
+  const old=('a'.repeat(64)+'/'+ 'b'.repeat(64)), current=('c'.repeat(64)+'/'+ 'd'.repeat(64));
+  const trees=[old,current].map(key=>{
+    const tree=path.join(base,key,'node_modules');
+    fs.mkdirSync(tree,{recursive:true,mode:0o700});
+    fs.writeFileSync(path.join(tree,'package.js'),'fixture',{mode:0o600});
+    const meta=path.join(tree,'..','metadata.json');
+    fs.writeFileSync(meta,'{}',{mode:0o400});
+    return {tree,meta};
+  });
+  const repo='owner/initial', a='owner/reusing-a', b='owner/reusing-b';
+  rememberBridgePreparation(trees[0].tree,repo);
+  rememberBridgePreparation(trees[1].tree,repo);
+  rememberBridgePreparation(trees[1].tree,a);
+  const originalWrite=fs.writeFileSync;
+  let raced=false;
+  const observer=t.mock.method(fs,'writeFileSync',function(file,...args) {
+    if(!raced&&path.basename(file).startsWith('.bridge-usage-')) {
+      raced=true;
+      rememberBridgePreparation(trees[0].tree,b,{allowInitialize:false});
+    }
+    return originalWrite.call(this,file,...args);
+  });
+  try {rememberBridgePreparation(trees[0].tree,a,{allowInitialize:false});}
+  finally {observer.mock.restore();}
+  assert.equal(raced,true);
+  const cold=new Date(Date.now()-7200e3);
+  fs.utimesSync(trees[0].meta,cold,cold);
+  const out=pruneBridgePreparedStore({base,defaults:{[repo]:[current],[a]:[current]},
+    capBytes:1,keep:1,mayEvict:()=>true});
+  assert.equal(out.over_cap,true);
+  assert.deepEqual(out.renamed,[],'repo B has no known default and must protect the shared slot');
+  assert.ok(fs.existsSync(trees[0].tree));
 });
