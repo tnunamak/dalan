@@ -6,6 +6,55 @@ const digest = value => typeof value === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{
 const reasonCode = value => typeof value === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(value);
 const checkStates = new Set(['failed', 'not_run', 'passed']);
 
+// Ordered, closed reasons from bridge-owned observations. Never use worker
+// prose, stdout, historical claims, or a check receipt as proof of E5 here.
+export const VERIFICATION_NOT_RUN_REASONS = Object.freeze([
+  'dependency_preparation_timed_out','scope_paths_read_isolation_unavailable','no_check_for_changed_paths',
+  'check_not_allowlisted','host_busy','host_execution_not_used','worker_started_check_only','owner_plan_not_recorded'
+]);
+const earliest = observed => VERIFICATION_NOT_RUN_REASONS.find(reason=>observed.has(reason)) ?? 'owner_plan_not_recorded';
+const named = value => typeof value==='string'&&/^[A-Za-z0-9_./-]{1,128}$/.test(value);
+function classifiedBridgeEvent(event) {
+  const error=typeof event.error==='string'?event.error:'';
+  if(event.phase==='install'&&(event.timed_out===1||event.timed_out===true||error==='budget exceeded: wall'))
+    return 'dependency_preparation_timed_out';
+  if(/^scope_paths_read_isolation_unavailable(?::|$)/.test(error)) return 'scope_paths_read_isolation_unavailable';
+  if(/^(?:no_default_check|no_check_for_changed_paths|check_path_not_covered)(?::|$)/.test(error))
+    return 'no_check_for_changed_paths';
+  if(/^(?:host_check_not_allowlisted|check_not_allowlisted)(?::|$)/.test(error)) return 'check_not_allowlisted';
+  if(event.status==='busy'||/^check_busy(?::|$)/.test(error)) return 'host_busy';
+  return null;
+}
+
+/** Additive diagnostics for a newly stored unverified result, never a new plan. */
+export function explainUnrunVerification(verification,{execution,checks=[],skipped=[],workerCheck=false}={}) {
+  if(verification.state!=='not_run'||verification.reason!=='owner_plan_not_recorded') return verification;
+  const all=new Set(),counted=new Map();
+  const observe=(checkId,reason)=>{
+    if(!reason) return;
+    all.add(reason);
+    if(!named(checkId)) return;
+    const reasons=counted.get(checkId)??new Set();
+    reasons.add(reason);counted.set(checkId,reasons);
+  };
+  const finishedCheck=checks.some(row=>row.finish_observation===1&&row.phase==='check');
+  for(const row of checks) {
+    const workerOnly=!finishedCheck&&!row.finish_observation&&row.phase==='check'&&['completed','failed'].includes(row.status);
+    observe(row.check_id,classifiedBridgeEvent(row) ?? (workerOnly?'worker_started_check_only':null));
+  }
+  for(const value of skipped) {
+    if(typeof value!=='string') continue;
+    const match=/^check_id=([A-Za-z0-9_./-]{1,128});([\s\S]*)$/.exec(value);
+    observe(match?.[1],classifiedBridgeEvent({error:match?.[2]??value}));
+  }
+  if(execution==='none'||execution==='worker') all.add('host_execution_not_used');
+  if(workerCheck&&!finishedCheck) all.add('worker_started_check_only');
+  const reason=earliest(all);
+  return reason==='owner_plan_not_recorded' ? verification : {...verification,reason,
+    checks:[...counted].map(([check_id,reasons])=>({check_id,state:'not_run',reason:earliest(reasons),
+      check_run_id:null,receipt_ids:[]}))};
+}
+
 function resultOutcome({ legacyOutcome, hasCandidate, noChange }) {
   if (legacyOutcome === 'refused_by_provider' || legacyOutcome === 'refused') return 'refused';
   if (hasCandidate === false && noChange === true) return 'no_change';

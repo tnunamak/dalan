@@ -51,7 +51,7 @@ test('a failure creating obligations rolls back the report and terminal notifica
   assert.equal(result,'exact result');
   assert.deepEqual(projectLegacyResult(delegated_result),{outcome,reason:blocked_reason});
   assert.equal(delegated_result.verification.state,'not_run');
-  assert.equal(delegated_result.verification.reason,'owner_plan_not_recorded');
+  assert.equal(delegated_result.verification.reason,'host_execution_not_used');
   assert.deepEqual(delegated_result.landing,{state:'not_requested'});
   assert.deepEqual(delegated_result.obligations.map(o=>o.kind),['delivery']);
   for(const [kind,state] of [['verification','refused'],['landing','done']]) store.db.prepare(`
@@ -118,4 +118,49 @@ test('opening a v78 store twice preserves the existing result and lifecycle',t=>
     assert.deepEqual(counts(store),[1,0,0]);
     assert.deepEqual(store.db.prepare('PRAGMA foreign_key_check').all(),[]);
   }
+});
+
+const nativeObservation=(store,id,claim,{checkId='unit',phase=null,timedOut=0,state='failed',error=null,finishReceipt=false}={})=>{
+  const at=store.stamp(), run=`${id}-native`;
+  store.db.prepare(`INSERT INTO check_jobs(id,request_id,claim_id,check_id,diff_sha256,status,started_at,error,delegated_finish_facts)
+    VALUES(?,?,?,?,?,?,?,?,?)`).run(run,id,claim,checkId,'a'.repeat(64),state,at,error,finishReceipt?'{}':null);
+  if(phase) store.db.prepare(`INSERT INTO check_runs(id,request_id,claim_id,check_id,exit_code,timed_out,
+    output_artifact_id,output_sha256,duration_ms,created_at,phase)
+    VALUES(?,?,?,?,?,?,'fixture-output',?,0,?,?)`).run(run,id,claim,checkId,timedOut?125:0,timedOut,'b'.repeat(64),at,phase);
+};
+const reasons = [
+  ['dependency_preparation_timed_out',(s,i,c)=>nativeObservation(s,i,c,{phase:'install',timedOut:1,error:'budget exceeded: wall',finishReceipt:true}),'unit'],
+  ['scope_paths_read_isolation_unavailable',(s,i,c)=>s.lifecycle(i,'check_skipped','system','check_id=unit;scope_paths_read_isolation_unavailable: fixture',{claim_id:c}),'unit'],
+  ['no_check_for_changed_paths',(s,i,c)=>s.lifecycle(i,'check_skipped','system','no_default_check',{claim_id:c})],
+  ['check_not_allowlisted',(s,i,c)=>s.lifecycle(i,'check_skipped','system','check_id=unit;host_check_not_allowlisted: fixture',{claim_id:c}),'unit'],
+  ['host_busy',(s,i,c)=>nativeObservation(s,i,c,{state:'busy',error:'check_busy'}),'unit'],
+  ['host_execution_not_used',(s,i)=>s.db.prepare("UPDATE assignments SET execution='none' WHERE request_id=?").run(i)],
+  ['worker_started_check_only',(s,i,c)=>nativeObservation(s,i,c,{phase:'check',state:'completed'}),'unit'],
+  ['owner_plan_not_recorded',()=>{}]
+];
+for(const [expected,observe,checkId] of reasons) {
+  test(`stored bridge facts explain not_run: ${expected}`,t=>{
+    const {store}=fixture(t), id='notrun-fixture', c=start(store,id);
+    store.db.prepare("UPDATE assignments SET execution='host' WHERE request_id=?").run(id);
+    observe(store,id,c);
+    finish(store,id,c);
+    const v=store.get(id).report.delegated_result.verification;
+    assert.equal(v.state,'not_run');
+    assert.equal(v.reason,expected);
+    assert.deepEqual(v.checks,checkId?[{check_id:checkId,state:'not_run',reason:expected,check_run_id:null,receipt_ids:[]}]:[]);
+  });
+}
+
+test('stored E5 diagnostics follow reason precedence and are not recomputed on read',t=>{
+  const {store}=fixture(t), id='notrun-priority', claim=start(store,id);
+  store.db.prepare("UPDATE assignments SET execution='host' WHERE request_id=?").run(id);
+  store.lifecycle(id,'check_skipped','system','check_id=unit;host_check_not_allowlisted',{claim_id:claim});
+  nativeObservation(store,id,claim,{phase:'install',timedOut:1,finishReceipt:true});
+  finish(store,id,claim);
+  const v=store.get(id).report.delegated_result.verification;
+  assert.equal(v.reason,'dependency_preparation_timed_out');
+  assert.equal(v.checks[0].reason,'dependency_preparation_timed_out');
+  // An already-written historical result is a preserved record, not a join at read time.
+  store.db.prepare("UPDATE delegated_results SET fields=json_set(fields,'$.verification.reason','owner_plan_not_recorded','$.verification.checks',json('[]')) WHERE request_id=?").run(id);
+  assert.equal(store.get(id).report.delegated_result.verification.reason,'owner_plan_not_recorded');
 });
