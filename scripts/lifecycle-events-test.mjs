@@ -89,6 +89,32 @@ try {
     } finally { s.db.close(); }
   }
   pass('ordinary re-wake status matches original queries and keeps the all-worker delay population');
+  // Only in-window queued events without a later claim/terminal event need a status seek.
+  {
+    const savedNow=now, s=open('metrics-bounded-status'), real=s.db, seen=[];
+    try {
+      now=savedNow-DAY;
+      s.submit(payload('old-quiet'),{mode:'none'},null,'owner');
+      now=savedNow-1000;
+      s.submit(payload('recent-unresolved'),{mode:'none'},null,'owner');
+      now=savedNow;
+      const options={since:new Date(now-MIN).toISOString()};
+      const unchanged=lifecycleMetrics(s,options);
+      s.db=new Proxy(real,{get(target,key){
+        if(key==='prepare') return sql=>{
+          assert.doesNotMatch(sql,/SELECT request_id,status FROM assignments WHERE created_at<=/i,'never walk all assignment status rows');
+          const query=target.prepare(sql);
+          if(!sql.includes('SELECT status FROM assignments WHERE request_id=? AND created_at<=?')) return query;
+          return {get:(id,...args)=>{seen.push(id);return query.get(id,...args);}};
+        };
+        const value=Reflect.get(target,key,target);
+        return typeof value==='function'?value.bind(target):value;
+      }});
+      assert.deepEqual(lifecycleMetrics(s,options),unchanged);
+      assert.deepEqual(seen,['recent-unresolved']);
+    } finally {now=savedNow;s.db=real;real.close();}
+  }
+  pass('lifecycle metrics seeks status only for in-window unresolved work');
   // ---- each transition writes exactly the expected event, with actor and the claim in force
   {
     const s=open('transitions');
