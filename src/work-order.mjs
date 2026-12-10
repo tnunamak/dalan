@@ -11,6 +11,7 @@
 // call serves `submit --dry-run` and the real submit, so a preview cannot disagree with the decision. The checks read the pinned
 // repository through the bridge mirror (a fetch may refresh that cache); that is the only side effect.
 import { submissionLimits, instructionBytes, malformedSubmissionBytes } from './submission-policy.mjs';
+import { safeExcludedScopePath } from './requester-advice.mjs';
 import { decodeRequesterLocalContext, requesterLocalContextMarker, requesterLocalContextMaxBytes } from './requester-local-context.mjs';
 
 export const VERDICTS = Object.freeze(['admissible', 'clarify', 'reject', 'defer']);
@@ -114,7 +115,10 @@ export function reasonsFromError(error) {
     if (!m) continue;
     m.input = message;
     const built = build(m, error);
-    return (Array.isArray(built) ? built : [built]);
+    const excluded_path=safeExcludedScopePath(error?.sensitive_path);
+    return (Array.isArray(built) ? built : [built]).map(reason=>
+      (reason.code==='sensitive_path'||reason.code==='sensitive_path_hard')&&excluded_path
+        ? {...reason,excluded_path} : reason);
   }
   return [{ verdict: 'reject', code: 'refused', field: 'assignment', message, fix: 'see the message; correct the assignment and submit again' }];
 }

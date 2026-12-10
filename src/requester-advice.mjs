@@ -1,3 +1,4 @@
+import { secretContentRule } from './redaction.mjs';
 // Safe requester presentation, not a grant or proof that a mutation did not run.
 // Reconstruct text from closed codes; never copy upstream strings, paths or payloads.
 const facts = new Map(Object.entries({
@@ -60,12 +61,35 @@ export function adviceFor(code) {
   const fact=typeof code==='string'?facts.get(code):undefined;
   return fact?{stage:fact[0],code,cause:fact[1],fix:fact[2]}:null;
 }
+
+export function safeExcludedScopePath(value) {
+  if(typeof value!=='string'||value.length>180||value!==value.trim()||
+    !/^[A-Za-z0-9_.()@/-]+$/.test(value)||
+    value.split('/').some(part=>!part||part==='.'||part==='..')||secretContentRule(value)) return null;
+  return value;
+}
+const hasPathDetail=code=>code==='sensitive_path'||code==='sensitive_path_hard';
+function scopedAdvice(code, path) {
+  const base=adviceFor(code), excluded_path=hasPathDetail(code)?safeExcludedScopePath(path):null;
+  return base&&excluded_path ? {...base,excluded_path,
+    cause:`The repository path "${excluded_path}" is outside the permitted scope.`,
+    fix:`Narrow scope_paths to exclude "${excluded_path}" and remove references to it from the brief.`} : base;
+}
+function reasonsToAdvice(items,max) {
+  const picked=new Map();
+  for(const raw of items.slice(0,max)) {
+    const advice=scopedAdvice(raw?.code,raw?.excluded_path);
+    if(advice&&(!picked.has(advice.code)||!picked.get(advice.code).excluded_path))
+      picked.set(advice.code,advice);
+  }
+  return [...picked.values()].slice(0,4);
+}
 export function adviceFromVerdict(value) {
   if(!verdicts.has(value?.verdict)||!Array.isArray(value.reasons))return [];
-  return [...new Set(value.reasons.slice(0,24).map(reason=>reason?.code))].map(adviceFor).filter(Boolean).slice(0,4);
+  return reasonsToAdvice(value.reasons,24);
 }
 export function safeRequesterAdvice(value) {
-  return Array.isArray(value)?[...new Set(value.slice(0,16).map(item=>item?.code))].map(adviceFor).filter(Boolean).slice(0,4):[];
+  return Array.isArray(value)?reasonsToAdvice(value,16):[];
 }
 export function lifecycleAdvice(row) {
   const codes=[];
@@ -134,6 +158,7 @@ export function requesterErrorFields(error,{mutationSent=false, action}={}) {
     const definite=error?.kind==='http'&&[400,409,422].includes(error.http_status)&&error.request_certainty!=='unconfirmed';
     const uncertain=mutationSent&&!definite;
     return {code:uncertain?'owner_result_unconfirmed':'owner_request_refused',cause_code:advice[0].code,verdict:error.verdict,
+      ...(!uncertain&&advice[0].excluded_path?{field:'scope_paths',excluded_path:advice[0].excluded_path}:{}),
       request_certainty:mutationSent?(definite?'declined':'unconfirmed'):'not_sent',
       error:advice[0].cause,requester_advice:uncertain?[...advice,adviceFor('owner_result_unconfirmed')]:advice};
   }
