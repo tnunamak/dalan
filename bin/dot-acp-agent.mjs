@@ -112,6 +112,21 @@ let secret = null;
 const tokenFor = rid => ownerToken(secret ??= readOrCreateSecret(P.secretFile), rid);
 const call = (route, rid, opts = {}) => adminRequestThroughRestart(P.socket, route, { ...opts, token: rid ? tokenFor(rid) : undefined });
 
+const SECRET_MISMATCH='The bridge does not recognize this adapter\'s owner secret, so it refuses every new offer from it. '+
+  'Set DOT_ACP_SECRET_FILE for this provider to the acp-secret file the bridge reads (the bridge\'s DOT_ACP_SECRET_FILE, '+
+  'or acp-secret in the bridge home\'s config directory) and restart the provider.';
+let freshIdsRefused=null;
+// Peek one random id that was never submitted. The bridge answers "not found" only to a token from its own secret.
+async function bridgeRefusesFreshIds(signal) {
+  if(freshIdsRefused!==null) return freshIdsRefused;
+  const probe='acp-'+randomUUID().replaceAll('-','').slice(0,24);
+  try { await call(`/get?id=${probe}&peek=1&admission=1`, probe, { signal }); return false; }
+  catch(e) {
+    if(e.owner_access_unavailable===true||e.message==='invalid owner capability') return freshIdsRefused=true;
+    if(e.message==='assignment not found'||e.message==='message not found') return freshIdsRefused=false;
+    return false;
+  }
+}
 // The stored row for this request id with our token: null when the bridge has no such row, a Refusal when it is not ours.
 async function readRow(rid, signal, admission = false, matchingWorkerOnly = false) {
   try {
@@ -122,9 +137,14 @@ async function readRow(rid, signal, admission = false, matchingWorkerOnly = fals
   }
   catch (e) {
     if (e.message === 'message not found' || e.message === 'assignment not found') return null;
-    // Not an admission refusal: the bridge holds this id for another owner, so label it as the bridge response it is.
-    if (e.owner_access_unavailable===true||e.message === 'invalid owner capability') throw new Refusal('The original work is unavailable to this requester. Recover from the original owner context.','adapter_error',
-      {failure_type_source:'dot_acp_bridge_response',requester_advice:safeRequesterAdvice(e.requester_advice)});
+    if (e.owner_access_unavailable===true||e.message === 'invalid owner capability') {
+      // The bridge names a never-used id as absent only when this adapter's token derives from the secret the bridge
+      // reads. If a fresh random id is refused too, every new offer would be refused: report that configuration fault.
+      if (admission && await bridgeRefusesFreshIds(signal)) throw new Refusal(SECRET_MISMATCH,'adapter_error',{failure_type_source:'dot_acp_config'});
+      // Not an admission refusal: the bridge holds this id for another owner, so label it as the bridge response it is.
+      throw new Refusal('The original work is unavailable to this requester. Recover from the original owner context.','adapter_error',
+        {failure_type_source:'dot_acp_bridge_response',requester_advice:safeRequesterAdvice(e.requester_advice)});
+    }
     throw e;
   }
 }
