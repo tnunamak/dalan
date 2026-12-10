@@ -49,6 +49,35 @@ try {
   }
   assert.equal(JSON.stringify(stable.q('SELECT * FROM job_questions')),before);
   const explicit=await start('stable');assert.equal(encode(await snapshot(explicit)),encode(stableCatalog));
+  const submitWorkerFixture=async label=>{
+    const id=stable.requestId(label);
+    const queued=await stable.admin('POST','/submit',{
+      assignment:{schema_version:1,request_id:id,brief:'Queue a read-only release fixture',inputs:[],expected_output:'answer',execution_scope:'read-only'},
+      delivery:'none',owner_token:stable.ownerToken(label),
+    });
+    assert.ok(queued.value,JSON.stringify(queued.error??null));
+    const claim=await stable.mcp('W1','claim',{request_id:id,claimant:label});
+    assert.ok(claim.value?.claim_id,JSON.stringify(claim.error??null));
+    return {id,claim:claim.value};
+  };
+  const handoff=await submitWorkerFixture('release-once');
+  const releaseArgs={request_id:handoff.id,claim_id:handoff.claim.claim_id,epoch:handoff.claim.epoch,note:'Left a continuity note.'};
+  const deniedRelease=await stable.mcp('W1','release',{...releaseArgs,epoch:releaseArgs.epoch+1});
+  assert.match(deniedRelease.error,/epoch/);
+  const released=await stable.mcp('W1','release',releaseArgs);
+  assert.equal(released.value?.released,true);
+  assert.equal(released.value?.duplicate,false);
+  const repeated=await stable.mcp('W1','release',releaseArgs);
+  assert.equal(repeated.value?.duplicate,true);
+  const successor=await stable.mcp('W1','claim',{request_id:handoff.id,claimant:'release-successor'});
+  assert.equal(successor.value?.epoch,releaseArgs.epoch+1);
+  assert.ok((await stable.mcp('W1','finish',{request_id:handoff.id,claim_id:successor.value.claim_id,outcome:'completed',result:'Successor finished.'})).value?.receipt_id);
+  const ordinary=await submitWorkerFixture('ordinary-finish');
+  const finished=await stable.mcp('W1','finish',{request_id:ordinary.id,claim_id:ordinary.claim.claim_id,outcome:'completed',result:'Original worker finished.'});
+  const retrieved=await stable.mcp('W1','get',{request_id:ordinary.id});
+  assert.equal(retrieved.value?.report?.receipt_id,finished.value?.receipt_id);
+  assert.ok(finished.value?.receipt_id);
+  assert.equal(retrieved.value?.report?.result,'Original worker finished.');
   const enabled=await start('questions-v1'),enabledCatalog=await snapshot(enabled);
   const batch=await start('batch-claim-v1'),batchCatalog=await snapshot(batch);
   const finishEvidence={runs:{type:'array',maxItems:8,items:{type:'object'},description:'Worker run receipts: command, exit_code, optional output_tail and source_pin. Set kind to check for an actual verification command, or source_validation for checkout validation alone.'},session:{type:'object'},run_limit:{type:'string',maxLength:1024}};
@@ -72,7 +101,14 @@ try {
     assert.deepEqual(batchSchema(name).properties[field],schema);
     assert(!batchSchema(name).required.includes(field));
   }
-  const catalogHashes=Object.fromEntries(Object.entries({stable:stableCatalog.tools,questions:withoutFinishEvidence(enabledCatalog),batch:withoutFinishEvidence(batchCatalog)})
+  // Lock every prior definition to the old digest and pin the new additive
+  // descriptor independently across the modern OAuth profiles.
+  const withoutRelease=tools=>({...tools,tools:tools.tools.filter(tool=>tool.name!=='release')});
+  const releaseTool=golden.tools.tools.find(tool=>tool.name==='release');
+  for(const snapshot of [stableCatalog,enabledCatalog,batchCatalog]) {
+    assert.deepEqual(snapshot.tools.tools.find(tool=>tool.name==='release'),releaseTool);
+  }
+  const catalogHashes=Object.fromEntries(Object.entries({stable:withoutRelease(stableCatalog.tools),questions:withoutRelease(withoutFinishEvidence(enabledCatalog)),batch:withoutRelease(withoutFinishEvidence(batchCatalog))})
     .map(([name,tools])=>[name,createHash('sha256').update(encode(tools)).digest('hex')]));
   console.log('native tools/list',JSON.stringify(catalogHashes));
   assert.deepEqual(catalogHashes,{
@@ -85,7 +121,7 @@ try {
   const priorProfile=structuredClone(strictCatalog);
   priorProfile.tools.tools=priorProfile.tools.tools.filter(tool=>tool.name!=='renew_claim');
   for(const tool of priorProfile.tools.tools) {
-    for(const field of ['command_key','expected_revision','epoch']) delete tool.inputSchema.properties[field];
+    if(tool.name!=='release') for(const field of ['command_key','expected_revision','epoch']) delete tool.inputSchema.properties[field];
     if(tool.name==='artifact_chunk') delete tool.inputSchema.properties.size;
   }
   assert.equal(encode(priorProfile),encode(enabledCatalog),'protocol profile changed an existing definition beyond command fields');

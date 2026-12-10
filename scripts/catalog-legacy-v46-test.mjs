@@ -153,6 +153,7 @@ try {
   await stop(defaults.child);
   const stable = await start('stable', 'stable');
   const stableCatalog = await stable.catalog();
+  assert.ok(stableCatalog.tools.tools.some(tool=>tool.name==='release'));
   assert.equal(serialize(stableCatalog), serialize(golden), 'explicit stable golden bytes except package version');
   assert.equal(serialize(stableCatalog), serialize(defaultCatalog), 'stable/default equivalence');
   await stop(stable.child);
@@ -163,6 +164,7 @@ try {
     assert.equal(hash(actual), capture.sha256, capture.label + ' HTTP capture hash');
     for (const key of ['discover', 'initialize', 'events']) assert.deepEqual(actual[key], expected[key]);
     assert.deepEqual(actual.tools.tools.map(tool => tool.name), names);
+    assert.ok(!actual.tools.tools.some(tool=>tool.name==='release'),'frozen v46 has no release');
     const requestId = 'catalog_' + capture.label;
     const owner = 'fixture-owner-' + capture.label;
     await admin(server.socket, '/submit', {
