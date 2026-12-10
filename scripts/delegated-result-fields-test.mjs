@@ -131,6 +131,8 @@ test('only a legacy wait summary describes a checkout exit as a tested completio
   assert.match(modern.checks_summary,/not candidate verification.*observed exit 0/);
   assert.equal(modern.checks[0].evidence_scope,HOST_CHECK_EVIDENCE_SCOPE);
   assert.equal(modern.checks[0].exit_code,0);
+});
+
 const materialized = Object.freeze({
   request_id: 'request', report_id: 'report', base_sha: 'a'.repeat(40),
   patch_sha256: 'b'.repeat(64), tree_digest: 'c'.repeat(64), materialized_path: '/owner/sealed/fixture'
