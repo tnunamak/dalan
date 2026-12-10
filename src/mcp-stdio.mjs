@@ -48,7 +48,9 @@ const existingRequestId = { type: 'string', pattern: '^[-\\w]{8,128}$', descript
 
 const submitProperties = {
   assignment: { type: 'object', description: 'The assignment: request_id (8-128 letters, digits, _ or -; cannot start with a dash), brief, inputs (array; [] for none), expected_output, and the other fields `dalan submit` accepts.',
-    required: ['request_id'], properties: { request_id: requestId, brief: { type: 'string' }, inputs: { type: 'array' } } },
+    required: ['request_id'], properties: { request_id: requestId, brief: { type: 'string' }, inputs: { type: 'array' },
+      required_acceptance_checks: { type: 'array', items: { type: 'string', maxLength: 128 },
+        description: 'Mandatory named acceptance checks from the repository owner verification plan; not commands.' } } },
   task: { type: 'string', description: 'Task text; maps to assignment.brief. Omit when assignment contains brief, objective or stop_rule.' },
   priority_class: { type: 'string', enum: ['normal', 'background'], description: 'Queue priority (default normal).' },
   requirements: { type: 'array', items: { type: 'string' }, description: 'Required supported backend or adapter capability names.' },

@@ -87,6 +87,9 @@ const candidatesIn = text => { const m = /\(([^)]*)\)/.exec(text); return m ? m[
 // One thrown error to its reasons (multi-line refusals split into one reason per problem).
 export function reasonsFromError(error) {
   const message = String(error?.message ?? error);
+  if(['invalid_acceptance_checks','acceptance_check_not_authorized','owner_verification_plan_invalid','owner_verification_config_unavailable'].includes(error?.code))
+    return [{verdict:'reject',code:error.code,field:'required_acceptance_checks',message,
+      fix:'Use named checks authorized by the repository owner verification plan.'}];
   if(error?.code==='context_too_large'||message==='context_too_large')
     return [{verdict:'reject',code:'context_too_large',field:'local_context_file',message:`selected local text is over ${fmt(requesterLocalContextMaxBytes)} UTF-8 bytes`,fix:'select a smaller Markdown or text file'}];
   const out = [];

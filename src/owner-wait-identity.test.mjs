@@ -3,6 +3,7 @@ import {readFileSync} from 'node:fs';
 import {test} from 'node:test';
 import {DatabaseSync} from 'node:sqlite';
 import {runInNewContext} from 'node:vm';
+import {describeHostCheckObservations} from './delegated-result-fields.mjs';
 
 test('the authenticated wait serializer joins original request and sealed receipt without inferred usage',()=>{
   const source=readFileSync(new URL('./server.mjs',import.meta.url),'utf8');
@@ -55,7 +56,7 @@ test('wait check provenance uses the sealed diff and observed check input, not a
     seed(7,'other-job','fixture-other-claim','check',observed(shown),{id:'other-fixture-request'});
     const snapshot={diff_sha256:shown,patch_artifact:{kind:'patch',sha256:shown}};
     const report={claim_id:'fixture-report-claim',workspace_evidence:snapshot};
-    const project=()=>JSON.parse(JSON.stringify(runInNewContext(source.slice(a,b)+'\nhostCheckSummary(request,report)',{store:{db},request,report})));
+    const project=()=>JSON.parse(JSON.stringify(runInNewContext(source.slice(a,b)+'\nhostCheckSummary(request,report)',{store:{db},request,report,describeHostCheckObservations})));
     const result=project();
     assert.deepEqual(result.checks.map(c=>[c.check_id,c.phase,c.diff_relation,c.claim_relation]),[
       ['profile','check','earlier','prior_claim'], ['profile','check','delivered','report_claim'],

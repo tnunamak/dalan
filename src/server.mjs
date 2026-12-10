@@ -60,7 +60,8 @@ import { preflightPR } from './pr-preflight.mjs';
 import { admitImplementation } from './check-readiness.mjs';
 import { parseExecution, parseRequiredCapabilities, admitHostExecution, admitAdapterCapabilities, ADAPTER_CAPABILITY_NAMES, withEvidence } from './execution.mjs';
 import { isFilteredHostRead } from './host-execution-policy.mjs';
-import { assignmentInput, loadCapacity, mirrorPath } from './projects.mjs';
+import { describeHostCheckObservations } from './delegated-result-fields.mjs';
+import { assignmentInput, loadCapacity, mirrorPath, ownerChecks } from './projects.mjs';
 import { createPinOfferReadiness } from './pin-offer-readiness.mjs';
 import { authConfig, assertPublicRouteAuth, isLoopbackBindHost, protectedResource, challenge, verifyBearer, needScope } from './auth.mjs';
 import { beginMcpOutcome, recordMcpResponse, pathShape, uaToken } from './mcp-outcome.mjs';
@@ -182,6 +183,8 @@ const store = new Store(path.join(dataDir, 'bridge.db'),{
   onConfigError:error=>log({kind:'destination_configuration_error',reason:inspect(error,CONFIG_ERROR_INSPECT)}),
   workers,destinationProfile:currentRepoPolicy,admitClaimCapabilities:admitWorkerAdapter,allowedDotSubjects:externalOauth?externalOauth.OAUTH_ALLOWED_SUBJECTS.split(','):['local-principal'],
   limits:redeliveryLimits,admissionOpen:()=>!quiescing(),repositoryReady:pinOffers.verify,repositoryOfferReady:pinOffers.ready,batchWorkerWakes:batchClaimProfile,
+  readOwnerVerificationConfig:ownerChecks,
+  onVerificationConfigWarning:(request_id,reason)=>log({kind:'optional_verification_plan_unavailable',request_id,reason}),
   ...(process.env.CONFORMANCE_CLOCK_FILE?{elapsedNow:Date.now,bootId:'conformance-clock'}:{}),
   skipExpireMs:(h=>Number.isFinite(h)&&h>0?h*3600000:undefined)(Number(readEnv('DALAN_SKIP_EXPIRE_HOURS'))),
   // Intentional service startup opts past Store's accidental-migration footgun guard.
@@ -943,11 +946,7 @@ function hostCheckSummary(requestId,report) {
     timed_out:c.timed_out==null?null:!!c.timed_out,duration_ms:c.duration_ms??null,
     claim_relation:report?.claim_id&&c.claim_id?(report.claim_id===c.claim_id?'report_claim':'prior_claim'):'unavailable',
     diff_relation:digest(delivered)&&digest(c.checked_diff)?(delivered===c.checked_diff?'delivered':'earlier'):'unavailable'}));
-  const word=c=>c.status!=='completed'?c.status:c.timed_out?'timed out':c.exit_code===0?(c.phase==='check'?'passed':'completed')
-    :c.exit_code===null?'outcome unavailable':`failed (exit ${c.exit_code})`;
-  const labels={delivered:'delivered diff',earlier:'earlier diff',unavailable:'diff unavailable'};
-  const said=checks.map(c=>`${c.check_id}${c.phase==='install'?' install phase':''} ${word(c)}${c.duration_ms!=null?` in ${(c.duration_ms/1000).toFixed(1)} s`:''} (${labels[c.diff_relation]}${c.claim_relation==='prior_claim'?'; prior claim':''})`);
-  return {checks,checks_summary:checks.length?`Checks recorded on the owner's machine: ${said.join('; ')}.`:'No check ran on the owner\'s machine for this job.'};
+  return describeHostCheckObservations(checks,report?.delegated_result);
 }
 function waitSummary(requestId, attention=null) {
   const row=store.get(requestId);
@@ -2568,6 +2567,10 @@ const adminServer=http.createServer(async(req,res)=>{
       // An awaited repository/destination lookup may outlive a host policy edit.
       assertRepoAllowed(storedTarget??target??'dot',existingRequest?.assignment??payload);
       if(dryRun) store.checkRetry(submitted,delivery,environmentId,owner,body.review===true,body.background===true?'background':'normal',meta,submitted,target,explicitExecution,requiredCapabilities,commandKey,supersedes,destinationRevision,revises,follows,body.caller_waiting);
+      if(dryRun&&payload&&order&&!['reject','clarify'].includes(order.verdict)&&!order.blocking&&
+          !(order.verdict==='defer'&&body.refuse_defer===true&&body.queue_anyway!==true)&&
+          !store.hasAssignment(payload.request_id))
+        store.verificationRequirements(payload,jobExecution,{warn:false});
       const disclosure=isNew?store.destinationSnapshot(target??'dot',jobExecution,payload):existingRequest.destination_approval?.snapshot??null;
       const submissionWarnings=[...(order?.warnings??[]),...implementationSubmissionWarnings(payload)];
       if(dryRun) {

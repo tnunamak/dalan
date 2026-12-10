@@ -1,13 +1,15 @@
 import assert from 'node:assert/strict';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { Store } from '../src/store.mjs';
 import { Workspace } from '../src/workspace.mjs';
 import { gitEnv } from '../src/git-env.mjs';
+import { verifyMaterializedCandidate } from '../src/delegated-candidate-verifier.mjs';
+import { createFirstPartyBuildCache } from '../src/delegated-build-output-cache.mjs';
 import { materializeDelegatedCandidate, recheckDelegatedCandidate, removeDelegatedCandidate } from '../src/delegated-materialized-candidate.mjs';
 
 const subject='fixture-subject', worker='dot', sha='a'.repeat(64), lock='b'.repeat(64);
@@ -164,7 +166,7 @@ test('schema 79 upgrade preserves preexisting results, receipts are not invented
   f.store.db.exec('DROP TABLE delegated_result_receipts; ALTER TABLE check_jobs DROP COLUMN delegated_finish_facts; PRAGMA user_version=79;');
   for(let i=0;i<2;i++) {
     const store=f.reopen();
-    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,80);
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,81);
     assert.deepEqual(snap(store),before);
     assert.equal(receipts(store,id),undefined);
     assert.deepEqual(store.db.prepare('PRAGMA foreign_key_check').all(),[]);
@@ -181,7 +183,8 @@ function materializationFixture(t,{links=false}={}) {
   const git=(directory,...args)=>execFileSync('git',args,{cwd:directory,env:gitEnv(),encoding:'utf8'}).trimEnd();
   git(mirror,'init','--quiet','--template=','--object-format=sha1');
   writeFileSync(join(mirror,'example.txt'),'before\n');
-  git(mirror,'add','--','example.txt');
+  writeFileSync(join(mirror,'fixture.lock'),'lock-v1\n');
+  git(mirror,'add','--','example.txt','fixture.lock');
   git(mirror,'-c','user.name=Fixture','-c','user.email=fixture@invalid','commit','--quiet','-m','base');
   let gitlink;
   if(links) {
@@ -279,4 +282,102 @@ test('a renameable root ancestor, overlapping mirror, or missing cleanup root fa
   assert.equal(removeDelegatedCandidate(join(root,'missing'),candidate),false);
   assert.equal(removeDelegatedCandidate(root,candidate),true);
   assert.equal(removeDelegatedCandidate(root,candidate),true);
+});
+
+function sealedFixture(t) {
+  const {root,request,workerWorkspace}=materializationFixture(t);
+  const {candidate,reason}=materializeDelegatedCandidate(request);
+  assert.equal(reason,null);
+  const readTreeDigest=seal=>{
+    // The verifier passes its identity envelope, not the full private
+    // materializer record. Preserve the Git tree from the same exact seal.
+    for(const field of ['request_id','report_id','base_sha','patch_sha256','tree_digest','materialized_path'])
+      assert.equal(seal[field],candidate[field],field);
+    return recheckDelegatedCandidate(root,candidate).tree_digest;
+  };
+  return {candidate,request,root,workerWorkspace,readTreeDigest};
+}
+const plan=(checks,acceptance=[])=>({plan:{id:'owner-plan',version:1,checks},acceptance});
+function tinyCandidateCheck(cwd,expected,mutate=false) {
+  const command="const fs=require('node:fs'); const ok=fs.readFileSync('example.txt','utf8').trim()===process.argv[1]; if(process.argv[2]==='true') fs.writeFileSync('example.txt','changed during check\\n'); process.exit(ok?0:3);";
+  const status=spawnSync(process.execPath,['-e',command,expected,String(mutate)],{cwd,env:gitEnv(),timeout:5000}).status;
+  assert.ok(Number.isInteger(status),'native fixture command must exit');
+  return {state:'exited',exit_code:status};
+}
+
+test('E5 counts every required and acceptance check, not just the green shard',async t=>{
+  const sealed=sealedFixture(t);
+  const called=[];
+  const runCheck=({materialized_path,check_id})=>{
+    called.push(check_id);
+    return tinyCandidateCheck(materialized_path,check_id==='reject'?'unexpected':'after');
+  };
+  const run=(frozen,stillPermitted=()=>true)=>verifyMaterializedCandidate({...sealed,frozen,stillPermitted,runCheck});
+  const missing=await run(plan(['green','withdrawn']),id=>id!=='withdrawn');
+  assert.equal(missing.receipts[0].state,'passed');
+  assert.equal(missing.verification.state,'not_run');
+  assert.equal(missing.verification.checks[1].reason,'permission_withdrawn');
+  assert.deepEqual(called,['green']);
+  const failed=await run(plan(['green'],['reject']));
+  assert.equal(failed.verification.state,'failed');
+  assert.equal(failed.verification.acceptance[0].state,'failed');
+  assert.equal(failed.receipts[1].exit_code,3);
+  const good=await run(plan(['green'],['accept']));
+  assert.equal(good.verification.state,'passed');
+  assert.deepEqual(good.receipts.map(r=>[r.check_id,r.exit_code]),[['green',0],['accept',0]]);
+});
+
+test('E5 refuses a green process result if the sealed candidate changes during it',async t=>{
+  const sealed=sealedFixture(t);
+  const out=await verifyMaterializedCandidate({...sealed,frozen:plan(['green','second']),stillPermitted:()=>true,
+    runCheck:({materialized_path})=>{
+      // Only the child process’s disposable synthetic file is modified, before exit.
+      return tinyCandidateCheck(materialized_path,'after',true);
+    }
+  });
+  assert.equal(out.verification.state,'not_run');
+  assert.equal(out.verification.reason,'candidate_changed');
+  assert.equal(out.receipts[0].exit_code,0);
+  assert.notEqual(out.receipts[0].start_tree_digest,out.receipts[0].end_tree_digest);
+  assert.equal(out.receipts.length,1,'do not run another check on modified fixture');
+});
+
+test('E5 never substitutes stale first-party output for a new candidate on the same lock',async t=>{
+  const sealed=sealedFixture(t);
+  const sha=bytes=>createHash('sha256').update(bytes).digest('hex');
+  const oldPatch=Buffer.from(sealed.request.patch.toString().replace('+after\n','+cached\n'));
+  const oldCandidate=materializeDelegatedCandidate({...sealed.request,patch:oldPatch,patch_sha256:sha(oldPatch)}).candidate;
+  assert.ok(oldCandidate);
+  const oldOutput=readFileSync(join(oldCandidate.materialized_path,'example.txt'));
+  const oldLock=readFileSync(join(oldCandidate.materialized_path,'fixture.lock'));
+  const sameLock=readFileSync(join(sealed.candidate.materialized_path,'fixture.lock'));
+  assert.deepEqual(sameLock,oldLock);
+  const stale=oldCandidate.tree_digest,current=sealed.candidate.tree_digest;
+  assert.notEqual(stale,current);
+  const common={repository:'fixture/repo',package_id:'example',dependency_sha256:sha(sameLock),
+    recipe_sha256:sha('fixture recipe'),toolchain_sha256:sha('fixture node'),environment_sha256:sha('fixture env')};
+  const previouslyBuilt={artifact_id:'fixture-old-build',sha256:sha(oldOutput)};
+  const requested=[];
+  const lookup=createFirstPartyBuildCache({
+    verifyInputs:({inputs})=>[stale,current].includes(inputs.source_tree_sha256),
+    buildAndSeal:({inputs,key})=>{
+      requested.push(inputs.source_tree_sha256);
+      return inputs.source_tree_sha256===stale ? {...previouslyBuilt,build_key:key} : null;
+    },
+    verifyArtifact:(artifact,context)=>artifact.artifact_id===previouslyBuilt.artifact_id&&artifact.sha256===previouslyBuilt.sha256&&(!context||artifact.build_key===context.key)
+  });
+  assert.equal((await lookup({...common,source_tree_sha256:stale})).state,'rebuilt');
+  let checks=0;
+  const out=await verifyMaterializedCandidate({...sealed,frozen:plan(['needs-build']),stillPermitted:()=>true,
+    runCheck:async ({materialized_path})=>{
+      const build=await lookup({...common,source_tree_sha256:current});
+      if(!build.artifact) return {state:'not_run'};
+      checks++;
+      return tinyCandidateCheck(materialized_path,'after');
+    }
+  });
+  assert.deepEqual(requested,[stale,current]);
+  assert.equal(checks,0,'previous bytes cannot authorize the new candidate’s check');
+  assert.equal(out.verification.state,'not_run');
+  assert.equal(out.receipts[0].exit_code,null);
 });
