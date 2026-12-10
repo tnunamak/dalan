@@ -61,12 +61,15 @@ try {
     return {id,claim:claim.value};
   };
   const handoff=await submitWorkerFixture('release-once');
-  const releaseArgs={request_id:handoff.id,claim_id:handoff.claim.claim_id,epoch:handoff.claim.epoch,note:'Left a continuity note.'};
+  const releaseArgs={request_id:handoff.id,claim_id:handoff.claim.claim_id,epoch:handoff.claim.epoch,note:'Left a continuity note. '+ '配'.repeat(3000)};
   const deniedRelease=await stable.mcp('W1','release',{...releaseArgs,epoch:releaseArgs.epoch+1});
   assert.match(deniedRelease.error,/epoch/);
   const released=await stable.mcp('W1','release',releaseArgs);
   assert.equal(released.value?.released,true);
   assert.equal(released.value?.duplicate,false);
+  const savedContinuity=stable.q1('SELECT note FROM progress WHERE request_id=? ORDER BY rowid DESC LIMIT 1',handoff.id)?.note;
+  assert.ok(savedContinuity?.startsWith('Left a continuity note.'));
+  assert.ok(Buffer.byteLength(savedContinuity)<=4096&&savedContinuity.endsWith(' [note truncated]'),'schema-valid multibyte note does not prevent release');
   const repeated=await stable.mcp('W1','release',releaseArgs);
   assert.equal(repeated.value?.duplicate,true);
   const successor=await stable.mcp('W1','claim',{request_id:handoff.id,claimant:'release-successor'});

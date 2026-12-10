@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { randomBytes } from 'node:crypto';
 import { Store } from '../src/store.mjs';
 import { lifecycleMetrics, explainMetrics } from '../src/lifecycle.mjs';
+import { registerSecret } from '../src/redaction.mjs';
 
 const home=await mkdtemp(join(tmpdir(),'dalan-bridge-lease-'));
 const assert=(ok,message)=>{if(!ok) throw new Error(message);};
@@ -33,18 +34,39 @@ const row=(s,id)=>s.db.prepare('SELECT status,cancelled_reason FROM assignments 
     assert(row(s,'give-back').status==='claimed','progress is not a release');
     assert(rejected(()=>s.releaseWorkerClaim('give-back',c.claim_id,c.epoch+1,'wrong epoch')),'wrong epoch refused');
     assert(rejected(()=>s.releaseWorkerClaim('give-back',c.claim_id,c.epoch,'wrong principal',{subject:'another'})),'other principal refused');
+    const setConnection=s.db.prepare("UPDATE claims SET connection_id=? WHERE request_id=?");
+    setConnection.run('fixture-holding-connection','give-back');
+    assert(rejected(()=>s.releaseWorkerClaim('give-back',c.claim_id,c.epoch,undefined,{connectionId:'foreign-connection'})),'an active grant cannot be released from a different connection');
+    assert(row(s,'give-back').status==='claimed','foreign release is inert');
+    setConnection.run(null,'give-back');
+    s.db.prepare("INSERT INTO check_jobs(id,request_id,claim_id,check_id,diff_sha256,status,started_at,stop_verified) VALUES(?,?,?,?,?,'running',?,0)")
+      .run('check-release-fixture','give-back',c.claim_id,'fixture','a'.repeat(64),iso(now));
+    assert(rejected(()=>s.releaseWorkerClaim('give-back',c.claim_id,c.epoch)),'live check blocks release');
+    s.db.prepare("UPDATE check_jobs SET status='completed' WHERE id='check-release-fixture'").run();
+    assert(rejected(()=>s.releaseWorkerClaim('give-back',c.claim_id,c.epoch)),'unverified check stop blocks release');
+    s.db.prepare("UPDATE check_jobs SET stop_verified=1 WHERE id='check-release-fixture'").run();
     const currentTime=now;
-    const receipt=s.releaseWorkerClaim('give-back',c.claim_id,c.epoch,'A real continuity note');
+    const inertPrivateNote=['private','release','fixture','value'].join('-');
+    registerSecret(inertPrivateNote);
+    const receipt=s.releaseWorkerClaim('give-back',c.claim_id,c.epoch,'QUESTION: A real continuity note '+inertPrivateNote+' '+ '配'.repeat(3000));
     assert(receipt.released&&!receipt.duplicate&&row(s,'give-back').status==='queued','release immediately gives up the lane');
     assert(s.releaseWorkerClaim('give-back',c.claim_id,c.epoch,'duplicated note').duplicate,'exact release retry is inert');
     assert(!s.get('give-back').progress.some(e=>e.note==='duplicated note'),'retry cannot rewrite notes');
-    assert(s.get('give-back').progress.some(e=>e.note==='A real continuity note'),'notes survive requeue');
+    const savedNote=s.get('give-back').progress.find(e=>e.note.startsWith('QUESTION: A real continuity note '))?.note;
+    assert(Buffer.byteLength(savedNote??'')<=4096&&savedNote?.endsWith('配'),'a multibyte note is saved without splitting it');
+    assert(!savedNote?.includes(inertPrivateNote),'registered private text is redacted before clipping and storage');
+    const queuedNotes=s.db.prepare("SELECT body FROM notifications WHERE request_id=? AND kind='wait' AND body IS NOT NULL").all('give-back');
+    assert(queuedNotes.length===1,'a released question is forwarded once, including after an exact replay');
+    assert(JSON.parse(queuedNotes[0].body).note===savedNote,'forwarded question uses the sanitized continuity note');
+    assert(rejected(()=>s.releaseWorkerClaim('give-back',c.claim_id,c.epoch,undefined,{connectionId:'foreign-connection'})),'other connection cannot replay receipt');
     assert(rejected(()=>s.finish('give-back',c.claim_id,'completed','too late','should not write')),'released claim cannot finish');
     const again=claim(s,'give-back');
     assert(now===currentTime&&again.epoch>c.epoch,'successor claims a new epoch without waiting on the abandoned lease');
     const completed=s.finish('give-back',again.claim_id,'completed','ordinary finish','ordinary result');
     assert(s.get('give-back').report.receipt_id===completed.receipt_id&&
       s.get('give-back').report.result==='ordinary result','the new worker can use the unchanged finish path');
+    assert(s.releaseWorkerClaim('give-back',c.claim_id,c.epoch).duplicate,'original receipt survives successor finish');
+    assert(rejected(()=>s.releaseWorkerClaim('give-back',c.claim_id,c.epoch,undefined,{connectionId:'foreign-connection'})),'successor does not authorize a foreign replay');
   } finally {s.db.close();}
 }
 

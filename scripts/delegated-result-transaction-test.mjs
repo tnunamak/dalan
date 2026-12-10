@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { projectLegacyResult } from '../src/delegated-result-fields.mjs';
 import { Store } from '../src/store.mjs';
+import { Workspace } from '../src/workspace.mjs';
 import { readFrozenRequirements, isCheckStillPermitted } from '../src/delegated-frozen-requirements.mjs';
 import { formatGetSummary } from '../src/get-summary.mjs';
 import { ownerReportProjection } from '../src/owner-report-return.mjs';
@@ -283,6 +284,27 @@ for(const [expected,observe,checkId] of reasons) {
   });
 }
 
+test('workspace finish records the no-default-check fact on the final diff',async t=>{
+  const {store}=fixture(t), id='notrun-workspace-finish', claim=start(store,id);
+  const input={github_repo:'fixture/repo',base_sha:'a'.repeat(40)};
+  store.db.prepare("UPDATE assignments SET execution='host',payload=json_set(payload,'$.inputs',json(?)) WHERE request_id=?")
+    .run(JSON.stringify([input]),id);
+  // Stub repository preparation, not the check path or lifecycle write.
+  const workspace=Object.assign(Object.create(Workspace.prototype),{store,
+    checkEffects:new Map(),activeChecks:new Set(),
+    ensure:()=>({dir:'/fixture',input}),
+    diff:()=>({sha256:finalDiff,paths:['fixture.mjs']}),
+    finishCheckChoice:()=>null
+  });
+  const actor=store.db.prepare("SELECT actor,reason,scope FROM lifecycle_events WHERE request_id=? AND type='check_skipped' ORDER BY id DESC");
+  await workspace.checkBeforeFinish(id,claim,subject,worker);
+  await workspace.checkBeforeFinish(id,claim,subject,worker);
+  assert.deepEqual(actor.all(id).map(event=>({...event})),[{actor:`worker:${subject}`,reason:'no_default_check',scope:'check-input:'+finalDiff}]);
+  finish(store,id,claim,{diff_sha256:finalDiff});
+  const result=store.get(id).report.delegated_result.verification;
+  assert.equal(result.state,'not_run');
+  assert.equal(result.reason,'no_check_for_changed_paths');
+});
 test('stored E5 diagnostics follow reason precedence and are not recomputed on read',t=>{
   const {store}=fixture(t), id='notrun-priority', claim=start(store,id);
   store.db.prepare("UPDATE assignments SET execution='host' WHERE request_id=?").run(id);
@@ -307,6 +329,8 @@ test('not_run ignores unbound and superseded attempts, while preserving a final 
     diffMarker+'check_id=foreign;scope_paths_read_isolation_unavailable',{claim_id:claim});
   store.lifecycle(id,'check_skipped','system',
     'check_id=older-unbound;no_default_check',{claim_id:claim});
+  store.lifecycle(id,'check_skipped','system',
+    diffMarker+'check_id=final-gate;scope_paths_read_isolation_unavailable',{claim_id:claim});
   store.lifecycle(id,'check_skipped','system',
     diffMarker+'check_id=final-gate;host_check_not_allowlisted',{claim_id:claim});
   finish(store,id,claim,{diff_sha256:finalDiff});
