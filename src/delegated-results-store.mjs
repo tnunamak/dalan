@@ -41,7 +41,7 @@ export function migrateDelegatedResults(db) {
   `);
 }
 
-export function recordDelegatedResult(db,{requestId,receipt,notificationId,at,outcome,reason,implementation,evidence,sealedCandidate}) {
+export function recordDelegatedResult(db,{requestId,receipt,notificationId,at,outcome,reason,implementation,evidence,sealedCandidate,materializedCandidate}) {
   if(typeof requestId!=='string'||!requestId) throw new Error('delegated result requires its request id');
   if(!db.isTransaction) throw new Error('delegated result requires the report transaction');
   const candidateDigest=sealedCandidate?.sha256??null;
@@ -61,6 +61,7 @@ export function recordDelegatedResult(db,{requestId,receipt,notificationId,at,ou
     bridgeChecks:[],
     notApplied:candidateDigest?[{result_id:receipt,reason:'landing_not_requested'}]:[]
   });
+  if(materializedCandidate) fields.candidate=materializedCandidate;
   db.prepare('INSERT INTO delegated_results(report_id,request_id,fields) VALUES(?,?,?)').run(receipt,requestId,JSON.stringify(fields));
   const insert=db.prepare(`INSERT INTO delegated_result_obligations
     (report_id,request_id,kind,state,operation_id,receipt,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)`);
@@ -83,5 +84,16 @@ export function readDelegatedResult(db,receipt) {
       !(kind==='landing'&&fields.landing.state==='not_requested'))
     .map(entry=>({...entry,receipt:entry.receipt===null?null:JSON.parse(entry.receipt)}));
   const receipts = db.prepare('SELECT body FROM delegated_result_receipts WHERE report_id=?').get(receipt);
+  if(fields.candidate?.state==='materialized') {
+    const {materialized_path,...publicCandidate}=fields.candidate;
+    fields.candidate=publicCandidate;
+  }
   return {...fields,obligations,...(receipts?{receipts:JSON.parse(receipts.body)}:{})};
+}
+
+export function readPrivateMaterializedCandidate(db,requestId) {
+  const row=db.prepare(`SELECT dr.fields FROM delegated_results dr JOIN reports r ON r.receipt_id=dr.report_id
+    WHERE r.request_id=? AND dr.request_id=r.request_id AND r.late=0`).get(requestId);
+  const candidate=row?JSON.parse(row.fields).candidate:null;
+  return candidate?.state==='materialized'?candidate:null;
 }

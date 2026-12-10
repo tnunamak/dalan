@@ -41,6 +41,7 @@ import {migrateProtocolDelivery} from './protocol-delivery-driver.mjs';
 import {migrateProtocolStopObserver} from './protocol-stop-observer.mjs';
 import { migrateDelegatedResults, recordDelegatedResult, readDelegatedResult } from './delegated-results-store.mjs';
 import { delegatedCandidate, migrateDelegatedReceipts, recordDelegatedReceipts, recordDelegatedUse } from './delegated-receipts-store.mjs';
+import { bindFinishMaterialization, FINISH_MATERIALIZATION } from './delegated-materialized-candidate.mjs';
 import {destinationVersion,validT3ThreadId} from './destinations/index.mjs';
 
 function deliveryColumns(value) {
@@ -4589,11 +4590,22 @@ export class Store {
     if(unread) return unread;
     checkBlockedReportReason(outcome,summary);
     if(captureEvidence) evidence=captureEvidence();
+    const preparedMaterialization=evidence?.[FINISH_MATERIALIZATION];
+    if(preparedMaterialization) {
+      evidence={...evidence};
+      delete evidence[FINISH_MATERIALIZATION];
+    }
     const completionWarning=implementationCompletionWarning(a.execution_scope,outcome,evidence);
     if(completionWarning)evidence={...evidence,implementation_completion_warning:completionWarning};
     this.recordClaimDenials(id,`${summary}\n${result}`,worker);
     evidence=associateFinishPatch(evidence,this.db,id,claimId,claim.epoch);
-    const receipt=`report_${randomUUID()}`, encodedEvidence=evidence?JSON.stringify(evidence):null;
+    const paths=this.db.prepare("SELECT json_extract(payload,'$.scope_paths') paths FROM assignments WHERE request_id=?").get(id)?.paths;
+    const sealedCandidate=delegatedCandidate(this.db,{requestId:id,claimId,epoch:claim.epoch,evidence,
+      scopePaths:scopePathsOrNull(paths)});
+    const materialization=a.execution_scope==='implementation' ? bindFinishMaterialization(preparedMaterialization,{
+      requestId:id,claimId,epoch:claim.epoch,sealedPatch:sealedCandidate,baseSha:evidence?.base_sha
+    }) : null;
+    const receipt=materialization?.report_id??`report_${randomUUID()}`, encodedEvidence=evidence?JSON.stringify(evidence):null;
     // Authorize and timestamp the report at the insert, after evidence capture.
     const recordedAt=this.nowMs();
     if(this.facadeWithdrawalDue(id,recordedAt)) throw new FacadeFinishCutoff(recordedAt);
@@ -4607,11 +4619,9 @@ export class Store {
     this.suppressFinishedQuestions(id);
     const notificationId=`evt_${randomUUID()}`;
     this.db.prepare('INSERT INTO notifications(id,kind,request_id,created_at) VALUES(?,?,?,?)').run(notificationId,this.deliveryKind(id,'t3'),id,this.stamp());
-    const paths=this.db.prepare("SELECT json_extract(payload,'$.scope_paths') paths FROM assignments WHERE request_id=?").get(id)?.paths;
-    const sealedCandidate=delegatedCandidate(this.db,{requestId:id,claimId,epoch:claim.epoch,evidence,
-      scopePaths:scopePathsOrNull(paths)});
     recordDelegatedResult(this.db,{requestId:id,receipt,notificationId,at:iso(recordedAt),outcome,
-      reason:blockedReportReason(summary),implementation:a.execution_scope==='implementation',evidence,sealedCandidate});
+      reason:blockedReportReason(summary),implementation:a.execution_scope==='implementation',evidence,sealedCandidate,
+      materializedCandidate:materialization?.candidate});
     recordDelegatedReceipts(this.db,{reportId:receipt,requestId:id,claimId,epoch:claim.epoch,
       notificationId,at:iso(recordedAt),candidate:sealedCandidate});
     this.laneFreed();

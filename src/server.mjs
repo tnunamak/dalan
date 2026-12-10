@@ -1944,7 +1944,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         if(!existing) checkFinishResult(a.result,a.summary);
         store.applyFacadeWithdrawal(requestId);
         const request=existing?null:store.get(requestId);
-        let captureEvidence=null;
+        let captureEvidence=null,preparedMaterialization=null;
         const workerRuns=parseWorkerRuns(a.runs,a.run_limit,redactOutput), workerSession=parseWorkerSession(a.session,store.nowMs());
         const hasWorkerPin=workerRuns.runs.some(run=>run.source_pin);
         const pinsOf=report=>report?JSON.parse(report.pins??'[]'):undefined;
@@ -1991,8 +1991,13 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
                 ...repaired.marks};
             }
           }
-          if(workerWorkspaceEnabled&&request.status==='claimed'&&(request.assignment.execution_scope==='implementation'||request.assignment.output_paths?.length))
-            captureEvidence=onRollback=>workspace.snapshotInTransaction(requestId,claimId,subject,worker,onRollback);
+          if(workerWorkspaceEnabled&&request.status==='claimed'&&(request.assignment.execution_scope==='implementation'||request.assignment.output_paths?.length)) {
+            if(request.assignment.execution_scope==='implementation') {
+              // Materialize before the transaction; the transaction independently attests its exact patch.
+              preparedMaterialization=workspace.prepareMaterializedFinish(requestId,claimId,subject,worker);
+            }
+            captureEvidence=onRollback=>workspace.snapshotInTransaction(requestId,claimId,subject,worker,onRollback,preparedMaterialization);
+          }
           if(!pagedRead&&request.status==='claimed'&&request.assignment.execution_scope==='read-only') {
             const archiveWorkspace=workspace??new Workspace(store,false),snapshot=captureEvidence;
             captureEvidence=onRollback=>{
@@ -2010,6 +2015,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
             return pinChecks.length?{...evidence,worker_pin_checks:pinChecks}:evidence;
           };
         }
+        try {
         // A concurrent finish may have committed during workspace awaits.
         // Only its original pin evidence is eligible for exact replay.
         if(request?.execution==='worker') {
@@ -2027,7 +2033,20 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         // The finish is committed: the tree serves nothing further, so clean it now instead of waiting for the
         // sweep (cleanup is never awaited, and an active check or a failed removal is left to the sweep).
         cleanupFinishedWorkspace(requestId);
-        return finishReply({...receipt,...repaired.marks},{principal,requestId,claimId,signal}); }
+        return finishReply({...receipt,...repaired.marks},{principal,requestId,claimId,signal});
+        } finally {
+          // A failed commit or mismatched final patch must not leave a new,
+          // unreferenced checkout. Best-effort cleanup never masks a report.
+          if(preparedMaterialization?.candidate) {
+            try {
+              if(!workspace.discardUncommittedMaterialization(requestId,preparedMaterialization))
+                log({kind:'materialized_cleanup_pending',request_id:requestId});
+            } catch {
+              log({kind:'materialized_cleanup_pending',request_id:requestId});
+            }
+          }
+        }
+      }
     case 'list_files': await workspace.makeRoom(id(a.request_id));workspaceFence();return workspace.list(id(a.request_id),id(a.claim_id,'claim_id'),subject,a.path,a.limit??200,worker,a.cursor);
     case 'read_file': await workspace.makeRoom(id(a.request_id));workspaceFence();return workspace.read(id(a.request_id),id(a.claim_id,'claim_id'),subject,a.path,a.start_line??1,a.max_lines??200,worker);
     case 'apply_patch': {
