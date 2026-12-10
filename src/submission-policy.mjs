@@ -1,6 +1,6 @@
 import { defaultPath } from './paths.mjs';
 import { serviceHomeFor } from './default-home.mjs';
-import { secretContent, hasSecretContent, hasCredentialHints, registerSecret, registeredSecrets } from './redaction.mjs';
+import { secretContent, secretContentRule, hasSecretContent, hasCredentialHints, registerSecret, registeredSecrets } from './redaction.mjs';
 import {gitEnv} from './git-env.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -506,7 +506,7 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
   checkInstructionSize(pagedReadPrior?{...rendered,scope_paths:[]}:rendered);
   if([authority,grantedAuthority].some(pattern=>pattern.test([rendered.brief,rendered.expected_output,scopeText].join('\n')))) throw new Error('live-slot or expanded-authority claim in instructions');
   // A caller-provided diff header is not proof that its text came from the pinned source.
-  if(hasSecretContent(rendered)) throw new Error('hard sensitive content exclusion');
+  if(hasSecretContent(rendered)) throw secretTextRefusal(rendered);
   // Labelled values are medium precision: every output sink masks them, so intake warns instead of refusing.
   if(hasCredentialHints(rendered)) warn('the assignment contains a credential-labelled value; output to the worker masks it, so pass credentials through the bridge, not the brief');
   for(const candidate of rendered.inputs??[]) {
@@ -773,6 +773,17 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
       if(rest.length) error.suggested_scope_paths=rest;
       throw error;
     }
+    // A changed file whose part of the pinned diff holds secret content refuses the job, naming the file, line and rule.
+    // A read-only job submitted with --exclude-sensitive leaves such files out instead and reviews the rest.
+    const diffSecrets=diffSecretLocations(scan.diff,scan.diffFiles);
+    const secretDropped=new Set();
+    if(diffSecrets.length&&excludeSensitive&&rendered.execution_scope!=='implementation') {
+      for(const hit of diffSecrets) {
+        if(hit.path===null) throw secretPatchRefusal(hit);
+        secretDropped.add(hit.path);
+        if(!dropped.some(d=>d.path===hit.path)) dropped.push({path:hit.path,reason:`secret content in this change (${describeSecretHit(hit)})`});
+      }
+    }
     // Implementation scopes keep their directory grants and physically withhold unnamed
     // sensitive files. Read-only directory scopes are narrowed to exclude them.
     // Named paths and patch paths still refuse above and below.
@@ -819,7 +830,7 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
     const inspectPatchPath=file=>{
       inspectPath(file);
       const key=file.normalize('NFC').toLowerCase();
-      if(dropped.some(({path})=>{const excluded=path.normalize('NFC').toLowerCase();return key===excluded||key.startsWith(`${excluded}/`);})) throw new Error(`patch touches excluded scope path: ${file}`);
+      if(!secretDropped.has(file)&&dropped.some(({path})=>{const excluded=path.normalize('NFC').toLowerCase();return key===excluded||key.startsWith(`${excluded}/`);})) throw new Error(`patch touches excluded scope path: ${file}`);
       if(!within(file,scope)) throw new Error(`patch outside scope_paths: ${file}`);
     };
     for(const file of scan.diffFiles) inspectPatchPath(file);
@@ -835,7 +846,13 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
       }
     }
     const patch=[scan.diff,input.input_patch||''].join('\n');
-    if(secretContent.test(patch)) throw new Error('hard sensitive patch content exclusion');
+    const unexcluded=diffSecrets.find(hit=>!secretDropped.has(hit.path));
+    if(unexcluded) throw secretPatchRefusal(unexcluded);
+    const kept=secretDropped.size?withoutDiffFiles(scan.diff,scan.diffFiles,secretDropped):scan.diff;
+    if(secretContent.test([kept,input.input_patch||''].join('\n'))) {
+      const [hit]=input.input_patch?diffSecretLocations(input.input_patch,[]):[];
+      throw secretPatchRefusal(hit??{path:null,line:null,change:null,rule:secretContentRule(kept)});
+    }
     // The PR diff and input_patch are code under review: path-shaped tokens get the hard and policy checks, like an inlined diff.
     codeInDiffFences(patch,inspectCode);
     for(const m of patch.matchAll(/^(?:diff --git a\/(.+) b\/(.+)|(?:---|\+\+\+) [ab]\/(.+)|(?:rename (?:from|to)|copy (?:from|to)) (.+))$/gm)) for(const file of m.slice(1).filter(Boolean)) {
@@ -886,6 +903,64 @@ function pagedReadFiles(regularFiles,scope,dropped) {
   if(files.some(path=>!isLiteralScopePath(path)||path.split('/').some(part=>part.toLowerCase()==='.git')||hasSecretContent(path))) return null;
   // Bound the persisted and machine-readable list independently of the brief.
   return bytes(JSON.stringify(files))<=pagedReadListLimit?files:null;
+}
+// Diff sections by file. The b/ side names the file, matched against git's own name list so a path with
+// spaces is read whole; a header no listed name ends is left unnamed.
+function* diffSections(diff,names) {
+  for(const section of String(diff).split(/^(?=diff --git )/m)) {
+    if(!section.startsWith('diff --git ')) continue;
+    const header=section.split('\n',1)[0];
+    const path=names.length?names.filter(name=>header.endsWith(` b/${name}`)).sort((a,b)=>b.length-a.length)[0]??null
+      :/^diff --git a\/.+ b\/(.+)$/.exec(header)?.[1]??null;
+    yield {path,section};
+  }
+}
+// Each changed file whose diff holds secret content, with the first line that shows it: the new-file line for an
+// added or context line, the old-file line for a removed one. Never the matched text. A match spread over several
+// lines (a key body) has no single line; a path that itself looks secret is not named.
+export function diffSecretLocations(diff,names=[]) {
+  const out=[];
+  for(const {path,section} of diffSections(diff,names)) {
+    if(!hasSecretContent(section)) continue;
+    let oldLine=0,newLine=0,inHunk=false,found=null;
+    for(const line of section.split('\n')) {
+      const hunk=/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
+      if(hunk) {oldLine=Number(hunk[1]);newLine=Number(hunk[2]);inHunk=true;continue;}
+      if(!inHunk) continue;
+      const change=line[0]==='+'?'added':line[0]==='-'?'removed':line[0]===' '?'context':null;
+      if(!change) {inHunk=line==='\\ No newline at end of file';continue;}
+      const rule=secretContentRule(line.slice(1));
+      if(rule) {found={line:change==='removed'?oldLine:newLine,change,rule};break;}
+      if(change!=='added') oldLine++;
+      if(change!=='removed') newLine++;
+    }
+    out.push({path:path!==null&&!hasSecretContent(path)?path:null,line:found?.line??null,change:found?.change??null,rule:found?.rule??secretContentRule(section)??'private_key_armor'});
+  }
+  return out;
+}
+function withoutDiffFiles(diff,names,leave) {
+  let kept='';
+  for(const section of String(diff).split(/^(?=diff --git )/m)) {
+    const [file]=section.startsWith('diff --git ')?[...diffSections(section,names)]:[];
+    if(!file||file.path===null||!leave.has(file.path)) kept+=section;
+  }
+  return kept;
+}
+const describeSecretHit=hit=>[hit.line!==null?`${hit.change} line ${hit.line}`:null,`rule ${hit.rule}`].filter(Boolean).join(', ');
+function secretPatchRefusal(hit) {
+  return new Error(`hard sensitive patch content exclusion: ${hit.path??'a changed file'} (${describeSecretHit(hit)})`);
+}
+// The first assignment field, and line in it, that holds secret content. Field names are the schema's own.
+function secretTextRefusal(rendered) {
+  const fields=[...Object.entries(rendered).filter(([,value])=>typeof value==='string'),
+    ...(rendered.inputs??[]).flatMap((input,i)=>typeof input?.input_patch==='string'?[[`inputs[${i}].input_patch`,input.input_patch]]:[])];
+  for(const [field,value] of fields) {
+    if(!hasSecretContent(value)) continue;
+    const lines=value.split('\n'),at=lines.findIndex(line=>secretContentRule(line));
+    const rule=at>=0?secretContentRule(lines[at]):secretContentRule(value)??'private_key_armor';
+    return new Error(`hard sensitive content exclusion: ${field} (${at>=0?`line ${at+1}, `:''}rule ${rule})`);
+  }
+  return new Error('hard sensitive content exclusion');
 }
 export function narrowScope(scope,files,bad) {
   const badSet=new Set(bad),badDirs=new Set(),children=new Map(),add=(dir,child)=>{if(!children.has(dir)) children.set(dir,new Set());children.get(dir).add(child);};

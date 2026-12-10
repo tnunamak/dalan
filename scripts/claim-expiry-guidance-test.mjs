@@ -136,4 +136,45 @@ try {
 
   } finally {configured.db.close();}
   console.log('PASS actionable expired question, cancelled-after-expiry reason and unchanged late-output fences');
+  {
+    // A read-only repository job that would end with no verdict, never having read its workspace, is turned back
+    // once per claim with the route that works. Without workspace tools, or after a read, the finish is stored.
+    const reads=new Store(path.join(dir,'reads.db'),{now:()=>now});
+    try {
+      const job=(id,extra={})=>{
+        reads.submit({schema_version:1,request_id:id,brief:'Review the change.',expected_output:'verdict',execution_scope:'read-only',
+          inputs:[{github_repo:'o/r',base_sha:'a'.repeat(40),head_sha:'b'.repeat(40)}],scope_paths:['src'],...extra},{mode:'none'},null,'owner');
+        return reads.claim(id,'worker','subject',10);
+      };
+      const blocked=(id,claim)=>reads.finish(id,claim.claim_id,'blocked','reason: other, the clone failed an execution-risk check','no verdict','subject');
+      assert.doesNotMatch(reads.guidanceFor('worker',{execution_scope:'read-only',inputs:[{github_repo:'o/r'}]}),/Do not clone/);
+      reads.workspaceReads=()=>true;
+      assert.match(reads.guidanceFor('worker',{execution_scope:'read-only',inputs:[{github_repo:'o/r'}]}),/read_file; workspace_result shows the change against the base\. Do not clone/);
+      assert.doesNotMatch(reads.guidanceFor('worker',{execution_scope:'read-only',inputs:[]}),/Do not clone/);
+      const first=job('unread-review');
+      const turned=blocked('unread-review',first);
+      assert.equal(turned.deferred,true);assert.equal(turned.terminal,false);
+      assert.match(turned.guidance,/^Finish not stored: this job has no verdict and its workspace was never read\..*Then finish again\./);
+      assert.equal(reads.get('unread-review').status,'claimed');
+      assert.equal(reads.db.prepare("SELECT count(*) n FROM owner_notes WHERE request_id='unread-review' AND id GLOB 'note_bridge_unread_*'").get().n,1);
+      const stored=blocked('unread-review',first);
+      assert.notEqual(stored.deferred,true);
+      assert.equal(reads.get('unread-review').report.outcome,'blocked');
+      const read=job('read-review');
+      reads.recordToolActivity('read-review','subject','dot','read_file',{workspace:true,claimId:read.claim_id});
+      assert.notEqual(blocked('read-review',read).deferred,true);
+      // A scope denial, unclear brief or owner decision is stored at once: reading cannot change it.
+      const denied=job('denied-review');
+      assert.notEqual(reads.finish('denied-review',denied.claim_id,'blocked','reason: scope_denied, the bundle is outside policy','No source bytes returned.','subject').deferred,true);
+      const implementation=job('unread-build',{execution_scope:'implementation'});
+      assert.notEqual(blocked('unread-build',implementation).deferred,true);
+      reads.workspaceReads=()=>false;
+      const noTools=job('no-tools-review');
+      assert.notEqual(blocked('no-tools-review',noTools).deferred,true);
+      reads.workspaceReads=()=>true;
+      const done=job('done-review');
+      assert.notEqual(reads.finish('done-review',done.claim_id,'completed','merge','verdict: merge','subject').deferred,true);
+    } finally {reads.db.close();}
+    console.log('PASS an unread read-only repository job is turned back once with the workspace route');
+  }
 } finally {store.db.close();fs.rmSync(dir,{recursive:true,force:true});}
