@@ -104,6 +104,11 @@ export class PullQueue {
       if(old) {
         this.assertOwner(old,ownerToken);
         if(old.intent_digest!==intent) throw new Error('request_id conflict');
+        const savedOptions=JSON.parse(old.options);
+        // Pre-snapshot orders did not pass today's gate. Do not claim that
+        // their unchanged submission is admissible if acquisition would refuse.
+        if(!old.child_request_id&&!Object.hasOwn(savedOptions,'acceptedFrozenRequirements'))
+          this.store.verificationRequirements(JSON.parse(old.payload),savedOptions.execution,{warn:false});
         return {request_id:old.request_id,work_order_id:old.work_order_id,status:old.child_request_id?this.store.get(old.child_request_id).status:this.project(old).status,duplicate:true,...(dryRun?{dry_run:true,stored:false,verdict:'admissible'}:{})};
       }
       if(this.store.hasAssignment(payload.request_id)) throw new Error('request_id conflict');
