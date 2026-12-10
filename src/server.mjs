@@ -861,7 +861,7 @@ const clipWithMarker=(text,max,marker)=>`${Store.clipBytes(text,max-Buffer.byteL
 function repairArguments(name,args) {
   const marks={};
   if(!args||typeof args!=='object'||Array.isArray(args)) return {args,marks};
-  if(name==='progress'&&typeof args.note==='string'&&Buffer.byteLength(args.note)>NOTE_MAX) {
+  if((name==='progress'||name==='release')&&typeof args.note==='string'&&Buffer.byteLength(args.note)>NOTE_MAX) {
     marks.note_truncated=true;
     return {args:{...args,note:clipWithMarker(args.note,NOTE_MAX,' [note truncated]')},marks};
   }

@@ -69,7 +69,7 @@ try {
   assert.equal(released.value?.duplicate,false);
   const savedContinuity=stable.q1('SELECT note FROM progress WHERE request_id=? ORDER BY rowid DESC LIMIT 1',handoff.id)?.note;
   assert.ok(savedContinuity?.startsWith('Left a continuity note.'));
-  assert.ok(Buffer.byteLength(savedContinuity)<=4096&&savedContinuity.endsWith('配'),'schema-valid multibyte note does not prevent release');
+  assert.ok(Buffer.byteLength(savedContinuity)<=4096&&savedContinuity.endsWith(' [note truncated]'),'schema-valid multibyte note does not prevent release');
   const repeated=await stable.mcp('W1','release',releaseArgs);
   assert.equal(repeated.value?.duplicate,true);
   const successor=await stable.mcp('W1','claim',{request_id:handoff.id,claimant:'release-successor'});
