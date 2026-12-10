@@ -8,6 +8,7 @@ const home=fs.mkdtempSync(path.join(os.homedir(),'.tmp','dalan-move2-unit-'));
 process.env.HOME=home;
 const {compileWorkOrder,VERDICT_EXIT,formatVerdict,reasonsFromError}=await import('../src/work-order.mjs');
 const {validateSubmission,validateSubmissionAsync,renderAssignment,submissionLimits}=await import('../src/submission-policy.mjs');
+const {registerSecret}=await import('../src/redaction.mjs');
 const {Store,QUEUE_WINDOW}=await import('../src/store.mjs');
 const {admitAdapterCapabilities}=await import('../src/execution.mjs');
 const {parseWorkers}=await import('../src/workers.mjs');
@@ -27,6 +28,14 @@ try {
     assert.equal(nested[0].field,'inputs[0].input_patch');
     const unknown=reasonsFromError(new Error('hard sensitive content exclusion: inputs[0].unknown (rule fixture)'));
     assert.equal(unknown[0].field,'inputs');
+    assert.doesNotMatch(unknown[0].message,/inputs\[0\]\.unknown/);
+    const sentinel=['fixture','private','diagnostic','value'].join('-');
+    registerSecret(sentinel);
+    const located=await compile(assignment({inputs:[{url:`https://fixture.invalid/${sentinel}`}]}));
+    assert.equal(located.verdict,'reject');
+    assert.equal(located.reasons[0].code,'secret_content');
+    assert.equal(located.reasons[0].field,'inputs[0].url');
+    assert.ok(!JSON.stringify(located.reasons).includes(sentinel));
   }
   const fullWorker='configured-worker', availableWorker='available-worker';
   const queues={by_worker:{[fullWorker]:{queued_normal:5},[availableWorker]:{queued_normal:0}},default_worker:fullWorker};

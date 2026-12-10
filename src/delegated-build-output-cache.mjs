@@ -3,6 +3,21 @@ import { createHash } from 'node:crypto';
 const fingerprint = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const id = value => typeof value === 'string' && /^[A-Za-z0-9_.@\/-]{1,200}$/.test(value);
 
+// Consumed only by the trusted owner check loader.
+export function normalizeFirstPartyBuild(recipe) {
+  const fail=()=>{throw new Error('invalid first_party_build');};
+  if(!recipe||typeof recipe!=='object'||!Array.isArray(recipe.argv)||!recipe.argv.length||
+    !Array.from(recipe.argv).every((arg,i)=>typeof arg==='string'&&!arg.includes('\0')&&(i!==0||arg.trim()))||
+    !Array.isArray(recipe.output_paths)||!recipe.output_paths.length||recipe.output_paths.length>32)
+    return fail();
+  const paths=recipe.output_paths;
+  const valid=value=>typeof value==='string'&&value.length<=240&&
+    value.split('/').length>=2&&value.split('/').every(part=>/^[A-Za-z0-9_.-]+$/.test(part)&&
+      !['.','..','.git','node_modules'].includes(part));
+  if(!Array.from(paths).every(valid)||new Set(paths).size!==paths.length) return fail();
+  return {argv:[...recipe.argv],output_paths:[...paths].sort()};
+}
+
 const INPUTS=Object.freeze(['repository','package_id','source_tree_sha256','dependency_sha256',
   'recipe_sha256','toolchain_sha256','environment_sha256']);
 function freezeInputs(value) {

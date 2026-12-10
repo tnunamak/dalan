@@ -1,4 +1,5 @@
 import { defaultPath,workspaceRoot } from './paths.mjs';
+import { normalizeFirstPartyBuild } from './delegated-build-output-cache.mjs';
 import { readEnv } from './env.mjs';
 import { fetchMirror } from './mirror-fetch.mjs';
 import { gitEnv } from './git-env.mjs';
@@ -460,7 +461,11 @@ export function ownerCheck(repo, checkId) {
 }
 
 function normalizeOwnerCheck(check, id) {
-  try { return normalizeCheck(check, id); }
+  try {
+    const normalized=normalizeCheck(check,id);
+    return check.first_party_build===undefined ? normalized :
+      {...normalized,first_party_build:normalizeFirstPartyBuild(check.first_party_build)};
+  }
   catch (error) {
     // Only use known validator messages. A command, configured value, or path must never enter a worker-visible error.
     const message = String(error?.message ?? '');

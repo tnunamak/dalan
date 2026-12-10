@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createHash, randomUUID } from 'node:crypto';
+import { normalizeFirstPartyBuild } from './delegated-build-output-cache.mjs';
 
 // The fixed production unit reserves one active envelope per Unix user.
 // The 4 GiB memory ceiling covers the heaviest measured suite-class workload. The metric is the cgroup's peak, which counts page cache and
@@ -105,7 +106,7 @@ export async function runHostBudget(options) {
   } catch(error) { if(spawned) error.hostInvoked=true;throw error; }
 }
 
-async function runHostBudgetAttempt({ dir, budgets, phases, maskPaths = [], sourceExemptions = [], executionInputSha256 = null, checkRunId, receiptDir, cancelled = () => false, onStarted, onOutputStarted, enabled = readEnv('DALAN_HOST_CHECKS') === '1', now = () => performance.now() }, onSpawned) {
+async function runHostBudgetAttempt({ dir, budgets, phases, firstPartyBuild, maskPaths = [], sourceExemptions = [], executionInputSha256 = null, checkRunId, receiptDir, cancelled = () => false, onStarted, onOutputStarted, enabled = readEnv('DALAN_HOST_CHECKS') === '1', now = () => performance.now() }, onSpawned) {
   if (!enabled) throw new Error('host_execution_disabled: set DALAN_HOST_CHECKS=1 to opt in');
   if (process.platform !== 'linux') throw new Error(`host budget backend unavailable on ${process.platform}`);
   budgets = parseHostBudget(budgets);
@@ -127,6 +128,15 @@ async function runHostBudgetAttempt({ dir, budgets, phases, maskPaths = [], sour
   const goModules=resolvePreparedGoModules(workingDir);
   const protectedPaths=['node_modules','package.json','package-lock.json','pnpm-lock.yaml','pnpm-workspace.yaml','go.mod','go.sum',...Object.keys(dependencies?.workspaces??{}).flatMap(name=>[`${name}/node_modules`,`${name}/package.json`]),...Object.keys(dependencies?.local_files??{})];
   const overlaps=(a,b)=>a===b||a.startsWith(b+'/')||b.startsWith(a+'/');
+  const rebuild=firstPartyBuild===undefined ? null : normalizeFirstPartyBuild(firstPartyBuild);
+  if(rebuild) {
+    const roots=Object.keys(dependencies?.workspaces??{});
+    if(rebuild.output_paths.some(name=>!roots.some(root=>name.startsWith(root+'/'))||
+      [...protectedPaths,...maskPaths,...sourceExemptions.map(e=>e.path)].some(p=>overlaps(name,p))))
+      throw new Error('first_party_build_output_outside_workspace');
+    phases=[...phases.slice(0,-1),{name:'build',argv:rebuild.argv},phases.at(-1)];
+    if(Buffer.byteLength(JSON.stringify(phases))>65536) throw new Error('invalid host phases');
+  }
   for(const name of [...maskPaths,...sourceExemptions.map(entry=>entry.path)]) {
     if(typeof name!=='string'||!name||path.posix.normalize(name)!==name||name.startsWith('/')||name==='..'||name.startsWith('../')||protectedPaths.some(p=>overlaps(name,p))) throw new Error('dependencies_invalid: overlay overlaps dependency inputs');
   }
@@ -145,7 +155,7 @@ async function runHostBudgetAttempt({ dir, budgets, phases, maskPaths = [], sour
       ...(executionInputSha256?[fileURLToPath(new URL('./host-budget-content-digest.py',import.meta.url))]:[]),
       ...sourceExemptions.map(entry=>entry.hostPath),...(dependencies?[dependencies.treePath,...dependencies.workspaceTrees.map(tree=>tree.treePath)]:[]),...(goModules?[goModules.treePath]:[])]);
   }
-  const config = { dir: workingDir, budgets, phases, maskPaths, sourceExemptions, dependencies, goModules, node: process.execPath, ...(receipts?{receipts}:{}),
+  const config = { dir: workingDir, budgets, phases, maskPaths, sourceExemptions, dependencies, goModules, ...(rebuild?{firstPartyOutputPaths:rebuild.output_paths}:{}), node: process.execPath, ...(receipts?{receipts}:{}),
     ...(executionInputSha256?{executionInputSha256}:{}) };
   const serialized = JSON.stringify(config);
   if (Buffer.byteLength(serialized) > 65536) throw new Error('host budget configuration exceeds 64 KiB');
