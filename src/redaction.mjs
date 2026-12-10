@@ -772,7 +772,16 @@ function artifactTextRule(bytes) {
   const text=bytes.toString('utf8');
   if(knownPattern&&text.search(knownPattern)!==-1) return 'registered_credential';
   if(privateKeyHeader.test(text)||pemBodyRanges(text).next().done===false) return 'private_key_armor';
-  if(text.search(bearerText)!==-1) return 'bearer_credential';
+  for(const match of text.matchAll(bearerText)) {
+    // A quoted public parameter name in the WWW-Authenticate challenge is
+    // not itself a bearer value. Other headers and every other scanner still
+    // see the original text, including the parameter's value.
+    const prefix=text.slice(Math.max(0,match.index-48),match.index);
+    const publicName=/^(?:resource_metadata|error_description)=$/i.test(match[2]);
+    const inChallenge=/(?:^|[,{; \t\n])['"]?www-authenticate['"]?\s*:\s*['"]?$/i.test(prefix);
+    if(publicName&&inChallenge&&text[match.index+match[0].length]==='"') continue;
+    return 'bearer_credential';
+  }
   if(text.search(basicText)!==-1) return 'basic_credential';
   if(tokenContent.test(text)) return 'token_format';
   return null;
