@@ -190,7 +190,7 @@ function unsupportedCriticalLockKey(line) {
   const trimmed=line.trimStart();
   const key=/^(?:'([A-Za-z]+)'|"([A-Za-z]+)"|([A-Za-z]+))[ \t]*:(?=\s|$)/.exec(trimmed);
   const name=key?.[1]??key?.[2]??key?.[3];
-  if(['specifier','version','patchedDependencies','integrityTarget'].includes(name) && key[0]!==name+':')
+  if(['specifier','version','patchedDependencies','integrityTarget','settings'].includes(name) && key[0]!==name+':')
     return 'pnpm lock uses a non-canonical '+name+' key';
   if(name==='settings' && /^\s*\{/.test(trimmed.slice(key[0].length)))
     return 'inline pnpm lock settings are unsupported';
@@ -198,7 +198,7 @@ function unsupportedCriticalLockKey(line) {
 }
 
 export function parseLock(lockText) {
-  const raw = String(lockText), feature = yamlFeatureReason(raw);
+  const raw = String(lockText).replace(/^\uFEFF/u, ''), feature = yamlFeatureReason(raw);
   if (feature) return { error: feature };
   const critical=raw.split(/\r?\n/).map(unsupportedCriticalLockKey).find(Boolean);
   if(critical) return {error:critical};
@@ -219,6 +219,7 @@ export function parseLock(lockText) {
         section = /^([A-Za-z][A-Za-z0-9_]*):/.exec(line)?.[1] ?? '';
         current = group = requested = null;
       }
+      if(section==='settings'&&line.trimStart().startsWith('{')) throw new Error('inline pnpm lock settings are unsupported');
       const item = /^ {2}\S/.test(line) ? mapping(line.slice(2)) : null;
       if (section === 'importers') {
         if (item && /^(?:\{\s*\})?$/.test(item[1])) { current = item[0]; importers.push(current); group = requested = null; continue; }
@@ -278,7 +279,7 @@ export function parseLock(lockText) {
         }
         const dep = /^ {6}\S/.test(line) ? mapping(line.slice(6)) : null;
         if (dep && PACKAGE_NAME.test(dep[0]) && LOCAL.test(dep[1])) {
-          const value = localArchive(dep[1]);
+          const value = localArchive(dep[1],'.',true);
           references.push({ value, name: value.name ?? dep[0] });
           continue;
         }

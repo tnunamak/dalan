@@ -98,6 +98,10 @@ test('ambiguous policy-sensitive lock keys are refused before preparation',()=>{
     assert.match(parseLock(spaced).error,/non-canonical/);
   }
   assert.match(parseLock(root+'\nsettings: { harmless: true }\n').error,/inline pnpm lock settings/);
+  assert.match(parseLock(root+'\nsettings:\n  { harmless: true }\n').error,/inline pnpm lock settings/);
+  assert.match(parseLock(root+'\n"settings":\n  harmless: true\n').error,/non-canonical settings/);
+  assert.equal(parseLock('\uFEFF'+root).error,undefined);
+  assert.equal(parseLock('\uFEFFpatchedDependencies: {}\n'+root).patched,true);
   assert.equal(parseLock(root).error,undefined);
 });
 
@@ -231,7 +235,8 @@ test('canonical workspace tarball peer variants keep the same pinned archive',()
   const files=localArchiveFixture(), lock=files['pnpm-lock.yaml'];
   const dependency=archiveName+'@file:'+archivePath;
   const variant=lock.replace("version: '"+dependency+"'", "version: '"+dependency+"(fixture-peer@1.0.0)'")
-    .replace("snapshots:\n  '"+dependency+"':", "snapshots:\n  '"+dependency+"(fixture-peer@1.0.0)':");
+    .replace("snapshots:\n  '"+dependency+"':", "snapshots:\n  '"+dependency+"(fixture-peer@1.0.0)':")
+    .replace("      '"+archiveName+"': file:"+archivePath, "      '"+archiveName+"': file:"+archivePath+"(fixture-peer@1.0.0)");
   const result=parseLock(variant);
   assert.equal(result.error,undefined);
   assert.deepEqual(result.archives.get(archivePath),parseLock(lock).archives.get(archivePath));

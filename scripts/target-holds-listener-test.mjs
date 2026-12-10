@@ -23,8 +23,6 @@ test('the target proxy unit follows the bridge but never starts it, and waits fo
   assert.deepEqual(section(text, 'BindsTo'), [], 'BindsTo would add a start dependency');
   assert.deepEqual(section(text, 'Wants'), [], 'no dependency may start the bridge on proxy activation');
   assert.deepEqual(section(text, 'Requires'), [], 'Requires would start the old bridge in the middle of a deploy');
-  assert.deepEqual(section(text, 'BindsTo'), [], 'BindsTo would pull in the bridge on activation');
-  assert.deepEqual(section(text, 'Wants'), [], 'starting the socket proxy must not start or restart the bridge');
   assert.equal(section(text, 'PartOf').length, 1, 'PartOf stops the proxy with the bridge');
   assert.ok(section(text, 'ExecStartPre').some(command => command.includes('/dev/tcp/127.0.0.1/8792')), 'the proxy waits for the bridge port');
   assert.ok(Number(section(text, 'TimeoutStartSec')[0]) >= 120);
