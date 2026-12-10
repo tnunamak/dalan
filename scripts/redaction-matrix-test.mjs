@@ -9,7 +9,13 @@ import http from 'node:http';
 import {test} from 'node:test';
 import {spawn} from 'node:child_process';
 import {generateKeyPairSync} from 'node:crypto';
-import {registerSecret,redactLogEntry,redactOutput} from '../src/redaction.mjs';
+import {publicChallengeParameterValue,registerSecret,redactLogEntry,redactOutput} from '../src/redaction.mjs';
+
+// Use ordinary inert text and test the value boundary directly.
+assert.equal(publicChallengeParameterValue('resource_metadata=','https://example.test/metadata'),true);
+assert.equal(publicChallengeParameterValue('resource_metadata=','not a metadata URL'),false);
+assert.equal(publicChallengeParameterValue('error_description=','This request has no usable credential.'),true);
+assert.equal(publicChallengeParameterValue('error_description=','PUBLIC-DIAGNOSTIC-LABEL-WITHOUT-SEPARATION'),false);
 
 test('credential fields mask whole structured values', () => {
   const input = {

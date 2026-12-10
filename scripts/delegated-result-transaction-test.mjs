@@ -23,8 +23,9 @@ function start(store,id) {
   store.submit(p,{mode:'none'},null,owner,false,null,'normal',null,p,null,worker,'worker');
   return store.claim(id,'fixture',subject,10,null,worker,'first',10000).claim_id;
 }
-const finish=(store,id,claim)=>store.finish(id,claim,'blocked',
-  'reason: tests_not_runnable, diagnostic fixture','exact result',subject,null,worker);
+const finalDiff='a'.repeat(64),diffMarker='diff_sha256='+finalDiff+';';
+const finish=(store,id,claim,evidence=null)=>store.finish(id,claim,'blocked',
+  'reason: tests_not_runnable, diagnostic fixture','exact result',subject,null,worker,null,evidence?()=>evidence:null);
 const counts=store=>['reports','delegated_results','delegated_result_obligations'].map(table=>
   store.db.prepare('SELECT count(*) AS n FROM '+table).get().n);
 
@@ -243,19 +244,19 @@ test('preview and submit both gate explicit scope; duplicates and equivalent def
   } finally {store.db.close();}
 });
 
-const nativeObservation=(store,id,claim,{checkId='unit',phase=null,timedOut=0,state='failed',error=null,finishReceipt=false}={})=>{
-  const at=store.stamp(), run=`${id}-native`;
+const nativeObservation=(store,id,claim,{checkId='unit',phase=null,timedOut=0,state='failed',error=null,finishReceipt=false,diff=finalDiff,suffix='native'}={})=>{
+  const at=store.stamp(), run=`${id}-${suffix}`;
   store.db.prepare(`INSERT INTO check_jobs(id,request_id,claim_id,check_id,diff_sha256,status,started_at,error,delegated_finish_facts)
-    VALUES(?,?,?,?,?,?,?,?,?)`).run(run,id,claim,checkId,'a'.repeat(64),state,at,error,finishReceipt?'{}':null);
+    VALUES(?,?,?,?,?,?,?,?,?)`).run(run,id,claim,checkId,diff,state,at,error,finishReceipt?'{}':null);
   if(phase) store.db.prepare(`INSERT INTO check_runs(id,request_id,claim_id,check_id,exit_code,timed_out,
     output_artifact_id,output_sha256,duration_ms,created_at,phase)
     VALUES(?,?,?,?,?,?,'fixture-output',?,0,?,?)`).run(run,id,claim,checkId,timedOut?125:0,timedOut,'b'.repeat(64),at,phase);
 };
 const reasons = [
   ['dependency_preparation_timed_out',(s,i,c)=>nativeObservation(s,i,c,{phase:'install',timedOut:1,error:'budget exceeded: wall',finishReceipt:true}),'unit'],
-  ['scope_paths_read_isolation_unavailable',(s,i,c)=>s.lifecycle(i,'check_skipped','system','check_id=unit;scope_paths_read_isolation_unavailable: fixture',{claim_id:c}),'unit'],
-  ['no_check_for_changed_paths',(s,i,c)=>s.lifecycle(i,'check_skipped','system','no_default_check',{claim_id:c})],
-  ['check_not_allowlisted',(s,i,c)=>s.lifecycle(i,'check_skipped','system','check_id=unit;host_check_not_allowlisted: fixture',{claim_id:c}),'unit'],
+  ['scope_paths_read_isolation_unavailable',(s,i,c)=>s.lifecycle(i,'check_skipped','system',diffMarker+'check_id=unit;scope_paths_read_isolation_unavailable: fixture',{claim_id:c}),'unit'],
+  ['no_check_for_changed_paths',(s,i,c)=>s.lifecycle(i,'check_skipped','system',diffMarker+'no_default_check',{claim_id:c})],
+  ['check_not_allowlisted',(s,i,c)=>s.lifecycle(i,'check_skipped','system',diffMarker+'check_id=unit;host_check_not_allowlisted: fixture',{claim_id:c}),'unit'],
   ['host_busy',(s,i,c)=>nativeObservation(s,i,c,{state:'busy',error:'check_busy'}),'unit'],
   ['host_execution_not_used',(s,i)=>s.db.prepare("UPDATE assignments SET execution='none' WHERE request_id=?").run(i)],
   ['worker_started_check_only',(s,i,c)=>nativeObservation(s,i,c,{phase:'check',state:'completed'}),'unit'],
@@ -266,7 +267,7 @@ for(const [expected,observe,checkId] of reasons) {
     const {store}=fixture(t), id='notrun-fixture', c=start(store,id);
     store.db.prepare("UPDATE assignments SET execution='host' WHERE request_id=?").run(id);
     observe(store,id,c);
-    finish(store,id,c);
+    finish(store,id,c,{diff_sha256:finalDiff});
     const v=store.get(id).report.delegated_result.verification;
     assert.equal(v.state,'not_run');
     assert.equal(v.reason,expected);
@@ -277,13 +278,32 @@ for(const [expected,observe,checkId] of reasons) {
 test('stored E5 diagnostics follow reason precedence and are not recomputed on read',t=>{
   const {store}=fixture(t), id='notrun-priority', claim=start(store,id);
   store.db.prepare("UPDATE assignments SET execution='host' WHERE request_id=?").run(id);
-  store.lifecycle(id,'check_skipped','system','check_id=unit;host_check_not_allowlisted',{claim_id:claim});
+  store.lifecycle(id,'check_skipped','system',diffMarker+'check_id=unit;host_check_not_allowlisted',{claim_id:claim});
   nativeObservation(store,id,claim,{phase:'install',timedOut:1,finishReceipt:true});
-  finish(store,id,claim);
+  finish(store,id,claim,{diff_sha256:finalDiff});
   const v=store.get(id).report.delegated_result.verification;
   assert.equal(v.reason,'dependency_preparation_timed_out');
   assert.equal(v.checks[0].reason,'dependency_preparation_timed_out');
   // An already-written historical result is a preserved record, not a join at read time.
   store.db.prepare("UPDATE delegated_results SET fields=json_set(fields,'$.verification.reason','owner_plan_not_recorded','$.verification.checks',json('[]')) WHERE request_id=?").run(id);
   assert.equal(store.get(id).report.delegated_result.verification.reason,'owner_plan_not_recorded');
+});
+
+test('not_run ignores unbound and superseded attempts, while preserving a final typed refusal',t=>{
+  const {store}=fixture(t), id='notrun-final-diff', claim=start(store,id);
+  store.db.prepare("UPDATE assignments SET execution='host' WHERE request_id=?").run(id);
+  nativeObservation(store,id,claim,{phase:'install',timedOut:1,diff:'e'.repeat(64),suffix:'previous-diff'});
+  nativeObservation(store,id,claim,{phase:'install',timedOut:1,suffix:'retry-replaced'});
+  nativeObservation(store,id,claim,{phase:'check',state:'completed',finishReceipt:true,suffix:'final-check'});
+  store.lifecycle(id,'check_skipped','worker:fixture-subject',
+    diffMarker+'check_id=foreign;scope_paths_read_isolation_unavailable',{claim_id:claim});
+  store.lifecycle(id,'check_skipped','system',
+    'check_id=older-unbound;no_default_check',{claim_id:claim});
+  store.lifecycle(id,'check_skipped','system',
+    diffMarker+'check_id=final-gate;host_check_not_allowlisted',{claim_id:claim});
+  finish(store,id,claim,{diff_sha256:finalDiff});
+  const v=store.get(id).report.delegated_result.verification;
+  assert.equal(v.state,'not_run');
+  assert.equal(v.reason,'check_not_allowlisted');
+  assert.deepEqual(v.checks.map(x=>x.check_id),['final-gate']);
 });
