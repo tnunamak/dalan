@@ -8,6 +8,7 @@ import { gitEnv } from './git-env.mjs';
 const sha1 = value => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value);
 const sha256 = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const label = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,160}$/.test(value);
+const candidateName = value => typeof value === 'string' && /^candidate-[a-zA-Z0-9]+$/.test(value);
 const contains = (root, other) => {
   const relative = path.relative(root, other);
   return relative === '' || (relative !== '..' && !relative.startsWith('..'+path.sep) && !path.isAbsolute(relative));
@@ -43,7 +44,7 @@ function privateRoot(root) {
 function candidateDir(root, directory) {
   const realRoot=privateRoot(root);
   const absolute=path.resolve(directory);
-  if(path.dirname(absolute)!==realRoot || !/^candidate-[a-zA-Z0-9]+$/.test(path.basename(absolute)))
+  if(path.dirname(absolute)!==realRoot || !candidateName(path.basename(absolute)))
     throw new Error('candidate_path_invalid');
   const stat=fs.lstatSync(absolute);
   if(!stat.isDirectory() || fs.realpathSync(absolute)!==absolute ||
@@ -129,7 +130,7 @@ function remove(root,dir) {
  * a candidate-none fact; a finish adapter may still record the worker report.
  */
 export function materializeDelegatedCandidate({ root, mirror, workerWorkspace, request_id,
-  report_id, base_sha, patch_sha256, patch, created_at=new Date().toISOString() }) {
+  report_id, base_sha, patch_sha256, patch, directory_name, created_at=new Date().toISOString() }) {
   if(!label(request_id)||!label(report_id)||!sha1(base_sha)||!sha256(patch_sha256)||
     !Buffer.isBuffer(patch)||patch.length===0||patch.length>16*1024*1024||
     createHash('sha256').update(patch).digest('hex')!==patch_sha256)
@@ -144,7 +145,13 @@ export function materializeDelegatedCandidate({ root, mirror, workerWorkspace, r
     const working=fs.realpathSync(workerWorkspace), local=fs.realpathSync(mirror);
     if([[realRoot,working],[realRoot,local],[working,local]].some(([a,b])=>contains(a,b)||contains(b,a)))
       return fail('candidate_root_not_private');
-    directory=fs.mkdtempSync(path.join(realRoot,'candidate-'));
+    if(directory_name===undefined) directory=fs.mkdtempSync(path.join(realRoot,'candidate-'));
+    else {
+      if(!candidateName(directory_name)) return fail('candidate_materialization_failed');
+      const reserved=path.join(realRoot,directory_name);
+      fs.mkdirSync(reserved,{mode:0o700}); // Never take ownership of a preexisting path.
+      directory=reserved;
+    }
     fs.chmodSync(directory,0o700);
     if(runGit(directory,['init','--quiet','--template=','--object-format=sha1'])===null)
       return fail('candidate_checkout_unavailable');
@@ -181,6 +188,42 @@ export function recheckDelegatedCandidate(root, candidate) {
 /** Only remove the named immediate child of the configured private root. */
 export function removeDelegatedCandidate(root,candidate) {
   return Boolean(candidate?.materialized_path)&&remove(root,candidate.materialized_path);
+}
+
+// The protected set is sampled only after readdir. A worker reserves its
+// unique name before launch and keeps it until its result is durable or removed.
+// Sample active names together with the database paths before any removal awaits.
+export async function sweepDelegatedCandidateOrphans(root, db, building=new Set()) {
+  let canonical, entries;
+  try {
+    canonical=privateRoot(root);
+    entries=(await fs.promises.readdir(canonical,{withFileTypes:true}))
+      .filter(entry=>entry.isDirectory()&&candidateName(entry.name));
+  } catch(error) {
+    if(error.code==='ENOENT') return 0;
+    throw error;
+  }
+  if(!entries.length) return 0;
+  const protectedNames=new Set(building);
+  const names=new Set(entries.map(entry=>entry.name));
+  for(const {materialized_path} of db.prepare(`SELECT json_extract(fields,'$.candidate.materialized_path') AS materialized_path
+    FROM delegated_results WHERE json_type(fields,'$.candidate.materialized_path')='text'`).iterate()) {
+    if(path.dirname(materialized_path)===canonical&&names.has(path.basename(materialized_path)))
+      protectedNames.add(path.basename(materialized_path));
+  }
+  let removed=0, firstError;
+  for(const {name} of entries) {
+    if(protectedNames.has(name)||building.has(name)) continue;
+    try {
+      const directory=candidateDir(canonical,path.join(canonical,name));
+      await fs.promises.rm(directory,{recursive:true,force:false});
+      removed++;
+    } catch(error) {
+      if(error.code!=='ENOENT') firstError??=error;
+    }
+  }
+  if(firstError) throw firstError;
+  return removed;
 }
 
 // Run database-free Git work off the request/lease event loop.
