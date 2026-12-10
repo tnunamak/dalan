@@ -171,9 +171,25 @@ function requireArchive(archives, value, knownName = null) {
 
 // Only pnpm's explicit v9 forms are accepted: importer specifiers are relative to the importer; versions,
 // overrides, package/resolution and snapshot references are relative to the repository. Unknown local forms refuse.
+// Until a pinned YAML 1.2 parser is available, decline spellings that
+// the line-based admission reader cannot unambiguously re-report. This is
+// a temporary narrowing guard, not a YAML parser.
+function unsupportedCriticalLockKey(line) {
+  const trimmed=line.trimStart();
+  const key=/^(?:'([A-Za-z]+)'|"([A-Za-z]+)"|([A-Za-z]+))[ \t]*:(?=\s|$)/.exec(trimmed);
+  const name=key?.[1]??key?.[2]??key?.[3];
+  if(['specifier','version','patchedDependencies','integrityTarget'].includes(name) && key[0]!==name+':')
+    return 'pnpm lock uses a non-canonical '+name+' key';
+  if(name==='settings' && /^\s*\{/.test(trimmed.slice(key[0].length)))
+    return 'inline pnpm lock settings are unsupported';
+  return null;
+}
+
 export function parseLock(lockText) {
   const raw = String(lockText), feature = yamlFeatureReason(raw);
   if (feature) return { error: feature };
+  const critical=raw.split(/\r?\n/).map(unsupportedCriticalLockKey).find(Boolean);
+  if(critical) return {error:critical};
   const text = raw.replace(/\r\n/g, '\n'), divider = text.lastIndexOf('\n---\n');
   const environment = divider < 0 ? '' : text.slice(0, divider);
   const lines = text.slice(divider + 1).split('\n');

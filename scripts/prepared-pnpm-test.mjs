@@ -89,6 +89,18 @@ const lockText = (importers = ['.', 'packages/w1']) => `lockfileVersion: '9.0'\n
 const reasonOf = (files) => pnpmUnsupportedReason(name => files[name] === undefined ? null : Buffer.from(files[name]));
 const base = (extra = {}) => ({ 'pnpm-lock.yaml': lockText(), 'package.json': JSON.stringify({ packageManager: 'pnpm@12.0.0' }), 'pnpm-workspace.yaml': 'packages:\n  - "packages/*"\n', ...extra });
 
+test('ambiguous policy-sensitive lock keys are refused before preparation',()=>{
+  const root=lockText();
+  for(const key of ['specifier','version','patchedDependencies','integrityTarget']) {
+    const quoted=root+'\n"'+key+'": literal\n';
+    const spaced=root+'\n'+key+' : literal\n';
+    assert.match(parseLock(quoted).error,/non-canonical/);
+    assert.match(parseLock(spaced).error,/non-canonical/);
+  }
+  assert.match(parseLock(root+'\nsettings: { harmless: true }\n').error,/inline pnpm lock settings/);
+  assert.equal(parseLock(root).error,undefined);
+});
+
 
 test('metadata readers refuse YAML features outside the supported literal format', () => {
   const reason = /YAML anchors, aliases, tags, explicit keys and block scalars are unsupported/;
