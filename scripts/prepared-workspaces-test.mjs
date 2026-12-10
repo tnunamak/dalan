@@ -8,6 +8,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { createFirstPartyBuildCache } from '../src/delegated-build-output-cache.mjs';
 
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'ws-prepared-test-')));
 process.env.HOME = path.join(root, 'home'); // the default prepared store lives under HOME
@@ -98,6 +100,50 @@ test('two checkouts with one lock and different workspace manifests keep separat
   assert.notEqual(first.workspaces['packages/b'] ?? first.manifest_sha256, second.workspaces['packages/b'] ?? second.manifest_sha256);
   assert.deepEqual(resolvePreparedNodeModules(source, { cacheDir }), first, 'the first entry survives the second preparation');
   assert.deepEqual(resolvePreparedNodeModules(other, { cacheDir }), second);
+});
+
+test('first-party workspace builds depend on source while third-party preparation retains its identity', {skip: !linux}, async () => {
+  const dir=repo('build-identity');
+  const cacheDir=path.join(root,'build-identity-third-party');
+  const depBefore=prepareNodeModules(dir,{cacheDir});
+  const digest=bytes=>createHash('sha256').update(bytes).digest('hex');
+  const generated=new Map();
+  const sourceFile=path.join(dir,'packages/b/index.js');
+  const base={
+    repository:'fixture/workspaces',package_id:'packages/b',
+    dependency_sha256:digest(JSON.stringify([depBefore.lock_sha256,depBefore.manifest_sha256,depBefore.workspaces])),
+    recipe_sha256:digest('fixture recipe'),toolchain_sha256:digest('fixture runtime'),environment_sha256:digest('fixture environment')
+  };
+  let builds=0;
+  const prepare=createFirstPartyBuildCache({
+    buildAndSeal:async ({key})=>{
+      builds++;
+      const content=fs.readFileSync(sourceFile,'utf8').toUpperCase();
+      const sha256=digest(content),artifact_id='artifact-'+key;
+      generated.set(artifact_id,content);
+      return {artifact_id,sha256};
+    },
+    verifyArtifact:({artifact_id,sha256})=>generated.has(artifact_id)&&digest(generated.get(artifact_id))===sha256
+  });
+  const inputs=()=>({...base,source_tree_sha256:digest(fs.readFileSync(sourceFile))});
+  const a=await prepare(inputs());
+  assert.equal(a.state,'rebuilt');
+  assert.equal((await prepare(inputs())).state,'reused');
+  assert.equal(builds,1);
+  fs.writeFileSync(sourceFile,'module.exports = "changed";\n');
+  assert.deepEqual(resolvePreparedNodeModules(dir,{cacheDir}),depBefore);
+  const b=await prepare(inputs());
+  assert.equal(b.state,'rebuilt');
+  assert.notEqual(a.key,b.key);
+  assert.match(generated.get(b.artifact.artifact_id),/CHANGED/);
+  assert.equal(builds,2);
+  assert.equal((await prepare(inputs())).state,'reused');
+  const unknown=await prepare({...inputs(),environment_sha256:null});
+  assert.equal(unknown.state,'not_run');
+  assert.equal(builds,2);
+  generated.set(b.artifact.artifact_id,'corrupt');
+  assert.equal((await prepare(inputs())).state,'rebuilt');
+  assert.equal(builds,3);
 });
 
 const budgets = { cpu_ms: 60000, wall_ms: 90000, memory_bytes: 1024 * 1024 * 1024, processes: 128, disk_write_bytes: 128 * 1024 * 1024, output_bytes: 65536 };
