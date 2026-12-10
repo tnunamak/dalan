@@ -12,6 +12,8 @@ import { verifyMaterializedCandidate } from '../src/delegated-candidate-verifier
 import { createFirstPartyBuildCache } from '../src/delegated-build-output-cache.mjs';
 import { FINISH_MATERIALIZATION, materializeDelegatedCandidate, materializeDelegatedCandidateInWorker, recheckDelegatedCandidate, removeDelegatedCandidate } from '../src/delegated-materialized-candidate.mjs';
 import { readPrivateMaterializedCandidate } from '../src/delegated-results-store.mjs';
+import { freezeRequirements, isCheckStillPermitted, readFrozenRequirements, recordFrozenRequirements } from '../src/delegated-frozen-requirements.mjs';
+import { scheduleCommittedVerification } from '../src/delegated-verification-followup.mjs';
 
 const subject='fixture-subject', worker='dot', sha='a'.repeat(64), lock='b'.repeat(64);
 function fixture(t) {
@@ -234,11 +236,19 @@ test('an invalid patch leaves no materialized directory and provides a bounded r
   assert.deepEqual(readdirSync(root),[]);
 });
 
-for(const scenario of ['exact','unappliable','changed']) {
-  test(`finish stores the candidate result atomically (${scenario})`,t=>{
+for(const scenario of ['exact','unappliable','changed','planned-pass','planned-withdrawn','planned-mutated']) {
+  test(`finish stores the candidate result atomically (${scenario})`,async t=>{
     const {root,request,expectedTree,workerWorkspace}=materializationFixture(t);
     const {store}=fixture(t), id='materialized-finish';
     const claim=start(store,id), report_id=`report_${randomUUID()}`;
+    const repo='fixture/repo';
+    const ownerConfig={[repo]:{verification_plan:{id:'owner-plan',version:1,checks:['unit']},
+      checks:{unit:{argv:['node','--test','scripts/example-test.mjs']}}}};
+    if(scenario.startsWith('planned-')) {
+      const accepted=freezeRequirements({execution_scope:'implementation',
+        inputs:[{github_repo:repo,base_sha:request.base_sha}]},ownerConfig);
+      store.transaction(()=>recordFrozenRequirements(store.db,id,accepted));
+    }
     const patch=scenario==='unappliable'?Buffer.from(request.patch.toString().replace('-before\n','-unrelated\n')):request.patch;
     const patch_sha256=createHash('sha256').update(patch).digest('hex');
     assert.equal(store.db.isTransaction,false);
@@ -261,13 +271,47 @@ for(const scenario of ['exact','unappliable','changed']) {
     assert.equal(done.receipt_id,report_id);
     assert.equal(report.delegated_result.verification.state,'not_run');
     assert.equal(projected.materialized_path,undefined,'public report does not disclose private local directories');
-    if(scenario==='exact') {
+    if(scenario==='exact'||scenario.startsWith('planned-')) {
       assert.equal(projected.state,'materialized');
       assert.equal(projected.git_tree,expectedTree);
       assert.equal(projected.tree_digest,prepared.candidate.tree_digest);
       const saved=readPrivateMaterializedCandidate(store.db,id);
       assert.equal(saved.artifact_id,ready.artifact_id);
       assert.equal(saved.materialized_path,prepared.candidate.materialized_path);
+      const obligation=()=>store.db.prepare("SELECT state FROM delegated_result_obligations WHERE report_id=? AND kind='verification'").get(report_id);
+      const current=scenario==='planned-withdrawn'?{}:ownerConfig;
+      const frozen=readFrozenRequirements(store.db,id);
+      let calls=0;
+      const pending=scheduleCommittedVerification(store,{requestId:id,reportId:report_id,
+        readRequirements:()=>frozen,stillPermitted:check=>isCheckStillPermitted(frozen,current,check),
+        readTreeDigest:()=>recheckDelegatedCandidate(root,saved).tree_digest,
+        runCheck:async ({materialized_path})=>{
+          calls++;
+          assert.equal(materialized_path,saved.materialized_path);
+          assert.equal(obligation().state,'open');
+          assert.equal(store.get(id).report.delegated_result.verification.state,'not_run');
+          if(scenario==='planned-mutated') writeFileSync(join(materialized_path,'example.txt'),'altered during check');
+          return {state:'exited',exit_code:0};
+        }
+      });
+      assert.equal(obligation(),undefined,'obligation is not part of the committed finish');
+      if(scenario==='exact') {
+        assert.equal(pending,null,'no frozen owner requirements');
+        assert.deepEqual(store.get(id).report.delegated_result,report.delegated_result);
+        assert.equal(calls,0);
+      } else {
+        await pending;
+        const savedResult=store.get(id).report.delegated_result;
+        const passed=scenario==='planned-pass';
+        assert.equal(obligation().state,passed?'done':'failed');
+        assert.equal(savedResult.verification.state,passed?'passed':'not_run');
+        assert.equal(calls,scenario==='planned-withdrawn'?0:1);
+        assert.equal(savedResult.receipts.e5_check_runs.length,calls);
+        if(calls) {
+          assert.equal(savedResult.receipts.e5_check_runs[0].candidate_tree_digest,saved.tree_digest);
+          assert.equal(savedResult.receipts.e5_check_runs[0].state,passed?'passed':'not_run');
+        } else assert.equal(savedResult.verification.checks[0].reason,'permission_withdrawn');
+      }
       assert.equal(removeDelegatedCandidate(root,saved),true);
       assert.equal(readFileSync(join(workerWorkspace,'example.txt'),'utf8'),'worker\n');
     } else {

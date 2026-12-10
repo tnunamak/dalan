@@ -18,7 +18,9 @@ import { afterBridgePreparation, bridgePreparedRetentionOptions, rememberBridgeP
 import { resolvePreparedGoModules, prepareGoModulesInChild, goModulesUnsupported } from './prepared-go-modules.mjs';
 import { resolvePreparedPnpm, preparePnpmInChild, pnpmUnsupported, pnpmInputFiles } from './prepared-pnpm.mjs';
 import { ownerReportArtifactBytes } from './owner-report-artifact.mjs';
-import { bindFinishMaterialization, materializeDelegatedCandidateInWorker, removeDelegatedCandidate } from './delegated-materialized-candidate.mjs';
+import { bindFinishMaterialization, materializeDelegatedCandidateInWorker, recheckDelegatedCandidate, removeDelegatedCandidate } from './delegated-materialized-candidate.mjs';
+import { readFrozenRequirements, isCheckStillPermitted } from './delegated-frozen-requirements.mjs';
+import { scheduleCommittedVerification } from './delegated-verification-followup.mjs';
 import { readPrivateMaterializedCandidate } from './delegated-results-store.mjs';
 import { withCheckCoverage } from './check-coverage.mjs';
 import { runHostBudget, parseHostBudget } from './host-budget.mjs';
@@ -1938,9 +1940,56 @@ export class Workspace {
     try {return this.store.transaction(()=>this.snapshotInTransaction(requestId,claimId,subject,worker,cleanup=>rollback.push(cleanup)));}
     catch(error) {for(const cleanup of rollback)cleanup();throw error;}
   }
+  verifyCommittedMaterialization(requestId,reportId,candidate) {
+    const frozen=readFrozenRequirements(this.store.db,requestId);
+    if(!frozen) return null;
+    const stillPermitted=checkId=>isCheckStillPermitted(frozen,this.store.readOwnerVerificationConfig(),checkId);
+    const readTreeDigest=seal=>{
+      if(seal.request_id!==requestId||seal.report_id!==reportId||seal.tree_digest!==candidate.tree_digest||
+        seal.materialized_path!==candidate.materialized_path) return null;
+      return recheckDelegatedCandidate(materializedCandidates,candidate).tree_digest;
+    };
+    return scheduleCommittedVerification(this.store,{requestId,reportId,readRequirements:()=>frozen,
+      stillPermitted,readTreeDigest,
+      runCheck:async ({check_id,run_id,materialized_path})=>{
+        const notRun=reason=>({state:'not_run',reason});
+        if(!recheckDelegatedCandidate(materializedCandidates,candidate).ok) return notRun('candidate_changed');
+        const assignment=this.store.get(requestId).assignment;
+        const authorization=hostCheckAuthorization(frozen.repo,check_id,null,assignment);
+        if(authorization.refusal) return notRun('check_not_allowlisted');
+        if(!stillPermitted(check_id)) return notRun('check_not_allowlisted');
+        // A same-UID directory and before/after digests do not prove which
+        // bytes a private runner copied. Require trusted immutable input.
+        if(hostBackend().capabilities.immutable_input_snapshot!=='verified')
+          return notRun('host_immutable_snapshot_unavailable');
+        const spec=authorization.spec;
+        const refusal=hostCheckRefusal(assignment,frozen.repo,check_id,spec);
+        if(refusal) return notRun(refusal.startsWith('scope_paths')?'scope_paths_read_isolation_unavailable':'host_execution_unavailable');
+        const scratch=fs.mkdtempSync(path.join(root,'candidate-check-'));
+        try {
+          const mask=sensitiveMasks(materialized_path,frozen.repo,scratch);
+          if(mask.policyError||mask.paths.length||mask.sourceExemptions.length)
+            return notRun('scope_paths_read_isolation_unavailable');
+          const hosted=await this.runConfined(requestId,materialized_path,spec.argv,{...spec,maskPaths:[],sourceExemptions:[]},{
+            repo:frozen.repo,checkId:check_id,expectedSpec:spec,checkRunId:'check_'+run_id,
+            cancelled:()=>!stillPermitted(check_id)||
+              readPrivateMaterializedCandidate(this.store.db,requestId)?.tree_digest!==candidate.tree_digest});
+          if(!recheckDelegatedCandidate(materializedCandidates,candidate).ok) return notRun('candidate_changed');
+          if(!stillPermitted(check_id)) return notRun('check_not_allowlisted');
+          if(hosted.check_busy===true||hosted.error==='check_busy') return notRun('host_busy');
+          if(!hosted.stop?.verified) return notRun('host_stop_unverified');
+          const phase=hosted.phases.find(item=>item.name==='check');
+          if(!phase||hosted.error||hosted.cancelled||hosted.timedOut||!Number.isInteger(phase.exit?.code))
+            return notRun('host_execution_unavailable');
+          return {state:'exited',exit_code:phase.exit.code};
+        } finally {fs.rmSync(scratch,{recursive:true,force:true});}
+      }});
+  }
+
+
   scheduleCommittedMaterialization(requestId,reportId,run=materializeDelegatedCandidateInWorker) {
     const active=this.materializationInFlight??=new Set();
-    if(active.has(requestId)||active.size>=2) return null;
+    if(active.has(requestId)||active.size>=2||this.cleanupInFlight?.has(requestId)) return null;
     active.add(requestId);
     return new Promise(resolve=>setImmediate(resolve)).then(async()=>{
       const row=this.store.db.prepare(`SELECT r.claim_id,r.workspace_evidence,rr.body,c.epoch,w.path
@@ -1974,6 +2023,10 @@ export class Workspace {
             AND EXISTS(SELECT 1 FROM reports r JOIN assignments a USING(request_id)
               WHERE r.receipt_id=? AND r.request_id=? AND r.claim_id=? AND r.late=0 AND a.status='finished')`)
           .run(JSON.stringify(binding.candidate),reportId,requestId,reportId,requestId,row.claim_id).changes===1);
+        if(updated&&binding.candidate.state==='materialized') {
+          // Keep the background materialization lease through its proof.
+          await this.verifyCommittedMaterialization(requestId,reportId,binding.candidate);
+        }
         return updated?binding.candidate:null;
       } finally {
         if(result?.candidate&&(!updated||binding?.candidate?.state!=='materialized'))

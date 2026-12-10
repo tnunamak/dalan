@@ -98,7 +98,7 @@ export function readDelegatedResult(db,receipt) {
   const obligations=db.prepare(`SELECT kind,state,operation_id,receipt,created_at,updated_at
     FROM delegated_result_obligations WHERE report_id=? ORDER BY kind`).all(receipt)
     // Old stores wrote no-op rows; do not expose them as success or refusal.
-    .filter(({kind})=>!(kind==='verification'&&fields.verification.state==='not_run')&&
+    .filter(({kind,operation_id})=>!(kind==='verification'&&fields.verification.state==='not_run'&&operation_id!==receipt+':verification')&&
       !(kind==='landing'&&fields.landing.state==='not_requested'))
     .map(entry=>({...entry,receipt:entry.receipt===null?null:JSON.parse(entry.receipt)}));
   const receipts = db.prepare('SELECT body FROM delegated_result_receipts WHERE report_id=?').get(receipt);
