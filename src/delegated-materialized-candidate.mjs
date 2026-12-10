@@ -27,7 +27,16 @@ function privateRoot(root) {
   const st=fs.lstatSync(root);
   if(!st.isDirectory() || (process.getuid && st.uid!==process.getuid()) || (st.mode&0o077)!==0)
     throw new Error('candidate_root_not_private');
-  return fs.realpathSync(root);
+  const canonical=fs.realpathSync(root);
+  for(let parent=path.dirname(canonical);;parent=path.dirname(parent)) {
+    const ancestor=fs.lstatSync(parent);
+    if(!ancestor.isDirectory() ||
+      (process.getuid && ancestor.uid!==0 && ancestor.uid!==process.getuid()) ||
+      ((ancestor.mode&0o022)!==0 && !(ancestor.uid===0 && (ancestor.mode&0o1000)!==0)))
+      throw new Error('candidate_root_ancestor_untrusted');
+    if(parent===path.dirname(parent)) break;
+  }
+  return canonical;
 }
 
 function candidateDir(root, directory) {
@@ -45,26 +54,38 @@ function candidateDir(root, directory) {
 const sameFile=(a,b)=>a.dev===b.dev&&a.ino===b.ino&&a.size===b.size&&a.mode===b.mode&&
   a.mtimeNs===b.mtimeNs&&a.ctimeNs===b.ctimeNs;
 
-// Hash raw file bytes, not a cached Git stat result or a cleaned/index copy.
-// Also include paths, file modes and directory membership, so an untracked or
-// ignored addition is not silently accepted as an unchanged materialization.
-function digestTree(directory) {
+// Seal raw worktree and Git state. Never run Git to recheck a candidate:
+// its untrusted-on-reopen local config must not be interpreted first.
+function digestTree(directory,baseSha,gitTree) {
+  if(!sha1(baseSha)||!sha1(gitTree)) throw new Error('candidate_identity_invalid');
   const hash=createHash('sha256');
+  hash.update(JSON.stringify(['candidate-v2',baseSha,gitTree])+'\n');
+  const expectedHead=createHash('sha256').update(baseSha+'\n').digest('hex');
   const chunk=Buffer.allocUnsafe(64*1024);
-  let entries=0,bytes=0n;
+  let entries=0,bytes=0n,headSeen=false,indexSeen=false;
   function walk(relative) {
     const folder=path.join(directory,relative);
-    for(const name of fs.readdirSync(folder).sort()) {
-      if(relative===''&&name==='.git') continue;
+    const folderBefore=fs.lstatSync(folder,{bigint:true});
+    if(!folderBefore.isDirectory()) throw new Error('candidate_changed');
+    for(const rawName of fs.readdirSync(folder,{encoding:'buffer'}).sort(Buffer.compare)) {
       if(++entries>50000) throw new Error('candidate_tree_too_large');
+      const name=rawName.toString('utf8');
+      if(!Buffer.from(name).equals(rawName)) throw new Error('candidate_tree_path_encoding');
       const child=path.join(relative,name), file=path.join(directory,child);
       const before=fs.lstatSync(file,{bigint:true});
+      const mode=Number(before.mode&0o7777n);
       if(before.isDirectory()) {
-        hash.update(JSON.stringify(['dir',child])+'\n');
+        hash.update(JSON.stringify(['dir',child,mode])+'\n');
         walk(child);
         continue;
       }
-      if(!before.isFile()) throw new Error('candidate_tree_special_file');
+      if(before.isSymbolicLink() && child!=='.git' && !child.startsWith('.git'+path.sep)) {
+        const target=fs.readlinkSync(file,{encoding:'buffer'});
+        if(!sameFile(before,fs.lstatSync(file,{bigint:true}))) throw new Error('candidate_changed');
+        hash.update(JSON.stringify(['symlink',child,mode,target.toString('base64')])+'\n');
+        continue;
+      }
+      if(!before.isFile() || child==='.git') throw new Error('candidate_tree_special_file');
       bytes+=before.size;
       if(bytes>1024n*1024n*1024n) throw new Error('candidate_tree_too_large');
       const fd=fs.openSync(file,fs.constants.O_RDONLY|(fs.constants.O_NOFOLLOW??0));
@@ -75,24 +96,34 @@ function digestTree(directory) {
         for(let n;(n=fs.readSync(fd,chunk,0,chunk.length,null))!==0;) raw.update(chunk.subarray(0,n));
         if(!sameFile(opened,fs.fstatSync(fd,{bigint:true})) ||
            !sameFile(opened,fs.lstatSync(file,{bigint:true}))) throw new Error('candidate_changed');
-        hash.update(JSON.stringify(['file',child,Number(opened.mode&0o777n),raw.digest('hex')])+'\n');
+        const rawDigest=raw.digest('hex');
+        if(child===path.join('.git','HEAD')) {
+          if(rawDigest!==expectedHead) throw new Error('candidate_head_changed');
+          headSeen=true;
+        }
+        if(child===path.join('.git','index')) indexSeen=true;
+        hash.update(JSON.stringify(['file',child,mode,rawDigest])+'\n');
       } finally { fs.closeSync(fd); }
     }
+    if(!sameFile(folderBefore,fs.lstatSync(folder,{bigint:true}))) throw new Error('candidate_changed');
   }
   walk('');
+  if(!headSeen||!indexSeen) throw new Error('candidate_git_state_missing');
   return hash.digest('hex');
 }
 
 function remove(root,dir) {
   try { fs.rmSync(candidateDir(root,dir),{recursive:true,force:false}); return true; }
-  catch(error) { return error.code==='ENOENT'; }
+  catch(error) { return error.code==='ENOENT' && fs.existsSync(root); }
 }
 
 /**
  * Bridge-side only. The caller obtains patch bytes from the sealed artifact
  * whose request, report, current claim and epoch it already verified. Root
  * is an existing owner-private directory never mounted in the worker
- * sandbox, not a location in the checkout. The local mirror is bridge-owned.
+ * sandbox, not a location in the checkout. The caller must establish that
+ * isolation separately: path checks and filesystem modes cannot exclude a
+ * worker running as the same uid. The local mirror is bridge-owned.
  * No report or landing side effect is performed here. A failed Git stage is
  * a candidate-none fact; a finish adapter may still record the worker report.
  */
@@ -110,7 +141,7 @@ export function materializeDelegatedCandidate({ root, mirror, workerWorkspace, r
   try {
     realRoot=privateRoot(root);
     const working=fs.realpathSync(workerWorkspace), local=fs.realpathSync(mirror);
-    if(contains(realRoot,working)||contains(working,realRoot)||contains(working,local)||contains(local,realRoot))
+    if([[realRoot,working],[realRoot,local],[working,local]].some(([a,b])=>contains(a,b)||contains(b,a)))
       return fail('candidate_root_not_private');
     directory=fs.mkdtempSync(path.join(realRoot,'candidate-'));
     fs.chmodSync(directory,0o700);
@@ -126,7 +157,7 @@ export function materializeDelegatedCandidate({ root, mirror, workerWorkspace, r
       return fail('patch_does_not_apply');
     const git_tree=runGit(directory,['write-tree']);
     if(!sha1(git_tree)) return fail('candidate_tree_unavailable');
-    const tree_digest=digestTree(directory);
+    const tree_digest=digestTree(directory,base_sha,git_tree);
     return {candidate:Object.freeze({request_id,report_id,base_sha,patch_sha256,tree_digest,git_tree,
       materialized_path:directory,created_at}),reason:null};
   } catch {
@@ -138,7 +169,7 @@ export function materializeDelegatedCandidate({ root, mirror, workerWorkspace, r
 export function recheckDelegatedCandidate(root, candidate) {
   try {
     if(!sha256(candidate?.tree_digest)) throw new Error('candidate_digest_missing');
-    const observed=digestTree(candidateDir(root,candidate.materialized_path));
+    const observed=digestTree(candidateDir(root,candidate.materialized_path),candidate.base_sha,candidate.git_tree);
     return observed===candidate.tree_digest ? {ok:true,tree_digest:observed} :
       {ok:false,reason:'candidate_changed',tree_digest:observed};
   } catch {
