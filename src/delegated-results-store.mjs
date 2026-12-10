@@ -41,6 +41,21 @@ export function migrateDelegatedResults(db) {
   `);
 }
 
+// Install on existing stores too. Keep legacy quarantine readable as refusal,
+// and reject only a transition for a notification bound to a result. An
+// unrelated notification type may grow its own state without this projection.
+export function guardDelegatedDeliveryStates(db) {
+  db.exec(`CREATE TRIGGER IF NOT EXISTS delegated_result_delivery_state_guard
+    BEFORE UPDATE OF state ON notifications
+    WHEN OLD.state IS NOT NEW.state
+      AND NEW.state NOT IN ('pending','sending','waiting','failed','delivered','suppressed',
+        'quarantined','uncertain','uncertain_terminal')
+      AND EXISTS(SELECT 1 FROM delegated_result_obligations WHERE kind='delivery' AND operation_id=NEW.id)
+    BEGIN
+      SELECT RAISE(ABORT,'unrecognized delegated result delivery state');
+    END;`);
+}
+
 function bridgeVerificationFacts(db, requestId, receipt, candidateDigest) {
   const identity=db.prepare(`SELECT r.claim_id,a.execution FROM reports r
     JOIN assignments a USING(request_id) WHERE r.receipt_id=? AND r.request_id=?`).get(receipt,requestId);
