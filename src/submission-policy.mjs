@@ -952,15 +952,33 @@ const describeSecretHit=hit=>[hit.line!==null?`${hit.change} line ${hit.line}`:n
 function secretPatchRefusal(hit) {
   return new Error(`hard sensitive patch content exclusion: ${hit.path??'a changed file'} (${describeSecretHit(hit)})`);
 }
-// The first assignment field, and line in it, that holds secret content. Field names are the schema's own.
+// Diagnostic labels come from the bridge's vocabulary, never from object keys
+// supplied by a requester. The scanner still rejects the same submitted content.
+const secretDiagnosticFields=['brief','expected_output','objective','stop_rule','scope_text','request_id','valid_until'];
+const secretInputFields=['github_repo','base_sha','head_sha','source_sha','input_patch','url','path','artifact_id','text','body'];
+const secretArrayFields=['scope_paths','output_paths','deny_path_terms','required_acceptance_checks'];
+export function secretDiagnosticField(field) {
+  if(typeof field!=='string') return 'brief';
+  if(secretDiagnosticFields.includes(field)||secretArrayFields.includes(field)||field==='inputs') return field;
+  const input=/^inputs\[\d{1,6}\]\.([a-z_]+)$/.exec(field);
+  if(input) return secretInputFields.includes(input[1])?field:'inputs';
+  const indexed=/^([a-z_]+)\[\d{1,6}\]$/.exec(field);
+  if(indexed&&secretArrayFields.includes(indexed[1])) return field;
+  return field.startsWith('inputs[')?'inputs':'brief';
+}
 function secretTextRefusal(rendered) {
-  const fields=[...Object.entries(rendered).filter(([,value])=>typeof value==='string'),
-    ...(rendered.inputs??[]).flatMap((input,i)=>typeof input?.input_patch==='string'?[[`inputs[${i}].input_patch`,input.input_patch]]:[])];
+  const inputs=Array.isArray(rendered.inputs)?rendered.inputs:[];
+  const fields=[
+    ...inputs.flatMap((input,i)=>secretInputFields.map(key=>[`inputs[${i}].${key}`,input?.[key]])),
+    ...secretArrayFields.flatMap(key=>Array.isArray(rendered[key])
+      ?rendered[key].map((value,i)=>[`${key}[${i}]`,value]):[]),
+    ...secretDiagnosticFields.map(key=>[key,key==='brief'&&requesterBriefByRenderedAssignment.has(rendered)
+      ?requesterBriefByRenderedAssignment.get(rendered):rendered[key]])].filter(([,value])=>typeof value==='string');
   for(const [field,value] of fields) {
     if(!hasSecretContent(value)) continue;
     const lines=value.split('\n'),at=lines.findIndex(line=>secretContentRule(line));
     const rule=at>=0?secretContentRule(lines[at]):secretContentRule(value)??'private_key_armor';
-    return new Error(`hard sensitive content exclusion: ${field} (${at>=0?`line ${at+1}, `:''}rule ${rule})`);
+    return new Error(`hard sensitive content exclusion: ${secretDiagnosticField(field)} (${at>=0?`line ${at+1}, `:''}rule ${rule})`);
   }
   return new Error('hard sensitive content exclusion');
 }
@@ -1005,7 +1023,7 @@ export function awaitSubmissionScanner(worker, assignment, options = {}) {
     // The worker holds a snapshot of the registry taken when it started. A secret registered later is checked here,
     // in the main thread, before any verdict is returned.
     const lateSecret=()=>{try{return hasSecretContent(renderAssignment(assignment));}catch{return false;}};
-    worker.once('message',message=>{replied=true;clearTimeout(timer);if(lateSecret())reject(new Error('hard sensitive content exclusion'));else if(message.error)reject(message.code==='DOT_BRIDGE_INFRASTRUCTURE'?infrastructureError(message.error):Object.assign(new Error(message.error),message.suggested_scope_paths?{suggested_scope_paths:message.suggested_scope_paths}:{},message.candidates?{candidates:message.candidates}:{},message.expandedPayload?{expandedPayload:message.expandedPayload}:{}));else {for(const w of message.warnings||[]) if(options.warnings&&!options.warnings.includes(w)) options.warnings.push(w);resolve(message.assignment);}});
+    worker.once('message',message=>{replied=true;clearTimeout(timer);if(lateSecret()) { let refusal;try { refusal=secretTextRefusal(renderAssignment(assignment)); } catch { refusal=new Error('hard sensitive content exclusion'); }reject(refusal); }else if(message.error)reject(message.code==='DOT_BRIDGE_INFRASTRUCTURE'?infrastructureError(message.error):Object.assign(new Error(message.error),message.suggested_scope_paths?{suggested_scope_paths:message.suggested_scope_paths}:{},message.candidates?{candidates:message.candidates}:{},message.expandedPayload?{expandedPayload:message.expandedPayload}:{},typeof message.sensitive_path==='string'?{sensitive_path:message.sensitive_path}:{}));else {for(const w of message.warnings||[]) if(options.warnings&&!options.warnings.includes(w)) options.warnings.push(w);resolve(message.assignment);}});
     worker.once('error',error=>{clearTimeout(timer);reject(infrastructureError(error.message));});
     worker.once('exit',code=>{
       clearTimeout(timer);
@@ -1017,5 +1035,5 @@ export function awaitSubmissionScanner(worker, assignment, options = {}) {
 if(!isMainThread&&workerData?.operation==='submission') {
   for(const secret of workerData.secrets??[]) registerSecret(secret);
   try {const warnings=[];parentPort.postMessage({assignment:validateSubmission(workerData.assignment,{...workerData.options,warnings}),warnings});}
-  catch(error) {parentPort.postMessage({error:error.message,code:error.code,suggested_scope_paths:error.suggested_scope_paths,candidates:error.candidates,expandedPayload:error.expandedPayload??null});}
+  catch(error) {parentPort.postMessage({error:error.message,code:error.code,suggested_scope_paths:error.suggested_scope_paths,candidates:error.candidates,sensitive_path:error.sensitive_path,expandedPayload:error.expandedPayload??null});}
 }

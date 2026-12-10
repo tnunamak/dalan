@@ -10,7 +10,8 @@
 // preflight) and maps what they throw to typed reasons {code, field, message, fix}. It writes nothing to the store: the same
 // call serves `submit --dry-run` and the real submit, so a preview cannot disagree with the decision. The checks read the pinned
 // repository through the bridge mirror (a fetch may refresh that cache); that is the only side effect.
-import { submissionLimits, instructionBytes, malformedSubmissionBytes } from './submission-policy.mjs';
+import { submissionLimits, instructionBytes, malformedSubmissionBytes, secretDiagnosticField } from './submission-policy.mjs';
+import { safeExcludedScopePath } from './requester-advice.mjs';
 import { decodeRequesterLocalContext, requesterLocalContextMarker, requesterLocalContextMaxBytes } from './requester-local-context.mjs';
 
 export const VERDICTS = Object.freeze(['admissible', 'clarify', 'reject', 'defer']);
@@ -38,9 +39,12 @@ const rules = [
   [/^hard sensitive patch content exclusion(?:: (.+) \((.+)\))?$/, m => ({ verdict: 'reject', code: 'secret_content', field: 'inputs',
     message: m[1] ? `the change to ${m[1]} holds what looks like a secret value (${m[2]})` : 'the pinned change holds what looks like a secret value (key, token or password URL)',
     fix: 'if it is a real credential, remove it from the change and rotate it; otherwise, for read-only work, submit with exclude_sensitive (--exclude-sensitive) to leave that file out and review the rest' })],
-  [/^hard sensitive content exclusion(?:: (\S+) \((.+)\))?$/, m => ({ verdict: 'reject', code: 'secret_content', field: m[1]?.startsWith('inputs[') && !/^inputs\[\d{1,6}\]\.input_patch$/.test(m[1]) ? 'inputs' : m[1] ?? 'brief',
-    message: m[1] ? `${m[1]} holds what looks like a secret value (${m[2]})` : 'the assignment contains what looks like a secret value (key, token or password URL)',
-    fix: 'remove the secret and refer to it by name' })],
+  [/^hard sensitive content exclusion(?:: (\S+) \((.+)\))?$/, m => {
+    const field=secretDiagnosticField(m[1]);
+    return { verdict:'reject',code:'secret_content',field,
+      message:m[1]?`${field} holds what looks like a secret value (${m[2]})`:'the assignment contains what looks like a secret value (key, token or password URL)',
+      fix:'remove the secret and refer to it by name' };
+  }],
   [/^live-slot or expanded-authority claim in instructions$/, () => ({ verdict: 'reject', code: 'authority_claim', field: 'brief', message: 'the instructions claim live slots or expanded authority', fix: 'remove the claim; the bridge, not the brief, grants capacity and authority' })],
   [/^invalid (scope_paths|read_paths|read_list|brief read-list|mention|sensitive_paths|exception path); explicit repository-relative paths required$/, m => ({ verdict: 'reject', code: 'invalid_path', field: m[1], message: `${m[1]} holds a path that is not repository-relative (absolute, "..", glob or control characters)`, fix: 'name each file or directory by its path from the repository root' })],
   [/^invalid output_paths: (.+)$/s, m => ({ verdict: 'reject', code: 'invalid_output_paths', field: 'output_paths', message: m[1], fix: 'list up to 10 new repository-relative file paths, with no globs or directories' })],
@@ -117,7 +121,10 @@ export function reasonsFromError(error) {
     if (!m) continue;
     m.input = message;
     const built = build(m, error);
-    return (Array.isArray(built) ? built : [built]);
+    const excluded_path=safeExcludedScopePath(error?.sensitive_path);
+    return (Array.isArray(built) ? built : [built]).map(reason=>
+      (reason.code==='sensitive_path'||reason.code==='sensitive_path_hard')&&excluded_path
+        ? {...reason,excluded_path} : reason);
   }
   return [{ verdict: 'reject', code: 'refused', field: 'assignment', message, fix: 'see the message; correct the assignment and submit again' }];
 }

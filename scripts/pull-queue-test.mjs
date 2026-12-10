@@ -23,6 +23,33 @@ const acquire=(id,worker='alpha',extra={})=>store.pullQueue.acquire(id,{worker,s
 const count=()=>store.db.prepare('SELECT count(*) n FROM assignments').get().n;
 try {
   store=new Store(path.join(root,'store.db'),{workers:profile,capacity:50,destinationProfile:()=>profile});
+  {
+    const isolated=new Store(path.join(root,'policy-frozen.db'),{workers:profile,destinationProfile:()=>profile,
+      readOwnerVerificationConfig:()=>({}),capacity:50});
+    try {
+      const request=id=>({...assignment(id),inputs:[{github_repo:'acme/repo',base_sha:'a'.repeat(40)}]});
+      const putPolicy=(payload,dryRun=false)=>isolated.pullQueue.submit(payload,payload,options,routingPolicy(policy,payload),{},owner,{dryRun});
+      const rejected={...request('req_policy_unapproved'),required_acceptance_checks:['unit']};
+      assert.throws(()=>putPolicy(rejected,true),{code:'acceptance_check_not_authorized'});
+      assert.throws(()=>putPolicy(rejected),{code:'acceptance_check_not_authorized'});
+      assert.equal(isolated.pullQueue.row(rejected.request_id),undefined);
+
+      const good=request('req_policy_unplanned');
+      const preview=putPolicy(good,true);
+      assert.equal(preview.verdict,'admissible');
+      assert.equal(preview.stored,false);
+      assert.equal(isolated.pullQueue.row(good.request_id),undefined);
+      assert.equal(isolated.hasAssignment(good.request_id),false);
+      const admitted=putPolicy(good);
+      assert.equal(admitted.status,'queued');
+      assert.equal(putPolicy(good).work_order_id,admitted.work_order_id);
+      assert.equal(isolated.pullQueue.project(isolated.pullQueue.row(good.request_id)).acceptedFrozenRequirements,undefined);
+      const grant=isolated.pullQueue.acquire(good.request_id,{worker:'alpha',subject:'alpha',connectionId:null,
+        claimant:'alpha',acquisitionId:'policy-unplanned',capacity:50,preflight:null,admit});
+      assert.ok(grant.claim_id);
+      assert.equal(isolated.db.prepare('SELECT fields FROM frozen_requirements WHERE request_id=?').get(good.request_id),undefined);
+    } finally {isolated.db.close();}
+  }
   for(const failure of ['removed','revoked']) {
     const live={alpha:[randomUUID()],beta:[randomUUID()]};
     const connections={alpha:live.alpha[0],beta:live.beta[0]},owner=randomUUID();

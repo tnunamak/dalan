@@ -41,6 +41,21 @@ export function migrateDelegatedResults(db) {
   `);
 }
 
+// Install on existing stores too. Keep legacy quarantine readable as refusal,
+// and reject only a transition for a notification bound to a result. An
+// unrelated notification type may grow its own state without this projection.
+export function guardDelegatedDeliveryStates(db) {
+  db.exec(`CREATE TRIGGER IF NOT EXISTS delegated_result_delivery_state_guard
+    BEFORE UPDATE OF state ON notifications
+    WHEN OLD.state IS NOT NEW.state
+      AND NEW.state NOT IN ('pending','sending','waiting','failed','delivered','suppressed',
+        'quarantined','uncertain','uncertain_terminal')
+      AND EXISTS(SELECT 1 FROM delegated_result_obligations WHERE kind='delivery' AND operation_id=NEW.id)
+    BEGIN
+      SELECT RAISE(ABORT,'unrecognized delegated result delivery state');
+    END;`);
+}
+
 function bridgeVerificationFacts(db, requestId, receipt, finalDiff) {
   const identity=db.prepare(`SELECT r.claim_id,a.execution FROM reports r
     JOIN assignments a USING(request_id) WHERE r.receipt_id=? AND r.request_id=?`).get(receipt,requestId);
@@ -66,7 +81,7 @@ function bridgeVerificationFacts(db, requestId, receipt, finalDiff) {
   return {execution:identity.execution,checks:[...latest.values()],skipped};
 }
 
-export function recordDelegatedResult(db,{requestId,receipt,notificationId,at,outcome,reason,implementation,evidence,sealedCandidate}) {
+export function recordDelegatedResult(db,{requestId,receipt,notificationId,at,outcome,reason,implementation,evidence,sealedCandidate,materializedCandidate}) {
   if(typeof requestId!=='string'||!requestId) throw new Error('delegated result requires its request id');
   if(!db.isTransaction) throw new Error('delegated result requires the report transaction');
   const candidateDigest=sealedCandidate?.sha256??null;
@@ -86,6 +101,7 @@ export function recordDelegatedResult(db,{requestId,receipt,notificationId,at,ou
     bridgeChecks:[],
     notApplied:candidateDigest?[{result_id:receipt,reason:'landing_not_requested'}]:[]
   });
+  if(materializedCandidate) fields.candidate=materializedCandidate;
   if(implementation) fields.verification=explainUnrunVerification(fields.verification,
     bridgeVerificationFacts(db,requestId,receipt,candidateDigest??evidence?.diff_sha256));
   db.prepare('INSERT INTO delegated_results(report_id,request_id,fields) VALUES(?,?,?)').run(receipt,requestId,JSON.stringify(fields));
@@ -110,5 +126,16 @@ export function readDelegatedResult(db,receipt) {
       !(kind==='landing'&&fields.landing.state==='not_requested'))
     .map(entry=>({...entry,receipt:entry.receipt===null?null:JSON.parse(entry.receipt)}));
   const receipts = db.prepare('SELECT body FROM delegated_result_receipts WHERE report_id=?').get(receipt);
+  if(fields.candidate?.state==='materialized') {
+    const {materialized_path,...publicCandidate}=fields.candidate;
+    fields.candidate=publicCandidate;
+  }
   return {...fields,obligations,...(receipts?{receipts:JSON.parse(receipts.body)}:{})};
+}
+
+export function readPrivateMaterializedCandidate(db,requestId) {
+  const row=db.prepare(`SELECT dr.fields FROM delegated_results dr JOIN reports r ON r.receipt_id=dr.report_id
+    WHERE r.request_id=? AND dr.request_id=r.request_id AND r.late=0`).get(requestId);
+  const candidate=row?JSON.parse(row.fields).candidate:null;
+  return candidate?.state==='materialized'?candidate:null;
 }

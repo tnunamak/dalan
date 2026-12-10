@@ -82,13 +82,14 @@ test('a failure creating obligations rolls back the report and terminal notifica
 });
 
 test('the delivery obligation follows the result notification, and a retryable failure stays open',t=>{
-  const {store}=fixture(t), id='delivery-states', claim=start(store,id);
+  const f=fixture(t), id='delivery-states', claim=start(f.store,id);
+  const {store}=f;
   finish(store,id,claim);
   const eventId=store.get(id).result_delivery.event_id;
   const delivery=()=>store.get(id).report.delegated_result.obligations.find(o=>o.kind==='delivery');
   const set=state=>store.db.prepare('UPDATE notifications SET state=? WHERE id=?').run(state,eventId);
   for(const [state,expected,receipt] of [['failed','open',true],['pending','open',false],['uncertain','unresolved',true],
-    ['uncertain_terminal','indeterminate',true],['suppressed','refused',true],['delivered','done',true]]) {
+    ['uncertain_terminal','indeterminate',true],['suppressed','refused',true],['quarantined','refused',true],['delivered','done',true]]) {
     set(state);
     assert.equal(delivery().state,expected,state);
     assert.equal(delivery().receipt?.notification_state??null,receipt?state:null,state);
@@ -97,6 +98,13 @@ test('the delivery obligation follows the result notification, and a retryable f
   store.db.prepare('INSERT INTO notifications(id,kind,request_id,created_at,state) VALUES(?,?,?,?,?)').run('evt_other','event',id,new Date().toISOString(),'pending');
   store.db.prepare("UPDATE notifications SET state='failed' WHERE id='evt_other'").run();
   assert.equal(delivery().state,'done');
+  assert.equal(store.db.prepare("UPDATE notifications SET state='future_other' WHERE id='evt_other'").run().changes,1);
+  store.db.exec('DROP TRIGGER delegated_result_delivery_state_guard');
+  const reopened=f.reopen();
+  assert.throws(()=>reopened.db.prepare('UPDATE notifications SET state=? WHERE id=?').run('future_delivery',eventId),
+    /unrecognized delegated result delivery state/);
+  assert.equal(reopened.db.prepare('SELECT state FROM notifications WHERE id=?').get(eventId).state,'delivered');
+  assert.equal(reopened.get(id).report.delegated_result.obligations.find(o=>o.kind==='delivery').state,'done');
 });
 
 test('opening a v78 store twice preserves the existing result and lifecycle',t=>{
@@ -105,10 +113,10 @@ test('opening a v78 store twice preserves the existing result and lifecycle',t=>
   const rawReport=()=>f.store.db.prepare('SELECT * FROM reports WHERE request_id=?').get(id);
   const lifecycle=()=>f.store.db.prepare('SELECT * FROM lifecycle_events WHERE request_id=? ORDER BY id').all(id);
   const reportBefore=JSON.stringify(rawReport()), lifecycleBefore=JSON.stringify(lifecycle());
-  const {delegated_result,...before}=f.store.get(id).report;
+  const {delegated_result,check_evidence_scope,...before}=f.store.get(id).report;
   // The migration is additive; remove exactly its objects to recreate a v78
   // database with an existing report, claim, notification and lifecycle.
-  f.store.db.exec(`DROP TRIGGER delegated_result_delivery_state; DROP TABLE delegated_result_obligations;
+  f.store.db.exec(`DROP TRIGGER delegated_result_delivery_state_guard; DROP TRIGGER delegated_result_delivery_state; DROP TABLE delegated_result_obligations;
     DROP TABLE delegated_result_receipts; DROP TABLE delegated_results;
     DROP TABLE frozen_requirements;
     ALTER TABLE check_jobs DROP COLUMN delegated_finish_facts; PRAGMA user_version=78;`);

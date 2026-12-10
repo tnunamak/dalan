@@ -12,11 +12,29 @@ export const preparedNodeStore = options => path.resolve(options.cacheDir ?? def
 export const failure = (code, message) => Object.assign(new Error(`${code}: ${message}`), { code });
 const recovery = source => `dalan prepare-deps ${shellQuote(path.resolve(source))}`;
 
-export function readRegular(file, optional = false) {
+export function readRegular(file, optional = false, capBytes = null) {
   let fd;
   try {
     fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
-    if (!fs.fstatSync(fd).isFile()) throw failure('dependencies_invalid', 'manifest must be a regular file');
+    const before=fs.fstatSync(fd);
+    if (!before.isFile()) throw failure('dependencies_invalid', 'manifest must be a regular file');
+    if (capBytes !== null) {
+      if (!Number.isSafeInteger(capBytes) || capBytes < 0 || before.size > capBytes)
+        throw failure('dependencies_invalid','local tarball exceeds its compressed size limit');
+      // Read at most the size observed on the already-open descriptor. A
+      // concurrent grow cannot turn the bound into an unbounded readFile.
+      const bytes=Buffer.alloc(before.size);
+      let offset=0;
+      while (offset<bytes.length) {
+        const n=fs.readSync(fd,bytes,offset,bytes.length-offset,offset);
+        if(n===0) break;
+        offset+=n;
+      }
+      const after=fs.fstatSync(fd);
+      if(offset!==bytes.length||after.size!==before.size||after.mtimeMs!==before.mtimeMs||after.ctimeMs!==before.ctimeMs)
+        throw failure('dependencies_invalid','local tarball changed while being read');
+      return bytes;
+    }
     return fs.readFileSync(fd);
   } catch (e) {
     if (optional && e.code === 'ENOENT') return null;

@@ -259,3 +259,33 @@ test('pinned-input refusal reaches MCP as a declined clarify on inputs, with no 
   assert.match(s.requester_advice[0].fix,/exact base revision/);
   assert.doesNotMatch(JSON.stringify(s),/github_repo and full base_sha required|private/);
 });
+
+test('a scoped read refusal keeps only the typed safe path and narrower-scope remedy',async()=>{
+  const {reasonsFromError}=await import('./work-order.mjs');
+  const scanError=Object.assign(new Error('hard sensitive path exclusion: .npmrc'),{sensitive_path:'.npmrc'});
+  const reasons=reasonsFromError(scanError);
+  assert.equal(reasons[0].excluded_path,'.npmrc');
+  const work=route(async path=>{
+    if(path.startsWith('/subagent'))return {subagent_id:handle,work:[]};
+    throw http(400,{verdict:'reject',request_certainty:'declined',reasons});
+  });
+  const s=(await work('dalan_work_offer',offer)).structuredContent;
+  assert.equal(s.request_certainty,'declined');
+  assert.equal(s.cause_code,'sensitive_path_hard');
+  assert.equal(s.field,'scope_paths');
+  assert.equal(s.requester_advice[0].excluded_path,'.npmrc');
+  assert.match(s.requester_advice[0].fix,/Narrow scope_paths/);
+  assert.doesNotMatch(JSON.stringify(s),/untrusted private detail/);
+});
+
+test('unsafe paths and names inferred solely from third-party strings are not reflected',async()=>{
+  const {reasonsFromError}=await import('./work-order.mjs');
+  const {requesterErrorFields}=await import('./requester-advice.mjs');
+  const reasons=reasonsFromError(new Error('hard sensitive path exclusion: .npmrc'));
+  assert.equal(reasons[0].excluded_path,undefined);
+  const x=requesterErrorFields(http(400,{verdict:'reject',request_certainty:'declined',
+    reasons:[{code:'sensitive_path_hard',excluded_path:'../outside/private.css',message:'internal fixture detail'}]}),{mutationSent:true});
+  assert.equal(x.cause_code,'sensitive_path_hard');
+  assert.equal(x.excluded_path,undefined);
+  assert.doesNotMatch(JSON.stringify(x),/internal fixture detail|private.css/);
+});

@@ -3,13 +3,15 @@ import {readFileSync} from 'node:fs';
 import {test} from 'node:test';
 import {DatabaseSync} from 'node:sqlite';
 import {runInNewContext} from 'node:vm';
+import {describeHostCheckObservations} from './delegated-result-fields.mjs';
 
 test('the authenticated wait serializer joins original request and sealed receipt without inferred usage',()=>{
   const source=readFileSync(new URL('./server.mjs',import.meta.url),'utf8');
   const i=source.indexOf('function waitSummary('),j=source.indexOf('function notifyAttachedWaiter(',i);
   assert.ok(i>=0&&j>i);
   const request='req_owner_fixture',receipt='report_owner_fixture',exact='owner report ☕\r\n';
-  let row={status:'finished',report:{summary:'fixture',result:exact,receipt_id:receipt,outcome:'completed'}};
+  const delegated_result={verification:{state:'not_run'},landing:{state:'not_requested'},obligations:[]};
+  let row={status:'finished',report:{summary:'fixture',result:exact,receipt_id:receipt,outcome:'completed',delegated_result}};
   const context={store:{get:id=>{assert.equal(id,request);return row;},failureFields:()=>({}),continuingAttribution:()=>({selected_worker:'dot'})},
     PROVIDER_REFUSAL:'refused_by_provider',lifecycleAdvice:()=>[],artifactIdsFor:()=>[],request,
     hostCheckSummary:(id,report)=>{assert.equal(id,request);assert.equal(report,row.report);return {checks:[],checks_summary:'fixture checks'};}};
@@ -19,13 +21,17 @@ test('the authenticated wait serializer joins original request and sealed receip
   assert.equal(finished.request_id,request);
   assert.equal(finished.receipt_id,receipt);
   assert.equal(finished.report_result,exact);
+  assert.equal(finished.delegated_result,delegated_result);
   assert.equal(finished.selected_worker,'dot');
   assert.equal(Object.hasOwn(finished,'observed_tokens'),false);
   assert.equal(finished.checks_summary,'fixture checks');   // a finished job says which owner checks ran
+  delete row.report.delegated_result;
+  assert.equal(Object.hasOwn(project(),'delegated_result'),false,'legacy finished report without the additive field');
   row={status:'cancelled'};
   const cancelled=project();
   assert.equal(cancelled.request_id,request);
   assert.equal(Object.hasOwn(cancelled,'receipt_id'),false);
+  assert.equal(Object.hasOwn(cancelled,'delegated_result'),false);
   assert.equal(Object.hasOwn(cancelled,'checks_summary'),false);
 });
 
@@ -55,7 +61,7 @@ test('wait check provenance uses the sealed diff and observed check input, not a
     seed(7,'other-job','fixture-other-claim','check',observed(shown),{id:'other-fixture-request'});
     const snapshot={diff_sha256:shown,patch_artifact:{kind:'patch',sha256:shown}};
     const report={claim_id:'fixture-report-claim',workspace_evidence:snapshot};
-    const project=()=>JSON.parse(JSON.stringify(runInNewContext(source.slice(a,b)+'\nhostCheckSummary(request,report)',{store:{db},request,report})));
+    const project=()=>JSON.parse(JSON.stringify(runInNewContext(source.slice(a,b)+'\nhostCheckSummary(request,report)',{store:{db},request,report,describeHostCheckObservations})));
     const result=project();
     assert.deepEqual(result.checks.map(c=>[c.check_id,c.phase,c.diff_relation,c.claim_relation]),[
       ['profile','check','earlier','prior_claim'], ['profile','check','delivered','report_claim'],

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { deriveResultFields, projectLegacyResult } from '../src/delegated-result-fields.mjs';
+import { deriveResultFields, describeHostCheckObservations, HOST_CHECK_EVIDENCE_SCOPE, projectLegacyResult } from '../src/delegated-result-fields.mjs';
 import { verifyMaterializedCandidate } from '../src/delegated-candidate-verifier.mjs';
 
 const candidateDigest = 'a'.repeat(64);
@@ -118,6 +118,19 @@ test('new outcome and unapplied result facts are additive and do not imply landi
   assert.deepEqual(facts.not_applied, [{ result_id: 'one', reason: 'scope_denied' }, { result_id: 'three', reason: 'not_observed' }]);
   assert.deepEqual(facts.landing, { state: 'not_requested' });
   assert.deepEqual(facts.verification.acceptance, []);
+});
+
+test('only a legacy wait summary describes a checkout exit as a tested completion',()=>{
+  const checks=[{check_id:'unit',status:'completed',phase:'check',exit_code:0,timed_out:false,duration_ms:500,
+    claim_relation:'report_claim',diff_relation:'delivered'}];
+  const old=describeHostCheckObservations(checks,null);
+  assert.match(old.checks_summary,/unit passed in 0.5 s \(delivered diff\)/);
+  assert.deepEqual(old.checks,checks);
+  const modern=describeHostCheckObservations(checks,{verification:{state:'not_run'}});
+  assert.doesNotMatch(modern.checks_summary,/\bpassed\b|\bdelivered diff\b/);
+  assert.match(modern.checks_summary,/not candidate verification.*observed exit 0/);
+  assert.equal(modern.checks[0].evidence_scope,HOST_CHECK_EVIDENCE_SCOPE);
+  assert.equal(modern.checks[0].exit_code,0);
 });
 
 const materialized = Object.freeze({
