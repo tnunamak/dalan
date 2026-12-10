@@ -559,6 +559,7 @@ const realCookie = raw => {
 // Jenkins). Raw values need at least 6 characters, derived forms 3; literals such as `true` are never registered.
 const knownSecrets = new Set();
 const registeredValues = new Set();
+const registeredEncodedForms = new Set();
 let knownPattern = null;
 let artifactRuleEpoch = 0;
 export const artifactSecretRuleEpoch = () => artifactRuleEpoch;
@@ -575,7 +576,13 @@ export function registerSecret(value) {
   const bytes = Buffer.from(raw);
   const hex = [...bytes].map(byte => byte.toString(16).padStart(2, '0'));
   forms.push(hex.map(h => `%${h}`).join(''), hex.map(h => `%${h.toUpperCase()}`).join(''), encodeURIComponent(raw), JSON.stringify(raw).slice(1, -1), raw.replaceAll("'", `'\\''`), raw.replace(/[^\w@%+=:,./-]/g, '\\$&'));
-  for (const offset of [0, 1, 2]) forms.push(base64At(bytes, offset), base64At(bytes, offset).replaceAll('+', '-').replaceAll('/', '_'));
+  for (const offset of [0, 1, 2]) {
+    const base64=base64At(bytes,offset);
+    for(const encoded of [base64,base64.replaceAll('+','-').replaceAll('/','_')]) {
+      forms.push(encoded);
+      if(encoded.length>=6) registeredEncodedForms.add(encoded);
+    }
+  }
   const before = knownSecrets.size;
   for (const form of forms) if (form.length >= 3) knownSecrets.add(form);
   if (knownSecrets.size === before) return;
@@ -587,7 +594,22 @@ export function registerSecret(value) {
 export const registeredSecrets = () => [...registeredValues];
 function knownSecretRanges(input) {
   if (!knownPattern) return [];
-  return [...input.matchAll(knownPattern)].map(match => ({ start: match.index, end: match.index + match[0].length }));
+  const ranges=[];
+  let covered=0;
+  const encodedChar=character=>character!==undefined&&/[A-Za-z0-9+/_=-]/.test(character);
+  for(const match of input.matchAll(knownPattern)) {
+    let start=match.index,end=start+match[0].length;
+    if(end<=covered) continue;
+    // A known encoded value identifies its surrounding field as sensitive.
+    // Never retain a partial encoded value by masking only the matched core.
+    if(registeredEncodedForms.has(match[0])) {
+      while(start>0&&encodedChar(input[start-1])) start--;
+      while(encodedChar(input[end])) end++;
+      covered=end;
+    }
+    ranges.push({start,end});
+  }
+  return ranges;
 }
 // Credential-named environment values are known at load time (Buildkite `*_TOKEN`-style anchored names).
 for (const [name, value] of Object.entries(process.env)) {

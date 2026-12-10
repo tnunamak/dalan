@@ -13,7 +13,7 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 // The check registers a throwaway generic client. Its redirect is an ordinary HTTPS URL: the bridge accepts any plain one.
 export const SELFCHECK_REDIRECT = 'https://selfcheck.example/oauth/callback';
 
-export async function runSelfCheck({ url, redirect = SELFCHECK_REDIRECT, fetchImpl = fetch, say = () => {}, approveWaitMs = 300_000, requestMs = 30_000, signal, approve, discoveryOnly = false } = {}) {
+export async function runSelfCheck({ url, redirect = SELFCHECK_REDIRECT, fetchImpl = fetch, say = () => {}, approveWaitMs = 300_000, requestMs = 30_000, signal, approve, onRegistered, discoveryOnly = false } = {}) {
   // `approve({ code })` lets the caller approve the pairing the page just showed (the owner's side); without it a human approves.
   // `discoveryOnly` stops after the steps that need no approval: no registration, no RESULT line.
   let mcp;
@@ -78,9 +78,13 @@ export async function runSelfCheck({ url, redirect = SELFCHECK_REDIRECT, fetchIm
       body: JSON.stringify({ redirect_uris: [callback], client_name: 'dalan self-check', token_endpoint_auth_method: 'none', grant_types: ['authorization_code', 'refresh_token'], response_types: ['code'] }) });
     if (res.status !== 201) throw new Error(`HTTP ${res.status}`);
     const doc = await json(res, 'registration');
+    if (typeof doc.client_id !== 'string' || !/^[A-Za-z0-9_-]{8,128}$/.test(doc.client_id)) throw new Error('registration returned no valid client ID');
+    ctx.clientId = doc.client_id;
+    // Record the actual registration before any later validation or authorization.
+    // Do not pass callback secrets, credentials, or the full response.
+    if (onRegistered) await onRegistered({clientId:ctx.clientId});
     if (doc.token_endpoint_auth_method !== 'none') throw new Error(`token_endpoint_auth_method is ${safeDiagnostic(doc.token_endpoint_auth_method, 40)}, not none`);
     if (Object.hasOwn(doc, 'client_secret')) throw new Error('a client secret was issued to a public client');
-    ctx.clientId = doc.client_id;
   });
   const cookies = new Map();
   const send = async (u, init) => {

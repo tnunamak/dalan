@@ -20,6 +20,8 @@ test('the target proxy unit follows the bridge but never starts it, and waits fo
   const files = unitOf(8792);
   const name = Object.keys(files).find(file => file.endsWith('-target.service'));
   const text = files[name];
+  assert.deepEqual(section(text, 'BindsTo'), [], 'BindsTo would add a start dependency');
+  assert.deepEqual(section(text, 'Wants'), [], 'no dependency may start the bridge on proxy activation');
   assert.deepEqual(section(text, 'Requires'), [], 'Requires would start the old bridge in the middle of a deploy');
   assert.equal(section(text, 'PartOf').length, 1, 'PartOf stops the proxy with the bridge');
   assert.ok(section(text, 'ExecStartPre').some(command => command.includes('/dev/tcp/127.0.0.1/8792')), 'the proxy waits for the bridge port');
