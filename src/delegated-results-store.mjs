@@ -4,10 +4,12 @@ export function migrateDelegatedResults(db) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS delegated_results (
       report_id TEXT PRIMARY KEY REFERENCES reports(receipt_id) ON DELETE CASCADE,
+      request_id TEXT NOT NULL,
       fields TEXT NOT NULL CHECK(json_valid(fields))
     );
     CREATE TABLE IF NOT EXISTS delegated_result_obligations (
       report_id TEXT NOT NULL REFERENCES delegated_results(report_id) ON DELETE CASCADE,
+      request_id TEXT NOT NULL,
       kind TEXT NOT NULL CHECK(kind IN ('verification','landing','delivery')),
       state TEXT NOT NULL CHECK(state IN ('open','done','failed','refused','unresolved','indeterminate')),
       operation_id TEXT NOT NULL UNIQUE,
@@ -25,7 +27,7 @@ export function migrateDelegatedResults(db) {
       UPDATE delegated_result_obligations SET
         state=CASE NEW.state
           WHEN 'delivered' THEN 'done'
-          WHEN 'failed' THEN 'failed'
+          -- A failed attempt is retried (due() re-offers failed rows), so delivery stays open; the receipt keeps 'failed'.
           WHEN 'suppressed' THEN 'refused'
           WHEN 'quarantined' THEN 'refused'
           WHEN 'uncertain' THEN 'unresolved'
@@ -39,7 +41,8 @@ export function migrateDelegatedResults(db) {
   `);
 }
 
-export function recordDelegatedResult(db,{receipt,notificationId,at,outcome,reason,implementation,evidence}) {
+export function recordDelegatedResult(db,{requestId,receipt,notificationId,at,outcome,reason,implementation,evidence}) {
+  if(typeof requestId!=='string'||!requestId) throw new Error('delegated result requires its request id');
   if(!db.isTransaction) throw new Error('delegated result requires the report transaction');
   const patch=evidence?.patch_artifact;
   const candidateDigest=patch?.kind==='patch' && patch.sealed===true && typeof patch.artifact_id==='string' && patch.artifact_id.length>0 &&
@@ -60,13 +63,13 @@ export function recordDelegatedResult(db,{receipt,notificationId,at,outcome,reas
     bridgeChecks:[],
     notApplied:candidateDigest?[{result_id:receipt,reason:'landing_not_requested'}]:[]
   });
-  db.prepare('INSERT INTO delegated_results(report_id,fields) VALUES(?,?)').run(receipt,JSON.stringify(fields));
+  db.prepare('INSERT INTO delegated_results(report_id,request_id,fields) VALUES(?,?,?)').run(receipt,requestId,JSON.stringify(fields));
   const insert=db.prepare(`INSERT INTO delegated_result_obligations
-    (report_id,kind,state,operation_id,receipt,created_at,updated_at) VALUES(?,?,?,?,?,?,?)`);
-  insert.run(receipt,'verification',fields.verification.state==='passed'?'done':
+    (report_id,request_id,kind,state,operation_id,receipt,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)`);
+  insert.run(receipt,requestId,'verification',fields.verification.state==='passed'?'done':
     fields.verification.state==='failed'?'failed':'refused',receipt+':verification',JSON.stringify(fields.verification),at,at);
-  insert.run(receipt,'landing','done',receipt+':landing',JSON.stringify(fields.landing),at,at);
-  insert.run(receipt,'delivery','open',notificationId,null,at,at);
+  insert.run(receipt,requestId,'landing','done',receipt+':landing',JSON.stringify(fields.landing),at,at);
+  insert.run(receipt,requestId,'delivery','open',notificationId,null,at,at);
 }
 
 export function readDelegatedResult(db,receipt) {

@@ -74,6 +74,24 @@ test('a failure creating obligations rolls back the report and terminal notifica
   assert.equal(delivery().operation_id,result_delivery.event_id);
 });
 
+test('the delivery obligation follows the result notification, and a retryable failure stays open',t=>{
+  const {store}=fixture(t), id='delivery-states', claim=start(store,id);
+  finish(store,id,claim);
+  const eventId=store.get(id).result_delivery.event_id;
+  const delivery=()=>store.get(id).report.delegated_result.obligations.find(o=>o.kind==='delivery');
+  const set=state=>store.db.prepare('UPDATE notifications SET state=? WHERE id=?').run(state,eventId);
+  for(const [state,expected,receipt] of [['failed','open',true],['pending','open',false],['uncertain','unresolved',true],
+    ['uncertain_terminal','indeterminate',true],['suppressed','refused',true],['delivered','done',true]]) {
+    set(state);
+    assert.equal(delivery().state,expected,state);
+    assert.equal(delivery().receipt?.notification_state??null,receipt?state:null,state);
+  }
+  // Another notification on the same request never moves the result's delivery obligation.
+  store.db.prepare('INSERT INTO notifications(id,kind,request_id,created_at,state) VALUES(?,?,?,?,?)').run('evt_other','event',id,new Date().toISOString(),'pending');
+  store.db.prepare("UPDATE notifications SET state='failed' WHERE id='evt_other'").run();
+  assert.equal(delivery().state,'done');
+});
+
 test('opening a v78 store twice preserves the existing result and lifecycle',t=>{
   const f=fixture(t), id='old-result', claim=start(f.store,id);
   finish(f.store,id,claim);

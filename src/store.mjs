@@ -4599,7 +4599,7 @@ export class Store {
     this.suppressFinishedQuestions(id);
     const notificationId=`evt_${randomUUID()}`;
     this.db.prepare('INSERT INTO notifications(id,kind,request_id,created_at) VALUES(?,?,?,?)').run(notificationId,this.deliveryKind(id,'t3'),id,this.stamp());
-    recordDelegatedResult(this.db,{receipt,notificationId,at:iso(recordedAt),outcome,
+    recordDelegatedResult(this.db,{requestId:id,receipt,notificationId,at:iso(recordedAt),outcome,
       reason:blockedReportReason(summary),implementation:a.execution_scope==='implementation',evidence});
     this.laneFreed();
     return {...(completionWarning?{completion_warning:completionWarning}:{}),receipt_id:receipt,request_id:id,duplicate:false,late:false,...Store.resultAuthority(false),...this.nextQueued(this.freeLanes(claim.subject,claim.worker),id,worker)};
