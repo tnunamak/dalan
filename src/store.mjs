@@ -1217,6 +1217,10 @@ export class Store {
       // before a type was added rejects every write of it, so widen it on every open; a current table is left as it is.
       addControlColumns(this.db);
       setupContinuingEvents(this.db);
+      this.db.exec(`CREATE TABLE IF NOT EXISTS voluntary_release_receipts(
+        request_id TEXT NOT NULL REFERENCES assignments(request_id) ON DELETE CASCADE,
+        claim_id TEXT NOT NULL, epoch INTEGER NOT NULL, subject TEXT NOT NULL, worker TEXT NOT NULL,
+        connection_key TEXT NOT NULL, PRIMARY KEY(request_id,claim_id,epoch));`);
       this.db.exec(starvationSchema);
       this.db.exec(`CREATE TABLE IF NOT EXISTS legacy_result_acks(
         request_id TEXT PRIMARY KEY REFERENCES assignments(request_id) ON DELETE CASCADE,
@@ -4210,23 +4214,43 @@ export class Store {
   // progress message, safety refusal, or idle budget observation is not a release.
   releaseWorkerClaim(id,claimId,epoch,note,{subject='local-principal',worker='dot',connectionId=null}={}) {
     if(!Number.isSafeInteger(epoch)||epoch<1) throw new Error('invalid claim epoch');
-    if(note!==undefined&&(typeof note!=='string'||Buffer.byteLength(note,'utf8')>4096))
-      throw new Error('release note must be at most 4096 bytes');
+    if(note!==undefined&&typeof note!=='string') throw new Error('release note must be text');
+    const continuity=note===undefined?undefined:Store.clipBytes(redactOutput(note),4096);
     const actor='worker:'+subject;
+    const connectionKey=createHash('sha256').update(JSON.stringify([id,claimId,epoch,connectionId])).digest('hex');
     return this.transaction(()=>{
-      const prior=this.db.prepare(`SELECT 1 FROM lifecycle_events WHERE request_id=? AND claim_id=?
-        AND epoch=? AND worker=? AND actor=? AND type='detach' AND reason='worker_released'`)
-        .get(id,claimId,epoch,worker,actor);
-      if(prior) return {request_id:id,claim_id:claimId,epoch,released:true,duplicate:true};
+      const prior=this.db.prepare(`SELECT subject,worker,connection_key FROM voluntary_release_receipts
+        WHERE request_id=? AND claim_id=? AND epoch=?`).get(id,claimId,epoch);
+      if(prior) {
+        if(prior.subject!==subject||prior.worker!==worker||prior.connection_key!==connectionKey)
+          throw new Error('invalid release receipt authority');
+        this.assertLiveConnection(id,worker,connectionId);
+        return {request_id:id,claim_id:claimId,epoch,released:true,duplicate:true};
+      }
+      // A pre-upgrade release can only replay while its own abandoned claim
+      // still proves the original connection. Do not infer it from a successor.
+      const legacy=this.db.prepare(`SELECT c.* FROM claims c JOIN lifecycle_events e
+        ON e.request_id=c.request_id AND e.claim_id=c.claim_id AND e.epoch=c.epoch
+        WHERE c.request_id=? AND c.claim_id=? AND c.epoch=? AND c.state='abandoned'
+          AND c.subject=? AND c.worker=? AND e.type='detach' AND e.reason='worker_released' AND e.actor=?`)
+        .get(id,claimId,epoch,subject,worker,actor);
+      if(legacy) {
+        this.assertMutationConnection(id,legacy,connectionId);
+        return {request_id:id,claim_id:claimId,epoch,released:true,duplicate:true};
+      }
       const claim=this.assertClaim(id,claimId,subject,worker);
       if(claim.epoch!==epoch) throw new Error('claim epoch is not current');
       this.assertMutationConnection(id,claim,connectionId);
       if(this.db.prepare(`SELECT 1 FROM check_jobs WHERE request_id=? AND
         (status='running' OR stop_verified IS NOT 1) LIMIT 1`).get(id))
         throw new Error('release requires the confined check to be stopped first');
-      if(note?.trim()) this.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)')
-        .run(id,redactOutput(note),this.stamp(),worker);
+      if(continuity?.trim()) this.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)')
+        .run(id,continuity,this.stamp(),worker);
       this.abandonInTransaction(id,{actor,reason:'worker_released'});
+      this.db.prepare('INSERT INTO voluntary_release_receipts(request_id,claim_id,epoch,subject,worker,connection_key) VALUES(?,?,?,?,?,?)')
+        .run(id,claimId,epoch,subject,worker,connectionKey);
+      if(/^\s*(?:BLOCKED:|QUESTION:)/im.test(continuity??''))
+        this.enqueueProgressBlocker(id,claimId,claim,continuity,null);
       // An authenticated voluntary release ends the grant now. Keep the
       // ordinary successor check intact, including its host-effect fence.
       this.db.prepare(`UPDATE claims SET lease_deadline_at=?,lease_boot_id=?,lease_deadline_monotonic_ms=?
@@ -4528,19 +4552,21 @@ export class Store {
     }
     const isBlocker=blocker||/^\s*(?:BLOCKED:|QUESTION:)/im.test(note);
     this.lifecycle(id,question?'waiting':progressType(note,blocker),`worker:${subject}`,question?`question:ask:${question.questionId}`:null,claim);
-    if(isBlocker) {
-      const ownerNoteSeq=this.db.prepare('SELECT COALESCE(max(sequence),0) sequence FROM owner_notes WHERE request_id=?').get(id).sequence;
-      const body=JSON.stringify({note,epoch:claim.epoch,owner_note_seq:ownerNoteSeq,...(question?{question_id:question.questionId,...(question.purpose&&question.purpose!=='clarification'?{purpose:question.purpose}:{})}:{})});
-      // Legacy bodies have no generation fields. Preserve them only before any later answer/claim boundary;
-      // equal timestamps at a boundary cannot prove the original generation, so do not suppress a fresh question.
-      // Owner notes have no shared sequence with notifications; table-local rowids or a delivered-ID set cannot
-      // distinguish answer-before-question from question-before-answer. See docs/operations.md#legacy-question-ties.
-      const old=question?null:this.db.prepare(`SELECT n.id FROM notifications n WHERE n.kind IN ('blocker','wait') AND n.request_id=? AND
-        (n.body=? OR n.body=? AND NOT EXISTS(SELECT 1 FROM owner_notes o WHERE o.request_id=n.request_id AND o.at>=n.created_at)
-        AND (?=1 OR EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=n.request_id AND e.type='claimed' AND e.claim_id=? AND e.at<n.created_at)))`).get(id,body,JSON.stringify({note}),claim.epoch,claimId);
-      if(!old) this.db.prepare('INSERT INTO notifications(id,kind,request_id,body,created_at) VALUES(?,?,?,?,?)').run(`evt_${randomUUID()}`,this.deliveryKind(id,'blocker'),id,body,this.stamp());
-    }
+    if(isBlocker) this.enqueueProgressBlocker(id,claimId,claim,note,question);
     return {recorded:true,blocker_forwarded:isBlocker,...(question?{question_id:question.questionId,duplicate:false}:{})};
+  }
+  enqueueProgressBlocker(id,claimId,claim,note,question) {
+    if(!this.db.isTransaction) throw new Error('blocker notification requires a transaction');
+    const ownerNoteSeq=this.db.prepare('SELECT COALESCE(max(sequence),0) sequence FROM owner_notes WHERE request_id=?').get(id).sequence;
+    const body=JSON.stringify({note,epoch:claim.epoch,owner_note_seq:ownerNoteSeq,...(question?{question_id:question.questionId,...(question.purpose&&question.purpose!=='clarification'?{purpose:question.purpose}:{})}:{})});
+    // Legacy bodies have no generation fields. Preserve them only before any later answer/claim boundary;
+    // equal timestamps at a boundary cannot prove the original generation, so do not suppress a fresh question.
+    // Owner notes have no shared sequence with notifications; table-local rowids or a delivered-ID set cannot
+    // distinguish answer-before-question from question-before-answer. See docs/operations.md#legacy-question-ties.
+    const old=question?null:this.db.prepare(`SELECT n.id FROM notifications n WHERE n.kind IN ('blocker','wait') AND n.request_id=? AND
+      (n.body=? OR n.body=? AND NOT EXISTS(SELECT 1 FROM owner_notes o WHERE o.request_id=n.request_id AND o.at>=n.created_at)
+      AND (?=1 OR EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=n.request_id AND e.type='claimed' AND e.claim_id=? AND e.at<n.created_at)))`).get(id,body,JSON.stringify({note}),claim.epoch,claimId);
+    if(!old) this.db.prepare('INSERT INTO notifications(id,kind,request_id,body,created_at) VALUES(?,?,?,?,?)').run(`evt_${randomUUID()}`,this.deliveryKind(id,'blocker'),id,body,this.stamp());
   }
   // Output filed after cancel is audit evidence in late_evidence: never a result, never delivered, never a lane freed. Cancellation wins.
   static resultAuthority(late) { return {result_authority:!late,status:late?'cancelled':'finished',terminal:true}; }

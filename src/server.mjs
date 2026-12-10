@@ -861,7 +861,7 @@ const clipWithMarker=(text,max,marker)=>`${Store.clipBytes(text,max-Buffer.byteL
 function repairArguments(name,args) {
   const marks={};
   if(!args||typeof args!=='object'||Array.isArray(args)) return {args,marks};
-  if(name==='progress'&&typeof args.note==='string'&&Buffer.byteLength(args.note)>NOTE_MAX) {
+  if((name==='progress'||name==='release')&&typeof args.note==='string'&&Buffer.byteLength(args.note)>NOTE_MAX) {
     marks.note_truncated=true;
     return {args:{...args,note:clipWithMarker(args.note,NOTE_MAX,' [note truncated]')},marks};
   }
@@ -1930,6 +1930,8 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       if(strictJob) throw new Error('release is not available for revisioned protocol jobs');
       const requestId=id(a.request_id),claimId=id(a.claim_id,'claim_id');
       const receipt=store.releaseWorkerClaim(requestId,claimId,a.epoch,a.note,{subject,worker,connectionId});
+      if(!receipt.duplicate&&/^\s*(?:BLOCKED:|QUESTION:)/im.test(Store.clipBytes(a.note??'',NOTE_MAX)))
+        notifyAttachedWaiter(requestId);
       return receipt;
     }
     case 'ask_question': {

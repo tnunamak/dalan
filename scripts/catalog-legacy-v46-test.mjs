@@ -185,6 +185,7 @@ try {
       assert.equal(after.report, before.report);
       assert.deepEqual(after.progress, before.progress);
     };
+    await reject('release',{request_id:requestId,claim_id:'fixture',epoch:1},/unknown tool/i);
     await reject('claim', { request_id: requestId, claimant: 'fixture', acquisition_id: 'fixture',
       lease_ms: 60000 }, /unknown field lease_ms/);
     await reject('list_pending', { extra: true }, /unknown field extra/);
