@@ -2,6 +2,10 @@
 
 This file lists user-visible changes, newest first. Check the section for your target release before you upgrade.
 
+## 0.9.65
+
+- A worker handed its next job when it finishes one can start that job again. Since 0.9.63 every such start failed, so each handed job sat unstarted for 90 seconds and went back to the queue. An older bridge database is updated the first time 0.9.65 opens it, and its history is kept (#656).
+
 ## 0.9.64
 
 - A pull request review is no longer refused because test code in the change holds a made-up password in a link to a reserved test host (`*.test`, `*.example`, `*.invalid`, `*.localhost`). Such values are still hidden in output. A link with a password to a real server whose name only starts with a local name (`localhost.evil.com`, `db.evil.com`) is now refused and hidden; short local service names such as `postgres-db:5432` are still accepted (#651).
