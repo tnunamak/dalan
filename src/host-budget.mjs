@@ -106,7 +106,7 @@ export async function runHostBudget(options) {
   } catch(error) { if(spawned) error.hostInvoked=true;throw error; }
 }
 
-async function runHostBudgetAttempt({ dir, budgets, phases, firstPartyBuild, maskPaths = [], sourceExemptions = [], checkRunId, receiptDir, cancelled = () => false, onStarted, onOutputStarted, enabled = readEnv('DALAN_HOST_CHECKS') === '1', now = () => performance.now() }, onSpawned) {
+async function runHostBudgetAttempt({ dir, budgets, phases, firstPartyBuild, maskPaths = [], sourceExemptions = [], executionInputSha256 = null, checkRunId, receiptDir, cancelled = () => false, onStarted, onOutputStarted, enabled = readEnv('DALAN_HOST_CHECKS') === '1', now = () => performance.now() }, onSpawned) {
   if (!enabled) throw new Error('host_execution_disabled: set DALAN_HOST_CHECKS=1 to opt in');
   if (process.platform !== 'linux') throw new Error(`host budget backend unavailable on ${process.platform}`);
   budgets = parseHostBudget(budgets);
@@ -118,6 +118,10 @@ async function runHostBudgetAttempt({ dir, budgets, phases, firstPartyBuild, mas
   // Bound the serialized plan instead of inventing a separate argument-count limit.
   if (!validOrder || !phases.every(validArgv) || Buffer.byteLength(JSON.stringify(phases)) > 65536)
     throw new Error('invalid host phases');
+  if (executionInputSha256!==null&&(typeof executionInputSha256!=='string'||!(/^[a-f0-9]{64}$/.test(executionInputSha256))||
+      maskPaths.length||sourceExemptions.length))
+    throw new Error('host_execution_input_attestation_unavailable');
+  if (executionInputSha256!==null&&phases.length!==1) throw new Error('verification_install_unsupported');
   const receipts=prepareHostReceipts({checkRunId,receiptDir});
   const workingDir=fs.realpathSync(dir);
   const dependencies=resolvePreparedNodeModules(workingDir)??resolvePreparedPnpm(workingDir);
@@ -148,9 +152,11 @@ async function runHostBudgetAttempt({ dir, budgets, phases, firstPartyBuild, mas
       path.resolve(path.dirname(process.execPath),'../lib/node_modules/npm'),service,stopRecorder,
       cgroupReader,processSignaler,
       fileURLToPath(new URL('./host-budget-storage.py',import.meta.url)),fileURLToPath(new URL('./host-budget-seccomp.py',import.meta.url)),
+      ...(executionInputSha256?[fileURLToPath(new URL('./host-budget-content-digest.py',import.meta.url))]:[]),
       ...sourceExemptions.map(entry=>entry.hostPath),...(dependencies?[dependencies.treePath,...dependencies.workspaceTrees.map(tree=>tree.treePath)]:[]),...(goModules?[goModules.treePath]:[])]);
   }
-  const config = { dir: workingDir, budgets, phases, maskPaths, sourceExemptions, dependencies, goModules, ...(rebuild?{firstPartyOutputPaths:rebuild.output_paths}:{}), node: process.execPath, ...(receipts?{receipts}:{}) };
+  const config = { dir: workingDir, budgets, phases, maskPaths, sourceExemptions, dependencies, goModules, ...(rebuild?{firstPartyOutputPaths:rebuild.output_paths}:{}), node: process.execPath, ...(receipts?{receipts}:{}),
+    ...(executionInputSha256?{executionInputSha256}:{}) };
   const serialized = JSON.stringify(config);
   if (Buffer.byteLength(serialized) > 65536) throw new Error('host budget configuration exceeds 64 KiB');
   const properties = [
@@ -276,5 +282,5 @@ async function runHostBudgetAttempt({ dir, budgets, phases, firstPartyBuild, mas
   const bytes = Buffer.concat(phaseResults.map(p => p.bytes)).subarray(0, budgets.output_bytes);
   const notStarted=provesHostNotStarted({spawnError:exit.error,pid,stopped}); // stderr is not trusted for this decision.
   const usage = message?.usage ? { ...partialUsage, ...message.usage } : partialUsage;
-  return { ...(busy ? {[busyBeforeStart]:true} : {}), unit, dependencies: dependencies ? {lock_sha256:dependencies.lock_sha256,manifest_sha256:dependencies.manifest_sha256,runtime:dependencies.runtime,...(dependencies.kind?{kind:dependencies.kind,workspace_yaml_sha256:dependencies.workspace_yaml_sha256}:{}),...(dependencies.workspaces?{workspaces:dependencies.workspaces}:{})} : null, go_modules: goModules ? {go_mod_sha256:goModules.go_mod_sha256,go_sum_sha256:goModules.go_sum_sha256,runtime:goModules.runtime} : null, exit: error ? { code: 125 } : message?.exit ?? { code: 125 }, error, budgets, usage, usage_complete: !!message?.usage && !!message?.phases?.length && stopped?.result !== 'timeout' && !stopped?.oom_kill, bytes, phases: phaseResults, stop, notStarted, timedOut: error === 'budget exceeded: wall', cancelled: !!message?.cancelled, truncated: error === 'budget exceeded: output', duration_ms: Math.round(performance.now()-started) };
+  return { ...(busy ? {[busyBeforeStart]:true} : {}), unit, ...(executionInputSha256?{executionInputSha256:typeof message?.executionInputSha256==='string'&&/^[a-f0-9]{64}$/.test(message.executionInputSha256)?message.executionInputSha256:null}:{}), dependencies: dependencies ? {lock_sha256:dependencies.lock_sha256,manifest_sha256:dependencies.manifest_sha256,runtime:dependencies.runtime,...(dependencies.kind?{kind:dependencies.kind,workspace_yaml_sha256:dependencies.workspace_yaml_sha256}:{}),...(dependencies.workspaces?{workspaces:dependencies.workspaces}:{})} : null, go_modules: goModules ? {go_mod_sha256:goModules.go_mod_sha256,go_sum_sha256:goModules.go_sum_sha256,runtime:goModules.runtime} : null, exit: error ? { code: 125 } : message?.exit ?? { code: 125 }, error, budgets, usage, usage_complete: !!message?.usage && !!message?.phases?.length && stopped?.result !== 'timeout' && !stopped?.oom_kill, bytes, phases: phaseResults, stop, notStarted, timedOut: error === 'budget exceeded: wall', cancelled: !!message?.cancelled, truncated: error === 'budget exceeded: output', duration_ms: Math.round(performance.now()-started) };
 }

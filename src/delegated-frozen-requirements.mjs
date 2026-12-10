@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { normalizeCheck } from './projects.mjs';
+import { normalizeCheck, isNamedCheck } from './projects.mjs';
 
 const safeId = value => typeof value === 'string' && /^[A-Za-z0-9_.\/-]{1,128}$/.test(value) &&
   !['__proto__','constructor','prototype'].includes(value);
@@ -11,6 +11,17 @@ const record = value => value !== null && typeof value === 'object' && !Array.is
 const canonical = value => Array.isArray(value) ? value.map(canonical) : record(value)
   ? Object.fromEntries(Object.keys(value).sort().map(key => [key,canonical(value[key])])) : value;
 const fingerprint = value => createHash('sha256').update(JSON.stringify(canonical(value))).digest('hex');
+export function matchesFrozenDefinition(frozen,checkId,spec) {
+  const expected=own(frozen?.checkDigests,checkId);
+  return typeof expected==='string'&&record(spec)&&fingerprint(spec)===expected;
+}
+export function verificationLaunchRefusal(frozen,checkId,execution,spec=null) {
+  if(execution!=='host') return 'host_execution_not_admitted';
+  if(isNamedCheck(checkId)) return 'verification_definition_changed';
+  if(spec!==null&&!matchesFrozenDefinition(frozen,checkId,spec)) return 'verification_definition_changed';
+  if(spec?.install_argv) return 'verification_install_unsupported';
+  return null;
+}
 const refuse = (code, message) => Object.assign(new Error(message), { code });
 
 export function migrateFrozenRequirements(db) {

@@ -49,6 +49,7 @@ export async function verifyMaterializedCandidate({frozen, candidate, stillPermi
   const required = [...new Set([...ownerChecks, ...mandatory])];
   if (required.length === 0) return empty('owner_plan_empty');
   if (!candidate) return empty('candidate_not_recorded');
+  if (!sha256(candidate.execution_input_sha256)) return empty('host_immutable_snapshot_unavailable');
 
   const seal = Object.freeze({
     request_id: candidate.request_id,
@@ -109,15 +110,23 @@ export async function verifyMaterializedCandidate({frozen, candidate, stillPermi
     } catch { /* infrastructure failure is not a product check failure */ }
     const end = await readDigest();
     treeProblem = compare(end);
-    const exit = output?.state === 'exited' && Number.isSafeInteger(output.exit_code) &&
+    const observedExit = output?.state === 'exited' && Number.isSafeInteger(output.exit_code) &&
       output.exit_code >= 0 && output.exit_code <= 255 ? output.exit_code : null;
-    const reason = treeProblem ?? (exit === null ? 'bridge_check_not_run' : exit === 0 ? null : 'bridge_check_failed');
+    const attest = output?.execution_input_sha256===candidate.execution_input_sha256;
+    const exit=attest?observedExit:null;
+    const attestationReason=observedExit!==null&&!attest
+      ? sha256(output?.execution_input_sha256)?'host_execution_input_mismatch':'host_immutable_snapshot_unavailable'
+      : null;
+    const reason = treeProblem ?? attestationReason ?? (exit === null ? 'bridge_check_not_run' : exit === 0 ? null : 'bridge_check_failed');
     const state = treeProblem || exit === null ? 'not_run' : exit === 0 ? 'passed' : 'failed';
     receipts.push({
       request_id: seal.request_id, report_id: seal.report_id,
       plan_id: planInput.id, plan_version: planInput.version,
       candidate_tree_digest: seal.tree_digest,
       check_id, run_id, exit_code: exit, start_tree_digest: start, end_tree_digest: end,
+      ...(exit!==null&&typeof candidate.execution_input_sha256==='string'&&
+        output.execution_input_sha256===candidate.execution_input_sha256?
+        {execution_input_sha256:output.execution_input_sha256,immutable_input_snapshot:'verified'}:{}),
       state, reason
     });
   }

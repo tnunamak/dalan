@@ -61,6 +61,7 @@ import { admitImplementation } from './check-readiness.mjs';
 import { parseExecution, parseRequiredCapabilities, admitHostExecution, admitAdapterCapabilities, ADAPTER_CAPABILITY_NAMES, withEvidence } from './execution.mjs';
 import { isFilteredHostRead } from './host-execution-policy.mjs';
 import { describeHostCheckObservations } from './delegated-result-fields.mjs';
+import { settleVerificationWithoutRun } from './delegated-results-store.mjs';
 import { assignmentInput, loadCapacity, mirrorPath, ownerChecks } from './projects.mjs';
 import { createPinOfferReadiness } from './pin-offer-readiness.mjs';
 import { authConfig, assertPublicRouteAuth, isLoopbackBindHost, protectedResource, challenge, verifyBearer, needScope } from './auth.mjs';
@@ -2039,7 +2040,14 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
           ? workspace.scheduleCommittedMaterialization(requestId,receipt.receipt_id):null;
         if(materializing) void materializing.catch(()=>log({kind:'materialized_candidate_unavailable',request_id:requestId}))
           .finally(()=>cleanupFinishedWorkspace(requestId));
-        else cleanupFinishedWorkspace(requestId);
+        else {
+          // The workspace is absent when worker workspaces are disabled; the
+          // committed obligation is still settled through the store.
+          if(!receipt.duplicate&&!receipt.late)
+            store.transaction(()=>settleVerificationWithoutRun(store.db,requestId,receipt.receipt_id,
+              'verification_materialization_not_scheduled',store.stamp()));
+          cleanupFinishedWorkspace(requestId);
+        }
         return finishReply({...receipt,...repaired.marks},{principal,requestId,claimId,signal});
       }
     case 'list_files': await workspace.makeRoom(id(a.request_id));workspaceFence();return workspace.list(id(a.request_id),id(a.claim_id,'claim_id'),subject,a.path,a.limit??200,worker,a.cursor);

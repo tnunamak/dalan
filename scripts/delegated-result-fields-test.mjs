@@ -135,7 +135,7 @@ test('only a legacy wait summary describes a checkout exit as a tested completio
 
 const materialized = Object.freeze({
   request_id: 'request', report_id: 'report', base_sha: 'a'.repeat(40),
-  patch_sha256: 'b'.repeat(64), tree_digest: 'c'.repeat(64), materialized_path: '/owner/sealed/fixture'
+  patch_sha256: 'b'.repeat(64), tree_digest: 'c'.repeat(64), execution_input_sha256:'d'.repeat(64), materialized_path: '/owner/sealed/fixture'
 });
 const frozen = Object.freeze({
   plan: Object.freeze({ id: 'frozen', version: 2, checks: Object.freeze(['unit', 'integration']) }),
@@ -154,13 +154,26 @@ const verifyFixture = async ({ exits = {}, permissions = {}, digests = [], ...ov
     runCheck: async args => {
       started.push(args);
       assert.equal(args.materialized_path, materialized.materialized_path);
-      return Object.hasOwn(exits, args.check_id) ? exits[args.check_id] : {state: 'exited', exit_code: 0};
+      const outcome=Object.hasOwn(exits,args.check_id)?exits[args.check_id]:{state:'exited',exit_code:0};
+      return {execution_input_sha256:materialized.execution_input_sha256,...outcome};
     },
     ...overrides
   });
   return { ...result, started };
 };
 
+test('an exit cannot verify an unknown or different execution input',async()=>{
+  for(const [input,reason] of [[null,'host_immutable_snapshot_unavailable'],['e'.repeat(64),'host_execution_input_mismatch']]) {
+    const {verification,receipts}=await verifyFixture({exits:{unit:{state:'exited',exit_code:0,execution_input_sha256:input}}});
+    assert.equal(verification.state,'not_run');
+    assert.equal(receipts[0].state,'not_run');
+    assert.equal(receipts[0].reason,reason);
+    assert.equal(receipts[0].immutable_input_snapshot,undefined);
+  }
+  const unsealed=await verifyFixture({candidate:{...materialized,execution_input_sha256:null}});
+  assert.equal(unsealed.verification.state,'not_run');
+  assert.deepEqual(unsealed.started,[]);
+});
 test('materialized verification does not count a green shard as the whole owner plan', async () => {
   const {verification, receipts} = await verifyFixture({ exits: { integration: {state: 'timeout'} } });
   assert.equal(verification.state, 'not_run');

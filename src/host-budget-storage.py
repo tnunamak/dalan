@@ -46,6 +46,9 @@ if sys.argv[1] != '--inside':
                '--dir', '/budget/workspace', '--dir', '/budget/tmp', '--dir', '/budget/home/.tmp', '--dir', '/budget/cache', '--dir', '/budget/bin',
                '--symlink', '/budget/workspace', '/workspace', '--symlink', '/budget/tmp', '/tmp', '--symlink', '/budget/cache', '/cache',
                '--dir', '/home', '--symlink', '/budget/home', '/home/worker']
+    if config.get('executionInputSha256'):
+        digest_helper = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'host-budget-content-digest.py')
+        command += ['--ro-bind', digest_helper, '/host-budget-content-digest.py']
     if os.path.isdir(npm):
         command += ['--ro-bind', npm, '/runtime/npm']
     # Tools cache and bundle under node_modules (vite's config bundle goes to .vite-temp and aborts the run without it). Where a prepared tree
@@ -152,6 +155,9 @@ started = time.monotonic()
 error = None
 output_total = 0
 results = []
+expected_execution_input = config.get('executionInputSha256')
+execution_input = None
+measure_execution_input = None
 cancelled = False
 
 
@@ -207,6 +213,22 @@ try:
         # Tar extraction may stop at an end marker before the producer finishes writing.
         while source.read(65536):
             pass
+    if expected_execution_input is not None:
+        stage = 'execution input attestation'
+        if [phase.get('name') for phase in config['phases']] != ['check']:
+            error = 'verification_install_unsupported'
+            raise ValueError('attested source may only run one check phase')
+        if not isinstance(expected_execution_input, str) or len(expected_execution_input) != 64 or any(c not in '0123456789abcdef' for c in expected_execution_input):
+            raise ValueError('invalid expected execution input')
+        import importlib.util
+        digest_spec = importlib.util.spec_from_file_location('host_budget_content_digest', '/host-budget-content-digest.py')
+        digest_module = importlib.util.module_from_spec(digest_spec)
+        digest_spec.loader.exec_module(digest_module)
+        measure_execution_input = digest_module.execution_input_sha256
+        execution_input = measure_execution_input('/workspace')
+        if execution_input != expected_execution_input:
+            error = 'host_execution_input_mismatch'
+            raise ValueError('private copy does not match the execution input seal')
     stage = 'dependency input verification'
     dependencies = config['dependencies']
     if dependencies:
@@ -264,6 +286,7 @@ try:
         inspect()
         if error:
             break
+        # Attested attempts have exactly one phase and no preceding process.
         begin = time.monotonic()
         chunks = bytearray()
         pending = bytearray()
@@ -346,5 +369,6 @@ except Exception:
     used = None
     error = error or 'host preparation failed: final accounting'
 send({'event': 'result', 'result': {'error': error, 'cancelled': cancelled, 'exit': results[-1]['exit'] if results else {'code': 125},
-                                  'phases': results, 'usage': used, 'duration_ms': round((time.monotonic() - started) * 1000)}})
+                                  'phases': results, 'usage': used, 'duration_ms': round((time.monotonic() - started) * 1000),
+                                  **({'executionInputSha256': execution_input} if expected_execution_input is not None else {})}})
 sys.exit(125 if error else 0)

@@ -1,4 +1,5 @@
 import { deriveResultFields, explainUnrunVerification } from './delegated-result-fields.mjs';
+import { readFrozenRequirements } from './delegated-frozen-requirements.mjs';
 
 export function migrateDelegatedResults(db) {
   db.exec(`
@@ -111,15 +112,32 @@ export function recordDelegatedResult(db,{requestId,receipt,notificationId,at,ou
   if(materializedCandidate) fields.candidate=materializedCandidate;
   if(implementation) fields.verification=explainUnrunVerification(fields.verification,
     bridgeVerificationFacts(db,requestId,receipt,candidateDigest??evidence?.diff_sha256));
+  const frozen=readFrozenRequirements(db,requestId);
+  if(frozen) fields.verification={...fields.verification,state:'not_run',reason:'verification_pending'};
   db.prepare('INSERT INTO delegated_results(report_id,request_id,fields) VALUES(?,?,?)').run(receipt,requestId,JSON.stringify(fields));
   const insert=db.prepare(`INSERT INTO delegated_result_obligations
     (report_id,request_id,kind,state,operation_id,receipt,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)`);
   // A status with no planned work is a result field, not a terminal obligation.
-  if(fields.verification.state!=='not_run') insert.run(receipt,requestId,'verification',
+  if(frozen) insert.run(receipt,requestId,'verification','open',receipt+':verification',null,at,at);
+  else if(fields.verification.state!=='not_run') insert.run(receipt,requestId,'verification',
     fields.verification.state==='passed'?'done':'failed',receipt+':verification',JSON.stringify(fields.verification),at,at);
   if(fields.landing.state!=='not_requested') insert.run(receipt,requestId,'landing','done',
     receipt+':landing',JSON.stringify(fields.landing),at,at);
   insert.run(receipt,requestId,'delivery','open',notificationId,null,at,at);
+}
+
+export function settleVerificationWithoutRun(db,requestId,reportId,reason,at,disposition='failed') {
+  if(!db.isTransaction||!['failed','unresolved'].includes(disposition))
+    throw new Error('invalid verification settlement');
+  const receipt=JSON.stringify({state:'not_run',reason});
+  const changed=db.prepare(`UPDATE delegated_result_obligations SET state=?,receipt=?,updated_at=?
+    WHERE request_id=? AND report_id=? AND kind='verification' AND state='open'`)
+    .run(disposition,receipt,at,requestId,reportId).changes;
+  if(!changed) return false;
+  if(db.prepare(`UPDATE delegated_results SET fields=json_set(fields,'$.verification.state','not_run','$.verification.reason',?)
+    WHERE request_id=? AND report_id=?`).run(reason,requestId,reportId).changes!==1)
+    throw new Error('verification result missing from settlement');
+  return true;
 }
 
 export function readDelegatedResult(db,receipt) {
@@ -129,7 +147,7 @@ export function readDelegatedResult(db,receipt) {
   const obligations=db.prepare(`SELECT kind,state,operation_id,receipt,created_at,updated_at
     FROM delegated_result_obligations WHERE report_id=? ORDER BY kind`).all(receipt)
     // Old stores wrote no-op rows; do not expose them as success or refusal.
-    .filter(({kind})=>!(kind==='verification'&&fields.verification.state==='not_run')&&
+    .filter(({kind,operation_id})=>!(kind==='verification'&&fields.verification.state==='not_run'&&operation_id!==receipt+':verification')&&
       !(kind==='landing'&&fields.landing.state==='not_requested'))
     .map(entry=>({...entry,receipt:entry.receipt===null?null:JSON.parse(entry.receipt)}));
   const receipts = db.prepare('SELECT body FROM delegated_result_receipts WHERE report_id=?').get(receipt);
