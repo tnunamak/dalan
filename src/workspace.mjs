@@ -18,7 +18,7 @@ import { afterBridgePreparation, bridgePreparedRetentionOptions, rememberBridgeP
 import { resolvePreparedGoModules, prepareGoModulesInChild, goModulesUnsupported } from './prepared-go-modules.mjs';
 import { resolvePreparedPnpm, preparePnpmInChild, pnpmUnsupported, pnpmInputFiles } from './prepared-pnpm.mjs';
 import { ownerReportArtifactBytes } from './owner-report-artifact.mjs';
-import { bindFinishMaterialization, materializeDelegatedCandidateInWorker, recheckDelegatedCandidate, removeDelegatedCandidate } from './delegated-materialized-candidate.mjs';
+import { bindFinishMaterialization, materializeDelegatedCandidateInWorker, recheckDelegatedCandidate, removeDelegatedCandidate, sweepDelegatedCandidateOrphans } from './delegated-materialized-candidate.mjs';
 import { readFrozenRequirements, isCheckStillPermitted, matchesFrozenDefinition, verificationLaunchRefusal } from './delegated-frozen-requirements.mjs';
 import { scheduleCommittedVerification } from './delegated-verification-followup.mjs';
 import { readPrivateMaterializedCandidate, settleVerificationWithoutRun } from './delegated-results-store.mjs';
@@ -796,7 +796,7 @@ export function assertWorkspacePins(mirror,input,readGit=git) {
   }
 }
 export class Workspace {
-  constructor(store,recover=true,{freeBytes,checkResponseOptions,stopReverify,requirePreparedMirror=false}={}) { this.requirePreparedMirror=requirePreparedMirror;this.checkResponseOptions=checkResponseOptions;this.stopReverify=stopReverify; if(freeBytes) this.freeBytes=freeBytes; this.store=store;this.activeChecks=new Set();this.autoChecked=new Map();this.checkEffects=new Map();this.cleanupInFlight=new Set();fs.mkdirSync(worktrees,{recursive:true,mode:0o700});fs.mkdirSync(artifacts,{recursive:true,mode:0o700});fs.mkdirSync(caches,{recursive:true,mode:0o700});if(recover) this.sweepDigestScratch();if(recover) store.transaction(()=>{ for(const job of store.db.prepare("SELECT id,request_id,claim_id,check_id FROM check_jobs WHERE status='running'").all()) { store.db.prepare("UPDATE check_jobs SET status='interrupted',stop_verified=NULL,finished_at=? WHERE id=?").run(new Date().toISOString(),job.id); store.lifecycle(job.request_id,'check_failed','system',checkOutcome({...job,status:'interrupted'})[1],{claim_id:job.claim_id}); } });if(recover) { this.reconcileHostStops();this.recoverUnmaterializedVerification(); } }
+  constructor(store,recover=true,{freeBytes,checkResponseOptions,stopReverify,requirePreparedMirror=false}={}) { this.requirePreparedMirror=requirePreparedMirror;this.checkResponseOptions=checkResponseOptions;this.stopReverify=stopReverify; if(freeBytes) this.freeBytes=freeBytes; this.store=store;this.activeChecks=new Set();this.autoChecked=new Map();this.checkEffects=new Map();this.cleanupInFlight=new Set();fs.mkdirSync(worktrees,{recursive:true,mode:0o700});fs.mkdirSync(artifacts,{recursive:true,mode:0o700});fs.mkdirSync(caches,{recursive:true,mode:0o700});if(recover) this.sweepDigestScratch();if(recover) store.transaction(()=>{ for(const job of store.db.prepare("SELECT id,request_id,claim_id,check_id FROM check_jobs WHERE status='running'").all()) { store.db.prepare("UPDATE check_jobs SET status='interrupted',stop_verified=NULL,finished_at=? WHERE id=?").run(new Date().toISOString(),job.id); store.lifecycle(job.request_id,'check_failed','system',checkOutcome({...job,status:'interrupted'})[1],{claim_id:job.claim_id}); } });if(recover) { this.reconcileHostStops();this.recoverUnmaterializedVerification();void this.sweepMaterializedOrphans().catch(error=>console.error(JSON.stringify({kind:'candidate_cleanup_error',reason:error.message}))); } }
   // Only called after expiry/revocation: the host supervisor observes loss of
   // authority and stops the whole unit. Await its receipt and discarded output.
   async quiesce(requestId) {
@@ -832,6 +832,11 @@ export class Workspace {
     let removed=0;
     for(const name of names) { if(!name.startsWith('digest-')) continue;const full=path.join(dir,name);try{if(Date.now()-fs.statSync(full).mtimeMs>=maxAgeMs){fs.rmSync(full,{recursive:true,force:true});removed++;}}catch{} }
     return removed;
+  }
+  sweepMaterializedOrphans() {
+    const building=this.materializingCandidateNames??=new Set();
+    return this.candidateSweep??=sweepDelegatedCandidateOrphans(materializedCandidates,this.store.db,building)
+      .finally(()=>{this.candidateSweep=null;});
   }
   // A warm, initialized checkout lets a valid operation start before housekeeping.
   // Without that state, let apply/check do their normal validation and start: a
@@ -1180,6 +1185,8 @@ export class Workspace {
   async sweepExpired(log) {
     const now=new Date().toISOString(),summary={artifacts_removed:0,workspaces_removed:0,caches_removed:0,shared_caches_removed:0,mirrors_removed:0,pressure:false,errors:0},db=this.store.db;
     const failed=(entry,error)=>{summary.errors++;log({kind:'artifact_cleanup_error',...entry,reason:error.message});};
+    try { await this.sweepMaterializedOrphans(); }
+    catch(error) { failed({kind:'candidate_cleanup_error'},error); }
     const expiredArtifact=db.prepare('SELECT id,path FROM artifacts WHERE id=? AND retention_until IS NOT NULL AND retention_until<=?');
     const artifactIds=db.prepare('SELECT id FROM artifacts WHERE retention_until IS NOT NULL AND retention_until<=?').all(now).map(row=>row.id);
     for(let i=0;i<artifactIds.length;i++) {
@@ -2026,6 +2033,9 @@ export class Workspace {
       return null;
     }
     active.add(requestId);
+    const name='candidate-'+randomUUID().replaceAll('-','');
+    const building=this.materializingCandidateNames??=new Set();
+    building.add(name);
     return new Promise(resolve=>setImmediate(resolve)).then(async()=>{
       const row=this.store.db.prepare(`SELECT r.claim_id,r.workspace_evidence,rr.body,c.epoch,w.path
         FROM reports r JOIN assignments a USING(request_id)
@@ -2044,7 +2054,7 @@ export class Workspace {
         stored.row.origin_claim_id!==row.claim_id||stored.row.origin_epoch!==row.epoch||
         stored.row.sha256!==sealedPatch.sha256||stored.bytes.length!==sealedPatch.size) return null;
       fs.mkdirSync(materializedCandidates,{recursive:true,mode:0o700});
-      const result=await run({root:materializedCandidates,mirror,workerWorkspace:row.path,
+      const result=await run({root:materializedCandidates,mirror,workerWorkspace:row.path,directory_name:name,
         request_id:requestId,report_id:reportId,base_sha:baseSha,patch_sha256:sealedPatch.sha256,patch:stored.bytes});
       const binding=bindFinishMaterialization({request_id:requestId,report_id:reportId,claim_id:row.claim_id,epoch:row.epoch,
         base_sha:baseSha,patch_sha256:sealedPatch.sha256,...result},
@@ -2079,7 +2089,7 @@ export class Workspace {
     }).catch(error=>{
       this.finishVerificationNotRun(requestId,reportId,'verification_interrupted');
       throw error;
-    }).finally(()=>active.delete(requestId));
+    }).finally(()=>{ building.delete(name);active.delete(requestId); });
   }
 
   snapshotInTransaction(requestId,claimId,subject,worker,onRollback) {

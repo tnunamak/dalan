@@ -28,7 +28,7 @@ test('the target proxy unit follows the bridge but never starts it, and waits fo
   assert.ok(Number(section(text, 'TimeoutStartSec')[0]) >= 120);
 });
 
-async function callDuringRestart(ports, wrapped) {
+async function callDuringRestart(ports, wrapped, callers=1) {
   const [listen, bridgePort] = ports;
   const files = unitOf(bridgePort);
   const text = files[Object.keys(files).find(file => file.endsWith('-target.service'))];
@@ -36,16 +36,17 @@ async function callDuringRestart(ports, wrapped) {
   const shell = wrapped ? `${pre.replace(/^\/usr\/bin\/timeout \d+ /, '')}; exec ${PROXYD} 127.0.0.1:${bridgePort}` : `exec ${PROXYD} 127.0.0.1:${bridgePort}`;
   const activate = spawn(ACTIVATE[0], ['-l', `127.0.0.1:${listen}`, '/bin/bash', '-c', shell], { stdio: 'ignore' });
   await new Promise(resolve => setTimeout(resolve, 300));
-  const call = new Promise(resolve => {
+  const calls = Array.from({length:callers},()=>new Promise(resolve => {
     const request = http.get({ host: '127.0.0.1', port: listen, path: '/', timeout: 15000 }, response => { response.resume(); resolve(response.statusCode); });
     request.on('error', error => resolve(error.code ?? error.message));
     request.on('timeout', () => { request.destroy(); resolve('timeout'); });
-  });
+  }));
   await new Promise(resolve => setTimeout(resolve, 2000));
   const bridge = http.createServer((_, response) => response.end('ok')).listen(bridgePort, '127.0.0.1');
-  const result = await call;
-  bridge.close(); activate.kill();
-  return result;
+  try {
+    const result=await Promise.all(calls);
+    return callers===1?result[0]:result;
+  } finally { bridge.close(); activate.kill(); }
 }
 
 test('a call made while the bridge is down waits and succeeds', async () => {
@@ -54,4 +55,8 @@ test('a call made while the bridge is down waits and succeeds', async () => {
 
 test('control: without the wait the same call fails', async () => {
   assert.notEqual(await callDuringRestart([await freePort(), await freePort()], false), 200);
+});
+
+test('two calls arriving before the bridge comes up both wait and succeed',async()=>{
+  assert.deepEqual(await callDuringRestart([await freePort(),await freePort()],true,2),[200,200]);
 });

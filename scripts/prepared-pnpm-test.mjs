@@ -89,6 +89,22 @@ const lockText = (importers = ['.', 'packages/w1']) => `lockfileVersion: '9.0'\n
 const reasonOf = (files) => pnpmUnsupportedReason(name => files[name] === undefined ? null : Buffer.from(files[name]));
 const base = (extra = {}) => ({ 'pnpm-lock.yaml': lockText(), 'package.json': JSON.stringify({ packageManager: 'pnpm@12.0.0' }), 'pnpm-workspace.yaml': 'packages:\n  - "packages/*"\n', ...extra });
 
+test('ambiguous policy-sensitive lock keys are refused before preparation',()=>{
+  const root=lockText();
+  for(const key of ['specifier','version','patchedDependencies','integrityTarget']) {
+    const quoted=root+'\n"'+key+'": literal\n';
+    const spaced=root+'\n'+key+' : literal\n';
+    assert.match(parseLock(quoted).error,/non-canonical/);
+    assert.match(parseLock(spaced).error,/non-canonical/);
+  }
+  assert.match(parseLock(root+'\nsettings: { harmless: true }\n').error,/inline pnpm lock settings/);
+  assert.match(parseLock(root+'\nsettings:\n  { harmless: true }\n').error,/inline pnpm lock settings/);
+  assert.match(parseLock(root+'\n"settings":\n  harmless: true\n').error,/non-canonical settings/);
+  assert.equal(parseLock('\uFEFF'+root).error,undefined);
+  assert.equal(parseLock('\uFEFFpatchedDependencies: {}\n'+root).patched,true);
+  assert.equal(parseLock(root).error,undefined);
+});
+
 
 test('metadata readers refuse YAML features outside the supported literal format', () => {
   const reason = /YAML anchors, aliases, tags, explicit keys and block scalars are unsupported/;
@@ -214,6 +230,18 @@ function localArchiveFixture() {
 }
 const localRead = files => name => files[name] === undefined ? null : Buffer.isBuffer(files[name]) ? files[name] :
   Buffer.from(typeof files[name] === 'string' ? files[name] : JSON.stringify(files[name]));
+
+test('canonical workspace tarball peer variants keep the same pinned archive',()=>{
+  const files=localArchiveFixture(), lock=files['pnpm-lock.yaml'];
+  const dependency=archiveName+'@file:'+archivePath;
+  const variant=lock.replace("version: '"+dependency+"'", "version: '"+dependency+"(fixture-peer@1.0.0)'")
+    .replace("snapshots:\n  '"+dependency+"':", "snapshots:\n  '"+dependency+"(fixture-peer@1.0.0)':")
+    .replace("      '"+archiveName+"': file:"+archivePath, "      '"+archiveName+"': file:"+archivePath+"(fixture-peer@1.0.0)");
+  const result=parseLock(variant);
+  assert.equal(result.error,undefined);
+  assert.deepEqual(result.archives.get(archivePath),parseLock(lock).archives.get(archivePath));
+  assert.equal(result.importerArchives.size,2);
+});
 test('local pnpm archive aliases, specifiers, overrides and snapshots share pinned bytes', () => {
   const files = localArchiveFixture(), lock = files['pnpm-lock.yaml'];
   const opened = [];
@@ -265,6 +293,15 @@ function writeLocalFixture(dir, files) {
     } else put(dir, name, value);
   }
 }
+
+test('an oversized local archive is refused before pnpm is started',()=>{
+  const dir=path.join(root,'local-tarball-oversized'), cacheDir=cacheOf('local-tarball-oversized-cache');
+  writeLocalFixture(dir,localArchiveFixture());
+  // Sparse fixture: never create or fetch a large package from outside the test.
+  fs.truncateSync(path.join(dir,archivePath),33*1024*1024);
+  assert.throws(()=>preparePnpm(dir,{cacheDir,env:{...process.env,PATH:path.join(root,'no-pnpm')}}),
+    {code:'dependencies_invalid',message:/compressed size limit/});
+});
 test('bad archive bytes and symlinks cannot reach pnpm or the prepared cache', () => {
   const dir = path.join(root, 'local-tarball-invalid'), cacheDir = cacheOf('local-tarball-invalid-cache');
   const files = localArchiveFixture(), target = path.join(dir, archivePath);

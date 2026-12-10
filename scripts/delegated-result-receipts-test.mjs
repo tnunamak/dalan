@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
@@ -11,7 +11,7 @@ import { Workspace } from '../src/workspace.mjs';
 import { gitEnv } from '../src/git-env.mjs';
 import { verifyMaterializedCandidate } from '../src/delegated-candidate-verifier.mjs';
 import { createFirstPartyBuildCache } from '../src/delegated-build-output-cache.mjs';
-import { FINISH_MATERIALIZATION, materializeDelegatedCandidate, materializeDelegatedCandidateInWorker, recheckDelegatedCandidate, removeDelegatedCandidate } from '../src/delegated-materialized-candidate.mjs';
+import { FINISH_MATERIALIZATION, materializeDelegatedCandidate, materializeDelegatedCandidateInWorker, recheckDelegatedCandidate, removeDelegatedCandidate, sweepDelegatedCandidateOrphans } from '../src/delegated-materialized-candidate.mjs';
 import { readPrivateMaterializedCandidate } from '../src/delegated-results-store.mjs';
 import { freezeRequirements, isCheckStillPermitted, readFrozenRequirements, recordFrozenRequirements, verificationLaunchRefusal } from '../src/delegated-frozen-requirements.mjs';
 import { normalizeCheck } from '../src/projects.mjs';
@@ -374,6 +374,24 @@ for(const scenario of ['exact','unappliable','changed','planned-pass','planned-w
           assert.equal(savedResult.receipts.e5_check_runs[0].state,passed?'passed':'not_run');
         } else assert.equal(savedResult.verification.checks[0].reason,'permission_withdrawn');
       }
+      if(scenario==='exact') {
+        const crashed=join(root,'candidate-crash'), active=join(root,'candidate-active');
+        const unrelated=join(root,'other'), link=join(root,'candidate-link');
+        for(const dir of [crashed,active,unrelated]) {
+          mkdirSync(dir,{mode:0o700});
+          writeFileSync(join(dir,'partial'),'left behind');
+        }
+        symlinkSync(workerWorkspace,link,'dir');
+        const building=new Set(['candidate-active']);
+        assert.equal(await sweepDelegatedCandidateOrphans(root,store.db,building),1);
+        assert.equal(existsSync(crashed),false);
+        for(const dir of [active,unrelated,link,saved.materialized_path]) assert.ok(existsSync(dir),dir);
+        building.clear();
+        assert.equal(await sweepDelegatedCandidateOrphans(root,store.db,building),1);
+        assert.equal(existsSync(active),false);
+        assert.ok(existsSync(saved.materialized_path));
+        assert.equal(readFileSync(join(workerWorkspace,'example.txt'),'utf8'),'worker\n');
+      }
       assert.equal(removeDelegatedCandidate(root,saved),true);
       assert.equal(readFileSync(join(workerWorkspace,'example.txt'),'utf8'),'worker\n');
     } else {
@@ -385,10 +403,11 @@ for(const scenario of ['exact','unappliable','changed','planned-pass','planned-w
 
 test('background materialization takes a sealed fixture snapshot off the finish event loop',async t=>{
   const {root,request}=materializationFixture(t);
-  const pending=materializeDelegatedCandidateInWorker(request);
+  const pending=materializeDelegatedCandidateInWorker({...request,directory_name:'candidate-reserved'});
   assert.ok(pending instanceof Promise);
   const {candidate,reason}=await pending;
   assert.equal(reason,null);
+  assert.equal(candidate.materialized_path,join(root,'candidate-reserved'));
   assert.equal(readFileSync(join(candidate.materialized_path,'example.txt'),'utf8'),'after\n');
   assert.equal(recheckDelegatedCandidate(root,candidate).ok,true);
 });

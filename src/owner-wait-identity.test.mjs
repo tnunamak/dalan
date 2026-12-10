@@ -10,7 +10,8 @@ test('the authenticated wait serializer joins original request and sealed receip
   const i=source.indexOf('function waitSummary('),j=source.indexOf('function notifyAttachedWaiter(',i);
   assert.ok(i>=0&&j>i);
   const request='req_owner_fixture',receipt='report_owner_fixture',exact='owner report ☕\r\n';
-  let row={status:'finished',report:{summary:'fixture',result:exact,receipt_id:receipt,outcome:'completed'}};
+  const delegated_result={verification:{state:'not_run'},landing:{state:'not_requested'},obligations:[]};
+  let row={status:'finished',report:{summary:'fixture',result:exact,receipt_id:receipt,outcome:'completed',delegated_result}};
   const context={store:{get:id=>{assert.equal(id,request);return row;},failureFields:()=>({}),continuingAttribution:()=>({selected_worker:'dot'})},
     PROVIDER_REFUSAL:'refused_by_provider',lifecycleAdvice:()=>[],artifactIdsFor:()=>[],request,
     hostCheckSummary:(id,report)=>{assert.equal(id,request);assert.equal(report,row.report);return {checks:[],checks_summary:'fixture checks'};}};
@@ -20,13 +21,17 @@ test('the authenticated wait serializer joins original request and sealed receip
   assert.equal(finished.request_id,request);
   assert.equal(finished.receipt_id,receipt);
   assert.equal(finished.report_result,exact);
+  assert.equal(finished.delegated_result,delegated_result);
   assert.equal(finished.selected_worker,'dot');
   assert.equal(Object.hasOwn(finished,'observed_tokens'),false);
   assert.equal(finished.checks_summary,'fixture checks');   // a finished job says which owner checks ran
+  delete row.report.delegated_result;
+  assert.equal(Object.hasOwn(project(),'delegated_result'),false,'legacy finished report without the additive field');
   row={status:'cancelled'};
   const cancelled=project();
   assert.equal(cancelled.request_id,request);
   assert.equal(Object.hasOwn(cancelled,'receipt_id'),false);
+  assert.equal(Object.hasOwn(cancelled,'delegated_result'),false);
   assert.equal(Object.hasOwn(cancelled,'checks_summary'),false);
 });
 
