@@ -281,7 +281,7 @@ export function lifecycleMetrics(store,{since=null,laneCapacity=store.limits.lan
     WHERE e.at<=? AND e.request_id IN (SELECT request_id FROM lifecycle_events WHERE at BETWEEN ? AND ?) ORDER BY e.request_id,e.at,e.id`).all(until,sinceText,until);
   const timelines=new Map();
   for(const row of rows) { row.ms=Date.parse(row.at); (timelines.get(row.request_id)??timelines.set(row.request_id,[]).get(row.request_id)).push(row); }
-  const statuses=new Map(db.prepare('SELECT request_id,status FROM assignments WHERE created_at<=?').all(until).map(a=>[a.request_id,a.status]));
+  const currentStatus=db.prepare('SELECT status FROM assignments WHERE request_id=? AND created_at<=?');
   const futureStates=futureStatusIds(db,until);
   const inWindow=e=>e.ms>=sinceMs&&e.ms<=nowMs;
   const queueLatency=[], firstActivityMs=[], totals={working:0,blocked:0,waiting:0,idle:0,claimed:0};
@@ -291,7 +291,7 @@ export function lifecycleMetrics(store,{since=null,laneCapacity=store.limits.lan
     events.forEach((e,i)=>{
       if(e.type!=='queued'||!inWindow(e)) return;
       const claimed=events.slice(i+1).find(x=>x.type==='claimed'||x.type==='cancelled'||x.type==='queued');
-      if(claimed?.type!=='claimed') { if(!claimed&&boundedStatus(events,statuses.get(requestId),futureStates.has(requestId))==='queued') stillQueued++; return; }
+      if(claimed?.type!=='claimed') { if(!claimed&&boundedStatus(events,currentStatus.get(requestId,until)?.status,futureStates.has(requestId))==='queued') stillQueued++; return; }
       if(claimed.source==='backfill'&&claimed.epoch>1) { earlierEpochUnknown++; return; }
       queueLatency.push(claimed.ms-e.ms);
     });
