@@ -102,10 +102,11 @@ test('opening a v78 store twice preserves the existing result and lifecycle',t=>
   // The migration is additive; remove exactly its objects to recreate a v78
   // database with an existing report, claim, notification and lifecycle.
   f.store.db.exec(`DROP TRIGGER delegated_result_delivery_state; DROP TABLE delegated_result_obligations;
-    DROP TABLE delegated_results; PRAGMA user_version=78;`);
+    DROP TABLE delegated_result_receipts; DROP TABLE delegated_results;
+    ALTER TABLE check_jobs DROP COLUMN delegated_finish_facts; PRAGMA user_version=78;`);
   for(let i=0;i<2;i++) {
     const store=f.reopen();
-    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,79);
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,80);
     assert.equal(JSON.stringify(rawReport()),reportBefore);
     assert.equal(JSON.stringify(lifecycle()),lifecycleBefore);
     assert.equal(JSON.stringify(store.get(id).report),JSON.stringify(before));

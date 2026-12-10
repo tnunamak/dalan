@@ -41,12 +41,10 @@ export function migrateDelegatedResults(db) {
   `);
 }
 
-export function recordDelegatedResult(db,{requestId,receipt,notificationId,at,outcome,reason,implementation,evidence}) {
+export function recordDelegatedResult(db,{requestId,receipt,notificationId,at,outcome,reason,implementation,evidence,sealedCandidate}) {
   if(typeof requestId!=='string'||!requestId) throw new Error('delegated result requires its request id');
   if(!db.isTransaction) throw new Error('delegated result requires the report transaction');
-  const patch=evidence?.patch_artifact;
-  const candidateDigest=patch?.kind==='patch' && patch.sealed===true && typeof patch.artifact_id==='string' && patch.artifact_id.length>0 &&
-    Number.isSafeInteger(patch.size) && patch.size>0 && /^[a-f0-9]{64}$/.test(patch.sha256??'') ? patch.sha256 : null;
+  const candidateDigest=sealedCandidate?.sha256??null;
   const candidate=candidateDigest ? {hasCandidate:true,candidateDigest} :
     implementation ? {hasCandidate:false} : {};
   const noChange=implementation && outcome==='completed' && !candidateDigest &&
@@ -78,5 +76,6 @@ export function readDelegatedResult(db,receipt) {
   const obligations=db.prepare(`SELECT kind,state,operation_id,receipt,created_at,updated_at
     FROM delegated_result_obligations WHERE report_id=? ORDER BY kind`).all(receipt)
     .map(entry=>({...entry,receipt:entry.receipt===null?null:JSON.parse(entry.receipt)}));
-  return {...JSON.parse(row.fields),obligations};
+  const receipts = db.prepare('SELECT body FROM delegated_result_receipts WHERE report_id=?').get(receipt);
+  return {...JSON.parse(row.fields),obligations,...(receipts?{receipts:JSON.parse(receipts.body)}:{})};
 }
