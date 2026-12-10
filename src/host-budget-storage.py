@@ -105,11 +105,15 @@ if sys.argv[1] != '--inside':
         for descriptor in [read_fd, *extra_fds]:
             os.close(descriptor)
     excluded = set(config['maskPaths']) | {e['path'] for e in config['sourceExemptions']}
+    first_party_outputs = set(config.get('firstPartyOutputPaths', []))
+    excluded.update(first_party_outputs)
 
     def include(info):
         name = info.name.removeprefix('./').rstrip('/')
         if '.git' in name.split('/') or 'node_modules' in name.split('/') or name in excluded:
             return None
+        if info.issym() and any(output.startswith(name + '/') for output in first_party_outputs):
+            raise ValueError('first-party output parent is not a directory')
         if not (info.isfile() or info.isdir() or info.issym()):
             raise ValueError('unsupported source file type: ' + name)
         return info
