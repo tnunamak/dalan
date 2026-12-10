@@ -33,6 +33,25 @@ try {
       assert.throws(()=>putPolicy(rejected,true),{code:'acceptance_check_not_authorized'});
       assert.throws(()=>putPolicy(rejected),{code:'acceptance_check_not_authorized'});
       assert.equal(isolated.pullQueue.row(rejected.request_id),undefined);
+      const legacy={...request('req_legacy_gate'),required_acceptance_checks:['unit']};
+      // Seed the row as old submitters could: before the gate had run.
+      const gate=isolated.verificationRequirements;
+      try { isolated.verificationRequirements=()=>null;putPolicy(legacy); }
+      finally { isolated.verificationRequirements=gate; }
+      // A row written before the gate has no snapshot key at all. The immutability
+      // trigger is lifted only to write that historical shape, then restored.
+      const trigger=isolated.db.prepare("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='policy_work_intent_immutable'").get().sql;
+      isolated.db.exec('DROP TRIGGER policy_work_intent_immutable');
+      try { isolated.db.prepare("UPDATE policy_work_orders SET options=json_remove(options,'$.acceptedFrozenRequirements') WHERE request_id=?").run(legacy.request_id); }
+      finally { isolated.db.exec(trigger); }
+      const prior=isolated.pullQueue.row(legacy.request_id);
+      assert.throws(()=>putPolicy(legacy,true),{code:'acceptance_check_not_authorized'});
+      assert.throws(()=>putPolicy(legacy),{code:'acceptance_check_not_authorized'});
+      assert.throws(()=>isolated.pullQueue.acquire(legacy.request_id,{worker:'alpha',subject:'alpha',connectionId:null,
+        claimant:'alpha',acquisitionId:'legacy-unapproved',capacity:50,preflight:null,admit}),
+        {code:'acceptance_check_not_authorized'});
+      assert.deepEqual(isolated.pullQueue.row(legacy.request_id),prior);
+      assert.equal(isolated.hasAssignment(legacy.request_id),false);
 
       const good=request('req_policy_unplanned');
       const preview=putPolicy(good,true);
