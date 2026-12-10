@@ -57,10 +57,14 @@ const sameFile=(a,b)=>a.dev===b.dev&&a.ino===b.ino&&a.size===b.size&&a.mode===b.
 
 // Seal raw worktree and Git state. Never run Git to recheck a candidate:
 // its untrusted-on-reopen local config must not be interpreted first.
-function digestTree(directory,baseSha,gitTree) {
+function digestTree(directory,baseSha,gitTree,executionInput=null) {
   if(!sha1(baseSha)||!sha1(gitTree)) throw new Error('candidate_identity_invalid');
   const hash=createHash('sha256');
   hash.update(JSON.stringify(['candidate-v2',baseSha,gitTree])+'\n');
+  const executionHash=executionInput&&createHash('sha256').update('dalan-execution-source-v1\n');
+  let executionCompatible=true;
+  const inputEntry=(kind,relative,detail='')=>
+    executionHash?.update(kind+':'+Buffer.from(relative).toString('base64')+':'+detail+'\n');
   const expectedHead=createHash('sha256').update(baseSha+'\n').digest('hex');
   const chunk=Buffer.allocUnsafe(64*1024);
   let entries=0,bytes=0n,headSeen=false,indexSeen=false;
@@ -75,8 +79,13 @@ function digestTree(directory,baseSha,gitTree) {
       const child=path.join(relative,name), file=path.join(directory,child);
       const before=fs.lstatSync(file,{bigint:true});
       const mode=Number(before.mode&0o7777n);
+      const sourcePath=child.split(path.sep).join('/');
+      const parts=sourcePath.split('/');
+      const sourceEntry=parts[0]!=='.git'&&!parts.includes('.git')&&!parts.includes('node_modules');
+      if(parts[0]!=='.git'&&!sourceEntry) executionCompatible=false;
       if(before.isDirectory()) {
         hash.update(JSON.stringify(['dir',child,mode])+'\n');
+        if(sourceEntry) inputEntry('d',sourcePath);
         walk(child);
         continue;
       }
@@ -84,6 +93,7 @@ function digestTree(directory,baseSha,gitTree) {
         const target=fs.readlinkSync(file,{encoding:'buffer'});
         if(!sameFile(before,fs.lstatSync(file,{bigint:true}))) throw new Error('candidate_changed');
         hash.update(JSON.stringify(['symlink',child,mode,target.toString('base64')])+'\n');
+        if(sourceEntry) inputEntry('l',sourcePath,target.toString('base64'));
         continue;
       }
       if(!before.isFile() || child==='.git') throw new Error('candidate_tree_special_file');
@@ -104,12 +114,14 @@ function digestTree(directory,baseSha,gitTree) {
         }
         if(child===path.join('.git','index')) indexSeen=true;
         hash.update(JSON.stringify(['file',child,mode,rawDigest])+'\n');
+      if(sourceEntry) inputEntry('f',sourcePath,((mode&0o100)?'1:':'0:')+rawDigest);
       } finally { fs.closeSync(fd); }
     }
     if(!sameFile(folderBefore,fs.lstatSync(folder,{bigint:true}))) throw new Error('candidate_changed');
   }
   walk('');
   if(!headSeen||!indexSeen) throw new Error('candidate_git_state_missing');
+  if(executionInput) executionInput.sha256=executionCompatible?executionHash.digest('hex'):null;
   return hash.digest('hex');
 }
 
@@ -158,9 +170,10 @@ export function materializeDelegatedCandidate({ root, mirror, workerWorkspace, r
       return fail('patch_does_not_apply');
     const git_tree=runGit(directory,['write-tree']);
     if(!sha1(git_tree)) return fail('candidate_tree_unavailable');
-    const tree_digest=digestTree(directory,base_sha,git_tree);
+    const executionInput={};
+    const tree_digest=digestTree(directory,base_sha,git_tree,executionInput);
     return {candidate:Object.freeze({request_id,report_id,base_sha,patch_sha256,tree_digest,git_tree,
-      materialized_path:directory,created_at}),reason:null};
+      execution_input_sha256:executionInput.sha256,materialized_path:directory,created_at}),reason:null};
   } catch {
     return fail('candidate_materialization_failed');
   }
@@ -170,7 +183,10 @@ export function materializeDelegatedCandidate({ root, mirror, workerWorkspace, r
 export function recheckDelegatedCandidate(root, candidate) {
   try {
     if(!sha256(candidate?.tree_digest)) throw new Error('candidate_digest_missing');
-    const observed=digestTree(candidateDir(root,candidate.materialized_path),candidate.base_sha,candidate.git_tree);
+    const executionInput={};
+    const observed=digestTree(candidateDir(root,candidate.materialized_path),candidate.base_sha,candidate.git_tree,executionInput);
+    if(candidate.execution_input_sha256!=null&&executionInput.sha256!==candidate.execution_input_sha256)
+      return {ok:false,reason:'candidate_changed',tree_digest:observed};
     return observed===candidate.tree_digest ? {ok:true,tree_digest:observed} :
       {ok:false,reason:'candidate_changed',tree_digest:observed};
   } catch {
@@ -214,6 +230,7 @@ export function bindFinishMaterialization(prepared, {requestId, claimId, epoch, 
     reason:failureCodes.has(prepared.reason)?prepared.reason:'candidate_materialization_failed'}};
   if(c.request_id!==requestId||c.report_id!==prepared.report_id||c.base_sha!==baseSha||
     c.patch_sha256!==sealedPatch.sha256||!sha256(c.tree_digest)||!sha1(c.git_tree)||
+    (c.execution_input_sha256!=null&&!sha256(c.execution_input_sha256))||
     typeof c.materialized_path!=='string'||!path.isAbsolute(c.materialized_path))
     return {report_id:prepared.report_id,candidate:{state:'none',reason:'candidate_changed'}};
   return {report_id:prepared.report_id,candidate:{state:'materialized',...c,artifact_id:sealedPatch.artifact_id}};

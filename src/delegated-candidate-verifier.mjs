@@ -118,6 +118,9 @@ export async function verifyMaterializedCandidate({frozen, candidate, stillPermi
       plan_id: planInput.id, plan_version: planInput.version,
       candidate_tree_digest: seal.tree_digest,
       check_id, run_id, exit_code: exit, start_tree_digest: start, end_tree_digest: end,
+      ...(exit!==null&&typeof candidate.execution_input_sha256==='string'&&
+        output.execution_input_sha256===candidate.execution_input_sha256?
+        {execution_input_sha256:output.execution_input_sha256,immutable_input_snapshot:'verified'}:{}),
       state, reason
     });
   }

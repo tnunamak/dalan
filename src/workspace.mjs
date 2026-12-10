@@ -1872,7 +1872,7 @@ export class Workspace {
     if(unprepared(resolvePreparedGoModules)&&unchangedFromBase(['go.mod'])&&unchangedFromBase(['go.sum'],{optional:true})) await prepare(prepareGoModulesInChild);
     return prepared?'prepared':reused?'reused':'none';
   }
-  async runConfined(requestId,dir,command,spec,{cancelled,checkRunId,repo=null,checkId=null,expectedSpec=null}={}) {
+  async runConfined(requestId,dir,command,spec,{cancelled,checkRunId,repo=null,checkId=null,expectedSpec=null,executionInputSha256=null}={}) {
     // Policy is rechecked at the only launch boundary; repository metadata
     // cannot opt the operator in or bypass the whole-repository read grant.
     const refusal=hostCheckRefusal(this.store.get(requestId).assignment,repo,checkId,expectedSpec,excludedPathsAbsent(dir,this.store.get(requestId).assignment));
@@ -1893,7 +1893,7 @@ export class Workspace {
     const budgets=parseHostBudget(spec.host_budget);
     budgets.wall_ms=Math.min(budgets.wall_ms,spec.timeout_ms??budgets.wall_ms);
     budgets.output_bytes=Math.min(budgets.output_bytes,spec.output_bytes??budgets.output_bytes);
-    return runHostBudget({dir,budgets,...(checkRunId?{checkRunId,receiptDir:path.join(root,'host-receipts')}:{}),maskPaths:spec.maskPaths,sourceExemptions:spec.sourceExemptions,
+    return runHostBudget({dir,budgets,...(executionInputSha256?{executionInputSha256}:{}),...(checkRunId?{checkRunId,receiptDir:path.join(root,'host-receipts')}:{}),maskPaths:spec.maskPaths,sourceExemptions:spec.sourceExemptions,
       phases:[...(spec.install_argv?[{name:'install',argv:spec.install_argv}]:[]),{name:'check',argv:command}],
       cancelled:cancelled??(()=>this.store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(requestId)?.status!=='claimed')});
   }
@@ -1958,9 +1958,11 @@ export class Workspace {
         const authorization=hostCheckAuthorization(frozen.repo,check_id,null,assignment);
         if(authorization.refusal) return notRun('check_not_allowlisted');
         if(!stillPermitted(check_id)) return notRun('check_not_allowlisted');
-        // A same-UID directory and before/after digests do not prove which
-        // bytes a private runner copied. Require trusted immutable input.
-        if(hostBackend().capabilities.immutable_input_snapshot!=='verified')
+        // This is an opt-in per-run attestation, not a capability claimed by
+        // ordinary mutable checks on the same backend.
+        const backend=hostBackend(), input=candidate.execution_input_sha256;
+        if(backend.name!=='linux-bwrap-systemd'||backend.capabilities.runner_observed_evidence!=='verified'||
+          typeof input!=='string'||!/^[a-f0-9]{64}$/.test(input))
           return notRun('host_immutable_snapshot_unavailable');
         const spec=authorization.spec;
         const refusal=hostCheckRefusal(assignment,frozen.repo,check_id,spec);
@@ -1971,17 +1973,20 @@ export class Workspace {
           if(mask.policyError||mask.paths.length||mask.sourceExemptions.length)
             return notRun('scope_paths_read_isolation_unavailable');
           const hosted=await this.runConfined(requestId,materialized_path,spec.argv,{...spec,maskPaths:[],sourceExemptions:[]},{
-            repo:frozen.repo,checkId:check_id,expectedSpec:spec,checkRunId:'check_'+run_id,
+            repo:frozen.repo,checkId:check_id,expectedSpec:spec,checkRunId:'check_'+run_id,executionInputSha256:input,
             cancelled:()=>!stillPermitted(check_id)||
               readPrivateMaterializedCandidate(this.store.db,requestId)?.tree_digest!==candidate.tree_digest});
           if(!recheckDelegatedCandidate(materializedCandidates,candidate).ok) return notRun('candidate_changed');
           if(!stillPermitted(check_id)) return notRun('check_not_allowlisted');
           if(hosted.check_busy===true||hosted.error==='check_busy') return notRun('host_busy');
           if(!hosted.stop?.verified) return notRun('host_stop_unverified');
+          if(hosted.error==='host_execution_input_mismatch'||(hosted.executionInputSha256&&hosted.executionInputSha256!==input))
+            return notRun('host_execution_input_mismatch');
+          if(hosted.executionInputSha256!==input) return notRun('host_immutable_snapshot_unavailable');
           const phase=hosted.phases.find(item=>item.name==='check');
           if(!phase||hosted.error||hosted.cancelled||hosted.timedOut||!Number.isInteger(phase.exit?.code))
             return notRun('host_execution_unavailable');
-          return {state:'exited',exit_code:phase.exit.code};
+          return {state:'exited',exit_code:phase.exit.code,execution_input_sha256:input};
         } finally {fs.rmSync(scratch,{recursive:true,force:true});}
       }});
   }

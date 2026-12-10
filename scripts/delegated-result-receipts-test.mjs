@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { Store } from '../src/store.mjs';
 import { Workspace } from '../src/workspace.mjs';
@@ -14,6 +15,8 @@ import { FINISH_MATERIALIZATION, materializeDelegatedCandidate, materializeDeleg
 import { readPrivateMaterializedCandidate } from '../src/delegated-results-store.mjs';
 import { freezeRequirements, isCheckStillPermitted, readFrozenRequirements, recordFrozenRequirements } from '../src/delegated-frozen-requirements.mjs';
 import { scheduleCommittedVerification } from '../src/delegated-verification-followup.mjs';
+import { parseHostBudget, runHostBudget } from '../src/host-budget.mjs';
+import { hostReadiness } from '../src/execution.mjs';
 
 const subject='fixture-subject', worker='dot', sha='a'.repeat(64), lock='b'.repeat(64);
 function fixture(t) {
@@ -226,6 +229,59 @@ test('the sealed patch materializes on its pinned base independently of subseque
   assert.deepEqual(readdirSync(root),[]);
 });
 
+function executionDigestOfCopy(root, candidate) {
+  const dest=join(root,`execution-${randomUUID()}`);
+  cpSync(candidate.materialized_path,dest,{recursive:true,verbatimSymlinks:true,
+    filter:source=>basename(source)!=='.git'});
+  return dest;
+}
+
+function supervisorDigest(directory) {
+  const helper=fileURLToPath(new URL('../src/host-budget-content-digest.py',import.meta.url));
+  const script=[
+    'import importlib.util, sys',
+    'spec=importlib.util.spec_from_file_location("e5_digest", sys.argv[1])',
+    'module=importlib.util.module_from_spec(spec)',
+    'spec.loader.exec_module(module)',
+    'print(module.execution_input_sha256(sys.argv[2]))',
+  ].join('\n');
+  return execFileSync('python3',['-I','-B','-c',script,helper,directory],{encoding:'utf8'}).trim();
+}
+
+test('a real private directory copy has the candidate execution source seal',t=>{
+  const {root,request}=materializationFixture(t);
+  const {candidate}=materializeDelegatedCandidate(request);
+  assert.match(candidate.execution_input_sha256,/^[a-f0-9]{64}$/);
+  const same=executionDigestOfCopy(root,candidate);
+  assert.equal(supervisorDigest(same),candidate.execution_input_sha256);
+  const different=executionDigestOfCopy(root,candidate);
+  writeFileSync(join(different,'example.txt'),'different fixture content');
+  assert.notEqual(supervisorDigest(different),candidate.execution_input_sha256);
+  assert.equal(recheckDelegatedCandidate(root,candidate).ok,true,'copies do not change the sealed original');
+});
+
+const attestationHostReady=process.platform==='linux'&&process.env.DALAN_HOST_CHECKS==='1'&&hostReadiness().ready;
+test('the host input gate permits the matching copy and refuses a different one before launch',{skip:!attestationHostReady},async t=>{
+  const {root,request}=materializationFixture(t);
+  const {candidate}=materializeDelegatedCandidate(request);
+  const phases=[{name:'check',argv:['/runtime/node','-e','process.exit(0)']}];
+  const receiptDir=join(root,'receipts');
+  const check=(dir,extra={})=>runHostBudget({dir,phases,budgets:parseHostBudget(),
+    checkRunId:`check_${randomUUID()}`,receiptDir,...extra});
+  const expected={executionInputSha256:candidate.execution_input_sha256};
+  const matching=await check(candidate.materialized_path,expected);
+  assert.equal(matching.executionInputSha256,candidate.execution_input_sha256);
+  assert.equal(matching.phases[0].exit.code,0);
+  assert.equal(matching.stop.verified,true);
+  const different=executionDigestOfCopy(root,candidate);
+  writeFileSync(join(different,'example.txt'),'different fixture content');
+  const mismatching=await check(different,expected);
+  assert.equal(mismatching.error,'host_execution_input_mismatch');
+  assert.deepEqual(mismatching.phases,[]);
+  const ordinary=await check(different);
+  assert.equal(ordinary.phases[0].exit.code,0);
+  assert.equal(Object.hasOwn(ordinary,'executionInputSha256'),false);
+});
 test('an invalid patch leaves no materialized directory and provides a bounded reason',t=>{
   const {root,request}=materializationFixture(t);
   const patch=Buffer.from(request.patch.toString().replace('-before\n','-unrelated\n'));
@@ -291,7 +347,8 @@ for(const scenario of ['exact','unappliable','changed','planned-pass','planned-w
           assert.equal(obligation().state,'open');
           assert.equal(store.get(id).report.delegated_result.verification.state,'not_run');
           if(scenario==='planned-mutated') writeFileSync(join(materialized_path,'example.txt'),'altered during check');
-          return {state:'exited',exit_code:0};
+          const execution_input_sha256=scenario==='planned-pass'?supervisorDigest(executionDigestOfCopy(root,saved)):undefined;
+          return {state:'exited',exit_code:0,execution_input_sha256};
         }
       });
       assert.equal(obligation(),undefined,'obligation is not part of the committed finish');
@@ -309,6 +366,10 @@ for(const scenario of ['exact','unappliable','changed','planned-pass','planned-w
         assert.equal(savedResult.receipts.e5_check_runs.length,calls);
         if(calls) {
           assert.equal(savedResult.receipts.e5_check_runs[0].candidate_tree_digest,saved.tree_digest);
+          if(passed) {
+            assert.equal(savedResult.receipts.e5_check_runs[0].execution_input_sha256,saved.execution_input_sha256);
+            assert.equal(savedResult.receipts.e5_check_runs[0].immutable_input_snapshot,'verified');
+          }
           assert.equal(savedResult.receipts.e5_check_runs[0].state,passed?'passed':'not_run');
         } else assert.equal(savedResult.verification.checks[0].reason,'permission_withdrawn');
       }

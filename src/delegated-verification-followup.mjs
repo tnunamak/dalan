@@ -5,7 +5,7 @@ import { verifyMaterializedCandidate } from './delegated-candidate-verifier.mjs'
 // this pin. Integration must resolve the exact admission record, not prose,
 // current repository metadata, or an opt-in supplied by the worker.
 export const readCommittedVerificationRequirements=()=>null;
-const typedReasons=new Set(['host_busy','check_not_allowlisted','host_immutable_snapshot_unavailable','scope_paths_read_isolation_unavailable','host_stop_unverified','host_execution_unavailable','candidate_changed']);
+const typedReasons=new Set(['host_busy','host_execution_input_mismatch','check_not_allowlisted','host_immutable_snapshot_unavailable','scope_paths_read_isolation_unavailable','host_stop_unverified','host_execution_unavailable','candidate_changed']);
 
 export function scheduleCommittedVerification(store,{requestId,reportId,readRequirements=readCommittedVerificationRequirements,
   stillPermitted,readTreeDigest,runCheck,now=()=>new Date().toISOString()}) {
