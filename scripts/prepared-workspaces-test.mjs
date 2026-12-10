@@ -186,6 +186,33 @@ test('the sandbox refuses a workspace manifest that differs from the prepared on
   await assert.rejects(runHostBudget({ dir: source, budgets, enabled: true, phases: [{ name: 'check', argv: ['/usr/bin/true'] }] }), { code: 'dependencies_unprepared' });
 });
 
+test('an opt-in host rebuild sees source changes instead of stale workspace outputs', {skip:!linux}, async()=>{
+  const dir=repo('clean-build-host');
+  const dest='packages/b/generated';
+  fs.writeFileSync(path.join(dir,'packages/b/index.js'),'changed workspace source');
+  fs.mkdirSync(path.join(dir,dest),{recursive:true});
+  fs.writeFileSync(path.join(dir,dest,'old.txt'),'old output');
+  prepareNodeModules(dir);
+  const argv=['/runtime/node','-e',`
+    const fs=require('node:fs');
+    if(fs.existsSync('${dest}/old.txt')) process.exit(24);
+    fs.mkdirSync('${dest}',{recursive:true});
+    fs.writeFileSync('${dest}/new.txt',fs.readFileSync('packages/b/index.js'));`];
+  const check=['/runtime/node','-e',`if(require('node:fs').readFileSync('${dest}/new.txt','utf8')!=='changed workspace source')process.exit(25)`];
+  const r=await runHostBudget({dir,budgets,enabled:true,firstPartyBuild:{argv,output_paths:[dest]},
+    phases:[{name:'check',argv:check}]});
+  assert.equal(r.exit.code,0,r.bytes.toString());
+  assert.deepEqual(r.phases.map(phase=>phase.name),['build','check']);
+  assert.equal(fs.readFileSync(path.join(dir,dest,'old.txt'),'utf8'),'old output');
+  assert.equal(fs.existsSync(path.join(dir,dest,'new.txt')),false);
+  const normal=await runHostBudget({dir,budgets,enabled:true,phases:[{name:'check',
+    argv:['/runtime/node','-e',`if(!require('node:fs').existsSync('${dest}/old.txt'))process.exit(26)`]}]});
+  assert.equal(normal.exit.code,0,normal.bytes.toString());
+  assert.deepEqual(normal.phases.map(phase=>phase.name),['check']);
+  await assert.rejects(runHostBudget({dir,budgets,enabled:true,firstPartyBuild:{argv,output_paths:['packages/b/package.json']},
+    phases:[{name:'check',argv:check}]}),/first_party_build_output_outside_workspace/);
+});
+
 test('concurrent prepared reuse never loses either repository’s retention protection',t=>{
   const base=fs.mkdtempSync(path.join(root,'shared-retention-'));
   const old=('a'.repeat(64)+'/'+ 'b'.repeat(64)), current=('c'.repeat(64)+'/'+ 'd'.repeat(64));

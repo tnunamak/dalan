@@ -18,7 +18,7 @@ import { afterBridgePreparation, bridgePreparedRetentionOptions, rememberBridgeP
 import { resolvePreparedGoModules, prepareGoModulesInChild, goModulesUnsupported } from './prepared-go-modules.mjs';
 import { resolvePreparedPnpm, preparePnpmInChild, pnpmUnsupported, pnpmInputFiles } from './prepared-pnpm.mjs';
 import { ownerReportArtifactBytes } from './owner-report-artifact.mjs';
-import { bindFinishMaterialization, materializeDelegatedCandidateInWorker, removeDelegatedCandidate } from './delegated-materialized-candidate.mjs';
+import { bindFinishMaterialization, materializeDelegatedCandidateInWorker, removeDelegatedCandidate, sweepDelegatedCandidateOrphans } from './delegated-materialized-candidate.mjs';
 import { readPrivateMaterializedCandidate } from './delegated-results-store.mjs';
 import { withCheckCoverage } from './check-coverage.mjs';
 import { runHostBudget, parseHostBudget } from './host-budget.mjs';
@@ -794,7 +794,7 @@ export function assertWorkspacePins(mirror,input,readGit=git) {
   }
 }
 export class Workspace {
-  constructor(store,recover=true,{freeBytes,checkResponseOptions,stopReverify,requirePreparedMirror=false}={}) { this.requirePreparedMirror=requirePreparedMirror;this.checkResponseOptions=checkResponseOptions;this.stopReverify=stopReverify; if(freeBytes) this.freeBytes=freeBytes; this.store=store;this.activeChecks=new Set();this.autoChecked=new Map();this.checkEffects=new Map();this.cleanupInFlight=new Set();fs.mkdirSync(worktrees,{recursive:true,mode:0o700});fs.mkdirSync(artifacts,{recursive:true,mode:0o700});fs.mkdirSync(caches,{recursive:true,mode:0o700});if(recover) this.sweepDigestScratch();if(recover) store.transaction(()=>{ for(const job of store.db.prepare("SELECT id,request_id,claim_id,check_id FROM check_jobs WHERE status='running'").all()) { store.db.prepare("UPDATE check_jobs SET status='interrupted',stop_verified=NULL,finished_at=? WHERE id=?").run(new Date().toISOString(),job.id); store.lifecycle(job.request_id,'check_failed','system',checkOutcome({...job,status:'interrupted'})[1],{claim_id:job.claim_id}); } });if(recover) this.reconcileHostStops(); }
+  constructor(store,recover=true,{freeBytes,checkResponseOptions,stopReverify,requirePreparedMirror=false}={}) { this.requirePreparedMirror=requirePreparedMirror;this.checkResponseOptions=checkResponseOptions;this.stopReverify=stopReverify; if(freeBytes) this.freeBytes=freeBytes; this.store=store;this.activeChecks=new Set();this.autoChecked=new Map();this.checkEffects=new Map();this.cleanupInFlight=new Set();fs.mkdirSync(worktrees,{recursive:true,mode:0o700});fs.mkdirSync(artifacts,{recursive:true,mode:0o700});fs.mkdirSync(caches,{recursive:true,mode:0o700});if(recover) this.sweepDigestScratch();if(recover) store.transaction(()=>{ for(const job of store.db.prepare("SELECT id,request_id,claim_id,check_id FROM check_jobs WHERE status='running'").all()) { store.db.prepare("UPDATE check_jobs SET status='interrupted',stop_verified=NULL,finished_at=? WHERE id=?").run(new Date().toISOString(),job.id); store.lifecycle(job.request_id,'check_failed','system',checkOutcome({...job,status:'interrupted'})[1],{claim_id:job.claim_id}); } });if(recover) { this.reconcileHostStops();void this.sweepMaterializedOrphans().catch(error=>console.error(JSON.stringify({kind:'candidate_cleanup_error',reason:error.message}))); } }
   // Only called after expiry/revocation: the host supervisor observes loss of
   // authority and stops the whole unit. Await its receipt and discarded output.
   async quiesce(requestId) {
@@ -830,6 +830,11 @@ export class Workspace {
     let removed=0;
     for(const name of names) { if(!name.startsWith('digest-')) continue;const full=path.join(dir,name);try{if(Date.now()-fs.statSync(full).mtimeMs>=maxAgeMs){fs.rmSync(full,{recursive:true,force:true});removed++;}}catch{} }
     return removed;
+  }
+  sweepMaterializedOrphans() {
+    const building=this.materializingCandidateNames??=new Set();
+    return this.candidateSweep??=sweepDelegatedCandidateOrphans(materializedCandidates,this.store.db,building)
+      .finally(()=>{this.candidateSweep=null;});
   }
   // A warm, initialized checkout lets a valid operation start before housekeeping.
   // Without that state, let apply/check do their normal validation and start: a
@@ -1176,6 +1181,8 @@ export class Workspace {
   async sweepExpired(log) {
     const now=new Date().toISOString(),summary={artifacts_removed:0,workspaces_removed:0,caches_removed:0,shared_caches_removed:0,mirrors_removed:0,pressure:false,errors:0},db=this.store.db;
     const failed=(entry,error)=>{summary.errors++;log({kind:'artifact_cleanup_error',...entry,reason:error.message});};
+    try { await this.sweepMaterializedOrphans(); }
+    catch(error) { failed({kind:'candidate_cleanup_error'},error); }
     const expiredArtifact=db.prepare('SELECT id,path FROM artifacts WHERE id=? AND retention_until IS NOT NULL AND retention_until<=?');
     const artifactIds=db.prepare('SELECT id FROM artifacts WHERE retention_until IS NOT NULL AND retention_until<=?').all(now).map(row=>row.id);
     for(let i=0;i<artifactIds.length;i++) {
@@ -1407,7 +1414,7 @@ export class Workspace {
       evidence_ms:evidenceMs,detail_artifact_id:detailArtifact?.artifact_id??null,...(detailTruncated?{detail_artifact_truncated:detailTruncated}:{}),worker_written_ignored_paths:preview(workerIgnored?.paths??[],PREVIEW_SHOWN),...(workerIgnored?.unavailable?{worker_written_ignored_paths_unavailable:workerIgnored.unavailable}:{}),runtime:runtimeVersions(),not_identified:NOT_IDENTIFIED};
     const short=h=>h?h.slice(0,12):'unavailable';
     evidence.observed=[
-      phase==='not_started'?'No phase was observed to start; the phase was not started or its launch receipt was lost.':`The bridge ran ${JSON.stringify(phase==='install'?spec.install_argv:spec.argv)} (phase ${phase}) confined by ${backend.name} v${backend.version}. The candidate source at the start of that phase had git tree ${short(inputSnap.sha256)}${inputSnap.reason?` (unavailable: ${inputSnap.reason})`:''} and a diff against base ${short(input.base_sha)} with digest ${short(inputDiff?.sha256)}.`,
+      phase==='not_started'?'No phase was observed to start; the phase was not started or its launch receipt was lost.':`The bridge ran ${JSON.stringify(phase==='build'?spec.first_party_build?.argv:phase==='install'?spec.install_argv:spec.argv)} (phase ${phase}) confined by ${backend.name} v${backend.version}. The candidate source at the start of that phase had git tree ${short(inputSnap.sha256)}${inputSnap.reason?` (unavailable: ${inputSnap.reason})`:''} and a diff against base ${short(input.base_sha)} with digest ${short(inputDiff?.sha256)}.`,
       installInput&&checkInput?(evidence.check_input_differs_from_install_input===true?`The install phase changed the candidate source before the check ran: ${installChanged?.slice(0,10).join(', ')}.`:evidence.check_input_differs_from_install_input===false?'The install phase left the candidate source unchanged.':''):'',
       `The envelope ended with exit code ${receipt.exit.code}${receipt.timedOut?' after the time limit':''}${receipt.cancelled?' after a cancel':''}. The output has sha256 ${short(evidence.output_sha256)}${outputTruncated?' and was cut at the output cap':''}.`,
       `The check definition (sha256 ${short(evidence.definition.sha256)}) came from ${source==='base'?'the base commit and is unchanged':source==='modified'?'the candidate source and differs from the base commit':'the owner configuration'}.`,
@@ -1461,7 +1468,7 @@ export class Workspace {
       candidateBudget=candidateSpec?.host_budget?parseHostBudget(candidateSpec.host_budget):authorizedBudget;
     } catch{return {missingBudget:'host_budget_missing: declare a valid host_budget in owner configuration'};}
     const jobBudget=Object.fromEntries(Object.entries(authorizedBudget).map(([key,value])=>[key,Math.min(value,candidateBudget[key])]));
-    return {admitted:true,named,origin,template,ownerAuthorization,preDiff,preDiffError,spec,jobBudget};
+    return {admitted:true,named,origin,template,ownerAuthorization,preDiff,preDiffError,spec:ownerAuthorization.spec.first_party_build?{...spec,first_party_build:ownerAuthorization.spec.first_party_build}:spec,jobBudget};
   }
   async check(requestId,claimId,subject,checkId,worker='dot',testFiles,connectionId=undefined,responseMs=undefined,initiatedByFinish=false) {
     const context=this.context(requestId,claimId,subject,false,worker);
@@ -1566,16 +1573,17 @@ export class Workspace {
         return busy;
       }
       const install=hosted.phases.find(p=>p.name==='install')??null;
+      const build=hosted.phases.find(p=>p.name==='build')??null;
       const check=hosted.phases.find(p=>p.name==='check')??null;
       const installInput=install?firstSnap:null;
-      const checkInput=check?(install?{sha256:null,reason:'private_execution_copy_after_install'}:firstSnap):null;
-      const inputDiff=install?null:preDiff,inputDiffError=install?'private_execution_copy_after_install':preDiffError;
+      const checkInput=check?(build?{sha256:null,reason:'private_execution_copy_after_build'}:install?{sha256:null,reason:'private_execution_copy_after_install'}:firstSnap):null;
+      const inputDiff=install||build?null:preDiff,inputDiffError=build?'private_execution_copy_after_build':install?'private_execution_copy_after_install':preDiffError;
       const blocker=hosted.error?redactSecrets(hosted.error).text:(!hosted.stop.verified?'host_stop_unverified':null);
       if(install) this.store.recordSandboxStop(checkRunId,'install',hosted.stop);
       if(check) this.store.recordSandboxStop(checkRunId,'check',hosted.stop);
-      const receipt={...(check||install),exit:hosted.exit,timedOut:hosted.timedOut,cancelled:hosted.cancelled};
-      const rawCombined=Buffer.concat([...(install?[Buffer.from('INSTALL\n'),install.bytes]:[]),...(check?[Buffer.from('\nCHECK\n'),check.bytes]:[])]);
-      const completedPhase=check||install,failed=completedPhase?.exit.code!==0||completedPhase?.timedOut||completedPhase?.cancelled;
+      const receipt={...(check||build||install),exit:hosted.exit,timedOut:hosted.timedOut,cancelled:hosted.cancelled};
+      const rawCombined=Buffer.concat([...(install?[Buffer.from('INSTALL\n'),install.bytes]:[]),...(build?[Buffer.from('\nBUILD\n'),build.bytes]:[]),...(check?[Buffer.from('\nCHECK\n'),check.bytes]:[])]);
+      const completedPhase=check||build||install,failed=completedPhase?.exit.code!==0||completedPhase?.timedOut||completedPhase?.cancelled;
       const maskedNote=failed?maskedOutputNote(masked.paths,rawCombined.toString('utf8')):'';
       const diagnostic=Buffer.from(redactSecrets(maskedNote).text);
       const clean=Buffer.from(redactSecrets(rawCombined.toString('utf8')).text);
@@ -1588,7 +1596,7 @@ export class Workspace {
       // label host hashes as observations of that copy's phase/post-run tree.
       const post={sha256:null,reason:'private_execution_copy_not_exported'},rawPost=null;
       const postDiff=preDiff,postDiffError=preDiffError;
-      const checkedDiff=postDiff?.sha256??null,phase=check?'check':install?'install':'not_started',inputSnap=checkInput||installInput||firstSnap;
+      const checkedDiff=postDiff?.sha256??null,phase=check?'check':build?'build':install?'install':'not_started',inputSnap=checkInput||installInput||firstSnap;
       let changed=null,installChanged=null,mutatedPaths=null;
       await timed(async()=>{
         changed=await treePathsChanged(dir,scratch,commonDir,baseTree,inputSnap.sha256);
@@ -1605,6 +1613,7 @@ export class Workspace {
       const evidence=redactOutput(this.buildEvidence({...evidenceArgs,detailArtifact,detailTruncated}));
       evidence.host_budget={dependencies:hosted.dependencies,limits:hosted.budgets,usage:hosted.usage,usage_complete:hosted.usage_complete,error:blocker,stop:hosted.stop};
       evidence.execution_storage='private_tmpfs_copy_not_exported';
+      if(build) evidence.first_party_build={state:build.exit.code===0&&!hosted.error?'rebuilt':'failed',reuse:'not_attempted',stop:build.stop};
       evidence.claims.source_observation='Host candidate observed before copying. Install/check mutations in the private execution copy are not exported or hashed by this receipt.';
       evidence.observed+=' Execution used a private tmpfs copy; phase and post-run hashes of that copy are unavailable.';
       const result={id:checkRunId,check_run_id:checkRunId,status:blocker?'failed':'completed',...(blocker?{blocker,error:blocker}:{}),request_id:requestId,claim_id:claimId,check_id:checkId,test_paths:evidence.test_paths,
@@ -1891,7 +1900,12 @@ export class Workspace {
     const budgets=parseHostBudget(spec.host_budget);
     budgets.wall_ms=Math.min(budgets.wall_ms,spec.timeout_ms??budgets.wall_ms);
     budgets.output_bytes=Math.min(budgets.output_bytes,spec.output_bytes??budgets.output_bytes);
-    return runHostBudget({dir,budgets,...(checkRunId?{checkRunId,receiptDir:path.join(root,'host-receipts')}:{}),maskPaths:spec.maskPaths,sourceExemptions:spec.sourceExemptions,
+    if(spec.first_party_build) {
+      const fresh=hostCheckAuthorization(repo,checkId,expectedSpec,this.store.get(requestId).assignment);
+      if(fresh.refusal||JSON.stringify(fresh.spec?.first_party_build)!==JSON.stringify(spec.first_party_build))
+        throw new Error('first_party_build_authority_changed');
+    }
+    return runHostBudget({dir,budgets,...(checkRunId?{checkRunId,receiptDir:path.join(root,'host-receipts')}:{}),firstPartyBuild:spec.first_party_build,maskPaths:spec.maskPaths,sourceExemptions:spec.sourceExemptions,
       phases:[...(spec.install_argv?[{name:'install',argv:spec.install_argv}]:[]),{name:'check',argv:command}],
       cancelled:cancelled??(()=>this.store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(requestId)?.status!=='claimed')});
   }
@@ -1942,6 +1956,9 @@ export class Workspace {
     const active=this.materializationInFlight??=new Set();
     if(active.has(requestId)||active.size>=2) return null;
     active.add(requestId);
+    const name='candidate-'+randomUUID().replaceAll('-','');
+    const building=this.materializingCandidateNames??=new Set();
+    building.add(name);
     return new Promise(resolve=>setImmediate(resolve)).then(async()=>{
       const row=this.store.db.prepare(`SELECT r.claim_id,r.workspace_evidence,rr.body,c.epoch,w.path
         FROM reports r JOIN assignments a USING(request_id)
@@ -1960,7 +1977,7 @@ export class Workspace {
         stored.row.origin_claim_id!==row.claim_id||stored.row.origin_epoch!==row.epoch||
         stored.row.sha256!==sealedPatch.sha256||stored.bytes.length!==sealedPatch.size) return null;
       fs.mkdirSync(materializedCandidates,{recursive:true,mode:0o700});
-      const result=await run({root:materializedCandidates,mirror,workerWorkspace:row.path,
+      const result=await run({root:materializedCandidates,mirror,workerWorkspace:row.path,directory_name:name,
         request_id:requestId,report_id:reportId,base_sha:baseSha,patch_sha256:sealedPatch.sha256,patch:stored.bytes});
       const binding=bindFinishMaterialization({request_id:requestId,report_id:reportId,claim_id:row.claim_id,epoch:row.epoch,
         base_sha:baseSha,patch_sha256:sealedPatch.sha256,...result},
@@ -1979,7 +1996,7 @@ export class Workspace {
         if(result?.candidate&&(!updated||binding?.candidate?.state!=='materialized'))
           removeDelegatedCandidate(materializedCandidates,result.candidate);
       }
-    }).finally(()=>active.delete(requestId));
+    }).finally(()=>{ building.delete(name);active.delete(requestId); });
   }
 
   snapshotInTransaction(requestId,claimId,subject,worker,onRollback) {
