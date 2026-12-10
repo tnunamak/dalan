@@ -544,5 +544,7 @@
   "node --test scripts/whole-repo-read-scope-test.mjs",
   "node --test src/claim-denial-clause-regression.test.mjs",
   "node --test src/flexible-pull-capacity.test.mjs",
-  "node --test src/requester-transport-receipt.test.mjs"
+  "node --test src/requester-transport-receipt.test.mjs",
+  "node --test scripts/delegated-result-fields-test.mjs",
+  "node --test scripts/delegated-result-transaction-test.mjs"
 ]

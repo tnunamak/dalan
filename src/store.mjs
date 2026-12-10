@@ -39,6 +39,7 @@ import {answerProtocolQuestion,cancelProtocolJob} from './protocol-owner-mutatio
 import {defineProtocolRetentionInTransaction,assertProtocolAvailable as checkProtocolAvailable} from './protocol-retention.mjs';
 import {migrateProtocolDelivery} from './protocol-delivery-driver.mjs';
 import {migrateProtocolStopObserver} from './protocol-stop-observer.mjs';
+import { migrateDelegatedResults, recordDelegatedResult, readDelegatedResult } from './delegated-results-store.mjs';
 import {destinationVersion,validT3ThreadId} from './destinations/index.mjs';
 
 function deliveryColumns(value) {
@@ -82,7 +83,7 @@ function waiterOwnerGone(attemptId) {
   return !!(owner.boot&&owner.start&&current.boot&&current.start&&(owner.boot!==current.boot||owner.start!==current.start));
 }
 
-const SUPPORTED_SCHEMA_VERSION = 78;
+const SUPPORTED_SCHEMA_VERSION = 79;
 const ADMISSION_RESERVATION_MS = 15_000;
 const monotonicMs=()=>Number(process.hrtime.bigint())/1e6;
 function systemBootId() {
@@ -1196,6 +1197,7 @@ export class Store {
             UPDATE assignments SET reserve_hold=1 WHERE status='queued' AND caller_waiting=1;`);
         this.db.exec('PRAGMA user_version=78;');
       }
+      if(version<79) { migrateDelegatedResults(this.db); this.db.exec('PRAGMA user_version=79;'); }
       // The lifecycle type list grows without a schema step of its own (work_started joined after 72). A table built
       // before a type was added rejects every write of it, so widen it on every open; a current table is left as it is.
       addControlColumns(this.db);
@@ -3251,8 +3253,12 @@ export class Store {
       ? "The worker's execution-risk check stopped it from working on this repository. The job was not re-run."
       : "The worker's provider refused this job. It was not re-run.";
     if(report?.outcome==='blocked') report.blocked_reason=blockedReportReason(report.summary);
-    // Everything in a report is the worker's own statement. Only a check row carries bridge_verified, and only when the bridge ran it.
+    // Existing report prose is the worker's statement; delegated facts below are generated separately by the bridge.
     if(report) { report.trust=TRUST.worker; Object.assign(report,Store.resultAuthority(!!report.late)); }
+    if(report) {
+      const delegated = readDelegatedResult(this.db,report.receipt_id);
+      if(delegated) report.delegated_result = delegated;
+    }
     const lateRow=this.db.prepare('SELECT summary,truncated,full_sha256,created_at FROM late_evidence WHERE request_id=? ORDER BY created_at LIMIT 1').get(id);
     const late_evidence=lateRow?{...lateRow,truncated:!!lateRow.truncated}:null;
     const progress=this.db.prepare(`SELECT p.note,p.created_at,p.worker,m.message_id
@@ -4591,7 +4597,10 @@ export class Store {
     this.db.prepare("UPDATE watches SET state='suppressed',updated_at=? WHERE request_id=? AND state IN ('armed','fired')").run(this.stamp(),id);
     this.db.prepare("UPDATE notifications SET state='suppressed',last_error='result superseded watch' WHERE request_id=? AND kind='watch' AND state IN ('pending','failed')").run(id);
     this.suppressFinishedQuestions(id);
-    this.db.prepare('INSERT INTO notifications(id,kind,request_id,created_at) VALUES(?,?,?,?)').run(`evt_${randomUUID()}`,this.deliveryKind(id,'t3'),id,this.stamp());
+    const notificationId=`evt_${randomUUID()}`;
+    this.db.prepare('INSERT INTO notifications(id,kind,request_id,created_at) VALUES(?,?,?,?)').run(notificationId,this.deliveryKind(id,'t3'),id,this.stamp());
+    recordDelegatedResult(this.db,{requestId:id,receipt,notificationId,at:iso(recordedAt),outcome,
+      reason:blockedReportReason(summary),implementation:a.execution_scope==='implementation',evidence});
     this.laneFreed();
     return {...(completionWarning?{completion_warning:completionWarning}:{}),receipt_id:receipt,request_id:id,duplicate:false,late:false,...Store.resultAuthority(false),...this.nextQueued(this.freeLanes(claim.subject,claim.worker),id,worker)};
   }

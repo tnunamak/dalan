@@ -151,7 +151,7 @@ for (const active of [true, 'absent', null]) {
     assert.notEqual(store.admissionAnswer('dot','read-only','normal').worker_state,'break');
     const legacyOpen=store.db.prepare('SELECT id FROM worker_breaks WHERE until IS NULL').get();
     assert.equal(legacyOpen,undefined,'older bridge query cannot mistake the sibling hold for a primary hold');
-    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,78);
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,79);
     store.setBreak('primary new hold');
     store.recordWorkerCall('secondary-fixture','list_pending','lark');
     assert.equal(store.holdingBreak('lark'),null);
