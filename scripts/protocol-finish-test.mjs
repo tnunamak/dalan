@@ -27,6 +27,8 @@ function snapshot(id) {
   const q=(sql)=>store.db.prepare(sql).all(id);
   return JSON.stringify({revision:store.protocolRevision(id),facts:store.protocolFacts(id),
     reports:q('SELECT * FROM reports WHERE request_id=?'),
+    delegated:q('SELECT * FROM delegated_results WHERE request_id=?'),
+    obligations:q('SELECT * FROM delegated_result_obligations WHERE request_id=?'),
     bindings:q('SELECT * FROM immutable_result_bindings WHERE job=?'),
     receipts:q('SELECT * FROM claim_command_receipts WHERE job=? ORDER BY command_key'),
     lifecycle:q('SELECT * FROM lifecycle_events WHERE request_id=? ORDER BY rowid'),
@@ -60,6 +62,10 @@ try {
   assert.equal(receipt.revision,ctx.revision+1);assert.equal(receipt.result_authority,true);
   assert.equal(receipt.authority.compute_stopped,false);
   assert.equal(store.db.prepare('SELECT receipt_id FROM reports WHERE request_id=?').get(id).receipt_id,receipt.receipt_id);
+  const delegation=store.get(id).report.delegated_result;
+  assert.equal(delegation.verification.state,'not_run');
+  assert.equal(delegation.landing.state,'not_requested');
+  assert.deepEqual(delegation.obligations.map(o=>[o.kind,o.state]),[['delivery','open']]);
   assert.equal(JSON.parse(store.db.prepare('SELECT receipt FROM immutable_result_bindings WHERE job=?').get(id).receipt).receipt_id,receipt.receipt_id);
   assert.equal(store.protocolFacts(id).filter(x=>x.type==='finished').length,1);
   assert.equal(store.protocolFacts(id).at(-1).state,'finished');
@@ -68,6 +74,8 @@ try {
   store.db.close();store=open();
   assert.deepEqual(finish(id,c,ctx),receipt);assert.equal(snapshot(id),after);
   unchanged(id,()=>finish(id,c,ctx,body+' '),/command_conflict/);
+  unchanged(id,()=>finish(id,c,ctx,body,'blocked'),/command_conflict/);
+  assert.deepEqual(store.get(id).report.delegated_result,delegation);
   unchanged(id,()=>finish(id,c,{...ctx,args:{artifact_ids:['art_changed123']}}),/command_conflict/);
   unchanged(id,()=>finish(id,c,{...ctx,key:'new-finish'}),/original_finish_key_required/);
   unchanged(id,()=>finish(id,c,{...ctx,epoch:c.epoch+1}),/stale_authority/);

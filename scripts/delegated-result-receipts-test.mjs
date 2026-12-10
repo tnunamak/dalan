@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
@@ -10,7 +10,7 @@ import { Workspace } from '../src/workspace.mjs';
 import { gitEnv } from '../src/git-env.mjs';
 import { verifyMaterializedCandidate } from '../src/delegated-candidate-verifier.mjs';
 import { createFirstPartyBuildCache } from '../src/delegated-build-output-cache.mjs';
-import { FINISH_MATERIALIZATION, materializeDelegatedCandidate, materializeDelegatedCandidateInWorker, recheckDelegatedCandidate, removeDelegatedCandidate } from '../src/delegated-materialized-candidate.mjs';
+import { FINISH_MATERIALIZATION, materializeDelegatedCandidate, materializeDelegatedCandidateInWorker, recheckDelegatedCandidate, removeDelegatedCandidate, sweepDelegatedCandidateOrphans } from '../src/delegated-materialized-candidate.mjs';
 import { readPrivateMaterializedCandidate } from '../src/delegated-results-store.mjs';
 
 const subject='fixture-subject', worker='dot', sha='a'.repeat(64), lock='b'.repeat(64);
@@ -235,7 +235,7 @@ test('an invalid patch leaves no materialized directory and provides a bounded r
 });
 
 for(const scenario of ['exact','unappliable','changed']) {
-  test(`finish stores the candidate result atomically (${scenario})`,t=>{
+  test(`finish stores the candidate result atomically (${scenario})`,async t=>{
     const {root,request,expectedTree,workerWorkspace}=materializationFixture(t);
     const {store}=fixture(t), id='materialized-finish';
     const claim=start(store,id), report_id=`report_${randomUUID()}`;
@@ -268,6 +268,22 @@ for(const scenario of ['exact','unappliable','changed']) {
       const saved=readPrivateMaterializedCandidate(store.db,id);
       assert.equal(saved.artifact_id,ready.artifact_id);
       assert.equal(saved.materialized_path,prepared.candidate.materialized_path);
+      const crashed=join(root,'candidate-crash'), active=join(root,'candidate-active');
+      const unrelated=join(root,'other'), link=join(root,'candidate-link');
+      for(const dir of [crashed,active,unrelated]) {
+        mkdirSync(dir,{mode:0o700});
+        writeFileSync(join(dir,'partial'),'left behind');
+      }
+      symlinkSync(workerWorkspace,link,'dir');
+      const building=new Set(['candidate-active']);
+      assert.equal(await sweepDelegatedCandidateOrphans(root,store.db,building),1);
+      assert.equal(existsSync(crashed),false);
+      for(const dir of [active,unrelated,link,saved.materialized_path]) assert.ok(existsSync(dir),dir);
+      building.clear();
+      assert.equal(await sweepDelegatedCandidateOrphans(root,store.db,building),1);
+      assert.equal(existsSync(active),false);
+      assert.ok(existsSync(saved.materialized_path));
+      assert.equal(readFileSync(join(workerWorkspace,'example.txt'),'utf8'),'worker\n');
       assert.equal(removeDelegatedCandidate(root,saved),true);
       assert.equal(readFileSync(join(workerWorkspace,'example.txt'),'utf8'),'worker\n');
     } else {
@@ -279,10 +295,11 @@ for(const scenario of ['exact','unappliable','changed']) {
 
 test('background materialization takes a sealed fixture snapshot off the finish event loop',async t=>{
   const {root,request}=materializationFixture(t);
-  const pending=materializeDelegatedCandidateInWorker(request);
+  const pending=materializeDelegatedCandidateInWorker({...request,directory_name:'candidate-reserved'});
   assert.ok(pending instanceof Promise);
   const {candidate,reason}=await pending;
   assert.equal(reason,null);
+  assert.equal(candidate.materialized_path,join(root,'candidate-reserved'));
   assert.equal(readFileSync(join(candidate.materialized_path,'example.txt'),'utf8'),'after\n');
   assert.equal(recheckDelegatedCandidate(root,candidate).ok,true);
 });
