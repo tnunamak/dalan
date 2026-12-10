@@ -768,6 +768,18 @@ export function artifactSecretRule(bytes) {
   catch(error){return archiveRefusal(error.archiveReason??'invalid_archive');}
 }
 
+export function publicChallengeParameterValue(name,value) {
+  if(typeof value!=='string'||/[\r\n]/.test(value)) return false;
+  if(/^resource_metadata=$/i.test(name)) {
+    if(/\s/.test(value)) return false;
+    try {
+      const url=new URL(value);
+      return ['http:','https:'].includes(url.protocol)&&Boolean(url.hostname)&&!url.username&&!url.password;
+    } catch { return false; }
+  }
+  return /^error_description=$/i.test(name)&&!(/^[A-Za-z0-9_.~+\/=-]{32,}$/.test(value));
+}
+
 function artifactTextRule(bytes) {
   const text=bytes.toString('utf8');
   if(knownPattern&&text.search(knownPattern)!==-1) return 'registered_credential';
@@ -779,7 +791,11 @@ function artifactTextRule(bytes) {
     const prefix=text.slice(Math.max(0,match.index-48),match.index);
     const publicName=/^(?:resource_metadata|error_description)=$/i.test(match[2]);
     const inChallenge=/(?:^|[,{; \t\n])['"]?www-authenticate['"]?\s*:\s*['"]?$/i.test(prefix);
-    if(publicName&&inChallenge&&text[match.index+match[0].length]==='"') continue;
+    const opening=match.index+match[0].length;
+    if(publicName&&inChallenge&&text[opening]==='"') {
+      const end=text.indexOf('"',opening+1);
+      if(end!==-1&&publicChallengeParameterValue(match[2],text.slice(opening+1,end))) continue;
+    }
     return 'bearer_credential';
   }
   if(text.search(basicText)!==-1) return 'basic_credential';
