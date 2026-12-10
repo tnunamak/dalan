@@ -1,6 +1,6 @@
 import {recordSubmitAdmission,setupAdmissionAccuracy} from './admission-accuracy.mjs';
 import {blockedReportReason,checkBlockedReportReason,checkFinishResult} from './finish-result.mjs';
-import {implementationGuidance,implementationCompletionWarning} from './implementation-patch-guidance.mjs';
+import {implementationGuidance,implementationCompletionWarning,repositoryReadJob,REPOSITORY_READ_GUIDANCE} from './implementation-patch-guidance.mjs';
 import {starvationSchema} from './worker-starvation.mjs';
 import {collectWorkTiming,summarizeWorkTiming} from './work-timing.mjs';
 import {workerPushStatus} from './worker-push-status.mjs';
@@ -3641,7 +3641,29 @@ export class Store {
     const base=this.workers.workers.get(worker)?.guidance==='resume'?`${workerGuidance} ${resumeNudge(this.resumeIdleMs()||defaultResumeIdleMs)}`:workerGuidance;
     const gap=this.workerClaimGapMs(worker)?`${base} Work this claim and report it before you claim another.`:base;
     const heartbeat=this.workerHeartbeatMs(worker);
-    return implementationGuidance(heartbeat===null?gap:`${gap} Call progress with a short note at least every ${heartbeat/1000} seconds while you work, even when nothing changed.`,assignment);
+    return implementationGuidance(heartbeat===null?gap:`${gap} Call progress with a short note at least every ${heartbeat/1000} seconds while you work, even when nothing changed.`,assignment,
+      {workspaceReads:this.workspaceReadsAvailable(worker,assignment?.request_id)});
+  }
+  // Set by the server, which alone knows whether workspace tools are enabled for a worker. Without it, no guidance
+  // or finish check points a worker at tools it may not have.
+  workspaceReadsAvailable(worker,id) {
+    try { return typeof this.workspaceReads==='function'&&this.workspaceReads(worker,id)===true; } catch { return false; }
+  }
+  // A read-only repository job that ends blocked or refused without ever reading its workspace has no verdict:
+  // the worker most often stopped on its own clone. Once per claim, the bridge turns that finish back with the
+  // route that works. The marker is a bridge note, so the turn-back is durable and visible in owner_notes.
+  unreadRepositoryFinish(id,claim,outcome,worker,summary) {
+    if(outcome!=='blocked'&&outcome!==PROVIDER_REFUSAL) return null;
+    // Reading the workspace cannot change a scope denial, an unclear brief or a decision only the owner can make.
+    if(outcome==='blocked'&&['scope_denied','brief_unclear','needs_decision'].includes(blockedReportReason(summary))) return null;
+    if(claim.first_workspace_tool_at!=null||!this.workspaceReadsAvailable(worker,id)) return null;
+    const row=this.db.prepare('SELECT payload FROM assignments WHERE request_id=?').get(id);
+    if(!row||!repositoryReadJob(JSON.parse(row.payload))) return null;
+    const noteId=`note_bridge_unread_${claim.claim_id}`;
+    if(this.db.prepare('SELECT 1 FROM owner_notes WHERE id=?').get(noteId)) return null;
+    const text=`Finish not stored: this job has no verdict and its workspace was never read. ${REPOSITORY_READ_GUIDANCE} Then finish again. If the workspace tools also fail, finish blocked with their error.`;
+    this.db.prepare('INSERT INTO owner_notes(id,request_id,at,text) VALUES(?,?,?,?)').run(noteId,id,this.stamp(),text);
+    return {request_id:id,status:'claimed',terminal:false,deferred:true,guidance:text};
   }
   claimGapRemainingMs(id,subject,worker,active) {
     const gap=this.workerClaimGapMs(worker);
@@ -4546,6 +4568,8 @@ export class Store {
       if(unseenNotes.length) return {request_id:id,status:'claimed',terminal:false,deferred:true,owner_notes:unseenNotes,
         guidance:'New owner notes arrived. Read the assignment, consider the notes, then finish again.'};
     }
+    const unread=this.unreadRepositoryFinish(id,claim,outcome,worker,summary);
+    if(unread) return unread;
     checkBlockedReportReason(outcome,summary);
     if(captureEvidence) evidence=captureEvidence();
     const completionWarning=implementationCompletionWarning(a.execution_scope,outcome,evidence);

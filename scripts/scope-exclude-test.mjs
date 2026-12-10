@@ -380,9 +380,20 @@ assert.throws(() => validateSubmission(task(['codex-rs']), { scanInput: scan }),
   const many = Array.from({ length: 201 }, (_, i) => `src/f${i}.ts`);
   assert.throws(() => validateSubmission(task(['docs'], { brief: `Review ${many.join(', ')}.` }), { scanInput: () => ({ files: ['docs/a.md', ...many], diffFiles: [], diff: '', symlinks: [] }) }), /scope growth limit/);
   const withDiff = diff => () => validateSubmission(task(['src'], { inputs: [{ github_repo: 'o/r', base_sha: 'a'.repeat(40), head_sha: 'b'.repeat(40) }] }), { scanInput: () => ({ files: ['src/ok.ts'], diffFiles: ['src/ok.ts'], diff, symlinks: [] }) });
-  assert.throws(withDiff('+const url = "postgres://admin:' + 'hunter2pw' + '@database.example.test:5432/app";'), /hard sensitive patch content/);
+  assert.throws(withDiff('+const url = "postgres://admin:' + 'hunter2pw' + '@database.acme-corp.io:5432/app";'), /hard sensitive patch content/);
+  // RFC 2606 and RFC 6761 reserved hosts are fixtures: a password URL on one is not a secret.
+  for(const host of ['example.test','api.example','x.invalid','db.localhost','example.com'])
+    assert.doesNotThrow(withDiff('-    `https://user:' + 'pw@' + host + '/profile`,'),host);
+  assert.throws(withDiff('+const url = "https://user:' + 'pw' + '@evil.test.com/x";'), /hard sensitive patch content/);
+  // The reserved name must end the host: a later @, _ or label still names a real host and is refused.
+  for(const host of ['foo.test@evil.com','foo.test_evil.com','localhost@evil.com','x.test:443@evil.com','x.test;@evil.com','x.test,@evil.com','localhost:443@evil.com','x.test\t@evil.com','localhost\n@evil.com','localhost.evil.com','db.evil.com','example.com.evil.com','127.0.0.1.evil.com','host.docker.internal.evil.com','localhost-evil.com','db-prod.acme.com'])
+    assert.throws(withDiff('+const url = "https://u:' + 'pw@' + host + '/x";'), /hard sensitive patch content/, host);
+  assert.doesNotThrow(withDiff('+const url = "https://u:' + 'pw@foo.test./x";'));
   assert.throws(withDiff('+const slack = "' + 'xoxb-' + '123456789012-abcdefghij";'), /hard sensitive patch content/);
-  assert.doesNotThrow(withDiff('+const url = "postgres://postgres:postgres@localhost:5432/test";')); }
+  assert.doesNotThrow(withDiff('+const url = "postgres://postgres:postgres@localhost:5432/test";'));
+  // Single-label local service names (compose style) stay exempt; a dotted suffix does not.
+  for(const host of ['postgres-db:5432','redis_1','localhost.:8080','db'])
+    assert.doesNotThrow(withDiff('+const url = "postgres://u:' + 'pw@' + host + '/x";'), host); }
 // with it, the sensitive files leave the scope and the rest stays
 const warnings = [], out = validateSubmission(task(['codex-rs']), { scanInput: scan, excludeSensitive: true, warnings });
 assert.deepEqual(out.scope_paths, ['codex-rs/app-server', 'codex-rs/core/src']);
@@ -646,4 +657,52 @@ try {
   // a well-formed hunk's code passes, including an npm specifier and a soft-looking property chain
   assert.doesNotThrow(() => validateSubmission(brief(`${D}@@ -1,2 +1,2 @@ fn()\n-import x from "@org/pkg/signing";\n+const a = input.auth; fetch("/me");\n ctx\n-- \n2.47.0`), { scanInput: files })); }
 console.log('PASS inlined diffs: content and hunk context are code; header paths keep scope checks; a path-shaped hard sensitive name refuses; symlinks drop under excludeSensitive');
+// A secret in the pinned change names its file, line and rule. A read-only job with --exclude-sensitive leaves
+// that file out and reviews the rest; an implementation job, or one without the flag, still refuses.
+{
+  const pw='hunter2' + 'pass';
+  const diff=['diff --git a/src/a.ts b/src/a.ts','--- a/src/a.ts','+++ b/src/a.ts','@@ -10,3 +10,3 @@',' keep',
+    '-const u = "https://bob:' + pw + '@api.acme.io/v1";','+const u = process.env.U;',' tail',
+    'diff --git a/src/b c.ts b/src/b c.ts','--- a/src/b c.ts','+++ b/src/b c.ts','@@ -1,1 +1,2 @@',' a','+export const ok = 1;',''].join('\n');
+  const files=['src/a.ts','src/b c.ts','src/d.ts'];
+  const job=(extra={})=>task(['src'],{inputs:[{github_repo:'o/r',base_sha:'a'.repeat(40),head_sha:'b'.repeat(40)}],...extra});
+  const scanDiff=()=>({files,diffFiles:['src/a.ts','src/b c.ts'],diff,symlinks:[]});
+  assert.throws(()=>validateSubmission(job(),{scanInput:scanDiff}),
+    error=>error.message==='hard sensitive patch content exclusion: src/a.ts (removed line 11, rule password_url)'&&!error.message.includes(pw));
+  const reviewed=validateSubmission(job(),{scanInput:scanDiff,excludeSensitive:true});
+  assert.deepEqual(reviewed.scope_excluded.map(d=>d.path),['src/a.ts']);
+  assert.match(reviewed.scope_excluded[0].reason,/^secret content in this change \(removed line 11, rule password_url\)$/);
+  assert.ok(!reviewed.scope_paths.includes('src/a.ts')&&reviewed.scope_paths.includes('src/d.ts'),JSON.stringify(reviewed.scope_paths));
+  assert.throws(()=>validateSubmission(job({execution_scope:'implementation'}),{scanInput:scanDiff,excludeSensitive:true}),/hard sensitive patch content exclusion: src\/a\.ts/);
+  // A secret in the brief names the field, line and rule, never the value.
+  assert.throws(()=>validateSubmission(task(['src'],{brief:'Review src.\nUse https://bob:' + pw + '@api.acme.io/v1 to log in.'}),{scanInput:()=>({files,diffFiles:[],diff:'',symlinks:[]})}),
+    error=>error.message==='hard sensitive content exclusion: brief (line 2, rule password_url)');
+  const {withoutExcludedSections}=await import('../src/workspace.mjs');
+  const omissions=[];
+  const shown=withoutExcludedSections(diff,reviewed.scope_excluded,omissions,['src/a.ts','src/b c.ts']);
+  assert.ok(!shown.withheld&&!shown.text.includes(pw)&&!shown.text.includes('src/a.ts')&&shown.text.includes('+export const ok = 1;'),shown.text);
+  assert.deepEqual(omissions,[{path:'src/a.ts',size:null,reason:'excluded'}]);
+  assert.deepEqual(withoutExcludedSections(diff,[],[]),{text:diff,withheld:false});
+  // Only an exact header or ---/+++ line drops a section: a look-alike path is shown, a quoted one is found.
+  const section=(a,b)=>[`diff --git ${a} ${b}`,`--- ${a}`,`+++ ${b}`,'@@ -1 +1 @@','-x','+y',''].join('\n');
+  const lookalike=section('a/a b/c.txt','b/a b/c.txt')+section('a/x y','b/x y');
+  assert.deepEqual(withoutExcludedSections(lookalike,[{path:'c.txt'},{path:'x'}],[],['a b/c.txt','x y']),{text:lookalike,withheld:false});
+  const quoted=section('"a/caf\\303\\251.txt"','"b/caf\\303\\251.txt"')+section('a/keep.txt','b/keep.txt');
+  const cut=withoutExcludedSections(quoted,[{path:'café.txt'}],[],['café.txt','keep.txt']);
+  assert.ok(!cut.withheld&&!cut.text.includes('caf')&&cut.text.includes('keep.txt'),cut.text);
+  // A file below an excluded directory is dropped too, and one that cannot be found withholds the diff.
+  const nested=section('a/secrets/key.txt','b/secrets/key.txt')+section('a/keep.txt','b/keep.txt');
+  const underDir=withoutExcludedSections(nested,[{path:'secrets'}],[],['secrets/key.txt','keep.txt']);
+  assert.ok(!underDir.withheld&&!underDir.text.includes('secrets/')&&underDir.text.includes('keep.txt'),underDir.text);
+  assert.equal(withoutExcludedSections(section('a/keep.txt','b/keep.txt'),[{path:'secrets'}],[],['secrets/key.txt','keep.txt']).withheld,true);
+  // A case or NFC alias of an excluded name is dropped, as read_file refuses it.
+  const alias=section('a/docs/PRIVATE-NOTE.TXT','b/docs/PRIVATE-NOTE.TXT')+section('a/keep.txt','b/keep.txt');
+  const aliased=withoutExcludedSections(alias,[{path:'docs/private-note.txt'}],[],['docs/PRIVATE-NOTE.TXT','keep.txt']);
+  assert.ok(!aliased.withheld&&!aliased.text.includes('PRIVATE')&&aliased.text.includes('keep.txt'),aliased.text);
+  const decomposed='cafe\u0301.txt';
+  assert.equal(withoutExcludedSections(section('a/'+decomposed,'b/'+decomposed),[{path:'caf\u00e9.txt'}],[],[decomposed]).text,'');
+  // An excluded file that changed but cannot be found withholds the whole shown diff.
+  assert.equal(withoutExcludedSections(section('a/keep.txt','b/keep.txt'),[{path:'gone.txt'}],[],['gone.txt','keep.txt']).withheld,true);
+  console.log('PASS secret in a change: named by file, line and rule; --exclude-sensitive drops the file from a read-only job');
+}
 console.log('PASS scope exclude test');

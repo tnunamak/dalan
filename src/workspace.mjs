@@ -547,6 +547,54 @@ export function sensitiveMasks(dir,repo,copyDir) {
   if(maskedPaths.length>MASK_LIMIT) throw new Error(`sensitive_mask_limit: ${maskedPaths.length} sensitive files in the checkout (limit ${MASK_LIMIT}); a check cannot be confined around that many`);
   return {paths:maskedPaths,sourceExemptions,policyError:policy.error};
 }
+// A path as git writes it in a diff header, read back: C-quoted names are decoded.
+function gitPathRead(text) {
+  if(!text.startsWith('"')) return text;
+  const named={a:7,b:8,t:9,n:10,v:11,f:12,r:13,'"':0x22,'\\':0x5c},bytes=[];
+  for(let i=1;i<text.length-1;i++) {
+    if(text[i]!=='\\') {bytes.push(...Buffer.from(text[i],'utf8'));continue;}
+    const next=text[++i];
+    if(/[0-7]/.test(next)) {bytes.push(parseInt(text.slice(i,i+3),8));i+=2;}
+    else bytes.push(named[next]??next.charCodeAt(0));
+  }
+  return Buffer.from(bytes).toString('utf8');
+}
+// The paths one diff section names: its ---/+++ lines, and its header when both sides spell the same path.
+function sectionPaths(lines) {
+  const found=new Set(),strip=(side,value)=>{const path=gitPathRead(value);if(path.startsWith(side))found.add(path.slice(side.length));};
+  for(const line of lines) {
+    if(line.startsWith('--- ')&&line!=='--- /dev/null') strip('a/',line.slice(4));
+    if(line.startsWith('+++ ')&&line!=='+++ /dev/null') strip('b/',line.slice(4));
+  }
+  const rest=lines[0].slice('diff --git '.length);
+  const quoted=/^("(?:[^"\\]|\\.)*") ("(?:[^"\\]|\\.)*")$/.exec(rest);
+  if(quoted) {strip('a/',quoted[1]);strip('b/',quoted[2]);}
+  else if(rest.length%2===1) {
+    const half=(rest.length-1)/2,left=rest.slice(0,half),right=rest.slice(half+1);
+    if(rest[half]===' '&&left.startsWith('a/')&&right.startsWith('b/')&&left.slice(2)===right.slice(2)) found.add(left.slice(2));
+  }
+  return found;
+}
+// Drop each file section that names an excluded path or a file below an excluded directory, naming it in
+// omissions. Only the shown text changes; the patch and its digest stay whole for the owner. A changed file under
+// an exclusion whose section cannot be found withholds the whole shown diff, so an exclusion never leaks by a spelling.
+export function withoutExcludedSections(patch,excluded,omissions,changed=[]) {
+  // The same canonical comparison as read_file's exclusion, so a case or NFC alias of an excluded name is caught too.
+  const roots=new Set((excluded??[]).map(entry=>entry?.path).filter(file=>typeof file==='string').map(canonicalPath));
+  if(!roots.size||!patch) return {text:patch,withheld:false};
+  const isExcluded=file=>isExcludedPath(file,roots);
+  let text='';const dropped=new Set();
+  for(const section of patch.split(/^(?=diff --git )/m)) {
+    if(!section.startsWith('diff --git ')) {text+=section;continue;}
+    const lines=section.split('\n'),body=lines.findIndex((line,i)=>i>0&&/^(?:@@ |GIT binary patch$|Binary files )/.test(line));
+    const paths=[...sectionPaths(lines.slice(0,body<0?lines.length:body))];
+    const hit=paths.find(isExcluded);
+    if(hit===undefined) {text+=section;continue;}
+    for(const path of paths) dropped.add(canonicalPath(path));
+    omissions.push({path:hit,size:null,reason:'excluded'});
+  }
+  return {text,withheld:changed.some(file=>isExcluded(file)&&!dropped.has(canonicalPath(file)))};
+}
 // Excluded implementation files never enter the runner's source tree. Skip-worktree
 // keeps these deliberate omissions out of the worker's patch without reading blobs.
 export function withholdExcludedPaths(dir,assignment) {
@@ -1817,14 +1865,20 @@ export class Workspace {
       return {...check,id:check.check_run_id,applies_to_current_diff:matches,matches_current_diff:matches};
     });
     const checks_skipped=this.store.db.prepare("SELECT reason,at FROM lifecycle_events WHERE request_id=? AND claim_id=? AND type='check_skipped' ORDER BY id").all(requestId,claimId).map(({reason,at})=>({reason:redactOutput(String(reason).replace(/^check_id=[^;]*;/,'')).slice(0,200),at}));
-    let display=redactSecrets(diff.patch).text;
-    if(/^GIT binary patch$/m.test(diff.patch)) display='[binary diff withheld; owner patch required]';
+    // A read-only job's excluded files stay out of the diff it is shown, as read_file keeps them out of reach.
+    const shown=a.assignment.execution_scope==='implementation'?{text:diff.patch,withheld:false}:withoutExcludedSections(diff.patch,a.assignment.scope_excluded,diff.omissions,diff.paths);
+    let display=redactSecrets(shown.text).text;
+    if(/^GIT binary patch$/m.test(shown.text)) display='[binary diff withheld; owner patch required]';
+    if(shown.withheld) display='[diff withheld: an excluded file could not be separated from it; owner patch required]';
     if(diff.patch) {
       // Ordinary hunks may start inside a PEM body. Inspect complete tracked context
       // before displaying any hunk; the owner-only patch and its digest stay intact.
       try {
         const full=git(['-C',dir,'diff','--no-ext-diff','--no-textconv','--unified=2147483647',this.diffFilter(a.assignment)?'HEAD':input.base_sha]);
-        if(privateKeyHeader.test(full)) display='[redacted secret: diff contains private key material; owner patch required]';
+        // A read-only job's excluded files are never shown, so only the sections it may see are scanned.
+        const scanned=a.assignment.execution_scope==='implementation'?{text:full,withheld:false}:withoutExcludedSections(full,a.assignment.scope_excluded,[],diff.paths);
+        if(scanned.withheld) display='[diff withheld: an excluded file could not be separated from it; owner patch required]';
+        else if(privateKeyHeader.test(scanned.text)) display='[redacted secret: diff contains private key material; owner patch required]';
       } catch { display='[diff preview unavailable: complete secret scan failed]'; }
     }
     return redactOutput({base_sha:input.base_sha,head_sha:input.head_sha||null,execution:a.execution,...(checks.some(c=>c.evidence)?{not_identified:NOT_IDENTIFIED}:{}),output_redaction_version:1,diff_sha256:diff.sha256,...(diffError?{diff_unavailable:diffError}:{}),diff_bytes:diff.bytes,diff_omissions:diff.omissions.slice(0,CHANGED_PATHS_SHOWN),diff_omissions_total:diff.omissions.length,diff_preview:display.slice(0,32768),diff_preview_applicable:false,...this.availableChecksResponse(a.assignment,dir,a.execution),checks,checks_skipped,artifacts});

@@ -464,6 +464,7 @@ const SECRET_TEXT=()=>[
   JSON.stringify({a:'Bearer',b:OP}),JSON.stringify(['Bearer',OP]),JSON.stringify(['password=',OP]),
   ...pemBodies().map(p=>p.noBegin),
 ];
+const FIXTURE_HOST=/@[a-z0-9.-]+\.(?:invalid|test|example|localhost)\//;
 const MEDIUM=text=>/^(?:Bearer |api_key=|password: |\{"access_token"|cookie: )/.test(text);
 const SECRET_STRUCTURED=()=>[{access_token:OP},{a:'Bearer',b:OP},['Bearer',OP],['password=',OP],{x:['Bearer',OP]}];
 const leakOf=value=>{
@@ -499,13 +500,15 @@ test('model: normal text passes every sink unchanged and is admitted',() => {
 test('model: secret inputs are masked by every sink and refused at intake',() => {
   registerSecret(KNOWN);
   const failures=[];
-  for(const text of SECRET_TEXT()) {
+  for(const text of [...SECRET_TEXT(),'https://user:' + OP + '@host.acme-corp.io/']) {
     const leak=leakOf(text);
     for(const [name,sink] of Object.entries(TEXT_SINKS)) if(JSON.stringify(sink(text)).includes(leak)) failures.push(`${name} leaks ${text.slice(0,60)}`);
     // Intake refuses known values and strong formats; it warns on labelled (medium-precision) values. A credential
     // split across JSON siblings is a sink concern.
     if(text.startsWith('{"a"')||text.startsWith('["')) continue;
     if(MEDIUM(text)) {if(hasSecretContent({brief:text})||!redaction.hasCredentialHints({brief:text})) failures.push(`intake does not warn-only on ${text.slice(0,60)}`);}
+    // A password URL on an RFC 2606 or RFC 6761 reserved host is a fixture: intake admits it; the sinks above still mask it.
+    else if(FIXTURE_HOST.test(text)) {if(hasSecretContent({brief:text})) failures.push(`intake refuses fixture ${text.slice(0,60)}`);}
     else if(!hasSecretContent({brief:text})) failures.push(`intake admits ${text.slice(0,60)}`);
   }
   for(const value of SECRET_STRUCTURED()) {
@@ -788,4 +791,14 @@ test('a secret registered after a submission worker starts is still refused',asy
   const pending=validateSubmissionAsync(assignment,{worker:'dot'});
   registerSecret(late);
   await assert.rejects(pending,/hard sensitive content exclusion/);
+});
+
+test('a password URL on a real host that starts with a local name is masked', () => {
+  const OP = 'Zq9-local-prefix';
+  for (const host of ['localhost.evil.com', 'db.evil.com', 'example.com.evil.com', 'localhost-evil.com', 'localhost:443@evil.com']) {
+    const out = redactSinkText('see https://u:' + OP + '@' + host + '/x now');
+    assert.ok(!out.includes(OP), host + ' -> ' + out);
+  }
+  const local = 'postgres://u:' + OP + '@postgres-db:5432/x';
+  assert.equal(redactSinkText(local), local);
 });

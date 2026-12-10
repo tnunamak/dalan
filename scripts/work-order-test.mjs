@@ -571,5 +571,18 @@ try {
   assert.ok(upgraded.db.prepare('SELECT request_id,valid_until FROM assignments LIMIT 1').get());
   assert.equal(upgraded.db.prepare('SELECT valid_until_source FROM assignments WHERE valid_until IS NOT NULL LIMIT 1').get().valid_until_source,null,'historical deadline provenance remains NULL');
   upgraded.db.close(); log('migration: baseline v44 upgrade, idempotence, old-column read compatibility');
+{
+  // A secret refusal names where it is: the changed file, line and rule for the pinned change; the field otherwise.
+  const [patch]=reasonsFromError(new Error('hard sensitive patch content exclusion: src/a.ts (removed line 11, rule password_url)'));
+  assert.equal(patch.code,'secret_content'); assert.equal(patch.field,'inputs');
+  assert.equal(patch.message,'the change to src/a.ts holds what looks like a secret value (removed line 11, rule password_url)');
+  assert.match(patch.fix,/--exclude-sensitive/);
+  const [brief]=reasonsFromError(new Error('hard sensitive content exclusion: expected_output (line 2, rule token_format)'));
+  assert.equal(brief.field,'expected_output'); assert.match(brief.message,/^expected_output holds .* \(line 2, rule token_format\)$/);
+  assert.equal(reasonsFromError(new Error('hard sensitive content exclusion: inputs[0].input_patch (line 3, rule password_url)'))[0].field,'inputs');
+  const [bare]=reasonsFromError(new Error('hard sensitive content exclusion'));
+  assert.equal(bare.field,'brief'); assert.equal(bare.fix,'remove the secret and refer to it by name');
+  log('secret_content refusals name the file or field, line and rule');
+}
 } finally { fs.rmSync(home,{recursive:true,force:true}); }
 console.log('work-order-test: PASS');
