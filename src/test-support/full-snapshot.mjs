@@ -50,8 +50,15 @@ export function fileSnapshot(root,id) {
     for(const entry of entries.sort((a,b)=>a.name<b.name?-1:1)) {
       const full=path.join(dir,entry.name),matches=inside||entry.name===id||entry.name.startsWith(id+'.');
       if(entry.isDirectory()) walk(full,matches);
-      else if(matches) out[path.relative(root,full)]=entry.isSymbolicLink()?'symlink:'+fs.readlinkSync(full):
-        createHash('sha256').update(fs.readFileSync(full)).digest('hex');
+      else if(matches) {
+        // Background cleanup after an accepted call may remove a file between
+        // readdir and read. A vanished file is left out, so it still differs
+        // from a snapshot that recorded it.
+        try {
+          out[path.relative(root,full)]=entry.isSymbolicLink()?'symlink:'+fs.readlinkSync(full):
+            createHash('sha256').update(fs.readFileSync(full)).digest('hex');
+        } catch(error) {if(error.code!=='ENOENT')throw error;}
+      }
     }
   };
   walk(root,false);
