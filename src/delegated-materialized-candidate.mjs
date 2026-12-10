@@ -61,6 +61,8 @@ function digestTree(directory,baseSha,gitTree,executionInput=null) {
   if(!sha1(baseSha)||!sha1(gitTree)) throw new Error('candidate_identity_invalid');
   const hash=createHash('sha256');
   hash.update(JSON.stringify(['candidate-v2',baseSha,gitTree])+'\n');
+  // This content digest intentionally records Git's executable-bit model, not
+  // full filesystem modes or metadata; the existing tree_digest remains unchanged.
   const executionHash=executionInput&&createHash('sha256').update('dalan-execution-source-v1\n');
   let executionCompatible=true;
   const inputEntry=(kind,relative,detail='')=>

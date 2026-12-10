@@ -2030,7 +2030,11 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
           ? workspace.scheduleCommittedMaterialization(requestId,receipt.receipt_id):null;
         if(materializing) void materializing.catch(()=>log({kind:'materialized_candidate_unavailable',request_id:requestId}))
           .finally(()=>cleanupFinishedWorkspace(requestId));
-        else cleanupFinishedWorkspace(requestId);
+        else {
+          if(!receipt.duplicate&&!receipt.late)
+            workspace.finishVerificationNotRun(requestId,receipt.receipt_id,'verification_materialization_not_scheduled');
+          cleanupFinishedWorkspace(requestId);
+        }
         return finishReply({...receipt,...repaired.marks},{principal,requestId,claimId,signal});
       }
     case 'list_files': await workspace.makeRoom(id(a.request_id));workspaceFence();return workspace.list(id(a.request_id),id(a.claim_id,'claim_id'),subject,a.path,a.limit??200,worker,a.cursor);

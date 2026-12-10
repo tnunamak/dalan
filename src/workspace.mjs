@@ -19,9 +19,9 @@ import { resolvePreparedGoModules, prepareGoModulesInChild, goModulesUnsupported
 import { resolvePreparedPnpm, preparePnpmInChild, pnpmUnsupported, pnpmInputFiles } from './prepared-pnpm.mjs';
 import { ownerReportArtifactBytes } from './owner-report-artifact.mjs';
 import { bindFinishMaterialization, materializeDelegatedCandidateInWorker, recheckDelegatedCandidate, removeDelegatedCandidate } from './delegated-materialized-candidate.mjs';
-import { readFrozenRequirements, isCheckStillPermitted } from './delegated-frozen-requirements.mjs';
+import { readFrozenRequirements, isCheckStillPermitted, matchesFrozenDefinition, verificationLaunchRefusal } from './delegated-frozen-requirements.mjs';
 import { scheduleCommittedVerification } from './delegated-verification-followup.mjs';
-import { readPrivateMaterializedCandidate } from './delegated-results-store.mjs';
+import { readPrivateMaterializedCandidate, settleVerificationWithoutRun } from './delegated-results-store.mjs';
 import { withCheckCoverage } from './check-coverage.mjs';
 import { runHostBudget, parseHostBudget } from './host-budget.mjs';
 import { readVerifiedHostStop, sealHostNotStarted } from './host-budget-receipts.mjs';
@@ -796,7 +796,7 @@ export function assertWorkspacePins(mirror,input,readGit=git) {
   }
 }
 export class Workspace {
-  constructor(store,recover=true,{freeBytes,checkResponseOptions,stopReverify,requirePreparedMirror=false}={}) { this.requirePreparedMirror=requirePreparedMirror;this.checkResponseOptions=checkResponseOptions;this.stopReverify=stopReverify; if(freeBytes) this.freeBytes=freeBytes; this.store=store;this.activeChecks=new Set();this.autoChecked=new Map();this.checkEffects=new Map();this.cleanupInFlight=new Set();fs.mkdirSync(worktrees,{recursive:true,mode:0o700});fs.mkdirSync(artifacts,{recursive:true,mode:0o700});fs.mkdirSync(caches,{recursive:true,mode:0o700});if(recover) this.sweepDigestScratch();if(recover) store.transaction(()=>{ for(const job of store.db.prepare("SELECT id,request_id,claim_id,check_id FROM check_jobs WHERE status='running'").all()) { store.db.prepare("UPDATE check_jobs SET status='interrupted',stop_verified=NULL,finished_at=? WHERE id=?").run(new Date().toISOString(),job.id); store.lifecycle(job.request_id,'check_failed','system',checkOutcome({...job,status:'interrupted'})[1],{claim_id:job.claim_id}); } });if(recover) this.reconcileHostStops(); }
+  constructor(store,recover=true,{freeBytes,checkResponseOptions,stopReverify,requirePreparedMirror=false}={}) { this.requirePreparedMirror=requirePreparedMirror;this.checkResponseOptions=checkResponseOptions;this.stopReverify=stopReverify; if(freeBytes) this.freeBytes=freeBytes; this.store=store;this.activeChecks=new Set();this.autoChecked=new Map();this.checkEffects=new Map();this.cleanupInFlight=new Set();fs.mkdirSync(worktrees,{recursive:true,mode:0o700});fs.mkdirSync(artifacts,{recursive:true,mode:0o700});fs.mkdirSync(caches,{recursive:true,mode:0o700});if(recover) this.sweepDigestScratch();if(recover) store.transaction(()=>{ for(const job of store.db.prepare("SELECT id,request_id,claim_id,check_id FROM check_jobs WHERE status='running'").all()) { store.db.prepare("UPDATE check_jobs SET status='interrupted',stop_verified=NULL,finished_at=? WHERE id=?").run(new Date().toISOString(),job.id); store.lifecycle(job.request_id,'check_failed','system',checkOutcome({...job,status:'interrupted'})[1],{claim_id:job.claim_id}); } });if(recover) { this.reconcileHostStops();this.recoverUnmaterializedVerification(); } }
   // Only called after expiry/revocation: the host supervisor observes loss of
   // authority and stops the whole unit. Await its receipt and discarded output.
   async quiesce(requestId) {
@@ -1148,6 +1148,8 @@ export class Workspace {
     if(!this.store.db.prepare("SELECT 1 FROM assignments WHERE request_id=? AND status IN ('finished','cancelled')").get(requestId)) return null;
     if(!cacheOnly&&this.cleanupInFlight.has(requestId)) return null;
     if(!cacheOnly&&this.materializationInFlight?.has(requestId)) return null;
+    if(!cacheOnly&&(this.verificationInFlight?.has(requestId)||this.store.db.prepare(`SELECT 1 FROM delegated_result_obligations WHERE kind='verification' AND state IN ('open','unresolved')
+      AND report_id=(SELECT receipt_id FROM reports WHERE request_id=?)`).get(requestId))) return null;
     if(!cacheOnly) this.cleanupInFlight.add(requestId);
     try {
       const row=this.store.db.prepare('SELECT path FROM workspaces WHERE request_id=?').get(requestId);
@@ -1954,7 +1956,10 @@ export class Workspace {
       runCheck:async ({check_id,run_id,materialized_path})=>{
         const notRun=reason=>({state:'not_run',reason});
         if(!recheckDelegatedCandidate(materializedCandidates,candidate).ok) return notRun('candidate_changed');
-        const assignment=this.store.get(requestId).assignment;
+        const job=this.store.get(requestId);
+        const admissionRefusal=verificationLaunchRefusal(frozen,check_id,job.execution);
+        if(admissionRefusal) return notRun(admissionRefusal);
+        const assignment=job.assignment;
         const authorization=hostCheckAuthorization(frozen.repo,check_id,null,assignment);
         if(authorization.refusal) return notRun('check_not_allowlisted');
         if(!stillPermitted(check_id)) return notRun('check_not_allowlisted');
@@ -1965,6 +1970,8 @@ export class Workspace {
           typeof input!=='string'||!/^[a-f0-9]{64}$/.test(input))
           return notRun('host_immutable_snapshot_unavailable');
         const spec=authorization.spec;
+        const executionRefusal=verificationLaunchRefusal(frozen,check_id,job.execution,spec);
+        if(executionRefusal) return notRun(executionRefusal);
         const refusal=hostCheckRefusal(assignment,frozen.repo,check_id,spec);
         if(refusal) return notRun(refusal.startsWith('scope_paths')?'scope_paths_read_isolation_unavailable':'host_execution_unavailable');
         const scratch=fs.mkdtempSync(path.join(root,'candidate-check-'));
@@ -1978,6 +1985,9 @@ export class Workspace {
               readPrivateMaterializedCandidate(this.store.db,requestId)?.tree_digest!==candidate.tree_digest});
           if(!recheckDelegatedCandidate(materializedCandidates,candidate).ok) return notRun('candidate_changed');
           if(!stillPermitted(check_id)) return notRun('check_not_allowlisted');
+          const current=hostCheckAuthorization(frozen.repo,check_id,spec,assignment);
+          if(current.refusal||!matchesFrozenDefinition(frozen,check_id,current.spec))
+            return notRun('verification_definition_changed');
           if(hosted.check_busy===true||hosted.error==='check_busy') return notRun('host_busy');
           if(!hosted.stop?.verified) return notRun('host_stop_unverified');
           if(hosted.error==='host_execution_input_mismatch'||(hosted.executionInputSha256&&hosted.executionInputSha256!==input))
@@ -1992,9 +2002,29 @@ export class Workspace {
   }
 
 
+  finishVerificationNotRun(requestId,reportId,reason,disposition='failed') {
+    return this.store.transaction(()=>settleVerificationWithoutRun(this.store.db,requestId,reportId,reason,this.store.stamp(),disposition));
+  }
+  recoverUnmaterializedVerification() {
+    // A restarted service never replays a possibly executed check blindly.
+    const stranded=this.store.db.prepare(`SELECT o.request_id,o.report_id,
+      json_extract(d.fields,'$.candidate.state') AS candidate
+      FROM delegated_result_obligations o JOIN delegated_results d USING(report_id)
+      WHERE o.kind='verification' AND o.state='open'`).all();
+    for(const row of stranded) {
+      if(row.candidate==='materialized')
+        this.finishVerificationNotRun(row.request_id,row.report_id,'verification_interrupted_unconfirmed','unresolved');
+      else this.finishVerificationNotRun(row.request_id,row.report_id,'verification_materialization_interrupted');
+    }
+  }
+
   scheduleCommittedMaterialization(requestId,reportId,run=materializeDelegatedCandidateInWorker) {
     const active=this.materializationInFlight??=new Set();
-    if(active.has(requestId)||active.size>=2||this.cleanupInFlight?.has(requestId)) return null;
+    if(active.has(requestId)||this.verificationInFlight?.has(requestId)) return null;
+    if(active.size>=2||this.cleanupInFlight?.has(requestId)) {
+      this.finishVerificationNotRun(requestId,reportId,'verification_materialization_not_scheduled');
+      return null;
+    }
     active.add(requestId);
     return new Promise(resolve=>setImmediate(resolve)).then(async()=>{
       const row=this.store.db.prepare(`SELECT r.claim_id,r.workspace_evidence,rr.body,c.epoch,w.path
@@ -2029,14 +2059,26 @@ export class Workspace {
               WHERE r.receipt_id=? AND r.request_id=? AND r.claim_id=? AND r.late=0 AND a.status='finished')`)
           .run(JSON.stringify(binding.candidate),reportId,requestId,reportId,requestId,row.claim_id).changes===1);
         if(updated&&binding.candidate.state==='materialized') {
-          // Keep the background materialization lease through its proof.
-          await this.verifyCommittedMaterialization(requestId,reportId,binding.candidate);
+          // Keep this candidate while proving it, without occupying a
+          // materialization slot. The host owns separate check admission.
+          const verifying=this.verificationInFlight??=new Set();
+          verifying.add(requestId);
+          active.delete(requestId);
+          try { await this.verifyCommittedMaterialization(requestId,reportId,binding.candidate); }
+          finally { verifying.delete(requestId); }
         }
         return updated?binding.candidate:null;
       } finally {
         if(result?.candidate&&(!updated||binding?.candidate?.state!=='materialized'))
           removeDelegatedCandidate(materializedCandidates,result.candidate);
       }
+    }).then(candidate=>{
+      this.finishVerificationNotRun(requestId,reportId,candidate?.state==='materialized'?
+        'verification_not_settled':'verification_materialization_unavailable');
+      return candidate;
+    }).catch(error=>{
+      this.finishVerificationNotRun(requestId,reportId,'verification_interrupted');
+      throw error;
     }).finally(()=>active.delete(requestId));
   }
 

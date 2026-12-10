@@ -211,6 +211,9 @@ try:
             pass
     if expected_execution_input is not None:
         stage = 'execution input attestation'
+        if [phase.get('name') for phase in config['phases']] != ['check']:
+            error = 'verification_install_unsupported'
+            raise ValueError('attested source may only run one check phase')
         if not isinstance(expected_execution_input, str) or len(expected_execution_input) != 64 or any(c not in '0123456789abcdef' for c in expected_execution_input):
             raise ValueError('invalid expected execution input')
         import importlib.util
@@ -279,16 +282,7 @@ try:
         inspect()
         if error:
             break
-        # The initial measurement precedes all untrusted processes. After an
-        # optional approved install a new check needs its own launch measurement.
-        if measure_execution_input is not None and results:
-            stage = 'execution input attestation'
-            execution_input = None
-            execution_input = measure_execution_input('/workspace')
-            if execution_input != expected_execution_input:
-                error = 'host_execution_input_mismatch'
-                break
-            stage = 'phase execution'
+        # Attested attempts have exactly one phase and no preceding process.
         begin = time.monotonic()
         chunks = bytearray()
         pending = bytearray()

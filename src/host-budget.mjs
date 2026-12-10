@@ -120,6 +120,7 @@ async function runHostBudgetAttempt({ dir, budgets, phases, maskPaths = [], sour
   if (executionInputSha256!==null&&(typeof executionInputSha256!=='string'||!(/^[a-f0-9]{64}$/.test(executionInputSha256))||
       maskPaths.length||sourceExemptions.length))
     throw new Error('host_execution_input_attestation_unavailable');
+  if (executionInputSha256!==null&&phases.length!==1) throw new Error('verification_install_unsupported');
   const receipts=prepareHostReceipts({checkRunId,receiptDir});
   const workingDir=fs.realpathSync(dir);
   const dependencies=resolvePreparedNodeModules(workingDir)??resolvePreparedPnpm(workingDir);

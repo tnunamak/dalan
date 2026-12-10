@@ -5,27 +5,31 @@ import { verifyMaterializedCandidate } from './delegated-candidate-verifier.mjs'
 // this pin. Integration must resolve the exact admission record, not prose,
 // current repository metadata, or an opt-in supplied by the worker.
 export const readCommittedVerificationRequirements=()=>null;
-const typedReasons=new Set(['host_busy','host_execution_input_mismatch','check_not_allowlisted','host_immutable_snapshot_unavailable','scope_paths_read_isolation_unavailable','host_stop_unverified','host_execution_unavailable','candidate_changed']);
-
+const typedReasons=new Set(['host_busy','host_execution_not_admitted','verification_install_unsupported','verification_definition_changed','host_execution_input_mismatch','check_not_allowlisted','host_immutable_snapshot_unavailable','scope_paths_read_isolation_unavailable','host_stop_unverified','host_execution_unavailable','candidate_changed']);
+const inFlightByStore=new WeakMap();
 export function scheduleCommittedVerification(store,{requestId,reportId,readRequirements=readCommittedVerificationRequirements,
   stillPermitted,readTreeDigest,runCheck,now=()=>new Date().toISOString()}) {
   const frozen=readRequirements(requestId);
   if(frozen==null) return null;
   const db=store.db;
   const privateCandidate=()=>readPrivateMaterializedCandidate(db,requestId);
-  // No runner operation or writer transaction happens in the finish call.
+  // The finish owns the durable intent. This process claims one attempt and
+  // never opens a new obligation after a stored terminal outcome.
+  let active=inFlightByStore.get(store);
+  if(!active) inFlightByStore.set(store,active=new Set());
+  if(active.has(reportId)) return null;
+  active.add(reportId);
   return new Promise(resolve=>setImmediate(resolve)).then(async()=>{
     const candidate=privateCandidate();
     if(!candidate||candidate.report_id!==reportId) return null;
     const operationId=reportId+':verification';
-    const opened=store.transaction(()=>db.prepare(`INSERT OR IGNORE INTO delegated_result_obligations
-      (report_id,request_id,kind,state,operation_id,receipt,created_at,updated_at)
-      SELECT dr.report_id,dr.request_id,'verification','open',?,NULL,?,? FROM delegated_results dr
+    const opened=db.prepare(`SELECT 1 FROM delegated_result_obligations o
+      JOIN delegated_results dr ON dr.report_id=o.report_id
       JOIN reports r ON r.receipt_id=dr.report_id AND r.request_id=dr.request_id
       JOIN delegated_result_receipts receipts ON receipts.report_id=r.receipt_id
-      WHERE dr.report_id=? AND dr.request_id=? AND r.late=0
-        AND json_extract(dr.fields,'$.candidate.tree_digest')=?`)
-      .run(operationId,now(),now(),reportId,requestId,candidate.tree_digest).changes===1);
+      WHERE o.report_id=? AND o.request_id=? AND o.operation_id=? AND o.kind='verification'
+        AND o.state='open' AND r.late=0 AND json_extract(dr.fields,'$.candidate.tree_digest')=?`)
+      .get(reportId,requestId,operationId,candidate.tree_digest);
     if(!opened) return null;
 
     const absent=new Map();
@@ -61,5 +65,5 @@ export function scheduleCommittedVerification(store,{requestId,reportId,readRequ
         throw new Error('verification receipt transaction was not bound to the report');
       return result;
     });
-  });
+  }).finally(()=>active.delete(reportId));
 }
