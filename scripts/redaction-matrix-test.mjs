@@ -197,3 +197,16 @@ test('redaction matrix: normal text passes every sink unchanged',async() => {
     fs.rmSync(home,{recursive:true,force:true});
   }
 });
+
+test('artifact scan distinguishes an OAuth challenge parameter name from a bearer value',async()=>{
+  const {artifactSecretRule,registerSecret}=await import('../src/redaction.mjs');
+  const publicChallenge=['Bearer','resource_metadata="https://unit.invalid/metadata"'].join(' ');
+  const input=Buffer.from("{'www-authenticate':'"+publicChallenge+"'}");
+  assert.equal(artifactSecretRule(input),null);
+  const opaque='fixture-only-opaque-value-77831';
+  const supplied=['Bearer',opaque].join(' ');
+  assert.equal(artifactSecretRule(Buffer.from('Authorization: '+supplied)),'bearer_credential');
+  assert.equal(artifactSecretRule(Buffer.from('WWW-Authenticate: '+publicChallenge+'\nAuthorization: '+supplied)),'bearer_credential');
+  registerSecret(opaque);
+  assert.equal(artifactSecretRule(Buffer.from('WWW-Authenticate: '+publicChallenge.replace('metadata"',opaque+'"'))),'registered_credential');
+});

@@ -9,6 +9,7 @@ import { acquireAsOwner, asFiles, LIFETIMES, PAIRING_MINUTES, loadAsConfig, load
 import { AsStore, LIMITS, normalizeCode, showCode } from './as-store.mjs';
 import { matchRegisteredRedirect, validateRedirectUri } from './redirect-policy.mjs';
 import { approvalFacts, approvalRecord, describeClient } from './client-approval.mjs';
+import { SELFCHECK_REDIRECT } from './try-selfcheck.mjs';
 
 // The built-in authorization server. The protocol (registration, PKCE, codes, tokens, rotation, revocation) is the maintained
 // oidc-provider library. This file holds only configuration, the owner-approval policy around it, and the lookup that turns a
@@ -453,6 +454,12 @@ function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, wor
       log({ kind: 'static_client_removed', client_id: clientId, revoked_grants: removed.revoked_grants });
       return removed;
     },
+    cleanupSelfCheckClient(clientId) {
+      if(typeof clientId!=='string'||!/^[A-Za-z0-9_-]{8,128}$/.test(clientId)) throw new Error('invalid client ID');
+      const receipt=store.removeInactiveSelfCheckClient(clientId,SELFCHECK_REDIRECT);
+      if(receipt.removed) log({kind:'selfcheck_client_removed',client_id:clientId});
+      return receipt;
+    },
     start({ worker, minutes = 10 }) {
       if (!known(worker)) throw new Error(`unknown worker ${JSON.stringify(untrusted(worker, 64))}; configured workers: ${workerNames().join(', ')}`);
       if (!Number.isInteger(minutes) || minutes < 1 || minutes > 60) throw new Error('minutes must be an integer from 1 to 60');
@@ -467,11 +474,12 @@ function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, wor
       const window = store.window();
       return { authorization_endpoint_fingerprint: fingerprint(issuer + '/auth'), window: window ? { worker: window.worker, expires_at: new Date(window.expires_at).toISOString() } : null, pending: window ? supersede(store.pendingPairings().filter(p => p.worker === window.worker).map(pendingView)) : [] };
     },
-    async approve({ code, worker, replace = false, confirm_redirect: confirmRedirect }) {
+    async approve({ code, worker, replace = false, confirm_redirect: confirmRedirect, expectedClientId }) {
       if (typeof code !== 'string' || normalizeCode(code).length !== 8) throw new Error('invalid pairing code');
       if (typeof replace !== 'boolean') throw new Error('replace must be true or false');
       const pairing = store.pairingByCode(code);
       if (!pairing) throw new Error('unknown pairing code');
+      if(expectedClientId!==undefined&&pairing.client_id!==expectedClientId) throw new Error('pairing is not for the registered self-check client');
       if (pairing.state !== 'pending') throw new Error(`pairing code is ${pairing.state === 'approving' ? 'being approved' : 'already used'}`);
       if (pairing.expires_at <= now()) throw new Error('pairing code expired');
       if (worker !== pairing.worker) throw new Error(`pairing code belongs to worker ${pairing.worker}, not ${JSON.stringify(untrusted(worker, 64))}`);
@@ -515,10 +523,11 @@ function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, wor
       return { window: window ? { worker: window.worker, expires_at: new Date(window.expires_at).toISOString() } : null, callbacks: patterns.map(p => p.pattern),
         connections: store.connections().map(c => ({ connection_id: c.connection_id, worker: c.worker, client_id: c.client_id, redirect_uri: c.redirect_uri, redirect_origin: validateRedirectUri(c.redirect_uri).origin ?? null, scopes: c.scopes.split(' '), created_at: new Date(c.created_at).toISOString(), revoked_at: c.revoked_at === null ? null : new Date(c.revoked_at).toISOString(), revoked_reason: c.revoked_reason })) };
     },
-    revoke({ worker }) {
+    revoke({ worker, expectedClientId }) {
       if (!known(worker)) throw new Error('unknown worker');
       const connection = store.activeConnection(worker);
       if (!connection) throw new Error(`worker ${worker} has no active connection`);
+      if(expectedClientId!==undefined&&connection.client_id!==expectedClientId) throw new Error('connection no longer belongs to the self-check client');
       store.revokeGrant(connection.grant_id, 'owner_revoked');
       log({ kind: 'connection_revoked', connection_id: connection.connection_id, worker });
       return { revoked: true, connection_id: connection.connection_id, worker };

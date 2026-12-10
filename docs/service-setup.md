@@ -181,7 +181,7 @@ In `last_result`, `outcome` is `connector_refresh_required` for a staged release
 
 **Roll back by hand.** Dalan has no command that returns to an earlier version after a successful update. Only a failed switch rolls back, and it does so by itself. `dalan service update --retry` retries a release that was rolled back; it does not restore an older one. To go back after a bad update, run `dalan service auto-update off` so the timer does not switch again, then follow [upgrade and rollback](operations.md#upgrade-and-rollback): stop the service, restore compatible state, and run the older code. Do not edit `HOME/current` by hand.
 
-The `dalan` command on your PATH runs the version the service uses. Set `DALAN_NO_FOLLOW=1` to use the installed copy instead. Run `dalan --version` to print the installed Dalan version that the command line is using.
+The `dalan` command on your PATH normally follows the service's current package, so `dalan --version` prints the version it is using. Run `DALAN_NO_FOLLOW=1 dalan --version` to check the copy installed on your PATH instead.
 
 ## Remove the service
 

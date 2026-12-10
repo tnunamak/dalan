@@ -38,7 +38,7 @@ const rules = [
   [/^hard sensitive patch content exclusion(?:: (.+) \((.+)\))?$/, m => ({ verdict: 'reject', code: 'secret_content', field: 'inputs',
     message: m[1] ? `the change to ${m[1]} holds what looks like a secret value (${m[2]})` : 'the pinned change holds what looks like a secret value (key, token or password URL)',
     fix: 'if it is a real credential, remove it from the change and rotate it; otherwise, for read-only work, submit with exclude_sensitive (--exclude-sensitive) to leave that file out and review the rest' })],
-  [/^hard sensitive content exclusion(?:: (\S+) \((.+)\))?$/, m => ({ verdict: 'reject', code: 'secret_content', field: m[1] && !m[1].startsWith('inputs[') ? m[1] : m[1] ? 'inputs' : 'brief',
+  [/^hard sensitive content exclusion(?:: (\S+) \((.+)\))?$/, m => ({ verdict: 'reject', code: 'secret_content', field: m[1]?.startsWith('inputs[') && !/^inputs\[\d{1,6}\]\.input_patch$/.test(m[1]) ? 'inputs' : m[1] ?? 'brief',
     message: m[1] ? `${m[1]} holds what looks like a secret value (${m[2]})` : 'the assignment contains what looks like a secret value (key, token or password URL)',
     fix: 'remove the secret and refer to it by name' })],
   [/^live-slot or expanded-authority claim in instructions$/, () => ({ verdict: 'reject', code: 'authority_claim', field: 'brief', message: 'the instructions claim live slots or expanded authority', fix: 'remove the claim; the bridge, not the brief, grants capacity and authority' })],

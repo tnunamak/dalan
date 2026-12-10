@@ -1,4 +1,4 @@
-import { deriveResultFields } from './delegated-result-fields.mjs';
+import { deriveResultFields, explainUnrunVerification } from './delegated-result-fields.mjs';
 
 export function migrateDelegatedResults(db) {
   db.exec(`
@@ -41,6 +41,22 @@ export function migrateDelegatedResults(db) {
   `);
 }
 
+function bridgeVerificationFacts(db, requestId, receipt, candidateDigest) {
+  const identity=db.prepare(`SELECT r.claim_id,a.execution FROM reports r
+    JOIN assignments a USING(request_id) WHERE r.receipt_id=? AND r.request_id=?`).get(receipt,requestId);
+  if(!identity) return {};
+  const checks=db.prepare(`SELECT j.check_id,j.status,j.error,r.phase,r.timed_out,
+    j.delegated_finish_facts IS NOT NULL finish_observation
+    FROM check_jobs j LEFT JOIN check_runs r ON r.id=j.id AND r.request_id=j.request_id AND r.claim_id=j.claim_id
+    WHERE j.request_id=? AND j.claim_id=? AND (? IS NULL OR j.diff_sha256=?)
+    ORDER BY j.started_at,j.id`).all(requestId,identity.claim_id,candidateDigest,candidateDigest);
+  const skipped=db.prepare(`SELECT reason FROM lifecycle_events WHERE request_id=? AND claim_id=?
+    AND type='check_skipped' ORDER BY id`).all(requestId,identity.claim_id).map(row=>row.reason);
+  const workerCheck=Boolean(db.prepare(`SELECT 1 FROM worker_runs WHERE request_id=? AND claim_id=? AND kind='check' LIMIT 1`)
+    .get(requestId,identity.claim_id));
+  return {execution:identity.execution,checks,skipped,workerCheck};
+}
+
 export function recordDelegatedResult(db,{requestId,receipt,notificationId,at,outcome,reason,implementation,evidence,sealedCandidate}) {
   if(typeof requestId!=='string'||!requestId) throw new Error('delegated result requires its request id');
   if(!db.isTransaction) throw new Error('delegated result requires the report transaction');
@@ -61,21 +77,29 @@ export function recordDelegatedResult(db,{requestId,receipt,notificationId,at,ou
     bridgeChecks:[],
     notApplied:candidateDigest?[{result_id:receipt,reason:'landing_not_requested'}]:[]
   });
+  if(implementation) fields.verification=explainUnrunVerification(fields.verification,
+    bridgeVerificationFacts(db,requestId,receipt,candidateDigest));
   db.prepare('INSERT INTO delegated_results(report_id,request_id,fields) VALUES(?,?,?)').run(receipt,requestId,JSON.stringify(fields));
   const insert=db.prepare(`INSERT INTO delegated_result_obligations
     (report_id,request_id,kind,state,operation_id,receipt,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)`);
-  insert.run(receipt,requestId,'verification',fields.verification.state==='passed'?'done':
-    fields.verification.state==='failed'?'failed':'refused',receipt+':verification',JSON.stringify(fields.verification),at,at);
-  insert.run(receipt,requestId,'landing','done',receipt+':landing',JSON.stringify(fields.landing),at,at);
+  // A status with no planned work is a result field, not a terminal obligation.
+  if(fields.verification.state!=='not_run') insert.run(receipt,requestId,'verification',
+    fields.verification.state==='passed'?'done':'failed',receipt+':verification',JSON.stringify(fields.verification),at,at);
+  if(fields.landing.state!=='not_requested') insert.run(receipt,requestId,'landing','done',
+    receipt+':landing',JSON.stringify(fields.landing),at,at);
   insert.run(receipt,requestId,'delivery','open',notificationId,null,at,at);
 }
 
 export function readDelegatedResult(db,receipt) {
   const row=db.prepare('SELECT fields FROM delegated_results WHERE report_id=?').get(receipt);
   if(!row) return null;
+  const fields=JSON.parse(row.fields);
   const obligations=db.prepare(`SELECT kind,state,operation_id,receipt,created_at,updated_at
     FROM delegated_result_obligations WHERE report_id=? ORDER BY kind`).all(receipt)
+    // Old stores wrote no-op rows; do not expose them as success or refusal.
+    .filter(({kind})=>!(kind==='verification'&&fields.verification.state==='not_run')&&
+      !(kind==='landing'&&fields.landing.state==='not_requested'))
     .map(entry=>({...entry,receipt:entry.receipt===null?null:JSON.parse(entry.receipt)}));
   const receipts = db.prepare('SELECT body FROM delegated_result_receipts WHERE report_id=?').get(receipt);
-  return {...JSON.parse(row.fields),obligations,...(receipts?{receipts:JSON.parse(receipts.body)}:{})};
+  return {...fields,obligations,...(receipts?{receipts:JSON.parse(receipts.body)}:{})};
 }
