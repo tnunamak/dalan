@@ -121,10 +121,13 @@ try {
   const priorProfile=structuredClone(strictCatalog);
   priorProfile.tools.tools=priorProfile.tools.tools.filter(tool=>tool.name!=='renew_claim');
   for(const tool of priorProfile.tools.tools) {
-    if(tool.name!=='release') for(const field of ['command_key','expected_revision','epoch']) delete tool.inputSchema.properties[field];
+    for(const field of ['command_key','expected_revision','epoch']) delete tool.inputSchema.properties[field];
     if(tool.name==='artifact_chunk') delete tool.inputSchema.properties.size;
   }
-  assert.equal(encode(priorProfile),encode(enabledCatalog),'protocol profile changed an existing definition beyond command fields');
+  // release is not advertised to protocol jobs, which cannot use it; compare everything else.
+  const enabledWithoutRelease=structuredClone(enabledCatalog);
+  enabledWithoutRelease.tools.tools=enabledWithoutRelease.tools.tools.filter(tool=>tool.name!=='release');
+  assert.equal(encode(priorProfile),encode(enabledWithoutRelease),'protocol profile changed an existing definition beyond command fields');
   const hiddenRenew=await stable.mcp('W1','renew_claim',{request_id:'req_hidden_profile',claim_id:'hidden',lease_ms:100});
   assert.match(hiddenRenew.error,/unknown tool/);
   for(const adapter of [stable,enabled]) {
