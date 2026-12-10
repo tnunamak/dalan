@@ -8,7 +8,8 @@ import { test } from 'node:test';
 import { Store } from '../src/store.mjs';
 import { Workspace } from '../src/workspace.mjs';
 import { gitEnv } from '../src/git-env.mjs';
-import { FINISH_MATERIALIZATION, materializeDelegatedCandidate, recheckDelegatedCandidate, removeDelegatedCandidate } from '../src/delegated-materialized-candidate.mjs';
+import { FINISH_MATERIALIZATION, materializeDelegatedCandidate, materializeDelegatedCandidateInWorker, recheckDelegatedCandidate, removeDelegatedCandidate } from '../src/delegated-materialized-candidate.mjs';
+import { Workspace } from '../src/workspace.mjs';
 import { readPrivateMaterializedCandidate } from '../src/delegated-results-store.mjs';
 
 const subject='fixture-subject', worker='dot', sha='a'.repeat(64), lock='b'.repeat(64);
@@ -265,3 +266,25 @@ for(const scenario of ['exact','unappliable','changed']) {
     }
   });
 }
+
+test('background materialization takes a sealed fixture snapshot off the finish event loop',async t=>{
+  const {root,request}=materializationFixture(t);
+  const pending=materializeDelegatedCandidateInWorker(request);
+  assert.ok(pending instanceof Promise);
+  const {candidate,reason}=await pending;
+  assert.equal(reason,null);
+  assert.equal(readFileSync(join(candidate.materialized_path,'example.txt'),'utf8'),'after\n');
+  assert.equal(recheckDelegatedCandidate(root,candidate).ok,true);
+});
+
+test('materialization cannot start without a matching durable report receipt',async t=>{
+  const {store}=fixture(t),id='materialize-no-report';
+  start(store,id);
+  const workspace=Object.assign(Object.create(Workspace.prototype),{store});
+  let launched=false;
+  const missing=workspace.scheduleCommittedMaterialization(id,'report-no-commit',async()=>{launched=true;return null;});
+  assert.ok(missing instanceof Promise);
+  assert.equal(await missing,null);
+  assert.equal(launched,false);
+  assert.equal(store.db.prepare('SELECT count(*) n FROM artifacts WHERE request_id=?').get(id).n,0);
+});

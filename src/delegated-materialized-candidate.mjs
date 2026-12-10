@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { isMainThread, parentPort, Worker, workerData } from 'node:worker_threads';
 import { gitEnv } from './git-env.mjs';
 
 const sha1 = value => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value);
@@ -149,6 +150,20 @@ export function recheckDelegatedCandidate(root, candidate) {
 /** Only remove the named immediate child of the configured private root. */
 export function removeDelegatedCandidate(root,candidate) {
   return Boolean(candidate?.materialized_path)&&remove(root,candidate.materialized_path);
+}
+
+// Run database-free Git work off the request/lease event loop.
+export function materializeDelegatedCandidateInWorker(args) {
+  return new Promise((resolve,reject)=>{
+    const worker=new Worker(new URL(import.meta.url),{workerData:{operation:'materialize-delegated-candidate',args}});
+    worker.once('message',resolve);
+    worker.once('error',reject);
+    worker.once('exit',()=>reject(new Error('candidate materialization worker stopped before reporting')));
+  });
+}
+if(!isMainThread&&workerData?.operation==='materialize-delegated-candidate') {
+  const args=workerData.args;
+  parentPort.postMessage(materializeDelegatedCandidate({...args,patch:Buffer.from(args.patch)}));
 }
 
 // The in-process metadata key cannot be supplied by a worker JSON payload.
