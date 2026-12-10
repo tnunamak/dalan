@@ -114,17 +114,18 @@ const call = (route, rid, opts = {}) => adminRequestThroughRestart(P.socket, rou
 
 const SECRET_MISMATCH='The bridge does not recognize this adapter\'s owner secret, so it refuses every new offer from it. '+
   'Set DOT_ACP_SECRET_FILE for this provider to the acp-secret file the bridge reads (the bridge\'s DOT_ACP_SECRET_FILE, '+
-  'or acp-secret in the bridge home\'s config directory) and restart the provider.';
-let freshIdsRefused=null;
-// Peek one random id that was never submitted. The bridge answers "not found" only to a token from its own secret.
+  'or acp-secret in the bridge home\'s config directory), keep that file private to its owner (mode 600), and restart the provider.';
+// Peek one random id that was never submitted. The bridge answers a plain "not found" only to a token from its own
+// secret. It runs only after a denial, so it is not cached: a secret fixed on either side is seen on the next offer.
+// A transport failure is rethrown, so the refusal reports the outage instead of a guess.
 async function bridgeRefusesFreshIds(signal) {
-  if(freshIdsRefused!==null) return freshIdsRefused;
   const probe='acp-'+randomUUID().replaceAll('-','').slice(0,24);
-  try { await call(`/get?id=${probe}&peek=1&admission=1`, probe, { signal }); return false; }
+  try { await adminRequest(P.socket, `/get?id=${probe}&peek=1&admission=1`, { token: tokenFor(probe), signal, timeoutMs: 5000 }); return false; }
   catch(e) {
-    if(e.owner_access_unavailable===true||e.message==='invalid owner capability') return freshIdsRefused=true;
-    if(e.message==='assignment not found'||e.message==='message not found') return freshIdsRefused=false;
-    return false;
+    if(e.message==='assignment not found'||e.message==='message not found') return false;
+    // unknown_request means the bridge accepted this home's credentials but could not verify the ACP secret.
+    if(e.owner_access_unavailable===true||e.message==='invalid owner capability'||e.code==='unknown_request') return true;
+    throw e;
   }
 }
 // The stored row for this request id with our token: null when the bridge has no such row, a Refusal when it is not ours.
