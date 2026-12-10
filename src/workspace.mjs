@@ -18,6 +18,8 @@ import { afterBridgePreparation, bridgePreparedRetentionOptions, rememberBridgeP
 import { resolvePreparedGoModules, prepareGoModulesInChild, goModulesUnsupported } from './prepared-go-modules.mjs';
 import { resolvePreparedPnpm, preparePnpmInChild, pnpmUnsupported, pnpmInputFiles } from './prepared-pnpm.mjs';
 import { ownerReportArtifactBytes } from './owner-report-artifact.mjs';
+import { bindFinishMaterialization, materializeDelegatedCandidateInWorker, removeDelegatedCandidate } from './delegated-materialized-candidate.mjs';
+import { readPrivateMaterializedCandidate } from './delegated-results-store.mjs';
 import { withCheckCoverage } from './check-coverage.mjs';
 import { runHostBudget, parseHostBudget } from './host-budget.mjs';
 import { readVerifiedHostStop, sealHostNotStarted } from './host-budget-receipts.mjs';
@@ -26,6 +28,7 @@ import { reverifyHostStop } from './host-stop-reverify.mjs';
 
 const sha=b=>createHash('sha256').update(b).digest('hex');
 const root=workspaceRoot();
+const materializedCandidates=path.join(root,'materialized-candidates');
 const WORKSPACE_RETENTION_MS=6*3600000;
 // Cleanup runs inside the live server, so every step is an awaited child process or fs.promises call:
 // Synchronous cleanup can block restarts and periodic work; use asynchronous operations.
@@ -1142,9 +1145,14 @@ export class Workspace {
     // Only a terminal assignment loses its tree. A late or audit-only finish can be recorded while a replacement grant is live.
     if(!this.store.db.prepare("SELECT 1 FROM assignments WHERE request_id=? AND status IN ('finished','cancelled')").get(requestId)) return null;
     if(!cacheOnly&&this.cleanupInFlight.has(requestId)) return null;
+    if(!cacheOnly&&this.materializationInFlight?.has(requestId)) return null;
     if(!cacheOnly) this.cleanupInFlight.add(requestId);
     try {
       const row=this.store.db.prepare('SELECT path FROM workspaces WHERE request_id=?').get(requestId);
+      // Candidate cleanup has its own identity and does not require the worktree or mirror row.
+      const candidate=!cacheOnly?readPrivateMaterializedCandidate(this.store.db,requestId):null;
+      if(candidate&&!removeDelegatedCandidate(materializedCandidates,candidate))
+        throw new Error('materialized candidate cleanup could not be confirmed');
       if(!row) return null;
       const expectedPath=path.join(worktrees,requestId);
       let treeAbsent=false;
@@ -1160,7 +1168,6 @@ export class Workspace {
       if(row.path!==expectedPath) throw Object.assign(new Error('workspace cleanup path mismatch'),{request_id:requestId,cleanup_integrity:true});
       if(treeAbsent&&(pathExistsOrThrow(row.path)||fs.lstatSync(worktrees,{throwIfNoEntry:false})?.isDirectory()!==true)) return null;
       if(!treeAbsent&&pathExistsOrThrow(row.path)) await gitAsync(['-C',mirror,'worktree','remove','--force',row.path]);
-      // Keep the row until the sidecar is gone, so the sweep can retry after the tree is removed.
       fs.rmSync(this.ignoredWrittenFile(requestId),{force:true});
       this.store.db.prepare('DELETE FROM workspaces WHERE request_id=?').run(requestId);
       return 'removed';
@@ -1931,6 +1938,50 @@ export class Workspace {
     try {return this.store.transaction(()=>this.snapshotInTransaction(requestId,claimId,subject,worker,cleanup=>rollback.push(cleanup)));}
     catch(error) {for(const cleanup of rollback)cleanup();throw error;}
   }
+  scheduleCommittedMaterialization(requestId,reportId,run=materializeDelegatedCandidateInWorker) {
+    const active=this.materializationInFlight??=new Set();
+    if(active.has(requestId)||active.size>=2) return null;
+    active.add(requestId);
+    return new Promise(resolve=>setImmediate(resolve)).then(async()=>{
+      const row=this.store.db.prepare(`SELECT r.claim_id,r.workspace_evidence,rr.body,c.epoch,w.path
+        FROM reports r JOIN assignments a USING(request_id)
+        JOIN delegated_result_receipts rr ON rr.report_id=r.receipt_id AND rr.request_id=r.request_id
+        JOIN claims c ON c.request_id=r.request_id AND c.claim_id=r.claim_id
+        JOIN workspaces w ON w.request_id=r.request_id
+        WHERE r.request_id=? AND r.receipt_id=? AND r.late=0 AND a.status='finished'`).get(requestId,reportId);
+      if(!row||row.path!==path.join(worktrees,requestId)) return null;
+      const sealedPatch=JSON.parse(row.body).candidate;
+      const baseSha=JSON.parse(row.workspace_evidence??'null')?.base_sha;
+      if(!sealedPatch?.artifact_id||!baseSha||sealedPatch.size>16*1024*1024) return null;
+      const mirror=savedWorkspaceMirror(row.path,requestId);
+      if(!mirror) return null;
+      const stored=this.artifact(sealedPatch.artifact_id,requestId);
+      if(stored.row.kind!=='patch'||stored.row.claim_id!==row.claim_id||
+        stored.row.origin_claim_id!==row.claim_id||stored.row.origin_epoch!==row.epoch||
+        stored.row.sha256!==sealedPatch.sha256||stored.bytes.length!==sealedPatch.size) return null;
+      fs.mkdirSync(materializedCandidates,{recursive:true,mode:0o700});
+      const result=await run({root:materializedCandidates,mirror,workerWorkspace:row.path,
+        request_id:requestId,report_id:reportId,base_sha:baseSha,patch_sha256:sealedPatch.sha256,patch:stored.bytes});
+      const binding=bindFinishMaterialization({request_id:requestId,report_id:reportId,claim_id:row.claim_id,epoch:row.epoch,
+        base_sha:baseSha,patch_sha256:sealedPatch.sha256,...result},
+        {requestId,claimId:row.claim_id,epoch:row.epoch,sealedPatch,baseSha});
+      let updated=false;
+      try {
+        if(!binding) return null;
+        updated=this.store.transaction(()=>this.store.db.prepare(`UPDATE delegated_results
+          SET fields=json_set(fields,'$.candidate',json(?))
+          WHERE report_id=? AND request_id=? AND json_type(fields,'$.candidate') IS NULL
+            AND EXISTS(SELECT 1 FROM reports r JOIN assignments a USING(request_id)
+              WHERE r.receipt_id=? AND r.request_id=? AND r.claim_id=? AND r.late=0 AND a.status='finished')`)
+          .run(JSON.stringify(binding.candidate),reportId,requestId,reportId,requestId,row.claim_id).changes===1);
+        return updated?binding.candidate:null;
+      } finally {
+        if(result?.candidate&&(!updated||binding?.candidate?.state!=='materialized'))
+          removeDelegatedCandidate(materializedCandidates,result.candidate);
+      }
+    }).finally(()=>active.delete(requestId));
+  }
+
   snapshotInTransaction(requestId,claimId,subject,worker,onRollback) {
     if(!this.store.db.isTransaction)throw new Error('snapshot requires a caller-owned transaction');
     if(this.activeChecks.has(requestId))throw new Error('check still running');

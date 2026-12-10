@@ -104,7 +104,7 @@ test('opening a v78 store twice preserves the existing result and lifecycle',t=>
   const rawReport=()=>f.store.db.prepare('SELECT * FROM reports WHERE request_id=?').get(id);
   const lifecycle=()=>f.store.db.prepare('SELECT * FROM lifecycle_events WHERE request_id=? ORDER BY id').all(id);
   const reportBefore=JSON.stringify(rawReport()), lifecycleBefore=JSON.stringify(lifecycle());
-  const {delegated_result,...before}=f.store.get(id).report;
+  const {delegated_result,check_evidence_scope,...before}=f.store.get(id).report;
   // The migration is additive; remove exactly its objects to recreate a v78
   // database with an existing report, claim, notification and lifecycle.
   f.store.db.exec(`DROP TRIGGER delegated_result_delivery_state; DROP TABLE delegated_result_obligations;

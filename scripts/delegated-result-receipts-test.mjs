@@ -1,14 +1,17 @@
 import assert from 'node:assert/strict';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
-import { createHash } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { Store } from '../src/store.mjs';
 import { Workspace } from '../src/workspace.mjs';
 import { gitEnv } from '../src/git-env.mjs';
-import { materializeDelegatedCandidate, recheckDelegatedCandidate, removeDelegatedCandidate } from '../src/delegated-materialized-candidate.mjs';
+import { verifyMaterializedCandidate } from '../src/delegated-candidate-verifier.mjs';
+import { createFirstPartyBuildCache } from '../src/delegated-build-output-cache.mjs';
+import { FINISH_MATERIALIZATION, materializeDelegatedCandidate, materializeDelegatedCandidateInWorker, recheckDelegatedCandidate, removeDelegatedCandidate } from '../src/delegated-materialized-candidate.mjs';
+import { readPrivateMaterializedCandidate } from '../src/delegated-results-store.mjs';
 
 const subject='fixture-subject', worker='dot', sha='a'.repeat(64), lock='b'.repeat(64);
 function fixture(t) {
@@ -181,7 +184,8 @@ function materializationFixture(t,{links=false}={}) {
   const git=(directory,...args)=>execFileSync('git',args,{cwd:directory,env:gitEnv(),encoding:'utf8'}).trimEnd();
   git(mirror,'init','--quiet','--template=','--object-format=sha1');
   writeFileSync(join(mirror,'example.txt'),'before\n');
-  git(mirror,'add','--','example.txt');
+  writeFileSync(join(mirror,'fixture.lock'),'lock-v1\n');
+  git(mirror,'add','--','example.txt','fixture.lock');
   git(mirror,'-c','user.name=Fixture','-c','user.email=fixture@invalid','commit','--quiet','-m','base');
   let gitlink;
   if(links) {
@@ -228,6 +232,71 @@ test('an invalid patch leaves no materialized directory and provides a bounded r
   assert.deepEqual(materializeDelegatedCandidate({...request,patch,patch_sha256}),
     {candidate:null,reason:'patch_does_not_apply'});
   assert.deepEqual(readdirSync(root),[]);
+});
+
+for(const scenario of ['exact','unappliable','changed']) {
+  test(`finish stores the candidate result atomically (${scenario})`,t=>{
+    const {root,request,expectedTree,workerWorkspace}=materializationFixture(t);
+    const {store}=fixture(t), id='materialized-finish';
+    const claim=start(store,id), report_id=`report_${randomUUID()}`;
+    const patch=scenario==='unappliable'?Buffer.from(request.patch.toString().replace('-before\n','-unrelated\n')):request.patch;
+    const patch_sha256=createHash('sha256').update(patch).digest('hex');
+    assert.equal(store.db.isTransaction,false);
+    const prepared={request_id:id,claim_id:claim.claim_id,epoch:claim.epoch,report_id,
+      base_sha:request.base_sha,patch_sha256,
+      ...materializeDelegatedCandidate({...request,request_id:id,report_id,patch,patch_sha256})};
+    const finalBytes=scenario==='changed'?Buffer.from('a different final candidate'):patch;
+    const finalHash=createHash('sha256').update(finalBytes).digest('hex');
+    const ready={artifact_id:'art_candidate_final',kind:'patch',size:finalBytes.length,sha256:finalHash};
+    store.db.prepare(`INSERT INTO artifacts(id,request_id,claim_id,kind,path,size,sha256,sealed,created_at,
+      origin_claim_id,origin_epoch) VALUES(?,?,?,'patch','fixture-only',?,?,1,?,?,?)`)
+      .run(ready.artifact_id,id,claim.claim_id,ready.size,ready.sha256,store.stamp(),claim.claim_id,claim.epoch);
+    const done=store.finish(id,claim.claim_id,'blocked','reason: tests_not_runnable, fixture',
+      'artifact candidate fixture',subject,null,worker,null,()=>{
+        assert.equal(store.db.isTransaction,true);
+        return {base_sha:request.base_sha,diff_sha256:finalHash,diff_bytes:ready.size,diff_omissions_total:0,
+          patch_artifact:ready,[FINISH_MATERIALIZATION]:prepared};
+      });
+    const report=store.get(id).report, projected=report.delegated_result.candidate;
+    assert.equal(done.receipt_id,report_id);
+    assert.equal(report.delegated_result.verification.state,'not_run');
+    assert.equal(projected.materialized_path,undefined,'public report does not disclose private local directories');
+    if(scenario==='exact') {
+      assert.equal(projected.state,'materialized');
+      assert.equal(projected.git_tree,expectedTree);
+      assert.equal(projected.tree_digest,prepared.candidate.tree_digest);
+      const saved=readPrivateMaterializedCandidate(store.db,id);
+      assert.equal(saved.artifact_id,ready.artifact_id);
+      assert.equal(saved.materialized_path,prepared.candidate.materialized_path);
+      assert.equal(removeDelegatedCandidate(root,saved),true);
+      assert.equal(readFileSync(join(workerWorkspace,'example.txt'),'utf8'),'worker\n');
+    } else {
+      assert.deepEqual(projected,{state:'none',reason:scenario==='changed'?'candidate_changed':'patch_does_not_apply'});
+      assert.equal(readPrivateMaterializedCandidate(store.db,id),null);
+    }
+  });
+}
+
+test('background materialization takes a sealed fixture snapshot off the finish event loop',async t=>{
+  const {root,request}=materializationFixture(t);
+  const pending=materializeDelegatedCandidateInWorker(request);
+  assert.ok(pending instanceof Promise);
+  const {candidate,reason}=await pending;
+  assert.equal(reason,null);
+  assert.equal(readFileSync(join(candidate.materialized_path,'example.txt'),'utf8'),'after\n');
+  assert.equal(recheckDelegatedCandidate(root,candidate).ok,true);
+});
+
+test('materialization cannot start without a matching durable report receipt',async t=>{
+  const {store}=fixture(t),id='materialize-no-report';
+  start(store,id);
+  const workspace=Object.assign(Object.create(Workspace.prototype),{store});
+  let launched=false;
+  const missing=workspace.scheduleCommittedMaterialization(id,'report-no-commit',async()=>{launched=true;return null;});
+  assert.ok(missing instanceof Promise);
+  assert.equal(await missing,null);
+  assert.equal(launched,false);
+  assert.equal(store.db.prepare('SELECT count(*) n FROM artifacts WHERE request_id=?').get(id).n,0);
 });
 
 test('the seal rejects exact Git metadata and tree changes before interpreting config',t=>{
@@ -279,4 +348,102 @@ test('a renameable root ancestor, overlapping mirror, or missing cleanup root fa
   assert.equal(removeDelegatedCandidate(join(root,'missing'),candidate),false);
   assert.equal(removeDelegatedCandidate(root,candidate),true);
   assert.equal(removeDelegatedCandidate(root,candidate),true);
+});
+
+function sealedFixture(t) {
+  const {root,request,workerWorkspace}=materializationFixture(t);
+  const {candidate,reason}=materializeDelegatedCandidate(request);
+  assert.equal(reason,null);
+  const readTreeDigest=seal=>{
+    // The verifier passes its identity envelope, not the full private
+    // materializer record. Preserve the Git tree from the same exact seal.
+    for(const field of ['request_id','report_id','base_sha','patch_sha256','tree_digest','materialized_path'])
+      assert.equal(seal[field],candidate[field],field);
+    return recheckDelegatedCandidate(root,candidate).tree_digest;
+  };
+  return {candidate,request,root,workerWorkspace,readTreeDigest};
+}
+const plan=(checks,acceptance=[])=>({plan:{id:'owner-plan',version:1,checks},acceptance});
+function tinyCandidateCheck(cwd,expected,mutate=false) {
+  const command="const fs=require('node:fs'); const ok=fs.readFileSync('example.txt','utf8').trim()===process.argv[1]; if(process.argv[2]==='true') fs.writeFileSync('example.txt','changed during check\\n'); process.exit(ok?0:3);";
+  const status=spawnSync(process.execPath,['-e',command,expected,String(mutate)],{cwd,env:gitEnv(),timeout:5000}).status;
+  assert.ok(Number.isInteger(status),'native fixture command must exit');
+  return {state:'exited',exit_code:status};
+}
+
+test('E5 counts every required and acceptance check, not just the green shard',async t=>{
+  const sealed=sealedFixture(t);
+  const called=[];
+  const runCheck=({materialized_path,check_id})=>{
+    called.push(check_id);
+    return tinyCandidateCheck(materialized_path,check_id==='reject'?'unexpected':'after');
+  };
+  const run=(frozen,stillPermitted=()=>true)=>verifyMaterializedCandidate({...sealed,frozen,stillPermitted,runCheck});
+  const missing=await run(plan(['green','withdrawn']),id=>id!=='withdrawn');
+  assert.equal(missing.receipts[0].state,'passed');
+  assert.equal(missing.verification.state,'not_run');
+  assert.equal(missing.verification.checks[1].reason,'permission_withdrawn');
+  assert.deepEqual(called,['green']);
+  const failed=await run(plan(['green'],['reject']));
+  assert.equal(failed.verification.state,'failed');
+  assert.equal(failed.verification.acceptance[0].state,'failed');
+  assert.equal(failed.receipts[1].exit_code,3);
+  const good=await run(plan(['green'],['accept']));
+  assert.equal(good.verification.state,'passed');
+  assert.deepEqual(good.receipts.map(r=>[r.check_id,r.exit_code]),[['green',0],['accept',0]]);
+});
+
+test('E5 refuses a green process result if the sealed candidate changes during it',async t=>{
+  const sealed=sealedFixture(t);
+  const out=await verifyMaterializedCandidate({...sealed,frozen:plan(['green','second']),stillPermitted:()=>true,
+    runCheck:({materialized_path})=>{
+      // Only the child process’s disposable synthetic file is modified, before exit.
+      return tinyCandidateCheck(materialized_path,'after',true);
+    }
+  });
+  assert.equal(out.verification.state,'not_run');
+  assert.equal(out.verification.reason,'candidate_changed');
+  assert.equal(out.receipts[0].exit_code,0);
+  assert.notEqual(out.receipts[0].start_tree_digest,out.receipts[0].end_tree_digest);
+  assert.equal(out.receipts.length,1,'do not run another check on modified fixture');
+});
+
+test('E5 never substitutes stale first-party output for a new candidate on the same lock',async t=>{
+  const sealed=sealedFixture(t);
+  const sha=bytes=>createHash('sha256').update(bytes).digest('hex');
+  const oldPatch=Buffer.from(sealed.request.patch.toString().replace('+after\n','+cached\n'));
+  const oldCandidate=materializeDelegatedCandidate({...sealed.request,patch:oldPatch,patch_sha256:sha(oldPatch)}).candidate;
+  assert.ok(oldCandidate);
+  const oldOutput=readFileSync(join(oldCandidate.materialized_path,'example.txt'));
+  const oldLock=readFileSync(join(oldCandidate.materialized_path,'fixture.lock'));
+  const sameLock=readFileSync(join(sealed.candidate.materialized_path,'fixture.lock'));
+  assert.deepEqual(sameLock,oldLock);
+  const stale=oldCandidate.tree_digest,current=sealed.candidate.tree_digest;
+  assert.notEqual(stale,current);
+  const common={repository:'fixture/repo',package_id:'example',dependency_sha256:sha(sameLock),
+    recipe_sha256:sha('fixture recipe'),toolchain_sha256:sha('fixture node'),environment_sha256:sha('fixture env')};
+  const previouslyBuilt={artifact_id:'fixture-old-build',sha256:sha(oldOutput)};
+  const requested=[];
+  const lookup=createFirstPartyBuildCache({
+    verifyInputs:({inputs})=>[stale,current].includes(inputs.source_tree_sha256),
+    buildAndSeal:({inputs,key})=>{
+      requested.push(inputs.source_tree_sha256);
+      return inputs.source_tree_sha256===stale ? {...previouslyBuilt,build_key:key} : null;
+    },
+    verifyArtifact:(artifact,context)=>artifact.artifact_id===previouslyBuilt.artifact_id&&artifact.sha256===previouslyBuilt.sha256&&(!context||artifact.build_key===context.key)
+  });
+  assert.equal((await lookup({...common,source_tree_sha256:stale})).state,'rebuilt');
+  let checks=0;
+  const out=await verifyMaterializedCandidate({...sealed,frozen:plan(['needs-build']),stillPermitted:()=>true,
+    runCheck:async ({materialized_path})=>{
+      const build=await lookup({...common,source_tree_sha256:current});
+      if(!build.artifact) return {state:'not_run'};
+      checks++;
+      return tinyCandidateCheck(materialized_path,'after');
+    }
+  });
+  assert.deepEqual(requested,[stale,current]);
+  assert.equal(checks,0,'previous bytes cannot authorize the new candidate’s check');
+  assert.equal(out.verification.state,'not_run');
+  assert.equal(out.receipts[0].exit_code,null);
 });
