@@ -7,10 +7,10 @@ const fetch=fetchForPublicHost('dot-bridge.example.test');
 // Pin the serialized advertised tools, including field order, descriptions and annotations.
 // Modern catalogs advertise the 90-second T3 wait bound and the optional test-file selector; the frozen legacy hash stays unchanged.
 const hashes={
-  'stable/t3-0':'a924448ff9602b2fca4265fecd8a1826589be057528fba2257e1714a8943b893',
-  'stable/t3-1':'90848a2cdd3ca87d33d05db0e92ab445a5f9e54fe3d53656cb7a9a3834d4df16',
-  'questions-v1/t3-0':'bad04a26dc893457511511e16f7d20598f93afa8452ad0ca892b69c255a497b2',
-  'questions-v1/t3-1':'f5999b97a9e0e8a29c7d33bdcc523092904619ee8b5a2df1b08fed15602dece9',
+  'stable/t3-0':'9d507e81438065405aa507a80ec31ab02851ed6ad8bc4f8027a226e4a0933283',
+  'stable/t3-1':'1295012a35125dea25aae9aae2517149e50b11ad9608223cd828d97de2d00d4f',
+  'questions-v1/t3-0':'3dbbeb2b27699bc1a514c5a620660ec9ed6d5bfa550f0267a357d1070d3eabef',
+  'questions-v1/t3-1':'c0339539a1f3d96fd615b85ae7e22ac5d5fc895778d3a338405ea2cef33900bc',
   'protocol-v0/t3-0':'f9a6456fb0e7ec80bed28b985cab1b4585b645f1ed0111f5338e8cd5737486b5',
   'protocol-v0/t3-1':'a9f93e24d2c6f13a0e8211b01ebe4b472045012fc82b2c4a55cf776bf97efb44',
   'legacy-v46/t3-0':'0cbbaf9ab90346d0e06fb1413f62f8e834cd6d61010a48b52d3c6e2b2d8d3cbc',

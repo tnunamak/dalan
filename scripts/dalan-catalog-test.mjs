@@ -83,7 +83,7 @@ test('explicit T3 opt-in allows only announced schema changes; default refuses r
    if(profile==='stable'&&!process.env.DALAN_TEST_UPGRADE_FROM)assert.equal((await notice(off,'notify_owner','before restart')).isError,false);
    await off.stop();
    const enabled=await start(root,home,profile,'1'),actualTools=await enabled.tools(),actual=schemas(actualTools);
-   if(beforeTools)assert.deepEqual(actualTools.filter(tool=>!['notify_owner','list_tools','call_tool_read','call_tool_write'].includes(tool.name)).map(v1Surface),beforeTools,profile+' changed an existing tool field despite explicit T3 opt-in');
+   if(beforeTools)assert.deepEqual(actualTools.filter(tool=>!['release','notify_owner','list_tools','call_tool_read','call_tool_write'].includes(tool.name)).map(v1Surface),beforeTools,profile+' changed an existing tool field despite explicit T3 opt-in');
    if(profile==='stable') {
     const replay=await notice(enabled,'notify_owner','changed text after upgrade');
     assert.equal(replay.isError,false);assert.deepEqual(JSON.parse(replay.content[0].text),{notified:true});assert.equal(notices.length,1,'alias sent a duplicate after restart');
@@ -93,7 +93,7 @@ test('explicit T3 opt-in allows only announced schema changes; default refuses r
    if(before) {
     const names=new Set(before.map(tool=>tool.name));
     assert.deepEqual(actual.filter(tool=>names.has(tool.name)).map(v1Surface),before,profile+' lost an old name or input schema');
-    assert.deepEqual(actual.filter(tool=>!names.has(tool.name)).map(tool=>tool.name),profile==='legacy-v46'?[]:['notify_owner','list_tools','call_tool_read','call_tool_write']);
+    assert.deepEqual(actual.filter(tool=>!names.has(tool.name)).map(tool=>tool.name),profile==='legacy-v46'?[]:['release','notify_owner','list_tools','call_tool_read','call_tool_write']);
    }
    if(profile==='legacy-v46')assert.deepEqual(actual,schemas(legacy));
    else {assert(actual.some(tool=>tool.name==='notify_owner'));assert.equal(actual.filter(tool=>tool.name.startsWith('notify')).length,1,'only notify_owner is advertised');assert.equal(actual.filter(tool=>tool.name.startsWith('t3_')).length,6);}
