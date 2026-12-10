@@ -130,8 +130,20 @@ const mapping = text => {
   const entry = /^(?:'([^']+)'|"([^"]+)"|([^\s'":#].*?)):(?:\s+(.*)|\s*$)/.exec(text);
   return entry ? [entry[1] ?? entry[2] ?? entry[3], entry[4] ?? ''] : null;
 };
-function localArchive(value, importer = '.') {
-  const spec = scalar(value);
+// An importer version or snapshot may append one or more registry peer
+// identities. Parse only canonical package@semver groups and never treat
+// peer syntax as an archive location or as its integrity declaration.
+function stripArchivePeerSuffix(spec) {
+  const hit=/\.tgz(?=\()/.exec(spec??'');
+  if(!hit) return spec;
+  const end=hit.index+4, suffix=spec.slice(end);
+  if(!/^(?:\((?:@[A-Za-z0-9_.-]+\/)?[A-Za-z0-9_.-]+@[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?(?:\+[A-Za-z0-9.-]+)?\))+$/.test(suffix))
+    throw new Error('unsupported local tarball peer identities');
+  return spec.slice(0,end);
+}
+function localArchive(value, importer = '.', allowPeerSuffix = false) {
+  const raw = scalar(value);
+  const spec = allowPeerSuffix ? stripArchivePeerSuffix(raw) : raw;
   const match = /^(?:(.+)@)?file:(\S+)$/.exec(spec ?? '');
   const name = match?.[1] ?? null;
   const suffix = match?.[2]?.replace(/^\.\//, '');
@@ -261,7 +273,7 @@ export function parseLock(lockText) {
       if (section === 'snapshots' && LOCAL.test(line)) {
         // A snapshot with no dependencies is written `key: {}`.
         if (item && /^(?:\{\s*\})?$/.test(item[1])) {
-          const value = localArchive(item[0]);
+          const value = localArchive(item[0],'.',true);
           if (value.name) { references.push({ value }); continue; }
         }
         const dep = /^ {6}\S/.test(line) ? mapping(line.slice(6)) : null;
@@ -285,7 +297,7 @@ export function parseLock(lockText) {
       const localSpec = LOCAL.test(row.specifier ?? ''), localVersion = LOCAL.test(row.version ?? '');
       if (!localSpec && !localVersion) continue;
       if (!localVersion || row.importer !== '.' && !safeImporter(row.importer)) throw new Error('local .tgz importer is missing its pinned resolution or has an unsupported path');
-      const version = localArchive(row.version), archive = requireArchive(archives, version, version.name ?? row.dep);
+      const version = localArchive(row.version,'.',true), archive = requireArchive(archives, version, version.name ?? row.dep);
       if (localSpec) {
         const spec = localArchive(row.specifier, row.importer);
         if (spec.file !== archive.file || spec.name && spec.name !== archive.name) throw new Error('local .tgz importer specifier and version disagree');
@@ -455,8 +467,13 @@ function inputs(source, env = process.env, versionTimeoutMs = 5000) {
   const root = path.resolve(source);
   if (fs.realpathSync(root) !== root || !fs.lstatSync(root).isDirectory()) throw failure('dependencies_invalid', 'source directory must be canonical');
   const captured = new Map();
-  const read = name => {
-    if (captured.has(name)) return captured.get(name);
+  const read = (name,capBytes=null) => {
+    if(captured.has(name)) {
+      const previous=captured.get(name);
+      if(capBytes!==null&&previous&&previous.length>capBytes)
+        throw failure('dependencies_invalid','local tarball exceeds its compressed size limit');
+      return previous;
+    }
     const file = path.join(root, name), dir = path.dirname(file);
     try {
       if (dir !== root && fs.realpathSync(dir) !== dir) throw failure('dependencies_invalid', 'workspace or tarball path must not contain links');
@@ -464,7 +481,7 @@ function inputs(source, env = process.env, versionTimeoutMs = 5000) {
       if (error.code === 'dependencies_invalid') throw error;
       throw failure('dependencies_invalid', 'cannot resolve workspace input directory: ' + name);
     }
-    const bytes = readRegular(file, true);
+    const bytes = readRegular(file, true, capBytes);
     captured.set(name, bytes);
     return bytes;
   };
@@ -475,12 +492,16 @@ function inputs(source, env = process.env, versionTimeoutMs = 5000) {
   const workspaceYaml = input.workspaceYaml ?? Buffer.alloc(0);
   const policy = parsed.archives.size ? sensitivePolicyPaths() : null;
   if (policy?.error) throw failure('dependencies_invalid', 'local .tgz cannot be prepared while the owner path policy is unavailable');
+  const maximumLocalArchiveBytes=32*1024*1024;
+  let remainingLocalArchiveBytes=128*1024*1024;
   const archives = verifyArchives(parsed, name => {
     if (withheldRepoPath(name, policy.paths)) throw failure('dependencies_invalid', 'local .tgz is excluded by the owner path policy');
     const file = path.join(root, name);
     try {
       if (fs.realpathSync(file) !== file) throw failure('dependencies_invalid', 'local .tgz path must not contain links: ' + name);
-      return read(name);
+      const archive=read(name,Math.min(maximumLocalArchiveBytes,remainingLocalArchiveBytes));
+      remainingLocalArchiveBytes-=archive?.length??0;
+      return archive;
     } catch (error) {
       if (error.code === 'dependencies_invalid') throw error;
       throw failure('dependencies_invalid', 'cannot read regular local .tgz: ' + name);
