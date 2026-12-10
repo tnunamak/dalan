@@ -40,7 +40,7 @@ import {defineProtocolRetentionInTransaction,assertProtocolAvailable as checkPro
 import {migrateProtocolDelivery} from './protocol-delivery-driver.mjs';
 import {migrateProtocolStopObserver} from './protocol-stop-observer.mjs';
 import { migrateDelegatedResults, recordDelegatedResult, readDelegatedResult } from './delegated-results-store.mjs';
-import { isBridgeVerified } from './delegated-result-fields.mjs';
+import { HOST_CHECK_EVIDENCE_SCOPE, isBridgeVerified } from './delegated-result-fields.mjs';
 import { delegatedCandidate, migrateDelegatedReceipts, recordDelegatedReceipts, recordDelegatedUse } from './delegated-receipts-store.mjs';
 import {destinationVersion,validT3ThreadId} from './destinations/index.mjs';
 
@@ -1663,13 +1663,14 @@ export class Store {
       accepted+=row.accepted;
       const verified=isBridgeVerified(row.has_delegated_result,row.verification_state,row.check_passed);
       check_passed+=Number(verified);
+      const checkFailed=row.has_delegated_result?row.verification_state==='failed':Boolean(row.check_failed);
       const duration=Date.parse(row.reported_at)-Date.parse(row.claimed_at);
       if(row.status==='finished'&&Number.isFinite(duration)&&duration>=0) durations.push(duration);
       // A plain acceptance is a disposition on a report, not evidence that anything landed.
       if(row.status==='finished'&&row.outcome===PROVIDER_REFUSAL) outcomes.refused_by_provider++;
       else if(row.integrated||row.applied) outcomes.landed++;
       else if(verified) outcomes.check_passed++;
-      else if(row.check_failed) outcomes.checks_failed++;
+      else if(checkFailed) outcomes.checks_failed++;
       else if(row.status==='finished'&&row.outcome==='completed') outcomes.finished_unchecked++;
       else {
         const {failure_type}=this.failureFields(row.request_id);
@@ -1724,6 +1725,8 @@ export class Store {
       if(row.worker_unclassified) unclassified_worker_runs++;
       const verified=isBridgeVerified(row.has_delegated_result,row.verification_state,row.bridge_pass);
       // Keep historical evidence counts, but a new typed result must not be
+      const bridgeFailed=row.has_delegated_result?row.verification_state==='failed':Boolean(row.bridge_fail);
+      const bridgeUnavailable=!row.has_delegated_result&&row.bridge_unavailable;
       // advertised as bridge-verified merely because an old check ran.
       if(verified||(!row.has_delegated_result&&(row.bridge_fail||row.bridge_unavailable))) evidence[TRUST.bridge]++;
       if(row.worker_pass||row.worker_fail||row.worker_unavailable) evidence[TRUST.worker]++;
@@ -1731,8 +1734,8 @@ export class Store {
         passing[verified?(row.worker_pass?'both':'bridge_verified_only'):'worker_attested_only']++;
       } else {
         count++;
-        if(row.bridge_fail||row.worker_fail) outcomes.check_failed++;
-        else if(row.bridge_unavailable||row.worker_unavailable) outcomes.check_unavailable++;
+        if(bridgeFailed||row.worker_fail) outcomes.check_failed++;
+        else if(bridgeUnavailable||row.worker_unavailable) outcomes.check_unavailable++;
         else outcomes.no_check_run++;
       }
     }
@@ -3273,7 +3276,11 @@ export class Store {
     if(report) { report.trust=TRUST.worker; Object.assign(report,Store.resultAuthority(!!report.late)); }
     if(report) {
       const delegated = readDelegatedResult(this.db,report.receipt_id);
-      if(delegated) report.delegated_result = delegated;
+      if(delegated) {
+        report.delegated_result=delegated;
+        // Keep factual timings/exits, but mark their scope where raw evidence is returned.
+        report.check_evidence_scope=HOST_CHECK_EVIDENCE_SCOPE;
+      }
     }
     const lateRow=this.db.prepare('SELECT summary,truncated,full_sha256,created_at FROM late_evidence WHERE request_id=? ORDER BY created_at LIMIT 1').get(id);
     const late_evidence=lateRow?{...lateRow,truncated:!!lateRow.truncated}:null;
@@ -3304,7 +3311,8 @@ export class Store {
     const events=this.db.prepare(`SELECT request_id,claim_id,epoch,worker,type,at,outcome,source,actor,reason
       FROM lifecycle_events WHERE request_id=? ORDER BY id`).all(id);
     const timing=summarizeWorkTiming(collectWorkTiming(events),id,a.status);
-    const lifecycle_events=events.map(({type,at,actor,reason})=>({type,at,actor,reason}));
+    const lifecycle_events=events.map(({type,at,actor,reason})=>({type,at,actor,reason,
+      ...(report?.delegated_result&&type.startsWith('check_')?{evidence_scope:HOST_CHECK_EVIDENCE_SCOPE}:{})}));
 
     return {...this.destinationFields(id),...(this.pullQueue.row(id)?{work_order_id:this.pullQueue.row(id).work_order_id,child_request_id:id}:{}),request_id:id,timing,supersedes,superseded_by,revises,...(follows?{follows:{...follows}}:{}),revised_by:this.newerRevision(id),apply:this.applyState(id),target_worker:a.target_worker,assignment:JSON.parse(a.payload),delivery_mode:a.delivery,t3_muted:this.deliveryMuted(id),thread_id:a.thread_id||null,environment_id:a.environment_id||null,parent_generation:a.parent_generation??null,status:a.status,execution:a.execution,required_capabilities:a.required_capabilities?JSON.parse(a.required_capabilities):[],review:!!a.review,created_at:a.created_at,valid_until:a.valid_until??null,valid_until_source:a.valid_until_source??null,expiry_requeues:a.expiry_requeues??0,...this.failureFields(id),cancelled_at:a.cancelled_at,cancelled_reason:a.cancelled_reason??null,cancellation_requested:!!a.cancelled_at,authority_revoked:authorityRevoked,...this.sandboxStop(id,authorityRevoked),claim,progress,lifecycle_events,report:report??null,late_evidence,delivery,...(resultDelivery?{result_delivery:resultDelivery}:{}),watch,owner_notes:this.ownerNotes(id),...this.workerRunsFor(id),publication_authority:this.publicationAuthority(id),worker_break_notices:this.breakNotices(id),claim_denied:this.claimDenial(id),skipped_by_worker:a.skipped_at?{at:a.skipped_at,listed_count:a.listed_count,passed_over:a.passed_over}:null,pr_preflights:this.db.prepare("SELECT phase,evidence FROM pr_preflights WHERE request_id=? ORDER BY CASE phase WHEN 'submit' THEN 0 ELSE 1 END").all(id).map(row=>({phase:row.phase,...JSON.parse(row.evidence)}))};
   }

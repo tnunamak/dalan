@@ -7,6 +7,27 @@ export function isBridgeVerified(hasDelegatedResult, verificationState, legacyPa
   return hasDelegatedResult ? verificationState === 'passed' : Boolean(legacyPassed);
 }
 const id = value => typeof value === 'string' && value.trim() === value && value.length > 0;
+
+export const HOST_CHECK_EVIDENCE_SCOPE='workspace_observation_not_candidate_verification';
+
+// Legacy results keep their historical prose. Typed reports keep the raw
+// bridge observation, but only delegated_result.verification can say the
+// candidate passed or failed.
+export function describeHostCheckObservations(checks,delegated) {
+  const observedOnly=delegated!=null;
+  const word=c=>c.status!=='completed'?c.status:c.timed_out?'timed out':
+    c.exit_code===null?'outcome unavailable':observedOnly?`observed exit ${c.exit_code}`:
+      c.exit_code===0?(c.phase==='check'?'passed':'completed'):`failed (exit ${c.exit_code})`;
+  const labels={delivered:observedOnly?'matching recorded diff digest':'delivered diff',
+    earlier:'earlier diff',unavailable:'diff unavailable'};
+  const said=checks.map(c=>`${c.check_id}${c.phase==='install'?' install phase':''} ${word(c)}${c.duration_ms!=null?` in ${(c.duration_ms/1000).toFixed(1)} s`:''} (${labels[c.diff_relation]}${c.claim_relation==='prior_claim'?'; prior claim':''})`);
+  const introduction=observedOnly?'Workspace check observations, not candidate verification':"Checks recorded on the owner's machine";
+  return {
+    checks:observedOnly?checks.map(check=>({...check,evidence_scope:HOST_CHECK_EVIDENCE_SCOPE})):checks,
+    ...(observedOnly?{check_evidence_scope:HOST_CHECK_EVIDENCE_SCOPE}:{}),
+    checks_summary:checks.length?`${introduction}: ${said.join('; ')}.`:"No check ran on the owner's machine for this job."
+  };
+}
 const version = value => id(value) || (Number.isSafeInteger(value) && value >= 0);
 const digest = value => typeof value === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value);
 const reasonCode = value => typeof value === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(value);
