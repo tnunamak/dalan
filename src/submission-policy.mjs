@@ -910,8 +910,10 @@ function* diffSections(diff,names) {
   for(const section of String(diff).split(/^(?=diff --git )/m)) {
     if(!section.startsWith('diff --git ')) continue;
     const header=section.split('\n',1)[0];
-    const path=names.length?names.filter(name=>header.endsWith(` b/${name}`)).sort((a,b)=>b.length-a.length)[0]??null
-      :/^diff --git a\/.+ b\/(.+)$/.exec(header)?.[1]??null;
+    // Without authoritative diff names, ambiguity is safer than assigning a hit to the wrong path.
+    const parts=header.split(' b/');
+    const unnamed=parts.length===2&&parts[0].startsWith('diff --git a/')&&parts[1]?parts[1]:null;
+    const path=names.length?names.filter(name=>header.endsWith(` b/${name}`)).sort((a,b)=>b.length-a.length)[0]??null:unnamed;
     yield {path,section};
   }
 }

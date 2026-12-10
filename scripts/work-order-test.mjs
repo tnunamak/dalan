@@ -21,6 +21,13 @@ const assignment=(extra={})=>({schema_version:1,request_id:`req_${Math.random().
 const state=(extra={})=>({paused:false,pause_reason:null,worker_break:null,queued:0,...extra});
 const compile=(a,request={},deps={})=>compileWorkOrder({assignment:a,review:false,meta:{},target:'dot',jobExecution:'host',requiredCapabilities:null,...request},{render:renderAssignment,admitExecution:()=>{},validate:(p,{warnings})=>Promise.resolve().then(()=>validateSubmission(p,{scanInput:scan,warnings})),admitReadiness:()=>null,preflight:()=>null,state:()=>state(),kind:(r,p)=>r.meta?.task_kind??p.execution_scope,defaultValidity:()=>null,retryAfterSeconds:()=>120,...deps});
 try {
+  {
+    const nested=reasonsFromError(new Error('hard sensitive content exclusion: inputs[0].input_patch (line 3, rule fixture)'));
+    assert.equal(nested[0].code,'secret_content');
+    assert.equal(nested[0].field,'inputs[0].input_patch');
+    const unknown=reasonsFromError(new Error('hard sensitive content exclusion: inputs[0].unknown (rule fixture)'));
+    assert.equal(unknown[0].field,'inputs');
+  }
   const fullWorker='configured-worker', availableWorker='available-worker';
   const queues={by_worker:{[fullWorker]:{queued_normal:5},[availableWorker]:{queued_normal:0}},default_worker:fullWorker};
   assert.equal(bridgeRefusal(queues,5,fullWorker,'normal'),`worker ${fullWorker} queue is full (5 queued, in-flight cap 5)`);
