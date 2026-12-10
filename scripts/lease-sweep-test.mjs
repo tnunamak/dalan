@@ -23,6 +23,31 @@ const claim=(s,id)=>s.claim(id,'dot','local-principal',2);
 const lane=s=>s.freeLanes('local-principal','dot',2,2);
 const row=(s,id)=>s.db.prepare('SELECT status,cancelled_reason FROM assignments WHERE request_id=?').get(id);
 
+// Explicit release retains continuity notes without treating progress text as a release.
+{
+  const s=fresh('explicit-release');
+  try {
+    submit(s,'give-back'); const c=claim(s,'give-back');
+    const rejected=fn=>{try {fn();return false;}catch{return true;}};
+    s.progress('give-back',c.claim_id,'Handoff: still working');
+    assert(row(s,'give-back').status==='claimed','progress is not a release');
+    assert(rejected(()=>s.releaseWorkerClaim('give-back',c.claim_id,c.epoch+1,'wrong epoch')),'wrong epoch refused');
+    assert(rejected(()=>s.releaseWorkerClaim('give-back',c.claim_id,c.epoch,'wrong principal',{subject:'another'})),'other principal refused');
+    const currentTime=now;
+    const receipt=s.releaseWorkerClaim('give-back',c.claim_id,c.epoch,'A real continuity note');
+    assert(receipt.released&&!receipt.duplicate&&row(s,'give-back').status==='queued','release immediately gives up the lane');
+    assert(s.releaseWorkerClaim('give-back',c.claim_id,c.epoch,'duplicated note').duplicate,'exact release retry is inert');
+    assert(!s.get('give-back').progress.some(e=>e.note==='duplicated note'),'retry cannot rewrite notes');
+    assert(s.get('give-back').progress.some(e=>e.note==='A real continuity note'),'notes survive requeue');
+    assert(rejected(()=>s.finish('give-back',c.claim_id,'completed','too late','should not write')),'released claim cannot finish');
+    const again=claim(s,'give-back');
+    assert(now===currentTime&&again.epoch>c.epoch,'successor claims a new epoch without waiting on the abandoned lease');
+    const completed=s.finish('give-back',again.claim_id,'completed','ordinary finish','ordinary result');
+    assert(s.get('give-back').report.receipt_id===completed.receipt_id&&
+      s.get('give-back').report.result==='ordinary result','the new worker can use the unchanged finish path');
+  } finally {s.db.close();}
+}
+
 // expired lease, no activity: abandoned, requeued, lane free; a claim inside its lease is untouched
 {
   const s=fresh('sweep');
