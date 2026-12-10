@@ -97,6 +97,15 @@ test('failed preparation is recorded without claiming the check actually launche
   assert.equal(receipts(store,id).side_effects,'none');
 });
 
+test('a stored scope_paths value that is not a JSON array never fails a finish',t=>{
+  const {store}=fixture(t),id='receipt-bad-scope',claim=start(store,id);
+  artifact(store,id,claim);
+  store.db.prepare("UPDATE assignments SET payload=json_set(payload,'$.scope_paths','[oops') WHERE request_id=?").run(id);
+  assert.equal(finish(store,id,claim,evidence).duplicate,false);
+  assert.equal(store.get(id).status,'finished');
+  assert.ok(receipts(store,id));
+});
+
 test('receipt insert and later-use faults are transactionally atomic',t=>{
   const {store}=fixture(t),id='receipt-atomic',claim=start(store,id);
   store.db.exec(`CREATE TEMP TRIGGER fail_receipts BEFORE INSERT ON delegated_result_receipts

@@ -84,6 +84,12 @@ function waiterOwnerGone(attemptId) {
   return !!(owner.boot&&owner.start&&current.boot&&current.start&&(owner.boot!==current.boot||owner.start!==current.start));
 }
 
+// A receipt is telemetry: a stored scope_paths value that is not a JSON array must never fail a finish.
+function scopePathsOrNull(paths) {
+  if(typeof paths!=='string'||!paths.startsWith('[')) return null;
+  try { return JSON.parse(paths); } catch { return null; }
+}
+
 const SUPPORTED_SCHEMA_VERSION = 80;
 const ADMISSION_RESERVATION_MS = 15_000;
 const monotonicMs=()=>Number(process.hrtime.bigint())/1e6;
@@ -4603,7 +4609,7 @@ export class Store {
     this.db.prepare('INSERT INTO notifications(id,kind,request_id,created_at) VALUES(?,?,?,?)').run(notificationId,this.deliveryKind(id,'t3'),id,this.stamp());
     const paths=this.db.prepare("SELECT json_extract(payload,'$.scope_paths') paths FROM assignments WHERE request_id=?").get(id)?.paths;
     const sealedCandidate=delegatedCandidate(this.db,{requestId:id,claimId,epoch:claim.epoch,evidence,
-      scopePaths:typeof paths==='string'&&paths.startsWith('[')?JSON.parse(paths):null});
+      scopePaths:scopePathsOrNull(paths)});
     recordDelegatedResult(this.db,{requestId:id,receipt,notificationId,at:iso(recordedAt),outcome,
       reason:blockedReportReason(summary),implementation:a.execution_scope==='implementation',evidence,sealedCandidate});
     recordDelegatedReceipts(this.db,{reportId:receipt,requestId:id,claimId,epoch:claim.epoch,
