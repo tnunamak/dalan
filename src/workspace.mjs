@@ -14,6 +14,7 @@ import { hostBackend, hostReadiness, capabilityNotAvailable, TRUST, withEvidence
 import { redactSecrets, redactOutput, privateKeyHeader } from './redaction.mjs';
 import { hostCheckRefusal, hostCheckAuthorization, isFilteredHostRead } from './host-execution-policy.mjs';
 import { resolvePreparedNodeModules, prepareNodeModulesInChild, unsupportedDependencies, localInputFiles } from './prepared-node-modules.mjs';
+import { afterBridgePreparation, bridgePreparedRetentionOptions, rememberBridgePreparation } from './bridge-prepared-retention.mjs';
 import { resolvePreparedGoModules, prepareGoModulesInChild, goModulesUnsupported } from './prepared-go-modules.mjs';
 import { resolvePreparedPnpm, preparePnpmInChild, pnpmUnsupported, pnpmInputFiles } from './prepared-pnpm.mjs';
 import { ownerReportArtifactBytes } from './owner-report-artifact.mjs';
@@ -1535,7 +1536,7 @@ export class Workspace {
       if(launchRefusal) throw new Error(launchRefusal);
       const preparationStarted=Date.now();
       try {
-        const state=await this.prepareDependencies(dir,input.base_sha);
+        const state=await this.prepareDependencies(dir,input.base_sha,{repo:input.github_repo,checkRunId});
         if(finishFacts&&state!=='none') finishFacts.preparation={state,duration_ms:Math.max(0,Date.now()-preparationStarted)};
       } catch(error) {
         if(finishFacts) finishFacts.preparation={state:'failed',duration_ms:Math.max(0,Date.now()-preparationStarted)};
@@ -1815,7 +1816,7 @@ export class Workspace {
   // pinned base commit's package.json and lockfile (the owner's trust decision: the repository and check are allowlisted),
   // an absent entry is built once here instead of failing every check with an owner-only recovery command. A changed
   // manifest or lock is the worker's own input, so it is never installed here: the check fails as before.
-  async prepareDependencies(dir,baseSha) {
+  async prepareDependencies(dir,baseSha,{repo=null,checkRunId=null}={}) {
     const changedByJob=file=>{
       const code='dependencies_changed_by_job';
       throw Object.assign(new Error(`${code}: ${file} differs from the base commit; checks use dependencies prepared from the base commit's manifests and lock only`),{code});
@@ -1826,8 +1827,31 @@ export class Workspace {
       return comparison==='unchanged';
     });
     let reused=false, prepared=false;
-    const unprepared=resolve=>{try{if(resolve(dir))reused=true;return false;}catch(error){return error.code==='dependencies_unprepared';}};
-    const prepare=async fn=>{await fn(dir);prepared=true;};
+    const retention=bridgePreparedRetentionOptions();
+    const mayEvict=()=>{
+      if(!checkRunId) return false;
+      // On the single service, no other check may resolve/launch during this
+      // synchronous guard and rename. Also respect incomplete stop proof
+      // from across a restart. This never takes a lock held by a check.
+      return !this.store.db.prepare(`SELECT 1 FROM check_jobs WHERE id<>? AND
+        (status='running' OR (status='interrupted' AND stop_verified IS NOT 1) OR stop_verified=0) LIMIT 1`).get(checkRunId);
+    };
+    const unprepared=resolve=>{
+      try {
+        const entry=resolve(dir);
+        if(entry) {
+          reused=true;
+          try {rememberBridgePreparation(entry.treePath,repo,{allowInitialize:false});} catch {}
+        }
+        return false;
+      } catch(error) {return error.code==='dependencies_unprepared';}
+    };
+    const prepare=async fn=>{
+      const entry=await fn(dir);
+      prepared=true;
+      try {afterBridgePreparation(entry,repo,{...retention,mayEvict});}
+      catch { /* a failed best-effort sweep must not fail a prepared check */ }
+    };
     // Workspace manifests and local tarballs are inputs of the prepared tree too: each must equal the pinned base.
     const localFiles=()=>{try{return localInputFiles(fs.readFileSync(path.join(dir,'package-lock.json')));}catch{return [];}};
     if(unprepared(resolvePreparedNodeModules)&&unchangedFromBase(['package.json','package-lock.json'])&&unchangedFromBase(localFiles())) await prepare(prepareNodeModulesInChild);
