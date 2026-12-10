@@ -41,6 +41,7 @@ import {migrateProtocolDelivery} from './protocol-delivery-driver.mjs';
 import {migrateProtocolStopObserver} from './protocol-stop-observer.mjs';
 import { migrateDelegatedResults, recordDelegatedResult, readDelegatedResult } from './delegated-results-store.mjs';
 import { delegatedCandidate, migrateDelegatedReceipts, recordDelegatedReceipts, recordDelegatedUse } from './delegated-receipts-store.mjs';
+import { freezeRequirements, migrateFrozenRequirements, publicFrozenRequirements, readFrozenRequirements, recordFrozenRequirements } from './delegated-frozen-requirements.mjs';
 import {destinationVersion,validT3ThreadId} from './destinations/index.mjs';
 
 function deliveryColumns(value) {
@@ -90,7 +91,7 @@ function scopePathsOrNull(paths) {
   try { return JSON.parse(paths); } catch { return null; }
 }
 
-const SUPPORTED_SCHEMA_VERSION = 80;
+const SUPPORTED_SCHEMA_VERSION = 81;
 const ADMISSION_RESERVATION_MS = 15_000;
 const monotonicMs=()=>Number(process.hrtime.bigint())/1e6;
 function systemBootId() {
@@ -440,6 +441,7 @@ export class Store {
     this.workers=options.workers??LEGACY_PROFILE;
     this.admitClaimCapabilities=options.admitClaimCapabilities??null;
     this.destinationProfile=options.destinationProfile??null;
+    this.readOwnerVerificationConfig=options.readOwnerVerificationConfig??(()=>({}));
     this.admissionOpen=options.admissionOpen??(()=>true);
     // Server-side diagnostic only: receives the raw configuration error that destinationConfigurationError hides from callers.
     this.onConfigError=options.onConfigError??null;
@@ -1206,6 +1208,7 @@ export class Store {
       }
       if(version<79) { migrateDelegatedResults(this.db); this.db.exec('PRAGMA user_version=79;'); }
       if(version<80) { migrateDelegatedReceipts(this.db); this.db.exec('PRAGMA user_version=80;'); }
+      if(version<81) { migrateFrozenRequirements(this.db); this.db.exec('PRAGMA user_version=81;'); }
       // The lifecycle type list grows without a schema step of its own (work_started joined after 72). A table built
       // before a type was added rejects every write of it, so widen it on every open; a current table is left as it is.
       addControlColumns(this.db);
@@ -2122,8 +2125,13 @@ export class Store {
       if(queued>=maxQueued) throw new Error(`worker queue is full (${queued} queued, in-flight cap ${maxQueued})`);
     }
     this.requireRepositoryReady(payload,targetWorker??'dot');
+    // Read the owner-only registry once, after exact retry reconciliation and
+    // policy checks, immediately before committing a new assignment.
+    const needsPlan=payload.execution_scope==='implementation'&&payload.inputs?.some(input=>input?.github_repo!==undefined);
+    const requirements=freezeRequirements(payload,needsPlan?this.readOwnerVerificationConfig():{});
     // The target is a column, not payload: an omitted worker means 'dot'.
     this.db.prepare('INSERT INTO assignments(request_id,payload,payload_hash,thread_id,environment_id,status,created_at,owner_hash,review,delivery,priority,objective_key,revision,task_kind,source,target_worker,execution,required_capabilities,delivery_adapter,delivery_address,delivery_adapter_version,caller_waiting,reserve_hold) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id,body,payloadHash,threadId,environmentId??'','queued',this.stamp(),ownerHash,review?1:0,deliveryValue,priority,...metaFields.map(k=>k==='source'?toStoredSource(m[k],this.legacyFixNames):m[k]),targetWorker??'dot',execution??defaultExecution,requiredCapabilities?JSON.stringify(requiredCapabilities):null,deliveryAdapter,deliveryAddress,deliveryAdapterVersion,callerWaiting?1:0,callerWaiting?1:0);
+    recordFrozenRequirements(this.db,id,requirements);
     if(typeof parentGeneration==='string')this.db.prepare('UPDATE assignments SET parent_generation=? WHERE request_id=?').run(parentGeneration,id);
     if(relationship) this.db.prepare('UPDATE assignments SET relationship_id=? WHERE request_id=?').run(relationship.relationship_id,id);
     if(subagent) {
@@ -3265,7 +3273,10 @@ export class Store {
     if(report) { report.trust=TRUST.worker; Object.assign(report,Store.resultAuthority(!!report.late)); }
     if(report) {
       const delegated = readDelegatedResult(this.db,report.receipt_id);
-      if(delegated) report.delegated_result = delegated;
+      if(delegated) {
+        const requirements=publicFrozenRequirements(readFrozenRequirements(this.db,id));
+        report.delegated_result=requirements?{...delegated,requirements}:delegated;
+      }
     }
     const lateRow=this.db.prepare('SELECT summary,truncated,full_sha256,created_at FROM late_evidence WHERE request_id=? ORDER BY created_at LIMIT 1').get(id);
     const late_evidence=lateRow?{...lateRow,truncated:!!lateRow.truncated}:null;
