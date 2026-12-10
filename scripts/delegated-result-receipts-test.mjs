@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,7 +10,8 @@ import { Workspace } from '../src/workspace.mjs';
 import { gitEnv } from '../src/git-env.mjs';
 import { verifyMaterializedCandidate } from '../src/delegated-candidate-verifier.mjs';
 import { createFirstPartyBuildCache } from '../src/delegated-build-output-cache.mjs';
-import { materializeDelegatedCandidate, recheckDelegatedCandidate, removeDelegatedCandidate } from '../src/delegated-materialized-candidate.mjs';
+import { FINISH_MATERIALIZATION, materializeDelegatedCandidate, materializeDelegatedCandidateInWorker, recheckDelegatedCandidate, removeDelegatedCandidate } from '../src/delegated-materialized-candidate.mjs';
+import { readPrivateMaterializedCandidate } from '../src/delegated-results-store.mjs';
 
 const subject='fixture-subject', worker='dot', sha='a'.repeat(64), lock='b'.repeat(64);
 function fixture(t) {
@@ -231,6 +232,71 @@ test('an invalid patch leaves no materialized directory and provides a bounded r
   assert.deepEqual(materializeDelegatedCandidate({...request,patch,patch_sha256}),
     {candidate:null,reason:'patch_does_not_apply'});
   assert.deepEqual(readdirSync(root),[]);
+});
+
+for(const scenario of ['exact','unappliable','changed']) {
+  test(`finish stores the candidate result atomically (${scenario})`,t=>{
+    const {root,request,expectedTree,workerWorkspace}=materializationFixture(t);
+    const {store}=fixture(t), id='materialized-finish';
+    const claim=start(store,id), report_id=`report_${randomUUID()}`;
+    const patch=scenario==='unappliable'?Buffer.from(request.patch.toString().replace('-before\n','-unrelated\n')):request.patch;
+    const patch_sha256=createHash('sha256').update(patch).digest('hex');
+    assert.equal(store.db.isTransaction,false);
+    const prepared={request_id:id,claim_id:claim.claim_id,epoch:claim.epoch,report_id,
+      base_sha:request.base_sha,patch_sha256,
+      ...materializeDelegatedCandidate({...request,request_id:id,report_id,patch,patch_sha256})};
+    const finalBytes=scenario==='changed'?Buffer.from('a different final candidate'):patch;
+    const finalHash=createHash('sha256').update(finalBytes).digest('hex');
+    const ready={artifact_id:'art_candidate_final',kind:'patch',size:finalBytes.length,sha256:finalHash};
+    store.db.prepare(`INSERT INTO artifacts(id,request_id,claim_id,kind,path,size,sha256,sealed,created_at,
+      origin_claim_id,origin_epoch) VALUES(?,?,?,'patch','fixture-only',?,?,1,?,?,?)`)
+      .run(ready.artifact_id,id,claim.claim_id,ready.size,ready.sha256,store.stamp(),claim.claim_id,claim.epoch);
+    const done=store.finish(id,claim.claim_id,'blocked','reason: tests_not_runnable, fixture',
+      'artifact candidate fixture',subject,null,worker,null,()=>{
+        assert.equal(store.db.isTransaction,true);
+        return {base_sha:request.base_sha,diff_sha256:finalHash,diff_bytes:ready.size,diff_omissions_total:0,
+          patch_artifact:ready,[FINISH_MATERIALIZATION]:prepared};
+      });
+    const report=store.get(id).report, projected=report.delegated_result.candidate;
+    assert.equal(done.receipt_id,report_id);
+    assert.equal(report.delegated_result.verification.state,'not_run');
+    assert.equal(projected.materialized_path,undefined,'public report does not disclose private local directories');
+    if(scenario==='exact') {
+      assert.equal(projected.state,'materialized');
+      assert.equal(projected.git_tree,expectedTree);
+      assert.equal(projected.tree_digest,prepared.candidate.tree_digest);
+      const saved=readPrivateMaterializedCandidate(store.db,id);
+      assert.equal(saved.artifact_id,ready.artifact_id);
+      assert.equal(saved.materialized_path,prepared.candidate.materialized_path);
+      assert.equal(removeDelegatedCandidate(root,saved),true);
+      assert.equal(readFileSync(join(workerWorkspace,'example.txt'),'utf8'),'worker\n');
+    } else {
+      assert.deepEqual(projected,{state:'none',reason:scenario==='changed'?'candidate_changed':'patch_does_not_apply'});
+      assert.equal(readPrivateMaterializedCandidate(store.db,id),null);
+    }
+  });
+}
+
+test('background materialization takes a sealed fixture snapshot off the finish event loop',async t=>{
+  const {root,request}=materializationFixture(t);
+  const pending=materializeDelegatedCandidateInWorker(request);
+  assert.ok(pending instanceof Promise);
+  const {candidate,reason}=await pending;
+  assert.equal(reason,null);
+  assert.equal(readFileSync(join(candidate.materialized_path,'example.txt'),'utf8'),'after\n');
+  assert.equal(recheckDelegatedCandidate(root,candidate).ok,true);
+});
+
+test('materialization cannot start without a matching durable report receipt',async t=>{
+  const {store}=fixture(t),id='materialize-no-report';
+  start(store,id);
+  const workspace=Object.assign(Object.create(Workspace.prototype),{store});
+  let launched=false;
+  const missing=workspace.scheduleCommittedMaterialization(id,'report-no-commit',async()=>{launched=true;return null;});
+  assert.ok(missing instanceof Promise);
+  assert.equal(await missing,null);
+  assert.equal(launched,false);
+  assert.equal(store.db.prepare('SELECT count(*) n FROM artifacts WHERE request_id=?').get(id).n,0);
 });
 
 test('the seal rejects exact Git metadata and tree changes before interpreting config',t=>{
