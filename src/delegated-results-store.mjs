@@ -64,18 +64,24 @@ export function recordDelegatedResult(db,{requestId,receipt,notificationId,at,ou
   db.prepare('INSERT INTO delegated_results(report_id,request_id,fields) VALUES(?,?,?)').run(receipt,requestId,JSON.stringify(fields));
   const insert=db.prepare(`INSERT INTO delegated_result_obligations
     (report_id,request_id,kind,state,operation_id,receipt,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)`);
-  insert.run(receipt,requestId,'verification',fields.verification.state==='passed'?'done':
-    fields.verification.state==='failed'?'failed':'refused',receipt+':verification',JSON.stringify(fields.verification),at,at);
-  insert.run(receipt,requestId,'landing','done',receipt+':landing',JSON.stringify(fields.landing),at,at);
+  // A status with no planned work is a result field, not a terminal obligation.
+  if(fields.verification.state!=='not_run') insert.run(receipt,requestId,'verification',
+    fields.verification.state==='passed'?'done':'failed',receipt+':verification',JSON.stringify(fields.verification),at,at);
+  if(fields.landing.state!=='not_requested') insert.run(receipt,requestId,'landing','done',
+    receipt+':landing',JSON.stringify(fields.landing),at,at);
   insert.run(receipt,requestId,'delivery','open',notificationId,null,at,at);
 }
 
 export function readDelegatedResult(db,receipt) {
   const row=db.prepare('SELECT fields FROM delegated_results WHERE report_id=?').get(receipt);
   if(!row) return null;
+  const fields=JSON.parse(row.fields);
   const obligations=db.prepare(`SELECT kind,state,operation_id,receipt,created_at,updated_at
     FROM delegated_result_obligations WHERE report_id=? ORDER BY kind`).all(receipt)
+    // Old stores wrote no-op rows; do not expose them as success or refusal.
+    .filter(({kind})=>!(kind==='verification'&&fields.verification.state==='not_run')&&
+      !(kind==='landing'&&fields.landing.state==='not_requested'))
     .map(entry=>({...entry,receipt:entry.receipt===null?null:JSON.parse(entry.receipt)}));
   const receipts = db.prepare('SELECT body FROM delegated_result_receipts WHERE report_id=?').get(receipt);
-  return {...JSON.parse(row.fields),obligations,...(receipts?{receipts:JSON.parse(receipts.body)}:{})};
+  return {...fields,obligations,...(receipts?{receipts:JSON.parse(receipts.body)}:{})};
 }

@@ -39,9 +39,9 @@ test('a failure creating obligations rolls back the report and terminal notifica
   assert.equal(store.get(id).status,'claimed');
   store.db.exec('DROP TRIGGER abort_obligation');
   const done=finish(store,id,claim);
-  assert.deepEqual(counts(store),[1,1,3]);
+  assert.deepEqual(counts(store),[1,1,1]);
   assert.equal(finish(store,id,claim).receipt_id,done.receipt_id);
-  assert.deepEqual(counts(store),[1,1,3]);
+  assert.deepEqual(counts(store),[1,1,1]);
 
   const {report, result_delivery}=store.get(id);
   const {outcome,blocked_reason,summary,result,delegated_result}=report;
@@ -53,6 +53,11 @@ test('a failure creating obligations rolls back the report and terminal notifica
   assert.equal(delegated_result.verification.state,'not_run');
   assert.equal(delegated_result.verification.reason,'owner_plan_not_recorded');
   assert.deepEqual(delegated_result.landing,{state:'not_requested'});
+  assert.deepEqual(delegated_result.obligations.map(o=>o.kind),['delivery']);
+  for(const [kind,state] of [['verification','refused'],['landing','done']]) store.db.prepare(`
+    INSERT INTO delegated_result_obligations(report_id,request_id,kind,state,operation_id,receipt,created_at,updated_at)
+    VALUES(?,?,?,?,?,NULL,?,?)`).run(done.receipt_id,id,kind,state,`historical:${kind}`,report.created_at,report.created_at);
+  assert.deepEqual(store.get(id).report.delegated_result.obligations.map(o=>o.kind),['delivery']);
   const delivery=()=>store.get(id).report.delegated_result.obligations.find(o=>o.kind==='delivery');
   assert.equal(delivery().operation_id,result_delivery.event_id);
   const newRead=store.get(id), oldRead={...newRead,report:{...report}};

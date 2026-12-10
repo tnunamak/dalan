@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { Store } from '../src/store.mjs';
+import { Workspace } from '../src/workspace.mjs';
 import { gitEnv } from '../src/git-env.mjs';
 import { materializeDelegatedCandidate, recheckDelegatedCandidate, removeDelegatedCandidate } from '../src/delegated-materialized-candidate.mjs';
 
@@ -99,6 +100,33 @@ test('failed preparation is recorded without claiming the check actually launche
   finish(store,id,claim,evidence);
   assert.deepEqual(receipts(store,id).preparation,{check_run_id:'check-fixture',state:'failed',duration_ms:18});
   assert.equal(receipts(store,id).side_effects,'none');
+});
+
+test('the busy settlement keeps prepared telemetry without claiming a host start',t=>{
+  const {store}=fixture(t),id='receipt-prep-busy',claim=start(store,id);
+  artifact(store,id,claim);
+  job(store,id,claim,{phase:null,status:'running'});
+  const result=Workspace.prototype.recordHostBudgetBusy.call({store},{check_busy:true,busy_retries:1},{
+    requestId:id,claimId:claim.claim_id,checkId:'unit',checkRunId:'check-fixture',
+    finishFacts:{preparation:{state:'prepared',duration_ms:11},environment:{lock_sha256:lock},host_invoked:false}
+  });
+  assert.equal(result.status,'busy');
+  finish(store,id,claim,evidence);
+  const value=receipts(store,id);
+  assert.deepEqual(value.preparation,{check_run_id:'check-fixture',state:'prepared',duration_ms:11});
+  assert.deepEqual(value.environment,{check_run_id:'check-fixture',lock_sha256:lock});
+  assert.equal(value.side_effects,'none');
+});
+
+test('the side effects receipt keeps only the latest 32 observed check starts',t=>{
+  const {store}=fixture(t),id='receipt-cap',claim=start(store,id);
+  for(let i=0;i<36;i++) job(store,id,claim,{run:`check-${String(i).padStart(2,'0')}`});
+  finish(store,id,claim);
+  const side=receipts(store,id).side_effects;
+  assert.equal(side.truncated,true);
+  assert.equal(side.check_run_ids.length,32);
+  assert.equal(side.check_run_ids[0],'check-04');
+  assert.equal(side.check_run_ids.at(-1),'check-35');
 });
 
 test('a stored scope_paths value that is not a JSON array never fails a finish',t=>{

@@ -27,7 +27,7 @@ try {
   const layoutNpm = layoutCli && path.basename(layoutCli) === 'npm-cli.js' &&
     fs.existsSync(path.resolve(path.dirname(layoutCli), '../lib/npm.js'));
   if (!layoutNpm) {
-    console.log('SKIP prepared-node-modules-test: a complete npm JavaScript layout is unavailable');
+    console.log('SKIP actual npm ci fixture: a complete npm JavaScript layout is unavailable');
     process.exitCode = 77;
   } else {
   // Give the parent a distinct real npm entry, rather than a nonexistent path that lookup would ignore.
@@ -127,6 +127,7 @@ try {
   assert.throws(()=>prepareNodeModules(bad,offlineOptions), error => error.code==='dependencies_install_failed' && error.message.includes(npmCliPath({ env: options.env })) && /exit status \d+/.test(error.message));
   assert.throws(()=>resolvePreparedNodeModules(bad,options), {code:'dependencies_unprepared'});
   restoreNpmExecpath(parentNpmExecpath);
+  }
   // A Node install whose `npm` beside the binary is a shell wrapper (mise) must still run npm's JavaScript entry.
   const fakeSrc = path.join(root,'fake-src'); fs.mkdirSync(fakeSrc);
   fs.writeFileSync(path.join(fakeSrc,'package.json'),JSON.stringify({name:'fake',version:'1.0.0'}));
@@ -177,8 +178,7 @@ try {
   fs.mkdirSync(path.dirname(other)); fs.writeFileSync(other,fakeNpmCli);
   assert.equal(npmCliPath({ execPath: running.execPath, env: { npm_execpath: other } }), fs.realpathSync(other));
   assert.equal(npmCliPath({ execPath: running.execPath, env: { npm_execpath: '/usr/lib/node_modules/pnpm/bin/pnpm.cjs' } }), fs.realpathSync(running.cli));
-  console.log('prepared dependencies focused tests passed (actual npm ci, no-network fixture)');
-  }
+  console.log(layoutNpm ? 'prepared dependencies focused tests passed (including actual npm ci, no-network fixture)' : 'synthetic npm layout tests passed; actual npm ci fixture skipped');
 } finally {
   restoreNpmExecpath(parentNpmExecpath);
   // Test-owned read-only files are made removable before deleting the fixture.

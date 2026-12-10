@@ -124,6 +124,17 @@ test('shared native HTTP client carries typed advice alongside response certaint
     !JSON.stringify(e.requester_advice).includes('private'));
 });
 
+test('an explicit hard scope rejection without a verdict array keeps the reason and safe fix',async()=>{
+  const {requesterErrorFields}=await import('./requester-advice.mjs');
+  const info=requesterErrorFields({kind:'http',http_status:400,request_certainty:'declined',
+    code:'owner_request_refused',cause_code:'sensitive_path_hard',message:'untrusted-backend-detail'},{mutationSent:true});
+  assert.equal(info.cause_code,'sensitive_path_hard');
+  assert.equal(info.field,'scope_paths');
+  assert.equal(info.request_certainty,'declined');
+  assert.match(info.requester_advice[0].fix,/scope_paths/);
+  assert.doesNotMatch(JSON.stringify(info),/untrusted-backend-detail/);
+});
+
 test('an unavailable exact revision uses closed advice without changing an unconfirmed offer',async()=>{
   const {requesterErrorFields}=await import('./requester-advice.mjs');
   const value=requesterErrorFields(http(503,{verdict:'defer',reasons:[
