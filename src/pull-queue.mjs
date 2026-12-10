@@ -109,7 +109,10 @@ export class PullQueue {
       if(this.store.hasAssignment(payload.request_id)) throw new Error('request_id conflict');
       if(Date.parse(routing.deadline_at)<=this.store.nowMs()) throw new Error('routing deadline expired');
       const workId='work_'+digest(payload.request_id).slice(0,32);
-      if(!dryRun) this.db.prepare('INSERT INTO policy_work_orders(work_order_id,request_id,intent_digest,owner_hash,payload,options,routing,approvals,created_at,priority) VALUES(?,?,?,?,?,?,?,?,?,?)').run(workId,payload.request_id,intent,ownerHash,JSON.stringify(payload),JSON.stringify(options),JSON.stringify(routing),JSON.stringify(approvals),this.store.stamp(),options.priority);
+      // The gate is part of policy admission, not a worker's later claim.
+      // The private snapshot is not part of the public offer or caller intent.
+      const acceptedFrozenRequirements=this.store.verificationRequirements(payload,options.execution,{warn:!dryRun});
+      if(!dryRun) this.db.prepare('INSERT INTO policy_work_orders(work_order_id,request_id,intent_digest,owner_hash,payload,options,routing,approvals,created_at,priority) VALUES(?,?,?,?,?,?,?,?,?,?)').run(workId,payload.request_id,intent,ownerHash,JSON.stringify(payload),JSON.stringify({...options,acceptedFrozenRequirements}),JSON.stringify(routing),JSON.stringify(approvals),this.store.stamp(),options.priority);
       return {request_id:payload.request_id,work_order_id:workId,status:'queued',duplicate:false,...(dryRun?{dry_run:true,stored:false,verdict:'admissible'}:{})};
     });
   }
@@ -166,7 +169,7 @@ export class PullQueue {
       admit(worker,payload,options.execution,approval);
       // Both insert and ordinary claim join this transaction. A failed capacity,
       // destination or preflight check leaves no child and no consumed slot.
-      this.store.submitInTransaction({...payload,valid_until:routing.deadline_at},options.delivery,options.environmentId,'',options.review,preflight,options.priority,options.meta,payload,null,worker,options.execution,options.execution,null,null,null,null,approval??null,row.owner_hash);
+      this.store.submitInTransaction({...payload,valid_until:routing.deadline_at},options.delivery,options.environmentId,'',options.review,preflight,options.priority,options.meta,payload,null,worker,options.execution,options.execution,null,null,null,null,approval??null,row.owner_hash,null,null,null,null,undefined,undefined,false,options.acceptedFrozenRequirements);
       const claimed=this.store.claimInTransaction(id,claimant,subject,capacity,preflight,worker,acquisitionId,leaseMs??this.store.limits.leaseMs,connectionId);
       if(!claimed.claim_id) throw new Error('policy child admission refused');
       const held=this.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id);
