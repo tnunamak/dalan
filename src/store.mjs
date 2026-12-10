@@ -1196,6 +1196,9 @@ export class Store {
             UPDATE assignments SET reserve_hold=1 WHERE status='queued' AND caller_waiting=1;`);
         this.db.exec('PRAGMA user_version=78;');
       }
+      // The lifecycle type list grows without a schema step of its own (work_started joined after 72). A table built
+      // before a type was added rejects every write of it, so widen it on every open; a current table is left as it is.
+      addControlColumns(this.db);
       setupContinuingEvents(this.db);
       this.db.exec(starvationSchema);
       this.db.exec(`CREATE TABLE IF NOT EXISTS legacy_result_acks(
