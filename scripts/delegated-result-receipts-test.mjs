@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { Store } from '../src/store.mjs';
+import { gitEnv } from '../src/git-env.mjs';
+import { materializeDelegatedCandidate, recheckDelegatedCandidate, removeDelegatedCandidate } from '../src/delegated-materialized-candidate.mjs';
 
 const subject='fixture-subject', worker='dot', sha='a'.repeat(64), lock='b'.repeat(64);
 function fixture(t) {
@@ -139,4 +143,53 @@ test('schema 79 upgrade preserves preexisting results, receipts are not invented
   }
   f.store.decide(id,'accepted');
   assert.equal(receipts(f.store,id),undefined);
+});
+
+function materializationFixture(t) {
+  const scratch=mkdtempSync(join(tmpdir(),'dalan-materialization-'));
+  const mirror=join(scratch,'local-repo'), root=join(scratch,'private'), workerWorkspace=join(scratch,'working');
+  for(const directory of [mirror,root,workerWorkspace]) mkdirSync(directory,{mode:0o700});
+  t.after(()=>rmSync(scratch,{recursive:true,force:true}));
+  const git=(directory,...args)=>execFileSync('git',args,{cwd:directory,env:gitEnv(),encoding:'utf8'}).trimEnd();
+  git(mirror,'init','--quiet','--template=','--object-format=sha1');
+  writeFileSync(join(mirror,'example.txt'),'before\n');
+  git(mirror,'add','--','example.txt');
+  git(mirror,'-c','user.name=Fixture','-c','user.email=fixture@invalid','commit','--quiet','-m','base');
+  const base_sha=git(mirror,'rev-parse','HEAD');
+  writeFileSync(join(mirror,'example.txt'),'after\n');
+  git(mirror,'add','--','example.txt');
+  const expectedTree=git(mirror,'write-tree');
+  const patch=Buffer.from(git(mirror,'diff','--cached','--binary')+'\n');
+  writeFileSync(join(workerWorkspace,'example.txt'),'worker\n');
+  const request={root,mirror,workerWorkspace,request_id:'fixture',report_id:'report_fixture',base_sha,patch,
+    patch_sha256:createHash('sha256').update(patch).digest('hex')};
+  return {root,workerWorkspace,expectedTree,request};
+}
+
+test('the sealed patch materializes on its pinned base independently of subsequent worker edits',t=>{
+  const {root,workerWorkspace,request,expectedTree}=materializationFixture(t);
+  const {candidate,reason}=materializeDelegatedCandidate(request);
+  assert.equal(reason,null);
+  assert.equal(candidate.git_tree,expectedTree);
+  assert.equal(readFileSync(join(candidate.materialized_path,'example.txt'),'utf8'),'after\n');
+  assert.equal(candidate.base_sha,request.base_sha);
+  assert.equal(candidate.patch_sha256,request.patch_sha256);
+  assert.ok(candidate.materialized_path.startsWith(root+'/candidate-'));
+  writeFileSync(join(workerWorkspace,'example.txt'),'worker finished earlier\n');
+  assert.deepEqual(recheckDelegatedCandidate(root,candidate),{ok:true,tree_digest:candidate.tree_digest});
+  writeFileSync(join(candidate.materialized_path,'example.txt'),'mutated\n');
+  assert.equal(recheckDelegatedCandidate(root,candidate).reason,'candidate_changed');
+  assert.equal(removeDelegatedCandidate(root,{materialized_path:workerWorkspace}),false);
+  assert.equal(removeDelegatedCandidate(root,candidate),true);
+  assert.deepEqual(readdirSync(root),[]);
+});
+
+test('an invalid patch leaves no materialized directory and provides a bounded reason',t=>{
+  const {root,request}=materializationFixture(t);
+  const patch=Buffer.from(request.patch.toString().replace('-before\n','-unrelated\n'));
+  assert.deepEqual(materializeDelegatedCandidate({...request,patch}),{candidate:null,reason:'sealed_patch_invalid'});
+  const patch_sha256=createHash('sha256').update(patch).digest('hex');
+  assert.deepEqual(materializeDelegatedCandidate({...request,patch,patch_sha256}),
+    {candidate:null,reason:'patch_does_not_apply'});
+  assert.deepEqual(readdirSync(root),[]);
 });
