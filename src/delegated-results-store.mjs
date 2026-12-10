@@ -56,20 +56,29 @@ export function guardDelegatedDeliveryStates(db) {
     END;`);
 }
 
-function bridgeVerificationFacts(db, requestId, receipt, candidateDigest) {
+function bridgeVerificationFacts(db, requestId, receipt, finalDiff) {
   const identity=db.prepare(`SELECT r.claim_id,a.execution FROM reports r
     JOIN assignments a USING(request_id) WHERE r.receipt_id=? AND r.request_id=?`).get(receipt,requestId);
   if(!identity) return {};
-  const checks=db.prepare(`SELECT j.check_id,j.status,j.error,r.phase,r.timed_out,
+  // Older observations without an independently bound final diff cannot
+  // explain this result. Preserve execution-mode facts, not a guess.
+  if(!/^[a-f0-9]{64}$/.test(finalDiff??'')) return {execution:identity.execution};
+  const attempts=db.prepare(`SELECT j.check_id,j.status,j.error,r.phase,r.timed_out,
     j.delegated_finish_facts IS NOT NULL finish_observation
     FROM check_jobs j LEFT JOIN check_runs r ON r.id=j.id AND r.request_id=j.request_id AND r.claim_id=j.claim_id
-    WHERE j.request_id=? AND j.claim_id=? AND (? IS NULL OR j.diff_sha256=?)
-    ORDER BY j.started_at,j.id`).all(requestId,identity.claim_id,candidateDigest,candidateDigest);
+    WHERE j.request_id=? AND j.claim_id=? AND j.diff_sha256=?
+      AND (r.diff_sha256 IS NULL OR r.diff_sha256=?)
+    ORDER BY j.started_at DESC,j.rowid DESC`).all(requestId,identity.claim_id,finalDiff,finalDiff);
+  const latest=new Map();
+  for(const attempt of attempts) if(!latest.has(attempt.check_id)) latest.set(attempt.check_id,attempt);
+  const stamp='diff_sha256='+finalDiff+';';
   const skipped=db.prepare(`SELECT reason FROM lifecycle_events WHERE request_id=? AND claim_id=?
-    AND type='check_skipped' ORDER BY id`).all(requestId,identity.claim_id).map(row=>row.reason);
-  const workerCheck=Boolean(db.prepare(`SELECT 1 FROM worker_runs WHERE request_id=? AND claim_id=? AND kind='check' LIMIT 1`)
-    .get(requestId,identity.claim_id));
-  return {execution:identity.execution,checks,skipped,workerCheck};
+    AND type='check_skipped' AND actor='system' AND substr(reason,1,?)=? ORDER BY id DESC`)
+    .all(requestId,identity.claim_id,stamp.length,stamp).map(row=>row.reason.slice(stamp.length))
+    .filter(reason=>!latest.has(/^check_id=([^;]+);/.exec(reason)?.[1]));
+  // Bare worker_runs do not bind an input diff; matching check_job rows
+  // can still describe worker-only evidence without counting it as E5.
+  return {execution:identity.execution,checks:[...latest.values()],skipped};
 }
 
 export function recordDelegatedResult(db,{requestId,receipt,notificationId,at,outcome,reason,implementation,evidence,sealedCandidate,materializedCandidate}) {
@@ -94,7 +103,7 @@ export function recordDelegatedResult(db,{requestId,receipt,notificationId,at,ou
   });
   if(materializedCandidate) fields.candidate=materializedCandidate;
   if(implementation) fields.verification=explainUnrunVerification(fields.verification,
-    bridgeVerificationFacts(db,requestId,receipt,candidateDigest));
+    bridgeVerificationFacts(db,requestId,receipt,candidateDigest??evidence?.diff_sha256));
   db.prepare('INSERT INTO delegated_results(report_id,request_id,fields) VALUES(?,?,?)').run(receipt,requestId,JSON.stringify(fields));
   const insert=db.prepare(`INSERT INTO delegated_result_obligations
     (report_id,request_id,kind,state,operation_id,receipt,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)`);
