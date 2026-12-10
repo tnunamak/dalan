@@ -1,5 +1,11 @@
 // Additive delegated result facts (design delegated-builds-amendment, E5).
 // This module does not read a report, launch a check, or authorize an effect.
+
+// Only genuinely pre-delegated reports keep their historical interpretation.
+// A present but unknown typed value is not a reason to consult legacy evidence.
+export function isBridgeVerified(hasDelegatedResult, verificationState, legacyPassed) {
+  return hasDelegatedResult ? verificationState === 'passed' : Boolean(legacyPassed);
+}
 const id = value => typeof value === 'string' && value.trim() === value && value.length > 0;
 const version = value => id(value) || (Number.isSafeInteger(value) && value >= 0);
 const digest = value => typeof value === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value);

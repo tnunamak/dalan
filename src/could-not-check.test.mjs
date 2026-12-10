@@ -40,6 +40,8 @@ test('build check history uses one result per work and retains evidence provenan
     build('worker_limit',{limit:'no runner'});
     build('worker_skip',{runs:[77]});
     build('not_a_build',{scope:'read-only',runs:[0]});
+    // Recreate the age of these historical results: no typed record existed.
+    store.db.exec('DELETE FROM delegated_results');
     const record=store.trackRecord('dot','implementation');
     const report=record.could_not_check;
     assert.deepEqual(report,{
@@ -77,5 +79,36 @@ test('source verification alone is not a passing check in requester output',()=>
     assert.deepEqual(report.outcomes,{no_check_run:3,check_failed:0,check_unavailable:0});
     assert.equal(report.passing.worker_attested_only,1);
     assert.equal(report.unclassified_worker_runs,2);
+  } finally {store.db.close();}
+});
+
+test('a legacy green event never marks a new unverified result as bridge verified',()=>{
+  const store=new Store(':memory:',{now:()=>Date.parse('2030-01-02T00:00:00Z')});
+  try {
+    const build=(request_id,legacyEvent)=>{
+      store.submit({schema_version:1,request_id,execution_scope:'implementation',
+        brief:'Synthetic',inputs:[],expected_output:'Result'},{mode:'none'},null,'dot');
+      const {claim_id}=store.claim(request_id,'fixture',undefined,'dot');
+      if(legacyEvent) store.lifecycle(request_id,'check_passed','system','check_id=default',{claim_id});
+      store.finish(request_id,claim_id,'completed','fixture','private report','local-principal',null,'dot');
+    };
+    build('modern_unverified',true);
+    build('legacy_green',true);
+    store.db.prepare('DELETE FROM delegated_results WHERE request_id=?').run('legacy_green');
+    const raw=store.get('modern_unverified').report;
+    assert.equal(raw.outcome,'completed');
+    assert.equal(raw.trust,'worker_attested');
+    assert.equal(raw.delegated_result.verification.state,'not_run');
+    assert.equal(store.get('legacy_green').report.delegated_result,undefined);
+
+    const metrics=store.trackRecord('dot','implementation');
+    assert.equal(metrics.check_passed,1);
+    assert.equal(metrics.outcomes.check_passed,1);
+    assert.equal(metrics.outcomes.finished_unchecked,1);
+    const projected=projectAdmission({track_record:metrics}).track_record;
+    assert.equal(projected.check_passed,1);
+    assert.equal(projected.could_not_check.passing.bridge_verified_only,1);
+    assert.equal(projected.could_not_check.evidence.bridge_verified,1);
+    assert.equal(projected.could_not_check.outcomes.no_check_run,1);
   } finally {store.db.close();}
 });
