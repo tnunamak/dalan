@@ -2,6 +2,13 @@
 
 This file lists user-visible changes, newest first. Check the section for your target release before you upgrade.
 
+## 0.9.64
+
+- A pull request review is no longer refused because test code in the change holds a made-up password in a link to a reserved test host (`*.test`, `*.example`, `*.invalid`, `*.localhost`). Such values are still hidden in output. A link with a password to a real server whose name only starts with a local name (`localhost.evil.com`, `db.evil.com`) is now refused and hidden; short local service names such as `postgres-db:5432` are still accepted (#651).
+- A refused change now names the file, the line and the rule that matched, instead of "brief". With `--exclude-sensitive`, a read-only review leaves out the changed files that hold a secret and reviews the rest, and their content stays out of the diff the reviewer sees (#651).
+- A reviewer of a pinned repository is told the revision is already checked out and to read it with the workspace tools, not to clone it. A review that ends with no verdict and never read its workspace is turned back once with that route; a block for a scope denial, an unclear brief or an owner decision is stored at once (#651).
+- `docs/service-setup.md` says how to print the installed version; test coverage fixes.
+
 ## 0.9.63
 
 - Repositories that keep packages as tarball files inside the repository (DataConnect) can now have their dependencies prepared, so their checks run. A tarball must sit inside the repository and match the hash in the lock. Dependencies from GitHub or other URLs, outside paths and folders are still refused, and lock or workspace files written in YAML forms pnpm never writes are refused (#640).
