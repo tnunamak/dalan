@@ -2,6 +2,11 @@
 
 This file lists user-visible changes, newest first. Check the section for your target release before you upgrade.
 
+## Unreleased
+
+- Corrections for the lane-cap settings in 0.9.68 (#693). `worker_claim_silence_ms` frees a claim after that long with no call that names the assignment (claim, read, progress, workspace tool, check, finish); thread-control and `notify_owner` calls do not count. With `adaptive_lanes`, each lease or silence expiry lowers the worker's lane count by one, and expiries of one session (one acquisition) within 60 seconds, or within one lease or silence window, count once. The count never rises above the smallest of `worker_lane_capacity`, the bridge capacity and the worker's max claims, and never falls below 2 lanes when that ceiling is at least 2 (the floor is `min(ceiling, max(2, ceil(ceiling/4)))`; this replaces "a quarter of it, at least 1").
+- A hosted worker whose claims share one pairing connection now loses one lane per dead session instead of at most one per lease window. With `fair_requeue` on, `dalan status` still measures the oldest queued age from the job's submit time; the requeue stamp only orders the queue. A failing follow-up effect after a commit is logged and no longer stops the others.
+
 ## 0.9.68
 
 - Trusted workers can open a draft pull request for an implementation job, the way the owner's own agents do. With `publish: "draft_pr"` set for a worker in `workers.json`, and only when the job's existing publish grant covers its single repository, the worker pushes a new `dalan/<request_id>` branch from the job's pinned base commit, opens a draft pull request against the base branch the brief names (or the repository's default branch), never pushes to an existing branch, and starts its report with `PR: <url>`. It still returns the sealed patch. Workers without the setting behave as before (#692).

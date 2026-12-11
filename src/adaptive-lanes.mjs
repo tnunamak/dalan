@@ -5,7 +5,7 @@
 // after each `effective` consecutive good finishes, like TCP congestion avoidance (v2 section 6.1, amendment 2 part D).
 // Replaceable: Store only calls effective(), expired(), finished() and view().
 export const BURST_MS=60000;
-export const floorFor=ceiling=>Math.max(1,Math.ceil(ceiling/4));
+export const floorFor=ceiling=>Math.min(ceiling,Math.max(2,Math.ceil(ceiling/4)));
 
 export class AdaptiveLanes {
   constructor({onChange=()=>{}}={}) { this.onChange=onChange; this.state=new Map(); }
