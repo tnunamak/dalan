@@ -3690,11 +3690,19 @@ export class Store {
     return this.workerHeartbeatFields(worker,this.db.prepare("SELECT * FROM claims WHERE request_id=? AND claim_id=? AND worker=? AND state='active'").get(id,claimId,worker));
   }
   guidanceFor(worker,assignment) {
-    const base=this.workers.workers.get(worker)?.guidance==='resume'?`${workerGuidance} ${resumeNudge(this.resumeIdleMs()||defaultResumeIdleMs)}`:workerGuidance;
+    const settings=this.workers.workers.get(worker);
+    const base=settings?.guidance==='resume'?`${workerGuidance} ${resumeNudge(this.resumeIdleMs()||defaultResumeIdleMs)}`:workerGuidance;
     const gap=this.workerClaimGapMs(worker)?`${base} Work this claim and report it before you claim another.`:base;
     const heartbeat=this.workerHeartbeatMs(worker);
     return implementationGuidance(heartbeat===null?gap:`${gap} Call progress with a short note at least every ${heartbeat/1000} seconds while you work, even when nothing changed.`,assignment,
-      {workspaceReads:this.workspaceReadsAvailable(worker,assignment?.request_id)});
+      {workspaceReads:this.workspaceReadsAvailable(worker,assignment?.request_id),...this.publicationGuidanceOptions(worker,assignment)});
+  }
+  publicationGuidanceOptions(worker,assignment) {
+    const publish=this.workers.workers.get(worker)?.publish;
+    if(publish!=='draft_pr'||assignment?.execution_scope!=='implementation'||!assignment.request_id)return {};
+    // Preference alone cannot grant a publication effect. An unreadable grant means patch only.
+    try { return {publish,publicationAuthority:this.publicationAuthority(assignment.request_id)}; }
+    catch { return {}; }
   }
   // Set by the server, which alone knows whether workspace tools are enabled for a worker. Without it, no guidance
   // or finish check points a worker at tools it may not have.
@@ -4176,7 +4184,8 @@ export class Store {
       this.advanceProtocolRevisionInTransaction(id);
       this.protocolEventInTransaction(id,'claimed',{claim_id:claimId,resumed:true},old.epoch+1);
     }
-    return {request_id:id,claim_id:claimId,epoch:old.epoch+1,previous_epoch:old.epoch,assignment:JSON.parse(a.payload),owner_notes:this.ownerNotes(id),guidance:implementationGuidance(workerGuidance,JSON.parse(a.payload)),...this.destinationGrantedInTransaction(id)};
+    const assignment=JSON.parse(a.payload);
+    return {request_id:id,claim_id:claimId,epoch:old.epoch+1,previous_epoch:old.epoch,assignment,owner_notes:this.ownerNotes(id),guidance:implementationGuidance(workerGuidance,assignment,this.publicationGuidanceOptions(old.worker,assignment)),...this.destinationGrantedInTransaction(id)};
   })); }
   // Withdraw the active claim and requeue the assignment, never while a delivery for it may be in flight or already delivered.
   abandon(id,options={}) { return this.transaction(()=>this.abandonInTransaction(id,options)); }

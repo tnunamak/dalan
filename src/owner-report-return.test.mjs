@@ -75,7 +75,8 @@ test('owner MCP recovery keeps the stored receipt and exact inert text in both s
   } finally {store.db.close();}
 });
 
-import {implementationGuidance,implementationSubmissionWarnings,implementationCompletionWarning} from './implementation-patch-guidance.mjs';
+import {IMPLEMENTATION_PATCH_GUIDANCE,implementationGuidance,implementationSubmissionWarnings,implementationCompletionWarning} from './implementation-patch-guidance.mjs';
+import {parseWorkers} from './workers.mjs';
 
 test('multi-result re-cut needs a patch even when dispositions come first',()=>{
   const idList=Array.from({length:2200},(_,i)=>'result-'+i+': re-derive the intended behavior').join('\n');
@@ -91,4 +92,44 @@ test('multi-result re-cut needs a patch even when dispositions come first',()=>{
   assert.match(notes,/not applied: no longer relevant/);
   assert.equal(implementationCompletionWarning(assignment.execution_scope,'completed',evidence(42)),null);
   assert.equal(implementationCompletionWarning(assignment.execution_scope,'blocked',null),null);
+});
+
+test('draft PR preference is opt-in and never replaces scope or publication authority',()=>{
+  const repo='owner/example';
+  const assignment={request_id:'fixture',execution_scope:'implementation',inputs:[{github_repo:repo}]};
+  const allow={relationship_id:'rel_fixture',ended:false,publish_grant:['repo:'+repo]};
+  const base='Observe scope.';
+  const exact=base+' '+IMPLEMENTATION_PATCH_GUIDANCE;
+  assert.equal(implementationGuidance(base,assignment),exact);
+  assert.equal(implementationGuidance(base,assignment,{publish:'patch',publicationAuthority:allow}),exact);
+  assert.equal(implementationGuidance(base,assignment,{publish:'draft_pr'}),exact);
+  assert.equal(implementationGuidance(base,assignment,{publish:'draft_pr',publicationAuthority:{...allow,ended:true}}),exact);
+  assert.equal(implementationGuidance(base,assignment,{publish:'draft_pr',publicationAuthority:{...allow,publish_grant:['repo:owner/other']}}),exact);
+  assert.equal(implementationGuidance(base,assignment,{publish:'draft_pr',publicationAuthority:{...allow,publish_restriction:'attachment_lineage_unverified'}}),exact);
+  assert.equal(implementationGuidance(base,{...assignment,inputs:[]},{publish:'draft_pr',publicationAuthority:allow}),exact);
+  assert.equal(implementationGuidance(base,{...assignment,inputs:[...assignment.inputs,{github_repo:'owner/other'}]},{publish:'draft_pr',publicationAuthority:allow}),exact);
+  const readonly={...assignment,execution_scope:'read-only'};
+  assert.equal(implementationGuidance(base,readonly,{workspaceReads:true,publish:'draft_pr',publicationAuthority:allow}),
+    implementationGuidance(base,readonly,{workspaceReads:true}));
+  const draft=implementationGuidance(base,assignment,{publish:'draft_pr',publicationAuthority:allow});
+  assert.match(draft,/sealed patch is required/);
+  assert.match(draft,/dalan\/<request_id>/);
+  assert.match(draft,/first line.*PR: <url>/);
+  assert.match(draft,/never pushes a base or existing branch|Never push to the base or any existing branch/);
+  assert.match(draft,/grants no permission/);
+});
+
+test('worker publish preference validates and reaches store claim guidance',()=>{
+  const make=publish=>parseWorkers({workers:{dot:{repos:['owner/example'],...(publish===undefined?{}:{publish})}}},{builtin:true});
+  assert.equal(make().workers.get('dot').publish,undefined);
+  assert.equal(make('patch').workers.get('dot').publish,'patch');
+  assert.equal(make('draft_pr').workers.get('dot').publish,'draft_pr');
+  assert.throws(()=>make('merge'),/dot\.publish must be "patch" or "draft_pr"/);
+  assert.throws(()=>make(null),/dot\.publish/);
+  const assignment={request_id:'fixture',execution_scope:'implementation',inputs:[{github_repo:'owner/example'}]};
+  const facade={workers:make('draft_pr'),workerClaimGapMs:()=>0,workerHeartbeatMs:()=>null,workspaceReadsAvailable:()=>false,publicationGuidanceOptions:Store.prototype.publicationGuidanceOptions,
+    publicationAuthority(id){assert.equal(id,'fixture');return {relationship_id:'rel_fixture',ended:false,publish_grant:['repo:owner/example']};}};
+  assert.match(Store.prototype.guidanceFor.call(facade,'dot',assignment),/open a draft pull request/);
+  facade.publicationAuthority=()=>{throw new Error('unavailable');};
+  assert.doesNotMatch(Store.prototype.guidanceFor.call(facade,'dot',assignment),/open a draft pull request/);
 });
