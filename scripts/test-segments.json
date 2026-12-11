@@ -547,5 +547,6 @@
   "node --test src/requester-transport-receipt.test.mjs",
   "node --test scripts/delegated-result-fields-test.mjs",
   "node --test scripts/delegated-result-transaction-test.mjs",
-  "node --test scripts/delegated-result-receipts-test.mjs"
+  "node --test scripts/delegated-result-receipts-test.mjs",
+  "node scripts/smooth-at-cap-test.mjs"
 ]
