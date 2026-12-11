@@ -120,16 +120,16 @@ test('draft PR preference is opt-in and never replaces scope or publication auth
 });
 
 test('worker publish preference validates and reaches store claim guidance',()=>{
-  const make=publish=>parseWorkers({workers:{dot:{repos:['owner/example'],...(publish===undefined?{}:{publish})}}},{builtin:true});
-  assert.equal(make().workers.get('dot').publish,undefined);
-  assert.equal(make('patch').workers.get('dot').publish,'patch');
-  assert.equal(make('draft_pr').workers.get('dot').publish,'draft_pr');
-  assert.throws(()=>make('merge'),/dot\.publish must be "patch" or "draft_pr"/);
-  assert.throws(()=>make(null),/dot\.publish/);
+  const make=publish=>parseWorkers({workers:{helper:{repos:['owner/example'],...(publish===undefined?{}:{publish})}}},{builtin:true});
+  assert.equal(make().workers.get('helper').publish,undefined);
+  assert.equal(make('patch').workers.get('helper').publish,'patch');
+  assert.equal(make('draft_pr').workers.get('helper').publish,'draft_pr');
+  assert.throws(()=>make('merge'),/helper\.publish must be "patch" or "draft_pr"/);
+  assert.throws(()=>make(null),/helper\.publish/);
   const assignment={request_id:'fixture',execution_scope:'implementation',inputs:[{github_repo:'owner/example'}]};
   const facade={workers:make('draft_pr'),workerClaimGapMs:()=>0,workerHeartbeatMs:()=>null,workspaceReadsAvailable:()=>false,publicationGuidanceOptions:Store.prototype.publicationGuidanceOptions,
     publicationAuthority(id){assert.equal(id,'fixture');return {relationship_id:'rel_fixture',ended:false,publish_grant:['repo:owner/example']};}};
-  assert.match(Store.prototype.guidanceFor.call(facade,'dot',assignment),/open a draft pull request/);
+  assert.match(Store.prototype.guidanceFor.call(facade,'helper',assignment),/open a draft pull request/);
   facade.publicationAuthority=()=>{throw new Error('unavailable');};
-  assert.doesNotMatch(Store.prototype.guidanceFor.call(facade,'dot',assignment),/open a draft pull request/);
+  assert.doesNotMatch(Store.prototype.guidanceFor.call(facade,'helper',assignment),/open a draft pull request/);
 });
