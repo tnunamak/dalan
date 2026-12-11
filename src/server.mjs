@@ -478,7 +478,7 @@ if(signal)store.signalPollSubject=worker=>{
 store.retireUnknownSubscriptions();
 // Config and auth validation above must finish before Store opens or migrates the database.
 store.capacity=claimCapacity; store.limits=redeliveryLimits;
-store.onLaneAdjust=change=>log({kind:'lane_adjust',...change});
+store.onLaneAdjust=change=>{ try { log({kind:'lane_adjust',...change}); } catch { /* a failed log line must not turn a stored finish into an error */ } };
 store.afterCommitFailed=error=>{ try { log({kind:'after_commit_failed',reason:String(error?.message??error).slice(0,200)}); } catch { /* the log itself failed; nothing else to do */ } };
 const a2aRouteFile=readEnv('DALAN_A2A_WORKER_CONFIG');
 let a2aOwnerWorker=null;

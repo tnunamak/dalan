@@ -10,7 +10,7 @@ export const floorFor=ceiling=>Math.min(ceiling,Math.max(2,Math.ceil(ceiling/4))
 export class AdaptiveLanes {
   constructor({onChange=()=>{}}={}) { this.onChange=onChange; this.state=new Map(); }
   #of(worker) {
-    if(!this.state.has(worker)) this.state.set(worker,{effective:null,streak:0,lastDecreaseMs:-Infinity,last:null,sessions:new Map()});
+    if(!this.state.has(worker)) this.state.set(worker,{effective:null,streak:0,lastDecreaseMs:-Infinity,last:null});
     return this.state.get(worker);
   }
   // The learned value never exceeds the ceiling, even if the owner lowered the ceiling after it was learned.
@@ -25,18 +25,14 @@ export class AdaptiveLanes {
     this.onChange({worker,...s.last,ceiling});
   }
   // A lease or silence expiry. Expiries within BURST_MS of the last decrease come from one dead session: they do not
-  // decrease again, but they do restart the success count. So do further expiries of the same session (a connection's claims
-  // expire minutes apart): one decrease per `windowMs` for each `session` key.
-  expired(worker,ceiling,nowMs,reason='claim_expired',{session=null,windowMs=0}={}) {
+  // decrease again, but they do restart the success count. So does a claim whose newest activity (activityMs) came before the
+  // last decrease: it was already dead when the bridge last reacted, so it belongs to the same incident. A claim that was
+  // active after that decrease is a new death and decreases again.
+  expired(worker,ceiling,nowMs,reason='claim_expired',{activityMs=null}={}) {
     const s=this.#of(worker);
     s.streak=0;
     if(nowMs-s.lastDecreaseMs<BURST_MS) return;
-    if(session!==null) {
-      const seen=s.sessions.get(session);
-      if(seen!==undefined&&nowMs-seen<windowMs) return;
-      s.sessions.set(session,nowMs);
-      for(const [key,at] of s.sessions) if(nowMs-at>=Math.max(windowMs,BURST_MS)*4) s.sessions.delete(key);
-    }
+    if(activityMs!==null&&activityMs<s.lastDecreaseMs) return;
     const from=this.effective(worker,ceiling), to=Math.max(floorFor(ceiling),from-1);
     s.lastDecreaseMs=nowMs;
     if(to!==from) this.#move(worker,s,ceiling,to,reason,nowMs);

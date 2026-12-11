@@ -294,11 +294,15 @@ try {
     assert.deepEqual(order(s),['longest','newer'],'an expired_requeued event leaves the longest waiter first');
     at(6);claim(s,'longest');at(7);s.abandon('longest',{actor:'system',reason:'lease_expired'});
     assert.deepEqual(order(s),['newer','longest'],'a real requeue after a claim ended goes behind');
-    // Ordering uses the stamp; ages do not: status measures from the submit time, and queued_at follows the sort.
-    at(10);
+    // Ordering uses the stamp; ages and the re-wake window do not: status measures from the submit time and names that job,
+    // and queued_at keeps counting every queue entry as before.
+    at(10);s.lifecycle('newer','queued','system','expired_requeued',null);
+    assert.deepEqual(order(s),['newer','longest'],'ordering still uses the fair stamp');
     const queued=Object.fromEntries(s.queuedRows().map(r=>[r.request_id,r.queued_at]));
-    assert.equal(queued.longest,new Date(START+7*MIN).toISOString(),'queued_at is the requeue stamp, not the expired_requeued one');
-    assert.equal(s.status().dispatch.by_worker[W].oldest_unclaimed_age_ms,10*MIN,'status ages the oldest queued job from created_at');
+    assert.equal(queued.newer,new Date(START+10*MIN).toISOString(),'queued_at is unchanged: it still counts expired_requeued');
+    const dispatch=s.status().dispatch.by_worker[W];
+    assert.equal(dispatch.oldest_unclaimed_age_ms,10*MIN,'status ages the oldest queued job from created_at');
+    assert.equal(dispatch.oldest_unclaimed_request_id,'longest','and names that job, not the queue head');
     pass('fair requeue ignores expired_requeued and counts only a submit and a requeue after a claim');
   }
   { // P2/P3: the bridge ends a lost job with the steps a worker finish gets; classification; takeover; run deadline; hook.
@@ -324,29 +328,37 @@ try {
     assert.equal(d.workerCapacityEvidence(W,[],d.limits,4).effective_lanes,4,'and it does not lower the lane count');
     pass('lost jobs run the follow-up hook, classify as expiry, are enforced on takeover; a run deadline is not a lost session');
   }
-  { // P3: one dead session's claims expire minutes apart: one decrease. Another session's expiry decreases again. Rollback undoes nothing.
+  { // P2: lane cuts are per incident, not per session id. Rollback undoes nothing.
     now=START;
-    const s=new Store(join(dir,'session-burst.db'),{now:()=>now,capacity:8,resumeIdleMs:0,workers,limits:{...base,laneCapacity:8,workerClaimSilenceMs:{[W]:SILENCE},adaptiveLanes:{[W]:true},workerMaxClaims:{[W]:8}}});stores.push(s);
+    const s=new Store(join(dir,'session-burst.db'),{now:()=>now,capacity:8,resumeIdleMs:0,workers,limits:{...base,laneCapacity:8,adaptiveLanes:{[W]:true},workerMaxClaims:{[W]:8}}});stores.push(s);
     const lanes=()=>s.workerCapacityEvidence(W,[],s.limits,8).effective_lanes;
-    const taken=(id,connection,acquisition)=>{submit(s,id);claim(s,id);s.db.prepare('UPDATE claims SET connection_id=?,acquisition_id=? WHERE request_id=?').run(connection,acquisition,id);};
-    at(0);taken('d1','conn-x',null);taken('d2','conn-x',null);
-    at(10);assert.equal(s.sweepStaleLeases().length,2);assert.equal(lanes(),7,'two claims expiring together: one decrease');
-    // One acquisition is one session: its claims expiring minutes apart count once.
-    at(20);taken('d3','conn-x','acq-dead');
-    at(25);taken('d4','conn-x','acq-dead');
-    at(30);s.db.prepare("UPDATE claims SET last_claim_activity_at=?,claimed_at=? WHERE request_id='d4'").run(new Date(START+22*MIN).toISOString(),new Date(START+22*MIN).toISOString());
-    s.sweepStaleLeases();assert.equal(lanes(),6,'two claims of one acquisition expiring minutes apart count once');
-    // A connection is not a session: two acquisitions on one pairing connection each decrease.
-    at(40);taken('e1','conn-x','acq-a');
-    at(45);taken('e2','conn-x','acq-b');
-    at(49.5);s.sweepStaleLeases();at(55);s.sweepStaleLeases();assert.equal(lanes(),4,'two acquisitions on one connection decrease twice');
+    // One dead session holds 8 batch claims whose deadlines are 75 seconds apart: one cut, not eight.
+    for(let n=0;n<8;n++) submit(s,`b${n}`);
+    at(0);
+    const grant=async(id,perJob,mode)=>{ if(id!=='b0') now+=75000; return s.claim(id,'batch-holder',SUBJECT,8,null,W,perJob,20*MIN,undefined,null,mode); };
+    const batch=await s.claimBatch({next:8,available:8,worker:W,subject:SUBJECT,connectionId:null,claimant:'batch-holder',acquisitionId:'batch-dead',leaseMs:20*MIN},grant);
+    assert.equal(batch.claims.length,8);
+    assert.equal(new Set(batch.claims.map(c=>c.acquisition_id??null)).size<=8,true);
+    const firstExpiry=START+20*MIN;
+    for(let n=0;n<8;n++){now=firstExpiry+n*75000;s.sweepStaleLeases();}
+    now=firstExpiry+9*75000;s.sweepStaleLeases();
+    assert.equal(s.db.prepare("SELECT count(*) n FROM assignments WHERE status='queued'").get().n,8,'all eight claims expired');
+    assert.equal(lanes(),7,'eight claims of one dead session, deadlines 75 s apart: one cut');
+    // A genuinely later death: a claim taken and active after the cut, then expiring, cuts again.
+    now+=60000;claim(s,'b0');now+=5*MIN;call(s,'b0',s.db.prepare("SELECT * FROM claims WHERE request_id='b0'").get(),'get');
+    now+=61*MIN;s.sweepStaleLeases();
+    assert.equal(lanes(),6,'a claim that was active after the first cut cuts again');
+    // A claim that was already dead at the last cut does not cut again even if it expires long after (an outage longer than the lease).
+    for(const id of ['o1','o2']) {submit(s,id);now+=1000;claim(s,id);}
+    now+=61*MIN;s.sweepStaleLeases();assert.equal(lanes(),5,'both claims died together: one cut');
+    submit(s,'o3');now+=10*MIN;claim(s,'o3');s.db.prepare("UPDATE claims SET claimed_at=?,last_claim_activity_at=?,lease_deadline_at=? WHERE request_id='o3'").run(new Date(now-3*60*MIN).toISOString(),new Date(now-3*60*MIN).toISOString(),new Date(now-1000).toISOString());
+    s.sweepStaleLeases();assert.equal(lanes(),5,'a claim last active before the previous cut belongs to the same incident');
     // A rolled-back transaction leaves the learned count alone.
-    at(60);taken('r1','conn-x','acq-r');
-    at(70);
+    submit(s,'r1');now+=60000;claim(s,'r1');now+=61*MIN;
     assert.throws(()=>s.transaction(()=>{s.abandonInTransaction('r1',{actor:'system',reason:'lease_expired'});throw new Error('rolled back');}),/rolled back/);
-    assert.equal(lanes(),4,'a rolled-back expiry does not lower the lane count');
+    assert.equal(lanes(),5,'a rolled-back expiry does not lower the lane count');
     assert.equal(status(s,'r1'),'claimed');
-    s.sweepStaleLeases();assert.equal(lanes(),3,'the committed expiry does');
+    s.sweepStaleLeases();assert.equal(lanes(),4,'the committed expiry does');
     // A failing follow-up effect is logged and does not stop the others.
     const failures=[],ran=[];s.afterCommitFailed=error=>failures.push(error.message);
     s.transaction(()=>{s.afterCommit(()=>{throw new Error('disk full');});s.afterCommit(()=>ran.push('second'));});
@@ -355,8 +367,8 @@ try {
     s.transaction(()=>{s.afterCommit(()=>{throw new Error('unreported');});});
     // ... and one throwing log hook cannot abort a sweep that ended claims.
     s.onLaneAdjust=()=>{throw new Error('log failed');};
-    at(80);taken('t1','conn-x','acq-t');at(90);assert.deepEqual(s.sweepStaleLeases(),['t1'],'the sweep completes although the lane-adjust hook throws');
-    pass('adaptive lanes: an acquisition counts once per window, two acquisitions on one connection count twice, a rollback decreases nothing, a throwing effect is contained');
+    submit(s,'t1');now+=60000;claim(s,'t1');now+=61*MIN;assert.deepEqual(s.sweepStaleLeases(),['t1'],'the sweep completes although the lane-adjust hook throws');
+    pass('adaptive lanes: one incident cuts once (batch of 8 claims 75 s apart, an outage longer than the lease), a later death cuts again, a rollback decreases nothing, a throwing effect is contained');
   }
   { // P3: the lane count follows the stored outcome: a completed finish turned into a failure is not a good finish.
     const s=open('final-outcome',{adaptiveLanes:{[W]:true},workerMaxClaims:{[W]:4}});
