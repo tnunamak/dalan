@@ -478,7 +478,8 @@ if(signal)store.signalPollSubject=worker=>{
 store.retireUnknownSubscriptions();
 // Config and auth validation above must finish before Store opens or migrates the database.
 store.capacity=claimCapacity; store.limits=redeliveryLimits;
-store.onLaneAdjust=change=>log({kind:'lane_adjust',...change});
+store.onLaneAdjust=change=>{ try { log({kind:'lane_adjust',...change}); } catch { /* a failed log line must not turn a stored finish into an error */ } };
+store.afterCommitFailed=error=>{ try { log({kind:'after_commit_failed',reason:String(error?.message??error).slice(0,200)}); } catch { /* the log itself failed; nothing else to do */ } };
 const a2aRouteFile=readEnv('DALAN_A2A_WORKER_CONFIG');
 let a2aOwnerWorker=null;
 if(a2aRouteFile){
@@ -1629,9 +1630,10 @@ async function tool(name,a,principal,notifyMeta,signal,batchMode=null,registryDe
   admittedInFlight++;
   let error=null;
   // A running call counts as claim activity for the silence limit (a long patch, clone or finish makes no other call meanwhile).
-  const inFlightClaim=typeof a?.request_id==='string'&&typeof a?.claim_id==='string'&&store.hasAssignment(a.request_id)&&
-    store.beginCall(a.request_id,a.claim_id,principal.subject,principal.worker)?a.claim_id:null;
+  let inFlightClaim=null;
   try {
+    if(typeof a?.request_id==='string'&&typeof a?.claim_id==='string'&&store.hasAssignment(a.request_id)&&
+      store.beginCall(a.request_id,a.claim_id,principal.subject,principal.worker)) inFlightClaim=a.claim_id;
     if(name==='claim'&&typeof a?.request_id==='string'&&store.hasAssignment(a.request_id)&&store.mayAct(principal.worker,a.request_id)&&
       !holdsLiveGrant(principal.worker,a.request_id,a.claimant,principal.subject,a.acquisition_id)) {
       assertRepoAllowed(principal.worker,store.get(a.request_id).assignment);

@@ -551,7 +551,7 @@ export class Store {
     let result;
     try { result=fn(); this.db.exec('COMMIT'); } catch(error) { this.afterCommitQueue=[]; this.db.exec('ROLLBACK'); throw error; }
     const queue=this.afterCommitQueue; this.afterCommitQueue=[];
-    for(const effect of queue) effect();
+    for(const effect of queue) { try { effect(); } catch(error) { this.afterCommitFailed?.(error); } }
     return result;
   }
   // Runs `effect` once the open transaction commits (never on rollback); at once when none is open. For in-memory state that must not outlive a rolled-back write.
@@ -3075,13 +3075,12 @@ export class Store {
     return receipt;
   }
   // A lease or silence expiry teaches the worker's learned lane count (limits.json adaptive_lanes), once the transaction commits.
-  // One dead session's claims expire minutes apart, so expiries of one session (its connection, else its acquisition, else the
-  // claim) within one lease or silence window count as one decrease.
+  // One dead session orphans many claims whose deadlines differ, so the count is cut by incident: a claim whose newest activity
+  // came before the worker's last cut was already dead then, and does not cut again (see AdaptiveLanes.expired).
   noteClaimExpiry(old) {
     if(!this.limits?.adaptiveLanes?.[old.worker]||this.hardDeadlineReached(old)) return;
-    const session=old.connection_id||old.acquisition_id||old.claim_id;
-    const windowMs=Math.max(this.claimLeaseMs(old),this.limits.workerClaimSilenceMs?.[old.worker]??0);
-    this.afterCommit(()=>this.adaptive.expired(old.worker,this.laneCeiling(old.worker),this.nowMs(),'claim_expired',{session:`${old.worker}:${session}`,windowMs}));
+    const activityMs=Math.max(...[old.claimed_at,old.last_claim_activity_at,old.last_tool_at,old.last_progress_at].map(t=>Date.parse(t)).filter(Number.isFinite));
+    this.afterCommit(()=>this.adaptive.expired(old.worker,this.laneCeiling(old.worker),this.nowMs(),'claim_expired',{activityMs}));
   }
   // The owner's configured lane count for a worker: the learned count never rises above it.
   laneCeiling(worker,limits=this.limits) {
@@ -5590,17 +5589,17 @@ export class Store {
     const sub=this.db.prepare("SELECT * FROM subscriptions WHERE worker='dot' ORDER BY verified_at DESC LIMIT 1").get();
     const allActive=this.activeSubscriptions();
     const active=allActive.filter(sub=>sub.worker==='dot');
-    const queueStamp=this.orderStamp('assignments')??'created_at';
-    const oldest=this.db.prepare(`SELECT min(${queueStamp}) oldest FROM assignments WHERE target_worker='dot' AND status='queued' AND ${live(this.nowMs())} AND ${noPrClaimBlock('assignments')}`).get().oldest;
+    // Status ages and names the job with the oldest submit time; the fair_requeue stamp only orders the queue.
+    const oldest=this.db.prepare(`SELECT min(created_at) oldest FROM assignments WHERE target_worker='dot' AND status='queued' AND ${live(this.nowMs())} AND ${noPrClaimBlock('assignments')}`).get().oldest;
     const lastClaim=this.claimHistoryTime('dot',true);
     const uncertain=this.db.prepare("SELECT count(*) n FROM notifications WHERE state='uncertain' AND kind IN ('t3','watch','blocker','break','event')").get().n;
     const pause=this.db.prepare('SELECT paused_at,reason FROM operator_state WHERE id=1').get();
     const queuedByWorker=new Map(this.db.prepare(`WITH live_queue AS (
-      SELECT target_worker worker,request_id,${queueStamp} created_at,
+      SELECT target_worker worker,request_id,min(created_at) OVER (PARTITION BY target_worker) oldest,
         count(*) OVER (PARTITION BY target_worker) n,
-        row_number() OVER (PARTITION BY target_worker ORDER BY ${queueStamp},request_id) rank
+        row_number() OVER (PARTITION BY target_worker ORDER BY created_at,request_id) rank
       FROM assignments WHERE status='queued' AND cancelled_at IS NULL ${this.workers.legacy?'AND skipped_at IS NULL':''} AND ${live(this.nowMs())} AND ${noPrClaimBlock('assignments')})
-      SELECT worker,n,created_at oldest,request_id FROM live_queue WHERE rank=1`).all().map(r=>[r.worker,r]));
+      SELECT worker,n,oldest,request_id FROM live_queue WHERE rank=1`).all().map(r=>[r.worker,r]));
     const dotQueuedWithoutSubscription=active.length===0&&!!this.db.prepare(`SELECT 1 FROM assignments WHERE target_worker='dot' AND status='queued' AND ${live(this.nowMs())} AND ${noPrClaimBlock('assignments')} LIMIT 1`).get();
     const subscription={state:!sub?'absent':sub.state==='revoked'?'revoked':sub.rotation_blocked?'rotation_blocked':sub.auth_failures>=3?'callback_blocked':sub.expires_at<=this.stamp()?'expired':'active',expires_at:sub?.expires_at||null,last_verified_at:sub?.verified_at||null,last_event_2xx_at:sub?.last_event_2xx_at||null,last_claim_at:lastClaim,principal:sub?.principal||null,auth_failures:sub?.auth_failures||0};
     const priority_counts=Object.fromEntries(['normal','background'].map(priority=>[priority,Object.fromEntries(['queued','claimed'].map(status=>[status,this.db.prepare(`SELECT count(*) n FROM assignments WHERE priority=? AND status=? AND (status<>'queued' OR (${live(this.nowMs())} AND ${noPrClaimBlock('assignments')}))`).get(priority,status).n]))]));
