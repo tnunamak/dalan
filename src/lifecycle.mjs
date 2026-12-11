@@ -260,7 +260,7 @@ function laneUtilization(store,laneCapacity,nowMs,firstEventMs,rolledUpBefore,{w
   return {lanes:metric(laneCapacity,'count'),...summarize(deltas,work,pickups,laneCapacity),by_worker:byWorker};
 }
 
-const leaseExpiryEvent=e=>e.type==='abandoned'&&(e.reason==='handoff_start_expired'||/^lease_expired\b/.test(e.reason??''));
+const leaseExpiryEvent=e=>e.type==='abandoned'&&(e.reason==='handoff_start_expired'||/^(?:lease_expired|silent)\b/.test(e.reason??''));
 
 export function lifecycleMetrics(store,{since=null,laneCapacity=store.limits.laneCapacity??6}={}) {
   const db=store.db, nowMs=store.nowMs();

@@ -478,6 +478,7 @@ if(signal)store.signalPollSubject=worker=>{
 store.retireUnknownSubscriptions();
 // Config and auth validation above must finish before Store opens or migrates the database.
 store.capacity=claimCapacity; store.limits=redeliveryLimits;
+store.onLaneAdjust=change=>log({kind:'lane_adjust',...change});
 const a2aRouteFile=readEnv('DALAN_A2A_WORKER_CONFIG');
 let a2aOwnerWorker=null;
 if(a2aRouteFile){
@@ -1032,18 +1033,30 @@ function notifyStalePrCancellation(requestId) {
 // Abandon claims whose lease ran out (Store.sweepStaleLeases): the row is requeued and its lane is free.
 function sweepStaleLeases(options) {
   const ids=store.sweepStaleLeases(20,options);
-  const idle=[],hard=[],unstarted=[];
+  const idle=[],hard=[],unstarted=[],silent=[],lost=[];
   for(const id of ids) {
-    const claim=store.db.prepare('SELECT run_timeout_ms,claimed_at,lease_deadline_at,worker FROM claims WHERE request_id=?').get(id);
+    const claim=store.db.prepare('SELECT run_timeout_ms,claimed_at,lease_deadline_at,worker,abandon_reason FROM claims WHERE request_id=?').get(id);
+    if(store.db.prepare("SELECT 1 FROM reports WHERE request_id=? AND summary LIKE 'worker_session_lost:%'").get(id)) lost.push(id);
     const hardDeadline=claim?.run_timeout_ms!=null&&Date.parse(claim.lease_deadline_at)>=Date.parse(claim.claimed_at)+claim.run_timeout_ms;
-    (claim&&store.handoffLapsed(id,claim.worker)?unstarted:hardDeadline?hard:idle).push(id);
+    (claim&&store.handoffLapsed(id,claim.worker)?unstarted:hardDeadline?hard:claim?.abandon_reason?.startsWith('silent:')?silent:idle).push(id);
     phaseTrace.expired(id);
   }
   if(unstarted.length) log({kind:'handoff_start_expired',count:unstarted.length,request_ids:unstarted});
   if(idle.length) log({kind:'claims_lease_expired',count:idle.length,request_ids:idle});
+  if(silent.length) log({kind:'claims_silent_expired',count:silent.length,request_ids:silent});
+  if(lost.length) log({kind:'claims_session_lost',count:lost.length,request_ids:lost});
   if(hard.length) log({kind:'claims_run_deadline_reached',count:hard.length,request_ids:hard});
   return ids;
 }
+// A job the bridge ended as worker_session_lost gets what a worker's own finish gets: its waiter is told, its verification
+// obligation is settled as not run, and its checkout is removed. Called after the transaction that wrote the report commits.
+store.onSessionLost=(requestId,receiptId)=>{
+  try {
+    notifyAttachedWaiter(requestId);
+    store.transaction(()=>settleVerificationWithoutRun(store.db,requestId,receiptId,'verification_session_lost',store.stamp()));
+    cleanupFinishedWorkspace(requestId);
+  } catch(error) { log({kind:'session_lost_followup_failed',request_id:requestId,reason:error.message}); }
+};
 const destinations=createDestinations({store,ackLedger,notify:notifyAttachedWaiter,log,crashAt,exit:code=>process.exit(code)});
 // Each worker notification has one durable delivery owner. Extra HTTP waits
 // observe the same terminal row without competing to settle that delivery.
@@ -1615,6 +1628,9 @@ async function tool(name,a,principal,notifyMeta,signal,batchMode=null,registryDe
   }
   admittedInFlight++;
   let error=null;
+  // A running call counts as claim activity for the silence limit (a long patch, clone or finish makes no other call meanwhile).
+  const inFlightClaim=typeof a?.request_id==='string'&&typeof a?.claim_id==='string'&&store.hasAssignment(a.request_id)&&
+    store.beginCall(a.request_id,a.claim_id,principal.subject,principal.worker)?a.claim_id:null;
   try {
     if(name==='claim'&&typeof a?.request_id==='string'&&store.hasAssignment(a.request_id)&&store.mayAct(principal.worker,a.request_id)&&
       !holdsLiveGrant(principal.worker,a.request_id,a.claimant,principal.subject,a.acquisition_id)) {
@@ -1638,7 +1654,7 @@ async function tool(name,a,principal,notifyMeta,signal,batchMode=null,registryDe
       if(typeof rid==='string'&&rid!==absentId&&(registryDefinition||toolNames.has(name))&&!t3Tools.has(name)&&!notifyTools.has(name)) {
         try { store.recordToolActivity(rid,principal.subject,principal.worker,name,{workspace:disabled.has(name),error,claimId:a?.claim_id??null,connectionId:principal.builtin?(principal.connection_id??''):null}); } catch { /* activity is diagnostic; never fail the call */ }
       }
-    } finally { admittedInFlight--; }
+    } finally { if(inFlightClaim)store.endCall(inFlightClaim); admittedInFlight--; }
   }
 }
 function claimObservation(args,principal) {
