@@ -979,7 +979,7 @@ function notifyAttachedWaiter(requestId) {
     try {
       store.releaseWaiterDelivery(attention.id);
       runDrain();
-    } finally { if(inFlightClaim)store.endCall(inFlightClaim); admittedInFlight--; }
+    } finally { admittedInFlight--; }
   };
   waiter.res.once('close',release);
   waiter.res.socket?.once('close',release);
@@ -1654,7 +1654,7 @@ async function tool(name,a,principal,notifyMeta,signal,batchMode=null,registryDe
       if(typeof rid==='string'&&rid!==absentId&&(registryDefinition||toolNames.has(name))&&!t3Tools.has(name)&&!notifyTools.has(name)) {
         try { store.recordToolActivity(rid,principal.subject,principal.worker,name,{workspace:disabled.has(name),error,claimId:a?.claim_id??null,connectionId:principal.builtin?(principal.connection_id??''):null}); } catch { /* activity is diagnostic; never fail the call */ }
       }
-    } finally { admittedInFlight--; }
+    } finally { if(inFlightClaim)store.endCall(inFlightClaim); admittedInFlight--; }
   }
 }
 function claimObservation(args,principal) {

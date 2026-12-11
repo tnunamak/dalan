@@ -294,7 +294,7 @@ export function loadRedeliveryLimits(file=defaultPath(os.homedir(),'.config/dot-
   if(value.worker_claim_lease_ms===null||typeof workerClaimLeaseMs!=='object'||Array.isArray(workerClaimLeaseMs)||
     Object.entries(workerClaimLeaseMs).some(([worker,ms])=>!/^[a-z][a-z0-9_-]{0,31}$/.test(worker)||!Number.isInteger(ms)||ms<60000||ms>604800000))
     throw new Error('invalid worker_claim_lease_ms');
-  // Silence expiry: a claim whose newest call that names the assignment (t3_* and notify_owner calls do not) is older than this is expired exactly like a lease expiry.
+  // Silence expiry: a claim whose newest call that names the assignment (thread-control and notify_owner calls do not) is older than this is expired exactly like a lease expiry.
   const workerClaimSilenceMs=value.worker_claim_silence_ms??{};
   if(value.worker_claim_silence_ms===null||typeof workerClaimSilenceMs!=='object'||Array.isArray(workerClaimSilenceMs)||
     Object.entries(workerClaimSilenceMs).some(([worker,ms])=>!/^[a-z][a-z0-9_-]{0,31}$/.test(worker)||!Number.isInteger(ms)||ms<300000||ms>604800000))
@@ -3091,7 +3091,7 @@ export class Store {
   adaptiveLaneFields(worker,limits=this.limits) {
     return limits.adaptiveLanes?.[worker]?this.adaptive.view(worker,this.laneCeiling(worker,limits)):{};
   }
-  // limits.json worker_claim_silence_ms: the newest call on the claim that names the assignment (claim, read, progress, workspace tool, check; t3_* and notify_owner calls are not counted) is
+  // limits.json worker_claim_silence_ms: the newest call on the claim that names the assignment (claim, read, progress, workspace tool, check; thread-control and notify_owner calls are not counted) is
   // older than the limit. Reads and retries never extend the lease deadline, but they do prove the session is alive, so they count here.
   // Exempt, as the lease path is: a pending handoff start (its own start window), protocol jobs (renew_claim), a claim with its own
   // run timeout, and a running check (one long call). A bridge start counts as activity, so a restart never expires a claim by itself.
