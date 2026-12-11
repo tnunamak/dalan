@@ -3,7 +3,7 @@
 // (max_claim_expiries_per_job), adaptive lanes (adaptive_lanes) and the logged request path of a failed file read. Store level, injected clock.
 import assert from 'node:assert/strict';
 import {EventEmitter} from 'node:events';
-import {mkdtempSync,writeFileSync,chmodSync} from 'node:fs';
+import {mkdtempSync,writeFileSync,chmodSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {Store,loadRedeliveryLimits} from '../src/store.mjs';
@@ -249,6 +249,115 @@ try {
     pass('adaptive lanes through the store: finishes raise the count, restart resets, non-adaptive workers unchanged');
   }
 
+  // Review fixes.
+  { // P1: a claim waiting for the owner's answer is not silence-expired, before or after the answer; the lease alone governs it.
+    const s=open('question',{workerClaimSilenceMs:{[W]:SILENCE}});
+    at(0);submit(s,'asking');const c=claim(s,'asking');
+    s.progress('asking',c.claim_id,'which module?',SUBJECT,false,W,{questionId:'q1',text:'which module?'});
+    at(30);assert.deepEqual(s.sweepStaleLeases(),[],'an unanswered question holds the claim past the silence limit');
+    assert.equal(s.leaseExpired(s.db.prepare("SELECT * FROM claims WHERE request_id='asking'").get()),false);
+    s.answerQuestion('asking','q1','the parser');
+    at(31);assert.deepEqual(s.sweepStaleLeases(),[],'the answer is accepted, and the claim stays until the worker has consumed it');
+    at(61);assert.deepEqual(s.sweepStaleLeases(),['asking'],'the lease still governs once it ends');
+    // Without a question, the same silence expires the claim.
+    submit(s,'plain');at(100);claim(s,'plain');at(110);assert.deepEqual(s.sweepStaleLeases(),['plain']);
+    pass('a claim waiting on a question is not silence-expired; the answer is accepted after a long wait');
+  }
+  { // P2: a call still running is activity; a refused call does not revive a silent claim; the message names the silence.
+    const s=open('inflight',{workerClaimSilenceMs:{[W]:SILENCE}});
+    at(0);submit(s,'long');const c=claim(s,'long');
+    assert.equal(s.beginCall('long',c.claim_id,SUBJECT,W),true,'a live claim is marked in flight');
+    at(30);assert.deepEqual(s.sweepStaleLeases(),[],'a call running longer than the limit is not expired mid-call');
+    call(s,'long',c,'apply_patch');s.endCall(c.claim_id);
+    at(38);assert.deepEqual(s.sweepStaleLeases(),[],'the call finishing counts as a call');
+    at(39);assert.deepEqual(s.sweepStaleLeases(),['long']);
+    submit(s,'refused');at(50);const r=claim(s,'refused');at(60);
+    const before=s.db.prepare("SELECT tool_calls,last_tool_at FROM claims WHERE request_id='refused'").get();
+    assert.equal(s.beginCall('refused',r.claim_id,SUBJECT,W),false,'a silence-expired claim is not marked in flight');
+    call(s,'refused',r,'get');
+    assert.deepEqual(s.db.prepare("SELECT tool_calls,last_tool_at FROM claims WHERE request_id='refused'").get(),before,'a refused call stamps nothing');
+    assert.throws(()=>s.progress('refused',r.claim_id,'late',SUBJECT,false,W),error=>{
+      const refusal=JSON.parse(error.message);
+      return refusal.error==='lease_expired'&&/made no call for 540 s and ended at 2026-12-11T00:59:00.000Z/.test(refusal.message)&&refusal.lease_expires_at==='2026-12-11T00:59:00.000Z';
+    },'the refusal reports the silence time, not the later lease deadline');
+    assert.deepEqual(s.sweepStaleLeases(),['refused'],'the refused call did not revive it');
+    for(const bad of [60000,299999]) {
+      const file=join(dir,`silence-${bad}.json`);writeFileSync(file,JSON.stringify({worker_claim_silence_ms:{[W]:bad}}));chmodSync(file,0o600);
+      assert.throws(()=>loadRedeliveryLimits(file),/invalid worker_claim_silence_ms/,'the minimum is 300000');
+    }
+    pass('in-flight calls count as activity, a refused call does not revive a silent claim, and the minimum limit is 300000');
+  }
+  { // P2: only a submit and a real requeue move a job back; a learned-deadline renewal does not.
+    const s=open('fair-stamp',{fairRequeue:true});
+    at(0);submit(s,'longest');at(1);submit(s,'newer');
+    at(5);s.lifecycle('longest','queued','system','expired_requeued',null);
+    assert.deepEqual(order(s),['longest','newer'],'an expired_requeued event leaves the longest waiter first');
+    at(6);claim(s,'longest');at(7);s.abandon('longest',{actor:'system',reason:'lease_expired'});
+    assert.deepEqual(order(s),['newer','longest'],'a real requeue after a claim ended goes behind');
+    pass('fair requeue ignores expired_requeued and counts only a submit and a requeue after a claim');
+  }
+  { // P2/P3: the bridge ends a lost job with the steps a worker finish gets; classification; takeover; run deadline; hook.
+    const s=open('lost-follow',{workerClaimSilenceMs:{[W]:SILENCE},maxClaimExpiriesPerJob:2,adaptiveLanes:{[W]:true},workerMaxClaims:{[W]:4}});
+    const lostCalls=[];s.onSessionLost=(id,receipt)=>lostCalls.push([id,receipt,s.db.isTransaction]);
+    at(0);submit(s,'swept');claim(s,'swept');at(10);s.sweepStaleLeases();claim(s,'swept');at(20);s.sweepStaleLeases();
+    assert.equal(lostCalls.length,1,'the follow-up hook runs once, for the job the sweep ended');
+    assert.equal(lostCalls[0][0],'swept');assert.equal(lostCalls[0][2],false,'after the transaction committed');
+    assert.equal(lostCalls[0][1],s.get('swept').report.receipt_id??s.db.prepare("SELECT receipt_id FROM reports WHERE request_id='swept'").get().receipt_id);
+    assert.deepEqual([s.failureFields('swept').failure_type,s.failureFields('swept').failure_type_source],['lease_expired','bridge_observed_transition'],'a lost session is a bridge-observed expiry, not worker text');
+    // The same limit holds on the takeover path: the next claimant of an expired claim ends the job instead of taking it.
+    at(30);submit(s,'taken');claim(s,'taken');at(40);s.sweepStaleLeases();claim(s,'taken');
+    at(50);
+    assert.throws(()=>s.claim('taken','other-holder',SUBJECT,4,null,W,null,s.limits.leaseMs,null,null,null,null,null),error=>JSON.parse(error.message).error==='worker_session_lost');
+    assert.equal(status(s,'taken'),'finished','takeover of an expired claim at the limit ends the job');
+    assert.equal(lostCalls.at(-1)[0],'taken');
+    assert.equal(s.get('taken').report.outcome,'failed');
+    // A run_timeout hard deadline is the worker's own limit: not a lost session for C or D.
+    const d=open('hard-deadline',{maxClaimExpiriesPerJob:1,adaptiveLanes:{[W]:true},workerMaxClaims:{[W]:4}});
+    at(0);submit(d,'bounded');claim(d,'bounded',{runTimeoutMs:5*MIN});at(6);d.sweepStaleLeases();
+    assert.equal(status(d,'bounded'),'queued','a run deadline does not end the job at max_claim_expiries_per_job=1');
+    assert.equal(d.claimExpiries('bounded'),0,'it is not counted');
+    assert.equal(d.workerCapacityEvidence(W,[],d.limits,4).effective_lanes,4,'and it does not lower the lane count');
+    pass('lost jobs run the follow-up hook, classify as expiry, are enforced on takeover; a run deadline is not a lost session');
+  }
+  { // P3: one dead session's claims expire minutes apart: one decrease. Another session's expiry decreases again. Rollback undoes nothing.
+    const s=open('session-burst',{workerClaimSilenceMs:{[W]:SILENCE},adaptiveLanes:{[W]:true},workerMaxClaims:{[W]:4}});
+    const lanes=()=>s.workerCapacityEvidence(W,[],s.limits,4).effective_lanes;
+    const session=(id,connection)=>{submit(s,id);s.db.prepare('UPDATE claims SET connection_id=? WHERE request_id=?').run(connection,id);};
+    at(0);submit(s,'d1');claim(s,'d1');submit(s,'d2');claim(s,'d2');
+    s.db.prepare("UPDATE claims SET connection_id='conn-dead'").run();
+    at(10);assert.equal(s.sweepStaleLeases().length,2);assert.equal(lanes(),3,'two claims of one session expiring together: one decrease');
+    at(20);submit(s,'d3');claim(s,'d3');s.db.prepare("UPDATE claims SET connection_id='conn-dead' WHERE request_id='d3'").run();
+    at(25);submit(s,'d4');claim(s,'d4');s.db.prepare("UPDATE claims SET connection_id='conn-dead' WHERE request_id='d4'").run();
+    at(30);s.db.prepare("UPDATE claims SET last_claim_activity_at=?,claimed_at=? WHERE request_id='d4'").run(new Date(START+22*MIN).toISOString(),new Date(START+22*MIN).toISOString());
+    s.sweepStaleLeases();assert.equal(lanes(),3,'claims of the same session expiring minutes apart still count once');
+    at(40);submit(s,'e1');claim(s,'e1');s.db.prepare("UPDATE claims SET connection_id='conn-other' WHERE request_id='e1'").run();
+    at(50);s.sweepStaleLeases();assert.equal(lanes(),2,'a different session decreases again');
+    // A rolled-back transaction leaves the learned count alone.
+    at(60);submit(s,'r1');claim(s,'r1');s.db.prepare("UPDATE claims SET connection_id='conn-third' WHERE request_id='r1'").run();
+    at(70);
+    assert.throws(()=>s.transaction(()=>{s.abandonInTransaction('r1',{actor:'system',reason:'lease_expired'});throw new Error('rolled back');}),/rolled back/);
+    assert.equal(lanes(),2,'a rolled-back expiry does not lower the lane count');
+    assert.equal(status(s,'r1'),'claimed');
+    s.sweepStaleLeases();assert.equal(lanes(),1,'the committed expiry does');
+    pass('adaptive lanes: a session counts once per window, a new session counts again, a rollback decreases nothing');
+  }
+  { // P3: the lane count follows the stored outcome: a completed finish turned into a failure is not a good finish.
+    const s=open('final-outcome',{adaptiveLanes:{[W]:true},workerMaxClaims:{[W]:4}});
+    s.adaptive.expired(W,4,0);s.adaptive.expired(W,4,2*MIN);
+    assert.equal(s.workerCapacityEvidence(W,[],s.limits,4).effective_lanes,2);
+    const impl=id=>({...payload(id),execution_scope:'implementation'});
+    for(const id of ['p1','p2']) { s.submit(impl(id),{mode:'none'},'','owner',false,null,'normal',null,impl(id),null,W); }
+    at(0);const c1=claim(s,'p1');
+    s.recordPatchAttempt('p1',c1.claim_id,'rejected','refused',SUBJECT,W);
+    const done=s.finish('p1',c1.claim_id,'completed','all done','all done',SUBJECT,null,W);
+    assert.equal(s.db.prepare("SELECT outcome FROM reports WHERE request_id='p1'").get().outcome,'failed','every patch rejected: the stored outcome is failed');
+    assert.ok(done.receipt_id);
+    const c2=claim(s,'p2');s.finish('p2',c2.claim_id,'completed','ok','ok',SUBJECT,null,W);
+    assert.equal(s.db.prepare("SELECT outcome FROM reports WHERE request_id='p2'").get().outcome,'completed');
+    assert.equal(s.adaptive.state.get(W).streak,1,'only the stored completed finish counted');
+    pass('adaptive lanes count the stored outcome after finishPatchOutcome');
+  }
+
   // E. The requested path is logged, never returned.
   {
     const entries=[];
@@ -272,5 +381,6 @@ try {
   }
 } finally {
   for(const s of stores) { try { s.db.close(); } catch {} }
+  rmSync(dir,{recursive:true,force:true});
 }
 console.log(`${passed} groups passed`);

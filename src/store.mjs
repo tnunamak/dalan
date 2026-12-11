@@ -185,6 +185,7 @@ function submitIntentDigest(identity,delivery,environmentId,review,priority,meta
   return hash(JSON.stringify(canonical({payload:identity,delivery,environmentId:environmentId??'',review:!!review,priority,meta:storedMeta(normalizeMeta(meta),legacyFixNames),targetWorker,execution,requiredCapabilities,...(destinationRevision===null?{}:{destination_revision:destinationRevision})})));
 }
 const defaultRedeliveryLimits={intervalMs:600000,maxCount:3,silenceMs:1200000,claimIdleWarningMs:900000,leaseMs:3600000,workerClaimLeaseMs:{},workerPostStartHoldMs:{},workerClaimHint:{},workerClaimMinGapMs:{},laneCapacity:6,rewakeMs:90000,rewakeWindowMs:7200000,rewakeStaleMs:1200000,breakSilenceMs:1200000,breakProbeMs:1800000,maxClaimsPerHour:90,maxToolCallsPerHour:1000,maxToolCallsPer24h:10000,maxResponseBytesPerHour:8000000,maxResponseBytesPer24h:100000000};
+const RUN_DEADLINE_MARK=' (run deadline)';
 const HOUR=3600000, iso=ms=>new Date(ms).toISOString();
 const MINUTE=60000;
 export function countReserveIdleMinutes(start,now,capacity,claimIntervals,waitIntervals) {
@@ -223,7 +224,9 @@ export const QUEUE_WINDOW=Object.freeze({minSamples:5,factor:3,minMs:15*60000,ma
 const queueKindSql=canonicalKindSql("COALESCE(a.task_kind,json_extract(a.payload,'$.task_kind'),CASE WHEN a.review=1 THEN 'review' ELSE json_extract(a.payload,'$.execution_scope') END,'unknown')");
 export const breakNoticeText=ids=>`the worker is on a usage break; do this yourself with a cheap model if it is urgent, or leave it queued (requests: ${ids.slice(0,20).join(', ')}${ids.length>20?` and ${ids.length-20} more`:''})`;
 // When a queued row most recently entered the queue: its latest lifecycle 'queued' event, or created_at if retention removed it.
-const queuedAt="COALESCE((SELECT max(l.at) FROM lifecycle_events l INDEXED BY lifecycle_events_request WHERE l.request_id=a.request_id AND l.type='queued'),a.created_at)";
+// The table alias is a parameter so the fair-requeue sort (below) reads the same stamp; `entries` narrows which queued events count.
+const queuedAtFor=(table,entries='')=>`COALESCE((SELECT max(l.at) FROM lifecycle_events l INDEXED BY lifecycle_events_request WHERE l.request_id=${table}.request_id AND l.type='queued'${entries}),${table}.created_at)`;
+const queuedAt=queuedAtFor('a');
 // The pause is temporary: a worker that gave up after this error never claimed again, so the message says to come back.
 export const pausedClaimMessage='bridge paused (temporary): new claims are refused until the operator resumes. Keep working on jobs you already hold, then call list_pending and claim again later; claims are accepted as soon as the pause ends.';
 // Priority orders list_pending and re-wake; it never hides or refuses work. Within a priority, an item the worker passed over
@@ -239,7 +242,9 @@ const triageFields=(payload,row)=>{
 };
 // With limits.json fair_requeue, work order uses the queue-entry stamp (queuedAt for the given table alias) so a requeued job goes
 // behind work already waiting; created_at stays the submit time for reporting. Without it the order is by created_at as before.
-const queueStampSql=table=>`COALESCE((SELECT max(l.at) FROM lifecycle_events l INDEXED BY lifecycle_events_request WHERE l.request_id=${table}.request_id AND l.type='queued'),${table}.created_at)`;
+// Only a submit and a real requeue after a claim ended move a job back. sweepExpired's 'expired_requeued' renews a learned deadline on a
+// job that never left the queue, so it does not count: the longest waiters must not fall behind new work.
+const queueStampSql=table=>queuedAtFor(table," AND l.reason IS NOT 'expired_requeued'");
 const listOrder=(legacy,stamp)=>`CASE WHEN priority='background' THEN 2 WHEN caller_waiting=1 THEN 0 ELSE 1 END,CASE WHEN ${legacy?1:0} THEN skipped_at IS NOT NULL ELSE 0 END,${stamp??'created_at'},rowid`;
 // An item is marked skipped_by_worker when the worker passes it over, by either of two signals:
 //  - passed over: the worker claimed an assignment listed after it, SKIP_AFTER_PASSED times, while it had listed this one within
@@ -289,10 +294,10 @@ export function loadRedeliveryLimits(file=defaultPath(os.homedir(),'.config/dot-
   if(value.worker_claim_lease_ms===null||typeof workerClaimLeaseMs!=='object'||Array.isArray(workerClaimLeaseMs)||
     Object.entries(workerClaimLeaseMs).some(([worker,ms])=>!/^[a-z][a-z0-9_-]{0,31}$/.test(worker)||!Number.isInteger(ms)||ms<60000||ms>604800000))
     throw new Error('invalid worker_claim_lease_ms');
-  // Silence expiry: a claim whose newest worker call of any kind is older than this is expired exactly like a lease expiry.
+  // Silence expiry: a claim whose newest call that names the assignment (t3_* and notify_owner calls do not) is older than this is expired exactly like a lease expiry.
   const workerClaimSilenceMs=value.worker_claim_silence_ms??{};
   if(value.worker_claim_silence_ms===null||typeof workerClaimSilenceMs!=='object'||Array.isArray(workerClaimSilenceMs)||
-    Object.entries(workerClaimSilenceMs).some(([worker,ms])=>!/^[a-z][a-z0-9_-]{0,31}$/.test(worker)||!Number.isInteger(ms)||ms<60000||ms>604800000))
+    Object.entries(workerClaimSilenceMs).some(([worker,ms])=>!/^[a-z][a-z0-9_-]{0,31}$/.test(worker)||!Number.isInteger(ms)||ms<300000||ms>604800000))
     throw new Error('invalid worker_claim_silence_ms');
   // A job whose claims expired this many times is ended as a terminal failure instead of being offered again. Absent: unlimited.
   const maxClaimExpiriesPerJob=value.max_claim_expiries_per_job??null;
@@ -490,6 +495,8 @@ export class Store {
     this.capacity=options.capacity??6;
     // In-memory learned lane counts (limits.json adaptive_lanes). server.mjs sets onLaneAdjust to write the request log.
     this.onLaneAdjust=null;
+    this.onSessionLost=null;
+    this.callsInFlight=new Map();
     this.adaptive=new AdaptiveLanes({onChange:change=>this.onLaneAdjust?.(change)});
     this.reserveIdleMinutesCache=new Map();
     this.batchSettlements=new Map();
@@ -538,7 +545,17 @@ export class Store {
   }
   // Join the caller's transaction (touch runs inside claim admission) or open one, so check and write share one snapshot.
   inTransaction(fn) { return this.db.isTransaction?fn():this.transaction(fn); }
-  transaction(fn) { this.db.exec('BEGIN IMMEDIATE'); try { const result=fn(); this.db.exec('COMMIT'); return result; } catch(error) { this.db.exec('ROLLBACK'); throw error; } }
+  transaction(fn) {
+    this.db.exec('BEGIN IMMEDIATE');
+    this.afterCommitQueue=[];
+    let result;
+    try { result=fn(); this.db.exec('COMMIT'); } catch(error) { this.afterCommitQueue=[]; this.db.exec('ROLLBACK'); throw error; }
+    const queue=this.afterCommitQueue; this.afterCommitQueue=[];
+    for(const effect of queue) effect();
+    return result;
+  }
+  // Runs `effect` once the open transaction commits (never on rollback); at once when none is open. For in-memory state that must not outlive a rolled-back write.
+  afterCommit(effect) { if(this.db.isTransaction) this.afterCommitQueue.push(effect); else effect(); }
   profileModeSeen() { return this.db.prepare("SELECT 1 FROM bridge_state WHERE key='workers_profile_seen'").get()!==undefined; }
   markProfileModeSeen() { this.db.prepare("INSERT INTO bridge_state(key,value) VALUES('workers_profile_seen','1') ON CONFLICT(key) DO NOTHING").run(); }
   // Record one lifecycle event; callers run it inside the transaction of the state change it describes.
@@ -2928,6 +2945,8 @@ export class Store {
     const claim=this.db.prepare("SELECT * FROM claims WHERE request_id=? AND subject=? AND worker=? AND state='active'").get(id,subject,worker);
     if(!claim)return;
     this.assertMutationConnection(id,claim,connectionId);
+    // A call refused because the claim already went silent must not bring it back.
+    if(this.silenceExpired(claim)&&!this.deadlineExpired(claim))return;
     const at=this.stamp();
     this.db.prepare("UPDATE claims SET tool_calls=tool_calls+1,last_tool=?,last_tool_at=?,last_tool_error=?,first_workspace_tool_at=CASE WHEN ? THEN COALESCE(first_workspace_tool_at,?) ELSE first_workspace_tool_at END WHERE request_id=? AND subject=? AND worker=? AND state='active'").run(tool,at,error===null?null:String(error).slice(0,200),workspace?1:0,at,id,subject,worker);
     if(workspace&&error===null&&claimId===claim.claim_id&&!this.leaseExpired(claim)&&
@@ -2955,7 +2974,8 @@ export class Store {
     const a=this.db.prepare(`SELECT a.status,a.cancelled_reason,r.outcome,r.summary,r.result,
       EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='check_failed') check_failed,
       CASE WHEN a.status='cancelled' THEN (SELECT e.actor FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='cancelled' ORDER BY e.id DESC LIMIT 1) END cancel_actor,
-      (a.status='cancelled' AND EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='abandoned' AND e.actor='system' AND (e.reason LIKE 'lease_expired%' OR e.reason LIKE 'silent:%' OR e.reason='handoff_start_expired'))) lease_expired
+      (a.status='cancelled' AND EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='abandoned' AND e.actor='system' AND (e.reason LIKE 'lease_expired%' OR e.reason LIKE 'silent:%' OR e.reason='handoff_start_expired'))) lease_expired,
+      (a.status='finished' AND r.outcome='failed' AND r.summary LIKE 'worker_session_lost:%' AND EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='abandoned' AND e.actor='system' AND (e.reason LIKE 'lease_expired:%' OR e.reason LIKE 'silent:%'))) session_lost
       FROM assignments a LEFT JOIN reports r USING(request_id) WHERE a.request_id=?`).get(id);
     if(!a) {const policy=this.pullQueue.inbox(id);return policy?{failure_type:policy.failure_type,failure_type_source:policy.failure_type_source}:{failure_type:'unknown',failure_type_source:'unknown'};}
     if(a.status==='finished'&&a.outcome===PROVIDER_REFUSAL)
@@ -2963,7 +2983,7 @@ export class Store {
     const failedReport=a.outcome!==null&&a.outcome!=='completed';
     const checkFailedObserved=!!a.check_failed;
     if(a.status!=='cancelled'&&!failedReport) return {failure_type:null,failure_type_source:null,check_failed_observed:checkFailedObserved};
-    const observed=observeTransition({status:a.status,reason:a.cancelled_reason,cancelActor:a.cancel_actor,leaseExpired:!!a.lease_expired});
+    const observed=observeTransition({status:a.status,reason:a.cancelled_reason,cancelActor:a.cancel_actor,leaseExpired:!!a.lease_expired||!!a.session_lost});
     const inferred=a.outcome===null?null:inferWorkerReport(a);
     const result=observed??inferred;
     return result?{failure_type:result.type,failure_type_source:result.source,check_failed_observed:checkFailedObserved}:{failure_type:'unknown',failure_type_source:'unknown',check_failed_observed:checkFailedObserved};
@@ -3008,8 +3028,16 @@ export class Store {
   // The sort stamp for queued work: null (created_at) unless limits.json fair_requeue is set.
   orderStamp(table) { return this.limits?.fairRequeue?queueStampSql(table):null; }
   // Lease and silence expiries of one job, including the takeover path. Handoff-start expiry is not a lost session.
+  // A run_timeout_ms hard deadline is the worker's own stated time limit, not a lost session: its reason ends with RUN_DEADLINE_MARK.
   claimExpiries(id) {
-    return this.db.prepare("SELECT count(*) n FROM lifecycle_events WHERE request_id=? AND type='abandoned' AND actor='system' AND (reason LIKE 'lease_expired:%' OR reason LIKE 'silent:%')").get(id).n;
+    return this.db.prepare("SELECT count(*) n FROM lifecycle_events WHERE request_id=? AND type='abandoned' AND actor='system' AND (reason LIKE 'lease_expired:%' OR reason LIKE 'silent:%') AND reason NOT LIKE ?").get(id,`%${RUN_DEADLINE_MARK}`).n;
+  }
+  hardDeadlineReached(claim) {
+    return claim.run_timeout_ms!=null&&Date.parse(claim.lease_deadline_at)>=Date.parse(claim.claimed_at)+claim.run_timeout_ms;
+  }
+  // The reason text of a lease or silence expiry (handoff-start expiry is separate).
+  expiryReason(old,silent) {
+    return Store.expirySummary(old,silent?'silent':'lease_expired')+(!silent&&this.hardDeadlineReached(old)?RUN_DEADLINE_MARK:'');
   }
   // limits.json max_claim_expiries_per_job: the expiry just recorded is the job's last. Protocol jobs and work orders have their own
   // retention and are not ended here; a job that already has a report is never touched.
@@ -3042,10 +3070,18 @@ export class Store {
     this.db.prepare('INSERT INTO notifications(id,kind,request_id,created_at) VALUES(?,?,?,?)').run(notificationId,this.deliveryKind(id,'t3'),id,at);
     recordDelegatedResult(this.db,{requestId:id,receipt,notificationId,at,outcome:'failed',reason:null,implementation:a?.execution_scope==='implementation',evidence:null,sealedCandidate:null,materializedCandidate:null});
     recordDelegatedReceipts(this.db,{reportId:receipt,requestId:id,claimId:old.claim_id,epoch:old.epoch,notificationId,at,candidate:null});
+    // The server finishes what a worker's own finish would: wake a waiter, settle the verification obligation, remove the checkout.
+    this.afterCommit(()=>this.onSessionLost?.(id,receipt));
+    return receipt;
   }
-  // A lease or silence expiry teaches the worker's learned lane count (limits.json adaptive_lanes).
+  // A lease or silence expiry teaches the worker's learned lane count (limits.json adaptive_lanes), once the transaction commits.
+  // One dead session's claims expire minutes apart, so expiries of one session (its connection, else its acquisition, else the
+  // claim) within one lease or silence window count as one decrease.
   noteClaimExpiry(old) {
-    if(this.limits?.adaptiveLanes?.[old.worker]) this.adaptive.expired(old.worker,this.laneCeiling(old.worker),this.nowMs());
+    if(!this.limits?.adaptiveLanes?.[old.worker]||this.hardDeadlineReached(old)) return;
+    const session=old.connection_id||old.acquisition_id||old.claim_id;
+    const windowMs=Math.max(this.claimLeaseMs(old),this.limits.workerClaimSilenceMs?.[old.worker]??0);
+    this.afterCommit(()=>this.adaptive.expired(old.worker,this.laneCeiling(old.worker),this.nowMs(),'claim_expired',{session:`${old.worker}:${session}`,windowMs}));
   }
   // The owner's configured lane count for a worker: the learned count never rises above it.
   laneCeiling(worker,limits=this.limits) {
@@ -3055,18 +3091,36 @@ export class Store {
   adaptiveLaneFields(worker,limits=this.limits) {
     return limits.adaptiveLanes?.[worker]?this.adaptive.view(worker,this.laneCeiling(worker,limits)):{};
   }
-  // limits.json worker_claim_silence_ms: the newest call of any kind on the claim (claim, read, progress, workspace tool, check) is
+  // limits.json worker_claim_silence_ms: the newest call on the claim that names the assignment (claim, read, progress, workspace tool, check; t3_* and notify_owner calls are not counted) is
   // older than the limit. Reads and retries never extend the lease deadline, but they do prove the session is alive, so they count here.
   // Exempt, as the lease path is: a pending handoff start (its own start window), protocol jobs (renew_claim), a claim with its own
   // run timeout, and a running check (one long call). A bridge start counts as activity, so a restart never expires a claim by itself.
-  silenceExpired(claim) {
+  // Also exempt: a call still running (callsInFlight, kept by the server), and a claim whose current epoch has a question the
+  // owner has not answered, or the worker has not consumed: it waits on a person, so only the lease governs it.
+  silenceExpired(claim) { return this.silence(claim)!==null; }
+  // {at, limitMs}: when the claim went silent and the worker's limit, or null while the claim is not silence-expired.
+  silence(claim) {
     const limits=this.limits?.workerClaimSilenceMs;
-    if(!limits||!claim?.worker||!Object.hasOwn(limits,claim.worker)) return false;
+    if(!limits||!claim?.worker||!Object.hasOwn(limits,claim.worker)) return null;
     const row=this.db.prepare('SELECT * FROM claims WHERE request_id=?').get(claim.request_id);
-    if(!row||(claim.claim_id&&row.claim_id!==claim.claim_id)||row.run_timeout_ms!=null||this.handoffAwaitingStart(row)||this.isProtocolJob(row.request_id)) return false;
+    if(!row||(claim.claim_id&&row.claim_id!==claim.claim_id)||row.run_timeout_ms!=null||this.handoffAwaitingStart(row)||this.isProtocolJob(row.request_id)) return null;
+    if(this.callsInFlight.get(row.claim_id)>0) return null;
     const newest=Math.max(this.startedMs,...[row.claimed_at,row.last_claim_activity_at,row.last_tool_at,row.last_progress_at].map(t=>Date.parse(t)).filter(Number.isFinite));
-    if(this.nowMs()-newest<limits[claim.worker]) return false;
-    return !this.db.prepare("SELECT 1 FROM check_jobs WHERE request_id=? AND status='running' LIMIT 1").get(row.request_id);
+    if(this.nowMs()-newest<limits[claim.worker]) return null;
+    if(this.db.prepare("SELECT 1 FROM check_jobs WHERE request_id=? AND status='running' LIMIT 1").get(row.request_id)) return null;
+    if(this.db.prepare('SELECT 1 FROM job_questions WHERE request_id=? AND claim_id=? AND epoch=? AND consumed_at IS NULL').get(row.request_id,row.claim_id,row.epoch)) return null;
+    return {at:newest+limits[claim.worker],limitMs:limits[claim.worker]};
+  }
+  // The server marks a call in flight from its start to its end (a long patch, clone or finish makes no other call meanwhile).
+  // Only a claim that is live at the start is marked, so a refused call cannot revive an expired claim.
+  beginCall(id,claimId,subject,worker) {
+    if(!this.liveHeldClaim(id,claimId,subject,worker)) return false;
+    this.callsInFlight.set(claimId,(this.callsInFlight.get(claimId)??0)+1);
+    return true;
+  }
+  endCall(claimId) {
+    const n=(this.callsInFlight.get(claimId)??0)-1;
+    if(n>0) this.callsInFlight.set(claimId,n); else this.callsInFlight.delete(claimId);
   }
   // A revoked grant cannot authorize a successor until its deadline and all
   // host effect channels have stopped. Unknown stop evidence fails closed.
@@ -4139,6 +4193,7 @@ export class Store {
         ?this.protocolClaimInTransaction(id,claimant,subject,capacity,preflight,worker,acquisitionId,leaseMs,ctx?{...ctx,requestedLeaseMs}:ctx,connectionId)
         :this.claimInTransaction(id,claimant,subject,capacity,preflight,worker,acquisitionId,leaseMs,connectionId,runTimeoutMs,batchMode,handoffStartMs);
     }));
+    if(claim?.session_lost) throw new Error(JSON.stringify({error:'worker_session_lost',message:`Assignment ${id} ended: its worker session was lost ${claim.session_lost.count} times without finishing, so the bridge closed it as failed and kept what the worker left behind. Nothing more is needed for ${id}; your other assignments are unaffected.`,request_id:id}));
     return nonterminalOutcome(id,{...claim,...this.heartbeatForHeldClaim(id,claim.claim_id,worker)});
   }
   claimInTransaction(id,claimant,subject='local-principal',capacity=1,preflight=null,worker='dot',acquisitionId=null,leaseMs=this.limits.leaseMs,connectionId=null,runTimeoutMs=null,batchMode=null,handoffStartMs=null) {
@@ -4192,11 +4247,17 @@ export class Store {
     this.recordPrPreflight(id,'claim',JSON.parse(a.payload),preflight,!!old);
     if(preflight) this.clearPrClaimMismatch(id,preflight);
     if(takeover) {
-      const unstarted=this.handoffAwaitingStart(old),silent=!this.deadlineExpired(old),why=unstarted?'handoff_start_expired':Store.expirySummary(old,silent?'silent':'lease_expired');
+      const unstarted=this.handoffAwaitingStart(old),silent=!this.deadlineExpired(old),why=unstarted?'handoff_start_expired':this.expiryReason(old,silent);
       this.db.prepare("UPDATE claims SET state='abandoned',abandoned_at=?,abandon_reason=? WHERE request_id=?").run(this.stamp(),why,id);
       this.lifecycle(id,'abandoned','system',why,old);
       if(!unstarted) this.noteClaimExpiry(old);
       this.laneFreed();
+      // The job's last allowed session was this one: end it as a failure instead of granting it again.
+      const lost=!unstarted&&!this.hardDeadlineReached(old)?this.sessionLost(id):null;
+      if(lost) {
+        this.failSessionLost(id,old,lost);
+        return {session_lost:{request_id:id,count:lost.count}};
+      }
     }
     const claimId=`claim_${randomUUID()}`;
     const claimedAt=this.stamp(), seen=this.db.prepare('SELECT COALESCE(max(sequence),0) n FROM owner_notes WHERE request_id=?').get(id).n;
@@ -4294,7 +4355,7 @@ export class Store {
     const expired=reason==='lease_expired'&&this.leaseExpired(old);
     const unstarted=expired&&this.handoffAwaitingStart(old);
     const silent=expired&&!unstarted&&!this.deadlineExpired(old);
-    if(reason==='lease_expired') reason=unstarted?'handoff_start_expired':Store.expirySummary(old,silent?'silent':'lease_expired');
+    if(reason==='lease_expired') reason=unstarted?'handoff_start_expired':this.expiryReason(old,silent);
     this.db.prepare("UPDATE claims SET state='abandoned',abandoned_at=?,abandon_reason=? WHERE request_id=?").run(at,reason,id);
     // A silence expiry ends the grant now, so every later check sees the same expired lease (as a voluntary release does).
     if(silent) this.db.prepare('UPDATE claims SET lease_deadline_at=?,lease_boot_id=?,lease_deadline_monotonic_ms=? WHERE request_id=? AND claim_id=?')
@@ -4305,7 +4366,7 @@ export class Store {
     this.db.prepare('DELETE FROM pending_handoff_starts WHERE request_id=? AND claim_id=? AND epoch=?').run(id,old.claim_id,old.epoch);
     if(expired&&!unstarted) {
       this.noteClaimExpiry(old);
-      const lost=this.sessionLost(id);
+      const lost=this.hardDeadlineReached(old)?null:this.sessionLost(id);
       if(lost) {
         this.failSessionLost(id,old,lost);
         this.laneFreed();
@@ -4545,10 +4606,12 @@ export class Store {
     this.assertProtocolAvailable(id);
     if(this.isProtocolJob(id)&&this.db.prepare("SELECT 1 FROM assignments WHERE request_id=? AND status='finished'").get(id)) throw questionError('TERMINAL','assignment is terminal');
     if(this.leaseExpired(c)) {
-      const deadline=this.leaseExpiresAt(c);
+      const silence=this.deadlineExpired(c)?null:this.silence(c);
+      const deadline=silence?iso(silence.at):this.leaseExpiresAt(c);
       const cancelled=this.db.prepare("SELECT 1 FROM assignments WHERE request_id=? AND status='cancelled'").get(id);
       throw new Error(JSON.stringify({error:cancelled?'assignment_cancelled':'lease_expired',
         message:cancelled?`Assignment ${id} was cancelled. This expired claim cannot submit a result or late output.`:
+          silence?`claim ${claimId} on assignment ${id} made no call for ${Math.round(silence.limitMs/1000)} s and ended at ${deadline}; it can no longer act. This affects only ${id}. Claim it again to continue; the sweep may already have requeued it.`:
           `the lease on assignment ${id} ended at ${deadline}; claim ${claimId} can no longer act. This affects only ${id}. Claim it again to continue; the sweep may already have requeued it.`,
         request_id:id,lease_expires_at:deadline}));
     }
@@ -4713,7 +4776,8 @@ export class Store {
       });
     }
     // Thrown after the transaction commits so the evidence row stays. TERMINAL: the worker has nothing more to do for this request.
-    if(!done.cancelled&&!done.deferred&&!done.duplicate&&outcome==='completed'&&this.limits?.adaptiveLanes?.[worker])
+    // The stored outcome counts, not the submitted one: finishPatchOutcome turns an implementation whose every patch was refused into a failure.
+    if(!done.cancelled&&!done.deferred&&!done.duplicate&&this.limits?.adaptiveLanes?.[worker]&&this.db.prepare('SELECT outcome FROM reports WHERE request_id=?').get(id)?.outcome==='completed')
       this.adaptive.finished(worker,this.laneCeiling(worker),this.liveWorkerClaims(worker)+1,this.nowMs());
     if(done.cancelled) throw new Error(JSON.stringify({error:'assignment_cancelled',message:`${id} was cancelled${done.reason?` (reason: ${done.reason})`:''} before this finish. Your output was kept as audit evidence only (not a result); nothing more is needed for ${id}; your other assignments are unaffected.${done.contradiction?' A different output was already kept for this request; this one was not stored.':''}`,request_id:id}));
     return done;

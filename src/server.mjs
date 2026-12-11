@@ -979,7 +979,7 @@ function notifyAttachedWaiter(requestId) {
     try {
       store.releaseWaiterDelivery(attention.id);
       runDrain();
-    } finally { admittedInFlight--; }
+    } finally { if(inFlightClaim)store.endCall(inFlightClaim); admittedInFlight--; }
   };
   waiter.res.once('close',release);
   waiter.res.socket?.once('close',release);
@@ -1048,6 +1048,15 @@ function sweepStaleLeases(options) {
   if(hard.length) log({kind:'claims_run_deadline_reached',count:hard.length,request_ids:hard});
   return ids;
 }
+// A job the bridge ended as worker_session_lost gets what a worker's own finish gets: its waiter is told, its verification
+// obligation is settled as not run, and its checkout is removed. Called after the transaction that wrote the report commits.
+store.onSessionLost=(requestId,receiptId)=>{
+  try {
+    notifyAttachedWaiter(requestId);
+    store.transaction(()=>settleVerificationWithoutRun(store.db,requestId,receiptId,'verification_session_lost',store.stamp()));
+    cleanupFinishedWorkspace(requestId);
+  } catch(error) { log({kind:'session_lost_followup_failed',request_id:requestId,reason:error.message}); }
+};
 const destinations=createDestinations({store,ackLedger,notify:notifyAttachedWaiter,log,crashAt,exit:code=>process.exit(code)});
 // Each worker notification has one durable delivery owner. Extra HTTP waits
 // observe the same terminal row without competing to settle that delivery.
@@ -1619,6 +1628,9 @@ async function tool(name,a,principal,notifyMeta,signal,batchMode=null,registryDe
   }
   admittedInFlight++;
   let error=null;
+  // A running call counts as claim activity for the silence limit (a long patch, clone or finish makes no other call meanwhile).
+  const inFlightClaim=typeof a?.request_id==='string'&&typeof a?.claim_id==='string'&&store.hasAssignment(a.request_id)&&
+    store.beginCall(a.request_id,a.claim_id,principal.subject,principal.worker)?a.claim_id:null;
   try {
     if(name==='claim'&&typeof a?.request_id==='string'&&store.hasAssignment(a.request_id)&&store.mayAct(principal.worker,a.request_id)&&
       !holdsLiveGrant(principal.worker,a.request_id,a.claimant,principal.subject,a.acquisition_id)) {

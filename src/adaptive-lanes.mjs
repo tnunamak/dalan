@@ -10,7 +10,7 @@ export const floorFor=ceiling=>Math.max(1,Math.ceil(ceiling/4));
 export class AdaptiveLanes {
   constructor({onChange=()=>{}}={}) { this.onChange=onChange; this.state=new Map(); }
   #of(worker) {
-    if(!this.state.has(worker)) this.state.set(worker,{effective:null,streak:0,lastDecreaseMs:-Infinity,last:null});
+    if(!this.state.has(worker)) this.state.set(worker,{effective:null,streak:0,lastDecreaseMs:-Infinity,last:null,sessions:new Map()});
     return this.state.get(worker);
   }
   // The learned value never exceeds the ceiling, even if the owner lowered the ceiling after it was learned.
@@ -25,15 +25,21 @@ export class AdaptiveLanes {
     this.onChange({worker,...s.last,ceiling});
   }
   // A lease or silence expiry. Expiries within BURST_MS of the last decrease come from one dead session: they do not
-  // decrease again, but they do restart the success count.
-  expired(worker,ceiling,nowMs,reason='claim_expired') {
+  // decrease again, but they do restart the success count. So do further expiries of the same session (a connection's claims
+  // expire minutes apart): one decrease per `windowMs` for each `session` key.
+  expired(worker,ceiling,nowMs,reason='claim_expired',{session=null,windowMs=0}={}) {
     const s=this.#of(worker);
     s.streak=0;
     if(nowMs-s.lastDecreaseMs<BURST_MS) return;
+    if(session!==null) {
+      const seen=s.sessions.get(session);
+      if(seen!==undefined&&nowMs-seen<windowMs) return;
+      s.sessions.set(session,nowMs);
+      for(const [key,at] of s.sessions) if(nowMs-at>=Math.max(windowMs,BURST_MS)*4) s.sessions.delete(key);
+    }
     const from=this.effective(worker,ceiling), to=Math.max(floorFor(ceiling),from-1);
-    if(to===from) { s.lastDecreaseMs=nowMs; return; }
     s.lastDecreaseMs=nowMs;
-    this.#move(worker,s,ceiling,to,reason,nowMs);
+    if(to!==from) this.#move(worker,s,ceiling,to,reason,nowMs);
   }
   // A successful finish while the worker held `held` claims (counting the one that finished).
   finished(worker,ceiling,held,nowMs) {
