@@ -249,6 +249,14 @@
     "imports": [],
     "tokens": 0
   },
+  "src/lent-attach.test.mjs": {
+    "imports": [],
+    "tokens": 1
+  },
+  "src/lent-tools.test.mjs": {
+    "imports": [],
+    "tokens": 1
+  },
   "src/lifecycle.mjs": {
     "imports": [],
     "tokens": 1
