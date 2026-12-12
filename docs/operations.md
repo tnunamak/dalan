@@ -36,6 +36,8 @@ Jobs support exact `--worker` (the assigned target), `--status`, `--kind` (task 
 
 ### Admission accuracy
 
+Use `dalan forecast` to preview a job's admission without queuing it.
+
 Run `dalan admission-accuracy --json [--worker W] [--since T]` on the bridge host. It reads retained data without changing jobs or retrieving results. The default is seven days by assignment creation; use `--since all` for the retained history. The response gives one cohort size and one outcome per admission, not per claim or retry.
 
 The report uses the admission answer stored on the first accepted submit, and the first substantive start tied to a matching live claim attempt. A reservation, claim or heartbeat alone is not a start. Preview, exact submit retries and processing a result never rewrite the original answer. Rows without a stored submit-time answer, including legacy rows, count as missing; they are not given today's forecast.

@@ -468,7 +468,24 @@ export function validateNamedCheckTargets(namedPaths, scan, outputSet) {
 // Only the private continuing owner route selects this mode. Inert prose
 // cannot grow a repository allow-list; actual declarations still use all normal
 // repository/path policy, input-patch checks, worker authority and exclusions.
+// The assignment field a refused path came from, so the refusal says where to change it. Lists are matched first (a scope entry
+// or a file under it), then text fields in the order a reader would look. null when no field holds the string verbatim.
+export function sensitivePathField(assignment,path) {
+  if(typeof path!=='string'||!path) return null;
+  const listHas=list=>Array.isArray(list)&&list.some(entry=>typeof entry==='string'&&(entry===path||path.startsWith(entry.replace(/\/+$/,'')+'/')));
+  for(const field of ['scope_paths','output_paths','read_paths','read_list']) if(listHas(assignment?.[field])) return field;
+  for(const field of ['brief','expected_output','objective','stop_rule','scope_text']) if(typeof assignment?.[field]==='string'&&assignment[field].includes(path)) return field;
+  if(JSON.stringify(assignment?.inputs??[]).includes(path)) return 'inputs';
+  return null;
+}
 export function validateSubmission(assignment,options={}) {
+  try { return validateSubmissionChecked(assignment,options); }
+  catch(error) {
+    if(typeof error?.sensitive_path==='string'&&error.sensitive_field===undefined) error.sensitive_field=sensitivePathField(assignment,error.sensitive_path);
+    throw error;
+  }
+}
+function validateSubmissionChecked(assignment,options) {
   if(options.privateOwnerProse===true) {
     const rendered=renderAssignment(assignment);
     const snapshot=decodeRequesterLocalContext(rendered.brief);
@@ -1023,7 +1040,7 @@ export function awaitSubmissionScanner(worker, assignment, options = {}) {
     // The worker holds a snapshot of the registry taken when it started. A secret registered later is checked here,
     // in the main thread, before any verdict is returned.
     const lateSecret=()=>{try{return hasSecretContent(renderAssignment(assignment));}catch{return false;}};
-    worker.once('message',message=>{replied=true;clearTimeout(timer);if(lateSecret()) { let refusal;try { refusal=secretTextRefusal(renderAssignment(assignment)); } catch { refusal=new Error('hard sensitive content exclusion'); }reject(refusal); }else if(message.error)reject(message.code==='DOT_BRIDGE_INFRASTRUCTURE'?infrastructureError(message.error):Object.assign(new Error(message.error),message.suggested_scope_paths?{suggested_scope_paths:message.suggested_scope_paths}:{},message.candidates?{candidates:message.candidates}:{},message.expandedPayload?{expandedPayload:message.expandedPayload}:{},typeof message.sensitive_path==='string'?{sensitive_path:message.sensitive_path}:{}));else {for(const w of message.warnings||[]) if(options.warnings&&!options.warnings.includes(w)) options.warnings.push(w);resolve(message.assignment);}});
+    worker.once('message',message=>{replied=true;clearTimeout(timer);if(lateSecret()) { let refusal;try { refusal=secretTextRefusal(renderAssignment(assignment)); } catch { refusal=new Error('hard sensitive content exclusion'); }reject(refusal); }else if(message.error)reject(message.code==='DOT_BRIDGE_INFRASTRUCTURE'?infrastructureError(message.error):Object.assign(new Error(message.error),message.suggested_scope_paths?{suggested_scope_paths:message.suggested_scope_paths}:{},message.candidates?{candidates:message.candidates}:{},message.expandedPayload?{expandedPayload:message.expandedPayload}:{},typeof message.sensitive_path==='string'?{sensitive_path:message.sensitive_path,sensitive_field:typeof message.sensitive_field==='string'?message.sensitive_field:null}:{}));else {for(const w of message.warnings||[]) if(options.warnings&&!options.warnings.includes(w)) options.warnings.push(w);resolve(message.assignment);}});
     worker.once('error',error=>{clearTimeout(timer);reject(infrastructureError(error.message));});
     worker.once('exit',code=>{
       clearTimeout(timer);
@@ -1035,5 +1052,5 @@ export function awaitSubmissionScanner(worker, assignment, options = {}) {
 if(!isMainThread&&workerData?.operation==='submission') {
   for(const secret of workerData.secrets??[]) registerSecret(secret);
   try {const warnings=[];parentPort.postMessage({assignment:validateSubmission(workerData.assignment,{...workerData.options,warnings}),warnings});}
-  catch(error) {parentPort.postMessage({error:error.message,code:error.code,suggested_scope_paths:error.suggested_scope_paths,candidates:error.candidates,sensitive_path:error.sensitive_path,expandedPayload:error.expandedPayload??null});}
+  catch(error) {parentPort.postMessage({error:error.message,code:error.code,suggested_scope_paths:error.suggested_scope_paths,candidates:error.candidates,sensitive_path:error.sensitive_path,sensitive_field:error.sensitive_field,expandedPayload:error.expandedPayload??null});}
 }

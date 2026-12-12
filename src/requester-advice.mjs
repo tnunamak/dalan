@@ -62,23 +62,30 @@ export function adviceFor(code) {
   return fact?{stage:fact[0],code,cause:fact[1],fix:fact[2]}:null;
 }
 
+// The refused string as the requester wrote it, when it is safe to echo: a repository path, or a host-style spelling
+// (a leading / or ~/) whose rest follows the same rules. Never a secret-shaped value.
 export function safeExcludedScopePath(value) {
-  if(typeof value!=='string'||value.length>180||value!==value.trim()||
-    !/^[A-Za-z0-9_.()@/-]+$/.test(value)||
-    value.split('/').some(part=>!part||part==='.'||part==='..')||secretContentRule(value)) return null;
+  if(typeof value!=='string'||value.length>180||value!==value.trim()) return null;
+  const rest=value.replace(/^(?:~|\$HOME)?\//,'');
+  if(!/^[A-Za-z0-9_.()@/-]+$/.test(rest)||rest.split('/').some(part=>!part||part==='.'||part==='..')||secretContentRule(value)) return null;
   return value;
 }
 const hasPathDetail=code=>code==='sensitive_path'||code==='sensitive_path_hard';
-function scopedAdvice(code, path) {
+// The assignment fields a refused path can be reported in. Anything else is not echoed.
+const pathFields=new Set(['scope_paths','output_paths','read_paths','read_list','brief','expected_output','objective','stop_rule','scope_text','inputs']);
+function scopedAdvice(code, path, field) {
   const base=adviceFor(code), excluded_path=hasPathDetail(code)?safeExcludedScopePath(path):null;
-  return base&&excluded_path ? {...base,excluded_path,
-    cause:`The repository path "${excluded_path}" is outside the permitted scope.`,
-    fix:`Narrow scope_paths to exclude "${excluded_path}" and remove references to it from the brief.`} : base;
+  if(!base||!excluded_path) return base;
+  const where=pathFields.has(field)?field:'scope_paths';
+  const what=code==='sensitive_path_hard'?'names credential, key or signing material':'matches the owner\'s sensitive-path rules';
+  return {...base,excluded_path,field:where,
+    cause:`"${excluded_path}" in ${where} ${what}, so no worker may be sent it.`,
+    fix:where==='scope_paths'?`Remove "${excluded_path}" from scope_paths.`:`Remove "${excluded_path}" from ${where}, or reword it so it does not read as a file name.`};
 }
 function reasonsToAdvice(items,max) {
   const picked=new Map();
   for(const raw of items.slice(0,max)) {
-    const advice=scopedAdvice(raw?.code,raw?.excluded_path);
+    const advice=scopedAdvice(raw?.code,raw?.excluded_path,raw?.field);
     if(advice&&(!picked.has(advice.code)||!picked.get(advice.code).excluded_path))
       picked.set(advice.code,advice);
   }
@@ -158,7 +165,7 @@ export function requesterErrorFields(error,{mutationSent=false, action}={}) {
     const definite=error?.kind==='http'&&[400,409,422].includes(error.http_status)&&error.request_certainty!=='unconfirmed';
     const uncertain=mutationSent&&!definite;
     return {code:uncertain?'owner_result_unconfirmed':'owner_request_refused',cause_code:advice[0].code,verdict:error.verdict,
-      ...(!uncertain&&advice[0].excluded_path?{field:'scope_paths',excluded_path:advice[0].excluded_path}:{}),
+      ...(!uncertain&&advice[0].excluded_path?{field:advice[0].field,excluded_path:advice[0].excluded_path}:{}),
       request_certainty:mutationSent?(definite?'declined':'unconfirmed'):'not_sent',
       error:advice[0].cause,requester_advice:uncertain?[...advice,adviceFor('owner_result_unconfirmed')]:advice};
   }
