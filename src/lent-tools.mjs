@@ -264,7 +264,9 @@ export function createLentTools({ store, lent, environments, source, claimSource
     const requestId = grantScope?.request_id;
     let row;
     try { row = store.get(requestId); } catch { throw new RegistryError('tool_unavailable', 'tool unavailable'); }
-    const holds = row.status === 'claimed' && !row.cancelled_at && row.claim && (row.claim.worker === undefined || row.claim.worker === worker) ? row.claim : null;
+    // The store row is a projection that keeps showing a claim after its lease ran out; the real claim row and the store's own lease test decide.
+    const leaseLive = claimId => { try { const c = db.prepare("SELECT * FROM claims WHERE request_id=? AND claim_id=? AND state='active'").get(requestId, claimId); return !!c && !store.leaseExpired(c); } catch { return false; } };
+    const holds = row.status === 'claimed' && !row.cancelled_at && row.claim && (row.claim.worker === undefined || row.claim.worker === worker) && leaseLive(row.claim.claim_id) ? row.claim : null;
     const sources = {}, facts = {};
     const claimed = () => {
       if (!holds) throw new RegistryError('no_active_claim', 'this tool starts runs only while you hold the claim on its job; claim the job first');
@@ -290,7 +292,7 @@ export function createLentTools({ store, lent, environments, source, claimSource
       const row2 = db.prepare('SELECT schema_hash FROM registered_tools WHERE name=?').get(tool);
       const started = lent.start({ worker, requestId, tool, schemaHash: row2.schema_hash, key: idempotencyKey, argsDigest: sha256(JSON.stringify(args)), argv, envName: config.environment ?? 'default',
         resources: config.resources ?? [], wallMs: config.wall_ms, sources, sourceFacts: facts,
-        stillCurrent: () => { try { const now2 = store.get(requestId); return now2.status === 'claimed' && !now2.cancelled_at && now2.claim?.claim_id === holds?.claim_id && now2.claim?.epoch === holds?.epoch; } catch { return false; } } });
+        stillCurrent: () => { try { const now2 = store.get(requestId); return now2.status === 'claimed' && !now2.cancelled_at && now2.claim?.claim_id === holds?.claim_id && now2.claim?.epoch === holds?.epoch && leaseLive(holds.claim_id); } catch { return false; } } });
       return { run_id: started.run_id, state: started.state, follow_with: 'run_follow', ...(started.replayed ? { replayed: true } : {}) };
     } catch (error) { throw asRegistryError(error); }
   }
@@ -412,7 +414,7 @@ export function createLentTools({ store, lent, environments, source, claimSource
         if (handler.kind !== 'command' || !handler.attached_request) continue;
         if (requestId !== undefined && handler.attached_request !== requestId) continue;
         if (!exists(handler.attached_request)) registry.remove(row.name);
-      } catch { /* not ours */ }
+      } catch (error) { if (requestId !== undefined) throw error; /* a startup sweep skips a damaged row */ }
     }
   }
   // The names a worker should see on its claim: the job's attached tools and the verbs that follow them.

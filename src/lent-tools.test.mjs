@@ -42,14 +42,19 @@ function fixture() {
     patch: `diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ -1 +1 @@\n-base\n+patched\n` });
   const tools = createLentTools({ store, lent, environments, source, claimSource });
   const registry = createToolRegistry({ store, handlers: tools.handlers });
-  const job = (id, worker = 'dot') => jobs.set(id, { worker, row: { status: 'claimed', cancelled_at: null, claim: { claim_id: 'claim_00000001', epoch: 1, worker, subject: 's' } } });
+  const lease = (id, worker, deadline = new Date(Date.now() + 3_600_000).toISOString()) => {
+    store.db.pragma?.('foreign_keys = OFF'); try { store.db.exec('PRAGMA foreign_keys = OFF'); } catch {}
+    store.db.prepare("INSERT OR REPLACE INTO claims(request_id,claimant,claim_id,claimed_at,worker,lease_ms,lease_deadline_at,last_claim_activity_at) VALUES (?,?,?,?,?,?,?,?)")
+      .run(id, 't', 'claim_00000001', new Date().toISOString(), worker, 3_600_000, deadline, new Date().toISOString());
+  };
+  const job = (id, worker = 'dot') => { lease(id, worker); jobs.set(id, { worker, row: { status: 'claimed', cancelled_at: null, claim: { claim_id: 'claim_00000001', epoch: 1, worker, subject: 's' } } }); };
   job('req_00000001');
   const hashOf = (worker, tool) => registry.listTools(worker).tools.find(t => t.name === tool)?.schema_hash;
   let n = 0;
   const call = (worker, tool, args, cls) => registry.callTool({ worker, tool, class: cls ?? registry.listTools(worker).tools.find(t => t.name === tool).class, args, schema_hash: hashOf(worker, tool), ...((cls ?? 'x') === 'write' || registry.listTools(worker).tools.find(t => t.name === tool)?.class === 'write' ? { idempotency_key: `k-${n++}-${randomUUID()}` } : {}) }).then(r => r.result);
   const cleanup = () => { for (const verb of ['stop', 'reset-failed']) spawnSync('systemctl', ['--user', verb, `dalan-run-${suffix}-*`], { stdio: 'ignore' }); fs.rmSync(root, { recursive: true, force: true }); };
   const attach = async (spec, worker = 'dot', requestId = 'req_00000001') => { const prepared = await tools.prepareAttach(registry, [spec], { requestId, worker }); return tools.commitAttach(registry, prepared, { requestId, worker }); };
-  return { root, base, mirror, store, registry, lent, tools, jobs, job, call, attach, cleanup };
+  return { root, base, mirror, store, registry, lent, tools, jobs, job, lease, call, attach, cleanup };
 }
 const spec = (over = {}) => ({
   name: 'show_args', description: 'Prints its arguments as JSON and writes a result file.', class: 'write',
@@ -309,4 +314,13 @@ test('grep on a live run masks the whole snapshot before cutting the live tail',
   const content = Buffer.from('ok SECRETVALUE');
   const masked = maskBuffer(content, [secret.toString()]);
   assert.equal(masked.subarray(0, content.length - (secret.length - 1)).toString(), 'ok *');
+});
+
+test('a claim whose lease has run out cannot start a run, even while the job row still shows it', { skip }, async () => {
+  const f = fixture();
+  try {
+    await f.attach(spec({ name: 'claimed2', inputSchema: { type: 'object', properties: {}, additionalProperties: false }, handler: { kind: 'command', checkouts: { suite: { repo: 'o/suite', claim: true } }, argv: ['/bin/true'] } }));
+    f.lease('req_00000001', 'dot', new Date(Date.now() - 1000).toISOString());
+    await assert.rejects(f.call('dot', 'claimed2', {}, 'write'), error => error.code === 'no_active_claim');
+  } finally { f.cleanup(); }
 });
