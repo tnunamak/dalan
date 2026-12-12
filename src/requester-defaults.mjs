@@ -58,8 +58,12 @@ export async function completeRequest(args, { resolve = resolveGithubCommit } = 
   const pinned = out.repo !== undefined || (Array.isArray(a?.inputs) && a.inputs.some(input => input?.github_repo));
   // An offer that carries a selected local file keeps its explicit writable-scope rule.
   const attached = out.local_context_file !== undefined || out.require_local_context === true;
-  if (a && pinned && !attached && (!Array.isArray(a.scope_paths) || !a.scope_paths.length) && !a.output_paths?.length) {
-    a.scope_paths = ['.'];
+  // A build gets the whole repository; its secret files are withheld by the bridge. A read-only job leaves scope_paths out,
+  // which the bridge reads as the whole repository minus secret files: an explicit "." would instead refuse any repository
+  // that holds one (an .env.example is enough), as plain `dalan submit` does for the same shape.
+  if (a && pinned && !attached && (!Array.isArray(a.scope_paths) || !a.scope_paths.length)) {
+    if (a.execution_scope === 'implementation') a.scope_paths = ['.'];
+    else delete a.scope_paths;
     filled.push('scope_paths: whole repository (secret files stay withheld)');
   }
   if (a && pinned && a.execution_scope === 'implementation' && out.execution === undefined) {

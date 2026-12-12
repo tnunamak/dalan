@@ -25,6 +25,19 @@ test('explicit choices are kept, and a read-only job is not given host execution
   assert.equal(attached.args.assignment.scope_paths, undefined);
 });
 
+test('a read-only request leaves scope to the bridge, and a build that only adds files gets the whole repository', async () => {
+  // An explicit "." reads every file and is refused when the repository holds a secret file; left out, the bridge withholds them.
+  const read = await completeRequest({ repo: 'o/r', assignment: { request_id: 'whole_repo_review_01', inputs: [], execution_scope: 'read-only' } }, { resolve });
+  assert.equal(read.args.assignment.scope_paths, undefined);
+  assert.ok(read.filled.includes('scope_paths: whole repository (secret files stay withheld)'));
+  const head = await completeRequest({ repo: 'o/r', base: '#12', assignment: { request_id: 'pr_head_review_01', inputs: [], execution_scope: 'read-only', scope_paths: [] } }, { resolve });
+  assert.equal(head.args.base, SHA);
+  assert.equal(head.args.assignment.scope_paths, undefined);
+  const adds = await completeRequest({ repo: 'o/r', assignment: { request_id: 'new_files_01', inputs: [], execution_scope: 'implementation', output_paths: ['docs/new.md'] } }, { resolve });
+  assert.deepEqual(adds.args.assignment.scope_paths, ['.']);
+  assert.deepEqual(adds.args.assignment.output_paths, ['docs/new.md']);
+});
+
 test('a refusal the bridge answered is reported as declined, not uncertain', () => {
   const error = { kind: 'http', http_status: 400, request_certainty: 'declined', verdict: 'reject', reasons: [{ code: 'refused' }] };
   const fields = requesterErrorFields(error, { mutationSent: true, action: 'submit' });

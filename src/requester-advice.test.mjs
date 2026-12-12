@@ -274,8 +274,37 @@ test('a scoped read refusal keeps only the typed safe path and narrower-scope re
   assert.equal(s.cause_code,'sensitive_path_hard');
   assert.equal(s.field,'scope_paths');
   assert.equal(s.requester_advice[0].excluded_path,'.npmrc');
-  assert.match(s.requester_advice[0].fix,/Narrow scope_paths/);
+  assert.match(s.requester_advice[0].fix,/^Remove "\.npmrc" from scope_paths\.$/);
   assert.doesNotMatch(JSON.stringify(s),/untrusted private detail/);
+});
+
+test('a refusal names the exact string and the field it was found in, host-style spellings included',async()=>{
+  const {reasonsFromError}=await import('./work-order.mjs');
+  const {requesterErrorFields}=await import('./requester-advice.mjs');
+  for(const [path,field] of [['/token','brief'],['~/.ssh/config','expected_output'],['record.key','brief']]) {
+    const reasons=reasonsFromError(Object.assign(new Error('hard sensitive path exclusion: '+path),{sensitive_path:path,sensitive_field:field}));
+    assert.equal(reasons[0].field,field);assert.equal(reasons[0].excluded_path,path);
+    assert.equal(reasons[0].message,`${path} (in ${field}) names credential, key or signing material and can never be in scope`);
+    const x=requesterErrorFields(http(400,{verdict:'reject',request_certainty:'declined',reasons}),{mutationSent:true});
+    assert.equal(x.field,field);assert.equal(x.excluded_path,path);
+    assert.equal(x.error,`"${path}" in ${field} names credential, key or signing material, so no worker may be sent it.`);
+  }
+  // A field name outside the closed list is not echoed; the reason falls back to scope_paths.
+  const odd=reasonsFromError(Object.assign(new Error('hard sensitive path exclusion: .npmrc'),{sensitive_path:'.npmrc',sensitive_field:'x-private'}));
+  assert.equal(odd[0].field,'scope_paths');
+  // A secret-shaped or traversing string is still never echoed.
+  for(const path of ['~/../etc/passwd','/a//b']) assert.equal(reasonsFromError(Object.assign(new Error('hard sensitive path exclusion: '+path),{sensitive_path:path}))[0].excluded_path,undefined);
+});
+
+test('the field of a refused path is found in the submission that holds it',async()=>{
+  const {sensitivePathField}=await import('./submission-policy.mjs');
+  const job={scope_paths:['config'],output_paths:['out/new.md'],brief:'Read record.key',expected_output:'Mention /token',inputs:[{github_repo:'o/r',base_sha:'a'.repeat(40)}]};
+  assert.equal(sensitivePathField(job,'config/.env'),'scope_paths');
+  assert.equal(sensitivePathField(job,'out/new.md'),'output_paths');
+  assert.equal(sensitivePathField(job,'record.key'),'brief');
+  assert.equal(sensitivePathField(job,'/token'),'expected_output');
+  assert.equal(sensitivePathField(job,'o/r'),'inputs');
+  assert.equal(sensitivePathField(job,'elsewhere.pem'),null);
 });
 
 test('unsafe paths and names inferred solely from third-party strings are not reflected',async()=>{
