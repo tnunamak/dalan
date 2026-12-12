@@ -273,6 +273,7 @@ export function createLentTools({ store, lent, environments, source, claimSource
       return holds;
     };
     try {
+      claimed(); // a run starts only under a live claim, whatever its checkouts are
       for (const [name, spec] of Object.entries(config.checkouts ?? {})) {
         let frozen;
         const mode = spec.claim_or_sha ? args[spec.claim_or_sha.mode_param] : spec.claim ? 'claim' : 'sha';

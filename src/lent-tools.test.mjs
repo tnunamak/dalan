@@ -322,5 +322,8 @@ test('a claim whose lease has run out cannot start a run, even while the job row
     await f.attach(spec({ name: 'claimed2', inputSchema: { type: 'object', properties: {}, additionalProperties: false }, handler: { kind: 'command', checkouts: { suite: { repo: 'o/suite', claim: true } }, argv: ['/bin/true'] } }));
     f.lease('req_00000001', 'dot', new Date(Date.now() - 1000).toISOString());
     await assert.rejects(f.call('dot', 'claimed2', {}, 'write'), error => error.code === 'no_active_claim');
+    await f.attach(spec({ name: 'plain2', inputSchema: { type: 'object', properties: {}, additionalProperties: false }, handler: { kind: 'command', argv: ['/bin/true'] } }), 'dot', 'req_00000001').catch(() => {});
+    await assert.rejects(f.call('dot', 'plain2', {}, 'write'), error => error.code === 'no_active_claim');
+    assert.equal(f.lent.forRequest('req_00000001').length, 0, 'a refused start leaves no run record');
   } finally { f.cleanup(); }
 });
