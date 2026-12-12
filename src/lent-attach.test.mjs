@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import { spawn, execFile, spawnSync } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createSystemd } from './lent-run.mjs';
 import { portFromListeningBanner } from './test-support/port.mjs';
 
@@ -120,5 +120,35 @@ test('attach is refused with a named reason, and nothing is stored', { skip }, a
     const denied = await postAdmin(s.adminSocket(), '/submit', body);
     assert.match(denied.text, /attach_requires_owner/);
     assert.deepEqual(await attachedTools(), []);
+  } finally { await s.stop(); }
+});
+
+test('submit --tool attaches a read-only archive snapshot without starting a run', async () => {
+  const s = await startServer();
+  try {
+    const text = 'approved result\n', sha256 = createHash('sha256').update(text).digest('hex');
+    const file = path.join(s.home, 'snapshot.json');
+    fs.writeFileSync(file, JSON.stringify({
+      name: 'archive_receipts', description: 'Read approved archived receipts.', class: 'read',
+      handler: { kind: 'snapshot_read', archive: 'finished-fixture',
+        files: [{ path: 'report.txt', sha256, text }] },
+    }));
+    const { request_id } = JSON.parse(await s.dalan(['submit', '--worker', 'dot', '--deliver', 'none',
+      '--brief', 'Review one already archived result.', '--tool', file, '--json']));
+    const claimed = json(await s.call('claim', { request_id, claimant:'dot' }));
+    assert.deepEqual(claimed.available_tools, ['archive_receipts']);
+    const registered = json(await s.call('list_tools', {})).tools.find(t => t.name === 'archive_receipts');
+    assert.equal(registered.class, 'read');
+    const args = { tool:registered.name, schema_hash:registered.schema_hash,
+      arguments:{ claim_id:claimed.claim_id, action:'read', path:'report.txt' } };
+    const read = json(await s.call('call_tool_read', args));
+    assert.equal(read.chunk, text);
+    assert.equal(read.sha256, sha256);
+    assert.equal(read.next_offset, null);
+    assert.match((await s.call('call_tool_write', { ...args, idempotency_key:'wrong-class' })).text, /wrong class/i);
+    await s.call('finish', { request_id, claim_id:claimed.claim_id, outcome:'completed', result:'receipt read' });
+    const ended = await s.call('call_tool_read', args);
+    assert.equal(ended.isError, true);
+    assert.doesNotMatch(ended.text, /approved result/);
   } finally { await s.stop(); }
 });
