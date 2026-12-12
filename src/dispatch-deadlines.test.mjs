@@ -106,8 +106,9 @@ test('new eligibility needs a new answered wake; refused, absent and uncertain r
   assert.equal(h.row('late').opened_at,h.at());
   h.advance(T/2);h.wake('repeat',1);
   assert.equal(h.row('late').wake_id,'fresh');
+  // Without capacity evidence a free lane is not proven, so a wake opens no pickup deadline (it could never pause either).
   h.add('no-capacity-evidence','muse');h.wake('muse-wake',null,'muse');
-  assert.equal(h.row('no-capacity-evidence').capacity_state,'unknown');
+  assert.equal(h.row('no-capacity-evidence'),undefined);
 });
 test('the 81-to-82 Store migration retains queue rows and status includes a second worker',t=>{
   const root=mkdtempSync(join(tmpdir(),'dalan-deadlines-'));t.after(()=>rmSync(root,{recursive:true,force:true}));

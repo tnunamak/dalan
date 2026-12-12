@@ -33,7 +33,7 @@ export function migrateDispatchDeadlines(db) {
   `);
 }
 
-function pickupAge(row,now) {
+export function pickupAge(row,now) {
   const paused=Date.parse(row.paused_since);
   return Math.max(0,(Number.isFinite(paused)?paused:now)-Date.parse(row.opened_at)-row.paused_ms);
 }

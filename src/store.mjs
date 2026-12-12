@@ -1,5 +1,6 @@
 import {recordSubmitAdmission,setupAdmissionAccuracy} from './admission-accuracy.mjs';
-import { DispatchDeadlines, migrateDispatchDeadlines } from './dispatch-deadlines.mjs';
+import { DispatchDeadlines, migrateDispatchDeadlines, pickupAge } from './dispatch-deadlines.mjs';
+import { assignmentInput } from './projects.mjs';
 import {blockedReportReason,checkBlockedReportReason,checkFinishResult} from './finish-result.mjs';
 import {implementationGuidance,implementationCompletionWarning,repositoryReadJob,REPOSITORY_READ_GUIDANCE} from './implementation-patch-guidance.mjs';
 import {starvationSchema} from './worker-starvation.mjs';
@@ -5619,7 +5620,7 @@ export class Store {
   openPickupDeadlines(worker,wakeId) {
     if(!this.db.isTransaction) throw new Error('pickup deadlines must be recorded with wake acceptance');
     const capacity=this.deadlineCapacity(worker);
-    if(capacity.state!=='unknown'&&!(capacity.free_lanes>0))return;
+    if(capacity.state!=='known'||!(capacity.free_lanes>0))return;
     const jobs=this.deadlineEligibleJobs(worker),at=this.stamp();
     // When a route changes, a fresh wake must not collide with the old route's ledger row.
     const current=this.db.prepare('SELECT worker FROM pickup_deadlines WHERE request_id=? AND closed_at IS NULL');
@@ -5630,10 +5631,11 @@ export class Store {
     this.deadlines.wake({worker,jobs,capacity,wakeId,at,bound:this.limits.dispatchBoundMs??defaultRedeliveryLimits.dispatchBoundMs});
   }
   openStartDeadline(a,worker,claimId,at) {
-    const payload=JSON.parse(a.payload);
-    const pinned=Array.isArray(payload.inputs)&&payload.inputs.some(input=>input.github_repo&&input.base_sha);
+    // A start is seen only through workspace reads, and a workspace exists only for a job with one pinned input.
+    let workspace=false;
+    try { assignmentInput(JSON.parse(a.payload)); workspace=true; } catch { /* no workspace: the start cannot be observed */ }
     this.deadlines.claim({requestId:a.request_id,claimId,worker,at,bound:this.limits.startBoundMs??defaultRedeliveryLimits.startBoundMs,
-      observable:pinned&&this.workspaceReadsAvailable(worker,a.request_id)});
+      observable:workspace&&this.workspaceReadsAvailable(worker,a.request_id)});
     this.updatePickupClock(worker,at);
   }
   deadlineClaimActive(row) {
@@ -5641,7 +5643,7 @@ export class Store {
       WHERE c.request_id=? AND c.claim_id=? AND c.state='active' AND a.status='claimed' AND a.cancelled_at IS NULL`).get(row.request_id,row.claim_id);
     return !!claim&&!this.leaseExpired(claim);
   }
-  pickupDeadlineClosure(row) {
+  pickupDeadlineClosure(row,eligible=null) {
     const a=this.db.prepare(`SELECT target_worker,status,cancelled_at,cancelled_reason,
       EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=a.request_id) withdrawn,
       ${expired(this.nowMs())} expired FROM assignments a WHERE request_id=?`).get(row.request_id);
@@ -5650,31 +5652,39 @@ export class Store {
     if(a.expired||a.cancelled_reason==='expired')return 'expired';
     if(a.cancelled_at||a.status==='cancelled')return 'cancelled';
     if(a.status!=='queued')return a.status==='claimed'?'claimed_elsewhere':'no_longer_queued';
+    if(eligible&&!eligible(row.worker).has(row.request_id))return 'not_eligible';
     return null;
+  }
+  // One eligibility read per worker for a sweep or a status view.
+  deadlineEligibility() {
+    const sets=new Map(),blocked=this.destinationBlockRecheck();
+    return worker=>{ if(!sets.has(worker))sets.set(worker,new Set(this.deadlineEligibleJobs(worker,blocked).map(row=>row.request_id))); return sets.get(worker); };
   }
   allDeadlineLanesStarted(worker) {
     const capacity=this.deadlineCapacity(worker);
     if(capacity.state!=='known'||capacity.free_lanes!==0||!(capacity.lane_capacity>0))return false;
-    const active=this.db.prepare(`SELECT c.*,s.started_at FROM claims c JOIN assignments a USING(request_id)
+    const active=this.db.prepare(`SELECT c.*,s.started_at,s.observable FROM claims c JOIN assignments a USING(request_id)
       LEFT JOIN start_deadlines s ON c.claim_id=s.claim_id
       WHERE c.worker=? AND c.state='active' AND a.status='claimed' AND a.cancelled_at IS NULL`).all(worker)
       .filter(claim=>!this.leaseExpired(claim)&&(capacity.scope!=='principal'||claim.lane_key===capacity.principal));
-    return active.length>=capacity.lane_capacity&&active.every(claim=>claim.started_at);
+    // A job with no workspace can never show a start; its lane is held, so it does not keep the pickup clock running.
+    return active.length>=capacity.lane_capacity&&active.every(claim=>claim.started_at||claim.observable===0);
   }
   updatePickupClock(worker,at=this.stamp()) {
     if(!this.db.prepare('SELECT 1 FROM pickup_deadlines WHERE worker=? AND closed_at IS NULL LIMIT 1').get(worker))return;
     this.deadlines.clock(worker,at,this.allDeadlineLanesStarted(worker));
   }
   sweepDispatchDeadlines() { return this.inTransaction(()=>{
-    this.deadlines.sweep(this.stamp(),{pickupClosure:row=>this.pickupDeadlineClosure(row),
+    const eligible=this.deadlineEligibility();
+    this.deadlines.sweep(this.stamp(),{pickupClosure:row=>this.pickupDeadlineClosure(row,eligible),
       claimStillActive:row=>this.deadlineClaimActive(row),allLanesStarted:worker=>this.allDeadlineLanesStarted(worker)});
   }); }
   dispatchObligations() {
     // Keep the old status key; project the new open deadlines rather than the old per-worker row.
-    return this.db.prepare(`SELECT wake_id id,request_id,worker,opened_at,bound_ms,
+    return this.db.prepare(`SELECT wake_id id,request_id,worker,opened_at,bound_ms,paused_ms,paused_since,
       CASE WHEN lapsed_at IS NULL THEN 'open' ELSE 'overdue' END state
       FROM pickup_deadlines WHERE closed_at IS NULL ORDER BY opened_at,id LIMIT 100`).all()
-      .map(row=>({...row,age_ms:Math.max(0,this.nowMs()-Date.parse(row.opened_at))}));
+      .map(({paused_ms,paused_since,...row})=>({...row,age_ms:pickupAge({opened_at:row.opened_at,paused_ms,paused_since},this.nowMs())}));
   }
   eventResult(subscriptionId,status) { this.db.prepare('UPDATE subscriptions SET last_event_2xx_at=CASE WHEN ? BETWEEN 200 AND 299 THEN ? ELSE last_event_2xx_at END,auth_failures=CASE WHEN ? IN (401,403) THEN auth_failures+1 ELSE 0 END WHERE id=?').run(status,this.stamp(),status,subscriptionId); }
   adopt(id,ownerToken) { return this.transaction(() => { const row=this.db.prepare('SELECT owner_hash FROM assignments WHERE request_id=?').get(id); if(!row) throw new Error('assignment not found'); if(row.owner_hash) throw new Error('request already owned'); this.db.prepare('UPDATE assignments SET owner_hash=? WHERE request_id=?').run(hash(ownerToken),id); return {request_id:id,adopted:true}; }); }
@@ -5752,8 +5762,9 @@ export class Store {
       const queuedNormal=liveQueued.filter(row=>row.priority==='normal').length;
       const hold=this.holdingBreak(worker);
       const workerCapacity=this.workerCapacityEvidence(worker,workerSubscriptions,limits,capacity);
-      const deadlines=this.deadlines.view(worker,this.deadlineEligibleJobs(worker,blocked),workerCapacity,statusNow,
-        row=>this.pickupDeadlineClosure(row),row=>this.deadlineClaimActive(row));
+      const eligibleJobs=this.deadlineEligibleJobs(worker,blocked),eligibleIds=new Set(eligibleJobs.map(row=>row.request_id));
+      const deadlines=this.deadlines.view(worker,eligibleJobs,workerCapacity,statusNow,
+        row=>this.pickupDeadlineClosure(row,()=>eligibleIds),row=>this.deadlineClaimActive(row));
       const eligible=eligibleByWorker.get(worker);
       const push=workerPushStatus({eligible:eligible?.count??0,oldestEligibleAt:eligible?.oldest??null,
         liveCount:workerSubscriptions.filter(sub=>this.admissionSubscriptionReady(sub)&&sub.verified_at).length,
