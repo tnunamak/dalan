@@ -6,6 +6,39 @@ import { RegistryError } from './tool-registry.mjs';
 
 const MAX_BYTES = 128 * 1024;
 const CHUNK_BYTES = 4096;
+// The expression index keeps ordinary finishes from scanning attached file contents.
+const snapshotRequest = `CASE WHEN json_valid(handler) THEN
+  CASE WHEN json_extract(handler,'$.kind')='snapshot_read' THEN json_extract(handler,'$.attached_request') END END`;
+const bumpRegistry = `INSERT INTO tool_registry_meta(key,value) VALUES('version',1)
+  ON CONFLICT(key) DO UPDATE SET value=value+1`;
+
+export function migrateLentSnapshotRetention(db) {
+  if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='retire_lent_snapshots'").get()) return;
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS retired_lent_snapshots (
+      request_id TEXT NOT NULL REFERENCES assignments(request_id) ON DELETE CASCADE,
+      name TEXT NOT NULL, schema_hash TEXT NOT NULL, PRIMARY KEY(request_id,name)
+    );
+    CREATE INDEX IF NOT EXISTS registered_snapshot_request ON registered_tools((${snapshotRequest}));
+    CREATE TRIGGER IF NOT EXISTS retire_lent_snapshots AFTER UPDATE OF status ON assignments
+    WHEN NEW.status IN ('finished','cancelled') AND OLD.status NOT IN ('finished','cancelled')
+      AND EXISTS(SELECT 1 FROM registered_tools WHERE ${snapshotRequest}=NEW.request_id)
+    BEGIN
+      INSERT OR IGNORE INTO retired_lent_snapshots
+        SELECT NEW.request_id,name,schema_hash FROM registered_tools WHERE ${snapshotRequest}=NEW.request_id;
+      DELETE FROM registered_tools WHERE ${snapshotRequest}=NEW.request_id;
+      ${bumpRegistry};
+    END;
+  `);
+  // Existing terminal rows must not keep bytes after upgrading.
+  db.exec(`INSERT OR IGNORE INTO retired_lent_snapshots
+    SELECT a.request_id,t.name,t.schema_hash FROM assignments a JOIN registered_tools t
+    ON (${snapshotRequest})=a.request_id WHERE a.status IN ('finished','cancelled')`);
+  if (db.prepare(`DELETE FROM registered_tools WHERE (${snapshotRequest}) IN
+    (SELECT request_id FROM assignments WHERE status IN ('finished','cancelled'))`).run().changes)
+    db.exec(bumpRegistry);
+}
+
 const validLabel = label => typeof label === 'string' && /^[a-zA-Z0-9._/-]{1,160}$/.test(label) &&
   label.split('/').every(segment => segment && segment !== '.' && segment !== '..');
 
@@ -65,7 +98,7 @@ export function createLentSnapshotHandler({ store }) {
         return [request, claim.claim_id, claim.epoch, subject, connection];
       } catch { throw refuse(); }
     },
-    run({ args, config }) {
+    run({ args, config, context, worker, recordOnRead }) {
       if (args.action === 'list') {
         if (args.path !== undefined || args.offset !== undefined)
           throw new RegistryError('invalid_arguments', 'omit path and offset when listing a snapshot');
@@ -81,6 +114,16 @@ export function createLentSnapshotHandler({ store }) {
         throw new RegistryError('invalid_arguments', 'use the previous next_offset or a UTF-8 boundary');
       let end = Math.min(offset + CHUNK_BYTES, content.length);
       while (end < content.length && (content[end] & 0xc0) === 0x80) end--;
+      if (end > offset) {
+        const request = config.attached_request, claimId = args.claim_id, subject = context.subject;
+        const connection = context.builtin ? (context.connection_id ?? '') : null;
+        recordOnRead(() => store.inTransaction(() => {
+          store.startHeldHandoff(request, claimId, subject, worker, connection);
+          if (store.recordSuccessfulClaimWork(request, claimId, subject, worker, connection))
+            store.recordToolActivity(request, subject, worker, 'call_tool_read',
+              { workspace: true, startedWork: true, claimId, connectionId: connection });
+        }));
+      }
       return { archive: config.archive, path: found.path, bytes: content.length, sha256: found.sha256,
         offset, next_offset: end < content.length ? end : null, chunk: content.subarray(offset, end).toString('utf8') };
     },

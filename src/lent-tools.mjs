@@ -335,6 +335,15 @@ export function createLentTools({ store, lent, environments, source, claimSource
   ];
 
   // ---- attach ----------------------------------------------------------------------------------------------------------------
+  function assertSameAttachment(registry, spec, requestId) {
+    const hash = registry.prepare(spec, { allowExisting: true }).hash;
+    const retired = spec.handler.kind === 'snapshot_read'
+      ? db.prepare('SELECT schema_hash FROM retired_lent_snapshots WHERE request_id=? AND name=?').get(requestId, spec.name)
+      : null;
+    const held = retired ?? registry.getTool(spec.name);
+    if (!held || (!retired && held.handler.attached_request !== requestId) || held.schema_hash !== hash)
+      throw new LentError('attach_after_submit', `tool "${String(spec.name).slice(0, 40)}" cannot be attached to a job that already exists; submit a new job`);
+  }
   // Everything that can be refused is refused here, before the job is stored. Returns the specs to register once it is.
   async function prepareAttach(registry, tools, { requestId, worker, exists = false }) {
     if (!Array.isArray(tools) || !tools.length || tools.length > 4) throw new LentError('invalid_tool', 'tools must be a list of 1 to 4 tool definitions');
@@ -355,18 +364,18 @@ export function createLentTools({ store, lent, environments, source, claimSource
         if (!environments.hasEnvironment(env)) throw new LentError('environment_unknown', `environment "${String(env).slice(0, 40)}" is not defined by the owner (lent-exec.json)`);
         for (const resource of spec.handler.resources ?? []) if (!environments.hasResource(resource)) throw new LentError('resource_unknown', `resource "${String(resource).slice(0, 40)}" is not defined by the owner (lent-exec.json)`);
       }
+      // An exact submission retry never reattaches a retired snapshot, even if its name has been reused.
+      if (exists) {
+        assertSameAttachment(registry, spec, requestId);
+        prepared.push(spec);
+        continue;
+      }
       const existing = registry.getTool(spec.name);
       if (existing && !(attachedKind(existing.handler.kind) && existing.handler.attached_request === requestId)) {
         const other = attachedKind(existing.handler.kind) ? existing.handler.attached_request : null;
         let live = false;
         try { const row = other ? store.get(other) : null; live = !!row && ['queued', 'claimed', 'running', 'pending'].includes(row.status) && !row.cancelled_at; } catch { live = false; }
         if (!other || live) throw new LentError('tool_name_in_use', `a tool named "${spec.name}" is already registered${other ? ' for a job still in progress' : ''}; choose another name`);
-      }
-      // A job that already exists can be retried with the same tools, never given new or different ones.
-      if (exists) {
-        const held = registry.getTool(spec.name);
-        if (!held || held.handler.attached_request !== requestId || held.schema_hash !== registry.prepare(spec, { allowExisting: true }).hash)
-          throw new LentError('attach_after_submit', `tool "${String(spec.name).slice(0, 40)}" cannot be attached to a job that already exists; submit a new job`);
       }
       try { registry.prepare(spec, { allowExisting: true }); } catch (error) { throw error instanceof RegistryError ? new LentError(error.code, error.message) : error; }
       prepared.push(spec);
@@ -378,11 +387,7 @@ export function createLentTools({ store, lent, environments, source, claimSource
     // `exists` is read at the committing boundary, with no await before the job is stored. A job that is already stored is only ever
     // given the identical tools it already has; nothing is written otherwise.
     if (exists) {
-      for (const spec of prepared) {
-        const held = registry.getTool(spec.name);
-        if (!held || held.handler.attached_request !== requestId || held.schema_hash !== registry.prepare(spec, { allowExisting: true }).hash)
-          throw new LentError('attach_after_submit', `tool "${String(spec.name).slice(0, 40)}" cannot be attached to a job that already exists; submit a new job`);
-      }
+      for (const spec of prepared) assertSameAttachment(registry, spec, requestId);
       return prepared.map(s => s.name);
     }
     const registeredNow = [];

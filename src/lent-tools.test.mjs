@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { Store } from './store.mjs';
+import { Store, HANDOFF_START_MS } from './store.mjs';
 import { createToolRegistry, RegistryError } from './tool-registry.mjs';
 import { createLentRuns, createSystemd, TERMINAL } from './lent-run.mjs';
 import { createLentEnvironments, maskBuffer } from './lent-env.mjs';
@@ -364,6 +364,65 @@ test('a submitted archive snapshot is read-class and claim-scoped, without a run
     await assert.rejects(call(args), { code:'no_active_claim' });
     assert.equal(f.store.db.prepare("SELECT count(*) AS n FROM lent_runs").get().n, 0);
   } finally { f.cleanup(); }
+});
+
+test('snapshot payload starts and renews a handoff, and terminal jobs retire snapshot text', async () => {
+  const t0 = Date.UTC(2026, 0, 1);
+  let now = t0;
+  const store = new Store(':memory:', { now: () => now });
+  const tools = createLentTools({ store, now: () => now });
+  const registry = createToolRegistry({ store, handlers: tools.handlers, now: () => now });
+  const worker = 'dot', subject = 'local-principal', owner = 'offline-owner';
+  const name = 'approved_snapshot', path = 'report.txt', text = 'approved synthetic result\n';
+  const sha256 = createHash('sha256').update(text).digest('hex');
+  const spec = { name, description: 'Read a synthetic snapshot.', class: 'read',
+    handler: { kind: 'snapshot_read', archive: 'fixture', files: [{ path, text, sha256 }] } };
+  const submit = async requestId => {
+    const job = { schema_version: 1, request_id: requestId, brief: 'Read one fixture result.', inputs: [],
+      execution_scope: 'read-only', expected_output: 'Read receipt.' };
+    const prepared = await tools.prepareAttach(registry, [spec], { requestId, worker });
+    tools.commitAttach(registry, prepared, { requestId, worker });
+    store.submit(job, { mode: 'none' }, null, owner, false, null, 'normal', null, job, null, worker, 'worker');
+  };
+  const id = 'snapshot-handoff';
+  try {
+    await submit(id);
+    const grant = store.claim(id, 'holder', subject, 8, null, worker, 'handoff-test', 600000,
+      null, null, null, null, HANDOFF_START_MS);
+    const row = () => store.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id);
+    const hash = () => registry.listTools(worker).tools.find(t => t.name === name).schema_hash;
+    const call = (action, extra = {}) => registry.callTool({ worker, tool: name, class: 'read', schema_hash: hash(),
+      context: { subject }, args: { action, claim_id: grant.claim_id, ...extra } });
+    now += 5000;
+    await call('list');
+    assert.equal(store.handoffAwaitingStart(row()), true, 'metadata is not work');
+    assert.equal(Date.parse(store.leaseExpiresAt(row())), t0 + HANDOFF_START_MS);
+    assert.equal((await call('read', { path })).result.chunk, text);
+    assert.equal(store.handoffAwaitingStart(row()), false, 'the real read starts the handoff');
+    assert.equal(Date.parse(row().first_workspace_tool_at), now);
+    assert.equal(Date.parse(row().last_successful_work_at), now);
+    assert.equal(Date.parse(store.leaseExpiresAt(row())), now + 600000);
+    now = t0 + HANDOFF_START_MS + 1;
+    assert.deepEqual(store.sweepStaleLeases(20, { handoffsOnly: true, worker }), []);
+    assert.equal(store.get(id).status, 'claimed');
+    await call('read', { path });
+    assert.equal(Date.parse(store.leaseExpiresAt(row())), now + 600000, 'reads keep working lease current');
+    store.finish(id, grant.claim_id, 'completed', 'receipt read', 'done', subject, null, worker);
+    assert.equal(registry.getTool(name), null, 'finish drops stored snapshot text');
+    assert.equal(store.db.prepare('SELECT count(*) AS n FROM tool_grants WHERE tool=?').get(name).n, 0);
+    assert.equal(store.db.prepare('SELECT count(*) AS n FROM retired_lent_snapshots WHERE request_id=?').get(id).n, 1);
+
+    const replacement = 'snapshot-replacement';
+    await submit(replacement);
+    const oldRetry = { requestId: id, worker, exists: true };
+    const prepared = await tools.prepareAttach(registry, [spec], oldRetry);
+    tools.commitAttach(registry, prepared, oldRetry);
+    assert.equal(registry.getTool(name).handler.attached_request, replacement, 'retry cannot restore or replace bytes');
+    await assert.rejects(tools.prepareAttach(registry, [{ ...spec, description: 'Changed definition.' }], oldRetry),
+      { code: 'attach_after_submit' });
+    store.cancel(replacement, owner);
+    assert.equal(registry.getTool(name), null, 'cancellation drops stored snapshot text');
+  } finally { store.db.close(); }
 });
 
 test('commands cannot be registered as read tools', () => {
