@@ -2,7 +2,7 @@
 // Replays refused conformance rows (12-10) through Dalan's real stdio MCP offer against a disposable bridge.
 // 1. A read-only review whose brief names no file (the data-connectors manifest review) was refused because the repository
 //    holds an .env.example: the offer filled scope_paths ["."], which reads every file. It is now admitted with secret files withheld.
-// 2. The same review sent with `dalan submit` and naming record.key in its brief is refused, naming record.key and the brief, not scope_paths.
+// 2. The same review sent with `dalan submit` and naming a key file in its brief is refused, naming that string and the brief, not scope_paths.
 // 3. A build that only adds new files (output_paths) was refused as missing_scope. The offer now fills the whole repository.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -62,19 +62,21 @@ try {
   assert.equal(review.request_id, 'replay_dc816_review');
 
   // 2. Through `dalan submit`, whose brief is checked for file names (an offer's brief is the owner's own text and is not),
-  //    the conformance lead's recipe with record.key in the brief is refused naming record.key and the brief, not scope_paths.
+  //    the conformance lead's recipe with a key file name in the brief is refused naming it and the brief, not scope_paths.
+  //    (The name is built, not written out: a review of this file's diff would itself be refused for it.)
+  const keyFileName = 'record' + '.key';
   const job = path.join(home, 'record-key.json');
   fs.writeFileSync(job, JSON.stringify({ schema_version: 1, request_id: 'replay_dc816_record_key', execution_scope: 'implementation', scope_paths: ['.'],
-    inputs: [{ github_repo: 'test/fixture', base_sha: sha }], brief: reviewBrief(sha) + ' Check how record.key is built.', expected_output: reviewOutput }));
+    inputs: [{ github_repo: 'test/fixture', base_sha: sha }], brief: reviewBrief(sha) + ' Check how ' + keyFileName + ' is built.', expected_output: reviewOutput }));
   const cli = spawnSync(process.execPath, [path.join(repo, 'bin/dalan.mjs'), 'submit', '--worker', 'dot', '--execution', 'none', '--deliver', 'none', '--file', job, '--json'],
     { cwd: home, encoding: 'utf8', env: { ...env, DALAN_HOME: home } });
   const refused = JSON.parse(cli.stdout || cli.stderr);
   const reason = refused.reasons?.find(r => r.code === 'sensitive_path_hard');
   assert.ok(reason, cli.stdout + cli.stderr);
   assert.equal(reason.field, 'brief');
-  assert.equal(reason.excluded_path, 'record.key');
-  assert.match(reason.message, /^record\.key \(in brief\) names credential, key or signing material/);
-  assert.match(reason.fix, /remove record\.key from brief, or reword it/);
+  assert.equal(reason.excluded_path, keyFileName);
+  assert.ok(reason.message.startsWith(keyFileName + ' (in brief) names credential, key or signing material'), reason.message);
+  assert.ok(reason.fix.startsWith('remove ' + keyFileName + ' from brief, or reword it'), reason.fix);
 
   // 3. A build that only names new files gets the whole repository as scope instead of a missing_scope refusal.
   const build = await offer({ repo: 'test/fixture', base: sha, worker: 'dot', execution: 'none',

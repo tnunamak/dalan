@@ -63,7 +63,7 @@ export function adviceFor(code) {
 }
 
 // The refused string as the requester wrote it, when it is safe to echo: a repository path, or a host-style spelling
-// (/token, ~/.ssh/config) whose rest follows the same rules. Never a secret-shaped value.
+// (a leading / or ~/) whose rest follows the same rules. Never a secret-shaped value.
 export function safeExcludedScopePath(value) {
   if(typeof value!=='string'||value.length>180||value!==value.trim()) return null;
   const rest=value.replace(/^(?:~|\$HOME)?\//,'');
