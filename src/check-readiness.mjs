@@ -90,8 +90,12 @@ export function admitImplementation(assignment, options = {}) {
   if (assignment.execution_scope !== 'implementation') return null;
   const { execution = 'host', worker, ...probeOptions } = options;
   // A tested build needs the whole repository: refuse it at submit instead of running it with every check turned off.
-  if (execution === 'host' && narrowScope(assignment))
-    throw new Error(`BLOCKED: no check can run: scope_paths (${assignment.scope_paths.join(', ')}) hides the rest of the repository, and a check on the owner's host needs all of it`);
+  if (execution === 'host' && narrowScope(assignment)) {
+    const paths = assignment.scope_paths.slice(0, 3);
+    const omitted = assignment.scope_paths.length - paths.length;
+    const scope = paths.join(', ') + (omitted > 0 ? `; ${omitted} more` : '');
+    throw new Error(`BLOCKED: no check can run: scope_paths (${scope}) hides the rest of the repository, and a check on the owner's host needs all of it`);
+  }
   const input = assignmentInput(assignment);
   const mirror = fs.existsSync(mirrorPath(input.github_repo,{worker})) ? mirrorPath(input.github_repo,{worker}) : prepareGithubRepo(input,{worker});
   let specs;

@@ -1,4 +1,6 @@
 import { secretContentRule } from './redaction.mjs';
+
+export const HOST_CHECK_SCOPE_FIX = 'For a tested change, with owner approval, set scope_paths to ["."] and name the allowed edits in the brief. To keep the narrow scope, use --execution worker or --execution none; neither runs checks on the bridge host.';
 // Safe requester presentation, not a grant or proof that a mutation did not run.
 // Reconstruct text from closed codes; never copy upstream strings, paths or payloads.
 const facts = new Map(Object.entries({
@@ -41,6 +43,7 @@ const facts = new Map(Object.entries({
   background_capacity_full:['activation','The background lane is full.','Wait for background capacity.'],
   capability_unsupported:['runner','The selected route does not support a required capability.','Choose an already eligible worker and execution profile that declares that capability.'],
   capability_unavailable:['runner','A required execution capability is unavailable.','Check the configured runner or choose an already eligible execution profile.'],
+  host_checks_unrunnable:['admission','The bridge host cannot run checks with the requested repository scope.',HOST_CHECK_SCOPE_FIX],
   check_prerequisites_unmet:['runner','The runner cannot start the requested checks.','Have the runner owner verify check prerequisites, or use permitted owner-side checks.'],
   check_metadata_unreadable:['runner','The check configuration could not be read.','Verify the registered check metadata at the pinned revision.'],
   check_failed:['runner','A check failure was observed.','Inspect the authorized check evidence for the exact work.'],
