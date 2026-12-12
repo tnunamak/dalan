@@ -38,7 +38,8 @@ import { boundWorkerPinChecks, workerCheckReadiness } from './worker-check-pin.m
 import { Store, HANDOFF_ACQUISITION_PREFIX, HANDOFF_START_MS, QUESTION_PURPOSES, PROVIDER_REFUSAL, nonterminalOutcome, validateProtocol, loadRedeliveryLimits, resumeNudge, pausedClaimMessage } from './store.mjs';
 import {createArtifactDownloadGuard,protocolArtifactChunk} from './protocol-artifact-commands.mjs';
 import { sendWebhook, validSecret } from './webhooks.mjs';
-import { checkAlerts, publishAlert, redactNote } from './alerts.mjs';
+import { checkAlerts, sanitizeAlertFields, redactNote } from './alerts.mjs';
+import { ownerAttention } from './owner-attention.mjs';
 import { redactOutput, redactSinkText, redactLogEntry, registerSecret } from './redaction.mjs';
 import { isCrash, safeDiagnostic } from './diagnostic.mjs';
 import {ClaimRecoveryError,observeClaimFailure,runRecoverableClaim} from './claim-recovery.mjs';
@@ -217,6 +218,13 @@ if(t3ToolsEnabled) await loadT3Audit();
 const absentId=`req_${randomUUID()}`;
 if(store.hasAssignment(absentId)) throw new Error('absent gate id collision');
 const log = createRequestLog(path.join(stateDir, 'requests.jsonl'));
+// Load the thread transport only when an owner thread is configured, so a bridge without one never loads it.
+const ownerT3=redeliveryLimits.ownerThreadId?await import('./t3.mjs'):null;
+const ownerNotices=ownerAttention({db:store.db,threadId:redeliveryLimits.ownerThreadId,log,stamp:store.stamp,
+  available:()=>ownerT3?.t3Available()===true,ledger:notifyLedger,sanitize:sanitizeAlertFields,
+  // callT3 resolves only on the thread command's own ok:true reply (it throws on a non-zero exit or ok:false), so a resolved
+  // send is the thread service's acceptance of the message; its data has no state field of its own.
+  send:async({threadId,message,mode})=>({accepted:true,data:await ownerT3.callT3(ownerT3.threadSendArgs({thread:threadId,if_busy:mode}),message)})});
 const guardArtifactDownload = createArtifactDownloadGuard({log});
 // Hosted claim credentials currently attest claim identity, not an independently
 // registered attachment recipient route/address. Do not fall back to a published
@@ -1628,7 +1636,7 @@ async function tool(name,a,principal,notifyMeta,signal,batchMode=null,registryDe
     throw Object.assign(new Error(restartQuiesceText),{code:'bridge_quiescing'});
   }
   admittedInFlight++;
-  let error=null;
+  let error=null, startedWork=false;
   // A running call counts as claim activity for the silence limit (a long patch, clone or finish makes no other call meanwhile).
   let inFlightClaim=null;
   try {
@@ -1644,7 +1652,8 @@ async function tool(name,a,principal,notifyMeta,signal,batchMode=null,registryDe
     const worked=(name==='read_file'&&typeof result?.text==='string'&&result.text.length>0)||
       (name==='list_files'&&Array.isArray(result?.files)&&result.files.length>0)||
       (name==='apply_patch'&&Array.isArray(result?.files)&&result.files.length>0);
-    if(error===null&&worked&&typeof a?.request_id==='string'&&typeof a?.claim_id==='string') {
+    startedWork=error===null&&worked;
+    if(startedWork&&typeof a?.request_id==='string'&&typeof a?.claim_id==='string') {
       try { store.recordSuccessfulClaimWork(a.request_id,a.claim_id,principal.subject,principal.worker,principal.builtin?(principal.connection_id??''):null); }
       catch { /* No work stamp if the grant was replaced, cancelled or expired. */ }
     }
@@ -1654,7 +1663,7 @@ async function tool(name,a,principal,notifyMeta,signal,batchMode=null,registryDe
     try {
       const rid=a?.request_id;
       if(typeof rid==='string'&&rid!==absentId&&(registryDefinition||toolNames.has(name))&&!t3Tools.has(name)&&!notifyTools.has(name)) {
-        try { store.recordToolActivity(rid,principal.subject,principal.worker,name,{workspace:disabled.has(name),error,claimId:a?.claim_id??null,connectionId:principal.builtin?(principal.connection_id??''):null}); } catch { /* activity is diagnostic; never fail the call */ }
+        try { store.recordToolActivity(rid,principal.subject,principal.worker,name,{workspace:disabled.has(name),startedWork,error,claimId:a?.claim_id??null,connectionId:principal.builtin?(principal.connection_id??''):null}); } catch { /* activity is diagnostic; never fail the call */ }
       }
     } finally { if(inFlightClaim)store.endCall(inFlightClaim); admittedInFlight--; }
   }
@@ -1737,7 +1746,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
           if(name!=='t3_thread_list' && !threads.has(a.threadId)) {
             blockedByThreadGrant=true;
             log(control.destinationDeniedEvent(name,principal.worker,audit.call_id));
-            throw new RegistryError('tool_unavailable',"thread not in this worker's grant");
+            throw new RegistryError('tool_unavailable',"thread not in this worker's grant; use notify_owner to reach the owner when an owner alert channel is configured");
           }
           return threads;
         };
@@ -1756,7 +1765,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
           // revocation afterward cannot turn a successful effect into a denied receipt.
           if(t3ReadTools.has(name)) authorize();
         }
-      } else result=await notifyLedger.send(principal.worker,str(a.text,'text',1000),notificationKey,idempotencyKey=>publishAlert('Dalan message',a.text,log,{requirePublisher:true,idempotencyKey}));
+      } else result=await ownerNotices.notify(principal.worker,str(a.text,'text',1000),notificationKey);
       t3Audit.appendT3Audit(store.db,audit,principal.subject,'success',result);
       if(result && typeof result==='object' && Object.hasOwn(result,'_audit_ids')) { const {_audit_ids,...publicResult}=result; return publicResult; }
       return result;
@@ -2811,7 +2820,7 @@ const adminServer=http.createServer(async(req,res)=>{
         if(action==='revoke') { toolRegistry.revoke(body.name,body.worker); return json(res,200,{name:body.name,worker:body.worker,granted:false}); }
       } catch(error) { if(error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
     }
-    if(url.pathname==='/status') return json(res,200,{worker_pull_offers:ownerOfferStatus(),owner_features:{continuing_subagents:1,active_correction:1},worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : workers.workers.size === 1 ? [...workers.workers.keys()][0] : null,...store.status({limits:redeliveryLimits,capacity:claimCapacity}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null});
+    if(url.pathname==='/status') return json(res,200,{worker_pull_offers:ownerOfferStatus(),owner_alert_channel:ownerNotices.status().channel,owner_attention:ownerNotices.status(),owner_features:{continuing_subagents:1,active_correction:1},worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : workers.workers.size === 1 ? [...workers.workers.keys()][0] : null,...store.status({limits:redeliveryLimits,capacity:claimCapacity}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null});
     if(metricsRead) {
       if(process.env.DALAN_METRICS_DISABLED==='1')return json(res,503,{error:'metrics_disabled',
         reason:'The owner turned metrics off on this bridge because computing them stops it from serving workers. Unset DALAN_METRICS_DISABLED to turn them on again.'});
@@ -3278,7 +3287,7 @@ retain(); setInterval(retain,3600000).unref();
 const staleDays=(d=>Number.isFinite(d)&&d>0?d:7)(Number(readEnv('DALAN_DECISION_STALE_DAYS')));
 const sweepStale=()=>{if(sealing())return;try{const ids=store.sweepStaleDecisions(staleDays);if(ids.length)log({kind:'decisions_stale',count:ids.length,request_ids:ids.slice(0,20)});}catch(error){log({kind:'decisions_stale_error',reason:error.message});}};
 sweepStale(); setInterval(sweepStale,3600000).unref();
-setInterval(()=>{if(!sealing())void trackRestartEffect(()=>checkAlerts(store,log)).catch(e=>log({kind:'alert_error',reason:e.message}));},60000).unref();
+setInterval(()=>{if(!sealing())void trackRestartEffect(()=>checkAlerts(store,log,ownerNotices)).catch(e=>log({kind:'alert_error',reason:e.message}));},60000).unref();
 setInterval(()=>{
   if(sealing())return;
   try {
@@ -3292,8 +3301,8 @@ setInterval(()=>{
     });
     for(const stall of due) {
       const {worker,call_id,stall_ms,offered_unclaimed,granted,claim_requests}=stall;
-      void trackRestartEffect(()=>publishAlert('Dalan attention',`claim_offer_stalled: ${worker} left ${offered_unclaimed} offered jobs queued for ${Math.floor(stall_ms/60000)} minutes. ${claim_requests} claim calls, ${granted} grants from this offer.`,log,
-        {idempotencyKey:`claim-offer-stalled:${worker}:${call_id}`})
+      void trackRestartEffect(()=>ownerNotices.alert('Dalan attention',`claim_offer_stalled: ${worker} left ${offered_unclaimed} offered jobs queued for ${Math.floor(stall_ms/60000)} minutes. ${claim_requests} claim calls, ${granted} grants from this offer.`,
+        `claim-offer-stalled:${worker}:${call_id}`)
         .then(delivered=>phaseTrace.offerAlertResult(stall,delivered),error=>{
           phaseTrace.offerAlertResult(stall,false);
           log({kind:'claim_offer_alert_error',worker,reason:redactNote(error.message)});

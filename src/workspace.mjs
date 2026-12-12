@@ -1564,9 +1564,13 @@ export class Workspace {
         throw error;
       }
       assertCurrentAuthority();
-      const hosted=await this.runConfined(requestId,dir,spec.argv,{...spec,host_budget:jobBudget,maskPaths:masked.paths,sourceExemptions:masked.sourceExemptions},{checkRunId,repo:input.github_repo,checkId,expectedSpec:template,cancelled:()=>{
-        try { assertCurrentAuthority(); return false; } catch { return true; }
-      }});
+      const hosted=await this.runConfined(requestId,dir,spec.argv,{...spec,host_budget:jobBudget,maskPaths:masked.paths,sourceExemptions:masked.sourceExemptions},{checkRunId,repo:input.github_repo,checkId,expectedSpec:template,
+        onStarted:phase=>{
+          if(phase==='check') try { this.store.recordCheckLaunchForDeadline(requestId,claimId,worker); }
+          catch { /* A diagnostics update cannot stop an otherwise allowed check. */ }
+        },cancelled:()=>{
+          try { assertCurrentAuthority(); return false; } catch { return true; }
+        }});
       hostInvoked=!hosted.notStarted;
       if(finishFacts) {
         finishFacts.host_invoked=hostInvoked;
@@ -1887,7 +1891,7 @@ export class Workspace {
     if(unprepared(resolvePreparedGoModules)&&unchangedFromBase(['go.mod'])&&unchangedFromBase(['go.sum'],{optional:true})) await prepare(prepareGoModulesInChild);
     return prepared?'prepared':reused?'reused':'none';
   }
-  async runConfined(requestId,dir,command,spec,{cancelled,checkRunId,repo=null,checkId=null,expectedSpec=null,executionInputSha256=null}={}) {
+  async runConfined(requestId,dir,command,spec,{cancelled,checkRunId,repo=null,checkId=null,expectedSpec=null,executionInputSha256=null,onStarted}={}) {
     // Policy is rechecked at the only launch boundary; repository metadata
     // cannot opt the operator in or bypass the whole-repository read grant.
     const refusal=hostCheckRefusal(this.store.get(requestId).assignment,repo,checkId,expectedSpec,excludedPathsAbsent(dir,this.store.get(requestId).assignment));
@@ -1914,7 +1918,7 @@ export class Workspace {
         throw new Error('first_party_build_authority_changed');
     }
     return runHostBudget({dir,budgets,...(executionInputSha256?{executionInputSha256}:{}),...(checkRunId?{checkRunId,receiptDir:path.join(root,'host-receipts')}:{}),firstPartyBuild:spec.first_party_build,maskPaths:spec.maskPaths,sourceExemptions:spec.sourceExemptions,
-      phases:[...(spec.install_argv?[{name:'install',argv:spec.install_argv}]:[]),{name:'check',argv:command}],
+      onStarted,phases:[...(spec.install_argv?[{name:'install',argv:spec.install_argv}]:[]),{name:'check',argv:command}],
       cancelled:cancelled??(()=>this.store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(requestId)?.status!=='claimed')});
   }
 

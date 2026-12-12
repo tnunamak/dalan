@@ -9,7 +9,7 @@ import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { randomBytes, randomUUID, createHash } from 'node:crypto';
 import { Store } from '../src/store.mjs';
-import { checkAlerts } from '../src/alerts.mjs';
+import { checkAlerts, publishAlert } from '../src/alerts.mjs';
 import { createFixtureSocketLifecycle, startT3ResultFixture } from '../src/test-support/t3-result-fixture.mjs';
 import { portFromListeningBanner } from '../src/test-support/port.mjs';
 
@@ -332,30 +332,32 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   await new Promise(r=>ntfy.listen(0,'127.0.0.1',r));
   await writeFile(join(home,'.config/dalan/alerts.env'),`NTFY_URL=http://127.0.0.1:${ntfy.address().port}/test\n`,{mode:0o600});
   process.env.DOT_BRIDGE_ALERTS_FILE=join(home,'.config/dalan/alerts.env');
+  // Alert timing and recovery are under test here, not the route: a stand-in owner route that pages the fixture publisher.
+  const pager={alert:(title,message,idempotencyKey)=>publishAlert(title,message,()=>{},{idempotencyKey})};
   let alertNow=Date.now();
   const alertStore=new Store(join(home,'alerts.db'),{now:()=>alertNow});
   alertStore.subscribe('sub_alert','http://127.0.0.1/hook',key,new Date(alertNow+5*3600000).toISOString());
-  await checkAlerts(alertStore,()=>{});
+  await checkAlerts(alertStore,()=>{},pager);
   assert(ntfy.received.length===0,'subscription lapse paged before 30 minutes');
   alertNow+=30*60000;
   ntfy.failNext=true;
-  let alertFailed=false;try{await checkAlerts(alertStore,()=>{});}catch(error){alertFailed=error.message==='ntfy HTTP 500';}
+  let alertFailed=false;try{await checkAlerts(alertStore,()=>{},pager);}catch(error){alertFailed=error.message==='ntfy HTTP 500';}
   assert(alertFailed,'failed ntfy publish did not surface');
   assert(alertStore.db.prepare("SELECT attention_sent_at FROM alert_episodes WHERE condition='subscription_lapse'").get().attention_sent_at===null,'failed ntfy publish recorded success');
   ntfy.received=[];
-  await checkAlerts(alertStore,()=>{});await checkAlerts(alertStore,()=>{});
+  await checkAlerts(alertStore,()=>{},pager);await checkAlerts(alertStore,()=>{},pager);
   assert(ntfy.received.filter(x=>x.title==='Dalan attention'&&x.body.startsWith('subscription_lapse:')).length===1,'subscription lapse alert duplicated or missing');
   alertStore.db.prepare('UPDATE subscriptions SET expires_at=?').run(new Date(alertNow+7*3600000).toISOString());
-  await checkAlerts(alertStore,()=>{});
+  await checkAlerts(alertStore,()=>{},pager);
   assert(ntfy.received.some(x=>x.title==='Dalan recovered'&&x.body==='subscription_lapse resolved'),'subscription lapse recovery missing');
   alertStore.db.prepare('UPDATE subscriptions SET expires_at=?').run(new Date(alertNow-1000).toISOString());
-  await checkAlerts(alertStore,()=>{});
+  await checkAlerts(alertStore,()=>{},pager);
   assert(!ntfy.received.some(x=>x.body.startsWith('subscription_inactive:')),'inactive subscription paged before 30 minutes');
   alertNow+=30*60000;
-  await checkAlerts(alertStore,()=>{});await checkAlerts(alertStore,()=>{});
+  await checkAlerts(alertStore,()=>{},pager);await checkAlerts(alertStore,()=>{},pager);
   assert(ntfy.received.filter(x=>x.title==='Dalan attention'&&x.body.startsWith('subscription_inactive:')).length===1,'inactive subscription alert duplicated or missing');
   alertStore.subscribe('sub_alert','http://127.0.0.1/hook',key,new Date(alertNow+7*3600000).toISOString());
-  await checkAlerts(alertStore,()=>{});
+  await checkAlerts(alertStore,()=>{},pager);
   assert(ntfy.received.some(x=>x.title==='Dalan recovered'&&x.body==='subscription_inactive resolved'),'inactive subscription recovery missing');
   alertStore.db.close();
   log('Stage 3 subscription alert lead, empty-queue lapse, inactive dedup and recovery');

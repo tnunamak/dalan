@@ -8,7 +8,11 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { randomBytes } from 'node:crypto';
 import { Store } from '../src/store.mjs';
-import { checkAlerts } from '../src/alerts.mjs';
+import { checkAlerts, publishAlert } from '../src/alerts.mjs';
+
+// Supply the loopback test publisher explicitly; production attention never falls back to ntfy.
+const checkTestAlerts=(store,log)=>checkAlerts(store,log,{alert:(title,message,idempotencyKey,options)=>
+  publishAlert(title,message,log,{idempotencyKey,skipLog:options?.logged===true})});
 
 const home=await mkdtemp(join(tmpdir(),'dalan-bridge-claim-denial-'));
 const assert=(ok,message)=>{if(!ok) throw new Error(message);};
@@ -94,14 +98,14 @@ try {
     for(const id of ['host-1','denied-2']) s.submit(payload(id),'thread-x','e','owner');
     deliverAll(s);const h=s.claim('host-1','dot','local-principal',6);
     s.progress('host-1',h.claim_id,'BLOCKED: the claim of denied-2 was denied by auto-review for capacity overrun.','local-principal');
-    await checkAlerts(s,()=>{});await checkAlerts(s,()=>{});
+    await checkTestAlerts(s,()=>{});await checkTestAlerts(s,()=>{});
     const pages=()=>received.filter(x=>x.body.startsWith('claim_denied'));
     assert(pages().length===0,'claim denial paged before 30 minutes');
     now+=30*MIN;
     s.progress('host-1',h.claim_id,'BLOCKED: the claim of denied-2 was denied by auto-review for capacity overrun.','local-principal');
-    await checkAlerts(s,()=>{});await checkAlerts(s,()=>{});
+    await checkTestAlerts(s,()=>{});await checkTestAlerts(s,()=>{});
     assert(pages().length===1&&/denied-2/.test(pages()[0].body)&&/capacity overrun/.test(pages()[0].body),'claim_denied page: '+JSON.stringify(received));
-    s.cancel('denied-2','owner');await checkAlerts(s,()=>{});
+    s.cancel('denied-2','owner');await checkTestAlerts(s,()=>{});
     assert(pages().length===2&&pages()[1].title==='Dalan recovered','recovery: '+JSON.stringify(pages()));
     server.closeAllConnections();await new Promise(r=>server.close(r));s.db.close();
   }

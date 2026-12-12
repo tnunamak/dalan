@@ -548,5 +548,9 @@
   "node --test scripts/delegated-result-fields-test.mjs",
   "node --test scripts/delegated-result-transaction-test.mjs",
   "node --test scripts/delegated-result-receipts-test.mjs",
-  "node scripts/smooth-at-cap-test.mjs"
+  "node scripts/smooth-at-cap-test.mjs",
+  "node scripts/offer-refusal-replay-e2e.mjs",
+  "node --test scripts/owner-attention-hardening-test.mjs",
+  "node --test scripts/dispatch-deadline-store-test.mjs",
+  "node --test src/dispatch-deadlines.test.mjs src/owner-attention.test.mjs"
 ]

@@ -25,6 +25,9 @@ const fmt = n => n == null || !Number.isFinite(Number(n)) ? 'unknown' : Number(n
 
 // A thrown check error to typed reasons. Each rule: [pattern, build(match, error) -> reason | reason[]]; the first match wins.
 // `verdict` is the class the reason belongs to. Unmatched errors are rejections with code 'refused' and the original text.
+// Where a refused path was found; a list or text field from the submission check, scope_paths when it was not recorded.
+const refusedPathFields = new Set(['scope_paths', 'output_paths', 'read_paths', 'read_list', 'brief', 'expected_output', 'objective', 'stop_rule', 'scope_text', 'inputs']);
+const refusedPathField = error => refusedPathFields.has(error?.sensitive_field) ? error.sensitive_field : 'scope_paths';
 const rules = [
   [/^(brief|task instructions|expected output): (\d+) UTF-8 bytes exceeds (\d+)/, m => {
     const field = m[1] === 'brief' ? 'brief' : m[1] === 'expected output' ? 'expected_output' : 'instructions';
@@ -33,9 +36,12 @@ const rules = [
       fix: `cut at least ${fmt(cut)} bytes${field === 'instructions' ? ' from the brief, expected_output or scope lists' : ''}${field === 'brief' ? ' (the bridge may append a scope allow-list; the count already includes it where it was added)' : ''}` };
   }],
   [/^(?:aggregate )?owner note/, m => ({ verdict: 'reject', code: 'note_too_large', field: 'note', message: m.input, fix: 'shorten the note' })],
-  [/^hard sensitive path exclusion: (.+)$/, m => ({ verdict: 'reject', code: 'sensitive_path_hard', field: 'scope_paths', message: `${m[1]} is credential, key or signing material and can never be in scope`, fix: `remove ${m[1]} from scope_paths and from the brief` })],
-  [/^sensitive scope path: (.+?)(?: \((.*)\))?$/, m => ({ verdict: 'reject', code: 'sensitive_path', field: 'scope_paths', message: `${m[1]} matches the sensitive-path rules${m[2] ? ` (${m[2]})` : ''}`,
-    fix: `remove ${m[1]} from scope_paths, or for read-only work submit with exclude_sensitive (--exclude-sensitive) to drop sensitive files from a directory scope` })],
+  [/^hard sensitive path exclusion: (.+)$/, (m, error) => { const field = refusedPathField(error); return { verdict: 'reject', code: 'sensitive_path_hard', field,
+    message: `${m[1]}${field === 'scope_paths' ? '' : ` (in ${field})`} names credential, key or signing material and can never be in scope`,
+    fix: field === 'scope_paths' ? `remove ${m[1]} from scope_paths` : `remove ${m[1]} from ${field}, or reword it so it does not read as a file name` }; }],
+  [/^sensitive scope path: (.+?)(?: \((.*)\))?$/, (m, error) => { const field = refusedPathField(error); return { verdict: 'reject', code: 'sensitive_path', field,
+    message: `${m[1]}${field === 'scope_paths' ? '' : ` (in ${field})`} matches the sensitive-path rules${m[2] ? ` (${m[2]})` : ''}`,
+    fix: `remove ${m[1]} from ${field}, or for read-only work submit with exclude_sensitive (--exclude-sensitive) to drop sensitive files from a directory scope` }; }],
   [/^hard sensitive patch content exclusion(?:: (.+) \((.+)\))?$/, m => ({ verdict: 'reject', code: 'secret_content', field: 'inputs',
     message: m[1] ? `the change to ${m[1]} holds what looks like a secret value (${m[2]})` : 'the pinned change holds what looks like a secret value (key, token or password URL)',
     fix: 'if it is a real credential, remove it from the change and rotate it; otherwise, for read-only work, submit with exclude_sensitive (--exclude-sensitive) to leave that file out and review the rest' })],
@@ -68,6 +74,7 @@ const rules = [
   [/^valid_until has expired$/, m => ({ verdict: 'reject', code: 'validity_expired', field: 'valid_until', message: m.input, fix: 'refresh the pinned inputs and provide a new future valid_until; the bridge will not extend a caller deadline' })],
   [/^regression_test_scope: /, m => ({ verdict: 'clarify', code: 'missing_test_scope', field: 'scope_paths', message: m.input, fix: 'add a test path to scope_paths, or drop the regression-test request from expected_output' })],
   [/^BLOCKED: check prerequisites unmet: /, m => ({ verdict: 'defer', code: 'check_prerequisites_unmet', field: 'checks', message: m.input.replace(/^BLOCKED: /, ''), fix: 'install the missing prerequisite on the bridge host, or submit with --execution worker', retry: true, blocking: true })],
+  [/^BLOCKED: no check can run: (.+)$/s, m => ({ verdict: 'clarify', code: 'host_checks_unrunnable', field: 'scope_paths', message: m[1], fix: 'for a tested change, set scope_paths to ["."] (or leave it out of an offer) and say in the brief which files to change; to get the change without tests, submit with --execution worker' })],
   [/^BLOCKED: check metadata unreadable/, m => ({ verdict: 'reject', code: 'check_metadata_unreadable', field: 'checks', message: m.input.replace(/^BLOCKED: /, ''), fix: 'fix the check metadata file at base_sha, or submit with --execution worker' })],
   [/^capability_not_available: (\w+) \((adapter [\w-]+ declares (?:unknown|unsupported))\)$/, m => ({
     verdict: 'reject', code: 'capability_unsupported', field: 'required_capabilities', message: `${m[1]}: ${m[2]}`,

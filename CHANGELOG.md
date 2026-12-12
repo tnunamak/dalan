@@ -2,8 +2,17 @@
 
 This file lists user-visible changes, newest first. Check the section for your target release before you upgrade.
 
-## Unreleased
+## 0.9.70
 
+- A worker can take one job without hiding the rest of the queue. Dalan tracks pickup for each waiting job and start for each claim; a poll or progress note does not substitute for either.
+- Attention and worker notices go to the configured owner thread. Status and doctor show unresolved sends instead of treating a log line as delivery. ntfy still supports basic authentication for separate paging.
+- The bridge database moves to schema 82. To roll back, restore a backup taken before this upgrade; an older binary cannot use the upgraded database.
+
+## 0.9.69
+
+- An agent can ask for a review of a whole repository at a commit or pull request head without listing paths. The offer leaves the scope to the bridge, which reads the whole repository and withholds secret files, instead of refusing the job because the repository holds an environment example file. A build offer that names only the new files it adds gets the whole repository as scope instead of a missing-scope refusal (#697).
+- When a job is refused for naming credential, key or signing material, the refusal names the exact string that matched and the field that held it (for example the brief), with a fix for that field, instead of always pointing at `scope_paths`. A host path such as one under the home directory is echoed as written (#697).
+- A tested build (`--execution host`) whose `scope_paths` hides part of the repository is refused when it is submitted, with code `host_checks_unrunnable` and a fix (scope the whole repository and name the files in the brief, or submit with `--execution worker`), instead of being admitted and finishing with no check run (#696).
 - Corrections for the lane-cap settings in 0.9.68 (#693). `worker_claim_silence_ms` frees a claim after that long with no call that names the assignment (claim, read, progress, workspace tool, check, finish); thread-control and `notify_owner` calls do not count. With `adaptive_lanes`, each lease or silence expiry lowers the worker's lane count by one, except that expiries within 60 seconds of a cut, and expiries of claims that had already gone quiet before the last cut, count as part of the same incident and do not cut again; a claim that was still active after the last cut and then expires does cut again. The count never rises above the smallest of `worker_lane_capacity`, the bridge capacity and the worker's max claims, and never falls below 2 lanes when that ceiling is at least 2 (the floor is `min(ceiling, max(2, ceil(ceiling/4)))`; this replaces "a quarter of it, at least 1").
 - With `fair_requeue` on, `dalan status` still measures the oldest queued age from the job's submit time and names that job; the requeue time only orders the queue.
 

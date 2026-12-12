@@ -25,6 +25,19 @@ test('explicit choices are kept, and a read-only job is not given host execution
   assert.equal(attached.args.assignment.scope_paths, undefined);
 });
 
+test('a read-only request leaves scope to the bridge, and a build that only adds files gets the whole repository', async () => {
+  // An explicit "." reads every file and is refused when the repository holds a secret file; left out, the bridge withholds them.
+  const read = await completeRequest({ repo: 'o/r', assignment: { request_id: 'whole_repo_review_01', inputs: [], execution_scope: 'read-only' } }, { resolve });
+  assert.equal(read.args.assignment.scope_paths, undefined);
+  assert.ok(read.filled.includes('scope_paths: whole repository (secret files stay withheld)'));
+  const head = await completeRequest({ repo: 'o/r', base: '#12', assignment: { request_id: 'pr_head_review_01', inputs: [], execution_scope: 'read-only', scope_paths: [] } }, { resolve });
+  assert.equal(head.args.base, SHA);
+  assert.equal(head.args.assignment.scope_paths, undefined);
+  const adds = await completeRequest({ repo: 'o/r', assignment: { request_id: 'new_files_01', inputs: [], execution_scope: 'implementation', output_paths: ['docs/new.md'] } }, { resolve });
+  assert.deepEqual(adds.args.assignment.scope_paths, ['.']);
+  assert.deepEqual(adds.args.assignment.output_paths, ['docs/new.md']);
+});
+
 test('a refusal the bridge answered is reported as declined, not uncertain', () => {
   const error = { kind: 'http', http_status: 400, request_certainty: 'declined', verdict: 'reject', reasons: [{ code: 'refused' }] };
   const fields = requesterErrorFields(error, { mutationSent: true, action: 'submit' });
@@ -85,4 +98,14 @@ test('a job with no single pinned repository is refused with a named reason the 
   const fields = requesterErrorFields({ kind: 'http', http_status: 400, request_certainty: 'declined', verdict: reason.verdict, reasons: [reason] }, { mutationSent: true, action: 'submit' });
   assert.equal(fields.cause_code, 'missing_inputs');
   assert.notEqual(fields.error, 'No supported refusal detail was returned.');
+});
+
+test('only the plain read-only shape loses scope_paths; other read-only jobs and unknown kinds keep the whole repository, and a malformed scope is left to the bridge', async () => {
+  const fill = async assignment => (await completeRequest({ repo: 'o/r', base: SHA, assignment: { inputs: [], ...assignment } }, { resolve })).args.assignment;
+  assert.equal((await fill({ execution_scope: 'read-only' })).scope_paths, undefined);
+  assert.deepEqual((await fill({ execution_scope: 'read-only', read_paths: ['docs'] })).scope_paths, ['.']);
+  assert.deepEqual((await fill({ execution_scope: 'read-only', output_paths: ['notes.md'] })).scope_paths, ['.']);
+  assert.deepEqual((await fill({ execution_scope: 'read-only', protocol: 'x' })).scope_paths, ['.']);
+  assert.deepEqual((await fill({})).scope_paths, ['.']);
+  assert.equal((await fill({ execution_scope: 'read-only', scope_paths: 'src' })).scope_paths, 'src');
 });

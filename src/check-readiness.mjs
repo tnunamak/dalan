@@ -2,7 +2,7 @@ import { gitEnv } from './git-env.mjs';
 import fs from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { assignmentInput, mirrorPath, checkSpecsAt, prepareGithubRepo } from './projects.mjs';
-import { hostCheckAuthorization } from './host-execution-policy.mjs';
+import { hostCheckAuthorization, narrowScope } from './host-execution-policy.mjs';
 
 // The check sandbox ro-binds the host /usr and puts /usr/bin on PATH, so presence in /usr/bin on the host is the honest signal.
 const sandboxBinDirs = ['/usr/bin'];
@@ -89,6 +89,9 @@ export function probePrerequisites(spec, { mirror, sha, binDirs = sandboxBinDirs
 export function admitImplementation(assignment, options = {}) {
   if (assignment.execution_scope !== 'implementation') return null;
   const { execution = 'host', worker, ...probeOptions } = options;
+  // A tested build needs the whole repository: refuse it at submit instead of running it with every check turned off.
+  if (execution === 'host' && narrowScope(assignment))
+    throw new Error(`BLOCKED: no check can run: scope_paths (${assignment.scope_paths.join(', ')}) hides the rest of the repository, and a check on the owner's host needs all of it`);
   const input = assignmentInput(assignment);
   const mirror = fs.existsSync(mirrorPath(input.github_repo,{worker})) ? mirrorPath(input.github_repo,{worker}) : prepareGithubRepo(input,{worker});
   let specs;
