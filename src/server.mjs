@@ -572,7 +572,7 @@ function withAvailableChecks(response,workerSurface=false,worker='dot',subject=n
   const execution=response.execution??(hasRepo?store.db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(response.request_id)?.execution:undefined);
   const pinReadiness=response.report?{}:workerCheckReadiness(response.assignment,execution);
   const attached=workerSurface?lentTools.attachedNames(response.request_id):[];
-  const lentRunList=lentTools.runsFor(response.request_id);
+  const lentRunList=lentTools.runsFor(response.request_id,{masked:workerSurface});
   const lentFields={...(attached.length?{available_tools:attached,tool_guidance:'This job has command tools attached by its sender. They are listed by list_tools; call one with call_tool_write, then follow the run with run_follow (call_tool_read) and read its files with run_files. A run keeps going if your turn ends.'}:{}),...(lentRunList.length?{runs:lentRunList}:{})};
   const enriched={...response,...questionGuidance,...pinReadiness,...lentFields,artifacts,checks,...(blocker?{queue_blocker:blocker}:{}),...(checks.some(c=>c.evidence)?{not_identified:NOT_IDENTIFIED}:{})};
   if(!workspaceEnabled||(response.assignment?.execution_scope!=='implementation'&&!(execution==='host'&&isFilteredHostRead(response.assignment)))) return enriched;
@@ -2691,7 +2691,7 @@ const adminServer=http.createServer(async(req,res)=>{
       // Attached tools are registered, inert, before the job exists (no worker can call one until the job is claimed), and withdrawn if the submit fails.
       const attachedNow=[];
       if(attachPrepared) {
-        try { for(const name of lentTools.commitAttach(toolRegistry,attachPrepared,{requestId:payload.request_id,worker:storedTarget??target??'dot'})) attachedNow.push(name); }
+        try { for(const name of lentTools.commitAttach(toolRegistry,attachPrepared,{requestId:payload.request_id,worker:storedTarget??target??'dot',exists:store.hasAssignment(payload.request_id)})) attachedNow.push(name); }
         catch(error) { if(error instanceof LentError||error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
       }
       mutationMayHaveCommitted=true;

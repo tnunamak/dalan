@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { RegistryError } from './tool-registry.mjs';
-import { LentError, ENV_NAME, RESOURCE_NAME, maskBuffer, readMasked } from './lent-env.mjs';
+import { LentError, ENV_NAME, RESOURCE_NAME, maskBuffer, readMasked, maxSecretBytes as maxSecret } from './lent-env.mjs';
 import { TERMINAL } from './lent-run.mjs';
 import { validRepo, validSha } from './lent-source.mjs';
 import { redactOutput } from './redaction.mjs';
@@ -40,11 +40,11 @@ export function cutWindow(buffer, max, atEnd) {
 }
 
 // Reads one chunk of a file at a byte offset, masked, and shrinks it until `build(text)` serializes under the reply cap.
-export function readChunk(file, offset, secrets, build, { maxBytes = FOLLOW.chunkBytes, ino } = {}) {
+export function readChunk(file, offset, secrets, build, { maxBytes = FOLLOW.chunkBytes, ino, lookahead = 0 } = {}) {
   let fd;
   try { fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW); } catch (error) { if (error.code === 'ENOENT') return { text: '', next: offset, size: 0 }; throw error; }
   try {
-    const stat = fs.fstatSync(fd), size = stat.size;
+    const stat = fs.fstatSync(fd), size = Math.max(0, stat.size - lookahead);
     // The file opened is the regular file that was checked, not something swapped in between.
     if (!stat.isFile() || (ino !== undefined && stat.ino !== ino)) throw new RegistryError('invalid_path', 'the file changed while it was being opened');
     if (offset >= size) return { text: '', next: size, size };
@@ -58,8 +58,8 @@ export function readChunk(file, offset, secrets, build, { maxBytes = FOLLOW.chun
     }
   } finally { fs.closeSync(fd); }
 }
-const tailText = (file, lines, secrets) => {
-  const size = fs.existsSync(file) ? fs.statSync(file).size : 0;
+const tailText = (file, lines, secrets, lookahead = 0) => {
+  const size = fs.existsSync(file) ? Math.max(0, fs.statSync(file).size - lookahead) : 0;
   if (!size) return { text: '', next: 0, size: 0 };
   const fd = fs.openSync(file, 'r');
   try {
@@ -109,7 +109,9 @@ export function createLentTools({ store, lent, environments, source, claimSource
     }
     const head = view(r);
     const reply = text => ({ ...head, next_offset: 0, poll_after_ms: 0, chunk: text });
-    const got = tail_lines ? tailText(logOf(r), tail_lines, secrets) : readChunk(logOf(r), offset, secrets, reply);
+    // While the run is live the last bytes may be the start of a secret that is still being written: withhold them until more arrives.
+    const lookahead = TERMINAL.has(r.state) ? 0 : Math.max(0, maxSecret(secrets) - 1);
+    const got = tail_lines ? tailText(logOf(r), tail_lines, secrets, lookahead) : readChunk(logOf(r), offset, secrets, reply, { lookahead });
     const quiet = head.last_output_age_ms ?? 0;
     const poll = TERMINAL.has(r.state) ? 0 : got.text ? 1000 : Math.min(30000, Math.max(2000, Math.floor(quiet / 2)));
     return { ...head, next_offset: got.next, poll_after_ms: poll, chunk: redactOutput(got.text), ...(TERMINAL.has(r.state) ? {} : { in_flight: true }) };
@@ -156,8 +158,9 @@ export function createLentTools({ store, lent, environments, source, claimSource
       const stat = fs.fstatSync(fd);
       if (!stat.isFile() || stat.ino !== pinned) throw new RegistryError('invalid_path', 'the file changed while it was being opened');
       if (stat.size > FOLLOW.grepFileBytes) throw new RegistryError('too_large', 'file is too large to search; read it in chunks');
-      content = Buffer.alloc(stat.size);
-      fs.readSync(fd, content, 0, stat.size, 0);
+      const visible = Math.max(0, stat.size - (TERMINAL.has(r.state) ? 0 : Math.max(0, maxSecret(secretsFor(r, { owner })) - 1)));
+      content = Buffer.alloc(visible);
+      fs.readSync(fd, content, 0, visible, 0);
     } finally { fs.closeSync(fd); }
     const lines = maskBuffer(content, secretsFor(r, { owner })).toString('utf8').split('\n');
     const end = now() + FOLLOW.grepMs, matches = [];
@@ -174,13 +177,13 @@ export function createLentTools({ store, lent, environments, source, claimSource
   }
   function files(r, { path: rel, offset = 0, length, grep, cursor } = {}, { owner = false } = {}) {
     const head = view(r);
-    if (rel === undefined) return { ...head, ...listFiles(r) };
+    if (rel === undefined) { const secrets = secretsFor(r, { owner }); const listed = listFiles(r); return { ...head, ...listed, ...(listed.files ? { files: listed.files.map(f => ({ ...f, path: maskBuffer(Buffer.from(f.path), secrets).toString() })) } : {}) }; }
     if (r.purged_at) throw new RegistryError('purged', 'the files of this run were purged; its manifest remains');
     const file = resolveOut(r, rel);
     const pinned = fs.lstatSync(file).ino;
     if (grep !== undefined) return { ...head, path: rel, ...grepFile(r, file, grep, cursor, pinned, owner) };
     const reply = text => ({ ...head, path: rel, next_offset: 0, size: 0, chunk: text });
-    const got = readChunk(file, offset, secretsFor(r, { owner }), reply, { maxBytes: Math.min(length ?? FOLLOW.chunkBytes, FOLLOW.chunkBytes), ino: pinned });
+    const got = readChunk(file, offset, secretsFor(r, { owner }), reply, { maxBytes: Math.min(length ?? FOLLOW.chunkBytes, FOLLOW.chunkBytes), ino: pinned, lookahead: TERMINAL.has(r.state) ? 0 : Math.max(0, maxSecret(secretsFor(r, { owner })) - 1) });
     return { ...head, path: rel, size: got.size, next_offset: got.next, chunk: redactOutput(got.text), eof: got.next >= got.size };
   }
 
@@ -196,11 +199,17 @@ export function createLentTools({ store, lent, environments, source, claimSource
   };
 
   // What a job's result carries about the runs it started: terminal runs from the immutable manifest, live ones as in_flight.
-  function runsFor(requestId) {
+  function runsFor(requestId, { masked = false } = {}) {
     return lent.forRequest(requestId).map(r => {
       const manifest = TERMINAL.has(r.state) ? manifestOf(r) : null;
+      // A worker-facing projection masks file names with the run's own environment mask, or withholds them when that mask is unavailable.
+      let fileList = manifest?.files ?? [], withheld = false;
+      if (masked) {
+        try { const secrets = secretsFor(r); fileList = fileList.map(f => ({ ...f, path: maskBuffer(Buffer.from(f.path), secrets).toString() })); }
+        catch { fileList = []; withheld = true; }
+      }
       return { run_id: r.id, tool: r.tool, state: TERMINAL.has(r.state) ? r.state : 'in_flight', ...(TERMINAL.has(r.state) ? {} : { run_state: r.state }),
-        exit: exitOf(r), started_at: r.started_at, ended_at: r.ended_at, argv_digest: sha256(r.argv), out_log_sha256: manifest?.out_log_sha256 ?? null, files: manifest?.files ?? [],
+        exit: exitOf(r), started_at: r.started_at, ended_at: r.ended_at, argv_digest: sha256(r.argv), out_log_sha256: manifest?.out_log_sha256 ?? null, files: fileList, ...(withheld ? { files_withheld: true } : {}),
         ...(r.cause ? { cause: r.cause } : {}) };
     });
   }
@@ -351,7 +360,17 @@ export function createLentTools({ store, lent, environments, source, claimSource
     return prepared;
   }
   // A name held by an earlier job's attached tool is released when that job is over (or gone); a live one refuses.
-  function commitAttach(registry, prepared, { requestId, worker }) {
+  function commitAttach(registry, prepared, { requestId, worker, exists = false }) {
+    // `exists` is read at the committing boundary, with no await before the job is stored. A job that is already stored is only ever
+    // given the identical tools it already has; nothing is written otherwise.
+    if (exists) {
+      for (const spec of prepared) {
+        const held = registry.getTool(spec.name);
+        if (!held || held.handler.attached_request !== requestId || held.schema_hash !== registry.prepare(spec, { allowExisting: true }).hash)
+          throw new LentError('attach_after_submit', `tool "${String(spec.name).slice(0, 40)}" cannot be attached to a job that already exists; submit a new job`);
+      }
+      return prepared.map(s => s.name);
+    }
     const registeredNow = [];
     try {
     const expires_at = new Date(now() + ATTACH_DAYS * 86_400_000).toISOString();

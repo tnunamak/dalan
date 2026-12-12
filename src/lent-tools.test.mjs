@@ -291,3 +291,14 @@ test('a job that already exists cannot be given new or different tools by a retr
     assert.deepEqual(f.registry.list().map(t => t.name).filter(n => n === 'extra'), [], 'nothing was registered');
   } finally { f.cleanup(); }
 });
+
+test('readChunk: a live file withholds its trailing lookahead so a half-written secret is never shown', () => {
+  const dir = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'lent-look-'));
+  try {
+    const file = path.join(dir, 'out.log');
+    fs.writeFileSync(file, 'hello sec');
+    const got = readChunk(file, 0, [], text => ({ chunk: text }), { lookahead: 5 });
+    assert.equal(got.text, 'hell');
+    assert.equal(readChunk(file, 0, [], text => ({ chunk: text })).text, 'hello sec');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
