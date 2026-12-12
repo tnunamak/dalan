@@ -347,8 +347,12 @@ export function createLentTools({ store, lent, environments, source, claimSource
   }
   // The names a worker should see on its claim: the job's attached tools and the verbs that follow them.
   function attachedNames(requestId) {
-    const rows = db.prepare("SELECT name,handler FROM registered_tools WHERE enabled=1 AND json_extract(handler,'$.kind')='command' AND json_extract(handler,'$.attached_request')=? ORDER BY name").all(requestId);
-    return rows.length ? [...rows.map(r => r.name), ...verbs.map(v => v.name)] : [];
+    // Read as text and parse in JavaScript: one damaged registry row must never break a claim.
+    const names = [];
+    for (const row of db.prepare("SELECT name,handler FROM registered_tools WHERE enabled=1 AND handler LIKE '%attached_request%' ORDER BY name").all()) {
+      try { const handler = JSON.parse(row.handler); if (handler.kind === 'command' && handler.attached_request === requestId) names.push(row.name); } catch { /* not ours */ }
+    }
+    return names.length ? [...names, ...verbs.map(v => v.name)] : [];
   }
   return { handlers, verbs, follow, files, owner, runsFor, prepareAttach, commitAttach, attachedNames, view, secretsFor };
 }
