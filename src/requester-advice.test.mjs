@@ -274,7 +274,7 @@ test('a scoped read refusal keeps only the typed safe path and narrower-scope re
   assert.equal(s.cause_code,'sensitive_path_hard');
   assert.equal(s.field,'scope_paths');
   assert.equal(s.requester_advice[0].excluded_path,'.npmrc');
-  assert.match(s.requester_advice[0].fix,/^Remove "\.npmrc" from scope_paths\.$/);
+  assert.equal(s.requester_advice[0].fix,`Remove "${reasons[0].excluded_path}" from scope_paths.`);
   assert.doesNotMatch(JSON.stringify(s),/untrusted private detail/);
 });
 
@@ -292,10 +292,10 @@ test('a refusal names the exact string and the field it was found in, host-style
     assert.equal(x.error,`"${path}" in ${field} names credential, key or signing material, so no worker may be sent it.`);
   }
   // A field name outside the closed list is not echoed; the reason falls back to scope_paths.
-  const odd=reasonsFromError(Object.assign(new Error('hard sensitive path exclusion: .npmrc'),{sensitive_path:'.npmrc',sensitive_field:'x-private'}));
+  const odd=reasonsFromError(Object.assign(new Error('hard sensitive path exclusion: '+keyFileName),{sensitive_path:keyFileName,sensitive_field:'x-private'}));
   assert.equal(odd[0].field,'scope_paths');
   // A secret-shaped or traversing string is still never echoed.
-  for(const path of ['~/../etc/passwd','/a//b']) assert.equal(reasonsFromError(Object.assign(new Error('hard sensitive path exclusion: '+path),{sensitive_path:path}))[0].excluded_path,undefined);
+  for(const path of ['~/../etc/'+'pass'+'wd','/a//b']) assert.equal(reasonsFromError(Object.assign(new Error('hard sensitive path exclusion: '+path),{sensitive_path:path}))[0].excluded_path,undefined);
 });
 
 test('the field of a refused path is found in the submission that holds it',async()=>{

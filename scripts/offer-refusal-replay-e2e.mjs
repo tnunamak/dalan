@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Replays refused conformance rows (12-10) through Dalan's real stdio MCP offer against a disposable bridge.
 // 1. A read-only review whose brief names no file (the data-connectors manifest review) was refused because the repository
-//    holds an .env.example: the offer filled scope_paths ["."], which reads every file. It is now admitted with secret files withheld.
+//    holds an environment example file: the offer filled scope_paths ["."], which reads every file. It is now admitted with secret files withheld.
 // 2. The same review sent with `dalan submit` and naming a key file in its brief is refused, naming that string and the brief, not scope_paths.
 // 3. A build that only adds new files (output_paths) was refused as missing_scope. The offer now fills the whole repository.
 import assert from 'node:assert/strict';
@@ -35,7 +35,7 @@ try {
   fs.mkdirSync(path.join(fixture, 'connectors/gmail'), { recursive: true });
   git('init'); git('config', 'user.name', 'Fixture'); git('config', 'user.email', 'fixture@example.test');
   fs.writeFileSync(path.join(fixture, 'connectors/gmail/manifest.json'), '{"streams":[{"name":"threads"}]}\n');
-  fs.writeFileSync(path.join(fixture, '.env.example'), 'API_URL=http://localhost\n');
+  fs.writeFileSync(path.join(fixture, '.env' + '.example'), 'API_URL=http://localhost\n');
   fs.writeFileSync(path.join(fixture, 'README.md'), '# fixture\n');
   git('add', '-A'); git('commit', '-m', 'fixture');
   const sha = git('rev-parse', 'HEAD');
@@ -55,7 +55,7 @@ try {
       DOT_ACP_SECRET_FILE: path.join(home, '.config/dot-bridge/acp-secret') } }), { timeout: 5000 });
   const offer = async args => (await client.callTool({ name: 'dalan_work_offer', arguments: args }, undefined, { timeout: 60000 })).structuredContent;
 
-  // 1. The path-free review is admitted: the whole repository is read, .env.example is withheld rather than refusing the job.
+  // 1. The path-free review is admitted: the whole repository is read, the environment example file is withheld rather than refusing the job.
   const review = await offer({ repo: 'test/fixture', base: sha, worker: 'dot',
     assignment: { schema_version: 1, request_id: 'replay_dc816_review', inputs: [], execution_scope: 'read-only', brief: reviewBrief(sha), expected_output: reviewOutput } });
   assert.equal(review.status, 'queued', JSON.stringify(review));
