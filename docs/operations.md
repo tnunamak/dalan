@@ -2,7 +2,7 @@
 
 ## Wake delivery and job pickup
 
-An accepted wake means the receiver took the event, not that the worker took a job. Dalan starts a pickup clock for each live, eligible job when a wake is accepted and the worker has a free lane (or capacity is unknown). Polling does not stop that clock; claiming that job does. Later wakes and restarts do not reset it. A queued job waiting for a fresh accepted wake is shown separately as eligible, not woken.
+An accepted wake means the receiver took the event, not that the worker took a job. Dalan starts a pickup clock for each live, eligible job when a wake is accepted, and the worker's capacity shows a free lane. A worker with unknown capacity gets no pickup clock. Polling does not stop that clock; claiming that job does. Later wakes and restarts do not reset it. A queued job waiting for a fresh accepted wake is shown separately as eligible, not woken.
 
 Each workspace claim gets its own start clock. Reading or listing nonempty workspace content, applying a patch, or launching a check counts as a start. A progress note does not. Jobs that have no observable workspace keep their leases and are shown separately. The pickup clock pauses only while all of the worker's lanes hold started work. `dispatch_bound_ms` and `start_bound_ms` both default to 1,200,000 ms and accept 60,000 through 86,400,000.
 

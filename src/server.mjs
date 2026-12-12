@@ -221,7 +221,9 @@ const log = createRequestLog(path.join(stateDir, 'requests.jsonl'));
 const ownerT3=await import('./t3.mjs');
 const ownerNotices=ownerAttention({db:store.db,threadId:redeliveryLimits.ownerThreadId,log,stamp:store.stamp,
   available:()=>ownerT3.t3Available(),ledger:notifyLedger,sanitize:sanitizeAlertFields,
-  send:({threadId,message,mode})=>ownerT3.callT3(ownerT3.threadSendArgs({thread:threadId,if_busy:mode}),message)});
+  // callT3 resolves only on the T3 command's own ok:true reply (it throws on a non-zero exit or ok:false), so a resolved send is
+  // T3's acceptance of the message into the thread; its data has no state field of its own.
+  send:async({threadId,message,mode})=>({accepted:true,data:await ownerT3.callT3(ownerT3.threadSendArgs({thread:threadId,if_busy:mode}),message)})});
 const guardArtifactDownload = createArtifactDownloadGuard({log});
 // Hosted claim credentials currently attest claim identity, not an independently
 // registered attachment recipient route/address. Do not fall back to a published

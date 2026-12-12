@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
 import {DatabaseSync} from 'node:sqlite';
 import {test} from 'node:test';
 import {attentionStatus,ownerAttention} from '../src/owner-attention.mjs';
@@ -54,4 +55,18 @@ test('a noisy wake cannot open a pickup deadline without verified free capacity'
   assert.equal(db.prepare('SELECT count(*) n FROM pickup_deadlines').get().n,0);
   deadlines.wake({...wake,capacity:{state:'known',free_lanes:1}});
   assert.equal(db.prepare('SELECT count(*) n FROM pickup_deadlines').get().n,1);
+});
+
+test('a send cut off before its result was written shows as unresolved and is not sent again',async t=>{
+  const fixture=notice(t);
+  let sends=0;
+  const send=async()=>{sends++;return {accepted:true};};
+  const key='attention:receipt:'+createHash('sha256').update('crashed').digest('hex');
+  fixture.db.prepare('INSERT INTO bridge_state(key,value) VALUES(?,?)').run(key,JSON.stringify({condition:'crashed',state:'logged',at:'2026-12-01T00:00:00Z',reason:null}));
+  const attention=ownerAttention({...fixture,threadId:'fixture-approved',send});
+  assert.equal(await attention.alert('Notice','synthetic','crashed'),false);
+  assert.equal(sends,0);
+  const status=attentionStatus(fixture.db,'fixture-approved');
+  assert.equal(status.state,'unresolved');
+  assert.equal(status.reason,'send_unconfirmed');
 });

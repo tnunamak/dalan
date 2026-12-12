@@ -5667,8 +5667,9 @@ export class Store {
       LEFT JOIN start_deadlines s ON c.claim_id=s.claim_id
       WHERE c.worker=? AND c.state='active' AND a.status='claimed' AND a.cancelled_at IS NULL`).all(worker)
       .filter(claim=>!this.leaseExpired(claim)&&(capacity.scope!=='principal'||claim.lane_key===capacity.principal));
-    // A job with no workspace can never show a start; its lane is held, so it does not keep the pickup clock running.
-    return active.length>=capacity.lane_capacity&&active.every(claim=>claim.started_at||claim.observable===0);
+    // A job with no workspace can never show a start, and a claim made before start deadlines existed has no row: either way
+    // its lane is held, so it does not keep the pickup clock running.
+    return active.length>=capacity.lane_capacity&&active.every(claim=>claim.started_at||claim.observable!==1);
   }
   updatePickupClock(worker,at=this.stamp()) {
     if(!this.db.prepare('SELECT 1 FROM pickup_deadlines WHERE worker=? AND closed_at IS NULL LIMIT 1').get(worker))return;
@@ -5684,6 +5685,7 @@ export class Store {
     return this.db.prepare(`SELECT wake_id id,request_id,worker,opened_at,bound_ms,paused_ms,paused_since,
       CASE WHEN lapsed_at IS NULL THEN 'open' ELSE 'overdue' END state
       FROM pickup_deadlines WHERE closed_at IS NULL ORDER BY opened_at,id LIMIT 100`).all()
+      .filter((eligible=>row=>!this.pickupDeadlineClosure(row,eligible))(this.deadlineEligibility()))
       .map(({paused_ms,paused_since,...row})=>({...row,age_ms:pickupAge({opened_at:row.opened_at,paused_ms,paused_since},this.nowMs())}));
   }
   eventResult(subscriptionId,status) { this.db.prepare('UPDATE subscriptions SET last_event_2xx_at=CASE WHEN ? BETWEEN 200 AND 299 THEN ? ELSE last_event_2xx_at END,auth_failures=CASE WHEN ? IN (401,403) THEN auth_failures+1 ELSE 0 END WHERE id=?').run(status,this.stamp(),status,subscriptionId); }

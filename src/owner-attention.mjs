@@ -9,9 +9,11 @@ const retryable=new Set(['no_owner_thread','t3_unavailable','not_accepted']);
 export function attentionStatus(db,threadId,available=true) {
   const items=db?.prepare(`SELECT value FROM bridge_state WHERE key GLOB 'attention:receipt:*'
     ORDER BY json_extract(value,'$.at') DESC,key LIMIT 20`).all().map(row=>JSON.parse(row.value))??[];
-  const unresolved=db?.prepare(`SELECT value FROM bridge_state WHERE key GLOB 'attention:receipt:*' AND json_extract(value,'$.state')='unresolved'
+  // A reservation still 'logged' means the bridge stopped before it learned whether the send landed: unresolved, not retried.
+  const unresolved=db?.prepare(`SELECT value FROM bridge_state WHERE key GLOB 'attention:receipt:*' AND json_extract(value,'$.state') IN ('unresolved','logged')
     ORDER BY json_extract(value,'$.at') DESC,key LIMIT 1`).get();
-  const statusItem=unresolved?JSON.parse(unresolved.value):items[0];
+  const stuck=unresolved&&JSON.parse(unresolved.value);
+  const statusItem=stuck?(stuck.state==='logged'?{...stuck,state:'unresolved',reason:'send_unconfirmed'}:stuck):items[0];
   return {channel:threadId?'t3':'none',state:!threadId||!available?'unresolved':statusItem?.state??'ready',
     reason:!threadId?'no_owner_thread':!available?'t3_unavailable':statusItem?.reason??null,items};
 }
