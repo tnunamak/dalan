@@ -16,9 +16,11 @@ const env={...process.env,HOME:home,DOT_BRIDGE_PORT:'0',DOT_BRIDGE_ALLOW_INSECUR
 Object.assign(process.env,env);
 const {admitImplementation}=await import('../src/check-readiness.mjs');
 const {prepareGithubRepo}=await import('../src/projects.mjs');
+const {reasonsFromError}=await import('../src/work-order.mjs');
+// A host build reads the whole repository; probes of check prerequisites use that scope.
 const probe=a=>{
   prepareGithubRepo(a.inputs[0],{worker:'dot'});
-  return admitImplementation(a,{worker:'dot'});
+  return admitImplementation({...a,scope_paths:['.']},{worker:'dot'});
 };
 const owner='check-readiness-owner';
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
@@ -59,6 +61,18 @@ try {
   assert.equal(refused.code,400,JSON.stringify(refused));
   assert.match(refused.body.error,/capability_not_available: host_execution.*(?:resource_limits_unavailable|no host executor on darwin)/);
   assert.equal(rows(host.request_id),0);
+  // A host build whose scope hides part of the repository could run no check, so it is refused before any repository work,
+  // with the two ways forward named. A directory narrows it the same way as a file list.
+  for(const scope_paths of [['src/a.js'],['src'],['src/a.js','tests']]) {
+    let thrown=null;
+    try { admitImplementation(task(good,{scope_paths}),{worker:'dot'}); } catch(error) { thrown=error; }
+    assert.match(thrown?.message??'',/^BLOCKED: no check can run: scope_paths \(/,JSON.stringify(scope_paths));
+    const [reason]=reasonsFromError(thrown);
+    assert.equal(reason.code,'host_checks_unrunnable');assert.equal(reason.verdict,'clarify');assert.equal(reason.field,'scope_paths');
+    assert.match(reason.message,new RegExp(scope_paths.join(', ').replace('.','\\.')));
+    assert.match(reason.fix,/scope_paths to \["\."\]/);assert.match(reason.fix,/--execution worker/);
+  }
+  assert.deepEqual(admitImplementation(task(good),{worker:'dot',execution:'worker'}).probed,[],'a worker-run build with a narrow scope is unaffected');
   const passing=task(good);
   const admitted=await submit(passing);assert.equal(admitted.code,200,JSON.stringify(admitted));
   assert.equal(rows(passing.request_id),1);
