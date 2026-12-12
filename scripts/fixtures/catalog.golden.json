@@ -489,7 +489,7 @@
    },
    {
     "name": "notify_owner",
-    "description": "Send a short notification to the owner through the configured owner thread.",
+    "description": "Send a short notification to the owner through the configured ntfy alert path.",
     "inputSchema": {
      "type": "object",
      "properties": {
