@@ -52,6 +52,7 @@ A fresh shell with no session ID lists receipts across this bridge home. A resum
 |---|---|
 | `dalan claims [--json]` | Requires the operator key. See [Claims and leases](operations.md#claims-and-leases) for the active-claim details. |
 | `dalan admission-accuracy --json [--worker W] [--since T]` | Run on the bridge host. See [Admission accuracy](operations.md#admission-accuracy) for the cohort and evidence rules. |
+| `dalan rejections [--since RFC3339] [--log PATH] [--json]` | Summarizes refused submits by reason class against accepted submits in the same window; the default window is the last 24 hours. |
 
 <a id="callback-patterns"></a>
 
