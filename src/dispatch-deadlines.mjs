@@ -41,7 +41,7 @@ function pickupAge(row,now) {
 export class DispatchDeadlines {
   constructor(db) { this.db=db; }
   wake({worker,jobs,capacity,wakeId,at,bound}) {
-    if(capacity.state!=='unknown'&&!(capacity.free_lanes>0)) return;
+    if(capacity.state!=='known'||!(capacity.free_lanes>0)) return;
     const open=this.db.prepare(`INSERT INTO pickup_deadlines(request_id,worker,wake_id,capacity_state,opened_at,bound_ms)
       VALUES(?,?,?,?,?,?) ON CONFLICT(request_id) WHERE closed_at IS NULL DO NOTHING`);
     for(const job of jobs) open.run(job.request_id,worker,wakeId,capacity.state,at,bound);

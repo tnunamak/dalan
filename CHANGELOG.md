@@ -11,6 +11,7 @@ This file lists user-visible changes, newest first. Check the section for your t
 - With `fair_requeue` on, `dalan status` still measures the oldest queued age from the job's submit time and names that job; the requeue time only orders the queue.
 - A worker can take one job without hiding the rest of the queue. Dalan tracks pickup for each waiting job and start for each claim; a poll or progress note does not substitute for either.
 - Attention and worker notices go to the configured owner thread. Status and doctor show unresolved sends instead of treating a log line as delivery. ntfy still supports basic authentication for separate paging.
+- The bridge database moves to schema 82. To roll back, restore a backup taken before this upgrade; an older binary cannot use the upgraded database.
 
 ## 0.9.68
 
