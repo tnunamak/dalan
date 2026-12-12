@@ -17,6 +17,8 @@ Fresh homes use Dalan directories; existing installations retain their populated
 `dalan recent-jobs` lists this home's recent jobs with their request IDs.
 Run `dalan recent-jobs --filter notes --limit 10` or call the local `dalan_jobs` tool. It lists jobs whose private receipts are available to the same bridge home, not general bridge history. It returns request IDs, state, worker, creation time and a redacted one-line preview. Use the exact request ID separately with `dalan get` or, if authorized to stop that job, `dalan cancel`.
 
+`dalan audit` shows the audit trail.
+
 ## Stable read interface
 
 Local operator tools should use `dalan jobs --json` and `dalan events --json` instead of opening `bridge.db`. The JSON documented here is a stable interface. The database, its tables, columns and schema version are private implementation details. These commands open the selected home's database read-only; they do not migrate it, create a missing store, mark results read, or change jobs. Use the CLI version installed with the service and set `DALAN_HOME` when selecting another home. This is local operator access to all jobs in that home, not a remote authorization boundary.
@@ -33,6 +35,8 @@ Both responses carry `schema_version: 1`, an array (`jobs` or `events`), and `ne
 Jobs support exact `--worker` (the assigned target), `--status`, `--kind` (task kind), and `--source` filters. Filters combine with AND. Status is `queued`, `claimed`, `finished`, or `cancelled`. Source is `agent`, `drainer`, `fix-loop`, or `unknown`. Kind is `build`, `review`, `fix-loop`, or a task kind already recorded in this home's store. Historical fix-loop metadata spellings are normalized as in other Dalan metadata output. Events support exact `--worker` and `--type` filters; the allowed types are listed under **Lifecycle events** below. Both commands accept any worker name (a name with no matches returns an empty page). Invalid enum filters print the allowed values, and a cursor for another schema version names both versions. Unknown options, missing values, invalid filters, times, limits or cursors fail with exit 1 and a JSON error on stderr carrying `schema_version: 1`; stdout remains empty. These verbs print JSON even without `--json`.
 
 ### Admission accuracy
+
+Use `dalan forecast` to preview a job's admission without queuing it.
 
 Run `dalan admission-accuracy --json [--worker W] [--since T]` on the bridge host. It reads retained data without changing jobs or retrieving results. The default is seven days by assignment creation; use `--since all` for the retained history. The response gives one cohort size and one outcome per admission, not per claim or retry.
 
