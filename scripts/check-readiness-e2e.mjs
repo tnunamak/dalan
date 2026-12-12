@@ -16,7 +16,8 @@ const env={...process.env,HOME:home,DOT_BRIDGE_PORT:'0',DOT_BRIDGE_ALLOW_INSECUR
 Object.assign(process.env,env);
 const {admitImplementation}=await import('../src/check-readiness.mjs');
 const {prepareGithubRepo}=await import('../src/projects.mjs');
-const {reasonsFromError}=await import('../src/work-order.mjs');
+const {compileWorkOrder,reasonsFromError}=await import('../src/work-order.mjs');
+const {requesterErrorFields}=await import('../src/requester-advice.mjs');
 // A host build reads the whole repository; probes of check prerequisites use that scope.
 const probe=a=>{
   prepareGithubRepo(a.inputs[0],{worker:'dot'});
@@ -72,11 +73,35 @@ try {
     assert.match(reason.message,new RegExp(scope_paths.join(', ').replace('.','\\.')));
     assert.match(reason.fix,/scope_paths to \["\."\]/);assert.match(reason.fix,/--execution worker/);
   }
+  // The running fixture has no host executor and the HTTP case above must stay refused.
+  // Isolate the next gate by passing a validated synthetic order through the same compiler used by submit.
+  const scope_paths=['src/a.js','src/b.js','src/c.js','src/d.js','src/e.js','src/f.js','src/g.js'];
+  const narrow=task(good,{scope_paths});
+  const decision=await compileWorkOrder({assignment:narrow,execution:'host'},{
+    render:a=>a, validate:async a=>a, kind:()=> 'implementation',
+    admitExecution:()=>{},
+    admitReadiness:(a,request)=>admitImplementation(a,{worker:'dot',execution:request.execution}),
+    state:()=>assert.fail('an untestable build must not reach queue admission'),
+  });
+  assert.equal(decision.verdict,'clarify');
+  const [reason]=decision.reasons;
+  assert.equal(reason.code,'host_checks_unrunnable');
+  assert.match(reason.message,/scope_paths \(src\/a\.js, src\/b\.js, src\/c\.js; 4 more\)/);
+  assert.doesNotMatch(reason.message,/src\/[d-g]\.js/);
+  assert.match(reason.fix,/--execution worker/);
+  assert.match(reason.fix,/--execution none/);
+  const requester=requesterErrorFields({kind:'http',http_status:400,request_certainty:'declined',
+    verdict:decision.verdict,reasons:decision.reasons},{mutationSent:true});
+  assert.equal(requester.request_certainty,'declined');
+  assert.equal(requester.cause_code,'host_checks_unrunnable');
+  assert.equal(requester.requester_advice[0].fix,reason.fix);
+  assert.equal(rows(narrow.request_id),0);
   assert.deepEqual(admitImplementation(task(good),{worker:'dot',execution:'worker'}).probed,[],'a worker-run build with a narrow scope is unaffected');
   const passing=task(good);
   const admitted=await submit(passing);assert.equal(admitted.code,200,JSON.stringify(admitted));
   assert.equal(rows(passing.request_id),1);
   assert.deepEqual(admitted.body.check_readiness.probed,[]);
+  assert.ok(admitted.body.check_readiness.skipped.some(({reason})=>reason.includes('execution=none')));
   assert.deepEqual(probe(passing).probed,['default']);
   assert.deepEqual(admitted.body.check_readiness.warnings,[]);
   assert.equal((await submit(passing)).code,200,'retry of a stored request is admitted again');
@@ -102,7 +127,9 @@ try {
   const warned=await submit(task(nonDefault));assert.equal(warned.code,200,JSON.stringify(warned));assert.match(probe(task(nonDefault)).warnings[0],/^extra: binary definitely-missing-binary-xyz/);
 
   // Read-only scope never probes.
-  const readOnly=await submit(task(missingBinary,{execution_scope:'read-only'}));assert.equal(readOnly.code,200,JSON.stringify(readOnly));assert.equal(readOnly.body.check_readiness,undefined);
+  const narrowRead=task(missingBinary,{execution_scope:'read-only',scope_paths:['src']});
+  const readOnly=await submit(narrowRead);assert.equal(readOnly.code,200,JSON.stringify(readOnly));assert.equal(readOnly.body.check_readiness,undefined);
+  assert.equal(rows(narrowRead.request_id),1);
 
   // Regression-test rule.
   const ask={expected_output:'A patch with a regression test'};
