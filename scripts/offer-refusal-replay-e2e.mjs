@@ -46,6 +46,7 @@ try {
     service.stdout.on('data', b => { output += b; if (output.includes('MCP listening')) resolve(true); });
     service.stderr.on('data', b => output += b);
     service.once('exit', () => resolve(false));
+    setTimeout(() => resolve(false), 60000).unref();
   });
   assert(ready, output || 'server did not start');
 

@@ -99,3 +99,13 @@ test('a job with no single pinned repository is refused with a named reason the 
   assert.equal(fields.cause_code, 'missing_inputs');
   assert.notEqual(fields.error, 'No supported refusal detail was returned.');
 });
+
+test('only the plain read-only shape loses scope_paths; other read-only jobs and unknown kinds keep the whole repository, and a malformed scope is left to the bridge', async () => {
+  const fill = async assignment => (await completeRequest({ repo: 'o/r', base: SHA, assignment: { inputs: [], ...assignment } }, { resolve })).args.assignment;
+  assert.equal((await fill({ execution_scope: 'read-only' })).scope_paths, undefined);
+  assert.deepEqual((await fill({ execution_scope: 'read-only', read_paths: ['docs'] })).scope_paths, ['.']);
+  assert.deepEqual((await fill({ execution_scope: 'read-only', output_paths: ['notes.md'] })).scope_paths, ['.']);
+  assert.deepEqual((await fill({ execution_scope: 'read-only', protocol: 'x' })).scope_paths, ['.']);
+  assert.deepEqual((await fill({})).scope_paths, ['.']);
+  assert.equal((await fill({ execution_scope: 'read-only', scope_paths: 'src' })).scope_paths, 'src');
+});

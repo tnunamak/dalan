@@ -37,6 +37,12 @@ export async function resolveGithubCommit(repo, ref) {
 }
 
 // Returns {args, filled}. args is a new object; filled names each default used.
+// Mirrors the bridge's rule for a read-only job with no scope_paths (src/submission-policy.mjs omittedPinnedReadScope).
+function bridgeWidensReadOnly(a) {
+  const inputs = Array.isArray(a.inputs) ? a.inputs : [];
+  return a.execution_scope === 'read-only' && a.read_paths === undefined && a.read_list === undefined && a.scope_text === undefined &&
+    a.protocol === undefined && !(Array.isArray(a.output_paths) && a.output_paths.length) && inputs.length <= 1 && inputs[0]?.input_patch === undefined;
+}
 export async function completeRequest(args, { resolve = resolveGithubCommit } = {}) {
   const filled = [];
   const out = { ...args, assignment: args.assignment === undefined ? undefined : { ...args.assignment } };
@@ -61,9 +67,11 @@ export async function completeRequest(args, { resolve = resolveGithubCommit } = 
   // A build gets the whole repository; its secret files are withheld by the bridge. A read-only job leaves scope_paths out,
   // which the bridge reads as the whole repository minus secret files: an explicit "." would instead refuse any repository
   // that holds one (an .env.example is enough), as plain `dalan submit` does for the same shape.
-  if (a && pinned && !attached && (!Array.isArray(a.scope_paths) || !a.scope_paths.length)) {
-    if (a.execution_scope === 'implementation') a.scope_paths = ['.'];
-    else delete a.scope_paths;
+  // Only the plain read-only shape the bridge widens itself loses scope_paths; any other read-only job (read lists, a protocol,
+  // outputs, a patch, several inputs) keeps the explicit "." it always got. A scope_paths that is not a list is left for the bridge to refuse.
+  if (a && pinned && !attached && (a.scope_paths === undefined || Array.isArray(a.scope_paths) && !a.scope_paths.length)) {
+    if (bridgeWidensReadOnly(a)) delete a.scope_paths;
+    else a.scope_paths = ['.'];
     filled.push('scope_paths: whole repository (secret files stay withheld)');
   }
   if (a && pinned && a.execution_scope === 'implementation' && out.execution === undefined) {
