@@ -9,6 +9,7 @@ import { LentError, ENV_NAME, RESOURCE_NAME, maskBuffer, readMasked, maxSecretBy
 import { TERMINAL } from './lent-run.mjs';
 import { validRepo, validSha } from './lent-source.mjs';
 import { redactOutput } from './redaction.mjs';
+import { createLentSnapshotHandler, snapshotSchema } from './lent-snapshot.mjs';
 
 export const FOLLOW = Object.freeze({ chunkBytes: 16384, replyBytes: 30000, maxWaitMs: 12000, maxFiles: 200, maxGrepLines: 200, grepMs: 2000, grepFileBytes: 64 * 1024 ** 2 });
 const sha256 = value => createHash('sha256').update(value).digest('hex');
@@ -16,6 +17,7 @@ const PARAM_TYPES = new Set(['string', 'integer', 'number', 'boolean']);
 const CHECKOUT = /^[a-z][a-z0-9_]{0,15}$/;
 export const RUN_ID = /^[a-f0-9]{16}$/;
 export const ATTACH_DAYS = 30;
+const attachedKind = kind => kind === 'command' || kind === 'snapshot_read';
 const asRegistryError = error => error instanceof LentError ? new RegistryError(error.code, error.message) : error;
 
 // ---- reading bytes ---------------------------------------------------------------------------------------------------------
@@ -299,6 +301,7 @@ export function createLentTools({ store, lent, environments, source, claimSource
   }
 
   const handlers = {
+    snapshot_read: createLentSnapshotHandler({ store }),
     command: {
       effectClass: 'write', scopedWrite: true, commandHandler: true,
       configKeys: ['environment', 'checkouts', 'argv', 'resources', 'wall_ms', 'requireIdempotencyKey', 'attached_request'],
@@ -338,17 +341,23 @@ export function createLentTools({ store, lent, environments, source, claimSource
     if (typeof worker !== 'string') throw new LentError('invalid_tool', 'a job with attached tools must name its worker (--worker NAME)');
     const seen = new Set(), prepared = [];
     for (const raw of tools) {
-      if (!raw || typeof raw !== 'object' || raw.handler?.kind !== 'command') throw new LentError('invalid_tool', 'an attached tool must have handler.kind "command"');
-      if (!await lent.systemd.available()) throw new LentError('systemd_unavailable', 'this computer has no user systemd manager, so it cannot run lent commands');
-      const spec = { ...raw, handler: { ...raw.handler, attached_request: requestId } };
+      if (!raw || typeof raw !== 'object' || !attachedKind(raw.handler?.kind))
+        throw new LentError('invalid_tool', 'an attached tool must have handler.kind "command" or "snapshot_read"');
+      const command = raw.handler.kind === 'command';
+      if (command && !await lent.systemd.available()) throw new LentError('systemd_unavailable', 'this computer has no user systemd manager, so it cannot run lent commands');
+      if (!command && raw.inputSchema !== undefined) throw new LentError('invalid_tool', 'omit inputSchema for snapshots; the bridge supplies it');
+      const spec = { ...raw, ...(!command ? { inputSchema: snapshotSchema } : {}),
+        handler: { ...raw.handler, attached_request: requestId } };
       if (seen.has(spec.name)) throw new LentError('invalid_tool', `tool "${String(spec.name).slice(0, 40)}" is attached twice`);
       seen.add(spec.name);
-      const env = spec.handler.environment ?? 'default';
-      if (!environments.hasEnvironment(env)) throw new LentError('environment_unknown', `environment "${String(env).slice(0, 40)}" is not defined by the owner (lent-exec.json)`);
-      for (const resource of spec.handler.resources ?? []) if (!environments.hasResource(resource)) throw new LentError('resource_unknown', `resource "${String(resource).slice(0, 40)}" is not defined by the owner (lent-exec.json)`);
+      if (command) {
+        const env = spec.handler.environment ?? 'default';
+        if (!environments.hasEnvironment(env)) throw new LentError('environment_unknown', `environment "${String(env).slice(0, 40)}" is not defined by the owner (lent-exec.json)`);
+        for (const resource of spec.handler.resources ?? []) if (!environments.hasResource(resource)) throw new LentError('resource_unknown', `resource "${String(resource).slice(0, 40)}" is not defined by the owner (lent-exec.json)`);
+      }
       const existing = registry.getTool(spec.name);
-      if (existing && !(existing.handler.kind === 'command' && existing.handler.attached_request === requestId)) {
-        const other = existing.handler.kind === 'command' ? existing.handler.attached_request : null;
+      if (existing && !(attachedKind(existing.handler.kind) && existing.handler.attached_request === requestId)) {
+        const other = attachedKind(existing.handler.kind) ? existing.handler.attached_request : null;
         let live = false;
         try { const row = other ? store.get(other) : null; live = !!row && ['queued', 'claimed', 'running', 'pending'].includes(row.status) && !row.cancelled_at; } catch { live = false; }
         if (!other || live) throw new LentError('tool_name_in_use', `a tool named "${spec.name}" is already registered${other ? ' for a job still in progress' : ''}; choose another name`);
@@ -383,11 +392,11 @@ export function createLentTools({ store, lent, environments, source, claimSource
     for (const spec of prepared) {
       const existing = registry.getTool(spec.name);
       if (existing) {
-        if (existing.handler.kind === 'command' && existing.handler.attached_request === requestId) {
+        if (attachedKind(existing.handler.kind) && existing.handler.attached_request === requestId) {
           if (existing.schema_hash !== registry.prepare(spec, { allowExisting: true }).hash) throw new LentError('attach_conflict', `tool "${spec.name}" is already attached to this job with a different definition`);
           done.push(spec.name); continue;
         }
-        const other = existing.handler.kind === 'command' ? existing.handler.attached_request : null;
+        const other = attachedKind(existing.handler.kind) ? existing.handler.attached_request : null;
         let live = false;
         try { const row = other ? store.get(other) : null; live = !!row && ['queued', 'claimed', 'running', 'pending'].includes(row.status) && !row.cancelled_at; } catch { live = false; }
         if (!other || live) throw new LentError('tool_name_in_use', `a tool named "${spec.name}" is already registered${other ? ' for a job still in progress' : ''}; choose another name`);
@@ -397,7 +406,7 @@ export function createLentTools({ store, lent, environments, source, claimSource
       registry.grant(spec.name, worker, { request_id: requestId, expires_at });
       done.push(spec.name);
     }
-    for (const verb of verbs) {
+    for (const verb of prepared.some(spec => spec.handler.kind === 'command') ? verbs : []) {
       if (!registry.getTool(verb.name)) registry.register(verb);
       registry.grant(verb.name, worker);
     }
@@ -412,7 +421,7 @@ export function createLentTools({ store, lent, environments, source, claimSource
     for (const row of db.prepare("SELECT name,handler FROM registered_tools WHERE handler LIKE '%attached_request%'").all()) {
       try {
         const handler = JSON.parse(row.handler);
-        if (handler.kind !== 'command' || !handler.attached_request) continue;
+        if (!attachedKind(handler.kind) || !handler.attached_request) continue;
         if (requestId !== undefined && handler.attached_request !== requestId) continue;
         if (!exists(handler.attached_request)) registry.remove(row.name);
       } catch (error) { if (requestId !== undefined) throw error; /* a startup sweep skips a damaged row */ }
@@ -422,10 +431,16 @@ export function createLentTools({ store, lent, environments, source, claimSource
   function attachedNames(requestId) {
     // Read as text and parse in JavaScript: one damaged registry row must never break a claim.
     const names = [];
+    let command = false;
     for (const row of db.prepare("SELECT name,handler FROM registered_tools WHERE enabled=1 AND handler LIKE '%attached_request%' ORDER BY name").all()) {
-      try { const handler = JSON.parse(row.handler); if (handler.kind === 'command' && handler.attached_request === requestId) names.push(row.name); } catch { /* not ours */ }
+      try {
+        const handler = JSON.parse(row.handler);
+        if (!attachedKind(handler.kind) || handler.attached_request !== requestId) continue;
+        names.push(row.name);
+        command ||= handler.kind === 'command';
+      } catch { /* not ours */ }
     }
-    return names.length ? [...names, ...verbs.map(v => v.name)] : [];
+    return command ? [...names, ...verbs.map(v => v.name)] : names;
   }
   return { handlers, verbs, follow, files, owner, runsFor, prepareAttach, commitAttach, dropOrphans, attachedNames, view, secretsFor };
 }

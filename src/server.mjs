@@ -573,7 +573,7 @@ function withAvailableChecks(response,workerSurface=false,worker='dot',subject=n
   const pinReadiness=response.report?{}:workerCheckReadiness(response.assignment,execution);
   const attached=workerSurface?lentTools.attachedNames(response.request_id):[];
   const lentRunList=lentTools.runsFor(response.request_id,{masked:workerSurface});
-  const lentFields={...(attached.length?{available_tools:attached,tool_guidance:'This job has command tools attached by its sender. They are listed by list_tools; call one with call_tool_write, then follow the run with run_follow (call_tool_read) and read its files with run_files. A run keeps going if your turn ends.'}:{}),...(lentRunList.length?{runs:lentRunList}:{})};
+  const lentFields={...(attached.length?{available_tools:attached,tool_guidance:'Discover the attached tools and their classes with list_tools. Use call_tool_read with the current claim_id for snapshots (no idempotency_key). Use call_tool_write for commands; then use run_follow and run_files. A started command keeps going if your turn ends.'}:{}),...(lentRunList.length?{runs:lentRunList}:{})};
   const enriched={...response,...questionGuidance,...pinReadiness,...lentFields,artifacts,checks,...(blocker?{queue_blocker:blocker}:{}),...(checks.some(c=>c.evidence)?{not_identified:NOT_IDENTIFIED}:{})};
   if(!workspaceEnabled||(response.assignment?.execution_scope!=='implementation'&&!(execution==='host'&&isFilteredHostRead(response.assignment)))) return enriched;
   if(workerSurface&&workspaceAllowed===null) {
