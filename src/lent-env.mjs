@@ -76,7 +76,7 @@ export function createLentEnvironments({ file, home = os.userInfo().homedir } = 
     return parseDotenv(fs.readFileSync(path, 'utf8'));
   };
   function environment(name = 'default') {
-    const { environments, text } = load();
+    const { environments } = load();
     const spec = environments[name] ?? (name === 'default' ? {} : null);
     if (!spec) throw new LentError('environment_unknown', `environment "${String(name).slice(0, 40)}" is not defined by the owner`);
     const secrets = {};
@@ -90,7 +90,8 @@ export function createLentEnvironments({ file, home = os.userInfo().homedir } = 
     };
     const limits = { ...DEFAULT_LIMITS, ...(spec.limits ?? {}) };
     const secretValues = Object.values(secrets).filter(v => Buffer.byteLength(v) >= SECRET_MIN_BYTES);
-    const version = createHash('sha256').update(JSON.stringify([name, text, Object.entries(secrets).sort()])).digest('hex').slice(0, 16);
+    // Per environment: editing another environment or the resource list does not change this one's version; rotating its own secrets does.
+    const version = createHash('sha256').update(JSON.stringify([name, spec, Object.entries(secrets).sort()])).digest('hex').slice(0, 16);
     return { name, version, env, limits, secretValues };
   }
   const hasEnvironment = name => { try { const { environments } = load(); return name === 'default' || Object.hasOwn(environments, name); } catch { return false; } };

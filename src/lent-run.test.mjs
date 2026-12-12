@@ -231,3 +231,27 @@ test('the exit record alone does not free the run: while the unit is still activ
     await terminal(lent, run_id);
   } finally { f.cleanup(); }
 });
+
+test('a claim that changes during preparation is judged again at the launch boundary', { skip }, async () => {
+  const f = fixture();
+  try {
+    let current = true;
+    const lent = createLentRuns({ store: { db: f.db }, root: f.root, environments: createLentEnvironments({}), systemd, reconcileMs: 200,
+      source: { record: x => x, materialize: async (_f, dest) => { fs.mkdirSync(dest, { recursive: true }); current = false; } } });
+    const { run_id } = begin(lent, { sources: { s: { kind: 'claim' } }, stillCurrent: () => current, argv: [nodeBin, '-e', '0'] });
+    const r = await terminal(lent, run_id);
+    assert.equal(r.state, 'failed'); assert.equal(r.cause, 'source_changed');
+    assert.equal((await systemd.show(systemd.unitName(run_id)))?.LoadState ?? 'not-found', 'not-found');
+  } finally { f.cleanup(); }
+});
+
+test('a cancel marker on a unit that becomes observable later is acted on by reconcile', { skip }, async () => {
+  const f = fixture(), lent = f.make();
+  try {
+    const { run_id } = begin(lent, { argv: [nodeBin, '-e', 'setTimeout(()=>{},60000)'] });
+    await until(lent, run_id, r => r.state === 'working');
+    f.db.prepare("UPDATE lent_runs SET cancel_requested_at=? WHERE id=?").run(new Date().toISOString(), run_id); // a cancel whose stop never reached the unit
+    const r = await terminal(lent, run_id);
+    assert.equal(r.state, 'cancelled');
+  } finally { f.cleanup(); }
+});

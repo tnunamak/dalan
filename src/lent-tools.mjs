@@ -73,8 +73,14 @@ const tailText = (file, lines, secrets) => {
 export function createLentTools({ store, lent, environments, source, claimSource, now = () => Date.now(), log = () => {} }) {
   const db = store.db;
   // Fail closed: if the environment cannot be read, its secrets cannot be masked, so nothing is returned.
-  const secretsFor = r => {
-    try { return environments.environment(r.env_name).secretValues; }
+  // A run's output is masked with the environment version it ran under. After that environment's secrets rotate, a worker read is refused
+  // (the old values are no longer known); the owner's own view uses what is current.
+  const secretsFor = (r, { owner = false } = {}) => {
+    try {
+      const env = environments.environment(r.env_name);
+      if (!owner && r.env_version && env.version !== r.env_version) throw new Error('rotated');
+      return env.secretValues;
+    }
     catch { throw new RegistryError('redaction_unavailable', 'the run\'s environment cannot be read, so its output cannot be masked; ask the owner to restore lent-exec.json'); }
   };
   const logOf = r => path.join(r.dir, 'out.log');
@@ -92,9 +98,9 @@ export function createLentTools({ store, lent, environments, source, claimSource
   };
 
   // ---- run_follow ----------------------------------------------------------------------------------------------------------
-  async function follow(r, { offset = 0, wait_ms = 0, tail_lines } = {}) {
+  async function follow(r, { offset = 0, wait_ms = 0, tail_lines } = {}, { owner = false } = {}) {
     const wait = Math.min(wait_ms, FOLLOW.maxWaitMs), deadline = now() + wait;
-    const secrets = secretsFor(r);
+    const secrets = secretsFor(r, { owner });
     for (;;) {
       r = await lent.reconcile(r.id) ?? r;
       const size = fs.existsSync(logOf(r)) ? fs.statSync(logOf(r)).size : 0;
@@ -140,12 +146,20 @@ export function createLentTools({ store, lent, environments, source, claimSource
     walk('');
     return { files };
   }
-  function grepFile(r, file, pattern, cursor) {
+  function grepFile(r, file, pattern, cursor, pinned, owner) {
     let regex;
     try { if (pattern.length > 200) throw new Error('long'); regex = new RegExp(pattern); } catch { throw new RegistryError('invalid_arguments', 'grep must be a regular expression of at most 200 characters'); }
-    const size = fs.statSync(file).size;
-    if (size > FOLLOW.grepFileBytes) throw new RegistryError('too_large', 'file is too large to search; read it in chunks');
-    const lines = maskBuffer(fs.readFileSync(file), secretsFor(r)).toString('utf8').split('\n');
+    // One descriptor, opened without following a link and checked against the file that was validated, serves the whole search.
+    let content;
+    const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+    try {
+      const stat = fs.fstatSync(fd);
+      if (!stat.isFile() || stat.ino !== pinned) throw new RegistryError('invalid_path', 'the file changed while it was being opened');
+      if (stat.size > FOLLOW.grepFileBytes) throw new RegistryError('too_large', 'file is too large to search; read it in chunks');
+      content = Buffer.alloc(stat.size);
+      fs.readSync(fd, content, 0, stat.size, 0);
+    } finally { fs.closeSync(fd); }
+    const lines = maskBuffer(content, secretsFor(r, { owner })).toString('utf8').split('\n');
     const end = now() + FOLLOW.grepMs, matches = [];
     let at = cursor ?? 0, next = null, bytes = 0;
     for (; at < lines.length; at++) {
@@ -158,15 +172,15 @@ export function createLentTools({ store, lent, environments, source, claimSource
     }
     return { matches, next_cursor: next, total_lines: lines.length };
   }
-  function files(r, { path: rel, offset = 0, length, grep, cursor } = {}) {
+  function files(r, { path: rel, offset = 0, length, grep, cursor } = {}, { owner = false } = {}) {
     const head = view(r);
     if (rel === undefined) return { ...head, ...listFiles(r) };
     if (r.purged_at) throw new RegistryError('purged', 'the files of this run were purged; its manifest remains');
     const file = resolveOut(r, rel);
     const pinned = fs.lstatSync(file).ino;
-    if (grep !== undefined) return { ...head, path: rel, ...grepFile(r, file, grep, cursor) };
+    if (grep !== undefined) return { ...head, path: rel, ...grepFile(r, file, grep, cursor, pinned, owner) };
     const reply = text => ({ ...head, path: rel, next_offset: 0, size: 0, chunk: text });
-    const got = readChunk(file, offset, secretsFor(r), reply, { maxBytes: Math.min(length ?? FOLLOW.chunkBytes, FOLLOW.chunkBytes), ino: pinned });
+    const got = readChunk(file, offset, secretsFor(r, { owner }), reply, { maxBytes: Math.min(length ?? FOLLOW.chunkBytes, FOLLOW.chunkBytes), ino: pinned });
     return { ...head, path: rel, size: got.size, next_offset: got.next, chunk: redactOutput(got.text), eof: got.next >= got.size };
   }
 
@@ -175,8 +189,8 @@ export function createLentTools({ store, lent, environments, source, claimSource
   const owner = {
     list: () => ({ runs: db.prepare('SELECT * FROM lent_runs ORDER BY created_at DESC LIMIT 50').all().map(r => ({ ...view(r), worker: r.worker, request_id: r.request_id })) }),
     get: id => { const r = ownRun(undefined, id); return { ...view(r), worker: r.worker, request_id: r.request_id, environment: r.env_name, unit: r.unit, sources: JSON.parse(r.sources), manifest: manifestOf(r) }; },
-    tail: (id, args) => follow(ownRun(undefined, id), args),
-    files: (id, args) => files(ownRun(undefined, id), args),
+    tail: (id, args) => follow(ownRun(undefined, id), args, { owner: true }),
+    files: (id, args) => files(ownRun(undefined, id), args, { owner: true }),
     cancel: async id => view(await lent.cancel(id)),
     purge: () => ({ purged: lent.purge({ force: true }) }),
   };
@@ -305,7 +319,7 @@ export function createLentTools({ store, lent, environments, source, claimSource
 
   // ---- attach ----------------------------------------------------------------------------------------------------------------
   // Everything that can be refused is refused here, before the job is stored. Returns the specs to register once it is.
-  async function prepareAttach(registry, tools, { requestId, worker }) {
+  async function prepareAttach(registry, tools, { requestId, worker, exists = false }) {
     if (!Array.isArray(tools) || !tools.length || tools.length > 4) throw new LentError('invalid_tool', 'tools must be a list of 1 to 4 tool definitions');
     if (typeof worker !== 'string') throw new LentError('invalid_tool', 'a job with attached tools must name its worker (--worker NAME)');
     const seen = new Set(), prepared = [];
@@ -324,6 +338,12 @@ export function createLentTools({ store, lent, environments, source, claimSource
         let live = false;
         try { const row = other ? store.get(other) : null; live = !!row && ['queued', 'claimed', 'running', 'pending'].includes(row.status) && !row.cancelled_at; } catch { live = false; }
         if (!other || live) throw new LentError('tool_name_in_use', `a tool named "${spec.name}" is already registered${other ? ' for a job still in progress' : ''}; choose another name`);
+      }
+      // A job that already exists can be retried with the same tools, never given new or different ones.
+      if (exists) {
+        const held = registry.getTool(spec.name);
+        if (!held || held.handler.attached_request !== requestId || held.schema_hash !== registry.prepare(spec, { allowExisting: true }).hash)
+          throw new LentError('attach_after_submit', `tool "${String(spec.name).slice(0, 40)}" cannot be attached to a job that already exists; submit a new job`);
       }
       try { registry.prepare(spec, { allowExisting: true }); } catch (error) { throw error instanceof RegistryError ? new LentError(error.code, error.message) : error; }
       prepared.push(spec);

@@ -2560,7 +2560,7 @@ const adminServer=http.createServer(async(req,res)=>{
       let attachPrepared=null;
       if(body.tools!==undefined) {
         try { adminOperator(req); } catch { throw new Error('attach_requires_owner: attaching tools to a job needs the owner key (run dalan submit from the owner account on this computer)'); }
-        try { attachPrepared=await lentTools.prepareAttach(toolRegistry,body.tools,{requestId:payload.request_id,worker:storedTarget??target??'dot'}); }
+        try { attachPrepared=await lentTools.prepareAttach(toolRegistry,body.tools,{requestId:payload.request_id,worker:storedTarget??target??'dot',exists:retry}); }
         catch(error) { if(error instanceof LentError||error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
       }
       if(body.max_queued!==undefined&&(!Number.isSafeInteger(body.max_queued)||body.max_queued<1)) throw new Error('invalid max_queued');

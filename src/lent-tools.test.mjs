@@ -257,3 +257,37 @@ test('an unreadable environment fails closed: nothing is returned that could not
     await assert.rejects(f.call('dot', 'run_follow', { run_id }), error => error.code === 'redaction_unavailable');
   } finally { f.cleanup(); }
 });
+
+test('after the environment\'s secrets rotate a worker read is refused, while the owner view still works', { skip }, async () => {
+  const f = fixture();
+  try {
+    const secrets = path.join(f.root, 'live.env');
+    fs.writeFileSync(secrets, 'API_TOKEN=tok-0123456789-abcdef\n', { mode: 0o600 });
+    fs.writeFileSync(path.join(f.root, 'lent-exec.json'), JSON.stringify({ environments: { live: { env_files: [secrets] } } }));
+    await f.attach(spec({ name: 'quick', inputSchema: { type: 'object', properties: {}, additionalProperties: false }, handler: { kind: 'command', environment: 'live', argv: [node, '-e', 'console.log("x")'] } }));
+    const { run_id } = await f.call('dot', 'quick', {}, 'write');
+    await finished(f, 'dot', run_id);
+    assert.ok((await f.call('dot', 'run_follow', { run_id })).chunk.includes('x'));
+    fs.writeFileSync(secrets, 'API_TOKEN=tok-rotated-9876543210\n', { mode: 0o600 });
+    await assert.rejects(f.call('dot', 'run_follow', { run_id }), error => error.code === 'redaction_unavailable');
+    await assert.rejects(f.call('dot', 'run_files', { run_id, path: 'nothing', grep: 'x' }), () => true);
+    assert.ok((await f.tools.owner.tail(run_id, {})).chunk.includes('x'));
+    // An edit that does not touch this environment (another environment, a resource) leaves its version alone.
+    fs.writeFileSync(secrets, 'API_TOKEN=tok-0123456789-abcdef\n', { mode: 0o600 });
+    fs.writeFileSync(path.join(f.root, 'lent-exec.json'), JSON.stringify({ resources: ['r1'], environments: { live: { env_files: [secrets] }, other: {} } }));
+    assert.ok((await f.call('dot', 'run_follow', { run_id })).chunk.includes('x'));
+  } finally { f.cleanup(); }
+});
+
+test('a job that already exists cannot be given new or different tools by a retry', { skip }, async () => {
+  const f = fixture();
+  try {
+    await f.attach(spec());
+    const again = await f.tools.prepareAttach(f.registry, [spec()], { requestId: 'req_00000001', worker: 'dot', exists: true });
+    assert.equal(again.length, 1, 'the same tool is accepted');
+    for (const other of [spec({ name: 'extra' }), spec({ description: 'changed' })]) {
+      await assert.rejects(f.tools.prepareAttach(f.registry, [other], { requestId: 'req_00000001', worker: 'dot', exists: true }), error => error.code === 'attach_after_submit');
+    }
+    assert.deepEqual(f.registry.list().map(t => t.name).filter(n => n === 'extra'), [], 'nothing was registered');
+  } finally { f.cleanup(); }
+});

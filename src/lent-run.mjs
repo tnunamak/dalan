@@ -91,7 +91,7 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     const dir = runDir(id);
     // The run id is deterministic. A directory without its row means the database was restored from before this start: the command
     // may already have run, so fail closed and never launch it again under the same key.
-    if (fs.existsSync(dir)) throw new LentError('launch_unconfirmed', 'a run with this key left files here but has no record (a restored database?); check dalan run files, then use a new key only after the owner confirms it did not run');
+    if (fs.existsSync(dir)) throw new LentError('launch_unconfirmed', 'a run with this key left files here but has no record (a restored database?); the owner can look in the runs directory under the bridge data directory, and a new key is safe only after the owner confirms it did not run');
     fs.mkdirSync(path.join(dir, 'out'), { recursive: true, mode: 0o700 });
     for (const [name, frozen] of Object.entries(sources)) if (frozen.patch !== undefined) { fs.mkdirSync(path.join(dir, 'inputs'), { recursive: true, mode: 0o700 }); fs.writeFileSync(path.join(dir, 'inputs', `${name}.patch`), frozen.patch, { mode: 0o600 }); }
     const frozenRecord = Object.fromEntries(Object.entries(sources).map(([name, frozen]) => [name, source.record(frozen)]));
@@ -134,14 +134,14 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     const r = row(id), dir = r.dir;
     const fail = (cause, error) => { finish(id, 'failed', { cause, ended_at: iso(now()) }); log({ kind: 'lent_run_failed', run_id: id, cause, error: String(error?.message ?? error).slice(0, 200) }); advance().catch(() => {}); };
     const cancelled = () => { finish(id, 'cancelled', { cause: 'cancelled_before_launch', ended_at: iso(now()) }); advance().catch(() => {}); };
-    let env, plan;
+    let env, plan, held;
     const measured = {};
     try {
       env = environments.environment(r.env_name);
       // The environment the run was admitted with is the one it runs with; a rotated secret changes what the mask must hide.
       if (r.env_version && env.version !== r.env_version) throw Object.assign(new Error('the environment changed after the run was admitted'), { code: 'environment_changed' });
       plan = JSON.parse(r.plan);
-      const held = pending.get(id);
+      held = pending.get(id);
       const sources = held?.sources ?? {};
       for (const [name, frozen] of Object.entries(sources)) measured[name] = await source.materialize(frozen, path.join(dir, 'src', name), { stillCurrent: held.stillCurrent, worker: r.worker });
       fs.mkdirSync(path.join(dir, 'src'), { recursive: true, mode: 0o700 });
@@ -149,6 +149,8 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     pending.delete(id);
     // A cancel that arrived while the sources were being prepared wins: nothing is launched.
     if (row(id).cancel_requested_at) return cancelled();
+    // The claim is judged again at the launch boundary, after every await that prepared the checkouts.
+    if (held?.stillCurrent && !held.stillCurrent()) return fail('source_changed', new Error('the claim changed while the checkouts were prepared'));
     // What was actually measured (repository, commit, tree, patch digest) goes into the record the manifest copies.
     db.prepare('UPDATE lent_runs SET sources=? WHERE id=?').run(JSON.stringify(Object.fromEntries(Object.entries(JSON.parse(row(id).sources)).map(([name, frozen]) => [name, { ...frozen, measured: measured[name] ?? null }]))), id);
     const argv = plan.argv.map(item => typeof item === 'string' ? item : item.checkout ? path.join(dir, 'src', item.checkout) : item.out ? path.join(dir, 'out') : '');
@@ -238,6 +240,11 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     if (exit && !exit.wrapper_terminated) {
       const cancelled = r.cancel_requested_at && (exit.signal || exit.code !== 0);
       finish(id, cancelled ? 'cancelled' : exit.code === 0 ? 'succeeded' : 'failed', { exit_code: exit.code, signal: exit.signal, ended_at: exit.ended_at ?? ended, ...(exit.signal && !cancelled ? { cause: 'signal' } : {}) });
+    } else if (activeNow && r.cancel_requested_at) {
+      // A stop intent is durable: whenever the unit is observable and a cancel was asked for, the stop is (re)issued. It is idempotent.
+      if (r.state !== 'stopping') setState(id, 'stopping');
+      await systemd.stop(r.unit);
+      return row(id);
     } else if (activeNow) {
       if (r.state === 'starting') setState(id, 'working', { started_at: r.started_at ?? ended });
       return row(id);
