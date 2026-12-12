@@ -196,6 +196,8 @@ For an older or manually managed installation, follow the [upgrade guide](docs/d
 
 Replace `REQUEST_ID` with a job's ID.
 
+Run `dalan metrics` to see the bridge's metrics.
+
 | Need | Command or guide |
 | --- | --- |
 | Command help | `dalan help --all` |
