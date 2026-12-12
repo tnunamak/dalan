@@ -2,6 +2,15 @@
 
 This file lists user-visible changes, newest first. Check the section for your target release before you upgrade.
 
+## 0.9.72
+
+- Job senders can attach exported evidence files for a worker to read through `snapshot_read`, without running commands on the owner's computer. Reading the files keeps the worker active (#715).
+- A host check's timeout can now reach the host wall-clock ceiling of 30 minutes (#714).
+- Missed-deadline alerts repeat when the backlog grows materially, while small changes stay quiet (#713).
+- A narrow-scope build that needs host checks now gets a shorter refusal with both ways to proceed: widen the scope or run without host checks (#712).
+- A late alert delivery refusal no longer reopens a missed-heartbeat episode after the worker has recovered (#711).
+- The bridge database remains at schema 82. Keep a verified backup and the previous installation until post-upgrade checks pass.
+
 ## 0.9.71
 
 - A job's sender can give the remote worker tools that run on the owner's computer. `dalan submit --worker NAME --tool FILE` attaches a command tool to one job (only with the owner key). The worker calls it through `call_tool_write`; each call starts a durable run in its own systemd user unit, which keeps going if the bridge restarts or the worker's turn ends. The worker follows a run with `run_follow` and reads its files with `run_files` (short calls, redacted output), and can stop it with `run_cancel`. `dalan run list|get|tail|files|cancel|purge` is the owner's view of the same runs, and the job result lists them. Environments (variables, secret env files, limits) and resources a tool may name come from the new `lent-exec.json` next to `checks.json`; secrets are masked in everything a worker reads. No bridge approvals are involved. The design is `docs/design/owner-lent-execution.md`.
