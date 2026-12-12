@@ -2690,6 +2690,7 @@ const adminServer=http.createServer(async(req,res)=>{
       }
       // Attached tools are registered, inert, before the job exists (no worker can call one until the job is claimed), and withdrawn if the submit fails.
       const attachedNow=[];
+      if(!attachPrepared&&!store.hasAssignment(payload.request_id)) lentTools.dropOrphans(toolRegistry,id=>store.hasAssignment(id),payload.request_id);
       if(attachPrepared) {
         try { for(const name of lentTools.commitAttach(toolRegistry,attachPrepared,{requestId:payload.request_id,worker:storedTarget??target??'dot',exists:store.hasAssignment(payload.request_id)})) attachedNow.push(name); }
         catch(error) { if(error instanceof LentError||error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
@@ -3308,6 +3309,7 @@ function startBackground() {
   }));
   store.recoverSends();
   // Runs lent to workers survive this process: adopt the live ones and settle the rest from kept evidence.
+  try { lentTools.dropOrphans(toolRegistry,id=>store.hasAssignment(id)); } catch(error) { log({kind:'lent_orphan_sweep_failed',error:String(error?.message).slice(0,200)}); }
   void lentRuns.recover().then(()=>lentRuns.startTimer()).catch(error=>log({kind:'lent_recover_failed',error:String(error?.message).slice(0,200)}));
   // A boot is a reopen: a restart during quiesce ends it with no off call, and time the process was down was not claimable time.
   // Ordinary restarts retain earned eligibility; explicit pause and quiesce own the resets.

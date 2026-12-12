@@ -152,17 +152,19 @@ export function createLentTools({ store, lent, environments, source, claimSource
     let regex;
     try { if (pattern.length > 200) throw new Error('long'); regex = new RegExp(pattern); } catch { throw new RegistryError('invalid_arguments', 'grep must be a regular expression of at most 200 characters'); }
     // One descriptor, opened without following a link and checked against the file that was validated, serves the whole search.
-    let content;
+    let content, secrets, visible;
     const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
     try {
       const stat = fs.fstatSync(fd);
       if (!stat.isFile() || stat.ino !== pinned) throw new RegistryError('invalid_path', 'the file changed while it was being opened');
       if (stat.size > FOLLOW.grepFileBytes) throw new RegistryError('too_large', 'file is too large to search; read it in chunks');
-      const visible = Math.max(0, stat.size - (TERMINAL.has(r.state) ? 0 : Math.max(0, maxSecret(secretsFor(r, { owner })) - 1)));
-      content = Buffer.alloc(visible);
-      fs.readSync(fd, content, 0, visible, 0);
+      // Mask the whole snapshot first, so a secret that crosses the visibility boundary is seen whole; only then cut the live tail off.
+      secrets = secretsFor(r, { owner });
+      visible = Math.max(0, stat.size - (TERMINAL.has(r.state) ? 0 : Math.max(0, maxSecret(secrets) - 1)));
+      content = Buffer.alloc(stat.size);
+      fs.readSync(fd, content, 0, stat.size, 0);
     } finally { fs.closeSync(fd); }
-    const lines = maskBuffer(content, secretsFor(r, { owner })).toString('utf8').split('\n');
+    const lines = maskBuffer(content, secrets).subarray(0, visible).toString('utf8').split('\n');
     const end = now() + FOLLOW.grepMs, matches = [];
     let at = cursor ?? 0, next = null, bytes = 0;
     for (; at < lines.length; at++) {
@@ -402,6 +404,17 @@ export function createLentTools({ store, lent, environments, source, claimSource
       throw error;
     }
   }
+  // Tools registered for a request that never became a job (an interrupted or refused first submit) carry no authority.
+  function dropOrphans(registry, exists, requestId) {
+    for (const row of db.prepare("SELECT name,handler FROM registered_tools WHERE handler LIKE '%attached_request%'").all()) {
+      try {
+        const handler = JSON.parse(row.handler);
+        if (handler.kind !== 'command' || !handler.attached_request) continue;
+        if (requestId !== undefined && handler.attached_request !== requestId) continue;
+        if (!exists(handler.attached_request)) registry.remove(row.name);
+      } catch { /* not ours */ }
+    }
+  }
   // The names a worker should see on its claim: the job's attached tools and the verbs that follow them.
   function attachedNames(requestId) {
     // Read as text and parse in JavaScript: one damaged registry row must never break a claim.
@@ -411,5 +424,5 @@ export function createLentTools({ store, lent, environments, source, claimSource
     }
     return names.length ? [...names, ...verbs.map(v => v.name)] : [];
   }
-  return { handlers, verbs, follow, files, owner, runsFor, prepareAttach, commitAttach, attachedNames, view, secretsFor };
+  return { handlers, verbs, follow, files, owner, runsFor, prepareAttach, commitAttach, dropOrphans, attachedNames, view, secretsFor };
 }

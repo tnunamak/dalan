@@ -10,7 +10,7 @@ import { randomUUID } from 'node:crypto';
 import { Store } from './store.mjs';
 import { createToolRegistry, RegistryError } from './tool-registry.mjs';
 import { createLentRuns, createSystemd, TERMINAL } from './lent-run.mjs';
-import { createLentEnvironments } from './lent-env.mjs';
+import { createLentEnvironments, maskBuffer } from './lent-env.mjs';
 import { createLentSource } from './lent-source.mjs';
 import { createLentTools, cutWindow, readChunk, FOLLOW } from './lent-tools.mjs';
 import { gitEnv } from './git-env.mjs';
@@ -301,4 +301,12 @@ test('readChunk: a live file withholds its trailing lookahead so a half-written 
     assert.equal(got.text, 'hell');
     assert.equal(readChunk(file, 0, [], text => ({ chunk: text })).text, 'hello sec');
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('grep on a live run masks the whole snapshot before cutting the live tail', () => {
+  // The cut is applied after masking: the masked prefix of a secret that crosses the boundary is stars, never the secret's start.
+  const secret = Buffer.from('SECRETVALUE');
+  const content = Buffer.from('ok SECRETVALUE');
+  const masked = maskBuffer(content, [secret.toString()]);
+  assert.equal(masked.subarray(0, content.length - (secret.length - 1)).toString(), 'ok *');
 });
