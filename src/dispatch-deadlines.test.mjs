@@ -5,6 +5,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DispatchDeadlines, migrateDispatchDeadlines } from './dispatch-deadlines.mjs';
+import { checkAlerts } from './alerts.mjs';
 import { Store } from './store.mjs';
 import { parseWorkers } from './workers.mjs';
 import { formatStatusSummary } from './status-summary.mjs';
@@ -144,4 +145,64 @@ test('the 81-to-82 Store migration retains queue rows and status includes a seco
   const muse=store.status().by_worker.muse;
   assert.equal(muse.pickup.open,0);
   assert.equal(muse.start.not_observable,1,'no workspace keeps the lease without inventing a start deadline');
+});
+
+test('deadline attention re-pages only after material growth and only for a witnessed lapse', async t=>{
+  const root=mkdtempSync(join(tmpdir(),'dalan-deadline-attention-'));
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  const file=join(root,'bridge.db');
+  let now=origin, count=0, witnessed=true, store;
+  const open=()=>{
+    const s=new Store(file,{now:()=>now});
+    const getStatus=s.status.bind(s);
+    s.status=options=>({...getStatus(options),by_worker:{dot:{pickup:{lapsed:count}}}});
+    s.deadlines.lapsedJobs=()=>witnessed&&count?[{request_id:'witness',deadline:'pickup',opened_at:new Date(origin-T).toISOString()}]:[];
+    return s;
+  };
+  store=open();
+  t.after(()=>{if(store?.db.isOpen)store.db.close();});
+  const pages=[];
+  const attempted=[];
+  let accept=true;
+  const owner={alert:async (_title,message,key)=>{
+    if(key.startsWith('alert:dispatch_deadline:dot:')) {
+      attempted.push({key,message});
+      if(accept)pages.push({key,message});
+    }
+    return accept;
+  }};
+  const tick=async(n,hasWitness=true)=>{count=n;witnessed=hasWitness;now+=1000;await checkAlerts(store,()=>{},owner);};
+  await tick(1,false);
+  assert.equal(pages.length,0);
+  await tick(1);
+  assert.equal(pages.length,1);
+  await tick(2,false);
+  assert.equal(pages.length,1);
+  await tick(2);
+  assert.equal(pages.length,2,'a second witnessed lapse doubles the first page count');
+  assert.notEqual(pages[0].key,pages[1].key);
+  await tick(3);
+  assert.equal(pages.length,3);
+  store.db.close(); store=open();
+  await tick(4);
+  assert.equal(pages.length,3,'a smaller increase is suppressed across restart');
+  accept=false;
+  await tick(5);
+  assert.equal(pages.length,3);
+  const lost=attempted.at(-1);
+  accept=true;
+  await tick(6);
+  assert.deepEqual(attempted.at(-1),lost,'a retry reuses the persisted key and message');
+  assert.equal(pages.length,4);
+  await tick(0);
+  await tick(1);
+  assert.equal(pages.length,5,'clearing the backlog opens a fresh episode');
+  accept=false;
+  await tick(5);
+  assert.equal(pages.length,5);
+  const peak=attempted.at(-1);
+  accept=true;
+  await tick(2);
+  assert.equal(pages.length,6,'retry remains due when current growth is material even below the attempted peak');
+  assert.deepEqual(attempted.at(-1),peak,'lower-count retry keeps the same key and historical message');
 });

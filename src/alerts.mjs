@@ -129,28 +129,57 @@ async function breakAlerts(store,send,limits) {
     }
   }
 }
-// One attention record per worker's continuous lapse episode, without the old silence delay.
+// Two lapses after a one-lapse page qualify; small shifts in a large episode do not.
+const DISPATCH_LAPSE_GROWTH_FRACTION=0.5;
 async function dispatchDeadlineAlerts(store,status,send) {
   for(const [worker,view] of Object.entries(status.by_worker??{})) {
     const condition='dispatch_deadline:'+worker;
+    const growthKey=condition+':page_count';
+    const writeGrowth=state=>store.db.prepare(`INSERT INTO bridge_state(key,value) VALUES(?,?)
+      ON CONFLICT(key) DO UPDATE SET value=excluded.value`).run(growthKey,JSON.stringify(state));
     const old=store.db.prepare('SELECT active,started_at,attention_sent_at FROM alert_episodes WHERE condition=?').get(condition);
     const now=store.stamp();
     const count=(view.pickup?.lapsed??0)+(view.start?.lapsed??0);
     if(!count) {
-      if(old?.active)store.db.prepare('UPDATE alert_episodes SET active=0,last_change_at=? WHERE condition=?').run(now,condition);
+      if(old?.active)store.inTransaction(()=>{
+        store.db.prepare('UPDATE alert_episodes SET active=0,last_change_at=? WHERE condition=?').run(now,condition);
+        store.db.prepare('DELETE FROM bridge_state WHERE key=?').run(growthKey);
+      });
       continue;
     }
-    if(old?.attention_sent_at&&old.active)continue;
     const started=old?.active?old.started_at:now;
     if(!old?.active)store.db.prepare(`INSERT INTO alert_episodes(condition,active,started_at,last_change_at,attention_sent_at)
       VALUES(?,1,?,?,NULL) ON CONFLICT(condition) DO UPDATE SET active=1,started_at=excluded.started_at,
       last_change_at=excluded.last_change_at,attention_sent_at=NULL`).run(condition,started,now);
+    if(old?.active&&old.attention_sent_at) {
+      let growth;
+      try {growth=JSON.parse(store.db.prepare('SELECT value FROM bridge_state WHERE key=?').get(growthKey)?.value??'null');} catch {}
+      // Existing episodes have no previous count. Learn it without re-paging.
+      if(growth?.started!==started||!Number.isSafeInteger(growth?.sent)||growth.sent<1) {
+        if(store.deadlines.lapsedJobs(worker).length)writeGrowth({started,sent:count});
+        continue;
+      }
+      const increase=Math.max(1,Math.ceil(growth.sent*DISPATCH_LAPSE_GROWTH_FRACTION));
+      if(count<growth.sent+increase)continue;
+      // Keep the original false-page guard. Freeze the observed count for retries;
+      // the episode can shrink and still qualify relative to the previous page.
+      if(!store.deadlines.lapsedJobs(worker).length)continue;
+      const pending=growth.pending??count;
+      if(growth.pending===undefined)writeGrowth({...growth,pending});
+      if(await send('Dalan attention',`${worker}: this lapse reached ${pending} missed pickup or start deadlines, up from the previous alert at ${growth.sent}. Inspect with dalan status --json for the current count.`,
+        `alert:${condition}:${started}:growth:${growth.sent}`)) {
+        writeGrowth({started,sent:pending});
+      }
+      continue;
+    }
     const items=store.deadlines.lapsedJobs(worker);
     if(!items.length)continue;
     const details=items.map(row=>`${row.request_id} (${row.deadline}, ${minutes(Date.parse(now)-Date.parse(row.opened_at))} min)`).join(', ');
     if(await send('Dalan attention',`${worker}: ${count} missed pickup or start deadline(s): ${details}${count>items.length?` (+${count-items.length} more)`:''}.`,
-      `alert:${condition}:${started}`))
-      store.db.prepare('UPDATE alert_episodes SET attention_sent_at=? WHERE condition=? AND started_at=? AND active=1').run(store.stamp(),condition,started);
+      `alert:${condition}:${started}`))store.inTransaction(()=>{
+        const changed=store.db.prepare('UPDATE alert_episodes SET attention_sent_at=? WHERE condition=? AND started_at=? AND active=1').run(store.stamp(),condition,started).changes;
+        if(changed)writeGrowth({started,sent:count});
+      });
   }
 }
 const activeChecks=new WeakMap();
