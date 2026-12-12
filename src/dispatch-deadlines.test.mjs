@@ -155,7 +155,7 @@ test('deadline attention re-pages only after material growth and only for a witn
   const open=()=>{
     const s=new Store(file,{now:()=>now});
     const getStatus=s.status.bind(s);
-    s.status=options=>({...getStatus(options),by_worker:{dot:{pickup:{lapsed:count}}}});
+    s.status=options=>({...getStatus(options),by_worker:{w1:{pickup:{lapsed:count}}}});
     s.deadlines.lapsedJobs=()=>witnessed&&count?[{request_id:'witness',deadline:'pickup',opened_at:new Date(origin-T).toISOString()}]:[];
     return s;
   };
@@ -165,7 +165,7 @@ test('deadline attention re-pages only after material growth and only for a witn
   const attempted=[];
   let accept=true;
   const owner={alert:async (_title,message,key)=>{
-    if(key.startsWith('alert:dispatch_deadline:dot:')) {
+    if(key.startsWith('alert:dispatch_deadline:w1:')) {
       attempted.push({key,message});
       if(accept)pages.push({key,message});
     }
