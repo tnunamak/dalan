@@ -89,6 +89,9 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     if (count(`SELECT count(*) n FROM lent_runs WHERE state IN (${marks})`, ...ACTIVE) >= CAPS.perBridge) throw busy('bridge');
     if (count("SELECT count(*) n FROM lent_runs WHERE state='queued'") >= CAPS.queueDepth) throw busy('queue');
     const dir = runDir(id);
+    // The run id is deterministic. A directory without its row means the database was restored from before this start: the command
+    // may already have run, so fail closed and never launch it again under the same key.
+    if (fs.existsSync(dir)) throw new LentError('launch_unconfirmed', 'a run with this key left files here but has no record (a restored database?); check dalan run files, then use a new key only after the owner confirms it did not run');
     fs.mkdirSync(path.join(dir, 'out'), { recursive: true, mode: 0o700 });
     for (const [name, frozen] of Object.entries(sources)) if (frozen.patch !== undefined) { fs.mkdirSync(path.join(dir, 'inputs'), { recursive: true, mode: 0o700 }); fs.writeFileSync(path.join(dir, 'inputs', `${name}.patch`), frozen.patch, { mode: 0o600 }); }
     const frozenRecord = Object.fromEntries(Object.entries(sources).map(([name, frozen]) => [name, source.record(frozen)]));
@@ -113,11 +116,15 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     return held;
   };
   const advance = () => serial(async () => {
-    for (const next of db.prepare("SELECT id,resources FROM lent_runs WHERE state='queued' ORDER BY created_at, rowid").all()) {
-      const needs = JSON.parse(next.resources), held = heldResources();
-      // FIFO per resource: a run does not pass an earlier queued run that waits for the same resource.
-      if (needs.some(n => held.has(n))) { for (const n of needs) held.add(n); continue; }
+    // One scan: a resource held by a running or earlier-queued run stays blocked for every later run in the same scan.
+    const blocked = heldResources();
+    for (const next of db.prepare("SELECT id,worker,resources FROM lent_runs WHERE state='queued' ORDER BY created_at, rowid").all()) {
+      const needs = JSON.parse(next.resources);
+      const skip = needs.some(n => blocked.has(n));
+      for (const n of needs) blocked.add(n);
+      if (skip) continue;
       if (count(`SELECT count(*) n FROM lent_runs WHERE state IN (${marks})`, ...ACTIVE) >= CAPS.perBridge) break;
+      if (count(`SELECT count(*) n FROM lent_runs WHERE worker=? AND state IN (${marks})`, next.worker, ...ACTIVE) >= CAPS.perWorker) continue;
       setState(next.id, 'preparing');
       launching.add(next.id);
       launch(next.id).finally(() => launching.delete(next.id)).catch(error => log({ kind: 'lent_launch_failed', run_id: next.id, error: String(error.message).slice(0, 200) }));
@@ -126,30 +133,47 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
   async function launch(id) {
     const r = row(id), dir = r.dir;
     const fail = (cause, error) => { finish(id, 'failed', { cause, ended_at: iso(now()) }); log({ kind: 'lent_run_failed', run_id: id, cause, error: String(error?.message ?? error).slice(0, 200) }); advance().catch(() => {}); };
+    const cancelled = () => { finish(id, 'cancelled', { cause: 'cancelled_before_launch', ended_at: iso(now()) }); advance().catch(() => {}); };
     let env, plan;
+    const measured = {};
     try {
       env = environments.environment(r.env_name);
+      // The environment the run was admitted with is the one it runs with; a rotated secret changes what the mask must hide.
+      if (r.env_version && env.version !== r.env_version) throw Object.assign(new Error('the environment changed after the run was admitted'), { code: 'environment_changed' });
       plan = JSON.parse(r.plan);
       const held = pending.get(id);
       const sources = held?.sources ?? {};
-      for (const [name, frozen] of Object.entries(sources)) await source.materialize(frozen, path.join(dir, 'src', name), { stillCurrent: held.stillCurrent, worker: r.worker });
+      for (const [name, frozen] of Object.entries(sources)) measured[name] = await source.materialize(frozen, path.join(dir, 'src', name), { stillCurrent: held.stillCurrent, worker: r.worker });
       fs.mkdirSync(path.join(dir, 'src'), { recursive: true, mode: 0o700 });
-    } catch (error) { pending.delete(id); return fail(error.code === 'source_changed' ? 'source_changed' : error.code === 'source_unreachable' ? 'source_unreachable' : 'prepare_failed', error); }
+    } catch (error) { pending.delete(id); return row(id).cancel_requested_at ? cancelled() : fail(['source_changed', 'source_unreachable', 'environment_changed'].includes(error.code) ? error.code : 'prepare_failed', error); }
     pending.delete(id);
+    // A cancel that arrived while the sources were being prepared wins: nothing is launched.
+    if (row(id).cancel_requested_at) return cancelled();
+    // What was actually measured (repository, commit, tree, patch digest) goes into the record the manifest copies.
+    db.prepare('UPDATE lent_runs SET sources=? WHERE id=?').run(JSON.stringify(Object.fromEntries(Object.entries(JSON.parse(row(id).sources)).map(([name, frozen]) => [name, { ...frozen, measured: measured[name] ?? null }]))), id);
     const argv = plan.argv.map(item => typeof item === 'string' ? item : item.checkout ? path.join(dir, 'src', item.checkout) : item.out ? path.join(dir, 'out') : '');
     fs.writeFileSync(path.join(dir, 'launch.json'), JSON.stringify({ argv, cwd: path.join(dir, 'src') }), { mode: 0o600 });
     fs.closeSync(fs.openSync(path.join(dir, 'out.log'), 'a', 0o600));
     const unit = systemd.unitName(id);
-    // Intent first: a crash after this line and before the reply leaves a row recovery can resolve, and never launches twice.
-    setState(id, 'starting', { unit, env_version: env.version });
+    // Intent first, guarded: only a run that is still preparing and not cancelled may take the launch.
+    if (db.prepare("UPDATE lent_runs SET state='starting', unit=?, env_version=? WHERE id=? AND state='preparing' AND cancel_requested_at IS NULL").run(unit, env.version, id).changes !== 1) return cancelled();
     const limits = env.limits;
     const properties = ['Type=exec', `RuntimeMaxSec=${Math.ceil(r.wall_ms / 1000)}`, `MemoryMax=${limits.memory_bytes}`, `TasksMax=${limits.tasks}`, `CPUWeight=${limits.cpu_weight}`,
       `Nice=${limits.nice}`, 'KillMode=control-group', 'TimeoutStopSec=10s', 'UMask=0077', 'OOMPolicy=continue'];
     try {
       await systemd.launch({ unit, properties, env: { ...env.env, DALAN_RUN_OUT: path.join(dir, 'out'), DALAN_RUN_ID: id }, cwd: path.join(dir, 'src'), argv: [nodePath, wrapper, path.join(dir, 'launch.json')] });
-    } catch (error) { return fail('launch_failed', error); }
+    } catch (error) {
+      // A failed systemd-run proves nothing started only when the manager says the unit does not exist. Otherwise leave the row at
+      // `starting`: reconcile decides from evidence, and the resource stays held.
+      const shown = await systemd.show(unit);
+      if (shown && shown.LoadState === 'not-found') return fail('launch_failed', error);
+      log({ kind: 'lent_launch_uncertain', run_id: id, error: String(error?.message).slice(0, 200) });
+      return;
+    }
     if (row(id).state === 'starting') setState(id, 'working', { started_at: iso(now()) });
     else if (!row(id).started_at) db.prepare('UPDATE lent_runs SET started_at=? WHERE id=?').run(iso(now()), id);
+    // A cancel that arrived while the unit was being created stops the unit that now exists.
+    if (row(id).cancel_requested_at) { if (row(id).state === 'working') setState(id, 'stopping'); await systemd.stop(unit); }
   }
 
   // ---- terminal: manifest, cleanup ---------------------------------------------------------------------------------------
@@ -201,12 +225,16 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     if (!r || TERMINAL.has(r.state) || r.state === 'queued') return r;
     if (r.state === 'preparing' || launching.has(id)) return r; // owned by this process's launch(); recover() requeues it after a restart
     const shown = r.unit ? await systemd.show(r.unit) : null;
+    // The manager could not be asked: that is unknown, not absent. Keep the run, its resource and its checkout.
+    if (r.unit && shown === null) return r;
     const loaded = shown && shown.LoadState !== 'not-found';
     const activeNow = loaded && ['active', 'activating', 'deactivating', 'reloading'].includes(shown.ActiveState);
     const managerResult = loaded && shown.Result && shown.Result !== 'success' ? shown.Result : r.manager_result;
     if (managerResult && managerResult !== r.manager_result) db.prepare('UPDATE lent_runs SET manager_result=? WHERE id=?').run(managerResult, id);
     const exit = readExit(r.dir);
     const ended = iso(now());
+    // The wrapper's exit record is not the end of the unit: wait until the manager says it is inactive before the resource is freed.
+    if (activeNow && exit && !exit.wrapper_terminated) return row(id);
     if (exit && !exit.wrapper_terminated) {
       const cancelled = r.cancel_requested_at && (exit.signal || exit.code !== 0);
       finish(id, cancelled ? 'cancelled' : exit.code === 0 ? 'succeeded' : 'failed', { exit_code: exit.code, signal: exit.signal, ended_at: exit.ended_at ?? ended, ...(exit.signal && !cancelled ? { cause: 'signal' } : {}) });

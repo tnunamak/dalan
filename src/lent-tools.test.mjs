@@ -100,7 +100,7 @@ test('a command tool starts a run through call_tool_write and the worker follows
     const names = f.registry.listTools('dot').tools.map(t => t.name).sort();
     assert.deepEqual(names, ['run_cancel', 'run_files', 'run_follow', 'show_args']);
     const started = await f.call('dot', 'show_args', { text: 'a b; --flag "q" $(x)' }, 'write');
-    assert.match(started.run_id, /^[a-f0-9]{16}$/); assert.equal(started.state, 'working');
+    assert.match(started.run_id, /^[a-f0-9]{16}$/); assert.equal(started.state, 'queued', 'the start reply is the durable queued acknowledgment, not proof the command began');
     const end = await finished(f, 'dot', started.run_id);
     assert.equal(end.state, 'succeeded'); assert.equal(end.exit.code, 0);
     const out = await f.call('dot', 'run_follow', { run_id: started.run_id, offset: 0 });
@@ -189,8 +189,8 @@ test('a claim whose epoch moves before launch does not start (source_changed), a
     // A row that holds the resource keeps the new run queued, so the claim can move between acceptance and launch.
     f.store.db.prepare(`INSERT INTO lent_runs(id,worker,request_id,tool,schema_hash,idempotency_key,inputs_digest,args_digest,argv,env_name,dir,state,resources,wall_ms,sources,plan,created_at)
       VALUES('holder0000000000','dot','r','t','h','k','i','a','[]','default','/nonexistent','working','["pco-hosts"]',1000,'{}','{}','2026-01-01T00:00:00.000Z')`).run();
-    const { run_id, queued } = await f.call('dot', 'claimed', {}, 'write');
-    assert.equal(queued, true);
+    const { run_id, state } = await f.call('dot', 'claimed', {}, 'write');
+    assert.equal(state, 'queued');
     const row = f.jobs.get('req_00000001').row;
     row.claim = { ...row.claim, epoch: 2 };
     f.store.db.prepare("DELETE FROM lent_runs WHERE id='holder0000000000'").run();
@@ -232,5 +232,28 @@ test('attach refusals: unknown environment and resource, and a name held by a li
     assert.equal(await f.tools.prepareAttach(f.registry, [spec()], { requestId: 'req_00000002', worker: 'dot' }).catch(e => e.code), 'tool_name_in_use');
     f.jobs.get('req_00000001').row.status = 'finished';
     assert.equal((await f.tools.prepareAttach(f.registry, [spec()], { requestId: 'req_00000002', worker: 'dot' })).length, 1, 'a finished job releases its tool name');
+  } finally { f.cleanup(); }
+});
+
+test('a claim checkout must be the job\'s own workspace repository, and a changed definition for the same job is a conflict', { skip }, async () => {
+  const f = fixture();
+  try {
+    const none = { type: 'object', properties: {}, additionalProperties: false };
+    await f.attach(spec({ name: 'wrongrepo', inputSchema: none, handler: { kind: 'command', checkouts: { suite: { repo: 'someone/else', claim: true } }, argv: ['/bin/true'] } }));
+    await assert.rejects(f.call('dot', 'wrongrepo', {}, 'write'), error => error.code === 'claim_repo_mismatch');
+    await f.attach(spec({ name: 'same', inputSchema: none, handler: { kind: 'command', argv: ['/bin/true'] } }));
+    await f.attach(spec({ name: 'same', inputSchema: none, handler: { kind: 'command', argv: ['/bin/true'] } })); // same definition: idempotent
+    await assert.rejects(f.attach(spec({ name: 'same', inputSchema: none, handler: { kind: 'command', argv: ['/bin/false'] } })), error => error.code === 'attach_conflict');
+  } finally { f.cleanup(); }
+});
+
+test('an unreadable environment fails closed: nothing is returned that could not be masked', { skip }, async () => {
+  const f = fixture();
+  try {
+    await f.attach(spec({ name: 'quick', inputSchema: { type: 'object', properties: {}, additionalProperties: false }, handler: { kind: 'command', environment: 'live', argv: [node, '-e', 'console.log("x")'] } }));
+    const { run_id } = await f.call('dot', 'quick', {}, 'write');
+    await finished(f, 'dot', run_id);
+    fs.writeFileSync(path.join(f.root, 'lent-exec.json'), '{broken');
+    await assert.rejects(f.call('dot', 'run_follow', { run_id }), error => error.code === 'redaction_unavailable');
   } finally { f.cleanup(); }
 });

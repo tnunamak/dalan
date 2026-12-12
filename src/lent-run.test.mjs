@@ -191,3 +191,43 @@ test('retention: a purge keeps the manifest and marks bytes purged', { skip }, a
     assert.ok(lent.row(r.id).purged_at);
   } finally { f.cleanup(); }
 });
+
+test('a cancel that arrives while the sources are being prepared wins: nothing is launched', { skip }, async () => {
+  const f = fixture(), lent = f.make();
+  try {
+    let release;
+    const gate = new Promise(r => { release = r; });
+    const slow = createLentRuns({ store: { db: f.db }, root: f.root, environments: createLentEnvironments({}), systemd, reconcileMs: 200,
+      source: { record: x => x, materialize: async (_f, dest) => { await gate; fs.mkdirSync(dest, { recursive: true }); } } });
+    const { run_id } = begin(slow, { sources: { s: { kind: 'repo' } }, argv: [nodeBin, '-e', '0'] });
+    await until(slow, run_id, r => r.state === 'preparing');
+    await slow.cancel(run_id);
+    release();
+    const r = await terminal(slow, run_id);
+    assert.equal(r.state, 'cancelled'); assert.equal(r.cause, 'cancelled_before_launch');
+    assert.equal((await systemd.show(systemd.unitName(run_id)))?.LoadState ?? 'not-found', 'not-found', 'no unit was ever created');
+  } finally { f.cleanup(); }
+});
+
+test('a run directory without its row (a restored database) is never launched again under the same key', async () => {
+  const f = fixture(), lent = f.make();
+  try {
+    const args = { key: 'restored-key', argv: [nodeBin, '-e', '0'] };
+    const { run_id } = begin(lent, args);
+    f.db.prepare('DELETE FROM lent_runs WHERE id=?').run(run_id);
+    assert.throws(() => begin(lent, args), error => error.code === 'launch_unconfirmed');
+  } finally { f.cleanup(); }
+});
+
+test('the exit record alone does not free the run: while the unit is still active the run stays', { skip }, async () => {
+  const f = fixture(), lent = f.make();
+  try {
+    const { run_id } = begin(lent, { argv: [nodeBin, '-e', 'setTimeout(()=>{},60000)'] });
+    const live = await until(lent, run_id, r => r.state === 'working');
+    fs.writeFileSync(path.join(live.dir, 'exit.json'), JSON.stringify({ code: 0, signal: null }));
+    assert.equal((await lent.reconcile(run_id)).state, 'working', 'while the manager says the unit is active the run is not over');
+    fs.rmSync(path.join(live.dir, 'exit.json'));
+    await lent.cancel(run_id);
+    await terminal(lent, run_id);
+  } finally { f.cleanup(); }
+});

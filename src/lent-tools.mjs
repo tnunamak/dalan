@@ -40,11 +40,13 @@ export function cutWindow(buffer, max, atEnd) {
 }
 
 // Reads one chunk of a file at a byte offset, masked, and shrinks it until `build(text)` serializes under the reply cap.
-export function readChunk(file, offset, secrets, build, { maxBytes = FOLLOW.chunkBytes } = {}) {
+export function readChunk(file, offset, secrets, build, { maxBytes = FOLLOW.chunkBytes, ino } = {}) {
   let fd;
-  try { fd = fs.openSync(file, 'r'); } catch (error) { if (error.code === 'ENOENT') return { text: '', next: offset, size: 0 }; throw error; }
+  try { fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW); } catch (error) { if (error.code === 'ENOENT') return { text: '', next: offset, size: 0 }; throw error; }
   try {
-    const size = fs.fstatSync(fd).size;
+    const stat = fs.fstatSync(fd), size = stat.size;
+    // The file opened is the regular file that was checked, not something swapped in between.
+    if (!stat.isFile() || (ino !== undefined && stat.ino !== ino)) throw new RegistryError('invalid_path', 'the file changed while it was being opened');
     if (offset >= size) return { text: '', next: size, size };
     let want = Math.min(maxBytes, size - offset);
     for (;;) {
@@ -70,7 +72,11 @@ const tailText = (file, lines, secrets) => {
 
 export function createLentTools({ store, lent, environments, source, claimSource, now = () => Date.now(), log = () => {} }) {
   const db = store.db;
-  const secretsFor = r => { try { return environments.environment(r.env_name).secretValues; } catch { return []; } };
+  // Fail closed: if the environment cannot be read, its secrets cannot be masked, so nothing is returned.
+  const secretsFor = r => {
+    try { return environments.environment(r.env_name).secretValues; }
+    catch { throw new RegistryError('redaction_unavailable', 'the run\'s environment cannot be read, so its output cannot be masked; ask the owner to restore lent-exec.json'); }
+  };
   const logOf = r => path.join(r.dir, 'out.log');
   const exitOf = r => r.exit_code === null && r.signal === null ? null : { code: r.exit_code, signal: r.signal };
   const ownRun = (worker, id) => {
@@ -157,9 +163,10 @@ export function createLentTools({ store, lent, environments, source, claimSource
     if (rel === undefined) return { ...head, ...listFiles(r) };
     if (r.purged_at) throw new RegistryError('purged', 'the files of this run were purged; its manifest remains');
     const file = resolveOut(r, rel);
+    const pinned = fs.lstatSync(file).ino;
     if (grep !== undefined) return { ...head, path: rel, ...grepFile(r, file, grep, cursor) };
     const reply = text => ({ ...head, path: rel, next_offset: 0, size: 0, chunk: text });
-    const got = readChunk(file, offset, secretsFor(r), reply, { maxBytes: Math.min(length ?? FOLLOW.chunkBytes, FOLLOW.chunkBytes) });
+    const got = readChunk(file, offset, secretsFor(r), reply, { maxBytes: Math.min(length ?? FOLLOW.chunkBytes, FOLLOW.chunkBytes), ino: pinned });
     return { ...head, path: rel, size: got.size, next_offset: got.next, chunk: redactOutput(got.text), eof: got.next >= got.size };
   }
 
@@ -244,7 +251,9 @@ export function createLentTools({ store, lent, environments, source, claimSource
         const mode = spec.claim_or_sha ? args[spec.claim_or_sha.mode_param] : spec.claim ? 'claim' : 'sha';
         if (mode === 'claim') {
           const claim = claimed();
-          frozen = source.freezeClaim({ ...claimSource({ requestId, claimId: claim.claim_id, worker }), repo: spec.repo });
+          const actual = claimSource({ requestId, claimId: claim.claim_id, worker });
+          if (String(actual.repo).toLowerCase() !== spec.repo.toLowerCase()) throw new RegistryError('claim_repo_mismatch', `checkout "${name}" names ${spec.repo}, but the claimed workspace is ${actual.repo}`);
+          frozen = source.freezeClaim({ ...actual, repo: actual.repo });
         } else {
           const sha = spec.sha ?? args[spec.sha_param ?? spec.claim_or_sha?.sha_param];
           if (!validSha(sha)) throw new RegistryError('invalid_arguments', `checkout "${name}" needs a 40-character commit in its sha parameter`);
@@ -257,7 +266,7 @@ export function createLentTools({ store, lent, environments, source, claimSource
       const started = lent.start({ worker, requestId, tool, schemaHash: row2.schema_hash, key: idempotencyKey, argsDigest: sha256(JSON.stringify(args)), argv, envName: config.environment ?? 'default',
         resources: config.resources ?? [], wallMs: config.wall_ms, sources, sourceFacts: facts,
         stillCurrent: () => { try { const now2 = store.get(requestId); return now2.status === 'claimed' && !now2.cancelled_at && now2.claim?.claim_id === holds?.claim_id && now2.claim?.epoch === holds?.epoch; } catch { return false; } } });
-      return { run_id: started.run_id, state: started.state === 'queued' ? 'working' : started.state, queued: started.state === 'queued', follow_with: 'run_follow', ...(started.replayed ? { replayed: true } : {}) };
+      return { run_id: started.run_id, state: started.state, follow_with: 'run_follow', ...(started.replayed ? { replayed: true } : {}) };
     } catch (error) { throw asRegistryError(error); }
   }
 
@@ -323,19 +332,24 @@ export function createLentTools({ store, lent, environments, source, claimSource
   }
   // A name held by an earlier job's attached tool is released when that job is over (or gone); a live one refuses.
   function commitAttach(registry, prepared, { requestId, worker }) {
+    const registeredNow = [];
+    try {
     const expires_at = new Date(now() + ATTACH_DAYS * 86_400_000).toISOString();
     const done = [];
     for (const spec of prepared) {
       const existing = registry.getTool(spec.name);
       if (existing) {
-        if (existing.handler.kind === 'command' && existing.handler.attached_request === requestId) { done.push(spec.name); continue; }
+        if (existing.handler.kind === 'command' && existing.handler.attached_request === requestId) {
+          if (existing.schema_hash !== registry.prepare(spec, { allowExisting: true }).hash) throw new LentError('attach_conflict', `tool "${spec.name}" is already attached to this job with a different definition`);
+          done.push(spec.name); continue;
+        }
         const other = existing.handler.kind === 'command' ? existing.handler.attached_request : null;
         let live = false;
         try { const row = other ? store.get(other) : null; live = !!row && ['queued', 'claimed', 'running', 'pending'].includes(row.status) && !row.cancelled_at; } catch { live = false; }
         if (!other || live) throw new LentError('tool_name_in_use', `a tool named "${spec.name}" is already registered${other ? ' for a job still in progress' : ''}; choose another name`);
         registry.remove(spec.name);
       }
-      registry.register(spec);
+      registry.register(spec); registeredNow.push(spec.name);
       registry.grant(spec.name, worker, { request_id: requestId, expires_at });
       done.push(spec.name);
     }
@@ -344,6 +358,10 @@ export function createLentTools({ store, lent, environments, source, claimSource
       registry.grant(verb.name, worker);
     }
     return done;
+    } catch (error) {
+      for (const name of registeredNow) { try { registry.remove(name); } catch { /* already gone */ } }
+      throw error;
+    }
   }
   // The names a worker should see on its claim: the job's attached tools and the verbs that follow them.
   function attachedNames(requestId) {

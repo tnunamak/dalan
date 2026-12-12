@@ -3,6 +3,7 @@
   {"rule": "person", "line": "tnunamak(?:/|\\\\/)dalan", "reason": "The public repository path (clone URL, release URL, package metadata)."},
   {"rule": "job-code", "path": "^(src/store\\.mjs|scripts/worker-isolation-test\\.mjs|docs/operations\\.md)$", "token": "^s1v2-worker-facts-20261022$", "reason": "Schema marker row that existing databases hold. The upgrade check looks for it by this exact name."},
 
+  {"rule": "worker-nickname", "path": "^docs/design/owner-lent-execution\\.md$", "token": "^[Dd]ot$", "reason": "Design record: it names the two hosted workers it was written for (Dot and Muse) as the examples of a remote worker."},
   {"rule": "worker-nickname", "token": "dot-bridge|dot-worker|dot-deadman|dot-heartbeat|dot-alert|dot-acp|dot-pr-reviewer|dot-launcher", "reason": "Legacy install paths, systemd units, executable aliases, environment-file names, OAuth scope names and stored format labels that existing installs depend on."},
   {"rule": "worker-nickname", "token": "dot-(decision|build|context|fix|apply|host)", "reason": "Literal protocol markers and stored labels that older clients and databases use."},
   {"rule": "worker-nickname", "path": "^(src/workspace\\.mjs|scripts/workspace-inspection-cleanup-test\\.mjs)$", "token": "dot-last-used", "reason": "Marker file inside repository mirrors that existing installs already hold; mirror eviction and its cleanup regression fixture use this exact name."},
