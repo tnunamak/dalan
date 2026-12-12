@@ -13,7 +13,7 @@ function config() {
   if((fs.statSync(file).mode&0o777)!==0o600) throw new Error('alerts.env must be mode 0600');
   const settings=Object.fromEntries(fs.readFileSync(file,'utf8').split('\n').filter(x=>x.includes('=')).map(x=>{const i=x.indexOf('=');return [x.slice(0,i),x.slice(i+1)];}));
   // The publisher token and topic URL are credentials the bridge holds: mask them by value everywhere.
-  for(const name of ['NTFY_TOKEN','NTFY_URL']) if(settings[name]) registerSecret(settings[name]);
+  for(const name of ['NTFY_TOKEN','NTFY_URL','NTFY_PASSWORD']) if(settings[name]) registerSecret(settings[name]);
   return settings;
 }
 const notAccepted=message=>Object.assign(new Error(message),{notifyOutcome:'not_accepted'});
@@ -61,17 +61,27 @@ function alertTitleHeader(title) {
   if(chunk)words.push(word());
   return words.join(' ');
 }
+const loggedWithoutPublisher=new Set();
+function logAlert(log,fields,key,hasPublisher) {
+  if(!hasPublisher&&key) {
+    if(loggedWithoutPublisher.has(key)) return;
+    loggedWithoutPublisher.add(key);
+    if(loggedWithoutPublisher.size>1024) loggedWithoutPublisher.delete(loggedWithoutPublisher.values().next().value);
+  }
+  log({kind:'alert',...fields});
+}
 async function emit(rawTitle,rawMessage,log,settings,options={}) {
-  // One pass before both the log and the transport: a caller never reaches either with a raw secret.
+  // A local log is useful evidence but never proof of owner delivery.
   const {title,message}=sanitizeAlertFields(rawTitle,rawMessage);
-  if(!options.skipLog)log({kind:'alert',title,message});
-  if(options.requirePublisher&&!settings.NTFY_URL) throw notAccepted('ntfy publisher missing');
-  if(options.logOnly) return false;
-  // With no publisher, writing the log is delivery; configured POST failures still retry.
-  if(!settings.NTFY_URL) return !options.skipLog;
+  const publisher=Boolean(settings.NTFY_URL);
+  if(!options.skipLog)logAlert(log,{title,message},options.idempotencyKey,publisher);
+  if(options.requirePublisher&&!publisher) throw notAccepted('no owner alert channel configured');
+  if(options.logOnly||!publisher) return false;
   const headers={Title:alertTitleHeader(title),'Content-Type':'text/plain; charset=utf-8'};
   if(options.idempotencyKey) headers['X-Idempotency-Key']=options.idempotencyKey;
   if(settings.NTFY_TOKEN) headers.Authorization=`Bearer ${settings.NTFY_TOKEN}`;
+  else if(settings.NTFY_USERNAME&&settings.NTFY_PASSWORD)
+    headers.Authorization='Basic '+Buffer.from(settings.NTFY_USERNAME+':'+settings.NTFY_PASSWORD).toString('base64');
   const response=await fetch(settings.NTFY_URL,{method:'POST',headers,body:boundedUtf8(message,MESSAGE_BYTES),signal:AbortSignal.timeout(5000)});
   try {
     if(!response.ok) {
@@ -86,6 +96,10 @@ async function emit(rawTitle,rawMessage,log,settings,options={}) {
   }
 }
 export async function publishAlert(title,message,log,options={}) { return emit(title,message,log,config(),options); }
+export function ownerAlertChannel() {
+  try { return config().NTFY_URL?'ntfy':'none'; }
+  catch { return 'unavailable'; }
+}
 const minutes=ms=>Math.round(ms/60000);
 // Transient worker pauses are normal; page only after 30 minutes on the trusted OS clock.
 const ALERT_ATTENTION_DELAY_MS=30*60_000;
@@ -106,11 +120,11 @@ async function breakAlerts(store,log,settings,limits) {
       if(store.nowMs()-Date.parse(first)<ALERT_ATTENTION_DELAY_MS||!Number.isFinite(Date.parse(first)))continue;
       // An inferred break is silence, not evidence: it is reported and holds nothing until the owner confirms it.
       const effect=b.source==='owner'?`Re-wakes are limited to one probe every ${minutes(limits.breakProbeMs??1800000)} min; the queue stays intact.`:'Not confirmed, so nothing is held; if the worker client reports a usage limit, confirm with dalan break --reason TEXT.';
-      const published=await emit('Dalan attention',`worker_break: the worker ${b.source==='owner'?'is':'may be'} on a usage break since ${b.since} (${b.source}): ${redactNote(b.reason).slice(0,200)}. ${effect} Inspect with dalan breaks.`,log,settings);
+      const published=await emit('Dalan attention',`worker_break: the worker ${b.source==='owner'?'is':'may be'} on a usage break since ${b.since} (${b.source}): ${redactNote(b.reason).slice(0,200)}. ${effect} Inspect with dalan breaks.`,log,settings,{idempotencyKey:`alert:break:${b.id}:${b.since}:start`});
       if(published)store.markBreakAlert(b.id,'start');
     }
     if(b.until&&b.attention_published_at&&!b.end_alerted_at) {
-      const published=await emit('Dalan recovered',`worker_break resolved: ended ${b.until} by ${b.end_source} after ${minutes(Date.parse(b.until)-Date.parse(b.since))} min`,log,settings);
+      const published=await emit('Dalan recovered',`worker_break resolved: ended ${b.until} by ${b.end_source} after ${minutes(Date.parse(b.until)-Date.parse(b.since))} min`,log,settings,{idempotencyKey:`alert:break:${b.id}:${b.since}:end`});
       if(published)store.markBreakAlert(b.id,'end');
     }
   }
@@ -124,6 +138,7 @@ export function checkAlerts(store,log) {
 }
 async function checkAlertsNow(store,log) {
   const settings=config(),limits=loadRedeliveryLimits();
+  store.dispatchObligations({pruneEmpty:true});
   for(const alert of store.pendingDeliveryAlerts()) {
     const message=`uncertain_delivery: ${alert.request_id?`request ${alert.request_id}`:`message ${alert.message_id??alert.notification_id}`}, notification ${alert.notification_id}: ${redactNote(alert.reason)}. This notice will not be resent automatically. No action is required.`;
     if(!alert.logged_at) {

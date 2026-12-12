@@ -38,7 +38,7 @@ import { boundWorkerPinChecks, workerCheckReadiness } from './worker-check-pin.m
 import { Store, HANDOFF_ACQUISITION_PREFIX, HANDOFF_START_MS, QUESTION_PURPOSES, PROVIDER_REFUSAL, nonterminalOutcome, validateProtocol, loadRedeliveryLimits, resumeNudge, pausedClaimMessage } from './store.mjs';
 import {createArtifactDownloadGuard,protocolArtifactChunk} from './protocol-artifact-commands.mjs';
 import { sendWebhook, validSecret } from './webhooks.mjs';
-import { checkAlerts, publishAlert, redactNote } from './alerts.mjs';
+import { checkAlerts, publishAlert, ownerAlertChannel, redactNote } from './alerts.mjs';
 import { redactOutput, redactSinkText, redactLogEntry, registerSecret } from './redaction.mjs';
 import { isCrash, safeDiagnostic } from './diagnostic.mjs';
 import {ClaimRecoveryError,observeClaimFailure,runRecoverableClaim} from './claim-recovery.mjs';
@@ -1641,6 +1641,11 @@ async function tool(name,a,principal,notifyMeta,signal,batchMode=null,registryDe
     const result=await dispatchTool(name,a,principal,notifyMeta,signal,batchMode,registryDefinition,handoffStartMs);
     if(typeof result?.error==='string') error=redactNote(result.error);
     else error=skippedCheckActivity(name,result);
+    if(error===null&&!signal?.aborted&&(
+      name==='list_pending'&&Array.isArray(result?.assignments)||
+      name==='claim'&&(typeof result?.claim_id==='string'||result?.claims?.length>0)||
+      name==='get'&&result?.status==='queued'&&result.target_worker===principal.worker
+    )) store.observeDispatchPickup(principal.worker);
     const worked=(name==='read_file'&&typeof result?.text==='string'&&result.text.length>0)||
       (name==='list_files'&&Array.isArray(result?.files)&&result.files.length>0)||
       (name==='apply_patch'&&Array.isArray(result?.files)&&result.files.length>0);
@@ -1737,7 +1742,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
           if(name!=='t3_thread_list' && !threads.has(a.threadId)) {
             blockedByThreadGrant=true;
             log(control.destinationDeniedEvent(name,principal.worker,audit.call_id));
-            throw new RegistryError('tool_unavailable',"thread not in this worker's grant");
+            throw new RegistryError('tool_unavailable',"thread not in this worker's grant; use notify_owner to reach the owner when an owner alert channel is configured");
           }
           return threads;
         };
@@ -2811,7 +2816,7 @@ const adminServer=http.createServer(async(req,res)=>{
         if(action==='revoke') { toolRegistry.revoke(body.name,body.worker); return json(res,200,{name:body.name,worker:body.worker,granted:false}); }
       } catch(error) { if(error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
     }
-    if(url.pathname==='/status') return json(res,200,{worker_pull_offers:ownerOfferStatus(),owner_features:{continuing_subagents:1,active_correction:1},worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : workers.workers.size === 1 ? [...workers.workers.keys()][0] : null,...store.status({limits:redeliveryLimits,capacity:claimCapacity}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null});
+    if(url.pathname==='/status') return json(res,200,{worker_pull_offers:ownerOfferStatus(),owner_alert_channel:ownerAlertChannel(),owner_features:{continuing_subagents:1,active_correction:1},worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : workers.workers.size === 1 ? [...workers.workers.keys()][0] : null,...store.status({limits:redeliveryLimits,capacity:claimCapacity}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null});
     if(metricsRead) {
       if(process.env.DALAN_METRICS_DISABLED==='1')return json(res,503,{error:'metrics_disabled',
         reason:'The owner turned metrics off on this bridge because computing them stops it from serving workers. Unset DALAN_METRICS_DISABLED to turn them on again.'});

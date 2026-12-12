@@ -1,5 +1,11 @@
 # Dalan operations
 
+## Wake delivery and job pickup
+
+An accepted wake means the receiver accepted the event, not that the worker read or picked up any work. When a live queue receives an accepted job wake, the bridge records a durable dispatch obligation. Later wakes preserve its original start. `dispatch_bound_ms` in `limits.json` defaults to 1,200,000 ms and accepts 60,000 through 86,400,000. The obligation clears on a successful queue listing, claim, or read of a queued assignment for that worker. A tool-list or unrelated call does not clear it. The periodic check removes obligations whose queue drained.
+
+`dalan status --json` distinguishes an open or overdue obligation from the wake receipt. The alert log does not count as delivery; `owner_alert_channel: none` means no owner publisher is configured. The ntfy channel accepts a token or `NTFY_USERNAME` and `NTFY_PASSWORD` in the private alerts configuration. A separate change is needed for alternate-subscription escalation and per-requester recovery notices.
+
 Use this reference to operate an existing bridge. For installation, start with the [README](../README.md).
 
 - [Recover a stalled job or delivery](#recovery-and-operation)
