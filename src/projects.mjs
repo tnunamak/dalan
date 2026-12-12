@@ -5,7 +5,7 @@ import { fetchMirror } from './mirror-fetch.mjs';
 import { gitEnv } from './git-env.mjs';
 import { writeAtomic } from './as-files.mjs';
 import { redactSinkText } from './redaction.mjs';
-import { parseHostBudget } from './host-budget.mjs';
+import { HOST_BUDGET_CEILINGS, parseHostBudget } from './host-budget.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -387,7 +387,7 @@ export function normalizeCheck(check, id = 'default', derived = {}) {
   if (check.dependencies !== undefined && check.dependencies !== 'prepared-npm') throw new Error(`invalid dependencies ${id}`);
   const timeout_ms = check.timeout_ms ?? 120000;
   const output_bytes = check.output_bytes ?? 262144;
-  if (!Number.isInteger(timeout_ms) || timeout_ms < 100 || timeout_ms > 900000) throw new Error(`invalid timeout ${id}`);
+  if (!Number.isInteger(timeout_ms) || timeout_ms < 100 || timeout_ms > HOST_BUDGET_CEILINGS.wall_ms) throw new Error(`invalid timeout ${id}`);
   if (!Number.isInteger(output_bytes) || output_bytes < 1024 || output_bytes > 1048576) throw new Error(`invalid output cap ${id}`);
   if (check.readiness_argv !== undefined && !argvOk(check.readiness_argv)) throw new Error(`invalid readiness ${id}`);
   if (check.test_paths !== undefined && (!Array.isArray(check.test_paths) || !check.test_paths.length || !check.test_paths.every(relPath))) throw new Error(`invalid test_paths ${id}`);

@@ -285,6 +285,13 @@ try {
   assert.equal(response.host_execution_available,false,'unregistered fixture repository cannot execute');
   assert.equal(typeof response.host_execution_unavailable_reason,'string');
 
+  await test('owner check timeout follows the host wall ceiling', () => {
+    const spec={argv:['true'],timeout_ms:1500000,host_budget:{...HOST_BUDGET_CEILINGS,wall_ms:1800000}};
+    assert.equal(normalizeCheck(spec,'long').timeout_ms,1500000);
+    assert.equal(normalizeCheck({...spec,timeout_ms:HOST_BUDGET_CEILINGS.wall_ms},'long').timeout_ms,HOST_BUDGET_CEILINGS.wall_ms);
+    assert.throws(()=>normalizeCheck({...spec,timeout_ms:HOST_BUDGET_CEILINGS.wall_ms+1},'long'),/invalid timeout long/);
+  });
+
   await test('one invalid owner budget is diagnosed by check and does not hide runnable siblings', () => {
     const checkHome=fs.mkdtempSync(path.join(home,'owner-catalog-'));
     const config=path.join(checkHome,'.config','dalan');
