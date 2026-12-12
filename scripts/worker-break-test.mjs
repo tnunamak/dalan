@@ -10,8 +10,12 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { randomBytes } from 'node:crypto';
 import { Store } from '../src/store.mjs';
-import { checkAlerts } from '../src/alerts.mjs';
+import { checkAlerts, publishAlert } from '../src/alerts.mjs';
 import { explainStatus } from '../src/status-evidence.mjs';
+
+// Supply the loopback test publisher explicitly; production attention never falls back to ntfy.
+const checkTestAlerts=(store,log)=>checkAlerts(store,log,{alert:(title,message,idempotencyKey,options)=>
+  publishAlert(title,message,log,{idempotencyKey,skipLog:options?.logged===true})});
 
 const home=await mkdtemp(join(tmpdir(),'dalan-bridge-break-'));
 const assert=(ok,message)=>{if(!ok) throw new Error(message);};
@@ -95,29 +99,29 @@ try {
     process.env.DOT_BRIDGE_ALERTS_FILE=join(home,'alerts.env');process.env.HOME=home;
     const s=fresh('alerts');s.submit(payload('secret_req','do not leak this brief'),'thread-x','e','owner');deliverAll(s);
     call(s);now+=MIN;s.eventResult('sub_a',200);now+=19*MIN;
-    await checkAlerts(s,()=>{});
+    await checkTestAlerts(s,()=>{});
     const starts=()=>received.filter(x=>x.body.startsWith('worker_break:')), ends=()=>received.filter(x=>x.body.startsWith('worker_break resolved'));
     assert(starts().length===0,'inferred break paged before 30 minutes of observed queued work');
-    now+=30*MIN;await checkAlerts(s,()=>{});
+    now+=30*MIN;await checkTestAlerts(s,()=>{});
     assert(starts().length===1&&starts()[0].title==='Dalan attention'&&/\(inferred\)/.test(starts()[0].body),'start alert: '+JSON.stringify(received));
     assert(/may be on a usage break/.test(starts()[0].body)&&/Not confirmed, so nothing is held/.test(starts()[0].body)&&!/limited to one probe/.test(starts()[0].body),'inferred start alert text: '+starts()[0].body);
     assert(!starts()[0].body.includes('leak')&&!starts()[0].body.includes('secret_req'),'start alert leaks assignment text');
-    for(let i=0;i<3;i++){now+=MIN;await checkAlerts(s,()=>{});}
+    for(let i=0;i<3;i++){now+=MIN;await checkTestAlerts(s,()=>{});}
     assert(starts().length===1&&ends().length===0,'start alert repeated or early end');
-    call(s);await checkAlerts(s,()=>{});await checkAlerts(s,()=>{});
+    call(s);await checkTestAlerts(s,()=>{});await checkTestAlerts(s,()=>{});
     assert(ends().length===1&&ends()[0].title==='Dalan recovered'&&/by tool_call/.test(ends()[0].body),'end alert: '+JSON.stringify(ends()));
     // an owner break alerts the same way, once each edge
-    s.setBreak('Your worker is on a break.');await checkAlerts(s,()=>{});await checkAlerts(s,()=>{});
+    s.setBreak('Your worker is on a break.');await checkTestAlerts(s,()=>{});await checkTestAlerts(s,()=>{});
     assert(starts().length===1,'owner break paged before its threshold');
-    now+=30*MIN;await checkAlerts(s,()=>{});await checkAlerts(s,()=>{});
+    now+=30*MIN;await checkTestAlerts(s,()=>{});await checkTestAlerts(s,()=>{});
     assert(starts().length===2&&/\(owner\): Your worker is on a break\./.test(starts()[1].body),'owner start alert: '+JSON.stringify(starts()));
     assert(/the worker is on a usage break/.test(starts()[1].body)&&/limited to one probe every 30 min/.test(starts()[1].body),'owner start alert text: '+starts()[1].body);
-    s.clearBreak();await checkAlerts(s,()=>{});await checkAlerts(s,()=>{});
+    s.clearBreak();await checkTestAlerts(s,()=>{});await checkTestAlerts(s,()=>{});
     assert(ends().length===2&&/by owner/.test(ends()[1].body),'owner end alert');
     // a failed publish is retried next minute, not lost
-    now+=MIN;s.setBreak('ntfy down');await checkAlerts(s,()=>{});
+    now+=MIN;s.setBreak('ntfy down');await checkTestAlerts(s,()=>{});
     await new Promise(r=>ntfy.close(r));
-    now+=30*MIN;let failed=false;try{await checkAlerts(s,()=>{});}catch{failed=true;}
+    now+=30*MIN;let failed=false;try{await checkTestAlerts(s,()=>{});}catch{failed=true;}
     assert(failed&&s.breakAlertsDue().length===1,'failed publish marked as sent');
     ntfy=null;
     s.db.close();
@@ -327,13 +331,13 @@ try {
     const received=[];const server=http.createServer(async(req,res)=>{let body='';for await(const b of req)body+=b;received.push({title:req.headers.title,body});res.writeHead(200).end('ok');});
     await new Promise(r=>server.listen(0,'127.0.0.1',r));
     await writeFile(join(home,'alerts.env'),`NTFY_URL=http://127.0.0.1:${server.address().port}/t\n`,{mode:0o600});
-    await checkAlerts(s,()=>{});await checkAlerts(s,()=>{});
+    await checkTestAlerts(s,()=>{});await checkTestAlerts(s,()=>{});
     const pages=()=>received.filter(x=>x.body.startsWith('usage_over_estimate'));
     assert(pages().length===0,'over-estimate paged before 30 minutes');
-    now+=30*MIN;await checkAlerts(s,()=>{});await checkAlerts(s,()=>{});
+    now+=30*MIN;await checkTestAlerts(s,()=>{});await checkTestAlerts(s,()=>{});
     assert(pages().length===1&&/^usage_over_estimate: (?:tool_calls_per_hour \d+\/1000; )?tool_calls_per_24h 25\d\d\/2500 \(configured 10000, learned 33 from break \d+, floored\)\. Estimates only; the bridge holds no work for them\./.test(pages()[0].body),'over-estimate alert: '+JSON.stringify(received));
     now+=61*MIN;const cleared=s.clearLearnedLimits();/* the hour leaves the window; only the learned 24 h estimate was still reached */
-    await checkAlerts(s,()=>{});
+    await checkTestAlerts(s,()=>{});
     assert(pages().length===2&&pages()[1].title==='Dalan recovered','over-estimate recovery alert: '+JSON.stringify(pages()));
     await new Promise(r=>server.close(r));
     assert(cleared.cleared>0&&s.learnedLimits().length===0&&s.overEstimate(limits).length===0,'clear learned: '+JSON.stringify(cleared));
@@ -404,7 +408,7 @@ try {
     // The rewound fixture carries the break table under its original name.
     s.db.exec('DROP TABLE break_notices; DROP TABLE dot_breaks; DROP TABLE worker_calls; PRAGMA user_version=24;');s.db.close();
     s=new Store(file,{now:()=>now,limits});
-    assert(s.db.prepare('PRAGMA user_version').get().user_version===81,'migration 25+26+27 version');
+    assert(s.db.prepare('PRAGMA user_version').get().user_version===82,'migration 25+26+27 version');
     assert(s.claims().length===1&&s.claims()[0].claim_id===c.claim_id&&s.claims()[0].epoch===1,'claim lost in migration 25');
     s.progress('m1',c.claim_id,'still valid','local-principal');
     call(s);s.setBreak('after migration');
@@ -424,7 +428,7 @@ try {
       CREATE INDEX worker_calls_minute ON worker_calls(minute); PRAGMA user_version=25;`);
     s.db.prepare('INSERT INTO worker_calls VALUES(?,?,?)').run('dot',Math.floor((T-30*MIN)/60000),7);s.db.close();
     s=new Store(file,{now:()=>now,limits});
-    assert(s.db.prepare('PRAGMA user_version').get().user_version===81,'migration 26 version');
+    assert(s.db.prepare('PRAGMA user_version').get().user_version===82,'migration 26 version');
     const rows=s.db.prepare('SELECT subject,tool,count,bytes FROM worker_calls').all().map(r=>({...r}));
     assert(JSON.stringify(rows)==='[{"subject":"dot","tool":"unrecorded","count":7,"bytes":null}]','migrated rows: '+JSON.stringify(rows));
     assert(s.db.prepare("SELECT 1 FROM sqlite_master WHERE name='worker_calls_minute'").get(),'minute index lost');

@@ -123,7 +123,7 @@ test('opening a v78 store twice preserves the existing result and lifecycle',t=>
     ALTER TABLE check_jobs DROP COLUMN delegated_finish_facts; PRAGMA user_version=78;`);
   for(let i=0;i<2;i++) {
     const store=f.reopen();
-    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,81);
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,82);
     assert.equal(JSON.stringify(rawReport()),reportBefore);
     assert.equal(JSON.stringify(lifecycle()),lifecycleBefore);
     assert.equal(JSON.stringify(store.get(id).report),JSON.stringify(before));

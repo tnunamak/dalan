@@ -9,8 +9,12 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { randomBytes } from 'node:crypto';
 import { Store } from '../src/store.mjs';
-import { checkAlerts } from '../src/alerts.mjs';
+import { checkAlerts, publishAlert } from '../src/alerts.mjs';
 import { explainStatus } from '../src/status-evidence.mjs';
+
+// Supply the loopback test publisher explicitly; production attention never falls back to ntfy.
+const checkTestAlerts=(store,log)=>checkAlerts(store,log,{alert:(title,message,idempotencyKey,options)=>
+  publishAlert(title,message,log,{idempotencyKey,skipLog:options?.logged===true})});
 
 const home=await mkdtemp(join(tmpdir(),'dalan-bridge-wake-'));
 const assert=(ok,message)=>{if(!ok) throw new Error(message);};
@@ -242,7 +246,7 @@ try {
     while(now+90*SEC<created+2*HOUR){now+=90*SEC;wakes+=tick(s);deliverAll(s);}
     assert(wakes===Math.floor((2*HOUR-1)/(90*SEC)),`wakes inside the window: ${wakes}`);
     assert(s.status({limits}).unclaimed_after_reannounce.count===0,'unclaimed inside the window');
-    await checkAlerts(s,()=>{});
+    await checkTestAlerts(s,()=>{});
     assert(!received.some(x=>x.body.startsWith('unclaimed_queued:')),'alert inside the window');
     // past the window the item stays eligible but backs off: one re-wake per rewakeStaleMs, counted from its last delivered wake
     now=created+2*HOUR;assert(tick(s)===0,'woke at the window edge, inside rewakeStaleMs of its last wake');
@@ -258,9 +262,9 @@ try {
     assert(s.db.prepare("SELECT status FROM assignments WHERE request_id='stuck'").get().status==='queued','window changed assignment status');
     assert(/ queued=1 unclaimed=1 normal=/.test(explainStatus(st)),'explain lacks unclaimed=1: '+explainStatus(st));
     assert(!/unclaimed=/.test(explainStatus({...st,unclaimed_after_reannounce:{count:0}})),'explain shows unclaimed=0');
-    await checkAlerts(s,()=>{});await checkAlerts(s,()=>{});
+    await checkTestAlerts(s,()=>{});await checkTestAlerts(s,()=>{});
     assert(!received.some(x=>x.body.startsWith('unclaimed_queued:')),'unclaimed condition paged before 30 minutes');
-    now+=30*MIN;await checkAlerts(s,()=>{});await checkAlerts(s,()=>{});
+    now+=30*MIN;await checkTestAlerts(s,()=>{});await checkTestAlerts(s,()=>{});
     const alerts=received.filter(x=>x.body.startsWith('unclaimed_queued:'));
     assert(alerts.length===1&&alerts[0].title==='Dalan attention','unclaimed_queued alert count: '+alerts.length);
     assert(alerts[0].body.startsWith(`unclaimed_queued: 1 queued assignments outlived the 120 min re-wake window without a claim (oldest queued ${Math.round((now-created)/MIN)} min, 0 of 6 slots claimed). They are re-woken at most every 20 min;`),'alert text: '+alerts[0].body);
@@ -276,7 +280,7 @@ try {
     now+=HOUR;s.abandon('stuck');deliverAll(s);
     assert(s.status({limits}).unclaimed_after_reannounce.count===0,'requeued item counted as unclaimed');
     now+=90*SEC;assert(tick(s)===1&&pending(s)[0].request_id==='stuck','requeue did not restart the window');
-    await checkAlerts(s,()=>{});await checkAlerts(s,()=>{});
+    await checkTestAlerts(s,()=>{});await checkTestAlerts(s,()=>{});
     assert(received.filter(x=>x.title==='Dalan recovered'&&x.body==='unclaimed_queued resolved').length===1,'recovery notice missing or duplicated');
     s.db.close();
   }
@@ -362,7 +366,7 @@ try {
     preWorkerFixture(s);
     s.db.exec('ALTER TABLE notifications DROP COLUMN covers; PRAGMA user_version=22;');s.db.close();
     s=new Store(file,{now:()=>now,limits});
-    assert(s.db.prepare('PRAGMA user_version').get().user_version===81,'migration version');
+    assert(s.db.prepare('PRAGMA user_version').get().user_version===82,'migration version');
     assert(s.db.prepare("SELECT count(*) n FROM notifications WHERE covers IS NOT NULL").get().n===0,'old rows got covers');
     assert(s.claims().length===1&&s.claims()[0].claim_id===c.claim_id&&s.claims()[0].epoch===1,'claim lost in migration');
     s.progress('m1',c.claim_id,'still valid','local-principal');
@@ -381,7 +385,7 @@ try {
     s.db.exec(`DROP INDEX notifications_request_state;DROP INDEX notifications_wake_gate;DROP INDEX notifications_wake_time;DROP INDEX notifications_wake_latest;
       ALTER TABLE notifications DROP COLUMN wake_kind;PRAGMA user_version=23;`);s.db.close();
     s=new Store(file,{now:()=>now,limits});
-    assert(s.db.prepare('PRAGMA user_version').get().user_version===81,'migration 24 version');
+    assert(s.db.prepare('PRAGMA user_version').get().user_version===82,'migration 24 version');
     const kinds=s.db.prepare("SELECT kind,request_id,wake_kind FROM notifications ORDER BY rowid").all().map(r=>`${r.kind}:${r.request_id}:${r.wake_kind}`).join(',');
     assert(kinds==='event:n1:submit,event:n2:submit,event:n1:owner_note,event:null:message','wake_kind backfill: '+kinds);
     const indexes=s.db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name LIKE 'notifications_%' ORDER BY name").all().map(r=>r.name).join(',');
