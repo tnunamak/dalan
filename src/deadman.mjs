@@ -115,8 +115,10 @@ export class Deadman {
     this.db.exec(`
       UPDATE episodes SET initial_state='uncertain',uncertain_at=unixepoch('subsec') * 1000,last_error='process ended during publish' WHERE initial_state='sending';
       UPDATE episodes SET reminder_state='uncertain',last_error='process ended during publish' WHERE reminder_state='sending';
-      UPDATE episodes SET initial_state='pending',next_attempt_at=0 WHERE initial_state='configuration_error';
-      UPDATE episodes SET reminder_state='waiting',next_attempt_at=0 WHERE reminder_state='configuration_error';`);
+      UPDATE episodes SET initial_state=CASE WHEN closed_at IS NULL THEN 'pending' ELSE 'suppressed_recovered' END,
+        next_attempt_at=CASE WHEN closed_at IS NULL THEN 0 ELSE next_attempt_at END WHERE initial_state='configuration_error';
+      UPDATE episodes SET reminder_state=CASE WHEN closed_at IS NULL THEN 'waiting' ELSE 'suppressed_recovered' END,
+        next_attempt_at=CASE WHEN closed_at IS NULL THEN 0 ELSE next_attempt_at END WHERE reminder_state='configuration_error';`);
     for(const row of this.db.prepare('SELECT id,initial_publication_id,reminder_publication_id FROM episodes').all())
       this.db.prepare('UPDATE episodes SET initial_publication_id=COALESCE(initial_publication_id,?),reminder_publication_id=COALESCE(reminder_publication_id,?) WHERE id=?')
         .run(randomUUID(),randomUUID(),row.id);
@@ -210,7 +212,9 @@ export class Deadman {
       else if (result.state === 'safe_failure') this.db.prepare(`UPDATE episodes SET
         initial_state=CASE WHEN closed_at IS NULL THEN 'pending' ELSE 'suppressed_recovered' END,
         next_attempt_at=?,last_error=? WHERE id=? AND initial_state='sending'`).run(now + this.config.retryMs, result.reason, episode.id);
-      else if (result.state === 'configuration_error') this.db.prepare("UPDATE episodes SET initial_state='configuration_error',last_error=? WHERE id=? AND initial_state='sending'").run(result.reason, episode.id);
+      else if (result.state === 'configuration_error') this.db.prepare(`UPDATE episodes SET
+        initial_state=CASE WHEN closed_at IS NULL THEN 'configuration_error' ELSE 'suppressed_recovered' END,
+        last_error=? WHERE id=? AND initial_state='sending'`).run(result.reason, episode.id);
       else this.db.prepare("UPDATE episodes SET initial_state='uncertain',uncertain_at=?,last_error='publisher outcome uncertain' WHERE id=? AND initial_state='sending'").run(now, episode.id);
       return;
     }
@@ -221,7 +225,9 @@ export class Deadman {
       else if (result.state === 'safe_failure') this.db.prepare(`UPDATE episodes SET
         reminder_state=CASE WHEN closed_at IS NULL THEN 'waiting' ELSE 'suppressed_recovered' END,
         next_attempt_at=?,last_error=? WHERE id=? AND reminder_state='sending'`).run(now + this.config.retryMs, result.reason, episode.id);
-      else if (result.state === 'configuration_error') this.db.prepare("UPDATE episodes SET reminder_state='configuration_error',last_error=? WHERE id=? AND reminder_state='sending'").run(result.reason, episode.id);
+      else if (result.state === 'configuration_error') this.db.prepare(`UPDATE episodes SET
+        reminder_state=CASE WHEN closed_at IS NULL THEN 'configuration_error' ELSE 'suppressed_recovered' END,
+        last_error=? WHERE id=? AND reminder_state='sending'`).run(result.reason, episode.id);
       else this.db.prepare("UPDATE episodes SET reminder_state='uncertain',uncertain_at=?,last_error='publisher reminder outcome uncertain' WHERE id=? AND reminder_state='sending'").run(now, episode.id);
     }
   }
