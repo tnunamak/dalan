@@ -76,7 +76,8 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
     const grant = db.prepare('SELECT worker,scope FROM tool_grants WHERE tool=? AND worker IN (?,?) ORDER BY worker LIMIT 1')
       .get(row.name, worker, scopedGrantWorker(worker));
     if (!grant || grant.worker === worker) return grant;
-    if (!handlerFor(row)?.authorizeGrant || toolClass(row) !== 'read') return null;
+    // A handler that declares scopedWrite may hold an assignment-scoped grant for a write tool (an attached command tool).
+    if (!handlerFor(row)?.authorizeGrant || (toolClass(row) !== 'read' && handlerFor(row).scopedWrite !== true)) return null;
     const scope = grantScope(grant);
     return scope && Date.parse(scope.expires_at) > now() ? grant : null;
   };
@@ -84,7 +85,7 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
     const grant = currentGrant(row, worker);
     if (!grant) return null;
     const scope = grant.worker === scopedGrantWorker(worker) ? grantScope(grant) : null;
-    if (scope && !handlerFor(row).authorizeGrant(scope, args)) return null;
+    if (scope && !handlerFor(row).authorizeGrant(scope, args, worker)) return null;
     return { scope };
   };
   function hasScopedReadGrant(tool, worker, args) {
@@ -105,7 +106,8 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
   // leave an old message that a later register, grant or enable of the same tool would deliver.
   const atomically = fn => store.inTransaction(fn);
 
-  function register(spec) {
+  // Validates a spec exactly as register() does, writes nothing and returns the normalized definition.
+  function prepare(spec, { allowExisting = false } = {}) {
     const bad = (code, message) => refuse(code, message);
     if (!spec || typeof spec !== 'object') bad('invalid_tool', 'tool spec must be an object');
     const { name, description, inputSchema, handler } = spec;
@@ -121,13 +123,20 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
     if (!Object.hasOwn(handlers, handler.kind) || !impl) bad('unknown_handler_kind', `handler kind "${handler.kind.slice(0, 40)}" is not available`);
     if (impl.destructive === true || FORBIDDEN_KIND.test(handler.kind)) bad('forbidden_handler', 'handlers that delete or overwrite are not allowed');
     const { kind, ...config } = handler;
-    if (configStrings(config).some(s => FORBIDDEN_WORD.test(s.trim()))) bad('forbidden_handler', 'handlers that delete or overwrite are not allowed');
+    // A handler that runs a command declares destructive:false by contract (a test suite deletes its own temp files), so the word
+    // filter covers only the name and description for it.
+    const words = impl.commandHandler === true ? [name, description] : configStrings(config);
+    if (words.some(s => FORBIDDEN_WORD.test(s.trim()))) bad('forbidden_handler', 'handlers that delete or overwrite are not allowed');
     const allowed = new Set(impl.configKeys ?? []);
     for (const key of Object.keys(config)) if (!allowed.has(key)) bad('invalid_tool', `handler config key "${key.slice(0, 40)}" is not allowed for ${kind}`);
     if (impl.effectClass && spec.class !== impl.effectClass) bad('invalid_tool', `${kind} tools have side effects, so they must be registered with class "${impl.effectClass}"`);
     impl.validateConfig?.(config, { name, inputSchema: normalized });
-    if (getTool(name)) bad('duplicate_tool', `tool "${name}" is already registered`);
+    if (!allowExisting && getTool(name)) bad('duplicate_tool', `tool "${name}" is already registered`);
     const hash = schemaHash({ name, description, input_schema: normalized, class: spec.class, handler: { kind, ...config } });
+    return { name, description, normalized, kind, config, hash, spec };
+  }
+  function register(spec) {
+    const { name, description, normalized, kind, config, hash } = prepare(spec);
     // Unsent rows left under this name (by an older build or a crash) belong to no registration and are discarded here.
     atomically(() => {
       db.prepare('INSERT INTO registered_tools(name,description,input_schema,class,handler,schema_hash,enabled,created_at) VALUES(?,?,?,?,?,?,1,?)')
@@ -171,7 +180,7 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
     if (!row) refuse('unknown_tool', `tool "${String(name).slice(0, 64)}" is not registered`);
     if (typeof worker !== 'string' || !WORKER.test(worker)) refuse('invalid_tool', 'worker must be a worker name');
     const impl = handlerFor(row);
-    const restricted = scope != null && typeof impl?.prepareGrant === 'function' && toolClass(row) === 'read';
+    const restricted = scope != null && typeof impl?.prepareGrant === 'function' && (toolClass(row) === 'read' || impl.scopedWrite === true);
     if (scope != null && !restricted) {
       if (!scope || Object.keys(scope).join() !== 'threads' || !Array.isArray(scope.threads) ||
           scope.threads.some(id=>typeof id!=='string'||!id||id.length>128)) refuse('invalid_tool', 'scope must be {threads: [thread IDs]}');
@@ -518,7 +527,7 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
         return {...row,worker:publicGrantWorker(row.worker),scope,expires_at:scope?.expires_at??null};
       });
   }
-  return { register, remove, grant, revoke, list, listGrants, listTools, hasWorkerTools, registryVersion, callTool, hasScopedReadGrant, setEnabled, lastChange, initializeT3Grants, initializeWorkerTools, t3Threads };
+  return { register, prepare, getTool: name => { const row = getTool(name); return row ? { ...row, handler: JSON.parse(row.handler) } : null; }, remove, grant, revoke, list, listGrants, listTools, hasWorkerTools, registryVersion, callTool, hasScopedReadGrant, setEnabled, lastChange, initializeT3Grants, initializeWorkerTools, t3Threads };
 }
 
 // ---- t3_post: the owner_message handler ----------------------------------------------------------------------------

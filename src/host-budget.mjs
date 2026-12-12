@@ -15,7 +15,7 @@ import { normalizeFirstPartyBuild } from './delegated-build-output-cache.mjs';
 // The 4 GiB memory ceiling covers the heaviest measured suite-class workload. The metric is the cgroup's peak, which counts page cache and
 // tmpfs pages, so it runs well above the largest single process: a vitest suite on my-two-cents peaked at 2.2 GiB (1.2 GiB resident) on
 // 2026-11-26, and the full suite at over 3.1 GiB when stopped. One unit runs per user at a time.
-export const HOST_BUDGET_CEILINGS = Object.freeze({ cpu_ms: 120000, wall_ms: 180000, memory_bytes: 4 * 1024 ** 3, processes: 192, disk_write_bytes: 512 * 1024 ** 2, output_bytes: 1024 ** 2 });
+export const HOST_BUDGET_CEILINGS = Object.freeze({ cpu_ms: 1800000, wall_ms: 1800000, memory_bytes: 16 * 1024 ** 3, processes: 1024, disk_write_bytes: 4 * 1024 ** 3, output_bytes: 8 * 1024 ** 2 });
 // The 512 MiB disk ceiling (the tmpfs also holds the candidate copy) covers a cold Go build: the build cache of a mid-size module
 // (clawmeter: 143 MB cached, about the same again in $WORK) did not fit in 256 MiB, measured 2026-11-26. A check asks for what it needs.
 // A workload the kernel OOM-killed is not restarted at once: the same workload

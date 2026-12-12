@@ -63,7 +63,11 @@ import { parseExecution, parseRequiredCapabilities, admitHostExecution, admitAda
 import { isFilteredHostRead } from './host-execution-policy.mjs';
 import { describeHostCheckObservations } from './delegated-result-fields.mjs';
 import { settleVerificationWithoutRun } from './delegated-results-store.mjs';
-import { assignmentInput, loadCapacity, mirrorPath, ownerChecks } from './projects.mjs';
+import { assignmentInput, loadCapacity, mirrorPath, ownerChecks, hostGitEnv } from './projects.mjs';
+import { createLentEnvironments, LentError } from './lent-env.mjs';
+import { createLentSource, createMirrorProvider } from './lent-source.mjs';
+import { createLentRuns } from './lent-run.mjs';
+import { createLentTools } from './lent-tools.mjs';
 import { createPinOfferReadiness } from './pin-offer-readiness.mjs';
 import { authConfig, assertPublicRouteAuth, isLoopbackBindHost, protectedResource, challenge, verifyBearer, needScope } from './auth.mjs';
 import { beginMcpOutcome, recordMcpResponse, pathShape, uaToken } from './mcp-outcome.mjs';
@@ -318,7 +322,22 @@ logShutdownSignals(log);
 const scopedInputIdentity = row => createHash('sha256')
   .update(JSON.stringify([row.assignment, row.claim.epoch])).digest('hex');
 const t3PostHandler=createT3PostHandler({store,now:()=>store.nowMs()});
+// Lent execution: commands a job's sender attaches run on this computer as durable systemd user units, and the worker follows them.
+const lentEnvironments=createLentEnvironments({file:readEnv('DALAN_LENT_EXEC_FILE')||path.join(configDir,'lent-exec.json')});
+const lentSource=createLentSource({mirrorFor:createMirrorProvider({root:path.join(dataDir,'lent-mirrors'),env:()=>hostGitEnv(),
+  candidates:(repo,{worker}={})=>[()=>mirrorPath(repo,{worker}),()=>mirrorPath(repo)].flatMap(f=>{try{return [f()];}catch{return [];}})})});
+const lentRuns=createLentRuns({store,root:path.join(dataDir,'runs'),environments:lentEnvironments,source:lentSource,log:entry=>log(entry)});
+// The worker's claimed workspace as a frozen source: its pinned base and its patch, read the same way workspace_result reads them.
+const lentClaimSource=({requestId,claimId,worker})=>{
+  if(!workspace) throw new LentError('workspace_unavailable','this bridge has no workspace support, so a claimed workspace cannot be a run source');
+  const claim=store.get(requestId).claim;
+  const ctx=workspace.ensure(requestId,claimId,claim.subject,true,worker);
+  const {patch}=workspace.diff(ctx.dir,ctx.input.base_sha);
+  return {repo:ctx.input.github_repo,request_id:requestId,claim_id:claimId,epoch:claim.epoch,base_sha:ctx.input.base_sha,patch,mirror:ctx.mirror};
+};
+const lentTools=createLentTools({store,lent:lentRuns,environments:lentEnvironments,source:lentSource,claimSource:lentClaimSource,now:()=>Date.now()});
 const toolRegistry=createToolRegistry({store,now:()=>store.nowMs(),handlers:{
+  ...lentTools.handlers,
   t3_post:t3PostHandler,
   scoped_input_artifact:{
     effectClass:'read',
@@ -552,7 +571,10 @@ function withAvailableChecks(response,workerSurface=false,worker='dot',subject=n
   const hasRepo=response.assignment?.inputs?.some(input=>input?.github_repo);
   const execution=response.execution??(hasRepo?store.db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(response.request_id)?.execution:undefined);
   const pinReadiness=response.report?{}:workerCheckReadiness(response.assignment,execution);
-  const enriched={...response,...questionGuidance,...pinReadiness,artifacts,checks,...(blocker?{queue_blocker:blocker}:{}),...(checks.some(c=>c.evidence)?{not_identified:NOT_IDENTIFIED}:{})};
+  const attached=workerSurface?lentTools.attachedNames(response.request_id):[];
+  const lentRunList=lentTools.runsFor(response.request_id);
+  const lentFields={...(attached.length?{available_tools:attached,tool_guidance:'This job has command tools attached by its sender. They are listed by list_tools; call one with call_tool_write, then follow the run with run_follow (call_tool_read) and read its files with run_files. A run keeps going if your turn ends.'}:{}),...(lentRunList.length?{runs:lentRunList}:{})};
+  const enriched={...response,...questionGuidance,...pinReadiness,...lentFields,artifacts,checks,...(blocker?{queue_blocker:blocker}:{}),...(checks.some(c=>c.evidence)?{not_identified:NOT_IDENTIFIED}:{})};
   if(!workspaceEnabled||(response.assignment?.execution_scope!=='implementation'&&!(execution==='host'&&isFilteredHostRead(response.assignment)))) return enriched;
   if(workerSurface&&workspaceAllowed===null) {
     try { workspaceAllowed=workerWorkspaceAllowed(worker,response.request_id); }
@@ -2415,6 +2437,7 @@ const adminServer=http.createServer(async(req,res)=>{
     log({kind:'admin_call',route:url.pathname,method:req.method});
     if(url.pathname==='/submit'&&(url.searchParams.get('dry_run')==='1'||body.dry_run===true)) throw new Error('dry run requires POST /submit-preview; /submit always submits');
     if((url.pathname==='/submit'||url.pathname==='/submit-preview')&&body.routing!==undefined) {
+      if(body.tools!==undefined) throw new Error('attach_requires_one_worker: a job with attached tools must name its worker (--worker NAME), not a routing policy');
       if(body.subagent_id!==undefined||req.headers['x-subagent-owner-capability']!==undefined) throw new Error('subagent_unavailable');
       return json(res,200,await submitPolicy(body,req,url.pathname==='/submit-preview'));
     }
@@ -2533,6 +2556,13 @@ const adminServer=http.createServer(async(req,res)=>{
         assertRepoAllowed(storedTarget,existingRequest.assignment);
       }
       assertRepoAllowed(storedTarget??target??'dot',payload);
+      // Attached command tools: only a requester holding the owner key may attach, and every refusal comes before anything is stored.
+      let attachPrepared=null;
+      if(body.tools!==undefined) {
+        try { adminOperator(req); } catch { throw new Error('attach_requires_owner: attaching tools to a job needs the owner key (run dalan submit from the owner account on this computer)'); }
+        try { attachPrepared=await lentTools.prepareAttach(toolRegistry,body.tools,{requestId:payload.request_id,worker:storedTarget??target??'dot'}); }
+        catch(error) { if(error instanceof LentError||error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
+      }
       if(body.max_queued!==undefined&&(!Number.isSafeInteger(body.max_queued)||body.max_queued<1)) throw new Error('invalid max_queued');
       if(body.caller_waiting!==undefined&&typeof body.caller_waiting!=='boolean') throw new Error('invalid caller_waiting');
       if(body.review!==undefined&&typeof body.review!=='boolean') throw new Error('invalid review');
@@ -2664,6 +2694,11 @@ const adminServer=http.createServer(async(req,res)=>{
       if(supersedes&&!result.duplicate) {
         const targetId=supersedes.target_id,waiter=waiters.get(targetId);
         if(waiter) { waiters.delete(targetId); clearTimeout(waiter.timer); json(waiter.res,200,waitSummary(targetId)); }
+      }
+      if(attachPrepared) {
+        try { lentTools.commitAttach(toolRegistry,attachPrepared,{requestId:payload.request_id,worker:storedTarget??target??'dot'}); }
+        catch(error) { if(error instanceof LentError||error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
+        log({kind:'tools_attached',request_id:payload.request_id,tools:attachPrepared.map(t=>t.name)});
       }
       log({kind:'submit_admitted',...rejected,duplicate:result.duplicate,attempt_latency_ms:Date.now()-requestStartedAt,bytes:order?.bytes??null});
       // A retry validates nothing, so the narrowing it reports comes from the stored assignment.
@@ -2808,6 +2843,20 @@ const adminServer=http.createServer(async(req,res)=>{
       const paused=store.paused(), dotBreak=!!store.holdingBreak();
       const held=paused?'paused':dotBreak?'worker_break':null;
       return json(res,200,{states,refill:{held,paused,worker_break:dotBreak,break_active:!!store.activeBreak(),throttled:false}});
+    }
+    // The owner's own view of lent runs (dalan run ...): the same run a worker follows, outside any worker path.
+    if(url.pathname==='/runs'||url.pathname.startsWith('/runs/')) {
+      adminOperator(req);
+      const q=url.searchParams, num=name=>q.get(name)===null?undefined:Number(q.get(name));
+      try {
+        const action=url.pathname.slice(5);
+        if(action===''&&req.method==='GET') return json(res,200,lentTools.owner.list());
+        if(action==='/get'&&req.method==='GET') return json(res,200,lentTools.owner.get(q.get('id')));
+        if(action==='/tail'&&req.method==='GET') return json(res,200,await lentTools.owner.tail(q.get('id'),{offset:num('offset'),wait_ms:num('wait_ms'),tail_lines:num('tail_lines')}));
+        if(action==='/files'&&req.method==='GET') return json(res,200,lentTools.owner.files(q.get('id'),{path:q.get('path')??undefined,offset:num('offset'),length:num('length'),grep:q.get('grep')??undefined,cursor:num('cursor')}));
+        if(action==='/cancel'&&req.method==='POST') return json(res,200,await lentTools.owner.cancel(str(body.id,'id',32)));
+        if(action==='/purge'&&req.method==='POST') return json(res,200,lentTools.owner.purge());
+      } catch(error) { if(error instanceof LentError||error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
     }
     if(url.pathname==='/tools'&&req.method==='GET') { adminOperator(req); return json(res,200,{tools:toolRegistry.list()}); }
     if(url.pathname.startsWith('/tools/')&&req.method==='POST') {
@@ -3250,6 +3299,8 @@ function startBackground() {
     home, configDir, origin: new URL(as.publicUrl).origin, secret, canWrite: () => !sealing()&&!updateWindowOpen(),
   }));
   store.recoverSends();
+  // Runs lent to workers survive this process: adopt the live ones and settle the rest from kept evidence.
+  void lentRuns.recover().then(()=>lentRuns.startTimer()).catch(error=>log({kind:'lent_recover_failed',error:String(error?.message).slice(0,200)}));
   // A boot is a reopen: a restart during quiesce ends it with no off call, and time the process was down was not claimable time.
   // Ordinary restarts retain earned eligibility; explicit pause and quiesce own the resets.
   // Off with DALAN_LOOPBACK_PROBE_MS=0. It asks the bridge's own listener a question every 30 s (default) and logs a slow or failed answer.

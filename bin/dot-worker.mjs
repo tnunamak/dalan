@@ -75,7 +75,7 @@ const FIRST_JOB_URL=docsUrl('docs/manual-setup.md','submit-finish-and-read-the-r
 const cli=json?'dalan':cliCommand(process.argv[1]);
 // Every option a command reads. An option it does not know is refused, so a typo is not ignored in silence.
 const SUBMIT_FLAGS=['--stdin','--json','--review','--wait','--dry-run','--queue-anyway','--refuse-defer','--allow-scope-prune','--fix-scope','--background','--caller-waiting','--allow-main','--exclude-sensitive'];
-const SUBMIT_VALUES=['--eligible','--policy','--file','--brief','--worker','--thread','--deliver','--timeout','--execution','--require-capability','--objective-key','--revision','--task-kind','--source','--revises','--follows','--sensitive-scope-override','--defer-if-queued','--producer-thread'];
+const SUBMIT_VALUES=['--eligible','--policy','--file','--brief','--worker','--thread','--deliver','--timeout','--execution','--require-capability','--objective-key','--revision','--task-kind','--source','--revises','--follows','--sensitive-scope-override','--defer-if-queued','--producer-thread','--tool'];
 const SUBMIT_OPTIONS=[...SUBMIT_FLAGS,...SUBMIT_VALUES];
 const existingRequestId=/^[-\w]{8,128}$/;
 // A single-dash request ID is positional; double-dash words are still options.
@@ -704,7 +704,12 @@ async function main() {
       const meta=Object.fromEntries(metaFields.map(k=>[k,given[k]??savedMeta()[k]??(k==='source'?'agent':null)]));
       const revisesId=revisesGiven??saved.revises??null;
       const followsId=followsGiven??saved.follows??null;
-      const send=()=>request(dryRun?'/submit-preview':'/submit', 'POST', { ...(worker?{worker}:{}), ...(routing?{routing,destination_revisions:destinationRevisions}:{}), delivery, assignment: body, owner_token:saved.token, review, ...(background?{background:true}:{}), ...(callerWaiting?{caller_waiting:true}:{}), meta, ...(revisesId?{revises:{prior_id:revisesId,prior_token:receipt(revisesId).token}}:{}), ...(followsId?{follows:{prior_id:followsId,prior_token:receipt(followsId).token}}:{}), ...(args.includes('--sensitive-scope-override')?{sensitive_scope_override:option('--sensitive-scope-override')}:{}), ...(args.includes('--allow-main')?{allow_main:true}:{}), ...(args.includes('--exclude-sensitive')?{exclude_sensitive:true}:{}), ...(execution?{execution}:{}), ...(requiredCapabilities?{required_capabilities:requiredCapabilities}:{}), ...(dryRun?{dry_run:true}:{...(refuseDefer?{refuse_defer:true}:{}),...(queueAnyway?{queue_anyway:true}:{})}), ...(args.includes('--defer-if-queued')?{defer_queued:Number(option('--defer-if-queued'))}:{}) },args.includes('--allow-main')?{'x-operator-key':operator()}:{});
+      // --tool FILE (repeatable): command tools the worker may call for this job. Reading and parsing happen here; the bridge validates.
+      const toolFiles=args.flatMap((a,i)=>a==='--tool'?[args[i+1]]:[]);
+      if(args.includes('--tool')&&toolFiles.some(f=>!f||f.startsWith('--'))) throw new Error('--tool requires the path of a tool definition file');
+      const attachTools=toolFiles.map(f=>{ let text; try { text=fs.readFileSync(f,'utf8'); } catch(e) { throw jobFix(`cannot read the tool file ${JSON.stringify(f)}: ${e.code==='ENOENT'?'no such file':e.message}`,'check the path, then run the same dalan submit command again'); } try { return JSON.parse(text); } catch(e) { throw jobFix(`the tool file ${JSON.stringify(f)} is not valid JSON: ${e.message}`,'correct the JSON, then run the same dalan submit command again'); } });
+      if(attachTools.length&&!worker) throw jobFix('--tool needs --worker NAME: attached tools belong to one worker','add --worker dot (or the worker that should run the job)');
+      const send=()=>request(dryRun?'/submit-preview':'/submit', 'POST', { ...(attachTools.length?{tools:attachTools}:{}), ...(worker?{worker}:{}), ...(routing?{routing,destination_revisions:destinationRevisions}:{}), delivery, assignment: body, owner_token:saved.token, review, ...(background?{background:true}:{}), ...(callerWaiting?{caller_waiting:true}:{}), meta, ...(revisesId?{revises:{prior_id:revisesId,prior_token:receipt(revisesId).token}}:{}), ...(followsId?{follows:{prior_id:followsId,prior_token:receipt(followsId).token}}:{}), ...(args.includes('--sensitive-scope-override')?{sensitive_scope_override:option('--sensitive-scope-override')}:{}), ...(args.includes('--allow-main')?{allow_main:true}:{}), ...(args.includes('--exclude-sensitive')?{exclude_sensitive:true}:{}), ...(execution?{execution}:{}), ...(requiredCapabilities?{required_capabilities:requiredCapabilities}:{}), ...(dryRun?{dry_run:true}:{...(refuseDefer?{refuse_defer:true}:{}),...(queueAnyway?{queue_anyway:true}:{})}), ...(args.includes('--defer-if-queued')?{defer_queued:Number(option('--defer-if-queued'))}:{}) },args.includes('--allow-main')||attachTools.length?{'x-operator-key':operator()}:{});
       try {
         try { result=await send(); }
         catch(error) {
@@ -834,6 +839,21 @@ async function main() {
         if (json) result = { ...result, explanation, ...(metrics ? { metrics } : {}) };
         else { result = explanation+recoveryLine; plainOutput = true; }
       } else if (!json) { result = formatStatusSummary(result, { home, url: bridgeOrigin(), trial: fs.existsSync(path.join(home, '.dalan-trial')), cli, envHome: process.env.DALAN_HOME })+recoveryLine; plainOutput = true; }
+      break;
+    }
+    case 'run': {
+      const usage='usage: dalan run list | get RUN_ID | tail RUN_ID [--offset N] [--lines N] [--wait MS] | files RUN_ID [PATH [--grep REGEX] [--offset N]] | cancel RUN_ID | purge [--json]';
+      const rest=args.filter(a=>a!=='--json'), [action,id]=rest, headers={'x-operator-key':operator()};
+      const flag=name=>{const i=rest.indexOf(name);return i<0?undefined:rest[i+1];};
+      const q=params=>Object.entries(params).filter(([,v])=>v!==undefined).map(([k,v])=>`${k}=${encodeURIComponent(v)}`).join('&');
+      const runId=/^[a-f0-9]{16}$/;
+      if(action==='list'&&rest.length===1) { result=await request('/runs','GET',null,headers); if(!json) { result=result.runs.length?result.runs.map(r=>`${r.run_id} ${r.state.padEnd(10)} ${r.worker} ${r.tool} job ${r.request_id} ${r.output_bytes} bytes${r.exit?` exit ${r.exit.code??r.exit.signal}`:''}`).join('\n'):'no runs'; plainOutput=true; } }
+      else if(action==='get'&&runId.test(id??'')) result=await request('/runs/get?'+q({id}),'GET',null,headers);
+      else if(action==='tail'&&runId.test(id??'')) { result=await request('/runs/tail?'+q({id,offset:flag('--offset'),tail_lines:flag('--lines'),wait_ms:flag('--wait')}),'GET',null,headers); if(!json) { result=`${result.chunk}${result.chunk.endsWith('\n')||!result.chunk?'':'\n'}-- ${result.state}, next offset ${result.next_offset}${result.exit?`, exit ${result.exit.code??result.exit.signal}`:''}`; plainOutput=true; } }
+      else if(action==='files'&&runId.test(id??'')) { const filePath=rest[2]&&!rest[2].startsWith('--')?rest[2]:undefined; result=await request('/runs/files?'+q({id,path:filePath,grep:flag('--grep'),offset:flag('--offset')}),'GET',null,headers); }
+      else if(action==='cancel'&&runId.test(id??'')) result=await request('/runs/cancel','POST',{id},headers);
+      else if(action==='purge'&&rest.length===1) result=await request('/runs/purge','POST',{},headers);
+      else throw new Error(usage);
       break;
     }
     case 'tool': {

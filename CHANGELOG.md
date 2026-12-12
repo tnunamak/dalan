@@ -2,6 +2,12 @@
 
 This file lists user-visible changes, newest first. Check the section for your target release before you upgrade.
 
+## 0.9.71
+
+- A job's sender can give the remote worker tools that run on the owner's computer. `dalan submit --worker NAME --tool FILE` attaches a command tool to one job (only with the owner key). The worker calls it through `call_tool_write`; each call starts a durable run in its own systemd user unit, which keeps going if the bridge restarts or the worker's turn ends. The worker follows a run with `run_follow` and reads its files with `run_files` (short calls, redacted output), and can stop it with `run_cancel`. `dalan run list|get|tail|files|cancel|purge` is the owner's view of the same runs, and the job result lists them. Environments (variables, secret env files, limits) and resources a tool may name come from the new `lent-exec.json` next to `checks.json`; secrets are masked in everything a worker reads. No bridge approvals are involved. The design is `docs/design/owner-lent-execution.md`.
+- The hard ceilings for a host check's `host_budget` are higher: cpu 1,800,000 ms, wall 1,800,000 ms, 1024 processes, 16 GiB memory, 4 GiB writable storage and 8 MiB output. The minima are unchanged, and each check still asks for what it needs in `checks.json`.
+- No database schema change (a new `lent_runs` table is added when the service starts; an older binary ignores it), so a rollback needs no data change.
+
 ## 0.9.70
 
 - A worker can take one job without hiding the rest of the queue. Dalan tracks pickup for each waiting job and start for each claim; a poll or progress note does not substitute for either.

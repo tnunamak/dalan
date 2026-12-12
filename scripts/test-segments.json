@@ -552,5 +552,10 @@
   "node scripts/offer-refusal-replay-e2e.mjs",
   "node --test scripts/owner-attention-hardening-test.mjs",
   "node --test scripts/dispatch-deadline-store-test.mjs",
-  "node --test src/dispatch-deadlines.test.mjs src/owner-attention.test.mjs"
+  "node --test src/dispatch-deadlines.test.mjs src/owner-attention.test.mjs",
+  "node --test src/lent-run.test.mjs",
+  "node --test src/lent-env.test.mjs",
+  "node --test src/lent-source.test.mjs",
+  "node --test src/lent-tools.test.mjs",
+  "node --test src/lent-attach.test.mjs"
 ]
