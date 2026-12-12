@@ -62,7 +62,7 @@ try {
   assert.equal(review.request_id, 'replay_dc816_review');
 
   // 2. Through `dalan submit`, whose brief is checked for file names (an offer's brief is the owner's own text and is not),
-  //    the conformance lead's recipe with a key file name in the brief is refused naming it and the brief, not scope_paths.
+  //    a recipe with a key file name in the brief is refused naming it and the brief, not scope_paths.
   //    (The name is built, not written out: a review of this file's diff would itself be refused for it.)
   const keyFileName = 'record' + '.key';
   const job = path.join(home, 'record-key.json');
