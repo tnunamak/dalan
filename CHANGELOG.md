@@ -2,6 +2,12 @@
 
 This file lists user-visible changes, newest first. Check the section for your target release before you upgrade.
 
+## Unreleased
+
+- A worker can take one job without hiding the rest of the queue. Dalan tracks pickup for each waiting job and start for each claim; a poll or progress note does not substitute for either.
+- Attention and worker notices go to the configured owner thread. Status and doctor show unresolved sends instead of treating a log line as delivery. ntfy still supports basic authentication for separate paging.
+- The bridge database moves to schema 82. To roll back, restore a backup taken before this upgrade; an older binary cannot use the upgraded database.
+
 ## 0.9.69
 
 - An agent can ask for a review of a whole repository at a commit or pull request head without listing paths. The offer leaves the scope to the bridge, which reads the whole repository and withholds secret files, instead of refusing the job because the repository holds an environment example file. A build offer that names only the new files it adds gets the whole repository as scope instead of a missing-scope refusal (#697).

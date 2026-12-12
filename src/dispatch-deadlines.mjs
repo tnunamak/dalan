@@ -1,0 +1,125 @@
+// Pickup is about a queued job; start is about one lease. Neither is a queue poll.
+export function migrateDispatchDeadlines(db) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS pickup_deadlines (
+      id INTEGER PRIMARY KEY,
+      request_id TEXT NOT NULL,
+      worker TEXT NOT NULL,
+      wake_id TEXT NOT NULL,
+      capacity_state TEXT NOT NULL CHECK(capacity_state IN ('known','unknown')),
+      opened_at TEXT NOT NULL,
+      bound_ms INTEGER NOT NULL,
+      paused_ms INTEGER NOT NULL DEFAULT 0,
+      paused_since TEXT,
+      lapsed_at TEXT,
+      closed_at TEXT,
+      closed_reason TEXT,
+      claim_id TEXT
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS pickup_current_job ON pickup_deadlines(request_id) WHERE closed_at IS NULL;
+    CREATE INDEX IF NOT EXISTS pickup_current_worker ON pickup_deadlines(worker,opened_at,id) WHERE closed_at IS NULL;
+    CREATE TABLE IF NOT EXISTS start_deadlines (
+      claim_id TEXT PRIMARY KEY,
+      request_id TEXT NOT NULL,
+      worker TEXT NOT NULL,
+      opened_at TEXT NOT NULL,
+      bound_ms INTEGER NOT NULL,
+      observable INTEGER NOT NULL,
+      started_at TEXT,
+      lapsed_at TEXT,
+      closed_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS start_current_worker ON start_deadlines(worker,opened_at,claim_id) WHERE closed_at IS NULL;
+  `);
+}
+
+export function pickupAge(row,now) {
+  const paused=Date.parse(row.paused_since);
+  return Math.max(0,(Number.isFinite(paused)?paused:now)-Date.parse(row.opened_at)-row.paused_ms);
+}
+
+export class DispatchDeadlines {
+  constructor(db) { this.db=db; }
+  wake({worker,jobs,capacity,wakeId,at,bound}) {
+    if(capacity.state!=='known'||!(capacity.free_lanes>0)) return;
+    const open=this.db.prepare(`INSERT INTO pickup_deadlines(request_id,worker,wake_id,capacity_state,opened_at,bound_ms)
+      VALUES(?,?,?,?,?,?) ON CONFLICT(request_id) WHERE closed_at IS NULL DO NOTHING`);
+    for(const job of jobs) open.run(job.request_id,worker,wakeId,capacity.state,at,bound);
+  }
+  claim({requestId,claimId,worker,at,bound,observable}) {
+    this.db.prepare(`UPDATE pickup_deadlines SET closed_at=?,closed_reason=CASE WHEN worker=? THEN 'claimed' ELSE 'claimed_elsewhere' END,claim_id=?
+      WHERE request_id=? AND closed_at IS NULL`).run(at,worker,claimId,requestId);
+    this.db.prepare('UPDATE start_deadlines SET closed_at=? WHERE request_id=? AND closed_at IS NULL').run(at,requestId);
+    this.db.prepare(`INSERT INTO start_deadlines(claim_id,request_id,worker,opened_at,bound_ms,observable)
+      VALUES(?,?,?,?,?,?)`).run(claimId,requestId,worker,at,bound,Number(observable));
+  }
+  started(claimId,at) {
+    this.db.prepare(`UPDATE start_deadlines SET started_at=?
+      WHERE claim_id=? AND observable=1 AND started_at IS NULL AND closed_at IS NULL`).run(at,claimId);
+  }
+  closePickup(requestId,reason,at) {
+    this.db.prepare('UPDATE pickup_deadlines SET closed_at=?,closed_reason=? WHERE request_id=? AND closed_at IS NULL').run(at,reason,requestId);
+  }
+  clock(worker,at,allLanesStarted) {
+    if(allLanesStarted) {
+      this.db.prepare(`UPDATE pickup_deadlines SET paused_since=? WHERE worker=? AND closed_at IS NULL
+        AND lapsed_at IS NULL AND paused_since IS NULL`).run(at,worker);
+    } else {
+      const paused=this.db.prepare(`SELECT id,paused_since FROM pickup_deadlines WHERE worker=?
+        AND closed_at IS NULL AND lapsed_at IS NULL AND paused_since IS NOT NULL`).all(worker);
+      const resume=this.db.prepare('UPDATE pickup_deadlines SET paused_ms=paused_ms+?,paused_since=NULL WHERE id=?');
+      for(const row of paused) resume.run(Math.max(0,Date.parse(at)-Date.parse(row.paused_since)),row.id);
+    }
+  }
+  sweep(at,{pickupClosure,claimStillActive,allLanesStarted}) {
+    const now=Date.parse(at);
+    const pickups=this.db.prepare('SELECT * FROM pickup_deadlines WHERE closed_at IS NULL').all();
+    for(const row of pickups) {
+      const reason=pickupClosure(row);
+      if(reason) this.closePickup(row.request_id,reason,at);
+    }
+    const markPickup=this.db.prepare('UPDATE pickup_deadlines SET lapsed_at=? WHERE id=? AND lapsed_at IS NULL');
+    // Evaluate elapsed time with the last observed pause before starting a new one.
+    // A lane observed full late does not hide a deadline that had already lapsed.
+    for(const row of this.db.prepare('SELECT * FROM pickup_deadlines WHERE closed_at IS NULL AND lapsed_at IS NULL').all()) {
+      if(pickupAge(row,now)>=row.bound_ms) markPickup.run(at,row.id);
+    }
+    for(const worker of new Set(pickups.map(row=>row.worker))) this.clock(worker,at,allLanesStarted(worker));
+    const closeStart=this.db.prepare('UPDATE start_deadlines SET closed_at=? WHERE claim_id=?');
+    const markStart=this.db.prepare('UPDATE start_deadlines SET lapsed_at=? WHERE claim_id=? AND lapsed_at IS NULL');
+    for(const row of this.db.prepare('SELECT * FROM start_deadlines WHERE closed_at IS NULL').all()) {
+      if(!claimStillActive(row)) closeStart.run(at,row.claim_id);
+      else if(row.observable&&!row.started_at&&!row.lapsed_at&&now-Date.parse(row.opened_at)>=row.bound_ms)
+        markStart.run(at,row.claim_id);
+    }
+  }
+  view(worker,jobs,capacity,now,pickupClosure,claimStillActive) {
+    const rows=this.db.prepare('SELECT * FROM pickup_deadlines WHERE worker=? AND closed_at IS NULL ORDER BY opened_at,id').all(worker).filter(row=>!pickupClosure(row));
+    const starts=this.db.prepare(`SELECT * FROM start_deadlines WHERE worker=? AND closed_at IS NULL AND started_at IS NULL
+      ORDER BY opened_at,claim_id`).all(worker).filter(claimStillActive);
+    const awaitingWake=new Set(jobs.map(row=>row.request_id));
+    for(const row of rows) awaitingWake.delete(row.request_id);
+    const pickupItems=rows.map(row=>({request_id:row.request_id,state:row.lapsed_at?'lapsed':'open',
+      opened_at:row.opened_at,age_ms:pickupAge(row,now),bound_ms:row.bound_ms,capacity_state:row.capacity_state,
+      wake_id:row.wake_id,lapsed_at:row.lapsed_at,paused_since:row.paused_since}));
+    const startItems=starts.map(row=>({request_id:row.request_id,claim_id:row.claim_id,state:!row.observable?'not_observable':row.lapsed_at?'lapsed':'open',
+      opened_at:row.opened_at,age_ms:Math.max(0,now-Date.parse(row.opened_at)),bound_ms:row.observable?row.bound_ms:null,lapsed_at:row.lapsed_at}));
+    const pickupLapsed=rows.filter(row=>row.lapsed_at).length;
+    const startLapsed=starts.filter(row=>row.lapsed_at).length;
+    const notObservable=starts.filter(row=>!row.observable).length;
+    const openAges=pickupItems.filter(row=>row.state==='open').map(row=>row.age_ms);
+    return {
+      pickup:{open:rows.length-pickupLapsed,lapsed:pickupLapsed,eligible_not_woken:capacity.state==='unknown'||capacity.free_lanes>0?awaitingWake.size:0,
+        oldest_open_age_ms:openAges.length?openAges.reduce((a,b)=>Math.max(a,b)):null,items:pickupItems.slice(0,20)},
+      start:{open:starts.length-notObservable-startLapsed,lapsed:startLapsed,not_observable:notObservable,items:startItems.slice(0,20)},
+      woken_not_claimed:rows.length,claimed_not_started:starts.length-notObservable,
+    };
+  }
+  lapsedJobs(worker) {
+    return this.db.prepare(`SELECT request_id,opened_at,lapsed_at,'pickup' AS deadline FROM pickup_deadlines
+      WHERE worker=? AND lapsed_at IS NOT NULL AND closed_at IS NULL
+      UNION ALL SELECT request_id,opened_at,lapsed_at,'start' AS deadline FROM start_deadlines
+      WHERE worker=? AND lapsed_at IS NOT NULL AND closed_at IS NULL AND started_at IS NULL
+      ORDER BY lapsed_at,request_id LIMIT 20`).all(worker,worker);
+  }
+}

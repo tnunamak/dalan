@@ -5,8 +5,12 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {spawnSync} from 'node:child_process';
 import { Store, UNCERTAIN_DELIVERY_MAX_AGE_MS } from '../src/store.mjs';
-import { checkAlerts } from '../src/alerts.mjs';
+import { checkAlerts, publishAlert } from '../src/alerts.mjs';
 import { harness } from './fault-cancel-finish-e2e.mjs';
+
+// Supply the loopback test publisher explicitly; production attention never falls back to ntfy.
+const checkTestAlerts=(store,log)=>checkAlerts(store,log,{alert:(title,message,idempotencyKey,options)=>
+  publishAlert(title,message,log,{idempotencyKey,skipLog:options?.logged===true})});
 
 const h=await harness('recovery-order',{legacyHome:true});
 const failures=[];
@@ -93,20 +97,20 @@ try {
       assert.equal(store.releaseAgedUncertain().length,1);
       await writeFile(config,'',{mode:0o600});
       const logical=[];
-      await checkAlerts(store,event=>logical.push(event));await checkAlerts(store,event=>logical.push(event));
+      await checkTestAlerts(store,event=>logical.push(event));await checkTestAlerts(store,event=>logical.push(event));
       assert.equal(store.db.prepare('SELECT published_at FROM uncertain_delivery_alerts').get().published_at,null,'missing external publisher must not count as external acceptance');
       assert.equal(logical.filter(event=>event.message?.startsWith('uncertain_delivery:')).length,1,'one local logical alert episode while publisher is absent');
       store.db.close();store=new Store(h.dbPath);
       await writeFile(config,`NTFY_URL=http://127.0.0.1:${publisher.address().port}/alerts\n`,{mode:0o600});
-      await assert.rejects(checkAlerts(store,()=>{}),/ntfy HTTP 503/,'the configured publisher never received this alert');
+      await assert.rejects(checkTestAlerts(store,()=>{}),/ntfy HTTP 503/,'the configured publisher never received this alert');
       const pending=store.db.prepare('SELECT * FROM uncertain_delivery_alerts').get();
       assert.equal(pending.published_at,null,'failed publisher was recorded as successful');
       store.db.close();store=new Store(h.dbPath);
       store.db.exec("CREATE TRIGGER fail_alert_mark BEFORE UPDATE OF published_at ON uncertain_delivery_alerts BEGIN SELECT RAISE(ABORT,'injected publication record failure'); END");
-      await assert.rejects(checkAlerts(store,()=>{}),/injected publication record failure/);
+      await assert.rejects(checkTestAlerts(store,()=>{}),/injected publication record failure/);
       assert.equal(accepted.length,1,'publisher accepted before the local success-record failure');
       store.db.close();store=new Store(h.dbPath);store.db.exec('DROP TRIGGER fail_alert_mark');
-      await Promise.all([checkAlerts(store,()=>{}),checkAlerts(store,()=>{})]);
+      await Promise.all([checkTestAlerts(store,()=>{}),checkTestAlerts(store,()=>{})]);
       assert.equal(accepted.length,2,'at-least-once retry after lost local success record');
       assert.equal(attempts.length,3,'one refused transport and two accepted attempts for one episode');
       assert.match(accepted[0],new RegExp(f.id));
@@ -114,7 +118,7 @@ try {
       assert.equal(store.db.prepare('SELECT count(*) n FROM uncertain_delivery_alerts').get().n,1,'physical retries remain one durable logical episode');
       assert.ok(store.db.prepare('SELECT published_at FROM uncertain_delivery_alerts').get().published_at);
       store.db.close();store=new Store(h.dbPath);
-      await checkAlerts(store,()=>{});
+      await checkTestAlerts(store,()=>{});
       assert.equal(accepted.length,2,'retries stop after success is recorded, including restart');
     } finally {
       store?.db.close();
@@ -194,7 +198,7 @@ try {
       h2.sockets.add(publisher);await new Promise(resolve=>publisher.listen(0,'127.0.0.1',resolve));
       const config=join(h2.home,'event-alerts.env');await writeFile(config,`NTFY_URL=http://127.0.0.1:${publisher.address().port}/alerts\n`,{mode:0o600});
       const old=process.env.DOT_BRIDGE_ALERTS_FILE;process.env.DOT_BRIDGE_ALERTS_FILE=config;
-      try { await checkAlerts(store,()=>{});await checkAlerts(store,()=>{}); }
+      try { await checkTestAlerts(store,()=>{});await checkTestAlerts(store,()=>{}); }
       finally { if(old===undefined)delete process.env.DOT_BRIDGE_ALERTS_FILE;else process.env.DOT_BRIDGE_ALERTS_FILE=old; }
       assert.equal(alerts.length,1,'one informational publisher alert requires no operator action');assert.match(alerts[0],/delivery unknown, not proven undelivered/);assert.match(alerts[0],/No action is required/);
       assert.equal(store.get(f.id).status,'queued','terminal notice does not change request or owner capability state');

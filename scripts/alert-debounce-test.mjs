@@ -23,12 +23,12 @@ async function fixture(run) {
   }),{status});
   globalThis.fetch=async(url,options)=>{
     assert.equal(url,'http://publisher.invalid/fixture','no external requests');
-    const notice={title:options.headers.Title,body:options.body,contentType:options.headers['Content-Type'],key:options.headers['X-Idempotency-Key']};attempts.push(notice);
+    const notice={title:options.headers.Title,body:options.body,contentType:options.headers['Content-Type'],authorization:options.headers.Authorization,key:options.headers['X-Idempotency-Key']};attempts.push(notice);
     if(mode==='lost'){accepted.push(notice);throw new Error('publisher reply lost');}
     if(mode==='fail')return response(503);
     accepted.push(notice);return response(200);
   };
-  const configure=enabled=>writeFile(alertsFile,enabled?'NTFY_URL=http://publisher.invalid/fixture\n':'',{mode:0o600});
+  const configure=(enabled,extra='')=>writeFile(alertsFile,enabled?'NTFY_URL=http://publisher.invalid/fixture\n'+extra:'',{mode:0o600});
   const queued=()=>store.db.prepare("SELECT count(*) n FROM assignments WHERE status='queued' AND target_worker='dot'").get().n;
   function open() {
     store=new Store(dbFile,{now:()=>now});
@@ -46,7 +46,9 @@ async function fixture(run) {
     advance:ms=>{now+=ms;},skip:value=>{skipped=value;},pause:value=>{pause=value;},
     publisher:value=>{mode=value;},configure,attempts,accepted,logged,closedBodies,
     removeConfig:()=>rm(alertsFile,{force:true}),
-    tick:()=>checkAlerts(store,notice=>logged.push(notice)),
+    // Drive the alert loop with the test publisher. Owner-thread routing and its receipts are tested separately.
+    tick:()=>checkAlerts(store,notice=>logged.push(notice),{alert:(title,message,idempotencyKey)=>
+      publishAlert(title,message,notice=>logged.push(notice),{idempotencyKey,skipLog:idempotencyKey.startsWith('alert:uncertain:')})}),
     reopen:()=>{store.db.close();open();},
     queue:id=>store.submit({schema_version:1,request_id:id,brief:'fixture queued work',inputs:[],expected_output:'report'},{mode:'none'},null,'owner'),
     count:(title,prefix)=>accepted.filter(n=>n.title===`Dalan ${title}`&&n.body.startsWith(prefix)).length,
@@ -60,6 +62,47 @@ async function fixture(run) {
     await rm(root,{recursive:true,force:true});
   }
 }
+
+await test('ntfy basic auth uses the configured owner publisher',()=>fixture(async h=>{
+  await h.configure(true,'NTFY_USERNAME=fixture-user\nNTFY_PASSWORD=fixture-password\n');
+  assert.equal(await publishAlert('Notice','fixture',()=>{},{requirePublisher:true}),true);
+  assert.equal(h.accepted.length,1);
+  assert.equal(h.accepted[0].authorization,'Basic '+Buffer.from(['fixture-user','fixture-password'].join(':')).toString('base64'));
+}));
+
+await test('a delivered wake keeps its deadline through a second wake and restart',()=>fixture(async h=>{
+  const job='dispatch-test-queued';
+  const sub=(id)=>h.store.subscribe(id,'https://subscriber.invalid/'+id,['fixture','signature'].join('-'),new Date(h.now+86_400_000).toISOString());
+  const deliver=(subId)=>{
+    const next=h.store.due().find(row=>row.kind==='event'&&row.subscription_id===subId);
+    assert.ok(next,'an eligible queue wake exists');
+    const attempt=h.store.startAttempt(next.id,null);
+    assert.ok(attempt);
+    h.store.finishAttempt(next.id,attempt.attempt_id,'delivered');
+    return next.id;
+  };
+  sub('dispatch-fixture-a');h.queue(job);
+  const first=deliver('dispatch-fixture-a');
+  const [opened]=h.store.dispatchObligations();
+  assert.equal(opened.id,first);
+  h.advance(10*MIN);
+  sub('dispatch-fixture-b');deliver('dispatch-fixture-b');
+  h.store.recordWorkerCall('fixture-worker','list_tools','dot');
+  h.reopen();
+  assert.equal(h.store.dispatchObligations()[0].opened_at,opened.opened_at);
+  h.advance(10*MIN);
+  h.store.sweepDispatchDeadlines();
+  assert.equal(h.store.dispatchObligations()[0].state,'overdue');
+  h.store.recordWorkerCall('fixture-worker','list_pending','dot');
+  assert.equal(h.store.dispatchObligations()[0].state,'overdue');
+  h.advance(MIN);
+  sub('dispatch-fixture-c');deliver('dispatch-fixture-c');
+  assert.equal(h.store.dispatchObligations().length,1);
+  h.store.cancel(job,'fixture owner stopped');
+  await h.tick();
+  assert.deepEqual(h.store.dispatchObligations(),[]);
+  assert.equal(h.store.db.prepare("SELECT count(*) AS count FROM bridge_state WHERE key GLOB 'dispatch:open:*'").get().count,0);
+}));
 
 await test('publisher uses UTF-8 text and bounded ASCII title headers without splitting characters',()=>fixture(async h=>{
   const publish=(title,body)=>publishAlert(title,body,notice=>h.logged.push(notice));
@@ -137,51 +180,34 @@ await test('30-minute attention and 35-minute recovery publish once across resta
 }));
 
 for(const missingFile of [false,true]) {
-  await test(`log-only condition delivers once per episode (missing file: ${missingFile})`,()=>fixture(async h=>{
-    if(missingFile)await h.removeConfig();else await h.configure(false);
-    for(let episode=1;episode<=2;episode++) {
-      h.skip(1);await h.tick();h.advance(30*MIN);
-      for(let i=0;i<4;i++){await h.tick();h.advance(MIN);}
-      h.reopen();await h.tick();
-      assert.equal(h.logCount('attention','skipped_by_worker:'),episode);
-      assert(h.row().attention_sent_at,'log delivery is durable');
-      h.skip(0);
-      for(let i=0;i<4;i++){await h.tick();h.advance(MIN);}
-      h.reopen();await h.tick();
-      assert.equal(h.logCount('recovered','skipped_by_worker resolved'),episode);
-      assert.equal(h.row().active,0);
-    }
-    assert.equal(h.attempts.length,0,'no publisher means no POST');
-  }));
-
-  await test(`log-only break delivers once per episode (missing file: ${missingFile})`,()=>fixture(async h=>{
-    if(missingFile)await h.removeConfig();else await h.configure(false);
-    h.queue('log-only-break-work');
-    for(let episode=1;episode<=2;episode++) {
-      h.store.setBreak('log-only fixture break');await h.tick();h.advance(30*MIN);
-      for(let i=0;i<4;i++){await h.tick();h.advance(MIN);}
-      h.reopen();await h.tick();
-      assert.equal(h.logCount('attention','worker_break:'),episode);
-      h.store.clearBreak();
-      for(let i=0;i<4;i++){await h.tick();h.advance(MIN);}
-      h.reopen();await h.tick();
-      assert.equal(h.logCount('recovered','worker_break resolved:'),episode);
-    }
-    assert.equal(h.attempts.length,0,'no publisher means no POST');
+  await test(`log-only attention is not owner delivery (missing file: ${missingFile})`,()=>fixture(async h=>{
+    if(missingFile){h.advance(24*60*MIN);await h.removeConfig();}else await h.configure(false);
+    h.skip(1);h.queue('log-only-break-work');h.store.setBreak('log-only fixture break');
+    await h.tick();h.advance(30*MIN);await h.tick();h.reopen();await h.tick();
+    assert.equal(h.logCount('attention','skipped_by_worker:'),1);
+    assert.equal(h.logCount('attention','worker_break:'),1);
+    assert.equal(h.row().attention_sent_at,null,'only a publisher can deliver attention');
+    assert.equal(h.attempts.length,0);
+    await assert.rejects(publishAlert('Notice','fixture',()=>{},{requirePublisher:true}), /no owner alert channel configured/);
+    h.skip(0);h.store.clearBreak();await h.tick();
+    assert.equal(h.row().active,0);
+    assert.equal(h.logCount('recovered','skipped_by_worker resolved'),0,'do not recover an alert nobody received');
+    assert.equal(h.logCount('recovered','worker_break resolved:'),0);
   }));
 }
 
-await test('published attention can recover once through the log after publisher removal',()=>fixture(async h=>{
+await test('published attention recovery waits for a real channel when its publisher disappears',()=>fixture(async h=>{
   h.skip(1);h.queue('recovery-sink-work');h.store.setBreak('publisher removed');
   await h.tick();h.advance(30*MIN);await h.tick();
   assert.equal(h.count('attention','skipped_by_worker:'),1);
   assert.equal(h.count('attention','worker_break:'),1);
-  await h.removeConfig();h.skip(0);h.store.clearBreak();
-  for(let i=0;i<4;i++){await h.tick();h.advance(MIN);}
-  h.reopen();await h.tick();
-  assert.equal(h.logCount('recovered','skipped_by_worker resolved'),1);
-  assert.equal(h.logCount('recovered','worker_break resolved:'),1);
-  assert.equal(h.attempts.length,2,'recovery must not POST without a publisher');
+  await h.removeConfig();h.skip(0);h.store.clearBreak();await h.tick();h.reopen();await h.tick();
+  assert.equal(h.row().active,1,'log-only recovery must not close a delivered episode');
+  assert.equal(h.attempts.length,2,'do not POST without a publisher');
+  await h.configure(true);await h.tick();await h.tick();
+  assert.equal(h.count('recovered','skipped_by_worker resolved'),1);
+  assert.equal(h.count('recovered','worker_break resolved:'),1);
+  assert.equal(h.row().active,0);
 }));
 
 await test('failed break attention and recovery POSTs retry on the next tick',()=>fixture(async h=>{
@@ -270,7 +296,7 @@ await test('pause suspicion requires queued work for the whole delay',()=>fixtur
 
 await test('schema49 episode rows survive additive migration without invented publication',()=>fixture(async h=>{
   const db=h.store.db;
-  assert.equal(db.prepare('PRAGMA user_version').get().user_version,81);
+  assert.equal(db.prepare('PRAGMA user_version').get().user_version,82);
   h.store.setBreak('legacy fixture break');h.store.clearBreak();
   // The helper also restores the original break table name, as at that version.
   dropEmptyPost54FixtureState(db);
@@ -282,7 +308,7 @@ await test('schema49 episode rows survive additive migration without invented pu
   db.prepare('INSERT INTO alert_episodes(condition,active,started_at,last_change_at) VALUES(?,1,?,?)').run('skipped_by_worker',h.store.stamp(),h.store.stamp());
   const before=db.prepare('SELECT * FROM dot_breaks').get();
   h.reopen();
-  assert.equal(h.store.db.prepare('PRAGMA user_version').get().user_version,81);
+  assert.equal(h.store.db.prepare('PRAGMA user_version').get().user_version,82);
   assert.equal(h.store.db.prepare('PRAGMA integrity_check').get().integrity_check,'ok');
   const after=h.store.db.prepare('SELECT * FROM worker_breaks').get();
   assert.deepEqual({...after,alert_first_observed_at:undefined,attention_published_at:undefined},
@@ -297,7 +323,7 @@ await test('historical migration fixtures retain columns already present on repl
   // Test-owned legacy fixtures rewind selected schema sections, retaining unrelated columns.
   dropEmptyPost54FixtureState(h.store.db);
   h.store.db.exec('PRAGMA user_version=49;');h.reopen();
-  assert.equal(h.store.db.prepare('PRAGMA user_version').get().user_version,81);
+  assert.equal(h.store.db.prepare('PRAGMA user_version').get().user_version,82);
   assert.deepEqual(h.row(),row,'replayed migration must preserve existing success evidence');
   await h.tick();assert.equal(h.count('attention','skipped_by_worker:'),1);
 }));

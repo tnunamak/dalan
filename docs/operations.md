@@ -1,5 +1,13 @@
 # Dalan operations
 
+## Wake delivery and job pickup
+
+An accepted wake means the receiver took the event, not that the worker took a job. Dalan starts a pickup clock for each live, eligible job when a wake is accepted, and the worker's capacity shows a free lane. A worker with unknown capacity gets no pickup clock. Polling does not stop that clock; claiming that job does. Later wakes and restarts do not reset it. A queued job waiting for a fresh accepted wake is shown separately as eligible, not woken.
+
+Each workspace claim gets its own start clock. Reading or listing nonempty workspace content, applying a patch, or launching a check counts as a start. A progress note does not. Jobs that have no observable workspace keep their leases and are shown separately. The pickup clock pauses only while all of the worker's lanes hold started work. `dispatch_bound_ms` and `start_bound_ms` both default to 1,200,000 ms and accept 60,000 through 86,400,000.
+
+`dalan status --json` shows pickup and start evidence for each worker. Set `owner_thread_id` in `limits.json` to the approved T3 owner thread. Dalan queues attention and worker `notify_owner` messages to that thread only. A log or an unconfirmed send does not count as delivery. If the destination is missing or cannot receive a message, `dalan status` and `dalan doctor` show it as unresolved; workers can still claim jobs. ntfy remains available for separately configured pages; it is not a fallback for attention alerts.
+
 Use this reference to operate an existing bridge. For installation, start with the [README](../README.md).
 
 - [Recover a stalled job or delivery](#recovery-and-operation)
@@ -77,6 +85,8 @@ Consumers must check `schema_version` and ignore added fields. Incompatible fiel
 No columns read by these four callers remain uncovered. Aggregation and result-ID selection remain caller-side operations over all pages. Migrating those callers is separate work; these commands do not change fleet tools.
 
 ## Versions and upgrades
+
+**Rollback from schema 82.** Restore a backup taken before the upgrade before starting an older binary. Do not open or relabel the schema-82 database with the older version.
 
 **Versions (0.6.0).** Package releases and SQLite schema numbers are
 separate: this package is 0.6.0 and `Store` supports schema 66. The recorded
