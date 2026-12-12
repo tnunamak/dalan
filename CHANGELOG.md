@@ -2,7 +2,7 @@
 
 This file lists user-visible changes, newest first. Check the section for your target release before you upgrade.
 
-## Unreleased
+## 0.9.70
 
 - A worker can take one job without hiding the rest of the queue. Dalan tracks pickup for each waiting job and start for each claim; a poll or progress note does not substitute for either.
 - Attention and worker notices go to the configured owner thread. Status and doctor show unresolved sends instead of treating a log line as delivery. ntfy still supports basic authentication for separate paging.
