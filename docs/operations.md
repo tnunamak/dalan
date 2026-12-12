@@ -2,9 +2,11 @@
 
 ## Wake delivery and job pickup
 
-An accepted wake means the receiver accepted the event, not that the worker read or picked up any work. When a live queue receives an accepted job wake, the bridge records a durable dispatch obligation. Later wakes preserve its original start. `dispatch_bound_ms` in `limits.json` defaults to 1,200,000 ms and accepts 60,000 through 86,400,000. The obligation clears on a successful queue listing, claim, or read of a queued assignment for that worker. A tool-list or unrelated call does not clear it. The periodic check removes obligations whose queue drained.
+An accepted wake means the receiver took the event, not that the worker took a job. Dalan starts a pickup clock for each live, eligible job when a wake is accepted and the worker has a free lane (or capacity is unknown). Polling does not stop that clock; claiming that job does. Later wakes and restarts do not reset it. A queued job waiting for a fresh accepted wake is shown separately as eligible, not woken.
 
-`dalan status --json` distinguishes an open or overdue obligation from the wake receipt. The alert log does not count as delivery; `owner_alert_channel: none` means no owner publisher is configured. The ntfy channel accepts a token or `NTFY_USERNAME` and `NTFY_PASSWORD` in the private alerts configuration. A separate change is needed for alternate-subscription escalation and per-requester recovery notices.
+Each workspace claim gets its own start clock. Reading or listing nonempty workspace content, applying a patch, or launching a check counts as a start. A progress note does not. Jobs that have no observable workspace keep their leases and are shown separately. The pickup clock pauses only while all of the worker's lanes hold started work. `dispatch_bound_ms` and `start_bound_ms` both default to 1,200,000 ms and accept 60,000 through 86,400,000.
+
+`dalan status --json` shows pickup and start evidence for each worker. Set `owner_thread_id` in `limits.json` to the approved T3 owner thread. Dalan queues attention and worker `notify_owner` messages to that thread only. A log or an unconfirmed send does not count as delivery. If the destination is missing or cannot receive a message, `dalan status` and `dalan doctor` show it as unresolved; workers can still claim jobs. ntfy remains available for separately configured pages; it is not a fallback for attention alerts.
 
 Use this reference to operate an existing bridge. For installation, start with the [README](../README.md).
 

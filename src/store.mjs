@@ -1,4 +1,5 @@
 import {recordSubmitAdmission,setupAdmissionAccuracy} from './admission-accuracy.mjs';
+import { DispatchDeadlines, migrateDispatchDeadlines } from './dispatch-deadlines.mjs';
 import {blockedReportReason,checkBlockedReportReason,checkFinishResult} from './finish-result.mjs';
 import {implementationGuidance,implementationCompletionWarning,repositoryReadJob,REPOSITORY_READ_GUIDANCE} from './implementation-patch-guidance.mjs';
 import {starvationSchema} from './worker-starvation.mjs';
@@ -94,7 +95,7 @@ function scopePathsOrNull(paths) {
   try { return JSON.parse(paths); } catch { return null; }
 }
 
-const SUPPORTED_SCHEMA_VERSION = 81;
+const SUPPORTED_SCHEMA_VERSION = 82;
 const ADMISSION_RESERVATION_MS = 15_000;
 const monotonicMs=()=>Number(process.hrtime.bigint())/1e6;
 function systemBootId() {
@@ -184,7 +185,7 @@ const storedMeta=(meta,legacy)=>({...meta,objective_key:storedObjectiveKey(meta.
 function submitIntentDigest(identity,delivery,environmentId,review,priority,meta,targetWorker,execution,requiredCapabilities,destinationRevision=null,legacyFixNames=true) {
   return hash(JSON.stringify(canonical({payload:identity,delivery,environmentId:environmentId??'',review:!!review,priority,meta:storedMeta(normalizeMeta(meta),legacyFixNames),targetWorker,execution,requiredCapabilities,...(destinationRevision===null?{}:{destination_revision:destinationRevision})})));
 }
-const defaultRedeliveryLimits={dispatchBoundMs:1_200_000,intervalMs:600000,maxCount:3,silenceMs:1200000,claimIdleWarningMs:900000,leaseMs:3600000,workerClaimLeaseMs:{},workerPostStartHoldMs:{},workerClaimHint:{},workerClaimMinGapMs:{},laneCapacity:6,rewakeMs:90000,rewakeWindowMs:7200000,rewakeStaleMs:1200000,breakSilenceMs:1200000,breakProbeMs:1800000,maxClaimsPerHour:90,maxToolCallsPerHour:1000,maxToolCallsPer24h:10000,maxResponseBytesPerHour:8000000,maxResponseBytesPer24h:100000000};
+const defaultRedeliveryLimits={dispatchBoundMs:1_200_000,startBoundMs:1_200_000,intervalMs:600000,maxCount:3,silenceMs:1200000,claimIdleWarningMs:900000,leaseMs:3600000,workerClaimLeaseMs:{},workerPostStartHoldMs:{},workerClaimHint:{},workerClaimMinGapMs:{},laneCapacity:6,rewakeMs:90000,rewakeWindowMs:7200000,rewakeStaleMs:1200000,breakSilenceMs:1200000,breakProbeMs:1800000,maxClaimsPerHour:90,maxToolCallsPerHour:1000,maxToolCallsPer24h:10000,maxResponseBytesPerHour:8000000,maxResponseBytesPer24h:100000000};
 const RUN_DEADLINE_MARK=' (run deadline)';
 const HOUR=3600000, iso=ms=>new Date(ms).toISOString();
 const MINUTE=60000;
@@ -375,7 +376,13 @@ export function loadRedeliveryLimits(file=defaultPath(os.homedir(),'.config/dot-
   const dispatchBoundMs=value.dispatch_bound_ms??defaultRedeliveryLimits.dispatchBoundMs;
   if(!Number.isSafeInteger(dispatchBoundMs)||dispatchBoundMs<60_000||dispatchBoundMs>86_400_000)
     throw new Error('invalid dispatch_bound_ms');
-  return {dispatchBoundMs,intervalMs,maxCount,silenceMs,claimIdleWarningMs,leaseMs,recentClaimWorkMs,maxUnstartedClaims,workerClaimLeaseMs,...(Object.keys(workerClaimSilenceMs).length?{workerClaimSilenceMs}:{}),...(maxClaimExpiriesPerJob===null?{}:{maxClaimExpiriesPerJob}),...(Object.values(adaptiveLanes).some(Boolean)?{adaptiveLanes}:{}),...(fairRequeue?{fairRequeue}:{}),...(Object.keys(workerHeartbeatMs).length?{workerHeartbeatMs}:{}),workerPostStartHoldMs,workerClaimHint,...(Object.keys(workerMaxClaims).length?{workerMaxClaims}:{}),...(Object.keys(workerCallerReserve).length?{workerCallerReserve}:{}),workerClaimMinGapMs,laneCapacity,rewakeMs,rewakeWindowMs,rewakeStaleMs,breakSilenceMs,breakProbeMs,maxClaimsPerHour,maxToolCallsPerHour,maxToolCallsPer24h,maxResponseBytesPer24h,maxResponseBytesPerHour};
+  const startBoundMs=value.start_bound_ms??defaultRedeliveryLimits.startBoundMs;
+  if(!Number.isSafeInteger(startBoundMs)||startBoundMs<60_000||startBoundMs>86_400_000)
+    throw new Error('invalid start_bound_ms');
+  const ownerThreadId=value.owner_thread_id??null;
+  if(ownerThreadId!==null&&(typeof ownerThreadId!=='string'||!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(ownerThreadId)))
+    throw new Error('invalid owner_thread_id');
+  return {dispatchBoundMs,startBoundMs,ownerThreadId,intervalMs,maxCount,silenceMs,claimIdleWarningMs,leaseMs,recentClaimWorkMs,maxUnstartedClaims,workerClaimLeaseMs,...(Object.keys(workerClaimSilenceMs).length?{workerClaimSilenceMs}:{}),...(maxClaimExpiriesPerJob===null?{}:{maxClaimExpiriesPerJob}),...(Object.values(adaptiveLanes).some(Boolean)?{adaptiveLanes}:{}),...(fairRequeue?{fairRequeue}:{}),...(Object.keys(workerHeartbeatMs).length?{workerHeartbeatMs}:{}),workerPostStartHoldMs,workerClaimHint,...(Object.keys(workerMaxClaims).length?{workerMaxClaims}:{}),...(Object.keys(workerCallerReserve).length?{workerCallerReserve}:{}),workerClaimMinGapMs,laneCapacity,rewakeMs,rewakeWindowMs,rewakeStaleMs,breakSilenceMs,breakProbeMs,maxClaimsPerHour,maxToolCallsPerHour,maxToolCallsPer24h,maxResponseBytesPer24h,maxResponseBytesPerHour};
 }
 
 // Gates that cap one rolling hour. They hold background work before agent-requested work (see rollingUsage).
@@ -538,6 +545,7 @@ export class Store {
         CREATE TABLE IF NOT EXISTS bridge_state (key TEXT PRIMARY KEY,value TEXT NOT NULL) WITHOUT ROWID;
         CREATE INDEX IF NOT EXISTS notifications_due ON notifications(state,next_at);`);
       this.migrate();
+      this.deadlines=new DispatchDeadlines(this.db);
       this.ensureReadIndexes();
       this.pullQueue=new PullQueue(this);
       this.initializeLeaseClock();
@@ -1256,6 +1264,7 @@ export class Store {
       if(version<79) { migrateDelegatedResults(this.db); this.db.exec('PRAGMA user_version=79;'); }
       if(version<80) { migrateDelegatedReceipts(this.db); this.db.exec('PRAGMA user_version=80;'); }
       if(version<81) { migrateFrozenRequirements(this.db); this.db.exec('PRAGMA user_version=81;'); }
+      if(version<82) { migrateDispatchDeadlines(this.db); this.db.exec('PRAGMA user_version=82;'); }
       guardDelegatedDeliveryStates(this.db);
       // The lifecycle type list grows without a schema step of its own (work_started joined after 72). A table built
       // before a type was added rejects every write of it, so widen it on every open; a current table is left as it is.
@@ -2944,7 +2953,7 @@ export class Store {
   // Unfenced: for callers that already proved the holder inside their own claim transaction (exact retry, resume). `get` uses markNotesSeenByHolder.
   markNotesSeen(id,subject,worker='dot') { if(!this.mayAct(worker,id)) return; this.db.prepare("UPDATE claims SET last_seen_note_seq=COALESCE((SELECT max(sequence) FROM owner_notes n WHERE n.request_id=claims.request_id),0) WHERE request_id=? AND subject=? AND worker=? AND state='active'").run(id,subject,worker); }
   // One UPDATE per tool call that names an assignment; it matches only that worker's active claim, so a denied or foreign call counts nowhere.
-  recordToolActivity(id,subject,worker,tool,{workspace=false,error=null,connectionId=null,claimId=null}={}) { return this.inTransaction(()=>{
+  recordToolActivity(id,subject,worker,tool,{workspace=false,startedWork=false,error=null,connectionId=null,claimId=null}={}) { return this.inTransaction(()=>{
     const claim=this.db.prepare("SELECT * FROM claims WHERE request_id=? AND subject=? AND worker=? AND state='active'").get(id,subject,worker);
     if(!claim)return;
     this.assertMutationConnection(id,claim,connectionId);
@@ -2952,12 +2961,23 @@ export class Store {
     if(this.silenceExpired(claim)&&!this.deadlineExpired(claim))return;
     const at=this.stamp();
     this.db.prepare("UPDATE claims SET tool_calls=tool_calls+1,last_tool=?,last_tool_at=?,last_tool_error=?,first_workspace_tool_at=CASE WHEN ? THEN COALESCE(first_workspace_tool_at,?) ELSE first_workspace_tool_at END WHERE request_id=? AND subject=? AND worker=? AND state='active'").run(tool,at,error===null?null:String(error).slice(0,200),workspace?1:0,at,id,subject,worker);
+    if(startedWork&&workspace&&error===null&&claimId===claim.claim_id&&!this.leaseExpired(claim)&&
+       this.deadlineClaimActive({claim_id:claimId,request_id:id})) {
+      this.deadlines.started(claimId,at);
+      this.updatePickupClock(worker,at);
+    }
     if(workspace&&error===null&&claimId===claim.claim_id&&!this.leaseExpired(claim)&&
        ['read_file','apply_patch','run_check','workspace_result'].includes(tool)) {
       this.startHandoff(claim);
       if(tool!=='workspace_result')this.recordOfferStart(claim,at);
     }
 
+  }); }
+  recordCheckLaunchForDeadline(requestId,claimId,worker) { return this.inTransaction(()=>{
+    if(!this.deadlineClaimActive({request_id:requestId,claim_id:claimId}))return;
+    const at=this.stamp();
+    this.deadlines.started(claimId,at);
+    this.updatePickupClock(worker,at);
   }); }
   static toolActivity(c) { return {acquisition_id:c.acquisition_id??null,tool_calls:c.tool_calls??0,last_tool:c.last_tool??null,last_tool_at:c.last_tool_at??null,last_tool_error:c.last_tool_error??null,first_workspace_tool_at:c.first_workspace_tool_at??null}; }
   // For example: "lease_expired: <calls>, last <tool> at <time>, no workspace tool". kind is "silent" for a silence expiry.
@@ -4274,6 +4294,7 @@ export class Store {
     }
     this.db.prepare("UPDATE assignments SET status='claimed',listed_count=0,last_listed_at=NULL,skipped_at=NULL,eligible_since=NULL,passed_over=0 WHERE request_id=?").run(id);
     this.db.prepare('DELETE FROM admission_reservations WHERE request_id=?').run(id);
+    this.openStartDeadline(a,worker,claimId,claimedAt);
     this.markBatchGrant(id,acquisitionId,batchMode);
     this.lifecycle(id,'claimed',`worker:${subject}`,takeover?'takeover':old?'reclaim':'new',{claim_id:claimId,epoch:old?old.epoch+1:1,worker});
     this.db.prepare('DELETE FROM claim_denials WHERE request_id=?').run(id);
@@ -4315,6 +4336,7 @@ export class Store {
     this.db.prepare("UPDATE claims SET claimant=?,claim_id=?,claimed_at=?,last_claim_activity_at=?,last_seen_note_seq=?,last_progress_at=NULL,epoch=?,tool_calls=0,last_tool=NULL,last_tool_at=NULL,last_tool_error=NULL,first_workspace_tool_at=NULL,last_successful_work_at=NULL,acquisition_id=?,lease_ms=?,connection_id=? WHERE request_id=?").run(claimant,claimId,at,at,seen,epoch,acquisitionId,leaseMs,connectionId??null,id);
     this.setClaimDeadlineInTransaction(id,leaseMs,runTimeoutMs,handoffStartMs);
     this.rebindClaim(id,claimId);
+    this.openStartDeadline(this.db.prepare('SELECT * FROM assignments WHERE request_id=?').get(id),old.worker,claimId,at);
     return {claimId,at,epoch};
   }
   // The same subject continues under a fresh claim_id and the next epoch, so a lost process holding the old claim_id is fenced off.
@@ -4381,6 +4403,7 @@ export class Store {
       this.protocolEventInTransaction(id,expired?'expired':'abandoned',{reason},old.epoch);
     }
     for(const sub of this.activeSubscriptions()) this.queueEvent(id,sub,true);
+    this.updatePickupClock(old.worker);
     this.laneFreed();
     return {request_id:id,status:'queued',abandoned:{claim_id:old.claim_id,epoch:old.epoch,claimant:old.claimant,subject:old.subject,abandoned_at:at,reason,actor}};
   }
@@ -4896,6 +4919,7 @@ export class Store {
       materializedCandidate:materialization?.candidate});
     recordDelegatedReceipts(this.db,{reportId:receipt,requestId:id,claimId,epoch:claim.epoch,
       notificationId,at:iso(recordedAt),candidate:sealedCandidate});
+    this.updatePickupClock(claim.worker);
     this.laneFreed();
     return {...(completionWarning?{completion_warning:completionWarning}:{}),receipt_id:receipt,request_id:id,duplicate:false,late:false,...Store.resultAuthority(false),...this.nextQueued(this.freeLanes(claim.subject,claim.worker),id,worker)};
   }
@@ -4989,6 +5013,11 @@ export class Store {
       const released=this.db.prepare('DELETE FROM admission_reservations WHERE request_id=?').run(id).changes>0;
       if(a.status==='claimed'||released) this.laneFreed();
       this.db.prepare("UPDATE assignments SET status='cancelled',cancelled_at=?,cancelled_reason=? WHERE request_id=?").run(this.stamp(),reason,id);
+      this.deadlines.closePickup(id,'cancelled',this.stamp());
+      if(a.status==='claimed') {
+        const worker=this.db.prepare('SELECT worker FROM claims WHERE request_id=?').get(id)?.worker;
+        if(worker)this.updatePickupClock(worker);
+      }
       this.lifecycle(id,'withdraw_work',actor,reason,undefined,{scope:`job:${id}`,outcome:'done'});
       this.lifecycle(id,'cancelled',actor,reason);
       this.db.prepare("UPDATE notifications SET state='suppressed' WHERE request_id=? AND state IN ('pending','failed','waiting')").run(id);
@@ -5114,6 +5143,7 @@ export class Store {
     const at=this.stamp(), nowMs=this.nowMs(), rows=this.db.prepare(`SELECT a.request_id,a.valid_until_source,a.expiry_requeues,a.created_at,a.target_worker,${queueKindSql} kind FROM assignments a WHERE status='queued' AND ${expired(nowMs)} ORDER BY valid_until LIMIT ?`).all(limit);
     const cancelled=[], requeued=[];
     for(const row of rows) {
+      this.deadlines.closePickup(row.request_id,'expired',at);
       if(row.valid_until_source==='queue_p90'&&(row.expiry_requeues??0)<2) {
         const fresh=this.defaultValidUntil(row.target_worker,row.kind), capMs=Date.parse(row.created_at)+QUEUE_WINDOW.maxMs;
         if(fresh.valid_until&&capMs-nowMs>=QUEUE_WINDOW.minMs) {
@@ -5493,7 +5523,7 @@ export class Store {
     const changed=this.db.prepare('UPDATE notifications SET state=?,last_error=?,uncertain_reason=?,next_at=? WHERE id=? AND attempt_id=? AND state=\'sending\'').run(state,reason,state==='uncertain'?reason:null,Date.now()+Math.min(60000,1000*2**Math.min(row.attempts,6)),id,attemptId).changes;
     if(changed&&state==='delivered'&&row.kind==='event'&&['submit','rewake'].includes(row.wake_kind)) {
       const worker=this.db.prepare('SELECT worker FROM subscriptions WHERE id=?').get(row.subscription_id)?.worker;
-      if(worker) this.openDispatchObligation(worker,id,row.attempt_started_at);
+      if(worker) this.openPickupDeadlines(worker,id);
     }
     // Webhook events are not a destination and write no lifecycle event.
     if(changed&&row.request_id&&['t3','blocker','watch'].includes(row.kind)&&(state==='delivered'||state==='uncertain')) this.lifecycle(row.request_id,state==='delivered'?'delivery_sent':'delivery_uncertain','system',row.kind);
@@ -5575,33 +5605,76 @@ export class Store {
   pendingDeliveryAlerts() { return this.db.prepare('SELECT x.*,n.message_id FROM uncertain_delivery_alerts x JOIN notifications n ON n.id=x.notification_id WHERE x.published_at IS NULL ORDER BY x.created_at,x.notification_id LIMIT 25').all(); }
   deliveryAlertLogged(id) { this.db.prepare('UPDATE uncertain_delivery_alerts SET logged_at=? WHERE notification_id=? AND logged_at IS NULL').run(this.stamp(),id); }
   deliveryAlertPublished(id) { this.db.prepare('UPDATE uncertain_delivery_alerts SET published_at=? WHERE notification_id=? AND published_at IS NULL').run(this.stamp(),id); }
-  openDispatchObligation(worker,wakeId,startedAt) {
-    if(!this.db.isTransaction) throw new Error('dispatch wake must be recorded with its delivery');
-    if(!this.hasQueuedFor([worker])) return;
-    const key='dispatch:open:'+worker;
-    const pickedUp=this.db.prepare('SELECT value FROM bridge_state WHERE key=?').get('dispatch:last_pickup:'+worker)?.value;
-    // The worker may read the queue while the webhook is still waiting for its reply.
-    if(pickedUp&&Number.isFinite(Date.parse(startedAt))&&Date.parse(pickedUp)>=Date.parse(startedAt)) return;
-    const record={id:wakeId,worker,opened_at:this.stamp(),bound_ms:this.limits.dispatchBoundMs??defaultRedeliveryLimits.dispatchBoundMs};
-    this.db.prepare('INSERT INTO bridge_state(key,value) VALUES(?,?) ON CONFLICT(key) DO NOTHING').run(key,JSON.stringify(record));
+  // Use the live queue and delivery eligibility, not the IDs mentioned in a grouped wake.
+  deadlineEligibleJobs(worker,blocked=this.destinationBlockRecheck()) {
+    return this.db.prepare(`SELECT a.request_id,a.payload,a.target_worker,a.execution,a.delivery FROM assignments a
+      WHERE a.target_worker=? AND a.status='queued' AND a.cancelled_at IS NULL AND ${live(this.nowMs())} AND ${noPrClaimBlock('a')}
+      AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=a.request_id)
+      AND NOT EXISTS(SELECT 1 FROM local_attachment_bindings b WHERE b.work=a.request_id)`).all(worker)
+      .filter(row=>!isReleaseProbeRow(row)&&!blocked(row.request_id,row)&&this.repositoryOfferReady(JSON.parse(row.payload),worker));
   }
-  observeDispatchPickup(worker) {
-    return this.inTransaction(()=>{
-      this.db.prepare('INSERT INTO bridge_state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
-        .run('dispatch:last_pickup:'+worker,this.stamp());
-      this.db.prepare('DELETE FROM bridge_state WHERE key=?').run('dispatch:open:'+worker);
-    });
+  deadlineCapacity(worker) {
+    return this.workerCapacityEvidence(worker,this.activeSubscriptions().filter(sub=>sub.worker===worker),this.limits,this.capacity);
   }
-  dispatchObligations({pruneEmpty=false}={}) {
-    return this.db.prepare("SELECT key,value FROM bridge_state WHERE key GLOB 'dispatch:open:*' ORDER BY key").all().flatMap(entry=>{
-      const record=JSON.parse(entry.value);
-      if(!this.hasQueuedFor([record.worker])) {
-        if(pruneEmpty) this.db.prepare('DELETE FROM bridge_state WHERE key=? AND value=?').run(entry.key,entry.value);
-        return [];
-      }
-      const age_ms=Math.max(0,this.nowMs()-Date.parse(record.opened_at));
-      return [{...record,age_ms,state:age_ms>=record.bound_ms?'overdue':'open'}];
-    });
+  openPickupDeadlines(worker,wakeId) {
+    if(!this.db.isTransaction) throw new Error('pickup deadlines must be recorded with wake acceptance');
+    const capacity=this.deadlineCapacity(worker);
+    if(capacity.state!=='unknown'&&!(capacity.free_lanes>0))return;
+    const jobs=this.deadlineEligibleJobs(worker),at=this.stamp();
+    // When a route changes, a fresh wake must not collide with the old route's ledger row.
+    const current=this.db.prepare('SELECT worker FROM pickup_deadlines WHERE request_id=? AND closed_at IS NULL');
+    for(const row of jobs) {
+      const previous=current.get(row.request_id);
+      if(previous&&previous.worker!==worker)this.deadlines.closePickup(row.request_id,'rerouted',at);
+    }
+    this.deadlines.wake({worker,jobs,capacity,wakeId,at,bound:this.limits.dispatchBoundMs??defaultRedeliveryLimits.dispatchBoundMs});
+  }
+  openStartDeadline(a,worker,claimId,at) {
+    const payload=JSON.parse(a.payload);
+    const pinned=Array.isArray(payload.inputs)&&payload.inputs.some(input=>input.github_repo&&input.base_sha);
+    this.deadlines.claim({requestId:a.request_id,claimId,worker,at,bound:this.limits.startBoundMs??defaultRedeliveryLimits.startBoundMs,
+      observable:pinned&&this.workspaceReadsAvailable(worker,a.request_id)});
+    this.updatePickupClock(worker,at);
+  }
+  deadlineClaimActive(row) {
+    const claim=this.db.prepare(`SELECT c.* FROM claims c JOIN assignments a USING(request_id)
+      WHERE c.request_id=? AND c.claim_id=? AND c.state='active' AND a.status='claimed' AND a.cancelled_at IS NULL`).get(row.request_id,row.claim_id);
+    return !!claim&&!this.leaseExpired(claim);
+  }
+  pickupDeadlineClosure(row) {
+    const a=this.db.prepare(`SELECT target_worker,status,cancelled_at,cancelled_reason,
+      EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=a.request_id) withdrawn,
+      ${expired(this.nowMs())} expired FROM assignments a WHERE request_id=?`).get(row.request_id);
+    if(!a||a.withdrawn)return 'withdrawn';
+    if(a.target_worker!==row.worker)return 'rerouted';
+    if(a.expired||a.cancelled_reason==='expired')return 'expired';
+    if(a.cancelled_at||a.status==='cancelled')return 'cancelled';
+    if(a.status!=='queued')return a.status==='claimed'?'claimed_elsewhere':'no_longer_queued';
+    return null;
+  }
+  allDeadlineLanesStarted(worker) {
+    const capacity=this.deadlineCapacity(worker);
+    if(capacity.state!=='known'||capacity.free_lanes!==0||!(capacity.lane_capacity>0))return false;
+    const active=this.db.prepare(`SELECT c.*,s.started_at FROM claims c JOIN assignments a USING(request_id)
+      LEFT JOIN start_deadlines s ON c.claim_id=s.claim_id
+      WHERE c.worker=? AND c.state='active' AND a.status='claimed' AND a.cancelled_at IS NULL`).all(worker)
+      .filter(claim=>!this.leaseExpired(claim)&&(capacity.scope!=='principal'||claim.lane_key===capacity.principal));
+    return active.length>=capacity.lane_capacity&&active.every(claim=>claim.started_at);
+  }
+  updatePickupClock(worker,at=this.stamp()) {
+    if(!this.db.prepare('SELECT 1 FROM pickup_deadlines WHERE worker=? AND closed_at IS NULL LIMIT 1').get(worker))return;
+    this.deadlines.clock(worker,at,this.allDeadlineLanesStarted(worker));
+  }
+  sweepDispatchDeadlines() { return this.inTransaction(()=>{
+    this.deadlines.sweep(this.stamp(),{pickupClosure:row=>this.pickupDeadlineClosure(row),
+      claimStillActive:row=>this.deadlineClaimActive(row),allLanesStarted:worker=>this.allDeadlineLanesStarted(worker)});
+  }); }
+  dispatchObligations() {
+    // Keep the old status key; project the new open deadlines rather than the old per-worker row.
+    return this.db.prepare(`SELECT wake_id id,request_id,worker,opened_at,bound_ms,
+      CASE WHEN lapsed_at IS NULL THEN 'open' ELSE 'overdue' END state
+      FROM pickup_deadlines WHERE closed_at IS NULL ORDER BY opened_at,id LIMIT 100`).all()
+      .map(row=>({...row,age_ms:Math.max(0,this.nowMs()-Date.parse(row.opened_at))}));
   }
   eventResult(subscriptionId,status) { this.db.prepare('UPDATE subscriptions SET last_event_2xx_at=CASE WHEN ? BETWEEN 200 AND 299 THEN ? ELSE last_event_2xx_at END,auth_failures=CASE WHEN ? IN (401,403) THEN auth_failures+1 ELSE 0 END WHERE id=?').run(status,this.stamp(),status,subscriptionId); }
   adopt(id,ownerToken) { return this.transaction(() => { const row=this.db.prepare('SELECT owner_hash FROM assignments WHERE request_id=?').get(id); if(!row) throw new Error('assignment not found'); if(row.owner_hash) throw new Error('request already owned'); this.db.prepare('UPDATE assignments SET owner_hash=? WHERE request_id=?').run(hash(ownerToken),id); return {request_id:id,adopted:true}; }); }
@@ -5678,13 +5751,16 @@ export class Store {
       const liveQueued=liveQueuedRows.filter(row=>row.target_worker===worker);
       const queuedNormal=liveQueued.filter(row=>row.priority==='normal').length;
       const hold=this.holdingBreak(worker);
+      const workerCapacity=this.workerCapacityEvidence(worker,workerSubscriptions,limits,capacity);
+      const deadlines=this.deadlines.view(worker,this.deadlineEligibleJobs(worker,blocked),workerCapacity,statusNow,
+        row=>this.pickupDeadlineClosure(row),row=>this.deadlineClaimActive(row));
       const eligible=eligibleByWorker.get(worker);
       const push=workerPushStatus({eligible:eligible?.count??0,oldestEligibleAt:eligible?.oldest??null,
         liveCount:workerSubscriptions.filter(sub=>this.admissionSubscriptionReady(sub)&&sub.verified_at).length,
         last:history.get(worker),lastExpiry:expiry.get(worker,iso(statusNow)).at,
         lastPoll:liveness.last_list_pending_at,now:statusNow,routeManaged:this.workers.workers.has(worker),
         signalPoll:!!this.signalPollSubject?.(worker)});
-      return [worker,{scope:'worker',event_subscription:push,queued_without_active_subscription:push.queued_without_verified_subscription,...(hold?{worker_break:{active:true,source:hold.source,since:hold.since,...this.breakForecast(hold.id)}}:{}),...(Object.hasOwn(limits.workerHeartbeatMs??{},worker)?{heartbeat_ms:limits.workerHeartbeatMs[worker]}:{}),counts:workerCounts,queued_expired:expired,queued_expired_requeued:requeued,active_claims:liveness.claimed_outer_count,queued_live:liveQueued.length,queued_normal:queuedNormal,queued_waiting:liveQueued.filter(row=>row.priority==='normal'&&row.caller_waiting===1).length,queued_waiting_background:liveQueued.filter(row=>row.priority==='background'&&row.caller_waiting===1).length,subscriptions_active:workerSubscriptions.length,capacity:this.workerCapacityEvidence(worker,workerSubscriptions,limits,capacity),last_call_at:liveness.last_worker_call_at,last_list_pending_at:liveness.last_list_pending_at,stale_claims:liveness.stale_claims,queue_classes:liveness.queue_classes,unclaimed_after_reannounce:liveness.unclaimed_after_reannounce,oldest_claim_age_ms:liveness.oldest_claim_age_ms,oldest_claim_progress_age_ms:liveness.oldest_claim_progress_age_ms,oldest_unclaimed_event_2xx_age_ms:liveness.oldest_unclaimed_event_2xx_age_ms,silence_ms:liveness.worker_silence_ms}];
+      return [worker,{scope:'worker',...deadlines,event_subscription:push,queued_without_active_subscription:push.queued_without_verified_subscription,...(hold?{worker_break:{active:true,source:hold.source,since:hold.since,...this.breakForecast(hold.id)}}:{}),...(Object.hasOwn(limits.workerHeartbeatMs??{},worker)?{heartbeat_ms:limits.workerHeartbeatMs[worker]}:{}),counts:workerCounts,queued_expired:expired,queued_expired_requeued:requeued,active_claims:liveness.claimed_outer_count,queued_live:liveQueued.length,queued_normal:queuedNormal,queued_waiting:liveQueued.filter(row=>row.priority==='normal'&&row.caller_waiting===1).length,queued_waiting_background:liveQueued.filter(row=>row.priority==='background'&&row.caller_waiting===1).length,subscriptions_active:workerSubscriptions.length,capacity:workerCapacity,last_call_at:liveness.last_worker_call_at,last_list_pending_at:liveness.last_list_pending_at,stale_claims:liveness.stale_claims,queue_classes:liveness.queue_classes,unclaimed_after_reannounce:liveness.unclaimed_after_reannounce,oldest_claim_age_ms:liveness.oldest_claim_age_ms,oldest_claim_progress_age_ms:liveness.oldest_claim_progress_age_ms,oldest_unclaimed_event_2xx_age_ms:liveness.oldest_unclaimed_event_2xx_age_ms,silence_ms:liveness.worker_silence_ms}];
     }));
     dispatch.by_worker=Object.fromEntries([...this.workers.workers.keys()].sort().map(worker=>{
       const evidence=by_worker[worker].capacity;

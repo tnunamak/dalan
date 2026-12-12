@@ -107,8 +107,8 @@ export function redactNote(text) {
   // Known values, strong formats and credential fields only: commit hashes and long identifiers stay readable.
   return terminalSafeLine(redactSinkText(String(text)).replace(/\s+/g,' ').trim());
 }
-// One start and one end alert per usage break; mark after delivery (log-only or published), so a failed publish retries.
-async function breakAlerts(store,log,settings,limits) {
+// A local log never marks a break notice sent.
+async function breakAlerts(store,send,limits) {
   store.pruneWorkerCalls();
   store.inferBreak(limits);
   const queued=store.hasQueuedFor(['dot']);
@@ -120,39 +120,66 @@ async function breakAlerts(store,log,settings,limits) {
       if(store.nowMs()-Date.parse(first)<ALERT_ATTENTION_DELAY_MS||!Number.isFinite(Date.parse(first)))continue;
       // An inferred break is silence, not evidence: it is reported and holds nothing until the owner confirms it.
       const effect=b.source==='owner'?`Re-wakes are limited to one probe every ${minutes(limits.breakProbeMs??1800000)} min; the queue stays intact.`:'Not confirmed, so nothing is held; if the worker client reports a usage limit, confirm with dalan break --reason TEXT.';
-      const published=await emit('Dalan attention',`worker_break: the worker ${b.source==='owner'?'is':'may be'} on a usage break since ${b.since} (${b.source}): ${redactNote(b.reason).slice(0,200)}. ${effect} Inspect with dalan breaks.`,log,settings,{idempotencyKey:`alert:break:${b.id}:${b.since}:start`});
+      const published=await send('Dalan attention',`worker_break: the worker ${b.source==='owner'?'is':'may be'} on a usage break since ${b.since} (${b.source}): ${redactNote(b.reason).slice(0,200)}. ${effect} Inspect with dalan breaks.`,`alert:break:${b.id}:${b.since}:start`);
       if(published)store.markBreakAlert(b.id,'start');
     }
     if(b.until&&b.attention_published_at&&!b.end_alerted_at) {
-      const published=await emit('Dalan recovered',`worker_break resolved: ended ${b.until} by ${b.end_source} after ${minutes(Date.parse(b.until)-Date.parse(b.since))} min`,log,settings,{idempotencyKey:`alert:break:${b.id}:${b.since}:end`});
+      const published=await send('Dalan recovered',`worker_break resolved: ended ${b.until} by ${b.end_source} after ${minutes(Date.parse(b.until)-Date.parse(b.since))} min`,`alert:break:${b.id}:${b.since}:end`);
       if(published)store.markBreakAlert(b.id,'end');
     }
   }
 }
+// One attention record per worker's continuous lapse episode, without the old silence delay.
+async function dispatchDeadlineAlerts(store,status,send) {
+  for(const [worker,view] of Object.entries(status.by_worker??{})) {
+    const condition='dispatch_deadline:'+worker;
+    const old=store.db.prepare('SELECT active,started_at,attention_sent_at FROM alert_episodes WHERE condition=?').get(condition);
+    const now=store.stamp();
+    const count=(view.pickup?.lapsed??0)+(view.start?.lapsed??0);
+    if(!count) {
+      if(old?.active)store.db.prepare('UPDATE alert_episodes SET active=0,last_change_at=? WHERE condition=?').run(now,condition);
+      continue;
+    }
+    if(old?.attention_sent_at&&old.active)continue;
+    const started=old?.active?old.started_at:now;
+    if(!old?.active)store.db.prepare(`INSERT INTO alert_episodes(condition,active,started_at,last_change_at,attention_sent_at)
+      VALUES(?,1,?,?,NULL) ON CONFLICT(condition) DO UPDATE SET active=1,started_at=excluded.started_at,
+      last_change_at=excluded.last_change_at,attention_sent_at=NULL`).run(condition,started,now);
+    const items=store.deadlines.lapsedJobs(worker);
+    if(!items.length)continue;
+    const details=items.map(row=>`${row.request_id} (${row.deadline}, ${minutes(Date.parse(now)-Date.parse(row.opened_at))} min)`).join(', ');
+    if(await send('Dalan attention',`${worker}: ${count} missed pickup or start deadline(s): ${details}${count>items.length?` (+${count-items.length} more)`:''}.`,
+      `alert:${condition}:${started}`))
+      store.db.prepare('UPDATE alert_episodes SET attention_sent_at=? WHERE condition=? AND started_at=? AND active=1').run(store.stamp(),condition,started);
+  }
+}
 const activeChecks=new WeakMap();
-export function checkAlerts(store,log) {
+export function checkAlerts(store,log,ownerAttention) {
   if(activeChecks.has(store)) return activeChecks.get(store);
-  const run=checkAlertsNow(store,log).finally(()=>activeChecks.delete(store));
+  const run=checkAlertsNow(store,log,ownerAttention).finally(()=>activeChecks.delete(store));
   activeChecks.set(store,run);
   return run;
 }
-async function checkAlertsNow(store,log) {
-  const settings=config(),limits=loadRedeliveryLimits();
-  store.dispatchObligations({pruneEmpty:true});
+async function checkAlertsNow(store,log,ownerAttention) {
+  const limits=loadRedeliveryLimits();
+  // Optional ntfy page settings cannot block recording deadlines or using the approved T3 route.
+  let settings={};try {settings=config();} catch {log({kind:'alert_settings_unavailable'});}
+  const send=ownerAttention?.alert??((title,message,key,{logged=false}={})=>{if(!logged)logAlert(log,sanitizeAlertFields(title,message),key,false);return false;});
+  store.sweepDispatchDeadlines();
   for(const alert of store.pendingDeliveryAlerts()) {
     const message=`uncertain_delivery: ${alert.request_id?`request ${alert.request_id}`:`message ${alert.message_id??alert.notification_id}`}, notification ${alert.notification_id}: ${redactNote(alert.reason)}. This notice will not be resent automatically. No action is required.`;
     if(!alert.logged_at) {
       log({kind:'alert',...sanitizeAlertFields('Dalan attention',message)});
       store.deliveryAlertLogged(alert.notification_id);
     }
-    if(!settings.NTFY_URL)continue;
-    await emit('Dalan attention',message,log,settings,{requirePublisher:true,skipLog:true});
-    store.deliveryAlertPublished(alert.notification_id);
+    if(await send('Dalan attention',message,`alert:uncertain:${alert.notification_id}`,{logged:true}))
+      store.deliveryAlertPublished(alert.notification_id);
   }
-  await breakAlerts(store,log,settings,limits);
+  await breakAlerts(store,send,limits);
   // Episodes opened under the old condition name continue under the current one.
   store.db.prepare("UPDATE OR IGNORE alert_episodes SET condition='skipped_by_worker' WHERE condition='skipped_by_dot'").run();
   const status=store.status({limits}),lead=Number(settings.ALERT_LEAD_MS||21600000);
+  await dispatchDeadlineAlerts(store,status,send);
   const live=status, classes=live.queue_classes, queued=status.counts.find(x=>x.status==='queued')?.count||0;
   const slots=`${live.claimed_outer_count} of ${live.max_claimed_outer_assignments} slots claimed`;
   const expiresAt=status.subscription.expires_at?Date.parse(status.subscription.expires_at):null;
@@ -180,13 +207,13 @@ async function checkAlertsNow(store,log) {
       if(store.nowMs()-Date.parse(started)>=ALERT_ATTENTION_DELAY_MS&&!old?.attention_sent_at) {
         // The episode start is stored before publishing; use it to reproduce the same key after any retry or restart.
         const idempotencyKey=`alert:attention:${name}:${started}`;
-        const published=await emit('Dalan attention',message?message():`${name}: inspect dalan status --json`,log,settings,{idempotencyKey});
+        const published=await send('Dalan attention',message?message():`${name}: inspect dalan status --json`,idempotencyKey);
         if(published)store.db.prepare('UPDATE alert_episodes SET attention_sent_at=? WHERE condition=? AND active=1 AND attention_sent_at IS NULL').run(store.stamp(),name);
       }
     } else if(old?.active) {
       if(old.attention_sent_at) {
         const idempotencyKey=`alert:recovery:${name}:${old.started_at??old.attention_sent_at}`;
-        if(!await emit('Dalan recovered',`${name} resolved`,log,settings,{idempotencyKey}))continue;
+        if(!await send('Dalan recovered',`${name} resolved`,idempotencyKey))continue;
       }
       store.db.prepare('UPDATE alert_episodes SET active=0,started_at=NULL,last_change_at=?,attention_sent_at=NULL WHERE condition=?').run(now,name);
     }

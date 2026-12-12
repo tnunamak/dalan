@@ -46,7 +46,9 @@ async function fixture(run) {
     advance:ms=>{now+=ms;},skip:value=>{skipped=value;},pause:value=>{pause=value;},
     publisher:value=>{mode=value;},configure,attempts,accepted,logged,closedBodies,
     removeConfig:()=>rm(alertsFile,{force:true}),
-    tick:()=>checkAlerts(store,notice=>logged.push(notice)),
+    // Drive the alert loop with the test publisher. Owner-thread routing and its receipts are tested separately.
+    tick:()=>checkAlerts(store,notice=>logged.push(notice),{alert:(title,message,idempotencyKey)=>
+      publishAlert(title,message,notice=>logged.push(notice),{idempotencyKey,skipLog:idempotencyKey.startsWith('alert:uncertain:')})}),
     reopen:()=>{store.db.close();open();},
     queue:id=>store.submit({schema_version:1,request_id:id,brief:'fixture queued work',inputs:[],expected_output:'report'},{mode:'none'},null,'owner'),
     count:(title,prefix)=>accepted.filter(n=>n.title===`Dalan ${title}`&&n.body.startsWith(prefix)).length,
@@ -89,9 +91,10 @@ await test('a delivered wake keeps its deadline through a second wake and restar
   h.reopen();
   assert.equal(h.store.dispatchObligations()[0].opened_at,opened.opened_at);
   h.advance(10*MIN);
+  h.store.sweepDispatchDeadlines();
   assert.equal(h.store.dispatchObligations()[0].state,'overdue');
-  h.store.observeDispatchPickup('dot');
-  assert.deepEqual(h.store.dispatchObligations(),[]);
+  h.store.recordWorkerCall('fixture-worker','list_pending','dot');
+  assert.equal(h.store.dispatchObligations()[0].state,'overdue');
   h.advance(MIN);
   sub('dispatch-fixture-c');deliver('dispatch-fixture-c');
   assert.equal(h.store.dispatchObligations().length,1);
@@ -293,7 +296,7 @@ await test('pause suspicion requires queued work for the whole delay',()=>fixtur
 
 await test('schema49 episode rows survive additive migration without invented publication',()=>fixture(async h=>{
   const db=h.store.db;
-  assert.equal(db.prepare('PRAGMA user_version').get().user_version,81);
+  assert.equal(db.prepare('PRAGMA user_version').get().user_version,82);
   h.store.setBreak('legacy fixture break');h.store.clearBreak();
   // The helper also restores the original break table name, as at that version.
   dropEmptyPost54FixtureState(db);
@@ -305,7 +308,7 @@ await test('schema49 episode rows survive additive migration without invented pu
   db.prepare('INSERT INTO alert_episodes(condition,active,started_at,last_change_at) VALUES(?,1,?,?)').run('skipped_by_worker',h.store.stamp(),h.store.stamp());
   const before=db.prepare('SELECT * FROM dot_breaks').get();
   h.reopen();
-  assert.equal(h.store.db.prepare('PRAGMA user_version').get().user_version,81);
+  assert.equal(h.store.db.prepare('PRAGMA user_version').get().user_version,82);
   assert.equal(h.store.db.prepare('PRAGMA integrity_check').get().integrity_check,'ok');
   const after=h.store.db.prepare('SELECT * FROM worker_breaks').get();
   assert.deepEqual({...after,alert_first_observed_at:undefined,attention_published_at:undefined},
@@ -320,7 +323,7 @@ await test('historical migration fixtures retain columns already present on repl
   // Test-owned legacy fixtures rewind selected schema sections, retaining unrelated columns.
   dropEmptyPost54FixtureState(h.store.db);
   h.store.db.exec('PRAGMA user_version=49;');h.reopen();
-  assert.equal(h.store.db.prepare('PRAGMA user_version').get().user_version,81);
+  assert.equal(h.store.db.prepare('PRAGMA user_version').get().user_version,82);
   assert.deepEqual(h.row(),row,'replayed migration must preserve existing success evidence');
   await h.tick();assert.equal(h.count('attention','skipped_by_worker:'),1);
 }));
