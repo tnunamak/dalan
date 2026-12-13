@@ -8,13 +8,20 @@ Conformance checks in data-connect, personal-server-ts and uu-api need the PDPP 
 - The existing npm, Go and pnpm preparers already publish verified trees under an identity key and mount them read-only at fixed paths.
 
 ## Decision
-Add one optional field to a check in `checks.json`: `companions`, a list of `{name, repo, pin, deps}`.
-- `repo` must already be on the worker's allowed-repository list. Nothing new is trusted.
-- `pin` says where the commit comes from, never a free value: `{file, key}` is read from the checkout's pinned base commit (for example `conformance/suite.env`, key `PDPP_SUITE_COMMIT`), or `{sha}` is a literal full SHA written by the owner in `checks.json`. A worker's edit of the pin file is not seen, the same rule that already applies to the lockfile.
-- `deps` is `null`, `npm` or `pnpm`, and reuses the existing preparer unchanged.
-- Preparation is explicit, on the host, with network: `dalan prepare-deps --companion NAME` in the checkout. It exports the tree of `repo` at the exact SHA from the bridge mirror, prepares its dependencies with the existing preparer, freezes and validates it, and publishes it under the identity `sha256(repo, sha, dependency lock hashes, runtime)`. One entry serves every check and every job that names the same repo and SHA. The existing prune keeps the store bounded.
-- Running a check mounts each companion tree read-only at `/companions/NAME` and sets `DALAN_COMPANION_NAME=/companions/NAME` for the check. The sandbox is otherwise unchanged: no network, no git, no pnpm, same host budget.
-- Fail closed: a companion that is not prepared makes the check refuse with the existing `dependencies_unprepared` code, naming the companion and the command that prepares it. A missing pin file or key, a repo not on the allowed list, or an unsupported dependency feature refuses at offer time.
+Add one optional `companion` field to a registered check. If it is absent, the check behaves as before.
+
+Read the companion definition only from the owner-authorized check definition pinned to the job's base commit or a sealed owner offer bound to that base and check ID. This includes `name`, `repo`, `pin` (including a literal SHA) and `deps`. Admission verifies the binding and the offer's definition digest if using that route.
+Admission and preparation resolve that same immutable definition and pin; neither reads the worker's tree, patch, or a dirty checkout. The preparation command may use the checkout to select the repository, not as a source of the definition or pin.
+
+- If present, the field is exactly one object, not a list. Its `name` must match `^[a-z][a-z0-9_]{0,31}$` as written, without normalization. Reject a list, an invalid name or an unknown field at offer time, before preparation or mounting.
+- `repo` must already be on the worker's allowed-repository list and authorized for this job's registered check; declaring a companion grants no access. `{file, key}` reads the pin from the job's exact base commit (for example `conformance/suite.env`, key `PDPP_SUITE_COMMIT`). The alternative `{sha}` is a literal full commit SHA from the same pinned owner definition. Read the companion's dependency lock inputs only from its resolved exact commit. Missing or invalid pins, unauthorized repositories and unsupported dependency features refuse at offer time.
+- `deps` is `null`, `npm` or `pnpm`. Host preparation is explicit: `dalan prepare-deps --companion NAME` uses the validated name and immutable offer binding for that check. Export the exact companion commit from the mirror, prepare its dependencies with the declared mode, then filter, freeze and validate the tree before publishing it. The existing prune keeps the store bounded.
+
+The store key is SHA-256 over the UTF-8 compact JSON encoding of this fixed-order tuple: `["dalan-companion-v1", repo, commit, deps_mode, lock_inputs, preparer_version, secret_filter_version, platform, runtime]`. Encode `repo` as its canonical repository ID, `commit` and lock digests as full lowercase hex, and `deps_mode` as JSON `null` or the exact string `npm` or `pnpm`. Encode `lock_inputs` as path/digest arrays ordered by the UTF-8 bytes of the repository-relative paths. The preparer and secret-filter versions identify the exact preparation implementation and filter policy; change the corresponding version whenever its behavior changes.
+`platform` includes OS, architecture and ABI; `runtime` records the exact runtime and package-manager versions. Encode these as ordered arrays `[os, arch, abi]` and `[runtime_name, runtime_version, package_manager_name, package_manager_version]`, with JSON `null` for inapplicable package-manager fields only. No absent fields or implicit defaults.
+Reuse requires an exact identity match and current authorization; otherwise report `dependencies_unprepared`, never a partial match. The refusal names the validated companion and the preparation command.
+
+Mount that single tree read-only at `/companions/<name>` and set the fixed variable `DALAN_COMPANION_PATH=/companions/<name>`. There is no name-to-variable conversion. The sandbox is otherwise unchanged: no network, no git, no pnpm, same host budget.
 
 ## What this does not change
 No gate is loosened. Secret and credential path filters apply to the exported tree as they do to a checkout. A worker cannot choose the companion, its commit or its mount path. No new network access exists inside the sandbox.
