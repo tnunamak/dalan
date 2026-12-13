@@ -63,14 +63,20 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     CREATE INDEX IF NOT EXISTS lent_runs_state ON lent_runs(state);
     CREATE INDEX IF NOT EXISTS lent_runs_request ON lent_runs(request_id);`);
   // Existing runs retain their receipts and can still be followed. Do not guess which epoch started one.
-  for (const [name, type] of [['claim_id', 'TEXT'], ['claim_epoch', 'INTEGER'], ['claim_wall_until_ms', 'INTEGER'], ['claim_output_bytes', 'INTEGER NOT NULL DEFAULT 0']]) {
+  for (const [name, type] of [['claim_id', 'TEXT'], ['claim_epoch', 'INTEGER'], ['claim_wall_until_ms', 'INTEGER'], ['claim_output_bytes', 'INTEGER NOT NULL DEFAULT 0'], ['claim_live_seen_ms', 'INTEGER']]) {
     if (!db.prepare("SELECT 1 FROM pragma_table_info('lent_runs') WHERE name=?").get(name)) db.exec(`ALTER TABLE lent_runs ADD COLUMN ${name} ${type}`);
   }
   const row = id => db.prepare('SELECT * FROM lent_runs WHERE id=?').get(id);
-  store.lentRunHoldingClaim = claim => claim.state === 'active' && !!db.prepare(`SELECT 1 FROM lent_runs
-    WHERE request_id=? AND worker=? AND claim_id=? AND claim_epoch=? AND state='working'
-      AND cancel_requested_at IS NULL AND claim_wall_until_ms>? LIMIT 1`)
-    .get(claim.request_id, claim.worker, claim.claim_id, claim.epoch, now());
+  // Permit one missed reconcile, not the whole wall limit on a cached working row. The flag authorizes no new epoch.
+  const holdingClaim = () => db.prepare(`SELECT 1 FROM lent_runs r JOIN assignments a USING (request_id)
+    WHERE r.request_id=? AND r.worker=? AND r.claim_id=? AND r.claim_epoch=? AND r.state='working'
+      AND a.status='claimed' AND a.cancelled_at IS NULL AND r.cancel_requested_at IS NULL
+      AND r.claim_wall_until_ms>? AND r.claim_live_seen_ms>=? LIMIT 1`);
+  store.lentRunHoldingClaim = claim => {
+    if (claim.state !== 'active' || !claim.request_id || !claim.worker || !claim.claim_id || !Number.isSafeInteger(claim.epoch)) return false;
+    const t = now();
+    return !!holdingClaim().get(claim.request_id, claim.worker, claim.claim_id, claim.epoch, t, t - 2 * reconcileMs);
+  };
   const recordClaimWork = (r, { managerActive = false } = {}) => {
     if (r.state !== 'working' || r.cancel_requested_at || !r.claim_id || !Number.isSafeInteger(r.claim_epoch) || !(now() < r.claim_wall_until_ms)) return;
     let bytes = 0;
@@ -80,7 +86,11 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     if (!managerActive && !grew) return;
     // This is work independently confirmed by the manager or newly observed output, not a poll from the agent.
     // Never let the command revive a revoked claim or fail run reconciliation because its old holder is gone.
-    try { store.recordLentRunClaimWork?.(r.request_id, r.claim_id, r.claim_epoch, r.worker); }
+    try {
+      // Check the old grant/evidence before publishing fresh evidence: an expired active row cannot be revived.
+      if (store.recordLentRunClaimWork?.(r.request_id, r.claim_id, r.claim_epoch, r.worker))
+        db.prepare('UPDATE lent_runs SET claim_live_seen_ms=? WHERE id=?').run(now(), r.id);
+    }
     catch (error) { log({ kind: 'lent_claim_activity_refused', run_id: r.id, reason: error.code ?? 'claim_not_current' }); }
   };
   const runDir = id => path.join(root, id);
@@ -251,13 +261,17 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     if (!r || TERMINAL.has(r.state) || r.state === 'queued') return r;
     if (r.state === 'preparing' || launching.has(id)) return r; // owned by this process's launch(); recover() requeues it after a restart
     const shown = r.unit ? await systemd.show(r.unit) : null;
-    // The manager could not be asked: that is unknown, not absent. Keep the run, its resource and its checkout.
-    if (r.unit && shown === null) { recordClaimWork(row(id)); return row(id); }
+    const exit = readExit(r.dir);
+    // Unknown is not absent: keep the unit/resource reserved. A wrapper exit, however, ends claim keepalive.
+    if (r.unit && shown === null) {
+      if (exit) db.prepare('UPDATE lent_runs SET claim_live_seen_ms=NULL WHERE id=?').run(id);
+      else recordClaimWork(row(id));
+      return row(id);
+    }
     const loaded = shown && shown.LoadState !== 'not-found';
     const activeNow = loaded && ['active', 'activating', 'deactivating', 'reloading'].includes(shown.ActiveState);
     const managerResult = loaded && shown.Result && shown.Result !== 'success' ? shown.Result : r.manager_result;
     if (managerResult && managerResult !== r.manager_result) db.prepare('UPDATE lent_runs SET manager_result=? WHERE id=?').run(managerResult, id);
-    const exit = readExit(r.dir);
     const ended = iso(now());
     // The wrapper's exit record is not the end of the unit: wait until the manager says it is inactive before the resource is freed.
     if (activeNow && exit && !exit.wrapper_terminated) return row(id);

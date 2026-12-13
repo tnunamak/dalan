@@ -3052,8 +3052,19 @@ export class Store {
     const hold=Math.min(lease,Object.hasOwn(holds,claim.worker)?holds[claim.worker]:Infinity);
     return activity<this.startedMs&&this.nowMs()<this.startedMs+hold;
   }
-  // A claim has lost its grant when its lease deadline passed, or when its worker has a silence limit and made no call for that long.
-  leaseExpired(claim) { return this.deadlineExpired(claim)||this.silenceExpired(claim); }
+  // A verified lent command can carry its original renewable claim through a reconciliation gap.
+  // A malformed deadline, explicit run deadline, pending start, or protocol grant never inherits that exception.
+  leaseExpired(claim) {
+    if(!this.deadlineExpired(claim))return this.silenceExpired(claim);
+    if(claim.run_timeout_ms!=null||!Number.isFinite(Date.parse(claim.lease_deadline_at)))return true;
+    return !this.hasWorkingLentClaim(claim);
+  }
+  hasWorkingLentClaim(claim) {
+    if(!this.lentRunHoldingClaim?.(claim)||this.handoffAwaitingStart(claim)||this.isProtocolJob(claim.request_id))return false;
+    try { this.assertMutationConnection(claim.request_id,claim,claim.connection_id); }
+    catch { return false; }
+    return true;
+  }
   deadlineExpired(claim) {
     // Missing or malformed persisted deadlines carry no authority, even with a same-boot clock.
     const persistedDeadline=Date.parse(claim.lease_deadline_at);
@@ -3143,7 +3154,7 @@ export class Store {
     const newest=Math.max(this.startedMs,...[row.claimed_at,row.last_claim_activity_at,row.last_tool_at,row.last_progress_at].map(t=>Date.parse(t)).filter(Number.isFinite));
     if(this.nowMs()-newest<limits[claim.worker]) return null;
     if(this.db.prepare("SELECT 1 FROM check_jobs WHERE request_id=? AND status='running' LIMIT 1").get(row.request_id)) return null;
-    if(this.lentRunHoldingClaim?.(row)) return null;
+    if(this.hasWorkingLentClaim(row)) return null;
     if(this.db.prepare('SELECT 1 FROM job_questions WHERE request_id=? AND claim_id=? AND epoch=? AND consumed_at IS NULL').get(row.request_id,row.claim_id,row.epoch)) return null;
     return {at:newest+limits[claim.worker],limitMs:limits[claim.worker]};
   }

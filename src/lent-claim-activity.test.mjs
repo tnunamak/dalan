@@ -17,7 +17,7 @@ const command = {
   handler: { kind: 'command', argv: ['/bin/true'], wall_ms: 60_000 },
 };
 
-async function fixture(t, { claimMs = 20_000, hardMs = null } = {}) {
+async function fixture(t, { claimMs = 20_000, hardMs = null, wallMs = command.handler.wall_ms } = {}) {
   let now = Date.parse('2026-12-12T23:55:00Z'), shown = { LoadState: 'loaded', ActiveState: 'active', Result: 'success' };
   let starts = 0, acquisitions = 0;
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lent-claim-'));
@@ -38,7 +38,7 @@ async function fixture(t, { claimMs = 20_000, hardMs = null } = {}) {
   store.submit({ schema_version: 1, request_id: requestId, brief: 'Run and observe the fixture.', inputs: [],
     expected_output: 'Result', execution_scope: 'read-only' }, { mode: 'none' }, null, 'owner');
   const claim = take();
-  const prepared = await tools.prepareAttach(registry, [command], { requestId, worker });
+  const prepared = await tools.prepareAttach(registry, [{ ...command, handler: { ...command.handler, wall_ms: wallMs } }], { requestId, worker });
   tools.commitAttach(registry, prepared, { requestId, worker });
   const call = async (name, args, who = worker) => {
     const tool = registry.listTools(who).tools.find(x => x.name === name);
@@ -129,4 +129,39 @@ test('reclaim follows the same run despite newer receipts without lending it to 
   await f.lent.reconcile(f.run_id);
   assert.equal(f.current().last_successful_work_at, null);
   assert.deepEqual(f.store.sweepStaleLeases(), [requestId]);
+});
+
+test('a 20s lent lease survives the 30s reconcile gap without extending ordinary grants', async t => {
+  const f = await fixture(t);
+  const other = 'plain_grant_fixture';
+  f.store.submit({ schema_version: 1, request_id: other, brief: 'Ordinary lease control.', inputs: [],
+    expected_output: 'Result', execution_scope: 'read-only' }, { mode: 'none' }, null, 'owner');
+  f.store.claim(other, 'plain-fixture', subject, 8, null, worker, 'plain-attempt', 20_000);
+  f.tick(30_000);
+  assert.deepEqual(f.store.sweepStaleLeases(), [other]);
+  assert.equal(f.store.assertClaim(requestId, f.claim.claim_id, subject, worker).epoch, f.claim.epoch);
+  await f.lent.reconcile(f.run_id);
+  assert.equal(Date.parse(f.current().lease_deadline_at), f.now() + 20_000);
+});
+
+test('a known wrapper exit ends the claim hold even if the manager is unreachable', async t => {
+  const f = await fixture(t, { claimMs: 120_000 });
+  f.manager(null);
+  f.tick(12_000);
+  fs.writeFileSync(path.join(f.lent.runDir(f.run_id), 'exit.json'), JSON.stringify({ code: 0, signal: null, ended_at: new Date(f.now()).toISOString() }));
+  assert.equal((await f.lent.reconcile(f.run_id)).state, 'working', 'unverified unit still reserves resources');
+  assert.deepEqual(f.store.sweepStaleLeases(), [requestId]);
+  assert.match(f.current().abandon_reason, /^silent:/);
+});
+
+test('stale manager evidence cannot hold or revive a grant until a longer run wall limit', async t => {
+  const f = await fixture(t, { claimMs: 20_000, wallMs: 180_000 });
+  f.manager(null);
+  f.tick(30_000);
+  await f.lent.reconcile(f.run_id);
+  assert.deepEqual(f.store.sweepStaleLeases(), [], 'one missed observation allows a bounded confirmation interval');
+  f.tick(30_001);
+  f.manager({ LoadState: 'loaded', ActiveState: 'active', Result: 'success' });
+  await f.lent.reconcile(f.run_id);
+  assert.deepEqual(f.store.sweepStaleLeases(), [requestId], 'late positive observation cannot resurrect an expired claim');
 });
