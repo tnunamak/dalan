@@ -84,6 +84,10 @@ async function waitForHostAdmission(until, cancelled) {
 
 const busyBeforeStart = Symbol('busyBeforeStart');
 const NOTIFICATION_DEADLINE_MS = 5000;
+// host-budget-storage.py reports progress at most every 100 ms. A progress frame
+// without output is about 200 bytes at the budget ceilings; 512 leaves headroom.
+const PROGRESS_FRAME_INTERVAL_MS = 100;
+const PROGRESS_FRAME_BYTES = 512;
 
 export async function runHostBudget(options) {
   let spawned=false, waitStarted, busyRetries=0;
@@ -206,9 +210,10 @@ async function runHostBudgetAttempt({ dir, budgets, phases, firstPartyBuild, mas
   };
   // Trusted supervisor messages only: guest stdout/stderr never reach this pipe
   // directly. Still cap transport before parsing, including a broken supervisor.
-  // Output appears once in partial frames and once in the final receipt; the
-  // fixed allowance covers 10 reports per second at the maximum wall budget.
-  const transportCap = budgets.output_bytes * 3 + 1048576;
+  // Output appears once in partial frames and once in the final receipt. The
+  // supervisor also sends a usage frame every 100 ms for the whole run, even
+  // when the check is silent, so the allowance grows with the wall budget.
+  const transportCap = budgets.output_bytes * 3 + Math.ceil(budgets.wall_ms / PROGRESS_FRAME_INTERVAL_MS) * PROGRESS_FRAME_BYTES + 1048576;
   let received = 0;
   child.stdout.on('data', chunk => {
     received += chunk.length;
