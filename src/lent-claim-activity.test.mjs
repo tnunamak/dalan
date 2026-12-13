@@ -22,7 +22,7 @@ async function fixture(t, { claimMs = 20_000, hardMs = null } = {}) {
   let starts = 0, acquisitions = 0;
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lent-claim-'));
   const store = new Store(':memory:', { now: () => now });
-  store.limits.workerClaimSilenceMs = { dot: 10_000 };
+  store.limits.workerClaimSilenceMs = { [worker]: 10_000 };
   t.after(() => { store.db.close(); fs.rmSync(root, { recursive: true, force: true }); });
   const systemd = {
     available: async () => true, unitName: id => id + '.service',
