@@ -2,6 +2,11 @@
 
 This file lists user-visible changes, newest first. Check the section for your target release before you upgrade.
 
+## 0.9.73
+
+- Workers keep their jobs while long attached command runs are working, and a reclaimed job finds its existing run instead of starting another (#717).
+- The bridge database remains at schema 82. Keep a verified backup and the previous installation until post-upgrade checks pass.
+
 ## 0.9.72
 
 - Job senders can attach exported evidence files for a worker to read through `snapshot_read`, without running commands on the owner's computer. Reading the files keeps the worker active (#715).
