@@ -1,6 +1,6 @@
 # Build W5: durable finish intake and offline checks
 
-[Adopted architecture](target-architecture-v3.md#w5-durable-finish-intake-and-offline-checks-for-any-project) · [SOUND independent review](drafts/w5-r2-review-muse.md) · baseline `55714017db7181f31fcc5dc4b1f80f788f61e622`.
+[Adopted architecture](target-architecture-v3.md#w5-durable-finish-intake-and-offline-checks-for-any-project) · SOUND independent review · baseline `55714017db7181f31fcc5dc4b1f80f788f61e622`.
 
 The tests below are the acceptance criteria for future implementation, not tests executed by this docs-only adoption. Use disposable Store databases, fake supervisors/brokers, pinned synthetic Git fixtures and exact repository toolchains. Deny actual network, credentials, host worker dispatch, publication and paid services. Each slice must retain its exact fixture/command outputs and prove failure controls as well as successes. All execution remains disabled until the relevant owner and route approve it separately.
 

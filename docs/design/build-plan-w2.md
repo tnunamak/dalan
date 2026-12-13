@@ -1,6 +1,6 @@
 # W2 build plan: recover the original job, then qualify automatic return
 
-Implementation sequence for [W2](target-architecture-v3.md#w2-amendment-return-the-result-to-the-asker-without-depending-on-their-turn), adopted after the [SOUND review](drafts/w2-r2-review-muse.md) at `55714017db7181f31fcc5dc4b1f80f788f61e622`. Below, **add** marks a proposed new file; named tests are release gates, not checks run during adoption.
+Implementation sequence for [W2](target-architecture-v3.md#w2-amendment-return-the-result-to-the-asker-without-depending-on-their-turn), adopted after the SOUND review at `55714017db7181f31fcc5dc4b1f80f788f61e622`. Below, **add** marks a proposed new file; named tests are release gates, not checks run during adoption.
 
 Use the real isolated Store, a fixed fake clock, a disposable protected artifact directory, injected storage/commit fault cuts, synthetic principals, and inert host/transport doubles. Never use real host, network, callback, provider, credential, model, or billing. Tripwires enforce the boundary. Test mutations apply only to controlled fixtures or disposable copies, not a production switch. Record exact positive and mutant results. Require a test receipt for each review P2, or explicit owner-approved versioned deferral with the affected claim/route disabled.
 
