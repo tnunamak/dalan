@@ -1,0 +1,11 @@
+# W4-R5 draft design
+
+By job dalan-design-w4-r5-dot-1213. Under independent review; not yet adopted.
+
+Once built, one corrupt deadline record won’t hold up other work, and one tenant cannot fill the deadline capacity reserved for another. A failed record gets an explicit unknown/fault disposition rather than a fabricated result or a released execution fence.
+
+Docs-only W4 round 5 at exact 2d1fe4abb4b04e6f14bf4e162c9cd31f3e9a084b. One W4 amendment in docs/design/target-architecture-v3.md immediately ahead of Execution graph, distinct from W1's separate anchor. Verified whole amendment readback, one-file scope, zero omissions, and sealed canonical artifact art_dalan-w4-r5-docs, 31,038 bytes, c2a4c4d2a98ce1a16f416998707f8192c8ad316d56c8bc5ff4958617343375eb.
+
+P1: per-row bounded savepoint/outer commit isolates deterministic poison via reserved stable settlement-fault and W2 notice intent, exactly once, keeping the associated charge, original evidence and execution/effect fences. Hard per-tenant N_i and no borrowing; relation ceilings are not promises of their own reservations. Independent recurring qualified opportunities make each healthy partition's bound S_i + ceil(N_i/B_i) × T_i, including fault disposition cost. Quarantine consumes reserved accounting and may cause typed same-tenant exhaustion; operator recovery cannot convert age to proof. P2: independent committed-drain watchdog and bounded abort; conservative authority-clock interval and cumulative skew guard; scope-preserving W6 renewal or typed re-prepare; retention through original deadline and readback with typed post-admission revocation, no fallback; external high-water/incarnation protects old restores and route state, and successor without quota refuses rather than consuming its predecessor's slot. P3: cited source seams, inert regular-file/media validation, and illustrative tuning only.
+
+The amendment retains W1 credit/fence ownership and W2 notice delivery, and describes which bounded guarantees stop when Store/time/recovery trust breaks. Full crosswalk, eight named mutants, and five ordered exact future offline test commands are included. No runtime test, PR, push, installation, policy or deployment change.
