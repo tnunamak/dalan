@@ -17,7 +17,7 @@ const entered=path.join(home,'dispatch-entered');
 const preload=path.join(home,'quiesce-preload.mjs');
 // Test-only loader: hold one admitted synthetic RPC before its tool body. No
 // production test switch or timer threshold is needed.
-const dispatchSignature="async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,registryDefinition=null,handoffStartMs=null) {";
+const dispatchSignature="async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,registryDefinition=null,handoffStartMs=null,runCap=null) {";
 const hook=`${dispatchSignature}
   if(name==='progress'&&a.note==='owned barrier'){
     const fs=await import('node:fs/promises');
