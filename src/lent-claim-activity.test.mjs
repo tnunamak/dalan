@@ -17,12 +17,13 @@ const command = {
   handler: { kind: 'command', argv: ['/bin/true'], wall_ms: 60_000 },
 };
 
-async function fixture(t, { claimMs = 20_000, hardMs = null, wallMs = command.handler.wall_ms } = {}) {
+async function fixture(t, { claimMs = 20_000, hardMs = null, wallMs = command.handler.wall_ms, capMs = null } = {}) {
   let now = Date.parse('2026-12-12T23:55:00Z'), shown = { LoadState: 'loaded', ActiveState: 'active', Result: 'success' };
   let starts = 0, acquisitions = 0;
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lent-claim-'));
   const store = new Store(':memory:', { now: () => now });
   store.limits.workerClaimSilenceMs = { [worker]: 10_000 };
+  if (capMs !== null) store.limits.workerRunCapMs = { [worker]: capMs };
   t.after(() => { store.db.close(); fs.rmSync(root, { recursive: true, force: true }); });
   const systemd = {
     available: async () => true, unitName: id => id + '.service',
@@ -164,4 +165,24 @@ test('stale manager evidence cannot hold or revive a grant until a longer run wa
   f.manager({ LoadState: 'loaded', ActiveState: 'active', Result: 'success' });
   await f.lent.reconcile(f.run_id);
   assert.deepEqual(f.store.sweepStaleLeases(), [requestId], 'late positive observation cannot resurrect an expired claim');
+});
+
+test('a capped claim requeues at run end while its lent command keeps working', async t => {
+  const f = await fixture(t, { capMs: 60_000, wallMs: 180_000 });
+  f.tick(30_000);
+  await f.lent.reconcile(f.run_id);
+  f.tick(29_999);
+  await f.lent.reconcile(f.run_id);
+  assert.deepEqual(f.store.sweepStaleLeases(), []);
+  f.tick(1);
+  assert.deepEqual(f.store.sweepStaleLeases(), [requestId]);
+  assert.equal(f.current().abandon_reason, 'run_cap_ended');
+  assert.equal(f.lent.row(f.run_id).state, 'working');
+  const next = f.take();
+  assert.equal(next.epoch, f.claim.epoch + 1);
+  assert.equal((await f.call('run_follow', {})).runs[0].run_id, f.run_id);
+  assert.equal((await f.call('run_follow', { run_id: f.run_id })).state, 'working');
+  await f.lent.reconcile(f.run_id);
+  assert.equal(f.current().last_successful_work_at, null, 'old activity cannot renew the successor');
+  assert.equal(f.starts(), 1);
 });

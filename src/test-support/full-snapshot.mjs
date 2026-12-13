@@ -14,8 +14,10 @@ import {isDeepStrictEqual} from 'node:util';
 const unscopedIgnored=new Set(['alert_cursors','alert_episodes','break_notices','bridge_state','worker_breaks','scoped_worker_breaks','integration_verifications',
   'learned_limits','lifecycle_daily','lifecycle_retention','ordinary_rewake_capacity','operator_state','protocol_delivery_attempts','schema_migrations',
   'subscription_storage_meta','worker_activity','worker_calls','worker_starvation_intervals']);
-// Not scoped to one assignment, but a claim-bound tool call must never write them.
-const unscopedCompared=new Set(['relationships','continuing_subagents','messages','subscriptions','t3_audit','registered_tools','tool_grants','tool_registry_log',
+// Not scoped to one assignment, but a refused bound call must not change them.
+// hosted_run_caps is keyed by the outer acquisition, which can cover multiple jobs
+// and outlive an individual claim. Compare it globally rather than ignoring it.
+const unscopedCompared=new Set(['relationships','continuing_subagents','hosted_run_caps','messages','subscriptions','t3_audit','registered_tools','tool_grants','tool_registry_log',
   'tool_outbox','tool_idempotency','tool_post_log','tool_registry_meta','worker_sessions',
   'worker_instruction_releases','worker_instruction_input_shapes','worker_instruction_tool_shapes',
   'worker_instruction_receipts','worker_instruction_session_events']);

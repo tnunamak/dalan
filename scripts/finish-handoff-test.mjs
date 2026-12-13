@@ -90,10 +90,28 @@ const pass = message => console.log(`PASS ${message}`);
 // Opt-in bulk pickup uses the full working lease and the real MCP finish path.
 {
   const b = await startBridge('batch-working-refill', {finish_handoff: {wait_ms: 0, max_jobs: 8, lease: 'working'}},
-    {max_claimed_outer_assignments: 8, worker_lane_capacity: 8, worker_claim_lease_ms: {dot: 600000}},
+    {max_claimed_outer_assignments: 8, worker_lane_capacity: 8, worker_claim_lease_ms: {dot: 600000}, worker_run_cap_ms: {dot: 120000}},
     {DALAN_CATALOG_PROFILE: 'batch-claim-v1'});
   try {
+    await b.submit('req_capped_batch_left');
+    await b.submit('req_capped_batch_right');
+    const args={next:2,claimant:'fixture-worker',acquisition_id:'fixture-capped-batch'};
+    const batch=await b.ok('claim',args);
+    assert.equal(batch.claims.length,2);
+    const batchCap=batch.claims[0].run_cap_deadline_at;
+    assert.ok(Number.isFinite(Date.parse(batchCap)));
+    assert(batch.claims.every(job=>job.run_cap_deadline_at===batchCap));
+    assert(batch.acquisition_receipt.slots.every(slot=>slot.run_cap_deadline_at===batchCap));
+    const batchReplay=await b.ok('claim',args);
+    assert.equal(batchReplay.claims.length,2);
+    assert(batchReplay.claims.every(job=>job.run_cap_deadline_at===batchCap));
+    for(const job of batch.claims)await b.finish(job);
+
     const held = await b.claimNew('req_working_initial');
+    const heldRow=await b.ok('get',{request_id:held.request_id,claim_id:held.claim_id});
+    const originalCap=heldRow.claim.run_cap_deadline_at;
+    assert.ok(Number.isFinite(Date.parse(originalCap)));
+    assert.equal(held.run_cap_deadline_at,originalCap);
     const queued = Array.from({length: 9}, (_, i) => `req_working_queue_${i}`);
     for (const id of queued) await b.submit(id);
     const before = Date.now();
@@ -102,11 +120,19 @@ const pass = message => console.log(`PASS ${message}`);
     assert.deepEqual(result.handoff_claims.map(job => job.request_id), queued.slice(0, 8));
     assert.equal(result.free_lanes, 0);
     assert.equal(result.next_job.claim_id, result.handoff_claims[0].claim_id);
+    assert(result.next_jobs.every(job=>job.run_cap_deadline_at===originalCap));
+    assert(result.handoff_claims.every(job=>job.run_cap_deadline_at===originalCap));
     assert(result.next_jobs.every(job => job.lease_ms === 600000 && job.assignment.brief === undefined));
     assert(result.handoff_claims.every(job => Date.parse(job.lease_expires_at) >= before + 85000 && Date.parse(job.lease_expires_at)<=Date.now()+90000));
-    assert((await b.ok('get', {request_id: result.next_job.request_id, claim_id: result.next_job.claim_id})).assignment.brief);
+    const handed={request_id:result.next_job.request_id,claim_id:result.next_job.claim_id};
+    const handoff=await b.ok('get',handed);
+    assert(handoff.assignment.brief);
+    assert.equal(handoff.claim.run_cap_deadline_at,originalCap);
+    await b.ok('progress',{...handed,note:'Started the handed job.'});
+    assert.equal((await b.ok('get',handed)).claim.lease_expires_at,originalCap);
     const replay = await b.finish(held);
     assert.deepEqual(replay.handoff_replays.map(job => job.claim_id), result.handoff_claims.map(job => job.claim_id));
+    assert(replay.handoff_replays.every(job=>job.run_cap_deadline_at===originalCap));
     assert.deepEqual(await b.queuedIds(), queued.slice(8));
   } finally {
     await b.stop();
@@ -117,7 +143,7 @@ if (process.env.DALAN_WORKING_HANDOFF_FIXTURE === '1') process.exit(0);
 
 {
   const b = await startBridge('batch-poll-refill', {finish_handoff: {wait_ms: 0, max_jobs: 8, lease: 'working', on_poll: true}},
-    {max_claimed_outer_assignments: 8, worker_lane_capacity: 8, worker_claim_lease_ms: {dot: 600000}},
+    {max_claimed_outer_assignments: 8, worker_lane_capacity: 8, worker_claim_lease_ms: {dot: 600000}, worker_run_cap_ms: {dot: 120000}},
     {DALAN_CATALOG_PROFILE: 'batch-claim-v1'});
   try {
     await b.submit('req_poll_first');
@@ -134,6 +160,8 @@ if (process.env.DALAN_WORKING_HANDOFF_FIXTURE === '1') process.exit(0);
     assert.equal(replay.handoff_replays[0].replay,true);
     assert.equal(replay.handoff_replays[0].claim_id,first.handoff_claims[0].claim_id);
     assert.equal(replay.handoff_replays[0].lease_expires_at,first.handoff_claims[0].lease_expires_at);
+    assert.ok(Number.isFinite(Date.parse(first.handoff_claims[0].run_cap_deadline_at)));
+    assert.equal(replay.handoff_replays[0].run_cap_deadline_at,first.handoff_claims[0].run_cap_deadline_at);
     const twoSlots=await b.ok('list_pending',{free_slots:2});
     assert.equal(twoSlots.claim_command.arguments.next,1);
     assert.equal(first.handoff_claims[0].request_id,'req_poll_first');
@@ -150,6 +178,7 @@ if (process.env.DALAN_WORKING_HANDOFF_FIXTURE === '1') process.exit(0);
     await b.submit('req_poll_fourth');
     const finish = await b.finish(secondGrant);
     assert.equal(finish.handoff_claims.length, 1, 'poll refill keeps fresh finish handoffs incremental');
+    assert.equal(finish.handoff_claims[0].run_cap_deadline_at,secondGrant.run_cap_deadline_at);
     assert.deepEqual(await b.queuedIds(), ['req_poll_fourth']);
     const nextPoll = await b.ok('list_pending', declared);
     assert.equal(nextPoll.handoff_claims,undefined);
