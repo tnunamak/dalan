@@ -2866,6 +2866,15 @@ export class Store {
     this.refreshClaimActivity(id,claimId);
     return true;
   }); }
+  // Internal observation of the exact epoch that started a lent command. A replay, successor or expired grant
+  // must not inherit its activity. Use the same lease deadline and connection fences as real workspace work.
+  recordLentRunClaimWork(id,claimId,epoch,worker) { return this.inTransaction(()=>{
+    const claim=this.db.prepare("SELECT * FROM claims WHERE request_id=? AND claim_id=? AND epoch=? AND worker=? AND state='active'")
+      .get(id,claimId,epoch,worker);
+    if(!claim)return false;
+    this.startHeldHandoff(id,claimId,claim.subject,worker,claim.connection_id);
+    return this.recordSuccessfulClaimWork(id,claimId,claim.subject,worker,claim.connection_id);
+  }); }
   assertUnstartedClaimRoom(subject,worker,id) {
     const max=this.limits.maxUnstartedClaims??0;
     if(max===0)return;
@@ -3134,6 +3143,7 @@ export class Store {
     const newest=Math.max(this.startedMs,...[row.claimed_at,row.last_claim_activity_at,row.last_tool_at,row.last_progress_at].map(t=>Date.parse(t)).filter(Number.isFinite));
     if(this.nowMs()-newest<limits[claim.worker]) return null;
     if(this.db.prepare("SELECT 1 FROM check_jobs WHERE request_id=? AND status='running' LIMIT 1").get(row.request_id)) return null;
+    if(this.lentRunHoldingClaim?.(row)) return null;
     if(this.db.prepare('SELECT 1 FROM job_questions WHERE request_id=? AND claim_id=? AND epoch=? AND consumed_at IS NULL').get(row.request_id,row.claim_id,row.epoch)) return null;
     return {at:newest+limits[claim.worker],limitMs:limits[claim.worker]};
   }

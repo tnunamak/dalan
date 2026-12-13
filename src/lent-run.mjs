@@ -62,7 +62,27 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     cancel_requested_at TEXT, manager_result TEXT, manifest_sha256 TEXT, purged_at TEXT);
     CREATE INDEX IF NOT EXISTS lent_runs_state ON lent_runs(state);
     CREATE INDEX IF NOT EXISTS lent_runs_request ON lent_runs(request_id);`);
+  // Existing runs retain their receipts and can still be followed. Do not guess which epoch started one.
+  for (const [name, type] of [['claim_id', 'TEXT'], ['claim_epoch', 'INTEGER'], ['claim_wall_until_ms', 'INTEGER'], ['claim_output_bytes', 'INTEGER NOT NULL DEFAULT 0']]) {
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('lent_runs') WHERE name=?").get(name)) db.exec(`ALTER TABLE lent_runs ADD COLUMN ${name} ${type}`);
+  }
   const row = id => db.prepare('SELECT * FROM lent_runs WHERE id=?').get(id);
+  store.lentRunHoldingClaim = claim => claim.state === 'active' && !!db.prepare(`SELECT 1 FROM lent_runs
+    WHERE request_id=? AND worker=? AND claim_id=? AND claim_epoch=? AND state='working'
+      AND cancel_requested_at IS NULL AND claim_wall_until_ms>? LIMIT 1`)
+    .get(claim.request_id, claim.worker, claim.claim_id, claim.epoch, now());
+  const recordClaimWork = (r, { managerActive = false } = {}) => {
+    if (r.state !== 'working' || r.cancel_requested_at || !r.claim_id || !Number.isSafeInteger(r.claim_epoch) || !(now() < r.claim_wall_until_ms)) return;
+    let bytes = 0;
+    try { const stat = fs.lstatSync(path.join(r.dir, 'out.log')); if (stat.isFile()) bytes = stat.size; } catch { /* no output yet */ }
+    const grew = bytes > r.claim_output_bytes;
+    if (grew) db.prepare('UPDATE lent_runs SET claim_output_bytes=max(claim_output_bytes,?) WHERE id=?').run(bytes, r.id);
+    if (!managerActive && !grew) return;
+    // This is work independently confirmed by the manager or newly observed output, not a poll from the agent.
+    // Never let the command revive a revoked claim or fail run reconciliation because its old holder is gone.
+    try { store.recordLentRunClaimWork?.(r.request_id, r.claim_id, r.claim_epoch, r.worker); }
+    catch (error) { log({ kind: 'lent_claim_activity_refused', run_id: r.id, reason: error.code ?? 'claim_not_current' }); }
+  };
   const runDir = id => path.join(root, id);
   const setState = (id, state, fields = {}) => {
     const keys = Object.keys(fields);
@@ -76,7 +96,7 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
   // ---- start -------------------------------------------------------------------------------------------------------
   // `plan` is everything needed to build and launch the command later, with no secret in it: argv template already resolved
   // to paths, the sources to materialize (frozen), the environment's name.
-  function start({ worker, requestId, tool, schemaHash, key, argsDigest, argv, envName, resources = [], wallMs, sources = {}, sourceFacts = {}, stillCurrent }) {
+  function start({ worker, requestId, claim, tool, schemaHash, key, argsDigest, argv, envName, resources = [], wallMs, sources = {}, sourceFacts = {}, stillCurrent }) {
     const id = runId({ requestId, tool, schemaHash, key });
     const env = environments.environment(envName);
     const inputs = sha256(canonical({ args: argsDigest, sources: sourceFacts, env: envName, version: env.version, argv }));
@@ -95,9 +115,9 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     fs.mkdirSync(path.join(dir, 'out'), { recursive: true, mode: 0o700 });
     for (const [name, frozen] of Object.entries(sources)) if (frozen.patch !== undefined) { fs.mkdirSync(path.join(dir, 'inputs'), { recursive: true, mode: 0o700 }); fs.writeFileSync(path.join(dir, 'inputs', `${name}.patch`), frozen.patch, { mode: 0o600 }); }
     const frozenRecord = Object.fromEntries(Object.entries(sources).map(([name, frozen]) => [name, source.record(frozen)]));
-    db.prepare(`INSERT INTO lent_runs(id,worker,request_id,tool,schema_hash,idempotency_key,inputs_digest,args_digest,argv,env_name,env_version,dir,state,resources,wall_ms,sources,plan,created_at)
-      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?,?,?,?)`)
-      .run(id, worker, requestId, tool, schemaHash, key, inputs, argsDigest, JSON.stringify(argv), envName, env.version, dir, JSON.stringify(resources), wallMs ?? env.limits.wall_ms, JSON.stringify(frozenRecord), JSON.stringify({ argv }), iso(now()));
+    db.prepare(`INSERT INTO lent_runs(id,worker,request_id,tool,schema_hash,idempotency_key,inputs_digest,args_digest,argv,env_name,env_version,dir,state,resources,wall_ms,sources,plan,created_at,claim_id,claim_epoch)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?,?,?,?,?,?)`)
+      .run(id, worker, requestId, tool, schemaHash, key, inputs, argsDigest, JSON.stringify(argv), envName, env.version, dir, JSON.stringify(resources), wallMs ?? env.limits.wall_ms, JSON.stringify(frozenRecord), JSON.stringify({ argv }), iso(now()), claim?.claim_id ?? null, claim?.epoch ?? null);
     pending.set(id, { sources, stillCurrent });
     setImmediate(() => advance().catch(error => log({ kind: 'lent_advance_failed', error: String(error.message).slice(0, 200) })));
     return { run_id: id, state: 'queued' };
@@ -158,7 +178,8 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     fs.closeSync(fs.openSync(path.join(dir, 'out.log'), 'a', 0o600));
     const unit = systemd.unitName(id);
     // Intent first, guarded: only a run that is still preparing and not cancelled may take the launch.
-    if (db.prepare("UPDATE lent_runs SET state='starting', unit=?, env_version=? WHERE id=? AND state='preparing' AND cancel_requested_at IS NULL").run(unit, env.version, id).changes !== 1) return cancelled();
+    // Persist a conservative bound at launch intent, not at restart/reconciliation.
+    if (db.prepare("UPDATE lent_runs SET state='starting', unit=?, env_version=?, claim_wall_until_ms=? WHERE id=? AND state='preparing' AND cancel_requested_at IS NULL").run(unit, env.version, now() + r.wall_ms, id).changes !== 1) return cancelled();
     const limits = env.limits;
     const properties = ['Type=exec', `RuntimeMaxSec=${Math.ceil(r.wall_ms / 1000)}`, `MemoryMax=${limits.memory_bytes}`, `TasksMax=${limits.tasks}`, `CPUWeight=${limits.cpu_weight}`,
       `Nice=${limits.nice}`, 'KillMode=control-group', 'TimeoutStopSec=10s', 'UMask=0077', 'OOMPolicy=continue'];
@@ -174,6 +195,7 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     }
     if (row(id).state === 'starting') setState(id, 'working', { started_at: iso(now()) });
     else if (!row(id).started_at) db.prepare('UPDATE lent_runs SET started_at=? WHERE id=?').run(iso(now()), id);
+    recordClaimWork(row(id), { managerActive: true });
     // A cancel that arrived while the unit was being created stops the unit that now exists.
     if (row(id).cancel_requested_at) { if (row(id).state === 'working') setState(id, 'stopping'); await systemd.stop(unit); }
   }
@@ -203,6 +225,8 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
   function finish(id, state, fields) {
     const current = row(id);
     if (!current || TERMINAL.has(current.state)) return;
+    // A real terminal transition is the last evidence. The ordinary silence window resumes from here.
+    recordClaimWork(current, { managerActive: !!fields.ended_at && state !== 'lost' });
     setState(id, state, fields);
     const done = row(id);
     try {
@@ -228,7 +252,7 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     if (r.state === 'preparing' || launching.has(id)) return r; // owned by this process's launch(); recover() requeues it after a restart
     const shown = r.unit ? await systemd.show(r.unit) : null;
     // The manager could not be asked: that is unknown, not absent. Keep the run, its resource and its checkout.
-    if (r.unit && shown === null) return r;
+    if (r.unit && shown === null) { recordClaimWork(row(id)); return row(id); }
     const loaded = shown && shown.LoadState !== 'not-found';
     const activeNow = loaded && ['active', 'activating', 'deactivating', 'reloading'].includes(shown.ActiveState);
     const managerResult = loaded && shown.Result && shown.Result !== 'success' ? shown.Result : r.manager_result;
@@ -247,7 +271,9 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
       return row(id);
     } else if (activeNow) {
       if (r.state === 'starting') setState(id, 'working', { started_at: r.started_at ?? ended });
-      return row(id);
+      const live = row(id);
+      recordClaimWork(live, { managerActive: true });
+      return live;
     } else if (r.cancel_requested_at) finish(id, 'cancelled', { exit_code: exit?.code ?? null, signal: exit?.signal ?? null, ended_at: ended });
     else if (managerResult === 'timeout') finish(id, 'timed_out', { cause: 'wall_limit', signal: exit?.signal ?? null, ended_at: ended });
     else if (managerResult === 'oom-kill') finish(id, 'failed', { cause: 'oom', signal: 'SIGKILL', ended_at: ended });
