@@ -19,13 +19,16 @@ args = ["mcp"]
 tool_timeout_sec = ${toolTimeoutSec}
 enabled_tools = ${JSON.stringify(c.tools)}
 `;
+  const description="Use Dalan proactively for self-contained GitHub repository tasks: code changes, reviews, investigations, or test runs. A configured remote worker runs the task on its own machine without paid quota; you can keep working and collect the exact result later. Keep work local when it needs this machine's services or devices.";
   return {
-    '.codex-plugin/plugin.json':json({name:'dalan',version:'1.0.0',description:'Hand a whole task (investigation, build, review, test run) to a configured remote worker, which runs it on its own machine and costs no paid quota. You keep working and collect the exact result later.',skills:'./skills/',mcpServers:'./.mcp.json'}),
+    '.codex-plugin/plugin.json':json({name:'dalan',version:'1.0.0',description,skills:'./skills/',mcpServers:'./.mcp.json'}),
     '.mcp.json':json({mcpServers:{dalan:server}}),
     '.codex/agents/dalan.toml':`name = "dalan"
-description = "Hand a whole task (investigation, build, review, test run) to a configured remote worker, which runs it on its own computer and costs no paid quota. Use it for work that does not need this machine's local services or devices. You keep working and collect the exact result later."
+description = "${description}"
 sandbox_mode = "read-only"
 developer_instructions = """
+Use this agent proactively for whole, authorized GitHub repository tasks that the configured worker can do from the repository and brief alone. Leave tasks requiring local services, devices, secrets, or interactive back-and-forth with the parent. If the user asks for both a change and a pull request, return the patch and checks only; the parent handles the authorized pull request after review.
+
 Use only the authorized Dalan MCP route for the delegated task. Do not perform the delegated work locally, call another server, or spawn more agents. The parent uses native spawn_agent of type dalan and follows up on the same live native agent with followup_task.
 
 Pass the entire authorized assignment and the owner-selected relative local_context_file with require_local_context when required. Set the stable work ID at assignment.request_id; do not send top-level request_id with an offer or follow-up. Save the original work ID and subagent_id. Use dalan_work_offer once; on uncertainty recover or retry the same keyed offer exactly, never local repeat or a new job.

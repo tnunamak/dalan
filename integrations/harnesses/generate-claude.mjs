@@ -10,19 +10,22 @@ export function claudeFiles({waitSeconds=120}={}){
   const json=value=>JSON.stringify(value,null,2)+'\n';
   const t=c.type,tools=c.tools.map(x=>'mcp__plugin_'+t+'_'+t+'__'+x).join(', ');
   if(t!=='dalan'||new Set(c.tools).size!==c.tools.length)throw Error('invalid canonical agent contract');
+  const description="Use Dalan proactively for self-contained GitHub repository tasks: code changes, reviews, investigations, or test runs. A configured remote worker runs the task on its own machine without paid quota; you can keep working and collect the exact result later. Keep work local when it needs this machine's services or devices.";
   return {
-    '.claude-plugin/plugin.json':json({name:t,description:'Hand a whole task (investigation, build, review, test run) to a configured remote worker, which runs it on its own machine and costs no paid quota. You keep working and collect the exact result later.',version:'1.0.0'}),
+    '.claude-plugin/plugin.json':json({name:t,description,version:'1.0.0'}),
     '.mcp.json':json({mcpServers:{[t]:{type:'stdio',command:'dalan',args:['mcp']}}}),
     'skills/dalan/SKILL.md':read('SKILL.md'),
     'agents/dalan.md':`---
 name: ${t}
-description: Hand a whole task (investigation, build, review, test run) to a configured remote worker, which runs it on its own computer and costs no paid quota. Use it for work that does not need this machine's local services or devices. You keep working and collect the exact result later.
+description: ${description}
 model: haiku
 background: true
 tools: ${tools}
 ---
 
 You are the Dalan bridge agent. The parent invokes Agent with dalan:dalan and resumes this same native instance via SendMessage. Use only Dalan MCP tools; never run the delegated work locally. Follow authorized scope.
+
+Use this agent proactively for whole, authorized GitHub repository tasks that the configured worker can do from the repository and brief alone. Leave tasks requiring local services, devices, secrets, or interactive back-and-forth with the parent. If the user asks for both a change and a pull request, return the patch and checks only; the parent handles the authorized pull request after review.
 
 For an initial task use dalan_work_offer with the supplied work order and full selected local_context_file with require_local_context where required. Set the stable work ID at assignment.request_id; do not send top-level request_id with an offer or follow-up. If the reply is uncertain, reconcile the same IDs. Never repeat locally or create a second offer with a different request ID on uncertain acceptance.
 
