@@ -302,6 +302,10 @@ export function loadRedeliveryLimits(file=defaultPath(os.homedir(),'.config/dot-
   if(value.worker_claim_silence_ms===null||typeof workerClaimSilenceMs!=='object'||Array.isArray(workerClaimSilenceMs)||
     Object.entries(workerClaimSilenceMs).some(([worker,ms])=>!/^[a-z][a-z0-9_-]{0,31}$/.test(worker)||!Number.isInteger(ms)||ms<300000||ms>604800000))
     throw new Error('invalid worker_claim_silence_ms');
+  const workerRunCapMs=value.worker_run_cap_ms??{};
+  if(value.worker_run_cap_ms===null||typeof workerRunCapMs!=='object'||Array.isArray(workerRunCapMs)||
+    Object.entries(workerRunCapMs).some(([worker,ms])=>!/^[a-z][a-z0-9_-]{0,31}$/.test(worker)||!Number.isSafeInteger(ms)||ms<60000||ms>604800000))
+    throw new Error('invalid worker_run_cap_ms');
   // A job whose claims expired this many times is ended as a terminal failure instead of being offered again. Absent: unlimited.
   const maxClaimExpiriesPerJob=value.max_claim_expiries_per_job??null;
   if(maxClaimExpiriesPerJob!==null&&(!Number.isSafeInteger(maxClaimExpiriesPerJob)||maxClaimExpiriesPerJob<1||maxClaimExpiriesPerJob>100))
@@ -384,7 +388,7 @@ export function loadRedeliveryLimits(file=defaultPath(os.homedir(),'.config/dot-
   const ownerThreadId=value.owner_thread_id??null;
   if(ownerThreadId!==null&&(typeof ownerThreadId!=='string'||!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(ownerThreadId)))
     throw new Error('invalid owner_thread_id');
-  return {dispatchBoundMs,startBoundMs,ownerThreadId,intervalMs,maxCount,silenceMs,claimIdleWarningMs,leaseMs,recentClaimWorkMs,maxUnstartedClaims,workerClaimLeaseMs,...(Object.keys(workerClaimSilenceMs).length?{workerClaimSilenceMs}:{}),...(maxClaimExpiriesPerJob===null?{}:{maxClaimExpiriesPerJob}),...(Object.values(adaptiveLanes).some(Boolean)?{adaptiveLanes}:{}),...(fairRequeue?{fairRequeue}:{}),...(Object.keys(workerHeartbeatMs).length?{workerHeartbeatMs}:{}),workerPostStartHoldMs,workerClaimHint,...(Object.keys(workerMaxClaims).length?{workerMaxClaims}:{}),...(Object.keys(workerCallerReserve).length?{workerCallerReserve}:{}),workerClaimMinGapMs,laneCapacity,rewakeMs,rewakeWindowMs,rewakeStaleMs,breakSilenceMs,breakProbeMs,maxClaimsPerHour,maxToolCallsPerHour,maxToolCallsPer24h,maxResponseBytesPer24h,maxResponseBytesPerHour};
+  return {dispatchBoundMs,startBoundMs,ownerThreadId,intervalMs,maxCount,silenceMs,claimIdleWarningMs,leaseMs,recentClaimWorkMs,maxUnstartedClaims,workerClaimLeaseMs,...(Object.keys(workerClaimSilenceMs).length?{workerClaimSilenceMs}:{}),...(Object.keys(workerRunCapMs).length?{workerRunCapMs}:{}),...(maxClaimExpiriesPerJob===null?{}:{maxClaimExpiriesPerJob}),...(Object.values(adaptiveLanes).some(Boolean)?{adaptiveLanes}:{}),...(fairRequeue?{fairRequeue}:{}),...(Object.keys(workerHeartbeatMs).length?{workerHeartbeatMs}:{}),workerPostStartHoldMs,workerClaimHint,...(Object.keys(workerMaxClaims).length?{workerMaxClaims}:{}),...(Object.keys(workerCallerReserve).length?{workerCallerReserve}:{}),workerClaimMinGapMs,laneCapacity,rewakeMs,rewakeWindowMs,rewakeStaleMs,breakSilenceMs,breakProbeMs,maxClaimsPerHour,maxToolCallsPerHour,maxToolCallsPer24h,maxResponseBytesPer24h,maxResponseBytesPerHour};
 }
 
 // Gates that cap one rolling hour. They hold background work before agent-requested work (see rollingUsage).
@@ -1302,6 +1306,14 @@ export class Store {
       CREATE INDEX IF NOT EXISTS continuing_subagent_history ON continuing_subagent_jobs(subagent_id,seq);`);
       if(!this.db.prepare("SELECT 1 FROM pragma_table_info('claims') WHERE name='run_timeout_ms'").get())
         this.db.exec('ALTER TABLE claims ADD COLUMN run_timeout_ms INTEGER');
+      // Optional hosted-worker limits. Additive, so an older bridge can still open the database.
+      for(const [column,type] of [['run_cap_deadline_at','TEXT'],['run_cap_boot_id','TEXT'],['run_cap_monotonic_ms','INTEGER']])
+        if(!this.db.prepare("SELECT 1 FROM pragma_table_info('claims') WHERE name=?").get(column))
+          this.db.exec('ALTER TABLE claims ADD COLUMN '+column+' '+type);
+      this.db.exec(`CREATE TABLE IF NOT EXISTS hosted_run_caps(
+        acquisition_key TEXT PRIMARY KEY, run_cap_deadline_at TEXT NOT NULL,
+        run_cap_boot_id TEXT, run_cap_monotonic_ms INTEGER
+      )`);
       // Older bridges read every open row of worker_breaks as a primary-worker hold.
       // Keep secondary-worker holds out of that table so a rollback can still read current data.
       this.db.exec(`CREATE TABLE IF NOT EXISTS scoped_worker_breaks(
@@ -1410,13 +1422,13 @@ export class Store {
     const inFlight="state='active' AND request_id IN (SELECT request_id FROM assignments WHERE status='claimed')";
     this.inTransaction(()=>{
       for(const claim of this.db.prepare(`SELECT * FROM claims WHERE ${inFlight} AND lease_deadline_at IS NULL`).all()) {
-        const deadline=Date.parse(this.leaseExpiresAt(claim));
+        const deadline=Date.parse(this.normalLeaseExpiresAt(claim));
         if(Number.isFinite(deadline)) this.db.prepare('UPDATE claims SET lease_deadline_at=? WHERE request_id=? AND lease_deadline_at IS NULL').run(iso(deadline),claim.request_id);
       }
       if(!this.leaseBootId) return;
       const current=this.monotonicNow();
       for(const claim of this.db.prepare(`SELECT * FROM claims WHERE ${inFlight} AND (lease_boot_id IS NULL OR lease_boot_id<>?)`).all(this.leaseBootId)) {
-        const deadline=Date.parse(this.leaseExpiresAt(claim));
+        const deadline=Date.parse(this.normalLeaseExpiresAt(claim));
         const remaining=Number.isFinite(deadline)?Math.max(0,deadline-this.nowMs()):0;
         this.db.prepare('UPDATE claims SET lease_boot_id=?,lease_deadline_monotonic_ms=? WHERE request_id=?')
           .run(this.leaseBootId,current+remaining,claim.request_id);
@@ -2358,7 +2370,40 @@ export class Store {
       key:ctx.key,expectedRevision:ctx.revision,operation:ctx.operation,args:ctx.args},mutate,
       {leaseCapMs:this.workerClaimLeaseCap(worker)});
   }
-  setClaimDeadlineInTransaction(id,leaseMs,runTimeoutMs=null,handoffStartMs=null) {
+  // Timers are bridge-observed, not a provider attestation. In particular a batch shares
+  // its outer acquisition's clock instead of giving each hashed slot its own run.
+  acquireWorkerRunCap(worker,subject,acquisitionId) {
+    const caps=this.limits.workerRunCapMs;
+    if(!caps||!Object.hasOwn(caps,worker))return null;
+    const key=acquisitionId===null?null:createHash('sha256').update(JSON.stringify([worker,subject,acquisitionId])).digest('hex');
+    const prior=key===null?null:this.db.prepare('SELECT * FROM hosted_run_caps WHERE acquisition_key=?').get(key);
+    if(prior)return this.workerRunCap(prior);
+    const deadline=this.nowMs()+caps[worker];
+    const row={run_cap_deadline_at:iso(deadline),run_cap_boot_id:this.leaseBootId,run_cap_monotonic_ms:this.monotonicDeadlineFor(deadline)};
+    if(key!==null)this.db.prepare('INSERT INTO hosted_run_caps VALUES(?,?,?,?)').run(key,row.run_cap_deadline_at,row.run_cap_boot_id,row.run_cap_monotonic_ms);
+    return row;
+  }
+  workerRunCap(row) {
+    if(!row?.run_cap_deadline_at)return null;
+    const {run_cap_deadline_at,run_cap_boot_id,run_cap_monotonic_ms}=row;
+    return {run_cap_deadline_at,run_cap_boot_id,run_cap_monotonic_ms};
+  }
+  workerRunCapClockMs(row) {
+    if(!row?.run_cap_deadline_at)return Infinity;
+    if(this.leaseBootId&&this.leaseBootId===row.run_cap_boot_id&&Number.isFinite(row.run_cap_monotonic_ms))
+      return this.nowMs()+row.run_cap_monotonic_ms-this.monotonicNow();
+    return Date.parse(row.run_cap_deadline_at);
+  }
+  workerRunCapEnded(row) {
+    if(!row?.run_cap_deadline_at)return false;
+    if(this.leaseBootId&&this.leaseBootId===row.run_cap_boot_id&&Number.isFinite(row.run_cap_monotonic_ms))
+      return this.monotonicNow()>=row.run_cap_monotonic_ms;
+    return !(this.nowMs()<Date.parse(row.run_cap_deadline_at));
+  }
+  requireOpenWorkerRunCap(cap) {
+    if(this.workerRunCapEnded(cap))throw new Error('run_cap_ended: this acquisition has ended; use a fresh acquisition_id in a new run');
+  }
+  setClaimDeadlineInTransaction(id,leaseMs,runTimeoutMs=null,handoffStartMs=null,runCap=null) {
     const claim=this.db.prepare('SELECT claim_id,epoch,last_claim_activity_at,claimed_at FROM claims WHERE request_id=?').get(id);
     const activity=Date.parse(claim?.last_claim_activity_at??this.stamp());
     const deadline=Math.min(activity+leaseMs,handoffStartMs===null?Infinity:activity+handoffStartMs,
@@ -2366,8 +2411,10 @@ export class Store {
     this.db.prepare('DELETE FROM pending_handoff_starts WHERE request_id=?').run(id);
     if(handoffStartMs!==null)this.db.prepare('INSERT INTO pending_handoff_starts VALUES(?,?,?)').run(id,claim.claim_id,claim.epoch);
     if(!protocolNat(deadline))protocolError('invalid_lease');
-    this.db.prepare('UPDATE claims SET lease_deadline_at=?,lease_boot_id=?,lease_deadline_monotonic_ms=?,run_timeout_ms=? WHERE request_id=?')
-      .run(iso(deadline),this.leaseBootId,this.monotonicDeadlineFor(deadline),runTimeoutMs,id);
+    this.db.prepare(`UPDATE claims SET lease_deadline_at=?,lease_boot_id=?,lease_deadline_monotonic_ms=?,run_timeout_ms=?,
+      run_cap_deadline_at=?,run_cap_boot_id=?,run_cap_monotonic_ms=? WHERE request_id=?`)
+      .run(iso(deadline),this.leaseBootId,this.monotonicDeadlineFor(deadline),runTimeoutMs,
+        runCap?.run_cap_deadline_at??null,runCap?.run_cap_boot_id??null,runCap?.run_cap_monotonic_ms??null,id);
   }
   workerClaimLeaseCap(worker) {
     const caps=this.limits.workerClaimLeaseMs;
@@ -2387,13 +2434,14 @@ export class Store {
         this.db.prepare('UPDATE claims SET lease_ms=?,lease_deadline_at=?,lease_boot_id=?,lease_deadline_monotonic_ms=? WHERE request_id=? AND claim_id=?')
           .run(leaseMs,iso(leaseUntil),this.leaseBootId,this.monotonicDeadlineFor(leaseUntil),id,claimId);
         const claim=this.assertClaim(id,claimId,subject,worker);
-        this.protocolEventInTransaction(id,'renewed',{lease_ms:leaseMs,lease_deadline_at:iso(leaseUntil)},claim.epoch);
-        return {request_id:id,claim_id:claimId,epoch:claim.epoch,lease_expires_at:iso(leaseUntil)};
+        const expiresAt=this.leaseExpiresAt(claim);
+        this.protocolEventInTransaction(id,'renewed',{lease_ms:leaseMs,lease_deadline_at:expiresAt},claim.epoch);
+        return {request_id:id,claim_id:claimId,epoch:claim.epoch,lease_expires_at:expiresAt};
       },connectionId);
       return {...receipt.value,revision:receipt.revision,leaseUntil:receipt.leaseUntil};
     });
   }
-  protocolClaimInTransaction(id,claimant,subject,capacity,preflight,worker,acquisitionId,leaseMs,ctx,connectionId=null) {
+  protocolClaimInTransaction(id,claimant,subject,capacity,preflight,worker,acquisitionId,leaseMs,ctx,connectionId=null,runCap=null) {
     if(!this.db.isTransaction)protocolError('transaction_required');
     // HTTP authenticates the subject; native admission checks visibility before any receipt lookup.
     if(!this.mayAct(worker,id)||typeof subject!=='string'||!subject)throw new Error('assignment not found');
@@ -2420,7 +2468,7 @@ export class Store {
     if(this.protocolRevision(id)!==ctx.revision)protocolError('revision_conflict');
     const previous=this.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id);
     if(previous?.state==='active'&&!this.leaseExpired(previous))protocolError('claim_busy');
-    const value=this.claimInTransaction(id,claimant,subject,capacity,preflight,worker,acquisitionId,leaseMs,connectionId);
+    const value=this.claimInTransaction(id,claimant,subject,capacity,preflight,worker,acquisitionId,leaseMs,connectionId,null,null,null,runCap);
     if(value?.destination_refusal)return value;
     // Same acquisition with a fresh key cannot renew or invent a native claimed fact.
     const revision=previous?.claim_id===value.claim_id?this.protocolRevision(id):this.advanceProtocolRevisionInTransaction(id);
@@ -2884,7 +2932,7 @@ export class Store {
       throw Object.assign(new Error('unstarted_claim_limit: unstarted claim allowance exhausted; start or finish one before claiming another'),{code:'unstarted_claim_limit'});
   }
   refreshClaimActivity(id,claimId) {
-    const at=this.stamp(), claim=this.db.prepare('SELECT lease_ms,worker,acquisition_id,claimed_at,run_timeout_ms FROM claims WHERE request_id=? AND claim_id=?').get(id,claimId);
+    const at=this.stamp(), claim=this.db.prepare('SELECT lease_ms,worker,acquisition_id,claimed_at,run_timeout_ms,run_cap_deadline_at FROM claims WHERE request_id=? AND claim_id=?').get(id,claimId);
     if(this.db.prepare('SELECT 1 FROM pending_handoff_starts WHERE request_id=? AND claim_id=?').get(id,claimId)) {
       this.observeClaimActivity(id,claimId);
       return null;
@@ -2898,7 +2946,7 @@ export class Store {
     const expiresAt=iso(deadline);
     this.db.prepare('UPDATE claims SET last_claim_activity_at=?,lease_ms=?,lease_deadline_at=?,lease_boot_id=?,lease_deadline_monotonic_ms=? WHERE request_id=? AND claim_id=?')
       .run(at,leaseMs,expiresAt,this.leaseBootId,this.monotonicDeadlineFor(deadline),id,claimId);
-    return expiresAt;
+    return this.leaseExpiresAt({...claim,lease_deadline_at:expiresAt});
   }
   handoffWorkingLeaseMs(worker) {
     const cap=this.workerClaimLeaseCap(worker);
@@ -3039,12 +3087,18 @@ export class Store {
   }
   leaseDeadlineClockMs(claim) {
     const deadline=this.leaseMonotonicDeadline(claim);
-    return deadline===null?Date.parse(this.leaseExpiresAt(claim)):Math.floor(this.nowMs()+deadline-this.monotonicNow());
+    const ordinary=deadline===null?Date.parse(this.normalLeaseExpiresAt(claim)):Math.floor(this.nowMs()+deadline-this.monotonicNow());
+    return Math.min(ordinary,this.workerRunCapClockMs(claim));
   }
-  leaseExpiresAt(claim) { return claim.lease_deadline_at??new Date(Date.parse(claim.last_claim_activity_at??claim.claimed_at)+this.claimLeaseMs(claim)).toISOString(); }
+  normalLeaseExpiresAt(claim) { return claim.lease_deadline_at??new Date(Date.parse(claim.last_claim_activity_at??claim.claimed_at)+this.claimLeaseMs(claim)).toISOString(); }
+  leaseExpiresAt(claim) {
+    const lease=this.normalLeaseExpiresAt(claim);
+    return claim.run_cap_deadline_at&&claim.run_cap_deadline_at<lease?claim.run_cap_deadline_at:lease;
+  }
   // True while a claim idle since before this process started is inside its post-start window: its own lease, or the shorter
   // limits.json worker_post_start_hold_ms for its worker.
   heldAfterStart(claim,handoffPending=false) {
+    if(this.workerRunCapEnded(claim))return false;
     const activity=Date.parse(claim.activity??claim.last_claim_activity_at??claim.claimed_at);
     const holds=this.limits.workerPostStartHoldMs??{};
     // A pending handoff gets only its original start window after restart, not a working lease.
@@ -3055,6 +3109,7 @@ export class Store {
   // A verified lent command can carry its original renewable claim through a reconciliation gap.
   // A malformed deadline, explicit run deadline, pending start, or protocol grant never inherits that exception.
   leaseExpired(claim) {
+    if(this.workerRunCapEnded(claim))return true;
     if(!this.deadlineExpired(claim))return this.silenceExpired(claim);
     if(claim.run_timeout_ms!=null||!Number.isFinite(Date.parse(claim.lease_deadline_at)))return true;
     return !this.hasWorkingLentClaim(claim);
@@ -3125,7 +3180,7 @@ export class Store {
   // One dead session orphans many claims whose deadlines differ, so the count is cut by incident: a claim whose newest activity
   // came before the worker's last cut was already dead then, and does not cut again (see AdaptiveLanes.expired).
   noteClaimExpiry(old) {
-    if(!this.limits?.adaptiveLanes?.[old.worker]||this.hardDeadlineReached(old)) return;
+    if(!this.limits?.adaptiveLanes?.[old.worker]||this.hardDeadlineReached(old)||this.workerRunCapEnded(old)) return;
     const activityMs=Math.max(...[old.claimed_at,old.last_claim_activity_at,old.last_tool_at,old.last_progress_at].map(t=>Date.parse(t)).filter(Number.isFinite));
     this.afterCommit(()=>this.adaptive.expired(old.worker,this.laneCeiling(old.worker),this.nowMs(),'claim_expired',{activityMs}));
   }
@@ -3471,9 +3526,9 @@ export class Store {
     const a=this.db.prepare('SELECT * FROM assignments WHERE request_id=?').get(id); if(!a) { const work=this.pullQueue.row(id);if(work)return this.pullQueue.project(work);throw new Error('assignment not found'); }
     this.assertProtocolAvailable(id);
     const claimRow=this.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id);
-    const claim=claimRow&&(({acquisition_id,tool_calls,last_tool,last_tool_at,last_tool_error,first_workspace_tool_at,destination_revision,run_timeout_ms,...rest})=>({...rest,...(run_timeout_ms==null?{}:{
+    const claim=claimRow&&(({acquisition_id,tool_calls,last_tool,last_tool_at,last_tool_error,first_workspace_tool_at,destination_revision,run_timeout_ms,run_cap_monotonic_ms,run_cap_boot_id,run_cap_deadline_at,...rest})=>({...rest,...(run_timeout_ms==null?{}:{
       run_deadline_at:iso(Date.parse(rest.claimed_at)+run_timeout_ms),heartbeat_interval_ms:Math.max(1,Math.floor(this.claimLeaseMs(rest)/3))
-    }),...(destination_revision?{destination_revision}:{}),lease_expires_at:this.leaseExpiresAt(claimRow),activity:Store.toolActivity(claimRow)}))(claimRow);
+    }),...(run_cap_deadline_at?{run_cap_deadline_at}:{}),...(destination_revision?{destination_revision}:{}),lease_expires_at:this.leaseExpiresAt(claimRow),activity:Store.toolActivity(claimRow)}))(claimRow);
     const report=this.db.prepare('SELECT * FROM reports WHERE request_id=?').get(id);
     if(report?.workspace_evidence) report.workspace_evidence=JSON.parse(report.workspace_evidence);
     if(report?.outcome===PROVIDER_REFUSAL) report.refusal_notice=reportedRefusalKind(report.summary,report.result)==='execution_risk'
@@ -3838,7 +3893,7 @@ export class Store {
   }
   claimIdleMs(c) { return this.nowMs()-Date.parse(c.last_claim_activity_at??c.claimed_at); }
   // A running check is one long tool call: the claim is busy while it runs, so it is never idle (a resume would fence it).
-  isIdleClaim(c) { const limit=this.resumeIdleMs(); return limit>0&&!this.handoffAwaitingStart(c)&&this.leaseExpired(c)&&this.claimIdleMs(c)>=limit&&!this.db.prepare("SELECT 1 FROM check_jobs WHERE request_id=? AND status='running' LIMIT 1").get(c.request_id); }
+  isIdleClaim(c) { const limit=this.resumeIdleMs(); return limit>0&&!this.workerRunCapEnded(c)&&!this.handoffAwaitingStart(c)&&this.leaseExpired(c)&&this.claimIdleMs(c)>=limit&&!this.db.prepare("SELECT 1 FROM check_jobs WHERE request_id=? AND status='running' LIMIT 1").get(c.request_id); }
   // This worker's expired claims, eligible only after verified host cessation.
   idleClaims(worker) {
     if(this.resumeIdleMs()<=0) return [];
@@ -3861,7 +3916,11 @@ export class Store {
   }
   workerGetHeartbeat(row,worker,subject,claimId) {
     const c=row.claim;
-    return row.status==='claimed'&&!row.cancellation_requested&&c?.state==='active'&&c.worker===worker&&c.subject===subject&&(claimId===undefined||c.claim_id===claimId)&&!this.leaseExpired(c)?this.workerHeartbeatFields(worker,c):{};
+    if(row.status!=='claimed'||row.cancellation_requested||c?.state!=='active'||c.worker!==worker||c.subject!==subject||
+      (claimId!==undefined&&c.claim_id!==claimId))return {};
+    // The public projection omits the boot clock; use the live row for an absolute cap.
+    const live=c.run_cap_deadline_at?this.liveHeldClaim(c.request_id,c.claim_id,subject,worker):!this.leaseExpired(c)&&c;
+    return live?this.workerHeartbeatFields(worker,live):{};
   }
   workerGetLease(id,worker,subject,claimId,connectionId=null,renewed=false) {
     if(claimId===undefined) return {claim_lease:{mode:'request_only',
@@ -3961,7 +4020,7 @@ export class Store {
     const digest=hash(worker,subject,acquisitionId);
     const key='claim_batch_v1_'+digest;
     const parameters=hash(connectionId,claimant,next,leaseMs??null,...(heartbeatMs===undefined?[]:[heartbeatMs,runTimeoutMs]));
-    const {plan,retry}=this.transaction(()=>{
+    const {plan,retry,runCap}=this.transaction(()=>{
       this.assertLiveConnection(acquisitionId,worker,connectionId);
       const previous=this.batchPlan(key);
       if(previous) {
@@ -3978,7 +4037,7 @@ export class Store {
       // even if the new plan sealed zero grants.
       const fresh={parameters,ids,format:2,granted:true,settlement:{sealed:false,slots}};
       this.db.prepare('INSERT INTO bridge_state(key,value) VALUES(?,?)').run(key,JSON.stringify(fresh));
-      return {plan:fresh,retry:false};
+      return {plan:fresh,retry:false,runCap:this.acquireWorkerRunCap(worker,subject,acquisitionId)};
     });
 
     const firstReplies=new Map();
@@ -3994,7 +4053,7 @@ export class Store {
           for(const [slot,id] of plan.ids.entries()) {
             if(this.batchPlan(key).settlement.sealed) break;
             try {
-              const reply=await grant(id,perJob(id,slot),'queued');
+              const reply=await grant(id,perJob(id,slot),'queued',runCap);
               if(!reply) break; // The transport stopped asking for more grants.
               if(reply.claim_id&&!reply.error) {
                 firstReplies.set(id,reply);
@@ -4228,7 +4287,7 @@ export class Store {
     } catch(error) { throw this.destinationConfigurationError(id,error); }
     if(digest!==approval.snapshot.connections_digest)throw refuse('Claim retry refused: the approved connection set changed.');
   }
-  claim(id,claimant,subject='local-principal',capacity=1,preflight=null,worker='dot',acquisitionId=null,leaseMs=this.limits.leaseMs,ctx=null,connectionId=null,batchMode=null,runTimeoutMs=null,handoffStartMs=null) {
+  claim(id,claimant,subject='local-principal',capacity=1,preflight=null,worker='dot',acquisitionId=null,leaseMs=this.limits.leaseMs,ctx=null,connectionId=null,batchMode=null,runTimeoutMs=null,handoffStartMs=null,runCap=null) {
     const requestedLeaseMs=arguments[7]??null;
     const claim=this.destinationOutcome(this.transaction(()=>{
       if(batchMode==='queued') {
@@ -4237,13 +4296,13 @@ export class Store {
       }
       if(batchMode==='retry'&&!this.isExactClaimRetry(this.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id),claimant,subject,acquisitionId)) throw new Error('batch grant no longer live');
       return this.isProtocolJob(id)
-        ?this.protocolClaimInTransaction(id,claimant,subject,capacity,preflight,worker,acquisitionId,leaseMs,ctx?{...ctx,requestedLeaseMs}:ctx,connectionId)
-        :this.claimInTransaction(id,claimant,subject,capacity,preflight,worker,acquisitionId,leaseMs,connectionId,runTimeoutMs,batchMode,handoffStartMs);
+        ?this.protocolClaimInTransaction(id,claimant,subject,capacity,preflight,worker,acquisitionId,leaseMs,ctx?{...ctx,requestedLeaseMs}:ctx,connectionId,runCap)
+        :this.claimInTransaction(id,claimant,subject,capacity,preflight,worker,acquisitionId,leaseMs,connectionId,runTimeoutMs,batchMode,handoffStartMs,runCap);
     }));
     if(claim?.session_lost) throw new Error(JSON.stringify({error:'worker_session_lost',message:`Assignment ${id} ended: its worker session was lost ${claim.session_lost.count} times without finishing, so the bridge closed it as failed and kept what the worker left behind. Nothing more is needed for ${id}; your other assignments are unaffected.`,request_id:id}));
     return nonterminalOutcome(id,{...claim,...this.heartbeatForHeldClaim(id,claim.claim_id,worker)});
   }
-  claimInTransaction(id,claimant,subject='local-principal',capacity=1,preflight=null,worker='dot',acquisitionId=null,leaseMs=this.limits.leaseMs,connectionId=null,runTimeoutMs=null,batchMode=null,handoffStartMs=null) {
+  claimInTransaction(id,claimant,subject='local-principal',capacity=1,preflight=null,worker='dot',acquisitionId=null,leaseMs=this.limits.leaseMs,connectionId=null,runTimeoutMs=null,batchMode=null,handoffStartMs=null,runCap=null) {
     if(!this.db.isTransaction)protocolError('transaction_required');
     leaseMs=this.cappedClaimLeaseMs(leaseMs,worker);
     if(runTimeoutMs!==null&&(!Number.isSafeInteger(runTimeoutMs)||runTimeoutMs<1||runTimeoutMs>this.limits.leaseMs)) throw new Error('invalid run_timeout_ms');
@@ -4269,12 +4328,14 @@ export class Store {
     }
     if(takeover&&this.leaseExpired(old)&&this.db.prepare(`SELECT 1 FROM assignments WHERE request_id=? AND ${expired(this.nowMs())}`).get(id)) throw new Error(expiredError(a.valid_until));
     this.requireRepositoryReady(JSON.parse(a.payload),worker);
+    runCap??=this.acquireWorkerRunCap(worker,subject,acquisitionId);
+    this.requireOpenWorkerRunCap(runCap);
     // Exact retries return above. Re-evaluate the required capabilities before granting a new epoch.
     if(a.required_capabilities) this.admitClaimCapabilities?.(worker,a.execution,JSON.parse(a.required_capabilities));
     if(old && (old.state!=='active' || this.leaseExpired(old))) this.assertRegrantReady(old);
     if(takeover&&old.subject===subject&&this.isIdleClaim(old)) {
       this.assertClaimGap(id,subject,worker);
-      return this.rotateIdleClaim(old,a,claimant,subject,worker,acquisitionId,leaseMs,connectionId,runTimeoutMs,batchMode,handoffStartMs);
+      return this.rotateIdleClaim(old,a,claimant,subject,worker,acquisitionId,leaseMs,connectionId,runTimeoutMs,batchMode,handoffStartMs,runCap);
     }
     if(takeover) {
       if(!this.leaseExpired(old)&&old.subject===subject&&this.resumeIdleMs()>0) throw new Error(JSON.stringify({error:'claim_busy',message:`Request ${id}: another run of this worker holds it and is active; pick other work or retry after its lease expires. This affects only ${id}.`,request_id:id}));
@@ -4294,25 +4355,27 @@ export class Store {
     this.recordPrPreflight(id,'claim',JSON.parse(a.payload),preflight,!!old);
     if(preflight) this.clearPrClaimMismatch(id,preflight);
     if(takeover) {
-      const unstarted=this.handoffAwaitingStart(old),silent=!this.deadlineExpired(old),why=unstarted?'handoff_start_expired':this.expiryReason(old,silent);
+      const capped=this.workerRunCapEnded(old),unstarted=this.handoffAwaitingStart(old),silent=!this.deadlineExpired(old);
+      const why=capped?'run_cap_ended':unstarted?'handoff_start_expired':this.expiryReason(old,silent);
       this.db.prepare("UPDATE claims SET state='abandoned',abandoned_at=?,abandon_reason=? WHERE request_id=?").run(this.stamp(),why,id);
       this.lifecycle(id,'abandoned','system',why,old);
-      if(!unstarted) this.noteClaimExpiry(old);
+      if(!unstarted&&!capped) this.noteClaimExpiry(old);
       this.laneFreed();
       // The job's last allowed session was this one: end it as a failure instead of granting it again.
-      const lost=!unstarted&&!this.hardDeadlineReached(old)?this.sessionLost(id):null;
+      const lost=!unstarted&&!capped&&!this.hardDeadlineReached(old)?this.sessionLost(id):null;
       if(lost) {
         this.failSessionLost(id,old,lost);
         return {session_lost:{request_id:id,count:lost.count}};
       }
     }
+    this.requireOpenWorkerRunCap(runCap);
     const claimId=`claim_${randomUUID()}`;
     const claimedAt=this.stamp(), seen=this.db.prepare('SELECT COALESCE(max(sequence),0) n FROM owner_notes WHERE request_id=?').get(id).n;
     if(old) {
       this.db.prepare("UPDATE claims SET claimant=?,claim_id=?,claimed_at=?,subject=?,last_claim_activity_at=?,last_seen_note_seq=?,last_progress_at=NULL,epoch=epoch+1,state='active',abandoned_at=NULL,abandon_reason=NULL,tool_calls=0,last_tool=NULL,last_tool_at=NULL,last_tool_error=NULL,first_workspace_tool_at=NULL,last_successful_work_at=NULL,lane_key=?,acquisition_id=?,lease_ms=?,connection_id=? WHERE request_id=?").run(claimant,claimId,claimedAt,subject,claimedAt,seen,laneKey,acquisitionId,leaseMs,connectionId??null,id);
       this.rebindClaim(id,claimId);
     } else this.db.prepare('INSERT INTO claims(request_id,claimant,claim_id,claimed_at,subject,last_claim_activity_at,last_seen_note_seq,worker,lane_key,lane_scope,acquisition_id,lease_ms,connection_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id,claimant,claimId,claimedAt,subject,claimedAt,seen,worker,laneKey,laneScope,acquisitionId,leaseMs,connectionId??null);
-    this.setClaimDeadlineInTransaction(id,leaseMs,runTimeoutMs,handoffStartMs);
+    this.setClaimDeadlineInTransaction(id,leaseMs,runTimeoutMs,handoffStartMs,runCap);
     if(a.status==='queued') {
       this.recordPassedOver(id,worker);
       this.db.prepare("UPDATE assignments SET eligible_since=NULL WHERE target_worker=? AND status='queued' AND request_id<>? AND eligible_since IS NOT NULL").run(worker,id);
@@ -4329,7 +4392,7 @@ export class Store {
   // transaction, so a run still alive under the old claim_id is refused on its next call (claim_superseded). Worktree and sealed
   // uploads move with it (rebindClaim). Lifecycle: a 'claimed' event with reason 'resume' (not counted as a new admission; the
   // event type list is closed, so no 'resumed' type). The previous epoch and the idle time go to the progress history.
-  rotateIdleClaim(old,a,claimant,subject,worker,acquisitionId,leaseMs=this.limits.leaseMs,connectionId=null,runTimeoutMs=null,batchMode=null,handoffStartMs=null) {
+  rotateIdleClaim(old,a,claimant,subject,worker,acquisitionId,leaseMs=this.limits.leaseMs,connectionId=null,runTimeoutMs=null,batchMode=null,handoffStartMs=null,runCap=null) {
     this.assertRegrantReady(old);
     this.assertLiveConnection(old.request_id,worker,connectionId);
     const id=old.request_id, idleS=Math.floor(this.claimIdleMs(old)/1000);
@@ -4338,7 +4401,7 @@ export class Store {
     const destinationRefusal=this.destinationAdmissionInTransaction(id);
     if(destinationRefusal)return destinationRefusal;
     this.assertNoUncertainDelivery(id);
-    const {claimId,at,epoch}=this.startNextEpoch(old,claimant,acquisitionId,leaseMs,connectionId,runTimeoutMs,handoffStartMs);
+    const {claimId,at,epoch}=this.startNextEpoch(old,claimant,acquisitionId,leaseMs,connectionId,runTimeoutMs,handoffStartMs,runCap);
     this.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)').run(id,`[bridge] run resumed: epoch ${old.epoch} lease expired after ${idleS}s without activity; epoch ${epoch} continues under a new claim`,at,worker);
     this.markBatchGrant(id,acquisitionId,batchMode);
     this.lifecycle(id,'claimed',`worker:${subject}`,'resume',{claim_id:claimId,epoch,worker});
@@ -4353,13 +4416,15 @@ export class Store {
   assertAttachmentRecipientQualified(id) {
     if(hasLocalAttachment(this.db,id))throw Object.assign(new Error('attachment_recipient_unavailable'),{code:'attachment_recipient_unavailable'});
   }
-  startNextEpoch(old,claimant,acquisitionId,leaseMs,connectionId,runTimeoutMs=null,handoffStartMs=null) {
+  startNextEpoch(old,claimant,acquisitionId,leaseMs,connectionId,runTimeoutMs=null,handoffStartMs=null,runCap=null) {
+    runCap??=(acquisitionId===old.acquisition_id?this.workerRunCap(old):null)??this.acquireWorkerRunCap(old.worker,old.subject,acquisitionId);
+    this.requireOpenWorkerRunCap(runCap);
     this.assertAttachmentRecipientQualified(old.request_id);
     const id=old.request_id, claimId=`claim_${randomUUID()}`, at=this.stamp(), epoch=old.epoch+1;
     if(!this.isProtocolJob(id))this.assertUnstartedClaimRoom(old.subject,old.worker,id);
     const seen=this.db.prepare('SELECT COALESCE(max(sequence),0) n FROM owner_notes WHERE request_id=?').get(id).n;
     this.db.prepare("UPDATE claims SET claimant=?,claim_id=?,claimed_at=?,last_claim_activity_at=?,last_seen_note_seq=?,last_progress_at=NULL,epoch=?,tool_calls=0,last_tool=NULL,last_tool_at=NULL,last_tool_error=NULL,first_workspace_tool_at=NULL,last_successful_work_at=NULL,acquisition_id=?,lease_ms=?,connection_id=? WHERE request_id=?").run(claimant,claimId,at,at,seen,epoch,acquisitionId,leaseMs,connectionId??null,id);
-    this.setClaimDeadlineInTransaction(id,leaseMs,runTimeoutMs,handoffStartMs);
+    this.setClaimDeadlineInTransaction(id,leaseMs,runTimeoutMs,handoffStartMs,runCap);
     this.rebindClaim(id,claimId);
     this.openStartDeadline(this.db.prepare('SELECT * FROM assignments WHERE request_id=?').get(id),old.worker,claimId,at);
     return {claimId,at,epoch};
@@ -4402,9 +4467,10 @@ export class Store {
     this.assertNoUncertainDelivery(id);
     const at=this.stamp();
     const expired=reason==='lease_expired'&&this.leaseExpired(old);
-    const unstarted=expired&&this.handoffAwaitingStart(old);
-    const silent=expired&&!unstarted&&!this.deadlineExpired(old);
-    if(reason==='lease_expired') reason=unstarted?'handoff_start_expired':this.expiryReason(old,silent);
+    const capped=expired&&this.workerRunCapEnded(old);
+    const unstarted=expired&&!capped&&this.handoffAwaitingStart(old);
+    const silent=expired&&!capped&&!unstarted&&!this.deadlineExpired(old);
+    if(reason==='lease_expired') reason=capped?'run_cap_ended':unstarted?'handoff_start_expired':this.expiryReason(old,silent);
     this.db.prepare("UPDATE claims SET state='abandoned',abandoned_at=?,abandon_reason=? WHERE request_id=?").run(at,reason,id);
     // A silence expiry ends the grant now, so every later check sees the same expired lease (as a voluntary release does).
     if(silent) this.db.prepare('UPDATE claims SET lease_deadline_at=?,lease_boot_id=?,lease_deadline_monotonic_ms=? WHERE request_id=? AND claim_id=?')
@@ -4413,7 +4479,7 @@ export class Store {
     this.lifecycle(id,'detach',actor,reason,old,{scope:`claim:${old.claim_id}@${old.epoch}`,outcome:'done'});
     this.lifecycle(id,'abandoned',actor,reason,old);
     this.db.prepare('DELETE FROM pending_handoff_starts WHERE request_id=? AND claim_id=? AND epoch=?').run(id,old.claim_id,old.epoch);
-    if(expired&&!unstarted) {
+    if(expired&&!unstarted&&!capped) {
       this.noteClaimExpiry(old);
       const lost=this.hardDeadlineReached(old)?null:this.sessionLost(id);
       if(lost) {
@@ -4656,7 +4722,7 @@ export class Store {
     this.assertProtocolAvailable(id);
     if(this.isProtocolJob(id)&&this.db.prepare("SELECT 1 FROM assignments WHERE request_id=? AND status='finished'").get(id)) throw questionError('TERMINAL','assignment is terminal');
     if(this.leaseExpired(c)) {
-      const silence=this.deadlineExpired(c)?null:this.silence(c);
+      const silence=this.workerRunCapEnded(c)||this.deadlineExpired(c)?null:this.silence(c);
       const deadline=silence?iso(silence.at):this.leaseExpiresAt(c);
       const cancelled=this.db.prepare("SELECT 1 FROM assignments WHERE request_id=? AND status='cancelled'").get(id);
       throw new Error(JSON.stringify({error:cancelled?'assignment_cancelled':'lease_expired',
@@ -5141,8 +5207,9 @@ export class Store {
     const stale=this.db.prepare(`SELECT c.*,COALESCE(c.last_claim_activity_at,c.claimed_at) activity,
       p.request_id IS NOT NULL AS handoff_pending FROM claims c JOIN assignments a USING(request_id)
       LEFT JOIN pending_handoff_starts p ON p.request_id=c.request_id AND p.claim_id=c.claim_id AND p.epoch=c.epoch
-      WHERE a.status='claimed' AND c.state='active'${handoffsOnly?' AND p.request_id IS NOT NULL AND c.worker=?':''}`)
+      WHERE a.status='claimed' AND c.state='active'${handoffsOnly?' AND (p.request_id IS NOT NULL OR c.run_cap_deadline_at IS NOT NULL) AND c.worker=?':''}`)
       .all(...(handoffsOnly?[worker]:[]))
+      .filter(c=>!handoffsOnly||c.handoff_pending||this.workerRunCapEnded(c))
       .filter(c=>!this.heldAfterStart(c,c.handoff_pending))
       .filter(c=>this.leaseExpired(c)).sort((a,b)=>a.activity<b.activity?-1:1).slice(0,limit);
     for(const {request_id,claim_id,epoch,lease_deadline_at,lease_boot_id,lease_deadline_monotonic_ms} of stale) {

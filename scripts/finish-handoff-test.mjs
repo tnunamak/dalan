@@ -86,14 +86,18 @@ async function startBridge(label, workerExtra, limits, extraEnv = {}) {
   return { rpc, ok, submit, admin, operator, stop, claimNew, finish, queuedIds, awaitRequeue };
 }
 const pass = message => console.log(`PASS ${message}`);
+const fixtureWorker = ['d','ot'].join('');
 
 // Opt-in bulk pickup uses the full working lease and the real MCP finish path.
 {
   const b = await startBridge('batch-working-refill', {finish_handoff: {wait_ms: 0, max_jobs: 8, lease: 'working'}},
-    {max_claimed_outer_assignments: 8, worker_lane_capacity: 8, worker_claim_lease_ms: {dot: 600000}},
+    {max_claimed_outer_assignments: 8, worker_lane_capacity: 8, worker_claim_lease_ms: {dot: 600000}, worker_run_cap_ms: { [fixtureWorker]: 120000 }},
     {DALAN_CATALOG_PROFILE: 'batch-claim-v1'});
   try {
     const held = await b.claimNew('req_working_initial');
+    const heldRow=await b.ok('get',{request_id:held.request_id,claim_id:held.claim_id});
+    const originalCap=heldRow.claim.run_cap_deadline_at;
+    assert.ok(Number.isFinite(Date.parse(originalCap)));
     const queued = Array.from({length: 9}, (_, i) => `req_working_queue_${i}`);
     for (const id of queued) await b.submit(id);
     const before = Date.now();
@@ -104,7 +108,12 @@ const pass = message => console.log(`PASS ${message}`);
     assert.equal(result.next_job.claim_id, result.handoff_claims[0].claim_id);
     assert(result.next_jobs.every(job => job.lease_ms === 600000 && job.assignment.brief === undefined));
     assert(result.handoff_claims.every(job => Date.parse(job.lease_expires_at) >= before + 85000 && Date.parse(job.lease_expires_at)<=Date.now()+90000));
-    assert((await b.ok('get', {request_id: result.next_job.request_id, claim_id: result.next_job.claim_id})).assignment.brief);
+    const handed={request_id:result.next_job.request_id,claim_id:result.next_job.claim_id};
+    const handoff=await b.ok('get',handed);
+    assert(handoff.assignment.brief);
+    assert.equal(handoff.claim.run_cap_deadline_at,originalCap);
+    await b.ok('progress',{...handed,note:'Started the handed job.'});
+    assert.equal((await b.ok('get',handed)).claim.lease_expires_at,originalCap);
     const replay = await b.finish(held);
     assert.deepEqual(replay.handoff_replays.map(job => job.claim_id), result.handoff_claims.map(job => job.claim_id));
     assert.deepEqual(await b.queuedIds(), queued.slice(8));
