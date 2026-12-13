@@ -1,4 +1,14 @@
 import {executeProtocolOwnerCommand} from './protocol-owner-command.mjs';
+import {redactSinkText} from './redaction.mjs';
+
+export const REQUESTER_CANCEL_REASON_MAX_BYTES=512;
+export function requesterCancelReason(value) {
+  if(value===undefined||value===null)return null;
+  if(typeof value!=='string'||!value||Buffer.byteLength(value)>REQUESTER_CANCEL_REASON_MAX_BYTES)
+    throw new Error(`invalid reason: provide a short cancellation note of 1 to ${REQUESTER_CANCEL_REASON_MAX_BYTES} UTF-8 bytes, or omit reason`);
+  // Cancellation reasons are retained in job and lifecycle records.
+  return redactSinkText(value);
+}
 
 const flatten=receipt=>({...receipt.value,revision:receipt.revision});
 export function answerProtocolQuestion(store,id,questionId,text,ownerToken,ctx) {

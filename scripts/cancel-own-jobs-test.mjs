@@ -30,7 +30,7 @@ async function submit(id, ownerToken, extra = {}) {
   return r.body;
 }
 const get = (id, token) => h.admin('/get?id=' + encodeURIComponent(id) + '&peek=1', null, { 'x-owner-capability': token });
-const cancel = (id, token) => h.admin('/cancel', { id }, { 'x-owner-capability': token });
+const cancel = (id, token, reason) => h.admin('/cancel', { id, reason }, { 'x-owner-capability': token });
 try {
   await h.start();
   // Session A submits through its continuing-work handle; session B (same home
@@ -39,9 +39,12 @@ try {
   const read = await get('cancel_own_job_a', sessionBToken('cancel_own_job_a'));
   assert.equal(read.status, 200, JSON.stringify(read));
   assert.equal(read.body.request_id, 'cancel_own_job_a');
-  const cancelled = await cancel('cancel_own_job_a', sessionBToken('cancel_own_job_a'));
+  const reason = 'The requester changed the scope, so this queued job is no longer needed for the current review.';
+  assert.ok(Buffer.byteLength(reason) > 64, 'exercise the formerly rejected natural sentence');
+  const cancelled = await cancel('cancel_own_job_a', sessionBToken('cancel_own_job_a'), reason);
   assert.equal(cancelled.status, 200, JSON.stringify(cancelled));
   assert.equal(cancelled.body.status, 'cancelled');
+  assert.equal((await get('cancel_own_job_a', sessionAToken)).body.cancelled_reason, reason);
 
   // Reverse direction: ACP/CLI derivation submits, default-handle derivation cancels.
   await submit('cancel_own_job_b', sessionBToken('cancel_own_job_b'));
