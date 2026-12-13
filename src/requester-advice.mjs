@@ -78,8 +78,12 @@ const hasPathDetail=code=>code==='sensitive_path'||code==='sensitive_path_hard';
 const pathFields=new Set(['scope_paths','output_paths','read_paths','read_list','brief','expected_output','objective','stop_rule','scope_text','inputs']);
 function scopedAdvice(code, path, field) {
   const base=adviceFor(code), excluded_path=hasPathDetail(code)?safeExcludedScopePath(path):null;
+  if(base&&hasPathDetail(code)&&!pathFields.has(field)) {
+    const fix=excluded_path?'Remove "'+excluded_path+'" from the job.':'Remove the protected path from the job.';
+    return {...base,fix,...(excluded_path?{excluded_path,cause:base.cause+' The path is "'+excluded_path+'".'}:{})};
+  }
   if(!base||!excluded_path) return base;
-  const where=pathFields.has(field)?field:'scope_paths';
+  const where=field;
   const what=code==='sensitive_path_hard'?'names credential, key or signing material':'matches the owner\'s sensitive-path rules';
   return {...base,excluded_path,field:where,
     cause:`"${excluded_path}" in ${where} ${what}, so no worker may be sent it.`,
@@ -168,7 +172,8 @@ export function requesterErrorFields(error,{mutationSent=false, action}={}) {
     const definite=error?.kind==='http'&&[400,409,422].includes(error.http_status)&&error.request_certainty!=='unconfirmed';
     const uncertain=mutationSent&&!definite;
     return {code:uncertain?'owner_result_unconfirmed':'owner_request_refused',cause_code:advice[0].code,verdict:error.verdict,
-      ...(!uncertain&&advice[0].excluded_path?{field:advice[0].field,excluded_path:advice[0].excluded_path}:{}),
+      ...(!uncertain&&advice[0].excluded_path?{
+        ...(advice[0].field?{field:advice[0].field}:{}),excluded_path:advice[0].excluded_path}:{}),
       request_certainty:mutationSent?(definite?'declined':'unconfirmed'):'not_sent',
       error:advice[0].cause,requester_advice:uncertain?[...advice,adviceFor('owner_result_unconfirmed')]:advice};
   }
@@ -179,9 +184,11 @@ export function requesterErrorFields(error,{mutationSent=false, action}={}) {
     // Some native HTTP refusals keep a typed admission code but carry no reasons array.
     // Only trust an existing closed admission code; never mirror the raw backend detail.
     const typed=[error.cause_code,error.code].map(adviceFor).find(item=>item?.stage==='admission');
-    if(typed) return {code:'owner_request_refused',cause_code:typed.code,request_certainty:'declined',
-      ...(typed.code==='sensitive_path'||typed.code==='sensitive_path_hard'?{field:'scope_paths'}:{}),
-      error:typed.cause,requester_advice:[typed]};
+    if(typed) {
+      const item=hasPathDetail(typed.code)?scopedAdvice(typed.code):typed;
+      return {code:'owner_request_refused',cause_code:item.code,request_certainty:'declined',
+        error:item.cause,requester_advice:[item]};
+    }
     const item=adviceFor('owner_request_refused');
     return {code:item.code,cause_code:item.code,request_certainty:'declined',error:item.cause,requester_advice:[item]};
   }
