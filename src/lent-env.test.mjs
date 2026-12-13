@@ -70,3 +70,9 @@ test('a secret split across two chunks is masked in both', () => {
     assert.ok(!(first + second).includes('ABCDEF') && !first.includes('GH-') && !second.includes('GH-'));
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('an account without a password entry still loads, with HOME as the run home', t => {
+  t.mock.method(os, 'userInfo', () => { throw Object.assign(new Error('uv_os_get_passwd returned ENOENT'), { code: 'ERR_SYSTEM_ERROR' }); });
+  const envs = createLentEnvironments({ file: '/nonexistent/lent-exec.json' });
+  assert.equal(envs.environment('default').env.HOME, os.homedir());
+});

@@ -20,6 +20,7 @@ import { failureTypes } from './failure-type.mjs';
 import { completeRequest } from './requester-defaults.mjs';
 import { adviceFor, requesterErrorFields, lifecycleAdvice, safeRequesterAdvice } from './requester-advice.mjs';
 import { MAX_ANSWER_BYTES } from './answer-journal.mjs';
+import { REQUESTER_CANCEL_REASON_MAX_BYTES } from './protocol-owner-mutations.mjs';
 import { adminRequest } from './admin-http-client.mjs';
 import { adminSocketPath } from './admin-socket.mjs';
 import { defaultPath, ownerReceiptFile } from './paths.mjs';
@@ -84,7 +85,8 @@ export const TOOLS = [
     description: 'Stop a queued job or ask the worker on a claimed job to stop. Use dalan_jobs first if you do not know the request ID. The reply states the job’s state.',
     inputSchema: { type: 'object', additionalProperties: false, required: ['request_id'], properties: {
       request_id: existingRequestId,
-      reason: { type: 'string', description: 'Optional reason for cancelling the job.' } } },
+      reason: { type: 'string', minLength: 1, maxLength: REQUESTER_CANCEL_REASON_MAX_BYTES,
+        description: `Optional free-text cancellation note, stored with the job. Use at most ${REQUESTER_CANCEL_REASON_MAX_BYTES} UTF-8 bytes, or omit it.` } } },
     annotations: { title: 'Cancel a job', readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false } },
   { name: 'dalan_accept', title: 'Accept or reject a job result',
     description: 'Record an accept or reject verdict for a job result as its requester, using the existing CLI checks.',

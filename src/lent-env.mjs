@@ -57,7 +57,13 @@ function checkEnvironment(name, spec) {
 
 // Loads the owner's file. A missing file is valid: `default` exists with the shipped limits. Returns a loader whose
 // environment() is read from disk each time, so an edit is seen by the next run and the version records which one a run used.
-export function createLentEnvironments({ file, home = os.userInfo().homedir } = {}) {
+// The account's home from the password database, so lent runs keep the real home when the bridge runs with another
+// HOME. An account without a password entry (a sandboxed or container user) falls back to HOME instead of stopping startup.
+function accountHome() {
+  try { return os.userInfo().homedir; } catch { return os.homedir(); }
+}
+
+export function createLentEnvironments({ file, home = accountHome() } = {}) {
   const load = () => {
     const parsed = file ? readJson(file) : null;
     const document = parsed?.value ?? {};
