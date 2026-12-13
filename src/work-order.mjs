@@ -25,9 +25,16 @@ const fmt = n => n == null || !Number.isFinite(Number(n)) ? 'unknown' : Number(n
 
 // A thrown check error to typed reasons. Each rule: [pattern, build(match, error) -> reason | reason[]]; the first match wins.
 // `verdict` is the class the reason belongs to. Unmatched errors are rejections with code 'refused' and the original text.
-// Where a refused path was found; a list or text field from the submission check, scope_paths when it was not recorded.
+// Where the check found the path, if it reported an assignment field from the closed list.
 const refusedPathFields = new Set(['scope_paths', 'output_paths', 'read_paths', 'read_list', 'brief', 'expected_output', 'objective', 'stop_rule', 'scope_text', 'inputs']);
-const refusedPathField = error => refusedPathFields.has(error?.sensitive_field) ? error.sensitive_field : 'scope_paths';
+const refusedPathField = error => refusedPathFields.has(error?.sensitive_field) ? error.sensitive_field : null;
+function unattributedPathReason(code,error) {
+  const excluded=safeExcludedScopePath(error?.sensitive_path);
+  return {verdict:'reject',code,
+    message:(excluded??'A path in the job')+(code==='sensitive_path_hard'
+      ? ' names credential, key or signing material and can never be in scope' : ' matches the sensitive-path rules'),
+    fix:'remove '+(excluded??'the protected path')+' from the job'};
+}
 const rules = [
   [/^(brief|task instructions|expected output): (\d+) UTF-8 bytes exceeds (\d+)/, m => {
     const field = m[1] === 'brief' ? 'brief' : m[1] === 'expected output' ? 'expected_output' : 'instructions';
@@ -36,10 +43,14 @@ const rules = [
       fix: `cut at least ${fmt(cut)} bytes${field === 'instructions' ? ' from the brief, expected_output or scope lists' : ''}${field === 'brief' ? ' (the bridge may append a scope allow-list; the count already includes it where it was added)' : ''}` };
   }],
   [/^(?:aggregate )?owner note/, m => ({ verdict: 'reject', code: 'note_too_large', field: 'note', message: m.input, fix: 'shorten the note' })],
-  [/^hard sensitive path exclusion: (.+)$/, (m, error) => { const field = refusedPathField(error); return { verdict: 'reject', code: 'sensitive_path_hard', field,
+  [/^hard sensitive path exclusion: (.+)$/, (m, error) => { const field = refusedPathField(error);
+    if(!field) return unattributedPathReason('sensitive_path_hard',error);
+    return { verdict: 'reject', code: 'sensitive_path_hard', field,
     message: `${m[1]}${field === 'scope_paths' ? '' : ` (in ${field})`} names credential, key or signing material and can never be in scope`,
     fix: field === 'scope_paths' ? `remove ${m[1]} from scope_paths` : `remove ${m[1]} from ${field}, or reword it so it does not read as a file name` }; }],
-  [/^sensitive scope path: (.+?)(?: \((.*)\))?$/, (m, error) => { const field = refusedPathField(error); return { verdict: 'reject', code: 'sensitive_path', field,
+  [/^sensitive scope path: (.+?)(?: \((.*)\))?$/, (m, error) => { const field = refusedPathField(error);
+    if(!field) return unattributedPathReason('sensitive_path',error);
+    return { verdict: 'reject', code: 'sensitive_path', field,
     message: `${m[1]}${field === 'scope_paths' ? '' : ` (in ${field})`} matches the sensitive-path rules${m[2] ? ` (${m[2]})` : ''}`,
     fix: `remove ${m[1]} from ${field}, or for read-only work submit with exclude_sensitive (--exclude-sensitive) to drop sensitive files from a directory scope` }; }],
   [/^hard sensitive patch content exclusion(?:: (.+) \((.+)\))?$/, m => ({ verdict: 'reject', code: 'secret_content', field: 'inputs',
