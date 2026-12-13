@@ -3,7 +3,26 @@ import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {Store} from '../src/store.mjs';
-import {answerProtocolQuestion,cancelProtocolJob} from '../src/protocol-owner-mutations.mjs';
+import {answerProtocolQuestion,cancelProtocolJob,requesterCancelReason,REQUESTER_CANCEL_REASON_MAX_BYTES} from '../src/protocol-owner-mutations.mjs';
+import {registerSecret} from '../src/redaction.mjs';
+import {TOOLS} from '../src/mcp-stdio.mjs';
+
+const longReason='The requester changed the scope, so this queued job is no longer needed for the current review.';
+assert.ok(Buffer.byteLength(longReason)>64);
+assert.equal(requesterCancelReason(longReason),longReason);
+assert.equal(requesterCancelReason(undefined),null);
+assert.equal(requesterCancelReason(null),null);
+const cancelTool=TOOLS.find(tool=>tool.name==='dalan_cancel');
+assert.deepEqual(cancelTool.inputSchema.required,['request_id']);
+assert.equal(cancelTool.inputSchema.properties.reason.maxLength,REQUESTER_CANCEL_REASON_MAX_BYTES);
+assert.match(cancelTool.inputSchema.properties.reason.description,/free-text cancellation note.*512 UTF-8 bytes/);
+const utf8Boundary='é'.repeat(REQUESTER_CANCEL_REASON_MAX_BYTES/2);
+assert.equal(requesterCancelReason(utf8Boundary),utf8Boundary);
+for(const bad of [utf8Boundary+'é','',12])
+  assert.throws(()=>requesterCancelReason(bad),/512 UTF-8 bytes/);
+const testCanary='cancelReasonSyntheticCanary59cP';
+registerSecret(testCanary);
+assert.ok(!requesterCancelReason('Do not save '+testCanary+' in the cancellation record.').includes(testCanary));
 
 const directory=mkdtempSync(join(tmpdir(),'protocol-owner-'));
 const file=join(directory,'isolated.sqlite');
@@ -69,10 +88,12 @@ try {
   assert.ok(!JSON.stringify(store.db.prepare('SELECT * FROM claim_command_receipts').all()).includes(token));
   const cancelId='cancel-case',cancelClaim=submit(cancelId);ask(cancelId,cancelClaim,'open-question');
   const cancelCommand=context(cancelId,'cancel-key');
-  unchanged(cancelId,()=>cancelProtocolJob(store,cancelId,'stop','wrong',cancelCommand),/owner/);
-  unchanged(cancelId,()=>cancelProtocolJob(store,cancelId,'stop',token,{...cancelCommand,revision:0}),/revision_conflict/);
-  const cancelled=cancelProtocolJob(store,cancelId,'stop',token,cancelCommand);
+  const cancelReason=requesterCancelReason(longReason);
+  unchanged(cancelId,()=>cancelProtocolJob(store,cancelId,cancelReason,'wrong',cancelCommand),/owner/);
+  unchanged(cancelId,()=>cancelProtocolJob(store,cancelId,cancelReason,token,{...cancelCommand,revision:0}),/revision_conflict/);
+  const cancelled=cancelProtocolJob(store,cancelId,cancelReason,token,cancelCommand);
   assert.equal(cancelled.compute_stopped,false);assert.equal(cancelled.authority_revoked,true);
+  assert.equal(store.db.prepare('SELECT cancelled_reason FROM assignments WHERE request_id=?').get(cancelId).cancelled_reason,longReason);
   assert.equal(store.protocolFacts(cancelId).filter(x=>x.type==='cancelled').length,1);
   assert.equal(store.protocolFacts(cancelId).at(-1).state,'cancelled');
   assert.equal(store.questions(cancelId)[0].consumed_at,null);
@@ -84,18 +105,18 @@ try {
     /exact cancellation receipt is immutable/);
   unchanged(cancelId,()=>cancelProtocolJob(store,cancelId,'later request',token,
     {...cancelCommand,key:'late-stale-cancel'}),/revision_conflict|TERMINAL/);
-  assertOriginalCancellation(cancelProtocolJob(store,cancelId,'stop',token,cancelCommand));
+  assertOriginalCancellation(cancelProtocolJob(store,cancelId,cancelReason,token,cancelCommand));
   assert.equal(snapshot(cancelId),afterCancel);
   assert.equal(store.protocolFacts(cancelId).filter(x=>x.type==='cancelled').length,1);
   assert.equal(store.protocolFacts(cancelId).at(-1).state,'cancelled');
-  unchanged(cancelId,()=>cancelProtocolJob(store,cancelId,'stop',token,context(cancelId,'cancel-again')),/TERMINAL/);
+  unchanged(cancelId,()=>cancelProtocolJob(store,cancelId,cancelReason,token,context(cancelId,'cancel-again')),/TERMINAL/);
   unchanged(cancelId,()=>answerProtocolQuestion(store,cancelId,'open-question','yes',token,context(cancelId,'answer-after-cancel')),/TERMINAL/);
   assert.throws(()=>store.finish(cancelId,cancelClaim.claim_id,'blocked','Late evidence','Audit only',subject,null,'dot'),/assignment_cancelled/);
   assert.equal(store.db.prepare('SELECT count(*) n FROM late_evidence WHERE request_id=?').get(cancelId).n,1);
   assert.equal(store.db.prepare('SELECT count(*) n FROM reports WHERE request_id=?').get(cancelId).n,0);
   assert.equal(snapshot(cancelId),afterCancel);
   store.db.close();store=open();
-  assert.deepEqual(cancelProtocolJob(store,cancelId,'stop',token,cancelCommand),cancelled);
+  assert.deepEqual(cancelProtocolJob(store,cancelId,cancelReason,token,cancelCommand),cancelled);
   assert.equal(snapshot(cancelId),afterCancel);
   const oldId='epoch-case',old=submit(oldId);ask(oldId,old,'old-question');
   now+=1001;
