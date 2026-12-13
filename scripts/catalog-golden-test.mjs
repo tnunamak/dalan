@@ -12,17 +12,37 @@ import { portFromListeningBanner } from '../src/test-support/port.mjs';
 const root = path.resolve(new URL('..', import.meta.url).pathname);
 const goldenPath = path.join(root, 'scripts/fixtures/catalog.golden.json');
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dot-bridge-catalog-'));
-fs.mkdirSync(path.join(home, '.config/dot-bridge'), { recursive: true });
-let port = null;
-const child = spawn(process.execPath, ['src/server.mjs'], {
-  cwd: root, env: { ...process.env, HOME: home, DALAN_CATALOG_PROFILE: 'stable', DALAN_LEGACY_PROFILE: '1', DOT_BRIDGE_PORT: '0', DOT_BRIDGE_AUTH_MODE: '', DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1', DOT_BRIDGE_BIND_HOST: '127.0.0.1' }, stdio: ['ignore', 'pipe', 'pipe'],
-});
-let ready = false, output='';
-child.stdout.on('data', c => { output+=String(c);port=portFromListeningBanner(output);if(port)ready=true; });
-child.stderr.on('data', c => process.stderr.write(c));
+const STARTUP_MS = 30_000, SHUTDOWN_GRACE_MS = 2_000;
+let child, childClosed, closed = false;
 try {
-  for (let i = 0; i < 100 && !ready; i++) await new Promise(r => setTimeout(r, 50));
-  assert(ready, 'server startup');
+  fs.mkdirSync(path.join(home, '.config/dot-bridge'), { recursive: true });
+  child = spawn(process.execPath, ['src/server.mjs'], {
+    cwd: root, env: { ...process.env, HOME: home, DALAN_CATALOG_PROFILE: 'stable', DALAN_LEGACY_PROFILE: '1', DOT_BRIDGE_PORT: '0', DOT_BRIDGE_AUTH_MODE: '', DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1', DOT_BRIDGE_BIND_HOST: '127.0.0.1' }, stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  // Attach before waiting for readiness: an early failure is terminal and cleanup must not wait for a second exit.
+  childClosed = new Promise(resolve => child.once('close', (code, signal) => {
+    closed = true;
+    resolve({ code, signal });
+  }));
+  child.stderr.on('data', c => process.stderr.write(c));
+  const listening = new Promise((resolve, reject) => {
+    let tail = '';
+    child.stdout.on('data', chunk => {
+      const output = tail + chunk;
+      const port = portFromListeningBanner(output);
+      if (port) resolve(port);
+      tail = output.slice(-2048);
+    });
+    child.once('error', error => reject(new Error(`catalog server could not spawn: ${error.message}`, { cause: error })));
+  });
+  let startupTimer;
+  const port = await Promise.race([
+    listening,
+    childClosed.then(({ code, signal }) => { throw new Error(`catalog server exited before listening (code ${code}, signal ${signal})`); }),
+    new Promise((_, reject) => {
+      startupTimer = setTimeout(() => reject(new Error(`catalog server did not listen within ${STARTUP_MS} ms`)), STARTUP_MS);
+    }),
+  ]).finally(() => clearTimeout(startupTimer));
   const secret = fs.readFileSync(path.join(home, '.config/dot-bridge/env'), 'utf8').match(/BRIDGE_PATH_SECRET=(.+)/)[1];
   const call = async (method, params = {}) => (await (await fetch(`http://127.0.0.1:${port}/${secret}/mcp`, {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
@@ -45,7 +65,21 @@ try {
     console.log(`PASS advertised catalog identical to golden (${catalog.tools.tools.length} tools)`);
   }
 } finally {
-  child.kill('SIGTERM');
-  await new Promise(r => child.once('exit', r));
-  fs.rmSync(home, { recursive: true, force: true });
+  try {
+    if (child && !closed) {
+      const force = setTimeout(() => {
+        child.kill('SIGKILL');
+        child.stdout.destroy();
+        child.stderr.destroy();
+      }, SHUTDOWN_GRACE_MS);
+      try {
+        child.kill('SIGTERM');
+        await childClosed;
+      } finally {
+        clearTimeout(force);
+      }
+    }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
 }
