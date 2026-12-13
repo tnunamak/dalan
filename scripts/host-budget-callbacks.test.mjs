@@ -70,3 +70,35 @@ test('host admission errors omit raw supervisor stderr', async t => {
   assert.equal(result.error, 'host budget admission failed: service unavailable');
   assert.equal(result.exit.code, 125);
 });
+
+// The supervisor (host-budget-storage.py) sends a partial frame with a usage
+// snapshot every 100 ms for the whole run, even when the check prints nothing.
+const quietBudgets = {...HOST_BUDGET_CEILINGS, wall_ms: 1200000, output_bytes: 65536};
+const quietFrame = {event: 'partial', phase: 'check', output: '',
+  usage: {cpu_ms: 1799999.999, memory_bytes: HOST_BUDGET_CEILINGS.memory_bytes, processes: 1024,
+    disk_write_bytes: HOST_BUDGET_CEILINGS.disk_write_bytes, output_bytes: 8454144}};
+
+test('a quiet check that runs its whole wall budget keeps its result and stop receipt', async t => {
+  const f = fixture(t, {budgets: quietBudgets});
+  f.frame({event: 'pid', pid: 4242});
+  f.frame({event: 'started', phase: 'check'});
+  for (let i = 0; i < quietBudgets.wall_ms / 100; i++) f.frame(quietFrame);
+  f.frame({event: 'result', result: {exit: {code: 1}, phases: [{name: 'check', exit: {code: 1}, output: ''}], usage: quietFrame.usage}});
+  f.frame({event: 'stopped', stop: {verified: true, result: 'exit-code', remaining_pids: []}});
+  f.child.emit('close', 0);
+  const result = await f.run;
+  assert.equal(result.error, null, 'routine progress frames are not a transport flood');
+  assert.equal(result.exit.code, 1, "the check's own exit code reaches the receipt");
+  assert.equal(result.stop.verified, true);
+  assert.ok(!f.writes.includes('cancel\n'), 'the running check is not cancelled');
+});
+
+test('a supervisor stream far beyond its progress allowance is still cancelled', async t => {
+  const f = fixture(t, {budgets: {...quietBudgets, wall_ms: 1000}});
+  f.frame({event: 'pid', pid: 4242});
+  const flood = JSON.stringify({event: 'partial', phase: 'check', output: 'A'.repeat(65536)}) + '\n';
+  for (let i = 0; i < 64; i++) f.child.stdout.emit('data', Buffer.from(flood));
+  f.child.emit('close', 0);
+  await f.run;
+  assert.ok(f.writes.includes('cancel\n'), 'the flood cancels the check');
+});
