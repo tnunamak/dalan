@@ -1358,9 +1358,10 @@ async function handOffOnPoll(principal,connectionId,freeSlots,signal) {
     const next=pickup.ready.find(row=>!store.handoffLapsed(row.request_id,worker));
     if(!next) return null;
     try {
+      const runCap=store.pollHandoffRunCap(worker,subject);
       const grant=await tool('claim',{request_id:next.request_id,claimant:worker,
         acquisition_id:`${HANDOFF_ACQUISITION_PREFIX}poll-${randomUUID()}`,lease_ms:store.handoffWorkingLeaseMs(worker)},
-        principal,undefined,signal,null,null,Math.min(HANDOFF_START_MS,setting.idleLeaseMs??Infinity));
+        principal,undefined,signal,null,null,Math.min(HANDOFF_START_MS,setting.idleLeaseMs??Infinity),runCap);
       return grant?.claim_id?{grant:{request_id:grant.request_id,claim_id:grant.claim_id,lease_expires_at:grant.lease_expires_at,...runCapFields(grant)}}:null;
     } catch(error) {
       log({kind:'poll_handoff_error',worker,reason:redactNote(String(error?.message??error))});

@@ -2400,6 +2400,19 @@ export class Store {
       return this.monotonicNow()>=row.run_cap_monotonic_ms;
     return !(this.nowMs()<Date.parse(row.run_cap_deadline_at));
   }
+  pollHandoffRunCap(worker,subject) {
+    // Shared worker capacity does not give this subject another subject's clock.
+    const held=this.db.prepare(`SELECT c.* FROM claims c JOIN assignments a USING(request_id)
+      WHERE c.worker=? AND c.subject=? AND c.state='active' AND c.run_cap_deadline_at IS NOT NULL
+        AND a.status='claimed' AND a.cancelled_at IS NULL`).all(worker,subject);
+    let earliest=null,deadline=Infinity;
+    for(const claim of held) {
+      if(this.leaseExpired(claim))continue;
+      const candidate=this.workerRunCapClockMs(claim);
+      if(candidate<deadline) {earliest=claim;deadline=candidate;}
+    }
+    return this.workerRunCap(earliest);
+  }
   requireOpenWorkerRunCap(cap) {
     if(this.workerRunCapEnded(cap))throw new Error('run_cap_ended: this acquisition has ended; use a fresh acquisition_id in a new run');
   }
