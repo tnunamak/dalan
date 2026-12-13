@@ -118,7 +118,11 @@ export function createLentTools({ store, lent, environments, source, claimSource
     const poll = TERMINAL.has(r.state) ? 0 : got.text ? 1000 : Math.min(30000, Math.max(2000, Math.floor(quiet / 2)));
     return { ...head, next_offset: got.next, poll_after_ms: poll, chunk: redactOutput(got.text), ...(TERMINAL.has(r.state) ? {} : { in_flight: true }) };
   }
-  const list = worker => ({ runs: db.prepare('SELECT * FROM lent_runs WHERE worker=? ORDER BY created_at DESC LIMIT 20').all(worker).map(view) });
+  // Prefer in-flight runs over recent receipts so a reclaim still sees work it should resume.
+  // An exact assignment's complete run list remains available through get, then follow by run_id.
+  const list = worker => ({ runs: db.prepare(`SELECT * FROM lent_runs WHERE worker=?
+    ORDER BY CASE WHEN state IN ('queued','preparing','starting','working','stopping') THEN 0 ELSE 1 END,
+      created_at DESC, rowid DESC LIMIT 20`).all(worker).map(r => ({ ...view(r), request_id: r.request_id })) });
 
   // ---- run_files -----------------------------------------------------------------------------------------------------------
   const outRoot = r => path.join(r.dir, 'out');
@@ -293,7 +297,7 @@ export function createLentTools({ store, lent, environments, source, claimSource
       }
       const argv = config.argv.map(item => typeof item === 'string' ? item : item.param !== undefined ? toArg(args[item.param] ?? '') : item);
       const row2 = db.prepare('SELECT schema_hash FROM registered_tools WHERE name=?').get(tool);
-      const started = lent.start({ worker, requestId, tool, schemaHash: row2.schema_hash, key: idempotencyKey, argsDigest: sha256(JSON.stringify(args)), argv, envName: config.environment ?? 'default',
+      const started = lent.start({ worker, requestId, claim: holds, tool, schemaHash: row2.schema_hash, key: idempotencyKey, argsDigest: sha256(JSON.stringify(args)), argv, envName: config.environment ?? 'default',
         resources: config.resources ?? [], wallMs: config.wall_ms, sources, sourceFacts: facts,
         stillCurrent: () => { try { const now2 = store.get(requestId); return now2.status === 'claimed' && !now2.cancelled_at && now2.claim?.claim_id === holds?.claim_id && now2.claim?.epoch === holds?.epoch && leaseLive(holds.claim_id); } catch { return false; } } });
       return { run_id: started.run_id, state: started.state, follow_with: 'run_follow', ...(started.replayed ? { replayed: true } : {}) };
