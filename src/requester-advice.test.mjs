@@ -356,3 +356,24 @@ test('unsafe paths and names inferred solely from third-party strings are not re
   assert.equal(x.excluded_path,undefined);
   assert.doesNotMatch(JSON.stringify(x),/internal fixture detail|private.css/);
 });
+
+// Keep the wording tests independent of field-selection policy.
+test('sensitive path advice explains a whole-repository read-only review and a build',async()=>{
+  const {adviceFor}=await import('./requester-advice.mjs');
+  const {fix}=adviceFor('sensitive_path');
+  assert.doesNotMatch(fix,/\bexclusion\b/);
+  assert.match(fix,/read-only review of a whole repository, leave scope_paths out/);
+  assert.match(fix,/bridge withholds secret files automatically/);
+  assert.match(fix,/For a build, name only permitted files in scope_paths/);
+});
+
+test('scoped sensitive-path wording reserves the categorical restriction for the hard rule',async()=>{
+  const {adviceFromVerdict}=await import('./requester-advice.mjs');
+  const [soft,hard]=adviceFromVerdict({verdict:'reject',reasons:[
+    {code:'sensitive_path',excluded_path:'fixtures/example.txt',field:'brief'},
+    {code:'sensitive_path_hard',excluded_path:'fixtures/example.txt',field:'brief'},
+  ]});
+  assert.doesNotMatch(soft.cause,/no worker may be sent it/);
+  assert.match(soft.cause,/owner's sensitive-path rules, which refuse the job as written/);
+  assert.match(hard.cause,/no worker may be sent it/);
+});

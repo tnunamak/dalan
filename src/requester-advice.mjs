@@ -17,7 +17,7 @@ const facts = new Map(Object.entries({
   undeclared_path:['admission','The brief references a path outside its declared scope.','Remove the reference or declare the permitted path explicitly.'],
   contradictory_scope:['admission','The scope declarations disagree.','Use one consistent set of permitted paths.'],
   diff_outside_scope:['admission','The patch extends beyond the declared scope.','Limit the patch to the permitted scope. New files the job may add must be listed in output_paths; for a review, pin the head with inputs head_sha and scope the files the head changes that exist at the head.'],
-  sensitive_path:['admission','A path is not permitted in the submission.','Narrow scope_paths and the brief to permitted files. Use exclusion only for a supported read-only review.'],
+  sensitive_path:['admission','A path is not permitted in the submission.','Narrow scope_paths and the brief to permitted files. For an authorized read-only review of a whole repository, leave scope_paths out; the bridge withholds secret files automatically. For a build, name only permitted files in scope_paths.'],
   sensitive_path_hard:['admission','The submission includes a hard-excluded sensitive path.','Remove the protected path and its contents from scope_paths and the brief. Use explicit permitted paths.'],
   secret_content:['admission','The submission was refused by the sensitive-content check.','Remove credential material and use an authorized reference.'],
   authority_claim:['admission','The assignment text does not establish the requested authority.','Remove the authority claim and use the existing owner-approved route.'],
@@ -66,7 +66,7 @@ export function adviceFor(code) {
 }
 
 // The refused string as the requester wrote it, when it is safe to echo: a repository path, or a host-style spelling
-// (a leading / or ~/) whose rest follows the same rules. Never a secret-shaped value.
+// (a leading /, ~/ or $HOME/) whose rest follows the same rules. Never a secret-shaped value.
 export function safeExcludedScopePath(value) {
   if(typeof value!=='string'||value.length>180||value!==value.trim()) return null;
   const rest=value.replace(/^(?:~|\$HOME)?\//,'');
@@ -86,7 +86,7 @@ function scopedAdvice(code, path, field) {
   const where=field;
   const what=code==='sensitive_path_hard'?'names credential, key or signing material':'matches the owner\'s sensitive-path rules';
   return {...base,excluded_path,field:where,
-    cause:`"${excluded_path}" in ${where} ${what}, so no worker may be sent it.`,
+    cause:`"${excluded_path}" in ${where} ${what}, ${code==='sensitive_path_hard'?'so no worker may be sent it':'which refuse the job as written'}.`,
     fix:where==='scope_paths'?`Remove "${excluded_path}" from scope_paths.`:`Remove "${excluded_path}" from ${where}, or reword it so it does not read as a file name.`};
 }
 function reasonsToAdvice(items,max) {
