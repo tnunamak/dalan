@@ -556,7 +556,7 @@
   "node --test src/lent-run.test.mjs",
   "node --test src/lent-env.test.mjs",
   "node --test src/lent-source.test.mjs",
-  "node --test src/lent-claim-activity.test.mjs",
   "node --test src/lent-tools.test.mjs",
-  "node --test src/lent-attach.test.mjs"
+  "node --test src/lent-attach.test.mjs",
+  "node --test src/lent-claim-activity.test.mjs"
 ]
