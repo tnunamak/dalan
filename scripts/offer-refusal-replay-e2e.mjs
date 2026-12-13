@@ -35,7 +35,8 @@ try {
   fs.mkdirSync(path.join(fixture, 'connectors/gmail'), { recursive: true });
   git('init'); git('config', 'user.name', 'Fixture'); git('config', 'user.email', 'fixture@example.test');
   fs.writeFileSync(path.join(fixture, 'connectors/gmail/manifest.json'), '{"streams":[{"name":"threads"}]}\n');
-  fs.writeFileSync(path.join(fixture, '.env' + '.example'), 'API_URL=http://localhost\n');
+  const environmentExample = '.env' + '.example';
+  fs.writeFileSync(path.join(fixture, environmentExample), 'API_URL=http://localhost\n');
   fs.writeFileSync(path.join(fixture, 'README.md'), '# fixture\n');
   git('add', '-A'); git('commit', '-m', 'fixture');
   const sha = git('rev-parse', 'HEAD');
@@ -61,6 +62,19 @@ try {
     assignment: { schema_version: 1, request_id: 'replay_dc816_review', inputs: [], execution_scope: 'read-only', brief: reviewBrief(sha), expected_output: reviewOutput } });
   assert.equal(review.status, 'queued', JSON.stringify(review));
   assert.equal(review.request_id, 'replay_dc816_review');
+  const ownerGet = spawnSync(process.execPath, [path.join(repo, 'bin/dalan.mjs'), 'get', review.request_id, '--json'],
+    { cwd: home, encoding: 'utf8', env: { ...env, DALAN_HOME: home } });
+  assert.equal(ownerGet.status, 0, ownerGet.stderr || ownerGet.stdout);
+  const { assignment: storedReview } = JSON.parse(ownerGet.stdout);
+  assert.equal(storedReview?.request_id, review.request_id);
+  assert.ok(Array.isArray(storedReview.scope_excluded), 'the stored review must record its excluded files');
+  const excludedPaths = storedReview.scope_excluded.map(entry => entry.path);
+  assert.ok(excludedPaths.includes(environmentExample), 'the stored review must withhold the environment example file');
+  for (const allowedPath of ['README.md', 'connectors/gmail/manifest.json']) {
+    const covers = scopePath => scopePath === '.' || scopePath === allowedPath || allowedPath.startsWith(scopePath + '/');
+    assert.ok(storedReview.scope_paths.some(covers), allowedPath + ' must remain in the review scope');
+    assert.ok(!excludedPaths.some(covers), allowedPath + ' must not be excluded from the review');
+  }
 
   // 2. Through `dalan submit`, whose brief is checked for file names (an offer's brief is the owner's own text and is not),
   //    a recipe with a key file name in the brief is refused naming it and the brief, not scope_paths.
