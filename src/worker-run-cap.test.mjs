@@ -4,8 +4,9 @@ import os from 'node:os';
 import path from 'node:path';
 import {test} from 'node:test';
 import {Store,loadRedeliveryLimits} from './store.mjs';
+import {projectWorkerClaim,runCapFields} from './worker-claim-projection.mjs';
 
-const worker=['d','ot'].join(''), subject='local-principal', cap=600_000, silence=540_000;
+const worker='dot', subject='local-principal', cap=600_000, silence=540_000;
 const start=Date.parse('2026-12-12T22:00:00Z');
 function fixture(t,{capMs=cap,persist=false}={}) {
   let now=start,mono=5000,store;
@@ -70,6 +71,7 @@ test('native batch slots inherit the outer acquisition deadline, even with slow 
     return f.claim(id,acq,runCap,mode);
   });
   assert.equal(batch.claims.length,2);
+  assert(batch.acquisition_receipt.slots.every(slot=>slot.run_cap_deadline_at===new Date(start+cap).toISOString()));
   for(const id of ['batch_left','batch_right'])
     assert.equal(f.store.leaseExpiresAt(f.row(id)),new Date(start+cap).toISOString());
   f.tick(400_000);
@@ -96,4 +98,26 @@ test('uncapped ordinary silence still uses the pre-existing limit',t=>{
   f.tick(silence-1);assert.deepEqual(f.store.sweepStaleLeases(),[]);
   f.tick(1);assert.deepEqual(f.store.sweepStaleLeases(),['quiet_job']);
   assert.match(f.row('quiet_job').abandon_reason,/^silent:/);
+});
+
+test('the worker read preserves the stored deadline but not internal claim metadata',t=>{
+  const f=fixture(t);
+  f.submit('worker_projection');
+  f.claim('worker_projection','worker-cap-projection');
+  const raw=f.row('worker_projection');
+  const expected=new Date(start+cap).toISOString();
+  assert.equal(raw.run_cap_deadline_at,expected);
+  const visible=projectWorkerClaim({...raw,...f.store.get('worker_projection').claim});
+  assert.equal(visible.run_cap_deadline_at,expected);
+  assert.equal(visible.lease_expires_at,expected);
+  for(const key of ['claim_id','acquisition_id','run_cap_boot_id','run_cap_monotonic_ms'])
+    assert.equal(Object.hasOwn(visible,key),false);
+  assert.deepEqual(runCapFields(visible),{run_cap_deadline_at:expected});
+
+  f.store.limits.workerRunCapMs={};
+  f.submit('worker_projection_uncapped');
+  f.claim('worker_projection_uncapped','uncapped-projection');
+  const uncapped=projectWorkerClaim(f.store.get('worker_projection_uncapped').claim);
+  assert.equal(Object.hasOwn(uncapped,'run_cap_deadline_at'),false);
+  assert.deepEqual(runCapFields(uncapped),{});
 });

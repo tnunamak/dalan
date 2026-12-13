@@ -4124,7 +4124,8 @@ export class Store {
         throw new Error('batch slot is no longer open');
       const claim=this.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id);
       plan.settlement.slots[index]={slot:index,request_id:id,status:'granted',claim_id:claim.claim_id,
-        epoch:claim.epoch,lease_expires_at:this.leaseExpiresAt(claim),...(claim.run_timeout_ms===null?{}:{
+        epoch:claim.epoch,lease_expires_at:this.leaseExpiresAt(claim),
+        ...(claim.run_cap_deadline_at?{run_cap_deadline_at:claim.run_cap_deadline_at}:{}),...(claim.run_timeout_ms===null?{}:{
           run_deadline_at:iso(Date.parse(claim.claimed_at)+claim.run_timeout_ms)
         })};
     } else {
