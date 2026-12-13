@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import path from 'node:path';
-import { parseResumeAddress } from './index.mjs';
+import { assignmentDeliveryMuted, parseResumeAddress } from './index.mjs';
 
 const eventId=value=>typeof value==='string'&&/^[A-Za-z0-9_.:-]{1,160}$/.test(value);
 const localPath=value=>typeof value==='string'&&value.length<=4096&&path.isAbsolute(value)&&!/[\u0000-\u001f]/.test(value);
@@ -9,7 +9,7 @@ const requiredArgs=['{session_id}','{prompt}','{effect_id}'];
 const validCommand=argv=>Array.isArray(argv)&&argv.length<=32&&localPath(argv[0])&&
   argv.slice(1).every(arg=>typeof arg==='string'&&arg.length<=1024&&!arg.includes('\0'))&&
   requiredArgs.every(arg=>argv.filter(value=>value===arg).length===1);
-const muted=row=>row?.t3_muted?'assignment delivery muted':null;
+const muted=row=>assignmentDeliveryMuted(row)?'assignment delivery muted':null;
 const held=reason=>({ok:false,reason});
 const sameRow=(a,b)=>!!a&&!!b&&['request_id','thread_id','environment_id','target_worker','delivery_mode','parent_generation']
   .every(key=>a[key]===b[key]);

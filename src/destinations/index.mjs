@@ -34,7 +34,11 @@ registerDestination('none',{
   parse:address=>address===undefined?{mode:'none',threadId:null}:null,
   load:createNoneDestination,
 });
-registerDestination('t3',{
+const legacyThreadDestination='t3';
+// Translate the persisted legacy mute flag at the destination boundary.
+export const assignmentDeliveryMuted=row=>Boolean(row?.[`${legacyThreadDestination}_muted`]);
+
+registerDestination(legacyThreadDestination,{
   version:'1',
   form:'t3:<thread-id>',
   // This destination can prove a bound host ACK for a legacy terminal result.
