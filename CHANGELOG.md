@@ -2,6 +2,11 @@
 
 This file lists user-visible changes, newest first. Check the section for your target release before you upgrade.
 
+## 0.9.74
+
+- When a configured hosted worker reaches its run time limit, its unfinished jobs return promptly to the queue (#719). Set `worker_run_cap_ms` per worker to enable this behavior.
+- The bridge database remains at schema 82; this release adds claim columns and a `hosted_run_caps` table. Keep a verified backup and the previous installation until post-upgrade checks pass.
+
 ## 0.9.73
 
 - Workers keep their jobs while long attached command runs are working, and a reclaimed job finds its existing run instead of starting another (#717).
