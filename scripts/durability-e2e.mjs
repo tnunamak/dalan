@@ -12,6 +12,7 @@ import { Store } from '../src/store.mjs';
 import { checkAlerts, publishAlert } from '../src/alerts.mjs';
 import { createFixtureSocketLifecycle, startT3ResultFixture } from '../src/test-support/t3-result-fixture.mjs';
 import { portFromListeningBanner } from '../src/test-support/port.mjs';
+import { emitFixtureEvidence } from './lib/fixture-evidence.mjs';
 
 const repo=resolve(new URL('..',import.meta.url).pathname),home=await mkdtemp(join(tmpdir(),'dalan-bridge-durability-'));
 let port=null;
@@ -362,6 +363,7 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   alertStore.db.close();
   log('Stage 3 subscription alert lead, empty-queue lapse, inactive dedup and recovery');
   store.db.close();
+  emitFixtureEvidence({fixture:'scripts/durability-e2e.mjs',dbFile:join(home,'.local/share/dalan/bridge.db'),scenarios:{submit:crashId,clarification:id,restart_recovery:crashId}});
   log('durability e2e');
 } catch(error) {console.error(`FAIL ${error.stack||error}`);process.exitCode=1;}
 finally {await stop();if(t3Fixture)await t3Fixture.close();if(webhook)await new Promise(r=>webhook.close(r));if(ntfy)await new Promise(r=>ntfy.close(r));await rm(home,{recursive:true,force:true});}

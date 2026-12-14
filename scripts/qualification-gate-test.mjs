@@ -9,6 +9,7 @@ import {createWorkerInstructionRelease} from '../src/worker-release-instructions
 import Ajv from 'ajv/dist/2020.js';
 import addFormats from 'ajv-formats';
 import {CAPABILITY_NAMES,ADAPTER_CAPABILITY_NAMES,ADAPTER_QUALIFICATIONS} from '../src/execution.mjs';
+import {ROUTE_IDS,loadRouteRecords,stateProblems} from '../qualification/route-records.mjs';
 
 const root=new URL('..',import.meta.url);
 const ajv=new Ajv({allErrors:true});addFormats(ajv);
@@ -64,6 +65,16 @@ const records=Object.keys(ADAPTER_QUALIFICATIONS).map(id=>{
   return record;
 });
 assert.deepEqual(fs.readdirSync(new URL('qualification/',root)).filter(f=>f.endsWith('.json')).sort(),records.map(r=>r.adapter_id+'.json').sort(),'every committed adapter must be registered');
+// Client routes (v3 "Route records and live proof"): each selected route has one record, and no record may claim more
+// than its receipts earn. Set DALAN_BRIDGE_DB to re-read every receipt's work and attempt ids from a bridge database.
+const routeRecords=loadRouteRecords();
+assert.deepEqual(routeRecords.map(r=>r.route.route_id).sort(),[...ROUTE_IDS].sort(),'every selected route needs exactly one record');
+const bridgeDb=process.env.DALAN_BRIDGE_DB?new DatabaseSync(process.env.DALAN_BRIDGE_DB,{readOnly:true}):null;
+for(const record of routeRecords) {
+  assert(validate(record),JSON.stringify(validate.errors));
+  assert.deepEqual(stateProblems(record,{db:bridgeDb,records:routeRecords}),[]);
+}
+bridgeDb?.close();
 const protocol=records.find(r=>r.adapter_id==='protocol-v0');
 const observation={adapter:'protocol-v0',name:'identified_questions',declared:'yes',status:0,script:'scripts/question-lifecycle-http-e2e.mjs'};
 // Exercise the release decision on real receipt rows in a disposable store. A

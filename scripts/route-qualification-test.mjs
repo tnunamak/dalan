@@ -1,0 +1,242 @@
+#!/usr/bin/env node
+// Route qualification: receipts bind to work and attempt ids in the bridge store, fixture and polling-only evidence
+// earns nothing, the wave script writes valid records from the real fixtures, and release notes cannot claim a route
+// without its receipts.
+import assert from 'node:assert/strict';
+import {test} from 'node:test';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {spawnSync} from 'node:child_process';
+import {DatabaseSync} from 'node:sqlite';
+import Ajv from 'ajv/dist/2020.js';
+import addFormats from 'ajv-formats';
+import {Store} from '../src/store.mjs';
+import {parseWorkers} from '../src/workers.mjs';
+import {
+  ROUTE_IDS, PACKET, loadRouteRecords, qualificationDecision, stateProblems, routeClaimViolations, changelogSection,
+} from '../qualification/route-records.mjs';
+import {ingest, pairings, wavePlan} from './live-trial/route-wave.mjs';
+import {checkRelease} from './check-release-route-claims.mjs';
+
+const root = new URL('..', import.meta.url);
+const ajv = new Ajv({allErrors: true}); addFormats(ajv);
+const validate = ajv.compile(JSON.parse(fs.readFileSync(new URL('contracts/adapter-qualification.schema.json', root), 'utf8')));
+const records = loadRouteRecords();
+const workerOf = Object.fromEntries(records.filter(r => r.route.role === 'worker').map(r => [r.route.route_id, r.route.worker_name]));
+const RELEASE = 'a'.repeat(64);
+const payload = id => ({schema_version: 1, request_id: id, brief: 'Synthetic route case', inputs: [], execution_scope: 'read-only', expected_output: 'text'});
+
+fs.mkdirSync(path.join(os.homedir(), '.tmp'), {recursive: true});
+const scratch = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'route-qualification-'));
+const dbFile = path.join(scratch, 'bridge.db');
+// A real store holding one claimed job per pairing and scenario, as a live wave would leave behind.
+const owner = 'fixture-owner', runs = [];
+{
+  const workers = parseWorkers({workers: {dot: {}, muse: {}}, default_execution: 'worker'}, {builtin: true});
+  const store = new Store(dbFile, {workers, capacity: 8, destinationProfile: () => workers});
+  for (const {requester, worker} of pairings(records)) {
+    for (const scenario of PACKET) {
+      const id = `req_${requester}_${worker}_${scenario}`.replaceAll('-', '_');
+      store.submit(payload(id), {mode: 'none'}, null, owner, false, null, 'normal', null, payload(id), null, workerOf[worker]);
+      store.claim(id, 'cli', `fixture-worker-${runs.length}`, 64, null, workerOf[worker]);
+      const attempt = store.continuingEvents(id, owner).events.find(e => e.attempt_id)?.attempt_id;
+      assert(attempt, `no attempt id for ${id}`);
+      runs.push({requester, worker, scenario, work_id: id, attempt_id: attempt, outcome: 'passed', evidence_ref: `wave-log#${id}`, wake_enabled: false});
+    }
+  }
+  store.db.close();
+}
+const observation = (over = {}) => ({
+  wave_id: 'wave-fixture', issuer: 'wave-operator', observed_on: '2026-12-14', serving_release_id: RELEASE, runs,
+  routes: Object.fromEntries(ROUTE_IDS.map(id => [id, {client_version: '1.2.3', mcp_revision: '2025-11-25', auth_mode: 'fixture', catalog_fingerprint: 'c'.repeat(64),
+    requester_ref: 'fixture requester', worker_host_ref: 'fixture worker host', activation: {claimed: false}}])), ...over,
+});
+const open = fn => { const db = new DatabaseSync(dbFile, {readOnly: true}); try { return fn(db); } finally { db.close(); } };
+const qualifiedRecords = () => ingest({observation: observation(), dbFile}).records;
+const byId = (recs, id) => recs.find(r => r.route.route_id === id);
+
+test('committed route records are valid, one per selected route, and unqualified', () => {
+  assert.deepEqual(records.map(r => r.route.route_id).sort(), [...ROUTE_IDS].sort());
+  for (const r of records) {
+    assert(validate(r), JSON.stringify(validate.errors));
+    assert.equal(r.qualification.state, 'not_run');
+    assert.deepEqual(r.receipts, []);
+    assert.equal(r.route.serving_release_id, null);
+    assert.deepEqual(stateProblems(r), []);
+    assert(!qualificationDecision(r).qualified);
+  }
+  // v3:192-197 fixes the pairing: both requesters across both workers.
+  assert.equal(pairings(records).length, 4);
+  assert.equal(wavePlan(records)[0].steps.length, PACKET.length);
+});
+
+test('a complete live wave bound to the store qualifies every route, and the records validate', () => {
+  const out = ingest({observation: observation(), dbFile});
+  for (const r of out.records) {
+    assert(validate(r), JSON.stringify(validate.errors));
+    assert.equal(r.qualification.state, 'passed_for_declared_scope');
+    assert.equal(r.qualification.evidence_level, 'live_host');
+    assert.equal(r.route.outcomes.live, 'passed');
+  }
+  assert(out.decisions.every(d => d.qualified));
+  // The same records stay qualified when the store is read again, and without a store (structural check).
+  open(db => assert.deepEqual(out.records.flatMap(r => stateProblems(r, {db, records: out.records})), []));
+  assert.deepEqual(out.records.flatMap(r => stateProblems(r)), []);
+});
+
+test('a receipt whose work or attempt is not in the bridge database is refused', () => {
+  const missingWork = observation({runs: [{...runs[0], work_id: 'req_not_in_store'}]});
+  assert.throws(() => ingest({observation: missingWork, dbFile}), /not in the bridge database/);
+  const wrongAttempt = observation({runs: [{...runs[0], attempt_id: runs[1].attempt_id}]});
+  assert.throws(() => ingest({observation: wrongAttempt, dbFile}), /does not belong to work/);
+  const noAttempt = observation({runs: [{...runs[1], attempt_id: null}]});
+  assert.throws(() => ingest({observation: noAttempt, dbFile}), /needs an attempt id/);
+});
+
+test('live work must target the route\'s own worker', () => {
+  const [first] = runs.filter(r => r.worker === 'muse-hosted');
+  const swapped = observation({runs: [{...first, worker: 'chatgpt-dots'}]});
+  assert.throws(() => ingest({observation: swapped, dbFile}), /targets worker "muse", not "dot"/);
+});
+
+test('a fixture issuer or a fixture store binding cannot make a live receipt', () => {
+  assert.throws(() => ingest({observation: observation({issuer: 'fixture:scripts/t3-wake-fence-e2e.mjs'}), dbFile}), /fixture issuer/);
+  const live = qualifiedRecords();
+  const forged = structuredClone(byId(live, 'codex-lane'));
+  for (const r of forged.receipts) r.store_binding.method = 'fixture_db_copy';
+  assert(!qualificationDecision(forged).qualified);
+  assert.match(qualificationDecision(forged).reasons.join(), /bound to the bridge database, not fixture_db_copy/);
+  const fixtureIssuer = structuredClone(byId(live, 'codex-lane'));
+  for (const r of fixtureIssuer.receipts) r.issuer = 'fixture:x';
+  assert.match(qualificationDecision(fixtureIssuer).reasons.join(), /no live receipt for submit/);
+});
+
+test('every applicable scenario and every pairing needs a live receipt', () => {
+  for (const scenario of PACKET) {
+    const partial = observation({runs: runs.filter(r => r.scenario !== scenario)});
+    const out = ingest({observation: partial, dbFile});
+    for (const r of out.records) {
+      assert.notEqual(r.qualification.state, 'passed_for_declared_scope');
+      assert.match(qualificationDecision(r).reasons.join(), new RegExp(`no live receipt for ${scenario}`));
+    }
+  }
+  const noMuse = ingest({observation: observation({runs: runs.filter(r => r.worker !== 'muse-hosted')}), dbFile});
+  assert.match(qualificationDecision(byId(noMuse.records, 'claude-code-terminal')).reasons.join(), /no live receipt paired with muse-hosted/);
+  const failed = runs.map((r, i) => i === 0 ? {...r, outcome: 'failed'} : r);
+  assert.equal(byId(ingest({observation: observation({runs: failed}), dbFile}).records, 'claude-code-terminal').qualification.state, 'failed');
+});
+
+test('a missing exact serving release leaves a route unqualified', () => {
+  const out = ingest({observation: observation({serving_release_id: 'unknown'}), dbFile});
+  for (const r of out.records) {
+    assert.notEqual(r.qualification.state, 'passed_for_declared_scope');
+    assert.match(qualificationDecision(r).reasons.join(), /no exact serving release id/);
+  }
+});
+
+const activationRuns = (over = {}) => runs.filter(r => r.scenario === 'submit').map(r => ({
+  ...r, scenario: 'activation', wake_enabled: true,
+  activated_run: {work_id: r.work_id, attempt_id: r.attempt_id, target: 't3:thread-1'}, ...over,
+}));
+const claimed = (target = 't3:thread-1') => Object.fromEntries(ROUTE_IDS.map(id => [id,
+  {catalog_fingerprint: 'c'.repeat(64), activation: {claimed: true, mechanism: 'T3 thread wake', target, kind: 'native_endpoint'}}]));
+test('a route that claims activation needs a live activated run bound to the original work and target', () => {
+  // Polling and recovery evidence alone gives no activation credit (v3:188).
+  const polling = ingest({observation: observation({routes: claimed()}), dbFile});
+  for (const r of polling.records) {
+    assert.notEqual(r.qualification.state, 'passed_for_declared_scope');
+    assert.match(qualificationDecision(r).reasons.join(), /no live activated-run receipt/);
+  }
+  // A wake-disabled receipt is not an activated run even if it names one.
+  const quiet = ingest({observation: observation({routes: claimed(), runs: [...runs, ...activationRuns({wake_enabled: false})]}), dbFile});
+  assert(quiet.records.every(r => !qualificationDecision(r).qualified));
+  const earned = ingest({observation: observation({routes: claimed(), runs: [...runs, ...activationRuns()]}), dbFile});
+  assert(earned.decisions.every(d => d.qualified), JSON.stringify(earned.decisions));
+  for (const r of earned.records) { assert(validate(r), JSON.stringify(validate.errors)); assert.equal(r.activation, 'native_endpoint'); }
+  // The activated run must be on the original submitted work and the claimed target.
+  const wrongTarget = ingest({observation: observation({routes: claimed('t3:other'), runs: [...runs, ...activationRuns()]}), dbFile});
+  assert.match(qualificationDecision(wrongTarget.records[0]).reasons.join(), /differs from "t3:other"/);
+  const otherWork = activationRuns().map((r, i, all) => ({...r, activated_run: {...r.activated_run, work_id: all[(i + 1) % all.length].work_id}}));
+  const rebound = ingest({observation: observation({routes: claimed(), runs: [...runs, ...otherWork]}), dbFile});
+  assert(rebound.records.every(r => !qualificationDecision(r).qualified));
+});
+
+test('a record cannot be marked qualified ahead of its receipts, or hold receipts without being marked', () => {
+  const live = qualifiedRecords();
+  const stripped = structuredClone(byId(live, 'muse-hosted')); stripped.receipts = [];
+  assert.match(stateProblems(stripped).join(), /marked qualified without its receipts/);
+  const unmarked = structuredClone(byId(live, 'muse-hosted')); unmarked.qualification.state = 'partial';
+  assert.match(stateProblems(unmarked).join(), /complete receipts but is not marked qualified/);
+  const ahead = structuredClone(records[0]); ahead.qualification.state = 'passed_for_declared_scope';
+  assert.equal(validate(ahead), false, 'the schema also requires a serving release and a live outcome');
+  // A receipt altered after the fact no longer matches the store.
+  const tampered = structuredClone(byId(live, 'muse-hosted')); tampered.receipts[0].work_id = 'req_other';
+  open(db => assert.match(stateProblems(tampered, {db, records: live}).join(), /not in the bridge database/));
+});
+
+test('the wave script refuses --live and prints the packet', () => {
+  const run = args => spawnSync(process.execPath, ['scripts/live-trial/route-wave.mjs', ...args], {cwd: root, encoding: 'utf8'});
+  const live = run(['--live']);
+  assert.equal(live.status, 3);
+  assert.match(live.stderr, /after the result-return wiring lands/);
+  const plan = run(['--plan']);
+  assert.equal(plan.status, 0);
+  for (const step of PACKET) assert(plan.stdout.includes(`${step}:`));
+});
+
+test('dry run against the existing fixtures writes valid fixture receipts and qualifies nothing', {timeout: 900_000}, () => {
+  const out = path.join(scratch, 'dry');
+  const run = spawnSync(process.execPath, ['scripts/live-trial/route-wave.mjs', '--dry-run', '--out', out],
+    {cwd: root, encoding: 'utf8', timeout: 900_000, maxBuffer: 16 * 1024 * 1024});
+  assert.equal(run.status, 0, run.stdout + run.stderr);
+  assert.match(run.stdout, /no route qualified/);
+  const written = loadRouteRecords(new URL(`file://${out}/`));
+  assert.deepEqual(written.map(r => r.route.route_id).sort(), [...ROUTE_IDS].sort());
+  for (const r of written) {
+    assert(validate(r), JSON.stringify(validate.errors));
+    assert.equal(r.route.outcomes.fixture, 'passed');
+    assert.equal(r.route.outcomes.live, 'not_run');
+    assert.equal(r.qualification.state, 'not_run');
+    assert.equal(r.qualification.evidence_level, 'actual_store_integration');
+    assert.equal(r.receipts.length, PACKET.length * 2);
+    assert(r.receipts.every(x => x.outcome_kind === 'fixture' && x.issuer.startsWith('fixture:') && x.store_binding.method === 'fixture_db_copy'));
+    assert.deepEqual(new Set(r.receipts.map(x => x.paired_route)), new Set(r.route.pairing));
+    assert.deepEqual(stateProblems(r), []);
+    assert(!qualificationDecision(r).qualified);
+  }
+  // The fixtures carried a distinct fixture per scenario, so the receipts name more than one run of work.
+  assert(new Set(written[0].receipts.map(x => x.work_id)).size > 1);
+});
+
+test('release notes cannot call a route supported or qualified without receipts', () => {
+  const none = records, live = qualifiedRecords();
+  const say = (text, recs) => routeClaimViolations(text, recs).map(v => v.route);
+  assert.deepEqual(say('Claude Code is supported through MCP Tasks.', none), ['claude-code-terminal']);
+  assert.deepEqual(say('The Muse worker is now qualified.', none), ['muse-hosted']);
+  assert.deepEqual(say('Codex lanes are supported, and so are ChatGPT Dots.', none).sort(), ['chatgpt-dots', 'codex-lane']);
+  assert.deepEqual(say('Claude Code is not supported yet.', none), []);
+  assert.deepEqual(say('Codex stays unqualified for this release.', none), []);
+  assert.deepEqual(say('Cursor is supported.', none), []);
+  assert.deepEqual(say('Claude Code is supported.', live), []);
+  const oneStripped = live.map(r => r.route.route_id === 'claude-code-terminal' ? {...r, receipts: []} : r);
+  assert.deepEqual(say('Claude Code is supported.', oneStripped), ['claude-code-terminal']);
+  assert.match(changelogSection('# C\n\n## 1.0\nA\n\n## 0.9\nB\n', '1.0'), /^## 1\.0\nA/);
+  assert.equal(changelogSection('# C\n## 0.9\nB', '1.0'), null);
+});
+
+test('the release gate passes on this repository\'s current notes and fails on a claim', () => {
+  assert.deepEqual(checkRelease(), []);
+  const note = path.join(scratch, 'notes.md');
+  fs.writeFileSync(note, 'Release 9.9\n\nClaude Code is fully supported.\n');
+  const found = checkRelease({files: [note]});
+  assert.equal(found.length, 1);
+  const cli = spawnSync(process.execPath, ['scripts/check-release-route-claims.mjs', note], {cwd: root, encoding: 'utf8'});
+  assert.equal(cli.status, 1);
+  assert.match(cli.stderr, /without its receipts/);
+  const publish = fs.readFileSync(new URL('scripts/publish-dalan.sh', root), 'utf8');
+  assert(publish.includes('node scripts/check-release-route-claims.mjs'), 'the publish script must run the route-claim gate');
+});
+
+
+test.after(() => fs.rmSync(scratch, {recursive: true, force: true}));

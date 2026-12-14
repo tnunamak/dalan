@@ -1,0 +1,162 @@
+{
+  "schema_version": 1,
+  "record_kind": "draft_internal_route_qualification_record_not_wire_protocol",
+  "adapter_id": "mcp",
+  "observed_on": "2026-12-14",
+  "pins": {
+    "dalan_commit": "b02f97859044836ba84099577065f4dc9711d761",
+    "requester_ref": "not run: installed client and version are recorded by the wave",
+    "worker_host_ref": "not run: the paired worker is named by each receipt",
+    "protocol": "mcp",
+    "sdk": null,
+    "catalog_fingerprint": null
+  },
+  "roles": [
+    "requester"
+  ],
+  "continuity": "unknown",
+  "activation": "unknown",
+  "capabilities": [
+    {
+      "name": "private_loopback",
+      "declared": "unknown",
+      "observed": "not_tested",
+      "required": false
+    },
+    {
+      "name": "host_loopback_denied",
+      "declared": "unknown",
+      "observed": "not_tested",
+      "required": false
+    },
+    {
+      "name": "lan_denied",
+      "declared": "unknown",
+      "observed": "not_tested",
+      "required": false
+    },
+    {
+      "name": "unix_sockets_denied",
+      "declared": "unknown",
+      "observed": "not_tested",
+      "required": false
+    },
+    {
+      "name": "credential_services_denied",
+      "declared": "unknown",
+      "observed": "not_tested",
+      "required": false
+    },
+    {
+      "name": "closed_inherited_fds",
+      "declared": "unknown",
+      "observed": "not_tested",
+      "required": false
+    },
+    {
+      "name": "read_scope_enforced",
+      "declared": "unknown",
+      "observed": "not_tested",
+      "required": false
+    },
+    {
+      "name": "write_scope_enforced",
+      "declared": "unknown",
+      "observed": "not_tested",
+      "required": false
+    },
+    {
+      "name": "full_tree_cancel_verified",
+      "declared": "unknown",
+      "observed": "not_tested",
+      "required": false
+    },
+    {
+      "name": "offline_transition_revokes_connections",
+      "declared": "unknown",
+      "observed": "not_tested",
+      "required": false
+    },
+    {
+      "name": "artifact_export_no_follow",
+      "declared": "unknown",
+      "observed": "not_tested",
+      "required": false
+    },
+    {
+      "name": "runner_observed_evidence",
+      "declared": "unknown",
+      "observed": "not_tested",
+      "required": false
+    },
+    {
+      "name": "native_darwin_execution",
+      "declared": "unknown",
+      "observed": "not_tested",
+      "required": false
+    },
+    {
+      "name": "immutable_input_snapshot",
+      "declared": "unknown",
+      "observed": "not_tested",
+      "required": false
+    },
+    {
+      "name": "identified_questions",
+      "declared": "unknown",
+      "observed": "not_tested",
+      "required": false
+    }
+  ],
+  "qualification": {
+    "state": "not_run",
+    "evidence_level": "documentation",
+    "run_refs": []
+  },
+  "limits": [
+    "Unqualified. No live receipt exists for this route; fixture runs prove the receipt writer, not the route."
+  ],
+  "route": {
+    "route_id": "claude-code-terminal",
+    "product_surface": "Claude Code interactive terminal requester",
+    "role": "requester",
+    "client_version": null,
+    "client_source_pin": null,
+    "transport": "stdio MCP (dalan mcp), remote and one-shot modes are separate routes",
+    "mcp_revision": null,
+    "feature_flags": [],
+    "auth_mode": "unknown: recorded by the wave",
+    "adapter_version": "mcp",
+    "activation_claimed": false,
+    "activation_mechanism": null,
+    "activation_target": null,
+    "input_stop_recovery": {
+      "input": "dalan_submit or dalan_work_offer from the terminal session",
+      "stop": "dalan_cancel; a closed session leaves the work running",
+      "recovery": "a new session reads the unread line (dalan_inbox) or the native Tasks result; remote, stdio, one-shot and forked sessions recover differently and each needs its own receipt"
+    },
+    "required_scenarios": [
+      "submit",
+      "end_turn",
+      "recover",
+      "clarification",
+      "restart_recovery"
+    ],
+    "pairing": [
+      "chatgpt-dots",
+      "muse-hosted"
+    ],
+    "worker_name": null,
+    "serving_release_id": null,
+    "outcomes": {
+      "source": "not_run",
+      "fixture": "not_run",
+      "live": "not_run"
+    },
+    "unresolved_assumptions": [
+      "Installed CLI version, permission mode and negotiated MCP revision are filled from the wave run. The stdio route refuses plain-tool use when Tasks is required (-32021).",
+      "Activation of the parent turn is not claimed."
+    ]
+  },
+  "receipts": []
+}
