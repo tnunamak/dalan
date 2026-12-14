@@ -113,9 +113,40 @@ function fixture(t) {
     options.summary??'An offline candidate',options.result??'Exact fictional result',options.subject??SUBJECT,null,'dot',null,
     rollback=>workspace.snapshotBusyFinishInTransaction('fixture-finisher-b',b.claim_id,SUBJECT,'dot',
       options.artifactIds??[],options.attempt??attempt,rollback),null,options.artifactIds??[]);
-  const upload=(id,digest)=>store.db.prepare(`INSERT INTO artifacts(id,request_id,claim_id,kind,path,size,sha256,sealed,
-    created_at,origin_claim_id,origin_epoch) VALUES(?,?,?,'upload',?,1,?,1,?,?,?)`)
-    .run(id,'fixture-finisher-b',b.claim_id,'/fixture/'+id,digest,STAMP,b.claim_id,b.epoch);
+  let uploads;
+  const upload=(id,text)=>{
+    if(!uploads) {
+      const files=new Map(),descriptors=new Map();let serial=500;
+      const stat=item=>({dev:30n,ino:item.inode,size:BigInt(item.bytes.length),mtimeNs:1n,ctimeNs:2n,isFile:()=>true});
+      t.mock.method(fs,'lstatSync',name=>{
+        if(name===root||name===folder)return {isDirectory:()=>true};
+        assert.ok(name.startsWith(folder+'/'),'only synthetic attachment paths are read');
+        return files.has(name)?stat(files.get(name)):undefined;
+      });
+      t.mock.method(fs,'openSync',(name,flags)=>{
+        assert.ok(files.has(name),'only an existing synthetic attachment can be opened');
+        assert.ok(flags&fs.constants.O_NOFOLLOW);
+        const fd=++serial;descriptors.set(fd,files.get(name));return fd;
+      });
+      t.mock.method(fs,'fstatSync',fd=>stat(descriptors.get(fd)));
+      t.mock.method(fs,'readSync',(fd,buffer,offset,length,position)=>
+        descriptors.get(fd).bytes.copy(buffer,offset,position,position+length));
+      t.mock.method(fs,'closeSync',fd=>assert.equal(descriptors.delete(fd),true));
+      uploads={files,descriptors,nextInode:()=>BigInt(++serial)};
+    }
+    const path=join(folder,id),bytes=Buffer.from(text),entry={inode:uploads.nextInode(),bytes};
+    uploads.files.set(path,entry);
+    store.db.prepare(`INSERT INTO artifacts(id,request_id,claim_id,kind,path,size,sha256,sealed,
+      created_at,origin_claim_id,origin_epoch) VALUES(?,?,?,'upload',?,?,?,1,?,?,?)`)
+      .run(id,'fixture-finisher-b',b.claim_id,path,bytes.length,createHash('sha256').update(bytes).digest('hex'),STAMP,b.claim_id,b.epoch);
+    return {
+      corrupt:replacement=>{assert.equal(Buffer.byteLength(replacement),bytes.length);entry.bytes=Buffer.from(replacement);},
+      replace:()=>{uploads.files.set(path,{inode:uploads.nextInode(),bytes:Buffer.from(entry.bytes)});},
+      disappear:()=>{uploads.files.delete(path);},
+      restore:()=>{entry.bytes=Buffer.from(bytes);uploads.files.set(path,entry);},
+      opened:()=>uploads.descriptors.size,
+    };
+  };
   const reopen=()=>{
     // Transfer only committed changes into a fresh in-memory Store. Its startup
     // seeds fixed keys independently, so replace only those insert conflicts.
@@ -203,9 +234,49 @@ test('IntakeGateOrder: a winning owner note prevents capture in the original Sto
   assert.equal(f.store.db.prepare('SELECT count(*) n FROM reports').get().n,0);
 });
 
+test('IntakeGateOrder: metadata cannot preserve a busy-finish attachment with missing or corrupted bytes',async t=>{
+  for(const change of ['corrupt','disappear']) await t.test(change,sub=>{
+    const f=fixture(sub),id='art_fixture_intake_bytes';
+    const attachment=f.upload(id,'fixture-content');
+    const before=f.store.freeLanes(SUBJECT);
+    attachment[change]('fixture-CONTENT');
+    assert.throws(()=>f.finish({artifactIds:[id]}),/finish_attachment_unavailable/);
+    assert.equal(f.store.get('fixture-finisher-b').report,null);
+    assert.equal(f.store.freeLanes(SUBJECT),before);
+    assert.equal(f.store.db.prepare('SELECT 1 FROM artifacts WHERE id=?').get(SEAL),undefined);
+    assert.equal(f.captured.length,0,'the staged patch rolls back with the failed intake');
+    assert.equal(attachment.opened(),0);
+
+    attachment.restore();
+    const committed=f.finish({artifactIds:[id]});
+    assert.equal(committed.terminal,true);
+    attachment.disappear(); // A read-only replay is about the already accepted receipt, not a new attachment.
+    const fresh=f.reopen();
+    const replay=f.finish({target:fresh,artifactIds:[id]});
+    assert.equal(replay.duplicate,true);
+    assert.equal(replay.receipt_id,committed.receipt_id);
+    assert.equal(attachment.opened(),0);
+  });
+});
+
+test('IntakeGateOrder: same-byte replacement between attachment pin and snapshot cannot commit the finish',t=>{
+  const f=fixture(t),id='art_fixture_replaced_intake';
+  const attachment=f.upload(id,'fictional bytes'),snapshot=f.workspace.snapshotInTransaction;
+  f.workspace.snapshotInTransaction=(...args)=>{
+    const captured=snapshot(...args);
+    attachment.replace();
+    return captured;
+  };
+  assert.throws(()=>f.finish({artifactIds:[id]}),/finish_attachment_unavailable/);
+  assert.equal(f.store.get('fixture-finisher-b').report,null);
+  assert.equal(f.captured.length,0);
+  assert.equal(f.store.db.prepare('SELECT 1 FROM artifacts WHERE id=?').get(SEAL),undefined);
+  assert.equal(attachment.opened(),0);
+});
+
 test('FinishCanonicalReplayMatrix: display-only replay after restored Store keeps one original patch and receipt',t=>{
   const f=fixture(t),a='art_fixture_declared_a',b='art_fixture_declared_b';
-  f.upload(a,'a'.repeat(64));f.upload(b,'b'.repeat(64));
+  f.upload(a,'first fictional bytes');f.upload(b,'second fictional bytes');
   const committed=f.finish({artifactIds:[a,b]});
   const original=f.store.get('fixture-finisher-b').report;
   const fresh=f.reopen();
@@ -227,7 +298,7 @@ test('FinishCanonicalReplayMatrix: display-only replay after restored Store keep
 
 test('FinishCanonicalReplayMatrix: changed outcome, result bytes or attachment set are not a second finish',t=>{
   const f=fixture(t),artifact='art_fixture_declared_a';
-  f.upload(artifact,'a'.repeat(64));
+  f.upload(artifact,'fictional attachment');
   const accepted=f.finish({artifactIds:[artifact]});
   for(const options of [{artifactIds:[]},{artifactIds:['art_fixture_other']},
     {artifactIds:[artifact],result:'Exact fictional result\n'},

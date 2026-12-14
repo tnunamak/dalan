@@ -57,10 +57,11 @@ function regularArtifactIdentity(info) {
 }
 // Verify one bounded byte stream and keep that descriptor pinned through
 // the optional durability barriers and final pathname-generation comparison.
-function inspectWorkspaceUpload(row,{sync=false}={}) {
+function inspectWorkspaceUpload(row,{sync=false,expectedIdentity=null}={}) {
   if(!Number.isSafeInteger(row.size)||row.size<0||row.size>8*1024*1024) throw new Error('artifact integrity failure');
   const named=workspaceArtifactIdentity(row.id,row.path);
   if(named===null) throw new Error('artifact integrity failure');
+  if(expectedIdentity!==null&&named!==expectedIdentity) throw new Error('artifact generation changed');
   const fd=fs.openSync(row.path,(sync?fs.constants.O_RDWR:fs.constants.O_RDONLY)|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK);
   try {
     const observed=fs.fstatSync(fd,{bigint:true});
@@ -2282,12 +2283,41 @@ export class Workspace {
     if(this.activeChecks.has(requestId)||!canAcceptBusyFinish(this.store.db,{
       requestId,claimId,checkRunId:attempt.check_run_id,diffSha:attempt.diff_sha256
     })) throw refuse();
-    this.store.assertSealedArtifacts(requestId,claimId,artifactIds);
+    const byUpload=rows=>rows.filter(row=>row.kind==='upload');
+    const uploads=byUpload(this.store.assertSealedArtifacts(requestId,claimId,artifactIds));
+    // The busy path must not hold the Store's write lock for unbounded attachment verification.
+    if(uploads.length>UPLOAD_STAGE_JOB.count||uploads.some(row=>!Number.isSafeInteger(row.size)||row.size<0||row.size>8*1024*1024)||
+      uploads.reduce((total,row)=>total+row.size,0)>UPLOAD_STAGE_JOB.bytes) throw refuse();
+    const unavailable=()=>coded('finish_attachment_unavailable','A declared upload could not be verified for this finish. No report was stored.');
+    const binding=row=>JSON.stringify([row.id,row.request_id,row.claim_id,row.client_artifact_id,
+      row.path,row.size,row.sha256,row.origin_claim_id,row.origin_epoch]);
+    const pinned=new Map();
+    try {
+      for(const row of uploads) {
+        const identity=workspaceArtifactIdentity(row.id,row.path);
+        if(identity===null)throw unavailable();
+        pinned.set(row.id,{identity,binding:binding(row)});
+      }
+    } catch {throw unavailable();}
     const captured=this.snapshotInTransaction(requestId,claimId,subject,worker,onRollback);
     // Recompute after capture: if either the workspace or the saved bytes
     // changed, the caller rolls the transaction and newly written files back.
     if(!captured||captured.base_sha!==attempt.base_sha||captured.diff_sha256!==attempt.diff_sha256||
       captured.patch_artifact?.sha256!==attempt.diff_sha256) throw refuse();
+    if(pinned.size) {
+      try {
+        const current=byUpload(this.store.assertSealedArtifacts(requestId,claimId,artifactIds));
+        if(current.length!==pinned.size)throw unavailable();
+        for(const row of current) {
+          const prior=pinned.get(row.id);
+          if(prior?.binding!==binding(row))throw unavailable();
+          inspectWorkspaceUpload(row,{expectedIdentity:prior.identity});
+        }
+        // All named generations must still match after the last stream was read.
+        for(const row of current)if(workspaceArtifactIdentity(row.id,row.path)!==pinned.get(row.id).identity)
+          throw unavailable();
+      } catch {throw unavailable();}
+    }
     return {...captured,[BUSY_FINISH_REPLAY]:canonicalBusyFinishAttachments(artifactIds)};
   }
 

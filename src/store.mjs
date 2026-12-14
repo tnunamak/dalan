@@ -4738,7 +4738,16 @@ export class Store {
       lease_expires_at:this.leaseExpiresAt(c),expired:this.leaseExpired(c),priority:c.priority,uncertain_deliveries:this.uncertainDeliveries(c.request_id)}));
   }
   // Uploads are rebound to each new claim_id. Bridge-written check output and patches keep the claim_id they ran under and stay citable.
-  assertSealedArtifacts(id,claimId,artifactIds) { for(const artifactId of artifactIds) if(!this.db.prepare("SELECT 1 FROM artifacts WHERE COALESCE(client_artifact_id,id)=? AND request_id=? AND (claim_id=? OR kind<>'upload') AND sealed=1").get(artifactId,id,claimId)) throw new Error('invalid sealed artifact'); }
+  assertSealedArtifacts(id,claimId,artifactIds) {
+    const ids=[...new Set(artifactIds)];
+    if(!ids.length)return [];
+    const read=this.db.prepare("SELECT * FROM artifacts WHERE COALESCE(client_artifact_id,id)=? AND request_id=? AND (claim_id=? OR kind<>'upload') AND sealed=1");
+    return ids.map(artifactId=>{
+      const row=read.get(artifactId,id,claimId);
+      if(!row)throw new Error('invalid sealed artifact');
+      return row;
+    });
+  }
   // A worker mutation is refused at the lease deadline (now >= leaseExpiresAt) without refreshing the lease and without writing anything.
   // The sweep (sweepStaleLeases) or a takeover is what moves the claim to abandoned; until then the row stays active but cannot act.
   // A claim_id that an earlier epoch of this assignment held (rotation, takeover, reclaim) is superseded, not unknown. Only its own worker and subject learn that.
