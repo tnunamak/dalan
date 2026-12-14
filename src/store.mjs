@@ -70,6 +70,7 @@ import { migrateW5Admission, recordW5AdmissionInTransaction, w5AdmissionContribu
 import {createInputs,migrateInputs} from './w4-inputs.mjs';
 import {createInputAuthority,migrateInputAuthority} from './w4-input-authority.mjs';
 import {createReturningPoll,migrateReturningPoll,claimGeneration} from './w4-returning-poll.mjs';
+import {backfillObligationKindsInTransaction,migrateObligationKinds,openNoticeReconcile,terminalizeUncertainNotice,wireObligationKinds} from './w4-obligation-kinds.mjs';
 import {finishProtocol} from './protocol-finish.mjs';
 import {answerProtocolQuestion,cancelProtocolJob} from './protocol-owner-mutations.mjs';
 import {defineProtocolRetentionInTransaction,assertProtocolAvailable as checkProtocolAvailable} from './protocol-retention.mjs';
@@ -704,6 +705,8 @@ export class Store {
       this.settlement.onJobDeadline(envelope=>this.heldJobDeadline(envelope));
       registerBatchSlots(this);
       this.returningPoll=createReturningPoll(this,options.returningPoll);
+      wireObligationKinds(this,{noticeWindowMs:UNCERTAIN_DELIVERY_MAX_AGE_MS});
+      this.transaction(()=>backfillObligationKindsInTransaction(this));
     } catch(error) { this.db.close(); throw error; } finally { storage?.release(); }
     if(options.markProfileModeSeen===true) this.markProfileModeSeen();
     if(options.deferSubscriptionRetirement!==true) this.retireUnknownSubscriptions();
@@ -1536,6 +1539,7 @@ export class Store {
       migrateInputs(this.db);
       migrateInputAuthority(this.db);
       migrateReturningPoll(this.db);
+      migrateObligationKinds(this.db);
       guardDelegatedDeliveryStates(this.db);
       // The lifecycle type list grows without a schema step of its own (work_started joined after 72). A table built
       // before a type was added rejects every write of it, so widen it on every open; a current table is left as it is.
@@ -7167,6 +7171,7 @@ export class Store {
       const worker=this.db.prepare('SELECT worker FROM subscriptions WHERE id=?').get(row.subscription_id)?.worker;
       if(worker) this.openPickupDeadlines(worker,id);
     }
+    if(changed&&state==='uncertain') openNoticeReconcile(this,id);
     // Webhook events are not a destination and write no lifecycle event.
     if(changed&&row.request_id&&['t3','blocker','watch'].includes(row.kind)&&(state==='delivered'||state==='uncertain')) this.lifecycle(row.request_id,state==='delivered'?'delivery_sent':'delivery_uncertain','system',row.kind);
   }); }
@@ -7177,6 +7182,7 @@ export class Store {
         this.db.prepare('SELECT * FROM subscriptions WHERE id=?').get(row.subscription_id),row.request_id);
       this.db.prepare("UPDATE notifications SET state=?,uncertain_reason='interrupted send' WHERE id=?")
         .run(row.kind==='event'&&!ordinary?'failed':'uncertain',row.id);
+      openNoticeReconcile(this,row.id);
       if(row.request_id&&['t3','blocker','watch'].includes(row.kind)) this.lifecycle(row.request_id,'delivery_uncertain','system',`${row.kind}: interrupted send`);
     }
     for(const row of this.db.prepare("SELECT * FROM notifications WHERE state='waiting'").all()) {
@@ -7235,11 +7241,10 @@ export class Store {
     for(const row of candidates) {
       const started=Date.parse(row.attempt_started_at||row.created_at);
       if(!Number.isFinite(started)||now<started||now-started<UNCERTAIN_DELIVERY_MAX_AGE_MS) continue;
-      const reason='delivery unknown, not proven undelivered; automatic retries ended after 30 minutes; new claims require positive reconciliation',at=this.stamp();
-      const changed=this.db.prepare("UPDATE notifications SET state='uncertain_terminal',terminal_at=?,terminal_reason=?,last_error=?,uncertain_reason=? WHERE id=? AND state='uncertain'").run(at,reason,reason,reason,row.id).changes;
-      if(!changed) continue;
-      this.db.prepare('INSERT INTO uncertain_delivery_alerts(notification_id,request_id,created_at,reason) VALUES(?,?,?,?) ON CONFLICT(notification_id) DO NOTHING').run(row.id,row.request_id,at,reason);
-      released.push({id:row.id,request_id:row.request_id,at,reason});
+      // The same terminal transition and owner alert as the W4 deadline handler (w4-obligation-kinds).
+      const done=terminalizeUncertainNotice(this.db,row,this.stamp());
+      if(!done) continue;
+      released.push(done);
       if(released.length===25) break;
     }
     return released;

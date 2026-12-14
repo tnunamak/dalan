@@ -4,6 +4,7 @@
 import {createHash} from 'node:crypto';
 import {continuationPolicyGate} from './w2-owner-policy.mjs';
 import {verifyInstallation} from './w2-installation.mjs';
+import {inObligationTransaction,openW2EffectReconcile} from './w4-obligation-kinds.mjs';
 
 /** v3:360 (continuation) and v3:362 (attention). Default without an enabled binding is zero. */
 export const W2_LIMITS=Object.freeze({
@@ -180,8 +181,11 @@ export function w2EffectFence(db,{installationId,incarnation,reason='installatio
   const typed=`inbox_only:${reason==='incarnation_superseded'||reason==='depaired'?'installation_fenced':reason}`;
   const held=db.prepare(`UPDATE w2_effects SET state='held',reason=?,updated_ms=? WHERE installation_id=? AND incarnation<=? AND state='reserved'`)
     .run(typed,now,installationId,incarnation).changes;
+  const sending=db.prepare(`SELECT effect_key FROM w2_effects WHERE installation_id=? AND incarnation<=? AND state='sending'`).all(installationId,incarnation);
   const uncertain=db.prepare(`UPDATE w2_effects SET state='uncertain',reason=?,updated_ms=? WHERE installation_id=? AND incarnation<=? AND state='sending'`)
     .run(typed,now,installationId,incarnation).changes;
+  // W4 effect_reconcile: each newly unknown effect gets its deadline row in this transaction.
+  for(const {effect_key} of sending) openW2EffectReconcile(db,effect_key);
   return {held,uncertain};
 }
 
@@ -382,8 +386,11 @@ export function createW2Effects({db,clock,rootOf,readyOf,gates=w2Gates}) {
   /** Compare-and-set along an allowed edge. False when the row is not in `from`; throws on an edge that does not exist. */
   function transition(effectKey,from,to,reason=null) {
     if(!ALLOWED_TRANSITIONS[from]?.includes(to)) throw new Error('w2_effect_transition_refused');
-    return db.prepare('UPDATE w2_effects SET state=?,reason=COALESCE(?,reason),updated_ms=? WHERE effect_key=? AND state=?')
+    const write=()=>db.prepare('UPDATE w2_effects SET state=?,reason=COALESCE(?,reason),updated_ms=? WHERE effect_key=? AND state=?')
       .run(to,reason,clock(),effectKey,from).changes===1;
+    if(to!=='uncertain') return write();
+    // W4 effect_reconcile: an effect whose acceptance is unknown gets its deadline row in the same transaction.
+    return inObligationTransaction(db,()=>{ const changed=write(); if(changed) openW2EffectReconcile(db,effectKey); return changed; });
   }
 
   /** Recheck at turn start (v3:358/375): window, exact size and digest, current authority. A typed refusal, never earlier bytes. */

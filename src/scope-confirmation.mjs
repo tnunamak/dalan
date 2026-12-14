@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { refusalText } from './requester-advice.mjs';
+import { reserveProposal } from './w4-obligation-kinds.mjs';
 
 // v3 W6.2 fallback: a requester's submit that exceeds the relationship's standing scope is held as `confirmation_required`
 // with an immutable preview, and runs only after the owner (operator key) confirms that exact revision. The snapshot and
@@ -69,8 +70,10 @@ export function requireConfirmation(db, { snapshot, ownerHash, nowMs, stamp }) {
   for (const open of db.prepare("SELECT id,state,expires_ms FROM scope_confirmations WHERE request_id=? AND owner_hash=? AND state IN ('pending','confirmed')").all(requestId, ownerHash)) {
     db.prepare('UPDATE scope_confirmations SET state=?,settled_at=? WHERE id=?').run(open.expires_ms <= nowMs ? 'expired' : 'superseded', stamp(), open.id);
   }
-  db.prepare('INSERT INTO scope_confirmations(request_id,owner_hash,revision,snapshot,state,created_at,expires_ms) VALUES(?,?,?,?,?,?,?)')
+  const { lastInsertRowid } = db.prepare('INSERT INTO scope_confirmations(request_id,owner_hash,revision,snapshot,state,created_at,expires_ms) VALUES(?,?,?,?,?,?,?)')
     .run(requestId, ownerHash, snapshot.revision, JSON.stringify(snapshot), 'pending', stamp(), nowMs + CONFIRMATION_TTL_MS);
+  // W4 'proposal': the pending preview is an open obligation, reserved in this submit transaction (refused when full).
+  reserveProposal(db, { id: Number(lastInsertRowid), request_id: requestId, owner_hash: ownerHash, expires_ms: nowMs + CONFIRMATION_TTL_MS });
   return held('confirmation_required', 'This job is outside the worker relationship\'s standing scope (' + snapshot.exceeds.join(', ') + '); the owner must confirm the exact preview.', view(latest(db, requestId, ownerHash), nowMs));
 }
 
