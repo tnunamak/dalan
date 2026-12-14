@@ -43,7 +43,7 @@ test('a named third worker keeps only exact caller work across midnight and repl
   assert.equal(report.workers['review-team']?.claimed_ms,120_000);
   assert.equal(report.workers['review-team'].observed_substantive_ms,90_000);
   assert.equal(report.workers['review-team'].attributed_closed_attempts,1);
-  assert.equal(report.workers.dot.claimed_ms,0);
+  assert.equal(report.workers['dot'].claimed_ms,0);
   assert.equal(report.workers.muse.claimed_ms,0);
   assert.deepEqual(Object.keys(report.workers),['dot','muse','review-team']);
   assert.match(report.coverage,/not worker configuration or capacity/);

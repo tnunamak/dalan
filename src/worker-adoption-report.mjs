@@ -79,7 +79,7 @@ export function releaseAdoptionReport({day,now=Date.now(),jobs,events,claims,han
   }
   const additional=[...output.keys()].filter(name=>!benchmarkWorkers.includes(name)).sort();
   const workers=Object.fromEntries([...benchmarkWorkers,...additional].map(name=>[name,output.get(name)]));
-  return {day,coverage:'retained live claim events; caller-waiting owner-bound subset, not all user work; dot/muse are benchmark rows, other names require observations; not worker configuration or capacity',
+  return {day,coverage:'retained live claim events; caller-waiting owner-bound subset, not all user work; benchmark workers always have rows, other names require observations; not worker configuration or capacity',
     workers,excluded_attempts:excluded,unattributed_attempts:unattributed,
     handoffs:{...counts,coverage:'supplied eligible observations only; no fleet-wide denominator'}};
 }

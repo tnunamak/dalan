@@ -246,7 +246,7 @@ test('status names the gate holding a not-woken job',t=>{
   f.store.finishAttempt(initial.id,sent.attempt_id,'failed','HTTP 500');
   f.advance(100_000);
   f.observe(3);
-  const pickup=f.store.status().by_worker.dot.pickup;
+  const pickup=f.store.status().by_worker['dot'].pickup;
   assert.equal(pickup.eligible_not_woken,1,JSON.stringify(pickup));
   assert.deepEqual(pickup.eligible_not_woken_reasons,{prior_wake_not_delivered:1});
 });
