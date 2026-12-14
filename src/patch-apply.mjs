@@ -794,7 +794,7 @@ async function materializePatch({dir, temp, body, sha256, baseSha, files, commit
       throw publicationError('identity','materialize published head changed; draft may exist, publication not verified');
     }
     budget.remaining();
-    return {branch,pr_url,verified_head_sha:head,generation:generationFor(preparedHead),...(moved?{base_moved:moved}:{}),...(warnings.length?{warnings}:{})};
+    return {branch,pr_url,verified_head_sha:head,target_base:targetBase,generation:generationFor(preparedHead),...(moved?{base_moved:moved}:{}),...(warnings.length?{warnings}:{})};
   } catch (error) {
     // These are local observations, not authorship, approval or a durable action receipt.
     if (branchState) error.remote_effect = Object.freeze({

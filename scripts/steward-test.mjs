@@ -1268,6 +1268,75 @@ test('a grant that allows the branch and no draft publishes a branch the steward
   assert.equal(w.record.isPushed(REPO, 1, sha('head-job-branchonly-1')), false);
 });
 
+test('a branch published without a pull request is decided by the branch: applied only when the base holds its changes', async () => {
+  const branch = `dalan/v1/${'f6'.repeat(20)}`;
+  const branchOnly = async (extra = {}) => {
+    const w = world({ repos: { [REPO]: repoEntry(extra) } });
+    w.materializeImpl = async ({ id }) => ({ published: true, pr_url: null, branch, target_base: 'main', verified_head_sha: sha(`head-${id}`) });
+    w.addJob(finishedJob('job-bdecide-1'));
+    await w.pass();
+    return w;
+  };
+  // Not on the base: nothing is recorded, and the answer is remembered, so an unchanged branch is not merged against the base again.
+  const w = await branchOnly();
+  w.onBase = false;
+  const first = await w.pass();
+  assert.deepEqual(first.actions, []); assert.deepEqual(w.calls.decide, []);
+  assert.equal(w.calls.changesOnBase.length, 1);
+  assert.equal(w.record.get(`onbase:${REPO}@${branch}`).detail, `${w.closedBaseTip} ${sha('head-job-bdecide-1')}`);
+  await w.pass();
+  assert.equal(w.calls.changesOnBase.length, 1, 'not asked again while the base tip and the branch head stay the same');
+  assert.deepEqual(w.calls.decide, []);
+  // The base moves on and now holds the changes: applied, once.
+  w.closedBaseTip = sha('closed-base-9'); w.onBase = true;
+  const landed = await w.pass();
+  assert.deepEqual(w.calls.decide.map(call => call.slice(0, 2)), [['job-bdecide-1', 'applied']]);
+  assert.match(w.calls.decide[0][2], /^branch dalan\/v1\/f6.* has no pull request; its changes are on main$/);
+  assert.equal(landed.counts.decided, 1);
+  await w.pass();
+  assert.equal(w.calls.decide.length, 1);
+  assert.equal(w.calls.baseTip, 4, 'the base tip is read once per pass for this branch');
+
+  // git cannot tell, or the base cannot be read: nothing is recorded.
+  const u = await branchOnly();
+  u.onBase = null; await u.pass(); u.closedBaseTip = null; await u.pass();
+  assert.deepEqual(u.calls.decide, []);
+  // An owner who turned decisions off gets none, and git is not asked.
+  const off = await branchOnly({ decide_merged: false });
+  off.onBase = true; await off.pass();
+  assert.deepEqual(off.calls.decide, []); assert.deepEqual(off.calls.changesOnBase, []);
+  // A dry run records nothing.
+  const dry = await branchOnly();
+  dry.onBase = true; await dry.pass({ dryRun: true });
+  assert.deepEqual(dry.calls.decide, []);
+});
+
+test('deciding a branch with no pull request only reads the remote', () => {
+  const { bare, clone } = repoFixture('branchdecide');
+  const other = scratch('branchdecide-other');
+  spawnSync('git', ['clone', '-q', bare, other]);
+  for (const [key, value] of [['user.name', 'Fixture Owner'], ['user.email', 'owner@example.test']]) git(other, 'config', key, value);
+  const branch = `dalan/v1/${'a7'.repeat(20)}`;
+  fs.writeFileSync(path.join(other, 'b.txt'), 'new file\n');
+  git(other, 'add', '-A'); git(other, 'commit', '-qm', 'work');
+  const head = git(other, 'rev-parse', 'HEAD');
+  git(other, 'push', '-q', 'origin', `HEAD:refs/heads/${branch}`);
+  const pushes = path.join(scratch('watch2'), 'pushes.log');
+  watchedRemote(bare, pushes);
+  const refsBefore = git(bare, 'for-each-ref');
+  const baseTip = () => baseTipOrNull({ clone, remote: 'origin', base: 'main' });
+  const ask = () => changesOnBase({ clone, remote: 'origin', baseTip: baseTip(), branch, headSha: head });
+  assert.equal(ask(), false, 'the base does not hold the branch yet');
+  fs.writeFileSync(path.join(clone, 'b.txt'), 'new file\n');
+  git(clone, 'add', '-A'); git(clone, 'commit', '-qm', 'squashed'); git(clone, 'push', '-q', 'origin', 'HEAD:refs/heads/main');
+  const afterPush = git(bare, 'for-each-ref'); fs.rmSync(pushes, { force: true });
+  assert.equal(ask(), true, 'a squash of the same changes counts');
+  assert.equal(changesOnBase({ clone, remote: 'origin', baseTip: baseTip(), branch: 'main', headSha: head }), null, 'a name that is not a dalan branch is not read');
+  assert.equal(fs.existsSync(pushes), false, 'the remote received no push');
+  assert.equal(git(bare, 'for-each-ref'), afterPush);
+  assert.notEqual(refsBefore, afterPush);
+});
+
 test('the steward has no way to write to a branch: no push, force, merge, rebase or delete anywhere in its code', () => {
   for (const file of ['steward.mjs', 'steward-git.mjs', 'steward-cli.mjs', 'steward-github.mjs']) {
     const text = fs.readFileSync(new URL(`../src/${file}`, import.meta.url), 'utf8').split('\n').filter(line => !/^\s*\/\//.test(line)).join('\n');

@@ -164,7 +164,7 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     }
     if (result?.published && result.verified_head_sha) {
       // The owner's grant allows the branch and no draft: there is no pull request for the steward to watch or repair.
-      record.settle(key, 'done', JSON.stringify({ url: null, pr: null, branch: result.branch, head: result.verified_head_sha }));
+      record.settle(key, 'done', JSON.stringify({ url: null, pr: null, repo: entry.name, branch: result.branch, base: result.target_base ?? entry.pr_base ?? null, head: result.verified_head_sha }));
       act(id, 'publish', key, `published branch ${result.branch} (no pull request: the grant does not allow a draft)`, 'published');
       return;
     }
@@ -399,6 +399,28 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
           for (const jobId of jobs) await decide(jobId, note);
         });
       }
+    });
+  }
+
+  // ---- 4. Record decisions for branches published without a pull request ----
+  // A grant that allows the branch and no draft leaves no pull request, so sections 2 and 3 never see the job. The same test applies:
+  // `applied` once the base already holds the branch's changes, otherwise nothing. The base tip is the one read for section 3, the
+  // `onbase:` row keeps a "not on the base" answer, and nothing is written to the remote.
+  for (const row of record.byAction('publish').filter(item => item.state === 'done')) {
+    const detail = parse(row.detail), id = row.key.slice('publish:'.length), entry = detail.repo ? repoPolicy(policy, detail.repo) : null;
+    if (detail.url !== null || !detail.branch || !detail.head || !detail.base || !entry?.decide_merged || !(entry.publish || entry.repair)) continue;
+    if (record.get(`decide:${id}`)?.state === 'done') continue;
+    await guard(`${detail.repo}@${detail.branch}`, async () => {
+      const obj = `${detail.repo}@${detail.branch}`, tipKey = `${detail.repo}\0${detail.base}`;
+      if (!baseTips.has(tipKey)) baseTips.set(tipKey, await ops.baseTip(detail.repo, entry, detail.base));
+      const baseTip = baseTips.get(tipKey), checkKey = `onbase:${obj}`, seen = `${baseTip} ${detail.head}`;
+      const onBase = baseTip == null ? null
+        : record.get(checkKey)?.detail === seen ? false : await ops.changesOnBase(detail.repo, entry, { head: detail.branch, headSha: detail.head }, baseTip);
+      if (onBase !== true) {
+        if (onBase === false && !dryRun && record.get(checkKey)?.detail !== seen) write(() => record.note(checkKey, obj, 'onbase_checked', seen));
+        return;
+      }
+      await decide(id, `branch ${detail.branch} has no pull request; its changes are on ${detail.base}`);
     });
   }
 
