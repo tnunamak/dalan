@@ -187,7 +187,7 @@ test('a capped claim is held at run end while its lent command keeps working, un
   assert.deepEqual(swept.held, [requestId]);
   assert.match(f.store.stopUnprovedHold(requestId, f.claim.claim_id).reason, /^run_cap_ended/);
   assert.throws(() => f.take(), /stop_unproved/);
-  assert.throws(() => f.store.abandon(requestId, { actor: 'operator', reason: 'owner accepts overlap' }), /retirement policy is off/);
+  assert.throws(() => f.store.abandon(requestId, { actor: 'operator', reason: 'owner accepts overlap' }), e => e.code === 'disabled' && /retirement_refused/.test(e.message));
   f.store.transaction(() => f.store.resolveStopUnprovedInTransaction(requestId, f.claim.claim_id, 'stop_proved', 'fixture: stop proved'));
   assert.deepEqual([...f.store.sweepStaleLeases()], [requestId]);
   assert.equal(f.current().state, 'abandoned');

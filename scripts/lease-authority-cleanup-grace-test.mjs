@@ -69,7 +69,8 @@ const heldThenReleased=(s,id,c)=>{
   assert.equal(s.get(id).status,'claimed');assert.equal(s.get(id).claim.claim_id,c.claim_id);assert.equal(lane(s),0);
   assert.equal(s.stopUnprovedHold(id,c.claim_id).fence_refused,'native_protocol_job');
   assert.deepEqual([...s.sweepStaleLeases().held],[],'cleanup is idempotent');
-  assert.throws(()=>s.abandon(id,{actor:'operator',reason:'owner accepts overlap'}),/stop_unproved/);
+  // W1 retirement (v3 W1.2): with the policy off, the owner's abandon of a held run is refused with the typed reason, never freed.
+  assert.throws(()=>s.abandon(id,{actor:'operator',reason:'owner accepts overlap'}),e=>e.code==='disabled'&&/retirement_refused/.test(e.message)&&/lane stays charged/.test(e.message));
   s.transaction(()=>s.resolveStopUnprovedInTransaction(id,c.claim_id,'stop_proved','test: stop proved'));
   assert.deepEqual(s.sweepStaleLeases(),[id]);
   const view=s.get(id);
