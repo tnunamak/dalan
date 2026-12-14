@@ -55,6 +55,36 @@ function positionFor(cursor, command) {
   return value;
 }
 
+// Report facts for cancelled jobs only, from one local read snapshot. A bridge-host
+// stop is not evidence that a remote worker or external side effect has stopped.
+function cancelledComputeEvidence(db) {
+  const columns = table => new Set(db.prepare('SELECT name FROM pragma_table_info(?)').all(table).map(row => row.name));
+  const checkColumns = columns('check_jobs');
+  const unknown = { state: 'unverified', scope: 'bridge' };
+  if (!['request_id', 'status', 'stop_verified'].every(name => checkColumns.has(name))) return () => unknown;
+  const checks = db.prepare(`SELECT COUNT(*) AS total, SUM(CASE
+    WHEN status IN ('completed','failed','cancelled') AND stop_verified=1 THEN 0 ELSE 1 END) AS unverified
+    FROM check_jobs WHERE request_id=?`);
+  const receiptColumns = columns('offer_withdraw_receipts'), assignmentColumns = columns('assignments');
+  const withdrawal = ['request_id', 'owner_digest', 'receipt'].every(name => receiptColumns.has(name)) && assignmentColumns.has('owner_hash')
+    ? db.prepare(`SELECT r.receipt FROM offer_withdraw_receipts r JOIN assignments a
+      ON a.request_id=r.request_id AND a.owner_hash=r.owner_digest WHERE r.request_id=?`) : null;
+  return row => {
+    const { total, unverified } = checks.get(row.request_id);
+    if (total > 0) return unverified === 0 ? { state: 'verified_stopped', scope: 'bridge_host' } : unknown;
+    if (row.claimed_at !== null || row.claim_state !== null || !withdrawal) return unknown;
+    let receipt;
+    try { receipt = JSON.parse(withdrawal.get(row.request_id)?.receipt ?? 'null'); } catch { return unknown; }
+    const offer = receipt?.offer_at_decision;
+    if (receipt?.request_id === row.request_id && receipt.status === 'cancelled' && receipt.cancelled === true &&
+        receipt.disposition === 'withdrawn_while_queued' && ['queued','reserved'].includes(offer?.state) &&
+        offer.started_at === null && !Object.hasOwn(offer,'previous_acceptance_at')) {
+      return { state: 'never_started', scope: 'bridge_assignment' };
+    }
+    return unknown;
+  };
+}
+
 export function readPage(file, command, options) {
   if(command === 'admission-accuracy') {
     const db = new DatabaseSync(file, { readOnly: true });
@@ -98,7 +128,7 @@ export function readPage(file, command, options) {
   }
   const db = new DatabaseSync(file, { readOnly: true });
   try {
-    db.exec('PRAGMA busy_timeout=5000');
+    db.exec(command === 'jobs' ? 'PRAGMA busy_timeout=5000; BEGIN' : 'PRAGMA busy_timeout=5000');
     if (command === 'jobs' && options.kind !== undefined) {
       // Unlike the other vocabularies, task_kind is open submission metadata.
       const present = db.prepare('SELECT DISTINCT task_kind FROM assignments WHERE task_kind IS NOT NULL').all();
@@ -115,7 +145,9 @@ export function readPage(file, command, options) {
     const last = page.at(-1);
     const next = more ? Buffer.from(JSON.stringify({ schema_version: READ_API_SCHEMA_VERSION, command,
       ...(command === 'jobs' ? { at: last.created_at, id: last.request_id } : { id: last.id }) })).toString('base64url') : null;
+    const compute = command === 'jobs' && page.some(row => row.status === 'cancelled') ? cancelledComputeEvidence(db) : null;
     const items = command === 'jobs' ? page.map(({ legacy_decision, ...row }) => ({ ...row,
+      ...(row.status === 'cancelled' ? { compute_stop_evidence: compute(row) } : {}),
       task_kind: canonicalMetaValue('task_kind', row.task_kind), source: canonicalMetaValue('source', row.source),
       objective_key: canonicalMetaValue('objective_key', row.objective_key), payload: JSON.parse(row.payload),
       decision: row.decision ?? (legacy_decision === 'accepted' ? 'accepted' : legacy_decision === 'consumed' ? 'not_useful' : null),

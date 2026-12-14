@@ -29,11 +29,15 @@ For work you have explicitly authorized to change repository files, put `executi
 dalan offer --file assignment.json --context-file Evidence.md --worker NAME --execution worker --json
 ```
 
-The same MCP argument shape is `dalan_work_offer({ assignment, worker: "NAME", execution: "worker", local_context_file: "Evidence.md", require_local_context: true })`. Keep the returned request and subagent IDs. Use the same assignment and evidence with the original request ID for an exact replay, or recover it with `dalan_work_recover`. Leave read-only assignments read-only and use `--execution none` for their CLI offers.
+The same MCP argument shape is `dalan_work_offer({ assignment, worker: "NAME", execution: "worker", local_context_file: "Evidence.md", require_local_context: true })`. Keep the returned request and subagent IDs. To recover that work, call `dalan_work_recover` with both IDs rather than offering it again. Leave read-only assignments read-only and use `--execution none` for their CLI offers.
 
 This route supports recovery by ID after a requester exits. Its calls work with ordinary MCP and return while a worker is still picking up the job. If your caller requires native MCP Tasks, set `require_native_tasks` so the offer is refused before any job is created.
 
-For files returned by the worker, use `dalan get REQUEST_ID --json` to obtain the artifact ID and index it for `dalan artifact ARTIFACT_ID --output FILE`. The local MCP server saves the owner receipt after the bridge confirms the job. If the response says `cli_receipt: unavailable`, continue to use the handle and request ID to recover the report.
+The bridge can accept work even when the local CLI receipt cannot be saved. An accepted `dalan offer --json` reply with `cli_receipt: unavailable` keeps exit `0` and includes `receipt_recovery`. Save the confirmed `request_id` and `subagent_id` together. Use `dalan_work_recover` with those exact IDs from the same bridge home and authorized requester. The IDs identify the work; they do not grant access. Do not offer it again.
+
+If the offer reply is `unconfirmed` instead, use its original-ID recovery instructions to check whether it landed. Do not treat it as accepted or submit it again just because the reply was lost. A `declined` or `not_sent` reply does not provide an accepted handle.
+
+For files returned by the worker, use `dalan get REQUEST_ID --json` to obtain and index the artifact ID for `dalan artifact ARTIFACT_ID --output FILE` once a local CLI receipt is available. If it could not be saved, recover the exact work through the authorized handle first.
 
 In a native ACP child, reopen the original child session to recover the job. To request new work from that same subagent, put `Follow-up WORK_ID` on the first line and the new task below it. Use work from that child as the predecessor. Switch to the local MCP tools when you need the local text selector.
 

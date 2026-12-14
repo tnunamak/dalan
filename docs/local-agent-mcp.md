@@ -19,6 +19,7 @@
 | `dalan_result` | Returns the job state and, once finished, the report. Secrets are redacted. Output over 32 KiB is cut at 32 KiB and ends with a note on how to read the rest. | yes |
 | `dalan_questions` | Lists identified questions for a job. Pass `id` (the request_id). Human-only questions require operator action. | yes |
 | `dalan_answer` | Answers a question through the answer journal. Pass `id`, `question_id` and `text`. Exact retries reuse the saved attempt; different text is refused. Cannot answer human-only questions with owner authority alone. | no |
+| `dalan_note` | Adds context to a job you submitted in this bridge home. Pass `request_id` and `text`; the bridge uses the saved owner receipt. A note does not answer a question. If a reply is uncertain, read the job’s notes before trying another write. | no |
 | `dalan_status` | Returns `dalan status --json`. | yes |
 
 Recent jobs searches the 80 latest private local receipts; jobs without a receipt are not listed. The bridge verifies each receipt and never returns an unowned job, a full brief, or a receipt capability. Reading a list does not authorize or perform cancellation.
@@ -90,6 +91,12 @@ Keep `--scope user`. Without it, Claude Code registers the server for the curren
 ### Background delegation in Claude Code
 
 In an interactive terminal on Claude Code 2.1.332 or newer, ask Claude to delegate to your hosted worker using `dalan_delegate`. Keep the MCP runtime on its default v2 settings. The call appears in `/tasks` after submission. Claude Code follows it in the background and starts a turn with the result if the conversation is idle. To cancel, select the task in `/tasks` and press `x`. To recover a task after exiting, resume the same Claude Code session with the same Dalan server name and bridge home. [Claude Code MCP Tasks](https://code.claude.com/docs/en/mcp#mcp-tasks-that-run-on-the-server)
+
+### Optional local resume adapter
+
+The local resume adapter is an opt-in building block, not an enabled MCP feature. Its address is `resume:<harness>:<session-id>`. A bridge must explicitly bind it to its own home and a session it can verify, and the owner must supply a command for that specific harness. Each real harness command must be qualified separately; no commands are built in. An owner wrapper receives the session, prompt and effect ID as separate arguments, using the whole-argument placeholders `{session_id}`, `{prompt}` and `{effect_id}`. Dalan does not run a shell. To confirm acceptance, the wrapper must exit zero and return a JSON receipt on stdout containing `state: "delivered"`, the exact `session_id` and the exact `effect_id`. A zero exit alone is not an acknowledgment.
+
+If the session cannot be verified, its command is missing, or delivery is muted, the work stays available in the inbox. If a send cannot be confirmed, Dalan does not try another wake automatically; recover the original request from the inbox instead. The MCP offer path continues to use inbox delivery until it can carry an explicit opt-in and prove the requesting session binding.
 
 ## After a pairing that stopped part way
 
