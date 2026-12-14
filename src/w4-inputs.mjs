@@ -134,10 +134,13 @@ export function createInputs(store, { limits = INPUT_LIMITS } = {}) {
   const generationOf = artifactId => db.prepare('SELECT generation FROM input_artifact_generations WHERE artifact_id=?').get(artifactId)?.generation ?? 1;
 
   // The sealed artifact this owner may name; a foreign, absent or unsealed artifact is the same refusal.
-  function ownedArtifact(artifactId, ownerHash) {
-    const row = typeof artifactId === 'string' && artifactId.length <= 128 ? db.prepare(`SELECT ar.*, a.owner_hash FROM artifacts ar
+  // Owner scope is the tenant (v3 W4.3 "opaque owner-scoped ID"; v1 is single tenant, Amendment 2), never a job's owner
+  // capability: each job has its own capability, so comparing those would refuse a requester's own earlier upload. A
+  // producer in another tenant and an absent artifact give the same refusal.
+  function ownedArtifact(artifactId, tenant) {
+    const row = typeof artifactId === 'string' && artifactId.length <= 128 ? db.prepare(`SELECT ar.* FROM artifacts ar
       JOIN assignments a ON a.request_id=ar.request_id WHERE ar.id=? AND ar.sealed=1`).get(artifactId) : null;
-    if (!row || row.owner_hash !== ownerHash) fail('input_ref_required', 'The named input is not available to this requester.');
+    if (!row || store.settlement.tenantOf(row.request_id) !== tenant) fail('input_ref_required', 'The named input is not available to this requester.');
     return row;
   }
 
@@ -196,7 +199,7 @@ export function createInputs(store, { limits = INPUT_LIMITS } = {}) {
   function bindLocalAttachment(id, ownerHash, entry, at) {
     const rows = db.prepare("SELECT id FROM artifacts WHERE request_id=? AND kind='local_attachment' AND sealed=1").all(id);
     if (rows.length !== 1) fail('input_ref_required', `Input "${entry.alias}" names this send's local attachment, but none was sealed.`);
-    const r = verifyArtifact({ ...entry, artifact_id: rows[0].id }, ownedArtifact(rows[0].id, ownerHash), { bytes: 0 });
+    const r = verifyArtifact({ ...entry, artifact_id: rows[0].id }, ownedArtifact(rows[0].id, store.settlement.tenantOf(id)), { bytes: 0 });
     insert(id, ownerHash, entry.alias, r, at);
     writeManifest(id, ownerHash, at);
   }
@@ -219,7 +222,7 @@ export function createInputs(store, { limits = INPUT_LIMITS } = {}) {
     for (const entry of declared) {
       if (entry.kind === 'repo_file') insert(id, ownerHash, entry.alias, verifyRepoFile(entry, payload), at);
       else if (entry.kind === 'artifact_file' && entry.from === INPUT_FROM_LOCAL_ATTACHMENT && entry.artifact_id === undefined) deferred.push(entry);
-      else if (entry.kind === 'artifact_file') insert(id, ownerHash, entry.alias, verifyArtifact(entry, ownedArtifact(entry.artifact_id, ownerHash), budget), at);
+      else if (entry.kind === 'artifact_file') insert(id, ownerHash, entry.alias, verifyArtifact(entry, ownedArtifact(entry.artifact_id, store.settlement.admissionTenant()), budget), at);
       else fail('immutable_input_unsupported', `Input "${entry.alias}" has an unsupported kind.`);
     }
     if (deferred.length > 1) fail('input_unverified', 'A send has one local attachment; bind it to one alias.');

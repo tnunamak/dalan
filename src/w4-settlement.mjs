@@ -366,6 +366,16 @@ export function createSettlement(store, options = {}) {
     },
     // A job's original hard deadline (epoch ms), or null when it has no envelope.
     deadlineMs(requestId) { return row(requestId)?.due_ms ?? null; },
+    // The tenant a job belongs to, the owner scope of its sealed outputs (v3 W4.3 "opaque owner-scoped ID"). Its envelope
+    // names it. A job with no envelope (finished before this table existed) is in the one tenant of v1 (Amendment 2).
+    // null for a job that does not exist.
+    tenantOf(requestId) {
+      const e = db.prepare("SELECT tenant FROM settlement_envelopes WHERE kind='job' AND request_id=? ORDER BY seq DESC LIMIT 1").get(requestId);
+      if (e) return e.tenant;
+      return db.prepare('SELECT 1 FROM assignments WHERE request_id=?').get(requestId) ? LOCAL_TENANT : null;
+    },
+    // The tenant a job admitted now is charged to (reserveInTransaction), known before its envelope is written.
+    admissionTenant: () => LOCAL_TENANT,
     // Open jobs with no envelope (made by an older binary, or before this table existed) get one from their original
     // submit time. Existing obligations are never refused or moved by a capacity check.
     backfillInTransaction() {

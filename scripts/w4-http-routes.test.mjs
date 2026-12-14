@@ -80,7 +80,7 @@ export async function startBridge(label) {
     },
     // Read-only view of the bridge database (a second connection; the server keeps writing).
     write(sql, ...args) { const db = new DatabaseSync(dbFile); try { db.exec('PRAGMA busy_timeout=5000'); return db.prepare(sql).run(...args); } finally { db.close(); } },
-    read(sql, ...args) { const db = new DatabaseSync(dbFile, { readOnly: true }); try { return db.prepare(sql).all(...args); } finally { db.close(); } },
+    read(sql, ...args) { const db = new DatabaseSync(dbFile, { readOnly: true }); try { return db.prepare(sql).all(...args).map(r => ({ ...r })); } finally { db.close(); } },
     async submit(extra = {}, owner = randomBytes(32).toString('hex')) {
       const id = `req_${randomUUID()}`;
       const assignment = { schema_version: 1, request_id: id, brief: 'w4 http route fixture', inputs: [], expected_output: 'one report', execution_scope: 'read-only', ...extra };
@@ -296,5 +296,36 @@ test('W4-48 a worker reads inside its claimed job\'s archive input only through 
     // After the operator revokes the input, the read stops with the typed block.
     assert.equal((await b.admin('/inputs', { action: 'revoke', artifact_id: archive.id }, { 'x-operator-key': b.operatorKey })).status, 200);
     assert.match((await read({ ...base, alias: 'bundle' })).error, /input_scope_revoked|no longer granted|revoked/);
+  } finally { await b.stop(); }
+});
+
+test('W4-42 `dalan submit` binds an upload from the requester\'s own earlier job, as the HTTP path does', async () => {
+  const b = await startBridge('cli-inputs');
+  try {
+    const job = (id, extra = {}) => ({ schema_version: 1, request_id: id, brief: 'w4 cli input fixture', inputs: [], expected_output: 'one report', execution_scope: 'read-only', ...extra });
+    const submit = async body => {
+      const file = join(b.home, `${body.request_id}.json`);
+      writeFileSync(file, JSON.stringify(body));
+      return cli(b, 'submit', '--file', file, '--deliver', 'none', '--consumer', 'owner-digest', '--json');
+    };
+    const first = `req_${randomUUID()}`, second = `req_${randomUUID()}`;
+    const made = await submit(job(first));
+    assert.equal(made.code, 0, made.stderr + made.stdout);
+    const art = sealedUpload(b, first);
+    // Each CLI job has its own owner capability; the second job still names the first one's upload.
+    const owners = b.read('SELECT owner_hash FROM assignments WHERE request_id IN (?)', first);
+    assert.equal(owners.length, 1);
+    const sent = await submit(job(second, { brief: 'Read [[input:notes]].', input_files: [inputEntry(art)] }));
+    assert.equal(sent.code, 0, sent.stderr + sent.stdout);
+    assert.notEqual(b.read('SELECT owner_hash FROM assignments WHERE request_id=?', second)[0].owner_hash, owners[0].owner_hash);
+    // The same Store binding as an HTTP submit: a manifest entry and a bound input plan.
+    assert.deepEqual(b.read('SELECT alias,kind,artifact_id FROM job_inputs WHERE request_id=?', second), [{ alias: 'notes', kind: 'artifact_file', artifact_id: art.id }]);
+    assert.equal(b.read('SELECT disposition FROM job_input_bindings WHERE request_id=?', second)[0].disposition, null);
+    // An absent upload is refused before anything is queued.
+    const third = `req_${randomUUID()}`;
+    const refused = await submit(job(third, { brief: 'Read [[input:notes]].', input_files: [{ ...inputEntry(art), artifact_id: 'art_absent0000' }] }));
+    assert.notEqual(refused.code, 0);
+    assert.match(refused.stdout + refused.stderr, /input_ref_required/);
+    assert.deepEqual(b.read('SELECT 1 FROM assignments WHERE request_id=?', third), []);
   } finally { await b.stop(); }
 });
