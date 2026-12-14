@@ -678,13 +678,13 @@ test('an isolated schema-82 fixture adds W2 on reopen without reenqueuing legacy
 
   submit(legacy);
   const original=store.claim(legacy,'fixture-worker','fixture-subject',30,null,'dot','fixture-v82-acquire',1000);
-  assert.equal(marker(),82);
+  assert.equal(marker(),83);
   store.inTransaction(()=>store.db.exec('DROP TABLE w2_inbox_positions; DROP TABLE w2_return_terminal; DROP TABLE w2_return_binding'));
   assert.deepEqual(schema(),[]);
   const before=snapshot();
   // Synthetic saved v82: current fixture with no W2 tables. Not historical runtime bytes.
   reopen();
-  assert.equal(marker(),82);
+  assert.equal(marker(),83);
   assert.deepEqual(schema(),['w2_inbox_positions','w2_return_binding','w2_return_terminal']);
   assert.deepEqual(snapshot(),before,'additive open must not recreate legacy job, claim, event or notification');
   assert.equal(store.get(legacy).claim.claim_id,original.claim_id);
@@ -703,7 +703,7 @@ test('an isolated schema-82 fixture adds W2 on reopen without reenqueuing legacy
   assert.deepEqual(store.readW2Inbox(w2,owner),expected);
   assert.deepEqual(store.continuingEvents(w2,owner,{after:0,limit:30}).w2_return,expected);
   reopen();
-  assert.equal(marker(),82);
+  assert.equal(marker(),83);
   assert.deepEqual(store.readW2Inbox(w2,owner),expected);
   assert.deepEqual(deliveries(),beforeRead,'gap recovery and reopen must not enqueue a delivery');
   assert.equal(store.db.prepare('SELECT count(*) n FROM w2_return_terminal WHERE request_id=?').get(w2).n,0,

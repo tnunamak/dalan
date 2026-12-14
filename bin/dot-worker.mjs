@@ -88,8 +88,8 @@ const FIRST_JOB_URL=docsUrl('docs/manual-setup.md','submit-finish-and-read-the-r
 // --json output keeps `dalan`, so scripts see the same text as before.
 const cli=json?'dalan':cliCommand(process.argv[1]);
 // Every option a command reads. An option it does not know is refused, so a typo is not ignored in silence.
-const SUBMIT_FLAGS=['--stdin','--json','--review','--wait','--dry-run','--queue-anyway','--refuse-defer','--allow-scope-prune','--fix-scope','--background','--caller-waiting','--allow-main','--exclude-sensitive'];
-const SUBMIT_VALUES=['--eligible','--policy','--file','--brief','--worker','--thread','--deliver','--timeout','--execution','--require-capability','--objective-key','--revision','--task-kind','--source','--revises','--follows','--sensitive-scope-override','--defer-if-queued','--producer-thread','--tool','--w2-retain-seconds','--w2-accept-shorter-seconds'];
+const SUBMIT_FLAGS=['--stdin','--json','--review','--wait','--dry-run','--queue-anyway','--refuse-defer','--allow-scope-prune','--fix-scope','--background','--caller-waiting','--allow-main','--exclude-sensitive','--pass-result'];
+const SUBMIT_VALUES=['--eligible','--policy','--file','--brief','--worker','--thread','--deliver','--timeout','--execution','--require-capability','--objective-key','--revision','--task-kind','--source','--revises','--follows','--after','--on-failure','--sensitive-scope-override','--defer-if-queued','--producer-thread','--tool','--w2-retain-seconds','--w2-accept-shorter-seconds'];
 const SUBMIT_OPTIONS=[...SUBMIT_FLAGS,...SUBMIT_VALUES];
 const existingRequestId=/^[-\w]{8,128}$/;
 // A single-dash request ID is positional; double-dash words are still options.
@@ -683,6 +683,12 @@ async function main() {
       const followsGiven=option('--follows')??null;
       if(args.includes('--follows')&&(!followsGiven||followsGiven.startsWith('--'))) throw new Error('--follows requires a finished predecessor request ID');
       if(followsGiven&&(routing||revisesGiven)) throw new Error('--follows cannot be combined with routing or --revises');
+      // --after PRIOR_ID: hold this job until a job from this home ends, then submit it (--pass-result adds that job's result to the brief).
+      const afterGiven=option('--after')??null;
+      if(args.includes('--after')&&(!afterGiven||afterGiven.startsWith('--'))) throw new Error('--after requires the request ID of the job to wait for');
+      if(!afterGiven&&(args.includes('--pass-result')||args.includes('--on-failure'))) throw new Error('--pass-result and --on-failure need --after PRIOR_ID');
+      if(args.includes('--on-failure')&&!['run','cancel'].includes(option('--on-failure'))) throw new Error('--on-failure must be run or cancel');
+      if(afterGiven&&(routing||revisesGiven||followsGiven||['--tool','--allow-main','--dry-run','--eligible','--policy'].some(flag=>args.includes(flag)))) throw new Error('--after cannot be combined with --follows, --revises, routing, --tool, --allow-main or --dry-run');
       const dryRun=args.includes('--dry-run'), queueAnyway=args.includes('--queue-anyway'), refuseDefer=args.includes('--refuse-defer');
       if(dryRun&&queueAnyway) throw new Error('--dry-run stores nothing; it cannot be combined with --queue-anyway');
       if(dryRun&&args.includes('--wait')) throw new Error('--dry-run stores nothing; it cannot be combined with --wait');
@@ -709,7 +715,7 @@ async function main() {
         // A responding bridge is authoritative even if the CLI has no local profile.
         // Before creating an owner receipt, diagnose a disconnected unconfigured home.
         if(!configured&&!(await socketListening(socket)))await request('/status');
-        if(configured||body.inputs.length||routing||revisesGiven||followsGiven)localWorkers=workersFile;
+        if(configured||body.inputs.length||routing||revisesGiven||followsGiven||afterGiven)localWorkers=workersFile;
       }
       if(localWorkers) {
         const policy=loadOwnerWorkers(localWorkers);
@@ -766,7 +772,7 @@ async function main() {
       if(args.includes('--tool')&&toolFiles.some(f=>!f||f.startsWith('--'))) throw new Error('--tool requires the path of a tool definition file');
       const attachTools=toolFiles.map(f=>{ let text; try { text=fs.readFileSync(f,'utf8'); } catch(e) { throw jobFix(`cannot read the tool file ${JSON.stringify(f)}: ${e.code==='ENOENT'?'no such file':e.message}`,'check the path, then run the same dalan submit command again'); } try { return JSON.parse(text); } catch(e) { throw jobFix(`the tool file ${JSON.stringify(f)} is not valid JSON: ${e.message}`,'correct the JSON, then run the same dalan submit command again'); } });
       if(attachTools.length&&!worker) throw jobFix('--tool needs --worker NAME: attached tools belong to one worker','add --worker NAME (the worker that should run the job)');
-      const send=()=>request(dryRun?'/submit-preview':'/submit', 'POST', { ...(attachTools.length?{tools:attachTools}:{}), ...(worker?{worker}:{}), ...(routing?{routing,destination_revisions:destinationRevisions}:{}), delivery, assignment: body, owner_token:saved.token, review, ...(background?{background:true}:{}), ...(callerWaiting?{caller_waiting:true}:{}), meta, ...(revisesId?{revises:{prior_id:revisesId,prior_token:receipt(revisesId).token}}:{}), ...(followsId?{follows:{prior_id:followsId,prior_token:receipt(followsId).token}}:{}), ...(args.includes('--sensitive-scope-override')?{sensitive_scope_override:option('--sensitive-scope-override')}:{}), ...(args.includes('--allow-main')?{allow_main:true}:{}), ...(args.includes('--exclude-sensitive')?{exclude_sensitive:true}:{}), ...(execution?{execution}:{}), ...(requiredCapabilities?{required_capabilities:requiredCapabilities}:{}), ...(dryRun?{dry_run:true}:{...(refuseDefer?{refuse_defer:true}:{}),...(queueAnyway?{queue_anyway:true}:{})}), ...(args.includes('--defer-if-queued')?{defer_queued:Number(option('--defer-if-queued'))}:{}) },args.includes('--allow-main')||attachTools.length?{'x-operator-key':operator()}:{});
+      const send=()=>request(dryRun?'/submit-preview':'/submit', 'POST', { ...(attachTools.length?{tools:attachTools}:{}), ...(worker?{worker}:{}), ...(routing?{routing,destination_revisions:destinationRevisions}:{}), delivery, assignment: body, owner_token:saved.token, review, ...(background?{background:true}:{}), ...(callerWaiting?{caller_waiting:true}:{}), meta, ...(revisesId?{revises:{prior_id:revisesId,prior_token:receipt(revisesId).token}}:{}), ...(followsId?{follows:{prior_id:followsId,prior_token:receipt(followsId).token}}:{}), ...(afterGiven?{after:{prior_id:afterGiven,prior_token:receipt(afterGiven).token,...(args.includes('--pass-result')?{pass_result:true}:{}),...(args.includes('--on-failure')?{on_failure:option('--on-failure')}:{})}}:{}), ...(args.includes('--sensitive-scope-override')?{sensitive_scope_override:option('--sensitive-scope-override')}:{}), ...(args.includes('--allow-main')?{allow_main:true}:{}), ...(args.includes('--exclude-sensitive')?{exclude_sensitive:true}:{}), ...(execution?{execution}:{}), ...(requiredCapabilities?{required_capabilities:requiredCapabilities}:{}), ...(dryRun?{dry_run:true}:{...(refuseDefer?{refuse_defer:true}:{}),...(queueAnyway?{queue_anyway:true}:{})}), ...(args.includes('--defer-if-queued')?{defer_queued:Number(option('--defer-if-queued'))}:{}) },args.includes('--allow-main')||attachTools.length?{'x-operator-key':operator()}:{});
       try {
         try { result=await send(); }
         catch(error) {

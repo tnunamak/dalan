@@ -90,7 +90,7 @@ No columns read by these four callers remain uncovered. Aggregation and result-I
 
 ## Versions and upgrades
 
-**Rollback from schema 82.** Restore a backup taken before the upgrade before starting an older binary. Do not open or relabel the schema-82 database with the older version.
+**Rollback from schema 83.** Restore a backup taken before the upgrade before starting an older binary. Do not open or relabel the schema-83 database with the older version.
 
 **Versions (0.6.0).** Package releases and SQLite schema numbers are
 separate: this package is 0.6.0 and `Store` supports schema 66. The recorded

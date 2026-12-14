@@ -59,6 +59,7 @@ import { createDrainRunner } from './drain-runner.mjs';
 import { renderAssignment, validateSubmissionAsync, canonicalGithubRepo } from './submission-policy.mjs';
 import { compileWorkOrder, reasonsFromError, strongest } from './work-order.mjs';
 import { requesterLocalContextMaxBytes } from './requester-local-context.mjs';
+import { anyHeld, dueFollowups, hasHeldFollowup, heldView, mayRun, notCompleted, priorOutcome, releaseBody, settle, submitAfter } from './held-followups.mjs';
 import { adviceFor, adviceFromVerdict, lifecycleAdvice, ownerAccessError, publicOwnerDenial } from './requester-advice.mjs';
 import { assertNoDeclaredConsumer, unprovenSource } from './consumers.mjs';
 import { preflightPR } from './pr-preflight.mjs';
@@ -673,7 +674,7 @@ function adminOwner(req,idValue) { store.owner(id(idValue),req.headers['x-owner-
 // cannot be attributed to says why in one sentence naming the fix. A foreign
 // owner still gets the generic owner_access_unavailable denial.
 function cancelOwner(req,requestId) {
-  if(!store.hasAssignment(requestId)&&!store.pullQueue.row(requestId))
+  if(!store.hasAssignment(requestId)&&!store.pullQueue.row(requestId)&&!hasHeldFollowup(store.db,requestId))
     throw Object.assign(new Error(`no job "${requestId}" in this bridge home`),{code:'unknown_request'});
   try { adminOwner(req,requestId); }
   catch(e) {
@@ -1142,6 +1143,18 @@ function attachTerminalWaiter(req,res,requestId,timeoutMs,consume) {
   if(req.aborted||res.destroyed)detach();else poll();
 }
 
+// A held follow-up has no assignment to wait on: poll until it is released (then wait on the job), cancelled, or the time is up.
+async function waitHeld(req,res,requestId,timeoutMs,consume) {
+  const end=Date.now()+timeoutMs;
+  for(;;) {
+    const view=heldView(store.db,requestId);
+    if(!view) return attachWaiter(req,res,requestId,Math.max(1000,end-Date.now()),consume);
+    if(view.status==='cancelled') return json(res,200,{status:'cancelled',request_id:requestId,report_summary:null,blocker_text:null,artifact_ids:[],after:view.after,cancelled_reason:view.cancelled_reason});
+    if(Date.now()>=end||sealing()) return json(res,200,{status:'timeout',request_id:requestId,report_summary:null,blocker_text:null,artifact_ids:[],held:true,after:view.after});
+    await new Promise(resolve=>setTimeout(resolve,Math.min(250,Math.max(1,end-Date.now()))));
+    if(req.aborted||res.destroyed) return;
+  }
+}
 async function attachWaiter(req,res,requestId,timeoutMs,consume=true) {
   const immediate=store.get(requestId);
   if(['finished','cancelled'].includes(immediate.status)) return terminalWaitReply(res,requestId,consume);
@@ -2442,6 +2455,16 @@ const adminServer=http.createServer(async(req,res)=>{
     if(operation?.w2Consent===true)assertW2PrivateSubmission(body);
     log({kind:'admin_call',route:url.pathname,method:req.method});
     if(url.pathname==='/submit'&&(url.searchParams.get('dry_run')==='1'||body.dry_run===true)) throw new Error('dry run requires POST /submit-preview; /submit always submits');
+    if(url.pathname==='/submit-preview'&&body.after!==undefined) throw new Error('after is judged when the predecessor ends; --dry-run cannot preview it');
+    if(url.pathname==='/submit'&&body.after!==undefined) {
+      // A predecessor still open: the submit is held and answered here. One that ended: body is rewritten and submitted below.
+      const reply=submitAfter(store,body);
+      if(reply) return json(res,200,reply);
+    } else if(url.pathname==='/submit'&&body.follows===undefined&&typeof body.assignment?.request_id==='string'&&hasHeldFollowup(store.db,body.assignment.request_id)) {
+      // A retry of a held submit by its plain ID: same owner, same answer. The release replay carries follows, so it passes through.
+      store.owner(body.assignment.request_id,body.owner_token);
+      return json(res,200,{...heldView(store.db,body.assignment.request_id),duplicate:true});
+    }
     if((url.pathname==='/submit'||url.pathname==='/submit-preview')&&body.routing!==undefined) {
       if(body.w2_return!==undefined)throw new Error('w2_inbox_only_does_not_support_policy_routing');
       if(body.tools!==undefined) throw new Error('attach_requires_one_worker: a job with attached tools must name its worker (--worker NAME), not a routing policy');
@@ -2749,6 +2772,8 @@ const adminServer=http.createServer(async(req,res)=>{
     }
     if(url.pathname==='/get') {
       const requestId=id(url.searchParams.get('id'));
+      const heldRead=heldView(store.db,requestId);
+      if(heldRead) { adminOwner(req,requestId); return json(res,200,heldRead); }
       if(serveW2InboxProjection({store,requestId,operation,parameters:url.searchParams,
         owner:req.headers['x-owner-capability'],res,json}))return;
       const offerFingerprint=url.searchParams.get('offer_fingerprint');
@@ -2841,6 +2866,7 @@ const adminServer=http.createServer(async(req,res)=>{
       const requestId=id(url.searchParams.get('id')); adminOwner(req,requestId);
       const seconds=Number(url.searchParams.get('timeout')??300);
       if(!Number.isInteger(seconds)||seconds<1||seconds>3600) throw new Error('timeout must be an integer from 1 to 3600 seconds');
+      if(heldView(store.db,requestId)) return await waitHeld(req,res,requestId,seconds*1000,url.searchParams.get('peek')!=='1');
       return await attachWaiter(req,res,requestId,seconds*1000,url.searchParams.get('peek')!=='1');
     }
     // `dalan inbox --mark-read`: record the owner read (the same marker as /get) for each owned request, returning no results.
@@ -3312,6 +3338,41 @@ function maintain() {
     store.retireUnknownSubscriptions();
   } catch(error) { log({kind:'maintenance_error',reason:error.message}); }
 }
+// Release held follow-ups whose predecessor ended: the stored submit goes back through the owner socket's /submit, so it meets the
+// same admission as any submit, under today's policy. A 503 or a socket error is not a verdict: the row stays held and is retried.
+function replaySubmit(body) {
+  return new Promise((resolve,reject)=>{
+    const payload=JSON.stringify(body);
+    const request=http.request({socketPath:socket,method:'POST',path:'/submit',headers:{'content-type':'application/json','content-length':Buffer.byteLength(payload)}},response=>{
+      const chunks=[];response.on('data',c=>chunks.push(c));
+      response.on('end',()=>{let parsed=null;try{parsed=JSON.parse(Buffer.concat(chunks).toString('utf8'));}catch{}resolve({status:response.statusCode,body:parsed});});
+    });
+    request.on('error',reject);request.end(payload);
+  });
+}
+let releasingFollowups=false;
+async function releaseFollowups() {
+  if(releasingFollowups||sealing()||updateWindowOpen()||!anyHeld(store.db)) return;
+  releasingFollowups=true;
+  try {
+    for(const held of dueFollowups(store.db)) {
+      const outcome=priorOutcome(store.db,held.prior_id);
+      if(!mayRun(held,outcome)) { settle(store,held.request_id,'cancelled',notCompleted(held.prior_id,outcome)); log({kind:'followup_cancelled',request_id:held.request_id,reason:'predecessor_not_completed'}); continue; }
+      // An owner cancel between the read of the due rows and now wins.
+      if(heldView(store.db,held.request_id)?.status!=='held') continue;
+      let replay;
+      try { replay=releaseBody(store.db,held,outcome); }
+      catch(error) { settle(store,held.request_id,'cancelled',`release_refused: ${String(error?.message).slice(0,500)}`); continue; }
+      let reply;
+      try { reply=await replaySubmit(replay); }
+      catch(error) { log({kind:'followup_release_deferred',request_id:held.request_id,reason:String(error?.message).slice(0,200)}); return; }
+      if(reply.status===200) { settle(store,held.request_id,'released'); log({kind:'followup_released',request_id:held.request_id,prior_id:held.prior_id}); }
+      else if(reply.status===503) return;
+      else { settle(store,held.request_id,'cancelled',`release_refused: ${String(reply.body?.error??`HTTP ${reply.status}`).slice(0,500)}`); log({kind:'followup_cancelled',request_id:held.request_id,reason:'release_refused'}); }
+    }
+  } catch(error) { log({kind:'followup_release_error',reason:String(error?.message).slice(0,200)}); }
+  finally { releasingFollowups=false; }
+}
 const runDrain=createDrainRunner(drain,log);
 ensureAdminSocketDir(socket);
 try { fs.unlinkSync(socket); } catch(e) { if(e.code!=='ENOENT') throw e; }
@@ -3348,6 +3409,8 @@ if(workspace) {
 setInterval(()=>{if(!sealing()&&t3PostHandler.hasHeld())void trackRestartEffect(()=>t3PostHandler.flushDue()).catch(()=>{});},60000).unref();
 setInterval(maintain,500).unref(); maintain();
 setInterval(runDrain,500).unref(); runDrain();
+// The bridge's own finish and cancel paths are many; one cheap indexed check twice a second catches every ending, and a restart.
+setInterval(()=>void releaseFollowups(),500).unref();
 // A wake held because its parent was interrupted goes back to the queue once the parent runs again (see the T3 destination).
 let releasingHeld=false;
 const releaseHeldWakes=async()=>{
