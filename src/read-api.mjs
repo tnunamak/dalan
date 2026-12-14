@@ -5,6 +5,7 @@ import { defaultPath } from './paths.mjs';
 import { canonicalMetaValue, canonicalKindSql } from './objectives.mjs';
 import { parseWhen } from './inbox.mjs';
 import { lifecycleTypes } from './lifecycle.mjs';
+import { deliveryUnknown, startReceipt } from './delivery-unknown.mjs';
 
 export const READ_API_SCHEMA_VERSION = 1;
 export const READ_API_COMMANDS = ['jobs', 'events', 'admission-accuracy'];
@@ -113,6 +114,9 @@ export function readPage(file, command, options) {
       a.created_at,c.claimed_at,r.created_at AS finished_at,r.outcome,r.summary,r.result,a.payload,
       a.cancelled_at,a.valid_until,a.skipped_at,c.worker AS claim_worker,c.state AS claim_state,
       c.abandoned_at,c.last_claim_activity_at,c.acquisition_id,r.worker AS report_worker,
+      (SELECT n.state FROM notifications n WHERE n.request_id=a.request_id AND n.kind IN ('t3','wait') AND n.body IS NULL ORDER BY n.rowid LIMIT 1) AS notice_state,
+      (SELECT n.uncertain_reason FROM notifications n WHERE n.request_id=a.request_id AND n.kind IN ('t3','wait') AND n.body IS NULL ORDER BY n.rowid LIMIT 1) AS notice_uncertain_reason,
+      (SELECT e.at FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='work_started' AND e.source='live' ORDER BY e.id LIMIT 1) AS work_started_at,
       (SELECT decision FROM decisions d WHERE d.request_id=a.request_id ORDER BY d.id DESC LIMIT 1) AS decision,
       (SELECT type FROM lifecycle_events e WHERE e.request_id=a.request_id AND
         (e.type='accepted' OR e.type='consumed' AND e.reason LIKE 'rejected%') ORDER BY e.id DESC LIMIT 1) AS legacy_decision
@@ -146,7 +150,10 @@ export function readPage(file, command, options) {
     const next = more ? Buffer.from(JSON.stringify({ schema_version: READ_API_SCHEMA_VERSION, command,
       ...(command === 'jobs' ? { at: last.created_at, id: last.request_id } : { id: last.id }) })).toString('base64url') : null;
     const compute = command === 'jobs' && page.some(row => row.status === 'cancelled') ? cancelledComputeEvidence(db) : null;
-    const items = command === 'jobs' ? page.map(({ legacy_decision, ...row }) => ({ ...row,
+    // A result notice that could not be confirmed is listed as an unknown with its reason, never left out or read as "not delivered".
+    const items = command === 'jobs' ? page.map(({ legacy_decision, notice_state, notice_uncertain_reason, work_started_at, ...row }) => ({ ...row,
+      start_receipt: startReceipt(work_started_at),
+      ...(deliveryUnknown(notice_state, notice_uncertain_reason) ? { result_delivery: deliveryUnknown(notice_state, notice_uncertain_reason) } : {}),
       ...(row.status === 'cancelled' ? { compute_stop_evidence: compute(row) } : {}),
       task_kind: canonicalMetaValue('task_kind', row.task_kind), source: canonicalMetaValue('source', row.source),
       objective_key: canonicalMetaValue('objective_key', row.objective_key), payload: JSON.parse(row.payload),

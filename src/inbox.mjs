@@ -17,7 +17,9 @@ export function inboxItem(state) {
   const item=ownerItem(state,v), held=v.held_wake;
   // Additive JSON: independent observations; null means the owner-state source did not supply that fact.
   const evidence=state.status==='finished'?{
-    notice_delivered:typeof v.delivered_t3==='boolean'?v.delivered_t3:null,
+    // A notice that could not be confirmed is unknown, not false: it keeps its reason and the way to recover it.
+    notice_delivered:v.delivered_t3!==true&&v.delivery_unknown?null:typeof v.delivered_t3==='boolean'?v.delivered_t3:null,
+    ...(v.delivered_t3!==true&&v.delivery_unknown?{notice_delivery:v.delivery_unknown}:{}),
     result_consumed:typeof v.consumed==='boolean'?v.consumed:null,
   }:{};
   if(!held) return item?{...item,...evidence}:item;
@@ -116,7 +118,8 @@ export function formatInbox(inbox) {
   const lines=partial?[partial]:[];
   for(const g of inboxGroups) for(const i of inbox.items.filter(x=>x.group===g)) {
     const held=i.wake_held?` [wake held: ${i.wake_held.reason}${i.wake_held.detail?`, ${i.wake_held.detail}`:''}; it sends when the parent runs again]`:'';
-    const delivered=i.group==='finished_unread'&&i.notice_delivered===true?' [notice delivered; result read not observed]':'';
+    const delivered=i.group==='finished_unread'&&i.notice_delivered===true?' [notice delivered; result read not observed]':
+      i.group==='finished_unread'&&i.notice_delivery?` [notice delivery unknown: ${i.notice_delivery.uncertain_reason??'no reason recorded'}; the result is recoverable here]`:'';
     const why=(i.group==='cancelled_unread'?` (${i.reason??'cancelled'})`:i.group==='question'?` ${i.text}`:'')+delivered+held;
     lines.push(terminalSafeLine(`${g}  ${i.request_id}  ${i.worker}  ${i.status}  ${i.updated_at??''}  ${i.title}${why}  -> ${i.next.join(' | ')}`));
   }

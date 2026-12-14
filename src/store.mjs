@@ -6,6 +6,7 @@ import {blockedReportReason,checkBlockedReportReason,checkFinishResult} from './
 import {implementationGuidance,implementationCompletionWarning,repositoryReadJob,REPOSITORY_READ_GUIDANCE,SEALED_PATCH_TURN_BACK,sealedPatchBlockedFinish} from './implementation-patch-guidance.mjs';
 import {starvationSchema} from './worker-starvation.mjs';
 import {collectWorkTiming,summarizeWorkTiming} from './work-timing.mjs';
+import {deliveryUnknown,startReceipt} from './delivery-unknown.mjs';
 import {workerPushStatus} from './worker-push-status.mjs';
 import {attemptRef,continuingEvent,continuingPage,isContinuingEventKind,readContinuingW2Rows,setupContinuingEvents} from './continuing-events.mjs';
 import {migrateWorkRecovery,isRecoveryCheckpoint,saveWorkCheckpoint,projectWorkRecovery} from './work-recovery.mjs';
@@ -4026,7 +4027,7 @@ export class Store {
     const delivery=this.db.prepare('SELECT id,kind,state,attempts,last_error,argv,attempt_started_at,attempt_id,last_reconciled_at,uncertain_reason,terminal_at,terminal_reason FROM notifications WHERE request_id=? ORDER BY created_at').all(id).map(n=>({...n,argv:n.argv?JSON.parse(n.argv):null}));
     // The durable terminal notification (no blocker/question body) is inserted
     // with the report. Its stable ID is not an attempt ID or consumer ACK.
-    const terminalNotice=report&&!this.isProtocolJob(id)?this.db.prepare(`SELECT id,state,attempts,attempt_started_at FROM notifications
+    const terminalNotice=report&&!this.isProtocolJob(id)?this.db.prepare(`SELECT id,state,attempts,attempt_started_at,uncertain_reason FROM notifications
       WHERE request_id=? AND kind IN ('t3','wait') AND body IS NULL ORDER BY rowid LIMIT 1`).get(id):null;
     const requesterAck=terminalNotice&&a.delivery_adapter==='t3'?this.db.prepare(`SELECT acknowledged_at FROM legacy_result_acks
       WHERE request_id=? AND event_id=? AND report_receipt_id=? AND thread_id=? AND environment_id=?`)
@@ -4034,7 +4035,7 @@ export class Store {
     const resultDelivery=terminalNotice?{
       report_receipt_id:report.receipt_id,event_id:terminalNotice.id,accepted_at:report.created_at,
       attempt_state:terminalNotice.attempts>0||terminalNotice.attempt_started_at!==null?'attempt_observed':'not_attempted',
-      delivery_state:terminalNotice.state,acknowledgment:requesterAck?'acknowledged':'not_observed',
+      delivery_state:terminalNotice.state,...deliveryUnknown(terminalNotice.state,terminalNotice.uncertain_reason),acknowledgment:requesterAck?'acknowledged':'not_observed',
       ...(requesterAck?{acknowledged_at:requesterAck.acknowledged_at}:{}),
     }:null;
     const watch=this.db.prepare('SELECT deadline,state,updated_at,notification_id FROM watches WHERE request_id=?').get(id) || null;
@@ -4048,7 +4049,8 @@ export class Store {
         WHERE q.request_id=? AND q.claim_id=? AND q.epoch=? LIMIT 1`).get(id,claimRow.claim_id,claimRow.epoch);
     const events=this.db.prepare(`SELECT request_id,claim_id,epoch,worker,type,at,outcome,source,actor,reason
       FROM lifecycle_events WHERE request_id=? ORDER BY id`).all(id);
-    const timing=summarizeWorkTiming(collectWorkTiming(events),id,a.status);
+    const timingSummary=summarizeWorkTiming(collectWorkTiming(events),id,a.status);
+    const timing={...timingSummary,start_receipt:startReceipt(timingSummary.first_substantive_at)};
     const lifecycle_events=events.map(({type,at,actor,reason})=>({type,at,actor,reason,
       ...(report?.delegated_result&&type.startsWith('check_')?{evidence_scope:HOST_CHECK_EVIDENCE_SCOPE}:{})}));
 
@@ -6298,6 +6300,8 @@ export class Store {
       // The finished result reached the owner's T3 thread: a 't3' notification the bridge sent ('delivered' via finishAttempt) or
       // that the transcript check confirmed ('delivered' via reconciled). A sent-but-uncertain, failed or pending one does not count.
       delivered_t3:!!one("SELECT 1 FROM notifications WHERE request_id=? AND kind='t3' AND state='delivered' LIMIT 1",id),
+      // delivered_t3 false is "not confirmed", not "not delivered": an uncertain notice stays an unknown with its reason.
+      delivery_unknown:(n=>n?deliveryUnknown(n.state,n.uncertain_reason):null)(one("SELECT state,uncertain_reason FROM notifications WHERE request_id=? AND kind='t3' AND state IN ('uncertain','uncertain_terminal') ORDER BY created_at DESC LIMIT 1",id)),
       cancelled_at:a.cancelled_at,cancelled_reason:a.cancelled_reason??null,cancelled_by_owner:cancelActor==='owner',read:a.owner_read_at!==null,
       ...this.failureFields(id),
       unanswered_blocker:lastBlocker&&(lastAnswer===null||lastBlocker.created_at>lastAnswer)?{text:lastBlocker.note,at:lastBlocker.created_at}:null,

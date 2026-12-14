@@ -139,6 +139,7 @@
   "node scripts/narrow-supersede-cap-http-e2e.mjs",
   "node scripts/fault-restore-replay-e2e.mjs",
   "node scripts/delivery-recovery-test.mjs",
+  "node --test scripts/unknown-receipt-surface-test.mjs",
   "node scripts/delivery-recovery-order-test.mjs",
   "node scripts/delivery-fences-test.mjs",
   "node scripts/notify-ledger-crash-test.mjs",
