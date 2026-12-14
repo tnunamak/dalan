@@ -36,6 +36,10 @@ An unfinished claim loses authority at the deadline and returns to the queue on 
 Muse's hosted run cap is 600 seconds. On December 12 at 22:38 and 23:12 UTC, the coordinator hit that cap without recording the end, leaving lanes held for roughly another nine minutes until the silence sweep. This timer does not depend on a final call from the coordinator.
 
 
+## Job format versions
+
+Workers receive assignments the bridge has already accepted, so a worker client does not negotiate the job format. A requester that builds jobs for another Dalan release can read the accepted versions and the `assignment_version_unsupported` refusal in [Versions](local-agent-mcp.md#versions). `GET /status` and the worker-facing server `serverInfo.version` both report the Dalan release.
+
 ## Native CLI worker: Claude Code
 
 **From `dalan try`.** The bridge, the worker `local` and the callback pattern already exist. Register the server, then sign in:

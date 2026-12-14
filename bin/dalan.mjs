@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { unsupportedRuntime } from '../src/runtime-check.mjs';
 import { followTarget, handOver } from '../src/follow-current.mjs';
 import { readDefaultHome } from '../src/default-home.mjs';
+import { contractDiscovery } from '../src/contract-versions.mjs';
 import { resolveHelp } from '../src/cli-help.mjs';
 // These local-only modes must not hand off to an installed program.
 const localReadiness = process.argv[2] === 'doctor' && process.argv.slice(3).includes('--readiness');
@@ -26,8 +27,8 @@ if (followed) handOver(followed);
 else {
 if (!process.env.DALAN_HOME && !['try', 'service', 'setup'].includes(process.argv[2])) { const recorded = readDefaultHome(); if (recorded) process.env.DALAN_HOME = recorded; }
 if (['--version', '-v'].includes(process.argv[2])) {
-  const { version } = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-  process.stdout.write(`${version}\n`);
+  const discovery = contractDiscovery();
+  process.stdout.write(process.argv.slice(3).includes('--json') ? `${JSON.stringify(discovery)}\n` : `${discovery.version}\n`);
   process.exit(0);
 }
 // Before any import that needs Node 24 (node:sqlite): an unsupported Node or platform gets one line, not a stack trace.

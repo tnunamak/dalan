@@ -28,6 +28,17 @@ The job tools run the matching `dalan` command with `--json`, so receipts, assig
 
 On the CLI, use `dalan submit --follows REQUEST_ID` for the same link. It cannot be combined with `--eligible`, `--policy`, or `--revises`.
 
+## Versions
+
+An assignment (the job you submit) carries `schema_version`. This bridge accepts the versions in `supported_assignment_versions`; today that is `[1]`. Read the list before you submit, from any of these:
+
+- the `dalan_status` tool, or `dalan status --json`, or `GET /status` on the admin socket: `supported_assignment_versions` and `version` (the Dalan release);
+- `dalan --version --json`: `{"supported_assignment_versions":[1],"version":"..."}`.
+
+If you send another version, the bridge refuses the job, queues nothing and returns code `assignment_version_unsupported` with `supported_versions`, `sent_version`, `dalan_version` and a `fix`. For a version older than the bridge accepts, or a missing one, the fix is to send a supported version. For a newer version, the fix is to update the bridge with `dalan update`, or to send a supported version. The refusal is HTTP 400 on `/submit` and the policy submit route, and an error result on `dalan_work_offer`, `dalan_work_follow`, `dalan_work_correct` and `dalan_submit`. A client should branch on `code`, not on the message text.
+
+This version is Dalan's job format. It is not the MCP protocol version, which the MCP `initialize` handshake negotiates on its own.
+
 ## Continuing work
 
 Use `dalan_work_offer` to get durable work IDs, `dalan_work_recover` to reconnect, and `dalan_work_artifact` to read a sealed artifact. Use `dalan_work_follow` or `dalan_work_correct` for the next job on that handle, and `dalan_work_questions` and `dalan_work_answer` for clarifications. `dalan_work_withdraw` withdraws only work that has not been accepted.

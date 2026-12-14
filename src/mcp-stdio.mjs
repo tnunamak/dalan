@@ -29,13 +29,14 @@ import { serviceHomeFor } from './default-home.mjs';
 import { ownerToken, readOrCreateSecret, workOfferFingerprint } from './owner-capability.mjs';
 import { captureRequesterLocalContext, requesterAdvertisedContextLimit, withRequesterLocalContext } from './requester-local-context.mjs';
 import { isLiteralScopePath, sensitivePolicyPaths, submissionLimits } from './submission-policy.mjs';
+import { SUPPORTED_ASSIGNMENT_VERSIONS, assignmentVersionRefusal, isSupportedAssignmentVersion } from './contract-versions.mjs';
 import { createTaskRoute, TaskError, TASKS_CAPABILITIES, TASKS_EXTENSION } from './mcp-tasks.mjs';
 
 const MODERN_VERSION = '2026-07-28';
 const VERSION_META = 'io.modelcontextprotocol/protocolVersion';
 const CLIENT_CAPABILITIES = 'io.modelcontextprotocol/clientCapabilities';
 const SERVER_INFO = { name: 'dalan-mcp', version: '1' };
-const INSTRUCTIONS = 'Local requester tools for a Dalan bridge: dalan_submit queues a job, dalan_wait waits for it; on a waiting question call dalan_questions, dalan_answer, then dalan_wait again. dalan_result reads the report, dalan_status shows the bridge. For reconnectable ordinary work, start with dalan_work_offer and save the two returned IDs.';
+const INSTRUCTIONS = 'Local requester tools for a Dalan bridge: dalan_submit queues a job, dalan_wait waits for it; on a waiting question call dalan_questions, dalan_answer, then dalan_wait again. dalan_result reads the report, dalan_status shows the bridge and the job format versions it accepts (supported_assignment_versions). For reconnectable ordinary work, start with dalan_work_offer and save the two returned IDs.';
 const isRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 export const PROTOCOL_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 export const RESULT_CAP_BYTES = 32 * 1024;
@@ -171,7 +172,7 @@ const continuingAssignment = {
   required:['request_id','schema_version','inputs','expected_output','execution_scope'],
   properties:{
     ...submitProperties.assignment.properties,
-    schema_version:{type:'integer',const:1},
+    schema_version:{type:'integer',enum:[...SUPPORTED_ASSIGNMENT_VERSIONS],description:'The job format version. Read supported_assignment_versions from dalan_status.'},
     expected_output:{type:'string'},
     execution_scope:{type:'string',enum:workExecutionScopes,description:'Choose read-only or implementation as authorized. This is separate from the optional execution capability.'},
     objective:{type:'string'},stop_rule:{type:'string'},
@@ -580,7 +581,7 @@ export function workOfferRepositoryRefusal(args) {
 }
 
 export function createRequesterWorkRoute({call, credential, homeCredential, capture, remember, complete=completeRequest}) {
-  const unavailable=(code,message)=>({kind:'work_error',code,message});
+  const unavailable=(code,message,detail)=>({kind:'work_error',code,message,...(detail?{detail}:{})});
   const esc=encodeURIComponent;
   function receiptStatus(id,token) {
     if(!remember)return {};
@@ -649,10 +650,15 @@ export function createRequesterWorkRoute({call, credential, homeCredential, capt
       if(a&&(a.protocol!==undefined||a.routing!==undefined)) throw fail('continuing work requires an ordinary assignment');
       if(name==='dalan_work_offer'||name==='dalan_work_follow'||correcting){
         if(!a)throw unavailable('invalid_work_assignment','Supply the complete authorized assignment.');
+        // A missing version is listed with the other missing fields below; a wrong one gets the typed refusal.
+        if(a.schema_version!==undefined&&!isSupportedAssignmentVersion(a.schema_version)) {
+          const { code, error, fix, ...detail } = assignmentVersionRefusal(a.schema_version);
+          throw unavailable(code, `${error}. ${fix} No request was submitted.`, detail);
+        }
         const nonblank=v=>typeof v==='string'&&v.trim().length>0;
         const structured=a.objective!==undefined||a.stop_rule!==undefined;
         const invalid=[
-          a.schema_version!==1&&'schema_version (must be 1)',
+          a.schema_version===undefined&&`schema_version (must be one of ${SUPPORTED_ASSIGNMENT_VERSIONS.join(', ')})`,
           !Array.isArray(a.inputs)&&'inputs (use [] when no repo is selected)',
           typeof a.expected_output!=='string'&&'expected_output (a string)',
           !workExecutionScopes.includes(a.execution_scope)&&'execution_scope (choose read-only or implementation explicitly)',
@@ -821,7 +827,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential, capt
         ?{subagent_id:pendingOffer.subagent_id,request_id:pendingOffer.request_id,
           recovery:{tool:'dalan_work_recover',arguments:pendingOffer}}:{};
       if(e?.kind==='work_error'){
-        const fields={code:e.code,error:e.message,request_certainty:mutationSent?'unconfirmed':'not_sent',selected_worker:null,
+        const fields={code:e.code,error:e.message,...(e.detail??{}),request_certainty:mutationSent?'unconfirmed':'not_sent',selected_worker:null,
           ...(mutationSent?{requester_advice:requesterErrorFields(null,{mutationSent}).requester_advice}:{})};
         return asResult({isError:true,value:{...fields,...recoveryFor(fields)}});
       }
