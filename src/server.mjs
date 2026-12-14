@@ -260,14 +260,11 @@ const workerIdleSourceKey=workerIdle?randomBytes(32):null;
 // legacy installations retain their pre-relationship behavior until explicitly enrolled.
 if(!legacyProfile) for(const worker of workers.workers.keys()) ensureWorkerRelationship(store.db,worker);
 // A queued job for a removed worker settles at boot. A job that cannot settle stays queued and is reported, never a boot failure.
-let bootRevokedHeld=[];
+// The request log is created further down, so this block only records the outcome; it is logged once `log` exists.
+let bootRevokedSettled=[], bootRevokedHeld=[];
 if(!legacyProfile) {
-  try {
-    const {settled,held}=store.settleRevokedWorkerJobsReport({keep:[...workers.workers.keys()]});
-    if(settled.length) log({kind:'worker_authority_revoked',count:settled.length,request_ids:settled.slice(0,20)});
-    bootRevokedHeld=held;
-  } catch(error) { bootRevokedHeld=[{request_id:null,worker:null,error:String(error?.message??error).slice(0,300)}]; }
-  for(const item of bootRevokedHeld) log({kind:'worker_authority_revoked_held',...item});
+  try { ({settled:bootRevokedSettled,held:bootRevokedHeld}=store.settleRevokedWorkerJobsReport({keep:[...workers.workers.keys()]})); }
+  catch(error) { bootRevokedHeld=[{request_id:null,worker:null,error:String(error?.message??error).slice(0,300)}]; }
 }
 const ackLedger=new AckLedger(path.join(dataDir,'delivery-acks.db'));
 const notifyLedger=new NotifyLedger(path.join(dataDir,'notify-sent.db'));
@@ -305,6 +302,8 @@ const ownerNotices=ownerAttention({db:store.db,threadId:redeliveryLimits.ownerTh
   // callT3 resolves only on the thread command's own ok:true reply (it throws on a non-zero exit or ok:false), so a resolved
   // send is the thread service's acceptance of the message; its data has no state field of its own.
   send:async({threadId,message,mode})=>({accepted:true,data:await ownerT3.callT3(ownerT3.threadSendArgs({thread:threadId,if_busy:mode}),message)})});
+if(bootRevokedSettled.length) log({kind:'worker_authority_revoked',count:bootRevokedSettled.length,request_ids:bootRevokedSettled.slice(0,20)});
+for(const item of bootRevokedHeld) log({kind:'worker_authority_revoked_held',...item});
 if(bootRevokedHeld.length) {
   const lines=bootRevokedHeld.map(h=>`${h.request_id??'(scan)'}${h.worker?` (worker ${h.worker})`:''}: ${h.error}`);
   void ownerNotices.alert('Dalan attention',`${bootRevokedHeld.length} queued job(s) for a removed worker could not be settled at startup and stay queued. No worker can claim them. Cancel each with \`dalan cancel <id>\`:\n${lines.join('\n')}`,
