@@ -72,6 +72,7 @@ import { createLentEnvironments, LentError } from './lent-env.mjs';
 import { createLentSource, createMirrorProvider } from './lent-source.mjs';
 import { createLentRuns } from './lent-run.mjs';
 import { attachedReferenceNames, createLentTools } from './lent-tools.mjs';
+import { createSavedTools } from './saved-tools.mjs';
 import { createPinOfferReadiness } from './pin-offer-readiness.mjs';
 import { authConfig, assertPublicRouteAuth, isLoopbackBindHost, protectedResource, challenge, verifyBearer, needScope } from './auth.mjs';
 import { beginMcpOutcome, recordMcpResponse, pathShape, uaToken } from './mcp-outcome.mjs';
@@ -340,6 +341,7 @@ const lentClaimSource=({requestId,claimId,worker})=>{
   const {patch}=workspace.diff(ctx.dir,ctx.input.base_sha);
   return {repo:ctx.input.github_repo,request_id:requestId,claim_id:claimId,epoch:claim.epoch,base_sha:ctx.input.base_sha,patch,mirror:ctx.mirror};
 };
+const savedTools=createSavedTools({configDir});
 const lentTools=createLentTools({store,lent:lentRuns,environments:lentEnvironments,source:lentSource,claimSource:lentClaimSource,now:()=>Date.now()});
 const toolRegistry=createToolRegistry({store,now:()=>store.nowMs(),handlers:{
   ...lentTools.handlers,
@@ -2444,7 +2446,7 @@ const adminServer=http.createServer(async(req,res)=>{
     if(url.pathname==='/submit'&&(url.searchParams.get('dry_run')==='1'||body.dry_run===true)) throw new Error('dry run requires POST /submit-preview; /submit always submits');
     if((url.pathname==='/submit'||url.pathname==='/submit-preview')&&body.routing!==undefined) {
       if(body.w2_return!==undefined)throw new Error('w2_inbox_only_does_not_support_policy_routing');
-      if(body.tools!==undefined) throw new Error('attach_requires_one_worker: a job with attached tools must name its worker (--worker NAME), not a routing policy');
+      if(body.tools!==undefined||body.tool_names!==undefined) throw new Error('attach_requires_one_worker: a job with attached tools must name its worker (--worker NAME), not a routing policy');
       if(body.subagent_id!==undefined||req.headers['x-subagent-owner-capability']!==undefined) throw new Error('subagent_unavailable');
       return json(res,200,await submitPolicy(body,req,url.pathname==='/submit-preview'));
     }
@@ -2569,9 +2571,11 @@ const adminServer=http.createServer(async(req,res)=>{
       assertRepoAllowed(storedTarget??target??'dot',payload);
       // Attached command tools: only a requester holding the owner key may attach, and every refusal comes before anything is stored.
       let attachPrepared=null;
-      if(body.tools!==undefined) {
-        try { adminOperator(req); } catch { throw new Error('attach_requires_owner: attaching tools to a job needs the owner key (run dalan submit from the owner account on this computer)'); }
-        try { attachPrepared=await lentTools.prepareAttach(toolRegistry,body.tools,{requestId:payload.request_id,worker:storedTarget??target??'dot',exists:retry}); }
+      if(body.tools!==undefined||body.tool_names!==undefined) {
+        // Inline definitions need the owner key. A saved name needs none: the owner saving the tool on this computer was the grant.
+        if(body.tools!==undefined) { try { adminOperator(req); } catch { throw new Error('attach_requires_owner: attaching an inline tool definition to a job needs the owner key (run dalan submit from the owner account on this computer, or ask the owner to save the tool with dalan tool save --file PATH and attach it by name with --use-tool NAME)'); } }
+        const attachSpecs=[...(body.tools??[]),...(body.tool_names!==undefined?savedTools.resolve(body.tool_names):[])];
+        try { attachPrepared=await lentTools.prepareAttach(toolRegistry,attachSpecs,{requestId:payload.request_id,worker:storedTarget??target??'dot',exists:retry}); }
         catch(error) { if(error instanceof LentError||error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
       }
       const admittedNonRepoNames=attachedReferenceNames(attachPrepared,payload.request_id);
@@ -2889,6 +2893,15 @@ const adminServer=http.createServer(async(req,res)=>{
       } catch(error) { if(error instanceof LentError||error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
     }
     if(url.pathname==='/tools'&&req.method==='GET') { adminOperator(req); return json(res,200,{tools:toolRegistry.list()}); }
+    if(url.pathname==='/tools/saved'&&req.method==='GET') { adminOperator(req); return json(res,200,savedTools.list()); }
+    if(url.pathname==='/tools/save'&&req.method==='POST') {
+      adminOperator(req);
+      // The same validation a per-job --tool definition gets, before anything is written.
+      try { await lentTools.prepareAttach(toolRegistry,[body.spec],{requestId:'saved-tool-validation',worker:'saved'}); }
+      catch(error) { if(error instanceof LentError||error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
+      return json(res,200,savedTools.save(body.spec));
+    }
+    if(url.pathname==='/tools/unsave'&&req.method==='POST') { adminOperator(req); return json(res,200,savedTools.unsave(body.name)); }
     if(url.pathname.startsWith('/tools/')&&req.method==='POST') {
       adminOperator(req);
       try {

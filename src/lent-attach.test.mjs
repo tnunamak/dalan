@@ -10,6 +10,7 @@ import { spawn, execFile, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { createSystemd } from './lent-run.mjs';
 import { portFromListeningBanner } from './test-support/port.mjs';
+import { createSavedTools } from './saved-tools.mjs';
 
 const root = path.resolve(new URL('..', import.meta.url).pathname);
 const tempRoot = path.join(os.homedir(), '.tmp');
@@ -123,6 +124,38 @@ test('attach is refused with a named reason, and nothing is stored', { skip }, a
   } finally { await s.stop(); }
 });
 
+test('a saved tool attaches by name without the owner key; unknown names and inline tools are still refused', { skip }, async () => {
+  const s = await startServer();
+  try {
+    const file = path.join(s.home, 'tool.json');
+    fs.writeFileSync(file, JSON.stringify(tool({ handler: { ...tool().handler, environment: 'ghost' } })));
+    await assert.rejects(s.dalan(['tool', 'save', '--file', file]), /environment_unknown/, 'save uses the same validation as --tool');
+    assert.deepEqual(JSON.parse(await s.dalan(['tool', 'saved', '--json'])).tools, []);
+    fs.writeFileSync(file, JSON.stringify(tool()));
+    await s.dalan(['tool', 'save', '--file', file]);
+    assert.deepEqual(JSON.parse(await s.dalan(['tool', 'saved', '--json'])).tools.map(t => t.name), ['print_receipt']);
+    const stored = path.join(s.home, '.config/dot-bridge/dalan/tools/print_receipt.json');
+    assert.equal(fs.statSync(stored).mode & 0o777, 0o600);
+    const assignment = () => ({ schema_version: 1, request_id: `req_${randomUUID()}`, brief: 'x', inputs: [], expected_output: 'x', execution_scope: 'read-only' });
+    const base = () => ({ worker: 'dot', delivery: 'none', owner_token: 'a'.repeat(64), assignment: assignment() });
+    // No owner key: a saved name attaches, an unknown name and an inline definition do not.
+    const ok = await postAdmin(s.adminSocket(), '/submit', { ...base(), tool_names: ['print_receipt'] });
+    assert.equal(ok.status, 200, ok.text);
+    assert.deepEqual(JSON.parse(ok.text).attached_tools ?? ['print_receipt'], ['print_receipt']);
+    assert.match((await postAdmin(s.adminSocket(), '/submit', { ...base(), tool_names: ['nope'] })).text, /saved_tool_unknown: nope; saved tools: print_receipt/);
+    const inline = await postAdmin(s.adminSocket(), '/submit', { ...base(), tools: [tool({ name: 'other_tool' })] });
+    assert.match(inline.text, /attach_requires_owner/);
+    assert.match((await postAdmin(s.adminSocket(), '/submit', { ...base(), tool_names: ['print_receipt'], routing: { policy: 'x' } })).text, /attach_requires_one_worker/);
+    // The CLI sends the name; the worker must be named.
+    await assert.rejects(s.dalan(['submit', '--brief', 'x', '--use-tool', 'print_receipt']), /--worker/);
+    fs.chmodSync(stored, 0o644);
+    assert.match((await postAdmin(s.adminSocket(), '/submit', { ...base(), tool_names: ['print_receipt'] })).text, /saved_tool_unavailable: print_receipt/);
+    fs.chmodSync(stored, 0o600);
+    await s.dalan(['tool', 'unsave', 'print_receipt']);
+    assert.deepEqual(JSON.parse(await s.dalan(['tool', 'saved', '--json'])).tools, []);
+  } finally { await s.stop(); }
+});
+
 test('submit --tool attaches a read-only archive snapshot without starting a run', async () => {
   const s = await startServer();
   try {
@@ -192,4 +225,49 @@ test('tool add accepts an authenticated declaration but cannot run its command',
     ownerList = JSON.parse(await s.dalan(['tool', 'list', '--json'])).tools;
     assert(!JSON.stringify(ownerList.find(tool => tool.name === name)).includes('not-a-fixture-executable'));
   } finally { await s.stop(); }
+});
+
+// Saved-tool file rules (no systemd needed).
+
+const savedSpec = (name = 'print_receipt') => ({ name, description: 'Prints a receipt.', class: 'write', inputSchema: { type: 'object' }, handler: { kind: 'command' } });
+const fixture = () => { const configDir = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'dalan-saved-')); return { configDir, saved: createSavedTools({ configDir }) }; };
+
+test('saved tools: save writes an owner-only file in an owner-only directory, atomically', () => {
+  const { configDir, saved } = fixture();
+  try {
+    saved.save(savedSpec());
+    assert.equal(fs.statSync(saved.dir).mode & 0o777, 0o700);
+    assert.equal(fs.statSync(path.join(saved.dir, 'print_receipt.json')).mode & 0o777, 0o600);
+    assert.deepEqual(fs.readdirSync(saved.dir), ['print_receipt.json'], 'no temp file is left behind');
+    assert.deepEqual(saved.list().tools, [{ name: 'print_receipt', class: 'write', description: 'Prints a receipt.' }]);
+    assert.equal(saved.resolve(['print_receipt'])[0].name, 'print_receipt');
+  } finally { fs.rmSync(configDir, { recursive: true, force: true }); }
+});
+
+test('saved tools: unsave removes the file; unknown names list what is saved', () => {
+  const { configDir, saved } = fixture();
+  try {
+    saved.save(savedSpec('a_tool')); saved.save(savedSpec('b_tool'));
+    assert.throws(() => saved.resolve(['nope']), /saved_tool_unknown: nope; saved tools: a_tool, b_tool/);
+    assert.deepEqual(saved.unsave('a_tool'), { name: 'a_tool', removed: true });
+    assert.throws(() => saved.unsave('a_tool'), /saved_tool_unknown: a_tool; saved tools: b_tool/);
+  } finally { fs.rmSync(configDir, { recursive: true, force: true }); }
+});
+
+test('saved tools: a symlink, group-readable file or bad name is refused', () => {
+  const { configDir, saved } = fixture();
+  try {
+    saved.save(savedSpec());
+    fs.chmodSync(path.join(saved.dir, 'print_receipt.json'), 0o644);
+    assert.throws(() => saved.resolve(['print_receipt']), /saved_tool_unavailable: print_receipt; save it with dalan tool save --file PATH on the bridge computer/);
+    fs.rmSync(path.join(saved.dir, 'print_receipt.json'));
+    const outside = path.join(configDir, 'outside.json'); fs.writeFileSync(outside, JSON.stringify(savedSpec()), { mode: 0o600 });
+    fs.symlinkSync(outside, path.join(saved.dir, 'print_receipt.json'));
+    assert.throws(() => saved.resolve(['print_receipt']), /saved_tool_unavailable/);
+    assert.throws(() => saved.save(savedSpec()), /symlink/);
+    assert.throws(() => saved.save(savedSpec('Bad-Name')), /saved_tool_invalid/);
+    assert.throws(() => saved.resolve(['../x']), /saved_tool_invalid/);
+    assert.throws(() => saved.resolve([]), /1 to 8/);
+    assert.throws(() => saved.resolve(Array.from({ length: 9 }, (_, i) => `t${i}`)), /1 to 8/);
+  } finally { fs.rmSync(configDir, { recursive: true, force: true }); }
 });

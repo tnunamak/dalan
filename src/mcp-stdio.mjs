@@ -69,6 +69,7 @@ export const TOOLS = [
     description: 'Queue a bounded job for a Dalan worker (same checks as `dalan submit`). Returns the request_id and the bridge verdict. A clarify or reject verdict comes back as an error result with the reasons; fix the assignment and submit again. Resubmitting the same assignment is safe.',
     inputSchema: { type: 'object', additionalProperties: false, required: ['assignment'], properties: {
       ...submitProperties,
+      tools: { type: 'array', minItems: 1, maxItems: 8, items: { type: 'string', pattern: '^[a-z][a-z0-9_]{0,63}$' }, description: 'Names of tools the owner saved with dalan tool save; requires worker. List them with dalan_tools.' },
       follows: { ...existingRequestId, description: 'A finished predecessor this bridge home owns. Its result is not copied.' },
       dry_run: { type: 'boolean', description: 'Check the assignment and store nothing.' },
       queue_anyway: { type: 'boolean', description: 'Queue even when the bridge would defer or warn.' },
@@ -141,6 +142,10 @@ export const TOOLS = [
       text: { type: 'string', minLength: 1, maxLength: submissionLimits.note,
         description: `Nonblank note, at most ${submissionLimits.note} UTF-8 bytes. Text beginning with a dash is not supported by the CLI.` } } },
     annotations: { title: 'Add an owner note to a job', readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false } },
+  { name: 'dalan_tools', title: 'List saved host tools',
+    description: 'List the host tools the owner saved with `dalan tool save` (`dalan tool saved --json`): name, class and description. Attach one to a job by passing its name in dalan_submit tools.',
+    inputSchema: { type: 'object', additionalProperties: false, properties: {} },
+    annotations: { title: 'List saved host tools', readOnlyHint: true, openWorldHint: false } },
   { name: 'dalan_status', title: 'Bridge status',
     description: 'Show the bridge status (`dalan status --json`): queue, workers and health.',
     inputSchema: { type: 'object', additionalProperties: false, properties: {} },
@@ -395,6 +400,7 @@ async function submit(rawArgs, extraFlags = [], {forecast = false} = {}) {
   const assignment = normalizedAssignment(args);
   const flags = [...extraFlags, ...(forecast ? ['--dry-run'] : [])];
   if (args.worker) flags.push('--worker', args.worker);
+  for (const name of args.tools ?? []) flags.push('--use-tool', name);
   if (args.execution) flags.push('--execution', args.execution);
   if (args.priority_class === 'background') flags.push('--background');
   if (args.requirements?.length) flags.push('--require-capability', args.requirements.join(','));
@@ -498,6 +504,11 @@ const handlers = {
         error: 'The note reply did not identify the requested job. Read its notes before trying another write.' } });
     }
     return asResult({ value: pick(value, ['request_id', 'id', 'at']) });
+  },
+  async dalan_tools() {
+    const run = await runCli(['tool', 'saved']);
+    const value = run.code === 0 ? parseJson(run.stdout) : undefined;
+    return value !== undefined ? asResult({ value }) : asResult(cliError(run, 'tool saved'));
   },
   async dalan_status() {
     const run = await runCli(['status']);

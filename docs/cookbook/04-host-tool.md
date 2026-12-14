@@ -51,6 +51,10 @@ dalan run cancel RUN_ID        # stop a run (SIGTERM, then SIGKILL after 10 seco
 dalan run purge                # delete logs and files of finished runs (manifests stay)
 ```
 
+## Let any agent attach it by name
+
+`--tool FILE` needs your owner key. To let another agent (or an MCP client with no shell) use the same tool, save it once on this computer: `dalan tool save --file FILE`. List what is saved with `dalan tool saved`. Then submit with `dalan submit --worker NAME --use-tool TOOL_NAME ...`, or call `dalan_tools` and `dalan_submit` with `worker` and `tools: ["TOOL_NAME"]`. Remove it with `dalan tool unsave TOOL_NAME`. Other requesters who send an inline definition still get `attach_requires_owner`.
+
 ## Standing tools instead of per-job attachments
 
 To register a tool in the owner-side registry rather than attaching it to one job, use `dalan tool add --file FILE`, then `dalan tool grant NAME WORKER` and `dalan tool list`; withdraw with `dalan tool revoke` and `dalan tool remove`. A worker sees and calls only granted tools, through `list_tools` and `call_tool_read` / `call_tool_write`. The registry guide, including the `t3_post` handler example, is in [docs/worker-clients.md](../worker-clients.md#operator-registered-tools).

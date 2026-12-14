@@ -9,7 +9,7 @@ import {recentJobCliOptions, recentOwnedJobs, recentReceiptProofs, recentJobsPar
 import {EventEmitter} from 'node:events';
 import {syncBuiltinESMExports} from 'node:module';
 import {test} from 'node:test';
-import {cliError,handleFrame} from './mcp-stdio.mjs';
+import {TOOLS,cliError,handleFrame} from './mcp-stdio.mjs';
 import {adminRequestContext,requesterTransportFields} from './requester-advice.mjs';
 
 function startWait(t,{seconds=1,signal}={}) {
@@ -266,4 +266,37 @@ test('the local requester jobs tool invokes the receipt-scoped CLI, and recovery
   assert.match(JSON.stringify(bad), /dalan_jobs.*dalan_result/);
   const badRequest=await frame('dalan_result',{request_id:'bad'});
   assert.match(JSON.stringify(badRequest), /dalan_jobs/);
+});
+
+function recordSpawns(t,replies) {
+  const calls=[], spawn=childProcess.spawn;
+  childProcess.spawn=(_file,args)=>{
+    const child=new EventEmitter();
+    child.stdin=Object.assign(new EventEmitter(),{end:input=>{child.input=input;},write(){}});
+    child.stdout=new EventEmitter();child.stderr=new EventEmitter();child.kill=()=>true;
+    calls.push({args:args.slice(1),child});
+    setImmediate(()=>{child.stdout.emit('data',JSON.stringify(replies(args.slice(1)))+'\n');child.emit('close',0,null);});
+    return child;
+  };
+  syncBuiltinESMExports();
+  t.after(()=>{childProcess.spawn=spawn;syncBuiltinESMExports();});
+  return calls;
+}
+
+test('dalan_submit forwards saved tool names as --use-tool flags and dalan_tools lists them', async t => {
+  const calls=recordSpawns(t,args=>args[0]==='tool'?{tools:[{name:'print_receipt',class:'write',description:'Prints a receipt.'}]}:{request_id:'req_saved_tool_1',verdict:'admissible'});
+  const frame=(name,arguments_)=>handleFrame({jsonrpc:'2.0',id:7,method:'tools/call',params:{name,arguments:arguments_}});
+  const listed=await frame('dalan_tools',{});
+  assert.deepEqual(calls[0].args,['tool','saved','--json']);
+  assert.equal(listed.result.structuredContent.tools[0].name,'print_receipt');
+  const assignment={schema_version:1,request_id:'req_saved_tool_1',brief:'x',inputs:[],expected_output:'x',execution_scope:'read-only'};
+  await frame('dalan_submit',{assignment,worker:'dot',tools:['print_receipt','other_tool'],execution:'none'});
+  const submit=calls.find(c=>c.args[0]==='submit');
+  assert.ok(submit,'submit CLI was run');
+  const flags=submit.args, at=flags.indexOf('--use-tool');
+  assert.deepEqual([flags[at],flags[at+1],flags[at+2],flags[at+3]],['--use-tool','print_receipt','--use-tool','other_tool']);
+  assert.ok(flags.includes('--worker'));
+  const schema=TOOLS.find(tool=>tool.name==='dalan_submit').inputSchema.properties.tools;
+  assert.equal(schema.maxItems,8);
+  assert.equal(new RegExp(schema.items.pattern).test('Bad Name'),false);
 });
