@@ -1,5 +1,10 @@
-// Choose a durable public route for a subsequent bridge start, and drive any setup Gozar offers.
+// Choose a durable public route for a subsequent bridge start, drive any setup Gozar offers,
+// or print/write one MCP client's settings entry (`--client NAME`).
+import fs from 'node:fs';
+import path from 'node:path';
 import readline from 'node:readline';
+import { fileURLToPath } from 'node:url';
+import { listProfiles, mergeZedSettings, profileFor, renderZedSettings, zedSettingsEntry, zedSettingsPath } from './client-profiles.mjs';
 import {
   RouteError, buildQuery, chooseRoute, dalanRequirements, describeCandidate, describeDisclosure, explainRouteError, gozarHomeFor, resolveGozar, resolveRouteWord, targetFor,
 } from './gozar-routes.mjs';
@@ -11,22 +16,57 @@ export const ROUTE_ID = 'dalan-main';
 const DEFAULT_PORT = 8789;
 
 export function parseSetupArgs(argv) {
-  const out = { route: undefined, cancel: undefined };
+  const out = { route: undefined, cancel: undefined, client: undefined, write: false };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--route') { out.route = argv[++i]; if (out.route === undefined) throw new Error('--route needs a name'); } else if (arg.startsWith('--route=')) out.route = arg.slice(8);
     else if (arg === '--cancel') { out.cancel = argv[++i]; if (!out.cancel) throw new Error('--cancel needs the setup operation ID'); }
-    else throw new Error(`unknown option ${arg}; usage: dalan setup [--route NAME | --cancel OPERATION_ID]`);
+    else if (arg === '--client') { out.client = argv[++i]; if (!out.client) throw new Error('--client needs a name'); } else if (arg.startsWith('--client=')) out.client = arg.slice(9);
+    else if (arg === '--write') out.write = true;
+    else throw new Error(`unknown option ${arg}; usage: dalan setup [--route NAME | --cancel OPERATION_ID | --client NAME [--write]]`);
   }
-  if (out.cancel && out.route !== undefined) throw new Error('Choose either --cancel or --route.');
+  if ([out.cancel, out.route, out.client].filter(value => value !== undefined).length > 1) throw new Error('Choose exactly one of --cancel, --route or --client.');
+  if (out.write && out.client === undefined) throw new Error('--write needs --client NAME.');
   return out;
+}
+
+// Print or write one MCP client's settings entry. Pure of Gozar and of the bridge: it reads at
+// most the client's own settings file and writes only that file, keeping every other server.
+export function runClientSetup({ client, write = false, env = process.env, platform = process.platform, say }) {
+  const profile = profileFor(String(client).toLowerCase());
+  if (!profile) throw new Error(`no setup entry for client "${client}". Known clients: ${listProfiles().map(p => p.id).join(', ')}.`);
+  if (profile.id !== 'zed') {
+    say(`${profile.name}: ${profile.configHint}`);
+    return { client: profile.id, changed: false, written: null };
+  }
+  // A GUI app may not see the folder npm installs into, so the entry names this exact Node and
+  // this checkout's launcher. Zed reads "context_servers" from its settings file.
+  const entry = zedSettingsEntry({ command: process.execPath, args: [fileURLToPath(new URL('../bin/dalan.mjs', import.meta.url)), 'mcp'] });
+  const settingsPath = zedSettingsPath({ env, platform });
+  if (!write) {
+    say(`Zed: add this under "context_servers" in ${settingsPath} (Zed reads plain JSON; keep your other servers):`);
+    for (const line of renderZedSettings('dalan', entry).split('\n')) say(line);
+    say('Or run `dalan setup --client zed --write` to merge the same entry into that file without touching your other servers.');
+    say('For a `dalan try` bridge, add "env": { "DALAN_HOME": "/absolute/trial/home" } to the entry. Zed supports MCP tools and prompts; it has no MCP Tasks, so Dalan uses the plain dalan_submit tool and dalan_wait. See docs/clients/zed.md.');
+    return { client: profile.id, changed: false, written: null };
+  }
+  let existing = '';
+  if (fs.existsSync(settingsPath)) existing = fs.readFileSync(settingsPath, 'utf8');
+  const merged = mergeZedSettings(existing, { id: 'dalan', entry });
+  if (!merged.ok) throw new Error(`${settingsPath}: ${merged.error}`);
+  fs.mkdirSync(path.dirname(settingsPath), { recursive: true });
+  fs.writeFileSync(settingsPath, merged.text, { mode: 0o600 });
+  say(merged.replaced ? `Replaced the dalan entry in ${settingsPath}. Your other servers are unchanged.` : `Added the dalan entry to ${settingsPath}. Your other servers are unchanged.`);
+  say('Restart Zed (or reload MCP servers) and ask the agent panel to call dalan_status. See docs/clients/zed.md.');
+  return { client: profile.id, changed: true, written: settingsPath };
 }
 
 export async function runSetup({
   argv = [], env = process.env, out = process.stdout, input = process.stdin, interactive = Boolean(process.stdin.isTTY), gozar, gozarHome, answers, port = DEFAULT_PORT,
 } = {}) {
   const say = safeRouteOutput(out);
-  const { route: routeName, cancel } = parseSetupArgs(argv);
+  const { route: routeName, cancel, client, write } = parseSetupArgs(argv);
+  if (client !== undefined) return runClientSetup({ client, write, env, say });
   const found = inspectRouteSetting(env);
   if (!cancel && found.state === 'legacy') {
     say('A saved 0.6 route setting exists. It is left untouched. Moving it to Gozar is a separate, journaled step that keeps the same address; setup never rewrites it.');
