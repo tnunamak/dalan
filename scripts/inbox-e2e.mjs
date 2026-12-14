@@ -10,9 +10,52 @@ import { join, resolve } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { readdirSync } from 'node:fs';
+import { buildInbox, formatInbox } from '../src/inbox.mjs';
 import { readLines } from '../src/request-log.mjs';
 import { portFromListeningBanner } from '../src/test-support/port.mjs';
 import { startAdapter } from './acp-client.mjs';
+
+// Deterministic state-machine fixture, before any disposable bridge is started.
+{
+  const at='2032-02-03T00:00:00.000Z', old='2032-01-03T00:00:00.000Z';
+  const row=(request_id,fields={},finished_at=at)=>({
+    request_id,status:'finished',inbox:{target_worker:'dot',brief:'fixture',finished_at,decision:null,...fields},
+  });
+  const states=[
+    row('notice-only',{delivered_t3:true,consumed:false,held_wake:{kind:'notice',reason:'fixture held',since:at}}),
+    row('consumed-only',{delivered_t3:false,consumed:true}),
+    row('notice-and-consumed',{delivered_t3:true,consumed:true}),
+    row('legacy-without-observations'),
+    row('already-decided',{delivered_t3:true,consumed:false,decision:'expired'}),
+    row('consumed-and-decided',{delivered_t3:false,consumed:true,decision:'accepted'}),
+    row('older-never-notified-decision',{delivered_t3:false,consumed:false,decision:'expired'},old),
+    row('older-notice',{delivered_t3:true,consumed:false},old),
+    {request_id:'unavailable-owner-state',error:'fixture unavailable'},
+  ];
+  const projected=buildInbox(states,'owner fixture',{cutoff:Date.parse(at)});
+  const lookup=id=>projected.items.find(item=>item.request_id===id);
+  assert.equal(lookup('notice-only')?.group,'finished_unread','transport notice is not a read');
+  assert.deepEqual(lookup('notice-only').next,['dalan get notice-only']);
+  assert.deepEqual(lookup('notice-only').wake_held,{kind:'notice',reason:'fixture held',detail:undefined,since:at});
+  assert.equal(projected.items.filter(item=>item.request_id==='notice-only').length,1);
+  for(const [id,group,notice_delivered,result_consumed] of [
+    ['notice-only','finished_unread',true,false],
+    ['consumed-only','undecided',false,true],
+    ['notice-and-consumed','undecided',true,true],
+    ['legacy-without-observations','finished_unread',null,null],
+  ]) {
+    const observed=lookup(id);
+    assert.deepEqual({group:observed.group,notice_delivered:observed.notice_delivered,result_consumed:observed.result_consumed},
+      {group,notice_delivered,result_consumed},id);
+  }
+  assert.equal(projected.items.length,4);
+  assert.equal(lookup('already-decided'),undefined);
+  assert.equal(lookup('consumed-and-decided'),undefined);
+  assert.equal(projected.hidden_older,2,'existing never-notified/older results still count against the window');
+  assert.equal(projected.delivered_t3,3,'legacy aggregate still includes old and decided transport-only rows');
+  assert.deepEqual(projected.unknown,['unavailable-owner-state']);
+  assert.match(formatInbox(projected),/notice-only .*notice delivered; result read not observed/);
+}
 
 const repo=resolve(new URL('..',import.meta.url).pathname);
 // Exercise the no-scratch-directory case on every suite run, not just fresh CI hosts.
@@ -22,7 +65,7 @@ await mkdir(scratch,{recursive:true,mode:0o700});
 const home=await mkdtemp(join(scratch,'home-'));
 let port=null;
 const producer='producer-thread-aaaa',other='producer-thread-bbbb';
-const env={...process.env,HOME:home, DALAN_LEGACY_PROFILE: '1',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_PORT:'0',DOT_DRAINED_INTERVAL_MS:'100',PATH:`${join(home,'bin')}:${process.env.PATH}`};
+const env={...process.env,HOME:home,DALAN_HOME:home, DALAN_LEGACY_PROFILE: '1',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_PORT:'0',DOT_DRAINED_INTERVAL_MS:'100',PATH:`${join(home,'bin')}:${process.env.PATH}`};
 for(const k of ['CLAUDE_CODE_SESSION_ID','CODEX_THREAD_ID']) delete env[k];
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 function run(argv,input,extra={}) { return new Promise(r=>{const child=spawn(argv[0],argv.slice(1),{cwd:repo,env:{...env,...extra},stdio:['pipe','pipe','pipe']});let stdout='',stderr='';child.stdout.on('data',b=>stdout+=b);child.stderr.on('data',b=>stderr+=b);child.on('close',code=>r({code,stdout,stderr}));child.stdin.end(input);}); }
@@ -136,11 +179,19 @@ try {
   box=await inbox('--producer',producer,'--since','5d'); assert.equal(box.hidden_older,2);
   box=await inbox('--producer',producer,'--since',ago(250)); assert.equal(box.hidden_older,1);
   assert.notEqual((await cli('inbox','--producer',producer,'--since','soon')).code,0);
-  // 8. A result delivered to T3 counts as read: sent ('delivered') is excluded and counted; sent-but-uncertain is not.
+  // 8. A transport notice is displayed, but only observed consumption moves a result out of unread.
   const sentOne=await claim(await submit()), uncertainOne=await claim(await submit());
   await finish(sentOne); await finish(uncertainOne);
   writeDb(db=>{ db.prepare("UPDATE notifications SET kind='t3',state='delivered' WHERE request_id=?").run(sentOne.request_id); db.prepare("UPDATE notifications SET kind='t3',state='uncertain' WHERE request_id=?").run(uncertainOne.request_id); });
-  box=await inbox('--producer',producer); assert.deepEqual(ids(box,'finished_unread'),[r.request_id,fresh.request_id,uncertainOne.request_id].sort()); assert.equal(box.delivered_t3,1);
+  const beforeNoticeInbox=consumed();
+  box=await inbox('--producer',producer);
+  assert.deepEqual(ids(box,'finished_unread'),[r.request_id,fresh.request_id,sentOne.request_id,uncertainOne.request_id].sort());
+  assert.equal(box.delivered_t3,1);
+  const sentItem=box.items.find(i=>i.request_id===sentOne.request_id);
+  assert.equal(sentItem.notice_delivered,true);
+  assert.equal(sentItem.result_consumed,false);
+  assert.equal(box.items.filter(i=>i.request_id===sentOne.request_id).length,1);
+  assert.equal(consumed(),beforeNoticeInbox,'passive notice display must not mark a result read');
   // 9. Bulk mark-read: guards, by id, by --before; writes consumed with via=inbox-mark-read and prints no result.
   for(const bad of [['--mark-read'],['--mark-read','--before','all'],['--mark-read','--before','yesterday'],['--mark-read',fresh.request_id,'--before','1h'],['--before','1h'],[fresh.request_id]]) assert.notEqual((await cli('inbox','--producer',producer,...bad)).code,0,bad.join(' '));
   assert.notEqual((await cli('inbox','--mark-read','--before','1h')).code,0,'mark-read without scope');
@@ -150,7 +201,7 @@ try {
   const via=()=>writeDb(db=>db.prepare("SELECT reason,count(*) n FROM lifecycle_events WHERE type='consumed' AND reason='inbox-mark-read'").get());
   assert.equal(via().n,1); assert.equal(consumed(),base+1);
   m=await cli('inbox','--producer',producer,'--mark-read','--before','72h'); assert.equal(m.code,0,m.stderr); assert.equal(m.stdout.trim(),'marked 2 read');
-  box=await inbox('--producer',producer,'--since','all'); assert.deepEqual(ids(box,'finished_unread'),[r.request_id,fresh.request_id,uncertainOne.request_id].sort());
+  box=await inbox('--producer',producer,'--since','all'); assert.deepEqual(ids(box,'finished_unread'),[r.request_id,fresh.request_id,sentOne.request_id,uncertainOne.request_id].sort());
   assert.equal(via().n,3);
   assert.equal(writeDb(db=>db.prepare("SELECT count(*) n FROM assignments WHERE request_id=? AND owner_read_at IS NOT NULL").get(fresh.request_id).n),0);
   // A cancelled-by-expiry row is marked through owner_read_at.
@@ -318,7 +369,7 @@ Native recovery fixture`);
           return;
         }
         const states=items.map(item=>item.id===known?{
-          request_id:known,status:'finished',inbox:{target_worker:'dot',brief:'Readable fixture',finished_at:new Date().toISOString()},
+          request_id:known,status:'finished',inbox:{target_worker:'dot',brief:'Readable fixture',finished_at:new Date().toISOString(),delivered_t3:true,consumed:false,decision:null},
         }:{request_id:item.id,status:'queued',inbox:{target_worker:'dot',brief:'Queued fixture'}});
         res.setHeader('Content-Type','application/json');res.end(JSON.stringify({states}));
       });
@@ -332,6 +383,8 @@ Native recovery fixture`);
       const got=JSON.parse(jsonRun.stdout);
       assert.deepEqual(got.items.map(item=>item.request_id),[known]);
       assert.equal(got.items[0].group,'finished_unread');
+      assert.equal(got.items[0].notice_delivered,true);
+      assert.equal(got.items[0].result_consumed,false);
       assert.deepEqual(got.partial_read,{failed_pages:[2],unresolved_receipts:1});
       assert.equal(seen.length,501);
       assert.ok(seen.every(item=>item.id!==foreignId&&item.capability==='fixture-capability-'+item.id));
@@ -342,5 +395,5 @@ Native recovery fixture`);
       await new Promise(resolve=>faux.close(resolve));
     }
   }
-  console.log('PASS inbox: producer scope, --all, finished unread until get, question until answered, expiry reason, restart, no consumed events, window, delivered-as-read, mark-read');
+  console.log('PASS inbox: producer scope, --all, finished unread until get, question until answered, expiry reason, restart, no consumed events, window, notice separate from request read, mark-read');
 } finally { if(service&&service.exitCode===null&&service.signalCode===null) { service.kill('SIGTERM'); await new Promise(r=>service.once('exit',r)); } await rm(fixtureParent,{recursive:true,force:true}); }
