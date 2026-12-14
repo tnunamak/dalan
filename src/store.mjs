@@ -1448,6 +1448,8 @@ export class Store {
       migratePickupEvidence(this.db);
       // The backfill of notices left pending by earlier versions runs once, when the consumer column is first added.
       if(migrateConsumption(this.db)) settleConsumedWaitNotices(this.db,new Date().toISOString());
+      // Which entry point admitted the job (src/requester-route.mjs). Nullable: rows from before it are reported as unrecorded.
+      if(!this.db.prepare("SELECT 1 FROM pragma_table_info('assignments') WHERE name='requester_route'").get())this.db.exec('ALTER TABLE assignments ADD COLUMN requester_route TEXT');
       guardDelegatedDeliveryStates(this.db);
       // The lifecycle type list grows without a schema step of its own (work_started joined after 72). A table built
       // before a type was added rejects every write of it, so widen it on every open; a current table is left as it is.
@@ -2435,7 +2437,7 @@ export class Store {
       onWarning:code=>{if(warn) {try {this.onVerificationConfigWarning(payload.request_id,code);}catch{}}}});
   }
   submit(...args) { return this.transaction(()=>this.submitInTransaction(...args)); }
-  submitInTransaction(payload, deliveryOrThreadId, environmentId, ownerToken, review=false, preflight=null, priority='normal', meta=null, identity=payload, maxQueued=null, targetWorker=undefined, execution=null, defaultExecution='host', requiredCapabilities=null, defaultValidUntil=null, commandKey=null, supersedes=null, destinationRevision=null, inheritedOwnerHash=null, parentGeneration=null, relationshipId=null, revises=null, follows=null, callerWaiting=undefined, subagentOptions=undefined, captureAdmission=false,acceptedFrozenRequirements=undefined,w2Horizon=null,consumer=null) {
+  submitInTransaction(payload, deliveryOrThreadId, environmentId, ownerToken, review=false, preflight=null, priority='normal', meta=null, identity=payload, maxQueued=null, targetWorker=undefined, execution=null, defaultExecution='host', requiredCapabilities=null, defaultValidUntil=null, commandKey=null, supersedes=null, destinationRevision=null, inheritedOwnerHash=null, parentGeneration=null, relationshipId=null, revises=null, follows=null, callerWaiting=undefined, subagentOptions=undefined, captureAdmission=false,acceptedFrozenRequirements=undefined,w2Horizon=null,consumer=null,requesterRoute=null) {
     if(!this.db.isTransaction) throw new Error('transaction_required');
     if(callerWaiting!==undefined&&typeof callerWaiting!=='boolean') throw new Error('invalid caller_waiting');
     if(payload.request_id.startsWith(PULL_PAGE_PREFIX)||!inheritedOwnerHash&&this.pullQueue.row(payload.request_id)) throw new Error('request_id reserved for policy work');
@@ -2513,6 +2515,7 @@ export class Store {
     recordFrozenRequirements(this.db,id,requirements);
     if(consumer) this.db.prepare('UPDATE assignments SET consumer=? WHERE request_id=?').run(consumer,id);
     bindW2Return(this.db,id,w2Horizon);
+    if(requesterRoute)this.db.prepare('UPDATE assignments SET requester_route=? WHERE request_id=?').run(requesterRoute,id);
     if(typeof parentGeneration==='string')this.db.prepare('UPDATE assignments SET parent_generation=? WHERE request_id=?').run(parentGeneration,id);
     if(relationship) this.db.prepare('UPDATE assignments SET relationship_id=? WHERE request_id=?').run(relationship.relationship_id,id);
     if(subagent) {

@@ -1,6 +1,7 @@
 // Append-only lifecycle events: one row per state change, written in the same transaction as the change.
 // Metrics derive from these rows only; anything the rows cannot show is reported as unknown with a reason, never as zero.
 import {blockedReportReason} from './finish-result.mjs';
+import {routeShareReport} from './requester-route.mjs';
 import {workerStarvationReport} from './worker-starvation.mjs';
 import { localAttachmentCounters } from './local-attachment-result-route.mjs';
 import { fromStoredSource, canonicalObjectiveKey, canonicalKindSql, canonicalKindLabel } from './objectives.mjs';
@@ -417,6 +418,7 @@ export function lifecycleMetrics(store,{since=null,laneCapacity=store.limits.lan
     rework:repeated('rework'),
     duplicates:repeated('duplicates'),
     uncertain_deliveries:resultDeliveryMetrics(db,sinceText,until),
+    route_share:routeShareReport(db,sinceText,until),
     objective_coverage:coverage.total?{value:Math.round(coverage.keyed/coverage.total*1000)/1000,unit:'ratio',keyed:coverage.keyed,total:coverage.total,by_source:coverage.by_source}:unknown('no assignment was submitted in the window'),
     // Pre-migration late reports and current late evidence are separate storage paths.
     // All-time rollout counts for sends of local changes (v2 §15.4); "used" is an owner accept or apply, never a finished job.
@@ -442,11 +444,13 @@ export function lifecycleMetrics(store,{since=null,laneCapacity=store.limits.lan
 const show=(m,format=x=>x)=>m?.value==null?'unknown':format(m.value);
 const minutes=ms=>ms<60000?`${Math.round(ms/1000)}s`:`${Math.round(ms/6000)/10}m`, percent=x=>`${Math.round(x*1000)/10}%`;
 const laneText=l=>['24h','7d'].map(w=>{ const x=l[`last_${w}`], cover=x.window.covered_fraction<1?`,covered ${percent(x.window.covered_fraction)}`:''; return `util${w}=${show(x.utilization,percent)}(of ${l.lanes.value} lanes${cover}) idle_while_queued${w}=${show(x.idle_while_queued,percent)} iwq_waiting${w}=${show(x.idle_while_waiting_queued,percent)}(break:${show(x.idle_while_waiting_by_cause.owner_break,percent)},worker_inactive:${show(x.idle_while_waiting_by_cause.worker_inactive,percent)},worker_active:${show(x.idle_while_waiting_by_cause.worker_active,percent)}) idle_no_queue${w}=${show(x.queue_empty,percent)}`; }).join(' ');
+const routeShareText=r=>r?.total?Object.entries(r.by_route).map(([k,n])=>`${k}:${n}`).join(',')+'/'+Object.entries(r.by_delivery_adapter).map(([k,n])=>`${k}:${n}`).join(','):'none';
 export function explainMetrics(m) {
   const delivery=m.uncertain_deliveries?.counts;
   return `metrics(since=${m.window.since}) queue_latency=p50:${show(m.queue_latency.p50,minutes)},p90:${show(m.queue_latency.p90,minutes)},n=${show(m.queue_latency.n)} claim_to_activity=p50:${show(m.claim_to_first_activity.p50,minutes)} `+
     `working/claimed=${show(m.utilization.working_over_claimed,percent)} ${laneText(m.lane_utilization)} completed=${show(m.throughput.completed)}(${show(m.throughput.per_day)}/day) `+
     `checks=passed:${show(m.checks.passed)},failed:${show(m.checks.failed)},skipped:${show(m.checks.skipped)} acceptance=accepted:${show(m.acceptance.accepted)},rejected:${show(m.acceptance.rejected)},consumed_only:${show(m.acceptance.consumed_only)},unknown:${show(m.acceptance.unknown)} `+
+    `route_share=${routeShareText(m.route_share)} `+
     `result_delivery=${delivery?`receipt:${delivery.receipt_observed},uncertain:${delivery.uncertain},missing:${delivery.evidence_missing}`:'unknown'} `+
     `resumed=${Object.entries(m.resume_wake?.by_worker??{}).map(([w,r])=>`${w}:${r.resumed.value}/expiry:${r.lease_expiry_retries.value}/ttf_resumed_p50:${show(r.time_to_finish_resumed.p50,minutes)}/ttf_expiry_p50:${show(r.time_to_finish_lease_expiry.p50,minutes)}`).join(',')||'none'} duplicate_epochs=${show(m.resume_wake?.duplicate_epoch_claims)} orphaned=${show(m.orphaned_claims.current)}${m.orphaned_claims.expiry_unknown_at_cutoff?` expiry_unknown_at_cutoff=${show(m.orphaned_claims.expiry_unknown_at_cutoff)}`:''} rework=${show(m.rework)} duplicates=${show(m.duplicates)} objective_coverage=${m.objective_coverage?.total?`${m.objective_coverage.keyed}/${m.objective_coverage.total}`:'unknown'}`+
     Object.entries(m.lane_utilization?.by_worker??{}).map(([w,x])=>{ const d=x.last_24h, c=d.idle_while_waiting_by_cause;

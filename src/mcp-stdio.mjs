@@ -297,7 +297,7 @@ function runCli(args, { input, timeoutMs = 60_000, env = process.env, signal } =
   return new Promise(resolve => {
     if(signal?.aborted){resolve({code:null,termination:'aborted'});return;}
     let child;
-    try { child = spawn(process.execPath, [CLI, ...args, '--json'], { env, stdio: ['pipe', 'pipe', 'pipe'] }); }
+    try { child = spawn(process.execPath, [CLI, ...args, '--json'], { env: { ...env, DALAN_ENTRY_ROUTE: 'mcp_stdio' }, stdio: ['pipe', 'pipe', 'pipe'] }); }
     catch { resolve({ code: null, termination: 'exec_failed' }); return; }
     let stdout = '', stderr = '', done = false, timedOut = false, closeTimer;
     const onStdout = chunk => { stdout += chunk; };
