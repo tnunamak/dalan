@@ -1,6 +1,7 @@
 // It reads every source file the design documents cite.
 'dalan-test: reads sources found at run time';
 import { readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -135,6 +136,31 @@ for (let i = 1; i <= 38; i++) {
     fail('Missing requirement ' + id + ' in the four closure documents');
   }
 }
+// The v3 design binds its model-check counts to SHA-256 pins for the model
+// and its checker. Fail when either file drifts from its pin so the checker
+// is re-run and v3 updated instead of the stated counts going silently stale.
+const v3 = documents.get('target-architecture-v3.md') ?? '';
+const tlaPins = [...v3.matchAll(/SHA-256 `([0-9a-f]{64})` for the model and `([0-9a-f]{64})` for the checker/g)];
+if (tlaPins.length !== 1) {
+  fail('target-architecture-v3.md: expected exactly one SHA-256 pin pair for the model and checker, found ' + tlaPins.length);
+} else {
+  const [, modelPin, checkerPin] = tlaPins[0];
+  for (const [label, path, pin] of [
+    ['model', 'spec/tla/Commitment.tla', modelPin],
+    ['checker', 'spec/tla/check-commitment.py', checkerPin],
+  ]) {
+    try {
+      const actual = createHash('sha256').update(readFileSync(resolve(root, path))).digest('hex');
+      if (actual !== pin) {
+        fail('target-architecture-v3.md: ' + label + ' pin stale: ' + path + ' SHA-256 is ' + actual +
+          ', v3 pins ' + pin + '; re-run spec/tla/check-commitment.py with everystate 0.4.2 and update the counts and pins in docs/design/target-architecture-v3.md');
+      }
+    } catch (error) {
+      fail('target-architecture-v3.md: cannot hash ' + path + ' for the ' + label + ' pin: ' + error.message);
+    }
+  }
+}
+
 if (errors.length) {
   for (const error of errors) console.error(error);
   process.exitCode = 1;
