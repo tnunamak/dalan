@@ -104,7 +104,7 @@
   ],
   "route": {
     "route_id": "cli",
-    "product_surface": "dot-worker CLI requester (dalan submit / wait / get)",
+    "product_surface": "Dalan CLI requester (dalan submit / wait / get)",
     "role": "requester",
     "client_version": null,
     "client_source_pin": null,
