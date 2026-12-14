@@ -23,6 +23,7 @@ export function inboxItem(state) {
     notice_delivered:v.delivered_t3!==true&&v.delivery_unknown?null:typeof v.delivered_t3==='boolean'?v.delivered_t3:null,
     ...(v.delivered_t3!==true&&v.delivery_unknown?{notice_delivery:v.delivery_unknown}:{}),
     result_consumed:typeof v.consumed==='boolean'?v.consumed:null,
+    ...(typeof v.superseded_by==='string'?{superseded_by:v.superseded_by}:{}),
   }:{};
   if(!held) return item?{...item,...evidence}:item;
   const wake_held={kind:held.kind,reason:held.reason,detail:held.detail,since:held.since};
@@ -128,9 +129,10 @@ export function formatInbox(inbox) {
   lines.push(...gaps);
   for(const g of inboxGroups) for(const i of inbox.items.filter(x=>x.group===g)) {
     const held=i.wake_held?` [wake held: ${i.wake_held.reason}${i.wake_held.detail?`, ${i.wake_held.detail}`:''}; it sends when the parent runs again]`:'';
+    const superseded=i.superseded_by?` [superseded by ${i.superseded_by}; kept as evidence, not sent to the parent]`:'';
     const delivered=i.group==='finished_unread'&&i.notice_delivered===true?' [notice delivered; result read not observed]':
       i.group==='finished_unread'&&i.notice_delivery?` [notice delivery unknown: ${i.notice_delivery.uncertain_reason??'no reason recorded'}; the result is recoverable here]`:'';
-    const why=(i.group==='cancelled_unread'?` (${i.reason??'cancelled'})`:i.group==='question'?` ${i.text}`:'')+delivered+held;
+    const why=(i.group==='cancelled_unread'?` (${i.reason??'cancelled'})`:i.group==='question'?` ${i.text}`:'')+delivered+superseded+held;
     lines.push(terminalSafeLine(`${g}  ${i.request_id}  ${i.worker}  ${i.status}  ${i.updated_at??''}  ${i.title}${why}  -> ${i.next.join(' | ')}`));
   }
   lines.push(`${inbox.total} item${inbox.total===1?'':'s'}: ${inboxGroups.map(g=>`${inbox.counts[g]} ${g}`).join(', ')}${hidden?`; ${hidden}`:''}${unrecognised?`; ${unrecognised}`:''}`);

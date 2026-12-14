@@ -181,6 +181,8 @@ function unsupportedSchemaVersion(found,filename) {
 }
 
 // Owner decisions on a finished result, in the words the CLI takes. 'stale' is only ever written by the sweep.
+// Why a revised job's result stays out of automatic parent delivery. It reuses the existing quiet (wait-queue) state; no new state value.
+export const supersededResultReason=revisedBy=>`result superseded by ${revisedBy}; not delivered automatically`;
 export const staleRevisionError=({request_id,revised_by,at,recorded})=>Object.assign(new Error(`stale_revision: ${request_id} was revised by ${revised_by}; its result is kept as evidence and cannot be accepted or applied. Decide ${revised_by} instead.`),{code:'STALE_REVISION',stale:{request_id,revised_by,at,recorded}});
 export const decisionTypes=['accepted','applied','useful_no_change','useful_negative','not_useful','stale'];
 export const actorKinds=['person','agent','policy'];
@@ -6645,6 +6647,12 @@ export class Store {
     if (a?.status==='cancelled' || a?.status==='finished'&&(row.kind==='blocker'||row.kind==='wait'&&row.body!==null) || message && message.status!=='pending' || row.kind==='watch' && (a.status==='finished'||this.db.prepare('SELECT state,notification_id FROM watches WHERE request_id=?').get(row.request_id)?.notification_id!==id)) {
       this.db.prepare("UPDATE notifications SET state='suppressed' WHERE id=?").run(id); return null;
     }
+    // v3 T6: a result whose job has a newer revision is not sent to the parent. It moves to the wait queue (quietDelivery), so
+    // `dalan get`/`inbox` still read it, with the reason below and revised_by naming the correction. Every send starts here.
+    if(['t3','wait'].includes(row.kind)&&row.body===null&&a?.status==='finished') {
+      const newer=this.newerRevision(row.request_id);
+      if(newer) { this.quietDelivery(id,supersededResultReason(newer.request_id)); return null; }
+    }
     if(row.kind==='event'&&row.request_id&&this.isProtocolJob(row.request_id)&&!this.protocolListingLive(row.request_id)) {
       this.db.prepare("UPDATE notifications SET state='suppressed',last_error='protocol retention expired' WHERE id=?").run(id);return null;
     }
@@ -6729,6 +6737,8 @@ export class Store {
       cancelled_at:a.cancelled_at,cancelled_reason:a.cancelled_reason??null,cancelled_by_owner:cancelActor==='owner',read:a.owner_read_at!==null,
       ...this.failureFields(id),
       unanswered_blocker:lastBlocker&&(lastAnswer===null||lastBlocker.created_at>lastAnswer)?{text:lastBlocker.note,at:lastBlocker.created_at}:null,
+      // A job with a newer revision keeps its result for reading; the bridge does not send it to the parent (v3 T6).
+      superseded_by:this.newerRevision(id)?.request_id??null,
       held_wake:this.heldWake(id),
     };
   }
