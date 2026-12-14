@@ -93,13 +93,29 @@ export function walkChain(db,requestId) {
   }
   return {root:current,depth};
 }
+/** v3:456 "a resumed model cannot label its own descendant a fresh human action". A job with no explicit link, whose consumer is
+ *  an agent session that Dalan woke (a continue effect on route resume:<harness>:<session> that may have started) within this
+ *  window, is a descendant of the job that woke it. The bridge cannot tell a model's submit from a human's in that session, so it
+ *  charges both to the waking chain: the safe direction, because a charged job can only be held to the inbox, never woken more.
+ *  Named default; v3 gives no number. */
+export const WOKEN_SESSION_DESCENDANT_MS=60*60*1000;
+const WOKEN_STATES=['sending','host_accepted','turn_started','used','uncertain'];
+function wakingJob(db,consumer,now) {
+  const m=/^session:([a-z][a-z0-9-]{0,31}):(.+)$/.exec(consumer??'');
+  if(!m) return null;
+  return db.prepare(`SELECT e.request_id FROM w2_effects e JOIN w2_bindings b ON b.binding_id=e.binding_id
+    WHERE e.action_kind='continue' AND b.route=? AND e.reserved_ms>=? AND e.state IN (${WOKEN_STATES.map(()=>'?').join(',')})
+    ORDER BY e.reserved_ms DESC LIMIT 1`)
+    .get(`resume:${m[1]}:${m[2]}`,now-WOKEN_SESSION_DESCENDANT_MS,...WOKEN_STATES)?.request_id??null;
+}
 /** v3:456. Called inside the admission transaction, after the job's link row is written. Records the root and the depth once;
  *  a stored row is immutable (trigger), so a later link change or a resumed model cannot relabel the job as a fresh root.
  *  The parent's stored row wins over a re-walk, so a root fixed at admission stays fixed. */
-export function recordJobChain(db,{requestId,parentId=null,now=Date.now()}) {
+export function recordJobChain(db,{requestId,parentId=null,consumer=null,now=Date.now()}) {
   requireTransaction(db);
   const own=db.prepare('SELECT 1 FROM w2_job_chain WHERE request_id=?').get(requestId);
   if(own) return;
+  if(!parentId) parentId=wakingJob(db,consumer,now);
   const parent=parentId&&db.prepare('SELECT root_id,depth FROM w2_job_chain WHERE request_id=?').get(parentId);
   const {root,depth}=parent?{root:parent.root_id,depth:parent.depth+1}:walkChain(db,requestId);
   db.prepare('INSERT INTO w2_job_chain(request_id,root_id,depth,parent_id,at_ms) VALUES(?,?,?,?,?)').run(requestId,root,depth,parentId,now);

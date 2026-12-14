@@ -2635,7 +2635,7 @@ export class Store {
       }
     }
     if(follows) this.db.prepare('INSERT INTO job_follows(request_id,prior_id,at) VALUES(?,?,?)').run(id,follows.prior_id,this.stamp());
-    recordJobChain(this.db,{requestId:id,parentId:(follows??revises)?.prior_id??null,now:this.nowMs()});
+    recordJobChain(this.db,{requestId:id,parentId:(follows??revises)?.prior_id??null,consumer,now:this.nowMs()});
     const waitingWithdrawal=this.db.prepare(`DELETE FROM facade_withdrawal_admissions WHERE request_id=? AND owner_hash=?
       RETURNING intent,due_ms,expires_ms,kept`).get(id,ownerHash);
     let status='queued';

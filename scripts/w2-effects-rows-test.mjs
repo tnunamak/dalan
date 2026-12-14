@@ -236,3 +236,29 @@ test('W2a-40: a new revision is a retry: it needs the refusal, the backoff and a
   state.now+=W.RETRY_BACKOFF_BASE_MS.continue*4;
   assert.equal(reserve({job:1,revision:3}).reason,'retry_attempts_exhausted','attempts are counted across revisions');
 });
+
+test('W2a-33: a job submitted from a session Dalan woke is charged to the waking chain, not a fresh root', async t => {
+  const {Store}=await import('../src/store.mjs');
+  const dir=mkdtempSync(join(tmpdir(),'w2-woken-'));
+  const store=new Store(join(dir,'s.db'),{now:()=>T0});
+  t.after(()=>{ store.db.close(); rmSync(dir,{recursive:true,force:true}); });
+  const payload=id=>({schema_version:1,request_id:id,brief:`b ${id}`,inputs:[],expected_output:'one',execution_scope:'read-only'});
+  store.submit(payload('job-wake'),{mode:'none'},'','owner',false,null,'normal',null,payload('job-wake'),null,undefined,null,'host');
+  const db=store.db;
+  // The wake of session sess-a for job-wake: a continue effect on route resume:claude:sess-a.
+  const seed=(key,state,route='resume:claude:sess-a')=>{
+    store.transaction(()=>store.w2Effects.bind({owner:'owner',kind:'continue',route,enabled:true,maxUnitCost:1}));
+    const binding=db.prepare('SELECT binding_id FROM w2_bindings WHERE route=?').get(route).binding_id;
+    db.prepare(`INSERT INTO w2_effects(effect_key,owner_ref,request_id,revision,event_id,action_kind,binding_id,generation,body_digest,root_ref,caller,cost,state,
+      ready_ms,expires_ms,reserved_ms,updated_ms) VALUES(?,'owner','job-wake',0,?,'continue',?,1,?,'job-wake','receiver',1,?,?,?,?,?)`)
+      .run(key,`ev-${key}`,binding,digest(key),state,T0,T0+15*MIN,T0,T0);
+  };
+  const record=(id,consumer,now)=>{ store.transaction(()=>W.recordJobChain(db,{requestId:id,consumer,now})); return [store.w2ChainRoot(id),store.w2ChainDepth(id)]; };
+  seed('k-held','held','resume:claude:sess-held');
+  assert.deepEqual(record('job-from-s0','session:claude:sess-held',T0+MIN),['job-from-s0',0],'a wake that never started gives no parent');
+  seed('k1','host_accepted');
+  assert.deepEqual(record('job-from-s1','session:claude:sess-a',T0+10*MIN),['job-wake',1],'the woken session cannot open a fresh chain');
+  assert.deepEqual(record('job-from-s2','session:claude:sess-b',T0+10*MIN),['job-from-s2',0],'another session is not charged');
+  assert.deepEqual(record('job-owner','owner-digest',T0+10*MIN),['job-owner',0],'a non-session consumer is not charged');
+  assert.deepEqual(record('job-late','session:claude:sess-a',T0+W.WOKEN_SESSION_DESCENDANT_MS+MIN),['job-late',0],'past the window the session starts fresh');
+});
