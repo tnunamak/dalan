@@ -126,7 +126,7 @@ test('through the real resume destination the installation claims the start once
     rows.set(requestId,{request_id:requestId,status:'finished',delivery_mode:'resume',thread_id:route.slice('resume:'.length),
       environment_id:null,target_worker:'w',report:{outcome:'completed',summary:'done'},parent_generation:await d.capture(parseDelivery(route))});
     finished(requestId,`n_${requestId}`);
-    return {d,item:{id:`n_${requestId}`,request_id:requestId,kind:'resume'}};
+    return {d,item:{id:`n_${requestId}`,request_id:requestId,kind:'t3'}};
   };
   const a=await job('req_a');
   assert.equal((await a.d.send(a.item,{started:{attempt_id:'x'}})).state,'delivered');

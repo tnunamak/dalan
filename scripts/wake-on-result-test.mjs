@@ -49,7 +49,7 @@ function bridge({now=Date.now,qualified=()=>true,inspect,run}={}) {
   const effects=createW2Effects({db,clock:()=>now(),rootOf,readyOf:(requestId,eventId)=>readyAt.get(eventId)??null,gates:{check:()=>null}});
   const store={get:id=>rows.get(id),paused:()=>false,deliveryAttemptIsCurrent:()=>true,db,w2Effects:effects,
     transaction:fn=>{ db.exec('BEGIN IMMEDIATE'); try { const out=fn(); db.exec('COMMIT'); return out; } catch(error) { db.exec('ROLLBACK'); throw error; } },
-    holdDelivery:(id,reason)=>held.set(id,{...held.get(id),id,request_id:id.replace(/^n_/,''),kind:'resume',held_kind:'resume',created_at:'1',reason}),
+    holdDelivery:(id,reason)=>held.set(id,{...held.get(id),id,request_id:id.replace(/^n_/,''),kind:'t3',held_kind:'t3',created_at:'1',reason}),
     quietDelivery(){},heldDeliveries:()=>[...held.values()],retireHeld:(id,reason,opts)=>{retired.push([id,reason,opts]);held.delete(id);},
     releaseHeld:id=>held.delete(id)};
   const ledger={key:(...p)=>JSON.stringify(p),has:k=>entries.has(k),record:k=>entries.add(k)};
@@ -63,7 +63,7 @@ function bridge({now=Date.now,qualified=()=>true,inspect,run}={}) {
       const row={request_id:requestId,status:'finished',delivery_mode:'resume',thread_id:route.slice('resume:'.length),environment_id:null,
         target_worker:'w',report:{outcome:'completed',summary:'done'},parent_generation:await d.capture(parseDelivery(route)),...extra};
       rows.set(requestId,row); readyAt.set(`n_${requestId}`,extra.readyMs??now());
-      return {d,row,item:{id:`n_${requestId}`,request_id:requestId,kind:'resume'}};
+      return {d,row,item:{id:`n_${requestId}`,request_id:requestId,kind:'t3'}};
     },
     send:({d,item})=>d.send(item,{started:{attempt_id:'a'}}),
     release:({d})=>d.releaseHeld()};

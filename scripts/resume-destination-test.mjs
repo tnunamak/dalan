@@ -8,7 +8,7 @@ import { migrateW2OwnerPolicy } from '../src/w2-owner-policy.mjs';
 
 const route='resume:fixture:session-100';
 const started={attempt_id:'attempt-100'};
-const terminal={id:'notification-100',request_id:'request-100',kind:'resume'};
+const terminal={id:'notification-100',request_id:'request-100',kind:'t3'};
 const home='/fixture/bridge-home';
 const command=['/fixture/never-start','{session_id}','{prompt}','{effect_id}'];
 const offeredAt=1000;

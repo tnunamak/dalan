@@ -237,7 +237,7 @@ function effectLedger(gates) {
   const transaction = fn => { db.exec('BEGIN IMMEDIATE'); try { const out = fn(); db.exec('COMMIT'); return out; } catch (e) { db.exec('ROLLBACK'); throw e; } };
   return { db, w2Effects, transaction };
 }
-async function boundJob({ wakeOn, gates }) {
+async function boundJob({ wakeOn, gates, kind = 't3' }) {
   const configDir = fresh(`gate-config-${Math.random()}`);
   wake.setWake(configDir, 'claude', wakeOn);
   const home = '/fixture/bridge-home', effects = effectLedger(gates), calls = [], held = new Map();
@@ -251,7 +251,7 @@ async function boundJob({ wakeOn, gates }) {
     resumeCommands: { claude: ['/fixture/never-start', '{session_id}', '{prompt}', '{effect_id}'] },
     inspectResumeSession: async () => ({ state: 'active', harness: 'claude', sessionId: claudeId, bridgeHome: home, createdAt: 900 }),
     runResume: async args => { calls.push(args); return { state: 'delivered' }; } }).for(parseDelivery(`resume:claude:${claudeId}`));
-  const out = await dest.send({ id: 'n-bind', request_id: 'request-bind', kind: 'resume' }, { started: { attempt_id: 'a' } });
+  const out = await dest.send({ id: 'n-bind', request_id: 'request-bind', kind }, { started: { attempt_id: 'a' } });
   const effectRows = effects.db.prepare('SELECT state,reason FROM w2_effects').all().map(r => ({ ...r }));
   return { out, calls, held, effectRows };
 }
@@ -270,6 +270,22 @@ test('a result bound to a session with wake on but no sealed owner policy ends a
   assert.deepEqual([r.out.state, r.out.reason], ['suppressed', 'inbox_only:policy_missing']);
   assert.equal(r.effectRows.length, 1);
   assert.match(`${r.effectRows[0].state} ${r.effectRows[0].reason}`, /inbox_only|suppressed|refused/);
+});
+
+test('the result notification kind the Store writes for a session-bound job reaches the wake gate, not a silent suppression', async () => {
+  const store = new Store(':memory:');
+  let kind;
+  try {
+    const id = 'req_bound_kind_1';
+    store.submit(job(id), parseDelivery(claudeRoute), null, 'owner-x', false, null, 'normal', null, undefined, null, 'dot', null, 'none', null, null, null, null, null, null, null, null, null, null, undefined, undefined, false, undefined, null, `session:claude:${claudeId}`);
+    kind = store.deliveryKind(id, 't3'); // the exact call both finish paths make for the result notification
+  } finally { store.db.close(); }
+  const off = await boundJob({ wakeOn: false, gates: w2Gates, kind });
+  assert.equal(off.out.state, 'pending', JSON.stringify(off.out));
+  assert.match(off.held.get('n-bind'), /wake on result is off/);
+  const on = await boundJob({ wakeOn: true, gates: w2Gates, kind });
+  assert.deepEqual([on.out.state, on.out.reason], ['suppressed', 'inbox_only:policy_missing']);
+  assert.equal(on.effectRows.length, 1, 'the typed refusal is recorded on the action ledger');
 });
 
 test('a finished result bound to a session is in the inbox for its consumer', () => {
