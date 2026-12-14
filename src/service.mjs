@@ -23,6 +23,7 @@ import { observeServiceHome, homeStorageRefusal, storageObservationRecord } from
 import { MANIFEST_SCHEMA, managedEntries, verifyManagedEntries, handEdited, driftRefusal } from './service-manifest.mjs';
 import { acquirePrivateLock } from './service-update-lock.mjs';
 import { autoUpdateUnits, setAutoUpdate } from './service-auto-update.mjs';
+import { installTrust, trustLines, SAME_UID_PLAN_LINE } from './service-trust.mjs';
 import { serviceHomeFor, readDefaultHome, recordDefaultHome, forgetDefaultHome, DEFAULT_SERVICE_HOME } from './default-home.mjs';
 import { LOST_KEYS_SENTENCE, RECOVERY_NEW_HOME, findLostKeys } from './lost-keys.mjs';
 import { REVOKE_KINDS, readRolesLeftActive, revokeRoles } from './service-roles.mjs';
@@ -255,9 +256,11 @@ const POLICY_HOME_FILES = new Set([
 const WORKSPACE_RUNTIME_DIRS = new Set(['artifacts', 'caches', 'host-receipts', 'mirrors', 'run', 'worktrees']);
 const WORKSPACE_RUNTIME_FILES = new Map([['github-askpass', 0o700]]);
 
-function installReceipt(home, configDir, o, workers) {
+function installReceipt(home, configDir, o, workers, previous = null) {
+  // An install from before the opt-in keeps its original plan digest; a fresh install records the opt-in.
+  const trust = previous && previous.isolation === undefined ? {} : installTrust({ ownerManagedOrigin: !o.auto });
   return { schema_version: 1, install_phase: 'prepared', home, origin: o.origin, port: o.port, target: o.target.value, enable_workspace: !!o.enableWorkspace, enable_t3: !!o.enableT3,
-    unit: unitName(home), workers: [...workers].sort(), created_at: new Date().toISOString() };
+    unit: unitName(home), workers: [...workers].sort(), ...trust, created_at: new Date().toISOString() };
 }
 
 function validateWorkspaceRuntime(home) {
@@ -688,7 +691,7 @@ async function installServiceLocked(o, seams) {
     o = { ...o, origin: parseOrigin(view.origin) };
     allocated = view.handle;
   }
-  const prepared = installReceipt(o.home, configDir, o, profile.workers);
+  const prepared = installReceipt(o.home, configDir, o, profile.workers, previous);
   const planDigest = serviceInstallPlanDigest(prepared);
   if (!planDigest) fail('could not bind the inspected service install plan');
   fs.mkdirSync(configDir, { recursive: true, mode: 0o700 });
@@ -968,6 +971,7 @@ export async function serviceMain(argv, seams = {}) {
       result = await updater[action === 'status' ? 'serviceStatus' : 'updateService']({ home, check: !!parsed['--check'], yes: !!parsed['--yes'], retry: !!parsed['--retry'] }, seams);
     }
     (seams.out ?? console.log)(parsed['--json'] ? JSON.stringify(result) : JSON.stringify(result, null, 2));
+    if (action === 'status' && !parsed['--json']) for (const line of trustLines(result.trust)) (seams.out ?? console.log)(line);
     return result;
   }
   if (action === 'help' || action === '--help' || !action) {
@@ -1041,6 +1045,7 @@ export async function serviceMain(argv, seams = {}) {
     const out = seams.out ?? console.log;
     out(`Service: ${result.unit} (${result.started ? (result.already_installed ? 'already installed, running' : 'running') : 'files written'})`);
     out(`Home: ${result.home}`);
+    out(SAME_UID_PLAN_LINE);
     if (o.writeUnitsOnly) {
       out(`Local target: ${result.target} (not checked)`);
       out('No service was started. No public route or connector URL was created.');

@@ -21,6 +21,7 @@ import { buildDoctorLayers, formatDoctorLayers, DOCTOR_DISK_FLOOR_BYTES } from '
 import { explainStatus } from '../src/status-evidence.mjs';
 import { currentSession } from '../src/wake.mjs';
 import { newSessionNotice } from '../src/work-recovery.mjs';
+import { readTrustForHome } from '../src/service-trust.mjs';
 import { formatStatusSummary, ownerAttentionLine, T3_STOP_FENCE_LINE } from '../src/status-summary.mjs';
 import { explainMetrics } from '../src/lifecycle.mjs';
 import { normalizeMeta, metaFields, deriveObjectives } from '../src/objectives.mjs';
@@ -1097,7 +1098,7 @@ async function main() {
         break;
       }
       result = await request('/status');
-      result = {...result,wake:(await import('../src/wake-cli.mjs')).wakeStatus({configDir:defaultPath(home,'.config/dot-bridge'),dataDir:root})};
+      result = {...result,wake:(await import('../src/wake-cli.mjs')).wakeStatus({configDir:defaultPath(home,'.config/dot-bridge'),dataDir:root}),trust:readTrustForHome(home)};
       let recoveryLine='';
       const native=nativeInboxReceipts(producerId());
       if(native.length) {
@@ -1106,7 +1107,7 @@ async function main() {
           const available=buildInbox(recovery.states,'native').counts.finished_unread;
           result={...result,native_results_available:available,
             ...(recovery.partial_read?{native_recovery_partial:recovery.partial_read}:{})};
-          if(available) recoveryLine=`\n${available} unread native result(s) available (dalan inbox --all).`;
+          if(available) recoveryLine+=`\n${available} unread native result(s) available (dalan inbox --all).`;
           if(recovery.partial_read) recoveryLine+='\nNative inbox scan incomplete (dalan inbox --all).';
         }
       }

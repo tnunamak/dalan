@@ -6,6 +6,8 @@ export const installPlanFields = Object.freeze([
   'schema_version', 'home', 'origin', 'port', 'target', 'enable_workspace', 'enable_t3', 'unit', 'workers',
 ]);
 
+const trustFields = Object.freeze(['isolation', 'operation', 'origin_assurance']);
+
 export function serviceInstallPlanDigest(receipt) {
   if (receipt?.schema_version !== 1 || !['home', 'origin', 'target', 'unit'].every(key =>
     typeof receipt[key] === 'string' && receipt[key].length > 0) ||
@@ -15,6 +17,11 @@ export function serviceInstallPlanDigest(receipt) {
     !receipt.workers.every(worker => typeof worker === 'string' && worker.length > 0) ||
     new Set(receipt.workers).size !== receipt.workers.length) return null;
   const scope = ['dalan-install-scope-v1', ...installPlanFields.map(key => receipt[key])];
+  // The same-UID opt-in is part of the approved plan when recorded; receipts from before it keep their original digest.
+  if (Object.hasOwn(receipt, 'isolation')) {
+    if (!trustFields.every(key => typeof receipt[key] === 'string' && receipt[key].length > 0)) return null;
+    scope.push(trustFields.map(key => receipt[key]));
+  }
   return createHash('sha256').update(JSON.stringify(scope)).digest('hex');
 }
 
