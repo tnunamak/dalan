@@ -12,7 +12,7 @@ Run `dalan setup --client codex-cli`. It prints a TOML snippet and writes no fil
 
 - If Codex does not find `dalan` on its PATH, run setup with `--command "$(command -v dalan)"`.
 - For a trial or manually started bridge, run setup with `--home` set to the exact absolute path printed by the running bridge (or with `DALAN_HOME` set); the snippet then includes the `env` table. For an installed service using its remembered home, set nothing.
-- `tool_timeout_sec = 340` gives the 300-second Dalan wait enough time to finish. Keep normal Codex approvals in effect.
+- `tool_timeout_sec = 340` gives the 300-second Dalan wait enough time to finish. Codex stops a tool call at that timeout, so on this client `dalan_wait` lists a maximum of 330 seconds and lowers a longer request to it. Keep normal Codex approvals in effect.
 
 Start a new interactive `codex` session. Use `/mcp` to check that the entry is active, then ask Codex to call `dalan_status`. If it cannot reach the bridge, run `dalan status --json` in a shell with the same `DALAN_HOME` before sending a job.
 

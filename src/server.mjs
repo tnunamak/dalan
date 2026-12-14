@@ -59,7 +59,7 @@ import { createDrainRunner } from './drain-runner.mjs';
 import { renderAssignment, validateSubmissionAsync, canonicalGithubRepo } from './submission-policy.mjs';
 import { compileWorkOrder, reasonsFromError, strongest } from './work-order.mjs';
 import { requesterLocalContextMaxBytes } from './requester-local-context.mjs';
-import { adviceFor, adviceFromVerdict, lifecycleAdvice, ownerAccessError, publicOwnerDenial } from './requester-advice.mjs';
+import { adviceFor, refusalText, adviceFromVerdict, lifecycleAdvice, ownerAccessError, publicOwnerDenial } from './requester-advice.mjs';
 import { assertNoDeclaredConsumer, unprovenSource } from './consumers.mjs';
 import { preflightPR } from './pr-preflight.mjs';
 import { admitImplementation } from './check-readiness.mjs';
@@ -400,7 +400,7 @@ const toolRegistry=createToolRegistry({store,now:()=>store.nowMs(),handlers:{
         store.assertMutationConnection(requestId,claim,connection);
         if(hasUnqualifiedLocalAttachment(requestId))throw new Error('attachment_recipient_unavailable');
         if(row.assignment.paged_read_scope===true) throw new Error('paged read scope does not support artifacts');
-        if(!workspaceEnabled||!workerWorkspaceAllowed(worker,requestId)) throw new Error('capability_not_enabled');
+        if(!workspaceEnabled||!workerWorkspaceAllowed(worker,requestId)) throw new Error(refusalText('capability_not_enabled','Artifact tools (workspace) are not enabled for this worker.'));
         assertRepoAllowed(worker,row.assignment);
         return [requestId,claim.claim_id,claim.epoch,subject,connection];
       } catch(error) { throw assignmentRegistryRefusal(error); }
@@ -1623,11 +1623,11 @@ async function submitPolicy(body,req,dryRun) {
       for(const worker of routing.allowed_workers) {
         try { relationships.push([worker,store.relationshipForSubmission(worker)?.relationship_id??null]); }
         catch(error) {
-          if(error.message!=='relationship_ended')throw error;
+          if(!error.message.startsWith('relationship_ended'))throw error;
           excludedWorkers.push(worker);
         }
       }
-      if(!relationships.length)throw new Error('relationship_ended');
+      if(!relationships.length)throw new Error(refusalText('relationship_ended'));
       options.relationships=Object.fromEntries(relationships);
     }
     return store.pullQueue.submit(payload,identity,options,routing,approvals,owner,{dryRun});
@@ -1840,7 +1840,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
   a=repaired.args;
   validate(name,a,registryDefinition??undefined);
   if(oauth) needScope(principal,scopeFor(name));
-  if(disabled.has(name)&&!(workspaceEnabled&&workerWorkspaceAllowed(worker,a?.request_id))) throw new Error('capability_not_enabled');
+  if(disabled.has(name)&&!(workspaceEnabled&&workerWorkspaceAllowed(worker,a?.request_id))) throw new Error(refusalText('capability_not_enabled',`Tool ${name} needs workspace tools, which are not enabled for this worker.`));
   if(a.request_id===absentId&&disabled.has(name)) throw new Error('assignment not found');
   const subject=principal.subject,connectionId=principal.builtin?(principal.connection_id??''):null;
   const strictJob=typeof a.request_id==='string'&&store.isProtocolJob(a.request_id);
@@ -2049,7 +2049,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
               // artifacts, output paths, or explicitly requested artifacts. Store.finish still enforces the claim.
             }
           }
-          if(a.artifact_ids?.length) { if(!workerWorkspaceEnabled) throw new Error('capability_not_enabled'); store.assertSealedArtifacts(requestId,claimId,a.artifact_ids); }
+          if(a.artifact_ids?.length) { if(!workerWorkspaceEnabled) throw new Error(refusalText('capability_not_enabled','Artifacts (workspace tools) are not enabled for this worker.')); store.assertSealedArtifacts(requestId,claimId,a.artifact_ids); }
           if(workerWorkspaceEnabled) await workspace.makeRoom(requestId);
           // Recheck after the last await. The evidence capture below runs inside the finish transaction, after finishOnce's own
           // connection check, so a patch artifact is never committed for a holder that lost the connection.
@@ -3029,7 +3029,7 @@ const adminServer=http.createServer(async(req,res)=>{
       adminOperator(req);
       const relationshipId=str(body.relationship_id,'relationship_id',128);
       const changed=store.db.prepare('UPDATE relationships SET ended_at=COALESCE(ended_at,?) WHERE relationship_id=?').run(new Date(store.nowMs()).toISOString(),relationshipId);
-      if(!changed.changes) throw new Error('relationship_not_found');
+      if(!changed.changes) throw new Error(refusalText('relationship_not_found'));
       return json(res,200,{relationship:store.db.prepare('SELECT * FROM relationships WHERE relationship_id=?').get(relationshipId)});
     }
     if(url.pathname==='/grants'&&req.method==='GET') {

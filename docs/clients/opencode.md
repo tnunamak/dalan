@@ -2,7 +2,7 @@
 
 [OpenCode](https://opencode.ai/) runs Dalan's local MCP server, so an OpenCode session can hand a whole job to your hosted worker and read the result back as tool calls. OpenCode configures MCP servers in the `"mcp"` block of its `opencode.json` (global: `$XDG_CONFIG_HOME/opencode/opencode.json`, usually `~/.config/opencode/opencode.json`; or a project `opencode.json`). Dalan registers there as an ordinary `type: "local"` stdio server.
 
-OpenCode has no native MCP Tasks and no push channel, and it does not surface MCP elicitation. Dalan degrades cleanly: the delegation task tool stays off, the plain tools do the work, and you learn a job finished by calling `dalan_wait`, which holds for 120 seconds by default (at most 1800) and can be called again. OpenCode has a shell, so every command-line feature works from inside it.
+OpenCode has no native MCP Tasks and no push channel, and it does not surface MCP elicitation. Dalan degrades cleanly: the delegation task tool stays off, the plain tools do the work, and you learn a job finished by calling `dalan_wait`, which holds for up to 295 seconds and can be called again. OpenCode has a shell, so every command-line feature works from inside it.
 
 ## What you get
 
@@ -15,7 +15,7 @@ OpenCode has no native MCP Tasks and no push channel, and it does not surface MC
 | Note to a job, message to a worker | `dalan_note`, `dalan_tell`, `dalan_untell` |
 | Host tools, chaining, apply or publish a patch | the `dalan` command in OpenCode's shell |
 
-Limits: no background push, so a finished job waits until the agent calls `dalan_wait` or `dalan_result`; no `dalan_delegate` (that tool needs MCP Tasks, which OpenCode does not declare, so the `opencode` profile leaves it out); each `dalan_wait` call holds at most 1800 seconds (120 by default); human-only questions still need the bridge operator.
+Limits: no background push, so a finished job waits until the agent calls `dalan_wait` or `dalan_result`; no `dalan_delegate` (that tool needs MCP Tasks, which OpenCode does not declare, so the `opencode` profile leaves it out); each `dalan_wait` call holds at most 295 seconds (the 305-second client timeout less a 10-second margin; longer requests are lowered to it); human-only questions still need the bridge operator.
 
 ## Setup
 

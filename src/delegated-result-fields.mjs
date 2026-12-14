@@ -25,7 +25,7 @@ export function describeHostCheckObservations(checks,delegated) {
   return {
     checks:observedOnly?checks.map(check=>({...check,evidence_scope:HOST_CHECK_EVIDENCE_SCOPE})):checks,
     ...(observedOnly?{check_evidence_scope:HOST_CHECK_EVIDENCE_SCOPE}:{}),
-    checks_summary:checks.length?`${introduction}: ${said.join('; ')}.`:"No check ran on the owner's machine for this job."
+    checks_summary:checks.length?`${introduction}: ${said.join('; ')}.`:"No check ran on the owner's machine for this job. To have tests run on future jobs, the owner can run `dalan checks enable OWNER/REPO`."
   };
 }
 const version = value => id(value) || (Number.isSafeInteger(value) && value >= 0);

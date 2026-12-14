@@ -137,7 +137,7 @@ test('mcp help matches both tools/list profiles and documents the delegation req
   }));
   assert.ok(!legacy.includes('dalan_delegate'));
   assert.ok(modernWithTasks.includes('dalan_delegate'));
-  assert.deepEqual(modernWithoutTasks, modernWithTasks);
+  assert.deepEqual(modernWithoutTasks, modernWithTasks.filter(name => name !== 'dalan_delegate'), 'a client that did not declare Tasks is not offered dalan_delegate');
   assert.deepEqual(documented, modernWithTasks, 'help must match advertised tool names');
   for (const name of legacy) assert.ok(documented.includes(name), name);
   assert.match(run.stdout, /^.*dalan_delegate.*requires the MCP Tasks extension/m);

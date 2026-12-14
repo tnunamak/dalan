@@ -23,7 +23,8 @@ import { legacyFixLoopName } from './legacy-names.mjs';
 import { LEGACY_PROFILE, canSee, resolveWorker, destinationDisclosure, destinationDifferences, destinationError, connectionsDigest } from './workers.mjs';
 import { TRUST } from './execution.mjs';
 import { inferWorkerReport, observeTransition } from './failure-type.mjs';
-import { ownerAccessError } from './requester-advice.mjs';
+import { backupBeforeMigration } from './pre-migration-backup.mjs';
+import { ownerAccessError, refusalText } from './requester-advice.mjs';
 import { homeOwnerTokens, readOwnerSecret } from './owner-capability.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { acquireSubscriptionStorage, SubscriptionCodec } from './subscription-storage.mjs';
@@ -99,7 +100,7 @@ function scopePathsOrNull(paths) {
   try { return JSON.parse(paths); } catch { return null; }
 }
 
-const SUPPORTED_SCHEMA_VERSION = 82;
+export const SUPPORTED_SCHEMA_VERSION = 82;
 const ADMISSION_RESERVATION_MS = 15_000;
 const monotonicMs=()=>Number(process.hrtime.bigint())/1e6;
 function systemBootId() {
@@ -485,6 +486,9 @@ function refuseDefaultHomeMigration(file, authorized) {
   }
 }
 
+// A claim refused for lack of lanes: the typed JSON refusal every capacity throw shares, with the fix in it.
+const capacityFull=(worker,message,fix)=>new Error(JSON.stringify({error:'capacity_full',worker,message,fix}));
+
 export class Store {
   constructor(file, options={}) {
     this.resumeIdleOption=options.resumeIdleMs;
@@ -537,6 +541,9 @@ export class Store {
       this.db.exec('PRAGMA busy_timeout=30000');
       const version = this.db.prepare('PRAGMA user_version').get().user_version;
       if (version > SUPPORTED_SCHEMA_VERSION) throw unsupportedSchemaVersion(version);
+      // An upgrade of an existing database keeps a consistent pre-upgrade copy first; a new or in-memory one has nothing to keep.
+      const filename=databasePath(file);
+      if (version > 0 && version < SUPPORTED_SCHEMA_VERSION && filename) backupBeforeMigration(this.db,filename,version);
       storage = acquireSubscriptionStorage(file);
       const current = this.db.prepare('PRAGMA user_version').get().user_version;
       if (current > SUPPORTED_SCHEMA_VERSION) throw unsupportedSchemaVersion(current);
@@ -2138,7 +2145,7 @@ export class Store {
   relationshipForSubmission(worker,relationshipId=null) {
     const relationship=this.db.prepare('SELECT * FROM relationships WHERE counterpart_ref=? ORDER BY created_at DESC, rowid DESC LIMIT 1').get(worker??'dot');
     if(relationshipId!==null&&relationshipId!==relationship?.relationship_id) throw new Error('relationship_mismatch');
-    if(relationship?.ended_at) throw new Error('relationship_ended');
+    if(relationship?.ended_at) throw new Error(refusalText('relationship_ended'));
     return relationship;
   }
   // The first job's owner receipt controls this handle, independently of the shared worker relationship.
@@ -3795,7 +3802,7 @@ export class Store {
   }
   setPublishGrant(relationshipId,grant) {
     const changed=this.db.prepare('UPDATE relationships SET publish_grant=? WHERE relationship_id=?').run(grant===null?null:JSON.stringify(grant),relationshipId);
-    if(!changed.changes) throw new Error('relationship_not_found');
+    if(!changed.changes) throw new Error(refusalText('relationship_not_found'));
     return this.db.prepare('SELECT * FROM relationships WHERE relationship_id=?').get(relationshipId);
   }
   recordScopedInputChunk(id, {epoch,worker,sha256,metadata,chunk,chunkCount}) {
@@ -4652,7 +4659,7 @@ export class Store {
     this.assertWorkerClaimSlot(worker,id);
     const reserved=this.admissionReservation(worker);
     const claimLimit=reserved?Math.min(capacity,this.limits.laneCapacity??6):capacity;
-    if(this.ordinaryLaneOccupancy(subject,worker,id,active)+(reserved&&reserved.request_id!==id?1:0)>=claimLimit) throw new Error('capacity_full');
+    if(this.ordinaryLaneOccupancy(subject,worker,id,active)+(reserved&&reserved.request_id!==id?1:0)>=claimLimit) throw capacityFull(worker,`Worker ${worker} already holds ${claimLimit} live claims for this principal.`,'wait for a running job to finish, or raise worker_lane_capacity (up to 10) in limits.json');
     this.assertUnstartedClaimRoom(subject,worker,id);
     this.assertClaimGap(id,subject,worker,active);
     this.recordPrPreflight(id,'claim',JSON.parse(a.payload),preflight,!!old);
@@ -4994,7 +5001,7 @@ export class Store {
     const reserved=this.admissionReservation(worker);
     if(!reserved||reserved.request_id===id) return;
     const limit=Math.min(this.limits.laneCapacity??6,this.capacity);
-    if(this.ordinaryLaneOccupancy(subject,worker,id)+1>=limit) throw new Error('capacity_full');
+    if(this.ordinaryLaneOccupancy(subject,worker,id)+1>=limit) throw capacityFull(worker,`Worker ${worker} has a lane reserved for another request.`,'wait for a running job to finish, or raise worker_lane_capacity (up to 10) in limits.json');
   }
   freeLanes(subject,worker='dot',laneCapacity=this.limits.laneCapacity??6,claimCapacity=this.capacity,requestId=null) {
     const stops=this.localHostStopCharges(worker);

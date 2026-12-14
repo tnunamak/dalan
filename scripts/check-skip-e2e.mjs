@@ -43,7 +43,7 @@ if(process.argv.includes('--fixture-server')) {
     // and scope policy, but replace the native-backend availability check too.
     hostCheckRefusal:(...args)=>{
       const refusal=policy.hostCheckRefusal(...args);
-      return refusal?.startsWith('resource_limits_unavailable: no enforced host budget backend on ') ? null : refusal;
+      return refusal?.startsWith('resource_limits_unavailable: host checks need Linux') ? null : refusal;
     }}});
   const {Workspace}=await import('../src/workspace.mjs');
   Workspace.prototype.runConfined=async function(requestId,dir,command,options) {

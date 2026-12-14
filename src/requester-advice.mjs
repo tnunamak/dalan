@@ -56,8 +56,20 @@ const facts = new Map(Object.entries({
   owner_access_unavailable:['response','The original work is unavailable to this requester.','Use the original owner context and retained work identity to recover it.'],
   owner_response_unavailable:['response','The bridge reply is unavailable.','Restore the bridge connection, then retry the read or check the original request before repeating a mutation.'],
   owner_result_unconfirmed:['response','The owner reply could not be confirmed.','Recover the original request with the same identity before repeating any action.'],
-  owner_request_refused:['response','No supported refusal detail was returned.','Inspect the original work from the same owner context before retrying.'],
+  owner_request_refused:['response','No supported refusal detail was returned.','Run `dalan get ID` (or dalan_result) for this job to read the original outcome, then retry from the same owner context.'],
+  capacity_full:['activation','Every claim lane for this worker is in use.','Wait for a running job to finish, or raise worker_lane_capacity (or worker_max_claims for one worker) in limits.json.'],
+  relationship_not_found:['admission','No relationship with that ID exists.','Run `dalan relationships` to see the current ones; `dalan worker allow` or `dalan connect start --worker NAME` creates one.'],
+  relationship_ended:['admission','The relationship for this worker has ended.','Run `dalan relationships` to see it; `dalan worker allow` or `dalan connect start --worker NAME` restores it.'],
+  capability_not_enabled:['runner','Workspace tools are not enabled for this worker.','Set DALAN_ENABLE_WORKSPACE=1 in the bridge service environment and give this worker the workspace grant (`dalan init --enable-workspace` when creating its profile), then restart the bridge.'],
+  sensitive_policy_unavailable:['runner','The owner\'s sensitive-path policy file is missing, unreadable or not mode 0600.','Restore a valid ~/.config/dot-bridge/submission-policy.json and run `chmod 600 ~/.config/dot-bridge/submission-policy.json`.'],
+  rate_limited:['runner','Too many calls in the last minute.','Wait for the stated retry_after seconds, then call again.'],
+  systemd_unavailable:['runner','Host tools need Linux with a systemd user manager.','Run the bridge on Linux with `systemctl --user` working; on macOS and Windows host tools are not supported on this platform.'],
 }));
+// One-line refusal text, `code: cause fix`, for a throw site that cannot reach the catalog's structured form.
+export function refusalText(code,detail='') {
+  const a=adviceFor(code);
+  return a?`${code}: ${detail||a.cause} ${a.fix}`:code;
+}
 
 const verdicts=new Set(['clarify','reject','defer']);
 export function adviceFor(code) {
