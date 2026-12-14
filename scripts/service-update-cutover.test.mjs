@@ -165,6 +165,18 @@ test('a candidate that cannot open the copy fails the rehearsal and the copy is 
   await assert.rejects(rehearseMigration({ home, candidate: mk(t) }), /no database migration entry/);
 });
 
+test('a live database that needs an upgrade but has lost its storage key fails the rehearsal with owner_key_required, before any switch', async t => {
+  const home = mk(t);
+  seedDatabase(home);
+  const { DatabaseSync } = await import('node:sqlite');
+  const db = new DatabaseSync(liveDb(home)); db.exec('PRAGMA user_version=70'); db.close();
+  fs.rmSync(`${liveDb(home)}.secrets/storage.key`);
+  const before = fs.readFileSync(liveDb(home));
+  await assert.rejects(rehearseMigration({ home, candidate: root }), /owner_key_required/);
+  assert.deepEqual(leftovers(home), [], 'the rehearsal copy is deleted');
+  assert.deepEqual(fs.readFileSync(liveDb(home)), before, 'the live database is not upgraded or changed');
+});
+
 test('a failed rehearsal refuses the update with candidate_migration_failed and switches nothing', async t => {
   const f = fixture(t);
   seedDatabase(f.home);
