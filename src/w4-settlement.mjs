@@ -19,7 +19,7 @@ const DAY = 86_400_000;
 // plus one day; the longest job the live bridge has ever run took 8.6 hours from submit to report.
 export const SETTLEMENT_DEFAULTS = Object.freeze({
   capacity: 1024, horizonMs: 8 * DAY, budget: 16, intervalMs: 5_000,
-  maxDrainAgeMs: 60_000, maxOldestDueAgeMs: 60_000, clockUncertaintyMs: 2_000,
+  maxDrainAgeMs: 60_000, maxOldestDueAgeMs: 60_000, clockUncertaintyMs: 2_000, retryLimit: 5,
 });
 const TERMINAL = "('finished','cancelled')";
 // v3 W4.1 "one indexed deadline row for each open job, pre-admission clarification, proposal, uncertain-effect reconcile
@@ -59,6 +59,11 @@ CREATE TABLE IF NOT EXISTS settlement_faults(
   repair_class TEXT NOT NULL CHECK(repair_class IN ('job_record_unreadable','disposition_refused','kind_unsupported')),
   at TEXT NOT NULL, alerted_at TEXT
 );
+-- A due row whose end met a transient refusal waits here, still open and charged, until its next attempt. The drain
+-- retries it with doubling backoff and isolates it only after retryLimit attempts, so one blip never costs a lane.
+CREATE TABLE IF NOT EXISTS settlement_retries(
+  seq INTEGER PRIMARY KEY, attempts INTEGER NOT NULL CHECK(attempts>=1), next_ms INTEGER NOT NULL, last_error TEXT
+);
 CREATE TRIGGER IF NOT EXISTS settlement_terminal AFTER UPDATE OF status ON assignments
 WHEN NEW.status IN ${TERMINAL} AND OLD.status NOT IN ${TERMINAL}
 BEGIN
@@ -94,6 +99,11 @@ const integrityOf = e => createHash('sha256').update(JSON.stringify([e.version, 
 // is not a corrupt business row). BUSY, LOCKED, NOMEM, READONLY, INTERRUPT, IOERR, CORRUPT, FULL, CANTOPEN, NOTADB.
 const STORAGE_CODES = new Set([5, 6, 7, 8, 9, 10, 11, 13, 14, 26]);
 const storageFailure = e => e?.code === 'ERR_SQLITE_ERROR' && STORAGE_CODES.has((e.errcode ?? 0) & 0xff);
+// A refusal that a later attempt can clear: a delivery that is still being reconciled, or one marked transient by
+// the code that threw it. Anything else is a fault of this one record and is isolated at once.
+const transientFault = e => e?.transient === true || /uncertain_delivery/.test(String(e?.message ?? ''));
+// Due rows the drain can act on now: due by the cutoff and not waiting out a retry backoff.
+const READY = `tenant=? AND state='open' AND due_ms<=? AND NOT EXISTS(SELECT 1 FROM settlement_retries r WHERE r.seq=settlement_envelopes.seq AND r.next_ms>?)`;
 const unverified = detail => Object.assign(new Error(detail), { settlementStorage: true });
 
 const typed = (code, detail, extra = {}) =>
@@ -154,8 +164,13 @@ export function createSettlement(store, options = {}) {
   function gate() {
     if (!armed) return { status: 'unarmed' };
     const o = observer();
-    const oldest = db.prepare("SELECT min(due_ms) due FROM settlement_envelopes WHERE tenant=? AND state='open' AND due_ms<=?")
-      .get(LOCAL_TENANT, store.nowMs()).due;
+    // Rows backfilled at first start were never promised by this drain; it settles them oldest first at its budget, and
+    // their backlog must not hold every submit and claim while it does (heartbeat and drain age still prove it runs).
+    // A row in retry backoff counts as due from its next attempt.
+    const now = store.nowMs();
+    const oldest = db.prepare(`SELECT min(max(e.due_ms, coalesce(r.next_ms, 0))) due FROM settlement_envelopes e
+      LEFT JOIN settlement_retries r ON r.seq=e.seq WHERE e.tenant=? AND e.state='open' AND e.due_source<>'backfill'
+      AND max(e.due_ms, coalesce(r.next_ms, 0))<=?`).get(LOCAL_TENANT, now).due;
     const view = { source: 'independent-index', tenant: LOCAL_TENANT, tick: o.tick,
       oldestDueSince: oldest == null ? null : Math.max(0, o.tick - (store.nowMs() - oldest)) };
     const verdict = service.admission(o, view);
@@ -263,9 +278,12 @@ export function createSettlement(store, options = {}) {
         receipt = store.transaction(() => {
           const m = meta();
           const step = m.opportunity_seq + 1;
-          const cutoff = Math.max(store.nowMs() - cfg.clockUncertaintyMs, m.cutoff_ms);
-          const due = db.prepare("SELECT * FROM settlement_envelopes WHERE tenant=? AND state='open' AND due_ms<=? ORDER BY due_ms,seq LIMIT ?")
-            .all(LOCAL_TENANT, cutoff, cfg.budget);
+          const now = store.nowMs();
+          const cutoff = Math.max(now - cfg.clockUncertaintyMs, m.cutoff_ms);
+          const due = db.prepare(`SELECT * FROM settlement_envelopes WHERE ${READY} ORDER BY due_ms,seq LIMIT ?`)
+            .all(LOCAL_TENANT, cutoff, now, cfg.budget);
+          const retry = db.prepare('SELECT attempts FROM settlement_retries WHERE seq=?');
+          const clearRetry = db.prepare('DELETE FROM settlement_retries WHERE seq=?');
           const removed = [];
           for (const e of due) {
             if (e.version !== ENVELOPE_VERSION || integrityOf(e) !== e.integrity) throw unverified(`envelope ${e.seq} failed its integrity check`);
@@ -281,6 +299,7 @@ export function createSettlement(store, options = {}) {
                 if (!handler) throw Object.assign(new Error(`no settlement handler for kind ${e.kind}`), { repairClass: 'kind_unsupported' });
                 settle(handler(e)?.outcome);
                 db.exec('RELEASE settlement_row');
+                clearRetry.run(e.seq);
                 removed.push(`e${e.seq}`);
                 continue;
               }
@@ -304,11 +323,21 @@ export function createSettlement(store, options = {}) {
                   .run(a.status === 'cancelled' ? (a.cancelled_reason === 'expired' ? 'expired' : 'cancelled') : 'finished', store.stamp(), e.seq);
               } else throw new Error(`unknown job state ${a.status}`);
               db.exec('RELEASE settlement_row');
+              clearRetry.run(e.seq);
             } catch (error) {
               db.exec('ROLLBACK TO settlement_row');
               db.exec('RELEASE settlement_row');
               if (storageFailure(error) || error?.settlementStorage) throw error;
+              const attempts = (retry.get(e.seq)?.attempts ?? 0) + 1;
+              if (transientFault(error) && attempts < cfg.retryLimit) {
+                // Still open and still charged; the next attempt comes after a doubling backoff.
+                db.prepare(`INSERT INTO settlement_retries(seq,attempts,next_ms,last_error) VALUES(?,?,?,?)
+                  ON CONFLICT(seq) DO UPDATE SET attempts=excluded.attempts,next_ms=excluded.next_ms,last_error=excluded.last_error`)
+                  .run(e.seq, attempts, now + cfg.intervalMs * 2 ** (attempts - 1), String(error?.message ?? error).slice(0, 200));
+                continue;
+              }
               fault = error;
+              clearRetry.run(e.seq);
             }
             if (fault) {
               const isolated = db.prepare("UPDATE settlement_envelopes SET state='isolated',outcome='settlement_fault',settled_at=? WHERE seq=? AND state='open'")
@@ -320,10 +349,10 @@ export function createSettlement(store, options = {}) {
             }
             removed.push(`e${e.seq}`);
           }
-          const empty = !db.prepare("SELECT 1 FROM settlement_envelopes WHERE tenant=? AND state='open' AND due_ms<=? LIMIT 1").get(LOCAL_TENANT, cutoff);
+          const empty = !db.prepare(`SELECT 1 FROM settlement_envelopes WHERE ${READY} LIMIT 1`).get(LOCAL_TENANT, cutoff, now);
           db.prepare('UPDATE settlement_service SET opportunity_seq=?,cutoff_ms=?,removed=?,empty=?,at=? WHERE id=1')
             .run(step, cutoff, removed.length, empty ? 1 : 0, store.stamp());
-          return { status: 'committed', tenant: LOCAL_TENANT, step, cutoff, removed, empty };
+          return { status: 'committed', tenant: LOCAL_TENANT, step, cutoff, now, removed, empty };
         });
       } catch (error) {
         lastError = String(error?.message ?? error).slice(0, 200);
@@ -332,7 +361,7 @@ export function createSettlement(store, options = {}) {
       // An independent read of the due index after commit is the witness for the round.
       const seqs = receipt.removed.map(id => Number(id.slice(1)));
       const stillOpen = new Set(seqs.length ? db.prepare(`SELECT seq FROM settlement_envelopes WHERE state='open' AND seq IN (${seqs.map(() => '?').join(',')})`).all(...seqs).map(r => r.seq) : []);
-      const oldest = db.prepare("SELECT min(due_ms) due FROM settlement_envelopes WHERE tenant=? AND state='open' AND due_ms<=?").get(LOCAL_TENANT, receipt.cutoff).due;
+      const oldest = db.prepare(`SELECT min(due_ms) due FROM settlement_envelopes WHERE ${READY}`).get(LOCAL_TENANT, receipt.cutoff, receipt.now).due;
       const witness = { source: 'independent-index', tenant: LOCAL_TENANT, tick: o.tick, step: receipt.step, cutoff: receipt.cutoff,
         removed: receipt.removed.filter((_, i) => !stillOpen.has(seqs[i])),
         oldestDueSince: oldest == null ? null : Math.max(0, o.tick - (store.nowMs() - oldest)) };

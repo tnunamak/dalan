@@ -239,3 +239,66 @@ test('AlertedFaultsAreMarkedByIncident', () => {
   assert.deepEqual(store.settlement.unalertedFaults(), []);
   store.db.close();
 });
+
+// A transient refusal (a delivery still being reconciled) must not cost a lane: the row stays open and charged, the
+// round still verifies, the gate stays open, and the next attempt after the backoff ends the job.
+test('TransientCancelRefusalIsRetriedThenSettles', () => {
+  const { store, clock } = open({ horizonMs: 10 * MIN, intervalMs: 5_000 });
+  submit(store, 'blip'); submit(store, 'steady');
+  const cancel = store.cancelInTransaction.bind(store);
+  let blips = 1;
+  store.cancelInTransaction = (id, ...rest) => {
+    if (id === 'blip' && blips-- > 0) throw new Error('uncertain_delivery: reconcile first');
+    return cancel(id, ...rest);
+  };
+  clock.t = 11 * MIN;
+  const first = store.settlement.drain();
+  assert.equal(first.status, 'verified', JSON.stringify(first));
+  assert.deepEqual(first.ended, ['steady']);
+  assert.equal(envelope(store, 'blip').state, 'open', 'a transient refusal keeps the obligation open');
+  assert.equal(store.db.prepare('SELECT count(*) n FROM settlement_faults').get().n, 0, 'a transient refusal is not a fault');
+  assert.equal(store.settlement.gate().status, 'qualified', 'a row in backoff does not hold the gate');
+  assert.equal(store.db.prepare('SELECT attempts FROM settlement_retries').get().attempts, 1);
+  clock.t += 5_000;
+  const second = store.settlement.drain();
+  assert.deepEqual(second.ended, ['blip'], JSON.stringify(second));
+  assert.equal(envelope(store, 'blip').outcome, 'capacity_timeout');
+  assert.equal(store.db.prepare('SELECT count(*) n FROM settlement_retries').get().n, 0);
+  store.db.close();
+});
+
+test('TransientRefusalIsIsolatedAfterTheRetryLimitAndAlertsByJob', () => {
+  const { store, clock } = open({ horizonMs: 10 * MIN, intervalMs: 5_000, retryLimit: 3 });
+  submit(store, 'stuck');
+  store.cancelInTransaction = () => { throw new Error('uncertain_delivery: reconcile first'); };
+  clock.t = 11 * MIN;
+  for (const wait of [0, 5_000, 10_000]) {
+    clock.t += wait;
+    assert.equal(store.settlement.drain().status, 'verified');
+  }
+  assert.deepEqual([envelope(store, 'stuck').state, envelope(store, 'stuck').outcome], ['isolated', 'settlement_fault']);
+  assert.deepEqual(store.settlement.unalertedFaults().map(f => [f.request_id, f.repair_class]), [['stuck', 'disposition_refused']]);
+  store.db.close();
+});
+
+// Jobs older than the horizon get an already-overdue envelope at first start. The drain settles them at its budget;
+// that backlog must not hold every submit and claim through the gate while it does.
+test('BackfilledOverdueBacklogDoesNotHoldTheGate', () => {
+  const { store, file } = open();
+  for (let i = 0; i < 12; i++) submit(store, `old-${i}`);
+  store.db.exec('DROP TRIGGER settlement_terminal; DROP TRIGGER settlement_fence_insert; DROP TRIGGER settlement_fence_update; DROP TABLE settlement_envelopes; DROP TABLE settlement_faults; DROP TABLE settlement_service;');
+  store.db.prepare('UPDATE assignments SET created_at=?').run(new Date(Date.now() - 9 * 86_400_000).toISOString());
+  store.db.close();
+  const { store: again, clock } = open({ budget: 2, maxOldestDueAgeMs: MIN, maxDrainAgeMs: 10 * MIN, intervalMs: 5_000 }, file);
+  assert.equal(again.db.prepare("SELECT count(*) n FROM settlement_envelopes WHERE due_source='backfill'").get().n, 12);
+  assert.equal(again.settlement.drain().status, 'verified');
+  clock.t = 2 * MIN;
+  assert.equal(again.settlement.drain().status, 'verified');
+  assert.ok(again.db.prepare("SELECT count(*) n FROM settlement_envelopes WHERE state='open'").get().n > 0, 'backlog remains');
+  assert.equal(again.settlement.gate().status, 'qualified', 'a backfill backlog does not hold the gate');
+  // Falsifier: the same rows counted as admitted deadlines do hold it.
+  again.db.exec("DROP TRIGGER IF EXISTS settlement_envelopes_no_update");
+  again.db.prepare("UPDATE settlement_envelopes SET due_source='admission'").run();
+  assert.equal(again.settlement.gate().reason, 'due-overdue');
+  again.db.close();
+});
