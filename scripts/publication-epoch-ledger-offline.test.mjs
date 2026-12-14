@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
 import { createFixturePublicationLedger, advanceFixturePublication } from '../src/publication-ledger.mjs';
 import { fixtureEgressOrder, projectFixturePublication } from '../src/publication-egress.mjs';
+import { createFixturePublicationJournal } from '../src/publication-fixture-journal.mjs';
 
 const intent={id:'fixture-intent',owner:'owner',audience:'reader',audience_generation:2,epoch:1,credential:'credential-1',
   work:'work',route_version:3,binding:'exact-binding',destination:'fork-one',base:'base-one',cutoff_ms:100};
@@ -82,4 +84,91 @@ test('LateEvidenceReturnsWithoutSecondTerminal', () => {
   assert.equal(projectFixturePublication(observed,{...reader,id:'other'}),null);
   assert.equal(event(terminal,'observe',{...fields,owner:'foreign'}).ledger.observations.length,0);
   assert.equal(send(observed,{now_ms:104}).effect,null);
+});
+
+// These native SQLite clients share only a disposable, process-local in-memory database.
+// No real Dalan Store, credential, sender, wall clock, or forge is involved.
+function journalClients(label, run) {
+  const clients = [];
+  function connect() {
+    const db = new DatabaseSync(`file:dalan-w3-journal-${label}?mode=memory&cache=shared`);
+    const journal = createFixturePublicationJournal(db);
+    clients.push(db);
+    return { db, journal };
+  }
+  try {
+    return run(connect(), connect(), connect);
+  } finally {
+    for (const db of clients.reverse()) {
+      if (db.isOpen) db.close();
+    }
+  }
+}
+
+const writeEvent = (type, overrides = {}) => ({ type, now_ms: 10, claim: 'dispatch-1', facts, ...overrides });
+
+test('NativeLedgerLostReservationAcknowledgementCannotAuthorizeAnEffect', () => {
+  journalClients('reservation', ({ journal: a }, { journal: b }) => {
+    const created = a.create(intent, 0);
+    assert.equal(created.revision, 0);
+    const lost = a.advance(intent.id, 0, writeEvent('reserve'), 'after_commit_before_reply');
+    assert.equal(lost.disposition, 'commit_acknowledgement_unknown');
+    assert.equal(lost.reservationWitness, null);
+    assert.equal(lost.effect, null);
+    const saved = b.read(intent.id);
+    assert.equal(saved.phase, 'reserved');
+    assert.equal(saved.revision, 1);
+    const forged = b.advance(intent.id, saved.revision, writeEvent('ack', { positive: true, witness: {} }));
+    assert.equal(forged.disposition, 'reservation_witness_unavailable');
+    assert.equal(b.advance(intent.id, saved.revision, writeEvent('egress')).effect, null);
+    assert.equal(b.read(intent.id).attempts, 0);
+    assert.equal(a.create(intent, 0), null);
+  });
+});
+
+test('NativeLedgerLostEgressAcknowledgementSurvivesConnectionRestartWithoutSecondOrder', () => {
+  journalClients('egress', ({ journal: a }, { journal: b, db }, connect) => {
+    a.create(intent, 0);
+    const reserved = a.advance(intent.id, 0, writeEvent('reserve'));
+    assert.equal(reserved.disposition, 'claim_reserved');
+    assert.ok(reserved.reservationWitness);
+    const event = writeEvent('ack', { witness: reserved.reservationWitness });
+    assert.equal(b.advance(intent.id, 1, event).disposition, 'reservation_witness_unavailable');
+    const confirmed = a.advance(intent.id, 1, event);
+    assert.equal(confirmed.disposition, 'dispatch_acknowledged');
+    assert.equal(b.read(intent.id).revision, 2);
+
+    const lost = b.advance(intent.id, 2, writeEvent('egress', { now_ms: 30 }), 'after_commit_before_reply');
+    assert.equal(lost.disposition, 'commit_acknowledgement_unknown');
+    assert.equal(lost.effect, null);
+    assert.equal(a.advance(intent.id, 2, writeEvent('egress', { now_ms: 30 })).disposition, 'revision_stale');
+    db.close();
+    const { journal: resumed } = connect();
+    const saved = resumed.read(intent.id);
+    assert.equal(saved.phase, 'effect_uncertain');
+    assert.equal(saved.attempts, 1);
+    assert.equal(saved.effect_id, 'fixture-intent-epoch-1');
+    assert.equal(Object.hasOwn(saved, 'effect'), false);
+    assert.equal(resumed.advance(intent.id, saved.revision, writeEvent('egress', { now_ms: 31 })).effect, null);
+  });
+});
+
+test('NativeLedgerBeforeCommitRollbackDiscardsTheOrderAndCASRejectsAnotherReader', () => {
+  journalClients('rollback', ({ journal: a }, { journal: b }) => {
+    a.create(intent, 0);
+    const reserved = a.advance(intent.id, 0, writeEvent('reserve'));
+    a.advance(intent.id, 1, writeEvent('ack', { witness: reserved.reservationWitness }));
+    const prior = b.read(intent.id);
+    const failed = a.advance(intent.id, prior.revision, writeEvent('egress', { now_ms: 30 }), 'before_commit');
+    assert.equal(failed.disposition, 'fixture_rolled_back');
+    assert.equal(failed.effect, null);
+    assert.deepEqual(b.read(intent.id), prior);
+
+    const safe = b.advance(intent.id, prior.revision, writeEvent('egress', { now_ms: 31 }));
+    assert.equal(safe.disposition, 'inert_effect_order');
+    assert.equal(safe.effect.simulation_only, true);
+    assert.equal(a.advance(intent.id, prior.revision, writeEvent('egress', { now_ms: 31 })).disposition, 'revision_stale');
+    assert.equal(a.advance(intent.id, prior.revision + 1, writeEvent('egress', { now_ms: 32 })).effect, null);
+    assert.equal(b.read(intent.id).attempts, 1);
+  });
 });
