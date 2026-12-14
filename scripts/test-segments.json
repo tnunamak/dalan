@@ -672,5 +672,6 @@
   "node scripts/w2-owner-inbox-stream-test.mjs",
   "node --test scripts/t3-scope-gate.test.mjs",
   "node scripts/requester-allowance-visibility-test.mjs",
-  "node --test scripts/w2-attention-ledger-test.mjs"
+  "node --test scripts/w2-attention-ledger-test.mjs",
+  "node --test scripts/work-use-receipt-test.mjs"
 ]
