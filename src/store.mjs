@@ -4433,7 +4433,9 @@ export class Store {
     } else this.db.prepare('INSERT INTO claims(request_id,claimant,claim_id,claimed_at,subject,last_claim_activity_at,last_seen_note_seq,worker,lane_key,lane_scope,acquisition_id,lease_ms,connection_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id,claimant,claimId,claimedAt,subject,claimedAt,seen,worker,laneKey,laneScope,acquisitionId,leaseMs,connectionId??null);
     this.setClaimDeadlineInTransaction(id,leaseMs,runTimeoutMs,handoffStartMs,runCap);
     if(a.status==='queued') {
-      this.recordPassedOver(id,worker);
+      // A bridge-selected batch or handoff is not a worker jumping the line.
+      // Earlier work may have been refused or not available on this route.
+      if(batchMode!=='queued'&&handoffStartMs===null)this.recordPassedOver(id,worker);
       this.db.prepare("UPDATE assignments SET eligible_since=NULL WHERE target_worker=? AND status='queued' AND request_id<>? AND eligible_since IS NOT NULL").run(worker,id);
     }
     this.db.prepare("UPDATE assignments SET status='claimed',listed_count=0,last_listed_at=NULL,skipped_at=NULL,eligible_since=NULL,passed_over=0 WHERE request_id=?").run(id);

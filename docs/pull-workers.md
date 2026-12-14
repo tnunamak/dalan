@@ -41,6 +41,8 @@ The bridge offers eligible queued assignments in order up to the current grant c
 
 A batch slot applies to the queue entry it actually selected. If the job leaves the queue and returns while the claim is being prepared, that old slot reports `queue_entry_changed`; a fresh acquisition can select the job in its current queue order. Other slots and exact replays still work as before.
 
+Bridge-selected batches and automatic handoffs do not mark an earlier job as skipped by the worker. An explicit claim for a later job can still count as a pass-over under legacy queue rules.
+
 When that ceiling is on, free lanes and claimable lanes can differ: the worker may have room for running jobs but have no allowance to take another job before starting one it already holds. The batch offer reports `unstarted_claim_limit` when that is the blocker. A queue read or progress note alone does not open startup room. An existing grant and its exact replay are still usable.
 
 Operators can set a per-worker ceiling in `limits.json` with `worker_max_claims`, for example `{"worker_max_claims":{"hosted_worker":3}}`. This is a hard live-grant limit across principals for that worker, not an additional slot budget. An offer may be lower because the worker declares fewer slots, other limits apply, or work is not ready. Unconfigured workers keep their existing capacity.

@@ -335,3 +335,62 @@ test('BatchQueueEntrySkipsPreparationForAlreadyStaleSlot',async t=>{
   assert.deepEqual(result.acquisition_receipt.slots[1],noGrant(1,'queue_entry_changed',ids[1]));
   assert.equal(store.get(ids[1]).status,'queued');
 });
+
+function passOverFixture(t,older,later,{nativeOlder=null}={}) {
+  const store=new Store(':memory:',{now:()=>start});
+  t.after(()=>store.db.close());
+  const submit=(request_id,protocol)=>store.submit({
+    schema_version:1,request_id,brief:'Ordered pass-over fixture.',inputs:[],
+    expected_output:'Result',execution_scope:'read-only',...(protocol?{protocol}:{}),
+  },{mode:'none'},null,'owner');
+  if(nativeOlder) submit(nativeOlder,{profile:'job-v0',source:'fixture',scope:'read-only',
+    policy:'fixture',destination:'owner-inbox',retain_until_ms:start+86400000});
+  submit(older);
+  for(const id of later) submit(id);
+  store.recordListed(store.listPending(worker),8,worker,true);
+  const row=id=>store.db.prepare('SELECT passed_over,skipped_at FROM assignments WHERE request_id=?').get(id);
+  return {store,row};
+}
+
+test('OrderedBatchDoesNotPenalizeAnEarlierRefusedOrSeparateRouteJob',async t=>{
+  const older='pass_over_batch_older',native='pass_over_native_older';
+  const later=['pass_over_batch_later_1','pass_over_batch_later_2','pass_over_batch_later_3'];
+  const {store,row}=passOverFixture(t,older,later,{nativeOlder:native});
+  assert.equal(store.listPending(worker).some(entry=>entry.request_id===native),true);
+  assert.deepEqual(store.listPending(worker,{batch:true}).map(x=>x.request_id),[older,...later]);
+  const claim=take(store);
+  for(const [i,id] of later.entries()) {
+    const result=await store.claimBatch({...options,acquisitionId:'ordered-fairness-'+i},(requestId,key,mode)=>{
+      if(requestId===older)throw new Error('synthetic preflight deferred');
+      return claim(requestId,key,mode);
+    });
+    assert.deepEqual(result.acquisition_receipt.slots[0],noGrant(0,'claim_refused',older));
+    assert.deepEqual(result.claims.map(grant=>grant.request_id),[id]);
+  }
+  assert.deepEqual({...row(older)},{passed_over:0,skipped_at:null});
+  assert.deepEqual({...row(native)},{passed_over:0,skipped_at:null});
+  const fresh=await store.claimBatch({...options,next:1,acquisitionId:'ordered-fairness-refill'},claim);
+  assert.equal(fresh.claims[0].request_id,older);
+});
+
+test('ExplicitSingleClaimsStillRecordAnActualPassOver',t=>{
+  const older='pass_over_exact_older';
+  const later=['pass_over_exact_later_1','pass_over_exact_later_2','pass_over_exact_later_3'];
+  const {store,row}=passOverFixture(t,older,later);
+  const claim=take(store);
+  for(const [i,id] of later.entries()) assert.equal(claim(id,'exact-fairness-'+i,undefined).request_id,id);
+  assert.equal(row(older).passed_over,3);
+  assert.equal(row(older).skipped_at,new Date(start).toISOString());
+});
+
+test('AutomaticHandoffsDoNotPenalizeTheWorkerForAnotherQueueChoice',t=>{
+  const older='pass_over_handoff_older';
+  const later=['pass_over_handoff_later_1','pass_over_handoff_later_2','pass_over_handoff_later_3'];
+  const {store,row}=passOverFixture(t,older,later);
+  for(const [i,id] of later.entries()) {
+    const granted=store.claim(id,claimant,subject,8,null,worker,'handoff-fairness-'+i,
+      options.leaseMs,undefined,null,null,null,30_000);
+    assert.equal(granted.request_id,id);
+  }
+  assert.deepEqual({...row(older)},{passed_over:0,skipped_at:null});
+});
