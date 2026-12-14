@@ -100,7 +100,7 @@ try {
   setGrant(); fs.writeFileSync(fail,'fail');
   const failed=await answer({...row,request_id:'materialize_acp_fail'});
   assert.match(failed,/Publication unverified: draft pull request not confirmed/);
-  assert.match(failed,/Branch push succeeded: dalan\/materialize_acp_fail/);
+  assert.match(failed,/Push command succeeded; remote head not independently verified: dalan\/materialize_acp_fail/);
   assert.match(failed,/A draft pull request may already exist/);
   assert.doesNotMatch(failed,/push only|dalan apply|Verified head SHA/);
   assertSealedFetch(failed, 'materialize_acp_fail');
@@ -124,7 +124,7 @@ try {
   git(work,'remote','remove','duplicate');
   const stale=await bridge.materializeBuildResult(row,'Changed a.txt',patch,null,{cwd:work,getCurrent:async()=>({...row,revised_by:'new'})});
   assert.match(stale,/Publication unverified: sealed publication inputs changed/);
-  assert.match(stale,/Observed remote branch: dalan\/materialize_acp_1/);
+  assert.match(stale,/Readback found the prepared commit: dalan\/materialize_acp_1/);
   assert.doesNotMatch(stale,/push only|dalan apply|Verified head SHA/);
   assertSealedFetch(stale, row.request_id);
   // A new-path install keeps the policy in the same resolved root as the CLI.
