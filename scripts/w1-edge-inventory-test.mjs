@@ -21,8 +21,9 @@ const pass=message=>console.log(`PASS ${message}`);
 // claim_edge: discloses or enables effect-capable work for one job; requires the current claim and refuses any other.
 //   `entry` is the Store/Workspace call in the server case body that performs the claim assert.
 // grant: the grant transaction itself (it writes the mark).
-// readback: no execution capability (queued titles, immutable assignment facts, messages). Claim-scoped parts of `get`
-//   (pinned input) assert the claim inside pinnedSourceReply.
+// readback: no execution capability (queued titles and triage, immutable assignment facts, notes and answers, messages).
+//   Claim-scoped parts of `get` (pinned input) assert the claim inside pinnedSourceReply. A stale epoch may still read these
+//   texts; they carry no token, credential or signed URL, so they are classified, not refused (W1 v3-silent).
 // worker_grant: per-worker tool-registry or owner-notice grants, not mediated by a job claim in v1.
 //   W1 v3-silent: registry tools carry no job context in v1, so there is no epoch to check; their grants and audit are the
 //   registry's. t3_* thread tools additionally bind to live claims (tool-registry t3Threads uses liveHeldClaim).
@@ -30,6 +31,7 @@ const TOOLS={
   claim:{kind:'grant'},
   renew_claim:{kind:'claim_edge',entry:'store.renewClaim('},
   progress:{kind:'claim_edge',entry:'store.progress('},
+  checkpoint:{kind:'claim_edge',entry:'store.progress('},
   release:{kind:'claim_edge',entry:'store.releaseWorkerClaim('},
   ask_question:{kind:'claim_edge',entry:'store.askQuestion('},
   consume_answer:{kind:'claim_edge',entry:'store.consumeAnswer('},
@@ -62,14 +64,17 @@ const REGISTRY_HANDLERS={
   worker_refusal:{kind:'claim_edge',file:'src/server.mjs',entry:'store.assertFinishClaim(args.request_id,args.claim_id,subject,worker)'},
   worker_question:{kind:'claim_edge',file:'src/server.mjs',entry:'store.assertClaim(args.request_id,args.claim_id,subject,worker)'},
   snapshot_read:{kind:'claim_edge',file:'src/lent-snapshot.mjs',entry:'store.assertClaim(request, args.claim_id, subject, worker)'},
-  command:{kind:'claim_edge',file:'src/lent-tools.mjs',entry:'now2.claim?.epoch === holds?.epoch'},
-  lent_follow:{kind:'worker_grant'},lent_files:{kind:'worker_grant'},lent_cancel:{kind:'worker_grant'},t3_post:{kind:'worker_grant'},
+  command:{kind:'claim_edge',file:'src/lent-tools.mjs',entry:'if (!holds || !heldByCaller(holds))'},
+  // Disclosure or stop only, no new effect: follow and files read the worker's own run output, cancel only stops a run.
+  lent_follow:{kind:'worker_grant'},lent_files:{kind:'worker_grant'},lent_cancel:{kind:'worker_grant'},
+  // W1 v3-silent: an owner notice post is a standing per-worker capability, not a job edge.
+  t3_post:{kind:'worker_grant'},
 };
 // HTTP routes a worker-side caller reaches outside /mcp, and every other route literal (owner, operator, requester,
 // public). /a2a-worker/step: operator-driven bridge-as-worker; its adapter asserts the claim (a2a-worker-adapter.mjs).
 // /protocol/service/: capability-header protocol services for native protocol jobs.
 const WORKER_HTTP={'/a2a-worker/step':'operator_driven_claim_edge','/protocol/service/':'protocol_capability'};
-const NON_WORKER_HTTP=new Set(['/a2a','/a2a/agent-card','/abandon','/allocator-holds','/accept','/admission','/answer','/artifact','/audit',
+const NON_WORKER_HTTP=new Set(['/owner-inbox','/owner-inbox/ack','/worker/removed','/protocol/ack','/reject','/reconcile','/local-attachments/verify','/local-attachments/apply-material','/local-attachments/applied','/a2a','/a2a/agent-card','/abandon','/allocator-holds','/accept','/admission','/answer','/artifact','/audit',
   '/backfill-objectives','/break','/breaks','/break-usage-backfill','/cancel','/cancel-grace','/cancel-if-queued','/claims',
   '/connect/','/connect/add-client','/connect/allow-callback','/connect/approve','/connect/cleanup-self-check','/connect/clients',
   '/connect/list','/connect/pending','/connect/remove-client','/connect/reset','/connect/revoke','/connect/signal-token',
@@ -115,6 +120,8 @@ const block=(text,open,close)=>{const at=text.indexOf(open);assert(at>=0,`${open
     if(k==='claim_edge') assert(fs.readFileSync(path.join(root,file),'utf8').includes(entry),`registry handler ${kind} no longer asserts the current claim (${entry} in ${file})`);
   }
   const routes=new Set([...server.matchAll(/pathname==='([^']*)'|pathname\.startsWith\('([^']*)'\)|req\.url==='([^']*)'/g)].map(m=>m[1]??m[2]??m[3]));
+  // Routes matched as a list: ['/a','/b'].includes(url.pathname).
+  for(const m of server.matchAll(/\[((?:'\/[^']*',?)+)\]\.includes\(url\.pathname\)/g)) for(const r of m[1].matchAll(/'([^']*)'/g)) routes.add(r[1]);
   for(const route of routes) assert(WORKER_HTTP[route]||NON_WORKER_HTTP.has(route),`HTTP route ${route} is not classified in scripts/w1-edge-inventory-test.mjs`);
   pass(`${advertised.size} advertised tools, ${cases.size} switch cases, ${kinds.size} registry handlers and ${routes.size} HTTP routes are classified`);
 }
@@ -142,6 +149,7 @@ try {
   const refusedStale=/claim_superseded|invalid claim/;
   const calls={
     progress:()=>store.progress(id,stale,'late note',subject,false,worker),
+    checkpoint:()=>store.progress(id,stale,'CHECKPOINT v1: {"key":"late","summary":"late","artifact_ids":[]}',subject,false,worker),
     release:()=>store.releaseWorkerClaim(id,stale,1,'late release',{subject,worker}),
     ask_question:()=>store.askQuestion(id,stale,'q1','late question?',subject,worker),
     consume_answer:()=>store.consumeAnswer(id,stale,'q1',subject,worker),
@@ -164,7 +172,7 @@ try {
   assert.throws(()=>store.progress(id,second.claim_id,'rival',subject,false,'rival'),/invalid claim|assignment not found/);
   // The current epoch acts.
   assert.equal(store.progress(id,second.claim_id,'current epoch works',subject,false,worker).recorded,true);
-  assert.equal(store.db.prepare("SELECT COUNT(*) n FROM progress WHERE request_id=? AND note LIKE 'late%'").get(id).n,0,'a refused call wrote progress');
+  assert.equal(store.db.prepare("SELECT COUNT(*) n FROM progress WHERE request_id=? AND (note LIKE 'late%' OR note LIKE 'CHECKPOINT%')").get(id).n,0,'a refused call wrote progress');
   pass(`a previous-epoch claim is refused at all ${Object.keys(calls).length} claim-edge entry points; the current epoch acts`);
   store.db.close();
 } finally {

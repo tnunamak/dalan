@@ -321,7 +321,7 @@ export function createLentTools({ store, lent, environments, source, claimSource
   }
 
   const toArg = value => typeof value === 'string' ? value : String(value);
-  async function runCommand({ tool, worker, args, config, idempotencyKey, grantScope }) {
+  async function runCommand({ tool, worker, args, config, idempotencyKey, grantScope, context }) {
     const requestId = grantScope?.request_id;
     let row;
     try { row = store.get(requestId); } catch { throw new RegistryError('tool_unavailable', 'tool unavailable'); }
@@ -329,8 +329,17 @@ export function createLentTools({ store, lent, environments, source, claimSource
     const leaseLive = claimId => { try { const c = db.prepare("SELECT * FROM claims WHERE request_id=? AND claim_id=? AND state='active'").get(requestId, claimId); return !!c && !store.leaseExpired(c); } catch { return false; } };
     const holds = row.status === 'claimed' && !row.cancelled_at && row.claim && (row.claim.worker === undefined || row.claim.worker === worker) && leaseLive(row.claim.claim_id) ? row.claim : null;
     const sources = {}, facts = {};
+    // v3 W1.2 (W1-20): a run starts only for the session that holds the job's current claim. The worker name alone is not
+    // enough: an earlier epoch of the same worker (another subject, or a replaced connection) is refused. A server call always
+    // carries its principal as context; a direct in-process call without one keeps the worker-name check.
+    const heldByCaller = claim => {
+      if (!context) return true;
+      const c = db.prepare("SELECT * FROM claims WHERE request_id=? AND claim_id=? AND state='active'").get(requestId, claim.claim_id);
+      if (!c || c.subject !== context.subject) return false;
+      try { store.assertMutationConnection(requestId, c, context.builtin ? (context.connection_id ?? '') : null); return true; } catch { return false; }
+    };
     const claimed = () => {
-      if (!holds) throw new RegistryError('no_active_claim', 'this tool starts runs only while you hold the claim on its job; claim the job first');
+      if (!holds || !heldByCaller(holds)) throw new RegistryError('no_active_claim', 'this tool starts runs only while you hold the claim on its job; claim the job first');
       return holds;
     };
     try {
