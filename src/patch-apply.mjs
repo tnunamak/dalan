@@ -302,6 +302,8 @@ function scanPublicationText(bytes, budget) {
   budget.remaining();
 }
 
+const localObjectReadEnvironment=env=>({...env,GIT_NO_LAZY_FETCH:'1',GIT_ALLOW_PROTOCOL:''});
+
 // Inspect the actual new-side blobs, not diff text or working-tree files. This
 // rejects standard LFS declarations and scans these exact changed bytes only.
 function verifyPreparedBlobs(worktree, objects, budget, env) {
@@ -311,7 +313,7 @@ function verifyPreparedBlobs(worktree, objects, budget, env) {
   if(objects.length>4096) throw refuse();
 
   const input=Buffer.from(objects.join('\n')+'\n');
-  const localRead={...env,GIT_NO_LAZY_FETCH:'1',GIT_ALLOW_PROTOCOL:''};
+  const localRead=localObjectReadEnvironment(env);
   const localBatch=option=>{
     const result=budget.git(worktree,['cat-file',option],input,localRead,'buffer');
     if(result.error || result.status!==0 || !Buffer.isBuffer(result.stdout)) throw refuse();
@@ -347,6 +349,23 @@ function verifyPreparedBlobs(worktree, objects, budget, env) {
     scanPublicationText(blob,budget);
   }
   if(offset!==bytes.length) throw refuse();
+}
+
+// Validate the exact object the private index produced. The reported tree and
+// parent are not enough: the commit can also carry different identity, text or
+// headers. This uses the selected legacy identity, not an enrolled signer.
+function verifyPreparedCommit(worktree,{head,tree,parent,title,introduction,env,budget}) {
+  const identity=role=>env['GIT_'+role+'_NAME']+' <'+env['GIT_'+role+'_EMAIL']+'> '+env['GIT_'+role+'_DATE'];
+  const expected=Buffer.from([
+    'tree '+tree,'parent '+parent,'author '+identity('AUTHOR'),'committer '+identity('COMMITTER'),
+    '',title,'',introduction,'',
+  ].join('\n'));
+  const read=budget.git(worktree,['cat-file','commit',head],undefined,localObjectReadEnvironment(env),'buffer');
+  if(read.error || read.status!==0 || !Buffer.isBuffer(read.stdout) || !read.stdout.equals(expected) ||
+     createHash('sha1').update('commit '+expected.length+'\0').update(expected).digest('hex')!==head) {
+    throw publicationError('selection','materialize prepared commit bytes do not match the selected unsigned commit');
+  }
+  scanPublicationText(read.stdout,budget);
 }
 
 async function materializePatch({dir, temp, body, sha256, baseSha, files, commitDate, repo, branch, title, description, introduction, recheck, fetchBase, budget, rememberCleanup}) {
@@ -448,13 +467,15 @@ async function materializePatch({dir, temp, body, sha256, baseSha, files, commit
     }
     for(const name of prepared.paths) scanPublicationText(Buffer.from(name),budget);
     verifyPreparedBlobs(worktree,prepared.objects,budget,privateEnv);
-    prepGit(worktree,['commit','--no-gpg-sign','-m',title,'-m',introduction],'commit private index with local identity',
+    prepGit(worktree,['-c','i18n.commitEncoding=UTF-8','commit','--no-gpg-sign','--cleanup=verbatim','-m',title,'-m',introduction],
+      'commit private index with local identity',
       undefined,commitEnv);
     const [preparedHead,parent,committedTree,...preparedExtra]=prepGit(worktree,['show','-s','--format=%H %P %T','HEAD'],
       'read exact prepared commit').split(/\s+/u);
     if(!/^[a-f0-9]{40}$/.test(preparedHead) || parent!==baseSha || committedTree!==preparedTree || preparedExtra.length) {
       throw publicationError('selection','materialize commit no longer matches the prepared parent and tree');
     }
+    verifyPreparedCommit(worktree,{head:preparedHead,tree:preparedTree,parent:baseSha,title,introduction,env:commitEnv,budget});
     const tip = gitCmd(worktree,['ls-remote','--heads',remote,ref],'inspect scoped remote branch',undefined,true);
     if(tip) {
       const cols=tip.split(/\s+/);

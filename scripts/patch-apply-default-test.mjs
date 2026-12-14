@@ -268,27 +268,42 @@ test('materialize will not carry a sealed time or captured draft text across a c
 // no command, remote, configuration file, credential reader, or endpoint is opened by this probe.
 function preparedCommitProbe({ changedParent = false, changedTree = false, wrongChangedPath = false,
   priorTip = null, listedDraft = true, loseDraftReply = false, rawChanges, actualChanges, objectBodies = new Map(), blobFailure, files = ['item.txt'], title = 'Fixture patch', description = 'Fixture',
-  introduction = 'Fixture', selectionCut = () => {} } = {}) {
+  introduction = 'Fixture', selectionCut = () => {}, alterCommit = text => text, incorrectCommitOid = false } = {}) {
   const source = fs.readFileSync(new URL('../src/patch-apply.mjs', import.meta.url), 'utf8');
   const marker = source.indexOf('function githubPushRepo(');
   const end = source.indexOf('// git apply from a subdirectory', marker);
   assert.ok(marker >= 0 && end > marker);
-  const base = 'a'.repeat(40), baseTree = 'b'.repeat(40), tree = 'c'.repeat(40), head = 'd'.repeat(40);
+  const base = 'a'.repeat(40), baseTree = 'b'.repeat(40), tree = 'c'.repeat(40);
+  const author = 'Fixture Author <author@example.invalid> 1700000000 +0530';
+  const committer = 'Fixture Committer <committer@example.invalid> 1710000000 -0600';
+  const rawCommit = Buffer.from(alterCommit(
+    [`tree ${tree}`,`parent ${base}`,`author ${author}`,`committer ${committer}`, '', title, '', introduction, ''].join('\n'),
+  ));
+  const head = incorrectCommitOid ? 'd'.repeat(40) :
+    createHash('sha1').update('commit ' + rawCommit.length + '\0').update(rawCommit).digest('hex');
   const body = Buffer.from('sealed fixture patch');
   const commands = [];
   const ref = 'refs/heads/dalan/fixture-request';
   const seal = createHash('sha256').update(body).digest('hex');
   const row = stdout => ({ status: 0, stdout, stderr: '' });
-  let postCheck = false, remoteHead = priorTip;
+  let postCheck = false, remoteHead = priorTip === 'exact' ? head : priorTip;
   const forgeCommands = [];
   const gitReply = (args, input, env, encoding) => {
     commands.push(args);
     if (args.includes('rev-parse') && args.includes('--show-toplevel')) return row('/fixture/repo');
     if (args.includes('remote') && args.includes('get-url')) return row('https://github.com/fixture/repo');
     if (args.includes('remote')) return row('origin');
+    if (args[0] === 'cat-file' && args[1] === 'commit') {
+      assert.deepEqual(args, ['cat-file', 'commit', head]);
+      assert.equal(encoding, 'buffer');
+      assert.equal(env?.GIT_ALLOW_PROTOCOL, '');
+      assert.equal(env?.GIT_NO_REPLACE_OBJECTS, '1');
+      assert.equal(env?.GIT_NO_LAZY_FETCH, '1');
+      return row(rawCommit);
+    }
     if (args.includes('check-ref-format') || args.includes('worktree') || args.includes('read-tree')
         || args.includes('apply') || args.includes('commit') || args.includes('add')) return row('');
-    if (args.includes('var')) return row('Fictional Owner <owner@example.invalid> 1700000000 +0000');
+    if (args.includes('var')) return row(args.includes('GIT_AUTHOR_IDENT') ? author : committer);
     if (args.includes('write-tree')) return row(tree);
     if (args.includes('rev-parse') && args.some(arg => arg === base + '^{tree}')) return row(baseTree);
     if (args.includes('diff-tree')) {
@@ -387,7 +402,7 @@ test('materialize rejects a changed prepared tree, parent or unapproved path bef
 });
 
 test('materialize an exact existing branch can recover an observed draft without any new write', async () => {
-  const f = preparedCommitProbe({ priorTip: 'd'.repeat(40) });
+  const f = preparedCommitProbe({ priorTip: 'exact' });
   assert.equal((await f.run()).verified_head_sha, f.head);
   assert.equal(f.forgeCommands.filter(args => args.includes('list')).length, 1);
   assert.equal(f.forgeCommands.filter(args => args.includes('create')).length, 0);
@@ -403,7 +418,7 @@ test('materialize an equivalent but different existing commit never becomes the 
 });
 
 test('materialize an existing branch without visible draft does not start another write', async () => {
-  const f = preparedCommitProbe({ priorTip: 'd'.repeat(40), listedDraft: false });
+  const f = preparedCommitProbe({ priorTip: 'exact', listedDraft: false });
   await assert.rejects(f.run(), error => error.publicationCode === 'draft_unconfirmed'
     && error.remote_effect?.branch_state === 'observed' && error.remote_effect.draft_attempted === false);
   assert.equal(f.forgeCommands.filter(args => args.includes('list')).length, 1);
@@ -524,13 +539,13 @@ test('native local Git validates prepared mode-only bytes and withholds a change
 test('materialize reads the exact prepared blobs with local-only Git, but deletion discloses no new blob', async () => {
   const plain = preparedCommitProbe();
   assert.equal((await plain.run()).verified_head_sha, plain.head);
-  const reads = plain.commands.filter(args => args.includes('cat-file'));
+  const reads = plain.commands.filter(args => args.includes('--batch-check') || args.includes('--batch'));
   assert.deepEqual(reads, [['cat-file', '--batch-check'], ['cat-file', '--batch']]);
   const remove = preparedCommitProbe({
     rawChanges: materializeRawChange({ newMode: '000000', newObject: '0'.repeat(40), status: 'D' }),
   });
   await remove.run();
-  assert.ok(!remove.commands.some(args => args.includes('cat-file')));
+  assert.ok(!remove.commands.some(args => args.includes('--batch-check') || args.includes('--batch')));
 });
 
 test('materialize retains a sealed patch when its prepared bytes are a standard LFS pointer', async () => {
@@ -599,4 +614,75 @@ test('materialize does not carry an older scan policy through branch or draft se
     assert.equal(f.commands.filter(args => args.includes('push')).length, changedAt === 'pr' ? 1 : 0);
     assert.ok(!f.forgeCommands.some(args => args.includes('create')));
   }
+});
+
+test('materialize verifies the raw unsigned commit before any scoped branch operation', async () => {
+  const f = preparedCommitProbe();
+  assert.equal((await f.run()).verified_head_sha, f.head);
+  const read = f.commands.findIndex(args => args[0] === 'cat-file' && args[1] === 'commit');
+  const firstRemote = f.commands.findIndex(args => args.includes('ls-remote'));
+  assert.ok(read >= 0 && read < firstRemote);
+});
+
+test('materialize rejects a prepared commit that changed selected authorship, message or headers', async () => {
+  for (const alterCommit of [
+    text => text.replace('1700000000 +0530', '1800000000 +0530'),
+    text => text.replace('1710000000 -0600', '1710000000 +0000'),
+    text => text.replace('Fixture Author', 'Alternate Fixture Author'),
+    text => text.replace('Fixture patch', 'Alternate fixture title'),
+    text => text.replace('\n\nFixture patch', '\nencoding ISO-8859-1\n\nFixture patch'),
+  ]) {
+    const f = preparedCommitProbe({ alterCommit });
+    await assert.rejects(f.run(), { publicationCode: 'selection' });
+    assert.ok(!f.commands.some(args => args.includes('ls-remote') || args.includes('push')));
+    assert.ok(!f.forgeCommands.some(args => args.includes('create')));
+  }
+});
+
+test('materialize does not publish when the observed commit OID does not match the exact object bytes', async () => {
+  const f = preparedCommitProbe({ incorrectCommitOid: true });
+  await assert.rejects(f.run(), { publicationCode: 'selection' });
+  assert.ok(!f.commands.some(args => args.includes('ls-remote') || args.includes('push')));
+});
+
+test('native disposable Git produces the exact unsigned commit layout used for verification', () => {
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-w3-commit-'));
+  try {
+    const env={PATH:process.env.PATH,HOME:dir,GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:'/dev/null',
+      GIT_NO_REPLACE_OBJECTS:'1',GIT_TERMINAL_PROMPT:'0',GIT_ALLOW_PROTOCOL:'',
+      GIT_AUTHOR_NAME:'Fixture Author',GIT_AUTHOR_EMAIL:'author@example.invalid',GIT_AUTHOR_DATE:'1700000000 +0530',
+      GIT_COMMITTER_NAME:'Fixture Committer',GIT_COMMITTER_EMAIL:'committer@example.invalid',GIT_COMMITTER_DATE:'1710000000 -0600'};
+    const invoke=(args,environment=env)=>spawnSync('git',['-C',dir,'-c','core.hooksPath=/dev/null',...args],{env:environment});
+    const git=(...args)=>{
+      const result=invoke(args);
+      assert.equal(result.status,0,result.stderr.toString());
+      return result.stdout.toString().trim();
+    };
+    git('init','--quiet');
+    fs.writeFileSync(path.join(dir,'notes.txt'),'fictional base\n');
+    git('add','--','notes.txt');
+    git('commit','--quiet','--no-gpg-sign','-m','Fixture base');
+    const parent=git('rev-parse','HEAD');
+    fs.writeFileSync(path.join(dir,'notes.txt'),'fictional review notes\n');
+    git('add','--','notes.txt');
+    const tree=git('write-tree'), title='Fixture change', introduction='Local test only.';
+    git('-c','i18n.commitEncoding=UTF-8','commit','--quiet','--no-gpg-sign','--cleanup=verbatim','-m',title,'-m',introduction);
+    const head=git('rev-parse','HEAD');
+
+    const source=fs.readFileSync(new URL('../src/patch-apply.mjs',import.meta.url),'utf8');
+    const start=source.indexOf('function scanPublicationText('), end=source.indexOf('async function materializePatch(',start);
+    assert.ok(start>=0&&end>start);
+    const verify=new Function('createHash','publicationError','artifactSecretRule',
+      source.slice(start,end)+'\nreturn verifyPreparedCommit;')(
+      createHash,(code,message)=>Object.assign(new Error(message),{publicationCode:code}),artifactSecretRule);
+    verify(dir,{head,tree,parent,title,introduction,env,budget:{remaining:()=>100,
+      git:(_dir,args,input,local,encoding)=>{
+        assert.deepEqual(args,['cat-file','commit',head]);
+        assert.equal(input,undefined);
+        assert.equal(encoding,'buffer');
+        assert.equal(local.GIT_ALLOW_PROTOCOL,'');
+        return invoke(args,local);
+      },
+    }});
+  } finally { fs.rmSync(dir,{recursive:true,force:true}); }
 });
