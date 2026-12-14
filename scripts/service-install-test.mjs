@@ -16,7 +16,9 @@ import { createFakeGozar } from '../src/test-support/gozar-fake.mjs';
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const scratch = process.env.DOT_BRIDGE_SERVICE_INSTALL_TMP ?? path.join(os.homedir(), '.tmp');
 fs.mkdirSync(scratch, { recursive: true, mode: 0o700 });
-const root = fs.mkdtempSync(path.join(scratch, 'si-'));
+// Use the real disposable fixture parent, independently of the runner's home alias.
+// Individual tests still create their own intentional invalid or linked paths.
+const root = fs.mkdtempSync(path.join(fs.realpathSync(scratch), 'si-'));
 const userHome = path.join(root, 'user');
 fs.mkdirSync(userHome, { mode: 0o700 });
 const gozarHome = path.join(root, 'gozar-state');
@@ -419,8 +421,16 @@ assert.deepEqual(calls, [], 'missing Gozar refuses before starting or enabling a
   assert.equal(fs.existsSync(path.join(migratedConfig, 'as.json')), false, 'write-units-only does not initialize OAuth files');
   assert.equal(fs.readFileSync(path.join(migratedConfig, 'workers.json'), 'utf8').includes('example/repo'), true, 'migration profile is preserved');
 
+  // The preview's optional Node alias probe can use a fixture home if this UID has no passwd entry.
+  let previewNodeArgs = [];
+  try { os.userInfo(); } catch (error) {
+    if (error.code !== 'ERR_SYSTEM_ERROR' || !/uv_os_get_passwd returned ENOENT/.test(error.message)) throw error;
+    const fixtureHome = `import os from 'node:os'; os.userInfo = () => ({ homedir: ${JSON.stringify(userHome)} });`;
+    previewNodeArgs = ['--import', `data:text/javascript,${encodeURIComponent(fixtureHome)}`];
+  }
+
   const cliHome = path.join(root, 'cli-home');
-  const cli = spawnSync(process.execPath, [path.join(repo, 'bin/dalan.mjs'), 'service', 'install', '--home', cliHome,
+  const cli = spawnSync(process.execPath, [...previewNodeArgs, path.join(repo, 'bin/dalan.mjs'), 'service', 'install', '--home', cliHome,
     '--public-url', 'https://cli.example.test', '--port', '8798', '--target', '127.0.0.1:8798',
     '--worker=alpha', '--worker', 'beta', '--write-units-only', '--json'], { env, encoding: 'utf8' });
   assert.equal(cli.status, 0, cli.stderr);
@@ -439,7 +449,7 @@ assert.deepEqual(calls, [], 'missing Gozar refuses before starting or enabling a
   // A target other than 127.0.0.1 (a systemd socket proxy) exists on Linux only; macOS refuses it.
   if (process.platform === 'linux') {
     const samePortHome = path.join(root, 'same-port-cli');
-    const samePortCli = spawnSync(process.execPath, [path.join(repo, 'bin/dalan.mjs'), 'service', 'install',
+    const samePortCli = spawnSync(process.execPath, [...previewNodeArgs, path.join(repo, 'bin/dalan.mjs'), 'service', 'install',
       '--home', samePortHome, '--public-url', 'https://cli.example.test', '--port', '8798',
       '--target', '127.0.0.2:8798', '--lan-port', '8798', '--worker', 'dot', '--write-units-only', '--json'], { env, encoding: 'utf8' });
     assert.equal(samePortCli.status, 0, samePortCli.stderr);
@@ -522,13 +532,27 @@ assert.deepEqual(calls, [], 'missing Gozar refuses before starting or enabling a
   });
   await assert.rejects(retryInstall(['dot']), /did not verify the route/);
   const failedRouteState = privateState(retryHome);
+  const retryReceiptFile = defaultPath(retryHome, '.config/dot-bridge', 'service-install.json');
+  const readRetryReceipt = () => JSON.parse(fs.readFileSync(retryReceiptFile, 'utf8'));
+  const failedRouteReceipt = readRetryReceipt();
+  assert.equal(failedRouteReceipt.install_phase, 'prepared', 'no completion milestone before a verified route');
+  assert.match(failedRouteReceipt.install_home_sha256, /^[0-9a-f]{64}$/);
+  assert.match(failedRouteReceipt.install_plan_sha256, /^[0-9a-f]{64}$/);
   firstGozarCall = false;
   const retried = await retryInstall(['dot']);
   assert.equal(retried.route.verification.status, 'verified', 'an exact own-install receipt permits a safe retry');
   assert.equal(failedRouteState['resource-url'], null, 'an unverified route produces no connector handoff');
   const retriedState = privateState(retryHome);
   assert.ok(retriedState['resource-url'], 'proof creates the handoff');
-  assert.deepEqual({ ...retriedState, 'resource-url': null }, failedRouteState, 'route retry preserves keys, policy, grants and receipt');
+  const retriedReceipt = readRetryReceipt();
+  assert.deepEqual(retriedReceipt, { ...failedRouteReceipt, install_phase: 'completed' },
+    'a verified retry advances only the milestone, preserving the exact home and plan binding');
+  assert.equal(retriedState['service-install.json'].mode, failedRouteState['service-install.json'].mode,
+    'the completed service receipt remains private');
+  const privateMaterial = state => Object.fromEntries(Object.entries(state)
+    .filter(([name]) => name !== 'service-install.json' && name !== 'resource-url'));
+  assert.deepEqual(privateMaterial(retriedState), privateMaterial(failedRouteState),
+    'route retry preserves the private keys, policy and grants byte-for-byte');
   await assert.rejects(installService({ home: retryHome, origin: 'https://changed.example.test', port: 8791,
     target: '127.0.0.1:8791', workers: ['dot'] }, { env, platform: 'linux' }), /belongs to a different service configuration/);
 

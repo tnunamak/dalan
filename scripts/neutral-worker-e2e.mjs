@@ -13,7 +13,7 @@ import { beginPairing, DEMO_REDIRECT, openSession } from '../src/demo-worker.mjs
 import { reservedPort } from '../src/test-support/port.mjs';
 
 const repo = path.resolve(import.meta.dirname, '..');
-const WORKER = 'acme';
+const WORKER = 'assistant';
 // The legacy worker name as a word, or as part of a snake_case field name (worker_break, skipped_by_worker).
 const LEAK = /(?<![a-z0-9])dot(?![a-z0-9])|dot_|_dot/i;
 // Random secrets and IDs (base64, base64url) can spell "Dot" by chance. Mask mixed-case tokens with a digit before the search.
@@ -30,16 +30,22 @@ const seen = [];
 const dalan = args => new Promise((resolve, reject) => execFile(process.execPath, [path.join(repo, 'bin/dalan.mjs'), ...args], { env, cwd: repo, timeout: 30_000 },
   (error, stdout, stderr) => {
     seen.push([`cli: dalan ${args.slice(0, 2).join(' ')} (stdout)`, stdout], [`cli: dalan ${args.slice(0, 2).join(' ')} (stderr)`, stderr]);
-    if (error) { reject(new Error(`dalan ${args.slice(0, 2).join(' ')}: ${(stderr || stdout || error.message).trim()}`)); } else { resolve(stdout); }
+    if (error) { reject(Object.assign(new Error(`dalan ${args.slice(0, 2).join(' ')}: ${(stderr || stdout || error.message).trim()}`), { code: error.code, stdout })); } else { resolve(stdout); }
   }));
 const log = path.join(home, 'server.log');
 let server;
-try {
+async function startProfile(secondWorker) {
   const started = await reservedPort({ start: async candidate => {
     port = candidate; env.DALAN_PORT = String(candidate);
     fs.rmSync(path.join(home, '.config'), { recursive: true, force: true });
     fs.rmSync(path.join(home, '.local'), { recursive: true, force: true });
     await dalan(['init', '--worker', WORKER, '--public-url', `http://127.0.0.1:${port}`]);
+    if (secondWorker) {
+      const workersFile = path.join(home, '.config/dalan/workers.json');
+      const profile = JSON.parse(fs.readFileSync(workersFile, 'utf8'));
+      profile.workers[secondWorker] = {};
+      fs.writeFileSync(workersFile, JSON.stringify(profile));
+    }
     const fd = fs.openSync(log, 'w', 0o600);
     server = spawn(process.execPath, [path.join(repo, 'src/server.mjs')], { env, cwd: repo, stdio: ['ignore', fd, fd] });
     fs.closeSync(fd);
@@ -55,6 +61,9 @@ try {
     throw new Error(`server did not start:\n${fs.readFileSync(log, 'utf8')}`);
   } });
   port = started.port; server = started.value;
+}
+try {
+  await startProfile();
   const configDir = path.join(home, '.config/dalan');
   const secret = /^BRIDGE_PATH_SECRET=(.+)$/m.exec(fs.readFileSync(path.join(configDir, 'env'), 'utf8'))[1];
   const mcpUrl = `http://127.0.0.1:${port}/${secret}/mcp`;
@@ -67,6 +76,20 @@ try {
   fs.writeFileSync(file, JSON.stringify({ schema_version: 1, request_id: requestId, brief: 'Report the exact phrase: neutral worker report.', inputs: [], expected_output: 'Text report.', execution_scope: 'read-only' }));
   const submitted = JSON.parse(await dalan(['submit', '--execution', 'none', '--deliver', 'none', '--file', file, '--json']));
   assert.ok(JSON.stringify(submitted).includes(requestId), 'submit returned the new job');
+
+  const usageBreak = JSON.parse(await dalan(['break', '--reason', 'fixture account limit', '--json']));
+  assert.equal(usageBreak.worker, WORKER, 'an omitted worker selects the only configured worker');
+  assert.equal(usageBreak.active, true);
+  assert.equal(JSON.parse(await dalan(['breaks', '--json'])).worker_break.id, usageBreak.id);
+  await assert.rejects(dalan(['wait', requestId, '--timeout', '2', '--json']), err => {
+    assert.equal(err.code, 5, 'a queued assistant job sees the documented break exit');
+    assert.equal(JSON.parse(err.stdout).status, 'worker_break');
+    return true;
+  });
+  const cleared = JSON.parse(await dalan(['break', '--clear', '--json']));
+  assert.equal(cleared.id, usageBreak.id);
+  assert.equal(cleared.worker_break.active, false);
+  console.log('PASS sole assistant profile: break, wait exit 5, inspect and clear without --worker');
 
   const pairing = await beginPairing(mcpUrl);
   await dalan(['connect', 'approve', pairing.code, '--worker', WORKER, '--confirm-redirect', DEMO_REDIRECT, '--replace']);
@@ -125,7 +148,18 @@ try {
   for (const [label, text] of [['wait', JSON.stringify(waited)], ['get', JSON.stringify(got)], ['status', status], ['submit', JSON.stringify(submitted)]]) {
     assert.doesNotMatch(text, /:"dot"|"dot"[,\]]/, `${label} output names the legacy worker`);
   }
-  console.log('PASS neutral worker: a profile whose only worker is "acme" submits, claims, finishes, waits and gets with no legacy worker name');
+  console.log('PASS neutral worker: a profile whose only worker is "assistant" submits, claims, finishes, waits and gets with no legacy worker name');
+
+  await startProfile('reviewer');
+  const ambiguous = /use --worker NAME; configured: assistant, reviewer/;
+  await assert.rejects(dalan(['break', '--reason', 'no implicit selection']), ambiguous);
+  const chosen = JSON.parse(await dalan(['break', '--worker', WORKER, '--reason', 'fixture account limit', '--json']));
+  assert.equal(chosen.worker, WORKER);
+  await assert.rejects(dalan(['break', '--clear']), ambiguous);
+  assert.equal(JSON.parse(await dalan(['breaks', '--worker', WORKER, '--json'])).worker_break.id, chosen.id);
+  assert.equal(JSON.parse(await dalan(['breaks', '--worker', 'reviewer', '--json'])).worker_break.active, false);
+  assert.equal(JSON.parse(await dalan(['break', '--clear', '--worker', WORKER, '--json'])).id, chosen.id);
+  console.log('PASS multi-worker profile: break and clear require a named worker and affect only that worker');
 } finally {
   if (server && server.exitCode === null) { server.kill('SIGKILL'); }
   fs.rmSync(home, { recursive: true, force: true });
