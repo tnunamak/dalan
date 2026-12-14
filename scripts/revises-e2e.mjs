@@ -170,7 +170,10 @@ try {
   await stop(); await start();
   assert.equal(JSON.stringify(read('SELECT * FROM job_questions WHERE request_id=? ORDER BY rowid','req_old_eeeeeee1')),asked,'the open question is unchanged by the correction and the restart');
   const answered=await cli(['answer','req_old_eeeeeee1','Q1','src/a.mjs','--json']); assert.equal(answered.code,0,answered.err+JSON.stringify(answered.value));
-  await whileStopped(s=>{s.consumeAnswer('req_old_eeeeeee1',eGrant.claim_id,'Q1');assert.equal(s.markNotesSeenByHolder('req_old_eeeeeee1','local-principal'),true);assert.equal(typeof s.finish('req_old_eeeeeee1',eGrant.claim_id,'completed','e','e').receipt_id,'string');});
+  // The question parked the asking run (v3 W2.3): it releases, and a new run consumes the answer and finishes.
+  await whileStopped(s=>{s.releaseWorkerClaim('req_old_eeeeeee1',eGrant.claim_id,eGrant.epoch,'parked on Q1');const next=claimAlone(s,'req_old_eeeeeee1','W1','local-principal',100);
+    assert.equal(next.parked_answer?.answer,'src/a.mjs');s.consumeAnswer('req_old_eeeeeee1',next.claim_id,'Q1');assert.equal(s.markNotesSeenByHolder('req_old_eeeeeee1','local-principal'),true);
+    assert.equal(typeof s.finish('req_old_eeeeeee1',next.claim_id,'completed','e','e').receipt_id,'string');});
   assert.match(JSON.stringify((await cli(['decide','req_old_eeeeeee1','accepted','--json'])).value),/stale_revision/);
   pass('(c) an open question survives a correction and a restart, is answered through the CLI, and the finished result is then stale');
 } finally {
