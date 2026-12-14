@@ -122,7 +122,8 @@ try {
     const queued = store.listPending('dot').map(row => row.request_id);
     assert.ok(queued.includes(older.request_id));
     assert.ok(queued.includes(waiting.request_id));
-    assert.ok(queued.indexOf(waiting.request_id) < queued.indexOf(older.request_id));
+    // v3 W1 (2b5db453): caller_waiting is recorded but orders no job; the queue is send order.
+    assert.ok(queued.indexOf(older.request_id) < queued.indexOf(waiting.request_id));
 
     const preview = submit(older, '--dry-run', '--caller-waiting');
     assert.match(preview.stderr + preview.stdout, /--caller-waiting cannot be added to a saved request/);
