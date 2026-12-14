@@ -2,6 +2,7 @@ import {checkFinishResult,finishResultWorkerReply} from './finish-result.mjs';
 import {implementationSubmissionWarnings} from './implementation-patch-guidance.mjs';
 import {skippedCheckActivity} from './check-response.mjs';
 import { asFreshAcpIntent, workOfferFingerprint } from './owner-capability.mjs';
+import { isProblemCandidate, problemDocument, PROBLEM_CONTENT_TYPE } from './http-problems.mjs';
 import { bindOwnerProblemResponse, ownerOperation, tryWriteOwnerProblem } from './owner-http-problems.mjs';
 import { createWorkerListenBoundary, isWorkerListen, writeWorkerListen } from './mcp-worker-listen.mjs';
 import { writeOwnerCloudEventsPage, ownerCloudEventsMediaType } from './owner-feed-cloud-events.mjs';
@@ -686,9 +687,10 @@ function crashAt(point, requestId) { return readEnv('DALAN_CRASH_AT')===point &&
 const T3_READ_TOOLS_OFF={off:true,message:'T3 thread tools are off; the needed context is inlined in your assignment.'};
 // The final boundary for every HTTP response: error text and error data pass the redactor whatever path built them.
 function json(res, status, value, eventStream = null) { if(tryWriteOwnerProblem(res,status,value))return; if (value && typeof value === 'object' && !Array.isArray(value)) for (const key of ['error', 'reason', 'check_metadata_error']) if (value[key] !== undefined) value = { ...value, [key]: redactOutput(value[key]) };
+  const problem = !eventStream && isProblemCandidate(status,value); if(problem) value = problemDocument(status,value);
   const body = JSON.stringify(value), bytes = Buffer.byteLength(body);
   if(eventStream) { eventStream.finish(body,streamBytes=>recordMcpResponse(res,value,streamBytes)); return; }
-  recordMcpResponse(res,value,bytes); res.writeHead(status, { 'content-type': 'application/json', 'content-length': bytes }); res.end(body); }
+  recordMcpResponse(res,value,bytes); res.writeHead(status, { 'content-type': problem ? PROBLEM_CONTENT_TYPE : 'application/json', 'content-length': bytes }); res.end(body); }
 async function readBodyBytes(req, outcome) {
   const chunks = []; let size = 0;
   for await (const chunk of req) {
@@ -2391,7 +2393,7 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
     try { principal.worker=resolveWorker(workers,principal); } catch(error) {
       outcome.state.auth_reason=error.code??'unknown_connection';
       log({kind:'connection_denied',reason:error.code??'unknown_connection',client_id:principal.client_id??null});
-      res.writeHead(403,{'content-type':'application/json'});res.end(JSON.stringify({error:error.code??'unknown_connection'}));return;
+      json(res,403,{error:error.code??'unknown_connection'});return;
     }
     outcome.state.worker=principal.worker;
     outcome.state.phase='body';

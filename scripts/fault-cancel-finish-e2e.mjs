@@ -110,7 +110,7 @@ export async function harness(label,{legacyHome=false,isolatedServiceHome=false,
     await stop();await t3Fixture.close();for(const server of sockets){server.closeAllConnections();await new Promise(r=>server.close(r));}
     await rm(home,{recursive:true,force:true});
   }
-  return {home,dbPath,start,stop,close,waitFor,admin,rpc,tool,fixture,submit,cancel,get,ownerGet,sends,inspect,sockets};
+  return {home,dbPath,get port(){return port;},get secret(){return secret;},start,stop,close,waitFor,admin,rpc,tool,fixture,submit,cancel,get,ownerGet,sends,inspect,sockets};
 }
 
 async function main() {

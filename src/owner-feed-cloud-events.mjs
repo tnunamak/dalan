@@ -1,3 +1,4 @@
+import { writeProblem } from './http-problems.mjs';
 import {randomUUID} from 'node:crypto';
 import {ownerWakeEnvelope} from './owner-wake-envelope.mjs';
 
@@ -18,7 +19,7 @@ export function writeOwnerCloudEventsPage({store,res,requestId,owner,options}) {
   res.setHeader('Vary','Accept');
   if(typeof store.continuingEvents!=='function'){
     // The E owner feed is an integration prerequisite, not another exposure.
-    res.writeHead(503,{'content-type':'application/json'}).end('{"error":"owner event feed unavailable"}');
+    writeProblem(res,503,{error:'owner event feed unavailable'});
     return;
   }
   const kind=options.kind;
