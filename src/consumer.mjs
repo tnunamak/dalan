@@ -14,9 +14,9 @@ export const UNNAMED_LEGACY = 'unnamed-legacy';
 // Contract version 2 is the first that must name a consumer. Version 1 kept its negotiated behavior (unnamed-legacy)
 // until the cutover below; from the cutover every submit must name one, whatever its contract version.
 export const CONSUMER_CONTRACT_VERSION = 2;
-// Lead ruling D2 (12-14): admission without a consumer ended at release 0.9.81; the bundled callers (CLI, MCP tools, plugin
-// agent) name one. Jobs admitted before keep unnamed-legacy. Setting this true would restore it for contract version 1.
-export const UNNAMED_LEGACY_ADMISSION = false;
+// Lead ruling D2 with audit ruling (g), 12-14: a contract-version-1 submit with no consumer is admitted as unnamed-legacy
+// until the cutover release W1_LEGACY_ADMISSION_CUTOVER_RELEASE (src/w1-chooser.mjs, v3 lines 59 and 62) and refused from it.
+// The server passes legacyOpen = !w1LegacyAdmissionClosed(); the default refuses. Jobs admitted before keep unnamed-legacy.
 export const CONSUMER_REQUIRED = 'consumer_required';
 const tail = '[A-Za-z0-9._%-]{1,256}';
 const namePattern = new RegExp(`^(?:session:(?:claude|codex):${tail}|subagent:${tail}|t3:[A-Za-z0-9._:%-]{1,1024}|steward|owner-digest)$`);
@@ -49,13 +49,14 @@ export function assertSameConsumer(admitted, sent) {
     throw Object.assign(new Error(`${CONSUMER_CHANGED}: this request ID was admitted with a different consumer; send a new request ID for changed intent`), { code: CONSUMER_CHANGED });
 }
 
-// The consumer a request on the wire stores, or a refusal. `version` is the assignment contract version the request uses.
-export function admissionConsumer(sent, version) {
+// The consumer a request on the wire stores, or a refusal. `version` is the assignment contract version the request uses;
+// `legacyOpen` says the running release is before the cutover.
+export function admissionConsumer(sent, version, legacyOpen = false) {
   if (sent !== undefined && sent !== null) {
     if (!isConsumerName(sent)) throw Object.assign(new Error(`invalid consumer ${JSON.stringify(String(sent).slice(0, 80))}; expected session:claude:ID, session:codex:ID, subagent:HANDLE, t3:THREAD, steward or owner-digest`), { code: 'invalid_consumer' });
     return sent;
   }
-  if (UNNAMED_LEGACY_ADMISSION && !(version >= CONSUMER_CONTRACT_VERSION)) return UNNAMED_LEGACY;
+  if (legacyOpen && !(version >= CONSUMER_CONTRACT_VERSION)) return UNNAMED_LEGACY;
   throw consumerRequiredError();
 }
 

@@ -113,7 +113,10 @@ import { adminSocketPathError, adminSocketPath, ensureAdminSocketDir } from './a
 import { recentOwnedJobs } from './recent-requester-jobs.mjs';
 import { createToolRegistry, createT3PostHandler, RegistryError } from './tool-registry.mjs';
 import { SUPPORTED_ASSIGNMENT_VERSIONS, ASSIGNMENT_VERSION_REFUSAL, requireSupportedAssignmentVersion } from './contract-versions.mjs';
-import { admissionConsumer, admissionAction, assertSameConsumer, ACTION_REQUIRED, CONSUMER_REQUIRED, CONSUMER_CHANGED, isConsumerName } from './consumer.mjs';
+import { admissionConsumer as consumerAtAdmission, admissionAction, assertSameConsumer, ACTION_REQUIRED, CONSUMER_REQUIRED, CONSUMER_CHANGED, isConsumerName } from './consumer.mjs';
+import { w1LegacyAdmissionClosed } from './w1-chooser.mjs';
+// A contract-version-1 submit with no consumer stays admitted as unnamed-legacy until the W1 cutover release, then is refused.
+const admissionConsumer=(sent,version)=>consumerAtAdmission(sent,version,!w1LegacyAdmissionClosed());
 // The names a read says it speaks as (comma separated). A caller's claim counts only against the job's stored consumer.
 const readersOf=value=>typeof value==='string'?value.split(',').filter(isConsumerName):[];
 import { WORKER_QUESTION_GUIDANCE } from './worker-instructions.mjs';

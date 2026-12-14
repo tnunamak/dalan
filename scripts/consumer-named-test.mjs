@@ -10,7 +10,9 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { Store } from '../src/store.mjs';
-import { ACTION_MAX_CHARS, ACTION_REQUIRED } from '../src/consumer.mjs';
+import { ACTION_MAX_CHARS, ACTION_REQUIRED, admissionConsumer, UNNAMED_LEGACY } from '../src/consumer.mjs';
+import { W1_LEGACY_ADMISSION_CUTOVER_RELEASE, w1LegacyAdmissionClosed } from '../src/w1-chooser.mjs';
+import { DALAN_VERSION } from '../src/contract-versions.mjs';
 
 const repo = path.resolve(new URL('..', import.meta.url).pathname);
 const tmp = fs.mkdtempSync(path.join(process.env.TMPDIR ?? os.tmpdir(), 'dalan-consumer-'));
@@ -300,7 +302,7 @@ async function bridgeUp(name, prepare) {
 }
 const submitBody = (assignment, extra = {}) => ({ assignment, owner_token: 'owner-x', delivery: 'none', execution: 'none', ...extra });
 
-test('the bridge refuses a submit with no consumer on every contract version, and the fix says to update the plugin', async () => {
+test('the bridge refuses a current-version submit with no consumer, and an older one from the cutover release; the fix says to update the plugin', async () => {
   const bridge = await bridgeUp('http-admit');
   try {
     const count = async () => { const s = bridge.db(); try { return s.db.prepare('SELECT count(*) n FROM assignments').get().n; } finally { s.db.close(); } };
@@ -320,24 +322,46 @@ test('the bridge refuses a submit with no consumer on every contract version, an
     const named = job(undefined, 2);
     const ok = await bridge.call('/submit', 'POST', submitBody(named, { consumer: 'session:claude:s1', action: 'read and answer the owner\'s question' }));
     assert.equal(ok.status, 200, JSON.stringify(ok.body));
+    // The running release decides the older contract: admitted as unnamed-legacy before the cutover, refused from it.
+    const closed = w1LegacyAdmissionClosed(DALAN_VERSION);
     const legacy = job(undefined, 1);
     const old = await bridge.call('/submit', 'POST', submitBody(legacy));
-    assert.equal(old.status, 400, 'an older client that names no consumer is refused after the cutover');
-    assert.equal(old.body.code, 'consumer_required');
-    assert.match(old.body.fix.join(' '), /update the Dalan plugin/);
+    if (closed) {
+      assert.equal(old.status, 400, 'an older client that names no consumer is refused from the cutover');
+      assert.equal(old.body.code, 'consumer_required');
+      assert.match(old.body.fix.join(' '), /update the Dalan plugin/);
+    } else assert.equal(old.status, 200, `before the cutover (${DALAN_VERSION} < ${W1_LEGACY_ADMISSION_CUTOVER_RELEASE}) an older client is still admitted: ${JSON.stringify(old.body)}`);
     const legacyNamed = job(undefined, 1);
     const oldNamed = await bridge.call('/submit', 'POST', submitBody(legacyNamed, { consumer: 'owner-digest' }));
     assert.equal(oldNamed.status, 200, 'contract version 1 is still accepted when it names a consumer');
     const bad = await bridge.call('/submit', 'POST', submitBody(job(undefined, 2), { consumer: 'fix_pipeline' }));
     assert.equal(bad.status, 400);
-    assert.equal(await count(), 2);
+    assert.equal(await count(), closed ? 2 : 3);
     const stored = bridge.db();
     try {
       assert.equal(stored.get(named.request_id).consumer, 'session:claude:s1');
       assert.equal(stored.get(legacyNamed.request_id).consumer, 'owner-digest');
-      assert.equal(stored.db.prepare("SELECT count(*) n FROM assignments WHERE consumer='unnamed-legacy'").get().n, 0, 'no new unnamed-legacy job');
+      if (!closed) assert.equal(stored.get(legacy.request_id).consumer, UNNAMED_LEGACY);
+      assert.equal(stored.db.prepare("SELECT count(*) n FROM assignments WHERE consumer='unnamed-legacy'").get().n, closed ? 0 : 1);
     } finally { stored.db.close(); }
   } finally { await bridge.stop(); }
+});
+
+test('an older client with no consumer is admitted before the W1 cutover release and refused at and after it', () => {
+  assert.equal(W1_LEGACY_ADMISSION_CUTOVER_RELEASE, '0.9.82', 'the cutover follows the flip (v3 lines 59 and 62)');
+  const at = release => (sent, version) => admissionConsumer(sent, version, !w1LegacyAdmissionClosed(release));
+  const refused = fn => assert.throws(fn, error => error.code === 'consumer_required' && /update the Dalan plugin/.test(error.fix[0]));
+  for (const release of ['0.9.80', '0.9.81']) {
+    assert.equal(at(release)(undefined, 1), UNNAMED_LEGACY, `${release} keeps contract version 1 admitted`);
+    refused(() => at(release)(undefined, 2));
+  }
+  for (const release of ['0.9.82', '0.9.83', '0.10.0', '1.0.0']) {
+    refused(() => at(release)(undefined, 1));
+    refused(() => at(release)(undefined, 2));
+  }
+  for (const release of ['0.9.81', '0.9.82'])
+    for (const version of [1, 2]) assert.equal(at(release)('owner-digest', version), 'owner-digest', 'a named consumer is admitted on both sides');
+  refused(() => admissionConsumer(undefined, 1));
 });
 
 test('a retry keeps its admitted consumer: an exact or consumer-less retry returns the receipt, a different consumer is refused', async () => {
