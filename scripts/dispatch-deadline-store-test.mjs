@@ -462,3 +462,87 @@ test('Store round recheck withholds uncommitted, malformed and disabled observat
   store.db.prepare("UPDATE pickup_deadlines SET opened_at='unreadable' WHERE request_id='original'").run();
   assert.deepEqual(store.recheckDispatchDeadlineRound(args),{status:'unverified_storage'});
 });
+
+const localRoundKey='dispatch_deadline_round_observations:v1';
+const sameCandidate=(select,worker='dot',limit=2,cutoff=3000)=>({
+  worker,limit,cutoff:offsetStamp(cutoff),snapshot:select(limit,cutoff,worker),
+});
+test('Store atomically records only the matching local round and exact replay has no new receipt',t=>{
+  const {store,pickup,select}=dispatchRoundFixture(t);
+  pickup('fixture-atomic');
+  const input=sameCandidate(select);
+  assert.deepEqual(store.dispatchDeadlineRoundObservation('dot'),{status:'not_observed'});
+  const recorded=store.recordDispatchDeadlineRoundObservation(input);
+  assert.equal(recorded.status,'local_observation_recorded');
+  assert.equal(recorded.qualification,'not_qualified');
+  const receipt=recorded.receipt;
+  assert.deepEqual(Object.keys(receipt).sort(),['basis','count','cutoff','digest','limit','more','observed_at','worker']);
+  assert.equal(receipt.basis,'recorded_legacy_lapse');
+  assert.equal(receipt.count,1);
+  assert.match(receipt.digest,/^[a-f0-9]{64}$/u);
+  const raw=()=>store.db.prepare('SELECT value FROM bridge_state WHERE key=?').get(localRoundKey)?.value;
+  const first=raw();
+  assert.deepEqual(store.dispatchDeadlineRoundObservation('dot'),{status:'local_observation',qualification:'not_qualified',receipt});
+  assert.deepEqual(store.recordDispatchDeadlineRoundObservation(input),
+    {status:'local_observation_replay',qualification:'not_qualified',receipt});
+  assert.equal(raw(),first);
+  pickup('new-older',{lapse:800});
+  assert.deepEqual(store.recordDispatchDeadlineRoundObservation(input),
+    {status:'local_prefix_changed',qualification:'not_qualified'});
+  assert.deepEqual(store.recordDispatchDeadlineRoundObservation(sameCandidate(select)),
+    {status:'same_cutoff_local_round_changed'});
+  assert.equal(raw(),first);
+  const next=store.recordDispatchDeadlineRoundObservation(sameCandidate(select,'dot',2,4000));
+  assert.equal(next.status,'local_observation_recorded');
+  assert.equal(next.receipt.count,2);
+  assert.deepEqual(store.recordDispatchDeadlineRoundObservation(sameCandidate(select,'dot',2,3000)),
+    {status:'stale_local_observation'});
+  assert.equal(store.db.prepare('SELECT count(*) n FROM pickup_deadlines WHERE closed_at IS NULL').get().n,2);
+  assert.deepEqual(store.dispatchDeadlineSettlementEvidence(),{status:'not_observed'});
+});
+test('Store withholds uncommitted or failed local round receipts and preserves the original record',t=>{
+  const {store,pickup,select}=dispatchRoundFixture(t);
+  pickup('fixture-private');
+  const first=store.recordDispatchDeadlineRoundObservation(sameCandidate(select));
+  assert.equal(first.status,'local_observation_recorded');
+  const forward=sameCandidate(select,'dot',2,4000);
+  const abort=new Error('fixture rollback');
+  assert.throws(()=>store.inTransaction(()=>{
+    assert.deepEqual(store.recordDispatchDeadlineRoundObservation(forward),{status:'unverified_transaction'});
+    assert.deepEqual(store.dispatchDeadlineRoundObservation('dot'),{status:'unverified_transaction'});
+    throw abort;
+  }),error=>error===abort);
+  store.db.exec(`CREATE TEMP TRIGGER fixture_suspend_round_write BEFORE INSERT ON bridge_state
+    WHEN NEW.key='dispatch_deadline_round_observations:v1' BEGIN SELECT RAISE(ABORT,'fixture abort'); END;`);
+  assert.deepEqual(store.recordDispatchDeadlineRoundObservation(forward),{status:'unverified_storage'});
+  assert.deepEqual(store.dispatchDeadlineRoundObservation('dot'),{
+    status:'local_observation',qualification:'not_qualified',receipt:first.receipt,
+  });
+  store.db.exec('DROP TRIGGER fixture_suspend_round_write');
+  assert.equal(store.recordDispatchDeadlineRoundObservation(forward).status,'local_observation_recorded');
+  store.db.prepare('UPDATE bridge_state SET value=? WHERE key=?').run('[null]',localRoundKey);
+  assert.deepEqual(store.dispatchDeadlineRoundObservation('dot'),{status:'unverified_storage'});
+  assert.deepEqual(store.recordDispatchDeadlineRoundObservation(sameCandidate(select,'dot',2,5000)),
+    {status:'unverified_storage'});
+  assert.equal(store.db.prepare('SELECT value FROM bridge_state WHERE key=?').get(localRoundKey).value,'[null]');
+});
+test('Store local round receipts are off by default and packed under one configured-scope key',t=>{
+  const off=dispatchRoundFixture(t,{enabled:false});
+  assert.deepEqual(off.store.recordDispatchDeadlineRoundObservation(),{status:'disabled'});
+  assert.deepEqual(off.store.dispatchDeadlineRoundObservation('dot'),{status:'disabled'});
+  assert.equal(off.store.db.prepare('SELECT 1 FROM bridge_state WHERE key=?').get(localRoundKey),undefined);
+  const {store,pickup,select}=dispatchRoundFixture(t);
+  pickup('alpha-fixture');
+  pickup('beta-fixture',{worker:'fixture-peer'});
+  assert.deepEqual(store.dispatchDeadlineRoundObservation('fixture-peer'),{status:'unverified_scope'});
+  // Register only a fictional worker key in the disposable Store's private profile map.
+  store.workers.workers.set('fixture-peer',store.workers.workers.get('dot'));
+  assert.equal(store.recordDispatchDeadlineRoundObservation(sameCandidate(select)).status,'local_observation_recorded');
+  assert.equal(store.recordDispatchDeadlineRoundObservation(sameCandidate(select,'fixture-peer')).status,'local_observation_recorded');
+  const raw=()=>JSON.parse(store.db.prepare('SELECT value FROM bridge_state WHERE key=?').get(localRoundKey).value);
+  assert.deepEqual(raw().map(row=>row.worker).sort(),['dot','fixture-peer']);
+  store.workers.workers.delete('fixture-peer');
+  assert.deepEqual(store.dispatchDeadlineRoundObservation('fixture-peer'),{status:'unverified_scope'});
+  assert.equal(store.recordDispatchDeadlineRoundObservation(sameCandidate(select,'dot',2,4000)).status,'local_observation_recorded');
+  assert.deepEqual(raw().map(row=>row.worker),['dot']);
+});

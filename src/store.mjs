@@ -5783,6 +5783,22 @@ export class Store {
     const current=this.dispatchDeadlineRoundCandidates({worker,limit,cutoff});
     return this.deadlines.compareLapsedRound(current,snapshot);
   }
+  dispatchDeadlineRoundObservation(worker) {
+    if(!this.deadlines.observeSettlements) return {status:'disabled'};
+    if(this.db.isTransaction) return {status:'unverified_transaction'};
+    if(!this.workers.workers.has(worker)) return {status:'unverified_scope'};
+    return this.deadlines.localRoundObservation(worker);
+  }
+  recordDispatchDeadlineRoundObservation({worker,limit,cutoff,snapshot}={}) {
+    if(!this.deadlines.observeSettlements) return {status:'disabled'};
+    if(this.db.isTransaction) return {status:'unverified_transaction'};
+    if(!this.workers.workers.has(worker)) return {status:'unverified_scope'};
+    try {
+      // Only the outer Store writer returns a receipt, after SQLite commits it.
+      return this.transaction(()=>this.deadlines.recordLocalRoundObservation(
+        {worker,limit,cutoff,observedAt:this.stamp()},snapshot,this.workers.workers));
+    } catch { return {status:'unverified_storage'}; }
+  }
   dispatchObligations() {
     // Keep the old status key; project the new open deadlines rather than the old per-worker row.
     return this.db.prepare(`SELECT wake_id id,request_id,worker,opened_at,bound_ms,paused_ms,paused_since,

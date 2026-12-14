@@ -1,3 +1,5 @@
+import {createHash} from 'node:crypto';
+
 // Pickup is about a queued job; start is about one lease. Neither is a queue poll.
 export function migrateDispatchDeadlines(db) {
   db.exec(`
@@ -110,16 +112,50 @@ function readableRoundItem(row,cutoff) {
       : row.kind==='start'&&row.pickup_id===null&&row.wake_id===null&&hasId(row.claim_id));
 }
 
+const localRoundKey='dispatch_deadline_round_observations:v1';
+const localRoundLimit=64;
+const localRoundBasis='recorded_legacy_lapse';
+const roundDigestPattern=/^[0-9a-f]{64}$/u;
+function readLocalRoundObservations(raw) {
+  if(raw===undefined) return [];
+  if(typeof raw!=='string'||raw.length>32_768) return undefined;
+  let entries;
+  try { entries=JSON.parse(raw); } catch { return undefined; }
+  if(!Array.isArray(entries)||entries.length>localRoundLimit) return undefined;
+  const seen=new Set(), records=[];
+  for(const r of entries) {
+    if(!r||!hasId(r.worker)||r.worker.length>256||seen.has(r.worker)||r.basis!==localRoundBasis||
+      !canonicalRoundStamp(r.cutoff)||!canonicalRoundStamp(r.observed_at)||r.cutoff>r.observed_at||
+      !Number.isSafeInteger(r.limit)||r.limit<1||r.limit>64||!count(r.count)||r.count>r.limit||
+      typeof r.more!=='boolean'||(r.more&&r.count!==r.limit)||typeof r.digest!=='string'||!roundDigestPattern.test(r.digest)) {
+      return undefined;
+    }
+    seen.add(r.worker);
+    records.push({worker:r.worker,cutoff:r.cutoff,limit:r.limit,basis:r.basis,
+      observed_at:r.observed_at,count:r.count,more:r.more,digest:r.digest});
+  }
+  return records;
+}
+function localRoundDigest(round) {
+  return createHash('sha256').update(JSON.stringify([
+    'dalan-local-legacy-dispatch-round/v1',round.worker,round.cutoff,round.limit,round.more,
+    round.items.map(row=>roundItemFields.map(key=>row[key])),
+  ])).digest('hex');
+}
+
 export class DispatchDeadlines {
   constructor(db,{observeSettlements=false}={}) {
     this.db=db;
     this.observeSettlements=observeSettlements===true;
     if(this.observeSettlements) this.db.exec(roundIndexes);
   }
-  selectLapsedRound({worker,limit,cutoff,observedAt}) {
+  selectLapsedRound(context) {
     if(!this.observeSettlements) return {status:'disabled'};
     if(this.db.isTransaction) return {status:'unverified_transaction'};
-    if(!hasId(worker)) return {status:'unverified_scope'};
+    return this.#selectLapsedRound(context);
+  }
+  #selectLapsedRound({worker,limit,cutoff,observedAt}) {
+    if(!hasId(worker)||worker.length>256) return {status:'unverified_scope'};
     if(!Number.isSafeInteger(limit)||limit<1||limit>64||
       !canonicalRoundStamp(cutoff)||!canonicalRoundStamp(observedAt)||cutoff>observedAt) return {status:'unverified_bounds'};
     let rows;
@@ -143,6 +179,46 @@ export class DispatchDeadlines {
       current.items.every((row,i)=>roundItemFields.every(key=>row[key]===expected.items[i][key]));
     // The prefix and its lookahead bit match at this read only. No claim about the unseen tail, clock, or right to write.
     return {status:samePrefix?'local_same_prefix':'local_prefix_changed',qualification:'not_qualified'};
+  }
+  #localRoundObservations() {
+    return readLocalRoundObservations(this.db.prepare('SELECT value FROM bridge_state WHERE key=?').get(localRoundKey)?.value);
+  }
+  localRoundObservation(worker) {
+    if(!this.observeSettlements) return {status:'disabled'};
+    if(this.db.isTransaction) return {status:'unverified_transaction'};
+    try {
+      const records=this.#localRoundObservations();
+      if(records===undefined) return {status:'unverified_storage'};
+      const receipt=records.find(row=>row.worker===worker);
+      return receipt?{status:'local_observation',qualification:'not_qualified',receipt}:{status:'not_observed'};
+    } catch { return {status:'unverified_storage'}; }
+  }
+  recordLocalRoundObservation(context,expected,configuredWorkers) {
+    if(!this.observeSettlements) return {status:'disabled'};
+    if(!this.db.isTransaction) return {status:'unverified_transaction'};
+    if(!configuredWorkers.has(context.worker)) return {status:'unverified_scope'};
+    if(configuredWorkers.size>localRoundLimit) return {status:'unverified_bounds'};
+    // Same Store transaction as the write. The selection is never a lease, settlement, or independent observation.
+    const current=this.#selectLapsedRound(context);
+    const compare=this.compareLapsedRound(current,expected);
+    if(compare.status!=='local_same_prefix') return compare;
+    const previous=this.#localRoundObservations();
+    if(previous===undefined) return {status:'unverified_storage'};
+    const digest=localRoundDigest(current);
+    const original=previous.find(row=>row.worker===current.worker);
+    if(original&&original.cutoff>current.cutoff) return {status:'stale_local_observation'};
+    if(original&&original.cutoff===current.cutoff) {
+      return original.digest===digest
+        ?{status:'local_observation_replay',qualification:'not_qualified',receipt:original}
+        :{status:'same_cutoff_local_round_changed'};
+    }
+    const receipt={worker:current.worker,cutoff:current.cutoff,limit:current.limit,basis:localRoundBasis,
+      observed_at:context.observedAt,count:current.items.length,more:current.more,digest};
+    const next=previous.filter(row=>configuredWorkers.has(row.worker)&&row.worker!==current.worker);
+    next.push(receipt);
+    this.db.prepare('INSERT INTO bridge_state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
+      .run(localRoundKey,JSON.stringify(next));
+    return {status:'local_observation_recorded',qualification:'not_qualified',receipt};
   }
   #settlementRecord() {
     return settlementRecord(this.db.prepare('SELECT value FROM bridge_state WHERE key=?').get(settlementKey)?.value);
