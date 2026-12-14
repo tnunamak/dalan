@@ -22,6 +22,7 @@ import { adviceFor, requesterErrorFields, lifecycleAdvice, safeRequesterAdvice }
 import { MAX_ANSWER_BYTES } from './answer-journal.mjs';
 import { REQUESTER_CANCEL_REASON_MAX_BYTES } from './protocol-owner-mutations.mjs';
 import { adminRequest } from './admin-http-client.mjs';
+import { publicationReasonHelp, shellWord } from './patch-apply.mjs';
 import { adminSocketPath } from './admin-socket.mjs';
 import { defaultPath, ownerReceiptFile } from './paths.mjs';
 import { writeAtomic } from './as-files.mjs';
@@ -35,7 +36,7 @@ const MODERN_VERSION = '2026-07-28';
 const VERSION_META = 'io.modelcontextprotocol/protocolVersion';
 const CLIENT_CAPABILITIES = 'io.modelcontextprotocol/clientCapabilities';
 const SERVER_INFO = { name: 'dalan-mcp', version: '1' };
-const INSTRUCTIONS = 'Local requester tools for a Dalan bridge: dalan_submit queues a job, dalan_wait waits for it; on a waiting question call dalan_questions, dalan_answer, then dalan_wait again. dalan_result reads the report, dalan_status shows the bridge. For reconnectable ordinary work, start with dalan_work_offer and save the two returned IDs.';
+const INSTRUCTIONS = 'Local requester tools for a Dalan bridge: dalan_submit queues a job, dalan_wait waits for it; on a waiting question call dalan_questions, dalan_answer, then dalan_wait again. dalan_result reads the report, dalan_status shows the bridge, dalan_publish previews or opens a finished patch as a draft pull request. For reconnectable ordinary work, start with dalan_work_offer and save the two returned IDs.';
 const isRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 export const PROTOCOL_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 export const RESULT_CAP_BYTES = 32 * 1024;
@@ -141,6 +142,13 @@ export const TOOLS = [
       text: { type: 'string', minLength: 1, maxLength: submissionLimits.note,
         description: `Nonblank note, at most ${submissionLimits.note} UTF-8 bytes. Text beginning with a dash is not supported by the CLI.` } } },
     annotations: { title: 'Add an owner note to a job', readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false } },
+  { name: 'dalan_publish', title: 'Publish a finished job as a draft pull request',
+    description: 'Open a finished job\'s patch as a draft pull request from a local clone, like `dalan materialize`. dry_run defaults to true: it lists the repository, files and the publish decision and changes nothing. With dry_run false it publishes only when the owner\'s standing grant covers the repository; if the owner must approve each pull request it returns owner_approval_required and the exact `dalan materialize ID --dir DIR --approve` command for the owner to run. This tool never approves. Returns the pull request URL.',
+    inputSchema: { type: 'object', additionalProperties: false, required: ['request_id', 'dir'], properties: {
+      request_id: existingRequestId,
+      dir: { type: 'string', description: 'Absolute path of a local clone of the job\'s repository, with a GitHub push remote.' },
+      dry_run: { type: 'boolean', default: true, description: 'Default true: preview only. Set false to publish when a standing grant covers the repository.' } } },
+    annotations: { title: 'Publish a finished job as a draft pull request', readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true } },
   { name: 'dalan_status', title: 'Bridge status',
     description: 'Show the bridge status (`dalan status --json`): queue, workers and health.',
     inputSchema: { type: 'object', additionalProperties: false, properties: {} },
@@ -498,6 +506,24 @@ const handlers = {
         error: 'The note reply did not identify the requested job. Read its notes before trying another write.' } });
     }
     return asResult({ value: pick(value, ['request_id', 'id', 'at']) });
+  },
+  async dalan_publish(args) {
+    if (!path.isAbsolute(args.dir) || args.dir.includes('\u0000')) throw fail('dir must be an absolute path');
+    const id = args.request_id, dryRun = args.dry_run !== false;
+    // Never --approve: only a standing grant publishes from here.
+    const run = await runCli(['materialize', id, '--dir', args.dir, ...(dryRun ? ['--dry-run'] : [])], { timeoutMs: 90_000 });
+    const value = run.code === 0 ? parseJson(run.stdout) : undefined;
+    if (value === undefined) return asResult(cliError(run, 'materialize', id));
+    if (dryRun) return asResult({ value: { ...value, dry_run: true, next: value.decision?.push ? 'Call dalan_publish again with dry_run false to open the draft pull request.'
+      : value.decision?.needs_approval ? 'The owner approves each pull request: they run `dalan materialize ' + id + ' --dir ' + shellWord(args.dir) + ' --approve`.'
+      : publicationReasonHelp(value.decision?.reason, id, shellWord(args.dir)) } });
+    if (value.pr_url) return asResult({ value });
+    const decision = value.decision ?? {};
+    const command = 'dalan materialize ' + id + ' --dir ' + shellWord(args.dir) + ' --approve';
+    if (decision.needs_approval) return asResult({ isError: true, value: { code: 'owner_approval_required', request_id: id,
+      error: 'The owner approves each pull request for ' + value.repo + '. Nothing was pushed.', fix: [command] } });
+    return asResult({ isError: true, value: { code: 'not_published', request_id: id, reason: decision.reason,
+      error: 'Not published: ' + decision.reason + '. ' + publicationReasonHelp(decision.reason, id, shellWord(args.dir)), fix: [publicationReasonHelp(decision.reason, id, shellWord(args.dir))].filter(Boolean) } });
   },
   async dalan_status() {
     const run = await runCli(['status']);

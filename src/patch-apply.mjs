@@ -3,7 +3,7 @@
 import { spawnSync } from 'node:child_process';
 import { ghEnv } from './gh-env.mjs';
 import { gitEnv } from './git-env.mjs';
-import { artifactSecretRule, artifactSecretRuleEpoch } from './redaction.mjs';
+import { artifactSecretRule, artifactSecretRuleEpoch, redactSinkText } from './redaction.mjs';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -66,6 +66,26 @@ export function materializeDecision(grant, repo, requestId, authority) {
   return { push, draft_pr: push, needs_approval, branch: 'dalan/' + requestId, reason };
 }
 
+// What each closed reason code of a refused decision means and what to do. Wording follows docs/features/publish-pr.md.
+const reasonHelp = {
+  per_pr_approval_required: ['this job needs your approval to publish', id => 'if you approve this patch, run: dalan materialize ' + id + ' --dir DIR --approve'],
+  no_standing_grant: ['the owner policy is absent or does not cover this repository', () => 'add {"mode":"per_pr","grant":["repo:OWNER/REPO"]} to materialize.json in the bridge config folder (a regular file you own, mode 0600)'],
+  no_work_grant: ['the job has no active relationship grant covering this repository', () => 'run dalan relationships list, and grant publication on the relationship only if you mean to'],
+  relationship_ended: ['the relationship attached to this job ended', id => 'a new connection does not restore publication for this result; apply it yourself with dalan apply ' + id + ' --dir DIR'],
+  attachment_standing_publication_forbidden: ['this job came through an attachment, which cannot publish on a standing grant', id => 'review it, then run dalan materialize ' + id + ' --dir DIR --approve, or apply it with dalan apply ' + id + ' --dir DIR'],
+  attachment_lineage_unverified: ['the attachment this job came through could not be verified', id => 'apply the patch yourself with dalan apply ' + id + ' --dir DIR'],
+  patch_outside_scope: ['the patch changes files outside what the job was allowed to change, so it is kept and not pushed', id => 'review it and apply it with dalan apply ' + id + ' --dir DIR'],
+  report_not_completed: ['the worker did not report a completed result', id => 'read the result with dalan result ' + id],
+};
+// One line: the meaning and the fix for a closed reason code, or '' for a code with no entry.
+export function publicationReasonHelp(reason, requestId, dir = 'DIR') {
+  const row = reasonHelp[reason];
+  return row ? row[0] + '. Fix: ' + row[1](requestId).replaceAll('DIR', dir) : '';
+}
+
+
+export const shellWord = text => /^[\w@%+=:,./-]+$/.test(text) ? text : "'" + text.replaceAll("'", "'\\''") + "'";
+const prerequisiteError = (code, message, fix) => Object.assign(new Error(code + ': ' + message), { local_code: code, fix: [fix] });
 
 function publicationError(publicationCode, message, cause) {
   return Object.assign(new Error(message,{cause}),{publicationCode});
@@ -246,10 +266,22 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
 
 // Only a matching GitHub push URL is eligible. Match the exact path, not a substring
 // or an arbitrary remote helper. Do not use an implicit push refspec or default remote.
-function githubPushRepo(url) {
+// git@ALIAS:owner/repo is accepted when ssh resolves ALIAS to github.com.
+function githubPushRepo(url, resolvesToGithub = () => false) {
   const ssh = /^git@github\.com:([a-z0-9_.-]+\/[a-z0-9_.-]+)$/i.exec(url);
   const absolute = /^(?:https:\/\/github\.com|ssh:\/\/git@github\.com)\/([a-z0-9_.-]+\/[a-z0-9_.-]+)$/i.exec(url);
-  return (ssh?.[1] ?? absolute?.[1])?.replace(/\.git$/i, '').toLowerCase();
+  const aliased = /^git@([a-z0-9][a-z0-9_.-]*):([a-z0-9_.-]+\/[a-z0-9_.-]+)$/i.exec(url);
+  const alias = aliased && aliased[1].toLowerCase() !== 'github.com' && resolvesToGithub(aliased[1]) ? aliased[2] : undefined;
+  return (ssh?.[1] ?? absolute?.[1] ?? alias)?.replace(/\.git$/i, '').toLowerCase();
+}
+
+// The host a remote URL names, or null when it is a local path.
+const remoteHost = url => (/^[a-z][a-z0-9+.-]*:\/\/(?:[^@/]*@)?([^/:]+)/i.exec(url) ?? /^(?:[^@/\s]+@)?([^:/\s]+):/.exec(url))?.[1].toLowerCase() ?? null;
+
+// Does `ssh -G ALIAS` resolve to github.com? A missing ssh or a timeout means no.
+function sshAliasIsGithub(alias) {
+  const r = spawnSync(process.env.DALAN_SSH || 'ssh', ['-G', '--', alias], { encoding: 'utf8', timeout: 5000, killSignal: 'SIGKILL', stdio: ['ignore', 'pipe', 'ignore'] });
+  return !r.error && r.status === 0 && /^hostname\s+github\.com\s*$/im.test(r.stdout);
 }
 
 // Paths alone do not qualify how the outgoing tree represents them. Require
@@ -384,7 +416,11 @@ async function materializePatch({dir, temp, body, sha256, baseSha, files, commit
   const run = (program, cwd, args, label, cleanup, env) => {
     const r = spawnSync(program, args, {cwd, ...(env?{env}:{}), encoding:'utf8', maxBuffer:1024*1024, timeout:Math.min(10000,budget.remaining(cleanup)), killSignal:'SIGKILL'});
     if(r.error?.code==='ETIMEDOUT') throw publicationError('deadline','materialize: '+label+' could not run (timed out)',r.error);
-    if(r.error || r.status!==0) throw new Error('materialize: '+label+' failed'+(r.status==null?'':' (exit '+r.status+')'));
+    if(r.error || r.status!==0) {
+      // Say what git or gh said. Redact first, so a cut cannot split a secret.
+      const said=redactSinkText(String(r.stderr??'').trim()).replace(/\s+/g,' ').slice(-600);
+      throw new Error('materialize: '+label+' failed'+(r.status==null?'':' (exit '+r.status+')')+(said?': '+said:''));
+    }
     return r.stdout.trim();
   };
   const gitCmd = (cwd, args, label, cleanup, githubAuth=false) => run(process.env.DALAN_GIT || 'git',cwd,['-c','core.hooksPath=/dev/null', ...args],label,cleanup,githubAuth?ghEnv():undefined);
@@ -420,12 +456,49 @@ async function materializePatch({dir, temp, body, sha256, baseSha, files, commit
   const ghCmd = (args, label) => run(process.env.DALAN_GH || 'gh',dir,args,label,undefined,{...ghEnv(),GH_HOST:'github.com'});
   // Require a real checkout, including when it is a linked worktree.
   gitCmd(dir,['rev-parse','--show-toplevel'],'verify checkout');
-  const urls = new Map();
+  const id = branch.slice('dalan/'.length), urls = new Map(), found = [];
+  const aliasCache = new Map();
+  const resolvesToGithub = alias => aliasCache.get(alias) ?? (aliasCache.set(alias, sshAliasIsGithub(alias)), aliasCache.get(alias));
   for(const remote of gitCmd(dir,['remote'],'list remotes').split(/\r?\n/).filter(Boolean)) {
     const values = gitCmd(dir,['remote','get-url','--push','--all','--',remote],'read push URL').split(/\r?\n/);
-    if (values.length === 1 && githubPushRepo(values[0]) === repo.toLowerCase()) urls.set(remote,values[0]);
+    found.push({remote,values});
+    if (values.length === 1 && githubPushRepo(values[0],resolvesToGithub) === repo.toLowerCase()) urls.set(remote,values[0]);
   }
-  if (urls.size !== 1) throw new Error('materialize requires one matching GitHub push URL');
+  if (urls.size !== 1) {
+    const seen = found.length ? found.map(({remote,values})=>remote+' '+values.join(' ')).join(', ') : 'none';
+    const hosts = found.flatMap(({values})=>values.map(remoteHost)).filter(Boolean);
+    const target = shellWord(dir), github = 'git@github.com:'+repo+'.git';
+    if (urls.size > 1) {
+      throw prerequisiteError('push_remote_ambiguous','materialize requires one matching GitHub push URL for '+repo+', but '+[...urls.keys()].join(', ')+' all match; remotes: '+redactSinkText(seen),
+        'remove or repoint all but one: git -C '+target+' remote remove NAME');
+    }
+    // A dotted host that is not GitHub is another forge. A bare name is an ssh alias, which only needs its URL fixed.
+    if (hosts.some(host=>host.includes('.')) && !hosts.includes('github.com') && !hosts.some(resolvesToGithub)) {
+      throw prerequisiteError('forge_unsupported','Dalan publishes to GitHub only; the remotes found are '+redactSinkText(seen),
+        'apply the patch with dalan apply '+id+' --dir '+target+' and push it yourself');
+    }
+    const name = found.some(({remote})=>remote==='origin') || !found.length ? 'origin' : found[0].remote;
+    throw prerequisiteError('no_push_remote','materialize requires one matching GitHub push URL for '+repo+'; remotes found: '+redactSinkText(seen),
+      found.length ? 'git -C '+target+' remote set-url --push '+name+' '+github : 'git -C '+target+' remote add origin '+github);
+  }
+  // Check what the publish needs before anything is pushed: a GitHub CLI that is signed in, and a commit identity.
+  {
+    const gh = spawnSync(process.env.DALAN_GH || 'gh',['auth','status','--hostname','github.com'],{cwd:dir,env:{...ghEnv(),GH_HOST:'github.com'},encoding:'utf8',
+      timeout:Math.min(10000,budget.remaining()),killSignal:'SIGKILL'});
+    if(gh.error?.code==='ENOENT') throw prerequisiteError('gh_missing','the GitHub CLI (gh) was not found','install the GitHub CLI (https://cli.github.com) and run gh auth login');
+    if(gh.error?.code==='ETIMEDOUT') throw publicationError('deadline','materialize: gh auth status could not run (timed out)',gh.error);
+    if(gh.error || gh.status!==0) {
+      const said=redactSinkText(String(gh.stderr??'').trim()).replace(/\s+/g,' ').slice(-600);
+      throw prerequisiteError('gh_not_signed_in','gh is not signed in to github.com'+(said?' ('+said+')':''),'run gh auth login');
+    }
+    try { legacyIdentity(); }
+    catch(error) {
+      if(error.publicationCode) throw error;
+      const target = shellWord(dir);
+      throw prerequisiteError('git_identity_missing','git has no author identity in this checkout'+(/\): (.+)$/.exec(error.message)?' ('+/\): (.+)$/.exec(error.message)[1]+')':''),
+        'git -C '+target+' config user.name "Your Name" && git -C '+target+' config user.email you@example.com');
+    }
+  }
   const [[, remote]] = urls;
   if(fetchBase && budget.git(dir,['cat-file','-e',baseSha+'^{commit}']).status!==0) {
     // Fetch only from the already matched push URL, even if the remote's fetch URL differs.

@@ -20,6 +20,7 @@
 | `dalan_questions` | Lists identified questions for a job. Pass `id` (the request_id). Human-only questions require operator action. | yes |
 | `dalan_answer` | Answers a question through the answer journal. Pass `id`, `question_id` and `text`. Exact retries reuse the saved attempt; different text is refused. Cannot answer human-only questions with owner authority alone. | no |
 | `dalan_note` | Adds context to a job you submitted in this bridge home. Pass `request_id` and `text`; the bridge uses the saved owner receipt. A note does not answer a question. If a reply is uncertain, read the job’s notes before trying another write. | no |
+| `dalan_publish` | Previews or opens a finished job's patch as a draft pull request from a local clone, like `dalan materialize`. Pass `request_id` and `dir` (absolute path of the clone). `dry_run` defaults to true (preview only); with `dry_run` false it publishes only under a standing grant and returns the PR URL. It never approves: a `per_pr` policy returns `owner_approval_required` with the exact `dalan materialize ID --dir DIR --approve` command. | no |
 | `dalan_status` | Returns `dalan status --json`. | yes |
 
 Recent jobs searches the 80 latest private local receipts; jobs without a receipt are not listed. The bridge verifies each receipt and never returns an unowned job, a full brief, or a receipt capability. Reading a list does not authorize or perform cancellation.
