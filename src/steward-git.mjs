@@ -108,3 +108,32 @@ export function buildFixCommit({ clone, remote, branch, expectedSha, patchBytes,
     return already ? { sha, already: true } : { sha, ready: true };
   } finally { fs.rmSync(temp, { recursive: true, force: true }); }
 }
+
+// The commit a branch of the remote points at now, fetched into the clone. The clone's FETCH_HEAD is the owner's, so it is left alone.
+export function fetchBranchTip({ clone, remote, branch }) {
+  const env = { ...ghEnv(), GIT_TERMINAL_PROMPT: '0' };
+  const tip = remoteTip(clone, remote, `refs/heads/${branch}`, env);
+  if (!tip) throw new Error(`steward: the branch ${branch} is not on the remote`);
+  const has = run(clone, ['cat-file', '-e', `${tip}^{commit}`], { env: gitEnv(), label: 'look for the commit' }).status === 0;
+  if (!has) must(clone, ['fetch', '--no-tags', '--no-write-fetch-head', remote, tip], { env, label: 'fetch a branch' });
+  return tip;
+}
+
+// Whether the base branch already holds everything a closed pull request changed: merging its head into the base tip would leave
+// the base tree as it is. That is true however the changes arrived (a squash, or folded into another pull request). null when git
+// cannot tell, for example when the head commit can no longer be fetched.
+export function changesOnBase({ clone, remote, base, number, headSha }) {
+  if (!sha40.test(String(headSha)) || !Number.isInteger(number) || number < 1) return null;
+  try {
+    const baseTip = fetchBranchTip({ clone, remote, branch: base });
+    const has = () => run(clone, ['cat-file', '-e', `${headSha}^{commit}`], { env: gitEnv(), label: 'look for the commit' }).status === 0;
+    if (!has()) {
+      run(clone, ['fetch', '--no-tags', '--no-write-fetch-head', remote, `refs/pull/${number}/head`], { env: { ...ghEnv(), GIT_TERMINAL_PROMPT: '0' }, label: 'fetch a closed pull request' });
+      if (!has()) return null;
+    }
+    const merged = run(clone, ['merge-tree', '--write-tree', '--no-messages', baseTip, headSha], { env: gitEnv(), label: 'try the merge' });
+    if (merged.status === 1) return false;
+    if (merged.error || merged.status !== 0) return null;
+    return String(merged.stdout).split('\n')[0].trim() === must(clone, ['rev-parse', `${baseTip}^{tree}`], { env: gitEnv(), label: 'read the base tree' });
+  } catch { return null; }
+}

@@ -1,0 +1,90 @@
+# Steward: the owner's standing duties, run by Dalan
+
+Status: built, 2026-12-14 (engine only). User guide: [steward](../features/steward.md).
+
+## Problem
+
+An owner who runs work every day repeats the same chores after each job: publish the finished patch, send a fix job when a pull request fails CI, and record that a merged patch was useful. Owner scripts do this with private markers and fail without telling anyone.
+
+## What the steward is
+
+A deterministic, level-triggered reconciler. `dalan steward tick` reads one policy file and the observed state (bridge jobs, GitHub pull requests and checks) and takes the actions that move the observed state toward the declared state. It writes no code: it submits worker jobs, applies their sealed patches and records results. It calls only core operations, so it cannot do anything the owner could not do by hand with the same grants.
+
+| Layer | Owns | Lives in |
+|---|---|---|
+| Core | `materialize` (now with `prBase`), job submit, `decide`, sealed-patch preparation checks. | `src/patch-apply.mjs`, bridge |
+| Configuration | Repos, clones, repair worker, attempt budget, `pr_base`, `exclude`. | `steward.json` (policy), `materialize.json` (grant, unchanged) |
+| Orchestration | Duty order, durable record, last-pass summary. | `src/steward.mjs`, `src/steward-record.mjs`, `src/steward-cli.mjs` |
+
+The pass is pure over an injected `ops` object (`scanReceipts`, `statuses`, `getJob`, `owns`, `listPulls`, `getPull`, `baseFailures`, `failureBrief`, `mergeInputs`, `materialize`, `authorizeFix`, `applyFix`, `submit`, `decide`). A dry run calls only read operations. Tests use a fake `ops` and real SQLite; one test uses real git against a bare remote.
+
+## Modules
+
+- `steward-policy.mjs`: strict policy loader (the `materialize.json` file rules) returning a normalized object and `policy_sha256`.
+- `steward-record.mjs`: `steward.sqlite` (tables `actions`, `pushed`), the exclusive `pass.lock`, and `last-pass.json` (atomic write).
+- `steward-github.mjs`: `gh` reads: pull requests with checks, default-branch failures, log excerpts (at most 25 matching lines per check and 7000 characters, absolute paths stripped, secrets redacted: `NAME=value` and `"name": "value"` pairs with a secret-like name, `Authorization: <scheme> <value>`, `Bearer <value>` and URL userinfo like `https://user:pass@`).
+- `steward-receipts.mjs`: the receipt-directory scan and the batched `/owner-states` read.
+- `steward-git.mjs`: `applySealedPatchToBranch`, a compare-and-set push of a sealed patch.
+- `steward.mjs`: the three duties.
+- `steward-cli.mjs`, `bin/dot-worker.mjs`: `tick`, `check`, `status`. Submit goes through the same code path as `dalan submit --file`.
+
+## Duties
+
+### Publish
+
+Discovery covers the whole receipt directory, because the newest-80 window of `recent-jobs` misses a job that finishes after 80 newer submissions. One pass reads the directory names, keeps receipts whose mtime (set at submit) is at or after `publish_since` minus 48 hours, and skips the receipt files of jobs the record has settled (a receipt file is named by the hash of its request ID, so this needs no file read). It reads the header of the rest, asks `/owner-states` for their status (500 per call; a batch the bridge refuses is halved to find the one unreadable receipt), and calls `getJob` only for finished jobs. A finished job that can never publish gets an `ineligible:<id>` note (reason: not implementation, no patch, repository not published, revised, cancelled, finished before `publish_since`), as does a steward fix or merge job or a cancelled one. The note for an unpublished repository is bound to the policy digest and forgotten when the policy changes. A job held back by `exclude` is not fetched again while its pattern stays.
+
+Owned finished implementation jobs with a sealed patch, in a repository with `publish: true`, finished at or after `publish_since`, not `steward-fix-*` or `steward-merge-*`, and not matching `exclude`. Calls `materialize` standing-only with the policy's `pr_base`.
+
+Outcomes are recorded under the key `publish:<id>`:
+
+- Published: `done` with URL, branch and head.
+- A refusal that can change (`no_standing_grant`, `no_work_grant`, `per_pr_approval_required`, `base_not_on_pr_base`, `base_commit_unavailable`, transport errors): `retry`. A waiting refusal resets the attempt count; only errors and passes that died mid-attempt use it. It is tried again at once when the policy or grant file changed, and otherwise after an hour. Transport errors become terminal after five attempts.
+- A refusal that cannot change (`relationship_ended`, `patch_outside_scope`, `report_not_completed`, `content_unqualified`, a patch that cannot be prepared): `terminal`.
+- `draft_unconfirmed`, or an error after the branch was pushed: `terminal` and counted as `needs_owner`. It is never retried, because a second try could not tell a draft that exists from one that does not.
+- `exclude` matches write an informational `excluded:<id>` row and leave the publish key empty, so removing the pattern publishes the job.
+
+### Repair
+
+For each pull request with head `dalan/<id>` where the job is owned (a receipt exists) or published by the steward. Per pass and pull request, in order:
+
+1. Human stop. The head SHA must be in the record's `pushed` table. Otherwise `human_owned`, once. SHAs are written before the push, so a crash cannot make the steward's own commit look like a person's.
+2. Apply finished fix jobs (`apply:<fixId>`). A job for the current head that was cancelled, failed or has no patch, a patch that does not apply (`patch_does_not_apply`, `patch_empty`) and a merge patch that drops a branch change on a path outside the conflict list are `terminal` with a JSON reason, and the pull request is `needs_owner` on every later pass (no new job for that head). Other apply errors are `retry`, at most five attempts, then the same stop. Each fix is guarded on its own. A fix for an older head whose base is not the current head is `fix_stale`. Otherwise the steward builds the commit in a temporary index (no checkout), with the job's report time as the commit date, so a retry builds the same SHA, and pushes with `--force-with-lease=refs/heads/BRANCH:EXPECTED_SHA`. A rejected lease is `fix_stale`. A tip that already equals the built commit counts as applied. The commit passes the same file-mode and secret scans as publication.
+3. A running fix job: wait. A conflicting pull request: submit the merge job (step 5), even with checks pending or failing, before any fix job. Pending checks: wait.
+4. Failed checks (a cancelled check is not a failed one; base failures match on workflow and job): drop those that also fail on the base branch (`pr_base` when set, else the default branch). Submit one fix job for the rest, but only when at least one failed check has a real log excerpt (not one of the stand-ins "no log is available", "the log could not be read", "the log has no error lines"). Otherwise the `fix_job` row stays in `retry` with reason `no_failure_evidence` and is retried on the next pass; at the third pass for the same head it becomes `terminal` and the pull request is `needs_owner`. Such rows carry no payload and do not count against `max_fix_attempts`. Merge jobs are exempt.
+5. A conflicting pull request (checked before 4): submit one merge job. A single-parent commit on the branch head keeps the old merge base, so GitHub would report the same conflict again. The job is therefore pinned to the current tip of the base branch (`base_sha`), and its brief asks the worker to apply the pull request's changes on top of that commit. The steward builds the tree as base tip plus the patch and commits it with two parents (branch head, base tip), then pushes with a lease on the branch head. The expected branch head is stored in the job's record row. Before the push the steward compares the paths the branch changed with the new tree (a missing merge base is refused with `the merge base could not be found`; the check sees whole-path drops only, so a patch that drops part of a file's change is not caught (known limit), and a deliberate drop is refused too, because the owner decides): a path the new tree holds as the base tip does, though the branch's version differed and git does not list it as a conflict, means the patch dropped the change, and nothing is pushed. The merge is stale only when the branch head moved; the base tip moving again is fine, because the pull request's own CI re-checks the merge.
+6. The budget is the count of fix and merge jobs for the pull request. At `max_fix_attempts`, `needs_owner`.
+
+The exact submit payload is stored with the intent row and resent byte for byte on retry. Fix patch scope is the whole repository (`scope_paths: ["."]`).
+
+### Decide
+
+A merged pull request whose patch job is `done` or that has applied fix jobs records `applied` once per job (`decide:<jobId>`) when `decide_merged` is true. A pull request closed without a merge records `applied` under the same key only when the base already holds its changes: `git merge-tree` of the base tip and the pull request head (fetched from `refs/pull/<n>/head` if the branch is gone) yields the base tree unchanged. That test holds however the changes arrived (squashed, folded into another pull request, cherry-picked). Otherwise nothing is recorded, never `not_useful`: a closed pull request may have been folded into a landing branch that has not merged yet, and a wrong `not_useful` is worse than none; the bridge's 7-day sweep marks unsettled work stale. The check repeats each pass until every job of the pull request is decided or it leaves the 200 most recently closed. A base that later changes one of the same lines again makes the test false (known limit).
+
+### Adopt
+
+`dalan steward adopt OWNER/REPO#N` records the pull request's current head in `pushed` and deletes the `human_owned` row, after checking the repository has `repair`, the branch is `dalan/<id>`, the pull request is open and this home holds the receipt for `<id>`. It takes the pass lock. It is the only way to clear `human_owned`.
+
+## Record and idempotency
+
+Request IDs are `steward-<kind>-<owner>-<repo>-<hash8>-<pr>-<head12>`, the repository lowercased and clipped so the whole ID stays within 128 characters; `<hash8>` is the first 8 hex digits of the SHA-256 of the exact `owner/repo`, so two repositories whose clipped names match still get different IDs; the job is found again from its key by the same function. Pull requests are listed as all open (limit 1000), 200 closed and 200 merged; a repository with more than that is not fully seen (known limit). Commit statuses (as opposed to check runs) are not matched against the base branch (known limit). A row left in `intent` counts the next attempt as well, so a pass that keeps dying reaches the same caps as a loop of errors. Notes that depend on the policy (`repository_not_published`, `finished_before_publish_since`, `owner_state_error`) are valid only under the policy digest they were made under; an `excluded` note names its repository and holds only while that repository lists the pattern.
+
+One row per effect in `actions(key, object, action, input_sha, state, detail, payload, attempts, ...)` with `state` in `intent`, `done`, `retry`, `terminal`. The intent row is written before the effect and settled after, so a crash leaves an `intent` that the next pass resolves from remote state. SQLite runs with WAL and `synchronous=FULL`. `pass.lock` is an exclusive SQLite lock. A dry run opens the record read-only or in memory and writes nothing. A read-only open refuses a symlinked steward directory or record file, as the write path does, and treats a record file with no tables as empty.
+
+## Changes to core
+
+- `materialize` takes `prBase` (CLI `--base BRANCH`). It is the `gh pr create --base` target and the post-create check target. It fetches the pinned base commit if it is missing, then `refs/heads/<prBase>` into a private ref (never FETCH_HEAD), then deletes that ref with the same hardened git (hooks and fsmonitor off, no inherited `GIT_DIR`/`GIT_WORK_TREE`); a delete that fails is reported in the result's `warnings` and in the publish action text. The steward passes `quietFetch`, so its base-commit fetch also skips FETCH_HEAD (the manual path is unchanged). It refuses a job whose base commit is not an ancestor, with `base_not_on_pr_base`. A base commit or base branch that cannot be fetched, or a comparison git could not make, is `base_commit_unavailable` (retryable).
+- `patch-apply.mjs` exports its publication checks for reuse by fix patches, and `recent-requester-jobs.mjs` exports its receipt header reader.
+- `applySealedPatchToBranch` takes `treeBase` (the commit the patch applies to) and `parents`; a fix uses the branch head for both.
+
+## Not built in this version
+
+- `dalan service steward on|off` (timer units). The bridge-side `steward_stale` and `steward_failing` alerts read the last-pass file and are not part of this change.
+- A fix-patch scope check against the original job's writable scope.
+- A "work plan" duty that submits new work.
+
+## What it does not do
+
+It does not merge, approve or review. It does not generate work. It does not re-wake workers. It does not touch a pull request that a person opened or pushed to.
+
+A moved base is re-checked by the pull request's own CI, which tests the merge with the current base. The steward's repair duty reacts to that result. The W3 ref and receipt scheme (`dalan/v1/<hex>`, `base advanced since verification`) is not wired yet; publication still uses `dalan materialize`.
