@@ -139,6 +139,7 @@ test('submit --tool attaches a read-only archive snapshot without starting a run
     assert.deepEqual(claimed.available_tools, ['archive_receipts']);
     const registered = json(await s.call('list_tools', {})).tools.find(t => t.name === 'archive_receipts');
     assert.equal(registered.class, 'read');
+    assert.equal(registered.read_only_enforcement, 'immutable_snapshot');
     const args = { tool:registered.name, schema_hash:registered.schema_hash,
       arguments:{ claim_id:claimed.claim_id, action:'read', path:'report.txt' } };
     const read = json(await s.call('call_tool_read', args));
@@ -150,5 +151,45 @@ test('submit --tool attaches a read-only archive snapshot without starting a run
     const ended = await s.call('call_tool_read', args);
     assert.equal(ended.isError, true);
     assert.doesNotMatch(ended.text, /approved result/);
+  } finally { await s.stop(); }
+});
+
+test('tool add accepts an authenticated declaration but cannot run its command', async () => {
+  const s = await startServer();
+  try {
+    const name = 'archive_reader_declaration';
+    const spec = { name, description: 'Fictional archive reader declaration.', class: 'read',
+      inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+      handler: { kind: 'command', argv: ['not-a-fixture-executable'] } };
+    const response = await postAdmin(s.adminSocket(), '/tools/add', { spec });
+    assert.notEqual(response.status, 200);
+    assert.match(response.text, /operator key/i);
+    let ownerList = JSON.parse(await s.dalan(['tool', 'list', '--json'])).tools;
+    assert.equal(ownerList.some(tool => tool.name === name), false);
+    const file = path.join(s.home, 'command-declaration.json');
+    const offer = async definition => {
+      fs.writeFileSync(file, JSON.stringify(definition));
+      return s.dalan(['tool', 'add', '--file', file, '--json']);
+    };
+    await assert.rejects(offer({ ...spec, handler: { ...spec.handler, argv: [] } }), /argv must be an array/);
+    await assert.rejects(offer({ ...spec, handler: { ...spec.handler, attached_request: 'req_fixture' } }), /omit attached_request/);
+    await assert.rejects(offer({ ...spec, class: 'write' }), /only a requester can attach a command tool/);
+    assert.equal(JSON.parse(await s.dalan(['tool', 'list', '--json'])).tools.some(entry=>entry.name===name), false);
+    const added = JSON.parse(await offer(spec));
+    assert.equal(added.class, 'write');
+    assert.equal(added.read_only_declaration.status, 'owner_declared_unenforced');
+    assert.match(await s.dalan(['tool', 'list']), /declared read-only; not executable/);
+    await s.dalan(['tool', 'grant', name, 'dot', '--json']);
+    const registered = json(await s.call('list_tools', {})).tools.find(entry => entry.name === name);
+    assert.deepEqual(registered.read_only_declaration, added.read_only_declaration);
+    const args = { tool: name, arguments: {}, schema_hash: registered.schema_hash };
+    const read = await s.call('call_tool_read', args);
+    const write = await s.call('call_tool_write', { ...args, idempotency_key: 'fixture-declaration' });
+    assert.equal(read.isError, true);
+    assert.match(read.text, /wrong class|wrong_class/i);
+    assert.equal(write.isError, true);
+    assert.match(write.text, /read_only_not_enforced/);
+    ownerList = JSON.parse(await s.dalan(['tool', 'list', '--json'])).tools;
+    assert(!JSON.stringify(ownerList.find(tool => tool.name === name)).includes('not-a-fixture-executable'));
   } finally { await s.stop(); }
 });

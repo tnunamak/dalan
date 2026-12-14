@@ -16,6 +16,8 @@ const NAME = /^[a-z][a-z0-9_]{0,63}$/;
 const WORKER = /^[a-z][a-z0-9_-]{0,31}$/;
 const T3_NAMES = new Set(['t3_thread_list','t3_thread_read','t3_thread_wait','t3_thread_create','t3_thread_send','t3_thread_set']);
 const RESERVED = new Set(['list_tools', 'call_tool_read', 'call_tool_write', ...T3_NAMES]);
+const OWNER_READ_DECLARATION = 'owner_read_only_declaration';
+const SNAPSHOT_GUIDANCE = 'Use an owner-approved snapshot_read attachment via dalan submit --worker NAME --tool FILE to read immutable evidence.';
 const FORBIDDEN_KIND = /(delete|overwrite|unlink|truncate|wipe|destroy|remove)/i;
 const FORBIDDEN_WORD = /^(delete|overwrite|remove|unlink|truncate|wipe|destroy|rm|rmdir|erase|replace)$/i;
 // A pending reservation keeps its lease for the handler timeout plus a margin. Expiry allows a read to run again.
@@ -69,7 +71,8 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
   // A handler kind that declares an effect class (impl.effectClass) fixes the class of every tool that uses it. A stored row
   // whose class disagrees (written by an older build, or by hand) is served and enforced as the declared class.
   const handlerFor = row => handlers[JSON.parse(row.handler).kind];
-  const toolClass = row => handlerFor(row)?.effectClass ?? row.class;
+  const isOwnerDeclaration = row => JSON.parse(row.handler).kind === OWNER_READ_DECLARATION;
+  const toolClass = row => isOwnerDeclaration(row) ? 'write' : handlerFor(row)?.effectClass ?? row.class;
   const readGrant = (tool, worker) => db.prepare('SELECT worker,scope FROM tool_grants WHERE tool=? AND worker=?').get(tool, worker);
   const currentGrant = (row, worker) => {
     if (typeof worker !== 'string' || !WORKER.test(worker)) return null;
@@ -100,7 +103,16 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
   }));
   // Owner views retain the registration/audit definition hash; only worker views pin caller grants.
   // Never bind an absent owner caller to the worker-specific SQLite query.
-  const view = (row, worker) => ({ name: row.name, description: row.description, input_schema: JSON.parse(row.input_schema), class: toolClass(row), schema_hash: worker === undefined ? row.schema_hash : callerHash(row, worker) });
+  const readOnlyView = row => {
+    const handler = JSON.parse(row.handler);
+    if (handler.kind === OWNER_READ_DECLARATION) return { read_only_declaration: handler.declaration };
+    const impl = handlerFor(row);
+    if (handler.kind === 'snapshot_read' && impl?.effectClass === 'read' && impl.requireCurrentRead === true)
+      return { read_only_enforcement: 'immutable_snapshot' };
+    return {};
+  };
+  const view = (row, worker) => ({ name: row.name, description: row.description, input_schema: JSON.parse(row.input_schema),
+    class: toolClass(row), schema_hash: worker === undefined ? row.schema_hash : callerHash(row, worker), ...readOnlyView(row) });
 
   // An authority change and the discarding of the messages queued under it commit together or not at all, so no crash can
   // leave an old message that a later register, grant or enable of the same tool would deliver.
@@ -108,6 +120,9 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
 
   // Validates a spec exactly as register() does, writes nothing and returns the normalized definition.
   function prepare(spec, { allowExisting = false } = {}) {
+    return prepareDefinition(spec, allowExisting, false);
+  }
+  function prepareDefinition(spec, allowExisting, ownerRegistration) {
     const bad = (code, message) => refuse(code, message);
     if (!spec || typeof spec !== 'object') bad('invalid_tool', 'tool spec must be an object');
     const { name, description, inputSchema, handler } = spec;
@@ -129,23 +144,47 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
     if (words.some(s => FORBIDDEN_WORD.test(s.trim()))) bad('forbidden_handler', 'handlers that delete or overwrite are not allowed');
     const allowed = new Set(impl.configKeys ?? []);
     for (const key of Object.keys(config)) if (!allowed.has(key)) bad('invalid_tool', `handler config key "${key.slice(0, 40)}" is not allowed for ${kind}`);
-    if (impl.effectClass && spec.class !== impl.effectClass) bad('invalid_tool', `${kind} tools have side effects, so they must be registered with class "${impl.effectClass}"`);
-    impl.validateConfig?.(config, { name, inputSchema: normalized });
+    const commandDeclaration = ownerRegistration && kind === 'command' && impl.commandHandler === true &&
+      impl.effectClass === 'write' && spec.class === 'read';
+    if (impl.effectClass && spec.class !== impl.effectClass && !commandDeclaration)
+      bad('invalid_tool', `${kind} tools have side effects, so they must be registered with class "${impl.effectClass}"`);
+    const context = { name, inputSchema: normalized };
+    if (commandDeclaration) {
+      if (typeof impl.validateReadOnlyDeclaration !== 'function')
+        bad('invalid_tool', 'command declaration shape validator is unavailable');
+      impl.validateReadOnlyDeclaration(config, context);
+    } else impl.validateConfig?.(config, context);
     if (!allowExisting && getTool(name)) bad('duplicate_tool', `tool "${name}" is already registered`);
     const hash = schemaHash({ name, description, input_schema: normalized, class: spec.class, handler: { kind, ...config } });
-    return { name, description, normalized, kind, config, hash, spec };
+    return { name, description, normalized, kind, config, hash, spec, commandDeclaration };
   }
-  function register(spec) {
-    const { name, description, normalized, kind, config, hash } = prepare(spec);
+  const register = spec => registerDefinition(spec, false);
+  // The operator endpoint calls this only after the operator-key check.
+  const registerOwner = spec => registerDefinition(spec, true);
+  function registerDefinition(spec, ownerRegistration) {
+    const { name, description, normalized, kind, config, hash, commandDeclaration } =
+      prepareDefinition(spec, false, ownerRegistration);
+    const created = iso(now());
+    const declaration = commandDeclaration ? {
+      status: 'owner_declared_unenforced', declared_class: 'read',
+      declared_by: 'authenticated_operator', declared_at: created,
+    } : null;
+    // Save only the approved definition digest and metadata, not executable argv.
+    // A distinct unsupported kind makes even a rolled-back bridge fail closed.
+    const handler = declaration ? { kind: OWNER_READ_DECLARATION, definition_sha256: hash, declaration } : { kind, ...config };
+    const effective = declaration ? 'write' : spec.class;
+    const definitionHash = declaration ?
+      schemaHash({ name, description, input_schema: normalized, class: effective, handler }) : hash;
     // Unsent rows left under this name (by an older build or a crash) belong to no registration and are discarded here.
     atomically(() => {
       db.prepare('INSERT INTO registered_tools(name,description,input_schema,class,handler,schema_hash,enabled,created_at) VALUES(?,?,?,?,?,?,1,?)')
-        .run(name, description, JSON.stringify(normalized), spec.class, JSON.stringify({ kind, ...config }), hash, iso(now()));
+        .run(name, description, JSON.stringify(normalized), effective, JSON.stringify(handler), definitionHash, created);
       dropQueued(name);
       bump();
-      record({ kind: 'register', tool: name, outcome: 'ok', schema_hash: hash });
+      record({ kind: 'register', tool: name, outcome: declaration?.status ?? 'ok', schema_hash: definitionHash });
     });
-    return { name, schema_hash: hash };
+    return { name, schema_hash: definitionHash,
+      ...(declaration ? { class: effective, read_only_declaration: declaration, guidance: SNAPSHOT_GUIDANCE } : {}) };
   }
   // Withdrawing a tool, or a worker's grant, discards the messages that worker queued but never delivered, so they cannot
   // take effect later or be sent to the destination of a tool that reuses the name.
@@ -309,7 +348,9 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
       const { scope } = grant;
       if (current.enabled !== 1) return unavailable('disabled');
       const cls = toolClass(current);
-      if (callClass !== cls) return { outcome: 'wrong_class', error: new RegistryError('wrong_class', 'wrong class for this tool; see list_tools') };
+      if (callClass !== cls) return { outcome: 'wrong_class', error: new RegistryError('wrong_class', isOwnerDeclaration(current)
+        ? `wrong class: the command declaration does not authorize execution. ${SNAPSHOT_GUIDANCE}`
+        : 'wrong class for this tool; see list_tools') };
       const hash = callerHash(current, name);
       if ((pinnedHash === undefined ? cls === 'write' : pinnedHash !== hash) || (previousHash !== undefined && previousHash !== hash)) return stale();
       return { hash, scope };
@@ -320,6 +361,8 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
     const keyError = keyProblem(key, callClass === 'write');
     if (keyError) done('invalid_arguments', new RegistryError('invalid_arguments', keyError));
     const config = JSON.parse(row.handler);
+    if (config.kind === OWNER_READ_DECLARATION) done('read_only_not_enforced',
+      new RegistryError('read_only_not_enforced', `This owner declaration cannot run. ${SNAPSHOT_GUIDANCE}`));
     const impl = handlers[config.kind];
     if (impl?.requireCurrentRead && key !== undefined)
       done('invalid_arguments', new RegistryError('invalid_arguments', 'omit idempotency_key for live reads'));
@@ -527,7 +570,7 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
         return {...row,worker:publicGrantWorker(row.worker),scope,expires_at:scope?.expires_at??null};
       });
   }
-  return { register, prepare, getTool: name => { const row = getTool(name); return row ? { ...row, handler: JSON.parse(row.handler) } : null; }, remove, grant, revoke, list, listGrants, listTools, hasWorkerTools, registryVersion, callTool, hasScopedReadGrant, setEnabled, lastChange, initializeT3Grants, initializeWorkerTools, t3Threads };
+  return { register, registerOwner, prepare, getTool: name => { const row = getTool(name); return row ? { ...row, handler: JSON.parse(row.handler) } : null; }, remove, grant, revoke, list, listGrants, listTools, hasWorkerTools, registryVersion, callTool, hasScopedReadGrant, setEnabled, lastChange, initializeT3Grants, initializeWorkerTools, t3Threads };
 }
 
 // ---- t3_post: the owner_message handler ----------------------------------------------------------------------------

@@ -36,7 +36,18 @@ if (help) {
   process.exitCode = help.code;
 } else if (process.argv[2] === 'mcp') {
   // stdout is the protocol channel: nothing else may print to it. The tools run the CLI, which applies the DALAN_HOME rules.
-  await (await import('../src/mcp-stdio.mjs')).main();
+  try {
+    const args = process.argv.slice(3);
+    let clientProfile;
+    if (args.length) {
+      if (args.length !== 2 || args[0] !== '--client') throw new Error('usage: dalan mcp [--client NAME]');
+      clientProfile = (await import('../src/requester-client-profile.mjs')).requesterClientProfile(args[1]);
+    }
+    await (await import('../src/mcp-stdio.mjs')).main({clientProfile});
+  } catch (error) {
+    process.stderr.write(`dalan: ${error.message}\n`);
+    process.exitCode = 1;
+  }
 } else if (process.argv[2] === 'setup') {
   await (await import('../src/setup.mjs')).main(process.argv.slice(3));
 } else if (process.argv[2] === 'service') {
