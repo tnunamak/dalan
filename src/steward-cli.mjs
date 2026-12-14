@@ -7,7 +7,7 @@ import { materialize, materializeDecision, readMaterializeGrant } from './patch-
 import { loadStewardPolicy, repoPolicy } from './steward-policy.mjs';
 import { acquirePassLock, openRecord, readLastPass, sha256, stewardDir, writeLastPass } from './steward-record.mjs';
 import { runStewardPass } from './steward.mjs';
-import { applySealedPatchToBranch, changesOnBase, mergeInputs, remoteForRepo } from './steward-git.mjs';
+import { applySealedPatchToBranch, baseTipOrNull, changesOnBase, mergeInputs, remoteForRepo } from './steward-git.mjs';
 import { ownerStatuses, scanOwnerReceipts } from './steward-receipts.mjs';
 import * as github from './steward-github.mjs';
 import { loadOwnerWorkers } from './workers.mjs';
@@ -33,7 +33,8 @@ export function createStewardOps(deps, { policy, grantFile = defaultPath(deps.ho
     baseFailures: (repo, branch) => fetchGithub.baseBranchFailures(repo, branch),
     failureBrief: (repo, failed) => fetchGithub.failureBrief(repo, failed),
     getPull: (repo, number) => fetchGithub.pullByNumber(repo, number),
-    changesOnBase: (repo, entry, pull) => changesOnBase({ clone: entry.clone, remote: remoteFor(entry.clone, repo), base: pull.base, number: pull.number, headSha: pull.headSha }),
+    baseTip: (repo, entry, base) => baseTipOrNull({ clone: entry.clone, remote: remoteFor(entry.clone, repo), base }),
+    changesOnBase: (repo, entry, pull, baseTip) => changesOnBase({ clone: entry.clone, remote: remoteFor(entry.clone, repo), baseTip, number: pull.number, headSha: pull.headSha }),
     mergeInputs: (repo, entry, pull) => mergeInputs({ clone: entry.clone, remote: remoteFor(entry.clone, repo), base: pull.base, branch: pull.head }),
     grantFingerprint() { try { return sha256(fs.readFileSync(grantFile)); } catch { return ''; } },
     async materialize({ id, clone, prBase }) {
