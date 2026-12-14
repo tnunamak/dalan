@@ -132,6 +132,10 @@ export function recordDelegatedResult(db,{requestId,receipt,notificationId,at,ou
   if(!frozen&&outcome==='completed'&&sealedCandidate&&typeof attachmentSet==='string')
     fields._busy_finish_replay={version:1,attachment_set:attachmentSet};
   if(frozen) fields.verification={...fields.verification,state:'not_run',reason:'verification_pending'};
+  // A job that sealed no change has nothing for any plan to check. Say so,
+  // rather than blaming a missing owner plan that may well exist (Amendment 3).
+  else if(!candidateDigest&&(!implementation||noChange))
+    fields.verification={state:'not_run',reason:'no_change_to_check',plan:null,checks:[],acceptance:[]};
   db.prepare('INSERT INTO delegated_results(report_id,request_id,fields) VALUES(?,?,?)').run(receipt,requestId,JSON.stringify(fields));
   const insert=db.prepare(`INSERT INTO delegated_result_obligations
     (report_id,request_id,kind,state,operation_id,receipt,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)`);

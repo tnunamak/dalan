@@ -339,3 +339,13 @@ test('not_run ignores unbound and superseded attempts, while preserving a final 
   assert.equal(v.reason,'check_not_allowlisted');
   assert.deepEqual(v.checks.map(x=>x.check_id),['final-gate']);
 });
+
+test('ReadOnlyResultSaysNoChangeToCheck: a job with no change never blames a missing owner plan',t=>{
+  const {store}=fixture(t), id='read-only-no-change';
+  const p={schema_version:1,request_id:id,brief:'Review only',inputs:[],execution_scope:'read-only',expected_output:'fixture'};
+  store.submit(p,{mode:'none'},null,owner,false,null,'normal',null,p,null,worker,'worker');
+  const claim=store.claim(id,'fixture',subject,10,null,worker,'first',10000).claim_id;
+  store.finish(id,claim,'completed','review done','findings',subject,null,worker,null,null);
+  const {verification}=store.get(id).report.delegated_result;
+  assert.deepEqual([verification.state,verification.reason,verification.plan,verification.checks],['not_run','no_change_to_check',null,[]]);
+});
