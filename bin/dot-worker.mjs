@@ -60,7 +60,74 @@ console.error=(...parts)=>writeStderr(...parts.map(part=>typeof part==='string'?
 
 let endNote=null;
 const args = process.argv.slice(2), command = args.shift(), json = args.includes('--json');
+const supportMode=command==='status'&&args.includes('--support');
 const home=os.homedir(), root=defaultPath(home,'.local/share/dot-bridge'), socket=adminSocketPath(root), receipts=path.join(root,'receipts');
+
+// Closed, copy-safe owner diagnostics. Read only data properties of the current
+// status reply; never serialize part of that reply or run any other observation.
+const supportField = (row, key) => {
+  if (!row || typeof row !== 'object' || Array.isArray(row)) return undefined;
+  const descriptor = Object.getOwnPropertyDescriptor(row, key);
+  return descriptor && Object.hasOwn(descriptor, 'value') ? descriptor.value : undefined;
+};
+const UNKNOWN = 'unknown';
+const supportEnum = (value, allowed) => allowed.includes(value) ? value : UNKNOWN;
+const supportCount = value => Number.isSafeInteger(value) && value >= 0 && value <= 10_000 ? value : null;
+// Release versions are bare public major.minor.patch numbers, not arbitrary SemVer labels or build metadata.
+const supportVersion = value => typeof value === 'string' &&
+  /^(?:0|[1-9][0-9]{0,3})\.(?:0|[1-9][0-9]{0,3})\.(?:0|[1-9][0-9]{0,3})/.exec(value)?.[0] === value ? value : UNKNOWN;
+const supportAge = (value, now) => {
+  if (typeof value !== 'string' || value.length !== 24 || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(value) ||
+      !Number.isSafeInteger(now)) return UNKNOWN;
+  const at = Date.parse(value);
+  if (!Number.isFinite(at) || at > now || new Date(at).toISOString() !== value) return UNKNOWN;
+  const age = now - at;
+  if (age < 5 * 60_000) return 'under_5m';
+  if (age < 60 * 60_000) return '5m_to_1h';
+  if (age < 24 * 60 * 60_000) return '1h_to_24h';
+  return '24h_or_more';
+};
+
+/** Use the single owner /status observation. No paths, credentials, job results, or identifiers. */
+function supportStatus(status, { unavailable = false, now = Date.now() } = {}) {
+  const get = (row, key) => supportField(row, key);
+  const dispatch = get(status, 'dispatch');
+  const subscriptions = get(status, 'subscription');
+  const attention = get(status, 'owner_attention');
+  const priorities = get(status, 'priority_counts');
+  const normalQueued = supportCount(get(get(priorities, 'normal'), 'queued'));
+  const backgroundQueued = supportCount(get(get(priorities, 'background'), 'queued'));
+  const paused = get(status, 'paused');
+  // Compatibility scope "none" rules out the legacy profile. The other scope
+  // can belong to either mode. The public route kind is not in this response.
+  const profile = get(dispatch, 'scope') === 'none' || get(status, 'default_worker') === null ? 'named_worker' : UNKNOWN;
+  const route = supportEnum(get(status, 'owner_alert_channel'), ['none','t3']);
+  return {
+    schema_version: 1,
+    read_state: unavailable ? 'unavailable' : status && typeof status === 'object' && !Array.isArray(status) ? 'available' : UNKNOWN,
+    server_version: supportVersion(get(status, 'version')),
+    profile_kind: profile,
+    route: { status_transport: 'local_admin_socket', owner_alert: route, public_kind: UNKNOWN },
+    capacity: {
+      queued_global: get(status, 'priority_counts_scope') === 'global' && normalQueued !== null && backgroundQueued !== null
+        ? supportCount(normalQueued + backgroundQueued) : null,
+      claimed_default_scope: supportCount(get(status, 'claimed_outer_count')),
+      free_lanes_default_scope: supportCount(get(dispatch, 'free_lanes')),
+      max_claims_per_lane: supportCount(get(status, 'max_claimed_outer_assignments')),
+    },
+    timing: {
+      last_verified_pickup: supportAge(get(status, 'last_claim_at'), now),
+      // /status reports open start clocks, not the latest verified work start.
+      last_verified_start: UNKNOWN,
+    },
+    health: {
+      bridge: paused === true ? 'paused' : paused === false ? 'running' : UNKNOWN,
+      dispatch: supportEnum(get(dispatch, 'state'), ['dispatch_gap','supply_gap','full','paused']),
+      subscription: supportEnum(get(subscriptions, 'state'), ['active','absent','expired','revoked','rotation_blocked','callback_blocked']),
+      owner_attention: supportEnum(get(attention, 'state'), ['ready','accepted','written','unresolved']),
+    },
+  };
+}
 
 function workerSetup() {
   const configDir=defaultPath(home,'.config/dot-bridge');
@@ -139,7 +206,10 @@ function request(route, method = 'GET', payload, headers={}, timeoutMs=30000, wa
   return new Promise((resolve, reject) => {
     const bytes = payload ? JSON.stringify(payload) : '';
     const context=adminRequestContext(route,method,payload);
+    const supportRead=supportMode&&route==='/status'&&method==='GET';
+    const supportUnavailable=()=>reject(new Error('support status unavailable'));
     const transportFailure=error=>{
+      if(supportRead) return supportUnavailable();
       const beforeConnect=error.syscall==='connect'&&['ENOENT','ECONNREFUSED','EACCES','EPERM'].includes(error.code);
       const detail=requesterTransportFields(context,{mayHaveReachedBridge:!beforeConnect});
       let stopped=beforeConnect&&['ENOENT','ECONNREFUSED'].includes(error.code);
@@ -160,6 +230,7 @@ function request(route, method = 'GET', payload, headers={}, timeoutMs=30000, wa
       res.on('error',transportFailure);
       res.on('aborted',()=>transportFailure(new Error('admin response aborted')));
       res.on('end', () => {
+        if(supportRead&&(res.statusCode<200||res.statusCode>=300)) return supportUnavailable();
         let value;
         try { value=JSON.parse(out); }
         catch { return transportFailure(new Error('invalid admin response')); }
@@ -898,6 +969,12 @@ async function main() {
     case 'artifact': { const artifactId=args[0],output=option('--output');if(!artifactId||!output) throw new Error('artifact requires ID --output PATH');result=await download(artifactId,output);break; }
     case 'cancel': { const id=args[0]; if(!id) throw new Error('cancel requires request id'); result=await request('/cancel','POST',{id,reason:option('--reason')},{'x-owner-capability':receipt(id).token}); break; }
     case 'status': {
+      if(supportMode) {
+        if(!json||args.length!==2) throw new Error('usage: dalan status --support --json');
+        try { result=supportStatus(await request('/status')); }
+        catch { result=supportStatus(undefined,{unavailable:true}); process.exitCode=1; }
+        break;
+      }
       refuseUnknownOptions('status',{flags:['--json','--explain'],values:['--request']});
       if(args.includes('--request')) {
         const id=option('--request');
