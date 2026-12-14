@@ -579,5 +579,6 @@
   "node --test scripts/w6-r3-origin-recipient-proof.test.mjs",
   "node --test scripts/w6-r3-tenant-enrollment.test.mjs",
   "node --test scripts/dalan-service-readiness-test.mjs",
+  "node --test scripts/requester-client-test.mjs",
   "node --test scripts/w5-finish-intake.test.mjs"
 ]
