@@ -4,7 +4,7 @@ Use this when a running job stops because the worker needs a decision from you, 
 
 ## What happens
 
-`dalan wait` exits 3 when the worker asked a question or reported a blocker. A worker records a question with a `progress` note that starts `QUESTION:`. The job stays open; it is not cancelled by asking.
+`dalan wait` exits 3 when the worker asks a question or reports a blocker. A worker can open an identified question with `ask_question`. Some workers instead send a plain `QUESTION:` or `BLOCKED:` progress note. The job stays open either way.
 
 ## With the `dalan` command
 
@@ -17,7 +17,7 @@ dalan questions REQUEST_ID --json
 Answer an identified question with its `question_id` from that listing:
 
 ```sh
-dalan answer REQUEST_ID QUESTION_ID "Use the staging database, not production." --json
+dalan answer REQUEST_ID QUESTION_ID "Use the one-sentence version." --json
 ```
 
 Then wait on the same job again — do not submit a replacement:
@@ -26,10 +26,10 @@ Then wait on the same job again — do not submit a replacement:
 dalan wait REQUEST_ID
 ```
 
-For a plain `QUESTION:` or `BLOCKED:` progress note that is not an identified question, reply with an owner note instead:
+For a plain progress note with no `question_id`, an owner note can reply to the worker. It does not answer an identified question or complete an operator action:
 
 ```sh
-dalan note REQUEST_ID "Use the staging database." --json
+dalan note REQUEST_ID "Use the one-sentence version." --json
 ```
 
 If `dalan questions` marks a question human-only, owner authority cannot answer it: take the required operator action yourself, then run `dalan wait` again. If there is only a blocker and no identified question, run `dalan get REQUEST_ID --json`, read the blocker, and resolve it before waiting again.

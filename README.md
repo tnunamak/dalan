@@ -104,7 +104,12 @@ dalan apply REQUEST_ID --dir PATH
 
 ## Send jobs from your local agent
 
-A local coding agent with a shell (Claude Code, Codex CLI) can be the requester. It runs `dalan submit`, `wait`, `get` and `decide`. The hosted agent, such as Muse, stays the worker: it connects over MCP and claims the job. The requester needs no MCP connection. Copy the [instruction block](docs/local-agent-requester.md#instructions-to-paste) into your agent's instructions. Before submitting, use the [admission preview](#reference) with the same job and worker options.
+A local coding agent can be the requester. The connected agent is still the worker: it claims and runs the job. Pick one requester path on the bridge computer:
+
+- **Command line:** use `dalan submit`, `wait`, `get` and `decide`. No MCP setup is needed. See [the shell requester guide](docs/local-agent-requester.md#instructions-to-paste) and [preview admission](#reference) before submitting.
+- **Local MCP:** use [`dalan mcp`](docs/local-agent-mcp.md) or the [Gemini CLI setup](docs/clients/gemini-cli.md). This is a local requester connection, not the worker’s private URL. If you use a trial or a manual bridge, set the requester’s `DALAN_HOME` to the same bridge home as the CLI.
+
+After the first result, try [chaining two jobs](docs/cookbook/05-chain-two-tasks.md) or [answering a worker’s question](docs/cookbook/03-answer-a-worker-question.md). See the [cookbook](docs/cookbook/README.md) for more examples.
 
 <a id="separate-repository-assignment"></a>
 
