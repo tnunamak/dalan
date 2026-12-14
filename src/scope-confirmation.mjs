@@ -1,0 +1,108 @@
+import { createHash } from 'node:crypto';
+import { refusalText } from './requester-advice.mjs';
+
+// v3 W6.2 fallback: a requester's submit that exceeds the relationship's standing scope is held as `confirmation_required`
+// with an immutable preview, and runs only after the owner (operator key) confirms that exact revision. The snapshot and
+// revision follow destination_approvals; the row exists before the job does, so it cannot live in that table.
+export const CONFIRMATION_TTL_MS = 15 * 60_000;
+
+const canonical = value => Array.isArray(value) ? value.map(canonical)
+  : value && typeof value === 'object' ? Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])])) : value;
+const sha = value => createHash('sha256').update(JSON.stringify(canonical(value))).digest('hex');
+
+export function migrateScopeConfirmations(db) {
+  db.exec(`CREATE TABLE IF NOT EXISTS scope_confirmations(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT NOT NULL, owner_hash TEXT NOT NULL, revision TEXT NOT NULL,
+    snapshot TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('pending','confirmed','consumed','declined','expired','superseded')),
+    created_at TEXT NOT NULL, expires_ms INTEGER NOT NULL, settled_at TEXT, actor TEXT);
+    CREATE INDEX IF NOT EXISTS scope_confirmations_request ON scope_confirmations(request_id,id);
+    CREATE TRIGGER IF NOT EXISTS scope_confirmations_immutable BEFORE UPDATE OF request_id,owner_hash,revision,snapshot,created_at,expires_ms ON scope_confirmations
+      BEGIN SELECT RAISE(ABORT,'scope confirmation snapshot is immutable'); END;
+    CREATE TRIGGER IF NOT EXISTS scope_confirmations_no_delete BEFORE DELETE ON scope_confirmations
+      BEGIN SELECT RAISE(ABORT,'scope confirmations are append-only'); END;`);
+}
+
+// The preview the owner sees. Nothing here is time-dependent, so the same request always has the same revision.
+export function scopeSnapshot({ payload, worker, delivery, disclosure, execution, exceeds }) {
+  const identity = {
+    schema_version: 1, operation: 'submit', operation_id: payload.request_id,
+    task_digest: 'sha256:' + sha({ brief: payload.brief, inputs: payload.inputs, expected_output: payload.expected_output,
+      scope_paths: payload.scope_paths ?? null, execution_scope: payload.execution_scope }),
+    worker, recipients: { deliver: delivery },
+    disclosure: disclosure ? { revision: disclosure.revision, declaration: disclosure.declaration } : null,
+    scopes: { repositories: (payload.inputs ?? []).flatMap(input => typeof input?.github_repo === 'string' ? [input.github_repo] : []),
+      execution_scope: payload.execution_scope, execution },
+    cost_ceiling: null, valid_until: payload.valid_until ?? null, exceeds: [...exceeds].sort()
+  };
+  return { ...identity, revision: 'sha256:' + sha(identity) };
+}
+
+const view = (row, nowMs) => row && {
+  request_id: row.request_id, revision: row.revision, snapshot: JSON.parse(row.snapshot), state: row.state,
+  expires_at: new Date(row.expires_ms).toISOString(), expired: row.state === 'pending' && row.expires_ms <= nowMs
+};
+const latest = (db, requestId, ownerHash = null) => db.prepare(
+  `SELECT * FROM scope_confirmations WHERE request_id=?${ownerHash === null ? '' : ' AND owner_hash=?'} ORDER BY id DESC LIMIT 1`)
+  .get(...(ownerHash === null ? [requestId] : [requestId, ownerHash]));
+
+function error(code, detail, confirmation) {
+  return Object.assign(new Error(refusalText(code, detail)), { code, confirmation });
+}
+// The held answers are returned, not thrown, so the row that records a hold commits before the requester is refused.
+const held = (code, detail, confirmation) => ({ admitted: false, error: error(code, detail, confirmation) });
+
+// Owner-side read of the current preview for one job.
+export function currentConfirmation(db, requestId, nowMs) {
+  return view(latest(db, requestId), nowMs);
+}
+
+// Called inside the requester's submit transaction. {admitted:true} when the exact snapshot is confirmed; otherwise it records
+// the snapshot as pending (superseding a different earlier preview) and returns the typed error for the caller to throw once the
+// transaction has committed. A confirmation never outlives its expiry.
+export function requireConfirmation(db, { snapshot, ownerHash, nowMs, stamp }) {
+  const requestId = snapshot.operation_id, row = latest(db, requestId, ownerHash);
+  if (row?.revision === snapshot.revision && row.expires_ms > nowMs && ['confirmed', 'consumed'].includes(row.state)) return { admitted: true, confirmation: view(row, nowMs) };
+  if (row?.revision === snapshot.revision && row.expires_ms > nowMs && row.state === 'pending') {
+    return held('confirmation_required', 'The owner has not confirmed this exact preview yet.', view(row, nowMs));
+  }
+  if (row?.revision === snapshot.revision && row.state === 'declined') return held('confirmation_declined', 'The owner declined this exact job.', view(row, nowMs));
+  for (const open of db.prepare("SELECT id,state,expires_ms FROM scope_confirmations WHERE request_id=? AND owner_hash=? AND state IN ('pending','confirmed')").all(requestId, ownerHash)) {
+    db.prepare('UPDATE scope_confirmations SET state=?,settled_at=? WHERE id=?').run(open.expires_ms <= nowMs ? 'expired' : 'superseded', stamp(), open.id);
+  }
+  db.prepare('INSERT INTO scope_confirmations(request_id,owner_hash,revision,snapshot,state,created_at,expires_ms) VALUES(?,?,?,?,?,?,?)')
+    .run(requestId, ownerHash, snapshot.revision, JSON.stringify(snapshot), 'pending', stamp(), nowMs + CONFIRMATION_TTL_MS);
+  return held('confirmation_required', 'This job is outside the worker relationship\'s standing scope (' + snapshot.exceeds.join(', ') + '); the owner must confirm the exact preview.', view(latest(db, requestId, ownerHash), nowMs));
+}
+
+// The owner's exact commit under one preview revision, or a decline. Only the operator route calls this.
+export function settleConfirmation(db, { requestId, revision, decision, nowMs, stamp }) {
+  const row = latest(db, requestId);
+  if (!row) throw new Error('no held job has this ID');
+  if (!['confirm', 'decline'].includes(decision)) throw new Error('decision is confirm or decline');
+  if (row.state === 'pending' && row.expires_ms <= nowMs) {
+    db.prepare("UPDATE scope_confirmations SET state='expired',settled_at=? WHERE id=?").run(stamp(), row.id);
+    throw error('confirmation_stale', 'The preview expired before it was confirmed; no job was created. The requester submits again for a new preview.', view(latest(db, requestId), nowMs));
+  }
+  if (row.revision !== revision) throw error('confirmation_stale', 'The preview changed; review the current one.', view(row, nowMs));
+  if (row.state !== 'pending') { // an exact repeat of a settled commit is answered again; a different decision is not applied
+    if ((decision === 'confirm' ? ['confirmed', 'consumed'] : ['declined']).includes(row.state)) return view(row, nowMs);
+    throw error('confirmation_stale', 'That preview is already ' + row.state + '; review the current one.', view(row, nowMs));
+  }
+  db.prepare('UPDATE scope_confirmations SET state=?,settled_at=?,actor=? WHERE id=?')
+    .run(decision === 'confirm' ? 'confirmed' : 'declined', stamp(), 'operator', row.id);
+  return view(latest(db, requestId), nowMs);
+}
+
+// True when the job's latest preview was confirmed for this worker and repository; widens nothing else.
+export function repoConfirmed(db, requestId, worker, repo) {
+  if (typeof requestId !== 'string') return false;
+  const row = latest(db, requestId);
+  if (!row || !['confirmed', 'consumed'].includes(row.state)) return false;
+  const snapshot = JSON.parse(row.snapshot);
+  return snapshot.worker === worker && snapshot.exceeds.includes('repo') && snapshot.scopes.repositories.includes(repo);
+}
+
+// In the same transaction that stores the job: a confirmation admits exactly one.
+export function consumeConfirmation(db, requestId, stamp) {
+  db.prepare("UPDATE scope_confirmations SET state='consumed',settled_at=? WHERE id=(SELECT max(id) FROM scope_confirmations WHERE request_id=?) AND state='confirmed'").run(stamp(), requestId);
+}

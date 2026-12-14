@@ -180,7 +180,7 @@ export function connectionsDigest(profile,worker) {
 }
 // Identity covers the normalized declaration, worker, execution and connection identities.
 // Repository policy is a separate current restriction, not part of destination identity.
-export function destinationDisclosure(profile,worker,execution,assignment={}) {
+export function destinationDisclosure(profile,worker,execution,assignment={},{repoConfirmed=()=>false}={}) {
   if(!profile?.workers||!profile.workers.has(worker))throw new Error('destination configuration unavailable for worker '+worker);
   const declaration=profile.workers.get(worker).destination;
   if(declaration===undefined)return null;
@@ -198,7 +198,7 @@ export function destinationDisclosure(profile,worker,execution,assignment={}) {
   const repositories=(assignment.inputs??[]).filter(input=>input?.github_repo!==undefined).map(input=>input.github_repo);
   return {...identity,revision,
     assurance:{worker:'checked',execution:'checked',...Object.fromEntries(destinationFields.map(field=>[field,identity.declaration[field]==null?'unknown':'declared']))},
-    policy:{assurance:'checked',allowed:repositories.every(repo=>profile.allowsRepo(worker,repo)),repositories}};
+    policy:{assurance:'checked',allowed:repositories.every(repo=>profile.allowsRepo(worker,repo)||repoConfirmed(repo)),repositories}};
 }
 export function destinationDifferences(approved,current) {
   const fields=['worker','execution','connections_digest',...destinationFields];

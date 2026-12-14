@@ -1,0 +1,219 @@
+#!/usr/bin/env node
+import { fetchForPublicHost } from '../src/test-support/public-host-fetch.mjs';
+const fetch=fetchForPublicHost('fixture.invalid');
+// v3 W6.2 fallback (ledger W6a-24): a requester's job inside the standing scope is admitted with no click; a job outside it is
+// held as confirmation_required until the owner confirms that exact preview revision. Local-only; the gh binary is never run.
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn, spawnSync } from 'node:child_process';
+import { generateKeyPairSync, randomUUID, sign } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
+import { migrateScopeConfirmations, requireConfirmation, scopeSnapshot, settleConfirmation, CONFIRMATION_TTL_MS } from '../src/scope-confirmation.mjs';
+
+const repo=path.resolve(new URL('..',import.meta.url).pathname);
+const scratch=path.join(os.homedir(),'.tmp');fs.mkdirSync(scratch,{recursive:true});
+const home=fs.mkdtempSync(path.join(scratch,'scope-confirmation-'));
+const config=path.join(home,'.config/dalan'),data=path.join(home,'.local/share/dalan');
+const workersFile=path.join(config,'workers.json'),fixture=path.join(home,'fixture'),bin=path.join(home,'bin');
+const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+
+// Expiry has no wall-clock wait: the module takes the time it is given.
+{
+  const db=new DatabaseSync(':memory:');migrateScopeConfirmations(db);
+  const payload={request_id:'req_unit_expiry',brief:'b',inputs:[{github_repo:'acme/other',base_sha:'a'.repeat(40)}],expected_output:'e',execution_scope:'read-only'};
+  const snap=scopeSnapshot({payload,worker:'alpha',delivery:'none',disclosure:null,execution:'none',exceeds:['repo']});
+  const T=1_800_000_000_000,stamp=()=>new Date(T).toISOString(),owner='o'.repeat(64);
+  const first=requireConfirmation(db,{snapshot:snap,ownerHash:owner,nowMs:T,stamp});
+  assert.equal(first.admitted,false);assert.equal(first.error.code,'confirmation_required');
+  assert.equal(requireConfirmation(db,{snapshot:snap,ownerHash:owner,nowMs:T+1000,stamp}).error.confirmation.expires_at,first.error.confirmation.expires_at,'same preview keeps one expiry');
+  assert.throws(()=>settleConfirmation(db,{requestId:payload.request_id,revision:snap.revision,decision:'confirm',nowMs:T+CONFIRMATION_TTL_MS,stamp}),
+    error=>error.code==='confirmation_stale'&&/no job was created/.test(error.message),'a timed-out preview cannot be confirmed');
+  const again=requireConfirmation(db,{snapshot:snap,ownerHash:owner,nowMs:T+CONFIRMATION_TTL_MS+1,stamp});
+  assert.equal(again.error.code,'confirmation_required','after the timeout the same job is presented again, not admitted');
+  assert.deepEqual(db.prepare('SELECT state FROM scope_confirmations ORDER BY id').all().map(row=>row.state),['expired','pending']);
+  assert.throws(()=>db.prepare("UPDATE scope_confirmations SET revision='x'").run(),/immutable/);
+  const confirmed=settleConfirmation(db,{requestId:payload.request_id,revision:snap.revision,decision:'confirm',nowMs:T+CONFIRMATION_TTL_MS+2,stamp});
+  assert.equal(confirmed.state,'confirmed');
+  assert.equal(requireConfirmation(db,{snapshot:snap,ownerHash:'p'.repeat(64),nowMs:T+CONFIRMATION_TTL_MS+3,stamp}).admitted,false,'another owner token cannot use this confirmation');
+  db.close();
+}
+
+const declaration={operator:'Fixture operator',provider:'Provider A',data_categories:['assignment','results'],retention:'30 days',training:'not used',terms:'Terms v1'};
+const {privateKey,publicKey}=generateKeyPairSync('rsa',{modulusLength:2048});
+const jwk={...publicKey.export({format:'jwk'}),kid:'scope-fixture',alg:'RS256',use:'sig'};
+const jwks=http.createServer((_req,res)=>{res.setHeader('content-type','application/json');res.end(JSON.stringify({keys:[jwk]}));});
+await new Promise(resolve=>jwks.listen(0,'127.0.0.1',resolve));
+const issuer='http://127.0.0.1:'+jwks.address().port+'/realm',audience='https://fixture.invalid/mcp';
+function token(worker) {
+  const h=Buffer.from(JSON.stringify({alg:'RS256',kid:jwk.kid})).toString('base64url');
+  const c=Buffer.from(JSON.stringify({iss:issuer,aud:audience,exp:Math.floor(Date.now()/1000)+3600,
+    sub:'owner',azp:worker,scope:'dot-bridge.read dot-bridge.work'})).toString('base64url');
+  const message=h+'.'+c;return message+'.'+sign('RSA-SHA256',Buffer.from(message),privateKey).toString('base64url');
+}
+const env={...process.env};
+for(const key of Object.keys(env))if(key.startsWith('DALAN_')||key.startsWith('DOT_BRIDGE_'))delete env[key];
+Object.assign(env,{HOME:home,NODE_ENV:'test',DALAN_PORT:'0',DALAN_BIND_HOST:'127.0.0.1',
+  DALAN_AUTH_MODE:'oauth',DALAN_TEST_OAUTH:'1',DALAN_ENABLE_WORKSPACE:'0',DALAN_CATALOG_PROFILE:'stable',
+  DALAN_GITHUB_URL_ACME_PROJECT:fixture,DOT_BRIDGE_GITHUB_URL_ACME_PROJECT:fixture,
+  DALAN_GITHUB_URL_ACME_OTHER:fixture,DOT_BRIDGE_GITHUB_URL_ACME_OTHER:fixture,DALAN_ALLOW_PRIVATE_WEBHOOKS:'1',PATH:bin+path.delimiter+process.env.PATH});
+let server,db,port,secret,operatorKey,stderr='',exited=false;
+function git(args){const r=spawnSync('git',args,{env,encoding:'utf8'});assert.equal(r.status,0,r.stderr);return r.stdout.trim();}
+function admin(route,body,headers={},method='POST') {return new Promise((resolve,reject)=>{
+  const req=http.request({socketPath:path.join(data,'admin.sock'),path:route,method,headers:{'content-type':'application/json',...headers}},res=>{
+    let text='';res.on('data',x=>text+=x);res.on('end',()=>resolve({status:res.statusCode,body:JSON.parse(text)}));
+  });req.on('error',reject);req.end(body===undefined?undefined:JSON.stringify(body));
+});}
+async function rpc(name,args,worker='alpha') {
+  const response=await fetch('http://127.0.0.1:'+port+'/'+secret+'/mcp',{method:'POST',
+    headers:{authorization:'Bearer '+token(worker),'content-type':'application/json'},
+    body:JSON.stringify({jsonrpc:'2.0',id:randomUUID(),method:'tools/call',params:{name,arguments:args}})});
+  const body=await response.json();if(body.error)return {error:body.error.message};
+  if(body.result?.isError)return {error:body.result.content[0].text};
+  return JSON.parse(body.result.content[0].text);
+}
+let sha;
+const job=(id,inputs=[],brief='CANARY inspect the fixture.')=>({schema_version:1,request_id:id,brief,
+  inputs,expected_output:'Fixture findings.',execution_scope:'read-only',...(inputs.length?{scope_paths:['README.md']}:{}),
+  prepared_at:new Date(Date.now()-1000).toISOString(),valid_until:new Date(Date.now()+3600000).toISOString()});
+const repoJob=(id,name,brief)=>job(id,[{github_repo:name,base_sha:sha}],brief);
+const submit=(a,extra={})=>admin('/submit',{assignment:a,owner_token:'owner-'+a.request_id,worker:'alpha',delivery:'none',...extra});
+const count=(table,id)=>db.prepare('SELECT count(*) n FROM '+table+' WHERE request_id=?').get(id).n;
+const states=id=>db.prepare('SELECT state FROM scope_confirmations WHERE request_id=? ORDER BY id').all(id).map(row=>row.state);
+const operator=()=>({'x-operator-key':operatorKey});
+const confirm=(id,revision,headers=operator(),decision='confirm')=>admin('/confirmation',{id,revision,decision},headers);
+try {
+  fs.mkdirSync(config,{recursive:true});fs.mkdirSync(bin);
+  fs.writeFileSync(workersFile,JSON.stringify({default_execution:'worker',workers:{
+    alpha:{connections:[{issuer,subject:'owner',client_id:'alpha'}],repos:['acme/project']}}}),{mode:0o600});
+  fs.writeFileSync(path.join(config,'oauth.env'),'OAUTH_ISSUER='+issuer+'\nOAUTH_AUDIENCE='+audience+
+    '\nOAUTH_JWKS_URI=http://127.0.0.1:'+jwks.address().port+'/jwks\nOAUTH_ALLOWED_SUBJECTS=owner\n',{mode:0o600});
+  git(['init','-q',fixture]);git(['-C',fixture,'config','user.name','Fixture']);
+  git(['-C',fixture,'config','user.email','fixture@example.test']);
+  fs.writeFileSync(path.join(fixture,'README.md'),'fixture\n');git(['-C',fixture,'add','README.md']);
+  git(['-C',fixture,'commit','-qm','fixture']);sha=git(['-C',fixture,'rev-parse','HEAD']);
+  server=spawn(process.execPath,['src/server.mjs'],{cwd:repo,env,stdio:['ignore','pipe','pipe']});
+  let stdout='';server.stdout.on('data',x=>{stdout+=x;const m=/MCP listening on (?:0\.0\.0\.0|127\.0\.0\.1):(\d+)/.exec(stdout);if(m)port=Number(m[1]);});
+  server.stderr.on('data',x=>stderr+=x);server.once('exit',()=>{exited=true;});
+  for(let i=0;i<800&&!port&&!exited;i++)await sleep(25);assert.ok(port,stderr);
+  secret=fs.readFileSync(path.join(config,'env'),'utf8').match(/BRIDGE_PATH_SECRET=(.+)/)[1];
+  operatorKey=fs.readFileSync(path.join(config,'operator.key'),'utf8').trim();
+  db=new DatabaseSync(path.join(data,'bridge.db'),{readOnly:true});
+
+  // v3:628 standing scope, no click: a text job and a job on the granted repository are admitted with no hold.
+  for(const a of [job('req_scope_text'),repoJob('req_scope_granted','acme/project')]) {
+    const s=await submit(a);assert.equal(s.status,200,JSON.stringify(s.body));
+    assert.equal(count('assignments',a.request_id),1);assert.equal(count('scope_confirmations',a.request_id),0,'no preview is raised inside the scope');
+  }
+
+  // v3:649 "show confirmation_required ... exact normalized task ... worker, recipients, scopes, cost ceiling, expiry, operation".
+  const held=repoJob('req_scope_held','acme/other','CANARY ungranted repository.');
+  const first=await submit(held);
+  assert.equal(first.status,409,JSON.stringify(first.body));assert.equal(first.body.code,'confirmation_required');
+  assert.match(first.body.error,/^confirmation_required: /);assert.equal(first.body.request_certainty,'declined');
+  const preview=first.body.confirmation,snap=preview.snapshot;
+  assert.equal(preview.state,'pending');assert.match(preview.revision,/^sha256:[a-f0-9]{64}$/);assert.equal(snap.revision,preview.revision);
+  assert.equal(snap.operation,'submit');assert.equal(snap.operation_id,held.request_id);assert.equal(snap.worker,'alpha');
+  assert.deepEqual(snap.recipients,{deliver:'none'});assert.deepEqual(snap.scopes.repositories,['acme/other']);
+  assert.deepEqual(snap.exceeds,['repo']);assert.equal(snap.cost_ceiling,null);assert.equal(snap.valid_until,held.valid_until);
+  assert.match(snap.task_digest,/^sha256:[a-f0-9]{64}$/);assert.ok(Date.parse(preview.expires_at)>Date.now());
+  assert.ok(!JSON.stringify(first.body).includes('CANARY'),'the preview carries a digest of the task, not the text');
+  assert.equal(count('assignments',held.request_id),0,'held means no job');assert.deepEqual(states(held.request_id),['pending']);
+  const same=await submit(held);assert.equal(same.body.confirmation.revision,preview.revision,'the same request shows the same preview');
+  assert.deepEqual(states(held.request_id),['pending'],'and raises no second hold');
+  // The owner reads it with the operator key.
+  const read=await admin('/confirmation?id='+held.request_id,undefined,operator(),'GET');
+  assert.equal(read.body.confirmation.revision,preview.revision);
+
+  // The requester's own credential cannot confirm its own hold.
+  for(const headers of [{},{'x-owner-capability':'owner-'+held.request_id}]) {
+    const denied=await confirm(held.request_id,preview.revision,headers);
+    assert.ok(denied.status>=400,JSON.stringify(denied.body));assert.deepEqual(states(held.request_id),['pending']);
+    assert.equal((await admin('/confirmation?id='+held.request_id,undefined,headers,'GET')).status>=400,true);
+  }
+  assert.equal((await submit(held)).status,409,'a refused confirmation admits nothing');
+
+  // A changed preview re-presents; confirming the old revision is stale.
+  const changed=repoJob(held.request_id,'acme/other','CANARY a different task.');
+  const second=await submit(changed);
+  assert.equal(second.status,409);assert.notEqual(second.body.confirmation.revision,preview.revision);
+  assert.deepEqual(states(held.request_id),['superseded','pending']);
+  const stale=await confirm(held.request_id,preview.revision);
+  assert.equal(stale.status,409);assert.equal(stale.body.code,'confirmation_stale');
+  assert.equal(stale.body.confirmation.revision,second.body.confirmation.revision,'a stale commit gets the current preview back');
+  assert.equal(count('assignments',held.request_id),0);
+
+  // Only the exact current revision is applied, and it admits exactly one job.
+  const ok=await confirm(held.request_id,second.body.confirmation.revision);
+  assert.equal(ok.status,200,JSON.stringify(ok.body));assert.equal(ok.body.confirmation.state,'confirmed');
+  assert.equal(count('assignments',held.request_id),0,'a confirmation alone creates no job');
+  const admitted=await submit(changed);
+  assert.equal(admitted.status,200,JSON.stringify(admitted.body));assert.equal(admitted.body.duplicate,false);
+  assert.equal(states(held.request_id).at(-1),'consumed');
+  const replay=await submit(changed);
+  assert.equal(replay.status,200);assert.equal(replay.body.duplicate,true);assert.equal(count('assignments',held.request_id),1,'exactly one job');
+  const claim=await rpc('claim',{request_id:held.request_id,claimant:'scope'});
+  assert.ok(claim.claim_id,'the worker can claim the confirmed job: '+JSON.stringify(claim));
+  const rider=repoJob('req_scope_rider','acme/other','CANARY a different job on the same repository.');
+  assert.equal((await submit(rider)).status,409,'a confirmation is for one job, not a grant of the repository');
+  assert.equal(count('assignments',rider.request_id),0);
+
+  // The owner's command: with an ID it shows the preview; with the revision it settles that exact preview.
+  const cli=(...args)=>spawnSync(process.execPath,['bin/dot-worker.mjs',...args,'--json'],{cwd:repo,env,encoding:'utf8'});
+  const viaCli=repoJob('req_scope_cli','acme/other','CANARY confirm from the command line.'),cliHold=await submit(viaCli);
+  const shown=cli('approve',viaCli.request_id);assert.equal(shown.status,0,shown.stderr);
+  assert.equal(JSON.parse(shown.stdout).confirmation.revision,cliHold.body.confirmation.revision);
+  assert.notEqual(cli('approve',viaCli.request_id,'--revision','sha256:'+'0'.repeat(64)).status,0,'a wrong revision is refused');
+  const done=cli('approve',viaCli.request_id,'--revision',cliHold.body.confirmation.revision);
+  assert.equal(done.status,0,done.stderr);assert.equal(JSON.parse(done.stdout).confirmation.state,'confirmed');
+  assert.equal((await submit(viaCli)).status,200);assert.equal(count('assignments',viaCli.request_id),1);
+
+  // Decline settles with no job, and the same job is not offered again.
+  const declined=repoJob('req_scope_declined','acme/other','CANARY decline me.');
+  const dh=await submit(declined);assert.equal(dh.status,409);
+  const decline=await confirm(declined.request_id,dh.body.confirmation.revision,operator(),'decline');
+  assert.equal(decline.body.confirmation.state,'declined');
+  const after=await submit(declined);
+  assert.equal(after.status,409);assert.equal(after.body.code,'confirmation_declined');
+  assert.equal(count('assignments',declined.request_id),0);assert.deepEqual(states(declined.request_id),['declined']);
+  assert.equal((await confirm(declined.request_id,dh.body.confirmation.revision)).status,409,'a declined preview cannot be confirmed later');
+
+  // The requester allowance is a throttle with its own retry advice, so it stays a typed refusal: held jobs would let a loop of
+  // requests fill the owner's queue of previews. The second live text job is refused and raises no hold.
+  const continuing=(id,assignment=job(id))=>admin('/submit',{assignment,owner_token:'owner-'+id,delivery:'none',execution:'none',
+    subagent_id:'sg_'+randomUUID().replaceAll('-',''),continuing_worker_selection:true},{'x-owner-capability':'owner-'+id});
+  // The continuing route needs an eligible worker, which is one with a live connection.
+  const receiver=http.createServer(async(req,res)=>{let text='';for await(const part of req)text+=part;
+    res.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify({challenge:JSON.parse(text).challenge}));});
+  await new Promise(resolve=>receiver.listen(0,'127.0.0.1',resolve));
+  try {
+    const subscribed=await (await fetch('http://127.0.0.1:'+port+'/'+secret+'/mcp',{method:'POST',headers:{authorization:'Bearer '+token('alpha'),'content-type':'application/json'},
+      body:JSON.stringify({jsonrpc:'2.0',id:1,method:'events/subscribe',params:{name:'assignment.available',arguments:{},
+        delivery:{mode:'webhook',url:'http://127.0.0.1:'+receiver.address().port+'/hook',secret:'whsec_'+Buffer.alloc(32,7).toString('base64')}}})})).json();
+    assert.ok(subscribed.result?.id,JSON.stringify(subscribed));
+  } finally { receiver.close(); }
+  assert.equal((await continuing('req_scope_live_one')).status,200);
+  const throttled=await continuing('req_scope_live_two');
+  assert.equal(throttled.status,400,JSON.stringify(throttled.body));assert.equal(throttled.body.reasons[0].code,'requester_live_text_job');
+  assert.equal(count('scope_confirmations','req_scope_live_two'),0);assert.equal(count('assignments','req_scope_live_two'),0);
+
+  // Hard refusals stay refusals: an unknown worker and invalid input are never held.
+  const unknown=await submit(repoJob('req_scope_unknown','acme/other'),{worker:'nobody'});
+  assert.equal(unknown.status,400);assert.equal(count('scope_confirmations','req_scope_unknown'),0);
+  const broken=repoJob('req_scope_invalid','acme/other');delete broken.brief;
+  const invalid=await submit(broken);
+  assert.equal(invalid.status,400);assert.equal(count('scope_confirmations','req_scope_invalid'),0);
+
+  // The owner's own key is not a requester: it keeps today's refusal and its own route (dalan worker allow).
+    const ownerKey=await admin('/submit',{assignment:repoJob('req_scope_opkey','acme/other'),owner_token:'owner-req_scope_opkey',worker:'alpha',delivery:'none'},operator());
+  assert.equal(ownerKey.status,400);assert.match(ownerKey.body.error,/not allowed for worker "alpha"/);
+  assert.equal(count('scope_confirmations','req_scope_opkey'),0);
+
+  console.log('PASS scope confirmation: in-scope admitted, out-of-scope held, exact revision admits one job');
+} finally {
+  db?.close();
+  if(server&&!exited){server.kill('SIGTERM');await new Promise(resolve=>server.once('exit',resolve));}
+  await new Promise(resolve=>jwks.close(resolve));fs.rmSync(home,{recursive:true,force:true});
+}

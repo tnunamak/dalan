@@ -60,6 +60,7 @@ import {serveW2InboxProjection,serveW2ReportProjection} from './w2-owner-inbox.m
 import { loadMainThreadIds, t3ReadToolsOff } from './limits.mjs';
 import { backfillOrdinaryRetention } from './ordinary-retention.mjs';
 import { assertRequesterAllowance, isTextJob, loadRequesterAllowance, recordRequesterJob } from './requester-allowance.mjs';
+import { currentConfirmation, repoConfirmed, requireConfirmation, scopeSnapshot, settleConfirmation } from './scope-confirmation.mjs';
 import { parseDelivery } from './delivery.mjs';
 import { createDestinations, maxT3ThreadIdLength, routeQualifications } from './destinations/index.mjs';
 import { AckLedger } from './ack-ledger.mjs';
@@ -594,7 +595,7 @@ const withoutT3=response=>{ if(legacyProfile||response.delivery_mode!=='none') r
 function mayPrepareCheckMetadata(response,worker,subject=null) {
   const target=response.target_worker??worker;
   const repo=response.assignment.inputs?.find(input=>input?.github_repo!==undefined)?.github_repo;
-  if(repo===undefined||repoPolicyFor(response.assignment).allowsRepo(target,repo)) return true;
+  if(repo===undefined||repoPolicyFor(response.assignment).allowsRepo(target,repo)||repoConfirmed(store.db,response.request_id,target,repo)) return true;
   // Revocation blocks new preparation, but an existing live grant may still finish.
   const claim=store.db.prepare('SELECT * FROM claims WHERE request_id=?').get(response.request_id);
   return response.status==='claimed'&&!response.cancelled_at&&claim?.state==='active'&&claim.worker===target&&
@@ -1618,7 +1619,7 @@ function queuedRepositoryBlocker(row) {
   if(!repo) return null;
   const worker=row.target_worker??'dot';
   try {
-    if(repoPolicyFor(row.assignment).allowsRepo(worker,repo)) {
+    if(repoPolicyFor(row.assignment).allowsRepo(worker,repo)||repoConfirmed(store.db,row.request_id,worker,repo)) {
       return store.repositoryReady(row.assignment,worker)?null:{code:'pinned_source_unavailable',
         message:'The exact revision is unavailable in this worker mirror. Restore the mirror, or submit a new request to prepare the pin again.'};
     }
@@ -1632,7 +1633,7 @@ function assertRepoAllowed(worker,assignment) {
   if(!Array.isArray(inputs)||!inputs.some(input=>input?.github_repo!==undefined)) return;
   const policy=repoPolicyFor(assignment);
   if(inputs.length!==1) throw new Error('one repository input per job');
-  if(typeof inputs[0]?.github_repo!=='string'||!policy.allowsRepo(worker,inputs[0].github_repo)) {
+  if(typeof inputs[0]?.github_repo!=='string'||!policy.allowsRepo(worker,inputs[0].github_repo)&&!repoConfirmed(store.db,assignment.request_id,worker,inputs[0].github_repo)) {
     const repo=typeof inputs[0]?.github_repo==='string'?inputs[0].github_repo:'(invalid repository)';
     throw new Error(`repository ${repo} is not allowed for worker "${worker}"; update it with dalan worker allow ${worker} OWNER/REPO, or choose another worker${!fs.existsSync(workersFile)?'; no workers.json: see docs/operations.md#legacy-repository-policy-migration':''}`);
   }
@@ -2727,6 +2728,24 @@ const adminServer=http.createServer(async(req,res)=>{
       // Ordinary legacy submissions retain their original selection and wire.
       // Exact continuing replays and successors retain authenticated binding.
 
+      // v3 W6.2: a requester without the operator key that asks for more than the standing scope is held for the owner's
+      // confirmation of this exact preview, never admitted silently and never left without a way forward. A home with no
+      // workers.json has no standing scope yet, so its deny-by-default repository policy stays a refusal.
+      const operatorPresented=(()=>{try{adminOperator(req);return true;}catch{return false;}})();
+      const requesterScope=url.pathname==='/submit'&&!retry&&!operatorPresented&&!Object.hasOwn(payload,'protocol')&&supersedes===null&&revises===null&&follows===null;
+      if(requesterScope) {
+        const scopeWorker=body.worker??(workers.workers.size===1?[...workers.workers.keys()][0]:null);
+        const exceeds=[];
+        const repo=payload.inputs.find(input=>typeof input?.github_repo==='string')?.github_repo;
+        if(repo!==undefined&&!workers.legacy&&scopeWorker!==null&&workers.workers.has(scopeWorker)&&payload.inputs.length===1&&!repoPolicyFor(payload).allowsRepo(scopeWorker,repo)) exceeds.push('repo');
+        if(exceeds.length) {
+          let disclosure=null;
+          try { disclosure=store.destinationSnapshot(scopeWorker??'dot',jobExecution,payload); } catch { disclosure=null; }
+          const snapshot=scopeSnapshot({payload,worker:scopeWorker,delivery:body.delivery??'none',disclosure,execution:jobExecution,exceeds});
+          const held=store.transaction(()=>requireConfirmation(store.db,{snapshot,ownerHash:createHash('sha256').update(owner).digest('hex'),nowMs:store.nowMs(),stamp:store.stamp}));
+          if(!held.admitted) throw held.error;
+        }
+      }
       const existingRequest=retry?store.get(payload.request_id):null,storedTarget=existingRequest?.target_worker;
       const routingBinding=storedTarget??subagentGrant?.binding?.target_worker;
       const legacyContinuing=continuingSelection&&workers.legacy&&payload.execution_scope==='read-only';
@@ -3194,6 +3213,12 @@ const adminServer=http.createServer(async(req,res)=>{
         threadId:str(body.thread_id,'thread_id',maxT3ThreadIdLength),environmentId:str(body.environment_id,'environment_id',256),
       }));
     }
+    // Only the operator key settles a held submit; the requester's own credential never can.
+    if(url.pathname==='/confirmation'&&req.method==='GET') { adminOperator(req); return json(res,200,{confirmation:currentConfirmation(store.db,id(url.searchParams.get('id')),store.nowMs())}); }
+    if(url.pathname==='/confirmation'&&req.method==='POST') {
+      adminOperator(req);
+      return json(res,200,{confirmation:store.transaction(()=>settleConfirmation(store.db,{requestId:id(body.id),revision:str(body.revision,'revision',128),decision:body.decision,nowMs:store.nowMs(),stamp:store.stamp}))});
+    }
     if(url.pathname==='/decide'&&req.method==='POST') {
       const requestId=id(body.id); adminOwner(req,requestId);
       if(body.decision==='stale') throw new Error('stale is recorded by the sweep only');
@@ -3438,6 +3463,7 @@ const adminServer=http.createServer(async(req,res)=>{
     }
     if(e.code===ASSIGNMENT_VERSION_REFUSAL&&e.refusal)return json(res,400,{...e.refusal,request_certainty:'declined'});
     if(e.code===CONSUMER_REQUIRED||e.code==='invalid_consumer')return json(res,400,{code:e.code,error:e.message,fix:e.fix??[],request_certainty:'declined'});
+    if(['confirmation_required','confirmation_stale','confirmation_declined'].includes(e.code)&&e.confirmation!==undefined)return json(res,409,{code:e.code,error:e.message,confirmation:e.confirmation,request_certainty:'declined'});
     if(e.code==='unknown_request')return json(res,404,{code:'unknown_request',error:e.message,request_certainty:'not_sent'});
     if(e.code==='owner_unattributable')return json(res,400,{code:'owner_unattributable',error:e.message,request_certainty:'not_sent'});
     if(e.owner_access_unavailable===true) return json(res,400,publicOwnerDenial());

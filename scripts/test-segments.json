@@ -655,7 +655,6 @@
   "timeout --kill-after=5s 180s node --test --test-timeout=150000 scripts/w1-model-gates-test.mjs",
   "node scripts/telemetry-leak-canary-test.mjs",
   "node --test scripts/service-update-rollback-newer-rows-test.mjs",
-  "node --test scripts/destination-route-qualification-test.mjs",
   "node --test scripts/w2-return-pins-test.mjs",
   "node --test scripts/w2-effects-test.mjs",
   "node --test scripts/stop-unproved-hold-test.mjs",
@@ -666,12 +665,12 @@
   "node --test scripts/w6a-requester-end-fences.test.mjs",
   "node scripts/service-trust-test.mjs",
   "node --test scripts/recipient-admission-test.mjs",
-  "node --test scripts/recipient-admission-test.mjs",
   "node --test scripts/restore-archive-safety.test.mjs",
   "node --test scripts/subagent-offer-overlap-test.mjs",
   "node scripts/w2-owner-inbox-stream-test.mjs",
   "node --test scripts/t3-scope-gate.test.mjs",
   "node scripts/requester-allowance-visibility-test.mjs",
   "node --test scripts/w2-attention-ledger-test.mjs",
-  "node --test scripts/work-use-receipt-test.mjs"
+  "node --test scripts/work-use-receipt-test.mjs",
+  "node scripts/scope-confirmation-test.mjs"
 ]

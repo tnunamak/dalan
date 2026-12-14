@@ -44,6 +44,7 @@ import {migrateLocalAttachmentVerifications,hasSettledLocalAttachmentAcceptance,
 import {migrateJobRetention} from './job-retention.mjs';
 import {declareOrdinaryRetentionInTransaction,readOrdinaryRetention} from './ordinary-retention.mjs';
 import {migrateRequesterAllowance} from './requester-allowance.mjs';
+import {migrateScopeConfirmations,consumeConfirmation,repoConfirmed} from './scope-confirmation.mjs';
 import {migrateLentSnapshotRetention} from './lent-snapshot.mjs';
 import {migrateProtocolOwnerWaiters,materializeProtocolWaiters} from './protocol-owner-waiters.mjs';
 import {bindW2Return,migrateW2ReturnJournal,readW2Admission,readW2Archive,readW2Return,recordW2Lifecycle,w2ReturnIntent} from './w2-return-journal.mjs';
@@ -1458,6 +1459,7 @@ export class Store {
       if(migrateConsumption(this.db)) settleConsumedWaitNotices(this.db,new Date().toISOString());
       // Which entry point admitted the job (src/requester-route.mjs). Nullable: rows from before it are reported as unrecorded.
       if(!this.db.prepare("SELECT 1 FROM pragma_table_info('assignments') WHERE name='requester_route'").get())this.db.exec('ALTER TABLE assignments ADD COLUMN requester_route TEXT');
+      migrateScopeConfirmations(this.db);
       guardDelegatedDeliveryStates(this.db);
       // The lifecycle type list grows without a schema step of its own (work_started joined after 72). A table built
       // before a type was added rejects every write of it, so widen it on every open; a current table is left as it is.
@@ -2128,7 +2130,7 @@ export class Store {
       if(typeof this.destinationProfile!=='function')throw new Error('destination resolver required');
       const profile=resolve();
       if(profile&&typeof profile.then==='function')throw new Error('destination resolver must be synchronous');
-      return destinationDisclosure(profile,worker,execution,payload);
+      return destinationDisclosure(profile,worker,execution,payload,{repoConfirmed:repo=>repoConfirmed(this.db,payload.request_id,worker,repo)});
     } catch(error) {
       throw this.destinationConfigurationError(payload.request_id,error);
     }
@@ -2527,6 +2529,7 @@ export class Store {
       ? this.verificationRequirements(payload,execution??defaultExecution) : acceptedFrozenRequirements;
     // The target is a column, not payload: an omitted worker means 'dot'.
     this.db.prepare('INSERT INTO assignments(request_id,payload,payload_hash,thread_id,environment_id,status,created_at,owner_hash,review,delivery,priority,objective_key,revision,task_kind,source,target_worker,execution,required_capabilities,delivery_adapter,delivery_address,delivery_adapter_version,caller_waiting,reserve_hold) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id,body,payloadHash,threadId,environmentId??'','queued',this.stamp(),ownerHash,review?1:0,deliveryValue,priority,...metaFields.map(k=>k==='source'?toStoredSource(m[k],this.legacyFixNames):m[k]),targetWorker??'dot',execution??defaultExecution,requiredCapabilities?JSON.stringify(requiredCapabilities):null,deliveryAdapter,deliveryAddress,deliveryAdapterVersion,callerWaiting?1:0,callerWaiting?1:0);
+    consumeConfirmation(this.db,id,this.stamp);
     recordFrozenRequirements(this.db,id,requirements);
     if(consumer) this.db.prepare('UPDATE assignments SET consumer=? WHERE request_id=?').run(consumer,id);
     bindW2Return(this.db,id,w2Horizon);

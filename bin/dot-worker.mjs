@@ -723,6 +723,15 @@ async function main() {
       else throw new Error('usage: dalan relationships list | end RELATIONSHIP_ID | publish RELATIONSHIP_ID (--grant org:NAME|repo:OWNER/NAME)... | publish RELATIONSHIP_ID --revoke [--json]');
       break;
     }
+    case 'approve': {
+      const id=args[0], usage='usage: dalan approve ID [--revision DIGEST [--decline]] [--json]';
+      if(!positionalRequestId(id)||args.slice(1).some(a=>!['--revision','--decline','--json'].includes(a)&&a!==option('--revision'))||args.includes('--decline')&&!args.includes('--revision')) throw new Error(usage);
+      const headers={'x-operator-key':operator()}, revision=args.includes('--revision')?option('--revision'):null;
+      if(args.includes('--revision')&&!revision) throw new Error('--revision requires a digest');
+      result=revision===null?await request('/confirmation?id='+encodeURIComponent(id),'GET',null,headers)
+        :await request('/confirmation','POST',{id,revision,decision:args.includes('--decline')?'decline':'confirm'},headers);
+      break;
+    }
     case 'grants': {
       if(args.some(a=>a!=='--json')) throw new Error('usage: dalan grants [--json]');
       result=await request('/grants','GET',null,{'x-operator-key':operator()});
