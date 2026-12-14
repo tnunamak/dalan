@@ -77,7 +77,12 @@ try {
   assert.equal(body.split('\n\n')[0],introduction);
   assert.ok(body.includes(row.report.workspace_evidence.patch_artifact.sha256));
   assert.ok(body.includes('Result receipt: `receipt_fixture`'));
-  assert.ok(body.includes('Worker-reported exit codes: 0.'));
+  assert.ok(body.includes('Worker-reported exit codes (worker_attested, not checked by Dalan): 0.'));
+  assert.ok(body.includes('Dalan verification: not_run (not_recorded). The repository\'s CI on this pull request\'s head commit is the independent check.'));
+  // The publication binding that later forge reads use: this job's sealed patch became this exact head SHA.
+  const audit=fs.readFileSync(path.join(path.dirname(grant),'materialize-audit.jsonl'),'utf8').trim().split('\n').map(line=>JSON.parse(line));
+  assert.deepEqual(audit.map(({at,...rest})=>rest),[{request_id:'materialize_acp_1',repo:'example-owner/example-repo',
+    patch_sha256:row.report.workspace_evidence.patch_artifact.sha256,branch:'dalan/materialize_acp_1',pr_url:'https://github.com/example-owner/example-repo/pull/1',head_sha:tip}]);
   assert.equal(git(root,'--git-dir='+bare,'show','-s','--format=%b',tip),introduction);
   const pushCount=()=>fs.readFileSync(trace,'utf8').split('\n').filter(l=>l.includes('"push"')).length;
   const createCount=()=>fs.readFileSync(forgeTrace,'utf8').split('\n').filter(line=>line.startsWith('["pr","create",')).length;

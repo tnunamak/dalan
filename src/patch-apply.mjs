@@ -11,6 +11,15 @@ import os from 'node:os';
 import { workGrantProblem } from './publication-authority.mjs';
 import { writableScope } from './workspace.mjs';
 import { selectUploadedPatch } from './uploaded-apply-patch.mjs';
+import { PUBLICATION_LOG, recordPublication } from './forge-verification.mjs';
+
+// What Dalan itself established at publication, by its closed reason codes only. The forge's CI on this draft is a separate check.
+export function publicationVerificationLine(verification) {
+  const ids=(verification?.checks??[]).map(check=>check?.check_id).filter(id=>typeof id==='string'&&/^[A-Za-z0-9_./-]{1,128}$/.test(id));
+  if(['passed','failed'].includes(verification?.state)) return 'Dalan verification (bridge_verified, owner host checks'+(ids.length?': '+ids.join(', '):'')+'): '+verification.state+'.';
+  const reason=typeof verification?.reason==='string'&&/^[a-z][a-z0-9_]{0,63}$/.test(verification.reason)?verification.reason:'not_recorded';
+  return 'Dalan verification: not_run ('+reason+'). The repository\'s CI on this pull request\'s head commit is the independent check.';
+}
 
 const git = (dir, args, input, env, encoding = 'utf8', timeout) => spawnSync((env ?? process.env).DALAN_GIT || 'git',
   ['-C', dir, ...args], { input, encoding, maxBuffer: 64 * 1024 * 1024, env, timeout, killSignal: timeout ? 'SIGKILL' : undefined });
@@ -206,7 +215,8 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
         evidence.push('Result receipt: `'+got.report.receipt_id+'`');
       }
       const exits=reportedExits(got);
-      if (exits.length) evidence.push('Worker-reported exit codes: '+exits.join(', ')+'.');
+      if (exits.length) evidence.push('Worker-reported exit codes (worker_attested, not checked by Dalan): '+exits.join(', ')+'.');
+      evidence.push(publicationVerificationLine(got.report?.delegated_result?.verification));
       const description=[introduction,...evidence].join('\n\n');
       Object.assign(result,await materializePatch({dir,temp,body,sha256:art.sha256,baseSha:base_sha,files:result.files,commitDate,
         repo,branch:decision.branch,title,description,introduction,fetchBase,budget,
@@ -231,6 +241,12 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
         }}));
     }
     result.published=!!result.pr_url;
+    if(result.pr_url) {
+      // The binding later reads of the forge's checks use: this job's sealed patch became this exact head SHA.
+      // A failed write is reported, never hidden, and never undoes the draft.
+      try { recordPublication(grantFile,{request_id:id,repo,patch_sha256:art.sha256,branch:result.branch,pr_url:result.pr_url,head_sha:result.verified_head_sha}); }
+      catch(error) { result.audit_error='could not write '+PUBLICATION_LOG+': '+error.message; }
+    }
     return result;
   } catch(error) {
     failure=error;
