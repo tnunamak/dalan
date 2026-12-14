@@ -96,7 +96,6 @@ import { SUPPORTED_ASSIGNMENT_VERSIONS, ASSIGNMENT_VERSION_REFUSAL, requireSuppo
 import { admissionConsumer, CONSUMER_REQUIRED, isConsumerName } from './consumer.mjs';
 // The names a read says it speaks as (comma separated). A caller's claim counts only against the job's stored consumer.
 const readersOf=value=>typeof value==='string'?value.split(',').filter(isConsumerName):[];
-const readerOfWait=new WeakMap();
 import { WORKER_QUESTION_GUIDANCE } from './worker-instructions.mjs';
 import { acceptsMcpEventStream } from './mcp-sse.mjs';
 import { decodeMcpRequestBody, sdkHttpExchange, writeSdkHttpExchange, workerHttpResult } from './mcp-sdk-http.mjs';
@@ -1037,7 +1036,7 @@ function notifyAttachedWaiter(requestId) {
   waiter.res.once('finish',()=>{
     if(settled) return;
     settled=true;
-    try { store.settleWaiterDelivery(attention.id,waiter.consume,readerOfWait.get(waiter.res)??[]); }
+    try { store.settleWaiterDelivery(attention.id,waiter.consume,waiter.res.dalanReaders??[]); }
     finally { admittedInFlight--; }
   });
   // Build the reply before anything is marked fetched: a summary that cannot be read releases the delivery for the next wait (#416).
@@ -1117,7 +1116,7 @@ const terminalWaiters=new Map();
 function terminalWaitReply(res,requestId,consume) {
   const summary=waitSummary(requestId);
   store.recordFetched(requestId);
-  if(consume)store.recordConsumed(requestId,'wait',readerOfWait.get(res)??[]);
+  if(consume)store.recordConsumed(requestId,'wait',res.dalanReaders??[]);
   return json(res,200,summary);
 }
 function attachTerminalWaiter(req,res,requestId,timeoutMs,consume) {
@@ -2922,7 +2921,7 @@ const adminServer=http.createServer(async(req,res)=>{
       const requestId=id(url.searchParams.get('id')); adminOwner(req,requestId);
       const seconds=Number(url.searchParams.get('timeout')??300);
       if(!Number.isInteger(seconds)||seconds<1||seconds>3600) throw new Error('timeout must be an integer from 1 to 3600 seconds');
-      readerOfWait.set(res,readersOf(url.searchParams.get('reader')));
+      res.dalanReaders=readersOf(url.searchParams.get('reader'));
       if(heldView(store.db,requestId)) return await waitHeld(req,res,requestId,seconds*1000,url.searchParams.get('peek')!=='1');
       return await attachWaiter(req,res,requestId,seconds*1000,url.searchParams.get('peek')!=='1');
     }

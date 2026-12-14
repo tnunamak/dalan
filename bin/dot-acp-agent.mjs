@@ -343,7 +343,7 @@ async function acquire(s, parsed, ctl) {
       }
       if(ctl.followup)body.follows={prior_id:ctl.followup.prior,prior_token:tokenFor(ctl.followup.prior)};
       // The editor session takes the result in, under the handle it already uses for continuing work.
-      body.consumer=`subagent:${continuing?.id??nativeContinuingHandle(s.id)}`;
+      body.consumer=`subagent:${continuing?.id??`acp-${String(s.id).replace(/[^A-Za-z0-9._%-]/g,'-').slice(0,200)}`}`;
       const subagentOwner=continuing&&continuing.root_rid!==rid?tokenFor(continuing.root_rid):undefined;
       // max_queued makes admission atomic; the bridge counts only this worker's waiting callers of the same priority.
       prepared={body,validUntil,repositoryContext,continuing,subagentOwner}; preparedByAttempt.set(rid,prepared);

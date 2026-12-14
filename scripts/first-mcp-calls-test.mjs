@@ -14,7 +14,7 @@ import { reservedPort } from '../src/test-support/port.mjs';
 const repo = path.resolve(import.meta.dirname, '..');
 const WORKER = 'acme';
 const home = fs.mkdtempSync(path.join(process.env.DOT_BRIDGE_TEST_TMP ?? os.tmpdir(), 'dalan-first-mcp-'));
-const env = { PATH: process.env.PATH, HOME: home, DALAN_LOOPBACK: '1', DALAN_AUTH_MODE: 'builtin', DALAN_PORT: '0', DALAN_CATALOG_PROFILE: 'protocol-v0' };
+const env = { PATH: process.env.PATH, HOME: home, DALAN_CONSUMER: 'owner-digest', DALAN_LOOPBACK: '1', DALAN_AUTH_MODE: 'builtin', DALAN_PORT: '0', DALAN_CATALOG_PROFILE: 'protocol-v0' };
 const dalan = args => new Promise((resolve, reject) => execFile(process.execPath, [path.join(repo, 'bin/dalan.mjs'), ...args], { env, cwd: repo, timeout: 30_000 },
   (error, stdout, stderr) => error ? reject(new Error(`dalan ${args.slice(0, 2).join(' ')}: ${(stderr || stdout || error.message).trim()}`)) : resolve(stdout)));
 let server, mcp, nextId = 1;
@@ -62,7 +62,7 @@ try {
   assert.deepEqual(submit.required, []);
   assert.equal(submit.properties.brief.type, 'string');
   const shape = submit.properties.assignment.properties;
-  assert.equal(shape.schema_version.const, 1);
+  assert.deepEqual(shape.schema_version.enum, [1, 2]);
   assert.deepEqual(shape.execution_scope.enum, ['read-only', 'implementation']);
   assert.match(submit.properties.assignment.description, /schema_version 1.*execution_scope "read-only"/s);
   assert.deepEqual(tools.dalan_correct.inputSchema.required, ['revises']);

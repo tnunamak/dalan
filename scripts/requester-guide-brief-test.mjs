@@ -44,7 +44,7 @@ for (const shell of ['sh', 'bash', 'zsh']) {
     const { result, argv, ran } = run(shell, template.replace('TEXT', quote(hostile)));
     assert.equal(ran, false, 'a command substitution in the brief ran');
     assert.equal(result.status, 0, result.stderr);
-    assert.deepEqual(argv, ['submit', '--worker', 'WORKER', '--execution', 'none', '--deliver', 'none', '--brief', hostile, '--json']);
+    assert.deepEqual(argv, ['submit', '--worker', 'WORKER', '--execution', 'none', '--brief', hostile, '--json']);
   });
   test(`${shell}: the guide's worked example passes its brief literally`, { skip: !hasShell(shell) && `${shell} not installed` }, () => {
     const { result, argv } = run(shell, `dalan submit ${example[2]}`);

@@ -80,7 +80,7 @@ if(main()){
       // never invent a new request ID after a transport error.
       for(const worker of workers){
         const plan=workerProbePlan(config,worker);
-        const r=call(cli,['submit','--worker',worker,'--execution','none','--deliver','none','--stdin','--json'],
+        const r=call(cli,['submit','--worker',worker,'--execution','none','--deliver','none','--consumer','owner-digest','--stdin','--json'],
           {input:JSON.stringify(plan)});
         if(r.request_id!==plan.request_id)throw Error('submit_receipt_mismatch');
         submitted.push({worker,request_id:r.request_id,duplicate:r.duplicate===true});

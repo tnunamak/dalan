@@ -31,7 +31,7 @@ function submit(home, worker) {
   const workerRequestId = `req_fixture-a_${randomUUID()}`;
   const dotRequestId = `req_dot_${randomUUID()}`;
   for (const [requestId, target] of [[workerRequestId, worker], [dotRequestId, 'dot']]) {
-    const result = runDot(home, ['submit', '--stdin', '--json', '--worker', target, '--deliver', 'none', '--execution', 'none'], {
+    const result = runDot(home, ['submit', '--stdin', '--json', '--worker', target, '--deliver', 'none', '--consumer', 'owner-digest', '--execution', 'none'], {
       input: JSON.stringify(assignment(requestId)),
       timeout: 30_000,
     });

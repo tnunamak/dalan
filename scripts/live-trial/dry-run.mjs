@@ -28,6 +28,7 @@ const childEnv = {
   PATH: process.env.PATH ?? '',
   NODE_ENV: 'test',
   DOT_BRIDGE_LIVE_TRIAL_TESTING: '1',
+  DALAN_CONSUMER: 'owner-digest',
   ...(process.env.TMPDIR ? { TMPDIR: process.env.TMPDIR } : {}),
 };
 

@@ -109,6 +109,10 @@
     "imports": [],
     "tokens": 0
   },
+  "src/consumer.mjs": {
+    "imports": [],
+    "tokens": 1
+  },
   "src/consumers.mjs": {
     "imports": [],
     "tokens": 0
