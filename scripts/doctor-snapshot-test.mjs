@@ -11,21 +11,16 @@ import { initAsFiles } from '../src/as-files.mjs';
 import { buildDoctorLayers } from '../src/doctor-layers.mjs';
 
 const cli=fileURLToPath(new URL('../bin/dalan.mjs',import.meta.url));
+const sqliteGuard=new URL('./lib/sqlite-open-guard.mjs',import.meta.url).href;
 const tripwire='data:text/javascript,'+encodeURIComponent(`
-  import sqlite from 'node:sqlite';
   import fs from 'node:fs';
-  import { syncBuiltinESMExports } from 'node:module';
-  const Original=sqlite.DatabaseSync;
-  sqlite.DatabaseSync=class extends Original {
-    constructor(file,...options) {
-      if(String(file).endsWith('/bridge.db')) {
-        fs.writeFileSync(process.env.DOCTOR_DB_OPENED,'attempted');
-        throw Error('plain doctor tried to open Store');
-      }
-      super(file,...options);
+  import { guardSqliteOpens } from ${JSON.stringify(sqliteGuard)};
+  guardSqliteOpens(file=>{
+    if(String(file).endsWith('/bridge.db')) {
+      fs.writeFileSync(process.env.DOCTOR_DB_OPENED,'attempted');
+      throw Error('plain doctor tried to open Store');
     }
-  };
-  syncBuiltinESMExports();
+  });
 `);
 const args=['--import',tripwire,cli,'doctor','--json'], plainArgs=['--import',tripwire,cli,'doctor'];
 function fixture(t) {
