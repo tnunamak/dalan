@@ -22,6 +22,22 @@ test('Claude consumes the shared type and exact generated package',()=>{
   assert.match(agent,/exact decoded report.result/);
   assert.match(agent,/prior_request_id/);
 });
+test('installed descriptions invite proactive repository handoff without moving local-only or PR work',()=>{
+  const files=claudeFiles();
+  const agent=files['agents/dalan.md'];
+  const skill=files['skills/dalan/SKILL.md'];
+  for(const text of [agent,skill]){
+    const description=text.split('---')[1].match(/^description: (.*)$/m)[1];
+    assert.match(description,/Use Dalan proactively/);
+    assert.match(description,/self-contained GitHub repository/);
+    assert.match(description,/code changes, reviews, investigations, or test runs/);
+    assert.match(text,/local services, devices, secrets, or interactive back-and-forth/);
+  }
+  assert.match(skill,/even when the user does not name Dalan or ask for delegation/);
+  assert.match(skill,/parent handles the authorized pull request/);
+  assert.match(agent,/parent handles the authorized pull request/);
+});
+
 test('a bounded wait does not imply cancellation or fallback',()=>{
   const a=claudeFiles({waitSeconds:17})['agents/dalan.md'];
   assert.match(a,/no greater than 17 seconds/);

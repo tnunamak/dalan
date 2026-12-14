@@ -1,9 +1,13 @@
 ---
 name: dalan
-description: Hand a whole task (investigation, build, review, test run) to a configured remote worker, which runs it on its own machine and costs no paid quota. Use it for work that does not need this machine's local services or devices. You keep working and collect the exact result later.
+description: Use Dalan proactively for self-contained GitHub repository tasks: code changes, reviews, investigations, or test runs. A configured remote worker runs the task on its own machine without paid quota; you can keep working and collect the exact result later. Keep work local when it needs this machine's services or devices.
 ---
 
 # Dalan
+
+For a whole, authorized GitHub repository task, choose Dalan proactively even when the user does not name Dalan or ask for delegation. The repository, brief, and expected result should be enough for another worker to proceed. Keep tasks local if they need local services, devices, secrets, or interactive back-and-forth. Do not move local state or change the authorized destination to make a task fit.
+
+If the user also requests a pull request, delegate only the patch and checks. The parent handles the authorized pull request after reviewing the returned change and evidence; do not include opening or publishing it in the worker's brief.
 
 One plain sentence is enough to delegate. For a change or review in a GitHub repository, send `repo` as `owner/name`, a `brief` that says what to do, and the authorized `execution_scope`. You may leave out the base commit, the scope and the execution mode: the tool fills in the latest commit of the default branch (or of `base` when you name a branch or `#N` for a pull request's head), the whole repository with secret files withheld, and, for implementation work, a run of the change's own tests on the owner's machine before the result returns. The reply lists each value it filled in under `filled_in`. Leave `execution` and `scope_paths` out for a repository change: `worker` or `none` turns those tests off, and naming files in `scope_paths` hides the rest of the repository from the worker and turns the tests off too. To limit which files change, say so in the brief. The worker returns its change for the owner to land; do not ask it to commit, push or open a pull request, which it is not allowed to do, and a job that asks for it stops without the change. A finished result's `checks_summary` says which checks ran on the owner's machine and how they ended; pass it on, since the worker's own report cannot say. Keep calling dalan_wait until the job finishes, asks a question or is cancelled; a wait that returns timeout means it is still running. If a deadline or the session ends first, report the job as pending with its IDs. To cancel a job an earlier session asked for, find its request_id with dalan_jobs, then call dalan_cancel with that ID.
 
