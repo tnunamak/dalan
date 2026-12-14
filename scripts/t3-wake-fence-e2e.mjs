@@ -17,6 +17,7 @@ import { reservedPort } from '../src/test-support/port.mjs';
 import { dispatchT3Result, resultDeliveryIds } from '../src/t3-transport.mjs';
 import { classifyThread } from '../src/t3.mjs';
 import { r4ThreadStates } from './fixtures/t3-r4-thread-states.mjs';
+import { emitFixtureEvidence } from './lib/fixture-evidence.mjs';
 
 const repo = resolve(new URL('..', import.meta.url).pathname);
 const tempRoot = join(os.homedir(), '.tmp');
@@ -347,6 +348,9 @@ if(sub==='inspect'||sub==='read') {
   await sleep(1500);
   assert(questionNotice(blind) && questionNotice(blind).state !== 'delivered' && tickets === ticketsBlind && (await transcript()).length === linesBlind, 'an unobservable parent was woken or reported delivered');
   log('F23: an unreadable parent is never woken and never reported delivered');
+
+  // Route-wave evidence (dry run): the request ids this fixture used for each packet scenario.
+  emitFixtureEvidence({ fixture: 'scripts/t3-wake-fence-e2e.mjs', dbFile, scenarios: { submit: first, end_turn: first, recover: parked, clarification: first, restart_recovery: lost } });
 
   // 7. Migration: the column is nullable and idempotent. A database without it gains it and reads NULL.
   await stop();
