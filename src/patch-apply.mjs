@@ -482,10 +482,7 @@ async function materializePatch({dir, temp, body, sha256, baseSha, files, commit
       const cols=tip.split(/\s+/);
       if(cols.length!==2 || !/^[a-f0-9]{40}$/.test(cols[0]) || cols[1]!==ref) throw new Error('materialize received an invalid remote ref');
       branchState = 'observed';
-<<<<<<< HEAD
       initialBranchReadback = cols[0]===preparedHead ? 'exact_prepared_head' : 'different_head';
-=======
->>>>>>> origin/main
       // An equivalent tree is not proof of the prepared commit or a prior dispatch receipt.
       if(cols[0]!==preparedHead) {
         throw publicationError('identity','materialize existing branch does not identify the exact prepared commit');
@@ -547,10 +544,7 @@ async function materializePatch({dir, temp, body, sha256, baseSha, files, commit
     }
     // The existing scoped branch must identify the exact prepared commit.
     // Refuse success if its head moved before the final observation.
-<<<<<<< HEAD
     finalBranchReadback = 'unconfirmed';
-=======
->>>>>>> origin/main
     const remoteHead=gitCmd(worktree,['ls-remote','--heads',remote,ref],'verify published head',undefined,true);
     const [head,remoteRef,...extra]=remoteHead.split(/\s+/);
     if(remoteRef===ref && extra.length===0 && /^[a-f0-9]{40}$/.test(head)) {
