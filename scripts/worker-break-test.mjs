@@ -128,7 +128,7 @@ try {
   }
   log('ntfy: exactly one start (source, reason, no assignment text) and one recovery alert per break, inferred or owner; a failed publish retries');
 
-  // Non-dot alert state is per break and requires queued work for that break's worker.
+  // A named worker's alert state is specific to its break and requires work queued for that worker.
   {
     const {parseWorkers}=await import('../src/workers.mjs');
     const {checkAlerts}=await import('../src/alerts.mjs');

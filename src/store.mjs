@@ -2872,7 +2872,7 @@ export class Store {
   // Breaks whose start or end alert has not gone out yet; the caller marks each after it publishes.
   breakAlertsDue() {
     const legacy=this.workers.workers.has('dot')?this.db.prepare("SELECT *, 'dot' worker FROM worker_breaks WHERE (until IS NULL AND attention_published_at IS NULL) OR (until IS NOT NULL AND attention_published_at IS NOT NULL AND end_alerted_at IS NULL) ORDER BY id").all():[];
-    // Named breaks already use negative public IDs. Store their alert state in the durable episode ledger, not the dot usage ledger.
+    // Named breaks already use negative public IDs. Keep their alert state in the durable episode ledger, separate from historical usage.
     const scoped=this.db.prepare(`SELECT -b.id id,b.worker,b.since,b.until,b.reason,'owner' source,b.end_source,
       a.started_at alert_first_observed_at,a.attention_sent_at attention_published_at
       FROM scoped_worker_breaks b LEFT JOIN alert_episodes a ON a.condition=('scoped_worker_break:'||b.id)

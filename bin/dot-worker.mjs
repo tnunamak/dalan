@@ -43,7 +43,7 @@ import { formatGetSummary, formatGetEndNote, formatWaitLine } from '../src/get-s
 import { cliCommand } from '../src/cli-name.mjs';
 import { applyPatch, listPatchFiles, materialize, readMaterializeGrant, patchMatchesWorktree, worktreeRoot, resolveUploadedApplyPatch } from '../src/patch-apply.mjs';
 import { terminalSafe, jsonTerminalSafe } from '../src/terminal-safe.mjs';
-import { loadOwnerWorkers, parseWorkers, submitTarget, submitFreshExplicitTarget, updateWorkerRepoPolicy, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT } from '../src/workers.mjs';
+import { loadOwnerWorkers, parseWorkers, submitTarget, submitFreshExplicitTarget, updateWorkerRepoPolicy, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT, LEGACY_PROFILE } from '../src/workers.mjs';
 import { adminSocketPathError, adminSocketPath } from '../src/admin-socket.mjs';
 import { answerThroughJournal, MAX_ANSWER_BYTES } from '../src/answer-journal.mjs';
 import { SESSION_ID, readJsonPrivate, sessionPath } from '../integrations/t3/acp-kit/src/session-store.mjs';
@@ -954,7 +954,7 @@ async function main() {
       const breakId=Number(option('--id')), logFile=option('--log')??defaultPath(home,'.local/state/dot-bridge/requests.jsonl');
       if(!Number.isInteger(breakId)||breakId<1) throw new Error('break-usage-backfill requires --id N');
       if(args.includes('--log')&&(!option('--log')||option('--log').startsWith('--'))) throw new Error('--log requires a path');
-      const key=operator(), target=(await request('/breaks?worker=dot','GET',null,{'x-operator-key':key})).breaks.find(b=>b.id===breakId);
+      const key=operator(), target=(await request(`/breaks?worker=${LEGACY_PROFILE.resolve()}`,'GET',null,{'x-operator-key':key})).breaks.find(b=>b.id===breakId);
       if(!target) throw new Error(`break ${breakId} not found`);
       const scanned=await requestLogUsage(logFile,Date.parse(target.since));
       result={...await request('/break-usage-backfill','POST',{id:breakId,since:target.since,windows:scanned.windows},{'x-operator-key':key}),log:scanned.log};
