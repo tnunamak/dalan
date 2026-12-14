@@ -7,17 +7,21 @@ const handle='sg_'+'h'.repeat(43), work='fixture_artifact_job', art='art_fixture
 const bytes=Buffer.from('B7-PARITY-1545\n'),sha256=createHash('sha256').update(bytes).digest('hex');
 const command={jsonrpc:'2.0',id:7,method:'tools/call',params:{name:'dalan_work_artifact',
   arguments:{subagent_id:handle,request_id:work,artifact_id:art}}};
-function fixture({wrongHandle=false,foreign=false,mismatch=false,wrongHeader=false,wrongSize=false,missing=false,large=false}={}){
+function fixture({wrongWork=false,wrongHandle=false,foreign=false,mismatch=false,wrongHeader=false,wrongSize=false,missing=false,large=false,badDigest=false,legacyOwner=false}={}){
   const calls=[];
-  const run=createRequesterWorkRoute({credential:value=>value===handle?'fixture-authority':'no authority',call:async(route,options)=>{
+  const alternateOwnerAccess=()=> 'fixture-home-authority';
+  const run=createRequesterWorkRoute({credential:value=>value===handle?'fixture-authority':'no authority',
+    ...(legacyOwner?{homeCredential(){return alternateOwnerAccess();}}:{}),call:async(route,options)=>{
     calls.push({route,options});
-    assert.equal(options.token,'fixture-authority');
-    if(foreign)throw Object.assign(new Error('private foreign diagnostic'),{owner_access_unavailable:true});
-    if(route==='/get?id='+work+'&peek=1')return {request_id:work,subagent_id:wrongHandle?'sg_'+'f'.repeat(43):handle,
-      status:'claimed',artifacts:missing?[]:[{id:art,size:large?2**30:wrongSize?14:15,sha256}]};
+    if(foreign||legacyOwner&&options.token==='fixture-authority')
+      throw Object.assign(new Error('private foreign diagnostic'),{owner_access_unavailable:true});
+    assert.equal(options.token,legacyOwner?'fixture-home-authority':'fixture-authority');
+    if(route==='/get?id='+work+'&peek=1')return {request_id:wrongWork?'other_fixture_artifact_job':work,
+      ...(legacyOwner?{}:{subagent_id:wrongHandle?'sg_'+'f'.repeat(43):handle}),status:'claimed',
+      artifacts:missing?[]:[{id:art,size:large?512*1024+1:wrongSize?14:15,sha256:badDigest?'fixture-not-a-digest':sha256}]};
     assert.equal(route,'/artifact?id='+art);
     assert.equal(options.responseType,'artifact');
-    assert.ok(options.maxResponseBytes<=1024*1024);
+    assert.equal(options.maxResponseBytes,512*1024);
     return {bytes:mismatch?Buffer.from('B7-PARITY-xxxx\n'):bytes,sha256:wrongHeader?'0'.repeat(64):sha256};
   }});
   return {calls,dispatch:()=>handleFrame(command,{requesterWork:run})};
@@ -36,15 +40,45 @@ test('MCP requester advertises exact work artifact and returns original sealed b
   assert.deepEqual(Buffer.from(v.resource.blob,'base64'),bytes);
   assert.equal(f.calls.length,2);
 });
-test('wrong work, foreign owner, unlisted or oversized artifact return no bytes and do not download',async()=>{
-  for(const gate of ['wrongHandle','foreign','missing','large']){
-    const f=fixture({[gate]:true}),r=(await f.dispatch()).result;
-    assert.equal(r.isError,true,gate);
+test('foreign, wrong work or handle, unlisted and invalid metadata have one opaque error',async()=>{
+  let opaque;
+  for(const flags of [{wrongWork:true},{wrongHandle:true},{foreign:true},{missing:true},{large:true,badDigest:true}]){
+    const f=fixture(flags),r=(await f.dispatch()).result;
+    assert.equal(r.isError,true);
     assert.equal(r.structuredContent.code,'work_artifact_unavailable');
-    assert.ok(!JSON.stringify(r).includes('private foreign diagnostic'));
+    if(opaque)assert.deepEqual(r,opaque);else opaque=r;
+    assert.ok(!/private foreign diagnostic|fixture_artifact_job|art_fixture_sealed|next_step/.test(JSON.stringify(r)));
     assert.ok(!r.content.some(x=>x.type==='resource'));
-    assert.equal(f.calls.length,1,gate);
+    assert.deepEqual(f.calls.map(x=>x.route),['/get?id='+work+'&peek=1']);
   }
+});
+test('known bound oversize returns conditional owner CLI guidance without fetching bytes',async()=>{
+  const f=fixture({large:true}),r=(await f.dispatch()).result;
+  assert.equal(r.isError,true);
+  assert.equal(r.structuredContent.code,'work_artifact_inline_limit');
+  assert.equal(r.structuredContent.request_id,work);
+  assert.equal(r.structuredContent.artifact_id,art);
+  assert.equal(r.structuredContent.size,512*1024+1);
+  assert.equal(r.structuredContent.inline_limit_bytes,512*1024);
+  assert.match(r.structuredContent.next_step,/original saved owner receipt in the same bridge home/);
+  assert.match(r.structuredContent.next_step,/dalan get REQUEST_ID --peek --json/);
+  assert.match(r.structuredContent.next_step,/if the artifact is still listed/i);
+  assert.match(r.structuredContent.next_step,/dalan artifact ARTIFACT_ID --output NEW_FILE/);
+  assert.ok(!Object.hasOwn(r.structuredContent,'path'));
+  assert.ok(!Object.hasOwn(r.structuredContent,'sha256'));
+  assert.ok(!r.content.some(item=>item.type==='resource'));
+  assert.deepEqual(f.calls.map(x=>x.route),['/get?id='+work+'&peek=1']);
+});
+test('legacy work-bound owner reads keep small-byte behavior without receiving oversize guidance',async()=>{
+  const small=fixture({legacyOwner:true}),smallReply=(await small.dispatch()).result;
+  assert.equal(smallReply.isError,undefined);
+  assert.deepEqual(Buffer.from(smallReply.content[0].resource.blob,'base64'),bytes);
+  assert.deepEqual(small.calls.map(x=>x.route),['/get?id='+work+'&peek=1','/get?id='+work+'&peek=1','/artifact?id='+art]);
+
+  const large=fixture({legacyOwner:true,large:true}),largeReply=(await large.dispatch()).result;
+  const opaque=(await fixture({missing:true}).dispatch()).result;
+  assert.deepEqual(largeReply,opaque,'no size or guidance without an exact returned handle');
+  assert.deepEqual(large.calls.map(x=>x.route),['/get?id='+work+'&peek=1','/get?id='+work+'&peek=1']);
 });
 test('incorrect digest, missing hash agreement or wrong byte size returns no bytes',async()=>{
   for(const mode of ['mismatch','wrongHeader','wrongSize']){
