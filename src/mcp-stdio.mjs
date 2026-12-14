@@ -29,6 +29,7 @@ import { adminSocketPath } from './admin-socket.mjs';
 import { defaultPath, ownerReceiptFile } from './paths.mjs';
 import { writeAtomic } from './as-files.mjs';
 import { serviceHomeFor } from './default-home.mjs';
+import { returnRoute as sessionReturnRoute, takePermit } from './wake.mjs';
 import { ownerToken, readOrCreateSecret, workOfferFingerprint } from './owner-capability.mjs';
 import { captureRequesterLocalContext, requesterAdvertisedContextLimit, withRequesterLocalContext } from './requester-local-context.mjs';
 import { isLiteralScopePath, sensitivePolicyPaths, submissionLimits } from './submission-policy.mjs';
@@ -70,6 +71,7 @@ const submitProperties = {
   repo: { type: 'string', description: 'GitHub owner/repo, with an empty assignment.inputs. Scope defaults to the whole repository and a build defaults to host execution, so its tests run.' },
   base: { type: 'string', description: 'Where the work starts: a commit SHA, a branch, or #N for a pull request head. Omit for the default branch.' },
   worker: { type: 'string', description: 'Name of the worker to queue for. Optional with a one-worker profile.' },
+  return_to: { type: 'string', pattern: '^(none|resume:[a-z][a-z0-9-]{0,31}:[A-Za-z0-9._:%-]{8,128})$', description: 'Where a finished result wakes a session, when the owner turned wake on (dalan wake on): none, or resume:claude:SESSION_ID. Leave out to use this Claude Code session.' },
   execution: { type: 'string', enum: ['none', 'worker', 'host'], description: 'Leave out for a repository change: it then runs the change\'s tests on the owner\'s machine before the result returns (host). worker or none turns those tests off.' }
 };
 
@@ -221,6 +223,7 @@ const MCP_ARTIFACT_MAX_BYTES = 512 * 1024;
 const workArtifactId = {type:'string',pattern:'^art_[-\\w]{8,128}$'};
 const offerFingerprintInput = {type:'string',pattern:'^[a-f0-9]{64}$',
   description:'Exact fingerprint returned in recovery.arguments for an unconfirmed offer; do not guess it.'};
+patternMessages.set(submitProperties.return_to,'is not none or resume:<harness>:<session-id>');
 patternMessages.set(offerFingerprintInput,'is not the fingerprint returned for an unconfirmed offer');
 const workTools = [
   workTool('dalan_work_offer','Offer continuing work','Submit immediately and return durable work IDs, without waiting or using native Tasks.',
@@ -458,6 +461,15 @@ async function noWorkerWarning(value, worker) {
   return { warning: `Queued, but no worker is connected, so nothing will run this job yet. Connect a worker (${CONNECT_WORKER_URL}) and check dalan_status.` };
 }
 
+// The route a finished result takes: the owner's chosen session when wake on result is on, else the inbox only.
+// Any failure to find a session keeps the inbox; a job is never held back for it.
+function wakeRoute(returnTo) {
+  try {
+    const home = serviceHomeFor();
+    return sessionReturnRoute({ returnTo, configDir: defaultPath(home, '.config/dot-bridge'), dataDir: defaultPath(home, '.local/share/dot-bridge') });
+  } catch { return 'none'; }
+}
+
 async function submit(rawArgs, extraFlags = [], {forecast = false} = {}) {
   let args = rawArgs, filled = [];
   const shorthand = expandShorthand(rawArgs);
@@ -465,6 +477,8 @@ async function submit(rawArgs, extraFlags = [], {forecast = false} = {}) {
   catch (e) { return { isError: true, value: { error: e.message, code: e.code ?? 'request_incomplete', request_certainty: 'not_sent' } }; }
   const assignment = normalizedAssignment(args);
   const flags = [...extraFlags, ...(forecast ? ['--dry-run'] : [])];
+  const route = forecast || args.dry_run ? 'none' : wakeRoute(rawArgs.return_to);
+  if (route !== 'none') flags.push('--deliver', route);
   if (args.worker) flags.push('--worker', args.worker);
   for (const name of args.tools ?? []) flags.push('--use-tool', name);
   if (args.execution) flags.push('--execution', args.execution);
@@ -618,11 +632,11 @@ const handlers = {
 
 // Leave the existing CLI a private receipt for a confirmed assignment. Only
 // the bridge's matching reply authorizes recording it under this request ID.
-function rememberContinuingReceipt(directory, requestId, token) {
+function rememberContinuingReceipt(directory, requestId, token, delivery='none') {
   const file=ownerReceiptFile(directory,requestId);
   fs.mkdirSync(directory,{recursive:true,mode:0o700});
   try {
-    writeAtomic(file,JSON.stringify({request_id:requestId,token,body:'{}',delivery:'none'})+'\n',{createOnly:true});
+    writeAtomic(file,JSON.stringify({request_id:requestId,token,body:'{}',delivery})+'\n',{createOnly:true});
   } catch(error) {
     if(error.code!=='EEXIST')throw error;
     const stat=fs.lstatSync(file);
@@ -642,7 +656,8 @@ function localWorkLink() {
     call:(route,options)=>adminRequest(socket,route,options),
     credential:handle=>ownerToken(readOrCreateSecret(secretFile),'ordinary-stdio-work:'+handle),
     homeCredential:requestId=>ownerToken(readOrCreateSecret(secretFile),requestId),
-    remember:(id,token)=>rememberContinuingReceipt(path.join(dataDir,'receipts'),id,token),
+    remember:(id,token,delivery)=>rememberContinuingReceipt(path.join(dataDir,'receipts'),id,token,delivery),
+    returnRoute:wakeRoute,
     capture:(selection,maxBytes)=>{
       const root=process.env.DALAN_REQUESTER_CONTEXT_ROOT;
       if(!root)throw Object.assign(new Error('context_root_unavailable'),{code:'context_root_unavailable'});
@@ -689,12 +704,12 @@ export function workOfferRepositoryRefusal(args) {
   return null;
 }
 
-export function createRequesterWorkRoute({call, credential, homeCredential, capture, remember, complete=completeRequest}) {
+export function createRequesterWorkRoute({call, credential, homeCredential, capture, remember, returnRoute=()=>'none', complete=completeRequest}) {
   const unavailable=(code,message,detail)=>({kind:'work_error',code,message,...(detail?{detail}:{})});
   const esc=encodeURIComponent;
-  function receiptStatus(id,token) {
+  function receiptStatus(id,token,delivery='none') {
     if(!remember)return {};
-    try { remember(id,token); return {cli_receipt:'saved'}; }
+    try { remember(id,token,delivery); return {cli_receipt:'saved'}; }
     catch { return {cli_receipt:'unavailable'}; }
   }
   const ownerUnsupported=()=>unavailable('owner_work_capability_unavailable','The local bridge does not expose the continuing work owner capability. No fallback was used.');
@@ -828,7 +843,8 @@ export function createRequesterWorkRoute({call, credential, homeCredential, capt
         // On an older /submit, an unknown field might be ignored and work would
         // still be queued. Prove the owner endpoint first; do not fall back.
         await history(handle,token,0,prior===undefined);
-        const payload={assignment:a,subagent_id:handle,delivery:'none',owner_token:token,command_key:a.request_id,
+        const delivery=returnRoute(rawArgs.return_to);
+        const payload={assignment:a,subagent_id:handle,delivery,owner_token:token,command_key:a.request_id,
           ...(args.worker?{worker:args.worker}:{}),...(args.execution?{execution:args.execution}:{}),
           ...(args.priority_class==='background'?{background:true}:{}),
           ...(args.requirements?{required_capabilities:args.requirements}:{}),
@@ -844,7 +860,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential, capt
           (correcting&&(reply.withdraw_prior!==true||reply.require_active_prior!==true))) {
           throw unavailable('work_receipt_unconfirmed','The bridge did not return the matching work receipt. Recover the original request ID before retrying.');
         }
-        return asResult({value:{...pick(reply,['subagent_id','request_id','status','duplicate','admission']),selected_worker:reply.selected_worker??null,...(filled.length?{filled_in:filled}:{}),...(correcting?{prior_request_id:prior,withdraw_prior:true,require_active_prior:true}:{}),...receiptStatus(a.request_id,token)}});
+        return asResult({value:{...pick(reply,['subagent_id','request_id','status','duplicate','admission']),selected_worker:reply.selected_worker??null,...(filled.length?{filled_in:filled}:{}),...(correcting?{prior_request_id:prior,withdraw_prior:true,require_active_prior:true}:{}),...receiptStatus(a.request_id,token,delivery)}});
       }
       if(name==='dalan_work_recover'&&args.request_id===undefined) {
         if(args.offer_fingerprint!==undefined) throw fail('offer_fingerprint requires request_id');
@@ -953,6 +969,7 @@ export async function localRequesterWork(name,args) {
 const tasks = createTaskRoute({
   submit: args => submitJob(args, args.priority_class === 'background' ? [] : ['--caller-waiting']), readJob, readQuestions,
   answer: args => callTool('dalan_answer', args), cancel: requestId => callTool('dalan_cancel', { request_id: requestId }), asResult,
+  claimFollow: requestId => takePermit(defaultPath(serviceHomeFor(), '.local/share/dot-bridge'), requestId, 'follower'),
 });
 
 async function invokeTool(tool, rawArgs, call) {

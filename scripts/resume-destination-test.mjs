@@ -101,11 +101,22 @@ test('mute and missing durable proof dependency never dispatch',async()=>{
 });
 
 test('known missing session retires its held wake but retains inbox access',async()=>{
-  const f=fixture({target:(_n,active)=>({...active,state:'unknown'})}), dest=await f.current();
+  const f=fixture({target:(_n,active)=>({...active,state:'deleted'})}), dest=await f.current();
   assert.equal((await dest.send(f.item,{started})).state,'pending');
   await dest.releaseHeld();
-  assert.deepEqual(f.retired,[[f.item.id,'resume session unknown',{keepWait:true}]]);
+  assert.deepEqual(f.retired,[[f.item.id,'resume session deleted',{keepWait:true}]]);
   assert.equal(f.calls.length,0);
+});
+
+test('an unknown or still running session stays pending and is never retired',async()=>{
+  for(const state of ['unknown','running']) {
+    const f=fixture({target:(_n,active)=>({...active,state})}), dest=await f.current();
+    assert.equal((await dest.send(f.item,{started})).state,'pending');
+    await dest.releaseHeld();
+    assert.deepEqual(f.retired,[]);
+    assert.equal(f.held.size,1);
+    assert.equal(f.calls.length,0);
+  }
 });
 
 test('question is quoted as data without following it or leaking runner diagnostics',async()=>{

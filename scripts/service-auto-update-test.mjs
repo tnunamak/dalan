@@ -9,8 +9,7 @@ import { autoUpdateUnits, setAutoUpdate } from '../src/service-auto-update.mjs';
 import { installService, serviceMain } from '../src/service.mjs';
 import { defaultPath } from '../src/paths.mjs';
 
-const scratch = path.join(os.homedir(), '.tmp');
-fs.mkdirSync(scratch, { recursive: true });
+const scratch = fs.realpathSync(os.tmpdir());
 function fixture() {
   const root = fs.mkdtempSync(path.join(scratch, 'du-'));
   const home = path.join(root, 'h'), unitDir = path.join(root, 'systemd/user');
@@ -68,7 +67,7 @@ test('a killed updater releases the shared preference lock', { timeout: 10000 },
   } finally { child.kill('SIGKILL'); await exited; fs.rmSync(f.root, { recursive: true, force: true }); }
 });
 
-test('new installs default on, retries preserve opt-out, explicit opt-in works', async () => {
+test('new installs default off and retries preserve the saved update choice', async () => {
   const f = fixture();
   fs.rmSync(f.home, { recursive: true });
   const calls = [];
@@ -97,7 +96,7 @@ test('new installs default on, retries preserve opt-out, explicit opt-in works',
     reviewed.push(candidate.consentFactsDigest);
     return true;
   };
-  const seams = { env, platform: 'linux', gozar, consent, spawn: (cmd, args) => {
+  const seams = { env, platform: 'linux', node: process.execPath, gozar, consent, spawn: (cmd, args) => {
     calls.push([cmd, ...args]);
     return { status: 0, stdout: cmd === 'gozar' ? JSON.stringify({ schemaVersion: 1, route: { origin: options.origin, target: options.target, verification: { status: 'verified' } } }) : '' };
   }, waitForSocket: async () => true };
@@ -105,15 +104,23 @@ test('new installs default on, retries preserve opt-out, explicit opt-in works',
     const installed = await installService(options, seams);
     assert.equal(reviewed.length, 1, 'the initial install asks for consent');
     assert.deepEqual(approvals, reviewed, 'the initial allocation consumes the reviewed digest');
-    assert.equal(installed.auto_update, true);
+    assert.equal(installed.auto_update, false);
     assert(fs.lstatSync(path.join(f.home, 'current')).isSymbolicLink());
-    const receipt = JSON.parse(fs.readFileSync(path.join(f.config, 'service-install.json')));
-    await setAutoUpdate({ home: f.home, enabled: false }, seams);
+    const receiptFile = path.join(f.config, 'service-install.json');
+    const receipt = JSON.parse(fs.readFileSync(receiptFile));
+    assert.equal(receipt.auto_update, false);
+    assert.equal(receipt.approved_release, JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version);
+    assert(!calls.some(call => call[2] === 'enable' && call.some(arg => arg.endsWith('-update.timer'))),
+      'a fresh install must never enable the update timer');
     const retried = await installService(options, seams);
     assert.equal(retried.auto_update, false);
-    assert.equal(JSON.parse(fs.readFileSync(path.join(f.config, 'service-install.json'))).auto_update, false);
+    assert.equal(JSON.parse(fs.readFileSync(receiptFile)).auto_update, false);
+    await setAutoUpdate({ home: f.home, enabled: true }, seams);
+    const optedIn = await installService(options, seams);
+    assert.equal(optedIn.auto_update, true);
+    assert.equal(JSON.parse(fs.readFileSync(receiptFile)).auto_update, true);
     assert(receipt.unit_dir.startsWith(f.root));
-    assert(calls.some(call => call.some(arg => arg.endsWith('-update.timer'))));
+    assert(calls.some(call => call[2] === 'enable' && call.some(arg => arg.endsWith('-update.timer'))));
     const oldReceipt = { ...receipt };
     for (const key of ['repo', 'node', 'unit_dir', 'auto_update']) delete oldReceipt[key];
     fs.writeFileSync(path.join(f.config, 'service-install.json'), JSON.stringify(oldReceipt));

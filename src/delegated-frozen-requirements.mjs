@@ -24,6 +24,17 @@ export function verificationLaunchRefusal(frozen,checkId,execution,spec=null) {
 }
 const refuse = (code, message) => Object.assign(new Error(message), { code });
 
+function evidenceMinimums(plan) {
+  if (!Object.hasOwn(plan,'min_evidence')) return {};
+  const map = plan.min_evidence;
+  if (!record(map) || Object.entries(map).some(([id,value]) =>
+    !plan.checks.includes(id) || !['attested_exit','observed_cases'].includes(value))) {
+    throw refuse('owner_verification_min_evidence_invalid',
+      'The owner verification plan min_evidence must map required check IDs to attested_exit or observed_cases.');
+  }
+  return Object.fromEntries(Object.entries(map));
+}
+
 export function migrateFrozenRequirements(db) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS frozen_requirements (
@@ -72,6 +83,7 @@ export function freezeRequirements(assignment, ownerConfig) {
     !validIds(configured.checks)||!validIds(allowed)||!record(catalog)) {
     throw refuse('owner_verification_plan_invalid','The owner verification plan or one of its check definitions is invalid.');
   }
+  const minEvidence = evidenceMinimums(configured);
   if (acceptance.some(checkId => !allowed.includes(checkId))) {
     throw refuse('acceptance_check_not_authorized', 'A requested acceptance check is not authorized by this repository’s owner verification plan.');
   }
@@ -80,7 +92,8 @@ export function freezeRequirements(assignment, ownerConfig) {
   if([...normalized.values()].some(check=>!check))
     throw refuse('owner_verification_plan_invalid','The owner verification plan or one of its check definitions is invalid.');
   const checkDigests=Object.fromEntries([...normalized].map(([checkId,definition])=>[checkId,fingerprint(definition)]));
-  return {repo,plan:{id:configured.id,version:configured.version,checks:[...configured.checks]},
+  return {repo,plan:{id:configured.id,version:configured.version,checks:[...configured.checks],
+    ...(Object.keys(minEvidence).length ? {min_evidence:minEvidence} : {})},
     acceptance:[...acceptance],checkDigests};
 }
 
@@ -132,6 +145,10 @@ export function isCheckStillPermitted(frozen,currentOwnerConfig,checkId) {
   const planPermission=frozen.plan.checks.includes(checkId)&&plan.checks.includes(checkId);
   const acceptancePermission=frozen.acceptance.includes(checkId)&&allowed.includes(checkId);
   if(!(planPermission||acceptancePermission)) return false;
+  let minima;
+  try { minima = evidenceMinimums(plan); } catch { return false; }
+  if ((own(minima,checkId)??'attested_exit') !==
+      (own(frozen.plan.min_evidence,checkId)??'attested_exit')) return false;
   const definition=normalizedDefinition(own(entry,'checks'),checkId);
   return Boolean(definition&&fingerprint(definition)===frozen.checkDigests[checkId]);
 }

@@ -573,7 +573,7 @@ async function installServiceLocked(o, seams) {
   const repo = seams.repo ?? REPO, node = seams.node ?? nodePath(process.execPath);
   const receiptFile = homeScope.receiptFile;
   const previous = homeScope.receipt ?? null;
-  const autoUpdate = o.autoUpdate ?? previous?.auto_update ?? !homeScope.hasReceipt;
+  const autoUpdate = o.autoUpdate ?? previous?.auto_update ?? false;
   // An address the owner already serves needs no route broker. Gozar is used for a route it allocated, for an address an earlier install
   // registered with it, or when the owner passes --gozar.
   o = { ...o, useGozar: !external || o.gozar === true || !!previous?.route_handle };
@@ -590,8 +590,10 @@ async function installServiceLocked(o, seams) {
   let replaceLegacyUnit = false;
   let updateNeedsReplace = false;
   // Check every collision before creating the bridge home or the first unit file.
-  if (mac && autoUpdate && !o.writeUnitsOnly) {
-    updateNeedsReplace = preflightAgentFile(path.join(unitDir, `${labels.update}.plist`), updatePlist({ unit: name, node, home: o.home }));
+  if (mac && !o.writeUnitsOnly) {
+    // Disabling also touches the update agent; refuse an unowned plist before route allocation.
+    const updateDiffers = preflightAgentFile(path.join(unitDir, `${labels.update}.plist`), updatePlist({ unit: name, node, home: o.home }));
+    updateNeedsReplace = autoUpdate && updateDiffers;
   }
   for (const [filename, text] of Object.entries(files)) {
     const file = path.join(unitDir, filename);
@@ -689,7 +691,7 @@ async function installServiceLocked(o, seams) {
     return row;
   };
   if (!homeScope.hasReceipt) {
-    writeServiceReceipt(receiptFile, `${JSON.stringify({ ...prepared, install_home_sha256: homeBinding, install_plan_sha256: planDigest, repo, node, unit_dir: unitDir, auto_update: autoUpdate, platform, route: o.route ?? saved?.routeName ?? null, ...(o.useGozar ? { gozar_home: routeHome, route_custody: custody } : {}), ...(allocated ? { route_handle: allocated } : {}) }, null, 2)}\n`, true);
+    writeServiceReceipt(receiptFile, `${JSON.stringify({ ...prepared, install_home_sha256: homeBinding, install_plan_sha256: planDigest, repo, node, unit_dir: unitDir, auto_update: autoUpdate, approved_release: JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version, platform, route: o.route ?? saved?.routeName ?? null, ...(o.useGozar ? { gozar_home: routeHome, route_custody: custody } : {}), ...(allocated ? { route_handle: allocated } : {}) }, null, 2)}\n`, true);
     requireRecordedPlan = requireRecordedHome = true;
   }
   if (homeScope.hasReceipt && JSON.stringify(previous.workers) !== JSON.stringify(prepared.workers)) {
@@ -930,7 +932,7 @@ export async function serviceMain(argv, seams = {}) {
     return result;
   }
   if (action === 'help' || action === '--help' || !action) {
-    (seams.out ?? console.log)('Usage: dalan service install --worker NAME [--route NAME] [--home DIR] [--enable-workspace] [--enable-t3] [--auto-update|--no-auto-update]\n       dalan service install --public-url https://HOST --port N --target HOST:PORT [--home DIR] [--lan-port N] [--worker NAME ...] [--verify-cmd COMMAND] [--gozar] [--write-units-only]   (an address you already serve; --gozar also registers it with Gozar to check it)\n       dalan service uninstall [--home DIR]\n       dalan service migrate-workers --home DIR --source workers.json [--source workers.json ...] [--source-db DB ...] [--workspace-worker NAME ...] [--json]\n       dalan service update [--check|--yes] [--retry] [--home DIR] [--json]\n       dalan service auto-update on|off [--home DIR]\n       dalan service workspace on|off [--home DIR]   (repository tools; keeps your data)\n       dalan service status [--home DIR] [--json]\n       dalan service recover --home DIR [--quiet]\nNew installs check daily with jitter. Catalog changes stage until --yes authorizes a connector refresh. --check reports availability without installing. Runs under systemd on Linux and launchd on macOS.\nUninstall confirms removal of the saved public route before removing local files.');
+    (seams.out ?? console.log)('Usage: dalan service install --worker NAME [--route NAME] [--home DIR] [--enable-workspace] [--enable-t3] [--auto-update|--no-auto-update]\n       dalan service install --public-url https://HOST --port N --target HOST:PORT [--home DIR] [--lan-port N] [--worker NAME ...] [--verify-cmd COMMAND] [--gozar] [--write-units-only]   (an address you already serve; --gozar also registers it with Gozar to check it)\n       dalan service uninstall [--home DIR]\n       dalan service migrate-workers --home DIR --source workers.json [--source workers.json ...] [--source-db DB ...] [--workspace-worker NAME ...] [--json]\n       dalan service update [--check|--yes] [--retry] [--home DIR] [--json]\n       dalan service auto-update on|off [--home DIR]\n       dalan service workspace on|off [--home DIR]   (repository tools; keeps your data)\n       dalan service status [--home DIR] [--json]\n       dalan service recover --home DIR [--quiet]\nNew installs leave automatic updates off unless you pass --auto-update. Enabled checks run daily with jitter. Catalog changes stage until --yes authorizes a connector refresh. --check reports availability without installing. Runs under systemd on Linux and launchd on macOS.\nUninstall confirms removal of the saved public route before removing local files.');
     return null;
   }
   if (action === 'uninstall') {

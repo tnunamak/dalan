@@ -1,0 +1,162 @@
+{
+  "schema_version": 1,
+  "record_kind": "draft_internal_route_qualification_record_not_wire_protocol",
+  "adapter_id": "mcp",
+  "observed_on": "2026-12-14",
+  "pins": {
+    "dalan_commit": "b02f97859044836ba84099577065f4dc9711d761",
+    "requester_ref": "not run: the paired requester is named by each receipt",
+    "worker_host_ref": "not run: the live hosted worker is recorded by the wave",
+    "protocol": "mcp",
+    "sdk": null,
+    "catalog_fingerprint": null
+  },
+  "roles": [
+    "worker"
+  ],
+  "continuity": "unknown",
+  "activation": "unknown",
+  "capabilities": [
+    {
+      "name": "private_loopback",
+      "declared": "unknown",
+      "observed": "not_tested",
+      "required": false
+    },
+    {
+      "name": "host_loopback_denied",
+      "declared": "unknown",
+      "observed": "not_tested",
+      "required": false
+    },
+    {
+      "name": "lan_denied",
+      "declared": "unknown",
+      "observed": "not_tested",
+      "required": false
+    },
+    {
+      "name": "unix_sockets_denied",
+      "declared": "unknown",
+      "observed": "not_tested",
+      "required": false
+    },
+    {
+      "name": "credential_services_denied",
+      "declared": "unknown",
+      "observed": "not_tested",
+      "required": false
+    },
+    {
+      "name": "closed_inherited_fds",
+      "declared": "unknown",
+      "observed": "not_tested",
+      "required": false
+    },
+    {
+      "name": "read_scope_enforced",
+      "declared": "unknown",
+      "observed": "not_tested",
+      "required": false
+    },
+    {
+      "name": "write_scope_enforced",
+      "declared": "unknown",
+      "observed": "not_tested",
+      "required": false
+    },
+    {
+      "name": "full_tree_cancel_verified",
+      "declared": "unknown",
+      "observed": "not_tested",
+      "required": false
+    },
+    {
+      "name": "offline_transition_revokes_connections",
+      "declared": "unknown",
+      "observed": "not_tested",
+      "required": false
+    },
+    {
+      "name": "artifact_export_no_follow",
+      "declared": "unknown",
+      "observed": "not_tested",
+      "required": false
+    },
+    {
+      "name": "runner_observed_evidence",
+      "declared": "unknown",
+      "observed": "not_tested",
+      "required": false
+    },
+    {
+      "name": "native_darwin_execution",
+      "declared": "unknown",
+      "observed": "not_tested",
+      "required": false
+    },
+    {
+      "name": "immutable_input_snapshot",
+      "declared": "unknown",
+      "observed": "not_tested",
+      "required": false
+    },
+    {
+      "name": "identified_questions",
+      "declared": "unknown",
+      "observed": "not_tested",
+      "required": false
+    }
+  ],
+  "qualification": {
+    "state": "not_run",
+    "evidence_level": "documentation",
+    "run_refs": []
+  },
+  "limits": [
+    "Unqualified. No live receipt exists for this route; fixture runs prove the receipt writer, not the route."
+  ],
+  "route": {
+    "route_id": "chatgpt-dots",
+    "product_surface": "ChatGPT Dots, hosted connector",
+    "role": "worker",
+    "client_version": null,
+    "client_source_pin": null,
+    "transport": "MCP over HTTPS, hosted ChatGPT connector",
+    "mcp_revision": null,
+    "feature_flags": [],
+    "auth_mode": "unknown: recorded by the wave",
+    "adapter_version": "mcp",
+    "activation_claimed": false,
+    "activation_mechanism": null,
+    "activation_target": null,
+    "input_stop_recovery": {
+      "input": "worker pulls current grant and exact work input from the bridge; a keyed interaction carries each question",
+      "stop": "cancel or pause at the bridge; the worker sees it on its next call",
+      "recovery": "finish and retry are idempotent on the claim; a restarted bridge keeps the claim"
+    },
+    "required_scenarios": [
+      "submit",
+      "end_turn",
+      "recover",
+      "clarification",
+      "restart_recovery"
+    ],
+    "pairing": [
+      "claude-code-terminal",
+      "codex-lane"
+    ],
+    "worker_name": "dot",
+    "serving_release_id": null,
+    "outcomes": {
+      "source": "not_run",
+      "fixture": "not_run",
+      "live": "not_run"
+    },
+    "unresolved_assumptions": [
+      "Hosted client version and negotiated MCP revision are not recorded: the connector does not report them. Record what the wave observes.",
+      "Optional matched wake: not claimed. Decide whether the route claims activation; if so set activation_claimed, name the mechanism and target, and add the activation receipt before qualifying."
+    ]
+  },
+  "receipts": []
+}

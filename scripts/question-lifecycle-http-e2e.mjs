@@ -49,7 +49,7 @@ try {
   await adapter.control({op:'advance',to:100});
   const next=(await adapter.mcp('W2','claim',{request_id:stale.id,claimant:'W2',acquisition_id:'second',lease_ms:100})).value;assert.equal(next.epoch,2);
   const regrantBefore=noMutation(stale.id);result=await tool('W2','consume_answer',stale.id,next,{question_id:'Q'});assert.match(result.error,/STALE_EPOCH/);assert.equal(noMutation(stale.id),regrantBefore);
-  const staleBefore=noMutation(stale.id);result=await adapter.admin('POST','/answer',{id:stale.id,question_id:'Q',text:'late'},stale.cap);assert.match(result.error,/STALE_EPOCH/);assert.equal(noMutation(stale.id),staleBefore);
+  const staleBefore=noMutation(stale.id);result=await adapter.admin('POST','/answer',{id:stale.id,question_id:'Q',text:'late'},stale.cap);assert.equal(result.value.disposition,'stale');assert.equal(noMutation(stale.id),staleBefore);
   result=await tool('W1','consume_answer',stale.id,stale.grant,{question_id:'Q'});assert.match(result.error,/invalid claim|claim_superseded/);assert.equal(noMutation(stale.id),staleBefore);
   result=await tool('W2','ask_question',stale.id,next,{question_id:'CURRENT',text:'new question'});assert(result.value);
   await adapter.admin('POST','/answer',{id:stale.id,question_id:'CURRENT',text:'current answer'},stale.cap);
@@ -61,7 +61,7 @@ try {
   await adapter.admin('POST','/answer',{id:cancelled.id,question_id:'Q',text:'answer before cancellation'},cancelled.cap);
   await adapter.admin('POST','/cancel',{id:cancelled.id},cancelled.cap);const cancelBefore=noMutation(cancelled.id);
   result=await tool('W1','consume_answer',cancelled.id,cancelled.grant,{question_id:'Q'});assert.match(result.error,/TERMINAL/);assert.equal(noMutation(cancelled.id),cancelBefore);
-  result=await adapter.admin('POST','/answer',{id:cancelled.id,question_id:'Q',text:'late'},cancelled.cap);assert.match(result.error,/TERMINAL/);assert.equal(noMutation(cancelled.id),cancelBefore);
+  result=await adapter.admin('POST','/answer',{id:cancelled.id,question_id:'Q',text:'late'},cancelled.cap);assert.match(result.error,/ALREADY_ANSWERED/);assert.equal(noMutation(cancelled.id),cancelBefore);
   console.log('PASS cancelled HTTP job cannot receive or consume an answer');
   for(const outcome of ['blocked','failed']) {
     const open=await job('open_'+outcome);await tool('W1','ask_question',open.id,open.grant,{question_id:'Q',text:'missing input'});

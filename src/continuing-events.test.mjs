@@ -62,7 +62,7 @@ test('accepted then unstarted loss is not a start; stale attempts cannot answer'
     assert.equal(feed.events.some(e=>e.kind==='started'),false);
     assert.equal(store.continuingQuestions(job,owner)[0].state,'superseded');
     assert.notEqual(next.claim_id,first.claim_id);
-    assert.throws(()=>store.answerQuestion(job,'ask-one','late'),/earlier grant/);
+    assert.throws(()=>store.answerQuestion(job,'ask-one','late'),/no longer open/);
   }finally{store.db.close();}
 }));
 test('answer and decline share owner and epoch fencing, exact replay and closed records',()=>fixture(file=>{
@@ -72,8 +72,10 @@ test('answer and decline share owner and epoch fencing, exact replay and closed 
     store.submit(payload(job),none,null,owner);
     const grant=store.claim(job,'cli',subject,4);
     const ask=(q,purpose='clarification')=>store.askQuestion(job,grant.claim_id,q,'Inert question?',subject,'dot',null,null,purpose);
-    ask('q-answer');ask('q-decline');ask('q-human','human_decision');
+    // One ordinary clarification is open at a time, so the second is asked after the first is answered.
+    ask('q-answer');ask('q-human','human_decision');
     const ans=store.answerQuestion(job,'q-answer','inert answer');
+    ask('q-decline');
     assert.deepEqual(store.answerQuestion(job,'q-answer','inert answer'),ans);
     assert.throws(()=>store.declineContinuingQuestion(job,'other','q-decline'),/invalid owner capability/);
     assert.throws(()=>store.declineContinuingQuestion(job,owner,'q-human'),/no ordinary clarification/);

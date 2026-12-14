@@ -119,7 +119,14 @@ function normalizePlan(plan) {
       !Array.from(plan.checks).every(id) || new Set(plan.checks).size !== plan.checks.length) {
     return { reason: 'owner_plan_invalid', plan: null, checks: [] };
   }
-  const reference = { id: plan.id, version: plan.version };
+  const minimums = Object.hasOwn(plan,'min_evidence') ? plan.min_evidence : {};
+  if (!minimums || typeof minimums !== 'object' || Array.isArray(minimums) ||
+      Object.entries(minimums).some(([key,value]) =>
+        !plan.checks.includes(key) || !['attested_exit','observed_cases'].includes(value))) {
+    return { reason: 'owner_plan_invalid', plan: null, checks: [] };
+  }
+  const reference = { id: plan.id, version: plan.version,
+    ...(Object.keys(minimums).length ? {min_evidence:{...minimums}} : {}) };
   return {
     reason: plan.checks.length ? null : 'owner_plan_empty',
     plan: reference,
@@ -177,11 +184,17 @@ function verificationFor({ hasCandidate, candidateDigest, plan: suppliedPlan, br
   const missingReason = hasCandidate !== true ? 'candidate_not_recorded' :
     digest(candidateDigest) ? null : 'candidate_identity_not_recorded';
   const rows = missingReason ? new Map() : recordsForPlan(bridgeChecks, plan, checks, candidateDigest);
-  const observed = checks.map(checkId => plannedCheck(checkId, rows.get(checkId) ?? [], missingReason ?? 'bridge_check_missing'));
+  const observed = checks.map(checkId => {
+    const check = plannedCheck(checkId, rows.get(checkId) ?? [], missingReason ?? 'bridge_check_missing');
+    const minimum = plan.min_evidence?.[checkId] ?? 'attested_exit';
+    return check.evidence === 'attested_exit' && minimum === 'observed_cases'
+      ? {...check, evidence_required: minimum, evidence_reason: 'evidence_below_minimum'} : check;
+  });
+  const insufficient = observed.some(check => check.evidence_reason === 'evidence_below_minimum');
   const state = observed.some(check => check.state === 'failed') ? 'failed' :
-    observed.every(check => check.state === 'passed') ? 'passed' : 'not_run';
+    !insufficient && observed.every(check => check.state === 'passed') ? 'passed' : 'not_run';
   const reason = state === 'passed' ? null : state === 'failed' ? 'required_check_failed' :
-    missingReason ?? 'required_checks_not_run';
+    insufficient ? 'evidence_below_minimum' : missingReason ?? 'required_checks_not_run';
   return { state, reason, plan, checks: observed, acceptance: [] };
 }
 

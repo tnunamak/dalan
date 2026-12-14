@@ -22,7 +22,8 @@ import { createBridgeTelemetry } from './bridge-telemetry.mjs';
 import { defaultPath,workspaceRoot,rootWarnings } from './paths.mjs';
 import { readEnv } from './env.mjs';
 import http from 'node:http';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { createWakeGate, inspectClaudeSession } from './wake.mjs';
 import { createBuiltinHttpServer } from './builtin-http.mjs';
 import { createProtocolOwnerWaiters } from './protocol-owner-waiters.mjs';
 import {createProtocolServices} from './protocol-services.mjs';
@@ -31,7 +32,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { randomBytes, randomUUID, createHash, createHmac, timingSafeEqual } from 'node:crypto';
-import { loadWorkers, loadEffectiveOwnerWorkers, hasInstalledDatabase, legacyMarkerPath, seedWorkerRepos, resolveWorker, hasCapability, assertTarget, submitTarget, submitFreshExplicitTarget, ensureWorkerRelationship } from './workers.mjs';
+import { loadWorkers, workerDestinationDeclarations, loadEffectiveOwnerWorkers, hasInstalledDatabase, legacyMarkerPath, seedWorkerRepos, resolveWorker, hasCapability, assertTarget, submitTarget, submitFreshExplicitTarget, ensureWorkerRelationship } from './workers.mjs';
 import {resolveContinuingWorker} from './workers.mjs';
 import { parsePublishGrant } from './publication-authority.mjs';
 import { parseWorkerRuns, parseWorkerSession } from './worker-runs.mjs';
@@ -69,6 +70,7 @@ import { parseExecution, parseRequiredCapabilities, admitHostExecution, admitAda
 import { isFilteredHostRead } from './host-execution-policy.mjs';
 import { describeHostCheckObservations } from './delegated-result-fields.mjs';
 import { settleVerificationWithoutRun } from './delegated-results-store.mjs';
+import { w5AdmissionContribution } from './w5-admission-contribution.mjs';
 import { assignmentInput, loadCapacity, mirrorPath, ownerChecks, hostGitEnv } from './projects.mjs';
 import { createLentEnvironments, LentError } from './lent-env.mjs';
 import { createLentSource, createMirrorProvider } from './lent-source.mjs';
@@ -98,6 +100,7 @@ import { WORKER_QUESTION_GUIDANCE } from './worker-instructions.mjs';
 import { acceptsMcpEventStream } from './mcp-sse.mjs';
 import { decodeMcpRequestBody, sdkHttpExchange, writeSdkHttpExchange, workerHttpResult } from './mcp-sdk-http.mjs';
 import { sdkDiscovery } from './mcp-sdk-discovery.mjs';
+import { witnessRootFor } from './restore-witness.mjs';
 
 export async function main({protocolServiceAdapters,loopbackOnly=false}={}) {
 if(typeof loopbackOnly!=='boolean')throw new Error('loopbackOnly must be boolean');
@@ -177,6 +180,16 @@ function currentRepoPolicy() {
   return loadWorkers(workersFile,{builtin:builtinMode,auditGrants:true,
     builtinConnectionIds:worker=>as.store.liveConnectionIds(worker)});
 }
+// Only the private owner socket returns the config declarations, without
+// auditing repository grants, resolving connection identities or changing settings.
+function ownerWorkerDestinations() {
+  try {
+    const profile=loadWorkers(workersFile,{builtin:builtinMode});
+    if(!legacyProfile&&profile.legacy) return {worker_destinations_state:'unavailable'};
+    // Declarations come from the owner's worker config; the bridge never checks them, so every consumer gets the label.
+    return {worker_destinations:workerDestinationDeclarations(profile),worker_destinations_state:'declared_not_verified'};
+  } catch { return {worker_destinations_state:'unavailable'}; }
+}
 // Owner-only log line: keep nested causes, but bound the size and never run a custom inspect hook from a loaded error.
 const CONFIG_ERROR_INSPECT={depth:6,maxStringLength:8192,maxArrayLength:50,breakLength:Infinity,customInspect:false};
 const existingInstall=hasInstalledDatabase(path.join(dataDir,'bridge.db'));
@@ -198,7 +211,7 @@ const store = new Store(path.join(dataDir, 'bridge.db'),{
   onConfigError:error=>log({kind:'destination_configuration_error',reason:inspect(error,CONFIG_ERROR_INSPECT)}),
   workers,destinationProfile:currentRepoPolicy,admitClaimCapabilities:admitWorkerAdapter,allowedDotSubjects:externalOauth?externalOauth.OAUTH_ALLOWED_SUBJECTS.split(','):['local-principal'],
   limits:redeliveryLimits,admissionOpen:()=>!quiescing(),repositoryReady:pinOffers.verify,repositoryOfferReady:pinOffers.ready,batchWorkerWakes:batchClaimProfile,
-  readOwnerVerificationConfig:ownerChecks,
+  readOwnerVerificationConfig:ownerChecks,upgradeSnapshot:{configDir,witnessDir:witnessRootFor(home)},
   onVerificationConfigWarning:(request_id,reason)=>log({kind:'optional_verification_plan_unavailable',request_id,reason}),
   ...(process.env.CONFORMANCE_CLOCK_FILE?{elapsedNow:Date.now,bootId:'conformance-clock'}:{}),
   skipExpireMs:(h=>Number.isFinite(h)&&h>0?h*3600000:undefined)(Number(readEnv('DALAN_SKIP_EXPIRE_HOURS'))),
@@ -1107,7 +1120,14 @@ store.onSessionLost=(requestId,receiptId)=>{
     cleanupFinishedWorkspace(requestId);
   } catch(error) { log({kind:'session_lost_followup_failed',request_id:requestId,reason:error.message}); }
 };
-const destinations=createDestinations({store,ackLedger,notify:notifyAttachedWaiter,log,crashAt,exit:code=>process.exit(code)});
+// Wake on result: a finished job resumes the Claude Code session that asked for it, once its process has exited. The runner is
+// `dalan resume-run`; the owner's switch and caps live in wake.json and are read on every check, so no restart is needed.
+const resumeRunner=fileURLToPath(new URL('../bin/dalan.mjs',import.meta.url));
+const destinations=createDestinations({store,ackLedger,notify:notifyAttachedWaiter,log,crashAt,exit:code=>process.exit(code),
+  resumeBridgeHome:dataDir,
+  resumeCommands:{claude:[process.execPath,resumeRunner,'resume-run','claude','{session_id}','{effect_id}','{prompt}']},
+  inspectResumeSession:async({harness,sessionId,bridgeHome})=>harness==='claude'?{harness,sessionId,bridgeHome,...inspectClaudeSession({dataDir,sessionId})}:null,
+  wakeGate:createWakeGate({dataDir,configDir,get:id=>store.get(id)})});
 // Each worker notification has one durable delivery owner. Extra HTTP waits
 // observe the same terminal row without competing to settle that delivery.
 const terminalWaiters=new Map();
@@ -2544,7 +2564,8 @@ const adminServer=http.createServer(async(req,res)=>{
       if(body.subagent_id!==undefined&&Object.hasOwn(body.assignment,'protocol')) throw ownerAccessError('subagent_unavailable');
       const subagentGrant=store.checkSubagentSubmission(body.assignment.request_id,owner,subagentOptions,
         [follows?.prior_id,revises?.prior_id,supersedes?.target_id]);
-      const privateOwnerProse=delivery.mode==='none'&&subagentGrant!==null&&req.headers['x-owner-capability']===owner;
+      const quietRoute=delivery.mode==='none'||delivery.mode==='resume'; // a wake only reaches the owner's own session
+      const privateOwnerProse=quietRoute&&subagentGrant!==null&&req.headers['x-owner-capability']===owner;
       requireSupportedAssignmentVersion(body.assignment);
       let payload=renderAssignment(body.assignment);
       if(!payload||!payload.brief||!Array.isArray(payload.inputs)||typeof payload.expected_output!=='string'||typeof payload.execution_scope!=='string') {
@@ -2560,7 +2581,7 @@ const adminServer=http.createServer(async(req,res)=>{
       const explicitExecution=body.execution===undefined?null:parseExecution(body.execution);
       const requiredCapabilities=parseRequiredCapabilities(body.required_capabilities);
       const jobExecution=explicitExecution??workers.defaultExecution;
-      const quietOffer=delivery.mode==='none'&&body.review!==true&&body.allow_main!==true&&body.sensitive_scope_override===undefined;
+      const quietOffer=quietRoute&&body.review!==true&&body.allow_main!==true&&body.sensitive_scope_override===undefined;
       // Implementation work that names no worker goes only to workers the owner marked auto_implementation.
       const autoImplementation=quietOffer&&payload.execution_scope==='implementation';
       const autoAllowed=quietOffer&&(payload.execution_scope==='read-only'&&jobExecution==='none'||autoImplementation);
@@ -2804,7 +2825,8 @@ const adminServer=http.createServer(async(req,res)=>{
       const stored=result.duplicate?JSON.parse(store.db.prepare('SELECT payload FROM assignments WHERE request_id=?').get(payload.request_id).payload):payload;
       if(stored.scope_excluded?.length&&!result.duplicate) log({kind:'scope_excluded',request_id:payload.request_id,excluded:stored.scope_excluded});
       const observedAdmission=result.admission??store.admissionForQueuedRequest(payload.request_id)??admission();
-      return json(res,200,{...result,...store.continuingAttribution(payload.request_id),admission:observedAdmission,execution:store.db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(payload.request_id).execution,...repositoryReadScope(stored),...(stored.scope_excluded?.length?{scope_excluded:stored.scope_excluded,scope_paths:stored.scope_paths}:{}),...(readiness?{check_readiness:readiness}:{}),...(submissionWarnings.length?{submission_warnings:submissionWarnings}:{})});
+      const storedExecution=store.db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(payload.request_id).execution;
+      return json(res,200,{...result,...store.continuingAttribution(payload.request_id),admission:{...observedAdmission,w5:w5AdmissionContribution(stored,(()=>{try{return store.readOwnerVerificationConfig();}catch{return null;}})(),storedExecution)},execution:storedExecution,...repositoryReadScope(stored),...(stored.scope_excluded?.length?{scope_excluded:stored.scope_excluded,scope_paths:stored.scope_paths}:{}),...(readiness?{check_readiness:readiness}:{}),...(submissionWarnings.length?{submission_warnings:submissionWarnings}:{})});
     }
     if(url.pathname==='/admission'&&req.method==='GET') { const requestId=id(url.searchParams.get('id'));const row=store.db.prepare('SELECT cancelled_reason FROM assignments WHERE request_id=?').get(requestId)??store.pullQueue.row(requestId); return json(res,200,{exists:!!row,...(row?.cancelled_reason==='expired'?{cancelled_reason:'expired'}:{})}); }
     if(req.method==='GET'&&(url.pathname==='/continuing/events'||url.pathname==='/continuing/questions')) {
@@ -2997,7 +3019,7 @@ const adminServer=http.createServer(async(req,res)=>{
         if(action==='revoke') { toolRegistry.revoke(body.name,body.worker); return json(res,200,{name:body.name,worker:body.worker,granted:false}); }
       } catch(error) { if(error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
     }
-    if(url.pathname==='/status') return json(res,200,{worker_pull_offers:ownerOfferStatus(),owner_alert_channel:ownerNotices.status().channel,owner_attention:ownerNotices.status(),owner_features:{continuing_subagents:1,active_correction:1},worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : workers.workers.size === 1 ? [...workers.workers.keys()][0] : null,...store.status({limits:redeliveryLimits,capacity:claimCapacity}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,supported_assignment_versions:[...SUPPORTED_ASSIGNMENT_VERSIONS],owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null});
+    if(url.pathname==='/status') return json(res,200,{...ownerWorkerDestinations(),worker_pull_offers:ownerOfferStatus(),owner_alert_channel:ownerNotices.status().channel,owner_attention:ownerNotices.status(),owner_features:{continuing_subagents:1,active_correction:1},worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : workers.workers.size === 1 ? [...workers.workers.keys()][0] : null,...store.status({limits:redeliveryLimits,capacity:claimCapacity}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,supported_assignment_versions:[...SUPPORTED_ASSIGNMENT_VERSIONS],owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null});
     if(metricsRead) {
       if(process.env.DALAN_METRICS_DISABLED==='1')return json(res,503,{error:'metrics_disabled',
         reason:'The owner turned metrics off on this bridge because computing them stops it from serving workers. Unset DALAN_METRICS_DISABLED to turn them on again.'});
@@ -3054,8 +3076,17 @@ const adminServer=http.createServer(async(req,res)=>{
       return json(res,200,store.integrated(id(body.id),body.reason===undefined||body.reason===null?null:str(body.reason,'reason',512)));
     }
     if(url.pathname==='/note'&&req.method==='POST') { const requestId=id(body.id); adminOwner(req,requestId); return json(res,200,store.note(requestId,body.text)); }
-    if(url.pathname==='/answer'&&req.method==='POST') { const requestId=id(body.id); adminOwner(req,requestId);const questionId=str(body.question_id,'question_id',128); requireOperatorForHumanQuestion(req,requestId,questionId);return json(res,200,{...store.answerQuestion(requestId,questionId,str(body.text,'text',4096),{key:body.command_key,revision:body.expected_revision},req.headers['x-owner-capability']),...store.continuingAttribution(requestId)}); }
-    if(url.pathname==='/questions'&&req.method==='GET') { const requestId=id(url.searchParams.get('id'));adminOwner(req,requestId);return json(res,200,{request_id:requestId,questions:store.questions(requestId),...store.continuingAttribution(requestId)}); }
+    if(url.pathname==='/answer'&&req.method==='POST') {
+      const requestId=id(body.id); adminOwner(req,requestId);
+      const questionId=str(body.question_id,'question_id',128); requireOperatorForHumanQuestion(req,requestId,questionId);
+      const result=store.answerQuestion(requestId,questionId,str(body.text,'text',4096),
+        {key:body.command_key,revision:body.expected_revision},req.headers['x-owner-capability']);
+      // A conflict is an already committed receipt, not a Store exception that would roll it back.
+      const conflict=result.disposition==='conflict';
+      return json(res,conflict?409:200,{...result,...(conflict?{code:'answer_conflict',error:'answer_conflict: the same command key recorded a different answer'}:{}),
+        ...store.continuingAttribution(requestId)});
+    }
+    if(url.pathname==='/questions'&&req.method==='GET') { const requestId=id(url.searchParams.get('id'));adminOwner(req,requestId);return json(res,200,{request_id:requestId,questions:store.ownerQuestions(requestId),...store.continuingAttribution(requestId)}); }
     if(url.pathname==='/tell'&&req.method==='POST') {
       const text=str(body.text,'text',4096);
       if(body.request_id!==undefined) {
@@ -3109,7 +3140,10 @@ const adminServer=http.createServer(async(req,res)=>{
       if(url.pathname==='/connect/clients'&&req.method==='GET') return json(res,200,ops.clients());
       if(url.pathname==='/connect/remove-client'&&req.method==='POST') return json(res,200,ops.removeClient({clientId:body.client_id}));
       if(url.pathname==='/connect/cleanup-self-check'&&req.method==='POST') return json(res,200,ops.cleanupSelfCheckClient(body.client_id));
-      if(url.pathname==='/connect/start'&&req.method==='POST') return json(res,200,ops.start({worker:body.worker,...(body.minutes!==undefined?{minutes:body.minutes}:{})}));
+      if(url.pathname==='/connect/start'&&req.method==='POST') {
+        const pairing=ops.start({worker:body.worker,...(body.minutes!==undefined?{minutes:body.minutes}:{})});
+        return json(res,200,{...pairing,...ownerWorkerDestinations()});
+      }
       if(url.pathname==='/connect/reset'&&req.method==='POST') return json(res,200,ops.reset());
       if(url.pathname==='/connect/stop'&&req.method==='POST') return json(res,200,ops.stop());
       if(url.pathname==='/connect/pending'&&req.method==='GET') return json(res,200,ops.pending());
@@ -3254,6 +3288,7 @@ const adminServer=http.createServer(async(req,res)=>{
     if(e.code==='unknown_request')return json(res,404,{code:'unknown_request',error:e.message,request_certainty:'not_sent'});
     if(e.code==='owner_unattributable')return json(res,400,{code:'owner_unattributable',error:e.message,request_certainty:'not_sent'});
     if(e.owner_access_unavailable===true) return json(res,400,publicOwnerDenial());
+    if(e.code==='stale_question')return json(res,400,{code:'stale_question',error:e.message});
     const infrastructure=e.code==='DOT_BRIDGE_INFRASTRUCTURE'||e.code==='ERR_SQLITE_ERROR'||['EIO','ENOSPC','EMFILE','ENFILE','EROFS','ENOENT','EACCES','EPERM'].includes(e.code);
     // Every refusal of a submit carries typed reasons and a verdict, whichever check threw (the compiler or an earlier request check).
     const reasons=!infrastructure&&rejected?(e.reasons??reasonsFromError(e).map(({verdict,retry,blocking,...r})=>r)):null;

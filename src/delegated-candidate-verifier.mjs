@@ -32,6 +32,7 @@ export async function verifyMaterializedCandidate({frozen, candidate, stillPermi
   const planInput = plan == null ? null : {
     id: plan.id,
     version: plan.version,
+    ...(Object.hasOwn(plan,'min_evidence') ? {min_evidence:plan.min_evidence} : {}),
     checks: Array.isArray(plan.checks) ? [...plan.checks] : plan.checks
   };
   const basic = { legacyOutcome: 'completed', hasCandidate: Boolean(candidate), candidateDigest: candidate?.tree_digest };

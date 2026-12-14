@@ -41,6 +41,8 @@ git checkout --quiet --detach "$sha"
 [[ -z "$(git status --porcelain)" ]] || { echo 'checkout is not clean' >&2; exit 1; }
 node --input-type=module -e 'import fs from "node:fs"; const p=JSON.parse(fs.readFileSync("package.json")); if(p.name!==process.argv[1]||p.version!==process.argv[2])process.exit(1)' "$pkg" "$version"
 echo "ref $ref -> $sha"
+# Release notes may not call a client route supported or qualified without its receipts (qualification/routes).
+node scripts/check-release-route-claims.mjs
 if ! $dry && npm view "$pkg@$version" version >/dev/null 2>&1; then
   echo "$pkg@$version is already on npm" >&2; exit 1
 fi

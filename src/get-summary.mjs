@@ -53,8 +53,10 @@ function checkEvidenceLines(verification) {
   const evidence = verification.evidence === 'attested_exit' && ran < verification.checks.length
     ? `attested exit only, for the ${ran} of ${verification.checks.length} checks that ran (no test cases were observed)`
     : EVIDENCE_WORDS[verification.evidence] ?? EVIDENCE_WORDS.none;
-  return [`Verification: ${verification.state}${verification.reason ? ` (${verification.reason})` : ''}. Evidence: ${evidence}.`,
-    ...verification.checks.map(check => `  ${check.check_id}: ${checkWords(check)}; evidence ${check.evidence ?? 'none'}`)];
+  const reason = verification.reason === 'evidence_below_minimum'
+    ? 'the owner requires independently observed test cases' : verification.reason;
+  return [`Verification: ${verification.state}${reason ? ` (${reason})` : ''}. Evidence: ${evidence}.`,
+    ...verification.checks.map(check => `  ${check.check_id}: ${checkWords(check)}; evidence ${check.evidence ?? 'none'}${check.evidence_required === 'observed_cases' ? '; independently observed test cases required' : ''}`)];
 }
 
 function partialPatch(job) {

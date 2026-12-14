@@ -82,7 +82,7 @@ function runOwnerCommand(argv,args) {
 
 // The exact host supplies the binding inspector and authorized wrapper. No implicit harness is supported.
 export function createResumeDestination({store,ackLedger,resumeBridgeHome,resumeCommands,
-  inspectResumeSession,runResume,notify=()=>{},now=Date.now}={}) {
+  inspectResumeSession,runResume,wakeGate,notify=()=>{},now=Date.now}={}) {
   const commands=new Map(Object.entries(resumeCommands??{}).filter(([name,argv])=>
     /^[a-z][a-z0-9-]{0,31}$/.test(name)&&validCommand(argv)).map(([name,argv])=>[name,[...argv]]));
   const runner=runResume??(args=>runOwnerCommand(resumeArgv(commands.get(args.harness),args),args));
@@ -107,6 +107,9 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
     if(!bound.ok) return bound;
     const {saved}=bound;
     if(!commands.has(saved.harness)) return held('resume command not configured');
+    // The owner's switch, the attention caps and the one-effect permit. A taken permit ends the wake; the inbox keeps the result.
+    const gate=wakeGate?.check(row);
+    if(gate&&!gate.ok) return gate.retire?{...held(gate.reason),retire:true}:held(gate.reason);
     if(typeof inspectResumeSession!=='function') return held('resume session verification unavailable');
     let target;
     try { target=await inspectResumeSession({harness:saved.harness,sessionId:saved.session_id,bridgeHome:saved.bridge_home}); }
@@ -114,8 +117,9 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
     if(!target) return held('resume session verification unavailable');
     if(target.harness!==saved.harness||target.sessionId!==saved.session_id||target.bridgeHome!==saved.bridge_home)
       return held('resume binding changed');
-    if(target.state==='unknown'||target.state==='deleted') return {...held(`resume session ${target.state}`),retire:true};
-    if(target.state!=='active') return held('resume session not ready');
+    // Only a session positively known to be deleted ends the wake. Unknown or still running stays pending.
+    if(target.state==='deleted') return {...held('resume session deleted'),retire:true};
+    if(target.state!=='active') return held(target.state==='unknown'?'resume session unknown':'resume session not ready');
     if(!time(target.createdAt)) return held('resume generation unavailable');
     return target.createdAt>saved.offered_at?held('resume binding changed'):{...bound,createdAt:target.createdAt};
   }
@@ -172,12 +176,16 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
         if(ledger.has(ack)) return answer('delivered','recovered from durable resume acknowledgment');
         if(ledger.has(attempt)) return uncertain(false);
 
+        const claimed=wakeGate?.claim(current,item);
+        if(claimed&&!claimed.ok) return hold(item,claimed.reason);
+
         // Fence the non-idempotent side effect before invoking the runner. A crash anywhere after
         // writing the marker can lose a wake, but it must not wake a session a second time blindly.
         ledger.record(attempt);
         if(!ledger.has(attempt)) return uncertain(false);
         sendStarted=true;
         const result=await runner({harness:latest.saved.harness,sessionId:latest.saved.session_id,prompt,effectId:effectFor(item)});
+        wakeGate?.done?.(effectFor(item),result?.state==='delivered'?'delivered':'uncertain');
         if(result?.state!=='delivered') return uncertain(true);
         ledger.record(ack);
         return ledger.has(ack)?answer('delivered','',true):uncertain(true);

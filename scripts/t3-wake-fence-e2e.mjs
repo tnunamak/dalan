@@ -17,6 +17,7 @@ import { reservedPort } from '../src/test-support/port.mjs';
 import { dispatchT3Result, resultDeliveryIds } from '../src/t3-transport.mjs';
 import { classifyThread } from '../src/t3.mjs';
 import { r4ThreadStates } from './fixtures/t3-r4-thread-states.mjs';
+import { emitFixtureEvidence } from './lib/fixture-evidence.mjs';
 
 const repo = resolve(new URL('..', import.meta.url).pathname);
 const tempRoot = join(os.homedir(), '.tmp');
@@ -348,6 +349,9 @@ if(sub==='inspect'||sub==='read') {
   assert(questionNotice(blind) && questionNotice(blind).state !== 'delivered' && tickets === ticketsBlind && (await transcript()).length === linesBlind, 'an unobservable parent was woken or reported delivered');
   log('F23: an unreadable parent is never woken and never reported delivered');
 
+  // Route-wave evidence (dry run): the request ids this fixture used for each packet scenario.
+  emitFixtureEvidence({ fixture: 'scripts/t3-wake-fence-e2e.mjs', dbFile, scenarios: { submit: first, end_turn: first, recover: parked, clarification: first, restart_recovery: lost } });
+
   // 7. Migration: the column is nullable and idempotent. A database without it gains it and reads NULL.
   await stop();
   const raw = new DatabaseSync(dbFile);
@@ -363,7 +367,7 @@ if(sub==='inspect'||sub==='read') {
     // The Store keeps the string as given and never parses it: text that is not JSON reads back unchanged.
     reopened.db.prepare('UPDATE assignments SET parent_generation=? WHERE request_id=?').run('opaque, not json', first);
     assert(reopened.get(first).parent_generation === 'opaque, not json', 'the Store changed or parsed the opaque generation');
-    assert(reopened.db.prepare('PRAGMA user_version').get().user_version === 83, 'schema version is not 83');
+    assert(reopened.db.prepare('PRAGMA user_version').get().user_version === 84, 'schema version is not 84');
   } finally { reopened.db.close(); }
   log('migration 68: both nullable columns added in one step from schema 67, old rows read NULL, then the later steps run and the version is 83');
   t3Fixture.beginPassedTeardown();

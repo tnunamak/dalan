@@ -24,6 +24,7 @@ import { LEGACY_PROFILE, canSee, resolveWorker, destinationDisclosure, destinati
 import { TRUST } from './execution.mjs';
 import { inferWorkerReport, observeTransition } from './failure-type.mjs';
 import { backupBeforeMigration } from './pre-migration-backup.mjs';
+import { ownerKeyRequired, snapshotKey } from './upgrade-snapshot.mjs';
 import { schemaRefusalFix } from './db-backup.mjs';
 import { ownerAccessError, refusalText } from './requester-advice.mjs';
 import { homeOwnerTokens, readOwnerSecret } from './owner-capability.mjs';
@@ -44,6 +45,8 @@ import {migrateLentSnapshotRetention} from './lent-snapshot.mjs';
 import {migrateProtocolOwnerWaiters,materializeProtocolWaiters} from './protocol-owner-waiters.mjs';
 import {bindW2Return,migrateW2ReturnJournal,readW2Admission,readW2Archive,readW2Return,recordW2Lifecycle,w2ReturnIntent} from './w2-return-journal.mjs';
 import {createW2InboxPositions,migrateW2InboxPositions} from './w2-inbox-question.mjs';
+import {migrateW2OwnerPolicy} from './w2-owner-policy.mjs';
+import {migrateW2Installation} from './w2-installation.mjs';
 import {finishProtocol} from './protocol-finish.mjs';
 import {answerProtocolQuestion,cancelProtocolJob} from './protocol-owner-mutations.mjs';
 import {defineProtocolRetentionInTransaction,assertProtocolAvailable as checkProtocolAvailable} from './protocol-retention.mjs';
@@ -103,7 +106,7 @@ function scopePathsOrNull(paths) {
   try { return JSON.parse(paths); } catch { return null; }
 }
 
-export const SUPPORTED_SCHEMA_VERSION = 83;
+export const SUPPORTED_SCHEMA_VERSION = 84;
 const ADMISSION_RESERVATION_MS = 15_000;
 const monotonicMs=()=>Number(process.hrtime.bigint())/1e6;
 function systemBootId() {
@@ -122,6 +125,7 @@ export function validateProtocol(value) {
 }
 
 const questionError=(code,message)=>Object.assign(new Error(`${code}: ${message}`),{code});
+const staleQuestion=()=>Object.assign(new Error('This question is no longer open for answers.'),{code:'stale_question'});
 // A purpose other than clarification marks a question only a human may answer. SQLite cannot change a CHECK in place, so the schema 67 list below is the whole set.
 // A bridge handoff starts with a separate short deadline. Observing or replaying the grant never starts it.
 // A fenced start restores its working lease (worker cap or HANDOFF_WORK_LEASE_MS), the lease
@@ -560,14 +564,22 @@ export class Store {
       this.db.exec('PRAGMA busy_timeout=30000');
       const version = this.db.prepare('PRAGMA user_version').get().user_version;
       if (version > SUPPORTED_SCHEMA_VERSION) throw unsupportedSchemaVersion(version,this.dbPath);
-      // An upgrade of an existing database keeps a consistent pre-upgrade copy first; a new or in-memory one has nothing to keep.
+      // An upgrade of an existing database keeps a consistent pre-upgrade copy first, encrypted to the owner's storage key; a new or in-memory one has nothing to keep.
+      // The storage lock comes first so the key is read (or, for a database old enough to have none, created) before the copy is made.
       const filename=databasePath(file);
-      if (version > 0 && version < SUPPORTED_SCHEMA_VERSION && filename) backupBeforeMigration(this.db,filename,version);
       storage = acquireSubscriptionStorage(file);
       const current = this.db.prepare('PRAGMA user_version').get().user_version;
       if (current > SUPPORTED_SCHEMA_VERSION) throw unsupportedSchemaVersion(current,this.dbPath);
       const hasStorage = !!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='subscription_storage_meta'").get();
-      this.subscriptionCodec = new SubscriptionCodec(storage.key ?? storage.loadKey(current >= 52 || hasStorage));
+      const upgrading = current > 0 && current < SUPPORTED_SCHEMA_VERSION && !!filename;
+      let storageKey;
+      try { storageKey = storage.key ?? storage.loadKey(current >= 52 || hasStorage); }
+      catch (error) { if (upgrading) throw ownerKeyRequired(`${error.message}, so the database was not upgraded.`); throw error; }
+      if (upgrading) {
+        const { configDir, witnessDir } = options.upgradeSnapshot ?? {};
+        backupBeforeMigration(this.db,filename,current,{key:snapshotKey(storageKey),witnessRoot:witnessDir,configRoot:configDir});
+      }
+      this.subscriptionCodec = new SubscriptionCodec(storageKey);
       this.db.exec(`PRAGMA secure_delete=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA recursive_triggers=ON; PRAGMA busy_timeout=5000;
         CREATE TABLE IF NOT EXISTS assignments (request_id TEXT PRIMARY KEY, payload TEXT NOT NULL, payload_hash TEXT NOT NULL, thread_id TEXT NOT NULL, environment_id TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'queued', created_at TEXT NOT NULL, cancelled_at TEXT);
         CREATE TABLE IF NOT EXISTS claims (request_id TEXT PRIMARY KEY REFERENCES assignments(request_id), claimant TEXT NOT NULL, claim_id TEXT NOT NULL UNIQUE, claimed_at TEXT NOT NULL);
@@ -1363,12 +1375,31 @@ export class Store {
       }
       // An added table: an older binary opens it and ignores it.
       if(version<83) { migrateHeldFollowups(this.db); this.db.exec('PRAGMA user_version=83;'); }
+      if(version<84) {
+        if(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='job_questions'").get()) {
+          if(!this.db.prepare("SELECT 1 FROM pragma_table_info('job_questions') WHERE name='answer_digest'").get())
+            this.db.exec('ALTER TABLE job_questions ADD COLUMN answer_digest TEXT');
+          const pending=this.db.prepare('SELECT rowid AS id,answer FROM job_questions WHERE answer IS NOT NULL AND answer_digest IS NULL LIMIT 500');
+          const save=this.db.prepare('UPDATE job_questions SET answer_digest=? WHERE rowid=?');
+          for(let batch;(batch=pending.all()).length;) for(const row of batch) save.run(hash(row.answer),row.id);
+          this.db.exec(`CREATE TRIGGER IF NOT EXISTS job_question_answer_set_once
+            BEFORE UPDATE OF answer,answered_at,answer_digest ON job_questions
+            WHEN (OLD.answer IS NOT NULL AND NEW.answer IS NOT OLD.answer)
+              OR (OLD.answered_at IS NOT NULL AND NEW.answered_at IS NOT OLD.answered_at)
+              OR (OLD.answer_digest IS NOT NULL AND NEW.answer_digest IS NOT OLD.answer_digest)
+              OR (NEW.answer IS NOT NULL AND NEW.answered_at IS NOT NULL AND NEW.answer_digest IS NULL)
+            BEGIN SELECT RAISE(ABORT, 'question answers are set once'); END;`);
+        }
+        this.db.exec('PRAGMA user_version=84;');
+      }
       // Additive registry retention rules also apply to databases already at schema 82.
       // Optional per-grant expiry: NULL keeps a grant open-ended, so existing grants never end.
       if(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tool_grants'").get()&&!this.db.prepare("SELECT 1 FROM pragma_table_info('tool_grants') WHERE name='expires_at'").get()) this.db.exec('ALTER TABLE tool_grants ADD COLUMN expires_at TEXT');
       migrateLentSnapshotRetention(this.db);
       migrateW2ReturnJournal(this.db);
       migrateW2InboxPositions(this.db);
+      migrateW2OwnerPolicy(this.db);
+      migrateW2Installation(this.db);
       migrateRequesterAllowance(this.db);
       guardDelegatedDeliveryStates(this.db);
       // The lifecycle type list grows without a schema step of its own (work_started joined after 72). A table built
@@ -1478,6 +1509,14 @@ export class Store {
           this.db.exec("ALTER TABLE worker_runs ADD COLUMN kind TEXT CHECK(kind IN ('check','source_validation'))");
         if(!this.db.prepare("SELECT 1 FROM pragma_table_info('relationships') WHERE name='publish_grant'").get()) this.db.exec('ALTER TABLE relationships ADD COLUMN publish_grant TEXT');
       }
+      // Ordinary owner answer receipts carry digests only and have no delivery obligation.
+      // Older readers ignore this additive table; no schema-version bump is needed.
+      this.db.exec(`CREATE TABLE IF NOT EXISTS ordinary_question_answer_receipts(
+        request_id TEXT NOT NULL REFERENCES assignments(request_id) ON DELETE CASCADE,
+        question_id TEXT NOT NULL, key_digest TEXT NOT NULL, body_digest TEXT NOT NULL,
+        disposition TEXT NOT NULL CHECK(disposition IN ('answered','stale','conflict')), at TEXT NOT NULL,
+        PRIMARY KEY(request_id,question_id,key_digest,body_digest)
+      );`);
       this.db.exec(`CREATE TABLE IF NOT EXISTS scoped_input_receipts(
         request_id TEXT NOT NULL REFERENCES assignments(request_id) ON DELETE CASCADE,
         epoch INTEGER NOT NULL, sha256 TEXT NOT NULL, worker TEXT NOT NULL, metadata TEXT NOT NULL,
@@ -3823,13 +3862,16 @@ export class Store {
     const link=this.db.prepare('SELECT prior_id AS request_id,input_revision,at FROM job_revisions WHERE request_id=?').get(id),revises=link?{...link}:null;
     const follows=this.db.prepare('SELECT prior_id AS request_id,at FROM job_follows WHERE request_id=?').get(id);
     const authorityRevoked=!!a.cancelled_at||this.isProtocolJob(id)&&a.status==='finished';
+    const questionDeclined=a.status==='claimed'&&claimRow?.state==='active'&&!this.leaseExpired(claimRow)&&
+      !!this.db.prepare(`SELECT 1 FROM continuing_question_declines d JOIN job_questions q USING (request_id,question_id)
+        WHERE q.request_id=? AND q.claim_id=? AND q.epoch=? LIMIT 1`).get(id,claimRow.claim_id,claimRow.epoch);
     const events=this.db.prepare(`SELECT request_id,claim_id,epoch,worker,type,at,outcome,source,actor,reason
       FROM lifecycle_events WHERE request_id=? ORDER BY id`).all(id);
     const timing=summarizeWorkTiming(collectWorkTiming(events),id,a.status);
     const lifecycle_events=events.map(({type,at,actor,reason})=>({type,at,actor,reason,
       ...(report?.delegated_result&&type.startsWith('check_')?{evidence_scope:HOST_CHECK_EVIDENCE_SCOPE}:{})}));
 
-    return {...this.destinationFields(id),...(this.pullQueue.row(id)?{work_order_id:this.pullQueue.row(id).work_order_id,child_request_id:id}:{}),request_id:id,timing,supersedes,superseded_by,revises,...(follows?{follows:{...follows}}:{}),revised_by:this.newerRevision(id),apply:this.applyState(id),target_worker:a.target_worker,assignment:JSON.parse(a.payload),delivery_mode:a.delivery,t3_muted:this.deliveryMuted(id),thread_id:a.thread_id||null,environment_id:a.environment_id||null,parent_generation:a.parent_generation??null,status:a.status,execution:a.execution,required_capabilities:a.required_capabilities?JSON.parse(a.required_capabilities):[],review:!!a.review,created_at:a.created_at,valid_until:a.valid_until??null,valid_until_source:a.valid_until_source??null,expiry_requeues:a.expiry_requeues??0,...this.failureFields(id),cancelled_at:a.cancelled_at,cancelled_reason:a.cancelled_reason??null,cancellation_requested:!!a.cancelled_at,authority_revoked:authorityRevoked,...this.sandboxStop(id,authorityRevoked),claim,progress,lifecycle_events,report:report??null,late_evidence,delivery,...(resultDelivery?{result_delivery:resultDelivery}:{}),watch,owner_notes:this.ownerNoteReceipts(id),...this.workerRunsFor(id),publication_authority:this.publicationAuthority(id),worker_break_notices:this.breakNotices(id),claim_denied:this.claimDenial(id),skipped_by_worker:a.skipped_at?{at:a.skipped_at,listed_count:a.listed_count,passed_over:a.passed_over}:null,decision:this.latestDecision(id),pr_preflights:this.db.prepare("SELECT phase,evidence FROM pr_preflights WHERE request_id=? ORDER BY CASE phase WHEN 'submit' THEN 0 ELSE 1 END").all(id).map(row=>({phase:row.phase,...JSON.parse(row.evidence)}))};
+    return {...this.destinationFields(id),...(this.pullQueue.row(id)?{work_order_id:this.pullQueue.row(id).work_order_id,child_request_id:id}:{}),request_id:id,timing,supersedes,superseded_by,revises,...(follows?{follows:{...follows}}:{}),revised_by:this.newerRevision(id),apply:this.applyState(id),target_worker:a.target_worker,assignment:JSON.parse(a.payload),delivery_mode:a.delivery,t3_muted:this.deliveryMuted(id),thread_id:a.thread_id||null,environment_id:a.environment_id||null,parent_generation:a.parent_generation??null,status:a.status,...(questionDeclined?{blocked_reason:'question_declined'}:{}),execution:a.execution,required_capabilities:a.required_capabilities?JSON.parse(a.required_capabilities):[],review:!!a.review,created_at:a.created_at,valid_until:a.valid_until??null,valid_until_source:a.valid_until_source??null,expiry_requeues:a.expiry_requeues??0,...this.failureFields(id),cancelled_at:a.cancelled_at,cancelled_reason:a.cancelled_reason??null,cancellation_requested:!!a.cancelled_at,authority_revoked:authorityRevoked,...this.sandboxStop(id,authorityRevoked),claim,progress,lifecycle_events,report:report??null,late_evidence,delivery,...(resultDelivery?{result_delivery:resultDelivery}:{}),watch,owner_notes:this.ownerNoteReceipts(id),...this.workerRunsFor(id),publication_authority:this.publicationAuthority(id),worker_break_notices:this.breakNotices(id),claim_denied:this.claimDenial(id),skipped_by_worker:a.skipped_at?{at:a.skipped_at,listed_count:a.listed_count,passed_over:a.passed_over}:null,decision:this.latestDecision(id),pr_preflights:this.db.prepare("SELECT phase,evidence FROM pr_preflights WHERE request_id=? ORDER BY CASE phase WHEN 'submit' THEN 0 ELSE 1 END").all(id).map(row=>({phase:row.phase,...JSON.parse(row.evidence)}))};
   }
   // D9: store the worker's own run receipts in the report transaction.
   recordWorkerRuns(id,claimId,{runs,run_limit}) {
@@ -3913,6 +3955,15 @@ export class Store {
   }
   // A clarification row keeps the shape it had before purposes existed; a row with another purpose shows it.
   questions(id) { this.assertProtocolAvailable(id);return this.db.prepare('SELECT q.*, d.decided_at AS declined_at FROM job_questions q LEFT JOIN continuing_question_declines d USING(request_id,question_id) WHERE q.request_id=? ORDER BY q.rowid').all(id).map(({purpose,declined_at,...row})=>({...row,...(purpose==='clarification'?{}:{purpose}),...(declined_at?{disposition:'declined',decided_at:declined_at}:{})})); }
+  ownerQuestions(id) {
+    const questions=this.questions(id);
+    const latest=this.db.prepare(`SELECT disposition,at FROM ordinary_question_answer_receipts
+      WHERE request_id=? AND question_id=? ORDER BY rowid DESC LIMIT 1`);
+    return questions.map(question=>{
+      const answer_receipt=latest.get(id,question.question_id);
+      return answer_receipt?{...question,answer_receipt:{...answer_receipt}}:question;
+    });
+  }
   continuingQuestions(id,ownerToken) {
     this.owner(id,ownerToken);
     const claim=this.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id);
@@ -3939,6 +3990,9 @@ export class Store {
     const at=this.stamp();
     this.db.prepare('INSERT INTO continuing_question_declines VALUES(?,?,?,?)').run(id,questionId,question.epoch,at);
     continuingEvent(this.db,id,'question_declined',at,claim,'question:decline:'+questionId);
+    // Claimed work has no nonterminal blocked status. Persist the ordinary block event
+    // and leave the exact claimant able to read the decline and file its result.
+    continuingEvent(this.db,id,'blocked',at,claim,'question_declined');
     this.notifyQuestionDecision(id,questionId,claim,true);
     return {request_id:id,question_id:questionId,disposition:'declined',at};
   }); }
@@ -3950,18 +4004,64 @@ export class Store {
     // The purpose joins the stored command only when it is not the default, so a clarification keeps its pre-existing receipt identity.
     return this.progress(id,claimId,`QUESTION: ${text}`,subject,false,worker,{questionId,text,...(purpose==='clarification'?{}:{purpose})},ctx,connectionId);
   }
-  assertQuestionGrant(id,question) {
+  assertQuestionGrant(id,question,{minimalAnswerError=false}={}) {
     const claim=this.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id);
-    if(!claim||claim.state!=='active'||claim.claim_id!==question.claim_id||claim.epoch!==question.epoch) throw questionError('STALE_EPOCH','question belongs to an earlier grant. Ask the worker to claim or continue this assignment and ask a new question with a new ID; then answer that new question.');
+    if(!claim||claim.state!=='active'||claim.claim_id!==question.claim_id||claim.epoch!==question.epoch) {
+      if(minimalAnswerError) throw staleQuestion();
+      throw questionError('STALE_EPOCH','question belongs to an earlier grant. Ask the worker to claim or continue this assignment and ask a new question with a new ID; then answer that new question.');
+    }
     try { return this.assertClaim(id,question.claim_id,question.subject,question.worker); }
     catch(error) {
       let refusal;try{refusal=JSON.parse(error.message);}catch{throw error;}
       if(refusal.error!=='lease_expired') throw error;
+      if(minimalAnswerError) throw staleQuestion();
       throw new Error(JSON.stringify({...refusal,message:`The lease for question ${question.question_id} on ${id} expired. Ask the worker to reclaim this assignment and ask a new question with a new ID; then answer that new question. This unanswered question remains an audit fact and grants no authority.`}));
     }
   }
   answerQuestion(id,questionId,text,ctx=null,ownerToken=null) {
-    return this.isProtocolJob(id)?answerProtocolQuestion(this,id,questionId,text,ownerToken,ctx):this.transaction(()=>this.answerQuestionInTransaction(id,questionId,text,true));
+    if(this.isProtocolJob(id)) return answerProtocolQuestion(this,id,questionId,text,ownerToken,ctx);
+    // The HTTP owner boundary supplies the command envelope (possibly without a key). Retain the
+    // unwrapped Store primitive for internal callers that ask for its existing exception behavior.
+    if(ctx===null) return this.transaction(()=>this.answerQuestionInTransaction(id,questionId,text,true));
+    return this.transaction(()=>this.answerOrdinaryWithReceipt(id,questionId,text,ctx.key));
+  }
+  answerOrdinaryWithReceipt(id,questionId,text,key) {
+    if(!this.db.isTransaction)protocolError('transaction_required');
+    validateQuestion(questionId,text);
+    const keyed=key!==undefined&&key!==null;
+    if(keyed&&(typeof key!=='string'||key.length<1||key.length>512))throw new Error('invalid command_key');
+    const assignment=this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id);
+    if(!assignment)throw new Error('assignment not found');
+    const question=this.db.prepare('SELECT * FROM job_questions WHERE request_id=? AND question_id=?').get(id,questionId);
+    if(!question)throw questionError('NO_QUESTION','question does not exist');
+    const bodyDigest=hash(text);
+    // Unkeyed old clients can repeat an identical body. They cannot collide with any explicit key.
+    const keyDigest=hash(JSON.stringify(keyed?['ordinary-answer-key',key]:['ordinary-answer-unkeyed',bodyDigest]));
+    const values=[id,questionId,keyDigest,bodyDigest];
+    const reply=disposition=>({request_id:id,question_id:questionId,...(disposition==='answered'?{answered:true}:{disposition})});
+    const exact=this.db.prepare(`SELECT disposition FROM ordinary_question_answer_receipts
+      WHERE request_id=? AND question_id=? AND key_digest=? AND body_digest=?`).get(...values);
+    if(exact)return reply(exact.disposition);
+    const record=disposition=>{
+      this.db.prepare(`INSERT INTO ordinary_question_answer_receipts
+        (request_id,question_id,key_digest,body_digest,disposition,at) VALUES(?,?,?,?,?,?)`).run(...values,disposition,this.stamp());
+      return reply(disposition);
+    };
+    // An altered replay cannot update the prior receipt or become a new answer, even after grant loss.
+    if(keyed&&this.db.prepare(`SELECT 1 FROM ordinary_question_answer_receipts
+      WHERE request_id=? AND question_id=? AND key_digest=? LIMIT 1`).get(id,questionId,keyDigest))return record('conflict');
+    const declined=this.db.prepare('SELECT 1 FROM continuing_question_declines WHERE request_id=? AND question_id=?').get(id,questionId);
+    if(declined)throw questionError('ALREADY_ANSWERED','question was declined');
+    if(question.answered_at!==null) {
+      // Existing no-key callers may confirm an exact legacy answer even when the grant is gone.
+      if(!keyed&&question.answer===text)return reply('answered');
+      throw questionError('ALREADY_ANSWERED','question already has an answer');
+    }
+    const claim=this.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id);
+    if(assignment.status!=='claimed'||claim?.state!=='active'||claim.claim_id!==question.claim_id||
+      claim.epoch!==question.epoch||this.leaseExpired(claim))return record('stale');
+    this.answerQuestionInTransaction(id,questionId,text);
+    return record('answered');
   }
   answerQuestionInTransaction(id,questionId,text,allowExactReplay=false) {
     if(!this.db.isTransaction)protocolError('transaction_required');
@@ -3972,16 +4072,17 @@ export class Store {
     const declined=()=>this.db.prepare('SELECT 1 FROM continuing_question_declines WHERE request_id=? AND question_id=?').get(id,questionId);
     // Owner authorization is checked by the caller. A receipt for an exact stored
     // answer does not renew or transfer the worker's consume authority.
-    if(allowExactReplay&&question?.answered_at!=null&&question.answer===text&&!declined()) return {request_id:id,question_id:questionId,answered:true};
+    if(allowExactReplay&&question?.answered_at!=null&&question.answer===text&&!declined()) return {request_id:id,question_id:questionId,answered:true,answer_digest:question.answer_digest};
     if(['finished','cancelled'].includes(assignment.status)) throw questionError('TERMINAL','assignment is terminal');
     if(!question) throw questionError('NO_QUESTION','question does not exist');
-    const claim=this.assertQuestionGrant(id,question);
+    const claim=this.assertQuestionGrant(id,question,{minimalAnswerError:true});
     if(declined())throw questionError('ALREADY_ANSWERED','question was declined');
     if(question.answered_at!==null) throw questionError('ALREADY_ANSWERED','question already has an answer');
-    this.db.prepare('UPDATE job_questions SET answer=?,answered_at=? WHERE request_id=? AND question_id=?').run(text,this.stamp(),id,questionId);
+    const answerDigest=hash(text);
+    this.db.prepare('UPDATE job_questions SET answer=?,answered_at=?,answer_digest=? WHERE request_id=? AND question_id=?').run(text,this.stamp(),answerDigest,id,questionId);
     this.lifecycle(id,'waiting','owner',`question:answer:${questionId}`,claim);
     this.notifyQuestionDecision(id,questionId,claim,false);
-    return {request_id:id,question_id:questionId,answered:true};
+    return {request_id:id,question_id:questionId,answered:true,answer_digest:answerDigest};
   }
   notifyQuestionDecision(id,questionId,claim,declined) {
     this.db.prepare(`UPDATE notifications SET state='suppressed',last_error='structured question answered'
@@ -4032,6 +4133,40 @@ export class Store {
     if(assignment?.status==='cancelled') return true; // Preserve late evidence after cancellation.
     if(this.db.prepare('SELECT 1 FROM job_questions WHERE request_id=? AND claim_id=? AND consumed_at IS NULL').get(id,claimId)) throw questionError('QUESTION_OPEN','consume the current grant\'s outstanding answers before finishing');
     return true;
+  }
+  retireOpenQuestionsInTransaction(id,at) {
+    if(this.isProtocolJob(id)) return;
+    const claim=this.db.prepare("SELECT * FROM claims WHERE request_id=? AND state='active'").get(id);
+    if(!claim||this.leaseExpired(claim)) return;
+    const open=this.db.prepare(`SELECT q.question_id FROM job_questions q
+      LEFT JOIN continuing_question_declines d USING (request_id,question_id)
+      WHERE q.request_id=? AND q.claim_id=? AND q.epoch=? AND q.answered_at IS NULL
+        AND q.consumed_at IS NULL AND d.question_id IS NULL ORDER BY q.rowid`).all(id,claim.claim_id,claim.epoch);
+    for(const {question_id} of open)
+      continuingEvent(this.db,id,'question_retired',at,claim,'question:retire:'+question_id);
+  }
+  assertOrdinaryQuestionBudget(id) {
+    // Each accepted correction or follow-up has one durable predecessor. Count
+    // every issued clarification on that root, even across a sibling or regrant.
+    const roots=this.db.prepare(`WITH RECURSIVE ancestors(id) AS (
+        VALUES(?) UNION
+        SELECT r.prior_id FROM job_revisions r JOIN ancestors a ON r.request_id=a.id UNION
+        SELECT f.prior_id FROM job_follows f JOIN ancestors a ON f.request_id=a.id
+      )
+      SELECT a.id FROM ancestors a
+      WHERE NOT EXISTS (SELECT 1 FROM job_revisions r WHERE r.request_id=a.id)
+        AND NOT EXISTS (SELECT 1 FROM job_follows f WHERE f.request_id=a.id)
+      LIMIT 2`).all(id);
+    if(roots.length!==1) throw questionError('question_chain_unavailable','the clarification chain has no unique root');
+    const issued=this.db.prepare(`WITH RECURSIVE chain(id) AS (
+        VALUES(?) UNION
+        SELECT r.request_id FROM job_revisions r JOIN chain c ON r.prior_id=c.id UNION
+        SELECT f.request_id FROM job_follows f JOIN chain c ON f.prior_id=c.id
+      )
+      SELECT 1 FROM chain c JOIN job_questions q ON q.request_id=c.id
+      WHERE q.purpose='clarification' LIMIT 2`).all(roots[0].id);
+    if(issued.length===2)
+      throw questionError('question_limit_reached','this job chain has already used its two clarifications');
   }
   questionWakeCurrent(row) {
     if(row.kind!=='event'||row.wake_kind!=='owner_note') return true;
@@ -5230,6 +5365,14 @@ export class Store {
         if(old.purpose!==(question.purpose??'clarification')) throw questionError('KEY_CONFLICT','question identity has a different purpose');
         return {recorded:true,question_id:question.questionId,duplicate:true};
       }
+      if(!this.isProtocolJob(id)&&(question.purpose??'clarification')==='clarification')
+        this.assertOrdinaryQuestionBudget(id);
+      if(!this.isProtocolJob(id)&&(question.purpose??'clarification')==='clarification'&&
+        this.db.prepare(`SELECT 1 FROM job_questions q
+          LEFT JOIN continuing_question_declines d USING (request_id,question_id)
+          WHERE q.request_id=? AND q.claim_id=? AND q.epoch=? AND q.purpose='clarification'
+          AND q.answered_at IS NULL AND d.question_id IS NULL LIMIT 1`).get(id,claimId,claim.epoch))
+        throw questionError('QUESTION_OPEN','a clarification is already awaiting an answer');
       this.db.prepare('INSERT INTO job_questions(request_id,question_id,claim_id,epoch,worker,subject,text,asked_at,purpose) VALUES(?,?,?,?,?,?,?,?,?)').run(id,question.questionId,claimId,claim.epoch,worker,subject,question.text,this.stamp(),question.purpose??'clarification');
     }
     const protocol=this.isProtocolJob(id),handoff=claim.acquisition_id?.startsWith(HANDOFF_ACQUISITION_PREFIX)===true;
@@ -5424,6 +5567,7 @@ export class Store {
     // completed means the worker filed its terminal report; acceptance is only ever the owner's accept event.
     this.lifecycle(id,'completed',`worker:${subject}`,`outcome=${outcome}`,claim);
     if(outcome==='blocked') this.lifecycle(id,'blocked',`worker:${subject}`,null,claim);
+    this.retireOpenQuestionsInTransaction(id,iso(recordedAt));
     this.db.prepare("UPDATE assignments SET status='finished' WHERE request_id=?").run(id);
     declareOrdinaryRetentionInTransaction(this,id,recordedAt);
     this.db.prepare("UPDATE watches SET state='suppressed',updated_at=? WHERE request_id=? AND state IN ('armed','fired')").run(this.stamp(),id);
@@ -5529,8 +5673,10 @@ export class Store {
       this.assertNoUncertainDelivery(id);
       const released=this.db.prepare('DELETE FROM admission_reservations WHERE request_id=?').run(id).changes>0;
       if(a.status==='claimed'||released) this.laneFreed();
-      this.db.prepare("UPDATE assignments SET status='cancelled',cancelled_at=?,cancelled_reason=? WHERE request_id=?").run(this.stamp(),reason,id);
-      this.deadlines.closePickup(id,'cancelled',this.stamp());
+      const at=this.stamp();
+      if(a.status==='claimed') this.retireOpenQuestionsInTransaction(id,at);
+      this.db.prepare("UPDATE assignments SET status='cancelled',cancelled_at=?,cancelled_reason=? WHERE request_id=?").run(at,reason,id);
+      this.deadlines.closePickup(id,'cancelled',at);
       if(a.status==='claimed') {
         const worker=this.db.prepare('SELECT worker FROM claims WHERE request_id=?').get(id)?.worker;
         if(worker)this.updatePickupClock(worker);

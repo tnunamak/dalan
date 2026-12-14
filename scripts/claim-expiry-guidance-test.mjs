@@ -23,14 +23,14 @@ try {
   now+=100;
   const before=JSON.stringify(store.questions('expired-question'));
   const answer=refusal(()=>store.answerQuestion('expired-question','Q','too late'));
-  assert.equal(answer.error,'lease_expired');
-  assert.match(answer.message,/Ask the worker to reclaim.*new question with a new ID/);
+  assert.equal(answer.error,'stale_question');
+  assert.equal(answer.message,'This question is no longer open for answers.');
   assert.equal(JSON.stringify(store.questions('expired-question')),before);
   store.sweepStaleLeases();
   const swept=refusal(()=>store.answerQuestion('expired-question','Q','still late'));
-  assert.equal(swept.error,'STALE_EPOCH');assert.match(swept.message,/new question with a new ID/);
+  assert.equal(swept.error,'stale_question');assert.equal(swept.message,'This question is no longer open for answers.');
   store.claim('expired-question','worker','subject',10);
-  assert.match(refusal(()=>store.answerQuestion('expired-question','Q','old epoch')).message,/new question with a new ID/);
+  assert.equal(refusal(()=>store.answerQuestion('expired-question','Q','old epoch')).error,'stale_question');
   assert.equal(JSON.stringify(store.questions('expired-question')),before);
   const cancelled=make('cancelled-and-expired');store.cancel('cancelled-and-expired');now+=100;
   const result=refusal(()=>store.finish('cancelled-and-expired',cancelled.claim_id,'completed','late','late','subject'));

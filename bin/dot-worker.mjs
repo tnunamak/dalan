@@ -767,7 +767,7 @@ async function main() {
       const thread = option('--thread'), requestedDelivery = option('--deliver'), file = option('--file');
       if (thread && requestedDelivery) throw new Error('submit accepts either --thread or --deliver, not both');
       const delivery = requestedDelivery ?? (thread ? `t3:${thread}` : 'none');
-      if (delivery !== 'none' && !/^t3:[A-Za-z0-9._:%-]{8,1024}$/.test(delivery)) throw new Error('invalid delivery; expected none or t3:<thread-id>');
+      if (delivery !== 'none' && !/^t3:[A-Za-z0-9._:%-]{8,1024}$/.test(delivery) && !/^resume:[a-z][a-z0-9-]{0,31}:[A-Za-z0-9._:%-]{8,128}$/.test(delivery)) throw new Error('invalid delivery; expected none, t3:<thread-id> or resume:<harness>:<session-id>');
       const jobFix=(message,...fix)=>Object.assign(new Error(message),{fix});
       const stdin=args.includes('--stdin'), briefGiven=args.includes('--brief'), briefText=option('--brief');
       if (!file && !stdin && !briefGiven) throw jobFix('submit needs a job: pass --file PATH, --stdin or --brief TEXT', `for the first job: ${cli} submit --worker local --execution none --deliver none --file first-job.json`, `first-job.json is in ${FIRST_JOB_URL}`, `or for a text-only question: ${cli} submit --worker local --brief "your question"`);
@@ -1065,6 +1065,7 @@ async function main() {
         break;
       }
       result = await request('/status');
+      result = {...result,wake:(await import('../src/wake-cli.mjs')).wakeStatus({configDir:defaultPath(home,'.config/dot-bridge'),dataDir:root})};
       let recoveryLine='';
       const native=nativeInboxReceipts(producerId());
       if(native.length) {
@@ -1266,6 +1267,17 @@ async function main() {
         result=[result.repo+' at '+result.base_sha, message, ...result.files.map(file=>'  '+file)].join('\n');
         plainOutput=true;
       }
+      break;
+    }
+    case 'wake': {
+      const {wakeCommand}=await import('../src/wake-cli.mjs');
+      result=wakeCommand(args,{configDir:defaultPath(home,'.config/dot-bridge'),dataDir:root});
+      if(!json&&args[0]!=='record') { result=result.enabled?'wake on result: on. A finished job resumes the Claude Code session that asked for it.':'wake on result: off.'; plainOutput=true; }
+      break;
+    }
+    case 'resume-run': {
+      const {resumeRun}=await import('../src/wake-cli.mjs');
+      result=await resumeRun(args.filter(a=>a!=='--json'),{dataDir:root});
       break;
     }
     case 'apply': {

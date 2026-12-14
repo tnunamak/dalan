@@ -1,0 +1,70 @@
+// `dalan wake` (the owner's switch, and the SessionStart hook's record) and `dalan resume-run` (the runner the bridge starts).
+import fs from 'node:fs';
+import { spawn } from 'node:child_process';
+import { CONTINUATION_UNAVAILABLE, claudeAncestor, continuationPartsLive, continuationUnavailableReason, inspectClaudeSession, lastWake, readWakeConfig, recordSession, setWake } from './wake.mjs';
+
+export function wakeStatus({configDir,dataDir}) {
+  const config=readWakeConfig(configDir);
+  return {enabled:continuationPartsLive()&&config.harnesses.claude?.enabled===true,qualified:continuationPartsLive(),harnesses:config.harnesses,caps:{per_chain:config.caps.chain,per_session:config.caps.binding,
+    per_owner:config.caps.owner,window_hours:config.caps.windowMs/3600000},last:lastWake(dataDir)};
+}
+
+export function wakeCommand(args,{configDir,dataDir,env=process.env}) {
+  const [action,...rest]=args.filter(a=>a!=='--json');
+  const value=flag=>{ const i=rest.indexOf(flag); return i<0?undefined:rest[i+1]; };
+  if(action==='on'||action==='off') {
+    const harness=value('--harness')??'claude';
+    if(action==='on'&&!continuationPartsLive())
+      throw Object.assign(new Error(continuationUnavailableReason),{code:CONTINUATION_UNAVAILABLE,
+        fix:['read results with: dalan inbox --all (each finished job is kept there)','run dalan wake on again after a Dalan release says automatic continuation is available']});
+    setWake(configDir,harness,action==='on');
+    return {...wakeStatus({configDir,dataDir}),harness,changed:action,
+      note:action==='on'?'Each wake is a model turn on your own plan. Results stay in the inbox either way.':'Results stay in the inbox.'};
+  }
+  if(action==='status'&&!rest.length) return wakeStatus({configDir,dataDir});
+  if(action==='record') {
+    // Run by the Claude Code SessionStart hook. Quiet when this is not under Claude Code.
+    const pid=claudeAncestor(dataDir,process.pid,env);
+    if(!pid) return {recorded:false};
+    const record=recordSession(dataDir,{pid,sessionId:value('--session'),transcriptPath:value('--transcript'),cwd:value('--cwd'),
+      configDir:env.CLAUDE_CONFIG_DIR||undefined});
+    return {recorded:true,session_id:record.session_id};
+  }
+  throw new Error('usage: dalan wake on|off [--harness claude] | dalan wake status [--json]');
+}
+
+const text=content=>typeof content==='string'?content:Array.isArray(content)?content.map(part=>part?.text??'').join('\n'):'';
+export const wakeMarker=effectId=>`[dalan wake ${effectId}]`;
+/** True when the transcript, from byte `from`, has a user record carrying the marker. The host-receipt build calls this. */
+export function userRecordWith(file,from,marker) {
+  let buffer;
+  try { const fd=fs.openSync(file,'r'); try { const size=fs.fstatSync(fd).size; buffer=Buffer.alloc(Math.max(0,size-from)); fs.readSync(fd,buffer,0,buffer.length,from); } finally { fs.closeSync(fd); } }
+  catch { return false; }
+  return buffer.toString('utf8').split('\n').some(line=>{
+    try { const row=JSON.parse(line); return row.type==='user'&&text(row.message?.content).includes(marker); } catch { return false; }
+  });
+}
+
+/** Resume the recorded session with the prompt, then print a delivered receipt only when the transcript shows a new user record
+ *  carrying the effect id. Anything else prints nothing and exits non-zero: the bridge records the send as uncertain. */
+export async function resumeRun([harness,sessionId,effectId,prompt],{dataDir,env=process.env,timeoutMs=Math.min(Number(env.DALAN_RESUME_RUN_TIMEOUT_MS)||22000,25000),pollMs=100}) {
+  if(harness!=='claude'||!sessionId||!effectId||!prompt) throw new Error('usage: dalan resume-run claude SESSION_ID EFFECT_ID PROMPT');
+  const target=inspectClaudeSession({dataDir,sessionId});
+  if(target.state!=='active') throw new Error(`session is ${target.state}`);
+  const {cwd,config_dir:configDir,transcript_path:file}=target.record;
+  const from=fs.statSync(file).size, marker=wakeMarker(effectId);
+  let failed=null;
+  const child=spawn('claude',['--resume',sessionId,'-p',`${prompt}\n${marker}`],{detached:true,stdio:'ignore',
+    cwd:cwd&&fs.existsSync(cwd)?cwd:undefined,env:{...env,...(configDir?{CLAUDE_CONFIG_DIR:configDir}:{})}});
+  child.once('error',error=>{ failed=error; });
+  child.once('exit',code=>{ if(code!==0) failed=new Error(`claude exited ${code}`); });
+  const deadline=Date.now()+timeoutMs;
+  try {
+    for(;;) {
+      if(userRecordWith(file,from,marker)) return {state:'delivered',session_id:sessionId,effect_id:effectId};
+      if(failed) throw failed;
+      if(Date.now()>=deadline) throw new Error('the transcript did not show the wake in time');
+      await new Promise(resolve=>setTimeout(resolve,pollMs));
+    }
+  } finally { child.unref(); }
+}

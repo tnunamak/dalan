@@ -145,7 +145,7 @@ export function parseWorkers(value,{builtin=false,builtinConnectionIds}={}) {
   }};
 }
 
-const destinationFields=['operator','provider','data_categories','retention','training','terms'];
+const destinationFields=['operator','provider','data_categories','retention','training','terms','region'];
 function parseDestinationDeclaration(value) {
   object(value,destinationFields);
   const result={};
@@ -158,10 +158,17 @@ function parseDestinationDeclaration(value) {
     } else {
       if(entry!==null&&(typeof entry!=='string'||!entry.trim()||entry.length>2048))
         fail('destination.'+field+' must be null or a nonempty string of at most 2048 characters');
-      result[field]=entry;
+      // An omitted or null region must leave old, approved revisions unchanged.
+      if(field!=='region'||entry!==null) result[field]=entry;
     }
   }
   return result;
+}
+// Read-only owner view. Do not derive declarations from names, connections, or permissions.
+export function workerDestinationDeclarations(profile) {
+  return Object.fromEntries([...profile.workers].map(([worker,config])=>[
+    worker,Object.fromEntries(destinationFields.map(field=>[field,config.destination?.[field]??'undeclared'])),
+  ]));
 }
 // The digest of the connections a worker has now. A retry compares it with the approved snapshot without a full disclosure.
 export function connectionsDigest(profile,worker) {
@@ -190,7 +197,7 @@ export function destinationDisclosure(profile,worker,execution,assignment={}) {
   const revision='sha256:'+createHash('sha256').update(JSON.stringify(identity)).digest('hex');
   const repositories=(assignment.inputs??[]).filter(input=>input?.github_repo!==undefined).map(input=>input.github_repo);
   return {...identity,revision,
-    assurance:{worker:'checked',execution:'checked',...Object.fromEntries(destinationFields.map(field=>[field,identity.declaration[field]===null?'unknown':'declared']))},
+    assurance:{worker:'checked',execution:'checked',...Object.fromEntries(destinationFields.map(field=>[field,identity.declaration[field]==null?'unknown':'declared']))},
     policy:{assurance:'checked',allowed:repositories.every(repo=>profile.allowsRepo(worker,repo)),repositories}};
 }
 export function destinationDifferences(approved,current) {
