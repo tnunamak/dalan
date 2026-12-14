@@ -121,6 +121,7 @@ const restoreTripwires = 'data:text/javascript,' + encodeURIComponent(`
   const NativeDatabase = sqlite.DatabaseSync;
   sqlite.DatabaseSync = class extends NativeDatabase {
     constructor(file, options) {
+      if (process.env.DALAN_TEST_FORBID_RESTORE_OPEN === '1') trip('SQLite before refusing the archive');
       if (file !== path.join(process.argv[2], 'bridge.db') || options?.readOnly !== true) {
         trip('an unexpected or writable SQLite open');
       }
@@ -165,6 +166,35 @@ test('MissingOrStaleWitnessIsArchiveOnly: a successful restore check is not acti
     assert.deepEqual(fs.readFileSync(file), before);
     assert.deepEqual(fs.readdirSync(data), ['bridge.db']);
     assert.deepEqual(fs.readdirSync(config), []);
+  }
+});
+
+test('RestoreCheckRefusesSQLiteSidecarsBeforeOpeningAnyDatabase', t => {
+  const root = makeHome(t), data = path.join(root, 'data'), config = path.join(root, 'config');
+  fs.mkdirSync(data); fs.mkdirSync(config);
+  const database = path.join(data, 'bridge.db');
+  const archive = Buffer.from('inert archive placeholder');
+  const marker = Buffer.from('inert sidecar marker, never interpreted');
+  fs.writeFileSync(database, archive);
+  for (const [dir, name] of [
+    [data, 'bridge.db-wal'],
+    [config, 'as.sqlite-journal'],
+    [config, 'workers-audit-checkpoint.sqlite-shm'],
+  ]) {
+    const sidecar = path.join(dir, name);
+    fs.writeFileSync(sidecar, marker);
+    const child = spawnSync(process.execPath, ['--import', restoreTripwires, restoreCli, data, config], {
+      encoding: 'utf8', env: { HOME: root, NO_COLOR: '1', DALAN_TEST_FORBID_RESTORE_OPEN: '1' }, timeout: 12000,
+    });
+    assert.equal(child.status, 1, child.error?.message ?? child.stderr);
+    assert.equal(child.stdout, '', 'a refused archive must not have a success report');
+    assert.ok(child.stderr.includes('archive-sqlite-sidecar: ' + name + ';'), child.stderr);
+    assert.doesNotMatch(child.stderr, /unexpectedly invoked/);
+    assert.deepEqual(fs.readFileSync(database), archive);
+    assert.deepEqual(fs.readFileSync(sidecar), marker);
+    assert.deepEqual(fs.readdirSync(data).sort(), dir === data ? ['bridge.db', name].sort() : ['bridge.db']);
+    assert.deepEqual(fs.readdirSync(config), dir === config ? [name] : []);
+    fs.rmSync(sidecar);
   }
 });
 
