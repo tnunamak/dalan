@@ -185,6 +185,14 @@ async function dispatchDeadlineAlerts(store,status,send) {
       });
   }
 }
+// The 180 s / 360 s pickup notices recorded by the due scan. One page per episode and stage; a retry reuses the key.
+async function pickupNoticeAlerts(store,send) {
+  for(const episode of store.deadlines.evidence.unsent()) {
+    const published=await send('Dalan attention',`pickup_stall ${episode.stage}: request ${episode.request_id} has been eligible for pickup without a grant: ${episode.reason}. Inspect with dalan status --json.`,
+      `alert:pickup:${episode.pickup_id}:${episode.episode}:${episode.stage}`);
+    if(published)store.deadlines.evidence.markSent(episode,store.stamp());
+  }
+}
 const activeChecks=new WeakMap();
 export function checkAlerts(store,log,ownerAttention) {
   if(activeChecks.has(store)) return activeChecks.get(store);
@@ -212,6 +220,7 @@ async function checkAlertsNow(store,log,ownerAttention) {
   store.db.prepare("UPDATE OR IGNORE alert_episodes SET condition='skipped_by_worker' WHERE condition='skipped_by_dot'").run();
   const status=store.status({limits}),lead=Number(settings.ALERT_LEAD_MS||21600000);
   await dispatchDeadlineAlerts(store,status,send);
+  await pickupNoticeAlerts(store,send);
   const live=status, classes=live.queue_classes, queued=status.counts.find(x=>x.status==='queued')?.count||0;
   const slots=`${live.claimed_outer_count} of ${live.max_claimed_outer_assignments} slots claimed`;
   const expiresAt=status.subscription.expires_at?Date.parse(status.subscription.expires_at):null;

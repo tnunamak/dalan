@@ -629,5 +629,6 @@
   "node --test scripts/partial-coverage-test.mjs",
   "node --test scripts/w2-p2-receipts-test.mjs",
   "node scripts/release-capacity-claims-test.mjs",
-  "node scripts/ordinary-retention-backfill-test.mjs"
+  "node scripts/ordinary-retention-backfill-test.mjs",
+  "node --test src/w1-pickup-notices.test.mjs"
 ]

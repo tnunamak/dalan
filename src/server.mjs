@@ -1922,6 +1922,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       const guidance=workers.workers.get(worker)?.guidance==='resume'?`${baseGuidance} ${resumeNudge(store.resumeIdleMs()||undefined)}`:baseGuidance;
       // Say outright whether a claim would be accepted now: a worker that once saw a pause refusal must not keep listing without claiming.
       const claims_accepted=!quiescing()&&!store.paused();
+      store.recordPickupPoll({worker,freeSlots:a.free_slots});
       if(batchClaimProfile&&a.free_slots!==undefined)
         store.recordOrdinaryRewakeCapacity({worker,subject,connectionId:principal.connection_id,freeLanes:a.free_slots,accepting:claims_accepted});
       // Only reuse the already-computed offer for this worker/subject. Exclude

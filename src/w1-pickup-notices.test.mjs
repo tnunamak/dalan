@@ -1,0 +1,161 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DispatchDeadlines, migrateDispatchDeadlines } from './dispatch-deadlines.mjs';
+import { PICKUP_NOTICE_THRESHOLDS_MS, FRESH_CAPACITY_MS, eligibleWaitMs } from './pickup-evidence.mjs';
+import { checkAlerts } from './alerts.mjs';
+import { Store } from './store.mjs';
+
+const origin=Date.parse('2026-12-14T08:00:00Z'), S=1000, BOUND=3_600_000;
+function fixture(t) {
+  const db=new DatabaseSync(':memory:');
+  t.after(()=>db.close());
+  migrateDispatchDeadlines(db);
+  const d=new DispatchDeadlines(db);
+  let now=origin;
+  const at=()=>new Date(now).toISOString();
+  const state={value:'eligible'};
+  const h={db,d,state,at,advance:ms=>{now+=ms;},
+    wake:(id='job1')=>d.wake({worker:'dot',jobs:[{request_id:id}],capacity:{state:'known',free_lanes:4},wakeId:'w-'+id,at:at(),bound:BOUND}),
+    poll:free=>d.evidence.poll('dot',free,at()),
+    scan:()=>d.evidence.scan(at(),()=>state.value),
+    row:(id='job1')=>db.prepare('SELECT * FROM pickup_deadlines WHERE request_id=? ORDER BY id DESC LIMIT 1').get(id),
+    episodes:()=>db.prepare('SELECT * FROM pickup_notice_episodes ORDER BY stage,episode').all(),
+    A:(id='job1')=>eligibleWaitMs(h.row(id),now),
+    B:(id='job1')=>h.d.evidence.fields(h.row(id),now).confirmed_capacity_ms};
+  return h;
+}
+
+test('A pauses while ineligible and survives reconnect and zero capacity',t=>{
+  const h=fixture(t);
+  h.wake();h.advance(60*S);h.scan();
+  assert.equal(h.A(),60*S);
+  h.state.value='unknown';h.scan();h.advance(600*S);h.scan();
+  assert.equal(h.A(),60*S,'unknown capacity pauses A');
+  h.poll(0);h.advance(100*S);h.scan();
+  assert.equal(h.A(),60*S,'zero capacity pauses and does not reset A');
+  h.state.value='eligible';h.scan();h.advance(30*S);
+  assert.equal(h.A(),90*S,'A resumes where it paused');
+  h.wake(); // a repeated accepted wake is a reconnect: it opens nothing new
+  assert.equal(h.A(),90*S);
+  assert.equal(h.db.prepare('SELECT count(*) n FROM pickup_deadlines').get().n,1);
+});
+
+test('B accrues only with fresh positive capacity while eligible',t=>{
+  const h=fixture(t);
+  h.wake();h.advance(30*S);
+  assert.equal(h.B(),0,'no poll, no confirmed capacity');
+  h.poll(2);h.advance(40*S);h.poll(2);
+  assert.equal(h.B(),40*S);
+  h.advance(20*S);h.poll(0);
+  assert.equal(h.B(),60*S,'zero capacity keeps what was banked');
+  h.advance(50*S);h.poll(0);
+  assert.equal(h.B(),60*S);
+  h.poll(1);h.advance(10*FRESH_CAPACITY_MS/1000*S);h.scan();
+  assert.equal(h.row().stage_state,'stale','a lapsed poll is stale, not eligible');
+  assert.equal(h.B(),60*S+FRESH_CAPACITY_MS,'only the fresh window counts');
+  assert.ok(h.A()>h.B(),'A and B stay distinct');
+});
+
+test('one episode per attempt and stage even when sweep and lazy read both fire; reason enriches the same row',t=>{
+  const h=fixture(t);
+  h.wake();
+  h.advance(PICKUP_NOTICE_THRESHOLDS_MS['180s']-S);h.scan();
+  assert.equal(h.episodes().length,0);
+  h.advance(S);h.scan();h.scan();
+  assert.deepEqual(h.episodes().map(e=>e.stage),['180s']);
+  const before=h.episodes()[0].reason;
+  h.poll(3);h.advance(10*S);h.scan();
+  assert.equal(h.episodes().length,1,'a changed reason is the same row');
+  assert.notEqual(h.episodes()[0].reason,before);
+  for(let i=0;i<4;i++){h.advance(60*S);h.poll(3);h.scan();h.scan();}
+  assert.deepEqual(h.episodes().map(e=>e.stage),['180s','360s']);
+  assert.equal(h.episodes().every(e=>e.audience==='owner'&&e.family==='pickup'),true);
+});
+
+test('blocked-only, full, unknown and held demand claim no pickup miss',t=>{
+  const h=fixture(t);
+  h.wake();
+  for(const state of ['blocked','full','unknown','held','stale']) {
+    h.state.value=state;h.advance(PICKUP_NOTICE_THRESHOLDS_MS['360s']);h.scan();
+  }
+  assert.equal(h.episodes().length,0);
+});
+
+test('a flap does not re-arm; a healthy close then a new stall opens a new episode',t=>{
+  const h=fixture(t);
+  h.wake();h.advance(PICKUP_NOTICE_THRESHOLDS_MS['180s']);h.scan();
+  assert.equal(h.episodes().length,1);
+  for(const state of ['unknown','eligible','full','eligible']) {h.state.value=state;h.scan();h.advance(S);}
+  h.poll(1);h.poll(0);
+  assert.equal(h.episodes().length,1,'flapping, polls and ACKs never open or close an episode');
+  assert.equal(h.episodes()[0].closed_at,null);
+  // The matching grant closes the episode as healthy.
+  h.d.evidence.stage({requestId:'job1'},'granted',h.at());
+  assert.equal(h.episodes()[0].closed_reason,'healthy');
+  assert.equal(h.row().episode_no,2);
+  h.scan();
+  assert.equal(h.episodes().length,1,'no new episode until a new threshold of eligible wait');
+  h.advance(PICKUP_NOTICE_THRESHOLDS_MS['180s']);h.scan();
+  const rows=h.episodes();
+  assert.equal(rows.length,2);
+  assert.deepEqual(rows.map(e=>e.episode),[1,2]);
+});
+
+test('a push ACK is a receipt, never started work; grant and start close with the attempt',t=>{
+  const h=fixture(t);
+  h.wake();
+  assert.equal(h.row().last_stage,'receipt');
+  h.poll(1);
+  assert.equal(h.row().last_stage,'polled');
+  h.wake();
+  assert.notEqual(h.row().last_stage,'started');
+  h.advance(PICKUP_NOTICE_THRESHOLDS_MS['180s']);h.scan();
+  h.d.claim({requestId:'job1',claimId:'c1',worker:'dot',at:h.at(),bound:BOUND,observable:true});
+  assert.equal(h.row().last_stage,'granted');
+  assert.equal(h.episodes()[0].closed_reason,'healthy');
+  h.poll(1);
+  assert.equal(h.row().last_stage,'granted','a later poll never regresses a grant');
+  h.d.started('c1',h.at(),'workspace_work');
+  assert.equal(h.row().last_stage,'started');
+});
+
+test('terminal settlement closes open episodes without a healthy mark',t=>{
+  const h=fixture(t);
+  h.wake();h.advance(PICKUP_NOTICE_THRESHOLDS_MS['180s']);h.scan();
+  h.d.closePickup('job1','cancelled',h.at());
+  assert.equal(h.episodes()[0].closed_reason,'cancelled');
+});
+
+test('Store: the due scan, the lazy owner read and the alert path share one episode',async t=>{
+  const root=mkdtempSync(join(tmpdir(),'dalan-pickup-notice-'));t.after(()=>rmSync(root,{recursive:true,force:true}));
+  let now=origin;
+  const store=new Store(join(root,'bridge.db'),{now:()=>now});t.after(()=>store.db.close());
+  const job={schema_version:1,request_id:'job-wait',brief:'fixture waiting job',inputs:[],expected_output:'fixture'};
+  store.submit(job,{mode:'none'},null,'owner',false,null,'normal',null,job,null,'dot');
+  const at=new Date(now).toISOString();
+  // A pickup deadline for the queued job, as an accepted wake would open it.
+  store.db.prepare(`INSERT INTO pickup_deadlines(request_id,worker,wake_id,capacity_state,opened_at,bound_ms) VALUES(?,?,?,?,?,?)`)
+    .run('job-wait','dot','wake-1','known',at,BOUND);
+  now+=PICKUP_NOTICE_THRESHOLDS_MS['180s']+S;
+  store.deadlineCapacity=()=>({state:'known',free_lanes:2});
+  store.allDeadlineLanesStarted=()=>false;
+  store.sweepDispatchDeadlines();
+  const status=store.status();
+  const item=status.by_worker.dot.pickup.items[0];
+  assert.equal(item.request_id,'job-wait');
+  assert.ok(item.eligible_wait_ms>=PICKUP_NOTICE_THRESHOLDS_MS['180s']);
+  assert.equal(item.confirmed_capacity_ms,0);
+  assert.equal(item.stage_state,'eligible');
+  assert.deepEqual(item.notice_episodes.map(e=>e.stage),['180s']);
+  assert.ok(item.enqueue_age_ms>=item.eligible_wait_ms);
+  assert.equal(store.db.prepare('SELECT count(*) n FROM pickup_notice_episodes').get().n,1);
+  const pages=[];
+  await checkAlerts(store,()=>{},{alert:async(_t,message,key)=>{if(key.startsWith('alert:pickup:'))pages.push({message,key});return true;}});
+  await checkAlerts(store,()=>{},{alert:async(_t,message,key)=>{if(key.startsWith('alert:pickup:'))pages.push({message,key});return true;}});
+  assert.equal(pages.length,1,'the episode pages once');
+  assert.match(pages[0].message,/pickup_stall 180s: request job-wait/);
+});

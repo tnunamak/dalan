@@ -1,5 +1,6 @@
 import {recordSubmitAdmission,setupAdmissionAccuracy} from './admission-accuracy.mjs';
 import { DispatchDeadlines, migrateDispatchDeadlines, pickupAge } from './dispatch-deadlines.mjs';
+import { migratePickupEvidence } from './pickup-evidence.mjs';
 import { assignmentInput } from './assignment-input.mjs';
 import {blockedReportReason,checkBlockedReportReason,checkFinishResult} from './finish-result.mjs';
 import {implementationGuidance,implementationCompletionWarning,repositoryReadJob,REPOSITORY_READ_GUIDANCE,SEALED_PATCH_TURN_BACK,sealedPatchBlockedFinish} from './implementation-patch-guidance.mjs';
@@ -1406,6 +1407,8 @@ export class Store {
       migrateW2OwnerPolicy(this.db);
       migrateW2Installation(this.db);
       migrateRequesterAllowance(this.db);
+      // Additive pickup evidence columns and notice episodes; an older binary ignores them.
+      migratePickupEvidence(this.db);
       guardDelegatedDeliveryStates(this.db);
       // The lifecycle type list grows without a schema step of its own (work_started joined after 72). A table built
       // before a type was added rejects every write of it, so widen it on every open; a current table is left as it is.
@@ -6357,7 +6360,31 @@ export class Store {
     const eligible=this.deadlineEligibility();
     this.deadlines.sweep(this.stamp(),{pickupClosure:row=>this.pickupDeadlineClosure(row,eligible),
       claimStillActive:row=>this.deadlineClaimActive(row),allLanesStarted:worker=>this.allDeadlineLanesStarted(worker)});
+    this.scanPickupNotices();
   }); }
+  // Why a waiting job's pickup clock is or is not running now. Only 'eligible' can count toward a pickup notice.
+  pickupStageState(row,capacityOf) {
+    const capacity=capacityOf(row.worker);
+    if(capacity.state!=='known') return 'unknown';
+    if(!(capacity.free_lanes>0)) return this.allDeadlineLanesStarted(row.worker)?'held':'full';
+    return 'eligible';
+  }
+  // Bounded due scan for the 180 s / 360 s pickup notices. It records notice intents only; it never moves work.
+  scanPickupNotices() {
+    if(!this.db.prepare('SELECT 1 FROM pickup_deadlines WHERE closed_at IS NULL LIMIT 1').get())return;
+    this.inTransaction(()=>{
+      const capacities=new Map();
+      const capacityOf=worker=>{ if(!capacities.has(worker))capacities.set(worker,this.deadlineCapacity(worker)); return capacities.get(worker); };
+      this.deadlines.evidence.scan(this.stamp(),row=>this.pickupStageState(row,capacityOf));
+    });
+  }
+  // An authenticated worker poll: records the poll stage and fresh capacity. It must never fail the poll.
+  recordPickupPoll({worker,freeSlots}) {
+    try {
+      if(!this.db.prepare('SELECT 1 FROM pickup_deadlines WHERE worker=? AND closed_at IS NULL LIMIT 1').get(worker))return;
+      this.inTransaction(()=>this.deadlines.evidence.poll(worker,freeSlots,this.stamp()));
+    } catch { /* evidence is observation, never admission */ }
+  }
   dispatchDeadlineSettlementEvidence() { return this.deadlines.settlementEvidence(); }
   dispatchDeadlineRoundCandidates({worker,limit,cutoff}={}) {
     if(!this.deadlines.observeSettlements) return {status:'disabled'};
@@ -6448,6 +6475,8 @@ export class Store {
   status({limits=this.limits,capacity=this.capacity}={}) {
     // Queued counts are live: rows past valid_until are reported as queued_expired, and protocol jobs past retention are
     // left out, never counted as queue, cap or throttle room.
+    // An authorized owner read also runs the due scan, so a notice does not wait for the periodic sweep.
+    try { this.scanPickupNotices(); } catch { /* a read still answers */ }
     const queuedExpired=this.queuedExpired(), queuedExpiredRequeued=this.queuedExpiredRequeued();
     const counts=this.db.prepare(`SELECT status,count(*) count FROM assignments WHERE status<>'queued' OR (${live(this.nowMs())} AND ${noPrClaimBlock('assignments')}) GROUP BY status`).all().filter(x=>x.count>0);
     const sub=this.db.prepare("SELECT * FROM subscriptions WHERE worker='dot' ORDER BY verified_at DESC LIMIT 1").get();
