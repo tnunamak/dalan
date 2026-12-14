@@ -298,8 +298,10 @@ export function createSettlement(store, options = {}) {
       assertIntakeOpen('job');
       const a = db.prepare('SELECT request_id,owner_hash,relationship_id,created_at FROM assignments WHERE request_id=?').get(requestId);
       // A new deadline is stamped on the clock that ends it. The job's record time follows the process's elapsed clock,
-      // which falls behind wall time across a host suspend; a deadline from it would shorten the job by that gap.
-      const due = Math.max(Date.parse(a.created_at), armed ? Math.floor(store.wallClockNow()) : 0) + cfg.horizonMs;
+      // which falls behind wall time across a host suspend; a deadline from it would shorten the job by that gap. The
+      // wall sample is used only when the authority clock verifies it (step/drift envelope, high-water); a sample outside
+      // the envelope refuses the admission as clock_unverified, so a forward wall step never lengthens a deadline.
+      const due = (armed ? clock.admissionWall('admits no new job until it is') : Date.parse(a.created_at)) + cfg.horizonMs;
       if (deadlineGate(due, 'admits no new job until it is')) throw typed('deadline_unverified', `Job ${requestId} would be due before the bridge can record it.`);
       charge(a.relationship_id ?? 'direct');
       return insertEnvelope(a, 'admission', due);

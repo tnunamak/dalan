@@ -114,7 +114,7 @@ export function createSettlementClock(store, { uncertaintyMs, elapsedWitness = t
       // Persisted unverified with a live sample that again fits the anchor: still frozen until the drain records it.
       return { status: row.state, reason: row.state === 'draining' ? 'overdue_draining' : row.reason, L: row.state === 'draining' ? v.L : row.high_water_ms, U: row.state === 'draining' ? v.U : Infinity };
     }
-    return v;
+    return { ...v, wall: s.wall };
   }
 
   // Once per drain round, inside its transaction: record transitions, advance the high-water, return the interval.
@@ -168,14 +168,17 @@ export function createSettlementClock(store, { uncertaintyMs, elapsedWitness = t
 
   // Grant gate for one deadline d. Never accept a new right unless U < d; L >= d means d is reached (equality is past).
   // L < d <= U is an early gate refusal, not expiry.
-  function assertGrant(d, what) {
-    const v = read();
+  function refuseUnverified(v, what) {
     if (v.status !== 'verified') {
       throw Object.assign(new Error(refusalText('clock_unverified', v.status === 'draining'
         ? `The bridge clock was re-verified and overdue jobs are still being ended, so it ${what}. This is an early gate refusal, not expiry; no deadline moved.`
         : `The bridge cannot bound the current time (${v.reason}), so it ${what}. This is an early gate refusal, not expiry; no deadline moved.`)),
       { code: 'clock_unverified', reason: v.reason, gate: 'early_refusal' });
     }
+  }
+  function assertGrant(d, what) {
+    const v = read();
+    refuseUnverified(v, what);
     if (d != null && !(v.U < d)) {
       const reached = v.L >= d;
       if (!reached) { early.count++; early.last = { at: store.stamp(), due_at: new Date(d).toISOString() }; }
@@ -196,8 +199,17 @@ export function createSettlementClock(store, { uncertaintyMs, elapsedWitness = t
     return { title: 'Dalan escalation', message: `Backup escalation: ${what}. Incident ${r.incident_id}, ${when}. ${ack}`, key: `alert:settlement_incident:${r.incident_id}:escalation` };
   }
 
+  // The wall sample a new admission deadline is stamped from (v3:232: authority, not optimistic wall time). It is used
+  // only when it passes the cumulative step/drift envelope against the anchor and the protected high-water; inside the
+  // envelope it absorbs a suspend gap, outside it the admission is refused as clock_unverified.
+  function admissionWall(what) {
+    const v = read();
+    refuseUnverified(v, what);
+    return v.wall;
+  }
+
   return {
-    read, advanceInTransaction, afterRoundInTransaction, assertGrant, openIncidentInTransaction,
+    read, advanceInTransaction, afterRoundInTransaction, assertGrant, admissionWall, openIncidentInTransaction,
     // Operator attestation: re-anchor at the current wall time. Refused below the high-water (no time reset).
     attest(by = 'operator') {
       return store.transaction(() => {

@@ -329,3 +329,26 @@ test('W4-09: a capacity cut keeps every obligation and closes intake until occup
   submit(cut, 'k4');
   cut.db.close();
 });
+
+// v3:232: a new admission deadline is stamped from a wall sample only when the authority clock verifies it.
+test('W4-29: a suspend gap inside the step/drift envelope is admitted with its deadline from the verified wall', () => {
+  const { store, c } = open();
+  assert.equal(store.settlement.drain().status, 'verified');
+  c.wall += 3 * SEC; // a short suspend: wall moved, the monotonic clock did not; inside the 5 s step allowance
+  submit(store, 'after-nap');
+  const created = Date.parse(store.db.prepare("SELECT created_at FROM assignments WHERE request_id='after-nap'").get().created_at);
+  assert.equal(env(store, 'after-nap').due_ms, c.wall + quiet.horizonMs, 'deadline from the verified wall sample');
+  assert.ok(env(store, 'after-nap').due_ms > created + quiet.horizonMs, 'the suspend gap does not shorten the job');
+  store.db.close();
+});
+
+test('W4-29: a forward wall step beyond the envelope refuses the admission and admits nothing', () => {
+  const { store, c } = open();
+  assert.equal(store.settlement.drain().status, 'verified');
+  c.wall += 10 * MIN; // a forward step far outside the envelope
+  const refused = refusal(() => submit(store, 'stepped'));
+  assert.equal(refused?.code, 'clock_unverified');
+  assert.equal(store.db.prepare("SELECT count(*) n FROM assignments WHERE request_id='stepped'").get().n, 0, 'no job');
+  assert.equal(env(store, 'stepped'), undefined, 'no deadline was stamped from the stepped wall');
+  store.db.close();
+});
