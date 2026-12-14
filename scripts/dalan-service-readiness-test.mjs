@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -105,6 +106,66 @@ const json = (home, selected = home) => {
 };
 const report = (installation, reason) => ({
   schema_version: 1, installation, reason, runtime: 'not-checked', managed_readiness: 'unqualified',
+});
+
+
+const restoreCli = fileURLToPath(new URL('../src/restore-check.mjs', import.meta.url));
+const restoreTripwires = 'data:text/javascript,' + encodeURIComponent(`
+  import { syncBuiltinESMExports } from 'node:module';
+  import child from 'node:child_process';
+  import fs from 'node:fs';
+  import net from 'node:net';
+  import path from 'node:path';
+  import sqlite from 'node:sqlite';
+  const trip = name => { throw Error('restore check unexpectedly invoked ' + name); };
+  const NativeDatabase = sqlite.DatabaseSync;
+  sqlite.DatabaseSync = class extends NativeDatabase {
+    constructor(file, options) {
+      if (file !== path.join(process.argv[2], 'bridge.db') || options?.readOnly !== true) {
+        trip('an unexpected or writable SQLite open');
+      }
+      super(file, options);
+    }
+  };
+  for (const operation of ['spawn', 'spawnSync', 'execFile', 'execFileSync']) child[operation] = () => trip(operation);
+  for (const operation of ['appendFileSync', 'writeFileSync', 'mkdirSync', 'renameSync', 'rmSync', 'unlinkSync']) {
+    fs[operation] = () => trip(operation);
+  }
+  net.Socket.prototype.connect = () => trip('network or admin socket');
+  net.Server.prototype.listen = () => trip('network listener');
+  globalThis.fetch = () => trip('fetch');
+  syncBuiltinESMExports();
+`);
+
+test('MissingOrStaleWitnessIsArchiveOnly: a successful restore check is not activation evidence', t => {
+  const root = makeHome(t), data = path.join(root, 'data'), config = path.join(root, 'config');
+  fs.mkdirSync(data); fs.mkdirSync(config);
+  const file = path.join(data, 'bridge.db');
+  const db = new DatabaseSync(file);
+  try {
+    db.exec('PRAGMA user_version=49; CREATE TABLE assignments(request_id TEXT PRIMARY KEY, status TEXT)');
+    db.prepare('INSERT INTO assignments VALUES(?,?)').run('archive_fixture_done', 'finished');
+  } finally { db.close(); }
+  const before = fs.readFileSync(file);
+  for (const args of [[], ['archive_fixture_done']]) {
+    const child = spawnSync(process.execPath, ['--import', restoreTripwires, restoreCli, data, config, ...args],
+      { encoding: 'utf8', env: { HOME: root, NO_COLOR: '1' }, timeout: 12000 });
+    assert.equal(child.status, 0, child.error?.message ?? child.stderr);
+    const result = JSON.parse(child.stdout);
+    assert.equal(result.bridge_db, 'ok');
+    assert.equal(result.schema, 49);
+    assert.deepEqual(result.restore_qualification, {
+      status: 'archive-only',
+      independent_latest_history: 'not-verified',
+      previous_writer_stop: 'not-verified',
+      target_requalification: 'not-verified',
+    });
+    if (args.length) assert.deepEqual(result.request, { request_id: args[0], status: 'finished' });
+    else assert.equal(result.assignments, 1);
+    assert.deepEqual(fs.readFileSync(file), before);
+    assert.deepEqual(fs.readdirSync(data), ['bridge.db']);
+    assert.deepEqual(fs.readdirSync(config), []);
+  }
 });
 
 test('DoctorReadsImmutableProjectionWithoutEffects', t => {
