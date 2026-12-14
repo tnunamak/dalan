@@ -434,6 +434,23 @@ try {
       assert.deepEqual(box.gozar.fake.state.calls, [], '--write-units-only: Gozar is not asked for anything');
       assert.ok(written.units.every(unit => fs.existsSync(path.join(unitDirOf(box), unit))));
     }
+    // A preparation that changes while the fake supervisor check is pending
+    // is not the plan this invocation may confirm or publish.
+    {
+      const box = seamsFor('plan-binding', 'linux'), home = options(box).home;
+      let observedFile;
+      await assert.rejects(installService(options(box), { ...box.seams, waitForSocket: async () => {
+        observedFile = path.join(defaultPath(home, '.config/dot-bridge'), 'service-install.json');
+        const pending = JSON.parse(fs.readFileSync(observedFile, 'utf8'));
+        fs.writeFileSync(observedFile, JSON.stringify({ ...pending, workers: ['changed-fixture-worker'] }));
+        return true;
+      } }), /no longer matches the inspected install plan/, 'InstallDoesNotConfirmChangedReviewedPlan');
+      const preserved = JSON.parse(fs.readFileSync(observedFile, 'utf8'));
+      assert.deepEqual(preserved.workers, ['changed-fixture-worker'], 'the mismatched record is not silently repaired');
+      assert.equal(preserved.install_phase, 'prepared');
+      assert.equal(fs.existsSync(path.join(home, 'resource-url')), false);
+      assert.equal(readServiceReadiness(home).installation, 'unknown');
+    }
     // A failure after the allocation keeps the route's handle in the receipt, so `dalan service uninstall` releases it.
     {
       const box = seamsFor('late', 'linux'), home = options(box).home;
@@ -442,12 +459,14 @@ try {
       assert.ok(pin, 'the route was allocated');
       const kept = JSON.parse(fs.readFileSync(path.join(defaultPath(home, '.config/dot-bridge'), 'service-install.json'), 'utf8'));
       assert.deepEqual(kept.route_handle, pin.view.handle, 'the receipt holds the handle of the allocated route');
+      assert.match(kept.install_plan_sha256, /^[0-9a-f]{64}$/, 'the prepared receipt binds the original setup plan');
       assert.equal(kept.install_phase, 'prepared', 'an interrupted install must not publish a completion milestone');
       assert.equal(readServiceReadiness(home).installation, 'prepared');
       const resumed = await installService(options(box), box.seams);
       assert.equal(resumed.started, true);
       const complete = JSON.parse(fs.readFileSync(path.join(defaultPath(home, '.config/dot-bridge'), 'service-install.json'), 'utf8'));
       assert.equal(complete.install_phase, 'completed', 'successful retry records completion after the original preparation');
+      assert.equal(complete.install_plan_sha256, kept.install_plan_sha256, 'retry preserves the exact prepared plan binding');
       assert.deepEqual(complete.route_handle, pin.view.handle, 'recovery retains the single original route record');
       const observation = readServiceReadiness(home);
       assert.equal(observation.installation, 'completed');

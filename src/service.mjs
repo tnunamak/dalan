@@ -7,6 +7,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { isIP } from 'node:net';
 import { defaultPath } from './paths.mjs';
+import { installPlanBindingMatches, installPlanFields, serviceInstallPlanDigest } from './service-plan-binding.mjs';
 import { adminSocketPath } from './admin-socket.mjs';
 import { redactSinkText } from './redaction.mjs';
 import { initAsFiles, writeAtomic } from './as-files.mjs';
@@ -304,8 +305,9 @@ function checkHomeScope(home, configDir, o, workers) {
   if (hasReceipt) {
     const existing = readReceipt(home, receiptFile);
     if (!existing) fail(`service receipt changed during install preflight: ${receiptFile}`);
+    if (!installPlanBindingMatches(existing)) fail('the service receipt no longer matches the inspected install plan; refusing to change it');
     const wanted = installReceipt(home, configDir, o, workers);
-    for (const field of ['schema_version', 'home', 'origin', 'port', 'target', 'enable_workspace', 'enable_t3', 'unit', 'workers']) {
+    for (const field of installPlanFields) {
       if (JSON.stringify(existing[field]) !== JSON.stringify(wanted[field])) fail(`${receiptFile} belongs to a different service configuration (${field}); refusing to change it`);
     }
     if (rootEntries.includes('.tmp')) validateWorkspaceRuntime(home);
@@ -591,12 +593,29 @@ async function installServiceLocked(o, seams) {
     o = { ...o, origin: parseOrigin(view.origin) };
     allocated = view.handle;
   }
+  const prepared = installReceipt(o.home, configDir, o, profile.workers);
+  const planDigest = serviceInstallPlanDigest(prepared);
+  if (!planDigest) fail('could not bind the inspected service install plan');
+  let requireRecordedPlan = previous?.install_plan_sha256 !== undefined;
+  const checkedReceipt = () => {
+    const row = readReceipt(o.home, receiptFile);
+    if (!row || !installPlanBindingMatches(row) || serviceInstallPlanDigest(row) !== planDigest ||
+      (requireRecordedPlan && row.install_plan_sha256 !== planDigest)) {
+      fail('the service receipt no longer matches the inspected install plan; refusing to confirm setup');
+    }
+    return row;
+  };
   fs.mkdirSync(configDir, { recursive: true, mode: 0o700 });
-  if (!homeScope.hasReceipt) writeServiceReceipt(receiptFile, `${JSON.stringify({ ...installReceipt(o.home, configDir, o, profile.workers), repo, node, unit_dir: unitDir, auto_update: autoUpdate, platform, route: o.route ?? saved?.routeName ?? null, gozar_home: routeHome, route_custody: custody, ...(allocated ? { route_handle: allocated } : {}) }, null, 2)}\n`, true);
+  if (!homeScope.hasReceipt) {
+    writeServiceReceipt(receiptFile, `${JSON.stringify({ ...prepared, install_plan_sha256: planDigest, repo, node, unit_dir: unitDir, auto_update: autoUpdate, platform, route: o.route ?? saved?.routeName ?? null, gozar_home: routeHome, route_custody: custody, ...(allocated ? { route_handle: allocated } : {}) }, null, 2)}\n`, true);
+    requireRecordedPlan = true;
+  }
   if (!hasCurrent) fs.symlinkSync(repo, current);
   const homeFiles = prepareHome(o, profile);
   if (needsEnrollmentRestart) {
-    writeServiceReceipt(receiptFile, `${JSON.stringify({ ...previous, repo: previous.repo ?? repo, node, unit_dir: unitDir, auto_update: autoUpdate, install_phase: 'prepared', enrollment_pending: true }, null, 2)}\n`);
+    const prior = checkedReceipt();
+    writeServiceReceipt(receiptFile, `${JSON.stringify({ ...prior, repo: prior.repo ?? repo, node, unit_dir: unitDir, auto_update: autoUpdate, install_plan_sha256: planDigest, install_phase: 'prepared', enrollment_pending: true }, null, 2)}\n`);
+    requireRecordedPlan = true;
   }
   if (replaceLegacyUnit) {
     const file = path.join(unitDir, `${name}.service`), mode = fs.statSync(file).mode & 0o777;
@@ -621,6 +640,7 @@ async function installServiceLocked(o, seams) {
   const dataDir = defaultPath(o.home, '.local/share/dot-bridge');
   const ready = await (seams.waitForSocket ?? socketIsReady)(adminSocketPath(dataDir), seams.socketTimeoutMs ?? 30000);
   if (!ready) fail(`Dalan did not start on its admin socket; the service and home remain for inspection: ${mac ? `tail ${path.join(o.home, 'logs', 'bridge.err.log')}` : `systemctl --user status ${name}.service`}`);
+  checkedReceipt();
   let routeReply;
   const existingHandle = allocated ?? previous?.route_handle;
   try {
@@ -631,7 +651,7 @@ async function installServiceLocked(o, seams) {
     fs.rmSync(homeFiles.resourceFile, { force: true });
     throw error;
   }
-  const done = JSON.parse(fs.readFileSync(receiptFile, 'utf8'));
+  const done = checkedReceipt();
   if (routeReply.handle && (JSON.stringify(done.route_handle) !== JSON.stringify(routeReply.handle) || done.gozar_home !== routeHome || done.route_custody !== custody)) {
     writeServiceReceipt(receiptFile, `${JSON.stringify({ ...done, route_handle: routeReply.handle, gozar_home: routeHome, route_custody: custody }, null, 2)}\n`);
   }
@@ -641,13 +661,13 @@ async function installServiceLocked(o, seams) {
     throw routeFailure(routeReply, 'Gozar did not verify the route; the bridge is running and the route needs repair.');
   }
   await setAutoUpdate({ home: o.home, enabled: autoUpdate }, { ...seams, env, spawn, platform });
+  const installed = checkedReceipt();
   if (!env.DALAN_HOME) recordDefaultHome(o.home, env);
   writeAtomic(homeFiles.resourceFile, `${routeReply.published}/${homeFiles.secret}/mcp\n`);
   // Record the milestone only after the existing install finished publishing
   // its local connector file. This receipt does not assert current readiness.
-  const installed = readReceipt(o.home, receiptFile);
-  if (!installed) fail('the service receipt is missing after installation');
-  if (installed.install_phase !== 'completed' || installed.enrollment_pending === true) {
+  if (installed.install_phase !== 'completed' || installed.enrollment_pending === true || !requireRecordedPlan) {
+    installed.install_plan_sha256 = planDigest;
     installed.install_phase = 'completed';
     delete installed.enrollment_pending;
     writeServiceReceipt(receiptFile, `${JSON.stringify(installed, null, 2)}\n`);

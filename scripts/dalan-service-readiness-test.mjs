@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -87,6 +88,29 @@ test('DoctorReadinessSeparatesPreparedAndCompletedInstall', t => {
   assert.deepEqual(json(home), report('enrollment-pending', 'installer-enrollment-pending'));
   receipt(home, { ...record(home), install_phase: 'assume-ready' });
   assert.deepEqual(json(home), report('unknown', 'installer-record-unusable'));
+});
+
+test('DoctorRejectsStaleInstallPlanBinding', t => {
+  const home = makeHome(t);
+  const prepared = {
+    ...record(home), port: 12345, target: '127.0.0.1:12345',
+    enable_workspace: false, enable_t3: false, workers: ['fixture-worker'],
+  };
+  const tuple = [1, home, prepared.origin, prepared.port, prepared.target, false, false, prepared.unit, prepared.workers];
+  const fingerprint = createHash('sha256').update(JSON.stringify(['dalan-install-scope-v1', ...tuple])).digest('hex');
+  const completed = { ...prepared, install_plan_sha256: fingerprint, install_phase: 'completed' };
+  receipt(home, completed);
+  assert.deepEqual(json(home), report('completed', 'installer-install-completed'));
+  // Mutable local bookkeeping does not rebind the inspected configuration.
+  receipt(home, { ...completed, auto_update: false, route_handle: { id: 'fixture-record' } });
+  assert.deepEqual(json(home), report('completed', 'installer-install-completed'));
+  for (const change of [
+    { unit: 'different-fixture-label' }, { workers: ['other-fixture-worker'] },
+    { install_plan_sha256: 'not-a-fingerprint' },
+  ]) {
+    receipt(home, { ...completed, ...change });
+    assert.deepEqual(json(home), report('unknown', 'installer-plan-binding-mismatch'));
+  }
 });
 
 test('DoctorReadinessKeepsMissingAndUntrustedMetadataUnknown', t => {
