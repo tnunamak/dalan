@@ -108,6 +108,7 @@ try {
       sweepOrphanCaches: async () => 0,
       sweepSharedCaches: async () => 0,
       sweepMirrors: async () => 0,
+      sweepPreparedTombstones: () => 0,
     };
     const summary = await Workspace.prototype.sweepExpired.call(receiver, () => {});
     assert.equal(deleted, false, 'unknown path status keeps the workspace record');
