@@ -11,6 +11,7 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { materialize, publicationFailureText as publicationFailure } from '../src/patch-apply.mjs';
 import { Store } from '../src/store.mjs';
+import { installFixturePublisher } from './lib/publisher-fixture.mjs';
 import { continuingPage } from '../src/continuing-events.mjs';
 import { encodePublicationRef } from '../src/publication-ref.mjs';
 import { PUBLICATION_ISSUE_MS, PUBLICATION_RECONCILE_MS, PUBLICATION_CLAIM_MS } from '../src/publication-operations.mjs';
@@ -51,6 +52,7 @@ function fixture(root) {
     } else process.exit(1);`);
   const grantFile = path.join(process.env.HOME, 'materialize.json');
   fs.writeFileSync(grantFile, JSON.stringify({ mode: 'standing', draft: true, grant: ['org:example-owner'] }), { mode: 0o600 });
+  installFixturePublisher(grantFile);
   const authority = { relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner'] };
   const makeRow = id => ({ request_id: id, status: 'finished', publication_authority: authority,
     assignment: { execution_scope: 'implementation', scope_paths: ['a.txt'], title: 'Change line five', inputs: [{ github_repo: REPO, base_sha: base }] },
