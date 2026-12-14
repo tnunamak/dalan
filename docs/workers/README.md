@@ -16,6 +16,7 @@ Hosted chat agents, coding CLIs and your own programs all qualify. Dalan does no
 | Claude (claude.ai, Claude Desktop) | Anthropic's cloud | A message in its chat | [Claude](claude-chat.md) |
 | Muse | Meta's cloud | A wake hook that checks Dalan | [Muse](muse.md) |
 | Gemini | Google's cloud, or Gemini CLI on a computer | A message, or a scheduled CLI run | [Gemini](gemini.md) |
+| Another hosted agent | The agent's cloud | Whatever the agent offers | [Other hosted agents](other-hosted-agents.md) |
 | Claude Code, Codex CLI, opencode, or your own program | A computer you control | A prompt, a schedule, or a loop | [Self-hosted](self-hosted.md) |
 
 ## Connect any worker
@@ -26,7 +27,7 @@ On the bridge computer, open a pairing window for a worker name:
 dalan connect start --worker NAME
 ```
 
-In the worker's client, add a custom MCP server (some apps call it a connector) with the private connector URL that Dalan printed when you installed it. Start the client's sign-in. Then, on the bridge computer:
+In the worker's client, add a custom MCP server (some apps call it a connector) with the private connector URL. Install prints only the path of the file that holds it (`Connector URL (keep private): in …/resource-url`). Read it on the bridge computer with `cat ~/.local/share/dalan-service/resource-url` (use the `Home:` path install printed if you chose a different home). Do not share it. Start the client's sign-in. Then, on the bridge computer:
 
 ```sh
 dalan connect pending
@@ -34,6 +35,20 @@ dalan connect approve CODE --worker NAME
 ```
 
 Approve only when the code matches the one on the sign-in page and the worker name is right. A client on your own computer also needs `--confirm-redirect` with the redirect that `pending` shows. To disconnect a worker, run `dalan connect revoke NAME`.
+
+## Add a worker
+
+`dalan service install --worker NAME` names the workers when you install. To add one later, without reinstalling:
+
+```sh
+dalan worker add NAME
+```
+
+Names are lowercase letters, digits, `-` and `_`, up to 32 characters, starting with a letter. The command adds `NAME` to `workers.json` with no repository access, keeps the previous file as `workers.json.bak`, writes an audit line, and prints the one command that restarts your service so it takes effect (`systemctl --user restart UNIT.service` on Linux, a `launchctl kickstart -k` command on macOS). After the restart, run `dalan connect start --worker NAME` and the steps above. Grant repositories with `dalan worker allow NAME OWNER/REPO`.
+
+`dalan service install --worker a --worker b` on an existing home also adds names that are missing. It refuses a worker set that leaves one out, because that would drop the worker and its repository grants.
+
+To remove a worker, run `dalan worker remove NAME`. It refuses while the worker holds claims (`worker_has_claims: N jobs claimed; wait or abandon them`). Otherwise it removes the worker and its repository grants, revokes its connection, and prints the restart command. You cannot remove the only worker.
 
 ## How a worker finds work
 

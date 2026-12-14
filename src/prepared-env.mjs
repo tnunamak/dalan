@@ -1,0 +1,229 @@
+import { defaultPath } from './paths.mjs';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
+import { readEnv } from './env.mjs';
+import { pruneNodeStore } from './prepared-store-prune.mjs';
+import { hash, failure, markUsed, readRegular, checkDirectory, checkParents, thawTree } from './prepared-node-modules.mjs';
+
+// A prepared environment is what an owner check's `setup` command leaves in /cache: a Python virtual environment, a Cargo registry,
+// a Maven repository. Setup runs once per key in the host-check sandbox with the network on, on the pinned base commit's files
+// (never the worker's candidate), and the result is frozen here and mounted under every later check of the same key as a
+// copy-on-write overlay, so the check runs offline and the stored tree never changes. The key is the base-commit bytes of the
+// setup's declared inputs, the setup command, and the identity of each toolchain the sandbox sees. Design:
+// docs/design/any-client-any-repo.md, "Design 1".
+
+const store = options => path.resolve(options.cacheDir ?? defaultPath(os.homedir(), '.dot-bridge/prepared-env'));
+// Setup output lives on the owner's disk, not in the sandbox's tmpfs; this caps what one entry may publish.
+export const PREPARED_ENV_MAX_BYTES = 8 * 1024 ** 3;
+
+export function normalizeSetup(setup) {
+  if (setup === undefined || setup === null) return null;
+  const argv = setup.argv, inputs = setup.inputs ?? [];
+  if (!Array.isArray(argv) || !argv.length || !argv.every(arg => typeof arg === 'string' && arg && !arg.includes('\0')))
+    throw failure('owner_check_invalid', 'setup.argv must be a non-empty array of strings');
+  if (!Array.isArray(inputs) || !inputs.length || inputs.length > 16 || !inputs.every(name => typeof name === 'string' && name && !name.startsWith('/') &&
+      path.posix.normalize(name) === name && name !== '..' && !name.startsWith('../')))
+    throw failure('owner_check_invalid', 'setup.inputs must list 1 to 16 relative paths inside the repository: the lock and manifest files setup reads');
+  return { argv: [...argv], inputs: [...inputs].sort() };
+}
+
+// Toolchains. The sandbox sees /usr, /lib and /etc/alternatives. A command it cannot find there is looked up on the bridge's
+// DALAN_TOOL_PATH, then PATH; version-manager shims (mise, rustup) are unwrapped to the real binary. A binary that lives inside
+// a versioned toolchain directory (a mise install, a rustup toolchain, an SDK under /opt) brings that whole directory, read-only
+// at the same path, because compilers find their libraries relative to themselves. Any other binary (a static uv in ~/.local/bin)
+// is bound alone into /budget/bin. Nothing else of the owner's home is visible.
+const TOOLCHAIN_ROOTS = [
+  /^(.*\/mise\/installs\/[^/]+\/[^/]+)\//, /^(.*\/\.rustup\/toolchains\/[^/]+)\//, /^(.*\/\.asdf\/installs\/[^/]+\/[^/]+)\//,
+  /^(.*\/\.sdkman\/candidates\/[^/]+\/[^/]+)\//, /^(.*\/\.nvm\/versions\/node\/[^/]+)\//, /^(.*\/\.pyenv\/versions\/[^/]+)\//,
+  /^(.*\/\.dotnet)\//, /^(\/opt\/[^/]+)\//, /^(\/usr\/local\/go)\//,
+];
+const VISIBLE = ['/usr/', '/lib/', '/lib64/', '/bin/', '/etc/alternatives/'];
+const visibleInSandbox = file => VISIBLE.some(prefix => file.startsWith(prefix));
+const SANDBOX_PATH = ['/usr/bin', '/bin'];
+// Paths that exist only inside the sandbox, such as a virtual environment setup made in /cache.
+const SANDBOX_OWN = ['/cache/', '/workspace/', '/budget/', '/runtime/', '/tmp/', '/home/worker/'];
+// The sandbox supplies these itself: the bridge's own Node.js at /runtime, and npm, npx and a stub systemctl in /budget/bin.
+const GUEST_PROVIDED = new Set(['node', 'npm', 'npx', 'systemctl']);
+const executable = file => { try { const st = fs.statSync(file); return st.isFile() && (st.mode & 0o111) !== 0; } catch { return false; } };
+const searchDirs = env => [...new Set([...(readEnv('DALAN_TOOL_PATH', env) ?? '').split(':'), ...(env.PATH ?? '').split(':')].filter(dir => path.isAbsolute(dir)))];
+
+function unwrap(name, file, cwd, env) {
+  const base = path.basename(fs.realpathSync(file));
+  if (base !== 'mise' && base !== 'rustup') return fs.realpathSync(file);
+  const run = spawnSync(file === fs.realpathSync(file) ? file : fs.realpathSync(file), ['which', name], { cwd, env: { ...env, PATH: searchDirs(env).join(':') }, encoding: 'utf8', timeout: 20000 });
+  const found = run.status === 0 ? run.stdout.trim().split('\n').pop() : '';
+  return found && path.isAbsolute(found) && executable(found) ? fs.realpathSync(found) : null;
+}
+
+const fileIdentity = (name, real) => { const st = fs.statSync(real); return { name, path: real, size: st.size, mtime_ms: Math.trunc(st.mtimeMs) }; };
+// The operating system release: a system upgrade replaces the interpreters a prepared environment links to.
+let osRelease;
+const systemIdentity = () => osRelease ??= (() => { try { return hash(fs.readFileSync('/etc/os-release')); } catch { return null; } })();
+
+export function resolveToolchain(commands, { cwd = process.cwd(), env = process.env } = {}) {
+  const binds = [], pathDirs = [], identity = [], missing = [];
+  const seenRoots = new Set(), seenNames = new Set();
+  for (const name of commands) {
+    if (typeof name !== 'string' || !name || seenNames.has(name)) continue;
+    seenNames.add(name);
+    let real = null;
+    if (path.isAbsolute(name)) {
+      if (SANDBOX_OWN.some(prefix => name.startsWith(prefix))) continue;
+      if (visibleInSandbox(name)) { if (executable(name)) identity.push(fileIdentity(name, fs.realpathSync(name))); continue; }
+      real = executable(name) ? unwrap(path.basename(name), name, cwd, env) : null;
+      if (!real) { missing.push(name); continue; }
+    } else {
+      if (name.includes('/')) continue; // ./gradlew and friends come from the repository itself
+      if (GUEST_PROVIDED.has(name)) { identity.push({ name, guest: process.version }); continue; }
+      const system = SANDBOX_PATH.map(dir => path.join(dir, name)).find(executable);
+      if (system) { identity.push(fileIdentity(name, fs.realpathSync(system))); continue; }
+      for (const dir of searchDirs(env)) {
+        const candidate = path.join(dir, name);
+        if (!executable(candidate)) continue;
+        real = unwrap(name, candidate, cwd, env);
+        if (real) break;
+      }
+      if (!real) { missing.push(name); continue; }
+    }
+    identity.push(fileIdentity(name, real));
+    if (visibleInSandbox(real)) { if (!pathDirs.includes(path.dirname(real))) pathDirs.push(path.dirname(real)); continue; }
+    const root = TOOLCHAIN_ROOTS.map(pattern => pattern.exec(real)?.[1]).find(Boolean);
+    if (root) {
+      if (!seenRoots.has(root)) { seenRoots.add(root); binds.push({ host: root, dest: root }); }
+      if (!pathDirs.includes(path.dirname(real))) pathDirs.push(path.dirname(real));
+    } else if (!path.isAbsolute(name)) binds.push({ host: real, dest: '/budget/bin/' + name });
+    else binds.push({ host: real, dest: name });
+  }
+  return { binds, pathDirs, identity, missing };
+}
+
+export function toolchainMissingError(missing) {
+  return failure('toolchain_missing', `${missing.join(', ')} not found on the bridge computer; install it, or add its directory to DALAN_TOOL_PATH in the bridge service environment (dalan checks enable records your PATH there)`);
+}
+
+// The key: the repository, the bytes of each input file at the base commit (read), the setup command, the toolchain and the system.
+// `read(name)` returns the base commit's bytes or null; the default reads the files in dir, for callers that hold a base export.
+function inputs(dir, setup, toolchain, { repo = null, read } = {}) {
+  const root = path.resolve(dir);
+  read ??= name => readRegular(path.join(root, name), true);
+  const files = {};
+  for (const name of setup.inputs) {
+    const bytes = read(name);
+    files[name] = bytes ? hash(bytes) : null;
+  }
+  const identity = { repo, inputs: files, argv: setup.argv, toolchain: toolchain.identity, system: systemIdentity(), platform: process.platform, arch: process.arch };
+  return { root, identity, name: hash(JSON.stringify({ repo, files })), key: hash(JSON.stringify({ argv: identity.argv, toolchain: identity.toolchain, system: identity.system, platform: identity.platform, arch: identity.arch })) };
+}
+const entryPath = (base, input) => path.join(base, input.name, input.key);
+
+function lookup(input, base) {
+  const entry = entryPath(base, input);
+  try {
+    checkParents(base); checkDirectory(base, true); checkDirectory(path.dirname(entry), true); checkDirectory(entry, true);
+    const metaPath = path.join(entry, 'metadata.json'), st = fs.lstatSync(metaPath);
+    if (!st.isFile() || st.uid !== process.getuid() || (st.mode & 0o222)) return null;
+    const metadata = JSON.parse(readRegular(metaPath));
+    if (JSON.stringify(metadata.identity) !== JSON.stringify(input.identity)) return null;
+    const treePath = path.join(entry, 'env'), tree = fs.lstatSync(treePath);
+    if (!tree.isDirectory() || tree.isSymbolicLink() || tree.uid !== process.getuid()) return null;
+    markUsed(entry);
+    return { treePath, key: `${input.name}/${input.key}` };
+  } catch { return null; }
+}
+
+// Walks without following links. Links stay as they are: they are only ever resolved inside the sandbox, where the owner's files are absent.
+function treeBytes(dir) {
+  let total = 0;
+  const walk = file => {
+    const st = fs.lstatSync(file);
+    if (st.uid !== process.getuid()) throw failure('dependencies_invalid', 'prepared environment contains a file of another user');
+    if (st.isDirectory()) for (const name of fs.readdirSync(file)) walk(path.join(file, name));
+    else if (st.isFile()) total += st.blocks * 512;
+    else if (!st.isSymbolicLink()) throw failure('dependencies_invalid', 'special file in prepared environment');
+  };
+  walk(dir);
+  return total;
+}
+
+// Setup ran as the owner: a set-user-ID file it left would run as the owner if anything on the host executed it.
+function dropSpecialBits(file) {
+  const st = fs.lstatSync(file);
+  if (st.isSymbolicLink()) return;
+  if (st.mode & 0o7000) fs.chmodSync(file, st.mode & 0o777);
+  if (st.isDirectory()) for (const name of fs.readdirSync(file)) dropSpecialBits(path.join(file, name));
+}
+
+export function resolvePreparedEnv(dir, setup, toolchain, options = {}) {
+  return lookup(inputs(dir, setup, toolchain, options), store(options));
+}
+
+// The last bytes of setup output, for the owner and the worker to see why setup failed.
+const tail = bytes => { const text = Buffer.from(bytes ?? []).subarray(-2048).toString('utf8'); return text ? `; last output:\n${text}` : ''; };
+
+const inFlight = new Map();
+// dir: the job checkout (only read for the input hashes, which the caller has already compared with the base commit).
+// exportBase(destination): writes the base commit's files into destination. run(options): runHostBudget.
+// A setup run's public-only network comes from pasta and ip (host-budget-storage.py, start_setup_sandbox).
+const SYSTEM_BIN = ['/usr/bin', '/usr/sbin', '/bin', '/sbin'];
+export function setupNetworkMissing(exists = fs.existsSync) {
+  return ['pasta', 'ip'].filter(name => !SYSTEM_BIN.some(dir => exists(path.join(dir, name))));
+}
+
+export function preparePreparedEnv({ dir, setup, toolchain, repo = null, read, budgets, exportBase, run, maskPaths = () => [], cancelled, cacheDir, maxBytes = PREPARED_ENV_MAX_BYTES }) {
+  const input = inputs(dir, setup, toolchain, { repo, read }), base = store({ cacheDir });
+  const found = lookup(input, base);
+  if (found) return Promise.resolve({ ...found, state: 'reused' });
+  const missingNetwork = setupNetworkMissing();
+  if (missingNetwork.length) return Promise.reject(failure('setup_network_unavailable',
+    `setup needs ${missingNetwork.join(' and ')} on the bridge computer, for a network that reaches public addresses only; install passt and iproute2 (for example \`sudo apt install passt iproute2\`)`));
+  const flight = `${input.name}/${input.key}`;
+  if (inFlight.has(flight)) return inFlight.get(flight);
+  const work = (async () => {
+    fs.mkdirSync(base, { recursive: true, mode: 0o700 });
+    checkParents(base); checkDirectory(base, true);
+    fs.mkdirSync(path.join(base, input.name), { mode: 0o700, recursive: true }); checkDirectory(path.join(base, input.name), true);
+    const stage = fs.mkdtempSync(path.join(base, `.stage-${process.pid}-`));
+    try {
+      const source = path.join(stage, 'source'), env = path.join(stage, 'env');
+      fs.mkdirSync(source, { mode: 0o700 }); fs.mkdirSync(env, { mode: 0o700 });
+      exportBase(source);
+      const result = await run({ dir: source, budgets, phases: [{ name: 'setup', argv: setup.argv }], setupCache: env, setupMaxBytes: maxBytes, toolchain, maskPaths: maskPaths(source), cancelled });
+      const phase = result.phases?.find(p => p.name === 'setup');
+      if (result.error || phase?.exit?.code !== 0) {
+        if (result.error === 'budget exceeded: setup disk')
+          throw failure('dependencies_install_failed', `setup wrote more than the ${Math.floor(maxBytes / 1024 ** 3)} GiB limit for a prepared environment to /cache and was stopped; no environment published${tail(result.bytes)}`);
+        const reason = result.error ?? `setup exited with status ${phase?.exit?.code ?? 'unknown'}`;
+        throw failure('dependencies_install_failed', `setup ${JSON.stringify(setup.argv.join(' '))} failed (${reason}); no environment published${tail(result.bytes)}`);
+      }
+      const bytes = treeBytes(env);
+      if (bytes > maxBytes) throw failure('dependencies_install_failed', `setup wrote ${Math.ceil(bytes / 1024 ** 2)} MiB to /cache, over the ${Math.floor(maxBytes / 1024 ** 3)} GiB limit for a prepared environment; no environment published`);
+      fs.rmSync(source, { recursive: true, force: true });
+      // The tree keeps the modes setup gave it: a check mounts it only as the read-only lower layer of an overlay, and tools
+      // there must be able to write beside what setup installed (Python bytecode, lock files), which a read-only mode would deny.
+      dropSpecialBits(env);
+      fs.writeFileSync(path.join(stage, 'metadata.json'), JSON.stringify({ identity: input.identity, bytes }) + '\n', { mode: 0o400 });
+      const destination = entryPath(base, input);
+      if (fs.existsSync(destination)) {
+        const existing = lookup(input, base);
+        if (existing) return { ...existing, state: 'reused' };
+        // Keep the old inodes for any running read-only mount; the new bytes go to a new path.
+        fs.renameSync(destination, path.join(base, '.replaced-' + randomUUID()));
+      }
+      // Another bridge process may publish the same key first; then its entry is the one to use.
+      try { fs.renameSync(stage, destination); }
+      catch (error) { const winner = lookup(input, base); if (winner) return { ...winner, state: 'reused' }; throw error; }
+      const published = lookup(input, base);
+      if (!published) throw failure('dependencies_invalid', 'prepared environment failed validation after publication');
+      return { ...published, state: 'prepared' };
+    } finally {
+      if (fs.existsSync(stage)) { thawTree(stage); fs.rmSync(stage, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
+    }
+  })();
+  inFlight.set(flight, work);
+  return work.finally(() => inFlight.delete(flight));
+}
+
+export const prunePreparedEnvStore = (options = {}) => pruneNodeStore({ ...options, base: store(options) });

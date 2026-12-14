@@ -61,7 +61,7 @@ test('the over-budget refusal has the rate-limit shape and comes before lookup, 
   const { registry, store } = fixture(t, file);
   for (let i = 0; i < BUDGET; i++) assert.equal(await outcome(registry.callTool({ worker: 'dot', tool: 'missing_tool', class: 'read', args: {} })), 'tool_unavailable');
   for (const cls of ['read', 'write']) {
-    await assert.rejects(registry.callTool({ worker: 'dot', tool: 'missing_tool', class: cls, args: {} }), e => e instanceof RegistryError && e.code === 'rate_limited' && e.message === 'too many calls; retry later');
+    await assert.rejects(registry.callTool({ worker: 'dot', tool: 'missing_tool', class: cls, args: {} }), e => e instanceof RegistryError && e.code === 'rate_limited' && /^too many calls; retry_after [1-9]\d* s$/.test(e.message));
   }
   store.db.close();
   const reopened = new Store(file);

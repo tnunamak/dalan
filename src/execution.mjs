@@ -84,13 +84,19 @@ export function hostBackend(readiness=hostReadiness()) {
 // Presence does not authorize execution: policy and the budget service verify
 // opt-in, scope, Python, systemd and effective cgroup limits at launch.
 // DALAN_TEST_HIDE_BWRAP=1 only makes the answer stricter (tests use it to model a host without an executor); nothing can make it looser.
-export function hostReadiness(exists = fs.existsSync) {
+// Why this platform cannot run host checks at all (before the opt-in), or null.
+export function hostPrerequisiteRefusal(exists = fs.existsSync) {
   if (readEnv('DALAN_TEST_HIDE_BWRAP') === '1') exists = () => false;
-  if (process.platform !== 'linux') return { ready: false, reason: `no host executor on ${process.platform}` };
-  if (!exists('/usr/bin/bwrap')) return { ready: false, reason: 'bwrap not found' };
+  if (process.platform !== 'linux') return `no host executor on ${process.platform}`;
+  if (!exists('/usr/bin/bwrap')) return 'bwrap not found';
   // Preserve the historical bash prerequisite; budgeted commands instead use
   // Python close_fds and never fall back to the historical launcher.
-  if (!exists('/usr/bin/bash')) return { ready: false, reason: 'bash not found (the fd-closing launcher needs it)' };
+  if (!exists('/usr/bin/bash')) return 'bash not found (the fd-closing launcher needs it)';
+  return null;
+}
+export function hostReadiness(exists = fs.existsSync) {
+  const missing = hostPrerequisiteRefusal(exists);
+  if (missing) return { ready: false, reason: missing };
   const refusal=hostCheckRefusal();
   return { ready: !refusal, reason: refusal };
 }

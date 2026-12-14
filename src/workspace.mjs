@@ -3,11 +3,13 @@ import { readEnv } from './env.mjs';
 import {gitEnv} from './git-env.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 import zlib from 'node:zlib';
 import { spawnSync, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { checkOutcome, withCheckBusy } from './lifecycle.mjs';
 import { CHECK_RESPONSE_MS, checkResponse } from './check-response.mjs';
+import { refusalText } from './requester-advice.mjs';
 import { secretContent, isSensitiveRepoPath, matchesCredentialPathTerm, withheldRepoPath, isSourceExemptionPath, sensitivePolicyPaths } from './submission-policy.mjs';
 import { argvTestFiles, assignmentInput, assignmentNamedCheck, isNamedCheck, prepareGithubRepo, detectCheck, detectCheckWithOrigin, availableChecks, workspaceCheck, mirrorPath, withCheckMetadata, checkSpecsAt, checkSummary, selectCheckTestFiles, isCheckTestPath } from './projects.mjs';
 import { hostBackend, hostReadiness, capabilityNotAvailable, TRUST, withEvidence } from './execution.mjs';
@@ -17,6 +19,7 @@ import { resolvePreparedNodeModules, prepareNodeModulesInChild, unsupportedDepen
 import { afterBridgePreparation, bridgePreparedRetentionOptions, rememberBridgePreparation } from './bridge-prepared-retention.mjs';
 import { resolvePreparedGoModules, prepareGoModulesInChild, goModulesUnsupported } from './prepared-go-modules.mjs';
 import { resolvePreparedPnpm, preparePnpmInChild, pnpmUnsupported, pnpmInputFiles } from './prepared-pnpm.mjs';
+import { normalizeSetup, resolveToolchain, toolchainMissingError, preparePreparedEnv } from './prepared-env.mjs';
 import { ownerReportArtifactBytes } from './owner-report-artifact.mjs';
 import { bindFinishMaterialization, materializeDelegatedCandidateInWorker, recheckDelegatedCandidate, removeDelegatedCandidate, sweepDelegatedCandidateOrphans } from './delegated-materialized-candidate.mjs';
 import { readFrozenRequirements, isCheckStillPermitted, matchesFrozenDefinition, verificationLaunchRefusal } from './delegated-frozen-requirements.mjs';
@@ -219,6 +222,26 @@ function dependencyAttributes(dir,file,baseSha) {
   }
   return values;
 }
+// The bytes of a file at the base commit, or null. cat-file blob runs no filter drivers.
+function baseBlob(dir,baseSha,name) {
+  const run=spawnSync('git',['-C',dir,'cat-file','blob',`${baseSha}:${relative(name)}`],{env:gitEnv(),maxBuffer:64*1024*1024,timeout:10000});
+  return run.status===0?run.stdout:null;
+}
+// Version managers (mise, rustup) read tool config from the directory they run in, and mise can run code from a trusted config.
+// Resolve in a private directory that holds only the base commit's tool config files, so a job's edits cannot pick or run the tool.
+const TOOL_CONFIG_FILES=['.tool-versions','mise.toml','.mise.toml','.config/mise.toml','mise.local.toml','rust-toolchain','rust-toolchain.toml','.python-version','.node-version','.nvmrc','.go-version','.java-version','.ruby-version'];
+function resolveBaseToolchain(dir,baseSha,commands) {
+  const scratch=fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()),'dalan-toolcfg-'));
+  try {
+    for(const name of TOOL_CONFIG_FILES) {
+      const bytes=baseBlob(dir,baseSha,name);
+      if(!bytes) continue;
+      fs.mkdirSync(path.dirname(path.join(scratch,name)),{recursive:true,mode:0o700});
+      fs.writeFileSync(path.join(scratch,name),bytes,{mode:0o600});
+    }
+    return resolveToolchain(commands,{cwd:scratch,env:{...process.env,MISE_TRUSTED_CONFIG_PATHS:scratch}});
+  } finally { fs.rmSync(scratch,{recursive:true,force:true}); }
+}
 const gitCrlfToLf=bytes=>Buffer.from(bytes.toString('latin1').replace(/\r\n/g,'\n'),'latin1');
 const missingDependencyEntry=error=>['ENOENT','ENOTDIR','EISDIR','ELOOP'].includes(error.code);
 export function comparePinnedDependencyInput(dir,baseSha,file,{optional=false}={}) {
@@ -280,7 +303,7 @@ function scopeOf(assignment) {
       for(let i=file.indexOf('/');i>=0;i=file.indexOf('/',i+1)) dirs.add(file.slice(0,i));
     }
     const sensitive=sensitivePolicyPaths();
-    if(sensitive.error) throw new Error('sensitive_policy_unavailable');
+    if(sensitive.error) throw new Error(refusalText('sensitive_policy_unavailable'));
     // Apply the current owner policy with the same canonical ancestor fence as
     // persisted omissions. Exact file grants must not bypass a policy rotation.
     for(const denied of sensitive.paths) excluded.add(canonicalPath(denied));
@@ -290,7 +313,7 @@ function scopeOf(assignment) {
   const outputs=outputsOf(assignment);
   const denyTerms=assignment.deny_path_terms;
   const sensitive=(assignment.execution_scope==='implementation'||isFilteredHostRead(assignment))&&(excluded.size||denyTerms)?sensitivePolicyPaths():null;
-  if(sensitive?.error) throw new Error('sensitive_policy_unavailable');
+  if(sensitive?.error) throw new Error(refusalText('sensitive_policy_unavailable'));
   return paths||excluded.size||outputs.size||denyTerms?{paths,excluded,outputs,sensitive,denyTerms}:null;
 }
 // output_paths: new files the job may create. They are readable and writable once they exist, and are the only writable
@@ -763,7 +786,7 @@ export function pinnedScopedSource(mirror,assignment,maxBytes=SCOPED_SOURCE_MAX_
     throw new Error('validated pinned source scope required');
   const scope=scopeOf({...assignment,output_paths:[]});
   const policy=sensitivePolicyPaths();
-  if(policy.error) throw new Error('sensitive_policy_unavailable');
+  if(policy.error) throw new Error(refusalText('sensitive_policy_unavailable'));
   const env={...gitEnv(),GIT_NO_REPLACE_OBJECTS:'1',GIT_NO_LAZY_FETCH:'1',GIT_OPTIONAL_LOCKS:'0',GIT_LITERAL_PATHSPECS:'1'};
   const readGit=(args,maxBuffer,input)=>spawnSync('git',['-C',mirror,...args],{env,timeout:3000,maxBuffer,input});
   const anchor=readGit(['cat-file','-t',pin],1024);
@@ -1708,15 +1731,20 @@ export class Workspace {
       const launchRefusal=hostCheckRefusal(this.store.get(requestId).assignment,input.github_repo,checkId,template,excludedPathsAbsent(dir,this.store.get(requestId).assignment));
       if(launchRefusal) throw new Error(launchRefusal);
       const preparationStarted=Date.now();
+      let environment={state:'none',toolchain:null,preparedEnv:null};
       try {
         const state=await this.prepareDependencies(dir,input.base_sha,{repo:input.github_repo,checkRunId});
-        if(finishFacts&&state!=='none') finishFacts.preparation={state,duration_ms:Math.max(0,Date.now()-preparationStarted)};
+        // The owner's setup command (Design 1 of docs/design/any-client-any-repo.md) and the toolchains outside /usr.
+        environment=await this.prepareEnvironment(dir,input.base_sha,ownerAuthorization.spec,spec,{repo:input.github_repo,budgets:jobBudget,maskPaths:masked.paths,
+          cancelled:()=>{try{assertCurrentAuthority();return false;}catch{return true;}}});
+        const combined=environment.state!=='none'?environment.state:state;
+        if(finishFacts&&combined!=='none') finishFacts.preparation={state:combined,duration_ms:Math.max(0,Date.now()-preparationStarted)};
       } catch(error) {
         if(finishFacts) finishFacts.preparation={state:'failed',duration_ms:Math.max(0,Date.now()-preparationStarted)};
         throw error;
       }
       assertCurrentAuthority();
-      const hosted=await this.runConfined(requestId,dir,spec.argv,{...spec,host_budget:jobBudget,maskPaths:masked.paths,sourceExemptions:masked.sourceExemptions},{checkRunId,repo:input.github_repo,checkId,expectedSpec:template,
+      const hosted=await this.runConfined(requestId,dir,spec.argv,{...spec,host_budget:jobBudget,maskPaths:masked.paths,sourceExemptions:masked.sourceExemptions,toolchain:environment.toolchain,preparedEnv:environment.preparedEnv},{checkRunId,repo:input.github_repo,checkId,expectedSpec:template,
         onStarted:phase=>{
           if(phase==='check') try { this.store.recordCheckLaunchForDeadline(requestId,claimId,worker); }
           catch { /* A diagnostics update cannot stop an otherwise allowed check. */ }
@@ -2058,6 +2086,31 @@ export class Workspace {
     if(unprepared(resolvePreparedGoModules)&&unchangedFromBase(goInputs)&&unchangedFromBase(['go.sum'],{optional:true})) await prepare(prepareGoModulesInChild);
     return prepared?'prepared':reused?'reused':'none';
   }
+  // A check's commands may live outside /usr (uv, cargo, a JDK): resolve them on the bridge and bind them read-only. When the owner's
+  // check declares setup, the environment it builds from the base commit is prepared once per key and mounted at /cache.
+  // A job that changed a setup input is refused: the environment would not match the files the check runs on.
+  async prepareEnvironment(dir,baseSha,ownerSpec,spec,{repo=null,budgets,maskPaths=[],cancelled}={}) {
+    const setup=normalizeSetup(ownerSpec?.setup);
+    const toolchain=resolveBaseToolchain(dir,baseSha,[...(setup?[setup.argv[0]]:[]),...(spec.install_argv?[spec.install_argv[0]]:[]),spec.argv[0]]);
+    if(toolchain.missing.length) throw toolchainMissingError(toolchain.missing);
+    const bound=toolchain.binds.length||toolchain.pathDirs.length?{binds:toolchain.binds,pathDirs:toolchain.pathDirs}:null;
+    if(!setup) return {state:'none',toolchain:bound,preparedEnv:null};
+    for(const file of setup.inputs) {
+      const compared=comparePinnedDependencyInput(dir,baseSha,file,{optional:true});
+      if(compared==='unchanged') continue;
+      const code=compared==='changed'?'dependencies_changed_by_job':'setup_input_unverified';
+      throw Object.assign(new Error(compared==='changed'
+        ?`${code}: ${file} differs from the base commit; this check's environment is prepared from the base commit's ${setup.inputs.join(', ')}`
+        :`${code}: could not confirm that ${file} matches the base commit; restore it to the base commit's bytes and run the check again`),{code});
+    }
+    const exportBase=destination=>{
+      const run=spawnSync('/bin/sh',['-c','git -C "$1" archive --format=tar "$2" | tar -x -C "$3"','sh',dir,baseSha,destination],{env:gitEnv(),stdio:['ignore','ignore','pipe'],timeout:300000});
+      if(run.status!==0) throw Object.assign(new Error(`dependencies_install_failed: could not copy the base commit for setup (${String(run.stderr??'').trim().slice(0,300)||run.error?.message||'exit '+run.status})`),{code:'dependencies_install_failed'});
+    };
+    const prepared=await preparePreparedEnv({dir,setup,toolchain,repo,read:name=>baseBlob(dir,baseSha,name),budgets,exportBase,run:runHostBudget,cancelled,
+      maskPaths:source=>maskPaths.filter(name=>{try{fs.lstatSync(path.join(source,name));return true;}catch{return false;}})});
+    return {state:prepared.state,toolchain:bound,preparedEnv:{treePath:prepared.treePath}};
+  }
   async runConfined(requestId,dir,command,spec,{cancelled,checkRunId,repo=null,checkId=null,expectedSpec=null,executionInputSha256=null,onStarted}={}) {
     // Policy is rechecked at the only launch boundary; repository metadata
     // cannot opt the operator in or bypass the whole-repository read grant.
@@ -2084,7 +2137,7 @@ export class Workspace {
       if(fresh.refusal||JSON.stringify(fresh.spec?.first_party_build)!==JSON.stringify(spec.first_party_build))
         throw new Error('first_party_build_authority_changed');
     }
-    return runHostBudget({dir,budgets,...(executionInputSha256?{executionInputSha256}:{}),...(checkRunId?{checkRunId,receiptDir:path.join(root,'host-receipts')}:{}),firstPartyBuild:spec.first_party_build,maskPaths:spec.maskPaths,sourceExemptions:spec.sourceExemptions,
+    return runHostBudget({dir,budgets,...(executionInputSha256?{executionInputSha256}:{}),...(checkRunId?{checkRunId,receiptDir:path.join(root,'host-receipts')}:{}),firstPartyBuild:spec.first_party_build,maskPaths:spec.maskPaths,sourceExemptions:spec.sourceExemptions,toolchain:spec.toolchain??null,preparedEnv:spec.preparedEnv??null,
       onStarted,phases:[...(spec.install_argv?[{name:'install',argv:spec.install_argv}]:[]),{name:'check',argv:command}],
       cancelled:cancelled??(()=>this.store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(requestId)?.status!=='claimed')});
   }

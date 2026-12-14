@@ -12,7 +12,7 @@ import { installPlanBindingMatches, installPlanFields, serviceInstallPlanDigest 
 import { adminSocketPath } from './admin-socket.mjs';
 import { redactSinkText } from './redaction.mjs';
 import { initAsFiles, writeAtomic } from './as-files.mjs';
-import { parseWorkers } from './workers.mjs';
+import { parseWorkers, addWorker, validWorkerName } from './workers.mjs';
 import { loadCapacity } from './projects.mjs';
 import { parseArgs } from '../scripts/live-trial/common.mjs';
 import { buildQuery, closeExactRoute, ensureDurableRoute, explainRouteError, describeCandidate, describeDisclosure, gozarHomeFor, isPublished, requireExternalRoute, resolveGozar, resolveRouteWord, observeRetainedRoute, routeFailure, routeNotDispatched } from './gozar-routes.mjs';
@@ -25,7 +25,7 @@ import { serviceHomeFor, readDefaultHome, recordDefaultHome, forgetDefaultHome, 
 import { launchdLabels, launchAgentsDir, servicePlist, updatePlist, preflightAgentFile, preflightAgentPreview, writeAgentFile, writeAgentPreviewFile, loadAgent, unloadAgent, removeAgents, lintPlist, isLoaded } from './service-launchd.mjs';
 
 const REPO = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
-const SAFE_PATH = /^[A-Za-z0-9_@+=:,./-]+$/;
+export const SAFE_PATH = /^[A-Za-z0-9_@+=:,./-]+$/;
 const DEFAULT_INSTALL_PORT = 8789;
 const fail = message => { throw new Error(message); };
 
@@ -62,7 +62,7 @@ function validateTopology({ port, target, lanPort = null, verifyCmd }) {
 function parseOptions(argv, env) {
   const parsed = parseArgs(argv, {
     values: ['--home', '--public-url', '--port', '--target', '--worker', '--verify-cmd', '--route', '--lan-port'],
-    flags: ['--write-units-only', '--enable-workspace', '--enable-t3', '--auto-update', '--no-auto-update', '--json', '--help'],
+    flags: ['--write-units-only', '--enable-workspace', '--enable-t3', '--gozar', '--auto-update', '--no-auto-update', '--json', '--help'],
   });
   if (parsed._.length) fail(`unexpected argument ${parsed._[0]}`);
   if (parsed['--help']) return { help: true };
@@ -83,14 +83,14 @@ function parseOptions(argv, env) {
     if (argv[i] === '--worker') workers.push(argv[++i]);
     else if (argv[i].startsWith('--worker=')) workers.push(argv[i].slice('--worker='.length));
   }
-  if (workers.some(name => typeof name !== 'string' || !/^[a-z][a-z0-9_-]{0,31}$/.test(name) || ['pool', 'unknown'].includes(name))) {
+  if (!workers.every(validWorkerName)) {
     fail('--worker must be a lowercase name of up to 32 letters, digits, - or _');
   }
   if (new Set(workers).size !== workers.length) fail('--worker names must be unique');
   if (parsed['--verify-cmd']?.length > 4096) fail('--verify-cmd is too long');
   const route = parsed['--route'];
   if (route !== undefined && (!route || route.startsWith('-'))) fail('--route must name a Gozar route');
-  return { home, auto, homeExplicit: parsed['--home'] !== undefined, origin, port, target, lanPort, enableWorkspace: parsed['--enable-workspace'] === true, enableT3: parsed['--enable-t3'] === true, workers, verifyCmd: parsed['--verify-cmd'] ?? null,
+  return { home, auto, homeExplicit: parsed['--home'] !== undefined, origin, port, target, lanPort, enableWorkspace: parsed['--enable-workspace'] === true, enableT3: parsed['--enable-t3'] === true, gozar: parsed['--gozar'] === true, workers, verifyCmd: parsed['--verify-cmd'] ?? null,
     route, autoUpdate: parsed['--auto-update'] ? true : parsed['--no-auto-update'] ? false : undefined,
     writeUnitsOnly: parsed['--write-units-only'] === true, json: parsed['--json'] === true };
 }
@@ -175,7 +175,7 @@ function firstFreePort(start) {
   });
 }
 
-function unitName(home) { return `dalan-${createHash('sha256').update(home).digest('hex').slice(0, 10)}`; }
+export function unitName(home) { return `dalan-${createHash('sha256').update(home).digest('hex').slice(0, 10)}`; }
 
 function unitFiles(o, { home, repo = REPO, node = nodePath(process.execPath), proxy = null, recover = true } = {}) {
   const name = unitName(home);
@@ -188,7 +188,7 @@ function unitFiles(o, { home, repo = REPO, node = nodePath(process.execPath), pr
       `WorkingDirectory=${repo}`, `ExecStart=${node} ${path.join(repo, 'src/server.mjs')}`,
       ...(recover ? [`ExecStartPre=${node} ${path.join(repo, 'bin/dalan.mjs')} service recover --home ${home} --quiet`] : []),
       `Environment=HOME=${home}`, 'Environment=NODE_ENV=production', 'Environment=DALAN_AUTH_MODE=builtin',
-      'Environment=DALAN_BIND_HOST=127.0.0.1', 'Environment=DALAN_GOZAR_SERVICE=1', 'Environment=DALAN_CATALOG_PROFILE=stable',
+      'Environment=DALAN_BIND_HOST=127.0.0.1', `Environment=DALAN_GOZAR_SERVICE=${o.useGozar === false ? '0' : '1'}`, 'Environment=DALAN_CATALOG_PROFILE=stable',
       `Environment=DALAN_ENABLE_WORKSPACE=${o.enableWorkspace ? '1' : '0'}`, `Environment=DALAN_ENABLE_T3_TOOLS=${o.enableT3 ? '1' : '0'}`,
       `Environment=DALAN_PORT=${o.port}`, `Environment=PATH=${[path.dirname(node), '/usr/local/bin', '/usr/bin', '/bin'].join(':')}`,
       'UnsetEnvironment=OPENAI_API_KEY ANTHROPIC_API_KEY DALAN_LOOPBACK DOT_BRIDGE_LOOPBACK DALAN_WORKERS_FILE DOT_BRIDGE_WORKERS_FILE', 'Restart=on-failure', 'RestartSec=3', 'UMask=0077', '',
@@ -220,7 +220,7 @@ function findProxy() {
   return ['/usr/lib/systemd/systemd-socket-proxyd', '/lib/systemd/systemd-socket-proxyd'].find(file => fs.existsSync(file)) ?? null;
 }
 
-function profileFor(home, workers) {
+function profileFor(home, workers, workspace = false) {
   const file = path.join(defaultPath(home, '.config/dot-bridge'), 'workers.json');
   if (fs.existsSync(file)) {
     const stat = fs.lstatSync(file);
@@ -230,19 +230,22 @@ function profileFor(home, workers) {
     catch (error) { fail(`${file} is not a built-in OAuth worker profile: ${error.message}`); }
     if (!profile.workers.size || profile.legacy) fail(`${file} must contain a built-in OAuth worker profile`);
     const configuredWorkers = [...profile.workers.keys()].sort();
-    if (workers.length && JSON.stringify([...workers].sort()) !== JSON.stringify(configuredWorkers)) {
-      fail(`${file} already exists; omit --worker or pass its exact worker set, and keep its workers and repository grants`);
+    // A reinstall may ADD names (dalan worker add does the same); it never drops one, which would drop its repository grants.
+    const dropped = configuredWorkers.filter(name => workers.length && !workers.includes(name));
+    if (dropped.length) {
+      fail(`${file} already exists with worker${dropped.length === 1 ? '' : 's'} ${dropped.join(', ')}; pass the whole worker set or omit --worker. A reinstall keeps every configured worker and its repository grants (remove one with dalan worker remove)`);
     }
-    return { file, workers: [...profile.workers.keys()], existing: true };
+    const added = workers.filter(name => !configuredWorkers.includes(name));
+    return { file, workers: [...configuredWorkers, ...added].sort(), existing: true, added };
   }
   if (!workers.length) fail(`no ${file}; run dalan service migrate-workers first or pass --worker NAME`);
-  const value = { workers: Object.fromEntries(workers.map(name => [name, { repos: [] }])), default_execution: 'none' };
+  const value = { workers: Object.fromEntries(workers.map(name => [name, { repos: [], ...(workspace ? { workspaceAllowed: true } : {}) }])), default_execution: 'none' };
   parseWorkers(value, { builtin: true });
   return { file, workers, value, existing: false };
 }
 
 const POLICY_HOME_FILES = new Set([
-  'service-migration.json', 'workers.json', 'workers-audit.jsonl', 'workers-audit-checkpoint.sqlite',
+  'service-migration.json', 'workers.json', 'workers.json.bak', 'workers-audit.jsonl', 'workers-audit-checkpoint.sqlite',
   'workers-audit-checkpoint.sqlite-wal', 'workers-audit-checkpoint.sqlite-shm', 'workers-repos.json', 'limits.json',
 ]);
 const WORKSPACE_RUNTIME_DIRS = new Set(['artifacts', 'caches', 'host-receipts', 'mirrors', 'run', 'worktrees']);
@@ -314,7 +317,9 @@ function checkHomeScope(home, configDir, o, workers) {
     if (!installPlanBindingMatches(existing)) fail('the service receipt no longer matches the inspected install plan; refusing to change it');
     const wanted = installReceipt(home, configDir, o, workers);
     for (const field of installPlanFields) {
-      if (JSON.stringify(existing[field]) !== JSON.stringify(wanted[field])) fail(`${receiptFile} belongs to a different service configuration (${field}); refusing to change it`);
+      // dalan worker add leaves workers.json ahead of the receipt; the install records the added names.
+      if (field === 'workers' && Array.isArray(existing.workers) && existing.workers.every(name => wanted.workers.includes(name))) continue;
+      if (JSON.stringify(existing[field]) !== JSON.stringify(wanted[field])) fail(`${receiptFile} belongs to a different service configuration (${field}); refusing to change it${field === 'enable_workspace' ? '. To change repository tools on an installed service, run dalan service workspace on|off' : ''}`);
     }
     if (rootEntries.includes('.tmp')) validateWorkspaceRuntime(home);
     if (rootEntries.includes('.local')) assertRealDirectoryPath(defaultPath(home, '.local/share/dot-bridge'));
@@ -377,6 +382,7 @@ function prepareHome(o, profile) {
   const config = defaultPath(o.home, '.config/dot-bridge');
   fs.mkdirSync(config, { recursive: true, mode: 0o700 });
   if (!profile.existing) writePrivate(profile.file, `${JSON.stringify(profile.value, null, 2)}\n`);
+  for (const name of profile.added ?? []) addWorker(profile.file, name);
   initAsFiles(config, { publicUrl: o.origin });
   const envFile = path.join(config, 'env');
   if (!fs.existsSync(envFile)) writePrivate(envFile, `BRIDGE_PATH_SECRET=${randomBytes(32).toString('hex')}\n`);
@@ -426,6 +432,25 @@ function writeUnitPreview(dir, files) {
   } finally {
     fs.rmSync(staging, { recursive: true, force: true });
   }
+}
+
+// Without lingering, systemd stops the user's services at logout and does not start them after a reboot until the user logs in.
+// A failed check is silent: the warning is advice, never a reason to fail the install.
+function lingerWarning(env, spawn) {
+  let user;
+  try { user = env.USER || env.LOGNAME || os.userInfo().username; } catch { return null; }
+  if (!user || !/^[A-Za-z0-9._-]+$/.test(user)) return null;
+  const result = spawn('loginctl', ['show-user', user, '-p', 'Linger'], { encoding: 'utf8', env, timeout: 10000 });
+  if (result?.error || result?.status !== 0 || !/^Linger=no\s*$/m.test(result.stdout ?? '')) return null;
+  return `Linger is off for ${user}, so the bridge stops when you log out and does not start after a reboot until you log in. Fix: loginctl enable-linger ${user}`;
+}
+
+// The one command that makes a running service re-read workers.json; null when this home has no service receipt.
+export function serviceRestartCommand(home, { platform = process.platform, uid = process.getuid?.() } = {}) {
+  let receipt;
+  try { receipt = readReceipt(home); } catch { return null; }
+  if (!receipt?.unit) return null;
+  return platform === 'darwin' ? `launchctl kickstart -k user/${uid}/${launchdLabels(receipt.unit).service}` : `systemctl --user restart ${receipt.unit}.service`;
 }
 
 function runCommand(command, args, { env, spawn = spawnSync, timeout = 30000 } = {}) {
@@ -537,7 +562,7 @@ async function installServiceLocked(o, seams) {
   if (external && !o.writeUnitsOnly && o.target.port !== o.port) {
     fail('Route proof requires the target and Dalan listener to use the same port. A custom verification command cannot publish the address.');
   }
-  const profile = profileFor(o.home, o.workers ?? []);
+  const profile = profileFor(o.home, o.workers ?? [], o.enableWorkspace);
   assertRealDirectoryPath(path.dirname(profile.file));
   const unitDir = mac ? launchAgentsDir(env) : path.join(env.XDG_CONFIG_HOME && path.isAbsolute(env.XDG_CONFIG_HOME) ? env.XDG_CONFIG_HOME : path.join(os.homedir(), '.config'), 'systemd/user');
   assertRealDirectoryPath(unitDir, { owner: true });
@@ -549,12 +574,15 @@ async function installServiceLocked(o, seams) {
   const receiptFile = homeScope.receiptFile;
   const previous = homeScope.receipt ?? null;
   const autoUpdate = o.autoUpdate ?? previous?.auto_update ?? !homeScope.hasReceipt;
+  // An address the owner already serves needs no route broker. Gozar is used for a route it allocated, for an address an earlier install
+  // registered with it, or when the owner passes --gozar.
+  o = { ...o, useGozar: !external || o.gozar === true || !!previous?.route_handle };
   const current = path.join(o.home, 'current');
   const hasCurrent = fs.existsSync(current) || (() => { try { fs.lstatSync(current); return true; } catch (error) { if (error.code === 'ENOENT') return false; throw error; } })();
   if (hasCurrent && !fs.lstatSync(current).isSymbolicLink()) fail(`${current} must be the service package symlink`);
   const name = unitName(o.home), labels = launchdLabels(name);
   let files, enable = [];
-  if (mac) files = { [`${labels.service}.plist`]: servicePlist({ unit: name, node, home: o.home, port: o.port, enableWorkspace: o.enableWorkspace, enableT3: o.enableT3 }) };
+  if (mac) files = { [`${labels.service}.plist`]: servicePlist({ unit: name, node, home: o.home, port: o.port, enableWorkspace: o.enableWorkspace, enableT3: o.enableT3, gozarService: o.useGozar !== false }) };
   else {
     ({ files, enable } = unitFiles(o, { home: o.home, repo: current, node, proxy }));
     Object.assign(files, autoUpdateUnits({ home: o.home, unit: name, node }).files);
@@ -594,14 +622,18 @@ async function installServiceLocked(o, seams) {
     } else writeUnitPreview(unitDir, files);
     return { schema_version: 1, home: o.home, unit: mac ? labels.service : `${name}.service`, units: Object.keys(files), target: o.target.value, started: false, route: null, port_checked: false };
   }
-  gozar = seams.gozar ?? await resolveGozar({ env, home: previous?.gozar_home ?? pending?.home ?? gozarHome, custody: previous?.route_custody });
-  assertGozarStatePath({ ...env, GOZAR_HOME: previous?.gozar_home ?? pending?.home ?? gozarHome });
+  if (o.useGozar) {
+    gozar = seams.gozar ?? await resolveGozar({ env, home: previous?.gozar_home ?? pending?.home ?? gozarHome, custody: previous?.route_custody });
+    assertGozarStatePath({ ...env, GOZAR_HOME: previous?.gozar_home ?? pending?.home ?? gozarHome });
+  }
   const needsEnrollmentRestart = replaceLegacyUnit || !!previous && (!previous.repo || previous.enrollment_pending === true);
   const spawn = seams.spawn ?? spawnSync;
+  const warnings = [];
   if (!mac) {
     try { runCommand('systemctl', ['--user', 'show-environment'], { env, spawn }); }
     catch (error) { fail(`the user systemd manager is not reachable (${error.message}). Run \`systemctl --user status\` to see why; a login session or \`loginctl enable-linger\` may be needed.`); }
   }
+  if (!mac) { const linger = lingerWarning(env, spawn); if (linger) warnings.push(linger); }
   const routeHome = previous?.gozar_home ?? pending?.home ?? gozarHome;
   const custody = previous?.route_custody ?? routeCustodyPath({ HOME: os.homedir(), ...env }, routeHome);
   const consent = seams.consent ?? (async () => fail('A durable route needs your explicit approval in a terminal.'));
@@ -657,8 +689,15 @@ async function installServiceLocked(o, seams) {
     return row;
   };
   if (!homeScope.hasReceipt) {
-    writeServiceReceipt(receiptFile, `${JSON.stringify({ ...prepared, install_home_sha256: homeBinding, install_plan_sha256: planDigest, repo, node, unit_dir: unitDir, auto_update: autoUpdate, platform, route: o.route ?? saved?.routeName ?? null, gozar_home: routeHome, route_custody: custody, ...(allocated ? { route_handle: allocated } : {}) }, null, 2)}\n`, true);
+    writeServiceReceipt(receiptFile, `${JSON.stringify({ ...prepared, install_home_sha256: homeBinding, install_plan_sha256: planDigest, repo, node, unit_dir: unitDir, auto_update: autoUpdate, platform, route: o.route ?? saved?.routeName ?? null, ...(o.useGozar ? { gozar_home: routeHome, route_custody: custody } : {}), ...(allocated ? { route_handle: allocated } : {}) }, null, 2)}\n`, true);
     requireRecordedPlan = requireRecordedHome = true;
+  }
+  if (homeScope.hasReceipt && JSON.stringify(previous.workers) !== JSON.stringify(prepared.workers)) {
+    // Added workers: record the new set and its plan digest, so the checks below match the inspected plan.
+    if (serviceHomeDirectoryDigest(o.home, configDir) !== homeBinding) changedHome();
+    const row = readReceipt(o.home, receiptFile);
+    if (!row || !matchesStoredServiceHome(row, homeBinding)) changedHome();
+    writeServiceReceipt(receiptFile, `${JSON.stringify({ ...row, workers: prepared.workers, ...(row.install_plan_sha256 !== undefined ? { install_plan_sha256: planDigest } : {}) }, null, 2)}\n`);
   }
   if (!hasCurrent) fs.symlinkSync(repo, current);
   const homeFiles = prepareHome(o, profile);
@@ -694,8 +733,9 @@ async function installServiceLocked(o, seams) {
   let routeReply;
   const existingHandle = allocated ?? previous?.route_handle;
   try {
-    routeReply = existingHandle ? await gozar.routeStatus({ home: routeHome, handle: existingHandle }) : await allocateRoute(o.origin);
-    if (external) requireExternalRoute(routeReply, o.origin, o.target.value);
+    if (!o.useGozar) routeReply = { origin: o.origin, published: o.origin };
+    else routeReply = existingHandle ? await gozar.routeStatus({ home: routeHome, handle: existingHandle }) : await allocateRoute(o.origin);
+    if (o.useGozar && external) requireExternalRoute(routeReply, o.origin, o.target.value);
     if (routeReply.origin !== o.origin) throw routeFailure(routeReply, 'Gozar returned a different address from the saved service origin.');
   } catch (error) {
     fs.rmSync(homeFiles.resourceFile, { force: true });
@@ -706,7 +746,7 @@ async function installServiceLocked(o, seams) {
     writeServiceReceipt(receiptFile, `${JSON.stringify({ ...done, route_handle: routeReply.handle, gozar_home: routeHome, route_custody: custody }, null, 2)}\n`);
   }
   if (pending && readPendingInstall(pendingPath)?.operationId === pending.operationId) fs.rmSync(pendingPath, { force: true });
-  if (!isPublished(routeReply)) {
+  if (o.useGozar && !isPublished(routeReply)) {
     fs.rmSync(homeFiles.resourceFile, { force: true });
     throw routeFailure(routeReply, 'Gozar did not verify the route; the bridge is running and the route needs repair.');
   }
@@ -724,7 +764,6 @@ async function installServiceLocked(o, seams) {
     writeServiceReceipt(receiptFile, `${JSON.stringify(installed, null, 2)}\n`);
   }
   // The connector is ready. Leftover staging files from an interrupted install are best-effort cleanup.
-  const warnings = [];
   try {
     for (const name of fs.readdirSync(configDir)) {
       if (!/^service-install\.json\.[0-9a-f]{16}\.tmp$/.test(name)) continue;
@@ -736,7 +775,7 @@ async function installServiceLocked(o, seams) {
   }
   return { schema_version: 1, origin: routeReply.published, home: o.home, unit: mac ? labels.service : `${name}.service`, already_installed: homeScope.hasReceipt && !needsEnrollmentRestart, units: Object.keys(files), port: o.port,
     workers: profile.workers, public_url: `${o.origin}/<secret>/mcp`, resource_url_file: homeFiles.resourceFile,
-    target: o.target.value, started: true, route: routeReply, auto_update: autoUpdate,
+    target: o.target.value, started: true, route: o.useGozar ? routeReply : null, route_checked: o.useGozar, auto_update: autoUpdate,
     ...(warnings.length ? { warnings } : {}) };
 }
 
@@ -857,6 +896,20 @@ export async function serviceMain(argv, seams = {}) {
     if (!parsed['--quiet']) (seams.out ?? console.log)(JSON.stringify(result));
     return result;
   }
+  if (action === 'workspace') {
+    const parsed = parseArgs(args, { values: ['--home'], flags: ['--json', '--help'] });
+    if (parsed['--help']) return serviceMain(['help'], seams);
+    if (parsed._.length !== 1 || !['on', 'off'].includes(parsed._[0])) fail('use dalan service workspace on|off [--home DIR]');
+    const { setWorkspace } = await import('./service-workspace.mjs');
+    const result = await setWorkspace({ home: path.resolve(parsed['--home'] ?? serviceHomeFor(seams.env ?? process.env)), enabled: parsed._[0] === 'on' }, seams);
+    const out = seams.out ?? console.log;
+    if (parsed['--json']) out(JSON.stringify(result));
+    else if (!result.changed) out(`Repository tools are already ${result.workspace ? 'on' : 'off'}. Nothing changed.`);
+    else out(result.workspace
+      ? 'Repository tools are on. Your home, workers, grants and jobs are unchanged and the service restarted.\nRefresh the connector in each hosted worker so it sees the new tools, then grant a repository: dalan worker allow NAME OWNER/REPO'
+      : 'Repository tools are off. Your home, workers, grants and jobs are unchanged and the service restarted.\nRefresh the connector in each hosted worker so it stops seeing them.');
+    return result;
+  }
   if (['update', 'status', 'auto-update'].includes(action)) {
     const parsed = parseArgs(args, { values: ['--home'], flags: ['--check', '--yes', '--retry', '--json', '--help'] });
     if (parsed['--help']) return serviceMain(['help'], seams);
@@ -877,7 +930,7 @@ export async function serviceMain(argv, seams = {}) {
     return result;
   }
   if (action === 'help' || action === '--help' || !action) {
-    (seams.out ?? console.log)('Usage: dalan service install --worker NAME [--route NAME] [--home DIR] [--enable-workspace] [--enable-t3] [--auto-update|--no-auto-update]\n       dalan service install --public-url https://HOST --port N --target HOST:PORT [--home DIR] [--lan-port N] [--worker NAME ...] [--verify-cmd COMMAND] [--write-units-only]   (an address you already serve)\n       dalan service uninstall [--home DIR]\n       dalan service migrate-workers --home DIR --source workers.json [--source workers.json ...] [--source-db DB ...] [--workspace-worker NAME ...] [--json]\n       dalan service update [--check|--yes] [--retry] [--home DIR] [--json]\n       dalan service auto-update on|off [--home DIR]\n       dalan service status [--home DIR] [--json]\n       dalan service recover --home DIR [--quiet]\nNew installs check daily with jitter. Catalog changes stage until --yes authorizes a connector refresh. --check reports availability without installing. Runs under systemd on Linux and launchd on macOS.\nUninstall confirms removal of the saved public route before removing local files.');
+    (seams.out ?? console.log)('Usage: dalan service install --worker NAME [--route NAME] [--home DIR] [--enable-workspace] [--enable-t3] [--auto-update|--no-auto-update]\n       dalan service install --public-url https://HOST --port N --target HOST:PORT [--home DIR] [--lan-port N] [--worker NAME ...] [--verify-cmd COMMAND] [--gozar] [--write-units-only]   (an address you already serve; --gozar also registers it with Gozar to check it)\n       dalan service uninstall [--home DIR]\n       dalan service migrate-workers --home DIR --source workers.json [--source workers.json ...] [--source-db DB ...] [--workspace-worker NAME ...] [--json]\n       dalan service update [--check|--yes] [--retry] [--home DIR] [--json]\n       dalan service auto-update on|off [--home DIR]\n       dalan service workspace on|off [--home DIR]   (repository tools; keeps your data)\n       dalan service status [--home DIR] [--json]\n       dalan service recover --home DIR [--quiet]\nNew installs check daily with jitter. Catalog changes stage until --yes authorizes a connector refresh. --check reports availability without installing. Runs under systemd on Linux and launchd on macOS.\nUninstall confirms removal of the saved public route before removing local files.');
     return null;
   }
   if (action === 'uninstall') {
@@ -898,7 +951,7 @@ export async function serviceMain(argv, seams = {}) {
     if (parsed['--json']) out(JSON.stringify(result)); else { for (const line of result.removed) out(line); out(`Kept: ${result.kept}`); }
     return result;
   }
-  if (action !== 'install') fail('use dalan service install, uninstall, update, auto-update, status, recover or migrate-workers');
+  if (action !== 'install') fail('use dalan service install, uninstall, update, auto-update, workspace, status, recover or migrate-workers');
   const o = parseOptions(args, seams.env ?? process.env);
   if (o.help) return serviceMain(['help'], seams);
   const out0 = seams.out ?? console.log;
@@ -938,6 +991,7 @@ export async function serviceMain(argv, seams = {}) {
     out(`Public address: ${result.origin ?? o.origin ?? result.public_url}`);
     out(`Connector URL (keep private): in ${result.resource_url_file ?? path.join(result.home, 'resource-url')}`);
     if (result.route) out(`Route: ${result.route.verification?.status ?? 'unknown'}`);
+    else if (result.route_checked === false) out(`Route: not checked. Dalan did not contact a route service for your own address. Make sure ${result.origin} reaches 127.0.0.1:${result.port}.`);
     for (const warning of result.warnings ?? []) out(`Warning: ${warning}`);
     if (result.started) {
       out(`Updates: ${result.auto_update ? 'automatic, once a day' : 'off; run dalan service update'}`);

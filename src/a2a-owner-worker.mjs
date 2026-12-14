@@ -17,6 +17,7 @@ export function createA2aOwnerWorker({store,config,authenticatedFetch,connection
   if(!config)return null;
   const endpoint=new URL(config.endpoint);
   if(endpoint.protocol!=='https:'||endpoint.username||endpoint.password||endpoint.search||endpoint.hash||
+    // The two historical built-in pull-worker names stay reserved: one is the legacy default worker, and an A2A route must not shadow either.
     !validId(config.worker)||config.worker==='dot'||config.worker==='muse'||
     !validId(config.connection_id)||!validId(config.subject)||typeof connectionLive!=='function')fail('a2a_route_unqualified');
   const supported=(config.card?.supportedInterfaces??[]).filter(row=>row.url===endpoint.href&&row.protocolBinding==='JSONRPC'&&row.protocolVersion==='1.0');

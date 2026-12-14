@@ -24,6 +24,22 @@ Use this when a repository job returned a sealed patch and you want to open a dr
 
 Dalan commits at the pinned base in a temporary worktree, pushes a new `dalan/REQUEST_ID` branch, and opens a **draft**. It never replaces an existing branch, merges, or records a decision on the result. A branch alone does not prove the draft was opened.
 
+## From an agent with no terminal
+
+An agent that reaches Dalan only through MCP can call `dalan_publish` with `request_id` and `dir` (the absolute path of the local clone). It runs the same code as `dalan materialize`. `dry_run` defaults to `true`, so a first call only previews. Set `dry_run` to `false` to publish. The tool publishes only when the standing grant in `materialize.json` covers the repository, and it returns the draft's URL. It never passes `--approve`. When the policy asks for approval per pull request, it returns `owner_approval_required` with the exact command for the owner to run in a terminal: `dalan materialize REQUEST_ID --dir /path/to/clone --approve`.
+
+## If publishing fails
+
+Each failure names its fix:
+
+- `gh_missing`: install the GitHub CLI (https://cli.github.com) and run `gh auth login`.
+- `gh_not_signed_in`: run `gh auth login`.
+- `no_push_remote`: the clone has no single GitHub push URL for the job's repository. The message lists the remotes it found and gives the command, for example `git -C /path/to/clone remote set-url --push origin git@github.com:OWNER/REPO.git`. An ssh host alias such as `git@work-gh:OWNER/REPO.git` is accepted when `ssh -G work-gh` resolves to github.com.
+- `forge_unsupported`: the remote is on another host. Dalan publishes to GitHub only; run `dalan apply REQUEST_ID --dir /path/to/clone` and push the change yourself.
+- `git_identity_missing`: run `git -C /path/to/clone config user.name "Your Name"` and `git -C /path/to/clone config user.email you@example.com`.
+
+A failed `git` or `gh` step also carries the last part of its own error text, with secrets removed.
+
 ## Apply locally or record a decision instead
 
 ```sh

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createLentEnvironments, maskBuffer, readMasked, DEFAULT_LIMITS, LentError } from './lent-env.mjs';
+import { createLentEnvironments, maskBuffer, readMasked, DEFAULT_LIMITS, DEFAULT_ISOLATION, LentError } from './lent-env.mjs';
 
 const scratch = () => fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'lent-env-'));
 
@@ -102,5 +102,31 @@ test('the owner HOME variable overrides the run home even when the account fallb
     t.mock.method(os, 'homedir', () => '');
     assert.equal(createLentEnvironments({ file }).environment().env.HOME, '/fixture/lent-owner-home');
     assert.equal(createLentEnvironments({ file, home: '/fixture/lent-explicit-home' }).environment().env.HOME, '/fixture/lent-owner-home');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('isolation defaults to visible home and network on, and merges per key', () => {
+  const dir = scratch();
+  try {
+    const file = path.join(dir, 'lent-exec.json');
+    fs.writeFileSync(file, JSON.stringify({ environments: { sealed: { isolation: { home: 'hidden' } }, offline: { isolation: { network: 'off' } }, both: { isolation: { home: 'hidden', network: 'off' } } } }));
+    const envs = createLentEnvironments({ file });
+    assert.deepEqual(envs.environment('default').isolation, DEFAULT_ISOLATION);
+    assert.deepEqual(envs.environment('default').isolation, { home: 'visible', network: 'on' });
+    assert.deepEqual(envs.environment('sealed').isolation, { home: 'hidden', network: 'on' });
+    assert.deepEqual(envs.environment('offline').isolation, { home: 'visible', network: 'off' });
+    assert.deepEqual(envs.environment('both').isolation, { home: 'hidden', network: 'off' });
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('an invalid isolation setting is refused like the other environment fields', () => {
+  const dir = scratch();
+  try {
+    const file = path.join(dir, 'lent-exec.json');
+    for (const isolation of [{ home: 'gone' }, { network: 'maybe' }, { cpu: 'off' }, 'hidden', ['hidden'], null, { home: 1 }]) {
+      fs.writeFileSync(file, JSON.stringify({ environments: { a: { isolation } } }));
+      assert.throws(() => createLentEnvironments({ file }).environment('a'),
+        error => error.code === 'lent_exec_invalid' && /isolation/.test(error.message), JSON.stringify(isolation));
+    }
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

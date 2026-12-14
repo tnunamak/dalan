@@ -64,7 +64,7 @@ test('service install approves and proves an existing HTTPS origin, then removes
   try {
     const gozar = await resolveGozar({ env, home });
     const args = ['--public-url', origin, '--port', String(port), '--target', target, '--home', bridge];
-    const install = ['install', '--worker', 'fixture', '--no-auto-update', ...args];
+    const install = ['install', '--worker', 'fixture', '--no-auto-update', '--gozar', ...args];
     const startBridge = async () => {
       if (child) return true;
       child = spawn(process.execPath, ['src/server.mjs'], { cwd: repo,

@@ -59,7 +59,8 @@ import { createDrainRunner } from './drain-runner.mjs';
 import { renderAssignment, validateSubmissionAsync, canonicalGithubRepo } from './submission-policy.mjs';
 import { compileWorkOrder, reasonsFromError, strongest } from './work-order.mjs';
 import { requesterLocalContextMaxBytes } from './requester-local-context.mjs';
-import { adviceFor, adviceFromVerdict, lifecycleAdvice, ownerAccessError, publicOwnerDenial } from './requester-advice.mjs';
+import { anyHeld, dueFollowups, hasHeldFollowup, heldView, mayRun, notCompleted, priorOutcome, releaseBody, settle, submitAfter } from './held-followups.mjs';
+import { adviceFor, refusalText, adviceFromVerdict, lifecycleAdvice, ownerAccessError, publicOwnerDenial } from './requester-advice.mjs';
 import { assertNoDeclaredConsumer, unprovenSource } from './consumers.mjs';
 import { preflightPR } from './pr-preflight.mjs';
 import { admitImplementation } from './check-readiness.mjs';
@@ -72,6 +73,7 @@ import { createLentEnvironments, LentError } from './lent-env.mjs';
 import { createLentSource, createMirrorProvider } from './lent-source.mjs';
 import { createLentRuns } from './lent-run.mjs';
 import { attachedReferenceNames, createLentTools } from './lent-tools.mjs';
+import { createSavedTools } from './saved-tools.mjs';
 import { createPinOfferReadiness } from './pin-offer-readiness.mjs';
 import { authConfig, assertPublicRouteAuth, isLoopbackBindHost, protectedResource, challenge, verifyBearer, needScope } from './auth.mjs';
 import { beginMcpOutcome, recordMcpResponse, pathShape, uaToken } from './mcp-outcome.mjs';
@@ -90,8 +92,8 @@ import { createSignal } from './signal.mjs';
 import { adminSocketPathError, adminSocketPath, ensureAdminSocketDir } from './admin-socket.mjs';
 import { recentOwnedJobs } from './recent-requester-jobs.mjs';
 import { createToolRegistry, createT3PostHandler, RegistryError } from './tool-registry.mjs';
+import { SUPPORTED_ASSIGNMENT_VERSIONS, ASSIGNMENT_VERSION_REFUSAL, requireSupportedAssignmentVersion } from './contract-versions.mjs';
 import { WORKER_QUESTION_GUIDANCE } from './worker-instructions.mjs';
-import { createServiceVerifier } from '@tnunamak/gozar';
 import { acceptsMcpEventStream } from './mcp-sse.mjs';
 import { decodeMcpRequestBody, sdkHttpExchange, writeSdkHttpExchange, workerHttpResult } from './mcp-sdk-http.mjs';
 import { sdkDiscovery } from './mcp-sdk-discovery.mjs';
@@ -340,6 +342,14 @@ const lentClaimSource=({requestId,claimId,worker})=>{
   const {patch}=workspace.diff(ctx.dir,ctx.input.base_sha);
   return {repo:ctx.input.github_repo,request_id:requestId,claim_id:claimId,epoch:claim.epoch,base_sha:ctx.input.base_sha,patch,mirror:ctx.mirror};
 };
+const savedTools=createSavedTools({configDir});
+// Saving over a name, or unsaving it, withdraws the copies already attached to jobs, so the next call on them is refused at once (every call re-reads the registry).
+function revokeAttached(name) {
+  const row=toolRegistry.getTool(name);
+  const attached=!!row?.handler?.attached_request;
+  if(attached) toolRegistry.remove(name);
+  return attached?[name]:[];
+}
 const lentTools=createLentTools({store,lent:lentRuns,environments:lentEnvironments,source:lentSource,claimSource:lentClaimSource,now:()=>Date.now()});
 const toolRegistry=createToolRegistry({store,now:()=>store.nowMs(),handlers:{
   ...lentTools.handlers,
@@ -391,7 +401,7 @@ const toolRegistry=createToolRegistry({store,now:()=>store.nowMs(),handlers:{
         store.assertMutationConnection(requestId,claim,connection);
         if(hasUnqualifiedLocalAttachment(requestId))throw new Error('attachment_recipient_unavailable');
         if(row.assignment.paged_read_scope===true) throw new Error('paged read scope does not support artifacts');
-        if(!workspaceEnabled||!workerWorkspaceAllowed(worker,requestId)) throw new Error('capability_not_enabled');
+        if(!workspaceEnabled||!workerWorkspaceAllowed(worker,requestId)) throw new Error(refusalText('capability_not_enabled','Artifact tools (workspace) are not enabled for this worker.'));
         assertRepoAllowed(worker,row.assignment);
         return [requestId,claim.claim_id,claim.epoch,subject,connection];
       } catch(error) { throw assignmentRegistryRefusal(error); }
@@ -639,6 +649,8 @@ function publicWorkerGet(response) {
     const {actor,...approval}=response.destination_approval;
     response={...response,destination_approval:approval};
   }
+  // Delivery receipts are for the sender; the worker reads the notes themselves.
+  if(response.owner_notes) response={...response,owner_notes:response.owner_notes.map(({receipt,...note})=>note)};
   const questions=store.questions(response.request_id).map(({claim_id,subject,...question})=>question);
   if(questions.length) response={...response,questions};
   const {assignment,publication_authority,...rest}=response;
@@ -673,7 +685,7 @@ function adminOwner(req,idValue) { store.owner(id(idValue),req.headers['x-owner-
 // cannot be attributed to says why in one sentence naming the fix. A foreign
 // owner still gets the generic owner_access_unavailable denial.
 function cancelOwner(req,requestId) {
-  if(!store.hasAssignment(requestId)&&!store.pullQueue.row(requestId))
+  if(!store.hasAssignment(requestId)&&!store.pullQueue.row(requestId)&&!hasHeldFollowup(store.db,requestId))
     throw Object.assign(new Error(`no job "${requestId}" in this bridge home`),{code:'unknown_request'});
   try { adminOwner(req,requestId); }
   catch(e) {
@@ -1142,6 +1154,18 @@ function attachTerminalWaiter(req,res,requestId,timeoutMs,consume) {
   if(req.aborted||res.destroyed)detach();else poll();
 }
 
+// A held follow-up has no assignment to wait on: poll until it is released (then wait on the job), cancelled, or the time is up.
+async function waitHeld(req,res,requestId,timeoutMs,consume) {
+  const end=Date.now()+timeoutMs;
+  for(;;) {
+    const view=heldView(store.db,requestId);
+    if(!view) return attachWaiter(req,res,requestId,Math.max(1000,end-Date.now()),consume);
+    if(view.status==='cancelled') return json(res,200,{status:'cancelled',request_id:requestId,report_summary:null,blocker_text:null,artifact_ids:[],after:view.after,cancelled_reason:view.cancelled_reason});
+    if(Date.now()>=end||sealing()) return json(res,200,{status:'timeout',request_id:requestId,report_summary:null,blocker_text:null,artifact_ids:[],held:true,after:view.after});
+    await new Promise(resolve=>setTimeout(resolve,Math.min(250,Math.max(1,end-Date.now()))));
+    if(req.aborted||res.destroyed) return;
+  }
+}
 async function attachWaiter(req,res,requestId,timeoutMs,consume=true) {
   const immediate=store.get(requestId);
   if(['finished','cancelled'].includes(immediate.status)) return terminalWaitReply(res,requestId,consume);
@@ -1188,8 +1212,7 @@ async function attachWaiter(req,res,requestId,timeoutMs,consume=true) {
 // Stored only for this process and only for the currently verified grant.
 const lastOwnerOffer=new Map();
 const offerKey=({worker,connection_id})=>JSON.stringify([worker,connection_id]);
-const ownerBoundOffer=principal=>Boolean(as&&ownerBoundPullWorker(principal,releaseTargets()
-  .filter(pin=>pin.worker==='dot'||pin.worker==='muse')));
+const ownerBoundOffer=principal=>Boolean(as&&ownerBoundPullWorker(principal,releaseTargets()));
 // Measure the same admission intersection we advertise, never learned/hosted
 // advice. A verified subscription is required for this historical metric.
 const workerStarvation=createWorkerStarvation(store,demand=>inspectWorkerStarvation(store,demand,{
@@ -1200,7 +1223,7 @@ function recordStarvation(step) {
 }
 function ownerOfferStatus(){
   if(!as||!batchClaimProfile)return {};
-  return Object.fromEntries(releaseTargets().filter(({worker})=>worker==='dot'||worker==='muse').map(pin=>{
+  return Object.fromEntries(releaseTargets().map(pin=>{
     const {free_lanes,ready_queued,available}=store.batchClaimRoom(pin.subject,pin.worker,redeliveryLimits.laneCapacity,claimCapacity);
     const eligible_queued=store.listPending(pin.worker,{batch:true,signalCount:true,includeDeferred:true});
     return [pin.worker,{free_lanes,claimable_lanes:available,ready_queued,eligible_queued,last_observed_hint:lastOwnerOffer.get(offerKey(pin))??null}];
@@ -1570,7 +1593,8 @@ async function submitPolicy(body,req,dryRun) {
   if(body.worker!==undefined||body.relationship_id!==undefined||body.command_key!==undefined||body.supersedes!==undefined||body.revises!==undefined||body.follows!==undefined||body.caller_waiting!==undefined||body.required_capabilities!==undefined||body.max_queued!==undefined||body.defer_queued!==undefined||body.destination_revision!==undefined) throw new Error('routing v1 cannot combine single-target, relationship, command, supersede, revise or capacity options');
   if(!body.assignment||typeof body.assignment!=='object'||Array.isArray(body.assignment)||typeof body.assignment.request_id!=='string'||!/^[-\w]{8,128}$/.test(body.assignment.request_id)||body.assignment.request_id.startsWith(PULL_PAGE_PREFIX)) throw new Error('invalid assignment request_id');
   if(!Array.isArray(body.assignment.inputs)) throw new Error('invalid assignment inputs');
-  if(body.assignment.schema_version!==1||typeof body.assignment.brief!=='string'||!body.assignment.brief.trim()||typeof body.assignment.expected_output!=='string'||typeof body.assignment.execution_scope!=='string')throw new Error('invalid assignment: needs schema_version 1, brief, inputs, expected_output and execution_scope');
+  requireSupportedAssignmentVersion(body.assignment);
+  if(typeof body.assignment.brief!=='string'||!body.assignment.brief.trim()||typeof body.assignment.expected_output!=='string'||typeof body.assignment.execution_scope!=='string')throw new Error('invalid assignment: needs schema_version 1, brief, inputs, expected_output and execution_scope');
   const identity=renderAssignment(body.assignment),routing=routingPolicy(body.routing,identity),owner=str(body.owner_token,'owner_token',128);
   const old=store.pullQueue.row(identity.request_id),oldOptions=old?JSON.parse(old.options):null;
   const execution=body.execution===undefined?oldOptions?.execution??workers.defaultExecution:parseExecution(body.execution);
@@ -1615,11 +1639,11 @@ async function submitPolicy(body,req,dryRun) {
       for(const worker of routing.allowed_workers) {
         try { relationships.push([worker,store.relationshipForSubmission(worker)?.relationship_id??null]); }
         catch(error) {
-          if(error.message!=='relationship_ended')throw error;
+          if(!error.message.startsWith('relationship_ended'))throw error;
           excludedWorkers.push(worker);
         }
       }
-      if(!relationships.length)throw new Error('relationship_ended');
+      if(!relationships.length)throw new Error(refusalText('relationship_ended'));
       options.relationships=Object.fromEntries(relationships);
     }
     return store.pullQueue.submit(payload,identity,options,routing,approvals,owner,{dryRun});
@@ -1832,7 +1856,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
   a=repaired.args;
   validate(name,a,registryDefinition??undefined);
   if(oauth) needScope(principal,scopeFor(name));
-  if(disabled.has(name)&&!(workspaceEnabled&&workerWorkspaceAllowed(worker,a?.request_id))) throw new Error('capability_not_enabled');
+  if(disabled.has(name)&&!(workspaceEnabled&&workerWorkspaceAllowed(worker,a?.request_id))) throw new Error(refusalText('capability_not_enabled',`Tool ${name} needs workspace tools, which are not enabled for this worker.`));
   if(a.request_id===absentId&&disabled.has(name)) throw new Error('assignment not found');
   const subject=principal.subject,connectionId=principal.builtin?(principal.connection_id??''):null;
   const strictJob=typeof a.request_id==='string'&&store.isProtocolJob(a.request_id);
@@ -2041,7 +2065,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
               // artifacts, output paths, or explicitly requested artifacts. Store.finish still enforces the claim.
             }
           }
-          if(a.artifact_ids?.length) { if(!workerWorkspaceEnabled) throw new Error('capability_not_enabled'); store.assertSealedArtifacts(requestId,claimId,a.artifact_ids); }
+          if(a.artifact_ids?.length) { if(!workerWorkspaceEnabled) throw new Error(refusalText('capability_not_enabled','Artifacts (workspace tools) are not enabled for this worker.')); store.assertSealedArtifacts(requestId,claimId,a.artifact_ids); }
           if(workerWorkspaceEnabled) await workspace.makeRoom(requestId);
           // Recheck after the last await. The evidence capture below runs inside the finish transaction, after finishOnce's own
           // connection check, so a patch artifact is never committed for a holder that lost the connection.
@@ -2275,7 +2299,8 @@ async function dispatch(message,principal,signal,callId,onOffer,onReleaseSent) {
     default: throw Object.assign(new Error('method not found'),{code:-32601});
   }
 }
-const verifyService=builtinMode&&readEnv('DALAN_GOZAR_SERVICE')==='1'?createServiceVerifier():null;
+// Gozar loads only for an install that uses one of its routes; an address the owner serves never loads it.
+const verifyService=builtinMode&&readEnv('DALAN_GOZAR_SERVICE')==='1'?(await import('@tnunamak/gozar')).createServiceVerifier():null;
 const requesterWorker=readEnv('DALAN_A2A_REQUESTER_WORKER');
 const requesterConnection=readEnv('DALAN_A2A_REQUESTER_CONNECTION');
 const requesterTarget=readEnv('DALAN_A2A_REQUESTER_TARGET');
@@ -2467,9 +2492,19 @@ const adminServer=http.createServer(async(req,res)=>{
     if(operation?.w2Consent===true)assertW2PrivateSubmission(body);
     log({kind:'admin_call',route:url.pathname,method:req.method});
     if(url.pathname==='/submit'&&(url.searchParams.get('dry_run')==='1'||body.dry_run===true)) throw new Error('dry run requires POST /submit-preview; /submit always submits');
+    if(url.pathname==='/submit-preview'&&body.after!==undefined) throw new Error('after is judged when the predecessor ends; --dry-run cannot preview it');
+    if(url.pathname==='/submit'&&body.after!==undefined) {
+      // A predecessor still open: the submit is held and answered here. One that ended: body is rewritten and submitted below.
+      const reply=submitAfter(store,body);
+      if(reply) return json(res,200,reply);
+    } else if(url.pathname==='/submit'&&body.follows===undefined&&typeof body.assignment?.request_id==='string'&&hasHeldFollowup(store.db,body.assignment.request_id)) {
+      // A retry of a held submit by its plain ID: same owner, same answer. The release replay carries follows, so it passes through.
+      store.owner(body.assignment.request_id,body.owner_token);
+      return json(res,200,{...heldView(store.db,body.assignment.request_id),duplicate:true});
+    }
     if((url.pathname==='/submit'||url.pathname==='/submit-preview')&&body.routing!==undefined) {
       if(body.w2_return!==undefined)throw new Error('w2_inbox_only_does_not_support_policy_routing');
-      if(body.tools!==undefined) throw new Error('attach_requires_one_worker: a job with attached tools must name its worker (--worker NAME), not a routing policy');
+      if(body.tools!==undefined||body.tool_names!==undefined) throw new Error('attach_requires_one_worker: a job with attached tools must name its worker (--worker NAME), not a routing policy');
       if(body.subagent_id!==undefined||req.headers['x-subagent-owner-capability']!==undefined) throw new Error('subagent_unavailable');
       return json(res,200,await submitPolicy(body,req,url.pathname==='/submit-preview'));
     }
@@ -2508,9 +2543,10 @@ const adminServer=http.createServer(async(req,res)=>{
       const subagentGrant=store.checkSubagentSubmission(body.assignment.request_id,owner,subagentOptions,
         [follows?.prior_id,revises?.prior_id,supersedes?.target_id]);
       const privateOwnerProse=delivery.mode==='none'&&subagentGrant!==null&&req.headers['x-owner-capability']===owner;
+      requireSupportedAssignmentVersion(body.assignment);
       let payload=renderAssignment(body.assignment);
-      if(!payload||payload.schema_version!==1||!payload.brief||!Array.isArray(payload.inputs)||typeof payload.expected_output!=='string'||typeof payload.execution_scope!=='string') {
-        const wrong=payload?[payload.schema_version!==1&&'schema_version (must be 1)',!payload.brief&&'brief',!Array.isArray(payload.inputs)&&'inputs (an array)',typeof payload.expected_output!=='string'&&'expected_output (a string)',typeof payload.execution_scope!=='string'&&'execution_scope (a string)'].filter(Boolean):[];
+      if(!payload||!payload.brief||!Array.isArray(payload.inputs)||typeof payload.expected_output!=='string'||typeof payload.execution_scope!=='string') {
+        const wrong=payload?[!payload.brief&&'brief',!Array.isArray(payload.inputs)&&'inputs (an array)',typeof payload.expected_output!=='string'&&'expected_output (a string)',typeof payload.execution_scope!=='string'&&'execution_scope (a string)'].filter(Boolean):[];
         throw new Error(`invalid assignment: needs schema_version 1, brief, inputs, expected_output and execution_scope${wrong.length?`; missing or wrong: ${wrong.join(', ')}`:''}`);
       }
       const continuingSelection=body.continuing_worker_selection===true;
@@ -2593,10 +2629,16 @@ const adminServer=http.createServer(async(req,res)=>{
       }
       assertRepoAllowed(storedTarget??target??'dot',payload);
       // Attached command tools: only a requester holding the owner key may attach, and every refusal comes before anything is stored.
-      let attachPrepared=null;
-      if(body.tools!==undefined) {
-        try { adminOperator(req); } catch { throw new Error('attach_requires_owner: attaching tools to a job needs the owner key (run dalan submit from the owner account on this computer)'); }
-        try { attachPrepared=await lentTools.prepareAttach(toolRegistry,body.tools,{requestId:payload.request_id,worker:storedTarget??target??'dot',exists:retry}); }
+      let attachPrepared=null,attachSaved=[];
+      const attachExpiries={};
+      if(body.tools!==undefined||body.tool_names!==undefined) {
+        // Inline definitions need the owner key. A saved name needs none: the owner saving the tool on this computer was the grant.
+        if(body.tools!==undefined) { try { adminOperator(req); } catch { throw new Error('attach_requires_owner: attaching an inline tool definition to a job needs the owner key (run dalan submit from the owner account on this computer, or ask the owner to save the tool with dalan tool save --file PATH and attach it by name with --use-tool NAME)'); } }
+        const savedNow=body.tool_names!==undefined?savedTools.resolve(body.tool_names,{worker:storedTarget??target??'dot',repo:payload.inputs?.[0]?.github_repo}):[];
+        for(const saved of savedNow) if(saved.expires_at) attachExpiries[saved.tool.name]=saved.expires_at;
+        attachSaved=savedNow.map(saved=>saved.tool.name);
+        const attachSpecs=[...(body.tools??[]),...savedNow.map(saved=>saved.tool)];
+        try { attachPrepared=await lentTools.prepareAttach(toolRegistry,attachSpecs,{requestId:payload.request_id,worker:storedTarget??target??'dot',exists:retry}); }
         catch(error) { if(error instanceof LentError||error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
       }
       const admittedNonRepoNames=attachedReferenceNames(attachPrepared,payload.request_id);
@@ -2730,7 +2772,7 @@ const adminServer=http.createServer(async(req,res)=>{
       const attachedNow=[];
       if(!store.hasAssignment(payload.request_id)) lentTools.dropOrphans(toolRegistry,id=>store.hasAssignment(id),payload.request_id);
       if(attachPrepared) {
-        try { for(const name of lentTools.commitAttach(toolRegistry,attachPrepared,{requestId:payload.request_id,worker:storedTarget??target??'dot',exists:store.hasAssignment(payload.request_id)})) attachedNow.push(name); }
+        try { for(const name of lentTools.commitAttach(toolRegistry,attachPrepared,{requestId:payload.request_id,worker:storedTarget??target??'dot',exists:store.hasAssignment(payload.request_id),expiries:attachExpiries})) attachedNow.push(name); if(attachSaved.length) log({kind:'saved_tool_attach',request_id:payload.request_id,worker:storedTarget??target??'dot',tools:attachSaved}); }
         catch(error) { if(error instanceof LentError||error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
       }
       mutationMayHaveCommitted=true;
@@ -2774,6 +2816,8 @@ const adminServer=http.createServer(async(req,res)=>{
     }
     if(url.pathname==='/get') {
       const requestId=id(url.searchParams.get('id'));
+      const heldRead=heldView(store.db,requestId);
+      if(heldRead) { adminOwner(req,requestId); return json(res,200,heldRead); }
       if(serveW2InboxProjection({store,requestId,operation,parameters:url.searchParams,
         owner:req.headers['x-owner-capability'],res,json}))return;
       const offerFingerprint=url.searchParams.get('offer_fingerprint');
@@ -2866,6 +2910,7 @@ const adminServer=http.createServer(async(req,res)=>{
       const requestId=id(url.searchParams.get('id')); adminOwner(req,requestId);
       const seconds=Number(url.searchParams.get('timeout')??300);
       if(!Number.isInteger(seconds)||seconds<1||seconds>3600) throw new Error('timeout must be an integer from 1 to 3600 seconds');
+      if(heldView(store.db,requestId)) return await waitHeld(req,res,requestId,seconds*1000,url.searchParams.get('peek')!=='1');
       return await attachWaiter(req,res,requestId,seconds*1000,url.searchParams.get('peek')!=='1');
     }
     // `dalan inbox --mark-read`: record the owner read (the same marker as /get) for each owned request, returning no results.
@@ -2914,17 +2959,35 @@ const adminServer=http.createServer(async(req,res)=>{
       } catch(error) { if(error instanceof LentError||error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
     }
     if(url.pathname==='/tools'&&req.method==='GET') { adminOperator(req); return json(res,200,{tools:toolRegistry.list()}); }
+    if(url.pathname==='/tools/saved'&&req.method==='GET') { adminOperator(req); return json(res,200,savedTools.list()); }
+    if(url.pathname==='/tools/save'&&req.method==='POST') {
+      adminOperator(req);
+      // The same validation a per-job --tool definition gets, before anything is written.
+      const definition=savedTools.definitionOf(body.spec);
+      revokeAttached(definition.name); // saving over a name withdraws the copies already attached; new jobs get the new definition
+      try { await lentTools.prepareAttach(toolRegistry,[definition],{requestId:'saved-tool-validation',worker:'saved'}); }
+      catch(error) { if(error instanceof LentError||error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
+      const saved=savedTools.save(body.spec);
+      log({kind:'saved_tool_save',tool:saved.name});
+      return json(res,200,saved);
+    }
+    if(url.pathname==='/tools/unsave'&&req.method==='POST') {
+      adminOperator(req);
+      const removed=savedTools.unsave(body.name);
+      log({kind:'saved_tool_unsave',tool:removed.name,revoked_attachments:revokeAttached(removed.name)});
+      return json(res,200,removed);
+    }
     if(url.pathname.startsWith('/tools/')&&req.method==='POST') {
       adminOperator(req);
       try {
         const action=url.pathname.slice(7);
         if(action==='add') return json(res,200,toolRegistry.registerOwner(body.spec));
         if(action==='remove') return json(res,200,toolRegistry.remove(body.name));
-        if(action==='grant') { toolRegistry.grant(body.name,body.worker,body.scope); return json(res,200,{name:body.name,worker:body.worker,granted:true}); }
+        if(action==='grant') { const granted=toolRegistry.grant(body.name,body.worker,body.scope,{for:body.for,expires_at:body.expires_at}); return json(res,200,{name:body.name,worker:body.worker,granted:true,expires_at:granted.expires_at}); }
         if(action==='revoke') { toolRegistry.revoke(body.name,body.worker); return json(res,200,{name:body.name,worker:body.worker,granted:false}); }
       } catch(error) { if(error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
     }
-    if(url.pathname==='/status') return json(res,200,{worker_pull_offers:ownerOfferStatus(),owner_alert_channel:ownerNotices.status().channel,owner_attention:ownerNotices.status(),owner_features:{continuing_subagents:1,active_correction:1},worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : workers.workers.size === 1 ? [...workers.workers.keys()][0] : null,...store.status({limits:redeliveryLimits,capacity:claimCapacity}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null});
+    if(url.pathname==='/status') return json(res,200,{worker_pull_offers:ownerOfferStatus(),owner_alert_channel:ownerNotices.status().channel,owner_attention:ownerNotices.status(),owner_features:{continuing_subagents:1,active_correction:1},worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : workers.workers.size === 1 ? [...workers.workers.keys()][0] : null,...store.status({limits:redeliveryLimits,capacity:claimCapacity}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,supported_assignment_versions:[...SUPPORTED_ASSIGNMENT_VERSIONS],owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null});
     if(metricsRead) {
       if(process.env.DALAN_METRICS_DISABLED==='1')return json(res,503,{error:'metrics_disabled',
         reason:'The owner turned metrics off on this bridge because computing them stops it from serving workers. Unset DALAN_METRICS_DISABLED to turn them on again.'});
@@ -2946,7 +3009,9 @@ const adminServer=http.createServer(async(req,res)=>{
     if(['/accept','/reject'].includes(url.pathname)&&req.method==='POST') {
       const requestId=id(body.id); adminOwner(req,requestId);
       const note=body.note===undefined||body.note===null?null:str(body.note,'note',4096);
-      return json(res,200,store.verdict(requestId,url.pathname==='/accept',note));
+      const actor_kind=['person','agent','policy'].includes(body.actor_kind)?body.actor_kind:undefined;
+      const expected=body.expected_result_digest===undefined||body.expected_result_digest===null?undefined:str(body.expected_result_digest,'expected_result_digest',128);
+      return json(res,200,store.verdict(requestId,url.pathname==='/accept',note,{via:actor_kind==='agent'?'mcp':'cli',actor_kind,expected_result_digest:expected}));
     }
     if(url.pathname==='/result-ack'&&req.method==='POST') {
       const requestId=id(body.id); adminOwner(req,requestId);
@@ -2958,7 +3023,9 @@ const adminServer=http.createServer(async(req,res)=>{
     if(url.pathname==='/decide'&&req.method==='POST') {
       const requestId=id(body.id); adminOwner(req,requestId);
       if(body.decision==='stale') throw new Error('stale is recorded by the sweep only');
-      const via=['cli','apply','adapter'].includes(body.via)?body.via:'cli';
+      const via=['cli','apply','adapter','mcp'].includes(body.via)?body.via:'cli';
+      const actor_kind=['person','agent','policy'].includes(body.actor_kind)?body.actor_kind:undefined;
+      const expected_result_digest=body.expected_result_digest===undefined||body.expected_result_digest===null?undefined:str(body.expected_result_digest,'expected_result_digest',128);
       // The two-phase apply: reserve (the stale check), then confirm or release once the patch is written or has failed.
       if(body.phase!==undefined) {
         if(body.decision!=='applied'||!['reserve','confirm','release'].includes(body.phase)) throw new Error('phase is reserve, confirm or release, and goes with decision applied');
@@ -2967,9 +3034,9 @@ const adminServer=http.createServer(async(req,res)=>{
         if(body.phase==='reserve') return json(res,200,store.reserveApply(requestId));
         const attempt=body.attempt===undefined||body.attempt===null?undefined:str(body.attempt,'attempt',128);
         if(body.phase==='release') return json(res,200,store.releaseApply(requestId,{attempt,force:body.force===true,reason:body.reason===undefined||body.reason===null?null:str(body.reason,'reason',512)}));
-        return json(res,200,store.confirmApply(requestId,{attempt,note:body.note===undefined||body.note===null?null:str(body.note,'note',4096),via}));
+        return json(res,200,store.confirmApply(requestId,{attempt,note:body.note===undefined||body.note===null?null:str(body.note,'note',4096),via,actor_kind,expected_result_digest}));
       }
-      return json(res,200,store.decide(requestId,String(body.decision),{note:body.note===undefined||body.note===null?null:str(body.note,'note',4096),via}));
+      return json(res,200,store.decide(requestId,String(body.decision),{note:body.note===undefined||body.note===null?null:str(body.note,'note',4096),via,actor_kind,expected_result_digest}));
     }
     if(url.pathname==='/lifecycle'&&req.method==='POST') {
       adminOperator(req);
@@ -2997,7 +3064,7 @@ const adminServer=http.createServer(async(req,res)=>{
       adminOperator(req);
       const relationshipId=str(body.relationship_id,'relationship_id',128);
       const changed=store.db.prepare('UPDATE relationships SET ended_at=COALESCE(ended_at,?) WHERE relationship_id=?').run(new Date(store.nowMs()).toISOString(),relationshipId);
-      if(!changed.changes) throw new Error('relationship_not_found');
+      if(!changed.changes) throw new Error(refusalText('relationship_not_found'));
       return json(res,200,{relationship:store.db.prepare('SELECT * FROM relationships WHERE relationship_id=?').get(relationshipId)});
     }
     if(url.pathname==='/grants'&&req.method==='GET') {
@@ -3005,15 +3072,15 @@ const adminServer=http.createServer(async(req,res)=>{
       const currentWorkers=loadEffectiveOwnerWorkers(workersFile);
       const grants=[
         ...store.db.prepare("SELECT c.*,a.relationship_id FROM claims c JOIN assignments a USING(request_id) WHERE c.state='active' AND a.status='claimed'").all().filter(row=>!store.leaseExpired(row)).map(row=>({request_id:row.request_id,worker:row.worker,relationship_id:row.relationship_id,expires_at:store.leaseExpiresAt(row),enforcer:'claim_lease'})),
-        ...store.db.prepare('SELECT g.tool,g.worker,g.granted_at,g.scope FROM tool_grants g JOIN registered_tools t ON t.name=g.tool WHERE t.enabled=1')
-          .all().map(({scope:rawScope,...row})=>{
+        ...store.db.prepare('SELECT g.tool,g.worker,g.granted_at,g.scope,g.expires_at AS grant_expires_at FROM tool_grants g JOIN registered_tools t ON t.name=g.tool WHERE t.enabled=1')
+          .all().map(({scope:rawScope,grant_expires_at,...row})=>{
             let scope=rawScope;
             if(rawScope!==null) {
               try {scope=JSON.parse(rawScope);}
               catch {scope=safeDiagnostic(rawScope,300);}
             }
             return {...row,worker:row.worker.startsWith('@')?row.worker.slice(1):row.worker,
-              scope,expires_at:scope?.expires_at??null,enforcer:'tool_registry'};
+              scope,expires_at:grant_expires_at??scope?.expires_at??null,age_seconds:Math.max(0,Math.floor((Date.now()-Date.parse(row.granted_at))/1000)),enforcer:'tool_registry'};
           }),
         ...store.db.prepare('SELECT d.request_id,d.revision,d.approved_at,a.relationship_id FROM destination_approvals d JOIN assignments a USING(request_id)').all().map(row=>({...row,enforcer:'destination_approval',expires_at:null})),
         ...store.activeSubscriptions().map(({id,principal,worker,expires_at})=>({id,principal,worker,expires_at,enforcer:'subscription'})),
@@ -3173,6 +3240,7 @@ const adminServer=http.createServer(async(req,res)=>{
       if(rejected) log({kind:'submit_rejected',...rejected,status:503,reason:e.code,attempt_latency_ms:Date.now()-requestStartedAt});
       return json(res,503,{code:e.code,error:e.message,request_certainty:mutationMayHaveCommitted?'unconfirmed':'declined'});
     }
+    if(e.code===ASSIGNMENT_VERSION_REFUSAL&&e.refusal)return json(res,400,{...e.refusal,request_certainty:'declined'});
     if(e.code==='unknown_request')return json(res,404,{code:'unknown_request',error:e.message,request_certainty:'not_sent'});
     if(e.code==='owner_unattributable')return json(res,400,{code:'owner_unattributable',error:e.message,request_certainty:'not_sent'});
     if(e.owner_access_unavailable===true) return json(res,400,publicOwnerDenial());
@@ -3337,6 +3405,41 @@ function maintain() {
     store.retireUnknownSubscriptions();
   } catch(error) { log({kind:'maintenance_error',reason:error.message}); }
 }
+// Release held follow-ups whose predecessor ended: the stored submit goes back through the owner socket's /submit, so it meets the
+// same admission as any submit, under today's policy. A 503 or a socket error is not a verdict: the row stays held and is retried.
+function replaySubmit(body) {
+  return new Promise((resolve,reject)=>{
+    const payload=JSON.stringify(body);
+    const request=http.request({socketPath:socket,method:'POST',path:'/submit',headers:{'content-type':'application/json','content-length':Buffer.byteLength(payload)}},response=>{
+      const chunks=[];response.on('data',c=>chunks.push(c));
+      response.on('end',()=>{let parsed=null;try{parsed=JSON.parse(Buffer.concat(chunks).toString('utf8'));}catch{}resolve({status:response.statusCode,body:parsed});});
+    });
+    request.on('error',reject);request.end(payload);
+  });
+}
+let releasingFollowups=false;
+async function releaseFollowups() {
+  if(releasingFollowups||sealing()||updateWindowOpen()||!anyHeld(store.db)) return;
+  releasingFollowups=true;
+  try {
+    for(const held of dueFollowups(store.db)) {
+      const outcome=priorOutcome(store.db,held.prior_id);
+      if(!mayRun(held,outcome)) { settle(store,held.request_id,'cancelled',notCompleted(held.prior_id,outcome)); log({kind:'followup_cancelled',request_id:held.request_id,reason:'predecessor_not_completed'}); continue; }
+      // An owner cancel between the read of the due rows and now wins.
+      if(heldView(store.db,held.request_id)?.status!=='held') continue;
+      let replay;
+      try { replay=releaseBody(store,held,outcome); }
+      catch(error) { settle(store,held.request_id,'cancelled',`release_refused: ${String(error?.message).slice(0,500)}`); continue; }
+      let reply;
+      try { reply=await replaySubmit(replay); }
+      catch(error) { log({kind:'followup_release_deferred',request_id:held.request_id,reason:String(error?.message).slice(0,200)}); return; }
+      if(reply.status===200) { settle(store,held.request_id,'released'); log({kind:'followup_released',request_id:held.request_id,prior_id:held.prior_id}); }
+      else if(reply.status===503) return;
+      else { settle(store,held.request_id,'cancelled',`release_refused: ${String(reply.body?.error??`HTTP ${reply.status}`).slice(0,500)}`); log({kind:'followup_cancelled',request_id:held.request_id,reason:'release_refused'}); }
+    }
+  } catch(error) { log({kind:'followup_release_error',reason:String(error?.message).slice(0,200)}); }
+  finally { releasingFollowups=false; }
+}
 const runDrain=createDrainRunner(drain,log);
 ensureAdminSocketDir(socket);
 try { fs.unlinkSync(socket); } catch(e) { if(e.code!=='ENOENT') throw e; }
@@ -3373,6 +3476,8 @@ if(workspace) {
 setInterval(()=>{if(!sealing()&&t3PostHandler.hasHeld())void trackRestartEffect(()=>t3PostHandler.flushDue()).catch(()=>{});},60000).unref();
 setInterval(maintain,500).unref(); maintain();
 setInterval(runDrain,500).unref(); runDrain();
+// The bridge's own finish and cancel paths are many; one cheap indexed check twice a second catches every ending, and a restart.
+setInterval(()=>void releaseFollowups(),500).unref();
 // A wake held because its parent was interrupted goes back to the queue once the parent runs again (see the T3 destination).
 let releasingHeld=false;
 const releaseHeldWakes=async()=>{

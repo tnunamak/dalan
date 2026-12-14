@@ -43,6 +43,7 @@ try {
     const r=spawnSync('git',args.map(a=>a===${JSON.stringify(remote)}?${JSON.stringify(bare)}:a),{stdio:'inherit'});process.exit(r.status??1);`);
   executable(process.env.DALAN_GH,`const fs=require('node:fs'),{execFileSync}=require('node:child_process');const a=process.argv.slice(2);
     fs.appendFileSync(${JSON.stringify(forgeTrace)},JSON.stringify(a)+'\\n');
+    if(a[0]==='auth') process.exit(0);
     if(a[0]==='repo') console.log('main');
     else if(fs.existsSync(${JSON.stringify(fail)})) process.exit(17);
     else if(a[1]==='create') {
@@ -75,9 +76,16 @@ try {
   const introduction='The requester can review the changes a worker made and decide whether to merge them.';
   const body=JSON.parse(fs.readFileSync(pull,'utf8')).body;
   assert.equal(body.split('\n\n')[0],introduction);
+  const unverified='The checks listed below were run and reported by the worker; Dalan has not verified this change; merge only after the repository\'s own required checks pass on this exact head.';
+  assert.equal(body.split('\n\n')[1],unverified,'unverified sentence sits near the top of the draft description');
   assert.ok(body.includes(row.report.workspace_evidence.patch_artifact.sha256));
   assert.ok(body.includes('Result receipt: `receipt_fixture`'));
-  assert.ok(body.includes('Worker-reported exit codes: 0.'));
+  assert.ok(body.includes('Worker-reported exit codes (worker_attested, not checked by Dalan): 0.'));
+  assert.ok(body.includes('Dalan verification: not_run (not_recorded). The repository\'s CI on this pull request\'s head commit is the independent check.'));
+  // The publication binding that later forge reads use: this job's sealed patch became this exact head SHA.
+  const audit=fs.readFileSync(path.join(path.dirname(grant),'materialize-audit.jsonl'),'utf8').trim().split('\n').map(line=>JSON.parse(line));
+  assert.deepEqual(audit.map(({at,...rest})=>rest),[{request_id:'materialize_acp_1',repo:'example-owner/example-repo',
+    patch_sha256:row.report.workspace_evidence.patch_artifact.sha256,branch:'dalan/materialize_acp_1',pr_url:'https://github.com/example-owner/example-repo/pull/1',head_sha:tip}]);
   assert.equal(git(root,'--git-dir='+bare,'show','-s','--format=%b',tip),introduction);
   const pushCount=()=>fs.readFileSync(trace,'utf8').split('\n').filter(l=>l.includes('"push"')).length;
   const createCount=()=>fs.readFileSync(forgeTrace,'utf8').split('\n').filter(line=>line.startsWith('["pr","create",')).length;
@@ -162,6 +170,9 @@ try {
   }
   assert.equal(pushCount(),priorPushes,'typed unsuccessful results never publish automatically');
   assert.equal(git(root,'--git-dir='+bare,'rev-parse','refs/heads/main'),base);
+  const draftBodies=fs.readFileSync(forgeTrace,'utf8').split('\n').filter(Boolean).map(line=>JSON.parse(line)).filter(args=>args[0]==='pr'&&args[1]==='create').map(args=>args[args.indexOf('--body')+1]);
+  assert.ok(draftBodies.length>1,'expected several draft pull requests in this test');
+  for (const draftBody of draftBodies) assert.equal(draftBody.split('\n\n')[1],unverified,'every draft pull request carries the unverified sentence near the top');
   console.log('PASS ACP materialize: grant, fallback, gh failure, fetch, idempotence, remote ambiguity, stale result');
 } finally {
   for(const key of Object.keys(process.env)) if(!(key in saved)) delete process.env[key];

@@ -751,7 +751,10 @@ for(const native of [false,true]) {
     const changed=changedColumns(previous,current);
     assert.deepEqual(changed.filter(key=>!leaseFields.includes(key)).sort(),[...CURSOR_ACTIVITY,'last_claim_activity_at'].sort());
     assert.deepEqual(changed.filter(key=>leaseFields.includes(key)),[],'get must not renew the deadline');
-    for(const table of Object.keys(before.tables).filter(x=>x!=='claims'))assert.deepEqual(after.tables[table],before.tables[table],table);
+    // The holder's get also records that the note reached this claim (a correction receipt); nothing else changes.
+    assert.equal(after.tables.note_deliveries.length,before.tables.note_deliveries.length+1,'note_deliveries');
+    assert.ok(after.tables.note_deliveries.every(row=>row.request_id===id&&row.claim_id===current.claim_id),'note_deliveries');
+    for(const table of Object.keys(before.tables).filter(x=>x!=='claims'&&x!=='note_deliveries'))assert.deepEqual(after.tables[table],before.tables[table],table);
     assert.deepEqual(after.files,before.files);
   });
   for(const change of ['revoke','replace']) test('held get after '+change+' reads but leaves the note cursor and all state unchanged ('+mode+')',{timeout:60000},async t=>{

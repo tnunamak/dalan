@@ -9,6 +9,7 @@ import net from 'node:net';
 import { DatabaseSync } from 'node:sqlite';
 import { prepareNodeModules } from '../src/prepared-node-modules.mjs';
 import { prepareGoModules, pruneGoStore } from '../src/prepared-go-modules.mjs';
+import { prunePreparedEnvStore } from '../src/prepared-env.mjs';
 import { preparePnpm } from '../src/prepared-pnpm.mjs';
 import { pruneNodeStore } from '../src/prepared-store-prune.mjs';
 import fs from 'node:fs';
@@ -20,7 +21,7 @@ import { formatStatusSummary, ownerAttentionLine } from '../src/status-summary.m
 import { explainMetrics } from '../src/lifecycle.mjs';
 import { normalizeMeta, metaFields, deriveObjectives } from '../src/objectives.mjs';
 import { legacyFixLedgerPath } from '../src/legacy-names.mjs';
-import { buildInbox, formatInbox, parseWhen, decideWords, readInboxPages } from '../src/inbox.mjs';
+import { buildInbox, formatInbox, parseWhen, decideWords, readInboxPages, claimNotices, formatNotice, noticeWindowMs } from '../src/inbox.mjs';
 import { decideDrained, drainedExitCodes, terminal } from '../src/drained.mjs';
 import { takeSlot, releaseSlot } from '../src/drained-slot.mjs';
 import { liveWaiter } from '../src/drained-owner.mjs';
@@ -40,13 +41,14 @@ import { docsUrl } from '../src/docs-url.mjs';
 import { configuredStandingWorkerPrompt, workerPrompt } from '../src/worker-prompt.mjs';
 import { stoppedTrialFix } from '../src/try-command.mjs';
 import { formatGetSummary, formatGetEndNote, formatWaitLine } from '../src/get-summary.mjs';
+import { readJobVerification } from '../src/forge-verification.mjs';
 import {readW2InboxViaOwner,readW2ReportViaOwner,readW2AdmissionViaOwner,formatW2Inbox,formatW2Admission} from '../src/w2-owner-inbox.mjs';
 import {adminRequest} from '../src/admin-http-client.mjs';
 import {parseW2SubmitConsent,reconcileW2SubmitConsent,w2SubmitEnvelope,assertW2SubmitReceipt,assertW2OrdinarySubmission} from '../src/w2-submit-consent.mjs';
 import { cliCommand } from '../src/cli-name.mjs';
-import { applyPatch, listPatchFiles, materialize, readMaterializeGrant, patchMatchesWorktree, worktreeRoot, resolveUploadedApplyPatch } from '../src/patch-apply.mjs';
+import { applyPatch, listPatchFiles, materialize, publicationReasonHelp, readMaterializeGrant, patchMatchesWorktree, worktreeRoot, resolveUploadedApplyPatch } from '../src/patch-apply.mjs';
 import { terminalSafe, jsonTerminalSafe } from '../src/terminal-safe.mjs';
-import { hasInstalledDatabase, legacyMarkerPath, loadOwnerWorkers, parseWorkers, submitTarget, submitFreshExplicitTarget, updateWorkerRepoPolicy, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT, LEGACY_PROFILE } from '../src/workers.mjs';
+import { hasInstalledDatabase, legacyMarkerPath, loadOwnerWorkers, parseWorkers, submitTarget, submitFreshExplicitTarget, updateWorkerRepoPolicy, addWorker, removeWorker, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT, LEGACY_PROFILE } from '../src/workers.mjs';
 import { adminSocketPathError, adminSocketPath } from '../src/admin-socket.mjs';
 import { answerThroughJournal, MAX_ANSWER_BYTES } from '../src/answer-journal.mjs';
 import { SESSION_ID, readJsonPrivate, sessionPath } from '../integrations/t3/acp-kit/src/session-store.mjs';
@@ -62,6 +64,7 @@ let endNote=null;
 const args = process.argv.slice(2), command = args.shift(), json = args.includes('--json');
 const supportMode=command==='status'&&args.includes('--support');
 const home=os.homedir(), root=defaultPath(home,'.local/share/dot-bridge'), socket=adminSocketPath(root), receipts=path.join(root,'receipts');
+const noticeDir=path.join(root,'inbox-noticed');
 
 // Closed, copy-safe owner diagnostics. Read only data properties of the current
 // status reply; never serialize part of that reply or run any other observation.
@@ -129,6 +132,37 @@ function supportStatus(status, { unavailable = false, now = Date.now() } = {}) {
   };
 }
 
+// Add or remove a worker name in workers.json. A running service reads the names once at start, so the reply names the one
+// restart command that makes it take effect; `remove` also revokes the worker's connect client when the service answers.
+async function workerAddRemove({action,name,file,root,request,operator}) {
+  const dbFile=path.join(root,'bridge.db'),haveDb=fs.existsSync(dbFile);
+  let revoked=false;
+  if(action==='add') {
+    if(!addWorker(file,name)) throw new Error(`worker "${name}" already exists; list workers with dalan worker list`);
+    if(haveDb) {
+      const db=new DatabaseSync(dbFile);
+      try {
+        db.exec('PRAGMA busy_timeout=5000');
+        if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='relationships'").get()) ensureWorkerRelationship(db,name);
+      } finally { db.close(); }
+    }
+  } else {
+    let claimed=0;
+    if(haveDb) {
+      const db=new DatabaseSync(dbFile,{readOnly:true});
+      try { claimed=db.prepare("SELECT count(*) AS n FROM assignments WHERE target_worker=? AND status='claimed'").get(name)?.n??0; } catch { /* no queue tables yet */ } finally { db.close(); }
+    }
+    removeWorker(file,name,claimed);
+    // The service still knows the name until it restarts, so it can revoke; no service or no connection is not an error.
+    try { await request('/connect/revoke','POST',{worker:name},{'x-operator-key':operator()}); revoked=true; } catch { /* no running service, or no active connection */ }
+  }
+  const {serviceRestartCommand}=await import('../src/service.mjs');
+  const restart=serviceRestartCommand(home);
+  const next=restart?`Restart the service so it takes effect: ${restart}`:`Restart your Dalan service so it takes effect (no installed service was found for ${home}).`;
+  const text=`${action==='add'?`added worker ${name} (no repositories granted; use dalan worker allow ${name} OWNER/REPO)`:`removed worker ${name}${revoked?' and revoked its connection':''}`}\n${next}${action==='add'?`\nThen: dalan connect start --worker ${name}`:''}`;
+  return {worker:name,action,...(action==='remove'?{connection_revoked:revoked}:{}),restart_command:restart,text};
+}
+
 function workerSetup() {
   const configDir=defaultPath(home,'.config/dot-bridge');
   const workersFile=readEnv('DALAN_WORKERS_FILE')||path.join(configDir,'workers.json');
@@ -155,8 +189,8 @@ const FIRST_JOB_URL=docsUrl('docs/manual-setup.md','submit-finish-and-read-the-r
 // --json output keeps `dalan`, so scripts see the same text as before.
 const cli=json?'dalan':cliCommand(process.argv[1]);
 // Every option a command reads. An option it does not know is refused, so a typo is not ignored in silence.
-const SUBMIT_FLAGS=['--stdin','--json','--review','--wait','--dry-run','--queue-anyway','--refuse-defer','--allow-scope-prune','--fix-scope','--background','--caller-waiting','--allow-main','--exclude-sensitive'];
-const SUBMIT_VALUES=['--eligible','--policy','--file','--brief','--worker','--thread','--deliver','--timeout','--execution','--require-capability','--objective-key','--revision','--task-kind','--source','--revises','--follows','--sensitive-scope-override','--defer-if-queued','--producer-thread','--tool','--w2-retain-seconds','--w2-accept-shorter-seconds'];
+const SUBMIT_FLAGS=['--stdin','--json','--review','--wait','--dry-run','--queue-anyway','--refuse-defer','--allow-scope-prune','--fix-scope','--background','--caller-waiting','--allow-main','--exclude-sensitive','--pass-result'];
+const SUBMIT_VALUES=['--eligible','--policy','--file','--brief','--worker','--thread','--deliver','--timeout','--execution','--require-capability','--objective-key','--revision','--task-kind','--source','--revises','--follows','--after','--on-failure','--sensitive-scope-override','--defer-if-queued','--producer-thread','--tool','--use-tool','--w2-retain-seconds','--w2-accept-shorter-seconds'];
 const SUBMIT_OPTIONS=[...SUBMIT_FLAGS,...SUBMIT_VALUES];
 const existingRequestId=/^[-\w]{8,128}$/;
 // A single-dash request ID is positional; double-dash words are still options.
@@ -187,7 +221,7 @@ function socketListening(file) {
 function bridgeNotRunning(error) {
   const selected=process.env.DALAN_HOME, trialHome=selected&&fs.existsSync(path.join(home,'.dalan-trial'));
   const cause=`connect ${error.code} ${socket}`;
-  if(trialHome) return Object.assign(error,{message:`cannot reach the bridge: the trial bridge in ${home} is not running (${cause})`,fix:[`start it in another terminal, then run this command again: ${cli} try --home ${shellQuote(home)}`]});
+  if(trialHome) return Object.assign(error,{message:`cannot reach the bridge: the trial bridge in ${home} is not running (${cause}; that socket path is inside the trial home by design, and nothing is listening on it)`,fix:[`start it in another terminal, then run this command again: ${cli} try --home ${shellQuote(home)}`]});
   const details=selected?{message:`cannot reach the bridge: no bridge is running for DALAN_HOME=${selected} (${cause})`,fix:[`start the bridge for this home the way you set it up (${docsUrl('docs/manual-setup.md','owner-and-requester-setup')}), then run this command again`]}:
     {message:`cannot reach the bridge: DALAN_HOME is not set and no bridge is running in ${home} (${cause})`,fix:[`export DALAN_HOME=DIR for the bridge home you made, or start a trial bridge with: ${cli} try`]};
   // A setup hint explains a confirmed disconnected fresh home. It is not an admission check for reads.
@@ -234,7 +268,7 @@ function request(route, method = 'GET', payload, headers={}, timeoutMs=30000, wa
         let value;
         try { value=JSON.parse(out); }
         catch { return transportFailure(new Error('invalid admin response')); }
-        if(res.statusCode<200||res.statusCode>=300) reject(Object.assign(new Error(value?.error||`HTTP ${res.statusCode}`),{kind:'http',http_status:res.statusCode,requester_advice:safeRequesterAdvice(value?.requester_advice),...(['unconfirmed','declined'].includes(value?.request_certainty)?{request_certainty:value.request_certainty}:{}),...(res.statusCode>=500&&value?.reason?{code:value.code??null,reason:value.reason}:{}),...(Array.isArray(value?.suggested_scope_paths)?{suggested_scope_paths:value.suggested_scope_paths}:{}),...(value?.verdict?{verdict:value.verdict,reasons:value.reasons,bytes:value.bytes,...(value.retry_after_seconds?{retry_after_seconds:value.retry_after_seconds}:{})}:{})}));
+        if(res.statusCode<200||res.statusCode>=300) reject(Object.assign(new Error(value?.error||`HTTP ${res.statusCode}`),{kind:'http',http_status:res.statusCode,requester_advice:safeRequesterAdvice(value?.requester_advice),...(['unconfirmed','declined'].includes(value?.request_certainty)?{request_certainty:value.request_certainty}:{}),...(res.statusCode>=500&&value?.reason?{code:value.code??null,reason:value.reason}:{}),...(Array.isArray(value?.suggested_scope_paths)?{suggested_scope_paths:value.suggested_scope_paths}:{}),...(value?.code==='assignment_version_unsupported'?{local_code:value.code,version_refusal:{supported_versions:value.supported_versions,sent_version:value.sent_version,dalan_version:value.dalan_version},fix:[value.fix]}:{}),...(value?.verdict?{verdict:value.verdict,reasons:value.reasons,bytes:value.bytes,...(value.retry_after_seconds?{retry_after_seconds:value.retry_after_seconds}:{})}:{})}));
         else resolve(value);
       });
     });
@@ -363,6 +397,10 @@ async function readAnswerStdin(input) {
 }
 
 
+// Who checked a finished job's change: owner host, the repository's CI on the published head SHA, or nobody (with the fix).
+function jobVerification(job) {
+  return readJobVerification(job,{grantFile:defaultPath(home,'.config/dot-bridge/materialize.json')});
+}
 async function waitForAssignment(id, timeout) {
   const seconds=timeout===null?300:Number(timeout);
   if(!Number.isInteger(seconds)||seconds<1||seconds>3600) throw new Error('wait timeout must be an integer from 1 to 3600 seconds');
@@ -494,6 +532,10 @@ async function ownerStates(items,legacy,deadline=null,now=()=>performance.now())
 // A peek at the owner's receipts: finished results nobody read, questions, and cancellations. Records no owner read.
 // With --mark-read it records the owner read, without fetching results, for the listed ids or for items older than --before.
 async function inbox() {
+  if(args.includes('--notice')) {
+    if(args.some(a=>!['inbox','--notice','--json'].includes(a))) throw new Error('usage: dalan inbox --notice [--json]');
+    return inboxNotice();
+  }
   const valued=['--producer','--since','--before'];
   refuseUnknownOptions('inbox',{flags:['--all','--json','--mark-read'],values:valued,requestId:true,multipleIds:true,validateValue:(flag,value)=>{
     if(!value||value.startsWith('--')) throw new Error(flag==='--producer'?'invalid --producer':`${flag} requires a time`);
@@ -526,13 +568,29 @@ async function inbox() {
     if(read.legacy) throw new Error('this bridge predates dalan inbox; update and restart it');
     if(read.error) throw read.error;
     if(read.partial_read) process.exitCode=1;
-    return {...buildInbox(read.states,scopeAll?'all':producer,{cutoff}),...(read.partial_read?{partial_read:read.partial_read}:{})};
+    const box=buildInbox(read.states,scopeAll?'all':producer,{cutoff});
+    // A job the owner has seen listed is not announced again at a later session start.
+    try { claimNotices(noticeDir,box.items); } catch {}
+    return {...box,...(read.partial_read?{partial_read:read.partial_read}:{})};
   }
   const read=await ownerStates(receiptsInScope,legacy);
   if(legacy.on) throw new Error('this bridge predates dalan inbox; update and restart it');
   const due=buildInbox(read.states,all?'all':producer).items.filter(i=>i.group!=='question'&&i.group!=='undecided'&&Date.parse(i.updated_at)<beforeCutoff);
   const byId=new Map(receiptsInScope.map(r=>[r.id,r]));
   return markInboxRead(due.map(i=>byId.get(i.request_id)));
+}
+// One line at session start for finished jobs in this bridge home, from any session, not announced before. Best effort:
+// with no bridge or no receipts it returns no notice and never fails, so a session-start hook stays quiet.
+async function inboxNotice() {
+  try {
+    const owned=new Map(nativeInboxReceipts(null).map(r=>[r.id,r]));
+    for(const receipt of producerReceipts(null,new Map())) owned.set(receipt.id,receipt);
+    if(!owned.size) return {notice:null,items:[]};
+    const read=await readInboxPages([...owned.values()],peekInboxPage);
+    if(read.legacy||read.error) return {notice:null,items:[],error:read.legacy?'bridge predates dalan inbox':String(read.error.message)};
+    const fresh=claimNotices(noticeDir,buildInbox(read.states,'all',{cutoff:Date.now()-noticeWindowMs}).items);
+    return {notice:formatNotice(fresh),items:fresh.map(i=>({request_id:i.request_id,status:i.status,title:i.title,updated_at:i.updated_at}))};
+  } catch(error) { return {notice:null,items:[],error:String(error?.message??error)}; }
 }
 async function markInboxRead(items) {
   let marked=0, unknown=[];
@@ -619,6 +677,11 @@ async function main() {
       else result={config_dir:selectors['--config-root'](),data_dir:root,state_dir:selectors['--state-root'](),workspace_root:workspaceRoot(home),...(json?{warnings}:{})};
       break;
     }
+    case 'backup': case 'restore': {
+      const { dbBackupCommand }=await import('../src/db-backup-cli.mjs'), running=command==='restore'&&await socketListening(socket);
+      ({result,plain:plainOutput}=dbBackupCommand(command,args,{dbFile:path.join(root,'bridge.db'),configRoot:defaultPath(home,'.config/dot-bridge'),bridgeHome:home,json,isRunning:()=>running}));
+      break;
+    }
     case 'relationships': {
       const [action,relationshipId,...extra]=args.filter(a=>a!=='--json');
       const headers={'x-operator-key':operator()};
@@ -636,7 +699,7 @@ async function main() {
     }
     case 'worker': {
       const [action,name,repo,...extra]=args.filter(a=>a!=='--json');
-      if(args.filter(a=>a==='--json').length>1) throw new Error('usage: dalan worker allow|deny NAME OWNER/REPO [--json] | worker list [NAME] [--json] | worker prompt NAME [--json]');
+      if(args.filter(a=>a==='--json').length>1) throw new Error('usage: dalan worker add|remove NAME [--json] | worker allow|deny NAME OWNER/REPO [--json] | worker list [NAME] [--json] | worker prompt NAME [--json]');
       const file=readEnv('DALAN_WORKERS_FILE')||defaultPath(home,'.config/dot-bridge/workers.json');
       if(action==='prompt') {
         if(!name||repo!==undefined||extra.length) throw new Error('usage: dalan worker prompt NAME [--json]');
@@ -667,8 +730,14 @@ async function main() {
           return {worker,...policy,...(unaudited?{unaudited_grants:unaudited}:{}),...(integrityNote?{audit_integrity_error:integrityNote}:{}),changes:changes.slice(-20),change_count:changeCount,changes_truncated:!history.complete||changes.length>20,
             ...(history.error?{changes_error:history.error}:{}),...(!fs.existsSync(file)?{warning:missingProfileWarning(worker,policy)}:{})};
         });
-        if(!json) { result=policies.map(policy=>`${policy.worker}: ${policy.mode}${policy.repos?.length?` (${policy.repos.join(', ')})`:''}${policy.warning?` WARNING: ${policy.warning}`:''}${policy.changes.map(event=>`\n  ${event.at} uid=${event.actor.host_uid}: ${event.before.repos?.join(', ')||'(none)'} -> ${event.after.repos?.join(', ')||'(none)'}`).join('')}${policy.changes_truncated?`\n  showing ${policy.changes.length} retained changes; ${policy.change_count===null?'older history count unknown':`${policy.change_count} recorded changes in total`}`:''}${policy.changes_error?`\n  WARNING: ${policy.changes_error}`:''}${policy.audit_integrity_error?`\n  WARNING: ${policy.audit_integrity_error}`:''}`).join('\n')||'No workers configured.'; plainOutput=true; }
+        if(!json) { result=policies.map(policy=>`${policy.worker}: ${policy.mode}${policy.repos?.length?` (${policy.repos.join(', ')})`:''}${policy.warning?` WARNING: ${policy.warning}`:''}${policy.changes.map(event=>`\n  ${event.at} uid=${event.actor.host_uid}${event.source?.startsWith('worker-')?` ${event.source}`:''}: ${event.before.repos?.join(', ')||'(none)'} -> ${event.after.repos?.join(', ')||'(none)'}`).join('')}${policy.changes_truncated?`\n  showing ${policy.changes.length} retained changes; ${policy.change_count===null?'older history count unknown':`${policy.change_count} recorded changes in total`}`:''}${policy.changes_error?`\n  WARNING: ${policy.changes_error}`:''}${policy.audit_integrity_error?`\n  WARNING: ${policy.audit_integrity_error}`:''}`).join('\n')||'No workers configured.'; plainOutput=true; }
         else result={workers:policies};
+        break;
+      }
+      if(action==='add'||action==='remove') {
+        if(!name||repo!==undefined||extra.length) throw new Error(`usage: dalan worker ${action} NAME [--json]`);
+        const {text,...summary}=await workerAddRemove({action,name,file,root,request,operator});
+        if(json) result=summary; else { result=text; plainOutput=true; }
         break;
       }
       if(!['allow','deny'].includes(action)||!name||!repo||extra.length) throw new Error('usage: dalan worker allow|deny NAME OWNER/REPO [--json]');
@@ -754,6 +823,12 @@ async function main() {
       const followsGiven=option('--follows')??null;
       if(args.includes('--follows')&&(!followsGiven||followsGiven.startsWith('--'))) throw new Error('--follows requires a finished predecessor request ID');
       if(followsGiven&&(routing||revisesGiven)) throw new Error('--follows cannot be combined with routing or --revises');
+      // --after PRIOR_ID: hold this job until a job from this home ends, then submit it (--pass-result adds that job's result to the brief).
+      const afterGiven=option('--after')??null;
+      if(args.includes('--after')&&(!afterGiven||afterGiven.startsWith('--'))) throw new Error('--after requires the request ID of the job to wait for');
+      if(!afterGiven&&(args.includes('--pass-result')||args.includes('--on-failure'))) throw new Error('--pass-result and --on-failure need --after PRIOR_ID');
+      if(args.includes('--on-failure')&&!['run','cancel'].includes(option('--on-failure'))) throw new Error('--on-failure must be run or cancel');
+      if(afterGiven&&(routing||revisesGiven||followsGiven||['--tool','--allow-main','--dry-run','--eligible','--policy'].some(flag=>args.includes(flag)))) throw new Error('--after cannot be combined with --follows, --revises, routing, --tool, --allow-main or --dry-run');
       const dryRun=args.includes('--dry-run'), queueAnyway=args.includes('--queue-anyway'), refuseDefer=args.includes('--refuse-defer');
       if(dryRun&&queueAnyway) throw new Error('--dry-run stores nothing; it cannot be combined with --queue-anyway');
       if(dryRun&&args.includes('--wait')) throw new Error('--dry-run stores nothing; it cannot be combined with --wait');
@@ -767,7 +842,7 @@ async function main() {
       function checkW2Cli(intent) {
         if(!intent)return;
         if(briefGiven)throw new Error('W2 opt-in requires --file or --stdin with a stable request_id for recovery');
-        if(routing||revisesGiven||followsGiven||['--wait','--tool','--allow-main','--allow-scope-prune','--fix-scope'].some(flag=>args.includes(flag)))
+        if(routing||revisesGiven||followsGiven||['--wait','--tool','--use-tool','--allow-main','--allow-scope-prune','--fix-scope'].some(flag=>args.includes(flag)))
           throw new Error('W2 return requires ordinary read-only work without waiting, routing or scope changes');
         assertW2OrdinarySubmission({assignment:body,delivery,review,caller_waiting:callerWaiting});
       }
@@ -780,7 +855,7 @@ async function main() {
         // A responding bridge is authoritative even if the CLI has no local profile.
         // Before creating an owner receipt, diagnose a disconnected unconfigured home.
         if(!configured&&!(await socketListening(socket)))await request('/status');
-        if(configured||body.inputs.length||routing||revisesGiven||followsGiven)localWorkers=workersFile;
+        if(configured||body.inputs.length||routing||revisesGiven||followsGiven||afterGiven)localWorkers=workersFile;
       }
       if(localWorkers) {
         const policy=loadOwnerWorkers(localWorkers);
@@ -836,8 +911,10 @@ async function main() {
       const toolFiles=args.flatMap((a,i)=>a==='--tool'?[args[i+1]]:[]);
       if(args.includes('--tool')&&toolFiles.some(f=>!f||f.startsWith('--'))) throw new Error('--tool requires the path of a tool definition file');
       const attachTools=toolFiles.map(f=>{ let text; try { text=fs.readFileSync(f,'utf8'); } catch(e) { throw jobFix(`cannot read the tool file ${JSON.stringify(f)}: ${e.code==='ENOENT'?'no such file':e.message}`,'check the path, then run the same dalan submit command again'); } try { return JSON.parse(text); } catch(e) { throw jobFix(`the tool file ${JSON.stringify(f)} is not valid JSON: ${e.message}`,'correct the JSON, then run the same dalan submit command again'); } });
-      if(attachTools.length&&!worker) throw jobFix('--tool needs --worker NAME: attached tools belong to one worker','add --worker NAME (the worker that should run the job)');
-      const send=()=>request(dryRun?'/submit-preview':'/submit', 'POST', { ...(attachTools.length?{tools:attachTools}:{}), ...(worker?{worker}:{}), ...(routing?{routing,destination_revisions:destinationRevisions}:{}), delivery, assignment: body, owner_token:saved.token, review, ...(background?{background:true}:{}), ...(callerWaiting?{caller_waiting:true}:{}), meta, ...(revisesId?{revises:{prior_id:revisesId,prior_token:receipt(revisesId).token}}:{}), ...(followsId?{follows:{prior_id:followsId,prior_token:receipt(followsId).token}}:{}), ...(args.includes('--sensitive-scope-override')?{sensitive_scope_override:option('--sensitive-scope-override')}:{}), ...(args.includes('--allow-main')?{allow_main:true}:{}), ...(args.includes('--exclude-sensitive')?{exclude_sensitive:true}:{}), ...(execution?{execution}:{}), ...(requiredCapabilities?{required_capabilities:requiredCapabilities}:{}), ...(dryRun?{dry_run:true}:{...(refuseDefer?{refuse_defer:true}:{}),...(queueAnyway?{queue_anyway:true}:{})}), ...(args.includes('--defer-if-queued')?{defer_queued:Number(option('--defer-if-queued'))}:{}) },args.includes('--allow-main')||attachTools.length?{'x-operator-key':operator()}:{});
+      const useTools=args.flatMap((a,i)=>a==='--use-tool'?[args[i+1]]:[]);
+      if(args.includes('--use-tool')&&useTools.some(n=>!n||n.startsWith('--'))) throw new Error('--use-tool requires the name of a saved tool (list them with: dalan tool saved)');
+      if((attachTools.length||useTools.length)&&!worker) throw jobFix(`${attachTools.length?'--tool':'--use-tool'} needs --worker NAME: attached tools belong to one worker`,'add --worker NAME (the worker that should run the job)');
+      const send=()=>request(dryRun?'/submit-preview':'/submit', 'POST', { ...(attachTools.length?{tools:attachTools}:{}), ...(useTools.length?{tool_names:useTools}:{}), ...(worker?{worker}:{}), ...(routing?{routing,destination_revisions:destinationRevisions}:{}), delivery, assignment: body, owner_token:saved.token, review, ...(background?{background:true}:{}), ...(callerWaiting?{caller_waiting:true}:{}), meta, ...(revisesId?{revises:{prior_id:revisesId,prior_token:receipt(revisesId).token}}:{}), ...(followsId?{follows:{prior_id:followsId,prior_token:receipt(followsId).token}}:{}), ...(afterGiven?{after:{prior_id:afterGiven,prior_token:receipt(afterGiven).token,...(args.includes('--pass-result')?{pass_result:true}:{}),...(args.includes('--on-failure')?{on_failure:option('--on-failure')}:{})}}:{}), ...(args.includes('--sensitive-scope-override')?{sensitive_scope_override:option('--sensitive-scope-override')}:{}), ...(args.includes('--allow-main')?{allow_main:true}:{}), ...(args.includes('--exclude-sensitive')?{exclude_sensitive:true}:{}), ...(execution?{execution}:{}), ...(requiredCapabilities?{required_capabilities:requiredCapabilities}:{}), ...(dryRun?{dry_run:true}:{...(refuseDefer?{refuse_defer:true}:{}),...(queueAnyway?{queue_anyway:true}:{})}), ...(args.includes('--defer-if-queued')?{defer_queued:Number(option('--defer-if-queued'))}:{}) },args.includes('--allow-main')||attachTools.length?{'x-operator-key':operator()}:{});
       try {
         try { result=await send(); }
         catch(error) {
@@ -877,7 +954,9 @@ async function main() {
       if(dryRun) { if(!json) console.error(formatVerdict(result)); process.exitCode=VERDICT_EXIT[result.verdict]??0; break; }
       // A person driving a worker by hand needs the ID while the wait runs. On a terminal the lines go to stdout; piped, they go to stderr so stdout stays the one JSON result.
       if(args.includes('--wait')&&!json) { (process.stdout.isTTY?console.log:console.error)(`Request ID: ${id}\nSend your worker: ${workerPrompt(id)}`); earlyId=true; }
-      if(args.includes('--wait')) { result=await waitForAssignment(id,option('--timeout')); indexArtifacts(id,result); waitOutput=true; process.exitCode=waitExitCode(result.status); if(!json) waitTimeoutNote(id,result); }
+      if(args.includes('--wait')) { result=await waitForAssignment(id,option('--timeout')); indexArtifacts(id,result);
+      // The wait reply has no assignment or patch identity; one owner read (no read marker) supplies them.
+      if(result?.status==='finished') { try { result.verification_evidence=jobVerification(await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,{'x-owner-capability':receipt(id).token})); } catch {} } waitOutput=true; process.exitCode=waitExitCode(result.status); if(!json) waitTimeoutNote(id,result); }
       // Discovery labels are not capabilities. Report only the persisted, validated binding.
       const producer=typeof saved.producer==='string'&&producerPattern.test(saved.producer)?saved.producer:null;
       const binding=producer===null?'missing':producer!==producerId()?'different':'saved';
@@ -921,6 +1000,7 @@ async function main() {
         break;
       }
       const headers=getReadHeaders(id); result=await request('/get?id='+encodeURIComponent(id)+(headers['x-operator-key']||args.includes('--peek')?'&peek=1':''),'GET',null,headers); if(!id.startsWith('msg_')) indexArtifacts(id,result);
+      if(!id.startsWith('msg_')&&result?.status==='finished') result.verification_evidence=jobVerification(result);
       // Human mode: one extra line on stderr so stdout stays the JSON document.
       if(!json&&result?.claim?.activity) { const a=result.claim.activity, age=a.last_tool_at?Math.max(0,Math.round((Date.now()-Date.parse(a.last_tool_at))/1000)):null;
         console.error(`worker activity: ${a.tool_calls} call${a.tool_calls===1?'':'s'}${a.last_tool?`, last ${a.last_tool} at ${a.last_tool_at.slice(11,19)}Z (${age<90?age+'s':age<5400?Math.round(age/60)+'m':Math.round(age/3600)+'h'} ago)`:''}${a.first_workspace_tool_at?'':', no workspace tool'}${a.last_tool_error?`, last error: ${a.last_tool_error}`:''}`); }
@@ -1023,14 +1103,19 @@ async function main() {
     }
     case 'tool': {
       const rest=args.filter(a=>a!=='--json'),[action,name,workerArg,...extra]=rest;
-      const usage='usage: dalan tool add --file PATH | remove NAME | list | grant NAME WORKER | revoke NAME WORKER [--json]';
+      const usage='usage: dalan tool add --file PATH | remove NAME | list | grant NAME WORKER [--for DURATION] | revoke NAME WORKER | save --file PATH | saved | unsave NAME [--json]';
       const headers={'x-operator-key':operator()};
       if(action==='list'&&rest.length===1) result=await request('/tools','GET',null,headers);
       else if(action==='add'&&name==='--file'&&workerArg&&!extra.length) result=await request('/tools/add','POST',{spec:JSON.parse(fs.readFileSync(workerArg,'utf8'))},headers);
       else if(action==='remove'&&name&&workerArg===undefined) result=await request('/tools/remove','POST',{name},headers);
-      else if((action==='grant'||action==='revoke')&&name&&workerArg&&!extra.length) result=await request('/tools/'+action,'POST',{name,worker:workerArg},headers);
+      else if(action==='grant'&&name&&workerArg&&(!extra.length||(extra.length===2&&extra[0]==='--for'&&extra[1]))) result=await request('/tools/grant','POST',{name,worker:workerArg,...(extra.length?{for:extra[1]}:{})},headers);
+      else if(action==='revoke'&&name&&workerArg&&!extra.length) result=await request('/tools/revoke','POST',{name,worker:workerArg},headers);
+      else if(action==='save'&&name==='--file'&&workerArg&&!extra.length) result=await request('/tools/save','POST',{spec:JSON.parse(fs.readFileSync(workerArg,'utf8'))},headers);
+      else if(action==='saved'&&rest.length===1) result=await request('/tools/saved','GET',null,headers);
+      else if(action==='unsave'&&name&&workerArg===undefined) result=await request('/tools/unsave','POST',{name},headers);
       else throw new Error(usage);
-      if(!json&&action==='list') { result=result.tools.length?result.tools.map(t=>`${t.name} [${t.class}${t.read_only_declaration?', declared read-only; not executable':''}${t.enabled?'':', disabled'}] ${t.schema_hash.slice(0,12)} workers: ${t.workers.join(', ')||'none'}${t.uncertain?`, ${t.uncertain} message(s) may have been delivered and are not retried`:''}`).join('\n'):'no registered tools'; plainOutput=true; }
+      if(!json&&action==='saved') { result=result.tools.length?result.tools.map(t=>`${t.name} [${t.class}] ${t.description}`).join('\n'):'no saved tools (save one with: dalan tool save --file PATH)'; plainOutput=true; }
+      if(!json&&action==='list') { result=result.tools.length?result.tools.map(t=>`${t.name} [${t.class}${t.read_only_declaration?', declared read-only; not executable':''}${t.enabled?'':', disabled'}] ${t.schema_hash.slice(0,12)} workers: ${t.workers.join(', ')||'none'}${t.grants?.length?` grants: ${t.grants.map(g=>`${g.worker} granted ${g.granted_at} age ${g.age_seconds}s expires ${g.expires_at??'never'}${g.expired?' (expired)':''}`).join('; ')}`:''}${t.uncertain?`, ${t.uncertain} message(s) may have been delivered and are not retried`:''}`).join('\n'):'no registered tools'; plainOutput=true; }
       break;
     }
     case 'recent-jobs': {
@@ -1043,14 +1128,18 @@ async function main() {
       }
       break;
     }
-    case 'inbox': { result=await inbox(); if(!json) { result='marked' in result?`marked ${result.marked} read${result.unknown?` (${result.unknown.length} not owned: ${result.unknown.join(', ')})`:''}`:formatInbox(result); plainOutput=true; } break; }
+    case 'inbox': { result=await inbox();
+      if('notice' in result&&!json) { if(result.notice) console.log(result.notice); return; }
+      if(!json) { result='marked' in result?`marked ${result.marked} read${result.unknown?` (${result.unknown.length} not owned: ${result.unknown.join(', ')})`:''}`:formatInbox(result); plainOutput=true; } break; }
     case 'wait': { const id=refuseUnknownOptions('wait',{flags:['--json','--drained'],values:['--timeout','--producer-thread','--max-claimed','--max-queued'],requestId:true});
       if(!args.includes('--drained')) {
         for(const flag of ['--producer-thread','--max-claimed','--max-queued'])
           if(args.includes(flag)) throw new Error(`${flag} needs --drained`);
       }
       if(args.includes('--drained')) { result=await waitDrained(); waitOutput=true; process.exitCode=drainedExitCodes[result.status]; break; }
-      if(!id) throw Object.assign(new Error(`wait needs a request ID: ${cli} wait REQUEST_ID (list your jobs with: ${cli} inbox --all)`),{fix:[findRecentJobs()]}); result=await waitForAssignment(id,option('--timeout')); indexArtifacts(id,result); waitOutput=true; process.exitCode=waitExitCode(result.status); if(!json&&process.stdout.isTTY) { result=formatWaitLine(result,{id,cli,seconds:option('--timeout')===null?300:Number(option('--timeout'))}); plainOutput=true; } else if(!json) waitTimeoutNote(id,result); break; }
+      if(!id) throw Object.assign(new Error(`wait needs a request ID: ${cli} wait REQUEST_ID (list your jobs with: ${cli} inbox --all)`),{fix:[findRecentJobs()]}); result=await waitForAssignment(id,option('--timeout')); indexArtifacts(id,result);
+      // The wait reply has no assignment or patch identity; one owner read (no read marker) supplies them.
+      if(result?.status==='finished') { try { result.verification_evidence=jobVerification(await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,{'x-owner-capability':receipt(id).token})); } catch {} } waitOutput=true; process.exitCode=waitExitCode(result.status); if(!json&&process.stdout.isTTY) { result=formatWaitLine(result,{id,cli,seconds:option('--timeout')===null?300:Number(option('--timeout'))}); plainOutput=true; } else if(!json) waitTimeoutNote(id,result); break; }
     case 'note': { const [id,...parts]=args.filter(a=>a!=='--json'); if((id&&!positionalRequestId(id))||parts.some(a=>a.startsWith('-'))) throw new Error('note accepts only --json as an option'); const text=parts.join(' '); if(!id||!text) throw new Error('note requires request id and text'); result=await request('/note','POST',{id,text},{'x-owner-capability':receipt(id).token}); break; }
     case 'questions': { const ids=args.filter(a=>a!=='--json');if(ids.length!==1||!existingRequestId.test(ids[0])) throw new Error('questions requires one request id (optional --json)');result=await request('/questions?id='+encodeURIComponent(ids[0]),'GET',null,{'x-owner-capability':receipt(ids[0]).token});break; }
     case 'answer': {
@@ -1138,12 +1227,13 @@ async function main() {
     }
     case 'claims': { if(args.some(a=>a!=='--json')) throw new Error('claims accepts only --json'); result=await request('/claims','GET',null,{'x-operator-key':operator()}); break; }
     case 'abandon': { const id=args[0]; if(!positionalRequestId(id)) throw new Error('abandon requires request id'); if(args.includes('--reason')&&!option('--reason')) throw new Error('--reason requires text'); result=await request('/abandon','POST',{id,...(args.includes('--reason')?{reason:option('--reason')}:{})},{'x-operator-key':operator()}); break; }
-    case 'accept': case 'reject': { const id=args[0]; if(!id||!existingRequestId.test(id)) throw new Error(`${command} requires request id`); if(args.includes('--note')&&!option('--note')) throw new Error('--note requires text'); result=await request(`/${command}`,'POST',{id,...(args.includes('--note')?{note:option('--note')}:{})},{'x-owner-capability':receipt(id).token}); break; }
+    case 'accept': case 'reject': { const id=args[0]; if(!id||!existingRequestId.test(id)) throw new Error(`${command} requires request id`); if(args.includes('--note')&&!option('--note')) throw new Error('--note requires text'); if(args.includes('--expected-result-digest')&&!option('--expected-result-digest')) throw new Error('--expected-result-digest requires a digest'); result=await request(`/${command}`,'POST',{id,...(args.includes('--note')?{note:option('--note')}:{}),...(args.includes('--actor-kind')?{actor_kind:option('--actor-kind')}:{}),...(args.includes('--expected-result-digest')?{expected_result_digest:option('--expected-result-digest')}:{})},{'x-owner-capability':receipt(id).token}); break; }
     case 'decide': {
       const [id,decision]=args; if(!positionalRequestId(id)||!decision||decision.startsWith('-')) throw new Error(`decide requires ID and one of ${decideWords}`);
       if(!decideWords.split('|').includes(decision)) throw new Error(`unknown decision '${decision}': use ${decideWords}`);
       if(args.includes('--note')&&!option('--note')) throw new Error('--note requires text');
-      result=await request('/decide','POST',{id,decision,...(args.includes('--note')?{note:option('--note')}:{})},{'x-owner-capability':receipt(id).token});
+      if(args.includes('--expected-result-digest')&&!option('--expected-result-digest')) throw new Error('--expected-result-digest requires a digest');
+      result=await request('/decide','POST',{id,decision,...(args.includes('--note')?{note:option('--note')}:{}),...(args.includes('--actor-kind')?{actor_kind:option('--actor-kind')}:{}),...(args.includes('--expected-result-digest')?{expected_result_digest:option('--expected-result-digest')}:{})},{'x-owner-capability':receipt(id).token});
       if(!json&&process.stdout.isTTY) { result=`Recorded ${id} as ${decision}.`; plainOutput=true; }
       break;
     }
@@ -1171,7 +1261,8 @@ async function main() {
         }});
       delete result.published; if(!result.pr_url) delete result.branch; delete result.reason;
       if(!json) {
-        const message=result.pr_url ? 'Draft pull request: '+result.pr_url : (parsed.has('--dry-run')?'Dry run only: ':'Not published: ')+result.decision.reason+(result.decision.branch ? '; branch '+result.decision.branch : '');
+        const help=publicationReasonHelp(result.decision.reason,id,parsed.get('--dir')||'DIR');
+        const message=result.pr_url ? 'Draft pull request: '+result.pr_url : (parsed.has('--dry-run')?'Dry run only: ':'Not published: ')+result.decision.reason+(result.decision.branch ? '; branch '+result.decision.branch : '')+(help?' ('+help+')':'');
         result=[result.repo+' at '+result.base_sha, message, ...result.files.map(file=>'  '+file)].join('\n');
         plainOutput=true;
       }
@@ -1345,7 +1436,7 @@ async function main() {
       if(args.includes('--prune')) {
         const at=args.indexOf('--keep'),keep=at<0?4:Number(args[at+1]);
         if(args.some((a,i)=>!['--prune','--json','--keep'].includes(a)&&!(at>=0&&i===at+1))||!Number.isInteger(keep)||keep<1) throw new Error(usage);
-        result={...pruneNodeStore({keep}),go:pruneGoStore({keep})};
+        result={...pruneNodeStore({keep}),go:pruneGoStore({keep}),env:prunePreparedEnvStore({keep})};
         break;
       }
       const positional=args.filter(a=>!['--json','--replace-invalid','--go','--pnpm'].includes(a));
@@ -1432,6 +1523,55 @@ async function main() {
         ...(macHost?[]:[readiness.ready?'Host checks are on.':`Host checks are off. The first job does not need them; to turn them on, see ${docsUrl('docs/operations.md', 'execution-capability-and-check-evidence')}`])].join('\n'); plainOutput=true; }
       break;
     }
+    case 'checks': {
+      const sub=args[0];
+      const {planEnable,describePlan,applyEnable,applyDisable,hostChecksStep,listChecks,defaultFiles,NEEDS_LINUX}=await import('../src/checks-enable.mjs');
+      const files=defaultFiles(), platform=process.platform;
+      const parseJson=(flag,text)=>{ try { return JSON.parse(text); } catch { throw new Error(`checks: ${flag} must be valid JSON`); } };
+      const need=flag=>{ const v=option(flag); if(args.includes(flag)&&(v==null||v.startsWith('--'))) throw new Error(`checks: ${flag} requires a value`); return v; };
+      if(sub==='list') {
+        refuseUnknownOptions('checks list',{flags:['list','--json']});
+        const rows=listChecks(files);
+        result=json?{checks:rows}:rows.length?rows.map(r=>`${r.repo}  ${r.check_id}  ${r.enabled?'allowed':'not allowed'}${r.command?`  ${r.command}`:''}${r.setup?`  [setup: ${r.setup}]`:''}`).join('\n'):'no owner checks configured';
+        plainOutput=!json; break;
+      }
+      if(sub==='disable') {
+        const [repo,id,...extra]=args.slice(1).filter(a=>a!=='--json');
+        if(!repo||extra.length||repo.startsWith('-')||(id&&id.startsWith('-'))) throw new Error('checks disable requires OWNER/REPO [ID]');
+        const done=applyDisable({repo,checkId:id},files);
+        result=json?done:done.removed_pairs.length?`disabled ${repo}: ${done.removed_pairs.join(', ')}${done.removed_entries.length?`; removed check entries: ${done.removed_entries.join(', ')}`:''}`:`nothing to disable for ${repo}`;
+        plainOutput=!json; break;
+      }
+      if(sub!=='enable') throw new Error('checks requires enable OWNER/REPO, list, or disable OWNER/REPO [ID]');
+      let repo;
+      for(let i=1;i<args.length;i++) {
+        const a=args[i];
+        if(['--dir','--check','--argv','--setup','--inputs'].includes(a)) { i++; continue; }
+        if(['--yes','--json'].includes(a)) continue;
+        if(a.startsWith('-')) throw new Error(`checks enable: unknown option ${JSON.stringify(a)}. See the options with: dalan checks --help`);
+        if(repo) throw new Error(`checks enable: unexpected argument ${JSON.stringify(a)}`);
+        repo=a;
+      }
+      if(!repo) throw new Error('checks enable requires OWNER/REPO');
+      // Host checks are Linux only: say so before asking for anything, and write nothing.
+      if(platform!=='linux') { const step=hostChecksStep({platform}); result=json?{written:false,host_checks:step}:`${repo}: ${step.message}`; plainOutput=!json; break; }
+      const argvText=need('--argv'), setupText=need('--setup'), inputsText=need('--inputs');
+      const plan=planEnable({repo,dir:need('--dir')??undefined,checkId:need('--check')??'default',argv:argvText?parseJson('--argv',argvText):undefined,setup:setupText?parseJson('--setup',setupText):undefined,inputs:inputsText?inputsText.split(',').map(x=>x.trim()).filter(Boolean):undefined});
+      if(!json) console.log(describePlan(plan,files));
+      if(!args.includes('--yes')) {
+        if(!process.stdin.isTTY||!process.stdout.isTTY) throw Object.assign(new Error('confirmation_required: rerun with --yes'),{local_code:'confirmation_required'});
+        const {createInterface}=await import('node:readline/promises');
+        const rl=createInterface({input:process.stdin,output:process.stdout});
+        let answer; try { answer=await rl.question('Write these now? [y/N] '); } finally { rl.close(); }
+        if(!/^y(es)?$/i.test(answer.trim())) { result=json?{written:false,declined:true}:'nothing written'; plainOutput=!json; break; }
+      }
+      const written=applyEnable(plan,files);
+      const step=hostChecksStep({platform,home,restart:args.includes('--yes')});
+      result=json?{written:true,repo,check_id:plan.check_id,...written,host_checks:step}
+        :[written.already_enabled?`already enabled: ${repo} ${plan.check_id} (nothing changed)`:`enabled ${repo} ${plan.check_id}${[written.checks.backup,written.allowlist.backup].filter(Boolean).map(b=>`\n  backup: ${b}`).join('')}`,
+          `host checks: ${step.message}`,...(step.restart?[`restart the service to apply: ${step.restart}`]:[]),...(step.restarted?['service restarted']:[]),...(step.state==='on'||step.state==='enabled'?[]:[`jobs on this repository return untested patches until host checks are on`])].join('\n');
+      plainOutput=!json; break;
+    }
     default: throw new Error(`unknown command "${command}"`);
   }
   console.log(plainOutput ? terminalSafe(result) : jsonTerminalSafe(waitOutput||json ? JSON.stringify(result) : JSON.stringify(result, null, 2)));
@@ -1457,4 +1597,4 @@ function humanError(e) {
   }
   return `dalan: ${message}${e.reason?` (${e.code??'no code'}: ${e.reason.split('\n')[0]})`:''}${fix?`\n${fix.map(l=>`dalan: fix: ${l}`).join('\n')}\ndalan: nothing was queued or changed`:''}${verdict?`\n${formatVerdict({verdict:e.verdict,reasons:e.reasons.map(fixFor),bytes,retry_after_seconds:e.retry_after_seconds}).split('\n').map(l=>`dalan: ${l}`).join('\n')}`:''}`;
 }
-main().catch(e => { console.error(json ? JSON.stringify({ error:e.message,kind:e.kind??'local',...(e.suggested_scope_paths?{suggested_scope_paths:e.suggested_scope_paths}:{}),...(e.verdict?{verdict:e.verdict,reasons:e.reasons,bytes:e.bytes,...(e.retry_after_seconds?{retry_after_seconds:e.retry_after_seconds}:{})}:{}),...(e.fix?{fix:e.fix}:{}),...(Number.isInteger(e.http_status)?{http_status:e.http_status}:{}),...(e.local_code?{code:e.local_code}:{}),...(e.reason?{cause_code:e.code??null,reason:e.reason}:{}),...(e.requester_advice?.length?{requester_advice:e.requester_advice}:{}),...(e.request_certainty?{request_certainty:e.request_certainty}:{}),...(e.action?{action:e.action}:{}),...(e.request_id?{request_id:e.request_id}:{}) }) : humanError(e)); process.exitCode = e.verdict&&e.verdict in VERDICT_EXIT ? VERDICT_EXIT[e.verdict] : 1; });
+main().catch(e => { console.error(json ? JSON.stringify({ error:e.message,kind:e.kind??'local',...(e.suggested_scope_paths?{suggested_scope_paths:e.suggested_scope_paths}:{}),...(e.verdict?{verdict:e.verdict,reasons:e.reasons,bytes:e.bytes,...(e.retry_after_seconds?{retry_after_seconds:e.retry_after_seconds}:{})}:{}),...(e.fix?{fix:e.fix}:{}),...(e.version_refusal??{}),...(Number.isInteger(e.http_status)?{http_status:e.http_status}:{}),...(e.local_code?{code:e.local_code}:{}),...(e.reason?{cause_code:e.code??null,reason:e.reason}:{}),...(e.requester_advice?.length?{requester_advice:e.requester_advice}:{}),...(e.request_certainty?{request_certainty:e.request_certainty}:{}),...(e.action?{action:e.action}:{}),...(e.request_id?{request_id:e.request_id}:{}) }) : humanError(e)); process.exitCode = e.verdict&&e.verdict in VERDICT_EXIT ? VERDICT_EXIT[e.verdict] : 1; });

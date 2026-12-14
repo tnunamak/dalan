@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 import util from 'node:util';
+import { readDefaultHome } from './default-home.mjs';
 import {
   configFilePath, literalAbsolutePath, renderFragment, requesterClientProfile, serverEntry,
 } from './requester-client-profile.mjs';
@@ -78,6 +80,15 @@ function writeAtomically(file, body) {
   }
 }
 
+// The bridge home this machine already has, when the caller named none: the home `dalan service install` recorded, else the
+// `dalan try` home. Without DALAN_HOME in the client's entry, a client launched by a trial user cannot find the bridge.
+export function detectBridgeHome(env = process.env) {
+  const recorded = readDefaultHome(env);
+  if (recorded) return { home: recorded, kind: 'service' };
+  const trial = path.join(env.HOME || os.homedir(), '.local/share/dalan-trial');
+  return fs.existsSync(path.join(trial, '.dalan-trial')) ? { home: trial, kind: 'trial' } : null;
+}
+
 // Print the fragment for one client, or with --write merge it into the client's own file. Neither path reads a route,
 // contacts Gozar or needs a running bridge. `say` receives status lines; the fragment goes to `out`.
 export function runClientSetup({ argv, env = process.env, platform = process.platform, out, say }) {
@@ -87,7 +98,9 @@ export function runClientSetup({ argv, env = process.env, platform = process.pla
   for (const [name, value] of [['--command', options.command], ['--home', options.home]]) {
     if (value !== undefined && !literalAbsolutePath(value)) throw new Error(`${name} needs a literal absolute path; ${CLIENT_SETUP_USAGE}`);
   }
-  const entry = serverEntry(profile, { env, command: options.command, home: options.home });
+  const detected = options.home === undefined && !env.DALAN_HOME ? detectBridgeHome(env) : null;
+  const entry = serverEntry(profile, { env, command: options.command, home: options.home ?? detected?.home });
+  if (detected && options.write) say(`This entry uses your ${detected.kind} bridge home ${detected.home}. Pass --home ABSOLUTE_BRIDGE_HOME to use another.`);
   if (!options.write) {
     if (options.path !== undefined) throw new Error(`--path only applies with --write; ${CLIENT_SETUP_USAGE}`);
     out.write(renderFragment(profile, entry));

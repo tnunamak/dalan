@@ -3,13 +3,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-const policyFile = () => defaultPath(os.homedir(),'.config/dot-bridge/host-check-allowlist.json');
+export const hostCheckAllowlistFile = () => defaultPath(os.homedir(),'.config/dot-bridge/host-check-allowlist.json');
 const repoPattern = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const checkPattern = /^[A-Za-z0-9_.-]{1,64}(?:\/[A-Za-z0-9_.-]{1,64})*$/;
 
 // The file is a separate owner-controlled activation capability. Invalid or
 // unavailable state denies every check; callers must not cache this result.
-export function readHostCheckAllowlist(file = policyFile(), ownerUid = process.getuid()) {
+export function readHostCheckAllowlist(file = hostCheckAllowlistFile(), ownerUid = process.getuid()) {
   try {
     const entry = fs.lstatSync(file);
     if (!entry.isFile() || entry.isSymbolicLink() || entry.uid !== ownerUid || (entry.mode & 0o777) !== 0o600) return null;

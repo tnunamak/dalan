@@ -7,6 +7,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { SubscriptionCodec } from './subscription-storage.mjs';
 import { openAsValue } from './as-store.mjs';
+import { SUPPORTED_SCHEMA_VERSION } from './store.mjs';
 
 const fail = message => { process.stderr.write(`restore-check: ${message}\n`); process.exit(1); };
 const [dataRoot, configRoot, requestId, extra] = process.argv.slice(2);
@@ -52,6 +53,13 @@ try {
       target_requalification: 'not-verified',
     },
   };
+  // An archive from a newer Dalan cannot be opened by this one; an older one is upgraded (with a kept copy) on first start.
+  if (version > SUPPORTED_SCHEMA_VERSION) {
+    report.warning = `this archive is from a newer Dalan (schema ${version}, this install supports ${SUPPORTED_SCHEMA_VERSION}); install that version to restore it`;
+  } else if (version > 0 && version < SUPPORTED_SCHEMA_VERSION) {
+    report.warning = `this archive is from an older Dalan (schema ${version}); it will be upgraded to ${SUPPORTED_SCHEMA_VERSION} on first start, and a pre-upgrade copy (bridge.db.pre-v${version}-<UTC time>.bak) is kept`;
+  }
+  if (report.warning) process.stderr.write(`restore-check: warning: ${report.warning}\n`);
   // The same test the bridge applies when it opens the store: schema 52 or newer, or the storage marker table, means encrypted.
   if (version >= 52 || hasTable(db, 'subscription_storage_meta')) {
     const codec = new SubscriptionCodec(readKey(path.join(`${fs.realpathSync(file)}.secrets`, 'storage.key'), 'subscription storage key'));

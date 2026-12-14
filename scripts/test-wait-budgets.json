@@ -103,6 +103,7 @@
   "scripts/portable-runtime-security-e2e.mjs": [3,6850],
   "scripts/pr-preflight-e2e.mjs": [2,25],
   "scripts/prepare-kill-scope-test.mjs": [2,200],
+  "scripts/prepared-env-test.mjs": [1,200],
   "scripts/pull-queue-test.mjs": [3,25],
   "scripts/question-relationship-e2e.mjs": [1,25],
   "scripts/queue-wake-e2e.mjs": [1,10],

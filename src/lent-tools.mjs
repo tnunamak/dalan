@@ -126,7 +126,7 @@ export function createLentTools({ store, lent, environments, source, claimSource
   };
   const view = r => {
     const log = logOf(r), stat = fs.existsSync(log) ? fs.statSync(log) : null, t = now();
-    return { run_id: r.id, tool: r.tool, state: r.state, ...(r.cause ? { cause: r.cause } : {}), exit: exitOf(r), started_at: r.started_at, ended_at: r.ended_at,
+    return { run_id: r.id, tool: r.tool, state: r.state, isolation: r.isolation ? JSON.parse(r.isolation) : { home: 'visible', network: 'on' }, ...(r.cause ? { cause: r.cause } : {}), exit: exitOf(r), started_at: r.started_at, ended_at: r.ended_at,
       elapsed_ms: r.started_at ? Math.max(0, (r.ended_at ? Date.parse(r.ended_at) : t) - Date.parse(r.started_at)) : 0,
       output_bytes: stat?.size ?? 0, last_output_age_ms: stat && stat.size ? Math.max(0, t - stat.mtimeMs) : null, ...(r.purged_at ? { bytes: 'purged' } : {}) };
   };
@@ -248,7 +248,7 @@ export function createLentTools({ store, lent, environments, source, claimSource
         try { const secrets = secretsFor(r); fileList = fileList.map(f => ({ ...f, path: maskBuffer(Buffer.from(f.path), secrets).toString() })); }
         catch { fileList = []; withheld = true; }
       }
-      return { run_id: r.id, tool: r.tool, state: TERMINAL.has(r.state) ? r.state : 'in_flight', ...(TERMINAL.has(r.state) ? {} : { run_state: r.state }),
+      return { run_id: r.id, tool: r.tool, isolation: r.isolation ? JSON.parse(r.isolation) : { home: 'visible', network: 'on' }, state: TERMINAL.has(r.state) ? r.state : 'in_flight', ...(TERMINAL.has(r.state) ? {} : { run_state: r.state }),
         exit: exitOf(r), started_at: r.started_at, ended_at: r.ended_at, argv_digest: sha256(r.argv), out_log_sha256: manifest?.out_log_sha256 ?? null, files: fileList, ...(withheld ? { files_withheld: true } : {}),
         ...(r.cause ? { cause: r.cause } : {}) };
     });
@@ -402,7 +402,7 @@ export function createLentTools({ store, lent, environments, source, claimSource
       if (!raw || typeof raw !== 'object' || !attachedKind(raw.handler?.kind))
         throw new LentError('invalid_tool', 'an attached tool must have handler.kind "command" or "snapshot_read"');
       const command = raw.handler.kind === 'command';
-      if (command && !await lent.systemd.available()) throw new LentError('systemd_unavailable', 'this computer has no user systemd manager, so it cannot run lent commands');
+      if (command && !await lent.systemd.available()) throw new LentError('systemd_unavailable', process.platform === 'linux' ? 'this computer has no user systemd manager, so it cannot run lent commands; host tools need Linux with a systemd user manager (check `systemctl --user status`)' : `not supported on this platform (${process.platform}): host tools need Linux with a systemd user manager`);
       if (!command && raw.inputSchema !== undefined) throw new LentError('invalid_tool', 'omit inputSchema for snapshots; the bridge supplies it');
       const spec = { ...raw, ...(!command ? { inputSchema: snapshotSchema } : {}),
         handler: { ...raw.handler, attached_request: requestId } };
@@ -432,7 +432,7 @@ export function createLentTools({ store, lent, environments, source, claimSource
     return prepared;
   }
   // A name held by an earlier job's attached tool is released when that job is over (or gone); a live one refuses.
-  function commitAttach(registry, prepared, { requestId, worker, exists = false }) {
+  function commitAttach(registry, prepared, { requestId, worker, exists = false, expiries = {} }) {
     // `exists` is read at the committing boundary, with no await before the job is stored. A job that is already stored is only ever
     // given the identical tools it already has; nothing is written otherwise.
     if (exists) {
@@ -441,9 +441,10 @@ export function createLentTools({ store, lent, environments, source, claimSource
     }
     const registeredNow = [];
     try {
-    const expires_at = new Date(now() + ATTACH_DAYS * 86_400_000).toISOString();
+    const defaultExpiry = now() + ATTACH_DAYS * 86_400_000;
     const done = [];
     for (const spec of prepared) {
+      const expires_at = new Date(Math.min(defaultExpiry, Date.parse(expiries[spec.name] ?? '') || defaultExpiry)).toISOString();
       const existing = registry.getTool(spec.name);
       if (existing) {
         if (attachedKind(existing.handler.kind) && existing.handler.attached_request === requestId) {

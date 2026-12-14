@@ -336,7 +336,8 @@ test('Codex CLI offers native Tasks only on a request that negotiates them', asy
 test('with no profile, the client name a peer reports selects nothing', async () => {
   const meta = { _meta: modern(TASKS, 'cursor-vscode') };
   assert.ok(names(await frame(undefined, 'tools/list', meta)).includes('dalan_delegate'));
-  assert.ok(names(await frame(null, 'tools/list', { _meta: modern({}, 'opencode') })).includes('dalan_delegate'));
+  // The name selects nothing either way: a client that did not declare Tasks is not offered dalan_delegate.
+  assert.ok(!names(await frame(null, 'tools/list', { _meta: modern({}, 'opencode') })).includes('dalan_delegate'));
 });
 
 test('dalan mcp --client starts each profile and refuses an unknown one without writing to the wire', () => {
@@ -389,4 +390,31 @@ test('every client has a guide that names its setup command, source and what it 
   const readme = read('README.md');
   assert.ok(readme.includes('docs/clients/README.md'), 'the README front door links the client matrix');
   for (const row of REQUESTER_CLIENTS) assert.ok(read('docs/local-agent-mcp.md').includes(`clients/${row.doc}`), `${row.doc} is linked from the local MCP guide`);
+});
+
+test('setup writes the bridge home it finds: a trial home or a recorded service home, and an explicit home still wins', () => {
+  const home = scratch();
+  const trial = path.join(home, '.local/share/dalan-trial');
+  fs.mkdirSync(trial, { recursive: true });
+  fs.writeFileSync(path.join(trial, '.dalan-trial'), '');
+  const env = fixtureEnv(home);
+  // Every JSON client and the printed codex-cli TOML name the trial home, and stderr says which home that is.
+  const gemini = cli(home, ['setup', '--client', 'gemini-cli', '--write'], env);
+  assert.equal(gemini.status, 0, gemini.stderr);
+  assert.match(gemini.stdout, /your trial bridge home /);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(home, '.gemini', 'settings.json'), 'utf8')).mcpServers.dalan.env, { DALAN_HOME: trial });
+  assert.equal(cli(home, ['setup', '--client', 'opencode', '--write'], env).status, 0);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(home, '.config', 'opencode', 'opencode.json'), 'utf8')).mcp.dalan.environment, { DALAN_HOME: trial });
+  const toml = cli(home, ['setup', '--client', 'codex-cli'], env).stdout;
+  assert.match(toml, new RegExp(`^DALAN_HOME = ${JSON.stringify(trial).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'm'));
+  // A home recorded by `dalan service install` is preferred over the trial home; --home beats both.
+  const service = path.join(home, 'service-home');
+  fs.mkdirSync(path.join(service, '.config'), { recursive: true });
+  fs.mkdirSync(path.join(home, '.config', 'dalan'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.config', 'dalan', 'home'), `${service}\n`);
+  assert.equal(JSON.parse(cli(home, ['setup', '--client', 'cursor'], env).stdout).mcpServers.dalan.env.DALAN_HOME, service);
+  assert.equal(JSON.parse(cli(home, ['setup', '--client', 'cursor', '--home', '/b/home'], env).stdout).mcpServers.dalan.env.DALAN_HOME, '/b/home');
+  // With no bridge home anywhere the entry stays as it was.
+  const bare = scratch();
+  assert.equal(JSON.parse(cli(bare, ['setup', '--client', 'cursor'], fixtureEnv(bare)).stdout).mcpServers.dalan.env, undefined);
 });

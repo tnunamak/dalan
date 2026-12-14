@@ -510,8 +510,8 @@ try {
   const tools = (await rpc('tools/list', {})).result.tools;
   const expectedOrdinaryNames = [
     'dalan_accept', 'dalan_answer', 'dalan_cancel', 'dalan_correct', 'dalan_forecast',
-    'dalan_jobs', 'dalan_note', 'dalan_questions', 'dalan_result', 'dalan_status',
-    'dalan_submit', 'dalan_tell', 'dalan_untell', 'dalan_wait', 'dalan_work_answer',
+    'dalan_inbox', 'dalan_jobs', 'dalan_note', 'dalan_publish', 'dalan_questions', 'dalan_result', 'dalan_status',
+    'dalan_submit', 'dalan_tell', 'dalan_tools', 'dalan_untell', 'dalan_wait', 'dalan_work_answer',
     'dalan_work_artifact', 'dalan_work_correct', 'dalan_work_follow', 'dalan_work_offer', 'dalan_work_questions',
     'dalan_work_recover', 'dalan_work_withdraw',
   ];
@@ -537,7 +537,7 @@ try {
     assert.equal(tool.inputSchema.additionalProperties, false, tool.name);
     assert.ok(tool.description.length > 20, tool.name);
   }
-  for (const name of ['dalan_status', 'dalan_result', 'dalan_wait', 'dalan_questions']) assert.equal(byName[name].annotations.readOnlyHint, true, name);
+  for (const name of ['dalan_status', 'dalan_result', 'dalan_wait', 'dalan_questions', 'dalan_inbox']) assert.equal(byName[name].annotations.readOnlyHint, true, name);
   assert.deepEqual(byName.dalan_submit.inputSchema.properties.priority_class.enum, ['normal', 'background']);
   assert.equal(byName.dalan_submit.inputSchema.properties.requirements.type, 'array');
   assert.equal(byName.dalan_submit.annotations.readOnlyHint, false);
@@ -590,6 +590,18 @@ try {
   const status = await call('dalan_status', {});
   assert.notEqual(status.isError, true, JSON.stringify(status));
   assert.equal(typeof textOf(status), 'object');
+  assert.deepEqual(textOf(status).supported_assignment_versions, [1], 'dalan_status lists the accepted job format versions');
+  assert.equal(typeof textOf(status).version, 'string');
+  // A job in an unsupported format is refused with a typed, actionable code through the real CLI and bridge.
+  for (const sent of [2, 0]) {
+    const refused = await call('dalan_submit', { assignment: { schema_version: sent, request_id: `req_${randomUUID()}`, brief: 'Format version fixture', inputs: [], expected_output: 'Text report.', execution_scope: 'read-only' }, execution: 'none' });
+    assert.equal(refused.isError, true, JSON.stringify(refused));
+    const body = textOf(refused);
+    assert.equal(body.code, 'assignment_version_unsupported', JSON.stringify(body));
+    assert.deepEqual(body.supported_versions, [1]);
+    assert.equal(body.sent_version, sent);
+    assert.match(body.fix[0], sent === 2 ? /dalan update/ : /send schema_version 1/i);
+  }
 
   // Use the real private route over one disposable bridge, with independent receipt homes.
   const recentSocket = adminSocketPath(defaultPath(home, '.local/share/dot-bridge'));
@@ -720,7 +732,7 @@ try {
     const reply = textOf(pinned);
     assert.ok(JSON.stringify(reply).includes(pinnedId));
     assert.equal(reply.recovery.get, `dalan get ${pinnedId}`, 'the submit response gives the caller a durable work handle immediately');
-    assert.equal(reply.next, 'Check dalan_status or dalan_result later, or read the inbox.', 'MCP polling is stated honestly instead of claiming a wake');
+    assert.equal(reply.next, 'Check dalan_status or dalan_result later; a later session finds the result with dalan_inbox.', 'MCP polling is stated honestly instead of claiming a wake');
   } finally { pinnedDb.close(); }
   for (const name of ['dalan_forecast', 'dalan_submit']) {
     const previewId = `req_${randomUUID()}`;
@@ -777,7 +789,8 @@ try {
   const note = await call('dalan_note', { request_id: requestId, text: noteText });
   assert.notEqual(note.isError, true, JSON.stringify(note));
   const noted = textOf(note);
-  assert.deepEqual(Object.keys(noted).sort(), ['at', 'id', 'request_id'], 'the owner reply is a receipt, not a text echo');
+  assert.deepEqual(Object.keys(noted).sort(), ['at', 'id', 'receipt', 'request_id'], 'the owner reply is a receipt, not a text echo');
+  assert.deepEqual(noted.receipt, { state: 'queued', since: noted.at }, 'a new note reports that it is queued');
   assert.equal(noted.request_id, requestId);
   assert.match(noted.id, /^note_owner_/);
   assert.ok(Number.isFinite(Date.parse(noted.at)), 'the owner receipt has a valid timestamp');
@@ -1035,7 +1048,7 @@ try {
   const refused = await call('dalan_submit', { assignment: { ...assignment, request_id: `req_${randomUUID()}`, brief: '' }, execution: 'none', dry_run: true });
   assert.equal(refused.isError, true, JSON.stringify(refused));
   assert.match(refused.content[0].text, /"verdict":\s*"(clarify|reject)"/);
-  const badShape = await call('dalan_submit', { assignment: { schema_version: 1, brief: 'no id' } });
+  const badShape = await call('dalan_submit', { assignment: { schema_version: 1, brief: 'bad id', request_id: 'x' } });
   assert.equal(badShape.isError, true);
   assert.match(badShape.content[0].text, /request_id/);
 

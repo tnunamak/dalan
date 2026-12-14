@@ -2,42 +2,96 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 
-export function planHostedTestShards(manifest, historicalSeconds, shardCount = 16) {
+// A GitHub-hosted runner has 4 vCPUs. Each runner runs one shared-network lane
+// and `loopbackLanes` private-network lanes at once, then its unreviewed
+// segments alone. Fewer runners per run leave room for other PRs under the
+// account's concurrent-job limit. Four lanes per runner kept the CPUs 78-83%
+// busy on the slowest runners, and timing-sensitive tests failed there; three
+// lanes leave headroom.
+export const HOSTED_RUNNERS = 5;
+export const HOSTED_LOOPBACK_LANES = 2;
+
+const balance = (ordinals, seconds, bins) => {
+  const lanes = Array.from({length: bins}, () => ({seconds: 0, ordinals: []}));
+  for (const ordinal of [...ordinals].sort((a, b) => seconds(b) - seconds(a) || a - b)) {
+    const lane = lanes.reduce((lightest, current) => current.seconds < lightest.seconds ? current : lightest);
+    lane.seconds += seconds(ordinal);
+    lane.ordinals.push(ordinal);
+  }
+  for (const lane of lanes) lane.ordinals.sort((a, b) => a - b);
+  return lanes;
+};
+
+// Assign every manifest ordinal exactly once. The reviewed isolation policy
+// decides which segments may share a runner with other segments:
+// host and local segments share the runner's network in one lane, loopback
+// segments get private network and PID namespaces, and unreviewed segments
+// run after the lanes, with nothing else running.
+export function planHostedTestRunners(manifest, historicalSeconds, policy,
+  {runners = HOSTED_RUNNERS, loopbackLanes = HOSTED_LOOPBACK_LANES} = {}) {
   const commands = JSON.parse(manifest);
   assert(Array.isArray(commands) && commands.length > 0 &&
     commands.every(command => typeof command === 'string' && command.trim()),
   'test manifest must contain commands');
-  assert(Number.isInteger(shardCount) && shardCount > 0, 'invalid test shard count');
-  const jobs = commands.map((command, index) => ({
-    ordinal: index + 1,
-    seconds: Object.hasOwn(historicalSeconds, command) ? historicalSeconds[command] : 3,
-  }));
-  assert(jobs.every(({seconds}) => Number.isFinite(seconds) && seconds > 0), 'invalid historical timing');
-  const lanes = Array.from({length: Math.min(shardCount, jobs.length)}, (_, index) =>
-    ({shard: index + 1, seconds: 0, ordinals: []}));
-  jobs.sort((left, right) => right.seconds - left.seconds || left.ordinal - right.ordinal);
-  for (const job of jobs) {
-    const lane = lanes.reduce((lightest, current) => current.seconds < lightest.seconds ? current : lightest);
-    lane.seconds += job.seconds;
-    lane.ordinals.push(job.ordinal);
-  }
-  const coverage = lanes.flatMap(lane => lane.ordinals).sort((left, right) => left - right);
-  assert(coverage.length === commands.length && coverage.every((ordinal, index) => ordinal === index + 1),
-    'each test segment must appear in exactly one hosted shard');
-  const include = lanes.map(({shard, ordinals}) => ({
-    shard,
-    ordinals: ordinals.sort((left, right) => left - right).join(','),
-  }));
-  return {
-    manifestSha256: createHash('sha256').update(manifest).digest('hex'),
-    matrix: {include},
+  assert(Number.isInteger(runners) && runners > 0, 'invalid hosted runner count');
+  assert(Number.isInteger(loopbackLanes) && loopbackLanes > 0, 'invalid loopback lane count');
+  const manifestSha256 = createHash('sha256').update(manifest).digest('hex');
+  assert.equal(policy.manifest_sha256, manifestSha256, 'isolation policy does not match the test manifest');
+  const seconds = ordinal => {
+    const command = commands[ordinal - 1];
+    const value = Object.hasOwn(historicalSeconds, command) ? historicalSeconds[command] : 3;
+    assert(Number.isFinite(value) && value > 0, 'invalid historical timing');
+    return value;
   };
+  const reviewed = new Map();
+  for (const network of ['host', 'local', 'loopback']) {
+    for (const ordinal of policy[network]) {
+      assert(Number.isSafeInteger(ordinal) && ordinal >= 1 && ordinal <= commands.length,
+        'isolation policy ordinal is outside the manifest');
+      assert(!reviewed.has(ordinal), 'isolation policy repeats an ordinal');
+      reviewed.set(ordinal, network);
+    }
+  }
+  const all = commands.map((_, index) => index + 1);
+  const shared = balance(all.filter(o => ['host', 'local'].includes(reviewed.get(o))), seconds, runners);
+  const loopback = balance(all.filter(o => reviewed.get(o) === 'loopback'), seconds, runners * loopbackLanes);
+  const plans = Array.from({length: runners}, (_, index) => ({
+    shard: index + 1,
+    lanes: [
+      {network: 'host', ...shared[index]},
+      ...loopback.slice(index * loopbackLanes, (index + 1) * loopbackLanes)
+        .map(lane => ({network: 'loopback', ...lane})),
+    ].filter(lane => lane.ordinals.length),
+    serial: {seconds: 0, ordinals: []},
+  }));
+  // The unreviewed phase follows the lanes, so give it to the runner that
+  // would otherwise finish first.
+  const finish = plan => Math.max(0, ...plan.lanes.map(lane => lane.seconds)) + plan.serial.seconds;
+  for (const ordinal of all.filter(o => !reviewed.has(o)).sort((a, b) => seconds(b) - seconds(a) || a - b)) {
+    const plan = plans.reduce((first, current) => finish(current) < finish(first) ? current : first);
+    plan.serial.seconds += seconds(ordinal);
+    plan.serial.ordinals.push(ordinal);
+  }
+  const coverage = plans.flatMap(plan => [...plan.lanes.flatMap(lane => lane.ordinals), ...plan.serial.ordinals])
+    .sort((a, b) => a - b);
+  assert(coverage.length === commands.length && coverage.every((ordinal, index) => ordinal === index + 1),
+    'each test segment must appear in exactly one hosted lane');
+  const include = plans.filter(plan => plan.lanes.length || plan.serial.ordinals.length).map(plan => ({
+    shard: plan.shard,
+    estimated_seconds: Math.round(finish(plan)),
+    plan: JSON.stringify({
+      lanes: plan.lanes.map(({network, ordinals}) => ({network, ordinals})),
+      serial: plan.serial.ordinals.sort((a, b) => a - b),
+    }),
+  }));
+  return {manifestSha256, matrix: {include}};
 }
 
 if (import.meta.main) {
   const readFixture = name => readFileSync(new URL(name, import.meta.url), 'utf8');
-  const {manifestSha256, matrix} = planHostedTestShards(readFixture('./test-segments.json'),
-    JSON.parse(readFixture('./test-hosted-timings.json')));
+  const {manifestSha256, matrix} = planHostedTestRunners(readFixture('./test-segments.json'),
+    JSON.parse(readFixture('./test-hosted-timings.json')),
+    JSON.parse(readFixture('./test-qualification-policy.json')));
   console.log('manifest_sha256=' + manifestSha256);
   console.log('matrix=' + JSON.stringify(matrix));
 }

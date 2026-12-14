@@ -1,0 +1,136 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { DatabaseSync } from 'node:sqlite';
+import { adviceFor, refusalText } from './requester-advice.mjs';
+import { hostCheckRefusal } from './host-execution-policy.mjs';
+import { handleFrame } from './mcp-stdio.mjs';
+import { requesterClientProfile } from './requester-client-profile.mjs';
+import { requesterWaitMaxFor, requesterWaitMaxSec } from './requester-wait-budget.mjs';
+import { backupBeforeMigration } from './pre-migration-backup.mjs';
+import { Store, SUPPORTED_SCHEMA_VERSION } from './store.mjs';
+
+const tmp = () => fs.mkdtempSync(path.join(process.env.TMPDIR ?? os.tmpdir(), 'refusals-'));
+
+test('every refusal this change covers names its cause and the next step', () => {
+  for (const code of ['capacity_full', 'relationship_not_found', 'relationship_ended', 'capability_not_enabled', 'sensitive_policy_unavailable', 'rate_limited', 'systemd_unavailable']) {
+    const advice = adviceFor(code);
+    assert.ok(advice?.cause && advice.fix, code);
+    assert.match(refusalText(code), new RegExp(`^${code}: .+ .+`));
+  }
+  assert.match(adviceFor('capacity_full').fix, /worker_lane_capacity/);
+  assert.match(adviceFor('relationship_ended').fix, /dalan relationships.*dalan worker allow.*dalan connect start --worker NAME/);
+  assert.match(adviceFor('sensitive_policy_unavailable').fix, /chmod 600/);
+  assert.match(adviceFor('owner_request_refused').fix, /dalan get ID/);
+  assert.match(refusalText('capability_not_enabled', 'Tool x needs workspace tools.'), /^capability_not_enabled: Tool x needs workspace tools\. .*DALAN_ENABLE_WORKSPACE/);
+});
+
+test('host checks on a platform other than Linux say so before asking for the opt-in', () => {
+  const real = Object.getOwnPropertyDescriptor(process, 'platform');
+  const savedEnv = process.env.DALAN_HOST_CHECKS;
+  try {
+    delete process.env.DALAN_HOST_CHECKS;
+    for (const platform of ['darwin', 'win32']) {
+      Object.defineProperty(process, 'platform', { value: platform });
+      const refusal = hostCheckRefusal({});
+      assert.match(refusal, /^resource_limits_unavailable: host checks need Linux/);
+      assert.match(refusal, /not supported on this platform/);
+      assert.doesNotMatch(refusal, /DALAN_HOST_CHECKS/);
+    }
+    Object.defineProperty(process, 'platform', { value: 'linux' });
+    assert.match(hostCheckRefusal({}), /set DALAN_HOST_CHECKS=1/);
+  } finally {
+    Object.defineProperty(process, 'platform', real);
+    if (savedEnv === undefined) delete process.env.DALAN_HOST_CHECKS; else process.env.DALAN_HOST_CHECKS = savedEnv;
+  }
+});
+
+const modernMeta = tasks => ({ 'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+  'io.modelcontextprotocol/clientCapabilities': tasks ? { extensions: { 'io.modelcontextprotocol/tasks': {} } } : {} });
+const listed = async (meta, options) => (await handleFrame({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: { _meta: meta } }, options)).result.tools;
+
+test('dalan_delegate is listed only to a client that declared the Tasks capability', async () => {
+  assert.ok((await listed(modernMeta(true))).some(tool => tool.name === 'dalan_delegate'));
+  assert.ok(!(await listed(modernMeta(false))).some(tool => tool.name === 'dalan_delegate'));
+  assert.ok(!(await listed(modernMeta(false), { clientProfile: requesterClientProfile('codex-cli') })).some(tool => tool.name === 'dalan_delegate'));
+  assert.ok((await listed(modernMeta(true), { clientProfile: requesterClientProfile('codex-cli') })).some(tool => tool.name === 'dalan_delegate'));
+  assert.ok(!(await listed(modernMeta(true), { clientProfile: requesterClientProfile('gemini-cli') })).some(tool => tool.name === 'dalan_delegate'));
+});
+
+test('dalan_wait stays under the tool timeout of a client that has one', async () => {
+  assert.equal(requesterWaitMaxFor(requesterClientProfile('codex-cli')), 330);
+  assert.equal(requesterWaitMaxFor(requesterClientProfile('opencode')), 295);
+  assert.equal(requesterWaitMaxFor(requesterClientProfile('cursor')), requesterWaitMaxSec);
+  assert.equal(requesterWaitMaxFor(undefined), requesterWaitMaxSec);
+  const wait = tools => tools.find(tool => tool.name === 'dalan_wait');
+  const codex = wait(await listed(modernMeta(true), { clientProfile: requesterClientProfile('codex-cli') }));
+  assert.equal(codex.inputSchema.properties.timeout_seconds.maximum, 330);
+  assert.match(codex.description, /maximum 330 on this client, which stops a tool call after 340 s/);
+  assert.equal(wait(await listed(modernMeta(true), { clientProfile: requesterClientProfile('opencode') })).inputSchema.properties.timeout_seconds.maximum, 295);
+  assert.equal(wait(await listed(modernMeta(true))).inputSchema.properties.timeout_seconds.maximum, requesterWaitMaxSec);
+});
+
+const openOld = (file, version) => {
+  const db = new DatabaseSync(file);
+  db.exec(`CREATE TABLE t(x); INSERT INTO t VALUES (1); PRAGMA user_version=${version}`);
+  return db;
+};
+
+test('an upgrade keeps a consistent 0600 copy and prunes to the 3 newest', () => {
+  const dir = tmp(), file = path.join(dir, 'bridge.db'), db = openOld(file, 40);
+  const made = [];
+  for (let i = 0; i < 5; i++) made.push(backupBeforeMigration(db, file, 40, { now: Date.UTC(2026, 11, 14, 10, 0, i) }));
+  const copies = fs.readdirSync(dir).filter(name => name.endsWith('.bak')).sort();
+  assert.deepEqual(copies, made.slice(2).map(name => path.basename(name)));
+  assert.match(copies[0], /^bridge\.db\.pre-v40-20261214T100002Z\.bak$/);
+  for (const copy of copies) assert.equal(fs.statSync(path.join(dir, copy)).mode & 0o777, 0o600);
+  const copy = new DatabaseSync(path.join(dir, copies[2]), { readOnly: true });
+  assert.equal(copy.prepare('SELECT x FROM t').get().x, 1);
+  assert.equal(copy.prepare('PRAGMA user_version').get().user_version, 40);
+  copy.close(); db.close();
+  fs.rmSync(dir, { recursive: true });
+});
+
+test('a copy that cannot be made stops the upgrade and names the path', () => {
+  const dir = tmp(), file = path.join(dir, 'bridge.db'), db = openOld(file, 40);
+  fs.mkdirSync(path.join(dir, 'blocked'));
+  assert.throws(() => backupBeforeMigration(db, path.join(dir, 'blocked', 'missing', 'bridge.db'), 40), /pre_upgrade_backup_failed: .*blocked.*Free disk space/s);
+  db.close();
+  fs.rmSync(dir, { recursive: true });
+});
+
+test('opening an older database copies it first; a current or new one makes no copy', () => {
+  const dir = tmp(), file = path.join(dir, 'bridge.db');
+  new Store(file, { allowDefaultHomeMigration: true }).db.close();
+  assert.deepEqual(fs.readdirSync(dir).filter(name => name.endsWith('.bak')), []);
+  const db = new DatabaseSync(file);
+  db.exec('PRAGMA user_version=70');
+  db.close();
+  const upgraded = new Store(file, { allowDefaultHomeMigration: true });
+  assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version, SUPPORTED_SCHEMA_VERSION);
+  upgraded.db.close();
+  const copies = fs.readdirSync(dir).filter(name => name.endsWith('.bak'));
+  assert.equal(copies.length, 1);
+  assert.match(copies[0], /^bridge\.db\.pre-v70-\d{8}T\d{6}Z\.bak$/);
+  fs.rmSync(dir, { recursive: true });
+});
+
+test('restore-check warns when the archive schema differs from this install', () => {
+  const dir = tmp(), data = path.join(dir, 'data'), config = path.join(dir, 'config');
+  fs.mkdirSync(data); fs.mkdirSync(config);
+  const cli = path.join(path.dirname(new URL(import.meta.url).pathname), 'restore-check.mjs');
+  const run = version => {
+    const db = new DatabaseSync(path.join(data, 'bridge.db'));
+    db.exec(`CREATE TABLE IF NOT EXISTS assignments(request_id TEXT); PRAGMA user_version=${version}`);
+    db.close();
+    return spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', cli, data, config], { encoding: 'utf8' });
+  };
+  const newer = run(SUPPORTED_SCHEMA_VERSION + 1);
+  assert.match(newer.stderr, /archive is from a newer Dalan.*install that version to restore it/);
+  const older = run(30);
+  assert.match(older.stderr, /archive is from an older Dalan.*upgraded.*pre-upgrade copy/);
+  fs.rmSync(dir, { recursive: true });
+});

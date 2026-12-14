@@ -69,7 +69,7 @@ try {
   while (!port && server.exitCode === null && Date.now() < deadline) await sleep(50);
   assert(port, `bridge did not start: ${serverStderr}`);
   for (let i = 0; i < 200 && !fs.existsSync(path.join(dataDir, 'bridge.db')); i++) await sleep(50);
-  db = new DatabaseSync(path.join(dataDir, 'bridge.db'));
+  db = new DatabaseSync(path.join(dataDir, 'bridge.db'), { timeout: 5000 });
   db.exec('PRAGMA busy_timeout=5000');
 
   const secret = fs.readFileSync(path.join(config, 'env'), 'utf8').match(/^BRIDGE_PATH_SECRET=(.+)$/m)[1];

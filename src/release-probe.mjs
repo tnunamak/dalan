@@ -7,7 +7,7 @@ export const RELEASE_PROBE_OUTPUT='Observed work release fingerprint, no credent
 // shape, not a caller-provided flag or an arbitrary matching prefix.
 export function isReleaseProbeRow(row) {
   if(!row||!/^release_probe_[a-f0-9]{44}$/.test(row.request_id)||
-      !['dot','muse'].includes(row.target_worker)||row.execution!=='none'||row.delivery!=='none')return false;
+      typeof row.target_worker!=='string'||!row.target_worker||row.execution!=='none'||row.delivery!=='none')return false;
   const a=JSON.parse(row.payload);
   return a?.request_id===row.request_id&&a.schema_version===1&&
     a.execution_scope==='read-only'&&

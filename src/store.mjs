@@ -2,7 +2,7 @@ import {recordSubmitAdmission,setupAdmissionAccuracy} from './admission-accuracy
 import { DispatchDeadlines, migrateDispatchDeadlines, pickupAge } from './dispatch-deadlines.mjs';
 import { assignmentInput } from './assignment-input.mjs';
 import {blockedReportReason,checkBlockedReportReason,checkFinishResult} from './finish-result.mjs';
-import {implementationGuidance,implementationCompletionWarning,repositoryReadJob,REPOSITORY_READ_GUIDANCE} from './implementation-patch-guidance.mjs';
+import {implementationGuidance,implementationCompletionWarning,repositoryReadJob,REPOSITORY_READ_GUIDANCE,SEALED_PATCH_TURN_BACK,sealedPatchBlockedFinish} from './implementation-patch-guidance.mjs';
 import {starvationSchema} from './worker-starvation.mjs';
 import {AdaptiveLanes} from './adaptive-lanes.mjs';
 import {collectWorkTiming,summarizeWorkTiming} from './work-timing.mjs';
@@ -23,7 +23,9 @@ import { legacyFixLoopName } from './legacy-names.mjs';
 import { LEGACY_PROFILE, canSee, resolveWorker, destinationDisclosure, destinationDifferences, destinationError, connectionsDigest } from './workers.mjs';
 import { TRUST } from './execution.mjs';
 import { inferWorkerReport, observeTransition } from './failure-type.mjs';
-import { ownerAccessError } from './requester-advice.mjs';
+import { backupBeforeMigration } from './pre-migration-backup.mjs';
+import { schemaRefusalFix } from './db-backup.mjs';
+import { ownerAccessError, refusalText } from './requester-advice.mjs';
 import { homeOwnerTokens, readOwnerSecret } from './owner-capability.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { acquireSubscriptionStorage, SubscriptionCodec } from './subscription-storage.mjs';
@@ -99,7 +101,7 @@ function scopePathsOrNull(paths) {
   try { return JSON.parse(paths); } catch { return null; }
 }
 
-const SUPPORTED_SCHEMA_VERSION = 82;
+export const SUPPORTED_SCHEMA_VERSION = 83;
 const ADMISSION_RESERVATION_MS = 15_000;
 const monotonicMs=()=>Number(process.hrtime.bigint())/1e6;
 function systemBootId() {
@@ -148,14 +150,29 @@ function validateQuestion(questionId,text) {
   if(arguments.length>1&&(typeof text!=='string'||!text.trim()||Buffer.byteLength(text)>4096)) throw new Error('question text must be 1-4096 UTF-8 bytes');
 }
 
-function unsupportedSchemaVersion(found) {
-  return new Error(`database schema version ${found} is newer than supported version ${SUPPORTED_SCHEMA_VERSION}; use matching or newer Dalan code, or restore a consistent compatible backup. Do not reset user_version.`);
+function unsupportedSchemaVersion(found,filename) {
+  return new Error(`database schema version ${found} is newer than supported version ${SUPPORTED_SCHEMA_VERSION}, so this Dalan cannot open it. ${schemaRefusalFix(filename,SUPPORTED_SCHEMA_VERSION)} Do not reset user_version.`);
 }
 
 // Owner decisions on a finished result, in the words the CLI takes. 'stale' is only ever written by the sweep.
 export const staleRevisionError=({request_id,revised_by,at,recorded})=>Object.assign(new Error(`stale_revision: ${request_id} was revised by ${revised_by}; its result is kept as evidence and cannot be accepted or applied. Decide ${revised_by} instead.`),{code:'STALE_REVISION',stale:{request_id,revised_by,at,recorded}});
 export const decisionTypes=['accepted','applied','useful_no_change','useful_negative','not_useful','stale'];
+export const actorKinds=['person','agent','policy'];
+export const resultChangedError=({request_id,expected_result_digest,result_digest})=>Object.assign(new Error(`result_changed: ${request_id} result digest is ${result_digest}, not the expected ${expected_result_digest}; re-read the result and decide again.`),{code:'RESULT_CHANGED',reason:'result_changed',result_changed:{request_id,expected_result_digest,result_digest}});
+// Who made a decision, from the call path: a person at the CLI, a requester agent over MCP/adapter, or automatic policy
+// (the stale sweep, a revision superseding a result, automatic landing). An explicit actorKind from a known call path wins.
+export function deriveActorKind({actor='owner',via='cli',actorKind=null,actor_kind=null}={}) {
+  const explicit=actorKind??actor_kind;
+  if(explicit!==null&&explicit!==undefined) {
+    if(!actorKinds.includes(explicit)) throw new Error(`actor_kind must be one of ${actorKinds.join(', ')}`);
+    return explicit;
+  }
+  if(actor==='system'||['sweep','revises','policy','auto','automatic','auto-landing','legacy-projection'].includes(via)) return 'policy';
+  if(['mcp','agent','adapter','dalan_accept'].includes(via)) return 'agent';
+  return 'person';
+}
 export const MAX_INTEGRATION_PATCH_BYTES=262144;
+import { cancelHeld, heldOwnerRow, migrateHeldFollowups } from './held-followups.mjs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -179,6 +196,10 @@ const FACADE_GRACE_MS = 2000;
 const FACADE_PENDING_GRACE_TTL = 24 * 60 * 60 * 1000;
 class FacadeFinishCutoff extends Error {
   constructor(at) { super('facade withdrawal won'); this.at=at; }
+}
+// Thrown inside the finish transaction so the evidence just captured is rolled back before the turn-back is recorded.
+class SealedPatchTurnBack extends Error {
+  constructor() { super('sealed patch finished blocked'); }
 }
 function validateSubmitKey(key) {
   if(key!==null&&(typeof key!=='string'||key.length<1||key.length>128)) throw new Error('invalid command_key: use a nonempty string of at most 128 characters');
@@ -481,6 +502,9 @@ function refuseDefaultHomeMigration(file, authorized) {
   }
 }
 
+// A claim refused for lack of lanes: the typed JSON refusal every capacity throw shares, with the fix in it.
+const capacityFull=(worker,message,fix)=>Object.assign(new Error(JSON.stringify({error:'capacity_full',worker,message,fix})),{code:'capacity_full'});
+
 export class Store {
   constructor(file, options={}) {
     this.resumeIdleOption=options.resumeIdleMs;
@@ -528,14 +552,18 @@ export class Store {
     this.startedMs=this.nowMs();
     refuseDefaultHomeMigration(file,options.allowDefaultHomeMigration===true);
     this.db = new DatabaseSync(file);
+    this.dbPath=databasePath(file);
     let storage;
     try {
       this.db.exec('PRAGMA busy_timeout=30000');
       const version = this.db.prepare('PRAGMA user_version').get().user_version;
-      if (version > SUPPORTED_SCHEMA_VERSION) throw unsupportedSchemaVersion(version);
+      if (version > SUPPORTED_SCHEMA_VERSION) throw unsupportedSchemaVersion(version,this.dbPath);
+      // An upgrade of an existing database keeps a consistent pre-upgrade copy first; a new or in-memory one has nothing to keep.
+      const filename=databasePath(file);
+      if (version > 0 && version < SUPPORTED_SCHEMA_VERSION && filename) backupBeforeMigration(this.db,filename,version);
       storage = acquireSubscriptionStorage(file);
       const current = this.db.prepare('PRAGMA user_version').get().user_version;
-      if (current > SUPPORTED_SCHEMA_VERSION) throw unsupportedSchemaVersion(current);
+      if (current > SUPPORTED_SCHEMA_VERSION) throw unsupportedSchemaVersion(current,this.dbPath);
       const hasStorage = !!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='subscription_storage_meta'").get();
       this.subscriptionCodec = new SubscriptionCodec(storage.key ?? storage.loadKey(current >= 52 || hasStorage));
       this.db.exec(`PRAGMA secure_delete=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA recursive_triggers=ON; PRAGMA busy_timeout=5000;
@@ -572,6 +600,7 @@ export class Store {
           FOREIGN KEY(artifact_id,path,file_identity)
             REFERENCES workspace_artifact_retirements(artifact_id,path,file_identity) ON DELETE CASCADE
         ) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS note_deliveries (note_id TEXT PRIMARY KEY, request_id TEXT NOT NULL, delivered_at TEXT NOT NULL, claim_id TEXT, epoch INTEGER) WITHOUT ROWID;
         CREATE INDEX IF NOT EXISTS notifications_due ON notifications(state,next_at);`);
       this.migrate();
       this.db.exec(`
@@ -661,7 +690,7 @@ export class Store {
   migrate() {
     this.transaction(() => {
       const version = this.db.prepare('PRAGMA user_version').get().user_version;
-      if (version > SUPPORTED_SCHEMA_VERSION) throw unsupportedSchemaVersion(version);
+      if (version > SUPPORTED_SCHEMA_VERSION) throw unsupportedSchemaVersion(version,this.dbPath);
       if(version>=35&&(!this.db.prepare("SELECT 1 FROM sqlite_master WHERE name='schema_migrations'").get()||!this.db.prepare("SELECT 1 FROM schema_migrations WHERE identity='s1v2-worker-facts-20261022'").get()))
         throw new Error('abandoned worker-isolation schema: missing s1v2-worker-facts-20261022; restore the pre-isolation backup');
       if (version < 2) {
@@ -1323,7 +1352,18 @@ export class Store {
       if(version<80) { migrateDelegatedReceipts(this.db); this.db.exec('PRAGMA user_version=80;'); }
       if(version<81) { migrateFrozenRequirements(this.db); this.db.exec('PRAGMA user_version=81;'); }
       if(version<82) { migrateDispatchDeadlines(this.db); this.db.exec('PRAGMA user_version=82;'); }
+      // Decision attribution, additive on schema 82 like the registry rules below: who made each decision
+      // (person/agent/policy) and the digest of the exact result it judged. Rows from before keep NULL for both.
+      if(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='decisions'").get()) {
+        const has=(name)=>this.db.prepare("SELECT 1 FROM pragma_table_info('decisions') WHERE name=?").get(name);
+        if(!has('actor_kind')) this.db.exec("ALTER TABLE decisions ADD COLUMN actor_kind TEXT CHECK(actor_kind IN ('person','agent','policy'))");
+        if(!has('result_digest')) this.db.exec('ALTER TABLE decisions ADD COLUMN result_digest TEXT');
+      }
+      // An added table: an older binary opens it and ignores it.
+      if(version<83) { migrateHeldFollowups(this.db); this.db.exec('PRAGMA user_version=83;'); }
       // Additive registry retention rules also apply to databases already at schema 82.
+      // Optional per-grant expiry: NULL keeps a grant open-ended, so existing grants never end.
+      if(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tool_grants'").get()&&!this.db.prepare("SELECT 1 FROM pragma_table_info('tool_grants') WHERE name='expires_at'").get()) this.db.exec('ALTER TABLE tool_grants ADD COLUMN expires_at TEXT');
       migrateLentSnapshotRetention(this.db);
       migrateW2ReturnJournal(this.db);
       migrateW2InboxPositions(this.db);
@@ -1775,6 +1815,9 @@ export class Store {
       EXISTS(SELECT 1 FROM decisions d WHERE d.request_id=a.request_id AND d.decision='accepted' AND d.actor='owner') accepted,
       EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='integrated') integrated,
       EXISTS(SELECT 1 FROM decisions d WHERE d.request_id=a.request_id AND d.decision='applied' AND d.actor='owner') applied,
+      (SELECT d.decision FROM decisions d WHERE d.request_id=a.request_id ORDER BY d.id DESC LIMIT 1) latest_decision,
+      (SELECT d.actor_kind FROM decisions d WHERE d.request_id=a.request_id ORDER BY d.id DESC LIMIT 1) latest_actor_kind,
+      (SELECT d.actor_kind FROM decisions d WHERE d.request_id=a.request_id AND d.decision='accepted' ORDER BY d.id DESC LIMIT 1) accepted_actor_kind,
       EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='check_passed' AND (e.claim_id IS NULL OR e.claim_id=c.claim_id)) check_passed,
       EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='check_failed' AND (e.claim_id IS NULL OR e.claim_id=c.claim_id)) check_failed,
       dr.report_id IS NOT NULL has_delegated_result,json_extract(dr.fields,'$.verification.state') verification_state
@@ -1789,11 +1832,16 @@ export class Store {
     const outcomes={landed:0,check_passed:0,checks_failed:0,refused_by_provider:0,unable_to_run:0,owner_cancelled:0,finished_unchecked:0};
     const unable_to_run_reasons={};
     let accepted=0,check_passed=0;
+    const blankKinds=()=>({person:0,agent:0,policy:0,unknown:0});
+    const accepted_by_actor_kind=blankKinds();
+    const decisions_by_actor_kind={person:{},agent:{},policy:{},unknown:{}};
     const durations=[];
     // Check events from an earlier claim of a re-queued job describe a run that did not produce the result, so only the
     // final claim's events (or owner-side events with no claim) count.
     for(const row of rows) {
       accepted+=row.accepted;
+      if(row.accepted) accepted_by_actor_kind[actorKinds.includes(row.accepted_actor_kind)?row.accepted_actor_kind:'unknown']++;
+      if(row.latest_decision) { const bucket=decisions_by_actor_kind[actorKinds.includes(row.latest_actor_kind)?row.latest_actor_kind:'unknown']; bucket[row.latest_decision]=(bucket[row.latest_decision]??0)+1; }
       const verified=isBridgeVerified(row.has_delegated_result,row.verification_state,row.check_passed);
       check_passed+=Number(verified);
       const checkFailed=row.has_delegated_result?row.verification_state==='failed':Boolean(row.check_failed);
@@ -1821,7 +1869,7 @@ export class Store {
     const claim_to_report={source:'final_claim_to_report',n:durations.length,min_samples,
       p50_ms:durations.length<min_samples?null:durations[Math.ceil(durations.length/2)-1]};
     const couldNotCheck=this.couldNotCheckRecord(worker,kind,days);
-    return {worker,kind,window_days:days,n:rows.length,accepted,check_passed,outcomes,unable_to_run_reasons,claim_to_report,session_length:this.sessionLength(worker,days),
+    return {worker,kind,window_days:days,n:rows.length,accepted,accepted_by_actor_kind,decisions_by_actor_kind,check_passed,outcomes,unable_to_run_reasons,claim_to_report,session_length:this.sessionLength(worker,days),
       ...(kind==='implementation'||couldNotCheck.n ? {could_not_check:couldNotCheck} : {})};
   }
   // One authoritative finished report per request. Exists checks avoid multiplying a job by retries, runs, or duplicate events.
@@ -1911,7 +1959,7 @@ export class Store {
       timingSafeEqual(Buffer.from(candidate), Buffer.from(token)));
   }
   owner(id, token) {
-    const row = this.db.prepare('SELECT owner_hash FROM assignments WHERE request_id=?').get(id)??this.pullQueue.ownerRow(id);
+    const row = this.db.prepare('SELECT owner_hash FROM assignments WHERE request_id=?').get(id)??this.pullQueue.ownerRow(id)??heldOwnerRow(this.db,id);
     if (!row) throw ownerAccessError('assignment not found');
     if (!row.owner_hash) throw ownerAccessError('legacy request requires operator adoption');
     const got = Buffer.from(hash(token || ''), 'hex'), expected = Buffer.from(row.owner_hash, 'hex');
@@ -2134,7 +2182,7 @@ export class Store {
   relationshipForSubmission(worker,relationshipId=null) {
     const relationship=this.db.prepare('SELECT * FROM relationships WHERE counterpart_ref=? ORDER BY created_at DESC, rowid DESC LIMIT 1').get(worker??'dot');
     if(relationshipId!==null&&relationshipId!==relationship?.relationship_id) throw new Error('relationship_mismatch');
-    if(relationship?.ended_at) throw new Error('relationship_ended');
+    if(relationship?.ended_at) throw new Error(refusalText('relationship_ended'));
     return relationship;
   }
   // The first job's owner receipt controls this handle, independently of the shared worker relationship.
@@ -3178,7 +3226,10 @@ export class Store {
     return true;
   }); }
   // Unfenced: for callers that already proved the holder inside their own claim transaction (exact retry, resume). `get` uses markNotesSeenByHolder.
-  markNotesSeen(id,subject,worker='dot') { if(!this.mayAct(worker,id)) return; this.db.prepare("UPDATE claims SET last_seen_note_seq=COALESCE((SELECT max(sequence) FROM owner_notes n WHERE n.request_id=claims.request_id),0) WHERE request_id=? AND subject=? AND worker=? AND state='active'").run(id,subject,worker); }
+  markNotesSeen(id,subject,worker='dot') { if(!this.mayAct(worker,id)) return; const held=this.db.prepare("SELECT claim_id,epoch FROM claims WHERE request_id=? AND subject=? AND worker=? AND state='active'").get(id,subject,worker); if(held) this.recordNoteDeliveries(id,held.claim_id,held.epoch); this.db.prepare("UPDATE claims SET last_seen_note_seq=COALESCE((SELECT max(sequence) FROM owner_notes n WHERE n.request_id=claims.request_id),0) WHERE request_id=? AND subject=? AND worker=? AND state='active'").run(id,subject,worker); }
+  // A note is delivered when a worker response that carries it is built for the live claim: claim, resume, reclaim or get.
+  // The first such response writes the receipt row; later ones change nothing (INSERT OR IGNORE on the note id).
+  recordNoteDeliveries(id,claimId,epoch) { this.db.prepare('INSERT OR IGNORE INTO note_deliveries(note_id,request_id,delivered_at,claim_id,epoch) SELECT id,request_id,?,?,? FROM owner_notes WHERE request_id=?').run(this.stamp(),claimId,epoch,id); }
   // One UPDATE per tool call that names an assignment; it matches only that worker's active claim, so a denied or foreign call counts nowhere.
   recordToolActivity(id,subject,worker,tool,{workspace=false,startedWork=false,error=null,connectionId=null,claimId=null}={}) { return this.inTransaction(()=>{
     const claim=this.db.prepare("SELECT * FROM claims WHERE request_id=? AND subject=? AND worker=? AND state='active'").get(id,subject,worker);
@@ -3761,7 +3812,7 @@ export class Store {
     const lifecycle_events=events.map(({type,at,actor,reason})=>({type,at,actor,reason,
       ...(report?.delegated_result&&type.startsWith('check_')?{evidence_scope:HOST_CHECK_EVIDENCE_SCOPE}:{})}));
 
-    return {...this.destinationFields(id),...(this.pullQueue.row(id)?{work_order_id:this.pullQueue.row(id).work_order_id,child_request_id:id}:{}),request_id:id,timing,supersedes,superseded_by,revises,...(follows?{follows:{...follows}}:{}),revised_by:this.newerRevision(id),apply:this.applyState(id),target_worker:a.target_worker,assignment:JSON.parse(a.payload),delivery_mode:a.delivery,t3_muted:this.deliveryMuted(id),thread_id:a.thread_id||null,environment_id:a.environment_id||null,parent_generation:a.parent_generation??null,status:a.status,execution:a.execution,required_capabilities:a.required_capabilities?JSON.parse(a.required_capabilities):[],review:!!a.review,created_at:a.created_at,valid_until:a.valid_until??null,valid_until_source:a.valid_until_source??null,expiry_requeues:a.expiry_requeues??0,...this.failureFields(id),cancelled_at:a.cancelled_at,cancelled_reason:a.cancelled_reason??null,cancellation_requested:!!a.cancelled_at,authority_revoked:authorityRevoked,...this.sandboxStop(id,authorityRevoked),claim,progress,lifecycle_events,report:report??null,late_evidence,delivery,...(resultDelivery?{result_delivery:resultDelivery}:{}),watch,owner_notes:this.ownerNotes(id),...this.workerRunsFor(id),publication_authority:this.publicationAuthority(id),worker_break_notices:this.breakNotices(id),claim_denied:this.claimDenial(id),skipped_by_worker:a.skipped_at?{at:a.skipped_at,listed_count:a.listed_count,passed_over:a.passed_over}:null,pr_preflights:this.db.prepare("SELECT phase,evidence FROM pr_preflights WHERE request_id=? ORDER BY CASE phase WHEN 'submit' THEN 0 ELSE 1 END").all(id).map(row=>({phase:row.phase,...JSON.parse(row.evidence)}))};
+    return {...this.destinationFields(id),...(this.pullQueue.row(id)?{work_order_id:this.pullQueue.row(id).work_order_id,child_request_id:id}:{}),request_id:id,timing,supersedes,superseded_by,revises,...(follows?{follows:{...follows}}:{}),revised_by:this.newerRevision(id),apply:this.applyState(id),target_worker:a.target_worker,assignment:JSON.parse(a.payload),delivery_mode:a.delivery,t3_muted:this.deliveryMuted(id),thread_id:a.thread_id||null,environment_id:a.environment_id||null,parent_generation:a.parent_generation??null,status:a.status,execution:a.execution,required_capabilities:a.required_capabilities?JSON.parse(a.required_capabilities):[],review:!!a.review,created_at:a.created_at,valid_until:a.valid_until??null,valid_until_source:a.valid_until_source??null,expiry_requeues:a.expiry_requeues??0,...this.failureFields(id),cancelled_at:a.cancelled_at,cancelled_reason:a.cancelled_reason??null,cancellation_requested:!!a.cancelled_at,authority_revoked:authorityRevoked,...this.sandboxStop(id,authorityRevoked),claim,progress,lifecycle_events,report:report??null,late_evidence,delivery,...(resultDelivery?{result_delivery:resultDelivery}:{}),watch,owner_notes:this.ownerNoteReceipts(id),...this.workerRunsFor(id),publication_authority:this.publicationAuthority(id),worker_break_notices:this.breakNotices(id),claim_denied:this.claimDenial(id),skipped_by_worker:a.skipped_at?{at:a.skipped_at,listed_count:a.listed_count,passed_over:a.passed_over}:null,decision:this.latestDecision(id),pr_preflights:this.db.prepare("SELECT phase,evidence FROM pr_preflights WHERE request_id=? ORDER BY CASE phase WHEN 'submit' THEN 0 ELSE 1 END").all(id).map(row=>({phase:row.phase,...JSON.parse(row.evidence)}))};
   }
   // D9: store the worker's own run receipts in the report transaction.
   recordWorkerRuns(id,claimId,{runs,run_limit}) {
@@ -3791,7 +3842,7 @@ export class Store {
   }
   setPublishGrant(relationshipId,grant) {
     const changed=this.db.prepare('UPDATE relationships SET publish_grant=? WHERE relationship_id=?').run(grant===null?null:JSON.stringify(grant),relationshipId);
-    if(!changed.changes) throw new Error('relationship_not_found');
+    if(!changed.changes) throw new Error(refusalText('relationship_not_found'));
     return this.db.prepare('SELECT * FROM relationships WHERE relationship_id=?').get(relationshipId);
   }
   recordScopedInputChunk(id, {epoch,worker,sha256,metadata,chunk,chunkCount}) {
@@ -3836,6 +3887,13 @@ export class Store {
   }
   hasAssignment(id) { return !!this.db.prepare('SELECT 1 FROM assignments WHERE request_id=?').get(id); }
   ownerNotes(id) { return this.db.prepare('SELECT id,at,text FROM owner_notes WHERE request_id=? ORDER BY sequence').all(id); }
+  // What the sender learns about each note: queued (no worker response has carried it yet), delivered (with the time and claim epoch
+  // of the first response that did), or superseded (the job ended first, so no worker will read it).
+  ownerNoteReceipts(id) {
+    const ended=['finished','cancelled'].includes(this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id)?.status);
+    return this.db.prepare('SELECT n.id,n.at,n.text,d.delivered_at,d.claim_id,d.epoch FROM owner_notes n LEFT JOIN note_deliveries d ON d.note_id=n.id WHERE n.request_id=? ORDER BY n.sequence').all(id)
+      .map(({delivered_at,claim_id,epoch,...note})=>({...note,receipt:delivered_at?{state:'delivered',at:delivered_at,claim_id,epoch}:ended?{state:'superseded',reason:'the job ended before a worker read this note'}:{state:'queued',since:note.at}}));
+  }
   // A clarification row keeps the shape it had before purposes existed; a row with another purpose shows it.
   questions(id) { this.assertProtocolAvailable(id);return this.db.prepare('SELECT q.*, d.decided_at AS declined_at FROM job_questions q LEFT JOIN continuing_question_declines d USING(request_id,question_id) WHERE q.request_id=? ORDER BY q.rowid').all(id).map(({purpose,declined_at,...row})=>({...row,...(purpose==='clarification'?{}:{purpose}),...(declined_at?{disposition:'declined',decided_at:declined_at}:{})})); }
   continuingQuestions(id,ownerToken) {
@@ -3976,8 +4034,9 @@ export class Store {
   noteInTransaction(id,text,origin='owner') {
     this.assertProtocolAvailable(id);
     validateOwnerNote(text,this.ownerNotes(id));
-    const assignment=this.db.prepare('SELECT payload FROM assignments WHERE request_id=?').get(id);
+    const assignment=this.db.prepare('SELECT payload,status FROM assignments WHERE request_id=?').get(id);
     if(!assignment) throw new Error('assignment not found');
+    if(origin==='owner'&&['finished','cancelled'].includes(assignment.status)) throw new Error(`job_ended: this job is ${assignment.status}, so no worker will read a note. Nothing was sent. To change the work, submit a correction with dalan_correct (dalan submit --revises ${id}).`);
     const note={id:`note_${origin}_${randomUUID()}`,at:this.stamp(),text};
     this.db.prepare('INSERT INTO owner_notes(id,request_id,at,text) VALUES(?,?,?,?)').run(note.id,id,note.at,note.text);
     for(const sub of this.activeSubscriptions().filter(sub=>this.mayAct(sub.worker,id))) {
@@ -4156,6 +4215,13 @@ export class Store {
     const text=`Finish not stored: this job has no verdict and its workspace was never read. ${REPOSITORY_READ_GUIDANCE} Then finish again. If the workspace tools also fail, finish blocked with their error.`;
     this.db.prepare('INSERT INTO owner_notes(id,request_id,at,text) VALUES(?,?,?,?)').run(noteId,id,this.stamp(),text);
     return {request_id:id,status:'claimed',terminal:false,deferred:true,guidance:text};
+  }
+  // The marker is a bridge note, so the turn-back happens once per claim and is visible in owner_notes.
+  turnBackSealedPatch(id,claimId,subject,worker,connectionId) {
+    const claim=this.assertFinishClaim(id,claimId,subject,worker);
+    this.assertMutationConnection(id,claim,connectionId);
+    this.db.prepare('INSERT OR IGNORE INTO owner_notes(id,request_id,at,text) VALUES(?,?,?,?)').run(`note_bridge_patch_${claim.claim_id}`,id,this.stamp(),SEALED_PATCH_TURN_BACK);
+    return {request_id:id,status:'claimed',terminal:false,deferred:true,reason:'sealed_patch_is_completed',guidance:SEALED_PATCH_TURN_BACK};
   }
   claimGapRemainingMs(id,subject,worker,active) {
     const gap=this.workerClaimGapMs(worker);
@@ -4641,7 +4707,7 @@ export class Store {
     this.assertWorkerClaimSlot(worker,id);
     const reserved=this.admissionReservation(worker);
     const claimLimit=reserved?Math.min(capacity,this.limits.laneCapacity??6):capacity;
-    if(this.ordinaryLaneOccupancy(subject,worker,id,active)+(reserved&&reserved.request_id!==id?1:0)>=claimLimit) throw new Error('capacity_full');
+    if(this.ordinaryLaneOccupancy(subject,worker,id,active)+(reserved&&reserved.request_id!==id?1:0)>=claimLimit) throw capacityFull(worker,`Worker ${worker} already holds ${claimLimit} live claims for this principal.`,'wait for a running job to finish, or raise worker_lane_capacity (up to 10) in limits.json');
     this.assertUnstartedClaimRoom(subject,worker,id);
     this.assertClaimGap(id,subject,worker,active);
     this.recordPrPreflight(id,'claim',JSON.parse(a.payload),preflight,!!old);
@@ -4667,6 +4733,7 @@ export class Store {
       this.db.prepare("UPDATE claims SET claimant=?,claim_id=?,claimed_at=?,subject=?,last_claim_activity_at=?,last_seen_note_seq=?,last_progress_at=NULL,epoch=epoch+1,state='active',abandoned_at=NULL,abandon_reason=NULL,tool_calls=0,last_tool=NULL,last_tool_at=NULL,last_tool_error=NULL,first_workspace_tool_at=NULL,last_successful_work_at=NULL,lane_key=?,acquisition_id=?,lease_ms=?,connection_id=? WHERE request_id=?").run(claimant,claimId,claimedAt,subject,claimedAt,seen,laneKey,acquisitionId,leaseMs,connectionId??null,id);
       this.rebindClaim(id,claimId);
     } else this.db.prepare('INSERT INTO claims(request_id,claimant,claim_id,claimed_at,subject,last_claim_activity_at,last_seen_note_seq,worker,lane_key,lane_scope,acquisition_id,lease_ms,connection_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id,claimant,claimId,claimedAt,subject,claimedAt,seen,worker,laneKey,laneScope,acquisitionId,leaseMs,connectionId??null);
+    this.recordNoteDeliveries(id,claimId,old?old.epoch+1:1);
     this.setClaimDeadlineInTransaction(id,leaseMs,runTimeoutMs,handoffStartMs,runCap);
     if(a.status==='queued') {
       // A bridge-selected batch or handoff is not a worker jumping the line.
@@ -4718,6 +4785,7 @@ export class Store {
     if(!this.isProtocolJob(id))this.assertUnstartedClaimRoom(old.subject,old.worker,id);
     const seen=this.db.prepare('SELECT COALESCE(max(sequence),0) n FROM owner_notes WHERE request_id=?').get(id).n;
     this.db.prepare("UPDATE claims SET claimant=?,claim_id=?,claimed_at=?,last_claim_activity_at=?,last_seen_note_seq=?,last_progress_at=NULL,epoch=?,tool_calls=0,last_tool=NULL,last_tool_at=NULL,last_tool_error=NULL,first_workspace_tool_at=NULL,last_successful_work_at=NULL,acquisition_id=?,lease_ms=?,connection_id=? WHERE request_id=?").run(claimant,claimId,at,at,seen,epoch,acquisitionId,leaseMs,connectionId??null,id);
+    this.recordNoteDeliveries(id,claimId,epoch);
     this.setClaimDeadlineInTransaction(id,leaseMs,runTimeoutMs,handoffStartMs,runCap);
     this.rebindClaim(id,claimId);
     this.openStartDeadline(this.db.prepare('SELECT * FROM assignments WHERE request_id=?').get(id),old.worker,claimId,at);
@@ -4983,7 +5051,7 @@ export class Store {
     const reserved=this.admissionReservation(worker);
     if(!reserved||reserved.request_id===id) return;
     const limit=Math.min(this.limits.laneCapacity??6,this.capacity);
-    if(this.ordinaryLaneOccupancy(subject,worker,id)+1>=limit) throw new Error('capacity_full');
+    if(this.ordinaryLaneOccupancy(subject,worker,id)+1>=limit) throw capacityFull(worker,`Worker ${worker} has a lane reserved for another request.`,'wait for a running job to finish, or raise worker_lane_capacity (up to 10) in limits.json');
   }
   freeLanes(subject,worker='dot',laneCapacity=this.limits.laneCapacity??6,claimCapacity=this.capacity,requestId=null) {
     const stops=this.localHostStopCharges(worker);
@@ -5207,6 +5275,7 @@ export class Store {
       done=this.transaction(()=>writeReport(captureEvidence?()=>captureEvidence(cleanup=>rollback.push(cleanup)):null));
     } catch(error) {
       for(const cleanup of rollback)cleanup();
+      if(error instanceof SealedPatchTurnBack) return this.transaction(()=>this.turnBackSealedPatch(id,claimId,subject,worker,connectionId));
       if(!(error instanceof FacadeFinishCutoff)) throw error;
       // Discard the attempted result and its artifacts before recording audit-only output.
       done=this.transaction(()=>{
@@ -5317,6 +5386,9 @@ export class Store {
       evidence={...evidence};
       delete evidence[FINISH_MATERIALIZATION];
     }
+    // Once per claim, a patch finished as blocked for a caveat is turned back to be filed as completed.
+    if(sealedPatchBlockedFinish(a.execution_scope,outcome,blockedReportReason(summary),evidence)&&
+      !this.db.prepare('SELECT 1 FROM owner_notes WHERE id=?').get(`note_bridge_patch_${claim.claim_id}`)) throw new SealedPatchTurnBack();
     const completionWarning=implementationCompletionWarning(a.execution_scope,outcome,evidence);
     if(completionWarning)evidence={...evidence,implementation_completion_warning:completionWarning};
     this.recordClaimDenials(id,`${summary}\n${result}`,worker);
@@ -5429,7 +5501,7 @@ export class Store {
     return !!withdrew;
   }
   cancel(id,reason=null,ctx=null,ownerToken=null) {
-    const workCancelled=this.pullQueue.cancel(id,reason);if(workCancelled)return workCancelled;
+    const workCancelled=this.pullQueue.cancel(id,reason)??cancelHeld(this,id,reason);if(workCancelled)return workCancelled;
     return this.isProtocolJob(id)?cancelProtocolJob(this,id,reason,ownerToken,ctx):this.transaction(()=>this.cancelInTransaction(id,reason));
   }
   cancelInTransaction(id,reason=null,actor='owner') {
@@ -5450,7 +5522,17 @@ export class Store {
       this.db.prepare("UPDATE notifications SET state='suppressed' WHERE request_id=? AND state IN ('pending','failed','waiting')").run(id);
       this.db.prepare("UPDATE watches SET state='suppressed',updated_at=? WHERE request_id=? AND state IN ('armed','fired')").run(this.stamp(),id);
     }
-    return {request_id:id,status:'cancelled',cancellation_requested:true,authority_revoked:true,compute_stopped:false};
+    return {request_id:id,status:'cancelled',cancellation_requested:true,authority_revoked:true,compute_stopped:false,stop_report:this.stopReport(id,a.status)};
+  }
+  // Plain words for what a cancel did and did not stop, from the state the job was in when it was cancelled.
+  stopReport(id,was) {
+    if(was==='cancelled') return 'Already cancelled earlier; this call changed nothing.';
+    if(was==='queued'&&!this.db.prepare('SELECT 1 FROM claims WHERE request_id=?').get(id)) return 'Stopped: the job was still queued and no worker had started it, so nothing was running. It will not be picked up.';
+    const box=this.sandboxStop(id,true).sandbox_stop;
+    const bridge=box.reason==='verified'?`Bridge side: ${box.host_sandboxes} host sandbox check${box.host_sandboxes===1?'':'s'} stopped and verified.`
+      :box.reason==='no_host_sandbox_ran'?'Bridge side: no host sandbox ran for this job, so there was nothing to stop here.'
+      :`Bridge side: ${box.unverified.length} host sandbox check${box.unverified.length===1?'':'s'} not verified stopped.`;
+    return `Withdrawn: the job no longer has authority. ${bridge} Not stopped: the worker's own compute. A hosted agent may keep thinking until its next call; that call is refused, and anything it sends is kept only as audit evidence.`;
   }
   // Cancel only while the row is still queued, in one transaction, so a claim cannot slip in between a check and the cancel.
   // Returns the resulting state either way: cancelled:true when this call cancelled it, false when it was already claimed,
@@ -5809,10 +5891,20 @@ export class Store {
   recordConsumed(id,via) { return this.transaction(() => this.consumeOnce(id,via)); }
   // Latest decision on a request: the decisions table, else the legacy accept/reject events from before it existed.
   latestDecision(id) {
-    const row=this.db.prepare('SELECT decision,actor,at FROM decisions WHERE request_id=? ORDER BY id DESC LIMIT 1').get(id);
-    if(row) return row;
+    const row=this.db.prepare('SELECT decision,note,actor,actor_kind,result_digest,via,at FROM decisions WHERE request_id=? ORDER BY id DESC LIMIT 1').get(id);
+    if(row) return {...row};
     const legacy=this.db.prepare("SELECT type,at FROM lifecycle_events WHERE request_id=? AND (type='accepted' OR type='consumed' AND reason LIKE 'rejected%') ORDER BY id DESC LIMIT 1").get(id);
-    return legacy?{decision:legacy.type==='accepted'?'accepted':'not_useful',actor:'owner',at:legacy.at}:null;
+    return legacy?{decision:legacy.type==='accepted'?'accepted':'not_useful',note:null,actor:'owner',actor_kind:null,result_digest:null,via:null,at:legacy.at}:null;
+  }
+  // The digest a decision judges: the sealed patch artifact's sha256 when one exists, else a sha256 over the
+  // canonical report text (outcome, summary, result with sorted keys). Null when there is no report yet.
+  resultDigest(id) {
+    const patch=this.db.prepare("SELECT sha256 FROM artifacts WHERE request_id=? AND kind='patch' AND sealed=1 AND sha256 IS NOT NULL ORDER BY created_at DESC,rowid DESC LIMIT 1").get(id);
+    if(patch&&/^[a-f0-9]{64}$/.test(patch.sha256)) return patch.sha256;
+    const report=this.db.prepare('SELECT outcome,summary,result,workspace_evidence FROM reports WHERE request_id=?').get(id);
+    if(!report) return null;
+    try { const sha=JSON.parse(report.workspace_evidence??'null')?.patch_artifact?.sha256; if(/^[a-f0-9]{64}$/.test(sha??'')) return sha; } catch {}
+    return hash(JSON.stringify(canonical({outcome:report.outcome,summary:report.summary,result:report.result})));
   }
   // Record a decision on a finished report. Append-only: a different decision is added and the latest wins; the same decision
   // again is a no-op. accepted and applied also write the 'accepted' event, not_useful the legacy reject event, so readers of
@@ -5832,7 +5924,7 @@ export class Store {
   staleRefusal(id,{record=true}={}) {
     const newer=this.newerRevision(id); if(!newer) return null;
     const recorded=record&&!this.latestDecision(id);
-    if(recorded) this.db.prepare("INSERT INTO decisions(request_id,decision,note,actor,via,at) VALUES(?,'stale',?,'system','revises',?)").run(id,`revised by ${newer.request_id}`,this.stamp());
+    if(recorded) this.db.prepare("INSERT INTO decisions(request_id,decision,note,actor,via,at,actor_kind,result_digest) VALUES(?,'stale',?,'system','revises',?,'policy',?)").run(id,`revised by ${newer.request_id}`,this.stamp(),this.resultDigest(id));
     return {request_id:id,revised_by:newer.request_id,at:newer.at,recorded};
   }
   // Applying a patch is two phases, so that no decision is recorded before the patch is written. reserveApply is the fence: it
@@ -5872,12 +5964,12 @@ export class Store {
     if(!row) throw new Error(`no open apply reservation for ${id}`);
     return {row,current:row.attempt===attempt};
   }
-  confirmApply(id,{attempt,note=null,via='apply'}={}) { return this.transaction(() => {
+  confirmApply(id,{attempt,note=null,via='apply',actorKind=null,actor_kind=null,expectedResultDigest=null,expected_result_digest=null}={}) { return this.transaction(() => {
     const {row,current}=this.currentAttempt(id,attempt);
     if(row.state==='confirmed'&&current) return {request_id:id,decision:'applied',duplicate:true,at:this.stamp()};
     if(row.state!=='applying') throw new Error(`no open apply reservation for ${id}`);
     if(!current) throw new Error(`superseded apply attempt for ${id}: not the current attempt; reserve again`);
-    return this.recordDecision(id,'applied',{note,via,fenced:true});
+    return this.recordDecision(id,'applied',{note,via,fenced:true,actorKind,actor_kind,expectedResultDigest,expected_result_digest});
   }); }
   // force is the owner giving up an uncertain reservation on purpose (the token may be lost); otherwise the current token is required.
   releaseApply(id,{attempt,reason=null,force=false}={}) { return this.transaction(() => {
@@ -5890,12 +5982,17 @@ export class Store {
     } else if(!force&&row.attempt!==attempt) throw new Error(`superseded apply attempt for ${id}: not the current attempt`);
     return {request_id:id,state:'released'};
   }); }
-  recordDecision(id,decision,{note=null,actor='owner',via='cli',fenced=false}={}) {
+  recordDecision(id,decision,{note=null,actor='owner',via='cli',fenced=false,actorKind=null,actor_kind=null,expectedResultDigest=null,expected_result_digest=null}={}) {
     if(actor==='owner'&&(decision==='accepted'||decision==='applied'))assertOrdinaryLocalAttachmentBoundary(this.db,id);
     if(!decisionTypes.includes(decision)) throw new Error(`decision must be one of ${decisionTypes.join(', ')}`);
     const a=this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id); if(!a) throw new Error('assignment not found');
     if(a.status!=='finished') throw new Error('only a finished assignment can be decided');
-    const latest=this.db.prepare('SELECT decision,actor FROM decisions WHERE request_id=? ORDER BY id DESC LIMIT 1').get(id);
+    const kind=deriveActorKind({actor,via,actorKind,actor_kind});
+    const result_digest=this.resultDigest(id);
+    const expected=expectedResultDigest??expected_result_digest;
+    if(expected!==null&&expected!==undefined&&String(expected).toLowerCase()!==result_digest)
+      throw resultChangedError({request_id:id,expected_result_digest:String(expected).toLowerCase(),result_digest});
+    const latest=this.db.prepare('SELECT decision,actor,actor_kind,result_digest FROM decisions WHERE request_id=? ORDER BY id DESC LIMIT 1').get(id);
     if(decision==='stale'&&(actor!=='system'||this.latestDecision(id))) return {request_id:id,decision:latest?.decision??null,duplicate:true};
     // An owner cannot accept or apply a result whose job has a newer revision. The check and the write share this transaction,
     // so a correction that commits first is always seen. It runs before the duplicate shortcut: accepting or applying again after a
@@ -5904,9 +6001,9 @@ export class Store {
     if(actor==='owner'&&!fenced&&(decision==='accepted'||decision==='applied')) {
       const refusal=this.staleRefusal(id); if(refusal) return {request_id:id,stale_refusal:refusal};
     }
-    if(latest&&latest.decision===decision&&latest.actor===actor) return {request_id:id,decision,duplicate:true,at:this.stamp()};
+    if(latest&&latest.decision===decision&&latest.actor===actor&&latest.actor_kind===kind&&latest.result_digest===result_digest) return {request_id:id,decision,actor_kind:kind,result_digest,duplicate:true,at:this.stamp()};
     const at=this.stamp();
-    this.db.prepare('INSERT INTO decisions(request_id,decision,note,actor,via,at) VALUES(?,?,?,?,?,?)').run(id,decision,note,actor,via,at);
+    this.db.prepare('INSERT INTO decisions(request_id,decision,note,actor,via,at,actor_kind,result_digest) VALUES(?,?,?,?,?,?,?,?)').run(id,decision,note,actor,via,at,kind,result_digest);
     if(actor==='owner'&&decision==='applied') this.db.prepare("UPDATE apply_reservations SET state='confirmed',resolved_at=? WHERE request_id=? AND state='applying'").run(at,id);
     if(actor==='owner') {
       this.consumeOnce(id,'decide');
@@ -5915,12 +6012,12 @@ export class Store {
         this.lifecycle(id,'accepted','owner',decision==='applied'?(note?`applied: ${note}`:'applied'):note);
       } else if(decision==='not_useful') this.lifecycle(id,'consumed','owner',note?`rejected: ${note}`:'rejected');
     }
-    return {request_id:id,decision,note,at};
+    return {request_id:id,decision,note,actor,actor_kind:kind,result_digest,via,at};
   }
   // Owner verdicts on a finished report (accept and reject, kept as aliases of decide accepted and not_useful).
-  verdict(id,accepted,note=null) {
-    const r=this.decide(id,accepted?'accepted':'not_useful',{note});
-    return {request_id:id,verdict:accepted?'accepted':'rejected',decision:r.decision,note,at:r.at??this.stamp()};
+  verdict(id,accepted,note=null,opts={}) {
+    const r=this.decide(id,accepted?'accepted':'not_useful',{note,...opts});
+    return {request_id:id,verdict:accepted?'accepted':'rejected',decision:r.decision,note,actor_kind:r.actor_kind??null,result_digest:r.result_digest??null,at:r.at??this.stamp()};
   }
   // Finished reports with no decision for `days` days get decision 'stale' (actor system). Looks back at most 90 days and
   // records at most `limit` per call, oldest first, so a first run on an old database stays small.

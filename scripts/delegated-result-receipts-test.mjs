@@ -33,8 +33,13 @@ function start(store,id) {
   store.submit(payload,{mode:'none'},null,'fixture-owner',false,null,'normal',null,payload,null,worker,'worker');
   return store.claim(id,'fixture',subject,10,null,worker,'first',10000);
 }
-const finish=(store,id,claim,evidence=null)=>store.finish(id,claim.claim_id,'blocked',
-  'reason: tests_not_runnable, diagnostic fixture','exact result',subject,evidence,worker);
+// The bridge turns back the first blocked finish of a sealed patch once per claim (it should be filed as completed);
+// these fixtures keep the blocked outcome, so they finish again as a worker that keeps its caveat does.
+const finish=(store,id,claim,evidence=null)=>{
+  const call=()=>store.finish(id,claim.claim_id,'blocked','reason: tests_not_runnable, diagnostic fixture','exact result',subject,evidence,worker);
+  const first=call();
+  return first?.reason==='sealed_patch_is_completed'?call():first;
+};
 const receipts=(store,id)=>store.get(id).report.delegated_result.receipts;
 const evidence={patch_artifact:{artifact_id:'art_workspace_fixture',kind:'patch',size:17,sha256:sha},
   diff_bytes:17,diff_sha256:sha,diff_omissions_total:0};
@@ -173,7 +178,7 @@ test('schema 79 upgrade preserves preexisting results, receipts are not invented
   f.store.db.exec('DROP TABLE delegated_result_receipts; ALTER TABLE check_jobs DROP COLUMN delegated_finish_facts; PRAGMA user_version=79;');
   for(let i=0;i<2;i++) {
     const store=f.reopen();
-    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,82);
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,83);
     assert.deepEqual(snap(store),before);
     assert.equal(receipts(store,id),undefined);
     assert.deepEqual(store.db.prepare('PRAGMA foreign_key_check').all(),[]);
@@ -318,6 +323,8 @@ for(const scenario of ['exact','unappliable','changed','planned-pass','planned-w
     store.db.prepare(`INSERT INTO artifacts(id,request_id,claim_id,kind,path,size,sha256,sealed,created_at,
       origin_claim_id,origin_epoch) VALUES(?,?,?,'patch','fixture-only',?,?,1,?,?,?)`)
       .run(ready.artifact_id,id,claim.claim_id,ready.size,ready.sha256,store.stamp(),claim.claim_id,claim.epoch);
+    // This claim was already turned back once for finishing a sealed patch as blocked, so the blocked finish is accepted.
+    store.db.prepare('INSERT INTO owner_notes(id,request_id,at,text) VALUES(?,?,?,?)').run(`note_bridge_patch_${claim.claim_id}`,id,store.stamp(),'fixture turn-back');
     const done=store.finish(id,claim.claim_id,'blocked','reason: tests_not_runnable, fixture',
       'artifact candidate fixture',subject,null,worker,null,()=>{
         assert.equal(store.db.isTransaction,true);

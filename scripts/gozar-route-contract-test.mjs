@@ -142,7 +142,7 @@ test('`dalan setup --route NAME` sends NAME to Gozar and saves it as an opaque n
 test('`dalan service install --route NAME` forwards NAME to a durable ensure; without it the origin is an external service', async () => {
   const seam = gozar => ({ gozar, platform: 'linux', env: { HOME: path.join(tmp, 'h2'), XDG_CONFIG_HOME: path.join(tmp, 'x2'), GOZAR_HOME: HOME }, spawn: () => ({ status: 0, stdout: '' }), waitForSocket: async () => true, consent: yes, proxy: null });
   fs.mkdirSync(path.join(tmp, 'x2', 'systemd', 'user'), { recursive: true, mode: 0o700 });
-  const base = { origin: 'https://own.example', port: 8789, target: '127.0.0.1:8789', workers: ['dot'] };
+  const base = { gozar: true, origin: 'https://own.example', port: 8789, target: '127.0.0.1:8789', workers: ['dot'] };
   const unknown = createFakeGozar();
   await assert.rejects(() => installService({ ...base, home: path.join(tmp, 'svc1'), route: INVENTED }, seam(unknown)), error => error.code === 'route_not_found');
   assert.equal(unknown.fake.state.effects.length, 0, 'the unknown name was forwarded verbatim and Gozar refused it');

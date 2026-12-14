@@ -40,8 +40,12 @@ async function stdio(messages,{requesterWork,maxFrameBytes}={}){
 }
 
 test('strict vendored discovery schema on both bindings, not a CallToolResult',async()=>{
+  // Tasks are negotiated: a client that does not declare the extension is not offered it; one that does is.
   const [frame]=await stdio([discover]);verify(frame);
-  assert.ok(frame.result.capabilities.extensions['io.modelcontextprotocol/tasks']);
+  assert.equal(frame.result.capabilities.extensions?.['io.modelcontextprotocol/tasks'],undefined);
+  const declaring={...discover,params:{_meta:{...meta,'io.modelcontextprotocol/clientCapabilities':{extensions:{'io.modelcontextprotocol/tasks':{}}}}}};
+  const [negotiated]=await stdio([declaring]);verify(negotiated);
+  assert.ok(negotiated.result.capabilities.extensions['io.modelcontextprotocol/tasks']);
   assert.equal(definitions.DiscoverResultResponse!==undefined,true);
   const {response,close}=await sdkHttpExchange({rpc:discover,headers:{'mcp-protocol-version':version},
     dispatch:async m=>({jsonrpc:'2.0',id:m.id,result:await sdkDiscovery({
@@ -60,7 +64,8 @@ for(const mode of ['legacy','auto'])test('official strict stdio client '+mode,as
     await client.connect(transport,{timeout:4000});
     const {tools}=await client.listTools();
     assert(tools.some(t=>t.name==='dalan_work_recover'));
-    assert.equal(tools.some(t=>t.name==='dalan_delegate'),mode==='auto');
+    // The SDK client does not declare the Tasks extension, so the negotiated default never offers dalan_delegate to it.
+    assert.equal(tools.some(t=>t.name==='dalan_delegate'),false);
   } finally {await client.close();}
 });
 test('legacy initialize never carries a resultType; required missing Tasks creates no work',async()=>{
@@ -106,13 +111,13 @@ test('native continuing offer and follow advertise the full assignment and refus
   const discovery=await stdio([rpc(1,'tools/list')]);
   const tools=Object.fromEntries(discovery[0].result.tools.map(tool=>[tool.name,tool]));
   const getAssignment=name=>tools[name].inputSchema.properties.assignment;
-  assert.deepEqual(getAssignment('dalan_submit').required,['request_id']);
-  assert.deepEqual(getAssignment('dalan_forecast').required,['request_id']);
+  assert.deepEqual(getAssignment('dalan_submit').required,[]);
+  assert.deepEqual(getAssignment('dalan_forecast').required,[]);
   for(const name of ['dalan_work_offer','dalan_work_follow']){
     assert.deepEqual(getAssignment(name).required,['request_id','schema_version','inputs','expected_output','execution_scope']);
     assert.deepEqual(getAssignment(name).properties.execution_scope.enum,['read-only','implementation']);
     assert.equal(getAssignment(name).properties.execution_scope.default,undefined);
-    assert.equal(getAssignment(name).properties.schema_version.const,1);
+    assert.deepEqual(getAssignment(name).properties.schema_version.enum,[1]);
   }
   const id='fixture-native-offer';
   const original={request_id:id,schema_version:1,brief:'Return an inert receipt.',inputs:[],

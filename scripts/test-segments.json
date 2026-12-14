@@ -586,5 +586,22 @@
   "node scripts/resume-destination-test.mjs",
   "node --test scripts/w4-r5-settlement-drain.test.mjs",
   "node --test scripts/w4-r5-clock-watchdog.test.mjs",
-  "node --test scripts/w5-finish-intake.test.mjs"
+  "node --test scripts/w5-finish-intake.test.mjs",
+  "node --test src/sealed-patch-completed.test.mjs",
+  "node scripts/worker-add-remove-test.mjs",
+  "node scripts/ecosystem-checks-test.mjs",
+  "node scripts/checks-enable-test.mjs",
+  "timeout --kill-after=5s 300s nice -n 10 node --test scripts/prepared-env-test.mjs",
+  "node scripts/publish-from-any-client-test.mjs",
+  "node --test scripts/forge-verification-test.mjs",
+  "node --test src/refusals-and-upgrade-safety.test.mjs",
+  "node --test scripts/backup-restore-test.mjs",
+  "node --test scripts/chain-after-test.mjs",
+  "node --test scripts/correction-receipts-test.mjs",
+  "timeout --kill-after=5s 180s nice -n 10 node scripts/first-mcp-calls-test.mjs",
+  "node scripts/result-return-e2e.mjs",
+  "node --test scripts/first-run-steps-test.mjs",
+  "node scripts/assignment-version-test.mjs",
+  "node scripts/decision-actor-digest-test.mjs",
+  "node --test scripts/tool-grant-expiry-test.mjs"
 ]

@@ -1,0 +1,195 @@
+// A finished job says who checked its change: bridge_verified, forge_ci on the exact published head SHA, or not_run with a fix.
+// The forge is a gh stub; the bridge is a stand-in on the admin socket, as in dalan-get-human-test.
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { FORGE_START_GRACE_MS, NOT_RUN_REASONS_WITH_FIXES, forgeVerdict, notRunFix, readForgeChecks, readJobVerification,
+  readPublication, recordPublication, verificationEvidence, verificationLines } from '../src/forge-verification.mjs';
+import { VERIFICATION_NOT_RUN_REASONS } from '../src/delegated-result-fields.mjs';
+import { typedReasons } from '../src/delegated-verification-followup.mjs';
+
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'forge-verification-'));
+process.on('exit', () => fs.rmSync(tmp, { recursive: true, force: true }));
+const REPO = 'example-owner/example-repo', ID = 'req_forge_verify_01';
+const OLD = 'a'.repeat(40), NEW = 'b'.repeat(40), PATCH = 'c'.repeat(64), OTHER_PATCH = 'd'.repeat(64);
+const NOW = Date.parse('2026-12-14T12:00:00.000Z');
+const grantDir = name => { const dir = path.join(tmp, name); fs.mkdirSync(dir, { recursive: true }); return path.join(dir, 'materialize.json'); };
+const job = (extra = {}) => ({ request_id: ID, status: 'finished', assignment: { inputs: [{ github_repo: REPO, base_sha: 'e'.repeat(40) }] },
+  worker_runs: [{ command: 'npm test', exit_code: 0 }],
+  report: { outcome: 'completed', workspace_evidence: { patch_artifact: { artifact_id: 'art', size: 10, sha256: PATCH } },
+    delegated_result: { verification: { state: 'not_run', reason: 'owner_plan_not_recorded', plan: null, checks: [] } } }, ...extra });
+const publication = (head = NEW, at = '2026-12-14T10:00:00.000Z') => ({ at, request_id: ID, repo: REPO, patch_sha256: PATCH, branch: 'dalan/' + ID,
+  pr_url: `https://github.com/${REPO}/pull/7`, head_sha: head });
+const run = (head, name, conclusion, status = 'completed') => ({ head_sha: head, name, status, conclusion, html_url: `https://github.com/${REPO}/runs/1` });
+const forgeReply = (head, runs = [], statuses = []) => ({ checkRuns: { total_count: runs.length, check_runs: runs }, status: { sha: head, statuses } });
+
+test('labels never mix: forge text stays forge_ci, worker exits never count as checked, bridge and forge stay separate', () => {
+  // A check named like a stronger label is forge data inside a forge_ci entry.
+  const forge = forgeVerdict(forgeReply(NEW, [run(NEW, 'bridge_verified', 'success')]), { publication: publication(), now: NOW });
+  const view = verificationEvidence(job(), { forge });
+  assert.equal(view.label, 'forge_ci');
+  assert.equal(view.state, 'passed');
+  assert.deepEqual(view.evidence.map(e => e.label), ['forge_ci', 'worker_attested']);
+  assert.equal(view.evidence[0].checks[0].name, 'bridge_verified');
+  assert.equal(view.evidence[1].state, 'reported');
+
+  // A worker that ran tests with exit 0 and nothing independent: not_run, with the worker's claim kept apart.
+  const unchecked = verificationEvidence(job(), { forge: { reason: 'not_published' } });
+  assert.equal(unchecked.label, 'not_run');
+  assert.deepEqual(unchecked.reasons.map(r => r.reason), ['owner_plan_not_recorded', 'not_published']);
+  assert.deepEqual(unchecked.evidence.map(e => e.label), ['worker_attested']);
+
+  // The bridge passed, the forge failed: the answer is the bridge's, and the forge failure is still shown as forge_ci.
+  const bridgePassed = job({ report: { ...job().report, delegated_result: { verification: { state: 'passed', reason: null, plan: { id: 'p', version: 1 },
+    checks: [{ check_id: 'unit', state: 'passed' }] } } } });
+  const failedForge = forgeVerdict(forgeReply(NEW, [run(NEW, 'ci', 'failure')]), { publication: publication(), now: NOW });
+  const both = verificationEvidence(bridgePassed, { forge: failedForge });
+  assert.equal(both.label, 'bridge_verified');
+  assert.equal(both.state, 'passed');
+  assert.deepEqual(both.evidence.map(e => [e.label, e.state]), [['bridge_verified', 'passed'], ['forge_ci', 'failed'], ['worker_attested', 'reported']]);
+
+  // A forge reply can never produce bridge_verified, whatever it contains.
+  for (const conclusion of ['success', 'failure', 'neutral', null]) {
+    const seen = verificationEvidence(job(), { forge: forgeVerdict(forgeReply(NEW, [run(NEW, 'x', conclusion, conclusion ? 'completed' : 'queued')]), { publication: publication(), now: NOW }) });
+    assert.ok(!seen.evidence.some(e => e.label === 'bridge_verified'));
+  }
+});
+
+test('the forge state follows only the checks on the bound head SHA', () => {
+  const pub = publication();
+  assert.equal(forgeVerdict(forgeReply(NEW, [run(NEW, 'a', 'success'), run(NEW, 'b', 'failure')]), { publication: pub, now: NOW }).entry.state, 'failed');
+  assert.equal(forgeVerdict(forgeReply(NEW, [run(NEW, 'a', 'success'), run(NEW, 'b', null, 'in_progress')]), { publication: pub, now: NOW }).entry.state, 'pending');
+  assert.equal(forgeVerdict(forgeReply(NEW, [], [{ context: 'ci/legacy', state: 'success' }]), { publication: pub, now: NOW }).entry.state, 'passed');
+  assert.equal(forgeVerdict(forgeReply(NEW, [], [{ context: 'ci/legacy', state: 'error' }]), { publication: pub, now: NOW }).entry.state, 'failed');
+  // Skipped and neutral alone are not a pass.
+  assert.equal(forgeVerdict(forgeReply(NEW, [run(NEW, 'a', 'skipped'), run(NEW, 'b', 'neutral')]), { publication: pub, now: NOW }).reason, 'forge_ci_none');
+  // Runs and statuses of another commit are ignored, never reused.
+  const foreign = forgeReply(OLD, [run(OLD, 'a', 'success')], [{ context: 'x', state: 'success' }]);
+  assert.equal(forgeVerdict({ checkRuns: foreign.checkRuns, status: foreign.status }, { publication: pub, now: NOW }).reason, 'forge_ci_none');
+  // Nothing yet on a fresh draft is pending, not "no CI".
+  const fresh = forgeVerdict(forgeReply(NEW), { publication: publication(NEW, new Date(NOW - 60_000).toISOString()), now: NOW });
+  assert.equal(fresh.entry.state, 'pending');
+  assert.equal(forgeVerdict(forgeReply(NEW), { publication: publication(NEW, new Date(NOW - FORGE_START_GRACE_MS).toISOString()), now: NOW }).reason, 'forge_ci_none');
+  // A page Dalan did not read can hide a failure: no pass.
+  const partial = forgeVerdict({ checkRuns: { total_count: 101, check_runs: [run(NEW, 'a', 'success')] }, status: { sha: NEW, statuses: [] } }, { publication: pub, now: NOW });
+  assert.equal(partial.reason, 'forge_ci_unreadable');
+});
+
+test('the head-SHA binding holds: a new push reads only the new SHA, and another patch is not this result', () => {
+  const grant = grantDir('binding');
+  recordPublication(grant, publication(OLD), new Date(NOW - 3_600_000));
+  recordPublication(grant, publication(OLD), new Date(NOW - 3_000_000)); // replay of the same draft adds nothing
+  assert.equal(fs.readFileSync(path.join(path.dirname(grant), 'materialize-audit.jsonl'), 'utf8').trim().split('\n').length, 1);
+  recordPublication(grant, publication(NEW), new Date(NOW - 1_800_000));
+  const asked = [];
+  const read = ({ repo, headSha }) => {
+    asked.push([repo, headSha]);
+    // The old head failed; the new head passed. Old results must not leak into the answer.
+    return headSha === OLD ? forgeReply(OLD, [run(OLD, 'ci', 'failure')]) : forgeReply(NEW, [run(NEW, 'ci', 'success'), run(OLD, 'ci', 'failure')]);
+  };
+  const view = readJobVerification(job(), { grantFile: grant, read, now: NOW });
+  assert.deepEqual(asked, [[REPO, NEW]]);
+  assert.equal(view.label, 'forge_ci');
+  assert.equal(view.state, 'passed');
+  assert.equal(view.evidence[0].head_sha, NEW);
+  assert.deepEqual(view.evidence[0].checks.map(c => c.state), ['passed']);
+
+  // The record names another sealed patch, or another repository: no binding, so nothing is read.
+  const other = job({ report: { ...job().report, workspace_evidence: { patch_artifact: { artifact_id: 'art', size: 10, sha256: OTHER_PATCH } } } });
+  const unbound = readJobVerification(other, { grantFile: grant, read: () => assert.fail('no forge read without a binding'), now: NOW });
+  assert.deepEqual(unbound.reasons.map(r => r.reason), ['owner_plan_not_recorded', 'not_published']);
+  assert.equal(readPublication(grant, ID, { repo: 'someone/else' }), null);
+  // A malformed or foreign line is skipped.
+  fs.appendFileSync(path.join(path.dirname(grant), 'materialize-audit.jsonl'), 'not json\n' +
+    JSON.stringify({ ...publication('f'.repeat(40)), pr_url: 'https://github.com/evil/repo/pull/1' }) + '\n');
+  assert.equal(readPublication(grant, ID, { repo: REPO, patchSha256: PATCH }).head_sha, NEW);
+
+  // An unreadable forge is a reason with a fix, never a pass.
+  const broken = readJobVerification(job(), { grantFile: grant, read: () => { throw new Error('forge_ci_unreadable: gh api failed: HTTP 401'); }, now: NOW });
+  assert.equal(broken.label, 'not_run');
+  assert.deepEqual(broken.reasons.map(r => r.reason), ['owner_plan_not_recorded', 'forge_ci_unreadable']);
+  assert.equal(broken.reasons[1].head_sha, NEW);
+  assert.match(broken.reasons[1].fix[0], /gh auth status/);
+});
+
+test('every not_run reason has a specific fix that names the job and repository', () => {
+  const known = [...VERIFICATION_NOT_RUN_REASONS, ...typedReasons,
+    // src/delegated-result-fields.mjs plan and candidate reasons; src/workspace.mjs and src/server.mjs settle reasons.
+    'owner_plan_invalid', 'owner_plan_empty', 'candidate_not_recorded', 'candidate_identity_not_recorded', 'required_checks_not_run', 'bridge_check_missing',
+    'verification_interrupted', 'verification_interrupted_unconfirmed', 'verification_materialization_interrupted', 'verification_materialization_not_scheduled',
+    'verification_materialization_unavailable', 'verification_not_settled', 'verification_session_lost',
+    // Reasons this module adds.
+    'bridge_verification_not_recorded', 'not_published', 'forge_ci_none', 'forge_ci_unreadable', 'no_change_to_check'];
+  for (const reason of new Set(known)) {
+    assert.ok(NOT_RUN_REASONS_WITH_FIXES.includes(reason), reason + ' has no specific fix');
+    const fix = notRunFix(reason, { id: 'job_9', repo: 'o/r' });
+    assert.ok(fix.length && fix.every(line => typeof line === 'string' && line.length > 20), reason);
+    assert.ok(!fix.some(line => /\{id\}|\{repo\}/.test(line)), reason + ' left a placeholder');
+    if (!['no_change_to_check', 'forge_ci_unreadable'].includes(reason)) assert.ok(fix.some(line => line.includes('dalan materialize job_9') || line.includes('dalan checks enable o/r')), reason);
+  }
+  // owner_plan_not_recorded, the commonest reason, names both ways to get a check.
+  assert.deepEqual(notRunFix('owner_plan_not_recorded', { id: 'job_9', repo: 'o/r' }).map(l => l.match(/dalan (materialize|checks enable) [^\s,]+/)[0]),
+    ['dalan materialize job_9', 'dalan checks enable o/r']);
+  // An unknown future reason still gets a fix.
+  assert.match(notRunFix('something_new', { id: 'job_9' }).join(' '), /dalan materialize job_9/);
+  // A job with no change says so instead of asking for checks.
+  const noChange = verificationEvidence(job({ report: { outcome: 'completed' } }));
+  assert.deepEqual(noChange.reasons.map(r => r.reason), ['no_change_to_check']);
+  assert.match(verificationLines(verificationEvidence(job(), { forge: { reason: 'not_published' } })).join('\n'),
+    /^Checked: not_run \(owner_plan_not_recorded, not_published\)\n  Fix: Have the repository's CI check it: dalan materialize req_forge_verify_01/);
+});
+
+const executable = (file, body) => fs.writeFileSync(file, '#!' + process.execPath + '\n' + body, { mode: 0o700 });
+test('readForgeChecks asks gh for the exact SHA and turns a gh failure into forge_ci_unreadable', () => {
+  const trace = path.join(tmp, 'gh.log'), gh = path.join(tmp, 'gh-stub');
+  executable(gh, `const fs=require('node:fs');const a=process.argv.slice(2);fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(a)+'\\n');
+    if(process.env.GH_FAIL){process.stderr.write('HTTP 404: Not Found');process.exit(1);}
+    const route=a[a.length-1];console.log(JSON.stringify(route.includes('/check-runs')?{total_count:1,check_runs:[{head_sha:'${NEW}',name:'ci',status:'completed',conclusion:'success'}]}:{sha:'${NEW}',statuses:[]}));`);
+  const got = readForgeChecks({ repo: REPO, headSha: NEW, gh });
+  assert.equal(got.checkRuns.check_runs[0].name, 'ci');
+  const routes = fs.readFileSync(trace, 'utf8').trim().split('\n').map(line => JSON.parse(line).at(-1));
+  assert.deepEqual(routes, [`repos/${REPO}/commits/${NEW}/check-runs?filter=latest&per_page=100`, `repos/${REPO}/commits/${NEW}/status?per_page=100`]);
+  process.env.GH_FAIL = '1';
+  try { assert.throws(() => readForgeChecks({ repo: REPO, headSha: NEW, gh }), error => error.code === 'forge_ci_unreadable' && /HTTP 404/.test(error.message)); }
+  finally { delete process.env.GH_FAIL; }
+});
+
+test('dalan get --json and the terminal view show the forge result for the published head', async () => {
+  const binDir = fs.mkdtempSync(path.join(tmp, 'bin-'));
+  fs.symlinkSync(path.resolve('bin/dalan.mjs'), path.join(binDir, 'dalan'));
+  const home = path.join(tmp, 'cli-home'), dalanHome = path.join(tmp, 'cli-dalan'), gh = path.join(tmp, 'gh-cli');
+  fs.mkdirSync(home, { recursive: true }); fs.mkdirSync(dalanHome, { recursive: true });
+  executable(gh, `const a=process.argv.slice(2),route=a[a.length-1];
+    console.log(JSON.stringify(route.includes('${NEW}/check-runs')?{total_count:2,check_runs:[{head_sha:'${NEW}',name:'test',status:'completed',conclusion:'failure',html_url:'https://github.com/${REPO}/runs/2'},{head_sha:'${NEW}',name:'lint',status:'completed',conclusion:'success'}]}:{sha:'${NEW}',statuses:[]}));`);
+  const env = { ...process.env, PATH: `${binDir}${path.delimiter}${process.env.PATH}`, HOME: home, DALAN_HOME: dalanHome, NO_COLOR: '1', DALAN_GH: gh };
+  delete env.npm_command;
+  const root = spawnSync(process.execPath, ['bin/dalan.mjs', 'paths', '--data-root'], { env, encoding: 'utf8' }).stdout.trim();
+  fs.mkdirSync(path.join(root, 'receipts'), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(root, 'receipts', createHash('sha256').update(ID).digest('hex') + '.json'), JSON.stringify({ request_id: ID, token: 't'.repeat(64), body: '', delivery: 'none' }) + '\n', { mode: 0o600 });
+  // The record goes where materialize writes it: next to the owner's materialize.json in the CLI's home (DALAN_HOME).
+  const grantFile = spawnSync(process.execPath, ['--input-type=module', '-e', `import {defaultPath} from ${JSON.stringify(path.resolve('src/paths.mjs'))};console.log(defaultPath(process.env.HOME,'.config/dot-bridge/materialize.json'))`], { env: { ...env, HOME: dalanHome }, encoding: 'utf8' }).stdout.trim();
+  fs.mkdirSync(path.dirname(grantFile), { recursive: true });
+  recordPublication(grantFile, publication(NEW), new Date(Date.now() - 3_600_000));
+  const server = http.createServer((req, res) => { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify({ ...job(), claim: {}, target_worker: 'local' })); });
+  await new Promise(resolve => server.listen(path.join(root, 'admin.sock'), resolve));
+  try {
+    const out = await new Promise(resolve => {
+      const child = spawn(process.execPath, ['bin/dalan.mjs', 'get', ID, '--json'], { env });
+      let stdout = ''; child.stdout.on('data', b => { stdout += b; }); child.stdin.end();
+      child.on('close', code => resolve({ code, stdout }));
+    });
+    assert.equal(out.code, 0, out.stdout);
+    const view = JSON.parse(out.stdout).verification_evidence;
+    assert.equal(view.label, 'forge_ci', JSON.stringify(view));
+    assert.equal(view.state, 'failed');
+    assert.equal(view.evidence[0].head_sha, NEW);
+    assert.equal(view.evidence[0].pr_url, `https://github.com/${REPO}/pull/7`);
+    assert.deepEqual(verificationLines(view), [`Checked: forge_ci failed by ${REPO} CI on ${NEW.slice(0, 12)} (https://github.com/${REPO}/pull/7): 1 passed, 1 failed`,
+      `  failed: test https://github.com/${REPO}/runs/2`]);
+  } finally { await new Promise(resolve => server.close(resolve)); }
+});

@@ -137,7 +137,7 @@ await check('claims record the worker; lanes and capacity are keyed by worker ev
   const a1 = rid('a1'), a2 = rid('a2'), b1 = rid('b1'), p = rid('p');
   submit(a1, 'dot'); submit(a2, 'dot'); submit(b1, 'lark'); submit(p, 'grok');
   const first = store.claim(a1, 'dot', 'owner', 1, null, 'dot');
-  assert.throws(() => store.claim(a2, 'dot', 'owner', 1, null, 'dot'), /^Error: capacity_full$/);
+  assert.throws(() => store.claim(a2, 'dot', 'owner', 1, null, 'dot'), /^Error: \{"error":"capacity_full"/);
   assert.equal(store.claim(b1, 'lark', 'owner', 1, null, 'lark').duplicate, false, 'the other worker shares no capacity');
   assert.equal(store.activeClaims('owner','dot').length, 1); assert.equal(store.activeClaims('owner','lark').length, 1);
   assert.equal(store.db.prepare('SELECT worker FROM claims WHERE request_id=?').get(a1).worker, 'dot');
@@ -398,7 +398,7 @@ await check('legacy profile: capacity and lanes stay per subject, exactly as bef
   for (const id of ['l1', 'l2', 'l3', 'l4'].map(x => rid(x))) store.submit(assignment(id), { mode: 'none' }, null, 'owner-token');
   const [l1, l2, l3, l4] = store.listPending().map(x => x.request_id);
   store.claim(l1, 'dot', 'owner', 2, null, 'dot'); store.claim(l2, 'dot', 'owner', 2, null, 'dot');
-  assert.throws(() => store.claim(l3, 'dot', 'owner', 2, null, 'dot'), /^Error: capacity_full$/);
+  assert.throws(() => store.claim(l3, 'dot', 'owner', 2, null, 'dot'), /^Error: \{"error":"capacity_full"/);
   assert.equal(store.claim(l3, 'dot', 'other', 2, null, 'dot').duplicate, false, 'a second subject has its own lanes in the legacy profile');
   assert.equal(store.freeLanes('owner','dot',6,2), 0); assert.equal(store.freeLanes('other','dot',6,2), 1);
   assert.ok(l4);
@@ -1245,7 +1245,7 @@ await check('legacy HTTP: with no workers.json, capacity stays per subject (a se
     const ids = [1, 2, 3, 4].map(n => rid(`cap${n}`)); for (const id of ids) legacy.submit(id, null);
     const owner = token('c1'), other = token('c2', { sub: 'other' });
     for (const id of ids.slice(0, 3)) assert.equal((await legacy.tool(owner, 'claim', { request_id: id, claimant: 'dot' })).ok, true);
-    assert.equal((await legacy.tool(owner, 'claim', { request_id: ids[3], claimant: 'dot' })).error, 'capacity_full');
+    assert.equal(JSON.parse((await legacy.tool(owner, 'claim', { request_id: ids[3], claimant: 'dot' })).error).error, 'capacity_full');
     const second = await legacy.tool(other, 'claim', { request_id: ids[3], claimant: 'dot' });
     assert.equal(second.ok, true, `second subject was refused: ${second.error}`);
   } finally { await legacy.stop(); }
@@ -1332,7 +1332,7 @@ await check('HTTP mixed-scope list, claim and late-finish hints have no phantom 
     const listed=await server.tool(T.dot,'list_pending');assert.equal(listed.ok,true,listed.error);assert.equal(listed.value.free_lanes,0);
     const markers=dbRead(server,'SELECT eligible_since,skipped_at FROM assignments WHERE request_id=?',waiting)[0];
     assert.equal(markers.eligible_since,null);assert.equal(markers.skipped_at,null);
-    assert.equal((await server.tool(T.dot,'claim',{request_id:waiting,claimant:'dot'})).error,'capacity_full');
+    assert.equal(JSON.parse((await server.tool(T.dot,'claim',{request_id:waiting,claimant:'dot'})).error).error,'capacity_full');
     // A late finish frees no lane: cancel one legacy claim, refill it, then finish that cancelled claim.
     assert.equal(server.cli(['cancel',r1]).code,0);
     const prior=dbRead(server,'SELECT last_claim_activity_at FROM claims WHERE request_id=?',r2)[0];
@@ -1650,13 +1650,13 @@ await check('migration identity is durable from a synthesized schema 34; abandon
   }
   const file=path.join(root,'identity-synthesized.db'),old=new Store(file);preWorkerFixture(old);
   assert.equal(old.db.prepare('PRAGMA user_version').get().user_version,34);old.db.close();
-  const next=new Store(file);assert.equal(next.db.prepare('PRAGMA user_version').get().user_version,82);
+  const next=new Store(file);assert.equal(next.db.prepare('PRAGMA user_version').get().user_version,83);
   assert.equal(next.db.prepare('SELECT identity FROM schema_migrations').get().identity,'s1v2-worker-facts-20261022');next.db.close();
 });
 
 await historicalCheck('migration identity is durable from the pre-public base release',[BASE_COMMIT],async()=>{
   const Old=await baseStore(),file=path.join(root,'identity.db');new Old(file).db.close();
-  const next=new Store(file);assert.equal(next.db.prepare('PRAGMA user_version').get().user_version,82);
+  const next=new Store(file);assert.equal(next.db.prepare('PRAGMA user_version').get().user_version,83);
   assert.equal(next.db.prepare('SELECT identity FROM schema_migrations').get().identity,'s1v2-worker-facts-20261022');next.db.close();
 });
 
@@ -1664,7 +1664,7 @@ await check('an identified review-build version 35 DB drops the obsolete subscri
   const file=path.join(root,'review-v35.db'),old=new Store(file);
   old.db.exec("ALTER TABLE subscriptions ADD COLUMN lane_key TEXT NOT NULL DEFAULT 'old-lane'; CREATE TRIGGER subscriptions_lane_key_immutable BEFORE UPDATE OF lane_key ON subscriptions BEGIN SELECT RAISE(ABORT,'immutable'); END;");old.db.close();
   const next=new Store(file);
-  assert.equal(next.db.prepare('PRAGMA user_version').get().user_version,82);
+  assert.equal(next.db.prepare('PRAGMA user_version').get().user_version,83);
   assert.equal(next.db.prepare("SELECT 1 FROM pragma_table_info('subscriptions') WHERE name='lane_key'").get(),undefined);next.db.close();
 });
 
@@ -1682,7 +1682,7 @@ await historicalCheck('migration marks unsupported base subjects unknown and den
   assert.equal(next.rollingUsage().claims_last_hour,0);assert.equal(next.rollingUsage().tool_calls_last_hour,0);next.db.close();
 });
 
-await historicalCheck('v0.2.0 live claim survives upgrade to schema 82',['v0.2.0'], async () => {
+await historicalCheck('v0.2.0 live claim survives upgrade to schema 83',['v0.2.0'], async () => {
   const OldStore = await baseStore('v0.2.0');
   const file = path.join(root, 'upgrade-020-live-claim.db');
   const now = Date.parse('2026-11-01T00:00:00Z');
@@ -1713,7 +1713,7 @@ await historicalCheck('v0.2.0 live claim survives upgrade to schema 82',['v0.2.0
     old.db.close(); old = null;
 
     current = new Store(file, options);
-    assert.equal(current.db.prepare('PRAGMA user_version').get().user_version,82);
+    assert.equal(current.db.prepare('PRAGMA user_version').get().user_version,83);
     const migrated = current.get(inFlight);
     assert.equal(migrated.status, 'claimed');
     assert.equal(migrated.claim.state, 'active');

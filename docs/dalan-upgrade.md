@@ -29,7 +29,7 @@ env -u DALAN_HOME -u DALAN_LOOPBACK HOME=BRIDGE_HOME NODE_ENV=production DALAN_A
 
 Before the first command that writes (`worker migrate-repos`, the drain, `resume`), check where the command resolves: `env -u DALAN_HOME -u DALAN_LOOPBACK HOME=BRIDGE_HOME dalan paths --json` must print `config_dir`, `data_dir` and `state_dir` under `BRIDGE_HOME`. If they are under another home, a variable is still set.
 
-Before checklist item 2 or the first start of the new version, stop every writer and take a consistent backup of each existing installation, even when paths and schema do not change. Include the config, data and state roots, but not the ownership-lock files described below. Take each SQLite database with `.backup`, as described in [operations](operations.md#upgrade-and-rollback). If `DALAN_WORKERS_FILE` points outside the config root, also include that workers file, its sibling `<name>-repos.json` journal, and its matching repository-policy audit log and checkpoint. Preserve the audit log and checkpoint as a pair, taking the checkpoint database with SQLite `.backup`. Resolve their actual configured locations before backing up; `dalan paths` does not list overridden files. Step 2 reads the database without changing it, but it writes a one-time journal and can update the workers file.
+Before checklist item 2 or the first start of the new version, stop every writer and take a consistent backup of each existing installation, even when paths and schema do not change. Include the config, data and state roots, but not the ownership-lock files described below. Take each SQLite database with `.backup`, as described in [operations](operations.md#upgrade-and-rollback). If `DALAN_WORKERS_FILE` points outside the config root, also include that workers file, its sibling `<name>-repos.json` journal, and its matching repository-policy audit log and checkpoint. Preserve the audit log and checkpoint as a pair, taking the checkpoint database with SQLite `.backup`. Resolve their actual configured locations before backing up; `dalan paths` does not list overridden files. Starting a newer version on an older database also writes `bridge.db.pre-v<old schema>-<UTC time>.bak` (mode 0600, beside the database; the 3 newest are kept) before it migrates, and refuses to migrate if that copy fails. It is a safety net, not a replacement for this backup. Step 2 reads the database without changing it, but it writes a one-time journal and can update the workers file.
 
 1. If a requester uses T3 reverse control, set `DALAN_ENABLE_T3_TOOLS=1` before restart, retain its `t3` worker capability and inspect doctor. The legacy spelling is `DOT_BRIDGE_ENABLE_T3_TOOLS=1` when the new name is unset.
 2. With the old service stopped, run `dalan worker migrate-repos --json` under that service's own HOME and environment file. Check that its `database` and `workers_file` belong to the same bridge; a mismatch seeds one bridge's job history into another bridge's lists, and the seed is not repeated. Then run `dalan doctor --json` and `dalan worker list --json`. Inspect each worker's migration-seeded exact list and add any further owner-approved repository with `dalan worker allow NAME OWNER/REPO`. The allow and deny commands refuse a workers file that is a symlink; edit the real file in that case. Fresh and explicit empty lists still deny repository work.
@@ -135,6 +135,27 @@ Before replacing or relinking the old checkout, use `node "$HOME/dalan-drain/bin
 5. Check the log shows `MCP listening`, run the schema check from [Confirm the schema](#confirm-the-schema) against the exact service build, then finish a [first-job smoke check](operations.md#smoke-check-an-installed-service).
 
 The upgrade does not rewrite the service that an older release generated. That service keeps its unit or plist name (on macOS, the launchd label that release created), its `DOT_BRIDGE_*` environment names and its `~/.config/dot-bridge`, `~/.local/share/dot-bridge` and `~/.local/state/dot-bridge` directories. It works as it did, and each start logs one deprecation line for the old environment names. `worker-bridge-setup.mjs --remove` finds only the current label. Stop an agent of a release before 0.4.0 and delete its plist by hand before you remove the install; do not delete a home while another unit file in the user's unit directory names it or a process holds its `bridge.db` open. Do not run `worker-bridge-setup.mjs` again for the same worker to "refresh" it: it refuses to overwrite an existing unit.
+
+## Go back to an earlier version
+
+If the new version is broken, you can return to the version you had, with the jobs and history you had before the upgrade. The new version saved a copy of your database before it changed it. You restore that copy, install the older version and start it. Jobs made after the upgrade are not in the copy; `dalan restore` says how many. The steps use only documented commands. Run every `dalan` command with the service's own `HOME` or `DALAN_HOME`.
+
+1. Stop the service. `dalan restore` prints the exact stop command for your home when you run it without `--yes`. On Linux it looks like `systemctl --user stop dalan-XXXXXXXXXX.service`.
+2. With the new version still installed (an older release has no `restore` command), list the copies and pick the one made just before the upgrade. Its `schema` must be one the version you are going back to can open; a copy named `bridge.db.pre-v70-...` holds schema 70. If the new version is no longer installed, run the command from it without installing: `npx @tnunamak/dalan@NEW_VERSION restore --list`.
+
+   ```sh
+   dalan restore --list
+   dalan restore ~/.local/share/dalan/bridge.db.pre-v70-20261214T101500Z.bak          # prints the plan, changes nothing
+   dalan restore ~/.local/share/dalan/bridge.db.pre-v70-20261214T101500Z.bak --yes
+   ```
+
+   Use the path your own `--list` prints. `restore` refuses while the service runs, refuses a corrupt copy, keeps the upgraded database as `bridge.db.replaced-<UTC time>` (it never deletes it) and runs the restore check.
+3. Install the older version the same way you installed the new one, for example `npm install -g @tnunamak/dalan@OLD_VERSION`, and check `dalan --version`.
+4. Start the service and check `dalan status`. If you start the older version before restoring, it refuses the upgraded database with `database schema version N is newer than supported version M` and names the newest copy it can open; nothing is changed by that refusal.
+
+When you upgrade again later, the newer Dalan upgrades the restored database and saves a new pre-upgrade copy. To keep work done while on the older version, run `dalan backup` first.
+
+Only the database is restored. Keep the keys, receipts and the delivery-acknowledgment ledger in place, as the [backup procedure](operations.md#backup-and-operational-rollback) says. If no copy exists, install the Dalan version that upgraded the database, or a newer one; never edit `user_version` by hand.
 
 ## Route credentials and existing services
 

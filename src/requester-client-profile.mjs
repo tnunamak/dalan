@@ -123,6 +123,7 @@ export const REQUESTER_CLIENTS = Object.freeze([
   }),
   row({
     id: 'opencode', name: 'OpenCode', tasks: 'off', doc: 'opencode.md',
+    toolTimeoutSec: WAIT_SECONDS + 5,
     config: {
       format: 'json', key: ['mcp'], file: ({ env }) => path.join(xdgConfig(env), 'opencode', 'opencode.json'),
       // OpenCode takes one command array, an enable flag and a timeout in milliseconds.

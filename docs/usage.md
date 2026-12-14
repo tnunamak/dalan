@@ -77,6 +77,8 @@ It lists four groups, each with request ID, worker, status, title (first line of
 
 **Action:** run `get` on each item. `--json` prints the structured form; the exit code is 0 and an empty inbox prints `inbox empty`.
 
+**At session start:** `dalan inbox --notice [--json]` prints one line naming finished jobs from any session in this bridge home that no earlier notice or inbox list has shown, then never names them again. With nothing new, or with no bridge running, it prints nothing and exits 0, so a client can run it from a session-start hook. It looks back 7 days and marks nothing read. The Claude Code plugin runs it for you, and MCP clients can call `dalan_inbox` ([local agent MCP](local-agent-mcp.md)). Design: [result return](design/result-return.md).
+
 - Window and read rules: `--since 72h` is the default (`Nh`, `Nd`, an RFC3339 time, or `all`). `finished_unread`, `undecided` and `cancelled_unread` items older than the window are not listed (finished results age from their finish time, not from when you read them); the summary line ends with `N older items hidden (--since all to show)` and `--json` has `hidden_older`. Questions are always listed, and a finished result whose T3 delivery the bridge sent or the transcript check confirmed (a `t3` notification in state `delivered`) is not unread; `--json` counts these as `delivered_t3`. A delivery still `uncertain`, `failed` or `pending` does not count.
 - Owner action `--mark-read`: `dalan inbox --mark-read REQUEST_ID...` or `dalan inbox [--producer ID|--all] --mark-read --before TIME` records the same read marker as `get` (a `consumed` event with reason `inbox-mark-read`, or `owner_read_at` for a cancelled row) without fetching or printing results, and prints `marked N read`. It needs ids or `--before` and never marks everything; `--before` ignores the `--since` window and skips questions and undecided items. One-time cleanup for a host with history: `dalan inbox --all --mark-read --before 72h`.
 - Test: `scripts/inbox-e2e.mjs`.
@@ -229,6 +231,25 @@ Partial check-definition example showing `argv` and `test_paths` only. This is n
   "test_paths": ["tests/api-contract.test.mjs", "tests/worker-contract.test.mjs"]
 }}}}
 ```
+
+The same shape works for other languages. These partial examples match what Dalan itself detects for a Python repository with `pyproject.toml` (run with `uv`) and for a Go module with `go.mod`. They need the same owner limits and `host_budget` as above, and the binary (`uv` or `go`) must be in the host's `/usr/bin`.
+
+```json
+{"example-org/example-python-repo": {"checks": {"default": {
+  "install_argv": ["uv", "sync"],
+  "argv": ["uv", "run", "pytest"],
+  "test_paths": ["tests"]
+}}}}
+```
+
+```json
+{"example-org/example-go-repo": {"checks": {"default": {
+  "install_argv": ["go", "mod", "download"],
+  "argv": ["go", "test", "./..."]
+}}}}
+```
+
+From the release that adds `dalan checks enable OWNER/REPO`, that command writes entries like these for you.
 
 ### Checks the requester names
 
@@ -479,3 +500,7 @@ An operator can approve reviewed source bytes for sandbox execution in the mode-
 Use the Git blob hash of the reviewed file, for example `git rev-parse HEAD:src/credentials.ts`. Each pin matches the exact repository, path and file bytes; it continues to work in later revisions while those bytes are unchanged. Changed bytes, a symlink, or a mismatched pin leave the path masked. Source code and SQL query files are eligible; environment files, keys and credential data remain ineligible. The sandbox mounts a verified copy read-only in both phases, so install commands cannot replace the approved bytes. This changes no worker file permissions and grants no exemption through an assignment or repository configuration. Keep the existing policy entries when adding a pin.
 
 `--allow-scope-prune` only applies the server's suggested scope correction and retries once. There is no import-closure flag. Checks already execute against the full checkout, subject to masking; explicit `scope_paths` control worker reads and writes. A caller that needs additional source files should name them explicitly or choose a suitable directory scope with `--exclude-sensitive`. Scope flags do not unmask dependencies.
+
+## Turn on tested results
+
+A job's patch is untested until the repository's checks may run on your computer. Run `dalan checks enable OWNER/REPO` (Linux only): it detects the repository's test command and dependency setup, shows them, and after you confirm writes the owner check and the allowlist entry. It also adds the check to the repository's verification plan, so a published job reports whether Dalan's own run of that check passed. A verification plan you wrote by hand is left unchanged. See [Turn on tested results](features/tested-results.md) for the per-ecosystem table and custom commands.

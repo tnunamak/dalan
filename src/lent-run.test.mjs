@@ -8,7 +8,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { createLentRuns, createSystemd, runId, TERMINAL } from './lent-run.mjs';
+import { createLentRuns, createSystemd, runId, TERMINAL, isolationProperties, programDirs } from './lent-run.mjs';
 import { createLentEnvironments } from './lent-env.mjs';
 
 const suffix = `t${process.pid}-${randomUUID().slice(0, 8)}`;
@@ -254,4 +254,62 @@ test('a cancel marker on a unit that becomes observable later is acted on by rec
     const r = await terminal(lent, run_id);
     assert.equal(r.state, 'cancelled');
   } finally { f.cleanup(); }
+});
+
+test('isolation maps to systemd properties; the default adds none', () => {
+  assert.deepEqual(isolationProperties(undefined, '/runs/abc'), []);
+  assert.deepEqual(isolationProperties({ home: 'visible', network: 'on' }, '/runs/abc'), []);
+  assert.deepEqual(isolationProperties({ home: 'hidden', network: 'on' }, '/runs/abc'), ['ProtectHome=tmpfs', 'BindPaths=/runs/abc']);
+  assert.deepEqual(isolationProperties({ home: 'visible', network: 'off' }, '/runs/abc'), ['PrivateNetwork=yes']);
+  assert.deepEqual(isolationProperties({ home: 'hidden', network: 'off' }, '/runs/abc'), ['ProtectHome=tmpfs', 'BindPaths=/runs/abc', 'PrivateNetwork=yes']);
+  // Programs under a hidden home are bound back read-only, deduplicated, and only for absolute paths without spaces.
+  assert.deepEqual(isolationProperties({ home: 'hidden', network: 'on' }, '/runs/abc', ['/home/o/.mise/node', '/home/o/.mise/node', 'rel/bin', '/home/o/my bin', '/usr/bin']),
+    ['ProtectHome=tmpfs', 'BindPaths=/runs/abc', 'BindReadOnlyPaths=-/home/o/.mise/node', 'BindReadOnlyPaths=-/usr/bin']);
+  assert.deepEqual(isolationProperties({ home: 'visible', network: 'on' }, '/runs/abc', ['/home/o/.mise/node']), [], 'a visible home binds nothing');
+  const dirs = programDirs('/opt/node/bin/node', '/opt/dalan/src/lent-wrapper.mjs', '/home/o/.local/bin:/usr/bin');
+  assert.deepEqual(dirs, ['/opt/node', '/opt/dalan', '/home/o/.local/bin', '/usr/bin']);
+});
+
+test('a run record and its manifest show the isolation it launched with', async () => {
+  const root = scratch(), db = new DatabaseSync(':memory:');
+  const envFile = path.join(root, 'lent-exec.json');
+  fs.writeFileSync(envFile, JSON.stringify({ environments: { sealed: { isolation: { home: 'hidden', network: 'off' } } } }));
+  const launched = [];
+  let unitActive = true;
+  const fakeSystemd = { unitName: id => `dalan-run-${id}.service`,
+    launch: async args => { launched.push(args); },
+    show: async () => unitActive ? { LoadState: 'loaded', ActiveState: 'active', Result: 'success' } : { LoadState: 'not-found', ActiveState: 'inactive' },
+    stop: async () => true, resetFailed: async () => {} };
+  const lent = createLentRuns({ store: { db }, root: path.join(root, 'runs'), environments: createLentEnvironments({ file: envFile }),
+    systemd: fakeSystemd, source: { record: f => f, materialize: async (_f, dest) => { fs.mkdirSync(dest, { recursive: true }); } } });
+  try {
+    const { run_id } = begin(lent, { envName: 'sealed' });
+    const live = await until(lent, run_id, r => r.state === 'working');
+    assert.deepEqual(JSON.parse(live.isolation), { home: 'hidden', network: 'off' });
+    assert.equal(launched.length, 1);
+    assert.ok(launched[0].properties.includes('ProtectHome=tmpfs'));
+    assert.ok(launched[0].properties.includes(`BindPaths=${live.dir}`), 'the run directory stays writable under a hidden home');
+    assert.ok(launched[0].properties.includes('PrivateNetwork=yes'));
+    fs.writeFileSync(path.join(live.dir, 'exit.json'), JSON.stringify({ code: 0, signal: null, ended_at: new Date().toISOString() }));
+    unitActive = false;
+    const done = await terminal(lent, run_id);
+    assert.equal(done.state, 'succeeded');
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(done.dir, 'manifest.json'), 'utf8')).isolation, { home: 'hidden', network: 'off' });
+    // The default environment records today's behavior and launches with no isolation properties.
+    unitActive = true;
+    const plain = begin(lent);
+    const plainLive = await until(lent, plain.run_id, r => r.state === 'working');
+    assert.deepEqual(JSON.parse(plainLive.isolation), { home: 'visible', network: 'on' });
+    assert.ok(!launched[1].properties.some(p => p.startsWith('ProtectHome') || p.startsWith('PrivateNetwork') || p.startsWith('BindPaths')));
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('the wrapper refuses to run when requested isolation did not take effect', async () => {
+  const { isolationFailure } = await import('./lent-wrapper.mjs');
+  assert.equal(isolationFailure(undefined), null, 'no isolation asked, nothing checked');
+  const expect = { isolation: { home: 'hidden', network: 'off' }, home: '/home/o', home_dev: 42 };
+  assert.match(isolationFailure(expect, { statDev: () => 42, interfaces: () => ({ lo: [] }) }), /home directory is still visible/);
+  assert.match(isolationFailure(expect, { statDev: () => 7, interfaces: () => ({ lo: [], eth0: [] }) }), /network is still reachable/);
+  assert.equal(isolationFailure(expect, { statDev: () => 7, interfaces: () => ({ lo: [] }) }), null, 'both applied');
+  assert.equal(isolationFailure({ isolation: { home: 'visible', network: 'on' } }), null);
 });

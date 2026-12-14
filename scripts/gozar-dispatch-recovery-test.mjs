@@ -443,7 +443,7 @@ test('observed recovery write failure retains uncertainty and stops before servi
   let writes = 0, starts = 0, readiness = 0;
   const seams = { ...x.seams,
     spawn: (command, args) => {
-      if (!args.includes('show-environment')) starts++;
+      if (!args.includes('show-environment') && command !== 'loginctl') starts++;
       return { status: 0, stdout: '' };
     },
     waitForSocket: async () => { readiness++; return false; },

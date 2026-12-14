@@ -14,7 +14,7 @@ The `claude-desktop` row in `src/requester-client-profile.mjs` sets the local st
 | Elicitation (server asks mid-call) | no | questions arrive as job state; `dalan_questions` and `dalan_answer` |
 | Host shell or file tools | no | the agent's only tools are the MCP servers you configure; terminal steps are yours (see Limits) |
 | Subagents / chaining | no | one conversation delegates one job at a time; a follow-up is a new job |
-| Agent-to-agent messaging | no | results come back through `dalan_wait` and `dalan_result` only |
+| Agent-to-agent messaging | no | there is no agent inbox; `dalan_note`, `dalan_tell` and `dalan_untell` still send a note to a job or a message to a worker |
 
 ## Which platforms this covers
 

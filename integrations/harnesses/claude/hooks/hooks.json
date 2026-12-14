@@ -1,0 +1,16 @@
+{
+  "description": "Show finished Dalan results from earlier sessions once, at session start.",
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/session-start-inbox.mjs\"",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,79 @@
+// Owner-saved host tool definitions: <config>/dalan/tools/NAME.json, owner-only. Saving is the owner's grant, so a requester may attach one by name.
+import fs from 'node:fs';
+import path from 'node:path';
+
+export const SAVED_NAME = /^[a-z][a-z0-9_]{0,63}$/;
+export const SAVE_FIX = 'save it with dalan tool save --file PATH on the bridge computer';
+
+export function createSavedTools({ configDir, uid = process.getuid?.() }) {
+  const dir = path.join(configDir, 'dalan', 'tools');
+  const file = name => path.join(dir, `${name}.json`);
+  const checkName = name => { if (typeof name !== 'string' || !SAVED_NAME.test(name)) throw new Error('saved_tool_invalid: a saved tool name must match [a-z][a-z0-9_]{0,63}'); };
+  function ensureDir() {
+    fs.mkdirSync(path.dirname(dir), { recursive: true, mode: 0o700 });
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const st = fs.lstatSync(dir);
+    if (!st.isDirectory() || st.isSymbolicLink() || (uid !== undefined && st.uid !== uid)) throw new Error(`saved_tool_unavailable: ${dir} is not an owner-only directory; ${SAVE_FIX}`);
+    if (st.mode & 0o077) fs.chmodSync(dir, 0o700);
+  }
+  // Owner-only regular file or nothing: a symlink, another owner or a group/world-readable mode is refused.
+  function read(name) {
+    checkName(name);
+    let st;
+    try { st = fs.lstatSync(file(name)); } catch (e) { if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return null; throw e; }
+    if (!st.isFile() || (uid !== undefined && st.uid !== uid) || (st.mode & 0o077)) throw new Error(`saved_tool_unavailable: ${name}; ${SAVE_FIX}`);
+    try { return JSON.parse(fs.readFileSync(file(name), 'utf8')); } catch { throw new Error(`saved_tool_unavailable: ${name}; ${SAVE_FIX}`); }
+  }
+  function names() {
+    try { return fs.readdirSync(dir).filter(f => f.endsWith('.json') && SAVED_NAME.test(f.slice(0, -5))).map(f => f.slice(0, -5)).sort(); } catch { return []; }
+  }
+  // Optional limits ride in the definition file as saved_limits {workers, repos, expires_at}; absent means no limit beyond the per-job grant an owner-key attach gets today.
+  function checkLimits(limits) {
+    if (limits === undefined) return;
+    const list = v => v === undefined || (Array.isArray(v) && v.length > 0 && v.length <= 32 && v.every(x => typeof x === 'string' && x));
+    if (!limits || typeof limits !== 'object' || Array.isArray(limits) || Object.keys(limits).some(k => !['workers', 'repos', 'expires_at'].includes(k)) ||
+      !list(limits.workers) || !list(limits.repos) || (limits.expires_at !== undefined && !(typeof limits.expires_at === 'string' && Date.parse(limits.expires_at) > Date.now())))
+      throw new Error('saved_tool_invalid: saved_limits may hold workers (names), repos (OWNER/REPO) and expires_at (a future ISO time)');
+  }
+  const splitLimits = ({ saved_limits: limits, ...spec }) => ({ spec, limits });
+  function save(definition) {
+    checkName(definition?.name);
+    checkLimits(definition.saved_limits);
+    const spec = definition;
+    ensureDir();
+    const target = file(spec.name);
+    try { if (fs.lstatSync(target).isSymbolicLink()) throw new Error(`saved_tool_unavailable: ${spec.name} is a symlink; remove it first`); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+    const tmp = path.join(dir, `.${spec.name}.${process.pid}.tmp`);
+    fs.writeFileSync(tmp, JSON.stringify(spec, null, 2) + '\n', { mode: 0o600, flag: 'wx' });
+    try { fs.renameSync(tmp, target); } catch (e) { fs.rmSync(tmp, { force: true }); throw e; }
+    return { name: spec.name, class: spec.class };
+  }
+  function unsave(name) {
+    checkName(name);
+    try { fs.unlinkSync(file(name)); } catch (e) { if (e.code === 'ENOENT') throw new Error(`saved_tool_unknown: ${name}; saved tools: ${names().join(', ') || 'none'}`); throw e; }
+    return { name, removed: true };
+  }
+  const list = () => ({ tools: names().flatMap(n => { try { const s = read(n); return [{ name: n, class: s.class, description: s.description }]; } catch { return []; } }) });
+  // The definition to validate: the file's tool without its saved limits.
+  const definitionOf = definition => { checkName(definition?.name); checkLimits(definition.saved_limits); return splitLimits(definition).spec; };
+  // Names to specs for a job, checked against each tool's limits at submit. Unknown and unusable names are refused before anything else happens.
+  // Returns the specs and, for tools with an expiry, the time their grant must end.
+  function resolve(requested, { worker, repo, nowMs = Date.now() } = {}) {
+    if (!Array.isArray(requested) || !requested.length || requested.length > 8) throw new Error('invalid_tool: tool_names must be a list of 1 to 8 saved tool names');
+    const seen = new Set();
+    return requested.map(name => {
+      checkName(name);
+      if (seen.has(name)) throw new Error(`invalid_tool: saved tool "${name}" is named twice`);
+      seen.add(name);
+      const spec = read(name);
+      if (!spec) throw new Error(`saved_tool_unknown: ${name}; saved tools: ${names().join(', ') || 'none'}`);
+      const { spec: tool, limits = {} } = splitLimits(spec);
+      const refuse = why => { throw new Error(`saved_tool_not_permitted: ${name} ${why}; the owner can change this with dalan tool save`); };
+      if (limits.workers && !limits.workers.includes(worker)) refuse(`is not saved for worker "${worker}" (allowed: ${limits.workers.join(', ')})`);
+      if (limits.repos && !limits.repos.includes(repo)) refuse(`is not saved for ${repo ? `repository ${repo}` : 'a job without a repository'} (allowed: ${limits.repos.join(', ')})`);
+      if (limits.expires_at && Date.parse(limits.expires_at) <= nowMs) refuse(`expired at ${limits.expires_at}`);
+      return { tool, expires_at: limits.expires_at };
+    });
+  }
+  return { dir, save, unsave, list, resolve, read, names, definitionOf };
+}

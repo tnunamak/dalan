@@ -6,12 +6,95 @@ import base64
 import json
 import os
 import selectors
+import shutil
+import socket
 import signal
 import subprocess
 import sys
 import tarfile
+import tempfile
 import threading
 import time
+
+# Setup fetches packages, so it needs the internet, but the code it runs (build hooks of the base commit's dependencies)
+# must not reach the owner's own services. pasta (the passt package, Podman's rootless network) gives the sandbox its
+# own network namespace whose traffic leaves through ordinary host sockets: the host's loopback is not mapped (--no-map-gw),
+# the namespace address and gateway are outside every private range, and the private, link-local, carrier-grade NAT
+# (tailnet) and unique-local ranges are blackhole routes. So setup reaches public registries and nothing on the host,
+# the LAN, the tailnet or a cloud metadata address.
+SETUP_DNS = '169.254.1.53'
+SETUP_BLOCKED_V4 = ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '100.64.0.0/10', '169.254.0.0/16', '0.0.0.0/8', '198.18.0.0/15')
+SETUP_BLOCKED_V6 = ('fc00::/7', 'fe80::/10')
+# Runs inside pasta's namespace, where it holds the network capability: it adds the routes, takes the sandbox's
+# descriptors from the bridge (pasta closes inherited ones) and becomes bwrap.
+SETUP_LAUNCHER = r"""
+import fcntl, json, os, socket, subprocess, sys
+path, ip, dns, blocked = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4].split()
+def run(*args):
+    subprocess.run([ip, *args], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+try:
+    dev = subprocess.run([ip, '-4', 'route', 'show', 'default'], check=True, capture_output=True, text=True).stdout.split()[4]
+    run('route', 'add', '198.18.0.1/32', 'dev', dev)
+    run('route', 'add', dns + '/32', 'via', '198.18.0.1', 'dev', dev)
+    for net in blocked:
+        run('-6' if ':' in net else '-4', 'route', 'add', 'blackhole', net)
+    subprocess.run([ip, 'route', 'del', '198.18.0.0/30', 'dev', dev], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+except (subprocess.CalledProcessError, IndexError) as error:
+    print('setup_network_unavailable: could not configure the setup network: ' + str(getattr(error, 'stderr', '') or error).strip(), file=sys.stderr, flush=True)
+    sys.exit(125)
+connection = socket.socket(socket.AF_UNIX)
+connection.connect(path)
+message, fds, _, _ = socket.recv_fds(connection, 65536, 64)
+connection.close()
+# Lift the received descriptors above every target number first, so that no dup2 overwrites one not yet moved.
+held = [fcntl.fcntl(fd, fcntl.F_DUPFD, 1000) for fd in fds]
+for fd in fds:
+    os.close(fd)
+for target, fd in zip(json.loads(message), held):
+    os.dup2(fd, target)
+for fd in held:
+    os.close(fd)
+os.execv(sys.argv[6], sys.argv[6:])
+"""
+
+def find_tool(name):
+    for directory in ('/usr/bin', '/usr/sbin', '/bin', '/sbin'):
+        if os.access(os.path.join(directory, name), os.X_OK):
+            return os.path.join(directory, name)
+    return None
+
+def start_setup_sandbox(command, fds):
+    pasta, ip = find_tool('pasta'), find_tool('ip')
+    if not pasta or not ip:
+        print('setup_network_unavailable: a setup run needs pasta (the passt package) and ip (iproute2), so that it can fetch packages '
+              'without reaching this machine\'s own services; install them, for example `sudo apt install passt iproute2`', file=sys.stderr, flush=True)
+        sys.exit(126)
+    directory = tempfile.mkdtemp(prefix='dalan-setup-')
+    path = os.path.join(directory, 'fds')
+    listener = socket.socket(socket.AF_UNIX)
+    try:
+        listener.bind(path)
+        listener.listen(1)
+        listener.settimeout(30)
+        # pasta's AppArmor profile (Ubuntu) allows starting programs under /usr/bin, so the launcher is the system python3.
+        child = subprocess.Popen([pasta, '--config-net', '--no-map-gw', '--quiet', '-T', 'none', '-U', 'none', '--dns-forward', SETUP_DNS,
+                                  '-a', '198.18.0.2', '-n', '30', '-g', '198.18.0.1', '--',
+                                  '/usr/bin/python3', '-I', '-c', SETUP_LAUNCHER, path, ip, SETUP_DNS,
+                                  ' '.join(SETUP_BLOCKED_V4 + SETUP_BLOCKED_V6), '--', *command], stdin=subprocess.DEVNULL)
+        try:
+            connection, _ = listener.accept()
+        except OSError:
+            child.kill()
+            child.wait()
+            print('setup_network_unavailable: the setup network did not start', file=sys.stderr, flush=True)
+            sys.exit(125)
+        with connection:
+            socket.send_fds(connection, [json.dumps([0, *fds]).encode()], [sys.stdin.fileno(), *fds])
+        return child
+    finally:
+        listener.close()
+        shutil.rmtree(directory, ignore_errors=True)
+
 
 
 def send(value):
@@ -31,13 +114,22 @@ if sys.argv[1] != '--inside':
         guest_config['dependencies'] = {key: value for key, value in config['dependencies'].items() if key not in ('treePath', 'workspaceTrees')}
     if config.get('goModules'):
         guest_config['goModules'] = {key: value for key, value in config['goModules'].items() if key != 'treePath'}
+    # The guest learns only that this is a setup run, never the owner's host paths.
+    for key in ('preparedEnv', 'toolchain'):
+        guest_config.pop(key, None)
+    if config.get('setupCache'):
+        guest_config['setupCache'] = True
     os.write(config_fd,json.dumps(guest_config).encode())
     os.lseek(config_fd,0,0)
     extra_fds=[config_fd]
     # No source tree is bound into the guest: masked originals cannot be reached
     # via an alternate /input path. Archive data is streamed, never buffered whole.
     binds = [part for name in ['/usr', '/lib', '/lib64', '/etc/alternatives'] if os.path.exists(name) for part in ['--ro-bind', name, name]]
-    command = ['/usr/bin/bwrap', '--unshare-user', '--unshare-pid', '--unshare-net', '--unshare-ipc', '--unshare-uts', '--unshare-cgroup',
+    # A setup run (prepared-env.mjs) is the one envelope with the network: it fetches dependencies for the base commit,
+    # in pasta's namespace (start_setup_sandbox), which reaches public addresses only.
+    setup_cache = config.get('setupCache')
+    network = [] if setup_cache else ['--unshare-net']
+    command = ['/usr/bin/bwrap', '--unshare-user', '--unshare-pid', *network, '--unshare-ipc', '--unshare-uts', '--unshare-cgroup',
                '--disable-userns', '--as-pid-1', '--die-with-parent', '--new-session', *binds,
                '--symlink', 'usr/bin', '/bin', '--ro-bind', node, '/runtime/node',
                '--ro-bind', os.path.abspath(__file__), '/supervisor.py', '--ro-bind-data', str(config_fd), '/config.json',
@@ -67,6 +159,16 @@ if sys.argv[1] != '--inside':
         for tree in config['dependencies'].get('workspaceTrees', []):
             dest = '/budget/workspace/' + tree['path'] + '/node_modules'
             command += ['--ro-bind', tree['treePath'], dest, *scratch(tree['treePath'], dest)]
+    # Setup writes /cache to the owner's staging directory, which becomes the prepared environment.
+    # A check sees that frozen environment at /cache through an overlay: writes land in a private tmpfs and vanish with the sandbox.
+    if setup_cache:
+        command += ['--bind', setup_cache, '/budget/cache']
+    elif config.get('preparedEnv'):
+        command += ['--overlay-src', config['preparedEnv']['treePath'], '--tmp-overlay', '/budget/cache']
+    # Toolchains outside /usr (a uv binary, a rustup toolchain, a mise install), read-only.
+    toolchain = config.get('toolchain') or {'binds': [], 'pathDirs': []}
+    for bind in toolchain['binds']:
+        command += ['--ro-bind', bind['host'], bind['dest']]
     # The prepared Go module cache (modules plus the toolchain go.mod asks for) is the sandbox's GOMODCACHE, read-only.
     if config.get('goModules'):
         command += ['--ro-bind', config['goModules']['treePath'], '/budget/cache/go/pkg/mod']
@@ -77,7 +179,19 @@ if sys.argv[1] != '--inside':
         command += ['--ro-bind-data', str(empty), '/budget/workspace/' + name]
     # The namespace has only `lo`, but the NAME localhost needs files too. Bridge-generated, host-data-free and read-only:
     # public names still fail at once because there is no resolver and no route.
-    for target, body in (('/etc/hosts', b'127.0.0.1 localhost\n::1 localhost\n'), ('/etc/nsswitch.conf', b'hosts: files\n')):
+    # Setup also needs DNS and the system CA certificates; nothing else of /etc.
+    if setup_cache:
+        # Only the CA bundles and TLS settings, never private keys (/etc/ssl/private, /etc/pki/tls/private).
+        for name in ('/etc/ssl/certs', '/etc/ssl/openssl.cnf', '/usr/share/ca-certificates', '/etc/ca-certificates',
+                     '/etc/pki/tls/certs', '/etc/pki/tls/openssl.cnf', '/etc/pki/ca-trust/extracted', '/etc/crypto-policies'):
+            if os.path.exists(name):
+                command += ['--ro-bind', name, name]
+    hosts_lookup = b'hosts: files dns\n' if setup_cache else b'hosts: files\n'
+    name_files = [('/etc/hosts', b'127.0.0.1 localhost\n::1 localhost\n'), ('/etc/nsswitch.conf', hosts_lookup)]
+    if setup_cache:
+        # The only resolver is pasta's DNS forwarder (start_setup_sandbox), never the host's own resolver address.
+        name_files.append(('/etc/resolv.conf', ('nameserver ' + SETUP_DNS + '\n').encode()))
+    for target, body in name_files:
         name_fd=os.memfd_create('dot-host-name')
         os.write(name_fd,body)
         os.lseek(name_fd,0,0)
@@ -94,13 +208,22 @@ if sys.argv[1] != '--inside':
                 '--symlink', '/proc/self/fd/1', '/dev/stdout', '--symlink', '/proc/self/fd/2', '/dev/stderr',
                 '--symlink', '/budget/tmp', '/dev/shm',
                 '--proc', '/proc', '--remount-ro', '/proc', '--remount-ro', '/', '--clearenv',
-                '--setenv', 'PATH', '/budget/bin:/runtime:/usr/bin:/bin', '--setenv', 'HOME', '/home/worker', '--setenv', 'TMPDIR', '/tmp',
+                '--setenv', 'PATH', ':'.join(['/budget/bin', '/runtime', *toolchain['pathDirs'], '/usr/bin', '/bin']), '--setenv', 'HOME', '/home/worker', '--setenv', 'TMPDIR', '/tmp',
                 '--setenv', 'XDG_CACHE_HOME', '/cache/xdg', '--setenv', 'npm_config_cache', '/cache/npm', '--setenv', 'UV_CACHE_DIR', '/cache/uv',
                 '--setenv', 'CARGO_HOME', '/cache/cargo', '--setenv', 'GOPATH', '/cache/go', '--setenv', 'GOMODCACHE', '/cache/go/pkg/mod',
                 '--setenv', 'GOPROXY', 'off', '--setenv', 'GOFLAGS', '-mod=readonly',
+                # Where each ecosystem keeps what setup installs, so the check finds it in the prepared environment.
+                '--setenv', 'UV_PROJECT_ENVIRONMENT', '/cache/venv', '--setenv', 'UV_PYTHON_INSTALL_DIR', '/cache/uv-python',
+                '--setenv', 'PIP_CACHE_DIR', '/cache/pip', '--setenv', 'MAVEN_OPTS', '-Dmaven.repo.local=/cache/m2',
+                '--setenv', 'GRADLE_USER_HOME', '/cache/gradle', '--setenv', 'BUNDLE_PATH', '/cache/bundle',
+                '--setenv', 'NUGET_PACKAGES', '/cache/nuget', '--setenv', 'DOTNET_CLI_HOME', '/cache/dotnet',
+                '--setenv', 'DOTNET_CLI_TELEMETRY_OPTOUT', '1',
                 '--', '/usr/bin/python3', '/supervisor.py', '--inside', str(read_fd)]
     try:
-        child = subprocess.Popen(command, pass_fds=[read_fd,*extra_fds], stdin=sys.stdin)
+        if setup_cache:
+            child = start_setup_sandbox(command, [read_fd, *extra_fds])
+        else:
+            child = subprocess.Popen(command, pass_fds=[read_fd,*extra_fds], stdin=sys.stdin)
     except BaseException:
         os.close(write_fd)
         raise
@@ -136,6 +259,36 @@ if sys.argv[1] != '--inside':
 
     producer = threading.Thread(target=produce, daemon=True)
     producer.start()
+    if setup_cache:
+        # Setup writes to the host disk, not a tmpfs: stop it once it writes more than the prepared-environment limit.
+        limit = config['setupMaxBytes']
+
+        def tree_bytes(root):
+            total, pending = 0, [root]
+            while pending:
+                try:
+                    entries = list(os.scandir(pending.pop()))
+                except OSError:
+                    continue
+                for entry in entries:
+                    try:
+                        info = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    total += info.st_blocks * 512
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(entry.path)
+            return total
+
+        def watch_disk():
+            while child.poll() is None:
+                if tree_bytes(setup_cache) > limit:
+                    send({'event': 'result', 'result': {'error': 'budget exceeded: setup disk'}})
+                    # Leaving the unit's main process stops the unit; systemd kills the whole control group.
+                    os._exit(125)
+                time.sleep(1)
+
+        threading.Thread(target=watch_disk, daemon=True).start()
     code = child.wait()
     if code == 0:
         producer.join()
@@ -231,7 +384,9 @@ try:
             raise ValueError('private copy does not match the execution input seal')
     stage = 'dependency input verification'
     dependencies = config['dependencies']
-    if dependencies:
+    if config.get('setupCache'):
+        pass  # setup runs on the base commit itself and is what prepares dependencies
+    elif dependencies:
         if dependencies.get('kind') == 'pnpm':
             checks = [('pnpm-lock.yaml', dependencies['lock_sha256']), ('package.json', dependencies['manifest_sha256'])]
             if os.path.lexists('/workspace/package-lock.json'):
@@ -256,7 +411,9 @@ try:
     elif os.path.lexists('/workspace/package-lock.json') or os.path.lexists('/workspace/pnpm-lock.yaml'):
         raise ValueError('dependencies_invalid: copied lock appeared after admission')
     go_modules = config.get('goModules')
-    if go_modules:
+    if config.get('setupCache'):
+        pass
+    elif go_modules:
         for name, key in [('go.mod', 'go_mod_sha256'), ('go.sum', 'go_sum_sha256')]:
             data = b''
             if os.path.lexists('/workspace/' + name):

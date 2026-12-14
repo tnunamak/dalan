@@ -127,7 +127,7 @@ class Bridge {
     finally { db.close(); }
   }
   bridgeDb(query, ...args) {
-    const db = new DatabaseSync(path.join(this.home, '.local/share/dot-bridge/bridge.db'));
+    const db = new DatabaseSync(path.join(this.home, '.local/share/dot-bridge/bridge.db'), { timeout: 5000 });
     db.exec('PRAGMA busy_timeout=5000');
     try { return /^\s*select/i.test(query) ? db.prepare(query).all(...args) : db.prepare(query).run(...args); }
     finally { db.close(); }

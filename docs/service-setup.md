@@ -19,13 +19,13 @@ dalan service install --worker assistant
 dalan connect start --worker assistant
 ```
 
-Dalan chooses a free port and asks Gozar which routes meet its requirements. Review the setup steps and approve the route in the terminal. Dalan installs the background service and writes the connector URL after Gozar verifies the route.
+Dalan chooses a free port and asks Gozar which routes meet its requirements. [How your bridge gets a public address](#how-your-bridge-gets-a-public-address) explains what Gozar is and what each route needs. Review the setup steps and approve the route in the terminal. Dalan installs the background service and writes the connector URL after Gozar verifies the route.
 
 Run `dalan doctor --readiness` (or add `--json`) to inspect the selected bridge home's local install record without contacting the service. It distinguishes prepared setup, setup the installer recorded as complete, pending enrollment, older records without a completion milestone, and an unknown state. It does not read the connector URL, open the jobs database, or check whether the bridge is running. The installer records completion only after its existing setup steps succeed and it writes the local connector file. The installer checks that the same local setup plan is still recorded before publishing the connector file. If a bound record no longer matches its plan, the diagnostic reports an unknown state. New and re-confirmed installations also retain a local witness for the owner and the actual home and configuration directories. Copying the install record into a replacement directory does not make it the same install; the diagnostic reports unknown and an install retry refuses to adopt that bound record. Older unbound records can still be inspected. This witness is not a backup or a restore procedure. This is a local consistency check, not proof of current readiness or a new permission. Use `DALAN_HOME` to select a different bridge home.
 
 Run `dalan setup` to save a route choice for future public runs. To resume cleanup, run `dalan setup --cancel OPERATION_ID` with the setup operation ID printed in the terminal. Review each offered action separately. Removing a resource, revoking its authorization and disconnecting a locally stored credential have separate effects.
 
-Add the private connector URL shown by Dalan to the agent's MCP settings. Start sign-in in that client, then check the pending request:
+Install prints only the path of the file that holds the private connector URL (the `Connector URL (keep private)` line). Read the URL with `cat ~/.local/share/dalan-service/resource-url`, or with the `Home:` path install printed if you chose another home. Add it to the agent's MCP settings. Start sign-in in that client, then check the pending request:
 ```sh
 dalan connect pending
 ```
@@ -38,6 +38,16 @@ dalan connect approve CODE --worker assistant
 Do not approve a code you did not request, and do not share the connector URL or codes.
 
 Next, [send your first job](../README.md#give-your-connected-agent-a-job), using `assistant` as the worker name. Dalan queues jobs; you must ask your agent to claim them. A new installation has no repository grants or permission to run host checks.
+
+### How your bridge gets a public address
+
+A hosted worker (ChatGPT, Claude, Muse and so on) cannot reach a computer behind a home router. It needs a public HTTPS address that leads to your bridge. Dalan does not build that address itself. It uses Gozar, a library that ships inside the Dalan package (version 0.5.11 in Dalan 0.9.76). Dalan tells Gozar what it needs: an HTTPS address, reachable from the internet, that keeps working for an OAuth sign-in and streaming. Gozar lists the routes that fit, with what each needs and who can read your traffic. The install shows that list and asks you to approve one route in a terminal. It never opens a route without that approval. Gozar adds no sign-in of its own; Dalan's secret connector path and pairing code protect the bridge.
+
+Gozar supports Linux and macOS. On Windows (outside WSL) every route is refused.
+
+Which routes you see depends on what Dalan asks for and on what is set up on your computer. A service install asks for a stable address, so Gozar offers only routes that keep the same address across restarts. A trial (`dalan try --public`) accepts a temporary address, so its list can differ. Each offer says whether it needs an account, whether a relay can read your traffic, and what must be installed or signed in on this computer. Read that text before you approve. Routes that stop when the starting program stops, that use plain HTTP, or that only your private network can reach are not offered, because a hosted worker could not use them. Gozar's own documentation lists the providers it supports, with the setup and limits of each.
+
+Pass `--route NAME` to `dalan service install` or `dalan try --public` to choose an offered route by the name Gozar shows. If you already run an HTTPS address and a reverse proxy, you need no third-party route and no account: pass `--public-url https://HOST`, as described in [An existing reverse proxy](#an-existing-reverse-proxy).
 
 ### Optional checks
 
@@ -64,6 +74,7 @@ Where the README and manual setup use the trial worker `local`, use your service
 
 - Submission: pass `--worker NAME` to `dalan submit` for the first job and for every repository job.
 - Repository grants: `dalan worker allow NAME OWNER/REPO` and `dalan worker list NAME --json`.
+- Repository tools: install with `--enable-workspace`, or run `dalan service workspace on` later. It sets the service and every worker that has no setting of its own, restarts the service, and keeps your home, workers, grants and jobs. Refresh the connector in each hosted worker afterwards so it sees the new tools. `dalan service workspace off` reverses the service setting and leaves the worker settings alone.
 
 `wait`, `get` and `decide` select the job by request ID and take no worker flag.
 
@@ -71,13 +82,13 @@ The rest of this guide covers advanced routes, migration, updates and removal. N
 
 ### An existing reverse proxy
 
-If you already serve a stable HTTPS address through your own reverse proxy, register that address with Gozar, the tool Dalan uses to publish its public route, instead of asking Gozar for a new route. This command is a template. Replace `PUBLIC_HOST` with your proxy's public hostname, `PORT` with a free local port number for Dalan to listen on, and `TARGET_IP:TARGET_PORT` with the IPv4 address and port your proxy forwards to, such as `127.0.0.1:8787` (a hostname is refused):
+If you already serve a stable HTTPS address through your own reverse proxy, give it to the installer. Dalan then does not contact Gozar, the tool it uses to publish a route it allocates, and does not load it. Add `--gozar` if you want Gozar to register the address and check that it reaches Dalan. This command is a template. Replace `PUBLIC_HOST` with your proxy's public hostname, `PORT` with a free local port number for Dalan to listen on, and `TARGET_IP:TARGET_PORT` with the IPv4 address and port your proxy forwards to, such as `127.0.0.1:8787` (a hostname is refused):
 
 ```sh
 dalan service install --worker assistant --public-url https://PUBLIC_HOST --port PORT --target TARGET_IP:TARGET_PORT
 ```
 
-Run this command in a terminal and approve the matching owner-managed offer shown by Gozar. Gozar records and verifies the existing origin and listener. You retain the proxy and its configuration. Prepare the proxy first so the public origin forwards to the address in `--target`, an IPv4 address and port such as `192.168.1.20:8792`. Preserve the public `Host` header. The bridge rejects requests with another Host, including requests that try to replace it with `X-Forwarded-Host`. TLS ends at the proxy. Keep the secret path out of proxy logs.
+Without `--gozar`, Dalan writes the connector URL for your address and does not check that the address reaches the bridge. Open the connector URL from another computer, or run a first job, to prove it. With `--gozar`, run the command in a terminal and approve the matching owner-managed offer shown by Gozar; Gozar then records and verifies the existing origin and listener. You retain the proxy and its configuration either way. Prepare the proxy first so the public origin forwards to the address in `--target`, an IPv4 address and port such as `192.168.1.20:8792`. Preserve the public `Host` header. The bridge rejects requests with another Host, including requests that try to replace it with `X-Forwarded-Host`. TLS ends at the proxy. Keep the secret path out of proxy logs.
 
 The proxy must forward these routes without removing their prefixes, methods, query strings, authorization headers or cookies:
 
@@ -115,7 +126,7 @@ A service needs a fresh home; do not point it at a trial home. To keep trial res
 
 ### Keep the service running
 
-On Linux the service starts when the systemd user manager starts. Without lingering, that may be your first login after a reboot. If the bridge must start before login, ask an administrator to run `loginctl enable-linger USER`, replacing `USER` with the account that owns the bridge; install does not check or warn about it. On macOS the LaunchAgent starts when you log in and stops when you log out, so it does not run unattended after a reboot until someone logs in.
+On Linux the service starts when the systemd user manager starts. Without lingering, that may be your first login after a reboot. If the bridge must start before login, ask an administrator to run `loginctl enable-linger USER`, replacing `USER` with the account that owns the bridge. Install checks `loginctl show-user $USER -p Linger` and, when it says `Linger=no`, prints a warning with that fix and the reason: the bridge stops when you log out and stays down after a reboot until you log in. The warning never fails the install. On macOS the LaunchAgent starts when you log in and stops when you log out, so it does not run unattended after a reboot until someone logs in.
 
 `--write-units-only` writes the service files for offline inspection. It uses the current CLI, does not start or contact the service, and does not initialize the bridge home, import the route provider, or reserve a port. It uses the saved install port if present; otherwise automatic planning proposes port 8789 without checking availability. It does not create a public route or a connector URL. The preview will not replace an existing unit or plist whose contents differ, even if Dalan originally generated it. On Linux, it stages all missing unit contents before publishing any new unit, so a staging write error leaves no incomplete unit under its final name. Publication is exclusive for each file, not one transaction for the whole set. Run the normal install afterward to check availability and complete setup under the installed service's existing migration rules.
 

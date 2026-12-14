@@ -486,7 +486,7 @@ try {
       assert.equal(got.check_passed,2);
       assert.deepEqual(got.claim_to_report,{source:'final_claim_to_report',n:10,min_samples:5,p50_ms:60000});
       assert.deepEqual(record.trackRecord('dot','build').claim_to_report,{source:'final_claim_to_report',n:1,min_samples:5,p50_ms:null});
-      assert.deepEqual(got,{worker:'dot',kind:'review',window_days:7,n:13,accepted:2,check_passed:2,claim_to_report:got.claim_to_report,session_length:{source:'bridge_observed_acquisition_runs',n:0,min_samples:5,window_days:7,p50_ms:null},unable_to_run_reasons:{expired:1,guardian_denied:1},outcomes:{
+      assert.deepEqual(got,{worker:'dot',kind:'review',window_days:7,n:13,accepted:2,accepted_by_actor_kind:{person:2,agent:0,policy:0,unknown:0},decisions_by_actor_kind:{person:{accepted:2,applied:1},agent:{},policy:{},unknown:{}},check_passed:2,claim_to_report:got.claim_to_report,session_length:{source:'bridge_observed_acquisition_runs',n:0,min_samples:5,window_days:7,p50_ms:null},unable_to_run_reasons:{expired:1,guardian_denied:1},outcomes:{
         landed:2,check_passed:1,checks_failed:1,refused_by_provider:1,
         unable_to_run:2,owner_cancelled:2,finished_unchecked:4,
       }});
@@ -591,7 +591,7 @@ try {
   assert.deepEqual(store.db.prepare("SELECT name FROM sqlite_schema WHERE name IN ('worker_sessions','worker_runs','worker_run_limits')").all(),[]);
   store.db.exec('DROP INDEX IF EXISTS assignments_worker_status; ALTER TABLE assignments DROP COLUMN valid_until_source; PRAGMA user_version=44;'); store.db.close();
   const upgraded=new Store(path.join(home,'queue.db'),{now:()=>now,capacity:50,backgroundMaxInFlight:50});
-  assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version,82); upgraded.migrate(); assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version,82);
+  assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version,83); upgraded.migrate(); assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version,83);
   assert.equal(upgraded.db.prepare("SELECT name FROM pragma_table_info('assignments') WHERE name='valid_until_source'").get().name,'valid_until_source');
   assert.ok(upgraded.db.prepare('SELECT request_id,valid_until FROM assignments LIMIT 1').get());
   assert.equal(upgraded.db.prepare('SELECT valid_until_source FROM assignments WHERE valid_until IS NOT NULL LIMIT 1').get().valid_until_source,null,'historical deadline provenance remains NULL');
