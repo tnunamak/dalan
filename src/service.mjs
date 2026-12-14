@@ -609,8 +609,8 @@ async function installServiceLocked(o, seams) {
   let replaceLegacyUnit = false;
   let updateNeedsReplace = false;
   // A generated unit the owner edited by hand is never overwritten. A receipt without a manifest has nothing to compare.
-  // launchd plists are regenerated and reloaded by design when they differ, so only systemd units are fenced here.
-  if (!mac && !o.writeUnitsOnly && previous) {
+  // launchd plists are recorded as managed entries too, so the same fence covers them.
+  if (!o.writeUnitsOnly && previous) {
     const edited = handEdited(verifyManagedEntries(previous));
     if (edited.length) fail(driftRefusal(edited[0]));
   }
