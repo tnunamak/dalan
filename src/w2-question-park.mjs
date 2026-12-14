@@ -41,6 +41,9 @@ export const jobParkedRefusal = id => typed('job_parked',
 export const runFencedRefusal = (id, claimId, park) => typed('question_parked',
   `You asked question ${park.question_id} on ${id}, so this run's claim ${claimId} is over. Stop work on this job, and call release with this claim if your tools include it. The job comes back to the queue with the answer, and a new claim continues it.`,
   { request_id: id, question_id: park.question_id });
+export const answerNotConsumedRefusal = (id, park) => typed('answer_not_consumed',
+  `Question ${park.question_id} on ${id} has its answer, and this run has not read it yet. Call consume_answer with this claim and question_id ${park.question_id} first; ask a new question only after that. This affects only ${id}.`,
+  { request_id: id, question_id: park.question_id });
 export const parkedHolderRefusal = (id, park) => typed('stop_unproved',
   `Request ${id} has its answer, but the run that asked question ${park.question_id} has not released its claim, and nothing proves it stopped. Pick other work; the job starts when that run releases or its stop is proved. This affects only ${id}.`,
   { request_id: id, epoch: park.epoch });
@@ -98,9 +101,14 @@ export function consumeParkedInTransaction(store, park, claim) {
 
 // What a new claim learns about the parked answer it must consume.
 export function parkedAnswerForClaim(db, id, epoch) {
-  const park = openPark(db, id);
-  if (!park || park.state !== 'input_ready' || epoch <= park.epoch) return null;
+  const park = openPark(db, id) ?? db.prepare("SELECT * FROM question_parks WHERE request_id=? AND state='consumed' ORDER BY rowid DESC LIMIT 1").get(id);
+  if (!park || epoch <= park.epoch) return null;
   const q = db.prepare('SELECT text,answer FROM job_questions WHERE request_id=? AND question_id=?').get(id, park.question_id);
+  // An earlier successor read the answer and then stopped: this run gets the same answer to continue with, not a second consume.
+  if (park.state === 'consumed') return epoch > park.successor_epoch ? { question_id: park.question_id, question: q.text, answer: q.answer,
+    asked_in_epoch: park.epoch, consumed_in_epoch: park.successor_epoch, checkpoint_seq: park.checkpoint_seq,
+    next: 'An earlier run already consumed this answer. Continue the work with it from the last checkpoint; do not call consume_answer.' } : null;
+  if (park.state !== 'input_ready') return null;
   return { question_id: park.question_id, question: q.text, answer: q.answer, asked_in_epoch: park.epoch, checkpoint_seq: park.checkpoint_seq,
     next: `Call consume_answer with this claim and question_id ${park.question_id} before you continue; then continue the work from the last checkpoint.` };
 }

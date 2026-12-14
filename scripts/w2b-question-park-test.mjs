@@ -94,6 +94,61 @@ test('park frees a fenced lane at once but cannot free unverifiable capacity', (
   }
 });
 
+test('a park is not a lease expiry: a job allowed one expiry still waits for its answer', () => {
+  const { store } = open();
+  store.limits.maxClaimExpiriesPerJob = 1;
+  submit(store, 'x1');
+  const first = claim(store, 'x1');
+  ask(store, 'x1', first, 'q1');
+  store.sweepStaleLeases(20);
+  assert.equal(report(store, 'x1'), undefined, 'the sweep does not fail the parked job as lease_expired_repeatedly');
+  assert.equal(park(store, 'x1').state, 'parked');
+  answer(store, 'x1', 'q1', 'Answer');
+  assert.equal(claim(store, 'x1', 'run-b').parked_answer.answer, 'Answer');
+});
+
+test('a run reads its answer before it asks again', () => {
+  const { store } = open();
+  submit(store, 'r1');
+  const first = claim(store, 'r1');
+  ask(store, 'r1', first, 'q1');
+  store.releaseWorkerClaim('r1', first.claim_id, first.epoch);
+  answer(store, 'r1', 'q1', 'A1');
+  const next = claim(store, 'r1', 'run-b');
+  assert.equal(code(refusal(() => ask(store, 'r1', next, 'q2'))), 'answer_not_consumed', 'an unread answer cannot be buried by a new question');
+  store.consumeAnswer('r1', next.claim_id, 'q1');
+  assert.equal(ask(store, 'r1', next, 'q2').parked.state, 'parked');
+});
+
+test('a run after the one that consumed the answer still gets the answer, without a second consume', () => {
+  const { store } = open();
+  submit(store, 'c1');
+  const first = claim(store, 'c1');
+  ask(store, 'c1', first, 'q1');
+  store.releaseWorkerClaim('c1', first.claim_id, first.epoch);
+  answer(store, 'c1', 'q1', 'A1');
+  const second = claim(store, 'c1', 'run-b');
+  store.consumeAnswer('c1', second.claim_id, 'q1');
+  store.releaseWorkerClaim('c1', second.claim_id, second.epoch, 'stopped before finishing');
+  const third = claim(store, 'c1', 'run-c');
+  assert.equal(third.parked_answer?.answer, 'A1');
+  assert.equal(third.parked_answer.consumed_in_epoch, second.epoch);
+  store.finish('c1', third.claim_id, 'completed', 'done', 'ok');
+  assert.equal(report(store, 'c1').outcome, 'completed');
+});
+
+test('a parked job is not woken, offered as resume, or left open by a queued-only cancel', () => {
+  const { store } = open();
+  submit(store, 'w1');
+  const first = claim(store, 'w1');
+  ask(store, 'w1', first, 'q1');
+  store.releaseWorkerClaim('w1', first.claim_id, first.epoch);
+  store.subscribe('sub-park', 'https://subscriber.invalid/park', 'fixture-signature', '2099-01-01T00:00:00.000Z', 'local-principal', 'dot', null);
+  assert.equal(store.db.prepare("SELECT count(*) n FROM notifications WHERE request_id='w1' AND subscription_id='sub-park'").get().n, 0, 'subscribe replay does not wake a parked job');
+  assert.equal(store.cancelIfQueued('w1').cancelled, true);
+  assert.equal(park(store, 'w1').state, 'retired', 'the queued-only cancel retires the park');
+});
+
 test('answer and work deadline have two honest terminal orders', () => {
   // Order 1: the deadline passes first; the late answer is stale and keeps no body.
   {

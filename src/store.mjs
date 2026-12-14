@@ -63,7 +63,7 @@ import {assertSameConsumer} from './consumer.mjs';
 import {migrateW2HostReceipt} from './w2-host-receipt.mjs';
 import {migrateConsumption,consumptionOf,recordReceipt,settleConsumedWaitNotices,unreceiptedResults} from './consumption.mjs';
 import {backfillAttentionReceipts} from './owner-attention.mjs';
-import {migrateQuestionParks,registerParkSettlement,openPark,parkFor,PARK_HOLD_REASON,PARKED_SQL,OPEN_PARK_SQL,jobParkedRefusal,runFencedRefusal,parkedHolderRefusal,parkQuestionInTransaction,answerParkedInTransaction,consumeParkedInTransaction,parkedAnswerForClaim,endParkedJobInTransaction,retireParksInTransaction} from './w2-question-park.mjs';
+import {migrateQuestionParks,registerParkSettlement,openPark,parkFor,PARK_HOLD_REASON,PARKED_SQL,OPEN_PARK_SQL,jobParkedRefusal,runFencedRefusal,parkedHolderRefusal,answerNotConsumedRefusal,parkQuestionInTransaction,answerParkedInTransaction,consumeParkedInTransaction,parkedAnswerForClaim,endParkedJobInTransaction,retireParksInTransaction} from './w2-question-park.mjs';
 import {createSettlement,limitsSettlement,migrateSettlement} from './w4-settlement.mjs';
 import {registerBatchSlots,reserveBatchSlotsInTransaction,settleBatchSlotsInTransaction} from './w4-batch-slot.mjs';
 import { migrateW5Admission, recordW5AdmissionInTransaction, w5AdmissionContribution } from './w5-admission-contribution.mjs';
@@ -3666,8 +3666,9 @@ export class Store {
     const ended=sessionId?this.db.prepare('SELECT ended_at FROM transport_sessions WHERE session_id=?').get(sessionId)?.ended_at:null;
     return ended?{transport_session_ended_at:ended}:{};
   }
+  // A run that asked a question ended its own lease (v3 W2.3), so its sweep is not an expiry of the job.
   claimExpiries(id) {
-    return this.db.prepare("SELECT count(*) n FROM lifecycle_events WHERE request_id=? AND type='abandoned' AND actor='system' AND (reason LIKE 'lease_expired:%' OR reason LIKE 'silent:%') AND reason NOT LIKE ?").get(id,`%${RUN_DEADLINE_MARK}`).n;
+    return this.db.prepare("SELECT count(*) n FROM lifecycle_events WHERE request_id=? AND type='abandoned' AND actor='system' AND (reason LIKE 'lease_expired:%' OR reason LIKE 'silent:%') AND reason NOT LIKE ? AND NOT EXISTS(SELECT 1 FROM question_parks qp WHERE qp.request_id=lifecycle_events.request_id AND qp.claim_id=lifecycle_events.claim_id)").get(id,`%${RUN_DEADLINE_MARK}`).n;
   }
   hardDeadlineReached(claim) {
     return claim.run_timeout_ms!=null&&Date.parse(claim.lease_deadline_at)>=Date.parse(claim.claimed_at)+claim.run_timeout_ms;
@@ -4209,7 +4210,7 @@ export class Store {
     }
     this.db.prepare(`INSERT INTO subscriptions(id,principal,url,args,secret,expires_at,verified_at,state,rotation_blocked,worker,connection) VALUES(?,? ,?,'{}',?,?,?,'active',0,?,?)
       ON CONFLICT(id) DO UPDATE SET secret=excluded.secret,expires_at=excluded.expires_at,verified_at=excluded.verified_at,state='active',auth_failures=0,rotation_blocked=0`).run(id,principal,url,this.sealSubscription(id, 'secret', secret),expires,this.stamp(),worker,recordedConnection === null ? null : this.sealSubscription(id, 'connection', recordedConnection));
-    const queued=this.db.prepare("SELECT request_id FROM assignments WHERE status='queued' ORDER BY created_at").all();
+    const queued=this.db.prepare(`SELECT request_id FROM assignments WHERE status='queued' AND NOT ${PARKED_SQL('assignments')} ORDER BY created_at`).all();
     for (const row of queued) if(!this.uncertainDeliveries(row.request_id)) this.queueEvent(row.request_id,{id},true);
     for (const row of this.db.prepare("SELECT message_id,preview FROM messages WHERE status='pending' ORDER BY created_at").all()) {
       const existing=this.db.prepare("SELECT 1 FROM notifications WHERE message_id=? AND subscription_id=? AND state IN ('pending','sending','failed','delivered')").get(row.message_id,id);
@@ -4790,7 +4791,8 @@ export class Store {
   // This worker's expired claims, eligible only after verified host cessation.
   idleClaims(worker) {
     if(this.resumeIdleMs()<=0) return [];
-    return this.db.prepare(`SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND a.cancelled_at IS NULL AND c.state='active' AND c.worker=? AND NOT ${expired(this.nowMs())} ORDER BY c.last_claim_activity_at`).all(worker).filter(c=>this.isIdleClaim(c)&&this.fenceReleases(c));
+    return this.db.prepare(`SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND a.cancelled_at IS NULL AND c.state='active' AND c.worker=? AND NOT ${expired(this.nowMs())}
+      AND NOT EXISTS(SELECT 1 FROM question_parks qp WHERE qp.claim_id=c.claim_id) ORDER BY c.last_claim_activity_at`).all(worker).filter(c=>this.isIdleClaim(c)&&this.fenceReleases(c));
   }
   workerClaimGapMs(worker) {
     const gaps=this.limits.workerClaimMinGapMs??{};
@@ -5574,7 +5576,7 @@ export class Store {
     // v3 W2.3: a parked job is not eligible; an answered one waits for the run that asked to stop (W1 stop proof).
     const park=openPark(this.db,id);
     if(park?.state==='parked') throw jobParkedRefusal(id);
-    if(park&&takeover&&this.stopUnprovedHold(id,old.claim_id)?.reason===PARK_HOLD_REASON&&!this.expiredRunStopped(old)) throw parkedHolderRefusal(id,park);
+    if(park&&takeover&&this.stopUnprovedHold(id,old.claim_id)?.reason===PARK_HOLD_REASON&&!this.expiredEpochReleasable(old)) throw parkedHolderRefusal(id,park);
     // The held run repeats its own claim (same claimant, subject and acquisition): it continues under the same epoch.
     if(takeover&&acquisitionId!==null&&old.claimant===claimant&&old.subject===subject&&old.acquisition_id===acquisitionId&&
       this.leaseExpired(old)&&this.stopUnprovedHold(id,old.claim_id)) {
@@ -5714,6 +5716,7 @@ export class Store {
     if(!old||old.subject!==subject||a.status!=='claimed') throw new Error('no active claim for this subject');
     this.assertLiveConnection(id,old.worker,connectionId);
     if(!this.returningPoll.continuesTuple(old,{worker:old.worker,subject,connectionId})) throw new Error('no active claim for this subject');
+    if(this.stopUnprovedHold(id,old.claim_id)?.reason===PARK_HOLD_REASON) throw runFencedRefusal(id,old.claim_id,parkFor(this.db,id,this.db.prepare('SELECT question_id FROM question_parks WHERE request_id=? AND claim_id=? ORDER BY rowid DESC LIMIT 1').get(id,old.claim_id)?.question_id)??{question_id:null});
     const expiredWithoutProof=this.leaseExpired(old);
     if(expiredWithoutProof) this.assertStopProvedForTakeover(old);
     this.assertAttachmentRecipientQualified(id);
@@ -6235,6 +6238,8 @@ export class Store {
     // v3 W2.3: an ordinary job parks its question and ends this run's grant (after the progress and lifecycle rows below).
     // A relay worker (the outbound A2A adapter) keeps the remote task's question in its claim, as a protocol job does.
     const parks=!!question&&!this.isProtocolJob(id)&&!this.pullQueue.row(id)&&!this.inClaimQuestionWorkers.has(worker);
+    const unread=parks?openPark(this.db,id):null;
+    if(unread?.state==='input_ready') throw answerNotConsumedRefusal(id,unread);
     const protocol=this.isProtocolJob(id),handoff=claim.acquisition_id?.startsWith(HANDOFF_ACQUISITION_PREFIX)===true;
     const text=typeof note==='string'?note.trim():'';
     const substantive=!protocol&&!handoff&&!question&&!acceptedCheckpoint&&text!==''&&!text.startsWith('dispatched_at=');
@@ -6672,6 +6677,7 @@ export class Store {
     if(a.status!=='queued') return {request_id:id,status:a.status,cancelled:false};
     if(this.db.prepare('DELETE FROM admission_reservations WHERE request_id=?').run(id).changes>0) this.laneFreed();
     this.db.prepare("UPDATE assignments SET status='cancelled',cancelled_at=? WHERE request_id=? AND status='queued'").run(this.stamp(),id);
+    retireParksInTransaction(this,id,'cancelled');
     this.lifecycle(id,'withdraw_work','owner',null,undefined,{scope:`job:${id}`,outcome:'done'});
     this.lifecycle(id,'cancelled','owner');
     this.db.prepare("UPDATE notifications SET state='suppressed' WHERE request_id=? AND state IN ('pending','failed','waiting')").run(id);
@@ -6755,7 +6761,7 @@ export class Store {
     if(!this.workers.legacy) return [];
     return this.transaction(() => {
     const at=this.stamp(), due=iso(this.nowMs()-this.skipExpireMs);
-    const ids=this.db.prepare("SELECT request_id FROM assignments WHERE status='queued' AND target_worker='dot' AND skipped_at IS NOT NULL AND skipped_at<=? AND passed_over>=? ORDER BY skipped_at LIMIT ?").all(due,SKIP_AFTER_PASSED,limit).map(r=>r.request_id);
+    const ids=this.db.prepare(`SELECT request_id FROM assignments WHERE status='queued' AND target_worker='dot' AND skipped_at IS NOT NULL AND skipped_at<=? AND passed_over>=? AND NOT ${OPEN_PARK_SQL('assignments')} ORDER BY skipped_at LIMIT ?`).all(due,SKIP_AFTER_PASSED,limit).map(r=>r.request_id);
     for(const id of ids) {
       this.db.prepare("UPDATE assignments SET status='cancelled',cancelled_at=?,cancelled_reason='skipped_by_worker' WHERE request_id=? AND status='queued'").run(at,id);
       this.lifecycle(id,'cancelled','system','skipped_by_worker',null);

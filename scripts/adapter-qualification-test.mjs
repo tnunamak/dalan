@@ -80,7 +80,7 @@ adapter.token=subject=>{
 try {
   await adapter.init();await adapter.reset();await adapter.killServer();
   const connection=subject=>[{issuer:`http://127.0.0.1:${adapter.jwksPort}/realms/fake`,subject,client_id:'fixture'}];
-  const profile={workers:{qualified:{adapter:'protocol-v0',connections:connection('W1')},plain:{connections:connection('W2')},unqualified:{adapter:'mcp',connections:connection('W3')}}};
+  const profile={workers:{qualified:{adapter:'protocol-v0',unmediated_effects:false,connections:connection('W1')},plain:{connections:connection('W2')},unqualified:{adapter:'mcp',connections:connection('W3')}}};
   fs.writeFileSync(path.join(adapter.home,'.config/dot-bridge/workers.json'),JSON.stringify(profile),{mode:0o600});
   await adapter.startServer({DALAN_LEGACY_PROFILE:'0'});
   for(const execution of ['none','worker'])for(const worker of ['qualified','plain','unqualified']) {
@@ -98,7 +98,7 @@ try {
       const args={request_id:id,claim_id:grant.claim_id};
       assert((await adapter.mcp('W1','ask_question',{...args,question_id:'Q',text:'Which answer?'})).value);
       assert((await adapter.admin('POST','/answer',{id,question_id:'Q',text:'Answer A'},'qualification-owner')).value);
-      // The question parked the asking run. This catalog has no release; the fence is the run's stop proof, so a successor
+      // The question parked the asking run. This catalog has no release; the worker declares no effects outside Dalan, so the fence is the run's stop proof and a successor
       // claim takes the job and consumes the answer.
       const next=(await adapter.mcp('W1','claim',{request_id:id,claimant:'qualified-fixture',acquisition_id:'second',lease_ms:60000})).value;
       assert.equal(next?.parked_answer?.answer,'Answer A');
