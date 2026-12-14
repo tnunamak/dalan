@@ -586,7 +586,8 @@ async function installServiceLocked(o, seams) {
   const homeScope = checkHomeScope(o.home, configDir, o, profile.workers);
   // A home that holds encrypted bridge data but no key cannot start. Say so plainly instead of failing later in the bridge.
   const lostKeys = findLostKeys({ dataRoot: defaultPath(o.home, '.local/share/dot-bridge'), configRoot: configDir });
-  if (lostKeys) throw Object.assign(new Error(`${LOST_KEYS_SENTENCE} (${lostKeys})`), { recovery: RECOVERY_NEW_HOME });
+  if (lostKeys?.lost) throw Object.assign(new Error(`${LOST_KEYS_SENTENCE} (${lostKeys.detail})`), { recovery: RECOVERY_NEW_HOME });
+  if (lostKeys) fail(lostKeys.detail);
   if (mac && !(o.target.host === '127.0.0.1' && o.target.port === o.port)) fail('on macOS the target must be 127.0.0.1:<port> (the same as --port)');
   const proxy = o.target.host === '127.0.0.1' && o.target.port === o.port ? null : (seams.proxy ?? findProxy());
   const repo = seams.repo ?? REPO, node = seams.node ?? nodePath(process.execPath);

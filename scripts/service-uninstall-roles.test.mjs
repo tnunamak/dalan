@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { defaultPath } from '../src/paths.mjs';
 import { installService, uninstallService, serviceMain } from '../src/service.mjs';
 import { AsStore } from '../src/as-store.mjs';
-import { LOST_KEYS_SENTENCE } from '../src/lost-keys.mjs';
+import { LOST_KEYS_SENTENCE, findLostKeys } from '../src/lost-keys.mjs';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const scratch = path.join(os.homedir(), '.tmp');
@@ -156,4 +156,13 @@ test('service install over a home whose store key is gone says keys are lost', a
   const opts = { home, origin: 'https://lostkey.example.test', port: ports.get(home), target: `127.0.0.1:${ports.get(home)}`, workers: ['dot', 'muse'] };
   await assert.rejects(installService(opts, { env, platform: 'linux', node: '/usr/bin/node', repo: '/opt/dalan', spawn, waitForSocket: async () => true }),
     error => error.recovery === 'new_home_required' && error.message.includes(LOST_KEYS_SENTENCE));
+});
+
+test('a missing key with an unreadable database refuses instead of passing', () => {
+  const data = path.join(root, 'uk-data'), config = path.join(root, 'uk-config');
+  fs.mkdirSync(data, { mode: 0o700 }); fs.mkdirSync(config, { mode: 0o700 });
+  fs.writeFileSync(path.join(config, 'as.sqlite'), 'this is not a database, it is long enough to be rejected by sqlite as garbage content');
+  const found = findLostKeys({ dataRoot: data, configRoot: config });
+  assert.equal(found.lost, false);
+  assert.match(found.detail, /^cannot verify the authorization storage key: the database is unreadable/);
 });
