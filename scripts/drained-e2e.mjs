@@ -45,7 +45,7 @@ try {
   await startService();
   const secret=(await readFile(join(home,'.config','dot-bridge','env'),'utf8')).match(/BRIDGE_PATH_SECRET=(.+)/)[1];
   async function rpc(name,args) { const response=await fetch(`http://127.0.0.1:${port}/${secret}/mcp`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:randomUUID(),method:'tools/call',params:{name,arguments:args}})});const body=await response.json();assert(!body.result.isError,body.result.content[0].text);return JSON.parse(body.result.content[0].text); }
-  async function submit(who=producer) { const request_id=`req_${randomUUID()}`;const r=await run([process.execPath,'bin/dot-worker.mjs','submit','--deliver','none','--producer-thread',who,'--stdin','--json'],JSON.stringify({schema_version:1,request_id,brief:'drained test',inputs:[],expected_output:'x',execution_scope:'read-only'}));assert.equal(r.code,0,r.stderr);return request_id; }
+  async function submit(who=producer) { const request_id=`req_${randomUUID()}`;const r=await run([process.execPath,'bin/dot-worker.mjs','submit','--deliver','none','--consumer','owner-digest','--producer-thread',who,'--stdin','--json'],JSON.stringify({schema_version:1,request_id,brief:'drained test',inputs:[],expected_output:'x',execution_scope:'read-only'}));assert.equal(r.code,0,r.stderr);return request_id; }
   const claim=async request_id=>({request_id,claim_id:(await rpc('claim',{request_id,claimant:'drained-test'})).claim_id});
   const finish=item=>rpc('finish',{...item,outcome:'completed',summary:'done',result:'done'});
   const json=r=>JSON.parse(r.stdout.trim());

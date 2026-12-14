@@ -6280,6 +6280,7 @@ export class Store {
   receiveInTransaction(id,readers,path) {
     if(!readers?.length) return null;
     const receipt=recordReceipt(this.db,{id,readers,path,at:this.stamp(),digest:()=>this.resultDigest(id)});
+    if(receipt) settleConsumedWaitNotices(this.db,this.stamp(),id);
     if(receipt&&!this.producesPatch(id)&&!this.latestDecision(id)) this.recordDecision(id,'accepted',{actor:'system',via:'consumed',actorKind:'policy'});
     return receipt;
   }

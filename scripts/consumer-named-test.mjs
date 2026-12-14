@@ -397,12 +397,16 @@ test('a consumed result settles its waiting notice; the migration settles old on
   store.recordConsumed(read, 'get', ['owner-digest']);
   assert.deepEqual(state('n1'), { state: 'delivered', terminal_reason: 'result consumed', last_error: '' }, 'consumption settles it in the same step');
   assert.equal(state('n2').state, 'pending', 'an unread result still owes its notice');
-  // A notice left pending by an earlier version: the job has a consumed event, the notice is still pending.
+  // A read by someone other than the named consumer writes the owner-read event but leaves the notice owed.
+  store.recordConsumed(unread, 'get', ['session:claude:someone-else']);
+  assert.equal(state('n2').state, 'pending', 'a read by another caller does not settle the consumer notice');
+  // A notice left pending by an earlier version: a job from before consumers (unnamed-legacy) with a consumed event.
+  store.db.prepare("UPDATE assignments SET consumer='unnamed-legacy' WHERE request_id=?").run(old);
   store.consumeOnce(old, 'get'); store.db.prepare("UPDATE notifications SET state='pending',terminal_reason=NULL WHERE id='n3'").run();
   store.db.close();
   const reopened = new Store(file);
   assert.deepEqual({ ...reopened.db.prepare('SELECT state,terminal_reason FROM notifications WHERE id=?').get('n3') }, { state: 'delivered', terminal_reason: 'result consumed' });
-  assert.equal(reopened.db.prepare("SELECT state FROM notifications WHERE id='n2'").get().state, 'pending', 'the migration leaves unread results alone');
+  assert.equal(reopened.db.prepare("SELECT state FROM notifications WHERE id='n2'").get().state, 'pending', 'the migration leaves results the consumer has not taken in alone');
   const rerun = new Store(file);
   assert.equal(rerun.db.prepare("SELECT terminal_at FROM notifications WHERE id='n3'").get().terminal_at, reopened.db.prepare("SELECT terminal_at FROM notifications WHERE id='n3'").get().terminal_at, 'running it again changes nothing');
 });

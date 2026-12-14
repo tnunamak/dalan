@@ -29,13 +29,18 @@ export function recordReceipt(db, { id, readers, path, at, digest }) {
   return done.changes === 1 ? { consumer: row.consumer, at, result_digest, path } : null;
 }
 
-// A result that was consumed no longer owes its waiting notice. The same statement runs at consumption and, once, as a migration
-// over notices left pending before this existed. Unread results keep their notice: the inbox still owes them.
+// A result its consumer took in no longer owes its waiting notice. For a job that names a consumer only that consumer's
+// receipt counts, so a read by anyone else (a `get`, a listing) leaves the notice owed. A job from before consumers existed
+// (unnamed-legacy) keeps its old rule: the first owner read settles it (v3: legacy callers keep their negotiated behavior).
+// The same statement runs at each read and, once, as a migration over notices left pending before this existed.
 export const CONSUMED_REASON = 'result consumed';
+const TAKEN_IN = `(EXISTS(SELECT 1 FROM consumption_receipts c JOIN assignments a ON a.request_id=c.request_id
+    WHERE c.request_id=notifications.request_id AND c.consumer=a.consumer)
+  OR (EXISTS(SELECT 1 FROM assignments a WHERE a.request_id=notifications.request_id AND a.consumer='${UNNAMED_LEGACY}')
+    AND EXISTS(SELECT 1 FROM lifecycle_events l WHERE l.request_id=notifications.request_id AND l.type='consumed')))`;
 export function settleConsumedWaitNotices(db, at, id = null) {
-  const exists = "EXISTS(SELECT 1 FROM lifecycle_events l WHERE l.request_id=notifications.request_id AND l.type='consumed')";
   return db.prepare(`UPDATE notifications SET state='delivered',last_error='',terminal_at=?,terminal_reason=?
-    WHERE kind='wait' AND body IS NULL AND state IN ('pending','failed') AND ${id === null ? exists : 'request_id=?'}`)
+    WHERE kind='wait' AND body IS NULL AND state IN ('pending','failed') AND ${TAKEN_IN}${id === null ? '' : ' AND request_id=?'}`)
     .run(...[at, CONSUMED_REASON, ...(id === null ? [] : [id])]).changes;
 }
 
