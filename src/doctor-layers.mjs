@@ -1,42 +1,57 @@
 // Plain doctor: turn observed facts into the v3 W6.4 layers. Pure: no file, socket or database access.
 // A fact that was not observed leaves its layer 'unknown'; only an observed fault makes a layer 'blocked'.
 import { MIN_FREE_BYTES_DEFAULT } from './disk-floor.mjs';
+import { DEFAULT_WORKER_SILENCE_MS } from './worker-silence.mjs';
 
 export const DOCTOR_DISK_FLOOR_BYTES = MIN_FREE_BYTES_DEFAULT;
 // v3 order: the first blocked layer in this order is the first blocking layer.
 export const DOCTOR_LAYER_ORDER = Object.freeze(['home_platform_service', 'origin_identity_role', 'tools_attestor', 'scope_capacity_checks', 'w2_readiness']);
 
-const finding = (id, status, reason) => ({ id, status, reason });
+// A worker whose last call is older than this is reported unavailable. Same 20-minute silence the service uses to suspect a paused worker.
+export const DOCTOR_WORKER_IDLE_MS = DEFAULT_WORKER_SILENCE_MS;
+// Every finding that is not ok names who can fix it and the exact step. Today the only actor is the bridge owner.
+const finding = (id, status, reason, remedy) => status === 'ok' ? { id, status, reason } : { id, status, reason, actor: 'owner', remedy };
+const NOT_OBSERVED_V1 = 'not checked in v1 (one-owner bridge); no step to take';
 
 export function buildDoctorLayers(facts) {
-  const { homeSelected, running, snapshot, snapshotReason, diskFree, diskFloor = DOCTOR_DISK_FLOOR_BYTES, resourceOrigin, hostReady, hostReason, workers } = facts;
+  const { homeSelected, running, snapshot, snapshotReason, diskFree, diskFloor = DOCTOR_DISK_FLOOR_BYTES, resourceOrigin, hostReady, hostReason, workers,
+    serviceInstall = null, cli = 'dalan', homeArg = 'DIR', hostRemedy = 'see docs/operations.md', workerIdleMs = DOCTOR_WORKER_IDLE_MS } = facts;
   const tri = value => typeof value === 'boolean' ? value : null;
   const home = [];
-  if (!homeSelected) home.push(finding('no_bridge_home', 'blocked', 'no_bridge_home_selected'));
-  else if (!running) home.push(finding('service_not_running', 'blocked', 'service_not_running'));
-  else if (!snapshot) home.push(finding('snapshot_unavailable', 'unknown', snapshotReason));
-  if (snapshot?.port_bound === false) home.push(finding('port_not_bound', 'blocked', 'public_port_not_bound'));
-  if (snapshot?.update_restore_marker === true) home.push(finding('unresolved_restore', 'blocked', 'update_restore_marker_present'));
-  if (diskFree !== null && diskFree < diskFloor) home.push(finding('disk_low', 'blocked', 'disk_free_below_floor'));
+  if (!homeSelected) home.push(finding('no_bridge_home', 'blocked', 'no_bridge_home_selected', `export DALAN_HOME=DIR for a bridge home, or run: ${cli} try`));
+  else if (!running) home.push(finding('service_not_running', 'blocked', 'service_not_running', `start the service for this home (${cli} service status --home ${homeArg} shows how it was installed)`));
+  else if (!snapshot) home.push(finding('snapshot_unavailable', 'unknown', snapshotReason,
+    ['update_in_progress', 'sealing'].includes(snapshotReason) ? `wait for the update or restart to finish, then run ${cli} doctor again`
+      : `restart the service on the current release so it serves the doctor snapshot: ${cli} service update --home ${homeArg}`));
+  if (snapshot?.port_bound === false) home.push(finding('port_not_bound', 'blocked', 'public_port_not_bound', `restart the service and check that its port is free: ${cli} service status --home ${homeArg}`));
+  if (snapshot?.update_restore_marker === true) home.push(finding('unresolved_restore', 'blocked', 'update_restore_marker_present', `finish or roll back the interrupted update: ${cli} service update --home ${homeArg}`));
+  if (diskFree !== null && diskFree < diskFloor) home.push(finding('disk_low', 'blocked', 'disk_free_below_floor', `free disk space on the volume that holds ${homeArg} until at least ${diskFloor} bytes are free`));
+  if (serviceInstall === 'installer-plan-binding-mismatch') home.push(finding('stale_plan', 'blocked', serviceInstall, `the install record no longer matches its setup plan; run again: ${cli} service install --home ${homeArg}`));
+  if (serviceInstall === 'installer-home-binding-mismatch') home.push(finding('home_drift', 'blocked', serviceInstall, `the install record belongs to a different home or config directory; select that home, or run: ${cli} service install --home ${homeArg}`));
+  home.push(finding('clock', 'unknown', 'not_observed_in_v1', NOT_OBSERVED_V1));
+  const identity = [finding('token_expiry', 'unknown', 'not_observed_in_v1', NOT_OBSERVED_V1)];
   const scope = [];
-  if (hostReady === false) scope.push(finding('host_executor_not_ready', 'blocked', hostReason ?? 'host_executor_not_ready'));
+  if (hostReady === false) scope.push(finding('host_executor_not_ready', 'blocked', hostReason ?? 'host_executor_not_ready', hostRemedy));
+  const w2 = Array.isArray(workers) ? workers.filter(row => row.last_activity_age_ms !== null && row.last_activity_age_ms > workerIdleMs)
+    .map(row => finding('worker_unavailable', 'blocked', `worker_${row.name}_silent_${Math.floor(row.last_activity_age_ms / 60000)}_min`,
+      `start or reconnect the worker "${row.name}" so it calls the bridge again`)) : [];
   const status = (findings, observed) => findings.some(f => f.status === 'blocked') ? 'blocked' : observed ? 'observed' : 'unknown';
   const layer = (name, findings, observed, facts) => ({ name, status: status(findings, observed), facts, findings });
   const layers = [
     layer('home_platform_service', home, Boolean(snapshot),
       { home_selected: homeSelected, platform: facts.platform, admin_socket: homeSelected ? running : null, port_bound: tri(snapshot?.port_bound),
         disk_free_bytes: diskFree, disk_floor_bytes: diskFloor, update_restore_marker: tri(snapshot?.update_restore_marker) }),
-    layer('origin_identity_role', [], resourceOrigin !== null, { resource_origin: resourceOrigin }),
+    layer('origin_identity_role', identity, resourceOrigin !== null, { resource_origin: resourceOrigin }),
     layer('tools_attestor', [], false, {}),
     layer('scope_capacity_checks', scope, hostReady === true, { host_executor_ready: tri(hostReady) }),
-    layer('w2_readiness', [], Array.isArray(workers), { workers, reason: Array.isArray(workers) ? null : snapshotReason }),
+    layer('w2_readiness', w2, Array.isArray(workers), { workers, reason: Array.isArray(workers) ? null : snapshotReason }),
   ];
   return { layers, first_blocking: layers.find(entry => entry.status === 'blocked')?.name ?? null };
 }
 
 export function formatDoctorLayers({ layers, first_blocking }) {
   return ['setup layers:', ...layers.map(entry => {
-    const why = entry.findings.map(f => `${f.id}: ${f.reason}`).join('; ');
+    const why = entry.findings.filter(f => f.status === 'blocked').map(f => `${f.id}: ${f.reason}`).join('; ');
     return `  ${entry.name}: ${entry.status === 'unknown' ? 'not observed' : entry.status}${why ? ` (${why})` : ''}`;
   }), `first blocking layer: ${first_blocking ?? 'none'}`];
 }

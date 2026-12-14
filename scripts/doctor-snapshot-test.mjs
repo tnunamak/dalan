@@ -232,3 +232,49 @@ test('server: /doctor/snapshot needs the operator key, returns only allowlisted 
   const lines=fs.readFileSync(path.join(home,'.local','state','dot-bridge','requests.jsonl'),'utf8').split('\n').filter(Boolean).map(line=>JSON.parse(line));
   assert.ok(lines.some(row=>row.kind==='admin_call'&&row.route==='/doctor/snapshot'&&row.method==='GET'),'snapshot call is logged');
 });
+
+// Every finding that is not ok names who can fix it and the exact step.
+const allFindings=report=>report.layers.flatMap(layer=>layer.findings.map(row=>({layer:layer.name,...row})));
+function assertActionable(report,label) {
+  for(const row of allFindings(report).filter(entry=>entry.status!=='ok')) {
+    assert.equal(row.actor,'owner',`${label}: ${row.id} needs an actor`);
+    assert.ok(typeof row.remedy==='string'&&row.remedy.length>10,`${label}: ${row.id} needs a remedy`);
+  }
+}
+
+test('findings: stale plan, home drift, silent worker, clock and token expiry carry an actor and a remedy',async t=>{
+  const offline=fixture(t);
+  const off=JSON.parse(spawnSync(process.execPath,args,{env:offline.env,encoding:'utf8',timeout:5000}).stdout);
+  assertActionable(off,'offline');
+  for(const [label,extra,id,reason] of [
+    ['stale plan',{install_plan_sha256:'not-the-plan-digest'},'stale_plan','installer-plan-binding-mismatch'],
+    ['home drift',{install_home_sha256:'not-this-home'},'home_drift','installer-home-binding-mismatch'],
+  ]) {
+    await withSnapshot(t,goodSnapshot(),async f=>{
+      fs.writeFileSync(path.join(f.config,'service-install.json'),JSON.stringify({schema_version:1,home:f.home,unit:'fixture-unit',...extra}),{mode:0o600});
+      const report=JSON.parse((await runAsync(f.env)).stdout);
+      const row=allFindings(report).find(entry=>entry.id===id);
+      assert.ok(row,`${label}: finding present`);
+      assert.deepEqual([row.layer,row.status,row.reason,row.actor],['home_platform_service','blocked',reason,'owner']);
+      assert.match(row.remedy,/service install/);
+      assertActionable(report,label);
+      assert.equal(report.first_blocking,'home_platform_service');
+    });
+  }
+  await withSnapshot(t,goodSnapshot({workers:[{name:'fixture',last_activity_age_ms:3600000},{name:'quiet',last_activity_age_ms:1000}]}),async f=>{
+    const report=JSON.parse((await runAsync(f.env)).stdout);
+    const rows=allFindings(report).filter(entry=>entry.id==='worker_unavailable');
+    assert.equal(rows.length,1,'only the silent worker is reported');
+    assert.match(rows[0].reason,/fixture/);
+    assert.match(rows[0].remedy,/"fixture"/);
+    assert.equal(getLayer(report,'w2_readiness').status,'blocked');
+    for(const id of ['clock','token_expiry']) {
+      const row=allFindings(report).find(entry=>entry.id===id);
+      assert.deepEqual([row.status,row.reason],['unknown','not_observed_in_v1'],`${id} is not invented`);
+    }
+    assertActionable(report,'worker');
+  });
+  await withSnapshot(t,goodSnapshot({update_restore_marker:true,port_bound:false}),async f=>{
+    assertActionable(JSON.parse((await runAsync({...f.env,DALAN_MIN_FREE_BYTES:String(2**50)})).stdout),'faults');
+  });
+});

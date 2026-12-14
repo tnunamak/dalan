@@ -16,6 +16,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { randomBytes, randomUUID, createHash, createHmac } from 'node:crypto';
+import { readServiceReadiness } from '../src/service-readiness.mjs';
 import { buildDoctorLayers, formatDoctorLayers, DOCTOR_DISK_FLOOR_BYTES } from '../src/doctor-layers.mjs';
 import { explainStatus } from '../src/status-evidence.mjs';
 import { currentSession } from '../src/wake.mjs';
@@ -1576,7 +1577,9 @@ async function main() {
         .map(({name,last_activity_age_ms:age})=>({name,last_activity_age_ms:Number.isSafeInteger(age)&&age>=0?age:null})):null;
       const envFloor=readEnv('DALAN_MIN_FREE_BYTES'), diskFloor=envFloor!=null&&Number.isSafeInteger(Number(envFloor))?Number(envFloor):DOCTOR_DISK_FLOOR_BYTES;
       const {layers,first_blocking:firstBlocking}=buildDoctorLayers({homeSelected,running,snapshot,snapshotReason,diskFree,diskFloor,resourceOrigin,
-        hostReady:readiness.ready,hostReason:readiness.reason,workers:workersObserved,platform:process.platform});
+        hostReady:readiness.ready,hostReason:readiness.reason,workers:workersObserved,platform:process.platform,
+        serviceInstall:homeSelected?readServiceReadiness(home).reason:null,cli,homeArg:shellQuote(home),
+        hostRemedy:macHost?macReason:`to turn host checks on, see ${docsUrl('docs/operations.md','execution-capability-and-check-evidence')}`});
       const t3Warnings=readEnv('DALAN_ENABLE_T3_TOOLS')==='1'?[]:[...doctorWorkers.workers].filter(([,worker])=>worker.capabilities.has('t3')).map(([worker])=>`worker "${worker}" has the t3 capability, but reverse-control tools are off; set DALAN_ENABLE_T3_TOOLS=1 (legacy: DOT_BRIDGE_ENABLE_T3_TOOLS=1) to retain them`);
       result={bridge_home:bridgeHome,snapshot_schema_version:snapshot?.schema_version??null,layers,first_blocking:firstBlocking,owner_alert_channel:ownerAlerts.channel,owner_attention:ownerAlerts,host_executor:{ready:readiness.ready,reason:readiness.reason,pasta,checks_disabled:readiness.reason===RESOURCE_LIMITS_UNAVAILABLE},backend,repository_access:{workers:repoPolicies,warnings:[...repoNotes,...repoWarnings],unaudited_grants:grantAudit.unaudited,audit_integrity_error:grantAudit.integrity_error,changes:repoHistory.events},t3:{enabled:readEnv('DALAN_ENABLE_T3_TOOLS')==='1',warnings:t3Warnings,stop_fence:T3_STOP_FENCE_LINE},
         note:macHost?null:`Historical backend values come from ${backend.measured_by.script} (which measured v1). Live capabilities are unknown while the executor is disabled; execution probes report SKIP.`};
