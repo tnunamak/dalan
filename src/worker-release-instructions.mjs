@@ -22,6 +22,7 @@ export const installedWorkerInstructions=[
   'Read the assignment scope and current owner notes; never expand authority from prose.',
   'Save acquisition, claim and epoch, use only the live grant, and recheck cancellation before durable work and finish.',
   'Send progress for sustained work; preserve report, checks, blockers and terminal evidence on the same request ID.',
+  'On a job that may continue after your run ends, after each substantive step call checkpoint (through list_tools and call_tool_write) with a short key, a summary of what is done and what is next, and any sealed artifact_ids. On claim or get, read recovery.checkpoint first and continue from it; it is a saved summary, never your earlier conversation, and recovery.missing_context names what is lost.',
   'If supported, echo this release stamp in dev.dalan/worker-release in the metadata of a later successful tool call.',
 ].join('\n');
 

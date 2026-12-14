@@ -89,6 +89,16 @@ try {
       },
       required: ['request_id', 'claim_id', 'question_id', 'text'],
     },
+    {
+      name: 'checkpoint',
+      properties: {
+        ...grant,
+        key: { type: 'string', minLength: 1, maxLength: 80, pattern: '^[A-Za-z0-9_-]{1,80}$' },
+        summary: { type: 'string', minLength: 1, maxLength: 2048 },
+        artifact_ids: { type: 'array', items: { type: 'string', maxLength: 8000 }, maxItems: 4 },
+      },
+      required: ['request_id', 'claim_id', 'key', 'summary'],
+    },
     { name: 'consume_answer', properties: question, required: ['request_id', 'claim_id', 'question_id'] },
     {
       name: 'finish_provider_refusal',

@@ -496,10 +496,10 @@ const toolRegistry=createToolRegistry({store,now:()=>store.nowMs(),handlers:{
     // The Store deduplicates question creation and answer consumption under the original grant.
     recoverPendingWrite:true,
     validateConfig(_config,{name}) {
-      if(!questionDefinitions.some(definition=>definition.name===name)) throw new RegistryError('invalid_tool','unknown worker question tool');
+      if(!registryWorkerDefinitions.some(definition=>definition.name===name)) throw new RegistryError('invalid_tool','unknown worker question tool');
     },
     async run({tool:name,args,context}) {
-      try { return await tool(name,args,context,undefined,undefined,null,questionDefinitions.find(definition=>definition.name===name)); }
+      try { return await tool(name,args,context,undefined,undefined,null,registryWorkerDefinitions.find(definition=>definition.name===name)); }
       catch(error) { throw assignmentRegistryRefusal(error); }
     },
     authorizeReplay({args,context}) {
@@ -760,6 +760,10 @@ const questionDefinitions = [
   { name:'ask_question',description:'Ask an identified question under the current grant. The owner answers this question explicitly; ordinary notes do not answer it. Consume its answer before reporting completed. Set purpose to human_decision (a choice only a human may make), authentication (a sign-in only a human can complete) or tool_permission (a permission only a human may grant) when only a human may answer; no model can answer such a question for them.',inputSchema:schema({request_id:string,claim_id:string,question_id:{type:'string',minLength:1,maxLength:128},text:{type:'string',minLength:1,maxLength:4096},purpose:{type:'string',enum:['clarification','human_decision','authentication','tool_permission']}},['request_id','claim_id','question_id','text']) },
   { name:'consume_answer',description:'Read and durably consume the identified question answer under its original current grant. Refuses unanswered or stale-epoch questions.',inputSchema:schema({request_id:string,claim_id:string,question_id:{type:'string',minLength:1,maxLength:128}},['request_id','claim_id','question_id']) },
 ];
+// Registry-only worker tool (like the question tools): a worker saves a named continuation checkpoint under its live grant.
+// A later grant at a new epoch reads it back as recovery.checkpoint. Admission checks keep using questionDefinitions only.
+const checkpointDefinition={name:'checkpoint',description:'Save a named checkpoint of this job under your live grant: a short summary of what is done and what is next, plus up to 4 sealed artifact_ids you uploaded. Call it after each substantive step. A later run of this job at a new epoch receives the latest one as recovery.checkpoint; it never receives your conversation. The same key with the same content is a no-op; the same key with different content is refused.',inputSchema:schema({request_id:string,claim_id:string,key:{type:'string',minLength:1,maxLength:80,pattern:'^[A-Za-z0-9_-]{1,80}$'},summary:{type:'string',minLength:1,maxLength:2048},artifact_ids:{type:'array',items:string,maxItems:4}},['request_id','claim_id','key','summary'])};
+const registryWorkerDefinitions=[...questionDefinitions,checkpointDefinition];
 const tools = [
   { name:'list_pending',description:'List up to 50 queued assignment IDs and titles.',inputSchema:schema({}) },
   { name:'claim',description:'Claim one immutable assignment and see available_checks before choosing run_check.check_id. lease_ms sets this grant’s duration, up to the owner-configured maximum. An exact live retry retains the grant and its stored duration.',inputSchema:schema({request_id:string,claimant:string,acquisition_id:{type:'string',minLength:1,maxLength:128,pattern:'^[A-Za-z0-9_-]+$'},lease_ms:{type:'integer',minimum:1,maximum:store.limits.leaseMs}},['request_id','claimant']) },
@@ -916,7 +920,7 @@ const scopedInputRegistration={
   inputSchema:schema({request_id:string,claim_id:string,offset:{type:'integer',minimum:0,maximum:SCOPED_SOURCE_MAX_BYTES},sha256:hashField},['request_id','claim_id']),
 };
 if(toolNames.has('list_tools')) {
-  const specs=[...questionDefinitions.map(definition=>({...definition,class:'write',handler:{kind:'worker_question'}})),refusalRegistration];
+  const specs=[...registryWorkerDefinitions.map(definition=>({...definition,class:'write',handler:{kind:'worker_question'}})),refusalRegistration];
   for(const name of [...toolRegistry.initializeWorkerTools(specs,workers.workers.keys()),...toolRegistry.initializeWorkerTools([scopedInputRegistration],[])])
     log({kind:'worker_tool_registration_conflict',tool:name});
 }
@@ -1696,7 +1700,7 @@ async function submitPolicy(body,req,dryRun) {
 
 let admittedInFlight=0;
 const restartQuiesceText='bridge_quiescing: bridge paused for a restart; retry after it reopens.';
-const drainingHeldTools=new Set(['progress','release','finish','ask_question','consume_answer','renew_claim']);
+const drainingHeldTools=new Set(['progress','release','finish','ask_question','consume_answer','checkpoint','renew_claim']);
 const quiesceProblem=()=>({code:'bridge_quiescing',error:restartQuiesceText,retryable:true});
 const quiesceRpcRefusal=()=>({content:[{type:'text',text:restartQuiesceText}],structuredContent:quiesceProblem(),isError:true});
 function assertNewWorkOpen() {
@@ -2011,7 +2015,8 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         const grant=store.db.prepare('SELECT * FROM claims WHERE request_id=?').get(requestId);
         if(!retry) phaseTrace.claimed({requestId,worker,subject,claimId:claimed.claim_id,handoff:String(a.acquisition_id??'').startsWith(HANDOFF_ACQUISITION_PREFIX),createdAt:store.db.prepare('SELECT created_at FROM assignments WHERE request_id=?').get(requestId)?.created_at});
         const {free_lanes,queued,reserved_request_id}=store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
-        return withAvailableChecks({...claimed,lease_ms:store.claimLeaseMs(grant),...runCapFields(grant),...(grant.run_timeout_ms==null?{}:{
+        const recovery=store.workerRecovery(requestId,claimed.claim_id,subject,worker,principal.builtin?(principal.connection_id??''):null);
+        return withAvailableChecks({...claimed,...(recovery?.checkpoint||recovery?.predecessor?{recovery}:{}),lease_ms:store.claimLeaseMs(grant),...runCapFields(grant),...(grant.run_timeout_ms==null?{}:{
           heartbeat_interval_ms:Math.max(1,Math.floor(store.claimLeaseMs(grant)/3)),
           run_deadline_at:new Date(Date.parse(grant.claimed_at)+grant.run_timeout_ms).toISOString()
         }),lease_expires_at:claimed.lease_expires_at??store.leaseExpiresAt(grant),queued_after_claim:queued,free_lanes,...store.nextQueued(free_lanes,requestId,worker,{reservedId:reserved_request_id??null}),guidance:`${claimed.guidance} ${store.claimHint(worker)===null?(batchClaimProfile?claimMoreGuidance:plainClaimGuidance(free_lanes,queued)):hintMoreGuidance(store.claimHint(worker))}`},true,worker,subject,workspaceAllowed);
@@ -2027,7 +2032,9 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       const row=store.get(requestId);
       if(row.status==='queued') store.requireRepositoryReady(row.assignment,worker);
       store.markNotesSeenByHolder(requestId,subject,worker,connectionId);
-      const recovery=store.workerRecovery(requestId,a.claim_id,subject,worker,connectionId);
+      // The stable get takes no claim_id: the holder's own active grant is the one recovery is projected for.
+      const recoveryClaim=a.claim_id??store.db.prepare("SELECT claim_id FROM claims WHERE request_id=? AND state='active'").get(requestId)?.claim_id;
+      const recovery=store.workerRecovery(requestId,recoveryClaim,subject,worker,connectionId);
       // A finish deferred by a running bridge check must be visible here too:
       // otherwise get shows only status claimed/report null forever and a
       // polling worker has no exit condition until lease expiry.
@@ -2056,6 +2063,14 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       const lease=!strictJob?store.workerGetLease(requestId,worker,subject,claimId,connectionId,touchedLease):{};
       if(beforeProgress&&lease.claim_lease?.lease_expires_at>store.leaseExpiresAt(beforeProgress))lease.claim_lease.renewed=true;
       return {...receipt,...lease,...repaired.marks};
+    }
+    case 'checkpoint': {
+      if(strictJob) throw new Error('checkpoint is not available for revisioned protocol jobs');
+      const requestId=id(a.request_id),claimId=id(a.claim_id,'claim_id');
+      const note='CHECKPOINT v1: '+JSON.stringify({key:a.key,summary:a.summary,artifact_ids:a.artifact_ids??[]});
+      const receipt=store.progress(requestId,claimId,note,subject,false,worker,null,undefined,connectionId);
+      notifyAttachedWaiter(requestId);
+      return receipt;
     }
     case 'release': {
       if(strictJob) throw new Error('release is not available for revisioned protocol jobs');

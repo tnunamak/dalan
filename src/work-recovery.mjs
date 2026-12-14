@@ -98,6 +98,8 @@ export function saveWorkCheckpoint(store,context,note) {
   return {recorded:true,checkpoint:{sequence:Number(saved.lastInsertRowid),accepted_at,epoch:claim.epoch},duplicate:false};
 }
 
+// Named once so a worker and a requester see the same list of what a fresh epoch lacks.
+export const missingContext=['native_conversation','tool_state','unsaved_progress'];
 const priorMaxBytes=8*1024;
 function priorWorkReference(store,work,grant) {
   const {db}=store;
@@ -171,6 +173,8 @@ export function projectWorkRecovery(store,work,grant=null) {
     prior_runtime_stop:'not_observed_by_bridge_lease',
     checkpoint:latest?{summary:latest.summary,accepted_at:latest.accepted_at,epoch:latest.epoch,sequence:latest.seq,
       evidence:'worker_report_accepted',artifacts}:null,
+    runtime_state:'not_resumed',
+    ...(latest?{missing_context:missingContext}:{}),
     context_availability:!grant?'current_claim_required':latest?'checkpoint_only_no_runtime_state':'no_accepted_checkpoint',
     questions:questionRows.map(({question_id,epoch,purpose})=>({question_id,purpose,epoch,
       state:epoch===grant.epoch?'open':'requires_new_question'}))};
