@@ -2401,7 +2401,8 @@ export class Store {
     return !(this.nowMs()<Date.parse(row.run_cap_deadline_at));
   }
   requireOpenWorkerRunCap(cap) {
-    if(this.workerRunCapEnded(cap))throw new Error('run_cap_ended: this acquisition has ended; use a fresh acquisition_id in a new run');
+    if(this.workerRunCapEnded(cap))
+      throw Object.assign(new Error('run_cap_ended: this acquisition has ended; use a fresh acquisition_id in a new run'),{code:'run_cap_ended'});
   }
   setClaimDeadlineInTransaction(id,leaseMs,runTimeoutMs=null,handoffStartMs=null,runCap=null) {
     const claim=this.db.prepare('SELECT claim_id,epoch,last_claim_activity_at,claimed_at FROM claims WHERE request_id=?').get(id);
@@ -4069,8 +4070,14 @@ export class Store {
           for(const [slot,id] of plan.ids.entries()) {
             const livePlan=this.batchPlan(key);
             if(livePlan.settlement.sealed) break;
-            if(!this.matchesBatchQueueEntry(livePlan,slot,id)) {
-              refused.set(slot,'queue_entry_changed');
+            // A preceding slot may have waited in preflight. Do not start
+            // another one once the original run elapsed or local room changed.
+            const preparationRefusal=this.workerRunCapEnded(runCap)?'run_cap_ended':
+              !this.matchesBatchQueueEntry(livePlan,slot,id)?'queue_entry_changed':
+              this.ordinaryUnstartedClaimRoom(subject,worker,id)===0?'unstarted_claim_limit':
+              this.workerClaimSlotRefusal(worker,id)?'capacity_unavailable':null;
+            if(preparationRefusal) {
+              refused.set(slot,preparationRefusal);
               continue;
             }
             try {
@@ -4081,7 +4088,9 @@ export class Store {
                 continue;
               }
             } catch(error) {
-              if(error?.code==='unstarted_claim_limit'||error?.code==='queue_entry_changed') refused.set(slot,error.code);
+              if(['unstarted_claim_limit','queue_entry_changed','run_cap_ended'].includes(error?.code))
+                refused.set(slot,error.code);
+              if(error?.code==='capacity_full'||error?.message==='capacity_full') refused.set(slot,'capacity_unavailable');
             }
             // If a grant committed before the reply failed, preserve the issued prefix.
             // A refusal before commit affects only this slot, not the remaining planned jobs.
@@ -4683,21 +4692,27 @@ export class Store {
       free<lanesFree?`${lanesFree} ${lanesFree===1?'lane':'lanes'} free, ${next.length} suggested`:`${free} ${free===1?'lane':'lanes'} free`;
     return {next_queued:next,next_action:`${all.length} queued and ${lanes}: claim ${next.map(x=>x.request_id).join(', ')} now (oldest first)`};
   }
+  // Advisory preparation and authoritative admission use the same worker/filler limits.
+  workerClaimSlotRefusal(worker,id) {
+    const max=this.workerMaxClaims(worker);
+    if(max!==null) {
+      const reserved=this.admissionReservation(worker);
+      const held=reserved&&reserved.request_id!==id?1:0;
+      const occupied=this.liveWorkerClaims(worker,id);
+      if(occupied+held>=max) return {error:'capacity_full',worker,
+        message:occupied>=max?`Worker ${worker} already holds its ${max} live claims`:`Worker ${worker} has a lane reserved for another request`};
+    }
+    if((this.limits?.workerCallerReserve?.[worker]??0)>0&&this.activeCallerReserve(worker)>0&&
+      this.db.prepare("SELECT reserve_hold FROM assignments WHERE request_id=? AND status='queued'").get(id)?.reserve_hold!==1&&this.fillerRoom(worker,id)<=0)
+      return {error:'capacity_full',message:'No background lane is available because of the caller reserve.',worker};
+    return null;
+  }
   // Every inactive-to-live transition must enforce the same worker cap.
   // An exact retry of an already live grant never reaches this gate.
   assertWorkerClaimSlot(worker,id) {
     if(!this.db.isTransaction)protocolError('transaction_required');
-    const max=this.workerMaxClaims(worker);
-    const reserved=this.admissionReservation(worker);
-    const held=reserved&&reserved.request_id!==id?1:0;
-    if(max!==null) {
-      const occupied=this.liveWorkerClaims(worker,id);
-      if(occupied+held>=max) throw new Error(JSON.stringify({error:'capacity_full',worker,
-        message:occupied>=max?`Worker ${worker} already holds its ${max} live claims`:`Worker ${worker} has a lane reserved for another request`}));
-    }
-    if((this.limits?.workerCallerReserve?.[worker]??0)>0&&this.activeCallerReserve(worker)>0&&
-      this.db.prepare("SELECT reserve_hold FROM assignments WHERE request_id=? AND status='queued'").get(id)?.reserve_hold!==1&&this.fillerRoom(worker,id)<=0)
-      throw new Error(JSON.stringify({error:'capacity_full',message:'No background lane is available because of the caller reserve.',worker}));
+    const refusal=this.workerClaimSlotRefusal(worker,id);
+    if(refusal)throw Object.assign(new Error(JSON.stringify(refusal)),{code:'capacity_full'});
   }
   callerCapacity(worker,limits=this.limits,capacity=this.capacity) {
     return Math.min(limits.laneCapacity??6,capacity,this.workerMaxClaims(worker,limits)??Infinity);

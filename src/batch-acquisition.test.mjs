@@ -454,3 +454,81 @@ test('StreamingBatchPreviewKeepsApprovedReservationPriorityAndWorkerScope',t=>{
   assert.deepEqual(calls,[[reserved,worker],[normal,worker]]);
   assert.equal(store.batchClaimRoom(subject,worker,6,6).reservedId,reserved);
 });
+
+function freshPrepFixture(t,ids,limits={}) {
+  let now=start;
+  const store=new Store(':memory:',{now:()=>now});
+  store.limits={...store.limits,...limits};
+  t.after(()=>store.db.close());
+  for(const request_id of ids) store.submit({
+    schema_version:1,request_id,brief:'Bounded ordinary preparation fixture.',inputs:[],
+    expected_output:'Result',execution_scope:'read-only',
+  },{mode:'none'},null,'owner');
+  const grant=(id,key,mode,cap)=>store.claim(id,claimant,subject,8,null,worker,key,
+    options.leaseMs,undefined,null,mode,null,null,cap);
+  return {store,grant,at:ms=>{now=start+ms;}};
+}
+
+test('OrdinaryBatchStopsFreshPreparationAtItsOriginalRunDeadline',async t=>{
+  const ids=['prep_run_first','prep_run_late','prep_run_unopened'],cap=60_000;
+  const {store,grant,at}=freshPrepFixture(t,ids,{workerRunCapMs:{[worker]:cap}});
+  const prepared=[];
+  const batch={...options,next:3,available:3,acquisitionId:'prep-run-original'};
+  const reply=await store.claimBatch(batch,(id,key,mode,runCap)=>{
+    prepared.push(id);
+    if(id===ids[1])at(cap);
+    return grant(id,key,mode,runCap);
+  });
+  assert.deepEqual(prepared,ids.slice(0,2),'a later slot must not prepare beyond the original run deadline');
+  assert.deepEqual(reply.claims,[],'expired historical receipts do not reissue live grants');
+  assert.equal(reply.acquisition_receipt.slots[0].status,'granted');
+  assert.equal(reply.acquisition_receipt.slots[0].run_cap_deadline_at,new Date(start+cap).toISOString());
+  assert.deepEqual(reply.acquisition_receipt.slots.slice(1),
+    [noGrant(1,'run_cap_ended',ids[1]),noGrant(2,'run_cap_ended',ids[2])]);
+  assert.deepEqual((await store.claimBatch(batch,impossible)).acquisition_receipt,reply.acquisition_receipt);
+  assert.equal(store.get(ids[2]).status,'queued');
+});
+
+test('OrdinaryBatchRechecksAdmissionBeforeOpeningLaterPreparation',async t=>{
+  for(const [description,limits,reason] of [
+    ['startup allowance',{maxUnstartedClaims:2},'unstarted_claim_limit'],
+    ['worker-wide allowance',{workerMaxClaims:{[worker]:2}},'capacity_unavailable'],
+  ]) {
+    await t.test(description,async t=>{
+      const ids=['prep_credit_first','prep_credit_pending','prep_credit_intervening'];
+      const {store,grant}=freshPrepFixture(t,ids,limits);
+      const prepared=[];
+      let intervening;
+      const batch={...options,acquisitionId:'prep-credit-original'};
+      const reply=await store.claimBatch(batch,(id,key,mode,runCap)=>{
+        prepared.push(id);
+        const current=grant(id,key,mode,runCap);
+        if(id===ids[0])intervening=grant(ids[2],'prep-credit-elsewhere',undefined,null);
+        return current;
+      });
+      assert.deepEqual(reply.claims.map(grant=>grant.request_id),[ids[0]]);
+      assert.deepEqual(prepared,[ids[0]],'do not prepare a later job after live admission room was consumed');
+      assert.deepEqual(reply.acquisition_receipt.slots[1],noGrant(1,reason,ids[1]));
+      assert.equal(store.get(ids[1]).status,'queued');
+      store.releaseWorkerClaim(ids[2],intervening.claim_id,intervening.epoch,undefined,{subject,worker});
+      const fresh=await store.claimBatch({...batch,next:1,acquisitionId:'prep-credit-fresh'},grant);
+      assert.equal(fresh.claims[0].request_id,ids[1]);
+    });
+  }
+});
+
+test('OrdinaryBatchReportsAWorkerCapCollisionAtCommit',async t=>{
+  const candidate='prep_commit_candidate',intervening='prep_commit_intervening';
+  const {store,grant}=freshPrepFixture(t,[candidate,intervening],{workerMaxClaims:{[worker]:1}});
+  let prepares=0;
+  const result=await store.claimBatch({...options,next:1,available:1,acquisitionId:'prep-worker-commit-race'},
+    (id,key,mode,runCap)=>{
+      prepares++;
+      assert.equal(grant(intervening,'prep-worker-commit-other',undefined,null).request_id,intervening);
+      return grant(id,key,mode,runCap);
+    });
+  assert.equal(prepares,1,'local room was known before preparation');
+  assert.deepEqual(result.claims,[]);
+  assert.deepEqual(result.acquisition_receipt.slots,[noGrant(0,'capacity_unavailable',candidate)]);
+  assert.equal(store.get(candidate).status,'queued');
+});

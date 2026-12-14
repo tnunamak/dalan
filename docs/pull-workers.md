@@ -43,6 +43,8 @@ A batch slot applies to the queue entry it actually selected. If the job leaves 
 
 For ordinary batch claims the bridge stops checking candidates once it has enough ready rows for that batch, in the same reservation and queue order. An ineligible head does not stop the search, and a no-work receipt means the relevant ready search ran out of rows. This does not promise a queue-wide scan cost or a timed fairness bound.
 
+Before starting each later slot, the bridge rechecks the original worker-run deadline and current admission room. An expired deadline or a filled allowance can end that slot without starting its preflight. Already-issued receipts stay as recorded; an expired grant is not returned as live.
+
 Bridge-selected batches and automatic handoffs do not mark an earlier job as skipped by the worker. An explicit claim for a later job can still count as a pass-over under legacy queue rules.
 
 When that ceiling is on, free lanes and claimable lanes can differ: the worker may have room for running jobs but have no allowance to take another job before starting one it already holds. The batch offer reports `unstarted_claim_limit` when that is the blocker. A queue read or progress note alone does not open startup room. An existing grant and its exact replay are still usable.
