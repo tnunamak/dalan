@@ -59,7 +59,8 @@ function ownerClient(manifest) {
   const cli = args => {
     const result = spawnSync(process.execPath, [path.join(REPO, 'bin/dalan.mjs'), ...args], {
       cwd: REPO,
-      env: { HOME: manifest.home, PATH: process.env.PATH ?? '', NODE_ENV: 'test', DOT_BRIDGE_TEST_OAUTH: '1' },
+      // The dry run stands in for the owner at a terminal, as the other approval tests do; the README's live trial uses a real one.
+      env: { HOME: manifest.home, PATH: process.env.PATH ?? '', NODE_ENV: 'test', DOT_BRIDGE_TEST_OAUTH: '1', DALAN_HUMAN_SEAM: 'parent' },
       encoding: 'utf8',
       timeout: 15_000,
       maxBuffer: 128 * 1024,
