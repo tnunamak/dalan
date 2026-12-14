@@ -1475,6 +1475,14 @@ export class Store {
           this.db.exec("ALTER TABLE worker_runs ADD COLUMN kind TEXT CHECK(kind IN ('check','source_validation'))");
         if(!this.db.prepare("SELECT 1 FROM pragma_table_info('relationships') WHERE name='publish_grant'").get()) this.db.exec('ALTER TABLE relationships ADD COLUMN publish_grant TEXT');
       }
+      // Ordinary owner answer receipts carry digests only and have no delivery obligation.
+      // Older readers ignore this additive table; no schema-version bump is needed.
+      this.db.exec(`CREATE TABLE IF NOT EXISTS ordinary_question_answer_receipts(
+        request_id TEXT NOT NULL REFERENCES assignments(request_id) ON DELETE CASCADE,
+        question_id TEXT NOT NULL, key_digest TEXT NOT NULL, body_digest TEXT NOT NULL,
+        disposition TEXT NOT NULL CHECK(disposition IN ('answered','stale','conflict')), at TEXT NOT NULL,
+        PRIMARY KEY(request_id,question_id,key_digest,body_digest)
+      );`);
       this.db.exec(`CREATE TABLE IF NOT EXISTS scoped_input_receipts(
         request_id TEXT NOT NULL REFERENCES assignments(request_id) ON DELETE CASCADE,
         epoch INTEGER NOT NULL, sha256 TEXT NOT NULL, worker TEXT NOT NULL, metadata TEXT NOT NULL,
@@ -3899,6 +3907,15 @@ export class Store {
   }
   // A clarification row keeps the shape it had before purposes existed; a row with another purpose shows it.
   questions(id) { this.assertProtocolAvailable(id);return this.db.prepare('SELECT q.*, d.decided_at AS declined_at FROM job_questions q LEFT JOIN continuing_question_declines d USING(request_id,question_id) WHERE q.request_id=? ORDER BY q.rowid').all(id).map(({purpose,declined_at,...row})=>({...row,...(purpose==='clarification'?{}:{purpose}),...(declined_at?{disposition:'declined',decided_at:declined_at}:{})})); }
+  ownerQuestions(id) {
+    const questions=this.questions(id);
+    const latest=this.db.prepare(`SELECT disposition,at FROM ordinary_question_answer_receipts
+      WHERE request_id=? AND question_id=? ORDER BY rowid DESC LIMIT 1`);
+    return questions.map(question=>{
+      const answer_receipt=latest.get(id,question.question_id);
+      return answer_receipt?{...question,answer_receipt:{...answer_receipt}}:question;
+    });
+  }
   continuingQuestions(id,ownerToken) {
     this.owner(id,ownerToken);
     const claim=this.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id);
@@ -3950,7 +3967,49 @@ export class Store {
     }
   }
   answerQuestion(id,questionId,text,ctx=null,ownerToken=null) {
-    return this.isProtocolJob(id)?answerProtocolQuestion(this,id,questionId,text,ownerToken,ctx):this.transaction(()=>this.answerQuestionInTransaction(id,questionId,text,true));
+    if(this.isProtocolJob(id)) return answerProtocolQuestion(this,id,questionId,text,ownerToken,ctx);
+    // The HTTP owner boundary supplies the command envelope (possibly without a key). Retain the
+    // unwrapped Store primitive for internal callers that ask for its existing exception behavior.
+    if(ctx===null) return this.transaction(()=>this.answerQuestionInTransaction(id,questionId,text,true));
+    return this.transaction(()=>this.answerOrdinaryWithReceipt(id,questionId,text,ctx.key));
+  }
+  answerOrdinaryWithReceipt(id,questionId,text,key) {
+    if(!this.db.isTransaction)protocolError('transaction_required');
+    validateQuestion(questionId,text);
+    const keyed=key!==undefined&&key!==null;
+    if(keyed&&(typeof key!=='string'||key.length<1||key.length>512))throw new Error('invalid command_key');
+    const assignment=this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id);
+    if(!assignment)throw new Error('assignment not found');
+    const question=this.db.prepare('SELECT * FROM job_questions WHERE request_id=? AND question_id=?').get(id,questionId);
+    if(!question)throw questionError('NO_QUESTION','question does not exist');
+    const bodyDigest=hash(text);
+    // Unkeyed old clients can repeat an identical body. They cannot collide with any explicit key.
+    const keyDigest=hash(JSON.stringify(keyed?['ordinary-answer-key',key]:['ordinary-answer-unkeyed',bodyDigest]));
+    const values=[id,questionId,keyDigest,bodyDigest];
+    const reply=disposition=>({request_id:id,question_id:questionId,...(disposition==='answered'?{answered:true}:{disposition})});
+    const exact=this.db.prepare(`SELECT disposition FROM ordinary_question_answer_receipts
+      WHERE request_id=? AND question_id=? AND key_digest=? AND body_digest=?`).get(...values);
+    if(exact)return reply(exact.disposition);
+    const record=disposition=>{
+      this.db.prepare(`INSERT INTO ordinary_question_answer_receipts
+        (request_id,question_id,key_digest,body_digest,disposition,at) VALUES(?,?,?,?,?,?)`).run(...values,disposition,this.stamp());
+      return reply(disposition);
+    };
+    // An altered replay cannot update the prior receipt or become a new answer, even after grant loss.
+    if(keyed&&this.db.prepare(`SELECT 1 FROM ordinary_question_answer_receipts
+      WHERE request_id=? AND question_id=? AND key_digest=? LIMIT 1`).get(id,questionId,keyDigest))return record('conflict');
+    const declined=this.db.prepare('SELECT 1 FROM continuing_question_declines WHERE request_id=? AND question_id=?').get(id,questionId);
+    if(declined)throw questionError('ALREADY_ANSWERED','question was declined');
+    if(question.answered_at!==null) {
+      // Existing no-key callers may confirm an exact legacy answer even when the grant is gone.
+      if(!keyed&&question.answer===text)return reply('answered');
+      throw questionError('ALREADY_ANSWERED','question already has an answer');
+    }
+    const claim=this.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id);
+    if(assignment.status!=='claimed'||claim?.state!=='active'||claim.claim_id!==question.claim_id||
+      claim.epoch!==question.epoch||this.leaseExpired(claim))return record('stale');
+    this.answerQuestionInTransaction(id,questionId,text);
+    return record('answered');
   }
   answerQuestionInTransaction(id,questionId,text,allowExactReplay=false) {
     if(!this.db.isTransaction)protocolError('transaction_required');
