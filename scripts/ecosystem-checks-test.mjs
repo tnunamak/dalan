@@ -1,0 +1,78 @@
+#!/usr/bin/env node
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { defaultOwnerCheck } from '../src/ecosystem-checks.mjs';
+import { normalizeOwnerCheck } from '../src/projects.mjs';
+
+const root = fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), 'dalan-eco-'));
+let n = 0;
+const fixture = files => {
+  const dir = path.join(root, `f${n++}`); fs.mkdirSync(dir);
+  for (const [name, body] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(dir, name)), { recursive: true });
+    if (body !== null) fs.writeFileSync(path.join(dir, name), body);
+  }
+  return dir;
+};
+const detect = files => defaultOwnerCheck(fixture(files));
+
+try {
+  let c = detect({ 'pyproject.toml': '[project]\nname="x"\n', 'uv.lock': '' });
+  assert.deepEqual([c.ecosystem, c.argv, c.setup], ['python-uv', ['uv', 'run', '--offline', '--frozen', 'pytest', '-q'], { argv: ['uv', 'sync', '--frozen'], inputs: ['pyproject.toml', 'uv.lock'] }]);
+
+  c = detect({ 'pyproject.toml': '[project]\nname="x"\n', 'requirements.txt': 'pytest\n', 'requirements-dev.txt': 'ruff\n' });
+  assert.equal(c.ecosystem, 'python');
+  assert.deepEqual(c.argv, ['/cache/venv/bin/python', '-m', 'pytest', '-q']);
+  assert.deepEqual(c.setup.argv, ['/usr/bin/sh', '-c', 'python3 -m venv /cache/venv && /cache/venv/bin/pip install -r requirements.txt -r requirements-dev.txt && /cache/venv/bin/pip install -e .']);
+  assert.deepEqual(c.setup.inputs, ['requirements.txt', 'requirements-dev.txt', 'pyproject.toml']);
+
+  c = detect({ 'requirements.txt': 'pytest\n' });
+  assert.equal(c.setup.argv[2], 'python3 -m venv /cache/venv && /cache/venv/bin/pip install -r requirements.txt', 'no -e . without a project');
+  c = detect({ 'pyproject.toml': '[tool.pytest.ini_options]\n' });
+  assert.match(c.setup.argv[2], /pip install pytest$/, 'a tool-only pyproject installs pytest');
+
+  c = detect({ 'Cargo.toml': '', 'Cargo.lock': '' });
+  assert.deepEqual([c.argv, c.setup.argv, c.inputs], [['cargo', 'test', '--offline'], ['cargo', 'fetch', '--locked'], ['Cargo.toml', 'Cargo.lock']]);
+  assert.deepEqual(detect({ 'Cargo.toml': '' }).setup.argv, ['cargo', 'fetch']);
+
+  c = detect({ 'go.mod': '', 'go.sum': '' });
+  assert.deepEqual([c.argv, c.setup, c.inputs], [['go', 'test', './...'], null, ['go.mod', 'go.sum']]);
+
+  c = detect({ 'pom.xml': '' });
+  assert.deepEqual([c.argv, c.setup.argv], [['mvn', '-B', '-o', 'test'], ['mvn', '-B', 'dependency:go-offline']]);
+
+  c = detect({ 'build.gradle.kts': '', gradlew: '', 'gradle/wrapper/gradle-wrapper.properties': '' });
+  assert.deepEqual([c.argv, c.setup.argv], [['./gradlew', '--no-daemon', '--offline', 'test'], ['./gradlew', '--no-daemon', 'dependencies']]);
+  assert.ok(c.inputs.includes('gradle/wrapper/gradle-wrapper.properties'));
+  assert.equal(detect({ 'build.gradle': '' }), null, 'gradle without gradlew is not detected');
+
+  c = detect({ 'Gemfile.lock': '', Gemfile: '', Rakefile: 'Rake::TestTask.new do |t|\nend\n' });
+  assert.deepEqual([c.argv, c.setup.argv], [['bundle', 'exec', 'rake', 'test'], ['bundle', 'install']]);
+  assert.deepEqual(detect({ 'Gemfile.lock': '', 'spec/a_spec.rb': '' }).argv, ['bundle', 'exec', 'rspec']);
+  assert.equal(detect({ 'Gemfile.lock': '' }), null, 'no test task and no spec/: no guess');
+
+  c = detect({ 'App.sln': '', 'global.json': '' });
+  assert.deepEqual([c.argv, c.setup.argv, c.inputs], [['dotnet', 'test', '--no-restore'], ['dotnet', 'restore'], ['App.sln', 'global.json']]);
+
+  c = detect({ 'package.json': JSON.stringify({ scripts: { test: 'node --test' } }), 'package-lock.json': '{}' });
+  assert.equal(c.ecosystem, 'node');
+  assert.equal(c.setup, null);
+  assert.deepEqual(c.argv, ['/runtime/node', '/runtime/npm/bin/npm-cli.js', 'test']);
+  assert.ok(c.install_argv.includes('ci'));
+
+  c = detect({ Makefile: 'build:\n\ttrue\ntest:\n\ttrue\n' });
+  assert.deepEqual([c.ecosystem, c.argv, c.setup], ['make', ['make', 'test'], null]);
+
+  assert.equal(detect({ 'README.md': 'x' }), null);
+  assert.equal(detect({ 'package.json': '{}' }), null, 'package.json without a test script and nothing else');
+
+  // Every detected setup passes the same normalizer the bridge applies to owner checks.
+  for (const files of [{ 'uv.lock': '', 'pyproject.toml': '' }, { 'requirements.txt': '' }, { 'Cargo.toml': '' }, { 'pom.xml': '' }, { 'App.csproj': '' }]) {
+    const found = detect(files);
+    const spec = normalizeOwnerCheck({ argv: found.argv, setup: found.setup }, 'default');
+    assert.deepEqual(spec.setup, found.setup);
+  }
+  console.log('ecosystem-checks: ok');
+} finally { fs.rmSync(root, { recursive: true, force: true }); }

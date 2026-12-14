@@ -25,7 +25,7 @@ import { serviceHomeFor, readDefaultHome, recordDefaultHome, forgetDefaultHome, 
 import { launchdLabels, launchAgentsDir, servicePlist, updatePlist, preflightAgentFile, preflightAgentPreview, writeAgentFile, writeAgentPreviewFile, loadAgent, unloadAgent, removeAgents, lintPlist, isLoaded } from './service-launchd.mjs';
 
 const REPO = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
-const SAFE_PATH = /^[A-Za-z0-9_@+=:,./-]+$/;
+export const SAFE_PATH = /^[A-Za-z0-9_@+=:,./-]+$/;
 const DEFAULT_INSTALL_PORT = 8789;
 const fail = message => { throw new Error(message); };
 
@@ -175,7 +175,7 @@ function firstFreePort(start) {
   });
 }
 
-function unitName(home) { return `dalan-${createHash('sha256').update(home).digest('hex').slice(0, 10)}`; }
+export function unitName(home) { return `dalan-${createHash('sha256').update(home).digest('hex').slice(0, 10)}`; }
 
 function unitFiles(o, { home, repo = REPO, node = nodePath(process.execPath), proxy = null, recover = true } = {}) {
   const name = unitName(home);
