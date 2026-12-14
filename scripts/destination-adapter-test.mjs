@@ -266,7 +266,7 @@ await row('a typed inspect timeout retries once; a persistent timeout never supp
   await assert.rejects(failed.validate({threadId:thread}),/fixture inspect refusal/);
 });
 
-// argv: exact t3code argv, blocker steers, others queue.
+// argv: exact T3 command argv, blocker steers, others queue.
 for(const kind of ['t3','blocker','watch']) assert.deepEqual(createT3Destination({store:{}}).argv(items[kind],baseRow()),['threads','send','--thread',thread,'--stdin','--if-busy','steer']);
 assert.deepEqual(createT3Destination({store:{}}).argv(items.t3,baseRow()),sendArgs(thread,'t3'));
 
@@ -491,7 +491,7 @@ await row('delivered + crash hook → exit(72); non-delivered + crash hook → n
   assert.deepEqual((await run({crash:true,inspect:[{state:'stopped'}]})).seen.exits,[]);
   assert.deepEqual((await run({crash:true,send:async()=>{ throw new Error('boom'); }})).seen.exits,[]);
 });
-const authError=()=>{ throw new Error('t3code exit 1: Invalid session credential'); };
+const authError=()=>{ throw new Error('T3 command exit 1: Invalid session credential'); };
 await row('pre-accept auth rejection below max → pending, will retry',async()=>{
   const {result}=await run({send:authError,attempts:0});
   assert.deepEqual(result,{state:'pending',reason:'pre-accept auth rejection (attempt 1/8), will retry',sendStarted:true});
@@ -503,7 +503,7 @@ await row('pre-accept auth rejection at max → uncertain, persisted',async()=>{
   assert.equal((await run({send:authError,attempts:9})).result.reason,'pre-accept auth rejection persisted for 10 attempts');
 });
 await row('other send error → uncertain with a safe reason',async()=>{
-  const {result,seen}=await run({send:async()=>{ throw new Error('t3code timeout after 15000ms'); }});
+  const {result,seen}=await run({send:async()=>{ throw new Error('T3 command timeout after 15000ms'); }});
   assert.deepEqual(result,{state:'uncertain',reason:'T3 send unconfirmed',sendStarted:true}); assert.deepEqual(seen.logs,[]);
 });
 await row('inspect throws → pending, delivery_error log, never sends',async()=>{

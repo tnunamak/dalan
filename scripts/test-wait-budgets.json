@@ -136,6 +136,7 @@
   "scripts/submit-command-key-test.mjs": [2,15],
   "scripts/submit-delivery-e2e.mjs": [3,800],
   "scripts/t3-absent-e2e.mjs": [2,550],
+  "scripts/t3-deliver-production-path-e2e.mjs": [1,50],
   "scripts/t3-job-scope-e2e.mjs": [3,90],
   "scripts/t3-process-bound-test.mjs": [2,1600],
   "scripts/t3-scope-e2e.mjs": [1,50],

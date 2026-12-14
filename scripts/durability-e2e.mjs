@@ -16,7 +16,7 @@ import { portFromListeningBanner } from '../src/test-support/port.mjs';
 const repo=resolve(new URL('..',import.meta.url).pathname),home=await mkdtemp(join(tmpdir(),'dalan-bridge-durability-'));
 let port=null;
 const thread='00000000-0000-4000-8000-000000000001';
-const env={...process.env,HOME:home, DALAN_LEGACY_PROFILE: '1',DOT_BRIDGE_PORT:'0',DOT_BRIDGE_ALLOW_PRIVATE_WEBHOOKS:'1',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_T3_AUTH_RETRY_MAX:'3',PATH:`${join(home,'bin')}:${process.env.PATH}`};
+const env={...process.env,HOME:home, DALAN_LEGACY_PROFILE: '1',DOT_BRIDGE_PORT:'0',DOT_BRIDGE_ALLOW_PRIVATE_WEBHOOKS:'1',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_T3_AUTH_RETRY_MAX:'3',PATH:`${join(home,'bin')}:${process.env.PATH}`,NODE_ENV:'test',DALAN_T3CODE_BIN:join(home,'bin','t3code')};
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 const assert=(ok,message)=>{if(!ok) throw new Error(message);};
 const log=message=>console.log(`PASS ${message}`);

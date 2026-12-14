@@ -26,8 +26,8 @@ const repo = path.resolve(new URL('..', import.meta.url).pathname);
 const tempRoot = process.env.DOT_BRIDGE_TEST_TMP ?? path.join(os.homedir(), '.tmp');
 fs.mkdirSync(tempRoot, { recursive: true });
 const root = fs.mkdtempSync(path.join(tempRoot, 'dbas-'));
-// Startup refuses a worker with the t3 capability when t3code is not on PATH (intended). This suite never calls t3code, so
-// a stub on PATH keeps it hermetic whether or not the host (or a sandbox) has the real binary.
+// Startup refuses a worker with the t3 capability when no T3 command resolves (intended). This suite never calls T3, so
+// a fixture override (DALAN_T3CODE_BIN, test mode) keeps it hermetic whether or not the host has T3.
 const stubBin = path.join(root, 'stub-bin');
 fs.mkdirSync(stubBin, { recursive: true });
 fs.writeFileSync(path.join(stubBin, 't3code'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
@@ -117,7 +117,7 @@ class Bridge {
     this.rawWorkers = rawWorkers ?? JSON.stringify({ workers });
     this.authMode = authMode;
   }
-  get env() { const e = { ...process.env, PATH: `${stubBin}${path.delimiter}${process.env.PATH ?? ''}`, HOME: this.home, DOT_BRIDGE_PORT: String(this.port), DOT_BRIDGE_AUTH_MODE: this.authMode, DOT_BRIDGE_TEST_OAUTH: '1', DOT_BRIDGE_ALLOW_PRIVATE_WEBHOOKS: '1', NODE_ENV: 'test' }; if (this.noTestFlag) delete e.DOT_BRIDGE_TEST_OAUTH; return e; }
+  get env() { const e = { ...process.env, PATH: `${stubBin}${path.delimiter}${process.env.PATH ?? ''}`, HOME: this.home, DOT_BRIDGE_PORT: String(this.port), DOT_BRIDGE_AUTH_MODE: this.authMode, DOT_BRIDGE_TEST_OAUTH: '1', DOT_BRIDGE_ALLOW_PRIVATE_WEBHOOKS: '1', NODE_ENV: 'test', DALAN_T3CODE_BIN: path.join(stubBin, 't3code'), T3CODE_HOME: path.join(this.home, '.t3-unused') }; if (this.noTestFlag) delete e.DOT_BRIDGE_TEST_OAUTH; return e; }
   async init() {
     this.port = await freePort();
     this.pub = `http://127.0.0.1:${this.port}`;

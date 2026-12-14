@@ -36,7 +36,8 @@ const env = { ...process.env, HOME: home, DALAN_LEGACY_PROFILE: '1', DOT_BRIDGE_
   DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1', DOT_BRIDGE_BIND_HOST: '127.0.0.1', DOT_BRIDGE_ALLOW_PRIVATE_WEBHOOKS: '1',
   DOT_BRIDGE_ENABLE_WORKSPACE: '0', DOT_BRIDGE_T3_DRY_RUN: '1',
   DOT_BRIDGE_CRASH_AT: '', DOT_BRIDGE_CRASH_REQUEST_ID: '',
-  PATH: join(home, 'bin') + ':' + process.env.PATH };
+  PATH: join(home, 'bin') + ':' + process.env.PATH,
+  NODE_ENV: 'test', DALAN_T3CODE_BIN: join(home, 'bin/t3code'), T3CODE_HOME: join(home, '.t3-unused') };
 
 async function stop(signal = 'SIGKILL') {
   const child = service;

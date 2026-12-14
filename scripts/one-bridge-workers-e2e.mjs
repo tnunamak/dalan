@@ -87,6 +87,8 @@ const serverEnv = {
   DALAN_WORKSPACE_ROOT: path.join(home, 'workspace'),
   DALAN_GOZAR_SERVICE: '1',
   NODE_ENV: 'test',
+  DALAN_T3CODE_BIN: path.join(stubBin, 't3code'),
+  T3CODE_HOME: path.join(home, '.t3-unused'),
 };
 
 async function waitForReady() {

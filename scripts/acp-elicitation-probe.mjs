@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // P5: the real T3 runtime projects facade elicitation into a pending user_input.
-// Requires t3 and t3code on PATH (or T3_PROBE_BIN and T3_PROBE_CLI).
+// Requires t3 and the old @bvdm/t3code-cli 0.3.0 (T3_PROBE_CLI), which T3's desktop install replaced; out of date until ported.
 import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
 import { realpath, mkdir, writeFile } from 'node:fs/promises';
@@ -10,7 +10,8 @@ import net from 'node:net';
 import { randomUUID } from 'node:crypto';
 import { fixture, waitFor } from './acp-probe-fixture.mjs';
 const t3 = process.env.T3_PROBE_BIN || 't3';
-const cli = process.env.T3_PROBE_CLI || execFileSync('which', ['t3code'], { encoding: 'utf8' }).trim();
+if (!process.env.T3_PROBE_CLI) { console.error('acp-elicitation-probe: set T3_PROBE_CLI to an @bvdm/t3code-cli 0.3.0 install; `t3code` on PATH is now the desktop app.'); process.exit(2); }
+const cli = process.env.T3_PROBE_CLI;
 const { T3Api } = await import(pathToFileURL(join(dirname(await realpath(cli)), 'api.js')));
 await fixture(async f => {
   const t3Home = join(f.home, 't3'); await mkdir(t3Home);

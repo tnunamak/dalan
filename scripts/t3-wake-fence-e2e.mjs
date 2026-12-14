@@ -29,6 +29,7 @@ const env = {
   ...process.env, HOME: home, DALAN_LEGACY_PROFILE: '1', DALAN_CATALOG_PROFILE: 'questions-v1',
   DOT_BRIDGE_PORT: String(port), DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1', DOT_BRIDGE_BIND_HOST: '127.0.0.1',
   DOT_BRIDGE_T3_AUTH_RETRY_MAX: '3', DALAN_T3_HELD_RECHECK_MS: '300', PATH: `${join(home, 'bin')}:${process.env.PATH}`,
+  NODE_ENV: 'test', DALAN_T3CODE_BIN: join(home, 'bin', 't3code'),
 };
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const assert = (ok, message) => { if (!ok) throw new Error(message); };

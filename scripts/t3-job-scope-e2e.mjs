@@ -45,7 +45,7 @@ process.stdin.on('end', () => {
   console.log(JSON.stringify({ok:true,data}));
 });
 `, {mode: 0o755});
-const env = {...process.env,DALAN_ENABLE_T3_TOOLS:'1', HOME: home, DALAN_LEGACY_PROFILE: '1', NODE_ENV: 'test', DOT_BRIDGE_TEST_OAUTH: '1', DOT_BRIDGE_AUTH_MODE: 'oauth', DOT_BRIDGE_PORT: '0', DOT_BRIDGE_T3CODE_BIN: stub};
+const env = {...process.env,DALAN_ENABLE_T3_TOOLS:'1', HOME: home, DALAN_LEGACY_PROFILE: '1', NODE_ENV: 'test', DOT_BRIDGE_TEST_OAUTH: '1', DOT_BRIDGE_AUTH_MODE: 'oauth', DOT_BRIDGE_PORT: '0', DALAN_T3CODE_BIN: stub, T3CODE_HOME: path.join(home, '.t3-unused')};
 let child;
 function token(scope) {
   const head = Buffer.from(JSON.stringify({alg: 'RS256', kid: 'test'})).toString('base64url');
