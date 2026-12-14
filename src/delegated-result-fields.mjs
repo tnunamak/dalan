@@ -12,6 +12,8 @@ export const HOST_CHECK_EVIDENCE_SCOPE='workspace_observation_not_candidate_veri
 
 // v3 W5: what a check result proves. An attested exit is a host-observed exit code from the owner's command; a program can
 // exit zero without running any test. Only an independently issued case record is observed_cases. Never round one up to the other.
+// A plan that names no minimum for a check requires only an attested exit (v3 W5-27 is silent; the smallest default).
+export const DEFAULT_MIN_EVIDENCE='attested_exit';
 export const CHECK_EVIDENCE_CLASSES=Object.freeze(['attested_exit','observed_cases','none']);
 export function checkEvidenceClass(check) {
   if(check?.state!=='passed'&&check?.state!=='failed') return 'none';
@@ -189,7 +191,7 @@ function verificationFor({ hasCandidate, candidateDigest, plan: suppliedPlan, br
   const rows = missingReason ? new Map() : recordsForPlan(bridgeChecks, plan, checks, candidateDigest);
   const observed = checks.map(checkId => {
     const check = plannedCheck(checkId, rows.get(checkId) ?? [], missingReason ?? 'bridge_check_missing');
-    const minimum = plan.min_evidence?.[checkId] ?? 'attested_exit';
+    const minimum = plan.min_evidence?.[checkId] ?? DEFAULT_MIN_EVIDENCE;
     return check.evidence === 'attested_exit' && minimum === 'observed_cases'
       ? {...check, evidence_required: minimum, evidence_reason: 'evidence_below_minimum'} : check;
   });

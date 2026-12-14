@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { normalizeCheck, isNamedCheck } from './projects.mjs';
+import { DEFAULT_MIN_EVIDENCE } from './delegated-result-fields.mjs';
 
 const safeId = value => typeof value === 'string' && /^[A-Za-z0-9_.\/-]{1,128}$/.test(value) &&
   !['__proto__','constructor','prototype'].includes(value);
@@ -151,8 +152,8 @@ export function isCheckStillPermitted(frozen,currentOwnerConfig,checkId) {
   if(!(planPermission||acceptancePermission)) return false;
   let minima;
   try { minima = evidenceMinimums(plan); } catch { return false; }
-  if ((own(minima,checkId)??'attested_exit') !==
-      (own(frozen.plan.min_evidence,checkId)??'attested_exit')) return false;
+  if ((own(minima,checkId)??DEFAULT_MIN_EVIDENCE) !==
+      (own(frozen.plan.min_evidence,checkId)??DEFAULT_MIN_EVIDENCE)) return false;
   const definition=normalizedDefinition(own(entry,'checks'),checkId);
   return Boolean(definition&&fingerprint(definition)===frozen.checkDigests[checkId]);
 }
