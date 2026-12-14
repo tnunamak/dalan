@@ -13,11 +13,12 @@ const digest=createHash('sha256').update(body).digest('hex');
 const artifact={artifact_id:'art_fixture_owner_report',kind:'owner-report',size:body.length,sha256:digest};
 const frozen={kind:'owner-report',seconds:30*86400,minimum_seconds:30*86400};
 
-function setup(t) {
+function setup(t,{originalCommand=true}={}) {
   const db=new DatabaseSync(':memory:');
   t.after(()=>db.close());
   db.exec(`PRAGMA foreign_keys=ON;
-    CREATE TABLE assignments(request_id TEXT PRIMARY KEY,status TEXT NOT NULL DEFAULT 'queued');
+    CREATE TABLE assignments(request_id TEXT PRIMARY KEY,status TEXT NOT NULL DEFAULT 'queued',owner_hash TEXT);
+    CREATE TABLE owner_submit_commands(request_id TEXT PRIMARY KEY,key_digest TEXT,owner_hash TEXT,receipt TEXT);
     CREATE TABLE artifacts(id TEXT PRIMARY KEY,request_id TEXT,kind TEXT,path TEXT,size INTEGER,sha256 TEXT,sealed INTEGER,retention_until TEXT);
     CREATE TABLE reports(request_id TEXT PRIMARY KEY REFERENCES assignments(request_id),receipt_id TEXT NOT NULL UNIQUE,
       outcome TEXT NOT NULL,created_at TEXT NOT NULL,late INTEGER NOT NULL DEFAULT 0,workspace_evidence TEXT);`);
@@ -28,11 +29,20 @@ function setup(t) {
     try {const result=fn();db.exec('COMMIT');return result;}
     catch(error){db.exec('ROLLBACK');throw error;}
   };
-  const insertJob=()=>db.prepare('INSERT INTO assignments(request_id) VALUES(?)').run(job);
+  const fixtureOwner='fixture-journal-owner';
+  const insertJob=()=>db.prepare('INSERT INTO assignments(request_id,owner_hash) VALUES(?,?)').run(job,fixtureOwner);
   const insertArtifact=()=>db.prepare('INSERT INTO artifacts VALUES(?,?,?,?,?,?,1,?)')
     .run(artifact.artifact_id,job,artifact.kind,'/synthetic/owner-report',artifact.size,artifact.sha256,new Date(now+14*DAY_MS).toISOString());
   const reader=()=>Buffer.from(body);
-  const bind=(h=frozen)=>journal.bindW2Return(db,job,h);
+  const bind=(h=frozen)=>{
+    journal.bindW2Return(db,job,h);
+    if(h&&originalCommand) {
+      const horizon={kind:'owner-report',seconds:h.seconds,minimum_seconds:h.minimum_seconds};
+      const keyDigest=createHash('sha256').update('fixture-journal-command').digest('hex');
+      db.prepare('INSERT INTO owner_submit_commands VALUES(?,?,?,?)').run(job,keyDigest,fixtureOwner,
+        JSON.stringify({request_id:job,status:'queued',duplicate:false,w2_return:{state:'pending',horizon}}));
+    }
+  };
   const record=(values={})=>{
     const observation={requestId:job,receiptId:receipt,outcome:'completed',archive:artifact,at:now,reader,...values};
     journal.recordW2Terminal(db,observation);
@@ -129,6 +139,53 @@ test('W2 never substitutes a journal receipt or archive for the original non-lat
   assert.equal(opens,2,'only the exact restored original pair is opened');
 });
 
+test('W2 completed recovery requires the original owner admission lifetime before offering or opening bytes',async t=>{
+  const {parseW2SubmitConsent}=await import('../src/w2-submit-consent.mjs');
+  const f=setup(t,{originalCommand:false});
+  const owner='fixture-owner-fingerprint';
+  const accepted={kind:'owner-report',seconds:60,minimum_seconds:2678400};
+  const initial={request_id:job,status:'queued',duplicate:false,w2_return:{state:'pending',horizon:accepted}};
+  const consent=parseW2SubmitConsent(job,{minimum:'2678400',shorter:'60'});
+  const hashKey=key=>createHash('sha256').update(key).digest('hex');
+  const command=(who,key,value)=>f.db.prepare('INSERT OR REPLACE INTO owner_submit_commands VALUES(?,?,?,?)')
+    .run(job,hashKey(key),who,JSON.stringify(value));
+  f.tx(()=>{
+    f.insertJob();
+    f.db.prepare('UPDATE assignments SET owner_hash=? WHERE request_id=?').run(owner,job);
+    f.bind(accepted);
+    command(owner,consent.command_key,initial);
+    f.insertArtifact();f.record();
+  });
+  const ref={receiptId:receipt,artifactId:artifact.artifact_id,size:artifact.size,sha256:artifact.sha256};
+  let opens=0;
+  const reader=()=>{opens++;return Buffer.from(body);};
+  const project=()=>f.project(now,reader);
+  const archive=()=>journal.readW2Archive(f.db,job,ref,{at:now,reader});
+  const refused=(h=accepted)=>{
+    assert.deepEqual(project(),{state:'gap',reason:'terminal_journal_conflict',horizon:h});
+    assert.equal(archive(),null);
+  };
+  assert.equal(project().artifact.state,'ready');
+  assert.deepEqual(archive(),body);
+  assert.equal(opens,2);
+  f.db.exec('SAVEPOINT consistent_but_not_original_fixture');
+  f.db.prepare('UPDATE w2_return_binding SET seconds=? WHERE request_id=?').run(120,job);
+  f.db.prepare('UPDATE w2_return_terminal SET expires_ms=? WHERE request_id=?').run(now+120_000,job);
+  refused({...accepted,seconds:120});
+  f.db.exec('ROLLBACK TO consistent_but_not_original_fixture; RELEASE consistent_but_not_original_fixture');
+  command('another-fictional-owner',consent.command_key,initial);
+  refused();
+  command(owner,consent.command_key,{...initial,duplicate:true});
+  refused();
+  f.db.prepare('DELETE FROM owner_submit_commands WHERE request_id=?').run(job);
+  refused();
+  assert.equal(opens,2,'no contradictory admission may open bytes');
+  command(owner,'fixture-legacy-key',initial);
+  assert.equal(project().artifact.state,'ready','an exact receipt from the existing legacy keyed submit remains valid');
+  assert.deepEqual(archive(),body);
+  assert.equal(opens,4);
+});
+
 test('W2 recovery never serves bytes if the recorded deadline disagrees with the accepted horizon',t=>{
   const f=setup(t);
   const lifetime={kind:'owner-report',seconds:60,minimum_seconds:2678400};
@@ -162,9 +219,7 @@ test('W2 recovery never serves bytes if the recorded deadline disagrees with the
 
 test('W2 admission is proven only by the original committed owner command receipt',async t=>{
   const {parseW2SubmitConsent}=await import('../src/w2-submit-consent.mjs');
-  const f=setup(t);
-  f.db.exec(`ALTER TABLE assignments ADD COLUMN owner_hash TEXT;
-    CREATE TABLE owner_submit_commands(request_id TEXT PRIMARY KEY,key_digest TEXT,owner_hash TEXT,receipt TEXT);`);
+  const f=setup(t,{originalCommand:false});
   const parkedOwner='fictional-owner-fingerprint', absent={state:'unverified'};
   const consent=parseW2SubmitConsent(job,{minimum:'2678400',shorter:'60'});
   const key=createHash('sha256').update(consent.command_key).digest('hex');
