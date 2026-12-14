@@ -6,11 +6,7 @@
 
 | Tool | Does | Read-only |
 | --- | --- | --- |
-<<<<<<< HEAD
-| `dalan_submit` | Queues an assignment, like `dalan submit`. Returns the `request_id` and the bridge verdict. A `clarify` or `reject` verdict comes back as an error result with its reasons. Optional: `worker`, `execution`, `dry_run`, `queue_anyway`, `refuse_defer`, `follows` (an owned finished predecessor). | no |
-=======
 | `dalan_submit` | Queues an assignment, like `dalan submit`. Returns the `request_id` and the bridge verdict. A `clarify` or `reject` verdict comes back as an error result with its reasons. Optional: `worker`, `execution`, `dry_run`, `queue_anyway`, `refuse_defer`. Set `follows` to a finished predecessor owned by this bridge home to link the new job without copying the earlier result. | no |
->>>>>>> origin/main
 | `dalan_forecast` | Returns admission verdict, reasons, and available queue or worker estimates without queuing or reserving a job. Pass `assignment`, with optional `worker` and `execution`. CLI equivalent: `dalan forecast`. | yes |
 | `dalan_correct` | Queues a new job that corrects an earlier job you submitted, like `dalan submit --revises`. Pass `revises` (the earlier request_id) and `assignment`. The earlier job is not cancelled, but its result can no longer be accepted. | no |
 | `dalan_jobs` | Find jobs you asked for in earlier sessions using the same private bridge home. Returns a redacted preview, ID, state, worker and creation time. Optional `limit` (default 15, maximum 50) and `filter`. CLI: `dalan recent-jobs [--limit N] [--filter TEXT] [--json]`. | yes |
