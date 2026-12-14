@@ -370,6 +370,24 @@ test('a rollback that restart-failed before the switch reports the database as n
   assert.equal(r.rollback_receipt.store.drain, null);
 });
 
+test('a rollback whose restore fails part way reports the database as unknown, never as not restored', async t => {
+  const f = fixture(t), state = { back: false }, unitDir = path.join(f.home, 'systemd/user');
+  let restarts = 0, stops = 0;
+  f.seams.controlService = async (_r, action) => {
+    f.calls.push(action);
+    if (action === 'restart' && ++restarts === 1) throw new Error('injected restart failure');
+    if (action === 'stop' && ++stops === 2) fs.chmodSync(unitDir, 0o500); // the restore selects the old release, then cannot write the unit file
+  };
+  f.seams.probeService = readbackProbe(f, state);
+  f.seams.sealServiceRestart = async () => ({ phase: 'sealed' });
+  try { await assert.rejects(updateService({ home: f.home }, f.seams), /rollback failed/); } finally { fs.chmodSync(unitDir, 0o700); }
+  const r = f.result();
+  assert.equal(r.outcome, 'rollback_failed');
+  assert.equal(fs.realpathSync(path.join(f.home, 'current')), f.oldRepo, 'the restore had started: the old release is already selected');
+  assert.equal(r.rollback_receipt.store.database_restored, null);
+  assert.match(r.rollback_receipt.store.database_restore_note, /failed part way.*unknown/);
+});
+
 test('recovery after a crash records a rollback receipt in the next result', async t => {
   const f = fixture(t), state = { back: false };
   let restarts = 0, failProbe = true;

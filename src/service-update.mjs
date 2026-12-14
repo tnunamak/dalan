@@ -381,7 +381,8 @@ export function recoverService({ home }) {
   } finally { release(); }
 }
 // What the owner can rely on after a rollback, read back from the running old service and the disk rather than assumed.
-function rollbackReceipt({ home, repo, receipt, live, databaseRestored, drain }) {
+// databaseRestored is true (restored and observed), false (nothing was restored) or null (a restore began and its end was not observed).
+function rollbackReceipt({ home, repo, receipt, live, databaseRestored, drain, restoreNote }) {
   let packageVersion = null, currentLink = null;
   try { packageVersion = JSON.parse(fs.readFileSync(path.join(repo, 'package.json'), 'utf8')).version; } catch { /* reported as null */ }
   try { currentLink = fs.realpathSync(path.join(home, 'current')); } catch { /* reported as null */ }
@@ -389,7 +390,7 @@ function rollbackReceipt({ home, repo, receipt, live, databaseRestored, drain })
     serving: live ? { version: live.version, schema_version: live.schema_version ?? null, issuer_generation: live.issuer_generation ?? null } : null,
     artifact: { repo, release_integrity: receipt?.release_integrity ?? null },
     executable: { package_version: packageVersion, current_link: currentLink },
-    store: { database_restored: !!databaseRestored, drain: drain ?? null },
+    store: { database_restored: databaseRestored === null ? null : !!databaseRestored, ...(databaseRestored === null ? { database_restore_note: restoreNote ?? 'the restore began and did not finish; the state of the database is unknown' } : {}), drain: drain ?? null },
   };
 }
 async function recover(home, control, probe, healthTimeoutMs, outcome = {}) {
@@ -418,7 +419,11 @@ async function recover(home, control, probe, healthTimeoutMs, outcome = {}) {
     }
     // The old release is about to serve again: the fence must name it before it starts.
     atomic(path.join(home, 'update-transaction.json'), JSON.stringify({ ...tx, fence_release: tx.oldVersion }));
-    restoreFiles(home, tx);
+    try { restoreFiles(home, tx); }
+    catch (error) {
+      outcome.receipt = rollbackReceipt({ home, repo: tx.oldRepo, receipt: oldReceipt, live: null, databaseRestored: null, restoreNote: `restoring the saved copy failed part way (${String(error.message).slice(0, 200)}); the state of the database is unknown` });
+      throw error;
+    }
     await control(oldReceipt, 'daemon-reload'); await control(oldReceipt, 'restart');
     const live = await probeReady(probe, home, { ...oldReceipt, repo: tx.oldRepo }, healthTimeoutMs);
     if (tx.oldCatalogs && (live.version !== tx.oldVersion || hasCatalogs(tx.oldCatalogs) && !catalogsEqual({ catalogs: tx.oldCatalogs }, live, Object.keys(tx.oldCatalogs)))) fail('interrupted update recovery restored selection but old service health failed');
@@ -656,7 +661,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
         uncertain.updateOutcome = 'commit_uncertain';
         throw uncertain;
       }
-      let rollbackError, databaseRestored = false, readback;
+      let rollbackError, databaseRestored = false, readback, restoreNote;
       try {
         if (tx.phase === 'switched') {
           validateSnapshot(tx);
@@ -674,17 +679,21 @@ export async function updateService({ home, check = false, yes = false, retry = 
         }
         // The old release is about to serve again: the fence must name it before it starts.
         if (tx.phase === 'switched') { tx.fence_release = oldVersion; atomic(path.join(home, 'update-transaction.json'), JSON.stringify(tx)); }
-        if (tx.phase === 'switched') restoreFiles(home, tx);
-        databaseRestored = tx.phase === 'switched';
+        if (tx.phase === 'switched') {
+          databaseRestored = null; // a restore that throws part way leaves the database in an unknown state, never "not restored"
+          try { restoreFiles(home, tx); }
+          catch (restoreError) { restoreNote = `restoring the saved copy failed part way (${String(restoreError.message).slice(0, 200)}); the state of the database is unknown`; throw restoreError; }
+          databaseRestored = true;
+        }
         await control(receipt, 'daemon-reload'); await control(receipt, 'restart');
         const restored = await probeReady(probe, home, { ...receipt, repo: oldRepo }, healthTimeoutMs);
         readback = restored;
         if (restored.version !== oldVersion || !legacy && !catalogsEqual(base, restored, workers)) fail('old service health verification failed');
         fs.rmSync(path.join(home, 'update-transaction.json'), { force: true }); fs.rmSync(txDir, { recursive: true, force: true });
       } catch (e) { rollbackError = e; }
-      if (rollbackError) { const e = new Error(`update failed: ${error.message}; rollback failed: ${rollbackError.message}`); e.updateOutcome = 'rollback_failed'; e.rollback_receipt = rollbackReceipt({ home, repo: oldRepo, receipt, live: readback, databaseRestored, drain }); if (drain) e.drain = drain; if (carried) e.carried_uncertain = carried; throw e; }
+      if (rollbackError) { const e = new Error(`update failed: ${error.message}; rollback failed: ${rollbackError.message}`); e.updateOutcome = 'rollback_failed'; e.rollback_receipt = rollbackReceipt({ home, repo: oldRepo, receipt, live: readback, databaseRestored, drain, restoreNote }); if (drain) e.drain = drain; if (carried) e.carried_uncertain = carried; throw e; }
       error.updateOutcome = error.cutoverOutcome ?? 'rolled_back';
-      error.rollback_receipt = rollbackReceipt({ home, repo: oldRepo, receipt, live: readback, databaseRestored, drain });
+      error.rollback_receipt = rollbackReceipt({ home, repo: oldRepo, receipt, live: readback, databaseRestored, drain, restoreNote });
       throw error;
     }
     return result;
