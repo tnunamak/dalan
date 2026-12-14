@@ -73,6 +73,8 @@ jobs:
       - run: node --test scripts/package-contents-test.mjs scripts/release-metadata-test.mjs scripts/w2-p2-receipts-test.mjs
       # v3 P3-6: every W2 SOUND P2 has a test receipt or an owner-approved versioned deferral.
       - run: node scripts/check-w2-p2-receipts.mjs
+      # v3 release gate: the candidate crosswalk to P1-P8/T1-T17/Rv3-A..I is complete and claims nothing unobserved.
+      - run: node scripts/check-release-crosswalk.mjs
       - name: Publish
         if: github.ref_type == 'tag'
         run: npm publish --provenance --access public

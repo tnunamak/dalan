@@ -19,6 +19,8 @@ import { scheduleCommittedVerification } from '../src/delegated-verification-fol
 import { parseHostBudget, runHostBudget } from '../src/host-budget.mjs';
 import { hostReadiness } from '../src/execution.mjs';
 import { workspaceRoot } from '../src/paths.mjs';
+import { withRequesterLocalContext } from '../src/requester-local-context.mjs';
+import { delegatedInputs } from '../src/delegated-receipts-store.mjs';
 
 const subject='fixture-subject', worker='dot', sha='a'.repeat(64), lock='b'.repeat(64);
 function fixture(t) {
@@ -636,4 +638,24 @@ test('E5 never substitutes stale first-party output for a new candidate on the s
   assert.equal(checks,0,'previous bytes cannot authorize the new candidate’s check');
   assert.equal(out.verification.state,'not_run');
   assert.equal(out.receipts[0].exit_code,null);
+});
+
+test('the result receipt names its input identities: repository pins and the selected text manifest, never the text',t=>{
+  const {store}=fixture(t),id='receipt-inputs';
+  const text='Selected fixture text for input identity.\n';
+  const manifest={version:1,kind:'requester_text',display_name:'Plan.md',encoding:'utf-8',
+    byte_length:Buffer.byteLength(text),sha256:createHash('sha256').update(text).digest('hex')};
+  const plain={schema_version:1,request_id:id,brief:'Summarize the notes.',inputs:[],
+    execution_scope:'read-only',expected_output:'fixture'};
+  const payload=withRequesterLocalContext(plain,{manifest,text});
+  store.submit(payload,{mode:'none'},null,'fixture-owner',false,null,'normal',null,payload,null,worker,'worker');
+  const claim=store.claim(id,'fixture',subject,10,null,worker,'first',10000);
+  store.finish(id,claim.claim_id,'completed','done','exact result',subject,null,worker);
+  const value=receipts(store,id);
+  assert.deepEqual(value.inputs,{repositories:[],selected_context:{display_name:'Plan.md',byte_length:manifest.byte_length,sha256:manifest.sha256}});
+  assert.ok(!JSON.stringify(value).includes('Selected fixture text'),'the receipt never carries the selected text');
+  assert.deepEqual(delegatedInputs(JSON.stringify({inputs:[{github_repo:'o/r',base_sha:sha}],brief:'b'})),
+    {repositories:[{github_repo:'o/r',base_sha:sha}],selected_context:'none'});
+  assert.equal(delegatedInputs(JSON.stringify({inputs:[],brief:'no inputs'})),'none');
+  assert.equal(delegatedInputs('{not json'),'none');
 });
