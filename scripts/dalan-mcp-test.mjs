@@ -511,7 +511,7 @@ try {
   const expectedOrdinaryNames = [
     'dalan_accept', 'dalan_answer', 'dalan_cancel', 'dalan_correct', 'dalan_forecast',
     'dalan_jobs', 'dalan_note', 'dalan_questions', 'dalan_result', 'dalan_status',
-    'dalan_submit', 'dalan_tell', 'dalan_untell', 'dalan_wait', 'dalan_work_answer',
+    'dalan_submit', 'dalan_tell', 'dalan_tools', 'dalan_untell', 'dalan_wait', 'dalan_work_answer',
     'dalan_work_artifact', 'dalan_work_correct', 'dalan_work_follow', 'dalan_work_offer', 'dalan_work_questions',
     'dalan_work_recover', 'dalan_work_withdraw',
   ];

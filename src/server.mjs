@@ -72,6 +72,7 @@ import { createLentEnvironments, LentError } from './lent-env.mjs';
 import { createLentSource, createMirrorProvider } from './lent-source.mjs';
 import { createLentRuns } from './lent-run.mjs';
 import { attachedReferenceNames, createLentTools } from './lent-tools.mjs';
+import { createSavedTools } from './saved-tools.mjs';
 import { createPinOfferReadiness } from './pin-offer-readiness.mjs';
 import { authConfig, assertPublicRouteAuth, isLoopbackBindHost, protectedResource, challenge, verifyBearer, needScope } from './auth.mjs';
 import { beginMcpOutcome, recordMcpResponse, pathShape, uaToken } from './mcp-outcome.mjs';
@@ -340,6 +341,14 @@ const lentClaimSource=({requestId,claimId,worker})=>{
   const {patch}=workspace.diff(ctx.dir,ctx.input.base_sha);
   return {repo:ctx.input.github_repo,request_id:requestId,claim_id:claimId,epoch:claim.epoch,base_sha:ctx.input.base_sha,patch,mirror:ctx.mirror};
 };
+const savedTools=createSavedTools({configDir});
+// Saving over a name, or unsaving it, withdraws the copies already attached to jobs, so the next call on them is refused at once (every call re-reads the registry).
+function revokeAttached(name) {
+  const row=toolRegistry.getTool(name);
+  const attached=!!row?.handler?.attached_request;
+  if(attached) toolRegistry.remove(name);
+  return attached?[name]:[];
+}
 const lentTools=createLentTools({store,lent:lentRuns,environments:lentEnvironments,source:lentSource,claimSource:lentClaimSource,now:()=>Date.now()});
 const toolRegistry=createToolRegistry({store,now:()=>store.nowMs(),handlers:{
   ...lentTools.handlers,
@@ -2468,7 +2477,7 @@ const adminServer=http.createServer(async(req,res)=>{
     if(url.pathname==='/submit'&&(url.searchParams.get('dry_run')==='1'||body.dry_run===true)) throw new Error('dry run requires POST /submit-preview; /submit always submits');
     if((url.pathname==='/submit'||url.pathname==='/submit-preview')&&body.routing!==undefined) {
       if(body.w2_return!==undefined)throw new Error('w2_inbox_only_does_not_support_policy_routing');
-      if(body.tools!==undefined) throw new Error('attach_requires_one_worker: a job with attached tools must name its worker (--worker NAME), not a routing policy');
+      if(body.tools!==undefined||body.tool_names!==undefined) throw new Error('attach_requires_one_worker: a job with attached tools must name its worker (--worker NAME), not a routing policy');
       if(body.subagent_id!==undefined||req.headers['x-subagent-owner-capability']!==undefined) throw new Error('subagent_unavailable');
       return json(res,200,await submitPolicy(body,req,url.pathname==='/submit-preview'));
     }
@@ -2592,10 +2601,16 @@ const adminServer=http.createServer(async(req,res)=>{
       }
       assertRepoAllowed(storedTarget??target??'dot',payload);
       // Attached command tools: only a requester holding the owner key may attach, and every refusal comes before anything is stored.
-      let attachPrepared=null;
-      if(body.tools!==undefined) {
-        try { adminOperator(req); } catch { throw new Error('attach_requires_owner: attaching tools to a job needs the owner key (run dalan submit from the owner account on this computer)'); }
-        try { attachPrepared=await lentTools.prepareAttach(toolRegistry,body.tools,{requestId:payload.request_id,worker:storedTarget??target??'dot',exists:retry}); }
+      let attachPrepared=null,attachSaved=[];
+      const attachExpiries={};
+      if(body.tools!==undefined||body.tool_names!==undefined) {
+        // Inline definitions need the owner key. A saved name needs none: the owner saving the tool on this computer was the grant.
+        if(body.tools!==undefined) { try { adminOperator(req); } catch { throw new Error('attach_requires_owner: attaching an inline tool definition to a job needs the owner key (run dalan submit from the owner account on this computer, or ask the owner to save the tool with dalan tool save --file PATH and attach it by name with --use-tool NAME)'); } }
+        const savedNow=body.tool_names!==undefined?savedTools.resolve(body.tool_names,{worker:storedTarget??target??'dot',repo:payload.inputs?.[0]?.github_repo}):[];
+        for(const saved of savedNow) if(saved.expires_at) attachExpiries[saved.tool.name]=saved.expires_at;
+        attachSaved=savedNow.map(saved=>saved.tool.name);
+        const attachSpecs=[...(body.tools??[]),...savedNow.map(saved=>saved.tool)];
+        try { attachPrepared=await lentTools.prepareAttach(toolRegistry,attachSpecs,{requestId:payload.request_id,worker:storedTarget??target??'dot',exists:retry}); }
         catch(error) { if(error instanceof LentError||error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
       }
       const admittedNonRepoNames=attachedReferenceNames(attachPrepared,payload.request_id);
@@ -2729,7 +2744,7 @@ const adminServer=http.createServer(async(req,res)=>{
       const attachedNow=[];
       if(!store.hasAssignment(payload.request_id)) lentTools.dropOrphans(toolRegistry,id=>store.hasAssignment(id),payload.request_id);
       if(attachPrepared) {
-        try { for(const name of lentTools.commitAttach(toolRegistry,attachPrepared,{requestId:payload.request_id,worker:storedTarget??target??'dot',exists:store.hasAssignment(payload.request_id)})) attachedNow.push(name); }
+        try { for(const name of lentTools.commitAttach(toolRegistry,attachPrepared,{requestId:payload.request_id,worker:storedTarget??target??'dot',exists:store.hasAssignment(payload.request_id),expiries:attachExpiries})) attachedNow.push(name); if(attachSaved.length) log({kind:'saved_tool_attach',request_id:payload.request_id,worker:storedTarget??target??'dot',tools:attachSaved}); }
         catch(error) { if(error instanceof LentError||error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
       }
       mutationMayHaveCommitted=true;
@@ -2913,6 +2928,24 @@ const adminServer=http.createServer(async(req,res)=>{
       } catch(error) { if(error instanceof LentError||error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
     }
     if(url.pathname==='/tools'&&req.method==='GET') { adminOperator(req); return json(res,200,{tools:toolRegistry.list()}); }
+    if(url.pathname==='/tools/saved'&&req.method==='GET') { adminOperator(req); return json(res,200,savedTools.list()); }
+    if(url.pathname==='/tools/save'&&req.method==='POST') {
+      adminOperator(req);
+      // The same validation a per-job --tool definition gets, before anything is written.
+      const definition=savedTools.definitionOf(body.spec);
+      revokeAttached(definition.name); // saving over a name withdraws the copies already attached; new jobs get the new definition
+      try { await lentTools.prepareAttach(toolRegistry,[definition],{requestId:'saved-tool-validation',worker:'saved'}); }
+      catch(error) { if(error instanceof LentError||error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
+      const saved=savedTools.save(body.spec);
+      log({kind:'saved_tool_save',tool:saved.name});
+      return json(res,200,saved);
+    }
+    if(url.pathname==='/tools/unsave'&&req.method==='POST') {
+      adminOperator(req);
+      const removed=savedTools.unsave(body.name);
+      log({kind:'saved_tool_unsave',tool:removed.name,revoked_attachments:revokeAttached(removed.name)});
+      return json(res,200,removed);
+    }
     if(url.pathname.startsWith('/tools/')&&req.method==='POST') {
       adminOperator(req);
       try {
