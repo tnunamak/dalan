@@ -39,6 +39,7 @@ function fixture(onCandidateRestart) {
   const dbFile = path.join(home, '.local', 'share', 'dalan', 'bridge.db');
   seedDb(dbFile);
   let restarts = 0;
+  const actions = [];
   const seams = {
     latestRelease: async () => release,
     installRelease: async (_h, r) => { const c = path.join(home, 'versions', r.version, 'node_modules', '@tnunamak', 'dalan'); fs.mkdirSync(c, { recursive: true }); fs.writeFileSync(path.join(c, 'package.json'), JSON.stringify({ name: '@tnunamak/dalan', version: r.version })); return c; },
@@ -46,12 +47,25 @@ function fixture(onCandidateRestart) {
     probeCandidate: async () => ({ version: '0.7.0', catalogs }),
     // This fixture's candidate is a bare package with no Store; the rollback guard, not the migration rehearsal, is under test.
     rehearseMigration: async () => null,
-    controlService: async (_r, action) => { if (action === 'restart' && ++restarts === 1) { onCandidateRestart?.(dbFile); throw new Error('candidate restart failed'); } },
+    controlService: async (_r, action) => { actions.push(action); if (action === 'restart' && ++restarts === 1) { onCandidateRestart?.(dbFile); throw new Error('candidate restart failed'); } },
     healthTimeoutMs: 200,
   };
-  return { home, repo, dbFile, seams, config };
+  return { home, repo, dbFile, seams, config, actions };
 }
 const rows = file => { const db = openDb(file); try { return db.prepare('SELECT request_id, payload_hash FROM assignments ORDER BY request_id').all().map(r => `${r.request_id}:${r.payload_hash}`); } finally { db.close(); } };
+// The refusal is decided before anything is stopped or rewritten, so "Nothing was changed" is true: the one stop is the update's own, the selection
+// still names the candidate, the fence still names the candidate, and the pending update is closed with its saved copy kept, never deleted.
+function assertForwardRepair(f) {
+  assert.deepEqual(f.actions.filter(a => a === 'stop'), ['stop'], 'the rollback did not stop the service');
+  assert.deepEqual(f.actions, ['stop', 'daemon-reload', 'restart'], 'only the update\'s own switch ran; the rollback did not stop, reload or restart');
+  assert.equal(path.basename(path.dirname(path.dirname(path.dirname(fs.realpathSync(path.join(f.home, 'current')))))), '0.7.0', 'the candidate is still selected');
+  assert.ok(!fs.existsSync(path.join(f.home, 'update-transaction.json')), 'no pending update is left to retry the rollback');
+  const [kept] = fs.readdirSync(f.home).filter(name => name.startsWith('update-backup.kept-'));
+  assert.ok(kept, 'the saved copy is kept');
+  const journal = JSON.parse(fs.readFileSync(path.join(f.home, kept, 'update-transaction.json'), 'utf8'));
+  assert.equal(journal.fence_release, '0.7.0', 'the fence was not rewritten to the old release');
+  assert.ok(fs.existsSync(path.join(f.home, kept, 'update-backup', 'snapshot', '.snapshot-complete.json')));
+}
 const outcomeOf = home => JSON.parse(fs.readFileSync(path.join(home, 'update-result.json'), 'utf8')).outcome;
 
 test('a failed update with nothing committed since the snapshot rolls back as before', async () => {
@@ -70,11 +84,10 @@ for (const [name, change, expectRows] of [
 ]) {
   test(`a rollback does not replace data that holds ${name} made after the snapshot`, async () => {
     const f = fixture(file => { const db = openDb(file); try { change(db); } finally { db.close(); } });
-    await assert.rejects(updateService({ home: f.home }, f.seams), /rollback_past_new_commit: the rollback was not done/);
+    await assert.rejects(updateService({ home: f.home }, f.seams), /rollback_past_new_commit: the update could not be undone/);
     assert.equal(outcomeOf(f.home), 'rollback_failed');
     assert.deepEqual(rows(f.dbFile), expectRows, 'the current database is untouched');
-    assert.ok(fs.existsSync(path.join(f.home, 'update-backup', 'snapshot')), 'the saved copy is kept');
-    assert.ok(fs.existsSync(path.join(f.home, 'update-transaction.json')), 'the journal is kept so the owner can decide');
+    assertForwardRepair(f);
   });
 }
 
@@ -83,7 +96,7 @@ test('a rollback is refused when the saved copy of the database cannot be read b
   const seams = { ...f.seams, controlService: async (_r, action) => {
     if (action === 'restart') { fs.writeFileSync(path.join(f.home, 'update-backup', 'snapshot', '.local', 'share', 'dalan', 'bridge.db'), 'not a database'); throw new Error('candidate restart failed'); }
   } };
-  await assert.rejects(updateService({ home: f.home }, seams), /rollback_past_new_commit: the rollback was not done. The copy of your data saved before the update cannot be read/);
+  await assert.rejects(updateService({ home: f.home }, seams), /rollback_past_new_commit: the update could not be undone because the copy of your data saved before it cannot be read/);
   assert.deepEqual(rows(f.dbFile), ['job-1:h1']);
 });
 
@@ -102,8 +115,13 @@ test('recovery at service start takes the same decision as the live rollback', a
   const unitFile = path.join(f.home, 'units', 'dalan-unit.service');
   fs.writeFileSync(path.join(f.home, 'update-transaction.json'), JSON.stringify({ home: f.home, oldRepo: f.repo, candidate, snapshot, unitFile, oldUnit: fs.readFileSync(unitFile, 'utf8'), oldCatalogs: catalogs, oldVersion: '0.6.0', oldReceipt, phase: 'switched' }), { mode: 0o600 });
   const db = openDb(f.dbFile); db.exec("INSERT INTO assignments VALUES('job-2','h2','2026-12-14T01:00:00Z',NULL)"); db.close();
-  assert.throws(() => recoverService({ home: f.home }), /rollback_past_new_commit: the rollback was not done/);
+  const result = recoverService({ home: f.home });
+  assert.equal(result.outcome, 'rolled_forward');
+  assert.equal(result.code, 'rollback_past_new_commit');
+  assert.match(result.message, /the update could not be undone[\s\S]*dalan service update[\s\S]*--archive/);
+  assert.ok(fs.existsSync(path.join(result.kept, 'update-backup', 'snapshot')), 'the saved copy is kept');
+  assert.ok(!fs.existsSync(path.join(f.home, 'update-transaction.json')), 'the service can start; no pending update remains');
   assert.deepEqual(rows(f.dbFile), ['job-1:h1', 'job-2:h2']);
-  assert.ok(fs.existsSync(snapshot), 'the saved copy is kept');
   assert.equal(fs.realpathSync(path.join(f.home, 'current')), candidate, 'nothing was switched back');
+  assert.equal(recoverService({ home: f.home }).outcome, 'nothing_pending', 'a second start does not retry');
 });

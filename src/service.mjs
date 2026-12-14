@@ -937,6 +937,7 @@ export async function serviceMain(argv, seams = {}) {
     const home = path.resolve(parsed['--home'] ?? serviceHomeFor(seams.env ?? process.env));
     const { recoverService } = await import('./service-update.mjs');
     const result = recoverService({ home });
+    if (result.outcome === 'rolled_forward') (seams.err ?? console.error)(result.message);
     if (!parsed['--quiet']) (seams.out ?? console.log)(JSON.stringify(result));
     return result;
   }
