@@ -6,9 +6,10 @@ import {join} from 'node:path';
 import {createSignal} from './signal.mjs';
 import {DatabaseSync} from 'node:sqlite';
 import {ownerBoundPullWorker,pullAdvice,describePullOffer} from './pull-pacing.mjs';
-import {createWorkerInstructionRelease} from './worker-release-instructions.mjs';
+import {createWorkerInstructionRelease,builtinReleaseTargets} from './worker-release-instructions.mjs';
 import {formatStatusSummary} from './status-summary.mjs';
 import {Store} from './store.mjs';
+import {isReleaseProbeRow,RELEASE_PROBE_BRIEF,RELEASE_PROBE_OUTPUT} from './release-probe.mjs';
 
 const pin={worker:'dot',issuer:'https://fixture.invalid',subject:'holder',client_id:'client',connection_id:'grant'};
 const principal={...pin,builtin:true,scopes:new Set(['dalan.work'])};
@@ -99,4 +100,21 @@ test('local status separates last hint, ready jobs and free lanes',()=>{
   const text=formatStatusSummary(status,{home:'/synthetic'});
   assert.match(text,/primary pull: 8 free lanes, 3 ready, last hint unknown/);
   assert.match(text,/alternate pull: 8 free lanes, 8 ready, last hint 2/);
+});
+
+test('a worker with any name gets the same owner-bound offer and probe treatment as the original names',()=>{
+  const resource='https://fixture.invalid/mcp';
+  const store={activeConnection:worker=>({resource,connection_id:'grant-'+worker,client_id:'client-'+worker}),connectionIsLive:()=>true};
+  const targets=builtinReleaseTargets(store,{issuer:pin.issuer,subject:pin.subject,resource,workers:['dot','agent1']});
+  assert.deepEqual(targets.map(t=>t.worker),['dot','agent1']);
+  for(const worker of ['dot','agent1']){
+    const p={...pin,worker,client_id:'client-'+worker,connection_id:'grant-'+worker,builtin:true,scopes:new Set(['dalan.work'])};
+    assert.equal(ownerBoundPullWorker(p,targets),true,worker);
+    assert.equal(ownerBoundPullWorker({...p,connection_id:'borrowed'},targets),false,worker);
+    const request_id='release_probe_'+'a'.repeat(44);
+    const payload=JSON.stringify({request_id,schema_version:1,execution_scope:'read-only',brief:RELEASE_PROBE_BRIEF,expected_output:RELEASE_PROBE_OUTPUT,inputs:[]});
+    const row={request_id,target_worker:worker,execution:'none',delivery:'none',payload};
+    assert.equal(isReleaseProbeRow(row),true,worker);
+    assert.equal(isReleaseProbeRow({...row,payload:payload.replace('read-only','write')}),false,worker);
+  }
 });
