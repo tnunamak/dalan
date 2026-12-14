@@ -13,10 +13,15 @@ fs.mkdirSync(scratchBase, { recursive: true });
 const scratch = fs.mkdtempSync(path.join(scratchBase, 'tool-registry-admission-'));
 test.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
 
-const BUDGET = 50;
-function fixture(t, file = ':memory:') {
+function openFixtureStore(t, file) {
   const store = new Store(file);
   t.after(() => { if (store.db.isOpen) store.db.close(); });
+  return store;
+}
+
+const BUDGET = 50;
+function fixture(t, file = ':memory:') {
+  const store = openFixtureStore(t, file);
   const time = { ms: Date.parse('2026-11-05T00:00:00Z') };
   const runs = [];
   const echo = { run: async ({ args }) => { runs.push(args); return { echoed: args }; } };
@@ -96,8 +101,7 @@ test('one worker over its budget does not use up another worker\'s budget', asyn
 });
 
 function declarationFixture(t, { omitDeclarationValidator = false } = {}) {
-  const store = new Store(':memory:');
-  t.after(() => store.db.close());
+  const store = openFixtureStore(t, ':memory:');
   const time = Date.parse('2026-12-14T00:00:00Z');
   const runs = [], logged = [];
   const command = { effectClass: 'write', commandHandler: true, configKeys: ['argv'],
