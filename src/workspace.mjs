@@ -34,6 +34,8 @@ import { reverifyHostStop } from './host-stop-reverify.mjs';
 
 const sha=b=>createHash('sha256').update(b).digest('hex');
 const root=workspaceRoot();
+// How long the bridge keeps a workspace artifact. Also the longest a local attachment may stay readable.
+export const ARTIFACT_RETENTION_MS=14*86400000;
 const materializedCandidates=path.join(root,'materialized-candidates');
 const NO_CHANGE_TO_CHECK=Symbol('no change to check');
 function syncArtifactDirectories() {
@@ -1158,7 +1160,7 @@ export class Workspace {
     fs.writeFileSync(this.ignoredWrittenFile(requestId),JSON.stringify({paths:[...new Set([...before.paths,...ignored])].sort(),unavailable:failed?`git_check_ignore_failed: ${String(r.stderr||r.error?.message||'').split('\n')[0].slice(0,160)}`:before.unavailable}),{mode:0o600});
   }
   readIgnoredWritten(requestId) { try{const v=JSON.parse(fs.readFileSync(this.ignoredWrittenFile(requestId),'utf8'));return Array.isArray(v)?{paths:v,unavailable:null}:{paths:v.paths??[],unavailable:v.unavailable??null};}catch{return {paths:[],unavailable:null};} }
-  retention(requestId) {return new Date(Date.now()+14*86400000).toISOString();}
+  retention(requestId) {return new Date(Date.now()+ARTIFACT_RETENTION_MS).toISOString();}
   // Single-flight: an hourly tick during a long run gets the in-flight promise instead of a second sweep.
   cleanupExpired({log=entry=>console.error(JSON.stringify(entry))}={}) { return this.cleanupRun??=this.sweepExpired(log).finally(()=>{this.cleanupRun=null;}); }
   async freeBytes() { const s=await fs.promises.statfs(root); return Number(s.bavail)*Number(s.bsize); }

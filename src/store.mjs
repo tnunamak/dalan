@@ -38,6 +38,7 @@ import {migrateArtifactJournal} from './artifact-journal.mjs';
 import {migrateResultBindings} from './result-binding.mjs';
 import {migrateLocalAttachments} from './local-attachment-authority.mjs';
 import {localAttachmentPublicationRestriction,assertOrdinaryLocalAttachmentBoundary,hasLocalAttachment} from './local-attachment-result.mjs';
+import {migrateLocalAttachmentRoute} from './local-attachment-route.mjs';
 import {migrateJobRetention} from './job-retention.mjs';
 import {declareOrdinaryRetentionInTransaction,readOrdinaryRetention} from './ordinary-retention.mjs';
 import {migrateRequesterAllowance} from './requester-allowance.mjs';
@@ -1402,6 +1403,7 @@ export class Store {
       // Optional per-grant expiry: NULL keeps a grant open-ended, so existing grants never end.
       if(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tool_grants'").get()&&!this.db.prepare("SELECT 1 FROM pragma_table_info('tool_grants') WHERE name='expires_at'").get()) this.db.exec('ALTER TABLE tool_grants ADD COLUMN expires_at TEXT');
       migrateLentSnapshotRetention(this.db);
+      migrateLocalAttachmentRoute(this.db);
       migrateW2ReturnJournal(this.db);
       migrateW2InboxPositions(this.db);
       migrateW2OwnerPolicy(this.db);
