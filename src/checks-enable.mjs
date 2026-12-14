@@ -18,7 +18,7 @@ import { workspaceRoot } from './paths.mjs';
 
 export const DEFAULT_HOST_BUDGET = Object.freeze({ cpu_ms: 900000, wall_ms: 1200000, memory_bytes: 6442450944, processes: 512, disk_write_bytes: 2147483648, output_bytes: 262144 });
 export const NEEDS_LINUX = 'host checks need Linux; jobs on this repo return untested patches';
-const BACKUPS_KEPT = 5, BACKUP_SUFFIX = /\.bak-\d{8}T\d{9}Z$/;
+const BACKUPS_KEPT = 5, BACKUP_SUFFIX = /\.bak-\d{8}T\d{9}Z(?:-\d+)?$/;
 const refuse = (code, message) => Object.assign(new Error(`${code}: ${message}`), { code });
 const checkIdOk = id => typeof id === 'string' && /^[A-Za-z0-9_.-]{1,64}$/.test(id) && !id.includes('..');
 
@@ -103,8 +103,13 @@ function backupThenWrite(file, nextText) {
   if (current === nextText) return { changed: false, backup: null };
   let backup = null;
   if (current !== null) {
-    backup = `${file}.bak-${stamp()}`;
-    writeAtomic(backup, current, { createOnly: true });
+    // Two writes in the same millisecond get the same stamp; number the later backup instead of failing.
+    const at = stamp();
+    for (let n = 0; ; n++) {
+      backup = `${file}.bak-${at}${n ? `-${n}` : ''}`;
+      try { writeAtomic(backup, current, { createOnly: true }); break; }
+      catch (error) { if (error?.code !== 'EEXIST' || n >= 100) throw error; }
+    }
   }
   writeAtomic(file, nextText);
   if (backup) {
