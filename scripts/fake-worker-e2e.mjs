@@ -227,7 +227,7 @@ async function main() {
   const finishData = JSON.parse(finish.result.content[0].text);
   const dupFinish = await rpc(secret, 'tools/call', { name: 'finish', arguments: { request_id: requestId, claim_id: claimData.claim_id, outcome: 'completed', summary: 'fake worker completed one-line result', result: 'one-line result' } });
   assert(JSON.parse(dupFinish.result.content[0].text).receipt_id === finishData.receipt_id, 'duplicate finish changed receipt');
-  const changedFinish = await rpc(secret, 'tools/call', { name: 'finish', arguments: { request_id: requestId, claim_id: claimData.claim_id, outcome: 'completed', summary: 'changed summary', result: 'one-line result' } });
+  const changedFinish = await rpc(secret, 'tools/call', { name: 'finish', arguments: { request_id: requestId, claim_id: claimData.claim_id, outcome: 'completed', summary: 'fake worker completed one-line result', result: 'changed result' } });
   assert(changedFinish.result.isError, 'contradictory finish was accepted');
   log('PASS claim progress finish duplicates');
 

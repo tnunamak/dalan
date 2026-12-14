@@ -10,6 +10,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { PRE_UPGRADE_SUFFIX, stampOf } from './pre-migration-backup.mjs';
 import { isSealed, openSealed, readOwnerKey, readSealedHeader, snapshotKey } from './upgrade-snapshot.mjs';
 import { checkRestore, defaultWitnessRoot, historyState, homeIdOf, issuerGeneration, writeWitness } from './restore-witness.mjs';
+import { archiveRefusal, isArchive, markArchive } from './archive-marker.mjs';
 import { acquireSubscriptionStorage } from './subscription-storage.mjs';
 
 const MANUAL_SUFFIX = /\.backup-(\d{8}T\d{6}Z)(?:-(\d+))?\.bak$/;
@@ -26,7 +27,7 @@ export function inspectDatabase(file, { integrity = false } = {}) {
     db = new DatabaseSync(file, { readOnly: true });
     const schema = db.prepare('PRAGMA user_version').get().user_version;
     const tables = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(row => row.name));
-    const info = { schema, has_jobs_table: tables.has('assignments'), size: fs.statSync(file).size };
+    const info = { schema, has_jobs_table: tables.has('assignments'), size: fs.statSync(file).size, archive: isArchive(db) };
     if (integrity) info.integrity = db.prepare('PRAGMA integrity_check').get().integrity_check;
     return info;
   } catch (error) {
@@ -160,12 +161,13 @@ export function restoreDatabase(dbFile, source, { supported, apply = false, arch
     const found = inspectDatabase(stage.staged, { integrity: true });
     if (found.error) throw fail('restore_unreadable', `${file} is not a readable SQLite database (${found.error}); nothing was changed`);
     if (found.integrity !== 'ok') throw fail('restore_corrupt', `${file} failed SQLite integrity_check (${String(found.integrity).split('\n')[0]}); nothing was changed. Try an older copy: dalan restore --list`);
+    if (found.archive) throw archiveRefusal();
     if (!found.has_jobs_table || found.schema < 1) throw fail('restore_not_bridge', `${file} is a SQLite database but not a Dalan bridge database; nothing was changed`);
     if (found.schema > supported) throw fail('restore_too_new', `${file} is schema ${found.schema}, newer than this Dalan supports (${supported}); nothing was changed. Install the Dalan version that created it, or pick an older copy: dalan restore --list`);
     const candidate = historyState(stage.staged), header = readSealedHeader(file)?.header;
     if (header && header.history_digest !== candidate.history_digest) throw fail('restore_unreadable', `${file} does not hold the history its header records; nothing was changed. Try an older copy: dalan restore --list`);
     const backup = { path: file, schema: found.schema, size: fs.statSync(file).size, encrypted: !!header, jobs: candidate.high_water.assignments, newest: candidate.high_water.newest_created_at };
-    if (archive) return archiveCopy(stage, backup, path.resolve(archive), dir);
+    if (archive) return archiveCopy(stage, backup, path.resolve(archive), dir, now);
     const current = fs.existsSync(dbFile) ? { path: dbFile, ...countJobs(dbFile) } : null;
     const plan = { backup, current, jobs_not_in_backup: current && current.jobs != null ? (backup.newest ? countJobs(dbFile, backup.newest) : current.jobs) : null, applied: false };
     const issuer = issuerGeneration(configRoot), homeId = homeIdOf(dbFile);
@@ -214,10 +216,18 @@ export function restoreDatabase(dbFile, source, { supported, apply = false, arch
 
 // `dalan restore FILE --archive OUT`: the copy, opened for reading only, outside the home. It is never the current database, takes no witness
 // and changes nothing in the home.
-function archiveCopy(stage, backup, out, dir) {
+function archiveCopy(stage, backup, out, dir, now) {
   if (out === dir || out.startsWith(`${dir}${path.sep}`)) throw fail('restore_archive_inside_home', `${out} is inside the bridge data folder ${dir}; choose a folder outside the home. Nothing was written.`);
   if (!fs.statSync(path.dirname(out), { throwIfNoEntry: false })?.isDirectory()) throw fail('restore_archive_failed', `the folder ${path.dirname(out)} does not exist; create it first`);
-  try { fs.copyFileSync(stage.staged, out, fs.constants.COPYFILE_EXCL); fs.chmodSync(out, 0o400); }
-  catch (error) { throw fail('restore_archive_failed', `could not write ${out}: ${error.message}; nothing was changed`); }
+  try {
+    fs.copyFileSync(stage.staged, out, fs.constants.COPYFILE_EXCL);
+    fs.chmodSync(out, 0o600);
+    const db = new DatabaseSync(out);
+    try { markArchive(db, { now }); } finally { db.close(); }
+    fs.chmodSync(out, 0o400);
+  } catch (error) {
+    try { fs.chmodSync(out, 0o600); fs.unlinkSync(out); } catch { /* nothing was written */ }
+    throw fail('restore_archive_failed', `could not write ${out}: ${error.message}; nothing was changed`);
+  }
   return { backup, current: null, jobs_not_in_backup: null, applied: false, archived: out };
 }

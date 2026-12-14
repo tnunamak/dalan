@@ -65,3 +65,10 @@ test('the CLI accepts a resume route and still refuses a malformed one',()=>{
     assert.match(run('resume:claude:x').stderr+run('resume:claude:x').stdout,/invalid delivery/);
   } finally { fs.rmSync(home,{recursive:true,force:true}); }
 });
+test('the Store exposes what dalan status shows: counters used and remaining per kind, and the last dispositions',t=>{
+  const store=new Store(':memory:'); t.after(()=>store.db.close());
+  const status=store.w2Effects.status('owner',Date.now());
+  assert.deepEqual([status.continue.chain_limit,status.continue.binding_limit_24h,status.continue.owner_24h.limit,status.continue.window_minutes],[2,4,8,15]);
+  assert.deepEqual([status.attention.chain_limit_24h,status.attention.binding_limit_24h,status.attention.owner_24h.limit],[2,6,12]);
+  assert.equal(status.continue.owner_24h.remaining,8); assert.deepEqual(status.recent,[]);
+});

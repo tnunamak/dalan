@@ -159,7 +159,8 @@ try {
     s.submit(payload('mg_q',iso(now-MIN+2*MIN)),'thread-x','e','owner');s.submit(payload('mg_c',iso(now+HOUR)),'thread-x','e','owner');s.submit(payload('mg_f',iso(now+HOUR)),'thread-x','e','owner');
     const c=s.claim('mg_c','dot','local-principal',6);const f=s.claim('mg_f','dot','local-principal',6);s.finish('mg_f',f.claim_id,'completed','x','y');
     preWorkerFixture(s);
-    s.db.exec('DROP INDEX assignments_expiry; ALTER TABLE assignments DROP COLUMN valid_until; ALTER TABLE assignments DROP COLUMN cancelled_reason; PRAGMA user_version=26;');s.db.close();
+    // A v26 database has no settlement trigger, which reads cancelled_reason.
+    s.db.exec('DROP TRIGGER settlement_terminal; DROP INDEX assignments_expiry; ALTER TABLE assignments DROP COLUMN valid_until; ALTER TABLE assignments DROP COLUMN cancelled_reason; PRAGMA user_version=26;');s.db.close();
     s=new Store(file,{now:()=>now,limits});
     assert(s.db.prepare('PRAGMA user_version').get().user_version===84,'migration 27 version');
     const v=id=>s.db.prepare('SELECT valid_until FROM assignments WHERE request_id=?').get(id).valid_until;

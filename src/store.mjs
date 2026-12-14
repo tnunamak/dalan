@@ -1,4 +1,5 @@
 import {recordSubmitAdmission,setupAdmissionAccuracy} from './admission-accuracy.mjs';
+import { W1Exchanges, migrateW1Exchanges, pendingStartBound } from './w1-exchange-ledger.mjs';
 import { DispatchDeadlines, migrateDispatchDeadlines, pickupAge } from './dispatch-deadlines.mjs';
 import { migratePickupEvidence } from './pickup-evidence.mjs';
 import { assignmentInput } from './assignment-input.mjs';
@@ -6,9 +7,10 @@ import {blockedReportReason,checkBlockedReportReason,checkFinishResult} from './
 import {implementationGuidance,implementationCompletionWarning,repositoryReadJob,REPOSITORY_READ_GUIDANCE,SEALED_PATCH_TURN_BACK,sealedPatchBlockedFinish} from './implementation-patch-guidance.mjs';
 import {starvationSchema} from './worker-starvation.mjs';
 import {collectWorkTiming,summarizeWorkTiming} from './work-timing.mjs';
+import {deliveryUnknown,startReceipt} from './delivery-unknown.mjs';
 import {workerPushStatus} from './worker-push-status.mjs';
 import {WORK_CONTRACT_VERSION} from './contract-versions.mjs';
-import {attemptRef,continuingEvent,continuingPage,isContinuingEventKind,readContinuingW2Rows,setupContinuingEvents} from './continuing-events.mjs';
+import {OVERLAP_REASON,SUBAGENT_OFFER_REMEDIES,SUBAGENT_OFFER_UNRESOLVED,attemptRef,continuingEvent,continuingPage,isContinuingEventKind,readContinuingW2Rows,setupContinuingEvents} from './continuing-events.mjs';
 import {migrateWorkRecovery,isRecoveryCheckpoint,saveWorkCheckpoint,projectWorkRecovery} from './work-recovery.mjs';
 import {PullQueue,migratePullQueue,PULL_PAGE_PREFIX} from './pull-queue.mjs';
 import { defaultPath } from './paths.mjs';
@@ -26,6 +28,7 @@ import { TRUST } from './execution.mjs';
 import { inferWorkerReport, observeTransition } from './failure-type.mjs';
 import { backupBeforeMigration } from './pre-migration-backup.mjs';
 import { ownerKeyRequired, snapshotKey } from './upgrade-snapshot.mjs';
+import { archiveRefusal, isArchive } from './archive-marker.mjs';
 import { schemaRefusalFix } from './db-backup.mjs';
 import { ownerAccessError, refusalText } from './requester-advice.mjs';
 import { homeOwnerTokens, readOwnerSecret } from './owner-capability.mjs';
@@ -49,17 +52,19 @@ import {migrateLentSnapshotRetention} from './lent-snapshot.mjs';
 import {migrateProtocolOwnerWaiters,materializeProtocolWaiters} from './protocol-owner-waiters.mjs';
 import {bindW2Return,migrateW2ReturnJournal,readW2Admission,readW2Archive,readW2Return,recordW2Lifecycle,w2ReturnIntent} from './w2-return-journal.mjs';
 import {createW2InboxPositions,migrateW2InboxPositions} from './w2-inbox-question.mjs';
+import {ownerInboxStream} from './w2-owner-inbox-stream.mjs';
 import {migrateW2OwnerPolicy} from './w2-owner-policy.mjs';
 import {migrateW2Installation} from './w2-installation.mjs';
 import {createW2Effects,migrateW2Effects} from './w2-effects.mjs';
 import {migrateConsumption,consumptionOf,recordReceipt,settleConsumedWaitNotices,unreceiptedResults} from './consumption.mjs';
 import {backfillAttentionReceipts} from './owner-attention.mjs';
+import {createSettlement,limitsSettlement,migrateSettlement} from './w4-settlement.mjs';
 import {finishProtocol} from './protocol-finish.mjs';
 import {answerProtocolQuestion,cancelProtocolJob} from './protocol-owner-mutations.mjs';
 import {defineProtocolRetentionInTransaction,assertProtocolAvailable as checkProtocolAvailable} from './protocol-retention.mjs';
 import {migrateProtocolDelivery} from './protocol-delivery-driver.mjs';
 import {migrateProtocolStopObserver} from './protocol-stop-observer.mjs';
-import { canonicalBusyFinishAttachments, migrateDelegatedResults, guardDelegatedDeliveryStates, recordDelegatedResult, readDelegatedResult, readPrivateBusyFinishReplay } from './delegated-results-store.mjs';
+import { canonicalFinishAttachments, finishReplayIdentity, migrateDelegatedResults, guardDelegatedDeliveryStates, recordDelegatedResult, readDelegatedResult, readPrivateFinishReplay } from './delegated-results-store.mjs';
 import { HOST_CHECK_EVIDENCE_SCOPE, isBridgeVerified } from './delegated-result-fields.mjs';
 import { delegatedCandidate, migrateDelegatedReceipts, recordDelegatedReceipts, recordDelegatedUse } from './delegated-receipts-store.mjs';
 import { bindFinishMaterialization, FINISH_MATERIALIZATION } from './delegated-materialized-candidate.mjs';
@@ -433,7 +438,12 @@ export function loadRedeliveryLimits(file=defaultPath(os.homedir(),'.config/dot-
   const ownerThreadId=value.owner_thread_id??null;
   if(ownerThreadId!==null&&(typeof ownerThreadId!=='string'||!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(ownerThreadId)))
     throw new Error('invalid owner_thread_id');
-  return {dispatchBoundMs,startBoundMs,ownerThreadId,intervalMs,maxCount,silenceMs,claimIdleWarningMs,leaseMs,recentClaimWorkMs,maxUnstartedClaims,workerClaimLeaseMs,...(Object.keys(workerClaimSilenceMs).length?{workerClaimSilenceMs}:{}),...(Object.keys(workerRunCapMs).length?{workerRunCapMs}:{}),...(maxClaimExpiriesPerJob===null?{}:{maxClaimExpiriesPerJob}),...(fairRequeue?{fairRequeue}:{}),...(Object.keys(workerHeartbeatMs).length?{workerHeartbeatMs}:{}),workerPostStartHoldMs,workerClaimHint,...(Object.keys(workerMaxClaims).length?{workerMaxClaims}:{}),...(Object.keys(workerCallerReserve).length?{workerCallerReserve}:{}),workerClaimMinGapMs,laneCapacity,rewakeMs,rewakeWindowMs,rewakeStaleMs,breakSilenceMs,breakProbeMs,maxClaimsPerHour,maxToolCallsPerHour,maxToolCallsPer24h,maxResponseBytesPer24h,maxResponseBytesPerHour};
+  // W4 settlement: how many jobs may be open at once, and how long after submit a job is ended if nothing else ended it.
+  const settlementCapacity=value.settlement_capacity;
+  if(settlementCapacity!==undefined&&(!Number.isSafeInteger(settlementCapacity)||settlementCapacity<1||settlementCapacity>100000)) throw new Error('invalid settlement_capacity');
+  const settlementHorizonMs=value.settlement_horizon_ms;
+  if(settlementHorizonMs!==undefined&&(!Number.isSafeInteger(settlementHorizonMs)||settlementHorizonMs<3600000||settlementHorizonMs>2592000000)) throw new Error('invalid settlement_horizon_ms');
+  return {...(settlementCapacity===undefined?{}:{settlementCapacity}),...(settlementHorizonMs===undefined?{}:{settlementHorizonMs}),dispatchBoundMs,startBoundMs,ownerThreadId,intervalMs,maxCount,silenceMs,claimIdleWarningMs,leaseMs,recentClaimWorkMs,maxUnstartedClaims,workerClaimLeaseMs,...(Object.keys(workerClaimSilenceMs).length?{workerClaimSilenceMs}:{}),...(Object.keys(workerRunCapMs).length?{workerRunCapMs}:{}),...(maxClaimExpiriesPerJob===null?{}:{maxClaimExpiriesPerJob}),...(fairRequeue?{fairRequeue}:{}),...(Object.keys(workerHeartbeatMs).length?{workerHeartbeatMs}:{}),workerPostStartHoldMs,workerClaimHint,...(Object.keys(workerMaxClaims).length?{workerMaxClaims}:{}),...(Object.keys(workerCallerReserve).length?{workerCallerReserve}:{}),workerClaimMinGapMs,laneCapacity,rewakeMs,rewakeWindowMs,rewakeStaleMs,breakSilenceMs,breakProbeMs,maxClaimsPerHour,maxToolCallsPerHour,maxToolCallsPer24h,maxResponseBytesPer24h,maxResponseBytesPerHour};
 }
 
 // Gates that cap one rolling hour. They hold background work before agent-requested work (see rollingUsage).
@@ -576,6 +586,7 @@ export class Store {
     this.dbPath=databasePath(file);
     let storage;
     try {
+      if(isArchive(this.db)) throw archiveRefusal();
       this.db.exec('PRAGMA busy_timeout=30000');
       const version = this.db.prepare('PRAGMA user_version').get().user_version;
       if (version > SUPPORTED_SCHEMA_VERSION) throw unsupportedSchemaVersion(version,this.dbPath);
@@ -640,10 +651,13 @@ export class Store {
         CREATE INDEX IF NOT EXISTS artifacts_upload_stage_request ON artifacts(request_id)
           WHERE kind='upload' AND sealed=0;`);
       this.deadlines=new DispatchDeadlines(this.db,{observeSettlements:options.observeDispatchDeadlineSettlements===true});
+      this.w1Exchanges=new W1Exchanges(this.db,()=>this.nowMs());
       this.ensureReadIndexes();
       this.pullQueue=new PullQueue(this);
       this.initializeLeaseClock();
       this.initializeSubscriptionStorage();
+      this.settlement=createSettlement(this,{...limitsSettlement(this.limits),...options.settlement});
+      this.transaction(()=>this.settlement.backfillInTransaction());
     } catch(error) { this.db.close(); throw error; } finally { storage?.release(); }
     if(options.markProfileModeSeen===true) this.markProfileModeSeen();
     if(options.deferSubscriptionRetirement!==true) this.retireUnknownSubscriptions();
@@ -1447,6 +1461,7 @@ export class Store {
       migrateLocalAttachmentRoute(this.db);
       migrateLocalAttachmentVerifications(this.db);
       migrateW2ReturnJournal(this.db);
+      migrateW1Exchanges(this.db);
       migrateW2InboxPositions(this.db);
       migrateW2OwnerPolicy(this.db);
       migrateW2Installation(this.db);
@@ -1460,6 +1475,8 @@ export class Store {
       // Which entry point admitted the job (src/requester-route.mjs). Nullable: rows from before it are reported as unrecorded.
       if(!this.db.prepare("SELECT 1 FROM pragma_table_info('assignments') WHERE name='requester_route'").get())this.db.exec('ALTER TABLE assignments ADD COLUMN requester_route TEXT');
       migrateScopeConfirmations(this.db);
+      // W4 settlement envelopes: additive, after assignments, claims and reports exist (its triggers read them).
+      migrateSettlement(this.db);
       guardDelegatedDeliveryStates(this.db);
       // The lifecycle type list grows without a schema step of its own (work_started joined after 72). A table built
       // before a type was added rejects every write of it, so widen it on every open; a current table is left as it is.
@@ -2363,7 +2380,18 @@ export class Store {
       if(this.db.prepare('SELECT subagent_id FROM continuing_subagent_jobs WHERE request_id=?').get(linked)?.subagent_id!==subagentId)
         throw ownerAccessError('subagent_unavailable');
     }
-    return {id:subagentId,binding};
+    // v3 Rv3-A: new logical work after an unresolved offer needs a named choice: wait, stop, or explicit overlap.
+    let overlap=false;
+    if(!known&&exists&&!links.some(Boolean)) {
+      if(options.overlap!==undefined&&typeof options.overlap!=='boolean') throw new Error('invalid overlap');
+      const open=this.db.prepare(`SELECT j.request_id FROM continuing_subagent_jobs j JOIN assignments a ON a.request_id=j.request_id
+        WHERE j.subagent_id=? AND a.status IN ('queued','claimed') ORDER BY j.seq LIMIT 1`).get(subagentId);
+      if(open&&options.overlap===true) overlap=true;
+      else if(open) throw Object.assign(new Error(`subagent_offer_unresolved: ${open.request_id} is still open on this handle. `+
+        'Wait for it (dalan_work_recover), stop it (dalan_work_withdraw while queued, otherwise cancel), or resend with overlap:true.'),
+        {code:SUBAGENT_OFFER_UNRESOLVED,unresolved_request_id:open.request_id,remedies:SUBAGENT_OFFER_REMEDIES});
+    }
+    return {id:subagentId,binding,overlap};
   }
   readW2Admission(id,ownerToken) {
     this.owner(id,ownerToken);
@@ -2408,6 +2436,10 @@ export class Store {
       throw new Error('w2_inbox_invalid_options');
     return positions.read(scope,options);
   }
+
+  // Operator-authenticated callers only: the bridge-wide owner inbox stream and its one server-stored position.
+  readOwnerInboxPage(options={}) { return ownerInboxStream(this).read(options); }
+  acknowledgeOwnerInboxPage(receipt) { return ownerInboxStream(this).acknowledge(receipt); }
 
   acknowledgeW2InboxPage(id,ownerToken,binding,receipt) {
     return this.inTransaction(()=>{
@@ -2536,6 +2568,8 @@ export class Store {
     if(requesterRoute)this.db.prepare('UPDATE assignments SET requester_route=? WHERE request_id=?').run(requesterRoute,id);
     if(typeof parentGeneration==='string')this.db.prepare('UPDATE assignments SET parent_generation=? WHERE request_id=?').run(parentGeneration,id);
     if(relationship) this.db.prepare('UPDATE assignments SET relationship_id=? WHERE request_id=?').run(relationship.relationship_id,id);
+    // W4: the job's settlement envelope commits with its admission, or the whole submit is refused.
+    this.settlement.reserveInTransaction(id);
     if(subagent) {
       const worker=targetWorker??'dot', relation=relationship?.relationship_id??null;
       if(subagent.binding) {
@@ -2553,6 +2587,7 @@ export class Store {
     this.db.prepare('UPDATE assignments SET valid_until=?,valid_until_source=? WHERE request_id=?').run(effectiveValidUntil,requestedValidUntil?'requester':effectiveValidUntil?'queue_p90':null,id);
     this.recordPrPreflight(id,'submit',payload,preflight);
     this.lifecycle(id,'queued','owner',null,null);
+    if(subagent?.overlap) this.db.prepare("UPDATE continuing_events SET reason=? WHERE request_id=? AND kind='queued'").run(OVERLAP_REASON,id);
     if(protocol) {
       this.db.prepare('INSERT INTO protocol_jobs VALUES(?,?)').run(id,JSON.stringify(canonical(protocol)));
       defineProtocolRetentionInTransaction(this,id);
@@ -4047,7 +4082,7 @@ export class Store {
     const delivery=this.db.prepare('SELECT id,kind,state,attempts,last_error,argv,attempt_started_at,attempt_id,last_reconciled_at,uncertain_reason,terminal_at,terminal_reason FROM notifications WHERE request_id=? ORDER BY created_at').all(id).map(n=>({...n,argv:n.argv?JSON.parse(n.argv):null}));
     // The durable terminal notification (no blocker/question body) is inserted
     // with the report. Its stable ID is not an attempt ID or consumer ACK.
-    const terminalNotice=report&&!this.isProtocolJob(id)?this.db.prepare(`SELECT id,state,attempts,attempt_started_at FROM notifications
+    const terminalNotice=report&&!this.isProtocolJob(id)?this.db.prepare(`SELECT id,state,attempts,attempt_started_at,uncertain_reason FROM notifications
       WHERE request_id=? AND kind IN ('t3','wait') AND body IS NULL ORDER BY rowid LIMIT 1`).get(id):null;
     const requesterAck=terminalNotice&&a.delivery_adapter==='t3'?this.db.prepare(`SELECT acknowledged_at FROM legacy_result_acks
       WHERE request_id=? AND event_id=? AND report_receipt_id=? AND thread_id=? AND environment_id=?`)
@@ -4055,7 +4090,7 @@ export class Store {
     const resultDelivery=terminalNotice?{
       report_receipt_id:report.receipt_id,event_id:terminalNotice.id,accepted_at:report.created_at,
       attempt_state:terminalNotice.attempts>0||terminalNotice.attempt_started_at!==null?'attempt_observed':'not_attempted',
-      delivery_state:terminalNotice.state,acknowledgment:requesterAck?'acknowledged':'not_observed',
+      delivery_state:terminalNotice.state,...deliveryUnknown(terminalNotice.state,terminalNotice.uncertain_reason),acknowledgment:requesterAck?'acknowledged':'not_observed',
       ...(requesterAck?{acknowledged_at:requesterAck.acknowledged_at}:{}),
     }:null;
     const watch=this.db.prepare('SELECT deadline,state,updated_at,notification_id FROM watches WHERE request_id=?').get(id) || null;
@@ -4069,7 +4104,8 @@ export class Store {
         WHERE q.request_id=? AND q.claim_id=? AND q.epoch=? LIMIT 1`).get(id,claimRow.claim_id,claimRow.epoch);
     const events=this.db.prepare(`SELECT request_id,claim_id,epoch,worker,type,at,outcome,source,actor,reason
       FROM lifecycle_events WHERE request_id=? ORDER BY id`).all(id);
-    const timing=summarizeWorkTiming(collectWorkTiming(events),id,a.status);
+    const timingSummary=summarizeWorkTiming(collectWorkTiming(events),id,a.status);
+    const timing={...timingSummary,start_receipt:startReceipt(timingSummary.first_substantive_at)};
     const lifecycle_events=events.map(({type,at,actor,reason})=>({type,at,actor,reason,
       ...(report?.delegated_result&&type.startsWith('check_')?{evidence_scope:HOST_CHECK_EVIDENCE_SCOPE}:{})}));
 
@@ -5069,6 +5105,8 @@ export class Store {
       return {request_id:id,claim_id:old.claim_id,epoch:old.epoch,assignment:JSON.parse(a.payload),owner_notes:this.ownerNotes(id),duplicate:true,guidance:this.guidanceFor(worker,JSON.parse(a.payload)),...this.destinationClaimFields(id)};
     }
     if(takeover&&this.leaseExpired(old)&&this.db.prepare(`SELECT 1 FROM assignments WHERE request_id=? AND ${expired(this.nowMs())}`).get(id)) throw new Error(expiredError(a.valid_until));
+    // W4: every new grant (claim, finish refill, policy acquire, handoff launch) checks drain health and this job's envelope.
+    this.settlement.assertClaimableInTransaction(id);
     this.requireRepositoryReady(JSON.parse(a.payload),worker);
     runCap??=this.acquireWorkerRunCap(worker,subject,acquisitionId);
     this.requireOpenWorkerRunCap(runCap);
@@ -5766,15 +5804,15 @@ export class Store {
     ({outcome,summary}=this.finishPatchOutcome(id,claimId,outcome,summary));
     const old=this.db.prepare('SELECT * FROM reports WHERE request_id=?').get(id);
     if(old) {
-      const replay=readPrivateBusyFinishReplay(this.db,id,old.receipt_id);
-      if(replay!==undefined) {
-        const attachmentSet=canonicalBusyFinishAttachments(replayArtifactIds);
-        if(replay?.version!==1||attachmentSet===null||old.outcome!==submittedOutcome||
-          old.result!==result||replay.attachment_set!==attachmentSet) {
-          throw new Error(JSON.stringify({error:'already_accepted',message:'This finish already has a different stored result or attachment set.',
-            request_id:id,receipt_id:old.receipt_id}));
-        }
-      } else if(old.outcome!==outcome||old.summary!==summary||old.result!==result) throw new Error('contradictory report: this request already has a different stored report, which is kept; do not call finish again with other text. Call list_pending for your next job.');
+      // A changed display summary replays; the first accepted summary stays. A report stored
+      // before its attachment set was kept compares its stored outcome and exact result only.
+      const replay=readPrivateFinishReplay(this.db,id,old.receipt_id), attachmentSet=canonicalFinishAttachments(replayArtifactIds);
+      const stored=replay===undefined?finishReplayIdentity({outcome:old.outcome,result:old.result,attachmentSet}):
+        replay?.version===1?finishReplayIdentity({outcome:replay.outcome??old.outcome,result:old.result,attachmentSet:replay.attachment_set}):null;
+      const submitted=finishReplayIdentity({outcome:replay===undefined?outcome:submittedOutcome,result,attachmentSet});
+      if(submitted===null||stored!==submitted) throw new Error(JSON.stringify({error:'already_accepted',
+        message:'This request already has a different accepted outcome, result or attachment set, which is kept. Do not call finish again with other text; call list_pending for your next job.',
+        request_id:id,receipt_id:old.receipt_id}));
       const completionWarning=old.workspace_evidence?JSON.parse(old.workspace_evidence)?.implementation_completion_warning:null; return {...(completionWarning?{completion_warning:completionWarning}:{}),receipt_id:old.receipt_id,request_id:id,duplicate:true,late:!!old.late,...Store.resultAuthority(!!old.late)};
     }
     checkFinishResult(result,summary,{allowExplicitEmpty:outcome!=='completed'});
@@ -5855,7 +5893,7 @@ export class Store {
     this.db.prepare('INSERT INTO notifications(id,kind,request_id,created_at) VALUES(?,?,?,?)').run(notificationId,this.deliveryKind(id,'t3'),id,this.stamp());
     recordDelegatedResult(this.db,{requestId:id,receipt,notificationId,at:iso(recordedAt),outcome,
       reason:blockedReportReason(summary),implementation:a.execution_scope==='implementation',evidence,sealedCandidate,
-      materializedCandidate:materialization?.candidate});
+      materializedCandidate:materialization?.candidate,replay:{outcome:submittedOutcome,attachmentSet:canonicalFinishAttachments(replayArtifactIds)}});
     recordDelegatedReceipts(this.db,{reportId:receipt,requestId:id,claimId,epoch:claim.epoch,
       notificationId,at:iso(recordedAt),candidate:sealedCandidate});
     this.updatePickupClock(claim.worker);
@@ -6329,6 +6367,8 @@ export class Store {
       // The finished result reached the owner's T3 thread: a 't3' notification the bridge sent ('delivered' via finishAttempt) or
       // that the transcript check confirmed ('delivered' via reconciled). A sent-but-uncertain, failed or pending one does not count.
       delivered_t3:!!one("SELECT 1 FROM notifications WHERE request_id=? AND kind='t3' AND state='delivered' LIMIT 1",id),
+      // delivered_t3 false is "not confirmed", not "not delivered": an uncertain notice stays an unknown with its reason.
+      delivery_unknown:(n=>n?deliveryUnknown(n.state,n.uncertain_reason):null)(one("SELECT state,uncertain_reason FROM notifications WHERE request_id=? AND kind='t3' AND state IN ('uncertain','uncertain_terminal') ORDER BY created_at DESC LIMIT 1",id)),
       cancelled_at:a.cancelled_at,cancelled_reason:a.cancelled_reason??null,cancelled_by_owner:cancelActor==='owner',read:a.owner_read_at!==null,
       ...this.failureFields(id),
       unanswered_blocker:lastBlocker&&(lastAnswer===null||lastBlocker.created_at>lastAnswer)?{text:lastBlocker.note,at:lastBlocker.created_at}:null,
@@ -6676,7 +6716,13 @@ export class Store {
     // A start is seen only through workspace reads, and a workspace exists only for a job with one pinned input.
     let workspace=false;
     try { assignmentInput(JSON.parse(a.payload)); workspace=true; } catch { /* no workspace: the start cannot be observed */ }
-    this.deadlines.claim({requestId:a.request_id,claimId,worker,at,bound:this.limits.startBoundMs??defaultRedeliveryLimits.startBoundMs,
+    // W1: the start bound is a per-route policy clamped to the earlier job, grant-lease and run-cap bound.
+    const held=this.db.prepare('SELECT lease_deadline_at,run_cap_deadline_at FROM claims WHERE request_id=? AND claim_id=?').get(a.request_id,claimId);
+    const ms=value=>value?Date.parse(value):null,atMs=Date.parse(at);
+    const {bound_ms,policy}=pendingStartBound({worker,legacyBoundMs:this.limits.startBoundMs??defaultRedeliveryLimits.startBoundMs,atMs,
+      jobDeadlineMs:ms(this.db.prepare('SELECT valid_until FROM assignments WHERE request_id=?').get(a.request_id)?.valid_until),
+      leaseDeadlineMs:ms(held?.lease_deadline_at),runCapMs:ms(held?.run_cap_deadline_at)});
+    this.deadlines.claim({requestId:a.request_id,claimId,worker,at,bound:bound_ms,policy,
       observable:workspace&&this.workspaceReadsAvailable(worker,a.request_id)});
     this.updatePickupClock(worker,at);
   }
@@ -6927,7 +6973,7 @@ export class Store {
       return [worker,{...dispatchState(evidence.free_lanes,queuedByWorker.get(worker)),free_lanes_for_callers:evidence.free_lanes_for_callers,...(evidence.worker_max_claims===undefined?{}:{worker_max_claims:evidence.worker_max_claims})}];
     }));
     const released=this.db.prepare("SELECT id,id notice_id,request_id,message_id,subscription_id,attempt_id,attempt_started_at,terminal_at,terminal_reason FROM notifications WHERE state='uncertain_terminal' ORDER BY terminal_at DESC LIMIT 20").all();
-    return {...(legacyScope==='dot'?{ordinary_dot_rewake:this.ordinaryRewakeStatus()}:{}),held_wakes:this.db.prepare("SELECT count(*) n FROM notifications WHERE held_kind IS NOT NULL AND state IN ('pending','quiet')").get().n,dispatch,dispatch_obligations:this.dispatchObligations(),liveness_scope:legacyScope,counts,counts_scope:'global',by_worker,priority_counts,priority_counts_scope:'global',skipped_by_worker:(skipped=>({count:skipped.length,request_ids:skipped.slice(0,20).map(x=>x.request_id)}))(this.skippedByDot()),claim_denied:{count:denied.length,request_ids:denied.map(d=>d.request_id).slice(0,20),capacity_hold_until:this.capacityHoldUntil()},subscriptions_active:active.length,last_verified:sub?.verified_at||null,oldest_pending:oldest,last_claim:lastClaim,last_claim_at:lastClaim,subscription,queued_without_active_subscription:dotQueuedWithoutSubscription,oldest_queue_age_ms:oldest?this.nowMs()-Date.parse(oldest):null,uncertain_deliveries:uncertain,uncertain_terminal_deliveries:released,queued_expired:queuedExpired,queued_expired_requeued:queuedExpiredRequeued,paused:!!pause.paused_at,pause_reason:pause.reason,...(({items,...rest})=>rest)(this.liveness(limits,capacity)),worker_break:this.breakState(),throttle,budget,...this.allocatorStatus(),...statusEvidence(this)};
+    return {...(legacyScope==='dot'?{ordinary_dot_rewake:this.ordinaryRewakeStatus()}:{}),held_wakes:this.db.prepare("SELECT count(*) n FROM notifications WHERE held_kind IS NOT NULL AND state IN ('pending','quiet')").get().n,dispatch,dispatch_obligations:this.dispatchObligations(),liveness_scope:legacyScope,counts,counts_scope:'global',by_worker,priority_counts,priority_counts_scope:'global',skipped_by_worker:(skipped=>({count:skipped.length,request_ids:skipped.slice(0,20).map(x=>x.request_id)}))(this.skippedByDot()),claim_denied:{count:denied.length,request_ids:denied.map(d=>d.request_id).slice(0,20),capacity_hold_until:this.capacityHoldUntil()},subscriptions_active:active.length,last_verified:sub?.verified_at||null,oldest_pending:oldest,last_claim:lastClaim,last_claim_at:lastClaim,subscription,queued_without_active_subscription:dotQueuedWithoutSubscription,oldest_queue_age_ms:oldest?this.nowMs()-Date.parse(oldest):null,uncertain_deliveries:uncertain,uncertain_terminal_deliveries:released,queued_expired:queuedExpired,queued_expired_requeued:queuedExpiredRequeued,paused:!!pause.paused_at,pause_reason:pause.reason,...(({items,...rest})=>rest)(this.liveness(limits,capacity)),worker_break:this.breakState(),throttle,budget,settlement:this.settlement.status(),...this.allocatorStatus(),...statusEvidence(this)};
   }
   // Minutes in the last 24 hours when a reserved lane sat free with no caller job waiting for this worker.
   // A reserved lane is free exactly when the worker holds fewer live claims than its caller capacity: filler

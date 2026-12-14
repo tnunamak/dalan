@@ -543,6 +543,35 @@
           }
         }
       }
+    },
+    "cancellation": {
+      "description": "Per advertised MCP revision, which client cancellation combinations a test observed. 'observed' names a case that the cancellation test defines; every other combination stays 'unqualified' with its reason.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "2024-11-05",
+        "2025-03-26",
+        "2025-06-18",
+        "2025-11-25",
+        "2026-07-28"
+      ],
+      "properties": {
+        "2024-11-05": {
+          "$ref": "#/$defs/cancellationRow"
+        },
+        "2025-03-26": {
+          "$ref": "#/$defs/cancellationRow"
+        },
+        "2025-06-18": {
+          "$ref": "#/$defs/cancellationRow"
+        },
+        "2025-11-25": {
+          "$ref": "#/$defs/cancellationRow"
+        },
+        "2026-07-28": {
+          "$ref": "#/$defs/cancellationRow"
+        }
+      }
     }
   },
   "allOf": [
@@ -692,5 +721,73 @@
         }
       }
     }
-  ]
+  ],
+  "$defs": {
+    "cancellationEntry": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "state",
+            "case"
+          ],
+          "properties": {
+            "state": {
+              "const": "observed"
+            },
+            "case": {
+              "type": "string",
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}/[a-z-]+$"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "state",
+            "reason"
+          ],
+          "properties": {
+            "state": {
+              "const": "unqualified"
+            },
+            "reason": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      ]
+    },
+    "cancellationRow": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "disconnect_before_commit",
+        "disconnect_after_commit",
+        "explicit_cancel",
+        "shared_stream_loss",
+        "resumption"
+      ],
+      "properties": {
+        "disconnect_before_commit": {
+          "$ref": "#/$defs/cancellationEntry"
+        },
+        "disconnect_after_commit": {
+          "$ref": "#/$defs/cancellationEntry"
+        },
+        "explicit_cancel": {
+          "$ref": "#/$defs/cancellationEntry"
+        },
+        "shared_stream_loss": {
+          "$ref": "#/$defs/cancellationEntry"
+        },
+        "resumption": {
+          "$ref": "#/$defs/cancellationEntry"
+        }
+      }
+    }
+  }
 }

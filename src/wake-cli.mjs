@@ -1,12 +1,15 @@
 // `dalan wake` (the owner's switch, and the SessionStart hook's record) and `dalan resume-run` (the runner the bridge starts).
 import fs from 'node:fs';
 import { spawn } from 'node:child_process';
-import { CONTINUATION_UNAVAILABLE, claudeAncestor, continuationPartsLive, continuationUnavailableReason, inspectClaudeSession, lastWake, readWakeConfig, recordSession, setWake } from './wake.mjs';
+import { CONTINUATION_UNAVAILABLE, claudeAncestor, continuationPartsLive, continuationUnavailableReason, inspectClaudeSession, readWakeConfig, recordSession, setWake } from './wake.mjs';
+import { W2_LIMITS } from './w2-effects.mjs';
 
-export function wakeStatus({configDir,dataDir}) {
-  const config=readWakeConfig(configDir);
-  return {enabled:continuationPartsLive()&&config.harnesses.claude?.enabled===true,qualified:continuationPartsLive(),harnesses:config.harnesses,caps:{per_chain:config.caps.chain,per_session:config.caps.binding,
-    per_owner:config.caps.owner,window_hours:config.caps.windowMs/3600000},last:lastWake(dataDir)};
+/** The caps are the ledger's named constants. Counters used and remaining, and why each wake was refused, come from the bridge
+ *  as `effects` in `dalan status --json` (the Store owns them). */
+export function wakeStatus({configDir}) {
+  const config=readWakeConfig(configDir), {continue:limits}=W2_LIMITS;
+  return {enabled:continuationPartsLive()&&config.harnesses.claude?.enabled===true,qualified:continuationPartsLive(),harnesses:config.harnesses,
+    caps:{per_chain:limits.chain,per_session_24h:limits.binding24h,per_owner_24h:limits.owner24h,event_window_minutes:limits.windowMs/60000}};
 }
 
 export function wakeCommand(args,{configDir,dataDir,env=process.env}) {

@@ -988,6 +988,8 @@ try {
     // Once the handed job is finished, a late retry of the first finish must not take another queued job.
     const chained = await b.finish(one.next_job);
     assert.equal(chained.next_job?.request_id, 'req_live_r2', 'finishing the handed job hands out the next one');
+    assert.equal(one.finish_exchange?.disposition, 'granted', JSON.stringify(one));
+    assert.equal(one.finish_exchange?.taken_request_id, one.next_job.request_id);
     await b.submit('req_live_r3');
     const late = await b.finish(job);
     assert.equal(late.next_job, undefined, `a late retry took a second job: ${JSON.stringify(late)}`);
@@ -1004,6 +1006,13 @@ try {
     const waited = Date.now() - started;
     assert.equal(done.queue_empty, true, JSON.stringify(done));
     assert.equal(done.next_job, undefined);
+    // W1 finish exchange: the empty finish recorded one typed zero, and a replay reads it back and grants nothing.
+    assert.equal(done.finish_exchange?.disposition, 'no_matching_work', JSON.stringify(done));
+    await b.submit('req_live_e_late');
+    const replayed = await b.finish(job);
+    assert.equal(replayed.next_job, undefined, 'a replayed finish never reallocates');
+    assert.equal(replayed.finish_exchange?.disposition, 'no_matching_work');
+    assert.deepEqual(await b.queuedIds(), ['req_live_e_late']);
     assert.ok(waited < 1000, `no wait on an empty queue: ${waited} ms`);
     assert.ok(done.receipt_id, 'the report is stored whatever the wait does');
     pass('live profile, empty queue: finish answers queue_empty at once with no next_job');

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {DatabaseSync} from 'node:sqlite';
 import {readFileSync} from 'node:fs';
-import {createA2aRequester} from './a2a-requester.mjs';
+import {createA2aRequester,assertA2aRequesterConfig} from './a2a-requester.mjs';
 
 const endpoint='https://fixture.invalid/a2a', a={issuer:'iss',subject:'owner-a',client_id:'fixture',connection_id:'a',worker:'requester'},
   b={...a,subject:'owner-b',connection_id:'b'};
@@ -102,4 +102,11 @@ test('initial unknown acceptance can later recover by GET without resubmitting',
     assert.equal(known.result.contextId,unknown.result.contextId);
     assert.equal(offers,1);
   }finally{db.close();}
+});
+
+test('startup rule: built-in auth, a pinned connection, and a separate configured target', () => {
+  const workers={workers:new Map([['client',{}],['inbound',{}]])},ok={builtin:true,worker:'client',connection:'c1',target:'inbound',workers};
+  assertA2aRequesterConfig(ok);
+  for(const bad of [{builtin:false},{connection:''},{target:'client'},{target:'missing'},{worker:'missing'}])
+    assert.throws(()=>assertA2aRequesterConfig({...ok,...bad}),/A2A requester requires/);
 });

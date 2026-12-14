@@ -30,7 +30,8 @@ export function migrateDispatchDeadlines(db) {
       observable INTEGER NOT NULL,
       started_at TEXT,
       lapsed_at TEXT,
-      closed_at TEXT
+      closed_at TEXT,
+      policy TEXT
     );
     CREATE INDEX IF NOT EXISTS start_current_worker ON start_deadlines(worker,opened_at,claim_id) WHERE closed_at IS NULL;
   `);
@@ -434,15 +435,15 @@ export class DispatchDeadlines {
     }
     if(this.observeSettlements&&inserted) this.#recordSettlement(at,0,0,{stage:'pickup_registered',source:'accepted_wake'});
   }
-  claim({requestId,claimId,worker,at,bound,observable}) {
+  claim({requestId,claimId,worker,at,bound,observable,policy=null}) {
     this.#requireObservationTransaction();
     // A grant is the matching healthy closure of this job's pickup stall.
     this.evidence.stage({requestId},'granted',at);
     this.db.prepare(`UPDATE pickup_deadlines SET closed_at=?,closed_reason=CASE WHEN worker=? THEN 'claimed' ELSE 'claimed_elsewhere' END,claim_id=?
       WHERE request_id=? AND closed_at IS NULL`).run(at,worker,claimId,requestId);
     this.db.prepare('UPDATE start_deadlines SET closed_at=? WHERE request_id=? AND closed_at IS NULL').run(at,requestId);
-    this.db.prepare(`INSERT INTO start_deadlines(claim_id,request_id,worker,opened_at,bound_ms,observable)
-      VALUES(?,?,?,?,?,?)`).run(claimId,requestId,worker,at,bound,Number(observable));
+    this.db.prepare(`INSERT INTO start_deadlines(claim_id,request_id,worker,opened_at,bound_ms,observable,policy)
+      VALUES(?,?,?,?,?,?,?)`).run(claimId,requestId,worker,at,bound,Number(observable),policy);
     if(this.observeSettlements) this.#recordSettlement(at,0,0,{stage:'grant_recorded',source:'claim_grant'});
   }
   started(claimId,at,source) {

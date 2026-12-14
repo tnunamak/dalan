@@ -142,7 +142,7 @@ test('C2: artifact-bearing MCP finish retry survives real retention cleanup',asy
   fs.writeFileSync(file,'test');
   store.db.prepare("INSERT INTO artifacts(id,request_id,claim_id,kind,path,size,sealed,created_at,retention_until) VALUES(?,?,?,'upload',?,4,1,?,?)").run(artifact,id,claim.claim_id,file,store.stamp(),new Date(Date.now()-86400000).toISOString());
   store.assertSealedArtifacts(id,claim.claim_id,[artifact]);
-  const receipt=store.finish(id,claim.claim_id,'completed','done','report','dot');
+  const receipt=store.finish(id,claim.claim_id,'completed','done','report','dot',null,'dot',null,null,null,[artifact]);
   const child=spawn(process.execPath,['src/server.mjs'],{cwd:new URL('..',import.meta.url),env,stdio:['ignore','pipe','pipe']});
   const closed=new Promise(resolve=>child.once('exit',resolve));
   t.after(async()=>{if(child.exitCode===null){child.kill('SIGTERM');await closed;}});
@@ -170,11 +170,12 @@ test('C2: artifact-bearing MCP finish retry survives real retention cleanup',asy
     const response=await fetch(`http://127.0.0.1:${port}/${secret}/mcp`,{method:'POST',headers:{'content-type':'application/json',authorization:'Bearer '+token},body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'finish',arguments:{request_id:id,claim_id:claim.claim_id,outcome:'completed',summary:'done',result:'report',artifact_ids:[artifact],...changes}}})});
     assert.equal(response.status,200);return (await response.json()).result;
   };
-  const control=await call({artifact_ids:[]});assert.equal(control.isError,false,JSON.stringify(control));
-  assert.equal(JSON.parse(control.content[0].text).receipt_id,receipt.receipt_id);
+  // The attachment set is part of the replay identity even after its bytes expired.
+  const control=await call({artifact_ids:[]});assert.equal(control.isError,true,JSON.stringify(control));
+  assert.equal(JSON.parse(control.content[0].text).receipt_id,receipt.receipt_id);assert.equal(JSON.parse(control.content[0].text).error,'already_accepted');
   const retry=await call();assert.equal(retry.isError,false,JSON.stringify(retry));
   assert.equal(JSON.parse(retry.content[0].text).receipt_id,receipt.receipt_id);assert.equal(JSON.parse(retry.content[0].text).duplicate,true);
-  const changed=await call({result:'changed'});assert.equal(changed.isError,true);assert.match(changed.content[0].text,/contradictory report/);
+  const changed=await call({result:'changed'});assert.equal(changed.isError,true);assert.match(changed.content[0].text,/"error":"already_accepted"/);
   assert.equal((await call({claim_id:'unknown-claim'})).isError,true);
   assert.equal(store.db.prepare('SELECT count(*) n FROM reports WHERE request_id=?').get(id).n,1);
   assert.equal(store.db.prepare("SELECT count(*) n FROM lifecycle_events WHERE request_id=? AND type='completed'").get(id).n,1);

@@ -30,7 +30,7 @@ import { adminSocketPath } from './admin-socket.mjs';
 import { defaultPath, ownerReceiptFile } from './paths.mjs';
 import { writeAtomic } from './as-files.mjs';
 import { serviceHomeFor } from './default-home.mjs';
-import { returnRoute as sessionReturnRoute, takePermit, currentSession } from './wake.mjs';
+import { returnRoute as sessionReturnRoute, currentSession } from './wake.mjs';
 import { newSessionNotice } from './work-recovery.mjs';
 import { ownerToken, readOrCreateSecret, workOfferFingerprint } from './owner-capability.mjs';
 import { captureRequesterLocalContext, requesterAdvertisedContextLimit, withRequesterLocalContext } from './requester-local-context.mjs';
@@ -236,7 +236,7 @@ patternMessages.set(submitProperties.return_to,'is not none or resume:<harness>:
 patternMessages.set(offerFingerprintInput,'is not the fingerprint returned for an unconfirmed offer');
 const workTools = [
   workTool('dalan_work_offer','Offer continuing work','Submit immediately and return durable work IDs, without waiting or using native Tasks.',
-    {...submitProperties,...continuingDestination,assignment:continuingAssignment,subagent_id:handleId,require_native_tasks:nativePolicy,...localSelectionProps},['assignment']),
+    {...submitProperties,...continuingDestination,assignment:continuingAssignment,subagent_id:handleId,require_native_tasks:nativePolicy,overlap:{type:'boolean',default:false,description:'Set true only to deliberately start new work on this handle while its previous offer is still open. Default: Dalan refuses with subagent_offer_unresolved.'},...localSelectionProps},['assignment']),
   workTool('dalan_work_recover','Recover continuing work','Read authenticated job history, or the original result for a specified request ID. After an unconfirmed offer, use the complete recovery arguments from its reply.',
     {...workIdProps,after:{type:'integer',minimum:0},offer_fingerprint:offerFingerprintInput},['subagent_id'],true),
   workTool('dalan_work_artifact','Read exact work artifact','Return bounded sealed bytes for this authorized work and subagent, including intermediate artifacts before finish.',
@@ -908,6 +908,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential, capt
           ...(args.worker?{worker:args.worker}:{}),...(args.execution?{execution:args.execution}:{}),
           ...(args.priority_class==='background'?{background:true}:{}),
           ...(args.requirements?{required_capabilities:args.requirements}:{}),
+          ...(args.overlap===true?{overlap:true}:{}),
           continuing_worker_selection:true,...(args.destination_revision?{destination_revision:args.destination_revision}:{}),
           // A plain request (defaults filled for implementation work) asks for the usual landing: the owner's tools open a PR for it.
           ...(name==='dalan_work_offer'&&!correcting&&filled.length&&a.execution_scope==='implementation'?{meta:{objective_key:'plain-request'}}:{}),
@@ -993,6 +994,8 @@ export function createRequesterWorkRoute({call, credential, homeCredential, capt
           ...(mutationSent?{requester_advice:requesterErrorFields(null,{mutationSent}).requester_advice}:{})};
         return asResult({isError:true,value:{...fields,...recoveryFor(fields)}});
       }
+      if(e?.code==='subagent_offer_unresolved'&&e.kind==='http')
+        return asResult({isError:true,value:{code:e.code,error:String(e.message).slice(0,400),unresolved_request_id:e.unresolved_request_id,remedies:e.remedies,request_certainty:'declined',selected_worker:null}});
       if(e instanceof SafeError&&!pendingOffer)throw e;
       const fields={selected_worker:null,...requesterErrorFields(e,{mutationSent,action:name==='dalan_work_offer'||name==='dalan_work_follow'||correcting?'submit':undefined})};
       return asResult({isError:true,value:{...fields,...recoveryFor(fields)}});
@@ -1004,9 +1007,10 @@ export async function localRequesterWork(name,args) {
 }
 
 const tasks = createTaskRoute({
-  submit: args => submitJob(args, args.priority_class === 'background' ? [] : ['--caller-waiting']), readJob, readQuestions,
+  // Stock Tasks auto-follow cannot furnish a dispatch permit, so it is "exclusive native compatibility" (v3:434): the route is marked
+  // in the original submit as `none`, which means no receiver continuation is ever armed for these events. The inbox shows the result.
+  submit: args => submitJob({ ...args, return_to: 'none' }, args.priority_class === 'background' ? [] : ['--caller-waiting']), readJob, readQuestions,
   answer: args => callTool('dalan_answer', args), cancel: requestId => callTool('dalan_cancel', { request_id: requestId }), asResult,
-  claimFollow: requestId => takePermit(defaultPath(serviceHomeFor(), '.local/share/dot-bridge'), requestId, 'follower'),
 });
 
 async function invokeTool(tool, rawArgs, call) {

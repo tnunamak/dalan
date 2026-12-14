@@ -5,6 +5,8 @@ const artifactReason=/^artifact:(art_[A-Za-z0-9_-]{8,128}):([a-f0-9]{64}):(\d+):
 // Facts observed on their own, apart from the job's lifecycle: the requester's use of a result, a provider call that timed out,
 // and a claim holder's connection that was revoked. They carry a short typed detail and are not part of the W2 return stream.
 const factKinds=['requester_use','provider_timeout','credential_revoked'];
+export const SUBAGENT_OFFER_UNRESOLVED='subagent_offer_unresolved', OVERLAP_REASON='overlap';
+export const SUBAGENT_OFFER_REMEDIES=Object.freeze(['wait','stop','overlap']);
 const mapped=(row,id)=>{
   if(factKinds.includes(row.kind)){
     const detail=/^[\w.:-]{1,64}$/.test(row.reason??'')?row.reason:null;
@@ -14,7 +16,7 @@ const mapped=(row,id)=>{
   if(row.kind==='artifact_ready'&&a)return {kind:'artifact_ready',artifact_id:a[1],request_id:id,revision:a[4]==='-'?null:Number(a[4]),sha256:a[2],size:Number(a[3])};
   const q=/^question:(ask|answer|consume|decline|retire):([\w.:-]{1,128})$/.exec(row.reason??'');
   if(q)return {kind:{ask:'question_open',answer:'question_answered',consume:'question_consumed',decline:'question_declined',retire:'question_retired'}[q[1]],question_id:q[2]};
-  return {kind:{claimed:'accepted',accepted:'result_accepted',working:'progress'}[row.kind]??row.kind};
+  return {kind:{claimed:'accepted',accepted:'result_accepted',working:'progress'}[row.kind]??row.kind,...(row.kind==='queued'&&row.reason===OVERLAP_REASON?{overlap:true}:{})};
 };
 export const attemptRef=(id,epoch,claimId)=>claimId==null||epoch==null?null:
   'run_'+createHash('sha256').update(JSON.stringify([id,epoch,claimId])).digest('hex').slice(0,32);
@@ -88,3 +90,6 @@ export function readContinuingW2Rows(db,id,{after,limit}) {
 }
 
 export const isContinuingEventKind=kind=>eventKinds.includes(kind)||factKinds.includes(kind);
+/** The projected kind of one stored row (unmapped raw kinds pass through; callers test membership). */
+export const continuingKindOf=(row,id)=>mapped(row,id).kind;
+

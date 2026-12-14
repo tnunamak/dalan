@@ -143,6 +143,11 @@ try {
   box=await inbox(); assert.deepEqual(ids(box,'finished_unread'),[b.request_id]); assert.equal(consumed(),1);
   await cli('get',b.request_id,'--json'); await cli('get',foreign.request_id,'--json');
   assert.equal((await inbox('--all')).total,0,'only undecided items remain');
+  // 2b. The bridge, not a receipt file, stores the owner's inbox position; the stream route needs the operator key.
+  { const db=new DatabaseSync(join(home,'.local/share/dot-bridge/bridge.db'),{readOnly:true});
+    try { const rows=db.prepare('SELECT after_seq,request_id FROM w2_inbox_positions').all(); assert.equal(rows.length,1,'one owner position'); assert.ok(rows[0].after_seq>0); assert.equal(rows[0].request_id,null); } finally { db.close(); } }
+  const noKey=await new Promise((resolve,reject)=>{const req=http.request({socketPath:join(home,'.local/share/dot-bridge/admin.sock'),path:'/owner-inbox',method:'GET'},res=>{res.resume();res.on('end',()=>resolve(res.statusCode));});req.on('error',reject);req.end();});
+  assert.ok(noKey>=400,'owner-inbox without the operator key must be refused');
   // 3. Start at the real owner-scoped lookup for an identified question or a legacy question note.
   const questionSteps=id=>[
     `dalan questions ${id} --json`,
