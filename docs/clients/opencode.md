@@ -1,0 +1,63 @@
+# OpenCode
+
+[OpenCode](https://opencode.ai/) runs Dalan's local MCP server, so an OpenCode session can hand a whole job to your hosted worker and read the result back as tool calls. OpenCode configures MCP servers in the `"mcp"` block of its `opencode.json` (global: `$XDG_CONFIG_HOME/opencode/opencode.json`, usually `~/.config/opencode/opencode.json`; or a project `opencode.json`). Dalan registers there as an ordinary `type: "local"` stdio server.
+
+OpenCode has no native MCP Tasks and no push channel, and it does not surface MCP elicitation. Dalan degrades cleanly: the delegation task tool stays off, the plain tools do the work, and you learn a job finished by calling `dalan_wait`, which holds for up to 300 seconds and can be called again. OpenCode has a shell, so every command-line feature works from inside it.
+
+## What you get
+
+| Feature | How |
+|---|---|
+| Delegate | `dalan_submit` (queue), `dalan_forecast` (preview) |
+| Learn it finished | `dalan_wait` then `dalan_result`; `dalan_jobs` finds a job later |
+| Answer a question | `dalan_questions`, `dalan_answer` |
+| Cancel or withdraw | `dalan_cancel` |
+| Host tools, chaining, notes and messages, apply or publish a patch | the `dalan` command in OpenCode's shell |
+
+Limits: no background push, so a finished job waits until the agent calls `dalan_wait` or `dalan_result`; no `dalan_delegate` (that tool needs MCP Tasks, which OpenCode does not declare, so the `opencode` profile leaves it out); each `dalan_wait` call holds at most 300 seconds; human-only questions still need the bridge operator.
+
+## Setup
+
+1. Install Dalan on the computer that runs OpenCode: `npm install -g @tnunamak/dalan`. Then have a bridge: either a service made by `dalan service install`, or a trial started by `dalan try` (note the Home it prints). Connect a worker first; see the [README](../../README.md).
+2. Give OpenCode the Dalan server. Either run:
+
+   ```sh
+   dalan setup --client opencode --write
+   ```
+
+   which merges only the `mcp.dalan` key into your global `opencode.json` and keeps every server and setting already there, or run `dalan setup --client opencode` to print the entry and merge it into the `"mcp"` block by hand, without replacing the block:
+
+   ```json
+   {
+     "mcp": {
+       "dalan": {
+         "type": "local",
+         "command": ["dalan", "mcp", "--client", "opencode"],
+         "enabled": true,
+         "timeout": 305000
+       }
+     }
+   }
+   ```
+
+   If OpenCode cannot start `dalan` from its `PATH`, add `--command "$(command -v dalan)"`. For a trial or a hand-started bridge, add `--home /absolute/path/to/the-running-bridge-home` (or run setup with `DALAN_HOME` set); the entry then carries `"environment": { "DALAN_HOME": "..." }`. A service made by `dalan service install` needs no environment. A project `opencode.json` works too: `--write --path ./opencode.json`.
+3. Check the registration with `opencode mcp list`; the Dalan tools appear with a `dalan_` prefix such as `dalan_dalan_submit`. Ask OpenCode to call `dalan_status` and confirm the bridge shown is the one you meant.
+
+Optionally copy the ready-made pieces from [integrations/harnesses/opencode](../../integrations/harnesses/opencode/README.md): the `@dalan` subagent (`dalan.md`) and the shared Dalan skill. They scope permissions so mutations still ask you first.
+
+## Delegate one job and read its result
+
+In an OpenCode session, for example:
+
+> Use Dalan to send this job to worker `assistant`: summarize this quarter's incident log. Wait for it and show me the report.
+
+The agent should do what you would:
+
+1. Call `dalan_submit` with the worker name and the brief. Keep the returned `request_id`.
+2. Call `dalan_wait` with that ID. It returns when the job finishes, times out (call it again), or reports a question or blocker.
+3. On a question, call `dalan_questions` with the job's `id`, show you the question, send your reply with `dalan_answer`, and call `dalan_wait` again. A human-only question needs you at the bridge operator console instead.
+4. Call `dalan_result` and show you the report. Then optionally `dalan_accept` with your verdict.
+
+Closing the OpenCode session does not lose the job: the bridge owns it, and `dalan_jobs` or `dalan get REQUEST_ID` in any shell with the same bridge home recovers the report.
+
+For the full tool list, the question and answer rules, and the pairing-recovery steps, see [Use Dalan from a local agent](../local-agent-mcp.md). For the instructions block that turns any local coding agent into a careful requester, see [Send jobs from a local coding agent](../local-agent-requester.md).
