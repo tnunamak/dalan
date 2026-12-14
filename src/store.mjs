@@ -196,6 +196,7 @@ export function deriveActorKind({actor='owner',via='cli',actorKind=null,actor_ki
 }
 export const MAX_INTEGRATION_PATCH_BYTES=262144;
 import { cancelHeld, heldOwnerRow, migrateHeldFollowups } from './held-followups.mjs';
+import { w1RetirementSchema, openDebtReviewInTransaction, retirementDecisionInTransaction, journalRetirementRefusal, retirementPolicy, setRetirementPolicy, retire, openLinkedReview, sweepDebtReviews, listDebtReviews } from './w1-retirement.mjs';
 import os from 'node:os';
 import { ALLOCATOR_HOLD_SCHEMA, installAllocatorHolds } from './allocator-holds.mjs';
 import path from 'node:path';
@@ -1511,6 +1512,8 @@ export class Store {
         claim_id TEXT NOT NULL, epoch INTEGER, worker TEXT NOT NULL, tool TEXT NOT NULL, error TEXT NOT NULL,
         first_at TEXT NOT NULL, last_at TEXT NOT NULL, count INTEGER NOT NULL DEFAULT 1,
         PRIMARY KEY(request_id,claim_id,error,tool));`);
+      // v3 W1.2 explicit retirement: one debt review per hold and the per-pool retirement policy (off by default).
+      this.db.exec(w1RetirementSchema);
       this.db.exec(starvationSchema);
       this.db.exec(`CREATE TABLE IF NOT EXISTS legacy_result_acks(
         request_id TEXT PRIMARY KEY REFERENCES assignments(request_id) ON DELETE CASCADE,
@@ -3671,11 +3674,12 @@ export class Store {
     return tools.length?`outside_effect_tools: ${tools.join(',')}`:null;
   }
   fenceProvesStop(c) { return this.fenceRefusal(c)===null; }
-  // v3 line 120 retirement of a held run, the seam for the W1 retirement policy. Off by default: an owner abandon of a run
-  // without stop proof is refused. The policy returns the basis text it retired the run on (recorded as owner_released), or null to refuse; a refusal throws, so it rolls back what the hook wrote.
-  static HELD_RUN_RETIREMENT='off';
-  // hold: the open stop_unproved_holds row, or for an expired claim not yet swept, the claim row. by: '<actor>: <reason>'.
-  retirementDecisionInTransaction(hold,by) { return null; }
+  // v3 line 120 retirement of a held run: the W1 retirement policy (src/w1-retirement.mjs, v3 W1.2 explicit retirement).
+  // Off by default per pool. hold: the open stop_unproved_holds row, or for an expired claim not yet swept, the claim row.
+  // by: '<actor>: <reason>'. Returns the basis text it retired the run on (recorded as owner_released), or throws a typed
+  // refusal; the refusal rolls back, and abandon() then journals it on the debt review in its own transaction.
+  static HELD_RUN_RETIREMENT='w1_debt_review';
+  retirementDecisionInTransaction(hold,by) { return retirementDecisionInTransaction(this,hold,by); }
   // The expired epoch may be freed: the fence proves its stop, or a qualified observer proved it (resolution stop_proved).
   expiredRunStopped(c) {
     return this.fenceProvesStop(c)||!!this.db.prepare("SELECT 1 FROM stop_unproved_holds WHERE request_id=? AND claim_id=? AND resolution='stop_proved'").get(c.request_id,c.claim_id);
@@ -3702,7 +3706,17 @@ export class Store {
       resolved_at=NULL,resolution=NULL,resolved_by=NULL WHERE stop_unproved_holds.resolution='holder_returned'`)
       .run(old.request_id,old.claim_id,old.epoch,old.worker,old.subject,reason,this.fenceRefusal(old),this.stamp());
     this.lifecycle(old.request_id,'revoke_grant','system',`stop_unproved: ${reason}`,old,{scope:`claim:${old.claim_id}@${old.epoch}`,outcome:'done'});
+    // The held charge gets its debt review (v3 W1.2): the only non-proof way the owner can free this lane.
+    const hold=this.stopUnprovedHold(old.request_id,old.claim_id);
+    if(hold) openDebtReviewInTransaction(this,hold);
   }
+  // v3 W1.2 explicit retirement (src/w1-retirement.mjs). Owner entry points: dalan retire, and dalan abandon of a held claim.
+  retirementPolicy(pool) { return retirementPolicy(this,pool); }
+  setRetirementPolicy(pool,options) { return setRetirementPolicy(this,pool,options); }
+  retire(reviewId,options) { return retire(this,reviewId,options); }
+  openLinkedReview(previousReviewId,options) { return openLinkedReview(this,previousReviewId,options); }
+  sweepDebtReviews(limit) { return sweepDebtReviews(this,limit); }
+  debtReviews(options) { return listDebtReviews(this,options); }
   resolveStopUnprovedInTransaction(id,claimId,resolution,by) {
     return this.db.prepare('UPDATE stop_unproved_holds SET resolved_at=?,resolution=?,resolved_by=? WHERE request_id=? AND claim_id=? AND resolved_at IS NULL')
       .run(this.stamp(),resolution,Store.clipBytes(String(by),512),id,claimId).changes>0;
@@ -4069,7 +4083,7 @@ export class Store {
     const hold=claim.state==='active'?this.stopUnprovedHold(claim.request_id,claim.claim_id):null;
     return hold?{stop_unproved:{epoch:hold.epoch,held_at:hold.held_at,reason:hold.reason,fence_refused:hold.fence_refused,
       meaning:'This run went quiet and the bridge has no proof it stopped: it may still act outside this bridge (see fence_refused). The job stays with it and is not offered to another run.',
-      remedy:'The job is freed when the run comes back or releases it, or when stop proof for it is recorded. An owner abandon is refused unless the held-run retirement policy allows it (off by default).'}}:{};
+      remedy:'The job is freed when the run comes back or releases it, when stop proof for it is recorded, or when the old epoch is fenced with no outside effect (for example, after the write tools in fence_refused are revoked; that release is not stop proof). To give the job to a new run anyway, accepting that two runs may overlap, the owner retires this charge: dalan retire list (the retirement policy is off by default; see dalan retire policy show). An owner abandon is the same decision.'}}:{};
   }
   get(id) {
     const a=this.db.prepare('SELECT * FROM assignments WHERE request_id=?').get(id); if(!a) { const work=this.pullQueue.row(id);if(work)return this.pullQueue.project(work);throw new Error('assignment not found'); }
@@ -5429,7 +5443,11 @@ export class Store {
     return {request_id:id,claim_id:claimId,epoch:old.epoch+1,previous_epoch:old.epoch,assignment,owner_notes:this.ownerNotes(id),guidance:implementationGuidance(workerGuidance,assignment,this.publicationGuidanceOptions(old.worker,assignment)),...this.destinationGrantedInTransaction(id)};
   })); }
   // Withdraw the active claim and requeue the assignment, never while a delivery for it may be in flight or already delivered.
-  abandon(id,options={}) { return this.transaction(()=>this.abandonInTransaction(id,options)); }
+  // A refused retirement (an owner abandon of a held run) rolls back; its typed disposition is then journaled on the review.
+  abandon(id,options={}) {
+    try { return this.transaction(()=>this.abandonInTransaction(id,options)); }
+    catch(error) { journalRetirementRefusal(this,error); throw error; }
+  }
   abandonInTransaction(id,{actor='operator',reason='abandoned',fence=null}={}) {
     if(!this.db.isTransaction) throw new Error('claim abandonment requires a transaction');
     const a=this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id); if(!a) throw new Error('assignment not found');

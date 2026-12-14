@@ -1316,6 +1316,29 @@ async function main() {
       break;
     }
     case 'claims': { if(args.some(a=>a!=='--json')) throw new Error('claims accepts only --json'); result=await request('/claims','GET',null,{'x-operator-key':operator()}); break; }
+    case 'retire': {
+      // v3 W1.2 explicit retirement of one held charge (owner only; off by default).
+      const headers={'x-operator-key':operator()},sub=args[0],int=name=>{const v=option(name);if(v===null)return undefined;if(!/^\d+$/.test(v))throw new Error(`${name} requires a whole number`);return Number(v);};
+      if(sub==='list') { if(args.slice(1).some(a=>a!=='--json')) throw new Error('retire list accepts only --json'); result=await request('/retire/reviews','GET',null,headers); }
+      else if(sub==='decide') {
+        const reviewId=args[1]; if(!reviewId||reviewId.startsWith('-')) throw new Error('usage: dalan retire decide REVIEW_ID --generation N');
+        const generation=int('--generation'); if(generation===undefined) throw new Error('retire decide requires --generation (see dalan retire policy show --pool WORKER)');
+        result=await request('/retire/decide','POST',{review_id:reviewId,generation},headers);
+      } else if(sub==='relink') {
+        const reviewId=args[1]; if(!reviewId||reviewId.startsWith('-')||!option('--reason')) throw new Error('usage: dalan retire relink REVIEW_ID --reason new_evidence|late_consent|cooling_completed');
+        result=await request('/retire/relink','POST',{review_id:reviewId,reason:option('--reason')},headers);
+      } else if(sub==='policy'&&args[1]==='show') {
+        const pool=option('--pool'); if(!pool) throw new Error('usage: dalan retire policy show --pool WORKER');
+        result=await request(`/retire/policy?pool=${encodeURIComponent(pool)}`,'GET',null,headers);
+      } else if(sub==='policy'&&args[1]==='set') {
+        const pool=option('--pool'),generation=int('--generation');
+        if(!pool||generation===undefined) throw new Error('usage: dalan retire policy set --pool WORKER --generation N [--enabled true|false] [--cooling-ms MS] [--review-ms MS] [--allowance-per-24h N] [--max-pending N] [--require-physical-headroom true|false]');
+        const bool=name=>{const v=option(name);if(v===null)return undefined;if(v!=='true'&&v!=='false')throw new Error(`${name} takes true or false`);return v==='true';};
+        const fields={enabled:bool('--enabled'),require_physical_headroom:bool('--require-physical-headroom'),cooling_ms:int('--cooling-ms'),review_ms:int('--review-ms'),allowance_per_24h:int('--allowance-per-24h'),max_pending:int('--max-pending')};
+        result=await request('/retire/policy','POST',{pool,generation,...Object.fromEntries(Object.entries(fields).filter(([,v])=>v!==undefined))},headers);
+      } else throw new Error('usage: dalan retire list|decide|relink|policy show|policy set');
+      break;
+    }
     case 'abandon': { const id=args[0]; if(!positionalRequestId(id)) throw new Error('abandon requires request id'); if(args.includes('--reason')&&!option('--reason')) throw new Error('--reason requires text'); result=await request('/abandon','POST',{id,...(args.includes('--reason')?{reason:option('--reason')}:{})},{'x-operator-key':operator()}); break; }
     case 'accept': case 'reject': { const id=args[0]; if(!id||!existingRequestId.test(id)) throw new Error(`${command} requires request id`); if(args.includes('--note')&&!option('--note')) throw new Error('--note requires text'); if(args.includes('--expected-result-digest')&&!option('--expected-result-digest')) throw new Error('--expected-result-digest requires a digest'); result=await request(`/${command}`,'POST',{id,...(args.includes('--note')?{note:option('--note')}:{}),...(args.includes('--actor-kind')?{actor_kind:option('--actor-kind')}:{}),...(args.includes('--expected-result-digest')?{expected_result_digest:option('--expected-result-digest')}:{})},{'x-owner-capability':receipt(id).token}); break; }
     case 'decide': {

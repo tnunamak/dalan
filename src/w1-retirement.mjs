@@ -1,0 +1,291 @@
+// v3 W1.2 "Explicit retirement": the one non-proof way an owner frees the lane of a stop-unproved hold.
+// A hold (stop_unproved_holds) opens one debt review. The owner may retire that one named charge, accepting that the old
+// run may still be working, only when the pool's retirement policy is on, the cooling floor has passed, the rolling
+// 24-hour allowance is left, and the old epoch can no longer obtain mediated writes. Retirement is not stop proof: the
+// review records the stop as unknown. At the cutoff an undecided review is retained (the lane stays charged); only an
+// explicit linked re-review can try again. Amendment 1 (PR #983): on a one-owner bridge the owner holds both roles, so
+// the decision record says it is not independent approval.
+import { randomUUID } from 'node:crypto';
+
+// v3 W1.2 proposed numbers.
+export const W1_DEFAULT_COOLING_MS=30*60000;
+export const W1_DEFAULT_REVIEW_MS=24*3600000;
+// v3: "opt-in initial proposed maximum one per rolling 24 hours per pool".
+export const W1_DEFAULT_ALLOWANCE_PER_24H=1;
+// W1 v3-silent: the bound on pending reviews per pool (v3 says "Admit only bounded pending reviews"); 8 is the brief's default.
+export const W1_DEFAULT_MAX_PENDING=8;
+const ALLOWANCE_WINDOW_MS=24*3600000;
+export const LINKED_REVIEW_REASONS=['new_evidence','late_consent','cooling_completed'];
+const ROLES_NOTE='single owner holds both roles; not independent approval';
+
+export const w1RetirementSchema=`
+  CREATE TABLE IF NOT EXISTS w1_retirement_policy(
+    pool TEXT PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 0 CHECK(enabled IN (0,1)),
+    cooling_ms INTEGER NOT NULL DEFAULT ${W1_DEFAULT_COOLING_MS}, review_ms INTEGER NOT NULL DEFAULT ${W1_DEFAULT_REVIEW_MS},
+    allowance_per_24h INTEGER NOT NULL DEFAULT ${W1_DEFAULT_ALLOWANCE_PER_24H}, max_pending INTEGER NOT NULL DEFAULT ${W1_DEFAULT_MAX_PENDING},
+    require_physical_headroom INTEGER NOT NULL DEFAULT 0 CHECK(require_physical_headroom IN (0,1)),
+    generation INTEGER NOT NULL, updated_at TEXT NOT NULL, updated_by TEXT NOT NULL);
+  CREATE TABLE IF NOT EXISTS w1_debt_reviews(
+    review_id TEXT PRIMARY KEY, request_id TEXT NOT NULL, claim_id TEXT NOT NULL, epoch INTEGER NOT NULL, held_at TEXT NOT NULL, pool TEXT NOT NULL,
+    opened_at TEXT NOT NULL, cutoff_at TEXT NOT NULL, cooling_until TEXT NOT NULL,
+    previous_review_id TEXT REFERENCES w1_debt_reviews(review_id),
+    state TEXT NOT NULL DEFAULT 'open' CHECK(state IN ('open','retired_risk_accepted','retained')),
+    reason TEXT, decided_at TEXT, decided_by TEXT, policy_generation INTEGER, audit_json TEXT,
+    disposition TEXT, disposition_at TEXT, disposition_json TEXT);
+  CREATE UNIQUE INDEX IF NOT EXISTS w1_debt_reviews_one_open ON w1_debt_reviews(request_id,claim_id) WHERE state='open';
+  CREATE INDEX IF NOT EXISTS w1_debt_reviews_pool ON w1_debt_reviews(pool,state,decided_at);
+  CREATE TRIGGER IF NOT EXISTS w1_debt_reviews_no_delete BEFORE DELETE ON w1_debt_reviews
+    BEGIN SELECT RAISE(ABORT,'w1 debt reviews are append-only'); END;
+  CREATE TRIGGER IF NOT EXISTS w1_debt_reviews_decided_immutable BEFORE UPDATE ON w1_debt_reviews
+    WHEN OLD.state<>'open' OR NEW.review_id IS NOT OLD.review_id OR NEW.request_id IS NOT OLD.request_id
+      OR NEW.claim_id IS NOT OLD.claim_id OR NEW.epoch IS NOT OLD.epoch OR NEW.held_at IS NOT OLD.held_at OR NEW.pool IS NOT OLD.pool
+      OR NEW.opened_at IS NOT OLD.opened_at OR NEW.cutoff_at IS NOT OLD.cutoff_at OR NEW.cooling_until IS NOT OLD.cooling_until
+      OR NEW.previous_review_id IS NOT OLD.previous_review_id
+    BEGIN SELECT RAISE(ABORT,'a decided w1 debt review is immutable'); END;`;
+
+const OWNER_ACTORS=new Set(['operator','owner']);
+const refuse=(reason,message,fields={})=>Object.assign(new Error(JSON.stringify({error:reason,kind:'retirement_refused',message,...fields})),{code:reason,retirementRefusal:{reason,...fields}});
+const ms=iso=>Date.parse(iso);
+
+// W1 v3-silent: the pool of a held claim is its worker (one owner per bridge, so the fairness domain is that worker's lanes).
+const poolOf=hold=>hold.worker;
+
+export function retirementPolicy(store,pool) {
+  const row=store.db.prepare('SELECT * FROM w1_retirement_policy WHERE pool=?').get(pool);
+  return row?{...row,enabled:row.enabled===1,require_physical_headroom:row.require_physical_headroom===1}:
+    {pool,enabled:false,cooling_ms:W1_DEFAULT_COOLING_MS,review_ms:W1_DEFAULT_REVIEW_MS,allowance_per_24h:W1_DEFAULT_ALLOWANCE_PER_24H,
+      max_pending:W1_DEFAULT_MAX_PENDING,require_physical_headroom:false,generation:0,updated_at:null,updated_by:null};
+}
+
+// Owner-only, witnessed by the current generation. A worker never reaches this (admin socket, operator key).
+export function setRetirementPolicy(store,pool,{generation,actor,...changes}) {
+  if(!OWNER_ACTORS.has(actor)) throw refuse('not_owner','Only the bridge owner can change the retirement policy.');
+  if(typeof pool!=='string'||!/^[a-z][a-z0-9_-]{0,31}$/.test(pool)) throw new Error('invalid pool');
+  return store.transaction(()=>{
+    const current=retirementPolicy(store,pool);
+    if(generation!==current.generation) throw refuse('stale_generation',`The retirement policy for ${pool} is at generation ${current.generation}; show it again and retry with that generation.`,{pool,generation:current.generation});
+    const next={...current};
+    const int=(name,min,max)=>{
+      if(changes[name]===undefined) return;
+      if(!Number.isSafeInteger(changes[name])||changes[name]<min||changes[name]>max) throw new Error(`invalid ${name}`);
+      next[name]=changes[name];
+    };
+    const bool=name=>{
+      if(changes[name]===undefined) return;
+      if(typeof changes[name]!=='boolean') throw new Error(`invalid ${name}`);
+      next[name]=changes[name];
+    };
+    bool('enabled'); bool('require_physical_headroom');
+    int('cooling_ms',W1_DEFAULT_COOLING_MS,7*86400000); // v3: a cooling floor; it is never shortened below the proposed 30 minutes
+    int('review_ms',60000,30*86400000); int('allowance_per_24h',0,24); int('max_pending',1,256);
+    const unknown=Object.keys(changes).filter(k=>!['enabled','require_physical_headroom','cooling_ms','review_ms','allowance_per_24h','max_pending'].includes(k));
+    if(unknown.length) throw new Error(`unknown retirement policy field: ${unknown.join(', ')}`);
+    store.db.prepare(`INSERT INTO w1_retirement_policy(pool,enabled,cooling_ms,review_ms,allowance_per_24h,max_pending,require_physical_headroom,generation,updated_at,updated_by)
+      VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(pool) DO UPDATE SET enabled=excluded.enabled,cooling_ms=excluded.cooling_ms,review_ms=excluded.review_ms,
+      allowance_per_24h=excluded.allowance_per_24h,max_pending=excluded.max_pending,require_physical_headroom=excluded.require_physical_headroom,
+      generation=excluded.generation,updated_at=excluded.updated_at,updated_by=excluded.updated_by`)
+      .run(pool,next.enabled?1:0,next.cooling_ms,next.review_ms,next.allowance_per_24h,next.max_pending,next.require_physical_headroom?1:0,current.generation+1,store.stamp(),actor);
+    return retirementPolicy(store,pool);
+  });
+}
+
+// A review belongs to one hold instance: a run that came back and expired again is held again on the same row, with a new held_at.
+const openReviewFor=(store,hold)=>store.db.prepare("SELECT * FROM w1_debt_reviews WHERE request_id=? AND claim_id=? AND held_at=? AND state='open'").get(hold.request_id,hold.claim_id,hold.held_at)??null;
+function closeReviewInTransaction(store,review,reason,extra={}) {
+  store.db.prepare("UPDATE w1_debt_reviews SET state='retained',reason=?,decided_at=?,decided_by='system',audit_json=? WHERE review_id=? AND state='open'")
+    .run(reason,store.stamp(),JSON.stringify({retained:reason,cutoff_at:review.cutoff_at,stop:'unknown',...extra,
+      ...(review.disposition?{last_disposition:{reason:review.disposition,at:review.disposition_at}}:{}),...(review.audit_json?{request:JSON.parse(review.audit_json)}:{})}),review.review_id);
+}
+const pendingCount=(store,pool)=>store.db.prepare("SELECT count(*) n FROM w1_debt_reviews WHERE pool=? AND state='open'").get(pool).n;
+
+// Opens the one debt review of a hold. Returns the review, or {refused:'review_capacity'} when the pool has its bound of
+// pending reviews (the hold itself is unaffected: the lane stays charged, and the sweep opens the review once room frees).
+export function openDebtReviewInTransaction(store,hold,{previous=null}={}) {
+  if(!store.db.isTransaction) throw new Error('w1 debt review requires a transaction');
+  const existing=openReviewFor(store,hold);
+  if(existing) return existing;
+  // An open review of an earlier hold instance of this claim (the run came back, then expired again) ended with that hold.
+  const stale=store.db.prepare("SELECT * FROM w1_debt_reviews WHERE request_id=? AND claim_id=? AND state='open'").get(hold.request_id,hold.claim_id);
+  if(stale) closeReviewInTransaction(store,stale,'charge_resolved: holder_returned',{lane:'released by its own resolution'});
+  // A hold gets one original review. Only an explicit linked re-review (openLinkedReview) opens another.
+  if(!previous&&store.db.prepare('SELECT 1 FROM w1_debt_reviews WHERE request_id=? AND claim_id=? AND held_at=?').get(hold.request_id,hold.claim_id,hold.held_at)) return null;
+  const pool=poolOf(hold),policy=retirementPolicy(store,pool);
+  if(pendingCount(store,pool)>=policy.max_pending) return {refused:'review_capacity',pool,max_pending:policy.max_pending};
+  const now=store.nowMs();
+  // The cooling floor counts from the hold (the fence time); a linked review keeps it, never extending it retroactively.
+  // W1 v3-silent: the decision cutoff counts from when the review opens; normally that is the hold time itself.
+  const cooling=previous?previous.cooling_until:new Date(ms(hold.held_at)+policy.cooling_ms).toISOString();
+  const review={review_id:`w1rev_${randomUUID()}`,request_id:hold.request_id,claim_id:hold.claim_id,epoch:hold.epoch,pool,
+    opened_at:new Date(now).toISOString(),cutoff_at:new Date(now+policy.review_ms).toISOString(),cooling_until:cooling,previous_review_id:previous?.review_id??null};
+  store.db.prepare(`INSERT INTO w1_debt_reviews(review_id,request_id,claim_id,epoch,held_at,pool,opened_at,cutoff_at,cooling_until,previous_review_id)
+    VALUES(?,?,?,?,?,?,?,?,?,?)`).run(review.review_id,review.request_id,review.claim_id,review.epoch,hold.held_at,review.pool,review.opened_at,review.cutoff_at,review.cooling_until,review.previous_review_id);
+  return store.db.prepare('SELECT * FROM w1_debt_reviews WHERE review_id=?').get(review.review_id);
+}
+
+const usedAllowance=(store,pool)=>store.db.prepare("SELECT count(*) n FROM w1_debt_reviews WHERE pool=? AND state='retired_risk_accepted' AND decided_at>?")
+  .get(pool,new Date(store.nowMs()-ALLOWANCE_WINDOW_MS).toISOString()).n;
+
+// Why this charge cannot be retired now, or null. Shared by a decision and by the cutoff (which records the reason).
+function retirementBlocker(store,review,hold,policy) {
+  const now=store.nowMs();
+  if(!policy.enabled) return {reason:'disabled',message:`Retirement is off for ${review.pool} (it is off by default). The lane stays charged until the run releases or comes back.`};
+  if(now<ms(review.cooling_until)) return {reason:'cooling',message:`The cooling floor runs until ${review.cooling_until}; the lane stays charged until then.`,cooling_until:review.cooling_until};
+  if(usedAllowance(store,review.pool)>=policy.allowance_per_24h) return {reason:'allowance_exhausted',message:`${review.pool} has used its ${policy.allowance_per_24h} retirement(s) for the rolling 24 hours; this charge stays.`};
+  // W1 v3-silent: this bridge records no positive physical-headroom proof, so a policy that requires one always refuses.
+  if(policy.require_physical_headroom) return {reason:'physical_ceiling_unproven',message:'This pool requires proof of physical headroom before a retirement, and none is recorded.'};
+  // v3: refuse if the old epoch can still obtain mediated writes or a shared credential might authorize overlapping
+  // work. The claim must still be the held, expired epoch (not revived). A live write or command tool grant of the worker
+  // or of this job (fenceRefusal outside_effect_tools) is such a credential: revoking it lets the bridge release the lane
+  // on the fenced-epoch basis, which is a release basis and not stop proof.
+  const claim=store.db.prepare("SELECT * FROM claims WHERE request_id=? AND claim_id=? AND state='active'").get(review.request_id,review.claim_id);
+  const refusal=claim?store.fenceRefusal(claim):null;
+  if(!claim||claim.epoch!==review.epoch||!store.leaseExpired(claim)||!hold||refusal?.startsWith('outside_effect_tools'))
+    return {reason:'old_epoch_unfenced',message:refusal?.startsWith('outside_effect_tools')
+      ?`The old run can still use ${refusal.slice('outside_effect_tools: '.length)}. Revoke that grant; the bridge then releases the lane because the old epoch is fenced and has no outside effect. That is not proof the run stopped, and it needs no retirement.`
+      :'The held epoch is not fenced (it is live again or no longer held).',...(refusal?{fence_refused:refusal}:{})};
+  return null;
+}
+
+// Store.retirementDecisionInTransaction, the #997 seam on an owner release of a run without stop proof. hold is the open
+// stop_unproved_holds row, or the claim row of an expired claim the sweep has not held yet; by is '<actor>: <reason>'.
+// Returns the basis text (the caller resolves the hold owner_released, requeues the job and warns the next run), or
+// throws a typed refusal: the abandon transaction rolls back, the hold stays, and the caller journals the refusal on the
+// review in its own transaction (journalRetirementRefusal).
+export function retirementDecisionInTransaction(store,hold,by) {
+  if(!store.db.isTransaction) throw new Error('w1 retirement requires a transaction');
+  const actor=String(by).split(':',1)[0];
+  const request=store.w1RetirementRequest??{};
+  const fields={request_id:hold.request_id,claim_id:hold.claim_id,epoch:hold.epoch};
+  // A worker cannot propose, sign or approve a retirement; only the owner (operator key on the admin socket) can.
+  if(!OWNER_ACTORS.has(actor)) throw refuse('not_owner','Only the bridge owner can retire a held charge.',fields);
+  // An expired claim the sweep has not held yet has no hold, so its cooling floor has not started.
+  if(hold.held_at===undefined||!store.stopUnprovedHold(hold.request_id,hold.claim_id))
+    throw refuse('cooling','This run has not been held yet; its cooling time starts when the bridge holds it. Try again after the cooling time.',fields);
+  // W1 v3-silent: when the old epoch is now fenced with no outside effect (for example the outside-effect grant was
+  // revoked), the sweep releases the lane on that basis (epoch_fenced_no_outside_effect, a release basis, never stop
+  // proof); a retirement would spend the allowance for nothing.
+  const live=store.db.prepare("SELECT * FROM claims WHERE request_id=? AND claim_id=? AND state='active'").get(hold.request_id,hold.claim_id);
+  if(live&&store.leaseExpired(live)&&store.expiredRunStopped(live))
+    throw refuse('epoch_fenced_no_outside_effect','The old epoch is fenced and has no outside effect, so the bridge releases this lane on its next sweep. That release is not proof the run stopped. No retirement is needed.',fields);
+  let review=openReviewFor(store,hold);
+  if(!review) {
+    const opened=openDebtReviewInTransaction(store,hold);
+    if(opened?.refused) throw refuse('review_capacity',`${opened.pool} already has ${opened.max_pending} pending debt reviews.`,fields);
+    if(!opened) throw refuse('review_retained','This charge\'s review was retained at its cutoff. Open a linked re-review first: dalan retire relink REVIEW_ID --reason new_evidence|late_consent|cooling_completed',fields);
+    review=opened;
+  }
+  const scoped={...fields,review_id:review.review_id};
+  if(request.reviewId!==undefined&&request.reviewId!==review.review_id) throw refuse('review_mismatch','That review is not the open review of this charge.',scoped);
+  const policy=retirementPolicy(store,review.pool);
+  if(store.nowMs()>=ms(review.cutoff_at)) throw refuse('review_cutoff_passed','The review cutoff has passed; the sweep retains it. Open a linked re-review to try again.',scoped);
+  // W1 v3-silent: a plain `dalan abandon` of a held claim carries no generation; it binds the policy generation current at
+  // that decision. `dalan retire decide` must name the generation it saw.
+  if(request.generation!==undefined&&request.generation!==policy.generation) throw refuse('stale_generation',`The retirement policy is at generation ${policy.generation}.`,{...scoped,generation:policy.generation});
+  const blocker=retirementBlocker(store,review,hold,policy);
+  if(blocker) { const {reason,message,...extra}=blocker; throw refuse(reason,message,{...scoped,...extra}); }
+  const at=store.stamp();
+  const audit={roles:ROLES_NOTE,decision:by,charge:{...fields,pool:review.pool},held_at:hold.held_at,hold_reason:hold.reason,
+    possibly_continuing:hold.fence_refused??null,stop:'unknown',cooling_until:review.cooling_until,cutoff_at:review.cutoff_at,
+    allowance:{per_24h:policy.allowance_per_24h,used_before:usedAllowance(store,review.pool)},policy_generation:policy.generation,
+    releases:'exactly this one lane; the old job record, epoch and exposure history stay',notice:'owner notice intent: lifecycle revoke_grant',
+    ...(review.audit_json?{request:JSON.parse(review.audit_json)}:{})};
+  store.db.prepare("UPDATE w1_debt_reviews SET state='retired_risk_accepted',reason='retired_risk_accepted',decided_at=?,decided_by=?,policy_generation=?,audit_json=? WHERE review_id=? AND state='open'")
+    .run(at,actor,policy.generation,JSON.stringify(audit),review.review_id);
+  // W2 notice intent. This base has no W2 owner-notice outbox, so the intent is an owner-visible lifecycle control event.
+  store.lifecycle(hold.request_id,'revoke_grant',actor,`retired_risk_accepted: review ${review.review_id}; stop unknown; ${ROLES_NOTE}`,
+    {claim_id:hold.claim_id,epoch:hold.epoch,worker:hold.worker},{scope:`claim:${hold.claim_id}@${hold.epoch}`,outcome:'done'});
+  return `retired_risk_accepted review=${review.review_id}`;
+}
+
+// v3: a refused or ineligible decision is journaled as a typed disposition on the open review (the hold stays; at the
+// cutoff the review is retained with it). Runs in its own transaction, after the refused one rolled back.
+export function journalRetirementRefusal(store,error) {
+  const refusal=error?.retirementRefusal;
+  if(!refusal?.review_id) return;
+  try {
+    store.transaction(()=>store.db.prepare("UPDATE w1_debt_reviews SET disposition=?,disposition_at=?,disposition_json=? WHERE review_id=? AND state='open'")
+      .run(refusal.reason,store.stamp(),JSON.stringify(refusal),refusal.review_id));
+  } catch { /* The refusal itself stands; a failed journal write must not replace it. */ }
+}
+
+const publicReview=row=>row&&({...row,audit:row.audit_json?JSON.parse(row.audit_json):null,audit_json:undefined,
+  disposition_json:undefined,...(row.disposition_json?{disposition_detail:JSON.parse(row.disposition_json)}:{})});
+
+// `dalan retire decide`: one named review, never a batch. Exact replay returns the original decision, with no extra release.
+export function retire(store,reviewId,{actor,generation}) {
+  if(!OWNER_ACTORS.has(actor)) throw refuse('not_owner','Only the bridge owner can retire a held charge.');
+  if(typeof reviewId!=='string'||!/^w1rev_[0-9a-f-]{36}$/.test(reviewId)) throw refuse('review_not_found','Name exactly one review ID (dalan retire list).');
+  if(!Number.isSafeInteger(generation)) throw new Error('retire decide requires --generation');
+  try {
+    return store.transaction(()=>{
+      const review=store.db.prepare('SELECT * FROM w1_debt_reviews WHERE review_id=?').get(reviewId);
+      if(!review) throw refuse('review_not_found',`No review ${reviewId}.`);
+      if(review.state==='retired_risk_accepted') return {replay:true,review:publicReview(review)};
+      if(review.state==='retained') throw refuse('review_retained',`Review ${reviewId} was retained (${review.reason}). Open a linked re-review to try again.`,{review_id:reviewId});
+      const hold=store.stopUnprovedHold(review.request_id,review.claim_id);
+      if(!hold||hold.held_at!==review.held_at) throw refuse('charge_not_held','That charge is no longer held, so there is nothing to retire.',{review_id:reviewId});
+      store.w1RetirementRequest={reviewId,generation};
+      let released;
+      try { released=store.abandonInTransaction(review.request_id,{actor,reason:'retired_risk_accepted'}); }
+      finally { store.w1RetirementRequest=null; }
+      return {replay:false,review:publicReview(store.db.prepare('SELECT * FROM w1_debt_reviews WHERE review_id=?').get(reviewId)),released};
+    });
+  } catch(error) { journalRetirementRefusal(store,error); throw error; }
+}
+
+// v3: a fresh, explicitly requested linked re-review of a still-retained charge. New ID and cutoff; the previous stays.
+export function openLinkedReview(store,previousReviewId,{actor,reason}) {
+  if(!OWNER_ACTORS.has(actor)) throw refuse('not_owner','Only the bridge owner can open a linked re-review.');
+  if(!LINKED_REVIEW_REASONS.includes(reason)) throw new Error(`reason must be one of ${LINKED_REVIEW_REASONS.join(', ')}`);
+  return store.transaction(()=>{
+    const previous=store.db.prepare('SELECT * FROM w1_debt_reviews WHERE review_id=?').get(previousReviewId);
+    if(!previous) throw refuse('review_not_found',`No review ${previousReviewId}.`);
+    if(previous.state!=='retained') throw refuse('review_not_retained',`Review ${previousReviewId} is ${previous.state}; only a retained review can be re-reviewed.`);
+    const hold=store.stopUnprovedHold(previous.request_id,previous.claim_id);
+    if(!hold||hold.held_at!==previous.held_at) throw refuse('charge_not_held','That charge is no longer held, so there is nothing to retire.');
+    if(openReviewFor(store,hold)) throw refuse('review_open','This charge already has an open review.');
+    // Only the latest review of the charge links forward; stale evidence cannot reopen an older decision.
+    const latest=store.db.prepare('SELECT review_id FROM w1_debt_reviews WHERE request_id=? AND claim_id=? ORDER BY opened_at DESC,rowid DESC LIMIT 1').get(hold.request_id,hold.claim_id);
+    if(latest.review_id!==previousReviewId) throw refuse('review_superseded',`Review ${previousReviewId} already has a later review (${latest.review_id}).`);
+    const opened=openDebtReviewInTransaction(store,hold,{previous});
+    if(opened?.refused) throw refuse('review_capacity',`${opened.pool} already has ${opened.max_pending} pending debt reviews.`);
+    store.db.prepare("UPDATE w1_debt_reviews SET audit_json=? WHERE review_id=? AND state='open'").run(JSON.stringify({linked_reason:reason,requested_by:actor}),opened.review_id);
+    return publicReview(store.db.prepare('SELECT * FROM w1_debt_reviews WHERE review_id=?').get(opened.review_id));
+  });
+}
+
+// Server maintenance: open reviews for holds that lack one (capacity freed, or holds made before this table), close
+// reviews of charges that ended another way, and retain reviews at their cutoff. Never frees a lane.
+export function sweepDebtReviews(store,limit=50) {
+  return store.transaction(()=>{
+    const done={opened:[],retained:[]};
+    // Due decisions in order of original cutoff, then review ID (v3: stable sequence).
+    for(const review of store.db.prepare("SELECT * FROM w1_debt_reviews WHERE state='open' ORDER BY cutoff_at,review_id LIMIT ?").all(limit)) {
+      const current=store.stopUnprovedHold(review.request_id,review.claim_id);
+      const hold=current?.held_at===review.held_at?current:null;
+      const resolved=hold?null:current?{resolution:'holder_returned'}:store.db.prepare('SELECT resolution FROM stop_unproved_holds WHERE request_id=? AND claim_id=?').get(review.request_id,review.claim_id);
+      // W1 v3-silent: a charge that ended another way (the run released or came back, or stop was proved) closes its
+      // review at once as retained with that resolution; nothing was retired.
+      if(!hold) { closeReviewInTransaction(store,review,`charge_resolved: ${resolved?.resolution??'unknown'}`,{lane:'released by its own resolution'}); done.retained.push(review.review_id); continue; }
+      if(store.nowMs()<ms(review.cutoff_at)) continue;
+      // At the cutoff: retained with why it was not retired. Reaching the cutoff never frees the lane.
+      const blocker=retirementBlocker(store,review,hold,retirementPolicy(store,review.pool));
+      closeReviewInTransaction(store,review,blocker?.reason??review.disposition??'consent_missing',{lane:'still charged'});
+      done.retained.push(review.review_id);
+    }
+    // Holds without any review yet (oldest first). A hold whose review was decided gets no automatic new one.
+    for(const hold of store.db.prepare(`SELECT h.* FROM stop_unproved_holds h WHERE h.resolved_at IS NULL
+      AND NOT EXISTS(SELECT 1 FROM w1_debt_reviews r WHERE r.request_id=h.request_id AND r.claim_id=h.claim_id AND r.held_at=h.held_at) ORDER BY h.held_at LIMIT ?`).all(limit)) {
+      const opened=openDebtReviewInTransaction(store,hold);
+      if(opened&&!opened.refused) done.opened.push(opened.review_id);
+    }
+    return done;
+  });
+}
+
+export function listDebtReviews(store,{state=null}={}) {
+  const rows=state?store.db.prepare('SELECT * FROM w1_debt_reviews WHERE state=? ORDER BY cutoff_at,review_id').all(state)
+    :store.db.prepare('SELECT * FROM w1_debt_reviews ORDER BY cutoff_at,review_id').all();
+  const pools=[...new Set(rows.map(r=>r.pool))];
+  return {reviews:rows.map(publicReview),policies:pools.map(pool=>retirementPolicy(store,pool))};
+}

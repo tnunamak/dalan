@@ -1153,6 +1153,11 @@ function notifyStalePrCancellation(requestId) {
 function sweepStaleLeases(options) {
   const ids=store.sweepStaleLeases(20,options);
   if(ids.held?.length) log({kind:'claims_stop_unproved',count:ids.held.length,request_ids:ids.held});
+  // Debt reviews of held charges: open missing ones, retain those at their cutoff (never frees a lane).
+  if(!options?.handoffsOnly) {
+    const reviews=store.sweepDebtReviews();
+    if(reviews.retained.length) log({kind:'debt_reviews_retained',count:reviews.retained.length,review_ids:reviews.retained});
+  }
   const idle=[],hard=[],capped=[],unstarted=[],silent=[],lost=[];
   for(const id of ids) {
     const claim=store.db.prepare('SELECT run_timeout_ms,claimed_at,lease_deadline_at,worker,abandon_reason FROM claims WHERE request_id=?').get(id);
@@ -3478,6 +3483,27 @@ const adminServer=http.createServer(async(req,res)=>{
       log({kind:'claim_abandoned',request_id:requestId,epoch:result.abandoned.epoch,actor:'operator'});
       runDrain();
       return json(res,200,{...result,scope:controlScopeText('detach',{ref:`claim:${result.abandoned.claim_id}@${result.abandoned.epoch}`})});
+    }
+    // v3 W1.2 explicit retirement of a held charge: owner only (operator key), one named review at a time.
+    if(url.pathname==='/retire/reviews'&&req.method==='GET') { adminOperator(req); return json(res,200,store.debtReviews({state:url.searchParams.get('state')||null})); }
+    if(url.pathname==='/retire/policy'&&req.method==='GET') { adminOperator(req); return json(res,200,store.retirementPolicy(str(url.searchParams.get('pool'),'pool',32))); }
+    if(url.pathname==='/retire/policy'&&req.method==='POST') {
+      adminOperator(req);
+      const {pool,generation,...changes}=body;
+      const policy=store.setRetirementPolicy(str(pool,'pool',32),{...changes,generation,actor:'operator'});
+      log({kind:'retirement_policy_set',pool:policy.pool,generation:policy.generation,enabled:policy.enabled});
+      return json(res,200,policy);
+    }
+    if(url.pathname==='/retire/decide'&&req.method==='POST') {
+      adminOperator(req);
+      const result=store.retire(str(body.review_id,'review_id',64),{actor:'operator',generation:body.generation});
+      log({kind:'charge_retired',review_id:result.review.review_id,request_id:result.review.request_id,replay:result.replay});
+      if(!result.replay) runDrain();
+      return json(res,200,result);
+    }
+    if(url.pathname==='/retire/relink'&&req.method==='POST') {
+      adminOperator(req);
+      return json(res,200,store.openLinkedReview(str(body.review_id,'review_id',64),{actor:'operator',reason:body.reason}));
     }
     if(url.pathname==='/cancel-grace'&&req.method==='POST') {
       const requestId=id(body.id);

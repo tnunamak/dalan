@@ -122,9 +122,11 @@ test('the held run releasing the job is stop evidence', ()=>{
 test('an owner abandon without stop proof is refused while the retirement policy is off', ()=>{
   const {s,clock}=fixture({outside:true});
   submit(s,'refused'); expire(s,clock,'refused');
-  assert.match(refusal(()=>s.abandon('refused',{actor:'operator',reason:'before the sweep'}))??'',/stop_unproved/);
+  // The W1 retirement policy (src/w1-retirement.test.mjs) refuses with a typed reason: before the sweep the cooling time
+  // has not started, and after it retirement is off by default.
+  assert.match(refusal(()=>s.abandon('refused',{actor:'operator',reason:'before the sweep'}))??'',/"error":"cooling"/);
   s.sweepStaleLeases();
-  assert.match(refusal(()=>s.abandon('refused',{actor:'operator',reason:'owner accepts overlap'}))??'',/retirement policy is off/);
+  assert.match(refusal(()=>s.abandon('refused',{actor:'operator',reason:'owner accepts overlap'}))??'',/"error":"disabled".*Retirement is off/);
   assert.equal(status(s,'refused'),'claimed'); assert.equal(hold(s,'refused').resolved_at,null); assert.equal(lane(s),1);
 });
 
