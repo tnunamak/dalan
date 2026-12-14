@@ -101,9 +101,9 @@ if(process.argv[2]==='--race-child') {
       const rootOwner='owner fixture A', otherOwner='owner fixture B', childOwner='owner fixture C';
       const first=assignment('req_subagent_first'), later=assignment('req_subagent_later');
       const unrelated=assignment('req_subagent_other');
-      const continuing=(job,key,{owner=rootOwner,id=handle,credential,worker,follows}={})=>s.submit(
+      const continuing=(job,key,{owner=rootOwner,id=handle,credential,worker,follows,overlap}={})=>s.submit(
         job,{mode:'none'},null,owner,false,null,'normal',null,job,null,worker,null,'none',null,null,
-        key,null,null,null,null,null,null,follows,undefined,{id,credential});
+        key,null,null,null,null,null,null,follows,undefined,{id,credential,overlap});
       const original=continuing(first,'first');
       assert.equal(original.subagent_id,handle);
       assert.deepEqual(continuing(first,'first'),{...original,duplicate:true});
@@ -111,13 +111,20 @@ if(process.argv[2]==='--race-child') {
       assert.throws(()=>continuing(later,'later',{owner:otherOwner}),/subagent_unavailable/);
       assert.throws(()=>continuing(first,'first',{id:other,credential:otherOwner}),/subagent_unavailable/);
       assert.throws(()=>submit(s,first,'first',{owner:rootOwner}),/subagent_unavailable/);
-      assert.throws(()=>continuing(later,'later',{worker:'muse'}),/subagent_unavailable/);
+      assert.throws(()=>continuing(later,'later',{worker:'muse',overlap:true}),/subagent_unavailable/);
+      // v3 Rv3-A: new work while the first offer is open needs an explicit choice before anything else is checked.
+      assert.throws(()=>continuing(later,'later'),/subagent_offer_unresolved/);
       assert.equal(s.hasAssignment(later.request_id),false);
       assert.throws(()=>s.subagentHistory(handle,otherOwner),/subagent_unavailable/);
       assert.throws(()=>s.subagentHistory(other,rootOwner),/subagent_unavailable/);
       assert.throws(()=>continuing(later,'later',{owner:childOwner,credential:rootOwner,
         follows:{prior_id:unrelated.request_id,owner_token:otherOwner}}),/subagent_unavailable/);
 
+      // v3 W1 (2b5db453): jobs start in send order, so the jobs queued before `first` start (and finish) first.
+      for(const {request_id:ahead} of s.listPending('dot')) {
+        if(ahead===first.request_id) break;
+        s.finish(ahead,s.claim(ahead,'fixture runner','fixture subject',8).claim_id,'completed','earlier job','earlier job','fixture subject');
+      }
       const grabbed=s.claim(first.request_id,'fixture runner','fixture subject',8);
       const result=s.finish(first.request_id,grabbed.claim_id,'completed','original summary','the original contents','fixture subject');
       const child=continuing(later,'later',{owner:childOwner,credential:rootOwner});
