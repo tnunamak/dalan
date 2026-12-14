@@ -308,3 +308,21 @@ test('an unsent wake that names a queue head which left the queue does not hold 
   assert.equal(f.store.db.prepare('SELECT state FROM notifications WHERE id=?').get(row.id).state,'suppressed');
   assert.equal(f.list(next).at(-1).wake_kind,'rewake');
 });
+
+test('a re-wake dropped as stale before it was sent does not fence the job forever',t=>{
+  const f=fixture(t), initial=f.list()[0], sent=f.store.startAttempt(initial.id,null);
+  f.store.finishAttempt(initial.id,sent.attempt_id,'delivered');
+  f.advance(100_000);f.observe(1);
+  assert.equal(f.tick(),1);
+  const rewake=f.list().at(-1);
+  assert.equal(rewake.wake_kind,'rewake');
+  // The worker reports no free lane before the re-wake is sent.
+  f.observe(0);
+  assert.equal(f.store.startAttempt(rewake.id,null),null);
+  const dropped=f.store.db.prepare('SELECT state,attempt_id,last_error FROM notifications WHERE id=?').get(rewake.id);
+  assert.equal(dropped.state,'suppressed');assert.equal(dropped.attempt_id,null);
+  assert.match(dropped.last_error,/^re-wake not sent: /);
+  f.advance(100_000);f.observe(1);
+  assert.equal(f.tick(),1,'the job is woken again once a lane is free');
+  assert.equal(f.list().at(-1).wake_kind,'rewake');
+});

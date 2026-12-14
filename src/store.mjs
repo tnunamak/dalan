@@ -3559,7 +3559,7 @@ export class Store {
       try {current=this.destinationSnapshot(sub.worker,assignment.execution,JSON.parse(assignment.payload),{required:true});}catch{return 'destination_approval_changed';}
       if(current?.revision!==approved.revision||current.policy?.allowed!==true)return 'destination_approval_changed';
     }
-    const earlier=this.db.prepare(`SELECT state,last_error,attempt_started_at,created_at FROM notifications
+    const earlier=this.db.prepare(`SELECT state,last_error,attempt_id,attempt_started_at,created_at FROM notifications
       WHERE request_id=? AND subscription_id=? AND wake_kind IN ('submit','rewake') AND id IS NOT ?
       ORDER BY rowid DESC LIMIT 1`).get(id,sub.id,eventId);
     // Older submit notifications could name a different job. An unresolved
@@ -3573,15 +3573,19 @@ export class Store {
     // cap ended) is the exception: it was claimed, so a worker demonstrably
     // had it, and requiring a prior delivered wake deadlocked it forever
     // when the original submit wake was pending/failed or never sent.
-    // A wake retired unsent by retireUnsentWakes is the other exception: it
-    // provably never reached a worker, so it fences nothing, and a job put
-    // back in the queue later (released, handoff not started) whose fresh
-    // wake could not be queued then would otherwise never be woken again.
-    // Cadence, next_due_at and wake credit still apply.
+    // A wake dropped before any send attempt is the other exception: retired
+    // by retireUnsentWakes, or found stale by startAttempt ('re-wake not
+    // sent: ...'). It never reached a worker, so it fences nothing; otherwise
+    // a job whose next wake was not queued (released or handed back while the
+    // subscription could not take a wake, or a re-wake dropped during a
+    // capacity hold) would never be woken again. Cadence still runs from the
+    // dropped row, so this cannot churn a new wake every tick; next_due_at
+    // and wake credit still apply.
     const requeued=this.db.prepare(`SELECT abandoned_at FROM claims WHERE request_id=? AND state='abandoned'
       AND (abandon_reason LIKE 'lease_expired%' OR abandon_reason LIKE 'silent:%' OR abandon_reason='run_cap_ended')`).get(id);
-    const retiredUnsent=earlier?.state==='suppressed'&&earlier.last_error===unsentWakeRetired;
-    if(earlier?.state!=='delivered'&&!requeued&&!retiredUnsent)return 'prior_wake_not_delivered';
+    const droppedUnsent=earlier?.state==='suppressed'&&earlier.attempt_id==null&&
+      (earlier.last_error===unsentWakeRetired||earlier.last_error?.startsWith('re-wake not sent: '));
+    if(earlier?.state!=='delivered'&&!requeued&&!droppedUnsent)return 'prior_wake_not_delivered';
     const previous=Date.parse(earlier?.attempt_started_at??earlier?.created_at??requeued?.abandoned_at??'');
     if(!Number.isFinite(previous)||now-previous<cadence)return 'rewake_cadence';
     if(!eventId){
@@ -3620,10 +3624,11 @@ export class Store {
   // the queue strands the row. Only never-attempted rows are retired: nothing
   // about their delivery is unknown, and ordinaryRewakeGate does not let a
   // retired row fence the job's next wake. Scoped to one subscription so the
-  // per-tick scan uses notifications_wake_gate.
+  // per-tick scan uses notifications_wake_gate; it runs before the hold checks
+  // so a held subscription's stale rows do not fence or dedupe its next wake.
   retireUnsentWakes(subscriptionId) {
     return this.db.prepare(`UPDATE notifications SET state='suppressed',last_error=?
-      WHERE subscription_id=? AND wake_kind IN ('submit','rewake') AND state='pending' AND kind='event' AND attempt_id IS NULL
+      WHERE subscription_id=? AND wake_kind IN ('submit','rewake') AND state='pending' AND kind='event' AND attempt_id IS NULL AND attempts=0
         AND EXISTS(SELECT 1 FROM assignments a WHERE a.status<>'queued' AND a.request_id IN
           (notifications.request_id,CASE WHEN json_valid(notifications.body) THEN json_extract(notifications.body,'$.data.request_id') END))`).run(unsentWakeRetired,subscriptionId).changes;
   }
@@ -3654,11 +3659,11 @@ export class Store {
       UNION ALL SELECT max(COALESCE(attempt_started_at,created_at)) FROM notifications WHERE subscription_id=?1 AND state='sending' AND wake_kind IN ('submit','rewake','owner_note'))`);
     let announced=0;
     for (const sub of this.activeSubscriptions()) {
+      this.retireUnsentWakes(sub.id);
       if(this.capacityHoldUntil(sub.worker)) {heldCapacity=true;continue;}
       const brk=this.holdingBreak(sub.worker);
       if(brk&&(probed.has(sub.worker)||now-Date.parse(brk.last_probe_at??brk.since)<(limits.breakProbeMs??defaultRedeliveryLimits.breakProbeMs))) {heldBreak=true;continue;}
       const named=this.namedWakeSubscription(sub)&&!brk;
-      this.retireUnsentWakes(sub.id);
       let issued=outstanding.get(sub.id).n;
       const reservedId=this.admissionReservation(sub.worker)?.request_id??null;
       const waveCredit=named?this.ordinaryWakeCredit(sub,reservedId,limits):1;
