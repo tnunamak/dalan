@@ -246,6 +246,7 @@ const workerIdleSourceKey=workerIdle?randomBytes(32):null;
 // An offline worker allow can precede the database. Reconcile named profiles at startup;
 // legacy installations retain their pre-relationship behavior until explicitly enrolled.
 if(!legacyProfile) for(const worker of workers.workers.keys()) ensureWorkerRelationship(store.db,worker);
+if(!legacyProfile) store.settleRevokedWorkerJobs({keep:[...workers.workers.keys()]});
 const ackLedger=new AckLedger(path.join(dataDir,'delivery-acks.db'));
 const notifyLedger=new NotifyLedger(path.join(dataDir,'notify-sent.db'));
 process.on('exit',()=>{try{ackLedger.close();}catch{}try{notifyLedger.close();}catch{}});
@@ -1101,6 +1102,13 @@ function sweepExpired() {
 function sweepSkipped() {
   const ids=store.sweepSkipped();
   if(ids.length) log({kind:'skip_expired',count:ids.length,request_ids:ids.slice(0,20)});
+  for(const requestId of ids) { const waiter=waiters.get(requestId); if(waiter) { waiters.delete(requestId); clearTimeout(waiter.timer); json(waiter.res,200,waitSummary(requestId)); } }
+  return ids;
+}
+// A worker removed from workers.json (live, or while the service was stopped) loses its queued jobs: they settle worker_authority_revoked.
+function settleRevokedWorkerJobs(scope) {
+  const ids=store.settleRevokedWorkerJobs(scope);
+  if(ids.length) log({kind:'worker_authority_revoked',count:ids.length,request_ids:ids.slice(0,20)});
   for(const requestId of ids) { const waiter=waiters.get(requestId); if(waiter) { waiters.delete(requestId); clearTimeout(waiter.timer); json(waiter.res,200,waitSummary(requestId)); } }
   return ids;
 }
@@ -3227,6 +3235,12 @@ const adminServer=http.createServer(async(req,res)=>{
           [...workers.workers].flatMap(([worker,profile])=>(profile.connections??[]).map(({issuer,subject,client_id,connection_id})=>({worker,issuer,subject,client_id,connection_id,enforcer:'external_connection',expires_at:null,expiry_status:'unknown'})))),
       ];
       return json(res,200,{relationships:store.db.prepare('SELECT * FROM relationships ORDER BY created_at, rowid').all(),grants});
+    }
+    if(url.pathname==='/worker/removed'&&req.method==='POST') {
+      adminOperator(req);
+      if(typeof body.worker!=='string'||!body.worker) throw new Error('worker name required');
+      if(loadWorkers(workersFile,{builtin:builtinMode}).workers.has(body.worker)) throw new Error('worker is still in workers.json; remove it with dalan worker remove');
+      return json(res,200,{worker:body.worker,settled:settleRevokedWorkerJobs({worker:body.worker})});
     }
     if(url.pathname.startsWith('/connect/')) {
       adminOperator(req);

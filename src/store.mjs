@@ -5971,6 +5971,16 @@ export class Store {
       .run(id,keyDigest,ownerDigest,JSON.stringify(receipt));
     return receipt;
   }); }
+  // Owner removed a worker (v3 W6.1 revocation): every job still queued for it settles `worker_authority_revoked`, through the
+  // same cancel path as an owner cancel but with actor system, so the requester reads the reason. Pass `worker` for one removed
+  // name, or `keep` (the loaded worker names) to settle queued jobs bound to any name not in it. Claimed rows are never touched.
+  // Returns the settled request ids.
+  settleRevokedWorkerJobs({worker,keep}) { return this.transaction(() => {
+    const rows=this.db.prepare("SELECT request_id,target_worker FROM assignments WHERE status='queued' AND target_worker IS NOT NULL").all()
+      .filter(row=>worker!==undefined?row.target_worker===worker:!keep.includes(row.target_worker));
+    for(const {request_id} of rows) this.cancelInTransaction(request_id,'worker_authority_revoked','system');
+    return rows.map(row=>row.request_id);
+  }); }
   cancelIfQueuedInTransaction(id) {
     if(!this.db.isTransaction)throw new Error('transaction_required');
     const pendingWork=this.pullQueue.row(id);

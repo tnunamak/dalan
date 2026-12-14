@@ -503,6 +503,7 @@
   "node --test scripts/requester-evidence-offer.test.mjs",
   "node --test scripts/finish-result-presence.test.mjs",
   "node --test scripts/mcp-active-correction.test.mjs",
+  "node --test scripts/w6a-worker-authority-revoked.test.mjs",
   "node --test scripts/requester-evidence-follow.test.mjs",
   "node --test src/filtered-host-read.test.mjs",
   "node --test scripts/requester-evidence-offer-wire.test.mjs",

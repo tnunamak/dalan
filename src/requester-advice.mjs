@@ -32,6 +32,7 @@ const facts = new Map(Object.entries({
   validity_expired:['activation','The preparation deadline has passed.','Refresh and verify the inputs before a new authorized offer.'],
   expired:['activation','The job expired.','Recover the original status and refresh its inputs before any replacement.'],
   owner_cancelled:['activation','The job was cancelled.','Recover the original outcome; cancellation alone is not proof that it never started.'],
+  worker_authority_revoked:['activation','The owner removed the worker this job was queued for.','Offer the work again to an eligible approved worker; this job will not be picked up.'],
   skipped_by_bridge:['activation','The bridge stopped offering this job.','Check the current worker and exact job before planning another offer.'],
   worker_pin_required:['admission','This work needs an approved worker selection.','Select an already approved worker for this exact offer.'],
   no_eligible_worker:['admission','No configured worker is currently eligible for this request.','Check which approved workers match the work and wait for eligibility or correct the exact offer.'],

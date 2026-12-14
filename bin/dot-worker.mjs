@@ -159,6 +159,8 @@ async function workerAddRemove({action,name,file,root,request,operator}) {
       try { claimed=db.prepare("SELECT count(*) AS n FROM assignments WHERE target_worker=? AND status='claimed'").get(name)?.n??0; } catch { /* no queue tables yet */ } finally { db.close(); }
     }
     removeWorker(file,name,claimed);
+    // Queued jobs for the removed worker settle worker_authority_revoked; no running service means the next start does it.
+    try { await request('/worker/removed','POST',{worker:name},{'x-operator-key':operator()}); } catch { /* no running service */ }
     // The service still knows the name until it restarts, so it can revoke; no service or no connection is not an error.
     try { await request('/connect/revoke','POST',{worker:name},{'x-operator-key':operator()}); revoked=true; } catch { /* no running service, or no active connection */ }
   }
