@@ -22,6 +22,7 @@ import { createPhaseTrace } from './phase-trace.mjs';
 import { createBridgeTelemetry } from './bridge-telemetry.mjs';
 import { defaultPath,workspaceRoot,rootWarnings } from './paths.mjs';
 import { readEnv } from './env.mjs';
+import { checkUpdateFence } from './update-fence.mjs';
 import http from 'node:http';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createWakeGate, inspectClaudeSession } from './wake.mjs';
@@ -138,6 +139,9 @@ if(externalPublicBind && readEnv('DALAN_TRUST_PROXY')!=='1' && !testHttpAllowed)
   if(refusal) throw new Error(refusal);
   if(storage.supported==='unknown') console.error(`dalan: startup: home storage could not be observed (${process.platform}); not treated as isolation evidence`);
 }
+// An update in flight names the one release allowed to serve; refuse before any lock, database or socket is touched.
+try { checkUpdateFence({home,version:JSON.parse(fs.readFileSync(new URL('../package.json',import.meta.url),'utf8')).version}); }
+catch(error) { console.error(`dalan: startup: ${error.message}`); process.exit(1); }
 const asOwner=builtinMode?acquireAsOwner(configDir):null;
 for (const dir of [configDir, dataDir, stateDir]) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
 const envPath = path.join(configDir, 'env');
