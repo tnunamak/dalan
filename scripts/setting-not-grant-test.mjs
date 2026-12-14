@@ -76,8 +76,10 @@ function connect(name,replace=false,worker='dot') {
   auth.upsert('Grant',grantId,{clientId:client_id},3600);
   const snapshot={client_id,client_name:name,redirect_uri:'https://fixture.invalid/callback',resource:res,scopes:'dot-bridge.read dot-bridge.work',interaction_expires_at:Date.now()+600000};
   const pairing=auth.pairingFor('interaction-'+name,snapshot,window);
-  assert.ok(auth.reserve(pairing.code));
-  auth.commitApproval({code:pairing.code,worker,grantId,snapshot,replace});
+  // The fixture plays an owner who approves exactly the facts shown; the plan digest binding itself is tested with the approval route.
+  const plan={expected:'fixture-plan',digestOf:()=>'fixture-plan'};
+  assert.ok(auth.reserve(pairing.code,plan));
+  auth.commitApproval({code:pairing.code,worker,grantId,snapshot,replace,plan});
   const iat=Math.floor(Date.now()/1000),token=randomUUID().replaceAll('-','');
   auth.upsert('Grant',grantId,{jti:grantId,kind:'Grant',accountId:'owner',clientId:client_id,iat,exp:iat+3600},3600);
   auth.upsert('AccessToken',token,{jti:token,kind:'AccessToken',accountId:'owner',clientId:client_id,grantId,aud:res,scope:'dot-bridge.read dot-bridge.work',iat,exp:iat+3600},3600);
