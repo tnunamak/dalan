@@ -35,7 +35,7 @@ try {
   assert.equal(mixed.deduplicated_intent_denominator.value,null,'hashed labels do not prove intent identity');
   let now=Date.parse(at),seq=0;const s=new Store(path.join(home,'facts.db'),{now:()=>now,capacity:20,backgroundMaxInFlight:20});
   const put=()=>{const id=`measure_${++seq}`,p={schema_version:1,request_id:id,brief:'x',inputs:[],expected_output:'x',execution_scope:'read-only'};s.submit(p,{mode:'none'},'',`owner-${id}`);return id;};
-  const expired=put();s.db.prepare("UPDATE assignments SET status='cancelled',cancelled_at=?,cancelled_reason='expired' WHERE request_id=?").run(at,expired);s.lifecycle(expired,'cancelled','system','expired',null);
+  const expired=put();s.db.prepare("UPDATE assignments SET status='cancelled',cancelled_at=?,cancelled_reason='expired' WHERE request_id=?").run(at,expired);s.transaction(()=>s.lifecycle(expired,'cancelled','system','expired',null));
   const cancelled=put();s.cancel(cancelled,'expired');assert.equal(s.get(cancelled).failure_type,'owner_cancelled');assert.equal(s.get(cancelled).expired,undefined);
   const leaseThenCancel=put(),claim=s.claim(leaseThenCancel,'fixture','local-principal',20);s.abandon(leaseThenCancel,{actor:'system',reason:'lease_expired'});s.cancel(leaseThenCancel,'owner stopped after requeue');
   const blocked=put(),c=s.claim(blocked,'fixture','local-principal',20);s.lifecycle(blocked,'check_failed','system','prior independent check failure',{claim_id:c.claim_id,epoch:1,worker:'dot'});s.finish(blocked,c.claim_id,'blocked','reason: other, opaque explanation','');
