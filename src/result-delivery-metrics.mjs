@@ -8,6 +8,23 @@ const detailLimit=100;
 const routeKind=destinationRouteKind;
 const inList=values=>values.length?values.map(()=>'?').join(','):'NULL';
 
+// The built-in protocol owner inbox is an internal read surface, not a remote
+// push destination. A job contributes once, not once per waiter or attempt.
+// Bind the finished fact to the retained report; don't reconstruct old routes
+// from the assignment's legacy delivery column, reads or an unrelated ACK.
+function protocolPullOnlyReturns(db,since,until) {
+  return db.prepare(`SELECT count(*) n
+    FROM reports r JOIN assignments a USING(request_id) JOIN protocol_jobs p USING(request_id)
+    WHERE r.late=0 AND a.status='finished' AND r.created_at BETWEEN ? AND ?
+      AND r.receipt_id IS NOT NULL AND r.receipt_id<>''
+      AND CASE WHEN json_valid(p.settings) THEN json_extract(p.settings,'$.destination') END='owner-inbox'
+      AND EXISTS (
+        SELECT 1 FROM protocol_events e WHERE e.request_id=r.request_id
+          AND e.event_type='finished' AND e.state='finished' AND e.at BETWEEN r.created_at AND ?
+          AND CASE WHEN json_valid(e.details) THEN json_extract(e.details,'$.receipt_id') END=r.receipt_id
+      )`).get(since,until,until).n;
+}
+
 export function resultDeliveryMetrics(db,since,until) {
   // A legacy report has one terminal result obligation on the original route.
   // Deduplicate any repeated notification for it, but only accept an ACK bound
@@ -26,8 +43,11 @@ export function resultDeliveryMetrics(db,since,until) {
       AND NOT EXISTS (SELECT 1 FROM protocol_jobs p WHERE p.request_id=r.request_id)
     ORDER BY r.request_id,n.id`).iterate(...notificationKinds,until,...adapterNames,since,until);
   const legacyWorks=new Map();
+  let legacyPullOnly=0;
   for(const row of legacy) {
-    const item=legacyWorks.get(row.request_id)??{
+    const prior=legacyWorks.get(row.request_id);
+    if(!prior && row.delivery==='none') legacyPullOnly++;
+    const item=prior??{
       work_id:row.request_id,event_id:row.receipt_id,route:routeKind(row.delivery,'legacy_unknown'),at:row.created_at,
       delivery_ids:[],state:'evidence_missing',evidence:'no_terminal_delivery_record',transport:[],
     };
@@ -81,5 +101,8 @@ export function resultDeliveryMetrics(db,since,until) {
   }
   rows.sort((a,b)=>Number(a.state==='receipt_observed')-Number(b.state==='receipt_observed')||
     a.at.localeCompare(b.at)||a.work_id.localeCompare(b.work_id)||(a.delivery_ids[0]??'').localeCompare(b.delivery_ids[0]??''));
-  return {n:rows.length,counts,by_route,detail_limit:detailLimit,rows_omitted:Math.max(0,rows.length-detailLimit),rows:rows.slice(0,detailLimit)};
+  const protocolPullOnly=protocolPullOnlyReturns(db,since,until);
+  const pull_only_returns={n:legacyPullOnly+protocolPullOnly,legacy:legacyPullOnly,protocol:protocolPullOnly};
+  return {n:rows.length,counts,by_route,detail_limit:detailLimit,rows_omitted:Math.max(0,rows.length-detailLimit),
+    rows:rows.slice(0,detailLimit),pull_only_returns};
 }

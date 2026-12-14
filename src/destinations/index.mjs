@@ -34,7 +34,11 @@ registerDestination('none',{
   parse:address=>address===undefined?{mode:'none',threadId:null}:null,
   load:createNoneDestination,
 });
-registerDestination('t3',{
+const legacyThreadDestination='t3';
+// Translate the persisted legacy mute flag at the destination boundary.
+export const assignmentDeliveryMuted=row=>Boolean(row?.[`${legacyThreadDestination}_muted`]);
+
+registerDestination(legacyThreadDestination,{
   version:'1',
   form:'t3:<thread-id>',
   // This destination can prove a bound host ACK for a legacy terminal result.
@@ -44,6 +48,21 @@ registerDestination('t3',{
   routes:(value,address)=>typeof value==='string'?(address===undefined||/^.+$/.test(address)):validT3ThreadId(value?.threadId),
   parse:address=>validT3ThreadId(address)?{mode:'t3',threadId:address}:null,
   load:deps=>deps.loadT3?deps.loadT3():import('./t3.mjs').then(({createT3Destination})=>createT3Destination(deps)),
+});
+
+export function parseResumeAddress(address) {
+  if(typeof address!=='string'||address.length>1057) return null;
+  const [harness,sessionId]=split(address);
+  if(!/^[a-z][a-z0-9-]{0,31}$/.test(harness)||!validT3ThreadId(sessionId)) return null;
+  return {mode:'resume',address,harness,sessionId,threadId:address};
+}
+
+registerDestination('resume',{
+  version:'1',form:'resume:<harness>:<session-id>',
+  // Store routes use the bare mode for loading and retain the complete address as thread_id.
+  routes:(value,address)=>value==='resume'||!!parseResumeAddress(typeof value==='string'?address:value?.address),
+  parse:parseResumeAddress,
+  load:deps=>import('./resume.mjs').then(({createResumeDestination})=>createResumeDestination(deps)),
 });
 
 // Report classification for a persisted route, without loading any adapter:

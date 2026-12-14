@@ -271,7 +271,8 @@ try {
   const started=Date.now();
   const timedText=await materializeBuildResult(stalled,'Changed a.txt',patch,null,{cwd:work,getCurrent:async()=>stalled,timeoutMs:6500});
   assert.match(timedText,/Publication unverified:.*deadline reached/);
-  assert.match(timedText,/A draft pull request may already exist/);
+  assert.match(timedText,/^Final branch readback did not confirm the prepared commit: dalan\/pubgrant_stalled_1\.$/m);
+  assert.match(timedText,/^Readback found the expected open draft at the time checked\.$/m);
   assert.match(timedText,/Check the existing branch and any draft before retrying/);
   assert.doesNotMatch(timedText,/dalan apply|push only/);
   assert.doesNotMatch(timedText,/Verified head SHA:/);

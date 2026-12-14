@@ -703,7 +703,16 @@ export function buildResultText(row, text, patch, proseCheck = null, publication
       : remote.branch_state === 'push_succeeded' ? 'Push command succeeded; remote head not independently verified'
       : remote.branch_state === 'observed' ? 'Observed remote branch' : 'Branch push unconfirmed';
     lines.push(`${branchStatus}: ${remote.branch}.`);
-    if (remote.draft_attempted) lines.push('A draft pull request may already exist.');
+    if (remote.draft_readback === 'exact_open_draft') {
+      lines.push('Readback found the expected open draft at the time checked.');
+    } else {
+      if (remote.draft_readback === 'different_identity_or_state') {
+        lines.push('Draft readback did not match the expected open draft.');
+      } else if (remote.draft_readback === 'unconfirmed') {
+        lines.push('Draft readback did not confirm the expected open draft.');
+      }
+      if (remote.draft_attempted) lines.push('A draft pull request may already exist.');
+    }
   } else if (!published && publication) {
     lines.push(typeof publication === 'string' ? publication : `Not published: ${publication.reason ?? 'head not verified'}`);
   }

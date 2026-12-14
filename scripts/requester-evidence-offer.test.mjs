@@ -43,6 +43,45 @@ test('a typed pre-submission refusal preserves certainty and does not echo attac
   assert.doesNotMatch(JSON.stringify(result),/unneeded fixture detail/);
 });
 
+
+test('CLI receipt recovery guidance is reserved for exact accepted work without a saved receipt',async t=>{
+  const {args}=fixture(t), ids={request_id:assignment.request_id,subagent_id};
+  const offer=(reply)=>requesterEvidenceOffer(args,{work:async name=>{
+    assert.equal(name,'dalan_work_offer','the wrapper never recovers or reoffers on its own');
+    return reply;
+  }});
+  const saved=await offer({structuredContent:{...ids,status:'queued',cli_receipt:'saved',private_payload:'fake owner receipt body'}});
+  assert.deepEqual(saved,{exitCode:0,value:{...ids,status:'queued',cli_receipt:'saved'}});
+
+  const unavailable=await offer({structuredContent:{...ids,status:'queued',cli_receipt:'unavailable',
+    receipt_recovery:{tool:'wrong_fixture_tool'},private_payload:'fake owner receipt body'}});
+  assert.equal(unavailable.exitCode,0);
+  const {receipt_recovery:accepted,...publicFields}=unavailable.value;
+  assert.deepEqual(publicFields,{...ids,status:'queued',cli_receipt:'unavailable'});
+  assert.deepEqual(accepted.arguments,ids);
+  assert.equal(accepted.tool,'dalan_work_recover');
+  assert.match(accepted.instruction,/accepted.*not saved.*Keep both IDs.*same authorized requester.*Do not submit again/);
+  assert(Object.keys(accepted).length===3&&accepted.instruction.length<=200);
+
+  for(const answer of [
+    null,
+    {structuredContent:{...ids,request_id:'another_fixture_offer',cli_receipt:'unavailable'}},
+    {isError:true,structuredContent:{...ids,request_certainty:'unconfirmed',cli_receipt:'unavailable'}},
+  ]) {
+    const uncertain=await offer(answer);
+    assert.equal(uncertain.exitCode,1);
+    assert.equal(uncertain.value.request_certainty,'unconfirmed');
+    assert.equal(uncertain.value.recovery.arguments.request_id,ids.request_id);
+    assert.equal(uncertain.value.receipt_recovery,undefined);
+    assert.equal(uncertain.value.cli_receipt,undefined);
+  }
+
+  const refused=await offer({isError:true,structuredContent:{...ids,code:'offer_refused',
+    request_certainty:'declined',cli_receipt:'unavailable'}});
+  assert.deepEqual(refused,{exitCode:1,value:{code:'offer_refused',request_certainty:'declined',
+    error:'The offer was refused. No new work was created.'}});
+});
+
 test('a duplicate or wrong execution flag never calls the owner route',async t=>{
   const {args}=fixture(t);
   for(const invalid of [[...args,'--worker','muse'],args.map(x=>x==='none'?'worker':x)]){
@@ -56,14 +95,19 @@ test('CLI and standard MCP preserve a scoped implementation offer and recover it
   const {createRequesterWorkRoute,handleFrame}=await import('../src/mcp-stdio.mjs');
   const {captureRequesterLocalContext,decodeRequesterLocalContext}=await import('../src/requester-local-context.mjs');
   const {validateIntegrationPatch}=await import('../src/workspace.mjs');
-  const {mkdtempSync,mkdirSync,rmSync,writeFileSync}=await import('node:fs');
-  const home=mkdtempSync(join(tmpdir(),'dalan-implementation-evidence-'));
+  const {mkdtempSync,mkdirSync,realpathSync,rmSync,writeFileSync}=await import('node:fs');
+  const {dirname}=await import('node:path');
+  const parent=realpathSync(tmpdir());
+  const home=mkdtempSync(join(parent,'dalan-implementation-evidence-'));
   t.after(()=>rmSync(home,{recursive:true,force:true}));
+  assert.equal(dirname(home),parent,'fixture home is inside the canonical disposable parent');
+  assert.equal(realpathSync(home),home,'fixture passes the production canonical-root requirement');
   mkdirSync(join(home,'src'));
   writeFileSync(join(home,'src','allowed.js'),'export const fixture = 1;\n');
   writeFileSync(join(home,'Evidence.md'),'Synthetic reproduction notes; no confidential data.');
   writeFileSync(join(home,'credentials.md'),'This dummy file is withheld by fixture policy.');
   writeFileSync(join(home,'too-big.md'),'x'.repeat(129));
+  let receiptSaves=0,unavailableReceipt=true;
   const a={schema_version:1,request_id:'fixture_implementation_offer',brief:'Fix the selected fixture.',
     execution_scope:'implementation',inputs:[{github_repo:'fixture/repository',base_sha:'a'.repeat(40)}],
     scope_paths:['src/allowed.js'],expected_output:'scoped patch and tests'};
@@ -82,7 +126,10 @@ test('CLI and standard MCP preserve a scoped implementation offer and recover it
       }
       if(path.startsWith('/get?')) {
         const id=new URL(path,'https://fixture.invalid').searchParams.get('id');
-        const saved=durable.get(id);return {request_id:id,subagent_id:saved.subagent_id,status:'queued'};
+        const saved=durable.get(id);
+        assert.equal(method,'GET');
+        assert.equal(new URL(path,'https://fixture.invalid').searchParams.get('subagent_id'),saved.subagent_id);
+        return {request_id:id,subagent_id:saved.subagent_id,status:'queued'};
       }
       assert.equal(path,'/submit');assert.equal(method,'POST');submits++;
       const {assignment,subagent_id,command_key}=payload;
@@ -92,6 +139,11 @@ test('CLI and standard MCP preserve a scoped implementation offer and recover it
       const prior=durable.get(assignment.request_id);
       if(prior)assert.deepEqual(payload,prior);else durable.set(assignment.request_id,payload);
       return {request_id:assignment.request_id,subagent_id,status:'queued',duplicate:!!prior,selected_worker:'dot'};
+    },
+    remember(id){
+      assert(durable.has(id),'the original offer is durable before a local receipt is attempted');
+      receiptSaves++;
+      if(unavailableReceipt)throw new Error('fictional local receipt storage failure');
     },
   });
   const rpc=async(name,args)=>(await handleFrame({jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:args}},{requesterWork:route})).result;
@@ -112,6 +164,16 @@ test('CLI and standard MCP preserve a scoped implementation offer and recover it
   }
   assert.equal(submits,0);
   const cli=await requesterEvidenceOffer(['--file',file,'--context-file','Evidence.md','--worker','dot','--execution','worker','--json'],{work:route});
+  assert.equal(cli.value.cli_receipt,'unavailable');
+  const retained=cli.value.receipt_recovery;
+  assert.deepEqual(retained.arguments,{request_id:cli.value.request_id,subagent_id:cli.value.subagent_id});
+  assert.equal(receiptSaves,1);
+  const original=(await rpc(retained.tool,retained.arguments)).structuredContent;
+  assert.equal(original.request_id,cli.value.request_id);
+  assert.equal(original.subagent_id,cli.value.subagent_id);
+  assert.equal(original.cli_receipt,'unavailable');
+  assert.equal(submits,1,'recovering the accepted handle did not send another offer');
+  unavailableReceipt=false;
   assert.equal(cli.exitCode,0);
   const saved=durable.get(a.request_id);
   assert.equal(saved.execution,'worker');
