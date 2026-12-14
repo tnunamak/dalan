@@ -34,9 +34,10 @@ import { returnRoute as sessionReturnRoute, currentSession } from './wake.mjs';
 import { newSessionNotice } from './work-recovery.mjs';
 import { ownerToken, readOrCreateSecret, workOfferFingerprint } from './owner-capability.mjs';
 import { captureRequesterLocalContext, requesterAdvertisedContextLimit, withRequesterLocalContext } from './requester-local-context.mjs';
-import { isLiteralScopePath, sensitivePolicyPaths, submissionLimits } from './submission-policy.mjs';
+import { instructionBytes, isLiteralScopePath, sensitivePolicyPaths, submissionLimits } from './submission-policy.mjs';
 import { SUPPORTED_ASSIGNMENT_VERSIONS, assignmentVersionRefusal, isSupportedAssignmentVersion } from './contract-versions.mjs';
 import { consumerCandidates } from './consumer.mjs';
+import { withPriorResult } from './held-followups.mjs';
 import { createTaskRoute, TaskError, TASKS_CAPABILITIES, TASKS_EXTENSION } from './mcp-tasks.mjs';
 
 const MODERN_VERSION = '2026-07-28';
@@ -234,6 +235,8 @@ const offerFingerprintInput = {type:'string',pattern:'^[a-f0-9]{64}$',
   description:'Exact fingerprint returned in recovery.arguments for an unconfirmed offer; do not guess it.'};
 patternMessages.set(submitProperties.return_to,'is not none or resume:<harness>:<session-id>');
 patternMessages.set(offerFingerprintInput,'is not the fingerprint returned for an unconfirmed offer');
+// Default for a v3-silent point: dalan_work_follow appends the predecessor's report to a literal brief. Set false to send briefs as written.
+const FOLLOW_CARRIES_PRIOR_RESULT = true;
 const workTools = [
   workTool('dalan_work_offer','Offer continuing work','Submit immediately and return durable work IDs, without waiting or using native Tasks.',
     {...submitProperties,...continuingDestination,assignment:continuingAssignment,subagent_id:handleId,require_native_tasks:nativePolicy,overlap:{type:'boolean',default:false,description:'Set true only to deliberately start new work on this handle while its previous offer is still open. Default: Dalan refuses with subagent_offer_unresolved.'},...localSelectionProps},['assignment']),
@@ -903,6 +906,17 @@ export function createRequesterWorkRoute({call, credential, homeCredential, capt
         // On an older /submit, an unknown field might be ignored and work would
         // still be queued. Prove the owner endpoint first; do not fall back.
         await history(handle,token,0,prior===undefined);
+        // v3 is silent on what a follow-up carries. A worker that sees only the new brief cannot work from "the original report",
+        // so a literal-brief follow-up gets the predecessor's summary and result appended, bounded like --pass-result (64 KiB).
+        if(name==='dalan_work_follow'&&FOLLOW_CARRIES_PRIOR_RESULT&&prior&&typeof a.brief==='string'&&a.objective===undefined) {
+          let before=null;
+          try { before=await sendOwner(prior,'/get?id='+esc(prior)+'&peek=1&receive=recover&subagent_id='+esc(handle),token,'GET',undefined,{token}); } catch { /* an unreadable predecessor leaves the brief as written */ }
+          if(before?.report&&typeof before.report.result==='string') {
+            const carried=withPriorResult(a,prior,{summary:before.report.summary??'',result:before.report.result},before.report.outcome??before.status);
+            // A brief already near its limit (for example with attached text) is sent as written rather than refused.
+            if(Buffer.byteLength(carried.brief)<=submissionLimits.brief&&instructionBytes(carried)<=submissionLimits.instructions) a=carried;
+          }
+        }
         const delivery=returnRoute(rawArgs.return_to);
         const payload={assignment:a,subagent_id:handle,delivery,consumer:workConsumer(args,handle),owner_token:token,command_key:a.request_id,
           ...(args.worker?{worker:args.worker}:{}),...(args.execution?{execution:args.execution}:{}),
