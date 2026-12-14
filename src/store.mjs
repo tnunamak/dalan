@@ -63,6 +63,7 @@ import {migrateW2HostReceipt} from './w2-host-receipt.mjs';
 import {migrateConsumption,consumptionOf,recordReceipt,settleConsumedWaitNotices,unreceiptedResults} from './consumption.mjs';
 import {backfillAttentionReceipts} from './owner-attention.mjs';
 import {createSettlement,limitsSettlement,migrateSettlement} from './w4-settlement.mjs';
+import {registerBatchSlots,reserveBatchSlotsInTransaction,settleBatchSlotsInTransaction} from './w4-batch-slot.mjs';
 import { migrateW5Admission, recordW5AdmissionInTransaction, w5AdmissionContribution } from './w5-admission-contribution.mjs';
 import {createInputs,migrateInputs} from './w4-inputs.mjs';
 import {finishProtocol} from './protocol-finish.mjs';
@@ -682,6 +683,7 @@ export class Store {
       this.inputs=createInputs(this);
       this.transaction(()=>this.settlement.backfillInTransaction());
       this.settlement.onJobDeadline(envelope=>this.heldJobDeadline(envelope));
+      registerBatchSlots(this);
     } catch(error) { this.db.close(); throw error; } finally { storage?.release(); }
     if(options.markProfileModeSeen===true) this.markProfileModeSeen();
     if(options.deferSubscriptionRetirement!==true) this.retireUnknownSubscriptions();
@@ -4825,6 +4827,7 @@ export class Store {
       const queue_entries=ids.map(id=>this.batchQueueEntry(id));
       const fresh={parameters,ids,queue_entries,format:2,granted:true,settlement:{sealed:false,slots}};
       this.db.prepare('INSERT INTO bridge_state(key,value) VALUES(?,?)').run(key,JSON.stringify(fresh));
+      reserveBatchSlotsInTransaction(this,digest,slots); // W4: all planned slots or none (w4-batch-slot.mjs)
       return {plan:fresh,retry:false,runCap:this.acquireWorkerRunCap(worker,subject,acquisitionId)};
     });
 
@@ -4938,6 +4941,7 @@ export class Store {
       });
       plan.settlement.sealed=true;
       this.db.prepare('UPDATE bridge_state SET value=? WHERE key=?').run(JSON.stringify(plan),key);
+      settleBatchSlotsInTransaction(this,key,plan);
       return plan;
     });
   }

@@ -1,0 +1,105 @@
+// W4 batch slots on the batch claim path: the planned slots are reserved all or none (W4-08), an exact replay keeps the original
+// reservation, and a slot still undecided at its deadline is fenced by sealing its plan, or ends as batch_slot_unreconciled when its
+// records disagree (W4-39).
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { Store } from '../src/store.mjs';
+import { BATCH_SLOT_DECISION_MS } from '../src/w4-batch-slot.mjs';
+
+const subject = 'local-principal', worker = 'dot', claimant = 'batch-fixture';
+const start = Date.parse('2026-11-27T00:00:00Z');
+const root = mkdtempSync(path.join(os.tmpdir(), 'dalan-w4-batch-'));
+test.after(() => rmSync(root, { recursive: true, force: true }));
+let n = 0;
+function fixture(ids, settlement = {}) {
+  const file = path.join(root, `b${++n}.db`), clock = { now: start };
+  const open = (more = settlement) => new Store(file, { now: () => clock.now, settlement: { intervalMs: 0, ...more } });
+  const store = open();
+  for (const request_id of ids) store.submit({ schema_version: 1, request_id, brief: 'Batch slot fixture.', inputs: [], expected_output: 'Result', execution_scope: 'read-only' }, { mode: 'none' }, null, 'owner');
+  return { store, open, clock };
+}
+const batch = (acquisitionId, next = 3) => ({ next, available: next, worker, subject, claimant, connectionId: null, acquisitionId, leaseMs: 60_000 });
+const take = store => (id, acquisitionId, mode) => store.claim(id, claimant, subject, 8, null, worker, acquisitionId, 60_000, undefined, null, mode);
+const slots = store => store.db.prepare("SELECT seq, obligation_id, request_id, state, outcome FROM settlement_envelopes WHERE kind='batch_slot' ORDER BY seq").all();
+const plans = store => store.db.prepare("SELECT key, value FROM bridge_state WHERE key LIKE 'claim_batch_v1_%'").all();
+const claims = store => store.db.prepare('SELECT request_id, acquisition_id FROM claims ORDER BY request_id').all();
+
+test('RejectedBatchLeavesNoReservations: a batch the bridge cannot hold whole is refused with no plan, slot, claim or grant', async () => {
+  const ids = ['b1', 'b2', 'b3'];
+  for (const [settlement, scope] of [[{ capacity: 5 }, 'tenant'], [{ capacity: 100, relationshipCapacity: 4 }, 'relationship']]) {
+    const { store } = fixture(ids, settlement);
+    let granted = 0;
+    await assert.rejects(store.claimBatch(batch('too-big'), () => { granted++; }), error => {
+      assert.equal(error.code, 'settlement_capacity_full');
+      assert.equal(error.scope, scope);
+      assert.match(error.message, /needs 3 settlement slots.*No slot was reserved/);
+      return true;
+    });
+    assert.equal(granted, 0, 'no grant was attempted');
+    assert.deepEqual(slots(store), []);
+    assert.deepEqual(plans(store), [], 'no slot plan was written');
+    assert.deepEqual(claims(store), []);
+    // Two slots fit, so a smaller batch is admitted whole.
+    const reply = await store.claimBatch(batch('fits', 1), take(store));
+    assert.equal(reply.claims.length, 1);
+    store.db.close();
+  }
+});
+
+test('an admitted batch reserves one slot per planned job, an exact replay keeps them, and sealing ends each with its decision', async () => {
+  const { store } = fixture(['r1', 'r2', 'r3'], { capacity: 6 });
+  let reserved;
+  const reply = await store.claimBatch(batch('whole'), (id, acquisitionId, mode) => {
+    reserved ??= slots(store);
+    return take(store)(id, acquisitionId, mode);
+  });
+  assert.equal(reply.claims.length, 3);
+  assert.equal(reserved.length, 3, 'all three slots were reserved before the first grant');
+  assert.ok(reserved.every(row => row.state === 'open'));
+  const after = slots(store);
+  assert.deepEqual(after.map(row => [row.request_id, row.state, row.outcome]), [['r1', 'settled', 'finished'], ['r2', 'settled', 'finished'], ['r3', 'settled', 'finished']]);
+  const replay = await store.claimBatch(batch('whole'), () => assert.fail('a replay grants nothing new'));
+  assert.equal(replay.retry, true);
+  assert.deepEqual(slots(store), after, 'the replay reuses the original slots; no new reservation');
+  store.db.close();
+});
+
+test('BatchSlotFence: a slot still undecided at its deadline is sealed by the drain, so its late grant cannot commit', async () => {
+  const { store, clock } = fixture(['f1', 'f2'], { capacity: 10 });
+  let lateGrant = null;
+  const reply = await store.claimBatch(batch('slow', 2), async (id, acquisitionId, mode) => {
+    // Preparation outlives the slot's deadline; the drain runs before the grant is attempted.
+    clock.now += BATCH_SLOT_DECISION_MS + 10_000;
+    const round = store.settlement.drain();
+    assert.equal(round.status, 'verified');
+    try { return take(store)(id, acquisitionId, mode); } catch (error) { lateGrant = error; throw error; }
+  });
+  assert.match(String(lateGrant?.message), /batch slot is no longer open/);
+  assert.deepEqual(reply.claims, []);
+  assert.deepEqual(reply.acquisition_receipt.slots.map(slot => [slot.status, slot.reason]), [['not_granted', 'settlement_deadline'], ['not_granted', 'settlement_deadline']]);
+  assert.deepEqual(claims(store), [], 'nothing committed under the fenced plan');
+  assert.deepEqual(slots(store).map(row => [row.state, row.outcome]), [['settled', 'cancelled'], ['settled', 'cancelled']]);
+  store.db.close();
+});
+
+test('a due slot whose records disagree ends as batch_slot_unreconciled, never as not granted', async () => {
+  const { store, clock } = fixture(['u1', 'u2'], { capacity: 10 });
+  await store.claimBatch(batch('disagree', 2), take(store));
+  assert.equal(claims(store).length, 2);
+  // Rewind to a state no transaction writes: the plan says pending, yet a claim exists under the slot's token (u1),
+  // and the second slot's plan entry no longer names its job (u2).
+  const [{ key, value }] = plans(store), plan = JSON.parse(value);
+  plan.settlement.sealed = false;
+  plan.settlement.slots[0] = { slot: 0, request_id: 'u1', status: 'pending' };
+  plan.settlement.slots[1] = { slot: 1, status: 'pending' };
+  store.db.prepare('UPDATE bridge_state SET value=? WHERE key=?').run(JSON.stringify(plan), key);
+  store.db.exec("UPDATE settlement_envelopes SET state='open', outcome=NULL, settled_at=NULL WHERE kind='batch_slot'");
+  clock.now += BATCH_SLOT_DECISION_MS + 10_000;
+  assert.equal(store.settlement.drain().status, 'verified');
+  assert.deepEqual(slots(store).map(row => [row.request_id, row.outcome]), [['u1', 'batch_slot_unreconciled'], ['u2', 'batch_slot_unreconciled']]);
+  assert.equal(JSON.parse(store.db.prepare('SELECT value FROM bridge_state WHERE key=?').get(key).value).settlement.sealed, false, 'an unreconciled slot is not fenced by guess');
+  store.db.close();
+});
