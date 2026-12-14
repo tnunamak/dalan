@@ -269,11 +269,7 @@ test('materialize will not carry a sealed time or captured draft text across a c
 // no command, remote, configuration file, credential reader, or endpoint is opened by this probe.
 function preparedCommitProbe({ changedParent = false, changedTree = false, wrongChangedPath = false,
   priorTip = null, finalTip, listedDraft = true, loseDraftReply = false, rawChanges, actualChanges, objectBodies = new Map(), blobFailure, files = ['item.txt'], title = 'Fixture patch', description = 'Fixture',
-<<<<<<< HEAD
   introduction = 'Fixture', selectionCut = () => {}, alterCommit = text => text, draftObservation = text => text, incorrectCommitOid = false } = {}) {
-=======
-  introduction = 'Fixture', selectionCut = () => {}, alterCommit = text => text, incorrectCommitOid = false } = {}) {
->>>>>>> origin/main
   const source = fs.readFileSync(new URL('../src/patch-apply.mjs', import.meta.url), 'utf8');
   const marker = source.indexOf('function githubPushRepo(');
   const end = source.indexOf('// git apply from a subdirectory', marker);
@@ -482,7 +478,6 @@ test('materialize records final head drift or unavailable readback without anoth
   }
 });
 
-<<<<<<< HEAD
 test('materialize preserves an exact independent draft observation after final branch drift', async () => {
   const f = preparedCommitProbe({priorTip:'exact',finalTip:'e'.repeat(40)});
   await assert.rejects(f.run(), error => {
@@ -532,8 +527,6 @@ test('materialize distinguishes a refused approval cut from an unconfirmed draft
   assert.equal(lost.forgeCommands.filter(args=>args.includes('list')).length,1);
 });
 
-=======
->>>>>>> origin/main
 const priorTestBlob = Buffer.from('fictional original notes\n');
 const currentTestBlob = Buffer.from('fictional updated notes\n');
 function preparedTestBlobOid(bytes) {
