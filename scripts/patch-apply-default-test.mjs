@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { applyPatch } from '../src/patch-apply.mjs';
+import { artifactSecretRule, artifactSecretRuleEpoch, registerSecret } from '../src/redaction.mjs';
 
 // BEGIN isolated pre-open permission check
 {
@@ -266,7 +267,8 @@ test('materialize will not carry a sealed time or captured draft text across a c
 // The actual materializer runs against an injected command transcript. Every result is fictional;
 // no command, remote, configuration file, credential reader, or endpoint is opened by this probe.
 function preparedCommitProbe({ changedParent = false, changedTree = false, wrongChangedPath = false,
-  priorTip = null, listedDraft = true, loseDraftReply = false, rawChanges, actualChanges, objectBodies = new Map(), blobFailure } = {}) {
+  priorTip = null, listedDraft = true, loseDraftReply = false, rawChanges, actualChanges, objectBodies = new Map(), blobFailure, files = ['item.txt'], title = 'Fixture patch', description = 'Fixture',
+  introduction = 'Fixture', selectionCut = () => {} } = {}) {
   const source = fs.readFileSync(new URL('../src/patch-apply.mjs', import.meta.url), 'utf8');
   const marker = source.indexOf('function githubPushRepo(');
   const end = source.indexOf('// git apply from a subdirectory', marker);
@@ -331,7 +333,7 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
   };
   const producer = new Function(
     'path', 'materializeRepo', 'spawnSync', 'process', 'ghEnv', 'gitEnv', 'fs', 'publicationError',
-    'applyPatch', 'createHash', 'decodePatchPathOutput',
+    'applyPatch', 'createHash', 'decodePatchPathOutput', 'artifactSecretRule', 'artifactSecretRuleEpoch',
     source.slice(marker, end) + '\nreturn materializePatch;',
   )(
     path, /^[a-z]+\/[a-z]+$/u,
@@ -349,18 +351,18 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
     },
     { env: { DALAN_GIT: 'fixture-git', DALAN_GH: 'fixture-gh' } }, () => ({}), () => ({}),
     { writeFileSync: () => {} }, (publicationCode, message) => Object.assign(new Error(message), { publicationCode }),
-    () => { commands.push(['old-working-tree-apply']); }, createHash, bytes => bytes.toString('utf8'),
+    () => { commands.push(['old-working-tree-apply']); }, createHash, bytes => bytes.toString('utf8'), artifactSecretRule, artifactSecretRuleEpoch,
   );
   const run = () => producer({
-    dir: '/fixture/repo', temp: '/fixture/private', body, sha256: seal, baseSha: base, files: ['item.txt'],
-    repo: 'fixture/repo', branch: 'dalan/fixture-request', title: 'Fixture patch', description: 'Fixture',
-    introduction: 'Fixture', fetchBase: false, budget: {
+    dir: '/fixture/repo', temp: '/fixture/private', body, sha256: seal, baseSha: base, files,
+    repo: 'fixture/repo', branch: 'dalan/fixture-request', title, description,
+    introduction, fetchBase: false, budget: {
       remaining: () => 100, git: (_dir, args, input, env, encoding) => {
         if (args.includes('apply')) assert.deepEqual(input, body);
         return gitReply(args, input, env, encoding);
       },
     },
-    rememberCleanup: () => {}, recheck: stage => { if (stage === 'push') postCheck = true; },
+    rememberCleanup: () => {}, recheck: stage => { if (stage === 'push') postCheck = true; return selectionCut(stage); },
   });
   return { run, commands, forgeCommands, head, ref };
 }
@@ -551,5 +553,50 @@ test('materialize fails closed on unverified or overbudget prepared blob bytes',
     if (['missing', 'wrong-type', 'oversize'].includes(blobFailure)) {
       assert.ok(!f.commands.some(args => args.includes('--batch')), 'unqualified metadata must stop before object bytes');
     }
+  }
+});
+
+test('materialize scans exact prepared bytes and outgoing text without repeating a matched value', async () => {
+  const marker = ['fictional', 'private', 'W3', 'canary'].join('-');
+  registerSecret(marker);
+  const selected = Buffer.from('fixture prefix: ' + marker + '\n');
+  assert.equal(artifactSecretRule(selected), 'registered_credential');
+  const oid = preparedTestBlobOid(selected);
+  for (const options of [
+    { rawChanges: materializeRawChange({ newObject: oid }), objectBodies: new Map([[oid, selected]]) },
+    { title: marker },
+    { description: marker },
+    { introduction: marker },
+    { files: [marker], rawChanges: materializeRawChange({ name: marker }) },
+  ]) {
+    const f = preparedCommitProbe(options);
+    await assert.rejects(f.run(), error => error.publicationCode === 'content_unqualified'
+      && !String(error).includes(marker));
+    assert.ok(!f.commands.some(args => args.includes('commit') || args.includes('ls-remote') || args.includes('push')));
+    assert.ok(!f.forgeCommands.some(args => args.includes('create')));
+  }
+});
+
+test('materialize keeps opaque bytes patch-only instead of declaring them scanned text', async () => {
+  for (const blob of [Buffer.from([0xff, 0x41]), Buffer.from([0x41, 0, 0x42])]) {
+    const oid = preparedTestBlobOid(blob);
+    const f = preparedCommitProbe({
+      rawChanges: materializeRawChange({ newObject: oid }), objectBodies: new Map([[oid, blob]]),
+    });
+    await assert.rejects(f.run(), { publicationCode: 'content_unqualified' });
+    assert.ok(!f.commands.some(args => args.includes('commit') || args.includes('ls-remote') || args.includes('push')));
+  }
+});
+
+test('materialize does not carry an older scan policy through branch or draft selection', async () => {
+  for (const changedAt of ['push', 'pr']) {
+    const f = preparedCommitProbe({ selectionCut: stage => {
+      if (stage === changedAt) registerSecret(['fictional', 'next', 'scan', 'policy', stage].join('-'));
+    } });
+    await assert.rejects(f.run(), error => error.publicationCode === 'content_unqualified'
+      && (changedAt === 'pr' ? error.remote_effect?.branch_state === 'push_succeeded'
+        && error.remote_effect?.draft_attempted === false : error.remote_effect === undefined));
+    assert.equal(f.commands.filter(args => args.includes('push')).length, changedAt === 'pr' ? 1 : 0);
+    assert.ok(!f.forgeCommands.some(args => args.includes('create')));
   }
 });

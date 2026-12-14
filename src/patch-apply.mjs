@@ -3,6 +3,7 @@
 import { spawnSync } from 'node:child_process';
 import { ghEnv } from './gh-env.mjs';
 import { gitEnv } from './git-env.mjs';
+import { artifactSecretRule, artifactSecretRuleEpoch } from './redaction.mjs';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -261,7 +262,7 @@ function verifyPreparedEntries(changed, files) {
   catch { throw refuse(); }
   if(records.pop()!=='' || !records.length || records.length%2!==0) throw refuse();
 
-  const allowed=new Set(files), seen=new Set(), outgoing=new Set();
+  const allowed=new Set(files), seen=new Set(), outgoing=new Set(), outgoingPaths=[];
   const regular=mode=>mode==='100644' || mode==='100755';
   const zero='0'.repeat(40);
   for(let i=0;i<records.length;i+=2) {
@@ -279,13 +280,30 @@ function verifyPreparedEntries(changed, files) {
       throw publicationError('selection','materialize private index changed paths outside the sealed patch');
     }
     seen.add(name);
-    if(status!=='D') outgoing.add(newObject);
+    if(status!=='D') { outgoing.add(newObject); outgoingPaths.push(name); }
   }
-  return [...outgoing];
+  return {objects:[...outgoing],paths:outgoingPaths};
+}
+
+// Narrow publication check: plain UTF-8 only, using the existing artifact
+// scanner. The match, object bytes and path are never included in a refusal.
+// A pass is not a claim about other encodings, formats, or reachable history.
+function scanPublicationText(bytes, budget) {
+  const refuse=()=>publicationError('content_unqualified','materialize publication text needs a qualified local scan');
+  budget.remaining();
+  const text=bytes.toString('utf8');
+  if(!Buffer.from(text).equals(bytes) || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u.test(text)) {
+    throw refuse();
+  }
+  let rule;
+  try { rule=artifactSecretRule(bytes); }
+  catch { throw refuse(); }
+  if(rule!==null) throw refuse();
+  budget.remaining();
 }
 
 // Inspect the actual new-side blobs, not diff text or working-tree files. This
-// rejects standard LFS declarations; it is not an outgoing history/content scan.
+// rejects standard LFS declarations and scans these exact changed bytes only.
 function verifyPreparedBlobs(worktree, objects, budget, env) {
   if(!objects.length) return;
   const refuse=()=>publicationError('content_unqualified','materialize needs bounded local prepared file bytes');
@@ -326,6 +344,7 @@ function verifyPreparedBlobs(worktree, objects, budget, env) {
        (blob.length===lfs.length || blob[lfs.length]===10 || blob[lfs.length]===13)) {
       throw publicationError('content_unqualified','materialize cannot qualify a Git LFS pointer');
     }
+    scanPublicationText(blob,budget);
   }
   if(offset!==bytes.length) throw refuse();
 }
@@ -336,6 +355,13 @@ async function materializePatch({dir, temp, body, sha256, baseSha, files, commit
   if (!materializeRepo.test(repo) || !/^dalan\/[-\w]{8,128}$/.test(branch) || !/^[a-f0-9]{40}$/.test(baseSha)) {
     throw new Error('materialize needs a pinned GitHub repo and a scoped branch');
   }
+  const scanEpoch=artifactSecretRuleEpoch();
+  const requireCurrentScan=()=>{
+    if(artifactSecretRuleEpoch()!==scanEpoch) {
+      throw publicationError('content_unqualified','materialize local scan policy changed before publication');
+    }
+  };
+  for(const field of [title,introduction,description]) scanPublicationText(Buffer.from(field),budget);
   const run = (program, cwd, args, label, cleanup, env) => {
     const r = spawnSync(program, args, {cwd, ...(env?{env}:{}), encoding:'utf8', maxBuffer:1024*1024, timeout:Math.min(10000,budget.remaining(cleanup)), killSignal:'SIGKILL'});
     if(r.error?.code==='ETIMEDOUT') throw publicationError('deadline','materialize: '+label+' could not run (timed out)',r.error);
@@ -416,8 +442,12 @@ async function materializePatch({dir, temp, body, sha256, baseSha, files, commit
     const changed=budget.git(worktree,['diff-tree','-r','--raw','--no-abbrev','-z','--no-renames',
       '--ignore-submodules=none','--no-ext-diff','--no-textconv','--no-relative',baseTree,preparedTree],
       undefined,privateEnv,'buffer');
-    const preparedObjects=verifyPreparedEntries(changed,files);
-    verifyPreparedBlobs(worktree,preparedObjects,budget,privateEnv);
+    const prepared=verifyPreparedEntries(changed,files);
+    if(prepared.paths.length>4096 || prepared.paths.reduce((n,name)=>n+Buffer.byteLength(name),0)>512*1024) {
+      throw publicationError('content_unqualified','materialize path scan exceeds its local budget');
+    }
+    for(const name of prepared.paths) scanPublicationText(Buffer.from(name),budget);
+    verifyPreparedBlobs(worktree,prepared.objects,budget,privateEnv);
     prepGit(worktree,['commit','--no-gpg-sign','-m',title,'-m',introduction],'commit private index with local identity',
       undefined,commitEnv);
     const [preparedHead,parent,committedTree,...preparedExtra]=prepGit(worktree,['show','-s','--format=%H %P %T','HEAD'],
@@ -436,6 +466,7 @@ async function materializePatch({dir, temp, body, sha256, baseSha, files, commit
       }
     }
     await recheck('push');
+    requireCurrentScan();
     // Expect absence at the server, even if another publisher races this push.
     if (!tip) {
       branchState = 'push_unconfirmed';
@@ -458,6 +489,7 @@ async function materializePatch({dir, temp, body, sha256, baseSha, files, commit
     try {
       // The push can finish after the owner changes or withdraws approval.
       await recheck('pr');
+      requireCurrentScan();
       if(tip) {
         // Observation does not authorize a fresh effect. Only reconcile an already visible draft.
         pr_url=findDraft();
