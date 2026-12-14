@@ -64,7 +64,7 @@ try {
     } else process.exit(1);`);
 
   const grantFile = path.join(process.env.HOME, 'materialize.json');
-  fs.writeFileSync(grantFile, JSON.stringify({ mode: 'standing', grant: ['org:example-owner'] }), { mode: 0o600 });
+  fs.writeFileSync(grantFile, JSON.stringify({ mode: 'standing', draft: true, grant: ['org:example-owner'] }), { mode: 0o600 });
   const authority = { relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner'] };
   const row = id => ({ request_id: id, status: 'finished', publication_authority: authority,
     assignment: { execution_scope: 'implementation', scope_paths: ['a.txt'], title: 'Change a', inputs: [{ github_repo: repoName, base_sha: base }] },

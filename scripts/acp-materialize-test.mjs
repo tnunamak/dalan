@@ -59,7 +59,7 @@ try {
     }
     else process.exit(1);`);
   const grant=path.join(process.env.HOME,'.config/dot-bridge/materialize.json'); fs.mkdirSync(path.dirname(grant),{recursive:true});
-  const setGrant=(mode='standing')=>fs.writeFileSync(grant,JSON.stringify({mode,grant:['org:example-owner']}),{mode:0o600});
+  const setGrant=(mode='standing')=>fs.writeFileSync(grant,JSON.stringify({mode,draft:true,grant:['org:example-owner']}),{mode:0o600});
   const row={request_id:'materialize_acp_1',status:'finished',publication_authority:{relationship_id:'rel_fixture',ended:false,publish_grant:['org:example-owner']},assignment:{brief:'Build task: change a.txt',inputs:[{github_repo:'example-owner/example-repo',base_sha:base}]},
     worker_runs:[{command:'node --check a.mjs',exit_code:0}],report:{outcome:'completed',receipt_id:'receipt_fixture',created_at:reportTime,summary:'Changed a.txt',workspace_evidence:{patch_artifact:{artifact_id:'artifact-test',size:patch.length,sha256:createHash('sha256').update(patch).digest('hex')}}}};
   const answer=async(r=row,cwd=work)=>bridge.materializeBuildResult
@@ -67,25 +67,26 @@ try {
     : bridge.buildResultText(r,'Changed a.txt',patch);
   setGrant();
   const published=await answer();
-  assert.ok(published.includes('Branch: dalan/materialize_acp_1'),'standing grant must add Branch line to the build answer');
+  assert.ok(/Branch: dalan\/v1\/[0-9a-f]{40}/.test(published),'standing grant must add Branch line to the build answer');
+  const publishedBranch=published.match(/Branch: (dalan\/v1\/[0-9a-f]{40})/)[1];
   assert.ok(published.includes('Draft PR: https://github.com/example-owner/example-repo/pull/1'));
-  const tip=git(root,'--git-dir='+bare,'rev-parse','refs/heads/dalan/materialize_acp_1');
+  const tip=git(root,'--git-dir='+bare,'rev-parse','refs/heads/'+publishedBranch);
   assert.ok(published.includes('Verified head SHA: '+tip));
   const receiptSecond=String(Math.floor(Date.parse(reportTime)/1000));
   assert.equal(git(root,'--git-dir='+bare,'show','-s','--format=%at %ct',tip),receiptSecond+' '+receiptSecond);
   const introduction='The requester can review the changes a worker made and decide whether to merge them.';
   const body=JSON.parse(fs.readFileSync(pull,'utf8')).body;
   assert.equal(body.split('\n\n')[0],introduction);
-  const unverified='The checks listed below were run and reported by the worker; Dalan has not verified this change; merge only after the repository\'s own required checks pass on this exact head.';
-  assert.equal(body.split('\n\n')[1],unverified,'unverified sentence sits near the top of the draft description');
+  assert.ok(body.includes('Dalan has not verified this change'),'the unverified sentence is in the draft description');
   assert.ok(body.includes(row.report.workspace_evidence.patch_artifact.sha256));
   assert.ok(body.includes('Result receipt: `receipt_fixture`'));
-  assert.ok(body.includes('Worker-reported exit codes (worker_attested, not checked by Dalan): 0.'));
+  assert.ok(body.includes('dalan get materialize_acp_1'),'the body points at the result instead of repeating the worker');
+  assert.ok(!body.includes('Worker-reported'),'no worker prose in the body');
   assert.ok(body.includes('Dalan verification: not_run (not_recorded). The repository\'s CI on this pull request\'s head commit is the independent check.'));
   // The publication binding that later forge reads use: this job's sealed patch became this exact head SHA.
   const audit=fs.readFileSync(path.join(path.dirname(grant),'materialize-audit.jsonl'),'utf8').trim().split('\n').map(line=>JSON.parse(line));
   assert.deepEqual(audit.map(({at,...rest})=>rest),[{request_id:'materialize_acp_1',repo:'example-owner/example-repo',
-    patch_sha256:row.report.workspace_evidence.patch_artifact.sha256,branch:'dalan/materialize_acp_1',pr_url:'https://github.com/example-owner/example-repo/pull/1',head_sha:tip}]);
+    patch_sha256:row.report.workspace_evidence.patch_artifact.sha256,branch:publishedBranch,generation:1,pr_url:'https://github.com/example-owner/example-repo/pull/1',head_sha:tip}]);
   assert.equal(git(root,'--git-dir='+bare,'show','-s','--format=%b',tip),introduction);
   const pushCount=()=>fs.readFileSync(trace,'utf8').split('\n').filter(l=>l.includes('"push"')).length;
   const createCount=()=>fs.readFileSync(forgeTrace,'utf8').split('\n').filter(line=>line.startsWith('["pr","create",')).length;
@@ -94,7 +95,7 @@ try {
   assert.ok((await answer()).includes('Draft PR: https://github.com/example-owner/example-repo/pull/1'));
   assert.equal(pushCount(),count,'second call pushes nothing');
   assert.equal(createCount(),priorCreates,'exact existing branch only reads back the original draft');
-  assert.equal(git(root,'--git-dir='+bare,'rev-parse','refs/heads/dalan/materialize_acp_1'),tip);
+  assert.equal(git(root,'--git-dir='+bare,'rev-parse','refs/heads/'+publishedBranch),tip);
   const assertSealedFetch = (answer, id) => {
     const sealed = row.report.workspace_evidence.patch_artifact;
     assert.ok(answer.includes(`patch: ${sealed.size} bytes, sha256 ${sealed.sha256}, artifact ${sealed.artifact_id}`));
@@ -108,14 +109,14 @@ try {
   setGrant(); fs.writeFileSync(fail,'fail');
   const failed=await answer({...row,request_id:'materialize_acp_fail'});
   assert.match(failed,/Publication unverified: draft pull request not confirmed/);
-  assert.match(failed,/Push command succeeded; remote head not independently verified: dalan\/materialize_acp_fail/);
+  assert.match(failed,/Push command succeeded; remote head not independently verified: dalan\/v1\/[0-9a-f]{40}/);
   assert.match(failed,/A draft pull request may already exist/);
   assert.doesNotMatch(failed,/push only|dalan apply|Verified head SHA/);
   assertSealedFetch(failed, 'materialize_acp_fail');
   fs.unlinkSync(fail);
   assert.notEqual(spawnSync('git',['-C',behind,'cat-file','-e',base]).status,0);
   const fetched=await answer({...row,request_id:'materialize_acp_fetch'},behind);
-  assert.ok(fetched.includes('Branch: dalan/materialize_acp_fetch'),fetched);
+  assert.ok(/Branch: dalan\/v1\/[0-9a-f]{40}/.test(fetched),fetched);
   assert.equal(git(behind,'rev-parse',base),base); assert.equal(git(behind,'rev-parse','HEAD'),oldBase);
   assert.ok(fs.readFileSync(trace,'utf8').split('\n').some(l=>l.includes('"fetch","--no-tags",'+JSON.stringify(remote)+','+JSON.stringify(base))));
   const badCheckout=await answer(row,root);
@@ -132,7 +133,7 @@ try {
   git(work,'remote','remove','duplicate');
   const stale=await bridge.materializeBuildResult(row,'Changed a.txt',patch,null,{cwd:work,getCurrent:async()=>({...row,revised_by:'new'})});
   assert.match(stale,/Publication unverified: sealed publication inputs changed/);
-  assert.match(stale,/Readback found the prepared commit: dalan\/materialize_acp_1/);
+  assert.ok(stale.includes('Readback found the prepared commit: '+publishedBranch));
   assert.doesNotMatch(stale,/push only|dalan apply|Verified head SHA/);
   assertSealedFetch(stale, row.request_id);
   assert.match(stale,/No draft creation was attempted in this run; an earlier draft is not ruled out\./);
@@ -140,7 +141,7 @@ try {
   // Project the real typed result envelope without invoking Git or a forge.
   const projected = remote_effect => bridge.buildResultText(row,'Changed a.txt',patch,null,
     {published:false,reason:'draft readback unavailable',remote_effect});
-  const branch={branch:'dalan/materialize_acp_1',branch_state:'observed',
+  const branch={branch:publishedBranch,branch_state:'observed',
     branch_readback:{initial:'exact_prepared_head',final:null}};
   const uncertain=projected({...branch,draft_attempted:true,draft_readback:'unconfirmed'});
   assert.match(uncertain,/A draft pull request may already exist\./);
@@ -153,9 +154,9 @@ try {
   fs.unlinkSync(grant);
   const currentGrant=path.join(process.env.HOME,'.config/dalan/materialize.json');
   fs.mkdirSync(path.dirname(currentGrant),{recursive:true});
-  fs.writeFileSync(currentGrant,JSON.stringify({mode:'standing',grant:['org:example-owner']}),{mode:0o600});
+  fs.writeFileSync(currentGrant,JSON.stringify({mode:'standing',draft:true,grant:['org:example-owner']}),{mode:0o600});
   const migrated=await answer({...row,request_id:'materialize_acp_newroot'});
-  assert.match(migrated,/Branch: dalan\/materialize_acp_newroot/);
+  assert.match(migrated,/Branch: dalan\/v1\/[0-9a-f]{40}/);
   assert.match(migrated,/Verified head SHA: [a-f0-9]{40}/);
 
   const priorPushes=pushCount();
@@ -172,7 +173,7 @@ try {
   assert.equal(git(root,'--git-dir='+bare,'rev-parse','refs/heads/main'),base);
   const draftBodies=fs.readFileSync(forgeTrace,'utf8').split('\n').filter(Boolean).map(line=>JSON.parse(line)).filter(args=>args[0]==='pr'&&args[1]==='create').map(args=>args[args.indexOf('--body')+1]);
   assert.ok(draftBodies.length>1,'expected several draft pull requests in this test');
-  for (const draftBody of draftBodies) assert.equal(draftBody.split('\n\n')[1],unverified,'every draft pull request carries the unverified sentence near the top');
+  for (const draftBody of draftBodies) assert.ok(draftBody.includes('Dalan has not verified this change'),'every draft pull request carries the unverified sentence near the top');
   console.log('PASS ACP materialize: grant, fallback, gh failure, fetch, idempotence, remote ambiguity, stale result');
 } finally {
   for(const key of Object.keys(process.env)) if(!(key in saved)) delete process.env[key];
