@@ -11,13 +11,35 @@ import { failure, checkParents, checkDirectory, thawTree, preparedNodeStore } fr
 // busy repository's entry is not evicted by newer entries of idle ones. Stale `.replaced-*` and abandoned `.stage-*` directories follow the same age rule.
 const HOUR = 3600e3, DAY = 24 * HOUR;
 const list = dir => { try { return fs.readdirSync(dir); } catch { return []; } };
-const remove = target => { try { thawTree(target); fs.rmSync(target, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); return true; } catch { return false; } };
+const remove = target => { try { thawTree(target); fs.rmSync(target, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); return null; } catch (error) { return String(error?.message ?? error).slice(0, 300); } };
+
+// The deleting half of a pass: what an earlier pass renamed (`.pruned-*`, an hour after the rename; ctime moves on rename) and what has
+// been stale for a day (`.replaced-*`, `.stage-*`). The bridge runs it on its own cadence too, since the CLI pass that renamed an entry
+// may never run again. `mayDelete(renamedAtMs)` lets a caller that knows the live checks hold a tombstone a check may still have mounted.
+// An unsafe store throws; a tombstone that cannot be removed is reported in `failed`, never dropped.
+export function sweepStoreTombstones(base, { now = Date.now(), mayDelete = () => true } = {}) {
+  const result = { deleted: [], failed: [], held: [] };
+  if (!fs.existsSync(base)) return result;
+  checkParents(base); checkDirectory(base, true);
+  for (const name of list(base)) {
+    const limit = name.startsWith('.pruned-') ? HOUR : /^\.(replaced|stage)-/.test(name) ? DAY : Infinity;
+    if (limit === Infinity) continue;
+    const target = path.join(base, name);
+    let st;
+    try { st = fs.lstatSync(target); } catch { continue; }
+    if (now - (name.startsWith('.stage-') ? st.mtimeMs : st.ctimeMs) < limit) continue;
+    if (!mayDelete(st.ctimeMs)) { result.held.push(target); continue; }
+    const error = remove(target);
+    if (error) result.failed.push({ path: target, error }); else result.deleted.push(target);
+  }
+  return result;
+}
 
 export function pruneNodeStore(options = {}) {
   const keep = options.keep ?? 4, now = options.now ?? Date.now();
   if (!Number.isInteger(keep) || keep < 1) throw failure('dependencies_invalid', 'keep must be a positive integer');
   const base = options.base ?? preparedNodeStore(options);
-  const result = { kept: [], renamed: [], deleted: [], skipped_young: [] };
+  const result = { kept: [], renamed: [], deleted: [], skipped_young: [], failed: [] };
   if (!fs.existsSync(base)) return result;
   checkParents(base); checkDirectory(base, true);
   // Published entries: <lock hash>/<key>/metadata.json; its mtime is the last use (publication time until a check resolves the entry).
@@ -40,13 +62,8 @@ export function pruneNodeStore(options = {}) {
     const dir = path.join(base, lockName);
     try { if (now - fs.lstatSync(dir).mtimeMs >= DAY) fs.rmdirSync(dir); } catch { /* not empty or gone */ }
   }
-  // Delete only what an earlier pass renamed (ctime moves on rename) or what has been stale for a day.
-  for (const name of list(base)) {
-    const target = path.join(base, name);
-    let age;
-    try { const st = fs.lstatSync(target); age = now - (name.startsWith('.stage-') ? st.mtimeMs : st.ctimeMs); } catch { continue; }
-    const limit = name.startsWith('.pruned-') ? HOUR : /^\.(replaced|stage)-/.test(name) ? DAY : Infinity;
-    if (age >= limit && remove(target)) result.deleted.push(target);
-  }
+  const swept = sweepStoreTombstones(base, { now });
+  result.deleted.push(...swept.deleted);
+  result.failed = swept.failed;
   return result;
 }

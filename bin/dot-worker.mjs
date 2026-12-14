@@ -1654,7 +1654,11 @@ async function main() {
       else result=prepareNodeModules(source,{replaceInvalid});
       // A bridge-managed child leaves pruning to its parent, which knows the live checks.
       if(process.env.DALAN_INTERNAL_BRIDGE_PREPARE!=='1') {
-        try { if(args.includes('--go')) pruneGoStore({}); else pruneNodeStore({}); } catch {}
+        // The prepare already succeeded; a failed prune pass is reported on stderr and does not fail it.
+        try {
+          const pruned=args.includes('--go')?pruneGoStore({}):pruneNodeStore({});
+          for(const item of pruned.failed) process.stderr.write(`prepare-deps: could not delete ${item.path}: ${item.error}\n`);
+        } catch(error) { process.stderr.write(`prepare-deps: prune pass failed: ${String(error?.message??error).slice(0,300)}\n`); }
       }
       break;
     }

@@ -18,11 +18,12 @@ import { argvTestFiles, assignmentInput, assignmentNamedCheck, isNamedCheck, pre
 import { hostBackend, hostReadiness, capabilityNotAvailable, TRUST, withEvidence } from './execution.mjs';
 import { redactSecrets, redactOutput, privateKeyHeader } from './redaction.mjs';
 import { hostCheckRefusal, hostCheckAuthorization, isFilteredHostRead } from './host-execution-policy.mjs';
-import { resolvePreparedNodeModules, prepareNodeModulesInChild, unsupportedDependencies, localInputFiles } from './prepared-node-modules.mjs';
+import { resolvePreparedNodeModules, prepareNodeModulesInChild, unsupportedDependencies, localInputFiles, preparedNodeStore } from './prepared-node-modules.mjs';
+import { sweepStoreTombstones } from './prepared-store-prune.mjs';
 import { afterBridgePreparation, bridgePreparedRetentionOptions, rememberBridgePreparation } from './bridge-prepared-retention.mjs';
-import { resolvePreparedGoModules, prepareGoModulesInChild, goModulesUnsupported } from './prepared-go-modules.mjs';
+import { resolvePreparedGoModules, prepareGoModulesInChild, goModulesUnsupported, preparedGoStore } from './prepared-go-modules.mjs';
 import { resolvePreparedPnpm, preparePnpmInChild, pnpmUnsupported, pnpmInputFiles } from './prepared-pnpm.mjs';
-import { normalizeSetup, resolveToolchain, toolchainMissingError, preparePreparedEnv } from './prepared-env.mjs';
+import { normalizeSetup, resolveToolchain, toolchainMissingError, preparePreparedEnv, preparedEnvStore } from './prepared-env.mjs';
 import { ownerReportArtifactBytes } from './owner-report-artifact.mjs';
 import { bindFinishMaterialization, materializeDelegatedCandidateInWorker, recheckDelegatedCandidate, removeDelegatedCandidate, sweepDelegatedCandidateOrphans } from './delegated-materialized-candidate.mjs';
 import { readFrozenRequirements, isCheckStillPermitted, matchesFrozenDefinition, verificationLaunchRefusal } from './delegated-frozen-requirements.mjs';
@@ -1459,7 +1460,26 @@ export class Workspace {
     summary.caches_removed+=await this.sweepOrphanCaches();
     if(!pressure) summary.shared_caches_removed+=await this.sweepSharedCaches(false);
     summary.mirrors_removed=await this.sweepMirrors(pressure,minFree);
+    summary.prepared_tombstones_removed=this.sweepPreparedTombstones(failed);
     return summary;
+  }
+  // A CLI prune pass renames an old prepared entry to `.pruned-*` and deletes it only on a later pass, which may never come (12-08: the
+  // hourly pass stopped and 18 frozen trees, 13 GB, stayed). The bridge finishes that work on this hourly sweep. A tombstone is held
+  // while a check that started before its rename may still be live, since that check may have the entry mounted.
+  sweepPreparedTombstones(failed,now=Date.now()) {
+    const live=this.store.db.prepare(`SELECT min(started_at) started FROM check_jobs WHERE status='running'
+      OR (status='interrupted' AND stop_verified IS NOT 1) OR stop_verified=0`).get()?.started;
+    const earliestLive=live?Date.parse(live):Infinity;
+    const mayDelete=renamedAtMs=>!(earliestLive<=renamedAtMs);
+    let removed=0;
+    for(const base of new Set([preparedNodeStore({}),preparedGoStore({}),preparedEnvStore({})])) {
+      try {
+        const swept=sweepStoreTombstones(base,{now,mayDelete});
+        removed+=swept.deleted.length;
+        for(const item of swept.failed) failed({kind:'prepared_tombstone_error',path:item.path},new Error(item.error));
+      } catch(error) { failed({kind:'prepared_tombstone_error',prepared_store:base},error); }
+    }
+    return removed;
   }
   saveArtifact(requestId,claimId,kind,bytes,id=`art_${randomUUID()}`) {
     const rollback=[];

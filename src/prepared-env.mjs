@@ -15,7 +15,7 @@ import { hash, failure, markUsed, readRegular, checkDirectory, checkParents, tha
 // setup's declared inputs, the setup command, and the identity of each toolchain the sandbox sees. Design:
 // docs/design/any-client-any-repo.md, "Design 1".
 
-const store = options => path.resolve(options.cacheDir ?? defaultPath(os.homedir(), '.dot-bridge/prepared-env'));
+export const preparedEnvStore = options => path.resolve(options.cacheDir ?? defaultPath(os.homedir(), '.dot-bridge/prepared-env'));
 // Setup output lives on the owner's disk, not in the sandbox's tmpfs; this caps what one entry may publish.
 export const PREPARED_ENV_MAX_BYTES = 8 * 1024 ** 3;
 
@@ -157,7 +157,7 @@ function dropSpecialBits(file) {
 }
 
 export function resolvePreparedEnv(dir, setup, toolchain, options = {}) {
-  return lookup(inputs(dir, setup, toolchain, options), store(options));
+  return lookup(inputs(dir, setup, toolchain, options), preparedEnvStore(options));
 }
 
 // The last bytes of setup output, for the owner and the worker to see why setup failed.
@@ -173,7 +173,7 @@ export function setupNetworkMissing(exists = fs.existsSync) {
 }
 
 export function preparePreparedEnv({ dir, setup, toolchain, repo = null, read, budgets, exportBase, run, maskPaths = () => [], cancelled, cacheDir, maxBytes = PREPARED_ENV_MAX_BYTES }) {
-  const input = inputs(dir, setup, toolchain, { repo, read }), base = store({ cacheDir });
+  const input = inputs(dir, setup, toolchain, { repo, read }), base = preparedEnvStore({ cacheDir });
   const found = lookup(input, base);
   if (found) return Promise.resolve({ ...found, state: 'reused' });
   const missingNetwork = setupNetworkMissing();
@@ -226,4 +226,4 @@ export function preparePreparedEnv({ dir, setup, toolchain, repo = null, read, b
   return work.finally(() => inFlight.delete(flight));
 }
 
-export const prunePreparedEnvStore = (options = {}) => pruneNodeStore({ ...options, base: store(options) });
+export const prunePreparedEnvStore = (options = {}) => pruneNodeStore({ ...options, base: preparedEnvStore(options) });
