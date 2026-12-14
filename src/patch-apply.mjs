@@ -59,10 +59,12 @@ export function readMaterializeGrant(file) {
     } catch {
       throw grantError('materialize_grant_invalid', 'expected a small JSON grant document');
     }
-    if (!parsed || typeof parsed !== 'object' || Object.keys(parsed).length !== 2 ||
+    // An absent draft field is false: the grant allows the branch only until the owner says draft: true.
+    if (!parsed || typeof parsed !== 'object' || Object.keys(parsed).some(key => !['mode', 'grant', 'draft'].includes(key)) ||
+        !('mode' in parsed) || !('grant' in parsed) || ('draft' in parsed && typeof parsed.draft !== 'boolean') ||
         !['standing', 'per_pr'].includes(parsed.mode) || !Array.isArray(parsed.grant) ||
         !parsed.grant.every(entry => typeof entry === 'string' && materializeEntry.test(entry))) {
-      throw grantError('materialize_grant_invalid', 'expected mode standing or per_pr and exact org: or repo: entries');
+      throw grantError('materialize_grant_invalid', 'expected mode standing or per_pr, exact org: or repo: entries and an optional draft true or false');
     }
     return parsed;
   } finally { fs.closeSync(fd); }
@@ -81,7 +83,9 @@ export function materializeDecision(grant, repo, requestId, authority) {
   const needs_approval = eligible && grant.mode === 'per_pr';
   const refusal = ownerPolicyCoversRepo ? workProblem : 'no_standing_grant';
   const reason = push ? 'standing_grant' : needs_approval ? 'per_pr_approval_required' : refusal;
-  return { push, draft_pr: push, needs_approval, branch: 'dalan/' + requestId, reason };
+  // A grant lets Dalan push a branch. A draft pull request is a second effect and needs draft: true on the same grant.
+  const draft_pr = (push || needs_approval) && grant.draft === true;
+  return { push, draft_pr, needs_approval, branch: 'dalan/' + requestId, reason };
 }
 
 // What each closed reason code of a refused decision means and what to do. Wording follows docs/features/publish-pr.md.
@@ -159,7 +163,7 @@ function publicationBudget(timeoutMs) {
 
 // Shared owner-side publication path. Approval and formatting belong to the caller.
 export async function materialize({id, got, dir, grantFile, download, recheck,
-  dryRun=false, approve=false, standingOnly=false, fetchBase=false, quietFetch=false, prBase=null, baseAdvanceFor=null, timeoutMs=30000}) {
+  dryRun=false, approve=false, standingOnly=false, fetchBase=false, quietFetch=false, prBase=null, baseAdvanceFor=null, requireDraft=false, branchOnly=false, timeoutMs=30000}) {
   if(got?.request_id!==id) throw new Error('materialize result does not match the requested work');
   const grant=readMaterializeGrant(grantFile);
   if(got.status!=='finished'||got.revised_by||got.cancellation_requested===true||got.authority_revoked===true) {
@@ -214,6 +218,10 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
   const decision=materializeDecision(grant,repo,id,got.publication_authority);
   const result={request_id:id,repo,base_sha,files:[],decision,published:false,branch:decision.branch,reason:decision.reason};
   if(standingOnly && !decision.push) return result;
+  // A request that needs a draft pull request and cannot get one stops here, before any write, unless the owner chose branch-only.
+  if(requireDraft && !branchOnly && (decision.push || decision.needs_approval && approve) && !decision.draft_pr) {
+    throw grantError('draft_not_allowed','this request needs a draft pull request, and the owner grant does not allow one (add "draft": true to materialize.json, or publish the branch only)');
+  }
   if(art.size>MAX_MATERIALIZE_PATCH_BYTES) throw new Error(`materialize patch exceeds the ${MAX_MATERIALIZE_PATCH_BYTES} byte limit`);
   const budget=publicationBudget(timeoutMs);
   const temp=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'dalan-materialize-')));
@@ -232,31 +240,28 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
       return result;
     }
     if(!dryRun && (decision.push || decision.needs_approval && approve)) {
-      const title=String(got.assignment?.title ?? 'Dalan patch '+id).split(/\r?\n/,1)[0].trim().slice(0,240) || 'Dalan patch '+id;
+      // The title is the requester's own assignment title, bounded. Worker text never reaches a title or a body.
+      const title=String(got.assignment?.title ?? '').split(/\r?\n/,1)[0].trim().slice(0,120) || 'Dalan patch '+id;
       const introduction='The requester can review the changes a worker made and decide whether to merge them.';
-      const unverified='The checks listed below were run and reported by the worker; Dalan has not verified this change; merge only after the repository\'s own required checks pass on this exact head.';
-      const summary=String(got.report?.summary ?? '').trim().slice(0,30000);
-      const evidence=[
-        '## Worker result and evidence',
-        ...summary.split(/\r?\n/u).filter(Boolean).map(line => '> '+line),
-        'Job: `'+id+'`',
-        'Published base: `'+base_sha+'`',
-        'Sealed patch SHA-256: `'+art.sha256+'`',
-      ];
-      if (typeof got.report.receipt_id === 'string' && /^[-\w]+$/u.test(got.report.receipt_id)) {
-        evidence.push('Result receipt: `'+got.report.receipt_id+'`');
-      }
-      const exits=reportedExits(got);
-      if (exits.length) evidence.push('Worker-reported exit codes (worker_attested, not checked by Dalan): '+exits.join(', ')+'.');
-      // The worker-reported caveat applies only when the bridge itself did not verify this exact change.
+      const unverified='Dalan has not verified this change on this head; merge only after the repository\'s own required checks pass on this exact head.';
+      // Only these facts, each one a value Dalan holds itself: ids, digests, commits and the verification state.
       const bridgeVerified=['passed','failed'].includes(got.report?.delegated_result?.verification?.state);
+      const evidence=headSha=>[
+        '## Facts',
+        'Job: `'+id+'`',
+        ...(typeof got.report?.receipt_id==='string' && /^[-\w]+$/u.test(got.report.receipt_id)?['Result receipt: `'+got.report.receipt_id+'`']:[]),
+        'Result digest (sealed patch SHA-256): `'+art.sha256+'`',
+        'Base: `'+base_sha+'`',
+        ...(headSha?['Head: `'+headSha+'`']:[]),
+        'Read the result: `dalan get '+id+'`',
+      ];
       // A base that moved makes any earlier verification say nothing about the head that is published: materializePatch then passes
       // the lines that say so, in place of the verification line.
-      const buildDescription=movedLines=>[introduction,...(bridgeVerified&&!movedLines?[]:[unverified]),...evidence,
+      const buildDescription=(movedLines,headSha)=>[introduction,...(bridgeVerified&&!movedLines?[]:[unverified]),...evidence(headSha),
         ...(movedLines??[publicationVerificationLine(got.report?.delegated_result?.verification)])].join('\n\n');
       const baseAdvance=baseAdvanceFor?.(repo);
       Object.assign(result,await materializePatch({dir,temp,body,sha256:art.sha256,baseSha:base_sha,files:result.files,commitDate,
-        repo,branch:decision.branch,title,buildDescription,introduction,fetchBase,quietFetch,prBase,baseAdvance,
+        repo,branch:decision.branch,draft:decision.draft_pr,title,buildDescription,introduction,fetchBase,quietFetch,prBase,baseAdvance,
         generationFor:head=>nextGeneration(grantFile,{request_id:id,repo,patch_sha256:art.sha256},head),budget,
         rememberCleanup:()=>{ cleanupPending=true; },recheck:async(phase='push')=>{
           const current=await budget.read(signal=>recheck({signal}));
@@ -276,15 +281,18 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
           if(!currentDecision.push && !(currentDecision.needs_approval && approve)) {
             throw publicationError('authority','materialize authority changed before publication ('+currentDecision.reason+(currentDecision.reason==='relationship_ended'?': '+adviceFor('relationship_ended').fix:'')+'); '+after);
           }
+          if(decision.draft_pr && !currentDecision.draft_pr) {
+            throw publicationError('authority','materialize draft permission changed before publication; '+after);
+          }
         }}));
     }
-    result.published=!!result.pr_url;
+    result.published=!!(result.pr_url||result.verified_head_sha);
     if(result.outcome) {
       // Nothing was pushed. The reason is a closed code the owner commands and the steward read.
       result.reason=result.outcome;
       result.decision={...decision,push:false,draft_pr:false,needs_approval:false,reason:result.outcome};
     }
-    if(result.pr_url) {
+    if(result.verified_head_sha) {
       // The binding later reads of the forge's checks use: this job's sealed patch became this exact head SHA.
       // A failed write is reported, never hidden, and never undoes the draft.
       try { recordPublication(grantFile,{request_id:id,repo,patch_sha256:art.sha256,branch:result.branch,pr_url:result.pr_url,head_sha:result.verified_head_sha,generation:result.generation,
@@ -440,7 +448,7 @@ function verifyPreparedCommit(worktree,{head,tree,parent,title,introduction,env,
   scanPublicationText(read.stdout,budget);
 }
 
-async function materializePatch({dir, temp, body, sha256, baseSha, files, commitDate, repo, branch, title, buildDescription, introduction, recheck, fetchBase, quietFetch=false, prBase, baseAdvance, generationFor, budget, rememberCleanup}) {
+async function materializePatch({dir, temp, body, sha256, baseSha, files, commitDate, repo, branch, title, buildDescription, introduction, recheck, fetchBase, quietFetch=false, prBase, baseAdvance, generationFor, draft=false, budget, rememberCleanup}) {
   if(typeof dir!=='string' || !path.isAbsolute(dir)) throw new Error('materialize requires a checkout directory');
   // `branch` arrives as the legacy name dalan/<request id>; the branch published is named below, once the commit it holds exists.
   const legacyBranch = branch;
@@ -708,6 +716,9 @@ async function materializePatch({dir, temp, body, sha256, baseSha, files, commit
         throw publicationError('identity','materialize existing branch does not identify the exact prepared commit');
       }
     }
+    // The head is known now: the body names it.
+    description=buildDescription(moved?[movedBaseLine(moved),'Dalan verification: not current for this head. Checks must run on this head.']:null,preparedHead);
+    scanPublicationText(Buffer.from(description),budget);
     await recheck('push');
     requireCurrentScan();
     // Expect absence at the server, even if another publisher races this push.
@@ -728,8 +739,9 @@ async function materializePatch({dir, temp, body, sha256, baseSha, files, commit
       if(!found) throw publicationError('draft_unconfirmed','no prior draft pull request was confirmed',cause);
       return found;
     };
-    let pr_url;
+    let pr_url=null;
     try {
+      if(draft) {
       // The push can finish after the owner changes or withdraws approval.
       await recheck('pr');
       requireCurrentScan();
@@ -765,6 +777,7 @@ async function materializePatch({dir, temp, body, sha256, baseSha, files, commit
         throw publicationError('identity','draft identity or state changed; publication not verified');
       }
       draftReadback = 'exact_open_draft';
+      }
     } catch(error) {
       throw Object.assign(new Error('materialize branch '+branch+' exists; draft pull request not confirmed. '+error.message,
         {cause:error}),{publicationCode:error.publicationCode});

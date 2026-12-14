@@ -49,7 +49,7 @@ try {
       console.log(['example-owner/example-repo',sha,name,'example-owner/example-repo','main','open','true'].join(' '));
     } else process.exit(1);`);
   const grantFile = path.join(process.env.HOME, 'materialize.json');
-  fs.writeFileSync(grantFile, JSON.stringify({ mode: 'standing', grant: ['org:example-owner'] }), { mode: 0o600 });
+  fs.writeFileSync(grantFile, JSON.stringify({ mode: 'standing', draft: true, grant: ['org:example-owner'] }), { mode: 0o600 });
   const authority = { relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner'] };
   const bridgeVerified = { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] };
   const makeRow = id => ({ request_id: id, status: 'finished', publication_authority: authority,

@@ -14,15 +14,15 @@ import { buildResultText } from '../src/acp-bridge.mjs';
 // BEGIN isolated pre-open permission check
 {
   const source = fs.readFileSync(new URL('../src/patch-apply.mjs', import.meta.url), 'utf8');
-  const start = source.indexOf('    let pr_url;'), end = source.indexOf('    // The existing scoped branch', start);
+  const start = source.indexOf('    let pr_url=null;'), end = source.indexOf('    // The existing scoped branch', start);
   assert.ok(start >= 0 && end > start);
   const AsyncFunction = (async () => {}).constructor;
-  const body = new AsyncFunction('recheck', 'ghCmd', 'branch', 'repo', 'ghRepo', 'targetBase', 'title', 'summary',
+  const body = new AsyncFunction('recheck', 'ghCmd', 'branch', 'repo', 'ghRepo', 'targetBase', 'title', 'summary', 'draft',
     source.slice(start, end) + 'return pr_url;');
   let opens = 0;
   await assert.rejects(body(async () => { throw new Error('approval withdrawn in fixture'); },
     () => { opens++; return 'https://github.com/example/repo/pull/1'; },
-    'review-branch', 'example/repo', 'example/repo', 'main', 'Fixture', 'Fixture'),
+    'review-branch', 'example/repo', 'example/repo', 'main', 'Fixture', 'Fixture', true),
   /branch review-branch exists; draft pull request not confirmed. approval withdrawn/);
   assert.equal(opens, 0);
 }
@@ -183,7 +183,7 @@ function materializeFenceProbe(changes = [], initial = {}, gates = null) {
 
 test('a publication preview never writes, and a per-job approval cannot replace either grant', async () => {
   const covering = { relationship_id: 'relationship-fixture', publish_grant: ['repo:fixture/repo'] };
-  const perJob = { mode: 'per_pr', grant: ['repo:fixture/repo'] };
+  const perJob = { mode: 'per_pr', draft: true, grant: ['repo:fixture/repo'] };
   for (const policy of [perJob, { ...perJob, mode: 'standing' }]) {
     const probe = materializeFenceProbe([], { publication_authority: covering }, { policy });
     const preview = await probe.run({ dryRun: true });
@@ -487,7 +487,7 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
   );
   const run = () => producer({
     dir: '/fixture/repo', temp: '/fixture/private', body, sha256: seal, baseSha: base, files,
-    repo: 'fixture/repo', branch: 'dalan/fixture-request', title, buildDescription: () => description, generationFor: () => 1,
+    repo: 'fixture/repo', branch: 'dalan/fixture-request', title, buildDescription: () => description, generationFor: () => 1, draft: true,
     introduction, fetchBase: false, budget: {
       remaining: () => 100, git: (_dir, args, input, env, encoding) => {
         if (args.includes('apply')) assert.deepEqual(input, body);

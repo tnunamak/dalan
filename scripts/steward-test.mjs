@@ -1522,7 +1522,7 @@ function materializeFixture({ mainHasShip = false } = {}) {
       console.log(['${REPO}',sha,p.head,'${REPO}',p.base,'open','true'].join(' ')); }
     else process.exit(1);`);
   const grantFile = path.join(dir, 'materialize.json');
-  fs.writeFileSync(grantFile, JSON.stringify({ mode: 'standing', grant: [`repo:${REPO}`] }), { mode: 0o600 });
+  fs.writeFileSync(grantFile, JSON.stringify({ mode: 'standing', draft: true, grant: [`repo:${REPO}`] }), { mode: 0o600 });
   const job = (id, base, patch) => ({ request_id: id, status: 'finished', publication_authority: { relationship_id: 'rel_1', ended: false, publish_grant: [`repo:${REPO}`] },
     assignment: { title: 'Add new file', inputs: [{ github_repo: REPO, base_sha: base }], execution_scope: 'implementation', scope_paths: ['.'] },
     report: { outcome: 'completed', created_at: '2026-12-14T00:00:00.000Z', receipt_id: 'receipt-1', summary: 'Added a file.',

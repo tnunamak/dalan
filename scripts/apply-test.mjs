@@ -277,7 +277,7 @@ try {
   assert.equal(ungranted.code, 0, ungranted.stderr);
   assert.equal(JSON.parse(ungranted.stdout).decision.push, false);
   for (const key of ['org:EXAMPLE-OWNER', 'repo:example-owner/EXAMPLE-REPO', 'repo:example-owner/other-repo', 'org:example-owne']) {
-    grantFile(JSON.stringify({grant:[key],mode:'standing'}));
+    grantFile(JSON.stringify({grant:[key],mode:'standing',draft:true}));
     const trial = await preview();
     assert.equal(trial.code, 0, trial.stderr);
     const result = JSON.parse(trial.stdout);
@@ -352,7 +352,7 @@ try {
   grantFile(JSON.stringify({grant:['repo:example-owner/other-repo'],mode:'standing'}));
   assert.equal((await materialize('--approve')).code,0);
   empty();
-  grantFile(JSON.stringify({grant:['repo:example-owner/example-repo'],mode:'per_pr'}));
+  grantFile(JSON.stringify({grant:['repo:example-owner/example-repo'],mode:'per_pr',draft:true}));
   fs.writeFileSync(fail,'');
   assert.notEqual((await materialize('--approve')).code,0);
   empty();
