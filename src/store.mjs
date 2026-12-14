@@ -2530,6 +2530,14 @@ export class Store {
   activeClaims(subject,worker,exceptId=null) {
     return this.db.prepare("SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active' AND c.worker=? AND (c.lane_scope='worker' OR c.lane_key=?) AND c.request_id IS NOT ?").all(worker,subject,exceptId);
   }
+  ordinaryLaneOccupancy(subject,worker,exceptId=null,active=this.activeClaims(subject,worker,exceptId),stops=this.localHostStopCharges(worker)) {
+    if(!stops.length)return active.length;
+    const charged=new Set(active.map(row=>row.request_id));
+    // Use the recorded lane binding, just as activeClaims does. In particular,
+    // reconfiguration must not turn an old subject charge into a shared worker charge.
+    for(const row of stops)if(row.lane_scope==='worker'||row.lane_key===subject)charged.add(row.request_id);
+    return charged.size;
+  }
   subscriptionFreeLanes(sub,laneCapacity=this.limits.laneCapacity??6,claimCapacity=this.capacity,requestId=null) {
     const reserved=this.admissionReservation(sub.worker);
     const own=reserved&&reserved.subscription_id===sub.id&&reserved.request_id===requestId?requestId:null;
@@ -4460,7 +4468,7 @@ export class Store {
     this.assertWorkerClaimSlot(worker,id);
     const reserved=this.admissionReservation(worker);
     const claimLimit=reserved?Math.min(capacity,this.limits.laneCapacity??6):capacity;
-    if(active.length+(reserved&&reserved.request_id!==id?1:0)>=claimLimit) throw new Error('capacity_full');
+    if(this.ordinaryLaneOccupancy(subject,worker,id,active)+(reserved&&reserved.request_id!==id?1:0)>=claimLimit) throw new Error('capacity_full');
     this.assertUnstartedClaimRoom(subject,worker,id);
     this.assertClaimGap(id,subject,worker,active);
     this.recordPrPreflight(id,'claim',JSON.parse(a.payload),preflight,!!old);
@@ -4786,28 +4794,31 @@ export class Store {
       .filter(claim=>!this.leaseExpired(claim));
   }
   liveWorkerClaims(worker,exceptId=null) { return this.liveWorkerClaimRows(worker,exceptId).length; }
-  workerOccupiedClaims(worker,exceptId=null) {
-    const charged=new Set(this.liveWorkerClaimRows(worker,exceptId).map(row=>row.request_id));
-    // Only persisted checks for the exact held grant and worker carry this additional charge.
-    // Even when that grant is the candidate, expiry or terminal lifecycle is not a local stop proof.
-    const unresolved=this.db.prepare(`SELECT c.request_id FROM check_jobs j JOIN claims c
+  localHostStopCharges(worker) {
+    // The same sparse persisted stop evidence applies to both existing caps.
+    return this.db.prepare(`SELECT DISTINCT c.request_id,c.lane_scope,c.lane_key FROM check_jobs j JOIN claims c
       ON c.request_id=j.request_id AND c.claim_id=j.claim_id
-      WHERE (j.status='running' OR j.stop_verified IS NOT 1) AND c.worker=?`).iterate(worker);
-    for(const {request_id} of unresolved)charged.add(request_id);
+      WHERE (j.status='running' OR j.stop_verified IS NOT 1) AND c.worker=?`).all(worker);
+  }
+  workerOccupiedClaims(worker,exceptId=null,stops=this.localHostStopCharges(worker)) {
+    const charged=new Set(this.liveWorkerClaimRows(worker,exceptId).map(row=>row.request_id));
+    // Even when this grant is the candidate, expiry or cancellation is not local stop proof.
+    for(const {request_id} of stops)charged.add(request_id);
     return charged.size;
   }
   assertReservationLane(subject,worker,id) {
     const reserved=this.admissionReservation(worker);
     if(!reserved||reserved.request_id===id) return;
     const limit=Math.min(this.limits.laneCapacity??6,this.capacity);
-    if(this.activeClaims(subject,worker,id).length+1>=limit) throw new Error('capacity_full');
+    if(this.ordinaryLaneOccupancy(subject,worker,id)+1>=limit) throw new Error('capacity_full');
   }
   freeLanes(subject,worker='dot',laneCapacity=this.limits.laneCapacity??6,claimCapacity=this.capacity,requestId=null) {
-    const legacy=Math.min(laneCapacity,claimCapacity)-this.activeClaims(subject,worker).length;
+    const stops=this.localHostStopCharges(worker);
+    const legacy=Math.min(laneCapacity,claimCapacity)-this.ordinaryLaneOccupancy(subject,worker,null,undefined,stops);
     const max=this.workerMaxClaims(worker);
     const reserved=this.admissionReservation(worker);
     const held=reserved&&reserved.request_id!==requestId?1:0;
-    return Math.max(0,(max===null?legacy:Math.min(legacy,max-this.workerOccupiedClaims(worker)))-held);
+    return Math.max(0,(max===null?legacy:Math.min(legacy,max-this.workerOccupiedClaims(worker,null,stops)))-held);
   }
   quiesceCounts() {
     const live=this.db.prepare("SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active'").all();

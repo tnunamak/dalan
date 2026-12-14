@@ -515,6 +515,36 @@ test('WorkerCeilingDoesNotDoubleCountOneLiveClaimAndItsChecks',t=>{
   assert.equal(store.freeLanes(subject,worker,8,8),0);
 });
 
+test('OrdinaryLaneCapRetainsOnlyTheHistoricalHostChargeScope',async t=>{
+  for(const shared of [false,true])await t.test(shared?'shared worker lane':'original subject lane',t=>{
+    const ids=['ordinary_host_charge_held','ordinary_host_charge_same','ordinary_host_charge_other'];
+    const {store}=freshPrepFixture(t,ids);
+    // These are profile facts for a disposable Store, never a change to a live profile.
+    if(shared)store.workers={...LEGACY_PROFILE,laneScope:'worker'};
+    const primary='host-charge-original-subject',other='host-charge-other-subject';
+    const claim=(id,who,key)=>store.claim(id,claimant,who,1,null,worker,key,options.leaseMs);
+    const held=claim(ids[0],primary,'ordinary-lane-held');
+    const recorded=store.db.prepare('SELECT lane_scope,lane_key FROM claims WHERE request_id=?').get(ids[0]);
+    assert.deepEqual({...recorded},shared?{lane_scope:'worker',lane_key:worker}:{lane_scope:'subject',lane_key:primary});
+    store.db.prepare(`INSERT INTO check_jobs
+      (id,request_id,claim_id,check_id,diff_sha256,status,started_at,stop_verified)
+      VALUES(?,?,?,?,?,'interrupted',?,NULL)`)
+      .run('ordinary-lane-fixture-check',ids[0],held.claim_id,'fixture','c'.repeat(64),new Date(start).toISOString());
+    assert.equal(claim(ids[0],primary,'ordinary-lane-held').claim_id,held.claim_id,'held retry does not need a new lane');
+    assert.equal(store.cancel(ids[0],'fixture owner cancellation').compute_stopped,false);
+    assert.equal(store.activeClaims(primary,worker).length,0,'retained charge is not a live lease');
+    assert.equal(store.freeLanes(primary,worker,1,1),0,'cancellation cannot free an ordinary lane with unverified local host stop');
+    assert.equal(store.batchClaimRoom(primary,worker,1,1).available,0);
+    assert.throws(()=>claim(ids[1],primary,'ordinary-lane-while-held'),/capacity_full/);
+    assert.equal(store.freeLanes(other,worker,1,1),shared?0:1,'use the grant’s original lane scope');
+    if(shared)assert.throws(()=>claim(ids[2],other,'ordinary-lane-other-caller'),/capacity_full/);
+    else assert.equal(claim(ids[2],other,'ordinary-lane-other-caller').request_id,ids[2]);
+    store.db.prepare('UPDATE check_jobs SET stop_verified=1 WHERE id=?').run('ordinary-lane-fixture-check');
+    assert.equal(store.freeLanes(primary,worker,1,1),1);
+    assert.equal(claim(ids[1],primary,'ordinary-lane-fresh').request_id,ids[1]);
+  });
+});
+
 test('OrdinaryBatchStopsFreshPreparationAtItsOriginalRunDeadline',async t=>{
   const ids=['prep_run_first','prep_run_late','prep_run_unopened'],cap=60_000;
   const {store,grant,at}=freshPrepFixture(t,ids,{workerRunCapMs:{[worker]:cap}});
