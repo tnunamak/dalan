@@ -33,7 +33,7 @@ export const COMMANDS = [
     detail: ['Install the bridge as a background service that starts on its own, and publish it through a Gozar route.', '',
       'Install: dalan service install --worker NAME [--route NAME] [--home DIR] [--enable-workspace] [--enable-t3] [--auto-update|--no-auto-update] [--write-units-only]',
       'With --route alone, Gozar supplies the public address and Dalan picks a loopback port. To use an HTTPS origin you already run, pass --public-url https://HOST --port N --target HOST:PORT instead, with optional [--lan-port N] [--verify-cmd COMMAND]. Dalan does not contact a route service for your own address; make sure it reaches the loopback port, or add --gozar to have Gozar register and check it.',
-      'New installs enable a daily update timer with up to one hour of jitter. Existing preferences are preserved.',
+      'New installs leave automatic updates off unless you pass --auto-update. An enabled timer checks daily. Existing preferences are preserved.',
       'Update: dalan service update [--check|--yes] [--retry] [--home DIR] [--json]. --check only reports availability. --retry tries a release again after a rollback.',
       'Updates install side by side, check every worker catalog, then restart and health-check the bridge. Failures attempt to restore the previous install and saved state; a failed rollback is reported.',
       'Changed tool descriptors stage without switching. Refresh the hosted connectors when you explicitly switch with --yes. The timer never supplies --yes.',
