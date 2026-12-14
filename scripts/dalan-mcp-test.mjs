@@ -3,7 +3,9 @@
 // This test runs the real stdio process against a hermetic bridge in a temp home. A built-in demo worker, reached
 // through the real OAuth flow, finishes the job so the whole submit -> wait -> result loop is exercised.
 import assert from 'node:assert/strict';
-import { execFile, execFileSync, spawn } from 'node:child_process';
+import childProcess, { execFile, execFileSync, spawn } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { syncBuiltinESMExports } from 'node:module';
 import { randomBytes, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -23,6 +25,108 @@ import { createRequesterWorkRoute, handleFrame, main, projectAdmission, TOOLS } 
 import { DatabaseSync } from 'node:sqlite';
 import { updateWorkerRepoPolicy } from '../src/workers.mjs';
 process.env.DALAN_TEST_NO_GITHUB = '1';
+
+
+// Actual native stdio dispatch, but every child is an in-memory fixture.
+async function checkNativeTaskFallback() {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-native-task-fallback-'));
+  const previousHome = process.env.DALAN_HOME;
+  const originalSpawn = childProcess.spawn;
+  process.env.DALAN_HOME = home;
+  const receipts = path.join(defaultPath(home, '.local/share/dot-bridge'), 'receipts');
+  const fixturePrivate = 'fictional-owner-value-not-for-output';
+  const receiptProof = randomBytes(32).toString('hex');
+  const created = '2026-12-14T00:00:00.000Z';
+  const native = {
+    'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+    'io.modelcontextprotocol/clientCapabilities': { extensions: { 'io.modelcontextprotocol/tasks': {} } },
+  };
+  let state;
+  let actions;
+  childProcess.spawn = (_file, argv) => {
+    const child = new EventEmitter();
+    child.stdin = new EventEmitter(); child.stdout = new EventEmitter(); child.stderr = new EventEmitter();
+    child.stdin.end = input => queueMicrotask(() => {
+      const [, command, ...flags] = argv;
+      actions.push(command);
+      let body, error = false;
+      if (command === 'submit') {
+        assert.deepEqual(flags, ['--stdin', '--caller-waiting', '--worker', 'alpha', '--execution', 'none', '--json']);
+        assert.equal(JSON.parse(input).request_id, state.id);
+        error = state.name === 'declined';
+        body = error ? { error: 'Fixture admission refused.', request_certainty: 'declined', verdict: 'reject', request_id: state.id }
+          : { request_id: state.name === 'wrong_ack' ? 'req_native_tasks_another' : state.id, status: 'queued', duplicate: false,
+              ...(state.name === 'preview' ? { stored: false, dry_run: true } : {}) };
+      } else if (command === 'get') {
+        assert.deepEqual(flags, [state.id, '--peek', '--json']);
+        assert.equal(input, '');
+        error = state.name === 'read_failed';
+        body = error ? { code: 'owner_access_unavailable', error: fixturePrivate }
+          : { request_id: state.name === 'wrong_read' ? 'req_native_tasks_another' : state.id, status: 'queued', created_at: created };
+      } else {
+        body = { error: 'Unexpected native task fixture operation.' }; error = true;
+      }
+      (error ? child.stderr : child.stdout).emit('data', JSON.stringify(body) + '\n');
+      child.emit('close', error ? 2 : 0, null);
+    });
+    return child;
+  };
+  syncBuiltinESMExports();
+  try {
+    fs.mkdirSync(receipts, { recursive: true, mode: 0o700 });
+    for (const [name, receipt, expected, reads] of [
+      ['receipt_missing', false, 'recover', 0], ['read_failed', true, 'recover', 1], ['wrong_read', true, 'recover', 1],
+      ['declined', false, 'declined', 0], ['wrong_ack', true, 'unconfirmed', 0], ['preview', true, 'unconfirmed', 0],
+      ['success', true, 'task', 1],
+    ]) {
+      const id = 'req_native_tasks_' + name;
+      state = { name, id }; actions = [];
+      if (receipt) {
+        const ownerHeader = Object.fromEntries([['request_id', id], ['token', receiptProof]]);
+        fs.writeFileSync(ownerReceiptFile(receipts,id), JSON.stringify(ownerHeader), { mode: 0o600 });
+      }
+      const args = { assignment: { schema_version: 1, request_id: id, brief: 'Read this fixture.',
+        inputs: [], expected_output: 'A text report.', execution_scope: 'read-only' }, worker: 'alpha', execution: 'none' };
+      const reply = await handleFrame({ jsonrpc: '2.0', id: 1, method: 'tools/call',
+        params: { name: 'dalan_delegate', arguments: args, _meta: native } });
+      assert.deepEqual(actions, ['submit', ...Array(reads).fill('get')], name);
+      assert.equal(reply.error, undefined, name);
+      assert.doesNotMatch(JSON.stringify(reply), /fictional-owner-value-not-for-output|req_native_tasks_another/);
+      assert.equal(JSON.stringify(reply).includes(receiptProof), false, 'no receipt proof is returned');
+      const result = reply.result;
+      if (expected === 'task') {
+        assert.equal(result.resultType, 'task');
+        assert.match(result.taskId, new RegExp('^' + id + '\\.[a-f0-9]{32}$'));
+        assert.equal(result.status, 'working');
+        continue;
+      }
+      assert.equal(result.resultType, 'complete', name);
+      assert.equal(result.taskId, undefined);
+      assert.equal(result.claim_id, undefined);
+      const facts = result.structuredContent;
+      assert.equal(facts.request_id, id);
+      if (expected === 'declined') {
+        assert.equal(result.isError, true);
+        assert.equal(facts.request_certainty, 'declined');
+        assert.equal(facts.error, 'Fixture admission refused.');
+      } else {
+        assert.deepEqual(Object.keys(facts).sort(), ['next', 'request_id']);
+        assert.equal(result.isError === true, expected === 'unconfirmed');
+        if (expected === 'recover') assert.match(facts.next, /accepted the job.*Do not delegate again.*dalan_result.*same bridge home/);
+        else assert.match(facts.next, /could not confirm acceptance.*original ID.*Do not delegate again/);
+        assert.deepEqual(JSON.parse(result.content[0].text), facts);
+      }
+    }
+    console.log('PASS native task fallback keeps accepted work recoverable without a second submit');
+  } finally {
+    childProcess.spawn = originalSpawn;
+    syncBuiltinESMExports();
+    if (previousHome === undefined) delete process.env.DALAN_HOME;
+    else process.env.DALAN_HOME = previousHome;
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+}
+if (!process.argv.includes('--continuing-fixture-only')) await checkNativeTaskFallback();
 
 // This branch executes fully wired stdio dispatch against the fake owner adapter without opening a socket.
 if(process.argv.includes('--continuing-fixture-only')) {
@@ -404,10 +508,18 @@ try {
 
   // tools/list: exact names, schemas and annotations.
   const tools = (await rpc('tools/list', {})).result.tools;
-  assert.deepEqual(tools.map(t => t.name).sort(), ['dalan_accept', 'dalan_answer', 'dalan_cancel', 'dalan_correct', 'dalan_forecast', 'dalan_jobs', 'dalan_note', 'dalan_questions', 'dalan_result', 'dalan_status', 'dalan_submit', 'dalan_tell', 'dalan_untell', 'dalan_wait', 'dalan_work_answer', 'dalan_work_artifact', 'dalan_work_correct', 'dalan_work_follow', 'dalan_work_offer', 'dalan_work_questions', 'dalan_work_recover', 'dalan_work_withdraw']);
+  const expectedOrdinaryNames = [
+    'dalan_accept', 'dalan_answer', 'dalan_cancel', 'dalan_correct', 'dalan_forecast',
+    'dalan_jobs', 'dalan_note', 'dalan_questions', 'dalan_result', 'dalan_status',
+    'dalan_submit', 'dalan_tell', 'dalan_untell', 'dalan_wait', 'dalan_work_answer',
+    'dalan_work_artifact', 'dalan_work_correct', 'dalan_work_follow', 'dalan_work_offer', 'dalan_work_questions',
+    'dalan_work_recover', 'dalan_work_withdraw',
+  ];
+  const toolNames = listed => listed.map(tool => tool.name).sort();
+  assert.deepEqual(toolNames(tools), expectedOrdinaryNames, 'one ordinary entry per tool on the legacy wire');
+  assert.deepEqual(toolNames(modernList.result.tools), [...expectedOrdinaryNames, 'dalan_delegate'].sort(),
+    'the modern catalog adds only the negotiated Tasks tool');
   const byName = Object.fromEntries(tools.map(t => [t.name, t]));
-  const messaging = ['dalan_note', 'dalan_tell', 'dalan_untell'];
-  assert.ok(messaging.every(name => modernList.result.tools.some(tool => tool.name === name)));
   for (const [name, required, optional, destructiveHint, idempotentHint] of [
     ['dalan_note', ['request_id', 'text'], [], false, false],
     ['dalan_tell', ['text'], ['worker', 'request_id'], false, false],
@@ -446,6 +558,9 @@ try {
   assert.match('fixture-question:1', qidPattern);
   assert.equal(byName.dalan_answer.annotations.readOnlyHint, false);
   assert.equal(byName.dalan_answer.annotations.idempotentHint, true);
+  assert.deepEqual(byName.dalan_note.inputSchema.required, ['request_id', 'text']);
+  assert.equal(byName.dalan_note.annotations.readOnlyHint, false);
+  assert.equal(byName.dalan_note.annotations.idempotentHint, false);
   assert.match(byName.dalan_wait.description, /dalan_questions.*dalan_answer.*dalan_wait/);
   for (const [name, destructiveHint] of [['dalan_cancel', true], ['dalan_accept', false], ['dalan_correct', false]]) {
     const { annotations: { readOnlyHint, destructiveHint: destructive, idempotentHint, openWorldHint } } = byName[name];
@@ -662,9 +777,12 @@ try {
   const note = await call('dalan_note', { request_id: requestId, text: noteText });
   assert.notEqual(note.isError, true, JSON.stringify(note));
   const noted = textOf(note);
+  assert.deepEqual(Object.keys(noted).sort(), ['at', 'id', 'request_id'], 'the owner reply is a receipt, not a text echo');
   assert.equal(noted.request_id, requestId);
-  assert.equal(noted.text, noteText);
-  assert.deepEqual((await workerCall('get', { request_id: requestId })).owner_notes.find(item => item.id === noted.id)?.text, noteText);
+  assert.match(noted.id, /^note_owner_/);
+  assert.ok(Number.isFinite(Date.parse(noted.at)), 'the owner receipt has a valid timestamp');
+  const savedNote = (await workerCall('get', { request_id: requestId })).owner_notes.find(item => item.id === noted.id);
+  assert.equal(savedNote?.text, noteText, 'only the same stored note supplies its text');
   const oversizedNote = await call('dalan_note', { request_id: requestId, text: 'é'.repeat(2049) });
   assert.equal(oversizedNote.isError, true);
   assert.match(oversizedNote.content[0].text, /4096 UTF-8 bytes/);

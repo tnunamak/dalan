@@ -224,6 +224,14 @@ test('DoctorReadinessSeparatesPreparedAndCompletedInstall', t => {
   assert.deepEqual(json(home), report('prepared', 'installer-install-prepared'));
   receipt(home, { ...record(home), install_phase: 'completed' });
   assert.deepEqual(json(home), report('completed', 'installer-install-completed'));
+  const guide = fs.readFileSync(new URL('../docs/service-setup.md', import.meta.url), 'utf8');
+  const proof = guide.split('### Verify the first job in four steps')[1]?.split('### More workers and advanced setup')[0];
+  assert.equal(typeof proof, 'string');
+  assert.match(proof, /installation: completed.*runtime: not-checked.*managed_readiness: unqualified/);
+  assert.match(proof, /Running bridge:.*dalan status --json/);
+  assert.match(proof, /actual worker client.*list_pending.*without claiming a job/);
+  assert.match(proof, /dalan wait REQUEST_ID.*dalan get REQUEST_ID --json/);
+  assert.match(proof, /same request ID with.*report\.outcome: completed.*requested report text/);
   receipt(home, { ...record(home), install_phase: 'completed', enrollment_pending: true });
   assert.deepEqual(json(home), report('enrollment-pending', 'installer-enrollment-pending'));
   receipt(home, { ...record(home), install_phase: 'assume-ready' });

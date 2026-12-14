@@ -2,7 +2,10 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
+import { createInterface } from 'node:readline';
+import { Store } from '../src/store.mjs';
 import { DotBridgeAdapter } from './conformance/adapter-dot-bridge.mjs';
 
 const adapter=new DotBridgeAdapter();
@@ -78,4 +81,112 @@ try {
   assert.equal(cli(['answer',cliId,'CLI','CLI answer','--json']).answered,true);
   assert.equal((await tool('W1','consume_answer',cliId,cliGrant,{question_id:'CLI'})).value.answer,'CLI answer');
   console.log('PASS actual owner CLI question listing and capability-bound answer');
+
+  // A fresh, isolated bridge and a plain MCP stdio client, with no native Tasks or external wake.
+  await adapter.reset();
+  const stdioId='req_stdio_question';
+  const argv=['bin/dalan.mjs','mcp'];
+  const peer=spawn(process.execPath,argv,{
+    cwd:path.resolve(new URL('..',import.meta.url).pathname),
+    env:{PATH:path.dirname(process.execPath)+':/usr/bin:/bin',HOME:adapter.home,DALAN_LEGACY_PROFILE:'1',LANG:'C.UTF-8'},
+    stdio:['pipe','pipe','ignore'],
+  });
+  const peerClosed=once(peer,'close');
+  const channel=createInterface({input:peer.stdout,crlfDelay:Infinity});
+  const frames=channel[Symbol.asyncIterator]();
+  let rpcId=0;
+  const rpc=async(method,params)=>{
+    const id=++rpcId;
+    peer.stdin.write(JSON.stringify({jsonrpc:'2.0',id,method,params})+'\n');
+    let timer;
+    try {
+      const received=await Promise.race([frames.next(),new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error('fixture stdio reply deadline')),10_000);})]);
+      assert.equal(received.done,false,'fixture stdio closed before replying');
+      const parsed=JSON.parse(received.value);
+      assert.equal(parsed.id,id);
+      assert.equal(parsed.error,undefined,JSON.stringify(parsed.error));
+      return parsed.result;
+    } finally {clearTimeout(timer);}
+  };
+  const call=(name,args)=>rpc('tools/call',{name,arguments:args});
+  const ok=async(name,args)=>{
+    const reply=await call(name,args);
+    assert.equal(Boolean(reply.isError),false,JSON.stringify(reply.structuredContent));
+    return reply.structuredContent;
+  };
+  try {
+    await rpc('initialize',{protocolVersion:'2025-11-25',capabilities:{},clientInfo:{name:'ordinary-fixture',version:'0.0.0'}});
+    peer.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n');
+    const catalog=await rpc('tools/list',{});
+    const submitted=await ok('dalan_submit',{assignment:payload(stdioId),execution:'none'});
+    assert.equal(submitted.request_id,stdioId);
+    const current=(await adapter.mcp('W1','claim',{request_id:stdioId,claimant:'stdio-fixture-worker',lease_ms:60_000})).value;
+    assert.ok(current?.claim_id);
+    const workerCall=(name,extra)=>tool('W1',name,stdioId,current,extra);
+    assert.ok((await workerCall('ask_question',{question_id:'STDIO',text:'Choose the fictional label.'})).value);
+    const waiting=await ok('dalan_wait',{request_id:stdioId,timeout_seconds:1});
+    assert.equal(waiting.status,'question');
+    const listed=await ok('dalan_questions',{id:stdioId});
+    assert.equal(listed.questions[0].question_id,'STDIO');
+    assert.equal(listed.questions[0].text,'Choose the fictional label.');
+
+    // Seed the existing Store subscription fixture only. This bridge's dispatcher
+    // is manual; do not tick it. Assert the queued wake, never an outbound delivery.
+    const subscriber='fixture-stdio-wake';
+    const store=new Store(adapter.dbFile,{now:()=>adapter.baseMs+adapter.now});
+    try {
+      store.subscribe(subscriber,'https://fictional-wake.invalid/disabled','whsec_'+'x'.repeat(44),
+        new Date(adapter.baseMs+adapter.now+60_000).toISOString(),'W1');
+    } finally {store.db.close();}
+    const response={id:stdioId,question_id:'STDIO',text:'Fictional choice A.'};
+    assert.equal((await ok('dalan_answer',response)).answered,true);
+    assert.equal((await ok('dalan_answer',response)).answered,true,'replaying the exact answer is safe');
+    const wakes=adapter.q(`SELECT n.body,n.state,w.epoch FROM question_answer_wakes w
+      JOIN notifications n ON n.id=w.notification_id
+      WHERE w.request_id=? AND w.question_id=? AND n.subscription_id=?`,stdioId,'STDIO',subscriber);
+    assert.equal(wakes.length,1,'one accepted answer queues one wake for the existing claim');
+    assert.equal(wakes[0].state,'pending','manual scheduler never delivered the fixture wake');
+    assert.equal(wakes[0].epoch,current.epoch);
+    assert.deepEqual(Object.keys(JSON.parse(wakes[0].body).data).sort(),['request_id','title']);
+    assert.doesNotMatch(wakes[0].body,/Fictional choice A/,'the wake does not publish the answer text');
+    assert.equal((await workerCall('consume_answer',{question_id:'STDIO'})).value.answer,response.text);
+    assert.ok((await workerCall('progress',{note:'Fictional alias selected.'})).value);
+    let record=await ok('dalan_result',{request_id:stdioId});
+    assert.ok(record.progress.some(x=>x.note==='Fictional alias selected.'));
+
+    assert.ok(catalog.tools.some(t=>t.name==='dalan_note'),
+      'the ordinary stdio requester must expose the existing owner note command');
+    const noteText='Fictional owner context for this same job.';
+    const beforeNoteCount=adapter.q('SELECT count(*) n FROM owner_notes WHERE request_id=?',stdioId)[0].n;
+    for(const text of [' ', '--option-shaped-text', '\u0000', 'Ω'.repeat(2049)]) {
+      assert.equal((await call('dalan_note',{request_id:stdioId,text})).isError,true);
+    }
+    assert.equal(adapter.q('SELECT count(*) n FROM owner_notes WHERE request_id=?',stdioId)[0].n,beforeNoteCount);
+    const unowned=await job('stdio_without_owner_receipt');
+    assert.equal((await call('dalan_note',{request_id:unowned.id,text:noteText})).isError,true);
+    assert.equal(adapter.q('SELECT count(*) n FROM owner_notes WHERE request_id=?',unowned.id)[0].n,0);
+
+    const noted=await ok('dalan_note',{request_id:stdioId,text:noteText});
+    assert.equal(noted.request_id,stdioId);
+    assert.match(noted.id,/^note_owner_/);
+    assert.equal(Object.hasOwn(noted,'text'),false,'the write acknowledgement need not repeat the note text');
+    const pending=(await adapter.mcp('W1','list_pending',{})).value;
+    assert.ok(pending.attention.some(x=>x.request_id===stdioId));
+    const read=await adapter.mcp('W1','get',{request_id:stdioId});
+    assert.ok(read.value?.owner_notes?.some(x=>x.text===noteText),read.error??'the existing worker sees its owner note');
+
+    const correctedId='req_stdio_question_corrected';
+    const correction=await ok('dalan_correct',{revises:stdioId,assignment:{...payload(correctedId),brief:'Use fictional label B.'},execution:'none'});
+    assert.equal(correction.request_id,correctedId);
+    record=await ok('dalan_result',{request_id:stdioId});
+    assert.equal(record.status,'claimed','ordinary correction does not cancel or replace the active claim');
+    assert.equal(record.revised_by?.request_id,correctedId);
+    assert.ok(record.owner_notes.some(x=>x.text.includes(correctedId)),'the old worker can read the correction note');
+    console.log('PASS ordinary stdio question, answer, queued wake, progress, authorized note and correction');
+  } finally {
+    channel.close();
+    peer.stdin.end();
+    if(peer.exitCode===null&&peer.signalCode===null) peer.kill('SIGTERM');
+    await peerClosed;
+  }
 } finally {await adapter.close();}

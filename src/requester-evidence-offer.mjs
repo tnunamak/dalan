@@ -121,6 +121,10 @@ export async function requesterEvidenceOffer(argv, {
     ...(codeId.test(reply.status??'')?{status:reply.status}:{}),
     ...(workerName.test(reply.selected_worker??'')?{selected_worker:reply.selected_worker}:{}),
     ...(['saved','unavailable'].includes(reply.cli_receipt)?{cli_receipt:reply.cli_receipt}:{}),
+    ...(reply.cli_receipt==='unavailable'?{receipt_recovery:{
+      tool:'dalan_work_recover',arguments:{request_id:reply.request_id,subagent_id:reply.subagent_id},
+      instruction:'The bridge accepted this work, but the local CLI receipt was not saved. Keep both IDs and recover this exact work from the same authorized requester. Do not submit again.',
+    }}:{}),
     ...(correct?{prior_request_id:flags.prior,withdraw_prior:true,require_active_prior:true}:{}),
     ...(reply.duplicate===true?{duplicate:true}:{})}};
 }

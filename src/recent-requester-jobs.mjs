@@ -7,7 +7,7 @@ export const recentJobLimit = 50;
 const receiptLimit = 80, lineProbe = 513, previewLimit = 160;
 // Time and entry count bound the scan: a home with 69,000 receipts scans in about 1 s.
 const receiptScanMs = 5_000, receiptScanEntries = 50_000;
-export const recentJobsPartialWarning = 'recent jobs scan stopped at its budget; this list is partial (newest first among scanned receipts) and may miss jobs in this home';
+export const recentJobsPartialWarning = 'recent jobs scan stopped at its budget; this list is partial (newest first among scanned receipts) and may miss jobs in this home. No match here does not prove an older job never existed.';
 const requestId = /^[-\w]{8,128}$/;
 const capability = /^[a-f0-9]{64}$/;
 const receiptName = /^[a-f0-9]{64}\.json$/;
@@ -128,12 +128,19 @@ const oneLine = head => {
   return preview||null;
 };
 
+// The owner endpoint sees only the supplied proofs; it cannot attest that a client scanned the full home.
+// Publish only the fixed scope, never receipt counts, proof values, rejected IDs or inferred history.
+function recentResult(jobs) {
+  return {jobs,search:{scope:'supplied_recent_owner_receipts',max_receipts:receiptLimit,exhaustive_history:false,
+    ...(!jobs.length?{empty_result:'no_match_in_checked_receipts'}:{})}};
+}
+
 export function recentOwnedJobs(store,{items,limit,filter}={}) {
   const options=recentJobOptions(limit,filter);
   if(!Array.isArray(items)||items.length>receiptLimit||items.some(x=>!x||typeof x.id!=='string'||!requestId.test(x.id)||typeof x.capability!=='string'||!capability.test(x.capability))) {
     throw new Error('recent jobs requires up to 80 valid owner receipt proofs');
   }
-  if(!items.length) return {jobs:[]};
+  if(!items.length) return recentResult([]);
   const select=store.db.prepare(
     'SELECT a.request_id,a.status,COALESCE(c.worker,a.target_worker) AS worker,a.created_at FROM assignments a LEFT JOIN claims c USING(request_id) WHERE a.request_id=?'
   );
@@ -167,5 +174,5 @@ export function recentOwnedJobs(store,{items,limit,filter}={}) {
     jobs.push({...row,summary:preview});
     if(jobs.length===options.limit) break;
   }
-  return {jobs};
+  return recentResult(jobs);
 }
