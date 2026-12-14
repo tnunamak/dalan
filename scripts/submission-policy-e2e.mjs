@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { Store } from '../src/store.mjs';
 import { awaitSubmissionScanner,validateSubmission,validateOwnerNote,validateOutputPaths,within } from '../src/submission-policy.mjs';
@@ -32,10 +32,11 @@ const signInMigration = 'apps/account/migrations/047_mobile_privy_sign_in.sql';
 const signingConfig = 'apps/account/migrations/signing.key';
 const assignment=(extra={})=>({schema_version:1,request_id:`req_${randomUUID()}`,brief:'Inspect bounded input',inputs:[],expected_output:'findings',execution_scope:'read-only',...extra});
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+const operatorFixture='b81a'.repeat(16);
 function git(args) { const r=spawnSync('git',args,{encoding:'utf8',env});assert.equal(r.status,0,r.stderr);return r.stdout.trim(); }
 function cli(args,input='') { return new Promise(resolve=>{const c=spawn(process.execPath,['bin/dalan.mjs',...args],{cwd:repo,env});let stdout='',stderr='';c.stdout.on('data',b=>stdout+=b);c.stderr.on('data',b=>stderr+=b);c.on('close',code=>resolve({code,stdout,stderr}));c.stdin.end(input);}); }
 function admin(route,body,headers={}) { return new Promise((resolve,reject)=>{const req=http.request({socketPath:path.join(home,'.local/share/dot-bridge/admin.sock'),path:route,method:'POST',headers:{'content-type':'application/json',...headers}},res=>{let b='';res.on('data',s=>b+=s);res.on('end',()=>resolve({code:res.statusCode,body:JSON.parse(b)}));});req.on('error',reject);req.end(JSON.stringify(body));}); }
-async function submit(a,extra={}) { return admin('/submit',{delivery:'none',assignment:a,owner_token:'policy-test-owner',...(a.execution_scope==='implementation'?{execution:'none'}:{}),...extra}); }
+async function submit(a,extra={},headers={}) { return admin('/submit',{delivery:'none',assignment:a,owner_token:'policy-test-owner',...(a.execution_scope==='implementation'?{execution:'none'}:{}),...extra},headers); }
 async function denied(a,pattern,extra={}) {
   const r=await submit(a,extra);
   assert.equal(r.code,400,JSON.stringify(r));
@@ -119,6 +120,7 @@ try {
   // Seed legacy larger text before startup; this checks policy upgrade retry/read.
   const legacy=assignment({brief:'é'.repeat(9000)});
   const store=new Store(path.join(home,'.local/share/dot-bridge/bridge.db'));store.submit(legacy,{mode:'none'},null,'policy-test-owner');store.db.close();
+  fs.writeFileSync(path.join(home,'.config/dot-bridge/operator.key'),operatorFixture+'\n',{mode:0o600});
   service=spawn(process.execPath,['src/server.mjs'],{cwd:repo,env,stdio:['ignore','pipe','pipe']});let ready=false,stderr='';service.stdout.on('data',b=>{if(String(b).includes('MCP listening'))ready=true;});service.stderr.on('data',b=>stderr+=b);
   for(let i=0;i<200&&!ready;i++) await sleep(25);assert(ready,stderr);
   readDb=new DatabaseSync(path.join(home,'.local/share/dot-bridge/bridge.db'),{readOnly:true});
@@ -203,6 +205,20 @@ try {
   // A bare filename that predicts a broken job is refused with the fix: one the tree lacks, or one that names several files.
   await denied(scoped({brief:'Read other.txt'}),/unknown bare filename "other\.txt": it is not in the repository tree\. Write the full repository path/);
   await denied(scoped({brief:'Read dup.txt'}),/ambiguous bare filename "dup\.txt": it matches 2 repository paths outside scope_paths \(.*dup\.txt.*dup\.txt\)\. Write the full path of the one you mean, for example \S+dup\.txt instead of dup\.txt/);
+  // Real admission (no tool call): an owner-attached snapshot carries already redacted uploaded bytes.
+  {
+    const uploaded='fictional redacted report\n';
+    const tool={name:'fixture_report_snapshot',description:'Read the admitted fictional snapshot',class:'read',
+      handler:{kind:'snapshot_read',archive:'fixture-report',files:[{path:'report.json',text:uploaded,
+        sha256:createHash('sha256').update(uploaded).digest('hex')}]}};
+    const body=await submit(scoped({brief:'Read report.json and inspect safe.txt.'}),{tools:[tool]},{'x-operator-key':operatorFixture});
+    assert.equal(body.code,200,JSON.stringify(body.body));
+    const unbound=await submit(scoped({brief:'Read report.json and inspect safe.txt.'}));
+    assert.equal(unbound.code,400,JSON.stringify(unbound.body));
+    const reason=unbound.body.reasons?.find(r=>r.code==='unknown_path');
+    assert.equal(reason?.field,'brief');
+    assert.match(reason?.fix??'',/attach|external:/u);
+  }
   // every offender is listed in one refusal, not only the first
   {const r=await submit(scoped({brief:'Read dup.txt, other.txt and x/util.txt'}));assert.equal(r.code,400,JSON.stringify(r));for(const part of [/ambiguous bare filename "dup\.txt"/,/unknown bare filename "other\.txt"/,/ambiguous abbreviated path "x\/util\.txt": it matches 2 repository paths/]) assert.match(r.body.error,part);assert.equal(r.body.suggested_scope_paths,undefined,'no scope suggestion can fix an ambiguous mention');}
   // a full path fixes the refusal; a harmless warning (a host directory named in prose) still queues, with the warning

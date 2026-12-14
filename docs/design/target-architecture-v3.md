@@ -190,6 +190,12 @@ Before assigning arms, freeze task IDs, full intent and immutable repo input, st
 
 Proposed preregistration threshold for review before the first outcome: use by the intended requester before the frozen boundary plus independent acceptance is primary. Require at least five independently favorable discordant blocks, superiority to current practice by a one-sided paired sign test below 0.05, and no lower matched success count than the simple baseline. Fix the sample size and cluster/attrition rule before enrollment, with exact uncertainty and all missing rows reported. Require zero wrong-owner/stale effects, extra authoritative commitments, prohibited account launches, fabricated verification or unearned qualification. Do not increase avoidable urgent waiting or median active coordination from the matched current workflow. Record quality, timing, requester and human effort, and resource bounds separately. A cohort that cannot separate arms or correlated failures leaves the comparative claim open.
 
+### Admission: repository paths and external input labels
+
+Resolve repository paths against the pinned primary checkout. Names from already admitted inputs, such as an owner-uploaded snapshot file, an attached tool's exact file selector, or the name of an auxiliary repository declared by an attached tool, may be mentioned without adding them to the primary checkout. A repository name is not permission to infer or scan its paths. An actual primary-tree file still follows the normal scope rules, even if another input uses the same name.
+
+Use `external:report.json` in a brief for a non-repository label that is context only. This annotates that occurrence; it creates no file access or authority to call a tool and does not alter explicit read lists, repository scope, output paths, diffs, or sensitive exclusions. Unbound bare filenames still require correction: give the full repository path, attach the input explicitly, or mark the mention as context only.
+
 ## Execution graph
 
 Run the prior-art cross-check, exact source/harness gap map, settled fixture execution and commitment model in parallel. Their receipts trigger one v3 review. Existing observed defects can ship independently with tests, prior approval and rollback. A reviewed design with zero P1 findings releases the unsettled slices in parallel:
