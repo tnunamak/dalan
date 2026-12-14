@@ -33,7 +33,7 @@ try {
     '- Better utilization of worker capacity.',
     '- Results come back faster.',
     '- Workers return more useful results.',
-    '- Capacity improved for Dot and Muse.',
+    '- Capacity improved for both hosted workers.',
     '- Runs jobs faster.',
   ]) refusedWith(claim, claimRefusal);
   assert.equal(claimRefusal, 'v3:201: a capacity or usefulness claim needs a recorded preregistered comparison under docs/comparisons/');

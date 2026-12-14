@@ -15,7 +15,7 @@ const script = fileURLToPath(new URL('./public-scan.mjs', import.meta.url));
 test('the hosted public scan runs on pull requests and pushes to main', () => {
   const workflow = readFileSync(new URL('../.github/workflows/public-scan.yml', import.meta.url), 'utf8');
   assert.match(workflow, /^  pull_request:\s*$/m);
-  assert.match(workflow, /^  push:\n    branches: \[main\]\s*$/m);
+  assert.match(workflow, /^  push:\n    branches: \[main(?:, v3-all)?\]\s*$/m);
   assert.match(workflow, /^  merge_group:\n    types: \[checks_requested\]\s*$/m);
   assert.match(workflow, /^\s+- run: node scripts\/public-scan\.mjs\s*$/m);
   assert.match(workflow, /^\s+- run: node --test scripts\/public-scan-test\.mjs\s*$/m);

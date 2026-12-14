@@ -11,19 +11,26 @@ import {isDeepStrictEqual} from 'node:util';
 // check. An authenticated call can record activity and end its own worker's break even if the claim is refused.
 // ordinary_rewake_capacity is keyed by worker, subject and connection, and gets pruned independently of jobs.
 // worker_starvation_intervals is keyed by worker and written by the background starvation sampler.
+// w2_installation_auth_nonces records each nonce a signed installation call spends, before any claim check, so an
+// authenticated call that is then refused still spends its nonce. w2_owner_presence is the owner-surface heartbeat
+// (observed_at_ms/expires_at_ms), written by presence reports and not by any assignment call.
+// settlement_service is the single service-progress row the background settlement drain rewrites each pass
+// (opportunity_seq, cutoff_ms, at); the per-job deadline rows are in settlement_envelopes, which has request_id.
+// w1_holds is a global allocator table whose rows the background maintenance timer marks expired at their own
+// deadline (expireAllocatorHolds), so a deadline passing mid-test is not a refused call's change.
 const unscopedIgnored=new Set(['alert_cursors','alert_episodes','break_notices','bridge_state','worker_breaks','scoped_worker_breaks','integration_verifications',
   'learned_limits','lifecycle_daily','lifecycle_retention','ordinary_rewake_capacity','operator_state','protocol_delivery_attempts','schema_migrations',
-  'subscription_storage_meta','worker_activity','worker_calls','worker_starvation_intervals']);
+  'subscription_storage_meta','worker_activity','worker_calls','worker_starvation_intervals','w1_holds','settlement_service','w2_installation_auth_nonces','w2_owner_presence']);
 // Not scoped to one assignment, but a refused bound call must not change them.
 // hosted_run_caps is keyed by the outer acquisition, which can cover multiple jobs
 // and outlive an individual claim. Compare it globally rather than ignoring it.
 const unscopedCompared=new Set(['relationships','continuing_subagents','hosted_run_caps','messages','subscriptions','t3_audit','registered_tools','tool_grants','tool_registry_log',
   'tool_outbox','tool_idempotency','tool_post_log','tool_registry_meta','worker_sessions',
   'worker_instruction_releases','worker_instruction_input_shapes','worker_instruction_tool_shapes',
-  'worker_instruction_receipts','worker_instruction_session_events']);
+  'worker_instruction_receipts','worker_instruction_session_events','w2_bindings','w2_owner_policy','w2_installations','w2_installation_keys','w2_installation_credentials','w2_installation_fences']);
 
-// Only these two attachment tables use work as the assignment foreign identity.
-const workScoped=new Set(['local_attachment_bindings','local_attachment_receipts']);
+// Only these attachment tables use work as the assignment foreign identity.
+const workScoped=new Set(['local_attachment_bindings','local_attachment_manifests','local_attachment_receipts','local_attachment_verifications','local_attachment_refusals']);
 
 // A retiring upload can outlive its artifact metadata row. A durable charge
 // names its exact generation; existing metadata can also tie the same ID and path

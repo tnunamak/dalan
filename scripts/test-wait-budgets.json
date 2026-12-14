@@ -150,6 +150,7 @@
   "scripts/upgrade-drain-quiescent-test.mjs": [2,70],
   "scripts/upgrade-release-fixture-test.mjs": [1,50],
   "scripts/w5-admission-contribution-test.mjs": [1,25],
+  "scripts/worker-starvation-live-test.mjs": [3,2225],
   "scripts/wait-e2e.mjs": [2,50],
   "scripts/work-order-e2e.mjs": [1,25],
   "scripts/worker-break-e2e.mjs": [1,25],
