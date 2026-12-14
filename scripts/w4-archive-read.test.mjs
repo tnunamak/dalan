@@ -14,9 +14,9 @@ import { Store } from '../src/store.mjs';
 
 const sha = b => createHash('sha256').update(b).digest('hex');
 // One ustar header + data; `type` is the typeflag character.
-function member(name, data = Buffer.alloc(0), type = '0', { prefix = '', badSum = false, magic = 'ustar' } = {}) {
+function member(name, data = Buffer.alloc(0), type = '0', { prefix = '', badSum = false, magic = 'ustar', enc = 'latin1' } = {}) {
   const h = Buffer.alloc(512);
-  h.write(name, 0, 100, 'latin1');
+  h.write(name, 0, 100, enc);
   h.write('0000644\0', 100); h.write('0000000\0', 108); h.write('0000000\0', 116);
   h.write(data.length.toString(8).padStart(11, '0') + '\0', 124); h.write('00000000000\0', 136);
   h.write(type, 156); h.write(`${magic}\0`, 257); h.write('00', 263); h.write(prefix, 345, 155, 'latin1');
@@ -43,6 +43,14 @@ const corpus = () => [
   ['bad_name', tar(member('café', Buffer.from('x')))],
   ['bad_name', tar(member('b', Buffer.from('x'), '0', { prefix: '..' }))],
   ['duplicate_name', tar(member('a', Buffer.from('1')), member('a', Buffer.from('2')))],
+  // Real UTF-8: an NFD spelling beside the NFC one would be two names for one file, so the NFD name is refused.
+  ['bad_name', tar(member('caf\u00e9', Buffer.from('1'), '0', { enc: 'utf8' }), member('cafe\u0301', Buffer.from('2'), '0', { enc: 'utf8' }))],
+  ['bad_name', tar(member('a\u0085b', Buffer.from('x'), '0', { enc: 'utf8' }))],
+  ['bad_name', tar(member('./a', Buffer.from('x')))],
+  ['duplicate_name', tar(member('Read.md', Buffer.from('1')), member('read.md', Buffer.from('2')))],
+  ['path_conflict', tar(member('x', Buffer.from('1')), member('x/y', Buffer.from('2')))],
+  ['path_conflict', tar(member('x/y', Buffer.from('1')), member('x', Buffer.from('2')))],
+  ['path_conflict', tar(member('x', Buffer.from('1')), member('x', Buffer.alloc(0), '5'))],
   ['bad_checksum', tar(member('a', Buffer.from('x'), '0', { badSum: true }))],
   ['not_ustar', tar(member('a', Buffer.from('x'), '0', { magic: 'xxxxx' }))],
   ['truncated', member('a', Buffer.alloc(2048)).subarray(0, 1024)],
@@ -54,6 +62,7 @@ const good = () => tar(member('docs', Buffer.alloc(0), '5'), member('docs/a.txt'
 function runCorpus() {
   for (const [why, bytes] of corpus()) assert.equal(listTar(bytes).refused, why, why);
   assert.deepEqual(readTar(good()).entries, [{ name: 'docs/a.txt', size: 6 }, { name: 'b.bin', size: 70_000 }]);
+  assert.deepEqual(readTar(tar(member('caf\u00e9', Buffer.from('1'), '0', { enc: 'utf8' }))).entries, [{ name: 'caf\u00e9', size: 1 }], 'an NFC UTF-8 name is read as UTF-8');
   const tooMany = tar(...Array.from({ length: 3 }, (_, i) => member(`f${i}`, Buffer.from('x'))));
   assert.equal(listTar(tooMany, { ...ARCHIVE_LIMITS, maxEntries: 2 }).refused, 'too_many_entries');
   assert.equal(listTar(good(), { ...ARCHIVE_LIMITS, maxEntryBytes: 10 }).refused, 'entry_too_large');
