@@ -25,7 +25,7 @@ The dimensions come from a published taxonomy of remote-agent delegation (lifecy
 | Action surface | Workers act through bridge tools (read, apply patch, run an owner-approved check, call an owner-registered tool). Owner-lent commands run on the owner's computer only when the owner configures them. | Live | Lent commands have no isolation option: they run as the owner's user with network access. |
 | Durability and lineage | Every state change is a fenced transaction. A lost reply on submit or claim is recovered with the original operation's identity (tested and model-checked). | Live | Nothing important. Lineage content is the Context gap. |
 | Job graphs | Deliberately not in the protocol. A job can follow one finished job. | Live | Nothing, until measured demand shows a gain. |
-| Verification | Only the bridge can issue "verified". A worker can only attest. | Live, never fires | Every delegated result in a 7-day window was "not run". Most had no owner check plan. The W5 design has no code. |
+| Verification | Only the bridge can issue "verified". A worker can only attest. | Live, never fires | Every delegated result in a 7-day window was "not run". Most had no owner check plan. The forge-check and check-plan routes of DD9 are in release 0.9.78; W5 slices 2 to 5 are not built by decision (DD9). |
 | Integration | The worker never pushes. The owner's computer applies the sealed patch or opens a draft pull request. | Live (W3 built, not wired) | When the base branch has moved, the change is published on the old base without a new check. |
 | Acceptance | The owner records a decision: accepted, applied, not useful, or stale. | Live | Two thirds of finished work never gets a decision. A decision does not say whether a person, an agent or a policy made it, and it is not tied to the exact result bytes. |
 | Authority | Separate, revocable grants: owner capability, claim lease, connection, tool grants, destination approvals. Every effect checks current authority. | Live | Tool grants never expire. |
@@ -125,11 +125,39 @@ Acceptance by kind of work:
 
 **Would be wrong if:** an isolated lent command can read a file under the owner's home directory.
 
+### DD9. Checks for any repository come from the forge and the owner's check plan; W5's own check machinery is not built
+
+W5 designs a second way to check a change: a durable finish intake, a supervised offline check, a dependency broker that fetches only admitted package objects, and an adapter that must be qualified for each language and package manager. None of it has code.
+
+**Decision:** do not build W5 slices 2 to 5. A change is checked in two ways, both live in release 0.9.78:
+- the repository's own CI on the exact head of the draft pull request (DD3; shown by `dalan get` since #974);
+- the owner's check plan, run on the owner's computer, set up with `dalan checks enable` (#946), with a one-time setup command that installs dependencies for Python, Rust and other non-JS repositories (#947).
+
+W5 slice 1 (a finish is accepted once even while another job's check is busy) stays an open item. It is a property of the existing finish path, not a new check system, and it needs a measurement before a build: a finish that was lost or recorded twice while a check was running.
+
+**Reason:** hosted coding agents (Copilot's coding agent, Codex cloud) check agent work with the repository's own CI and nothing else. A broker and a qualified adapter per package manager re-implement trust decisions that the package manager and the repository's lockfile already make, and they must be redone for each language. One owner who already trusts the repository's CI and setup command gains little from them.
+
+**Would be wrong if:** an owner's repository can be checked neither by its CI nor by a check plan with a setup command, or a finish is lost or duplicated while a host check runs.
+
+### DD10. Do not wire W6's tenant enrollment, origin proof or human composer
+
+W6 is built as modules with tests (`src/w6-*.mjs`) but no command or route calls them. They provide: enrollment that keeps several owners (tenants) apart on one host, an external proof that a public address belongs to the owner, a journal for moving a bridge to a new release or restoring it, and a composer that proves a job came from a human's own typing.
+
+**Decision:** do not wire them. The onboarding outcome they were for is delivered by smaller changes in release 0.9.78:
+- a shorter first run, repository jobs that can be turned on later, and no route service when the owner brings their own address (#973);
+- adding and removing workers after install (#943);
+- going back to the previous version with jobs intact, and backups (#976);
+- first MCP calls that work in any client (#962).
+
+**Reason:** the same as DD1. A bridge has one owner, so separating tenants protects against a contention that does not exist. The composer and the first-job proof (W7) depend on the W1 allocator and the W4 commitment, which are not wired (DD1), and on per-harness qualification that has no route today. The modules stay in the tree with their tests, so the decision can be reversed without new design.
+
+**Would be wrong if:** one bridge serves more than one owner, a stranger's first job fails in a way that enrollment or the origin proof would have prevented, or an agent submits work that the owner did not ask for and a confirmation step would have stopped it.
+
 ## Who closes each gap
 
 | Gap | Owner |
 |---|---|
-| Wire W2 (result return and wake), W3 (publication), W5 (checks for any repository), W6 (onboarding); follow-up with result; acknowledged corrections; hosting and owner names in core; onboarding steps; attention caps; DD3 | the "finish the product for any client and repo" work |
+| Wire W2 (result return and wake) and W3 (publication); W5 and W6 by DD9 and DD10; follow-up with result; acknowledged corrections; hosting and owner names in core; onboarding steps; attention caps; DD3 | the "finish the product for any client and repo" work |
 | DD4 pickup deadline and re-placement; typed vendor faults; storing the admission verdict and scope rewrite | the "hosted workers finish reliably" work |
 | A moved base becomes a new candidate with new checks; decisions as a landing outcome for every job kind; landing as a product feature | the "orchestration on the product" work |
 | DD2 label, DD5, DD6, DD7, DD8; cost and effort per accepted result | the design-audit work that wrote this page |
