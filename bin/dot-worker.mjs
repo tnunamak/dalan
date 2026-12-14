@@ -946,14 +946,15 @@ async function main() {
     }
     case 'tool': {
       const rest=args.filter(a=>a!=='--json'),[action,name,workerArg,...extra]=rest;
-      const usage='usage: dalan tool add --file PATH | remove NAME | list | grant NAME WORKER | revoke NAME WORKER [--json]';
+      const usage='usage: dalan tool add --file PATH | remove NAME | list | grant NAME WORKER [--for DURATION] | revoke NAME WORKER [--json]';
       const headers={'x-operator-key':operator()};
       if(action==='list'&&rest.length===1) result=await request('/tools','GET',null,headers);
       else if(action==='add'&&name==='--file'&&workerArg&&!extra.length) result=await request('/tools/add','POST',{spec:JSON.parse(fs.readFileSync(workerArg,'utf8'))},headers);
       else if(action==='remove'&&name&&workerArg===undefined) result=await request('/tools/remove','POST',{name},headers);
-      else if((action==='grant'||action==='revoke')&&name&&workerArg&&!extra.length) result=await request('/tools/'+action,'POST',{name,worker:workerArg},headers);
+      else if(action==='grant'&&name&&workerArg&&(!extra.length||(extra.length===2&&extra[0]==='--for'&&extra[1]))) result=await request('/tools/grant','POST',{name,worker:workerArg,...(extra.length?{for:extra[1]}:{})},headers);
+      else if(action==='revoke'&&name&&workerArg&&!extra.length) result=await request('/tools/revoke','POST',{name,worker:workerArg},headers);
       else throw new Error(usage);
-      if(!json&&action==='list') { result=result.tools.length?result.tools.map(t=>`${t.name} [${t.class}${t.read_only_declaration?', declared read-only; not executable':''}${t.enabled?'':', disabled'}] ${t.schema_hash.slice(0,12)} workers: ${t.workers.join(', ')||'none'}${t.uncertain?`, ${t.uncertain} message(s) may have been delivered and are not retried`:''}`).join('\n'):'no registered tools'; plainOutput=true; }
+      if(!json&&action==='list') { result=result.tools.length?result.tools.map(t=>`${t.name} [${t.class}${t.read_only_declaration?', declared read-only; not executable':''}${t.enabled?'':', disabled'}] ${t.schema_hash.slice(0,12)} workers: ${t.workers.join(', ')||'none'}${t.grants?.length?` grants: ${t.grants.map(g=>`${g.worker} granted ${g.granted_at} age ${g.age_seconds}s expires ${g.expires_at??'never'}${g.expired?' (expired)':''}`).join('; ')}`:''}${t.uncertain?`, ${t.uncertain} message(s) may have been delivered and are not retried`:''}`).join('\n'):'no registered tools'; plainOutput=true; }
       break;
     }
     case 'recent-jobs': {
