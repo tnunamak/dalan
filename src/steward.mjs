@@ -212,11 +212,11 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     if (!entry.decide_merged || !(entry.publish || entry.repair)) continue;
     await guard(name, async () => {
       for (const pull of await pullsOf(name)) {
-        if (!pull.merged) continue;
+        if (!pull.merged && pull.state !== 'closed') continue;
         await guard(`${name}#${pull.number}`, async () => {
           const id = pull.head.slice('dalan/'.length), obj = `${name}#${pull.number}`;
           if (!(record.get(`publish:${id}`)?.state === 'done' || record.byAction('fix_job', obj).length)) return;
-          write(() => record.note(`pr:${obj}`, obj, 'pr_state', 'merged'));
+          write(() => record.note(`pr:${obj}`, obj, 'pr_state', pull.merged ? 'merged' : 'closed'));
           const jobs = [record.get(`publish:${id}`)?.state === 'done' ? id : null,
             ...record.byAction('apply_fix', obj).filter(row => row.state === 'done').map(row => row.key.slice('apply:'.length))].filter(Boolean);
           for (const jobId of jobs) await decide(jobId, obj, pull);
@@ -225,15 +225,19 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     });
   }
 
+  // Merged: `applied`. Closed without a merge: `not_useful`. Each word has its own key, so each fires once, and a pull request that is
+  // reopened and merged later still gets `applied` (decisions are append-only).
   async function decide(jobId, obj, pull) {
-    const key = `decide:${jobId}`;
+    const word = pull.merged ? 'applied' : 'not_useful';
+    const key = word === 'applied' ? `decide:${jobId}` : `decide-not_useful:${jobId}`;
+    const note = pull.merged ? `merged in ${pull.url}` : `pull request #${pull.number} closed without merge`;
     if (record.get(key)?.state === 'done') return;
-    if (dryRun) { act(jobId, 'decide', key, 'would_record_applied'); return; }
-    record.begin({ key, object: jobId, action: 'decide', input: `applied ${pull.url}` });
-    try { await ops.decide(jobId, 'applied', `merged in ${pull.url}`); }
+    if (dryRun) { act(jobId, 'decide', key, `would_record_${word}`); return; }
+    record.begin({ key, object: jobId, action: 'decide', input: `${word} ${pull.url}` });
+    try { await ops.decide(jobId, word, note); }
     catch (error) { record.settle(key, 'retry', first(error.message)); throw error; }
     record.settle(key, 'done', pull.url);
-    act(jobId, 'decide', key, `applied (merged in ${pull.url})`, 'decided');
+    act(jobId, 'decide', key, `${word} (${note})`, 'decided');
   }
 
   return { actions, errors, counts };

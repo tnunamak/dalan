@@ -278,7 +278,7 @@ test('a draft that is unconfirmed after the branch was pushed is not retried', a
 
 // ---------------------------------------------------------------- decide
 
-test('a merge records applied once for the patch job and each applied fix; a close records nothing', async () => {
+test('a merge records applied once for the patch job and each applied fix', async () => {
   const w = world({ repos: { [REPO]: repoEntry({ repair: repair() }) } });
   const head = await publishAndWatch(w, 'job-merge-1', { checks: [check('ci')] });
   await w.pass();
@@ -294,19 +294,54 @@ test('a merge records applied once for the patch job and each applied fix; a clo
   await w.pass();
   assert.equal(w.calls.decide.length, 2);
 
-  const closed = world({ repos: { [REPO]: repoEntry() } });
-  closed.addJob(finishedJob('job-close-1'));
-  await closed.pass();
-  closed.pulls.set(REPO, [pull('job-close-1', sha('head-job-close-1'), { state: 'closed' })]);
-  await closed.pass();
-  assert.deepEqual(closed.calls.decide, []);
-
   const off = world({ repos: { [REPO]: repoEntry({ decide_merged: false }) } });
   off.addJob(finishedJob('job-off-1'));
   await off.pass();
   off.pulls.set(REPO, [pull('job-off-1', sha('x'), { merged: true, state: 'merged' })]);
   await off.pass();
   assert.deepEqual(off.calls.decide, []);
+});
+
+test('a close without a merge records not_useful once for the patch and each applied fix; a later merge still records applied', async () => {
+  const w = world({ repos: { [REPO]: repoEntry({ repair: repair() }) } });
+  const head = await publishAndWatch(w, 'job-closed-1', { checks: [check('unit')] });
+  await w.pass();
+  const fixId = `steward-fix-1-${head.slice(0, 7)}`;
+  w.finishFix(fixId, head);
+  await w.pass();
+  assert.equal(w.calls.applyFix.length, 1);
+  w.pulls.set(REPO, [pull('job-closed-1', sha('x'), { state: 'closed' })]);
+  const closed = await w.pass();
+  const note = 'pull request #1 closed without merge';
+  assert.deepEqual(w.calls.decide.map(call => [call[0], call[1], call[2]]).sort(), [[fixId, 'not_useful', note], ['job-closed-1', 'not_useful', note]].sort());
+  assert.equal(closed.counts.decided, 2);
+  // A repeat pass writes nothing.
+  const rows = JSON.stringify(w.record.all());
+  const again = await w.pass();
+  assert.equal(w.calls.decide.length, 2);
+  assert.deepEqual(again.actions, []);
+  assert.equal(JSON.stringify(w.record.all()), rows);
+  // Reopened and merged: applied is appended, once.
+  w.pulls.set(REPO, [pull('job-closed-1', sha('y'), { merged: true, state: 'merged' })]);
+  await w.pass();
+  await w.pass();
+  assert.deepEqual(w.calls.decide.slice(2).map(call => [call[0], call[1]]).sort(), [[fixId, 'applied'], ['job-closed-1', 'applied']].sort());
+  assert.equal(w.calls.decide.length, 4);
+
+  // A pull request the steward never published or fixed gets no decision when it closes.
+  const other = world({ repos: { [REPO]: repoEntry() } });
+  other.pulls.set(REPO, [pull('job-unknown-1', sha('z'), { state: 'closed' })]);
+  await other.pass();
+  assert.deepEqual(other.calls.decide, []);
+
+  // A dry run reports and writes nothing.
+  const dry = world({ repos: { [REPO]: repoEntry() } });
+  dry.addJob(finishedJob('job-dry-close-1'));
+  await dry.pass();
+  dry.pulls.set(REPO, [pull('job-dry-close-1', sha('q'), { state: 'closed' })]);
+  const preview = await dry.pass({ dryRun: true });
+  assert.deepEqual(preview.actions.map(item => item.result), ['would_record_not_useful']);
+  assert.deepEqual(dry.calls.decide, []);
 });
 
 test('a failed decision is tried again', async () => {

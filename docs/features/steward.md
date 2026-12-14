@@ -14,7 +14,7 @@ One pass (`dalan steward tick`) does three duties in order.
    - If checks failed, it drops the checks that also fail on the base branch (`blocked_by_default_branch`) and sends one fix job for the rest.
    - If the branch conflicts with its base, it sends one merge job.
    - After `max_fix_attempts` jobs for one pull request it stops with `needs_owner`.
-3. **Decide.** When a pull request it published or fixed is merged, it records `applied` for the patch job and for each fix job it applied, with the note `merged in <url>`. A pull request closed without a merge records nothing.
+3. **Decide.** When a pull request it published or fixed is merged, it records `applied` for the patch job and for each fix job it applied, with the note `merged in <url>`. A pull request closed without a merge records `not_useful` with the note `pull request #N closed without merge`, for the patch and for each fix it applied. If you reopen it and merge it later, `applied` is recorded as well.
 
 Each fix job has a fixed request ID (`steward-fix-<pr>-<head7>` or `steward-merge-<pr>-<head7>`), and a retry sends the same bytes. A repeat pass cannot send a second job for the same head.
 

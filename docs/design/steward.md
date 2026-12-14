@@ -56,7 +56,7 @@ The exact submit payload is stored with the intent row and resent byte for byte 
 
 ### Decide
 
-A merged pull request whose patch job is `done` or that has applied fix jobs records `applied` once per job (`decide:<jobId>`) when `decide_merged` is true. A closed unmerged pull request records nothing.
+A merged pull request whose patch job is `done` or that has applied fix jobs records `applied` once per job (`decide:<jobId>`) when `decide_merged` is true. A pull request closed without a merge records `not_useful` with the note `pull request #N closed without merge`, once per job (`decide-not_useful:<jobId>`), for the patch and every applied fix. The two words have separate keys. Decisions are append-only, so a pull request that is reopened and merged later still gets `applied`.
 
 ## Record and idempotency
 
@@ -77,3 +77,5 @@ One row per effect in `actions(key, object, action, input_sha, state, detail, pa
 ## What it does not do
 
 It does not merge, approve or review. It does not generate work. It does not re-wake workers. It does not touch a pull request that a person opened or pushed to.
+
+A moved base is re-checked by the pull request's own CI, which tests the merge with the current base. The steward's repair duty reacts to that result. The W3 ref and receipt scheme (`dalan/v1/<hex>`, `base advanced since verification`) is not wired yet; publication still uses `dalan materialize`.
