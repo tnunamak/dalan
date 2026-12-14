@@ -434,6 +434,29 @@ try {
       assert.deepEqual(box.gozar.fake.state.calls, [], '--write-units-only: Gozar is not asked for anything');
       assert.ok(written.units.every(unit => fs.existsSync(path.join(unitDirOf(box), unit))));
     }
+    // Offline launchd preparation is create-only even if the existing file
+    // still carries Dalan's own generation marker.
+    {
+      const box = seamsFor('wuo-mac', 'darwin'), home = options(box).home;
+      const prepare = () => installService(options(box, { writeUnitsOnly: true }), box.seams);
+      const written = await prepare();
+      assert.equal(written.started, false);
+      assert.equal(written.route, null);
+      const file = path.join(box.userHome, 'Library', 'LaunchAgents', written.units[0]);
+      const original = fs.readFileSync(file, 'utf8');
+      const before = fs.lstatSync(file, { bigint: true });
+      assert.ok(original.includes(MARKER));
+      assert.deepEqual((await prepare()).units, written.units);
+      assert.equal(fs.lstatSync(file, { bigint: true }).ino, before.ino, 'identical offline retry replaces no file');
+      const edited = original + '\n<!-- retained operator edit -->\n';
+      fs.writeFileSync(file, edited);
+      await assert.rejects(prepare(), /offline unit preview will not replace a different file/,
+        'OfflineLaunchdPreviewPreservesAnEditedGeneratedUnit');
+      assert.equal(fs.readFileSync(file, 'utf8'), edited, 'a generation marker does not authorize a preview overwrite');
+      assert.equal(fs.existsSync(home), false);
+      assert.deepEqual(box.launchctl.log, [], 'no actual or simulated supervisor operation');
+      assert.deepEqual(box.gozar.fake.state.calls, [], 'no route provider operation');
+    }
     // A preparation that changes while the fake supervisor check is pending
     // is not the plan this invocation may confirm or publish.
     {

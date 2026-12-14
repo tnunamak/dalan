@@ -22,7 +22,7 @@ import { readRouteSetting } from './route-setting.mjs';
 import { acquirePrivateLock } from './service-update-lock.mjs';
 import { autoUpdateUnits, setAutoUpdate } from './service-auto-update.mjs';
 import { serviceHomeFor, readDefaultHome, recordDefaultHome, forgetDefaultHome, DEFAULT_SERVICE_HOME } from './default-home.mjs';
-import { launchdLabels, launchAgentsDir, servicePlist, updatePlist, preflightAgentFile, writeAgentFile, loadAgent, unloadAgent, removeAgents, lintPlist, isLoaded } from './service-launchd.mjs';
+import { launchdLabels, launchAgentsDir, servicePlist, updatePlist, preflightAgentFile, preflightAgentPreview, writeAgentFile, writeAgentPreviewFile, loadAgent, unloadAgent, removeAgents, lintPlist, isLoaded } from './service-launchd.mjs';
 
 const REPO = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 const SAFE_PATH = /^[A-Za-z0-9_@+=:,./-]+$/;
@@ -539,7 +539,11 @@ async function installServiceLocked(o, seams) {
   }
   for (const [filename, text] of Object.entries(files)) {
     const file = path.join(unitDir, filename);
-    if (mac) { preflightAgentFile(file, text); continue; }
+    if (mac) {
+      if (o.writeUnitsOnly) preflightAgentPreview(file, text);
+      else preflightAgentFile(file, text);
+      continue;
+    }
     if (fs.existsSync(file) && (!fs.lstatSync(file).isFile() || fs.readFileSync(file, 'utf8') !== text)) {
       const actual = fs.lstatSync(file).isFile() ? fs.readFileSync(file, 'utf8') : '';
       const oldRepo = actual.match(/^WorkingDirectory=(.+)$/m)?.[1];
@@ -557,7 +561,9 @@ async function installServiceLocked(o, seams) {
   if (updateNeedsReplace) isLoaded(labels.update, seams.launchd);
   if (o.writeUnitsOnly) {
     if (replaceLegacyUnit) fail('rerun without --write-units-only to enroll an existing service for updates');
-    if (mac) for (const [filename, text] of Object.entries(files)) writeAgentFile(path.join(unitDir, filename), text); else writeUnits(unitDir, files);
+    if (mac) {
+      for (const [filename, text] of Object.entries(files)) writeAgentPreviewFile(path.join(unitDir, filename), text);
+    } else writeUnits(unitDir, files);
     return { schema_version: 1, home: o.home, unit: mac ? labels.service : `${name}.service`, units: Object.keys(files), target: o.target.value, started: false, route: null, port_checked: false };
   }
   gozar = seams.gozar ?? await resolveGozar({ env, home: previous?.gozar_home ?? pending?.home ?? gozarHome, custody: previous?.route_custody });
