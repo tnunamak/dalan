@@ -603,5 +603,6 @@
   "node --test scripts/first-run-steps-test.mjs",
   "node scripts/assignment-version-test.mjs",
   "node scripts/decision-actor-digest-test.mjs",
-  "node --test scripts/tool-grant-expiry-test.mjs"
+  "node --test scripts/tool-grant-expiry-test.mjs",
+  "node scripts/steward-test.mjs"
 ]
