@@ -1,0 +1,107 @@
+{
+  "schema_version": 1,
+  "record_kind": "a2a_surface_observation_record_not_route_record",
+  "status": "observed",
+  "observed_on": "2026-12-14",
+  "rows": [
+    "CS-46",
+    "CS-53"
+  ],
+  "pins": {
+    "dalan_commit": "e4d65abd7dba1f335028c8f6eea8d9136626888b",
+    "a2a_js_sdk": "1.3.0",
+    "protocol": "A2A 1.0 JSON-RPC over HTTPS",
+    "remote_worker": {
+      "endpoint": "https://a2a.vivid.fish/",
+      "kind": "deterministic a2a-samples helloworld variant, Python a2a-sdk 1.4.1, Docker, in-memory task store, streaming and push off",
+      "card_sha256": "cf153cd0971881e5e07ca2d332dc8b8ab5004c6fa35f3ab757006000f0335efb"
+    }
+  },
+  "environment": {
+    "bridge": "throwaway built-in-auth bridge started from the pinned commit with its own home; not the live bridge",
+    "remote": "real remote worker at the endpoint above",
+    "store_binding": {
+      "method": "bridge_db_readonly",
+      "database": "throwaway bridge.db, copied read-only after the run",
+      "copy": "~/.tmp/cs-1214/a2a/evidence-phase-a/bridge-phase-a.db"
+    },
+    "fault_injection": "a preload wraps fetch to log every request to the remote and, once per armed flag, performs the real request and then loses the reply"
+  },
+  "live_bridge": "not_observed",
+  "receipts": [
+    {
+      "receipt_id": "send-recover-followup",
+      "scenario": "send_recover_followup",
+      "outcome_kind": "real_remote_throwaway_bridge",
+      "outcome": "passed",
+      "issuer": "cs-a2a-qualification-run",
+      "observed_on": "2026-12-14",
+      "work_id": "a2a_3a485bf2a0b792ad05c1449801eb6713de6f20f8",
+      "evidence_file": "evidence-phase-a/j7.json",
+      "facts": {
+        "context_id": "sg_9fd61e25b79a8166221a2e6c96e2a2ebfa4135176d2f52b0d4170a2e9fb98547",
+        "first_state": "TASK_STATE_SUBMITTED",
+        "resend_same_message_id": {
+          "same_task": true,
+          "same_context": true
+        },
+        "worker_saw_pending_job": true,
+        "mid_state_after_claim": "TASK_STATE_WORKING",
+        "recovered_by_task_id_with_new_client": {
+          "state": "TASK_STATE_COMPLETED",
+          "context_id": "sg_9fd61e25b79a8166221a2e6c96e2a2ebfa4135176d2f52b0d4170a2e9fb98547",
+          "artifact": "Hello from the Dalan worker behind the A2A face.",
+          "receipt_id": "report_8e90835a-4723-4134-9136-017394d1d674"
+        },
+        "followup_task_id": "a2a_f37b38d0a1496b0677330df1a762efd00c9c8e24",
+        "followup_same_context": true,
+        "followup_prior_task": "a2a_3a485bf2a0b792ad05c1449801eb6713de6f20f8"
+      }
+    },
+    {
+      "receipt_id": "foreign-context-and-principal-refused",
+      "scenario": "foreign_context_refused",
+      "outcome_kind": "real_remote_throwaway_bridge",
+      "outcome": "passed",
+      "issuer": "cs-a2a-qualification-run",
+      "observed_on": "2026-12-14",
+      "work_id": "a2a_3a485bf2a0b792ad05c1449801eb6713de6f20f8",
+      "evidence_file": "evidence-phase-a/j7.json",
+      "facts": {
+        "refusals": {
+          "send_into_foreign_context": {
+            "refused": true,
+            "error": "Task not found"
+          },
+          "get_unknown_task": {
+            "refused": true,
+            "error": "Task not found"
+          },
+          "cancel_unknown_task": {
+            "refused": true,
+            "error": "Task not found"
+          },
+          "other_connection_bearer": {
+            "http_status": 403,
+            "body": ""
+          },
+          "no_bearer": {
+            "http_status": 401,
+            "body": ""
+          },
+          "garbage_bearer": {
+            "http_status": 401,
+            "body": ""
+          }
+        },
+        "note": "a context id the caller does not own and unknown task ids are refused as Task not found; a bearer for a different connection gets 403; no or garbage bearer gets 401. A second authorised principal with its own context was not available (the face admits exactly one pinned connection), so cross-principal context reuse is covered by the refused unowned context only."
+      }
+    }
+  ],
+  "not_observed": [
+    "the live bridge",
+    "streaming and push (declared off)",
+    "a second authorised principal reusing another principal context",
+    "cancel through the inbound face"
+  ]
+}

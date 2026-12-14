@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "record_kind": "a2a_surface_observation_record_not_route_record",
+  "status": "not_observed",
+  "observed_on": "2026-12-14",
+  "rows": [
+    "CS-22"
+  ],
+  "pins": {
+    "dalan_commit": "e4d65abd7dba1f335028c8f6eea8d9136626888b",
+    "a2a_js_sdk": "1.3.0",
+    "protocol": "A2A 1.0 JSON-RPC over HTTPS",
+    "remote_worker": {
+      "endpoint": "https://a2a.vivid.fish/",
+      "kind": "deterministic a2a-samples helloworld variant, Python a2a-sdk 1.4.1, Docker, in-memory task store, streaming and push off",
+      "card_sha256": "cf153cd0971881e5e07ca2d332dc8b8ab5004c6fa35f3ab757006000f0335efb"
+    }
+  },
+  "receipts": [],
+  "acknowledgement_only": {
+    "outbound_receipt": "cancel-acknowledged-stop-not-observed",
+    "note": "the remote acknowledged cancellation and reported the task canceled. That is an acknowledgement, not an independently observed physical stop, so this record stays not_observed."
+  },
+  "not_observed": [
+    "physical stop of the remote computation by an observer independent of the remote A2A reply"
+  ]
+}
