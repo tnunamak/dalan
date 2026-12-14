@@ -125,7 +125,7 @@ try {
     const row=s.get('hopeless');
     assert.equal(status(s,'hopeless'),'finished','the second expiry ends the job');
     assert.equal(row.report.outcome,'failed');
-    assert.match(row.report.summary,/^worker_session_lost: this job's worker session ended 2 times without finishing; split it into smaller jobs or resubmit$/);
+    assert.match(row.report.summary,/^lease_expired_repeatedly: this job's claim lease expired 2 times without a finish; split it into smaller jobs or resubmit$/);
     assert.match(row.report.result,/plan: read the module first/,'the last progress note is kept');
     assert.match(row.report.result,/art_partial \(patch, 12 bytes, sealed\)/,'a sealed upload is named in the report');
     assert.equal(s.db.prepare("SELECT count(*) n FROM artifacts WHERE request_id='hopeless'").get().n,1,'the sealed artifact itself is untouched');
@@ -221,7 +221,7 @@ try {
   }
   { // P2/P3: the bridge ends a lost job with the steps a worker finish gets; classification; takeover; run deadline; hook.
     const s=open('lost-follow',{workerClaimSilenceMs:{[W]:SILENCE},maxClaimExpiriesPerJob:2,workerMaxClaims:{[W]:4}});
-    const lostCalls=[];s.onSessionLost=(id,receipt)=>lostCalls.push([id,receipt,s.db.isTransaction]);
+    const lostCalls=[];s.onRepeatedExpiry=(id,receipt)=>lostCalls.push([id,receipt,s.db.isTransaction]);
     at(0);submit(s,'swept');claim(s,'swept');at(10);s.sweepStaleLeases();claim(s,'swept');at(20);s.sweepStaleLeases();
     assert.equal(lostCalls.length,1,'the follow-up hook runs once, for the job the sweep ended');
     assert.equal(lostCalls[0][0],'swept');assert.equal(lostCalls[0][2],false,'after the transaction committed');
@@ -230,7 +230,7 @@ try {
     // The same limit holds on the takeover path: the next claimant of an expired claim ends the job instead of taking it.
     at(30);submit(s,'taken');claim(s,'taken');at(40);s.sweepStaleLeases();claim(s,'taken');
     at(50);
-    assert.throws(()=>s.claim('taken','other-holder',SUBJECT,4,null,W,null,s.limits.leaseMs,null,null,null,null,null),error=>JSON.parse(error.message).error==='worker_session_lost');
+    assert.throws(()=>s.claim('taken','other-holder',SUBJECT,4,null,W,null,s.limits.leaseMs,null,null,null,null,null),error=>JSON.parse(error.message).error==='lease_expired_repeatedly');
     assert.equal(status(s,'taken'),'finished','takeover of an expired claim at the limit ends the job');
     assert.equal(lostCalls.at(-1)[0],'taken');
     assert.equal(s.get('taken').report.outcome,'failed');

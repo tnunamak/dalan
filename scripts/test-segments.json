@@ -675,5 +675,6 @@
   "node --test scripts/work-use-receipt-test.mjs",
   "node scripts/scope-confirmation-test.mjs",
   "node --test scripts/w2-effects-rows-test.mjs",
-  "node scripts/caller-route-status-test.mjs"
+  "node scripts/caller-route-status-test.mjs",
+  "node --test scripts/transport-session-t10-test.mjs"
 ]

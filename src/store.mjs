@@ -119,7 +119,7 @@ function scopePathsOrNull(paths) {
   try { return JSON.parse(paths); } catch { return null; }
 }
 
-export const SUPPORTED_SCHEMA_VERSION = 84;
+export const SUPPORTED_SCHEMA_VERSION = 85;
 const ADMISSION_RESERVATION_MS = 15_000;
 const monotonicMs=()=>Number(process.hrtime.bigint())/1e6;
 function systemBootId() {
@@ -198,6 +198,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { assertLinkedReplacementAllowed } from './linked-replacement.mjs';
 import { DEFAULT_WORKER_SILENCE_MS } from './worker-silence.mjs';
+import { currentTransportSession, migrateTransportSessions } from './transport-sessions.mjs';
 
 function canonical(value) {
   if (Array.isArray(value)) return value.map(canonical);
@@ -569,7 +570,7 @@ export class Store {
       this.monotonicForWallDeadline=deadline=>Number(elapsed+BigInt(deadline-epoch)*1000000n)/1e6;
     }
     this.capacity=options.capacity??6;
-    this.onSessionLost=null;
+    this.onRepeatedExpiry=null;
     this.callsInFlight=new Map();
     this.reserveIdleMinutesCache=new Map();
     this.batchSettlements=new Map();
@@ -1454,6 +1455,8 @@ export class Store {
         }
         this.db.exec('PRAGMA user_version=84;');
       }
+      // v3 T10: the MCP transport session each claim was granted on (NULL when not observed). Additive.
+      if(version<85) { migrateTransportSessions(this.db); this.db.exec('PRAGMA user_version=85;'); }
       // Additive registry retention rules also apply to databases already at schema 82.
       // Optional per-grant expiry: NULL keeps a grant open-ended, so existing grants never end.
       if(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tool_grants'").get()&&!this.db.prepare("SELECT 1 FROM pragma_table_info('tool_grants') WHERE name='expires_at'").get()) this.db.exec('ALTER TABLE tool_grants ADD COLUMN expires_at TEXT');
@@ -3463,7 +3466,7 @@ export class Store {
       EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='check_failed') check_failed,
       CASE WHEN a.status='cancelled' THEN (SELECT e.actor FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='cancelled' ORDER BY e.id DESC LIMIT 1) END cancel_actor,
       (a.status='cancelled' AND EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='abandoned' AND e.actor='system' AND (e.reason LIKE 'lease_expired%' OR e.reason LIKE 'silent:%' OR e.reason='handoff_start_expired'))) lease_expired,
-      (a.status='finished' AND r.outcome='failed' AND r.summary LIKE 'worker_session_lost:%' AND EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='abandoned' AND e.actor='system' AND (e.reason LIKE 'lease_expired:%' OR e.reason LIKE 'silent:%'))) session_lost
+      (a.status='finished' AND r.outcome='failed' AND (r.summary LIKE 'lease_expired_repeatedly:%' OR r.summary LIKE 'worker_session_lost:%') AND EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='abandoned' AND e.actor='system' AND (e.reason LIKE 'lease_expired:%' OR e.reason LIKE 'silent:%'))) lease_expired_repeatedly
       FROM assignments a LEFT JOIN reports r USING(request_id) WHERE a.request_id=?`).get(id);
     if(!a) {const policy=this.pullQueue.inbox(id);return policy?{failure_type:policy.failure_type,failure_type_source:policy.failure_type_source}:{failure_type:'unknown',failure_type_source:'unknown'};}
     if(a.status==='finished'&&a.outcome===PROVIDER_REFUSAL)
@@ -3471,7 +3474,7 @@ export class Store {
     const failedReport=a.outcome!==null&&a.outcome!=='completed';
     const checkFailedObserved=!!a.check_failed;
     if(a.status!=='cancelled'&&!failedReport) return {failure_type:null,failure_type_source:null,check_failed_observed:checkFailedObserved};
-    const observed=observeTransition({status:a.status,reason:a.cancelled_reason,cancelActor:a.cancel_actor,leaseExpired:!!a.lease_expired||!!a.session_lost});
+    const observed=observeTransition({status:a.status,reason:a.cancelled_reason,cancelActor:a.cancel_actor,leaseExpired:!!a.lease_expired||!!a.lease_expired_repeatedly});
     const inferred=a.outcome===null?null:inferWorkerReport(a);
     const result=observed??inferred;
     return result?{failure_type:result.type,failure_type_source:result.source,check_failed_observed:checkFailedObserved}:{failure_type:'unknown',failure_type_source:'unknown',check_failed_observed:checkFailedObserved};
@@ -3535,6 +3538,11 @@ export class Store {
   orderStamp(table) { return this.limits?.fairRequeue?queueStampSql(table):null; }
   // Lease and silence expiries of one job, including the takeover path. Handoff-start expiry is not a lost session.
   // A run_timeout_ms hard deadline is the worker's own stated time limit, not a lost session: its reason ends with RUN_DEADLINE_MARK.
+  // v3 T10: a client DELETE observed on the claim's transport session. Absent while the session is open or unknown.
+  transportSessionEnd(sessionId) {
+    const ended=sessionId?this.db.prepare('SELECT ended_at FROM transport_sessions WHERE session_id=?').get(sessionId)?.ended_at:null;
+    return ended?{transport_session_ended_at:ended}:{};
+  }
   claimExpiries(id) {
     return this.db.prepare("SELECT count(*) n FROM lifecycle_events WHERE request_id=? AND type='abandoned' AND actor='system' AND (reason LIKE 'lease_expired:%' OR reason LIKE 'silent:%') AND reason NOT LIKE ?").get(id,`%${RUN_DEADLINE_MARK}`).n;
   }
@@ -3547,7 +3555,7 @@ export class Store {
   }
   // limits.json max_claim_expiries_per_job: the expiry just recorded is the job's last. Protocol jobs and work orders have their own
   // retention and are not ended here; a job that already has a report is never touched.
-  sessionLost(id) {
+  repeatedExpiry(id) {
     const max=this.limits?.maxClaimExpiriesPerJob;
     if(!max||this.isProtocolJob(id)||this.pullQueue.row(id)||this.db.prepare('SELECT 1 FROM reports WHERE request_id=?').get(id)) return null;
     const count=this.claimExpiries(id);
@@ -3556,15 +3564,17 @@ export class Store {
   // Ends the job as a failed report from the bridge, through the same tables and delivery as a worker's finish: a report row, a
   // completed lifecycle event, the result notification and the delegated result. What the worker left behind stays in the report:
   // its last progress notes and the artifacts it uploaded or sealed.
-  failSessionLost(id,old,{count}) {
-    const summary=`worker_session_lost: this job's worker session ended ${count} time${count===1?'':'s'} without finishing; split it into smaller jobs or resubmit`;
+  // The bridge infers nothing about the worker's session here: it counts lease and silence expiries, so the report says that.
+  // Reports written before this name start with `worker_session_lost:`; readers match both prefixes.
+  failRepeatedExpiry(id,old,{count}) {
+    const summary=`lease_expired_repeatedly: this job's claim lease expired ${count} time${count===1?'':'s'} without a finish; split it into smaller jobs or resubmit`;
     const notes=this.db.prepare('SELECT note FROM progress WHERE request_id=? ORDER BY id DESC LIMIT 5').all(id).reverse()
       .map(r=>`- ${Store.clipBytes(redactOutput(String(r.note)),400).replace(/\s+/g,' ')}`);
     const artifacts=this.db.prepare('SELECT id,kind,size,sealed FROM artifacts WHERE request_id=? ORDER BY created_at LIMIT 8').all(id)
       .map(r=>`- ${r.id} (${r.kind}, ${r.size} bytes${r.sealed?', sealed':''})`);
     const result=[summary+'.',
       notes.length?`Last progress notes from the worker:\n${notes.join('\n')}`:'The worker sent no progress notes.',
-      artifacts.length?`Artifacts the worker uploaded before it was lost (still stored):\n${artifacts.join('\n')}`:'The worker uploaded no artifacts.'].join('\n\n');
+      artifacts.length?`Artifacts the worker uploaded before its last lease expired (still stored):\n${artifacts.join('\n')}`:'The worker uploaded no artifacts.'].join('\n\n');
     const a=this.db.prepare("SELECT json_extract(payload,'$.execution_scope') execution_scope FROM assignments WHERE request_id=?").get(id);
     const receipt=`report_${randomUUID()}`, at=this.stamp(), notificationId=`evt_${randomUUID()}`;
     this.db.prepare('INSERT INTO reports(request_id,claim_id,outcome,summary,result,receipt_id,created_at,late,workspace_evidence,worker) VALUES(?,?,?,?,?,?,?,?,?,?)').run(id,old.claim_id,'failed',summary,result,receipt,at,0,null,old.worker);
@@ -3577,7 +3587,7 @@ export class Store {
     recordDelegatedResult(this.db,{requestId:id,receipt,notificationId,at,outcome:'failed',reason:null,implementation:a?.execution_scope==='implementation',evidence:null,sealedCandidate:null,materializedCandidate:null});
     recordDelegatedReceipts(this.db,{reportId:receipt,requestId:id,claimId:old.claim_id,epoch:old.epoch,notificationId,at,candidate:null});
     // The server finishes what a worker's own finish would: wake a waiter, settle the verification obligation, remove the checkout.
-    this.afterCommit(()=>this.onSessionLost?.(id,receipt));
+    this.afterCommit(()=>this.onRepeatedExpiry?.(id,receipt));
     return receipt;
   }
   // limits.json worker_claim_silence_ms: the newest call on the claim that names the assignment (claim, read, progress, workspace tool, check; thread-control and notify_owner calls are not counted) is
@@ -4053,7 +4063,7 @@ export class Store {
     const claimRow=this.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id);
     const claim=claimRow&&(({acquisition_id,tool_calls,last_tool,last_tool_at,last_tool_error,first_workspace_tool_at,destination_revision,run_timeout_ms,run_cap_monotonic_ms,run_cap_boot_id,run_cap_deadline_at,...rest})=>({...rest,...(run_timeout_ms==null?{}:{
       run_deadline_at:iso(Date.parse(rest.claimed_at)+run_timeout_ms),heartbeat_interval_ms:Math.max(1,Math.floor(this.claimLeaseMs(rest)/3))
-    }),...(run_cap_deadline_at?{run_cap_deadline_at}:{}),...(destination_revision?{destination_revision}:{}),lease_expires_at:this.leaseExpiresAt(claimRow),activity:Store.toolActivity(claimRow),...this.stopUnprovedView(claimRow)}))(claimRow);
+    }),...(run_cap_deadline_at?{run_cap_deadline_at}:{}),...(destination_revision?{destination_revision}:{}),lease_expires_at:this.leaseExpiresAt(claimRow),activity:Store.toolActivity(claimRow),...this.transportSessionEnd(rest.transport_session_id),...this.stopUnprovedView(claimRow)}))(claimRow);
     const report=this.db.prepare('SELECT * FROM reports WHERE request_id=?').get(id);
     if(report?.workspace_evidence) report.workspace_evidence=JSON.parse(report.workspace_evidence);
     if(report?.outcome===PROVIDER_REFUSAL) report.refusal_notice=reportedRefusalKind(report.summary,report.result)==='execution_risk'
@@ -5071,7 +5081,7 @@ export class Store {
         ?this.protocolClaimInTransaction(id,claimant,subject,capacity,preflight,worker,acquisitionId,leaseMs,ctx?{...ctx,requestedLeaseMs}:ctx,connectionId,runCap)
         :this.claimInTransaction(id,claimant,subject,capacity,preflight,worker,acquisitionId,leaseMs,connectionId,runTimeoutMs,batchMode,handoffStartMs,runCap);
     }));
-    if(claim?.session_lost) throw new Error(JSON.stringify({error:'worker_session_lost',message:`Assignment ${id} ended: its worker session was lost ${claim.session_lost.count} times without finishing, so the bridge closed it as failed and kept what the worker left behind. Nothing more is needed for ${id}; your other assignments are unaffected.`,request_id:id}));
+    if(claim?.lease_expired_repeatedly) throw new Error(JSON.stringify({error:'lease_expired_repeatedly',message:`Assignment ${id} ended: its claim lease expired ${claim.lease_expired_repeatedly.count} times without a finish, so the bridge closed it as failed and kept what the worker left behind. Nothing more is needed for ${id}; your other assignments are unaffected.`,request_id:id}));
     return nonterminalOutcome(id,{...claim,...this.heartbeatForHeldClaim(id,claim.claim_id,worker)});
   }
   claimInTransaction(id,claimant,subject='local-principal',capacity=1,preflight=null,worker='dot',acquisitionId=null,leaseMs=this.limits.leaseMs,connectionId=null,runTimeoutMs=null,batchMode=null,handoffStartMs=null,runCap=null) {
@@ -5143,20 +5153,20 @@ export class Store {
       this.lifecycle(id,'abandoned','system',why,old);
       this.recordFencedRecovery(old,why,`worker:${subject}`);
       this.laneFreed();
-      // The job's last allowed session was this one: end it as a failure instead of granting it again.
-      const lost=!unstarted&&!capped&&!this.hardDeadlineReached(old)?this.sessionLost(id):null;
+      // The job's last allowed lease expiry was this one: end it as a failure instead of granting it again.
+      const lost=!unstarted&&!capped&&!this.hardDeadlineReached(old)?this.repeatedExpiry(id):null;
       if(lost) {
-        this.failSessionLost(id,old,lost);
-        return {session_lost:{request_id:id,count:lost.count}};
+        this.failRepeatedExpiry(id,old,lost);
+        return {lease_expired_repeatedly:{request_id:id,count:lost.count}};
       }
     }
     this.requireOpenWorkerRunCap(runCap);
     const claimId=`claim_${randomUUID()}`;
     const claimedAt=this.stamp(), seen=this.db.prepare('SELECT COALESCE(max(sequence),0) n FROM owner_notes WHERE request_id=?').get(id).n;
     if(old) {
-      this.db.prepare("UPDATE claims SET claimant=?,claim_id=?,claimed_at=?,subject=?,last_claim_activity_at=?,last_seen_note_seq=?,last_progress_at=NULL,epoch=epoch+1,state='active',abandoned_at=NULL,abandon_reason=NULL,tool_calls=0,last_tool=NULL,last_tool_at=NULL,last_tool_error=NULL,first_workspace_tool_at=NULL,last_successful_work_at=NULL,lane_key=?,acquisition_id=?,lease_ms=?,connection_id=? WHERE request_id=?").run(claimant,claimId,claimedAt,subject,claimedAt,seen,laneKey,acquisitionId,leaseMs,connectionId??null,id);
+      this.db.prepare("UPDATE claims SET claimant=?,claim_id=?,claimed_at=?,subject=?,last_claim_activity_at=?,last_seen_note_seq=?,last_progress_at=NULL,epoch=epoch+1,state='active',abandoned_at=NULL,abandon_reason=NULL,tool_calls=0,last_tool=NULL,last_tool_at=NULL,last_tool_error=NULL,first_workspace_tool_at=NULL,last_successful_work_at=NULL,lane_key=?,acquisition_id=?,lease_ms=?,connection_id=?,transport_session_id=? WHERE request_id=?").run(claimant,claimId,claimedAt,subject,claimedAt,seen,laneKey,acquisitionId,leaseMs,connectionId??null,currentTransportSession(),id);
       this.rebindClaim(id,claimId);
-    } else this.db.prepare('INSERT INTO claims(request_id,claimant,claim_id,claimed_at,subject,last_claim_activity_at,last_seen_note_seq,worker,lane_key,lane_scope,acquisition_id,lease_ms,connection_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id,claimant,claimId,claimedAt,subject,claimedAt,seen,worker,laneKey,laneScope,acquisitionId,leaseMs,connectionId??null);
+    } else this.db.prepare('INSERT INTO claims(request_id,claimant,claim_id,claimed_at,subject,last_claim_activity_at,last_seen_note_seq,worker,lane_key,lane_scope,acquisition_id,lease_ms,connection_id,transport_session_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id,claimant,claimId,claimedAt,subject,claimedAt,seen,worker,laneKey,laneScope,acquisitionId,leaseMs,connectionId??null,currentTransportSession());
     this.recordNoteDeliveries(id,claimId,old?old.epoch+1:1);
     this.setClaimDeadlineInTransaction(id,leaseMs,runTimeoutMs,handoffStartMs,runCap);
     if(a.status==='queued') {
@@ -5209,7 +5219,7 @@ export class Store {
     const id=old.request_id, claimId=`claim_${randomUUID()}`, at=this.stamp(), epoch=old.epoch+1;
     if(!this.isProtocolJob(id))this.assertUnstartedClaimRoom(old.subject,old.worker,id);
     const seen=this.db.prepare('SELECT COALESCE(max(sequence),0) n FROM owner_notes WHERE request_id=?').get(id).n;
-    this.db.prepare("UPDATE claims SET claimant=?,claim_id=?,claimed_at=?,last_claim_activity_at=?,last_seen_note_seq=?,last_progress_at=NULL,epoch=?,tool_calls=0,last_tool=NULL,last_tool_at=NULL,last_tool_error=NULL,first_workspace_tool_at=NULL,last_successful_work_at=NULL,acquisition_id=?,lease_ms=?,connection_id=? WHERE request_id=?").run(claimant,claimId,at,at,seen,epoch,acquisitionId,leaseMs,connectionId??null,id);
+    this.db.prepare("UPDATE claims SET claimant=?,claim_id=?,claimed_at=?,last_claim_activity_at=?,last_seen_note_seq=?,last_progress_at=NULL,epoch=?,tool_calls=0,last_tool=NULL,last_tool_at=NULL,last_tool_error=NULL,first_workspace_tool_at=NULL,last_successful_work_at=NULL,acquisition_id=?,lease_ms=?,connection_id=?,transport_session_id=? WHERE request_id=?").run(claimant,claimId,at,at,seen,epoch,acquisitionId,leaseMs,connectionId??null,currentTransportSession(),id);
     this.recordNoteDeliveries(id,claimId,epoch);
     this.setClaimDeadlineInTransaction(id,leaseMs,runTimeoutMs,handoffStartMs,runCap);
     this.rebindClaim(id,claimId);
@@ -5290,11 +5300,11 @@ export class Store {
     this.lifecycle(id,'abandoned',actor,reason,old);
     this.db.prepare('DELETE FROM pending_handoff_starts WHERE request_id=? AND claim_id=? AND epoch=?').run(id,old.claim_id,old.epoch);
     if(expired&&!unstarted&&!capped) {
-      const lost=this.hardDeadlineReached(old)?null:this.sessionLost(id);
+      const lost=this.hardDeadlineReached(old)?null:this.repeatedExpiry(id);
       if(lost) {
-        this.failSessionLost(id,old,lost);
+        this.failRepeatedExpiry(id,old,lost);
         this.laneFreed();
-        return {request_id:id,status:'finished',failed:'worker_session_lost',abandoned:{claim_id:old.claim_id,epoch:old.epoch,claimant:old.claimant,subject:old.subject,abandoned_at:at,reason,actor}};
+        return {request_id:id,status:'finished',failed:'lease_expired_repeatedly',abandoned:{claim_id:old.claim_id,epoch:old.epoch,claimant:old.claimant,subject:old.subject,abandoned_at:at,reason,actor}};
       }
     }
     this.lifecycle(id,'queued',actor,'requeued',null);

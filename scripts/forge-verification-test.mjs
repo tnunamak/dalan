@@ -122,7 +122,7 @@ test('every not_run reason has a specific fix that names the job and repository'
     // src/delegated-result-fields.mjs plan and candidate reasons; src/workspace.mjs and src/server.mjs settle reasons.
     'owner_plan_invalid', 'owner_plan_empty', 'candidate_not_recorded', 'candidate_identity_not_recorded', 'required_checks_not_run', 'bridge_check_missing',
     'verification_interrupted', 'verification_interrupted_unconfirmed', 'verification_materialization_interrupted', 'verification_materialization_not_scheduled',
-    'verification_materialization_unavailable', 'verification_not_settled', 'verification_session_lost',
+    'verification_materialization_unavailable', 'verification_not_settled', 'verification_session_lost', 'verification_lease_expired_repeatedly',
     // Reasons this module adds.
     'bridge_verification_not_recorded', 'not_published', 'forge_ci_none', 'forge_ci_unreadable', 'no_change_to_check'];
   for (const reason of new Set(known)) {

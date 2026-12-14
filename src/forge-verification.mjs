@@ -102,7 +102,7 @@ const FIXES = {
   ...Object.fromEntries(['host_execution_not_admitted', 'verification_install_unsupported', 'verification_definition_changed', 'host_execution_input_mismatch',
     'host_immutable_snapshot_unavailable', 'host_stop_unverified', 'host_execution_unavailable', 'candidate_changed', 'required_checks_not_run',
     'bridge_check_missing', 'candidate_not_recorded', 'candidate_identity_not_recorded', 'verification_interrupted', 'verification_interrupted_unconfirmed',
-    'verification_materialization_interrupted', 'verification_materialization_not_scheduled', 'verification_materialization_unavailable', 'verification_not_settled', 'verification_session_lost'].map(reason => [reason, hostCouldNotRun(reason)])),
+    'verification_materialization_interrupted', 'verification_materialization_not_scheduled', 'verification_materialization_unavailable', 'verification_not_settled', 'verification_session_lost', 'verification_lease_expired_repeatedly'].map(reason => [reason, hostCouldNotRun(reason)])),
   not_published: [publish],
   forge_ci_none: ['The repository\'s CI ran no check on the published commit; add a workflow that runs on pull_request, or use owner host checks.', hostPlan],
   forge_ci_unreadable: ['Dalan could not read the forge\'s checks; check gh auth status --hostname github.com, then dalan get {id}.'],

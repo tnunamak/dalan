@@ -116,6 +116,7 @@ import { acceptsMcpEventStream } from './mcp-sse.mjs';
 import { decodeMcpRequestBody, sdkHttpExchange, writeSdkHttpExchange, workerHttpResult } from './mcp-sdk-http.mjs';
 import { sdkDiscovery } from './mcp-sdk-discovery.mjs';
 import { witnessRootFor } from './restore-witness.mjs';
+import { ISSUE_TRANSPORT_SESSIONS, endTransportSession, grantTransportSession, issueTransportSession, observeTransportSession } from './transport-sessions.mjs';
 
 export async function main({protocolServiceAdapters,loopbackOnly=false}={}) {
 if(typeof loopbackOnly!=='boolean')throw new Error('loopbackOnly must be boolean');
@@ -1154,7 +1155,7 @@ function sweepStaleLeases(options) {
   const idle=[],hard=[],capped=[],unstarted=[],silent=[],lost=[];
   for(const id of ids) {
     const claim=store.db.prepare('SELECT run_timeout_ms,claimed_at,lease_deadline_at,worker,abandon_reason FROM claims WHERE request_id=?').get(id);
-    if(store.db.prepare("SELECT 1 FROM reports WHERE request_id=? AND summary LIKE 'worker_session_lost:%'").get(id)) lost.push(id);
+    if(store.db.prepare("SELECT 1 FROM reports WHERE request_id=? AND (summary LIKE 'lease_expired_repeatedly:%' OR summary LIKE 'worker_session_lost:%')").get(id)) lost.push(id);
     const hardDeadline=claim?.run_timeout_ms!=null&&Date.parse(claim.lease_deadline_at)>=Date.parse(claim.claimed_at)+claim.run_timeout_ms;
     (claim?.abandon_reason==='run_cap_ended'?capped:claim&&store.handoffLapsed(id,claim.worker)?unstarted:hardDeadline?hard:claim?.abandon_reason?.startsWith('silent:')?silent:idle).push(id);
     phaseTrace.expired(id);
@@ -1162,19 +1163,19 @@ function sweepStaleLeases(options) {
   if(unstarted.length) log({kind:'handoff_start_expired',count:unstarted.length,request_ids:unstarted});
   if(idle.length) log({kind:'claims_lease_expired',count:idle.length,request_ids:idle});
   if(silent.length) log({kind:'claims_silent_expired',count:silent.length,request_ids:silent});
-  if(lost.length) log({kind:'claims_session_lost',count:lost.length,request_ids:lost});
+  if(lost.length) log({kind:'claims_lease_expired_repeatedly',count:lost.length,request_ids:lost});
   if(hard.length) log({kind:'claims_run_deadline_reached',count:hard.length,request_ids:hard});
   if(capped.length) log({kind:'claims_run_cap_ended',count:capped.length,request_ids:capped});
   return ids;
 }
-// A job the bridge ended as worker_session_lost gets what a worker's own finish gets: its waiter is told, its verification
+// A job the bridge ended as lease_expired_repeatedly gets what a worker's own finish gets: its waiter is told, its verification
 // obligation is settled as not run, and its checkout is removed. Called after the transaction that wrote the report commits.
-store.onSessionLost=(requestId,receiptId)=>{
+store.onRepeatedExpiry=(requestId,receiptId)=>{
   try {
     notifyAttachedWaiter(requestId);
-    store.transaction(()=>settleVerificationWithoutRun(store.db,requestId,receiptId,'verification_session_lost',store.stamp()));
+    store.transaction(()=>settleVerificationWithoutRun(store.db,requestId,receiptId,'verification_lease_expired_repeatedly',store.stamp()));
     cleanupFinishedWorkspace(requestId);
-  } catch(error) { log({kind:'session_lost_followup_failed',request_id:requestId,reason:error.message}); }
+  } catch(error) { log({kind:'lease_expired_repeatedly_followup_failed',request_id:requestId,reason:error.message}); }
 };
 // Wake on result: a finished job resumes the Claude Code session that asked for it, once its process has exited. The runner is
 // `dalan resume-run`; the owner's switch lives in wake.json and is read on every check; caps and permits live in the Store's W2 ledger.
@@ -2493,6 +2494,13 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
     outcome.state.worker=principal.worker;
     outcome.state.phase='body';
     const bytes=await readBodyBytes(req,outcome.state);
+    // MCP 2025-11-25 Session Management: a client ends its session with DELETE. Only a session this bridge issued to this
+    // principal can end; claims granted on it keep their state. Without the header DELETE stays unsupported, as before.
+    if(req.method==='DELETE'&&ISSUE_TRANSPORT_SESSIONS&&req.headers['mcp-session-id']) {
+      const ended=endTransportSession(store.db,req.headers['mcp-session-id'],principal,new Date(store.nowMs()));
+      log({kind:'transport_session_ended',worker:principal.worker,known:!!ended});
+      res.writeHead(ended?200:404); res.end(); return;
+    }
     if(req.method!=='POST') { res.writeHead(405,{allow:'POST'}); res.end(); return; }
     outcome.state.phase='parse';
     const body=decodeMcpRequestBody(bytes);
@@ -2502,6 +2510,17 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
     }
     let rpc; try { rpc=JSON.parse(body); } catch { return json(res,400,rpcError(null,-32700,'Parse error')); }
     if(!rpc||typeof rpc!=='object'||Array.isArray(rpc)||rpc.jsonrpc!=='2.0'||typeof rpc.method!=='string') return json(res,400,rpcError(rpc?.id??null,-32600,'Invalid Request'));
+    // v3 T10: observe the transport session. No header, an unknown id, or another principal's id is served as before
+    // and recorded as unknown (null). Only an id this bridge issued and its client then ended gets 404: MCP 2025-11-25
+    // Session Management says a terminated session's id MUST get 404, and the client then starts a new session.
+    const observedSession=ISSUE_TRANSPORT_SESSIONS?observeTransportSession(store.db,req.headers['mcp-session-id'],principal):null;
+    if(observedSession?.ended_at) return json(res,404,rpcError(rpc.id??null,-32001,'Session not found'));
+    let transportSession=observedSession?.session_id??null;
+    // initialize exists only in the revisions that define Mcp-Session-Id; 2026-07-28 workers use server/discover.
+    if(ISSUE_TRANSPORT_SESSIONS&&rpc.method==='initialize'&&Object.hasOwn(rpc,'id')) {
+      transportSession=issueTransportSession(store.db,principal,new Date(store.nowMs()));
+      res.setHeader('mcp-session-id',transportSession);
+    }
     outcome.identify(rpc);
     // Metadata only: bodies can carry webhook secrets and worker results.
     log({kind:'mcp_inbound',call_id:outcome.state.call_id,rpc_method:outcome.state.rpc_method,tool:outcome.state.tool,worker:principal.worker,ua:uaToken(req)});
@@ -2542,7 +2561,7 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
       dispatch:async message=>{
         if(tracksClaim)outcome.state.claim_boundary='dispatch';
         try {
-          const result=await dispatch(message,principal,clientGone.signal,outcome.state.call_id,offer=>res.once('finish',()=>{if(!sealing())phaseTrace.offered(offer);}),mark=>res.once('finish',()=>{try{if(!sealing())mark();}catch{ /* response already committed */ }}));
+          const result=await grantTransportSession.run(transportSession,()=>dispatch(message,principal,clientGone.signal,outcome.state.call_id,offer=>res.once('finish',()=>{if(!sealing())phaseTrace.offered(offer);}),mark=>res.once('finish',()=>{try{if(!sealing())mark();}catch{ /* response already committed */ }})));
           const frame={jsonrpc:'2.0',id:message.id,result:workerHttpResult(message,req.headers,result)};
           if(tracksClaim)outcome.state.claim_boundary='sdk_reply_pending';
           return frame;
