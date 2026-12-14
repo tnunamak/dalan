@@ -224,10 +224,10 @@ export function createLentTools({ store, lent, environments, source, claimSource
 
   // ---- the command handler -------------------------------------------------------------------------------------------------
   const paramNames = inputSchema => new Map(Object.entries(inputSchema.properties ?? {}).map(([k, v]) => [k, v]));
-  function validateConfig(config, { inputSchema }) {
-    const bad = message => { throw new RegistryError('invalid_tool', `command tool: ${message}`); };
+  const badCommandConfig = message => { throw new RegistryError('invalid_tool', `command tool: ${message}`); };
+  function validateCommandShape(config, { inputSchema }) {
+    const bad = badCommandConfig;
     const params = paramNames(inputSchema);
-    if (typeof config.attached_request !== 'string' || !/^[-\w]{8,128}$/.test(config.attached_request)) bad('only a requester can attach a command tool (owner-standing tools are not available yet)');
     if (config.environment !== undefined && (typeof config.environment !== 'string' || !ENV_NAME.test(config.environment))) bad('environment must be a name');
     if (config.wall_ms !== undefined && (!Number.isInteger(config.wall_ms) || config.wall_ms < 1000 || config.wall_ms > 24 * 3600_000)) bad('wall_ms must be 1000 to 86400000');
     if (config.requireIdempotencyKey !== undefined && config.requireIdempotencyKey !== true) bad('requireIdempotencyKey can only be true');
@@ -263,6 +263,18 @@ export function createLentTools({ store, lent, environments, source, claimSource
     }
     const resources = config.resources ?? [];
     if (!Array.isArray(resources) || resources.length > 4 || resources.some(x => typeof x !== 'string' || !RESOURCE_NAME.test(x))) bad('resources must be at most 4 names');
+  }
+
+  function validateConfig(config, tool) {
+    if (typeof config.attached_request !== 'string' || !/^[-\w]{8,128}$/.test(config.attached_request))
+      badCommandConfig('only a requester can attach a command tool (owner-standing tools are not available yet)');
+    validateCommandShape(config, tool);
+  }
+
+  function validateReadOnlyDeclaration(config, tool) {
+    if (Object.hasOwn(config, 'attached_request'))
+      badCommandConfig('omit attached_request on a non-executable owner declaration');
+    validateCommandShape(config, tool);
   }
 
   const toArg = value => typeof value === 'string' ? value : String(value);
@@ -310,6 +322,7 @@ export function createLentTools({ store, lent, environments, source, claimSource
       effectClass: 'write', scopedWrite: true, commandHandler: true,
       configKeys: ['environment', 'checkouts', 'argv', 'resources', 'wall_ms', 'requireIdempotencyKey', 'attached_request'],
       validateConfig,
+      validateReadOnlyDeclaration,
       prepareGrant({ scope }) {
         if (Object.keys(scope).sort().join() !== 'expires_at,request_id' || typeof scope.request_id !== 'string') throw new RegistryError('invalid_tool', 'attached tool grant needs request_id and expires_at');
         return { request_id: scope.request_id, expires_at: scope.expires_at };
