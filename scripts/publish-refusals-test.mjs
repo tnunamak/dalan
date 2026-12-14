@@ -171,6 +171,11 @@ try {
     fs.chmodSync(dir, 0o700); fs.chmodSync(path.join(dir, 'hosts.yml'), 0o644);
     await returned(makeRow('refuse_publisher_4', regular), regular, 'publisher_credential_missing');
     fs.chmodSync(path.join(dir, 'hosts.yml'), 0o600);
+    // gh login without --insecure-storage keeps the token in the system keyring, outside the folder lent commands cannot read.
+    const hosts = fs.readFileSync(path.join(dir, 'hosts.yml'));
+    fs.writeFileSync(path.join(dir, 'hosts.yml'), 'github.com:\n    user: fixture\n    git_protocol: https\n', { mode: 0o600 });
+    await returned(makeRow('refuse_publisher_6', regular), regular, 'publisher_credential_missing');
+    fs.writeFileSync(path.join(dir, 'hosts.yml'), hosts, { mode: 0o600 });
     installFixturePublisher(grantFile, ['example-owner/other-repo']);
     await returned(makeRow('refuse_publisher_5', regular), regular, 'publisher_credential_scope');
     fs.writeFileSync(attestation, kept, { mode: 0o600 });
@@ -203,7 +208,7 @@ try {
     fs.mkdirSync(home);
     fs.writeFileSync(path.join(home, '.gitconfig'), '[url "git@github.com:"]\n\tinsteadOf = https://github.com/\n[credential]\n\thelper = store\n');
     const fakeGh = path.join(root, 'fake-gh');
-    executable(fakeGh, `require('node:fs').appendFileSync(${JSON.stringify(helperLog)},JSON.stringify([process.argv.slice(2),process.env.GH_CONFIG_DIR])+'\\n');if(process.argv[4]==='get')console.log('username=x-access-token\\npassword=publisher-fixture');`);
+    executable(fakeGh, `require('node:fs').appendFileSync(${JSON.stringify(helperLog)},JSON.stringify([process.argv.slice(2),process.env.GH_CONFIG_DIR])+'\\n');if(process.argv[4]==='get'&&!require('node:fs').readFileSync(0,'utf8').includes('nothing-here'))console.log('username=x-access-token\\npassword=publisher-fixture');`);
     const credential = readPublisherCredential(grantFile);
     const env = publisherGitEnv(credential, { ...process.env, HOME: home, GH_TOKEN: 'shared-login-fixture' }, fakeGh);
     const realGit = (args, options = {}) => spawnSync('git', args, { encoding: 'utf8', env, ...options });
@@ -219,6 +224,13 @@ try {
     const helpers = fs.readFileSync(helperLog, 'utf8').trim().split('\n').map(line => JSON.parse(line));
     assert.deepEqual(helpers.map(([args, dir]) => [args.slice(0, 2).join(' '), dir]), [['auth git-credential', credential.dir]], 'only the publisher gh is asked, with the publisher folder');
     assert.doesNotMatch(filled.stdout, /shared-login/, 'the checkout\'s own helper was never asked');
+    // When the publisher gh has nothing to give, git does not fall back to an askpass program the checkout names.
+    const askLog = path.join(root, 'askpass.log'), askpass = path.join(root, 'askpass');
+    executable(askpass, `require('node:fs').appendFileSync(${JSON.stringify(askLog)},'asked\\n');console.log('shared-login');`);
+    assert.equal(spawnSync('git', ['-C', clone, 'config', 'core.askPass', askpass]).status, 0);
+    const unfilled = realGit(['-C', clone, 'credential', 'fill'], { input: 'protocol=https\nhost=nothing-here.example\n\n' });
+    assert.notEqual(unfilled.status, 0, 'no publisher credential here means no credential at all');
+    assert.equal(fs.existsSync(askLog), false, 'the checkout\'s askpass program was never run');
   }
   console.log('publish refusals: ok');
 } finally { fs.rmSync(root, { recursive: true, force: true }); }

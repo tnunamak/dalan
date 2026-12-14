@@ -22,13 +22,15 @@ export const publisherAttestationFile = grantFile => path.join(path.dirname(gran
 const ownerOnly = (stat, mode) => typeof process.getuid === 'function' && stat.uid === process.getuid() && (stat.mode & 0o777) === mode;
 
 // Returns {dir, attestation, covers(repo)}, or null when the credential is not installed in single custody: the folder must be a
-// real owner-only directory (0700) holding an owner-only hosts.yml (0600), and the attestation must be valid. Null never falls back.
+// real owner-only directory (0700) holding an owner-only hosts.yml (0600) that itself holds the token (gh can otherwise keep it in the
+// system keyring, outside the folder that lent commands cannot read), and the attestation must be valid. Null never falls back.
 export function readPublisherCredential(grantFile) {
   if (typeof grantFile !== 'string' || !path.isAbsolute(grantFile)) return null;
   const dir = publisherCredentialDir(grantFile);
   try {
     const folder = fs.lstatSync(dir), hosts = fs.lstatSync(path.join(dir, 'hosts.yml'));
-    if (!folder.isDirectory() || !ownerOnly(folder, 0o700) || !hosts.isFile() || !ownerOnly(hosts, 0o600)) return null;
+    if (!folder.isDirectory() || !ownerOnly(folder, 0o700) || !hosts.isFile() || !ownerOnly(hosts, 0o600) || hosts.size > 64 * 1024) return null;
+    if (!/^\s+oauth_token:[ \t]*\S/m.test(fs.readFileSync(path.join(dir, 'hosts.yml'), 'utf8'))) return null;
     const file = publisherAttestationFile(grantFile), stat = fs.lstatSync(file);
     if (!stat.isFile() || !ownerOnly(stat, 0o600) || stat.size > 16 * 1024) return null;
     const attestation = JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -51,10 +53,10 @@ const clean = base => Object.fromEntries(Object.entries(base).filter(([key]) => 
 export const publisherGhEnv = (credential, base = process.env) => ({ ...clean(base), GH_CONFIG_DIR: credential.dir, GH_HOST: 'github.com', GH_PROMPT_DISABLED: '1' });
 
 // git reaches GitHub only over HTTPS with the publisher login: no global or system config (so no url.insteadOf to ssh), every other
-// credential helper reset, ssh disabled outright, and gh (reading the publisher folder) as the one helper.
+// credential helper reset, ssh disabled outright, no askpass program from the checkout, and gh (reading the publisher folder) as the one helper.
 export function publisherGitEnv(credential, base = process.env, gh = base.DALAN_GH || 'gh') {
   const quoted = "'" + String(gh).replaceAll("'", "'\\''") + "'";
-  const config = [['credential.helper', ''], ['credential.helper', '!' + quoted + ' auth git-credential'], ['protocol.ssh.allow', 'never']];
+  const config = [['credential.helper', ''], ['credential.helper', '!' + quoted + ' auth git-credential'], ['protocol.ssh.allow', 'never'], ['core.askPass', '']];
   return { ...publisherGhEnv(credential, base), GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0', GIT_SSH_COMMAND: 'false',
     GIT_CONFIG_COUNT: String(config.length), ...Object.fromEntries(config.flatMap(([key, value], i) => [[`GIT_CONFIG_KEY_${i}`, key], [`GIT_CONFIG_VALUE_${i}`, value]])) };
 }

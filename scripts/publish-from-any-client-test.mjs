@@ -79,7 +79,7 @@ try {
   await reject(publish('anyclient_ghmissing'), 'gh_missing', 'https://cli.github.com', 'gh auth login');
   process.env.DALAN_GH = realGh;
   fs.writeFileSync(path.join(root, 'signed-out'), '');
-  await reject(publish('anyclient_signedout'), 'gh_not_signed_in', 'not logged into any GitHub hosts', 'gh auth login --with-token');
+  await reject(publish('anyclient_signedout'), 'gh_not_signed_in', 'not logged into any GitHub hosts', 'gh auth login --insecure-storage --with-token');
   fs.unlinkSync(path.join(root, 'signed-out'));
 
   // No matching push URL: name the repo and the remotes, and give the exact command.
