@@ -7,7 +7,7 @@ Use this when you want one bounded job done and you will stay to read its answer
 Queue the job:
 
 ```sh
-dalan submit --worker WORKER --execution none --deliver none --brief "Explain what a database index does. Do not read files, run commands or call external services." --json
+dalan submit --worker WORKER --execution none --consumer owner-digest --brief "Explain what a database index does. Do not read files, run commands or call external services." --json
 ```
 
 `submit` prints the `request_id` (with `--json`) and queues the job. Queuing does not start the worker. If your worker is a hosted agent that acts only when messaged, tell it in its own chat:

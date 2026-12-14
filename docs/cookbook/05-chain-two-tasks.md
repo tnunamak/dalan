@@ -7,8 +7,8 @@ Use this when the next job depends on what the previous job found: a survey befo
 Submit the first job ([the first recipe](01-delegate-and-wait.md)), then submit the second at once, naming the first:
 
 ```sh
-dalan submit --worker WORKER --execution none --deliver none --file first-job.json --json
-dalan submit --worker WORKER --execution none --deliver none --after FIRST_REQUEST_ID --pass-result --file second-job.json --json
+dalan submit --worker WORKER --execution none --consumer owner-digest --file first-job.json --json
+dalan submit --worker WORKER --execution none --consumer owner-digest --after FIRST_REQUEST_ID --pass-result --file second-job.json --json
 ```
 
 From an MCP agent, call `dalan_submit` for the first job, then again for the second with `after` set to the first request ID and `pass_result` set to `true`.
@@ -36,7 +36,7 @@ When you want to submit the second job yourself after reading the first report, 
 
 ```sh
 dalan get FIRST_REQUEST_ID --json
-dalan submit --worker WORKER --execution none --deliver none --follows FIRST_REQUEST_ID --file second-job.json --json
+dalan submit --worker WORKER --execution none --consumer owner-digest --follows FIRST_REQUEST_ID --file second-job.json --json
 ```
 
 `--follows` refuses a predecessor that is not finished. It records the link and copies nothing: put what the second job needs into its brief yourself. It cannot be combined with routing (`--eligible`, `--policy`) or with `--revises`.
@@ -78,7 +78,7 @@ Give `second-job.json` a fresh, stable `request_id` and include only the context
 Only once the result is useful, the needed input is available, and the follow-up is authorized, submit the new job. This example is a read-only follow-up; `second-job.json` declares `"execution_scope": "read-only"`:
 
 ```sh
-dalan submit --worker WORKER --execution none --deliver none --follows "$first_id" --file second-job.json --json
+dalan submit --worker WORKER --execution none --consumer owner-digest --follows "$first_id" --file second-job.json --json
 ```
 
 `--follows` requires a finished predecessor from this bridge home and cannot be combined with `--eligible`, `--policy`, or `--revises`. The link records the history; it does not copy a result, widen permissions, record acceptance, or apply changes.
