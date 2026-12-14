@@ -7,6 +7,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { isIP } from 'node:net';
 import { defaultPath } from './paths.mjs';
+import { matchesStoredServiceHome, serviceHomeDirectoryDigest } from './service-home-binding.mjs';
 import { installPlanBindingMatches, installPlanFields, serviceInstallPlanDigest } from './service-plan-binding.mjs';
 import { adminSocketPath } from './admin-socket.mjs';
 import { redactSinkText } from './redaction.mjs';
@@ -305,6 +306,10 @@ function checkHomeScope(home, configDir, o, workers) {
   if (hasReceipt) {
     const existing = readReceipt(home, receiptFile);
     if (!existing) fail(`service receipt changed during install preflight: ${receiptFile}`);
+    const homeBinding = serviceHomeDirectoryDigest(home, configDir);
+    if (!homeBinding || !matchesStoredServiceHome(existing, homeBinding)) {
+      fail('this is no longer the inspected service home; refusing to change its install record');
+    }
     if (!installPlanBindingMatches(existing)) fail('the service receipt no longer matches the inspected install plan; refusing to change it');
     const wanted = installReceipt(home, configDir, o, workers);
     for (const field of installPlanFields) {
@@ -312,7 +317,7 @@ function checkHomeScope(home, configDir, o, workers) {
     }
     if (rootEntries.includes('.tmp')) validateWorkspaceRuntime(home);
     if (rootEntries.includes('.local')) assertRealDirectoryPath(defaultPath(home, '.local/share/dot-bridge'));
-    return { receiptFile, hasReceipt, receipt: existing };
+    return { receiptFile, hasReceipt, receipt: existing, homeBinding };
   }
   if (rootEntries.includes('.local') || rootEntries.includes('.tmp') || rootEntries.includes('resource-url')) fail(`${home} already contains bridge data; use a fresh home or one created by dalan service migrate-workers`);
   // A crash between staging and publishing a receipt leaves service-install.json.<hex>.tmp; it is ours and never adopted.
@@ -596,26 +601,33 @@ async function installServiceLocked(o, seams) {
   const prepared = installReceipt(o.home, configDir, o, profile.workers);
   const planDigest = serviceInstallPlanDigest(prepared);
   if (!planDigest) fail('could not bind the inspected service install plan');
+  fs.mkdirSync(configDir, { recursive: true, mode: 0o700 });
+  const homeBinding = serviceHomeDirectoryDigest(o.home, configDir);
+  const changedHome = () => fail('this is no longer the inspected service home; refusing to confirm setup');
+  if (!homeBinding || (homeScope.homeBinding !== undefined && homeScope.homeBinding !== homeBinding)) changedHome();
+  let requireRecordedHome = previous?.install_home_sha256 !== undefined;
   let requireRecordedPlan = previous?.install_plan_sha256 !== undefined;
   const checkedReceipt = () => {
+    if (serviceHomeDirectoryDigest(o.home, configDir) !== homeBinding) changedHome();
     const row = readReceipt(o.home, receiptFile);
+    if (row && (!matchesStoredServiceHome(row, homeBinding) ||
+        (requireRecordedHome && row.install_home_sha256 !== homeBinding))) changedHome();
     if (!row || !installPlanBindingMatches(row) || serviceInstallPlanDigest(row) !== planDigest ||
       (requireRecordedPlan && row.install_plan_sha256 !== planDigest)) {
       fail('the service receipt no longer matches the inspected install plan; refusing to confirm setup');
     }
     return row;
   };
-  fs.mkdirSync(configDir, { recursive: true, mode: 0o700 });
   if (!homeScope.hasReceipt) {
-    writeServiceReceipt(receiptFile, `${JSON.stringify({ ...prepared, install_plan_sha256: planDigest, repo, node, unit_dir: unitDir, auto_update: autoUpdate, platform, route: o.route ?? saved?.routeName ?? null, gozar_home: routeHome, route_custody: custody, ...(allocated ? { route_handle: allocated } : {}) }, null, 2)}\n`, true);
-    requireRecordedPlan = true;
+    writeServiceReceipt(receiptFile, `${JSON.stringify({ ...prepared, install_home_sha256: homeBinding, install_plan_sha256: planDigest, repo, node, unit_dir: unitDir, auto_update: autoUpdate, platform, route: o.route ?? saved?.routeName ?? null, gozar_home: routeHome, route_custody: custody, ...(allocated ? { route_handle: allocated } : {}) }, null, 2)}\n`, true);
+    requireRecordedPlan = requireRecordedHome = true;
   }
   if (!hasCurrent) fs.symlinkSync(repo, current);
   const homeFiles = prepareHome(o, profile);
   if (needsEnrollmentRestart) {
     const prior = checkedReceipt();
-    writeServiceReceipt(receiptFile, `${JSON.stringify({ ...prior, repo: prior.repo ?? repo, node, unit_dir: unitDir, auto_update: autoUpdate, install_plan_sha256: planDigest, install_phase: 'prepared', enrollment_pending: true }, null, 2)}\n`);
-    requireRecordedPlan = true;
+    writeServiceReceipt(receiptFile, `${JSON.stringify({ ...prior, repo: prior.repo ?? repo, node, unit_dir: unitDir, auto_update: autoUpdate, install_home_sha256: homeBinding, install_plan_sha256: planDigest, install_phase: 'prepared', enrollment_pending: true }, null, 2)}\n`);
+    requireRecordedPlan = requireRecordedHome = true;
   }
   if (replaceLegacyUnit) {
     const file = path.join(unitDir, `${name}.service`), mode = fs.statSync(file).mode & 0o777;
@@ -666,7 +678,8 @@ async function installServiceLocked(o, seams) {
   writeAtomic(homeFiles.resourceFile, `${routeReply.published}/${homeFiles.secret}/mcp\n`);
   // Record the milestone only after the existing install finished publishing
   // its local connector file. This receipt does not assert current readiness.
-  if (installed.install_phase !== 'completed' || installed.enrollment_pending === true || !requireRecordedPlan) {
+  if (installed.install_phase !== 'completed' || installed.enrollment_pending === true || !requireRecordedPlan || !requireRecordedHome) {
+    installed.install_home_sha256 = homeBinding;
     installed.install_plan_sha256 = planDigest;
     installed.install_phase = 'completed';
     delete installed.enrollment_pending;

@@ -451,6 +451,26 @@ try {
       assert.equal(fs.existsSync(path.join(home, 'resource-url')), false);
       assert.equal(readServiceReadiness(home).installation, 'unknown');
     }
+    // The fake supervisor keeps the receipt bytes but replaces their directory.
+    // Reusing the same pathname is not continuation of the same preparation.
+    {
+      const box = seamsFor('home-binding', 'linux'), home = options(box).home;
+      let observedFile, original;
+      await assert.rejects(installService(options(box), { ...box.seams, waitForSocket: async () => {
+        const config = defaultPath(home, '.config/dot-bridge');
+        observedFile = path.join(config, 'service-install.json');
+        original = fs.readFileSync(observedFile);
+        fs.renameSync(config, config + '-fixture-old');
+        fs.mkdirSync(config, { mode: 0o700 });
+        fs.writeFileSync(observedFile, original, { mode: 0o600 });
+        return true;
+      } }), /no longer the inspected service home/, 'InstallDoesNotContinueInReplacedServiceHome');
+      assert.deepEqual(fs.readFileSync(observedFile), original, 'the unchanged receipt is not rewritten');
+      assert.equal(JSON.parse(original.toString('utf8')).install_phase, 'prepared');
+      assert.equal(fs.existsSync(path.join(home, 'resource-url')), false);
+      assert.equal(readServiceReadiness(home).installation, 'unknown');
+      assert.equal(readServiceReadiness(home).reason, 'installer-home-binding-mismatch');
+    }
     // A failure after the allocation keeps the route's handle in the receipt, so `dalan service uninstall` releases it.
     {
       const box = seamsFor('late', 'linux'), home = options(box).home;
@@ -460,6 +480,7 @@ try {
       const kept = JSON.parse(fs.readFileSync(path.join(defaultPath(home, '.config/dot-bridge'), 'service-install.json'), 'utf8'));
       assert.deepEqual(kept.route_handle, pin.view.handle, 'the receipt holds the handle of the allocated route');
       assert.match(kept.install_plan_sha256, /^[0-9a-f]{64}$/, 'the prepared receipt binds the original setup plan');
+      assert.match(kept.install_home_sha256, /^[0-9a-f]{64}$/, 'the prepared receipt binds the actual local directories');
       assert.equal(kept.install_phase, 'prepared', 'an interrupted install must not publish a completion milestone');
       assert.equal(readServiceReadiness(home).installation, 'prepared');
       const resumed = await installService(options(box), box.seams);
@@ -467,6 +488,7 @@ try {
       const complete = JSON.parse(fs.readFileSync(path.join(defaultPath(home, '.config/dot-bridge'), 'service-install.json'), 'utf8'));
       assert.equal(complete.install_phase, 'completed', 'successful retry records completion after the original preparation');
       assert.equal(complete.install_plan_sha256, kept.install_plan_sha256, 'retry preserves the exact prepared plan binding');
+      assert.equal(complete.install_home_sha256, kept.install_home_sha256, 'retry keeps the same owned directories');
       assert.deepEqual(complete.route_handle, pin.view.handle, 'recovery retains the single original route record');
       const observation = readServiceReadiness(home);
       assert.equal(observation.installation, 'completed');

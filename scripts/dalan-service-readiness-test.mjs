@@ -113,6 +113,24 @@ test('DoctorRejectsStaleInstallPlanBinding', t => {
   }
 });
 
+test('DoctorDoesNotTreatCopiedInstallHomeAsSame', t => {
+  const home = makeHome(t);
+  const base = { ...record(home), install_phase: 'completed' };
+  const file = receipt(home, base);
+  const config = path.dirname(file);
+  const a = fs.lstatSync(home, { bigint: true }), b = fs.lstatSync(config, { bigint: true });
+  const observed = ['dalan-install-home-v1', home, config, a.uid, a.dev, a.ino, b.dev, b.ino].map(String);
+  const bound = { ...base, install_home_sha256: createHash('sha256').update(JSON.stringify(observed)).digest('hex') };
+  receipt(home, bound);
+  assert.deepEqual(json(home), report('completed', 'installer-install-completed'));
+  const sameBytes = fs.readFileSync(file);
+  fs.renameSync(config, config + '-fixture-old');
+  fs.mkdirSync(config, { mode: 0o700 });
+  fs.writeFileSync(file, sameBytes, { mode: 0o600 });
+  assert.deepEqual(fs.readFileSync(file), sameBytes);
+  assert.deepEqual(json(home), report('unknown', 'installer-home-binding-mismatch'));
+});
+
 test('DoctorReadinessKeepsMissingAndUntrustedMetadataUnknown', t => {
   const home = makeHome(t);
   assert.deepEqual(json(home, ''), report('unknown', 'no-bridge-home'));

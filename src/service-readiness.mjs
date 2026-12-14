@@ -3,6 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { defaultPath } from './paths.mjs';
+import { matchesStoredServiceHome, serviceHomeDirectoryDigest } from './service-home-binding.mjs';
 import { installPlanBindingMatches } from './service-plan-binding.mjs';
 
 const maxReceiptBytes = 64 * 1024;
@@ -48,6 +49,8 @@ export function readServiceReadiness(home) {
     if (receipt?.schema_version !== 1 || receipt.home !== home || typeof receipt.unit !== 'string' ||
         !receipt.unit || (receipt.enrollment_pending !== undefined && typeof receipt.enrollment_pending !== 'boolean') ||
         (receipt.install_phase !== undefined && !['prepared', 'completed'].includes(receipt.install_phase))) return unusable();
+    if (Object.hasOwn(receipt, 'install_home_sha256') &&
+        !matchesStoredServiceHome(receipt, serviceHomeDirectoryDigest(home, parent))) return unknown('installer-home-binding-mismatch');
     if (!installPlanBindingMatches(receipt)) return unknown('installer-plan-binding-mismatch');
     if (receipt.enrollment_pending) return report('enrollment-pending', 'installer-enrollment-pending');
     if (receipt.install_phase === 'prepared') return report('prepared', 'installer-install-prepared');
@@ -66,6 +69,7 @@ export function formatServiceReadiness(result) {
     'installer-record-missing': 'No install record was found in the selected bridge home.',
     'installer-record-unusable': 'The install record is invalid, unreadable, or not a private file for this bridge home.',
     'installer-enrollment-pending': 'The install record says enrollment is pending.',
+    'installer-home-binding-mismatch': 'The install record belongs to a different local home or configuration directory.',
     'installer-plan-binding-mismatch': 'The install record no longer matches its recorded setup plan.',
     'installer-install-prepared': 'Service setup was prepared, but the installer has not recorded completion.',
     'installer-install-completed': 'The installer recorded successful setup for this bridge home.',
