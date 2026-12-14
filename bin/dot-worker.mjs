@@ -1285,34 +1285,6 @@ async function main() {
       }
       break;
     }
-<<<<<<< HEAD
-=======
-    case 'steward': {
-      const {stewardCommand}=await import('../src/steward-cli.mjs');
-      const outcome=await stewardCommand(args,{home,root,receipts,request,receiptFor:receipt,
-        downloadBytes:async(artifactId,ownerHeaders)=>{
-          const temp=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-download-')), file=path.join(temp,'patch.diff');
-          try { await download(artifactId,file,ownerHeaders); return fs.readFileSync(file); }
-          finally { fs.rmSync(temp,{recursive:true,force:true}); }
-        },
-        // The steward submits through this same command, so a job it sends has the receipt any other job has.
-        submitFile:async(payload,worker,execution)=>{
-          const temp=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-steward-')), file=path.join(temp,'job.json');
-          try {
-            fs.writeFileSync(file,payload,{mode:0o600});
-            const {spawn}=await import('node:child_process');
-            await new Promise((resolve,reject)=>{
-              const child=spawn(process.execPath,[process.argv[1],'submit','--file',file,'--worker',worker,'--execution',execution,'--deliver','none','--consumer','steward','--json'],{stdio:['ignore','ignore','pipe']});
-              let stderr=''; child.stderr.on('data',chunk=>{ if(stderr.length<4000) stderr+=chunk; });
-              child.on('error',reject);
-              child.on('close',code=>code===0?resolve():reject(new Error(`submit failed (exit ${code}): ${stderr.trim().split('\n').filter(Boolean).slice(-2).join(' ')}`)));
-            });
-          } finally { fs.rmSync(temp,{recursive:true,force:true}); }
-        }});
-      result=outcome.result; plainOutput=outcome.plain; process.exitCode=outcome.exitCode;
-      break;
-    }
->>>>>>> 149412a2 (Make the command line and requester tools say who reads the result)
     case 'apply': {
       const id=refuseUnknownOptions('apply',{flags:['--json','--release'],values:['--dir'],requestId:true,strictPositionals:true,validateValue:(_flag,value)=>{
         if(!value||value.startsWith('--')) throw new Error('--dir requires a path');

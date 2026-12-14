@@ -95,7 +95,7 @@ test('the CLI names the consumer from the agent session, a thread, or an explici
   } finally { await b.close(); }
 });
 
-test('reads send the names they speak as, and the steward and the spawned steward submit name themselves', async () => {
+test('reads send the names they speak as', async () => {
   const home = fresh('reads'), b = await standIn(home);
   try {
     const id = `req_${randomUUID()}`, file = path.join(fresh('jobfile'), 'job.json');
@@ -113,7 +113,6 @@ test('reads send the names they speak as, and the steward and the spawned stewar
 test('every internal submit path names a consumer', () => {
   const read = file => fs.readFileSync(path.join(repo, file), 'utf8');
   const has = (file, pattern, why) => assert.match(read(file), pattern, `${file}: ${why}`);
-  has('bin/dot-worker.mjs', /'--deliver','none','--consumer','steward'/, 'the steward\'s spawned submit (fix and merge jobs)');
   has('bin/dot-worker.mjs', /\.\.\.\(consumer\?\{consumer\}:\{\}\)/, 'the CLI submit body carries the consumer it derived');
   has('bin/dot-worker.mjs', /if\(!consumer&&!dryRun\) throw consumerRequiredError\(\)/, 'the CLI refuses an unnamed consumer');
   has('src/mcp-stdio.mjs', /consumer:workConsumer\(args,handle\)/, 'continuing work offers, follow-ups and corrections');
@@ -238,19 +237,7 @@ test('a read-only result its consumer took in is accepted by policy, bound to th
   assert.equal(store.db.prepare('SELECT count(*) n FROM decisions WHERE request_id=?').get(decided).n, 1);
 });
 
-test('steward decisions are stamped policy', async () => {
-  const { createStewardOps } = await import('../src/steward-cli.mjs');
-  const calls = [];
-  const ops = createStewardOps({ home: tmp, root: tmp, receipts: tmp, receiptFor: () => ({ token: 't' }), request: async (route, method, payload) => { calls.push({ route, method, payload }); return {}; } }, { policy: { repos: {} } });
-  await ops.decide('req_steward_0001', 'applied', 'merged');
-  assert.equal(calls[0].route, '/decide');
-  assert.equal(calls[0].payload.actor_kind, 'policy');
-  await ops.getJob('req_steward_0001');
-  const get = new URL('http://x' + calls[1].route);
-  assert.equal(get.searchParams.get('reader'), 'steward');
-  assert.equal(get.searchParams.get('receive'), 'steward-pass');
-  assert.equal(get.searchParams.get('peek'), '1');
-  // And through the Store: the decision carries the kind it was sent with.
+test('a policy decision keeps the actor kind it was sent with', () => {
   const { store, submit, finish } = makeStore('store-steward');
   const id = submit('req_stew_000000001', 'steward'); finish(id);
   assert.equal(store.decide(id, 'applied', { via: 'cli', actor_kind: 'policy' }).actor_kind, 'policy');

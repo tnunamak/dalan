@@ -266,7 +266,7 @@ try {
   assert.match((await adapter.mcp('W2','claim',{request_id:approvedPayload.request_id,claimant:'beta',acquisition_id:'drift'})).error,/not found/);
   assert.ok((await adapter.mcp('W1','claim',{request_id:approvedPayload.request_id,claimant:'alpha',acquisition_id:'approved'})).value);
   output=await cli('cancel',approvedPayload.request_id,'--json');assert.equal(output.code,0,output.stderr);
-  r=await adapter.admin('POST','/submit',{...body,assignment:{...assignment('req_bad_policy_schema'),schema_version:2}});assert.match(r.error,/schema_version 2 is not supported/);
+  r=await adapter.admin('POST','/submit',{...body,assignment:{...assignment('req_bad_policy_schema'),schema_version:3}});assert.match(r.error,/schema_version 3 is not supported/);
   r=await adapter.admin('POST','/submit',{...body,assignment:{...assignment('req_bad_policy_scope'),execution_scope:'implementation'}});assert.match(r.error,/read-only/);
   r=await adapter.admin('POST','/submit',{...body,assignment:assignment('req_bad_policy_host'),execution:'host'});assert.match(r.error,/none or worker/);
   const deniedPayload={...assignment('req_denied_policy_repo'),inputs:[{github_repo:'acme/denied',base_sha:'a'.repeat(40)}],scope_paths:['README.md']};fs.writeFileSync(jobFile,JSON.stringify(deniedPayload));
