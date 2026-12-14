@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
 import { createDestinations, parseDelivery } from '../src/destinations/index.mjs';
+import { createW2Effects, migrateW2Effects, w2Gates } from '../src/w2-effects.mjs';
+import { migrateW2Installation } from '../src/w2-installation.mjs';
+import { migrateW2OwnerPolicy } from '../src/w2-owner-policy.mjs';
 
 const route='resume:fixture:session-100';
 const started={attempt_id:'attempt-100'};
@@ -9,7 +13,16 @@ const home='/fixture/bridge-home';
 const command=['/fixture/never-start','{session_id}','{prompt}','{effect_id}'];
 const offeredAt=1000;
 const recordedParent=JSON.stringify({harness:'fixture',session_id:'session-100',bridge_home:home,offered_at:offeredAt});
-function fixture({config={fixture:command},result={state:'delivered'},target,question,ledger=true,loseAck=false}={}) {
+// The wake reserves on the Store's one effect ledger (v3:356). Open gates stand in for the owner policy and installation, which
+// have their own tests; `gates:w2Gates` uses the real ones.
+function effectLedger(gates={check:()=>null}) {
+  const db=new DatabaseSync(':memory:');
+  migrateW2Effects(db); migrateW2OwnerPolicy(db); migrateW2Installation(db);
+  const w2Effects=createW2Effects({db,clock:()=>offeredAt,rootOf:id=>id,readyOf:()=>offeredAt,gates});
+  const transaction=fn=>{ db.exec('BEGIN IMMEDIATE'); try { const out=fn(); db.exec('COMMIT'); return out; } catch(e) { db.exec('ROLLBACK'); throw e; } };
+  return {db,w2Effects,transaction};
+}
+function fixture({config={fixture:command},result={state:'delivered'},target,question,ledger=true,loseAck=false,effects=effectLedger()}={}) {
   const calls=[], held=new Map(), quieted=[], retired=[], released=[], entries=new Set();
   const row={request_id:terminal.request_id,status:'finished',delivery_mode:'resume',thread_id:'fixture:session-100',
     environment_id:null,target_worker:'fixture-worker',parent_generation:recordedParent,
@@ -23,6 +36,7 @@ function fixture({config={fixture:command},result={state:'delivered'},target,que
     heldDeliveries:()=>[...held.values()],
     retireHeld:(id,reason,opts)=>{retired.push([id,reason,opts]);held.delete(id);},
     releaseHeld:id=>{released.push(id);return held.delete(id);},
+    ...(effects?{w2Effects:effects.w2Effects,transaction:effects.transaction}:{}),
   };
   const ackLedger=ledger?{
     key:(id,prompt,binding)=>JSON.stringify([id,prompt,binding]),has:key=>entries.has(key),record:key=>{
@@ -170,4 +184,19 @@ test('an explicit resume address is required and prior destinations still parse'
     assert.throws(()=>parseDelivery(value),/invalid delivery/);
   }
   assert.equal(parseDelivery(route).address,'fixture:session-100');
+});
+
+test('with no sealed owner policy the real gates hold the wake in the inbox, and no harness starts',async()=>{
+  const f=fixture({effects:effectLedger(w2Gates)}), dest=await f.current();
+  const out=await dest.send(f.item,{started});
+  // No owner policy is sealed, so the gate holds before any installation check (v3:360: default zero without consent).
+  assert.deepEqual([out.state,out.reason],['suppressed','inbox_only:policy_missing']);
+  assert.equal(f.calls.length,0);
+});
+
+test('without the effect ledger no wake starts',async()=>{
+  const f=fixture({effects:null}), dest=await f.current();
+  const out=await dest.send(f.item,{started});
+  assert.deepEqual([out.state,out.reason],['suppressed','inbox_only:ledger_unavailable']);
+  assert.equal(f.calls.length,0);
 });
