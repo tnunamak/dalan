@@ -30,7 +30,7 @@ test('real CLI HTTP wrapper sees one committed effect and an aborted reply, reta
     return req;
   }};
   const {request,humanError}=runInNewContext(source.slice(start,end)+human+';({request,humanError})',{
-    http:fake,Buffer,socket:'/inert',adminSocketPathError:()=>null,adminRequestContext,requesterTransportFields,
+    http:fake,Buffer,socket:'/inert',supportMode:false,adminSocketPathError:()=>null,adminRequestContext,requesterTransportFields,
   });
   await assert.rejects(request('/submit','POST',{assignment:{request_id:'original_fixture_01'}}),error=>{
     assert.equal(error.request_certainty,'unconfirmed');assert.equal(error.action,'submit');

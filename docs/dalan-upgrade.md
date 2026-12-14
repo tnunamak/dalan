@@ -43,7 +43,7 @@ Before checklist item 2 or the first start of the new version, stop every writer
 
 ### Confirm the schema
 
-After the first start, verify which exact package or Git checkout the **service** launched. `dalan --version` identifies a CLI package, not the running service or its database schema. Use the official notes or `SUPPORTED_SCHEMA_VERSION` in `src/store.mjs` from that exact candidate. The [0.9.75 build documented here](../CHANGELOG.md#0975) targets schema `82`, matching [its Store constant](../src/store.mjs). Schema `66` is a historical target, not a check for a current upgrade or for the old 0.2.0 backup.
+After the first start, verify which exact package or Git checkout the **service** launched. `dalan --version` identifies a CLI package, not the running service or its database schema. Use the official notes or `SUPPORTED_SCHEMA_VERSION` in `src/store.mjs` from that exact candidate. The [0.9.77 build documented here](../CHANGELOG.md#0977) targets schema `82`, matching [its Store constant](../src/store.mjs). Schema `66` is a historical target, not a check for a current upgrade or for the old 0.2.0 backup.
 
 Run the matching build's `dalan paths --json` with the service's effective environment. Verify that `data_dir` is the active store for that service, not a trial, backup or another bridge's directory. Set `BRIDGE_DB` to the verified absolute path to its existing `bridge.db`. If you cannot confirm the build or file, or if the SQLite read fails, stop the post-upgrade check and investigate; do not open a guessed path.
 
