@@ -554,6 +554,15 @@ export class Store {
           PRIMARY KEY(artifact_id,path,file_identity)
         ) WITHOUT ROWID;
         CREATE INDEX IF NOT EXISTS workspace_artifact_retirements_path ON workspace_artifact_retirements(path);
+        CREATE TABLE IF NOT EXISTS workspace_upload_retirement_charges (
+          artifact_id TEXT NOT NULL, path TEXT NOT NULL, file_identity TEXT NOT NULL,
+          request_id TEXT NOT NULL, principal TEXT, byte_charge INTEGER NOT NULL CHECK(byte_charge>=0),
+          PRIMARY KEY(artifact_id,path,file_identity),
+          FOREIGN KEY(artifact_id,path,file_identity)
+            REFERENCES workspace_artifact_retirements(artifact_id,path,file_identity) ON DELETE CASCADE
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS workspace_upload_retirement_request ON workspace_upload_retirement_charges(request_id);
+        CREATE INDEX IF NOT EXISTS workspace_upload_retirement_principal ON workspace_upload_retirement_charges(principal);
         CREATE INDEX IF NOT EXISTS notifications_due ON notifications(state,next_at);`);
       this.migrate();
       this.db.exec(`

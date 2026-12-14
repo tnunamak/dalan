@@ -535,3 +535,51 @@ test('SealGcPowerCut: a prior stage and a conflicting file generation are not er
   assert.equal(f.row().size,4);assert.equal(f.body(),'kept');
   assert.deepEqual(f.removed,[]);
 });
+
+function pendingStageCharge(store) {
+  if(!store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workspace_upload_retirement_charges'").get())
+    return null;
+  const row=store.db.prepare(`SELECT request_id,principal,byte_charge
+    FROM workspace_upload_retirement_charges WHERE artifact_id='art_fixture_retirement'`).get();
+  return row?{...row}:null;
+}
+
+test('SealGcPowerCut: uncertain retirement retains staged bytes against the right owner until a confirmed unlink',async t=>{
+  const s=retirementFixture(t);
+  s.register();s.put({...s.identity(),size:65536n});
+  assert.equal(s.f.finish().terminal,true);
+  s.cut('unlink');
+  assert.equal((await s.sweep()).artifacts_removed,0);
+  assert.equal(s.index(),undefined);
+  const expected={request_id:'fixture-finisher-b',principal:SUBJECT,byte_charge:65536};
+  assert.deepEqual(pendingStageCharge(s.f.store),expected);
+  seedStages(s.f.store,'fixture-finisher-b',s.f.b,31,8*MiB);
+  const id='art_budget_retirement_tail';
+  s.f.store.db.prepare(`INSERT INTO artifacts(id,request_id,claim_id,kind,path,size,sealed,created_at,origin_claim_id,origin_epoch)
+    VALUES(?,?,?,'upload',?,?,0,?,?,?)`)
+    .run(id,'fixture-finisher-b',s.f.b.claim_id,join(folder,id),8*MiB-65536,STAMP,s.f.b.claim_id,s.f.b.epoch);
+  const fresh=s.f.reopen(), ws=Object.create(s.f.workspace);
+  ws.store=fresh;
+  assert.deepEqual(pendingStageCharge(fresh),expected);
+  t.mock.method(fs,'existsSync',()=>assert.fail('retained quota must refuse before touching a new pathname'));
+  assert.throws(()=>ws.chunk('fixture-verifier-a',s.f.a.claim_id,SUBJECT,'art_quota_probe',0,'eA=='),quota('owner'));
+  s.cut(undefined);
+  s.put({...s.identity(2),size:65536n});
+  assert.equal((await s.sweep(fresh)).artifacts_removed,0);assert.deepEqual(pendingStageCharge(fresh),expected);
+  s.put({...s.identity(),size:65536n});
+  assert.equal((await s.sweep(fresh)).artifacts_removed,1);assert.equal(pendingStageCharge(fresh),null);
+});
+
+test('SealGcPowerCut: unknown staging ownership remains request-only, and sealed retirement has no stage charge',async t=>{
+  for(const sealed of [0,1]) await t.test(sealed?'sealed effect':'unattributed staging',async sub=>{
+    const s=retirementFixture(sub);
+    s.register(sealed);s.put(s.identity());
+    if(!sealed) s.f.store.db.prepare(`UPDATE artifacts SET claim_id='old-test-claim',origin_claim_id='old-test-claim'
+      WHERE id='art_fixture_retirement'`).run();
+    assert.equal(s.f.finish().terminal,true);
+    s.cut('unlink');await s.sweep();
+    assert.equal(s.pending(),1);
+    assert.deepEqual(pendingStageCharge(s.f.store),sealed?null:
+      {request_id:'fixture-finisher-b',principal:null,byte_charge:1});
+  });
+});

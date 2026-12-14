@@ -38,13 +38,16 @@ function syncArtifactDirectories() {
   }
 }
 function workspaceArtifactIdentity(id,file) {
+  return workspaceArtifactSnapshot(id,file)?.identity??null;
+}
+function workspaceArtifactSnapshot(id,file) {
   if(!/^art_[a-zA-Z0-9_-]{8,128}$/.test(id)||file!==path.join(artifacts,id)||
     !fs.lstatSync(root,{throwIfNoEntry:false})?.isDirectory()||
     !fs.lstatSync(artifacts,{throwIfNoEntry:false})?.isDirectory())
     throw new Error('artifact retirement path is not in the workspace artifact directory');
   const info=fs.lstatSync(file,{bigint:true,throwIfNoEntry:false});
   if(!info) return null;
-  return regularArtifactIdentity(info);
+  return {identity:regularArtifactIdentity(info),size:info.size};
 }
 function regularArtifactIdentity(info) {
   const identity=[info.dev,info.ino,info.size,info.mtimeNs,info.ctimeNs];
@@ -63,14 +66,19 @@ const UPLOAD_STAGE_OWNER={count:256,bytes:256*1024*1024};
 
 function requireUploadStageCapacity(db,requestId,principal,addedCount,addedBytes) {
   if(!addedCount&&!addedBytes) return;
-  const job=db.prepare(`SELECT count(*) count,coalesce(sum(max(size,0)),0) bytes FROM artifacts
-    WHERE request_id=? AND kind='upload' AND sealed=0`).get(requestId);
+  const job=db.prepare(`SELECT count(*) count,total(bytes) bytes FROM (
+    SELECT max(size,0) bytes FROM artifacts WHERE request_id=? AND kind='upload' AND sealed=0
+    UNION ALL SELECT byte_charge FROM workspace_upload_retirement_charges WHERE request_id=?
+  )`).get(requestId,requestId);
   if(job.count+addedCount>UPLOAD_STAGE_JOB.count||job.bytes+addedBytes>UPLOAD_STAGE_JOB.bytes)
     throw coded('upload_stage_limit','This job has reached its unsealed upload staging limit.');
-  const owner=db.prepare(`SELECT count(*) count,coalesce(sum(max(a.size,0)),0) bytes
+  const owner=db.prepare(`SELECT count(*) count,total(bytes) bytes FROM (
+    SELECT max(a.size,0) bytes
     FROM artifacts a LEFT JOIN workspace_upload_stage_owners o ON o.artifact_id=a.id
     LEFT JOIN claims c ON c.request_id=a.request_id AND c.claim_id=a.claim_id
-    WHERE a.kind='upload' AND a.sealed=0 AND coalesce(o.principal,c.subject)=?`).get(principal);
+    WHERE a.kind='upload' AND a.sealed=0 AND coalesce(o.principal,c.subject)=?
+    UNION ALL SELECT byte_charge FROM workspace_upload_retirement_charges WHERE principal=?
+  )`).get(principal,principal);
   if(owner.count+addedCount>UPLOAD_STAGE_OWNER.count||owner.bytes+addedBytes>UPLOAD_STAGE_OWNER.bytes)
     throw coded('upload_stage_limit','This owner has reached its unsealed upload staging limit.');
 }
@@ -1230,14 +1238,19 @@ export class Workspace {
     const failed=(entry,error)=>{summary.errors++;log({kind:'artifact_cleanup_error',...entry,reason:error.message});};
     try { await this.sweepMaterializedOrphans(); }
     catch(error) { failed({kind:'candidate_cleanup_error'},error); }
-    const expiredArtifact=db.prepare(`SELECT x.id,x.path FROM artifacts x
+    const expiredArtifact=db.prepare(`SELECT x.id,x.path,x.request_id,x.kind,x.sealed,x.size,
+        coalesce(o.principal,c.subject) staging_principal
+      FROM artifacts x LEFT JOIN workspace_upload_stage_owners o ON o.artifact_id=x.id
+      LEFT JOIN claims c ON c.request_id=x.request_id AND c.claim_id=x.claim_id
       WHERE x.id=? AND x.retention_until IS NOT NULL AND x.retention_until<=?
-      AND NOT EXISTS(SELECT 1 FROM assignments a JOIN claims c USING(request_id)
-        WHERE a.request_id=x.request_id AND a.status='claimed' AND c.state='active')`);
+      AND NOT EXISTS(SELECT 1 FROM assignments a JOIN claims held USING(request_id)
+        WHERE a.request_id=x.request_id AND a.status='claimed' AND held.state='active')`);
     const artifactIds=db.prepare('SELECT id FROM artifacts WHERE retention_until IS NOT NULL AND retention_until<=?').all(now).map(row=>row.id);
     const indexed=db.prepare('SELECT 1 FROM artifacts WHERE id=? OR path=? LIMIT 1');
     const retire=db.prepare(`INSERT INTO workspace_artifact_retirements(artifact_id,path,file_identity)
       VALUES(?,?,?) ON CONFLICT DO NOTHING`);
+    const chargeRetirement=db.prepare(`INSERT INTO workspace_upload_retirement_charges
+      (artifact_id,path,file_identity,request_id,principal,byte_charge) VALUES(?,?,?,?,?,?) ON CONFLICT DO NOTHING`);
     const deleteArtifact=db.prepare('DELETE FROM artifacts WHERE id=? AND path=?');
     for(let i=0;i<artifactIds.length;i++) {
       if(i%100===0) await yieldLoop();
@@ -1246,11 +1259,19 @@ export class Workspace {
         this.store.transaction(()=>{
           const row=expiredArtifact.get(id,now);
           if(!row) return;
-          const identity=workspaceArtifactIdentity(id,row.path);
-          if(identity===null) return;
-          // Index removal and the retirement marker commit together. A crash
-          // may leave bytes to clean up, never a live index to removed bytes.
-          retire.run(id,row.path,identity);
+          const snapshot=workspaceArtifactSnapshot(id,row.path);
+          if(!snapshot) return;
+          // Move the index and any staging charge to the exact retirement in
+          // one commit. A quarantine that may still occupy disk is not free.
+          retire.run(id,row.path,snapshot.identity);
+          if(row.kind==='upload'&&row.sealed===0) {
+            // Saturate only beyond the largest admission limit; there is no
+            // reason to narrow an abnormally large file into the open budget.
+            const maxCharge=UPLOAD_STAGE_OWNER.bytes+1;
+            const physical=Number(snapshot.size>BigInt(maxCharge)?BigInt(maxCharge):snapshot.size);
+            const bytes=Math.min(maxCharge,Math.max(0,row.size,physical));
+            chargeRetirement.run(id,row.path,snapshot.identity,row.request_id,row.staging_principal||null,bytes);
+          }
           if(deleteArtifact.run(id,row.path).changes!==1) throw new Error('artifact retirement index changed');
         });
       } catch(error) { failed({artifact_id:id},error); }
