@@ -218,7 +218,6 @@ test('signal tokens count as a family: rotation and stale copies neither block n
  } finally {fs.rmSync(base,{recursive:true,force:true});}
 });
 
-<<<<<<< HEAD
 test('backup input paths reflect the selected workers file and its actual companions without reading contents', () => {
  const root=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-backup-inputs-'));
  const cli=path.resolve('bin/dalan.mjs'), cwd=path.join(root,'working area'), home=path.join(root,'isolated-home');
@@ -287,7 +286,7 @@ test('backup input paths reflect the selected workers file and its actual compan
   assert.deepEqual(rejected.audit_checkpoint,row(null,'workers_file_directory','unresolved'));
   assert.equal(fs.existsSync(path.join(home,'.local/share')),false,'a diagnostic never opens or creates bridge storage');
  } finally {fs.rmSync(root,{recursive:true,force:true});}
-=======
+});
 
 test('deliberate mixed roots and linked complete roots do not produce warnings',()=>{
  const home=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-warn-mixed-'));
@@ -344,5 +343,4 @@ test('an unexplained passed-over choice stays unknown and reads no contents or w
    for(const name of forbidden)fs[name]=originals[name];
   }
  } finally {fs.rmSync(home,{recursive:true,force:true});}
->>>>>>> origin/main
 });
