@@ -28,7 +28,7 @@ import { writeAtomic } from './as-files.mjs';
 import { serviceHomeFor } from './default-home.mjs';
 import { ownerToken, readOrCreateSecret, workOfferFingerprint } from './owner-capability.mjs';
 import { captureRequesterLocalContext, requesterAdvertisedContextLimit, withRequesterLocalContext } from './requester-local-context.mjs';
-import { isLiteralScopePath, sensitivePolicyPaths } from './submission-policy.mjs';
+import { isLiteralScopePath, sensitivePolicyPaths, submissionLimits } from './submission-policy.mjs';
 import { createTaskRoute, TaskError, TASKS_CAPABILITIES, TASKS_EXTENSION } from './mcp-tasks.mjs';
 
 const MODERN_VERSION = '2026-07-28';
@@ -46,6 +46,9 @@ const CLI = path.join(import.meta.dirname, '../bin/dalan.mjs');
 const requestId = { type: 'string', pattern: '^\\w[-\\w]{7,127}$', description: 'The request_id of a submitted job; it cannot start with a dash.' };
 // Existing jobs may carry a dash-leading ID (older submissions allowed one); lookup tools accept it so dalan_jobs results are usable.
 const existingRequestId = { type: 'string', pattern: '^[-\\w]{8,128}$', description: 'The request_id of an existing job; it may start with a dash.' };
+const inboxWorker = { type: 'string', minLength: 1, description: 'Optional worker name. If set, the CLI checks it.' };
+const inboxText = { type: 'string', minLength: 1, description: 'Message text. The CLI does not accept a leading dash.' };
+const messageId = { ...requestId, description: 'The message_id returned by dalan_tell.' };
 
 const submitProperties = {
   assignment: { type: 'object', description: 'The assignment: request_id (8-128 letters, digits, _ or -; cannot start with a dash), brief, inputs (array; [] for none), expected_output, and the other fields `dalan submit` accepts.',
@@ -88,6 +91,24 @@ export const TOOLS = [
       reason: { type: 'string', minLength: 1, maxLength: REQUESTER_CANCEL_REASON_MAX_BYTES,
         description: `Optional free-text cancellation note, stored with the job. Use at most ${REQUESTER_CANCEL_REASON_MAX_BYTES} UTF-8 bytes, or omit it.` } } },
     annotations: { title: 'Cancel a job', readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false } },
+  { name: 'dalan_note', title: 'Add a job note',
+    description: 'Append an owner note to a job you submitted. This does not answer a question or change the job scope.',
+    inputSchema: { type: 'object', additionalProperties: false, required: ['request_id', 'text'], properties: {
+      request_id: existingRequestId,
+      text: { ...inboxText, maxLength: submissionLimits.note,
+        description: `Note text, at most ${submissionLimits.note} UTF-8 bytes. The CLI does not accept a leading dash.` } } },
+    annotations: { title: 'Add a job note', readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false } },
+  { name: 'dalan_tell', title: 'Message a worker',
+    description: 'Queue a worker-inbox message. Optionally link it to an open job you submitted. Repeating the call can create another message.',
+    inputSchema: { type: 'object', additionalProperties: false, required: ['text'], properties: {
+      text: inboxText, worker: inboxWorker,
+      request_id: { ...existingRequestId, description: 'Optional open job you submitted; if a worker is also given, it must match the job.' } } },
+    annotations: { title: 'Message a worker', readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false } },
+  { name: 'dalan_untell', title: 'Withdraw a worker message',
+    description: 'Withdraw an unacknowledged worker message by its message_id, optionally checking the worker. This does not cancel a job.',
+    inputSchema: { type: 'object', additionalProperties: false, required: ['message_id'], properties: {
+      message_id: messageId, worker: inboxWorker } },
+    annotations: { title: 'Withdraw a worker message', readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false } },
   { name: 'dalan_accept', title: 'Accept or reject a job result',
     description: 'Record an accept or reject verdict for a job result as its requester, using the existing CLI checks.',
     inputSchema: { type: 'object', additionalProperties: false, required: ['request_id', 'verdict'], properties: {
@@ -385,12 +406,25 @@ async function submit(rawArgs, extraFlags = [], {forecast = false} = {}) {
   return error;
 }
 
-async function ownerTransition(command, id, flag, text) {
-  if (text?.startsWith('-') || text?.includes('\u0000')) throw fail(flag.slice(2) + ' text must not start with a dash or contain NUL');
-  const run = await runCli([command, id, ...(text === undefined ? [] : [flag, text])]);
+async function cliMutation(command, args, requestId) {
+  const run = await runCli([command, ...args]);
   const value = run.code === 0 ? parseJson(run.stdout) : undefined;
-  return value !== undefined ? asResult({ value }) : asResult(cliError(run, command, id));
+  return value !== undefined ? asResult({ value }) : asResult(cliError(run, command, requestId));
 }
+
+function ownerTransition(command, id, flag, text) {
+  if (text?.startsWith('-') || text?.includes('\u0000')) throw fail(flag.slice(2) + ' text must not start with a dash or contain NUL');
+  return cliMutation(command, [id, ...(text === undefined ? [] : [flag, text])], id);
+}
+
+// The CLI does not have a literal-argument delimiter for these commands.
+function messagingArg(label, value, maxBytes) {
+  if (!value) throw fail(`${label} must not be empty`);
+  if (value.startsWith('-') || value.includes('\u0000')) throw fail(`${label} must not start with a dash or contain NUL`);
+  if (maxBytes !== undefined && Buffer.byteLength(value) > maxBytes) throw fail(`${label} exceeds ${maxBytes} UTF-8 bytes; nothing was sent`);
+  return value;
+}
+const messageWorkerFlags = worker => worker === undefined ? [] : ['--worker', messagingArg('worker', worker)];
 
 async function readCli(command, id, flags = []) {
   const run = await runCli([command, id, ...flags]);
@@ -414,6 +448,10 @@ const handlers = {
     return value!==undefined?asResult({value}):asResult(cliError(run,'recent-jobs'));
   },
   dalan_cancel: args => ownerTransition('cancel', args.request_id, '--reason', args.reason),
+  dalan_note: args => cliMutation('note', [args.request_id, messagingArg('note text', args.text, submissionLimits.note)], args.request_id),
+  dalan_tell: args => cliMutation('tell', [...messageWorkerFlags(args.worker),
+    ...(args.request_id === undefined ? [] : ['--work', args.request_id]), messagingArg('message text', args.text)], args.request_id),
+  dalan_untell: args => cliMutation('untell', [args.message_id, ...messageWorkerFlags(args.worker)]),
   dalan_accept: args => ownerTransition(args.verdict, args.request_id, '--note', args.note),
   async dalan_wait(args,{signal}={}) {
     const seconds=requesterWaitSeconds(args.timeout_seconds);
