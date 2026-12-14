@@ -102,3 +102,27 @@ test('a bad source row is skipped with a durable reason and later items still pa
   assert.deepEqual(other.skipped.map(x=>[x.sequence,x.reason]),[[f.poison,'w2_inbox_unprojectable_event']]);
   assert.equal(other.events.length,2);
 });
+
+test('pages replay one job in its own event order and a receipt claiming unseen events is refused',async t=>{
+  const f=await fixture(t);
+  // Interleave more kinds after the fixture's rows so order is not trivially one kind.
+  f.h.inspect(s=>{for(const kind of ['working','claimed','working','accepted'])
+    s.db.prepare("INSERT INTO continuing_events(request_id,kind,at,source) VALUES(?,?,?,'inert-fixture')").run(f.id,kind,new Date().toISOString());});
+  const source=f.h.inspect(s=>s.db.prepare('SELECT seq FROM continuing_events WHERE request_id=? ORDER BY seq').all(f.id).map(r=>r.seq))
+    .filter(seq=>seq!==f.poison);
+  const first=(await f.page('install-1')).body;
+  // A receipt that reaches past the page it echoes, or carries a changed witness, never moves the position.
+  for(const forged of [{through:first.through+1},{witness:'0'.repeat(64)}]) {
+    const refused=await f.ack({...echo('install-1',first),...forged});
+    assert.equal(refused.status,400,JSON.stringify(refused));
+    assert.equal((await f.page('install-1')).body.position,0,JSON.stringify(forged));
+  }
+  const seen=[];
+  for(let p=first,guard=0;guard<20;guard++) {
+    seen.push(...p.events.map(e=>e.sequence));
+    assert.equal((await f.ack(echo('install-1',p))).status,200);
+    if(!p.hasMore)break;
+    p=(await f.page('install-1')).body;
+  }
+  assert.deepEqual(seen,source,'every shown event, in stored order, once');
+});
