@@ -816,3 +816,19 @@ test('A-17 RequesterHoldAndServiceBoundsStayIndependent',async t=>{
   const served=await store.claimBatch({...options,next:1,available:1,acquisitionId:'bound-plan-three'},claim);
   assert.deepEqual(served.claims.map(x=>x.request_id),['bound_requester']);
 });
+
+test('A-22 ZeroGrantPlanKeepsTheRequesterHoldAndReplaysUnchanged',async t=>{
+  const {store,put,putWaiting,claim,holdRow}=requesterHoldFixture(t);
+  put('zero_filler');putWaiting('zero_requester');
+  // Explicit zero demand: the plan seals every slot as not granted. The requester hold survives it.
+  const zero=await store.claimBatch({...options,next:2,available:0,acquisitionId:'zero-demand'},impossible);
+  assert.deepEqual(zero.acquisition_receipt.slots,[noGrant(0,'capacity_unavailable'),noGrant(1,'capacity_unavailable')]);
+  assert.deepEqual(holdRow('zero_requester'),{reserve_hold:1,status:'queued'});
+  // Replaying it after demand returns cannot top it up.
+  const replay=await store.claimBatch({...options,next:2,available:0,acquisitionId:'zero-demand'},impossible);
+  assert.deepEqual({...replay,retry:false},zero);
+  assert.equal(store.get('zero_requester').status,'queued');
+  // A new acquisition with demand is a separate decision and serves the requester first.
+  const fresh=await store.claimBatch({...options,next:1,available:1,acquisitionId:'zero-demand-after'},claim);
+  assert.deepEqual(fresh.claims.map(x=>x.request_id),['zero_requester']);
+});
