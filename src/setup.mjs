@@ -1,5 +1,10 @@
-// Choose a durable public route for a subsequent bridge start, and drive any setup Gozar offers.
+// Choose a durable public route for a subsequent bridge start, drive any setup Gozar offers, or print and write
+// the MCP config entry a local client needs for Dalan.
+import fs from 'node:fs';
+import path from 'node:path';
 import readline from 'node:readline';
+import { fileURLToPath } from 'node:url';
+import { configPathFor, configTextFor, entryFor, listProfiles, mergeConfigEntry, profileFor, SERVER_NAME } from './client-profiles.mjs';
 import {
   RouteError, buildQuery, chooseRoute, dalanRequirements, describeCandidate, describeDisclosure, explainRouteError, gozarHomeFor, resolveGozar, resolveRouteWord, targetFor,
 } from './gozar-routes.mjs';
@@ -11,22 +16,63 @@ export const ROUTE_ID = 'dalan-main';
 const DEFAULT_PORT = 8789;
 
 export function parseSetupArgs(argv) {
-  const out = { route: undefined, cancel: undefined };
+  const out = { route: undefined, cancel: undefined, client: undefined, write: false };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--route') { out.route = argv[++i]; if (out.route === undefined) throw new Error('--route needs a name'); } else if (arg.startsWith('--route=')) out.route = arg.slice(8);
     else if (arg === '--cancel') { out.cancel = argv[++i]; if (!out.cancel) throw new Error('--cancel needs the setup operation ID'); }
-    else throw new Error(`unknown option ${arg}; usage: dalan setup [--route NAME | --cancel OPERATION_ID]`);
+    else if (arg === '--client') { out.client = argv[++i]; if (!out.client) throw new Error('--client needs a client name'); } else if (arg.startsWith('--client=')) out.client = arg.slice(9);
+    else if (arg === '--write') out.write = true;
+    else throw new Error(`unknown option ${arg}; usage: dalan setup [--route NAME | --cancel OPERATION_ID | --client NAME [--write]]`);
   }
   if (out.cancel && out.route !== undefined) throw new Error('Choose either --cancel or --route.');
+  if (out.write && out.client === undefined) throw new Error('--write needs --client NAME.');
+  if (out.client !== undefined && (out.route !== undefined || out.cancel !== undefined)) throw new Error('Choose --client or the route options, not both.');
   return out;
 }
 
+// Print or write the config entry one local client needs for `dalan mcp`. This branch runs before any route
+// work: a client registration needs no bridge and no Gozar. Writing merges the entry into the client's own
+// config file and leaves every other server and every other top-level setting untouched; a file that is not
+// valid JSON is refused rather than overwritten.
+function runClientSetup({ client, write, configPath, env, say }) {
+  const profile = profileFor(client);
+  if (!profile) {
+    const known = listProfiles().map(p => p.id).join(', ');
+    throw new Error(`unknown client "${client}"; known clients: ${known}`);
+  }
+  const bin = fileURLToPath(new URL('../bin/dalan.mjs', import.meta.url));
+  const entry = entryFor(profile, {
+    command: process.execPath, args: [bin, 'mcp'],
+    // A service install needs no env: `dalan mcp` finds the remembered home. A trial or a hand-started bridge
+    // does, and the user exports DALAN_HOME here before running this command.
+    ...(env.DALAN_HOME ? { env: { DALAN_HOME: path.resolve(env.DALAN_HOME) } } : {}),
+  });
+  const target = configPath ?? configPathFor(profile, { env });
+  if (!write) {
+    say(`${profile.name} config file: ${target}`);
+    say(`Merge the "${SERVER_NAME}" entry below into that file's "mcpServers" object; the other servers stay untouched:`);
+    for (const line of configTextFor(entry).trimEnd().split('\n')) say(line);
+    say('Fully quit and restart the client after saving: it reads this file only at startup.');
+    say('The agent inside the client has no shell. Installing Dalan, checking `dalan status` and picking a bridge home are steps for your own terminal.');
+    return { route: null, changed: false, client: profile.id, written: false };
+  }
+  let existing = null;
+  if (fs.existsSync(target)) existing = fs.readFileSync(target, 'utf8');
+  const { text, action } = mergeConfigEntry(existing, entry);
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.writeFileSync(target, text, { mode: 0o600 });
+  say(`${action === 'replaced' ? 'Replaced' : 'Added'} the "${SERVER_NAME}" entry in ${target}; the other servers and settings are untouched.`);
+  say('Fully quit and restart the client, then ask it to call dalan_status and check the bridge it reports.');
+  return { route: null, changed: true, client: profile.id, written: true };
+}
+
 export async function runSetup({
-  argv = [], env = process.env, out = process.stdout, input = process.stdin, interactive = Boolean(process.stdin.isTTY), gozar, gozarHome, answers, port = DEFAULT_PORT,
+  argv = [], env = process.env, out = process.stdout, input = process.stdin, interactive = Boolean(process.stdin.isTTY), gozar, gozarHome, answers, port = DEFAULT_PORT, configPath,
 } = {}) {
   const say = safeRouteOutput(out);
-  const { route: routeName, cancel } = parseSetupArgs(argv);
+  const { route: routeName, cancel, client, write } = parseSetupArgs(argv);
+  if (client !== undefined) return runClientSetup({ client, write, configPath, env, say });
   const found = inspectRouteSetting(env);
   if (!cancel && found.state === 'legacy') {
     say('A saved 0.6 route setting exists. It is left untouched. Moving it to Gozar is a separate, journaled step that keeps the same address; setup never rewrites it.');

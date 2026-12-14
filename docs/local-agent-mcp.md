@@ -62,6 +62,10 @@ Keep `--scope user`. Without it, Claude Code registers the server for the curren
 
 In an interactive terminal on Claude Code 2.1.332 or newer, ask Claude to delegate to your hosted worker using `dalan_delegate`. Keep the MCP runtime on its default v2 settings. The call appears in `/tasks` after submission. Claude Code follows it in the background and starts a turn with the result if the conversation is idle. To cancel, select the task in `/tasks` and press `x`. To recover a task after exiting, resume the same Claude Code session with the same Dalan server name and bridge home. [Claude Code MCP Tasks](https://code.claude.com/docs/en/mcp#mcp-tasks-that-run-on-the-server)
 
+## Claude Desktop
+
+Claude Desktop has no `claude mcp add` command: it reads `claude_desktop_config.json` at startup and gives the agent no shell. Run `dalan setup --client claude-desktop` for the exact entry, and follow the [Claude Desktop guide](clients/claude-desktop.md) for the feature list and limits.
+
 ## After a pairing that stopped part way
 
 If a client stopped during pairing (a crash, a closed window), the worker name already has an active connection, and approving the retry fails with "already has an active connection". Approve the new code with `--replace`:
