@@ -193,7 +193,7 @@ The `dalan` command on your PATH normally follows the service's current package,
 
 ## Steward schedule
 
-The steward publishes finished patches and repairs Dalan's own failing pull requests. `dalan service steward on` installs a systemd user timer that runs one pass (`dalan steward tick`) every five minutes, with up to 30 seconds of random delay. A missed run happens when the user manager next starts. It is Linux only for now; on macOS the command refuses and changes nothing.
+The steward publishes finished patches and repairs Dalan's own failing pull requests. `dalan service steward on` installs a systemd user timer that runs one pass (`dalan steward tick`) every five minutes, with up to 30 seconds of random delay. A missed run happens when the user manager next starts. The steward needs `gh` (signed in with `gh auth login`) and `git` on your PATH when you turn it on; the timer unit records their folders. A reinstall or update of the service writes the units again while the schedule is on. It is Linux only for now; on macOS the command refuses and changes nothing.
 
 ```sh
 dalan service steward on

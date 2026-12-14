@@ -219,7 +219,7 @@ async function checkAlertsNow(store,log,ownerAttention) {
   // Estimated limits are metrics: reaching one pages once and holds nothing.
   const over=store.overEstimate(limits);
   const denied=status.claim_denied??{count:0,request_ids:[]};
-  const steward=stewardHealth({nowMs:store.nowMs()});
+  let steward;try {steward=stewardHealth({nowMs:store.nowMs()});} catch {steward={enabled:false,errors:[]};}
   const stewardFix=`Check systemctl --user status ${steward.timer} and run dalan steward status.`;
   const firstError=steward.errors[0];
   const conditions={

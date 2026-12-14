@@ -712,6 +712,8 @@ async function installServiceLocked(o, seams) {
     throw routeFailure(routeReply, 'Gozar did not verify the route; the bridge is running and the route needs repair.');
   }
   await setAutoUpdate({ home: o.home, enabled: autoUpdate }, { ...seams, env, spawn, platform });
+  // A new node path or home changes the steward units, so an install that had the schedule on writes them again.
+  if (previous?.steward === true && platform === 'linux') await setSteward({ home: o.home, enabled: true, refresh: true }, { ...seams, env, spawn, platform });
   const installed = checkedReceipt();
   if (!env.DALAN_HOME) recordDefaultHome(o.home, env);
   writeAtomic(homeFiles.resourceFile, `${routeReply.published}/${homeFiles.secret}/mcp\n`);
