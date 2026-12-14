@@ -3009,7 +3009,9 @@ const adminServer=http.createServer(async(req,res)=>{
     if(['/accept','/reject'].includes(url.pathname)&&req.method==='POST') {
       const requestId=id(body.id); adminOwner(req,requestId);
       const note=body.note===undefined||body.note===null?null:str(body.note,'note',4096);
-      return json(res,200,store.verdict(requestId,url.pathname==='/accept',note));
+      const actor_kind=['person','agent','policy'].includes(body.actor_kind)?body.actor_kind:undefined;
+      const expected=body.expected_result_digest===undefined||body.expected_result_digest===null?undefined:str(body.expected_result_digest,'expected_result_digest',128);
+      return json(res,200,store.verdict(requestId,url.pathname==='/accept',note,{via:actor_kind==='agent'?'mcp':'cli',actor_kind,expected_result_digest:expected}));
     }
     if(url.pathname==='/result-ack'&&req.method==='POST') {
       const requestId=id(body.id); adminOwner(req,requestId);
@@ -3021,7 +3023,9 @@ const adminServer=http.createServer(async(req,res)=>{
     if(url.pathname==='/decide'&&req.method==='POST') {
       const requestId=id(body.id); adminOwner(req,requestId);
       if(body.decision==='stale') throw new Error('stale is recorded by the sweep only');
-      const via=['cli','apply','adapter'].includes(body.via)?body.via:'cli';
+      const via=['cli','apply','adapter','mcp'].includes(body.via)?body.via:'cli';
+      const actor_kind=['person','agent','policy'].includes(body.actor_kind)?body.actor_kind:undefined;
+      const expected_result_digest=body.expected_result_digest===undefined||body.expected_result_digest===null?undefined:str(body.expected_result_digest,'expected_result_digest',128);
       // The two-phase apply: reserve (the stale check), then confirm or release once the patch is written or has failed.
       if(body.phase!==undefined) {
         if(body.decision!=='applied'||!['reserve','confirm','release'].includes(body.phase)) throw new Error('phase is reserve, confirm or release, and goes with decision applied');
@@ -3030,9 +3034,9 @@ const adminServer=http.createServer(async(req,res)=>{
         if(body.phase==='reserve') return json(res,200,store.reserveApply(requestId));
         const attempt=body.attempt===undefined||body.attempt===null?undefined:str(body.attempt,'attempt',128);
         if(body.phase==='release') return json(res,200,store.releaseApply(requestId,{attempt,force:body.force===true,reason:body.reason===undefined||body.reason===null?null:str(body.reason,'reason',512)}));
-        return json(res,200,store.confirmApply(requestId,{attempt,note:body.note===undefined||body.note===null?null:str(body.note,'note',4096),via}));
+        return json(res,200,store.confirmApply(requestId,{attempt,note:body.note===undefined||body.note===null?null:str(body.note,'note',4096),via,actor_kind,expected_result_digest}));
       }
-      return json(res,200,store.decide(requestId,String(body.decision),{note:body.note===undefined||body.note===null?null:str(body.note,'note',4096),via}));
+      return json(res,200,store.decide(requestId,String(body.decision),{note:body.note===undefined||body.note===null?null:str(body.note,'note',4096),via,actor_kind,expected_result_digest}));
     }
     if(url.pathname==='/lifecycle'&&req.method==='POST') {
       adminOperator(req);

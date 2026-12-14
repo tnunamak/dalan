@@ -157,6 +157,20 @@ function unsupportedSchemaVersion(found,filename) {
 // Owner decisions on a finished result, in the words the CLI takes. 'stale' is only ever written by the sweep.
 export const staleRevisionError=({request_id,revised_by,at,recorded})=>Object.assign(new Error(`stale_revision: ${request_id} was revised by ${revised_by}; its result is kept as evidence and cannot be accepted or applied. Decide ${revised_by} instead.`),{code:'STALE_REVISION',stale:{request_id,revised_by,at,recorded}});
 export const decisionTypes=['accepted','applied','useful_no_change','useful_negative','not_useful','stale'];
+export const actorKinds=['person','agent','policy'];
+export const resultChangedError=({request_id,expected_result_digest,result_digest})=>Object.assign(new Error(`result_changed: ${request_id} result digest is ${result_digest}, not the expected ${expected_result_digest}; re-read the result and decide again.`),{code:'RESULT_CHANGED',reason:'result_changed',result_changed:{request_id,expected_result_digest,result_digest}});
+// Who made a decision, from the call path: a person at the CLI, a requester agent over MCP/adapter, or automatic policy
+// (the stale sweep, a revision superseding a result, automatic landing). An explicit actorKind from a known call path wins.
+export function deriveActorKind({actor='owner',via='cli',actorKind=null,actor_kind=null}={}) {
+  const explicit=actorKind??actor_kind;
+  if(explicit!==null&&explicit!==undefined) {
+    if(!actorKinds.includes(explicit)) throw new Error(`actor_kind must be one of ${actorKinds.join(', ')}`);
+    return explicit;
+  }
+  if(actor==='system'||['sweep','revises','policy','auto','automatic','auto-landing','legacy-projection'].includes(via)) return 'policy';
+  if(['mcp','agent','adapter','dalan_accept'].includes(via)) return 'agent';
+  return 'person';
+}
 export const MAX_INTEGRATION_PATCH_BYTES=262144;
 import { cancelHeld, heldOwnerRow, migrateHeldFollowups } from './held-followups.mjs';
 import os from 'node:os';
@@ -1338,6 +1352,13 @@ export class Store {
       if(version<80) { migrateDelegatedReceipts(this.db); this.db.exec('PRAGMA user_version=80;'); }
       if(version<81) { migrateFrozenRequirements(this.db); this.db.exec('PRAGMA user_version=81;'); }
       if(version<82) { migrateDispatchDeadlines(this.db); this.db.exec('PRAGMA user_version=82;'); }
+      // Decision attribution, additive on schema 82 like the registry rules below: who made each decision
+      // (person/agent/policy) and the digest of the exact result it judged. Rows from before keep NULL for both.
+      if(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='decisions'").get()) {
+        const has=(name)=>this.db.prepare("SELECT 1 FROM pragma_table_info('decisions') WHERE name=?").get(name);
+        if(!has('actor_kind')) this.db.exec("ALTER TABLE decisions ADD COLUMN actor_kind TEXT CHECK(actor_kind IN ('person','agent','policy'))");
+        if(!has('result_digest')) this.db.exec('ALTER TABLE decisions ADD COLUMN result_digest TEXT');
+      }
       // An added table: an older binary opens it and ignores it.
       if(version<83) { migrateHeldFollowups(this.db); this.db.exec('PRAGMA user_version=83;'); }
       // Additive registry retention rules also apply to databases already at schema 82.
@@ -1792,6 +1813,9 @@ export class Store {
       EXISTS(SELECT 1 FROM decisions d WHERE d.request_id=a.request_id AND d.decision='accepted' AND d.actor='owner') accepted,
       EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='integrated') integrated,
       EXISTS(SELECT 1 FROM decisions d WHERE d.request_id=a.request_id AND d.decision='applied' AND d.actor='owner') applied,
+      (SELECT d.decision FROM decisions d WHERE d.request_id=a.request_id ORDER BY d.id DESC LIMIT 1) latest_decision,
+      (SELECT d.actor_kind FROM decisions d WHERE d.request_id=a.request_id ORDER BY d.id DESC LIMIT 1) latest_actor_kind,
+      (SELECT d.actor_kind FROM decisions d WHERE d.request_id=a.request_id AND d.decision='accepted' ORDER BY d.id DESC LIMIT 1) accepted_actor_kind,
       EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='check_passed' AND (e.claim_id IS NULL OR e.claim_id=c.claim_id)) check_passed,
       EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='check_failed' AND (e.claim_id IS NULL OR e.claim_id=c.claim_id)) check_failed,
       dr.report_id IS NOT NULL has_delegated_result,json_extract(dr.fields,'$.verification.state') verification_state
@@ -1806,11 +1830,16 @@ export class Store {
     const outcomes={landed:0,check_passed:0,checks_failed:0,refused_by_provider:0,unable_to_run:0,owner_cancelled:0,finished_unchecked:0};
     const unable_to_run_reasons={};
     let accepted=0,check_passed=0;
+    const blankKinds=()=>({person:0,agent:0,policy:0,unknown:0});
+    const accepted_by_actor_kind=blankKinds();
+    const decisions_by_actor_kind={person:{},agent:{},policy:{},unknown:{}};
     const durations=[];
     // Check events from an earlier claim of a re-queued job describe a run that did not produce the result, so only the
     // final claim's events (or owner-side events with no claim) count.
     for(const row of rows) {
       accepted+=row.accepted;
+      if(row.accepted) accepted_by_actor_kind[actorKinds.includes(row.accepted_actor_kind)?row.accepted_actor_kind:'unknown']++;
+      if(row.latest_decision) { const bucket=decisions_by_actor_kind[actorKinds.includes(row.latest_actor_kind)?row.latest_actor_kind:'unknown']; bucket[row.latest_decision]=(bucket[row.latest_decision]??0)+1; }
       const verified=isBridgeVerified(row.has_delegated_result,row.verification_state,row.check_passed);
       check_passed+=Number(verified);
       const checkFailed=row.has_delegated_result?row.verification_state==='failed':Boolean(row.check_failed);
@@ -1838,7 +1867,7 @@ export class Store {
     const claim_to_report={source:'final_claim_to_report',n:durations.length,min_samples,
       p50_ms:durations.length<min_samples?null:durations[Math.ceil(durations.length/2)-1]};
     const couldNotCheck=this.couldNotCheckRecord(worker,kind,days);
-    return {worker,kind,window_days:days,n:rows.length,accepted,check_passed,outcomes,unable_to_run_reasons,claim_to_report,session_length:this.sessionLength(worker,days),
+    return {worker,kind,window_days:days,n:rows.length,accepted,accepted_by_actor_kind,decisions_by_actor_kind,check_passed,outcomes,unable_to_run_reasons,claim_to_report,session_length:this.sessionLength(worker,days),
       ...(kind==='implementation'||couldNotCheck.n ? {could_not_check:couldNotCheck} : {})};
   }
   // One authoritative finished report per request. Exists checks avoid multiplying a job by retries, runs, or duplicate events.
@@ -3781,7 +3810,7 @@ export class Store {
     const lifecycle_events=events.map(({type,at,actor,reason})=>({type,at,actor,reason,
       ...(report?.delegated_result&&type.startsWith('check_')?{evidence_scope:HOST_CHECK_EVIDENCE_SCOPE}:{})}));
 
-    return {...this.destinationFields(id),...(this.pullQueue.row(id)?{work_order_id:this.pullQueue.row(id).work_order_id,child_request_id:id}:{}),request_id:id,timing,supersedes,superseded_by,revises,...(follows?{follows:{...follows}}:{}),revised_by:this.newerRevision(id),apply:this.applyState(id),target_worker:a.target_worker,assignment:JSON.parse(a.payload),delivery_mode:a.delivery,t3_muted:this.deliveryMuted(id),thread_id:a.thread_id||null,environment_id:a.environment_id||null,parent_generation:a.parent_generation??null,status:a.status,execution:a.execution,required_capabilities:a.required_capabilities?JSON.parse(a.required_capabilities):[],review:!!a.review,created_at:a.created_at,valid_until:a.valid_until??null,valid_until_source:a.valid_until_source??null,expiry_requeues:a.expiry_requeues??0,...this.failureFields(id),cancelled_at:a.cancelled_at,cancelled_reason:a.cancelled_reason??null,cancellation_requested:!!a.cancelled_at,authority_revoked:authorityRevoked,...this.sandboxStop(id,authorityRevoked),claim,progress,lifecycle_events,report:report??null,late_evidence,delivery,...(resultDelivery?{result_delivery:resultDelivery}:{}),watch,owner_notes:this.ownerNoteReceipts(id),...this.workerRunsFor(id),publication_authority:this.publicationAuthority(id),worker_break_notices:this.breakNotices(id),claim_denied:this.claimDenial(id),skipped_by_worker:a.skipped_at?{at:a.skipped_at,listed_count:a.listed_count,passed_over:a.passed_over}:null,pr_preflights:this.db.prepare("SELECT phase,evidence FROM pr_preflights WHERE request_id=? ORDER BY CASE phase WHEN 'submit' THEN 0 ELSE 1 END").all(id).map(row=>({phase:row.phase,...JSON.parse(row.evidence)}))};
+    return {...this.destinationFields(id),...(this.pullQueue.row(id)?{work_order_id:this.pullQueue.row(id).work_order_id,child_request_id:id}:{}),request_id:id,timing,supersedes,superseded_by,revises,...(follows?{follows:{...follows}}:{}),revised_by:this.newerRevision(id),apply:this.applyState(id),target_worker:a.target_worker,assignment:JSON.parse(a.payload),delivery_mode:a.delivery,t3_muted:this.deliveryMuted(id),thread_id:a.thread_id||null,environment_id:a.environment_id||null,parent_generation:a.parent_generation??null,status:a.status,execution:a.execution,required_capabilities:a.required_capabilities?JSON.parse(a.required_capabilities):[],review:!!a.review,created_at:a.created_at,valid_until:a.valid_until??null,valid_until_source:a.valid_until_source??null,expiry_requeues:a.expiry_requeues??0,...this.failureFields(id),cancelled_at:a.cancelled_at,cancelled_reason:a.cancelled_reason??null,cancellation_requested:!!a.cancelled_at,authority_revoked:authorityRevoked,...this.sandboxStop(id,authorityRevoked),claim,progress,lifecycle_events,report:report??null,late_evidence,delivery,...(resultDelivery?{result_delivery:resultDelivery}:{}),watch,owner_notes:this.ownerNoteReceipts(id),...this.workerRunsFor(id),publication_authority:this.publicationAuthority(id),worker_break_notices:this.breakNotices(id),claim_denied:this.claimDenial(id),skipped_by_worker:a.skipped_at?{at:a.skipped_at,listed_count:a.listed_count,passed_over:a.passed_over}:null,decision:this.latestDecision(id),pr_preflights:this.db.prepare("SELECT phase,evidence FROM pr_preflights WHERE request_id=? ORDER BY CASE phase WHEN 'submit' THEN 0 ELSE 1 END").all(id).map(row=>({phase:row.phase,...JSON.parse(row.evidence)}))};
   }
   // D9: store the worker's own run receipts in the report transaction.
   recordWorkerRuns(id,claimId,{runs,run_limit}) {
@@ -5860,10 +5889,20 @@ export class Store {
   recordConsumed(id,via) { return this.transaction(() => this.consumeOnce(id,via)); }
   // Latest decision on a request: the decisions table, else the legacy accept/reject events from before it existed.
   latestDecision(id) {
-    const row=this.db.prepare('SELECT decision,actor,at FROM decisions WHERE request_id=? ORDER BY id DESC LIMIT 1').get(id);
-    if(row) return row;
+    const row=this.db.prepare('SELECT decision,note,actor,actor_kind,result_digest,via,at FROM decisions WHERE request_id=? ORDER BY id DESC LIMIT 1').get(id);
+    if(row) return {...row};
     const legacy=this.db.prepare("SELECT type,at FROM lifecycle_events WHERE request_id=? AND (type='accepted' OR type='consumed' AND reason LIKE 'rejected%') ORDER BY id DESC LIMIT 1").get(id);
-    return legacy?{decision:legacy.type==='accepted'?'accepted':'not_useful',actor:'owner',at:legacy.at}:null;
+    return legacy?{decision:legacy.type==='accepted'?'accepted':'not_useful',note:null,actor:'owner',actor_kind:null,result_digest:null,via:null,at:legacy.at}:null;
+  }
+  // The digest a decision judges: the sealed patch artifact's sha256 when one exists, else a sha256 over the
+  // canonical report text (outcome, summary, result with sorted keys). Null when there is no report yet.
+  resultDigest(id) {
+    const patch=this.db.prepare("SELECT sha256 FROM artifacts WHERE request_id=? AND kind='patch' AND sealed=1 AND sha256 IS NOT NULL ORDER BY created_at DESC,rowid DESC LIMIT 1").get(id);
+    if(patch&&/^[a-f0-9]{64}$/.test(patch.sha256)) return patch.sha256;
+    const report=this.db.prepare('SELECT outcome,summary,result,workspace_evidence FROM reports WHERE request_id=?').get(id);
+    if(!report) return null;
+    try { const sha=JSON.parse(report.workspace_evidence??'null')?.patch_artifact?.sha256; if(/^[a-f0-9]{64}$/.test(sha??'')) return sha; } catch {}
+    return hash(JSON.stringify(canonical({outcome:report.outcome,summary:report.summary,result:report.result})));
   }
   // Record a decision on a finished report. Append-only: a different decision is added and the latest wins; the same decision
   // again is a no-op. accepted and applied also write the 'accepted' event, not_useful the legacy reject event, so readers of
@@ -5883,7 +5922,7 @@ export class Store {
   staleRefusal(id,{record=true}={}) {
     const newer=this.newerRevision(id); if(!newer) return null;
     const recorded=record&&!this.latestDecision(id);
-    if(recorded) this.db.prepare("INSERT INTO decisions(request_id,decision,note,actor,via,at) VALUES(?,'stale',?,'system','revises',?)").run(id,`revised by ${newer.request_id}`,this.stamp());
+    if(recorded) this.db.prepare("INSERT INTO decisions(request_id,decision,note,actor,via,at,actor_kind,result_digest) VALUES(?,'stale',?,'system','revises',?,'policy',?)").run(id,`revised by ${newer.request_id}`,this.stamp(),this.resultDigest(id));
     return {request_id:id,revised_by:newer.request_id,at:newer.at,recorded};
   }
   // Applying a patch is two phases, so that no decision is recorded before the patch is written. reserveApply is the fence: it
@@ -5923,12 +5962,12 @@ export class Store {
     if(!row) throw new Error(`no open apply reservation for ${id}`);
     return {row,current:row.attempt===attempt};
   }
-  confirmApply(id,{attempt,note=null,via='apply'}={}) { return this.transaction(() => {
+  confirmApply(id,{attempt,note=null,via='apply',actorKind=null,actor_kind=null,expectedResultDigest=null,expected_result_digest=null}={}) { return this.transaction(() => {
     const {row,current}=this.currentAttempt(id,attempt);
     if(row.state==='confirmed'&&current) return {request_id:id,decision:'applied',duplicate:true,at:this.stamp()};
     if(row.state!=='applying') throw new Error(`no open apply reservation for ${id}`);
     if(!current) throw new Error(`superseded apply attempt for ${id}: not the current attempt; reserve again`);
-    return this.recordDecision(id,'applied',{note,via,fenced:true});
+    return this.recordDecision(id,'applied',{note,via,fenced:true,actorKind,actor_kind,expectedResultDigest,expected_result_digest});
   }); }
   // force is the owner giving up an uncertain reservation on purpose (the token may be lost); otherwise the current token is required.
   releaseApply(id,{attempt,reason=null,force=false}={}) { return this.transaction(() => {
@@ -5941,12 +5980,17 @@ export class Store {
     } else if(!force&&row.attempt!==attempt) throw new Error(`superseded apply attempt for ${id}: not the current attempt`);
     return {request_id:id,state:'released'};
   }); }
-  recordDecision(id,decision,{note=null,actor='owner',via='cli',fenced=false}={}) {
+  recordDecision(id,decision,{note=null,actor='owner',via='cli',fenced=false,actorKind=null,actor_kind=null,expectedResultDigest=null,expected_result_digest=null}={}) {
     if(actor==='owner'&&(decision==='accepted'||decision==='applied'))assertOrdinaryLocalAttachmentBoundary(this.db,id);
     if(!decisionTypes.includes(decision)) throw new Error(`decision must be one of ${decisionTypes.join(', ')}`);
     const a=this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id); if(!a) throw new Error('assignment not found');
     if(a.status!=='finished') throw new Error('only a finished assignment can be decided');
-    const latest=this.db.prepare('SELECT decision,actor FROM decisions WHERE request_id=? ORDER BY id DESC LIMIT 1').get(id);
+    const kind=deriveActorKind({actor,via,actorKind,actor_kind});
+    const result_digest=this.resultDigest(id);
+    const expected=expectedResultDigest??expected_result_digest;
+    if(expected!==null&&expected!==undefined&&String(expected).toLowerCase()!==result_digest)
+      throw resultChangedError({request_id:id,expected_result_digest:String(expected).toLowerCase(),result_digest});
+    const latest=this.db.prepare('SELECT decision,actor,actor_kind,result_digest FROM decisions WHERE request_id=? ORDER BY id DESC LIMIT 1').get(id);
     if(decision==='stale'&&(actor!=='system'||this.latestDecision(id))) return {request_id:id,decision:latest?.decision??null,duplicate:true};
     // An owner cannot accept or apply a result whose job has a newer revision. The check and the write share this transaction,
     // so a correction that commits first is always seen. It runs before the duplicate shortcut: accepting or applying again after a
@@ -5955,9 +5999,9 @@ export class Store {
     if(actor==='owner'&&!fenced&&(decision==='accepted'||decision==='applied')) {
       const refusal=this.staleRefusal(id); if(refusal) return {request_id:id,stale_refusal:refusal};
     }
-    if(latest&&latest.decision===decision&&latest.actor===actor) return {request_id:id,decision,duplicate:true,at:this.stamp()};
+    if(latest&&latest.decision===decision&&latest.actor===actor&&latest.actor_kind===kind&&latest.result_digest===result_digest) return {request_id:id,decision,actor_kind:kind,result_digest,duplicate:true,at:this.stamp()};
     const at=this.stamp();
-    this.db.prepare('INSERT INTO decisions(request_id,decision,note,actor,via,at) VALUES(?,?,?,?,?,?)').run(id,decision,note,actor,via,at);
+    this.db.prepare('INSERT INTO decisions(request_id,decision,note,actor,via,at,actor_kind,result_digest) VALUES(?,?,?,?,?,?,?,?)').run(id,decision,note,actor,via,at,kind,result_digest);
     if(actor==='owner'&&decision==='applied') this.db.prepare("UPDATE apply_reservations SET state='confirmed',resolved_at=? WHERE request_id=? AND state='applying'").run(at,id);
     if(actor==='owner') {
       this.consumeOnce(id,'decide');
@@ -5966,12 +6010,12 @@ export class Store {
         this.lifecycle(id,'accepted','owner',decision==='applied'?(note?`applied: ${note}`:'applied'):note);
       } else if(decision==='not_useful') this.lifecycle(id,'consumed','owner',note?`rejected: ${note}`:'rejected');
     }
-    return {request_id:id,decision,note,at};
+    return {request_id:id,decision,note,actor,actor_kind:kind,result_digest,via,at};
   }
   // Owner verdicts on a finished report (accept and reject, kept as aliases of decide accepted and not_useful).
-  verdict(id,accepted,note=null) {
-    const r=this.decide(id,accepted?'accepted':'not_useful',{note});
-    return {request_id:id,verdict:accepted?'accepted':'rejected',decision:r.decision,note,at:r.at??this.stamp()};
+  verdict(id,accepted,note=null,opts={}) {
+    const r=this.decide(id,accepted?'accepted':'not_useful',{note,...opts});
+    return {request_id:id,verdict:accepted?'accepted':'rejected',decision:r.decision,note,actor_kind:r.actor_kind??null,result_digest:r.result_digest??null,at:r.at??this.stamp()};
   }
   // Finished reports with no decision for `days` days get decision 'stale' (actor system). Looks back at most 90 days and
   // records at most `limit` per call, oldest first, so a first run on an old database stays small.
