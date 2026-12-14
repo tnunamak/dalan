@@ -73,7 +73,8 @@
       },
       "setupHints": [
         "Open the install link on the computer that runs Cursor, review the server it adds, and install it.",
-        "Cursor shows its own sign-in prompt for the server. Compare the pairing code before approving."
+        "Cursor shows its own sign-in prompt for the server. Compare the pairing code before approving.",
+        "To use Cursor as a local requester instead, run dalan setup --client cursor on the bridge computer."
       ],
       "evidence": {
         "sourceUrl": "https://cursor.com/docs/mcp/install-links",
@@ -94,7 +95,8 @@
       },
       "setupHints": [
         "Open the install link on the computer that runs VS Code. It opens the server editor so you can review the configuration first.",
-        "Start the server from VS Code and finish its sign-in. Compare the pairing code before approving."
+        "Start the server from VS Code and finish its sign-in. Compare the pairing code before approving.",
+        "To use VS Code Copilot as a local requester instead, run dalan setup --client vscode-copilot on the bridge computer."
       ],
       "evidence": {
         "sourceUrl": "https://code.visualstudio.com/api/extension-guides/ai/mcp",
@@ -114,6 +116,86 @@
       ],
       "evidence": {
         "sourceUrl": "https://geminicli.com/docs/tools/mcp-server/",
+        "checkedAt": "2026-12-14",
+        "runtimeTested": false
+      }
+    },
+    {
+      "id": "codex-cli",
+      "name": "OpenAI Codex CLI",
+      "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PGNpcmNsZSBjeD0iMzIiIGN5PSIzMiIgcj0iMzAiIGZpbGw9IiMxMGEzN2YiLz48dGV4dCB4PSIzMiIgeT0iNDIiIGZvbnQtZmFtaWx5PSJzYW5zLXNlcmlmIiBmb250LXNpemU9IjMwIiBmb250LXdlaWdodD0iNzAwIiB0ZXh0LWFuY2hvcj0ibWlkZGxlIiBmaWxsPSIjZmZmIj5DPC90ZXh0Pjwvc3ZnPg==",
+      "verifiedRedirectOrigins": [],
+      "deepLink": null,
+      "setupHints": [
+        "On the bridge computer, run dalan setup --client codex-cli to print local MCP configuration.",
+        "Merge the snippet into Codex config.toml, preserving other entries. Start a new Codex CLI session and check dalan_status."
+      ],
+      "evidence": {
+        "sourceUrl": "https://learn.chatgpt.com/docs/extend/mcp?surface=cli",
+        "checkedAt": "2026-12-14",
+        "runtimeTested": false
+      }
+    },
+    {
+      "id": "zed",
+      "name": "Zed",
+      "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PGNpcmNsZSBjeD0iMzIiIGN5PSIzMiIgcj0iMzAiIGZpbGw9IiMwODRjY2YiLz48dGV4dCB4PSIzMiIgeT0iNDIiIGZvbnQtZmFtaWx5PSJzYW5zLXNlcmlmIiBmb250LXNpemU9IjMwIiBmb250LXdlaWdodD0iNzAwIiB0ZXh0LWFuY2hvcj0ibWlkZGxlIiBmaWxsPSIjZmZmIj5aPC90ZXh0Pjwvc3ZnPg==",
+      "verifiedRedirectOrigins": [],
+      "deepLink": null,
+      "setupHints": [
+        "Run dalan setup --client zed on the bridge computer to print the local configuration, or add --write to merge it into the Zed settings file.",
+        "Add only the Dalan entry and keep your other servers."
+      ],
+      "evidence": {
+        "sourceUrl": "https://zed.dev/docs/ai/mcp",
+        "checkedAt": "2026-12-14",
+        "runtimeTested": false
+      }
+    },
+    {
+      "id": "windsurf",
+      "name": "Windsurf",
+      "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PGNpcmNsZSBjeD0iMzIiIGN5PSIzMiIgcj0iMzAiIGZpbGw9IiMwYjdhNzUiLz48dGV4dCB4PSIzMiIgeT0iNDIiIGZvbnQtZmFtaWx5PSJzYW5zLXNlcmlmIiBmb250LXNpemU9IjMwIiBmb250LXdlaWdodD0iNzAwIiB0ZXh0LWFuY2hvcj0ibWlkZGxlIiBmaWxsPSIjZmZmIj5XPC90ZXh0Pjwvc3ZnPg==",
+      "verifiedRedirectOrigins": [],
+      "deepLink": null,
+      "setupHints": [
+        "Run dalan setup --client windsurf on the bridge computer to print the local configuration, or add --write to merge it into mcp_config.json.",
+        "Add only the Dalan entry and keep your other servers."
+      ],
+      "evidence": {
+        "sourceUrl": "https://docs.windsurf.com/windsurf/cascade/mcp",
+        "checkedAt": "2026-12-14",
+        "runtimeTested": false
+      }
+    },
+    {
+      "id": "opencode",
+      "name": "OpenCode",
+      "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PGNpcmNsZSBjeD0iMzIiIGN5PSIzMiIgcj0iMzAiIGZpbGw9IiMyMTFlMWUiLz48dGV4dCB4PSIzMiIgeT0iNDIiIGZvbnQtZmFtaWx5PSJzYW5zLXNlcmlmIiBmb250LXNpemU9IjMwIiBmb250LXdlaWdodD0iNzAwIiB0ZXh0LWFuY2hvcj0ibWlkZGxlIiBmaWxsPSIjZmZmIj5PPC90ZXh0Pjwvc3ZnPg==",
+      "verifiedRedirectOrigins": [],
+      "deepLink": null,
+      "setupHints": [
+        "Run dalan setup --client opencode on the bridge computer to print the local configuration, or add --write to merge it into opencode.json.",
+        "Add only the Dalan entry and keep your other servers."
+      ],
+      "evidence": {
+        "sourceUrl": "https://opencode.ai/docs/mcp-servers/",
+        "checkedAt": "2026-12-14",
+        "runtimeTested": false
+      }
+    },
+    {
+      "id": "claude-desktop",
+      "name": "Claude Desktop",
+      "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PGNpcmNsZSBjeD0iMzIiIGN5PSIzMiIgcj0iMzAiIGZpbGw9IiNkOTc3NTciLz48dGV4dCB4PSIzMiIgeT0iNDIiIGZvbnQtZmFtaWx5PSJzYW5zLXNlcmlmIiBmb250LXNpemU9IjMwIiBmb250LXdlaWdodD0iNzAwIiB0ZXh0LWFuY2hvcj0ibWlkZGxlIiBmaWxsPSIjZmZmIj5EPC90ZXh0Pjwvc3ZnPg==",
+      "verifiedRedirectOrigins": [],
+      "deepLink": null,
+      "setupHints": [
+        "Run dalan setup --client claude-desktop on the bridge computer to print the local configuration, or add --write to merge it into claude_desktop_config.json.",
+        "Merge only the Dalan entry and keep your other servers, then fully quit and restart Claude Desktop."
+      ],
+      "evidence": {
+        "sourceUrl": "https://modelcontextprotocol.io/quickstart/user",
         "checkedAt": "2026-12-14",
         "runtimeTested": false
       }

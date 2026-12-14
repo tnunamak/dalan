@@ -1,0 +1,75 @@
+# Workers
+
+A worker is the agent that does the work. Any agent can be a Dalan worker if it can:
+
+1. **Connect to an MCP server over HTTPS** (or over `http://127.0.0.1` on the same computer).
+2. **Sign in with OAuth.** Dalan has its own sign-in. The client registers itself, you compare a code, and you approve it with `dalan connect approve`.
+3. **Call tools.** The worker uses `list_pending`, `claim`, `get`, `progress` and `finish`.
+
+Hosted chat agents, coding CLIs and your own programs all qualify. Dalan does not start the worker or pay for it; the worker uses its own account and limits.
+
+## Pick a guide
+
+| Worker | Runs where | Starts work how | Guide |
+|---|---|---|---|
+| ChatGPT | OpenAI's cloud | A message in its chat, or Dalan's wake event | [ChatGPT](chatgpt.md) |
+| Claude (claude.ai, Claude Desktop) | Anthropic's cloud | A message in its chat | [Claude](claude-chat.md) |
+| Muse | Meta's cloud | A wake hook that checks Dalan | [Muse](muse.md) |
+| Gemini | Google's cloud, or Gemini CLI on a computer | A message, or a scheduled CLI run | [Gemini](gemini.md) |
+| Claude Code, Codex CLI, opencode, or your own program | A computer you control | A prompt, a schedule, or a loop | [Self-hosted](self-hosted.md) |
+
+## Connect any worker
+
+On the bridge computer, open a pairing window for a worker name:
+
+```sh
+dalan connect start --worker NAME
+```
+
+In the worker's client, add a custom MCP server (some apps call it a connector) with the private connector URL that Dalan printed when you installed it. Start the client's sign-in. Then, on the bridge computer:
+
+```sh
+dalan connect pending
+dalan connect approve CODE --worker NAME
+```
+
+Approve only when the code matches the one on the sign-in page and the worker name is right. A client on your own computer also needs `--confirm-redirect` with the redirect that `pending` shows. To disconnect a worker, run `dalan connect revoke NAME`.
+
+## How a worker finds work
+
+Queuing a job does not start the worker. Something must start a run that checks Dalan:
+
+| Way | How | Good for |
+|---|---|---|
+| A message | You paste the job prompt into the worker's chat. | Trying it out; occasional jobs |
+| A schedule | The worker's own scheduled task runs the standing prompt. | Hosted agents that offer schedules |
+| A wake signal | A small script checks `dalan connect signal-token`'s URL and starts a run when there is work. | Workers you can start from a script |
+| A wake event | Dalan sends a signed `assignment.available` event to a worker that subscribed. | Clients that support MCP event subscriptions |
+
+Each run does the same loop: `list_pending`, `claim`, `get`, work, `progress`, `finish`. Print the standing instructions for a worker and paste them into its schedule or system prompt:
+
+```sh
+dalan worker prompt NAME
+```
+
+Details: [waking a worker](../pull-workers.md).
+
+## What a worker can do
+
+| Worker tools | What they do | Needs |
+|---|---|---|
+| `list_pending`, `claim`, `get`, `progress`, `release`, `finish` | Find, claim, report and finish jobs | Always |
+| `ack_message` | Confirm a message you sent with `dalan tell` | Always |
+| `list_files`, `read_file`, `apply_patch`, `run_check`, `workspace_result`, `artifact_chunk` | Work on a repository at a pinned commit, run your checks, attach files | `--enable-workspace` and `dalan worker allow NAME OWNER/REPO` |
+| `list_tools`, `call_tool_read`, `call_tool_write` | Call tools you give it, such as a command on your computer | A tool attached to the job or granted to the worker ([host tools](../features/host-tools.md)) |
+| `notify_owner` | Send you a short alert | An alert route on your bridge |
+
+A worker sees only the repositories, tools and jobs you grant. It never sees your credentials.
+
+## Limits to plan for
+
+- **Run length.** Many hosted agents end a run after a few minutes, and end a single tool call sooner. Keep jobs small, or let the worker save progress and resume in its next run. If a client always stops at a fixed time, set it in `limits.json` as `worker_run_cap_ms` (see the [worker client guide](../worker-clients.md#hosted-clients-with-a-fixed-run-limit)).
+- **Account limits.** Each worker uses its own plan's usage. When a worker reports a usage break, `dalan wait` exits with code 5.
+- **Checks on macOS.** Running a repository's tests on the bridge computer needs Linux. On macOS, jobs run with `--execution none`.
+
+More: [connect a worker client](../worker-clients.md) has exact steps for Claude Code, Codex CLI and opencode, and the rules for any client.
