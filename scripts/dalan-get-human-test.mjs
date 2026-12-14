@@ -58,7 +58,9 @@ test('on a terminal, get prints a human view with the result and the next comman
     assert.equal(JSON.parse(asJson.stdout.trim().split('\n').at(-1)).report.result, 'The answer is 42.');
     const pipedOut = await piped(['get', ID], b.env);
     assert.equal(pipedOut.code, 0, pipedOut.stderr);
-    assert.equal(pipedOut.stdout, JSON.stringify(finished, null, 2) + '\n', 'piped output is today\'s JSON byte for byte');
+    // The bridge's record byte for byte, plus the one field the CLI adds for a finished job: who checked its change.
+    const { verificationEvidence } = await import('../src/forge-verification.mjs');
+    assert.equal(pipedOut.stdout, JSON.stringify({ ...finished, verification_evidence: verificationEvidence(finished) }, null, 2) + '\n', 'piped output is today\'s JSON byte for byte');
   } finally { await b.close(); }
 });
 
@@ -85,7 +87,9 @@ test('on a terminal, wait prints one human line and keeps its exit code; piped o
     assert.equal(human.code, 0, human.stdout);
     assert.ok(human.stdout.split('\n').includes(`Job ${ID}: finished. Read it with: dalan get ${ID}`), human.stdout);
     assert.doesNotMatch(human.stdout, /[{}]/);
-    assert.equal((await piped(['wait', ID], done.env)).stdout, JSON.stringify({ request_id: ID, status: 'finished' }) + '\n');
+    const { verificationEvidence } = await import('../src/forge-verification.mjs');
+    assert.equal((await piped(['wait', ID], done.env)).stdout, JSON.stringify({ request_id: ID, status: 'finished',
+      verification_evidence: verificationEvidence({ request_id: ID, status: 'finished' }) }) + '\n');
     assert.match((await tty(['wait', ID, '--json'], done.env)).stdout, /"status":"finished"/);
   } finally { await done.close(); }
   const late = await bridge('wait-timeout', { request_id: ID, status: 'timeout' });

@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { applyPatch, materializeDecision } from '../src/patch-apply.mjs';
+import { applyPatch, materializeDecision, publicationVerificationLine } from '../src/patch-apply.mjs';
 import { artifactSecretRule, artifactSecretRuleEpoch, registerSecret } from '../src/redaction.mjs';
 import { buildResultText } from '../src/acp-bridge.mjs';
 
@@ -144,6 +144,7 @@ function materializeFenceProbe(changes = [], initial = {}, gates = null) {
   const materialize = new Function(
     'readMaterializeGrant', 'materializeDecision', 'publicationBudget', 'MAX_MATERIALIZE_PATCH_BYTES',
     'fs', 'os', 'path', 'createHash', 'listPatchFiles', 'writableScope', 'materializePatch', 'publicationError',
+    'publicationVerificationLine', 'recordPublication', 'PUBLICATION_LOG',
     source.slice(start, end).replace('export ', '') + '\nreturn materialize;',
   )(
     () => gates ? gates.policy : ({}),
@@ -164,6 +165,7 @@ function materializeFenceProbe(changes = [], initial = {}, gates = null) {
       return { pr_url: 'fixture-result-no-provider' };
     },
     (publicationCode, message) => Object.assign(new Error(message), { publicationCode }),
+    publicationVerificationLine, () => {}, 'materialize-audit.jsonl',
   );
   let checks = 0;
   const run = ({dryRun, approve, standingOnly} = {}) => materialize({

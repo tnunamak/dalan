@@ -1,0 +1,187 @@
+// Who checked a finished job's change, and with what result (docs/design/forge-verification.md).
+// Each label is set by the one function that reads its source, so a weaker source can never be shown as a stronger one:
+// bridge_verified from the bridge's delegated result, forge_ci from the forge for the exact published head SHA,
+// worker_attested from the worker's own runs. not_run carries every reason with its fix.
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { ghEnv } from './gh-env.mjs';
+import { redactSinkText } from './redaction.mjs';
+
+// Same file and line format as the materialize audit log of PR #945, so both write one record.
+export const PUBLICATION_LOG = 'materialize-audit.jsonl';
+// GitHub usually creates check runs within a minute of a push; after this long, none means the repository has no CI for it.
+export const FORGE_START_GRACE_MS = 10 * 60 * 1000;
+const repoPattern = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/, sha40 = /^[a-f0-9]{40}$/, sha256 = /^[a-f0-9]{64}$/;
+const text = (value, max = 200) => typeof value === 'string' ? value.replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, max) : null;
+const prNumber = (url, repo) => { const prefix = 'https://github.com/' + repo.toLowerCase() + '/pull/', tail = String(url).toLowerCase().startsWith(prefix) ? String(url).slice(prefix.length) : '';
+  return /^[1-9]\d{0,9}$/.test(tail) ? Number(tail) : null; };
+const githubUrl = value => typeof value === 'string' && /^https:\/\/github\.com\/[^\s]{1,400}$/.test(value) ? value : null;
+
+function readLog(file) {
+  try {
+    const entry = fs.lstatSync(file);
+    if (!entry.isFile() || entry.isSymbolicLink()) return [];
+    return fs.readFileSync(file, 'utf8').split('\n').flatMap(line => { try { return [JSON.parse(line)]; } catch { return []; } });
+  } catch { return []; }
+}
+
+// One line per confirmed draft: the binding from job and sealed patch to the head SHA Dalan verified on the forge.
+export function recordPublication(grantFile, { request_id, repo, patch_sha256, branch, pr_url, head_sha }, now = new Date()) {
+  const log = path.join(path.dirname(grantFile), PUBLICATION_LOG);
+  if (readLog(log).some(row => row?.request_id === request_id && row.pr_url === pr_url && row.head_sha === head_sha)) return;
+  fs.appendFileSync(log, JSON.stringify({ at: now.toISOString(), request_id, repo, patch_sha256, branch, pr_url, head_sha }) + '\n', { mode: 0o600 });
+}
+
+// The newest record for this job and, when known, this exact repository and sealed patch. A record for another patch is not this result.
+export function readPublication(grantFile, requestId, { repo = null, patchSha256 = null } = {}) {
+  const valid = row => row?.request_id === requestId && typeof row.repo === 'string' && repoPattern.test(row.repo) &&
+    sha40.test(row.head_sha ?? '') && sha256.test(row.patch_sha256 ?? '') &&
+    prNumber(row.pr_url, row.repo) !== null &&
+    (!repo || row.repo.toLowerCase() === repo.toLowerCase()) && (!patchSha256 || row.patch_sha256 === patchSha256);
+  return readLog(path.join(path.dirname(grantFile), PUBLICATION_LOG)).filter(valid).at(-1) ?? null;
+}
+
+// Two reads by commit SHA with the requester's own gh. Throws a forge_ci_unreadable error with gh's (redacted) words.
+export function readForgeChecks({ repo, headSha, gh = process.env.DALAN_GH || 'gh', timeoutMs = 10000 }) {
+  const api = route => {
+    const r = spawnSync(gh, ['api', '-H', 'Accept: application/vnd.github+json', route], { env: { ...ghEnv(), GH_HOST: 'github.com' },
+      encoding: 'utf8', timeout: timeoutMs, killSignal: 'SIGKILL', maxBuffer: 8 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
+    if (r.error || r.status !== 0) {
+      const said = redactSinkText(String(r.stderr || r.error?.message || '').trim()).replace(/\s+/g, ' ').slice(-300);
+      throw Object.assign(new Error('forge_ci_unreadable: gh api ' + route + ' failed' + (said ? ': ' + said : '')), { code: 'forge_ci_unreadable' });
+    }
+    try { return JSON.parse(r.stdout); }
+    catch { throw Object.assign(new Error('forge_ci_unreadable: gh api ' + route + ' did not return JSON'), { code: 'forge_ci_unreadable' }); }
+  };
+  return { checkRuns: api(`repos/${repo}/commits/${headSha}/check-runs?filter=latest&per_page=100`), status: api(`repos/${repo}/commits/${headSha}/status?per_page=100`) };
+}
+
+const PASSED = new Set(['success']), SKIPPED = new Set(['neutral', 'skipped']);
+// The forge's answer for one commit. Only entries that name this exact SHA count; everything else is ignored, never reused.
+export function forgeVerdict({ checkRuns, status }, { publication, now = Date.now() }) {
+  const headSha = publication.head_sha;
+  const runs = Array.isArray(checkRuns?.check_runs) ? checkRuns.check_runs.filter(run => run?.head_sha === headSha) : [];
+  const statuses = status?.sha === headSha && Array.isArray(status.statuses) ? status.statuses : [];
+  const checks = [
+    ...runs.map(run => ({ name: text(run.name), kind: 'check_run', conclusion: text(run.conclusion, 40), url: githubUrl(run.html_url),
+      state: run.status !== 'completed' ? 'pending' : PASSED.has(run.conclusion) ? 'passed' : SKIPPED.has(run.conclusion) ? 'skipped' : 'failed' })),
+    ...statuses.map(row => ({ name: text(row?.context), kind: 'status', conclusion: text(row?.state, 40), url: githubUrl(row?.target_url),
+      state: row?.state === 'success' ? 'passed' : row?.state === 'pending' ? 'pending' : 'failed' })),
+  ];
+  const incomplete = Number.isSafeInteger(checkRuns?.total_count) && checkRuns.total_count > (checkRuns.check_runs?.length ?? 0);
+  const has = state => checks.some(check => check.state === state);
+  const state = has('failed') ? 'failed' : incomplete ? null : has('pending') ? 'pending' : has('passed') ? 'passed' : null;
+  const base = { head_sha: headSha, pr_url: publication.pr_url, repo: publication.repo, observed_at: new Date(now).toISOString() };
+  if (state) return { entry: { label: 'forge_ci', state, by: `${publication.repo} CI on ${headSha.slice(0, 12)} (${publication.pr_url})`, ...base, checks } };
+  if (incomplete) return { reason: 'forge_ci_unreadable', detail: `more than ${checkRuns.check_runs?.length ?? 0} check runs; Dalan read only the first page`, ...base };
+  const age = now - Date.parse(publication.at);
+  // Nothing has reported yet on a fresh draft: CI may not have started. Say pending, not "no CI".
+  if (!checks.length && Number.isFinite(age) && age >= 0 && age < FORGE_START_GRACE_MS)
+    return { entry: { label: 'forge_ci', state: 'pending', by: `${publication.repo} CI on ${headSha.slice(0, 12)} (${publication.pr_url})`, ...base, checks, note: 'no check has started yet' } };
+  return { reason: 'forge_ci_none', ...base };
+}
+
+// Every reason a change can stay unchecked, with what to do about it. Placeholders: {id}, {repo}.
+const publish = 'Have the repository\'s CI check it: dalan materialize {id} --dir CHECKOUT (or dalan_publish), then dalan get {id}.';
+const hostPlan = 'Or check it on your computer: dalan checks enable {repo}, add a verification_plan for {repo} in checks.json, and submit with --execution host.';
+const hostCouldNotRun = reason => ['The owner host could not run the verification plan (' + reason + '); see dalan get {id} --json.', publish];
+const FIXES = {
+  owner_plan_not_recorded: [publish, hostPlan],
+  bridge_verification_not_recorded: [publish, hostPlan],
+  owner_plan_empty: ['The owner verification_plan for {repo} lists no checks; add check IDs to it.', publish],
+  owner_plan_invalid: ['The owner verification_plan for {repo} is invalid; fix it in checks.json.', publish],
+  host_execution_not_used: ['The job ran without owner host execution; resubmit with --execution host to use owner checks.', publish],
+  worker_started_check_only: ['Only the worker ran checks, which Dalan does not count as verification.', publish, hostPlan],
+  dependency_preparation_timed_out: ['The owner host ran out of time preparing dependencies; run dalan prepare-deps on a checkout of {repo}, then resubmit.', publish],
+  scope_paths_read_isolation_unavailable: ['A check needs to read the whole checkout; grant a repository-wide read for {repo} if you mean to.', publish],
+  no_check_for_changed_paths: ['No owner check covers the changed files; add one for {repo} (dalan checks enable {repo} --check CHECK --argv JSON).', publish],
+  check_not_allowlisted: ['The check is not allowed on the owner host; allow it with dalan checks enable {repo}.', publish],
+  host_busy: ['The owner host was busy; dalan get {id} later shows a result if the check runs.', publish],
+  ...Object.fromEntries(['host_execution_not_admitted', 'verification_install_unsupported', 'verification_definition_changed', 'host_execution_input_mismatch',
+    'host_immutable_snapshot_unavailable', 'host_stop_unverified', 'host_execution_unavailable', 'candidate_changed', 'required_checks_not_run',
+    'bridge_check_missing', 'candidate_not_recorded', 'candidate_identity_not_recorded', 'verification_interrupted', 'verification_interrupted_unconfirmed',
+    'verification_materialization_interrupted', 'verification_materialization_not_scheduled', 'verification_materialization_unavailable', 'verification_not_settled', 'verification_session_lost'].map(reason => [reason, hostCouldNotRun(reason)])),
+  not_published: [publish],
+  forge_ci_none: ['The repository\'s CI ran no check on the published commit; add a workflow that runs on pull_request, or use owner host checks.', hostPlan],
+  forge_ci_unreadable: ['Dalan could not read the forge\'s checks; check gh auth status --hostname github.com, then dalan get {id}.'],
+  no_change_to_check: ['Nothing to check: the job made no change. If you expected one, read the report with dalan get {id}.'],
+};
+export const NOT_RUN_REASONS_WITH_FIXES = Object.freeze(Object.keys(FIXES));
+export function notRunFix(reason, { id = 'ID', repo = 'OWNER/REPO' } = {}) {
+  const fix = FIXES[reason] ?? ['Dalan did not check it (' + reason + ').', publish];
+  return fix.map(line => line.replaceAll('{repo}', repo || 'OWNER/REPO').replaceAll('{id}', id || 'ID'));
+}
+
+// The bridge's own verdict, only from the bridge-derived delegated result (issuer bridge_finish).
+function bridgeEntry(verification) {
+  if (!verification) return null;
+  const pending = verification.state === 'not_run' && verification.reason === 'verification_pending';
+  if (!['passed', 'failed'].includes(verification.state) && !pending) return null;
+  const plan = verification.plan?.id ? ` (plan ${verification.plan.id} v${verification.plan.version})` : '';
+  return { label: 'bridge_verified', state: pending ? 'pending' : verification.state, by: 'owner host checks' + plan,
+    checks: (verification.checks ?? []).map(check => ({ name: check.check_id, state: check.state, ...(check.reason ? { reason: check.reason } : {}) })) };
+}
+// What the worker said it ran. Data from the worker, labelled so, never the answer to "was it checked".
+function workerEntry(job) {
+  const runs = (Array.isArray(job?.worker_runs) ? job.worker_runs : []).filter(run => Number.isInteger(run?.exit_code));
+  return runs.length ? { label: 'worker_attested', state: 'reported', by: 'the worker (not checked by Dalan)',
+    runs: runs.map(run => ({ command: text(run.command, 300), exit_code: run.exit_code })) } : null;
+}
+
+export const jobRepo = job => { const repo = job?.assignment?.inputs?.[0]?.github_repo; return typeof repo === 'string' && repoPattern.test(repo) ? repo : null; };
+export const jobPatchSha256 = job => { const sha = job?.report?.workspace_evidence?.patch_artifact?.sha256; return sha256.test(sha ?? '') ? sha : null; };
+
+const pickForge = forge => Object.fromEntries(['detail', 'head_sha', 'pr_url'].filter(key => forge[key]).map(key => [key, forge[key]]));
+/** The answer for one finished job. forge is the result of forgeVerdict, or {reason} when no forge read applies. */
+export function verificationEvidence(job, { forge = null, repo = jobRepo(job) } = {}) {
+  const id = job?.request_id ?? 'ID';
+  const verification = job?.report?.delegated_result?.verification ?? null;
+  const evidence = [bridgeEntry(verification), forge?.entry ?? null, workerEntry(job)].filter(Boolean);
+  const decisive = evidence.find(entry => entry.label === 'bridge_verified') ?? evidence.find(entry => entry.label === 'forge_ci');
+  if (decisive) return { label: decisive.label, state: decisive.state, by: decisive.by, evidence };
+  const reasons = [];
+  if (!jobPatchSha256(job)) reasons.push('no_change_to_check');
+  else {
+    reasons.push(verification ? verification.reason : 'bridge_verification_not_recorded');
+    if (forge?.reason) reasons.push(forge.reason);
+  }
+  return { label: 'not_run', state: 'not_run', by: null,
+    reasons: [...new Set(reasons.filter(Boolean))].map(reason => ({ reason, ...(forge?.reason === reason ? pickForge(forge) : {}), fix: notRunFix(reason, { id, repo }) })),
+    evidence };
+}
+
+/** CLI entry: bind to the local publication record, read the forge for that SHA, and answer. Never throws. */
+export function readJobVerification(job, options = {}) {
+  try { return answerJob(job, options); }
+  catch { return null; } // A malformed record must not cost the requester the result it is reading.
+}
+function answerJob(job, { grantFile, read = readForgeChecks, now = Date.now() }) {
+  if (job?.status !== 'finished') return null;
+  const patch = jobPatchSha256(job), repo = jobRepo(job);
+  if (!patch) return verificationEvidence(job, { repo });
+  const publication = grantFile ? readPublication(grantFile, job.request_id, { repo, patchSha256: patch }) : null;
+  if (!publication) return verificationEvidence(job, { forge: { reason: 'not_published' }, repo });
+  let forge;
+  try { forge = forgeVerdict(read({ repo: publication.repo, headSha: publication.head_sha }), { publication, now }); }
+  catch (error) { forge = { reason: 'forge_ci_unreadable', detail: String(error?.message ?? error).slice(0, 400), head_sha: publication.head_sha, pr_url: publication.pr_url }; }
+  return verificationEvidence(job, { forge, repo });
+}
+
+// The terminal lines of `dalan get`: who checked it, or why nobody did and what to do.
+export function verificationLines(view) {
+  // A job with no change (a question, a review) has nothing to check; the JSON still says so.
+  if (!view || view.label === 'not_run' && view.reasons.every(r => r.reason === 'no_change_to_check')) return [];
+  const lines = [];
+  if (view.label === 'not_run') {
+    lines.push('Checked: not_run (' + view.reasons.map(r => r.reason).join(', ') + ')');
+    for (const fix of [...new Set(view.reasons.flatMap(r => r.fix))]) lines.push('  Fix: ' + fix);
+  } else {
+    const decisive = view.evidence.find(entry => entry.label === view.label);
+    const counts = ['passed', 'failed', 'pending', 'skipped'].map(state => [state, decisive.checks.filter(c => c.state === state).length]).filter(([, n]) => n);
+    lines.push(`Checked: ${view.label} ${view.state} by ${view.by}${counts.length ? ': ' + counts.map(([s, n]) => n + ' ' + s).join(', ') : ''}`);
+    for (const check of decisive.checks.filter(c => c.state === 'failed').slice(0, 5)) lines.push(`  failed: ${check.name}${check.url ? ' ' + check.url : ''}`);
+  }
+  // Worker runs already print above with their own worker_reported label (src/worker-runs.mjs).
+  return lines;
+}
