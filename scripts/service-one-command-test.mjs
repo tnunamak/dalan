@@ -434,6 +434,38 @@ try {
       assert.deepEqual(box.gozar.fake.state.calls, [], '--write-units-only: Gozar is not asked for anything');
       assert.ok(written.units.every(unit => fs.existsSync(path.join(unitDirOf(box), unit))));
     }
+    // A failed ordinary Linux write must not leave a malformed unit under a final name.
+    {
+      const box = seamsFor('wuo-part', 'linux'), home = options(box).home, dir = unitDirOf(box);
+      const unexpected = () => { throw new Error('offline unit preview performed a live operation'); };
+      const prepare = () => installService(options(box, { writeUnitsOnly: true }),
+        { ...box.seams, spawn: unexpected, waitForSocket: unexpected, freePort: unexpected });
+      const write = fs.writeFileSync;
+      let attempted = 0;
+      try {
+        fs.writeFileSync = (file, value, options) => {
+          if (typeof file === 'string' && file.startsWith(dir + path.sep) && ++attempted === 2) {
+            write.call(fs, file, value.slice(0, 7), options);
+            throw Object.assign(new Error('fixture partial unit write'), { code: 'EIO' });
+          }
+          return write.call(fs, file, value, options);
+        };
+        await assert.rejects(prepare(), /fixture partial unit write/);
+      } finally { fs.writeFileSync = write; }
+      assert.equal(attempted, 2, 'the second unit write was interrupted after bytes were written');
+      assert.deepEqual(fs.readdirSync(dir), [], 'OfflineLinuxPreviewDoesNotPublishAnIncompleteUnitSet');
+      const written = await prepare();
+      const files = written.units.map(name => path.join(dir, name));
+      const inodes = files.map(file => fs.lstatSync(file, { bigint: true }).ino);
+      const bytes = files.map(file => fs.readFileSync(file, 'utf8'));
+      assert.ok(bytes.every(contents => contents.length > 7));
+      assert.deepEqual((await prepare()).units, written.units);
+      assert.deepEqual(files.map(file => fs.lstatSync(file, { bigint: true }).ino), inodes);
+      assert.deepEqual(fs.readdirSync(dir).sort(), [...written.units].sort(), 'private staging is cleaned up');
+      assert.equal(fs.existsSync(home), false);
+      assert.deepEqual(box.gozar.fake.state.calls, []);
+      console.log('PASS OfflineLinuxPreviewDoesNotPublishAnIncompleteUnitSet');
+    }
     // Offline launchd preparation is create-only even if the existing file
     // still carries Dalan's own generation marker.
     {

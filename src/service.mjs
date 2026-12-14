@@ -400,6 +400,34 @@ function writeUnits(dir, files) {
   }
 }
 
+function writeUnitPreview(dir, files) {
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const hasExactUnit = (file, text) => {
+    const info = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (!info) return false;
+    if (!info.isFile() || fs.readFileSync(file, 'utf8') !== text) {
+      fail(`${file} already exists with different contents; refusing to replace it`);
+    }
+    return true;
+  };
+  const missing = Object.entries(files).filter(([name, text]) => !hasExactUnit(path.join(dir, name), text));
+  if (!missing.length) return;
+  const staging = fs.mkdtempSync(path.join(dir, '.dalan-unit-preview-'));
+  try {
+    // Do not expose any new unit name until every absent unit has been written in full.
+    for (const [name, text] of missing) fs.writeFileSync(path.join(staging, name), text, { mode: 0o644, flag: 'wx' });
+    for (const [name, text] of missing) {
+      const file = path.join(dir, name);
+      try { fs.linkSync(path.join(staging, name), file); }
+      catch (error) {
+        if (error.code !== 'EEXIST' || !hasExactUnit(file, text)) throw error;
+      }
+    }
+  } finally {
+    fs.rmSync(staging, { recursive: true, force: true });
+  }
+}
+
 function runCommand(command, args, { env, spawn = spawnSync, timeout = 30000 } = {}) {
   const result = spawn(command, args, { encoding: 'utf8', env, timeout, maxBuffer: 1024 * 1024 });
   if (result.error) {
@@ -563,7 +591,7 @@ async function installServiceLocked(o, seams) {
     if (replaceLegacyUnit) fail('rerun without --write-units-only to enroll an existing service for updates');
     if (mac) {
       for (const [filename, text] of Object.entries(files)) writeAgentPreviewFile(path.join(unitDir, filename), text);
-    } else writeUnits(unitDir, files);
+    } else writeUnitPreview(unitDir, files);
     return { schema_version: 1, home: o.home, unit: mac ? labels.service : `${name}.service`, units: Object.keys(files), target: o.target.value, started: false, route: null, port_checked: false };
   }
   gozar = seams.gozar ?? await resolveGozar({ env, home: previous?.gozar_home ?? pending?.home ?? gozarHome, custody: previous?.route_custody });
