@@ -46,7 +46,7 @@ import {parseW2SubmitConsent,reconcileW2SubmitConsent,w2SubmitEnvelope,assertW2S
 import { cliCommand } from '../src/cli-name.mjs';
 import { applyPatch, listPatchFiles, materialize, readMaterializeGrant, patchMatchesWorktree, worktreeRoot, resolveUploadedApplyPatch } from '../src/patch-apply.mjs';
 import { terminalSafe, jsonTerminalSafe } from '../src/terminal-safe.mjs';
-import { hasInstalledDatabase, legacyMarkerPath, loadOwnerWorkers, parseWorkers, submitTarget, submitFreshExplicitTarget, updateWorkerRepoPolicy, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT, LEGACY_PROFILE } from '../src/workers.mjs';
+import { hasInstalledDatabase, legacyMarkerPath, loadOwnerWorkers, parseWorkers, submitTarget, submitFreshExplicitTarget, updateWorkerRepoPolicy, addWorker, removeWorker, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT, LEGACY_PROFILE } from '../src/workers.mjs';
 import { adminSocketPathError, adminSocketPath } from '../src/admin-socket.mjs';
 import { answerThroughJournal, MAX_ANSWER_BYTES } from '../src/answer-journal.mjs';
 import { SESSION_ID, readJsonPrivate, sessionPath } from '../integrations/t3/acp-kit/src/session-store.mjs';
@@ -61,6 +61,37 @@ console.error=(...parts)=>writeStderr(...parts.map(part=>typeof part==='string'?
 let endNote=null;
 const args = process.argv.slice(2), command = args.shift(), json = args.includes('--json');
 const home=os.homedir(), root=defaultPath(home,'.local/share/dot-bridge'), socket=adminSocketPath(root), receipts=path.join(root,'receipts');
+
+// Add or remove a worker name in workers.json. A running service reads the names once at start, so the reply names the one
+// restart command that makes it take effect; `remove` also revokes the worker's connect client when the service answers.
+async function workerAddRemove({action,name,file,root,request,operator}) {
+  const dbFile=path.join(root,'bridge.db'),haveDb=fs.existsSync(dbFile);
+  let revoked=false;
+  if(action==='add') {
+    if(!addWorker(file,name)) throw new Error(`worker "${name}" already exists; list workers with dalan worker list`);
+    if(haveDb) {
+      const db=new DatabaseSync(dbFile);
+      try {
+        db.exec('PRAGMA busy_timeout=5000');
+        if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='relationships'").get()) ensureWorkerRelationship(db,name);
+      } finally { db.close(); }
+    }
+  } else {
+    let claimed=0;
+    if(haveDb) {
+      const db=new DatabaseSync(dbFile,{readOnly:true});
+      try { claimed=db.prepare("SELECT count(*) AS n FROM assignments WHERE target_worker=? AND status='claimed'").get(name)?.n??0; } catch { /* no queue tables yet */ } finally { db.close(); }
+    }
+    removeWorker(file,name,claimed);
+    // The service still knows the name until it restarts, so it can revoke; no service or no connection is not an error.
+    try { await request('/connect/revoke','POST',{worker:name},{'x-operator-key':operator()}); revoked=true; } catch { /* no running service, or no active connection */ }
+  }
+  const {serviceRestartCommand}=await import('../src/service.mjs');
+  const restart=serviceRestartCommand(home);
+  const next=restart?`Restart the service so it takes effect: ${restart}`:`Restart your Dalan service so it takes effect (no installed service was found for ${home}).`;
+  const text=`${action==='add'?`added worker ${name} (no repositories granted; use dalan worker allow ${name} OWNER/REPO)`:`removed worker ${name}${revoked?' and revoked its connection':''}`}\n${next}${action==='add'?`\nThen: dalan connect start --worker ${name}`:''}`;
+  return {worker:name,action,...(action==='remove'?{connection_revoked:revoked}:{}),restart_command:restart,text};
+}
 
 function workerSetup() {
   const configDir=defaultPath(home,'.config/dot-bridge');
@@ -565,7 +596,7 @@ async function main() {
     }
     case 'worker': {
       const [action,name,repo,...extra]=args.filter(a=>a!=='--json');
-      if(args.filter(a=>a==='--json').length>1) throw new Error('usage: dalan worker allow|deny NAME OWNER/REPO [--json] | worker list [NAME] [--json] | worker prompt NAME [--json]');
+      if(args.filter(a=>a==='--json').length>1) throw new Error('usage: dalan worker add|remove NAME [--json] | worker allow|deny NAME OWNER/REPO [--json] | worker list [NAME] [--json] | worker prompt NAME [--json]');
       const file=readEnv('DALAN_WORKERS_FILE')||defaultPath(home,'.config/dot-bridge/workers.json');
       if(action==='prompt') {
         if(!name||repo!==undefined||extra.length) throw new Error('usage: dalan worker prompt NAME [--json]');
@@ -596,8 +627,14 @@ async function main() {
           return {worker,...policy,...(unaudited?{unaudited_grants:unaudited}:{}),...(integrityNote?{audit_integrity_error:integrityNote}:{}),changes:changes.slice(-20),change_count:changeCount,changes_truncated:!history.complete||changes.length>20,
             ...(history.error?{changes_error:history.error}:{}),...(!fs.existsSync(file)?{warning:missingProfileWarning(worker,policy)}:{})};
         });
-        if(!json) { result=policies.map(policy=>`${policy.worker}: ${policy.mode}${policy.repos?.length?` (${policy.repos.join(', ')})`:''}${policy.warning?` WARNING: ${policy.warning}`:''}${policy.changes.map(event=>`\n  ${event.at} uid=${event.actor.host_uid}: ${event.before.repos?.join(', ')||'(none)'} -> ${event.after.repos?.join(', ')||'(none)'}`).join('')}${policy.changes_truncated?`\n  showing ${policy.changes.length} retained changes; ${policy.change_count===null?'older history count unknown':`${policy.change_count} recorded changes in total`}`:''}${policy.changes_error?`\n  WARNING: ${policy.changes_error}`:''}${policy.audit_integrity_error?`\n  WARNING: ${policy.audit_integrity_error}`:''}`).join('\n')||'No workers configured.'; plainOutput=true; }
+        if(!json) { result=policies.map(policy=>`${policy.worker}: ${policy.mode}${policy.repos?.length?` (${policy.repos.join(', ')})`:''}${policy.warning?` WARNING: ${policy.warning}`:''}${policy.changes.map(event=>`\n  ${event.at} uid=${event.actor.host_uid}${event.source?.startsWith('worker-')?` ${event.source}`:''}: ${event.before.repos?.join(', ')||'(none)'} -> ${event.after.repos?.join(', ')||'(none)'}`).join('')}${policy.changes_truncated?`\n  showing ${policy.changes.length} retained changes; ${policy.change_count===null?'older history count unknown':`${policy.change_count} recorded changes in total`}`:''}${policy.changes_error?`\n  WARNING: ${policy.changes_error}`:''}${policy.audit_integrity_error?`\n  WARNING: ${policy.audit_integrity_error}`:''}`).join('\n')||'No workers configured.'; plainOutput=true; }
         else result={workers:policies};
+        break;
+      }
+      if(action==='add'||action==='remove') {
+        if(!name||repo!==undefined||extra.length) throw new Error(`usage: dalan worker ${action} NAME [--json]`);
+        const {text,...summary}=await workerAddRemove({action,name,file,root,request,operator});
+        if(json) result=summary; else { result=text; plainOutput=true; }
         break;
       }
       if(!['allow','deny'].includes(action)||!name||!repo||extra.length) throw new Error('usage: dalan worker allow|deny NAME OWNER/REPO [--json]');

@@ -362,6 +362,7 @@
   "node scripts/legacy-acquisition-guidance-test.mjs",
   "node scripts/worker-repo-policy-test.mjs",
   "node scripts/worker-grant-audit-test.mjs",
+  "node scripts/worker-add-remove-test.mjs",
   "node scripts/worker-grant-audit-integrity-test.mjs",
   "node scripts/worker-repo-policy-e2e.mjs",
   "node --test scripts/destination-revision-admission-test.mjs",

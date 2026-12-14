@@ -4,7 +4,7 @@ Muse, Meta's hosted agent, can claim Dalan jobs through a remote MCP server. It 
 
 ## Connect
 
-1. On the bridge computer: `dalan connect start --worker muse`.
+1. On the bridge computer: `dalan connect start --worker muse`. If you did not install with `--worker muse`, run `dalan worker add muse` first and restart the service as it prints; `connect start` refuses a name that is not a configured worker.
 2. In Muse, add a remote MCP server with the full private connector URL and start its sign-in. Muse's callback is `https://agent.meta.ai/api/hatch/oauth/callback`.
 3. On the bridge computer, compare the code with `dalan connect pending`, then `dalan connect approve CODE --worker muse`.
 4. Submit a job with `--worker muse`, and ask Muse to claim and finish that request ID.

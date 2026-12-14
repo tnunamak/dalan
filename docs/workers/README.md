@@ -35,6 +35,20 @@ dalan connect approve CODE --worker NAME
 
 Approve only when the code matches the one on the sign-in page and the worker name is right. A client on your own computer also needs `--confirm-redirect` with the redirect that `pending` shows. To disconnect a worker, run `dalan connect revoke NAME`.
 
+## Add a worker
+
+`dalan service install --worker NAME` names the workers when you install. To add one later, without reinstalling:
+
+```sh
+dalan worker add NAME
+```
+
+Names are lowercase letters, digits, `-` and `_`, up to 32 characters, starting with a letter. The command adds `NAME` to `workers.json` with no repository access, keeps the previous file as `workers.json.bak`, writes an audit line, and prints the one command that restarts your service so it takes effect (`systemctl --user restart UNIT.service` on Linux, a `launchctl kickstart -k` command on macOS). After the restart, run `dalan connect start --worker NAME` and the steps above. Grant repositories with `dalan worker allow NAME OWNER/REPO`.
+
+`dalan service install --worker a --worker b` on an existing home also adds names that are missing. It refuses a worker set that leaves one out, because that would drop the worker and its repository grants.
+
+To remove a worker, run `dalan worker remove NAME`. It refuses while the worker holds claims (`worker_has_claims: N jobs claimed; wait or abandon them`). Otherwise it removes the worker and its repository grants, revokes its connection, and prints the restart command. You cannot remove the only worker.
+
 ## How a worker finds work
 
 Queuing a job does not start the worker. Something must start a run that checks Dalan:

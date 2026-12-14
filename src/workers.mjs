@@ -530,18 +530,81 @@ function commitRepoPolicyChange(action,auditFile,name,before,after,apply,db) {
     throw error;
   }
 }
+// The one rule for a worker name: workers.json, the audit and `dalan service install --worker` all use it.
+export const validWorkerName=name=>typeof name==='string'&&/^[a-z][a-z0-9_-]{0,31}$/.test(name)&&!['pool','unknown'].includes(name);
+// Nothing may be appended to an audit that cannot be trusted or whose last record is unfinished: the append would bless it.
+function assertAuditAppendable(file,db) {
+  const audited=auditedRepoState(file,db);
+  if(audited.integrity_error) fail(AUDIT_INTEGRITY_HINT);
+  if(!audited.history.complete&&!audited.history.raw) fail('Repository changes are paused because the audit cannot be read.');
+  // Do not turn an unfinished audit record into a complete event by adding a separator.
+  if(audited.history.raw?.length&&audited.history.raw.at(-1)!==10) fail('Repository changes are paused because the audit has an unfinished last record.');
+  return audited;
+}
+function readWorkersForEdit(file) {
+  if(!fs.existsSync(file)) fail(`no ${file}; create the worker profile first with dalan init --worker NAME`);
+  const stat=fs.lstatSync(file);
+  if(!stat.isFile()||stat.isSymbolicLink()) fail('workers file must be a regular file');
+  if((stat.mode&0o777)!==0o600) fail('file must be mode 0600');
+  const raw=JSON.parse(fs.readFileSync(file,'utf8'));
+  return {raw,profile:parseOwnerWorkers(raw)};
+}
+// Keep the previous file as workers.json.bak (mode 0600), then replace it atomically.
+function writeWorkersWithBackup(file,raw) {
+  const backup=`${file}.bak`;
+  fs.rmSync(backup,{force:true});
+  fs.writeFileSync(backup,fs.readFileSync(file),{mode:0o600,flag:'wx'});
+  const temp=`${file}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    fs.writeFileSync(temp,`${JSON.stringify(raw,null,2)}\n`,{mode:0o600,flag:'wx'});
+    fs.chmodSync(temp,0o600);
+    syncAndRenameWorkerPolicy(temp,file);
+  } finally { fs.rmSync(temp,{force:true}); }
+}
+// Add `name` with the entry `dalan service install --worker` writes ({repos:[]}: no repository is granted). Returns false
+// when the name already exists. The audit line has equal before/after grants and source 'worker-add'.
+export function addWorker(file,name) {
+  if(!validWorkerName(name)) fail('invalid worker name');
+  return withAuditLock(file,db=>{
+    assertAuditAppendable(file,db);
+    const {raw,profile}=readWorkersForEdit(file);
+    if(profile.workers.has(name)) return false;
+    raw.workers[name]={repos:[]};
+    parseOwnerWorkers(raw);
+    writeWorkersWithBackup(file,raw);
+    const empty={mode:'exact',repos:[]};
+    try { appendWorkerRepoAudit(auditFileOf(file),name,empty,empty,'worker-add',db); }
+    catch(error) { throw new Error(`worker ${name} was added, but ${error.message}`); }
+    return true;
+  });
+}
+// Remove `name`; its repository grants go with it, and the audit line records them as the `before` list so a later add of the
+// same name starts from none. `claimedCount` is read by the caller from the queue: removing a worker that holds claims strands them.
+export function removeWorker(file,name,claimedCount=0) {
+  if(!validWorkerName(name)) fail('invalid worker name');
+  return withAuditLock(file,db=>{
+    assertAuditAppendable(file,db);
+    const {raw,profile}=readWorkersForEdit(file);
+    if(!profile.workers.has(name)) fail(`unknown worker "${name}"; configured workers: ${[...profile.workers.keys()].join(', ')}`);
+    if(claimedCount>0) fail(`worker_has_claims: ${claimedCount} job${claimedCount===1?'':'s'} claimed; wait or abandon them`);
+    if(profile.workers.size===1) fail('cannot remove the only worker; add another first');
+    const before={mode:'exact',repos:profile.repoPolicy(name).repos};
+    delete raw.workers[name];
+    parseOwnerWorkers(raw);
+    writeWorkersWithBackup(file,raw);
+    try { appendWorkerRepoAudit(auditFileOf(file),name,before,{mode:'exact',repos:[]},'worker-remove',db); }
+    catch(error) { throw new Error(`worker ${name} was removed, but ${error.message}`); }
+    return true;
+  });
+}
 export function updateWorkerRepoPolicy(file,name,action,repo) {
   // Validate before taking the lock, then hold it across the read, the audit append and the config write.
-  if(!/^[a-z][a-z0-9_-]{0,31}$/.test(name)||['pool','unknown'].includes(name)) fail('invalid worker name');
+  if(!validWorkerName(name)) fail('invalid worker name');
   if(!['allow','deny'].includes(action)) fail('invalid repository policy action');
   if(repo==='--any') fail('--any is unsupported; provide an exact OWNER/REPO');
   parseRepoPattern(repo);
   return withAuditLock(file,db=>{
-    const audited=auditedRepoState(file,db);
-    if(audited.integrity_error) fail(AUDIT_INTEGRITY_HINT);
-    if(!audited.history.complete&&!audited.history.raw) fail('Repository changes are paused because the audit cannot be read.');
-    // Do not turn an unfinished audit record into a complete event by adding a separator.
-    if(audited.history.raw?.length&&audited.history.raw.at(-1)!==10) fail('Repository changes are paused because the audit has an unfinished last record.');
+    assertAuditAppendable(file,db);
     const {applied}=evaluateGrants(file,currentGrants(file),Boolean(db),db);
     return applyWorkerRepoPolicy(file,name,action,repo,db,applied.get(name)??[]);
   });
@@ -648,7 +711,7 @@ export function readWorkerRepoHistory(file,{workersFile=path.join(path.dirname(f
         if(!/^[0-9a-f-]{36}$/.test(event?.event_id)||typeof event.at!=='string'||!/^\d{4}-\d\d-\d\dT[\d:.]+Z$/.test(event.at)||!Number.isFinite(Date.parse(event.at))||
           !/^[a-z][a-z0-9_-]{0,31}$/.test(event.worker)||!event.actor||!(event.actor.host_uid===null||Number.isSafeInteger(event.actor.host_uid)&&event.actor.host_uid>=0)||!snapshot(event.before)||!snapshot(event.after)) throw new Error('invalid record');
         const project=value=>({mode:value.mode,repos:value.repos});
-        events.push({event_id:event.event_id,at:event.at,actor:{host_uid:event.actor.host_uid},worker:event.worker,before:project(event.before),after:project(event.after),...(event.source==='config-reconcile'?{source:event.source}:{})});
+        events.push({event_id:event.event_id,at:event.at,actor:{host_uid:event.actor.host_uid},worker:event.worker,before:project(event.before),after:project(event.after),...(['config-reconcile','worker-add','worker-remove'].includes(event.source)?{source:event.source}:{})});
       } catch {complete=false;error='invalid audit record; history counts are unknown';}
     }
     return {events:[...seeded,...events],complete:complete&&!seedError,error:error??seedError,...(keepRaw&&offset===0?{raw:bytes.subarray(0,read)}:{})};
