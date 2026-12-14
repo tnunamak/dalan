@@ -725,6 +725,16 @@ function omitWorkerCapabilityKeys(value) {
   if(value&&typeof value==='object') return Object.fromEntries(Object.entries(value).filter(([key])=>!workerHiddenMetadataKeys.has(key)).map(([key,child])=>[key,omitWorkerCapabilityKeys(child)]));
   return value;
 }
+// v3 W5.3 item 2: "A worker whose mutation grant ended does not acquire owner evidence visibility; any worker receipt-only
+// recovery is an explicit independently valid scope." Without an active grant on the job, a worker read keeps its own
+// report (receipt, outcome, its text) and loses the owner's evidence: the check and landing result, the owner's decision,
+// use and delivery records.
+const OWNER_EVIDENCE_FIELDS=['decision','consumption','action','use_states','result_delivery','delivery'];
+function withoutOwnerEvidence(response) {
+  const {delegated_result,check_evidence_scope,...report}=response.report??{};
+  const kept=Object.fromEntries(Object.entries(response).filter(([key])=>!OWNER_EVIDENCE_FIELDS.includes(key)));
+  return {...kept,...(response.report?{report}:{}),owner_evidence:'not_visible_after_grant_ended'};
+}
 function publicWorkerGet(response) {
   if(response.destination_approval) {
     const {actor,...approval}=response.destination_approval;
@@ -2178,7 +2188,10 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       // A running bridge check must be visible here too: otherwise get shows
       // only status claimed/report null and a polling worker has no exit condition.
       const pendingCheck=store.db.prepare("SELECT id FROM check_jobs WHERE request_id=? AND status='running' AND (? IS NULL OR claim_id=?) ORDER BY started_at DESC LIMIT 1").get(requestId,a.claim_id??null,a.claim_id??null);
-      return {...publicWorkerGet(withAvailableChecks(row,true,worker,subject)),...(recovery?{recovery}:{}),...store.workerGetHeartbeat(row,worker,subject,a.claim_id),
+      // A claim row stays 'active' after finish; the grant ends when the job leaves 'claimed' or the claim is no longer active.
+      const activeGrant=row.status==='claimed'&&!!store.db.prepare("SELECT 1 FROM claims WHERE request_id=? AND state='active' AND worker=?").get(requestId,worker);
+      const visible=row.report&&!activeGrant?withoutOwnerEvidence(row):row;
+      return {...publicWorkerGet(withAvailableChecks(visible,true,worker,subject)),...(recovery?{recovery}:{}),...store.workerGetHeartbeat(row,worker,subject,a.claim_id),
         ...store.workerGetLease(requestId,worker,subject,a.claim_id,connectionId,touchedLease),
         checks_pending:!!pendingCheck,...(pendingCheck?{check_run_id:pendingCheck.id,reason:'checks_running'}:{}),
         ...pinnedSourceReply(row,principal,connectionId,a),guidance:store.guidanceFor(worker,row.assignment)+(pendingCheck?
