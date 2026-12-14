@@ -672,7 +672,15 @@ try {
       await main.stop();
       assert.equal(main.cli(['as-rotate-keys', '--cookies-only', '--json']).json().cookie_key_rotated, true);
       assert.equal(JSON.parse(fs.readFileSync(jwksFile)).signing_kid, newKid);
-    } finally { await main.stop(); main.clockFile = null; assert.equal(await main.start(), true, main.stderr); }
+    } finally {
+      await main.stop(); main.clockFile = null;
+      // This check ran the bridge on a test wall clock up to days ahead, and the bridge kept that time as its protected
+      // trusted-time high-water (it never moves trusted time back, v3 W1.3/W4.1). Returning to the real clock is a
+      // deliberate step back by the fixture, so the fixture forgets that high-water; the product refusal stays intact.
+      main.bridgeDb("DELETE FROM bridge_state WHERE key='w1_trusted_time_high_water'");
+      if (main.bridgeDb("SELECT 1 FROM sqlite_master WHERE name='settlement_clock'").length) main.bridgeDb('DELETE FROM settlement_clock');
+      assert.equal(await main.start(), true, main.stderr);
+    }
   });
   await check('9e', 'simultaneous bridge starters have one owner; loser and live rotation touch no files; both termination signals permit restart', async () => {
     const snap = () => Object.fromEntries(fs.readdirSync(main.config).sort().map(name => [name, fs.readFileSync(path.join(main.config, name))]));
@@ -1014,6 +1022,8 @@ try {
     const flow = await vendor.begin(); const refused = main.approve(flow.code, 'lark', false); assert.notEqual(refused.code, 0); assert.match(refused.stderr + refused.stdout, /--replace/); assert.match(refused.stderr + refused.stdout, /every queued and future job for worker lark, including briefs approved before the switch/);
     const replaced = main.approve(flow.code, 'lark', true); assert.equal(replaced.code, 0); assert.equal(replaced.json().replaced, a.approval.connection_id);
     assert.equal((await main.rpc(a.access, 'tools/list')).status, 401, 'the replaced connection must end');
+    // Jobs are claimed in queue order, so leave no queued job behind for the later checks on these workers.
+    for (const r of [ia, ib]) { const c = main.cli(['cancel', r]); assert.equal(c.code, 0, c.stderr + c.stdout); }
   });
 
   // ---- 12. approval attacks --------------------------------------------------------------------------------------------------
