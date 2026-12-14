@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { parseResumeAddress, validResumeSession } from './destinations/index.mjs';
+import { parseResumeAddress, resumeRouteOf, validResumeSession } from './destinations/index.mjs';
 
 const claudeSession=id=>validResumeSession('claude',id);
 export const wakeDir=dataDir=>path.join(dataDir,'wake');
@@ -221,7 +221,7 @@ export function setWake(configDir,harness,enabled) {
 /** The wake gate the resume destination calls. It only reads the owner's switch and the interim refusal. Permits, caps, the
  *  window and every typed refusal are the Store ledger's (store.w2Effects.reserve), called by the destination. */
 export function createWakeGate({configDir,qualified=continuationPartsLive}) {
-  const harnessOf=row=>String(row.thread_id??'').split(':',1)[0];
+  const harnessOf=row=>String(resumeRouteOf(row)??'').split(':',1)[0];
   return {
     check(row) {
       if(!qualified()) return {ok:false,reason:continuationUnavailableReason};

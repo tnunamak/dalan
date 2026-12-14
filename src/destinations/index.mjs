@@ -70,6 +70,9 @@ registerDestination(legacyThreadDestination,{
 const claudeSessionId=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const validResumeSession=(harness,id)=>validT3ThreadId(id)&&id.length<=128&&!id.startsWith('-')&&(harness!=='claude'||claudeSessionId.test(id));
 
+// The Store keeps a resume route whole in its delivery column ('resume:<harness>:<session>') and leaves thread_id empty
+// (store deliveryColumns), so a stored row names its session only through delivery_mode. Returns '<harness>:<session>' or null.
+export const resumeRouteOf=row=>{ const value=String(row?.delivery_mode??''); return value.startsWith('resume:')&&value.length>7?value.slice(7):null; };
 export function parseResumeAddress(address) {
   if(typeof address!=='string'||address.length>1057) return null;
   const [harness,sessionId]=split(address);

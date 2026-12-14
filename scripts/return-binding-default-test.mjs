@@ -108,8 +108,9 @@ test('CLI submit: the calling session is the return binding unless the caller ch
     assert.equal((await sent(['--deliver', 'resume:claude:6c936625-78c8-4f4a-885d-0691534db2e4'], { CLAUDE_CODE_SESSION_ID: claudeId })).delivery, 'resume:claude:6c936625-78c8-4f4a-885d-0691534db2e4', 'an explicit route is kept');
     assert.equal((await sent(['--caller-waiting'], { CLAUDE_CODE_SESSION_ID: claudeId })).reason, 'caller_is_waiting', 'a caller that reads the result in the same call is not woken for it later');
     assert.equal((await sent(['--caller-waiting'], { CLAUDE_CODE_SESSION_ID: claudeId })).delivery, 'none');
-    const none = await run(submitArgs(), fresh('real'), { DALAN_HOME: home });
-    assert.notEqual(none.code, 0, 'no session and no consumer is still refused');
+    // No session and no consumer: before the 0.9.82 cutover a version 1 submit is still sent (ruling g, e192d19d; the refusal
+    // side is in consumer-named-test). Its return says why nothing is bound.
+    assert.deepEqual(await sent([], {}), { delivery: 'none', consumer: undefined, reason: 'no_calling_session' });
   } finally { await b.close(); }
 });
 
@@ -237,11 +238,11 @@ function effectLedger(gates) {
   const transaction = fn => { db.exec('BEGIN IMMEDIATE'); try { const out = fn(); db.exec('COMMIT'); return out; } catch (e) { db.exec('ROLLBACK'); throw e; } };
   return { db, w2Effects, transaction };
 }
-async function boundJob({ wakeOn, gates, kind = 't3' }) {
+async function boundJob({ wakeOn, gates, kind = 't3', stored = { delivery_mode: claudeRoute, thread_id: null } }) {
   const configDir = fresh(`gate-config-${Math.random()}`);
   wake.setWake(configDir, 'claude', wakeOn);
   const home = '/fixture/bridge-home', effects = effectLedger(gates), calls = [], held = new Map();
-  const row = { request_id: 'request-bind', status: 'finished', delivery_mode: 'resume', thread_id: `claude:${claudeId}`, environment_id: null, target_worker: 'w',
+  const row = { request_id: 'request-bind', status: 'finished', ...stored, environment_id: null, target_worker: 'w',
     parent_generation: JSON.stringify({ harness: 'claude', session_id: claudeId, bridge_home: home, offered_at: 1000 }), report: { outcome: 'completed', summary: 'done' } };
   const store = { get: () => row, paused: () => false, deliveryAttemptIsCurrent: () => true, db: effects.db, w2Effects: effects.w2Effects, transaction: effects.transaction,
     holdDelivery: (id, reason) => held.set(id, reason), quietDelivery: () => {}, heldDeliveries: () => [], retireHeld: () => {}, releaseHeld: () => false };
@@ -272,18 +273,20 @@ test('a result bound to a session with wake on but no sealed owner policy ends a
   assert.match(`${r.effectRows[0].state} ${r.effectRows[0].reason}`, /inbox_only|suppressed|refused/);
 });
 
-test('the result notification kind the Store writes for a session-bound job reaches the wake gate, not a silent suppression', async () => {
+test('the notification kind and row shape the Store writes for a session-bound job reach the wake gate, not a silent hold or suppression', async () => {
   const store = new Store(':memory:');
-  let kind;
+  let kind, stored;
   try {
     const id = 'req_bound_kind_1';
     store.submit(job(id), parseDelivery(claudeRoute), null, 'owner-x', false, null, 'normal', null, undefined, null, 'dot', null, 'none', null, null, null, null, null, null, null, null, null, null, undefined, undefined, false, undefined, null, `session:claude:${claudeId}`);
     kind = store.deliveryKind(id, 't3'); // the exact call both finish paths make for the result notification
+    const got = store.get(id); // the row shape the destination reads: the route stays whole in delivery_mode
+    stored = { delivery_mode: got.delivery_mode, thread_id: got.thread_id };
   } finally { store.db.close(); }
-  const off = await boundJob({ wakeOn: false, gates: w2Gates, kind });
+  const off = await boundJob({ wakeOn: false, gates: w2Gates, kind, stored });
   assert.equal(off.out.state, 'pending', JSON.stringify(off.out));
   assert.match(off.held.get('n-bind'), /wake on result is off/);
-  const on = await boundJob({ wakeOn: true, gates: w2Gates, kind });
+  const on = await boundJob({ wakeOn: true, gates: w2Gates, kind, stored });
   assert.deepEqual([on.out.state, on.out.reason], ['suppressed', 'inbox_only:policy_missing']);
   assert.equal(on.effectRows.length, 1, 'the typed refusal is recorded on the action ledger');
 });
