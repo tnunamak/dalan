@@ -137,7 +137,7 @@ function materializeFenceProbe(changes = [], initial = {}) {
       },
     },
   };
-  const events = [];
+  const events = [], commitDates = [];
   const selected = { ...row, ...initial };
   const materialize = new Function(
     'readMaterializeGrant', 'materializeDecision', 'publicationBudget', 'MAX_MATERIALIZE_PATCH_BYTES',
@@ -153,7 +153,8 @@ function materializeFenceProbe(changes = [], initial = {}) {
     },
     { tmpdir: () => '/fixture-root' }, path, createHash,
     () => ['item.txt'], assignment => file => assignment.scope_paths.includes(file),
-    async ({ recheck }) => {
+    async ({ recheck, commitDate }) => {
+      commitDates.push(commitDate);
       await recheck('push');
       events.push('existing-writer:branch');
       await recheck('pr');
@@ -172,7 +173,7 @@ function materializeFenceProbe(changes = [], initial = {}) {
       return current;
     },
   });
-  return { run, events, row };
+  return { run, events, row, commitDates };
 }
 
 test('materialize checks the exact sealed input at the existing branch cut, not just equal patch bytes', async () => {
@@ -215,6 +216,51 @@ test('materialize refuses inconsistent original base pins before reading patch b
   const probe = materializeFenceProbe([], row);
   await assert.rejects(probe.run(), /one consistent pinned base/u);
   assert.deepEqual(probe.events, []);
+});
+
+
+const receiptTime = '2025-10-11T07:08:09.987Z';
+
+test('materialize selects commit dates from the existing sealed report, not ambient operator clocks', async () => {
+  const row = materializeFenceProbe().row;
+  row.report.created_at = receiptTime;
+  const selected = materializeFenceProbe([], row);
+  assert.equal((await selected.run()).published, true);
+  assert.deepEqual(selected.commitDates, [Math.floor(Date.parse(receiptTime) / 1000) + ' +0000']);
+
+  const legacy = materializeFenceProbe();
+  assert.equal((await legacy.run()).published, true);
+  assert.deepEqual(legacy.commitDates, [null]);
+});
+
+test('materialize refuses a malformed recorded report time before download and legacy writer setup', async () => {
+  for (const value of ['2025-02-30T00:00:00.000Z', '2025-10-11T07:08:09+00:00', 1760166489987]) {
+    const row = materializeFenceProbe().row;
+    row.report.created_at = value;
+    const malformed = materializeFenceProbe([], row);
+    await assert.rejects(malformed.run(), { publicationCode: 'selection' });
+    assert.deepEqual(malformed.events, []);
+  }
+  const row = materializeFenceProbe().row;
+  row.report.created_at = receiptTime;
+  delete row.report.receipt_id;
+  await assert.rejects(materializeFenceProbe([], row).run(), { publicationCode: 'selection' });
+});
+
+test('materialize will not carry a sealed time or captured draft text across a changed report selection', async () => {
+  const row = materializeFenceProbe().row;
+  row.report.created_at = receiptTime;
+  row.assignment.title = 'Selected title';
+  row.report.summary = 'Selected draft evidence';
+  for (const change of [
+    row => { row.report.created_at = '2025-10-11T07:08:10.000Z'; },
+    row => { row.assignment.title = 'Different title'; },
+    row => { row.report.summary = 'Different draft evidence'; },
+  ]) {
+    const stale = materializeFenceProbe([() => {}, change], row);
+    await assert.rejects(stale.run(), { publicationCode: 'selection' });
+    assert.deepEqual(stale.events, ['scratch', 'download', 'existing-writer:branch']);
+  }
 });
 
 // The actual materializer runs against an injected command transcript. Every result is fictional;

@@ -140,6 +140,21 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
   if(ev.base_sha!=null && inputs[0].base_sha!=null && ev.base_sha!==inputs[0].base_sha) {
     throw new Error('materialize needs one consistent pinned base commit');
   }
+  // Finished bridge reports own this timestamp. It stabilizes an exact legacy commit replay,
+  // but is not approval, a W3 author enrollment, or evidence that any remote write happened.
+  const recordedTime=got.report?.created_at;
+  let commitDate=null; // Older results without a report timestamp keep prior local date behavior.
+  if(recordedTime!=null) {
+    const valid=typeof recordedTime==='string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/u.test(recordedTime);
+    const ms=valid?Date.parse(recordedTime):NaN;
+    if(typeof got.report.receipt_id!=='string' || !/^[-\w]{1,160}$/u.test(got.report.receipt_id) ||
+       !Number.isSafeInteger(ms) || ms<0 || new Date(ms).toISOString()!==recordedTime) {
+      throw publicationError('selection','materialize needs a canonical recorded time for the sealed result');
+    }
+    commitDate=Math.floor(ms/1000)+' +0000';
+  }
+  const reportedExits=row=>(Array.isArray(row.worker_runs)?row.worker_runs:[])
+    .map(run=>run?.exit_code).filter(Number.isInteger);
   // Equal patch bytes alone do not carry the selection to a different result, repo or base.
   const pinResult = row => {
     const source=row?.assignment?.inputs;
@@ -149,7 +164,8 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
       source[0].github_repo.toLowerCase(),source[0].base_sha??null,evidence?.base_sha??null,
       patch?.artifact_id,patch?.size,patch?.sha256,evidence?.diff_sha256??null,
       report?.receipt_id??null,report?.outcome??null,report?.late===true,report?.result_authority===false,
-      row.assignment.execution_scope??null,
+      row.assignment.execution_scope??null,report?.created_at??null,
+      row.assignment.title??null,report?.summary??null,reportedExits(row).join(','),
     ];
   };
   const originalPin=pinResult(got);
@@ -187,10 +203,10 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
       if (typeof got.report.receipt_id === 'string' && /^[-\w]+$/u.test(got.report.receipt_id)) {
         evidence.push('Result receipt: `'+got.report.receipt_id+'`');
       }
-      const exits=(got.worker_runs ?? []).map(run => run.exit_code).filter(Number.isInteger);
+      const exits=reportedExits(got);
       if (exits.length) evidence.push('Worker-reported exit codes: '+exits.join(', ')+'.');
       const description=[introduction,...evidence].join('\n\n');
-      Object.assign(result,await materializePatch({dir,temp,body,sha256:art.sha256,baseSha:base_sha,files:result.files,
+      Object.assign(result,await materializePatch({dir,temp,body,sha256:art.sha256,baseSha:base_sha,files:result.files,commitDate,
         repo,branch:decision.branch,title,description,introduction,fetchBase,budget,
         rememberCleanup:()=>{ cleanupPending=true; },recheck:async(phase='push')=>{
           const current=await budget.read(signal=>recheck({signal}));
@@ -234,7 +250,7 @@ function githubPushRepo(url) {
   return (ssh?.[1] ?? absolute?.[1])?.replace(/\.git$/i, '').toLowerCase();
 }
 
-async function materializePatch({dir, temp, body, sha256, baseSha, files, repo, branch, title, description, introduction, recheck, fetchBase, budget, rememberCleanup}) {
+async function materializePatch({dir, temp, body, sha256, baseSha, files, commitDate, repo, branch, title, description, introduction, recheck, fetchBase, budget, rememberCleanup}) {
   if(typeof dir!=='string' || !path.isAbsolute(dir)) throw new Error('materialize requires a checkout directory');
   const ref = 'refs/heads/' + branch;
   if (!materializeRepo.test(repo) || !/^dalan\/[-\w]{8,128}$/.test(branch) || !/^[a-f0-9]{40}$/.test(baseSha)) {
@@ -255,6 +271,7 @@ async function materializePatch({dir, temp, body, sha256, baseSha, files, repo, 
     .filter(([key])=>!key.startsWith('GIT_') || identityKeys.has(key)));
   identityEnv.GIT_TERMINAL_PROMPT='0';
   identityEnv.GIT_NO_LAZY_FETCH='1';
+  if(commitDate!=null) identityEnv.GIT_AUTHOR_DATE=identityEnv.GIT_COMMITTER_DATE=commitDate;
   const privateEnv=gitEnv();
   delete privateEnv.GIT_ASKPASS;
   privateEnv.GIT_TERMINAL_PROMPT='0';
@@ -269,7 +286,7 @@ async function materializePatch({dir, temp, body, sha256, baseSha, files, repo, 
       const [,name,email,seconds,zone]=parts;
       env['GIT_'+role+'_NAME']=name;
       env['GIT_'+role+'_EMAIL']=email;
-      env['GIT_'+role+'_DATE']=seconds+' '+zone;
+      env['GIT_'+role+'_DATE']=commitDate??(seconds+' '+zone);
     }
     return env;
   };

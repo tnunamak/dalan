@@ -18,8 +18,9 @@ function git(dir,...args) {
 const executable=(file,body)=>fs.writeFileSync(file,'#!'+process.execPath+'\n'+body,{mode:0o700});
 try {
   process.env.HOME=path.join(root,'home'); fs.mkdirSync(process.env.HOME);
-  // Only fixture commits have fixed dates: exact OID reconciliation must not depend on CI speed.
+  // Force the ambient legacy dates away from the report time, and change them before replay.
   process.env.GIT_AUTHOR_DATE=process.env.GIT_COMMITTER_DATE='1700000000 +0000';
+  const reportTime='2025-10-11T07:08:09.987Z';
   git(root,'init','--bare',bare); git(root,'init','-b','main',work);
   git(work,'config','user.name','Fixture'); git(work,'config','user.email','fixture@example.invalid');
   fs.writeFileSync(path.join(work,'a.txt'),'before\n'); git(work,'add','.'); git(work,'commit','-m','base');
@@ -59,7 +60,7 @@ try {
   const grant=path.join(process.env.HOME,'.config/dot-bridge/materialize.json'); fs.mkdirSync(path.dirname(grant),{recursive:true});
   const setGrant=(mode='standing')=>fs.writeFileSync(grant,JSON.stringify({mode,grant:['org:example-owner']}),{mode:0o600});
   const row={request_id:'materialize_acp_1',status:'finished',publication_authority:{relationship_id:'rel_fixture',ended:false,publish_grant:['org:example-owner']},assignment:{brief:'Build task: change a.txt',inputs:[{github_repo:'example-owner/example-repo',base_sha:base}]},
-    worker_runs:[{command:'node --check a.mjs',exit_code:0}],report:{outcome:'completed',receipt_id:'receipt_fixture',summary:'Changed a.txt',workspace_evidence:{patch_artifact:{artifact_id:'artifact-test',size:patch.length,sha256:createHash('sha256').update(patch).digest('hex')}}}};
+    worker_runs:[{command:'node --check a.mjs',exit_code:0}],report:{outcome:'completed',receipt_id:'receipt_fixture',created_at:reportTime,summary:'Changed a.txt',workspace_evidence:{patch_artifact:{artifact_id:'artifact-test',size:patch.length,sha256:createHash('sha256').update(patch).digest('hex')}}}};
   const answer=async(r=row,cwd=work)=>bridge.materializeBuildResult
     ? bridge.materializeBuildResult(r,'Changed a.txt',patch,null,{cwd,getCurrent:async()=>r})
     : bridge.buildResultText(r,'Changed a.txt',patch);
@@ -69,6 +70,8 @@ try {
   assert.ok(published.includes('Draft PR: https://github.com/example-owner/example-repo/pull/1'));
   const tip=git(root,'--git-dir='+bare,'rev-parse','refs/heads/dalan/materialize_acp_1');
   assert.ok(published.includes('Verified head SHA: '+tip));
+  const receiptSecond=String(Math.floor(Date.parse(reportTime)/1000));
+  assert.equal(git(root,'--git-dir='+bare,'show','-s','--format=%at %ct',tip),receiptSecond+' '+receiptSecond);
   const introduction='The requester can review the changes a worker made and decide whether to merge them.';
   const body=JSON.parse(fs.readFileSync(pull,'utf8')).body;
   assert.equal(body.split('\n\n')[0],introduction);
@@ -79,6 +82,7 @@ try {
   const pushCount=()=>fs.readFileSync(trace,'utf8').split('\n').filter(l=>l.includes('"push"')).length;
   const createCount=()=>fs.readFileSync(forgeTrace,'utf8').split('\n').filter(line=>line.startsWith('["pr","create",')).length;
   const count=pushCount(), priorCreates=createCount();
+  process.env.GIT_AUTHOR_DATE=process.env.GIT_COMMITTER_DATE='1800000000 +0000';
   assert.ok((await answer()).includes('Draft PR: https://github.com/example-owner/example-repo/pull/1'));
   assert.equal(pushCount(),count,'second call pushes nothing');
   assert.equal(createCount(),priorCreates,'exact existing branch only reads back the original draft');
