@@ -99,6 +99,12 @@ try {
   const stoppedReceipts=path.join(stoppedHome,'.local/share/dot-bridge/receipts');
   assert.deepEqual(fs.existsSync(stoppedReceipts)?fs.readdirSync(stoppedReceipts):[],[],'denial must precede receipt creation');
 
+  // The held implementation job is queued and claimed first: an exact-ID claim takes only the oldest waiting job of its
+  // kind (v3 W1.1, target-architecture-v3.md line 191), and the alpha jobs below stay queued for the revocation checks.
+  const liveMetadataId=`req_${randomUUID()}`;
+  assert.equal((await adminSubmit(liveMetadataId,'alpha','acme/project','/submit',{assignment:{...assignment(liveMetadataId,'acme/project'),execution_scope:'implementation'}})).status,200);
+  const liveMetadataClaim=await rpc('alpha','claim',{request_id:liveMetadataId,claimant:'metadata-holder',acquisition_id:'metadata-fixture-acquisition'});
+  assert.equal(liveMetadataClaim.ok,true,JSON.stringify(liveMetadataClaim));
   const deniedId=`req_${randomUUID().replaceAll('-','').slice(0,24)}`;
   const beforeDenied=fetchCount();
   const denied=cli(['submit','--worker','alpha','--stdin','--json'],JSON.stringify(assignment(deniedId,'acme/secret')));
@@ -141,10 +147,6 @@ try {
   assert.equal((await ownerGet()).body.check_metadata.review_marker.argv[0],'/runtime/node');
   const scopedMirror=worker=>path.join(env.DOT_BRIDGE_WORKSPACE_ROOT,'mirrors','workers',worker,'acme','project.git');
   assert.equal(fs.existsSync(scopedMirror('dot')),false,'owner get prepared the default worker cache instead of the persisted target');
-  const liveMetadataId=`req_${randomUUID()}`;
-  assert.equal((await adminSubmit(liveMetadataId,'alpha','acme/project','/submit',{assignment:{...assignment(liveMetadataId,'acme/project'),execution_scope:'implementation'}})).status,200);
-  const liveMetadataClaim=await rpc('alpha','claim',{request_id:liveMetadataId,claimant:'metadata-holder',acquisition_id:'metadata-fixture-acquisition'});
-  assert.equal(liveMetadataClaim.ok,true,JSON.stringify(liveMetadataClaim));
   assert.equal(JSON.parse(fs.readFileSync(workersFile,'utf8')).workers.alpha.guidance,'resume','profile identity fields retained');
   const t3Id=`req_${randomUUID()}`,t3Delivery='t3:repo-policy-fixture-thread';
   const t3Seed=await adminSubmit(t3Id,'alpha','acme/project','/submit',{delivery:t3Delivery});

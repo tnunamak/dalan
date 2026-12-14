@@ -25,6 +25,9 @@ try {
   // A lapsed lease alone no longer makes the answer stale: the parked question stays open until the park itself ends.
   store.sweepStaleLeases();
   assert.equal(store.answerQuestion('expired-question','Q','after the lease lapsed').answered,true);
+  // The lapsed job is requeued and is now the oldest waiting job; an exact-ID claim of a newer job waits behind it
+  // (v3 W1.1, target-architecture-v3.md line 191). Its part of the test is over, so cancel it.
+  store.cancel('expired-question');
   {
     // Past the park's own deadline the refusal is the actionable stale_question, and it changes nothing.
     let parkNow=100000;
