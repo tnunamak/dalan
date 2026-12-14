@@ -62,7 +62,8 @@ import { terminalSafe, jsonTerminalSafe } from '../src/terminal-safe.mjs';
 import { hasInstalledDatabase, legacyMarkerPath, loadOwnerWorkers, parseWorkers, submitTarget, submitFreshExplicitTarget, updateWorkerRepoPolicy, addWorker, removeWorker, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT, LEGACY_PROFILE } from '../src/workers.mjs';
 import { adminSocketPathError, adminSocketPath } from '../src/admin-socket.mjs';
 import { answerThroughJournal, MAX_ANSWER_BYTES } from '../src/answer-journal.mjs';
-import { admissionAction, consumerCandidates, consumerRequiredError, isConsumerName, UNNAMED_LEGACY } from '../src/consumer.mjs';
+import { admissionAction, admissionConsumer, consumerCandidates, isConsumerName, CONSUMER_FIX, UNNAMED_LEGACY } from '../src/consumer.mjs';
+import { W1_LEGACY_ADMISSION_CUTOVER_RELEASE, w1LegacyAdmissionClosed } from '../src/w1-chooser.mjs';
 import { SESSION_ID, readJsonPrivate, sessionPath } from '../integrations/t3/acp-kit/src/session-store.mjs';
 // An answer reply that takes longer than this counts as lost; the journaled envelope is sent again.
 const ANSWER_TIMEOUT_MS=30000;
@@ -946,7 +947,10 @@ async function main() {
         bindingReason=delivery==='none'?bound.reason??RETURN_BINDING_OPTED_OUT:null;
         if(delivery.startsWith('resume:claude:')) try { currentSession({dataDir:root}); } catch {}
       } else if(delivery==='none') bindingReason=RETURN_BINDING_OPTED_OUT;
-      if(!consumer&&!dryRun) throw consumerRequiredError();
+      // The bridge's own admission rule decides, so the two cannot disagree (v3 lines 59 and 62): before the W1 cutover release a
+      // contract-version-1 job with no consumer is sent without one and admitted as unnamed-legacy; from it, it is refused here.
+      if(!consumer&&!dryRun&&admissionConsumer(undefined,body.schema_version,!w1LegacyAdmissionClosed())===UNNAMED_LEGACY)
+        process.stderr.write(`warning: this job names no consumer, so nobody is expected to take its result; from Dalan ${W1_LEGACY_ADMISSION_CUTOVER_RELEASE} this submit will be refused. To fix it, ${CONSUMER_FIX}\n`);
       // What will be done with the result. Contract version 2 refuses a job that says nothing; the bridge checks it again.
       const action=admissionAction(option('--action'),[1,2].includes(body.schema_version)?body.schema_version:1);
       if(args.includes('--defer-if-queued')&&!(Number.isSafeInteger(Number(option('--defer-if-queued')))&&Number(option('--defer-if-queued'))>=1)) throw new Error('--defer-if-queued requires a positive integer');
