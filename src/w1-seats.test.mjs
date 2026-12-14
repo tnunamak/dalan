@@ -1,4 +1,4 @@
-// W1-03 route reservation width (v3 line 104; Amendment 6 W1-03, route-width record). A batch claim is one poll: it
+// W1-02 seat binding and W1-03 route reservation width (v3 line 104; Amendment 6 W1-03, route-width record). A batch claim is one poll: it
 // is the path the worker `claim` tool with `next` takes (src/server.mjs -> Store.claimBatch), and list_pending's claim
 // advice reads the same width (src/server.mjs batchRoom -> Store.reservationWidth). The owner record is written through
 // the admin socket (`dalan pool set-width` -> POST /pool op set_width -> Store.setRouteWidth).
@@ -58,7 +58,7 @@ test('a route with a record of N gets at most N seats per poll; removing it retu
 });
 
 test('a record above the job limit, without evidence, with a stale generation or by a worker is refused', t => {
-  const f = fixture(t, { workerMaxClaims: { dot: 4 } });
+  const f = fixture(t, { workerMaxClaims: { [worker]: 4 } });
   const write = (width, over = {}) => f.refusal(() => f.store.setRouteWidth(worker, width, { evidence: 'measured', expectedGeneration: 0, actor: 'operator', ...over }));
   assert.equal(write(5), 'route_width_above_limit');
   assert.equal(write(4, { evidence: ' ' }), 'route_width_evidence_required');
@@ -70,4 +70,20 @@ test('a record above the job limit, without evidence, with a stale generation or
   // The history is append-only and the record is never deleted.
   for (const sql of ['DELETE FROM w1_route_width_audit', "UPDATE w1_route_width_audit SET actor='x'", 'DELETE FROM w1_route_widths', 'UPDATE w1_route_widths SET width=8'])
     assert.throws(() => f.store.db.exec(sql), /append-only|retained|generation/);
+});
+
+// W1-02 (v3 line 104, Amendment 1 items 3-4): in v1 a seat is the lane a claim occupies. It is bound before the grant to
+// the job's pool (its target worker: no other worker can be granted it, so an unassigned seat is unusable), the one
+// tenant, the claim's credential (subject) and the lane key of its epoch, and no Store path changes a claimed job's compatibility profile.
+test('a seat is bound to its pool, credential and lane: another worker is refused and the claim binding cannot be rewritten', async t => {
+  const f = fixture(t);
+  const other = (() => { try { f.store.claim('job-1', 'pool-b-run', subject, 8, null, 'muse', null, 3600000); } catch (error) { return error; } })();
+  assert.ok(other, 'a worker outside the job pool gets no seat');
+  assert.equal(f.store.db.prepare("SELECT count(*) n FROM claims WHERE request_id='job-1'").get().n, 0);
+  assert.equal((await f.batch(1)).granted, 1);
+  const seat = f.store.db.prepare("SELECT worker,subject,lane_key,epoch FROM claims WHERE request_id='job-1'").get();
+  assert.deepEqual([seat.worker, seat.subject], [worker, subject]);
+  assert.ok(seat.lane_key, 'the seat records its lane');
+  for (const sql of ["UPDATE claims SET worker='muse' WHERE request_id='job-1'", "UPDATE claims SET lane_key='elsewhere' WHERE request_id='job-1'"])
+    assert.throws(() => f.store.db.exec(sql), /immutable|lane key|constraint|ABORT|recorded/i, sql);
 });

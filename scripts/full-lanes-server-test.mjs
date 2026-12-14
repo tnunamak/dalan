@@ -36,6 +36,9 @@ try {
   while(!port&&!exited&&Date.now()<deadline)await new Promise(r=>setTimeout(r,25));
   assert.ok(port,'isolated server did not become ready: '+errors);
   secret=fs.readFileSync(path.join(home,'.config/dalan/env'),'utf8').match(/^BRIDGE_PATH_SECRET=(.+)$/m)[1];
+  // W1-03: this route is recorded as starting eight jobs from one poll (an unrecorded route starts one).
+  assert.equal((await admin('/pool',{op:'set_width',pool:'dot',width:8,evidence:'fixture: eight jobs start from one poll',generation:0},
+    {'x-operator-key':fs.readFileSync(path.join(home,'.config/dalan/operator.key'),'utf8').trim()})).status,200);
   const submit=id=>admin('/submit',{delivery:'none',owner_token:'synthetic-owner-capability',assignment:assignment(id)});
   assert.equal((await submit('req_collision')).status,200);
   // Independent acquisitions see the same ready work before either claims.

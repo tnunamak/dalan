@@ -845,7 +845,7 @@ const waitingArgs = (id, waiting = true, priority = 'normal') => {
   return [payload, {mode:'none'}, '', 'owner', false, null, priority, null, payload, 2, undefined, null, 'host', null, null, null, null, null, null, null, null, null, null, waiting];
 };
 registerCase(30, async () => fixture(async f => {
-  const store = new Store(join(f.home, 'waiting.db'));
+  const store = new Store(join(f.home, 'waiting.db'), { w1QualifiedReservationWidth: 3 }); // a qualified route: one batch of three
   try {
     store.submit(...waitingArgs('backlog_one', false)); store.submit(...waitingArgs('backlog_two', false));
     assert.equal(store.submit(...waitingArgs('waiting_one')).duplicate, false, 'backlog must not refuse a waiting caller');
