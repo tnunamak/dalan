@@ -590,6 +590,18 @@ try {
   const status = await call('dalan_status', {});
   assert.notEqual(status.isError, true, JSON.stringify(status));
   assert.equal(typeof textOf(status), 'object');
+  assert.deepEqual(textOf(status).supported_assignment_versions, [1], 'dalan_status lists the accepted job format versions');
+  assert.equal(typeof textOf(status).version, 'string');
+  // A job in an unsupported format is refused with a typed, actionable code through the real CLI and bridge.
+  for (const sent of [2, 0]) {
+    const refused = await call('dalan_submit', { assignment: { schema_version: sent, request_id: `req_${randomUUID()}`, brief: 'Format version fixture', inputs: [], expected_output: 'Text report.', execution_scope: 'read-only' }, execution: 'none' });
+    assert.equal(refused.isError, true, JSON.stringify(refused));
+    const body = textOf(refused);
+    assert.equal(body.code, 'assignment_version_unsupported', JSON.stringify(body));
+    assert.deepEqual(body.supported_versions, [1]);
+    assert.equal(body.sent_version, sent);
+    assert.match(body.fix[0], sent === 2 ? /dalan update/ : /send schema_version 1/i);
+  }
 
   // Use the real private route over one disposable bridge, with independent receipt homes.
   const recentSocket = adminSocketPath(defaultPath(home, '.local/share/dot-bridge'));

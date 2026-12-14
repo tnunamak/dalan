@@ -112,7 +112,7 @@ test('native continuing offer and follow advertise the full assignment and refus
     assert.deepEqual(getAssignment(name).required,['request_id','schema_version','inputs','expected_output','execution_scope']);
     assert.deepEqual(getAssignment(name).properties.execution_scope.enum,['read-only','implementation']);
     assert.equal(getAssignment(name).properties.execution_scope.default,undefined);
-    assert.equal(getAssignment(name).properties.schema_version.const,1);
+    assert.deepEqual(getAssignment(name).properties.schema_version.enum,[1]);
   }
   const id='fixture-native-offer';
   const original={request_id:id,schema_version:1,brief:'Return an inert receipt.',inputs:[],
