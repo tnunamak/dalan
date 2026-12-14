@@ -38,6 +38,8 @@ import {migrateResultBindings} from './result-binding.mjs';
 import {migrateLocalAttachments} from './local-attachment-authority.mjs';
 import {localAttachmentPublicationRestriction,assertOrdinaryLocalAttachmentBoundary,hasLocalAttachment} from './local-attachment-result.mjs';
 import {migrateJobRetention} from './job-retention.mjs';
+import {declareOrdinaryRetentionInTransaction,readOrdinaryRetention} from './ordinary-retention.mjs';
+import {migrateRequesterAllowance} from './requester-allowance.mjs';
 import {migrateLentSnapshotRetention} from './lent-snapshot.mjs';
 import {migrateProtocolOwnerWaiters,materializeProtocolWaiters} from './protocol-owner-waiters.mjs';
 import {bindW2Return,migrateW2ReturnJournal,readW2Admission,readW2Archive,readW2Return,recordW2Lifecycle,w2ReturnIntent} from './w2-return-journal.mjs';
@@ -1367,6 +1369,7 @@ export class Store {
       migrateLentSnapshotRetention(this.db);
       migrateW2ReturnJournal(this.db);
       migrateW2InboxPositions(this.db);
+      migrateRequesterAllowance(this.db);
       guardDelegatedDeliveryStates(this.db);
       // The lifecycle type list grows without a schema step of its own (work_started joined after 72). A table built
       // before a type was added rejects every write of it, so widen it on every open; a current table is left as it is.
@@ -3791,6 +3794,8 @@ export class Store {
         // Keep factual timings/exits, but mark their scope where raw evidence is returned.
         report.check_evidence_scope=HOST_CHECK_EVIDENCE_SCOPE;
       }
+      const retention=readOrdinaryRetention(this,id);
+      if(retention) report.retention=retention;
     }
     const lateRow=this.db.prepare('SELECT summary,truncated,full_sha256,created_at FROM late_evidence WHERE request_id=? ORDER BY created_at LIMIT 1').get(id);
     const late_evidence=lateRow?{...lateRow,truncated:!!lateRow.truncated}:null;
@@ -5420,6 +5425,7 @@ export class Store {
     this.lifecycle(id,'completed',`worker:${subject}`,`outcome=${outcome}`,claim);
     if(outcome==='blocked') this.lifecycle(id,'blocked',`worker:${subject}`,null,claim);
     this.db.prepare("UPDATE assignments SET status='finished' WHERE request_id=?").run(id);
+    declareOrdinaryRetentionInTransaction(this,id,recordedAt);
     this.db.prepare("UPDATE watches SET state='suppressed',updated_at=? WHERE request_id=? AND state IN ('armed','fired')").run(this.stamp(),id);
     this.db.prepare("UPDATE notifications SET state='suppressed',last_error='result superseded watch' WHERE request_id=? AND kind='watch' AND state IN ('pending','failed')").run(id);
     this.suppressFinishedQuestions(id);

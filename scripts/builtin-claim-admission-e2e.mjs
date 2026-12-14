@@ -30,7 +30,8 @@ function approve(auth,name,worker='dot',replace=false,grantId='grant-'+name,reso
 }
 
 const delay=ms=>new Promise(r=>setTimeout(r,ms));
-async function fixture(t,{native=false}={}) {
+// The requester allowance (v3 W6.2) is lifted for the claim tests; allowance:null leaves the owner's default cap in force.
+async function fixture(t,{native=false,allowance='off'}={}) {
   const home=fs.mkdtempSync(path.join(root,'http-')),config=path.join(home,'.config/dalan'),data=path.join(home,'.local/share/dalan');
   const socket=adminSocketPath(data);
   let port;
@@ -42,7 +43,7 @@ async function fixture(t,{native=false}={}) {
   const env={...process.env};for(const k of Object.keys(env))if(k.startsWith('DALAN_')||k.startsWith('DOT_BRIDGE_'))delete env[k];
   Object.assign(env,{HOME:home,NODE_ENV:'test',DALAN_LOOPBACK:'1',DALAN_AUTH_MODE:'builtin',DALAN_PORT:String(port),DALAN_ENABLE_WORKSPACE:'1',DALAN_GITHUB_URL_ACME_PROJECT:repository,TEST_CLAIM_SHA:sha,...(native?{DALAN_CATALOG_PROFILE:'protocol-v0'}:{})});
   fs.mkdirSync(config,{recursive:true,mode:0o700});
-  fs.writeFileSync(path.join(config,'limits.json'),JSON.stringify({max_claimed_outer_assignments:6}),{mode:0o600});
+  fs.writeFileSync(path.join(config,'limits.json'),JSON.stringify({max_claimed_outer_assignments:6,...(allowance===null?{}:{requester_allowance:allowance})}),{mode:0o600});
   const workersFile=path.join(config,'workers.json');
   const writeWorkers=value=>fs.writeFileSync(workersFile,typeof value==='string'?value:JSON.stringify(value),{mode:0o600});
   writeWorkers({default_execution:'worker',workers:{dot:{destination:declaration,repos:['acme/project']},other:{}}});
@@ -226,4 +227,51 @@ test('policy claim masks workers.json detail after successful held PR preflight'
   const diagnostic=fs.readFileSync(f.logFile,'utf8').split('\n').map(line=>line.trim()).filter(Boolean).map(JSON.parse)
     .find(entry=>entry.kind==='destination_configuration_error'&&entry.reason?.includes(canary));
   assert.ok(diagnostic,'owner-side log should retain the configuration diagnosis');
+});
+
+test('a requester without the owner key gets one live text job and three per ten minutes; the owner approves more',{timeout:60000},async t=>{
+  const f=await fixture(t,{allowance:null});
+  const worker='other',runner=f.connect('AllowanceRunner',worker),owner='fixture-allowance-owner';
+  const limits=path.join(f.home,'.config/dalan/limits.json');
+  const offer=(id,handle,extra={},headers={})=>f.admin('/submit',{assignment:assignment(id),worker,owner_token:owner,
+    subagent_id:handle,command_key:id,delivery:'none',execution:'none',continuing_worker_selection:true,...extra},{'x-owner-capability':owner,...headers});
+  const handle=n=>'sg_'+String(n).repeat(32);
+  const first=await offer('req_allowance_one',handle('a'));
+  assert.equal(first.request_id,'req_allowance_one',JSON.stringify(first));
+
+  // A second independently initiated text job while one is live is refused with a typed reason, and nothing is stored.
+  const second=await offer('req_allowance_two',handle('b'));
+  assert.equal(second.request_certainty,'declined',JSON.stringify(second));
+  assert.equal(second.verdict,'reject');
+  assert.equal(second.reasons[0].code,'requester_live_text_job');
+  assert.match(second.reasons[0].fix,/requester_allowance in limits\.json/);
+  const db=new DatabaseSync(f.dbFile,{readOnly:true});
+  try {
+    assert.equal(db.prepare('SELECT 1 FROM assignments WHERE request_id=?').get('req_allowance_two'),undefined);
+    assert.equal(db.prepare('SELECT count(*) n FROM requester_allowance_events').get().n,1,'a refused offer is not charged');
+
+    // The owner key lifts the cap for that caller; a plain owner submit (no continuing offer) is not a requester.
+    const keyed=await offer('req_allowance_keyed',handle('c'),{},{'x-operator-key':fs.readFileSync(path.join(f.home,'.config/dalan/operator.key'),'utf8').trim()});
+    assert.equal(keyed.request_id,'req_allowance_keyed',JSON.stringify(keyed));
+    const plain=await f.admin('/submit',{assignment:assignment('req_allowance_plain'),worker,owner_token:owner,delivery:'none',execution:'none'});
+    assert.equal(plain.request_id,'req_allowance_plain',JSON.stringify(plain));
+    assert.equal(db.prepare('SELECT count(*) n FROM requester_allowance_events').get().n,1,'owner-key and plain submits are not counted');
+
+    // A follow-up continues work the requester already started, so it is not an independent initiation.
+    const follow=await offer('req_allowance_follow',handle('a'),{follows:{prior_id:'req_allowance_one',prior_token:owner}});
+    assert.equal(follow.code,undefined,JSON.stringify(follow));
+    assert.notEqual(follow.reasons?.[0]?.code,'requester_live_text_job',JSON.stringify(follow));
+
+    // The owner approves more, in limits.json, without a restart.
+    fs.writeFileSync(limits,JSON.stringify({max_claimed_outer_assignments:6,requester_allowance:{max_live:5,max_per_window:3,window_minutes:10}}),{mode:0o600});
+    for(const [n,id] of [['d','req_allowance_three'],['e','req_allowance_four']])
+      assert.equal((await offer(id,handle(n))).request_id,id,'the second and third independent jobs fit the window');
+    const limited=await offer('req_allowance_five',handle('f'));
+    assert.equal(limited.reasons?.[0]?.code,'requester_rate_limit',JSON.stringify(limited));
+    assert.match(limited.reasons[0].message,/3 independently initiated text jobs per 10 minutes/);
+    assert.equal(db.prepare('SELECT 1 FROM assignments WHERE request_id=?').get('req_allowance_five'),undefined);
+    fs.writeFileSync(limits,JSON.stringify({max_claimed_outer_assignments:6,requester_allowance:'off'}),{mode:0o600});
+    assert.equal((await offer('req_allowance_five',handle('f'))).request_id,'req_allowance_five');
+  } finally { db.close(); }
+  assert.ok(runner.token);
 });

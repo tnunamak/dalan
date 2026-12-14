@@ -280,7 +280,7 @@ for(const [expected,observe,checkId] of reasons) {
     const v=store.get(id).report.delegated_result.verification;
     assert.equal(v.state,'not_run');
     assert.equal(v.reason,expected);
-    assert.deepEqual(v.checks,checkId?[{check_id:checkId,state:'not_run',reason:expected,check_run_id:null,receipt_ids:[]}]:[]);
+    assert.deepEqual(v.checks,checkId?[{check_id:checkId,state:'not_run',reason:expected,check_run_id:null,receipt_ids:[],evidence:'none'}]:[]);
   });
 }
 

@@ -51,6 +51,7 @@ import {normalizeW2Horizon} from './w2-artifact-retention.mjs';
 import {assertW2PrivateSubmission} from './w2-submit-consent.mjs';
 import {serveW2InboxProjection,serveW2ReportProjection} from './w2-owner-inbox.mjs';
 import { loadMainThreadIds, t3ReadToolsOff } from './limits.mjs';
+import { assertRequesterAllowance, isTextJob, loadRequesterAllowance, recordRequesterJob } from './requester-allowance.mjs';
 import { parseDelivery } from './delivery.mjs';
 import { createDestinations, maxT3ThreadIdLength } from './destinations/index.mjs';
 import { AckLedger } from './ack-ledger.mjs';
@@ -163,6 +164,7 @@ const envDeferQueued=readEnv('DALAN_DEFER_QUEUED')===undefined?null:Number(readE
 if(envDeferQueued!==null&&(!Number.isSafeInteger(envDeferQueued)||envDeferQueued<1)) throw new Error('DALAN_DEFER_QUEUED must be a positive integer');
 loadMainThreadIds();
 t3ReadToolsOff();
+loadRequesterAllowance();
 if(t3ToolsEnabled&&!legacyProfile) {
   const t3Workers=[...workers.workers].filter(([,worker])=>worker.capabilities.has('t3'));
   if(t3Workers.length) {
@@ -2775,11 +2777,19 @@ const adminServer=http.createServer(async(req,res)=>{
         try { for(const name of lentTools.commitAttach(toolRegistry,attachPrepared,{requestId:payload.request_id,worker:storedTarget??target??'dot',exists:store.hasAssignment(payload.request_id),expiries:attachExpiries})) attachedNow.push(name); if(attachSaved.length) log({kind:'saved_tool_attach',request_id:payload.request_id,worker:storedTarget??target??'dot',tools:attachSaved}); }
         catch(error) { if(error instanceof LentError||error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
       }
+      // v3 W6.2: a requester without the owner key gets one live text job and three independently initiated ones per ten minutes.
+      // The requester surface is the continuing offer (dalan_work_offer over MCP), which never holds the owner key; the owner's own CLI
+      // and scripts submit without continuing_worker_selection. Corrections and follow-ups continue a job already started.
+      // Check and record happen in this synchronous step.
+      const heldToAllowance=!committedAtSubmit&&continuingSelection&&!Object.hasOwn(payload,'protocol')&&isTextJob(payload)&&supersedes===null&&revises===null&&follows===null&&
+        (()=>{try{adminOperator(req);return false;}catch{return true;}})();
+      if(heldToAllowance){assertRequesterAllowance(store.db,loadRequesterAllowance(),store.nowMs());recordRequesterJob(store.db,payload.request_id,store.nowMs());}
       mutationMayHaveCommitted=true;
       let result;
       try {
             result=store.submit(payload,delivery,environmentId,owner,body.review===true,preflight,body.background===true?'background':'normal',meta,(()=>{const r=renderAssignment(submitted);return payload.brief!==r.brief||JSON.stringify(payload.scope_paths)!==JSON.stringify(r.scope_paths);})()?submitted:payload,body.max_queued??null,commitTarget,explicitExecution,workers.defaultExecution,requiredCapabilities,defaultValidity?.valid_until??null,commandKey,supersedes,destinationRevision,null,generation??null,body.relationship_id??null,revises,follows,body.caller_waiting,subagentOptions,true,undefined,w2Horizon);
       } catch(error) {
+        if(heldToAllowance&&!store.hasAssignment(payload.request_id)) store.db.prepare('DELETE FROM requester_allowance_events WHERE request_id=?').run(payload.request_id);
         if(!store.hasAssignment(payload.request_id)) for(const spec of attachPrepared??[]) { try { if(toolRegistry.getTool(spec.name)?.handler.attached_request===payload.request_id) toolRegistry.remove(spec.name); } catch {} }
         throw error;
       }

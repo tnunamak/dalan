@@ -21,6 +21,9 @@ export function formatGetSummary(job, { id, cli }) {
   if (workerRuns.length) lines.push('', ...workerRuns);
   const checked = verificationLines(job.verification_evidence);
   if (checked.length) lines.push('', ...checked);
+  const verification = checkEvidenceLines(report?.delegated_result?.verification);
+  if (verification.length) lines.push('', ...verification);
+  if (report?.retention?.retain_until) lines.push('', `Result kept until: ${report.retention.retain_until} (${report.retention.days}-day floor after completion)`);
   // BLOCKED: and QUESTION: progress notes are how a worker asks the owner for something; a running job shows them.
   const asks = state === 'finished' || state === 'cancelled' ? [] : (job.progress ?? []).map(p => p?.note).filter(n => typeof n === 'string' && /^\s*(?:BLOCKED:|QUESTION:)/i.test(n));
   if (asks.length) lines.push('', 'Worker asks or is blocked:', ...asks.slice(-3).map(n => `  ${n.trim()}`), `Answer with: ${cli} note ${id} "TEXT"`);
@@ -35,6 +38,23 @@ export function formatGetSummary(job, { id, cli }) {
   if (next) lines.push('', `Next: ${next}`);
   lines.push(`Full record: ${cli} get ${id} --json`);
   return lines.join('\n');
+}
+
+// What a check result proves, in words that never turn an exit code into test results (v3 W5).
+const EVIDENCE_WORDS = {
+  attested_exit: 'attested exit only (the owner host saw each check command exit; no test cases were observed)',
+  observed_cases: 'test cases observed independently',
+  none: 'none (no check ran)'
+};
+const checkWords = check => check.state === 'passed' ? 'exited 0' : check.state === 'failed' ? 'exited with an error' : `not run${check.reason ? ` (${check.reason})` : ''}`;
+function checkEvidenceLines(verification) {
+  if (!verification?.checks?.length) return [];
+  const ran = verification.checks.filter(check => check.state === 'passed' || check.state === 'failed').length;
+  const evidence = verification.evidence === 'attested_exit' && ran < verification.checks.length
+    ? `attested exit only, for the ${ran} of ${verification.checks.length} checks that ran (no test cases were observed)`
+    : EVIDENCE_WORDS[verification.evidence] ?? EVIDENCE_WORDS.none;
+  return [`Verification: ${verification.state}${verification.reason ? ` (${verification.reason})` : ''}. Evidence: ${evidence}.`,
+    ...verification.checks.map(check => `  ${check.check_id}: ${checkWords(check)}; evidence ${check.evidence ?? 'none'}`)];
 }
 
 function partialPatch(job) {
