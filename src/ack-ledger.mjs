@@ -5,6 +5,28 @@ import path from 'node:path';
 
 const digest=value=>createHash('sha256').update(value).digest('hex');
 
+// An acknowledgment is identified by event and destination binding (v3 P6); the body hash is evidence only.
+const TABLE='event_id TEXT NOT NULL,body_sha256 TEXT NOT NULL,binding_sha256 TEXT NOT NULL,acknowledged_at TEXT NOT NULL,PRIMARY KEY(event_id,binding_sha256)';
+
+// Ledgers made before P6 keyed rows by body too, so a reworded resend could store a second row. Rebuild them
+// once under the new key, keeping the earliest acknowledgment of each event on each binding.
+function migrateIdentity(db) {
+  const bodyInKey=()=>db.prepare('PRAGMA table_info(acknowledgments)').all().some(column=>column.name==='body_sha256'&&column.pk>0);
+  if(!bodyInKey()) return;
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    if(bodyInKey()) {
+      db.exec(`CREATE TABLE acknowledgments_p6(${TABLE}) WITHOUT ROWID;`);
+      db.exec(`INSERT INTO acknowledgments_p6(event_id,body_sha256,binding_sha256,acknowledged_at)
+        SELECT event_id,body_sha256,binding_sha256,acknowledged_at FROM (
+          SELECT *,ROW_NUMBER() OVER (PARTITION BY event_id,binding_sha256 ORDER BY acknowledged_at,body_sha256) AS rank FROM acknowledgments
+        ) WHERE rank=1`);
+      db.exec('DROP TABLE acknowledgments; ALTER TABLE acknowledgments_p6 RENAME TO acknowledgments;');
+    }
+    db.exec('COMMIT');
+  } catch(error) { db.exec('ROLLBACK'); throw error; }
+}
+
 // This ledger is deliberately outside bridge.db so a main-database rollback
 // cannot erase positive transport acknowledgments.
 export class AckLedger {
@@ -22,7 +44,8 @@ export class AckLedger {
     this.db=new DatabaseSync(file);
     try {
       if((fs.statSync(file).mode&0o777)!==0o600) throw new Error('acknowledgment ledger must be mode 0600');
-      this.db.exec('PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000; CREATE TABLE IF NOT EXISTS acknowledgments(event_id TEXT NOT NULL,body_sha256 TEXT NOT NULL,binding_sha256 TEXT NOT NULL,acknowledged_at TEXT NOT NULL,PRIMARY KEY(event_id,body_sha256,binding_sha256)) WITHOUT ROWID;');
+      this.db.exec(`PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000; CREATE TABLE IF NOT EXISTS acknowledgments(${TABLE}) WITHOUT ROWID;`);
+      migrateIdentity(this.db);
       if(this.db.prepare('PRAGMA integrity_check').get().integrity_check!=='ok') throw new Error('acknowledgment ledger integrity check failed');
     } catch(error) { this.db.close(); throw new Error(`acknowledgment ledger unavailable: ${error.message}`,{cause:error}); }
   }
