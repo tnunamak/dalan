@@ -11,7 +11,7 @@ test('standing prompt keeps the work loop short and ordered with bounded grants'
   const prompt=standingWorkerPrompt({maxConcurrent:3});
   assert.ok(prompt.split('\n').length<15);
   let at=0;
-  for(const term of ['list_pending','claim with','Call get','list_files','read_file','apply_patch','workspace_result','Send progress','QUESTION:','Call finish','repeat from list_pending']) {
+  for(const term of ['list_pending','claim with','Call get','list_files','read_file','apply_patch','workspace_result','Send progress','ask_question','release the claim and stop','consume_answer','Call finish','repeat from list_pending']) {
     const next=prompt.indexOf(term,at);
     assert.ok(next>=at,term);
     at=next+term.length;
