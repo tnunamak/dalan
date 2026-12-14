@@ -269,7 +269,7 @@ test('materialize will not carry a sealed time or captured draft text across a c
 // no command, remote, configuration file, credential reader, or endpoint is opened by this probe.
 function preparedCommitProbe({ changedParent = false, changedTree = false, wrongChangedPath = false,
   priorTip = null, finalTip, listedDraft = true, loseDraftReply = false, rawChanges, actualChanges, objectBodies = new Map(), blobFailure, files = ['item.txt'], title = 'Fixture patch', description = 'Fixture',
-  introduction = 'Fixture', selectionCut = () => {}, alterCommit = text => text, incorrectCommitOid = false } = {}) {
+  introduction = 'Fixture', selectionCut = () => {}, alterCommit = text => text, draftObservation = text => text, incorrectCommitOid = false } = {}) {
   const source = fs.readFileSync(new URL('../src/patch-apply.mjs', import.meta.url), 'utf8');
   const marker = source.indexOf('function githubPushRepo(');
   const end = source.indexOf('// git apply from a subdirectory', marker);
@@ -366,7 +366,7 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
         return row('https://github.com/fixture/repo/pull/1');
       }
       if (args.includes('list')) return row(listedDraft ? 'https://github.com/fixture/repo/pull/1' : '');
-      if (args.includes('api')) return row('fixture/repo ' + remoteHead + ' dalan/fixture-request fixture/repo main open true');
+      if (args.includes('api')) return row(draftObservation('fixture/repo ' + remoteHead + ' dalan/fixture-request fixture/repo main open true'));
       throw new Error('unexpected synthetic forge command');
     },
     { env: { DALAN_GIT: 'fixture-git', DALAN_GH: 'fixture-gh' } }, () => ({}), () => ({}),
@@ -476,6 +476,55 @@ test('materialize records final head drift or unavailable readback without anoth
     assert.equal(f.commands.filter(args => args.includes('push')).length,0);
     assert.equal(f.forgeCommands.filter(args => args.includes('create')).length,0);
   }
+});
+
+test('materialize preserves an exact independent draft observation after final branch drift', async () => {
+  const f = preparedCommitProbe({priorTip:'exact',finalTip:'e'.repeat(40)});
+  await assert.rejects(f.run(), error => {
+    assertUnverifiedBranchReadback(error,{initial:'exact_prepared_head',final:'different_head'},/Readback found the expected open draft at the time checked/);
+    assert.equal(error.remote_effect.draft_readback,'exact_open_draft');
+    assert.equal(error.remote_effect.draft_attempted,false);
+    const rendered=buildResultText({request_id:'fixture-request'},'Fixture result.',null,null,
+      {published:false,reason:'not confirmed',remote_effect:error.remote_effect});
+    assert.ok(!rendered.includes(f.head) && !rendered.includes('/pull/1'));
+    return error.publicationCode==='identity';
+  });
+  assert.equal(f.commands.filter(args=>args.includes('ls-remote')).length,2);
+  assert.ok(!f.commands.some(args=>args.includes('push') || args.includes('fetch')));
+  assert.equal(f.forgeCommands.filter(args=>args.includes('api')).length,1);
+  assert.ok(!f.forgeCommands.some(args=>args.includes('create')));
+});
+
+test('materialize distinguishes well-formed adverse draft identity from malformed readback', async () => {
+  for(const [draftObservation,status,wording] of [
+    [text=>text.replace(' main open true',' main closed false'),'different_identity_or_state',/Draft readback did not match the expected open draft/],
+    [()=> 'incomplete fixture reply','unconfirmed',/Draft readback did not confirm the expected open draft/],
+  ]) {
+    const f=preparedCommitProbe({priorTip:'exact',draftObservation});
+    await assert.rejects(f.run(), error=>{
+      assertUnverifiedBranchReadback(error,{initial:'exact_prepared_head',final:'not_observed'},wording);
+      assert.equal(error.remote_effect.draft_readback,status);
+      return error.publicationCode==='identity';
+    });
+    assert.equal(f.forgeCommands.filter(args=>args.includes('api')).length,1);
+    assert.ok(!f.forgeCommands.some(args=>args.includes('create')));
+    assert.equal(f.commands.filter(args=>args.includes('ls-remote')).length,1);
+    assert.ok(!f.commands.some(args=>args.includes('push')));
+  }
+});
+
+test('materialize distinguishes a refused approval cut from an unconfirmed draft attempt', async () => {
+  const refused=preparedCommitProbe({priorTip:'exact',selectionCut:stage=>{
+    if(stage==='pr') throw Object.assign(new Error('fictional approval withdrawn'),{publicationCode:'authority'});
+  }});
+  await assert.rejects(refused.run(),error=>error.publicationCode==='authority'
+    && error.remote_effect?.draft_readback==='not_observed' && error.remote_effect?.draft_attempted===false);
+  assert.ok(!refused.forgeCommands.some(args=>args.includes('list') || args.includes('create') || args.includes('api')));
+  const lost=preparedCommitProbe({loseDraftReply:true,listedDraft:false});
+  await assert.rejects(lost.run(),error=>error.publicationCode==='draft_unconfirmed'
+    && error.remote_effect?.draft_readback==='unconfirmed' && error.remote_effect?.draft_attempted===true);
+  assert.equal(lost.forgeCommands.filter(args=>args.includes('create')).length,1);
+  assert.equal(lost.forgeCommands.filter(args=>args.includes('list')).length,1);
 });
 
 const priorTestBlob = Buffer.from('fictional original notes\n');

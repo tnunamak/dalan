@@ -439,6 +439,7 @@ async function materializePatch({dir, temp, body, sha256, baseSha, files, commit
   fs.writeFileSync(path.join(temp,'cleanup.json'),JSON.stringify({checkout:dir,worktree}),{mode:0o600,flag:'wx'});
   let branchState, draftAttempted = false;
   let initialBranchReadback = 'not_observed', finalBranchReadback = 'not_observed';
+  let draftReadback = 'not_observed';
   try {
     if(createHash('sha256').update(body).digest('hex')!==sha256) {
       throw publicationError('selection','materialize sealed patch changed during preparation');
@@ -513,6 +514,7 @@ async function materializePatch({dir, temp, body, sha256, baseSha, files, commit
       // The push can finish after the owner changes or withdraws approval.
       await recheck('pr');
       requireCurrentScan();
+      draftReadback = 'unconfirmed';
       if(tip) {
         // Observation does not authorize a fresh effect. Only reconcile an already visible draft.
         pr_url=findDraft();
@@ -535,9 +537,15 @@ async function materializePatch({dir, temp, body, sha256, baseSha, files, commit
         '--jq','.head.repo.full_name + " " + .head.sha + " " + .head.ref + " " + .base.repo.full_name + " " + .base.ref + " " + .state + " " + (.draft|tostring)'],'verify draft repository and head');
       const [headRepo,headSha,headRef,baseRepo,baseRef,prState,isDraft,...extra]=prHead.split(/\s+/);
       if(headRepo?.toLowerCase()!==repo.toLowerCase() || headSha!==expectedHead || headRef!==branch || baseRepo?.toLowerCase()!==repo.toLowerCase() || baseRef!==targetBase || prState!=='open' || isDraft!=='true' || extra.length) {
+        // A parsed mismatch is evidence; a missing or malformed answer never proves a different draft.
+        if(extra.length===0 && materializeRepo.test(headRepo??'') && materializeRepo.test(baseRepo??'') &&
+           /^[a-f0-9]{40}$/.test(headSha??'') && headRef && baseRef &&
+           (prState==='open'||prState==='closed') && (isDraft==='true'||isDraft==='false')) {
+          draftReadback = 'different_identity_or_state';
+        }
         throw publicationError('identity','draft identity or state changed; publication not verified');
       }
-
+      draftReadback = 'exact_open_draft';
     } catch(error) {
       throw Object.assign(new Error('materialize branch '+branch+' exists; draft pull request not confirmed. '+error.message,
         {cause:error}),{publicationCode:error.publicationCode});
@@ -560,6 +568,7 @@ async function materializePatch({dir, temp, body, sha256, baseSha, files, commit
     if (branchState) error.remote_effect = Object.freeze({
       branch, branch_state:branchState, draft_attempted:draftAttempted,
       branch_readback:Object.freeze({initial:initialBranchReadback,final:finalBranchReadback}),
+      draft_readback:draftReadback,
     });
     throw error;
   } finally {
