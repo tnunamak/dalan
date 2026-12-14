@@ -48,6 +48,30 @@
         "responses":{"200":{"$ref":"#/components/responses/OwnerJson"},"default":{"$ref":"#/components/responses/OwnerProblem"}}
       }
     },
+    "/owner/v1/job/submit-w2": {
+      "post": {
+        "operationId":"ownerSubmitW2",
+        "description":"Submit ordinary read-only work with explicit W2 durable-return consent and its original command key. No delivery destination or legacy fallback.",
+        "requestBody":{"required":true,"content":{"application/json":{"schema":{"allOf":[
+          {"$ref":"#/components/requestBodies/Submit/content/application~1json/schema"},
+          {"type":"object","required":["command_key","w2_return"],"properties":{"w2_return":{"type":"object","required":["kind","minimum_seconds"],
+            "additionalProperties":false,"properties":{"kind":{"const":"owner-report"},"minimum_seconds":{"type":"integer","minimum":1},"accept_seconds":{"type":"integer","minimum":1,"maximum":2592000}}}}}
+        ]}}}},
+        "responses":{"200":{"$ref":"#/components/responses/OwnerJson"},"default":{"$ref":"#/components/responses/OwnerProblem"}}
+      }
+    },
+    "/owner/v1/job/preview-w2": {
+      "post": {
+        "operationId":"ownerPreviewW2",
+        "description":"Preview the exact W2 durable-return consent without storing or queuing work.",
+        "requestBody":{"required":true,"content":{"application/json":{"schema":{"allOf":[
+          {"$ref":"#/components/requestBodies/Submit/content/application~1json/schema"},
+          {"type":"object","required":["command_key","w2_return"],"properties":{"w2_return":{"type":"object","required":["kind","minimum_seconds"],
+            "additionalProperties":false,"properties":{"kind":{"const":"owner-report"},"minimum_seconds":{"type":"integer","minimum":1},"accept_seconds":{"type":"integer","minimum":1,"maximum":2592000}}}}}
+        ]}}}},
+        "responses":{"200":{"$ref":"#/components/responses/OwnerJson"},"default":{"$ref":"#/components/responses/OwnerProblem"}}
+      }
+    },
     "/owner/v1/job/withdraw": {
       "post": {
         "operationId":"ownerWithdrawQueued",

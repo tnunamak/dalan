@@ -42,6 +42,7 @@ import { stoppedTrialFix } from '../src/try-command.mjs';
 import { formatGetSummary, formatGetEndNote, formatWaitLine } from '../src/get-summary.mjs';
 import {readW2InboxViaOwner,readW2ReportViaOwner,formatW2Inbox} from '../src/w2-owner-inbox.mjs';
 import {adminRequest} from '../src/admin-http-client.mjs';
+import {parseW2SubmitConsent,reconcileW2SubmitConsent,w2SubmitEnvelope,assertW2SubmitReceipt,assertW2OrdinarySubmission} from '../src/w2-submit-consent.mjs';
 import { cliCommand } from '../src/cli-name.mjs';
 import { applyPatch, listPatchFiles, materialize, readMaterializeGrant, patchMatchesWorktree, worktreeRoot, resolveUploadedApplyPatch } from '../src/patch-apply.mjs';
 import { terminalSafe, jsonTerminalSafe } from '../src/terminal-safe.mjs';
@@ -77,7 +78,7 @@ const FIRST_JOB_URL=docsUrl('docs/manual-setup.md','submit-finish-and-read-the-r
 const cli=json?'dalan':cliCommand(process.argv[1]);
 // Every option a command reads. An option it does not know is refused, so a typo is not ignored in silence.
 const SUBMIT_FLAGS=['--stdin','--json','--review','--wait','--dry-run','--queue-anyway','--refuse-defer','--allow-scope-prune','--fix-scope','--background','--caller-waiting','--allow-main','--exclude-sensitive'];
-const SUBMIT_VALUES=['--eligible','--policy','--file','--brief','--worker','--thread','--deliver','--timeout','--execution','--require-capability','--objective-key','--revision','--task-kind','--source','--revises','--follows','--sensitive-scope-override','--defer-if-queued','--producer-thread','--tool'];
+const SUBMIT_VALUES=['--eligible','--policy','--file','--brief','--worker','--thread','--deliver','--timeout','--execution','--require-capability','--objective-key','--revision','--task-kind','--source','--revises','--follows','--sensitive-scope-override','--defer-if-queued','--producer-thread','--tool','--w2-retain-seconds','--w2-accept-shorter-seconds'];
 const SUBMIT_OPTIONS=[...SUBMIT_FLAGS,...SUBMIT_VALUES];
 const existingRequestId=/^[-\w]{8,128}$/;
 // A single-dash request ID is positional; double-dash words are still options.
@@ -152,6 +153,7 @@ function request(route, method = 'GET', payload, headers={}, timeoutMs=30000, wa
     req.on('error',transportFailure); req.end(bytes);
   });
 }
+const submitBridgeRequest=request;
 
 function download(id,output,ownerHeaders) {
   return new Promise((resolve,reject)=>{
@@ -225,12 +227,12 @@ function acpReceipt(id) {
   const secret=acpOwnerSecret();
   return secret?{request_id:id,token:acpOwnerToken(secret,id),acp:true}:null;
 }
-function writeReceipt(id, token, body, delivery, review=false, background=false, meta=null, producer=null, routing=null, destinationRevisions=null, revises=null, follows=null, callerWaiting=false) {
+function writeReceipt(id, token, body, delivery, review=false, background=false, meta=null, producer=null, routing=null, destinationRevisions=null, revises=null, follows=null, callerWaiting=false,w2Submission=null) {
   fs.mkdirSync(receipts,{recursive:true,mode:0o700});
   const file=receiptPath(id);
   try {
     const fd=fs.openSync(file,'wx',0o600);
-    try { fs.writeSync(fd,JSON.stringify({request_id:id,token,body,delivery,...(delivery.startsWith('t3:')?{thread:delivery.slice(3)}:{}),...(review?{review:true}:{}),...(background?{background:true}:{}),...(meta?{meta}:{}),...(producer?{producer}:{}),...(routing?{routing,destination_revisions:destinationRevisions??{}}:{}),...(revises?{revises}:{}),...(follows?{follows}:{}),...(callerWaiting?{caller_waiting:true}:{})})+'\n'); fs.fsyncSync(fd); }
+    try { fs.writeSync(fd,JSON.stringify({request_id:id,token,body,delivery,...(delivery.startsWith('t3:')?{thread:delivery.slice(3)}:{}),...(review?{review:true}:{}),...(background?{background:true}:{}),...(meta?{meta}:{}),...(producer?{producer}:{}),...(routing?{routing,destination_revisions:destinationRevisions??{}}:{}),...(revises?{revises}:{}),...(follows?{follows}:{}),...(callerWaiting?{caller_waiting:true}:{}),...(w2Submission?{w2_submission:w2Submission}:{})})+'\n'); fs.fsyncSync(fd); }
     finally { fs.closeSync(fd); }
   } catch(e) { if(e.code!=='EEXIST') throw e; }
   const dir=fs.openSync(receipts,'r'); try { fs.fsyncSync(dir); } finally { fs.closeSync(dir); }
@@ -591,6 +593,13 @@ async function main() {
     }
     case 'submit': {
       refuseUnknownOptions('submit',{flags:SUBMIT_FLAGS,values:SUBMIT_VALUES});
+      let activeW2=null;
+      const request=async(path,method,payload,headers,...rest)=>{
+        const envelope=w2SubmitEnvelope(path,payload,activeW2);
+        const reply=await submitBridgeRequest(envelope.path,method,payload===undefined?undefined:envelope.payload,headers,...rest);
+        if(activeW2&&path==='/submit')assertW2SubmitReceipt(activeW2,reply);
+        return reply;
+      };
       let callerWaiting = args.includes('--caller-waiting');
       if (callerWaiting && args.includes('--background')) throw new Error('--caller-waiting cannot be combined with --background');
       const thread = option('--thread'), requestedDelivery = option('--deliver'), file = option('--file');
@@ -656,6 +665,20 @@ async function main() {
       if(dryRun&&queueAnyway) throw new Error('--dry-run stores nothing; it cannot be combined with --queue-anyway');
       if(dryRun&&args.includes('--wait')) throw new Error('--dry-run stores nothing; it cannot be combined with --wait');
       if(args.includes('--defer-if-queued')&&!(Number.isSafeInteger(Number(option('--defer-if-queued')))&&Number(option('--defer-if-queued'))>=1)) throw new Error('--defer-if-queued requires a positive integer');
+      for(const flag of ['--w2-retain-seconds','--w2-accept-shorter-seconds'])
+        if(args.filter(arg=>arg===flag).length>1)throw new Error('repeat W2 consent flags are not allowed');
+      const requestedW2=parseW2SubmitConsent(id,{
+        minimum:args.includes('--w2-retain-seconds')?option('--w2-retain-seconds'):undefined,
+        shorter:args.includes('--w2-accept-shorter-seconds')?option('--w2-accept-shorter-seconds'):undefined,
+      });
+      function checkW2Cli(intent) {
+        if(!intent)return;
+        if(briefGiven)throw new Error('W2 opt-in requires --file or --stdin with a stable request_id for recovery');
+        if(routing||revisesGiven||followsGiven||['--wait','--tool','--allow-main','--allow-scope-prune','--fix-scope'].some(flag=>args.includes(flag)))
+          throw new Error('W2 return requires ordinary read-only work without waiting, routing or scope changes');
+        assertW2OrdinarySubmission({assignment:body,delivery,review,caller_waiting:callerWaiting});
+      }
+      checkW2Cli(requestedW2);
       // Refuse a new local request before creating its durable owner receipt. The server repeats this check from its current
       // workers.json, so a stale CLI profile cannot authorize an assignment.
       if(!dryRun&&!fs.existsSync(receiptPath(id))) {
@@ -673,7 +696,7 @@ async function main() {
         }
       }
       const token=randomBytes(32).toString('hex');
-      const write=()=>writeReceipt(id,token,JSON.stringify(body),delivery,review,background,{...given,source:given.source??'agent'},producerId(),routing,destinationRevisions,revisesGiven,followsGiven,callerWaiting);
+      const write=()=>writeReceipt(id,token,JSON.stringify(body),delivery,review,background,{...given,source:given.source??'agent'},producerId(),routing,destinationRevisions,revisesGiven,followsGiven,callerWaiting,requestedW2);
       let saved, previewHasReceipt=false;
       if(dryRun) {
         try {
@@ -683,9 +706,11 @@ async function main() {
         }
         catch(error) { if(error.code!=='ENOENT') throw error; saved={request_id:id,token,delivery,background}; }
       } else saved=write();
+      activeW2=reconcileW2SubmitConsent(id,requestedW2,dryRun&&!previewHasReceipt?null:saved);
       if ((!dryRun||previewHasReceipt) && callerWaiting && saved.token !== token && saved.caller_waiting !== true)
         throw Object.assign(new Error('--caller-waiting cannot be added to a saved request; reconcile the saved request before submitting a new request ID'), {local_code:'receipt_conflict'});
       callerWaiting ||= saved.caller_waiting === true;
+      checkW2Cli(activeW2);
       if (callerWaiting && background) throw new Error('--caller-waiting cannot be combined with --background');
       if(!routing&&saved.routing) {routing=saved.routing;destinationRevisions=saved.destination_revisions??{};}
       let fresh=!dryRun&&saved.token===token;
@@ -695,7 +720,7 @@ async function main() {
         return JSON.stringify(canonical(saved.routing??null))!==JSON.stringify(canonical(routing))||JSON.stringify(canonical(saved.destination_revisions??{}))!==JSON.stringify(canonical(destinationRevisions))||JSON.stringify(canonical(JSON.parse(saved.body)))!==JSON.stringify(canonical(body))||savedDelivery!==delivery||!!saved.review!==review||!!saved.background!==background||metaFields.some(k=>savedMeta()[k]!=null&&given[k]!==null&&savedMeta()[k]!==given[k])||saved.revises!=null&&revisesGiven!==null&&saved.revises!==revisesGiven||followsGiven!==null&&(saved.follows??null)!==followsGiven; };
       const conflict=()=>Object.assign(new Error('request_id conflict with local receipt'),{local_code:'receipt_conflict'});
       // A refused submit stores no assignment, so its receipt guards nothing. Replace it instead of refusing a corrected retry.
-      if(dryRun&&previewHasReceipt&&conflicts()) throw conflict();
+      if(((dryRun&&previewHasReceipt)||(!dryRun&&activeW2))&&conflicts()) throw conflict();
       if(!dryRun&&conflicts()) {
         const admission=await request('/admission?id='+encodeURIComponent(id)).catch(()=>null);
         if(admission?.exists!==false) throw conflict();
@@ -740,7 +765,7 @@ async function main() {
         if(dryRun&&error.kind==='http'&&error.http_status===404) throw new Error('bridge does not support the safe /submit-preview route; no submission was attempted');
         if(error.kind==='http'&&error.http_status===400&&!error.fix&&!error.verdict&&/^invalid assignment\b/.test(error.message)) error.fix=['correct the job, then run the same dalan submit command again',`a valid example: ${JOB_EXAMPLE_URL}`];
         // Refused (400): the bridge stored nothing, so a receipt this call created goes too.
-        if(fresh&&error.kind==='http'&&error.request_certainty!=='unconfirmed'&&
+        if(fresh&&!activeW2&&error.kind==='http'&&error.request_certainty!=='unconfirmed'&&
           !error.requester_advice?.some(item=>item.code==='owner_access_unavailable')&&
           (error.http_status===400||error.http_status===409&&error.verdict==='defer')) try { fs.unlinkSync(receiptPath(id)); } catch {}
         throw error;
@@ -753,10 +778,11 @@ async function main() {
       // Discovery labels are not capabilities. Report only the persisted, validated binding.
       const producer=typeof saved.producer==='string'&&producerPattern.test(saved.producer)?saved.producer:null;
       const binding=producer===null?'missing':producer!==producerId()?'different':'saved';
-      const recovery={producer,get:`${cli} get ${id}`,...(producer?{inbox:`${cli} inbox --producer ${producer}`}:{}),
+      const recovery={producer,get:`${cli} get ${id}${activeW2?' --w2-inbox':''}`,...(producer?{inbox:`${cli} inbox --producer ${producer}`}:{}),
         binding,wake:args.includes('--wait')?'wait_returned':delivery==='none'?'not_registered_by_this_submit':'delivery_destination'};
       if(json) result={...result,recovery};
       // Human mode: one plain next step on stderr, so stdout stays the JSON document. --json carries the full recovery record.
+      else if(activeW2)endNote=`W2 return: check the saved original request with ${recovery.get}`;
       else endNote=`${briefGiven&&!earlyId?`Request ID: ${id}\nSend your worker: ${workerPrompt(id)}\n`:''}Next: ${recovery.wake==='wait_returned'?`read the result with: ${recovery.get}`:recovery.wake==='delivery_destination'?`the result goes to ${delivery}; check it any time with: ${recovery.get}`:`send your worker the job, then run: ${cli} wait ${id} (check it any time with: ${recovery.get})`}${recovery.inbox?`. List your jobs with: ${recovery.inbox}`:''}`;
       // On a terminal, a person reads the output: show the human lines instead of the JSON receipt. Piped output stays
       // the JSON document, so scripts that read submit's standard output keep working; --json always prints it.

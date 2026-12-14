@@ -36,6 +36,50 @@ function setup(t) {
   return {db,tx,insertJob,insertArtifact,bind,record,project};
 }
 
+test('explicit W2 retention consent never weakens or resubmits the saved original request',async()=>{
+  const {parseW2SubmitConsent,reconcileW2SubmitConsent,w2SubmitEnvelope,assertW2SubmitReceipt}=await import('../src/w2-submit-consent.mjs');
+  const id='fixture-w2-opt-in', legacy={request_id:id}, assignment={request_id:id,execution_scope:'read-only'};
+  const required='2678400', shorter='2592000';
+  assert.equal(parseW2SubmitConsent(id,{}),null);
+  assert.throws(()=>parseW2SubmitConsent(id,{shorter}),/requires --w2-retain-seconds/u);
+  for(const minimum of [null,'0','30.5','1e3',' true','01'])
+    assert.throws(()=>parseW2SubmitConsent(id,{minimum}),/positive whole seconds/u);
+  assert.throws(()=>parseW2SubmitConsent(id,{minimum:required}),/w2_horizon_unavailable/u);
+  assert.throws(()=>parseW2SubmitConsent(id,{minimum:shorter,shorter}),/explicit shorter/u);
+  const chosen=parseW2SubmitConsent(id,{minimum:required,shorter});
+  assert.deepEqual(chosen.w2_return,{kind:'owner-report',minimum_seconds:Number(required),accept_seconds:Number(shorter)});
+  const persisted=JSON.parse(JSON.stringify({request_id:id,w2_submission:chosen}));
+  const resumed=reconcileW2SubmitConsent(id,null,persisted);
+  assert.deepEqual(resumed,chosen,'restart reuses the saved consent and key rather than creating another submission');
+  assert.deepEqual(reconcileW2SubmitConsent(id,chosen,persisted),resumed);
+  assert.throws(()=>reconcileW2SubmitConsent(id,chosen,legacy),/saved original request/u);
+  assert.throws(()=>reconcileW2SubmitConsent(id,parseW2SubmitConsent(id,{minimum:'60'}),persisted),/saved original request/u);
+  assert.throws(()=>reconcileW2SubmitConsent(id,null,{...persisted,w2_submission:{...chosen,command_key:'different'}}),/saved original request/u);
+  assert.equal(reconcileW2SubmitConsent(id,null,legacy),null);
+
+  const request={delivery:'none',assignment};
+  const legacyEnvelope=w2SubmitEnvelope('/submit',request,null);
+  assert.equal(legacyEnvelope.path,'/submit');
+  assert.equal(legacyEnvelope.payload,request);
+  assert.throws(()=>w2SubmitEnvelope('/submit',{...request,delivery:'t3:fixture-outside'},resumed),/ordinary read-only/u);
+  assert.throws(()=>w2SubmitEnvelope('/submit',{...request,assignment:{...assignment,request_id:'other-fixture-id'}},resumed),
+    /saved original request/u);
+  const opted=w2SubmitEnvelope('/submit',request,chosen);
+  const repeat=w2SubmitEnvelope('/submit',request,resumed);
+  assert.equal(opted.path,'/owner/v1/job/submit-w2');
+  assert.deepEqual(repeat,opted,'lost reply repeats one precise request, never a legacy submit');
+  assert.deepEqual(opted.payload.w2_return,chosen.w2_return);
+  assert.equal(opted.payload.command_key,chosen.command_key);
+  assert.equal(w2SubmitEnvelope('/submit-preview',request,resumed).path,'/owner/v1/job/preview-w2');
+  assert.equal(w2SubmitEnvelope('/admission?id='+id,null,resumed).payload,null);
+  const accepted={request_id:id,w2_return:{state:'pending',
+    horizon:{kind:'owner-report',seconds:Number(shorter),minimum_seconds:Number(required)}}};
+  assert.doesNotThrow(()=>assertW2SubmitReceipt(chosen,accepted));
+  assert.throws(()=>assertW2SubmitReceipt(chosen,{request_id:id}),/exact W2 submit receipt/u);
+  assert.throws(()=>assertW2SubmitReceipt(chosen,{...accepted,w2_return:{...accepted.w2_return,
+    horizon:{...accepted.w2_return.horizon,seconds:60}}}),/exact W2 submit receipt/u);
+});
+
 test('W2 report readback binds the original receipt, bytes and accepted horizon',t=>{
   const f=setup(t);
   f.tx(()=>{f.insertJob();f.bind({seconds:60,minimum_seconds:61});f.insertArtifact();});
