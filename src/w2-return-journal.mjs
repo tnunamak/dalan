@@ -15,6 +15,24 @@ export function migrateW2ReturnJournal(db) {
       CHECK((artifact_id IS NULL AND artifact_size IS NULL AND artifact_sha256 IS NULL AND expires_ms IS NULL)
         OR (artifact_id IS NOT NULL AND artifact_size IS NOT NULL AND artifact_sha256 IS NOT NULL AND expires_ms IS NOT NULL)));
   `);
+  migrateW2ReturnImmutability(db);
+}
+
+/**
+ * Admission fixes the return record: an admitted job's binding and terminal rows are never edited, and are removed
+ * only when the owning job (binding for the terminal row) is already gone, which is what the retention cascade does.
+ * Keep this the last step of the migration so every column other builders add has been written first.
+ */
+export const W2_RETURN_IMMUTABLE='w2_return_binding_immutable';
+function migrateW2ReturnImmutability(db) {
+  for(const [table,owner,ownerKey] of [['w2_return_binding','assignments','request_id'],['w2_return_terminal','w2_return_binding','request_id']]) {
+    db.exec(`
+      CREATE TRIGGER IF NOT EXISTS ${table}_no_update BEFORE UPDATE ON ${table}
+      BEGIN SELECT RAISE(ABORT,'${table==='w2_return_binding'?W2_RETURN_IMMUTABLE:'w2_return_terminal_immutable'}'); END;
+      CREATE TRIGGER IF NOT EXISTS ${table}_no_direct_delete BEFORE DELETE ON ${table}
+      WHEN EXISTS(SELECT 1 FROM ${owner} WHERE ${ownerKey}=OLD.request_id)
+      BEGIN SELECT RAISE(ABORT,'${table==='w2_return_binding'?W2_RETURN_IMMUTABLE:'w2_return_terminal_immutable'}'); END;`);
+  }
 }
 
 const assertTransaction=db=>{if(!db.isTransaction)throw new Error('w2_transaction_required');};

@@ -13,6 +13,9 @@ const digest=createHash('sha256').update(body).digest('hex');
 const artifact={artifact_id:'art_fixture_owner_report',kind:'owner-report',size:body.length,sha256:digest};
 const frozen={kind:'owner-report',seconds:30*86400,minimum_seconds:30*86400};
 
+const allowFixtureTamper=db=>db.exec(`DROP TRIGGER IF EXISTS w2_return_binding_no_update;DROP TRIGGER IF EXISTS w2_return_binding_no_direct_delete;
+  DROP TRIGGER IF EXISTS w2_return_terminal_no_update;DROP TRIGGER IF EXISTS w2_return_terminal_no_direct_delete;`); // fixtures that simulate a damaged or restored journal
+
 function setup(t,{originalCommand=true}={}) {
   const db=new DatabaseSync(':memory:');
   t.after(()=>db.close());
@@ -147,6 +150,7 @@ test('W2 never substitutes a journal receipt or archive for the original non-lat
   const reader=()=>{opens++;return Buffer.from(body);};
   const archive=ref=>journal.readW2Archive(f.db,job,ref,{at:now,reader});
   const expectGap=(name,sql,args,ref=original)=>{
+    allowFixtureTamper(f.db);
     f.db.exec('SAVEPOINT w2_original_witness_fixture');
     try {
       f.db.prepare(sql).run(...args);
@@ -199,6 +203,7 @@ test('W2 completed recovery requires the original owner admission lifetime befor
   assert.equal(project().artifact.state,'ready');
   assert.deepEqual(archive(),body);
   assert.equal(opens,2);
+  allowFixtureTamper(f.db);
   f.db.exec('SAVEPOINT consistent_but_not_original_fixture');
   f.db.prepare('UPDATE w2_return_binding SET seconds=? WHERE request_id=?').run(120,job);
   f.db.prepare('UPDATE w2_return_terminal SET expires_ms=? WHERE request_id=?').run(now+120_000,job);
@@ -226,6 +231,7 @@ test('W2 recovery never serves bytes if the recorded deadline disagrees with the
   const reader=()=>{reads++;return Buffer.from(body);};
   const archive=(at,after=at)=>journal.readW2Archive(f.db,job,ref,{at,reader,now:()=>after});
   const project=at=>f.project(at,reader).artifact.state;
+  allowFixtureTamper(f.db);
   const setCutoff=cutoff=>f.db.prepare('UPDATE w2_return_terminal SET expires_ms=? WHERE request_id=?').run(cutoff,job);
   const valid=now+60_000;
   for(const cutoff of [now+120_000,now+1]) {
@@ -752,6 +758,7 @@ test('an isolated schema-82 fixture adds W2 on reopen without reenqueuing legacy
   store.cancel(w2);
   assert.equal(store.readW2Inbox(w2,owner).state,'terminal');
   // Synthetic missing-journal cut only. No old binary or live writer is being impersonated.
+  allowFixtureTamper(store.db);
   store.db.prepare('DELETE FROM w2_return_terminal WHERE request_id=?').run(w2);
   const beforeRead=deliveries();
   const expected={state:'gap',reason:'terminal_journal_missing',

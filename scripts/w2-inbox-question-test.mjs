@@ -4,6 +4,9 @@ import { test } from 'node:test';
 import { migrateW2ReturnJournal } from '../src/w2-return-journal.mjs';
 import { createW2InboxPositions,migrateW2InboxPositions } from '../src/w2-inbox-question.mjs';
 
+const allowFixtureTamper=db=>db.exec(`DROP TRIGGER IF EXISTS w2_return_binding_no_update;DROP TRIGGER IF EXISTS w2_return_binding_no_direct_delete;
+  DROP TRIGGER IF EXISTS w2_return_terminal_no_update;DROP TRIGGER IF EXISTS w2_return_terminal_no_direct_delete;`); // fixtures that simulate a damaged or restored journal
+
 test('two installations advance independent owner recovery positions', t=>{
   const db=new DatabaseSync(':memory:');t.after(()=>db.close());
   db.exec('CREATE TABLE assignments(request_id TEXT PRIMARY KEY)');
@@ -190,6 +193,7 @@ test('native W2 recovery pages survive reopen without acknowledging another inst
   assert.equal(read(all).position,0);
   assert.equal(store.readW2InboxPage(next,other,first).position,0);
   assert.equal(notifications(),before,'reading and acknowledging an inbox page must not queue a delivery');
+  allowFixtureTamper(store.db);
   store.db.prepare('DELETE FROM w2_return_binding WHERE request_id=?').run(job);
   assert.equal(positions(),0,'cursor metadata is removed with its original W2 binding');
   assert.throws(()=>read(),/w2_inbox_unavailable/u);
