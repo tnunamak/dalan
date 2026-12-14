@@ -6,16 +6,38 @@ import path from 'node:path';
 import {createHash} from 'node:crypto';
 import {attemptRef} from '../src/continuing-events.mjs';
 
-export const ROUTE_IDS = ['chatgpt-dots', 'muse-hosted', 'claude-code-terminal', 'codex-lane'];
+export const ROUTE_IDS = ['chatgpt-dots', 'muse-hosted', 'claude-code-terminal', 'codex-lane',
+  't3-child-worker-a', 't3-child-worker-b', 'mcp-stdio', 'cli'];
 export const WORKER_ROUTES = ['chatgpt-dots', 'muse-hosted'];
 export const WORKER_NAMES = {'chatgpt-dots': 'dot', 'muse-hosted': 'muse'};
-export const REQUESTER_ROUTES = ['claude-code-terminal', 'codex-lane'];
+export const REQUESTER_ROUTES = ['claude-code-terminal', 'codex-lane', 't3-child-worker-a', 't3-child-worker-b', 'mcp-stdio', 'cli'];
 // A route that may not be run is not required of its partners: each caller pairing qualifies its own route
 // (v3 Amendment 10). The reserved route itself stays unqualified, with this reason, until the owner allows a run.
 export const RESERVED_ROUTES = {
   'codex-lane': 'no Codex caller run is allowed while Codex is reserved for other work (v3 Amendment 10); the Codex caller proof (v3:337) stays open until the owner allows one small Codex run',
 };
-export const partnersOf = role => role === 'worker' ? REQUESTER_ROUTES.filter(id => !RESERVED_ROUTES[id]) : WORKER_ROUTES;
+// The workers each requester route is paired with, pinned here so a record cannot shrink its own scope. A T3 child is
+// the ACP facade bound to one worker (DOT_ACP_WORKER), so it pairs with that worker only.
+export const REQUESTER_PAIRINGS = {
+  'claude-code-terminal': WORKER_ROUTES, 'codex-lane': WORKER_ROUTES, 'mcp-stdio': WORKER_ROUTES, 'cli': WORKER_ROUTES,
+  't3-child-worker-a': ['chatgpt-dots'], 't3-child-worker-b': ['muse-hosted'],
+};
+/** The routes a route is paired with: a requester's pinned workers, or every unreserved requester that names the worker. */
+export const partnersOf = (routeId, role) => role === 'worker'
+  ? REQUESTER_ROUTES.filter(r => !RESERVED_ROUTES[r] && REQUESTER_PAIRINGS[r].includes(routeId)) : (REQUESTER_PAIRINGS[routeId] ?? []);
+// What a requester route delivers in code today (v2:79 "advertise only the delivered ones"). A record may declare a
+// subset, never a name outside its row. The routes of the first wave claim none: they qualify by receipts alone.
+const ACP = ['submit_work', 'hold_turn_until_result', 'progress_relay', 'question_answer', 'cancel_work', 'resume_after_restart'];
+const OWNER_API = ['submit_work', 'wait_for_result', 'read_result', 'question_answer', 'cancel_work', 'recover_unread', 'accept_result'];
+export const ROUTE_CAPABILITIES = {
+  't3-child-worker-a': ACP, 't3-child-worker-b': ACP, 'cli': OWNER_API, 'mcp-stdio': [...OWNER_API, 'native_tasks_delegate'],
+};
+// The packet scenarios whose live receipts can show a capability observed. A capability absent here (cancel, progress,
+// waiting, accept, native tasks) has no packet scenario, so it can only stay not_tested until the packet covers it.
+export const CAPABILITY_SCENARIOS = {
+  submit_work: ['submit'], hold_turn_until_result: ['end_turn'], read_result: ['recover'], recover_unread: ['recover'],
+  question_answer: ['clarification'], resume_after_restart: ['restart_recovery'],
+};
 // The v3 coordinated-wave packet, in the order the wave runs it.
 export const PACKET = ['submit', 'end_turn', 'recover', 'clarification', 'restart_recovery'];
 export const SCENARIOS = [...PACKET, 'activation'];
@@ -83,12 +105,13 @@ export function qualificationDecision(record, opts = {}) {
   if (JSON.stringify([...route.required_scenarios].sort()) !== JSON.stringify([...required].sort()))
     reasons.push(`required scenarios must be exactly ${required.join(', ')}`);
   if (route.role === 'worker' && route.worker_name !== workerNameFor(route.route_id)) reasons.push(`worker_name must be ${workerNameFor(route.route_id)}`);
-  const partners = partnersOf(route.role);
+  const partners = partnersOf(route.route_id, route.role);
   if (RESERVED_ROUTES[route.route_id]) reasons.push(`reserved: ${RESERVED_ROUTES[route.route_id]}`);
   if (!ROUTE_IDS.includes(route.route_id) || (WORKER_ROUTES.includes(route.route_id) ? 'worker' : 'requester') !== route.role)
     reasons.push(`${route.route_id} is not a selected ${route.role} route`);
   if (JSON.stringify([...route.pairing].sort()) !== JSON.stringify([...partners].sort()))
-    reasons.push(`pairing must be every ${route.role === 'worker' ? 'unreserved requester' : 'worker'} route: ${partners.join(', ')}`);
+    reasons.push(route.role === 'worker' ? `pairing must be every unreserved requester route that names this worker: ${partners.join(', ')}`
+      : `pairing must be exactly the pinned worker routes: ${partners.join(', ')}`);
   if (!DIGEST.test(route.serving_release_id ?? '')) reasons.push('no exact serving release id');
   // The packet runs for every pairing: each scenario needs a live receipt with each opposite-role route.
   for (const partner of partners)
@@ -116,13 +139,55 @@ export function qualificationDecision(record, opts = {}) {
   return {qualified: reasons.length === 0, reasons};
 }
 
+/**
+ * A route record declares only what its route delivers, and observes it only through live receipts. Names come from the
+ * route's row in ROUTE_CAPABILITIES; a declared capability cites a source line and a probe script that exist; a capability
+ * is `passed` only when every paired route has a live passing receipt for a packet scenario that shows it.
+ */
+export function capabilityProblems(record, {root = repoRoot} = {}) {
+  const id = record.route.route_id, allowed = ROUTE_CAPABILITIES[id] ?? [], out = [];
+  const live = (record.receipts ?? []).filter(r => r.outcome_kind === 'live' && r.outcome === 'passed' && !/^fixture/i.test(r.issuer));
+  const names = record.capabilities.map(c => c.name);
+  if (new Set(names).size !== names.length) out.push(`${id}: duplicate capability names`);
+  for (const c of record.capabilities) {
+    const tag = `${id}/${c.name}`;
+    if (!allowed.length) {
+      if (c.declared !== 'unknown' || c.observed !== 'not_tested') out.push(`${tag}: this route declares no capabilities; it qualifies by receipts`);
+      continue;
+    }
+    if (!allowed.includes(c.name)) { out.push(`${tag}: not a capability this route delivers`); continue; }
+    if (c.declared !== 'yes') out.push(`${tag}: list only delivered capabilities (declared must be yes)`);
+    if (!['not_tested', 'passed'].includes(c.observed)) out.push(`${tag}: observed must be not_tested or passed, not ${c.observed}`);
+    const refs = c.evidence_refs ?? [];
+    const lines = refs.filter(r => /:\d+$/.test(r)), probes = refs.filter(r => /^scripts\/[\w.-]+\.mjs$/.test(r));
+    if (!lines.length) out.push(`${tag}: cites no source line (path:line)`);
+    if (!probes.length) out.push(`${tag}: cites no probe script`);
+    for (const ref of lines) {
+      const [file, n] = [ref.slice(0, ref.lastIndexOf(':')), Number(ref.slice(ref.lastIndexOf(':') + 1))];
+      let text = null;
+      try { text = fs.readFileSync(path.join(root, file), 'utf8').split('\n'); } catch { /* reported below */ }
+      if (!text || !(n >= 1 && n <= text.length) || !text[n - 1].trim()) out.push(`${tag}: ${ref} does not point at a line of source`);
+    }
+    for (const probe of probes) if (!fs.existsSync(path.join(root, probe))) out.push(`${tag}: probe ${probe} does not exist`);
+    if (c.observed === 'passed') {
+      const scenarios = CAPABILITY_SCENARIOS[c.name] ?? [];
+      if (!scenarios.length) out.push(`${tag}: no packet scenario shows this capability, so it cannot be passed`);
+      for (const scenario of scenarios) for (const partner of partnersOf(id, 'requester'))
+        if (!live.some(r => r.scenario === scenario && r.paired_route === partner))
+          out.push(`${tag}: passed without a live ${scenario} receipt paired with ${partner}`);
+    }
+  }
+  return out;
+}
+
 /** The stored state must equal the decision: no record may claim more (or less) than its receipts earn. */
 export function stateProblems(record, opts = {}) {
+  const out = capabilityProblems(record);
   const {qualified, reasons} = qualificationDecision(record, opts);
   const claimed = record.qualification.state === 'passed_for_declared_scope';
-  if (claimed && !qualified) return [`${record.route.route_id} is marked qualified without its receipts: ${reasons.join('; ')}`];
-  if (!claimed && qualified) return [`${record.route.route_id} has complete receipts but is not marked qualified`];
-  return [];
+  if (claimed && !qualified) out.push(`${record.route.route_id} is marked qualified without its receipts: ${reasons.join('; ')}`);
+  if (!claimed && qualified) out.push(`${record.route.route_id} has complete receipts but is not marked qualified`);
+  return out;
 }
 
 export const sha256 = value => createHash('sha256').update(value).digest('hex');

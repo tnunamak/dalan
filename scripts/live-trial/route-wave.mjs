@@ -7,6 +7,9 @@
 //                               and show that no route earns qualification from them
 //   --ingest OBS.json --db DB   turn the observations of a sanctioned live wave into receipts, each bound to work and
 //                               attempt ids read from the bridge database (read-only)
+//   --probes [--route ID...]    run the source probes each route record cites for its capabilities (the four routes that
+//                               name capabilities: t3-child-worker-a, t3-child-worker-b, mcp-stdio, cli). A probe is a hermetic
+//                               test script; passing it is source evidence, never a live receipt
 //   --live                      refused: the live wave runs once, after result-return wiring lands
 //
 // Records go to --out (default: a new directory under ~/.tmp). Committed records are never rewritten unless the
@@ -31,14 +34,34 @@ const STEPS = {
 };
 const today = () => new Date().toISOString().slice(0, 10);
 
-/** Every requester paired with every worker, except a requester that may not be run (v3 Amendment 10). */
+/** Every unreserved requester paired with the workers its record pins (a T3 child has one; the others have both). */
 export function pairings(records) {
-  const by = role => records.filter(r => r.route.role === role && !RESERVED_ROUTES[r.route.route_id]).map(r => r.route.route_id);
-  return by('requester').flatMap(requester => by('worker').map(worker => ({requester, worker})));
+  return records.filter(r => r.route.role === 'requester' && !RESERVED_ROUTES[r.route.route_id])
+    .flatMap(r => r.route.pairing.map(worker => ({requester: r.route.route_id, worker})));
 }
 
 export function wavePlan(records) {
-  return pairings(records).map(({requester, worker}) => ({requester, worker, steps: PACKET.map(s => ({scenario: s, do: STEPS[s]}))}));
+  const via = id => records.find(r => r.route.route_id === id)?.route.input_stop_recovery.input;
+  return pairings(records).map(({requester, worker}) => ({requester, worker, via: via(requester), steps: PACKET.map(s => ({scenario: s, do: STEPS[s]}))}));
+}
+
+const PROBE = /^scripts\/[\w.-]+\.mjs$/;
+/** Probe scripts per route: the scripts a record cites as evidence for the capabilities it declares. */
+export function probesFor(records, only = []) {
+  return records.filter(r => r.capabilities.some(c => c.declared === 'yes') && (!only.length || only.includes(r.route.route_id)))
+    .map(r => ({route: r.route.route_id, scripts: [...new Set(r.capabilities.flatMap(c => c.evidence_refs ?? []).filter(x => PROBE.test(x)))]}));
+}
+
+/** Run each distinct probe once. Returns {script, status, routes}. Unit suffix keeps parallel runs from colliding. */
+export function runProbes(plan, {timeout = 600_000, run = spawnSync} = {}) {
+  const routesOf = new Map();
+  for (const p of plan) for (const script of p.scripts) routesOf.set(script, [...(routesOf.get(script) ?? []), p.route]);
+  const env = {...process.env, DALAN_HOST_CHECK_UNIT_SUFFIX: process.env.DALAN_HOST_CHECK_UNIT_SUFFIX ?? `route-probe-${process.pid}`};
+  delete env.NODE_TEST_CONTEXT;
+  return [...routesOf].map(([script, routes]) => {
+    const result = run(process.execPath, [script], {cwd: repoRoot, encoding: 'utf8', timeout, env, maxBuffer: 32 * 1024 * 1024});
+    return {script, routes, status: result.status, tail: result.status === 0 ? '' : `${result.stdout ?? ''}${result.stderr ?? ''}`.slice(-1500)};
+  });
 }
 
 const emptyOutcome = 'not_run';
@@ -221,9 +244,14 @@ if (import.meta.url === new URL(process.argv[1], 'file:').href) {
   }
   if (process.argv.includes('--plan')) {
     for (const p of wavePlan(loadRouteRecords())) {
-      console.log(`${p.requester} + ${p.worker}`);
+      console.log(`${p.requester} + ${p.worker}${p.via ? `  (via ${p.via})` : ''}`);
       for (const s of p.steps) console.log(`  ${s.scenario}: ${s.do}`);
     }
+  } else if (process.argv.includes('--probes')) {
+    const results = runProbes(probesFor(loadRouteRecords(), list('--route')));
+    for (const r of results) console.log(`${r.status === 0 ? 'PASS' : 'FAIL'} ${r.script} (${r.routes.join(', ')})${r.status === 0 ? '' : `\n${r.tail}`}`);
+    console.log('probes are source evidence: they qualify no route. The live wave is still owed.');
+    process.exit(results.every(r => r.status === 0) ? 0 : 1);
   } else if (process.argv.includes('--dry-run')) {
     const outDir = outDirFor('dry');
     const given = list('--evidence');
@@ -236,7 +264,7 @@ if (import.meta.url === new URL(process.argv[1], 'file:').href) {
     const outDir = outDirFor('live');
     show(ingest({observation: JSON.parse(fs.readFileSync(arg('--ingest'), 'utf8')), dbFile, outDir}), outDir);
   } else {
-    console.error('usage: route-wave.mjs --plan | --dry-run [--evidence FILE...] [--out DIR] | --ingest OBS.json --db DB [--out DIR]');
+    console.error('usage: route-wave.mjs --plan | --probes [--route ID...] | --dry-run [--evidence FILE...] [--out DIR] | --ingest OBS.json --db DB [--out DIR]');
     process.exit(2);
   }
 }

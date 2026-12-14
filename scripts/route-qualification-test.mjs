@@ -14,9 +14,9 @@ import addFormats from 'ajv-formats';
 import {Store} from '../src/store.mjs';
 import {parseWorkers} from '../src/workers.mjs';
 import {
-  ROUTE_IDS, PACKET, loadRouteRecords, qualificationDecision, stateProblems, routeClaimViolations, changelogSection,
+  ROUTE_IDS, PACKET, ROUTE_CAPABILITIES, REQUESTER_PAIRINGS, loadRouteRecords, capabilityProblems, qualificationDecision, stateProblems, routeClaimViolations, changelogSection,
 } from '../qualification/route-records.mjs';
-import {ingest, pairings, wavePlan, mergeReceipts, liveReceipts} from './live-trial/route-wave.mjs';
+import {ingest, pairings, wavePlan, mergeReceipts, liveReceipts, probesFor, runProbes} from './live-trial/route-wave.mjs';
 import {checkRelease} from './check-release-route-claims.mjs';
 
 const root = new URL('..', import.meta.url);
@@ -72,8 +72,9 @@ test('committed route records are valid, one per selected route, and unqualified
     assert.deepEqual(stateProblems(r), []);
     assert(!qualificationDecision(r).qualified);
   }
-  // v3:192-197 pairs both requesters with both workers; Amendment 10 leaves out the reserved Codex caller.
-  assert.equal(pairings(records).length, 2, 'Codex caller runs are reserved (Amendment 10): Claude Code against each worker');
+  // v3:192-197 pairs both requesters with both workers; Amendment 10 leaves out the reserved Codex caller. The four parity
+  // routes add one worker each for a T3 child (the facade is bound to one worker) and both workers for stdio MCP and the CLI.
+  assert.equal(pairings(records).length, 8, 'Codex caller runs are reserved (Amendment 10)');
   assert.equal(wavePlan(records)[0].steps.length, PACKET.length);
 });
 
@@ -85,7 +86,7 @@ test('a complete live wave bound to the store qualifies every route, and the rec
     assert.equal(r.qualification.evidence_level, 'live_host');
     assert.equal(r.route.outcomes.live, 'passed');
   }
-  assert.deepEqual(out.decisions.filter(d => d.qualified).map(d => d.route).sort(), ['chatgpt-dots', 'claude-code-terminal', 'muse-hosted']);
+  assert.deepEqual(out.decisions.filter(d => d.qualified).map(d => d.route).sort(), [...ROUTE_IDS].filter(id => id !== 'codex-lane').sort());
   // The Codex caller stays visibly unqualified, with the reason a reader understands.
   assert.match(out.decisions.find(d => d.route === 'codex-lane').reasons[0], /^reserved: no Codex caller run is allowed/);
   // The same records stay qualified when the store is read again, and without a store (structural check).
@@ -183,6 +184,63 @@ test('a record cannot be marked qualified ahead of its receipts, or hold receipt
   open(db => assert.match(stateProblems(tampered, {db, records: live}).join(), /not in the bridge database/));
 });
 
+const PARITY = ['t3-child-worker-a', 't3-child-worker-b', 'mcp-stdio', 'cli'];
+test('the four parity routes declare only delivered capabilities, each with a source line and a probe, none observed', () => {
+  for (const id of PARITY) {
+    const r = byId(records, id);
+    assert(validate(r), JSON.stringify(validate.errors));
+    assert.deepEqual(r.capabilities.map(c => c.name).sort(), [...ROUTE_CAPABILITIES[id]].sort());
+    for (const c of r.capabilities) { assert.equal(c.declared, 'yes'); assert.equal(c.observed, 'not_tested'); }
+    assert.deepEqual(capabilityProblems(r), []);
+    assert.deepEqual(r.route.pairing, REQUESTER_PAIRINGS[id]);
+  }
+  // A facade is bound to one worker; a worker's pairing lists every requester that names it.
+  assert.deepEqual(byId(records, 't3-child-worker-a').route.pairing, ['chatgpt-dots']);
+  assert(byId(records, 'muse-hosted').route.pairing.includes('t3-child-worker-b'));
+  assert(!byId(records, 'muse-hosted').route.pairing.includes('t3-child-worker-a'));
+  // The codex lane stays visibly unqualified and claims nothing.
+  assert.equal(byId(records, 'codex-lane').qualification.state, 'not_run');
+});
+
+test('a record that claims a capability without a receipt is refused', () => {
+  const cli = () => structuredClone(byId(records, 'cli'));
+  const named = c => c.capabilities.find(x => x.name === 'submit_work');
+  const passed = cli(); named(passed).observed = 'passed';
+  assert.match(stateProblems(passed).join(), /submit_work: passed without a live submit receipt/);
+  const noScenario = cli(); noScenario.capabilities.find(x => x.name === 'cancel_work').observed = 'passed';
+  assert.match(stateProblems(noScenario).join(), /no packet scenario shows this capability/);
+  const extra = cli(); extra.capabilities.push({name: 'activation_wake', declared: 'yes', observed: 'not_tested', required: false, evidence_refs: []});
+  assert.match(stateProblems(extra).join(), /not a capability this route delivers/);
+  const noEvidence = cli(); named(noEvidence).evidence_refs = [];
+  assert.match(stateProblems(noEvidence).join(), /cites no source line.*|cites no probe script/);
+  const badLine = cli(); named(badLine).evidence_refs = ['bin/dot-worker.mjs:999999', 'scripts/wait-e2e.mjs'];
+  assert.match(stateProblems(badLine).join(), /does not point at a line of source/);
+  const ghost = cli(); named(ghost).evidence_refs = ['bin/dot-worker.mjs:756', 'scripts/no-such-probe.mjs'];
+  assert.match(stateProblems(ghost).join(), /does not exist/);
+  const unknownDeclared = structuredClone(byId(records, 'codex-lane')); unknownDeclared.capabilities[0].declared = 'yes';
+  assert.match(stateProblems(unknownDeclared).join(), /declares no capabilities/);
+  // With real live receipts for every pairing the capability may be passed; a fixture-only receipt does not count.
+  const live = qualifiedRecords(), earned = structuredClone(byId(live, 'cli')); named(earned).observed = 'passed';
+  assert.deepEqual(stateProblems(earned), []);
+  const fixtureOnly = structuredClone(earned);
+  for (const r of fixtureOnly.receipts) { r.outcome_kind = 'fixture'; r.issuer = 'fixture:x'; }
+  assert.match(capabilityProblems(fixtureOnly).join(), /passed without a live submit receipt/);
+});
+
+test('the wave plans the four parity routes and can run their probes', () => {
+  const plan = wavePlan(records);
+  for (const id of PARITY) assert(plan.some(p => p.requester === id && p.via), id);
+  const probes = probesFor(records);
+  assert.deepEqual(probes.map(p => p.route).sort(), [...PARITY].sort());
+  for (const p of probes) assert(p.scripts.length > 0 && p.scripts.every(x => fs.existsSync(new URL(x, root))), p.route);
+  assert.deepEqual(probesFor(records, ['cli']).map(p => p.route), ['cli']);
+  const seen = [];
+  const results = runProbes(probes, {run: (cmd, argv, o) => { seen.push(argv[0]); assert(o.env.DALAN_HOST_CHECK_UNIT_SUFFIX); return {status: argv[0].includes('wait-e2e') ? 1 : 0, stdout: 'x', stderr: 'boom'}; }});
+  assert.equal(new Set(seen).size, seen.length, 'each distinct probe runs once');
+  assert.equal(results.find(r => r.script === 'scripts/wait-e2e.mjs').status, 1);
+  assert.deepEqual(results.find(r => r.script === 'scripts/acp-e2e.mjs').routes.sort(), ['t3-child-worker-a', 't3-child-worker-b']);
+});
+
 test('the wave script refuses --live and prints the packet', () => {
   const run = args => spawnSync(process.execPath, ['scripts/live-trial/route-wave.mjs', ...args], {cwd: root, encoding: 'utf8'});
   const live = run(['--live']);
@@ -203,11 +261,12 @@ test('dry run against the existing fixtures writes valid fixture receipts and qu
   assert.deepEqual(written.map(r => r.route.route_id).sort(), [...ROUTE_IDS].sort());
   for (const r of written) {
     assert(validate(r), JSON.stringify(validate.errors));
-    assert.equal(r.route.outcomes.fixture, 'passed');
+    const reserved = r.route.route_id === 'codex-lane'; // no fixture or live run is made for the reserved Codex caller
+    assert.equal(r.route.outcomes.fixture, reserved ? 'not_run' : 'passed');
     assert.equal(r.route.outcomes.live, 'not_run');
     assert.equal(r.qualification.state, 'not_run');
-    assert.equal(r.qualification.evidence_level, 'actual_store_integration');
-    assert.equal(r.receipts.length, r.route.route_id === 'codex-lane' ? 0 : PACKET.length * (r.route.role === 'worker' ? 1 : 2));
+    assert.equal(r.qualification.evidence_level, reserved ? 'documentation' : 'actual_store_integration');
+    assert.equal(r.receipts.length, r.route.route_id === 'codex-lane' ? 0 : PACKET.length * r.route.pairing.length);
     assert(r.receipts.every(x => x.outcome_kind === 'fixture' && x.issuer.startsWith('fixture:') && x.store_binding.method === 'fixture_db_copy'));
     if (r.receipts.length) assert.deepEqual(new Set(r.receipts.map(x => x.paired_route)), new Set(r.route.pairing));
     assert.deepEqual(stateProblems(r), []);

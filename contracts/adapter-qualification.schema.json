@@ -226,7 +226,11 @@
             "chatgpt-dots",
             "muse-hosted",
             "claude-code-terminal",
-            "codex-lane"
+            "codex-lane",
+            "t3-child-worker-a",
+            "t3-child-worker-b",
+            "mcp-stdio",
+            "cli"
           ]
         },
         "product_surface": {
@@ -339,7 +343,11 @@
               "chatgpt-dots",
               "muse-hosted",
               "claude-code-terminal",
-              "codex-lane"
+              "codex-lane",
+              "t3-child-worker-a",
+              "t3-child-worker-b",
+              "mcp-stdio",
+              "cli"
             ]
           }
         },
@@ -485,7 +493,11 @@
               "chatgpt-dots",
               "muse-hosted",
               "claude-code-terminal",
-              "codex-lane"
+              "codex-lane",
+              "t3-child-worker-a",
+              "t3-child-worker-b",
+              "mcp-stdio",
+              "cli"
             ]
           },
           "wake_enabled": {

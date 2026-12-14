@@ -9,7 +9,7 @@ import {createWorkerInstructionRelease} from '../src/worker-release-instructions
 import Ajv from 'ajv/dist/2020.js';
 import addFormats from 'ajv-formats';
 import {CAPABILITY_NAMES,ADAPTER_CAPABILITY_NAMES,ADAPTER_QUALIFICATIONS} from '../src/execution.mjs';
-import {ROUTE_IDS,loadRouteRecords,stateProblems} from '../qualification/route-records.mjs';
+import {ROUTE_IDS,loadRouteRecords,stateProblems,capabilityProblems} from '../qualification/route-records.mjs';
 import {cancellationProblems,caseId,expectedCancellation} from '../qualification/cancellation-cases.mjs';
 
 const root=new URL('..',import.meta.url);
@@ -94,6 +94,14 @@ bridgeDb?.close();
   assert.equal(validate(cancelled(m=>{delete m['2025-11-25'];})),false,'schema refuses a map missing an advertised revision');
   assert.deepEqual(base.cancellation,expectedCancellation());
 }
+// A route record that claims a capability without a live receipt is refused, and each parity route cites real evidence.
+for(const id of ['t3-child-worker-a','t3-child-worker-b','mcp-stdio','cli']) {
+  const record=routeRecords.find(r=>r.route.route_id===id);
+  assert(record.capabilities.length>0&&record.capabilities.every(c=>c.declared==='yes'&&c.observed==='not_tested'),`${id} claims only what is declared, none observed`);
+  const claimed=structuredClone(record);claimed.capabilities[0].observed='passed';
+  assert(stateProblems(claimed).length>0,`${id}: a passed capability without a receipt must be refused`);
+}
+assert.equal(routeRecords.find(r=>r.route.route_id==='codex-lane').qualification.state,'not_run');
 const protocol=records.find(r=>r.adapter_id==='protocol-v0');
 const observation={adapter:'protocol-v0',name:'identified_questions',declared:'yes',status:0,script:'scripts/question-lifecycle-http-e2e.mjs'};
 // Exercise the release decision on real receipt rows in a disposable store. A

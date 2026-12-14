@@ -1,0 +1,246 @@
+{
+  "schema_version": 1,
+  "record_kind": "draft_internal_route_qualification_record_not_wire_protocol",
+  "adapter_id": "t3-acp-facade",
+  "observed_on": "2026-12-14",
+  "pins": {
+    "dalan_commit": "1cf9f06e5f9abc022908e4ad9a1e47a840c6d90b",
+    "requester_ref": "not run: the wave records the requester process and version",
+    "worker_host_ref": "not run: the paired worker is named by each receipt",
+    "protocol": "acp",
+    "sdk": null,
+    "catalog_fingerprint": null
+  },
+  "roles": [
+    "requester"
+  ],
+  "continuity": "unknown",
+  "activation": "unknown",
+  "capabilities": [
+    {
+      "name": "submit_work",
+      "declared": "yes",
+      "observed": "not_tested",
+      "required": false,
+      "evidence_refs": [
+        "bin/dot-acp-agent.mjs:327",
+        "scripts/acp-e2e.mjs"
+      ]
+    },
+    {
+      "name": "hold_turn_until_result",
+      "declared": "yes",
+      "observed": "not_tested",
+      "required": false,
+      "evidence_refs": [
+        "bin/dot-acp-agent.mjs:1186",
+        "scripts/acp-e2e.mjs"
+      ]
+    },
+    {
+      "name": "progress_relay",
+      "declared": "yes",
+      "observed": "not_tested",
+      "required": false,
+      "evidence_refs": [
+        "bin/dot-acp-agent.mjs:745",
+        "scripts/acp-e2e.mjs"
+      ]
+    },
+    {
+      "name": "question_answer",
+      "declared": "yes",
+      "observed": "not_tested",
+      "required": false,
+      "evidence_refs": [
+        "bin/dot-acp-agent.mjs:932",
+        "scripts/acp-e2e.mjs"
+      ]
+    },
+    {
+      "name": "cancel_work",
+      "declared": "yes",
+      "observed": "not_tested",
+      "required": false,
+      "evidence_refs": [
+        "bin/dot-acp-agent.mjs:1197",
+        "scripts/acp-e2e.mjs"
+      ]
+    },
+    {
+      "name": "resume_after_restart",
+      "declared": "yes",
+      "observed": "not_tested",
+      "required": false,
+      "evidence_refs": [
+        "bin/dot-acp-agent.mjs:1010",
+        "scripts/acp-e2e.mjs"
+      ]
+    }
+  ],
+  "qualification": {
+    "state": "not_run",
+    "evidence_level": "source_inspection",
+    "run_refs": [
+      "scripts/acp-e2e.mjs"
+    ]
+  },
+  "limits": [
+    "Unqualified. No live receipt exists for this route; the listed capabilities are what the code delivers today, each not_tested until a live receipt shows it.",
+    "Question handling needs T3's elicitation support; without it the facade holds the turn on the saved question and says so (bin/dot-acp-agent.mjs:931-940)."
+  ],
+  "route": {
+    "route_id": "t3-child-worker-a",
+    "product_surface": "T3 Code child task to the first hosted worker (ACP facade bound to it)",
+    "role": "requester",
+    "client_version": null,
+    "client_source_pin": null,
+    "transport": "ACP over stdio: T3 launches bin/dot-acp-agent.mjs with DOT_ACP_WORKER set to the first hosted worker",
+    "mcp_revision": null,
+    "feature_flags": [],
+    "auth_mode": "unknown: recorded by the wave",
+    "adapter_version": "acp-facade",
+    "activation_claimed": false,
+    "activation_mechanism": null,
+    "activation_target": null,
+    "input_stop_recovery": {
+      "input": "T3 delegate_task with the hosted worker as target; T3 starts the ACP facade (bin/dot-acp-agent.mjs, DOT_ACP_WORKER set to that worker) and sends the task as the child's first prompt",
+      "stop": "T3 cancel sends session/cancel: queued work is withdrawn after a 2 s grace window, claimed work gets a stop request; the facade reports the interruption and the worker state separately",
+      "recovery": "session/load re-attaches the saved session to the same work id; a resent identical brief attaches, never resubmits"
+    },
+    "required_scenarios": [
+      "submit",
+      "end_turn",
+      "recover",
+      "clarification",
+      "restart_recovery"
+    ],
+    "pairing": [
+      "chatgpt-dots"
+    ],
+    "worker_name": null,
+    "serving_release_id": null,
+    "outcomes": {
+      "source": "not_run",
+      "fixture": "not_run",
+      "live": "not_run"
+    },
+    "unresolved_assumptions": [
+      "Completion wake of the parent thread is T3's own notice, not Dalan's: activation is not claimed.",
+      "Installed T3 version and the facade's negotiated ACP version are filled from the wave run."
+    ]
+  },
+  "receipts": [],
+  "cancellation": {
+    "2024-11-05": {
+      "disconnect_before_commit": {
+        "state": "observed",
+        "case": "2024-11-05/disconnect-before-commit"
+      },
+      "disconnect_after_commit": {
+        "state": "observed",
+        "case": "2024-11-05/disconnect-after-commit"
+      },
+      "explicit_cancel": {
+        "state": "observed",
+        "case": "2024-11-05/explicit-cancel"
+      },
+      "shared_stream_loss": {
+        "state": "unqualified",
+        "reason": "the endpoint serves POST only (GET answers 405): there is no server-held stream to lose or resume"
+      },
+      "resumption": {
+        "state": "unqualified",
+        "reason": "the endpoint serves POST only (GET answers 405): there is no server-held stream to lose or resume"
+      }
+    },
+    "2025-03-26": {
+      "disconnect_before_commit": {
+        "state": "observed",
+        "case": "2025-03-26/disconnect-before-commit"
+      },
+      "disconnect_after_commit": {
+        "state": "observed",
+        "case": "2025-03-26/disconnect-after-commit"
+      },
+      "explicit_cancel": {
+        "state": "observed",
+        "case": "2025-03-26/explicit-cancel"
+      },
+      "shared_stream_loss": {
+        "state": "unqualified",
+        "reason": "the endpoint serves POST only (GET answers 405): there is no server-held stream to lose or resume"
+      },
+      "resumption": {
+        "state": "unqualified",
+        "reason": "the endpoint serves POST only (GET answers 405): there is no server-held stream to lose or resume"
+      }
+    },
+    "2025-06-18": {
+      "disconnect_before_commit": {
+        "state": "observed",
+        "case": "2025-06-18/disconnect-before-commit"
+      },
+      "disconnect_after_commit": {
+        "state": "observed",
+        "case": "2025-06-18/disconnect-after-commit"
+      },
+      "explicit_cancel": {
+        "state": "observed",
+        "case": "2025-06-18/explicit-cancel"
+      },
+      "shared_stream_loss": {
+        "state": "unqualified",
+        "reason": "the endpoint serves POST only (GET answers 405): there is no server-held stream to lose or resume"
+      },
+      "resumption": {
+        "state": "unqualified",
+        "reason": "the endpoint serves POST only (GET answers 405): there is no server-held stream to lose or resume"
+      }
+    },
+    "2025-11-25": {
+      "disconnect_before_commit": {
+        "state": "observed",
+        "case": "2025-11-25/disconnect-before-commit"
+      },
+      "disconnect_after_commit": {
+        "state": "observed",
+        "case": "2025-11-25/disconnect-after-commit"
+      },
+      "explicit_cancel": {
+        "state": "observed",
+        "case": "2025-11-25/explicit-cancel"
+      },
+      "shared_stream_loss": {
+        "state": "unqualified",
+        "reason": "the endpoint serves POST only (GET answers 405): there is no server-held stream to lose or resume"
+      },
+      "resumption": {
+        "state": "unqualified",
+        "reason": "the endpoint serves POST only (GET answers 405): there is no server-held stream to lose or resume"
+      }
+    },
+    "2026-07-28": {
+      "disconnect_before_commit": {
+        "state": "observed",
+        "case": "2026-07-28/disconnect-before-commit"
+      },
+      "disconnect_after_commit": {
+        "state": "observed",
+        "case": "2026-07-28/disconnect-after-commit"
+      },
+      "explicit_cancel": {
+        "state": "observed",
+        "case": "2026-07-28/explicit-cancel"
+      },
+      "shared_stream_loss": {
+        "state": "unqualified",
+        "reason": "the endpoint serves POST only (GET answers 405): there is no server-held stream to lose or resume"
+      },
+      "resumption": {
+        "state": "unqualified",
+        "reason": "the endpoint serves POST only (GET answers 405): there is no server-held stream to lose or resume"
+      }
+    }
+  }
+}

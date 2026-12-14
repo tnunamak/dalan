@@ -255,7 +255,10 @@
       "restart_recovery"
     ],
     "pairing": [
-      "claude-code-terminal"
+      "claude-code-terminal",
+      "t3-child-worker-b",
+      "mcp-stdio",
+      "cli"
     ],
     "worker_name": "muse",
     "serving_release_id": null,

@@ -1,0 +1,267 @@
+{
+  "schema_version": 1,
+  "record_kind": "draft_internal_route_qualification_record_not_wire_protocol",
+  "adapter_id": "mcp",
+  "observed_on": "2026-12-14",
+  "pins": {
+    "dalan_commit": "1cf9f06e5f9abc022908e4ad9a1e47a840c6d90b",
+    "requester_ref": "not run: the wave records the requester process and version",
+    "worker_host_ref": "not run: the paired worker is named by each receipt",
+    "protocol": "mcp",
+    "sdk": null,
+    "catalog_fingerprint": null
+  },
+  "roles": [
+    "requester"
+  ],
+  "continuity": "unknown",
+  "activation": "unknown",
+  "capabilities": [
+    {
+      "name": "submit_work",
+      "declared": "yes",
+      "observed": "not_tested",
+      "required": false,
+      "evidence_refs": [
+        "src/mcp-stdio.mjs:82",
+        "scripts/dalan-mcp-test.mjs"
+      ]
+    },
+    {
+      "name": "wait_for_result",
+      "declared": "yes",
+      "observed": "not_tested",
+      "required": false,
+      "evidence_refs": [
+        "src/mcp-stdio.mjs:141",
+        "scripts/dalan-mcp-test.mjs"
+      ]
+    },
+    {
+      "name": "read_result",
+      "declared": "yes",
+      "observed": "not_tested",
+      "required": false,
+      "evidence_refs": [
+        "src/mcp-stdio.mjs:147",
+        "scripts/dalan-mcp-test.mjs"
+      ]
+    },
+    {
+      "name": "question_answer",
+      "declared": "yes",
+      "observed": "not_tested",
+      "required": false,
+      "evidence_refs": [
+        "src/mcp-stdio.mjs:155",
+        "scripts/dalan-mcp-test.mjs"
+      ]
+    },
+    {
+      "name": "cancel_work",
+      "declared": "yes",
+      "observed": "not_tested",
+      "required": false,
+      "evidence_refs": [
+        "src/mcp-stdio.mjs:111",
+        "scripts/dalan-mcp-test.mjs"
+      ]
+    },
+    {
+      "name": "recover_unread",
+      "declared": "yes",
+      "observed": "not_tested",
+      "required": false,
+      "evidence_refs": [
+        "src/mcp-stdio.mjs:105",
+        "scripts/dalan-mcp-test.mjs"
+      ]
+    },
+    {
+      "name": "accept_result",
+      "declared": "yes",
+      "observed": "not_tested",
+      "required": false,
+      "evidence_refs": [
+        "src/mcp-stdio.mjs:129",
+        "scripts/dalan-mcp-test.mjs"
+      ]
+    },
+    {
+      "name": "native_tasks_delegate",
+      "declared": "yes",
+      "observed": "not_tested",
+      "required": false,
+      "evidence_refs": [
+        "src/mcp-stdio.mjs:253",
+        "scripts/dalan-mcp-test.mjs"
+      ]
+    }
+  ],
+  "qualification": {
+    "state": "not_run",
+    "evidence_level": "source_inspection",
+    "run_refs": [
+      "scripts/dalan-mcp-test.mjs"
+    ]
+  },
+  "limits": [
+    "Unqualified. No live receipt exists for this route; the listed capabilities are what the code delivers today, each not_tested until a live receipt shows it.",
+    "Same server as the claude-code-terminal route, driven without an agent host: this record qualifies the transport, that one qualifies the host."
+  ],
+  "route": {
+    "route_id": "mcp-stdio",
+    "product_surface": "dalan mcp stdio server driven by a scripted MCP client (no agent host)",
+    "role": "requester",
+    "client_version": null,
+    "client_source_pin": null,
+    "transport": "stdio MCP: dalan mcp (src/mcp-stdio.mjs), ordinary tools; native Tasks only when the client negotiates them",
+    "mcp_revision": null,
+    "feature_flags": [],
+    "auth_mode": "unknown: recorded by the wave",
+    "adapter_version": "mcp",
+    "activation_claimed": false,
+    "activation_mechanism": null,
+    "activation_target": null,
+    "input_stop_recovery": {
+      "input": "dalan_submit or dalan_work_offer, then dalan_wait or dalan_result; dalan_delegate when the client negotiates native Tasks",
+      "stop": "dalan_cancel; closing the stdio process leaves the work running",
+      "recovery": "a new stdio process reads dalan_inbox or dalan_work_recover; the work id is durable"
+    },
+    "required_scenarios": [
+      "submit",
+      "end_turn",
+      "recover",
+      "clarification",
+      "restart_recovery"
+    ],
+    "pairing": [
+      "chatgpt-dots",
+      "muse-hosted"
+    ],
+    "worker_name": null,
+    "serving_release_id": null,
+    "outcomes": {
+      "source": "not_run",
+      "fixture": "not_run",
+      "live": "not_run"
+    },
+    "unresolved_assumptions": [
+      "Without negotiated Tasks the server refuses dalan_delegate with -32021 (src/mcp-stdio.mjs:1049-1050); the ordinary tools carry the route.",
+      "Activation is not claimed: a stdio server cannot wake its client."
+    ]
+  },
+  "receipts": [],
+  "cancellation": {
+    "2024-11-05": {
+      "disconnect_before_commit": {
+        "state": "observed",
+        "case": "2024-11-05/disconnect-before-commit"
+      },
+      "disconnect_after_commit": {
+        "state": "observed",
+        "case": "2024-11-05/disconnect-after-commit"
+      },
+      "explicit_cancel": {
+        "state": "observed",
+        "case": "2024-11-05/explicit-cancel"
+      },
+      "shared_stream_loss": {
+        "state": "unqualified",
+        "reason": "the endpoint serves POST only (GET answers 405): there is no server-held stream to lose or resume"
+      },
+      "resumption": {
+        "state": "unqualified",
+        "reason": "the endpoint serves POST only (GET answers 405): there is no server-held stream to lose or resume"
+      }
+    },
+    "2025-03-26": {
+      "disconnect_before_commit": {
+        "state": "observed",
+        "case": "2025-03-26/disconnect-before-commit"
+      },
+      "disconnect_after_commit": {
+        "state": "observed",
+        "case": "2025-03-26/disconnect-after-commit"
+      },
+      "explicit_cancel": {
+        "state": "observed",
+        "case": "2025-03-26/explicit-cancel"
+      },
+      "shared_stream_loss": {
+        "state": "unqualified",
+        "reason": "the endpoint serves POST only (GET answers 405): there is no server-held stream to lose or resume"
+      },
+      "resumption": {
+        "state": "unqualified",
+        "reason": "the endpoint serves POST only (GET answers 405): there is no server-held stream to lose or resume"
+      }
+    },
+    "2025-06-18": {
+      "disconnect_before_commit": {
+        "state": "observed",
+        "case": "2025-06-18/disconnect-before-commit"
+      },
+      "disconnect_after_commit": {
+        "state": "observed",
+        "case": "2025-06-18/disconnect-after-commit"
+      },
+      "explicit_cancel": {
+        "state": "observed",
+        "case": "2025-06-18/explicit-cancel"
+      },
+      "shared_stream_loss": {
+        "state": "unqualified",
+        "reason": "the endpoint serves POST only (GET answers 405): there is no server-held stream to lose or resume"
+      },
+      "resumption": {
+        "state": "unqualified",
+        "reason": "the endpoint serves POST only (GET answers 405): there is no server-held stream to lose or resume"
+      }
+    },
+    "2025-11-25": {
+      "disconnect_before_commit": {
+        "state": "observed",
+        "case": "2025-11-25/disconnect-before-commit"
+      },
+      "disconnect_after_commit": {
+        "state": "observed",
+        "case": "2025-11-25/disconnect-after-commit"
+      },
+      "explicit_cancel": {
+        "state": "observed",
+        "case": "2025-11-25/explicit-cancel"
+      },
+      "shared_stream_loss": {
+        "state": "unqualified",
+        "reason": "the endpoint serves POST only (GET answers 405): there is no server-held stream to lose or resume"
+      },
+      "resumption": {
+        "state": "unqualified",
+        "reason": "the endpoint serves POST only (GET answers 405): there is no server-held stream to lose or resume"
+      }
+    },
+    "2026-07-28": {
+      "disconnect_before_commit": {
+        "state": "observed",
+        "case": "2026-07-28/disconnect-before-commit"
+      },
+      "disconnect_after_commit": {
+        "state": "observed",
+        "case": "2026-07-28/disconnect-after-commit"
+      },
+      "explicit_cancel": {
+        "state": "observed",
+        "case": "2026-07-28/explicit-cancel"
+      },
+      "shared_stream_loss": {
+        "state": "unqualified",
+        "reason": "the endpoint serves POST only (GET answers 405): there is no server-held stream to lose or resume"
+      },
+      "resumption": {
+        "state": "unqualified",
+        "reason": "the endpoint serves POST only (GET answers 405): there is no server-held stream to lose or resume"
+      }
+    }
+  }
+}

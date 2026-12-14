@@ -255,7 +255,10 @@
       "restart_recovery"
     ],
     "pairing": [
-      "claude-code-terminal"
+      "claude-code-terminal",
+      "t3-child-worker-a",
+      "mcp-stdio",
+      "cli"
     ],
     "worker_name": "dot",
     "serving_release_id": null,
