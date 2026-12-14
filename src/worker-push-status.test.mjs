@@ -116,3 +116,64 @@ test('signal pickup status distinguishes a quiet hook from a queue still awaitin
   assert.equal(noQueue.pickup_poll.state,'idle');
   assert.equal(noQueue.alert,null);
 });
+
+const fakeClock=Date.parse('2026-12-05T00:05:00.000Z');
+const signalStatus=overrides=>workerPushStatus({
+  eligible:1,oldestEligibleAt:at(fakeClock-180_000),liveCount:0,
+  last:null,lastPoll:null,lastExpiry:null,now:fakeClock,routeManaged:true,signalPoll:true,...overrides
+});
+
+test('known signal timing observes the exact grace and coverage boundaries',()=>{
+  assert.deepEqual(signalStatus({now:fakeClock-1}).pickup_poll,{state:'waiting',expected_within_ms:180_000});
+  const due=signalStatus({});
+  assert.deepEqual(due.pickup_poll,{state:'stale',expected_within_ms:180_000});
+  assert.equal(due.alert,'eligible_work_awaiting_signal_poll');
+  const pollAtQueue=signalStatus({lastPoll:at(fakeClock-180_000),now:fakeClock-1});
+  assert.equal(pollAtQueue.pickup_poll.state,'observed');
+  assert.equal(pollAtQueue.alert,null);
+  assert.equal(signalStatus({lastPoll:at(fakeClock)}).pickup_poll.state,'observed');
+  assert.equal(signalStatus({lastPoll:at(fakeClock-180_001)}).pickup_poll.state,'stale');
+});
+
+test('eligible signal work with unavailable or invalid queue timing is never idle, observed or stale',()=>{
+  for(const [oldestEligibleAt,reason] of [
+    [null,'oldest_eligible_at_missing'],[undefined,'oldest_eligible_at_missing'],
+    ['not-a-time','oldest_eligible_at_invalid'],['2026-12-05','oldest_eligible_at_invalid'],
+    [at(fakeClock+1),'oldest_eligible_at_future'],
+  ]){
+    for(const lastPoll of [null,at(fakeClock)]){
+      const status=signalStatus({oldestEligibleAt,lastPoll});
+      assert.deepEqual(status.pickup_poll,{state:'timing_unverified',reason,expected_within_ms:180_000});
+      assert.equal(status.alert,null);
+      assert.equal(status.queued_without_verified_subscription,false);
+    }
+  }
+});
+
+test('a future, malformed or unavailable signal poll is not evidence of coverage or staleness',()=>{
+  for(const [lastPoll,reason] of [
+    [at(fakeClock+1),'last_poll_at_future'],
+    ['not-a-time','last_poll_at_invalid'],['2026-12-05','last_poll_at_invalid'],
+    [undefined,'last_poll_at_unavailable'],
+  ]){
+    const status=signalStatus({lastPoll});
+    assert.deepEqual(status.pickup_poll,{state:'timing_unverified',reason,expected_within_ms:180_000});
+    assert.equal(status.alert,null);
+  }
+  assert.equal(signalStatus({lastPoll:null}).pickup_poll.state,'stale','known absence of a poll is not unknown timing');
+});
+
+test('a missing reference clock stays unknown, but empty queues and live subscriptions keep precedence',()=>{
+  for(const now of [undefined,null,NaN,Infinity]){
+    const unknown=signalStatus({now,lastPoll:at(fakeClock)});
+    assert.deepEqual(unknown.pickup_poll,{state:'timing_unverified',reason:'reference_clock_unavailable',expected_within_ms:180_000});
+    assert.equal(unknown.alert,null);
+    const idle=signalStatus({now,eligible:0,oldestEligibleAt:null,lastPoll:at(fakeClock+1)});
+    assert.deepEqual(idle.pickup_poll,{state:'idle',expected_within_ms:180_000});
+    assert.equal(idle.alert,null);
+    const live=signalStatus({now,liveCount:1,oldestEligibleAt:null});
+    assert.equal(live.state,'live_verified');
+    assert.equal(live.pickup_poll,undefined);
+    assert.equal(live.alert,null);
+  }
+});

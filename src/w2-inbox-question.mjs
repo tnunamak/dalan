@@ -2,6 +2,13 @@ import {createHash} from 'node:crypto';
 
 const MAX_PAGE=64;
 const NAT=value=>Number.isSafeInteger(value)&&value>=0;
+const pageLimit=value=>Number.isSafeInteger(value)&&value>=1&&value<=MAX_PAGE;
+const pageWitness=value=>typeof value==='string'&&/^[0-9a-f]{64}$/u.test(value);
+
+// The page witness still binds the freshly recomputed page. The stored acknowledgement
+// commits the echoed tuple as well, so historical replay needs no read of potentially pruned rows.
+const acknowledgementWitness=({position,through,limit,witness})=>
+  'w2-ack-v1:'+createHash('sha256').update(JSON.stringify([position,through,limit,witness])).digest('hex');
 const key=value=>typeof value==='string'&&/^[A-Za-z0-9_-]{1,128}$/.test(value);
 
 export function migrateW2InboxPositions(db) {
@@ -28,7 +35,7 @@ export function createW2InboxPositions({db,authorize,readRows}) {
     return fields;
   }
   function view(scope,fields,row,limit) {
-    if(!Number.isSafeInteger(limit)||limit<1||limit>MAX_PAGE)throw new Error('w2_inbox_invalid_limit');
+    if(!pageLimit(limit))throw new Error('w2_inbox_invalid_limit');
     const start=row?.after_seq??0;
     const all=readRows(scope,{after:start,limit:limit+1});
     if(!Array.isArray(all)||all.length>limit+1)throw new Error('w2_inbox_bad_source');
@@ -53,10 +60,16 @@ export function createW2InboxPositions({db,authorize,readRows}) {
     acknowledge(scope,receipt) {
       if(!db.isTransaction)throw new Error('w2_transaction_required');
       const fields=binding(scope), row=lookup.get(...fields);
-      if(!receipt||!NAT(receipt.position)||!NAT(receipt.through)||
-        !/^[0-9a-f]{64}$/.test(receipt.witness??''))throw new Error('w2_inbox_invalid_receipt');
-      if(row?.after_seq===receipt.through&&row.last_witness===receipt.witness)
-        return {position:row.after_seq,replayed:true};
+      if(!receipt||!NAT(receipt.position)||!NAT(receipt.through)||receipt.through<receipt.position||
+        !pageWitness(receipt.witness))throw new Error('w2_inbox_invalid_receipt');
+      if(!pageLimit(receipt.limit))throw new Error('w2_inbox_invalid_limit');
+      if(row?.after_seq===receipt.through) {
+        if(row.last_witness===acknowledgementWitness(receipt))return {position:row.after_seq,replayed:true};
+        // Never upgrade a bare predecessor witness by trusting the caller's echoed start or limit.
+        // A fresh read starts at the preserved position and must earn its own acknowledgement.
+        if(receipt.position<receipt.through&&row.last_witness===receipt.witness)
+          throw new Error('w2_inbox_replay_requires_fresh_read');
+      }
       if(receipt.position!==(row?.after_seq??0))throw new Error('w2_inbox_position_changed');
       const current=view(scope,fields,row,receipt.limit);
       if(current.through!==receipt.through||current.witness!==receipt.witness)throw new Error('w2_inbox_snapshot_changed');
@@ -66,7 +79,7 @@ export function createW2InboxPositions({db,authorize,readRows}) {
         ON CONFLICT(owner_ref,installation_ref,stream_ref,filter) DO UPDATE
           SET after_seq=excluded.after_seq,last_witness=excluded.last_witness
         WHERE w2_inbox_positions.request_id IS excluded.request_id
-        `).run(...fields,current.through,current.witness);
+        `).run(...fields,current.through,acknowledgementWitness(current));
         if(changed.changes!==1)throw new Error('w2_inbox_position_changed');
       }
       return {position:current.through,replayed:false};

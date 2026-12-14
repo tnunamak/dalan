@@ -2,6 +2,17 @@
 
 This file lists user-visible changes, newest first. Check the section for your target release before you upgrade.
 
+## 0.9.76
+
+You can now connect Cursor, Claude Desktop, VS Code Copilot, Zed, Windsurf, OpenCode and Codex CLI to Dalan, as well as Gemini CLI, with one command per agent: `dalan setup --client NAME` prints the settings entry and `--write` adds only the Dalan entry to that agent's own settings file. Every agent has a guide and a row in one comparison page. This release also adds a cookbook of everyday tasks (delegate and wait, answer a worker's question, publish a pull request, troubleshoot), clearer help text and refusals, and a bridge that starts for any user account.
+
+- `dalan setup --client NAME` supports Codex CLI, Cursor, Claude Desktop, VS Code Copilot, Zed, Windsurf and OpenCode (#856, #823).
+- A check that prints little and runs longer than 12 minutes keeps its real pass or fail result instead of coming back blocked (#721).
+- The bridge starts when the account has no password entry, as in containers and sandboxes (#724).
+- A cancel can carry a reason, and help and refusal wording is more accurate (#722, #814).
+- A cookbook of common tasks is added under the docs (#801).
+- The bridge database remains at schema 82. Keep a verified backup and the previous installation until post-upgrade checks pass.
+
 ## 0.9.74
 
 - When a configured hosted worker reaches its run time limit, its unfinished jobs return promptly to the queue (#719). Set `worker_run_cap_ms` per worker to enable this behavior.

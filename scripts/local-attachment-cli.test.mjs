@@ -22,7 +22,9 @@ test('explicit preview captures once; a send is typed unavailable without touchi
   assert.deepEqual(preview.omitted,[{path:'local-config/settings.json',reason:'withheld_path'}]);
   assert.doesNotMatch(JSON.stringify(preview),/ordinary fixture bytes/);
   assert.throws(()=>localAttachmentCommand(['send','--work','req_fixture','--confirm-manifest',manifestHash],deps),
-    {local_code:'local_attachment_send_unavailable'});
+    error=>error.local_code==='local_attachment_send_unavailable'&&
+      /Nothing was read or sent\. No fallback was attempted\./.test(error.message)&&
+      /published commit and worker you have explicitly approved/.test(error.message));
   assert.throws(()=>localAttachmentCommand(['send','--work','req_fixture'],deps),{local_code:'invalid_attachment_arguments'});
   assert.throws(()=>localAttachmentCommand(['preview','--repo','example/repo','--base',tree],deps),{local_code:'invalid_attachment_arguments'});
   assert.equal(reads,1);assert.equal(captures,1);
@@ -50,8 +52,58 @@ test('CLI preview produces only metadata from a real inert Git fixture',t=>{
   const p=JSON.parse(preview.stdout);
   assert.deepEqual(p.omitted,[{path:'local-config/settings.json',reason:'withheld_path'}]);
   assert.deepEqual(p.selected,[{path:'note.txt',disposition:'modified'}]);
+  assert.equal(p.guidance.status,'partial_selection');
+  assert.equal(p.guidance.selected_count,1);assert.equal(p.guidance.omitted_count,1);
   assert.doesNotMatch(preview.stdout,/ordinary line to keep local|stone/);
+  assert.equal(preview.stdout.includes(repo),false);
+  const empty=cli('preview','--repo','example/repo','--base',base,'--path','local-config/settings.json','--json');
+  assert.equal(empty.status,0,empty.stderr);
+  const emptyOutcome=JSON.parse(empty.stdout);
+  assert.equal(emptyOutcome.guidance.status,'empty_selection');
+  assert.equal(emptyOutcome.guidance.selected_count,0);assert.equal(emptyOutcome.guidance.omitted_count,1);
+  assert.deepEqual(emptyOutcome.selected,[]);
+  assert.doesNotMatch(empty.stdout,/stone/);
+  assert.equal(empty.stdout.includes(repo),false);
   const send=cli('send','--work','req_fixture','--confirm-manifest',p.manifest_sha256,'--json');
   assert.equal(send.status,1);assert.equal(JSON.parse(send.stderr).code,'local_attachment_send_unavailable');
   assert.equal(git('rev-parse','HEAD'),base);
+});
+
+
+test('preview guidance counts only kept manifest rows and never turns them into authority',()=>{
+  const changed={path:'note.txt',disposition:'modified',get before_sha256(){assert.fail('guidance read entry provenance');}};
+  const withheld={path:'local-settings.txt',reason:'withheld_path',get original(){assert.fail('guidance read omission contents');}};
+  const baseArg=['preview','--repo','example/repo','--base',tree,'--path','note.txt','--path','local-settings.txt'];
+  for(const [entries,omissions,status] of [
+    [[changed],[],'preview_only'],
+    [[],[],'empty_selection'],
+    [[],[withheld],'empty_selection'],
+    [[changed],[withheld],'partial_selection'],
+  ]){
+    let reads=0,captures=0;
+    const outcome=localAttachmentCommand(baseArg,{
+      cwd:'/private-fixture-checkout',
+      readPolicy(){reads++;return {paths:['local-settings.txt']};},
+      capture({checkout,paths}){
+        captures++;
+        assert.equal(checkout,'/private-fixture-checkout');
+        assert.deepEqual(paths,['note.txt','local-settings.txt']);
+        return {patch:Buffer.from('fixture text kept local'),manifest_sha256:manifestHash,
+          manifest:{entries,omissions,approved:true,get authorization(){assert.fail('guidance read alleged authority');}}};
+      },
+      get upload(){assert.fail('preview tried to open an upload route');},
+      get submit(){assert.fail('preview tried to use ordinary submit');},
+    });
+    assert.equal(reads,1);assert.equal(captures,1);
+    assert.equal(outcome.status,'preview');assert.equal(outcome.sent,false);assert.equal(outcome.send_available,false);
+    assert.deepEqual(Object.keys(outcome.guidance).sort(),['next_step','omitted_count','selected_count','status']);
+    assert.equal(outcome.guidance.status,status);
+    assert.equal(outcome.guidance.selected_count,entries.length);
+    assert.equal(outcome.guidance.omitted_count,omissions.length);
+    assert.match(outcome.guidance.next_step,/Nothing was sent\. This preview gives no worker access\./);
+    assert.match(outcome.guidance.next_step,/A manifest is not permission to share/);
+    assert.match(outcome.guidance.next_step,/published commit and worker you have explicitly approved.*text context that policy allows and you explicitly approve/);
+    assert.doesNotMatch(JSON.stringify(outcome),/fixture text kept local|private-fixture-checkout|authorization/);
+    assert.doesNotMatch(JSON.stringify(outcome.guidance),/note\.txt|local-settings\.txt|example\/repo/);
+  }
 });

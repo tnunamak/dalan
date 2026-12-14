@@ -579,5 +579,9 @@
   "node --test scripts/w6-r3-origin-recipient-proof.test.mjs",
   "node --test scripts/w6-r3-tenant-enrollment.test.mjs",
   "node --test scripts/dalan-service-readiness-test.mjs",
-  "node --test scripts/requester-client-test.mjs"
+  "node --test scripts/requester-client-test.mjs",
+  "node --test scripts/artifact-secret-rule-test.mjs",
+  "node --test scripts/deadman-timing-replay-test.mjs",
+  "node --test scripts/service-candidate-config.test.mjs",
+  "node scripts/resume-destination-test.mjs"
 ]
