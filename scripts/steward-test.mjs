@@ -1510,8 +1510,7 @@ function materializeFixture() {
     process.exit(spawnSync('git',mapped,{stdio:'inherit'}).status??1);`);
   executable(path.join(dir, 'gh'), `
     const fs=require('node:fs'),{execFileSync}=require('node:child_process'); const args=process.argv.slice(2);
-    if(args[0]==='auth') process.exit(0);
-    else if(args[0]==='repo'&&args[1]==='view') console.log('main');
+    if(args[0]==='repo'&&args[1]==='view') console.log('main');
     else if(args[0]==='pr'&&args[1]==='create'){ fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(args)+'\\n');
       fs.writeFileSync(${JSON.stringify(head)},JSON.stringify({head:args[args.indexOf('--head')+1],base:args[args.indexOf('--base')+1]}));
       console.log('https://github.com/${REPO}/pull/5'); }
