@@ -2,48 +2,6 @@
 
 Hand a whole task from the agent you work with to another agent, and get the exact result back.
 
-<<<<<<< HEAD
-## Install the CLI
-
-- **macOS or Linux:** Open a terminal. Install [Node.js](https://nodejs.org) 24 or later, with npm.
-- **Windows:** Dalan does not run natively on Windows. Open a Linux distribution under WSL (Windows Subsystem for Linux), install Node.js 24 or later and npm **inside that distribution**, and run the commands below there. Do not use Windows Node.js, PowerShell or Command Prompt for these steps.
-
-```sh
-node --version
-npm --version
-npm install -g @tnunamak/dalan
-dalan --version
-```
-
-If npm installs successfully but `dalan` is not found, add npm's executable directory to your shell's PATH:
-
-```sh
-export PATH="$(npm prefix -g)/bin:$PATH"
-dalan --version
-```
-
-Keep that PATH change in your shell's startup file if new terminals need it. If npm reports a permissions error, use a user-owned Node installation or install into your own prefix instead of running Dalan as root:
-
-```sh
-npm install -g --prefix "$HOME/.local" @tnunamak/dalan
-export PATH="$HOME/.local/bin:$PATH"
-dalan --version
-```
-
-### Verify the install with a local first job
-
-```sh
-dalan try --local </dev/null
-```
-
-Look for `Self-check passed` and then `Stopped.` Dalan starts a private loopback bridge, submits a text job to its built-in demo worker, reads the finished report and stops. The check needs no agent account or public route. If Git and Python are available, it also checks a temporary synthetic repository; neither is needed for the text job. To keep the local bridge open for your own worker, omit `</dev/null` and stop it later with Ctrl-C.
-
-<a id="quickstart"></a>
-
-**Want to try your hosted agent?** After [installing the CLI](#install-the-cli), use an interactive terminal and a client account that allows custom MCP connectors:
-
-```sh
-=======
 You ask your coding agent (Claude Code, Codex CLI, Cursor, or any MCP client) to delegate a job. Dalan queues it on your computer. A worker agent picks it up: a hosted agent such as ChatGPT, Claude, or Muse, or an agent you run yourself. The worker reports progress, can ask you questions, and finishes with a report or a patch. You review the result before anything touches your code, and you can publish an accepted patch as a draft pull request.
 
 Dalan does not run a model and does not start any agent. It is the bridge between the agents you already have.
@@ -70,20 +28,48 @@ Dalan does not run a model and does not start any agent. It is the bridge betwee
 
 ## Quickstart
 
-You need macOS or Linux (on Windows, use WSL), [Node.js](https://nodejs.org) 24 or newer, and an agent account that allows custom MCP connectors.
+<a id="install-the-cli"></a>
 
 ### 1. Install
 
+- **macOS or Linux:** Open a terminal. Install [Node.js](https://nodejs.org) 24 or later, with npm.
+- **Windows:** Dalan does not run natively on Windows. Open a Linux distribution under WSL (Windows Subsystem for Linux), install Node.js 24 or later and npm **inside that distribution**, and run the commands below there. Do not use Windows Node.js, PowerShell or Command Prompt for these steps.
+
 ```sh
+node --version
+npm --version
 npm install -g @tnunamak/dalan
+dalan --version
 ```
+
+If npm installs successfully but `dalan` is not found, add npm's executable directory to your shell's PATH:
+
+```sh
+export PATH="$(npm prefix -g)/bin:$PATH"
+dalan --version
+```
+
+Keep that PATH change in your shell's startup file if new terminals need it. If npm reports a permissions error, use a user-owned Node installation or install into your own prefix instead of running Dalan as root:
+
+```sh
+npm install -g --prefix "$HOME/.local" @tnunamak/dalan
+export PATH="$HOME/.local/bin:$PATH"
+dalan --version
+```
+
+#### Verify the install with a local first job
+
+```sh
+dalan try --local </dev/null
+```
+
+Look for `Self-check passed` and then `Stopped.` Dalan starts a private loopback bridge, submits a text job to its built-in demo worker, reads the finished report and stops. The check needs no agent account or public route. If Git and Python are available, it also checks a temporary synthetic repository; neither is needed for the text job. To keep the local bridge open for your own worker, omit `</dev/null` and stop it later with Ctrl-C.
 
 ### 2. Try it in one command
 
-To try Dalan with a hosted agent such as ChatGPT, Claude, or Muse:
+To try Dalan with a hosted agent such as ChatGPT, Claude, or Muse, use an interactive terminal and an agent account that allows custom MCP connectors:
 
 ```sh
->>>>>>> origin/main
 dalan try --public
 ```
 
@@ -101,18 +87,17 @@ A trial is temporary. It grants no access to your repositories, and the public t
 
 ### 3. Install Dalan for real and connect a worker
 
-The lasting setup runs Dalan as a user service and connects one worker. This example names the worker `assistant`. If you plan repository jobs, add `--enable-workspace` to the first command. Workspace access cannot be turned on later for the same service.
+The lasting setup runs Dalan as a user service and connects one worker. This example names the worker `assistant`. If you plan repository jobs, add `--enable-workspace` to `dalan service install`. Workspace access cannot be turned on later for the same service.
+
+If you tried the trial first, [save any reports you want to keep](docs/service-setup.md) and stop the trial with Ctrl-C. Use a fresh service home and sign in again; do not reuse the trial home. If you exported the trial’s `DALAN_HOME`, unset it first:
 
 ```sh
-<<<<<<< HEAD
 unset DALAN_HOME
 ```
 
-The persistent service uses a fresh home and needs a new sign-in. Do not reuse the trial home. [Install the CLI](#install-the-cli) first. On Linux, including WSL, the service requires a running systemd user manager; otherwise use the [foreground trial](#verify-the-install-with-a-local-first-job). See [service prerequisites](docs/service-setup.md#owner-setup) before proceeding.
+On Linux, including WSL, the service requires a running systemd user manager. If that is not available, use the [foreground trial](#verify-the-install-with-a-local-first-job) instead. See [service prerequisites](docs/service-setup.md#owner-setup).
 
 ```sh
-=======
->>>>>>> origin/main
 dalan service install --worker assistant
 dalan connect start --worker assistant
 ```
