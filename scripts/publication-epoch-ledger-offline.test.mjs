@@ -172,3 +172,93 @@ test('NativeLedgerBeforeCommitRollbackDiscardsTheOrderAndCASRejectsAnotherReader
     assert.equal(b.read(intent.id).attempts, 1);
   });
 });
+
+// Offline fixture metadata only; the journal must not treat a bare model event as
+// separately attributed effect evidence. No provider or owner reader is contacted.
+const offlineObservation = (effectId, changes = {}) => ({
+  kind: 'independent-offline-effect-observation/v1',
+  receipt_id: 'fixture-observation-one', outcome: 'accepted',
+  effect_id: effectId, claim: 'dispatch-1',
+  scope: {
+    id: 'fixture-intent', owner: 'owner', epoch: 1, credential: 'credential-1',
+    destination: 'fork-one', base: 'base-one', route_version: 3, work: 'work', binding: 'exact-binding',
+  },
+  ...changes,
+});
+
+function orderedFixture(journal) {
+  journal.create(intent, 0);
+  const reserved = journal.advance(intent.id, 0, writeEvent('reserve'));
+  journal.advance(intent.id, 1, writeEvent('ack', { witness: reserved.reservationWitness }));
+  const order = journal.advance(intent.id, 2, writeEvent('egress', { now_ms: 30 }));
+  assert.equal(order.effect?.simulation_only, true);
+  return order;
+}
+
+test('NativeLedgerLateEvidenceSurvivesReceiptCommitLossWithoutSecondTerminalOrOrder', () => {
+  journalClients('late-recovery', ({ journal: a }, { journal: b, db }, connect) => {
+    const order = orderedFixture(a);
+    a.advance(intent.id, 3, writeEvent('deadline', { now_ms: 100 }));
+    const before = b.pollReport(intent.id, reader);
+    assert.deepEqual(before.terminal, { state: 'indeterminate', at_ms: 100, reason: 'absolute_deadline', revision: 1 });
+    assert.equal(before.revision, 1);
+    const readback = writeEvent('observe', { now_ms: 102, observation: offlineObservation(order.effect.id) });
+    const rolledBack = a.advance(intent.id, 4, readback, 'before_commit');
+    assert.equal(rolledBack.disposition, 'fixture_rolled_back');
+    assert.deepEqual(b.pollReport(intent.id, reader), before);
+
+    const lostReply = a.advance(intent.id, 4, readback, 'after_commit_before_reply');
+    assert.equal(lostReply.disposition, 'commit_acknowledgement_unknown');
+    assert.equal(lostReply.effect, null);
+    assert.equal(b.advance(intent.id, 4, readback).disposition, 'revision_stale');
+    db.close();
+    const { journal: resumed } = connect();
+    const reopened = resumed.pollReport(intent.id, reader);
+    assert.deepEqual(reopened.terminal, before.terminal);
+    assert.equal(reopened.revision, 2);
+    assert.deepEqual(reopened.observations.map(({ id, outcome, revision }) => ({ id, outcome, revision })),
+      [{ id: 'fixture-observation-one', outcome: 'accepted', revision: 2 }]);
+    assert.equal(reopened.delivery, 'not-observed');
+    assert.equal(reopened.use, 'not-observed');
+    assert.equal(resumed.pollReport(intent.id, { ...reader, generation: 3 }), null);
+    assert.equal(resumed.pollReport(intent.id, { ...reader, id: 'foreign' }), null);
+    assert.equal(resumed.advance(intent.id, 5, readback).disposition, 'observation_already_recorded');
+    assert.deepEqual(resumed.pollReport(intent.id, reader), reopened);
+    assert.equal(resumed.advance(intent.id, 5, writeEvent('egress', { now_ms: 103 })).effect, null);
+    assert.equal(resumed.read(intent.id).attempts, 1);
+  });
+});
+
+test('NativeLedgerRejectsWrongScopeAndBareEventsBeforeTheyChangeClockOrTerminal', () => {
+  journalClients('exact-recovery', ({ journal: a }, { journal: b }) => {
+    const order = orderedFixture(a);
+    const at = b.read(intent.id);
+    const available = offlineObservation(order.effect.id);
+    for (const observation of [
+      undefined, { ...available, kind: 'unknown-source' }, { ...available, effect_id: 'another-effect' },
+      { ...available, claim: 'another-claim' }, { ...available, outcome: 'absent' },
+      ...Object.entries({
+        id: 'another-intent', owner: 'another-owner', epoch: 2, credential: 'another-fixture-alias',
+        destination: 'another-fork', base: 'another-base', route_version: 4, work: 'another-work',
+        binding: 'another-checked-binding',
+      }).map(([key, value]) => ({ ...available, scope: { ...available.scope, [key]: value } })),
+    ]) {
+      const event = writeEvent('observe', {
+        now_ms: 105, observation, receipt: 'bare-model-event', owner: 'owner',
+        effect_id: order.effect.id, outcome: 'accepted',
+      });
+      assert.equal(a.advance(intent.id, at.revision, event).disposition, 'fixture_observation_unbound');
+      assert.deepEqual(b.read(intent.id), at);
+    }
+    assert.equal(b.pollReport(intent.id, reader).terminal, null);
+    assert.equal(b.pollReport(intent.id, reader).revision, 0);
+    const matched = a.advance(intent.id, at.revision, writeEvent('observe', { now_ms: 31, observation: available }));
+    assert.equal(matched.disposition, 'linked_observation');
+    assert.equal(matched.effect, null);
+    const report = b.pollReport(intent.id, reader);
+    assert.equal(report.terminal.state, 'effect_observed');
+    assert.equal(report.observations.length, 1);
+    assert.ok(Object.isFrozen(report.observations[0]));
+    assert.doesNotMatch(JSON.stringify(report), /credential-1|exact-binding|fork-one/u);
+  });
+});
