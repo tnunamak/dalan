@@ -1,4 +1,6 @@
+import {createHash} from 'node:crypto';
 import {exactOwnerArtifact,readVerifiedOwnerBytes} from './w2-artifact-retention.mjs';
+import {parseW2SubmitConsent,assertW2SubmitReceipt} from './w2-submit-consent.mjs';
 
 export function migrateW2ReturnJournal(db) {
   db.exec(`
@@ -106,4 +108,23 @@ export function readW2Archive(db,id,reference,{at,reader,now=()=>at}={}) {
   if(!bytes)return null;
   const checkedAt=now();
   return Number.isSafeInteger(checkedAt)&&checkedAt>=at&&checkedAt<terminal.expires_ms?bytes:null;
+}
+
+/** The initial owner command receipt is the admission witness, not job status, report state or retained horizon alone. */
+export function readW2Admission(db,id) {
+  const missing={state:'unverified'};
+  const row=db.prepare(`SELECT b.seconds,b.minimum_seconds,c.key_digest,c.receipt
+    FROM assignments a JOIN w2_return_binding b ON b.request_id=a.request_id
+    JOIN owner_submit_commands c ON c.request_id=a.request_id AND c.owner_hash=a.owner_hash
+    WHERE a.request_id=?`).get(id);
+  if(!row||typeof row.receipt!=='string'||row.receipt.length>65_536)return missing;
+  try {
+    const consent=parseW2SubmitConsent(id,{minimum:String(row.minimum_seconds),
+      ...(row.seconds===row.minimum_seconds?{}:{shorter:String(row.seconds)})});
+    if(row.key_digest!==createHash('sha256').update(consent.command_key).digest('hex'))return missing;
+    const receipt=JSON.parse(row.receipt);
+    if(receipt?.duplicate!==false)return missing; // Stored original only; replay's transport flag is not proof.
+    assertW2SubmitReceipt(consent,receipt);
+    return {state:'admitted',horizon:{kind:'owner-report',seconds:row.seconds,minimum_seconds:row.minimum_seconds}};
+  } catch {return missing;}
 }

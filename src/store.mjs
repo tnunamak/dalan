@@ -38,7 +38,7 @@ import {localAttachmentPublicationRestriction,assertOrdinaryLocalAttachmentBound
 import {migrateJobRetention} from './job-retention.mjs';
 import {migrateLentSnapshotRetention} from './lent-snapshot.mjs';
 import {migrateProtocolOwnerWaiters,materializeProtocolWaiters} from './protocol-owner-waiters.mjs';
-import {bindW2Return,migrateW2ReturnJournal,readW2Archive,readW2Return,recordW2Lifecycle,w2ReturnIntent} from './w2-return-journal.mjs';
+import {bindW2Return,migrateW2ReturnJournal,readW2Admission,readW2Archive,readW2Return,recordW2Lifecycle,w2ReturnIntent} from './w2-return-journal.mjs';
 import {createW2InboxPositions,migrateW2InboxPositions} from './w2-inbox-question.mjs';
 import {finishProtocol} from './protocol-finish.mjs';
 import {answerProtocolQuestion,cancelProtocolJob} from './protocol-owner-mutations.mjs';
@@ -2118,6 +2118,10 @@ export class Store {
         throw ownerAccessError('subagent_unavailable');
     }
     return {id:subagentId,binding};
+  }
+  readW2Admission(id,ownerToken) {
+    this.owner(id,ownerToken);
+    return readW2Admission(this.db,id);
   }
   readW2Inbox(id,ownerToken) {
     this.owner(id,ownerToken);

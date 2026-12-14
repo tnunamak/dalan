@@ -6,6 +6,8 @@ import {expectedW2ReadbackHorizon} from './w2-submit-consent.mjs';
 const jobPath='/owner/v1/job';
 const projection='w2-inbox';
 const kind='w2-owner-inbox';
+const admissionProjection='w2-admission';
+const admissionKind='w2-owner-admission';
 const exact=(row,fields)=>row&&typeof row==='object'&&!Array.isArray(row)&&
   Object.keys(row).length===fields.length&&fields.every(key=>Object.hasOwn(row,key));
 const positive=n=>Number.isSafeInteger(n)&&n>0;
@@ -34,10 +36,18 @@ function validRecovery(w) {
 /** Production owner HTTP branch, before any general-job read/index/consume or artifact response. */
 export function serveW2InboxProjection({store,requestId,operation,parameters,owner,res,json}) {
   if(!parameters.has('projection'))return false;
-  if(operation?.path!==jobPath||parameters.get('projection')!==projection||
+  const selected=parameters.get('projection');
+  if(operation?.path!==jobPath||(selected!==projection&&selected!==admissionProjection)||
     parameters.getAll('projection').length!==1||parameters.getAll('id').length!==1||
     parameters.get('id')!==requestId||[...parameters.keys()].some(key=>key!=='id'&&key!=='projection'))
     throw new Error('invalid owner inbox projection');
+  if(selected===admissionProjection) {
+    const admission=store.readW2Admission(requestId,owner);
+    if(!validAdmission(admission))throw new Error('owner admission receipt is unavailable');
+    res.setHeader('Cache-Control','no-store');
+    json(res,200,{kind:admissionKind,request_id:requestId,w2_admission:admission});
+    return true;
+  }
   const recovery=store.readW2Inbox(requestId,owner)??{state:'not_requested'};
   if(!validRecovery(recovery))throw new Error('owner inbox data is unavailable');
   res.setHeader('Cache-Control','no-store');
@@ -73,6 +83,31 @@ export async function readW2InboxViaOwner(request,requestId,owner,savedConsent) 
     throw new Error('The bridge did not return an exact W2 inbox response; no full job was fetched instead.');
   confirmSavedHorizon(row.w2_return,expected);
   return row;
+}
+
+
+function validAdmission(row) {
+  return row?.state==='unverified'?exact(row,['state']):
+    row?.state==='admitted'&&exact(row,['state','horizon'])&&validHorizon(row.horizon);
+}
+
+/** Resolve an uncertain W2 submit as a read, never by sending the original command again. */
+export async function readW2AdmissionViaOwner(request,requestId,owner,savedConsent) {
+  const expected=expectedW2ReadbackHorizon(requestId,savedConsent);
+  if(!expected||typeof owner!=='string'||!owner)throw new Error('W2 admission needs the original saved W2 owner receipt');
+  const route=jobPath+'?id='+encodeURIComponent(requestId)+'&projection='+admissionProjection;
+  const row=await request(route,'GET',null,{'x-owner-capability':owner});
+  if(!exact(row,['kind','request_id','w2_admission'])||row.kind!==admissionKind||
+    row.request_id!==requestId||!validAdmission(row.w2_admission))
+    throw new Error('The bridge did not return an exact W2 admission receipt; nothing was resubmitted.');
+  if(row.w2_admission.state==='admitted')confirmSavedHorizon(row.w2_admission,expected);
+  return row;
+}
+
+export function formatW2Admission({w2_admission:row}) {
+  return row.state==='admitted'
+    ?'W2 admission: the bridge saved the original request and its exact return lifetime. This does not say the work finished.'
+    :'W2 admission: the saved request could not be confirmed. Nothing was resubmitted.';
 }
 
 export function formatW2Inbox({w2_return:row}) {

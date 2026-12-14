@@ -18,8 +18,8 @@
       "get": {
         "operationId":"ownerJob",
         "security":[{"ownerCapability":[]}],
-        "parameters":[{"$ref":"#/components/parameters/JobId"},{"$ref":"#/components/parameters/Peek"}],
-        "description": "Read a job owned by the supplied original capability; use peek=1 to avoid marking it consumed.",
+        "parameters":[{"$ref":"#/components/parameters/JobId"},{"$ref":"#/components/parameters/Peek"},{"name":"projection","in":"query","schema":{"type":"string","enum":["w2-inbox","w2-admission"]}}],
+        "description": "Read a job owned by the supplied original capability; use peek=1 to avoid marking it consumed. W2 projections are alternative reads with no peek or mutation; w2-admission confirms the original committed submit receipt, not result or delivery.",
         "responses":{"200":{"$ref":"#/components/responses/OwnerJson"},"default":{"$ref":"#/components/responses/OwnerProblem"}}
       }
     },

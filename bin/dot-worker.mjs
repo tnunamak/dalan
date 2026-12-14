@@ -40,7 +40,7 @@ import { docsUrl } from '../src/docs-url.mjs';
 import { configuredStandingWorkerPrompt, workerPrompt } from '../src/worker-prompt.mjs';
 import { stoppedTrialFix } from '../src/try-command.mjs';
 import { formatGetSummary, formatGetEndNote, formatWaitLine } from '../src/get-summary.mjs';
-import {readW2InboxViaOwner,readW2ReportViaOwner,formatW2Inbox} from '../src/w2-owner-inbox.mjs';
+import {readW2InboxViaOwner,readW2ReportViaOwner,readW2AdmissionViaOwner,formatW2Inbox,formatW2Admission} from '../src/w2-owner-inbox.mjs';
 import {adminRequest} from '../src/admin-http-client.mjs';
 import {parseW2SubmitConsent,reconcileW2SubmitConsent,w2SubmitEnvelope,assertW2SubmitReceipt,assertW2OrdinarySubmission} from '../src/w2-submit-consent.mjs';
 import { cliCommand } from '../src/cli-name.mjs';
@@ -764,6 +764,8 @@ async function main() {
       } catch(error) {
         if(dryRun&&error.kind==='http'&&error.http_status===404) throw new Error('bridge does not support the safe /submit-preview route; no submission was attempted');
         if(error.kind==='http'&&error.http_status===400&&!error.fix&&!error.verdict&&/^invalid assignment\b/.test(error.message)) error.fix=['correct the job, then run the same dalan submit command again',`a valid example: ${JOB_EXAMPLE_URL}`];
+        if(activeW2&&error.request_certainty==='unconfirmed')
+          error.fix=[`check original admission without resubmitting: ${cli} get ${id} --w2-admission`,...(Array.isArray(error.fix)?error.fix:[])];
         // Refused (400): the bridge stored nothing, so a receipt this call created goes too.
         if(fresh&&!activeW2&&error.kind==='http'&&error.request_certainty!=='unconfirmed'&&
           !error.requester_advice?.some(item=>item.code==='owner_access_unavailable')&&
@@ -790,9 +792,17 @@ async function main() {
       break;
     }
     case 'get': {
-      const w2=args.includes('--w2-inbox'), w2Report=args.includes('--w2-report');
-      const id=refuseUnknownOptions('get',{flags:['--json','--peek','--w2-inbox','--w2-report'],requestId:true,strictPositionals:w2||w2Report});
+      const w2=args.includes('--w2-inbox'), w2Report=args.includes('--w2-report'), w2Admission=args.includes('--w2-admission');
+      const id=refuseUnknownOptions('get',{flags:['--json','--peek','--w2-inbox','--w2-report','--w2-admission'],requestId:true,strictPositionals:w2||w2Report||w2Admission});
       if(!id) throw Object.assign(new Error(`get needs a request ID: ${cli} get REQUEST_ID (list your jobs with: ${cli} inbox --all)`),{fix:[findRecentJobs()]});
+      if(w2Admission) {
+        if(id.startsWith('msg_')||w2||w2Report||args.includes('--peek'))throw new Error('usage: dalan get JOB_ID --w2-admission [--json]');
+        const original=receipt(id);
+        const consent=reconcileW2SubmitConsent(id,null,original);
+        result=await readW2AdmissionViaOwner(request,id,original.token,consent);
+        if(!json&&process.stdout.isTTY){result=formatW2Admission(result);plainOutput=true;}
+        break;
+      }
       if(w2Report) {
         if(id.startsWith('msg_')||w2||args.includes('--peek'))throw new Error('usage: dalan get JOB_ID --w2-report [--json]');
         const original=receipt(id);

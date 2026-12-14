@@ -36,6 +36,44 @@ function setup(t) {
   return {db,tx,insertJob,insertArtifact,bind,record,project};
 }
 
+test('W2 admission is proven only by the original committed owner command receipt',async t=>{
+  const {parseW2SubmitConsent}=await import('../src/w2-submit-consent.mjs');
+  const f=setup(t);
+  f.db.exec(`ALTER TABLE assignments ADD COLUMN owner_hash TEXT;
+    CREATE TABLE owner_submit_commands(request_id TEXT PRIMARY KEY,key_digest TEXT,owner_hash TEXT,receipt TEXT);`);
+  const parkedOwner='fictional-owner-fingerprint', absent={state:'unverified'};
+  const consent=parseW2SubmitConsent(job,{minimum:'2678400',shorter:'60'});
+  const key=createHash('sha256').update(consent.command_key).digest('hex');
+  const horizon={kind:'owner-report',seconds:60,minimum_seconds:2678400};
+  const valid={request_id:job,status:'queued',duplicate:false,w2_return:{state:'pending',horizon}};
+  const current=()=>journal.readW2Admission(f.db,job);
+  assert.equal(typeof journal.readW2Admission,'function','readback must look up durable admission without resubmitting');
+  f.tx(()=>{f.insertJob();f.bind(horizon);});
+  f.db.prepare('UPDATE assignments SET owner_hash=? WHERE request_id=?').run(parkedOwner,job);
+  assert.deepEqual(current(),absent,'a horizon row alone is not admission');
+  const command=(candidate=valid,who=parkedOwner,digest=key)=>
+    f.db.prepare('INSERT OR REPLACE INTO owner_submit_commands VALUES(?,?,?,?)')
+      .run(job,digest,who,typeof candidate==='string'?candidate:JSON.stringify(candidate));
+  for(const [candidate,who,digest] of [
+    [valid,'other-fixture-owner',key],
+    [valid,parkedOwner,'a'.repeat(64)],
+    [{...valid,request_id:'other-fixture-job'},parkedOwner,key],
+    [{...valid,w2_return:{state:'terminal',horizon}},parkedOwner,key],
+    [{...valid,duplicate:true},parkedOwner,key],
+    [{...valid,w2_return:{state:'pending',horizon:{...horizon,seconds:59}}},parkedOwner,key],
+    ['unparseable fixture',parkedOwner,key],
+  ]) {command(candidate,who,digest);assert.deepEqual(current(),absent);}
+  command();
+  const counts=()=>f.db.prepare('SELECT count(*) n FROM owner_submit_commands').get().n;
+  assert.deepEqual(current(),{state:'admitted',horizon});
+  f.db.prepare("UPDATE assignments SET status='finished' WHERE request_id=?").run(job);
+  assert.deepEqual(current(),{state:'admitted',horizon},'admission does not imply the result was delivered or read');
+  assert.equal(counts(),1);
+  assert.equal(f.db.prepare('SELECT count(*) n FROM w2_return_terminal').get().n,0);
+  f.db.prepare('DELETE FROM owner_submit_commands WHERE request_id=?').run(job);
+  assert.deepEqual(current(),absent,'a completed job does not stand in for its admission receipt');
+});
+
 test('explicit W2 retention consent never weakens or resubmits the saved original request',async()=>{
   const {parseW2SubmitConsent,reconcileW2SubmitConsent,w2SubmitEnvelope,assertW2SubmitReceipt}=await import('../src/w2-submit-consent.mjs');
   const id='fixture-w2-opt-in', legacy={request_id:id}, assignment={request_id:id,execution_scope:'read-only'};
@@ -505,4 +543,58 @@ test('W2 readback refuses stale server responses and validates the exact bytes b
     /invalid W2 report projection/u);
   assert.equal(serveW2ReportProjection({store,method:'GET',parameters:new URLSearchParams('id='+artifactId),
     owner:authority,res:response}),false,'legacy path is not made into a W2 read');
+});
+
+test('the original owner can recover W2 admission after reopen without submitting or reading a result',async t=>{
+  const {mkdtempSync,rmSync}=await import('node:fs');
+  const {tmpdir}=await import('node:os');
+  const {join}=await import('node:path');
+  const {Store}=await import('../src/store.mjs');
+  const {parseW2SubmitConsent}=await import('../src/w2-submit-consent.mjs');
+  const {readW2AdmissionViaOwner,serveW2InboxProjection}=await import('../src/w2-owner-inbox.mjs');
+  const {ownerOperation}=await import('../src/owner-http-problems.mjs');
+  const root=mkdtempSync(join(tmpdir(),'w2-original-admission-fixture-'));
+  const open=()=>new Store(join(root,'store.sqlite'),{now:()=>now});
+  let store=open();
+  t.after(()=>{store?.db.close();rmSync(root,{recursive:true,force:true});});
+  const requestId='fixture-native-admission', owner='fixture-original-owner', foreign='fixture-foreign-owner';
+  const consent=parseW2SubmitConsent(requestId,{minimum:'2678400',shorter:'60'});
+  const horizon=normalizeW2Horizon(consent.w2_return);
+  const assignment={schema_version:1,request_id:requestId,inputs:[],brief:'Offline original admission fixture',
+    execution_scope:'read-only',expected_output:'fixture only'};
+  const args=[assignment,{mode:'none'},null,owner,false,null,'normal',null,assignment,null,'dot','worker'];
+  args[15]=consent.command_key;
+  args[27]=horizon;
+  store.submit(...args);
+  const notices=()=>store.db.prepare('SELECT * FROM notifications ORDER BY rowid').all();
+  const before=notices();
+  store.db.close();store=null;store=open();
+  let reads=0;
+  const responder=(route,method,body,headers)=>{
+    reads++;
+    assert.deepEqual([route,method,body],['/owner/v1/job?id='+requestId+'&projection=w2-admission','GET',null]);
+    const url=new URL(route,'http://fixture.invalid');
+    let reply;
+    const view=new Proxy({readW2Admission:store.readW2Admission.bind(store)},{get(current,key){
+      assert.equal(key,'readW2Admission','no artifact, result, status or notification operation is allowed');
+      return current[key];
+    }});
+    assert.equal(serveW2InboxProjection({store:view,requestId,operation:ownerOperation(url.pathname,method),
+      parameters:url.searchParams,owner:headers['x-owner-capability'],
+      res:{setHeader:(key,value)=>assert.deepEqual([key,value],['Cache-Control','no-store'])},
+      json:(_res,status,value)=>{assert.equal(status,200);reply=value;}}),true);
+    return reply;
+  };
+  assert.deepEqual((await readW2AdmissionViaOwner(responder,requestId,owner,consent)).w2_admission,
+    {state:'admitted',horizon});
+  await assert.rejects(readW2AdmissionViaOwner(responder,requestId,foreign,consent),/invalid owner capability/u);
+  await assert.rejects(readW2AdmissionViaOwner(responder,requestId,owner,null),/original saved W2 owner receipt/u);
+  const wrongConsent=parseW2SubmitConsent(requestId,{minimum:'2678400',shorter:'59'});
+  await assert.rejects(readW2AdmissionViaOwner(responder,requestId,owner,wrongConsent),/saved W2 consent/u);
+  await assert.rejects(readW2AdmissionViaOwner(async()=>({kind:'w2-owner-inbox',request_id:requestId}),
+    requestId,owner,consent),/exact W2 admission receipt/u);
+  assert.equal(reads,3,'no unauthorized fallback or replay');
+  assert.deepEqual(notices(),before);
+  assert.equal(store.db.prepare('SELECT count(*) n FROM owner_submit_commands').get().n,1);
+  assert.equal(store.db.prepare('SELECT count(*) n FROM w2_return_terminal').get().n,0);
 });
