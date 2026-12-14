@@ -106,7 +106,8 @@ export const TOOLS = [
     description: 'Record an accept or reject verdict for a job result as its requester, using the existing CLI checks.',
     inputSchema: { type: 'object', additionalProperties: false, required: ['request_id', 'verdict'], properties: {
       request_id: existingRequestId, verdict: { type: 'string', enum: ['accept', 'reject'] },
-      note: { type: 'string', description: 'Optional note explaining the verdict.' } } },
+      note: { type: 'string', description: 'Optional note explaining the verdict.' },
+      expected_result_digest: { type: 'string', pattern: '^[a-fA-F0-9]{64}$', description: 'Optional digest of the exact result you judged; the verdict is refused with result_changed if the current result differs.' } } },
     annotations: { title: 'Accept or reject a job result', readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false } },
   { name: 'dalan_correct', title: 'Correct an earlier job',
     description: 'Submit a new job to correct an earlier job you submitted. This cancels nothing; the earlier job’s result can no longer be accepted. Returns the new request_id and verdict.',
@@ -332,7 +333,7 @@ const asResult = ({ isError, value, message, allowOwnerExact=false, ownerHistory
 const pick = (value, keys) => Object.fromEntries(keys.filter(key => Object.hasOwn(value, key)).map(key => [key, value[key]]));
 const claimDurationProjection = value => pick(value, ['source', 'n', 'min_samples', 'p50_ms']);
 const sessionLengthProjection = value => pick(value, ['source', 'n', 'min_samples', 'window_days', 'p50_ms']);
-const recordProjection = record => ({ ...pick(record, ['worker', 'kind', 'window_days', 'n', 'accepted', 'check_passed']),
+const recordProjection = record => ({ ...pick(record, ['worker', 'kind', 'window_days', 'n', 'accepted', 'accepted_by_actor_kind', 'decisions_by_actor_kind', 'check_passed']),
   ...(record.claim_to_report ? { claim_to_report: claimDurationProjection(record.claim_to_report) } : {}),
   ...(record.could_not_check ? { could_not_check: {
     ...pick(record.could_not_check,['n','window_days','count','unclassified_worker_runs']),
@@ -453,7 +454,7 @@ const handlers = {
   dalan_tell: args => cliMutation('tell', [...messageWorkerFlags(args.worker),
     ...(args.request_id === undefined ? [] : ['--work', args.request_id]), messagingArg('message text', args.text)], args.request_id),
   dalan_untell: args => cliMutation('untell', [args.message_id, ...messageWorkerFlags(args.worker)]),
-  dalan_accept: args => ownerTransition(args.verdict, args.request_id, '--note', args.note),
+  dalan_accept: args => { if (args.note?.startsWith('-') || args.note?.includes('\u0000')) throw fail('note text must not start with a dash or contain NUL'); return cliMutation(args.verdict, [args.request_id, ...(args.note === undefined ? [] : ['--note', args.note]), '--actor-kind', 'agent', ...(args.expected_result_digest === undefined ? [] : ['--expected-result-digest', args.expected_result_digest])], args.request_id); },
   async dalan_wait(args,{signal}={}) {
     const seconds=requesterWaitSeconds(args.timeout_seconds);
     const run = await runCli(['wait', args.request_id, '--timeout', String(seconds)], { timeoutMs:requesterWaitChildMs(seconds),signal });
