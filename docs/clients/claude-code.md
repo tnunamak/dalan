@@ -1,0 +1,36 @@
+# Claude Code as the requester
+
+Claude Code gets every Dalan feature. It can delegate in the background and is told when the job finishes, and it can run the `dalan` CLI for the rest.
+
+## Connect
+
+Add Dalan's local MCP tools for every project:
+
+```sh
+claude mcp add --scope user dalan -- "$(command -v dalan)" mcp
+```
+
+This finds the Dalan service you installed; you set nothing else. For a `dalan try` bridge, add `--env DALAN_HOME=HOME_OF_THE_TRIAL` before `--`. Check it with `/mcp` in a Claude Code session.
+
+Optional: the Dalan plugin adds a `dalan:dalan` subagent and a skill that tells Claude when and how to delegate. It ships in the npm package. Try it for one session:
+
+```sh
+claude --plugin-dir "$(npm root -g)/@tnunamak/dalan/integrations/harnesses/claude"
+```
+
+See the [plugin notes](../../integrations/harnesses/claude/README.md).
+
+## Delegate and get the result
+
+Ask Claude in plain words, for example: "Use Dalan to have assistant review src/session.js for missed error paths, then show me its report."
+
+- **In the background (push).** On Claude Code 2.1.332 or newer, Claude uses `dalan_delegate`. The job appears in `/tasks`, and Claude starts a turn with the result when it finishes. Press `x` on the task to cancel it.
+- **In the foreground (wait).** Claude uses `dalan_submit`, then `dalan_wait` until the job stops, then `dalan_result`.
+
+When the worker asks a question, Claude shows it to you and sends your answer with `dalan_answer`. It should not invent an answer.
+
+## The rest, through the CLI
+
+Claude Code can run these in its shell: `dalan submit --tool FILE` ([host tools](../features/host-tools.md)), `dalan note` and `dalan tell` ([messages](../features/messaging.md)), `dalan apply` and `dalan materialize` ([pull requests](../features/publish-pr.md)).
+
+Full tool reference: [local MCP tools](../local-agent-mcp.md). All clients: [requester matrix](README.md).
