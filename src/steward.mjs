@@ -9,7 +9,9 @@ const HOUR_MS = 3600 * 1000;
 const STEWARD_JOB = /^steward-(?:fix|merge)-/;
 // The base branch moved and the change no longer fits it, or is already in it: nothing was pushed and the owner decides.
 // A refusal that cannot change; the others can change when the owner edits a grant or the policy.
-const TERMINAL_REASONS = new Set(['relationship_ended', 'patch_outside_scope', 'report_not_completed', 'check_failed']);
+const TERMINAL_REASONS = new Set(['relationship_ended', 'patch_outside_scope', 'report_not_completed', 'check_failed', 'check_receipt_absent']);
+// Final refusals only the owner can act on: the pass lists each job once, when it ends, and the bridge pages the owner with it.
+const OWNER_ALERT_REASONS = new Set(['check_receipt_absent', 'check_failed']);
 const MAX_PUBLISH_ERROR_ATTEMPTS = 5;
 const NO_EVIDENCE = 'no_failure_evidence';
 const MAX_NO_EVIDENCE_PASSES = 3;
@@ -51,7 +53,7 @@ export function fixBrief({ repo, pull, failures }) {
     'Failing checks and the lines of their logs that name the error:', '', failures].join('\n');
 }
 export async function runStewardPass({ policy, record, ops, now = () => new Date(), dryRun = false }) {
-  const actions = [], errors = [];
+  const actions = [], errors = [], refused = [];
   const counts = { published: 0, fix_submitted: 0, fix_applied: 0, decided: 0, needs_owner: 0, waiting: 0 };
   const act = (object, action, key, result, count) => { actions.push({ object, action, key, result }); if (count) counts[count]++; };
   const guard = async (object, work) => { try { await work(); } catch (error) { errors.push({ object, message: first(error?.message ?? error) }); } };
@@ -168,7 +170,11 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
       return;
     }
     const reason = result?.decision?.reason ?? result?.reason ?? 'not_published';
-    if (TERMINAL_REASONS.has(reason)) { record.settle(key, 'terminal', JSON.stringify({ reason })); act(id, 'publish', key, `refused: ${reason}`); return; }
+    if (TERMINAL_REASONS.has(reason)) {
+      record.settle(key, 'terminal', JSON.stringify({ reason })); act(id, 'publish', key, `refused: ${reason}`);
+      if (OWNER_ALERT_REASONS.has(reason)) { refused.push({ object: id, reason }); counts.needs_owner++; }
+      return;
+    }
     waitRetry(key, reason);
     act(id, 'publish', key, `waiting: ${reason}`, 'waiting');
   }
@@ -433,5 +439,5 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     act(jobId, 'decide', key, `applied (${note})`, 'decided');
   }
 
-  return { actions, errors, counts };
+  return { actions, errors, counts, refused };
 }

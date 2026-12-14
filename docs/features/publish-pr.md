@@ -64,9 +64,10 @@ The MCP tool `dalan_publish` takes `request_id`, `dir` (the absolute path of the
 | `attachment_standing_publication_forbidden` | The job came through an attachment, which cannot publish on a standing grant. Review it, then approve it or apply it. |
 | `attachment_lineage_unverified` | The attachment the job came through could not be verified. Apply the patch yourself with `dalan apply`. |
 | `patch_outside_scope` | The patch changes files outside what the job was allowed to change. It is kept, not pushed. Review it and use `dalan apply`. |
-| `report_not_completed` | The worker did not report a completed result. Read it with `dalan result REQUEST_ID`. |
+| `report_not_completed` | The worker did not report a completed result. This holds with `--approve` too: no owner rule publishes any other outcome. Read it with `dalan result REQUEST_ID`. |
+| `check_receipt_absent`, `check_failed` | No passed owner host check is recorded for this result, or it failed. See *Checks before publishing*. |
 
-The CLI prints the same meaning and fix after `Not published:`. These failures happen before anything is pushed, and each message names its fix:
+Every refusal before a write has the same three facts, also in `--json`: `outcome` is `refused_before_write`, `refusal` names the cause, and `patch_available` is `true` (apply it with `dalan apply`). The CLI prints the same meaning and fix after `Not published:`. These failures happen before anything is pushed, and each message names its fix:
 
 | Code | What to do |
 |---|---|
@@ -74,8 +75,13 @@ The CLI prints the same meaning and fix after `Not published:`. These failures h
 | `gh_not_signed_in` | Run `gh auth login`. |
 | `no_push_remote` | The clone has no single GitHub push URL for the job's repository. The message lists the remotes found. Run `git -C DIR remote set-url --push origin git@github.com:OWNER/REPO.git`, or `git -C DIR remote add origin ...` when there is no remote. An ssh alias such as `git@ALIAS:OWNER/REPO.git` is accepted when `ssh -G ALIAS` resolves to github.com. |
 | `push_remote_ambiguous` | More than one remote matches. Remove all but one. |
-| `forge_unsupported` | A remote points at a host other than github.com. Dalan publishes to GitHub only. Run `dalan apply REQUEST_ID --dir DIR` and push it yourself. |
+| `forge_unsupported` | A remote points at a host other than github.com (`refusal`: `unsupported_host`). Dalan publishes to GitHub only. Run `dalan apply REQUEST_ID --dir DIR` and push it yourself. |
+| `unsupported_fork` | The clone pushes to another owner's copy of the repository. Dalan publishes only to the repository the job was for, never to a fork. Apply the patch and push it to the fork yourself. |
+| `unsupported_object_format` | The repository uses SHA-256 object names. Dalan publishes SHA-1 repositories only. Apply the patch and push it yourself. |
+| `draft_not_allowed`, `draft_route_unfenced` | `--require-draft` was given and no draft can open: the grant has no `"draft": true`, or the route is not fenced. Publish the branch only with `--branch-only`. |
 | `git_identity_missing` | Run `git -C DIR config user.name "Your Name"` and `git -C DIR config user.email you@example.com`. |
+
+The commit itself is checked in the private index before the push. A patch that leaves the base unchanged ends as `no_change`, with no push and no pull request. A symlink, a submodule commit, an unusual file mode or a Git LFS pointer stays a patch, with `refusal` set to `unsupported_entry:symlink`, `unsupported_entry:gitlink`, `unsupported_entry:mode` or `unsupported_entry:lfs`.
 
 When a `git` or `gh` step fails after these checks, the error ends with the last 600 characters of its own message, with secrets removed.
 

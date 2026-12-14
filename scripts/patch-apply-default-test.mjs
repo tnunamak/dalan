@@ -147,7 +147,7 @@ function materializeFenceProbe(changes = [], initial = {}, gates = null) {
   const materialize = new Function(
     'readMaterializeGrant', 'materializeDecision', 'publicationBudget', 'MAX_MATERIALIZE_PATCH_BYTES',
     'fs', 'os', 'path', 'createHash', 'listPatchFiles', 'writableScope', 'materializePatch', 'publicationError',
-    'publicationVerificationLine', 'recordPublication', 'PUBLICATION_LOG', 'draftRouteQualified', 'publicationRouteQualified',
+    'publicationVerificationLine', 'recordPublication', 'PUBLICATION_LOG', 'draftRouteQualified', 'publicationRouteQualified', 'REFUSED_BEFORE_WRITE',
     source.slice(start, end).replace('export ', '') + '\nreturn materialize;',
   )(
     () => gates ? gates.policy : ({}),
@@ -168,7 +168,7 @@ function materializeFenceProbe(changes = [], initial = {}, gates = null) {
       return { pr_url: 'fixture-result-no-provider' };
     },
     (publicationCode, message) => Object.assign(new Error(message), { publicationCode }),
-    publicationVerificationLine, () => {}, 'materialize-audit.jsonl', () => true, () => ({qualified: true, fenced: true}),
+    publicationVerificationLine, () => {}, 'materialize-audit.jsonl', () => true, () => ({qualified: true, fenced: true}), 'refused_before_write',
   );
   let checks = 0;
   const run = ({dryRun, approve, standingOnly} = {}) => materialize({
@@ -420,6 +420,7 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
   let remoteReads = 0;
   const forgeCommands = [];
   const gitReply = (args, input, env, encoding) => {
+    if (args.includes('--show-object-format')) return row('sha1');
     commands.push(args);
     if (args.includes('rev-parse') && args.includes('--show-toplevel')) return row('/fixture/repo');
     if (args.includes('remote') && args.includes('get-url')) return row('https://github.com/fixture/repo');
@@ -485,7 +486,7 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
   const producer = new Function(
     'path', 'materializeRepo', 'spawnSync', 'process', 'ghEnv', 'gitEnv', 'fs', 'publicationError',
     'applyPatch', 'createHash', 'decodePatchPathOutput', 'artifactSecretRule', 'artifactSecretRuleEpoch',
-    'redactSinkText', 'shellWord', 'prerequisiteError', 'BASE_ADVANCE', 'movedBaseLine', 'randomBytes', 'encodePublicationRef', 'ghLoginCount',
+    'redactSinkText', 'shellWord', 'prerequisiteError', 'BASE_ADVANCE', 'movedBaseLine', 'randomBytes', 'encodePublicationRef', 'ghLoginCount', 'refusedBeforeWrite',
     source.slice(marker, end) + '\nreturn materializePatch;',
   )(
     path, /^[a-z]+\/[a-z]+$/u,
@@ -507,6 +508,7 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
     () => { commands.push(['old-working-tree-apply']); }, createHash, bytes => bytes.toString('utf8'), artifactSecretRule, artifactSecretRuleEpoch,
     text => text, text => text, (code, message) => Object.assign(new Error(code + ': ' + message), { local_code: code }),
     ['allow_same_ref', 'refuse'], () => '', () => Buffer.alloc(6), encodePublicationRef, ghLoginCount,
+    (error, refusal) => Object.assign(error, { outcome: 'refused_before_write', refusal, patch_available: true }),
   );
   const run = () => producer({
     dir: '/fixture/repo', temp: '/fixture/private', body, sha256: seal, baseSha: base, files,

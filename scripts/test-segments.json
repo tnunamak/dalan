@@ -715,5 +715,7 @@
   "node scripts/w1-pool-test.mjs",
   "node --test scripts/publication-route-record.test.mjs",
   "node scripts/w6a-boot-revoked-test.mjs",
-  "node --test scripts/w2-verification-gate-test.mjs"
+  "node --test scripts/w2-verification-gate-test.mjs",
+  "node scripts/publish-refusals-test.mjs",
+  "node scripts/publisher-custody-test.mjs"
 ]

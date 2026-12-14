@@ -187,6 +187,18 @@ async function dispatchDeadlineAlerts(store,status,send) {
   }
 }
 // The 180 s / 360 s pickup notices recorded by the due scan. One page per episode and stage; a retry reuses the key.
+// A job the steward ended because its owner checks are absent or failed. The pass lists it once, so it pages at once (no 30-minute
+// episode), one page per job for good: the alert_episodes row for steward_refused:<job> remembers that it was sent.
+async function stewardRefusedAlerts(store,steward,send) {
+  for(const {object:job,reason} of steward.refused??[]) {
+    const condition=`steward_refused:${job}`;
+    if(store.db.prepare('SELECT attention_sent_at FROM alert_episodes WHERE condition=?').get(condition)?.attention_sent_at)continue;
+    const why=reason==='check_failed'?'its owner host checks failed':'no passed owner host check is recorded for it';
+    const published=await send('Dalan attention',`steward_publication_refused: the steward will not publish job ${job}: ${why}. Run dalan get ${job}; turn on owner checks with dalan checks enable OWNER/REPO and submit the work again, or apply it yourself with dalan apply ${job} --dir DIR.`,
+      `alert:steward-refused:${job}`);
+    if(published)store.db.prepare('INSERT INTO alert_episodes(condition,active,started_at,last_change_at,attention_sent_at) VALUES(?,0,NULL,?,?) ON CONFLICT(condition) DO UPDATE SET attention_sent_at=excluded.attention_sent_at').run(condition,store.stamp(),store.stamp());
+  }
+}
 async function pickupNoticeAlerts(store,send) {
   for(const episode of store.deadlines.evidence.unsent()) {
     const published=await send('Dalan attention',`pickup_stall ${episode.stage}: request ${episode.request_id} has been eligible for pickup without a grant: ${episode.reason}. Inspect with dalan status --json.`,
@@ -256,7 +268,7 @@ async function checkAlertsNow(store,log,ownerAttention) {
   // Estimated limits are metrics: reaching one pages once and holds nothing.
   const over=store.overEstimate(limits);
   const denied=status.claim_denied??{count:0,request_ids:[]};
-  let steward;try {steward=stewardHealth({nowMs:store.nowMs()});} catch {steward={enabled:false,errors:[]};}
+  let steward;try {steward=stewardHealth({nowMs:store.nowMs()});} catch {steward={enabled:false,errors:[],refused:[]};}
   const stewardFix=`Check systemctl --user status ${steward.timer} and run dalan steward status.`;
   const firstError=steward.errors[0];
   const conditions={
@@ -294,6 +306,7 @@ async function checkAlertsNow(store,log,ownerAttention) {
       store.db.prepare('UPDATE alert_episodes SET active=0,started_at=NULL,last_change_at=?,attention_sent_at=NULL WHERE condition=?').run(now,name);
     }
   }
+  await stewardRefusedAlerts(store,steward,send);
   const denials=store.denialNotes();
   if(denials.matches.length) {
     const quote=redactNote(denials.matches[0]).slice(0,80), more=denials.matches.length>1?` (+${denials.matches.length-1} more)`:'';

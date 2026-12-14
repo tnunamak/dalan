@@ -176,6 +176,21 @@ test('steward_failing names the first error', async () => {
   } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
 });
 
+test('steward_publication_refused names the job the steward will not publish, at once and once', async () => {
+  const f = fixture({ steward: true });
+  try {
+    await withAlerts(f, async h => {
+      writePass(f, { finished_at: new Date(h.now() - MIN).toISOString(), ok: true, refused: [{ object: 'job-nocheck-1', reason: 'check_receipt_absent' }, { object: 'bad id', reason: 'check_failed' }] });
+      await h.tick();
+      await h.tick();
+      const alerts = h.stewardAlerts();
+      assert.equal(alerts.length, 1, 'it pages at once, and once');
+      assert.match(alerts[0].message, /^steward_publication_refused: the steward will not publish job job-nocheck-1: no passed owner host check is recorded for it\. Run dalan get job-nocheck-1/);
+      assert(!alerts[0].message.includes('and 1 more'), 'a malformed entry is dropped, not counted');
+    });
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
 test('the summary file is not trusted: a far-future time is stale, a missing ok is failing, errors are bounded', () => {
   const f = fixture({ steward: true });
   try {

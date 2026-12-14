@@ -10,8 +10,11 @@ import { fileURLToPath } from 'node:url';
 
 // Fail closed: when the launch asked for isolation, prove it inside the unit before the command starts. A hidden home is a
 // different filesystem from the owner's real home; network off leaves only the loopback interface.
-export function isolationFailure(expect, { statDev = file => fs.statSync(file).dev, interfaces = () => os.networkInterfaces() } = {}) {
+export function isolationFailure(expect, { statDev = file => fs.statSync(file).dev, interfaces = () => os.networkInterfaces(), env = process.env } = {}) {
   if (!expect) return null;
+  // The owner's publisher credentials never reach a lent command (v3:467). One that got through stops the run before it starts.
+  const leaked = (expect.unset ?? []).filter(key => Object.hasOwn(env, key));
+  if (leaked.length) return 'a publisher credential is still in the environment (' + leaked.join(', ') + ')';
   if (expect.isolation?.home === 'hidden') {
     let dev; try { dev = statDev(expect.home); } catch { dev = null; }
     if (dev === expect.home_dev) return 'the home directory is still visible';
@@ -33,7 +36,8 @@ function main() {
   const failure = isolationFailure(launch.expect);
   if (failure) {
     fs.writeSync(log, `dalan: isolation was requested but this computer did not apply it (${failure}); the command was not run. `
-      + 'On Linux this usually means unprivileged user namespaces are restricted for the user service manager.\n');
+      + (failure.startsWith('a publisher credential') ? 'The user service manager did not apply UnsetEnvironment.\n'
+        : 'On Linux this usually means unprivileged user namespaces are restricted for the user service manager.\n'));
     writeExit({ code: 126, signal: null, isolation_unavailable: true }); process.exit(0);
   }
   let child;

@@ -217,7 +217,7 @@ test('a refusal that can change is retried when a file changes or after an hour;
   assert.equal(w.calls.materialize.length, 3);
   assert.equal(w.record.get('publish:job-grant-1').state, 'done');
 
-  for (const [reason, terminal] of [['relationship_ended', true], ['patch_outside_scope', true], ['report_not_completed', true], ['no_work_grant', false], ['per_pr_approval_required', false]]) {
+  for (const [reason, terminal] of [['relationship_ended', true], ['patch_outside_scope', true], ['report_not_completed', true], ['check_receipt_absent', true], ['check_failed', true], ['no_work_grant', false], ['per_pr_approval_required', false]]) {
     const v = world({ repos: { [REPO]: repoEntry() } });
     v.addJob(finishedJob(`job-${reason}`));
     v.materializeImpl = async () => ({ published: false, decision: { reason } });
@@ -228,6 +228,12 @@ test('a refusal that can change is retried when a file changes or after an hour;
     await v.pass();
     assert.equal(v.calls.materialize.length, terminal ? 1 : 2, reason);
   }
+  // A job refused for its owner checks is listed once, in the pass that ended it, so the bridge pages the owner naming it.
+  const u = world({ repos: { [REPO]: repoEntry() } });
+  u.addJob(finishedJob('job-nocheck-1'));
+  u.materializeImpl = async () => ({ published: false, decision: { reason: 'check_receipt_absent' } });
+  assert.deepEqual((await u.pass()).refused, [{ object: 'job-nocheck-1', reason: 'check_receipt_absent' }]);
+  assert.deepEqual((await u.pass()).refused, [], 'listed once, not every pass');
 });
 
 test('errors retry, up to a cap, and a patch that cannot be published ends at once', async () => {

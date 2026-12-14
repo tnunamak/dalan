@@ -1379,15 +1379,16 @@ async function main() {
     }
     case 'materialize': {
       const id=args[0], flags=args.slice(1), parsed=new Map();
-      const usage='usage: dalan materialize ID [--dir PATH] [--base BRANCH] [--approve | --standing-only] [--dry-run] [--json]';
+      const usage='usage: dalan materialize ID [--dir PATH] [--base BRANCH] [--approve | --standing-only] [--require-draft | --branch-only] [--dry-run] [--json]';
       for(let i=0;i<flags.length;i++) {
         const flag=flags[i];
-        if(!['--dir','--base','--approve','--standing-only','--dry-run','--json'].includes(flag) || parsed.has(flag)) throw new Error(usage);
+        if(!['--dir','--base','--approve','--standing-only','--require-draft','--branch-only','--dry-run','--json'].includes(flag) || parsed.has(flag)) throw new Error(usage);
         const value=['--dir','--base'].includes(flag) ? flags[++i] : true;
         if(!value || (['--dir','--base'].includes(flag) && value.startsWith('--'))) throw new Error(usage);
         parsed.set(flag,value);
       }
-      if(!/^[-\w]{8,128}$/.test(id??'') || (parsed.has('--dry-run') || parsed.has('--standing-only')) && parsed.has('--approve')) throw new Error(usage);
+      if(!/^[-\w]{8,128}$/.test(id??'') || (parsed.has('--dry-run') || parsed.has('--standing-only')) && parsed.has('--approve') ||
+         parsed.has('--require-draft') && parsed.has('--branch-only')) throw new Error(usage);
       readMaterializeGrant(defaultPath(home,'.config/dot-bridge/materialize.json'));
       // The owner's per-repository choice for a base that moved lives in steward.json; an invalid file stops here, naming its fix.
       const {loadStewardPolicy}=await import('../src/steward-policy.mjs'), {baseAdvanceOf,stewardPolicyFile}=await import('../src/steward-cli.mjs');
@@ -1396,17 +1397,22 @@ async function main() {
       result=await materialize({id, got:await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,headers), grantFile:defaultPath(home,'.config/dot-bridge/materialize.json'),
         dir:path.resolve(parsed.get('--dir')||process.cwd()), dryRun:parsed.has('--dry-run'), approve:parsed.has('--approve'),
         standingOnly:parsed.has('--standing-only'), fetchBase:parsed.has('--standing-only'), prBase:parsed.get('--base')??null,
-        baseAdvanceFor,
+        baseAdvanceFor, requireDraft:parsed.has('--require-draft'), branchOnly:parsed.has('--branch-only'),
         recheck:()=>request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,headers),
         download:async art=>{
           const temp=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-download-')), file=path.join(temp,'patch.diff');
           try { await download(art.artifact_id,file,headers); return fs.readFileSync(file); }
           finally { fs.rmSync(temp,{recursive:true,force:true}); }
         }});
-      delete result.published; if(!result.pr_url) delete result.branch; delete result.reason;
+      // A refusal names its own reason (for example check_failed); a publication without a draft still names its branch.
+      const published=result.published, refused=!published&&result.reason&&result.reason!==result.decision.reason?result.reason:null;
+      delete result.published; if(!result.pr_url&&!published) delete result.branch; if(!refused) delete result.reason;
       if(!json) {
-        const help=publicationReasonHelp(result.decision.reason,id,parsed.get('--dir')||'DIR');
-        const message=result.pr_url ? 'Draft pull request: '+result.pr_url : (parsed.has('--dry-run')?'Dry run only: ':'Not published: ')+result.decision.reason+(result.decision.branch ? '; branch '+result.decision.branch : '')+(help?' ('+help+')':'');
+        const reason=refused??result.decision.reason;
+        const help=publicationReasonHelp(reason,id,parsed.get('--dir')||'DIR');
+        const message=result.pr_url ? 'Draft pull request: '+result.pr_url
+          : published ? 'Branch published, no pull request: '+result.branch+(result.draft_refused||result.decision.draft_refused?' ('+(result.draft_refused??result.decision.draft_refused)+')':'')+(result.stale?' (stale: base advanced, archive only)':'')
+          : (parsed.has('--dry-run')?'Dry run only: ':'Not published: ')+reason+(result.decision.branch ? '; branch '+result.decision.branch : '')+(help?' ('+help+')':'');
         result=[result.repo+' at '+result.base_sha, message, ...result.files.map(file=>'  '+file)].join('\n');
         plainOutput=true;
       }

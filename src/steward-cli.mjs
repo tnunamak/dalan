@@ -94,7 +94,7 @@ export async function stewardCommand(args, deps, seams = {}) {
   try {
     const pass = await runStewardPass({ policy, record, ops, dryRun: preview });
     const ok = pass.errors.length === 0;
-    if (!preview) writeLastPass(dir, { started_at: started.toISOString(), finished_at: new Date().toISOString(), version, policy_sha256: policy.policy_sha256, ok, counts: pass.counts, errors: pass.errors });
+    if (!preview) writeLastPass(dir, { started_at: started.toISOString(), finished_at: new Date().toISOString(), version, policy_sha256: policy.policy_sha256, ok, counts: pass.counts, errors: pass.errors, refused: pass.refused ?? [] });
     const exitCode = ok ? 0 : sub === 'check' ? 2 : 1;
     if (json) return { result: { ok, dry_run: preview, policy_sha256: policy.policy_sha256, ...pass }, plain: false, exitCode };
     const lines = [...describe(pass), ...pass.errors.map(error => `error  ${error.object}  ${error.message}`),
