@@ -207,17 +207,18 @@
     }
   ],
   "reviewer_verdict": {
-    "reviewer": "unknown",
-    "head_sha": "unknown",
-    "p1_count": null
+    "reviewer": "independent batch reviews 2 and 3 (paid review agents on the owner account)",
+    "review_id": "v3all-batch-review cefc960..5edebf0 and 5edebf0..59b524c",
+    "head_sha": "59b524c992060656848e44419b97fdc30ecd7052",
+    "p1_count": 0
   },
   "serving_identity": {
-    "version": "unknown",
-    "release_id": "unknown",
-    "commit": "unknown"
+    "version": "0.9.80",
+    "release_id": "v0.9.80",
+    "commit": "4a751e5bda1bc29bc4ebc9a22bd05f315d4f990c"
   },
   "rollback_proof": {
-    "status": "unknown",
+    "status": "not_observed",
     "evidence": "",
     "issuer": null
   },

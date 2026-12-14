@@ -2,7 +2,7 @@
 
 This file lists user-visible changes, newest first. Check the section for your target release before you upgrade.
 
-## Unreleased
+## 0.9.80
 
 Going back to an earlier version is now guarded. The copy Dalan saves before an upgrade is encrypted to your own key, and a restore refuses any copy that is stale, unrecorded, from a different issuer, or older than work you have done since.
 
@@ -14,14 +14,13 @@ Going back to an earlier version is now guarded. The copy Dalan saves before an 
 - A job that ended with no patch can have one corrected replacement (a `revises` link to it). A second replacement is refused as `replacement_already_linked`, and a replacement of an ended job that carries a patch is refused as `replacement_prior_has_patch`; nothing is queued. A correction of a job that is still queued or running is not limited: the target design allows the one linked replacement only "for an actual terminal no-patch outcome", and correcting a job before it ends is its separate changed-intent case (T6).
 - `adaptive_lanes` in `limits.json` is retired: a bridge whose settings set it to `true` for any worker refuses to start and says to remove it or use `worker_max_claims`. A worker's job limit is now only the limit you set, never one Dalan learned from stalled jobs. `effective_lanes`, `ceiling` and `last_adjustment` leave `dalan status --json`, and the `lane_adjust` log line is gone.
 
-## 0.9.80
 
 Agents that hand work to Dalan through its MCP tools get a fair-use allowance, results show what kind of evidence their checks produced, and finished results are kept for at least 30 days.
 
 - Requester allowance: an agent requester that submits through the MCP tools without the owner key may have 1 live text job and start 3 per 10 minutes. Past that, it gets a typed refusal that says when to retry. Owners set `requester_allowance` in limits.json to `{"max_live": N, "max_per_window": N, "window_minutes": N}`, or to `"off"` (#984).
 - `dalan get` shows the evidence class for each check: `attested_exit` (the check's exit code), `observed_cases` (test cases seen), or `none` (#984).
 - A finished result records a 30-day retention floor, and `dalan get` shows the date it is kept until (#984).
-- The bridge database stays at schema 83.
+- The bridge database moves to schema 84 on first start, which took about 3 minutes on a 1.6 GB database in rehearsal. Earlier versions cannot open it: to go back, restore the pre-upgrade copy with `dalan restore`.
 
 ## 0.9.79
 
