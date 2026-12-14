@@ -746,3 +746,50 @@ test('BatchPreparationSkipsLocallyClosedOriginalSlotsWithoutReplacingThem',async
     assert.deepEqual(replayed.claims.map(row=>row.claim_id),acquired.claims.map(row=>row.claim_id));
   });
 });
+
+// A requester hold is a queued job a waiting caller submitted (reserve_hold=1). The worker's lane for it is set aside by the
+// caller reserve. It is not an admission reservation (the 15 s reserved lane) and not a successor handoff.
+function requesterHoldFixture(t,{maxUnstartedClaims=6}={}) {
+  const store=new Store(':memory:',{now:()=>start,capacity:2,limits:{leaseMs:3600000,laneCapacity:2,maxUnstartedClaims}});
+  store.limits={...store.limits,workerCallerReserve:{[worker]:1}};
+  t.after(()=>store.db.close());
+  const payload=id=>({schema_version:1,request_id:id,brief:'Requester hold fixture.',inputs:[],expected_output:'Result',execution_scope:'read-only'});
+  const put=id=>store.submit(payload(id),{mode:'none'},null,'owner');
+  const putWaiting=id=>{const a=payload(id);return store.submit(a,{mode:'none'},null,'owner',false,null,'normal',null,a,null,undefined,null,'host',
+    null,null,null,null,null,null,null,null,null,null,true);};
+  const claim=take(store);
+  const startedClaim=id=>{
+    const held=claim(id,'run-'+id,'queued');
+    assert.equal(store.recordSuccessfulClaimWork(id,held.claim_id,subject,worker),true);
+    return held;
+  };
+  const holdRow=id=>({...store.db.prepare('SELECT reserve_hold,status FROM assignments WHERE request_id=?').get(id)});
+  return {store,put,putWaiting,claim,startedClaim,holdRow};
+}
+
+test('A-42 HeldRequesterSlotIsGrantedBeforeFillerAndIsNotASuccessorTransfer',async t=>{
+  const {store,put,putWaiting,claim,startedClaim,holdRow}=requesterHoldFixture(t);
+  const busy=startedClaim((put('held_busy_one'),'held_busy_one'));
+  startedClaim((put('held_busy_two'),'held_busy_two'));
+  put('held_filler');putWaiting('held_requester');
+  assert.equal(holdRow('held_requester').reserve_hold,1);
+  assert.equal(holdRow('held_filler').reserve_hold,0);
+  store.finish('held_busy_one',busy.claim_id,'completed','done','done',subject,null,worker);
+  // One lane is free and the caller reserve holds it for the waiting requester, not for the older filler.
+  assert.equal(store.activeCallerReserve(worker),1);
+  const batch={...options,next:2,available:2,acquisitionId:'held-slot'};
+  const got=await store.claimBatch(batch,claim);
+  assert.deepEqual(got.claims.map(x=>x.request_id),['held_requester']);
+  assert.deepEqual(got.acquisition_receipt.slots,[
+    {slot:0,request_id:'held_requester',status:'granted',claim_id:got.claims[0].claim_id,epoch:got.claims[0].epoch,lease_expires_at:store.get('held_requester').claim.lease_expires_at},
+    noGrant(1,'no_eligible_work')]);
+  assert.equal(store.get('held_filler').status,'queued','the filler gets no lane the requester holds');
+  // Separate from successor transfer: no reserved-lane row and no handoff acquisition granted it.
+  assert.equal(store.db.prepare('SELECT count(*) n FROM admission_reservations').get().n,0);
+  assert.equal(store.db.prepare('SELECT acquisition_id FROM claims WHERE request_id=?').get('held_requester').acquisition_id.startsWith('handoff-'),false);
+  assert.equal(store.db.prepare('SELECT count(*) n FROM pending_handoff_starts').get().n,0);
+  // The sealed plan does not top up: the exact replay returns the same receipt and the filler stays queued.
+  const replay=await store.claimBatch(batch,impossible);
+  assert.deepEqual(replay.acquisition_receipt,got.acquisition_receipt);
+  assert.equal(store.get('held_filler').status,'queued');
+});
