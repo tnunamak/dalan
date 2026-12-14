@@ -204,6 +204,12 @@ try {
           'only next_action may give an additional claim instruction: '+guidance);
       }
     }
+    function assertStartupLimited(reply,held) {
+      assertBatchInstruction(reply,held,{expectsWork:false});
+      assert.equal(reply.dispatch_reason,'unstarted_claim_limit');
+      assert.equal(reply.claimable_lanes,0);
+      assert.ok(reply.free_lanes>0&&reply.ready_queued>0,'startup credit is not the worker-wide lane ceiling');
+    }
     const one=parse(await rpc('claim',{request_id:occupied[0],claimant:'batch-worker'}));
     const two=parse(await rpc('claim',{request_id:occupied[1],claimant:'batch-worker'}));
     assert.equal(one.assignment.request_id,occupied[0]);
@@ -215,7 +221,8 @@ try {
     assert.equal(Object.hasOwn(one,'claims'),false);
     assert.ok(two.claim_id);
     assertBatchInstruction(one,1);
-    assertBatchInstruction(two,2);
+    assertStartupLimited(two,2);
+    recordFixtureWork(one);
     const inboxText='Historical pickup instructions. '.repeat(8).trim();
     const inboxIds=[];
     for(let i=0;i<49;i++) {
@@ -262,6 +269,7 @@ try {
     assert.equal(zero.recommended_claims,0);
     assert.equal(zero.demand_source,'worker_declared');
     assert.equal((await decision()).recommended_claims,0);
+    recordFixtureWork(two);
     const four=parse(await rpc('list_pending',{free_slots:4}));
     assert.equal(four.recommended_claims,2,'broker admission still bounds worker demand');
     assert.equal(four.claim_offer.declared_worker_free_slots,4);
@@ -289,7 +297,6 @@ try {
     assert.equal(inconsistent.structuredContent.claim_state,'queued_no_grant');
     assert.equal(inconsistent.structuredContent.retry,'resolve_refusal_before_retry');
     assert.match(inconsistent.content[1].text,/The job is still queued/);
-    recordFixtureWork(two);
     const args={next:8,claimant:'batch-worker',acquisition_id:'fixture-batch',heartbeat_ms:10000,run_timeout_ms:40000};
     const batch=parse(await rpc('claim',args));
     assert.deepEqual(batch.claims.map(x=>x.assignment.request_id),readyIds.slice(0,2),'only two fresh unstarted grants despite three physical lanes');
@@ -315,7 +322,7 @@ try {
     assert.match(changedTiming.content[0].text,/parameters changed/);
     assert.equal(changedTiming.structuredContent.claim_state,'unknown');
     assert.match(changedTiming.content[1].text,/Reconcile the original call/);
-    assertBatchInstruction(batch,3);
+    assertStartupLimited(batch,3);
     const again=parse(await rpc('claim',args));
     assert.deepEqual(again.claims.map(x=>x.claim_id),batch.claims.map(x=>x.claim_id));
     assert.equal(again.retry,true,'a retry is marked as one');

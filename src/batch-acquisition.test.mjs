@@ -471,7 +471,8 @@ function freshPrepFixture(t,ids,limits={}) {
 
 test('WorkerCeilingRetainsUnverifiedHostCharge',async t=>{
   const ids=['worker_host_charge_held','worker_host_charge_ready'];
-  const {store,grant,at}=freshPrepFixture(t,ids,{workerMaxClaims:{dot:1,muse:1}});
+  const peerWorker='fixture-other-worker';
+  const {store,grant,at}=freshPrepFixture(t,ids,{workerMaxClaims:{[worker]:1,[peerWorker]:1}});
   const held=grant(ids[0],'host-charge-first',null);
   const add=store.db.prepare(`INSERT INTO check_jobs
     (id,request_id,claim_id,check_id,diff_sha256,status,started_at,stop_verified)
@@ -479,7 +480,7 @@ test('WorkerCeilingRetainsUnverifiedHostCharge',async t=>{
   add.run('fixture-host-completed',ids[0],held.claim_id,'fixture','a'.repeat(64),'completed',new Date(start).toISOString(),0);
   add.run('fixture-host-running',ids[0],held.claim_id,'fixture','b'.repeat(64),'running',new Date(start).toISOString(),1);
   assert.equal(store.freeLanes(subject,worker,8,8),0);
-  assert.equal(store.freeLanes('fixture-muse-subject','muse',8,8),1,'host charge must use the held worker, not the fleet');
+  assert.equal(store.freeLanes('fixture-peer-subject',peerWorker,8,8),1,'host charge must use the held worker, not the fleet');
 
   at(options.leaseMs+1_000);
   assert.equal(store.liveWorkerClaims(worker),0,'an elapsed lease is not a live claim');
@@ -504,7 +505,7 @@ test('WorkerCeilingRetainsUnverifiedHostCharge',async t=>{
 
 test('WorkerCeilingDoesNotDoubleCountOneLiveClaimAndItsChecks',t=>{
   const ids=['worker_host_one_charge','worker_host_other_charge'];
-  const {store,grant}=freshPrepFixture(t,ids,{workerMaxClaims:{dot:2}});
+  const {store,grant}=freshPrepFixture(t,ids,{workerMaxClaims:{[worker]:2}});
   const held=grant(ids[0],'host-one-charge',null);
   const add=store.db.prepare(`INSERT INTO check_jobs
     (id,request_id,claim_id,check_id,diff_sha256,status,started_at,stop_verified)
