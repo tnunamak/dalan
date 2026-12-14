@@ -7,6 +7,8 @@ import { createHash, randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { isIP } from 'node:net';
 import { defaultPath } from './paths.mjs';
+import { matchesStoredServiceHome, serviceHomeDirectoryDigest } from './service-home-binding.mjs';
+import { installPlanBindingMatches, installPlanFields, serviceInstallPlanDigest } from './service-plan-binding.mjs';
 import { adminSocketPath } from './admin-socket.mjs';
 import { redactSinkText } from './redaction.mjs';
 import { initAsFiles, writeAtomic } from './as-files.mjs';
@@ -20,10 +22,11 @@ import { readRouteSetting } from './route-setting.mjs';
 import { acquirePrivateLock } from './service-update-lock.mjs';
 import { autoUpdateUnits, setAutoUpdate } from './service-auto-update.mjs';
 import { serviceHomeFor, readDefaultHome, recordDefaultHome, forgetDefaultHome, DEFAULT_SERVICE_HOME } from './default-home.mjs';
-import { launchdLabels, launchAgentsDir, servicePlist, updatePlist, preflightAgentFile, writeAgentFile, loadAgent, unloadAgent, removeAgents, lintPlist, isLoaded } from './service-launchd.mjs';
+import { launchdLabels, launchAgentsDir, servicePlist, updatePlist, preflightAgentFile, preflightAgentPreview, writeAgentFile, writeAgentPreviewFile, loadAgent, unloadAgent, removeAgents, lintPlist, isLoaded } from './service-launchd.mjs';
 
 const REPO = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 const SAFE_PATH = /^[A-Za-z0-9_@+=:,./-]+$/;
+const DEFAULT_INSTALL_PORT = 8789;
 const fail = message => { throw new Error(message); };
 
 function parseOrigin(value) {
@@ -246,7 +249,7 @@ const WORKSPACE_RUNTIME_DIRS = new Set(['artifacts', 'caches', 'host-receipts', 
 const WORKSPACE_RUNTIME_FILES = new Map([['github-askpass', 0o700]]);
 
 function installReceipt(home, configDir, o, workers) {
-  return { schema_version: 1, home, origin: o.origin, port: o.port, target: o.target.value, enable_workspace: !!o.enableWorkspace, enable_t3: !!o.enableT3,
+  return { schema_version: 1, install_phase: 'prepared', home, origin: o.origin, port: o.port, target: o.target.value, enable_workspace: !!o.enableWorkspace, enable_t3: !!o.enableT3,
     unit: unitName(home), workers: [...workers].sort(), created_at: new Date().toISOString() };
 }
 
@@ -304,13 +307,18 @@ function checkHomeScope(home, configDir, o, workers) {
   if (hasReceipt) {
     const existing = readReceipt(home, receiptFile);
     if (!existing) fail(`service receipt changed during install preflight: ${receiptFile}`);
+    const homeBinding = serviceHomeDirectoryDigest(home, configDir);
+    if (!homeBinding || !matchesStoredServiceHome(existing, homeBinding)) {
+      fail('this is no longer the inspected service home; refusing to change its install record');
+    }
+    if (!installPlanBindingMatches(existing)) fail('the service receipt no longer matches the inspected install plan; refusing to change it');
     const wanted = installReceipt(home, configDir, o, workers);
-    for (const field of ['schema_version', 'home', 'origin', 'port', 'target', 'enable_workspace', 'enable_t3', 'unit', 'workers']) {
+    for (const field of installPlanFields) {
       if (JSON.stringify(existing[field]) !== JSON.stringify(wanted[field])) fail(`${receiptFile} belongs to a different service configuration (${field}); refusing to change it`);
     }
     if (rootEntries.includes('.tmp')) validateWorkspaceRuntime(home);
     if (rootEntries.includes('.local')) assertRealDirectoryPath(defaultPath(home, '.local/share/dot-bridge'));
-    return { receiptFile, hasReceipt, receipt: existing };
+    return { receiptFile, hasReceipt, receipt: existing, homeBinding };
   }
   if (rootEntries.includes('.local') || rootEntries.includes('.tmp') || rootEntries.includes('resource-url')) fail(`${home} already contains bridge data; use a fresh home or one created by dalan service migrate-workers`);
   // A crash between staging and publishing a receipt leaves service-install.json.<hex>.tmp; it is ours and never adopted.
@@ -389,6 +397,34 @@ function writeUnits(dir, files) {
       if (error.code !== 'EEXIST') throw error;
       if (!fs.lstatSync(file).isFile() || fs.readFileSync(file, 'utf8') !== text) fail(`${file} already exists with different contents; refusing to replace it`);
     }
+  }
+}
+
+function writeUnitPreview(dir, files) {
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const hasExactUnit = (file, text) => {
+    const info = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (!info) return false;
+    if (!info.isFile() || fs.readFileSync(file, 'utf8') !== text) {
+      fail(`${file} already exists with different contents; refusing to replace it`);
+    }
+    return true;
+  };
+  const missing = Object.entries(files).filter(([name, text]) => !hasExactUnit(path.join(dir, name), text));
+  if (!missing.length) return;
+  const staging = fs.mkdtempSync(path.join(dir, '.dalan-unit-preview-'));
+  try {
+    // Do not expose any new unit name until every absent unit has been written in full.
+    for (const [name, text] of missing) fs.writeFileSync(path.join(staging, name), text, { mode: 0o644, flag: 'wx' });
+    for (const [name, text] of missing) {
+      const file = path.join(dir, name);
+      try { fs.linkSync(path.join(staging, name), file); }
+      catch (error) {
+        if (error.code !== 'EEXIST' || !hasExactUnit(file, text)) throw error;
+      }
+    }
+  } finally {
+    fs.rmSync(staging, { recursive: true, force: true });
   }
 }
 
@@ -474,12 +510,12 @@ async function installServiceLocked(o, seams) {
   assertRealDirectoryPath(path.dirname(o.home), { owner: true });
   assertRealDirectoryPath(o.home, { owner: true });
   // A public route is allocated after the preflight checks pass. Later writes or startup can still fail.
-  const saved = o.auto && o.route === undefined ? readRouteSetting(env) : null;
-  const gozarHome = saved?.gozarHome ?? gozarHomeFor(env);
+  const saved = !o.writeUnitsOnly && o.auto && o.route === undefined ? readRouteSetting(env) : null;
+  const gozarHome = o.writeUnitsOnly ? null : (saved?.gozarHome ?? gozarHomeFor(env));
   const external = !o.auto;
-  const pendingPath = pendingInstallPath(env, o.home);
+  const pendingPath = o.writeUnitsOnly ? null : pendingInstallPath(env, o.home);
   const persisted = o.auto ? readReceipt(o.home) : null;
-  let pending = readPendingInstall(pendingPath);
+  let pending = pendingPath === null ? null : readPendingInstall(pendingPath);
   let gozar, allocated, allocate = false;
   if (o.auto) {
     // The one-command install: reuse the port and address a previous run recorded, or pick a free port now and ask Gozar for
@@ -487,9 +523,12 @@ async function installServiceLocked(o, seams) {
     const prior = persisted;
     if (prior?.origin && prior.port) o = { ...o, origin: prior.origin, port: prior.port, target: parseTarget(prior.target) };
     else {
-      const port = pending?.port ?? await (seams.freePort ?? firstFreePort)(8789);
+      // Offline preparation proposes the ordinary default without binding a
+      // socket. Only a real install looks for an available port or route.
+      const port = o.writeUnitsOnly ? DEFAULT_INSTALL_PORT
+        : pending?.port ?? await (seams.freePort ?? firstFreePort)(DEFAULT_INSTALL_PORT);
       o = { ...o, origin: null, port, target: parseTarget(`127.0.0.1:${port}`) };
-      allocate = true;
+      allocate = !o.writeUnitsOnly;
     }
   }
   const target = parseTarget(typeof o.target === 'string' ? o.target : `${o.target?.host}:${o.target?.port}`);
@@ -528,7 +567,11 @@ async function installServiceLocked(o, seams) {
   }
   for (const [filename, text] of Object.entries(files)) {
     const file = path.join(unitDir, filename);
-    if (mac) { preflightAgentFile(file, text); continue; }
+    if (mac) {
+      if (o.writeUnitsOnly) preflightAgentPreview(file, text);
+      else preflightAgentFile(file, text);
+      continue;
+    }
     if (fs.existsSync(file) && (!fs.lstatSync(file).isFile() || fs.readFileSync(file, 'utf8') !== text)) {
       const actual = fs.lstatSync(file).isFile() ? fs.readFileSync(file, 'utf8') : '';
       const oldRepo = actual.match(/^WorkingDirectory=(.+)$/m)?.[1];
@@ -546,8 +589,10 @@ async function installServiceLocked(o, seams) {
   if (updateNeedsReplace) isLoaded(labels.update, seams.launchd);
   if (o.writeUnitsOnly) {
     if (replaceLegacyUnit) fail('rerun without --write-units-only to enroll an existing service for updates');
-    if (mac) for (const [filename, text] of Object.entries(files)) writeAgentFile(path.join(unitDir, filename), text); else writeUnits(unitDir, files);
-    return { schema_version: 1, home: o.home, unit: mac ? labels.service : `${name}.service`, units: Object.keys(files), target: o.target.value, started: false, route: null };
+    if (mac) {
+      for (const [filename, text] of Object.entries(files)) writeAgentPreviewFile(path.join(unitDir, filename), text);
+    } else writeUnitPreview(unitDir, files);
+    return { schema_version: 1, home: o.home, unit: mac ? labels.service : `${name}.service`, units: Object.keys(files), target: o.target.value, started: false, route: null, port_checked: false };
   }
   gozar = seams.gozar ?? await resolveGozar({ env, home: previous?.gozar_home ?? pending?.home ?? gozarHome, custody: previous?.route_custody });
   assertGozarStatePath({ ...env, GOZAR_HOME: previous?.gozar_home ?? pending?.home ?? gozarHome });
@@ -591,12 +636,36 @@ async function installServiceLocked(o, seams) {
     o = { ...o, origin: parseOrigin(view.origin) };
     allocated = view.handle;
   }
+  const prepared = installReceipt(o.home, configDir, o, profile.workers);
+  const planDigest = serviceInstallPlanDigest(prepared);
+  if (!planDigest) fail('could not bind the inspected service install plan');
   fs.mkdirSync(configDir, { recursive: true, mode: 0o700 });
-  if (!homeScope.hasReceipt) writeServiceReceipt(receiptFile, `${JSON.stringify({ ...installReceipt(o.home, configDir, o, profile.workers), repo, node, unit_dir: unitDir, auto_update: autoUpdate, platform, route: o.route ?? saved?.routeName ?? null, gozar_home: routeHome, route_custody: custody, ...(allocated ? { route_handle: allocated } : {}) }, null, 2)}\n`, true);
+  const homeBinding = serviceHomeDirectoryDigest(o.home, configDir);
+  const changedHome = () => fail('this is no longer the inspected service home; refusing to confirm setup');
+  if (!homeBinding || (homeScope.homeBinding !== undefined && homeScope.homeBinding !== homeBinding)) changedHome();
+  let requireRecordedHome = previous?.install_home_sha256 !== undefined;
+  let requireRecordedPlan = previous?.install_plan_sha256 !== undefined;
+  const checkedReceipt = () => {
+    if (serviceHomeDirectoryDigest(o.home, configDir) !== homeBinding) changedHome();
+    const row = readReceipt(o.home, receiptFile);
+    if (row && (!matchesStoredServiceHome(row, homeBinding) ||
+        (requireRecordedHome && row.install_home_sha256 !== homeBinding))) changedHome();
+    if (!row || !installPlanBindingMatches(row) || serviceInstallPlanDigest(row) !== planDigest ||
+      (requireRecordedPlan && row.install_plan_sha256 !== planDigest)) {
+      fail('the service receipt no longer matches the inspected install plan; refusing to confirm setup');
+    }
+    return row;
+  };
+  if (!homeScope.hasReceipt) {
+    writeServiceReceipt(receiptFile, `${JSON.stringify({ ...prepared, install_home_sha256: homeBinding, install_plan_sha256: planDigest, repo, node, unit_dir: unitDir, auto_update: autoUpdate, platform, route: o.route ?? saved?.routeName ?? null, gozar_home: routeHome, route_custody: custody, ...(allocated ? { route_handle: allocated } : {}) }, null, 2)}\n`, true);
+    requireRecordedPlan = requireRecordedHome = true;
+  }
   if (!hasCurrent) fs.symlinkSync(repo, current);
   const homeFiles = prepareHome(o, profile);
   if (needsEnrollmentRestart) {
-    writeServiceReceipt(receiptFile, `${JSON.stringify({ ...previous, repo: previous.repo ?? repo, node, unit_dir: unitDir, auto_update: autoUpdate, enrollment_pending: true }, null, 2)}\n`);
+    const prior = checkedReceipt();
+    writeServiceReceipt(receiptFile, `${JSON.stringify({ ...prior, repo: prior.repo ?? repo, node, unit_dir: unitDir, auto_update: autoUpdate, install_home_sha256: homeBinding, install_plan_sha256: planDigest, install_phase: 'prepared', enrollment_pending: true }, null, 2)}\n`);
+    requireRecordedPlan = requireRecordedHome = true;
   }
   if (replaceLegacyUnit) {
     const file = path.join(unitDir, `${name}.service`), mode = fs.statSync(file).mode & 0o777;
@@ -621,6 +690,7 @@ async function installServiceLocked(o, seams) {
   const dataDir = defaultPath(o.home, '.local/share/dot-bridge');
   const ready = await (seams.waitForSocket ?? socketIsReady)(adminSocketPath(dataDir), seams.socketTimeoutMs ?? 30000);
   if (!ready) fail(`Dalan did not start on its admin socket; the service and home remain for inspection: ${mac ? `tail ${path.join(o.home, 'logs', 'bridge.err.log')}` : `systemctl --user status ${name}.service`}`);
+  checkedReceipt();
   let routeReply;
   const existingHandle = allocated ?? previous?.route_handle;
   try {
@@ -631,7 +701,7 @@ async function installServiceLocked(o, seams) {
     fs.rmSync(homeFiles.resourceFile, { force: true });
     throw error;
   }
-  const done = JSON.parse(fs.readFileSync(receiptFile, 'utf8'));
+  const done = checkedReceipt();
   if (routeReply.handle && (JSON.stringify(done.route_handle) !== JSON.stringify(routeReply.handle) || done.gozar_home !== routeHome || done.route_custody !== custody)) {
     writeServiceReceipt(receiptFile, `${JSON.stringify({ ...done, route_handle: routeReply.handle, gozar_home: routeHome, route_custody: custody }, null, 2)}\n`);
   }
@@ -641,12 +711,17 @@ async function installServiceLocked(o, seams) {
     throw routeFailure(routeReply, 'Gozar did not verify the route; the bridge is running and the route needs repair.');
   }
   await setAutoUpdate({ home: o.home, enabled: autoUpdate }, { ...seams, env, spawn, platform });
+  const installed = checkedReceipt();
   if (!env.DALAN_HOME) recordDefaultHome(o.home, env);
   writeAtomic(homeFiles.resourceFile, `${routeReply.published}/${homeFiles.secret}/mcp\n`);
-  if (needsEnrollmentRestart) {
-    const enrolled = JSON.parse(fs.readFileSync(receiptFile, 'utf8'));
-    delete enrolled.enrollment_pending;
-    writeServiceReceipt(receiptFile, `${JSON.stringify(enrolled, null, 2)}\n`);
+  // Record the milestone only after the existing install finished publishing
+  // its local connector file. This receipt does not assert current readiness.
+  if (installed.install_phase !== 'completed' || installed.enrollment_pending === true || !requireRecordedPlan || !requireRecordedHome) {
+    installed.install_home_sha256 = homeBinding;
+    installed.install_plan_sha256 = planDigest;
+    installed.install_phase = 'completed';
+    delete installed.enrollment_pending;
+    writeServiceReceipt(receiptFile, `${JSON.stringify(installed, null, 2)}\n`);
   }
   // The connector is ready. Leftover staging files from an interrupted install are best-effort cleanup.
   const warnings = [];
@@ -855,6 +930,11 @@ export async function serviceMain(argv, seams = {}) {
     const out = seams.out ?? console.log;
     out(`Service: ${result.unit} (${result.started ? (result.already_installed ? 'already installed, running' : 'running') : 'files written'})`);
     out(`Home: ${result.home}`);
+    if (o.writeUnitsOnly) {
+      out(`Local target: ${result.target} (not checked)`);
+      out('No service was started. No public route or connector URL was created.');
+      return result;
+    }
     out(`Public address: ${result.origin ?? o.origin ?? result.public_url}`);
     out(`Connector URL (keep private): in ${result.resource_url_file ?? path.join(result.home, 'resource-url')}`);
     if (result.route) out(`Route: ${result.route.verification?.status ?? 'unknown'}`);

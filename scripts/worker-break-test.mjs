@@ -128,6 +128,47 @@ try {
   }
   log('ntfy: exactly one start (source, reason, no assignment text) and one recovery alert per break, inferred or owner; a failed publish retries');
 
+  // A named worker's alert state is specific to its break and requires work queued for that worker.
+  {
+    const {parseWorkers}=await import('../src/workers.mjs');
+    const {checkAlerts}=await import('../src/alerts.mjs');
+    const workers=parseWorkers({workers:{assistant:{},reviewer:{}}},{builtin:true});
+    const open=()=>new Store(join(home,'scoped-alerts.db'),{now:()=>now,limits,workers});
+    let s=open();
+    try {
+      const sent=[];
+      let publisherAccepts=false;
+      const check=()=>checkAlerts(s,()=>{},{alert:async(title,body,key)=>{
+        if(body.startsWith('worker_break'))sent.push({title,body,key});
+        return publisherAccepts;
+      }});
+      const submitTo=(id,worker)=>{
+        const a=payload(id,'private fixture details');
+        s.submit(a,'none','e','owner',false,null,'normal',null,a,null,worker,'none');
+      };
+      const b=s.setBreak('fixture usage limit',null,undefined,'assistant');
+      submitTo('unrelated-review','reviewer');
+      await check();now+=31*MIN;await check();
+      assert(sent.length===0,'unrelated queued work must not age a worker break');
+      submitTo('assistant-first','assistant');await check();now+=15*MIN;
+      s.cancel('assistant-first');await check();
+      submitTo('assistant-next','assistant');await check();now+=29*MIN;await check();
+      assert(sent.length===0,'a queue gap must reset the attention interval');
+      s.db.close();s=open();
+      now+=MIN;await check();
+      assert(sent.length===1&&sent[0].body.includes('assistant')&&sent[0].title==='Dalan attention','queued work for the broken assistant must page after the threshold across restart');
+      assert(!sent[0].body.includes('private fixture details')&&!sent[0].body.includes('assistant-next'),'scoped alert must not expose queued job details');
+      publisherAccepts=true;
+      await check();await check();
+      assert(sent.length===2&&sent[1].key===sent[0].key,'failed scoped publication retries under the same key, then stops');
+      const cleared=s.clearBreak('assistant');
+      assert(cleared.id===b.id,'clear returned the exact scoped break');
+      await check();await check();
+      assert(sent.length===3&&sent[2].title==='Dalan recovered'&&sent[2].body.includes('assistant'),'only one recovery for the published scoped break');
+    } finally {s.db.close();}
+  }
+  log('scoped alerts: exact worker queue, uninterrupted threshold, restart, delivery retry and recovery');
+
   // probe cadence: during a break one re-wake every 30 min and nothing else; normal cadence after
   {
     const s=fresh('probe');submit(s,'p1','p2');deliverAll(s);
