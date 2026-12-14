@@ -51,3 +51,20 @@ test('W2a-27: a definite pre-accept refusal lets an alert, never a continuation,
   const c=reserve({job:5}); effects.markSending(c.effectKey); effects.transition(c.effectKey,'sending','rejected_before_accept','x');
   assert.equal(reserve({job:5,route:'r2',revision:1}).reason,'occurrence_route_switch_refused');
 });
+
+test('W2a-51: a start read of report text over 64 KiB delivers no bytes, holds with a typed reason and keeps the effect', t => {
+  const {effects,reserve}=ledger(t);
+  const read=bytes=>{ let loaded=0; const out=effects.startRead({effectKey:accepted.effectKey,reference:'r',size:bytes.length,sha256:digest(bytes),
+    authorize:()=>({qualified:true}),loadBytes:()=>{ loaded++; return Buffer.from(bytes); }}); return {out,loaded}; };
+  const accepted=reserve({job:1}); effects.markSending(accepted.effectKey); effects.transition(accepted.effectKey,'sending','host_accepted');
+  const ok=read('x'.repeat(W.REPORT_TEXT_MAX_BYTES)); assert.equal(ok.out.state,'ready','exactly 64 KiB is allowed');
+  const big=read('x'.repeat(W.REPORT_TEXT_MAX_BYTES+1));
+  assert.deepEqual([big.out.state,big.out.reason,big.out.bytes],['held','inbox_only:report_too_large',undefined]);
+  assert.equal(big.loaded,0,'the oversize bytes are not even loaded');
+  const row=effects.get(accepted.effectKey);
+  assert.deepEqual([row.state,row.reason],['host_accepted','inbox_only:report_too_large']);
+  // A reference that lies about its size is held when the loaded bytes are over the bound.
+  const liar=effects.startRead({effectKey:accepted.effectKey,reference:'r',size:3,sha256:digest('abc'),authorize:()=>({qualified:true}),
+    loadBytes:()=>Buffer.alloc(W.REPORT_TEXT_MAX_BYTES+1)});
+  assert.equal(liar.reason,'inbox_only:report_too_large'); assert.equal(liar.bytes,undefined);
+});

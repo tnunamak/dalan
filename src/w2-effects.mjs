@@ -24,7 +24,10 @@ export const ALLOWED_TRANSITIONS=Object.freeze({
   turn_started:['used'],
   uncertain:['host_accepted','turn_started','used'], // readback only; no edge leaves uncertain to a retry
 });
-export const START_READ_MAX_BYTES=8*1024*1024;
+/** v3:471: bound report text to 64 KiB. A start read above it holds with this typed reason and leaves the result in the inbox. */
+export const REPORT_TEXT_MAX_BYTES=64*1024;
+export const START_READ_MAX_BYTES=REPORT_TEXT_MAX_BYTES;
+export const REPORT_TOO_LARGE='inbox_only:report_too_large';
 
 const NAT=value=>Number.isSafeInteger(value)&&value>=0;
 const sha=value=>createHash('sha256').update(value).digest('hex');
@@ -206,10 +209,18 @@ export function createW2Effects({db,clock,rootOf,readyOf,gates=w2Gates}) {
     const current=row(effectKey);
     if(!current||!['host_accepted','turn_started'].includes(current.state)) return deny('effect_not_accepted');
     if(clock()>=current.expires_ms) return deny('window_expired');
-    if(!NAT(size)||size>START_READ_MAX_BYTES||typeof sha256!=='string'||!DIGEST.test(sha256)) return deny('reference_unavailable');
+    // v3:471: report text over 64 KiB is never delivered to the woken turn. The effect keeps its accepted state; the typed reason is
+    // recorded on it and the result stays in the inbox.
+    const tooLarge=()=>{
+      db.prepare('UPDATE w2_effects SET reason=?,updated_ms=? WHERE effect_key=?').run(REPORT_TOO_LARGE,clock(),effectKey);
+      return {state:'held',reason:REPORT_TOO_LARGE};
+    };
+    if(NAT(size)&&size>START_READ_MAX_BYTES) return tooLarge();
+    if(!NAT(size)||typeof sha256!=='string'||!DIGEST.test(sha256)) return deny('reference_unavailable');
     let authority; try { authority=authorize?.(current,'start'); } catch { authority=null; }
     if(authority?.qualified!==true) return deny('authority_changed');
     let bytes; try { bytes=loadBytes(reference); } catch { return deny('reference_unavailable'); }
+    if(Buffer.isBuffer(bytes)&&bytes.length>START_READ_MAX_BYTES) return tooLarge();
     if(!Buffer.isBuffer(bytes)||bytes.length!==size||sha(bytes)!==sha256) return deny('reference_changed');
     return {state:'ready',bytes:Buffer.from(bytes)};
   }
