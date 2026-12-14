@@ -17,7 +17,7 @@ function setup(t,{originalCommand=true}={}) {
   const db=new DatabaseSync(':memory:');
   t.after(()=>db.close());
   db.exec(`PRAGMA foreign_keys=ON;
-    CREATE TABLE assignments(request_id TEXT PRIMARY KEY,status TEXT NOT NULL DEFAULT 'queued',owner_hash TEXT);
+    CREATE TABLE assignments(request_id TEXT PRIMARY KEY,status TEXT NOT NULL DEFAULT 'queued',owner_hash TEXT,cancelled_at TEXT);
     CREATE TABLE owner_submit_commands(request_id TEXT PRIMARY KEY,key_digest TEXT,owner_hash TEXT,receipt TEXT);
     CREATE TABLE artifacts(id TEXT PRIMARY KEY,request_id TEXT,kind TEXT,path TEXT,size INTEGER,sha256 TEXT,sealed INTEGER,retention_until TEXT);
     CREATE TABLE reports(request_id TEXT PRIMARY KEY REFERENCES assignments(request_id),receipt_id TEXT NOT NULL UNIQUE,
@@ -50,8 +50,9 @@ function setup(t,{originalCommand=true}={}) {
       .run(job,observation.receiptId,observation.outcome,new Date(observation.at).toISOString(),
         JSON.stringify({owner_report_artifact:observation.archive}));
     // Model the ordinary Store finish/cancel status write in the same transaction.
-    db.prepare('UPDATE assignments SET status=? WHERE request_id=?')
-      .run(observation.outcome==='cancelled'?'cancelled':'finished',job);
+    db.prepare('UPDATE assignments SET status=?,cancelled_at=? WHERE request_id=?')
+      .run(observation.outcome==='cancelled'?'cancelled':'finished',
+        observation.outcome==='cancelled'?new Date(observation.at).toISOString():null,job);
   };
   const project=(at=now,read=reader)=>journal.readW2Return(db,job,{at,reader:read});
   return {db,tx,insertJob,insertArtifact,bind,record,project};
@@ -105,6 +106,36 @@ test('W2 distinguishes a real cancellation from a cancellation row under a finis
   f.db.prepare("UPDATE assignments SET status='finished' WHERE request_id=?").run(job);
   assert.deepEqual(read(),{state:'gap',reason:'terminal_journal_conflict',horizon:frozen});
   assert.equal(f.db.prepare('SELECT outcome FROM w2_return_terminal WHERE request_id=?').get(job).outcome,'cancelled');
+});
+
+test('W2 cancellation projects the original Store timestamp without trusting a historical journal clock',t=>{
+  const f=setup(t);
+  f.tx(()=>{f.insertJob();f.bind();f.record({receiptId:null,outcome:'cancelled',archive:null,at:now+11});});
+  const original=new Date(now).toISOString();
+  const setOriginal=stamp=>f.db.prepare('UPDATE assignments SET cancelled_at=? WHERE request_id=?').run(stamp,job);
+  setOriginal(original);
+  const historical=f.project(now+20,()=>assert.fail('cancellation must never inspect archive bytes'));
+  assert.equal(historical.outcome,'cancelled');
+  assert.equal(historical.occurred_at,original,'describe the ordinary cancellation, not a later journal clock');
+  assert.deepEqual(historical.artifact,{state:'not_applicable'});
+  assert.equal(f.db.prepare('SELECT occurred_ms FROM w2_return_terminal WHERE request_id=?').get(job).occurred_ms,
+    now+11,'reading a historical row must not rewrite it');
+  for(const missing of [null,'invalid fixture timestamp','2034-01-01']) {
+    setOriginal(missing);
+    assert.deepEqual(f.project(now+20),{state:'gap',reason:'terminal_journal_conflict',horizon:frozen});
+  }
+});
+
+test('W2 never opens completed-report bytes from an ordinary snapshot with a cancellation witness',t=>{
+  const f=setup(t);
+  f.tx(()=>{f.insertJob();f.bind();f.insertArtifact();f.record();});
+  f.db.prepare('UPDATE assignments SET cancelled_at=? WHERE request_id=?').run(new Date(now).toISOString(),job);
+  let openings=0;
+  const reader=()=>{openings++;return Buffer.from(body);};
+  const exact={receiptId:receipt,artifactId:artifact.artifact_id,size:artifact.size,sha256:artifact.sha256};
+  assert.deepEqual(f.project(now,reader),{state:'gap',reason:'terminal_journal_conflict',horizon:frozen});
+  assert.equal(journal.readW2Archive(f.db,job,exact,{at:now,reader}),null);
+  assert.equal(openings,0);
 });
 
 test('W2 never substitutes a journal receipt or archive for the original non-late report',t=>{
@@ -433,8 +464,8 @@ test('native ordinary Store keeps one return through rollback, owner re-open and
   const {Store}=await import('../src/store.mjs');
   const {Workspace}=await import('../src/workspace.mjs');
   const {captureOwnerReportArtifact}=await import('../src/owner-report-artifact.mjs');
-  let clock=now;
-  const open=()=>new Store(join(root,'store.sqlite'),{now:()=>clock});
+  let clock=now,movingClock=false;
+  const open=()=>new Store(join(root,'store.sqlite'),{now:()=>movingClock?clock++:clock});
   store=open();
   const owner='fixture-owner',subject='fixture-subject';
   function submit(requestId,horizon=frozen,capability=owner) {
@@ -512,7 +543,13 @@ test('native ordinary Store keeps one return through rollback, owner re-open and
   const cancelled='fixture-w2-native-cancel';
   submit(cancelled);
   claim=store.claim(cancelled,'fixture-worker',subject,30,null,'dot','fixture-acq-cancel',1000);
+  movingClock=true;
   store.cancel(cancelled);
+  movingClock=false;
+  const ordinaryCancel=store.db.prepare('SELECT cancelled_at FROM assignments WHERE request_id=?').get(cancelled).cancelled_at;
+  assert.equal(store.db.prepare('SELECT occurred_ms FROM w2_return_terminal WHERE request_id=?').get(cancelled).occurred_ms,
+    Date.parse(ordinaryCancel),'a new W2 cancellation records the same time that the ordinary Store committed');
+  assert.equal(store.readW2Inbox(cancelled,owner).occurred_at,ordinaryCancel);
   assert.equal(store.readW2Inbox(cancelled,owner).outcome,'cancelled');
   assert.throws(()=>store.finish(cancelled,claim.claim_id,'completed',summary,result,subject,null,'dot'),/assignment_cancelled/u);
   assert.equal(store.readW2Inbox(cancelled,owner).outcome,'cancelled');
