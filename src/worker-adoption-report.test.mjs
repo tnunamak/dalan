@@ -29,6 +29,59 @@ test('crossing and concurrent claims, known replay exclusions and unknown covera
   assert.doesNotMatch(JSON.stringify(result),/alpha|fake-probe|request_id/);
 });
 
+const ownerJob=(request_id, extra={})=>({request_id,caller_waiting:1,owner_bound:true,...extra});
+test('a named third worker keeps only exact caller work across midnight and replay',()=>{
+  const late='2026-12-04T23:59:30.000Z', close='2026-12-05T00:02:00.000Z';
+  const started='2026-12-05T00:00:30.000Z';
+  const sample=event('fixture-custom-job','fictional-claim',1,'claimed',late,'review-team');
+  const report=releaseAdoptionReport({day:'2026-12-05',now:Date.parse(e),jobs:[ownerJob('fixture-custom-job')],
+    claims:[],events:[sample,sample,
+      event('fixture-custom-job','fictional-claim',1,'work_started',started,'review-team'),
+      event('fixture-custom-job','fictional-claim',1,'completed',close,'review-team'),
+      {...event('fixture-custom-job','unreplayed',2,'claimed',b,'replay-only-worker'),source:'replay'},
+    ]});
+  assert.equal(report.workers['review-team']?.claimed_ms,120_000);
+  assert.equal(report.workers['review-team'].observed_substantive_ms,90_000);
+  assert.equal(report.workers['review-team'].attributed_closed_attempts,1);
+  assert.equal(report.workers.dot.claimed_ms,0);
+  assert.equal(report.workers.muse.claimed_ms,0);
+  assert.deepEqual(Object.keys(report.workers),['dot','muse','review-team']);
+  assert.match(report.coverage,/not worker configuration or capacity/);
+  assert.doesNotMatch(JSON.stringify(report),/fixture-custom-job|fictional-claim|replay-only-worker/);
+});
+
+test('other worker names remain absent without an attributable matched owner and live work',()=>{
+  const report=releaseAdoptionReport({day:'2026-12-05',now:Date.parse(e),claims:[],jobs:[
+    ownerJob(probe),ownerJob('fixture-filler',{classification:'fleet_filler'}),ownerJob('other-owner-job',{owner_bound:false}),
+    ownerJob('not-caller-job',{caller_waiting:0}),ownerJob('unsupported-actor-job'),
+  ],events:[
+    event(probe,'probe',1,'claimed',b,'probe-only-worker'),
+    event('fixture-filler','filler',1,'claimed',b,'filler-only-worker'),
+    event('other-owner-job','nonowner',1,'claimed',b,'nonowner-worker'),
+    event('not-caller-job','noncaller',1,'claimed',b,'noncaller-worker'),
+    event('missing-owner-job','missing',1,'claimed',b,'unmatched-worker'),
+    event('unsupported-actor-job','reserved',1,'claimed',b,'pool'),
+  ]});
+  assert.deepEqual(Object.keys(report.workers),['dot','muse']);
+  assert.equal(report.excluded_attempts,2);
+  assert.equal(report.unattributed_attempts,4);
+  assert.doesNotMatch(JSON.stringify(report),/probe-only|filler-only|nonowner|noncaller|unmatched|pool|other-owner-job/);
+});
+
+test('missing observations preserve only the baseline rows; valid literal names are own data',()=>{
+  const options={day:'2026-12-05',now:Date.parse(e),claims:[]};
+  const absent=releaseAdoptionReport({...options,jobs:[],events:[]});
+  assert.deepEqual(Object.keys(absent.workers),['dot','muse']);
+  assert.equal(absent.handoffs.denominator,null);
+  assert.match(absent.coverage,/not worker configuration or capacity/);
+  const literal=releaseAdoptionReport({...options,jobs:[ownerJob('literal-worker-job')],events:[
+    event('literal-worker-job','literal',1,'claimed',b,'constructor'),
+    event('literal-worker-job','literal',1,'completed',c,'constructor'),
+  ]});
+  assert(Object.hasOwn(literal.workers,'constructor'));
+  assert.equal(literal.workers.constructor.claimed_ms,3_600_000);
+});
+
 test('historical report counts the in-day portion of a claim that completed just after midnight',async()=>{
   const {Store}=await import('./store.mjs');
   const claimAt='2026-12-05T23:59:30.000Z';
