@@ -97,3 +97,13 @@ test('plain doctor reads a bounded operator snapshot; rejects stale versioned st
     assert.equal(fs.existsSync(f.opened),false);
   } finally { await new Promise(resolve=>srv.close(resolve)); }
 });
+
+test('doctor states that the T3 stop fence is check-then-send and automatic T3 continuation stays held',t=>{
+  const f=fixture(t);
+  const plain=spawnSync(process.execPath,['--import',tripwire,cli,'doctor'],{env:f.env,encoding:'utf8',timeout:5000});
+  assert.equal(plain.status,0,plain.stderr);
+  const line='T3 stop fence: a check, then a send, not atomic; a stopped then resumed T3 parent can look eligible, so automatic T3 continuation stays held.';
+  assert.equal(plain.stdout.split('\n').filter(row=>row===line).length,1);
+  const json=JSON.parse(spawnSync(process.execPath,args,{env:f.env,encoding:'utf8',timeout:5000}).stdout);
+  assert.equal(json.t3.stop_fence,line);
+});
