@@ -148,7 +148,11 @@ function matchesOriginalTerminal(row) {
 export function readW2Return(db,id,{at,reader}={}) {
   // Read the assignment status and journal presence in one SQLite snapshot. A finish between
   // separate reads would look like a missing receipt even though it committed with the terminal state.
+<<<<<<< HEAD
   const row=db.prepare(`SELECT a.status AS assignment_status,a.cancelled_at AS assignment_cancelled_at,b.seconds,b.minimum_seconds,t.*,${ORIGINAL_REPORT_WITNESS},${OWNER_COMMAND_WITNESS}
+=======
+  const row=db.prepare(`SELECT a.status AS assignment_status,b.seconds,b.minimum_seconds,t.*,${ORIGINAL_REPORT_WITNESS},${OWNER_COMMAND_WITNESS}
+>>>>>>> origin/main
     FROM w2_return_binding b JOIN assignments a ON a.request_id=b.request_id
     LEFT JOIN w2_return_terminal t ON t.request_id=b.request_id ${ORIGINAL_REPORT_JOIN} ${OWNER_COMMAND_JOIN}
     WHERE b.request_id=?`).get(id);
@@ -183,7 +187,11 @@ export function readW2Archive(db,id,reference,{at,reader,now=()=>at}={}) {
   const {receiptId,artifactId,size,sha256}=reference;
   if(typeof receiptId!=='string'||typeof artifactId!=='string'||!Number.isSafeInteger(size)||size<1||
     typeof sha256!=='string'||!/^[0-9a-f]{64}$/.test(sha256))return null;
+<<<<<<< HEAD
   const terminal=db.prepare(`SELECT a.status AS assignment_status,a.cancelled_at AS assignment_cancelled_at,b.seconds,b.minimum_seconds,t.*,${ORIGINAL_REPORT_WITNESS},${OWNER_COMMAND_WITNESS}
+=======
+  const terminal=db.prepare(`SELECT a.status AS assignment_status,b.seconds,b.minimum_seconds,t.*,${ORIGINAL_REPORT_WITNESS},${OWNER_COMMAND_WITNESS}
+>>>>>>> origin/main
     FROM w2_return_terminal t JOIN w2_return_binding b ON b.request_id=t.request_id
     JOIN assignments a ON a.request_id=t.request_id AND a.status='finished' ${ORIGINAL_REPORT_JOIN} ${OWNER_COMMAND_JOIN}
     WHERE t.request_id=? AND t.receipt_id=? AND t.outcome='completed' AND t.artifact_id=? AND
