@@ -69,11 +69,11 @@ const REGISTRY_HANDLERS={
 // public). /a2a-worker/step: operator-driven bridge-as-worker; its adapter asserts the claim (a2a-worker-adapter.mjs).
 // /protocol/service/: capability-header protocol services for native protocol jobs.
 const WORKER_HTTP={'/a2a-worker/step':'operator_driven_claim_edge','/protocol/service/':'protocol_capability'};
-const NON_WORKER_HTTP=new Set(['/a2a','/a2a/agent-card','/abandon','/accept','/admission','/answer','/artifact','/audit',
+const NON_WORKER_HTTP=new Set(['/a2a','/a2a/agent-card','/abandon','/allocator-holds','/accept','/admission','/answer','/artifact','/audit',
   '/backfill-objectives','/break','/breaks','/break-usage-backfill','/cancel','/cancel-grace','/cancel-if-queued','/claims',
   '/connect/','/connect/add-client','/connect/allow-callback','/connect/approve','/connect/cleanup-self-check','/connect/clients',
   '/connect/list','/connect/pending','/connect/remove-client','/connect/reset','/connect/revoke','/connect/signal-token',
-  '/connect/start','/connect/stop','/continuing/decline','/continuing/events','/continuing/questions','/decide','/doctor/snapshot','/get','/grants',
+  '/connect/start','/connect/stop','/continuing/decline','/continuing/events','/continuing/inbox','/continuing/inbox/ack','/continuing/questions','/decide','/doctor/snapshot','/get','/grants',
   '/learned','/lifecycle','/metrics','/note','/notify-pending','/notify-reconcile','/owner-mark-read','/owner-recent-jobs',
   '/owner-states','/pause','/protocol/inbox','/protocol/wait','/questions','/quiesce','/relationships','/relationships/end',
   '/relationships/publish','/requester-capabilities','/result-ack','/resume','/runs','/runs/','/service-check','/status',
