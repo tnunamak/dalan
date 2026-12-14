@@ -404,10 +404,18 @@ try {
 
   // tools/list: exact names, schemas and annotations.
   const tools = (await rpc('tools/list', {})).result.tools;
-  assert.deepEqual(tools.map(t => t.name).sort(), ['dalan_accept', 'dalan_answer', 'dalan_cancel', 'dalan_correct', 'dalan_forecast', 'dalan_jobs', 'dalan_note', 'dalan_questions', 'dalan_result', 'dalan_status', 'dalan_submit', 'dalan_tell', 'dalan_untell', 'dalan_wait', 'dalan_work_answer', 'dalan_work_artifact', 'dalan_work_correct', 'dalan_work_follow', 'dalan_work_offer', 'dalan_work_questions', 'dalan_work_recover', 'dalan_work_withdraw']);
+  const expectedOrdinaryNames = [
+    'dalan_accept', 'dalan_answer', 'dalan_cancel', 'dalan_correct', 'dalan_forecast',
+    'dalan_jobs', 'dalan_note', 'dalan_questions', 'dalan_result', 'dalan_status',
+    'dalan_submit', 'dalan_tell', 'dalan_untell', 'dalan_wait', 'dalan_work_answer',
+    'dalan_work_artifact', 'dalan_work_correct', 'dalan_work_follow', 'dalan_work_offer', 'dalan_work_questions',
+    'dalan_work_recover', 'dalan_work_withdraw',
+  ];
+  const toolNames = listed => listed.map(tool => tool.name).sort();
+  assert.deepEqual(toolNames(tools), expectedOrdinaryNames, 'one ordinary entry per tool on the legacy wire');
+  assert.deepEqual(toolNames(modernList.result.tools), [...expectedOrdinaryNames, 'dalan_delegate'].sort(),
+    'the modern catalog adds only the negotiated Tasks tool');
   const byName = Object.fromEntries(tools.map(t => [t.name, t]));
-  const messaging = ['dalan_note', 'dalan_tell', 'dalan_untell'];
-  assert.ok(messaging.every(name => modernList.result.tools.some(tool => tool.name === name)));
   for (const [name, required, optional, destructiveHint, idempotentHint] of [
     ['dalan_note', ['request_id', 'text'], [], false, false],
     ['dalan_tell', ['text'], ['worker', 'request_id'], false, false],
@@ -446,6 +454,9 @@ try {
   assert.match('fixture-question:1', qidPattern);
   assert.equal(byName.dalan_answer.annotations.readOnlyHint, false);
   assert.equal(byName.dalan_answer.annotations.idempotentHint, true);
+  assert.deepEqual(byName.dalan_note.inputSchema.required, ['request_id', 'text']);
+  assert.equal(byName.dalan_note.annotations.readOnlyHint, false);
+  assert.equal(byName.dalan_note.annotations.idempotentHint, false);
   assert.match(byName.dalan_wait.description, /dalan_questions.*dalan_answer.*dalan_wait/);
   for (const [name, destructiveHint] of [['dalan_cancel', true], ['dalan_accept', false], ['dalan_correct', false]]) {
     const { annotations: { readOnlyHint, destructiveHint: destructive, idempotentHint, openWorldHint } } = byName[name];
@@ -662,9 +673,12 @@ try {
   const note = await call('dalan_note', { request_id: requestId, text: noteText });
   assert.notEqual(note.isError, true, JSON.stringify(note));
   const noted = textOf(note);
+  assert.deepEqual(Object.keys(noted).sort(), ['at', 'id', 'request_id'], 'the owner reply is a receipt, not a text echo');
   assert.equal(noted.request_id, requestId);
-  assert.equal(noted.text, noteText);
-  assert.deepEqual((await workerCall('get', { request_id: requestId })).owner_notes.find(item => item.id === noted.id)?.text, noteText);
+  assert.match(noted.id, /^note_owner_/);
+  assert.ok(Number.isFinite(Date.parse(noted.at)), 'the owner receipt has a valid timestamp');
+  const savedNote = (await workerCall('get', { request_id: requestId })).owner_notes.find(item => item.id === noted.id);
+  assert.equal(savedNote?.text, noteText, 'only the same stored note supplies its text');
   const oversizedNote = await call('dalan_note', { request_id: requestId, text: 'é'.repeat(2049) });
   assert.equal(oversizedNote.isError, true);
   assert.match(oversizedNote.content[0].text, /4096 UTF-8 bytes/);
