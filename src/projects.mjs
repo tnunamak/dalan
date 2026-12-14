@@ -330,14 +330,16 @@ export function assignmentNamedCheck(assignment, id, defaultSpec) {
       !Array.isArray(assignment.checks) || assignment.checks.length > 8) return null;
   const target = namedCheckPath(assignment.checks[Number(id.at(-1)) - 1]);
   if (!target) return null;
-  const { install_argv, timeout_ms, output_bytes, prerequisites, host_budget } = defaultSpec;
-  return normalizeCheck({
+  const { install_argv, timeout_ms, output_bytes, prerequisites, host_budget, companion } = defaultSpec;
+  const named = normalizeCheck({
     argv: ['node', target], timeout_ms, output_bytes,
     ...(install_argv ? { install_argv } : {}),
     ...(prerequisites ? { prerequisites } : {}),
     ...(host_budget ? { host_budget } : {}),
     test_paths: [target],
   }, id);
+  // The owner approved the companion for this repository's check; a test the requester names runs under the same approval, and prepareEnvironment verifies it the same way.
+  return companion ? { ...named, companion } : named;
 }
 
 const TEST_SLOT='{test_files}', MAX_SELECTED_TESTS=16;

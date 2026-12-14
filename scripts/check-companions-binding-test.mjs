@@ -9,7 +9,7 @@ import { test } from 'node:test';
 import { spawnSync } from 'node:child_process';
 import { COMPANION_DIGEST_ALGORITHM, COMPANION_ISSUER, companionDigest, normalizeCompanion, planDigest, prepareCompanionFile } from '../src/check-companions.mjs';
 import { runHostBudget } from '../src/host-budget.mjs';
-import { normalizeOwnerCheck } from '../src/projects.mjs';
+import { normalizeOwnerCheck, assignmentNamedCheck } from '../src/projects.mjs';
 
 const home = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'check-companions-test-'));
 process.on('exit', () => { spawnSync('chmod', ['-R', 'u+w', home]); fs.rmSync(home, { recursive: true, force: true }); });
@@ -163,4 +163,17 @@ test('prepare-deps --companion freezes the same verified bytes, and refuses a ch
     assert.throws(() => prepareCompanionForCheck({ repo: 'owner/repo', baseSha: changed, dir: repo, cacheDir }), /companion_digest_mismatch/);
     assert.throws(() => prepareCompanionForCheck({ repo: 'owner/repo', checkId: 'plain', baseSha: base, dir: repo, cacheDir }), /companion_not_approved/);
   } finally { if (saved === undefined) delete process.env.DALAN_CHECKS_FILE; else process.env.DALAN_CHECKS_FILE = saved; }
+});
+
+test('a test file the requester names runs under the owner-approved companion of the default check (issue 1001)', async () => {
+  const text = 'PDPP_SUITE_COMMIT=3fe23437\n';
+  const owner = normalizeOwnerCheck({ argv: ['npm', 'test'], companion: approved(text) }, 'default');
+  const assignment = { execution_scope: 'implementation', checks: ['node test/a.test.mjs'] };
+  const named = assignmentNamedCheck(assignment, 'named/1', owner);
+  assert.deepEqual(named.companion, owner.companion);
+  // It is then verified like any other: a base whose declaration changed is refused before setup.
+  const { repo, base } = makeRepo('named', 'PDPP_SUITE_COMMIT=a72a061e\n');
+  await assert.rejects(prepare(repo, base, named), error => error.code === 'companion_digest_mismatch');
+  // A default entry without a companion yields a named check without one.
+  assert.equal('companion' in assignmentNamedCheck(assignment, 'named/1', normalizeOwnerCheck({ argv: ['npm', 'test'] }, 'default')), false);
 });
