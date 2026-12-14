@@ -1334,6 +1334,24 @@ try {
       assert.equal((await main.rpc(w.body.access_token, 'tools/list')).status, 200);
     }
   });
+  await check('15d', 'a write retried after a token refresh keeps the connection\'s scope and takes effect once', async () => {
+    const c = await vendor.connect('lark');
+    const id = `req_r_${randomUUID().slice(0, 8)}`;
+    assert.equal(main.submit(id, 'lark').code, 0);
+    const claim = await main.tool(c.access, 'claim', { request_id: id, claimant: 'lark' }); assert.equal(claim.ok, true, JSON.stringify(claim));
+    const finish = { request_id: id, claim_id: claim.value.claim_id, outcome: 'completed', summary: 'retry across refresh', result: 'one result' };
+    const first = await main.tool(c.access, 'finish', finish); assert.equal(first.ok, true, JSON.stringify(first));
+    const refreshed = await vendor.refresh(c.refresh); assert.equal(refreshed.status, 200, JSON.stringify(refreshed.body));
+    assert.equal(refreshed.body.scope, c.tokens.scope, 'a refresh must not change the granted scope');
+    const retry = await main.tool(refreshed.body.access_token, 'finish', finish);
+    assert.equal(retry.ok, true, JSON.stringify(retry));
+    assert.equal(first.value.duplicate, false);
+    assert.deepEqual(retry.value, { ...first.value, duplicate: true }, 'the retried write returns the original receipt, marked as a duplicate');
+    assert.equal(main.bridgeDb('SELECT count(*) n FROM delegated_results WHERE request_id=?', id)[0].n, 1, 'the retry added a second result');
+    const other = await main.tool(refreshed.body.access_token, 'finish', { ...finish, result: 'a different result' });
+    assert.equal(other.ok, false, 'a changed retry under the refreshed token must not replace the first result');
+    assert.equal(main.cli(['get', id, '--json']).json().report.result, 'one result');
+  });
   await check('15c', 'a restart cannot resurrect a revoked connection, a used code, or a consumed approval', async () => {
     const c = await vendor.connect('lark');
     const used = c.flow.code;
