@@ -220,7 +220,7 @@ function socketListening(file) {
 function bridgeNotRunning(error) {
   const selected=process.env.DALAN_HOME, trialHome=selected&&fs.existsSync(path.join(home,'.dalan-trial'));
   const cause=`connect ${error.code} ${socket}`;
-  if(trialHome) return Object.assign(error,{message:`cannot reach the bridge: the trial bridge in ${home} is not running (${cause})`,fix:[`start it in another terminal, then run this command again: ${cli} try --home ${shellQuote(home)}`]});
+  if(trialHome) return Object.assign(error,{message:`cannot reach the bridge: the trial bridge in ${home} is not running (${cause}; that socket path is inside the trial home by design, and nothing is listening on it)`,fix:[`start it in another terminal, then run this command again: ${cli} try --home ${shellQuote(home)}`]});
   const details=selected?{message:`cannot reach the bridge: no bridge is running for DALAN_HOME=${selected} (${cause})`,fix:[`start the bridge for this home the way you set it up (${docsUrl('docs/manual-setup.md','owner-and-requester-setup')}), then run this command again`]}:
     {message:`cannot reach the bridge: DALAN_HOME is not set and no bridge is running in ${home} (${cause})`,fix:[`export DALAN_HOME=DIR for the bridge home you made, or start a trial bridge with: ${cli} try`]};
   // A setup hint explains a confirmed disconnected fresh home. It is not an admission check for reads.

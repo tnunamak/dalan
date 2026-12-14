@@ -18,7 +18,13 @@ Start a new interactive `codex` session. Use `/mcp` to check that the entry is a
 
 This local connection uses stdio and your Unix user's access to the local Dalan admin socket. It opens no network port and has no separate OAuth login. Only add it for a Codex session you trust with the same access as your local `dalan` command. Codex also supports Streamable HTTP, environment-provided bearer authentication and OAuth for compatible servers. Those are **not** part of this requester registration; the bridge's worker endpoint has different capabilities and access. See [Codex's transport and authentication options](https://learn.chatgpt.com/docs/extend/mcp?surface=cli#configure-with-config-toml).
 
+`codex mcp list` shows `Unsupported` in its Auth column for `dalan`. That is expected: Dalan is a stdio server with no login, so Codex has no authentication to report. A working entry shows status `enabled`.
+
+When you did not pass `--home`, setup puts the bridge home it finds on this computer into the snippet: the home `dalan service install` recorded, otherwise your `dalan try` home. Check the `DALAN_HOME` line before you paste it.
+
 ## 3. Send one text-only job
+
+For a plain question, the shortest call is `{"brief": "Your question", "worker": "assistant"}`: Dalan fills in a new request ID, `schema_version` 1, `inputs` `[]`, a plain-text `expected_output` and a read-only scope, and lists them back in `filled_in`. The full form is below.
 
 Ask Codex to call `dalan_submit` with your worker name and a fresh `req_` plus UUID instead of the example ID:
 

@@ -1036,7 +1036,7 @@ try {
   const refused = await call('dalan_submit', { assignment: { ...assignment, request_id: `req_${randomUUID()}`, brief: '' }, execution: 'none', dry_run: true });
   assert.equal(refused.isError, true, JSON.stringify(refused));
   assert.match(refused.content[0].text, /"verdict":\s*"(clarify|reject)"/);
-  const badShape = await call('dalan_submit', { assignment: { schema_version: 1, brief: 'no id' } });
+  const badShape = await call('dalan_submit', { assignment: { schema_version: 1, brief: 'bad id', request_id: 'x' } });
   assert.equal(badShape.isError, true);
   assert.match(badShape.content[0].text, /request_id/);
 
