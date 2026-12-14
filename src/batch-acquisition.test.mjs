@@ -394,3 +394,63 @@ test('AutomaticHandoffsDoNotPenalizeTheWorkerForAnotherQueueChoice',t=>{
   }
   assert.deepEqual({...row(older)},{passed_over:0,skipped_at:null});
 });
+
+test('OrdinaryBatchScansPastFilteredHeadAndStopsAtRequestedReadyCount',async t=>{
+  const hidden=['ready_scan_hidden_1','ready_scan_hidden_2','ready_scan_hidden_3','ready_scan_hidden_4'];
+  const good=['ready_scan_first','ready_scan_second','ready_scan_unused_1','ready_scan_unused_2','ready_scan_unused_3'];
+  const seen=[];
+  const store=new Store(':memory:',{now:()=>start,repositoryOfferReady:payload=>{
+    seen.push(payload.request_id);
+    return !hidden.includes(payload.request_id);
+  }});
+  t.after(()=>store.db.close());
+  for(const request_id of [...hidden,...good]) store.submit({
+    schema_version:1,request_id,brief:'Ordinary ready-scan fixture.',inputs:[],
+    expected_output:'Result',execution_scope:'read-only',
+  },{mode:'none'},null,'owner');
+  seen.length=0;
+  const result=await store.claimBatch({...options,acquisitionId:'ready-scan-bounded'},take(store));
+  assert.deepEqual(result.claims.map(grant=>grant.request_id),good.slice(0,2));
+  assert.deepEqual(seen,[...hidden,...good.slice(0,2)],'do not evaluate an untouched tail after filling the original plan');
+  assert.equal(store.get(good[2]).status,'queued');
+});
+
+test('OrdinaryBatchReturnsNoWorkOnlyAfterExhaustingFilteredRows',async t=>{
+  const queued=['ready_scan_exhausted_1','ready_scan_exhausted_2','ready_scan_exhausted_3'];
+  const seen=[];
+  const store=new Store(':memory:',{now:()=>start,repositoryOfferReady:payload=>{seen.push(payload.request_id);return false;}});
+  t.after(()=>store.db.close());
+  for(const request_id of queued) store.submit({
+    schema_version:1,request_id,brief:'Ordinary exhausted-scan fixture.',inputs:[],
+    expected_output:'Result',execution_scope:'read-only',
+  },{mode:'none'},null,'owner');
+  seen.length=0;
+  const result=await store.claimBatch({...options,acquisitionId:'ready-scan-exhausted'},impossible);
+  assert.deepEqual(result.claims,[]);
+  assert.deepEqual(result.acquisition_receipt.slots,[noGrant(0,'no_eligible_work'),noGrant(1,'no_eligible_work')]);
+  assert.deepEqual(seen,queued);
+});
+
+test('StreamingBatchPreviewKeepsApprovedReservationPriorityAndWorkerScope',t=>{
+  const normal='scan_order_normal',background='scan_order_background',reserved='scan_order_reserved',other='scan_order_other_worker';
+  const calls=[];
+  const store=new Store(':memory:',{now:()=>start,repositoryOfferReady:(payload,name)=>{
+    calls.push([payload.request_id,name]);return true;
+  }});
+  t.after(()=>store.db.close());
+  for(const [request_id,priority,target] of [
+    [normal,'normal',worker],[background,'background',worker],[reserved,'background',worker],[other,'normal','muse'],
+  ]) store.submit({
+    schema_version:1,request_id,brief:'Ordinary scan-order fixture.',inputs:[],
+    expected_output:'Result',execution_scope:'read-only',
+  },{mode:'none'},null,'owner',false,null,priority,null,null,null,target,'worker');
+  assert.equal(store.get(other).target_worker,'muse');
+  // Only the reservation fact is synthetic; Store runs both discovery paths and all checks.
+  store.admissionReservation=name=>name===worker?{request_id:reserved}:null;
+  assert.deepEqual(store.listPending(worker,{batch:true}).filter(row=>!row.blocked).map(row=>row.request_id),[reserved,normal,background]);
+  calls.length=0;
+  const ready=store.ordinaryBatchReady(worker,2);
+  assert.deepEqual(ready.map(row=>row.request_id),[reserved,normal]);
+  assert.deepEqual(calls,[[reserved,worker],[normal,worker]]);
+  assert.equal(store.batchClaimRoom(subject,worker,6,6).reservedId,reserved);
+});
