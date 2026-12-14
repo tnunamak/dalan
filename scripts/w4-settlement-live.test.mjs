@@ -26,7 +26,7 @@ const refusal = fn => { try { fn(); } catch (error) { return error; } return nul
 
 test('MigrationBackfillsOpenJobsOnly', () => {
   const { store, file } = open();
-  submit(store, 'mig-open'); submit(store, 'mig-done');
+  submit(store, 'mig-done'); submit(store, 'mig-open');
   const c = claim(store, 'mig-done'); store.finish('mig-done', c.claim_id, 'completed', 'done', 'ok');
   // Rewind to a database from before W4: no settlement tables or triggers.
   store.db.exec('DROP TRIGGER settlement_terminal; DROP TRIGGER settlement_fence_insert; DROP TRIGGER settlement_fence_update; DROP TABLE settlement_envelopes; DROP TABLE settlement_faults; DROP TABLE settlement_service;');
@@ -70,7 +70,7 @@ test('SettledRowsReleaseCapacity', () => {
 
 test('DeadlineDrainSettlesQueuedAndClaimedJobs', () => {
   const { store, clock } = open({ horizonMs: 10 * MIN });
-  submit(store, 'dl-queued'); submit(store, 'dl-claimed'); submit(store, 'dl-later');
+  submit(store, 'dl-claimed'); submit(store, 'dl-queued'); submit(store, 'dl-later');
   claim(store, 'dl-claimed');
   clock.t = 5 * MIN; submit(store, 'dl-young');
   clock.t = 11 * MIN;
