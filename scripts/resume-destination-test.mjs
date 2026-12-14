@@ -24,7 +24,7 @@ function effectLedger(gates={check:()=>null}) {
 }
 function fixture({config={fixture:command},result={state:'delivered'},target,question,ledger=true,loseAck=false,effects=effectLedger()}={}) {
   const calls=[], held=new Map(), quieted=[], retired=[], released=[], entries=new Set();
-  const row={request_id:terminal.request_id,status:'finished',delivery_mode:'resume',thread_id:'fixture:session-100',
+  const row={request_id:terminal.request_id,status:'finished',delivery_mode:'resume:fixture:session-100',thread_id:null,
     environment_id:null,target_worker:'fixture-worker',parent_generation:recordedParent,
     report:{outcome:'completed',summary:'Test result.'}};
   let reads=0;

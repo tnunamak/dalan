@@ -60,7 +60,7 @@ function bridge({now=Date.now,qualified=()=>true,inspect,run}={}) {
   return {held,retired,gate,rows,effects,db,
     async submit(requestId,route,extra={}) {
       const d=await dest.for(parseDelivery(route));
-      const row={request_id:requestId,status:'finished',delivery_mode:'resume',thread_id:route.slice('resume:'.length),environment_id:null,
+      const row={request_id:requestId,status:'finished',delivery_mode:route,thread_id:null,environment_id:null,
         target_worker:'w',report:{outcome:'completed',summary:'done'},parent_generation:await d.capture(parseDelivery(route)),...extra};
       rows.set(requestId,row); readyAt.set(`n_${requestId}`,extra.readyMs??now());
       return {d,row,item:{id:`n_${requestId}`,request_id:requestId,kind:'t3'}};

@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import path from 'node:path';
-import { assignmentDeliveryMuted, parseResumeAddress } from './index.mjs';
+import { assignmentDeliveryMuted, parseResumeAddress, resumeRouteOf } from './index.mjs';
 import { W2_OWNER } from '../w2-effects.mjs';
 
 /** v3-silent default (named): one model turn is one unit of continuation cost. The binding's ceiling is the same unit. */
@@ -107,8 +107,8 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
   const binding=row=>{
     const saved=readGeneration(row);
     if(!saved) return held('resume generation unavailable');
-    const address=parseResumeAddress(row.thread_id);
-    if(row.delivery_mode!=='resume'||!address||address.harness!==saved.harness||
+    const address=parseResumeAddress(resumeRouteOf(row));
+    if(!address||address.harness!==saved.harness||
       address.sessionId!==saved.session_id||resumeBridgeHome!==saved.bridge_home) return held('resume binding changed');
     return {ok:true,saved};
   };
@@ -135,7 +135,7 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
   }
   const effectFor=item=>JSON.stringify([item.request_id,item.id]);
   const ackKey=(item,row,prompt)=>ledger.key(item.id,prompt,
-    JSON.stringify(['resume:ack',row.target_worker,row.environment_id,row.thread_id,row.parent_generation]));
+    JSON.stringify(['resume:ack',row.target_worker,row.environment_id,resumeRouteOf(row),row.parent_generation]));
   // Different namespace and payload from positive ACK. Never claim the dispatch marker is delivery.
   const attemptKey=item=>ledger.key(item.id,effectFor(item),'resume:dispatch-started');
   const answer=(state,reason='',sendStarted=false)=>({state,reason,sendStarted});
@@ -161,7 +161,7 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
   function reserveWake(row,item,prompt,ctx=null) {
     const effects=store.w2Effects;
     if(!effects||typeof store.transaction!=='function') return {ok:false,reason:'inbox_only:ledger_unavailable'};
-    const route=`resume:${row.thread_id}`, revision=Number(row.revision);
+    const route=`resume:${resumeRouteOf(row)}`, revision=Number(row.revision);
     const run=()=>{
       effects.bind({owner:W2_OWNER,kind:'continue',route,enabled:true,maxUnitCost:WAKE_UNIT_COST});
       return effects.reserve({owner:W2_OWNER,requestId:row.request_id,revision:Number.isSafeInteger(revision)&&revision>=0?revision:0,
@@ -227,7 +227,7 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
           if(claimed.state!=='sending') return answer('suppressed',claimed.reason);
         }
         const result=await runner({harness:latest.saved.harness,sessionId:latest.saved.session_id,prompt,effectId:effectFor(item),
-          kind:item.kind,route:`resume:${current.thread_id}`,revision:Number(current.revision)||0,claim});
+          kind:item.kind,route:`resume:${resumeRouteOf(current)}`,revision:Number(current.revision)||0,claim});
         if(!sendStarted) return result?.state==='uncertain'?uncertain(false):answer('suppressed',typedReason(result?.reason));
         // No refund for an ambiguous acceptance (v3:360). A runner with host receipts settled the effect from its signed
         // receipt; these interim edges are only for a runner without one.
@@ -252,7 +252,7 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
       for(const item of page) {
         try {
           const row={...store.get(item.request_id)};
-          if(row.delivery_mode!=='resume'||muted(row)||!ledger||ledger.has(attemptKey(item))) continue;
+          if(!resumeRouteOf(row)||muted(row)||!ledger||ledger.has(attemptKey(item))) continue;
           const original={...item,kind:item.held_kind};
           if(row.status==='cancelled'||!promptFor(original,row)) { store.retireHeld(item.id,'request resolved');continue; }
           const target=await inspect(row), current=store.get(item.request_id);

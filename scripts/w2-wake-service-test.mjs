@@ -123,7 +123,7 @@ test('through the real resume destination the installation claims the start once
   const route=`resume:claude:${SESSION}`;
   const job=async requestId=>{
     const d=await dest.for(parseDelivery(route));
-    rows.set(requestId,{request_id:requestId,status:'finished',delivery_mode:'resume',thread_id:route.slice('resume:'.length),
+    rows.set(requestId,{request_id:requestId,status:'finished',delivery_mode:route,thread_id:null,
       environment_id:null,target_worker:'w',report:{outcome:'completed',summary:'done'},parent_generation:await d.capture(parseDelivery(route))});
     finished(requestId,`n_${requestId}`);
     return {d,item:{id:`n_${requestId}`,request_id:requestId,kind:'t3'}};
