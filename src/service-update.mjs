@@ -3,7 +3,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { randomUUID, createHash } from 'node:crypto';
 import { defaultPath } from './paths.mjs';
-import { rehearseMigration as defaultRehearse, carriedUncertain as defaultCarried } from './service-update-rehearsal.mjs';
+import { rehearseMigration as defaultRehearse, carriedUncertain as defaultCarried, removeStaleRehearsals } from './service-update-rehearsal.mjs';
 import { trustFromReceipt } from './service-trust.mjs';
 import { acquireUpdateLock } from './service-update-lock.mjs';
 import { MANIFEST_SCHEMA, managedEntries, mergeManagedEntries, verifyManagedEntries, handEdited, driftRefusal } from './service-manifest.mjs';
@@ -524,6 +524,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
   let result, attempted, recoveryWarning, phase = 'recover';
   const crashRecovery = {};
   try {
+    removeStaleRehearsals(home);
     recoveryWarning = await recover(home, control, probe, healthTimeoutMs, crashRecovery);
     phase = 'read_install';
     const { value: storedReceipt, file: receiptFile } = readReceipt(home);

@@ -214,6 +214,18 @@ test('an older-schema database with its storage key present migrates on the copy
   assert.deepEqual(leftovers(home), [], 'no rehearsal folder is left under update-backup/');
 });
 
+test('an update removes rehearsal copies a crash left behind, and keeps the saved copy', async t => {
+  const f = fixture(t);
+  const stale = path.join(f.home, 'update-backup', 'rehearsal-0123456789ab');
+  fs.mkdirSync(path.join(stale, 'bridge.db.secrets'), { recursive: true });
+  fs.writeFileSync(path.join(stale, 'bridge.db'), 'copy'); fs.writeFileSync(path.join(stale, 'bridge.db.secrets/storage.key'), 'key');
+  const other = path.join(f.home, 'update-backup', 'notes'); fs.mkdirSync(other);
+  f.seams.latestRelease = async () => ({ name: '@tnunamak/dalan', version: '1.0.0', dist: { integrity: 'sha512-fixture' } });
+  assert.equal((await updateService({ home: f.home }, f.seams)).outcome, 'up_to_date');
+  assert.equal(fs.existsSync(stale), false, 'the stale rehearsal folder is gone');
+  assert.equal(fs.existsSync(other), true, 'only rehearsal folders are removed');
+});
+
 test('a candidate that cannot open the copy fails the rehearsal and the copy is deleted', async t => {
   const home = mk(t), bad = mk(t);
   seedDatabase(home);

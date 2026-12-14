@@ -62,6 +62,20 @@ export async function rehearseMigration({ home, candidate, node = process.execPa
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 }
 
+// A crash during a rehearsal leaves its copy of the database and storage key behind. The caller holds the update lock,
+// so no rehearsal is running: every rehearsal-* folder under update-backup/ is stale. The saved copy (snapshot) is left alone.
+export function removeStaleRehearsals(home) {
+  const backup = path.join(home, 'update-backup');
+  let names;
+  try { names = fs.readdirSync(backup); } catch { return 0; }
+  let removed = 0;
+  for (const name of names) {
+    if (!/^rehearsal-[0-9a-f]+$/.test(name)) continue;
+    try { fs.rmSync(path.join(backup, name), { recursive: true, force: true }); removed++; } catch { /* retried at the next update */ }
+  }
+  return removed;
+}
+
 // What the old bridge already holds as unresolved, which stays fenced across the cutover: notifications whose delivery is uncertain.
 // Read-only and best effort; an unreadable database gives null and never blocks an update.
 export function carriedUncertain(home) {
