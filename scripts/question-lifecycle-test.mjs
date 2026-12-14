@@ -127,7 +127,7 @@ if(process.argv[2]==='--answer-racer') {
     const race=job('race');ask('race',race);
     const results=await Promise.all(Array.from({length:8},(_,i)=>new Promise((resolve,reject)=>{
       const child=spawn(process.execPath,[fileURLToPath(import.meta.url),'--answer-racer',file,'race','answer '+i,String(now)],{env:process.env,stdio:['ignore','pipe','pipe']});let output='',error='';
-      child.stdout.on('data',bytes=>output+=bytes);child.stderr.on('data',bytes=>error+=bytes);child.once('error',reject);child.once('exit',code=>{try{assert.equal(code,0,error);resolve(JSON.parse(output));}catch(e){reject(e);}});
+      child.stdout.on('data',bytes=>output+=bytes);child.stderr.on('data',bytes=>error+=bytes);child.once('error',reject);child.once('close',code=>{try{assert.equal(code,0,error);resolve(JSON.parse(output));}catch(e){reject(e);}});
     })));
     assert.equal(results.filter(result=>result.won).length,1);assert.equal(events('race').filter(event=>event.reason==='question:answer:Q').length,1);
     assert.match(store.questions('race')[0].answer,/^answer [0-7]$/);
