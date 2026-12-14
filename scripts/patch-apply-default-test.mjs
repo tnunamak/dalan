@@ -443,6 +443,8 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
       return row([head, changedParent ? 'e'.repeat(40) : base, changedTree ? 'f'.repeat(40) : tree].join(' '));
     }
     if (args.includes('rev-parse') && args.includes('HEAD')) return row(postCheck ? 'e'.repeat(40) : head);
+    // The target branch is not on this fictional remote, so nothing can have moved; the published branch's reads are counted below.
+    if (args.includes('ls-remote') && args.at(-1) === 'refs/heads/main') return row('');
     if (args.includes('ls-remote')) {
       const observed = ++remoteReads === 2 && finalTip !== undefined ? finalTip : remoteHead;
       return row(observed ? observed + ' ' + ref : '');
@@ -457,7 +459,7 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
   const producer = new Function(
     'path', 'materializeRepo', 'spawnSync', 'process', 'ghEnv', 'gitEnv', 'fs', 'publicationError',
     'applyPatch', 'createHash', 'decodePatchPathOutput', 'artifactSecretRule', 'artifactSecretRuleEpoch',
-    'redactSinkText', 'shellWord', 'prerequisiteError',
+    'redactSinkText', 'shellWord', 'prerequisiteError', 'BASE_ADVANCE', 'movedBaseLine', 'randomBytes',
     source.slice(marker, end) + '\nreturn materializePatch;',
   )(
     path, /^[a-z]+\/[a-z]+$/u,
@@ -478,10 +480,11 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
     { writeFileSync: () => {} }, (publicationCode, message) => Object.assign(new Error(message), { publicationCode }),
     () => { commands.push(['old-working-tree-apply']); }, createHash, bytes => bytes.toString('utf8'), artifactSecretRule, artifactSecretRuleEpoch,
     text => text, text => text, (code, message) => Object.assign(new Error(code + ': ' + message), { local_code: code }),
+    ['allow_same_ref', 'refuse'], () => '', () => Buffer.alloc(6),
   );
   const run = () => producer({
     dir: '/fixture/repo', temp: '/fixture/private', body, sha256: seal, baseSha: base, files,
-    repo: 'fixture/repo', branch: 'dalan/fixture-request', title, description,
+    repo: 'fixture/repo', branch: 'dalan/fixture-request', title, buildDescription: () => description,
     introduction, fetchBase: false, budget: {
       remaining: () => 100, git: (_dir, args, input, env, encoding) => {
         if (args.includes('apply')) assert.deepEqual(input, body);
@@ -578,7 +581,7 @@ test('materialize records final head drift or unavailable readback without anoth
       assertUnverifiedBranchReadback(error, {initial:'exact_prepared_head',final}, wording);
       return error.publicationCode === 'identity' && error.remote_effect?.draft_attempted === false;
     });
-    assert.equal(f.commands.filter(args => args.includes('ls-remote')).length,2);
+    assert.equal(f.commands.filter(args => args.includes('ls-remote') && args.at(-1) !== 'refs/heads/main').length,2);
     assert.equal(f.commands.filter(args => args.includes('push')).length,0);
     assert.equal(f.forgeCommands.filter(args => args.includes('create')).length,0);
   }
@@ -595,7 +598,7 @@ test('materialize preserves an exact independent draft observation after final b
     assert.ok(!rendered.includes(f.head) && !rendered.includes('/pull/1'));
     return error.publicationCode==='identity';
   });
-  assert.equal(f.commands.filter(args=>args.includes('ls-remote')).length,2);
+  assert.equal(f.commands.filter(args=>args.includes('ls-remote') && args.at(-1) !== 'refs/heads/main').length,2);
   assert.ok(!f.commands.some(args=>args.includes('push') || args.includes('fetch')));
   assert.equal(f.forgeCommands.filter(args=>args.includes('api')).length,1);
   assert.ok(!f.forgeCommands.some(args=>args.includes('create')));
@@ -614,7 +617,7 @@ test('materialize distinguishes well-formed adverse draft identity from malforme
     });
     assert.equal(f.forgeCommands.filter(args=>args.includes('api')).length,1);
     assert.ok(!f.forgeCommands.some(args=>args.includes('create')));
-    assert.equal(f.commands.filter(args=>args.includes('ls-remote')).length,1);
+    assert.equal(f.commands.filter(args=>args.includes('ls-remote') && args.at(-1) !== 'refs/heads/main').length,1);
     assert.ok(!f.commands.some(args=>args.includes('push')));
   }
 });

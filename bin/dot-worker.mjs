@@ -1364,10 +1364,14 @@ async function main() {
       }
       if(!/^[-\w]{8,128}$/.test(id??'') || (parsed.has('--dry-run') || parsed.has('--standing-only')) && parsed.has('--approve')) throw new Error(usage);
       readMaterializeGrant(defaultPath(home,'.config/dot-bridge/materialize.json'));
+      // The owner's per-repository choice for a base that moved lives in steward.json; an invalid file stops here, naming its fix.
+      const {loadStewardPolicy}=await import('../src/steward-policy.mjs'), {baseAdvanceOf,stewardPolicyFile}=await import('../src/steward-cli.mjs');
+      const baseAdvanceFor=baseAdvanceOf(loadStewardPolicy(stewardPolicyFile(home)));
       const headers={'x-owner-capability':receipt(id).token};
       result=await materialize({id, got:await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,headers), grantFile:defaultPath(home,'.config/dot-bridge/materialize.json'),
         dir:path.resolve(parsed.get('--dir')||process.cwd()), dryRun:parsed.has('--dry-run'), approve:parsed.has('--approve'),
-        standingOnly:parsed.has('--standing-only'), fetchBase:parsed.has('--standing-only'),
+        standingOnly:parsed.has('--standing-only'), fetchBase:parsed.has('--standing-only'), prBase:parsed.get('--base')??null,
+        baseAdvanceFor,
         recheck:()=>request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,headers),
         download:async art=>{
           const temp=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-download-')), file=path.join(temp,'patch.diff');

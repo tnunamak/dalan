@@ -37,7 +37,7 @@ try {
     }
     if(fs.existsSync(${JSON.stringify(path.join(root,'serial-latency'))}))
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,500);
-    if(fs.existsSync(${JSON.stringify(path.join(root,'stall-verification'))}) && args.includes('ls-remote') &&
+    if(fs.existsSync(${JSON.stringify(path.join(root,'stall-verification'))}) && args.includes('ls-remote') && args.at(-1).startsWith('refs/heads/dalan/') &&
       spawnSync('git',['--git-dir',${JSON.stringify(bare)},'show-ref','--verify',args.at(-1)]).status===0) {
       setTimeout(()=>process.exit(88),30000);
     } else {
