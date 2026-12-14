@@ -7,7 +7,8 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { planAffectedOrdinals, readTestChanges } from './test-affected.mjs';
 import { checkFixturePerformance, checkPerformance } from './check-test-performance.mjs';
-import { planHostedTestShards } from './hosted-test-shards.mjs';
+import { planHostedTestRunners } from './hosted-test-shards.mjs';
+import { parseHostedTimings } from './hosted-test-timings.mjs';
 
 const a = 'scripts/a-test.mjs';
 const b = 'scripts/b-test.mjs';
@@ -173,14 +174,39 @@ test('the checkout enforces the performance decisions', () => {
   assert.deepEqual(checkPerformance(), []);
 });
 
-test('hosted shards cover every original ordinal once, including identical commands', () => {
-  const source = JSON.stringify(['one slow command', 'quick command', 'quick command', 'new command']);
-  const timings = {'one slow command': 100, 'quick command': 1};
-  const plan = planHostedTestShards(source, timings, 2);
+test('hosted runners cover every original ordinal once and keep each isolation class in its lane', () => {
+  const commands = ['slow host', 'quick', 'quick', 'local', 'loop a', 'loop b', 'loop c', 'new unreviewed', 'unreviewed'];
+  const source = JSON.stringify(commands);
+  const timings = {'slow host': 100, quick: 1, local: 5, 'loop a': 40, 'loop b': 30, 'loop c': 20, unreviewed: 2};
+  const policy = {manifest_sha256: hash(source), local_lanes: 1, host: [1], local: [4], loopback: [2, 3, 5, 6, 7]};
+  const plan = planHostedTestRunners(source, timings, policy, {runners: 2, loopbackLanes: 2});
   assert.equal(plan.manifestSha256, hash(source));
-  assert.deepEqual(plan.matrix.include, [{shard: 1, ordinals: '1'}, {shard: 2, ordinals: '2,3,4'}]);
-  assert.deepEqual(planHostedTestShards(source, timings, 16).matrix.include.length, 4);
-  assert.throws(() => planHostedTestShards(source, timings, 0), /invalid test shard count/);
+  const runners = plan.matrix.include.map(entry => ({...entry, plan: JSON.parse(entry.plan)}));
+  assert.deepEqual(runners.map(runner => runner.shard), [1, 2]);
+  assert.deepEqual(runners.map(runner => runner.plan), [
+    {lanes: [{network: 'host', ordinals: [1]}, {network: 'loopback', ordinals: [5]},
+      {network: 'loopback', ordinals: [6]}], serial: []},
+    {lanes: [{network: 'host', ordinals: [4]}, {network: 'loopback', ordinals: [7]},
+      {network: 'loopback', ordinals: [2, 3]}], serial: [8, 9]},
+  ]);
+  const covered = runners.flatMap(runner => [...runner.plan.lanes.flatMap(lane => lane.ordinals), ...runner.plan.serial]);
+  assert.deepEqual(covered.sort((x, y) => x - y), commands.map((_, index) => index + 1));
+  assert.throws(() => planHostedTestRunners(source, timings, {...policy, manifest_sha256: hash('other')}),
+    /isolation policy does not match/);
+  assert.throws(() => planHostedTestRunners(source, timings, {...policy, local: [1]}), /repeats an ordinal/);
+  assert.throws(() => planHostedTestRunners(source, timings, policy, {runners: 0}), /invalid hosted runner count/);
+  assert.throws(() => planHostedTestRunners(source, timings, policy, {loopbackLanes: 0}), /invalid loopback lane count/);
+});
+
+test('hosted timings come from passing segment lines of the same manifest', () => {
+  const log = [
+    'Test shard 1\tRun tests\t2026-12-14T00:00:00Z === SEGMENT 2/3: PASS === 4.26s',
+    '=== SEGMENT 3/3: PASS, 1 check(s) SKIPPED === 1.04s',
+    '=== SEGMENT 1/3: FAIL exit=1 === 9.00s',
+    '=== SEGMENT 1/3: SKIP === 0.01s',
+  ].join('\n');
+  assert.deepEqual(parseHostedTimings(log, ['a', 'b', 'b']), {a: 0.1, b: 4.3});
+  assert.throws(() => parseHostedTimings(log, ['a', 'b']), /different test manifest/);
 });
 
 for (const {name, mode, cached, staleIndex, expected} of [

@@ -99,17 +99,18 @@ jobs:
           path: ~/apt-archives
           key: ${{ steps.apt-cache-key.outputs.key }}
       - run: npm ci --prefer-offline
+      # Each runner runs its reviewed lanes at once, then its unreviewed segments alone.
       - name: Run tests
         env:
           DALAN_HOST_CHECKS: '0'
           DALAN_CAPABILITY_FIXTURE_PROFILE: github-hosted
           DALAN_TEST_VERIFY_DEPENDENCIES: '1'
           DALAN_TEST_DEPENDENCY_PR_BASE: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
-          TEST_ORDINALS: ${{ matrix.ordinals }}
+          RUNNER_PLAN: ${{ matrix.plan }}
           MANIFEST_SHA256: ${{ needs.test-plan.outputs.manifest_sha256 }}
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          node scripts/test-segments.mjs --ordinals "$TEST_ORDINALS" --manifest-sha256 "$MANIFEST_SHA256"
+          node scripts/hosted-test-lanes.mjs --plan "$RUNNER_PLAN" --manifest-sha256 "$MANIFEST_SHA256"
 
   test:
     if: always()

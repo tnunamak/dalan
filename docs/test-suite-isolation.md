@@ -31,6 +31,29 @@ record existing timer-based polling and time-based controls by file. New
 fixtures should wait for readiness or completion, or use an injected clock
 for time-dependent behavior.
 
+## Hosted PR checks
+
+Every PR runs the full manifest on four GitHub-hosted runners. The account can
+run about 20 jobs at once, so the number of jobs per run sets how many PRs can
+be tested at the same time. `scripts/hosted-test-shards.mjs` balances the
+ordinals by the measured times in `scripts/test-hosted-timings.json` and by
+the reviewed classes in `scripts/test-qualification-policy.json`:
+
+- One shared-network lane runs the runner's host and local segments.
+- Three loopback lanes run under `bwrap --unshare-net --unshare-pid`.
+- After the lanes finish, the runner's unreviewed segments run with nothing else running.
+
+`scripts/hosted-test-lanes.mjs` stages one clean worktree per lane at the
+tested commit, with its own `npm ci`. Each lane is an ordinary
+`test-segments.mjs --ordinals` run with its own suite HOME, TMPDIR, unit suffix
+and dependency-read checks. A failed lane fails the shard and its log group
+shows the failing segment. Refresh the timings from a passing run when the
+estimated and actual shard times drift apart:
+
+```sh
+gh run view RUN_ID --log | node scripts/hosted-test-timings.mjs > scripts/test-hosted-timings.json
+```
+
 ## Parallel qualification
 
 The Linux checkout can run the full manifest under one CPU, memory, and process
