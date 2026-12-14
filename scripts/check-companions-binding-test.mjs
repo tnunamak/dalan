@@ -119,6 +119,14 @@ test('prepareCompanionFile freezes exactly the verified bytes read-only and repl
   assert.deepEqual(fs.readFileSync(again.hostPath), bytes);
 });
 
+test('the same bytes under two names freeze side by side, and neither disturbs the other', () => {
+  const bytes = Buffer.from('same\n'), digest = companionDigest(bytes), cacheDir = path.join(home, 'two-names');
+  const a = prepareCompanionFile({ bytes, digest, name: 'a/one.env', cacheDir }), b = prepareCompanionFile({ bytes, digest, name: 'b/two.env', cacheDir });
+  assert.notEqual(a.hostPath, b.hostPath);
+  assert.deepEqual(fs.readFileSync(a.hostPath), bytes); assert.deepEqual(fs.readFileSync(b.hostPath), bytes);
+  assert.equal(prepareCompanionFile({ bytes, digest, name: 'a/one.env', cacheDir }).hostPath, a.hostPath);
+});
+
 const linux = process.platform === 'linux';
 const sandbox = !(linux && spawnSync('/usr/bin/bwrap', ['--version']).status === 0) && 'Linux with bubblewrap required';
 test('a check reads the verified bytes at DALAN_COMPANION_PATH and cannot write to them', { skip: sandbox }, async () => {

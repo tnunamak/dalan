@@ -53,15 +53,18 @@ export const companionStore = ({ cacheDir } = {}) => path.resolve(cacheDir ?? de
 export function prepareCompanionFile({ bytes, digest, name, cacheDir }) {
   if (companionDigest(bytes) !== digest) throw failure('companion_digest_mismatch', 'the bytes to freeze do not match the approved digest');
   const base = path.basename(name).replace(/[^A-Za-z0-9._-]/g, '_') || 'companion';
-  const dir = path.join(companionStore({ cacheDir }), digest), file = path.join(dir, base);
+  const dir = path.join(companionStore({ cacheDir }), `${digest}.${base}`), file = path.join(dir, base);
   const intact = () => { try { const st = fs.lstatSync(file); return st.isFile() && st.uid === process.getuid() && (st.mode & 0o222) === 0 && companionDigest(fs.readFileSync(file)) === digest; } catch { return false; } };
   if (!intact()) {
     fs.mkdirSync(path.dirname(dir), { recursive: true, mode: 0o700 });
     fs.chmodSync(path.dirname(dir), 0o700);
-    if (fs.existsSync(dir)) { fs.chmodSync(dir, 0o700); fs.rmSync(dir, { recursive: true, force: true }); }
-    fs.mkdirSync(dir, { mode: 0o700 });
-    fs.writeFileSync(file, bytes, { mode: 0o400, flag: 'wx' });
-    fs.chmodSync(dir, 0o500);
+    // Build the directory privately and rename it into place, so a concurrent check never sees or removes a half-written one.
+    const stage = fs.mkdtempSync(path.join(path.dirname(dir), `.stage-${process.pid}-`));
+    fs.writeFileSync(path.join(stage, base), bytes, { mode: 0o400, flag: 'wx' });
+    fs.chmodSync(stage, 0o500);
+    if (fs.existsSync(dir)) { const old = `${dir}.replaced-${process.pid}-${Date.now()}`; fs.renameSync(dir, old); fs.chmodSync(old, 0o700); fs.rmSync(old, { recursive: true, force: true }); }
+    try { fs.renameSync(stage, dir); }
+    catch (error) { fs.chmodSync(stage, 0o700); fs.rmSync(stage, { recursive: true, force: true }); if (!intact()) throw error; }
     if (!intact()) throw failure('dependencies_invalid', 'the frozen companion file failed validation');
   }
   return { hostPath: file, sandboxPath: `/companions/${base}` };
