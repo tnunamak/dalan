@@ -1,0 +1,107 @@
+// Going back after a failed `dalan service update` must not drop work the owner committed since the snapshot (RollbackPastNewCommit, v3).
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test, { after } from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
+import { updateService, recoverService } from '../src/service-update.mjs';
+
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-rollback-rows-'));
+after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+const release = { name: '@tnunamak/dalan', version: '0.7.0', dist: { integrity: 'sha512-test' } };
+const catalogs = { codex: [{ name: 'ping', inputSchema: { type: 'object' } }] };
+
+function openDb(file) { return new DatabaseSync(file); }
+function seedDb(file) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const db = openDb(file);
+  db.exec(`CREATE TABLE assignments(request_id TEXT PRIMARY KEY, payload_hash TEXT, created_at TEXT, cancelled_at TEXT);
+    CREATE TABLE claims(claim_id TEXT PRIMARY KEY, request_id TEXT);
+    CREATE TABLE reports(receipt_id TEXT PRIMARY KEY, request_id TEXT, outcome TEXT);
+    INSERT INTO assignments VALUES('job-1','h1','2026-12-14T00:00:00Z',NULL);
+    INSERT INTO claims VALUES('claim-1','job-1');
+    INSERT INTO reports VALUES('receipt-1','job-1','completed');`);
+  db.close();
+}
+function fixture(onCandidateRestart) {
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(tmp, 'h-')));
+  const config = path.join(home, '.config', 'dot-bridge'), unitDir = path.join(home, 'units');
+  fs.mkdirSync(config, { recursive: true, mode: 0o700 }); fs.mkdirSync(unitDir, { recursive: true });
+  const repo = path.join(home, 'versions', '0.6.0', 'node_modules', '@tnunamak', 'dalan');
+  fs.mkdirSync(repo, { recursive: true });
+  fs.writeFileSync(path.join(repo, 'package.json'), JSON.stringify({ version: '0.6.0' }));
+  fs.symlinkSync(path.relative(home, repo), path.join(home, 'current'));
+  const receipt = { schema_version: 1, home, unit: 'dalan-unit', workers: ['codex'], repo, node: process.execPath, unit_dir: unitDir, auto_update: true };
+  fs.writeFileSync(path.join(config, 'service-install.json'), JSON.stringify(receipt), { mode: 0o600 });
+  fs.writeFileSync(path.join(config, 'workers.json'), JSON.stringify({ workers: { codex: { repos: [] } } }), { mode: 0o600 });
+  fs.writeFileSync(path.join(unitDir, 'dalan-unit.service'), `WorkingDirectory=${repo}\nExecStart=${process.execPath} ${repo}/src/server.mjs\n`, { mode: 0o600 });
+  const dbFile = path.join(home, '.local', 'share', 'dalan', 'bridge.db');
+  seedDb(dbFile);
+  let restarts = 0;
+  const seams = {
+    latestRelease: async () => release,
+    installRelease: async (_h, r) => { const c = path.join(home, 'versions', r.version, 'node_modules', '@tnunamak', 'dalan'); fs.mkdirSync(c, { recursive: true }); fs.writeFileSync(path.join(c, 'package.json'), JSON.stringify({ name: '@tnunamak/dalan', version: r.version })); return c; },
+    probeService: async h => ({ version: JSON.parse(fs.readFileSync(path.join(fs.realpathSync(path.join(h, 'current')), 'package.json'), 'utf8')).version, catalogs }),
+    probeCandidate: async () => ({ version: '0.7.0', catalogs }),
+    controlService: async (_r, action) => { if (action === 'restart' && ++restarts === 1) { onCandidateRestart?.(dbFile); throw new Error('candidate restart failed'); } },
+    healthTimeoutMs: 200,
+  };
+  return { home, repo, dbFile, seams, config };
+}
+const rows = file => { const db = openDb(file); try { return db.prepare('SELECT request_id, payload_hash FROM assignments ORDER BY request_id').all().map(r => `${r.request_id}:${r.payload_hash}`); } finally { db.close(); } };
+const outcomeOf = home => JSON.parse(fs.readFileSync(path.join(home, 'update-result.json'), 'utf8')).outcome;
+
+test('a failed update with nothing committed since the snapshot rolls back as before', async () => {
+  const f = fixture();
+  await assert.rejects(updateService({ home: f.home }, f.seams), /candidate restart failed/);
+  assert.equal(outcomeOf(f.home), 'rolled_back');
+  assert.deepEqual(rows(f.dbFile), ['job-1:h1']);
+  assert.equal(fs.realpathSync(path.join(f.home, 'current')), f.repo);
+});
+
+for (const [name, change, expectRows] of [
+  ['a new job', db => db.exec("INSERT INTO assignments VALUES('job-2','h2','2026-12-14T01:00:00Z',NULL)"), ['job-1:h1', 'job-2:h2']],
+  ['an edit to an existing job in place', db => db.exec("UPDATE assignments SET payload_hash='forged' WHERE request_id='job-1'"), ['job-1:forged']],
+  ['a cancel', db => db.exec("UPDATE assignments SET cancelled_at='2026-12-14T02:00:00Z' WHERE request_id='job-1'"), ['job-1:h1']],
+  ['a new result receipt', db => db.exec("INSERT INTO reports VALUES('receipt-2','job-1','completed')"), ['job-1:h1']],
+]) {
+  test(`a rollback does not replace data that holds ${name} made after the snapshot`, async () => {
+    const f = fixture(file => { const db = openDb(file); try { change(db); } finally { db.close(); } });
+    await assert.rejects(updateService({ home: f.home }, f.seams), /rollback_past_new_commit: the rollback was not done/);
+    assert.equal(outcomeOf(f.home), 'rollback_failed');
+    assert.deepEqual(rows(f.dbFile), expectRows, 'the current database is untouched');
+    assert.ok(fs.existsSync(path.join(f.home, 'update-backup', 'snapshot')), 'the saved copy is kept');
+    assert.ok(fs.existsSync(path.join(f.home, 'update-transaction.json')), 'the journal is kept so the owner can decide');
+  });
+}
+
+test('a rollback is refused when the saved copy of the database cannot be read but a live database exists', async () => {
+  const f = fixture();
+  const seams = { ...f.seams, controlService: async (_r, action) => {
+    if (action === 'restart') { fs.writeFileSync(path.join(f.home, 'update-backup', 'snapshot', '.local', 'share', 'dalan', 'bridge.db'), 'not a database'); throw new Error('candidate restart failed'); }
+  } };
+  await assert.rejects(updateService({ home: f.home }, seams), /rollback_past_new_commit: the rollback was not done. The copy of your data saved before the update cannot be read/);
+  assert.deepEqual(rows(f.dbFile), ['job-1:h1']);
+});
+
+test('recovery at service start takes the same decision as the live rollback', async () => {
+  const f = fixture();
+  // Interrupt after the switch: snapshot taken, new service already wrote a job, journal says switched.
+  const snapshot = path.join(f.home, 'update-backup', 'snapshot');
+  fs.mkdirSync(snapshot, { recursive: true });
+  fs.cpSync(path.join(f.home, '.config'), path.join(snapshot, '.config'), { recursive: true });
+  fs.cpSync(path.join(f.home, '.local'), path.join(snapshot, '.local'), { recursive: true });
+  fs.writeFileSync(path.join(snapshot, '.snapshot-complete.json'), JSON.stringify({ complete: true, roots: { '.config': true, '.local': true } }));
+  const candidate = path.join(f.home, 'versions', '0.7.0', 'node_modules', '@tnunamak', 'dalan');
+  fs.mkdirSync(candidate, { recursive: true }); fs.writeFileSync(path.join(candidate, 'package.json'), JSON.stringify({ name: '@tnunamak/dalan', version: '0.7.0' }));
+  const oldReceipt = JSON.parse(fs.readFileSync(path.join(f.config, 'service-install.json'), 'utf8'));
+  fs.unlinkSync(path.join(f.home, 'current')); fs.symlinkSync(path.relative(f.home, candidate), path.join(f.home, 'current'));
+  const unitFile = path.join(f.home, 'units', 'dalan-unit.service');
+  fs.writeFileSync(path.join(f.home, 'update-transaction.json'), JSON.stringify({ home: f.home, oldRepo: f.repo, candidate, snapshot, unitFile, oldUnit: fs.readFileSync(unitFile, 'utf8'), oldCatalogs: catalogs, oldVersion: '0.6.0', oldReceipt, phase: 'switched' }), { mode: 0o600 });
+  const db = openDb(f.dbFile); db.exec("INSERT INTO assignments VALUES('job-2','h2','2026-12-14T01:00:00Z',NULL)"); db.close();
+  assert.throws(() => recoverService({ home: f.home }), /rollback_past_new_commit: the rollback was not done/);
+  assert.deepEqual(rows(f.dbFile), ['job-1:h1', 'job-2:h2']);
+  assert.ok(fs.existsSync(snapshot), 'the saved copy is kept');
+  assert.equal(fs.realpathSync(path.join(f.home, 'current')), candidate, 'nothing was switched back');
+});

@@ -6,6 +6,7 @@ import { defaultPath } from './paths.mjs';
 import { acquireUpdateLock } from './service-update-lock.mjs';
 import { writeAtomic } from './as-files.mjs';
 import { observeServiceHome, homeStorageRefusal, storageObservationRecord } from './home-storage.mjs';
+import { historyState } from './restore-witness.mjs';
 import { latestRelease as defaultLatest, installRelease as defaultInstall, probeService as defaultProbe, probeCandidate as defaultCandidate, controlService as defaultControl, sealServiceRestart } from './service-update-runtime.mjs';
 
 // The package this install came from. A fork or renamed package updates itself from its own name.
@@ -256,9 +257,26 @@ function readJournal(home) {
   if (path.resolve(realHome(path.dirname(tx.snapshot)), path.basename(tx.snapshot)) !== path.join(home, 'update-backup', 'snapshot')) fail('update transaction snapshot path is invalid');
   return { file, tx };
 }
+// Going back to the saved state must not drop jobs, claims or results the owner has committed since the snapshot (docs/design/target-architecture-v3.md,
+// `RollbackPastNewCommit`). The same history digest `dalan restore` uses decides it. A live database that cannot be read keeps the earlier behavior;
+// a snapshot copy that cannot be read when a live database exists is refused, because nothing proves what the rollback would discard.
+function refuseRollbackPastNewRows(home, tx) {
+  const relative = path.relative(home, defaultPath(home, '.local/share/dot-bridge/bridge.db'));
+  const live = path.join(home, relative), saved = path.join(tx.snapshot, relative);
+  if (!fs.existsSync(live)) return;
+  let now;
+  try { now = historyState(live); } catch { return; }
+  let before = null;
+  if (fs.existsSync(saved)) { try { before = historyState(saved); } catch { before = undefined; } }
+  const rows = state => Object.values(state.high_water).reduce((sum, n) => sum + (typeof n === 'number' ? n : 0), 0);
+  if (before && before.history_digest === now.history_digest) return;
+  if (before === null && rows(now) === 0) return;
+  fail(`rollback_past_new_commit: the rollback was not done. ${before === undefined ? 'The copy of your data saved before the update cannot be read' : 'Your data holds jobs, claims or results newer than the copy saved before the update'}, so putting that copy back could lose work. Nothing was changed. Your current data is ${live}; the saved copy is ${saved}. Keep both; \`dalan restore --archive\` reads a copy without replacing anything.`);
+}
 // Put the old package, unit and saved state back on disk. Touches no service and probes nothing.
 function restoreFiles(home, tx) {
   validateSnapshot(tx);
+  refuseRollbackPastNewRows(home, tx);
   select(home, tx.oldRepo);
   if (tx.unitFile && tx.oldUnit != null) atomic(tx.unitFile, tx.oldUnit);
   for (const item of ['.config', '.local']) replaceTree(path.join(tx.snapshot, item), path.join(home, item));
