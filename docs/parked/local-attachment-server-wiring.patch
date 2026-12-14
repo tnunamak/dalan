@@ -1,0 +1,1025 @@
+diff --git a/bin/dot-worker.mjs b/bin/dot-worker.mjs
+index 7dcba749..824e9f47 100755
+--- a/bin/dot-worker.mjs
++++ b/bin/dot-worker.mjs
+@@ -687,10 +687,34 @@ async function main() {
+         if(!json) { result=`Verified ${work}: input ${result.input_tree}, output ${result.output_tree} (${result.verification_id}). Accept it with dalan accept ${work}.`; plainOutput=true; }
+         break;
+       }
+-      result=localAttachmentCommand(args);
+-      if(!json) {
+-        const lines=[`Local preview for ${result.repo}. Nothing sent; sending is not available.`,
++      const operatorHeaders=()=>({'x-operator-key':operator()});
++      let routeAvailable=false,recipient=null;
++      if(args[0]==='preview') {
++        // A bridge that is down or older only means the preview says sending is unavailable.
++        try { routeAvailable=(await request('/requester-capabilities','GET',undefined,{},5000)).local_attachment_route==='bridge-workspace'; } catch {}
++        const named=args.indexOf('--worker');
++        if(routeAvailable&&named>0&&typeof args[named+1]==='string')
++          try { recipient=(await request(`/local-attachments/recipient?worker=${encodeURIComponent(args[named+1])}`,'GET',undefined,operatorHeaders(),5000)).recipient; } catch {}
++      }
++      const bridge={request:(route,method,payload)=>request(route,method,payload,operatorHeaders()),
++        // The same owner receipt submit writes, so get, wait and result work for the sent job.
++        ownerToken:(id,body)=>{
++          let saved=null;try{saved=receipt(id);}catch(error){if(error.code!=='ENOENT')throw error;}
++          if(saved&&saved.body!==undefined&&JSON.stringify(canonical(JSON.parse(saved.body)))!==JSON.stringify(canonical(body)))
++            throw Object.assign(new Error('request_id conflict with local receipt'),{local_code:'receipt_conflict'});
++          return (saved??writeReceipt(id,randomBytes(32).toString('hex'),JSON.stringify(body),'none',false,false,{source:'agent'},producerId())).token;
++        }};
++      result=await localAttachmentCommand(args,{routeAvailable,recipient,bridge});
++      if(!json&&args[0]==='send') {
++        result=[`Sent ${result.request_id} to ${result.worker} with local changes. Binding ${result.binding_sha256}, readable until ${new Date(result.expires_at).toISOString()}.`,
++          ...result.selected.map(({path,disposition})=>`Include ${path}: ${disposition}`),
++          ...result.omitted.map(({path,reason})=>`Omit ${path}: ${reason.replaceAll('_',' ')}`)].join('\n');plainOutput=true;
++      } else if(!json&&args[0]!=='preview') {
++        result=JSON.stringify(result,null,2);plainOutput=true;
++      } else if(!json) {
++        const lines=[`Local preview for ${result.repo}. Nothing sent; ${result.send_available?'this bridge can send it with dalan attachment send':'sending is not available'}.`,
+           `Manifest ${result.manifest_sha256} (${result.patch_bytes} patch bytes)`,
++          ...(result.recipient_principal?[`Recipient ${result.worker}: ${result.recipient_principal}`]:[]),
+           ...result.selected.map(({path,disposition})=>`Include ${path}: ${disposition}`),
+           ...result.omitted.map(({path,reason})=>`Omit ${path}: ${reason.replaceAll('_',' ')}`)];
+         result=lines.join('\n');plainOutput=true;
+diff --git a/scripts/local-attachment-cli.test.mjs b/scripts/local-attachment-cli.test.mjs
+index b9d67d65..6e6fad47 100644
+--- a/scripts/local-attachment-cli.test.mjs
++++ b/scripts/local-attachment-cli.test.mjs
+@@ -7,7 +7,7 @@ import { test } from 'node:test';
+ import { localAttachmentCommand } from '../src/local-attachment-cli.mjs';
+ 
+ const tree='a'.repeat(40), manifestHash='b'.repeat(64);
+-test('explicit preview captures once; a send is typed unavailable without touching capture or policy',()=>{
++test('explicit preview captures once; a send is typed unavailable without touching capture or policy',async()=>{
+   let reads=0,captures=0;
+   const deps={cwd:'/fixture',readPolicy(){reads++;return {paths:['local-config']};},capture(options){
+     captures++;assert.deepEqual(options,{checkout:'/fixture',repo:'example/repo',publishedBase:tree,
+@@ -21,11 +21,15 @@ test('explicit preview captures once; a send is typed unavailable without touchi
+   assert.deepEqual(preview.selected,[{path:'note.txt',disposition:'modified'}]);
+   assert.deepEqual(preview.omitted,[{path:'local-config/settings.json',reason:'withheld_path'}]);
+   assert.doesNotMatch(JSON.stringify(preview),/ordinary fixture bytes/);
+-  assert.throws(()=>localAttachmentCommand(['send','--work','req_fixture','--confirm-manifest',manifestHash],deps),
++  const fullSend=['send','--work','req_fixture','--file','job.json','--worker','dot','--repo','example/repo','--base',tree,
++    '--path','note.txt','--confirm-manifest',manifestHash,'--confirm-recipient','builtin:dot'];
++  await assert.rejects(localAttachmentCommand(fullSend,deps),
+     error=>error.local_code==='local_attachment_send_unavailable'&&
+       /Nothing was read or sent\. No fallback was attempted\./.test(error.message)&&
+       /published commit and worker you have explicitly approved/.test(error.message));
+   assert.throws(()=>localAttachmentCommand(['send','--work','req_fixture'],deps),{local_code:'invalid_attachment_arguments'});
++  assert.throws(()=>localAttachmentCommand(['send','--work','req_fixture','--confirm-manifest',manifestHash],deps),{local_code:'invalid_attachment_arguments'});
++  assert.throws(()=>localAttachmentCommand(['revoke','--work','req_fixture'],deps),{local_code:'local_attachment_send_unavailable'});
+   assert.throws(()=>localAttachmentCommand(['preview','--repo','example/repo','--base',tree],deps),{local_code:'invalid_attachment_arguments'});
+   assert.equal(reads,1);assert.equal(captures,1);
+ });
+@@ -65,7 +69,7 @@ test('CLI preview produces only metadata from a real inert Git fixture',t=>{
+   assert.doesNotMatch(empty.stdout,/stone/);
+   assert.equal(empty.stdout.includes(repo),false);
+   const send=cli('send','--work','req_fixture','--confirm-manifest',p.manifest_sha256,'--json');
+-  assert.equal(send.status,1);assert.equal(JSON.parse(send.stderr).code,'local_attachment_send_unavailable');
++  assert.equal(send.status,1);assert.equal(JSON.parse(send.stderr).code,'invalid_attachment_arguments');
+   assert.equal(git('rev-parse','HEAD'),base);
+ });
+ 
+@@ -107,3 +111,36 @@ test('preview guidance counts only kept manifest rows and never turns them into
+     assert.doesNotMatch(JSON.stringify(outcome.guidance),/note\.txt|local-settings\.txt|example\/repo/);
+   }
+ });
++
++test('send captures twice around the recipient lookup and submits only the confirmed snapshot',async()=>{
++  const job={schema_version:1,request_id:'req_fixture',brief:'b',expected_output:'e',execution_scope:'read-only',inputs:[{github_repo:'example/repo',base_sha:tree}]};
++  const snapshots=[];
++  const deps=(manifests,principal='principal-1')=>{
++    const calls=[];
++    return {calls,cwd:'/private-fixture-checkout',now:()=>1_000,readPolicy:()=>({paths:[]}),readFile:()=>Buffer.from(JSON.stringify(job)),
++      capture(){const m=manifests.shift();snapshots.push(m);return {patch:Buffer.from('fixture patch bytes'),manifest_sha256:m,
++        manifest:{patch_sha256:'c'.repeat(64),entries:[{path:'note.txt',disposition:'modified'}],omissions:[]}};},
++      bridge:{request:async(route,method,payload)=>{calls.push({route,method,payload});
++        if(route.startsWith('/local-attachments/recipient'))return {recipient:{principal,route:'bridge-workspace'},max_expires_in_ms:48*3600000};
++        return {request_id:'req_fixture',local_attachment:{binding_sha256:'d'.repeat(64),expires_at:1_000+3600000}};},
++        ownerToken:async()=>'owner-token'}};
++  };
++  const argv=hours=>['send','--work','req_fixture','--file','job.json','--worker','dot','--repo','example/repo','--base',tree,
++    '--path','note.txt','--confirm-manifest',manifestHash,'--confirm-recipient','principal-1',...(hours?['--expires-in-hours',hours]:[])];
++  const ok=deps([manifestHash,manifestHash]);
++  const sent=await localAttachmentCommand(argv('1'),ok);
++  assert.equal(sent.sent,true);assert.equal(sent.binding_sha256,'d'.repeat(64));
++  const submit=ok.calls.find(c=>c.route==='/local-attachments/submit').payload;
++  assert.equal(submit.execution,'host');assert.equal(submit.approval.expires_at,1_000+3600000);
++  assert.equal(Buffer.from(submit.patch_base64,'base64').toString(),'fixture patch bytes');
++  assert.doesNotMatch(JSON.stringify(sent),/fixture patch bytes|private-fixture-checkout/);
++  const changed=deps([manifestHash,'e'.repeat(64)]);
++  await assert.rejects(localAttachmentCommand(argv(),changed),{local_code:'attachment_snapshot_changed'});
++  assert.equal(changed.calls.some(c=>c.route==='/local-attachments/submit'),false);
++  const stranger=deps([manifestHash,manifestHash],'principal-2');
++  await assert.rejects(localAttachmentCommand(argv(),stranger),{local_code:'attachment_recipient_mismatch'});
++  assert.equal(stranger.calls.some(c=>c.route==='/local-attachments/submit'),false);
++  const tooLong=deps([manifestHash,manifestHash]);
++  await assert.rejects(localAttachmentCommand(argv('49'),tooLong),{local_code:'attachment_invalid_expiry'});
++  assert.equal(tooLong.calls.some(c=>c.route==='/local-attachments/submit'),false);
++});
+diff --git a/scripts/local-attachment-result-e2e.mjs b/scripts/local-attachment-result-e2e.mjs
+index c1f94dd1..ff745632 100644
+--- a/scripts/local-attachment-result-e2e.mjs
++++ b/scripts/local-attachment-result-e2e.mjs
+@@ -86,7 +86,10 @@ test('a result on sent local edits is verified, accepted once, applied only onto
+   const env = {
+     PATH: process.env.PATH, HOME: home, DALAN_HOME: home,
+     DALAN_LEGACY_PROFILE: '1', DALAN_CATALOG_PROFILE: 'batch-claim-v1', DALAN_PORT: '0', DALAN_BIND_HOST: '127.0.0.1', DALAN_AUTH_MODE: 'oauth', DALAN_TEST_OAUTH: '1',
+-    DALAN_ENABLE_WORKSPACE: '1', DALAN_HOST_CHECKS: 'off', DALAN_ENABLE_T3_TOOLS: '0',
++    DALAN_ENABLE_WORKSPACE: '1', DALAN_HOST_CHECKS: '1', DALAN_ENABLE_T3_TOOLS: '0',
++    // `dalan attachment send` asks for host execution, which an implementation job admits only with host checks on
++    // and a whole-repository scope.
++    DALAN_HOST_CHECK_UNIT_SUFFIX: process.env.DALAN_HOST_CHECK_UNIT_SUFFIX ?? `attach-result-${process.pid}`,
+     DALAN_WORKSPACE_ROOT: join(home, 'workspace'), DALAN_GITHUB_REPO_URL_EXAMPLE_HOWNER_SFIXTURE: repo,
+   };
+   let service, port;
+@@ -136,7 +139,7 @@ test('a result on sent local edits is verified, accepted once, applied only onto
+   const binding = work => JSON.parse(db.prepare('SELECT binding FROM local_attachment_bindings WHERE work=?').get(work).binding);
+   const evidence = work => ok(dalan(['get', work])).report.workspace_evidence;
+   const job = (id, extra = {}) => ({ schema_version: 1, request_id: id, brief: 'Change the second line of src/a.txt.', expected_output: 'a patch',
+-    execution_scope: 'implementation', scope_paths: ['src/a.txt'], inputs: [{ github_repo: repoName, base_sha: base }], ...extra });
++    execution_scope: 'implementation', scope_paths: ['.'], inputs: [{ github_repo: repoName, base_sha: base }], ...extra });
+   const writeJob = (id, extra) => { const file = join(home, `${id}.json`); fs.writeFileSync(file, JSON.stringify(job(id, extra))); return file; };
+   const previewArgs = ['--repo', repoName, '--base', base, '--path', 'src/a.txt'];
+   const counters = () => Object.fromEntries(Object.entries(ok(dalan(['metrics'])).local_attachments).map(([name, m]) => [name, m.value]));
+@@ -155,6 +158,10 @@ test('a result on sent local edits is verified, accepted once, applied only onto
+       '--confirm-manifest', shown.manifest_sha256, '--confirm-recipient', shown.recipient_principal]));
+   };
+   try {
++    // The owner grants publication on the worker's relationship, so an ordinary result can open a draft by standing permission.
++    const relationship = ok(dalan(['relationships', 'list'])).relationships.find(r => r.counterpart_ref === 'dot');
++    ok(dalan(['relationships', 'publish', relationship.relationship_id, '--grant', `repo:${repoName}`]));
++
+     // (7, before) nothing sent yet: every counter is zero.
+     assert.deepEqual(counters(), { selected: 0, omitted: 0, unsupported: 0, refused: 0, served: 0, verified: 0, accepted: 0, used: 0 });
+ 
+@@ -193,13 +200,13 @@ test('a result on sent local edits is verified, accepted once, applied only onto
+     assert.deepEqual(forgeWrites(), []);
+     // A follow-up that carries the result is forbidden the same way.
+     const follow = 'req_attach_result_follow';
+-    ok(dalan(['submit', '--file', writeJob(follow, { brief: 'Follow up on the earlier change to src/a.txt.' }), '--follows', one, '--execution', 'none']));
++    ok(dalan(['submit', '--file', writeJob(follow, { brief: 'Follow up on the earlier change to src/a.txt.' }), '--follows', one, '--execution', 'none', '--consumer', 'owner-digest']));
+     await work(follow, plainPatch);
+     refusedOrForbidden(dalan(['materialize', follow, '--standing-only', '--dir', pub], { cwd: pub }));
+     assert.deepEqual(forgeWrites(), []);
+     // A published-only job opens exactly one draft.
+     const plain = 'req_attach_result_plain';
+-    ok(dalan(['submit', '--file', writeJob(plain), '--execution', 'none']));
++    ok(dalan(['submit', '--file', writeJob(plain), '--execution', 'none', '--consumer', 'owner-digest']));
+     await work(plain, plainPatch);
+     const draft = ok(dalan(['materialize', plain, '--standing-only', '--dir', pub], { cwd: pub }));
+     assert.match(draft.pr_url ?? '', /\/pull\/1$/, JSON.stringify(draft));
+@@ -258,8 +265,12 @@ test('a result on sent local edits is verified, accepted once, applied only onto
+     assert.notEqual(stranger.status, 200);
+ 
+     // (7) the counters: four sends of one file each, all served; three verified; two accepted, and so used (one also
+-    // applied); one refused send. A finished job alone never counts as used.
+-    assert.deepEqual(counters(), { selected: 4, omitted: 0, unsupported: 0, refused: 1, served: 4, verified: 3, accepted: 2, used: 2 });
++    // applied). Two refusals: the send to a stranger, and the revoked run's workspace, which the bridge would not open
++    // for its check before finish. A finished job alone never counts as used.
++    assert.deepEqual(db.prepare('SELECT work,code FROM local_attachment_refusals ORDER BY id').all().map(r => ({ ...r })), [
++      { work: revoked, code: 'attachment_revoked' }, { work: 'req_attach_result_stranger', code: 'attachment_audience_mismatch' }]);
++    assert.deepEqual(counters(), { selected: 4, omitted: 0, unsupported: 0, refused: 2, served: 4, verified: 3, accepted: 2, used: 2 },
++      JSON.stringify(db.prepare('SELECT work,code FROM local_attachment_refusals').all()));
+   } finally {
+     db.close();
+     if (service.exitCode === null && service.signalCode === null) { const stopped = once(service, 'exit'); service.kill('SIGTERM'); await stopped; }
+diff --git a/scripts/local-attachment-route-e2e.mjs b/scripts/local-attachment-route-e2e.mjs
+new file mode 100644
+index 00000000..979b9d62
+--- /dev/null
++++ b/scripts/local-attachment-route-e2e.mjs
+@@ -0,0 +1,262 @@
++// A real bridge, a real Git checkout and the real CLI: chosen local edits reach the named worker through its bridge
++// workspace only, only while its claim is live, and never by any other route.
++import assert from 'node:assert/strict';
++import { createHash, generateKeyPairSync, sign } from 'node:crypto';
++import fs from 'node:fs';
++import http from 'node:http';
++import { homedir } from 'node:os';
++import { join } from 'node:path';
++import { spawn, spawnSync } from 'node:child_process';
++import { once } from 'node:events';
++import { test } from 'node:test';
++import { DatabaseSync } from 'node:sqlite';
++import { setTimeout as delay } from 'node:timers/promises';
++import { fetchForPublicHost } from '../src/test-support/public-host-fetch.mjs';
++import { portFromListeningBanner } from '../src/test-support/port.mjs';
++import { adminSocketPath } from '../src/admin-socket.mjs';
++import { captureLocalAttachment } from '../src/local-attachment-capture.mjs';
++import { canonicalJson } from '../packages/job-core/protocol/canonical.mjs';
++
++const subject = 'worker-subject', otherSubject = 'other-subject';
++const sha = bytes => createHash('sha256').update(bytes).digest('hex');
++const b64url = value => Buffer.from(JSON.stringify(value)).toString('base64url');
++const repoName = 'example-owner/fixture';
++const fixtureSecret = ['gh', 'p_', 'abcdefghijklmnopqrstuvwxyz', '1234567890'].join('');
++const selected = ['src/a.txt', 'src/b.txt', 'src/new.txt'];
++const local = { 'src/a.txt': 'local commit a\n', 'src/b.txt': 'staged b\n', 'src/new.txt': 'untracked new\n' };
++
++test('local edits reach only the named worker through its live bridge workspace claim', { timeout: 120_000 }, async () => {
++  const scratch = join(homedir(), '.tmp');
++  fs.mkdirSync(scratch, { recursive: true });
++  const home = fs.mkdtempSync(join(scratch, 'local-attachment-route-'));
++  const config = join(home, '.config/dot-bridge');
++  const data = join(home, '.local/share/dot-bridge');
++  const repo = join(home, 'repo');
++  fs.mkdirSync(config, { recursive: true });
++  fs.mkdirSync(join(repo, 'src'), { recursive: true });
++  const git = (...args) => {
++    const result = spawnSync('git', ['-C', repo, ...args], { encoding: 'utf8' });
++    assert.equal(result.status, 0, result.stderr);
++    return result.stdout.trim();
++  };
++  git('init', '-q'); git('config', 'user.name', 'Fixture'); git('config', 'user.email', 'fixture@example.test');
++  for (const [file, text] of Object.entries({ 'src/a.txt': 'published a\n', 'src/b.txt': 'published b\n', 'src/gone.txt': 'to delete\n',
++    'src/cred.txt': `token=${fixtureSecret}\nkeep\n`, 'src/private.txt': 'owner only\n' })) fs.writeFileSync(join(repo, file), text);
++  git('add', '.'); git('commit', '-qm', 'published');
++  const base = git('rev-parse', 'HEAD');
++  // A local commit, a staged edit and an untracked file: the three kinds of unpublished change.
++  fs.writeFileSync(join(repo, 'src/a.txt'), local['src/a.txt']); git('commit', '-qam', 'local only');
++  fs.writeFileSync(join(repo, 'src/b.txt'), local['src/b.txt']); git('add', 'src/b.txt');
++  fs.writeFileSync(join(repo, 'src/new.txt'), local['src/new.txt']);
++  const localHead = git('rev-parse', 'HEAD');
++  fs.writeFileSync(join(config, 'submission-policy.json'), JSON.stringify({ version: 1, exceptions: [], sensitive_paths: ['src/private.txt'] }), { mode: 0o600 });
++
++  const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
++  const key = { ...publicKey.export({ format: 'jwk' }), kid: 'attach-test', use: 'sig' };
++  const jwks = http.createServer((_req, res) => res.end(JSON.stringify({ keys: [key] })));
++  jwks.listen(0, '127.0.0.1');
++  await once(jwks, 'listening');
++  const issuer = `http://127.0.0.1:${jwks.address().port}/realm`;
++  const audience = 'https://dot-bridge.test';
++  const worker = (sub) => ({ workspaceAllowed: true, repos: [repoName], connections: [{ issuer, subject: sub, client_id: 'fixture-client' }] });
++  fs.writeFileSync(join(config, 'workers.json'), JSON.stringify({ workers: { dot: worker(subject), other: worker(otherSubject) } }), { mode: 0o600 });
++  fs.writeFileSync(join(config, 'oauth.env'), `OAUTH_ISSUER=${issuer}\nOAUTH_AUDIENCE=${audience}\nOAUTH_JWKS_URI=http://127.0.0.1:${jwks.address().port}/jwks\nOAUTH_ALLOWED_SUBJECTS=${subject},${otherSubject}\n`, { mode: 0o600 });
++  const env = {
++    PATH: process.env.PATH, HOME: home, DALAN_HOME: home,
++    DALAN_LEGACY_PROFILE: '1', DALAN_CATALOG_PROFILE: 'batch-claim-v1', DALAN_PORT: '0', DALAN_BIND_HOST: '127.0.0.1', DALAN_AUTH_MODE: 'oauth', DALAN_TEST_OAUTH: '1',
++    DALAN_ENABLE_WORKSPACE: '1', DALAN_HOST_CHECKS: 'off', DALAN_ENABLE_T3_TOOLS: '0',
++    DALAN_WORKSPACE_ROOT: join(home, 'workspace'), DALAN_GITHUB_REPO_URL_EXAMPLE_HOWNER_SFIXTURE: repo,
++  };
++  let service, port, db;
++  try {
++  await new Promise((resolve, reject) => {
++    let logs = '';
++    service = spawn(process.execPath, [new URL('../src/server.mjs', import.meta.url).pathname], { env, stdio: ['ignore', 'pipe', 'pipe'] });
++    const append = chunk => { logs += chunk; const bound = portFromListeningBanner(logs); if (bound && logs.includes('admin socket ')) { port = bound; resolve(); } };
++    service.stdout.on('data', append); service.stderr.on('data', append);
++    service.once('exit', code => reject(new Error(`bridge exited during startup (${code}): ${logs}`)));
++    service.once('error', reject);
++  });
++  const operator = fs.readFileSync(join(config, 'operator.key'), 'utf8').trim();
++  const admin = (route, body, method = 'POST') => new Promise((resolve, reject) => {
++    const req = http.request({ socketPath: adminSocketPath(data), path: route, method,
++      headers: { 'content-type': 'application/json', 'x-operator-key': operator } }, res => {
++      const chunks = [];
++      res.on('data', chunk => chunks.push(chunk));
++      res.on('end', () => { try { resolve({ status: res.statusCode, body: JSON.parse(Buffer.concat(chunks).toString('utf8')) }); } catch (error) { reject(error); } });
++    });
++    req.on('error', reject);
++    req.end(body === undefined ? '' : JSON.stringify(body));
++  });
++  const pathSecret = fs.readFileSync(join(config, 'env'), 'utf8').match(/BRIDGE_PATH_SECRET=(.+)/)[1];
++  const fetch = fetchForPublicHost(new URL(audience).hostname);
++  const call = async (name, args = {}, sub = subject) => {
++    const payload = b64url({ iss: issuer, aud: audience, exp: Math.floor(Date.now() / 1000) + 300, sub, azp: 'fixture-client', scope: 'dot-bridge.read dot-bridge.work' });
++    const unsigned = `${b64url({ alg: 'RS256', kid: key.kid })}.${payload}`;
++    const jwt = `${unsigned}.${sign('RSA-SHA256', Buffer.from(unsigned), privateKey).toString('base64url')}`;
++    const res = await fetch(`http://127.0.0.1:${port}/${pathSecret}/mcp`, {
++      method: 'POST', headers: { authorization: `Bearer ${jwt}`, 'content-type': 'application/json' },
++      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
++    });
++    const wire = await res.json();
++    const envelope = wire.result;
++    return envelope && !envelope.isError ? { ok: true, record: JSON.parse(envelope.content[0].text) } : { ok: false, error: envelope?.content[0].text ?? JSON.stringify(wire) };
++  };
++  const ok = result => { assert.equal(result.ok, true, result.error); return result.record; };
++  const refused = (result, pattern) => { assert.equal(result.ok, false, JSON.stringify(result)); assert.match(result.error, pattern); for (const text of Object.values(local)) assert(!result.error.includes(text)); };
++  const cli = (...argv) => spawnSync(process.execPath, [new URL('../bin/dalan.mjs', import.meta.url).pathname, 'attachment', ...argv, '--json'],
++    { cwd: repo, encoding: 'utf8', env: { PATH: process.env.PATH, HOME: home, DALAN_HOME: home } });
++  const cliCode = result => { assert.equal(result.status, 1, result.stdout); return JSON.parse(result.stderr).code; };
++  db = new DatabaseSync(join(data, 'bridge.db'), { timeout: 5000 });
++  const count = (table, where = '1', ...args) => db.prepare(`SELECT count(*) n FROM ${table} WHERE ${where}`).get(...args).n;
++  const rowsFor = work => ({ bindings: count('local_attachment_bindings', 'work=?', work), manifests: count('local_attachment_manifests', 'work=?', work),
++    artifacts: count('artifacts', "request_id=? AND kind='local_attachment'", work), jobs: count('assignments', 'request_id=?', work) });
++  const job = (id, extra = {}) => ({ schema_version: 1, request_id: id, brief: 'Read the attached local edits.', expected_output: 'Findings',
++    execution_scope: 'read-only', scope_paths: selected, inputs: [{ github_repo: repoName, base_sha: base }], ...extra });
++  const writeJob = (id, extra) => { const file = join(home, `${id}.json`); fs.writeFileSync(file, JSON.stringify(job(id, extra))); return file; };
++  const previewArgs = ['--repo', repoName, '--base', base, ...selected.flatMap(p => ['--path', p])];
++  const readAll = async (id, claim_id, sub = subject) => {
++    const out = {};
++    for (const file of selected) { const r = await call('read_file', { request_id: id, claim_id, path: file }, sub); if (!r.ok) return r; out[file] = r.record.text; }
++    return { ok: true, record: out };
++  };
++    // (1) preview, then send: one job, one binding, one sealed artifact; the worker reads exactly the attached bytes.
++    const preview = cli('preview', ...previewArgs, '--worker', 'dot');
++    assert.equal(preview.status, 0, preview.stderr);
++    const shown = JSON.parse(preview.stdout);
++    assert.equal(shown.send_available, true);
++    assert.deepEqual(shown.selected.map(e => e.path), selected);
++    assert.match(shown.recipient_principal, /^[a-f0-9]{64}$/, 'a worker with connections is named by its connections digest');
++    assert(!preview.stdout.includes(repo) && !Object.values(local).some(text => preview.stdout.includes(text)));
++    const work = 'req_local_attach_one';
++    const send = cli('send', '--work', work, '--file', writeJob(work), '--worker', 'dot', ...previewArgs,
++      '--confirm-manifest', shown.manifest_sha256, '--confirm-recipient', shown.recipient_principal);
++    assert.equal(send.status, 0, send.stderr);
++    const sent = JSON.parse(send.stdout);
++    assert.equal(sent.sent, true); assert.match(sent.binding_sha256, /^[a-f0-9]{64}$/);
++    assert(!send.stdout.includes(repo) && !Object.values(local).some(text => send.stdout.includes(text)), 'send output names no bytes and no local path');
++    assert.deepEqual(rowsFor(work), { bindings: 1, manifests: 1, artifacts: 1, jobs: 1 });
++    assert.equal(count('artifacts', "request_id=? AND kind='local_attachment' AND sealed=1", work), 1);
++    const manifest = JSON.parse(db.prepare('SELECT manifest_json FROM local_attachment_manifests WHERE work=?').get(work).manifest_json);
++    assert.equal(sha(canonicalJson(manifest)), shown.manifest_sha256);
++    assert.equal(git('rev-parse', 'HEAD'), localHead, 'sending never commits or pushes the local checkout');
++    const status = await admin(`/local-attachments/status?work=${work}`, undefined, 'GET');
++    assert.equal(status.status, 200, JSON.stringify(status.body));
++    assert.doesNotMatch(JSON.stringify(status.body), /local commit a|staged b|untracked new/);
++    refused(await call('claim', { request_id: work, claimant: 'other-worker' }, otherSubject), /./);
++    const claim = ok(await call('claim', { request_id: work, claimant: 'dot-worker' }));
++    const attached = ok(await readAll(work, claim.claim_id));
++    assert.deepEqual(attached, local);
++    for (const entry of manifest.entries.filter(e => selected.includes(e.path))) assert.equal(sha(attached[entry.path]), entry.after_sha256, entry.path);
++    const workspace = db.prepare('SELECT input_commit FROM workspaces WHERE request_id=?').get(work);
++    assert.match(workspace.input_commit ?? '', /^[a-f0-9]{40,64}$/, 'the attached edits are an input commit on the published base');
++    assert.notEqual(workspace.input_commit, localHead);
++
++    // (5) another worker cannot take it, and the inline pinned-bundle route never serves a bound job.
++    const otherClaim = await call('claim', { request_id: work, claimant: 'other-worker' }, otherSubject);
++    assert.equal(otherClaim.ok, false, 'a claim held by the named worker stays its own');
++    refused(await readAll(work, claim.claim_id, otherSubject), /./);
++    const grant = await admin('/tools/grant', { name: 'fetch_scoped_input', worker: 'dot',
++      scope: { request_id: work, claim_id: claim.claim_id, expires_at: new Date(Date.now() + 20_000).toISOString() } });
++    assert.equal(grant.status, 200, JSON.stringify(grant.body));
++    const inline = ok(await call('get', { request_id: work, claim_id: claim.claim_id }));
++    assert.equal(inline.pinned_input_bundle, undefined);
++    assert.equal(inline.pinned_input_error, 'attachment_recipient_unavailable');
++
++    // (6) the claim ends and the same worker claims again: the same binding, and the old claim reads nothing.
++    ok(await call('release', { request_id: work, claim_id: claim.claim_id, epoch: claim.epoch, note: 'ending this run' }));
++    const again = ok(await call('claim', { request_id: work, claimant: 'dot-worker' }));
++    assert.notEqual(again.claim_id, claim.claim_id);
++    assert.deepEqual(ok(await readAll(work, again.claim_id)), local);
++    refused(await call('read_file', { request_id: work, claim_id: claim.claim_id, path: 'src/a.txt' }), /./);
++    assert.equal((await admin(`/local-attachments/status?work=${work}`, undefined, 'GET')).body.binding_sha256 ?? sent.binding_sha256, sent.binding_sha256);
++    assert.equal(count('local_attachment_bindings', 'work=?', work), 1);
++
++    // (7) after revoke, the next read and the next claim are refused as revoked.
++    const revoke = cli('revoke', '--work', work);
++    assert.equal(revoke.status, 0, revoke.stderr);
++    refused(await call('read_file', { request_id: work, claim_id: again.claim_id, path: 'src/a.txt' }), /attachment_revoked/);
++    ok(await call('release', { request_id: work, claim_id: again.claim_id, epoch: again.epoch, note: 'revoked' }));
++    refused(await call('claim', { request_id: work, claimant: 'dot-worker' }), /attachment_revoked|not available|no longer/);
++    const ownerView = cli('status', '--work', work);
++    assert.equal(ownerView.status, 0, ownerView.stderr);
++    assert.match(ownerView.stdout, /revoked/);
++    // A binding past its expiry is refused as expired.
++    const shortWork = 'req_local_attach_short';
++    const capture = captureLocalAttachment({ checkout: repo, repo: repoName, publishedBase: base, paths: selected, policy: { excludedPaths: ['src/private.txt'], credentialPathTerms: [] } });
++    const recipient = (await admin('/local-attachments/recipient?worker=dot', undefined, 'GET')).body.recipient;
++    const rawSend = (id, { manifest = capture.manifest, manifest_sha256 = capture.manifest_sha256, patch = capture.patch, expires = Date.now() + 60_000, to = recipient } = {}) =>
++      admin('/local-attachments/submit', { assignment: job(id), worker: 'dot', owner_token: 'fixture-owner-token', delivery: 'none', execution: 'host',
++        manifest, manifest_sha256, patch_base64: Buffer.from(patch).toString('base64'),
++        approval: { recipient: to, manifest_sha256, patch_sha256: manifest.patch_sha256, expires_at: expires } });
++    const short = await rawSend(shortWork, { expires: Date.now() + 3_000 });
++    assert.equal(short.status, 200, JSON.stringify(short.body));
++    await delay(3_500);
++    refused(await call('claim', { request_id: shortWork, claimant: 'dot-worker' }), /attachment_expired|not available|no longer/);
++    const shortView = JSON.parse(cli('status', '--work', shortWork).stdout);
++    assert.match(JSON.stringify(shortView), /expired/);
++
++    // (2) an ordinary job without a send: no attachment rows and the published bytes, as before.
++    const plainWork = 'req_local_attach_plain';
++    const plain = await admin('/submit', { assignment: job(plainWork, { scope_paths: ['src/a.txt', 'src/b.txt'] }), worker: 'dot', owner_token: 'fixture-owner-token', delivery: 'none', execution: 'host' });
++    assert.equal(plain.status, 200, JSON.stringify(plain.body));
++    assert.equal(plain.body.local_attachment, undefined);
++    assert.deepEqual(rowsFor(plainWork), { bindings: 0, manifests: 0, artifacts: 0, jobs: 1 });
++    const plainClaim = ok(await call('claim', { request_id: plainWork, claimant: 'dot-worker' }));
++    assert.equal(ok(await call('read_file', { request_id: plainWork, claim_id: plainClaim.claim_id, path: 'src/a.txt' })).text, 'published a\n');
++    assert.equal(db.prepare('SELECT input_commit FROM workspaces WHERE request_id=?').get(plainWork).input_commit, null);
++    assert.equal(count('local_attachment_refusals', 'work=?', plainWork), 0);
++
++    // (3) a file changed between preview and send: refused, and nothing is stored.
++    const changedWork = 'req_local_attach_changed';
++    const before = JSON.parse(cli('preview', ...previewArgs).stdout).manifest_sha256;
++    fs.writeFileSync(join(repo, 'src/new.txt'), 'edited after preview\n');
++    assert.equal(cliCode(cli('send', '--work', changedWork, '--file', writeJob(changedWork), '--worker', 'dot', ...previewArgs,
++      '--confirm-manifest', before, '--confirm-recipient', shown.recipient_principal)), 'attachment_snapshot_changed');
++    fs.writeFileSync(join(repo, 'src/new.txt'), local['src/new.txt']);
++    assert.deepEqual(rowsFor(changedWork), { bindings: 0, manifests: 0, artifacts: 0, jobs: 0 });
++
++    // (4) a removed credential line or a denied path is refused before any row is written.
++    const forged = (file, patchText) => {
++      const patch = Buffer.from(patchText);
++      const manifest = { ...capture.manifest, patch_sha256: sha(patch), entries: [{ path: file, disposition: 'modified', before_sha256: 'a'.repeat(64), after_sha256: 'b'.repeat(64), before_mode: '100644', after_mode: '100644' }], omissions: [] };
++      return { manifest, manifest_sha256: sha(canonicalJson(manifest)), patch };
++    };
++    const removedSecret = forged('src/cred.txt', `diff --git a/src/cred.txt b/src/cred.txt\n--- a/src/cred.txt\n+++ b/src/cred.txt\n@@ -1,2 +1 @@\n-token=${fixtureSecret}\n keep\n`);
++    const secretWork = 'req_local_attach_secret';
++    const secretReply = await rawSend(secretWork, removedSecret);
++    assert.notEqual(secretReply.status, 200);
++    assert.match(JSON.stringify(secretReply.body), /attachment_patch_secret_content/);
++    assert(!JSON.stringify(secretReply.body).includes(fixtureSecret));
++    assert.deepEqual(rowsFor(secretWork), { bindings: 0, manifests: 0, artifacts: 0, jobs: 0 });
++    const deniedWork = 'req_local_attach_denied';
++    const denied = await rawSend(deniedWork, forged('src/private.txt', 'diff --git a/src/private.txt b/src/private.txt\n--- a/src/private.txt\n+++ b/src/private.txt\n@@ -1 +1 @@\n-owner only\n+owner edit\n'));
++    assert.notEqual(denied.status, 200);
++    assert.match(JSON.stringify(denied.body), /attachment_patch_denied_path/);
++    assert.deepEqual(rowsFor(deniedWork), { bindings: 0, manifests: 0, artifacts: 0, jobs: 0 });
++    assert(count('local_attachment_refusals', 'work IN (?,?)', secretWork, deniedWork) >= 2, 'each refusal is counted');
++    // A deleted file and a withheld file under the same path give different manifests.
++    fs.rmSync(join(repo, 'src/gone.txt'));
++    const deletion = captureLocalAttachment({ checkout: repo, repo: repoName, publishedBase: base, paths: ['src/gone.txt'], policy: { excludedPaths: [], credentialPathTerms: [] } });
++    const omission = captureLocalAttachment({ checkout: repo, repo: repoName, publishedBase: base, paths: ['src/gone.txt'], policy: { excludedPaths: ['src/gone.txt'], credentialPathTerms: [] } });
++    git('checkout', '--', 'src/gone.txt');
++    assert.deepEqual(deletion.manifest.entries.map(e => e.disposition), ['deleted']);
++    assert.deepEqual(omission.manifest.omissions.map(e => e.reason), ['withheld_path']);
++    assert.notEqual(deletion.manifest_sha256, omission.manifest_sha256);
++
++    // (8) a recipient the caller did not confirm: refused, and nothing is sent.
++    const strangerWork = 'req_local_attach_stranger';
++    assert.equal(cliCode(cli('send', '--work', strangerWork, '--file', writeJob(strangerWork), '--worker', 'dot', ...previewArgs,
++      '--confirm-manifest', shown.manifest_sha256, '--confirm-recipient', 'f'.repeat(64))), 'attachment_recipient_mismatch');
++    assert.deepEqual(rowsFor(strangerWork), { bindings: 0, manifests: 0, artifacts: 0, jobs: 0 });
++    const audience = await rawSend('req_local_attach_audience', { to: { ...recipient, principal: 'f'.repeat(64) } });
++    assert.notEqual(audience.status, 200);
++    assert.match(JSON.stringify(audience.body), /attachment_audience_mismatch/);
++    assert.deepEqual(rowsFor('req_local_attach_audience'), { bindings: 0, manifests: 0, artifacts: 0, jobs: 0 });
++  } finally {
++    db?.close();
++    if (service && service.exitCode === null && service.signalCode === null) { const stopped = once(service, 'exit'); service.kill('SIGTERM'); await stopped; }
++    jwks.close();
++    fs.rmSync(home, { recursive: true, force: true });
++  }
++});
+diff --git a/scripts/test-segments.json b/scripts/test-segments.json
+index 280a03eb..b1dbedc4 100644
+--- a/scripts/test-segments.json
++++ b/scripts/test-segments.json
+@@ -491,6 +491,7 @@
+   "node scripts/publication-grant-test.mjs",
+   "node --test scripts/d8-scoped-artifact-e2e.mjs",
+   "node --test scripts/host-execution-mode-evidence.test.mjs scripts/pull-offer-evidence.test.mjs",
++  "node --test scripts/local-attachment-route-e2e.mjs",
+   "node --test scripts/local-attachment-authority.test.mjs scripts/local-attachment-capture.test.mjs scripts/local-attachment-cli.test.mjs scripts/local-attachment-owner-verify.test.mjs scripts/local-attachment-result.test.mjs scripts/local-attachment-result-route.test.mjs",
+   "node --test scripts/continuing-attachment-wire.test.mjs",
+   "node --test scripts/continuing-checkpoint-journey.test.mjs",
+diff --git a/src/cli-help.mjs b/src/cli-help.mjs
+index 10d6a349..298faca0 100644
+--- a/src/cli-help.mjs
++++ b/src/cli-help.mjs
+@@ -7,8 +7,10 @@ import { requesterClientIds } from './requester-client-profile.mjs';
+ // commands without a group only appear under `dalan help --all`, and internal maintenance commands only under
+ // `dalan help --internal`. Every command runs and has its own help either way.
+ export const COMMANDS = [
+-  { name:'attachment', summary:'Preview selected unpublished text locally', usage:'dalan attachment preview --repo OWNER/REPO --base SHA --path FILE [--path FILE ...] [--dir DIR] [--json]',
+-    detail:['Shows changed and omitted paths for the specified published base. Nothing is sent. Local attachment sending requires a future compatible bridge route.'] },
++  { name:'attachment', summary:'Preview, send, revoke or check selected unpublished text', usage:'dalan attachment preview --repo OWNER/REPO --base SHA --path FILE [--path FILE ...] [--dir DIR] [--json]\n       dalan attachment send --work ID --file JOB.json --worker NAME --repo OWNER/REPO --base SHA --path FILE [--path FILE ...] [--dir DIR] --confirm-manifest SHA256 --confirm-recipient PRINCIPAL [--expires-in-hours N] [--json]\n       dalan attachment revoke --work ID [--json]\n       dalan attachment status --work ID [--json]',
++    detail:['preview shows changed and omitted paths for the specified published base. Nothing is sent.',
++      'send submits the job with exactly the previewed changes. The worker works on the published base plus those changes in the bridge workspace and never downloads them. The selection must still match --confirm-manifest, and --confirm-recipient must equal the worker principal, or nothing is sent. Readable until the expiry (default 24 hours), until the claim ends, or until revoke.',
++      'revoke ends worker reads at once. status shows the binding, recipient, expiry and served times, never the changes.'] },
+   { name: 'admission-accuracy', summary: 'Compare admission forecasts with observed starts', usage: 'dalan admission-accuracy --json [--worker W] [--since T]', detail: ['Reads local state without changing it. The default cohort covers jobs submitted in the last seven days.'] },
+   { name: 'recent-jobs', summary: 'Find recent jobs you asked for in this bridge home', usage: 'dalan recent-jobs [--limit N] [--filter TEXT] [--json]',
+     detail: ['Uses the most recent local owner receipts across sessions, not the operator inventory. Shows request ID, state, worker, creation time and a short redacted first line. Default limit 15, maximum 50; searches at most 80 receipts. Receipt-less jobs are not shown. Looking up a job does not cancel it.'] },
+diff --git a/src/local-attachment-cli.mjs b/src/local-attachment-cli.mjs
+index 087c56b9..a676c8f0 100644
+--- a/src/local-attachment-cli.mjs
++++ b/src/local-attachment-cli.mjs
+@@ -1,3 +1,4 @@
++import fs from 'node:fs';
+ import path from 'node:path';
+ import { captureLocalAttachment } from './local-attachment-capture.mjs';
+ import { sensitivePolicyPaths } from './submission-policy.mjs';
+@@ -6,7 +7,9 @@ const oid=/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
+ const digest=/^[a-f0-9]{64}$/;
+ const repo=/^[a-zA-Z0-9][a-zA-Z0-9_.-]*\/[a-zA-Z0-9][a-zA-Z0-9_.-]*$/;
+ const fail=(local_code,message)=>{throw Object.assign(new Error(message),{local_code});};
+-const invalid=()=>fail('invalid_attachment_arguments','use attachment preview --repo OWNER/REPO --base SHA --path FILE [--path FILE ...], or attachment send --work ID --confirm-manifest SHA256');
++const invalid=()=>fail('invalid_attachment_arguments','use attachment preview --repo OWNER/REPO --base SHA --path FILE [--path FILE ...] [--worker NAME]; attachment send --work ID --file JOB.json --worker NAME --repo OWNER/REPO --base SHA --path FILE [--path FILE ...] --confirm-manifest SHA256 --confirm-recipient PRINCIPAL [--expires-in-hours N]; attachment revoke --work ID; or attachment status --work ID');
++// The send default; the bridge caps it at its artifact retention, which it reports with the recipient.
++export const LOCAL_ATTACHMENT_DEFAULT_EXPIRES_HOURS=24;
+ const separateWork='For a separate request, use only an already-published commit and worker you have explicitly approved, or narrowly chosen text context that policy allows and you explicitly approve.';
+ function previewGuidance(selected_count,omitted_count){
+   const status=selected_count===0?'empty_selection':omitted_count>0?'partial_selection':'preview_only';
+@@ -16,11 +19,14 @@ function previewGuidance(selected_count,omitted_count){
+   return {status,selected_count,omitted_count,
+     next_step:'Nothing was sent. This preview gives no worker access. '+review+' A manifest is not permission to share. '+separateWork};
+ }
+-export function localAttachmentCommand(argv,{cwd=process.cwd(),capture=captureLocalAttachment,readPolicy=sensitivePolicyPaths}={}) {
++const sendFlags=['--work','--file','--worker','--repo','--base','--dir','--path','--confirm-manifest','--confirm-recipient','--expires-in-hours'];
++// preview returns at once; send, revoke and status return a promise. bridge.request(route,method,payload) is the
++// operator-authenticated owner socket; bridge.ownerToken(id,body) saves the owner receipt like submit does.
++export function localAttachmentCommand(argv,{cwd=process.cwd(),capture=captureLocalAttachment,readPolicy=sensitivePolicyPaths,routeAvailable=false,recipient=null,bridge=null,readFile=file=>fs.readFileSync(file),now=()=>Date.now()}={}) {
+   const [action,...args]=argv;
+-  if(!['preview','send'].includes(action))invalid();
++  if(!['preview','send','revoke','status'].includes(action))invalid();
+   const options=new Map(),paths=[];
+-  const allowed=action==='preview'?['--repo','--base','--dir','--path']:['--work','--confirm-manifest'];
++  const allowed=action==='preview'?['--repo','--base','--dir','--path','--worker']:action==='send'?sendFlags:['--work'];
+   for(let i=0;i<args.length;i++){
+     const flag=args[i];
+     if(flag==='--json'){if(options.has(flag))invalid();options.set(flag,true);continue;}
+@@ -30,27 +36,64 @@ export function localAttachmentCommand(argv,{cwd=process.cwd(),capture=captureLo
+     if(flag==='--path'){paths.push(value);continue;}
+     options.set(flag,value);
+   }
+-  if(action==='send'){
+-    if(!/^[-\w]{8,128}$/.test(options.get('--work')??'')||!digest.test(options.get('--confirm-manifest')??''))invalid();
+-    // No compatible owner/recipient route is advertised in this build. Never turn this into normal submit.
+-    fail('local_attachment_send_unavailable','This bridge does not support sending local attachments. Nothing was read or sent. No fallback was attempted. '+separateWork);
++  if(action!=='preview'&&!/^[-\w]{8,128}$/.test(options.get('--work')??''))invalid();
++  if(action==='revoke'||action==='status') {
++    if(!bridge)unavailable();
++    const work=options.get('--work');
++    return action==='revoke'?bridge.request('/local-attachments/revoke','POST',{work})
++      :bridge.request(`/local-attachments/status?work=${encodeURIComponent(work)}`,'GET');
+   }
+   const publishedBase=options.get('--base'),name=options.get('--repo');
+   if(!oid.test(publishedBase??'')||!repo.test(name??'')||!paths.length)invalid();
++  if(action==='send')return send(options,paths,{cwd,capture,readPolicy,bridge,readFile,now});
++  const prepared=freeze({cwd,capture,readPolicy},options,paths,'local_attachment_preview_failed');
++  const {manifest,manifest_sha256}=prepared;
++  // Deliberately return an explicit metadata projection; do not print the patch or the local filesystem root.
++  return {status:'preview',sent:false,send_available:routeAvailable===true,repo:name,published_base:publishedBase,
++    manifest_sha256,patch_bytes:prepared.patch.length,
++    // The principal to pass as --confirm-recipient, when the caller named a worker this bridge can send to.
++    ...(options.has('--worker')&&recipient?.principal?{worker:options.get('--worker'),recipient_principal:recipient.principal}:{}),
++    guidance:previewGuidance(manifest.entries.length,manifest.omissions.length),
++    selected:manifest.entries.map(({path,disposition})=>({path,disposition})),
++    omitted:manifest.omissions.map(({path,reason})=>({path,reason}))};
++}
++
++const unavailable=()=>fail('local_attachment_send_unavailable','This bridge does not support sending local attachments. Nothing was read or sent. No fallback was attempted. '+separateWork);
++function freeze({cwd,capture,readPolicy},options,paths,failure) {
+   const policy=readPolicy();
+   if(!policy||policy.error||!Array.isArray(policy.paths))fail('local_attachment_policy_unavailable','The local attachment policy could not be read. Nothing was sent.');
+-  let prepared;
+   try {
+-    prepared=capture({checkout:path.resolve(cwd,options.get('--dir')??'.'),repo:name,publishedBase,paths,
++    return capture({checkout:path.resolve(cwd,options.get('--dir')??'.'),repo:options.get('--repo'),publishedBase:options.get('--base'),paths,
+       policy:{excludedPaths:policy.paths,credentialPathTerms:[]}});
+   } catch(e) {
+-    fail(/^attachment_[a-z_]+$/.test(e.code??'')?e.code:'local_attachment_preview_failed','Could not freeze the selected local changes. Nothing was sent.');
++    fail(/^attachment_[a-z_]+$/.test(e.code??'')?e.code:failure,'Could not freeze the selected local changes. Nothing was sent.');
+   }
+-  const {manifest,manifest_sha256}=prepared;
+-  // Deliberately return an explicit metadata projection; do not print the patch or the local filesystem root.
+-  return {status:'preview',sent:false,send_available:false,repo:name,published_base:publishedBase,
+-    manifest_sha256,patch_bytes:prepared.patch.length,
+-    guidance:previewGuidance(manifest.entries.length,manifest.omissions.length),
++}
++// Captures before and after reading the job and the recipient; both must equal the manifest the caller confirmed.
++async function send(options,paths,deps) {
++  const confirmed=options.get('--confirm-manifest'),principal=options.get('--confirm-recipient'),worker=options.get('--worker'),file=options.get('--file');
++  const hours=options.has('--expires-in-hours')?Number(options.get('--expires-in-hours')):LOCAL_ATTACHMENT_DEFAULT_EXPIRES_HOURS;
++  if(!digest.test(confirmed??'')||!principal||!worker||!file||!Number.isSafeInteger(hours)||hours<1)invalid();
++  if(!deps.bridge)unavailable();
++  const changed=()=>fail('attachment_snapshot_changed','The selected local changes differ from the confirmed manifest. Nothing was sent. Preview again and confirm the new manifest.');
++  if(freeze(deps,options,paths,'local_attachment_send_failed').manifest_sha256!==confirmed)changed();
++  let job;
++  try { job=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(deps.readFile(file))); } catch { fail('invalid_attachment_job','The job file is not a JSON job. Nothing was sent.'); }
++  if(!job||typeof job!=='object'||Array.isArray(job)||job.request_id!==options.get('--work'))fail('invalid_attachment_job','The job file request_id must equal --work. Nothing was sent.');
++  const {recipient,max_expires_in_ms:maxMs}=await deps.bridge.request(`/local-attachments/recipient?worker=${encodeURIComponent(worker)}`,'GET');
++  if(recipient?.principal!==principal)fail('attachment_recipient_mismatch','The worker principal differs from the confirmed recipient. Nothing was sent.');
++  if(Number.isSafeInteger(maxMs)&&hours*3600000>maxMs)fail('attachment_invalid_expiry','The expiry is longer than this bridge keeps attachments. Nothing was sent.');
++  const prepared=freeze(deps,options,paths,'local_attachment_send_failed');
++  if(prepared.manifest_sha256!==confirmed)changed();
++  const {manifest,manifest_sha256,patch}=prepared;
++  const owner_token=await deps.bridge.ownerToken(job.request_id,job);
++  const reply=await deps.bridge.request('/local-attachments/submit','POST',{assignment:job,worker,owner_token,delivery:'none',execution:'host',
++    manifest,manifest_sha256,patch_base64:Buffer.from(patch).toString('base64'),
++    approval:{recipient,manifest_sha256,patch_sha256:manifest.patch_sha256,expires_at:deps.now()+hours*3600000}});
++  const bound=reply?.local_attachment;
++  return {status:'sent',sent:true,request_id:job.request_id,worker,recipient_principal:recipient.principal,
++    manifest_sha256,binding_sha256:bound?.binding_sha256??null,expires_at:bound?.expires_at??null,
++    ...(reply?.duplicate?{duplicate:true}:{}),
+     selected:manifest.entries.map(({path,disposition})=>({path,disposition})),
+     omitted:manifest.omissions.map(({path,reason})=>({path,reason}))};
+ }
+diff --git a/src/local-attachment-route.mjs b/src/local-attachment-route.mjs
+index 57d9a825..efbc4e0b 100644
+--- a/src/local-attachment-route.mjs
++++ b/src/local-attachment-route.mjs
+@@ -158,11 +158,13 @@ export function createLocalAttachmentRoute({store,workers,workerWorkspaceAllowed
+     return {patch,patch_sha256};
+   }
+   // Inside the caller's Store transaction, right after the job row is written: stage, record the manifest, seal.
+-  function sealSubmitted({work,manifest,manifest_sha256,patch,approval}) {
++  function sealSubmitted({work,manifest,manifest_sha256,patch,approval,duplicate=false}) {
+     if(!db.isTransaction)fail('transaction_required');
+     const recipient=registeredDestination(work);
+-    if(!approval?.recipient||!sameRecipient(recipient,approval.recipient))fail('attachment_audience_mismatch');
++    if(!approval?.recipient||typeof approval.recipient!=='object'||!sameRecipient(recipient,approval.recipient))fail('attachment_audience_mismatch');
+     const existing=binding(work);
++    // An existing job without a binding may already be offered or claimed; it never gains one afterwards.
++    if(duplicate&&!existing)fail('attachment_binding_conflict');
+     if(existing){
+       // A replay of the same send: the same binding, never a second artifact.
+       const b=existing.binding;
+@@ -214,7 +216,7 @@ export function createLocalAttachmentRoute({store,workers,workerWorkspaceAllowed
+   function revoke(work) { return store.inTransaction(()=>authority.revoke({work,capability:ownerCapability(work)})); }
+   function status(work) {
+     const {bytes,...meta}=authority.reopen({work,capability:ownerCapability(work),includeBytes:false});
+-    return meta;
++    return {state:meta.revoked_at?'revoked':clock()>=meta.expires_at?'expired':'live',...meta};
+   }
+   // A bound job is offered and claimable only for the worker whose registered destination equals the binding
+   // recipient on this route, while the binding is live. Returns {qualified} plus the typed refusal code.
+diff --git a/src/server.mjs b/src/server.mjs
+index 5828413c..7b0ec21d 100644
+--- a/src/server.mjs
++++ b/src/server.mjs
+@@ -50,7 +50,8 @@ import { ownerAttention } from './owner-attention.mjs';
+ import { redactOutput, redactSinkText, redactLogEntry, registerSecret } from './redaction.mjs';
+ import { isCrash, safeDiagnostic } from './diagnostic.mjs';
+ import {ClaimRecoveryError,observeClaimFailure,runRecoverableClaim} from './claim-recovery.mjs';
+-import { Workspace, NOT_IDENTIFIED, pinnedScopedSource, SCOPED_SOURCE_MAX_BYTES } from './workspace.mjs';
++import { Workspace, NOT_IDENTIFIED, pinnedScopedSource, SCOPED_SOURCE_MAX_BYTES, ARTIFACT_RETENTION_MS } from './workspace.mjs';
++import { createLocalAttachmentRoute, LOCAL_ATTACHMENT_ROUTE } from './local-attachment-route.mjs';
+ import { captureOwnerReportArtifact } from './owner-report-artifact.mjs';
+ import { ownerReportProjection, isExactOwnerArtifact } from './owner-report-return.mjs';
+ import {normalizeW2Horizon} from './w2-artifact-retention.mjs';
+@@ -64,7 +65,7 @@ import { createDestinations, maxT3ThreadIdLength, routeQualifications } from './
+ import { AckLedger } from './ack-ledger.mjs';
+ import { NotifyLedger, notifyKey } from './notify-ledger.mjs';
+ import { createDrainRunner } from './drain-runner.mjs';
+-import { renderAssignment, validateSubmissionAsync, canonicalGithubRepo } from './submission-policy.mjs';
++import { renderAssignment, validateSubmissionAsync, canonicalGithubRepo, sensitivePolicyPaths } from './submission-policy.mjs';
+ import { compileWorkOrder, reasonsFromError, strongest } from './work-order.mjs';
+ import { requesterLocalContextMaxBytes } from './requester-local-context.mjs';
+ import { anyHeld, dueFollowups, hasHeldFollowup, heldView, mayRun, notCompleted, priorOutcome, releaseBody, settle, submitAfter } from './held-followups.mjs';
+@@ -89,6 +90,7 @@ import { beginMcpOutcome, recordMcpResponse, pathShape, uaToken } from './mcp-ou
+ import { retainLifecycle, controlScopeText, withCheckBusy } from './lifecycle.mjs';
+ import { createMetricsThread } from './metrics-thread.mjs';
+ import { hasLocalAttachment } from './local-attachment-result.mjs';
++import { localAttachmentResultsForRoute, localAttachmentVerificationMatches } from './local-attachment-result-route.mjs';
+ import { createWorkerIdleReporter } from './worker-declared-idle.mjs';
+ import { projectWorkerClaim, runCapFields } from './worker-claim-projection.mjs';
+ import {createWorkerStarvation, inspectWorkerStarvation, starvationSampleMs} from './worker-starvation.mjs';
+@@ -600,6 +602,14 @@ function mayPrepareCheckMetadata(response,worker,subject=null) {
+ function workerWorkspaceAllowed(worker,requestId=null) { const policy=repoPolicyFor({request_id:requestId});return policy.legacy||policy.workers.get(worker)?.workspaceAllowed===true; }
+ // Claim guidance and the unread-repository finish check point a worker at workspace reads only when it has them.
+ store.workspaceReads=(worker,requestId)=>workspaceEnabled&&workerWorkspaceAllowed(worker,requestId);
++// The only route that can materialize a sealed local attachment: the bridge workspace, for a worker allowed it.
++const localAttachmentRoute=createLocalAttachmentRoute({store,workers:currentRepoPolicy,retentionMs:ARTIFACT_RETENTION_MS,
++  workerWorkspaceAllowed:(worker,work)=>{try{return workspaceEnabled&&workerWorkspaceAllowed(worker,work);}catch{return false;}},
++  verifyOwnerResult:proof=>localAttachmentVerificationMatches(store.db,proof)});
++store.localAttachmentRoute=localAttachmentRoute;
++// The output half: the bridge builds each bound result from its own mirror, and the owner verifies, accepts and applies it.
++if(workspace) store.localAttachmentResults=localAttachmentResultsForRoute({store,route:localAttachmentRoute,
++  mirrorFor:work=>{const a=store.get(work);return workspace.mirrorFor(assignmentInput(a.assignment),a.target_worker);}});
+ function hasWorkspaceFinishEvidence(requestId) {
+   return !!store.db.prepare(`SELECT
+     EXISTS(SELECT 1 FROM workspaces WHERE request_id=?) OR
+@@ -1010,7 +1020,7 @@ function validate(name,args,definition=tools.find(x=>x.name===name)) { if(!defin
+ // the existing durable T3 delivery path.
+ const waiters=new Map();
+ function artifactIdsFor(requestId, report) {
+-  const ids=new Set(store.db.prepare("SELECT id FROM artifacts WHERE request_id=? AND sealed=1 ORDER BY id").all(requestId).map(row=>row.id));
++  const ids=new Set(store.db.prepare("SELECT id FROM artifacts WHERE request_id=? AND sealed=1 AND kind<>'local_attachment' ORDER BY id").all(requestId).map(row=>row.id));
+   const evidence=report?.workspace_evidence;
+   if(evidence?.patch_artifact?.artifact_id) ids.add(evidence.patch_artifact.artifact_id);
+   for(const artifact of evidence?.artifacts??[]) if(artifact?.id) ids.add(artifact.id);
+@@ -2512,6 +2522,19 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
+     if(outcome.state.tool) try { store.recordResponseBytes(principal.subject,outcome.state.tool,outcome.state.response_bytes,principal.worker); } catch(e) { log({kind:'response_bytes_error',call_id:outcome.state.call_id,reason:e.message}); }
+   } catch(e) { const errorType=e.message==='body too large'?'body_too_large':req.aborted?'request_aborted':'request_error';if(outcome)outcome.state.error_type=errorType;log({kind:'inbound_error',call_id:outcome?.state.call_id,error_type:errorType}); if(!res.headersSent&&!res.destroyed) json(res,400,rpcError(null,-32700,publicErrorText(e,'request'))); }
+ });
++// Checks the attachment fields of a local attachment send, then strips them so the rest is an ordinary /submit body.
++function prepareLocalAttachmentSubmit(body) {
++  const {manifest,manifest_sha256,patch_base64,approval}=body;
++  for(const field of ['manifest','manifest_sha256','patch_base64','approval']) delete body[field];
++  for(const field of ['after','routing','dry_run','tools','tool_names','w2_return'])
++    if(body[field]!==undefined) throw Object.assign(new Error('attachment_submit_option_unsupported'),{code:'attachment_submit_option_unsupported'});
++  if(typeof body.worker!=='string'||!body.worker) throw Object.assign(new Error('attachment_recipient_unavailable'),{code:'attachment_recipient_unavailable'});
++  const policy=sensitivePolicyPaths();
++  if(policy.error) throw Object.assign(new Error('attachment_policy_unavailable'),{code:'attachment_policy_unavailable'});
++  const execution=body.execution===undefined?workers.defaultExecution:parseExecution(body.execution);
++  const {patch}=localAttachmentRoute.validateSubmission({assignment:body.assignment,manifest,manifest_sha256,patch_base64,approval,execution,policyPaths:policy.paths});
++  return {manifest,manifest_sha256,patch,approval};
++}
+ const adminServer=http.createServer(async(req,res)=>{
+   // A refused submit is logged with its reason so the owner can distinguish rejected requests from stored assignments.
+   const requestStartedAt=Date.now();
+@@ -2530,6 +2553,15 @@ const adminServer=http.createServer(async(req,res)=>{
+     // The authenticated read-only snapshot is exempt like /service-check: doctor must see an update or restart in progress.
+     const doctorSnapshot=url.pathname==='/doctor/snapshot'&&req.method==='GET';
+     if(updateWindowOpen()&&!(req.method==='GET'&&url.pathname==='/service-check')&&!doctorSnapshot) return refuseDuringUpdate(res);
++    // A local attachment send runs the ordinary /submit admission below; its job row, sealed patch, manifest and
++    // binding then commit in one Store transaction, so the job is never visible without its binding.
++    let localAttachment=null;
++    if(url.pathname==='/local-attachments/submit'&&req.method==='POST') {
++      adminOperator(req);
++      try { localAttachment=prepareLocalAttachmentSubmit(body); }
++      catch(error) { if(/^attachment_[a-z_]+$/.test(error.code??''))localAttachmentRoute.recordRefusal(body.assignment?.request_id,error.code);throw error; }
++      url.pathname='/submit';
++    }
+     const quiesceControl=url.pathname==='/quiesce'&&['GET','POST'].includes(req.method);
+     const serviceCheck=url.pathname==='/service-check'&&req.method==='GET';
+     const metricsRead=url.pathname==='/metrics'&&req.method==='GET';
+@@ -2542,7 +2574,7 @@ const adminServer=http.createServer(async(req,res)=>{
+     // The owner Unix socket advertises the same cap used by the authoritative decoder.
+     if(req.method==='GET'&&url.pathname==='/requester-capabilities') {
+       res.setHeader('Cache-Control','no-store');
+-      return json(res,200,{selected_context_max_bytes:requesterLocalContextMaxBytes});
++      return json(res,200,{selected_context_max_bytes:requesterLocalContextMaxBytes,...(workspaceEnabled?{local_attachment_route:LOCAL_ATTACHMENT_ROUTE}:{})});
+     }
+     if(req.method==='GET'&&url.pathname==='/continuing/events'&&req.headers.accept===ownerCloudEventsMediaType) {
+       return writeOwnerCloudEventsPage({
+@@ -2904,8 +2936,13 @@ const adminServer=http.createServer(async(req,res)=>{
+       mutationMayHaveCommitted=true;
+       let result;
+       try {
+-            result=store.submit(payload,delivery,environmentId,owner,body.review===true,preflight,body.background===true?'background':'normal',meta,(()=>{const r=renderAssignment(submitted);return payload.brief!==r.brief||JSON.stringify(payload.scope_paths)!==JSON.stringify(r.scope_paths);})()?submitted:payload,body.max_queued??null,commitTarget,explicitExecution,workers.defaultExecution,requiredCapabilities,defaultValidity?.valid_until??null,commandKey,supersedes,destinationRevision,null,generation??null,body.relationship_id??null,revises,follows,body.caller_waiting,subagentOptions,true,undefined,w2Horizon,consumer);
++            const submitArgs=[payload,delivery,environmentId,owner,body.review===true,preflight,body.background===true?'background':'normal',meta,(()=>{const r=renderAssignment(submitted);return payload.brief!==r.brief||JSON.stringify(payload.scope_paths)!==JSON.stringify(r.scope_paths);})()?submitted:payload,body.max_queued??null,commitTarget,explicitExecution,workers.defaultExecution,requiredCapabilities,defaultValidity?.valid_until??null,commandKey,supersedes,destinationRevision,null,generation??null,body.relationship_id??null,revises,follows,body.caller_waiting,subagentOptions,true,undefined,w2Horizon,consumer];
++            result=localAttachment?store.transaction(()=>{
++              const submittedNow=store.submitInTransaction(...submitArgs);
++              return {...submittedNow,local_attachment:localAttachmentRoute.sealSubmitted({work:payload.request_id,duplicate:submittedNow.duplicate===true,...localAttachment})};
++            }):store.submit(...submitArgs);
+       } catch(error) {
++        if(localAttachment&&/^attachment_[a-z_]+$/.test(error.code??''))localAttachmentRoute.recordRefusal(payload.request_id,error.code);
+         if(heldToAllowance&&!store.hasAssignment(payload.request_id)) store.db.prepare('DELETE FROM requester_allowance_events WHERE request_id=?').run(payload.request_id);
+         if(!store.hasAssignment(payload.request_id)) for(const spec of attachPrepared??[]) { try { if(toolRegistry.getTool(spec.name)?.handler.attached_request===payload.request_id) toolRegistry.remove(spec.name); } catch {} }
+         throw error;
+@@ -2924,6 +2961,19 @@ const adminServer=http.createServer(async(req,res)=>{
+       const storedExecution=store.db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(payload.request_id).execution;
+       return json(res,200,{...result,...store.continuingAttribution(payload.request_id),admission:{...observedAdmission,w5:w5AdmissionContribution(stored,(()=>{try{return store.readOwnerVerificationConfig();}catch{return null;}})(),storedExecution)},execution:storedExecution,...repositoryReadScope(stored),...(stored.scope_excluded?.length?{scope_excluded:stored.scope_excluded,scope_paths:stored.scope_paths}:{}),...(readiness?{check_readiness:readiness}:{}),...(submissionWarnings.length?{submission_warnings:submissionWarnings}:{})});
+     }
++    if(url.pathname==='/local-attachments/recipient'&&req.method==='GET') {
++      adminOperator(req);
++      return json(res,200,{recipient:localAttachmentRoute.recipientFor(assertTarget(workers,url.searchParams.get('worker')??'')),max_expires_in_ms:ARTIFACT_RETENTION_MS});
++    }
++    if(url.pathname==='/local-attachments/revoke'&&req.method==='POST') {
++      adminOperator(req);
++      return json(res,200,{work:id(body.work),...localAttachmentRoute.revoke(id(body.work))});
++    }
++    if(url.pathname==='/local-attachments/status'&&req.method==='GET') {
++      adminOperator(req);
++      const work=id(url.searchParams.get('work'));
++      return json(res,200,{work,...localAttachmentRoute.status(work)});
++    }
+     if(url.pathname==='/admission'&&req.method==='GET') { const requestId=id(url.searchParams.get('id'));const row=store.db.prepare('SELECT cancelled_reason FROM assignments WHERE request_id=?').get(requestId)??store.pullQueue.row(requestId); return json(res,200,{exists:!!row,...(row?.cancelled_reason==='expired'?{cancelled_reason:'expired'}:{})}); }
+     if(req.method==='GET'&&(url.pathname==='/continuing/events'||url.pathname==='/continuing/questions')) {
+       const requestId=id(url.searchParams.get('id')), owner=req.headers['x-owner-capability'];
+diff --git a/src/store.mjs b/src/store.mjs
+index b475ce0e..c84999b6 100644
+--- a/src/store.mjs
++++ b/src/store.mjs
+@@ -1855,7 +1855,7 @@ export class Store {
+         AND r.issued_at<=? AND r.expires_at>? AND ${live(this.nowMs())}
+         AND ${noPrClaimBlock('a')}
+         AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=a.request_id)
+-        AND NOT EXISTS(SELECT 1 FROM local_attachment_bindings b WHERE b.work=a.request_id)`).get(worker,now,now);
++        AND ${this.attachmentOfferGate('a')}`).get(worker,now,now);
+     if(!row||row.boot_id!==this.leaseBootId) return null;
+     if(row.boot_id!==null&&!(row.monotonic_deadline_ms>this.monotonicNow())) return null;
+     const {payload,...reservation}=row;
+@@ -2888,7 +2888,7 @@ export class Store {
+       FROM assignments a WHERE a.status='queued' AND a.target_worker=? AND a.request_id IS NOT ? AND ${live(this.nowMs())}
+       AND ${noPrClaimBlock('a')}
+       AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=a.request_id)
+-      AND NOT EXISTS(SELECT 1 FROM local_attachment_bindings b WHERE b.work=a.request_id)`).all(worker,excludeId);
++      AND ${this.attachmentOfferGate('a')}`).all(worker,excludeId);
+     const blocked=this.destinationBlockRecheck();
+     let queued=0,queued_same_priority=0;
+     for(const row of rows) {
+@@ -3502,7 +3502,7 @@ export class Store {
+     const summary=`worker_session_lost: this job's worker session ended ${count} time${count===1?'':'s'} without finishing; split it into smaller jobs or resubmit`;
+     const notes=this.db.prepare('SELECT note FROM progress WHERE request_id=? ORDER BY id DESC LIMIT 5').all(id).reverse()
+       .map(r=>`- ${Store.clipBytes(redactOutput(String(r.note)),400).replace(/\s+/g,' ')}`);
+-    const artifacts=this.db.prepare('SELECT id,kind,size,sealed FROM artifacts WHERE request_id=? ORDER BY created_at LIMIT 8').all(id)
++    const artifacts=this.db.prepare('SELECT id,kind,size,sealed FROM artifacts WHERE request_id=? AND kind<>\'local_attachment\' ORDER BY created_at LIMIT 8').all(id)
+       .map(r=>`- ${r.id} (${r.kind}, ${r.size} bytes${r.sealed?', sealed':''})`);
+     const result=[summary+'.',
+       notes.length?`Last progress notes from the worker:\n${notes.join('\n')}`:'The worker sent no progress notes.',
+@@ -4713,7 +4713,7 @@ export class Store {
+       if(held?.worker!==worker||!this.isExactClaimRetry(held,claimant,subject,perJob(id,slot)))return null;
+       if(recorded&&(recorded.claim_id!==held.claim_id||recorded.epoch!==held.epoch))return null;
+       this.assertRetryConnection(id,held,worker,connectionId);
+-      this.assertAttachmentRecipientQualified(id);
++      this.assertAttachmentRecipientQualified(id,worker,subject);
+       return held;
+     };
+     for(const [slot,id] of plan.ids.entries()) {
+@@ -4863,8 +4863,8 @@ export class Store {
+     const query=this.db.prepare(`SELECT request_id,payload,target_worker,execution,delivery,created_at,priority,review,reserve_hold,EXISTS(SELECT 1 FROM pr_claim_blocks b WHERE b.request_id=assignments.request_id) stale_pr,EXISTS(SELECT 1 FROM local_attachment_bindings b WHERE b.work=assignments.request_id) attachment_unqualified FROM assignments WHERE status='queued' AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=assignments.request_id) AND ${live(this.nowMs())}${batch&&this.workers.legacy?' AND skipped_at IS NULL':''}${signalCount||stream?' AND target_worker=?':''} ORDER BY ${stream?'CASE WHEN request_id=? THEN 0 ELSE 1 END,':''}${listOrder(this.workers.legacy,this.orderStamp('assignments'))}`);
+     const bindings=[...(signalCount||stream?[worker]:[]),...(stream?[reservedId??null]:[])];
+     const visible=a=>!isReleaseProbeRow(a)&&this.mayAct(worker,a.request_id)&&this.protocolListingLive(a.request_id)&&this.repositoryOfferReady(JSON.parse(a.payload),worker)&&(!batch||!this.isProtocolJob(a.request_id)&&!this.pullQueue.row(a.request_id));
+-    const classify=a=>({...a,blocked:!!a.attachment_unqualified||!!a.stale_pr||blocked(a.request_id,a)});
+-    const display=a=>({kind:'assignment',request_id:a.request_id,title:JSON.parse(a.payload).brief.slice(0,160),created_at:a.created_at,...(a.blocked?{blocked:true,...(a.attachment_unqualified?{block_reason:'attachment_recipient_unavailable'}:a.stale_pr?{block_reason:'pr_head_mismatch'}:{})}:triageFields(JSON.parse(a.payload),a))});
++    const classify=a=>{const attachment=a.attachment_unqualified?this.localAttachmentRefusal(a.request_id,worker):null;return {...a,attachment_unqualified:attachment,blocked:!!attachment||!!a.stale_pr||blocked(a.request_id,a)};};
++    const display=a=>({kind:'assignment',request_id:a.request_id,title:JSON.parse(a.payload).brief.slice(0,160),created_at:a.created_at,...(a.blocked?{blocked:true,...(a.attachment_unqualified?{block_reason:a.attachment_unqualified}:a.stale_pr?{block_reason:'pr_head_mismatch'}:{})}:triageFields(JSON.parse(a.payload),a))});
+     if(stream) {
+       const ready=[];
+       // Rows already have reservation/priority/queue order. Continue through
+@@ -4889,8 +4889,8 @@ export class Store {
+     const resumeAssignment=this.db.prepare('SELECT request_id,payload,target_worker,execution,delivery FROM assignments WHERE request_id=?');
+     const resumes=this.idleClaims(worker).filter(c=>this.protocolListingLive(c.request_id)&&
+       !isReleaseProbeRow(resumeAssignment.get(c.request_id))&&this.repositoryOfferReady(JSON.parse(resumeAssignment.get(c.request_id).payload),worker)).map(c=>({kind:'assignment',request_id:c.request_id,resume:true,idle_seconds:Math.floor(this.claimIdleMs(c)/1000),previous_epoch:c.epoch,
+-      ...(hasLocalAttachment(this.db,c.request_id)?{blocked:true,block_reason:'attachment_recipient_unavailable'}:
+-        blocked(c.request_id)?{blocked:true}:{}),
++      ...(()=>{const attachment=this.localAttachmentRefusal(c.request_id,worker);
++        return attachment?{blocked:true,block_reason:attachment}:blocked(c.request_id)?{blocked:true}:{};})(),
+       note:'The prior lease expired. Call claim(request_id, claimant, acquisition_id) to request a new epoch after old host work has verifiably stopped. Read progress and owner notes with get first.'}));
+     if(handoffExclusions!==null) {
+       const eligible=resumes.filter(row=>!row.blocked&&row.request_id!==reservedId&&
+@@ -5030,7 +5030,7 @@ export class Store {
+     const old=this.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id);
+     if(old&&old.worker!==worker) throw new Error('invalid claim');
+     this.assertLiveConnection(id,worker,connectionId);
+-    this.assertAttachmentRecipientQualified(id);
++    this.assertAttachmentRecipientQualified(id,worker,subject);
+     const laneScope=old?.lane_scope??this.workers.laneScope;
+     const laneKey=laneScope==='subject'?subject:worker;
+     const takeover=old?.state==='active';
+@@ -5134,17 +5134,27 @@ export class Store {
+   }
+   // The one re-grant of an existing claim row: new claim_id and epoch, and every old-epoch field (progress, tool counters, acquisition, lease) reset.
+   // rotateIdleClaim (claim wake) and resume both call it, so the two paths cannot drift.
+-  // Hosted claims attest holder and registered connection, but not an independent
+-  // worker destination address, relationship side or attachment materialization.
+-  // No runtime adapter qualifies yet, so a reserved/queued ordinary offer must
+-  // never be upgraded to a grant for a job bound to a local attachment.
+-  assertAttachmentRecipientQualified(id) {
+-    if(hasLocalAttachment(this.db,id))throw Object.assign(new Error('attachment_recipient_unavailable'),{code:'attachment_recipient_unavailable'});
++  // A job bound to a local attachment is offered and granted only on the qualified route (local-attachment-route.mjs):
++  // the claimant's registered destination equals the binding recipient and the binding is live (not revoked, expired or
++  // terminal). Without that route, or for any other destination, the typed refusal stays.
++  localAttachmentRefusal(id,worker,subject=null) {
++    if(!hasLocalAttachment(this.db,id))return null;
++    const verdict=this.localAttachmentRoute?.qualifiesClaim(id,{worker,subject});
++    return verdict?.qualified===true?null:verdict?.code??'attachment_recipient_unavailable';
++  }
++  // Queue counts, reservations and offers prefilter in SQL; localAttachmentRefusal makes the exact check at list and claim.
++  attachmentOfferGate(alias) {
++    const bound=`SELECT 1 FROM local_attachment_bindings lab WHERE lab.work=${alias}.request_id`;
++    return this.localAttachmentRoute?`NOT EXISTS(${bound} AND (lab.revoked_at IS NOT NULL OR lab.finished IS NOT NULL OR json_extract(lab.binding,'$.expires_at')<=${Math.floor(this.nowMs())} OR json_extract(lab.binding,'$.recipient.address')<>${alias}.target_worker))`:`NOT EXISTS(${bound})`;
++  }
++  assertAttachmentRecipientQualified(id,worker,subject) {
++    const code=this.localAttachmentRefusal(id,worker,subject);
++    if(code)throw Object.assign(new Error(code),{code});
+   }
+   startNextEpoch(old,claimant,acquisitionId,leaseMs,connectionId,runTimeoutMs=null,handoffStartMs=null,runCap=null) {
+     runCap??=(acquisitionId===old.acquisition_id?this.workerRunCap(old):null)??this.acquireWorkerRunCap(old.worker,old.subject,acquisitionId);
+     this.requireOpenWorkerRunCap(runCap);
+-    this.assertAttachmentRecipientQualified(old.request_id);
++    this.assertAttachmentRecipientQualified(old.request_id,old.worker,old.subject);
+     const id=old.request_id, claimId=`claim_${randomUUID()}`, at=this.stamp(), epoch=old.epoch+1;
+     if(!this.isProtocolJob(id))this.assertUnstartedClaimRoom(old.subject,old.worker,id);
+     const seen=this.db.prepare('SELECT COALESCE(max(sequence),0) n FROM owner_notes WHERE request_id=?').get(id).n;
+@@ -5164,7 +5174,7 @@ export class Store {
+     this.assertLiveConnection(id,old.worker,connectionId);
+     const expiredWithoutProof=this.leaseExpired(old);
+     if(expiredWithoutProof) this.assertStopProvedForTakeover(old);
+-    this.assertAttachmentRecipientQualified(id);
++    this.assertAttachmentRecipientQualified(id,old.worker,subject);
+     this.assertRegrantReady(old);
+     this.assertWorkerClaimSlot(old.worker,id);
+     this.assertReservationLane(subject,old.worker,id);
+@@ -5391,7 +5401,7 @@ export class Store {
+       FROM assignments a WHERE a.status='queued' AND a.target_worker=? AND a.reserve_hold=1 AND ${live(this.nowMs())}
+         AND ${noPrClaimBlock('a')}
+         AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=a.request_id)
+-        AND NOT EXISTS(SELECT 1 FROM local_attachment_bindings b WHERE b.work=a.request_id)`).all(worker);
++        AND ${this.attachmentOfferGate('a')}`).all(worker);
+     const blocked=this.destinationBlockRecheck();
+     let waiting=0;
+     for(const row of rows) {
+@@ -5459,7 +5469,7 @@ export class Store {
+   assertSealedArtifacts(id,claimId,artifactIds) {
+     const ids=[...new Set(artifactIds)];
+     if(!ids.length)return [];
+-    const read=this.db.prepare("SELECT * FROM artifacts WHERE COALESCE(client_artifact_id,id)=? AND request_id=? AND (claim_id=? OR kind<>'upload') AND sealed=1");
++    const read=this.db.prepare("SELECT * FROM artifacts WHERE COALESCE(client_artifact_id,id)=? AND request_id=? AND (claim_id=? OR kind<>'upload') AND kind<>'local_attachment' AND sealed=1");
+     return ids.map(artifactId=>{
+       const row=read.get(artifactId,id,claimId);
+       if(!row)throw new Error('invalid sealed artifact');
+@@ -6599,7 +6609,7 @@ export class Store {
+     return this.db.prepare(`SELECT a.request_id,a.payload,a.target_worker,a.execution,a.delivery FROM assignments a
+       WHERE a.target_worker=? AND a.status='queued' AND a.cancelled_at IS NULL AND ${live(this.nowMs())} AND ${noPrClaimBlock('a')}
+       AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=a.request_id)
+-      AND NOT EXISTS(SELECT 1 FROM local_attachment_bindings b WHERE b.work=a.request_id)`).all(worker)
++      AND ${this.attachmentOfferGate('a')}`).all(worker)
+       .filter(row=>!isReleaseProbeRow(row)&&!blocked(row.request_id,row)&&this.repositoryOfferReady(JSON.parse(row.payload),worker));
+   }
+   deadlineCapacity(worker) {
+@@ -6825,7 +6835,7 @@ export class Store {
+         FROM assignments a WHERE a.status='queued' AND a.cancelled_at IS NULL
+           AND ${live(statusNow)} AND ${noPrClaimBlock('a')}
+           AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=a.request_id)
+-          AND NOT EXISTS(SELECT 1 FROM local_attachment_bindings x WHERE x.work=a.request_id)`).all()){
++          AND ${this.attachmentOfferGate('a')}`).all()){
+       if(blocked(row.request_id,row)||!this.repositoryOfferReady(JSON.parse(row.payload),row.target_worker))continue;
+       const eligible=eligibleByWorker.get(row.target_worker);
+       eligibleByWorker.set(row.target_worker,{
+diff --git a/src/workspace.mjs b/src/workspace.mjs
+index 0e53d542..fc4c0e2a 100644
+--- a/src/workspace.mjs
++++ b/src/workspace.mjs
+@@ -34,6 +34,7 @@ import { uploadedArtifactId } from './uploaded-apply-patch.mjs';
+ import { writeArtifactDurably, ARTIFACT_STAGING_HORIZON_MS, isArtifactStagingName } from './artifact-durable-write.mjs';
+ import { reverifyHostStop } from './host-stop-reverify.mjs';
+ import { LOCAL_ATTACHMENT_ENVELOPE } from './local-attachment-result-route.mjs';
++import { hasLocalAttachment } from './local-attachment-result.mjs';
+ 
+ const sha=b=>createHash('sha256').update(b).digest('hex');
+ const root=workspaceRoot();
+@@ -968,14 +969,14 @@ export class Workspace {
+     await this.makeRoom(requestId);
+   }
+   initializedHandoffWorkspace(requestId,claimId,a) {
+-    const row=this.store.db.prepare('SELECT claim_id,base_sha,path,initial_patch_applied FROM workspaces WHERE request_id=?').get(requestId);
++    const row=this.store.db.prepare('SELECT claim_id,base_sha,path,initial_patch_applied,input_commit FROM workspaces WHERE request_id=?').get(requestId);
+     const dir=path.join(worktrees,requestId),input=assignmentInput(a.assignment);
+     if(row?.claim_id!==claimId||row.base_sha!==input.base_sha||row.path!==dir||row.initial_patch_applied!==1||fs.realpathSync(dir)!==dir) return null;
+     const mirror=savedWorkspaceMirror(dir,requestId);
+     if(!mirror) return null;
+     assertWorkspacePins(mirror,input);
+     const checkoutSha=(a.assignment.execution_scope==='read-only'||a.review)&&input.head_sha?input.head_sha:input.base_sha;
+-    if(git(['-C',dir,'rev-parse','HEAD']).trim()!==checkoutSha) return null;
++    if(git(['-C',dir,'rev-parse','HEAD']).trim()!==(row.input_commit??checkoutSha)) return null;
+     return {a,dir,input};
+   }
+   handoffMutationAdmitted(requestId,claimId,current,{patch,checkId,testFiles}) {
+@@ -1012,7 +1013,7 @@ export class Workspace {
+     assertWorkspacePins(mirror,input);
+     return {a,claim,input,mirror};
+   }
+-  ensure(requestId,claimId,subject,allowActive=false,worker='dot') {
++  ensure(requestId,claimId,subject,allowActive=false,worker='dot',{historical=false}={}) {
+     if(this.activeChecks.has(requestId)&&!allowActive) throw new Error('check still running');
+     const ctx=this.context(requestId,claimId,subject,false,worker),dir=path.join(worktrees,requestId),checkoutSha=(ctx.a.assignment.execution_scope==='read-only'||ctx.a.review)&&ctx.input.head_sha?ctx.input.head_sha:ctx.input.base_sha;
+     let row=this.store.db.prepare('SELECT * FROM workspaces WHERE request_id=?').get(requestId);
+@@ -1030,9 +1031,18 @@ export class Workspace {
+         .run(requestId,claimId,ctx.input.base_sha,dir,new Date().toISOString());
+       row=this.store.db.prepare('SELECT * FROM workspaces WHERE request_id=?').get(requestId);
+     }
+-    if(row.claim_id!==claimId||row.base_sha!==ctx.input.base_sha||row.path!==dir||git(['-C',dir,'rev-parse','HEAD']).trim()!==checkoutSha) throw new Error('workspace binding mismatch');
++    // A job with a local attachment sits on its recorded input commit (published base plus the attached edits).
++    if(row.claim_id!==claimId||row.base_sha!==ctx.input.base_sha||row.path!==dir||git(['-C',dir,'rev-parse','HEAD']).trim()!==(row.input_commit??checkoutSha)) throw new Error('workspace binding mismatch');
+     withholdExcludedPaths(dir,ctx.a.assignment);
++    const attached=hasLocalAttachment(this.store.db,requestId);
++    // Every read or apply needs the live claim and the live disclosure binding, not only the first.
++    // The finish snapshot is the bridge's own read of a run that already happened: it records a revoked or expired run as historical.
++    if(attached&&row.initial_patch_applied&&!historical) this.localAttachmentRoute().assertLiveForWorkspace({work:requestId,claim_id:claimId,epoch:ctx.claim.epoch,subject,worker});
+     if(!row.initial_patch_applied) {
++      if(attached) {
++        this.materializeLocalAttachment(requestId,claimId,subject,worker,ctx,dir);
++        return {...ctx,dir};
++      }
+       if(ctx.input.input_patch) {
+         const reverse=spawnSync('git',['-C',dir,'apply','--reverse','--check','-'],{input:ctx.input.input_patch,encoding:'utf8',timeout:10000,env:gitEnv()});
+         if(reverse.status!==0) applyPatchToTree(dir,ctx.input.input_patch,scopeOf(ctx.a.assignment));
+@@ -1041,6 +1051,28 @@ export class Workspace {
+     }
+     return {...ctx,dir};
+   }
++  localAttachmentRoute() {
++    const route=this.store.localAttachmentRoute;
++    if(!route) throw coded('attachment_recipient_unavailable','This bridge has no route that can open the attached local changes.');
++    return route;
++  }
++  // Applies the sealed attachment at the published base and commits it as the local input commit. Its sha is the
++  // input_commit the workspace pin checks accept and the output delta is measured from. The tree may differ from
++  // manifest.input_tree where the workspace withholds paths, so it is never compared to it here.
++  materializeLocalAttachment(requestId,claimId,subject,worker,ctx,dir) {
++    const route=this.localAttachmentRoute();
++    const {bytes}=route.readForWorkspace({work:requestId,claim_id:claimId,epoch:ctx.claim.epoch,subject,worker});
++    const patch=bytes.toString('utf8'),paths=(route.manifestFor(requestId)?.manifest.entries??[]).map(entry=>entry.path);
++    if(!paths.length) throw coded('attachment_manifest_missing','The attachment manifest is missing.');
++    // A run stopped between apply and commit leaves the patch already in the tree.
++    const reverse=spawnSync('git',['-C',dir,'apply','--reverse','--check','-'],{input:patch,encoding:'utf8',timeout:10000,env:gitEnv()});
++    if(reverse.status!==0) applyPatchToTree(dir,patch,scopeOf(ctx.a.assignment));
++    git(['-C',dir,'--literal-pathspecs','add','-A','--',...paths]);
++    git(['-C',dir,'-c','user.name=Dalan','-c','user.email=dalan@localhost.invalid','-c','commit.gpgsign=false',
++      'commit','--no-verify','--allow-empty','-q','-m','Dalan local attachment input']);
++    const commit=git(['-C',dir,'rev-parse','HEAD']).trim();
++    this.store.db.prepare('UPDATE workspaces SET input_commit=?,initial_patch_applied=1 WHERE request_id=?').run(commit,requestId);
++  }
+   list(requestId,claimId,subject,p='',limit=200,worker='dot',cursor='') {
+     const {dir,a}=this.ensure(requestId,claimId,subject,false,worker),scope=scopeOf(a.assignment);
+     relative(p,true);
+@@ -2221,14 +2253,14 @@ export class Workspace {
+   diffFilter(assignment) { return assignment.execution_scope!=='implementation'&&outputsOf(assignment).size?outputsOf(assignment):null; }
+   // The scope an implementation diff must stay inside (null: unrestricted, a read-only job, which diffFilter handles, or a review: its worktree is the PR head, so its diff against base is the PR's files).
+   diffScope(request) { return request.assignment.execution_scope==='implementation'&&!request.review?scopeOf(request.assignment):null; }
+-  result(requestId,claimId,subject,worker='dot') {
++  result(requestId,claimId,subject,worker='dot',{historical=false}={}) {
+     if(!this.store.mayAct(worker,requestId)) throw new Error('assignment not found');
+     const a=this.store.get(requestId);this.store.assertClaim(requestId,claimId,subject,worker);
+     if(a.status!=='claimed'||a.cancelled_at) throw closedWorkspace(a,requestId,claimId);
+     if(a.assignment.paged_read_scope===true) throw new Error('paged read scope only supports listing and reading files');
+     const artifacts=this.store.db.prepare("SELECT COALESCE(client_artifact_id,id) id,size,sha256 FROM artifacts WHERE request_id=? AND claim_id=? AND kind='upload' AND sealed=1").all(requestId,claimId);
+     if(!a.assignment.inputs?.some(input=>input.github_repo)) return {checks:[],artifacts:artifacts};
+-    const {dir,input}=this.ensure(requestId,claimId,subject,true,worker);
++    const {dir,input}=this.ensure(requestId,claimId,subject,true,worker,{historical});
+     // A diff git cannot produce (an unreadable path) is reported as unavailable instead of failing the whole result.
+     let diff,diffError=null;try{diff=this.diff(dir,input.base_sha,this.diffFilter(a.assignment),this.diffScope(a));}catch(error){if(error.outputViolation||error.scopeViolation) throw error;diffError=error.message;diff={patch:'',sha256:null,bytes:0,omissions:[],paths:[]};}
+     const checks=this.store.db.prepare('SELECT j.id check_run_id,j.status,j.check_id,CASE WHEN j.status=\'completed\' THEN COALESCE(r.diff_sha256,j.diff_sha256) ELSE j.diff_sha256 END diff_sha256,j.error,j.output_preview,r.phase,r.exit_code,r.timed_out,r.output_artifact_id,r.output_sha256,r.duration_ms,r.evidence FROM check_jobs j LEFT JOIN check_runs r ON r.id=j.id WHERE j.request_id=? ORDER BY j.started_at').all(requestId).map(withEvidence).map(withCheckBusy).map(check=>{
+@@ -2464,7 +2496,7 @@ export class Workspace {
+     if(this.activeChecks.has(requestId))throw new Error('check still running');
+     const row=this.store.db.prepare('SELECT * FROM workspaces WHERE request_id=?').get(requestId);
+     if(!row)return null;
+-    const result=this.result(requestId,claimId,subject,worker),request=this.store.get(requestId);
++    const result=this.result(requestId,claimId,subject,worker,{historical:true}),request=this.store.get(requestId);
+     const diff=this.diff(row.path,result.base_sha,this.diffFilter(request.assignment),this.diffScope(request));
+     const patch=this.saveArtifactInTransaction(requestId,claimId,'patch',Buffer.from(diff.patch),`art_${randomUUID()}`,onRollback);
+     // For a bound job the bridge, not the worker, builds the result envelope from this sealed delta.
