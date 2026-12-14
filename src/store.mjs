@@ -67,6 +67,7 @@ import {createSettlement,limitsSettlement,migrateSettlement} from './w4-settleme
 import {registerBatchSlots,reserveBatchSlotsInTransaction,settleBatchSlotsInTransaction} from './w4-batch-slot.mjs';
 import { migrateW5Admission, recordW5AdmissionInTransaction, w5AdmissionContribution } from './w5-admission-contribution.mjs';
 import {createInputs,migrateInputs} from './w4-inputs.mjs';
+import {createInputAuthority,migrateInputAuthority} from './w4-input-authority.mjs';
 import {finishProtocol} from './protocol-finish.mjs';
 import {answerProtocolQuestion,cancelProtocolJob} from './protocol-owner-mutations.mjs';
 import {defineProtocolRetentionInTransaction,assertProtocolAvailable as checkProtocolAvailable} from './protocol-retention.mjs';
@@ -694,6 +695,7 @@ export class Store {
       // An injected wall clock with no injected elapsed clock has no elapsed witness for the W4 authority clock.
       this.settlement=createSettlement(this,{...limitsSettlement(this.limits),elapsedWitness:!(options.now&&!options.elapsedNow),...options.settlement});
       this.inputs=createInputs(this);
+      this.inputAuthority=createInputAuthority(this);
       this.transaction(()=>this.settlement.backfillInTransaction());
       // A parked question ends its job its own way (question_unanswered or input_ready_deadline); register it first.
       registerParkSettlement(this);
@@ -1529,6 +1531,7 @@ export class Store {
       migrateSettlement(this.db);
       migrateW5Admission(this.db);
       migrateInputs(this.db);
+      migrateInputAuthority(this.db);
       guardDelegatedDeliveryStates(this.db);
       // The lifecycle type list grows without a schema step of its own (work_started joined after 72). A table built
       // before a type was added rejects every write of it, so widen it on every open; a current table is left as it is.
@@ -2677,6 +2680,8 @@ export class Store {
     this.inputs.admitInTransaction({id,payload,ownerHash});
     // W4: the job's settlement envelope commits with its admission, or the whole submit is refused.
     this.settlement.reserveInTransaction(id);
+    // W4.3: pin named inputs through the deadline plus the readback horizon and bind their authority into the plan.
+    this.inputAuthority.admittedInTransaction(id);
     if(subagent) {
       const worker=targetWorker??'dot', relation=relationship?.relationship_id??null;
       if(subagent.binding) {
@@ -5133,7 +5138,8 @@ export class Store {
   pendingVisible(a,worker,batch) {
     return !isReleaseProbeRow(a)&&this.mayAct(worker,a.request_id)&&this.protocolListingLive(a.request_id)&&this.repositoryOfferReady(JSON.parse(a.payload),worker)&&(!batch||!this.isProtocolJob(a.request_id)&&!this.pullQueue.row(a.request_id));
   }
-  pendingBlocked(a,blocked) { return !!a.attachment_unqualified||!!a.stale_pr||blocked(a.request_id,a); }
+  // W4.3: a job blocked on a revoked or unavailable input is never a queue head, so it cannot hold up later jobs.
+  pendingBlocked(a,blocked) { return !!a.attachment_unqualified||!!a.stale_pr||blocked(a.request_id,a)||this.inputAuthority.isBlocked(a.request_id); }
   // W1 v3-silent: the chooser orders ordinary queued assignments. Protocol jobs and pull-queue
   // orders are claimed through their own routes and are not yet in its domains.
   w1Chooses(a) { return !this.isProtocolJob(a.request_id)&&!this.pullQueue.row(a.request_id); }
@@ -5646,6 +5652,8 @@ export class Store {
   // never be upgraded to a grant for a job bound to a local attachment.
   assertAttachmentRecipientQualified(id) {
     if(hasLocalAttachment(this.db,id))throw Object.assign(new Error('attachment_recipient_unavailable'),{code:'attachment_recipient_unavailable'});
+    // W4.3: every grant, retry, resume and batch start rechecks the named inputs' exact bytes and current authority.
+    this.inputAuthority.assertUsableInTransaction(id);
   }
   startNextEpoch(old,claimant,acquisitionId,leaseMs,connectionId,runTimeoutMs=null,handoffStartMs=null,runCap=null) {
     runCap??=(acquisitionId===old.acquisition_id?this.workerRunCap(old):null)??this.acquireWorkerRunCap(old.worker,old.subject,acquisitionId);

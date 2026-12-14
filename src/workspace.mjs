@@ -1325,7 +1325,8 @@ export class Workspace {
       WHERE x.id=? AND x.retention_until IS NOT NULL AND x.retention_until<=?
       AND NOT EXISTS(SELECT 1 FROM assignments a JOIN claims held USING(request_id)
         WHERE a.request_id=x.request_id AND a.status='claimed' AND held.state='active')
-      AND NOT EXISTS(SELECT 1 FROM w2_return_terminal t WHERE t.artifact_id=x.id AND t.expires_ms>?)`);
+      AND NOT EXISTS(SELECT 1 FROM w2_return_terminal t WHERE t.artifact_id=x.id AND t.expires_ms>?)
+      AND NOT EXISTS(SELECT 1 FROM job_input_bindings h WHERE h.input_id=x.id AND h.hold_until_ms>?)`);
     const artifactIds=db.prepare('SELECT id FROM artifacts WHERE retention_until IS NOT NULL AND retention_until<=?').all(now).map(row=>row.id);
     const indexed=db.prepare('SELECT 1 FROM artifacts WHERE id=? OR path=? LIMIT 1');
     const retiring=db.prepare('SELECT 1 FROM workspace_artifact_retirements WHERE artifact_id=? OR path=? LIMIT 1');
@@ -1341,7 +1342,7 @@ export class Workspace {
       const id=artifactIds[i];
       try {
         this.store.transaction(()=>{
-          const row=expiredArtifact.get(id,now,Date.parse(now));
+          const row=expiredArtifact.get(id,now,Date.parse(now),Date.parse(now));
           // A historical overlap may have a different generation recorded
           // under this ID or pathname. Do not replace its charge or the current index.
           if(!row||retiring.get(id,row.path)) return;

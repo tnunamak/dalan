@@ -610,6 +610,7 @@
   "node --test scripts/w4-inputs.test.mjs",
   "node --test scripts/w4-archive-read.test.mjs",
   "node --test scripts/w4-source-anchors.test.mjs",
+  "node --test scripts/w4-input-authority.test.mjs",
   "node --test scripts/w4-batch-slot.test.mjs",
   "node --test scripts/w4-clock.test.mjs",
   "node --test scripts/w5-finish-intake.test.mjs",

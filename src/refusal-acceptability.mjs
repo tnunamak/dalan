@@ -19,6 +19,7 @@ const classes = {
     'work_offer_conflict','owner_approval_required','input_ref_required','input_unverified','immutable_input_unsupported',
     'worker_authority_revoked','confirmation_required','confirmation_stale','recipient_not_registered','settlement_capacity_full','settlement_service_unverified','clock_unverified','settlement_version_unverified'],
   no: ['sensitive_path_hard','secret_content','output_path_sensitive','provider_refused','owner_access_unavailable','owner_cancelled',
+    'input_scope_revoked','input_bytes_unavailable',
     'context_sensitive_content_withheld','context_path_withheld','context_local_requester_required',
     'bounded_archive_read_unqualified','bounded_archive_read_scope_unknown','deadline_unverified','settlement_deadline','confirmation_declined'],
   unknown: ['skipped_by_bridge','check_failed','worker_blocked','lease_expired','delivery_unconfirmed','delivery_failed','owner_response_unavailable',
