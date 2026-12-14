@@ -603,6 +603,7 @@ export class Store {
       CREATE INDEX IF NOT EXISTS assignments_worker_status ON assignments(target_worker,status,valid_until,valid_until_source,request_id);
       CREATE INDEX IF NOT EXISTS claims_claimed_at ON claims(claimed_at);
       CREATE INDEX IF NOT EXISTS claims_acquisition ON claims(acquisition_id);
+      CREATE INDEX IF NOT EXISTS check_jobs_pending_stop ON check_jobs(request_id,claim_id) WHERE status='running' OR stop_verified IS NOT 1;
       -- History reads use the expression explicitly, so live lane joins keep their existing access path.
       CREATE INDEX IF NOT EXISTS claims_worker_time ON claims(CAST(worker AS TEXT), claimed_at);`);
   }
@@ -4721,9 +4722,9 @@ export class Store {
     if(max!==null) {
       const reserved=this.admissionReservation(worker);
       const held=reserved&&reserved.request_id!==id?1:0;
-      const occupied=this.liveWorkerClaims(worker,id);
+      const occupied=this.workerOccupiedClaims(worker,id);
       if(occupied+held>=max) return {error:'capacity_full',worker,
-        message:occupied>=max?`Worker ${worker} already holds its ${max} live claims`:`Worker ${worker} has a lane reserved for another request`};
+        message:occupied>=max?`Worker ${worker} has no free claim slots; live claims and unverified local host stops count`:`Worker ${worker} has a lane reserved for another request`};
     }
     if((this.limits?.workerCallerReserve?.[worker]??0)>0&&this.activeCallerReserve(worker)>0&&
       this.db.prepare("SELECT reserve_hold FROM assignments WHERE request_id=? AND status='queued'").get(id)?.reserve_hold!==1&&this.fillerRoom(worker,id)<=0)
@@ -4765,9 +4766,8 @@ export class Store {
     return waiting;
   }
   fillerRoom(worker,exceptId=null) {
-    // Every live claim holds a lane, a running caller's too: room for a normal job is what is left after those and the lanes held for waiting callers.
-    const occupied=this.db.prepare("SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active' AND c.worker=? AND c.request_id IS NOT ?").all(worker,exceptId)
-      .filter(claim=>!this.leaseExpired(claim)).length;
+    // For capped workers a confirmed live lease and an unresolved host check on the same grant occupy one slot.
+    const occupied=this.workerMaxClaims(worker)===null?this.liveWorkerClaims(worker,exceptId):this.workerOccupiedClaims(worker,exceptId);
     const reserved=this.admissionReservation(worker);
     // The reserved request is already a waiting caller. Do not set aside its lane twice.
     const held=Math.max(this.activeCallerReserve(worker),reserved&&reserved.request_id!==exceptId?1:0);
@@ -4781,9 +4781,20 @@ export class Store {
     const ceiling=this.laneCeiling(worker,limits), learned=this.adaptive.effective(worker,ceiling);
     return learned<ceiling?learned:configured;
   }
-  liveWorkerClaims(worker,exceptId=null) {
+  liveWorkerClaimRows(worker,exceptId=null) {
     return this.db.prepare("SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active' AND c.worker=? AND c.request_id IS NOT ?").all(worker,exceptId)
-      .filter(claim=>!this.leaseExpired(claim)).length;
+      .filter(claim=>!this.leaseExpired(claim));
+  }
+  liveWorkerClaims(worker,exceptId=null) { return this.liveWorkerClaimRows(worker,exceptId).length; }
+  workerOccupiedClaims(worker,exceptId=null) {
+    const charged=new Set(this.liveWorkerClaimRows(worker,exceptId).map(row=>row.request_id));
+    // Only persisted checks for the exact held grant and worker carry this additional charge.
+    // Even when that grant is the candidate, expiry or terminal lifecycle is not a local stop proof.
+    const unresolved=this.db.prepare(`SELECT c.request_id FROM check_jobs j JOIN claims c
+      ON c.request_id=j.request_id AND c.claim_id=j.claim_id
+      WHERE (j.status='running' OR j.stop_verified IS NOT 1) AND c.worker=?`).iterate(worker);
+    for(const {request_id} of unresolved)charged.add(request_id);
+    return charged.size;
   }
   assertReservationLane(subject,worker,id) {
     const reserved=this.admissionReservation(worker);
@@ -4796,7 +4807,7 @@ export class Store {
     const max=this.workerMaxClaims(worker);
     const reserved=this.admissionReservation(worker);
     const held=reserved&&reserved.request_id!==requestId?1:0;
-    return Math.max(0,(max===null?legacy:Math.min(legacy,max-this.liveWorkerClaims(worker)))-held);
+    return Math.max(0,(max===null?legacy:Math.min(legacy,max-this.workerOccupiedClaims(worker)))-held);
   }
   quiesceCounts() {
     const live=this.db.prepare("SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active'").all();

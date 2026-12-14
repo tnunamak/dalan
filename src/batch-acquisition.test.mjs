@@ -469,6 +469,52 @@ function freshPrepFixture(t,ids,limits={}) {
   return {store,grant,at:ms=>{now=start+ms;}};
 }
 
+test('WorkerCeilingRetainsUnverifiedHostCharge',async t=>{
+  const ids=['worker_host_charge_held','worker_host_charge_ready'];
+  const {store,grant,at}=freshPrepFixture(t,ids,{workerMaxClaims:{dot:1,muse:1}});
+  const held=grant(ids[0],'host-charge-first',null);
+  const add=store.db.prepare(`INSERT INTO check_jobs
+    (id,request_id,claim_id,check_id,diff_sha256,status,started_at,stop_verified)
+    VALUES(?,?,?,?,?,?,?,?)`);
+  add.run('fixture-host-completed',ids[0],held.claim_id,'fixture','a'.repeat(64),'completed',new Date(start).toISOString(),0);
+  add.run('fixture-host-running',ids[0],held.claim_id,'fixture','b'.repeat(64),'running',new Date(start).toISOString(),1);
+  assert.equal(store.freeLanes(subject,worker,8,8),0);
+  assert.equal(store.freeLanes('fixture-muse-subject','muse',8,8),1,'host charge must use the held worker, not the fleet');
+
+  at(options.leaseMs+1_000);
+  assert.equal(store.liveWorkerClaims(worker),0,'an elapsed lease is not a live claim');
+  assert.throws(()=>grant(ids[1],'host-charge-during-expiry',null),/capacity_full/,
+    'lease expiry must not free a worker cap slot while local host stop is unverified');
+
+  assert.equal(store.cancel(ids[0],'fixture owner cancelled').compute_stopped,false);
+  assert.equal(store.freeLanes(subject,worker,8,8),0,'cancellation does not prove host stop');
+  const batch={...options,next:1,available:1,acquisitionId:'host-charge-batch'};
+  const denied=await store.claimBatch(batch,impossible);
+  assert.deepEqual(denied.claims,[]);
+  assert.deepEqual(denied.acquisition_receipt.slots,[noGrant(0,'capacity_unavailable',ids[1])]);
+  const visible=store.db.prepare('UPDATE check_jobs SET stop_verified=1 WHERE id=?');
+  visible.run('fixture-host-completed');
+  assert.equal(store.freeLanes(subject,worker,8,8),0,'running check still holds the seat despite a stop flag');
+  store.db.prepare("UPDATE check_jobs SET status='completed' WHERE id=?").run('fixture-host-running');
+  assert.equal(store.freeLanes(subject,worker,8,8),1,'all associated checks now have existing local stop verification');
+  assert.deepEqual(await store.claimBatch(batch,impossible),{...denied,retry:true},'freeing capacity cannot reopen a settled slot');
+  const fresh=await store.claimBatch({...batch,acquisitionId:'host-charge-fresh'},grant);
+  assert.deepEqual(fresh.claims.map(row=>row.request_id),[ids[1]]);
+});
+
+test('WorkerCeilingDoesNotDoubleCountOneLiveClaimAndItsChecks',t=>{
+  const ids=['worker_host_one_charge','worker_host_other_charge'];
+  const {store,grant}=freshPrepFixture(t,ids,{workerMaxClaims:{dot:2}});
+  const held=grant(ids[0],'host-one-charge',null);
+  const add=store.db.prepare(`INSERT INTO check_jobs
+    (id,request_id,claim_id,check_id,diff_sha256,status,started_at,stop_verified)
+    VALUES(?,?,?,?,?,'completed',?,0)`);
+  for(const key of ['one','two'])add.run('fixture-host-'+key,ids[0],held.claim_id,'fixture','a'.repeat(64),new Date(start).toISOString());
+  assert.equal(store.freeLanes(subject,worker,8,8),1,'the live grant and both exact checks share a single charge');
+  assert.equal(grant(ids[1],'host-independent-charge',null).request_id,ids[1]);
+  assert.equal(store.freeLanes(subject,worker,8,8),0);
+});
+
 test('OrdinaryBatchStopsFreshPreparationAtItsOriginalRunDeadline',async t=>{
   const ids=['prep_run_first','prep_run_late','prep_run_unopened'],cap=60_000;
   const {store,grant,at}=freshPrepFixture(t,ids,{workerRunCapMs:{[worker]:cap}});
