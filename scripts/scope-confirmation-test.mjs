@@ -181,7 +181,8 @@ try {
   const viaCli=repoJob('req_scope_cli','acme/other','CANARY confirm from the command line.'),cliHold=await submit(viaCli);
   const shown=cli('approve',viaCli.request_id);assert.equal(shown.status,0,shown.stderr);
   assert.equal(JSON.parse(shown.stdout).confirmation.revision,cliHold.body.confirmation.revision);
-  assert.notEqual(cli('approve',viaCli.request_id,'--revision','sha256:'+'0'.repeat(64)).status,0,'a wrong revision is refused');
+  const wrongRev=cli('approve',viaCli.request_id,'--revision','sha256:'+'0'.repeat(64),{DALAN_HUMAN_SEAM:'parent'});
+  assert.notEqual(wrongRev.status,0,'a wrong revision is refused');assert.match(wrongRev.stderr+wrongRev.stdout,/confirmation_stale/,'a revision the bridge does not hold is refused before any prompt');
   // v3 W6.2 fallback: the confirmation is recorded only by a person at a terminal. A pipe (no terminal) is refused with the typed
   // refusal and the hold stays pending; the same command with a person's typed digest (the seam) commits.
   const piped=cli('approve',viaCli.request_id,'--revision',cliHold.body.confirmation.revision);
@@ -190,6 +191,8 @@ try {
   assert.equal((await submit(viaCli)).status,409,'the held job is still held');
   const done=cli('approve',viaCli.request_id,'--revision',cliHold.body.confirmation.revision,{DALAN_HUMAN_SEAM:'parent'});
   assert.equal(done.status,0,done.stderr);assert.equal(JSON.parse(done.stdout).confirmation.state,'confirmed');
+  // The person saw every fact the revision binds, not only the revision and worker.
+  for(const fact of ['repos','acme/other','scope','deliver','disclosure','valid_until','task']) assert.ok(done.stderr.includes(fact),'the held-job preview does not show '+fact);
   assert.equal((await submit(viaCli)).status,200);assert.equal(count('assignments',viaCli.request_id),1);
 
   // Decline settles with no job, and the same job is not offered again.

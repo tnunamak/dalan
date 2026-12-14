@@ -65,7 +65,7 @@ const refusedWith = async (promise, code) => { const error = await promise.then(
 const request = async (route, method, body) => {
   const [pathname, query = ''] = route.split('?');
   if (pathname === '/connect/pending') return as.ops.pending();
-  if (pathname === '/connect/approved') return { approved: as.ops.approvedPairing({ code: new URLSearchParams(query).get('code') }) };
+  if (pathname === '/connect/approved') { assert.equal(method, 'POST'); assert.equal(query, '', 'the code must not travel in a URL'); return { approved: as.ops.approvedPairing({ code: body.code }) }; }
   if (pathname === '/connect/approve') return as.ops.approve({ code: body.code, worker: body.worker, plan_digest: body.plan_digest, replace: body.replace, confirm_redirect: body.confirm_redirect });
   throw new Error('unexpected route ' + route);
 };
@@ -107,18 +107,23 @@ await check('H4', 'v3 W6.2 fallback: the digest the person types is checked agai
   assert.equal(error?.code, 'human_confirmation_mismatch'); assert.equal(connectionCount(), before);
 });
 
-await check('H5', 'v3 W6.2 fallback (rule g at the CLI): a repeated approval after a lost reply returns the original connection with no prompt and no new connection', async () => {
+await check('H5', 'v3 W6.2 fallback (rule g at the CLI): a repeated approval after a lost reply returns the original connection and no new connection; it still needs the person', async () => {
   const flow = await newFlow('lark'), human = seam();
   const first = await approveCli(flow, human), count = connectionCount(); // the first reply is "lost"
   assert.equal(isPending(flow), false, 'the approved pairing is still listed as pending');
-  const again = seam({ tty: false }); // a replay needs no person: it commits nothing
+  const piped = await approveCli(flow, seam({ tty: false })).then(() => null, e => e); // a piped replay is refused like any approve
+  assert.equal(piped?.code, 'human_confirmation_required', piped?.message);
+  const again = seam();
   const replay = await approveCli(flow, again);
   assert.equal(replay.result.connection_id, first.result.connection_id); assert.equal(replay.result.already_approved, true);
-  assert.equal(connectionCount(), count); assert.equal(again.asked.length, 0);
+  assert.equal(connectionCount(), count); assert.equal(again.asked.length, 1, 'the replay did not ask the person');
   const wrong = await approveCli(flow, seam(), ['--plan-digest', 'a'.repeat(12)]).then(() => null, e => e);
   assert.match(wrong?.message ?? '', /^pairing_plan_changed: /); assert.equal(connectionCount(), count);
   const unknown = await connectCommand(['approve', 'ABCD-EFGH-JKLM-NPQR-STUV-WXYZ-23', '--worker', 'lark', '--json'], { request, operator: () => 'key', option: optionOf(['--worker', 'lark']), json: true, human: seam() }).then(() => null, e => e);
   assert.match(unknown?.message ?? '', /No pending pairing matches/, 'an unknown code must not be answered as an approval');
+  const other = await newFlow('lark');
+  const miss = await connectCommand(['approve', 'ABCD-EFGH-JKLM-NPQR-STUV-WXYZ-23', '--worker', 'lark', '--json'], { request, operator: () => 'key', option: optionOf(['--worker', 'lark']), json: true, human: seam() }).then(() => null, e => e);
+  assert.ok(!miss.message.replaceAll('-', '').includes(other.code.replaceAll('-', '')), 'a no-match error printed another pending code');
 });
 
 await check('H6', 'v3 W6.2 fallback: the browser page and the requester\'s own routes never commit an approval (the page is GET-only)', async () => {

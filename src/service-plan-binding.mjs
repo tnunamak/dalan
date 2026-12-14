@@ -34,14 +34,18 @@ export function installPlanBindingMatches(receipt) {
 // The facts an owner approves when a worker's client pairs: one digest, recomputed from current state when the approval is consumed.
 // A local consistency check like the install digest above, not a signature.
 export const pairingPlanFields = Object.freeze([
-  'worker', 'client_id', 'redirect_origin', 'scopes', 'window_id', 'window_expires_at', 'worker_generation', 'repos',
+  'worker', 'pairing_ref', 'client_id', 'redirect_uri', 'redirect_origin', 'resource', 'scopes', 'pairing_expires_at',
+  'window_id', 'window_expires_at', 'worker_generation', 'replaces_connection', 'repos',
 ]);
 
+// `replaces_connection` is the worker's active connection id ('' when none): an approval that ends a connection is a different
+// plan from one that does not, so the owner who typed the digest also chose whether a connection ends.
 export function pairingPlanDigest(facts) {
-  if (!['worker', 'client_id', 'redirect_origin', 'scopes', 'window_id'].every(key => typeof facts?.[key] === 'string' && facts[key].length > 0) ||
-    !Number.isSafeInteger(facts.window_expires_at) || !Number.isSafeInteger(facts.worker_generation) ||
+  if (!['worker', 'pairing_ref', 'client_id', 'redirect_uri', 'redirect_origin', 'resource', 'scopes', 'window_id'].every(key => typeof facts?.[key] === 'string' && facts[key].length > 0) ||
+    typeof facts.replaces_connection !== 'string' ||
+    !Number.isSafeInteger(facts.pairing_expires_at) || !Number.isSafeInteger(facts.window_expires_at) || !Number.isSafeInteger(facts.worker_generation) ||
     !Array.isArray(facts.repos) || !facts.repos.every(repo => typeof repo === 'string')) return null;
-  const scope = ['dalan-pairing-plan-v1', ...pairingPlanFields.map(key => key === 'repos' ? [...new Set(facts.repos)].sort()
+  const scope = ['dalan-pairing-plan-v2', ...pairingPlanFields.map(key => key === 'repos' ? [...new Set(facts.repos)].sort()
     : key === 'scopes' ? facts.scopes.split(' ').sort().join(' ') : facts[key])];
   return createHash('sha256').update(JSON.stringify(scope)).digest('hex');
 }

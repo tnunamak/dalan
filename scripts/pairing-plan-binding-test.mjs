@@ -62,7 +62,7 @@ await check('W1', 'v3 628: an approval carrying the previewed digest connects, a
   const flow = await newFlow('lark');
   const view = entry(flow.code);
   assert.match(view.plan_digest, /^[0-9a-f]{64}$/); assert.equal(view.plan_digest_short.replaceAll('-', ''), view.plan_digest.slice(0, 12));
-  assert.deepEqual(Object.keys(view.plan_facts).sort(), ['client_id', 'redirect_origin', 'repos', 'scopes', 'window_expires_at', 'window_id', 'worker', 'worker_generation']);
+  assert.deepEqual(Object.keys(view.plan_facts).sort(), ['client_id', 'pairing_expires_at', 'pairing_ref', 'redirect_origin', 'redirect_uri', 'replaces_connection', 'repos', 'resource', 'scopes', 'window_expires_at', 'window_id', 'worker', 'worker_generation']);
   assert.equal(view.plan_facts.redirect_origin, new URL(CALLBACK).origin); assert.deepEqual(view.plan_facts.repos, ['org/alpha']);
   assert.ok(flow.page.includes(view.plan_digest_short), 'the approval page does not show the short digest');
   const before = connectionCount();
@@ -82,10 +82,26 @@ await check('W2', 'v3 628: a changed worker repository policy between preview an
   repos = ['org/alpha'];
 });
 
+await check('W2b', 'v3 628: a plan that changes while the grant is saved commits nothing and leaves the pairing pending for a new preview', async () => {
+  repos = ['org/alpha'];
+  const flow = await newFlow('lark'), previewed = entry(flow.code).plan_digest, before = connectionCount();
+  const original = as.store.commitApproval;
+  as.store.commitApproval = function (args) { repos = ['org/alpha', 'org/beta']; return original.call(this, args); }; // the change lands between reserve and commit
+  try { await refusedWith(as.ops.approve({ code: flow.code, worker: 'lark', plan_digest: previewed, replace: true }), 'pairing_plan_changed'); }
+  finally { as.store.commitApproval = original; }
+  assert.equal(connectionCount(), before, 'a connection was created for a changed request');
+  assert.equal(as.store.pairingByCode(flow.code).state, 'pending', 'a commit-time plan change destroyed the pairing');
+  const fresh = entry(flow.code); assert.notEqual(fresh.plan_digest, previewed);
+  assert.equal((await as.ops.approve({ code: flow.code, worker: 'lark', plan_digest: fresh.plan_digest, replace: true })).approved, true);
+  repos = ['org/alpha'];
+});
+
 await check('W3', 'v3 628: every material fact is in the digest, and the digest of another pairing (client, redirect, scope, window) cannot approve this one', async () => {
-  const facts = { worker: 'lark', client_id: 'c1', redirect_origin: CALLBACK, scopes: 'a b', window_id: 'w1', window_expires_at: 1000, worker_generation: 1, repos: ['x'] };
+  const facts = { worker: 'lark', pairing_ref: 'p1', client_id: 'c1', redirect_uri: CALLBACK, redirect_origin: new URL(CALLBACK).origin, resource: 'https://r.example/mcp', scopes: 'a b',
+    pairing_expires_at: 900, window_id: 'w1', window_expires_at: 1000, worker_generation: 1, replaces_connection: '', repos: ['x'] };
   const base = pairingPlanDigest(facts);
-  for (const [key, value] of Object.entries({ worker: 'duet', client_id: 'c2', redirect_origin: OTHER, scopes: 'a', window_id: 'w2', window_expires_at: 1001, worker_generation: 2, repos: ['x', 'y'] }))
+  for (const [key, value] of Object.entries({ worker: 'duet', pairing_ref: 'p2', client_id: 'c2', redirect_uri: CALLBACK + '?other=1', redirect_origin: new URL(OTHER).origin,
+    resource: 'https://r.example/other', scopes: 'a', pairing_expires_at: 901, window_id: 'w2', window_expires_at: 1001, worker_generation: 2, replaces_connection: 'conn-1', repos: ['x', 'y'] }))
     assert.notEqual(pairingPlanDigest({ ...facts, [key]: value }), base, `${key} is not bound by the digest`);
   assert.equal(pairingPlanDigest({ ...facts, scopes: 'b a', repos: ['x', 'x'] }), base, 'order and repeats must not change the digest');
   const first = await newFlow('lark', CALLBACK), firstDigest = entry(first.code).plan_digest;
@@ -95,6 +111,25 @@ await check('W3', 'v3 628: every material fact is in the digest, and the digest 
   const before = connectionCount();
   await refusedWith(as.ops.approve({ code: second.code, worker: 'lark', plan_digest: firstDigest, replace: true }), 'pairing_plan_changed');
   assert.equal(connectionCount(), before);
+});
+
+await check('W3b', 'v3 628: two pairings in one window never share a digest, and ending an active connection is part of the plan the owner approves', async () => {
+  as.ops.stop(); as.store.db.prepare('UPDATE connections SET revoked_at=?,revoked_reason=? WHERE worker=? AND revoked_at IS NULL').run(clock, 'test', 'wren');
+  as.ops.start({ worker: 'wren', minutes: 5 });
+  as.store.db.prepare("DELETE FROM oidc WHERE model='Interaction'").run();
+  const { clientId } = await register(CALLBACK);
+  const a = await begin(clientId), b = await begin(clientId);
+  const da = entry(a.code).plan_digest, db = entry(b.code).plan_digest;
+  assert.notEqual(da, db, 'two pairings of one client in one window share a digest');
+  assert.equal(entry(a.code).plan_facts.replaces_connection, '');
+  const before = connectionCount();
+  await refusedWith(as.ops.approve({ code: b.code, worker: 'wren', plan_digest: da, replace: true }), 'pairing_plan_changed');
+  assert.equal(connectionCount(), before);
+  const first = await as.ops.approve({ code: b.code, worker: 'wren', plan_digest: db, replace: false });
+  // The approval rotated the worker, so a new window and code are needed; the new plan names the connection it would end.
+  const next = await newFlow('wren'), view = entry(next.code);
+  assert.equal(view.plan_facts.replaces_connection, first.connection_id, 'the plan does not name the connection the approval ends');
+  as.ops.stop();
 });
 
 await check('W4', 'v3 628: an approval with no digest, or a malformed one, consumes nothing', async () => {

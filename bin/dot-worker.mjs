@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { safeRequesterAdvice, adminRequestContext, requesterTransportFields } from '../src/requester-advice.mjs';
+import { safeRequesterAdvice, adminRequestContext, requesterTransportFields, refusalText as adviceRefusal } from '../src/requester-advice.mjs';
 import { requesterWaitExitCodes } from '../src/requester-wait-budget.mjs';
 import { defaultPath,workspaceRoot,rootWarnings,ownerReceiptFile } from '../src/paths.mjs';
 import { readEnv } from '../src/env.mjs';
@@ -775,9 +775,16 @@ async function main() {
       if(args.includes('--revision')&&!revision) throw new Error('--revision requires a digest');
       if(revision!==null&&!args.includes('--decline')) {
         // The owner sees the exact held preview and types back its digest; a model's pipe has no terminal and is refused.
+        // The digest typed is the bridge's held revision, shown with every fact it binds; a revision the bridge does not hold is refused before any prompt.
         const held=(await request('/confirmation?id='+encodeURIComponent(id),'GET',null,headers))?.confirmation;
-        const shown=held?.snapshot??{};
-        await requireHuman({digest:held?.revision??revision,what:`confirm held job ${id}`,preview:`Held job ${id}\nrevision ${held?.revision??revision}\nexceeds ${(shown?.exceeds??[]).join(', ')||'the standing scope'}\nworker ${shown?.worker??'unknown'}`});
+        if(!held||held.state!=='pending'||held.expired) throw new Error(`No pending confirmation is held for job ${id}${held?` (it is ${held.expired?'expired':held.state})`:''}. Nothing was confirmed.`);
+        if(held.revision!==revision) throw Object.assign(new Error(`${adviceRefusal('confirmation_stale',`The held job is now at revision ${held.revision}, not ${revision}.`)} Nothing was confirmed. Run dalan approve ${id} to see it.`),{code:'confirmation_stale'});
+        const s=held.snapshot??{}, line=(k,v)=>`${k.padEnd(12)}${v}`;
+        await requireHuman({digest:held.revision,what:`confirm held job ${id}`,preview:[`Held job ${id}`,line('revision',held.revision),line('worker',s.worker??'unknown'),
+          line('exceeds',(s.exceeds??[]).join(', ')||'the standing scope'),line('repos',(s.scopes?.repositories??[]).join(' ')||'(none)'),
+          line('scope',`${s.scopes?.execution_scope??'?'}, execution ${s.scopes?.execution??'?'}`),line('deliver',JSON.stringify(s.recipients?.deliver??null)),
+          line('disclosure',s.disclosure?s.disclosure.revision:'none'),line('valid_until',s.valid_until??'none'),line('task',`${s.task_digest??'?'} (digest of the brief, inputs and expected output)`),
+          line('expires',held.expires_at)].join('\n')});
       }
       result=revision===null?await request('/confirmation?id='+encodeURIComponent(id),'GET',null,headers)
         :await request('/confirmation','POST',{id,revision,decision:args.includes('--decline')?'decline':'confirm'},headers);

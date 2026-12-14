@@ -362,15 +362,17 @@ function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, wor
   const planFacts = (pairing, window) => {
     const repos = workerRepos(pairing.worker);
     if (!Array.isArray(repos)) throw new Error('the worker repository policy is unavailable');
-    return { worker: pairing.worker, client_id: pairing.client_id, redirect_origin: new URL(pairing.redirect_uri).origin, scopes: pairing.scopes.split(' ').sort().join(' '),
-      window_id: window.generation ?? '', window_expires_at: window.expires_at, worker_generation: store.workerGeneration(pairing.worker), repos: [...new Set(repos)].sort() };
+    return { worker: pairing.worker, pairing_ref: createHash('sha256').update(String(pairing.code)).digest('hex').slice(0, 16), client_id: pairing.client_id,
+      redirect_uri: pairing.redirect_uri, redirect_origin: new URL(pairing.redirect_uri).origin, resource: pairing.resource, scopes: pairing.scopes.split(' ').sort().join(' '),
+      pairing_expires_at: pairing.expires_at, window_id: window.generation ?? '', window_expires_at: window.expires_at, worker_generation: store.workerGeneration(pairing.worker),
+      replaces_connection: store.activeConnection(pairing.worker)?.connection_id ?? '', repos: [...new Set(repos)].sort() };
   };
   const planDigestOf = (pairing, window) => { try { return pairingPlanDigest(planFacts(pairing, window)); } catch { return null; } };
   const shortDigest = digest => digest?.slice(0, 12).match(/.{4}/g).join('-') ?? null;
   const planView = (pairing, window) => {
     try {
       const facts = planFacts(pairing, window), digest = pairingPlanDigest(facts);
-      return { plan_digest: digest, plan_digest_short: shortDigest(digest), plan_facts: { ...facts, window_expires_at: new Date(facts.window_expires_at).toISOString() } };
+      return { plan_digest: digest, plan_digest_short: shortDigest(digest), plan_facts: { ...facts, pairing_expires_at: new Date(facts.pairing_expires_at).toISOString(), window_expires_at: new Date(facts.window_expires_at).toISOString() } };
     } catch { return { plan_digest: null, plan_digest_short: null, plan_facts: null }; }
   };
   async function interactionPage(req, res, uid) {
@@ -549,7 +551,7 @@ function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, wor
         if (store.pairingByCode(pairing.code)?.state === 'pending') throw new Error('pairing code was superseded by a newer attempt for this worker; approve the newest code (dalan connect pending)');
         throw new Error('pairing code is being approved or already used');
       }
-      let grantId;
+      let grantId, committed;
       try {
         const grant = new provider.Grant({ accountId: ACCOUNT, clientId: pairing.client_id });
         const wanted = pairing.scopes.split(' ');
@@ -558,15 +560,19 @@ function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, wor
         grant.addOIDCScope(wanted.join(' '));
         grant.addResourceScope(pairing.resource, wanted.filter(scope => scope !== 'openid').join(' '));
         grantId = await grant.save();
-        const { connection_id, replaced } = store.commitApproval({ code: pairing.code, worker, grantId, snapshot: pairing, replace, plan });
-        if (replaced) store.revokeGrant(replaced.grant_id, 'replaced');
-        log({ kind: 'connection_approved', connection_id, worker, client_id: pairing.client_id, replaced: !!replaced });
-        return approvalResult(store.connectionByGrant(grantId), pairing, replaced);
+        committed = store.commitApproval({ code: pairing.code, worker, grantId, snapshot: pairing, replace, plan });
       } catch (error) {
-        store.failPairing(pairing.code);
+        // Nothing committed. A plan that changed while the grant was saved puts the pairing back as pending, so the owner can
+        // read the new preview and approve that; any other failure ends this pairing.
+        if (error?.code === 'pairing_plan_changed') store.releasePairing(pairing.code); else store.failPairing(pairing.code);
         if (grantId) { try { store.revokeGrant(grantId, 'approval_failed'); } catch { /* the grant has no connection row; deleting its rows is enough */ } }
         throw error;
       }
+      // Committed: from here the new connection stands. A later failure is reported, and a repeated approval returns this connection.
+      const { connection_id, replaced } = committed;
+      if (replaced) store.revokeGrant(replaced.grant_id, 'replaced');
+      log({ kind: 'connection_approved', connection_id, worker, client_id: pairing.client_id, replaced: !!replaced });
+      return approvalResult(store.connectionByGrant(grantId), pairing, replaced);
     },
     list() {
       const window = store.window();

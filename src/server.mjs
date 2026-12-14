@@ -3544,7 +3544,7 @@ const adminServer=http.createServer(async(req,res)=>{
       if(url.pathname==='/connect/reset'&&req.method==='POST') return json(res,200,ops.reset());
       if(url.pathname==='/connect/stop'&&req.method==='POST') return json(res,200,ops.stop());
       if(url.pathname==='/connect/pending'&&req.method==='GET') return json(res,200,ops.pending());
-      if(url.pathname==='/connect/approved'&&req.method==='GET') return json(res,200,{approved:ops.approvedPairing({code:url.searchParams.get('code')})});
+      if(url.pathname==='/connect/approved'&&req.method==='POST') return json(res,200,{approved:ops.approvedPairing({code:body.code})});
       if(url.pathname==='/connect/approve'&&req.method==='POST') {
         const approval=await ops.approve({code:body.code,worker:body.worker,plan_digest:body.plan_digest,replace:body.replace===true?true:body.replace===undefined?false:body.replace,confirm_redirect:body.confirm_redirect,expectedClientId:body.expected_client_id});
         try {ensureWorkerRelationship(store.db,approval.worker);}

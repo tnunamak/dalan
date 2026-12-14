@@ -519,10 +519,11 @@ export class AsStore {
     const changed = detail => Object.assign(new Error(refusalText('pairing_plan_changed', detail)), { code: 'pairing_plan_changed' });
     const window = this.window();
     if (!window || window.worker !== row.worker || row.worker_generation !== this.workerGeneration(row.worker)) throw changed('The pairing code is from an earlier window or connection state of this worker.');
-    const digest = plan.digestOf(row, window);
+    const digest = plan.digestOf(this.#resource(row), window); // the digest binds the opened resource the owner was shown
     if (digest === null || digest !== plan.expected) throw changed();
   }
   failPairing(code) { this.db.prepare("UPDATE pairings SET state='failed' WHERE code=? AND state='approving'").run(code); }
+  releasePairing(code) { this.db.prepare("UPDATE pairings SET state='pending' WHERE code=? AND state='approving'").run(code); }
   // One transaction: the pairing becomes approved, the connection row appears, and (with replace) the old connection ends.
   commitApproval({ code, worker, grantId, snapshot, replace, plan }) {
     return this.tx(() => {
