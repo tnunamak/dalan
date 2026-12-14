@@ -703,5 +703,6 @@
   "node scripts/steward-test.mjs",
   "node scripts/service-steward-test.mjs",
   "node scripts/publish-moved-base-test.mjs",
-  "node scripts/publish-draft-policy-test.mjs"
+  "node scripts/publish-draft-policy-test.mjs",
+  "node --test scripts/w6a-pairing-grants-nothing.test.mjs"
 ]
