@@ -1,0 +1,67 @@
+// The route a job takes on submit: a continuing offer, a correction and the CLI carry resume:claude:<session> when the route
+// function names one, and the store keeps it. Real in-memory Store; no bridge process, no model turn.
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {spawnSync} from 'node:child_process';
+import {test} from 'node:test';
+import {Store} from '../src/store.mjs';
+import {parseDelivery} from '../src/destinations/index.mjs';
+import {createRequesterWorkRoute,handleFrame} from '../src/mcp-stdio.mjs';
+
+const handle='sg_'+'b'.repeat(43), owner='fixture-owner-token', worker='dot', route='resume:claude:sess-route-0001';
+const assignment=(request_id,brief)=>({request_id,schema_version:1,brief,inputs:[],expected_output:'One label',execution_scope:'read-only'});
+function fixture(t,returnRoute) {
+  const store=new Store(':memory:'), saved=[], seen=[];
+  t.after(()=>store.db.close());
+  const work=createRequesterWorkRoute({credential:()=>owner,returnRoute,remember:(id,token,delivery)=>saved.push([id,delivery]),
+    call:async(path,o)=>{
+      if(path==='/status') return {owner_features:{continuing_subagents:1,active_correction:1}};
+      if(path.startsWith('/subagent?')) return store.subagentHistory(handle,o.token,0);
+      assert.equal(path,'/submit'); const p=o.payload; seen.push(p.delivery);
+      const scope={id:p.subagent_id};
+      const grant=store.checkSubagentSubmission(p.assignment.request_id,p.owner_token,scope,[p.follows?.prior_id,p.revises?.prior_id]);
+      const r=store.submit(p.assignment,parseDelivery(p.delivery),null,p.owner_token,false,null,'normal',null,p.assignment,null,
+        grant?.binding?.target_worker??worker,null,'none',null,null,p.command_key,null,null,null,null,null,p.revises,p.follows,undefined,scope);
+      return {...r,...store.continuingAttribution(p.assignment.request_id)};
+    }});
+  const call=(name,args)=>handleFrame({jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:args}},{requesterWork:work});
+  return {store,saved,seen,call};
+}
+test('an offer carries the session route into the store and the owner receipt',async t=>{
+  const f=fixture(t,()=>route);
+  const r=(await f.call('dalan_work_offer',{subagent_id:handle,worker,assignment:assignment('wake-route-offer','Choose Cedar.')})).result;
+  assert.equal(r.isError,undefined,JSON.stringify(r));
+  assert.deepEqual(f.seen,[route]);
+  assert.deepEqual(f.saved,[['wake-route-offer',route]]);
+  const row=f.store.get('wake-route-offer');
+  assert.equal(row.delivery_mode,route);
+});
+test('a correction accepts the same route; with wake off the route stays none',async t=>{
+  const f=fixture(t,()=>route);
+  await f.call('dalan_work_offer',{subagent_id:handle,worker,assignment:assignment('wake-route-first','Choose Cedar.')});
+  const c=(await f.call('dalan_work_correct',{subagent_id:handle,prior_request_id:'wake-route-first',assignment:assignment('wake-route-fixed','Choose Birch.')})).result;
+  assert.equal(c.isError,undefined,JSON.stringify(c));
+  assert.equal(f.store.get('wake-route-fixed').delivery_mode,route);
+  const off=fixture(t,()=>'none');
+  const r=(await off.call('dalan_work_offer',{subagent_id:handle,worker,assignment:assignment('wake-route-none','Choose Cedar.')})).result;
+  assert.equal(r.isError,undefined);
+  assert.equal(off.store.get('wake-route-none').delivery_mode,'none');
+  assert.deepEqual(off.saved,[['wake-route-none','none']]);
+});
+test('return_to is a declared tool argument and refuses a malformed route',async()=>{
+  const listed=(await handleFrame({jsonrpc:'2.0',id:3,method:'tools/list',params:{}},{requesterWork:{}})).result.tools;
+  for(const name of ['dalan_submit','dalan_work_offer','dalan_work_follow']) assert.ok(listed.find(t=>t.name===name)?.inputSchema.properties.return_to,name);
+  const bad=await handleFrame({jsonrpc:'2.0',id:2,method:'tools/call',params:{name:'dalan_submit',arguments:{brief:'x',return_to:'t3:abc'}}},{});
+  assert.ok(bad.result?.isError||bad.error,JSON.stringify(bad).slice(0,300));
+});
+test('the CLI accepts a resume route and still refuses a malformed one',()=>{
+  const home=fs.mkdtempSync(path.join(process.env.TMPDIR??os.tmpdir(),'dalan-wake-cli-'));
+  try {
+    const run=deliver=>spawnSync(process.execPath,[path.resolve('bin/dalan.mjs'),'submit','--brief','x','--worker',worker,'--deliver',deliver,'--json'],
+      {encoding:'utf8',env:{...process.env,HOME:home,DALAN_HOME:home},timeout:30000});
+    assert.doesNotMatch(run(route).stderr+run(route).stdout,/invalid delivery/);
+    assert.match(run('resume:claude:x').stderr+run('resume:claude:x').stdout,/invalid delivery/);
+  } finally { fs.rmSync(home,{recursive:true,force:true}); }
+});
