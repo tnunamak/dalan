@@ -57,3 +57,15 @@ export function continuingPage(db,id,{after=0,limit=50,kind=null}={}){
   });
   return {job_id:id,events,next_cursor:scanned.at(-1)?.seq??after,has_more};
 }
+
+/** W2 scans past unprojectable history without delivering poison or materializing a different route. */
+export function readContinuingW2Rows(db,id,{after,limit}) {
+  return db.prepare('SELECT seq,kind,reason FROM continuing_events WHERE request_id=? AND seq>? ORDER BY seq LIMIT ?')
+    .all(id,after,limit).map(row=>{
+      const kind=mapped(row).kind, visible=eventKinds.includes(kind);
+      const eventId='event_'+createHash('sha256').update(JSON.stringify([id,row.seq])).digest('hex');
+      return {sequence:row.seq,kind:visible?kind:'unknown',eventId,visible};
+    });
+}
+
+export const isContinuingEventKind=kind=>eventKinds.includes(kind);
