@@ -69,6 +69,7 @@ import {registerBatchSlots,reserveBatchSlotsInTransaction,settleBatchSlotsInTran
 import { migrateW5Admission, recordW5AdmissionInTransaction, w5AdmissionContribution } from './w5-admission-contribution.mjs';
 import {createInputs,migrateInputs} from './w4-inputs.mjs';
 import {createInputAuthority,migrateInputAuthority} from './w4-input-authority.mjs';
+import {createReturningPoll,migrateReturningPoll,claimGeneration} from './w4-returning-poll.mjs';
 import {finishProtocol} from './protocol-finish.mjs';
 import {answerProtocolQuestion,cancelProtocolJob} from './protocol-owner-mutations.mjs';
 import {defineProtocolRetentionInTransaction,assertProtocolAvailable as checkProtocolAvailable} from './protocol-retention.mjs';
@@ -702,6 +703,7 @@ export class Store {
       registerParkSettlement(this);
       this.settlement.onJobDeadline(envelope=>this.heldJobDeadline(envelope));
       registerBatchSlots(this);
+      this.returningPoll=createReturningPoll(this,options.returningPoll);
     } catch(error) { this.db.close(); throw error; } finally { storage?.release(); }
     if(options.markProfileModeSeen===true) this.markProfileModeSeen();
     if(options.deferSubscriptionRetirement!==true) this.retireUnknownSubscriptions();
@@ -1533,6 +1535,7 @@ export class Store {
       migrateW5Admission(this.db);
       migrateInputs(this.db);
       migrateInputAuthority(this.db);
+      migrateReturningPoll(this.db);
       guardDelegatedDeliveryStates(this.db);
       // The lifecycle type list grows without a schema step of its own (work_started joined after 72). A table built
       // before a type was added rejects every write of it, so widen it on every open; a current table is left as it is.
@@ -5338,7 +5341,8 @@ export class Store {
       add(row.domain).scan={state:'scan_in_progress',high_water:row.high_water,cursor:row.cursor,slices:row.slices,pass_started_at:row.pass_started_at};
     return {ring:[...W1_SERVICE_RING],domains:[...domains.values()]};
   }
-  listPending(worker='dot',{batch=false,handoffExclusions=null,signalCount=false,includeDeferred=false,pickupIds=null,batchReadyLimit=null}={}) {
+  // generation: the credential generation of the poll this listing answers (W4 returning poll); undefined for internal callers.
+  listPending(worker='dot',{batch=false,handoffExclusions=null,signalCount=false,includeDeferred=false,pickupIds=null,batchReadyLimit=null,generation=undefined}={}) {
     const blocked=this.destinationBlockRecheck();
     const reservedId=this.admissionReservation(worker)?.request_id;
     const reserveOrder=(a,b)=>Number(b.request_id===reservedId)-Number(a.request_id===reservedId);
@@ -5378,7 +5382,7 @@ export class Store {
     if(batch) return displayed;
     const messages=this.listMessages(worker).map(({preview,...m})=>({kind:'message',request_id:m.message_id,title:preview,...m})).sort((a,b)=>a.created_at.localeCompare(b.created_at));
     const resumeAssignment=this.db.prepare('SELECT request_id,payload,target_worker,execution,delivery FROM assignments WHERE request_id=?');
-    const resumes=this.idleClaims(worker).filter(c=>this.protocolListingLive(c.request_id)&&
+    const resumes=this.returningPoll.scan(this.idleClaims(worker),{worker,generation}).offered.filter(c=>this.protocolListingLive(c.request_id)&&
       !isReleaseProbeRow(resumeAssignment.get(c.request_id))&&this.repositoryOfferReady(JSON.parse(resumeAssignment.get(c.request_id).payload),worker)).map(c=>({kind:'assignment',request_id:c.request_id,resume:true,idle_seconds:Math.floor(this.claimIdleMs(c)/1000),previous_epoch:c.epoch,
       ...(hasLocalAttachment(this.db,c.request_id)?{blocked:true,block_reason:'attachment_recipient_unavailable'}:
         blocked(c.request_id)?{blocked:true}:{}),
@@ -5564,7 +5568,9 @@ export class Store {
     this.assertAllocatorGrant(worker,a.execution,handoffStartMs===null?'claim':'handoff');
     if(old && (old.state!=='active' || this.leaseExpired(old))) this.assertRegrantReady(old);
     if(takeover&&this.leaseExpired(old)) this.assertStopProvedForTakeover(old);
-    if(takeover&&old.subject===subject&&this.isIdleClaim(old)) {
+    // W4 returning poll: a resume continues the held run's tuple, so only the credential it was granted under may resume it.
+    // Any other credential is not a resume; it meets the ordinary takeover rules below.
+    if(takeover&&old.subject===subject&&this.isIdleClaim(old)&&this.returningPoll.continuesTuple(old,{worker,subject,connectionId})) {
       this.assertClaimGap(id,subject,worker);
       return this.rotateIdleClaim(old,a,claimant,subject,worker,acquisitionId,leaseMs,connectionId,runTimeoutMs,batchMode,handoffStartMs,runCap);
     }
@@ -5678,6 +5684,7 @@ export class Store {
     const old=this.db.prepare("SELECT * FROM claims WHERE request_id=? AND state='active'").get(id);
     if(!old||old.subject!==subject||a.status!=='claimed') throw new Error('no active claim for this subject');
     this.assertLiveConnection(id,old.worker,connectionId);
+    if(!this.returningPoll.continuesTuple(old,{worker:old.worker,subject,connectionId})) throw new Error('no active claim for this subject');
     const expiredWithoutProof=this.leaseExpired(old);
     if(expiredWithoutProof) this.assertStopProvedForTakeover(old);
     this.assertAttachmentRecipientQualified(id);
@@ -5858,10 +5865,10 @@ export class Store {
       .filter(c=>Date.parse(c.last_claim_activity_at??c.claimed_at)>=since).length;
   }
   // `applyHint:false` is for the bridge's own picks (a finish handoff), which must see every eligible row: the hint only shapes what a worker is told.
-  nextQueued(free,exceptId=null,worker='dot',{applyHint=true,handoffExclusions=null,reservedId=null}={}) {
+  nextQueued(free,exceptId=null,worker='dot',{applyHint=true,handoffExclusions=null,reservedId=null,generation=undefined}={}) {
     const hint=applyHint?this.claimHint(worker):null,lanesFree=free;
     if(!reservedId&&free<=0) return {};
-    const all=this.listPending(worker,{handoffExclusions}).filter(x=>x.kind==='assignment'&&!x.blocked&&x.request_id!==exceptId);
+    const all=this.listPending(worker,{handoffExclusions,generation}).filter(x=>x.kind==='assignment'&&!x.blocked&&x.request_id!==exceptId);
     const reserved=reservedId!==null&&all[0]?.request_id===reservedId;
     free+=Number(reserved);
     if(hint!==null) free=Math.min(free,Math.max(Number(reserved),hint-this.recentClaimCount(worker)));
@@ -6419,7 +6426,7 @@ export class Store {
       notificationId,at:iso(recordedAt),candidate:sealedCandidate});
     this.updatePickupClock(claim.worker);
     this.laneFreed();
-    return {...(completionWarning?{completion_warning:completionWarning}:{}),receipt_id:receipt,request_id:id,duplicate:false,late:false,...Store.resultAuthority(false),...this.nextQueued(this.freeLanes(claim.subject,claim.worker),id,worker)};
+    return {...(completionWarning?{completion_warning:completionWarning}:{}),receipt_id:receipt,request_id:id,duplicate:false,late:false,...Store.resultAuthority(false),...this.nextQueued(this.freeLanes(claim.subject,claim.worker),id,worker,{generation:claimGeneration(claim)})};
   }
   armFacadeWithdrawal(id, intent) {
     return this.transaction(() => {

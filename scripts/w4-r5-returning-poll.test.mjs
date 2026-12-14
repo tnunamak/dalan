@@ -1,0 +1,179 @@
+// W4 Gate 3 on the real Store (v3 W4.2 returning poll-only worker, Amendment 2): a worker that held a job, went
+// silent and polls again is offered its own held claims only, in deadline order within the K*R scan bound and the
+// scan budget P; a renewed credential starts a fresh tuple and cannot resume the old one; a poll never sees another
+// credential's held claims; an unattributed poll is refused as principal_unverified.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { Store } from '../src/store.mjs';
+import { AsStore } from '../src/as-store.mjs';
+import { parseWorkers } from '../src/workers.mjs';
+import { pollGeneration, hintGeneration } from '../src/w4-returning-poll.mjs';
+import { approve } from './claim-statechart-fixture.mjs';
+
+const MIN = 60_000, LEASE = 10, SUBJECT = 'account';
+const scratch = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'dalan-w4-poll-'));
+test.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+const payload = id => ({ schema_version: 1, request_id: id, brief: `returning poll ${id}`, inputs: [], expected_output: 'report', execution_scope: 'read-only' });
+
+function fixture(t, { settlement = {}, returningPoll = {}, builtin = true } = {}) {
+  const dir = fs.mkdtempSync(path.join(scratch, 'store-'));
+  const auth = new AsStore(path.join(dir, 'as.sqlite'));
+  let now = Date.now();
+  // builtin: hosted-worker connections (the generation is the connection); otherwise the generation is the subject.
+  const profile = parseWorkers({ workers: { dot: { guidance: 'resume' } } }, { builtin: true, builtinConnectionIds: w => auth.liveConnectionIds(w) });
+  const store = new Store(path.join(dir, 'bridge.db'), { ...(builtin ? { workers: profile, destinationProfile: () => profile, connectionIsLive: c => auth.connectionIsLive(c) } : {}),
+    now: () => now, resumeIdleMs: 1, capacity: 100, settlement: { intervalMs: 0, ...settlement }, returningPoll });
+  t.after(() => { store.db.close(); auth.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const f = {
+    auth, store, clock: ms => { now += ms; }, now: () => now,
+    pair: (name, replace = false) => approve(auth, name, 'dot', replace).connection_id,
+    submit: id => store.submit(payload(id), { mode: 'none' }, '', 'owner', false, null, 'normal', null, payload(id), null, 'dot'),
+    claim: (id, conn, acq = `acq-${id}`, subject = SUBJECT) => store.claim(id, 'run', subject, 100, null, 'dot', acq, LEASE, null, conn),
+    poll: (conn, subject = SUBJECT) => store.listPending('dot', { generation: pollGeneration(conn === null ? { subject } : { builtin: true, connection_id: conn, subject }) }),
+    resumes: conn => f.poll(conn).filter(x => x.resume).map(x => x.request_id),
+    envelope: id => store.db.prepare("SELECT due_ms,state FROM settlement_envelopes WHERE kind='job' AND request_id=?").get(id),
+    findings: id => store.db.prepare('SELECT code,reason FROM returning_poll_findings WHERE request_id=? ORDER BY code,reason').all(id).map(r => ({ ...r })),
+    lastClaimReason: id => store.db.prepare("SELECT reason FROM lifecycle_events WHERE request_id=? AND type='claimed' ORDER BY id DESC LIMIT 1").get(id).reason,
+  };
+  return f;
+}
+
+test('RenewedBindingMissesBlockedRow', t => {
+  const f = fixture(t);
+  const a = f.pair('A');
+  f.submit('held'); f.submit('queued');
+  const first = f.claim('held', a);
+  const due = f.envelope('held').due_ms;
+  f.clock(MIN);
+  // The same credential (a token refresh keeps the connection) finds its held claim and continues it.
+  assert.deepEqual(f.resumes(a), ['held']);
+  const resumed = f.claim('held', a);
+  assert.equal(resumed.resumed, true); assert.equal(resumed.epoch, first.epoch + 1);
+  f.clock(MIN);
+  // A re-pairing is a new credential (new connection, new grant): no W6 attestation in v1, so no tuple survives it.
+  const b = f.pair('B', true);
+  assert.equal(f.auth.connectionIsLive(a), false, 'the re-pairing replaced the old connection');
+  const view = f.store.returningPoll.requesterView('held').returning_worker;
+  assert.equal(view?.code, 'blocked_binding_changed', 'the original requester is told why the held job cannot continue');
+  assert.equal(view.reason, 'credential_renewed');
+  assert.equal(view.deadline_at, new Date(due).toISOString());
+  assert.match(view.advice, /^blocked_binding_changed: .*Submit the work as a new job/);
+  const listing = f.poll(b);
+  assert.deepEqual(listing.filter(x => x.resume), [], 'the renewed credential is not offered the old tuple');
+  assert.deepEqual(listing.map(x => x.request_id), ['queued'], 'ordinary queued work is still offered to the current credential');
+  // Its claim is never a resume of the old run: at most the ordinary takeover of a stopped run, with a new epoch.
+  const taken = f.claim('held', b, 'acq-b');
+  assert.notEqual(taken.resumed, true);
+  assert.equal(f.lastClaimReason('held'), 'takeover');
+  assert.equal(f.envelope('held').due_ms, due, 'the original deadline is never extended');
+  assert.deepEqual(f.store.returningPoll.requesterView('held'), {}, 'a live grant under the current credential has no binding hold');
+});
+
+test('ExplicitResumeAndRelationshipChangeDoNotContinueTheTuple', t => {
+  const f = fixture(t);
+  const a = f.pair('A');
+  f.store.db.prepare("INSERT INTO relationships(relationship_id,my_roles,counterpart_ref,pattern,continuity,onward,created_at) VALUES('rel_old','[\"requester\"]','dot','outbound_only','unknown','none',?)").run(new Date(f.now() - 1000).toISOString());
+  f.submit('rel'); f.submit('renew');
+  assert.equal(f.store.db.prepare("SELECT relationship FROM settlement_envelopes WHERE request_id='rel'").get().relationship, 'rel_old');
+  f.claim('rel', a); f.claim('renew', a); f.clock(MIN);
+  assert.deepEqual(f.resumes(a).sort(), ['rel', 'renew']);
+  // A newer relationship for the worker is a material audience change: the held claim is not offered, the requester is told.
+  f.store.db.prepare("UPDATE settlement_envelopes SET relationship='rel_renewed_away' WHERE request_id='rel'").run();
+  assert.deepEqual(f.resumes(a), ['renew']);
+  assert.deepEqual(f.findings('rel'), [{ code: 'blocked_binding_changed', reason: 'relationship_changed' }]);
+  assert.equal(f.store.returningPoll.requesterView('rel').returning_worker.reason, 'relationship_changed');
+  assert.throws(() => f.store.resume('rel', SUBJECT, a), /no active claim for this subject/, 'the same credential cannot resume across the change');
+  // The explicit resume call follows the same rule as a claim: a renewed credential cannot resume the old tuple.
+  const b = f.pair('B', true);
+  assert.throws(() => f.store.resume('renew', SUBJECT, b), /no active claim for this subject/);
+  assert.equal(f.store.db.prepare("SELECT epoch FROM claims WHERE request_id='renew'").get().epoch, 1);
+});
+
+test('ReturningPollPreservesOriginalDeadlineAndOrder', t => {
+  const f = fixture(t, { returningPoll: { tuplesPerPoll: 2, membersPerTuple: 2 } });
+  const a = f.pair('A');
+  const ids = ['d1', 'd2', 'd3', 'e1', 'h1'];
+  for (const id of ids) { f.submit(id); f.clock(1000); }
+  // Three logical tuples (classes). Deadlines follow submit order; claim activity order is the reverse.
+  assert.equal(f.store.db.prepare("SELECT count(DISTINCT execution) n FROM assignments WHERE execution NOT IN ('worker','none')").get().n, 1);
+  f.store.db.prepare("UPDATE assignments SET execution='worker' WHERE request_id IN ('e1')").run();
+  f.store.db.prepare("UPDATE assignments SET execution='none' WHERE request_id IN ('h1')").run();
+  // The fair queue order grants in submit order; the listing reads claims by last activity, so make that the reverse.
+  for (const id of ids) { f.claim(id, a); f.clock(1000); }
+  const first = Date.parse(f.store.db.prepare('SELECT min(last_claim_activity_at) t FROM claims').get().t);
+  for (const [i, id] of ids.entries()) f.store.db.prepare('UPDATE claims SET last_claim_activity_at=? WHERE request_id=?').run(new Date(first + 1000 * (ids.length - i)).toISOString(), id);
+  const due = Object.fromEntries(ids.map(id => [id, f.envelope(id).due_ms]));
+  f.clock(MIN);
+  const offered = f.resumes(a);
+  // K=2 tuples by earliest deadline, R=2 members each in deadline order: d1,d2 (first tuple) and e1 (second).
+  assert.deepEqual([...offered].sort(), ['d1', 'd2', 'e1']);
+  assert.equal(new Set(offered).size, offered.length, 'no duplicate offer');
+  assert.deepEqual(f.findings('d3'), [{ code: 'eligibility_unverified', reason: 'scan_bound' }]);
+  assert.deepEqual(f.findings('h1'), [{ code: 'eligibility_unverified', reason: 'scan_bound' }]);
+  assert.equal(f.store.returningPoll.requesterView('d3').returning_worker.code, 'eligibility_unverified');
+  // A poll is a read: no grant, no seat, no new epoch.
+  assert.deepEqual(f.store.db.prepare("SELECT count(*) n FROM lifecycle_events WHERE type='claimed'").get().n, ids.length);
+  // Resuming the offered rows lets the next poll reach the rest, still by deadline.
+  for (const id of offered) assert.equal(f.claim(id, a).resumed, true);
+  assert.deepEqual(f.resumes(a).sort(), ['d3', 'h1']);
+  for (const id of ids) assert.equal(f.envelope(id).due_ms, due[id], `the deadline of ${id} is unchanged`);
+});
+
+test('ReturningPollHoldsLateRowsInTheDrain', t => {
+  const f = fixture(t, { settlement: { horizonMs: 10 * MIN } });
+  const a = f.pair('A');
+  f.submit('late'); f.claim('late', a);
+  f.clock(5 * MIN);
+  f.submit('timely'); f.claim('timely', a);
+  // 'late' is 1 s from its deadline: within P plus the clock uncertainty, so it is not offered.
+  f.clock(5 * MIN - 1000);
+  assert.deepEqual(f.resumes(a), ['timely']);
+  assert.deepEqual(f.findings('late'), [{ code: 'eligibility_unverified', reason: 'insufficient_lead_time' }]);
+  // The claim gate still refuses it (U < d), and the drain ends it at its original deadline.
+  f.store.settlement.drain();
+  assert.throws(() => f.claim('late', a), /deadline_unverified/);
+  f.clock(5000);
+  f.store.settlement.drain();
+  assert.equal(f.envelope('late').state, 'settled');
+  assert.equal(f.store.db.prepare("SELECT outcome FROM settlement_envelopes WHERE request_id='late'").get().outcome, 'execution_unknown');
+});
+
+test('ReturningPollOverBudgetOffersNothing', t => {
+  let tick = 0;
+  const f = fixture(t, { returningPoll: { scanBudgetMs: 50, elapsed: () => (tick += 100) } });
+  const a = f.pair('A');
+  f.submit('slow'); f.claim('slow', a); f.clock(MIN);
+  assert.deepEqual(f.resumes(a), []);
+  assert.deepEqual(f.findings('slow'), [{ code: 'eligibility_unverified', reason: 'scan_over_budget' }]);
+});
+
+test('ReturningPollDoesNotDiscloseBlockedMetadata', t => {
+  // Without built-in connections the generation is the subject: two principals of one worker, two tuples.
+  const f = fixture(t, { builtin: false });
+  f.submit('mine'); f.submit('theirs');
+  f.claim('mine', null, 'acq-mine', 'subject_c'); f.claim('theirs', null, 'acq-theirs', 'subject_a');
+  f.clock(MIN);
+  const before = f.store.db.prepare('SELECT request_id,claim_id,epoch,state FROM claims ORDER BY request_id').all().map(r => ({ ...r }));
+  const listing = f.poll(null, 'subject_c');
+  assert.deepEqual(listing.filter(x => x.resume).map(x => x.request_id), ['mine']);
+  assert.ok(!JSON.stringify(listing).includes('theirs'), 'another credential\'s held claim is not named');
+  const hint = f.store.nextQueued(5, null, 'dot', { generation: 'subject:subject_c' });
+  assert.deepEqual(hint.next_queued.map(x => x.request_id), ['mine']);
+  assert.match(hint.next_action, /^1 queued/, 'the hint count does not include another credential\'s held claim');
+  assert.deepEqual(f.findings('theirs'), [], 'a foreign tuple is not scanned, so nothing is recorded against it');
+  assert.deepEqual(f.store.db.prepare('SELECT request_id,claim_id,epoch,state FROM claims ORDER BY request_id').all().map(r => ({ ...r })), before, 'no claim follows a read');
+  // A poll with no stable worker credential is refused, never answered for someone else.
+  for (const principal of [{ builtin: true, subject: SUBJECT }, { builtin: true, connection_id: ' ' }, { subject: '' }, null]) {
+    assert.equal(pollGeneration(principal), null);
+    assert.throws(() => f.store.listPending('dot', { generation: pollGeneration(principal) }), /^Error: principal_unverified: /);
+    // A hint after a committed claim or finish never refuses: it offers no held claim instead.
+    assert.doesNotThrow(() => f.store.nextQueued(5, null, 'dot', { generation: hintGeneration(principal) }));
+    assert.equal(f.store.listPending('dot', { generation: hintGeneration(principal) }).some(x => x.resume), false);
+  }
+  assert.equal(pollGeneration({ local: true, subject: 'local-principal' }), 'subject:local-principal');
+  // Internal callers that do not answer a poll keep the unscoped listing.
+  assert.deepEqual(f.store.listPending('dot').filter(x => x.resume).map(x => x.request_id).sort(), ['mine', 'theirs']);
+});
