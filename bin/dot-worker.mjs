@@ -40,6 +40,7 @@ import { docsUrl } from '../src/docs-url.mjs';
 import { configuredStandingWorkerPrompt, workerPrompt } from '../src/worker-prompt.mjs';
 import { stoppedTrialFix } from '../src/try-command.mjs';
 import { formatGetSummary, formatGetEndNote, formatWaitLine } from '../src/get-summary.mjs';
+import {readW2InboxViaOwner,formatW2Inbox} from '../src/w2-owner-inbox.mjs';
 import { cliCommand } from '../src/cli-name.mjs';
 import { applyPatch, listPatchFiles, materialize, readMaterializeGrant, patchMatchesWorktree, worktreeRoot, resolveUploadedApplyPatch } from '../src/patch-apply.mjs';
 import { terminalSafe, jsonTerminalSafe } from '../src/terminal-safe.mjs';
@@ -761,7 +762,17 @@ async function main() {
       if(!json&&!waitOutput&&process.stdout.isTTY) { result=`Request ID: ${id}${briefGiven?`\nSend your worker: ${workerPrompt(id)}`:''}`; plainOutput=true; endNote=endNote.split('\n').filter(l=>!l.startsWith('Request ID: ')&&!l.startsWith('Send your worker: ')).join('\n'); }
       break;
     }
-    case 'get': { const id=refuseUnknownOptions('get',{flags:['--json','--peek'],requestId:true}); if(!id) throw Object.assign(new Error(`get needs a request ID: ${cli} get REQUEST_ID (list your jobs with: ${cli} inbox --all)`),{fix:[findRecentJobs()]}); const headers=getReadHeaders(id); result=await request('/get?id='+encodeURIComponent(id)+(headers['x-operator-key']||args.includes('--peek')?'&peek=1':''),'GET',null,headers); if(!id.startsWith('msg_')) indexArtifacts(id,result);
+    case 'get': {
+      const w2=args.includes('--w2-inbox');
+      const id=refuseUnknownOptions('get',{flags:['--json','--peek','--w2-inbox'],requestId:true,strictPositionals:w2});
+      if(!id) throw Object.assign(new Error(`get needs a request ID: ${cli} get REQUEST_ID (list your jobs with: ${cli} inbox --all)`),{fix:[findRecentJobs()]});
+      if(w2) {
+        if(id.startsWith('msg_')||args.includes('--peek'))throw new Error('usage: dalan get JOB_ID --w2-inbox [--json]');
+        result=await readW2InboxViaOwner(request,id,receipt(id).token);
+        if(!json&&process.stdout.isTTY){result=formatW2Inbox(result);plainOutput=true;}
+        break;
+      }
+      const headers=getReadHeaders(id); result=await request('/get?id='+encodeURIComponent(id)+(headers['x-operator-key']||args.includes('--peek')?'&peek=1':''),'GET',null,headers); if(!id.startsWith('msg_')) indexArtifacts(id,result);
       // Human mode: one extra line on stderr so stdout stays the JSON document.
       if(!json&&result?.claim?.activity) { const a=result.claim.activity, age=a.last_tool_at?Math.max(0,Math.round((Date.now()-Date.parse(a.last_tool_at))/1000)):null;
         console.error(`worker activity: ${a.tool_calls} call${a.tool_calls===1?'':'s'}${a.last_tool?`, last ${a.last_tool} at ${a.last_tool_at.slice(11,19)}Z (${age<90?age+'s':age<5400?Math.round(age/60)+'m':Math.round(age/3600)+'h'} ago)`:''}${a.first_workspace_tool_at?'':', no workspace tool'}${a.last_tool_error?`, last error: ${a.last_tool_error}`:''}`); }

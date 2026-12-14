@@ -48,6 +48,7 @@ import { Workspace, NOT_IDENTIFIED, pinnedScopedSource, SCOPED_SOURCE_MAX_BYTES 
 import { captureOwnerReportArtifact } from './owner-report-artifact.mjs';
 import { ownerReportProjection, isExactOwnerArtifact } from './owner-report-return.mjs';
 import {normalizeW2Horizon} from './w2-artifact-retention.mjs';
+import {serveW2InboxProjection} from './w2-owner-inbox.mjs';
 import { loadMainThreadIds, t3ReadToolsOff } from './limits.mjs';
 import { parseDelivery } from './delivery.mjs';
 import { createDestinations, maxT3ThreadIdLength } from './destinations/index.mjs';
@@ -2744,6 +2745,8 @@ const adminServer=http.createServer(async(req,res)=>{
     }
     if(url.pathname==='/get') {
       const requestId=id(url.searchParams.get('id'));
+      if(serveW2InboxProjection({store,requestId,operation,parameters:url.searchParams,
+        owner:req.headers['x-owner-capability'],res,json}))return;
       const offerFingerprint=url.searchParams.get('offer_fingerprint');
       if(offerFingerprint!==null&&(req.method!=='GET'||url.searchParams.get('peek')!=='1'||!/^[a-f0-9]{64}$/.test(offerFingerprint)))
         throw new Error('offer_fingerprint requires a SHA-256 fingerprint and an owner peek');

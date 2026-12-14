@@ -246,4 +246,76 @@ test('an isolated schema-82 fixture adds W2 on reopen without reenqueuing legacy
   assert.deepEqual(deliveries(),beforeRead,'gap recovery and reopen must not enqueue a delivery');
   assert.equal(store.db.prepare('SELECT count(*) n FROM w2_return_terminal WHERE request_id=?').get(w2).n,0,
     'a read must not manufacture a terminal receipt from legacy rows');
+  const {serveW2InboxProjection,readW2InboxViaOwner}=await import('../src/w2-owner-inbox.mjs');
+  const {ownerOperation}=await import('../src/owner-http-problems.mjs');
+  const readback=(requestId,owner)=>readW2InboxViaOwner((route,method,_body,headers)=>{
+    const url=new URL(route,'http://fixture.invalid');
+    let data;
+    assert.equal(serveW2InboxProjection({store,requestId,operation:ownerOperation(url.pathname,method),
+      parameters:url.searchParams,owner:headers['x-owner-capability'],res:{setHeader(){}},
+      json:(_res,status,result)=>{assert.equal(status,200);data=result;}}),true);
+    return data;
+  },requestId,owner);
+  assert.deepEqual((await readback(legacy,owner)).w2_return,{state:'not_requested'});
+  assert.deepEqual((await readback(w2,owner)).w2_return,expected);
+  await assert.rejects(readback(w2,foreign),/invalid owner capability/u);
+  assert.deepEqual(deliveries(),beforeRead,'the actual owner inbox path never queues delivery');
+});
+
+test('the shipped W2 owner read uses one original-receipt GET, never a fallback or a delivery',async()=>{
+  const {serveW2InboxProjection,readW2InboxViaOwner,formatW2Inbox}=await import('../src/w2-owner-inbox.mjs');
+  const {ownerOperation,ownerProblem}=await import('../src/owner-http-problems.mjs');
+  const requestId='fixture-w2-owner-existing', token='fictional-original-capability';
+  const horizon={kind:'owner-report',seconds:60,minimum_seconds:60};
+  const states=[
+    null,{state:'pending',horizon},{state:'gap',reason:'terminal_journal_missing',horizon},
+    {state:'terminal',horizon,event_sequence:1,outcome:'completed',receipt_id:'fixture-report-id',
+      occurred_at:'2034-01-01T00:00:00.000Z',artifact:{state:'ready',kind:'owner-report',
+        artifact_id:'art_fixture_readback',sha256:'a'.repeat(64),size:10,expires_at:'2034-01-01T00:01:00.000Z'}},
+  ];
+  let current=states[0], calls=0;
+  const store=new Proxy({readW2Inbox:(id,owner)=>{
+    assert.equal(id,requestId);assert.equal(owner,token,'use only the original saved capability');
+    calls++;return current;
+  }},{get(obj,key) {assert.equal(key,'readW2Inbox','no general owner report, fetch or delivery side effects');return obj[key];}});
+  function fakeRequest(path,method,body,headers) {
+    assert.deepEqual([method,body,Object.keys(headers)],['GET',null,['x-owner-capability']]);
+    const url=new URL(path,'http://fixture.invalid');
+    const cache=[];
+    const reply={setHeader:(key,value)=>cache.push([key,value])};
+    let data;
+    assert.equal(serveW2InboxProjection({store,requestId,operation:ownerOperation(url.pathname,method),
+      parameters:url.searchParams,owner:headers['x-owner-capability'],res:reply,
+      json:(seen,status,result)=>{assert.equal(seen,reply);assert.equal(status,200);data=result;}}),true);
+    assert.deepEqual(cache,[['Cache-Control','no-store']]);
+    return data;
+  }
+  for(const state of states) {
+    current=state;
+    const got=await readW2InboxViaOwner(fakeRequest,requestId,token);
+    assert.deepEqual(got,{kind:'w2-owner-inbox',request_id:requestId,w2_return:state??{state:'not_requested'}});
+    assert.match(formatW2Inbox(got),/^W2 inbox:/u);
+  }
+  assert.equal(calls,states.length);
+  const refuse=(path,query,useStore=store)=>serveW2InboxProjection({store:useStore,requestId,
+    operation:ownerOperation(path,'GET'),parameters:new URLSearchParams(query),owner:token,
+    res:{setHeader(){throw Error('must not send a rejected projection');}},json(){assert.fail('must not write body');}});
+  for(const [path,query] of [
+    ['/get','id='+requestId+'&projection=w2-inbox'],
+    ['/owner/v1/job','id='+requestId+'&projection=w2-inbox&peek=1'],
+    ['/owner/v1/job','id='+requestId+'&projection=w2-inbox&projection=w2-inbox'],
+    ['/owner/v1/job','id=another-fictional-id&projection=w2-inbox'],
+  ]) assert.throws(()=>refuse(path,query),/invalid owner inbox projection/u);
+  assert.equal(refuse('/owner/v1/job','id='+requestId),false);
+  assert.equal(calls,states.length);
+  let fallbacks=0;
+  await assert.rejects(readW2InboxViaOwner(async()=>{fallbacks++;return {request_id:requestId,report:{result:'fixture legacy body'}};},
+    requestId,token),/exact W2 inbox response/u);
+  await assert.rejects(readW2InboxViaOwner(async()=>({kind:'w2-owner-inbox',request_id:'another-fictional-id',w2_return:{state:'not_requested'}}),
+    requestId,token),/exact W2 inbox response/u);
+  await assert.rejects(readW2InboxViaOwner(async()=>({kind:'w2-owner-inbox',request_id:requestId,
+    w2_return:{...states[3],artifact:{...states[3].artifact,path:'fixture path'}}}),requestId,token),/exact W2 inbox response/u);
+  assert.equal(fallbacks,1,'an unqualified daemon response never falls back to the broad get');
+  await assert.rejects(readW2InboxViaOwner(()=>assert.fail('missing authority cannot call the bridge'),requestId,''),/original owner receipt/u);
+  assert.deepEqual(ownerProblem(400,{error:'invalid owner capability'}),ownerProblem(404,{error:'assignment not found'}));
 });
