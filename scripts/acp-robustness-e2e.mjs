@@ -227,6 +227,10 @@ async function rpc(name, args) {
   assert.ok(!body.error && !body.result?.isError, `${name}: ${JSON.stringify(body)}`);
   return JSON.parse(body.result.content[0].text);
 }
+function queueSequence(rid) {
+  const db = new DatabaseSync(join(home, '.local/share/dot-bridge/bridge.db'), { readOnly: true });
+  try { return db.prepare('SELECT service_sequence FROM assignments WHERE request_id=?').get(rid).service_sequence; } finally { db.close(); }
+}
 function rows(prefix = '') {
   const db = new DatabaseSync(join(home, '.local/share/dot-bridge/bridge.db'), { readOnly: true });
   try {
@@ -332,8 +336,15 @@ async function concurrency(processCount, cap) {
     assert.equal(statSync(stateFile(c.id)).mode & 0o777, 0o600);
     assert.equal(c.turn.reply, null, 'admitted prompt still waiting');
   }
-  // Finish in reverse order so result isolation cannot pass by depending on FIFO ordering.
-  for (const c of admitted.toReversed()) await finish(c.rid, await claim(c.rid), c.result);
+  // Finish out of order so result isolation cannot pass by depending on FIFO ordering. v3 W1.1 (line 104) grants the
+  // oldest job of a kind first, so the worker claims in queue order, two at a time (its claim cap), and finishes each
+  // pair newer first.
+  const byQueue = admitted.toSorted((x, y) => queueSequence(x.rid) - queueSequence(y.rid));
+  for (let i = 0; i < byQueue.length; i += 2) {
+    const pair = byQueue.slice(i, i + 2), claimIds = [];
+    for (const c of pair) claimIds.push(await claim(c.rid));
+    for (let j = pair.length - 1; j >= 0; j--) await finish(pair[j].rid, claimIds[j], pair[j].result);
+  }
   await within(Promise.all(children.map(c => c.turn.done)), 'burst results');
   for (const c of admitted) {
     assert.equal(c.turn.reply.result?.stopReason, 'end_turn');
@@ -349,7 +360,7 @@ async function concurrency(processCount, cap) {
 try {
   await mkdir(join(home, '.config/dot-bridge'), { recursive: true });
   await mkdir(join(home, 'bin')); await mkdir(noGit);
-  await writeFile(join(home, '.config/dot-bridge/limits.json'), JSON.stringify({ main_thread_ids: ['00000000-0000-4000-8000-000000000001'] }), { mode: 0o600 });
+  await writeFile(join(home, '.config/dot-bridge/limits.json'), JSON.stringify({ main_thread_ids: ['00000000-0000-4000-8000-000000000001'], max_claimed_outer_assignments: 2 }), { mode: 0o600 });
   // Delivery is none; any accidental T3 invocation stays inside the fixture PATH.
   await writeFile(join(home, 'bin/t3code'), '#!/bin/sh\necho "unexpected T3 invocation" >&2\nexit 1\n', { mode: 0o755 });
   await startBridge();

@@ -349,6 +349,9 @@ try {
     const body = { consumer: 'owner-digest', delivery: 'none', owner_token: token, meta: { source: 'agent' }, assignment: { schema_version: 1, request_id: 'fixture_idem_1', brief: 'idempotent', inputs: [], expected_output: 'text', execution_scope: 'read-only', valid_until: new Date(Date.now() + 3600e3).toISOString() } };
     const a = await adminRequest(adminSock, '/submit', { method: 'POST', payload: body, token: undefined }), b = await adminRequest(adminSock, '/submit', { method: 'POST', payload: body, token: undefined });
     assert.equal(b.duplicate, true); assert.equal(b.request_id ?? 'fixture_idem_1', a.request_id ?? 'fixture_idem_1'); assert.equal(rows().filter(r => r.request_id === 'fixture_idem_1').length, 1);
+    // v3 W1.1 (line 104): the worker is granted the oldest job of a kind first, so a job this check leaves queued would
+    // refuse every later exact-ID claim in this file. Finish it, as a worker would.
+    await finishJob('fixture_idem_1');
   });
 
   await step('a long worker break keeps the original child turn held', async () => {
