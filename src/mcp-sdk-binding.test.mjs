@@ -147,20 +147,21 @@ test('native continuing offer and follow advertise the full assignment and refus
   assert.match(invalid[0].result.structuredContent.error,/schema_version.*expected_output.*execution_scope/);
   assert.equal(creds,0);assert.equal(captures,0);assert.deepEqual(calls,[]);
   const full=await stdio([action(4,'dalan_work_offer',{assignment:original})],{requesterWork:route});
+  const submits=()=>calls.filter(c=>c.endpoint==="/submit");
   const handle=full[0].result.structuredContent.subagent_id;
   assert.equal(full[0].result.structuredContent.request_id,id);
   assert.equal(full[0].result.structuredContent.selected_worker,'fixture-worker');
-  assert.equal(calls[1].payload.continuing_worker_selection,true);
-  assert.deepEqual(calls[1].payload.assignment,original);
-  assert.equal(Object.hasOwn(calls[1].payload,'execution'),false);
+  assert.equal(submits()[0].payload.continuing_worker_selection,true);
+  assert.deepEqual(submits()[0].payload.assignment,original);
+  assert.equal(Object.hasOwn(submits()[0].payload,'execution'),false);
   const successor={...original,request_id:'fixture-native-follow',execution_scope:'implementation'};
   await stdio([action(5,'dalan_work_follow',{subagent_id:handle,prior_request_id:id,assignment:successor})],{requesterWork:route});
-  assert.deepEqual(calls[3].payload.assignment,successor);
-  assert.equal(calls[3].payload.follows.prior_id,id);
+  assert.deepEqual(submits()[1].payload.assignment,successor);
+  assert.equal(submits()[1].payload.follows.prior_id,id);
   const structured={...original,request_id:'fixture-native-structured',objective:'Inspect one point.',stop_rule:'Stop after one observation.'};
   delete structured.brief;
   await stdio([action(6,'dalan_work_offer',{assignment:structured})],{requesterWork:route});
-  assert.deepEqual(calls[5].payload.assignment,structured);
+  assert.deepEqual(submits()[2].payload.assignment,structured);
 });
 
 test('continuing worker selection considers only eligible candidates and is deterministic',()=>{
