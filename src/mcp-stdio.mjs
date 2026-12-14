@@ -30,7 +30,7 @@ import { adminSocketPath } from './admin-socket.mjs';
 import { defaultPath, ownerReceiptFile } from './paths.mjs';
 import { writeAtomic } from './as-files.mjs';
 import { serviceHomeFor } from './default-home.mjs';
-import { returnRoute as sessionReturnRoute, currentSession } from './wake.mjs';
+import { returnRoute as sessionReturnRoute, currentSession, RETURN_BINDING_OPTED_OUT, RETURN_BINDING_NO_SESSION } from './wake.mjs';
 import { newSessionNotice } from './work-recovery.mjs';
 import { w2ReturnStatement } from './w2-return-journal.mjs';
 import { ownerToken, readOrCreateSecret, workOfferFingerprint } from './owner-capability.mjs';
@@ -483,14 +483,15 @@ async function noWorkerWarning(value, worker) {
   return { warning: `Queued, but no worker is connected, so nothing will run this job yet. Connect a worker (${CONNECT_WORKER_URL}) and check dalan_status.` };
 }
 
-// The route a finished result takes: the owner's chosen session when wake on result is on, else the inbox only.
-// Any failure to find a session keeps the inbox; a job is never held back for it.
-function wakeRoute(returnTo) {
-  try {
-    const home = serviceHomeFor();
-    return sessionReturnRoute({ returnTo, configDir: defaultPath(home, '.config/dot-bridge'), dataDir: defaultPath(home, '.local/share/dot-bridge') });
-  } catch { return 'none'; }
+// Where a finished result belongs: an explicit return_to, else this session, whether or not wake on result is on. Whether a turn
+// starts there is decided later by the wake gates; a refused wake leaves the result in the inbox. A malformed return_to is refused.
+// Any failure to find a session leaves no binding (the CLI then names why); a job is never held back for it.
+export function wakeRoute(returnTo) {
+  try { return sessionReturnRoute({ returnTo, dataDir: defaultPath(serviceHomeFor(), '.local/share/dot-bridge') }); }
+  catch (error) { if (returnTo !== undefined) throw error; return 'none'; }
 }
+// Why a job has no return binding, when the route is none: the caller said none, or no session was found.
+const noBindingReason = returnTo => returnTo === 'none' ? RETURN_BINDING_OPTED_OUT : RETURN_BINDING_NO_SESSION;
 
 async function submit(rawArgs, extraFlags = [], {forecast = false} = {}) {
   let args = rawArgs, filled = [];
@@ -500,7 +501,8 @@ async function submit(rawArgs, extraFlags = [], {forecast = false} = {}) {
   const assignment = normalizedAssignment(args);
   const flags = [...extraFlags, ...(forecast ? ['--dry-run'] : [])];
   const route = forecast || args.dry_run ? 'none' : wakeRoute(rawArgs.return_to);
-  if (route !== 'none') flags.push('--deliver', route);
+  // An explicit none is the caller's opt-out. With no route the CLI binds the calling session itself.
+  if (route !== 'none' || (rawArgs.return_to === 'none' && !forecast && !args.dry_run)) flags.push('--deliver', route);
   if (args.worker) flags.push('--worker', args.worker);
   for (const name of args.tools ?? []) flags.push('--use-tool', name);
   if (args.execution) flags.push('--execution', args.execution);
@@ -922,7 +924,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential, capt
           }
         }
         const delivery=returnRoute(rawArgs.return_to);
-        const payload={assignment:a,subagent_id:handle,delivery,consumer:workConsumer(args,handle),...(args.action!==undefined?{action:args.action}:{}),owner_token:token,command_key:a.request_id,
+        const payload={assignment:a,subagent_id:handle,delivery,...(delivery==='none'?{return_binding_reason:noBindingReason(rawArgs.return_to)}:{}),consumer:workConsumer(args,handle),...(args.action!==undefined?{action:args.action}:{}),owner_token:token,command_key:a.request_id,
           ...(args.worker?{worker:args.worker}:{}),...(args.execution?{execution:args.execution}:{}),
           ...(args.priority_class==='background'?{background:true}:{}),
           ...(args.requirements?{required_capabilities:args.requirements}:{}),
@@ -939,7 +941,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential, capt
           (correcting&&(reply.withdraw_prior!==true||reply.require_active_prior!==true))) {
           throw unavailable('work_receipt_unconfirmed','The bridge did not return the matching work receipt. Recover the original request ID before retrying.');
         }
-        return asResult({value:{...pick(reply,['subagent_id','request_id','status','duplicate','admission','return_record']),selected_worker:reply.selected_worker??null,...(w2ReturnStatement(reply.return_record)?{result_waits:w2ReturnStatement(reply.return_record)}:{}),...(filled.length?{filled_in:filled}:{}),...(correcting?{prior_request_id:prior,withdraw_prior:true,require_active_prior:true}:{}),...receiptStatus(a.request_id,token,delivery)}});
+        return asResult({value:{...pick(reply,['subagent_id','request_id','status','duplicate','admission','return_record','return_binding']),selected_worker:reply.selected_worker??null,...(w2ReturnStatement(reply.return_record)?{result_waits:w2ReturnStatement(reply.return_record)}:{}),...(filled.length?{filled_in:filled}:{}),...(correcting?{prior_request_id:prior,withdraw_prior:true,require_active_prior:true}:{}),...receiptStatus(a.request_id,token,delivery)}});
       }
       if(name==='dalan_work_recover'&&args.request_id===undefined) {
         if(args.offer_fingerprint!==undefined) throw fail('offer_fingerprint requires request_id');

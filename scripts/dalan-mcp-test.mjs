@@ -51,7 +51,7 @@ async function checkNativeTaskFallback() {
       actions.push(command);
       let body, error = false;
       if (command === 'submit') {
-        assert.deepEqual(flags, ['--stdin', '--caller-waiting', '--native-tasks', '--worker', 'alpha', '--execution', 'none', '--json']);
+        assert.deepEqual(flags, ['--stdin', '--caller-waiting', '--native-tasks', '--deliver', 'none', '--worker', 'alpha', '--execution', 'none', '--json']);
         assert.equal(JSON.parse(input).request_id, state.id);
         error = state.name === 'declined';
         body = error ? { error: 'Fixture admission refused.', request_certainty: 'declined', verdict: 'reject', request_id: state.id }

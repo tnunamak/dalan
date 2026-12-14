@@ -130,9 +130,39 @@ export const CONTINUATION_UNAVAILABLE='continuation_unavailable';
 export const continuationUnavailableDetail='w2_not_live_on_this_bridge';
 export const continuationUnavailableReason=`continuation_unavailable:${continuationUnavailableDetail}: automatic continuation is not set up on this bridge (it needs a sealed owner policy, a paired installation and dalan wake on); the result stays in your inbox`;
 
-/** The route to put on a job: none while wake is off or unqualified; else an explicit return_to, else this session, else none. */
-export function returnRoute({returnTo,configDir,dataDir,env=process.env,cwd,start,qualified=continuationPartsLive}) {
-  if(!qualified()||!wakeEnabled(configDir,'claude')) return 'none';
+// Where a result belongs is separate from whether Dalan may start a turn there. The binding is always recorded; the W2 gates
+// (owner switch, policy, installation, quiet hours, caps) decide at reserve time and leave a refused wake in the inbox.
+export const RETURN_BINDING_NO_SESSION='no_calling_session';
+export const RETURN_BINDING_OPTED_OUT='caller_opted_out';
+export const RETURN_BINDING_NOT_A_SESSION='consumer_not_a_session';
+export const RETURN_BINDING_NOT_RESUMABLE='session_not_resumable';
+export const RETURN_BINDING_WAITING='caller_is_waiting';
+export const RETURN_BINDING_W2='w2_inbox_return';
+export const RETURN_BINDING_REASONS=Object.freeze([RETURN_BINDING_NO_SESSION,RETURN_BINDING_OPTED_OUT,RETURN_BINDING_NOT_A_SESSION,
+  RETURN_BINDING_NOT_RESUMABLE,RETURN_BINDING_WAITING,RETURN_BINDING_W2]);
+
+/** The default binding of a submit that names no destination: the session its consumer names (session:<harness>:<id> becomes
+ *  resume:<harness>:<id>). Anything else has no binding and says why. A caller that reads the result in the same call is not
+ *  bound (it would be woken for a result it already has), and a W2 inbox return keeps the inbox-only route it asked for. */
+export function defaultReturnBinding({consumer=null,callerWaiting=false,w2Return=false}={}) {
+  if(w2Return) return {route:null,reason:RETURN_BINDING_W2};
+  if(callerWaiting) return {route:null,reason:RETURN_BINDING_WAITING};
+  if(typeof consumer!=='string'||!consumer) return {route:null,reason:RETURN_BINDING_NO_SESSION};
+  const named=/^session:([a-z][a-z0-9-]{0,31}):(.+)$/.exec(consumer);
+  if(!named) return {route:null,reason:RETURN_BINDING_NOT_A_SESSION};
+  return parseResumeAddress(`${named[1]}:${named[2]}`)?{route:`resume:${named[1]}:${named[2]}`}:{route:null,reason:RETURN_BINDING_NOT_RESUMABLE};
+}
+
+/** What a submit receipt says about where the result belongs: the recorded route, or why there is none, and that the result
+ *  waits in the inbox for its consumer either way. Never a silent none. */
+export const returnBindingReceipt=({delivery,consumer,reason})=>({
+  route:!delivery||delivery==='none'?null:delivery,
+  ...(!delivery||delivery==='none'?{reason:reason??RETURN_BINDING_OPTED_OUT}:{}),
+  result_waits:{inbox:true,consumer:consumer??null},
+});
+
+/** The route to put on a job: an explicit return_to, else the calling session, else none. Wake is not consulted here. */
+export function returnRoute({returnTo,dataDir,env=process.env,cwd,start}) {
   if(returnTo!==undefined) { if(returnTo==='none'||(returnTo.startsWith('resume:')&&parseResumeAddress(returnTo.slice(7)))) return returnTo; throw new Error('invalid return_to'); }
   const session=currentSession({dataDir,env,cwd,start});
   return session?`resume:claude:${session.session_id}`:'none';
@@ -169,9 +199,11 @@ export function inspectClaudeSession({dataDir,sessionId}) {
   return createdAt===null?{state:'unknown'}:{state:'active',createdAt,record:{cwd:record.cwd,config_dir:record.config_dir,transcript_path:found.file}};
 }
 
-// The submit-side test for treating a resume route as quiet: wake is on for the harness and the session was recorded here.
+// The submit-side test for treating a resume route as quiet. With wake off for the harness nothing can start a turn there, so the
+// route is the inbox. With wake on, only a session recorded here is quiet. Wake itself is still gated at reserve time.
 export const resumeIsQuiet=({configDir,dataDir,harness,sessionId})=>wakeEnabled(configDir,harness)&&
   readRecords(dataDir).some(r=>r.harness===harness&&r.session_id===sessionId);
+export const returnRouteIsQuiet=({configDir,dataDir,harness,sessionId})=>!wakeEnabled(configDir,harness)||resumeIsQuiet({configDir,dataDir,harness,sessionId});
 
 // --- the owner's switch ---------------------------------------------------------------------------------------------------
 export function readWakeConfig(configDir) {

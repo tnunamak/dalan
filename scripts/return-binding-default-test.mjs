@@ -1,0 +1,288 @@
+// W2a: a result belongs to the session that asked for it. The default return binding of a submit is the calling session
+// (resume:<harness>:<session>), recorded whether or not wake is on. The wake gates still decide whether Dalan starts a turn.
+// Real CLI against a stand-in bridge, real MCP tools, a real bridge for the receipt, and the real resume destination with the
+// real wake gate and W2 gates for the "no process starts" proof.
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn, spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
+import { test } from 'node:test';
+import { Store } from '../src/store.mjs';
+import * as wake from '../src/wake.mjs';
+import { createDestinations, parseDelivery } from '../src/destinations/index.mjs';
+import { createW2Effects, migrateW2Effects, w2Gates } from '../src/w2-effects.mjs';
+import { migrateW2Installation } from '../src/w2-installation.mjs';
+import { migrateW2OwnerPolicy } from '../src/w2-owner-policy.mjs';
+import { callTool, createRequesterWorkRoute, handleFrame } from '../src/mcp-stdio.mjs';
+
+const repo = path.resolve(new URL('..', import.meta.url).pathname);
+const tmp = fs.mkdtempSync(path.join(process.env.TMPDIR ?? os.tmpdir(), 'dalan-binding-'));
+process.on('exit', () => fs.rmSync(tmp, { recursive: true, force: true }));
+const fresh = name => { const dir = path.join(tmp, name); fs.mkdirSync(dir, { recursive: true }); return dir; };
+const claudeId = 'cde64b12-4828-4ac5-8b25-3464a8f9ae50';
+const claudeRoute = `resume:claude:${claudeId}`;
+const SESSION_VARS = ['CLAUDE_CODE_SESSION_ID', 'CODEX_THREAD_ID', 'DALAN_CONSUMER'];
+const scrub = (home, extra = {}) => {
+  const e = { ...process.env, HOME: home, NO_COLOR: '1', ...extra };
+  for (const k of ['DALAN_HOME', 'DALAN_WORKERS_FILE', 'npm_command', ...SESSION_VARS]) if (!(k in extra)) delete e[k];
+  return e;
+};
+const run = (args, home, extra = {}) => new Promise(resolve => {
+  const child = spawn(process.execPath, ['bin/dalan.mjs', ...args], { cwd: repo, env: scrub(home, extra) });
+  let stdout = '', stderr = '';
+  child.stdout.on('data', b => { stdout += b; }); child.stderr.on('data', b => { stderr += b; });
+  child.on('close', code => resolve({ code, stdout, stderr })); child.stdin.end('');
+});
+const job = (id = `req_${randomUUID()}`) => ({ schema_version: 1, request_id: id, brief: 'binding fixture', inputs: [], expected_output: 'one result', execution_scope: 'read-only' });
+
+// A stand-in bridge on the admin socket that keeps exactly what the CLI sends.
+async function standIn(home) {
+  const init = spawnSync(process.execPath, ['bin/dalan.mjs', 'init', '--worker', 'local', '--public-url', 'http://127.0.0.1:8799'], { cwd: repo, env: scrub(fresh('init'), { DALAN_HOME: home, DALAN_LOOPBACK: '1' }), encoding: 'utf8' });
+  assert.equal(init.status, 0, init.stderr);
+  const root = spawnSync(process.execPath, ['bin/dalan.mjs', 'paths', '--data-root'], { cwd: repo, env: scrub(fresh('paths'), { DALAN_HOME: home }), encoding: 'utf8' }).stdout.trim();
+  fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+  const seen = [];
+  const server = http.createServer((req, res) => {
+    let body = ''; req.on('data', b => { body += b; });
+    req.on('end', () => {
+      res.setHeader('content-type', 'application/json');
+      if (req.url === '/submit' || req.url === '/submit-preview') {
+        const sent = JSON.parse(body); seen.push({ url: req.url, sent });
+        return res.end(JSON.stringify(req.url === '/submit' ? { request_id: sent.assignment.request_id, status: 'queued', duplicate: false, execution: 'none' } : { verdict: 'accept', reasons: [], warnings: [] }));
+      }
+      res.statusCode = 404; res.end(JSON.stringify({ error: 'not found' }));
+    });
+  });
+  await new Promise(resolve => server.listen(path.join(root, 'admin.sock'), resolve));
+  return { seen, close: () => new Promise(resolve => server.close(resolve)) };
+}
+const submitArgs = (...more) => ['submit', '--brief', 'Say hi.', '--worker', 'local', '--execution', 'none', ...more];
+
+// ---- the rule, alone ----
+
+test('the default binding is the session the consumer names, and every other case says why there is none', () => {
+  const pick = wake.defaultReturnBinding;
+  assert.deepEqual(pick({ consumer: `session:claude:${claudeId}` }), { route: claudeRoute });
+  assert.deepEqual(pick({ consumer: 'session:codex:thr-xyz-9' }), { route: 'resume:codex:thr-xyz-9' });
+  assert.deepEqual(pick({ consumer: 'session:claude:sess-abc-1' }), { route: null, reason: 'session_not_resumable' }, 'a Claude id must be a UUID');
+  assert.deepEqual(pick({ consumer: 'owner-digest' }), { route: null, reason: 'consumer_not_a_session' });
+  assert.deepEqual(pick({ consumer: 'steward' }), { route: null, reason: 'consumer_not_a_session' });
+  assert.deepEqual(pick({ consumer: null }), { route: null, reason: 'no_calling_session' });
+  assert.deepEqual(pick({ consumer: `session:claude:${claudeId}`, callerWaiting: true }), { route: null, reason: 'caller_is_waiting' });
+  assert.deepEqual(pick({ consumer: `session:claude:${claudeId}`, w2Return: true }), { route: null, reason: 'w2_inbox_return' });
+});
+
+test('a resume route is quiet for admission when wake is off, or on and the session was recorded', () => {
+  const configDir = fresh('quiet-config'), dataDir = fresh('quiet-data');
+  const quiet = (harness = 'claude', sessionId = claudeId) => wake.returnRouteIsQuiet({ configDir, dataDir, harness, sessionId });
+  assert.equal(quiet(), true, 'wake off: nothing can start a turn, so the route is inbox-only');
+  wake.setWake(configDir, 'claude', true);
+  assert.equal(quiet(), false, 'wake on and the session was never recorded here');
+  wake.recordSession(dataDir, { pid: process.pid, sessionId: claudeId, configDir: fresh('quiet-claude') });
+  assert.equal(quiet(), true, 'wake on and recorded');
+  assert.equal(quiet('codex', 'thr-1'), true, 'wake off for that harness');
+});
+
+// ---- bundled caller 1: the CLI ----
+
+test('CLI submit: the calling session is the return binding unless the caller chose otherwise, and the bridge is told why when there is none', async () => {
+  const home = fresh('cli'), b = await standIn(home);
+  try {
+    const sent = async (more, extra) => {
+      const before = b.seen.length;
+      const out = await run(submitArgs(...more), fresh('real'), { DALAN_HOME: home, ...extra });
+      assert.equal(out.code, 0, out.stderr);
+      const { sent } = b.seen[before];
+      return { delivery: sent.delivery, consumer: sent.consumer, reason: sent.return_binding_reason };
+    };
+    assert.deepEqual(await sent([], { CLAUDE_CODE_SESSION_ID: claudeId }), { delivery: claudeRoute, consumer: `session:claude:${claudeId}`, reason: undefined });
+    assert.deepEqual(await sent([], { CODEX_THREAD_ID: 'thr-xyz-9' }), { delivery: 'resume:codex:thr-xyz-9', consumer: 'session:codex:thr-xyz-9', reason: undefined });
+    assert.equal((await sent([], { CLAUDE_CODE_SESSION_ID: 'sess-abc-1' })).reason, 'session_not_resumable');
+    assert.deepEqual(await sent(['--deliver', 'none'], { CLAUDE_CODE_SESSION_ID: claudeId }), { delivery: 'none', consumer: `session:claude:${claudeId}`, reason: 'caller_opted_out' });
+    assert.deepEqual(await sent(['--consumer', 'owner-digest'], { CLAUDE_CODE_SESSION_ID: claudeId }), { delivery: 'none', consumer: 'owner-digest', reason: 'consumer_not_a_session' });
+    assert.deepEqual(await sent(['--thread', 'thread-1234567890'], { CLAUDE_CODE_SESSION_ID: claudeId }), { delivery: 't3:thread-1234567890', consumer: 't3:thread-1234567890', reason: undefined }, 'a thread is an explicit destination');
+    assert.equal((await sent(['--deliver', 'resume:claude:6c936625-78c8-4f4a-885d-0691534db2e4'], { CLAUDE_CODE_SESSION_ID: claudeId })).delivery, 'resume:claude:6c936625-78c8-4f4a-885d-0691534db2e4', 'an explicit route is kept');
+    assert.equal((await sent(['--caller-waiting'], { CLAUDE_CODE_SESSION_ID: claudeId })).reason, 'caller_is_waiting', 'a caller that reads the result in the same call is not woken for it later');
+    assert.equal((await sent(['--caller-waiting'], { CLAUDE_CODE_SESSION_ID: claudeId })).delivery, 'none');
+    const none = await run(submitArgs(), fresh('real'), { DALAN_HOME: home });
+    assert.notEqual(none.code, 0, 'no session and no consumer is still refused');
+  } finally { await b.close(); }
+});
+
+// ---- bundled caller 2: MCP dalan_submit ----
+
+test('MCP dalan_submit: the session is the default binding; return_to none stays an opt-out', async () => {
+  const home = fresh('mcp'), b = await standIn(home);
+  const saved = Object.fromEntries(['HOME', 'DALAN_HOME', ...SESSION_VARS].map(k => [k, process.env[k]]));
+  try {
+    Object.assign(process.env, { HOME: home, DALAN_HOME: home, CLAUDE_CODE_SESSION_ID: claudeId });
+    delete process.env.CODEX_THREAD_ID; delete process.env.DALAN_CONSUMER;
+    const call = async args => {
+      const before = b.seen.length;
+      const out = await callTool('dalan_submit', { assignment: job(), worker: 'local', execution: 'none', ...args });
+      assert.notEqual(out.isError, true, JSON.stringify(out).slice(0, 400));
+      return b.seen[before].sent;
+    };
+    const plain = await call({});
+    assert.equal(plain.delivery, claudeRoute);
+    assert.equal(plain.consumer, `session:claude:${claudeId}`);
+    const optOut = await call({ return_to: 'none' });
+    assert.equal(optOut.delivery, 'none', 'an explicit opt-out stays none');
+    assert.equal(optOut.return_binding_reason, 'caller_opted_out');
+    assert.equal((await call({ return_to: 'resume:claude:6c936625-78c8-4f4a-885d-0691534db2e4' })).delivery, 'resume:claude:6c936625-78c8-4f4a-885d-0691534db2e4');
+  } finally {
+    for (const [k, v] of Object.entries(saved)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    await b.close();
+  }
+});
+
+// ---- bundled caller 3: MCP dalan_work_offer ----
+
+test('MCP dalan_work_offer: the recorded session is bound with wake off; return_to none is an opt-out the bridge is told about', async t => {
+  const home = fresh('offer-home'), saved = Object.fromEntries(['HOME', 'DALAN_HOME', ...SESSION_VARS].map(k => [k, process.env[k]]));
+  Object.assign(process.env, { HOME: home, DALAN_HOME: home, CLAUDE_CODE_SESSION_ID: claudeId });
+  const mcp = await import('../src/mcp-stdio.mjs');
+  t.after(() => { for (const [k, v] of Object.entries(saved)) if (v === undefined) delete process.env[k]; else process.env[k] = v; });
+  const dataDir = path.join(home, '.local/share/dot-bridge');
+  wake.recordSession(dataDir, { pid: process.pid, sessionId: claudeId, configDir: fresh('offer-claude') });
+  assert.equal(wake.wakeEnabled(path.join(home, '.config/dot-bridge'), 'claude'), false, 'wake is off here');
+  const handle = 'sg_' + 'b'.repeat(43), second = 'sg_' + 'c'.repeat(43), owner = 'fixture-owner-token';
+  const store = new Store(':memory:'); t.after(() => store.db.close());
+  const bodies = [];
+  const work = createRequesterWorkRoute({ credential: () => owner, returnRoute: mcp.wakeRoute, remember: () => {},
+    call: async (route, o) => {
+      if (route === '/status') return { owner_features: { continuing_subagents: 1, active_correction: 1 } };
+      if (route.startsWith('/subagent?')) return store.subagentHistory(new URL('http://x' + route).searchParams.get('id'), o.token, 0);
+      const p = o.payload; bodies.push(p);
+      const scope = { id: p.subagent_id };
+      const grant = store.checkSubagentSubmission(p.assignment.request_id, p.owner_token, scope, []);
+      const r = store.submit(p.assignment, parseDelivery(p.delivery), null, p.owner_token, false, null, 'normal', null, p.assignment, null,
+        grant?.binding?.target_worker ?? 'dot', null, 'none', null, null, p.command_key, null, null, null, null, null, null, null, undefined, scope);
+      return { ...r, ...store.continuingAttribution(p.assignment.request_id) };
+    } });
+  const offer = (id, extra = {}, who = handle) => handleFrame({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'dalan_work_offer', arguments: { subagent_id: who, worker: 'dot', assignment: { ...job(id), brief: 'Choose Cedar.' }, ...extra } } }, { requesterWork: work });
+  const bound = (await offer('binding-offer-1')).result;
+  assert.equal(bound.isError, undefined, JSON.stringify(bound).slice(0, 400));
+  assert.equal(bodies[0].delivery, claudeRoute);
+  assert.equal(store.get('binding-offer-1').delivery_mode, claudeRoute);
+  const opted = (await offer('binding-offer-2', { return_to: 'none' }, second)).result;
+  assert.equal(opted.isError, undefined, JSON.stringify(opted).slice(0, 400));
+  assert.equal(bodies[1].delivery, 'none');
+  assert.equal(bodies[1].return_binding_reason, 'caller_opted_out');
+});
+
+// ---- the bridge's receipt ----
+
+async function bridgeUp(name) {
+  const home = fresh(name);
+  const env = { ...scrub(home), DALAN_LEGACY_PROFILE: '1', DOT_BRIDGE_PORT: '0', DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1', DOT_BRIDGE_BIND_HOST: '127.0.0.1', DOT_BRIDGE_T3_DRY_RUN: '1', DALAN_HOST_CHECKS: '0' };
+  const socket = path.join(home, '.local/share/dalan/admin.sock');
+  const service = spawn(process.execPath, ['src/server.mjs'], { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'] });
+  let output = '', errors = '';
+  await new Promise((resolve, reject) => {
+    service.stdout.on('data', b => { output += b; if (output.includes('admin socket')) resolve(); });
+    service.stderr.on('data', b => { errors += b; });
+    service.on('exit', () => reject(new Error(`server exited early: ${errors}`)));
+  });
+  const call = (route, method = 'GET', payload) => new Promise((resolve, reject) => {
+    const req = http.request({ socketPath: socket, path: route, method, headers: { 'content-type': 'application/json' } }, res => {
+      let text = ''; res.on('data', b => { text += b; }); res.on('end', () => resolve({ status: res.statusCode, body: text ? JSON.parse(text) : null }));
+    });
+    req.on('error', reject); req.end(payload === undefined ? undefined : JSON.stringify(payload));
+  });
+  const stop = () => new Promise(resolve => { service.once('exit', resolve); service.kill('SIGTERM'); setTimeout(() => service.kill('SIGKILL'), 3000).unref(); });
+  return { home, call, stop, db: () => new Store(path.join(home, '.local/share/dalan/bridge.db')) };
+}
+const body = (assignment, extra = {}) => ({ assignment, owner_token: 'owner-x', delivery: 'none', execution: 'none', consumer: `session:claude:${claudeId}`, ...extra });
+
+test('the bridge records the binding, answers where the result waits, and never answers a silent none', async () => {
+  const bridge = await bridgeUp('receipt');
+  try {
+    const stored = id => { const s = bridge.db(); try { const r = s.get(id); return { delivery: r.delivery_mode, consumer: r.consumer }; } finally { s.db.close(); } };
+    const bound = job();
+    const a = await bridge.call('/submit', 'POST', body(bound, { delivery: claudeRoute }));
+    assert.equal(a.status, 200, JSON.stringify(a.body));
+    assert.deepEqual(stored(bound.request_id), { delivery: claudeRoute, consumer: `session:claude:${claudeId}` }, 'recorded with wake off');
+    assert.deepEqual(a.body.return_binding, { route: claudeRoute, result_waits: { inbox: true, consumer: `session:claude:${claudeId}` } });
+
+    const absent = job();
+    const b = await bridge.call('/submit', 'POST', body(absent, { return_binding_reason: 'no_calling_session', consumer: 'owner-digest' }));
+    assert.equal(b.status, 200, JSON.stringify(b.body));
+    assert.deepEqual(b.body.return_binding, { route: null, reason: 'no_calling_session', result_waits: { inbox: true, consumer: 'owner-digest' } });
+
+    const opted = job();
+    const c = await bridge.call('/submit', 'POST', body(opted));
+    assert.equal(c.status, 200, JSON.stringify(c.body));
+    assert.equal(c.body.return_binding.route, null);
+    assert.equal(c.body.return_binding.reason, 'caller_opted_out', 'a none that names no reason is the caller\'s own choice');
+
+    const bad = await bridge.call('/submit', 'POST', body(job(), { return_binding_reason: 'because' }));
+    assert.equal(bad.status, 400, JSON.stringify(bad.body));
+    const dup = await bridge.call('/submit', 'POST', body(bound, { delivery: claudeRoute }));
+    assert.equal(dup.body.duplicate, true);
+    assert.equal(dup.body.return_binding.route, claudeRoute, 'a retry shows the stored binding');
+  } finally { await bridge.stop(); }
+});
+
+// ---- binding with wake off or no policy is harmless ----
+
+function effectLedger(gates) {
+  const db = new DatabaseSync(':memory:');
+  migrateW2Effects(db); migrateW2OwnerPolicy(db); migrateW2Installation(db);
+  const w2Effects = createW2Effects({ db, clock: () => 1000, rootOf: id => id, readyOf: () => 1000, gates });
+  const transaction = fn => { db.exec('BEGIN IMMEDIATE'); try { const out = fn(); db.exec('COMMIT'); return out; } catch (e) { db.exec('ROLLBACK'); throw e; } };
+  return { db, w2Effects, transaction };
+}
+async function boundJob({ wakeOn, gates }) {
+  const configDir = fresh(`gate-config-${Math.random()}`);
+  wake.setWake(configDir, 'claude', wakeOn);
+  const home = '/fixture/bridge-home', effects = effectLedger(gates), calls = [], held = new Map();
+  const row = { request_id: 'request-bind', status: 'finished', delivery_mode: 'resume', thread_id: `claude:${claudeId}`, environment_id: null, target_worker: 'w',
+    parent_generation: JSON.stringify({ harness: 'claude', session_id: claudeId, bridge_home: home, offered_at: 1000 }), report: { outcome: 'completed', summary: 'done' } };
+  const store = { get: () => row, paused: () => false, deliveryAttemptIsCurrent: () => true, db: effects.db, w2Effects: effects.w2Effects, transaction: effects.transaction,
+    holdDelivery: (id, reason) => held.set(id, reason), quietDelivery: () => {}, heldDeliveries: () => [], retireHeld: () => {}, releaseHeld: () => false };
+  const entries = new Set();
+  const dest = await createDestinations({ store, ackLedger: { key: (...p) => JSON.stringify(p), has: k => entries.has(k), record: k => entries.add(k) },
+    resumeBridgeHome: home, now: () => 1000, wakeGate: wake.createWakeGate({ configDir }),
+    resumeCommands: { claude: ['/fixture/never-start', '{session_id}', '{prompt}', '{effect_id}'] },
+    inspectResumeSession: async () => ({ state: 'active', harness: 'claude', sessionId: claudeId, bridgeHome: home, createdAt: 900 }),
+    runResume: async args => { calls.push(args); return { state: 'delivered' }; } }).for(parseDelivery(`resume:claude:${claudeId}`));
+  const out = await dest.send({ id: 'n-bind', request_id: 'request-bind', kind: 'resume' }, { started: { attempt_id: 'a' } });
+  const effectRows = effects.db.prepare('SELECT state,reason FROM w2_effects').all().map(r => ({ ...r }));
+  return { out, calls, held, effectRows };
+}
+
+test('a result bound to a session with wake off starts no process, raises no error and stays held for the inbox', async () => {
+  const r = await boundJob({ wakeOn: false, gates: w2Gates });
+  assert.equal(r.calls.length, 0, 'no harness process');
+  assert.equal(r.out.state, 'pending');
+  assert.match(r.held.get('n-bind'), /wake on result is off/);
+  assert.deepEqual(r.effectRows, [], 'wake off is refused before any effect is reserved');
+});
+
+test('a result bound to a session with wake on but no sealed owner policy ends as a typed inbox_only effect and starts no process', async () => {
+  const r = await boundJob({ wakeOn: true, gates: w2Gates });
+  assert.equal(r.calls.length, 0, 'no harness process');
+  assert.deepEqual([r.out.state, r.out.reason], ['suppressed', 'inbox_only:policy_missing']);
+  assert.equal(r.effectRows.length, 1);
+  assert.match(`${r.effectRows[0].state} ${r.effectRows[0].reason}`, /inbox_only|suppressed|refused/);
+});
+
+test('a finished result bound to a session is in the inbox for its consumer', () => {
+  const store = new Store(':memory:');
+  try {
+    const id = 'req_bound_inbox_1', consumer = `session:claude:${claudeId}`;
+    store.submit(job(id), parseDelivery(claudeRoute), null, 'owner-x', false, null, 'normal', null, undefined, null, 'dot', null, 'none', null, null, null, null, null, null, null, null, null, null, undefined, undefined, false, undefined, null, consumer);
+    const t = new Date().toISOString();
+    store.db.prepare("UPDATE assignments SET status='finished' WHERE request_id=?").run(id);
+    store.db.prepare('INSERT INTO claims(request_id,claimant,claim_id,claimed_at) VALUES(?,?,?,?)').run(id, 'dot', 'claim_b', t);
+    store.db.prepare("INSERT INTO reports(request_id,claim_id,outcome,summary,result,receipt_id,created_at) VALUES(?,?,'completed','s','r','report_b',?)").run(id, 'claim_b', t);
+    assert.equal(store.get(id).delivery_mode, claudeRoute);
+    const waiting = store.unreceiptedResults();
+    assert.equal(waiting.session?.count, 1, JSON.stringify(waiting));
+  } finally { store.db.close(); }
+});

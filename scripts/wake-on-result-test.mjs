@@ -70,10 +70,12 @@ function bridge({now=Date.now,qualified=()=>true,inspect,run}={}) {
 }
 const dispositions=b=>b.db.prepare('SELECT request_id,state,reason FROM w2_effects ORDER BY rowid').all().map(r=>({...r}));
 
-test('(f) wake off keeps the route none, on routes the session, an explicit none wins',async()=>{
+test('(f) the session is the route whether wake is off or on, an explicit none wins, no session means none',async()=>{
   wakeOn(false);
   const s=await session('cde64b12-4828-4ac5-8b25-3464a8f9ae50',[{transcript:'cde64b12-4828-4ac5-8b25-3464a8f9ae50'},{probe:true},{probe:true,returnTo:'resume:claude:6c936625-78c8-4f4a-885d-0691534db2e4'}]);
-  assert.equal(s.out.route,'none'); await s.end();
+  assert.equal(s.out.route,'resume:claude:6c936625-78c8-4f4a-885d-0691534db2e4','an explicit return_to is honored with wake off'); await s.end();
+  const off=await session('0a7d2f31-6c1e-4a6f-9d0b-5d2c1f4e8a77',[{transcript:'0a7d2f31-6c1e-4a6f-9d0b-5d2c1f4e8a77'},{probe:true}]);
+  assert.equal(off.out.route,'resume:claude:0a7d2f31-6c1e-4a6f-9d0b-5d2c1f4e8a77','wake off still records where the result belongs'); await off.end();
   wakeOn(true);
   const t=await session('4a788802-d67d-4648-8ced-116dde892346',[{transcript:'4a788802-d67d-4648-8ced-116dde892346'},{probe:true}]);
   assert.equal(t.out.route,'resume:claude:4a788802-d67d-4648-8ced-116dde892346');

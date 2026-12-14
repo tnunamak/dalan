@@ -725,5 +725,6 @@
   "node scripts/publisher-custody-test.mjs",
   "node --test src/w1-exchange-intake.test.mjs",
   "node --test src/w1-single-job-order.test.mjs",
-  "node --test scripts/w2-inbox-dispositions-test.mjs"
+  "node --test scripts/w2-inbox-dispositions-test.mjs",
+  "node --test scripts/return-binding-default-test.mjs"
 ]
