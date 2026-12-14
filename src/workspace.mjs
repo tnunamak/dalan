@@ -212,7 +212,7 @@ function closedWorkspace(a,requestId,claimId,claimEpoch,currentEpoch) {
   if(a.status==='claimed'&&claimEpoch!==undefined&&currentEpoch!==undefined&&claimEpoch!==currentEpoch) return coded('claim_superseded',`claim ${claimId} for ${requestId} was superseded by epoch ${currentEpoch}; stop using this claim. This affects only ${requestId}.`);
   return coded('assignment_not_claimed',`assignment ${requestId} is not claimed (status ${a.status}); its workspace is not open. This affects only ${requestId}.`);
 }
-const CHECK_GUIDANCE='run_check runs a listed check in the bridge sandbox on this claim\'s workspace, with your applied patches. It does not run on your machine. Call run_check with check_id (not check or name) after apply_patch and before finish. If run_check or workspace_result shows check_busy, no test ran; wait briefly and retry the same check. Its receipt is bridge-observed evidence about this workspace and counts over a test you ran yourself, but it is not independent verification: the owner plan checks your sealed result separately after finish. available_check_details says what each id runs. For a patch without a matching check, finish runs the configured check before storing the report. If finish starts a check and returns checks_running as its reason, poll workspace_result and send the same finish after the check ends. Do not edit package manifests, lockfiles, pnpm-workspace.yaml, go.mod, or go.sum in a job; checks prepare dependencies from the base commit only.';
+const CHECK_GUIDANCE='run_check runs a listed check in the bridge sandbox on this claim\'s workspace, with your applied patches. It does not run on your machine. Call run_check with check_id (not check or name) after apply_patch and before finish. If run_check or workspace_result shows check_busy, no test ran; wait briefly and retry the same check. Its receipt is bridge-observed evidence about this workspace and counts over a test you ran yourself, but it is not independent verification: the owner plan checks your sealed result separately after finish. available_check_details says what each id runs. For a patch without a matching check, finish starts the configured check and waits briefly. Finish never waits on a busy host: it stores your report once, and a check still running then is recorded as not run. To have a slow check in your report, run it with run_check and wait in workspace_result before finish. Do not edit package manifests, lockfiles, pnpm-workspace.yaml, go.mod, or go.sum in a job; checks prepare dependencies from the base commit only.';
 function git(args,opts={}) { const r=spawnSync('git',args,{encoding:'utf8',timeout:10000,maxBuffer:12*1024*1024,...opts,env:gitEnv(opts.env)}); if(r.error||r.status!==0) throw new Error(`git failed: ${(r.stderr||r.error?.message||'').slice(0,300)}`); return r.stdout; }
 function relative(p,allowDot=false) { if (allowDot && (p===undefined||p==='')) return ''; if(typeof p!=='string'||!p||Buffer.byteLength(p)>1024||p.includes('\0')||path.isAbsolute(p)||p.split('/').some(x=>!x||x==='.'||x==='..'||x.toLowerCase()==='.git'||x.includes('\\'))) throw new Error('invalid project-relative path'); return p; }
 function safePath(dir,p,existing=false) { p=relative(p); let cursor=dir; for(const part of p.split('/')) { cursor=path.join(cursor,part); try { if(fs.lstatSync(cursor).isSymbolicLink()) throw new Error('symlink traversal denied'); } catch(e) { if(e.code!=='ENOENT') throw e; if(existing) throw new Error('file not found'); } } return cursor; }
@@ -1909,8 +1909,8 @@ export class Workspace {
   // A patch must not reach finish unchecked. When the worker finishes an implementation job on a host repository with a diff and
   // no check has run on that exact diff, the bridge runs the owner's `default` check itself and waits for it, so a check_passed or
   // check_failed event exists whether or not the worker remembered run_check. A check that cannot start or that fails leaves the
-  // worker's report as it was, with a claim-bound reason when no check ran. Only a check still running after the wait stops
-  // this finish, with a retryable error: the snapshot cannot be taken while a check runs, and the next finish picks the check up.
+  // worker's report as it was, with a claim-bound reason when no check ran. A check still running after the bounded wait, or a
+  // busy host, returns checks_pending: finish still stores the report once and records that check as not run.
   // A hosted worker often sends its change as an uploaded file instead of
   // applying it here. When the workspace has no change and the finish names
   // exactly one uploaded unified diff from this claim, apply it through the
@@ -2459,9 +2459,17 @@ export class Workspace {
     return {...captured,[BUSY_FINISH_REPLAY]:canonicalBusyFinishAttachments(artifactIds)};
   }
 
-  snapshotInTransaction(requestId,claimId,subject,worker,onRollback) {
+  // Intake never waits on host readiness (v3 W5.3 item 2). A check runs on a
+  // private copy and refuses worktree mutations while it runs, so this capture
+  // reads the same generation the check started on. The check itself is not
+  // evidence here: the result names it not run, and its grant ends at intake.
+  snapshotPendingFinishInTransaction(requestId,claimId,subject,worker,onRollback) {
+    return this.snapshotInTransaction(requestId,claimId,subject,worker,onRollback,{whileCheckRuns:true});
+  }
+
+  snapshotInTransaction(requestId,claimId,subject,worker,onRollback,{whileCheckRuns=false}={}) {
     if(!this.store.db.isTransaction)throw new Error('snapshot requires a caller-owned transaction');
-    if(this.activeChecks.has(requestId))throw new Error('check still running');
+    if(this.activeChecks.has(requestId)&&!whileCheckRuns)throw new Error('check still running');
     const row=this.store.db.prepare('SELECT * FROM workspaces WHERE request_id=?').get(requestId);
     if(!row)return null;
     const result=this.result(requestId,claimId,subject,worker),request=this.store.get(requestId);

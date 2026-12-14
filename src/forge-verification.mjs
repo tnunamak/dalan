@@ -98,6 +98,7 @@ const FIXES = {
   no_check_for_changed_paths: ['No owner check covers the changed files; add one for {repo} (dalan checks enable {repo} --check CHECK --argv JSON).', publish],
   check_not_allowlisted: ['The check is not allowed on the owner host; allow it with dalan checks enable {repo}.', publish],
   host_busy: ['The owner host was busy; dalan get {id} later shows a result if the check runs.', publish],
+  check_still_running: ['A host check was still running when the worker finished, so its result is not part of this report.', publish],
   ...Object.fromEntries(['host_execution_not_admitted', 'verification_install_unsupported', 'verification_definition_changed', 'host_execution_input_mismatch',
     'host_immutable_snapshot_unavailable', 'host_stop_unverified', 'host_execution_unavailable', 'candidate_changed', 'required_checks_not_run',
     'bridge_check_missing', 'candidate_not_recorded', 'candidate_identity_not_recorded', 'verification_interrupted', 'verification_interrupted_unconfirmed',

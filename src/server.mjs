@@ -2056,15 +2056,14 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       // The stable get takes no claim_id: the holder's own active grant is the one recovery is projected for.
       const recoveryClaim=a.claim_id??store.db.prepare("SELECT claim_id FROM claims WHERE request_id=? AND state='active'").get(requestId)?.claim_id;
       const recovery=store.workerRecovery(requestId,recoveryClaim,subject,worker,connectionId);
-      // A finish deferred by a running bridge check must be visible here too:
-      // otherwise get shows only status claimed/report null forever and a
-      // polling worker has no exit condition until lease expiry.
+      // A running bridge check must be visible here too: otherwise get shows
+      // only status claimed/report null and a polling worker has no exit condition.
       const pendingCheck=store.db.prepare("SELECT id FROM check_jobs WHERE request_id=? AND status='running' AND (? IS NULL OR claim_id=?) ORDER BY started_at DESC LIMIT 1").get(requestId,a.claim_id??null,a.claim_id??null);
       return {...publicWorkerGet(withAvailableChecks(row,true,worker,subject)),...(recovery?{recovery}:{}),...store.workerGetHeartbeat(row,worker,subject,a.claim_id),
         ...store.workerGetLease(requestId,worker,subject,a.claim_id,connectionId,touchedLease),
         checks_pending:!!pendingCheck,...(pendingCheck?{check_run_id:pendingCheck.id,reason:'checks_running'}:{}),
         ...pinnedSourceReply(row,principal,connectionId,a),guidance:store.guidanceFor(worker,row.assignment)+(pendingCheck?
-          ` A bridge check is still running for this claim (check_run_id ${pendingCheck.id}), so finish is deferred and no report is stored yet. Poll workspace_result for the check, then call finish with the same arguments after it ends; do not keep polling get.`:'')};
+          ` A bridge check is still running for this claim (check_run_id ${pendingCheck.id}). Poll workspace_result for its result, or call finish now: finish stores your report once and records a check that has not ended as not run. Do not keep polling get.`:'')};
     }
     case 'ack_message': {const message=store.ackMessage(id(a.message_id,'message_id'),worker);log({kind:'message_acknowledged',message_id:message.message_id});return {kind:'message',message};}
     case 'progress': {
@@ -2119,7 +2118,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         if(!existing) checkFinishResult(a.result,a.summary);
         store.applyFacadeWithdrawal(requestId);
         const request=existing?null:store.get(requestId);
-        let captureEvidence=null,workerWorkspaceEnabled=false,busyIntake=null,busyDeferral=null;
+        let captureEvidence=null,workerWorkspaceEnabled=false,pendingIntake=null;
         const workerRuns=parseWorkerRuns(a.runs,a.run_limit,redactOutput), workerSession=parseWorkerSession(a.session,store.nowMs());
         const hasWorkerPin=workerRuns.runs.some(run=>run.source_pin);
         const pinsOf=report=>report?JSON.parse(report.pins??'[]'):undefined;
@@ -2153,29 +2152,23 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
             try { workspace.adoptUploadedPatch(requestId,claimId,subject,worker,a.artifact_ids??[]); }
             catch(error) { log({kind:'upload_adopt_failed',request_id:requestId,reason:safeDiagnostic(error?.message,200)}); }
             workspaceFence();
-            const pending=await workspace.checkBeforeFinish(requestId,claimId,subject,worker,{outcome:a.outcome,deferPending:!strictJob});
+            // The wait for a check is bounded for every job. Host readiness never holds intake (v3 W5.3 item 2).
+            const pending=await workspace.checkBeforeFinish(requestId,claimId,subject,worker,{outcome:a.outcome,deferPending:true});
             workspaceFence();
             if(pending?.checks_pending&&store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(requestId)?.status==='claimed') {
               store.assertFinishClaim(requestId,claimId,subject,worker);
-              const busy=pending.reason==='check_busy';
-              const deferral={request_id:requestId,status:'claimed',terminal:false,deferred:true,reason:busy?'check_busy':'checks_running',
-                ...(pending.check_run_id?{check_run_id:pending.check_run_id}:{}),...(busy?{retryable:true}:{}),
-                guidance:busy?'The report was not stored. The check was busy and did not run. Wait briefly, then retry finish with the same arguments.':
-                  'The report was not stored. Poll workspace_result for the check, then call finish with the same arguments after it ends.',
-                ...repaired.marks};
-              // Only ordinary patch intake may proceed past a busy result.
-              // Store's finish transaction must independently verify no-start,
-              // old-effect fences and the exact candidate before storing it.
-              busyIntake=busy&&!strictJob?workspace.busyFinishAttempt(pending):null;
-              if(!busyIntake) return deferral;
-              busyDeferral=deferral;
+              // A busy host or a check still running is not a failed worker: store the report now, once.
+              // A proved busy no-start keeps its exact host_busy label; otherwise the Store's own check
+              // facts name the check not run. Slot release still waits for verified stop of every check.
+              pendingIntake={busy:workspace.busyFinishAttempt(pending)};
             }
           }
           // A job bound to a local attachment always snapshots: the bridge builds its result envelope from the workspace.
           if(workerWorkspaceEnabled&&request.status==='claimed'&&(request.assignment.execution_scope==='implementation'||request.assignment.output_paths?.length||hasLocalAttachment(store.db,requestId))) {
-            captureEvidence=onRollback=>busyIntake
-              ?workspace.snapshotBusyFinishInTransaction(requestId,claimId,subject,worker,a.artifact_ids??[],busyIntake,onRollback)
-              :workspace.snapshotInTransaction(requestId,claimId,subject,worker,onRollback);
+            captureEvidence=onRollback=>pendingIntake?.busy
+              ?workspace.snapshotBusyFinishInTransaction(requestId,claimId,subject,worker,a.artifact_ids??[],pendingIntake.busy,onRollback)
+              :pendingIntake?workspace.snapshotPendingFinishInTransaction(requestId,claimId,subject,worker,onRollback)
+                :workspace.snapshotInTransaction(requestId,claimId,subject,worker,onRollback);
           }
           if(!pagedRead&&request.status==='claimed'&&request.assignment.execution_scope==='read-only') {
             const archiveWorkspace=workspace??new Workspace(store,false),snapshot=captureEvidence;
@@ -2202,12 +2195,15 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
             boundWorkerPinChecks(workerRuns.runs,{requestId,claimId,worker,previous:committed});
         }
         const ctx=commandContext('finish',{artifact_ids:a.artifact_ids??[]});
+        const storeFinish=()=>store.finish(requestId,claimId,a.outcome,str(a.summary,'summary',4096),str(a.result,'result',256*1024),subject,null,worker,ctx,captureEvidence,connectionId,a.artifact_ids??[]);
         let receipt;
-        try {
-          receipt=store.finish(requestId,claimId,a.outcome,str(a.summary,'summary',4096),str(a.result,'result',256*1024),subject,null,worker,ctx,captureEvidence,connectionId,a.artifact_ids??[]);
-        } catch(error) {
-          if(busyDeferral&&error.code==='busy_finish_intake_fenced') return busyDeferral;
-          throw error;
+        try { receipt=storeFinish(); }
+        catch(error) {
+          if(!pendingIntake?.busy||error.code!=='busy_finish_intake_fenced') throw error;
+          // The busy result is not a proved no-start for this exact candidate. That fences only the
+          // host_busy label, never intake: the rolled-back attempt is retried once as a pending finish.
+          pendingIntake.busy=null;
+          receipt=storeFinish();
         }
         traceBridge('finish',{requestId,claimId,receipt,outcome:a.outcome,session:workerSession});
         if(receipt.deferred) return {...receipt,...repaired.marks};
@@ -2230,8 +2226,11 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
               'verification_materialization_not_scheduled',store.stamp()));
           cleanupFinishedWorkspace(requestId);
         }
-        return finishReply({...receipt,...repaired.marks,...(busyIntake&&!receipt.duplicate&&!receipt.late
-          ?{verification_state:'not_run',verification_reason:'host_busy'}:{})},{principal,requestId,claimId,signal});
+        // Say what was recorded for the pending check. A protocol receipt keeps its own shape.
+        const recorded=pendingIntake&&!strictJob&&!receipt.duplicate&&!receipt.late?store.db.prepare(`SELECT json_extract(fields,'$.verification.state') state,
+          json_extract(fields,'$.verification.reason') reason FROM delegated_results WHERE report_id=?`).get(receipt.receipt_id):null;
+        return finishReply({...receipt,...repaired.marks,...(recorded?.state?{verification_state:recorded.state,
+          ...(recorded.reason?{verification_reason:recorded.reason}:{})}:{})},{principal,requestId,claimId,signal});
       }
     case 'list_files': await workspace.makeRoom(id(a.request_id));workspaceFence();return workspace.list(id(a.request_id),id(a.claim_id,'claim_id'),subject,a.path,a.limit??200,worker,a.cursor);
     case 'read_file': await workspace.makeRoom(id(a.request_id));workspaceFence();return workspace.read(id(a.request_id),id(a.claim_id,'claim_id'),subject,a.path,a.start_line??1,a.max_lines??200,worker);

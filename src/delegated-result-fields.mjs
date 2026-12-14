@@ -61,7 +61,7 @@ const checkStates = new Set(['failed', 'not_run', 'passed']);
 // prose, stdout, historical claims, or a check receipt as proof of E5 here.
 export const VERIFICATION_NOT_RUN_REASONS = Object.freeze([
   'dependency_preparation_timed_out','scope_paths_read_isolation_unavailable','no_check_for_changed_paths',
-  'check_not_allowlisted','host_busy','host_execution_not_used','worker_started_check_only','owner_plan_not_recorded'
+  'check_not_allowlisted','host_busy','check_still_running','host_execution_not_used','worker_started_check_only','owner_plan_not_recorded'
 ]);
 const earliest = observed => VERIFICATION_NOT_RUN_REASONS.find(reason=>observed.has(reason)) ?? 'owner_plan_not_recorded';
 const named = value => typeof value==='string'&&/^[A-Za-z0-9_./-]{1,128}$/.test(value);
@@ -74,6 +74,8 @@ function classifiedBridgeEvent(event) {
     return 'no_check_for_changed_paths';
   if(/^(?:host_check_not_allowlisted|check_not_allowlisted)(?::|$)/.test(error)) return 'check_not_allowlisted';
   if(event.status==='busy'||/^check_busy(?::|$)/.test(error)) return 'host_busy';
+  // Intake does not wait for a check (v3 W5.3 item 2); one still running at the commit never attaches.
+  if(event.status==='running') return 'check_still_running';
   return null;
 }
 

@@ -100,6 +100,17 @@ function fixture(t) {
     return store.claim(id,'fixture',SUBJECT,10,null,'dot','fixture-'+id,60000);
   };
   const a=submit('fixture-verifier-a'),b=submit('fixture-finisher-b');
+  // A strict (protocol) job runs the same intake inside its own command receipt.
+  const strictBody=JSON.stringify({source:'fixture-source',policy:'fixture-policy',deliverable:'offline candidate'});
+  const submitStrict=id=>{
+    const data={schema_version:1,request_id:id,brief:'Inert strict finish fixture',execution_scope:'implementation',
+      expected_output:'fixture only',inputs:[{github_repo:'fixture/patches',base_sha:BASE}],scope_paths:[],
+      protocol:{profile:'job-v0',source:'fixture-source',scope:'fixture-scope',policy:'fixture-policy',destination:'owner',
+        retain_until_ms:Date.parse(STAMP)+86400000}};
+    store.submit(data,{mode:'none'},null,SUBJECT,false,null,'normal',null,data,null,'dot','host');
+    return store.claim(id,'fixture',SUBJECT,10,null,'dot','fixture-'+id,60000,
+      {key:'claim',revision:store.protocolRevision(id),epoch:0,args:{artifact_ids:[]}});
+  };
   const add=(id,request,claim,status,stop,error=null,stopEvidence=null,hostInvoked=null)=>{
     store.db.prepare(`INSERT INTO check_jobs(id,request_id,claim_id,check_id,diff_sha256,status,started_at,error,
       stop_verified,stop_evidence,delegated_finish_facts) VALUES(?,?,?,?,?,?,?,?,?,?,?)`)
@@ -115,18 +126,36 @@ function fixture(t) {
   const captured=[];
   // Stand-in for the separately tested fsync path; the real Store transaction
   // still controls whether these fixture bytes become an authoritative result.
-  workspace.snapshotInTransaction=(requestId,claimId,subject,worker,onRollback)=>{
+  // It keeps the real guard: only a pending finish may capture while a check runs.
+  workspace.snapshotInTransaction=(requestId,claimId,subject,worker,onRollback,{whileCheckRuns=false}={})=>{
+    if(workspace.activeChecks.has(requestId)&&!whileCheckRuns) throw new Error('check still running');
     captured.push([requestId,claimId,subject,worker]);
     onRollback(()=>captured.pop());
+    const seal=requestId==='fixture-finisher-b'?SEAL:'art_fixture_patch_'+requestId.replaceAll('-','_');
+    const {epoch}=store.db.prepare('SELECT epoch FROM claims WHERE request_id=? AND claim_id=?').get(requestId,claimId);
     store.db.prepare(`INSERT INTO artifacts(id,request_id,claim_id,kind,path,size,sha256,sealed,created_at,
       origin_claim_id,origin_epoch) VALUES(?,?,?,'patch','/fixture/patch',1,?,1,?,?,?)`)
-      .run(SEAL,requestId,claimId,DIFF,STAMP,claimId,b.epoch);
-    return {base_sha:BASE,diff_sha256:DIFF,diff_bytes:1,patch_artifact:{artifact_id:SEAL,kind:'patch',size:1,sha256:DIFF}};
+      .run(seal,requestId,claimId,DIFF,STAMP,claimId,epoch);
+    return {base_sha:BASE,diff_sha256:DIFF,diff_bytes:1,patch_artifact:{artifact_id:seal,kind:'patch',size:1,sha256:DIFF}};
+  };
+  // capture: 'busy' is the proved busy no-start; 'pending' is the server's intake when that proof
+  // is fenced or the check is still running; 'plain' is the ordinary finish snapshot.
+  const capture=(requestId,claimId,options)=>rollback=>{
+    const kind=options.capture??'busy',ids=options.artifactIds??[];
+    if(kind==='busy') return workspace.snapshotBusyFinishInTransaction(requestId,claimId,SUBJECT,'dot',ids,options.attempt??attempt,rollback);
+    if(kind==='pending') return workspace.snapshotPendingFinishInTransaction(requestId,claimId,SUBJECT,'dot',rollback);
+    return workspace.snapshotInTransaction(requestId,claimId,SUBJECT,'dot',rollback);
   };
   const finish=(options={})=>(options.target??store).finish('fixture-finisher-b',b.claim_id,options.outcome??'completed',
     options.summary??'An offline candidate',options.result??'Exact fictional result',options.subject??SUBJECT,null,'dot',null,
-    rollback=>workspace.snapshotBusyFinishInTransaction('fixture-finisher-b',b.claim_id,SUBJECT,'dot',
-      options.artifactIds??[],options.attempt??attempt,rollback),null,options.artifactIds??[]);
+    capture('fixture-finisher-b',b.claim_id,options),null,options.artifactIds??[]);
+  // ctx is fixed per finish key: a replay must repeat the original command exactly.
+  const strictFinish=(job,options={})=>(options.target??store).finish(job.request_id,job.claim_id,'completed','An offline candidate',
+    strictBody,SUBJECT,null,'dot',job.ctx,capture(job.request_id,job.claim_id,options),null,[]);
+  const strict=id=>{
+    const grant=submitStrict(id);
+    return {...grant,request_id:id,ctx:{key:'finish-'+id,revision:store.protocolRevision(id),epoch:grant.epoch,args:{artifact_ids:[]}}};
+  };
   let uploads;
   const upload=(id,text)=>{
     if(!uploads) {
@@ -171,7 +200,7 @@ function fixture(t) {
     assert.equal(applied,true,'the committed rows must restore without a foreign key or data conflict');
     return fresh;
   };
-  return {store,a,b,add,finish,attempt,workspace,captured,upload,reopen};
+  return {store,a,b,add,finish,attempt,workspace,captured,upload,reopen,strict,strictFinish};
 }
 
 test('RevocationAndTerminalCommitOrder: a copied candidate exit is usable only under commit-time owner authority',async t=>{
@@ -266,17 +295,107 @@ test('BusyVerifierDoesNotLoseOtherFinish: a proved no-start accepts while a diff
   assert.equal(f.store.freeLanes(SUBJECT),free+1);
 });
 
-test('BusyVerifierDoesNotLoseOtherFinish: unknown old same-request effects keep its existing lane',t=>{
+test('BusyVerifierDoesNotLoseOtherFinish: an unconfirmed old same-request effect records the result but keeps its lane',t=>{
   const f=fixture(t);
   const free=f.store.freeLanes(SUBJECT);
   f.add('older-b','fixture-finisher-b',f.b.claim_id,'interrupted',0);
+  f.store.db.prepare("UPDATE check_jobs SET started_at='2025-12-31T23:00:00.000Z' WHERE id='older-b'").run();
+  // The old effect fences only the busy no-start label, and that attempt leaves nothing behind.
   assert.throws(()=>f.finish(),{code:'busy_finish_intake_fenced'});
   assert.equal(f.store.get('fixture-finisher-b').report,null);
   assert.equal(f.captured.length,0);
-  assert.equal(f.store.freeLanes(SUBJECT),free);
+  // The server then stores the same finish once as a pending intake.
+  const receipt=f.finish({capture:'pending'});
+  assert.equal(receipt.terminal,true);
+  assert.equal(f.store.get('fixture-finisher-b').report.receipt_id,receipt.receipt_id);
+  assert.equal(f.store.get('fixture-finisher-b').report.delegated_result.verification.reason,'host_busy');
+  assert.equal(f.store.freeLanes(SUBJECT),free,'an intake receipt is not stop proof: no successor gets the lane');
+  assert.equal(f.finish({capture:'pending'}).receipt_id,receipt.receipt_id);
+  assert.equal(f.store.db.prepare("SELECT count(*) n FROM reports WHERE request_id='fixture-finisher-b'").get().n,1);
+  // A definitive fence is the one disposition that releases the lane.
   f.store.db.prepare("UPDATE check_jobs SET stop_verified=1 WHERE id='older-b'").run();
-  assert.equal(f.finish().terminal,true);
   assert.equal(f.store.freeLanes(SUBJECT),free+1);
+  assert.equal(f.captured.length,1);
+});
+
+test('BusyVerifierDoesNotLoseOtherFinish: a strict protocol job is accepted once while a different job is busy',t=>{
+  const f=fixture(t),s=f.strict('fixture-strict-s');
+  f.add('check-s',s.request_id,s.claim_id,'busy',1,'check_busy',NO_START,false);
+  const free=f.store.freeLanes(SUBJECT);
+  const attempt={check_run_id:'check-s',base_sha:BASE,diff_sha256:DIFF};
+  const receipt=f.strictFinish(s,{attempt});
+  assert.equal(typeof receipt.receipt_id,'string');
+  assert.equal(f.store.freeLanes(SUBJECT),free+1);
+  const accepted=f.store.get(s.request_id).report;
+  assert.equal(accepted.receipt_id,receipt.receipt_id);
+  assert.equal(accepted.workspace_evidence.patch_artifact.sha256,DIFF);
+  assert.equal(accepted.delegated_result.verification.state,'not_run');
+  assert.equal(accepted.delegated_result.verification.reason,'host_busy');
+  assert.equal(f.store.db.prepare("SELECT status FROM check_jobs WHERE id='check-a'").get().status,'running');
+  assert.equal(f.store.db.prepare('SELECT count(*) n FROM check_runs').get().n,0);
+  assert.deepEqual(f.strictFinish(s,{attempt}),receipt,'the same finish command replays its receipt');
+  assert.equal(f.store.protocolFacts(s.request_id).filter(x=>x.type==='finished').length,1);
+  assert.equal(f.captured.length,1);
+});
+
+test('StrictJobBusyFinishKeepsStopFence: a strict finish is stored, and its lane waits for verified stop',t=>{
+  const f=fixture(t),s=f.strict('fixture-strict-fence');
+  f.add('check-fence',s.request_id,s.claim_id,'busy',1,'check_busy',NO_START,false);
+  f.add('older-fence',s.request_id,s.claim_id,'interrupted',0);
+  f.store.db.prepare("UPDATE check_jobs SET started_at='2025-12-31T23:00:00.000Z' WHERE id='older-fence'").run();
+  const attempt={check_run_id:'check-fence',base_sha:BASE,diff_sha256:DIFF};
+  const free=f.store.freeLanes(SUBJECT);
+  assert.throws(()=>f.strictFinish(s,{attempt}),{code:'busy_finish_intake_fenced'});
+  assert.equal(f.store.get(s.request_id).report,null);
+  assert.equal(f.store.protocolFacts(s.request_id).filter(x=>x.type==='finished').length,0);
+  const receipt=f.strictFinish(s,{capture:'pending'});
+  assert.equal(f.store.get(s.request_id).report.receipt_id,receipt.receipt_id);
+  assert.equal(f.store.get(s.request_id).status,'finished');
+  assert.equal(f.store.get(s.request_id).report.delegated_result.verification.reason,'host_busy');
+  assert.equal(f.store.freeLanes(SUBJECT),free,'the unverified old check still holds the lane');
+  assert.deepEqual(f.strictFinish(s,{capture:'pending'}),receipt);
+  assert.equal(f.store.protocolFacts(s.request_id).filter(x=>x.type==='finished').length,1);
+  f.store.db.prepare("UPDATE check_jobs SET stop_verified=1 WHERE id='older-fence'").run();
+  assert.equal(f.store.freeLanes(SUBJECT),free+1);
+  assert.equal(f.captured.length,1);
+});
+
+test('FinishWhileOwnCheckRunsIsAcceptedOnce: one report, no deferral, and the running check is a typed not run',async t=>{
+  for(const kind of ['ordinary','strict']) await t.test(kind,sub=>{
+    const f=fixture(sub);
+    const job=kind==='strict'?f.strict('fixture-strict-running'):{request_id:'fixture-finisher-b',claim_id:f.b.claim_id};
+    f.store.db.prepare("DELETE FROM check_jobs WHERE request_id='fixture-finisher-b'").run();
+    f.add('own-check',job.request_id,job.claim_id,'running',null);
+    f.workspace.activeChecks.add(job.request_id);
+    const free=f.store.freeLanes(SUBJECT);
+    const send=options=>kind==='strict'?f.strictFinish(job,options):f.finish(options);
+    // The ordinary snapshot cannot be taken while the check runs; that was the deferral.
+    assert.throws(()=>send({capture:'plain'}),/check still running/);
+    const receipt=send({capture:'pending'});
+    assert.equal(receipt.deferred,undefined);
+    const report=f.store.get(job.request_id).report;
+    assert.equal(report.receipt_id,receipt.receipt_id);
+    assert.equal(report.workspace_evidence.patch_artifact.sha256,DIFF);
+    const verification=report.delegated_result.verification;
+    assert.equal(verification.state,'not_run');
+    assert.equal(verification.reason,'check_still_running');
+    assert.deepEqual(verification.checks.map(check=>[check.check_id,check.state,check.reason]),
+      [['default','not_run','check_still_running']]);
+    assert.equal(f.store.freeLanes(SUBJECT),free,'a running check still holds the lane after intake');
+    const replay=send({capture:'pending'});
+    assert.equal(replay.receipt_id,receipt.receipt_id);
+    if(kind==='ordinary') assert.equal(replay.duplicate,true);
+    assert.equal(f.store.db.prepare('SELECT count(*) n FROM reports WHERE request_id=?').get(job.request_id).n,1);
+    assert.equal(f.captured.length,1);
+    // The check's grant ended at intake. Its later end changes no report and is never a test failure.
+    f.workspace.activeChecks.delete(job.request_id);
+    f.store.db.prepare("UPDATE check_jobs SET status='failed',error='assignment finished',stop_verified=1,stop_evidence=? WHERE id='own-check'").run(NO_START);
+    assert.equal(f.store.freeLanes(SUBJECT),free+1);
+    const after=f.store.get(job.request_id).report;
+    assert.equal(after.receipt_id,receipt.receipt_id);
+    assert.equal(after.delegated_result.verification.reason,'check_still_running');
+    assert.equal(send({capture:'pending'}).receipt_id,receipt.receipt_id);
+  });
 });
 
 test('IntakeGateOrder: stale or unknown receipts do not link a patch, and stale snapshots roll back',t=>{
