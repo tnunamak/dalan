@@ -127,31 +127,47 @@ Acceptance by kind of work:
 
 ### DD9. Checks for any repository come from the forge and the owner's check plan; W5's own check machinery is not built
 
-W5 designs a second way to check a change: a durable finish intake, a supervised offline check, a dependency broker that fetches only admitted package objects, and an adapter that must be qualified for each language and package manager. None of it has code.
+**Governed by:** target-architecture-v3.md Amendment 3 (2026-12-14, PR #983). It supersedes this proposal where they differ.
 
-**Decision:** do not build W5 slices 2 to 5. A change is checked in two ways, both live in release 0.9.78:
-- the repository's own CI on the exact head of the draft pull request (DD3; shown by `dalan get` since #974);
-- the owner's check plan, run on the owner's computer, set up with `dalan checks enable` (#946), with a one-time setup command that installs dependencies for Python, Rust and other non-JS repositories (#947).
+W5 designs a second way to check a change: a durable finish intake, a supervised offline check, a dependency broker that fetches only admitted package objects, and an adapter that must be qualified for each language and package manager. The supervised offline check, the dependency broker and the qualified adapters have no code. The finish intake reuses the existing finish path.
 
-W5 slice 1 (a finish is accepted once even while another job's check is busy) stays an open item. It is a property of the existing finish path, not a new check system, and it needs a measurement before a build: a finish that was lost or recorded twice while a check was running.
+**Decision:** do not build W5 slices 2 to 5. In v1 a change is checked in two ways, both live in release 0.9.78:
+- the repository's own CI on the exact head of the pull request (DD3; shown by `dalan get` since #974). A pull request exists only where the owner, or the owner's tooling, opened it. This decision enables no draft or branch effect. A result with no pull request has no forge check and says "not checked".
+- the owner's check plan, run on the owner's computer and set up with `dalan checks enable` (#946). The owner approves the plan digest, including the setup command. Repository content and detection can propose a plan. They never approve it. The setup command installs dependencies for Python, Rust and other non-JS repositories (#947). Those dependencies are not pinned and not offline, and the result says so.
+
+Neither way is an offline check, and a result never says it is.
+
+W5.1 and items 1 and 2 of W5.3 stay mandatory now: staged intake and one intake transaction, so a finish is accepted once even while another job's check is busy. Only the item 3 supervisor and the linked-verification intent wait. They end when each is built and passes its W5.4 rows. The measurement of a finish that was lost or recorded twice while a check was running stays as the falsifier. It is not a gate before a build.
 
 **Reason:** hosted coding agents (Copilot's coding agent, Codex cloud) check agent work with the repository's own CI and nothing else. A broker and a qualified adapter per package manager re-implement trust decisions that the package manager and the repository's lockfile already make, and they must be redone for each language. One owner who already trusts the repository's CI and setup command gains little from them.
 
-**Would be wrong if:** an owner's repository can be checked neither by its CI nor by a check plan with a setup command, or a finish is lost or duplicated while a host check runs.
+**Trigger to build the deferred parts:** an owner whose repository can be checked by neither route is told "not checked". That request is the trigger. It is not a failure.
+
+**Would be wrong if:** a repository that an owner plan could check is reported "not checked" with no plan offered, a result for a repository that neither route can check reads as checked, a finish is lost or duplicated while a host check runs, or a result reads as offline or pinned when its check ran an owner setup command.
 
 ### DD10. Do not wire W6's tenant enrollment, origin proof or human composer
 
-W6 is built as modules with tests (`src/w6-*.mjs`) but no command or route calls them. They provide: enrollment that keeps several owners (tenants) apart on one host, an external proof that a public address belongs to the owner, a journal for moving a bridge to a new release or restoring it, and a composer that proves a job came from a human's own typing.
+**Governed by:** target-architecture-v3.md Amendment 4 (2026-12-14, PR #983). It supersedes this proposal where they differ.
+
+W6 is built as modules with tests (`src/w6-*.mjs`) but no command or route calls them. They provide: enrollment that keeps several owners (tenants) apart on one host, an external proof that a public address belongs to the owner, a journal for moving a bridge to a new release or restoring it, a composer that proves a job came from a human's own typing, and a direct-intent contract for that composer.
 
 **Decision:** do not wire them. The onboarding outcome they were for is delivered by smaller changes in release 0.9.78:
-- a shorter first run, repository jobs that can be turned on later, and no route service when the owner brings their own address (#973);
+- a shorter first run, repository tools added later, and no route service when the owner brings their own address (#973);
 - adding and removing workers after install (#943);
-- going back to the previous version with jobs intact, and backups (#976);
+- a return to an earlier release with jobs intact, and backups (#976). The return is forward repair. Backups open as read-only archives. There is no managed writable restore until W6 enrollment is built. The cutover journal stays unwired and is not a way to restore;
 - first MCP calls that work in any client (#962).
 
-**Reason:** the same as DD1. A bridge has one owner, so separating tenants protects against a contention that does not exist. The composer and the first-job proof (W7) depend on the W1 allocator and the W4 commitment, which are not wired (DD1), and on per-harness qualification that has no route today. The modules stay in the tree with their tests, so the decision can be reversed without new design.
+**Mandatory now:** every route is confirmation-required. The owner confirms once, at pairing, for the relationship's standing scope. A submit outside that scope needs a fresh confirmation. It is never a per-job click: the model prepares a W4 preview only, and approval is the authenticated actor's exact commit under that preview. Also mandatory now:
+- one owner per bridge (the one-owner lock);
+- the W6.1 roles;
+- plan-digest approvals;
+- a pairing grants no repository, check, spend, publication or recipient access;
+- an owner-managed HTTPS origin is recorded as owner-asserted and shown as "origin unverified";
+- a credential or result goes only to a recipient the owner selected exactly (role, binding generation, origin, expiry and policy).
 
-**Would be wrong if:** one bridge serves more than one owner, a stranger's first job fails in a way that enrollment or the origin proof would have prevented, or an agent submits work that the owner did not ask for and a confirmation step would have stopped it.
+**Reason:** the same as DD1. A bridge has one owner, so separating tenants protects against a contention that does not exist. The composer and the first-job proof (W7) depend on the W1 allocator and the W4 commitment, which are not wired (DD1), and on per-harness qualification that has no route today. The modules stay in the tree with their tests, so the decision can be reversed without new design. Each deferred part ends when it is built and passes its named gate rows. Until then, enrolling a second tenant, qualifying a route that needs origin proof, and enabling the composer, the direct-act contract or the attestor are refused.
+
+**Would be wrong if:** one bridge serves more than one owner, a job is admitted from a relationship the owner did not pair through the owner-opened pairing window, a job outside the standing scope is admitted without an authenticated actor's fresh confirmation (a present failure, not evidence to reverse DD10), or a credential or result goes to an origin the owner did not select exactly.
 
 ## Who closes each gap
 
