@@ -574,6 +574,7 @@ export class Store {
         ) WITHOUT ROWID;
         CREATE INDEX IF NOT EXISTS notifications_due ON notifications(state,next_at);`);
       this.migrate();
+<<<<<<< HEAD
       this.db.exec(`
         CREATE TABLE IF NOT EXISTS workspace_upload_stage_owners (
           artifact_id TEXT PRIMARY KEY REFERENCES artifacts(id) ON DELETE CASCADE,
@@ -582,6 +583,9 @@ export class Store {
         CREATE INDEX IF NOT EXISTS artifacts_upload_stage_request ON artifacts(request_id)
           WHERE kind='upload' AND sealed=0;`);
       this.deadlines=new DispatchDeadlines(this.db);
+=======
+      this.deadlines=new DispatchDeadlines(this.db,{observeSettlements:options.observeDispatchDeadlineSettlements===true});
+>>>>>>> origin/main
       this.ensureReadIndexes();
       this.pullQueue=new PullQueue(this);
       this.initializeLeaseClock();
@@ -3148,7 +3152,7 @@ export class Store {
     this.db.prepare("UPDATE claims SET tool_calls=tool_calls+1,last_tool=?,last_tool_at=?,last_tool_error=?,first_workspace_tool_at=CASE WHEN ? THEN COALESCE(first_workspace_tool_at,?) ELSE first_workspace_tool_at END WHERE request_id=? AND subject=? AND worker=? AND state='active'").run(tool,at,error===null?null:String(error).slice(0,200),workspace?1:0,at,id,subject,worker);
     if(startedWork&&workspace&&error===null&&claimId===claim.claim_id&&!this.leaseExpired(claim)&&
        this.deadlineClaimActive({claim_id:claimId,request_id:id})) {
-      this.deadlines.started(claimId,at);
+      this.deadlines.started(claimId,at,'workspace_work');
       this.updatePickupClock(worker,at);
     }
     if(workspace&&error===null&&claimId===claim.claim_id&&!this.leaseExpired(claim)&&
@@ -3161,7 +3165,7 @@ export class Store {
   recordCheckLaunchForDeadline(requestId,claimId,worker) { return this.inTransaction(()=>{
     if(!this.deadlineClaimActive({request_id:requestId,claim_id:claimId}))return;
     const at=this.stamp();
-    this.deadlines.started(claimId,at);
+    this.deadlines.started(claimId,at,'registered_check_launch');
     this.updatePickupClock(worker,at);
   }); }
   static toolActivity(c) { return {acquisition_id:c.acquisition_id??null,tool_calls:c.tool_calls??0,last_tool:c.last_tool??null,last_tool_at:c.last_tool_at??null,last_tool_error:c.last_tool_error??null,first_workspace_tool_at:c.first_workspace_tool_at??null}; }
@@ -5916,6 +5920,72 @@ export class Store {
     this.deadlines.sweep(this.stamp(),{pickupClosure:row=>this.pickupDeadlineClosure(row,eligible),
       claimStillActive:row=>this.deadlineClaimActive(row),allLanesStarted:worker=>this.allDeadlineLanesStarted(worker)});
   }); }
+  dispatchDeadlineSettlementEvidence() { return this.deadlines.settlementEvidence(); }
+  dispatchDeadlineRoundCandidates({worker,limit,cutoff}={}) {
+    if(!this.deadlines.observeSettlements) return {status:'disabled'};
+    if(this.db.isTransaction) return {status:'unverified_transaction'};
+    if(!this.workers.workers.has(worker)) return {status:'unverified_scope'};
+    return this.deadlines.selectLapsedRound({worker,limit,cutoff,observedAt:this.stamp()});
+  }
+  recheckDispatchDeadlineRound({worker,limit,cutoff,snapshot}={}) {
+    const current=this.dispatchDeadlineRoundCandidates({worker,limit,cutoff});
+    return this.deadlines.compareLapsedRound(current,snapshot);
+  }
+  dispatchDeadlineRoundObservation(worker) {
+    if(!this.deadlines.observeSettlements) return {status:'disabled'};
+    if(this.db.isTransaction) return {status:'unverified_transaction'};
+    if(!this.workers.workers.has(worker)) return {status:'unverified_scope'};
+    return this.deadlines.localRoundObservation(worker);
+  }
+  assessDispatchDeadlineRoundDepartures({worker,limit,cutoff,snapshot}={}) {
+    if(!this.deadlines.observeSettlements) return {status:'disabled'};
+    if(this.db.isTransaction) return {status:'unverified_transaction'};
+    if(!this.workers.workers.has(worker)) return {status:'unverified_scope'};
+    try {
+      return this.transaction(()=>this.deadlines.assessLocalRoundDepartures(
+        {worker,limit,cutoff,observedAt:this.stamp()},snapshot));
+    } catch { return {status:'unverified_storage'}; }
+  }
+  dispatchDeadlineRoundDepartureObservation(worker,digest) {
+    if(!this.deadlines.observeSettlements) return {status:'disabled'};
+    if(this.db.isTransaction) return {status:'unverified_transaction'};
+    if(!this.workers.workers.has(worker)) return {status:'unverified_scope'};
+    return this.deadlines.localRoundDepartureObservation(worker,digest);
+  }
+  recordDispatchDeadlineRoundDepartures({worker,limit,cutoff,snapshot}={}) {
+    if(!this.deadlines.observeSettlements) return {status:'disabled'};
+    if(this.db.isTransaction) return {status:'unverified_transaction'};
+    if(!this.workers.workers.has(worker)) return {status:'unverified_scope'};
+    try {
+      return this.transaction(()=>this.deadlines.recordLocalRoundDepartures(
+        {worker,limit,cutoff,observedAt:this.stamp()},snapshot));
+    } catch { return {status:'unverified_storage'}; }
+  }
+  dispatchDeadlineEmptyRoundObservation(worker,digest) {
+    if(!this.deadlines.observeSettlements) return {status:'disabled'};
+    if(this.db.isTransaction) return {status:'unverified_transaction'};
+    if(!this.workers.workers.has(worker)) return {status:'unverified_scope'};
+    return this.deadlines.localEmptyRoundObservation(worker,digest);
+  }
+  recordDispatchDeadlineEmptyRound({worker,limit,cutoff,snapshot}={}) {
+    if(!this.deadlines.observeSettlements) return {status:'disabled'};
+    if(this.db.isTransaction) return {status:'unverified_transaction'};
+    if(!this.workers.workers.has(worker)) return {status:'unverified_scope'};
+    try {
+      return this.transaction(()=>this.deadlines.recordLocalEmptyRound(
+        {worker,limit,cutoff,observedAt:this.stamp()},snapshot));
+    } catch { return {status:'unverified_storage'}; }
+  }
+  recordDispatchDeadlineRoundObservation({worker,limit,cutoff,snapshot}={}) {
+    if(!this.deadlines.observeSettlements) return {status:'disabled'};
+    if(this.db.isTransaction) return {status:'unverified_transaction'};
+    if(!this.workers.workers.has(worker)) return {status:'unverified_scope'};
+    try {
+      // Only the outer Store writer returns a receipt, after SQLite commits it.
+      return this.transaction(()=>this.deadlines.recordLocalRoundObservation(
+        {worker,limit,cutoff,observedAt:this.stamp()},snapshot,this.workers.workers));
+    } catch { return {status:'unverified_storage'}; }
+  }
   dispatchObligations() {
     // Keep the old status key; project the new open deadlines rather than the old per-worker row.
     return this.db.prepare(`SELECT wake_id id,request_id,worker,opened_at,bound_ms,paused_ms,paused_since,
