@@ -303,19 +303,38 @@ function refuseRollbackPastNewRows(home, tx) {
 function rollbackRefusal(home, tx) {
   try { refuseRollbackPastNewRows(home, tx); return null; } catch (error) { if (error.code === 'rollback_past_new_commit') return error; throw error; }
 }
-// What is true now, read from the service itself: it answers its health probe or it does not.
-async function serviceStateSentence(probe, home, receipt) {
+// What is true now, read from the service itself: it answers its health probe or it does not. `running` is the receipt of the release that should be
+// answering (the candidate, since a refused rollback leaves it selected). With `restartIfDown`, a service that does not answer is started once before the
+// sentence is written, so a candidate that crashed before the check does not stay down for lack of anyone to start it.
+async function serviceStateSentence(probe, home, running, { control, restartIfDown = false } = {}) {
+  const answer = async () => { try { return await probeReady(probe, home, running, 3000); } catch { return null; } };
+  let live = await answer();
+  if (!live && restartIfDown && control) { try { await control(running, 'restart'); } catch { /* the sentence says whether it runs */ } live = await answer(); }
+  return live ? `The service is running release ${live.version}.` : 'The service is not answering. Start it again; the release selected now is the only one that can open your data.';
+}
+// A refused rollback leaves the candidate selected, so the install receipt must name it, exactly as a commit does: the next update expects the running
+// release to match `receipt.repo`, and the unit file the switch rewrote must match the recorded managed entries. The live service-catalog.json names the
+// candidate too and is removed. Returns a sentence when the receipt could not be moved forward; the refusal stands either way.
+function adoptCandidate(home, tx) {
   try {
-    const live = await probeReady(probe, home, receipt, 3000);
-    return `The service is running release ${live.version}.`;
-  } catch { return 'The service is not answering. Start it again; the release selected now is the only one that can open your data.'; }
+    if (!tx.candidate) return '';
+    const { file, value } = readReceipt(home);
+    const version = JSON.parse(fs.readFileSync(path.join(tx.candidate, 'package.json'), 'utf8')).version;
+    value.repo = tx.candidate; value.version = version;
+    if (tx.candidate_integrity) value.release_integrity = tx.candidate_integrity; else delete value.release_integrity;
+    recordManifest(value, tx.unitFile, home);
+    atomic(file, JSON.stringify(value));
+    fs.rmSync(defaultPath(home, '.config/dot-bridge', 'service-catalog.json'), { force: true });
+    return '';
+  } catch (error) { return ` The install record could not be moved to the release selected now (${String(error.message).slice(0, 200)}); run \`dalan service install\` again before the next update.`; }
 }
 function keepForward(home, tx, refusal, state = '') {
+  const adoption = adoptCandidate(home, tx);
   const kept = path.join(home, `update-backup.kept-${new Date().toISOString().replace(/[-:.]/g, '').slice(0, 15)}-${process.pid}`);
   fs.mkdirSync(kept, { mode: 0o700 });
   fs.renameSync(path.join(home, 'update-transaction.json'), path.join(kept, 'update-transaction.json'));
   fs.renameSync(path.dirname(tx.snapshot), path.join(kept, 'update-backup'));
-  refusal.message += `${state ? ` ${state}` : ''} The pending update was closed; its saved copy is kept in ${path.join(kept, 'update-backup')}.`;
+  refusal.message += `${state ? ` ${state}` : ''}${adoption} The pending update was closed; its saved copy is kept in ${path.join(kept, 'update-backup')}.`;
   refusal.kept = kept;
   return refusal;
 }
@@ -385,14 +404,15 @@ async function recover(home, control, probe, healthTimeoutMs, outcome = {}) {
     outcome.receipt = rollbackReceipt({ home, repo: tx.oldRepo, receipt: oldReceipt, live, databaseRestored: false });
   } else {
     validateSnapshot(tx);
-    let refusal = rollbackRefusal(home, tx);
+    let refusal = rollbackRefusal(home, tx), stopped = false;
     if (!refusal) {
-      await control(oldReceipt, 'stop');
+      await control(oldReceipt, 'stop'); stopped = true;
       refusal = rollbackRefusal(home, tx);
       if (refusal) { try { await control(oldReceipt, 'restart'); } catch { /* the state sentence says whether it runs */ } }
     }
     if (refusal) {
-      keepForward(home, tx, refusal, await serviceStateSentence(probe, home, { ...oldReceipt, repo: tx.candidate ?? tx.oldRepo }));
+      const running = { ...oldReceipt, repo: tx.candidate ?? tx.oldRepo };
+      keepForward(home, tx, refusal, await serviceStateSentence(probe, home, running, { control, restartIfDown: !stopped }));
       outcome.receipt = rollbackReceipt({ home, repo: tx.oldRepo, receipt: oldReceipt, live: null, databaseRestored: false });
       return;
     }
@@ -564,7 +584,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
     // A macOS agent runs the package through the home's `current` link, so a switch needs no plist rewrite.
     const unitFile = receipt.unit && receipt.platform !== 'darwin' ? unitPath(receipt, home) : null;
     const txDir = path.join(home, 'update-backup'); privateDir(txDir);
-    const tx = { home, oldRepo, candidate, snapshot: path.join(txDir, 'snapshot'), unitFile, oldUnit: unitFile && fs.existsSync(unitFile) ? fs.readFileSync(unitFile, 'utf8') : null, oldCatalogs: base.catalogs ?? {}, oldVersion, oldReceipt: { ...receipt }, phase: 'prepared', fence_release: oldVersion };
+    const tx = { home, oldRepo, candidate, snapshot: path.join(txDir, 'snapshot'), unitFile, oldUnit: unitFile && fs.existsSync(unitFile) ? fs.readFileSync(unitFile, 'utf8') : null, oldCatalogs: base.catalogs ?? {}, oldVersion, oldReceipt: { ...receipt }, phase: 'prepared', fence_release: oldVersion, candidate_integrity: r.dist.integrity };
     if (unitFile && tx.oldUnit == null) fail(`service unit is missing: ${unitFile}`);
     atomic(path.join(home, 'update-transaction.json'), JSON.stringify(tx));
     let stopRequested=false, drain, carried;
@@ -638,7 +658,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
         if (tx.phase === 'switched') {
           validateSnapshot(tx);
           const refusal = rollbackRefusal(home, tx);
-          if (refusal) throw keepForward(home, tx, refusal, await serviceStateSentence(probe, home, receipt));
+          if (refusal) throw keepForward(home, tx, refusal, await serviceStateSentence(probe, home, { ...receipt, repo: candidate }, { control, restartIfDown: true }));
         }
         await control(receipt, 'stop');
         if (tx.phase === 'switched') {
@@ -646,7 +666,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
           const refusal = rollbackRefusal(home, tx);
           if (refusal) {
             try { await control(receipt, 'restart'); } catch { /* the state sentence says whether it runs */ }
-            throw keepForward(home, tx, refusal, await serviceStateSentence(probe, home, receipt));
+            throw keepForward(home, tx, refusal, await serviceStateSentence(probe, home, { ...receipt, repo: candidate }));
           }
         }
         // The old release is about to serve again: the fence must name it before it starts.

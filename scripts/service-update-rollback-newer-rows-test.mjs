@@ -44,8 +44,16 @@ function fixture(onCandidateRestart, { onRollbackStop, candidateDown = false } =
   const seams = {
     latestRelease: async () => release,
     installRelease: async (_h, r) => { const c = path.join(home, 'versions', r.version, 'node_modules', '@tnunamak', 'dalan'); fs.mkdirSync(c, { recursive: true }); fs.writeFileSync(path.join(c, 'package.json'), JSON.stringify({ name: '@tnunamak/dalan', version: r.version })); return c; },
-    probeService: async h => { if (candidateDown && fs.realpathSync(path.join(h, 'current')).includes(`${path.sep}0.7.0${path.sep}`)) throw new Error('connection refused'); return { version: JSON.parse(fs.readFileSync(path.join(fs.realpathSync(path.join(h, 'current')), 'package.json'), 'utf8')).version, catalogs }; },
-    probeCandidate: async () => ({ version: '0.7.0', catalogs }),
+    // Like the real self-check: the running release is the selected one, and it must be the release `receipt.repo` names.
+    probeService: async (h, rcpt) => {
+      const selected = fs.realpathSync(path.join(h, 'current'));
+      if (candidateDown && selected.includes(`${path.sep}0.7.0${path.sep}`)) throw new Error('connection refused');
+      const version = JSON.parse(fs.readFileSync(path.join(selected, 'package.json'), 'utf8')).version;
+      const expected = JSON.parse(fs.readFileSync(path.join(rcpt?.repo ?? path.join(h, 'current'), 'package.json'), 'utf8')).version;
+      if (version !== expected) throw new Error('service self-check version does not match selected package');
+      return { version, catalogs };
+    },
+    probeCandidate: async (_h, _r, repo) => ({ version: JSON.parse(fs.readFileSync(path.join(repo, 'package.json'), 'utf8')).version, catalogs }),
     // This fixture's candidate is a bare package with no Store; the rollback guard, not the migration rehearsal, is under test.
     rehearseMigration: async () => null,
     controlService: async (_r, action) => { actions.push(action); if (action === 'stop' && ++stops === 2) onRollbackStop?.(dbFile); if (action === 'restart' && ++restarts === 1) { onCandidateRestart?.(dbFile); throw new Error('candidate restart failed'); } },
@@ -160,3 +168,53 @@ for (const [name, candidateDown, expected, forbidden] of [
     assert.doesNotMatch(message, /was not stopped and still runs/);
   });
 }
+
+test('after a refused rollback the install record names the release that is selected, so the next update works', async () => {
+  const f = fixture(file => { const db = openDb(file); try { db.exec("INSERT INTO assignments VALUES('job-2','h2','2026-12-14T01:00:00Z',NULL)"); } finally { db.close(); } });
+  await assert.rejects(updateService({ home: f.home }, f.seams), /rollback_past_new_commit/);
+  const receipt = JSON.parse(fs.readFileSync(path.join(f.config, 'service-install.json'), 'utf8'));
+  assert.ok(receipt.repo.includes(`${path.sep}0.7.0${path.sep}`), 'receipt.repo names the candidate');
+  assert.equal(receipt.version, '0.7.0');
+  assert.equal(receipt.release_integrity, 'sha512-test');
+  assert.ok(Array.isArray(receipt.managed_entries), 'the unit the switch rewrote is recorded');
+  assert.ok(!fs.existsSync(path.join(f.config, 'service-catalog.json')), 'the candidate catalog record is gone, as after a commit');
+  const next = { name: '@tnunamak/dalan', version: '0.7.1', dist: { integrity: 'sha512-next' } };
+  const result = await updateService({ home: f.home }, { ...f.seams, latestRelease: async () => next });
+  assert.equal(result.outcome, 'updated');
+  assert.equal(result.version, '0.7.1');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(f.config, 'service-install.json'), 'utf8')).version, '0.7.1');
+});
+
+test('recovery at service start moves the install record to the selected release too', async () => {
+  const f = fixture();
+  const snapshot = path.join(f.home, 'update-backup', 'snapshot');
+  fs.mkdirSync(snapshot, { recursive: true });
+  fs.cpSync(path.join(f.home, '.config'), path.join(snapshot, '.config'), { recursive: true });
+  fs.cpSync(path.join(f.home, '.local'), path.join(snapshot, '.local'), { recursive: true });
+  fs.writeFileSync(path.join(snapshot, '.snapshot-complete.json'), JSON.stringify({ complete: true, roots: { '.config': true, '.local': true } }));
+  const candidate = path.join(f.home, 'versions', '0.7.0', 'node_modules', '@tnunamak', 'dalan');
+  fs.mkdirSync(candidate, { recursive: true }); fs.writeFileSync(path.join(candidate, 'package.json'), JSON.stringify({ name: '@tnunamak/dalan', version: '0.7.0' }));
+  const oldReceipt = JSON.parse(fs.readFileSync(path.join(f.config, 'service-install.json'), 'utf8'));
+  fs.unlinkSync(path.join(f.home, 'current')); fs.symlinkSync(path.relative(f.home, candidate), path.join(f.home, 'current'));
+  const unitFile = path.join(f.home, 'units', 'dalan-unit.service');
+  fs.writeFileSync(path.join(f.config, 'service-catalog.json'), JSON.stringify({ version: '0.7.0', catalogs }));
+  fs.writeFileSync(path.join(f.home, 'update-transaction.json'), JSON.stringify({ home: f.home, oldRepo: f.repo, candidate, candidate_integrity: 'sha512-test', snapshot, unitFile, oldUnit: fs.readFileSync(unitFile, 'utf8'), oldCatalogs: catalogs, oldVersion: '0.6.0', oldReceipt, phase: 'switched' }), { mode: 0o600 });
+  const db = openDb(f.dbFile); db.exec("INSERT INTO assignments VALUES('job-2','h2','2026-12-14T01:00:00Z',NULL)"); db.close();
+  assert.equal(recoverService({ home: f.home }).outcome, 'rolled_forward');
+  const receipt = JSON.parse(fs.readFileSync(path.join(f.config, 'service-install.json'), 'utf8'));
+  assert.equal(receipt.repo, candidate);
+  assert.equal(receipt.version, '0.7.0');
+  assert.equal(receipt.release_integrity, 'sha512-test');
+  assert.ok(!fs.existsSync(path.join(f.config, 'service-catalog.json')));
+});
+
+test('a candidate that crashed before the check is started again, and a refusal that cannot restart it says so', async () => {
+  const f = fixture(file => { const db = openDb(file); try { db.exec("INSERT INTO assignments VALUES('job-2','h2','2026-12-14T01:00:00Z',NULL)"); } finally { db.close(); } }, { candidateDown: true });
+  await assert.rejects(updateService({ home: f.home }, { ...f.seams, healthTimeoutMs: 100 }), /not answering/);
+  assert.deepEqual(f.actions, ['stop', 'daemon-reload', 'restart', 'restart'], 'a service that does not answer is started once before the message is written');
+  // The post-stop case: nothing newer before the stop, a claim during it, and the restart of the candidate fails. Both releases are down, and the message says so.
+  const h = fixture(undefined, { onRollbackStop: file => { const db = openDb(file); try { db.exec("INSERT INTO claims VALUES('claim-drain','job-1')"); } finally { db.close(); } } });
+  const base = h.seams.controlService;
+  await assert.rejects(updateService({ home: h.home }, { ...h.seams, healthTimeoutMs: 100, controlService: async (r, action) => { if (h.actions.filter(a => a === 'stop').length >= 2 && action === 'restart') { h.actions.push('restart-failed'); throw new Error('cannot start'); } return base(r, action); }, probeService: async () => { if (h.actions.includes('restart-failed')) throw new Error('connection refused'); return h.seams.probeService(h.home, { repo: fs.realpathSync(path.join(h.home, 'current')) }); } }), /The service is not answering\. Start it again/);
+  assert.equal(path.basename(path.dirname(path.dirname(path.dirname(fs.realpathSync(path.join(h.home, 'current')))))), '0.7.0');
+});
