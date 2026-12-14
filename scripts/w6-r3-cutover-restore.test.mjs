@@ -56,12 +56,40 @@ test('ManagedConfigAndTopologyFailClosed',()=>{
 const backup={ owner:'owner-a',home:'home-a',lineage:'fixture-lineage',schema:'fixture-schema',
   issuerGeneration:1,sequence:7,historyDigest:'fixture-history',sealed:true,ownerKey:true };
 const witness={ ...backup, source:'external-owner-custody',authoritative:true,completeLatestTail:true,oldWriterFenced:true };
+const restoreIntent=Object.freeze({
+  source:'fixture-owner-intent',approved:true,owner:'owner-a',home:'home-a',lineage:'fixture-lineage',
+  schema:'fixture-schema',issuerGeneration:1,sequence:7,historyDigest:'fixture-history',
+});
 test('MissingOrStaleWitnessIsArchiveOnly',()=>{
   for(const w of [undefined,{...witness,source:'candidate-home'},{...witness,sequence:6},
     {...witness,historyDigest:'wrong'},{...witness,completeLatestTail:false},{...witness,oldWriterFenced:false}])
-    assert.deepEqual(assessRestoreFixture(backup,w),{status:'archive-only'},'TrustWitnessFromCandidateHome');
-  assert.deepEqual(assessRestoreFixture({...backup,ownerKey:false},witness),{status:'new-home-required'});
-  assert.deepEqual(assessRestoreFixture(backup,witness),{status:'fixture-held-restore',lineage:backup.lineage,sequence:7});
+    assert.deepEqual(assessRestoreFixture(backup,w,restoreIntent),{status:'archive-only'},'TrustWitnessFromCandidateHome');
+  assert.deepEqual(assessRestoreFixture({...backup,ownerKey:false},witness,restoreIntent),{status:'new-home-required'});
+  assert.deepEqual(assessRestoreFixture(backup,witness,restoreIntent),{status:'fixture-held-restore',lineage:backup.lineage,sequence:7});
+});
+
+
+test('RestoreRequiresAnIndependentApprovedTarget',()=>{
+  for(const intent of [
+    undefined,{...restoreIntent,approved:false},{...restoreIntent,source:'candidate-home'},
+    {...restoreIntent,home:''},{...restoreIntent,issuerGeneration:0},{...restoreIntent,sequence:-1},
+  ]) assert.deepEqual(assessRestoreFixture(backup,witness,intent),refuse,'unapproved target cannot enter held restore');
+  assert.deepEqual(assessRestoreFixture({...backup,ownerKey:false},witness,undefined),refuse,
+    'unapproved target does not reveal owner-key status');
+  assert.deepEqual(assessRestoreFixture(backup,witness,restoreIntent),
+    {status:'fixture-held-restore',lineage:backup.lineage,sequence:backup.sequence});
+});
+
+test('ConsistentForeignOrStaleRestoreCannotRebindTheReviewedTarget',()=>{
+  for(const delta of [
+    {owner:'foreign-fixture-owner'},{home:'other-fixture-home'},{lineage:'other-fixture-lineage'},
+    {schema:'other-fixture-schema'},{issuerGeneration:2},{sequence:6},{historyDigest:'other-fixture-history'},
+  ]) {
+    assert.deepEqual(assessRestoreFixture({...backup,...delta},{...witness,...delta},restoreIntent),
+      {status:'archive-only'},Object.keys(delta)[0]);
+  }
+  assert.deepEqual(assessRestoreFixture({...backup,home:'other-fixture-home',ownerKey:false},
+    {...witness,home:'other-fixture-home'},restoreIntent),{status:'archive-only'});
 });
 
 test('RestoreDoesNotExtendDeadlineOrResurrectRights',()=>{

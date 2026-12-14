@@ -73,13 +73,22 @@ export function createCutoverFixture(old,{enabled=false,journal=createCutoverJou
   });
 }
 
-const restoreFields=['owner','home','lineage','schema','issuerGeneration','sequence','historyDigest'];
-export function assessRestoreFixture(backup,witness){
-  if(backup?.sealed!==true)return refused;
+const restoreLabels=['owner','home','lineage','schema','historyDigest'];
+const restoreFields=[...restoreLabels,'issuerGeneration','sequence'];
+const archive=Object.freeze({status:'archive-only'});
+const approvedRestoreTarget=intent=>intent?.source==='fixture-owner-intent'&&intent.approved===true&&
+  restoreLabels.every(k=>str(intent[k]))&&Number.isSafeInteger(intent.issuerGeneration)&&intent.issuerGeneration>0&&
+  Number.isSafeInteger(intent.sequence)&&intent.sequence>=0;
+
+export function assessRestoreFixture(backup,witness,intent){
+  // The inspected target is a separate fixture input, not evidence derived
+  // from the candidate or witness. Even an exact match only permits held staging.
+  if(backup?.sealed!==true||!approvedRestoreTarget(intent))return refused;
+  if(!restoreFields.every(k=>backup[k]===intent[k]))return archive;
   if(backup.ownerKey!==true)return {status:'new-home-required'};
   if(witness?.source!=='external-owner-custody'||witness.authoritative!==true||
     witness.completeLatestTail!==true||witness.oldWriterFenced!==true||
-    !restoreFields.every(k=>backup[k]!=null&&backup[k]===witness[k]))return {status:'archive-only'};
+    !restoreFields.every(k=>backup[k]===witness[k]))return archive;
   return {status:'fixture-held-restore',lineage:backup.lineage,sequence:backup.sequence};
 }
 
