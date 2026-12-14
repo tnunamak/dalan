@@ -3,6 +3,7 @@ import http from 'node:http';
 import https from 'node:https';
 import dns from 'node:dns/promises';
 import net from 'node:net';
+import tls from 'node:tls';
 import { createHmac } from 'node:crypto';
 
 function publicIp(ip) {
@@ -20,13 +21,30 @@ function publicIp(ip) {
     s.startsWith('feb') || s.startsWith('::ffff:'));
 }
 
+export const WEBHOOK_TRANSPORT_UNSUPPORTED = 'WEBHOOK_TRANSPORT_UNSUPPORTED';
+function unsupported(reason) {
+  return Object.assign(new Error(reason), { code: WEBHOOK_TRANSPORT_UNSUPPORTED });
+}
+
+// Certificate-chain failures occur before the hostname callback.
+const unqualifiedTls = new Set([
+  'ERR_TLS_CERT_ALTNAME_INVALID', 'DEPTH_ZERO_SELF_SIGNED_CERT', 'SELF_SIGNED_CERT_IN_CHAIN',
+  'UNABLE_TO_VERIFY_LEAF_SIGNATURE', 'UNABLE_TO_GET_ISSUER_CERT', 'UNABLE_TO_GET_ISSUER_CERT_LOCALLY',
+  'CERT_HAS_EXPIRED', 'CERT_NOT_YET_VALID',
+]);
+
 async function destination(raw) {
-  const url = new URL(raw);
-  if (url.protocol !== 'https:' && !(readEnv('DALAN_ALLOW_PRIVATE_WEBHOOKS') === '1' && url.protocol === 'http:')) throw new Error('HTTPS required');
-  if (url.username || url.password) throw new Error('URL credentials forbidden');
-  const addresses = net.isIP(url.hostname) ? [{ address: url.hostname }] : await dns.lookup(url.hostname, { all: true });
-  if (!addresses.length || addresses.some(a => !publicIp(a.address))) throw new Error('non-public callback address');
-  return { url, address: addresses[0].address };
+  let url;
+  try { url = new URL(raw); } catch { throw unsupported('invalid callback URL'); }
+  if (url.protocol !== 'https:' && !(readEnv('DALAN_ALLOW_PRIVATE_WEBHOOKS') === '1' && url.protocol === 'http:')) throw unsupported('HTTPS required');
+  if (url.username || url.password) throw unsupported('URL credentials forbidden');
+  const hostname = url.hostname.replace(/^\[|\]$/g, '');
+  const literalFamily = net.isIP(hostname);
+  // TLS SNI is a DNS name, not an IP address; don't claim the required binding for a literal.
+  if (url.protocol === 'https:' && literalFamily) throw unsupported('HTTPS callback requires a DNS hostname');
+  const addresses = literalFamily ? [{ address: hostname }] : await dns.lookup(hostname, { all: true });
+  if (!addresses.length || addresses.some(a => !net.isIP(a.address) || !publicIp(a.address))) throw unsupported('non-public callback address');
+  return { url, hostname, address: addresses[0].address };
 }
 
 export function validSecret(secret) {
@@ -44,7 +62,7 @@ export function signature(secret, id, timestamp, body) {
 // The deadline bounds the whole request, response body included, because delivery drains subscribers one at a time.
 export const WEBHOOK_DEADLINE_MS = 15000;
 
-export async function sendWebhook(rawUrl, secret, id, subId, body, { deadlineMs = WEBHOOK_DEADLINE_MS } = {}) {
+export async function sendWebhook(rawUrl, secret, id, subId, body, { deadlineMs = WEBHOOK_DEADLINE_MS, ca } = {}) {
   // The deadline also covers the DNS lookup, whose hostname the subscriber controls.
   const started = Date.now();
   let lookupTimer;
@@ -61,15 +79,33 @@ export async function sendWebhook(rawUrl, secret, id, subId, body, { deadlineMs 
   };
   return new Promise((resolve, reject) => {
     let deadline;
-    const settle = fn => value => { clearTimeout(deadline); fn(value); };
+    const secure = dest.url.protocol === 'https:';
+    const lib = secure ? https : http;
+    // Never inherit either global agent or its configured environment proxy.
+    const agent = new lib.Agent({ keepAlive: false });
+    let settled=false;
+    const settle = fn => value => {
+      if (settled) return;
+      settled=true; clearTimeout(deadline); fn(value); agent.destroy();
+    };
     resolve = settle(resolve); reject = settle(reject);
-    const lib = dest.url.protocol === 'https:' ? https : http;
     const req = lib.request(dest.url, {
-      method: 'POST', headers, timeout: 10000,
-      lookup: (_host, opts, cb) => opts?.all
-        ? cb(null, [{ address: dest.address, family: net.isIP(dest.address) }])
-        : cb(null, dest.address, net.isIP(dest.address))
+      method: 'POST', headers: { ...headers, host: dest.url.host }, timeout: 10000, agent,
+      ...(secure && { servername: dest.hostname, rejectUnauthorized: true, ca,
+        checkServerIdentity: (_hostname, cert) => tls.checkServerIdentity(dest.hostname, cert)
+          ? unsupported('callback TLS identity does not match the approved origin') : undefined }),
+      lookup: (hostname, opts, cb) => {
+        if (hostname !== dest.hostname) return cb(unsupported('callback connection did not use the approved hostname'));
+        const family = net.isIP(dest.address);
+        if (opts?.all) return cb(null, [{ address: dest.address, family }]);
+        cb(null, dest.address, family);
+      },
     }, res => {
+      // Node's request does not follow redirects. Settle these from the original headers.
+      if (res.statusCode >= 300 && res.statusCode < 400) {
+        resolve({ status: res.statusCode, body: '' });
+        return;
+      }
       const chunks = []; let size = 0;
       res.on('data', c => { size += c.length; if (size <= 8192) chunks.push(c); });
       res.on('end', () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString('utf8') }));
@@ -80,7 +116,8 @@ export async function sendWebhook(rawUrl, secret, id, subId, body, { deadlineMs 
       reject(error);
       req.destroy(error);
     }, Math.max(0, deadlineMs - (Date.now() - started)));
-    req.on('error', reject);
+    req.on('error', error => reject(unqualifiedTls.has(error.code)
+      ? unsupported('callback TLS identity could not be verified') : error));
     req.end(body);
   });
 }

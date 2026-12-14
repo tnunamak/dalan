@@ -4,6 +4,12 @@
 // one such subscriber used to hold the serialized delivery drain and starve every other subscriber.
 import http from 'node:http';
 import dns from 'node:dns/promises';
+import strictAssert from 'node:assert/strict';
+import https from 'node:https';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 process.env.DOT_BRIDGE_ALLOW_PRIVATE_WEBHOOKS='1';
 const {sendWebhook}=await import('../src/webhooks.mjs');
 const assert=(x,m)=>{if(!x)throw new Error(m);};
@@ -45,5 +51,76 @@ try {
   ]);
   assert(stalled.settled==='rejected'&&stalled.e.message==='timeout','stalled DNS lookup must reach the deadline');
  } finally {dns.lookup=lookup;}
+ // Every transport proof stays on loopback; the production resolver is never called for these names.
+ const dir=mkdtempSync(join(tmpdir(),'dalan-webhook-tls-'));
+ const keyPath=join(dir,'key.pem'), certPath=join(dir,'cert.pem');
+ const goodName='approved.example.test', wrongName='different.example.test';
+ const previousLookup=dns.lookup;
+ const previousEnv=Object.fromEntries(['HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','NO_PROXY','http_proxy','https_proxy','all_proxy','no_proxy','DALAN_ALLOW_PRIVATE_WEBHOOKS','DOT_BRIDGE_ALLOW_PRIVATE_WEBHOOKS'].map(k=>[k,process.env[k]]));
+ const seen=[];
+ let redirectServer, tlsServer, restoreProxy;
+ try {
+  let targetHits=0;
+  redirectServer=track(http.createServer((req,res)=>{
+   req.resume();
+   if(req.url==='/redirect') {
+    res.writeHead(307,{location:'/unexpected-target'}); res.end();
+   } else { targetHits++; res.writeHead(200); res.end(); }
+  }));
+  const redirectPort=await listen(redirectServer);
+  const redirect=await sendWebhook('http://127.0.0.1:'+redirectPort+'/redirect',secret,'msg_redirect','sub_1','{}');
+  strictAssert.equal(redirect.status,307);
+  strictAssert.equal(targetHits,0,'a redirect must not trigger another request');
+  console.log('PASS 307 returns the original status without redirecting');
+
+  execFileSync('openssl',['req','-config','/dev/null','-x509','-newkey','ec','-pkeyopt','ec_paramgen_curve:P-256','-nodes',
+   '-days','2','-subj','/CN='+goodName,'-addext','subjectAltName=DNS:'+goodName,'-keyout',keyPath,'-out',certPath],{stdio:'pipe'});
+  const cert=readFileSync(certPath);
+  tlsServer=track(https.createServer({key:readFileSync(keyPath),cert},(req,res)=>{
+   seen.push({host:req.headers.host,sni:req.socket.servername,local:req.socket.localAddress});
+   req.resume(); res.writeHead(200); res.end('{}');
+  }));
+  const tlsPort=await listen(tlsServer);
+  const lookupNames=[];
+  dns.lookup=async (hostname,options)=>{
+   strictAssert.ok([goodName,wrongName].includes(hostname),'only the approved fixture names may be resolved');
+   strictAssert.deepEqual(options,{all:true});
+   lookupNames.push(hostname);
+   return [{address:'127.0.0.1',family:4}];
+  };
+  const call=(name,id)=>sendWebhook('https://'+name+':'+tlsPort+'/hook',secret,id,'sub_1','{}',{ca:cert,deadlineMs:1800});
+  strictAssert.equal((await call(goodName,'msg_tls')).status,200);
+  strictAssert.deepEqual(lookupNames,[goodName],'the socket must not resolve the destination again');
+  strictAssert.deepEqual(seen,[{host:goodName+':'+tlsPort,sni:goodName,local:'127.0.0.1'}]);
+  await strictAssert.rejects(call(wrongName,'msg_wrong_tls'),{code:'WEBHOOK_TRANSPORT_UNSUPPORTED'});
+  strictAssert.equal(seen.length,1,'TLS identity failure prevents the HTTP request');
+  console.log('PASS vetted address is used once, Host and SNI are bound, wrong TLS identity is refused');
+
+  for(const k of ['http_proxy','https_proxy','all_proxy','no_proxy']) delete process.env[k];
+  for(const k of ['HTTP_PROXY','HTTPS_PROXY','ALL_PROXY']) process.env[k]='http://127.0.0.1:1';
+  process.env.NO_PROXY='';
+  // On Node releases with the built-in feature, actively enable it for the global agents:
+  // setting the variables alone would not prove isolation from a configured global proxy.
+  if(typeof http.setGlobalProxyFromEnv==='function') restoreProxy=http.setGlobalProxyFromEnv();
+  strictAssert.equal((await call(goodName,'msg_proxy')).status,200);
+  strictAssert.equal(seen.length,2);
+  strictAssert.deepEqual(lookupNames,[goodName,wrongName,goodName]);
+  console.log('PASS dead proxy settings do not change the direct route');
+
+  delete process.env.DALAN_ALLOW_PRIVATE_WEBHOOKS;
+  delete process.env.DOT_BRIDGE_ALLOW_PRIVATE_WEBHOOKS;
+  await strictAssert.rejects(call(goodName,'msg_unsupported'),{code:'WEBHOOK_TRANSPORT_UNSUPPORTED'});
+  strictAssert.equal(seen.length,2,'a rejected egress decision cannot start delivery');
+  console.log('PASS an unapproved transport is typed unsupported and sends nothing');
+ } finally {
+  restoreProxy?.();
+  dns.lookup=previousLookup;
+  for(const [k,v] of Object.entries(previousEnv)) {
+   if(v===undefined) delete process.env[k]; else process.env[k]=v;
+  }
+  redirectServer?.close();
+  tlsServer?.close();
+  rmSync(dir,{force:true,recursive:true});
+ }
  console.log('PASS sendWebhook enforces a total deadline');
 } finally { for(const s of sockets) s.destroy(); trickle.close(); normal.close(); aborted.close(); }
