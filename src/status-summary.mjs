@@ -5,6 +5,7 @@ import path from 'node:path';
 import { docsUrl } from './docs-url.mjs';
 import { terminalSafeLine } from './terminal-safe.mjs';
 import { trustLines } from './service-trust.mjs';
+import { callerRouteLines } from './caller-route-status.mjs';
 
 const CONNECT_URL = docsUrl('README.md', 'connect-your-own-worker');
 
@@ -77,6 +78,7 @@ export function formatStatusSummary(status, { home, url = null, trial = false, n
     lines.push(`Worker ${terminalSafeLine(name)} destination declarations (not verified): ${details.join(' · ')}`);
   }
   for(const route of status?.routes??[]) lines.push(routeLine(route));
+  if(status?.caller_routes!==undefined) lines.push(...callerRouteLines(status.caller_routes));
   if(status?.owner_attention) lines.push(ownerAttentionLine(status.owner_attention));
   if(typeof status?.requester_allowance==='string') lines.push(`Requester allowance: ${terminalSafeLine(status.requester_allowance)}`);
   for (const [name, offer] of Object.entries(status?.worker_pull_offers ?? {})) {

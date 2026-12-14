@@ -208,7 +208,9 @@ test('plain status prints the summary; --json keeps the full status document', a
     assert.match(installed.stdout, /^Next: .*; list your jobs: dalan inbox --all$/m);
     const json = await run(['status', '--json'], fresh('status-real'), { DALAN_HOME: home });
     assert.equal(json.code, 0, json.stderr);
-    const { wake, ...statusDoc } = JSON.parse(json.stdout);
+    const { wake, caller_routes: callerRoutes, ...statusDoc } = JSON.parse(json.stdout);
+    assert.equal(callerRoutes.find(r => r.route_id === 'codex-lane').qualified, false);
+    assert.match(plain.stdout, /^Codex lane requester: unqualified — Unqualified/m);
     assert.equal(typeof wake?.enabled, 'boolean');
     assert.deepEqual(statusDoc, { ...sampleStatus, trust: { isolation: 'same_uid_operator_trusted', operation: 'owner_operated', origin_assurance: 'none', recorded: false } });
     assert.match(plain.stdout, /^Origin: no remote origin recorded$/m);
