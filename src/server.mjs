@@ -22,7 +22,8 @@ import { createBridgeTelemetry } from './bridge-telemetry.mjs';
 import { defaultPath,workspaceRoot,rootWarnings } from './paths.mjs';
 import { readEnv } from './env.mjs';
 import http from 'node:http';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { createWakeGate, inspectClaudeSession } from './wake.mjs';
 import { createBuiltinHttpServer } from './builtin-http.mjs';
 import { createProtocolOwnerWaiters } from './protocol-owner-waiters.mjs';
 import {createProtocolServices} from './protocol-services.mjs';
@@ -1105,7 +1106,14 @@ store.onSessionLost=(requestId,receiptId)=>{
     cleanupFinishedWorkspace(requestId);
   } catch(error) { log({kind:'session_lost_followup_failed',request_id:requestId,reason:error.message}); }
 };
-const destinations=createDestinations({store,ackLedger,notify:notifyAttachedWaiter,log,crashAt,exit:code=>process.exit(code)});
+// Wake on result: a finished job resumes the Claude Code session that asked for it, once its process has exited. The runner is
+// `dalan resume-run`; the owner's switch and caps live in wake.json and are read on every check, so no restart is needed.
+const resumeRunner=fileURLToPath(new URL('../bin/dalan.mjs',import.meta.url));
+const destinations=createDestinations({store,ackLedger,notify:notifyAttachedWaiter,log,crashAt,exit:code=>process.exit(code),
+  resumeBridgeHome:dataDir,
+  resumeCommands:{claude:[process.execPath,resumeRunner,'resume-run','claude','{session_id}','{effect_id}','{prompt}']},
+  inspectResumeSession:async({harness,sessionId,bridgeHome})=>harness==='claude'?{harness,sessionId,bridgeHome,...inspectClaudeSession({dataDir,sessionId})}:null,
+  wakeGate:createWakeGate({dataDir,configDir,get:id=>store.get(id)})});
 // Each worker notification has one durable delivery owner. Extra HTTP waits
 // observe the same terminal row without competing to settle that delivery.
 const terminalWaiters=new Map();
@@ -2542,7 +2550,8 @@ const adminServer=http.createServer(async(req,res)=>{
       if(body.subagent_id!==undefined&&Object.hasOwn(body.assignment,'protocol')) throw ownerAccessError('subagent_unavailable');
       const subagentGrant=store.checkSubagentSubmission(body.assignment.request_id,owner,subagentOptions,
         [follows?.prior_id,revises?.prior_id,supersedes?.target_id]);
-      const privateOwnerProse=delivery.mode==='none'&&subagentGrant!==null&&req.headers['x-owner-capability']===owner;
+      const quietRoute=delivery.mode==='none'||delivery.mode==='resume'; // a wake only reaches the owner's own session
+      const privateOwnerProse=quietRoute&&subagentGrant!==null&&req.headers['x-owner-capability']===owner;
       requireSupportedAssignmentVersion(body.assignment);
       let payload=renderAssignment(body.assignment);
       if(!payload||!payload.brief||!Array.isArray(payload.inputs)||typeof payload.expected_output!=='string'||typeof payload.execution_scope!=='string') {
@@ -2558,7 +2567,7 @@ const adminServer=http.createServer(async(req,res)=>{
       const explicitExecution=body.execution===undefined?null:parseExecution(body.execution);
       const requiredCapabilities=parseRequiredCapabilities(body.required_capabilities);
       const jobExecution=explicitExecution??workers.defaultExecution;
-      const quietOffer=delivery.mode==='none'&&body.review!==true&&body.allow_main!==true&&body.sensitive_scope_override===undefined;
+      const quietOffer=quietRoute&&body.review!==true&&body.allow_main!==true&&body.sensitive_scope_override===undefined;
       // Implementation work that names no worker goes only to workers the owner marked auto_implementation.
       const autoImplementation=quietOffer&&payload.execution_scope==='implementation';
       const autoAllowed=quietOffer&&(payload.execution_scope==='read-only'&&jobExecution==='none'||autoImplementation);
