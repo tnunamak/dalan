@@ -49,6 +49,7 @@ import {migrateLentSnapshotRetention} from './lent-snapshot.mjs';
 import {migrateProtocolOwnerWaiters,materializeProtocolWaiters} from './protocol-owner-waiters.mjs';
 import {bindW2Return,migrateW2ReturnJournal,readW2Admission,readW2Archive,readW2Return,recordW2Lifecycle,w2ReturnIntent} from './w2-return-journal.mjs';
 import {createW2InboxPositions,migrateW2InboxPositions} from './w2-inbox-question.mjs';
+import {ownerInboxStream} from './w2-owner-inbox-stream.mjs';
 import {migrateW2OwnerPolicy} from './w2-owner-policy.mjs';
 import {migrateW2Installation} from './w2-installation.mjs';
 import {createW2Effects,migrateW2Effects} from './w2-effects.mjs';
@@ -2411,6 +2412,10 @@ export class Store {
       throw new Error('w2_inbox_invalid_options');
     return positions.read(scope,options);
   }
+
+  // Operator-authenticated callers only: the bridge-wide owner inbox stream and its one server-stored position.
+  readOwnerInboxPage(options={}) { return ownerInboxStream(this).read(options); }
+  acknowledgeOwnerInboxPage(receipt) { return ownerInboxStream(this).acknowledge(receipt); }
 
   acknowledgeW2InboxPage(id,ownerToken,binding,receipt) {
     return this.inTransaction(()=>{

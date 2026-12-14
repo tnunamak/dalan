@@ -739,6 +739,11 @@ function cancelOwner(req,requestId) {
     throw e;
   }
 }
+function ownerStateRow(requestId) {
+  const row=store.db.prepare('SELECT status,target_worker FROM assignments WHERE request_id=?').get(requestId)??(store.pullQueue.row(requestId)?store.get(requestId):null);
+  const blockers=store.db.prepare('SELECT note FROM progress WHERE request_id=? ORDER BY id').all(requestId).map(p=>p.note).filter(note=>/^\s*(?:BLOCKED:|QUESTION:)/im.test(note));
+  return {request_id:requestId,status:row.status,worker_break:!!activeBreakWait({...row,request_id:requestId}),blocker_count:blockers.length,last_blocker:blockers.at(-1)??null,inbox:store.ownerInbox(requestId)};
+}
 function adminOperator(req) { authorize(req.headers['x-operator-key'],operatorKey,'operator key'); }
 const questionPurpose=value=>{
   if(value===undefined) return 'clarification';
@@ -3062,6 +3067,19 @@ const adminServer=http.createServer(async(req,res)=>{
       if(heldView(store.db,requestId)) return await waitHeld(req,res,requestId,seconds*1000,url.searchParams.get('peek')!=='1');
       return await attachWaiter(req,res,requestId,seconds*1000,url.searchParams.get('peek')!=='1');
     }
+    // The owner's inbox stream: the bridge keeps one position; a read returns the next page and the states of its jobs.
+    // Reading acknowledges nothing and consumes nothing. The operator key is the one-owner bridge's owner proof.
+    if(url.pathname==='/owner-inbox'&&req.method==='GET') {
+      adminOperator(req); res.setHeader('Cache-Control','no-store');
+      const limit=url.searchParams.get('limit');
+      const page=store.readOwnerInboxPage(limit===null?{}:{limit:Number(limit)});
+      const ids=[...new Set(page.events.map(e=>e.requestId))];
+      return json(res,200,{page,states:ids.map(ownerStateRow)});
+    }
+    if(url.pathname==='/owner-inbox/ack'&&req.method==='POST') {
+      adminOperator(req);
+      return json(res,200,store.acknowledgeOwnerInboxPage(body.receipt));
+    }
     // `dalan inbox --mark-read`: record the owner read (the same marker as /get) for each owned request, returning no results.
     if(url.pathname==='/owner-mark-read'&&req.method==='POST') {
       if(!Array.isArray(body.items)||body.items.length>500) throw new Error('items must be an array of at most 500');
@@ -3084,9 +3102,7 @@ const adminServer=http.createServer(async(req,res)=>{
       const states=body.items.map(item=>{
         const requestId=id(item?.id);
         try { store.owner(requestId,item.capability); } catch { return {request_id:requestId,error:'not_owned'}; }
-        const row=store.db.prepare('SELECT status,target_worker FROM assignments WHERE request_id=?').get(requestId)??(store.pullQueue.row(requestId)?store.get(requestId):null);
-        const blockers=store.db.prepare('SELECT note FROM progress WHERE request_id=? ORDER BY id').all(requestId).map(p=>p.note).filter(note=>/^\s*(?:BLOCKED:|QUESTION:)/im.test(note));
-        return {request_id:requestId,status:row.status,worker_break:!!activeBreakWait({...row,request_id:requestId}),blocker_count:blockers.length,last_blocker:blockers.at(-1)??null,inbox:store.ownerInbox(requestId)};
+        return ownerStateRow(requestId);
       });
       // Only evidence holds refill: a pause or an owner-confirmed break. throttled stays false for older readers.
       const paused=store.paused(), dotBreak=!!store.holdingBreak();

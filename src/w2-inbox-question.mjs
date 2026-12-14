@@ -42,18 +42,22 @@ export function createW2InboxPositions({db,authorize,readRows}) {
     let seq=start;
     for(const item of all) {
       if(!NAT(item?.sequence)||item.sequence<=seq||!key(item.kind)||!key(item.eventId)||
-        (item.visible!==undefined&&typeof item.visible!=='boolean'))
+        (item.visible!==undefined&&typeof item.visible!=='boolean')||(item.gap!==undefined&&(!key(item.gap)||item.visible!==false))||
+        (item.requestId!==undefined&&typeof item.requestId!=='string'))
         throw new Error('w2_inbox_bad_source');
       seq=item.sequence;
     }
     const rows=all.slice(0,limit), through=rows.at(-1)?.sequence??start;
     const witness=createHash('sha256').update(JSON.stringify([fields,start,limit,
-      rows.map(({sequence,kind,eventId,visible})=>[sequence,kind,eventId,visible!==false])])).digest('hex');
+      rows.map(({sequence,kind,eventId,visible,gap})=>[sequence,kind,eventId,visible!==false,...(gap?[gap]:[])])])).digest('hex');
     // An event the owner feed cannot project is passed over, never delivered; the page says why.
     // The reason is recomputed from the retained source row, so it survives a restart with that row.
+    // A typed gap is never skipped silently either: it is listed beside the events with its own reason.
+    const gaps=rows.filter(r=>r.gap).map(({sequence,eventId,gap,requestId})=>({sequence,eventId,reason:gap,...(requestId?{requestId}:{})}));
     return {position:start,through,limit,witness,hasMore:all.length>limit,
-      skipped:rows.filter(r=>r.visible===false).map(({sequence})=>({sequence,reason:'w2_inbox_unprojectable_event'})),
-      events:rows.filter(r=>r.visible!==false&&(fields[3]==='*'||r.kind===fields[3])).map(({sequence,kind,eventId})=>({sequence,kind,eventId}))};
+      skipped:rows.filter(r=>r.visible===false&&!r.gap).map(({sequence})=>({sequence,reason:'w2_inbox_unprojectable_event'})),
+      events:rows.filter(r=>r.visible!==false&&(fields[3]==='*'||r.kind===fields[3])).map(({sequence,kind,eventId,requestId})=>({sequence,kind,eventId,...(requestId?{requestId}:{})})),
+      ...(gaps.length?{gaps}:{})};
   }
   return {
     read(scope,{limit=MAX_PAGE}={}) {

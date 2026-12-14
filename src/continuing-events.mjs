@@ -82,4 +82,7 @@ export function readContinuingW2Rows(db,id,{after,limit}) {
     });
 }
 
+/** The projected kind of one stored row (unmapped raw kinds pass through; callers test membership). */
+export const continuingKindOf=(row,id)=>mapped(row,id).kind;
+
 export const isContinuingEventKind=kind=>eventKinds.includes(kind);
