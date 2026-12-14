@@ -253,7 +253,9 @@ try {
   const resumed=adapter.prompt(sessionId,'Continue where you left off.');
   await until(()=>adapter.rawText('agent_message_chunk').includes(`Work ${target}: re-attached.`),'resumed queued work',()=>adapter.stderr());
   const resumedLine=adapter.rawText('agent_message_chunk').split('\n').find(v=>v.startsWith(`Work ${target}: re-attached.`));
-  assert.ok(resumedLine.includes('3 jobs ahead'),`resume kept stale queue admission: ${resumedLine}`);
+  // v3 W1.1 (line 104): the job is now background (class L) behind three ordinary jobs. One grant already moved this
+  // domain's H,H,H,L pointer to its second slot, so the chooser serves two ordinary jobs and then this one.
+  assert.ok(resumedLine.includes('2 jobs ahead'),`resume kept stale queue admission: ${resumedLine}`);
   adapter.kill('SIGKILL');
   await adapter.exited;
   await resumed.catch(()=>{});

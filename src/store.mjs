@@ -1948,26 +1948,42 @@ export class Store {
     return {...admission,start:this.workers.legacy?'now':'queued',ahead:{count:0,oldest_age_ms:null},reserved_until:reservation.expires_at};
   }
   // Reuse the worker's list tuple. A prospective row is unskipped and comes last among rows at its timestamp.
-  admissionAnswer(worker,kind,priority,{excludeIds=[],createdBefore=null,callerWaiting=false}={}) {
+  admissionAnswer(worker,kind,priority,{excludeIds=[],createdBefore=null,callerWaiting=false,execution=null,requiredCapabilities=null}={}) {
     const now=this.nowMs(), at=iso(now), [first=null,second=null]=excludeIds;
     const anchor=first===null?null:this.db.prepare(
-      `SELECT priority,caller_waiting,skipped_at,created_at,${this.orderStamp('assignments')??'created_at'} queue_stamp,CAST(rowid AS TEXT) queue_rowid FROM assignments WHERE request_id=? AND target_worker=?`
+      `SELECT request_id,priority,caller_waiting,skipped_at,created_at,execution,required_capabilities,service_sequence,${this.orderStamp('assignments')??'created_at'} queue_stamp,CAST(rowid AS TEXT) queue_rowid FROM assignments WHERE request_id=? AND target_worker=?`
     ).get(first,worker);
     const rankPriority=(anchor?.priority??priority)==='background'?2:(anchor?anchor.caller_waiting===1:callerWaiting)?0:1;
     const rankSkipped=this.workers.legacy&&anchor?.skipped_at!=null?1:0;
     const rankCreated=anchor?.queue_stamp??createdBefore??at;
     const rankRow=anchor?.queue_rowid??'9223372036854775807';
-    const aheadRows=this.db.prepare(`SELECT request_id,created_at,
-      EXISTS(SELECT 1 FROM destination_blocks b WHERE b.request_id=assignments.request_id) blocked FROM assignments
+    // W1.1 (Amendment 6 W1-10): inside the job's fairness domain the chooser grants by service sequence and the
+    // H,H,H,L ring, so a job ahead there is one the chooser serves first; caller_waiting orders nothing. Jobs of
+    // other domains, and protocol and pull-queue jobs, keep their list position.
+    const subject=anchor??{request_id:'\uffff',priority,target_worker:worker,execution:execution??this.workers.defaultExecution??'host',
+      required_capabilities:requiredCapabilities,service_sequence:Number.MAX_SAFE_INTEGER};
+    const domainKey=w1Domain({...subject,target_worker:worker}).key;
+    const queuedRows=this.db.prepare(`SELECT request_id,created_at,priority,target_worker,execution,required_capabilities,service_sequence,
+      EXISTS(SELECT 1 FROM destination_blocks b WHERE b.request_id=assignments.request_id) blocked,
+      (${listOrder(this.workers.legacy,this.orderStamp('assignments'))}) < (?, ?, ?, CAST(? AS INTEGER)) list_ahead FROM assignments
       WHERE status='queued' AND target_worker=? AND request_id IS NOT ? AND request_id IS NOT ? AND ${live(now)}
       AND ${claimable('assignments')}
-      AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=assignments.request_id)
-      AND (${listOrder(this.workers.legacy,this.orderStamp('assignments'))}) < (?, ?, ?, CAST(? AS INTEGER))`)
-      .all(worker,first,second,rankPriority,rankSkipped,rankCreated,rankRow);
+      AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=assignments.request_id)`)
+      .all(rankPriority,rankSkipped,rankCreated,rankRow,worker,first,second);
     const blocked=this.destinationBlockRecheck();
+    const aheadRows=[], sameDomain=[];
+    for(const row of queuedRows) {
+      if(row.blocked&&blocked(row.request_id)) continue;
+      if(this.w1Chooses(row)&&w1Domain(row).key===domainKey) sameDomain.push(row);
+      else if(row.list_ahead) aheadRows.push(row);
+    }
+    const reservedId=this.admissionReservation(worker)?.request_id??null;
+    for(const {row} of w1ServiceOrder([...sameDomain,subject],this.w1Pointer(domainKey),reservedId)) {
+      if(row===subject) break;
+      aheadRows.push(row);
+    }
     let count=0, oldest=null;
     for(const row of aheadRows) {
-      if(row.blocked&&blocked(row.request_id)) continue;
       count++;
       if(oldest===null||row.created_at<oldest) oldest=row.created_at;
     }

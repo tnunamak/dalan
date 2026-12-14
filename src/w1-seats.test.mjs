@@ -1,4 +1,4 @@
-// W1-02 seat binding and W1-03 route reservation width (v3 line 104; Amendment 6 W1-03, route-width record). A batch claim is one poll: it
+// W1-02 seat binding, W1-03 route reservation width and the chooser-order admission estimate (v3 line 104; Amendment 6 W1-03, route-width record). A batch claim is one poll: it
 // is the path the worker `claim` tool with `next` takes (src/server.mjs -> Store.claimBatch), and list_pending's claim
 // advice reads the same width (src/server.mjs batchRoom -> Store.reservationWidth). The owner record is written through
 // the admin socket (`dalan pool set-width` -> POST /pool op set_width -> Store.setRouteWidth).
@@ -86,4 +86,18 @@ test('a seat is bound to its pool, credential and lane: another worker is refuse
   assert.ok(seat.lane_key, 'the seat records its lane');
   for (const sql of ["UPDATE claims SET worker='muse' WHERE request_id='job-1'", "UPDATE claims SET lane_key='elsewhere' WHERE request_id='job-1'"])
     assert.throws(() => f.store.db.exec(sql), /immutable|lane key|constraint|ABORT|recorded/i, sql);
+});
+
+// Chooser gap: the queue-position estimate a requester sees (submit admission, routing rank) counts the jobs the
+// chooser grants first, not the old list order (src/store.mjs admissionAnswer).
+test('the admission estimate counts the jobs the chooser serves first', t => {
+  const f = fixture(t);
+  const ahead = opts => f.store.admissionAnswer(worker, 'review', opts.priority ?? 'normal', opts).ahead.count;
+  // Eight ordinary jobs are queued. A waiting caller's new job still goes behind them all (W1-10).
+  assert.equal(ahead({ callerWaiting: true }), 8);
+  assert.equal(ahead({}), 8);
+  // A new background job is the fourth grant of the H,H,H,L ring, not the ninth.
+  assert.equal(ahead({ priority: 'background' }), 3);
+  // A queued job counts only the jobs before it in service order.
+  assert.equal(ahead({ excludeIds: ['job-3'] }), 2);
 });
