@@ -53,7 +53,7 @@ import {migrateRequesterAllowance} from './requester-allowance.mjs';
 import {migrateScopeConfirmations,consumeConfirmation,repoConfirmed} from './scope-confirmation.mjs';
 import {migrateLentSnapshotRetention} from './lent-snapshot.mjs';
 import {migrateProtocolOwnerWaiters,materializeProtocolWaiters} from './protocol-owner-waiters.mjs';
-import {bindW2Return,defaultW2Horizon,migrateW2ReturnJournal,readW2Admission,readW2Archive,readW2Return,recordW2Lifecycle,appendW2ExpiryNotices,w2ReturnIntent,w2ReturnRecord,W2_DEFAULT_RETURN_MODE,W2_RETURN_MODES} from './w2-return-journal.mjs';
+import {verificationOpen,bindW2Return,defaultW2Horizon,migrateW2ReturnJournal,readW2Admission,readW2Archive,readW2Return,recordW2Lifecycle,appendW2ExpiryNotices,w2ReturnIntent,w2ReturnRecord,W2_DEFAULT_RETURN_MODE,W2_RETURN_MODES} from './w2-return-journal.mjs';
 import {createW2InboxPositions,migrateW2InboxPositions} from './w2-inbox-question.mjs';
 import {ownerInboxStream} from './w2-owner-inbox-stream.mjs';
 import {migrateW2OwnerPolicy} from './w2-owner-policy.mjs';
@@ -6673,7 +6673,7 @@ export class Store {
   // The caller must release it on socket close; only a completed response settles it.
   // A finished job whose same-leg owner check is still running has no terminal result yet (v3 Amendment 3 item 4).
   verificationSettling(requestId) {
-    return !!this.db.prepare("SELECT 1 FROM delegated_result_obligations WHERE request_id=? AND kind='verification' AND state='open' LIMIT 1").get(requestId);
+    return verificationOpen(this.db,requestId);
   }
   deliveryKind(requestId, t3Kind) { return this.db.prepare('SELECT delivery FROM assignments WHERE request_id=?').get(requestId).delivery==='none'?'wait':t3Kind; }
   deliveryCursor(requestId) { return this.db.prepare('SELECT COALESCE(max(rowid),0) cursor FROM notifications WHERE request_id=?').get(requestId).cursor; }

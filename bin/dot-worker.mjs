@@ -558,15 +558,15 @@ const inboxStreamPageCap=50;
 // Reads the owner inbox stream from its server-stored position without acknowledging it. A bridge that predates the
 // stream, or a missing operator key, leaves the receipt-based inbox as the only source and says so.
 async function readOwnerInboxStream() {
-  const out={pages:[],states:[],gaps:[]};
+  const out={pages:[],states:[],gaps:[],held:[]};
   try {
     const headers={'x-operator-key':operator()};
     for(let i=0;i<inboxStreamPageCap;i++) {
       const got=await request('/owner-inbox','GET',null,headers);
       const page=got.page;
-      if(page.events.length||page.gaps?.length||!page.hasMore) {
+      if(page.events.length||page.gaps?.length||page.held?.length||!page.hasMore) {
         // Shown page: acknowledged only after the listing is built, so a crash before display loses nothing.
-        out.pages.push(page); out.states.push(...got.states); out.gaps.push(...(page.gaps??[])); out.more=page.hasMore;
+        out.pages.push(page); out.states.push(...got.states); out.gaps.push(...(page.gaps??[])); out.held.push(...(page.held??[])); out.more=page.hasMore;
         break;
       }
       // Rows the audience filter hides: advance the stored position over them, nobody has anything to read there.
@@ -624,7 +624,7 @@ async function inbox() {
     if(read.partial_read) process.exitCode=1;
     // The bridge's own inbox stream answers "what have I not read" for the whole owner, so a lost receipt file loses
     // nothing. A producer-scoped view shows only part of the owner's stream and so neither reads nor acknowledges it.
-    const stream=scopeAll?await readOwnerInboxStream():{pages:[],states:[],gaps:[]};
+    const stream=scopeAll?await readOwnerInboxStream():{pages:[],states:[],gaps:[],held:[]};
     const have=new Set(read.states.map(x=>x.request_id));
     const states=[...read.states,...stream.states.filter(x=>!have.has(x.request_id))];
     const box=buildInbox(states,scopeAll?'all':producer,{cutoff});
@@ -632,7 +632,7 @@ async function inbox() {
     try { claimNotices(noticeDir,box.items); } catch {}
     // The position acknowledges that this page was shown, nothing more; a result is consumed only by reading it.
     await acknowledgeOwnerInboxStream(stream);
-    return {...box,...(read.partial_read?{partial_read:read.partial_read}:{}),...(stream.gaps.length?{inbox_gaps:stream.gaps}:{}),...(stream.more?{inbox_more:true}:{}),...(stream.error?{inbox_stream_error:stream.error}:{})};
+    return {...box,...(read.partial_read?{partial_read:read.partial_read}:{}),...(stream.gaps.length?{inbox_gaps:stream.gaps}:{}),...(stream.held.length?{inbox_held:stream.held}:{}),...(stream.more?{inbox_more:true}:{}),...(stream.error?{inbox_stream_error:stream.error}:{})};
   }
   const read=await ownerStates(receiptsInScope,legacy);
   if(legacy.on) throw new Error('this bridge predates dalan inbox; update and restart it');

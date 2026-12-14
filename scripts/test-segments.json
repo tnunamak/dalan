@@ -710,5 +710,6 @@
   "node --test scripts/w6a-requester-default-authority.test.mjs",
   "node scripts/w1-pool-test.mjs",
   "node --test scripts/publication-route-record.test.mjs",
-  "node scripts/w6a-boot-revoked-test.mjs"
+  "node scripts/w6a-boot-revoked-test.mjs",
+  "node --test scripts/w2-verification-gate-test.mjs"
 ]

@@ -43,21 +43,27 @@ export function createW2InboxPositions({db,authorize,readRows}) {
     for(const item of all) {
       if(!NAT(item?.sequence)||item.sequence<=seq||!key(item.kind)||!key(item.eventId)||
         (item.visible!==undefined&&typeof item.visible!=='boolean')||(item.gap!==undefined&&(!key(item.gap)||item.visible!==false))||
-        (item.requestId!==undefined&&typeof item.requestId!=='string'))
+        (item.requestId!==undefined&&typeof item.requestId!=='string')||
+        (item.held!==undefined&&(!key(item.held)||item.visible!==false||item.gap!==undefined)))
         throw new Error('w2_inbox_bad_source');
       seq=item.sequence;
     }
-    const rows=all.slice(0,limit), through=rows.at(-1)?.sequence??start;
+    // A held event ends the page just before it: the position can never pass it, and its entry is part of the witness,
+    // so an acknowledgement cannot skip it. Once its hold clears, the next read shows the event in order.
+    const heldAt=all.slice(0,limit).findIndex(r=>r.held), held=heldAt<0?null:all[heldAt];
+    const rows=all.slice(0,heldAt<0?limit:heldAt), through=rows.at(-1)?.sequence??start;
     const witness=createHash('sha256').update(JSON.stringify([fields,start,limit,
-      rows.map(({sequence,kind,eventId,visible,gap})=>[sequence,kind,eventId,visible!==false,...(gap?[gap]:[])])])).digest('hex');
+      rows.map(({sequence,kind,eventId,visible,gap})=>[sequence,kind,eventId,visible!==false,...(gap?[gap]:[])]),
+      ...(held?[['held',held.sequence,held.eventId,held.held]]:[])])).digest('hex');
     // An event the owner feed cannot project is passed over, never delivered; the page says why.
     // The reason is recomputed from the retained source row, so it survives a restart with that row.
     // A typed gap is never skipped silently either: it is listed beside the events with its own reason.
     const gaps=rows.filter(r=>r.gap).map(({sequence,eventId,gap,requestId})=>({sequence,eventId,reason:gap,...(requestId?{requestId}:{})}));
-    return {position:start,through,limit,witness,hasMore:all.length>limit,
+    return {position:start,through,limit,witness,hasMore:all.length>limit||held!==null,
       skipped:rows.filter(r=>r.visible===false&&!r.gap).map(({sequence})=>({sequence,reason:'w2_inbox_unprojectable_event'})),
       events:rows.filter(r=>r.visible!==false&&(fields[3]==='*'||r.kind===fields[3])).map(({sequence,kind,eventId,requestId})=>({sequence,kind,eventId,...(requestId?{requestId}:{})})),
-      ...(gaps.length?{gaps}:{})};
+      ...(gaps.length?{gaps}:{}),
+      ...(held?{held:[{request_id:held.requestId,reason:held.held}]}:{})};
   }
   return {
     read(scope,{limit=MAX_PAGE}={}) {

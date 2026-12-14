@@ -16,6 +16,9 @@ export const OWNER_INBOX_PAGE_LIMIT=64;
 const STREAM=`w2-owner-inbox-v1:g${OWNER_INBOX_SCOPE_GENERATION}`;
 const INBOX_KINDS=['completed','cancelled','blocked','question_open'];
 
+/** A job whose owner check is still open is held, not shown and not passed (v3 Amendment 3 item 4). */
+export const OWNER_INBOX_HELD='verification_pending';
+
 /** Typed gap reasons: an item the owner may need that cannot be shown. Never skipped silently, never invented. */
 export const OWNER_INBOX_GAPS=Object.freeze(['malformed_event','job_expired','state_unreadable','terminal_journal_missing','terminal_journal_conflict']);
 
@@ -25,6 +28,8 @@ function classify(store,row) {
   const kind=continuingKindOf(row,id);
   if(!INBOX_KINDS.includes(kind)) return {...base,kind:'unknown',visible:false,gap:'malformed_event'};
   if(!store.hasAssignment(id)&&!store.pullQueue.row(id)) return {...base,kind,visible:false,gap:'job_expired'};
+  // The owner's check is still open: the result is not terminal. Hold the event; the position must not pass it.
+  if(store.verificationSettling(id)) return {...base,kind,visible:false,held:OWNER_INBOX_HELD};
   let item;
   try {
     const w2=readW2Return(store.db,id,{at:store.nowMs(),now:()=>store.nowMs()});

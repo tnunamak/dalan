@@ -214,6 +214,20 @@ function matchesOriginalTerminal(row) {
   } catch {return false;}
 }
 
+/**
+ * v3 Amendment 3 item 4: no route receives a verification promise that is still open. A finished job whose owner check has
+ * not settled has no terminal result yet; the check's own deadline bounds the wait. The one definition of "open" (Store's
+ * verificationSettling delegates here). A database without the obligation table has no checks.
+ */
+export function verificationOpen(db,id) {
+  try {
+    return !!db.prepare("SELECT 1 FROM delegated_result_obligations WHERE request_id=? AND kind='verification' AND state='open' LIMIT 1").get(id);
+  } catch(error) {
+    if(/no such table/.test(String(error?.message)))return false;
+    throw error;
+  }
+}
+
 /** Authenticated owner read only: unchanged legacy routing, no dispatch, and no artifact bodies. */
 export function readW2Return(db,id,{at,reader,now=()=>at}={}) {
   // Read the assignment status and journal presence in one SQLite snapshot. A finish between
@@ -224,6 +238,8 @@ export function readW2Return(db,id,{at,reader,now=()=>at}={}) {
     WHERE b.request_id=?`).get(id);
   if(!row)return null;
   const horizon={kind:'owner-report',seconds:row.seconds,minimum_seconds:row.minimum_seconds};
+  // Not terminal yet: no outcome, receipt, result text or artifact until the check settles.
+  if(row.assignment_status==='finished'&&verificationOpen(db,id))return {state:'verification_pending',horizon};
   if(row.request_id===null) {
     if(row.assignment_status==='finished'||row.assignment_status==='cancelled')
       return {state:'gap',reason:'terminal_journal_missing',horizon};
@@ -257,7 +273,7 @@ export function readW2Return(db,id,{at,reader,now=()=>at}={}) {
 
 /** Exact original-owner archive read after Store authorization; never substitute a legacy artifact or report. */
 export function readW2Archive(db,id,reference,{at,reader,now=()=>at}={}) {
-  if(!reference||!epochMs(at))return null;
+  if(!reference||!epochMs(at)||verificationOpen(db,id))return null;
   const {receiptId,artifactId,size,sha256}=reference;
   if(typeof receiptId!=='string'||typeof artifactId!=='string'||!Number.isSafeInteger(size)||size<1||
     typeof sha256!=='string'||!/^[0-9a-f]{64}$/.test(sha256))return null;

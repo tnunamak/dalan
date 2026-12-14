@@ -29,7 +29,7 @@ const withMode=(w,fields)=>exact(w,fields)||exact(w,[...fields,'mode'])&&W2_RETU
 function validRecovery(w) {
   if(w?.state==='not_requested')return exact(w,['state']);
   if(!validHorizon(w?.horizon))return false;
-  if(w.state==='pending')return withMode(w,['state','horizon']);
+  if(w.state==='pending'||w.state==='verification_pending')return withMode(w,['state','horizon']);
   if(w.state==='gap')return withMode(w,['state','reason','horizon'])&&
     ['terminal_journal_missing','terminal_journal_conflict'].includes(w.reason);
   return w.state==='terminal'&&withMode(w,['state','horizon','event_sequence','outcome','receipt_id','occurred_at','artifact'])&&
@@ -117,6 +117,7 @@ export function formatW2Admission({w2_admission:row}) {
 export function formatW2Inbox({w2_return:row}) {
   if(row.state==='not_requested')return 'W2 inbox: this request has no durable return promise.';
   if(row.state==='pending')return 'W2 inbox: no terminal result has been recorded yet.';
+  if(row.state==='verification_pending')return 'W2 inbox: the job finished and its owner check is still running; the result appears when the check settles.';
   if(row.state==='gap')return row.reason==='terminal_journal_conflict'
     ?'W2 inbox: the original request status and its durable return receipt disagree. No report was fetched.'
     :'W2 inbox: the original request ended, but its durable return receipt is missing.';
