@@ -7,6 +7,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import * as bridge from '../src/acp-bridge.mjs';
+import { installFixturePublisher } from './lib/publisher-fixture.mjs';
 const root=fs.mkdtempSync(path.join(os.tmpdir(),'acp-materialize-'));
 const saved={...process.env};
 const work=path.join(root,'work'), bare=path.join(root,'remote.git');
@@ -59,6 +60,7 @@ try {
     }
     else process.exit(1);`);
   const grant=path.join(process.env.HOME,'.config/dot-bridge/materialize.json'); fs.mkdirSync(path.dirname(grant),{recursive:true});
+  installFixturePublisher(grant);
   const setGrant=(mode='standing')=>fs.writeFileSync(grant,JSON.stringify({mode,draft:true,grant:['org:example-owner']}),{mode:0o600});
   const row={request_id:'materialize_acp_1',status:'finished',publication_authority:{relationship_id:'rel_fixture',ended:false,publish_grant:['org:example-owner']},assignment:{brief:'Build task: change a.txt',inputs:[{github_repo:'example-owner/example-repo',base_sha:base}]},
     worker_runs:[{command:'node --check a.mjs',exit_code:0}],report:{delegated_result:{requirements:{publication:'draft'},verification:{state:'passed',checks:[{check_id:'unit',state:'passed'}]}},outcome:'completed',receipt_id:'receipt_fixture',created_at:reportTime,summary:'Changed a.txt',workspace_evidence:{patch_artifact:{artifact_id:'artifact-test',size:patch.length,sha256:createHash('sha256').update(patch).digest('hex')}}}};
@@ -154,6 +156,7 @@ try {
   fs.unlinkSync(grant);
   const currentGrant=path.join(process.env.HOME,'.config/dalan/materialize.json');
   fs.mkdirSync(path.dirname(currentGrant),{recursive:true});
+  installFixturePublisher(currentGrant);
   fs.writeFileSync(currentGrant,JSON.stringify({mode:'standing',draft:true,grant:['org:example-owner']}),{mode:0o600});
   const migrated=await answer({...row,request_id:'materialize_acp_newroot'});
   assert.match(migrated,/Branch: dalan\/v1\/[0-9a-f]{40}/);

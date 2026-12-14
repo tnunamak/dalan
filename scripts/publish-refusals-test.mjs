@@ -11,6 +11,8 @@ import { materialize, publicationReasonHelp, REFUSED_BEFORE_WRITE } from '../src
 import { evaluateFrozenAdmission, publicFrozenRequirements } from '../src/delegated-frozen-requirements.mjs';
 import { reasonsFromError } from '../src/work-order.mjs';
 import { buildAssignment } from '../src/acp-bridge.mjs';
+import { installFixturePublisher } from './lib/publisher-fixture.mjs';
+import { publisherAttestationFile, publisherCredentialDir, publisherGitEnv, readPublisherCredential } from '../src/publisher-credential.mjs';
 
 // W3-09: the requester states the publication intent at admission, and the bridge freezes it with the owner check plan (v3:551).
 {
@@ -61,12 +63,15 @@ try {
   process.env.DALAN_GIT = path.join(root, 'git-stub'); process.env.DALAN_GH = path.join(root, 'gh-stub');
   executable(process.env.DALAN_GIT, `const fs=require('node:fs'),{spawnSync}=require('node:child_process');const args=process.argv.slice(2);
     fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(['git',...args])+'\\n');
+    const e=process.env;fs.appendFileSync(${JSON.stringify(trace)}+'.env',JSON.stringify(['git',args,e.GH_CONFIG_DIR??null,e.GIT_CONFIG_GLOBAL??null,'GH_TOKEN' in e,'SSH_AUTH_SOCK' in e,e.GIT_SSH_COMMAND??null])+'\\n');
     const r=spawnSync('git',args.map(a=>a===${JSON.stringify(remote)}?${JSON.stringify(bare)}:a),{stdio:'inherit'});process.exit(r.status??1);`);
   executable(process.env.DALAN_GH, `const fs=require('node:fs');const a=process.argv.slice(2);
     fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(['gh',...a])+'\\n');
+    fs.appendFileSync(${JSON.stringify(trace)}+'.env',JSON.stringify(['gh',a,process.env.GH_CONFIG_DIR??null,null,'GH_TOKEN' in process.env,'SSH_AUTH_SOCK' in process.env,null])+'\\n');
     if(a[0]==='auth') process.exit(0);
     if(a[0]==='repo') console.log('main'); else process.exit(1);`);
   const grantFile = path.join(process.env.HOME, 'materialize.json');
+  installFixturePublisher(grantFile);
   fs.writeFileSync(grantFile, JSON.stringify({ mode: 'standing', grant: ['org:example-owner'] }), { mode: 0o600 });
   const authority = { relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner'] };
   const passed = { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] };
@@ -154,8 +159,66 @@ try {
     assert.equal(branch.published, true); assert.ok(!branch.pr_url); assert.equal(drafts(), before, 'a declared branch opens no pull request');
   }
   fs.writeFileSync(grantFile, JSON.stringify({ mode: 'standing', grant: ['org:example-owner'] }), { mode: 0o600 });
-  // The same work with nothing wrong publishes: the refusals above are the cause, not the fixture.
+  // v3:571, Amendment 8: publication uses only the dedicated publisher login, in single custody, and only for the repositories it names.
+  {
+    const dir = publisherCredentialDir(grantFile), attestation = publisherAttestationFile(grantFile), kept = fs.readFileSync(attestation);
+    fs.renameSync(attestation, attestation + '.away');
+    await returned(makeRow('refuse_publisher_1', regular), regular, 'publisher_credential_missing');
+    await returned(makeRow('refuse_publisher_2', regular), regular, 'publisher_credential_missing', { standingOnly: true });
+    fs.renameSync(attestation + '.away', attestation);
+    fs.chmodSync(dir, 0o755);
+    await returned(makeRow('refuse_publisher_3', regular), regular, 'publisher_credential_missing');
+    fs.chmodSync(dir, 0o700); fs.chmodSync(path.join(dir, 'hosts.yml'), 0o644);
+    await returned(makeRow('refuse_publisher_4', regular), regular, 'publisher_credential_missing');
+    fs.chmodSync(path.join(dir, 'hosts.yml'), 0o600);
+    installFixturePublisher(grantFile, ['example-owner/other-repo']);
+    await returned(makeRow('refuse_publisher_5', regular), regular, 'publisher_credential_scope');
+    fs.writeFileSync(attestation, kept, { mode: 0o600 });
+    assert.ok(readPublisherCredential(grantFile)?.covers('Example-Owner/Example-Repo'), 'repository names compare case-insensitively');
+    assert.match(publicationReasonHelp('publisher_credential_missing', 'refuse_publisher_1'), /publisher-gh folder beside materialize\.json/);
+    assert.match(publicationReasonHelp('publisher_credential_scope', 'refuse_publisher_5'), /adds the repository to the publisher token/);
+  }
+  // The same work with nothing wrong publishes: the refusals above are the cause, not the fixture. A shared login in the environment
+  // (a token, an ssh agent) is never used: every gh and network git call sees the publisher folder only, and git reaches GitHub over HTTPS.
+  fs.writeFileSync(trace + '.env', '');
+  git(work, 'remote', 'set-url', 'origin', 'git@github.com:example-owner/example-repo.git');
+  process.env.GH_TOKEN = 'shared-login-fixture'; process.env.SSH_AUTH_SOCK = path.join(root, 'agent.sock');
   const ok = await publish(makeRow('refuse_none_1', regular, { publication: 'branch' }), regular);
+  delete process.env.GH_TOKEN; delete process.env.SSH_AUTH_SOCK;
   assert.equal(ok.published, true); assert.equal(ok.outcome, undefined);
+  {
+    const calls = fs.readFileSync(trace + '.env', 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    const network = calls.filter(([tool, args]) => tool === 'gh' || ['push', 'fetch', 'ls-remote'].includes(args.find(arg => !arg.startsWith('-') && !['core.hooksPath=/dev/null'].includes(arg))));
+    assert.ok(network.some(([, args]) => args.includes('push')) && network.some(([tool]) => tool === 'gh'), 'the publish pushed and asked gh');
+    for (const [tool, args, ghConfig, gitGlobal, token, agent, ssh] of network) {
+      assert.equal(ghConfig, publisherCredentialDir(grantFile), tool + ' ' + args.join(' ') + ': the publisher folder only');
+      assert.equal(token, false, 'no token from the environment'); assert.equal(agent, false, 'no ssh agent');
+      if (tool === 'git') { assert.equal(gitGlobal, '/dev/null'); assert.equal(ssh, 'false'); assert.ok(args.includes(remote), 'git reaches GitHub by the HTTPS URL: ' + args.join(' ')); }
+    }
+  }
+  // The publisher git environment on a real git: a url.insteadOf to ssh in the global config is not read, one in the checkout's own
+  // config cannot reach ssh, and the publisher gh is the one credential helper, whatever helper the checkout names.
+  {
+    const home = path.join(root, 'publisher-home'), clone = path.join(root, 'publisher-clone'), helperLog = path.join(root, 'helper.log');
+    fs.mkdirSync(home);
+    fs.writeFileSync(path.join(home, '.gitconfig'), '[url "git@github.com:"]\n\tinsteadOf = https://github.com/\n[credential]\n\thelper = store\n');
+    const fakeGh = path.join(root, 'fake-gh');
+    executable(fakeGh, `require('node:fs').appendFileSync(${JSON.stringify(helperLog)},JSON.stringify([process.argv.slice(2),process.env.GH_CONFIG_DIR])+'\\n');if(process.argv[4]==='get')console.log('username=x-access-token\\npassword=publisher-fixture');`);
+    const credential = readPublisherCredential(grantFile);
+    const env = publisherGitEnv(credential, { ...process.env, HOME: home, GH_TOKEN: 'shared-login-fixture' }, fakeGh);
+    const realGit = (args, options = {}) => spawnSync('git', args, { encoding: 'utf8', env, ...options });
+    assert.equal(spawnSync('git', ['ls-remote', '--get-url', remote], { encoding: 'utf8', env: { ...process.env, HOME: home } }).stdout.trim(), 'git@github.com:example-owner/example-repo.git', 'the fixture global config does rewrite');
+    assert.equal(realGit(['ls-remote', '--get-url', remote]).stdout.trim(), remote, 'the publisher env ignores the global rewrite');
+    assert.equal(spawnSync('git', ['init', '-q', clone]).status, 0);
+    assert.equal(spawnSync('git', ['-C', clone, 'config', 'url.git@github.com:.insteadOf', 'https://github.com/']).status, 0);
+    assert.equal(spawnSync('git', ['-C', clone, 'config', 'credential.helper', '!f() { echo username=shared; echo password=shared-login; }; f']).status, 0);
+    const viaSsh = realGit(['-C', clone, 'ls-remote', remote]);
+    assert.notEqual(viaSsh.status, 0); assert.match(viaSsh.stderr, /transport 'ssh' not allowed/, 'a rewrite to ssh is refused, not used');
+    const filled = realGit(['-C', clone, 'credential', 'fill'], { input: 'protocol=https\nhost=github.com\npath=example-owner/example-repo.git\n\n' });
+    assert.equal(filled.status, 0, filled.stderr); assert.match(filled.stdout, /password=publisher-fixture/);
+    const helpers = fs.readFileSync(helperLog, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    assert.deepEqual(helpers.map(([args, dir]) => [args.slice(0, 2).join(' '), dir]), [['auth git-credential', credential.dir]], 'only the publisher gh is asked, with the publisher folder');
+    assert.doesNotMatch(filled.stdout, /shared-login/, 'the checkout\'s own helper was never asked');
+  }
   console.log('publish refusals: ok');
 } finally { fs.rmSync(root, { recursive: true, force: true }); }

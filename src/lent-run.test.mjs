@@ -313,3 +313,33 @@ test('the wrapper refuses to run when requested isolation did not take effect', 
   assert.equal(isolationFailure(expect, { statDev: () => 7, interfaces: () => ({ lo: [] }) }), null, 'both applied');
   assert.equal(isolationFailure({ isolation: { home: 'visible', network: 'on' } }), null);
 });
+
+// v3:571: a lent command cannot read the dedicated publisher login, whatever its isolation. Falsifier: the command prints the token.
+test('LentCommandCannotReadPublisherCredential: a real lent run sees the publisher folder empty', { skip: skip || (!fs.existsSync('/usr/bin/bwrap') && '/usr/bin/bwrap is missing') }, async () => {
+  const f = fixture(), lent = f.make(), saved = process.env.HOME;
+  const home = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'lent-publisher-home-'));
+  const dir = path.join(home, '.config', 'dot-bridge', 'publisher-gh'), file = path.join(dir, 'hosts.yml'), marker = 'publisher-fixture-' + randomUUID();
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(file, `github.com:\n    oauth_token: ${marker}\n`, { mode: 0o600 });
+  const read = `const fs=require("fs");try{console.log("read "+fs.readFileSync(${JSON.stringify(file)},"utf8"))}catch(e){console.log("blocked "+e.code)}console.log("sibling "+fs.existsSync(${JSON.stringify(path.dirname(dir))}))`;
+  // Control: nothing hides it outside a lent run, so a clean run below is not vacuous.
+  assert.match(spawnSync(nodeBin, ['-e', read], { encoding: 'utf8' }).stdout, new RegExp(marker));
+  try {
+    process.env.HOME = home;
+    const { run_id } = begin(lent, { argv: [nodeBin, '-e', read] });
+    const r = await terminal(lent, run_id);
+    const out = fs.readFileSync(path.join(r.dir, 'out.log'), 'utf8');
+    assert.equal(r.state, 'succeeded', out);
+    assert.ok(!out.includes(marker), 'the lent command read the publisher credential: ' + out);
+    assert.match(out, /blocked ENOENT/); assert.match(out, /sibling true/, 'only the credential folder is covered');
+  } finally { process.env.HOME = saved; f.cleanup(); fs.rmSync(home, { recursive: true, force: true }); }
+});
+
+test('the wrapper covers publisher folders with bwrap and refuses when it cannot', async () => {
+  const { hiddenArgv, hiddenFailure } = await import('./lent-wrapper.mjs');
+  assert.deepEqual(hiddenArgv(undefined, ['cmd']), ['cmd'], 'nothing to cover, the command runs as it is');
+  assert.deepEqual(hiddenArgv(['/h/p'], ['cmd', 'a'], '/b'), ['/b', '--dev-bind', '/', '/', '--tmpfs', '/h/p', '--die-with-parent', '--', 'cmd', 'a']);
+  assert.equal(hiddenFailure([]), null);
+  assert.match(hiddenFailure(['/h/p'], { bwrap: '/nonexistent/bwrap' }), /publisher credential is still readable/, 'no bwrap: the run is refused');
+  assert.match(hiddenFailure(['/h/p'], { spawn: () => ({ status: 1 }) }), /publisher credential is still readable/, 'a folder still shows files: refused');
+});

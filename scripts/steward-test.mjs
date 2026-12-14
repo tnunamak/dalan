@@ -14,6 +14,7 @@ import { failureBrief, failureExcerpt, isStandIn, normalizeCheck, stripAbsoluteP
 import { createStewardOps, stewardCommand } from '../src/steward-cli.mjs';
 import { ownerStatuses, scanOwnerReceipts } from '../src/steward-receipts.mjs';
 import { ownerReceiptFile } from '../src/paths.mjs';
+import { installFixturePublisher } from './lib/publisher-fixture.mjs';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-steward-test-'));
 test.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
@@ -1571,6 +1572,7 @@ function materializeFixture({ mainHasShip = false } = {}) {
       console.log(['${REPO}',sha,p.head,'${REPO}',p.base,'open','true'].join(' ')); }
     else process.exit(1);`);
   const grantFile = path.join(dir, 'materialize.json');
+  installFixturePublisher(grantFile, [REPO]);
   fs.writeFileSync(grantFile, JSON.stringify({ mode: 'standing', draft: true, grant: [`repo:${REPO}`] }), { mode: 0o600 });
   const job = (id, base, patch) => ({ request_id: id, status: 'finished', publication_authority: { relationship_id: 'rel_1', ended: false, publish_grant: [`repo:${REPO}`] },
     assignment: { title: 'Add new file', inputs: [{ github_repo: REPO, base_sha: base }], execution_scope: 'implementation', scope_paths: ['.'] },

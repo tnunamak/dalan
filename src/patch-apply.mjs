@@ -1,7 +1,7 @@
 // Apply a worker build patch to a checkout, or observe a matching tree. Used by `dalan apply` and by the ACP
 // adapter's read-only check. Nothing here talks to the bridge.
 import { spawnSync } from 'node:child_process';
-import { ghEnv } from './gh-env.mjs';
+import { publisherGhEnv, publisherGitEnv, publisherRemote, readPublisherCredential } from './publisher-credential.mjs';
 import { gitEnv } from './git-env.mjs';
 import { artifactSecretRule, artifactSecretRuleEpoch, redactSinkText } from './redaction.mjs';
 import { createHash, randomBytes } from 'node:crypto';
@@ -123,6 +123,8 @@ const reasonHelp = {
   publication_intent_not_declared: ['the requester did not say at submit what to do with this patch, so nothing was pushed', id => 'apply it yourself with dalan apply ' + id + ' --dir DIR, or submit the work again with dalan submit --publication branch (or draft), or with "publication": "branch" (or "draft") in the assignment or the dalan_submit tool'],
   publication_not_requested: ['the requester asked for the patch only, so nothing was pushed', id => 'apply it yourself with dalan apply ' + id + ' --dir DIR'],
   draft_not_requested: ['the requester asked for a branch only, not a draft pull request', id => 'publish the branch only with dalan materialize ' + id + ' --dir DIR --branch-only'],
+  publisher_credential_missing: ['the owner has no dedicated publisher login installed in single custody, so nothing was pushed', id => 'apply the patch yourself with dalan apply ' + id + ' --dir DIR; the owner installs the publisher login in the publisher-gh folder beside materialize.json (folder 0700, hosts.yml 0600) and records it in publisher.json'],
+  publisher_credential_scope: ['the dedicated publisher login does not cover this repository, so nothing was pushed', id => 'apply the patch yourself with dalan apply ' + id + ' --dir DIR; to publish here, the owner adds the repository to the publisher token and to the repositories in publisher.json'],
   route_unqualified: ['the GitHub publication route has no qualification record that allows it, so nothing was pushed', id => 'apply the patch yourself with dalan apply ' + id + ' --dir DIR, or ask the owner to record the route in qualification/publication-routes/github-create-once.json'],
   base_moved_archive_only: ['the branch moved after the worker made this change and this repository\'s base_advance is archive_only, which never opens a draft', id => 'publish the branch only with dalan materialize ' + id + ' --dir DIR --branch-only, or set base_advance to allow_same_ref'],
 };
@@ -270,6 +272,10 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
   if(intent==='draft') requireDraft=true;
   // The publication route must be qualified (v3:445, v3:503): an unqualified route writes nothing, not even a branch.
   if(couldWrite && !publicationRouteQualified(repo,{recordFile:routeRecordFile}).qualified) return refused(result,decision,'route_unqualified');
+  // v3:571, Amendment 8: every publication write uses the one dedicated publisher login, never the shared gh login or an ssh key.
+  const publisher=couldWrite?readPublisherCredential(grantFile):null;
+  if(couldWrite && !publisher) return refused(result,decision,'publisher_credential_missing');
+  if(couldWrite && !publisher.covers(repo)) return refused(result,decision,'publisher_credential_scope');
   // A request that needs a draft pull request and cannot get one stops here, before any write, unless the owner chose branch-only.
   if(requireDraft && !branchOnly && (decision.push || decision.needs_approval && approve) && !decision.draft_pr) {
     if(decision.draft_refused) throw grantError('draft_route_unfenced','this request needs a draft pull request, and no publication route is qualified for drafts yet (publish the branch only)');
@@ -309,7 +315,7 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
       const buildDescription=(movedLines,headSha)=>[introduction,...(bridgeVerified?[]:[unverified]),...evidence(headSha),
         ...(movedLines??[]),publicationVerificationLine(got.report?.delegated_result?.verification)].join('\n\n');
       const baseAdvance=baseAdvanceFor?.(repo);
-      Object.assign(result,await materializePatch({dir,temp,body,sha256:art.sha256,baseSha:base_sha,files:result.files,commitDate,
+      Object.assign(result,await materializePatch({publisher,dir,temp,body,sha256:art.sha256,baseSha:base_sha,files:result.files,commitDate,
         repo,branch:decision.branch,draft:decision.draft_pr&&!branchOnly,requireDraft:requireDraft&&!branchOnly,title,buildDescription,introduction,fetchBase,quietFetch,prBase,baseAdvance,
         generationFor:head=>nextGeneration(grantFile,{request_id:id,repo,patch_sha256:art.sha256},head),budget,
         rememberCleanup:()=>{ cleanupPending=true; },recheck:async(phase='push')=>{
@@ -495,7 +501,7 @@ function verifyPreparedCommit(worktree,{head,tree,parent,title,introduction,env,
   scanPublicationText(read.stdout,budget);
 }
 
-async function materializePatch({dir, temp, body, sha256, baseSha, files, commitDate, repo, branch, title, buildDescription, introduction, recheck, fetchBase, quietFetch=false, prBase, baseAdvance, generationFor, draft=false, requireDraft=false, budget, rememberCleanup}) {
+async function materializePatch({publisher, dir, temp, body, sha256, baseSha, files, commitDate, repo, branch, title, buildDescription, introduction, recheck, fetchBase, quietFetch=false, prBase, baseAdvance, generationFor, draft=false, requireDraft=false, budget, rememberCleanup}) {
   if(typeof dir!=='string' || !path.isAbsolute(dir)) throw new Error('materialize requires a checkout directory');
   // `branch` arrives as the legacy name dalan/<request id>; the branch published is named below, once the commit it holds exists.
   const legacyBranch = branch;
@@ -523,7 +529,7 @@ async function materializePatch({dir, temp, body, sha256, baseSha, files, commit
     }
     return r.stdout.trim();
   };
-  const gitCmd = (cwd, args, label, cleanup, githubAuth=false) => run(process.env.DALAN_GIT || 'git',cwd,['-c','core.hooksPath=/dev/null', ...args],label,cleanup,githubAuth?ghEnv():undefined);
+  const gitCmd = (cwd, args, label, cleanup, githubAuth=false) => run(process.env.DALAN_GIT || 'git',cwd,['-c','core.hooksPath=/dev/null', ...args],label,cleanup,githubAuth?publisherGitEnv(publisher):undefined);
   // Use the established read-only identity values of the legacy operator, not a new signer.
   // Identity lookup does not run a hook or filter. Drop any inherited Git repository/index/config redirection.
   const identityKeys = new Set(['GIT_AUTHOR_NAME','GIT_AUTHOR_EMAIL','GIT_AUTHOR_DATE',
@@ -553,7 +559,7 @@ async function materializePatch({dir, temp, body, sha256, baseSha, files, commit
     return env;
   };
   const ghRepo = 'github.com/' + repo;
-  const ghCmd = (args, label) => run(process.env.DALAN_GH || 'gh',dir,args,label,undefined,{...ghEnv(),GH_HOST:'github.com'});
+  const ghCmd = (args, label) => run(process.env.DALAN_GH || 'gh',dir,args,label,undefined,publisherGhEnv(publisher));
   // Require a real checkout, including when it is a linked worktree.
   gitCmd(dir,['rev-parse','--show-toplevel'],'verify checkout');
   {
@@ -596,13 +602,13 @@ async function materializePatch({dir, temp, body, sha256, baseSha, files, commit
   }
   // Check what the publish needs before anything is pushed: a GitHub CLI that is signed in, and a commit identity.
   {
-    const gh = spawnSync(process.env.DALAN_GH || 'gh',['auth','status','--hostname','github.com'],{cwd:dir,env:{...ghEnv(),GH_HOST:'github.com'},encoding:'utf8',
+    const gh = spawnSync(process.env.DALAN_GH || 'gh',['auth','status','--hostname','github.com'],{cwd:dir,env:publisherGhEnv(publisher),encoding:'utf8',
       timeout:Math.min(10000,budget.remaining()),killSignal:'SIGKILL'});
     if(gh.error?.code==='ENOENT') throw prerequisiteError('gh_missing','the GitHub CLI (gh) was not found','install the GitHub CLI (https://cli.github.com) and run gh auth login');
     if(gh.error?.code==='ETIMEDOUT') throw publicationError('deadline','materialize: gh auth status could not run (timed out)',gh.error);
     if(gh.error || gh.status!==0) {
       const said=redactSinkText(String(gh.stderr??'').trim()).replace(/\s+/g,' ').slice(-600);
-      throw prerequisiteError('gh_not_signed_in','gh is not signed in to github.com'+(said?' ('+said+')':''),'run gh auth login');
+      throw prerequisiteError('gh_not_signed_in','the dedicated publisher login is not signed in to github.com'+(said?' ('+said+')':''),'sign the publisher login in again: GH_CONFIG_DIR='+shellWord(publisher.dir)+' gh auth login --with-token < TOKEN_FILE');
     }
     // v3:476 amendment: a draft needs one owner service and ONE gh login. With several, publish the branch only (or refuse a required draft).
     if(draft && ghLoginCount(String(gh.stdout??'')+String(gh.stderr??''))>1) {
@@ -618,7 +624,9 @@ async function materializePatch({dir, temp, body, sha256, baseSha, files, commit
         'git -C '+target+' config user.name "Your Name" && git -C '+target+' config user.email you@example.com');
     }
   }
-  const [[, remote]] = urls;
+  // The checkout's own remote only proves it is a clone of this repository. Every network step reaches GitHub over HTTPS with the
+  // publisher login, so a url.insteadOf to ssh or an ssh key can never stand in for it.
+  const remote = publisherRemote(repo);
   const warnings=[];
   const haveBase=()=>budget.git(dir,['cat-file','-e',baseSha+'^{commit}']).status===0;
   if((fetchBase||prBase) && !haveBase()) {

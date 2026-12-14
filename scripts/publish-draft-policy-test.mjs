@@ -11,6 +11,7 @@ import { createHash } from 'node:crypto';
 import { materialize } from '../src/patch-apply.mjs';
 import { readPublication, verificationEvidence } from '../src/forge-verification.mjs';
 import { readMaterializeGrant, materializeDecision } from '../src/patch-apply.mjs';
+import { installFixturePublisher } from './lib/publisher-fixture.mjs';
 
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'publish-draft-')));
 const remote = 'https://github.com/example-owner/example-repo.git';
@@ -49,6 +50,7 @@ try {
       console.log(['example-owner/example-repo',sha,name,'example-owner/example-repo','main','open','true'].join(' '));
     } else process.exit(1);`);
   const grantFile = path.join(process.env.HOME, 'materialize.json');
+  installFixturePublisher(grantFile);
   fs.writeFileSync(grantFile, JSON.stringify({ mode: 'standing', draft: true, grant: ['org:example-owner'] }), { mode: 0o600 });
   const authority = { relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner'] };
   const bridgeVerified = { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] };

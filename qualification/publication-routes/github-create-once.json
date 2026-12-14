@@ -11,7 +11,7 @@
       "kind": "amendment",
       "issuer": "Lead (via the Dalan audit thread)",
       "date": "2026-12-14",
-      "evidence_ref": "v3:476 amendment: one owner service, one gh login"
+      "evidence_ref": "v3:476 amendment (Amendment 8): one owner service, one gh login, takeover disabled; the one login is the dedicated publisher token in publisher-gh, attested in publisher.json"
     }
   ]
 }

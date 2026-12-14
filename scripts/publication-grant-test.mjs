@@ -9,6 +9,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { materialize } from '../src/patch-apply.mjs';
+import { installFixturePublisher } from './lib/publisher-fixture.mjs';
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'publication-grant-')));
 const saved = { ...process.env };
 const remote = 'https://github.com/example-owner/example-repo.git';
@@ -66,6 +67,7 @@ try {
         mutation==='base-ref'?'other-base':'main',mutation==='closed'?'closed':'open',mutation==='ready'?'false':'true'].join(' '));
     } else process.exit(1);`);
   const installFile = path.join(process.env.HOME, 'install-grant.json');
+  installFixturePublisher(installFile);
   fs.writeFileSync(installFile, JSON.stringify({ mode: 'standing', draft: true, grant: ['org:example-owner'] }), { mode: 0o600 });
   const grantedAuthority = { relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner'] };
   const makeRow = (id, over = {}) => ({ request_id: id, status: 'finished', publication_authority: grantedAuthority,
@@ -84,6 +86,7 @@ try {
 
   const ownerGrant=path.join(process.env.HOME,'.config/dot-bridge/materialize.json');
   fs.mkdirSync(path.dirname(ownerGrant),{recursive:true});fs.copyFileSync(installFile,ownerGrant);
+  installFixturePublisher(ownerGrant);
 
   const beforeIdentity = [pushes(), drafts()];
   let identityDownloads = 0;

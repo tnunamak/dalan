@@ -10,6 +10,7 @@ import { applyPatch, materializeDecision, publicationVerificationLine, ghLoginCo
 import { encodePublicationRef } from '../src/publication-ref.mjs';
 import { artifactSecretRule, artifactSecretRuleEpoch, registerSecret } from '../src/redaction.mjs';
 import { buildResultText } from '../src/acp-bridge.mjs';
+import { publisherRemote } from '../src/publisher-credential.mjs';
 
 // BEGIN isolated pre-open permission check
 {
@@ -147,7 +148,7 @@ function materializeFenceProbe(changes = [], initial = {}, gates = null) {
   const materialize = new Function(
     'readMaterializeGrant', 'materializeDecision', 'publicationBudget', 'MAX_MATERIALIZE_PATCH_BYTES',
     'fs', 'os', 'path', 'createHash', 'listPatchFiles', 'writableScope', 'materializePatch', 'publicationError',
-    'publicationVerificationLine', 'recordPublication', 'PUBLICATION_LOG', 'draftRouteQualified', 'publicationRouteQualified', 'REFUSED_BEFORE_WRITE',
+    'publicationVerificationLine', 'recordPublication', 'PUBLICATION_LOG', 'draftRouteQualified', 'publicationRouteQualified', 'REFUSED_BEFORE_WRITE', 'readPublisherCredential',
     source.slice(start, end).replace('export ', '') + '\nreturn materialize;',
   )(
     () => gates ? gates.policy : ({}),
@@ -169,6 +170,7 @@ function materializeFenceProbe(changes = [], initial = {}, gates = null) {
     },
     (publicationCode, message) => Object.assign(new Error(message), { publicationCode }),
     publicationVerificationLine, () => {}, 'materialize-audit.jsonl', () => true, () => ({qualified: true, fenced: true}), 'refused_before_write',
+    () => ({ dir: '/fixture-publisher', covers: () => true }),
   );
   let checks = 0;
   const run = ({dryRun, approve, standingOnly} = {}) => materialize({
@@ -484,7 +486,7 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
     throw new Error('unexpected synthetic Git command: ' + args.join(' '));
   };
   const producer = new Function(
-    'path', 'materializeRepo', 'spawnSync', 'process', 'ghEnv', 'gitEnv', 'fs', 'publicationError',
+    'path', 'materializeRepo', 'spawnSync', 'process', 'publisherGhEnv', 'publisherGitEnv', 'publisherRemote', 'gitEnv', 'fs', 'publicationError',
     'applyPatch', 'createHash', 'decodePatchPathOutput', 'artifactSecretRule', 'artifactSecretRuleEpoch',
     'redactSinkText', 'shellWord', 'prerequisiteError', 'BASE_ADVANCE', 'movedBaseLine', 'randomBytes', 'encodePublicationRef', 'ghLoginCount', 'refusedBeforeWrite',
     source.slice(marker, end) + '\nreturn materializePatch;',
@@ -503,7 +505,7 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
       if (args.includes('api')) return row(draftObservation('fixture/repo ' + remoteHead + ' ' + ref.slice('refs/heads/'.length) + ' fixture/repo main open true'));
       throw new Error('unexpected synthetic forge command');
     },
-    { env: { DALAN_GIT: 'fixture-git', DALAN_GH: 'fixture-gh' } }, () => ({}), () => ({}),
+    { env: { DALAN_GIT: 'fixture-git', DALAN_GH: 'fixture-gh' } }, () => ({}), () => ({}), publisherRemote, () => ({}),
     { writeFileSync: () => {} }, (publicationCode, message) => Object.assign(new Error(message), { publicationCode }),
     () => { commands.push(['old-working-tree-apply']); }, createHash, bytes => bytes.toString('utf8'), artifactSecretRule, artifactSecretRuleEpoch,
     text => text, text => text, (code, message) => Object.assign(new Error(code + ': ' + message), { local_code: code }),
@@ -511,7 +513,7 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
     (error, refusal) => Object.assign(error, { outcome: 'refused_before_write', refusal, patch_available: true }),
   );
   const run = () => producer({
-    dir: '/fixture/repo', temp: '/fixture/private', body, sha256: seal, baseSha: base, files,
+    publisher: { dir: '/fixture-publisher', covers: () => true }, dir: '/fixture/repo', temp: '/fixture/private', body, sha256: seal, baseSha: base, files,
     repo: 'fixture/repo', branch: 'dalan/fixture-request', title, buildDescription: () => description, generationFor: () => 1, draft: true,
     introduction, fetchBase: false, budget: {
       remaining: () => 100, git: (_dir, args, input, env, encoding) => {

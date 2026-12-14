@@ -9,6 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { applyPatch, baseProblem, decodePatchPathOutput, detectPresentPatches, listPatchFiles, patchMatchesWorktree, readMaterializeGrant, worktreeRoot } from '../src/patch-apply.mjs';
 import { startAdapter } from './acp-client.mjs';
+import { installFixturePublisher } from './lib/publisher-fixture.mjs';
 
 const base = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-'));
 const git = (dir, ...a) => { const r = spawnSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@t', ...a], { encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
@@ -268,6 +269,7 @@ try {
   // Materialize is a dry-run even when the fixture owner has a standing grant.
   const fixtureConfig = path.join(home, '.config/dot-bridge/materialize.json');
   fs.mkdirSync(path.dirname(fixtureConfig), {recursive: true});
+  installFixturePublisher(fixtureConfig);
   const grantFile = (text, mode=0o600) => {
     fs.writeFileSync(fixtureConfig, text, {mode});
     fs.chmodSync(fixtureConfig, mode);

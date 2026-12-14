@@ -24,7 +24,11 @@ function fixtureOwner(t) {
   const marker = 'dalan-fixture-credential-' + randomUUID();
   fs.mkdirSync(ghDir, { recursive: true, mode: 0o700 });
   fs.writeFileSync(credential, `github.com:\n    user: fixture\n    oauth_token: ${marker}\n`, { mode: 0o600 });
-  return { home, ghDir, credential, marker };
+  // The dedicated publisher login (v3:571), beside the owner grant in the bridge config folder.
+  const publisherDir = path.join(home, '.config', 'dot-bridge', 'publisher-gh'), publisher = path.join(publisherDir, 'hosts.yml');
+  fs.mkdirSync(publisherDir, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(publisher, `github.com:\n    user: fixture\n    oauth_token: ${marker}\n`, { mode: 0o600 });
+  return { home, ghDir, credential, publisherDir, publisher, marker };
 }
 
 // Sets the bridge environment as an owner whose gh login lives in the fixture home, for one test.
@@ -47,10 +51,11 @@ function realSandboxMissing() {
 // What the check-plan process tries, as a node program: read the credential file, list the homes, read every open
 // descriptor it did not open itself, and print its whole environment. It prints what it got, so the test can look for
 // the credential bytes anywhere in the output.
-const probe = (credential, homes) => `
+const probe = (credential, homes, publisher = credential) => `
 const fs=require('fs'),out={};
 const attempt=(name,fn)=>{try{out[name]=fn();}catch(e){out[name]='error '+e.code;}};
 attempt('credential',()=>fs.readFileSync(${JSON.stringify(credential)},'utf8'));
+attempt('publisher',()=>fs.readFileSync(${JSON.stringify(publisher)},'utf8'));
 attempt('credential_dir',()=>fs.readdirSync(${JSON.stringify(path.dirname(credential))}));
 ${JSON.stringify(homes)}.forEach((home,i)=>attempt('home_'+i,()=>fs.readdirSync(home)));
 out.fds={};
@@ -74,7 +79,7 @@ test('CheckPlanCannotReadPublisherCredential: a real owner-plan check cannot rea
   const checkout = fs.mkdtempSync(path.join(os.tmpdir(), 'cred-checkout-'));
   t.after(() => fs.rmSync(checkout, { recursive: true, force: true }));
   fs.writeFileSync(path.join(checkout, 'README'), 'fixture checkout\n');
-  const argv = ['/runtime/node', '-e', probe(owner.credential, [owner.home, realHome])];
+  const argv = ['/runtime/node', '-e', probe(owner.credential, [owner.home, realHome], owner.publisher)];
 
   // Control: outside the sandbox the same program does read the credential, so a clean run below is not vacuous.
   const outside = spawnSync(process.execPath, argv.slice(1), { encoding: 'utf8', env: { ...process.env, GH_TOKEN: owner.marker } });
@@ -91,6 +96,7 @@ test('CheckPlanCannotReadPublisherCredential: a real owner-plan check cannot rea
   assert.ok(!output.includes(owner.marker), 'the check-plan process read the publisher credential: ' + output);
   const seen = JSON.parse(output);
   assert.equal(seen.credential, 'error ENOENT');
+  assert.equal(seen.publisher, 'error ENOENT', 'the check cannot read the dedicated publisher login');
   assert.equal(seen.credential_dir, 'error ENOENT');
   assert.deepEqual(seen.home_0, ['.local'], 'the fixture home shows only the skeleton that holds the toolchain');
   // The real owner home is absent, or (when the fixture lives under it) only the skeleton on the way to the toolchain.
@@ -117,6 +123,9 @@ test('CheckRefusedWhenIsolationUnavailable: a mount that would show the gh login
     ['checkout', owner.home, 'owner home directory'], ['toolchain', path.dirname(owner.home), 'owner home directory'],
     ['toolchain', path.join(owner.home, '.config'), 'publisher credential'], ['toolchain', owner.ghDir, 'publisher credential'],
     ['prepared environment', path.join(owner.ghDir, 'inner'), 'publisher credential'], ['toolchain', linked, 'publisher credential'],
+    // The dedicated publisher login: its folder, the bridge config folder that holds it, and the current-name folder too.
+    ['toolchain', owner.publisherDir, 'publisher credential'], ['toolchain', path.join(owner.home, '.config', 'dot-bridge'), 'publisher credential'],
+    ['toolchain', path.join(owner.home, '.config', 'dalan', 'publisher-gh'), 'publisher credential'],
   ]) assert.equal(refused([[kind, source]]), `${CREDENTIAL_ISOLATION_UNAVAILABLE}: the ${kind} would expose the ${what}`, source);
   // A home that cannot be named cannot be shown hidden.
   assert.match(credentialIsolationRefusal([['toolchain', tool]], { env: {}, userHome: () => { throw new Error('no passwd entry'); } }),

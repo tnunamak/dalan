@@ -9,6 +9,7 @@ import {spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {materialize} from '../src/patch-apply.mjs';
 import {publicationRouteDecision, publicationRouteQualified, stateProblems, PUBLICATION_ROUTE_FILE} from '../qualification/publication-routes.mjs';
+import { installFixturePublisher } from './lib/publisher-fixture.mjs';
 
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'publication-route-gate-')));
 const remote = 'https://github.com/example-owner/example-repo.git';
@@ -49,6 +50,7 @@ before(() => {
       console.log(['example-owner/example-repo',sha,name,'example-owner/example-repo','main','open','true'].join(' '));
     } else process.exit(1);`);
   fs.writeFileSync(grantFile, JSON.stringify({mode: 'standing', draft: true, grant: ['org:example-owner']}), {mode: 0o600});
+  installFixturePublisher(grantFile);
 });
 after(() => fs.rmSync(root, {recursive: true, force: true}));
 

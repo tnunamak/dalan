@@ -1,0 +1,72 @@
+// The publisher credential (v3:571, Amendment 8): one dedicated GitHub login, kept in its own gh config folder beside the owner
+// grant, that only the owner's publication process reads. Every publication write (dalan materialize, dalan_publish, an ACP build
+// result, the steward) uses it and nothing else: no shared gh login, no ssh key, no token from the environment. A repository the
+// credential does not name is refused before anything is pushed.
+//
+// Layout, beside materialize.json:
+//   publisher-gh/      gh config folder (mode 0700, owner only) with hosts.yml (mode 0600): the token. Never read by Dalan itself.
+//   publisher.json     the custody attestation (mode 0600): service, principal, credential identity and generation, the
+//                      repositories the credential covers and the reserved namespace. It never holds the token.
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+export const PUBLISHER_CREDENTIAL_DIR = 'publisher-gh';
+export const PUBLISHER_ATTESTATION = 'publisher.json';
+export const PUBLISHER_ATTESTATION_SCHEMA = 'dalan.publisher_credential.v1';
+const repoName = /^[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*$/;
+
+export const publisherCredentialDir = grantFile => path.join(path.dirname(grantFile), PUBLISHER_CREDENTIAL_DIR);
+export const publisherAttestationFile = grantFile => path.join(path.dirname(grantFile), PUBLISHER_ATTESTATION);
+
+const ownerOnly = (stat, mode) => typeof process.getuid === 'function' && stat.uid === process.getuid() && (stat.mode & 0o777) === mode;
+
+// Returns {dir, attestation, covers(repo)}, or null when the credential is not installed in single custody: the folder must be a
+// real owner-only directory (0700) holding an owner-only hosts.yml (0600), and the attestation must be valid. Null never falls back.
+export function readPublisherCredential(grantFile) {
+  if (typeof grantFile !== 'string' || !path.isAbsolute(grantFile)) return null;
+  const dir = publisherCredentialDir(grantFile);
+  try {
+    const folder = fs.lstatSync(dir), hosts = fs.lstatSync(path.join(dir, 'hosts.yml'));
+    if (!folder.isDirectory() || !ownerOnly(folder, 0o700) || !hosts.isFile() || !ownerOnly(hosts, 0o600)) return null;
+    const file = publisherAttestationFile(grantFile), stat = fs.lstatSync(file);
+    if (!stat.isFile() || !ownerOnly(stat, 0o600) || stat.size > 16 * 1024) return null;
+    const attestation = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (attestation?.schema !== PUBLISHER_ATTESTATION_SCHEMA || typeof attestation.principal !== 'string' || !attestation.principal ||
+        typeof attestation.credential_id !== 'string' || !/^sha256:[a-f0-9]{16}$/.test(attestation.credential_id) ||
+        !Number.isSafeInteger(attestation.generation) || attestation.generation < 1 ||
+        !Array.isArray(attestation.repositories) || !attestation.repositories.length || !attestation.repositories.every(repo => typeof repo === 'string' && repoName.test(repo))) return null;
+    const covered = new Set(attestation.repositories.map(repo => repo.toLowerCase()));
+    return { dir, attestation, covers: repo => typeof repo === 'string' && covered.has(repo.toLowerCase()) };
+  } catch { return null; }
+}
+
+// Every other way gh or git could find a GitHub login. The publisher environment drops them all.
+const OTHER_CREDENTIALS = ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN', 'GH_CONFIG_DIR', 'XDG_CONFIG_HOME',
+  'SSH_AUTH_SOCK', 'SSH_ASKPASS', 'GIT_ASKPASS', 'GIT_SSH', 'GIT_SSH_COMMAND', 'GIT_CONFIG', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM', 'GIT_CONFIG_NOSYSTEM',
+  'GIT_CONFIG_PARAMETERS', 'GIT_CONFIG_COUNT'];
+const clean = base => Object.fromEntries(Object.entries(base).filter(([key]) => !OTHER_CREDENTIALS.includes(key) && !/^GIT_CONFIG_(KEY|VALUE)_\d+$/.test(key)));
+
+// gh reads only the publisher folder.
+export const publisherGhEnv = (credential, base = process.env) => ({ ...clean(base), GH_CONFIG_DIR: credential.dir, GH_HOST: 'github.com', GH_PROMPT_DISABLED: '1' });
+
+// git reaches GitHub only over HTTPS with the publisher login: no global or system config (so no url.insteadOf to ssh), every other
+// credential helper reset, ssh disabled outright, and gh (reading the publisher folder) as the one helper.
+export function publisherGitEnv(credential, base = process.env, gh = base.DALAN_GH || 'gh') {
+  const quoted = "'" + String(gh).replaceAll("'", "'\\''") + "'";
+  const config = [['credential.helper', ''], ['credential.helper', '!' + quoted + ' auth git-credential'], ['protocol.ssh.allow', 'never']];
+  return { ...publisherGhEnv(credential, base), GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0', GIT_SSH_COMMAND: 'false',
+    GIT_CONFIG_COUNT: String(config.length), ...Object.fromEntries(config.flatMap(([key, value], i) => [[`GIT_CONFIG_KEY_${i}`, key], [`GIT_CONFIG_VALUE_${i}`, value]])) };
+}
+
+// The one URL a publication reaches the repository by, whatever the checkout's own remote says.
+export const publisherRemote = repo => 'https://github.com/' + repo + '.git';
+
+// Every place a publisher credential folder can be on this computer, for the bridge home and the real user's home, in both the
+// current and the legacy config folder. Lent commands and owner-plan checks must not be able to read any of them.
+export function publisherCredentialDirs(env = process.env, userHome = () => os.userInfo().homedir) {
+  let owner = null;
+  try { owner = userHome(); } catch {}
+  const homes = [...new Set([env.HOME, owner].filter(home => typeof home === 'string' && path.isAbsolute(home)))];
+  return homes.flatMap(home => ['dot-bridge', 'dalan'].map(area => path.join(home, '.config', area, PUBLISHER_CREDENTIAL_DIR)));
+}

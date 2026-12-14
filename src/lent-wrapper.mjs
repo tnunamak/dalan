@@ -5,7 +5,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 // Fail closed: when the launch asked for isolation, prove it inside the unit before the command starts. A hidden home is a
@@ -22,6 +22,20 @@ export function isolationFailure(expect, { statDev = file => fs.statSync(file).d
   if (expect.isolation?.network === 'off' && Object.keys(interfaces()).some(name => name !== 'lo')) return 'the network is still reachable';
   return null;
 }
+// The publisher credential folders (v3:571) a lent command must not read. The user service manager on some hosts does not apply
+// InaccessiblePaths, so the command runs under bwrap with each folder covered by an empty tmpfs, and the run is refused when that
+// cannot be shown to work. Returns the argv to spawn.
+export const BWRAP = '/usr/bin/bwrap';
+export const hiddenArgv = (hide, argv, bwrap = BWRAP) => hide?.length
+  ? [bwrap, '--dev-bind', '/', '/', ...hide.flatMap(dir => ['--tmpfs', dir]), '--die-with-parent', '--', ...argv] : argv;
+// Proves the cover before the command starts: the same bwrap must show every folder empty.
+export function hiddenFailure(hide, { bwrap = BWRAP, node = process.execPath, spawn = spawnSync } = {}) {
+  if (!hide?.length) return null;
+  const probe = 'const fs=require("fs");process.exit(process.argv.slice(1).every(dir=>fs.readdirSync(dir).length===0)?0:1)';
+  const [program, ...args] = hiddenArgv(hide, [node, '-e', probe, ...hide], bwrap);
+  const result = spawn(program, args, { stdio: 'ignore', timeout: 10_000 });
+  return result.status === 0 ? null : 'the publisher credential is still readable';
+}
 if (process.argv[1] && fileURLToPath(import.meta.url) === fs.realpathSync(process.argv[1])) main();
 function main() {
   const launch = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
@@ -33,16 +47,18 @@ function main() {
     fs.writeFileSync(`${file}.tmp`, JSON.stringify({ ...record, ended_at: new Date().toISOString() }), { mode: 0o600 });
     fs.renameSync(`${file}.tmp`, file);
   };
-  const failure = isolationFailure(launch.expect);
+  const failure = isolationFailure(launch.expect) ?? hiddenFailure(launch.expect?.hide);
   if (failure) {
     fs.writeSync(log, `dalan: isolation was requested but this computer did not apply it (${failure}); the command was not run. `
       + (failure.startsWith('a publisher credential') ? 'The user service manager did not apply UnsetEnvironment.\n'
+        : failure.startsWith('the publisher credential') ? 'bwrap (' + BWRAP + ') could not cover the publisher credential folder.\n'
         : 'On Linux this usually means unprivileged user namespaces are restricted for the user service manager.\n'));
     writeExit({ code: 126, signal: null, isolation_unavailable: true }); process.exit(0);
   }
   let child;
   try {
-    child = spawn(launch.argv[0], launch.argv.slice(1), { cwd: launch.cwd, stdio: ['ignore', log, log], env: process.env });
+    const argv = hiddenArgv(launch.expect?.hide, launch.argv);
+    child = spawn(argv[0], argv.slice(1), { cwd: launch.cwd, stdio: ['ignore', log, log], env: process.env });
   } catch (error) {
     fs.writeSync(log, `dalan: cannot start the command: ${error.message}\n`);
     writeExit({ code: 127, signal: null }); process.exit(0);

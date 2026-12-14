@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { ghConfigDirs } from './gh-env.mjs';
+import { publisherCredentialDirs } from './publisher-credential.mjs';
 
 // v3 Amendment 3, item 3: an owner-plan run executes the candidate where it cannot read the publisher credential or the
 // owner's home; otherwise it is refused as not run. The host-check sandbox (host-budget-storage.py) starts from an empty
@@ -28,7 +29,7 @@ export function credentialIsolationRefusal(sources, { env = process.env, userHom
   try { owner = userHome(); } catch {}
   const homes = [env.HOME, owner].filter(home => typeof home === 'string' && path.isAbsolute(home));
   if (!homes.length) return refuse('the owner home directory is unknown, so the check cannot be shown to hide it');
-  const homeForms = homes.flatMap(forms), credentialForms = ghConfigDirs(env, () => owner).flatMap(forms);
+  const homeForms = homes.flatMap(forms), credentialForms = [...ghConfigDirs(env, () => owner), ...publisherCredentialDirs(env, () => owner)].flatMap(forms);
   for (const [kind, source] of sources) {
     if (typeof source !== 'string' || !path.isAbsolute(source)) return refuse(`the ${kind} has no absolute path`);
     for (const form of forms(source)) {
