@@ -2,6 +2,14 @@
 
 This file lists user-visible changes, newest first. Check the section for your target release before you upgrade.
 
+## 0.9.79
+
+Results reach the T3 thread that asked for them again, and Dot is woken again for jobs that went back to the queue.
+
+- `--deliver t3:THREAD` works again: Dalan reaches T3 through the supported `t3` command and the T3 server API instead of the removed `t3code`. A settled thread holds result delivery, and a send wakes a settled thread only with `--wake-settled`; archived and deleted threads are refused. The bridge needs `t3` on its PATH (#979).
+- A worker whose old submit wakes were never sent is woken again for queued work. Before this, never-sent wakes for long-finished jobs counted as in flight and blocked every re-wake (#987).
+- The bridge database stays at schema 83.
+
 ## 0.9.78
 
 You can now chain jobs so the next one starts when the first ends, publish a finished job as a pull request from any agent, turn on tested results for a repository with one command, and add or remove workers after install. Checks can test Python, Rust and other non-JS repositories.
