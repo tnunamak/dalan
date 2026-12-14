@@ -131,3 +131,71 @@ for (const [field, outcome, live] of [
     assert.deepEqual(f.calls.slice(-4), ['stop', 'stop', 'daemon-reload', 'restart'].slice(0, 4).length ? f.calls.slice(-4) : []);
   });
 }
+
+// --- offline migration rehearsal ---
+import { rehearseMigration } from '../src/service-update-rehearsal.mjs';
+import { Store, SUPPORTED_SCHEMA_VERSION } from '../src/store.mjs';
+
+const liveDb = home => path.join(home, '.local/share/dot-bridge/bridge.db');
+function seedDatabase(home) {
+  fs.mkdirSync(path.dirname(liveDb(home)), { recursive: true, mode: 0o700 });
+  const store = new Store(liveDb(home), { allowDefaultHomeMigration: true });
+  store.db.close();
+}
+const leftovers = home => fs.existsSync(path.join(home, 'update-backup')) ? fs.readdirSync(path.join(home, 'update-backup')) : [];
+
+test('the candidate migrates a private copy; the copy is deleted and the live database is untouched', async t => {
+  const home = mk(t);
+  seedDatabase(home);
+  const before = fs.readFileSync(liveDb(home));
+  const result = await rehearseMigration({ home, candidate: root });
+  assert.deepEqual(result, { schema_from: SUPPORTED_SCHEMA_VERSION, schema_to: SUPPORTED_SCHEMA_VERSION, ok: true });
+  assert.deepEqual(leftovers(home), [], 'the rehearsal copy is deleted');
+  assert.deepEqual(fs.readFileSync(liveDb(home)), before, 'the live database file is unchanged');
+  assert.equal(await rehearseMigration({ home: mk(t), candidate: root }), null, 'no database, nothing to rehearse');
+});
+
+test('a candidate that cannot open the copy fails the rehearsal and the copy is deleted', async t => {
+  const home = mk(t), bad = mk(t);
+  seedDatabase(home);
+  fs.mkdirSync(path.join(bad, 'src'));
+  fs.writeFileSync(path.join(bad, 'src/store.mjs'), "export class Store { constructor() { throw new Error('schema 999 cannot be migrated'); } }\n");
+  await assert.rejects(rehearseMigration({ home, candidate: bad }), /schema 999 cannot be migrated/);
+  assert.deepEqual(leftovers(home), []);
+  await assert.rejects(rehearseMigration({ home, candidate: mk(t) }), /no database migration entry/);
+});
+
+test('a failed rehearsal refuses the update with candidate_migration_failed and switches nothing', async t => {
+  const f = fixture(t);
+  seedDatabase(f.home);
+  fs.mkdirSync(path.join(f.candidate, 'src'));
+  fs.writeFileSync(path.join(f.candidate, 'src/store.mjs'), "export class Store { constructor() { throw new Error('migration 84 failed'); } }\n");
+  await assert.rejects(updateService({ home: f.home }, f.seams));
+  const r = f.result();
+  assert.equal(r.outcome, 'candidate_migration_failed');
+  assert.match(r.message, /migration 84 failed/);
+  assert.deepEqual(f.calls, [], 'no service action was taken');
+  assert.equal(fs.realpathSync(path.join(f.home, 'current')), f.oldRepo);
+  assert.equal(f.journal(), null);
+  assert.deepEqual(leftovers(f.home), []);
+});
+
+test('a successful rehearsal is recorded, and a schema that differs from it rolls back', async t => {
+  const ok = fixture(t);
+  ok.seams.rehearseMigration = async () => ({ schema_from: 82, schema_to: 83, ok: true });
+  let up = false;
+  ok.seams.controlService = async (_r, action) => { ok.calls.push(action); if (action === 'restart') up = true; };
+  ok.seams.probeService = async () => up ? { version: '1.0.1', catalogs: ok.catalogs, schema_version: 83 } : { version: '1.0.0', catalogs: ok.catalogs, schema_version: 82 };
+  const done = await updateService({ home: ok.home }, ok.seams);
+  assert.deepEqual(done.migration_rehearsal, { schema_from: 82, schema_to: 83, ok: true });
+  assert.deepEqual(ok.result().migration_rehearsal, { schema_from: 82, schema_to: 83, ok: true });
+
+  const bad = fixture(t);
+  bad.seams.rehearseMigration = async () => ({ schema_from: 82, schema_to: 83, ok: true });
+  let back = 0;
+  bad.seams.controlService = async (_r, action) => { bad.calls.push(action); if (action === 'restart') back++; };
+  bad.seams.probeService = async () => back === 1 ? { version: '1.0.1', catalogs: bad.catalogs, schema_version: 82 } : { version: '1.0.0', catalogs: bad.catalogs, schema_version: 82 };
+  await assert.rejects(updateService({ home: bad.home }, bad.seams));
+  assert.equal(bad.result().outcome, 'candidate_schema_mismatch');
+  assert.equal(fs.realpathSync(path.join(bad.home, 'current')), bad.oldRepo);
+});

@@ -3,6 +3,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { randomUUID, createHash } from 'node:crypto';
 import { defaultPath } from './paths.mjs';
+import { rehearseMigration as defaultRehearse } from './service-update-rehearsal.mjs';
 import { acquireUpdateLock } from './service-update-lock.mjs';
 import { MANIFEST_SCHEMA, managedEntries, mergeManagedEntries, verifyManagedEntries, handEdited, driftRefusal } from './service-manifest.mjs';
 import { autoUpdateUnits } from './service-auto-update.mjs';
@@ -395,7 +396,7 @@ export function cutoverMismatch(live, { schemaTo, issuer, workspace }) {
 }
 function failedUpdate(error, phase) {
   const outcome = UPDATE_FAILURES.has(error.updateOutcome) ? error.updateOutcome : 'failed';
-  return { outcome, phase, error: `service update failed during ${phase.replaceAll('_', ' ')}` };
+  return { outcome, phase, error: `service update failed during ${phase.replaceAll('_', ' ')}`, ...(outcome === 'candidate_migration_failed' && error.detail ? { message: error.detail } : {}) };
 }
 
 export async function updateService({ home, check = false, yes = false, retry = false }, seams = {}) {
@@ -406,7 +407,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
   const latest = seams.latestRelease ?? defaultLatest, install = seams.installRelease ?? defaultInstall;
   const probe = seams.probeService ?? defaultProbe, candidateProbe = seams.probeCandidate ?? defaultCandidate;
   const control = seams.controlService ?? defaultControl, pruneVersions = seams.pruneVersions ?? prune;
-  const sealRestart = seams.sealServiceRestart ?? sealServiceRestart;
+  const sealRestart = seams.sealServiceRestart ?? sealServiceRestart, rehearseMigration = seams.rehearseMigration ?? defaultRehearse;
   const healthTimeoutMs = seams.healthTimeoutMs ?? HEALTH_TIMEOUT_MS;
   if (!Number.isFinite(healthTimeoutMs) || healthTimeoutMs <= 0) fail('healthTimeoutMs must be a positive finite duration');
   if (check) {
@@ -498,7 +499,11 @@ export async function updateService({ home, check = false, yes = false, retry = 
     const liveAgain = await probe(home, receipt);
     if (liveAgain.version !== oldVersion || !legacy && !catalogsEqual(base, liveAgain, workers)) fail('live worker catalog changed during update; retry after connector refresh');
     if (configurationDigest(home, receipt) !== digestBeforeRecheck || digestBeforeRecheck !== configBeforeCandidate) fail('service configuration changed during update; retry after connector refresh');
-    let rehearsal; // the offline migration rehearsal's result, when one ran
+    // The candidate migrates a private copy of the live database before anything is switched.
+    phase = 'rehearse_migration';
+    let rehearsal;
+    try { rehearsal = await rehearseMigration({ home, candidate, node: receipt.node }) ?? undefined; }
+    catch (error) { throw Object.assign(new Error(error.message), { updateOutcome: 'candidate_migration_failed', detail: String(error.message).slice(0, 700) }); }
     phase = 'switch';
     // A macOS agent runs the package through the home's `current` link, so a switch needs no plist rewrite.
     const unitFile = receipt.unit && receipt.platform !== 'darwin' ? unitPath(receipt, home) : null;
@@ -552,7 +557,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
         throw error;
       }
       tx.phase = 'committed';
-      result = { outcome: 'updated', previous_version: oldVersion, version: r.version, ...(legacy ? { adopted_legacy_server: true } : {}) };
+      result = { outcome: 'updated', previous_version: oldVersion, version: r.version, ...(rehearsal ? { migration_rehearsal: rehearsal } : {}), ...(legacy ? { adopted_legacy_server: true } : {}) };
       const cleanupWarnings = [];
       clearFailedReleaseMarker(home, cleanupWarnings);
       try { fs.rmSync(path.join(home, 'update-transaction.json'), { force: true }); } catch { cleanupWarnings.push('transaction marker cleanup failed'); }
@@ -617,7 +622,7 @@ const UPDATE_RESULT_OUTCOMES = new Set([
 const UPDATE_RESULT_FIELDS = [
   'outcome', 'current_version', 'latest_version', 'candidate_version', 'failed_version',
   'previous_version', 'version', 'connector_refresh_required', 'adopted_legacy_server',
-  'cleanup_warning', 'error', 'phase', 'message', 'timestamp',
+  'cleanup_warning', 'error', 'phase', 'message', 'migration_rehearsal', 'timestamp',
 ];
 
 export function serviceStatus({ home }) {

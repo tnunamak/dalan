@@ -1,0 +1,63 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { execFile } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
+import { defaultPath } from './paths.mjs';
+
+const TIMEOUT_MS = 120_000;
+
+// Runs inside the candidate's own node process: open the copy with the candidate's Store (which migrates it), then check it.
+const CHILD = `
+import { pathToFileURL } from 'node:url';
+const { Store } = await import(pathToFileURL(process.argv[1]).href);
+const [copy, config, witness] = process.argv.slice(2);
+const store = new Store(copy, { allowDefaultHomeMigration: true, upgradeSnapshot: { configDir: config, witnessDir: witness } });
+const check = store.db.prepare('PRAGMA integrity_check').get().integrity_check;
+const schema = store.db.prepare('PRAGMA user_version').get().user_version;
+store.db.close();
+process.stdout.write(JSON.stringify({ schema_to: schema, integrity: check }));
+process.exit(0);
+`;
+
+const userVersion = file => { const db = new DatabaseSync(file, { readOnly: true }); try { return db.prepare('PRAGMA user_version').get().user_version; } finally { db.close(); } };
+
+function runChild(node, args, timeout) {
+  return new Promise((resolve, reject) => {
+    execFile(node, ['--input-type=module', '-e', CHILD, ...args], { timeout, killSignal: 'SIGKILL', maxBuffer: 1 << 20, env: { PATH: process.env.PATH ?? '/usr/bin:/bin', NODE_ENV: 'production' } },
+      (error, stdout, stderr) => error ? reject(new Error(`the candidate could not open a copy of your database: ${String(stderr || error.message).trim().slice(-600)}`)) : resolve(stdout));
+  });
+}
+
+// Offline migration rehearsal. Copies the live database with VACUUM INTO into a private folder under the home's update-backup/,
+// has the candidate package migrate and check that copy, then deletes it. The live database and its folder are only read.
+// Returns null when there is no database to rehearse on; otherwise { schema_from, schema_to, ok: true }, or throws.
+export async function rehearseMigration({ home, candidate, node = process.execPath, timeout = TIMEOUT_MS }) {
+  const dataDir = defaultPath(home, '.local/share/dot-bridge');
+  const live = path.join(dataDir, 'bridge.db');
+  if (!fs.existsSync(live)) return null;
+  if (!fs.existsSync(path.join(candidate, 'src/store.mjs'))) throw new Error('the candidate package has no database migration entry (src/store.mjs), so its migration cannot be rehearsed');
+  const backup = path.join(home, 'update-backup');
+  fs.mkdirSync(backup, { recursive: true, mode: 0o700 });
+  const dir = path.join(backup, `rehearsal-${randomBytes(6).toString('hex')}`);
+  fs.mkdirSync(dir, { mode: 0o700 });
+  try {
+    const copy = path.join(dir, 'bridge.db');
+    const source = new DatabaseSync(live, { readOnly: true });
+    try { source.exec('PRAGMA busy_timeout=30000'); source.prepare('VACUUM INTO ?').run(copy); } finally { source.close(); }
+    fs.chmodSync(copy, 0o600);
+    // The Store reads the storage key from <db>.secrets; the copy gets its own private copy of that key.
+    const liveSecrets = `${live}.secrets`, copySecrets = `${copy}.secrets`;
+    if (fs.existsSync(path.join(liveSecrets, 'storage.key'))) {
+      fs.mkdirSync(copySecrets, { mode: 0o700 });
+      fs.copyFileSync(path.join(liveSecrets, 'storage.key'), path.join(copySecrets, 'storage.key'));
+      fs.chmodSync(path.join(copySecrets, 'storage.key'), 0o600);
+    }
+    for (const sub of ['config', 'witness']) fs.mkdirSync(path.join(dir, sub), { mode: 0o700 });
+    const schema_from = userVersion(copy);
+    const out = JSON.parse(await runChild(node, [path.join(candidate, 'src/store.mjs'), copy, path.join(dir, 'config'), path.join(dir, 'witness')], timeout));
+    if (out.integrity !== 'ok') throw new Error(`the migrated copy failed its integrity check (${String(out.integrity).slice(0, 200)})`);
+    if (!Number.isInteger(out.schema_to)) throw new Error('the candidate did not report a schema version');
+    return { schema_from, schema_to: out.schema_to, ok: true };
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+}
