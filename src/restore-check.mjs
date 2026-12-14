@@ -29,7 +29,18 @@ try {
   const integrity = db.prepare('PRAGMA integrity_check').get().integrity_check;
   if (integrity !== 'ok') fail(`bridge.db integrity_check: ${integrity}`);
   const version = db.prepare('PRAGMA user_version').get().user_version;
-  const report = { bridge_db: 'ok', schema: version };
+  const report = {
+    bridge_db: 'ok',
+    schema: version,
+    // This command checks only what is present in the copy. Its own report
+    // cannot attest the latest external history or fence a previous writer.
+    restore_qualification: {
+      status: 'archive-only',
+      independent_latest_history: 'not-verified',
+      previous_writer_stop: 'not-verified',
+      target_requalification: 'not-verified',
+    },
+  };
   // The same test the bridge applies when it opens the store: schema 52 or newer, or the storage marker table, means encrypted.
   if (version >= 52 || hasTable(db, 'subscription_storage_meta')) {
     const codec = new SubscriptionCodec(readKey(path.join(`${fs.realpathSync(file)}.secrets`, 'storage.key'), 'subscription storage key'));
