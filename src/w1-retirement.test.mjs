@@ -2,9 +2,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp } from 'node:fs/promises';
+import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { Store } from './store.mjs';
+import { Store, loadRedeliveryLimits } from './store.mjs';
 
 const home=await mkdtemp(join(tmpdir(),'dalan-w1-retire-'));
 const MIN=60000,HOUR=3600000;
@@ -18,9 +19,9 @@ function grantTool(s,name) {
 }
 // opaque: the hold's only fence refusal is one the bridge cannot clear by revoking a grant (as for a native protocol job),
 // so the charge is a candidate for retirement. outside: the worker holds a live command tool, so the old epoch is unfenced.
-function fixture({opaque=true,outside=false}={}) {
+function fixture({opaque=true,outside=false,limits=base}={}) {
   const clock={now:Date.parse('2026-12-14T00:00:00.000Z')};
-  const s=new Store(join(home,`s${n++}.db`),{now:()=>clock.now,capacity:3,limits:base});
+  const s=new Store(join(home,`s${n++}.db`),{now:()=>clock.now,capacity:3,limits});
   if(opaque) s.fenceRefusal=()=>'native_protocol_job';
   if(outside) grantTool(s,'fixture_publish');
   s.startedMs=clock.now-HOUR;
@@ -179,4 +180,28 @@ test('a held run whose old epoch is now fenced with no outside effect needs no r
   delete s.fenceRefusal; // the native-protocol stand-in is gone: nothing outside the fence remains
   assert.equal(typed(()=>s.abandon('a',{actor:'operator'})),'epoch_fenced_no_outside_effect');
   assert.equal(s.db.prepare("SELECT count(*) n FROM w1_debt_reviews WHERE state='retired_risk_accepted'").get().n,0);
+});
+
+test('one limits.json setting, held_run_retirement, turns retirement on for a worker without a code change', ()=>{
+  const file=join(home,'limits.json');
+  const write=value=>writeFileSync(file,JSON.stringify(value),{mode:0o600});
+  for(const bad of [null,[],{dot:'yes'},{'Bad Name':true}]) { write({held_run_retirement:bad}); assert.throws(()=>loadRedeliveryLimits(file),/invalid held_run_retirement/); }
+  write({held_run_retirement:{dot:true}});
+  const limits={...base,heldRunRetirement:loadRedeliveryLimits(file).heldRunRetirement};
+  const {s,clock}=fixture({limits});
+  held(s,clock,'a');
+  const policy=s.retirementPolicy('dot');
+  assert.equal(policy.enabled,true); assert.equal(policy.enabled_source,'limits.json held_run_retirement'); assert.equal(policy.generation,0);
+  assert.equal(typed(()=>s.setRetirementPolicy('dot',{generation:0,actor:'operator',enabled:false})),'enabled_by_limits_json');
+  assert.equal(s.setRetirementPolicy('dot',{generation:0,actor:'operator',allowance_per_24h:2}).enabled,true,'other fields still change by CLI');
+  assert.equal(s.db.prepare("SELECT enabled FROM w1_retirement_policy WHERE pool='dot'").get().enabled,0,'the stored switch is untouched');
+  clock.now+=HOUR;
+  const out=s.retire(review(s,'a').review_id,{actor:'operator',generation:1});
+  assert.equal(out.review.state,'retired_risk_accepted'); assert.equal(out.review.audit.enabled_source,'limits.json held_run_retirement');
+  assert.equal(status(s,'a'),'queued');
+  // false pins it off even when the stored policy was turned on.
+  const off=fixture({limits:{...base,heldRunRetirement:{dot:false}}});
+  held(off.s,off.clock,'b'); off.clock.now+=HOUR;
+  assert.equal(off.s.retirementPolicy('dot').enabled,false);
+  assert.equal(typed(()=>off.s.abandon('b',{actor:'operator'})),'disabled');
 });

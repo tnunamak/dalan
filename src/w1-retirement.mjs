@@ -50,11 +50,16 @@ const ms=iso=>Date.parse(iso);
 // W1 v3-silent: the pool of a held claim is its worker (one owner per bridge, so the fairness domain is that worker's lanes).
 const poolOf=hold=>hold.worker;
 
+// The stored policy, with `enabled` taken from limits.json held_run_retirement when that names the pool (enabled_source
+// says which). W1 v3-silent: the config switch exists so the owner can turn retirement on or off without the CLI; it does
+// not change the generation, so a decision still binds the stored policy generation.
 export function retirementPolicy(store,pool) {
   const row=store.db.prepare('SELECT * FROM w1_retirement_policy WHERE pool=?').get(pool);
-  return row?{...row,enabled:row.enabled===1,require_physical_headroom:row.require_physical_headroom===1}:
+  const stored=row?{...row,enabled:row.enabled===1,require_physical_headroom:row.require_physical_headroom===1}:
     {pool,enabled:false,cooling_ms:W1_DEFAULT_COOLING_MS,review_ms:W1_DEFAULT_REVIEW_MS,allowance_per_24h:W1_DEFAULT_ALLOWANCE_PER_24H,
       max_pending:W1_DEFAULT_MAX_PENDING,require_physical_headroom:false,generation:0,updated_at:null,updated_by:null};
+  const configured=store.limits?.heldRunRetirement?.[pool];
+  return typeof configured==='boolean'?{...stored,enabled:configured,enabled_source:'limits.json held_run_retirement'}:{...stored,enabled_source:'policy'};
 }
 
 // Owner-only, witnessed by the current generation. A worker never reaches this (admin socket, operator key).
@@ -75,6 +80,8 @@ export function setRetirementPolicy(store,pool,{generation,actor,...changes}) {
       if(typeof changes[name]!=='boolean') throw new Error(`invalid ${name}`);
       next[name]=changes[name];
     };
+    if(changes.enabled!==undefined&&current.enabled_source!=='policy')
+      throw refuse('enabled_by_limits_json',`limits.json held_run_retirement sets retirement for ${pool}; change it there and restart the bridge.`,{pool});
     bool('enabled'); bool('require_physical_headroom');
     int('cooling_ms',W1_DEFAULT_COOLING_MS,7*86400000); // v3: a cooling floor; it is never shortened below the proposed 30 minutes
     int('review_ms',60000,30*86400000); int('allowance_per_24h',0,24); int('max_pending',1,256);
@@ -84,7 +91,7 @@ export function setRetirementPolicy(store,pool,{generation,actor,...changes}) {
       VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(pool) DO UPDATE SET enabled=excluded.enabled,cooling_ms=excluded.cooling_ms,review_ms=excluded.review_ms,
       allowance_per_24h=excluded.allowance_per_24h,max_pending=excluded.max_pending,require_physical_headroom=excluded.require_physical_headroom,
       generation=excluded.generation,updated_at=excluded.updated_at,updated_by=excluded.updated_by`)
-      .run(pool,next.enabled?1:0,next.cooling_ms,next.review_ms,next.allowance_per_24h,next.max_pending,next.require_physical_headroom?1:0,current.generation+1,store.stamp(),actor);
+      .run(pool,(changes.enabled??(store.db.prepare('SELECT enabled FROM w1_retirement_policy WHERE pool=?').get(pool)?.enabled===1))?1:0,next.cooling_ms,next.review_ms,next.allowance_per_24h,next.max_pending,next.require_physical_headroom?1:0,current.generation+1,store.stamp(),actor);
     return retirementPolicy(store,pool);
   });
 }
@@ -186,7 +193,7 @@ export function retirementDecisionInTransaction(store,hold,by) {
   const at=store.stamp();
   const audit={roles:ROLES_NOTE,decision:by,charge:{...fields,pool:review.pool},held_at:hold.held_at,hold_reason:hold.reason,
     possibly_continuing:hold.fence_refused??null,stop:'unknown',cooling_until:review.cooling_until,cutoff_at:review.cutoff_at,
-    allowance:{per_24h:policy.allowance_per_24h,used_before:usedAllowance(store,review.pool)},policy_generation:policy.generation,
+    allowance:{per_24h:policy.allowance_per_24h,used_before:usedAllowance(store,review.pool)},policy_generation:policy.generation,enabled_source:policy.enabled_source,
     releases:'exactly this one lane; the old job record, epoch and exposure history stay',notice:'owner notice intent: lifecycle revoke_grant',
     ...(review.audit_json?{request:JSON.parse(review.audit_json)}:{})};
   store.db.prepare("UPDATE w1_debt_reviews SET state='retired_risk_accepted',reason='retired_risk_accepted',decided_at=?,decided_by=?,policy_generation=?,audit_json=? WHERE review_id=? AND state='open'")
