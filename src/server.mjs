@@ -71,7 +71,7 @@ import { assignmentInput, loadCapacity, mirrorPath, ownerChecks, hostGitEnv } fr
 import { createLentEnvironments, LentError } from './lent-env.mjs';
 import { createLentSource, createMirrorProvider } from './lent-source.mjs';
 import { createLentRuns } from './lent-run.mjs';
-import { createLentTools } from './lent-tools.mjs';
+import { attachedReferenceNames, createLentTools } from './lent-tools.mjs';
 import { createPinOfferReadiness } from './pin-offer-readiness.mjs';
 import { authConfig, assertPublicRouteAuth, isLoopbackBindHost, protectedResource, challenge, verifyBearer, needScope } from './auth.mjs';
 import { beginMcpOutcome, recordMcpResponse, pathShape, uaToken } from './mcp-outcome.mjs';
@@ -2574,6 +2574,7 @@ const adminServer=http.createServer(async(req,res)=>{
         try { attachPrepared=await lentTools.prepareAttach(toolRegistry,body.tools,{requestId:payload.request_id,worker:storedTarget??target??'dot',exists:retry}); }
         catch(error) { if(error instanceof LentError||error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
       }
+      const admittedNonRepoNames=attachedReferenceNames(attachPrepared,payload.request_id);
       if(body.max_queued!==undefined&&(!Number.isSafeInteger(body.max_queued)||body.max_queued<1)) throw new Error('invalid max_queued');
       if(body.caller_waiting!==undefined&&typeof body.caller_waiting!=='boolean') throw new Error('invalid caller_waiting');
       if(body.review!==undefined&&typeof body.review!=='boolean') throw new Error('invalid review');
@@ -2633,6 +2634,7 @@ const adminServer=http.createServer(async(req,res)=>{
           validate:(p,{warnings})=>validateSubmissionAsync(p,{sensitiveScopeOverride:body.sensitive_scope_override??null,warnings,excludeSensitive:body.exclude_sensitive===true,review:body.review===true,worker:storedTarget??target??'dot',inheritedExclusions,
             privateOwnerProse,
             filteredHostRead:privateOwnerProse&&jobExecution==='host'&&body.exclude_sensitive===true,
+            admittedNonRepoNames,
             allowPagedReadScope:workspaceEnabled&&jobExecution==='none'&&!p.protocol,
             pagedReadPrior:priorAssignment?.paged_read_scope===true?priorAssignment:null}),
           admitReadiness:p=>{
@@ -3102,7 +3104,7 @@ const adminServer=http.createServer(async(req,res)=>{
     }
     if(url.pathname==='/break'&&req.method==='POST') {
       adminOperator(req);
-      const worker=body.worker===undefined?'dot':assertTarget(workers,body.worker);
+      const worker=submitTarget(workers,body.worker,'break')??'dot';
       if(body.clear===true) { const cleared=store.clearBreak(worker); sweepExpired(); return json(res,200,cleared); }
       const time=field=>{
         const value=body[field];
@@ -3112,7 +3114,7 @@ const adminServer=http.createServer(async(req,res)=>{
         return new Date(value).toISOString();
       };
       const result=store.setBreak(str(body.reason,'reason',512),time('since'),time('until'),worker);
-      log({kind:'worker_break_set',source:'owner',since:result.since});
+      log({kind:'worker_break_set',source:'owner',since:result.since,...(worker==='dot'?{}:{worker})});
       return json(res,200,result);
     }
     if(url.pathname==='/break-usage-backfill'&&req.method==='POST') { adminOperator(req); return json(res,200,store.mergeBreakUsage(body.id,body.since,body.windows)); }
@@ -3123,7 +3125,7 @@ const adminServer=http.createServer(async(req,res)=>{
     }
     if(url.pathname==='/breaks'&&req.method==='GET') {
       adminOperator(req);
-      const worker=url.searchParams.has('worker')?assertTarget(workers,url.searchParams.get('worker')):'dot';
+      const worker=submitTarget(workers,url.searchParams.get('worker')??undefined,'breaks')??'dot';
       return json(res,200,{worker_break:store.breakState(worker),breaks:worker==='dot'?store.breaks():store.scopedBreaks(worker)});
     }
     if(url.pathname==='/verify-stops'&&req.method==='POST') {

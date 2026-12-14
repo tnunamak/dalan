@@ -248,7 +248,7 @@ function externalPathMentions(text) {
   // Capture variable, drive and UNC spellings before splitting ordinary path tokens.
   return [...text.matchAll(pattern)];
 }
-function mentionedPaths(text,knownPaths=[]) {
+function mentionedPaths(text,knownPaths=[],nonRepositoryNames=new Set()) {
   const roots=new Set(knownPaths),known=new Set(roots);
   for(const file of roots) for(let i=file.indexOf('/');i>=0;i=file.indexOf('/',i+1)) known.add(file.slice(0,i));
   const authoritative=file=>{
@@ -277,7 +277,7 @@ function mentionedPaths(text,knownPaths=[]) {
     // A JSX/HTML tag name right after `<` or `</` (</Button>, <Card.Header>, <Icon />) is markup, not a path. A hard
     // sensitive name in that position (<credentials>) is still treated as a reference.
     if(text[m.index-1]==='<'&&/^\/?[A-Za-z][A-Za-z0-9_.:-]*$/.test(raw)&&!hardPath(raw.replace(/^\//,''))) return null;
-    if(authoritative(raw)) return raw;
+    if(authoritative(raw)||nonRepositoryNames.has(raw)) return raw;
     // A leading slash inside an HTTP URL is not a host filesystem reference.
     if(/https?:\/$/i.test(text.slice(0,m.index))) return null;
     let file=raw.replace(/\/+$/,'').replace(/\.+$/,'');
@@ -294,7 +294,7 @@ function mentionedPaths(text,knownPaths=[]) {
     // framework brands and hostnames do not establish repository paths.
     if(file===null) return false;
     if(external.has(file)) return true;
-    if(authoritative(file)) return true;
+    if(authoritative(file)||nonRepositoryNames.has(file)) return true;
     if(/^(?:e\.g\.|i\.e\.)\/(?:e\.g|i\.e)\.?$/i.test(file)) return false;
     if(/^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+\//.test(file)) return false;
     if(/^(?:~\/|\$HOME\/|\/)/.test(file)) return true;
@@ -499,7 +499,7 @@ function validateSubmissionChecked(assignment,options) {
   }
   return validateSubmissionBase(assignment,options,false);
 }
-function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInput,warnings=null,excludeSensitive=false,filteredHostRead=false,review=false,worker,inheritedExclusions=[],allowPagedReadScope=false,pagedReadPrior=null}={},inertOwnerProse=false,requesterSnapshot=null) {
+function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInput,warnings=null,excludeSensitive=false,filteredHostRead=false,review=false,worker,inheritedExclusions=[],allowPagedReadScope=false,pagedReadPrior=null,admittedNonRepoNames=[]}={},inertOwnerProse=false,requesterSnapshot=null) {
   const warn=message=>{if(warnings&&!warnings.includes(message)) warnings.push(message);};
   if(assignment&&Object.hasOwn(assignment,'filtered_host_read')) throw new Error('only the bridge can authorize a filtered host check');
   if(assignment&&Object.hasOwn(assignment,'paged_read_scope')) throw new Error('only the bridge can record a paged read scope');
@@ -619,8 +619,21 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
     if(hostPath.test(raw)&&hardPath(file)) throw sensitivePathError(`hard sensitive path exclusion: ${raw}`,raw);
     if(policyEntry(file)&&(!exception||file!==exception.path)) throw sensitiveRefusal(file);
   };
-  const text=[codeInDiffFences(instructionBrief,inspectCode),rendered.expected_output,scopeText,...(inertOwnerProse?[]:[rendered.objective||'',rendered.stop_rule||'']),JSON.stringify((rendered.inputs||[]).map(({input_patch,...rest})=>rest))].join('\n\n');
-  warnOutputDirectoryMentions(outputs,text,warn);
+  const prose=codeInDiffFences(instructionBrief,inspectCode);
+  const otherText=[rendered.expected_output,scopeText,...(inertOwnerProse?[]:[rendered.objective||'',rendered.stop_rule||'']),JSON.stringify((rendered.inputs||[]).map(({input_patch,...rest})=>rest))];
+  // Marker affects one brief mention, never actual read/write lists, patch paths, or grants.
+  const contextOnly=prose.replace(/(?<![A-Za-z0-9_.\/@:-])external:([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*)(?![A-Za-z0-9_.\/@:\\-])/gu,(match,label)=>{
+    const file=label.replace(/\.+$/u,'');
+    if(!file||file.split('/').some(part=>part==='.'||part==='..')) return match;
+    inspectPath(file); // Sensitive names are still checked; no host spelling is recognized here.
+    return 'external reference';
+  });
+  const text=[prose,...otherText].join('\n\n');
+  const mentionText=[contextOnly,...otherText].join('\n\n');
+  const nonRepositoryNames=new Set([...admittedNonRepoNames,...(requesterSnapshot?[requesterSnapshot.manifest.display_name]:[])]
+    .filter(name=>typeof name==='string'&&/^[A-Za-z0-9_.@-]+(?:\/[A-Za-z0-9_.@-]+)*$/u.test(name)&&
+      !name.split('/').some(segment=>segment==='.'||segment==='..')));
+  warnOutputDirectoryMentions(outputs,mentionText,warn);
   const declaredReads=[];
   if(input) {
     for(const list of text.matchAll(/(?:read[- ](?:allow[- ]?list|list|paths)|allowed (?:files|paths))[ \t]*:[ \t]*(?:\n)?([^\n]*(?:\n(?!\n)[^\n]+)*)/gi)) {
@@ -642,7 +655,7 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
     !rendered.output_paths?.length&&rendered.checks===undefined&&sensitiveScopeOverride===null;
   const physicalWithholding=withholdImplementation||filtered;
   const dropped=input?[...inheritedExclusions]:[];let narrowedScope=null,pagedFiles=null;
-  const firstPass=mentionedPaths(text,scope);
+  const firstPass=mentionedPaths(mentionText,scope,nonRepositoryNames);
   for(const file of firstPass) {
     const bare=bareToken(file)&&!firstPass.explicit.has(file);
     if(bare&&bareWord(file)&&!hardPath(file)) continue;
@@ -673,7 +686,7 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
     const want=(file,mention=file)=>{ if(within(file,scope)) return; if(mention!==file) mentionedAs.set(file,mention); if(growable) { if(added.length>=maxGrowth) throw new Error(`scope growth limit: the brief names more than ${maxGrowth} files outside scope_paths; list them in scope_paths`); scope.push(file);added.push(file); } else fixable.push(file); };
     const treeFiles=new Set(scan.files),treeDirs=new Set();
     validateNamedCheckTargets(namedPaths,scan,outputSet);
-    const treePass=mentionedPaths(text,[...scope,...scan.files]);
+    const treePass=mentionedPaths(mentionText,[...scope,...scan.files],nonRepositoryNames);
     // Index only the suffixes the brief mentions. Keep tree order for ambiguity
     // diagnostics and recheck matches against the scope as that scope grows.
     const mentions=new Set(treePass),suffixMatches=new Map();
@@ -700,6 +713,11 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
       }
       if(file.startsWith('$HOME/')) inspectPath(file);
       const bare=bareToken(file)&&!treePass.explicit.has(file);
+      // Actual tree names keep their existing interpretation and scope rules, even on a label collision.
+      if(nonRepositoryNames.has(file)&&!treeFiles.has(file)&&!isTreeDir(file)&&!suffixMatches.get(file)?.length) {
+        inspectPath(file);
+        continue;
+      }
       if(bare&&bareWord(file)&&!hardPath(file)) { if(!within(file,scope)) warn(`bare word "${file}" matches a repository path outside scope_paths; it is not treated as a path reference`); continue; }
       // In scope, or a directory that holds scope entries (`gateway` for gateway/x.py): context, not a new read.
       if(within(file,scope)) { inspectPath(file,{directory:isTreeDir(file)});continue; }
