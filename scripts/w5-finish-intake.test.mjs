@@ -309,7 +309,7 @@ function uploadStorage(t) {
       assert.equal(proof.row.sealed,1);
       step('seal publication');
     });
-  return {store,a,b,workspace,reopen,upload,row,events,removed,body:()=>contents?.toString(),
+  return {store,a,b,workspace,reopen,upload,row,events,removed,body:()=>contents?.toString(),path:()=>filePath,
     replaceIdentity:()=>{generation=++serial;},cut:name=>{fault=name;},openCount:()=>fds.size,
     interruptedSuffix:text=>{contents=Buffer.concat([contents,Buffer.from(text)]);},
     restartBytes:()=>durableDirectory&&durableRoot?durableBytes?.toString():undefined};
@@ -436,6 +436,24 @@ test('SealGcPowerCut: pending retirement does not unlink a different generation 
   assert.equal(s.pending(),1);assert.equal(s.item(),newer);assert.deepEqual(s.observed,[]);
 });
 
+test('SealGcPowerCut: an older retirement cannot discard a newer indexed sealed generation',async t=>{
+  const s=retirementFixture(t), id='art_fixture_retirement', file=join(folder,id);
+  const newer=s.identity(2);
+  s.put(newer);s.register(1);
+  const oldIdentity=[10n,1n,1n,1000n,2000n].join(':');
+  s.f.store.db.prepare('INSERT INTO workspace_artifact_retirements(artifact_id,path,file_identity) VALUES(?,?,?)')
+    .run(id,file,oldIdentity);
+  s.f.store.cancel('fixture-finisher-b');
+  // Historical overlap from before uploads and retirement shared an admission fence.
+  const fresh=s.f.reopen();
+  const sweep=await s.sweep(fresh);
+  assert.equal(sweep.artifacts_removed,0);
+  assert.equal(sweep.errors,0);
+  assert.equal(s.index(fresh)?.sealed,1,'the older retirement cannot erase a newer authoritative index');
+  assert.equal(s.item(),newer);assert.equal(s.pending(fresh),1);
+  assert.deepEqual(s.observed,[],'no directory sync or deletion is attributable to the newer generation');
+});
+
 test('SealGcPowerCut: absent or non-regular identities authorize no unlink',async t=>{
   const s=retirementFixture(t);
   s.register(1);assert.equal(s.f.finish().terminal,true);
@@ -534,6 +552,33 @@ test('SealGcPowerCut: a prior stage and a conflicting file generation are not er
   assert.throws(()=>f.upload(0,'kept',true,textHash('different')),/artifact digest mismatch/);
   assert.equal(f.row().size,4);assert.equal(f.body(),'kept');
   assert.deepEqual(f.removed,[]);
+});
+
+test('SealGcPowerCut: a pending retirement refuses matching fresh upload before filesystem access after restart',t=>{
+  const f=uploadStorage(t);
+  // Leave exact matching fictional bytes behind at this upload's deterministic
+  // name, but no authoritative row after a replaced-generation rollback.
+  assert.throws(()=>f.store.transaction(()=>{
+    f.upload(0,'known',false,undefined,{inner:true});
+    f.replaceIdentity();
+    throw new Error('synthetic retired upload');
+  }),/synthetic retired upload/);
+  const file=f.path(),id=file.slice(folder.length+1);
+  assert.equal(f.row(),undefined);
+  f.store.db.prepare('INSERT INTO workspace_artifact_retirements(artifact_id,path,file_identity) VALUES(?,?,?)')
+    .run(id,file,'fictional-fenced-retired-generation');
+  const fresh=f.reopen(),resumed=Object.create(f.workspace);
+  resumed.store=fresh;
+  const before=[...f.events];
+  const fileExists=t.mock.method(fs,'existsSync',()=>assert.fail('a retired name must be refused before filesystem access'));
+  try {
+    assert.throws(()=>f.upload(0,'known',true,undefined,{workspace:resumed}),/upload_generation_retiring/);
+  } finally {fileExists.mock.restore();}
+  assert.equal(fresh.db.prepare('SELECT 1 FROM artifacts WHERE id=?').get(id),undefined);
+  assert.equal(fresh.db.prepare('SELECT count(*) n FROM workspace_upload_stage_owners').get().n,0);
+  assert.equal(fresh.db.prepare('SELECT count(*) n FROM workspace_artifact_retirements WHERE artifact_id=?').get(id).n,1);
+  assert.equal(f.body(),'known');assert.deepEqual(f.events,before);
+  assert.deepEqual(f.removed,[]);assert.equal(f.openCount(),0);
 });
 
 function pendingStageCharge(store) {

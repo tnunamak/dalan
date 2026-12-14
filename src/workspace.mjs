@@ -1249,6 +1249,7 @@ export class Workspace {
         WHERE a.request_id=x.request_id AND a.status='claimed' AND held.state='active')`);
     const artifactIds=db.prepare('SELECT id FROM artifacts WHERE retention_until IS NOT NULL AND retention_until<=?').all(now).map(row=>row.id);
     const indexed=db.prepare('SELECT 1 FROM artifacts WHERE id=? OR path=? LIMIT 1');
+    const retiring=db.prepare('SELECT 1 FROM workspace_artifact_retirements WHERE artifact_id=? OR path=? LIMIT 1');
     const retire=db.prepare(`INSERT INTO workspace_artifact_retirements(artifact_id,path,file_identity)
       VALUES(?,?,?) ON CONFLICT DO NOTHING`);
     const chargeRetirement=db.prepare(`INSERT INTO workspace_upload_retirement_charges
@@ -1260,12 +1261,14 @@ export class Workspace {
       try {
         this.store.transaction(()=>{
           const row=expiredArtifact.get(id,now);
-          if(!row) return;
+          // A historical overlap may have a different generation recorded
+          // under this ID or pathname. Do not replace its charge or the current index.
+          if(!row||retiring.get(id,row.path)) return;
           const snapshot=workspaceArtifactSnapshot(id,row.path);
           if(!snapshot) return;
           // Move the index and any staging charge to the exact retirement in
           // one commit. A quarantine that may still occupy disk is not free.
-          retire.run(id,row.path,snapshot.identity);
+          if(retire.run(id,row.path,snapshot.identity).changes!==1) throw new Error('artifact retirement was not reserved');
           if(row.kind==='upload'&&row.sealed===0) {
             // Saturate only beyond the largest admission limit; there is no
             // reason to narrow an abnormally large file into the open budget.
@@ -1282,7 +1285,6 @@ export class Workspace {
     // First commit any aged unindexed generation into its own bounded
     // reserve; send it through the same fenced cleanup as other retirements.
     const orphanCutoff=BigInt(Date.parse(now)-24*60*60*1000)*1000000n;
-    const retiring=db.prepare('SELECT 1 FROM workspace_artifact_retirements WHERE artifact_id=? OR path=? LIMIT 1');
     const orphanReserve=db.prepare('SELECT count(*) count,total(byte_charge) bytes FROM workspace_orphan_retirement_charges');
     const chargeOrphan=db.prepare(`INSERT INTO workspace_orphan_retirement_charges
       (artifact_id,path,file_identity,byte_charge) VALUES(?,?,?,?)`);
@@ -1304,7 +1306,7 @@ export class Workspace {
           // count it as a small file or infer ownership from its name.
           const size=Number(observed.size>limit?limit:observed.size);
           if(reserve.count>=ORPHAN_RETIREMENT_RESERVE.count||reserve.bytes+size>ORPHAN_RETIREMENT_RESERVE.bytes) return;
-          retire.run(id,file,observed.identity);
+          if(retire.run(id,file,observed.identity).changes!==1) throw new Error('orphan artifact retirement was not reserved');
           chargeOrphan.run(id,file,observed.identity,size);
         });
       } catch(error) { if(error.code!=='ENOENT') failed({artifact_id:id},error); }
@@ -2298,17 +2300,26 @@ export class Workspace {
       if(result&&typeof result.then==='function') throw new Error('async native upload callback forbidden');
     };
     if(row&&row.claim_id!==claimId) throw new Error('artifact binding mismatch');
+    const retiring=this.store.db.prepare('SELECT 1 FROM workspace_artifact_retirements WHERE artifact_id=? OR path=? LIMIT 1');
+    const assertNotRetiring=(artifact,file)=>{
+      if(retiring.get(artifact,file)) throw coded('upload_generation_retiring','This upload name is still reserved by artifact retirement.');
+    };
     if(!row) {
       if(offset!==0) throw new Error('wrong upload offset');
       requireUploadStageCapacity(this.store.db,requestId,subject,1,bytes.length);
       const globalId=uploadedArtifactId(requestId,claimId,id);
       if(this.store.db.prepare('SELECT 1 FROM artifacts WHERE id=?').get(globalId)) throw new Error('artifact id collision');
       const file=path.join(artifacts,globalId);
+      // This write transaction also fences the cleanup writer. Only give a
+      // deterministic upload name new authority outside an existing retirement.
+      assertNotRetiring(globalId,file);
       this.store.db.prepare('INSERT INTO artifacts(id,request_id,claim_id,kind,path,size,sealed,created_at,retention_until,client_artifact_id,origin_claim_id,origin_epoch) VALUES(?,?,?,?,?,?,0,?,?,?,?,(SELECT epoch FROM claims WHERE request_id=?))')
         .run(globalId,requestId,claimId,'upload',file,0,new Date().toISOString(),this.retention(requestId),id,claimId,requestId);
       row=this.store.db.prepare('SELECT * FROM artifacts WHERE id=?').get(globalId);
     }
     if(!row.sealed) {
+      // An interrupted historical overlap must not restart a mutable upload.
+      if(previous) assertNotRetiring(row.id,row.path);
       const owner=this.store.db.prepare('SELECT principal FROM workspace_upload_stage_owners WHERE artifact_id=?').get(row.id);
       if(owner&&owner.principal!==subject) throw coded('upload_stage_principal_mismatch','This staged upload belongs to a different principal.');
       if(previous&&offset===row.size) requireUploadStageCapacity(this.store.db,requestId,subject,0,bytes.length);
