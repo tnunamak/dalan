@@ -98,6 +98,27 @@ const ORIGINAL_REPORT_WITNESS=`r.receipt_id AS original_receipt_id,r.outcome AS 
     r.created_at AS original_created_at,r.workspace_evidence AS original_workspace_evidence`;
 const ORIGINAL_REPORT_JOIN='LEFT JOIN reports r ON r.request_id=a.request_id AND r.late=0';
 
+const OWNER_COMMAND_WITNESS='c.key_digest,c.receipt';
+const OWNER_COMMAND_JOIN='LEFT JOIN owner_submit_commands c ON c.request_id=a.request_id AND c.owner_hash=a.owner_hash';
+
+// The original command's receipt must agree even if a retained binding and cutoff agree with each other.
+// The existing private admission endpoint also requires its derived key. Older keyed admin submits
+// can have a caller-selected key; their stored receipt still witnesses the original accepted lifetime.
+function matchesOriginalAdmission(row,id,{requireDerivedKey=false}={}) {
+  if(!row||typeof row.receipt!=='string'||row.receipt.length>65_536||
+    typeof row.key_digest!=='string'||!/^[0-9a-f]{64}$/u.test(row.key_digest))return false;
+  try {
+    const consent=parseW2SubmitConsent(id,{minimum:String(row.minimum_seconds),
+      ...(row.seconds===row.minimum_seconds?{}:{shorter:String(row.seconds)})});
+    if(requireDerivedKey&&row.key_digest!==createHash('sha256').update(consent.command_key).digest('hex'))return false;
+    const receipt=JSON.parse(row.receipt);
+    if(receipt?.duplicate!==false)return false;
+    assertW2SubmitReceipt(consent,receipt);
+    return true;
+  } catch {return false;}
+}
+
+
 function matchesOriginalTerminal(row) {
   if(!row||!epochMs(row.occurred_ms))return false;
   if(row.outcome==='cancelled')return row.assignment_status==='cancelled'&&row.original_receipt_id===null&&
@@ -119,9 +140,9 @@ function matchesOriginalTerminal(row) {
 export function readW2Return(db,id,{at,reader}={}) {
   // Read the assignment status and journal presence in one SQLite snapshot. A finish between
   // separate reads would look like a missing receipt even though it committed with the terminal state.
-  const row=db.prepare(`SELECT a.status AS assignment_status,b.seconds,b.minimum_seconds,t.*,${ORIGINAL_REPORT_WITNESS}
+  const row=db.prepare(`SELECT a.status AS assignment_status,b.seconds,b.minimum_seconds,t.*,${ORIGINAL_REPORT_WITNESS},${OWNER_COMMAND_WITNESS}
     FROM w2_return_binding b JOIN assignments a ON a.request_id=b.request_id
-    LEFT JOIN w2_return_terminal t ON t.request_id=b.request_id ${ORIGINAL_REPORT_JOIN}
+    LEFT JOIN w2_return_terminal t ON t.request_id=b.request_id ${ORIGINAL_REPORT_JOIN} ${OWNER_COMMAND_JOIN}
     WHERE b.request_id=?`).get(id);
   if(!row)return null;
   const horizon={kind:'owner-report',seconds:row.seconds,minimum_seconds:row.minimum_seconds};
@@ -131,7 +152,7 @@ export function readW2Return(db,id,{at,reader}={}) {
     return {state:'pending',horizon};
   }
   // Conflicting restore/migration evidence is neither a terminal result nor pending work.
-  if(!matchesOriginalTerminal(row))
+  if(!matchesOriginalTerminal(row)||(row.outcome==='completed'&&!matchesOriginalAdmission(row,id)))
     return {state:'gap',reason:'terminal_journal_conflict',horizon};
   const cutoff=row.outcome==='completed'?witnessedCutoff(row):null;
   const usableClock=epochMs(at)&&at>=row.occurred_ms;
@@ -151,12 +172,12 @@ export function readW2Archive(db,id,reference,{at,reader,now=()=>at}={}) {
   const {receiptId,artifactId,size,sha256}=reference;
   if(typeof receiptId!=='string'||typeof artifactId!=='string'||!Number.isSafeInteger(size)||size<1||
     typeof sha256!=='string'||!/^[0-9a-f]{64}$/.test(sha256))return null;
-  const terminal=db.prepare(`SELECT a.status AS assignment_status,b.seconds,b.minimum_seconds,t.*,${ORIGINAL_REPORT_WITNESS}
+  const terminal=db.prepare(`SELECT a.status AS assignment_status,b.seconds,b.minimum_seconds,t.*,${ORIGINAL_REPORT_WITNESS},${OWNER_COMMAND_WITNESS}
     FROM w2_return_terminal t JOIN w2_return_binding b ON b.request_id=t.request_id
-    JOIN assignments a ON a.request_id=t.request_id AND a.status='finished' ${ORIGINAL_REPORT_JOIN}
+    JOIN assignments a ON a.request_id=t.request_id AND a.status='finished' ${ORIGINAL_REPORT_JOIN} ${OWNER_COMMAND_JOIN}
     WHERE t.request_id=? AND t.receipt_id=? AND t.outcome='completed' AND t.artifact_id=? AND
       t.artifact_size=? AND t.artifact_sha256=?`).get(id,receiptId,artifactId,size,sha256);
-  if(!matchesOriginalTerminal(terminal))return null;
+  if(!matchesOriginalTerminal(terminal)||!matchesOriginalAdmission(terminal,id))return null;
   const cutoff=witnessedCutoff(terminal);
   if(cutoff===null||at<terminal.occurred_ms||at>=cutoff)return null;
   const bytes=readVerifiedOwnerBytes(exactOwnerArtifact(db,id,{kind:'owner-report',artifact_id:artifactId,size,sha256}),reader);
@@ -168,18 +189,9 @@ export function readW2Archive(db,id,reference,{at,reader,now=()=>at}={}) {
 /** The initial owner command receipt is the admission witness, not job status, report state or retained horizon alone. */
 export function readW2Admission(db,id) {
   const missing={state:'unverified'};
-  const row=db.prepare(`SELECT b.seconds,b.minimum_seconds,c.key_digest,c.receipt
-    FROM assignments a JOIN w2_return_binding b ON b.request_id=a.request_id
-    JOIN owner_submit_commands c ON c.request_id=a.request_id AND c.owner_hash=a.owner_hash
+  const row=db.prepare(`SELECT b.seconds,b.minimum_seconds,${OWNER_COMMAND_WITNESS}
+    FROM assignments a JOIN w2_return_binding b ON b.request_id=a.request_id ${OWNER_COMMAND_JOIN}
     WHERE a.request_id=?`).get(id);
-  if(!row||typeof row.receipt!=='string'||row.receipt.length>65_536)return missing;
-  try {
-    const consent=parseW2SubmitConsent(id,{minimum:String(row.minimum_seconds),
-      ...(row.seconds===row.minimum_seconds?{}:{shorter:String(row.seconds)})});
-    if(row.key_digest!==createHash('sha256').update(consent.command_key).digest('hex'))return missing;
-    const receipt=JSON.parse(row.receipt);
-    if(receipt?.duplicate!==false)return missing; // Stored original only; replay's transport flag is not proof.
-    assertW2SubmitReceipt(consent,receipt);
-    return {state:'admitted',horizon:{kind:'owner-report',seconds:row.seconds,minimum_seconds:row.minimum_seconds}};
-  } catch {return missing;}
+  if(!matchesOriginalAdmission(row,id,{requireDerivedKey:true}))return missing;
+  return {state:'admitted',horizon:{kind:'owner-report',seconds:row.seconds,minimum_seconds:row.minimum_seconds}};
 }
