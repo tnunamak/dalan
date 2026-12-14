@@ -18,10 +18,11 @@ try {
   const finish=id=>{ submit(id); const c=store.claim(id,'dot'); store.finish(id,c.claim_id,'completed','done','done'); };
   finish('req_oi_a'); finish('req_oi_b');
   submit('req_oi_c'); store.cancel('req_oi_c','test');
-  submit('req_oi_queued'); // a queued job has no result: nothing for the inbox
   // Causal order on one job: a blocker, then the finish.
   submit('req_oi_g'); const gc=store.claim('req_oi_g','dot'); store.progress('req_oi_g',gc.claim_id,'BLOCKED: need input','local-principal',true);
   store.finish('req_oi_g',gc.claim_id,'completed','done','done');
+  // Submitted last: claims follow the queue's service order, so a job left queued must not stand ahead of one the test claims.
+  submit('req_oi_queued'); // a queued job has no result: nothing for the inbox
   const consumed=()=>store.db.prepare("SELECT count(*) n FROM lifecycle_events WHERE type='consumed'").get().n;
   const positions=()=>store.db.prepare('SELECT * FROM w2_inbox_positions').all();
   const before=consumed();
@@ -69,6 +70,7 @@ try {
   // The position is stored on the bridge: a new process on the same database continues from it.
   store=new Store(file);
   assert.equal(store.readOwnerInboxPage().position,fresh.through);
+  store.cancel('req_oi_queued','test'); // it has stood ahead of later claims in the service order
   finish('req_oi_h');
   assert.deepEqual(store.readOwnerInboxPage().events.map(e=>e.requestId),['req_oi_h']);
 
