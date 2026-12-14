@@ -34,6 +34,18 @@ dalan materialize REQUEST_ID --dir ~/code/REPO --approve
 
 When the preview reports `standing_grant`, publication does not need `--approve`. Use `--standing-only` to publish only when standing permission already covers a successful, current result. Do not combine it with `--approve`. The preview does not reserve authority: Dalan checks the result and both grants again before the push and before opening the draft. A pushed branch is not confirmation that the draft was opened.
 
+## What is bound, and the audit line
+
+- **Caller.** `dalan materialize` and `dalan_publish` read the job with the owner receipt this bridge home saved when the job was submitted. A caller with only a request ID, or from another home, is refused with `unknown_request`.
+- **Patch.** Only the sealed patch is published: its SHA-256 must match the report, and the result is checked again before the push and before the draft opens.
+- **Destination.** The draft is always a draft, on a new `dalan/REQUEST_ID` branch of the job's repository, pushed only to the one remote whose push URL matches it. Uncommitted files in the clone are never used: the commit is built from the job's pinned base in a private index.
+- **Once per job.** A second call finds the same branch and draft and returns the same URL.
+- **Audit.** Each published job adds one line to `materialize-audit.jsonl`, next to `materialize.json`, with the time, request ID, repository, patch digest, branch, head commit and draft URL.
+
+## From an agent with no terminal
+
+The MCP tool `dalan_publish` takes `request_id`, `dir` (the absolute path of the local clone) and `dry_run`. It runs the same code as `dalan materialize`. `dry_run` defaults to `true`: the first call previews and changes nothing. With `dry_run` set to `false` it publishes only when a standing grant in `materialize.json` covers the repository, and it returns the draft pull request URL. It never passes `--approve`. When the policy is `per_pr` it returns the error `owner_approval_required`, whose fix is the exact command for the owner to run: `dalan materialize REQUEST_ID --dir DIR --approve`. Any other refusal comes back as `not_published` with the reason, what it means and the fix.
+
 ## If it refuses
 
 | Reason | What to check |
@@ -43,6 +55,24 @@ When the preview reports `standing_grant`, publication does not need `--approve`
 | `relationship_ended` | The relationship attached to this job ended. A new connection does not restore publication authority for this result. |
 | `materialize_grant_unsafe` | The policy must be a regular, non-symlink file that the current user owns, with mode 0600. |
 | `materialize_grant_invalid` | The policy must contain a supported mode and valid repository or organization grant entries. |
+| `per_pr_approval_required` | The policy asks for approval of each job. Run `dalan materialize REQUEST_ID --dir DIR --approve` if you approve this patch. |
+| `attachment_standing_publication_forbidden` | The job came through an attachment, which cannot publish on a standing grant. Review it, then approve it or apply it. |
+| `attachment_lineage_unverified` | The attachment the job came through could not be verified. Apply the patch yourself with `dalan apply`. |
+| `patch_outside_scope` | The patch changes files outside what the job was allowed to change. It is kept, not pushed. Review it and use `dalan apply`. |
+| `report_not_completed` | The worker did not report a completed result. Read it with `dalan result REQUEST_ID`. |
+
+The CLI prints the same meaning and fix after `Not published:`. These failures happen before anything is pushed, and each message names its fix:
+
+| Code | What to do |
+|---|---|
+| `gh_missing` | Install the GitHub CLI (https://cli.github.com) and run `gh auth login`. |
+| `gh_not_signed_in` | Run `gh auth login`. |
+| `no_push_remote` | The clone has no single GitHub push URL for the job's repository. The message lists the remotes found. Run `git -C DIR remote set-url --push origin git@github.com:OWNER/REPO.git`, or `git -C DIR remote add origin ...` when there is no remote. An ssh alias such as `git@ALIAS:OWNER/REPO.git` is accepted when `ssh -G ALIAS` resolves to github.com. |
+| `push_remote_ambiguous` | More than one remote matches. Remove all but one. |
+| `forge_unsupported` | A remote points at a host other than github.com. Dalan publishes to GitHub only. Run `dalan apply REQUEST_ID --dir DIR` and push it yourself. |
+| `git_identity_missing` | Run `git -C DIR config user.name "Your Name"` and `git -C DIR config user.email you@example.com`. |
+
+When a `git` or `gh` step fails after these checks, the error ends with the last 600 characters of its own message, with secrets removed.
 
 For local files, use `dalan apply REQUEST_ID --dir PATH`. It records `applied` once the local write is confirmed. To record your review without changing files, use `dalan decide REQUEST_ID accepted`. Neither command publishes.
 

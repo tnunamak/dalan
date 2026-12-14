@@ -1,0 +1,187 @@
+#!/usr/bin/env node
+// Publishing from any client: every refusal names its fix, and the MCP tool previews by default and never approves.
+// Offline: a local bare remote stands in for GitHub, a fake gh answers every call, a fake ssh resolves host aliases.
+import assert from 'node:assert/strict';
+import childProcess, { spawnSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { syncBuiltinESMExports } from 'node:module';
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { materialize, materializeDecision, publicationReasonHelp } from '../src/patch-apply.mjs';
+import { callTool, TOOLS } from '../src/mcp-stdio.mjs';
+
+const root = fs.realpathSync(fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'publish-any-client-')));
+const saved = { ...process.env };
+const repoName = 'example-owner/example-repo';
+const remote = 'https://github.com/' + repoName + '.git';
+const git = (dir, ...args) => { const r = spawnSync('git', ['-C', dir, ...args], { encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
+const executable = (file, body) => fs.writeFileSync(file, '#!' + process.execPath + '\n' + body, { mode: 0o700 });
+const reject = async (promise, code, ...texts) => {
+  const error = await promise.then(() => assert.fail('expected a refusal'), e => e);
+  assert.equal(error.local_code, code, error.message);
+  for (const text of texts) assert.ok(`${error.message}\n${(error.fix ?? []).join('\n')}`.includes(text), `${code}: missing "${text}" in ${error.message} / ${error.fix}`);
+  return error;
+};
+
+try {
+  process.env.HOME = path.join(root, 'home'); fs.mkdirSync(process.env.HOME);
+  process.env.TMPDIR = path.join(root, 'scratch'); fs.mkdirSync(process.env.TMPDIR);
+  for (const key of Object.keys(process.env)) if (/^GIT_(AUTHOR|COMMITTER|CONFIG)/.test(key)) delete process.env[key];
+  process.env.GIT_CONFIG_NOSYSTEM = '1';
+  const bare = path.join(root, 'remote.git'), work = path.join(root, 'work');
+  git(root, 'init', '--bare', bare); git(root, 'init', '-b', 'main', work);
+  git(work, 'config', 'user.name', 'Fixture'); git(work, 'config', 'user.email', 'fixture@example.invalid');
+  fs.writeFileSync(path.join(work, 'a.txt'), 'before\n'); git(work, 'add', '.'); git(work, 'commit', '-m', 'base');
+  git(work, 'remote', 'add', 'origin', bare); git(work, 'push', 'origin', 'main');
+  const base = git(work, 'rev-parse', 'HEAD');
+  fs.writeFileSync(path.join(work, 'a.txt'), 'after\n');
+  const patch = Buffer.from(git(work, 'diff') + '\n'); git(work, 'checkout', '--', 'a.txt');
+  git(work, 'remote', 'set-url', 'origin', remote);
+
+  // git rewrites the GitHub URL to the bare remote; a marker file makes the push fail with git's own words.
+  process.env.DALAN_GIT = path.join(root, 'git-stub'); process.env.DALAN_GH = path.join(root, 'gh-stub'); process.env.DALAN_SSH = path.join(root, 'ssh-stub');
+  const aliasHost = path.join(root, 'alias-host');
+  executable(process.env.DALAN_GIT, `const fs=require('node:fs'),{spawnSync}=require('node:child_process');const args=process.argv.slice(2);
+    const urls=[${JSON.stringify(remote)},'git@work-gh:example-owner/example-repo.git'];
+    if(args.includes('push')&&fs.existsSync(${JSON.stringify(path.join(root, 'push-denied'))})) {
+      console.error('remote: Permission to example-owner/example-repo.git denied to bot.\\nfatal: unable to access with token '+${JSON.stringify('ghp_' + 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8')});process.exit(1);
+    }
+    const r=spawnSync('git',args.map(a=>urls.includes(a)?${JSON.stringify(bare)}:a),{stdio:'inherit'});process.exit(r.status??1);`);
+  executable(process.env.DALAN_SSH, `const fs=require('node:fs');
+    const alias=process.argv.at(-1);
+    console.log('hostname '+(alias!=='work-gh'?alias:fs.existsSync(${JSON.stringify(aliasHost)})?fs.readFileSync(${JSON.stringify(aliasHost)},'utf8'):'github.com'));`);
+  executable(process.env.DALAN_GH, `const fs=require('node:fs'),{execFileSync}=require('node:child_process');const a=process.argv.slice(2);
+    if(a[0]==='auth') { if(fs.existsSync(${JSON.stringify(path.join(root, 'signed-out'))})) { console.error('You are not logged into any GitHub hosts. To log in, run: gh auth login'); process.exit(1); } process.exit(0); }
+    if(a[0]==='repo') console.log('main');
+    else if(a[1]==='create') { fs.writeFileSync(${JSON.stringify(path.join(root, 'pull'))},a[a.indexOf('--head')+1]); console.log('https://github.com/example-owner/example-repo/pull/1'); }
+    else if(a[1]==='list') console.log('https://github.com/example-owner/example-repo/pull/1');
+    else if(a[0]==='api') {
+      const head=fs.readFileSync(${JSON.stringify(path.join(root, 'pull'))},'utf8');
+      const sha=execFileSync('git',['--git-dir',${JSON.stringify(bare)},'rev-parse','refs/heads/'+head],{encoding:'utf8'}).trim();
+      console.log(['example-owner/example-repo',sha,head,'example-owner/example-repo','main','open','true'].join(' '));
+    } else process.exit(1);`);
+
+  const grantFile = path.join(process.env.HOME, 'materialize.json');
+  fs.writeFileSync(grantFile, JSON.stringify({ mode: 'standing', grant: ['org:example-owner'] }), { mode: 0o600 });
+  const authority = { relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner'] };
+  const row = id => ({ request_id: id, status: 'finished', publication_authority: authority,
+    assignment: { execution_scope: 'implementation', scope_paths: ['a.txt'], title: 'Change a', inputs: [{ github_repo: repoName, base_sha: base }] },
+    report: { outcome: 'completed', summary: 'Changed a.txt', created_at: '2026-12-14T00:00:00.000Z', receipt_id: 'receipt_fixture', workspace_evidence: { patch_artifact: { artifact_id: 'artifact-test', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex') } } } });
+  const publish = (id, dir = work) => { const got = row(id); return materialize({ id, got, dir, grantFile, download: async () => patch, recheck: async () => got }); };
+
+  // gh is not installed, then not signed in.
+  const realGh = process.env.DALAN_GH;
+  process.env.DALAN_GH = path.join(root, 'no-such-gh');
+  await reject(publish('anyclient_ghmissing'), 'gh_missing', 'https://cli.github.com', 'gh auth login');
+  process.env.DALAN_GH = realGh;
+  fs.writeFileSync(path.join(root, 'signed-out'), '');
+  await reject(publish('anyclient_signedout'), 'gh_not_signed_in', 'not logged into any GitHub hosts', 'run gh auth login');
+  fs.unlinkSync(path.join(root, 'signed-out'));
+
+  // No matching push URL: name the repo and the remotes, and give the exact command.
+  git(work, 'remote', 'set-url', 'origin', 'https://github.com/someone-else/other.git');
+  await reject(publish('anyclient_mismatch'), 'no_push_remote', 'materialize requires one matching GitHub push URL', repoName,
+    'origin https://github.com/someone-else/other.git', 'git -C ' + work + ' remote set-url --push origin git@github.com:' + repoName + '.git');
+  git(work, 'remote', 'remove', 'origin');
+  await reject(publish('anyclient_noremote'), 'no_push_remote', 'remotes found: none', 'git -C ' + work + ' remote add origin git@github.com:' + repoName + '.git');
+  // Another forge is refused for what it is.
+  git(work, 'remote', 'add', 'origin', 'git@gitlab.example.org:example-owner/example-repo.git');
+  await reject(publish('anyclient_gitlab'), 'forge_unsupported', 'Dalan publishes to GitHub only', 'dalan apply anyclient_gitlab --dir ' + work, 'push it yourself');
+  // An ssh alias for GitHub is accepted when ssh resolves it; one that resolves elsewhere is refused with the fix.
+  git(work, 'remote', 'set-url', 'origin', 'git@work-gh:example-owner/example-repo.git');
+  fs.writeFileSync(aliasHost, 'example.org');
+  await reject(publish('anyclient_alias_other'), 'no_push_remote', 'git@work-gh:example-owner/example-repo.git', 'remote set-url --push origin');
+  process.env.DALAN_SSH = path.join(root, 'no-such-ssh');
+  await reject(publish('anyclient_alias_nossh'), 'no_push_remote', 'remote set-url --push origin');
+  process.env.DALAN_SSH = path.join(root, 'ssh-stub');
+  fs.unlinkSync(aliasHost);
+
+  // git has no author identity: say how to set one before anything is pushed.
+  git(work, 'config', '--unset', 'user.name'); git(work, 'config', '--unset', 'user.email'); git(work, 'config', 'user.useConfigOnly', 'true');
+  await reject(publish('anyclient_identity'), 'git_identity_missing', 'git -C ' + work + ' config user.name "Your Name" && git -C ' + work + ' config user.email you@example.com');
+  git(work, 'config', 'user.name', 'Fixture'); git(work, 'config', 'user.email', 'fixture@example.invalid');
+  assert.equal(git(root, '--git-dir=' + bare, 'for-each-ref', 'refs/heads/dalan'), '', 'no refusal pushed a branch');
+
+  // A failed git or gh command says what it said, redacted and bounded.
+  fs.writeFileSync(path.join(root, 'push-denied'), '');
+  const denied = await publish('anyclient_pushdenied').then(() => assert.fail('expected a failed push'), e => e);
+  assert.match(denied.message, /create scoped remote branch failed \(exit 1\): remote: Permission to example-owner\/example-repo\.git denied to bot\./);
+  assert.doesNotMatch(denied.message, /ghp_a1B2/);
+  assert.ok(denied.message.length < 900);
+  fs.unlinkSync(path.join(root, 'push-denied'));
+
+  // The aliased remote publishes, and the draft comes back with its URL.
+  const done = await publish('anyclient_alias_ok');
+  assert.equal(done.published, true); assert.match(done.pr_url, /\/pull\/1$/);
+  // One audit line with the sealed patch digest and the draft; a second call returns the same draft and adds no line.
+  const auditFile = path.join(path.dirname(grantFile), 'materialize-audit.jsonl');
+  const lines = () => fs.readFileSync(auditFile, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  assert.deepEqual(lines().map(({ request_id, repo, patch_sha256, pr_url }) => ({ request_id, repo, patch_sha256, pr_url })),
+    [{ request_id: 'anyclient_alias_ok', repo: repoName, patch_sha256: createHash('sha256').update(patch).digest('hex'), pr_url: done.pr_url }]);
+  assert.equal(fs.statSync(auditFile).mode & 0o777, 0o600);
+  const again = await publish('anyclient_alias_ok');
+  assert.equal(again.pr_url, done.pr_url, 'a second publish returns the first draft');
+  assert.equal(lines().length, 1, 'a replay adds no audit line');
+
+  // Every refusal reason the decision can return carries a meaning and a fix.
+  const owner = { mode: 'per_pr', grant: ['repo:' + repoName] };
+  const reasons = new Set([
+    materializeDecision(owner, repoName, 'anyclient_reason', authority).reason,
+    materializeDecision(null, repoName, 'anyclient_reason', authority).reason,
+    materializeDecision(owner, repoName, 'anyclient_reason', null).reason,
+    materializeDecision(owner, repoName, 'anyclient_reason', { ...authority, ended: true }).reason,
+    materializeDecision(owner, repoName, 'anyclient_reason', { ...authority, publish_restriction: 'attachment_standing_publication_forbidden' }).reason,
+    materializeDecision(owner, repoName, 'anyclient_reason', { ...authority, publish_restriction: 'attachment_lineage_unverified' }).reason,
+    'patch_outside_scope', 'report_not_completed',
+  ]);
+  assert.deepEqual([...reasons].sort(), ['attachment_lineage_unverified', 'attachment_standing_publication_forbidden', 'no_standing_grant', 'no_work_grant',
+    'patch_outside_scope', 'per_pr_approval_required', 'relationship_ended', 'report_not_completed']);
+  for (const reason of reasons) assert.match(publicationReasonHelp(reason, 'anyclient_reason', '/clone'), /\. Fix: \S/, reason);
+  assert.match(publicationReasonHelp('per_pr_approval_required', 'anyclient_reason', '/clone'), /dalan materialize anyclient_reason --dir \/clone --approve/);
+  assert.equal(publicationReasonHelp('standing_grant', 'anyclient_reason'), '');
+
+  // MCP: dalan_publish previews by default and never sends --approve.
+  assert.ok(TOOLS.some(tool => tool.name === 'dalan_publish'));
+  const original = childProcess.spawn, seen = [];
+  let decision;
+  childProcess.spawn = (_file, argv) => {
+    const child = new EventEmitter();
+    child.stdin = Object.assign(new EventEmitter(), { end() { queueMicrotask(() => {
+      const [, command, id, ...flags] = argv; seen.push([command, id, ...flags]);
+      const body = { request_id: id, repo: repoName, base_sha: base, files: ['a.txt'], decision, ...(decision.push && !flags.includes('--dry-run') ? { pr_url: 'https://github.com/' + repoName + '/pull/7', branch: decision.branch } : {}) };
+      child.stdout.emit('data', JSON.stringify(body) + '\n'); child.emit('close', 0, null);
+    }); } });
+    child.stdout = new EventEmitter(); child.stderr = new EventEmitter();
+    return child;
+  };
+  syncBuiltinESMExports();
+  try {
+    const id = 'anyclient_mcp_1', dir = '/home/me/code/example repo';
+    decision = { push: true, draft_pr: true, needs_approval: false, branch: 'dalan/' + id, reason: 'standing_grant' };
+    let reply = await callTool('dalan_publish', { request_id: id, dir });
+    assert.deepEqual(seen.at(-1).slice(0, 4), ['materialize', id, '--dir', dir]);
+    assert.ok(seen.at(-1).includes('--dry-run'), 'omitting dry_run previews');
+    assert.equal(reply.isError, undefined); assert.equal(reply.structuredContent.dry_run, true); assert.equal(reply.structuredContent.pr_url, undefined);
+    reply = await callTool('dalan_publish', { request_id: id, dir, dry_run: false });
+    assert.ok(!seen.at(-1).includes('--dry-run')); assert.equal(reply.structuredContent.pr_url, 'https://github.com/' + repoName + '/pull/7');
+    decision = { push: false, draft_pr: false, needs_approval: true, branch: 'dalan/' + id, reason: 'per_pr_approval_required' };
+    reply = await callTool('dalan_publish', { request_id: id, dir, dry_run: false });
+    assert.equal(reply.isError, true); assert.equal(reply.structuredContent.code, 'owner_approval_required');
+    assert.deepEqual(reply.structuredContent.fix, ['dalan materialize ' + id + ' --dir \'' + dir + '\' --approve']);
+    decision = { push: false, draft_pr: false, needs_approval: false, branch: 'dalan/' + id, reason: 'no_standing_grant' };
+    reply = await callTool('dalan_publish', { request_id: id, dir, dry_run: false });
+    assert.equal(reply.structuredContent.code, 'not_published'); assert.match(reply.structuredContent.error, /owner policy is absent/);
+    assert.equal(seen.some(call => call.includes('--approve')), false, 'dalan_publish never passes --approve');
+    await assert.rejects(async () => { const bad = await callTool('dalan_publish', { request_id: id, dir: 'relative/dir' }); assert.equal(bad.isError, true); throw new Error('refused'); }, /refused/);
+    assert.equal(seen.length, 4, 'a relative dir never reaches the CLI');
+  } finally {
+    childProcess.spawn = original; syncBuiltinESMExports();
+  }
+  console.log('PASS publish from any client: prerequisites, remotes, identity, redacted failures, reason help, MCP preview and approval');
+} finally {
+  for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
+  Object.assign(process.env, saved);
+  fs.rmSync(root, { recursive: true, force: true });
+}

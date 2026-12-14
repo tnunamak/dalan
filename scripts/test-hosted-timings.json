@@ -60,6 +60,7 @@
   "node scripts/portable-runtime-security-e2e.mjs": 21.1,
   "node scripts/pr-preflight-e2e.mjs": 11.2,
   "node scripts/publication-grant-test.mjs": 20.8,
+  "node scripts/publish-from-any-client-test.mjs": 5,
   "node scripts/pull-catalog-hash-test.mjs": 11.0,
   "node scripts/pull-queue-test.mjs": 8.1,
   "node scripts/regrant-question-fencing-test.mjs": 10.4,

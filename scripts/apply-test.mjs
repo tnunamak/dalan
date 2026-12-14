@@ -316,6 +316,7 @@ try {
   executable(ghBin,`
     const fs=require('node:fs'),{execFileSync}=require('node:child_process');
     const args=process.argv.slice(2);
+    if(args[0]==='auth') process.exit(0);
     if(args[0]==='repo' && args[1]==='view') console.log('main');
     else if(args[0]==='pr' && args[1]==='create') {
       fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(args)+'\\n');

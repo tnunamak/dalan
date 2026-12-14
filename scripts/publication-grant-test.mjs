@@ -46,6 +46,7 @@ try {
       process.exit(r.status??1);
     }`);
   executable(process.env.DALAN_GH, `const fs=require('node:fs');const a=process.argv.slice(2);fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(['gh',...a])+'\\n');
+    if(a[0]==='auth') process.exit(0);
     if(a[0]==='repo') console.log('main'); else if(a[1]==='create') {
       if(fs.existsSync(${JSON.stringify(path.join(root,'move-head'))})) {
         const branch=a[a.indexOf('--head')+1];
