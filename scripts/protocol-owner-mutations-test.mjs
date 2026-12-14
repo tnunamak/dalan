@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {createHash} from 'node:crypto';
 import {Store} from '../src/store.mjs';
 import {answerProtocolQuestion,cancelProtocolJob,requesterCancelReason,REQUESTER_CANCEL_REASON_MAX_BYTES} from '../src/protocol-owner-mutations.mjs';
 import {registerSecret} from '../src/redaction.mjs';
@@ -63,7 +64,8 @@ try {
   unchanged(id,()=>answerProtocolQuestion(store,id,'question','yes','wrong',command),/owner/);
   unchanged(id,()=>answerProtocolQuestion(store,id,'question','yes',token,{...command,revision:0}),/revision_conflict/);
   const receipt=answerProtocolQuestion(store,id,'question','yes',token,command);
-  assert.deepEqual(receipt,{request_id:id,question_id:'question',answered:true,revision:command.revision+1});
+  assert.deepEqual(receipt,{request_id:id,question_id:'question',answered:true,
+    answer_digest:createHash('sha256').update('yes').digest('hex'),revision:command.revision+1});
   assert.equal(store.questions(id)[0].answer,'yes');
   assert.equal(store.protocolFacts(id).filter(x=>x.type==='answered').length,1);
   const answered=store.protocolFacts(id).at(-1);
@@ -120,10 +122,10 @@ try {
   assert.equal(snapshot(cancelId),afterCancel);
   const oldId='epoch-case',old=submit(oldId);ask(oldId,old,'old-question');
   now+=1001;
-  unchanged(oldId,()=>answerProtocolQuestion(store,oldId,'old-question','yes',token,context(oldId,'expired-answer')),/expired|lease/i);
+  unchanged(oldId,()=>answerProtocolQuestion(store,oldId,'old-question','yes',token,context(oldId,'expired-answer')),/no longer open/i);
   const fresh=store.claim(oldId,'offline-next',subject,10,null,'dot','next-acquisition',1000,context(oldId,'next-claim'));
   assert.equal(fresh.epoch,old.epoch+1);
-  unchanged(oldId,()=>answerProtocolQuestion(store,oldId,'old-question','yes',token,context(oldId,'old-answer')),/STALE_EPOCH/);
+  unchanged(oldId,()=>answerProtocolQuestion(store,oldId,'old-question','yes',token,context(oldId,'old-answer')),/no longer open/i);
   unchanged(oldId,()=>store.consumeAnswer(oldId,fresh.claim_id,'old-question',subject,'dot',context(oldId,'old-consume')),/STALE_EPOCH/);
   assert.equal(store.questions(oldId)[0].consumed_at,null);
   const finished='finished-case',finishedClaim=submit(finished);

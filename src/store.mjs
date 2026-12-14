@@ -103,7 +103,7 @@ function scopePathsOrNull(paths) {
   try { return JSON.parse(paths); } catch { return null; }
 }
 
-export const SUPPORTED_SCHEMA_VERSION = 83;
+export const SUPPORTED_SCHEMA_VERSION = 84;
 const ADMISSION_RESERVATION_MS = 15_000;
 const monotonicMs=()=>Number(process.hrtime.bigint())/1e6;
 function systemBootId() {
@@ -122,6 +122,7 @@ export function validateProtocol(value) {
 }
 
 const questionError=(code,message)=>Object.assign(new Error(`${code}: ${message}`),{code});
+const staleQuestion=()=>Object.assign(new Error('This question is no longer open for answers.'),{code:'stale_question'});
 // A purpose other than clarification marks a question only a human may answer. SQLite cannot change a CHECK in place, so the schema 67 list below is the whole set.
 // A bridge handoff starts with a separate short deadline. Observing or replaying the grant never starts it.
 // A fenced start restores its working lease (worker cap or HANDOFF_WORK_LEASE_MS), the lease
@@ -1363,6 +1364,23 @@ export class Store {
       }
       // An added table: an older binary opens it and ignores it.
       if(version<83) { migrateHeldFollowups(this.db); this.db.exec('PRAGMA user_version=83;'); }
+      if(version<84) {
+        if(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='job_questions'").get()) {
+          if(!this.db.prepare("SELECT 1 FROM pragma_table_info('job_questions') WHERE name='answer_digest'").get())
+            this.db.exec('ALTER TABLE job_questions ADD COLUMN answer_digest TEXT');
+          const pending=this.db.prepare('SELECT rowid AS id,answer FROM job_questions WHERE answer IS NOT NULL AND answer_digest IS NULL LIMIT 500');
+          const save=this.db.prepare('UPDATE job_questions SET answer_digest=? WHERE rowid=?');
+          for(let batch;(batch=pending.all()).length;) for(const row of batch) save.run(hash(row.answer),row.id);
+          this.db.exec(`CREATE TRIGGER IF NOT EXISTS job_question_answer_set_once
+            BEFORE UPDATE OF answer,answered_at,answer_digest ON job_questions
+            WHEN (OLD.answer IS NOT NULL AND NEW.answer IS NOT OLD.answer)
+              OR (OLD.answered_at IS NOT NULL AND NEW.answered_at IS NOT OLD.answered_at)
+              OR (OLD.answer_digest IS NOT NULL AND NEW.answer_digest IS NOT OLD.answer_digest)
+              OR (NEW.answer IS NOT NULL AND NEW.answered_at IS NOT NULL AND NEW.answer_digest IS NULL)
+            BEGIN SELECT RAISE(ABORT, 'question answers are set once'); END;`);
+        }
+        this.db.exec('PRAGMA user_version=84;');
+      }
       // Additive registry retention rules also apply to databases already at schema 82.
       // Optional per-grant expiry: NULL keeps a grant open-ended, so existing grants never end.
       if(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tool_grants'").get()&&!this.db.prepare("SELECT 1 FROM pragma_table_info('tool_grants') WHERE name='expires_at'").get()) this.db.exec('ALTER TABLE tool_grants ADD COLUMN expires_at TEXT');
@@ -3973,13 +3991,17 @@ export class Store {
     // The purpose joins the stored command only when it is not the default, so a clarification keeps its pre-existing receipt identity.
     return this.progress(id,claimId,`QUESTION: ${text}`,subject,false,worker,{questionId,text,...(purpose==='clarification'?{}:{purpose})},ctx,connectionId);
   }
-  assertQuestionGrant(id,question) {
+  assertQuestionGrant(id,question,{minimalAnswerError=false}={}) {
     const claim=this.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id);
-    if(!claim||claim.state!=='active'||claim.claim_id!==question.claim_id||claim.epoch!==question.epoch) throw questionError('STALE_EPOCH','question belongs to an earlier grant. Ask the worker to claim or continue this assignment and ask a new question with a new ID; then answer that new question.');
+    if(!claim||claim.state!=='active'||claim.claim_id!==question.claim_id||claim.epoch!==question.epoch) {
+      if(minimalAnswerError) throw staleQuestion();
+      throw questionError('STALE_EPOCH','question belongs to an earlier grant. Ask the worker to claim or continue this assignment and ask a new question with a new ID; then answer that new question.');
+    }
     try { return this.assertClaim(id,question.claim_id,question.subject,question.worker); }
     catch(error) {
       let refusal;try{refusal=JSON.parse(error.message);}catch{throw error;}
       if(refusal.error!=='lease_expired') throw error;
+      if(minimalAnswerError) throw staleQuestion();
       throw new Error(JSON.stringify({...refusal,message:`The lease for question ${question.question_id} on ${id} expired. Ask the worker to reclaim this assignment and ask a new question with a new ID; then answer that new question. This unanswered question remains an audit fact and grants no authority.`}));
     }
   }
@@ -4037,16 +4059,17 @@ export class Store {
     const declined=()=>this.db.prepare('SELECT 1 FROM continuing_question_declines WHERE request_id=? AND question_id=?').get(id,questionId);
     // Owner authorization is checked by the caller. A receipt for an exact stored
     // answer does not renew or transfer the worker's consume authority.
-    if(allowExactReplay&&question?.answered_at!=null&&question.answer===text&&!declined()) return {request_id:id,question_id:questionId,answered:true};
+    if(allowExactReplay&&question?.answered_at!=null&&question.answer===text&&!declined()) return {request_id:id,question_id:questionId,answered:true,answer_digest:question.answer_digest};
     if(['finished','cancelled'].includes(assignment.status)) throw questionError('TERMINAL','assignment is terminal');
     if(!question) throw questionError('NO_QUESTION','question does not exist');
-    const claim=this.assertQuestionGrant(id,question);
+    const claim=this.assertQuestionGrant(id,question,{minimalAnswerError:true});
     if(declined())throw questionError('ALREADY_ANSWERED','question was declined');
     if(question.answered_at!==null) throw questionError('ALREADY_ANSWERED','question already has an answer');
-    this.db.prepare('UPDATE job_questions SET answer=?,answered_at=? WHERE request_id=? AND question_id=?').run(text,this.stamp(),id,questionId);
+    const answerDigest=hash(text);
+    this.db.prepare('UPDATE job_questions SET answer=?,answered_at=?,answer_digest=? WHERE request_id=? AND question_id=?').run(text,this.stamp(),answerDigest,id,questionId);
     this.lifecycle(id,'waiting','owner',`question:answer:${questionId}`,claim);
     this.notifyQuestionDecision(id,questionId,claim,false);
-    return {request_id:id,question_id:questionId,answered:true};
+    return {request_id:id,question_id:questionId,answered:true,answer_digest:answerDigest};
   }
   notifyQuestionDecision(id,questionId,claim,declined) {
     this.db.prepare(`UPDATE notifications SET state='suppressed',last_error='structured question answered'

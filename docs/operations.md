@@ -90,7 +90,7 @@ No columns read by these four callers remain uncovered. Aggregation and result-I
 
 ## Versions and upgrades
 
-**Rollback from schema 83.** Restore a backup taken before the upgrade before starting an older binary. Do not open or relabel the schema-83 database with the older version.
+**Rollback from schema 84.** Restore a backup taken before the upgrade before starting an older binary. Do not open or relabel the schema-84 database with the older version.
 
 **Versions.** Package releases and SQLite schema numbers are
 separate. Each package release supports one schema number (Dalan 0.9.76 supports schema 82); the release notes give it for each release. The recorded
