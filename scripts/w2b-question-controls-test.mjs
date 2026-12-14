@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {Store} from '../src/store.mjs';
 import {createHash} from 'node:crypto';
+import {mkdtempSync,realpathSync,rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {Store} from '../src/store.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -196,4 +199,61 @@ test('an exact stale CLI receipt remains stale and leaves no plaintext in the sa
   assert.equal(entry.state,'stale');
   assert.equal(Object.hasOwn(entry,'text'),false);
   assert.equal(entry.text_sha256,digest(text));
+});
+
+function answerFixture(store,id) {
+  store.submit({schema_version:1,request_id:id,brief:'Synthetic answer fixture'},{mode:'none'},null,'synthetic-owner');
+  const {claim_id}=store.claim(id,'fixture-worker','local-principal',100);
+  store.askQuestion(id,claim_id,'Q','Which fixture choice?');
+  return claim_id;
+}
+
+test('W2b-11: answer, timestamp and receipt digest are set once and v83 answers are backfilled',t=>{
+  const root=mkdtempSync(join(realpathSync(tmpdir()),'w2b-j1-'));
+  const file=join(root,'fixture.db');
+  const store=new Store(file);
+  const id='req_w2b_answer_frozen', value='Original synthetic answer';
+  const wanted=createHash('sha256').update(value).digest('hex');
+  try {
+    answerFixture(store,id);
+    const receipt=store.answerQuestion(id,'Q',value);
+    assert.equal(receipt.answer_digest,wanted);
+    assert.deepEqual(store.answerQuestion(id,'Q',value),receipt);
+    const row=()=>store.db.prepare('SELECT answer,answered_at,answer_digest FROM job_questions WHERE request_id=?').get(id);
+    const before=row();
+    for(const col of ['answer','answered_at','answer_digest']) {
+      assert.throws(()=>store.db.prepare(`UPDATE job_questions SET ${col}=? WHERE request_id=?`).run('tampered',id), /question answers are set once/);
+      assert.throws(()=>store.db.prepare(`UPDATE job_questions SET ${col}=NULL WHERE request_id=?`).run(id), /question answers are set once/);
+    }
+    assert.deepEqual(row(),before);
+    store.db.exec('DROP TRIGGER job_question_answer_set_once; ALTER TABLE job_questions DROP COLUMN answer_digest; PRAGMA user_version=83;');
+  } finally { store.db.close(); }
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  const reopened=new Store(file);
+  t.after(()=>reopened.db.close());
+  const restored=reopened.db.prepare('SELECT answer,answered_at,answer_digest FROM job_questions WHERE request_id=?').get(id);
+  assert.equal(restored.answer,value);
+  assert.equal(restored.answer_digest,wanted);
+  assert.equal(reopened.answerQuestion(id,'Q',value).answer_digest,wanted);
+  assert.throws(()=>reopened.db.prepare('UPDATE job_questions SET answer=NULL WHERE request_id=?').run(id), /question answers are set once/);
+});
+
+test('W2b-17: both lost and replaced grants refuse with the same safe question error',t=>{
+  let now=1000000;
+  const store=new Store(':memory:',{now:()=>now,limits:{leaseMs:100},resumeIdleMs:0});
+  t.after(()=>store.db.close());
+  const id='req_w2b_private_stale_fixture';
+  answerFixture(store,id);
+  now+=200;
+  const attempt=()=>store.answerQuestion(id,'Q','Synthetic late answer');
+  const assertStale=()=>assert.throws(attempt,err=>{
+    assert.equal(err.code,'stale_question');
+    assert.equal(err.message,'This question is no longer open for answers.');
+    return true;
+  });
+  assertStale();
+  const prior=store.db.prepare('SELECT * FROM job_questions WHERE request_id=?').get(id);
+  assert(store.claim(id,'replacement-worker','replacement-principal',100).claim_id);
+  assertStale();
+  assert.deepEqual(store.db.prepare('SELECT * FROM job_questions WHERE request_id=?').get(id),prior);
 });
