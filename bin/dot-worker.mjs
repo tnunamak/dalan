@@ -17,6 +17,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomBytes, randomUUID, createHash, createHmac } from 'node:crypto';
 import { explainStatus } from '../src/status-evidence.mjs';
+import { currentSession } from '../src/wake.mjs';
+import { newSessionNotice } from '../src/work-recovery.mjs';
 import { formatStatusSummary, ownerAttentionLine, T3_STOP_FENCE_LINE } from '../src/status-summary.mjs';
 import { explainMetrics } from '../src/lifecycle.mjs';
 import { normalizeMeta, metaFields, deriveObjectives } from '../src/objectives.mjs';
@@ -1006,6 +1008,10 @@ async function main() {
       }
       const headers=getReadHeaders(id); result=await request('/get?id='+encodeURIComponent(id)+(headers['x-operator-key']||args.includes('--peek')?'&peek=1':''),'GET',null,headers); if(!id.startsWith('msg_')) indexArtifacts(id,result);
       if(!id.startsWith('msg_')&&result?.status==='finished') result.verification_evidence=jobVerification(result);
+      // v3 W2b-32: a different session than the job recorded is reading it back; say the original did not resume.
+      if(!id.startsWith('msg_')) { let reader=null; try { reader=currentSession({dataDir:root})?.session_id??null; } catch {}
+        const notice=newSessionNotice(result?.delivery_mode,reader);
+        if(notice) { result.session_notice=notice; if(!json) console.error(notice); } }
       // Human mode: one extra line on stderr so stdout stays the JSON document.
       if(!json&&result?.claim?.activity) { const a=result.claim.activity, age=a.last_tool_at?Math.max(0,Math.round((Date.now()-Date.parse(a.last_tool_at))/1000)):null;
         console.error(`worker activity: ${a.tool_calls} call${a.tool_calls===1?'':'s'}${a.last_tool?`, last ${a.last_tool} at ${a.last_tool_at.slice(11,19)}Z (${age<90?age+'s':age<5400?Math.round(age/60)+'m':Math.round(age/3600)+'h'} ago)`:''}${a.first_workspace_tool_at?'':', no workspace tool'}${a.last_tool_error?`, last error: ${a.last_tool_error}`:''}`); }

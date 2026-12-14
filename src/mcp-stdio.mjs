@@ -29,7 +29,8 @@ import { adminSocketPath } from './admin-socket.mjs';
 import { defaultPath, ownerReceiptFile } from './paths.mjs';
 import { writeAtomic } from './as-files.mjs';
 import { serviceHomeFor } from './default-home.mjs';
-import { returnRoute as sessionReturnRoute, takePermit } from './wake.mjs';
+import { returnRoute as sessionReturnRoute, takePermit, currentSession } from './wake.mjs';
+import { newSessionNotice } from './work-recovery.mjs';
 import { ownerToken, readOrCreateSecret, workOfferFingerprint } from './owner-capability.mjs';
 import { captureRequesterLocalContext, requesterAdvertisedContextLimit, withRequesterLocalContext } from './requester-local-context.mjs';
 import { isLiteralScopePath, sensitivePolicyPaths, submissionLimits } from './submission-policy.mjs';
@@ -663,6 +664,7 @@ function localWorkLink() {
     homeCredential:requestId=>ownerToken(readOrCreateSecret(secretFile),requestId),
     remember:(id,token,delivery)=>rememberContinuingReceipt(path.join(dataDir,'receipts'),id,token,delivery),
     returnRoute:wakeRoute,
+    readingSession:()=>{ try { return currentSession({dataDir})?.session_id??null; } catch { return null; } },
     capture:(selection,maxBytes)=>{
       const root=process.env.DALAN_REQUESTER_CONTEXT_ROOT;
       if(!root)throw Object.assign(new Error('context_root_unavailable'),{code:'context_root_unavailable'});
@@ -709,7 +711,7 @@ export function workOfferRepositoryRefusal(args) {
   return null;
 }
 
-export function createRequesterWorkRoute({call, credential, homeCredential, capture, remember, returnRoute=()=>'none', complete=completeRequest}) {
+export function createRequesterWorkRoute({call, credential, homeCredential, capture, remember, returnRoute=()=>'none', readingSession=()=>null, complete=completeRequest}) {
   const unavailable=(code,message,detail)=>({kind:'work_error',code,message,...(detail?{detail}:{})});
   const esc=encodeURIComponent;
   function receiptStatus(id,token,delivery='none') {
@@ -940,8 +942,10 @@ export function createRequesterWorkRoute({call, credential, homeCredential, capt
           throw unavailable('work_receipt_unconfirmed','The owner reply did not identify the original request and subagent.');
         const advice=safeRequesterAdvice(result.requester_advice);
         const readable=advice.length?advice:lifecycleAdvice(result);
+        const notice=newSessionNotice(result.delivery_mode,readingSession());
         return asResult({allowOwnerExact:true,value:{...pick(result,['request_id','status','report','progress','selected_worker','offer','worker_runs','checks','artifacts','owner_report_exact']),
-          subagent_id:result.subagent_id??handle,...(readable.length?{requester_advice:readable}:{}),...receiptStatus(work,holder.token)}});
+          subagent_id:result.subagent_id??handle,...(readable.length?{requester_advice:readable}:{}),...receiptStatus(work,holder.token),
+          ...(notice?{session_notice:notice}:{})}});
       }
       if(name==='dalan_work_artifact') return await readArtifact(work,args.artifact_id,token,handle,holder);
       if(name==='dalan_work_questions') return asResult({value:await sendOwner(work,'/questions'+suffix,token,'GET',undefined,holder)});

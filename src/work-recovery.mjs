@@ -1,6 +1,17 @@
 import { createHash } from 'node:crypto';
 import { artifactSecretRule, hasCredentialFieldText, hasSecretContent, redactOutput } from './redaction.mjs';
 import { localAttachmentPublicationRestriction } from './local-attachment-result.mjs';
+import { parseDelivery } from './destinations/index.mjs';
+
+// v3 W2b-32: a session other than the one the job recorded read the work back. The job records its session as the
+// delivery address resume:<harness>:<session-id>; no other identity is added. Omitted when either side is unknown.
+export const NEW_SESSION_NOTICE='Opened in a new session; original session did not resume.';
+export function newSessionNotice(deliveryMode,readingSessionId) {
+  let recorded=null;
+  try { recorded=parseDelivery(deliveryMode); } catch {}
+  if(recorded?.mode!=='resume'||recorded.harness!=='claude'||typeof readingSessionId!=='string'||!readingSessionId)return null;
+  return recorded.sessionId===readingSessionId?null:NEW_SESSION_NOTICE;
+}
 
 const prefix='CHECKPOINT v1: ';
 export const isRecoveryCheckpoint=note=>typeof note==='string'&&note.startsWith(prefix);
