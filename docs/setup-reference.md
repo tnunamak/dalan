@@ -27,6 +27,7 @@ The table lists the common commands. Run `dalan help --all` to see every command
 
 | Command | Result |
 |---|---|
+| `dalan setup --client NAME [--write]` | Prints, or with `--write` merges, the local MCP entry for an agent client on this computer. See the [client matrix](clients/README.md). |
 | `dalan status --explain` | Explains queue depth and active claims. |
 | `dalan doctor --json` | Reports local execution readiness and configuration warnings. |
 | `dalan submit --worker NAME --execution none --deliver none --file job.json --json` | Queues a job without requesting host checks or automatic owner delivery. |
