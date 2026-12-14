@@ -189,8 +189,7 @@ const workTools = [
     {...workIdProps,command_key:{type:'string',pattern:'^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}$'}},
     ['subagent_id','request_id','command_key'],false,true),
 ];
-const submitTool = TOOLS[0];
-const { dry_run: _dryRun, ...delegateProperties } = submitTool.inputSchema.properties;
+const submitTool = TOOLS[0];const { dry_run: _dryRun, ...delegateProperties } = submitTool.inputSchema.properties;
 const delegateTool = {
   ...submitTool,
   name: 'dalan_delegate',
@@ -199,6 +198,8 @@ const delegateTool = {
   inputSchema: { ...submitTool.inputSchema, properties: delegateProperties },
   annotations: { ...submitTool.annotations, title: 'Delegate a job' },
 };
+// Every tool name this server can advertise, for clients that count tools against their own ceiling.
+export const advertisedTools = Object.freeze([...TOOLS, ...workTools, delegateTool].map(tool => tool.name));
 
 // A SafeError carries a message written by Dalan; any other thrown value is a crash whose text never reaches the client.
 class SafeError extends Error {}

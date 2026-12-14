@@ -20,7 +20,7 @@ catch (error) {
 }
 if (followed) handOver(followed);
 else {
-if (!process.env.DALAN_HOME && !['try', 'service', 'setup'].includes(process.argv[2])) { const recorded = readDefaultHome(); if (recorded) process.env.DALAN_HOME = recorded; }
+if (!process.env.DALAN_HOME && !['try', 'service', 'setup', 'client-config'].includes(process.argv[2])) { const recorded = readDefaultHome(); if (recorded) process.env.DALAN_HOME = recorded; }
 if (['--version', '-v'].includes(process.argv[2])) {
   const { version } = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
   process.stdout.write(`${version}\n`);
@@ -39,6 +39,8 @@ if (help) {
   await (await import('../src/mcp-stdio.mjs')).main();
 } else if (process.argv[2] === 'setup') {
   await (await import('../src/setup.mjs')).main(process.argv.slice(3));
+} else if (process.argv[2] === 'client-config') {
+  process.exitCode = await (await import('../src/client-setup.mjs')).main(process.argv.slice(3));
 } else if (process.argv[2] === 'service') {
   try { await (await import('../src/service.mjs')).serviceMain(process.argv.slice(3)); }
   catch (error) {

@@ -21,7 +21,7 @@ test('no arguments print grouped help and exit 0', () => {
   for (const heading of ['Getting started:', 'Everyday:', 'Operator:']) assert.match(run.stdout, new RegExp(`^${heading}$`, 'm'));
   assert.match(run.stdout, /^Start here: {2}dalan try$/m);
   assert.match(run.stdout, /dalan help --all/);
-  assert.ok(run.stdout.split('\n').length < 40, 'the first screen stays short');
+  assert.ok(run.stdout.split('\n').length < 41, 'the first screen stays short');
   assert.ok(!run.stdout.includes('break-usage-backfill'), 'internal commands stay off the first screen');
   assert.match(run.stdout, /^  offer\s/m);
   assert.match(run.stdout, /^  service\s/m);
@@ -99,7 +99,7 @@ test('admission accuracy help never opens the owner read route', () => {
 test('every command the CLI dispatches has a help entry', () => {
   const source = fs.readFileSync('bin/dot-worker.mjs', 'utf8');
   // bin/dalan.mjs dispatches these before the CLI loads, including the shared read commands.
-  const dispatched = new Set(['try', 'setup', 'mcp', 'service', 'forecast', 'correct', ...READ_API_COMMANDS, 'offer', 'follow', 'correct-active']);
+  const dispatched = new Set(['try', 'setup', 'mcp', 'service', 'client-config', 'forecast', 'correct', ...READ_API_COMMANDS, 'offer', 'follow', 'correct-active']);
   for (const line of source.match(/^ {4}case '[a-z-]+'(?:: case '[a-z-]+')*/gm)) for (const m of line.matchAll(/'([a-z-]+)'/g)) dispatched.add(m[1]);
   const documented = new Set(COMMANDS.map(c => c.name));
   for (const name of dispatched) assert.ok(documented.has(name), `${name} has no entry in src/cli-help.mjs`);

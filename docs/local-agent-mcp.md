@@ -101,3 +101,7 @@ codex --enable multi_agent_v2 --enable wake_on_agent_messages
 ```
 
 Without the wake feature, ask the parent to use Codex's native `wait_agent` for the child. Either way, the parent gets the result from the subagent without checking Dalan repeatedly. Stopping the subagent ends its wait. To withdraw the job itself, ask Codex to call `dalan_cancel` with its request ID. If you close the Codex session, the job can finish and its result remains available through `dalan_result`. [Codex custom agents](https://learn.chatgpt.com/docs/agent-configuration/subagents#custom-agents), [Codex 0.174.0 idle completion test](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/core/tests/suite/scenarios.rs#L1957)
+
+## Windsurf
+
+Register Dalan with `dalan client-config windsurf --write`, or merge the printed entry into the `mcpServers` map of `~/.codeium/windsurf/mcp_config.json` by hand. Cascade has no MCP Tasks, no elicitation and no push notifications: delegate with `dalan_submit`, follow with `dalan_wait` and answer worker questions with `dalan_questions` and `dalan_answer`. It loads at most 100 tools in total across all configured servers, which the 21 Dalan tools fit. See [Use Dalan from Windsurf](clients/windsurf.md) for the full path from setup to a delegated job and its result.

@@ -1,0 +1,62 @@
+# Use Dalan from Windsurf
+
+Windsurf's Cascade agent can hand a whole job to your Dalan worker and read the result back, as ordinary MCP tool calls from a local server on standard input and output. This page goes from nothing installed to one delegated job and its result, then lists what Windsurf supports and where Dalan degrades.
+
+## What Windsurf supports, and how Dalan adapts
+
+| Capability | Windsurf | What Dalan does |
+| --- | --- | --- |
+| Local stdio MCP server (`dalan mcp`) | yes | registered as the `dalan` server in `mcp_config.json` |
+| Remote MCP (Streamable HTTP, SSE) | yes | not needed: `dalan mcp` is local |
+| MCP Tools | yes | the full [local tool set](../local-agent-mcp.md) |
+| Native MCP Tasks (`dalan_delegate`) | no | Dalan refuses `dalan_delegate` for a client that does not declare the Tasks extension; delegate with `dalan_submit` and follow with `dalan_wait` instead |
+| Push / completion notifications | no | no wake when a job finishes; call `dalan_wait`, which returns on finish, a question, a blocker, cancellation or timeout |
+| Elicitation (client-hosted questions) | no | worker questions arrive through `dalan_wait`; read them with `dalan_questions` and answer with `dalan_answer` |
+| Tool-count ceiling | 100 tools in total, shared across all configured servers | Dalan advertises 21 tools, which fits. If your total across servers exceeds 100, Cascade may not load every tool: disable servers or tools you do not use |
+
+Every Windsurf tool call prompts for approval unless you allow the tool. Review each prompt; the submit and answer tools change state, the rest read.
+
+## From nothing to a delegated job
+
+1. Install Node.js 24 or newer and Dalan (`npm install -g @tnunamak/dalan`) on the computer that runs Windsurf and the bridge. Check with `node --version` and `dalan --version`.
+2. Have a running bridge with a connected worker, as in the [README first-job path](../../README.md). A service made by `dalan service install` needs no environment; for a `dalan try` bridge, note the Home it printed.
+3. Register Dalan with Windsurf. Either:
+
+   ```sh
+   dalan client-config windsurf --write
+   ```
+
+   which merges the `dalan` key into `~/.codeium/windsurf/mcp_config.json` and keeps your other servers, or merge this entry into the `mcpServers` map of that file by hand:
+
+   ```json
+   {
+     "mcpServers": {
+       "dalan": {
+         "command": "dalan",
+         "args": ["mcp"]
+       }
+     }
+   }
+   ```
+
+   For a `dalan try` bridge, add `"env": { "DALAN_HOME": "/absolute/path/to/the-running-bridge-home" }` to the entry. Use an absolute path; do not leave `$HOME` or `~` in it. `dalan client-config windsurf` prints the entry and the file location without writing.
+4. Restart Windsurf so it loads the server, open Cascade, and ask it to call `dalan_status`. Check that the returned status belongs to your bridge before submitting a job.
+5. Delegate a job. Ask Cascade to run `dalan_submit` with your assignment and your worker's name, then `dalan_wait` with the returned `request_id` (repeat it while it reports `timeout`), then `dalan_result` and show you the report. If `dalan_wait` reports a question, Cascade reads it with `dalan_questions`, asks you, and answers with `dalan_answer` before waiting again.
+
+Closing Windsurf does not cancel the job: the bridge owns it, and its result stays available through `dalan_result` with the request ID. To withdraw a job, ask Cascade to call `dalan_cancel` with its request ID.
+
+## Limits and troubleshooting
+
+- **No background completion.** Cascade is not woken when a job finishes; it learns the result only from a `dalan_wait` call or a later `dalan_result`. Keep the wait inside one conversation turn.
+- **No native task handles.** There is no `tasks/get` recovery after a disconnect. Keep the `request_id`; a new session in the same bridge home recovers the job with `dalan_result`, or `dalan_jobs` finds it again.
+- **Tool ceiling.** The 100-tool limit covers every configured server together. `dalan client-config windsurf --json` prints this server's tool count and whether it still fits beside your other servers.
+- **Server will not start.** Run `dalan status --json` in a terminal with the same home Windsurf uses. A wrong `DALAN_HOME` is the usual cause; for a service install, set nothing.
+
+## Source note
+
+Windsurf's MCP configuration facts come from the official Windsurf documentation, checked 2026-12-14:
+
+- <https://docs.windsurf.com/windsurf/cascade/mcp> — Cascade's tool ceiling ("a limit of 100 total tools ... at any given time") and the `~/.codeium/windsurf/mcp_config.json` file with its Claude Desktop-style `mcpServers` schema (`command`, `args`, `env`).
+- <https://docs.windsurf.com/plugins/cascade/mcp> — the three transports (stdio, Streamable HTTP, SSE), the `serverUrl`/`url` + `headers` form for remote servers, environment interpolation, and the newer Cortex-managed `~/.config/devin/mcp_config.json` location (use `--path` to target another file).
+
+Windsurf's MCP surface is tools only: it declares no MCP Tasks extension, no elicitation and no notification channel, which is why this page routes delegation through `dalan_submit` and `dalan_wait`.
