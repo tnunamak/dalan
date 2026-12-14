@@ -2,7 +2,7 @@ import {recordSubmitAdmission,setupAdmissionAccuracy} from './admission-accuracy
 import { DispatchDeadlines, migrateDispatchDeadlines, pickupAge } from './dispatch-deadlines.mjs';
 import { assignmentInput } from './assignment-input.mjs';
 import {blockedReportReason,checkBlockedReportReason,checkFinishResult} from './finish-result.mjs';
-import {implementationGuidance,implementationCompletionWarning,repositoryReadJob,REPOSITORY_READ_GUIDANCE} from './implementation-patch-guidance.mjs';
+import {implementationGuidance,implementationCompletionWarning,repositoryReadJob,REPOSITORY_READ_GUIDANCE,SEALED_PATCH_TURN_BACK,sealedPatchBlockedFinish} from './implementation-patch-guidance.mjs';
 import {starvationSchema} from './worker-starvation.mjs';
 import {AdaptiveLanes} from './adaptive-lanes.mjs';
 import {collectWorkTiming,summarizeWorkTiming} from './work-timing.mjs';
@@ -179,6 +179,10 @@ const FACADE_GRACE_MS = 2000;
 const FACADE_PENDING_GRACE_TTL = 24 * 60 * 60 * 1000;
 class FacadeFinishCutoff extends Error {
   constructor(at) { super('facade withdrawal won'); this.at=at; }
+}
+// Thrown inside the finish transaction so the evidence just captured is rolled back before the turn-back is recorded.
+class SealedPatchTurnBack extends Error {
+  constructor() { super('sealed patch finished blocked'); }
 }
 function validateSubmitKey(key) {
   if(key!==null&&(typeof key!=='string'||key.length<1||key.length>128)) throw new Error('invalid command_key: use a nonempty string of at most 128 characters');
@@ -4050,6 +4054,13 @@ export class Store {
     this.db.prepare('INSERT INTO owner_notes(id,request_id,at,text) VALUES(?,?,?,?)').run(noteId,id,this.stamp(),text);
     return {request_id:id,status:'claimed',terminal:false,deferred:true,guidance:text};
   }
+  // The marker is a bridge note, so the turn-back happens once per claim and is visible in owner_notes.
+  turnBackSealedPatch(id,claimId,subject,worker,connectionId) {
+    const claim=this.assertFinishClaim(id,claimId,subject,worker);
+    this.assertMutationConnection(id,claim,connectionId);
+    this.db.prepare('INSERT OR IGNORE INTO owner_notes(id,request_id,at,text) VALUES(?,?,?,?)').run(`note_bridge_patch_${claim.claim_id}`,id,this.stamp(),SEALED_PATCH_TURN_BACK);
+    return {request_id:id,status:'claimed',terminal:false,deferred:true,reason:'sealed_patch_is_completed',guidance:SEALED_PATCH_TURN_BACK};
+  }
   claimGapRemainingMs(id,subject,worker,active) {
     const gap=this.workerClaimGapMs(worker);
     if(!gap)return 0;
@@ -4959,6 +4970,7 @@ export class Store {
       done=this.transaction(()=>writeReport(captureEvidence?()=>captureEvidence(cleanup=>rollback.push(cleanup)):null));
     } catch(error) {
       for(const cleanup of rollback)cleanup();
+      if(error instanceof SealedPatchTurnBack) return this.transaction(()=>this.turnBackSealedPatch(id,claimId,subject,worker,connectionId));
       if(!(error instanceof FacadeFinishCutoff)) throw error;
       // Discard the attempted result and its artifacts before recording audit-only output.
       done=this.transaction(()=>{
@@ -5058,6 +5070,9 @@ export class Store {
       evidence={...evidence};
       delete evidence[FINISH_MATERIALIZATION];
     }
+    // Once per claim, a patch finished as blocked for a caveat is turned back to be filed as completed.
+    if(sealedPatchBlockedFinish(a.execution_scope,outcome,blockedReportReason(summary),evidence)&&
+      !this.db.prepare('SELECT 1 FROM owner_notes WHERE id=?').get(`note_bridge_patch_${claim.claim_id}`)) throw new SealedPatchTurnBack();
     const completionWarning=implementationCompletionWarning(a.execution_scope,outcome,evidence);
     if(completionWarning)evidence={...evidence,implementation_completion_warning:completionWarning};
     this.recordClaimDenials(id,`${summary}\n${result}`,worker);

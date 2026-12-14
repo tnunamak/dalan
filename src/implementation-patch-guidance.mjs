@@ -1,6 +1,6 @@
 // Worker guidance and advisory evidence only; neither changes scope or admission.
 import {publishEntry,workGrantProblem} from './publication-authority.mjs';
-export const IMPLEMENTATION_PATCH_GUIDANCE="For implementation assignments, a sealed patch is required. Make the safe, authorized scoped change you can verify. If only part applies, seal that patch and list each unapplied result ID and reason in the report; dispositions never replace the patch. If no safe, authorized patch is possible, finish blocked with a reason code and detail, or state the reason in the detail if a code is unavailable. Do not fabricate changes or test evidence.";
+export const IMPLEMENTATION_PATCH_GUIDANCE="For implementation assignments, a sealed patch is required. Make the safe, authorized scoped change you can verify. If only part applies, seal that patch and list each unapplied result ID and reason in the report; dispositions never replace the patch. A sealed patch is a completed result: finish completed even when a check could not run or a choice remains, and list each check that did not run and each open choice in the report. Finish blocked only when you return no usable patch, with a reason code and detail that says what the requester must change, or state the reason in the detail if a code is unavailable. Do not fabricate changes or test evidence.";
 export const SPLIT_IMPLEMENTATION_BRIEF_BYTES=70*1024;
 
 // A read-only job on a pinned repository has that revision checked out by the bridge. A worker that clones the
@@ -36,10 +36,22 @@ export function implementationSubmissionWarnings(assignment) {
     ? [{code:'implementation_brief_large',message:'Split this implementation brief by result ID so each patch has a clear, independently verifiable scope.'}]:[];
 }
 
+// True when finish evidence holds a nonempty patch that the bridge itself captured from the workspace.
+export function hasSealedWorkspacePatch(evidence) {
+  const patch=evidence?.patch_artifact;
+  return patch?.kind==='patch'&&Number.isSafeInteger(patch.size)&&patch.size>0&&
+    patch.size===evidence.diff_bytes&&patch.sha256===evidence.diff_sha256&&/^[a-f0-9]{64}$/.test(patch.sha256);
+}
+
+// A blocked finish that names one of these reasons describes a gap around a delivered patch, not a missing patch.
+const PATCH_CAVEAT_REASONS=new Set(['needs_decision','tests_not_runnable','other']);
+export const SEALED_PATCH_TURN_BACK='Finish not stored: this job has a sealed patch, so its result is completed. Call finish again with outcome completed and the same claim_id. In the result, list each check that did not run and each choice the owner must make; they stay with the patch. If the patch must not be used at all, finish blocked again with your reason; that finish is stored.';
+export function sealedPatchBlockedFinish(executionScope,outcome,reason,evidence) {
+  return executionScope==='implementation'&&outcome==='blocked'&&PATCH_CAVEAT_REASONS.has(reason)&&hasSealedWorkspacePatch(evidence);
+}
+
 export function implementationCompletionWarning(executionScope,outcome,evidence) {
   if(executionScope!=='implementation'||outcome!=='completed')return null;
-  const patch=evidence?.patch_artifact;
-  if(patch?.kind==='patch'&&Number.isSafeInteger(patch.size)&&patch.size>0&&
-    patch.size===evidence.diff_bytes&&patch.sha256===evidence.diff_sha256&&/^[a-f0-9]{64}$/.test(patch.sha256))return null;
+  if(hasSealedWorkspacePatch(evidence))return null;
   return {code:'implementation_patch_not_proven',message:'Completed implementation has no nonempty bridge-verified workspace patch. A separate sealed upload, if present, was not classified as a patch by this check.'};
 }
