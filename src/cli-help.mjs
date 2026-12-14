@@ -78,6 +78,8 @@ export const COMMANDS = [
       '  --allow-scope-prune       when submit rejects the brief for naming files outside scope_paths, let it fix scope_paths and retry once',
       '  --execution none|worker|host   execution capability for the job (default: the profile\'s default_execution, none for a new profile)',
       '  --require-capability LIST      comma-separated backend capabilities the job needs (default: none)',
+      '  --follows REQUEST_ID      link to a finished job from this bridge home;',
+      '                            its result is not copied. Cannot combine with --eligible, --policy, or --revises.',
       '  --revises REQUEST_ID      this job corrects that job (one you submitted). It cancels nothing: a worker still on it is told, and its result can no longer be accepted or applied. Send a new --revision', '  --json                    print JSON', '',
       'Examples (the first job):',
       '  dalan submit --worker local --execution none --deliver none --file first-job.json --json', '  dalan wait REQUEST_ID', '  dalan get REQUEST_ID', '  dalan decide REQUEST_ID accepted',
@@ -106,8 +108,21 @@ export const COMMANDS = [
     detail: ['Reads a current finished job and the owner grant for the selected bridge home.', 'Use --standing-only for completed jobs that already have standing publication permission.', 'With --dry-run it prints the decision and the patch files, and changes nothing.', 'Otherwise, when the grant covers the repository (or asks for approval and you pass --approve), it commits the patch at the job\'s base commit in a temporary worktree of the clone in --dir (default: the current directory), pushes a new branch dalan/ID and opens a draft pull request.', 'It never replaces an existing branch, never merges and records no decision.'] },
   { name: 'apply', group: 'everyday', summary: 'Apply a finished job\'s patch to a directory', usage: 'dalan apply ID [--dir PATH] [--release]',
     detail: ['Applies the patch from a finished job to a directory (default: the current directory) and records the decision "applied" for you, after the patch is written.', 'There is no need to accept the job first.', 'If the write fails, the files are put back and the job stays not applied. If the process dies before the bridge confirms, `dalan get` shows the apply as uncertain; run apply again to resolve it. If the checkout was left partly changed, the error names the files and the recovery steps; "dalan apply ID --release" gives up the uncertain apply on purpose and touches no file.'] },
+<<<<<<< HEAD
   { name: 'mcp', group: 'everyday', summary: 'Serve submit, wait, result, status and messaging as local MCP tools over stdio', usage: 'dalan mcp [--client NAME]',
     detail: ['Runs a local MCP server on standard input and output for an agent on this computer (Claude Code, Codex).', 'Tools: dalan_submit, dalan_wait, dalan_result, dalan_status, dalan_note, dalan_tell, dalan_untell. They run the same CLI commands, with the same access to the admin socket.', 'The gemini-cli client profile uses ordinary tools for job results and questions, without Tasks.', 'Only protocol messages go to standard output; logs go to standard error. See docs/local-agent-mcp.md.'] },
+=======
+  { name: 'mcp', group: 'everyday', summary: 'Serve local requester tools over MCP stdio', usage: 'dalan mcp [--client NAME]',
+    detail: [
+      'Runs a local MCP server on standard input and output for an agent on this computer (Claude Code, Codex).',
+      'Job tools: dalan_submit, dalan_forecast, dalan_jobs, dalan_cancel, dalan_accept, dalan_correct, dalan_wait, dalan_result, dalan_questions, dalan_answer, dalan_status.',
+      'Continuing work: dalan_work_offer, dalan_work_recover, dalan_work_artifact, dalan_work_follow, dalan_work_correct, dalan_work_questions, dalan_work_answer, dalan_work_withdraw.',
+      'Delegation: dalan_delegate (requires the MCP Tasks extension).',
+      'The gemini-cli client profile uses ordinary tools for job results and questions, without Tasks.',
+      'The server uses the same local admin socket access as the CLI.',
+      'Only protocol messages go to standard output; logs go to standard error. See docs/local-agent-mcp.md.',
+    ] },
+>>>>>>> origin/main
   { name: 'worker', group: 'operator', summary: 'Choose which repositories a worker may use', usage: 'dalan worker allow|deny NAME OWNER/REPO [--json] | worker list [NAME] [--json] | worker migrate-repos [--json] | worker prompt NAME [--json]',
     detail: ['Subcommands:', '  allow NAME OWNER/REPO   let a worker use a repository', '  deny NAME OWNER/REPO    stop a worker using it', '  list [NAME]             show each worker\'s repository access', '  prompt NAME             print a standing prompt for an existing worker', '  migrate-repos           convert an old repository policy; stop the service first', 'Before migration, make a consistent backup and run under the stopped service’s own HOME and environment. With --json, confirm database and workers_file both point to that service.', 'After migration, use dalan doctor --json and dalan worker list --json to review the result. See docs/dalan-upgrade.md#pre-upgrade-checklist for the full order.'] },
   { name: 'run', summary: 'See and control the runs that attached tools started on this computer', usage: 'dalan run list | get RUN_ID | tail RUN_ID [--offset N] [--lines N] [--wait MS] | files RUN_ID [PATH [--grep REGEX] [--offset N]] | cancel RUN_ID | purge [--json]',
