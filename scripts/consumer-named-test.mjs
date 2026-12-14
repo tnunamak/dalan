@@ -498,6 +498,9 @@ test('the bridge refuses a version 2 job with no action, stores a given one, and
     assert.equal(again.status, 200, JSON.stringify(again.body));
     assert.equal(again.body.duplicate, true);
     assert.equal(again.body.request_id, withAction.request_id);
+    const omitted = await bridge.call('/submit', 'POST', submitBody(withAction, named));
+    assert.equal(omitted.status, 200, JSON.stringify(omitted.body));
+    assert.equal(omitted.body.duplicate, true, 'a retry that omits the action keeps the admitted one and returns the original receipt');
     const changed = await bridge.call('/submit', 'POST', submitBody(withAction, { ...named, action: 'something else' }));
     assert.equal(changed.status, 400, JSON.stringify(changed.body));
     assert.equal(changed.body.code, 'action_changed');
@@ -505,6 +508,18 @@ test('the bridge refuses a version 2 job with no action, stores a given one, and
     const got = await bridge.call(`/get?id=${withAction.request_id}&peek=1`, 'GET', undefined, { 'x-owner-capability': 'owner-x' });
     assert.equal(got.body.action, 'y'.repeat(ACTION_MAX_CHARS), JSON.stringify(got.body).slice(0, 300));
     assert.equal(got.body.consumer, 'owner-digest');
+
+    // Policy work: the same retry rules (an omitted action keeps the admitted one; a different one is changed intent).
+    const policyJob = { ...job(undefined, 2), valid_until: new Date(Date.now() + 3_600_000).toISOString() };
+    const routed = extra => bridge.call('/submit', 'POST', submitBody(policyJob, { ...named, execution: 'worker', routing: { version: 1, allowed_workers: ['dot'], fan_out: 1 }, ...extra }));
+    const first = await routed({ action: 'merge the fix' });
+    assert.equal(first.status, 200, JSON.stringify(first.body));
+    assert.equal((await routed({ action: 'merge the fix' })).status, 200, 'an exact policy retry is accepted');
+    const policyOmitted = await routed({});
+    assert.equal(policyOmitted.status, 200, JSON.stringify(policyOmitted.body));
+    const policyChanged = await routed({ action: 'something else' });
+    assert.equal(policyChanged.status, 400, JSON.stringify(policyChanged.body));
+    assert.equal(policyChanged.body.code, 'action_changed');
   } finally { await bridge.stop(); }
 });
 

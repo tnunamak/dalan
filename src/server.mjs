@@ -1764,10 +1764,12 @@ async function submitPolicy(body,req,dryRun) {
   if(!Array.isArray(body.assignment.inputs)) throw new Error('invalid assignment inputs');
   requireSupportedAssignmentVersion(body.assignment);
   const consumer=admissionConsumer(typeof body.consumer==='string'?body.consumer:undefined,body.assignment.schema_version);
-  const action=admissionAction(body.action,body.assignment.schema_version);
   if(typeof body.assignment.brief!=='string'||!body.assignment.brief.trim()||typeof body.assignment.expected_output!=='string'||typeof body.assignment.execution_scope!=='string')throw new Error('invalid assignment: needs schema_version 1, brief, inputs, expected_output and execution_scope');
   const identity=renderAssignment(body.assignment),routing=routingPolicy(body.routing,identity),owner=str(body.owner_token,'owner_token',128);
   const old=store.pullQueue.row(identity.request_id),oldOptions=old?JSON.parse(old.options):null;
+  // A retry that omits the action keeps the admitted one, so an exact retry returns its original receipt; a different action is changed intent.
+  const action=old&&(body.action===undefined||body.action===null)?null:admissionAction(body.action,body.assignment.schema_version);
+  if(old&&action!==null&&(oldOptions?.action??null)!==action) throw Object.assign(new Error('action_changed: this request ID was admitted with a different action; send a new request ID for changed intent'),{code:'action_changed'});
   const execution=body.execution===undefined?oldOptions?.execution??workers.defaultExecution:parseExecution(body.execution);
   if(execution==='host')throw new Error('routing v1 supports execution none or worker only');
   const delivery=parseDelivery(body.delivery??'none'),destination=await destinations.for(delivery);
@@ -2794,7 +2796,8 @@ const adminServer=http.createServer(async(req,res)=>{
       const privateOwnerProse=quietRoute&&subagentGrant!==null&&req.headers['x-owner-capability']===owner;
       requireSupportedAssignmentVersion(body.assignment);
       const consumer=admissionConsumer(typeof body.consumer==='string'?body.consumer:undefined,body.assignment.schema_version);
-      const action=admissionAction(body.action,body.assignment.schema_version);
+      // A retry that omits the action keeps the admitted one, so an exact retry returns its original receipt (the store refuses a changed one).
+      const action=(body.action===undefined||body.action===null)&&store.hasAssignment(body.assignment.request_id)?null:admissionAction(body.action,body.assignment.schema_version);
       let payload=renderAssignment(body.assignment);
       if(!payload||!payload.brief||!Array.isArray(payload.inputs)||typeof payload.expected_output!=='string'||typeof payload.execution_scope!=='string') {
         const wrong=payload?[!payload.brief&&'brief',!Array.isArray(payload.inputs)&&'inputs (an array)',typeof payload.expected_output!=='string'&&'expected_output (a string)',typeof payload.execution_scope!=='string'&&'execution_scope (a string)'].filter(Boolean):[];

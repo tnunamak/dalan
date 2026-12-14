@@ -2587,9 +2587,9 @@ export class Store {
       throw new Error('w2_inbox_only_requires_keyed_ordinary_read_only');
     const retry=this.checkRetry(payload,deliveryOrThreadId,environmentId,ownerToken,review,priority,meta,identity,targetWorker,execution,requiredCapabilities,commandKey,supersedes,destinationRevision,revises,follows,callerWaiting,w2Horizon,returnRequest);
     if(retry) {
-      // A changed action under the same request ID is changed intent, as a changed payload is.
+      // A changed action under the same request ID is changed intent, as a changed payload is. An omitted action keeps the admitted one.
       const was=this.db.prepare('SELECT action FROM assignments WHERE request_id=?').get(payload.request_id);
-      if(was&&(was.action??null)!==(action??null)) throw Object.assign(new Error('action_changed: this request ID was admitted with a different action; send a new request ID for changed intent'),{code:'action_changed'});
+      if(was&&action!=null&&(was.action??null)!==action) throw Object.assign(new Error('action_changed: this request ID was admitted with a different action; send a new request ID for changed intent'),{code:'action_changed'});
       return subagent?{...retry,subagent_id:subagent.id}:retry;
     }
     identity=w2ReturnIntent(identity,w2Horizon);
