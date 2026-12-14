@@ -49,7 +49,7 @@ function probeHome(t,label) {
 }
 function probeCli(home,args,input) {
   const result=spawnSync(process.execPath,[path.join(root,'bin/dalan.mjs'),...args],{
-    cwd:home,env:{HOME:home,DALAN_HOME:home,PATH:process.env.PATH},
+    cwd:home,env:{HOME:home,DALAN_HOME:home,DALAN_CONSUMER:'owner-digest',PATH:process.env.PATH},
     input,encoding:'utf8',timeout:10000});
   assert.ifError(result.error);
   assert.equal(result.status,1,result.stdout+result.stderr);

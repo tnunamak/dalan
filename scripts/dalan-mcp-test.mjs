@@ -407,7 +407,7 @@ git('add', 'README.md');
 git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'Fixture');
 const fixtureSha = git('rev-parse', 'HEAD');
 let port = null;
-const env = { PATH: process.env.PATH, HOME: home, DALAN_LOOPBACK: '1', DALAN_AUTH_MODE: 'builtin', DALAN_PORT: '0', DALAN_CATALOG_PROFILE: 'protocol-v0', DALAN_GITHUB_URL_EXAMPLE_FIXTURE: fixtureRepo };
+const env = { PATH: process.env.PATH, DALAN_CONSUMER: 'owner-digest', HOME: home, DALAN_LOOPBACK: '1', DALAN_AUTH_MODE: 'builtin', DALAN_PORT: '0', DALAN_CATALOG_PROFILE: 'protocol-v0', DALAN_GITHUB_URL_EXAMPLE_FIXTURE: fixtureRepo };
 const dalan = args => new Promise((resolve, reject) => execFile(process.execPath, [path.join(repo, 'bin/dalan.mjs'), ...args], { env, cwd: repo, timeout: 30_000 },
   (error, stdout, stderr) => error ? reject(new Error(`dalan ${args.slice(0, 2).join(' ')}: ${(stderr || stdout || error.message).trim()}`)) : resolve(stdout)));
 const log = path.join(home, 'server.log');
@@ -590,17 +590,17 @@ try {
   const status = await call('dalan_status', {});
   assert.notEqual(status.isError, true, JSON.stringify(status));
   assert.equal(typeof textOf(status), 'object');
-  assert.deepEqual(textOf(status).supported_assignment_versions, [1], 'dalan_status lists the accepted job format versions');
+  assert.deepEqual(textOf(status).supported_assignment_versions, [1, 2], 'dalan_status lists the accepted job format versions');
   assert.equal(typeof textOf(status).version, 'string');
   // A job in an unsupported format is refused with a typed, actionable code through the real CLI and bridge.
-  for (const sent of [2, 0]) {
+  for (const sent of [3, 0]) {
     const refused = await call('dalan_submit', { assignment: { schema_version: sent, request_id: `req_${randomUUID()}`, brief: 'Format version fixture', inputs: [], expected_output: 'Text report.', execution_scope: 'read-only' }, execution: 'none' });
     assert.equal(refused.isError, true, JSON.stringify(refused));
     const body = textOf(refused);
     assert.equal(body.code, 'assignment_version_unsupported', JSON.stringify(body));
-    assert.deepEqual(body.supported_versions, [1]);
+    assert.deepEqual(body.supported_versions, [1, 2]);
     assert.equal(body.sent_version, sent);
-    assert.match(body.fix[0], sent === 2 ? /dalan update/ : /send schema_version 1/i);
+    assert.match(body.fix[0], sent === 3 ? /dalan update/ : /send schema_version 2/i);
   }
 
   // Use the real private route over one disposable bridge, with independent receipt homes.

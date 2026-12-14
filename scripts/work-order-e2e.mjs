@@ -150,9 +150,9 @@ try {
     const traversal = await verdictOf(scoped({ scope_paths: ['../etc/passwd'] })); assert.equal(traversal.code, 2); assert.equal(traversal.out.reasons[0].code, 'invalid_path');
     const secret = await verdictOf(assignment({ brief: 'token ghp_' + 'a'.repeat(30) })); assert.equal(secret.code, 2); assert.equal(secret.out.reasons[0].code, 'secret_content');
     { // An unsupported assignment version is refused with its own code before any schema check, and stores nothing.
-      const before=rows(),bad=await admin('/submit-preview',{delivery:'none',assignment:{...assignment(),schema_version:2},owner_token:'malformed-owner'});
+      const before=rows(),bad=await admin('/submit-preview',{delivery:'none',assignment:{...assignment(),schema_version:3},owner_token:'malformed-owner'});
       assert.equal(bad.body.code,'assignment_version_unsupported',JSON.stringify(bad.body));
-      assert.deepEqual(bad.body.supported_versions,[1],JSON.stringify(bad.body));
+      assert.deepEqual(bad.body.supported_versions,[1,2],JSON.stringify(bad.body));
       assert.deepEqual(rows(),before,'unsupported version preview must not store anything');
     }
     for(const malformed of [{...assignment(),expected_output:undefined},{...assignment(),execution_scope:null}]) {

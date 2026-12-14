@@ -61,7 +61,7 @@ async function startServer(name, workers, { loaderGuard = false } = {}) {
   fs.mkdirSync(config, { recursive: true });
   fs.writeFileSync(path.join(config, 'oauth.env'), `OAUTH_ISSUER=${issuer}\nOAUTH_AUDIENCE=${audience}\nOAUTH_JWKS_URI=${issuer.replace('/realm', '/jwks')}\nOAUTH_ALLOWED_SUBJECTS=owner\n`, { mode: 0o600 });
   fs.writeFileSync(path.join(config, 'workers.json'), JSON.stringify(workers), { mode: 0o600 });
-  const env = { HOME: home, PATH: cleanPath, NODE_OPTIONS: process.env.NODE_OPTIONS, DALAN_PORT: '0', DALAN_AUTH_MODE: 'oauth', DALAN_TEST_OAUTH: '1', DALAN_ALLOW_PRIVATE_WEBHOOKS: '1', ...(loaderGuard ? { DALAN_TEST_T3_LOADS: t3Loads, DALAN_TEST_T3_GUARD_DISABLED: t3GuardDisabled } : {}), ...(name==='cap'?{DALAN_ENABLE_T3_TOOLS:'1'}:{}) };
+  const env = { DALAN_CONSUMER: 'owner-digest', HOME: home, PATH: cleanPath, NODE_OPTIONS: process.env.NODE_OPTIONS, DALAN_PORT: '0', DALAN_AUTH_MODE: 'oauth', DALAN_TEST_OAUTH: '1', DALAN_ALLOW_PRIVATE_WEBHOOKS: '1', ...(loaderGuard ? { DALAN_TEST_T3_LOADS: t3Loads, DALAN_TEST_T3_GUARD_DISABLED: t3GuardDisabled } : {}), ...(name==='cap'?{DALAN_ENABLE_T3_TOOLS:'1'}:{}) };
   const args = [...(loaderGuard ? ['--experimental-loader', path.join(repo, 'scripts/test-support/no-t3-loads.mjs')] : []), 'src/server.mjs'];
   const child = spawn(process.execPath, args, { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'] });
   let port = null, stdout = '', stderr = '', exited = null;
