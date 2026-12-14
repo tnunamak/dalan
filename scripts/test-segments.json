@@ -643,5 +643,6 @@
   "node --test scripts/w2-inbox-route-test.mjs",
   "node --test scripts/destination-route-qualification-test.mjs",
   "node --test scripts/mcp-tasks-required-test.mjs",
-  "node scripts/setting-not-grant-test.mjs"
+  "node scripts/setting-not-grant-test.mjs",
+  "node scripts/full-lanes-held-work-test.mjs"
 ]
