@@ -1381,7 +1381,7 @@ async function main() {
         if(repos.some(r=>r.checks.some(c=>c.errors.length))) process.exitCode=1;
         break;
       }
-      // Local only: what this host can execute and what the executor declares. No bridge call.
+      // Observe local host configuration and a bounded, authenticated service snapshot.
       // The host executor's sandbox backends are Linux-only, so on macOS doctor names none of them instead of listing backends that can never run.
       const macHost=process.platform==='darwin',macReason='unavailable on macOS: host checks are not available; jobs can still be delegated with --execution none (no host checks)';
       const readiness=macHost?{ready:false,reason:macReason}:hostReadiness(), backend=macHost?null:hostBackend(), pasta=macHost?null:['/usr/bin/pasta','/usr/local/bin/pasta'].find(f=>fs.existsSync(f))??null;
@@ -1394,7 +1394,7 @@ async function main() {
       const noHomeYet='no bridge home here yet. To try Dalan, run: npx @tnunamak/dalan try';
       const bridgeHome=homeSelected?{selected:true}:{selected:false,warning:'no bridge home selected: DALAN_HOME is not set, so this checked the host and your home directory, not a bridge home',
         fix:fs.existsSync(path.join(trialHome,'.dalan-trial'))?`to check the trial bridge, run: export DALAN_HOME=${shellQuote(trialHome)}`:`${noHomeYet} (or export DALAN_HOME=DIR for a bridge home made with dalan init)`};
-      const running=hasProfile?await socketListening(socket):false;
+      const running=homeSelected?await socketListening(socket):false;
       const homeLine=!homeSelected?(fs.existsSync(path.join(trialHome,'.dalan-trial'))?`WARNING: ${bridgeHome.warning}. Fix: ${bridgeHome.fix}`:'No bridge home here yet. To try Dalan, run: npx @tnunamak/dalan try. For a bridge home made with dalan init, export DALAN_HOME=DIR first.')
         :hasProfile?`bridge home: ${home} (${fs.existsSync(path.join(home,'.dalan-trial'))?'trial bridge':'bridge'}, ${running?'running':'not running'})`:`bridge home: ${home}: ${noHomeYet}`;
       // A trial bridge lives only while `dalan try` runs, so a stopped one is the usual state after the terminal closed.
@@ -1415,18 +1415,41 @@ async function main() {
       if(grantAudit.integrity_error) repoWarnings.push(`${grantAudit.integrity_error}. ${AUDIT_INTEGRITY_HINT}`);
       repoWarnings.push(...grantAudit.unaudited.map(({worker,repos})=>`worker "${worker}" has repository grants with no audit record (${repos.join(', ')}), probably from editing workers.json by hand. The bridge records them when it next loads the file and applies them only if that record is written. Use dalan worker allow/deny to change grants.`),
         ...grantAudit.recorded.map(({worker,repos,at})=>`worker "${worker}": the bridge recorded ${repos.join(', ')} at ${at} because the grant had no audit record (workers.json edited by hand, or a list that predates the audit). Confirm you intended it.`));
-      const {attentionStatus}=await import('../src/owner-attention.mjs');
-      let ownerAlerts={channel:'none',state:'unresolved',reason:'no_owner_thread',items:[]}, alertDb;
+      let snapshot=null, snapshotReason=running?'snapshot_unavailable':'service_not_running';
+      if(running) try {
+        const reply=await request('/doctor/snapshot','GET',undefined,{'x-operator-key':operator()},1500,true);
+        const age=Date.now()-reply?.captured_at_ms;
+        if(reply?.schema_version===1&&Number.isSafeInteger(reply.captured_at_ms)&&age>=0&&age<=30000) snapshot=reply;
+        else snapshotReason='snapshot_stale_or_unsupported';
+      } catch { /* Older or unavailable service: do not fall back to Store. */ }
+      const alert=snapshot?.owner_attention;
+      const ownerAlerts={channel:['none','t3'].includes(alert?.channel)?alert.channel:'unknown',
+        state:['ready','logged','unresolved','accepted','written'].includes(alert?.state)?alert.state:'unresolved',
+        reason:alert?.reason===null?null:typeof alert?.reason==='string'&&/^[a-z_]{1,50}$/.test(alert.reason)?alert.reason:snapshotReason,items:[]};
+      let diskFree=null, resourceOrigin=null;
       if(homeSelected) try {
-        const [{loadRedeliveryLimits},{t3Available}]=await Promise.all([import('../src/store.mjs'),import('../src/t3.mjs')]);
-        const {ownerThreadId}=loadRedeliveryLimits();
-        if(fs.existsSync(path.join(root,'bridge.db'))) alertDb=new DatabaseSync(path.join(root,'bridge.db'),{readOnly:true});
-        ownerAlerts=attentionStatus(alertDb,ownerThreadId,t3Available());
-      } catch {
-        ownerAlerts={channel:'unknown',state:'unresolved',reason:'local_alert_state_unavailable',items:[]};
-      } finally {alertDb?.close();}
+        const stat=fs.statfsSync(home), bytes=stat.bsize*stat.bavail;
+        if(Number.isSafeInteger(bytes)&&bytes>=0) diskFree=bytes;
+      } catch { /* Disk data was not observed. */ }
+      try {
+        const origin=new URL(snapshot?.resource_origin);
+        if(['http:','https:'].includes(origin.protocol)&&origin.origin===snapshot.resource_origin)resourceOrigin=origin.origin;
+      } catch { /* Unknown origin is not a failed sign-in. */ }
+      const tri=value=>typeof value==='boolean'?value:null;
+      const workersObserved=Array.isArray(snapshot?.workers)?snapshot.workers.filter(row=>/^[a-z][a-z0-9_-]{0,31}$/.test(row?.name??''))
+        .map(({name,last_activity_age_ms:age})=>({name,last_activity_age_ms:Number.isSafeInteger(age)&&age>=0?age:null})):[];
+      const layer=(name,status,...findings)=>({name,status,findings});
+      const layers=[
+        layer('home_platform_service',!homeSelected||!running||snapshot?.port_bound===false||diskFree===0?'blocked':snapshot?'observed':'unknown',
+          {home_selected:homeSelected,platform:process.platform,admin_socket:homeSelected?running:null,port_bound:tri(snapshot?.port_bound),disk_free_bytes:diskFree,update_restore_marker:tri(snapshot?.update_restore_marker)}),
+        layer('origin_identity_role','unknown',{resource_origin:resourceOrigin}),
+        layer('tools_attestor','unknown'),
+        layer('scope_capacity_checks','unknown',{host_executor_ready:readiness.ready}),
+        layer('w2_readiness','unknown',{workers:workersObserved,reason:snapshot?null:snapshotReason}),
+      ];
+      const firstBlocking=layers.find(entry=>entry.status==='blocked')?.name??null;
       const t3Warnings=readEnv('DALAN_ENABLE_T3_TOOLS')==='1'?[]:[...doctorWorkers.workers].filter(([,worker])=>worker.capabilities.has('t3')).map(([worker])=>`worker "${worker}" has the t3 capability, but reverse-control tools are off; set DALAN_ENABLE_T3_TOOLS=1 (legacy: DOT_BRIDGE_ENABLE_T3_TOOLS=1) to retain them`);
-      result={bridge_home:bridgeHome,owner_alert_channel:ownerAlerts.channel,owner_attention:ownerAlerts,host_executor:{ready:readiness.ready,reason:readiness.reason,pasta,checks_disabled:readiness.reason===RESOURCE_LIMITS_UNAVAILABLE},backend,repository_access:{workers:repoPolicies,warnings:[...repoNotes,...repoWarnings],unaudited_grants:grantAudit.unaudited,audit_integrity_error:grantAudit.integrity_error,changes:repoHistory.events},t3:{enabled:readEnv('DALAN_ENABLE_T3_TOOLS')==='1',warnings:t3Warnings},
+      result={bridge_home:bridgeHome,snapshot_schema_version:snapshot?.schema_version??null,layers,first_blocking:firstBlocking,owner_alert_channel:ownerAlerts.channel,owner_attention:ownerAlerts,host_executor:{ready:readiness.ready,reason:readiness.reason,pasta,checks_disabled:readiness.reason===RESOURCE_LIMITS_UNAVAILABLE},backend,repository_access:{workers:repoPolicies,warnings:[...repoNotes,...repoWarnings],unaudited_grants:grantAudit.unaudited,audit_integrity_error:grantAudit.integrity_error,changes:repoHistory.events},t3:{enabled:readEnv('DALAN_ENABLE_T3_TOOLS')==='1',warnings:t3Warnings},
         note:macHost?null:`Historical backend values come from ${backend.measured_by.script} (which measured v1). Live capabilities are unknown while the executor is disabled; execution probes report SKIP.`};
       if(!json) { result=[homeLine,...(bridgeHome.fix&&homeSelected?[`fix: ${bridgeHome.fix}`]:[]),ownerAttentionLine(ownerAlerts),macHost?`host executor: ${macReason}`:`host executor: ${backend.name} v${backend.version}: ${readiness.ready?'ready':readiness.reason===RESOURCE_LIMITS_UNAVAILABLE?'off (optional: only jobs that run checks on this computer need it; a first job does not)':`not ready (${readiness.reason})`}`,...(macHost?[]:[`pasta (install phase network): ${pasta??'not found; the install phase fails closed'}`,...(readiness.ready?['declared capabilities:',...Object.entries(backend.capabilities).map(([name,state])=>`  ${name}: ${state}`)]:['declared capabilities: not checked while host checks are off'])]),...(hasProfile?['repository access:',...repoPolicies.map(policy=>`  ${policy.worker}: ${policy.mode}${policy.repos?.length?` (${policy.repos.join(', ')})`:''}${policy.denied?.length?` except ${policy.denied.join(', ')}`:''}`),...repoNotes,...[...repoWarnings,...t3Warnings].map(warning=>`WARNING: ${warning}`)]:[]),
         ...(macHost?[]:[readiness.ready?'Host checks are on.':`Host checks are off. The first job does not need them; to turn them on, see ${docsUrl('docs/operations.md', 'execution-capability-and-check-evidence')}`])].join('\n'); plainOutput=true; }
