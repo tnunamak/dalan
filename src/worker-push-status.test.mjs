@@ -177,3 +177,19 @@ test('a missing reference clock stays unknown, but empty queues and live subscri
     assert.equal(live.alert,null);
   }
 });
+
+test('public polling evidence ignores a future timestamp even on the non-signal route',()=>{
+  const future=signalStatus({signalPoll:false,lastPoll:at(fakeClock+1)});
+  assert.equal(future.state,'never_verified');
+  assert.equal(future.last_poll_at,null);
+  assert.equal(future.alert,'queued_without_known_live_push');
+  const valid=signalStatus({signalPoll:false,lastPoll:at(fakeClock)});
+  assert.equal(valid.state,'polling_observed_push_unverified');
+  assert.equal(valid.last_poll_at,at(fakeClock));
+  const unknownClock=signalStatus({signalPoll:false,lastPoll:at(fakeClock),now:null});
+  assert.equal(unknownClock.state,'never_verified');
+  assert.equal(unknownClock.last_poll_at,null);
+  const live=signalStatus({liveCount:1,lastPoll:at(fakeClock+1)});
+  assert.equal(live.state,'live_verified');
+  assert.equal(live.last_poll_at,null);
+});
