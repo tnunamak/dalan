@@ -7,6 +7,8 @@ import https from 'node:https';
 import { syncBuiltinESMExports } from 'node:module';
 import { runInNewContext } from 'node:vm';
 import * as connect from '../src/connect-cli.mjs';
+import { parseWorkers, destinationDisclosure, destinationDifferences, workerDestinationDeclarations } from '../src/workers.mjs';
+import { formatStatusSummary } from '../src/status-summary.mjs';
 const { connectCommand } = connect;
 
 test('committed connection gets a fresh callback budget without re-approval', async () => {
@@ -163,4 +165,64 @@ test('preview-only flag cannot start or complete a pairing', async () => {
       option: () => null, json: false,
     }), /--preview is only valid for connect approve/);
   }
+});
+
+test('owner pairing and status show declared destinations without treating them as verified', async () => {
+  const config={
+    default_execution:'worker',
+    workers:{alpha:{destination:{
+      operator:'Fixture operator',provider:'Fixture provider',data_categories:['result','assignment','result'],
+      retention:'Fixture retention',training:'Fixture training',terms:'Fixture terms',
+    }},beta:{}},
+  };
+  const options={builtin:true,builtinConnectionIds:()=>['fixture-connection']};
+  const profile=(region=null)=>parseWorkers({
+    ...config,workers:{...config.workers,alpha:{destination:{...config.workers.alpha.destination,region}}},
+  },options);
+  const noRegion=destinationDisclosure(profile(),'alpha','worker');
+  // Read before the region feature on the pinned baseline, for the same fixture bytes/connection.
+  assert.equal(noRegion.revision,'sha256:765ca2df4463969765cbed57b11cca2b280fb2e4be79081aef7ba6c93e8eda28');
+  assert.equal(noRegion.revision,destinationDisclosure(parseWorkers(config,options),'alpha','worker').revision);
+  assert.equal(noRegion.assurance.region,'unknown');
+  const current=profile('Fixture region');
+  const declared=destinationDisclosure(current,'alpha','worker');
+  assert.equal(declared.assurance.region,'declared');
+  assert.notEqual(declared.revision,noRegion.revision);
+  const edited=destinationDisclosure(profile('Other fixture region'),'alpha','worker');
+  assert.notEqual(declared.revision,edited.revision);
+  assert.deepEqual(destinationDifferences(declared,edited),[{field:'region',approved:'Fixture region',current:'Other fixture region'}]);
+  for(const invalid of ['', '  ', 42, 'x'.repeat(2049)]) assert.throws(()=>profile(invalid),/destination\.region/);
+
+  const worker_destinations=workerDestinationDeclarations(current);
+  assert.deepEqual(worker_destinations.alpha,{
+    operator:'Fixture operator',provider:'Fixture provider',data_categories:['assignment','result'],
+    retention:'Fixture retention',training:'Fixture training',terms:'Fixture terms',region:'Fixture region',
+  });
+  assert.deepEqual(worker_destinations.beta,Object.fromEntries(Object.keys(worker_destinations.alpha).map(key=>[key,'undeclared'])));
+  const pairing={window:{worker:'alpha'},worker_destinations};
+  const argv=['start','--worker','alpha'];
+  let requested=0;
+  const out=await connectCommand([...argv],{
+    request:async (route,method,body) => {
+      requested++;
+      assert.deepEqual([route,method,body],['/connect/start','POST',{worker:'alpha'}]);
+      return pairing;
+    },
+    option:flag=>flag==='--worker'?'alpha':null,operator:()=> 'fixture-operator',json:false,
+  });
+  assert.equal(requested,1);
+  assert.deepEqual(out.result,pairing);
+  assert.notEqual(out.plain,true,'the existing pairing command retains its JSON display');
+
+  const context={home:'/fixture',now:0,envHome:'/fixture'};
+  const status=formatStatusSummary({worker_destinations},context);
+  const alpha=status.split('\n').find(line=>line.startsWith('Worker alpha destination'));
+  const beta=status.split('\n').find(line=>line.startsWith('Worker beta destination'));
+  assert.match(alpha,/declarations \(not verified\).*provider: Fixture provider.*region: Fixture region/);
+  assert.equal(beta.match(/undeclared/g).length,7);
+  assert.match(formatStatusSummary({worker_destinations_state:'unavailable'},context),/Worker destination declarations: unavailable/);
+  const multiline={...worker_destinations,alpha:{...worker_destinations.alpha,operator:'Name\nNext line'}};
+  const rendered=formatStatusSummary({worker_destinations:multiline},context);
+  assert.match(rendered,/operator: Name\\x0aNext line/);
+  assert.doesNotMatch(rendered,/\nNext line/);
 });

@@ -31,7 +31,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { randomBytes, randomUUID, createHash, createHmac, timingSafeEqual } from 'node:crypto';
-import { loadWorkers, loadEffectiveOwnerWorkers, hasInstalledDatabase, legacyMarkerPath, seedWorkerRepos, resolveWorker, hasCapability, assertTarget, submitTarget, submitFreshExplicitTarget, ensureWorkerRelationship } from './workers.mjs';
+import { loadWorkers, workerDestinationDeclarations, loadEffectiveOwnerWorkers, hasInstalledDatabase, legacyMarkerPath, seedWorkerRepos, resolveWorker, hasCapability, assertTarget, submitTarget, submitFreshExplicitTarget, ensureWorkerRelationship } from './workers.mjs';
 import {resolveContinuingWorker} from './workers.mjs';
 import { parsePublishGrant } from './publication-authority.mjs';
 import { parseWorkerRuns, parseWorkerSession } from './worker-runs.mjs';
@@ -174,6 +174,15 @@ function currentRepoPolicy() {
   if(!legacyProfile&&!fs.existsSync(workersFile)) throw new Error('worker profile disappeared; repository policy is unavailable');
   return loadWorkers(workersFile,{builtin:builtinMode,auditGrants:true,
     builtinConnectionIds:worker=>as.store.liveConnectionIds(worker)});
+}
+// Only the private owner socket returns the config declarations, without
+// auditing repository grants, resolving connection identities or changing settings.
+function ownerWorkerDestinations() {
+  try {
+    const profile=loadWorkers(workersFile,{builtin:builtinMode});
+    if(!legacyProfile&&profile.legacy) return {worker_destinations_state:'unavailable'};
+    return {worker_destinations:workerDestinationDeclarations(profile)};
+  } catch { return {worker_destinations_state:'unavailable'}; }
 }
 // Owner-only log line: keep nested causes, but bound the size and never run a custom inspect hook from a loaded error.
 const CONFIG_ERROR_INSPECT={depth:6,maxStringLength:8192,maxArrayLength:50,breakLength:Infinity,customInspect:false};
@@ -2987,7 +2996,7 @@ const adminServer=http.createServer(async(req,res)=>{
         if(action==='revoke') { toolRegistry.revoke(body.name,body.worker); return json(res,200,{name:body.name,worker:body.worker,granted:false}); }
       } catch(error) { if(error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
     }
-    if(url.pathname==='/status') return json(res,200,{worker_pull_offers:ownerOfferStatus(),owner_alert_channel:ownerNotices.status().channel,owner_attention:ownerNotices.status(),owner_features:{continuing_subagents:1,active_correction:1},worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : workers.workers.size === 1 ? [...workers.workers.keys()][0] : null,...store.status({limits:redeliveryLimits,capacity:claimCapacity}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,supported_assignment_versions:[...SUPPORTED_ASSIGNMENT_VERSIONS],owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null});
+    if(url.pathname==='/status') return json(res,200,{...ownerWorkerDestinations(),worker_pull_offers:ownerOfferStatus(),owner_alert_channel:ownerNotices.status().channel,owner_attention:ownerNotices.status(),owner_features:{continuing_subagents:1,active_correction:1},worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : workers.workers.size === 1 ? [...workers.workers.keys()][0] : null,...store.status({limits:redeliveryLimits,capacity:claimCapacity}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,supported_assignment_versions:[...SUPPORTED_ASSIGNMENT_VERSIONS],owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null});
     if(metricsRead) {
       if(process.env.DALAN_METRICS_DISABLED==='1')return json(res,503,{error:'metrics_disabled',
         reason:'The owner turned metrics off on this bridge because computing them stops it from serving workers. Unset DALAN_METRICS_DISABLED to turn them on again.'});
@@ -3099,7 +3108,10 @@ const adminServer=http.createServer(async(req,res)=>{
       if(url.pathname==='/connect/clients'&&req.method==='GET') return json(res,200,ops.clients());
       if(url.pathname==='/connect/remove-client'&&req.method==='POST') return json(res,200,ops.removeClient({clientId:body.client_id}));
       if(url.pathname==='/connect/cleanup-self-check'&&req.method==='POST') return json(res,200,ops.cleanupSelfCheckClient(body.client_id));
-      if(url.pathname==='/connect/start'&&req.method==='POST') return json(res,200,ops.start({worker:body.worker,...(body.minutes!==undefined?{minutes:body.minutes}:{})}));
+      if(url.pathname==='/connect/start'&&req.method==='POST') {
+        const pairing=ops.start({worker:body.worker,...(body.minutes!==undefined?{minutes:body.minutes}:{})});
+        return json(res,200,{...pairing,...ownerWorkerDestinations()});
+      }
       if(url.pathname==='/connect/reset'&&req.method==='POST') return json(res,200,ops.reset());
       if(url.pathname==='/connect/stop'&&req.method==='POST') return json(res,200,ops.stop());
       if(url.pathname==='/connect/pending'&&req.method==='GET') return json(res,200,ops.pending());
