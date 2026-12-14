@@ -36,8 +36,20 @@ test('update fence: only the release the journal names may start', t => {
   assert.throws(() => checkUpdateFence({ home, version: '1.0.0' }), /update_fence_mismatch: an update expects release 1.0.1; this is 1.0.0/);
   journal({ phase: 'prepared' }); // an older journal without a fence does not block
   checkUpdateFence({ home, version: '1.0.0' });
-  fs.writeFileSync(path.join(home, 'update-transaction.json'), 'garbage');
-  checkUpdateFence({ home, version: '1.0.0' }); // recover judges bad journals, not the fence
+  journal({ phase: 'switched' }); // a valid journal from a release before the fence existed also does not block
+  checkUpdateFence({ home, version: '1.0.0' });
+});
+
+test('update fence fails closed on a journal that is present but unreadable', t => {
+  const home = mk(t), file = path.join(home, 'update-transaction.json');
+  for (const body of ['garbage', '{not json', '', '[]', 'null', '"text"', '7']) {
+    fs.writeFileSync(file, body);
+    assert.throws(() => checkUpdateFence({ home, version: '1.0.0' }), /update_fence_unreadable: run dalan service recover/, JSON.stringify(body));
+  }
+  fs.rmSync(file); fs.mkdirSync(file); // present but cannot be read as a file
+  assert.throws(() => checkUpdateFence({ home, version: '1.0.0' }), /update_fence_unreadable/);
+  fs.rmdirSync(file);
+  checkUpdateFence({ home, version: '1.0.0' }); // gone again: no fence
 });
 
 test('server start refuses a release the update journal does not name, before opening anything', t => {
