@@ -3806,13 +3806,16 @@ export class Store {
     const link=this.db.prepare('SELECT prior_id AS request_id,input_revision,at FROM job_revisions WHERE request_id=?').get(id),revises=link?{...link}:null;
     const follows=this.db.prepare('SELECT prior_id AS request_id,at FROM job_follows WHERE request_id=?').get(id);
     const authorityRevoked=!!a.cancelled_at||this.isProtocolJob(id)&&a.status==='finished';
+    const questionDeclined=a.status==='claimed'&&claimRow?.state==='active'&&!this.leaseExpired(claimRow)&&
+      !!this.db.prepare(`SELECT 1 FROM continuing_question_declines d JOIN job_questions q USING (request_id,question_id)
+        WHERE q.request_id=? AND q.claim_id=? AND q.epoch=? LIMIT 1`).get(id,claimRow.claim_id,claimRow.epoch);
     const events=this.db.prepare(`SELECT request_id,claim_id,epoch,worker,type,at,outcome,source,actor,reason
       FROM lifecycle_events WHERE request_id=? ORDER BY id`).all(id);
     const timing=summarizeWorkTiming(collectWorkTiming(events),id,a.status);
     const lifecycle_events=events.map(({type,at,actor,reason})=>({type,at,actor,reason,
       ...(report?.delegated_result&&type.startsWith('check_')?{evidence_scope:HOST_CHECK_EVIDENCE_SCOPE}:{})}));
 
-    return {...this.destinationFields(id),...(this.pullQueue.row(id)?{work_order_id:this.pullQueue.row(id).work_order_id,child_request_id:id}:{}),request_id:id,timing,supersedes,superseded_by,revises,...(follows?{follows:{...follows}}:{}),revised_by:this.newerRevision(id),apply:this.applyState(id),target_worker:a.target_worker,assignment:JSON.parse(a.payload),delivery_mode:a.delivery,t3_muted:this.deliveryMuted(id),thread_id:a.thread_id||null,environment_id:a.environment_id||null,parent_generation:a.parent_generation??null,status:a.status,execution:a.execution,required_capabilities:a.required_capabilities?JSON.parse(a.required_capabilities):[],review:!!a.review,created_at:a.created_at,valid_until:a.valid_until??null,valid_until_source:a.valid_until_source??null,expiry_requeues:a.expiry_requeues??0,...this.failureFields(id),cancelled_at:a.cancelled_at,cancelled_reason:a.cancelled_reason??null,cancellation_requested:!!a.cancelled_at,authority_revoked:authorityRevoked,...this.sandboxStop(id,authorityRevoked),claim,progress,lifecycle_events,report:report??null,late_evidence,delivery,...(resultDelivery?{result_delivery:resultDelivery}:{}),watch,owner_notes:this.ownerNoteReceipts(id),...this.workerRunsFor(id),publication_authority:this.publicationAuthority(id),worker_break_notices:this.breakNotices(id),claim_denied:this.claimDenial(id),skipped_by_worker:a.skipped_at?{at:a.skipped_at,listed_count:a.listed_count,passed_over:a.passed_over}:null,decision:this.latestDecision(id),pr_preflights:this.db.prepare("SELECT phase,evidence FROM pr_preflights WHERE request_id=? ORDER BY CASE phase WHEN 'submit' THEN 0 ELSE 1 END").all(id).map(row=>({phase:row.phase,...JSON.parse(row.evidence)}))};
+    return {...this.destinationFields(id),...(this.pullQueue.row(id)?{work_order_id:this.pullQueue.row(id).work_order_id,child_request_id:id}:{}),request_id:id,timing,supersedes,superseded_by,revises,...(follows?{follows:{...follows}}:{}),revised_by:this.newerRevision(id),apply:this.applyState(id),target_worker:a.target_worker,assignment:JSON.parse(a.payload),delivery_mode:a.delivery,t3_muted:this.deliveryMuted(id),thread_id:a.thread_id||null,environment_id:a.environment_id||null,parent_generation:a.parent_generation??null,status:a.status,...(questionDeclined?{blocked_reason:'question_declined'}:{}),execution:a.execution,required_capabilities:a.required_capabilities?JSON.parse(a.required_capabilities):[],review:!!a.review,created_at:a.created_at,valid_until:a.valid_until??null,valid_until_source:a.valid_until_source??null,expiry_requeues:a.expiry_requeues??0,...this.failureFields(id),cancelled_at:a.cancelled_at,cancelled_reason:a.cancelled_reason??null,cancellation_requested:!!a.cancelled_at,authority_revoked:authorityRevoked,...this.sandboxStop(id,authorityRevoked),claim,progress,lifecycle_events,report:report??null,late_evidence,delivery,...(resultDelivery?{result_delivery:resultDelivery}:{}),watch,owner_notes:this.ownerNoteReceipts(id),...this.workerRunsFor(id),publication_authority:this.publicationAuthority(id),worker_break_notices:this.breakNotices(id),claim_denied:this.claimDenial(id),skipped_by_worker:a.skipped_at?{at:a.skipped_at,listed_count:a.listed_count,passed_over:a.passed_over}:null,decision:this.latestDecision(id),pr_preflights:this.db.prepare("SELECT phase,evidence FROM pr_preflights WHERE request_id=? ORDER BY CASE phase WHEN 'submit' THEN 0 ELSE 1 END").all(id).map(row=>({phase:row.phase,...JSON.parse(row.evidence)}))};
   }
   // D9: store the worker's own run receipts in the report transaction.
   recordWorkerRuns(id,claimId,{runs,run_limit}) {
@@ -3922,6 +3925,9 @@ export class Store {
     const at=this.stamp();
     this.db.prepare('INSERT INTO continuing_question_declines VALUES(?,?,?,?)').run(id,questionId,question.epoch,at);
     continuingEvent(this.db,id,'question_declined',at,claim,'question:decline:'+questionId);
+    // Claimed work has no nonterminal blocked status. Persist the ordinary block event
+    // and leave the exact claimant able to read the decline and file its result.
+    continuingEvent(this.db,id,'blocked',at,claim,'question_declined');
     this.notifyQuestionDecision(id,questionId,claim,true);
     return {request_id:id,question_id:questionId,disposition:'declined',at};
   }); }
@@ -4015,6 +4021,40 @@ export class Store {
     if(assignment?.status==='cancelled') return true; // Preserve late evidence after cancellation.
     if(this.db.prepare('SELECT 1 FROM job_questions WHERE request_id=? AND claim_id=? AND consumed_at IS NULL').get(id,claimId)) throw questionError('QUESTION_OPEN','consume the current grant\'s outstanding answers before finishing');
     return true;
+  }
+  retireOpenQuestionsInTransaction(id,at) {
+    if(this.isProtocolJob(id)) return;
+    const claim=this.db.prepare("SELECT * FROM claims WHERE request_id=? AND state='active'").get(id);
+    if(!claim||this.leaseExpired(claim)) return;
+    const open=this.db.prepare(`SELECT q.question_id FROM job_questions q
+      LEFT JOIN continuing_question_declines d USING (request_id,question_id)
+      WHERE q.request_id=? AND q.claim_id=? AND q.epoch=? AND q.answered_at IS NULL
+        AND q.consumed_at IS NULL AND d.question_id IS NULL ORDER BY q.rowid`).all(id,claim.claim_id,claim.epoch);
+    for(const {question_id} of open)
+      continuingEvent(this.db,id,'question_retired',at,claim,'question:retire:'+question_id);
+  }
+  assertOrdinaryQuestionBudget(id) {
+    // Each accepted correction or follow-up has one durable predecessor. Count
+    // every issued clarification on that root, even across a sibling or regrant.
+    const roots=this.db.prepare(`WITH RECURSIVE ancestors(id) AS (
+        VALUES(?) UNION
+        SELECT r.prior_id FROM job_revisions r JOIN ancestors a ON r.request_id=a.id UNION
+        SELECT f.prior_id FROM job_follows f JOIN ancestors a ON f.request_id=a.id
+      )
+      SELECT a.id FROM ancestors a
+      WHERE NOT EXISTS (SELECT 1 FROM job_revisions r WHERE r.request_id=a.id)
+        AND NOT EXISTS (SELECT 1 FROM job_follows f WHERE f.request_id=a.id)
+      LIMIT 2`).all(id);
+    if(roots.length!==1) throw questionError('question_chain_unavailable','the clarification chain has no unique root');
+    const issued=this.db.prepare(`WITH RECURSIVE chain(id) AS (
+        VALUES(?) UNION
+        SELECT r.request_id FROM job_revisions r JOIN chain c ON r.prior_id=c.id UNION
+        SELECT f.request_id FROM job_follows f JOIN chain c ON f.prior_id=c.id
+      )
+      SELECT 1 FROM chain c JOIN job_questions q ON q.request_id=c.id
+      WHERE q.purpose='clarification' LIMIT 2`).all(roots[0].id);
+    if(issued.length===2)
+      throw questionError('question_limit_reached','this job chain has already used its two clarifications');
   }
   questionWakeCurrent(row) {
     if(row.kind!=='event'||row.wake_kind!=='owner_note') return true;
@@ -5213,6 +5253,8 @@ export class Store {
         if(old.purpose!==(question.purpose??'clarification')) throw questionError('KEY_CONFLICT','question identity has a different purpose');
         return {recorded:true,question_id:question.questionId,duplicate:true};
       }
+      if(!this.isProtocolJob(id)&&(question.purpose??'clarification')==='clarification')
+        this.assertOrdinaryQuestionBudget(id);
       if(!this.isProtocolJob(id)&&(question.purpose??'clarification')==='clarification'&&
         this.db.prepare(`SELECT 1 FROM job_questions q
           LEFT JOIN continuing_question_declines d USING (request_id,question_id)
@@ -5413,6 +5455,7 @@ export class Store {
     // completed means the worker filed its terminal report; acceptance is only ever the owner's accept event.
     this.lifecycle(id,'completed',`worker:${subject}`,`outcome=${outcome}`,claim);
     if(outcome==='blocked') this.lifecycle(id,'blocked',`worker:${subject}`,null,claim);
+    this.retireOpenQuestionsInTransaction(id,iso(recordedAt));
     this.db.prepare("UPDATE assignments SET status='finished' WHERE request_id=?").run(id);
     this.db.prepare("UPDATE watches SET state='suppressed',updated_at=? WHERE request_id=? AND state IN ('armed','fired')").run(this.stamp(),id);
     this.db.prepare("UPDATE notifications SET state='suppressed',last_error='result superseded watch' WHERE request_id=? AND kind='watch' AND state IN ('pending','failed')").run(id);
@@ -5517,8 +5560,10 @@ export class Store {
       this.assertNoUncertainDelivery(id);
       const released=this.db.prepare('DELETE FROM admission_reservations WHERE request_id=?').run(id).changes>0;
       if(a.status==='claimed'||released) this.laneFreed();
-      this.db.prepare("UPDATE assignments SET status='cancelled',cancelled_at=?,cancelled_reason=? WHERE request_id=?").run(this.stamp(),reason,id);
-      this.deadlines.closePickup(id,'cancelled',this.stamp());
+      const at=this.stamp();
+      if(a.status==='claimed') this.retireOpenQuestionsInTransaction(id,at);
+      this.db.prepare("UPDATE assignments SET status='cancelled',cancelled_at=?,cancelled_reason=? WHERE request_id=?").run(at,reason,id);
+      this.deadlines.closePickup(id,'cancelled',at);
       if(a.status==='claimed') {
         const worker=this.db.prepare('SELECT worker FROM claims WHERE request_id=?').get(id)?.worker;
         if(worker)this.updatePickupClock(worker);
