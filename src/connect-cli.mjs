@@ -9,7 +9,7 @@ const WAKE_POLL_SECONDS = 60;
 
 // `dalan connect ...`: the owner's side of the built-in authorization server. Every call goes through the owner Unix
 // socket with the operator key; none of it exists on the public listener.
-const USAGE = 'usage: dalan connect add-client --redirect-uri URI [--name NAME] [--json] | clients [--json] | remove-client CLIENT_ID | start --worker NAME [--minutes N] | stop | reset | pending | approve CODE --worker NAME [--confirm-redirect URI] [--replace] | complete URL --worker NAME [--replace] [--json] | list | revoke NAME | allow-callback PATTERN | signal-token [--worker NAME] [--rotate] [--json]';
+const USAGE = 'usage: dalan connect add-client --redirect-uri URI [--name NAME] [--json] | clients [--json] | remove-client CLIENT_ID | start --worker NAME [--minutes N] | stop | reset | pending | approve CODE --worker NAME [--confirm-redirect URI] [--replace] [--preview] [--json] | complete URL --worker NAME [--replace] [--json] | list | revoke NAME | allow-callback PATTERN | signal-token [--worker NAME] [--rotate] [--json]';
 
 // Terminal-safe text: vendor-supplied strings never reach the terminal as raw bytes.
 const q = value => JSON.stringify(String(value ?? '').replace(/[\p{C}\p{Z}]+/gu, ' ').trim());
@@ -195,10 +195,65 @@ export async function notifyCommittedApproval(approval, notify) {
   return { connection_id: approval.connection_id };
 }
 
+// Preview sees the owner's current snapshots, not a client identity or an approval reservation.
+const pairingPreviewMessages = {
+  first_link: 'First link: no connection history was listed for this worker. A new client can receive work already queued for this worker.',
+  replacement: 'Replacement: this worker has an active connection. Approving with --replace would end that link and let the new client see already queued briefs and receive future jobs for this worker.',
+  relink: 'Link again: this worker has previous connections, but none is active. A new client can receive work already queued for this worker.',
+  superseded: 'This pairing was superseded. Compare the current code before approving.',
+  no_match_or_expired: 'No current matching pairing was found for this worker, or the pairing is expiring. Compare the code or start sign-in again.',
+  unknown: 'Dalan could not verify the pairing or connection state from the current reads. Do not assume this is a first link.',
+};
+
+async function pairingPreview(code, worker, request, headers) {
+  const normalized = normalizeCode(code);
+  if (normalized.length !== 8) return 'no_match_or_expired';
+  try {
+    const readStarted = Date.now();
+    const view = await request('/connect/pending', 'GET', null, headers());
+    if (!Array.isArray(view?.pending)) return 'unknown';
+    if (view.window === null) return 'no_match_or_expired';
+    const window = view.window;
+    const windowExpiry = Date.parse(window?.expires_at);
+    if (typeof window?.worker !== 'string' || typeof window.expires_at !== 'string' || !Number.isFinite(windowExpiry)) return 'unknown';
+    if (window.worker !== worker || windowExpiry <= Date.now()) return 'no_match_or_expired';
+    if (view.pending.some(item => typeof item?.code !== 'string' || typeof item.worker !== 'string')) return 'unknown';
+    const matches = view.pending.filter(item => normalizeCode(item.code) === normalized);
+    if (matches.length > 1) return 'unknown';
+    const pairing = matches[0];
+    if (!pairing || pairing.worker !== worker) return 'no_match_or_expired';
+    if (pairing.superseded === true) return 'superseded';
+    if (pairing.superseded !== undefined && pairing.superseded !== false) return 'unknown';
+    const seconds = pairing.expires_in_seconds;
+    if (!Number.isSafeInteger(seconds) || seconds < 0) return 'unknown';
+    // The server rounds this field to seconds. Leave half a second for rounding and include the read time.
+    const latestPreview = Math.min(windowExpiry, readStarted + (seconds - 0.5) * 1000);
+    if (latestPreview <= Date.now()) return 'no_match_or_expired';
+
+    const list = await request('/connect/list', 'GET', null, headers());
+    if (!Array.isArray(list?.connections) || list.window?.worker !== worker ||
+        list.window?.expires_at !== window.expires_at) return 'unknown';
+    if (latestPreview <= Date.now()) return 'no_match_or_expired';
+    if (list.connections.some(row => typeof row?.worker !== 'string')) return 'unknown';
+    const history = list.connections.filter(row => row.worker === worker);
+    if (history.some(row => typeof row.connection_id !== 'string' || !row.connection_id ||
+        (row.revoked_at !== null && (typeof row.revoked_at !== 'string' || !Number.isFinite(Date.parse(row.revoked_at))))) ||
+        new Set(history.map(row => row.connection_id)).size !== history.length) return 'unknown';
+    const active = history.filter(row => row.revoked_at === null);
+    if (active.length > 1) return 'unknown';
+    return active.length === 1 ? 'replacement' : history.length ? 'relink' : 'first_link';
+  } catch {
+    // A transport error can include private socket, pairing, or operator details; never print it here.
+    return 'unknown';
+  }
+}
+
 export async function connectCommand(args, { request, operator, option, json, signal }) {
   const sub = args.shift();
   const headers = () => ({ 'x-operator-key': operator() });
-  const flags = new Set(['--json', '--replace', '--rotate']);
+  const preview = args.includes('--preview');
+  if (preview && sub !== 'approve') throw new Error('--preview is only valid for connect approve');
+  const flags = new Set(['--json', '--replace', '--rotate', '--preview']);
   const valued = new Set(['--worker', '--minutes', '--redirect-uri', '--name', '--confirm-redirect']);
   const positional = [];
   for (let i = 0; i < args.length; i++) {
@@ -207,7 +262,7 @@ export async function connectCommand(args, { request, operator, option, json, si
       i++; continue;
     }
     if (flags.has(args[i])) continue;
-    if (args[i].startsWith('--')) throw new Error(`unknown option ${args[i]}; ${USAGE}`);
+    if (args[i].startsWith('--')) throw new Error(preview ? USAGE : `unknown option ${args[i]}; ${USAGE}`);
     positional.push(args[i]);
   }
   if (sub !== 'add-client' && (args.includes('--redirect-uri') || args.includes('--name'))) throw new Error(`${sub} does not accept --redirect-uri or --name; ${USAGE}`);
@@ -254,6 +309,13 @@ export async function connectCommand(args, { request, operator, option, json, si
     }
     case 'approve': {
       if (positional.length !== 1 || !worker) throw new Error(USAGE);
+      if (preview) {
+        if (args.filter(arg => arg === '--worker').length !== 1 || args.filter(arg => arg === '--preview').length !== 1 ||
+            args.includes('--rotate') || args.includes('--minutes')) throw new Error(USAGE);
+        const status = await pairingPreview(positional[0], worker, request, headers);
+        const message = pairingPreviewMessages[status] + ' Nothing was approved. This preview does not verify client identity.';
+        return json ? { result: { status, read_only: true, message } } : { result: message, plain: true };
+      }
       const view = await request('/connect/pending', 'GET', null, headers());
       const matches = view.pending.filter(item => normalizeCode(item.code) === normalizeCode(positional[0]));
       if (matches.length !== 1) {

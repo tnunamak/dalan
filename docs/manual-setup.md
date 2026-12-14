@@ -2,7 +2,7 @@
 
 # Manual setup
 
-`try` runs ordinary `dalan` commands in a private trial home. Use this page to run each piece yourself: to keep the bridge in the foreground, to choose your own worker name, or to set up a client that `try` does not cover. You need the npm package, two shells and a compatible HTTP MCP worker client with OAuth. This page explicitly installs the CLI globally before using bare `dalan` commands; `npx` alone does not put it on your persistent PATH.
+`try` runs ordinary `dalan` commands in a private trial home. Use this page to run each piece yourself: to keep the bridge in the foreground, to choose your own worker name, or to set up a client that `try` does not cover. You need the npm package, two shells and a compatible HTTP MCP worker client with OAuth. This page uses the [installed CLI](../README.md#install-the-cli); `npx` alone does not put it on your persistent PATH. On Windows, use a shell inside WSL, not PowerShell or Command Prompt.
 
 For a hosted first result instead, use `dalan try --public` (after `npm install -g @tnunamak/dalan`) ([hosted trial](../README.md#quickstart)). Dalan asks Gozar for a public HTTPS route and asks for consent before exposure; some routes are temporary and some route operators can read the connector URL and traffic. Keep private work out of the demo. A temporary demo link can change or stop without warning; the three-hour trial limit is not an availability promise. For a bridge that keeps running, use `dalan service install` ([service setup](service-setup.md)); it needs no `DALAN_HOME`. The loopback recipe below creates no public route and uses its own home, so it sets `DALAN_HOME` as an override.
 
@@ -10,17 +10,20 @@ For a hosted first result instead, use `dalan try --public` (after `npm install 
 
 ## Owner and requester setup
 
+<<<<<<< HEAD
 If you already have a connected worker and have finished the text-only demo, jump to [your first pinned repository job](#first-pinned-repository-job). Otherwise follow this setup and finish the text demo first.
 
 1. Install Dalan and put `dalan` on your PATH.
+=======
+1. Follow [Install the CLI](../README.md#install-the-cli). In the server shell, record the package directory and the actual Node executable before changing `HOME`:
+>>>>>>> origin/main
 
    ```sh
-   node --version
-   npm install -g @tnunamak/dalan
-   dalan --version
+   DALAN_PACKAGE="$(npm root -g)/@tnunamak/dalan"
+   NODE_BIN="$(node -p 'process.execPath')"
    ```
 
-   **Check:** Node prints `v24` or higher, and npm finishes without an error. The server in step 3 starts Node with a changed `HOME`, so use a Node executable that works then; a version-manager shim can depend on your usual home directory.
+   If you used the `$HOME/.local` prefix, set `DALAN_PACKAGE="$HOME/.local/lib/node_modules/@tnunamak/dalan"` instead. `dalan --version` and `"$NODE_BIN" --version` should succeed before you proceed. The explicit Node path avoids a version-manager shim looking in the new bridge home.
 
 2. Choose a new, private bridge home. It must not exist yet and must not be a `try` home (`init` refuses an existing profile). Export it in every shell that you use, including the server shell; `DALAN_HOME` overrides the remembered service home, and `dalan` reads it as this bridge's home. Keep paths short and free of spaces.
 
@@ -35,7 +38,7 @@ If you already have a connected worker and have finished the text-only demo, jum
    ```sh
    export DALAN_LOOPBACK=1 DALAN_AUTH_MODE=builtin DALAN_PORT=8799
    dalan init --worker local --public-url http://127.0.0.1:8799
-   HOME="$DALAN_HOME" DALAN_LOOPBACK=1 DALAN_AUTH_MODE=builtin DALAN_PORT=8799 node "$(npm root -g)/@tnunamak/dalan/src/server.mjs"
+   HOME="$DALAN_HOME" "$NODE_BIN" "$DALAN_PACKAGE/src/server.mjs"
    ```
 
    **Check:** `init` reports a new worker profile for `local`, and the server prints `MCP listening on 127.0.0.1:8799` and keeps running. Leave this terminal open: closing it stops the bridge. If you plan a repository job, add `--enable-workspace` to the `init` command before creating the home, and add `DALAN_ENABLE_WORKSPACE=1` to the server command. Both the worker grant and the host flag are required; exact repository access is granted separately. If the port is taken, choose a free port and replace `8799` in the exported `DALAN_PORT`, the init public URL, and the server command. Use that same port in the worker's MCP URL.
