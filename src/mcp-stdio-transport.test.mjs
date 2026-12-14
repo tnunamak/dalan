@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import {ownerReceiptFile} from './paths.mjs';
-import {recentJobCliOptions, recentOwnedJobs, recentReceiptProofs} from './recent-requester-jobs.mjs';
+import {recentJobCliOptions, recentOwnedJobs, recentReceiptProofs, recentJobsPartialWarning} from './recent-requester-jobs.mjs';
 import {EventEmitter} from 'node:events';
 import {syncBuiltinESMExports} from 'node:module';
 import {test} from 'node:test';
@@ -157,6 +157,10 @@ test('a CLI diagnostic is taken from stderr when stdout is not a wait reply',asy
 });
 
 
+const emptyRecentSearch = {
+  scope:'supplied_recent_owner_receipts',max_receipts:80,exhaustive_history:false,empty_result:'no_match_in_checked_receipts',
+};
+
 test('recent-jobs parses the bounded CLI options and reads only private local receipt headers', t => {
   assert.deepEqual(recentJobCliOptions(['--limit','2','--filter',' Notes ','--json']),{limit:2,filter:'notes'});
   assert.throws(()=>recentJobCliOptions(['--limit','51']),/from 1 to 50/);
@@ -175,6 +179,7 @@ test('recent-jobs parses the bounded CLI options and reads only private local re
     const capped=recentReceiptProofs(directory,budget);
     assert.equal(capped.partial,true,'scan budget returns a partial list instead of failing');
     assert.match(capped.warning,/partial/);
+    assert.match(capped.warning,/No match here does not prove an older job never existed/);
     assert.ok(capped.items.length<=1);
   }
 });
@@ -187,9 +192,12 @@ test('owned recent jobs sort by creation, bound the first line and never return 
       "CREATE TABLE policy_work_orders(request_id TEXT PRIMARY KEY,state TEXT,worker TEXT,created_at TEXT,payload TEXT,routing TEXT,child_request_id TEXT);");
     const old='-request_owned_older', recent='request_owned_recent', long='request_owned_long';
     const expired='request_expired_fixture', denied='request_denied_fixture', failed='request_store_failed';
+    const outside='request_outside_recent_fixture';
     const insert=db.prepare('INSERT INTO assignments(request_id,status,target_worker,created_at,payload) VALUES (?,?,?,?,?)');
     insert.run(old,'finished','dot','2026-01-01T00:00:00.000Z',JSON.stringify({brief:'Older notes\nomitted second line'}));
     insert.run(long,'claimed','dot','2026-01-02T00:00:00.000Z',JSON.stringify({brief:'A'.repeat(700)}));
+    insert.run(outside,'finished','alpha','2025-01-01T00:00:00.000Z',JSON.stringify({brief:'Outside-window fixture text'}));
+    insert.run(denied,'queued','alpha','2026-01-04T00:00:00.000Z',JSON.stringify({brief:'Unauthorized fixture text'}));
     db.prepare('INSERT INTO policy_work_orders VALUES (?, ?, NULL, ?, ?, ?, NULL)').run(recent,'queued','2026-01-03T00:00:00.000Z',
       JSON.stringify({objective:'Newer notes\u2028omitted second line'}),JSON.stringify({deadline_at:'2026-01-05T00:00:00.000Z'}));
     const authenticated=new Set();
@@ -209,8 +217,17 @@ test('owned recent jobs sort by creation, bound the first line and never return 
     assert.equal(recentOwnedJobs(store,{items,limit:1,filter:'OLDER'}).jobs[0]?.request_id,old);
     assert.deepEqual(recentOwnedJobs(store,{items,filter:'2026-01-03'}).jobs.map(row=>row.request_id),[recent]);
     assert.throws(()=>recentOwnedJobs(store,{items:[...items,{id:failed,capability:proof}]}),/fixture store failure/);
-    assert.deepEqual(recentOwnedJobs(store,{items,filter:'omitted second line'}),{jobs:[]});
-    assert.deepEqual(recentOwnedJobs(store,{items:[]}),{jobs:[]});
+    for(const filter of ['omitted second line','Outside-window fixture text','Unauthorized fixture text']){
+      const result=recentOwnedJobs(store,{items,filter});
+      assert.deepEqual(result,{jobs:[],search:emptyRecentSearch});
+      assert.doesNotMatch(JSON.stringify(result),new RegExp([denied,outside,proof,filter].join('|')));
+    }
+    assert.equal(authenticated.has(denied),false,'denied receipt never licenses a row read');
+    assert.equal(authenticated.has(outside),false,'the search does not discover jobs without a proof');
+    assert.deepEqual(recentOwnedJobs(store,{items:[]}),{jobs:[],search:emptyRecentSearch});
+    const visible=recentOwnedJobs(store,{items,limit:1});
+    assert.deepEqual(visible.search,{scope:'supplied_recent_owner_receipts',max_receipts:80,exhaustive_history:false});
+    assert.doesNotMatch(JSON.stringify(visible),new RegExp([denied,outside,proof].join('|')));
     assert.throws(()=>recentOwnedJobs(store,{items:[{id:recent}]}),/owner receipt proofs/);
   } finally { db.close(); }
 });
@@ -238,10 +255,13 @@ test('the local requester jobs tool invokes the receipt-scoped CLI, and recovery
   t.after(()=>{childProcess.spawn=spawn;syncBuiltinESMExports();});
   const frame=(name,arguments_)=>handleFrame({jsonrpc:'2.0',id:42,method:'tools/call',params:{name,arguments:arguments_}});
   const pending=frame('dalan_jobs',{limit:2,filter:'notes'});
-  child.stdout.emit('data','{"jobs":[]}\n');
+  // The CLI owns scan-budget knowledge. The MCP response carries it without pretending the owner projector has it.
+  const bounded={jobs:[],search:emptyRecentSearch,partial:true,warning:recentJobsPartialWarning};
+  child.stdout.emit('data',JSON.stringify(bounded)+'\n');
   child.emit('close',0,null);
   const reply=await pending;
-  assert.deepEqual(JSON.parse(reply.result.content[0].text),{jobs:[]});
+  assert.deepEqual(JSON.parse(reply.result.content[0].text),bounded);
+  assert.deepEqual(reply.result.structuredContent,bounded);
   const bad=await frame('dalan_work_recover',{subagent_id:'not-a-work-handle'});
   assert.match(JSON.stringify(bad), /dalan_jobs.*dalan_result/);
   const badRequest=await frame('dalan_result',{request_id:'bad'});

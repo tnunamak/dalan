@@ -25,6 +25,10 @@ Fresh homes use Dalan directories; existing installations retain their populated
 `dalan recent-jobs` lists this home's recent jobs with their request IDs.
 Run `dalan recent-jobs --filter notes --limit 10` or call the local `dalan_jobs` tool. It lists jobs whose private receipts are available to the same bridge home, not general bridge history. It returns request IDs, state, worker, creation time and a redacted one-line preview. Use the exact request ID separately with `dalan get` or, if authorized to stop that job, `dalan cancel`.
 
+**No match only means no match in the checked recent receipts; it does not show that a job never existed.** The command selects at most 80 recent private receipt proofs from the current bridge home and verifies ownership for each. The scan stops at its entry or time budget; an early stop prints a partial warning and adds `partial: true` to JSON. Even without a partial warning, older receipts can be outside the 80-proof window, or a job may have no usable receipt in this home. Narrowing the filter does not expand the window.
+
+The owner-backed JSON and local MCP result can include `search` with `scope: "supplied_recent_owner_receipts"`, `max_receipts: 80`, `exhaustive_history: false`, and, for no matches, `empty_result: "no_match_in_checked_receipts"`. If no proofs were found locally, the CLI may return just `jobs: []` (plus a warning if the scan stopped); that still does not establish absence. Return to the original submitting conversation or saved owner result to find the exact ID. A recent-search miss is not a reason to cancel or submit a replacement.
+
 `dalan audit` shows the audit trail.
 
 ## Stable read interface
