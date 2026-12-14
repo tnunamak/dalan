@@ -19,7 +19,7 @@ One pass (`dalan steward tick`) does three duties in order.
 
 Each fix job has a fixed request ID (`steward-fix-<owner>-<repo>-<hash8>-<pr>-<head12>` or `steward-merge-<owner>-<repo>-<hash8>-<pr>-<head12>`; the repository name is lowercased and clipped to fit the 128-character limit, and `<hash8>` is the first 8 hex digits of the SHA-256 of the exact `owner/repo`), and a retry sends the same bytes. Two repositories never share an ID, even when their clipped names match. A repeat pass cannot send a second job for the same head.
 
-The steward lists every open pull request of a repository, however many there are, and the 200 most recently closed and 200 most recently merged ones for decisions.
+The steward lists up to 1,000 open pull requests of a repository (newest first), and the 200 most recently closed and 200 most recently merged ones for decisions.
 
 ## The policy file
 
