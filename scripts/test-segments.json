@@ -559,5 +559,8 @@
   "node --test src/lent-tools.test.mjs",
   "node --test src/lent-attach.test.mjs",
   "node --test src/lent-claim-activity.test.mjs",
-  "node --test src/worker-run-cap.test.mjs"
+  "node --test src/worker-run-cap.test.mjs",
+  "node --test scripts/w2-effect-fence-test.mjs",
+  "node --test scripts/w2-inbox-question-test.mjs",
+  "node --test scripts/w2-return-journal-test.mjs"
 ]

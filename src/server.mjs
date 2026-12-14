@@ -47,6 +47,7 @@ import {ClaimRecoveryError,observeClaimFailure,runRecoverableClaim} from './clai
 import { Workspace, NOT_IDENTIFIED, pinnedScopedSource, SCOPED_SOURCE_MAX_BYTES } from './workspace.mjs';
 import { captureOwnerReportArtifact } from './owner-report-artifact.mjs';
 import { ownerReportProjection, isExactOwnerArtifact } from './owner-report-return.mjs';
+import {normalizeW2Horizon} from './w2-artifact-retention.mjs';
 import { loadMainThreadIds, t3ReadToolsOff } from './limits.mjs';
 import { parseDelivery } from './delivery.mjs';
 import { createDestinations, maxT3ThreadIdLength } from './destinations/index.mjs';
@@ -2439,6 +2440,7 @@ const adminServer=http.createServer(async(req,res)=>{
     log({kind:'admin_call',route:url.pathname,method:req.method});
     if(url.pathname==='/submit'&&(url.searchParams.get('dry_run')==='1'||body.dry_run===true)) throw new Error('dry run requires POST /submit-preview; /submit always submits');
     if((url.pathname==='/submit'||url.pathname==='/submit-preview')&&body.routing!==undefined) {
+      if(body.w2_return!==undefined)throw new Error('w2_inbox_only_does_not_support_policy_routing');
       if(body.tools!==undefined) throw new Error('attach_requires_one_worker: a job with attached tools must name its worker (--worker NAME), not a routing policy');
       if(body.subagent_id!==undefined||req.headers['x-subagent-owner-capability']!==undefined) throw new Error('subagent_unavailable');
       return json(res,200,await submitPolicy(body,req,url.pathname==='/submit-preview'));
@@ -2451,6 +2453,7 @@ const adminServer=http.createServer(async(req,res)=>{
       rejected={request_id:typeof body.assignment?.request_id==='string'?body.assignment.request_id.slice(0,128):null,task_kind:body.meta?.task_kind??null,source:body.meta?.source??null,objective_key_sha256:labelDigest(body.meta?.objective_key),revision_sha256:labelDigest(body.meta?.revision)};
       if(body.assignment?.request_id===absentId) throw new Error('invalid assignment');
       const commandKey=body.command_key===undefined?null:body.command_key;
+      const w2Horizon=normalizeW2Horizon(body.w2_return);
       const supersedes=body.supersedes===undefined?null:body.supersedes;
       // The Store checks correction authority before preview, and again in the submit transaction.
       const revises=body.revises===undefined?null:body.revises;
@@ -2483,6 +2486,9 @@ const adminServer=http.createServer(async(req,res)=>{
         throw new Error(`invalid assignment: needs schema_version 1, brief, inputs, expected_output and execution_scope${wrong.length?`; missing or wrong: ${wrong.join(', ')}`:''}`);
       }
       const continuingSelection=body.continuing_worker_selection===true;
+      if(w2Horizon&&(!commandKey||delivery.mode!=='none'||continuingSelection||subagentOptions.id!==undefined||
+        payload.execution_scope!=='read-only'||Object.hasOwn(payload,'protocol')))
+        throw new Error('w2_inbox_only_requires_keyed_ordinary_read_only');
       if(continuingSelection&&!privateOwnerProse)throw ownerAccessError('subagent_unavailable');
       if(continuingSelection&&retry)store.owner(payload.request_id,owner);
       const explicitExecution=body.execution===undefined?null:parseExecution(body.execution);
@@ -2605,7 +2611,7 @@ const adminServer=http.createServer(async(req,res)=>{
       if(isNew&&dryRun) store.relationshipForSubmission(target,body.relationship_id??null);
       // Reject immutable retry conflicts using the persisted binding before any external destination inspection.
       // A matching retry still validates the current destination below; this does not accept stale environment evidence.
-      store.checkRetry(submitted,delivery,existingRequest?.environment_id,owner,body.review===true,body.background===true?'background':'normal',meta,submitted,target,explicitExecution,requiredCapabilities,commandKey,supersedes,destinationRevision,revises,follows,body.caller_waiting);
+      store.checkRetry(submitted,delivery,existingRequest?.environment_id,owner,body.review===true,body.background===true?'background':'normal',meta,submitted,target,explicitExecution,requiredCapabilities,commandKey,supersedes,destinationRevision,revises,follows,body.caller_waiting,w2Horizon);
       const assignedWorker=storedTarget??target??'dot';
       const assertWorkerAdapter=()=>admitWorkerAdapter(assignedWorker,jobExecution,requiredCapabilities);
       let order=null;
@@ -2648,7 +2654,7 @@ const adminServer=http.createServer(async(req,res)=>{
       const {environmentId,generation}=(dryRun&&order&&order.verdict!=='admissible')?{}:await destination.validate(delivery);
       // An awaited repository/destination lookup may outlive a host policy edit.
       assertRepoAllowed(storedTarget??target??'dot',existingRequest?.assignment??payload);
-      if(dryRun) store.checkRetry(submitted,delivery,environmentId,owner,body.review===true,body.background===true?'background':'normal',meta,submitted,target,explicitExecution,requiredCapabilities,commandKey,supersedes,destinationRevision,revises,follows,body.caller_waiting);
+      if(dryRun) store.checkRetry(submitted,delivery,environmentId,owner,body.review===true,body.background===true?'background':'normal',meta,submitted,target,explicitExecution,requiredCapabilities,commandKey,supersedes,destinationRevision,revises,follows,body.caller_waiting,w2Horizon);
       if(dryRun&&payload&&order&&!['reject','clarify'].includes(order.verdict)&&!order.blocking&&
           !(order.verdict==='defer'&&body.refuse_defer===true&&body.queue_anyway!==true)&&
           !store.hasAssignment(payload.request_id))
@@ -2700,7 +2706,7 @@ const adminServer=http.createServer(async(req,res)=>{
       mutationMayHaveCommitted=true;
       let result;
       try {
-            result=store.submit(payload,delivery,environmentId,owner,body.review===true,preflight,body.background===true?'background':'normal',meta,(()=>{const r=renderAssignment(submitted);return payload.brief!==r.brief||JSON.stringify(payload.scope_paths)!==JSON.stringify(r.scope_paths);})()?submitted:payload,body.max_queued??null,commitTarget,explicitExecution,workers.defaultExecution,requiredCapabilities,defaultValidity?.valid_until??null,commandKey,supersedes,destinationRevision,null,generation??null,body.relationship_id??null,revises,follows,body.caller_waiting,subagentOptions,true);
+            result=store.submit(payload,delivery,environmentId,owner,body.review===true,preflight,body.background===true?'background':'normal',meta,(()=>{const r=renderAssignment(submitted);return payload.brief!==r.brief||JSON.stringify(payload.scope_paths)!==JSON.stringify(r.scope_paths);})()?submitted:payload,body.max_queued??null,commitTarget,explicitExecution,workers.defaultExecution,requiredCapabilities,defaultValidity?.valid_until??null,commandKey,supersedes,destinationRevision,null,generation??null,body.relationship_id??null,revises,follows,body.caller_waiting,subagentOptions,true,undefined,w2Horizon);
       } catch(error) {
         if(!store.hasAssignment(payload.request_id)) for(const spec of attachPrepared??[]) { try { if(toolRegistry.getTool(spec.name)?.handler.attached_request===payload.request_id) toolRegistry.remove(spec.name); } catch {} }
         throw error;
@@ -2769,6 +2775,10 @@ const adminServer=http.createServer(async(req,res)=>{
       store.recordFetched(requestId);
       // Read before recording consumption: the response then matches a peek read, which records no consumption.
       const got=projectedOwnerRead(withAvailableChecks(store.get(requestId)),!operatorPeek);
+      if(!operatorPeek) {
+        const recovery=store.readW2Inbox(requestId,req.headers['x-owner-capability']);
+        if(recovery) got.w2_return=recovery;
+      }
       if(offerFingerprint!==null)got.offer_identity_verified=true;
       Object.assign(got,repositoryReadScope(got.assignment));
       const membership=store.db.prepare('SELECT subagent_id FROM continuing_subagent_jobs WHERE request_id=?').get(requestId);

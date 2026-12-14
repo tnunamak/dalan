@@ -1,0 +1,86 @@
+import {exactOwnerArtifact,readVerifiedOwnerBytes} from './w2-artifact-retention.mjs';
+
+export function migrateW2ReturnJournal(db) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS w2_return_binding(
+      request_id TEXT PRIMARY KEY REFERENCES assignments(request_id) ON DELETE CASCADE,
+      seconds INTEGER NOT NULL CHECK(seconds BETWEEN 1 AND 2592000),
+      minimum_seconds INTEGER NOT NULL CHECK(minimum_seconds>=seconds));
+    CREATE TABLE IF NOT EXISTS w2_return_terminal(
+      request_id TEXT PRIMARY KEY REFERENCES w2_return_binding(request_id) ON DELETE CASCADE,
+      receipt_id TEXT, outcome TEXT NOT NULL, occurred_ms INTEGER NOT NULL,
+      artifact_id TEXT, artifact_size INTEGER, artifact_sha256 TEXT, expires_ms INTEGER,
+      CHECK((artifact_id IS NULL AND artifact_size IS NULL AND artifact_sha256 IS NULL AND expires_ms IS NULL)
+        OR (artifact_id IS NOT NULL AND artifact_size IS NOT NULL AND artifact_sha256 IS NOT NULL AND expires_ms IS NOT NULL)));
+  `);
+}
+
+const assertTransaction=db=>{if(!db.isTransaction)throw new Error('w2_transaction_required');};
+const bindingFor=(db,id)=>db.prepare('SELECT seconds,minimum_seconds FROM w2_return_binding WHERE request_id=?').get(id);
+
+export function bindW2Return(db,id,horizon) {
+  if(!horizon)return;
+  assertTransaction(db);
+  db.prepare('INSERT INTO w2_return_binding VALUES(?,?,?)').run(id,horizon.seconds,horizon.minimum_seconds);
+}
+
+export function w2ReturnIntent(identity,horizon) {
+  return horizon?{assignment:identity,w2_return:horizon}:identity;
+}
+
+export function recordW2Lifecycle(db,id,type,at) {
+  if((type!=='completed'&&type!=='cancelled')||!bindingFor(db,id))return;
+  if(type==='cancelled') {
+    recordW2Terminal(db,{requestId:id,receiptId:null,outcome:'cancelled',archive:null,at});
+    return;
+  }
+  const report=db.prepare('SELECT receipt_id,outcome,workspace_evidence,created_at FROM reports WHERE request_id=? AND late=0').get(id);
+  if(!report)throw new Error('w2_missing_terminal_report');
+  const archive=report.workspace_evidence?JSON.parse(report.workspace_evidence).owner_report_artifact:null;
+  recordW2Terminal(db,{requestId:id,receiptId:report.receipt_id,outcome:report.outcome,archive,at:Date.parse(report.created_at)});
+}
+
+/** The existing Store finish/cancel writer owns authority. Join its transaction; don't enqueue any delivery here. */
+export function recordW2Terminal(db,{requestId,receiptId,outcome,archive,at,reader}) {
+  const binding=bindingFor(db,requestId);
+  if(!binding)return;
+  assertTransaction(db);
+  if(!Number.isSafeInteger(at)||at<0||typeof outcome!=='string'||!outcome||
+    (outcome==='cancelled'?receiptId!==null:typeof receiptId!=='string'||!receiptId))
+    throw new Error('invalid w2 terminal observation');
+  const prior=db.prepare('SELECT receipt_id,outcome FROM w2_return_terminal WHERE request_id=?').get(requestId);
+  if(prior) {
+    if(prior.receipt_id!==receiptId||prior.outcome!==outcome)throw new Error('w2_terminal_conflict');
+    return;
+  }
+
+  let row=null, expires=null;
+  if(outcome==='completed') {
+    row=exactOwnerArtifact(db,requestId,archive);
+    if(!readVerifiedOwnerBytes(row,reader))throw new Error('w2_artifact_unavailable');
+    // This is the same transaction in which the report artifact first becomes visible. Never extend a committed
+    // reference or race asynchronous unlink of an already-expired row. No shorter W2 promise shortens legacy retention.
+    expires=at+binding.seconds*1000;
+    const minimum=new Date(expires).toISOString();
+    db.prepare(`UPDATE artifacts SET retention_until=CASE WHEN retention_until<? THEN ? ELSE retention_until END
+                WHERE id=? AND request_id=?`).run(minimum,minimum,row.id,requestId);
+  }
+  db.prepare('INSERT INTO w2_return_terminal VALUES(?,?,?,?,?,?,?,?)')
+    .run(requestId,receiptId,outcome,at,row?.id??null,row?.size??null,row?.sha256??null,expires);
+}
+
+/** Authenticated owner read only: unchanged legacy routing, no dispatch, and no artifact bodies. */
+export function readW2Return(db,id,{at,reader}={}) {
+  const binding=bindingFor(db,id);
+  if(!binding)return null;
+  const horizon={kind:'owner-report',...binding};
+  const row=db.prepare('SELECT * FROM w2_return_terminal WHERE request_id=?').get(id);
+  if(!row)return {state:'pending',horizon};
+  const expired=row.expires_ms!==null&&at>=row.expires_ms;
+  const ref=row.artifact_id===null?null:{kind:'owner-report',artifact_id:row.artifact_id,size:row.artifact_size,sha256:row.artifact_sha256};
+  const verified=!expired&&ref!==null&&readVerifiedOwnerBytes(exactOwnerArtifact(db,id,ref),reader);
+  const artifact=ref===null?{state:'not_applicable'}:expired?{state:'expired'}:verified
+    ?{state:'ready',...ref,expires_at:new Date(row.expires_ms).toISOString()}:{state:'unavailable'};
+  return {state:'terminal',horizon,event_sequence:1,outcome:row.outcome,receipt_id:row.receipt_id,
+    occurred_at:new Date(row.occurred_ms).toISOString(),artifact};
+}
