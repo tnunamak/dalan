@@ -73,6 +73,7 @@ export function publicationFailureText(error) {
   if(error?.publicationCode==='deadline') return 'publication deadline reached';
   if(error?.publicationCode==='identity') return 'draft identity or state changed; publication not verified';
   if(error?.publicationCode==='authority') return 'publication authority changed';
+  if(error?.publicationCode==='selection') return 'sealed publication inputs changed';
   return 'could not verify publication';
 }
 
@@ -117,7 +118,9 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
   dryRun=false, approve=false, standingOnly=false, fetchBase=false, timeoutMs=30000}) {
   if(got?.request_id!==id) throw new Error('materialize result does not match the requested work');
   const grant=readMaterializeGrant(grantFile);
-  if(got.status!=='finished'||got.revised_by) throw new Error('materialize needs a current, finished result');
+  if(got.status!=='finished'||got.revised_by||got.cancellation_requested===true||got.authority_revoked===true) {
+    throw new Error('materialize needs a current, finished result');
+  }
   const completed = row => row.report?.outcome === 'completed' && row.report.late !== true && row.report.result_authority !== false;
   // Automatic materialization is only for successful, authoritative results.
   // Explicit owner materialization keeps its existing review/approval policy.
@@ -127,11 +130,27 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
       base_sha:got.assignment?.inputs?.[0]?.base_sha??null,files:[],decision,published:false,reason:decision.reason};
   }
   const ev=got.report?.workspace_evidence, art=ev?.patch_artifact, inputs=got.assignment?.inputs;
-  if(!Array.isArray(inputs)||inputs.length!==1||!art?.artifact_id||!Number.isSafeInteger(art.size)||art.size<1||!/^[a-f0-9]{64}$/.test(art.sha256??'')) {
+  if(!Array.isArray(inputs)||inputs.length!==1||typeof inputs[0]?.github_repo!=='string'||typeof art?.artifact_id!=='string'||!art.artifact_id||!Number.isSafeInteger(art.size)||art.size<1||!/^[a-f0-9]{64}$/.test(art.sha256??'')) {
     throw new Error('materialize needs one repository and a sealed patch');
   }
   const repo=inputs[0].github_repo, base_sha=ev.base_sha??inputs[0].base_sha;
   if(!/^[a-f0-9]{40}$/.test(base_sha??'')) throw new Error('materialize needs a pinned base commit');
+  if(ev.base_sha!=null && inputs[0].base_sha!=null && ev.base_sha!==inputs[0].base_sha) {
+    throw new Error('materialize needs one consistent pinned base commit');
+  }
+  // Equal patch bytes alone do not carry the selection to a different result, repo or base.
+  const pinResult = row => {
+    const source=row?.assignment?.inputs;
+    if(!Array.isArray(source)||source.length!==1||typeof source[0]?.github_repo!=='string') return null;
+    const report=row.report, evidence=report?.workspace_evidence, patch=evidence?.patch_artifact;
+    return [
+      source[0].github_repo.toLowerCase(),source[0].base_sha??null,evidence?.base_sha??null,
+      patch?.artifact_id,patch?.size,patch?.sha256,evidence?.diff_sha256??null,
+      report?.receipt_id??null,report?.outcome??null,report?.late===true,report?.result_authority===false,
+      row.assignment.execution_scope??null,
+    ];
+  };
+  const originalPin=pinResult(got);
   const decision=materializeDecision(grant,repo,id,got.publication_authority);
   const result={request_id:id,repo,base_sha,files:[],decision,published:false,branch:decision.branch,reason:decision.reason};
   if(standingOnly && !decision.push) return result;
@@ -174,8 +193,16 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
         rememberCleanup:()=>{ cleanupPending=true; },recheck:async(phase='push')=>{
           const current=await budget.read(signal=>recheck({signal}));
           const after=phase==='pr' ? 'the branch was pushed, so it exists, but no draft pull request was opened' : 'nothing pushed';
-          if(current?.request_id!==id||current.status!=='finished'||current.revised_by||current.report?.workspace_evidence?.patch_artifact?.sha256!==art.sha256 || (standingOnly && !completed(current))) {
-            throw new Error('materialize result changed before publication; '+after);
+          const currentPin=pinResult(current);
+          if(current?.request_id!==id||current.status!=='finished'||current.revised_by||
+             current.cancellation_requested===true||current.authority_revoked===true||
+             !originalPin||!currentPin||!originalPin.every((value,index)=>value===currentPin[index])||
+             (standingOnly && !completed(current))) {
+            throw publicationError('selection','materialize result changed before publication; '+after);
+          }
+          const currentlyWritable=current.assignment.execution_scope?writableScope(current.assignment):null;
+          if(currentlyWritable && result.files.some(file=>!currentlyWritable(file))) {
+            throw publicationError('selection','materialize scope changed before publication; '+after);
           }
           const currentDecision=materializeDecision(readMaterializeGrant(grantFile),repo,id,current.publication_authority);
           if(!currentDecision.push && !(currentDecision.needs_approval && approve)) {
