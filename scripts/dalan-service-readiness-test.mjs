@@ -104,8 +104,9 @@ const json = (home, selected = home) => {
   assert.equal(result.status, 0, result.stderr);
   return JSON.parse(result.stdout);
 };
-const report = (installation, reason) => ({
-  schema_version: 1, installation, reason, runtime: 'not-checked', managed_readiness: 'unqualified',
+const LOCAL_STORAGE = { fstype: 'local', sync_markers: [], supported: true };
+const report = (installation, reason, home_storage = LOCAL_STORAGE) => ({
+  schema_version: 1, installation, reason, runtime: 'not-checked', managed_readiness: 'unqualified', home_storage,
   ...(installation === 'unknown' ? {} : { managed_entries: 'unrecorded' }),
 });
 
@@ -282,7 +283,7 @@ test('DoctorDoesNotTreatCopiedInstallHomeAsSame', t => {
 
 test('DoctorReadinessKeepsMissingAndUntrustedMetadataUnknown', t => {
   const home = makeHome(t);
-  assert.deepEqual(json(home, ''), report('unknown', 'no-bridge-home'));
+  assert.deepEqual(json(home, ''), report('unknown', 'no-bridge-home', null));
   assert.deepEqual(json(home), report('unknown', 'installer-record-missing'));
   for (const value of [
     '{{broken', { ...record(home), schema_version: 2 }, { ...record(home), home: '/elsewhere' },
@@ -312,4 +313,27 @@ test('DoctorReadinessUsesTheSelectedHomeAndCannotRunOtherDoctorModes', t => {
     assert.equal(result.status, 1, result.stderr);
     assert.match(JSON.parse(result.stderr).error, /cannot be combined|only.*--json/i);
   }
+});
+
+test('W6b-01: readiness shows home storage; storage that is not supported names itself and is never ready', async t => {
+  const { withHomeStorage, formatServiceReadiness } = await import('../src/service-readiness.mjs');
+  const home = makeHome(t);
+  receipt(home, { ...record(home), install_phase: 'completed' });
+  assert.equal(json(home).home_storage.supported, true);
+  // A sync marker makes the home unsupported: the reason names storage, the record's reason is kept, and readiness stays unqualified.
+  fs.mkdirSync(path.join(home, '.stfolder'));
+  const marked = json(home);
+  assert.equal(marked.reason, 'home-storage-unsupported');
+  assert.equal(marked.installer_reason, 'installer-install-completed');
+  assert.equal(marked.home_storage.supported, false);
+  assert.match(marked.home_storage.sync_markers.join(' '), /Syncthing/);
+  assert.equal(marked.managed_readiness, 'unqualified');
+  assert.match(formatServiceReadiness(marked), /local, unsynced disk/);
+  // Unobserved storage is never reported as fine.
+  const unknown = withHomeStorage({ ...report('completed', 'installer-install-completed', undefined) }, home,
+    () => ({ fstype: 'unknown', sync_markers: [], supported: 'unknown', reason: 'not observed here' }));
+  assert.deepEqual([unknown.reason, unknown.home_storage.supported, unknown.managed_readiness], ['home-storage-not-observed', 'unknown', 'unqualified']);
+  const failed = withHomeStorage(report('completed', 'installer-install-completed'), home, () => { throw new Error('boom'); });
+  assert.equal(failed.reason, 'home-storage-not-observed');
+  assert.match(formatServiceReadiness(unknown), /could not be observed/);
 });

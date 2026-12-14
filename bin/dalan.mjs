@@ -59,8 +59,9 @@ if (help) {
     process.stderr.write((json ? JSON.stringify({ error, kind: 'local' }) : `dalan: ${error}`) + '\n');
     process.exitCode = 1;
   } else {
-    const { readServiceReadiness, formatServiceReadiness } = await import('../src/service-readiness.mjs');
-    const report = readServiceReadiness(process.env.DALAN_HOME ? path.resolve(process.env.DALAN_HOME) : null);
+    const { readServiceReadiness, formatServiceReadiness, withHomeStorage } = await import('../src/service-readiness.mjs');
+    const selected = process.env.DALAN_HOME ? path.resolve(process.env.DALAN_HOME) : null;
+    const report = withHomeStorage(readServiceReadiness(selected), selected);
     console.log(json ? JSON.stringify(report) : formatServiceReadiness(report));
   }
 } else if (process.argv[2] === 'mcp') {
