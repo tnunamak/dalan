@@ -18,6 +18,8 @@ import { encodeRequesterResult } from './owner-report-return.mjs';
 import { OWNER_REPORT_ARTIFACT_LIMIT } from './owner-report-artifact.mjs';
 import { failureTypes } from './failure-type.mjs';
 import { completeRequest } from './requester-defaults.mjs';
+import { statusVerdict } from './status-summary.mjs';
+import { docsUrl } from './docs-url.mjs';
 import { adviceFor, requesterErrorFields, lifecycleAdvice, safeRequesterAdvice } from './requester-advice.mjs';
 import { MAX_ANSWER_BYTES } from './answer-journal.mjs';
 import { REQUESTER_CANCEL_REASON_MAX_BYTES } from './protocol-owner-mutations.mjs';
@@ -50,9 +52,14 @@ const inboxWorker = { type: 'string', minLength: 1, description: 'Optional worke
 const inboxText = { type: 'string', minLength: 1, description: 'Message text. The CLI does not accept a leading dash.' };
 const messageId = { ...requestId, description: 'The message_id returned by dalan_tell.' };
 
+const workExecutionScopes = ['read-only','implementation'];
+// What a job left out gets, the same as `dalan submit --brief TEXT`. Every default is listed back in the reply's filled_in.
+const ASSIGNMENT_DEFAULTS = { schema_version: 1, inputs: [], expected_output: 'A plain-text answer.', execution_scope: 'read-only' };
 const submitProperties = {
-  assignment: { type: 'object', description: 'The assignment: request_id (8-128 letters, digits, _ or -; cannot start with a dash), brief, inputs (array; [] for none), expected_output, and the other fields `dalan submit` accepts.',
-    required: ['request_id'], properties: { request_id: requestId, brief: { type: 'string' }, inputs: { type: 'array' },
+  assignment: { type: 'object', description: 'The assignment. Only brief is needed for a text question. Left out, these are filled in for you: request_id (a new req_ ID; if you set one: 8-128 letters, digits, _ or -; cannot start with a dash), schema_version 1, inputs [] (no repository), expected_output "A plain-text answer.", execution_scope "read-only". Set execution_scope to "implementation" for a change. Other fields are those `dalan submit` accepts. Shortcut: pass top-level brief (or task) and worker instead of an assignment.',
+    required: [], properties: { request_id: requestId, schema_version: { type: 'integer', const: 1 }, brief: { type: 'string', description: 'The job text, used exactly as written.' }, inputs: { type: 'array', description: 'Repository pins, [] for none.' },
+      expected_output: { type: 'string', description: 'What the report should contain.' },
+      execution_scope: { type: 'string', enum: workExecutionScopes, description: 'read-only (default) or implementation (the worker may change files).' },
       required_acceptance_checks: { type: 'array', items: { type: 'string', maxLength: 128 },
         description: 'Mandatory named acceptance checks from the repository owner verification plan; not commands.' } } },
   task: { type: 'string', description: 'Task text; maps to assignment.brief. Omit when assignment contains brief, objective or stop_rule.' },
@@ -64,11 +71,14 @@ const submitProperties = {
   execution: { type: 'string', enum: ['none', 'worker', 'host'], description: 'Leave out for a repository change: it then runs the change\'s tests on the owner\'s machine before the result returns (host). worker or none turns those tests off.' }
 };
 
+// The three tools that queue a job also take the CLI's --brief shorthand: no assignment object is needed.
+const jobProperties = { brief: { type: 'string', description: 'Shorthand for a plain-text job (the same as `dalan submit --brief`): the job text, read-only, no repository. Same as task. Add worker if the profile has several.' }, ...submitProperties };
+
 export const TOOLS = [
   { name: 'dalan_submit', title: 'Submit a job',
     description: 'Queue a bounded job for a Dalan worker (same checks as `dalan submit`). Returns the request_id and the bridge verdict. A clarify or reject verdict comes back as an error result with the reasons; fix the assignment and submit again. Resubmitting the same assignment is safe.',
-    inputSchema: { type: 'object', additionalProperties: false, required: ['assignment'], properties: {
-      ...submitProperties,
+    inputSchema: { type: 'object', additionalProperties: false, required: [], properties: {
+      ...jobProperties,
       follows: { ...existingRequestId, description: 'A finished predecessor this bridge home owns. Its result is not copied.' },
       dry_run: { type: 'boolean', description: 'Check the assignment and store nothing.' },
       queue_anyway: { type: 'boolean', description: 'Queue even when the bridge would defer or warn.' },
@@ -76,7 +86,7 @@ export const TOOLS = [
     annotations: { title: 'Submit a job', readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false } },
   { name: 'dalan_forecast', title: 'Forecast a job',
     description: 'Check a bounded job and estimate its admission without submitting it or reserving capacity. Returns the same verdict as a submit dry run, plus available queue and worker estimates.',
-    inputSchema: { type: 'object', additionalProperties: false, required: ['assignment'], properties: submitProperties },
+    inputSchema: { type: 'object', additionalProperties: false, required: [], properties: jobProperties },
     annotations: { title: 'Forecast a job', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false } },
   { name: 'dalan_jobs', title: 'Find your recent jobs',
     description: 'Read recent jobs with verified owner receipts in this local bridge home, newest first. Returns only IDs, state, worker, creation time and a redacted preview; a partial scan adds partial:true and a warning. Does not cancel or mark jobs read.',
@@ -110,8 +120,8 @@ export const TOOLS = [
     annotations: { title: 'Accept or reject a job result', readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false } },
   { name: 'dalan_correct', title: 'Correct an earlier job',
     description: 'Submit a new job to correct an earlier job you submitted. This cancels nothing; the earlier job’s result can no longer be accepted. Returns the new request_id and verdict.',
-    inputSchema: { type: 'object', additionalProperties: false, required: ['revises', 'assignment'], properties: {
-      revises: existingRequestId, ...submitProperties } },
+    inputSchema: { type: 'object', additionalProperties: false, required: ['revises'], properties: {
+      revises: existingRequestId, ...jobProperties } },
     annotations: { title: 'Correct an earlier job', readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false } },
   { name: 'dalan_wait', title: 'Wait for a job',
     description: `Wait for a job to reach a stop (finished, blocker, question, cancelled, worker_break). Returns after at most timeout_seconds (default ${WAIT_DEFAULT}, maximum ${WAIT_MAX}) with the current state; status "timeout" means it is still running, so call again. If dalan_wait reports a waiting question: call dalan_questions, then dalan_answer, then dalan_wait again.`,
@@ -164,7 +174,6 @@ function workTool(name,title,description,properties,required,readOnlyHint=false,
   return {name,title,description,inputSchema:{type:'object',additionalProperties:false,properties,required},
     annotations:{title,readOnlyHint,destructiveHint,idempotentHint:true,openWorldHint:false}};
 }
-const workExecutionScopes = ['read-only','implementation'];
 const continuingAssignment = {
   ...submitProperties.assignment,
   description:'A complete authorized assignment. Choose execution_scope explicitly. Supply assignment.brief (or top-level task), or both assignment.objective and assignment.stop_rule. A nonempty assignment.brief supplied with both is kept word for word after the stop rule and counts toward the brief and total instruction size limits. Put exact repository pins in assignment.inputs, or use the top-level repository shorthand with empty assignment.inputs.',
@@ -378,6 +387,25 @@ function workInstructionRefusal(name,args) {
     request_certainty:'not_sent',selected_worker:null};
 }
 
+// Turn the shorthand into an assignment: top-level brief becomes task, and what the assignment leaves out gets the CLI's
+// --brief defaults. Returns the new args and the names of the defaults used. Never widens authority: the scope defaults to read-only.
+function expandShorthand(args) {
+  const { brief, ...rest } = args;
+  if (brief !== undefined && (rest.task !== undefined || taskInstructionFields({ task: brief, assignment: rest.assignment }).length)) throw fail('supply the job text once: top-level brief, top-level task or assignment.brief, not several');
+  const text = brief ?? rest.task;
+  const given = rest.assignment ?? {};
+  if (text === undefined && rest.assignment === undefined) throw fail('supply the job text: {"brief":"...","worker":"NAME"}, or an assignment object');
+  const defaulted = [];
+  const assignment = { ...given };
+  if (assignment.request_id === undefined) { assignment.request_id = `req_${randomUUID()}`; defaulted.push('request_id: a new one'); }
+  for (const [key, value] of Object.entries(ASSIGNMENT_DEFAULTS)) {
+    if (assignment[key] !== undefined) continue;
+    assignment[key] = structuredClone(value);
+    defaulted.push(`${key}: ${JSON.stringify(value)}`);
+  }
+  return { args: { ...rest, ...(text !== undefined ? { task: text } : {}), assignment }, defaulted };
+}
+
 function normalizedAssignment(args) {
   if (args.worker?.startsWith('-') || args.worker?.includes('\u0000')) throw fail('worker name must not start with a dash or contain NUL');
   if ((args.repo === undefined) !== (args.base === undefined)) throw fail('repo and base must be supplied together');
@@ -388,9 +416,24 @@ function normalizedAssignment(args) {
   return assignment;
 }
 
+// A job queued while no worker is connected is accepted, but nothing runs it. Say so before anything else in the reply.
+// The admission state alone cannot tell a worker that polls from one that is gone, so a doubtful case reads the bridge status.
+const CONNECT_WORKER_URL = docsUrl('README.md', 'connect-your-own-worker');
+async function noWorkerWarning(value, worker) {
+  const state = value?.admission?.worker_state;
+  if (value?.stored === false || value?.dry_run === true || !['no_live_subscription', 'paused', 'break'].includes(state)) return {};
+  if (state === 'paused') return { warning: 'Queued, but the bridge is paused, so nothing will run this job yet. Check dalan_status.' };
+  if (state === 'break') return { warning: 'Queued, but the worker is on a break, so nothing will run this job yet. Check dalan_status.' };
+  const run = await runCli(['status']);
+  const status = run.code === 0 ? parseJson(run.stdout) : undefined;
+  if (isRecord(status) && statusVerdict(status).workers_connected.some(name => worker === undefined || name === worker)) return {};
+  return { warning: `Queued, but no worker is connected, so nothing will run this job yet. Connect a worker (${CONNECT_WORKER_URL}) and check dalan_status.` };
+}
+
 async function submit(rawArgs, extraFlags = [], {forecast = false} = {}) {
   let args = rawArgs, filled = [];
-  try { ({ args, filled } = await completeRequest(rawArgs)); }
+  const shorthand = expandShorthand(rawArgs);
+  try { ({ args, filled } = await completeRequest(shorthand.args)); filled = [...shorthand.defaulted, ...filled]; }
   catch (e) { return { isError: true, value: { error: e.message, code: e.code ?? 'request_incomplete', request_certainty: 'not_sent' } }; }
   const assignment = normalizedAssignment(args);
   const flags = [...extraFlags, ...(forecast ? ['--dry-run'] : [])];
@@ -402,7 +445,7 @@ async function submit(rawArgs, extraFlags = [], {forecast = false} = {}) {
   const run = await runCli(['submit', '--stdin', ...flags], { input: JSON.stringify(assignment) });
   const value = run.code === null ? undefined : parseJson(run.stdout);
   // A dry run exits non-zero for clarify, reject and defer but still prints the verdict on stdout.
-  if (value !== undefined) return { value: { ...projectAnswer(forecast ? forecastAnswer(value) : { ...value, next: SUBMIT_NEXT }), ...(filled.length ? { filled_in: filled } : {}) }, isError: run.code !== 0 && (value.verdict ? value.verdict !== 'admissible' : true) };
+  if (value !== undefined) return { value: { ...(forecast ? {} : await noWorkerWarning(value, args.worker)), ...projectAnswer(forecast ? forecastAnswer(value) : { ...value, next: SUBMIT_NEXT }), ...(filled.length ? { filled_in: filled } : {}) }, isError: run.code !== 0 && (value.verdict ? value.verdict !== 'admissible' : true) };
   const error = cliError(run, forecast || args.dry_run ? 'forecast' : 'submit', assignment.request_id);
   if (error.value !== undefined) error.value = projectAnswer(forecast && error.value.verdict ? forecastAnswer(error.value) : error.value);
   return error;
@@ -502,7 +545,8 @@ const handlers = {
   async dalan_status() {
     const run = await runCli(['status']);
     const value = run.code === 0 ? parseJson(run.stdout) : undefined;
-    return value !== undefined ? asResult({ value }) : asResult(cliError(run, 'status'));
+    // The first field is a plain verdict; the telemetry follows it unchanged.
+    return value !== undefined ? asResult({ value: isRecord(value) ? { verdict: statusVerdict(value), ...value } : value }) : asResult(cliError(run, 'status'));
   }
 };
 

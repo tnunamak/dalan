@@ -106,8 +106,8 @@ test('native continuing offer and follow advertise the full assignment and refus
   const discovery=await stdio([rpc(1,'tools/list')]);
   const tools=Object.fromEntries(discovery[0].result.tools.map(tool=>[tool.name,tool]));
   const getAssignment=name=>tools[name].inputSchema.properties.assignment;
-  assert.deepEqual(getAssignment('dalan_submit').required,['request_id']);
-  assert.deepEqual(getAssignment('dalan_forecast').required,['request_id']);
+  assert.deepEqual(getAssignment('dalan_submit').required,[]);
+  assert.deepEqual(getAssignment('dalan_forecast').required,[]);
   for(const name of ['dalan_work_offer','dalan_work_follow']){
     assert.deepEqual(getAssignment(name).required,['request_id','schema_version','inputs','expected_output','execution_scope']);
     assert.deepEqual(getAssignment(name).properties.execution_scope.enum,['read-only','implementation']);
