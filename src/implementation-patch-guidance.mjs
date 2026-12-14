@@ -1,6 +1,6 @@
 // Worker guidance and advisory evidence only; neither changes scope or admission.
 import {publishEntry,workGrantProblem} from './publication-authority.mjs';
-export const IMPLEMENTATION_PATCH_GUIDANCE="For implementation assignments, a sealed patch is required. Make the safe, authorized scoped change you can verify. If only part applies, seal that patch and list each unapplied result ID and reason in the report; dispositions never replace the patch. A sealed patch is a completed result: finish completed even when a check could not run or a choice remains, and list each check that did not run and each open choice in the report. Finish blocked only when you return no usable patch, with a reason code and detail that says what the requester must change, or state the reason in the detail if a code is unavailable. Do not fabricate changes or test evidence.";
+export const IMPLEMENTATION_PATCH_GUIDANCE="For implementation assignments, a sealed patch is required. Make the safe, authorized scoped change you can verify in the bridge workspace. The bridge seals the patch itself: when you finish, it saves the exact workspace diff. Do not copy, upload, export or hash the patch; a masked or shortened preview does not change the saved bytes. If only part applies, seal that patch and list each unapplied result ID and reason in the report; dispositions never replace the patch. A sealed patch is a completed result: finish completed even when a check could not run or a choice remains, and list each check that did not run and each open choice in the report. Finish blocked only when you return no usable patch, with a reason code and detail that says what the requester must change, or state the reason in the detail if a code is unavailable. Do not fabricate changes or test evidence.";
 export const SPLIT_IMPLEMENTATION_BRIEF_BYTES=70*1024;
 
 // A read-only job on a pinned repository has that revision checked out by the bridge. A worker that clones the
@@ -45,7 +45,7 @@ export function hasSealedWorkspacePatch(evidence) {
 
 // A blocked finish that names one of these reasons describes a gap around a delivered patch, not a missing patch.
 const PATCH_CAVEAT_REASONS=new Set(['needs_decision','tests_not_runnable','other']);
-export const SEALED_PATCH_TURN_BACK='Finish not stored: this job has a sealed patch, so its result is completed. Call finish again with outcome completed and the same claim_id. In the result, list each check that did not run and each choice the owner must make; they stay with the patch. If the patch must not be used at all, finish blocked again with your reason; that finish is stored.';
+export const SEALED_PATCH_TURN_BACK='Finish not stored: this job has a sealed patch (the bridge saved your workspace diff), so its result is completed. Call finish again with outcome completed and the same claim_id. In the result, list each check that did not run and each choice the owner must make; they stay with the patch. If the patch must not be used at all, finish blocked again with your reason; that finish is stored.';
 export function sealedPatchBlockedFinish(executionScope,outcome,reason,evidence) {
   return executionScope==='implementation'&&outcome==='blocked'&&PATCH_CAVEAT_REASONS.has(reason)&&hasSealedWorkspacePatch(evidence);
 }

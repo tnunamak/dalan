@@ -67,6 +67,7 @@ test('blocked finishes without a sealed patch, or for a reason no patch can fix,
 test('guidance tells implementation workers that a sealed patch is a completed result', ()=>{
   assert.match(IMPLEMENTATION_PATCH_GUIDANCE,/A sealed patch is a completed result: finish completed even when a check could not run/);
   assert.match(IMPLEMENTATION_PATCH_GUIDANCE,/Finish blocked only when you return no usable patch/);
+  assert.match(IMPLEMENTATION_PATCH_GUIDANCE,/The bridge seals the patch itself: when you finish, it saves the exact workspace diff\. Do not copy, upload, export or hash the patch/);
   assert.equal(hasSealedWorkspacePatch(sealed),true);
   assert.equal(hasSealedWorkspacePatch(empty),false);
   assert.equal(hasSealedWorkspacePatch({...sealed,diff_bytes:sealed.diff_bytes+1}),false);
