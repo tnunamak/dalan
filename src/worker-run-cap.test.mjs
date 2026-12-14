@@ -22,7 +22,7 @@ function fixture(t,{capMs=cap,persist=false}={}) {
   open();
   t.after(()=>{store.db.close();if(root)fs.rmSync(root,{recursive:true,force:true});});
   const submit=id=>store.submit({schema_version:1,request_id:id,brief:'A timing fixture.',inputs:[],expected_output:'Result',execution_scope:'read-only'},{mode:'none'},null,'owner');
-  const claim=(id,acq,runCap=null,mode=null,handoffMs=null)=>store.claim(id,'runner',subject,8,null,worker,acq,3_600_000,null,null,mode,null,handoffMs,runCap);
+  const claim=(id,acq,runCap=null,mode=null,handoffMs=null,owner=subject)=>store.claim(id,'runner',owner,8,null,worker,acq,3_600_000,null,null,mode,null,handoffMs,runCap);
   const row=id=>store.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id);
   return {get store(){return store;},submit,claim,row,tick(ms){now+=ms;mono+=ms;},wall(ms){now+=ms;},reopen(){store.db.close();return open();}};
 }
@@ -90,6 +90,35 @@ test('finish handoff cannot start a new run window; restart grace does not exten
   assert.throws(()=>f.store.assertClaim('handoff_job',next.claim_id,subject,worker),/lease_expired/);
   assert.deepEqual(f.store.sweepStaleLeases(20,{handoffsOnly:true,worker}),['handoff_job']);
   assert.equal(f.row('handoff_job').abandon_reason,'run_cap_ended');
+});
+
+test('poll handoff inherits the earliest live run deadline for this worker and subject',t=>{
+  const f=fixture(t);
+  for(const id of ['other_subject','first_run','second_run','poll_job'])f.submit(id);
+  f.claim('other_subject','unrelated-run',null,null,null,'other-subject');
+  f.tick(30_000);
+  f.claim('first_run','first-run');
+  f.tick(30_000);
+  f.claim('second_run','second-run');
+  f.tick(120_000);
+  const inherited=f.store.pollHandoffRunCap(worker,subject);
+  f.claim('poll_job','handoff-poll-run',inherited,null,90_000);
+  assert.deepEqual(f.store.workerRunCap(f.row('poll_job')),f.store.workerRunCap(f.row('first_run')));
+  assert.equal(f.row('poll_job').run_cap_deadline_at,new Date(start+30_000+cap).toISOString());
+});
+
+test('poll handoff starts a fresh capped run when this worker has no live capped claim',t=>{
+  const f=fixture(t);
+  for(const id of ['ended_run','uncapped_run','poll_job'])f.submit(id);
+  f.claim('ended_run','ended-run');
+  f.tick(cap);
+  f.store.limits.workerRunCapMs={};
+  f.claim('uncapped_run','uncapped-run');
+  f.store.limits.workerRunCapMs={[worker]:cap};
+  const inherited=f.store.pollHandoffRunCap(worker,subject);
+  assert.equal(inherited,null);
+  f.claim('poll_job','handoff-poll-fresh',inherited,null,90_000);
+  assert.equal(f.row('poll_job').run_cap_deadline_at,new Date(start+2*cap).toISOString());
 });
 
 test('uncapped ordinary silence still uses the pre-existing limit',t=>{
