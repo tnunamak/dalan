@@ -1958,9 +1958,15 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       if(row.status==='queued') store.requireRepositoryReady(row.assignment,worker);
       store.markNotesSeenByHolder(requestId,subject,worker,connectionId);
       const recovery=store.workerRecovery(requestId,a.claim_id,subject,worker,connectionId);
+      // A finish deferred by a running bridge check must be visible here too:
+      // otherwise get shows only status claimed/report null forever and a
+      // polling worker has no exit condition until lease expiry.
+      const pendingCheck=store.db.prepare("SELECT id FROM check_jobs WHERE request_id=? AND status='running' AND (? IS NULL OR claim_id=?) ORDER BY started_at DESC LIMIT 1").get(requestId,a.claim_id??null,a.claim_id??null);
       return {...publicWorkerGet(withAvailableChecks(row,true,worker,subject)),...(recovery?{recovery}:{}),...store.workerGetHeartbeat(row,worker,subject,a.claim_id),
         ...store.workerGetLease(requestId,worker,subject,a.claim_id,connectionId,touchedLease),
-        ...pinnedSourceReply(row,principal,connectionId,a),guidance:store.guidanceFor(worker,row.assignment)};
+        checks_pending:!!pendingCheck,...(pendingCheck?{check_run_id:pendingCheck.id,reason:'checks_running'}:{}),
+        ...pinnedSourceReply(row,principal,connectionId,a),guidance:store.guidanceFor(worker,row.assignment)+(pendingCheck?
+          ` A bridge check is still running for this claim (check_run_id ${pendingCheck.id}), so finish is deferred and no report is stored yet. Poll workspace_result for the check, then call finish with the same arguments after it ends; do not keep polling get.`:'')};
     }
     case 'ack_message': {const message=store.ackMessage(id(a.message_id,'message_id'),worker);log({kind:'message_acknowledged',message_id:message.message_id});return {kind:'message',message};}
     case 'progress': {

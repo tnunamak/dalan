@@ -74,7 +74,16 @@ export function createWorkerInstructionRelease(db,{version,activation=null,tools
     typeof principal.worker==='string'&&principal.subject.length>0&&principal.worker.length>0;
   const key=p=>sha(JSON.stringify([p.issuer??null,p.subject,p.client_id??null,p.connection_id??null]));
   const metadata={version,release_id,instructions_sha256,schema_sha256,event_id};
-  const pending=principal=>verified(principal)?{...metadata,instructions,delivery:'included_in_response_not_acknowledged'}:null;
+  const pending=principal=>{
+    if(!verified(principal))return null;
+    // One delivery per principal+release: a worker that cannot echo the stamp
+    // in _meta can never acknowledge it, so re-issuing on every list_pending/
+    // claim/get reply turns each read into an unacknowledged recheck order.
+    const receipt=db.prepare(`SELECT sent_at,acknowledged_at FROM worker_instruction_receipts
+      WHERE release_id=? AND worker=? AND principal_key=?`).get(release_id,principal.worker,key(principal));
+    return receipt?.sent_at||receipt?.acknowledged_at?null:
+      {...metadata,instructions,delivery:'included_in_response_not_acknowledged'};
+  };
   function sent(principal){
     if(!verified(principal))return false;
     db.prepare(`INSERT INTO worker_instruction_receipts(release_id,worker,principal_key,sent_at) VALUES(?,?,?,?)

@@ -2,6 +2,11 @@
 
 This file lists user-visible changes, newest first. Check the section for your target release before you upgrade.
 
+## Unreleased
+
+- Worker-visible `get`/`finish` contract: when a bridge check is still running for a claim, `get` now reports `checks_pending: true` with `check_run_id` and `reason: "checks_running"`, and its guidance says to poll `workspace_result` and then call `finish` with the same arguments after the check ends (`checks_pending: false` once no check is running). Previously only the deferred `finish` reply said this, so a worker polling `get` saw `claimed` with no report and no exit condition until lease expiry. The `worker_release` instructions block is now included only on the first `list_pending`/`claim`/`get` reply per worker principal and release instead of every reply, and guidance asks for one pre-finish `get` for owner notes, then `finish`.
+- A job requeued after its claim lease expired (or its run cap ended) is woken again even when its original submit wake was never delivered: the failed earlier wake is superseded by a fresh wake, and re-wake eligibility no longer requires proof of a prior delivered wake for such jobs (cadence, next-due and wake-credit limits still apply). Dispatch status now names the failing gate in `eligible_not_woken_reasons` next to `eligible_not_woken`.
+
 ## 0.9.76
 
 You can now connect Cursor, Claude Desktop, VS Code Copilot, Zed, Windsurf, OpenCode and Codex CLI to Dalan, as well as Gemini CLI, with one command per agent: `dalan setup --client NAME` prints the settings entry and `--write` adds only the Dalan entry to that agent's own settings file. Every agent has a guide and a row in one comparison page. This release also adds a cookbook of everyday tasks (delegate and wait, answer a worker's question, publish a pull request, troubleshoot), clearer help text and refusals, and a bridge that starts for any user account.
