@@ -82,7 +82,7 @@ const NON_WORKER_HTTP=new Set(['/owner-inbox','/owner-inbox/ack','/worker/remove
   '/learned','/lifecycle','/metrics','/note','/notify-pending','/notify-reconcile','/owner-mark-read','/owner-recent-jobs',
   '/owner-states','/pause','/protocol/inbox','/protocol/wait','/questions','/quiesce','/relationships','/relationships/end',
   '/relationships/publish','/requester-capabilities','/result-ack','/resume','/runs','/runs/','/service-check','/status',
-  '/subagent','/submit','/submit-preview','/tell','/tools','/tools/','/tools/save','/tools/saved','/tools/unsave','/untell',
+  '/subagent','/submit','/submit-preview','/tell','/tools','/tools/','/tools/save','/tools/saved','/tools/unsave','/untell','/use','/w2/wake/','/confirmation',
   '/verify-stops','/wait','/.well-known/oauth-protected-resource']);
 
 // ---- part 1: every advertised tool, switch case and route literal is classified -------------------------------------
