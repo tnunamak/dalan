@@ -31,8 +31,8 @@ function readGeneration(row) {
   } catch { return null; }
 }
 
-// The Store writes a finished job's result notification with kind 't3' for every routed delivery, resume routes included
-// (store.deliveryKind). Questions arrive as 'blocker'. Matching any other kind would suppress every real result wake.
+// The Store writes a finished job's result notification with its legacy routed-result kind for every routed delivery, resume
+// routes included (store.deliveryKind). Questions arrive as 'blocker'. Matching any other kind would suppress every real result wake.
 export const RESUME_RESULT_KIND='t3';
 function promptFor(item,row) {
   if(!eventId(item?.request_id)||!eventId(item?.id)||item.request_id!==row.request_id) return null;

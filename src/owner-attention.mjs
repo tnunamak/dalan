@@ -118,10 +118,11 @@ export function attentionStatus(db,threadId,available=true,effects=null) {
   const raw=effects?.status?.(ATTENTION_OWNER,Date.now())?.attention;
   const budget=raw?{owner_24h:raw.owner_24h,binding_limit_24h:raw.binding_limit_24h,chain_limit_24h:raw.chain_limit_24h,
     bindings:raw.bindings.map(({route,...rest})=>({binding:digest(route).slice(0,12),...rest}))}:null;
-  return {channel:threadId?'t3':'none',state:!threadId||!available?'unresolved':statusItem?.state??'ready',
+  const channel=threadId?'t3':'none';
+  return {channel,state:!threadId||!available?'unresolved':statusItem?.state??'ready',
     reason:!threadId?'no_owner_thread':!available?'t3_unavailable':statusItem?.reason??null,
     items:items.map(publicReceipt),suppressed,budget,recovery:attentionRecovery(threadId,available,items,stuck),
-    unseen:unseenAlerts(db,Date.now(),{channel:threadId?'t3':'none',suppressed:suppressed.length})};
+    unseen:unseenAlerts(db,Date.now(),{channel,suppressed:suppressed.length})};
 }
 
 /**

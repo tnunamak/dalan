@@ -141,6 +141,10 @@
     "imports": [],
     "tokens": 0
   },
+  "src/destinations/resume.mjs": {
+    "imports": [],
+    "tokens": 1
+  },
   "src/diagnostic.mjs": {
     "imports": [],
     "tokens": 0
@@ -308,6 +312,10 @@
   "src/owner-report-artifact.mjs": {
     "imports": [],
     "tokens": 0
+  },
+  "src/owner-unseen.mjs": {
+    "imports": [],
+    "tokens": 2
   },
   "src/patch-apply.mjs": {
     "imports": [],
