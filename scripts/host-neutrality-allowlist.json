@@ -303,7 +303,7 @@
   },
   "src/owner-attention.mjs": {
     "imports": [],
-    "tokens": 4
+    "tokens": 6
   },
   "src/owner-report-artifact.mjs": {
     "imports": [],
@@ -385,6 +385,10 @@
     "imports": [],
     "tokens": 2
   },
+  "src/read-api.mjs": {
+    "imports": [],
+    "tokens": 2
+  },
   "src/redaction.mjs": {
     "imports": [],
     "tokens": 0
@@ -406,6 +410,10 @@
     "tokens": 1
   },
   "src/requester-advice.test.mjs": {
+    "imports": [],
+    "tokens": 2
+  },
+  "src/requester-route.mjs": {
     "imports": [],
     "tokens": 2
   },
@@ -447,7 +455,7 @@
   },
   "src/scopes.mjs": {
     "imports": [],
-    "tokens": 2
+    "tokens": 3
   },
   "src/server.mjs": {
     "imports": [],
@@ -511,7 +519,7 @@
   },
   "src/store.mjs": {
     "imports": [],
-    "tokens": 36
+    "tokens": 39
   },
   "src/submission-policy.mjs": {
     "imports": [],

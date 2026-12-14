@@ -47,7 +47,7 @@ export function createAs(options) {
 }
 
 function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, workerNames, workerRepos = () => [], log = () => {}, now = Date.now, onConnectionRevoked = () => {}, t3Tools = false }, owner) {
-  // New consent and discovery offer t3.* only when T3 tools are on. Resource-server info keeps every scope so stored grants are never narrowed.
+  // New consent and discovery offer the T3 scope family only when T3 tools are on. Resource-server info keeps every scope so stored grants are never narrowed.
   const OFFERED = offeredAcceptedScopes(t3Tools);
   const config = loadAsConfig(dir, { allowHttp, loopback });
   // Ownership precedes every key-state write and stays held while this provider can sign.
@@ -155,7 +155,7 @@ function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, wor
         useGrantedResource: async () => true,
         getResourceServerInfo: async (ctx, indicator) => {
           if (indicator !== resource) throw new errors.InvalidTarget();
-          // A new sign-in is limited to what is offered. Token requests keep every scope, so a stored grant that already carries t3.* is not narrowed.
+          // A new sign-in is limited to what is offered. Token requests keep every scope, so a stored grant that already carries the T3 scopes is not narrowed.
           const signingIn = ['authorization', 'resume'].includes(ctx?.oidc?.route);
           return { scope: (signingIn ? OFFERED : ACCEPTED_SCOPES).join(' '), audience: resource, accessTokenTTL: ACCESS_TOKEN_TTL, accessTokenFormat: 'opaque' };
         },

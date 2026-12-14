@@ -5,7 +5,7 @@ export const LEGACY_SCOPE_ALIASES = Object.freeze({ 'dot-bridge.read': 'dalan.re
 export const ADVERTISED_SCOPES = Object.freeze(['dalan.read', 'dalan.work', 't3.read', 't3.write']);
 export const ACCEPTED_SCOPES = Object.freeze([...ADVERTISED_SCOPES, ...Object.keys(LEGACY_SCOPE_ALIASES)]);
 // The scopes a bridge offers and issues depend on DALAN_ENABLE_T3_TOOLS. With T3 tools off (the default) only dalan.* and the
-// legacy aliases are offered. Bearer checks and the resource server keep the full set, so a grant that already carries t3.*
+// legacy aliases are offered. Bearer checks and the resource server keep the full set, so a grant that already carries the T3 scopes
 // is never rewritten.
 export const isT3Scope = scope => scope.startsWith('t3.');
 export const offeredScopes = t3Tools => t3Tools === true ? ADVERTISED_SCOPES : ADVERTISED_SCOPES.filter(scope => !isT3Scope(scope));
