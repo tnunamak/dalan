@@ -209,7 +209,7 @@ async function startServer(name, workers) {
   if (workers) fs.writeFileSync(path.join(config, 'workers.json'), JSON.stringify(workers), { mode: 0o600 });
   fs.writeFileSync(path.join(home, 'bin/t3code'), `#!/usr/bin/env node\nconsole.log(JSON.stringify({ok:true,data:{threads:[]}}));\n`, { mode: 0o755 });
   // the stable catalog hides ask_question; questions-v1 adds only ask_question and consume_answer
-  const env = { ...process.env, DALAN_ENABLE_T3_TOOLS: '1', DALAN_CATALOG_PROFILE: 'questions-v1', HOME: home, DOT_BRIDGE_PORT: '0', DOT_BRIDGE_AUTH_MODE: 'oauth', DOT_BRIDGE_TEST_OAUTH: '1', DOT_BRIDGE_ENABLE_WORKSPACE: '1', DOT_BRIDGE_ALLOW_PRIVATE_WEBHOOKS: '1', DOT_BRIDGE_WORKSPACE_ROOT: path.join(home, 'work'), PATH: `${path.join(home, 'bin')}:${process.env.PATH}` };
+  const env = { ...process.env, DALAN_ENABLE_T3_TOOLS: '1', DALAN_CATALOG_PROFILE: 'questions-v1', HOME: home, DOT_BRIDGE_PORT: '0', DOT_BRIDGE_AUTH_MODE: 'oauth', DOT_BRIDGE_TEST_OAUTH: '1', DOT_BRIDGE_ENABLE_WORKSPACE: '1', DOT_BRIDGE_ALLOW_PRIVATE_WEBHOOKS: '1', DOT_BRIDGE_WORKSPACE_ROOT: path.join(home, 'work'), PATH: `${path.join(home, 'bin')}:${process.env.PATH}`, NODE_ENV: 'test', DALAN_T3CODE_BIN: path.join(home, 'bin/t3code'), T3CODE_HOME: path.join(home, '.t3-unused') };
   delete env.DOT_BRIDGE_WORKERS_FILE;
   const child = spawn(process.execPath, ['src/server.mjs'], { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'] });
   let port = null, stderr = '', done = false;

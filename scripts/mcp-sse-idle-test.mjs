@@ -152,7 +152,7 @@ globalThis.setInterval = (fn, ms, ...args) => realInterval(fn, ms === 20000 ? ${
   // Scale only the server heartbeat and fake read-only delay. The proxy cuts a stream after 120 scaled seconds.
   const home = path.join(root, 'trial-home'); fs.mkdirSync(home, { recursive: true });
   const env = { ...process.env, HOME: home, PATH: `${delayBin}${path.delimiter}${process.env.PATH}`, NODE_ENV: 'test', NODE_OPTIONS: nodeOptions,
-    DALAN_DEV_ALLOW_UNAUTHENTICATED: '1', DALAN_ENABLE_T3_TOOLS: '1', DALAN_LEGACY_PROFILE: '1', DALAN_T3CODE_BIN: fakeT3,
+    DALAN_DEV_ALLOW_UNAUTHENTICATED: '1', DALAN_ENABLE_T3_TOOLS: '1', DALAN_LEGACY_PROFILE: '1', DALAN_T3CODE_BIN: fakeT3, T3CODE_HOME: path.join(home, '.t3-unused'),
     DALAN_TRIAL_SSE: process.env.MCP_SSE_TEST_DISABLE === '1' ? '0' : '1' };
   const inline = "import {main} from './src/server.mjs'; await main({loopbackOnly:true});";
   const { port } = await reservedPort({ start: async candidate => {

@@ -17,7 +17,7 @@ const repo=fileURLToPath(new URL('..',import.meta.url));
 const home=await mkdtemp(join(tmpdir(),'worker-break-e2e-'));
 const root=join(home,'.local/share/dot-bridge');
 let port=null;
-const env={...process.env,DALAN_ENABLE_T3_TOOLS:'1',HOME:home, DALAN_LEGACY_PROFILE: '1',DOT_BRIDGE_PORT:'0',DOT_BRIDGE_AUTH_MODE:'',DOT_BRIDGE_ENABLE_WORKSPACE:'0',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_CRASH_AT:'',DOT_BRIDGE_T3_DRY_RUN:'1'};
+const env={...process.env,DALAN_ENABLE_T3_TOOLS:'1',HOME:home, DALAN_LEGACY_PROFILE: '1',DOT_BRIDGE_PORT:'0',DOT_BRIDGE_AUTH_MODE:'',DOT_BRIDGE_ENABLE_WORKSPACE:'0',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_CRASH_AT:'',DOT_BRIDGE_T3_DRY_RUN:'1',NODE_ENV:'test',T3CODE_HOME:join(home,'.t3-unused')};
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 let service,output='';
 function run(argv,input='') { return new Promise((resolve,reject)=>{const child=spawn(argv[0],argv.slice(1),{cwd:repo,env,stdio:['pipe','pipe','pipe']});let stdout='',stderr='';child.on('error',reject);child.stdout.on('data',b=>stdout+=b);child.stderr.on('data',b=>stderr+=b);child.on('close',code=>resolve({code,stdout,stderr}));child.stdin.end(input);}); }
@@ -109,7 +109,7 @@ try {
   { const exited=new Promise(resolve=>service.once('exit',resolve));service.kill('SIGTERM');await exited; }
   const home2=await mkdtemp(join(tmpdir(),'dalan-break-bytes-e2e-')), root2=join(home2,'.local/share/dot-bridge'); let port2=null;
   try {
-    const env2={...env,HOME:home2, DALAN_LEGACY_PROFILE: '1',DOT_BRIDGE_PORT:'0',DOT_BRIDGE_T3CODE_BIN:join(home2,'t3code'),NODE_ENV:'test'};
+    const env2={...env,HOME:home2, DALAN_LEGACY_PROFILE: '1',DOT_BRIDGE_PORT:'0',DALAN_T3CODE_BIN:join(home2,'t3code'),T3CODE_HOME:join(home2,'.t3-unused'),NODE_ENV:'test'};
     await mkdir(join(home2,'.config/dot-bridge'),{recursive:true});
     await writeFile(join(home2,'.config/dot-bridge/limits.json'),JSON.stringify({max_claimed_outer_assignments:10,background_max_in_flight:10,max_claims_per_hour:1000,max_tool_calls_per_hour:100000,max_response_bytes_per_hour:100000}),{mode:0o600});
     await writeFile(join(home2,'t3code'),`#!/usr/bin/env node\nconsole.log(JSON.stringify({ok:true,data:{thread:{id:'thread_fake',status:'active',messages:[{role:'assistant',text:'x'.repeat(60000)}]}}}));\n`,{mode:0o755});

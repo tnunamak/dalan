@@ -55,7 +55,7 @@ fs.writeFileSync(path.join(bin,'t3code'),'#!/usr/bin/env node\nconst fs=require(
 const env={...process.env,HOME:path.dirname(path.dirname(path.dirname(config))),DOT_BRIDGE_PORT:'0',DOT_BRIDGE_AUTH_MODE:'oauth',DOT_BRIDGE_TEST_OAUTH:'1',NODE_ENV:'test',DOT_BRIDGE_ENABLE_WORKSPACE:'1',DOT_BRIDGE_WORKSPACE_ROOT:path.join(root,'work'),DOT_BRIDGE_MIN_FREE_BYTES:'0',BRIDGE_FETCH_LOG:gitLog,PATH:`${bin}${path.delimiter}${process.env.PATH}`,GITHUB_CLONE_BASE_URL:fixture,DOT_BRIDGE_GITHUB_URL_ACME_PROJECT:fixture,DOT_BRIDGE_GITHUB_URL_ACME_SECRET:fixture};
 env.TEST_T3_LOG=t3Log;
 env.TEST_WORKERS_FILE=workersFile;
-env.DOT_BRIDGE_T3CODE_BIN=path.join(bin,'t3code');
+env.DALAN_T3CODE_BIN=path.join(bin,'t3code');env.T3CODE_HOME=path.join(root,'.t3-unused');
 // config is <root>/home/.config/dot-bridge; use that HOME for server, CLI and isolated config.
 env.HOME=path.join(root,'home');
 const server=spawn(process.execPath,['src/server.mjs'],{cwd:repo,env,detached:true,stdio:['ignore','pipe','pipe']});

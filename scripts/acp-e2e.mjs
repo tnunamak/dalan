@@ -21,7 +21,7 @@ const repo = resolve(new URL('..', import.meta.url).pathname), home = await mkdt
 let port = null;
 const threadId = '00000000-0000-4000-8000-000000000001';
 const socket = join(home, '.local/share/dot-bridge/admin.sock');
-const env = { ...gitEnv(), HOME: home, DALAN_HOME: home, DALAN_CATALOG_PROFILE: 'questions-v1', DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1', DOT_BRIDGE_BIND_HOST: '127.0.0.1', DOT_BRIDGE_PORT: '0', PATH: `${join(home, 'bin')}:${process.env.PATH}` };
+const env = { ...gitEnv(), HOME: home, DALAN_HOME: home, DALAN_CATALOG_PROFILE: 'questions-v1', DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1', DOT_BRIDGE_BIND_HOST: '127.0.0.1', DOT_BRIDGE_PORT: '0', PATH: `${join(home, 'bin')}:${process.env.PATH}`, NODE_ENV: 'test', DALAN_T3CODE_BIN: join(home, 'bin', 't3code'), T3CODE_HOME: join(home, '.t3-unused') };
 // startAdapter merges process.env; an undefined override removes an inherited key.
 const adapterGitEnv = () => ({
   ...Object.fromEntries(Object.keys(process.env).filter(key => key.startsWith('GIT_')).map(key => [key, undefined])),

@@ -37,7 +37,8 @@ process.stdin.on('end', () => {
 `, { mode: 0o755 });
   let port = null;
   const env = { ...process.env, HOME: home, PATH: `${path.join(home, 'bin')}:${process.env.PATH}`, DALAN_LEGACY_PROFILE: '1', DALAN_CATALOG_PROFILE: 'stable',
-    DALAN_ENABLE_T3_TOOLS: enabled ? '1' : '0', DOT_BRIDGE_PORT: '0', DOT_BRIDGE_AUTH_MODE: '', DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1', DOT_BRIDGE_BIND_HOST: '127.0.0.1' };
+    DALAN_ENABLE_T3_TOOLS: enabled ? '1' : '0', DOT_BRIDGE_PORT: '0', DOT_BRIDGE_AUTH_MODE: '', DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1', DOT_BRIDGE_BIND_HOST: '127.0.0.1',
+    NODE_ENV: 'test', DALAN_T3CODE_BIN: path.join(home, 'bin', 't3code'), T3CODE_HOME: path.join(home, '.t3-unused') };
   const child = spawn(process.execPath, ['src/server.mjs'], { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'] });
   let ready = false, output='';
   child.stdout.on('data', c => { output+=String(c);port=portFromListeningBanner(output);if(port)ready=true; });

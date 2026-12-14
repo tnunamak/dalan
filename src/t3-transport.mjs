@@ -26,11 +26,11 @@ function loopbackOrigin(value) {
   return url.origin;
 }
 
-function t3Home() {
+export function t3Home() {
   return path.resolve(process.env.T3CODE_HOME || path.join(os.homedir(), '.t3'));
 }
 
-async function runtime(home) {
+export async function runtime(home) {
   for (const name of ['userdata', 'dev']) {
     try {
       const value = JSON.parse(await readFile(path.join(home,name,'server-runtime.json'), 'utf8'));
@@ -47,14 +47,14 @@ async function runtime(home) {
   throw new Error('T3 local orchestrator V2 is unavailable');
 }
 
-async function cliCommand(serverVersion) {
+export async function cliCommand(serverVersion) {
   const command = readEnv('DALAN_T3_COMMAND') || 't3';
   const version = await execFileAsync(command, ['--version'], { timeout: 5000 }).catch(() => null);
   if (!version || !version.stdout.includes(serverVersion)) throw new Error('matching T3 auth command is unavailable');
   return command;
 }
 
-async function issueSession(command, baseDir) {
+export async function issueSession(command, baseDir) {
   let stdout;
   try {
     ({ stdout } = await execFileAsync(command, [
@@ -69,22 +69,26 @@ async function issueSession(command, baseDir) {
   return issued;
 }
 
-async function revokeSession(command, baseDir, sessionId) {
+export async function revokeSession(command, baseDir, sessionId) {
   await execFileAsync(command, ['auth', 'session', 'revoke', sessionId, '--base-dir', baseDir], { timeout: 10000 }).catch(() => {});
 }
 
-async function authenticatedRequest(origin, token, pathname, method = 'GET') {
+export async function authenticatedRequest(origin, token, pathname, method = 'GET') {
   const response = await fetch(new URL(pathname, origin), {
     method,
     headers: { authorization: `Bearer ${token}`, 'x-t3-orchestration-protocol': String(protocolVersion) },
     signal: AbortSignal.timeout(10000),
   });
   if(response.status===401) throw new T3PreDispatchAuthError('T3 rejected authentication before message dispatch');
-  if (!response.ok) throw new Error(`T3 read failed with HTTP ${response.status}`);
+  if (!response.ok) {
+    let reason = null;
+    try { reason = (await response.json())?.reason ?? null; } catch {}
+    throw Object.assign(new Error(`T3 read failed with HTTP ${response.status}${reason ? ` (${reason})` : ''}`), { status: response.status, reason });
+  }
   return response.json();
 }
 
-function dispatchMode(projection) {
+export function dispatchMode(projection) {
   const active = projection.runs.filter(run => activeStatuses.has(run.status));
   const activeRun = active.sort((a, b) => b.ordinal - a.ordinal)[0];
   if (activeRun) return { type: 'steer_active', targetRunId: activeRun.id };
@@ -92,7 +96,7 @@ function dispatchMode(projection) {
   return { type: 'start_immediately' };
 }
 
-function rpcRequest(url, tag, payload) {
+export function rpcRequest(url, tag, payload) {
   return new Promise((resolve, reject) => {
     const socket = new WebSocket(url);
     socket.binaryType = 'arraybuffer';
@@ -124,7 +128,7 @@ function rpcRequest(url, tag, payload) {
   });
 }
 
-async function dispatchWithSession(origin, token, threadId, message, ids, options) {
+export async function dispatchWithSession(origin, token, threadId, message, ids, options) {
   const detail = await authenticatedRequest(origin, token, `/api/orchestration/threads/${encodeURIComponent(threadId)}`);
   const projection = detail?.projection;
   if (projection?.thread?.id !== threadId) throw new Error('T3 thread binding changed');

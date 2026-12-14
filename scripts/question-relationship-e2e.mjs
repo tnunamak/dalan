@@ -68,7 +68,7 @@ if(args.includes('inspect')||args.includes('read')) {
 `, { mode: 0o700 });
     receiver = await startT3ResultFixture({ home: adapter.home, threadId, fakeCommand: stub, messageFile: 'sent.jsonl' });
     Object.assign(adapter.serverEnv, receiver.env, {
-      NODE_ENV: 'test', DOT_BRIDGE_T3_DRY_RUN: '0', DOT_BRIDGE_T3CODE_BIN: stub,
+      NODE_ENV: 'test', DOT_BRIDGE_T3_DRY_RUN: '0', DALAN_T3CODE_BIN: stub,
       DALAN_T3_HELD_RECHECK_MS: '10',
     });
     await adapter.startServer();
