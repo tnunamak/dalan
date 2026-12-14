@@ -5,9 +5,11 @@ import { readFileSync } from 'node:fs';
 // A GitHub-hosted runner has 4 vCPUs. Each runner runs one shared-network lane
 // and `loopbackLanes` private-network lanes at once, then its unreviewed
 // segments alone. Fewer runners per run leave room for other PRs under the
-// account's concurrent-job limit.
-export const HOSTED_RUNNERS = 4;
-export const HOSTED_LOOPBACK_LANES = 3;
+// account's concurrent-job limit. Four lanes per runner kept the CPUs 78-83%
+// busy on the slowest runners, and timing-sensitive tests failed there; three
+// lanes leave headroom.
+export const HOSTED_RUNNERS = 5;
+export const HOSTED_LOOPBACK_LANES = 2;
 
 const balance = (ordinals, seconds, bins) => {
   const lanes = Array.from({length: bins}, () => ({seconds: 0, ordinals: []}));

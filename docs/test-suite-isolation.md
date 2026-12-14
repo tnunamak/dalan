@@ -33,14 +33,14 @@ for time-dependent behavior.
 
 ## Hosted PR checks
 
-Every PR runs the full manifest on four GitHub-hosted runners. The account can
+Every PR runs the full manifest on five GitHub-hosted runners. The account can
 run about 20 jobs at once, so the number of jobs per run sets how many PRs can
 be tested at the same time. `scripts/hosted-test-shards.mjs` balances the
 ordinals by the measured times in `scripts/test-hosted-timings.json` and by
 the reviewed classes in `scripts/test-qualification-policy.json`:
 
 - One shared-network lane runs the runner's host and local segments.
-- Three loopback lanes run under `bwrap --unshare-net --unshare-pid`.
+- Two loopback lanes run under `bwrap --unshare-net --unshare-pid`.
 - After the lanes finish, the runner's unreviewed segments run with nothing else running.
 
 `scripts/hosted-test-lanes.mjs` stages one clean worktree per lane at the
@@ -57,7 +57,9 @@ out of every class, so it runs in the unreviewed phase until its wait is fixed
 (`check-adoption-test.mjs` and `prepare-kill-scope-test.mjs` today: a timed-out
 dependency preparation gives up waiting after `STOP_CLEANUP_GRACE_MS` (100 ms) in
 `src/prepared-node-modules.mjs`, so under load it can report before the killed
-process is reaped). Refresh the timings from a passing run when the
+process is reaped). `question-relationship-e2e.mjs` also runs alone: its T3
+held-result wake once missed its 15 s wait on a runner at 83% CPU, and the cause
+is not yet known. Refresh the timings from a passing run when the
 estimated and actual shard times drift apart:
 
 ```sh
