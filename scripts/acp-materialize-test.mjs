@@ -127,6 +127,20 @@ try {
   assert.match(stale,/Readback found the prepared commit: dalan\/materialize_acp_1/);
   assert.doesNotMatch(stale,/push only|dalan apply|Verified head SHA/);
   assertSealedFetch(stale, row.request_id);
+  assert.match(stale,/No draft creation was attempted in this run; an earlier draft is not ruled out\./);
+  assert.match(stale,/A missing readback is not permission to retry\./);
+  // Project the real typed result envelope without invoking Git or a forge.
+  const projected = remote_effect => bridge.buildResultText(row,'Changed a.txt',patch,null,
+    {published:false,reason:'draft readback unavailable',remote_effect});
+  const branch={branch:'dalan/materialize_acp_1',branch_state:'observed',
+    branch_readback:{initial:'exact_prepared_head',final:null}};
+  const uncertain=projected({...branch,draft_attempted:true,draft_readback:'unconfirmed'});
+  assert.match(uncertain,/A draft pull request may already exist\./);
+  assert.match(uncertain,/A missing readback is not permission to retry\./);
+  assert.doesNotMatch(uncertain,/No draft creation was attempted|Verified head SHA|Or apply it for you/);
+  const older=projected({...branch,draft_readback:'unconfirmed'});
+  assert.match(older,/Draft creation history for this run is unverified\./);
+  assert.doesNotMatch(older,/No draft creation was attempted|Verified head SHA|Or apply it for you/);
   // A new-path install keeps the policy in the same resolved root as the CLI.
   fs.unlinkSync(grant);
   const currentGrant=path.join(process.env.HOME,'.config/dalan/materialize.json');
