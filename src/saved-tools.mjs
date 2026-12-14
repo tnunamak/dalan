@@ -27,8 +27,19 @@ export function createSavedTools({ configDir, uid = process.getuid?.() }) {
   function names() {
     try { return fs.readdirSync(dir).filter(f => f.endsWith('.json') && SAVED_NAME.test(f.slice(0, -5))).map(f => f.slice(0, -5)).sort(); } catch { return []; }
   }
-  function save(spec) {
-    checkName(spec?.name);
+  // Optional limits ride in the definition file as saved_limits {workers, repos, expires_at}; absent means no limit beyond the per-job grant an owner-key attach gets today.
+  function checkLimits(limits) {
+    if (limits === undefined) return;
+    const list = v => v === undefined || (Array.isArray(v) && v.length > 0 && v.length <= 32 && v.every(x => typeof x === 'string' && x));
+    if (!limits || typeof limits !== 'object' || Array.isArray(limits) || Object.keys(limits).some(k => !['workers', 'repos', 'expires_at'].includes(k)) ||
+      !list(limits.workers) || !list(limits.repos) || (limits.expires_at !== undefined && !(typeof limits.expires_at === 'string' && Date.parse(limits.expires_at) > Date.now())))
+      throw new Error('saved_tool_invalid: saved_limits may hold workers (names), repos (OWNER/REPO) and expires_at (a future ISO time)');
+  }
+  const splitLimits = ({ saved_limits: limits, ...spec }) => ({ spec, limits });
+  function save(definition) {
+    checkName(definition?.name);
+    checkLimits(definition.saved_limits);
+    const spec = definition;
     ensureDir();
     const target = file(spec.name);
     try { if (fs.lstatSync(target).isSymbolicLink()) throw new Error(`saved_tool_unavailable: ${spec.name} is a symlink; remove it first`); } catch (e) { if (e.code !== 'ENOENT') throw e; }
@@ -43,8 +54,11 @@ export function createSavedTools({ configDir, uid = process.getuid?.() }) {
     return { name, removed: true };
   }
   const list = () => ({ tools: names().flatMap(n => { try { const s = read(n); return [{ name: n, class: s.class, description: s.description }]; } catch { return []; } }) });
-  // Names to specs for a job. Unknown and unusable names are refused before anything else happens.
-  function resolve(requested) {
+  // The definition to validate: the file's tool without its saved limits.
+  const definitionOf = definition => { checkName(definition?.name); checkLimits(definition.saved_limits); return splitLimits(definition).spec; };
+  // Names to specs for a job, checked against each tool's limits at submit. Unknown and unusable names are refused before anything else happens.
+  // Returns the specs and, for tools with an expiry, the time their grant must end.
+  function resolve(requested, { worker, repo, nowMs = Date.now() } = {}) {
     if (!Array.isArray(requested) || !requested.length || requested.length > 8) throw new Error('invalid_tool: tool_names must be a list of 1 to 8 saved tool names');
     const seen = new Set();
     return requested.map(name => {
@@ -53,8 +67,13 @@ export function createSavedTools({ configDir, uid = process.getuid?.() }) {
       seen.add(name);
       const spec = read(name);
       if (!spec) throw new Error(`saved_tool_unknown: ${name}; saved tools: ${names().join(', ') || 'none'}`);
-      return spec;
+      const { spec: tool, limits = {} } = splitLimits(spec);
+      const refuse = why => { throw new Error(`saved_tool_not_permitted: ${name} ${why}; the owner can change this with dalan tool save`); };
+      if (limits.workers && !limits.workers.includes(worker)) refuse(`is not saved for worker "${worker}" (allowed: ${limits.workers.join(', ')})`);
+      if (limits.repos && !limits.repos.includes(repo)) refuse(`is not saved for ${repo ? `repository ${repo}` : 'a job without a repository'} (allowed: ${limits.repos.join(', ')})`);
+      if (limits.expires_at && Date.parse(limits.expires_at) <= nowMs) refuse(`expired at ${limits.expires_at}`);
+      return { tool, expires_at: limits.expires_at };
     });
   }
-  return { dir, save, unsave, list, resolve, read, names };
+  return { dir, save, unsave, list, resolve, read, names, definitionOf };
 }

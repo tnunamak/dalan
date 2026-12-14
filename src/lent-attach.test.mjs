@@ -151,8 +151,25 @@ test('a saved tool attaches by name without the owner key; unknown names and inl
     fs.chmodSync(stored, 0o644);
     assert.match((await postAdmin(s.adminSocket(), '/submit', { ...base(), tool_names: ['print_receipt'] })).text, /saved_tool_unavailable: print_receipt/);
     fs.chmodSync(stored, 0o600);
+    // Unsave withdraws the copy already attached to the accepted job: it leaves the registry at once.
+    const attachedNow = async () => JSON.parse(await s.dalan(['tool', 'list', '--json'])).tools.map(t => t.name);
+    assert.ok((await attachedNow()).includes('print_receipt'));
     await s.dalan(['tool', 'unsave', 'print_receipt']);
+    assert.ok(!(await attachedNow()).includes('print_receipt'), 'unsave revokes the attached copy');
     assert.deepEqual(JSON.parse(await s.dalan(['tool', 'saved', '--json'])).tools, []);
+    // Limits: a tool saved for another worker is refused for this one; an expiry caps the grant.
+    fs.writeFileSync(file, JSON.stringify({ ...tool(), saved_limits: { workers: ['someone_else'] } }));
+    await s.dalan(['tool', 'save', '--file', file]);
+    assert.match((await postAdmin(s.adminSocket(), '/submit', { ...base(), tool_names: ['print_receipt'] })).text, /saved_tool_not_permitted: print_receipt is not saved for worker .*\w+/);
+    const soon = new Date(Date.now() + 3600_000).toISOString();
+    fs.writeFileSync(file, JSON.stringify({ ...tool(), saved_limits: { workers: ['dot'], expires_at: soon } }));
+    await s.dalan(['tool', 'save', '--file', file]);
+    assert.equal((await postAdmin(s.adminSocket(), '/submit', { ...base(), tool_names: ['print_receipt'] })).status, 200);
+    const grant = JSON.parse(await s.dalan(['tool', 'list', '--json'])).tools.find(t => t.name === 'print_receipt');
+    assert.ok(grant, 'attached');
+    await assert.rejects(s.dalan(['tool', 'save', '--file', file.replace('tool.json', 'missing.json')]));
+    fs.writeFileSync(file, JSON.stringify({ ...tool(), saved_limits: { expires_at: '2000-01-01T00:00:00Z' } }));
+    await assert.rejects(s.dalan(['tool', 'save', '--file', file]), /saved_limits/);
   } finally { await s.stop(); }
 });
 
@@ -240,7 +257,7 @@ test('saved tools: save writes an owner-only file in an owner-only directory, at
     assert.equal(fs.statSync(path.join(saved.dir, 'print_receipt.json')).mode & 0o777, 0o600);
     assert.deepEqual(fs.readdirSync(saved.dir), ['print_receipt.json'], 'no temp file is left behind');
     assert.deepEqual(saved.list().tools, [{ name: 'print_receipt', class: 'write', description: 'Prints a receipt.' }]);
-    assert.equal(saved.resolve(['print_receipt'])[0].name, 'print_receipt');
+    assert.equal(saved.resolve(["print_receipt"])[0].tool.name, 'print_receipt');
   } finally { fs.rmSync(configDir, { recursive: true, force: true }); }
 });
 
@@ -269,5 +286,17 @@ test('saved tools: a symlink, group-readable file or bad name is refused', () =>
     assert.throws(() => saved.resolve(['../x']), /saved_tool_invalid/);
     assert.throws(() => saved.resolve([]), /1 to 8/);
     assert.throws(() => saved.resolve(Array.from({ length: 9 }, (_, i) => `t${i}`)), /1 to 8/);
+  } finally { fs.rmSync(configDir, { recursive: true, force: true }); }
+});
+
+test('saved tools: limits are checked at resolve time', () => {
+  const { configDir, saved } = fixture();
+  try {
+    saved.save({ ...savedSpec(), saved_limits: { workers: ['w1'], repos: ['o/r'] } });
+    assert.throws(() => saved.resolve(['print_receipt'], { worker: 'w2', repo: 'o/r' }), /saved_tool_not_permitted: print_receipt is not saved for worker "w2"/);
+    assert.throws(() => saved.resolve(['print_receipt'], { worker: 'w1' }), /without a repository|a job without a repository/);
+    const [got] = saved.resolve(['print_receipt'], { worker: 'w1', repo: 'o/r' });
+    assert.equal(got.tool.saved_limits, undefined);
+    assert.throws(() => saved.save({ ...savedSpec('x_tool'), saved_limits: { extra: 1 } }), /saved_tool_invalid/);
   } finally { fs.rmSync(configDir, { recursive: true, force: true }); }
 });

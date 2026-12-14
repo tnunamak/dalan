@@ -53,7 +53,7 @@ dalan run purge                # delete logs and files of finished runs (manifes
 
 ## Let any agent attach it by name
 
-`--tool FILE` needs your owner key. To let another agent (or an MCP client with no shell) use the same tool, save it once on this computer: `dalan tool save --file FILE`. List what is saved with `dalan tool saved`. Then submit with `dalan submit --worker NAME --use-tool TOOL_NAME ...`, or call `dalan_tools` and `dalan_submit` with `worker` and `tools: ["TOOL_NAME"]`. Remove it with `dalan tool unsave TOOL_NAME`. Other requesters who send an inline definition still get `attach_requires_owner`.
+`--tool FILE` needs your owner key. To let another agent (or an MCP client with no shell) use the same tool, save it once on this computer: `dalan tool save --file FILE`. List what is saved with `dalan tool saved`. Then submit with `dalan submit --worker NAME --use-tool TOOL_NAME ...`, or call `dalan_tools` and `dalan_submit` with `worker` and `tools: ["TOOL_NAME"]`. Remove it with `dalan tool unsave TOOL_NAME`; that also withdraws the copy already attached to jobs. Add `saved_limits` (workers, repos, expires_at) to the file to narrow who may attach it; see [Saved tools](../features/host-tools.md#saved-tools-attach-from-any-agent). Other requesters who send an inline definition still get `attach_requires_owner`.
 
 ## Standing tools instead of per-job attachments
 

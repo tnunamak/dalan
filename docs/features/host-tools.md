@@ -82,7 +82,21 @@ dalan tool unsave print_receipt             # delete it
 
 From MCP, call `dalan_tools` to see the saved names, then `dalan_submit` with `worker` and `tools: ["print_receipt"]`.
 
-The definition is stored at `<config root>/dalan/tools/NAME.json` (`dalan paths --config-root`) in an owner-only directory, mode 0600. The bridge refuses a file that is a symlink, belongs to another user or is readable by others: `saved_tool_unavailable: NAME`, fix: save it with `dalan tool save --file PATH` on the bridge computer. An unknown name is `saved_tool_unknown: NAME; saved tools: a, b`. After attach nothing changes: the tool is scoped to that job's claim, runs go through the same calls, and the same limits apply. Inline definitions (`--tool FILE`) stay owner-key-only.
+The definition is stored at `<config root>/dalan/tools/NAME.json` (`dalan paths --config-root`) in an owner-only directory, mode 0600. The bridge refuses a file that is a symlink, belongs to another user or is readable by others: `saved_tool_unavailable: NAME`, fix: save it with `dalan tool save --file PATH` on the bridge computer. An unknown name is `saved_tool_unknown: NAME; saved tools: a, b`. ### What a saved tool allows
+
+Saving is not a standing grant to everyone. Attaching creates the same per-job grant an owner-key `--tool FILE` attach creates today: the tool is registered for that one job, granted only to the worker the job names, scoped to that job's claim, and ends at the job's end or after 30 days. It never changes another worker's grants, and the worker's repository allow-list still applies to the job. A worker calls it only through the registry, which checks the grant on every call, so knowing the name is not enough. The worker chooses the call arguments, exactly as for an inline tool, and the tool's own schema and `class` bound them; a write tool still needs its schema hash pin and an idempotency key.
+
+To narrow a saved tool, add `saved_limits` to the definition file before `dalan tool save`:
+
+```
+"saved_limits": { "workers": ["my-worker"], "repos": ["OWNER/REPO"], "expires_at": "2027-01-31T00:00:00Z" }
+```
+
+`workers` and `repos` are checked at submit (`saved_tool_not_permitted: NAME ...`); `repos` refuses a job with no repository input. `expires_at` also ends the job's grant at that time, so calls stop then. Leave a limit out and it adds nothing beyond the per-job grant above. A cap on the number of calls is not available; the existing per-minute call limit and the run time limits apply.
+
+Revocation is immediate. `dalan tool unsave NAME`, or saving a new definition over the same name, removes the copy already attached to queued, held or running jobs, so their next call is refused with `tool_unavailable`. A run already started continues to its own time limit; stop it with `dalan run cancel RUN_ID`. Jobs submitted afterwards get the new definition. Every save, unsave and attach is written to the bridge's request log, and every grant and call is in the registry audit log.
+
+Apart from that, after attach nothing changes: the tool is scoped to that job's claim, runs go through the same calls, and the same limits apply. Inline definitions (`--tool FILE`) stay owner-key-only.
 
 ## Standing tools
 

@@ -432,7 +432,7 @@ export function createLentTools({ store, lent, environments, source, claimSource
     return prepared;
   }
   // A name held by an earlier job's attached tool is released when that job is over (or gone); a live one refuses.
-  function commitAttach(registry, prepared, { requestId, worker, exists = false }) {
+  function commitAttach(registry, prepared, { requestId, worker, exists = false, expiries = {} }) {
     // `exists` is read at the committing boundary, with no await before the job is stored. A job that is already stored is only ever
     // given the identical tools it already has; nothing is written otherwise.
     if (exists) {
@@ -441,9 +441,10 @@ export function createLentTools({ store, lent, environments, source, claimSource
     }
     const registeredNow = [];
     try {
-    const expires_at = new Date(now() + ATTACH_DAYS * 86_400_000).toISOString();
+    const defaultExpiry = now() + ATTACH_DAYS * 86_400_000;
     const done = [];
     for (const spec of prepared) {
+      const expires_at = new Date(Math.min(defaultExpiry, Date.parse(expiries[spec.name] ?? '') || defaultExpiry)).toISOString();
       const existing = registry.getTool(spec.name);
       if (existing) {
         if (attachedKind(existing.handler.kind) && existing.handler.attached_request === requestId) {
