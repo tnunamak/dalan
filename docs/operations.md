@@ -29,7 +29,7 @@ Run `dalan recent-jobs --filter notes --limit 10` or call the local `dalan_jobs`
 
 The owner-backed JSON and local MCP result can include `search` with `scope: "supplied_recent_owner_receipts"`, `max_receipts: 80`, `exhaustive_history: false`, and, for no matches, `empty_result: "no_match_in_checked_receipts"`. If no proofs were found locally, the CLI may return just `jobs: []` (plus a warning if the scan stopped); that still does not establish absence. Return to the original submitting conversation or saved owner result to find the exact ID. A recent-search miss is not a reason to cancel or submit a replacement.
 
-`dalan audit` shows the audit trail.
+`dalan audit` shows the audit trail. `dalan claims` lists active worker claims.
 
 ## Stable read interface
 
