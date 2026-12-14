@@ -127,8 +127,10 @@ export function formatW2Inbox({w2_return:row}) {
   return `W2 inbox: ${row.outcome}; ${details[a.state]()}.`;
 }
 
-const reportKeys=['id','w2_job','w2_receipt','w2_size','w2_sha256'];
+const reportKeys=['id','w2_job','w2_receipt','w2_size','w2_sha256','w2_offset'];
 const maxReportBytes=8*1024*1024;
+/** v3:375: artifact bytes move in chunks of at most 256 KiB; each chunk rechecks the exact receipt and digest. */
+export const W2_REPORT_CHUNK_BYTES=256*1024;
 const digestPattern=/^[0-9a-f]{64}$/u;
 const jobIdPattern=/^[-\w]{8,128}$/u;
 
@@ -139,17 +141,20 @@ export function serveW2ReportProjection({store,method,parameters,owner,res}) {
     reportKeys.some(key=>parameters.getAll(key).length!==1))throw new Error('invalid W2 report projection');
   const artifactId=parameters.get('id'), requestId=parameters.get('w2_job'), receiptId=parameters.get('w2_receipt');
   const sizeText=parameters.get('w2_size'), size=Number(sizeText), sha256=parameters.get('w2_sha256');
+  const offsetText=parameters.get('w2_offset'), offset=Number(offsetText);
   if(!jobIdPattern.test(artifactId)||!jobIdPattern.test(requestId)||!shortId(receiptId)||
-    !positive(size)||size>maxReportBytes||String(size)!==sizeText||!digestPattern.test(sha256))
+    !positive(size)||size>maxReportBytes||String(size)!==sizeText||!digestPattern.test(sha256)||
+    !Number.isSafeInteger(offset)||offset<0||offset>=size||offset%W2_REPORT_CHUNK_BYTES!==0||String(offset)!==offsetText)
     throw new Error('invalid W2 report projection');
   let bytes;
   try { bytes=store.readW2Report(requestId,owner,{receiptId,artifactId,size,sha256}); }
   catch(error) { if(error?.owner_access_unavailable!==true)throw error; }
   if(!bytes)throw ownerAccessError('W2 report unavailable for this receipt');
+  const chunk=bytes.subarray(offset,offset+W2_REPORT_CHUNK_BYTES);
   res.writeHead(200,{'content-type':'application/octet-stream','cache-control':'no-store',
-    'content-length':bytes.length,'x-artifact-sha256':sha256,
+    'content-length':chunk.length,'x-artifact-sha256':sha256,'x-dalan-w2-offset':String(offset),
     'x-dalan-w2-request':requestId,'x-dalan-w2-receipt':receiptId});
-  res.end(bytes);
+  res.end(chunk);
   return true;
 }
 
@@ -160,10 +165,16 @@ export async function readW2ReportViaOwner(request,requestArchive,requestId,owne
     throw new Error('No verified W2 report is available for this request; use --w2-inbox for status.');
   const {artifact_id:artifactId,size,sha256}=row.artifact, receiptId=row.receipt_id;
   if(size>maxReportBytes)throw new Error('W2 report exceeds the archive limit.');
-  const query=new URLSearchParams({id:artifactId,w2_job:requestId,w2_receipt:receiptId,w2_size:String(size),w2_sha256:sha256});
-  const reply=await requestArchive('/artifact?'+query,{token:owner,responseType:'w2-report',maxResponseBytes:maxReportBytes});
-  if(!reply||reply.requestId!==requestId||reply.receiptId!==receiptId||reply.sha256!==sha256||
-    !Buffer.isBuffer(reply.bytes)||reply.bytes.length!==size||createHash('sha256').update(reply.bytes).digest('hex')!==sha256)
-    throw new Error('The bridge did not return the verified W2 report; no legacy artifact was fetched instead.');
-  return reply.bytes;
+  const refused=()=>new Error('The bridge did not return the verified W2 report; no legacy artifact was fetched instead.');
+  const parts=[];
+  for(let offset=0;offset<size;offset+=W2_REPORT_CHUNK_BYTES) {
+    const query=new URLSearchParams({id:artifactId,w2_job:requestId,w2_receipt:receiptId,w2_size:String(size),w2_sha256:sha256,w2_offset:String(offset)});
+    const reply=await requestArchive('/artifact?'+query,{token:owner,responseType:'w2-report',maxResponseBytes:W2_REPORT_CHUNK_BYTES});
+    if(!reply||reply.requestId!==requestId||reply.receiptId!==receiptId||reply.sha256!==sha256||reply.offset!==String(offset)||
+      !Buffer.isBuffer(reply.bytes)||reply.bytes.length!==Math.min(W2_REPORT_CHUNK_BYTES,size-offset))throw refused();
+    parts.push(reply.bytes);
+  }
+  const bytes=Buffer.concat(parts);
+  if(bytes.length!==size||createHash('sha256').update(bytes).digest('hex')!==sha256)throw refused();
+  return bytes;
 }

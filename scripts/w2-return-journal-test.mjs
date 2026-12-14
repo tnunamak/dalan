@@ -402,7 +402,7 @@ test('W2 recovery cannot substitute a different horizon for the saved original c
     assert.deepEqual([path,method,payload,headers],['/owner/v1/job?id='+id+'&projection=w2-inbox','GET',null,{'x-owner-capability':owner}]);
     return {kind:'w2-owner-inbox',request_id:id,w2_return:observed};
   };
-  const report=async(_path,_options)=>{downloads++;return {bytes:body,sha256:digest,requestId:id,receiptId:ready.receipt_id};};
+  const report=async(_path,_options)=>{downloads++;return {bytes:body,sha256:digest,requestId:id,receiptId:ready.receipt_id,offset:'0'};};
   const read=consent=>readW2InboxViaOwner(request,id,owner,consent);
   const archive=consent=>readW2ReportViaOwner(request,report,id,owner,consent);
 
@@ -642,7 +642,7 @@ test('native ordinary Store keeps one return through rollback, owner re-open and
     assert.equal(serveW2ReportProjection({store,method:'GET',parameters:parsed.searchParams,owner:options.token,res:{
       writeHead:(status,headers)=>{assert.equal(status,200);assert.equal(headers['cache-control'],'no-store');
         result.sha256=headers['x-artifact-sha256'];result.requestId=headers['x-dalan-w2-request'];
-        result.receiptId=headers['x-dalan-w2-receipt'];},
+        result.receiptId=headers['x-dalan-w2-receipt'];result.offset=headers['x-dalan-w2-offset'];},
       end:bytes=>{result.bytes=bytes;},
     }}),true);
     return result;
@@ -858,27 +858,31 @@ test('W2 readback refuses stale server responses and validates the exact bytes b
     assert.equal(headers['x-owner-capability'],authority);
     return {kind:'w2-owner-inbox',request_id:id,w2_return};
   };
-  const query=new URLSearchParams({id:artifactId,w2_job:id,w2_receipt:receiptId,w2_size:String(body.length),w2_sha256:digest});
-  const exactArchive={bytes:body,sha256:digest,requestId:id,receiptId};
+  const query=new URLSearchParams({id:artifactId,w2_job:id,w2_receipt:receiptId,w2_size:String(body.length),w2_sha256:digest,w2_offset:'0'});
+  const exactArchive={bytes:body,sha256:digest,requestId:id,receiptId,offset:'0'};
   const read=fetch=>readW2ReportViaOwner(exactInbox,fetch,id,authority);
   let calls=0;
   assert.deepEqual(await read((path,options)=>{
     calls++;
     assert.equal(path,'/artifact?'+query);
-    assert.deepEqual(options,{token:authority,responseType:'w2-report',maxResponseBytes:8*1024*1024});
+    assert.deepEqual(options,{token:authority,responseType:'w2-report',maxResponseBytes:256*1024});
     return exactArchive;
   }),body);
   for(const denied of [
     {bytes:body,sha256:digest}, {...exactArchive,receiptId:'another-fixture-receipt'},
     {...exactArchive,requestId:'another-fixture-job'}, {...exactArchive,bytes:Buffer.alloc(body.length)},
+    {...exactArchive,offset:'262144'},
   ])await assert.rejects(read(()=>{calls++;return denied;}),/verified W2 report/u);
-  assert.equal(calls,5,'there is no fallback retry');
+  assert.equal(calls,6,'there is no fallback retry');
   const response={writeHead:()=>assert.fail('cannot write response headers'),end:()=>assert.fail('cannot write bytes')};
   const store={readW2Report:()=>assert.fail('invalid reference must not reach Store')};
   assert.throws(()=>serveW2ReportProjection({store,method:'GET',parameters:new URLSearchParams('id='+artifactId+'&w2_receipt='+receiptId),
     owner:authority,res:response}),/invalid W2 report projection/u);
   assert.throws(()=>serveW2ReportProjection({store,method:'POST',parameters:query,owner:authority,res:response}),
     /invalid W2 report projection/u);
+  for(const offset of ['1','-262144',String(body.length+262144),'0x0',''])
+    assert.throws(()=>serveW2ReportProjection({store,method:'GET',parameters:new URLSearchParams({...Object.fromEntries(query),w2_offset:offset}),
+      owner:authority,res:response}),/invalid W2 report projection/u,`offset ${offset} is refused`);
   assert.equal(serveW2ReportProjection({store,method:'GET',parameters:new URLSearchParams('id='+artifactId),
     owner:authority,res:response}),false,'legacy path is not made into a W2 read');
 });
@@ -935,4 +939,33 @@ test('the original owner can recover W2 admission after reopen without submittin
   assert.deepEqual(notices(),before);
   assert.equal(store.db.prepare('SELECT count(*) n FROM owner_submit_commands').get().n,1);
   assert.equal(store.db.prepare('SELECT count(*) n FROM w2_return_terminal').get().n,0);
+});
+
+test('a W2 report larger than one chunk is read in 256 KiB chunks, each rechecked, and reassembled exactly',async()=>{
+  const {createHash}=await import('node:crypto');
+  const {serveW2ReportProjection,readW2ReportViaOwner,W2_REPORT_CHUNK_BYTES}=await import('../src/w2-owner-inbox.mjs');
+  assert.equal(W2_REPORT_CHUNK_BYTES,256*1024);
+  const body=Buffer.alloc(W2_REPORT_CHUNK_BYTES*2+17); for(let i=0;i<body.length;i++)body[i]=i%251;
+  const digest=createHash('sha256').update(body).digest('hex');
+  const id='fixture-chunked-job', receiptId='fixture-chunk-receipt', artifactId='fixture-chunk-artifact', authority='fictional-owner';
+  const w2_return={state:'terminal',outcome:'completed',horizon:{kind:'owner-report',seconds:60,minimum_seconds:60},
+    event_sequence:1,receipt_id:receiptId,occurred_at:'2034-01-01T00:00:00.000Z',
+    artifact:{state:'ready',kind:'owner-report',artifact_id:artifactId,size:body.length,sha256:digest,expires_at:'2034-01-01T00:01:00.000Z'}};
+  let storeReads=0;
+  const store={readW2Report:(requestId,owner,ref)=>{storeReads++;assert.equal(ref.sha256,digest);return body;}};
+  const offsets=[];
+  const archive=(route,options)=>{
+    assert.equal(options.maxResponseBytes,W2_REPORT_CHUNK_BYTES);
+    const parameters=new URL(route,'http://fixture.invalid').searchParams, out={};
+    offsets.push(parameters.get('w2_offset'));
+    serveW2ReportProjection({store,method:'GET',parameters,owner:options.token,res:{
+      writeHead:(status,h)=>{assert.equal(status,200);assert.ok(h['content-length']<=W2_REPORT_CHUNK_BYTES);
+        Object.assign(out,{sha256:h['x-artifact-sha256'],requestId:h['x-dalan-w2-request'],receiptId:h['x-dalan-w2-receipt'],offset:h['x-dalan-w2-offset']});},
+      end:bytes=>{out.bytes=Buffer.from(bytes);}}});
+    return out;
+  };
+  const inbox=async()=>({kind:'w2-owner-inbox',request_id:id,w2_return});
+  assert.deepEqual(await readW2ReportViaOwner(inbox,archive,id,authority),body);
+  assert.deepEqual(offsets,['0',String(W2_REPORT_CHUNK_BYTES),String(2*W2_REPORT_CHUNK_BYTES)]);
+  assert.equal(storeReads,3,'every chunk rechecks the exact receipt in the Store');
 });
