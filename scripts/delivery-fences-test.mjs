@@ -109,3 +109,37 @@ function capture(store,notice) {
     console.log('PASS terminal delivery release retains lease expiry, takeover epoch fencing and completion idempotency');
   } finally {s.db.close();}
 }
+// W2b-49 (v3 W6 P1-6): once a delivery attempt ends unknown, nothing sends that result, or anything else for the job, by another
+// route: not the same notice again, not a worker wake, not a new notice. Only a matching positive receipt settles it.
+for(const state of ['uncertain','uncertain_terminal']) {
+  const {store:s,advance}=fixture();
+  try {
+    const id=`p16_${state}`;
+    s.submit(payload(id),{mode:'t3',threadId:'fixture-thread'},'fixture-environment','owner');
+    const notice=state==='uncertain_terminal'?(release(s,id),`notice_${id}`):unknown(s,id);
+    const rows=()=>JSON.stringify(s.db.prepare('SELECT id,kind,state,attempts,attempt_id,subscription_id FROM notifications ORDER BY id').all());
+    const settled=rows();
+    const nothingSent=why=>{
+      assert.equal(rows(),settled,why);
+      assert.equal(s.due().some(n=>n.request_id===id),false,`${why}: the notice is due again`);
+      assert.equal(s.startAttempt(notice,null),null,`${why}: the notice started a new attempt`);
+      assert.equal(rows(),settled,`${why}: a refused start changed a row`);
+    };
+    nothingSent(`${state} notice`);
+    // A worker connecting later is not woken for a job whose result delivery is unknown.
+    s.subscribe('p16_sub','http://127.0.0.1/hook','p16-secret',new Date(s.nowMs()+3600000).toISOString(),'owner','dot');
+    assert.equal(s.rewakeCandidates('p16_sub').some(x=>x.request_id===id),false,`${state}: re-wake names the job`);
+    advance(s.limits.rewakeWindowMs??600000);
+    assert.equal(s.reannounceQueued().announced,0);
+    nothingSent(`${state} after subscribe and re-wake tick`);
+    // Reconciliation without proof, and the age policy with its owner alert, add no notice and send nothing.
+    assert.equal(s.reconciled(notice,'uncertain','no proof',capture(s,notice)),true);
+    advance(UNCERTAIN_DELIVERY_MAX_AGE_MS+1000);
+    s.releaseAgedUncertain([notice]);
+    const after=JSON.parse(rows());
+    assert.deepEqual(after.map(n=>n.id),JSON.parse(settled).map(n=>n.id),`${state}: the age policy created a notice`);
+    assert.equal(after.some(n=>['pending','failed','sending'].includes(n.state)),false,`${state}: a notice became sendable`);
+    assert.equal(s.due().some(n=>n.request_id===id),false);
+    console.log(`PASS ${state} result delivery is never re-sent, re-woken or moved to another route`);
+  } finally {s.db.close();}
+}
