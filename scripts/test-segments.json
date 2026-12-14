@@ -396,6 +396,7 @@
   "node scripts/patch-apply-path-spaces-test.mjs",
   "node scripts/downgrade-guard-test.mjs",
   "node scripts/alert-debounce-test.mjs",
+  "node --test scripts/worker-push-alert-test.mjs",
   "node scripts/check-readiness-lifecycle-test.mjs",
   "node scripts/host-budget-cpu-readback-test.mjs",
   "node scripts/fixture-service-test.mjs",

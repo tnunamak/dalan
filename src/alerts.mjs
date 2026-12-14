@@ -193,6 +193,25 @@ async function pickupNoticeAlerts(store,send) {
     if(published)store.deadlines.evidence.markSent(episode,store.stamp());
   }
 }
+// One episode per worker: eligible queued work and no verified live subscription.
+// A poll or a valid lease does not count as push, so only the subscription count decides.
+// Held, blocked, scheduled-later and break-held work is not eligible and never raises it.
+const WORKER_PUSH_MISSING='worker_push_missing:';
+function workerPushMissingConditions(store,status) {
+  const conditions={};
+  for(const [worker,view] of Object.entries(status.by_worker??{})) {
+    const push=view.event_subscription;
+    const queued=push?.eligible_queued??0;
+    conditions[WORKER_PUSH_MISSING+worker]={
+      active:queued>0&&push.verified_live_subscriptions===0,
+      message:()=>`worker_push_missing: worker ${worker} has ${queued} eligible queued assignment(s) and no verified live subscription (${push.state}). Polling still works; push wake is not established by a poll or a lease. Inspect with dalan status --json.`
+    };
+  }
+  // A worker removed from the status must not leave its episode open.
+  for(const {condition} of store.db.prepare("SELECT condition FROM alert_episodes WHERE active=1 AND substr(condition,1,?)=?").all(WORKER_PUSH_MISSING.length,WORKER_PUSH_MISSING))
+    if(!conditions[condition])conditions[condition]={active:false};
+  return conditions;
+}
 const activeChecks=new WeakMap();
 export function checkAlerts(store,log,ownerAttention) {
   if(activeChecks.has(store)) return activeChecks.get(store);
@@ -239,6 +258,7 @@ async function checkAlertsNow(store,log,ownerAttention) {
     unclaimed_queued:{active:(live.unclaimed_after_reannounce?.count??0)>0,message:()=>`unclaimed_queued: ${live.unclaimed_after_reannounce.count} queued assignments outlived the ${minutes(limits.rewakeWindowMs)} min re-wake window without a claim (oldest queued ${minutes(live.unclaimed_after_reannounce.oldest_age_ms??0)} min, ${slots}). They are re-woken at most every ${minutes(limits.rewakeStaleMs??1200000)} min; the bridge does not cancel or park them. Inspect with dalan status --json.`},
     transport_failing:{active:classes.transport_failing>0,message:()=>`transport_failing: ${classes.transport_failing} queued assignments never had an event accepted (oldest unclaimed age ${minutes(live.oldest_queue_age_ms??0)} min).`}
   };
+  Object.assign(conditions,workerPushMissingConditions(store,status));
   for(const [name,{active,message}] of Object.entries(conditions)) {
     const old=store.db.prepare('SELECT active,started_at,attention_sent_at FROM alert_episodes WHERE condition=?').get(name);
     const now=store.stamp();
