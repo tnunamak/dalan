@@ -528,10 +528,10 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
       const requestId = `req_${randomUUID()}`;
       const file = path.join(home, `${requestId}.json`);
       fs.writeFileSync(file, JSON.stringify({ schema_version: 1, request_id: requestId, brief: BRIEF, inputs: [], expected_output: `Text report containing: ${REPORT}.`, execution_scope: 'read-only' }), { mode: 0o600 });
-      await dalan(['submit', '--worker', WORKER, '--execution', 'none', '--deliver', 'none', '--file', file, '--json']);
+      await dalan(['submit', '--worker', WORKER, '--execution', 'none', '--deliver', 'none', '--consumer', 'owner-digest', '--file', file, '--json']);
       return requestId;
     };
-    const job = async requestId => JSON.parse(await dalan(['get', requestId, '--json']));
+    const job = async requestId => JSON.parse(await dalan(['get', requestId, '--consumer', 'owner-digest', '--json']));
     const pendingNow = async () => parsePending(JSON.parse(await dalan(['connect', 'pending', '--json'])));
 
     // 1. The built-in demo worker: real pairing, a real MCP session, real job tools. Ctrl-C stops every step.
@@ -553,7 +553,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
         const file = path.join(home, `${requestId}.json`);
         fs.writeFileSync(file, JSON.stringify({ schema_version: 1, request_id: requestId, brief: 'Read README.md at the pinned commit and report its title. Do not run checks or change files.',
           inputs: [{ github_repo: repoName, base_sha: demoRepo.sha }], expected_output: 'README title and pinned revision; no patch or check claim.', scope_paths: ['README.md'], execution_scope: 'read-only' }), { mode: 0o600 });
-        return dalan(['submit', '--worker', WORKER, '--execution', 'none', '--deliver', 'none', '--file', file, '--json']);
+        return dalan(['submit', '--worker', WORKER, '--execution', 'none', '--deliver', 'none', '--consumer', 'owner-digest', '--file', file, '--json']);
       };
       let refusal = null;
       const deniedId = `req_${randomUUID()}`;
