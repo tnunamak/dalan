@@ -6,12 +6,15 @@ on:
     types: [checks_requested]
   push:
     branches: [main]
+    tags: ['v*']
   workflow_dispatch:
 
 concurrency:
-  # Each main commit gets its own run, so a red commit is found exactly and never cancelled by the next merge.
-  group: tests-${{ github.event.pull_request.number || (github.event_name == 'push' && github.sha) || github.ref }}
-  cancel-in-progress: true
+  # Only a newer push to the same PR cancels a run. Main keeps at most one run
+  # going and one waiting: a burst of merges tests the newest main once, and a
+  # run in progress always finishes. A release tag gets its own run of the exact tagged commit.
+  group: tests-${{ github.event.pull_request.number || (github.ref == 'refs/heads/main' && github.event_name == 'push' && 'main') || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
