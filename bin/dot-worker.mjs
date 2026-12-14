@@ -40,10 +40,13 @@ import { docsUrl } from '../src/docs-url.mjs';
 import { configuredStandingWorkerPrompt, workerPrompt } from '../src/worker-prompt.mjs';
 import { stoppedTrialFix } from '../src/try-command.mjs';
 import { formatGetSummary, formatGetEndNote, formatWaitLine } from '../src/get-summary.mjs';
+import {readW2InboxViaOwner,readW2ReportViaOwner,readW2AdmissionViaOwner,formatW2Inbox,formatW2Admission} from '../src/w2-owner-inbox.mjs';
+import {adminRequest} from '../src/admin-http-client.mjs';
+import {parseW2SubmitConsent,reconcileW2SubmitConsent,w2SubmitEnvelope,assertW2SubmitReceipt,assertW2OrdinarySubmission} from '../src/w2-submit-consent.mjs';
 import { cliCommand } from '../src/cli-name.mjs';
 import { applyPatch, listPatchFiles, materialize, readMaterializeGrant, patchMatchesWorktree, worktreeRoot, resolveUploadedApplyPatch } from '../src/patch-apply.mjs';
 import { terminalSafe, jsonTerminalSafe } from '../src/terminal-safe.mjs';
-import { loadOwnerWorkers, parseWorkers, submitTarget, submitFreshExplicitTarget, updateWorkerRepoPolicy, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT } from '../src/workers.mjs';
+import { hasInstalledDatabase, legacyMarkerPath, loadOwnerWorkers, parseWorkers, submitTarget, submitFreshExplicitTarget, updateWorkerRepoPolicy, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT } from '../src/workers.mjs';
 import { adminSocketPathError, adminSocketPath } from '../src/admin-socket.mjs';
 import { answerThroughJournal, MAX_ANSWER_BYTES } from '../src/answer-journal.mjs';
 import { SESSION_ID, readJsonPrivate, sessionPath } from '../integrations/t3/acp-kit/src/session-store.mjs';
@@ -58,6 +61,17 @@ console.error=(...parts)=>writeStderr(...parts.map(part=>typeof part==='string'?
 let endNote=null;
 const args = process.argv.slice(2), command = args.shift(), json = args.includes('--json');
 const home=os.homedir(), root=defaultPath(home,'.local/share/dot-bridge'), socket=adminSocketPath(root), receipts=path.join(root,'receipts');
+
+function workerSetup() {
+  const configDir=defaultPath(home,'.config/dot-bridge');
+  const workersFile=readEnv('DALAN_WORKERS_FILE')||path.join(configDir,'workers.json');
+  // Match server startup: a schema-less placeholder is not an existing bridge.
+  const configured=!!(fs.statSync(workersFile,{throwIfNoEntry:false})||
+    readEnv('DALAN_LEGACY_PROFILE')==='1'||fs.existsSync(legacyMarkerPath(configDir))||
+    hasInstalledDatabase(path.join(root,'bridge.db')));
+  return {workersFile,configured};
+}
+
 function missingProfileWarning(worker,policy) {
   if(policy?.source==='admitted-history')return `worker "${worker}" uses a persisted exact repository list; no identity profile was created`;
   return `worker "${worker}" has no workers.json; repository jobs are denied until an explicit repository allow-list is configured (docs/operations.md#legacy-repository-policy-migration)`;
@@ -75,7 +89,7 @@ const FIRST_JOB_URL=docsUrl('docs/manual-setup.md','submit-finish-and-read-the-r
 const cli=json?'dalan':cliCommand(process.argv[1]);
 // Every option a command reads. An option it does not know is refused, so a typo is not ignored in silence.
 const SUBMIT_FLAGS=['--stdin','--json','--review','--wait','--dry-run','--queue-anyway','--refuse-defer','--allow-scope-prune','--fix-scope','--background','--caller-waiting','--allow-main','--exclude-sensitive'];
-const SUBMIT_VALUES=['--eligible','--policy','--file','--brief','--worker','--thread','--deliver','--timeout','--execution','--require-capability','--objective-key','--revision','--task-kind','--source','--revises','--follows','--sensitive-scope-override','--defer-if-queued','--producer-thread','--tool'];
+const SUBMIT_VALUES=['--eligible','--policy','--file','--brief','--worker','--thread','--deliver','--timeout','--execution','--require-capability','--objective-key','--revision','--task-kind','--source','--revises','--follows','--sensitive-scope-override','--defer-if-queued','--producer-thread','--tool','--w2-retain-seconds','--w2-accept-shorter-seconds'];
 const SUBMIT_OPTIONS=[...SUBMIT_FLAGS,...SUBMIT_VALUES];
 const existingRequestId=/^[-\w]{8,128}$/;
 // A single-dash request ID is positional; double-dash words are still options.
@@ -107,8 +121,19 @@ function bridgeNotRunning(error) {
   const selected=process.env.DALAN_HOME, trialHome=selected&&fs.existsSync(path.join(home,'.dalan-trial'));
   const cause=`connect ${error.code} ${socket}`;
   if(trialHome) return Object.assign(error,{message:`cannot reach the bridge: the trial bridge in ${home} is not running (${cause})`,fix:[`start it in another terminal, then run this command again: ${cli} try --home ${shellQuote(home)}`]});
-  if(selected) return Object.assign(error,{message:`cannot reach the bridge: no bridge is running for DALAN_HOME=${selected} (${cause})`,fix:[`start the bridge for this home the way you set it up (${docsUrl('docs/manual-setup.md','owner-and-requester-setup')}), then run this command again`]});
-  return Object.assign(error,{message:`cannot reach the bridge: DALAN_HOME is not set and no bridge is running in ${home} (${cause})`,fix:[`export DALAN_HOME=DIR for the bridge home you made, or start a trial bridge with: ${cli} try`]});
+  const details=selected?{message:`cannot reach the bridge: no bridge is running for DALAN_HOME=${selected} (${cause})`,fix:[`start the bridge for this home the way you set it up (${docsUrl('docs/manual-setup.md','owner-and-requester-setup')}), then run this command again`]}:
+    {message:`cannot reach the bridge: DALAN_HOME is not set and no bridge is running in ${home} (${cause})`,fix:[`export DALAN_HOME=DIR for the bridge home you made, or start a trial bridge with: ${cli} try`]};
+  // A setup hint explains a confirmed disconnected fresh home. It is not an admission check for reads.
+  if(command==='submit'||command==='status'&&!args.includes('--request')) {
+    let needsSetup=false;
+    try { needsSetup=!workerSetup().configured; } catch { /* Do not guess about inaccessible setup files. */ }
+    if(needsSetup) {
+      details.message+=`\nNo worker is configured in this bridge home: ${home}`;
+      details.fix.push('run dalan service install --worker NAME, or dalan init --worker NAME --public-url URL');
+      details.local_code='worker_setup_required';
+    }
+  }
+  return Object.assign(error,details);
 }
 function request(route, method = 'GET', payload, headers={}, timeoutMs=30000, wallDeadline=false) {
   return new Promise((resolve, reject) => {
@@ -126,7 +151,7 @@ function request(route, method = 'GET', payload, headers={}, timeoutMs=30000, wa
       }
       const diagnosed=stopped?bridgeNotRunning(error):error;
       reject(Object.assign(diagnosed,{...detail,kind:'transport',message:stopped?diagnosed.message:detail.error,
-        fix:stopped?diagnosed.fix:detail.fix,local_code:detail.code}));
+        fix:stopped?diagnosed.fix:detail.fix,local_code:diagnosed.local_code??detail.code}));
     };
     const socketPathError=adminSocketPathError(socket); if(socketPathError) return reject(socketPathError);
     const req = http.request({ socketPath: socket, path: route, method, headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(bytes),...headers } }, res => {
@@ -150,6 +175,7 @@ function request(route, method = 'GET', payload, headers={}, timeoutMs=30000, wa
     req.on('error',transportFailure); req.end(bytes);
   });
 }
+const submitBridgeRequest=request;
 
 function download(id,output,ownerHeaders) {
   return new Promise((resolve,reject)=>{
@@ -223,12 +249,12 @@ function acpReceipt(id) {
   const secret=acpOwnerSecret();
   return secret?{request_id:id,token:acpOwnerToken(secret,id),acp:true}:null;
 }
-function writeReceipt(id, token, body, delivery, review=false, background=false, meta=null, producer=null, routing=null, destinationRevisions=null, revises=null, follows=null, callerWaiting=false) {
+function writeReceipt(id, token, body, delivery, review=false, background=false, meta=null, producer=null, routing=null, destinationRevisions=null, revises=null, follows=null, callerWaiting=false,w2Submission=null) {
   fs.mkdirSync(receipts,{recursive:true,mode:0o700});
   const file=receiptPath(id);
   try {
     const fd=fs.openSync(file,'wx',0o600);
-    try { fs.writeSync(fd,JSON.stringify({request_id:id,token,body,delivery,...(delivery.startsWith('t3:')?{thread:delivery.slice(3)}:{}),...(review?{review:true}:{}),...(background?{background:true}:{}),...(meta?{meta}:{}),...(producer?{producer}:{}),...(routing?{routing,destination_revisions:destinationRevisions??{}}:{}),...(revises?{revises}:{}),...(follows?{follows}:{}),...(callerWaiting?{caller_waiting:true}:{})})+'\n'); fs.fsyncSync(fd); }
+    try { fs.writeSync(fd,JSON.stringify({request_id:id,token,body,delivery,...(delivery.startsWith('t3:')?{thread:delivery.slice(3)}:{}),...(review?{review:true}:{}),...(background?{background:true}:{}),...(meta?{meta}:{}),...(producer?{producer}:{}),...(routing?{routing,destination_revisions:destinationRevisions??{}}:{}),...(revises?{revises}:{}),...(follows?{follows}:{}),...(callerWaiting?{caller_waiting:true}:{}),...(w2Submission?{w2_submission:w2Submission}:{})})+'\n'); fs.fsyncSync(fd); }
     finally { fs.closeSync(fd); }
   } catch(e) { if(e.code!=='EEXIST') throw e; }
   const dir=fs.openSync(receipts,'r'); try { fs.fsyncSync(dir); } finally { fs.closeSync(dir); }
@@ -589,6 +615,13 @@ async function main() {
     }
     case 'submit': {
       refuseUnknownOptions('submit',{flags:SUBMIT_FLAGS,values:SUBMIT_VALUES});
+      let activeW2=null;
+      const request=async(path,method,payload,headers,...rest)=>{
+        const envelope=w2SubmitEnvelope(path,payload,activeW2);
+        const reply=await submitBridgeRequest(envelope.path,method,payload===undefined?undefined:envelope.payload,headers,...rest);
+        if(activeW2&&path==='/submit')assertW2SubmitReceipt(activeW2,reply);
+        return reply;
+      };
       let callerWaiting = args.includes('--caller-waiting');
       if (callerWaiting && args.includes('--background')) throw new Error('--caller-waiting cannot be combined with --background');
       const thread = option('--thread'), requestedDelivery = option('--deliver'), file = option('--file');
@@ -654,10 +687,32 @@ async function main() {
       if(dryRun&&queueAnyway) throw new Error('--dry-run stores nothing; it cannot be combined with --queue-anyway');
       if(dryRun&&args.includes('--wait')) throw new Error('--dry-run stores nothing; it cannot be combined with --wait');
       if(args.includes('--defer-if-queued')&&!(Number.isSafeInteger(Number(option('--defer-if-queued')))&&Number(option('--defer-if-queued'))>=1)) throw new Error('--defer-if-queued requires a positive integer');
+      for(const flag of ['--w2-retain-seconds','--w2-accept-shorter-seconds'])
+        if(args.filter(arg=>arg===flag).length>1)throw new Error('repeat W2 consent flags are not allowed');
+      const requestedW2=parseW2SubmitConsent(id,{
+        minimum:args.includes('--w2-retain-seconds')?option('--w2-retain-seconds'):undefined,
+        shorter:args.includes('--w2-accept-shorter-seconds')?option('--w2-accept-shorter-seconds'):undefined,
+      });
+      function checkW2Cli(intent) {
+        if(!intent)return;
+        if(briefGiven)throw new Error('W2 opt-in requires --file or --stdin with a stable request_id for recovery');
+        if(routing||revisesGiven||followsGiven||['--wait','--tool','--allow-main','--allow-scope-prune','--fix-scope'].some(flag=>args.includes(flag)))
+          throw new Error('W2 return requires ordinary read-only work without waiting, routing or scope changes');
+        assertW2OrdinarySubmission({assignment:body,delivery,review,caller_waiting:callerWaiting});
+      }
+      checkW2Cli(requestedW2);
       // Refuse a new local request before creating its durable owner receipt. The server repeats this check from its current
       // workers.json, so a stale CLI profile cannot authorize an assignment.
+      let localWorkers=null;
       if(!dryRun&&!fs.existsSync(receiptPath(id))) {
-        const policy=loadOwnerWorkers(readEnv('DALAN_WORKERS_FILE')||defaultPath(home,'.config/dot-bridge/workers.json'));
+        const {workersFile,configured}=workerSetup();
+        // A responding bridge is authoritative even if the CLI has no local profile.
+        // Before creating an owner receipt, diagnose a disconnected unconfigured home.
+        if(!configured&&!(await socketListening(socket)))await request('/status');
+        if(configured||body.inputs.length||routing||revisesGiven||followsGiven)localWorkers=workersFile;
+      }
+      if(localWorkers) {
+        const policy=loadOwnerWorkers(localWorkers);
         // A new explicit worker name may differ in capitals, as on the server; follow-ups and revisions keep exact names.
         const freshExplicit=worker!==null&&worker!==undefined&&!routing&&!revisesGiven&&!followsGiven;
         const targets=routing?.allowed_workers??[(freshExplicit?submitFreshExplicitTarget(policy,worker):submitTarget(policy,worker??undefined))??'dot'],inputs=body.inputs;
@@ -671,7 +726,7 @@ async function main() {
         }
       }
       const token=randomBytes(32).toString('hex');
-      const write=()=>writeReceipt(id,token,JSON.stringify(body),delivery,review,background,{...given,source:given.source??'agent'},producerId(),routing,destinationRevisions,revisesGiven,followsGiven,callerWaiting);
+      const write=()=>writeReceipt(id,token,JSON.stringify(body),delivery,review,background,{...given,source:given.source??'agent'},producerId(),routing,destinationRevisions,revisesGiven,followsGiven,callerWaiting,requestedW2);
       let saved, previewHasReceipt=false;
       if(dryRun) {
         try {
@@ -681,9 +736,11 @@ async function main() {
         }
         catch(error) { if(error.code!=='ENOENT') throw error; saved={request_id:id,token,delivery,background}; }
       } else saved=write();
+      activeW2=reconcileW2SubmitConsent(id,requestedW2,dryRun&&!previewHasReceipt?null:saved);
       if ((!dryRun||previewHasReceipt) && callerWaiting && saved.token !== token && saved.caller_waiting !== true)
         throw Object.assign(new Error('--caller-waiting cannot be added to a saved request; reconcile the saved request before submitting a new request ID'), {local_code:'receipt_conflict'});
       callerWaiting ||= saved.caller_waiting === true;
+      checkW2Cli(activeW2);
       if (callerWaiting && background) throw new Error('--caller-waiting cannot be combined with --background');
       if(!routing&&saved.routing) {routing=saved.routing;destinationRevisions=saved.destination_revisions??{};}
       let fresh=!dryRun&&saved.token===token;
@@ -693,7 +750,7 @@ async function main() {
         return JSON.stringify(canonical(saved.routing??null))!==JSON.stringify(canonical(routing))||JSON.stringify(canonical(saved.destination_revisions??{}))!==JSON.stringify(canonical(destinationRevisions))||JSON.stringify(canonical(JSON.parse(saved.body)))!==JSON.stringify(canonical(body))||savedDelivery!==delivery||!!saved.review!==review||!!saved.background!==background||metaFields.some(k=>savedMeta()[k]!=null&&given[k]!==null&&savedMeta()[k]!==given[k])||saved.revises!=null&&revisesGiven!==null&&saved.revises!==revisesGiven||followsGiven!==null&&(saved.follows??null)!==followsGiven; };
       const conflict=()=>Object.assign(new Error('request_id conflict with local receipt'),{local_code:'receipt_conflict'});
       // A refused submit stores no assignment, so its receipt guards nothing. Replace it instead of refusing a corrected retry.
-      if(dryRun&&previewHasReceipt&&conflicts()) throw conflict();
+      if(((dryRun&&previewHasReceipt)||(!dryRun&&activeW2))&&conflicts()) throw conflict();
       if(!dryRun&&conflicts()) {
         const admission=await request('/admission?id='+encodeURIComponent(id)).catch(()=>null);
         if(admission?.exists!==false) throw conflict();
@@ -737,8 +794,10 @@ async function main() {
       } catch(error) {
         if(dryRun&&error.kind==='http'&&error.http_status===404) throw new Error('bridge does not support the safe /submit-preview route; no submission was attempted');
         if(error.kind==='http'&&error.http_status===400&&!error.fix&&!error.verdict&&/^invalid assignment\b/.test(error.message)) error.fix=['correct the job, then run the same dalan submit command again',`a valid example: ${JOB_EXAMPLE_URL}`];
+        if(activeW2&&error.request_certainty==='unconfirmed')
+          error.fix=[`check original admission without resubmitting: ${cli} get ${id} --w2-admission`,...(Array.isArray(error.fix)?error.fix:[])];
         // Refused (400): the bridge stored nothing, so a receipt this call created goes too.
-        if(fresh&&error.kind==='http'&&error.request_certainty!=='unconfirmed'&&
+        if(fresh&&!activeW2&&error.kind==='http'&&error.request_certainty!=='unconfirmed'&&
           !error.requester_advice?.some(item=>item.code==='owner_access_unavailable')&&
           (error.http_status===400||error.http_status===409&&error.verdict==='defer')) try { fs.unlinkSync(receiptPath(id)); } catch {}
         throw error;
@@ -751,17 +810,46 @@ async function main() {
       // Discovery labels are not capabilities. Report only the persisted, validated binding.
       const producer=typeof saved.producer==='string'&&producerPattern.test(saved.producer)?saved.producer:null;
       const binding=producer===null?'missing':producer!==producerId()?'different':'saved';
-      const recovery={producer,get:`${cli} get ${id}`,...(producer?{inbox:`${cli} inbox --producer ${producer}`}:{}),
+      const recovery={producer,get:`${cli} get ${id}${activeW2?' --w2-inbox':''}`,...(producer?{inbox:`${cli} inbox --producer ${producer}`}:{}),
         binding,wake:args.includes('--wait')?'wait_returned':delivery==='none'?'not_registered_by_this_submit':'delivery_destination'};
       if(json) result={...result,recovery};
       // Human mode: one plain next step on stderr, so stdout stays the JSON document. --json carries the full recovery record.
+      else if(activeW2)endNote=`W2 return: check the saved original request with ${recovery.get}`;
       else endNote=`${briefGiven&&!earlyId?`Request ID: ${id}\nSend your worker: ${workerPrompt(id)}\n`:''}Next: ${recovery.wake==='wait_returned'?`read the result with: ${recovery.get}`:recovery.wake==='delivery_destination'?`the result goes to ${delivery}; check it any time with: ${recovery.get}`:`send your worker the job, then run: ${cli} wait ${id} (check it any time with: ${recovery.get})`}${recovery.inbox?`. List your jobs with: ${recovery.inbox}`:''}`;
       // On a terminal, a person reads the output: show the human lines instead of the JSON receipt. Piped output stays
       // the JSON document, so scripts that read submit's standard output keep working; --json always prints it.
       if(!json&&!waitOutput&&process.stdout.isTTY) { result=`Request ID: ${id}${briefGiven?`\nSend your worker: ${workerPrompt(id)}`:''}`; plainOutput=true; endNote=endNote.split('\n').filter(l=>!l.startsWith('Request ID: ')&&!l.startsWith('Send your worker: ')).join('\n'); }
       break;
     }
-    case 'get': { const id=refuseUnknownOptions('get',{flags:['--json','--peek'],requestId:true}); if(!id) throw Object.assign(new Error(`get needs a request ID: ${cli} get REQUEST_ID (list your jobs with: ${cli} inbox --all)`),{fix:[findRecentJobs()]}); const headers=getReadHeaders(id); result=await request('/get?id='+encodeURIComponent(id)+(headers['x-operator-key']||args.includes('--peek')?'&peek=1':''),'GET',null,headers); if(!id.startsWith('msg_')) indexArtifacts(id,result);
+    case 'get': {
+      const w2=args.includes('--w2-inbox'), w2Report=args.includes('--w2-report'), w2Admission=args.includes('--w2-admission');
+      const id=refuseUnknownOptions('get',{flags:['--json','--peek','--w2-inbox','--w2-report','--w2-admission'],requestId:true,strictPositionals:w2||w2Report||w2Admission});
+      if(!id) throw Object.assign(new Error(`get needs a request ID: ${cli} get REQUEST_ID (list your jobs with: ${cli} inbox --all)`),{fix:[findRecentJobs()]});
+      if(w2Admission) {
+        if(id.startsWith('msg_')||w2||w2Report||args.includes('--peek'))throw new Error('usage: dalan get JOB_ID --w2-admission [--json]');
+        const original=receipt(id);
+        const consent=reconcileW2SubmitConsent(id,null,original);
+        result=await readW2AdmissionViaOwner(request,id,original.token,consent);
+        if(!json&&process.stdout.isTTY){result=formatW2Admission(result);plainOutput=true;}
+        break;
+      }
+      if(w2Report) {
+        if(id.startsWith('msg_')||w2||args.includes('--peek'))throw new Error('usage: dalan get JOB_ID --w2-report [--json]');
+        const original=receipt(id);
+        const consent=reconcileW2SubmitConsent(id,null,original);
+        const exact=await readW2ReportViaOwner(request,(route,options)=>adminRequest(socket,route,options),id,original.token,consent);
+        result=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(exact));
+        break;
+      }
+      if(w2) {
+        if(id.startsWith('msg_')||args.includes('--peek'))throw new Error('usage: dalan get JOB_ID --w2-inbox [--json]');
+        const original=receipt(id);
+        const consent=reconcileW2SubmitConsent(id,null,original);
+        result=await readW2InboxViaOwner(request,id,original.token,consent);
+        if(!json&&process.stdout.isTTY){result=formatW2Inbox(result);plainOutput=true;}
+        break;
+      }
+      const headers=getReadHeaders(id); result=await request('/get?id='+encodeURIComponent(id)+(headers['x-operator-key']||args.includes('--peek')?'&peek=1':''),'GET',null,headers); if(!id.startsWith('msg_')) indexArtifacts(id,result);
       // Human mode: one extra line on stderr so stdout stays the JSON document.
       if(!json&&result?.claim?.activity) { const a=result.claim.activity, age=a.last_tool_at?Math.max(0,Math.round((Date.now()-Date.parse(a.last_tool_at))/1000)):null;
         console.error(`worker activity: ${a.tool_calls} call${a.tool_calls===1?'':'s'}${a.last_tool?`, last ${a.last_tool} at ${a.last_tool_at.slice(11,19)}Z (${age<90?age+'s':age<5400?Math.round(age/60)+'m':Math.round(age/3600)+'h'} ago)`:''}${a.first_workspace_tool_at?'':', no workspace tool'}${a.last_tool_error?`, last error: ${a.last_tool_error}`:''}`); }
@@ -865,7 +953,7 @@ async function main() {
       else if(action==='remove'&&name&&workerArg===undefined) result=await request('/tools/remove','POST',{name},headers);
       else if((action==='grant'||action==='revoke')&&name&&workerArg&&!extra.length) result=await request('/tools/'+action,'POST',{name,worker:workerArg},headers);
       else throw new Error(usage);
-      if(!json&&action==='list') { result=result.tools.length?result.tools.map(t=>`${t.name} [${t.class}${t.enabled?'':', disabled'}] ${t.schema_hash.slice(0,12)} workers: ${t.workers.join(', ')||'none'}${t.uncertain?`, ${t.uncertain} message(s) may have been delivered and are not retried`:''}`).join('\n'):'no registered tools'; plainOutput=true; }
+      if(!json&&action==='list') { result=result.tools.length?result.tools.map(t=>`${t.name} [${t.class}${t.read_only_declaration?', declared read-only; not executable':''}${t.enabled?'':', disabled'}] ${t.schema_hash.slice(0,12)} workers: ${t.workers.join(', ')||'none'}${t.uncertain?`, ${t.uncertain} message(s) may have been delivered and are not retried`:''}`).join('\n'):'no registered tools'; plainOutput=true; }
       break;
     }
     case 'recent-jobs': {
