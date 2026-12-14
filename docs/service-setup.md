@@ -2,16 +2,19 @@
 
 Install Dalan once to keep your MCP agent connected to your Mac or Linux computer. You do not need to run the trial first.
 
-Before you begin, install Node.js 24 or newer. Your agent's account must allow custom MCP connectors. The basic install commands below are the same on macOS and Linux; forwarding to a non-loopback target is Linux-only.
+Before you begin, [install the CLI and check its version](../README.md#install-the-cli). Your agent's account must allow custom MCP connectors. Run the commands below in an interactive shell under the account that will own the bridge.
 
 <a id="owner-setup"></a>
 
 ## Install and connect your agent
 
+- **macOS:** The installer uses a per-user LaunchAgent. Run it as your logged-in user, not with `sudo`.
+- **Linux:** The installer uses the systemd user manager. Run `systemctl --user status` first. If it cannot connect to the user bus or systemd is not running, use the [foreground trial](../README.md#verify-the-install-with-a-local-first-job) instead.
+- **Windows:** There is no native Windows service. Run Dalan inside WSL. Use the Linux service instructions only if systemd and its user manager are available in that distribution; otherwise use the foreground trial. The bridge stops when its WSL distribution stops.
+
 This example names your worker `assistant`. Choose another lowercase name if you prefer, and use it in every command.
 
 ```sh
-npm install -g @tnunamak/dalan
 dalan service install --worker assistant
 dalan connect start --worker assistant
 ```
