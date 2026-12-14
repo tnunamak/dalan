@@ -35,6 +35,7 @@ import { reverifyHostStop } from './host-stop-reverify.mjs';
 const sha=b=>createHash('sha256').update(b).digest('hex');
 const root=workspaceRoot();
 const materializedCandidates=path.join(root,'materialized-candidates');
+const NO_CHANGE_TO_CHECK=Symbol('no change to check');
 function syncArtifactDirectories() {
   for(const directory of [artifacts,root]) {
     const fd=fs.openSync(directory,fs.constants.O_RDONLY|fs.constants.O_DIRECTORY);
@@ -2337,6 +2338,9 @@ export class Workspace {
         WHERE r.request_id=? AND r.receipt_id=? AND r.late=0 AND a.status='finished'`).get(requestId,reportId);
       if(!row||row.path!==path.join(worktrees,requestId)) return null;
       const sealedPatch=JSON.parse(row.body).candidate;
+      // A finish that sealed no patch made no change: there is nothing for
+      // the owner plan to check, which is not a materialization failure.
+      if(!sealedPatch||sealedPatch==='none') return NO_CHANGE_TO_CHECK;
       const baseSha=JSON.parse(row.workspace_evidence??'null')?.base_sha;
       if(!sealedPatch?.artifact_id||!baseSha||sealedPatch.size>16*1024*1024) return null;
       const mirror=savedWorkspaceMirror(row.path,requestId);
@@ -2375,8 +2379,9 @@ export class Workspace {
           removeDelegatedCandidate(materializedCandidates,result.candidate);
       }
     }).then(candidate=>{
-      this.finishVerificationNotRun(requestId,reportId,candidate?.state==='materialized'?
-        'verification_not_settled':'verification_materialization_unavailable');
+      this.finishVerificationNotRun(requestId,reportId,candidate===NO_CHANGE_TO_CHECK?'no_change_to_check':
+        candidate?.state==='materialized'?'verification_not_settled':'verification_materialization_unavailable');
+      if(candidate===NO_CHANGE_TO_CHECK) return null;
       return candidate;
     }).catch(error=>{
       this.finishVerificationNotRun(requestId,reportId,'verification_interrupted');

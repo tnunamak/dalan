@@ -18,6 +18,7 @@ import { normalizeCheck } from '../src/projects.mjs';
 import { scheduleCommittedVerification } from '../src/delegated-verification-followup.mjs';
 import { parseHostBudget, runHostBudget } from '../src/host-budget.mjs';
 import { hostReadiness } from '../src/execution.mjs';
+import { workspaceRoot } from '../src/paths.mjs';
 
 const subject='fixture-subject', worker='dot', sha='a'.repeat(64), lock='b'.repeat(64);
 function fixture(t) {
@@ -453,6 +454,25 @@ test('a crash-equivalent or full materialization slots settle visible obligation
     assert.equal(result().verification.state,'not_run');
     assert.equal(result().verification.reason,mode==='startup'?'verification_materialization_interrupted':'verification_materialization_not_scheduled');
   }
+});
+test('a frozen job that sealed no change settles as nothing to check, not a materialization failure',async t=>{
+  const {store}=fixture(t), id='frozen-no-change';
+  const claim=start(store,id), repo='fixture/repo';
+  const owner={[repo]:{verification_plan:{id:'plan',version:1,checks:['unit']},
+    checks:{unit:{argv:['node','--test','scripts/example-test.mjs']}}}};
+  store.transaction(()=>recordFrozenRequirements(store.db,id,
+    freezeRequirements({execution_scope:'implementation',inputs:[{github_repo:repo,base_sha:'a'.repeat(40)}]},owner)));
+  store.db.prepare('INSERT INTO workspaces(request_id,claim_id,base_sha,path,created_at) VALUES(?,?,?,?,?)')
+    .run(id,claim.claim_id,'a'.repeat(40),join(workspaceRoot(),'worktrees',id),store.stamp());
+  const receipt=finish(store,id,claim);
+  const result=()=>store.get(id).report.delegated_result;
+  assert.equal(result().verification.reason,'verification_pending');
+  const workspace=Object.assign(Object.create(Workspace.prototype),{store});
+  let launched=false;
+  assert.equal(await workspace.scheduleCommittedMaterialization(id,receipt.receipt_id,async()=>{launched=true;return null;}),null);
+  assert.equal(launched,false);
+  assert.deepEqual([result().verification.state,result().verification.reason],['not_run','no_change_to_check']);
+  assert.equal(result().obligations.find(o=>o.kind==='verification')?.receipt?.reason,'no_change_to_check');
 });
 test('materialization cannot start without a matching durable report receipt',async t=>{
   const {store}=fixture(t),id='materialize-no-report';
