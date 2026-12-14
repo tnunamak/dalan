@@ -192,12 +192,18 @@ childProcess.execFile=fixtureExec;syncBuiltinESMExports();
     } finally {d.close();}
   }
   // Every table row for the assignment plus its files on disk; see src/test-support/full-snapshot.mjs.
-  function snapshot(id) {const d=db();try {return {tables:fullSnapshot(d,id),files:fileSnapshot(home,id)};}finally{d.close();}}
+  // A refused call by a holder whose connection is no longer live records one credential_revoked fact after the
+  // rollback, by design (store.assertMutationConnection). It is an observation of the refusal, not a change the call
+  // made, so the oracle leaves it out; revokedFacts reads it for the tests that check it.
+  function snapshot(id) {const d=db();try {const tables=fullSnapshot(d,id);
+    tables.continuing_events=tables.continuing_events.filter(e=>e.kind!=='credential_revoked');
+    return {tables,files:fileSnapshot(home,id)};}finally{d.close();}}
+  function revokedFacts(id) {const d=db();try {return d.prepare("SELECT claim_id,reason FROM continuing_events WHERE request_id=? AND kind='credential_revoked'").all(id);}finally{d.close();}}
   function claimRow(id) {const d=db();try {return d.prepare('SELECT * FROM claims WHERE request_id=?').get(id);}finally{d.close();}}
   function revision(id) {const d=db();try {return d.prepare('SELECT revision FROM claim_command_revisions WHERE job=?').get(id)?.revision;}finally{d.close();}}
   // Owner-side calls go through the admin socket with the capability the fixture submits with.
   function ownerPost(route,body,headers={}) {return new Promise((resolve,reject)=>{const req=http.request({socketPath:socket,path:route,method:'POST',headers:{'content-type':'application/json','x-owner-capability':'owner',...headers}},res=>{let s='';res.on('data',b=>s+=b);res.on('end',()=>resolve(JSON.parse(s)));});req.on('error',reject);req.end(JSON.stringify(withConsumer(route,body)));});}
-  return {auth,connect,submit,submitRaw,rpc,heldRpc,mutationState,snapshot,claimRow,revision,ownerPost,claimArgs,state,writeWorkers,workersFile,home,config,stop,start,getOutput:()=>stdout+stderr,logFile:path.join(home,'.local/state/dalan/requests.jsonl')};
+  return {auth,connect,submit,submitRaw,rpc,heldRpc,mutationState,snapshot,revokedFacts,claimRow,revision,ownerPost,claimArgs,state,writeWorkers,workersFile,home,config,stop,start,getOutput:()=>stdout+stderr,logFile:path.join(home,'.local/state/dalan/requests.jsonl')};
 }
 
 const baseWorkers=(over={})=>({default_execution:'worker',workers:{dot:{destination:declaration(),repos:[REPO],workspaceAllowed:true,...over},other:{}}});
@@ -508,13 +514,14 @@ async function heldChange(f,holder,change,name,args,id) {
   const complete=await f.heldRpc(holder,name,args),before=f.snapshot(id);
   if(change==='revoke')f.auth.revokeGrant(holder.grantId,'fixture');else f.connect('held-b','dot',true);
   const reply=await complete();
-  return {reply,before,after:f.snapshot(id)};
+  return {reply,before,after:f.snapshot(id),revoked:f.revokedFacts(id)};
 }
-function assertRefused({reply,before,after},label) {
+function assertRefused({reply,before,after,revoked},label) {
   assert.equal(reply.status,200,label+': must reach dispatch using the already authenticated principal');
   assert.equal(reply.body.result?.isError,true,label+': '+JSON.stringify(reply));
   assert.match(reply.body.result.content[0].text,/connection_not_live/,label);
   assert.deepEqual(after,before,label+': the refusal changed state');
+  assert.deepEqual(revoked?.map(e=>e.reason),['connection_not_live'],label+': the refusal records one revoked-connection fact');
 }
 const uploadArgs=(id,claim,tag)=>{const bytes=Buffer.from('held upload '+tag);
   return {request_id:id,claim_id:claim.claim_id,artifact_id:'art_held_'+tag,offset:0,data_base64:bytes.toString('base64'),final:true,
@@ -608,11 +615,15 @@ test('workspace listing shows authorized future files before creation only on th
 
 // Share only the serial native workspace matrix. Every case has a fresh
 // authenticated connection and work ID. The case closes its held requests,
-// withdraws its claim and revokes its credentials before the next test.
+// cancels its job and revokes its credentials before the next test.
 // Tests with other profiles, configuration edits or restarts keep their own server.
+// A cancelled native job whose run has no stop proof keeps its lane charged, so each case
+// uses up one of the bridge's 6 claim lanes (limits.json). A new bridge starts every 6 cases.
+const WORKSPACE_CASES_PER_BRIDGE=6;
 let workspaceBridge;
 let workspaceCase=0;
 async function workspaceFixture(t) {
+  if(workspaceCase%WORKSPACE_CASES_PER_BRIDGE===0)workspaceBridge=null;
   const f=await (workspaceBridge??=fixture({after:fn=>suiteTeardowns.push(fn)},{workers:baseWorkers(),native:true}));
   const caseId=++workspaceCase;
   const grants=[],jobs=[],requests=[];
