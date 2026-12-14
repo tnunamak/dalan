@@ -38,7 +38,7 @@ import { parseWorkerRuns, parseWorkerSession } from './worker-runs.mjs';
 import { boundWorkerPinChecks, workerCheckReadiness } from './worker-check-pin.mjs';
 import { Store, HANDOFF_ACQUISITION_PREFIX, HANDOFF_START_MS, QUESTION_PURPOSES, PROVIDER_REFUSAL, nonterminalOutcome, validateProtocol, loadRedeliveryLimits, resumeNudge, pausedClaimMessage } from './store.mjs';
 import {createArtifactDownloadGuard,protocolArtifactChunk} from './protocol-artifact-commands.mjs';
-import { sendWebhook, validSecret } from './webhooks.mjs';
+import { sendWebhook, validSecret, WEBHOOK_TRANSPORT_UNSUPPORTED } from './webhooks.mjs';
 import { checkAlerts, sanitizeAlertFields, redactNote } from './alerts.mjs';
 import { ownerAttention } from './owner-attention.mjs';
 import { redactOutput, redactSinkText, redactLogEntry, registerSecret } from './redaction.mjs';
@@ -2195,12 +2195,13 @@ async function subscribe(p,principal) {
   const sub=subId(url,principal.subject,principal.worker),challenge=randomBytes(24).toString('base64url');
   try {
     const response=await sendWebhook(url,signingSecret,`msg_verification_${randomUUID()}`,sub,JSON.stringify({type:'verification',challenge}));
+    if(response.status<200||response.status>=300) throw new Error('challenge_failed');
     const received=JSON.parse(response.body).challenge;
     const left=Buffer.from(challenge),right=Buffer.from(received||'');
-    if(response.status<200||response.status>=300||left.length!==right.length||!timingSafeEqual(left,right)) throw new Error('challenge_failed');
+    if(left.length!==right.length||!timingSafeEqual(left,right)) throw new Error('challenge_failed');
   } catch(error) {
     log({kind:'verification_failed',subscription_id:sub,reason:error.message});
-    const e=new Error('CallbackEndpointError'); e.code=-32015; e.data={reason:error.message==='challenge_failed'?'challenge_failed':error.message==='timeout'?'timeout':'callback_error'}; throw e;
+    const e=new Error('CallbackEndpointError'); e.code=-32015; e.data={reason:error.code===WEBHOOK_TRANSPORT_UNSUPPORTED?'unsupported':error.message==='challenge_failed'?'challenge_failed':error.message==='timeout'?'timeout':'callback_error'}; throw e;
   }
   const ttl=Math.min(Number.isFinite(p.ttlMs)?Math.max(60000,p.ttlMs):7*86400000,7*86400000),expires=new Date(Date.now()+ttl).toISOString();
   const connection=principal.builtin
@@ -3377,10 +3378,11 @@ async function drain() {
           }
         }
       } catch(e) {
-        reason=e.message;
+        const unsupported=e.code===WEBHOOK_TRANSPORT_UNSUPPORTED;
+        reason=unsupported?`unsupported: ${e.message}; inbox only`:e.message;
         const subscription=store.db.prepare('SELECT * FROM subscriptions WHERE id=?').get(item.subscription_id);
         const ordinary=['submit','rewake'].includes(item.wake_kind)&&store.ordinaryRewake(subscription,item.request_id);
-        state=ackDurablyRecorded?'delivered':positiveAckObserved||ordinary?'uncertain':'failed';
+        state=ackDurablyRecorded?'delivered':unsupported?'suppressed':positiveAckObserved||ordinary?'uncertain':'failed';
         log({kind:'delivery_error',event_id:item.id,reason});
       }
       store.finishAttempt(item.id,started.attempt_id,state,reason);
