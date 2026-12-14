@@ -4,7 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
-import {spawn} from 'node:child_process';
+import {spawn,spawnSync} from 'node:child_process';
+import {DatabaseSync} from 'node:sqlite';
 import {Store} from '../src/store.mjs';
 import {LEGACY_PROFILE} from '../src/workers.mjs';
 const root=path.resolve(new URL('..',import.meta.url).pathname);
@@ -39,4 +40,66 @@ test('missing profile and omitted repos deny admission and existing queued claim
   if(child&&child.exitCode===null&&child.signalCode===null)await new Promise(resolve=>{child.once('exit',resolve);child.kill('SIGTERM');});
   fs.rmSync(scratch,{recursive:true,force:true});
  }
+});
+
+function probeHome(t,label) {
+  const home=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-profile-'+label+'-'));
+  t.after(()=>fs.rmSync(home,{recursive:true,force:true}));
+  return home;
+}
+function probeCli(home,args,input) {
+  const result=spawnSync(process.execPath,[path.join(root,'bin/dalan.mjs'),...args],{
+    cwd:home,env:{HOME:home,DALAN_HOME:home,PATH:process.env.PATH},
+    input,encoding:'utf8',timeout:10000});
+  assert.ifError(result.error);
+  assert.equal(result.status,1,result.stdout+result.stderr);
+  return result.stderr;
+}
+
+const legacyName=LEGACY_PROFILE.workers.keys().next().value;
+
+test('CLI reports an unconfigured bridge home before creating anything or inventing a worker',t=>{
+  const home=probeHome(t,'fresh');
+  for(const args of [['status'],['status','--json'],['submit','--worker','assistant','--brief','fixture']]) {
+    const error=probeCli(home,args);
+    assert.match(error,/no worker is configured in this bridge home/i);
+    assert.ok(error.includes(home),'diagnostic must identify the selected bridge home');
+    assert.match(error,/dalan service install --worker NAME/u);
+    assert.match(error,/dalan init --worker NAME --public-url URL/u);
+    assert.ok(!error.includes('configured workers: '+legacyName));
+  }
+  assert.match(probeCli(home,['submit','--stdin'],Buffer.from([0xff])),/not valid UTF-8/u,
+    'reject malformed input before diagnosing worker setup');
+  assert.match(probeCli(home,['status','--request','req_fixture_setup_missing','--json']),/no job.+req_fixture_setup_missing/u,
+    'targeted status must keep its receipt diagnostic on an unconfigured home');
+  assert.deepEqual(fs.readdirSync(home),[],'the check may not bootstrap a profile, database or owner receipt');
+  const data=path.join(home,'.local/share/dalan');
+  fs.mkdirSync(data,{recursive:true});
+  fs.closeSync(fs.openSync(path.join(data,'bridge.db'),'w'));
+  assert.match(probeCli(home,['status']),/no worker is configured in this bridge home/i);
+  assert.deepEqual(fs.readdirSync(data),['bridge.db'],'an empty database placeholder is not installed');
+});
+
+test('CLI keeps the legacy worker fallback for genuinely installed and explicitly legacy homes',t=>{
+  for(const kind of ['database','marker','managed']) {
+    const home=probeHome(t,kind), config=path.join(home,'.config/dalan'), data=path.join(home,'.local/share/dalan');
+    if(kind==='database') {
+      fs.mkdirSync(data,{recursive:true});
+      const fixture=new DatabaseSync(path.join(data,'bridge.db'));
+      fixture.exec('PRAGMA user_version=1');fixture.close();
+    } else {
+      fs.mkdirSync(config,{recursive:true});
+      if(kind==='marker')fs.writeFileSync(path.join(config,'legacy-profile'),'legacy\n',{mode:0o600});
+      else fs.writeFileSync(path.join(config,'workers.json'),JSON.stringify({workers:{captain:{connections:[]}}}),{mode:0o600});
+    }
+    const bad=probeCli(home,['submit','--worker','assistant','--brief','fixture']);
+    assert.ok(bad.includes('configured workers: '+(kind==='managed'?'captain':legacyName)),bad);
+    assert.doesNotMatch(bad,/no worker is configured in this bridge home/i);
+    if(kind!=='managed') {
+      const accepted=probeCli(home,['submit','--worker',legacyName,'--stdin'],JSON.stringify(assignment('fixture_existing_legacy',true)));
+      assert.ok(accepted.includes(`repository acme/project is not allowed for worker "${legacyName}"`),
+        'the legacy identity must resolve before the existing fail-closed repository policy');
+      assert.doesNotMatch(accepted,/unknown worker/u);
+    }
+  }
 });
