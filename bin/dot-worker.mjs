@@ -43,7 +43,7 @@ import { formatGetSummary, formatGetEndNote, formatWaitLine } from '../src/get-s
 import { cliCommand } from '../src/cli-name.mjs';
 import { applyPatch, listPatchFiles, materialize, readMaterializeGrant, patchMatchesWorktree, worktreeRoot, resolveUploadedApplyPatch } from '../src/patch-apply.mjs';
 import { terminalSafe, jsonTerminalSafe } from '../src/terminal-safe.mjs';
-import { loadOwnerWorkers, parseWorkers, submitTarget, submitFreshExplicitTarget, updateWorkerRepoPolicy, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT } from '../src/workers.mjs';
+import { hasInstalledDatabase, legacyMarkerPath, loadOwnerWorkers, parseWorkers, submitTarget, submitFreshExplicitTarget, updateWorkerRepoPolicy, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT } from '../src/workers.mjs';
 import { adminSocketPathError, adminSocketPath } from '../src/admin-socket.mjs';
 import { answerThroughJournal, MAX_ANSWER_BYTES } from '../src/answer-journal.mjs';
 import { SESSION_ID, readJsonPrivate, sessionPath } from '../integrations/t3/acp-kit/src/session-store.mjs';
@@ -58,6 +58,21 @@ console.error=(...parts)=>writeStderr(...parts.map(part=>typeof part==='string'?
 let endNote=null;
 const args = process.argv.slice(2), command = args.shift(), json = args.includes('--json');
 const home=os.homedir(), root=defaultPath(home,'.local/share/dot-bridge'), socket=adminSocketPath(root), receipts=path.join(root,'receipts');
+
+function requireWorkerSetup() {
+  const configDir=defaultPath(home,'.config/dot-bridge');
+  const workersFile=readEnv('DALAN_WORKERS_FILE')||path.join(configDir,'workers.json');
+  // Match server startup: a schema-less placeholder is not an existing bridge.
+  // Evaluate this before a local submit receipt or socket request can create state.
+  if(fs.statSync(workersFile,{throwIfNoEntry:false})||
+    readEnv('DALAN_LEGACY_PROFILE')==='1'||fs.existsSync(legacyMarkerPath(configDir))||
+    hasInstalledDatabase(path.join(root,'bridge.db')))return workersFile;
+  throw Object.assign(new Error(`No worker is configured in this bridge home: ${home}`),{
+    local_code:'worker_setup_required',
+    fix:['run dalan service install --worker NAME, or dalan init --worker NAME --public-url URL'],
+  });
+}
+
 function missingProfileWarning(worker,policy) {
   if(policy?.source==='admitted-history')return `worker "${worker}" uses a persisted exact repository list; no identity profile was created`;
   return `worker "${worker}" has no workers.json; repository jobs are denied until an explicit repository allow-list is configured (docs/operations.md#legacy-repository-policy-migration)`;
@@ -589,6 +604,7 @@ async function main() {
     }
     case 'submit': {
       refuseUnknownOptions('submit',{flags:SUBMIT_FLAGS,values:SUBMIT_VALUES});
+      const workersFile=requireWorkerSetup();
       let callerWaiting = args.includes('--caller-waiting');
       if (callerWaiting && args.includes('--background')) throw new Error('--caller-waiting cannot be combined with --background');
       const thread = option('--thread'), requestedDelivery = option('--deliver'), file = option('--file');
@@ -657,7 +673,7 @@ async function main() {
       // Refuse a new local request before creating its durable owner receipt. The server repeats this check from its current
       // workers.json, so a stale CLI profile cannot authorize an assignment.
       if(!dryRun&&!fs.existsSync(receiptPath(id))) {
-        const policy=loadOwnerWorkers(readEnv('DALAN_WORKERS_FILE')||defaultPath(home,'.config/dot-bridge/workers.json'));
+        const policy=loadOwnerWorkers(workersFile);
         // A new explicit worker name may differ in capitals, as on the server; follow-ups and revisions keep exact names.
         const freshExplicit=worker!==null&&worker!==undefined&&!routing&&!revisesGiven&&!followsGiven;
         const targets=routing?.allowed_workers??[(freshExplicit?submitFreshExplicitTarget(policy,worker):submitTarget(policy,worker??undefined))??'dot'],inputs=body.inputs;
@@ -811,6 +827,7 @@ async function main() {
     case 'cancel': { const id=args[0]; if(!id) throw new Error('cancel requires request id'); result=await request('/cancel','POST',{id,reason:option('--reason')},{'x-owner-capability':receipt(id).token}); break; }
     case 'status': {
       refuseUnknownOptions('status',{flags:['--json','--explain'],values:['--request']});
+      requireWorkerSetup();
       if(args.includes('--request')) {
         const id=option('--request');
         if(!positionalRequestId(id)||args.filter(arg=>arg!=='--json').length!==2)
