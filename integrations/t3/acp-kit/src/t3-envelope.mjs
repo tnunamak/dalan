@@ -67,8 +67,10 @@ export function promptText(blocks) {
 }
 
 // T3's delegate_task puts this before the task for every role except general (and none).
-const rolePreamble = /^Act as the (?:implementation|research|review|design|test) sub-agent for this task\.\n\n/;
+const rolePreamble = /^Act as the (implementation|research|review|design|test) sub-agent for this task\.\n\n/;
 export const stripRolePreamble = text => text.replace(rolePreamble, '');
+// The role the delegating agent chose in delegate_task, or null for general and plain prompts.
+export const delegatedRole = input => rolePreamble.exec(stripAgentAttribution(input.replace(/^\s*\n/, '')))?.[1] ?? null;
 // When an agent (not the user) sends the task, T3 first adds one attribution line naming the sending thread.
 // Only a leading copy is removed; the same words later in a brief are the requester's own text.
 const agentAttribution = /^\[T3 Code: the agent in T3 thread "[^"\n]{1,300}" sent this message, not the user\.\][ \t]*\r?\n(?:[ \t]*\r?\n)*/;
