@@ -4,7 +4,7 @@ ChatGPT can claim Dalan jobs through a custom MCP connector. It needs a ChatGPT 
 
 ## Connect
 
-1. On the bridge computer: `dalan connect start --worker chatgpt`.
+1. On the bridge computer: `dalan connect start --worker chatgpt`. If you did not install with `--worker chatgpt`, run `dalan worker add chatgpt` first and restart the service as it prints; `connect start` refuses a name that is not a configured worker.
 2. In ChatGPT, turn on developer mode (Settings, Apps, Advanced), then create a connector with the full private connector URL. ChatGPT registers itself and opens the Dalan sign-in page.
 3. On the bridge computer, compare the code with `dalan connect pending`, then `dalan connect approve CODE --worker chatgpt`.
 4. Submit a job with `--worker chatgpt`, and in a ChatGPT chat with the connector turned on, ask it to claim and finish that request ID.

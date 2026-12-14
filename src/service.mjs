@@ -12,7 +12,7 @@ import { installPlanBindingMatches, installPlanFields, serviceInstallPlanDigest 
 import { adminSocketPath } from './admin-socket.mjs';
 import { redactSinkText } from './redaction.mjs';
 import { initAsFiles, writeAtomic } from './as-files.mjs';
-import { parseWorkers } from './workers.mjs';
+import { parseWorkers, addWorker, validWorkerName } from './workers.mjs';
 import { loadCapacity } from './projects.mjs';
 import { parseArgs } from '../scripts/live-trial/common.mjs';
 import { buildQuery, closeExactRoute, ensureDurableRoute, explainRouteError, describeCandidate, describeDisclosure, gozarHomeFor, isPublished, requireExternalRoute, resolveGozar, resolveRouteWord, observeRetainedRoute, routeFailure, routeNotDispatched } from './gozar-routes.mjs';
@@ -83,7 +83,7 @@ function parseOptions(argv, env) {
     if (argv[i] === '--worker') workers.push(argv[++i]);
     else if (argv[i].startsWith('--worker=')) workers.push(argv[i].slice('--worker='.length));
   }
-  if (workers.some(name => typeof name !== 'string' || !/^[a-z][a-z0-9_-]{0,31}$/.test(name) || ['pool', 'unknown'].includes(name))) {
+  if (!workers.every(validWorkerName)) {
     fail('--worker must be a lowercase name of up to 32 letters, digits, - or _');
   }
   if (new Set(workers).size !== workers.length) fail('--worker names must be unique');
@@ -230,10 +230,13 @@ function profileFor(home, workers) {
     catch (error) { fail(`${file} is not a built-in OAuth worker profile: ${error.message}`); }
     if (!profile.workers.size || profile.legacy) fail(`${file} must contain a built-in OAuth worker profile`);
     const configuredWorkers = [...profile.workers.keys()].sort();
-    if (workers.length && JSON.stringify([...workers].sort()) !== JSON.stringify(configuredWorkers)) {
-      fail(`${file} already exists; omit --worker or pass its exact worker set, and keep its workers and repository grants`);
+    // A reinstall may ADD names (dalan worker add does the same); it never drops one, which would drop its repository grants.
+    const dropped = configuredWorkers.filter(name => workers.length && !workers.includes(name));
+    if (dropped.length) {
+      fail(`${file} already exists with worker${dropped.length === 1 ? '' : 's'} ${dropped.join(', ')}; pass the whole worker set or omit --worker. A reinstall keeps every configured worker and its repository grants (remove one with dalan worker remove)`);
     }
-    return { file, workers: [...profile.workers.keys()], existing: true };
+    const added = workers.filter(name => !configuredWorkers.includes(name));
+    return { file, workers: [...configuredWorkers, ...added].sort(), existing: true, added };
   }
   if (!workers.length) fail(`no ${file}; run dalan service migrate-workers first or pass --worker NAME`);
   const value = { workers: Object.fromEntries(workers.map(name => [name, { repos: [] }])), default_execution: 'none' };
@@ -242,7 +245,7 @@ function profileFor(home, workers) {
 }
 
 const POLICY_HOME_FILES = new Set([
-  'service-migration.json', 'workers.json', 'workers-audit.jsonl', 'workers-audit-checkpoint.sqlite',
+  'service-migration.json', 'workers.json', 'workers.json.bak', 'workers-audit.jsonl', 'workers-audit-checkpoint.sqlite',
   'workers-audit-checkpoint.sqlite-wal', 'workers-audit-checkpoint.sqlite-shm', 'workers-repos.json', 'limits.json',
 ]);
 const WORKSPACE_RUNTIME_DIRS = new Set(['artifacts', 'caches', 'host-receipts', 'mirrors', 'run', 'worktrees']);
@@ -314,6 +317,8 @@ function checkHomeScope(home, configDir, o, workers) {
     if (!installPlanBindingMatches(existing)) fail('the service receipt no longer matches the inspected install plan; refusing to change it');
     const wanted = installReceipt(home, configDir, o, workers);
     for (const field of installPlanFields) {
+      // dalan worker add leaves workers.json ahead of the receipt; the install records the added names.
+      if (field === 'workers' && Array.isArray(existing.workers) && existing.workers.every(name => wanted.workers.includes(name))) continue;
       if (JSON.stringify(existing[field]) !== JSON.stringify(wanted[field])) fail(`${receiptFile} belongs to a different service configuration (${field}); refusing to change it`);
     }
     if (rootEntries.includes('.tmp')) validateWorkspaceRuntime(home);
@@ -377,6 +382,7 @@ function prepareHome(o, profile) {
   const config = defaultPath(o.home, '.config/dot-bridge');
   fs.mkdirSync(config, { recursive: true, mode: 0o700 });
   if (!profile.existing) writePrivate(profile.file, `${JSON.stringify(profile.value, null, 2)}\n`);
+  for (const name of profile.added ?? []) addWorker(profile.file, name);
   initAsFiles(config, { publicUrl: o.origin });
   const envFile = path.join(config, 'env');
   if (!fs.existsSync(envFile)) writePrivate(envFile, `BRIDGE_PATH_SECRET=${randomBytes(32).toString('hex')}\n`);
@@ -426,6 +432,25 @@ function writeUnitPreview(dir, files) {
   } finally {
     fs.rmSync(staging, { recursive: true, force: true });
   }
+}
+
+// Without lingering, systemd stops the user's services at logout and does not start them after a reboot until the user logs in.
+// A failed check is silent: the warning is advice, never a reason to fail the install.
+function lingerWarning(env, spawn) {
+  let user;
+  try { user = env.USER || env.LOGNAME || os.userInfo().username; } catch { return null; }
+  if (!user || !/^[A-Za-z0-9._-]+$/.test(user)) return null;
+  const result = spawn('loginctl', ['show-user', user, '-p', 'Linger'], { encoding: 'utf8', env, timeout: 10000 });
+  if (result?.error || result?.status !== 0 || !/^Linger=no\s*$/m.test(result.stdout ?? '')) return null;
+  return `Linger is off for ${user}, so the bridge stops when you log out and does not start after a reboot until you log in. Fix: loginctl enable-linger ${user}`;
+}
+
+// The one command that makes a running service re-read workers.json; null when this home has no service receipt.
+export function serviceRestartCommand(home, { platform = process.platform, uid = process.getuid?.() } = {}) {
+  let receipt;
+  try { receipt = readReceipt(home); } catch { return null; }
+  if (!receipt?.unit) return null;
+  return platform === 'darwin' ? `launchctl kickstart -k user/${uid}/${launchdLabels(receipt.unit).service}` : `systemctl --user restart ${receipt.unit}.service`;
 }
 
 function runCommand(command, args, { env, spawn = spawnSync, timeout = 30000 } = {}) {
@@ -598,10 +623,12 @@ async function installServiceLocked(o, seams) {
   assertGozarStatePath({ ...env, GOZAR_HOME: previous?.gozar_home ?? pending?.home ?? gozarHome });
   const needsEnrollmentRestart = replaceLegacyUnit || !!previous && (!previous.repo || previous.enrollment_pending === true);
   const spawn = seams.spawn ?? spawnSync;
+  const warnings = [];
   if (!mac) {
     try { runCommand('systemctl', ['--user', 'show-environment'], { env, spawn }); }
     catch (error) { fail(`the user systemd manager is not reachable (${error.message}). Run \`systemctl --user status\` to see why; a login session or \`loginctl enable-linger\` may be needed.`); }
   }
+  if (!mac) { const linger = lingerWarning(env, spawn); if (linger) warnings.push(linger); }
   const routeHome = previous?.gozar_home ?? pending?.home ?? gozarHome;
   const custody = previous?.route_custody ?? routeCustodyPath({ HOME: os.homedir(), ...env }, routeHome);
   const consent = seams.consent ?? (async () => fail('A durable route needs your explicit approval in a terminal.'));
@@ -659,6 +686,13 @@ async function installServiceLocked(o, seams) {
   if (!homeScope.hasReceipt) {
     writeServiceReceipt(receiptFile, `${JSON.stringify({ ...prepared, install_home_sha256: homeBinding, install_plan_sha256: planDigest, repo, node, unit_dir: unitDir, auto_update: autoUpdate, platform, route: o.route ?? saved?.routeName ?? null, gozar_home: routeHome, route_custody: custody, ...(allocated ? { route_handle: allocated } : {}) }, null, 2)}\n`, true);
     requireRecordedPlan = requireRecordedHome = true;
+  }
+  if (homeScope.hasReceipt && JSON.stringify(previous.workers) !== JSON.stringify(prepared.workers)) {
+    // Added workers: record the new set and its plan digest, so the checks below match the inspected plan.
+    if (serviceHomeDirectoryDigest(o.home, configDir) !== homeBinding) changedHome();
+    const row = readReceipt(o.home, receiptFile);
+    if (!row || !matchesStoredServiceHome(row, homeBinding)) changedHome();
+    writeServiceReceipt(receiptFile, `${JSON.stringify({ ...row, workers: prepared.workers, ...(row.install_plan_sha256 !== undefined ? { install_plan_sha256: planDigest } : {}) }, null, 2)}\n`);
   }
   if (!hasCurrent) fs.symlinkSync(repo, current);
   const homeFiles = prepareHome(o, profile);
@@ -724,7 +758,6 @@ async function installServiceLocked(o, seams) {
     writeServiceReceipt(receiptFile, `${JSON.stringify(installed, null, 2)}\n`);
   }
   // The connector is ready. Leftover staging files from an interrupted install are best-effort cleanup.
-  const warnings = [];
   try {
     for (const name of fs.readdirSync(configDir)) {
       if (!/^service-install\.json\.[0-9a-f]{16}\.tmp$/.test(name)) continue;

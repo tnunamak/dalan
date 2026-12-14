@@ -587,5 +587,6 @@
   "node --test scripts/w4-r5-settlement-drain.test.mjs",
   "node --test scripts/w4-r5-clock-watchdog.test.mjs",
   "node --test scripts/w5-finish-intake.test.mjs",
-  "node --test src/sealed-patch-completed.test.mjs"
+  "node --test src/sealed-patch-completed.test.mjs",
+  "node scripts/worker-add-remove-test.mjs"
 ]
