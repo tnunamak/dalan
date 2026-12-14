@@ -1,4 +1,4 @@
-import { readPrivateMaterializedCandidate } from './delegated-results-store.mjs';
+import { readPrivateMaterializedCandidate, settleVerificationWithoutRun } from './delegated-results-store.mjs';
 import { verifyMaterializedCandidate } from './delegated-candidate-verifier.mjs';
 
 // The frozen owner requirements are deliberately not commonly persisted on
@@ -8,7 +8,8 @@ export const readCommittedVerificationRequirements=()=>null;
 const typedReasons=new Set(['host_busy','host_execution_not_admitted','verification_install_unsupported','verification_definition_changed','host_execution_input_mismatch','check_not_allowlisted','host_immutable_snapshot_unavailable','scope_paths_read_isolation_unavailable','host_stop_unverified','host_execution_unavailable','candidate_changed']);
 const inFlightByStore=new WeakMap();
 export function scheduleCommittedVerification(store,{requestId,reportId,readRequirements=readCommittedVerificationRequirements,
-  stillPermitted,readTreeDigest,runCheck,now=()=>new Date().toISOString()}) {
+  stillPermitted,canConsumeReceipts=checkIds=>checkIds.every(checkId=>stillPermitted(checkId)===true),
+  readTreeDigest,runCheck,now=()=>new Date().toISOString()}) {
   const frozen=readRequirements(requestId);
   if(frozen==null) return null;
   const db=store.db;
@@ -23,14 +24,14 @@ export function scheduleCommittedVerification(store,{requestId,reportId,readRequ
     const candidate=privateCandidate();
     if(!candidate||candidate.report_id!==reportId) return null;
     const operationId=reportId+':verification';
-    const opened=db.prepare(`SELECT 1 FROM delegated_result_obligations o
+    const pending=()=>db.prepare(`SELECT 1 FROM delegated_result_obligations o
       JOIN delegated_results dr ON dr.report_id=o.report_id
       JOIN reports r ON r.receipt_id=dr.report_id AND r.request_id=dr.request_id
       JOIN delegated_result_receipts receipts ON receipts.report_id=r.receipt_id
       WHERE o.report_id=? AND o.request_id=? AND o.operation_id=? AND o.kind='verification'
         AND o.state='open' AND r.late=0 AND json_extract(dr.fields,'$.candidate.tree_digest')=?`)
       .get(reportId,requestId,operationId,candidate.tree_digest);
-    if(!opened) return null;
+    if(!pending()) return null;
 
     const absent=new Map();
     // A process crash leaves the open row intact. No failure is invented.
@@ -53,6 +54,22 @@ export function scheduleCommittedVerification(store,{requestId,reportId,readRequ
       const exact=privateCandidate();
       if(!exact||exact.report_id!==reportId||exact.tree_digest!==candidate.tree_digest||
         exact.materialized_path!==candidate.materialized_path) return null;
+      // An earlier selector can lose permission while a later one is awaited.
+      // Recheck current owner authority synchronously inside settlement before
+      // consuming observed exits; a missing observation is not permission.
+      const usedChecks=receipts.filter(receipt=>receipt.exit_code!==null).map(receipt=>receipt.check_id);
+      let authorized=usedChecks.length===0?true:null;
+      if(usedChecks.length) {
+        try {authorized=canConsumeReceipts(usedChecks);} catch { /* unavailable policy fails closed */ }
+      }
+      if(authorized!==true) {
+        // Only settle this exact still-pending obligation. A lawful earlier
+        // commit remains historical, and no new host effect is started.
+        if(!pending()) return null;
+        const reason=authorized===false?'verification_permission_changed':'verification_permission_unavailable';
+        return settleVerificationWithoutRun(db,requestId,reportId,reason,now(),'unresolved')
+          ? {verification:{state:'not_run',reason},receipts:[]} : null;
+      }
       const settled=db.prepare(`UPDATE delegated_result_obligations SET state=?,receipt=?,updated_at=?
         WHERE report_id=? AND request_id=? AND kind='verification' AND operation_id=? AND state='open'`)
         .run(verification.state==='passed'?'done':'failed',JSON.stringify({state:verification.state,reason:verification.reason}),

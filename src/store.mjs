@@ -45,7 +45,7 @@ import {answerProtocolQuestion,cancelProtocolJob} from './protocol-owner-mutatio
 import {defineProtocolRetentionInTransaction,assertProtocolAvailable as checkProtocolAvailable} from './protocol-retention.mjs';
 import {migrateProtocolDelivery} from './protocol-delivery-driver.mjs';
 import {migrateProtocolStopObserver} from './protocol-stop-observer.mjs';
-import { migrateDelegatedResults, guardDelegatedDeliveryStates, recordDelegatedResult, readDelegatedResult } from './delegated-results-store.mjs';
+import { canonicalBusyFinishAttachments, migrateDelegatedResults, guardDelegatedDeliveryStates, recordDelegatedResult, readDelegatedResult, readPrivateBusyFinishReplay } from './delegated-results-store.mjs';
 import { HOST_CHECK_EVIDENCE_SCOPE, isBridgeVerified } from './delegated-result-fields.mjs';
 import { delegatedCandidate, migrateDelegatedReceipts, recordDelegatedReceipts, recordDelegatedUse } from './delegated-receipts-store.mjs';
 import { bindFinishMaterialization, FINISH_MATERIALIZATION } from './delegated-materialized-candidate.mjs';
@@ -551,8 +551,36 @@ export class Store {
         CREATE TABLE IF NOT EXISTS notifications (id TEXT PRIMARY KEY, kind TEXT NOT NULL, request_id TEXT NOT NULL REFERENCES assignments(request_id), subscription_id TEXT, body TEXT, state TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL DEFAULT 0, last_error TEXT, argv TEXT, created_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS messages (message_id TEXT PRIMARY KEY, text TEXT NOT NULL, text_sha256 TEXT NOT NULL, preview TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at TEXT NOT NULL, acknowledged_at TEXT);
         CREATE TABLE IF NOT EXISTS bridge_state (key TEXT PRIMARY KEY,value TEXT NOT NULL) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS workspace_artifact_retirements (
+          artifact_id TEXT NOT NULL, path TEXT NOT NULL, file_identity TEXT NOT NULL,
+          PRIMARY KEY(artifact_id,path,file_identity)
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS workspace_artifact_retirements_path ON workspace_artifact_retirements(path);
+        CREATE TABLE IF NOT EXISTS workspace_upload_retirement_charges (
+          artifact_id TEXT NOT NULL, path TEXT NOT NULL, file_identity TEXT NOT NULL,
+          request_id TEXT NOT NULL, principal TEXT, byte_charge INTEGER NOT NULL CHECK(byte_charge>=0),
+          PRIMARY KEY(artifact_id,path,file_identity),
+          FOREIGN KEY(artifact_id,path,file_identity)
+            REFERENCES workspace_artifact_retirements(artifact_id,path,file_identity) ON DELETE CASCADE
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS workspace_upload_retirement_request ON workspace_upload_retirement_charges(request_id);
+        CREATE INDEX IF NOT EXISTS workspace_upload_retirement_principal ON workspace_upload_retirement_charges(principal);
+        CREATE TABLE IF NOT EXISTS workspace_orphan_retirement_charges (
+          artifact_id TEXT NOT NULL, path TEXT NOT NULL, file_identity TEXT NOT NULL,
+          byte_charge INTEGER NOT NULL CHECK(byte_charge>=0),
+          PRIMARY KEY(artifact_id,path,file_identity),
+          FOREIGN KEY(artifact_id,path,file_identity)
+            REFERENCES workspace_artifact_retirements(artifact_id,path,file_identity) ON DELETE CASCADE
+        ) WITHOUT ROWID;
         CREATE INDEX IF NOT EXISTS notifications_due ON notifications(state,next_at);`);
       this.migrate();
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS workspace_upload_stage_owners (
+          artifact_id TEXT PRIMARY KEY REFERENCES artifacts(id) ON DELETE CASCADE,
+          principal TEXT NOT NULL
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS artifacts_upload_stage_request ON artifacts(request_id)
+          WHERE kind='upload' AND sealed=0;`);
       this.deadlines=new DispatchDeadlines(this.db,{observeSettlements:options.observeDispatchDeadlineSettlements===true});
       this.ensureReadIndexes();
       this.pullQueue=new PullQueue(this);
@@ -567,11 +595,31 @@ export class Store {
   transaction(fn) {
     this.db.exec('BEGIN IMMEDIATE');
     this.afterCommitQueue=[];
+    this.artifactTransactionEnd=[];
     let result;
-    try { result=fn(); this.db.exec('COMMIT'); } catch(error) { this.afterCommitQueue=[]; this.db.exec('ROLLBACK'); throw error; }
+    try { result=fn(); this.db.exec('COMMIT'); } catch(error) {
+      this.afterCommitQueue=[];
+      // A failed COMMIT may already have ended the SQLite transaction. In
+      // that case we can close descriptors, but cannot remove a file safely.
+      this.completeArtifactTransaction(this.db.isTransaction?'rolling_back':'unknown');
+      if(this.db.isTransaction) this.db.exec('ROLLBACK');
+      throw error;
+    }
+    this.completeArtifactTransaction('committed');
     const queue=this.afterCommitQueue; this.afterCommitQueue=[];
     for(const effect of queue) { try { effect(); } catch(error) { this.afterCommitFailed?.(error); } }
     return result;
+  }
+  onArtifactTransactionEnd(effect) {
+    if(!this.db.isTransaction||!Array.isArray(this.artifactTransactionEnd)||typeof effect!=='function')
+      throw new Error('artifact cleanup requires a Store-owned transaction');
+    this.artifactTransactionEnd.push(effect);
+  }
+  completeArtifactTransaction(state) {
+    const callbacks=this.artifactTransactionEnd; this.artifactTransactionEnd=null;
+    for(const effect of callbacks.reverse()) {
+      try { effect(state); } catch { /* Do not obscure the result; leave uncertain bytes for the fenced sweep. */ }
+    }
   }
   // Runs `effect` once the open transaction commits (never on rollback); at once when none is open. For in-memory state that must not outlive a rolled-back write.
   afterCommit(effect) { if(this.db.isTransaction) this.afterCommitQueue.push(effect); else effect(); }
@@ -4929,7 +4977,16 @@ export class Store {
       lease_expires_at:this.leaseExpiresAt(c),expired:this.leaseExpired(c),priority:c.priority,uncertain_deliveries:this.uncertainDeliveries(c.request_id)}));
   }
   // Uploads are rebound to each new claim_id. Bridge-written check output and patches keep the claim_id they ran under and stay citable.
-  assertSealedArtifacts(id,claimId,artifactIds) { for(const artifactId of artifactIds) if(!this.db.prepare("SELECT 1 FROM artifacts WHERE COALESCE(client_artifact_id,id)=? AND request_id=? AND (claim_id=? OR kind<>'upload') AND sealed=1").get(artifactId,id,claimId)) throw new Error('invalid sealed artifact'); }
+  assertSealedArtifacts(id,claimId,artifactIds) {
+    const ids=[...new Set(artifactIds)];
+    if(!ids.length)return [];
+    const read=this.db.prepare("SELECT * FROM artifacts WHERE COALESCE(client_artifact_id,id)=? AND request_id=? AND (claim_id=? OR kind<>'upload') AND sealed=1");
+    return ids.map(artifactId=>{
+      const row=read.get(artifactId,id,claimId);
+      if(!row)throw new Error('invalid sealed artifact');
+      return row;
+    });
+  }
   // A worker mutation is refused at the lease deadline (now >= leaseExpiresAt) without refreshing the lease and without writing anything.
   // The sweep (sweepStaleLeases) or a takeover is what moves the claim to abandoned; until then the row stays active but cannot act.
   // A claim_id that an earlier epoch of this assignment held (rotation, takeover, reclaim) is superseded, not unknown. Only its own worker and subject learn that.
@@ -5107,7 +5164,7 @@ export class Store {
   static resultAuthority(late) { return {result_authority:!late,status:late?'cancelled':'finished',terminal:true}; }
   static clipBytes(text,max) { const buf=Buffer.from(text); if(buf.length<=max) return text; let end=max; while(end>0&&(buf[end]&0xC0)===0x80) end--; return buf.subarray(0,end).toString(); }
   static lateEvidenceLimits={summary:4096,result:64*1024};
-  finish(id,claimId,outcome,summary,result,subject='local-principal',evidence=null,worker='dot',ctx=null,captureEvidence=null,connectionId=null) {
+  finish(id,claimId,outcome,summary,result,subject='local-principal',evidence=null,worker='dot',ctx=null,captureEvidence=null,connectionId=null,replayArtifactIds=[]) {
     // The same deadline that closes keep also closes result authority, even before the sweep runs.
     this.applyFacadeWithdrawal(id);
     const protocol=this.isProtocolJob(id)&&this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id)?.status!=='cancelled';
@@ -5115,7 +5172,7 @@ export class Store {
     // Preserve the worker's text; only the explicit runtime cause changes classification.
     if (!protocol && outcome==='blocked' && reportedRefusalKind(summary,result)) outcome=PROVIDER_REFUSAL;
     const rollback=[];
-    const writeReport=capture=>this.finishOnce(id,claimId,outcome,summary,result,subject,evidence,worker,capture,connectionId);
+    const writeReport=capture=>this.finishOnce(id,claimId,outcome,summary,result,subject,evidence,worker,capture,connectionId,replayArtifactIds);
     let done;
     try {
       if(protocol) return finishProtocol(this,id,claimId,outcome,summary,result,subject,evidence,worker,ctx,captureEvidence,connectionId);
@@ -5175,14 +5232,25 @@ export class Store {
     // Preserve submitted text as an exact replay binding; the stored result remains untouched.
     return {outcome:'failed',summary:`every apply_patch was rejected; last: ${attempts.last_rejection||'patch refused'}\n${summary}`};
   }
-  finishOnce(id,claimId,outcome,summary,result,subject,evidence,worker,captureEvidence=null,connectionId=null) {
+  finishOnce(id,claimId,outcome,summary,result,subject,evidence,worker,captureEvidence=null,connectionId=null,replayArtifactIds=[]) {
     const claim=this.assertFinishClaim(id,claimId,subject,worker);
     this.assertMutationConnection(id,claim,connectionId);
     assertOrdinaryLocalAttachmentBoundary(this.db,id);
     const submittedOutcome=outcome;
     ({outcome,summary}=this.finishPatchOutcome(id,claimId,outcome,summary));
     const old=this.db.prepare('SELECT * FROM reports WHERE request_id=?').get(id);
-    if(old) { if(old.outcome!==outcome||old.summary!==summary||old.result!==result) throw new Error('contradictory report: this request already has a different stored report, which is kept; do not call finish again with other text. Call list_pending for your next job.'); const completionWarning=old.workspace_evidence?JSON.parse(old.workspace_evidence)?.implementation_completion_warning:null; return {...(completionWarning?{completion_warning:completionWarning}:{}),receipt_id:old.receipt_id,request_id:id,duplicate:true,late:!!old.late,...Store.resultAuthority(!!old.late)}; }
+    if(old) {
+      const replay=readPrivateBusyFinishReplay(this.db,id,old.receipt_id);
+      if(replay!==undefined) {
+        const attachmentSet=canonicalBusyFinishAttachments(replayArtifactIds);
+        if(replay?.version!==1||attachmentSet===null||old.outcome!==submittedOutcome||
+          old.result!==result||replay.attachment_set!==attachmentSet) {
+          throw new Error(JSON.stringify({error:'already_accepted',message:'This finish already has a different stored result or attachment set.',
+            request_id:id,receipt_id:old.receipt_id}));
+        }
+      } else if(old.outcome!==outcome||old.summary!==summary||old.result!==result) throw new Error('contradictory report: this request already has a different stored report, which is kept; do not call finish again with other text. Call list_pending for your next job.');
+      const completionWarning=old.workspace_evidence?JSON.parse(old.workspace_evidence)?.implementation_completion_warning:null; return {...(completionWarning?{completion_warning:completionWarning}:{}),receipt_id:old.receipt_id,request_id:id,duplicate:true,late:!!old.late,...Store.resultAuthority(!!old.late)};
+    }
     checkFinishResult(result,summary,{allowExplicitEmpty:outcome!=='completed'});
     const a=this.db.prepare('SELECT status,cancelled_reason,json_extract(payload,\'$.execution_scope\') execution_scope FROM assignments WHERE request_id=?').get(id);
     if(a.status==='cancelled') {

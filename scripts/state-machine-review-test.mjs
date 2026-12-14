@@ -12,6 +12,7 @@ import { generateKeyPairSync, sign } from 'node:crypto';
 import { Store } from '../src/store.mjs';
 import { createT3Destination } from '../src/destinations/t3.mjs';
 import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
+import { workspaceRoot } from '../src/paths.mjs';
 import { skipCheck } from '../src/test-support/skipped-check.mjs';
 import { prepublicSkip, readPrepublicFixture } from '../src/test-support/prepublic-fixtures.mjs';
 
@@ -134,7 +135,9 @@ test('C2: artifact-bearing MCP finish retry survives real retention cleanup',asy
   fs.writeFileSync(path.join(home,'.config/dot-bridge/oauth.env'),`OAUTH_ISSUER=${issuer}\nOAUTH_AUDIENCE=${audience}\nOAUTH_JWKS_URI=http://127.0.0.1:${jwks.address().port}/jwks\nOAUTH_ALLOWED_SUBJECTS=dot\n`,{mode:0o600});
   const data=path.join(home,'.local/share/dot-bridge');fs.mkdirSync(data,{recursive:true});
   const store=new Store(path.join(data,'bridge.db'),{now:()=>Date.now()-15*86400000});t.after(()=>store.db.close());
-  const id='req_artifact_retry',artifact='art_fixture',file=path.join(home,'retained-upload');
+  const id='req_artifact_retry',artifact='art_fixture_retention';
+  const dir=path.join(workspaceRoot(home,env),'artifacts'),file=path.join(dir,artifact);
+  fs.mkdirSync(dir,{recursive:true,mode:0o700});
   store.submit(payload(id),{mode:'none'},null,'owner');const claim=store.claim(id,'holder','dot');
   fs.writeFileSync(file,'test');
   store.db.prepare("INSERT INTO artifacts(id,request_id,claim_id,kind,path,size,sealed,created_at,retention_until) VALUES(?,?,?,'upload',?,4,1,?,?)").run(artifact,id,claim.claim_id,file,store.stamp(),new Date(Date.now()-86400000).toISOString());
@@ -153,7 +156,9 @@ test('C2: artifact-bearing MCP finish retry survives real retention cleanup',asy
   await new Promise((resolve,reject)=>{
     const timer=setTimeout(()=>{clearInterval(tick);reject(new Error('artifact retention cleanup timed out'));},10000);
     const tick=setInterval(()=>{
-      if(!store.db.prepare('SELECT 1 FROM artifacts WHERE id=?').get(artifact)){clearTimeout(timer);clearInterval(tick);resolve();}
+      if(!store.db.prepare('SELECT 1 FROM artifacts WHERE id=?').get(artifact)&&!fs.existsSync(file)){
+        clearTimeout(timer);clearInterval(tick);resolve();
+      }
     },25);
   });
   assert.equal(fs.existsSync(file),false,'real retention left the artifact file behind');

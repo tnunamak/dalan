@@ -1,6 +1,21 @@
 import { deriveResultFields, explainUnrunVerification } from './delegated-result-fields.mjs';
 import { readFrozenRequirements } from './delegated-frozen-requirements.mjs';
 
+export const BUSY_FINISH_REPLAY=Symbol('busy finish replay');
+
+// This legacy envelope declares an unordered set of artifact IDs. The
+// finalized patch digest is already bound in delegated receipts.
+export function canonicalBusyFinishAttachments(ids) {
+  return Array.isArray(ids)&&ids.every(id=>typeof id==='string'&&id.length>0)
+    ? JSON.stringify([...new Set(ids)].sort()) : null;
+}
+
+export function readPrivateBusyFinishReplay(db,requestId,reportId) {
+  const row=db.prepare(`SELECT json_extract(fields,'$._busy_finish_replay') replay
+    FROM delegated_results WHERE request_id=? AND report_id=?`).get(requestId,reportId);
+  return row?.replay==null?undefined:JSON.parse(row.replay);
+}
+
 export function migrateDelegatedResults(db) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS delegated_results (
@@ -113,6 +128,9 @@ export function recordDelegatedResult(db,{requestId,receipt,notificationId,at,ou
   if(implementation) fields.verification=explainUnrunVerification(fields.verification,
     bridgeVerificationFacts(db,requestId,receipt,candidateDigest??evidence?.diff_sha256));
   const frozen=readFrozenRequirements(db,requestId);
+  const attachmentSet=evidence?.[BUSY_FINISH_REPLAY];
+  if(!frozen&&outcome==='completed'&&sealedCandidate&&typeof attachmentSet==='string')
+    fields._busy_finish_replay={version:1,attachment_set:attachmentSet};
   if(frozen) fields.verification={...fields.verification,state:'not_run',reason:'verification_pending'};
   db.prepare('INSERT INTO delegated_results(report_id,request_id,fields) VALUES(?,?,?)').run(receipt,requestId,JSON.stringify(fields));
   const insert=db.prepare(`INSERT INTO delegated_result_obligations
@@ -124,6 +142,23 @@ export function recordDelegatedResult(db,{requestId,receipt,notificationId,at,ou
   if(fields.landing.state!=='not_requested') insert.run(receipt,requestId,'landing','done',
     receipt+':landing',JSON.stringify(fields.landing),at,at);
   insert.run(receipt,requestId,'delivery','open',notificationId,null,at,at);
+}
+
+// Intake may ignore the busy verifier only on a confirmed no-start for this
+// exact claim and diff. A completed check in another job is irrelevant; any
+// unfenced prior check in this request still holds the existing lane.
+export function canAcceptBusyFinish(db,{requestId,claimId,checkRunId,diffSha}) {
+  if(!db.isTransaction||!checkRunId||!/^[a-f0-9]{64}$/.test(diffSha??'')) return false;
+  return !!db.prepare(`SELECT 1 FROM check_jobs j
+    WHERE j.id=? AND j.request_id=? AND j.claim_id=? AND j.diff_sha256=?
+      AND j.status='busy' AND j.error='check_busy' AND j.stop_verified=1
+      AND json_extract(j.delegated_finish_facts,'$.host_invoked')=0
+      AND json_extract(j.stop_evidence,'$.host.verified')=1
+      AND json_extract(j.stop_evidence,'$.host.reason') IN ('host_supervisor_not_started','durable_host_admission_sealed')
+      AND NOT EXISTS(SELECT 1 FROM check_runs WHERE id=j.id)
+      AND NOT EXISTS(SELECT 1 FROM check_jobs prior WHERE prior.request_id=j.request_id
+        AND (prior.status='running' OR prior.stop_verified IS NOT 1))
+    LIMIT 1`).get(checkRunId,requestId,claimId,diffSha);
 }
 
 export function settleVerificationWithoutRun(db,requestId,reportId,reason,at,disposition='failed') {
@@ -144,6 +179,7 @@ export function readDelegatedResult(db,receipt) {
   const row=db.prepare('SELECT fields FROM delegated_results WHERE report_id=?').get(receipt);
   if(!row) return null;
   const fields=JSON.parse(row.fields);
+  delete fields._busy_finish_replay;
   const obligations=db.prepare(`SELECT kind,state,operation_id,receipt,created_at,updated_at
     FROM delegated_result_obligations WHERE report_id=? ORDER BY kind`).all(receipt)
     // Old stores wrote no-op rows; do not expose them as success or refusal.
