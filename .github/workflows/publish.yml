@@ -45,8 +45,10 @@ jobs:
             echo "Tag $GITHUB_REF_NAME does not match package.json version ($expected)." >&2
             exit 1
           fi
-      # A release is cut only from a commit whose full Tests run on main passed.
-      # Wait for that run if it is still going; any other conclusion stops the release.
+      # A release is cut only from a commit with a passing full Tests run of that exact
+      # commit, from main or from the tag push. A main run skipped for a newer merge
+      # ends cancelled and is ignored; the tag push always starts its own run. Wait
+      # while a run is still going; a failed run stops the release.
       - name: Tagged commit passed Tests on main
         if: github.ref_type == 'tag'
         env:
@@ -55,7 +57,7 @@ jobs:
           git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "Tag $GITHUB_REF_NAME is not on main." >&2; exit 1; }
           for i in $(seq 1 90); do
             conclusion=$(gh run list -R "$GITHUB_REPOSITORY" --workflow test.yml --commit "$GITHUB_SHA" --event push --json status,conclusion \
-              --jq 'map(select(.status=="completed")) | (map(select(.conclusion=="success")) | length > 0) as $ok | if $ok then "success" elif length > 0 then .[0].conclusion else "" end')
+              --jq 'map(select(.status=="completed" and .conclusion!="cancelled")) | (map(select(.conclusion=="success")) | length > 0) as $ok | if $ok then "success" elif length > 0 then .[0].conclusion else "" end')
             if [ "$conclusion" = "success" ]; then echo "Tests passed on $GITHUB_SHA."; exit 0; fi
             if [ -n "$conclusion" ]; then echo "Tests on $GITHUB_SHA ended $conclusion; no release." >&2; exit 1; fi
             sleep 30
