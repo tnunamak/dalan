@@ -1,4 +1,5 @@
 import { createNoneDestination } from './none.mjs';
+import { refusalText } from '../requester-advice.mjs';
 
 const t3ThreadIdPattern = /^[A-Za-z0-9._:%-]+$/;
 export const maxT3ThreadIdLength = 1024;
@@ -112,7 +113,10 @@ export function parseDelivery(value) {
     if(parsed) return parsed;
   }
   const forms=[...destinations].map(([name,adapter])=>adapter.form??`${name}:<address>`);
-  throw new Error(`invalid delivery; expected ${forms.join(' or ')}`);
+  const expected=`invalid delivery; expected ${forms.join(' or ')}`;
+  // A mode no adapter registered is not a recipient the owner selected; it never reaches a sender.
+  const mode=typeof value==='string'?split(value)[0]:value?.mode;
+  throw new Error(destinations.has(mode)?expected:refusalText('recipient_not_registered',expected+'.'));
 }
 
 export const destinationName=delivery=>{

@@ -663,5 +663,6 @@
   "node --test scripts/consumer-named-test.mjs",
   "node scripts/checkpoint-second-run-test.mjs",
   "node --test scripts/w6a-requester-end-fences.test.mjs",
-  "node scripts/service-trust-test.mjs"
+  "node scripts/service-trust-test.mjs",
+  "node --test scripts/recipient-admission-test.mjs"
 ]

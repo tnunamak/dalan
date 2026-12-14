@@ -44,6 +44,7 @@ import { boundWorkerPinChecks, workerCheckReadiness } from './worker-check-pin.m
 import { Store, HANDOFF_ACQUISITION_PREFIX, HANDOFF_START_MS, QUESTION_PURPOSES, PROVIDER_REFUSAL, nonterminalOutcome, validateProtocol, loadRedeliveryLimits, resumeNudge, pausedClaimMessage } from './store.mjs';
 import {createArtifactDownloadGuard,protocolArtifactChunk} from './protocol-artifact-commands.mjs';
 import { sendWebhook, validSecret, WEBHOOK_TRANSPORT_UNSUPPORTED, webhookFailureState, httpsIpLiteral, HTTPS_IP_LITERAL_REASON } from './webhooks.mjs';
+import { workerWakeBodyRefusal } from './webhook-events.mjs';
 import { checkAlerts, sanitizeAlertFields, redactNote } from './alerts.mjs';
 import { ownerAttention } from './owner-attention.mjs';
 import { redactOutput, redactSinkText, redactLogEntry, registerSecret } from './redaction.mjs';
@@ -2259,7 +2260,9 @@ async function subscribe(p,principal) {
   if (!validSecret(signingSecret)) throw new Error('invalid signing secret');
   const sub=subId(url,principal.subject,principal.worker),challenge=randomBytes(24).toString('base64url');
   try {
-    const response=await sendWebhook(url,signingSecret,`msg_verification_${randomUUID()}`,sub,JSON.stringify({type:'verification',challenge}));
+    const verification=JSON.stringify({type:'verification',challenge}),refused=workerWakeBodyRefusal(verification);
+    if(refused) throw new Error(refused);
+    const response=await sendWebhook(url,signingSecret,`msg_verification_${randomUUID()}`,sub,verification);
     if(response.status<200||response.status>=300) throw new Error('challenge_failed');
     const received=JSON.parse(response.body).challenge;
     const left=Buffer.from(challenge),right=Buffer.from(received||'');
@@ -3529,6 +3532,7 @@ async function drain() {
             void trackRestartEffect(()=>ownerNotices.alert('Dalan attention',`A webhook subscription for ${sub.worker} points at an IP address over https, which cannot be checked against a name, so its notices are no longer sent. Re-subscribe with a hostname.`,`webhook-ip-literal:${sub.id}`))
               .catch(error=>log({kind:'webhook_notice_error',subscription_id:sub.id,reason:redactNote(error.message)}));
           }
+          else if(workerWakeBodyRefusal(item.body)) { state='suppressed'; reason=workerWakeBodyRefusal(item.body); }
           else {
             const binding=`webhook\0${sub.id}\0${sub.url}\0${sub.worker}\0${sub.principal}\0${readEnv('DALAN_ENVIRONMENT_ID')??os.hostname()}`;
             const ack=ackLedger.key(item.id,item.body,binding);

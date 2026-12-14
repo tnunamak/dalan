@@ -71,7 +71,8 @@ function deliveryColumns(value) {
   const delivery=typeof value==='string'?{mode:'t3',threadId:value}:value;
   const mode=delivery?.mode, version=destinationVersion(mode);
   const address=mode==='none'?null:mode==='t3'?delivery?.threadId:delivery?.address;
-  if(!version || mode!=='none'&&(typeof address!=='string'||!address)) throw new Error('invalid delivery');
+  if(!version) throw new Error(refusalText('recipient_not_registered','invalid delivery.'));
+  if(mode!=='none'&&(typeof address!=='string'||!address)) throw new Error('invalid delivery');
   // A bare string is the legacy overload: it still stores and routes as t3:<value>, but, like the schema 73 backfill,
   // its tuple stays unknown unless the value is a valid T3 thread id. So the tuple never names a bad thread.
   const known=typeof value!=='string'||validT3ThreadId(value);

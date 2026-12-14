@@ -64,6 +64,7 @@ const facts = new Map(Object.entries({
   relationship_ended:['admission','The relationship for this worker has ended.','Run `dalan relationships` to see it; `dalan worker allow` or `dalan connect start --worker NAME` restores it.'],
   capability_not_enabled:['runner','Workspace tools are not enabled for this worker.','Set DALAN_ENABLE_WORKSPACE=1 in the bridge service environment and give this worker the workspace grant (`dalan init --enable-workspace` when creating its profile), then restart the bridge.'],
   sensitive_policy_unavailable:['runner','The owner\'s sensitive-path policy file is missing, unreadable or not mode 0600.','Restore a valid ~/.config/dot-bridge/submission-policy.json and run `chmod 600 ~/.config/dot-bridge/submission-policy.json`.'],
+  recipient_not_registered:['admission','That destination is not a registered recipient; job content goes only to the none, t3 or resume destinations the owner registered.','Submit with delivery none, t3:<thread-id> or resume:<harness>:<session-id>, or have the owner register the recipient first.'],
   rate_limited:['runner','Too many calls in the last minute.','Wait for the stated retry_after seconds, then call again.'],
   systemd_unavailable:['runner','Host tools need Linux with a systemd user manager.','Run the bridge on Linux with `systemctl --user` working; on macOS and Windows host tools are not supported on this platform.'],
 }));
