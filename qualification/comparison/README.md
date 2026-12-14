@@ -45,3 +45,7 @@ The verdict is `progress_supported` only when all of these hold; otherwise `clai
 - blocks lacking a known result in any arm do not exceed `max_attrition_blocks` (`attrition_exceeded`).
 
 A cohort that cannot separate arms or correlated failures leaves the claim open.
+
+## Release notes
+
+A release note that claims capacity or usefulness improved (`scripts/lib/release-capacity-claims.mjs`, run by `scripts/check-release-route-claims.mjs` in `scripts/publish-dalan.sh`) is refused unless its own list item or paragraph cites a result file under `qualification/comparison/`, for example `qualification/comparison/result.json`, the file `comparison-analyze.mjs --out` writes. The result must have `verdict` `progress_supported` and a `manifest_digest` equal to the canonical digest of `qualification/comparison/manifest.json`. Any other verdict, a missing manifest, a stale digest, or a citation that is missing, not JSON, or outside the directory is refused, and the message says why. Starts, occupancy and utilization are diagnostics and never support a claim.

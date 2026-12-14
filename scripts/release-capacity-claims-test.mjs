@@ -7,15 +7,18 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { canonicalDigest } from './comparison-freeze.mjs';
 import { capacityClaimViolations, claimRefusal, diagnosticRefusal } from './lib/release-capacity-claims.mjs';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const root = fs.mkdtempSync(path.join(process.env.TMPDIR ?? path.join(os.homedir(), '.tmp'), 'capacity-claims-'));
+const dir = path.join(root, 'qualification/comparison');
 const record = (name, body) => {
-  fs.mkdirSync(path.join(root, 'docs/comparisons'), { recursive: true });
-  fs.writeFileSync(path.join(root, 'docs/comparisons', name), typeof body === 'string' ? body : JSON.stringify(body));
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, name), typeof body === 'string' ? body : JSON.stringify(body));
 };
-const good = { task_ids: ['t-01', 't-02'], arms: ['candidate', 'current', 'local-bounded'], acceptance_oracle: 'independent reviewer accepts the patch', outcome: { favorable_discordant_blocks: 6, p: 0.03 } };
+const manifest = { sample_size: 6, note: 'frozen design' };
+const good = { verdict: 'progress_supported', manifest_digest: canonicalDigest(manifest), failed_conditions: [] };
 const check = text => capacityClaimViolations(text, { root });
 const refusedWith = (text, message) => {
   const found = check(text);
@@ -24,6 +27,7 @@ const refusedWith = (text, message) => {
 };
 
 try {
+  record('manifest.json', manifest);
   record('pacing.json', good);
 
   // 1. A claiming note is refused, whatever the wording.
@@ -36,36 +40,45 @@ try {
     '- Capacity improved for both hosted workers.',
     '- Runs jobs faster.',
   ]) refusedWith(claim, claimRefusal);
-  assert.equal(claimRefusal, 'v3:201: a capacity or usefulness claim needs a recorded preregistered comparison under docs/comparisons/');
+  assert.equal(claimRefusal, 'v3:201: a capacity or usefulness claim needs a passed comparison under qualification/comparison/');
 
   // 2. The same notes with a cited, complete comparison are accepted.
   for (const claim of [
-    '- Dalan finishes more jobs per hour (docs/comparisons/pacing.json).',
-    '- Throughput is up 20% on busy days; see `docs/comparisons/pacing.json`.',
-    '- Workers return more useful results, per docs/comparisons/pacing.json.',
+    '- Dalan finishes more jobs per hour (qualification/comparison/pacing.json).',
+    '- Throughput is up 20% on busy days; see `qualification/comparison/pacing.json`.',
+    '- Workers return more useful results, per qualification/comparison/pacing.json.',
   ]) assert.deepEqual(check(claim), [], claim);
 
   // 3. A citation that is missing, incomplete or outside the directory does not count.
-  refusedWith('- Dalan finishes more jobs (docs/comparisons/absent.json).', claimRefusal);
-  record('no-oracle.json', { ...good, acceptance_oracle: '' });
-  record('one-arm.json', { ...good, arms: ['candidate'] });
-  record('no-tasks.json', { ...good, task_ids: [] });
-  record('no-outcome.json', { ...good, outcome: {} });
-  record('notes.md', '# a prose file is not a record');
+  refusedWith('- Dalan finishes more jobs (qualification/comparison/absent.json).', claimRefusal);
+  record('claim-open.json', { ...good, verdict: 'claim_open', failed_conditions: ['too_few_favorable_blocks'] });
+  record('stale.json', { ...good, manifest_digest: 'f'.repeat(64) });
+  record('no-digest.json', { verdict: 'progress_supported' });
+  record('notes.md', '# a prose file is not a result');
   record('broken.json', '{ not json');
-  for (const name of ['no-oracle.json', 'one-arm.json', 'no-tasks.json', 'no-outcome.json', 'notes.md', 'broken.json'])
-    refusedWith(`- Dalan finishes more jobs (docs/comparisons/${name}).`, claimRefusal);
-  refusedWith('- Dalan finishes more jobs (docs/comparisons/../../package.json).', claimRefusal);
+  for (const name of ['claim-open.json', 'stale.json', 'no-digest.json', 'notes.md', 'broken.json'])
+    refusedWith(`- Dalan finishes more jobs (qualification/comparison/${name}).`, claimRefusal);
+  const why = name => check(`- Dalan finishes more jobs (qualification/comparison/${name}).`)[0].message;
+  assert.match(why('claim-open.json'), /verdict "claim_open", not progress_supported/);
+  assert.match(why('stale.json'), /manifest_digest that does not match/);
+  assert.match(why('absent.json'), /cannot be read as JSON/);
+  assert.match(why('broken.json'), /cannot be read as JSON/);
+  assert.match(why('notes.md'), /not a \.json file/);
+  // Without a frozen manifest no result can pass.
+  fs.renameSync(path.join(dir, 'manifest.json'), path.join(dir, 'manifest.off'));
+  assert.match(why('pacing.json'), /manifest\.json is missing/);
+  fs.renameSync(path.join(dir, 'manifest.off'), path.join(dir, 'manifest.json'));
+  refusedWith('- Dalan finishes more jobs (qualification/comparison/../../package.json).', claimRefusal);
   // One citation covers only the list item that holds it.
-  refusedWith('- Dalan finishes more jobs (docs/comparisons/pacing.json).\n- Results come back faster.', claimRefusal);
-  assert.equal(check('- Dalan finishes more jobs (docs/comparisons/pacing.json).\n- Results come back faster.')[0].line, 2);
+  refusedWith('- Dalan finishes more jobs (qualification/comparison/pacing.json).\n- Results come back faster.', claimRefusal);
+  assert.equal(check('- Dalan finishes more jobs (qualification/comparison/pacing.json).\n- Results come back faster.')[0].line, 2);
 
   // 4. Utilization, occupancy and starts: accepted only labelled as diagnostics, and never as an improvement.
   assert.deepEqual(check('- Utilization is reported as a diagnostic only.'), []);
   assert.deepEqual(check('- Lane occupancy and start counts are diagnostics; they are not evidence of progress.'), []);
   refusedWith('- Lane utilization was 62% this week.', diagnosticRefusal);
   refusedWith('- Utilization rose 12% (diagnostic).', claimRefusal);
-  refusedWith('- Better utilization (docs/comparisons/pacing.json).', claimRefusal);
+  refusedWith('- Better utilization (qualification/comparison/pacing.json).', claimRefusal);
   refusedWith('- Starts doubled.', claimRefusal);
 
   // 5. Denials and unrelated wording are not claims.
@@ -79,7 +92,7 @@ try {
   fs.writeFileSync(claiming, 'Dalan finishes more jobs per hour.\n');
   const run = spawnSync(process.execPath, [...gate, claiming], { cwd: repo, encoding: 'utf8' });
   assert.equal(run.status, 1);
-  assert.match(run.stderr, /v3:201: a capacity or usefulness claim needs a recorded preregistered comparison under docs\/comparisons\//);
+  assert.match(run.stderr, /v3:201: a capacity or usefulness claim needs a passed comparison under qualification\/comparison\//);
   fs.writeFileSync(claiming, 'Utilization is reported as a diagnostic only.\n');
   assert.equal(spawnSync(process.execPath, [...gate, claiming], { cwd: repo, encoding: 'utf8' }).status, 0);
   assert.match(fs.readFileSync(path.join(repo, 'scripts/publish-dalan.sh'), 'utf8'), /^node scripts\/check-release-route-claims\.mjs$/m);

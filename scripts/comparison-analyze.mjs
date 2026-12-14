@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Analyze outcomes against a frozen comparison manifest. Prints a JSON report; exit 0 for either verdict.
 // usage: comparison-analyze.mjs MANIFEST OUTCOMES [--digest SHA256] [--out result.json]
-// --out writes {manifest_digest, verdict, failed_conditions}, which scripts/check-release-progress-claims.mjs reads.
+// --out writes {manifest_digest, verdict, failed_conditions}, which scripts/lib/release-capacity-claims.mjs reads when release notes cite it.
 // OUTCOMES: {"outcomes":[...rows], "safety":{...counts}, "diagnostics":{...optional}}
 import fs from 'node:fs';
 import {pathToFileURL} from 'node:url';

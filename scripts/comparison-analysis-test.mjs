@@ -7,7 +7,6 @@ import path from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {manifestProblems, canonicalDigest} from './comparison-freeze.mjs';
 import {analyze, signTestP} from './comparison-analyze.mjs';
-import {check as checkClaims} from './check-release-progress-claims.mjs';
 
 const ORDERS = [['candidate', 'current', 'simple_local'], ['current', 'simple_local', 'candidate'], ['simple_local', 'candidate', 'current']];
 const SHAPES = ['background', 'urgent_dependency', 'continuing_clarification', 'intermittent_worker', 'restarted_requester', 'background'];
@@ -141,25 +140,5 @@ r = analyze(m, attr);
 assert.equal(r.attrition.blocks, 2);
 assert(r.failed_conditions.includes('attrition_exceeded'));
 assert.equal(analyze(manifest(6, {max_attrition_blocks: 2}), attr).failed_conditions.includes('attrition_exceeded'), false);
-
-// Release claims: usefulness or capacity wording needs a matching progress_supported result.
-function release(notes, result, manifestOverride = m) {
-  const root = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'claims-'));
-  fs.mkdirSync(path.join(root, 'qualification/comparison'), {recursive: true});
-  fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({version: '1.2.3'}));
-  fs.writeFileSync(path.join(root, 'CHANGELOG.md'), `# Changelog\n\n## 1.2.3\n\n${notes}\n\n## 1.2.2\n\n- Dalan is faster than before.\n`);
-  fs.writeFileSync(path.join(root, 'qualification/comparison/manifest.json'), JSON.stringify(manifestOverride));
-  if (result) fs.writeFileSync(path.join(root, 'qualification/comparison/result.json'), JSON.stringify(result));
-  try { return checkClaims(root); } finally { fs.rmSync(root, {recursive: true}); }
-}
-const claim = '- Delegated work is faster than doing it by hand.';
-const good = {verdict: 'progress_supported', manifest_digest: canonicalDigest(m)};
-assert.equal(release(claim, null).ok, false, 'claim without a result fails');
-assert.equal(release(claim, good).ok, true, 'claim with matching supported result passes');
-assert.equal(release(claim, {...good, manifest_digest: 'f'.repeat(64)}).ok, false, 'digest mismatch fails');
-assert.equal(release(claim, {...good, verdict: 'claim_open'}).ok, false, 'open result fails');
-assert.equal(release('- Fixes a stale result bug.', null).ok, true, 'no claim passes');
-assert.equal(release('- This release makes no claim of capacity gains and is not faster than 0.9.', null).ok, true, 'negated wording passes');
-assert.equal(release('- Improves throughput for large jobs.', null).ok, false);
 
 console.log('comparison-analysis-test: PASS (freeze, refusals, exact sign test, unknown, safety, baseline, diagnostics, cluster, attrition)');

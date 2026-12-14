@@ -3,8 +3,8 @@
 // holds the receipts (qualification/routes/*.json). Usage: check-release-route-claims.mjs [FILE...]
 // With no files it reads the CHANGELOG.md section for the package version. A claim about a route that its record
 // marks qualified also needs DALAN_BRIDGE_DB (read only): the receipts are re-read from it, or the claim fails.
-// It also refuses a claim that capacity or usefulness improved unless the notes cite a recorded preregistered comparison
-// under docs/comparisons/ (v3:201, scripts/lib/release-capacity-claims.mjs).
+// It also refuses a claim that capacity or usefulness improved unless the notes cite a passed comparison
+// under qualification/comparison/ (v3:201, scripts/lib/release-capacity-claims.mjs).
 import fs from 'node:fs';
 import {DatabaseSync} from 'node:sqlite';
 import path from 'node:path';
@@ -38,5 +38,5 @@ if (import.meta.url === new URL(process.argv[1], 'file:').href) {
     console.error(v.message ? `${v.file}:${v.line}: ${v.message}: ${v.text}` : v.route === '-' ? `${v.file}: ${v.text}`
       : `${v.file}:${v.line}: calls route ${v.route} supported or qualified without its receipts: ${v.text}`);
   if (violations.length) process.exit(1);
-  console.log('release notes make no route claim without receipts and no capacity claim without a recorded comparison');
+  console.log('release notes make no route claim without receipts and no capacity claim without a passed comparison');
 }

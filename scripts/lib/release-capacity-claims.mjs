@@ -4,9 +4,10 @@
 // scripts/publish-dalan.sh runs before publication, calls it on the release notes.
 import fs from 'node:fs';
 import path from 'node:path';
+import {canonicalDigest} from '../comparison-freeze.mjs';
 
-export const comparisonsDir = 'docs/comparisons';
-export const claimRefusal = 'v3:201: a capacity or usefulness claim needs a recorded preregistered comparison under docs/comparisons/';
+export const comparisonsDir = 'qualification/comparison';
+export const claimRefusal = 'v3:201: a capacity or usefulness claim needs a passed comparison under qualification/comparison/';
 export const diagnosticRefusal = 'v3:201: starts, occupancy and utilization may appear only labelled as diagnostics, never as an improvement claim';
 
 const direction = String.raw`(?:more|higher|greater|better|increas\w*|improv\w*|boost\w*|rais(?:e|es|ed|ing)|doubl\w*|faster|quicker|fuller)`;
@@ -43,21 +44,19 @@ function claimIn(sentence) {
   return null;
 }
 
-// A comparison record is JSON: frozen task ids, two or more arms, the independent acceptance oracle, and the outcome.
+// A citation is valid when it names a comparison result under qualification/comparison/ (the file that
+// scripts/comparison-analyze.mjs --out writes) whose verdict is progress_supported and whose manifest_digest equals the
+// canonical digest of qualification/comparison/manifest.json.
 export function comparisonProblem(root, cited) {
-  const m = /^docs\/comparisons\/([A-Za-z0-9][\w.-]*\.json)$/.exec(cited);
+  const m = /^qualification\/comparison\/([A-Za-z0-9][\w.-]*\.json)$/.exec(cited);
   if (!m) return `${cited} is not a .json file directly under ${comparisonsDir}/`;
-  const file = path.join(root, comparisonsDir, m[1]);
-  let record;
-  try { record = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (error) { return `${cited} cannot be read: ${error.code ?? error.message}`; }
-  const text = value => typeof value === 'string' && value.trim() !== '';
-  const missing = [];
-  if (!Array.isArray(record.task_ids) || !record.task_ids.length || !record.task_ids.every(text)) missing.push('task_ids');
-  if (!Array.isArray(record.arms) || new Set(record.arms.filter(text)).size < 2) missing.push('arms (two or more)');
-  if (!text(record.acceptance_oracle)) missing.push('acceptance_oracle');
-  const outcome = record.outcome;
-  if (!(text(outcome) || (outcome && typeof outcome === 'object' && Object.keys(outcome).length))) missing.push('outcome');
-  return missing.length ? `${cited} lacks ${missing.join(', ')}` : null;
+  let result;
+  try { result = JSON.parse(fs.readFileSync(path.join(root, comparisonsDir, m[1]), 'utf8')); } catch (error) { return `${cited} cannot be read as JSON: ${error.code ?? error.message}`; }
+  if (result?.verdict !== 'progress_supported') return `${cited} has verdict ${JSON.stringify(result?.verdict)}, not progress_supported`;
+  let digest;
+  try { digest = canonicalDigest(JSON.parse(fs.readFileSync(path.join(root, comparisonsDir, 'manifest.json'), 'utf8'))); }
+  catch (error) { return `${cited} cannot be checked: ${comparisonsDir}/manifest.json is missing or unreadable (${error.code ?? error.message})`; }
+  return result.manifest_digest === digest ? null : `${cited} has a manifest_digest that does not match ${comparisonsDir}/manifest.json`;
 }
 
 // Units are list items and paragraphs. A comparison cited in a unit covers the claims in that unit only.
@@ -75,7 +74,7 @@ function units(markdown) {
 export function capacityClaimViolations(markdown, {root} = {}) {
   const violations = [];
   for (const unit of units(markdown)) {
-    const cited = [...unit.text.matchAll(/docs\/comparisons\/[\w./-]*/g)].map(m => m[0].replace(/[.,;:)]+$/, ''));
+    const cited = [...unit.text.matchAll(/qualification\/comparison\/[\w./-]*/g)].map(m => m[0].replace(/[.,;:)]+$/, ''));
     for (const sentence of sentences(unit.text)) {
       const claim = claimIn(sentence);
       const report = message => violations.push({line: unit.line, text: sentence, message});
