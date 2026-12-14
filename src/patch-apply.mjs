@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { ghEnv } from './gh-env.mjs';
 import { gitEnv } from './git-env.mjs';
 import { artifactSecretRule, artifactSecretRuleEpoch, redactSinkText } from './redaction.mjs';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -37,6 +37,7 @@ const MAX_MATERIALIZE_PATCH_BYTES = 64 * 1024 * 1024;
 const materializeName = '[A-Za-z0-9][A-Za-z0-9_.-]*';
 const materializeRepo = new RegExp('^' + materializeName + '/' + materializeName + '$');
 const materializeEntry = new RegExp('^(?:org:' + materializeName + '|repo:' + materializeName + '/' + materializeName + ')$');
+export const validPrBase = name => typeof name === 'string' && /^[A-Za-z0-9][A-Za-z0-9._\/-]{0,199}$/.test(name) && !name.includes('..') && !name.endsWith('/') && !name.endsWith('.lock');
 const grantError = (local_code, message) => Object.assign(new Error(local_code + ': ' + message), {local_code});
 
 export function readMaterializeGrant(file) {
@@ -165,6 +166,7 @@ function publicationBudget(timeoutMs) {
 export async function materialize({id, got, dir, grantFile, download, recheck,
   dryRun=false, approve=false, standingOnly=false, fetchBase=false, quietFetch=false, prBase=null, baseAdvanceFor=null, requireDraft=false, branchOnly=false, timeoutMs=30000}) {
   if(got?.request_id!==id) throw new Error('materialize result does not match the requested work');
+  if(prBase!==null&&!validPrBase(prBase)) throw new Error('materialize: the pull request base must be one branch name such as main');
   const grant=readMaterializeGrant(grantFile);
   if(got.status!=='finished'||got.revised_by||got.cancellation_requested===true||got.authority_revoked===true) {
     throw new Error('materialize needs a current, finished result');
@@ -552,11 +554,16 @@ async function materializePatch({dir, temp, body, sha256, baseSha, files, commit
     }
   }
   const [[, remote]] = urls;
-  if(fetchBase && budget.git(dir,['cat-file','-e',baseSha+'^{commit}']).status!==0) {
-    // Fetch only from the already matched push URL, even if the remote's fetch URL differs.
-    gitCmd(dir,['fetch','--no-tags',remote,baseSha],'fetch pinned base commit',undefined,true);
+  const warnings=[];
+  const haveBase=()=>budget.git(dir,['cat-file','-e',baseSha+'^{commit}']).status===0;
+  if((fetchBase||prBase) && !haveBase()) {
+    // Fetch only from the already matched push URL, even if the remote's fetch URL differs. With a named base, FETCH_HEAD (the owner's own) is not written.
+    // A caller that runs unattended (the steward) asks for `quietFetch`, as a named base does: the owner's FETCH_HEAD stays theirs.
+    try { gitCmd(dir,['fetch','--no-tags',...(prBase||quietFetch?['--no-write-fetch-head']:[]),remote,baseSha],'fetch pinned base commit',undefined,true); }
+    catch(error) { if(!prBase||error.publicationCode) throw error; }
   }
-  const targetBase = ghCmd(['repo','view',ghRepo,'--json','defaultBranchRef','--jq','.defaultBranchRef.name'],'read repository default branch');
+  // A repository that builds on a branch other than its default names it; the pinned base must already be part of that branch.
+  const targetBase = prBase ?? ghCmd(['repo','view',ghRepo,'--json','defaultBranchRef','--jq','.defaultBranchRef.name'],'read repository default branch');
   if(!targetBase || targetBase===branch) throw new Error('materialize cannot target the default branch for a push');
   gitCmd(dir,['check-ref-format','refs/heads/'+targetBase],prBase?'verify pull request base branch':'verify repository default branch');
   // Where the target branch is now. A base that is still its tip, or an ancestor of it, is fine; anything else is refused. The branch is
@@ -982,3 +989,6 @@ export async function detectPresentPatches(builds, cwd, { fetchPatch, onError = 
   }
   return done;
 }
+
+// Reused by the steward to check a fix patch exactly as a first publication is checked.
+export { publicationBudget, githubPushRepo, verifyPreparedEntries, scanPublicationText, verifyPreparedBlobs };
