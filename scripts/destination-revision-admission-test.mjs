@@ -16,7 +16,8 @@ import {finishProtocol} from '../src/protocol-finish.mjs';
 const declaration=(provider='Provider A')=>({operator:'Fixture operator',provider,
   data_categories:['assignment','results'],retention:'30 days',training:'not used',terms:'Terms v1'});
 const profile=(destination=declaration(),repos=['acme/project'],builtinConnectionIds=()=>['fixture-connection'])=>workerConfig.parseWorkers({
-  default_execution:'worker',workers:{alpha:{connections:[],repos,guidance:'resume',
+  // The owner declares that this worker acts only through Dalan, so a quiet job returns to the queue (a worker that says nothing keeps it held).
+  default_execution:'worker',workers:{alpha:{connections:[],repos,guidance:'resume',unmediated_effects:false,
     ...(destination===null?{}:{destination})}},
 },{builtin:true,builtinConnectionIds});
 const assignment=id=>({schema_version:1,request_id:id,brief:'CANARY destination fixture',
