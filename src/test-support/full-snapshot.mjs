@@ -14,26 +14,31 @@ import {isDeepStrictEqual} from 'node:util';
 // w2_installation_auth_nonces records each nonce a signed installation call spends, before any claim check, so an
 // authenticated call that is then refused still spends its nonce. w2_owner_presence is the owner-surface heartbeat
 // (observed_at_ms/expires_at_ms), written by presence reports and not by any assignment call.
+// transport_sessions records each MCP transport session when it is issued or ends (transport-sessions.mjs), keyed by
+// session, worker and subject; the lifecycle of a connection, not of any assignment call.
 // settlement_service is the single service-progress row the background settlement drain rewrites each pass
 // (opportunity_seq, cutoff_ms, at); the per-job deadline rows are in settlement_envelopes, which has request_id.
 // w1_holds is a global allocator table whose rows the background maintenance timer marks expired at their own
 // deadline (expireAllocatorHolds), so a deadline passing mid-test is not a refused call's change.
 const unscopedIgnored=new Set(['alert_cursors','alert_episodes','break_notices','bridge_state','worker_breaks','scoped_worker_breaks','integration_verifications',
   'learned_limits','lifecycle_daily','lifecycle_retention','ordinary_rewake_capacity','operator_state','protocol_delivery_attempts','schema_migrations',
-  'subscription_storage_meta','worker_activity','worker_calls','worker_starvation_intervals','w1_holds','settlement_service','w2_installation_auth_nonces','w2_owner_presence']);
+  'subscription_storage_meta','worker_activity','worker_calls','worker_starvation_intervals','w1_holds','settlement_service','transport_sessions','w2_installation_auth_nonces','w2_owner_presence']);
 // Not scoped to one assignment, but a refused bound call must not change them.
 // hosted_run_caps is keyed by the outer acquisition, which can cover multiple jobs
 // and outlive an individual claim. Compare it globally rather than ignoring it.
 const unscopedCompared=new Set(['relationships','continuing_subagents','hosted_run_caps','messages','subscriptions','t3_audit','registered_tools','tool_grants','tool_registry_log',
   'tool_outbox','tool_idempotency','tool_post_log','tool_registry_meta','worker_sessions',
   'worker_instruction_releases','worker_instruction_input_shapes','worker_instruction_tool_shapes',
-  'worker_instruction_receipts','worker_instruction_session_events','w2_bindings','w2_owner_policy','w2_installations','w2_installation_keys','w2_installation_credentials','w2_installation_fences',
+  'worker_instruction_receipts','worker_instruction_session_events','w2_bindings','w2_owner_policy','w2_installations','w2_installation_keys','w2_installation_credentials','w2_installation_fences','w1_retirement_policy',
   // W1.1 chooser state is per fairness domain: a refusal, preview or contention never moves the pointer,
   // the service counter or the discovery pass.
   'w1_domain_pointer','w1_service_counter','w1_scan']);
 
 // Only these attachment tables use work as the assignment foreign identity.
 const workScoped=new Set(['local_attachment_bindings','local_attachment_manifests','local_attachment_receipts','local_attachment_verifications','local_attachment_refusals']);
+
+// These w2 tables are keyed by effect_key; w2_effects maps an effect to its request_id.
+const effectScoped=new Set(['w2_attempts','w2_host_acceptances','w2_host_receipts','w2_host_attempts']);
 
 // A retiring upload can outlive its artifact metadata row. A durable charge
 // names its exact generation; existing metadata can also tie the same ID and path
@@ -53,6 +58,10 @@ export function fullSnapshot(db,id) {
       :'rowid';
     const key=columns.includes('request_id')?'request_id':columns.includes('job')?'job':workScoped.has(name)&&columns.includes('work')?'work':null;
     if(key) { out[name]=db.prepare(`SELECT * FROM ${quote(name)} WHERE ${key}=? ORDER BY ${order}`).all(id); continue; }
+    if(effectScoped.has(name)) {
+      out[name]=db.prepare(`SELECT * FROM ${quote(name)} WHERE effect_key IN (SELECT effect_key FROM w2_effects WHERE request_id=?) ORDER BY ${order}`).all(id);
+      continue;
+    }
     if(retirementScoped.has(name)) {
       out[name]=db.prepare(`SELECT r.* FROM ${quote(name)} r WHERE
         EXISTS(SELECT 1 FROM workspace_upload_retirement_charges c WHERE c.request_id=?1
