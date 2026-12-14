@@ -75,6 +75,19 @@ try {
   await waitFor(()=>ready,'server');
   const secret=readFileSync(join(home,'.config','dot-bridge','env'),'utf8').match(/BRIDGE_PATH_SECRET=(.+)/)[1];
   async function rpc(name,arguments_) { const response=await fetch(`http://127.0.0.1:${port}/${secret}/mcp`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:randomUUID(),method:'tools/call',params:{name,arguments:arguments_}})});const body=await response.json();assert(!body.result.isError,body.result.content?.[0]?.text);return JSON.parse(body.result.content[0].text); }
+  // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order, and this test leaves
+  // earlier jobs queued on purpose (delivery retries). Park every other queued job in a different profile (domain) so the job under test is its domain's head.
+  const originalCaps=new Map();
+  function claimAlone(request_id,claimant) {
+    const db=new DatabaseSync(join(home,'.local/share/dot-bridge/bridge.db'));
+    try {
+      db.exec('PRAGMA busy_timeout=5000');
+      for(const row of db.prepare("SELECT request_id,required_capabilities c FROM assignments WHERE status='queued'").all()) if(!originalCaps.has(row.request_id)) originalCaps.set(row.request_id,row.c);
+      const park=db.prepare('UPDATE assignments SET required_capabilities=? WHERE request_id=?');
+      for(const row of db.prepare("SELECT request_id FROM assignments WHERE status='queued'").all()) park.run(row.request_id===request_id?(originalCaps.get(request_id)??null):'["w1-fixture-other"]',row.request_id);
+    } finally { db.close(); }
+    return rpc('claim',{request_id,claimant});
+  }
   async function submit(delivery,id,extra=[]) { return run([process.execPath,'bin/dalan.mjs','submit','--deliver',delivery,'--stdin','--json',...extra],JSON.stringify(assignment(id))); }
 
   const missing=await run([process.execPath,'bin/dalan.mjs','submit','--stdin','--json'],JSON.stringify(assignment(`req_${randomUUID()}`)));
@@ -86,7 +99,7 @@ try {
   const noneId=`req_${randomUUID()}`;
   const noneSubmit=await submit('none',noneId); assert.equal(noneSubmit.code,0,noneSubmit.stderr);
   assert.equal(countSends(),0,'none submission called T3');
-  const claim=await rpc('claim',{request_id:noneId,claimant:'delivery-test'});
+  const claim=await claimAlone(noneId,'delivery-test');
   await rpc('finish',{request_id:noneId,claim_id:claim.claim_id,outcome:'completed',summary:'done',result:'done'});
   await sleep(750);
   const noneGet=JSON.parse((await run([process.execPath,'bin/dalan.mjs','get',noneId,'--json'])).stdout);
@@ -131,7 +144,7 @@ try {
   }
   writeFileSync(join(home,'.config','dot-bridge','limits.json'),JSON.stringify({main_thread_ids:[delegated,provider,dynamicThread]}),{mode:0o600});
   for(const {id,type} of protectedItems) {
-    { const claimed=await rpc('claim',{request_id:id,claimant:'delivery-test'});if(type==='finish') await rpc('finish',{request_id:id,claim_id:claimed.claim_id,outcome:'completed',summary:'protected finish',result:'retained'});else await rpc('progress',{request_id:id,claim_id:claimed.claim_id,note:'QUESTION: retained question',blocker:true}); }
+    { const claimed=await claimAlone(id,'delivery-test');if(type==='finish') await rpc('finish',{request_id:id,claim_id:claimed.claim_id,outcome:'completed',summary:'protected finish',result:'retained'});else await rpc('progress',{request_id:id,claim_id:claimed.claim_id,note:'QUESTION: retained question',blocker:true}); }
   }
   await waitFor(async()=>{const rows=await Promise.all(protectedItems.map(({id})=>get(id)));return rows.every(row=>row.delivery.some(n=>n.last_error==='protected T3 destination'));},'protected notification retention');
   assert.equal(countSends(),0,'protected finish/blocker sent to T3');
@@ -179,7 +192,7 @@ try {
   const ackId=`req_${randomUUID()}`;
   const cli=(...args)=>run([process.execPath,'bin/dalan.mjs',...args,'--json']);
   const offered=await submit(`t3:${drainThread}`,ackId);assert.equal(offered.code,0,offered.stderr);
-  const ackClaim=await rpc('claim',{request_id:ackId,claimant:'delivery-test'});
+  const ackClaim=await claimAlone(ackId,'delivery-test');
   const hold=await cli('pause','--reason','hold result delivery');assert.equal(hold.code,0,hold.stderr);
   const resultText='Exact inert report for the requester.';
   await rpc('finish',{request_id:ackId,claim_id:ackClaim.claim_id,outcome:'completed',summary:'ack fixture',result:resultText});

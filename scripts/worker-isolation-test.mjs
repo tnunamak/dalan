@@ -387,7 +387,8 @@ await check('worker usage breaks, probe budget and claim-rate accounting touch o
   assert.equal(tick.probe, true);
   // claim-rate accounting: other workers\' claims are not the worker\'s rate
   const m = [rid('m1'), rid('m2')]; for (const id of m) submit(id, 'lark');
-  for (const id of m) store.claim(id, 'lark', 'owner', 6, null, 'lark');
+  // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; lark's older queued b is claimed before m1 and m2.
+  for (const id of [b, ...m]) store.claim(id, 'lark', 'owner', 6, null, 'lark');
   store.claim(a, 'dot', 'owner', 6, null, 'dot');
   assert.equal(store.rollingUsage().claims_last_hour, 1, 'lark claims counted as worker claims');
   store.db.close();
@@ -731,13 +732,17 @@ await check('a caller queue cap counts only its target and background demand lea
     return store.submit(payload,{mode:'none'},null,'owner',false,null,priority,null,payload,cap,worker);
   };
   for(let i=0;i<3;i++) put('lark');
-  assert.ok(put('dot','normal',1).request_id);
+  const normalDot=put('dot','normal',1);
+  assert.ok(normalDot.request_id);
   assert.throws(()=>put('dot','normal',1),/queue is full/);
   for(let i=0;i<12;i++) put('lark','background');
   const queued=put('dot','background');
   assert.equal(store.freeLanes('owner','dot'),6);
-  assert.ok(store.claim(queued.request_id,'dot','owner',6,null,'dot').claim_id);
+  // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; the queued normal dot job is class H and is the head, so it is claimed before the background one.
+  assert.ok(store.claim(normalDot.request_id,'dot','owner',6,null,'dot').claim_id);
   assert.equal(store.freeLanes('owner','dot'),5);
+  assert.ok(store.claim(queued.request_id,'dot','owner',6,null,'dot').claim_id);
+  assert.equal(store.freeLanes('owner','dot'),4);
   store.db.close();
 });
 
@@ -809,6 +814,16 @@ async function startServer(name, workers, { allowed = 'owner', rawWorkers = null
   return server;
 }
 const dbRead = (server, sql, ...args) => { const db = new DatabaseSync(server.dbPath, { readOnly: true }); try { return db.prepare(sql).all(...args); } finally { db.close(); } };
+// v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order. Earlier tests leave jobs
+// queued on the shared server; park every other queued job of the same worker in another profile (domain) for one claim,
+// then restore, so the job under test is its domain's head and the queue the later tests see is unchanged.
+const claimParked = async (server, tool, args) => {
+  const write = fn => { const db = new DatabaseSync(server.dbPath); try { db.exec('PRAGMA busy_timeout=5000'); return fn(db); } finally { db.close(); } };
+  const saved = write(db => db.prepare("SELECT request_id,required_capabilities c FROM assignments WHERE status='queued' AND request_id<>?").all(args.request_id));
+  write(db => { const park = db.prepare('UPDATE assignments SET required_capabilities=? WHERE request_id=?'); for (const row of saved) park.run('["w1-fixture-other"]', row.request_id); });
+  try { return await server.tool(tool, 'claim', args); }
+  finally { write(db => { const restore = db.prepare('UPDATE assignments SET required_capabilities=? WHERE request_id=?'); for (const row of saved) restore.run(row.c, row.request_id); }); }
+};
 const readSubscriptionConnection = async (server, id) => { const { SubscriptionCodec } = await import('../src/subscription-storage.mjs'); const codec = new SubscriptionCodec(fs.readFileSync(`${server.dbPath}.secrets/storage.key`)); return JSON.parse(codec.open(dbRead(server, 'SELECT connection FROM subscriptions WHERE id=?', id)[0].connection, `subscriptions:${id}:connection`)); };
 
 const T = { dot: token('client-dot'), lark: token('client-lark'), grok: token('client-grok') };
@@ -1153,7 +1168,7 @@ try {
     const firstNote = server.cli(['note', cursorB, 'visible', 'one', '--json']);
     assert.equal(firstNote.code, 0, firstNote.stderr);
     const acquisition_id='cursor-b-run';
-    const claimed = await server.tool(T.lark, 'claim', { request_id: cursorB, claimant: 'lark', acquisition_id });
+    const claimed = await claimParked(server, T.lark, { request_id: cursorB, claimant: 'lark', acquisition_id });
     const before = await server.tool(T.lark, 'get', { request_id: cursorB });
     const ownerBeforeCmd = server.cli(['get', cursorB, '--json']);
     assert.equal(ownerBeforeCmd.code, 0, ownerBeforeCmd.stderr);
@@ -1343,6 +1358,8 @@ await check('HTTP mixed-scope list, claim and late-finish hints have no phantom 
     const deadlineDb=new DatabaseSync(server.dbPath);
     try {deadlineDb.prepare('UPDATE claims SET last_claim_activity_at=?,lease_deadline_at=?,lease_boot_id=NULL,lease_deadline_monotonic_ms=NULL WHERE request_id=?').run(new Date(Date.now()-3600001).toISOString(),new Date(Date.now()-1).toISOString(),r2);} finally {deadlineDb.close();}
     server=await startServer('mixed-scope-hints',null,{reuse:true});assert.notEqual(server.port,null,server.stderr);
+    // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; the expired r2 is requeued behind `waiting`, whose capacity_full answer is already asserted, so cancel it and r2 is the head.
+    assert.equal(server.cli(['cancel',waiting]).code,0);
     const refilled=await server.tool(T.dot,'claim',{request_id:r2,claimant:'dot'});assert.equal(refilled.ok,true,refilled.error);assert.equal(refilled.value.free_lanes,0);
     const finished=await server.tool(T.dot,'finish',{request_id:r1,claim_id:first.value.claim_id,outcome:'completed',summary:'late',result:'late'});
     assert.equal(finished.ok,false);assert.match(finished.error,/assignment_cancelled/);

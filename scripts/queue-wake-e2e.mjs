@@ -88,19 +88,20 @@ try {
   assert(gaps.every(g=>g===REWAKE),'re-wake virtual cadence: '+JSON.stringify(gaps));
   log('two re-wakes at D, none at D-1, each naming the oldest item with a unique event id');
 
-  const claim=await tool('claim',{request_id:B,claimant:'dot'});
+  // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; claim the older A (the head) and leave B queued.
+  const claim=await tool('claim',{request_id:A,claimant:'dot'});
   assert(claim.free_lanes===0&&claim.queued_after_claim===1,'claim lane fields: '+JSON.stringify({free_lanes:claim.free_lanes,queued:claim.queued_after_claim}));
   const held=events.length;
   await advance(now+REWAKE);await tick();
   assert(events.length===held,'woke while the only lane was claimed: '+JSON.stringify(events.slice(held).map(e=>e.data)));
-  assert(side.db.prepare("SELECT status FROM assignments WHERE request_id=?").get(A).status==='queued','A not queued');
+  assert(side.db.prepare("SELECT status FROM assignments WHERE request_id=?").get(B).status==='queued','B not queued');
   log('no wake after a due, acknowledged and delivery-settled drain while the only lane is full');
 
-  await tool('finish',{request_id:B,claim_id:claim.claim_id,outcome:'completed',summary:'done',result:'data'});
+  await tool('finish',{request_id:A,claim_id:claim.claim_id,outcome:'completed',summary:'done',result:'data'});
   // finish can start its own drain; settle it before requesting another pass.
   await settle();await tick();
   assert(events.length===held+1,'expected exactly one wake after the lane freed');
-  assert(events.at(-1).data.request_id===A&&events.at(-1).data.title===`queue wake ${A}`,'wake after finish: '+JSON.stringify(events.at(-1).data));
+  assert(events.at(-1).data.request_id===B&&events.at(-1).data.title===`queue wake ${B}`,'wake after finish: '+JSON.stringify(events.at(-1).data));
   log('a finished claim frees the lane and the next tick wakes for the queued item');
   // Each wake webhook left a wake_delivery line with the receiver's answer time (the phase trace).
   const wakeLines=(await readFile(join(home,'.local/state/dot-bridge/requests.jsonl'),'utf8')).split('\n').filter(Boolean).map(l=>JSON.parse(l)).filter(l=>l.kind==='wake_delivery');

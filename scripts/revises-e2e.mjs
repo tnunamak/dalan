@@ -37,13 +37,16 @@ async function start() {
 async function stop() { const exited=new Promise(r=>service.once('exit',r)); service.kill('SIGKILL'); await exited; service=null; }
 // The worker side, with the service stopped: run fn on a Store over the same file, then bring the service back.
 async function whileStopped(fn) { await stop(); const s=new Store(join(root,'bridge.db')); try { return fn(s); } finally { s.db.close(); await start(); } }
+// v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order, and these fixtures leave
+// earlier jobs queued (successors, corrections). Move every other queued job into a different profile (domain) so the job under test is its domain's head.
+const claimAlone=(s,id,...rest)=>{s.db.prepare("UPDATE assignments SET required_capabilities=? WHERE status='queued' AND request_id<>?").run('["w1-fixture-other"]',id);return s.claim(id,...rest);};
 const submit=(id,flags=[])=>cli(['submit','--stdin','--json','--objective-key','ctx:e2e',...flags],JSON.stringify(job(id)));
 try {
   await start();
 
   // ---- A is running when the correction arrives.
   const a=await submit('req_old_aaaaaaa1',['--revision','r1']); assert.equal(a.code,0,a.err);
-  const grant=await whileStopped(s=>s.claim('req_old_aaaaaaa1','W1','local-principal',100));
+  const grant=await whileStopped(s=>claimAlone(s,'req_old_aaaaaaa1','W1','local-principal',100));
   assert.equal((await cli(['get','req_old_aaaaaaa1','--json'])).value.status,'claimed');
 
   // refusals first: nothing is stored
@@ -101,7 +104,7 @@ try {
   pass('(a)+(d) correction first, restart, then the old job finishes: the report is kept, decide/accept/apply are refused, stale is recorded once');
 
   // the successor is ordinary work
-  const bGrant=await whileStopped(s=>{const g=s.claim('req_new_bbbbbbb1','W1','local-principal',100);const f=s.finish('req_new_bbbbbbb1',g.claim_id,'completed','new summary','new result');return {...g,receipt_id:f.receipt_id};});
+  const bGrant=await whileStopped(s=>{const g=claimAlone(s,'req_new_bbbbbbb1','W1','local-principal',100);const f=s.finish('req_new_bbbbbbb1',g.claim_id,'completed','new summary','new result');return {...g,receipt_id:f.receipt_id};});
   assert.equal(typeof bGrant.receipt_id,'string');
   assert.notEqual(bGrant.receipt_id,oldFinish.receipt_id,'the successor has a separate report receipt');
   assert.equal(bGrant.request_id,'req_new_bbbbbbb1');
@@ -110,7 +113,7 @@ try {
 
   // ---- (b) the finish commits first, then the correction
   assert.equal((await submit('req_old_ccccccc1',['--revision','r1'])).code,0);
-  await whileStopped(s=>{const g=s.claim('req_old_ccccccc1','W1','local-principal',100);s.finish('req_old_ccccccc1',g.claim_id,'completed','c summary','c result');});
+  await whileStopped(s=>{const g=claimAlone(s,'req_old_ccccccc1','W1','local-principal',100);s.finish('req_old_ccccccc1',g.claim_id,'completed','c summary','c result');});
   const terminal=rowsOf('req_old_ccccccc1');
   const d=await submit('req_new_ddddddd1',['--revision','r2','--revises','req_old_ccccccc1']);
   assert.equal(d.code,0,d.err+JSON.stringify(d.value));
@@ -123,7 +126,7 @@ try {
   const capability=id=>{ const dir=join(root,'receipts'); return {'x-owner-capability':JSON.parse(fs.readFileSync(join(dir,fs.readdirSync(dir).find(f=>JSON.parse(fs.readFileSync(join(dir,f),'utf8')).request_id===id)),'utf8')).token}; };
   const phase=(id,name,extra={})=>admin('/decide',{id,decision:'applied',phase:name,via:'apply',...extra},capability(id));
   assert.equal((await submit('req_old_fffffff1',['--revision','r1'])).code,0);
-  await whileStopped(s=>{const g=s.claim('req_old_fffffff1','W1','local-principal',100);s.finish('req_old_fffffff1',g.claim_id,'completed','f summary','f result');});
+  await whileStopped(s=>{const g=claimAlone(s,'req_old_fffffff1','W1','local-principal',100);s.finish('req_old_fffffff1',g.claim_id,'completed','f summary','f result');});
   assert.equal((await phase('req_old_fffffff1','bogus')).status,400);
   assert.equal((await phase('req_old_fffffff1','confirm')).status,400,'a confirm with no reservation is refused');
   const reserved=await phase('req_old_fffffff1','reserve'); assert.equal(reserved.status,200); assert.equal(reserved.value.state,'applying'); assert.match(reserved.value.attempt,/^[0-9a-f]{32}$/);
@@ -147,7 +150,7 @@ try {
   const lateReserve=await phase('req_old_ccccccc1','reserve'); assert.equal(lateReserve.status,400); assert.match(lateReserve.value.error,/stale_revision/);
   assert.equal(read('SELECT count(*) n FROM apply_reservations WHERE request_id=?','req_old_ccccccc1')[0].n,0);
   assert.equal((await submit('req_old_ggggggg1',['--revision','r1'])).code,0);
-  await whileStopped(s=>{const g=s.claim('req_old_ggggggg1','W1','local-principal',100);s.finish('req_old_ggggggg1',g.claim_id,'completed','g','g');});
+  await whileStopped(s=>{const g=claimAlone(s,'req_old_ggggggg1','W1','local-principal',100);s.finish('req_old_ggggggg1',g.claim_id,'completed','g','g');});
   const gRes=await phase('req_old_ggggggg1','reserve'); assert.equal(gRes.status,200);
   assert.equal((await phase('req_old_ggggggg1','release',{reason:'no token'})).status,400,'a release without the token is refused');
   const rel=await phase('req_old_ggggggg1','release',{attempt:gRes.value.attempt,reason:'apply_failed: disk full'}); assert.equal(rel.status,200); assert.equal(rel.value.state,'released');
@@ -161,7 +164,7 @@ try {
 
   // ---- an open question survives a correction (c), across a restart
   assert.equal((await submit('req_old_eeeeeee1',['--revision','r1'])).code,0);
-  const eGrant=await whileStopped(s=>{const g=s.claim('req_old_eeeeeee1','W1','local-principal',100);s.askQuestion('req_old_eeeeeee1',g.claim_id,'Q1','which file?');return g;});
+  const eGrant=await whileStopped(s=>{const g=claimAlone(s,'req_old_eeeeeee1','W1','local-principal',100);s.askQuestion('req_old_eeeeeee1',g.claim_id,'Q1','which file?');return g;});
   const asked=JSON.stringify(read('SELECT * FROM job_questions WHERE request_id=? ORDER BY rowid','req_old_eeeeeee1'));
   assert.equal((await submit('req_new_eeeeeee1',['--revision','r2','--revises','req_old_eeeeeee1'])).code,0);
   await stop(); await start();

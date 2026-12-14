@@ -73,6 +73,9 @@ try {
   assert.deepEqual(side.db.prepare('SELECT lease_ms,last_claim_activity_at FROM claims WHERE request_id=?').get(longId),refreshed,'refused rival changed stored duration or deadline');
 
   const defaultId=`req_${randomUUID()}`;
+  // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order. The expired short grant
+  // is queued again behind a new sequence; park it in another profile so the default-lease job is its own domain's head.
+  side.db.prepare("UPDATE assignments SET required_capabilities=? WHERE request_id=? AND status='queued'").run('["w1-fixture-other"]',shortId);
   side.submit(payload(defaultId),{mode:'none'},null,'owner');
   await tool('claim',{request_id:defaultId,claimant:'default-holder'});
   assert.equal(side.db.prepare('SELECT lease_ms FROM claims WHERE request_id=?').get(defaultId).lease_ms,60000,'omitted duration did not use configured default');
