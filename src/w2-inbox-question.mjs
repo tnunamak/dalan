@@ -49,7 +49,10 @@ export function createW2InboxPositions({db,authorize,readRows}) {
     const rows=all.slice(0,limit), through=rows.at(-1)?.sequence??start;
     const witness=createHash('sha256').update(JSON.stringify([fields,start,limit,
       rows.map(({sequence,kind,eventId,visible})=>[sequence,kind,eventId,visible!==false])])).digest('hex');
+    // An event the owner feed cannot project is passed over, never delivered; the page says why.
+    // The reason is recomputed from the retained source row, so it survives a restart with that row.
     return {position:start,through,limit,witness,hasMore:all.length>limit,
+      skipped:rows.filter(r=>r.visible===false).map(({sequence})=>({sequence,reason:'w2_inbox_unprojectable_event'})),
       events:rows.filter(r=>r.visible!==false&&(fields[3]==='*'||r.kind===fields[3])).map(({sequence,kind,eventId})=>({sequence,kind,eventId}))};
   }
   return {

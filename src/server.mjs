@@ -2872,6 +2872,23 @@ const adminServer=http.createServer(async(req,res)=>{
       return json(res,200,store.continuingEvents(requestId,owner,{after:Number(url.searchParams.get('after')??0),
         limit:Number(url.searchParams.get('limit')??50),kind:url.searchParams.get('kind')}));
     }
+    // One requester position per installation, over the W2 inbox seam. installation_ref is a caller-chosen opaque key until
+    // installation proof binds it; the Store still refuses any binding other than the one the page was read under.
+    if((req.method==='GET'&&url.pathname==='/continuing/inbox')||(req.method==='POST'&&url.pathname==='/continuing/inbox/ack')) {
+      const source=req.method==='GET'?Object.fromEntries(url.searchParams):body;
+      const requestId=id(source.id), owner=req.headers['x-owner-capability'];
+      const binding={installation:str(source.installation_ref,'installation_ref',128),harness:str(source.harness,'harness',128),
+        ...(source.kind===undefined||source.kind===null?{}:{kind:str(source.kind,'kind',128)})};
+      res.setHeader('Cache-Control','no-store');
+      if(req.method==='GET') {
+        const limit=source.limit===undefined?{}:{limit:Number(source.limit)};
+        return json(res,200,{request_id:requestId,installation_ref:binding.installation,harness:binding.harness,
+          ...store.readW2InboxPage(requestId,owner,binding,limit)});
+      }
+      const receipt={position:source.position,through:source.through,limit:source.limit,witness:source.witness};
+      return json(res,200,{request_id:requestId,installation_ref:binding.installation,harness:binding.harness,
+        ...store.acknowledgeW2InboxPage(requestId,owner,binding,receipt)});
+    }
     if(req.method==='POST'&&url.pathname==='/continuing/decline') {
       const requestId=id(body.id), questionId=str(body.question_id,'question_id',128);
       return json(res,200,store.declineContinuingQuestion(requestId,req.headers['x-owner-capability'],questionId));
