@@ -1,6 +1,6 @@
 # OpenCode
 
-[OpenCode](https://opencode.ai/) runs Dalan's local MCP server, so an OpenCode session can hand a whole job to your hosted worker and read the result back as tool calls. OpenCode configures MCP servers in the `"mcp"` block of its `opencode.json` (global: `$XDG_CONFIG_HOME/opencode/opencode.json`, usually `~/.config/opencode/opencode.json`; or a project `opencode.json`). Dalan registers there as an ordinary `type: "local"` stdio server.
+[OpenCode](https://opencode.ai/) runs Dalan's local MCP server, so an OpenCode session can hand a whole job to your hosted worker and read the result back as tool calls. OpenCode configures MCP servers in the `"mcp"` block of its `opencode.json` (global: `$XDG_CONFIG_HOME/opencode/opencode.json`, usually `~/.config/opencode/opencode.json`; or a project `opencode.json`). Dalan registers there as an ordinary `type: "local"` stdio server. OpenCode v2.5 reads servers from `mcp.servers.<name>` and ignores the older `mcp.<name>` shape; the JSON below shows the older shape that `dalan setup --client opencode` still prints. On v2.5, nest the `dalan` object under `"servers"`, or run `opencode mcp add --global dalan -- dalan mcp --client opencode`.
 
 OpenCode has no native MCP Tasks and no push channel, and it does not surface MCP elicitation. Dalan degrades cleanly: the delegation task tool stays off, the plain tools do the work, and you learn a job finished by calling `dalan_wait`, which holds for up to 295 seconds and can be called again. OpenCode has a shell, so every command-line feature works from inside it.
 

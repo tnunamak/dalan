@@ -20,7 +20,9 @@ export default function dalan(pi) {
       if (!tools.has(action) || !ctx.tools.some(tool => tool.name === target(action))) {
         return {isError:true, content:[{type:'text',text:'The configured Dalan operation is unavailable. Restore the one approved Dalan MCP connection and recover the original handles; do not offer a replacement.'}]};
       }
-      return ctx.executeTool(target(action), input, {signal});
+      // executeTool resolves to an outcome {toolCall, result, isError}; the model must receive the MCP result itself.
+      const outcome = await ctx.executeTool(target(action), input, {signal});
+      return outcome.isError && !outcome.result?.isError ? {...outcome.result, isError:true} : outcome.result;
     },
   });
 }

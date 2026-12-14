@@ -2,8 +2,12 @@
 
 Use the [native agent](https://opencode.ai/docs/agents/) and
 [local MCP](https://opencode.ai/docs/mcp-servers/) configuration. Review
-`mcp.example.json` and merge only its `mcp.dalan` object into the owner-controlled
-OpenCode config; don't overwrite existing definitions. Use a trusted absolute
+`mcp.example.json` and merge only its `mcp.servers.dalan` object into the owner-controlled
+OpenCode config; don't overwrite existing definitions. The example uses the
+OpenCode v2.5 shape, `mcp.servers.<name>`, which `opencode mcp add --global`
+also writes. OpenCode v2.5.0 ignores the older `mcp.<name>` shape (qualified
+on v2.5.0, 2026-12-14); on an older OpenCode that still reads `mcp.<name>`,
+move the `dalan` object up to `mcp.dalan`. Use a trusted absolute
 binary path if needed. The installed CLI must already use the intended bridge.
 
 Copy `dalan.md` to `~/.config/opencode/agents/dalan.md`, and copy the canonical
