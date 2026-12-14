@@ -47,13 +47,15 @@ function workerLine(name, w, { now, oldestMs }) {
 // Reasons specific to the owner thread's transport are shown as their code; they only occur once a thread is configured.
 const attentionReasons={no_owner_thread:'no alert route configured, alerts are only logged',
   not_accepted:'the last alert was refused',send_unconfirmed:'the last alert may not have arrived',
-  local_alert_state_unavailable:'the alert record could not be read'};
+  local_alert_state_unavailable:'the alert record could not be read',
+  service_not_running:'the service is not running',snapshot_unavailable:'the service gave no snapshot',snapshot_stale_or_unsupported:'the service snapshot was stale or unsupported',
+  not_reported:'the service snapshot did not report alert state',update_in_progress:'an update is in progress',sealing:'the service is restarting'};
 // v3 W2b-23/27: docs/t3-wake-fence-r4.md says the fence is not atomic and a resumed parent looks eligible.
 export const T3_STOP_FENCE_LINE='T3 stop fence: a check, then a send, not atomic; a stopped then resumed T3 parent can look eligible, so automatic T3 continuation stays held.';
 export function ownerAttentionLine(attention) {
   if(!attention) return null;
   const route=attention.channel==='none'?'none':attention.channel==='unknown'?'unknown':'owner thread';
-  const state=attention.state==='unresolved'?`unresolved: ${attentionReasons[attention.reason]??attention.reason??'unknown'}`:attention.state;
+  const state=attention.state==='unknown'?`not observed: ${attentionReasons[attention.reason]??attention.reason??'unknown'}`:attention.state==='unresolved'?`unresolved: ${attentionReasons[attention.reason]??attention.reason??'unknown'}`:attention.state;
   return `Owner alerts: ${route} (${state})`;
 }
 // One plain line per delivery route: how far it is proven and what it can read back.

@@ -16,6 +16,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { randomBytes, randomUUID, createHash, createHmac } from 'node:crypto';
+import { buildDoctorLayers, formatDoctorLayers, DOCTOR_DISK_FLOOR_BYTES } from '../src/doctor-layers.mjs';
 import { explainStatus } from '../src/status-evidence.mjs';
 import { currentSession } from '../src/wake.mjs';
 import { newSessionNotice } from '../src/work-recovery.mjs';
@@ -1535,11 +1536,16 @@ async function main() {
         const age=Date.now()-reply?.captured_at_ms;
         if(reply?.schema_version===1&&Number.isSafeInteger(reply.captured_at_ms)&&age>=0&&age<=30000) snapshot=reply;
         else snapshotReason='snapshot_stale_or_unsupported';
-      } catch { /* Older or unavailable service: do not fall back to Store. */ }
-      const alert=snapshot?.owner_attention;
-      const ownerAlerts={channel:['none','t3'].includes(alert?.channel)?alert.channel:'unknown',
-        state:['ready','logged','unresolved','accepted','written'].includes(alert?.state)?alert.state:'unresolved',
-        reason:alert?.reason===null?null:typeof alert?.reason==='string'&&/^[a-z_]{1,50}$/.test(alert.reason)?alert.reason:snapshotReason,items:[]};
+      } catch(error) {
+        // Older or unavailable service: do not fall back to Store. A refusal inside an update or restart window is named as such.
+        if(error?.http_status===503) snapshotReason=error.message==='service_updating'?'update_in_progress':'sealing';
+      }
+      // Owner-alert state is 'unknown' unless a valid snapshot reported it. Item bodies are never sent, so items is null, not [].
+      const alert=snapshot?.owner_attention, alertReported=alert!==null&&typeof alert==='object';
+      const alertReason=snapshot?(alertReported?alert.reason:'not_reported'):snapshotReason;
+      const ownerAlerts={channel:alertReported&&['none','t3'].includes(alert.channel)?alert.channel:'unknown',
+        state:alertReported&&['ready','logged','unresolved','accepted','written'].includes(alert.state)?alert.state:'unknown',
+        reason:alertReason===null?null:typeof alertReason==='string'&&/^[a-z_]{1,50}$/.test(alertReason)?alertReason:'not_reported',items:null};
       let diskFree=null, resourceOrigin=null;
       if(homeSelected) try {
         const stat=fs.statfsSync(home), bytes=stat.bsize*stat.bavail;
@@ -1549,23 +1555,15 @@ async function main() {
         const origin=new URL(snapshot?.resource_origin);
         if(['http:','https:'].includes(origin.protocol)&&origin.origin===snapshot.resource_origin)resourceOrigin=origin.origin;
       } catch { /* Unknown origin is not a failed sign-in. */ }
-      const tri=value=>typeof value==='boolean'?value:null;
       const workersObserved=Array.isArray(snapshot?.workers)?snapshot.workers.filter(row=>/^[a-z][a-z0-9_-]{0,31}$/.test(row?.name??''))
-        .map(({name,last_activity_age_ms:age})=>({name,last_activity_age_ms:Number.isSafeInteger(age)&&age>=0?age:null})):[];
-      const layer=(name,status,...findings)=>({name,status,findings});
-      const layers=[
-        layer('home_platform_service',!homeSelected||!running||snapshot?.port_bound===false||diskFree===0?'blocked':snapshot?'observed':'unknown',
-          {home_selected:homeSelected,platform:process.platform,admin_socket:homeSelected?running:null,port_bound:tri(snapshot?.port_bound),disk_free_bytes:diskFree,update_restore_marker:tri(snapshot?.update_restore_marker)}),
-        layer('origin_identity_role','unknown',{resource_origin:resourceOrigin}),
-        layer('tools_attestor','unknown'),
-        layer('scope_capacity_checks','unknown',{host_executor_ready:readiness.ready}),
-        layer('w2_readiness','unknown',{workers:workersObserved,reason:snapshot?null:snapshotReason}),
-      ];
-      const firstBlocking=layers.find(entry=>entry.status==='blocked')?.name??null;
+        .map(({name,last_activity_age_ms:age})=>({name,last_activity_age_ms:Number.isSafeInteger(age)&&age>=0?age:null})):null;
+      const envFloor=readEnv('DALAN_MIN_FREE_BYTES'), diskFloor=envFloor!=null&&Number.isSafeInteger(Number(envFloor))?Number(envFloor):DOCTOR_DISK_FLOOR_BYTES;
+      const {layers,first_blocking:firstBlocking}=buildDoctorLayers({homeSelected,running,snapshot,snapshotReason,diskFree,diskFloor,resourceOrigin,
+        hostReady:readiness.ready,hostReason:readiness.reason,workers:workersObserved,platform:process.platform});
       const t3Warnings=readEnv('DALAN_ENABLE_T3_TOOLS')==='1'?[]:[...doctorWorkers.workers].filter(([,worker])=>worker.capabilities.has('t3')).map(([worker])=>`worker "${worker}" has the t3 capability, but reverse-control tools are off; set DALAN_ENABLE_T3_TOOLS=1 (legacy: DOT_BRIDGE_ENABLE_T3_TOOLS=1) to retain them`);
       result={bridge_home:bridgeHome,snapshot_schema_version:snapshot?.schema_version??null,layers,first_blocking:firstBlocking,owner_alert_channel:ownerAlerts.channel,owner_attention:ownerAlerts,host_executor:{ready:readiness.ready,reason:readiness.reason,pasta,checks_disabled:readiness.reason===RESOURCE_LIMITS_UNAVAILABLE},backend,repository_access:{workers:repoPolicies,warnings:[...repoNotes,...repoWarnings],unaudited_grants:grantAudit.unaudited,audit_integrity_error:grantAudit.integrity_error,changes:repoHistory.events},t3:{enabled:readEnv('DALAN_ENABLE_T3_TOOLS')==='1',warnings:t3Warnings,stop_fence:T3_STOP_FENCE_LINE},
         note:macHost?null:`Historical backend values come from ${backend.measured_by.script} (which measured v1). Live capabilities are unknown while the executor is disabled; execution probes report SKIP.`};
-      if(!json) { result=[homeLine,...(bridgeHome.fix&&homeSelected?[`fix: ${bridgeHome.fix}`]:[]),ownerAttentionLine(ownerAlerts),T3_STOP_FENCE_LINE,macHost?`host executor: ${macReason}`:`host executor: ${backend.name} v${backend.version}: ${readiness.ready?'ready':readiness.reason===RESOURCE_LIMITS_UNAVAILABLE?'off (optional: only jobs that run checks on this computer need it; a first job does not)':`not ready (${readiness.reason})`}`,...(macHost?[]:[`pasta (install phase network): ${pasta??'not found; the install phase fails closed'}`,...(readiness.ready?['declared capabilities:',...Object.entries(backend.capabilities).map(([name,state])=>`  ${name}: ${state}`)]:['declared capabilities: not checked while host checks are off'])]),...(hasProfile?['repository access:',...repoPolicies.map(policy=>`  ${policy.worker}: ${policy.mode}${policy.repos?.length?` (${policy.repos.join(', ')})`:''}${policy.denied?.length?` except ${policy.denied.join(', ')}`:''}`),...repoNotes,...[...repoWarnings,...t3Warnings].map(warning=>`WARNING: ${warning}`)]:[]),
+      if(!json) { result=[homeLine,...(bridgeHome.fix&&homeSelected?[`fix: ${bridgeHome.fix}`]:[]),ownerAttentionLine(ownerAlerts),...formatDoctorLayers({layers,first_blocking:firstBlocking}),T3_STOP_FENCE_LINE,macHost?`host executor: ${macReason}`:`host executor: ${backend.name} v${backend.version}: ${readiness.ready?'ready':readiness.reason===RESOURCE_LIMITS_UNAVAILABLE?'off (optional: only jobs that run checks on this computer need it; a first job does not)':`not ready (${readiness.reason})`}`,...(macHost?[]:[`pasta (install phase network): ${pasta??'not found; the install phase fails closed'}`,...(readiness.ready?['declared capabilities:',...Object.entries(backend.capabilities).map(([name,state])=>`  ${name}: ${state}`)]:['declared capabilities: not checked while host checks are off'])]),...(hasProfile?['repository access:',...repoPolicies.map(policy=>`  ${policy.worker}: ${policy.mode}${policy.repos?.length?` (${policy.repos.join(', ')})`:''}${policy.denied?.length?` except ${policy.denied.join(', ')}`:''}`),...repoNotes,...[...repoWarnings,...t3Warnings].map(warning=>`WARNING: ${warning}`)]:[]),
         ...(macHost?[]:[readiness.ready?'Host checks are on.':`Host checks are off. The first job does not need them; to turn them on, see ${docsUrl('docs/operations.md', 'execution-capability-and-check-evidence')}`])].join('\n'); plainOutput=true; }
       break;
     }

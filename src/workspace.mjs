@@ -11,6 +11,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { checkOutcome, withCheckBusy } from './lifecycle.mjs';
 import { CHECK_RESPONSE_MS, checkResponse } from './check-response.mjs';
 import { refusalText } from './requester-advice.mjs';
+import { MIN_FREE_BYTES_DEFAULT } from './disk-floor.mjs';
 import { secretContent, isSensitiveRepoPath, matchesCredentialPathTerm, withheldRepoPath, isSourceExemptionPath, sensitivePolicyPaths } from './submission-policy.mjs';
 import { argvTestFiles, assignmentInput, assignmentNamedCheck, isNamedCheck, prepareGithubRepo, detectCheck, detectCheckWithOrigin, availableChecks, workspaceCheck, mirrorPath, withCheckMetadata, checkSpecsAt, checkSummary, selectCheckTestFiles, isCheckTestPath } from './projects.mjs';
 import { hostBackend, hostReadiness, capabilityNotAvailable, TRUST, withEvidence } from './execution.mjs';
@@ -163,7 +164,7 @@ async function removeCache(dir) {
   await spawnAsync('chmod',['-R','u+w',dir]);
   try{await fs.promises.rm(dir,{recursive:true,force:true});}catch(error){console.error(`cache cleanup failed for ${dir}: ${error.message}`);}
 }
-const MIN_FREE_BYTES_DEFAULT=30*2**30, IDLE_CACHE_MS=7*86400000, MIRROR_IDLE_MS=7*86400000, mirrors=path.join(root,'mirrors');
+const IDLE_CACHE_MS=7*86400000, MIRROR_IDLE_MS=7*86400000, mirrors=path.join(root,'mirrors');
 export function savedWorkspaceMirror(workspaceDir,requestId) {
   try {
     const pointer=fs.readFileSync(path.join(workspaceDir,'.git'),'utf8').trim();

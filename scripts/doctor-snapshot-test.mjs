@@ -7,6 +7,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { adminSocketPath } from '../src/admin-socket.mjs';
+import { initAsFiles } from '../src/as-files.mjs';
 
 const cli=fileURLToPath(new URL('../bin/dalan.mjs',import.meta.url));
 const tripwire='data:text/javascript,'+encodeURIComponent(`
@@ -25,7 +26,7 @@ const tripwire='data:text/javascript,'+encodeURIComponent(`
   };
   syncBuiltinESMExports();
 `);
-const args=['--import',tripwire,cli,'doctor','--json'];
+const args=['--import',tripwire,cli,'doctor','--json'], plainArgs=['--import',tripwire,cli,'doctor'];
 function fixture(t) {
   const home=fs.mkdtempSync(path.join(os.tmpdir(),'d-doc-'));
   t.after(()=>fs.rmSync(home,{recursive:true,force:true}));
@@ -34,12 +35,12 @@ function fixture(t) {
   fs.writeFileSync(path.join(config,'workers.json'),JSON.stringify({workers:{fixture:{repos:[]}}}),{mode:0o600});
   const db=path.join(data,'bridge.db'), opened=path.join(home,'opened');
   fs.writeFileSync(db,'not a database; fixture probe',{mode:0o600});
-  return {home,config,data,db,opened,env:{HOME:home,DALAN_HOME:home,DOCTOR_DB_OPENED:opened}};
+  return {home,config,data,db,opened,env:{HOME:home,DALAN_HOME:home,DOCTOR_DB_OPENED:opened,DALAN_MIN_FREE_BYTES:'1'}};
 }
 const getLayer=(out,name)=>out.layers.find(row=>row.name===name);
-function runAsync(env) {
+function runAsync(env,argv=args) {
   return new Promise((resolve,reject)=>{
-    const child=spawn(process.execPath,args,{env,stdio:['ignore','pipe','pipe']});
+    const child=spawn(process.execPath,argv,{env,stdio:['ignore','pipe','pipe']});
     let stdout='',stderr='';
     const deadline=setTimeout(()=>child.kill('SIGKILL'),5000);
     child.stdout.setEncoding('utf8').on('data',part=>stdout+=part);
@@ -57,9 +58,10 @@ test('plain doctor offline reports unknown service facts without opening Store',
   assert.equal(fs.readFileSync(f.db,'utf8'),'not a database; fixture probe');
   const report=JSON.parse(out.stdout);
   assert.equal(report.snapshot_schema_version,null);
-  assert.equal(report.owner_attention.channel,'unknown');
+  assert.deepEqual(report.owner_attention,{channel:'unknown',state:'unknown',reason:'service_not_running',items:null},'P2-1/P2-2: nothing observed is unknown, not unresolved or an empty list');
+  assert.equal(getLayer(report,'w2_readiness').facts.workers,null,'P2-2: no snapshot means workers are null, not []');
   assert.equal(report.first_blocking,'home_platform_service');
-  assert.equal(getLayer(report,'home_platform_service').findings[0].port_bound,null);
+  assert.equal(getLayer(report,'home_platform_service').facts.port_bound,null);
   assert.equal(getLayer(report,'w2_readiness').status,'unknown');
 });
 
@@ -84,16 +86,20 @@ test('plain doctor reads a bounded operator snapshot; rejects stale versioned st
     assert.deepEqual(received,[['GET','/doctor/snapshot',operator]]);
     const report=JSON.parse(live.stdout);
     assert.equal(report.snapshot_schema_version,1);
-    assert.equal(report.first_blocking,null);
-    assert.equal(getLayer(report,'origin_identity_role').findings[0].resource_origin,'https://doctor.invalid');
-    assert.deepEqual(getLayer(report,'w2_readiness').findings[0].workers,[{name:'fixture',last_activity_age_ms:12345}]);
+    assert.equal(getLayer(report,'home_platform_service').status,'observed');
+    assert.equal(getLayer(report,'origin_identity_role').status,'observed','origin is observed when the snapshot names it');
+    assert.equal(getLayer(report,'w2_readiness').status,'observed');
+    assert.equal(report.owner_attention.state,'unresolved','an observed snapshot may report unresolved');
+    assert.equal(report.owner_attention.items,null);
+    assert.equal(getLayer(report,'origin_identity_role').facts.resource_origin,'https://doctor.invalid');
+    assert.deepEqual(getLayer(report,'w2_readiness').facts.workers,[{name:'fixture',last_activity_age_ms:12345}]);
     assert.doesNotMatch(live.stdout,/not-for-doctor|doctor-fixture-operator/);
     age=60000;
     const stale=await runAsync(f.env);
     assert.equal(stale.code,0,stale.stderr);
     const fallback=JSON.parse(stale.stdout);
     assert.equal(fallback.snapshot_schema_version,null);
-    assert.equal(getLayer(fallback,'w2_readiness').findings[0].reason,'snapshot_stale_or_unsupported');
+    assert.equal(getLayer(fallback,'w2_readiness').facts.reason,'snapshot_stale_or_unsupported');
     assert.equal(fs.existsSync(f.opened),false);
   } finally { await new Promise(resolve=>srv.close(resolve)); }
 });
@@ -106,4 +112,123 @@ test('doctor states that the T3 stop fence is check-then-send and automatic T3 c
   assert.equal(plain.stdout.split('\n').filter(row=>row===line).length,1);
   const json=JSON.parse(spawnSync(process.execPath,args,{env:f.env,encoding:'utf8',timeout:5000}).stdout);
   assert.equal(json.t3.stop_fence,line);
+});
+
+// One snapshot server with a per-call reply or refusal; returns the plain and JSON reports for the same state.
+async function withSnapshot(t,reply,run) {
+  const f=fixture(t);
+  fs.writeFileSync(path.join(f.config,'operator.key'),'doctor-fixture-operator\n',{mode:0o600});
+  const srv=http.createServer((req,res)=>{
+    res.setHeader('Content-Type','application/json');
+    if(typeof reply==='function'){const r=reply();res.statusCode=r.status??200;return res.end(JSON.stringify(r.body));}
+    res.end(JSON.stringify(reply));
+  });
+  const socket=adminSocketPath(f.data);
+  fs.mkdirSync(path.dirname(socket),{recursive:true,mode:0o700});
+  await new Promise((resolve,reject)=>{srv.once('error',reject);srv.listen(socket,resolve);});
+  try { return await run(f); } finally { await new Promise(resolve=>srv.close(resolve)); }
+}
+const goodSnapshot=(extra={})=>({schema_version:1,captured_at_ms:Date.now(),resource_origin:'https://doctor.invalid',
+  owner_attention:{channel:'t3',state:'ready',reason:null},workers:[{name:'fixture',last_activity_age_ms:5}],port_bound:true,update_restore_marker:false,...extra});
+
+test('P2-1: a valid snapshot without owner_attention reports unknown/not_reported',async t=>{
+  await withSnapshot(t,goodSnapshot({owner_attention:undefined}),async f=>{
+    const report=JSON.parse((await runAsync(f.env)).stdout);
+    assert.deepEqual(report.owner_attention,{channel:'unknown',state:'unknown',reason:'not_reported',items:null});
+    const text=(await runAsync(f.env,plainArgs)).stdout;
+    assert.match(text,/Owner alerts: unknown \(not observed: the service snapshot did not report alert state\)/);
+  });
+});
+
+test('P2-3: observed faults block their layer; first_blocking follows v3 order; plain text prints layers',async t=>{
+  const cases=[
+    ['unresolved restore marker',goodSnapshot({update_restore_marker:true}),{},'unresolved_restore'],
+    ['port not bound',goodSnapshot({port_bound:false}),{},'port_not_bound'],
+    ['disk below the floor',goodSnapshot(),{DALAN_MIN_FREE_BYTES:String(2**50)},'disk_low'],
+  ];
+  for(const [label,snapshot,envExtra,id] of cases) {
+    await withSnapshot(t,snapshot,async f=>{
+      const env={...f.env,...envExtra};
+      const report=JSON.parse((await runAsync(env)).stdout);
+      const home=getLayer(report,'home_platform_service');
+      assert.equal(home.status,'blocked',label);
+      assert.ok(home.findings.some(row=>row.id===id&&row.status==='blocked'),label);
+      assert.equal(report.first_blocking,'home_platform_service',label);
+      const text=(await runAsync(env,plainArgs)).stdout;
+      assert.match(text,/setup layers:/);
+      assert.match(text,new RegExp(`home_platform_service: blocked \\(.*${id}`),label);
+      assert.match(text,/first blocking layer: home_platform_service/);
+    });
+  }
+  await withSnapshot(t,goodSnapshot(),async f=>{
+    const report=JSON.parse((await runAsync(f.env)).stdout);
+    const scope=getLayer(report,'scope_capacity_checks');
+    assert.equal(scope.facts.host_executor_ready,report.host_executor.ready);
+    assert.equal(scope.status,report.host_executor.ready?'observed':'blocked','host executor readiness drives the scope layer');
+    assert.equal(report.first_blocking,report.host_executor.ready?null:'scope_capacity_checks','a healthy home leaves the next blocked layer first');
+    assert.match((await runAsync(f.env,plainArgs)).stdout,/first blocking layer: (none|scope_capacity_checks)/);
+  });
+});
+
+test('P2-4: a refusal during an update or restart is named, not snapshot_unavailable',async t=>{
+  for(const [body,reason] of [[{error:'service_updating',retryable:true},'update_in_progress'],[{code:'bridge_quiescing',error:'restarting',retryable:true},'sealing']]) {
+    await withSnapshot(t,()=>({status:503,body}),async f=>{
+      const report=JSON.parse((await runAsync(f.env)).stdout);
+      assert.equal(report.owner_attention.reason,reason);
+      assert.equal(report.owner_attention.state,'unknown');
+      assert.equal(getLayer(report,'w2_readiness').facts.reason,reason);
+    });
+  }
+});
+
+// The real service: authentication, redaction, the update-window exemption and the audit line.
+test('server: /doctor/snapshot needs the operator key, returns only allowlisted fields, is served in an update window, and is logged',async t=>{
+  const repo=fileURLToPath(new URL('..',import.meta.url));
+  const scratch=path.join(os.homedir(),'.tmp'); fs.mkdirSync(scratch,{recursive:true});
+  const home=fs.mkdtempSync(path.join(scratch,'doc-srv-')); fs.chmodSync(home,0o700);
+  t.after(()=>fs.rmSync(home,{recursive:true,force:true}));
+  const config=path.join(home,'.config','dot-bridge'); fs.mkdirSync(config,{recursive:true,mode:0o700});
+  fs.writeFileSync(path.join(config,'workers.json'),JSON.stringify({workers:{codex:{repos:[]}}}),{mode:0o600});
+  initAsFiles(config,{publicUrl:'https://doctor.example.test'});
+  fs.writeFileSync(path.join(config,'operator.key'),'doctor-srv-operator\n',{mode:0o600});
+  const socket=path.join(home,'.local','share','dot-bridge','admin.sock');
+  const admin=(route,key)=>new Promise((resolve,reject)=>{
+    const req=http.request({socketPath:socket,path:route,method:'GET',headers:key?{'x-operator-key':key}:{},timeout:4000},res=>{
+      let text='';res.on('data',d=>text+=d);res.on('end',()=>resolve({status:res.statusCode,text}));
+    });
+    req.on('error',reject);req.end();
+  });
+  let stderr='';
+  const child=spawn(process.execPath,[path.join(repo,'src/server.mjs')],{cwd:repo,env:{PATH:process.env.PATH,HOME:home,NODE_ENV:'production',DALAN_AUTH_MODE:'builtin',DALAN_BIND_HOST:'127.0.0.1',DALAN_PORT:'0',DALAN_CATALOG_PROFILE:'stable'},stdio:['ignore','ignore','pipe']});
+  child.stderr.on('data',d=>{stderr=(stderr+d).slice(-2000);});
+  t.after(async()=>{ if(child.exitCode===null){child.kill(child.pid&&'SIGTERM');await new Promise(resolve=>{const timer=setTimeout(()=>{child.kill('SIGKILL');resolve();},4000);child.once('exit',()=>{clearTimeout(timer);resolve();});});} });
+  let ready=false;
+  for(let i=0;i<1200&&!ready;i++) {
+    if(child.exitCode!==null) throw new Error(`server exited: ${stderr}`);
+    try { ready=(await admin('/service-check','doctor-srv-operator')).status===200; } catch { /* not listening yet */ }
+    if(!ready) await new Promise(resolve=>setTimeout(resolve,50));
+  }
+  assert.ok(ready,`server did not start: ${stderr}`);
+  const refused=await admin('/doctor/snapshot');
+  assert.notEqual(refused.status,200,'no operator key must be refused');
+  const wrong=await admin('/doctor/snapshot','not-the-key');
+  assert.notEqual(wrong.status,200,'a wrong operator key must be refused');
+  assert.doesNotMatch(refused.text+wrong.text,/schema_version/);
+  const ok=await admin('/doctor/snapshot','doctor-srv-operator');
+  assert.equal(ok.status,200,ok.text);
+  const body=JSON.parse(ok.text);
+  assert.deepEqual(Object.keys(body).sort(),['captured_at_ms','owner_attention','port_bound','resource_origin','schema_version','update_restore_marker','workers']);
+  assert.deepEqual(Object.keys(body.owner_attention).sort(),['channel','reason','state']);
+  for(const row of body.workers) assert.deepEqual(Object.keys(row).sort(),['last_activity_age_ms','name']);
+  assert.equal(body.resource_origin,'https://doctor.example.test');
+  assert.equal(body.update_restore_marker,false);
+  // P2-4: an open update window refuses other admin reads but not the snapshot, which reports the marker.
+  fs.writeFileSync(path.join(home,'update-transaction.json'),JSON.stringify({home,phase:'switched'}),{mode:0o600});
+  assert.equal((await admin('/status','doctor-srv-operator')).status,503,'control: the window refuses other routes');
+  const during=await admin('/doctor/snapshot','doctor-srv-operator');
+  assert.equal(during.status,200,during.text);
+  assert.equal(JSON.parse(during.text).update_restore_marker,true);
+  // P3: the call leaves the same admin_call line other admin routes write.
+  const lines=fs.readFileSync(path.join(home,'.local','state','dot-bridge','requests.jsonl'),'utf8').split('\n').filter(Boolean).map(line=>JSON.parse(line));
+  assert.ok(lines.some(row=>row.kind==='admin_call'&&row.route==='/doctor/snapshot'&&row.method==='GET'),'snapshot call is logged');
 });

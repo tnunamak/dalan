@@ -2489,11 +2489,13 @@ const adminServer=http.createServer(async(req,res)=>{
       url.pathname=operation.legacy;
     }
     const raw=req.method==='POST'?await readBody(req):'',body=raw?JSON.parse(raw):{};
-    if(updateWindowOpen()&&!(req.method==='GET'&&url.pathname==='/service-check')) return refuseDuringUpdate(res);
+    // The authenticated read-only snapshot is exempt like /service-check: doctor must see an update or restart in progress.
+    const doctorSnapshot=url.pathname==='/doctor/snapshot'&&req.method==='GET';
+    if(updateWindowOpen()&&!(req.method==='GET'&&url.pathname==='/service-check')&&!doctorSnapshot) return refuseDuringUpdate(res);
     const quiesceControl=url.pathname==='/quiesce'&&['GET','POST'].includes(req.method);
     const serviceCheck=url.pathname==='/service-check'&&req.method==='GET';
     const metricsRead=url.pathname==='/metrics'&&req.method==='GET';
-    if(!quiesceControl&&!serviceCheck){
+    if(!quiesceControl&&!serviceCheck&&!doctorSnapshot){
       if(sealing()||(quiescing()&&((url.pathname==='/submit'&&!ownsCommittedSubmission(body))||
         (url.pathname==='/a2a-worker/step'&&body.action==='offer'))))
         return json(res,503,{...quiesceProblem(),...(url.pathname==='/submit'?{request_certainty:'declined'}:{})});
@@ -2534,13 +2536,17 @@ const adminServer=http.createServer(async(req,res)=>{
     }
     if(req.method==='GET'&&url.pathname==='/doctor/snapshot') {
       adminOperator(req);
+      log({kind:'admin_call',route:url.pathname,method:req.method});
       res.setHeader('Cache-Control','no-store');
       const capturedAt=Date.now(), alert=ownerNotices.status();
-      const lastCall=store.db.prepare('SELECT max(last_call_at) AS at FROM worker_activity WHERE worker=?');
-      const workersSeen=[...workers.workers.keys()].sort().map(name=>{
-        const at=Date.parse(lastCall.get(name).at??'');
-        return {name,last_activity_age_ms:Number.isFinite(at)&&at<=capturedAt?capturedAt-at:null};
-      });
+      let workersSeen=null;
+      try {
+        const lastCall=store.db.prepare('SELECT max(last_call_at) AS at FROM worker_activity WHERE worker=?');
+        workersSeen=[...workers.workers.keys()].sort().map(name=>{
+          const at=Date.parse(lastCall.get(name).at??'');
+          return {name,last_activity_age_ms:Number.isFinite(at)&&at<=capturedAt?capturedAt-at:null};
+        });
+      } catch { /* Store busy or closing during a restart: workers were not observed. */ }
       let origin=null, pendingRestore=null;
       try {
         const resource=new URL(oauth?.OAUTH_AUDIENCE);
