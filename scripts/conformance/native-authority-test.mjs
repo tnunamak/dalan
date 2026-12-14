@@ -108,7 +108,14 @@ test('native MUST A1: revoked holder cannot mutate a claim and leaves no claim-s
   live.clear();
   let error;
   try { f.store.progress(id, claim.claim_id, 'must be refused', 'subject', false, 'alpha', null, { key: 'progress', revision: claim.revision }, 'connection-a'); } catch (e) { error = e; }
-  const after = jobSnapshot(f.store, id);
+  const observed = jobSnapshot(f.store, id);
+  // v3 records a credential revocation as its own observed fact (target-architecture-v3.md "separately observed facts";
+  // contract-versions.md CS-24): exactly one credential_revoked event for this claim. It is an observation, not a
+  // mutation, so it is checked here and every other table and file must be unchanged.
+  const facts = observed.rows.continuing_events.filter(row => !before.rows.continuing_events.some(old => old.seq === row.seq));
+  assert.deepEqual(facts.map(row => [row.kind, row.claim_id, row.reason]), [['credential_revoked', claim.claim_id, 'connection_not_live']],
+    'the refusal records the revoked connection once, as its own fact');
+  const after = { ...observed, rows: { ...observed.rows, continuing_events: observed.rows.continuing_events.filter(row => !facts.includes(row)) } };
   const assertRefusal = result => {
     assert.equal(result.error?.destination?.error, 'connection_not_live', 'refusal code must be connection_not_live');
     assert.deepEqual(result.after, before, 'refusal must leave every job table and file unchanged');
