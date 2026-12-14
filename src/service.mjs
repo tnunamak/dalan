@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import net from 'node:net';
 import { spawnSync } from 'node:child_process';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { isIP } from 'node:net';
 import { defaultPath } from './paths.mjs';
@@ -20,6 +20,7 @@ import { routeCustodyPath } from './route-custody.mjs';
 import { muteableTerminal, runRouteSetup } from './route-setup.mjs';
 import { readRouteSetting } from './route-setting.mjs';
 import { observeServiceHome, homeStorageRefusal, storageObservationRecord } from './home-storage.mjs';
+import { MANIFEST_SCHEMA, managedEntries, verifyManagedEntries, handEdited, driftRefusal } from './service-manifest.mjs';
 import { acquirePrivateLock } from './service-update-lock.mjs';
 import { autoUpdateUnits, setAutoUpdate } from './service-auto-update.mjs';
 import { serviceHomeFor, readDefaultHome, recordDefaultHome, forgetDefaultHome, DEFAULT_SERVICE_HOME } from './default-home.mjs';
@@ -600,6 +601,12 @@ async function installServiceLocked(o, seams) {
   }
   let replaceLegacyUnit = false;
   let updateNeedsReplace = false;
+  // A generated unit the owner edited by hand is never overwritten. A receipt without a manifest has nothing to compare.
+  // launchd plists are regenerated and reloaded by design when they differ, so only systemd units are fenced here.
+  if (!mac && !o.writeUnitsOnly && previous) {
+    const edited = handEdited(verifyManagedEntries(previous));
+    if (edited.length) fail(driftRefusal(edited[0]));
+  }
   // Check every collision before creating the bridge home or the first unit file.
   if (mac && !o.writeUnitsOnly) {
     // Disabling also touches the update agent; refuse an unowned plist before route allocation.
@@ -769,15 +776,16 @@ async function installServiceLocked(o, seams) {
   writeAtomic(homeFiles.resourceFile, `${routeReply.published}/${homeFiles.secret}/mcp\n`);
   // Record the milestone only after the existing install finished publishing
   // its local connector file. This receipt does not assert current readiness.
-  if (installed.install_phase !== 'completed' || installed.enrollment_pending === true || !requireRecordedPlan || !requireRecordedHome ||
-      JSON.stringify([installed.storage_class, installed.storage_observation]) !== JSON.stringify([storageFields.storage_class, storageFields.storage_observation])) {
-    Object.assign(installed, storageFields);
-    installed.install_home_sha256 = homeBinding;
-    installed.install_plan_sha256 = planDigest;
-    installed.install_phase = 'completed';
-    delete installed.enrollment_pending;
-    writeServiceReceipt(receiptFile, `${JSON.stringify(installed, null, 2)}\n`);
-  }
+  // Every install run records its own operation id and the fingerprints of the files it manages, as they are on disk now.
+  Object.assign(installed, storageFields, {
+    manifest_schema: MANIFEST_SCHEMA, operation_id: randomUUID(),
+    managed_entries: managedEntries(unitDir, [...Object.keys(files), ...(mac ? [`${labels.update}.plist`] : [])]),
+  });
+  installed.install_home_sha256 = homeBinding;
+  installed.install_plan_sha256 = planDigest;
+  installed.install_phase = 'completed';
+  delete installed.enrollment_pending;
+  writeServiceReceipt(receiptFile, `${JSON.stringify(installed, null, 2)}\n`);
   // The connector is ready. Leftover staging files from an interrupted install are best-effort cleanup.
   try {
     for (const name of fs.readdirSync(configDir)) {

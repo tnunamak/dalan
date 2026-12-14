@@ -4,6 +4,8 @@ import os from 'node:os';
 import { randomUUID, createHash } from 'node:crypto';
 import { defaultPath } from './paths.mjs';
 import { acquireUpdateLock } from './service-update-lock.mjs';
+import { MANIFEST_SCHEMA, managedEntries, mergeManagedEntries, verifyManagedEntries, handEdited, driftRefusal } from './service-manifest.mjs';
+import { autoUpdateUnits } from './service-auto-update.mjs';
 import { writeAtomic } from './as-files.mjs';
 import { observeServiceHome, homeStorageRefusal, storageObservationRecord } from './home-storage.mjs';
 import { historyState } from './restore-witness.mjs';
@@ -194,6 +196,25 @@ function rewriteUnit(file, current, home) {
   const execLine = lines[i].slice('ExecStart='.length), nodeBin = execLine.slice(0, execLine.indexOf(' '));
   lines.splice(i + 1, 0, `ExecStartPre=${nodeBin} ${current}/bin/dalan.mjs service recover --home ${home} --quiet`);
   atomic(file, lines.join('\n')); fs.chmodSync(file, st.mode & 0o777); return before;
+}
+// At commit the unit was just rewritten: refresh its fingerprint and start a new operation. A legacy receipt gets its manifest now,
+// from the unit this update wrote plus any auto-update unit that is exactly what this release would generate.
+function recordManifest(receipt, unitFile, home) {
+  receipt.manifest_schema = MANIFEST_SCHEMA;
+  receipt.operation_id = randomUUID();
+  if (!unitFile) return;
+  const dir = path.dirname(unitFile), names = [path.basename(unitFile)];
+  if (Array.isArray(receipt.managed_entries)) { receipt.managed_entries = mergeManagedEntries(receipt.managed_entries, managedEntries(dir, names)); return; }
+  const unrecorded = [];
+  try {
+    for (const [name, text] of Object.entries(autoUpdateUnits({ home, unit: receipt.unit, node: receipt.node }).files)) {
+      const file = path.join(dir, name);
+      if (!fs.existsSync(file)) continue;
+      if (fs.lstatSync(file).isFile() && fs.readFileSync(file, 'utf8') === text) names.push(name); else unrecorded.push(file);
+    }
+  } catch { /* the units cannot be generated for this receipt: record the main unit only */ }
+  receipt.managed_entries = managedEntries(dir, names);
+  if (unrecorded.length) receipt.managed_entries_unrecorded = unrecorded;
 }
 function select(home, repo) {
   const current = path.join(home, 'current'), tmp = path.join(home, `.current-${randomUUID()}`);
@@ -432,6 +453,12 @@ export async function updateService({ home, check = false, yes = false, retry = 
     const storage = observeServiceHome(home, { observe: seams.observeHomeStorage, statfs: seams.statfs, exists: seams.exists });
     const storageRefusal = homeStorageRefusal(storage);
     if (storageRefusal) fail(storageRefusal);
+    // A generated file the owner edited by hand is never overwritten. A legacy receipt (no manifest) is never refused here.
+    const edited = handEdited(verifyManagedEntries(receipt));
+    if (edited.length) {
+      result = { outcome: 'managed_entry_drift', phase, message: driftRefusal(edited[0]).replace('then run install again', 'then run update again') };
+      return result;
+    }
     let current = path.join(home, 'current');
     let oldRepo = fs.existsSync(current) ? fs.realpathSync(current) : receipt.repo;
     if (!oldRepo || !fs.existsSync(oldRepo)) fail('current service repository is missing');
@@ -504,6 +531,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
       if (mismatch) { const e = new Error(`updated service ${mismatch[1]}`); e.cutoverOutcome = mismatch[0]; throw e; }
       phase = 'commit';
       receipt.repo = candidate; receipt.version = r.version; receipt.release_integrity = r.dist.integrity;
+      recordManifest(receipt, unitFile, home);
       receipt.storage_observation = storageObservationRecord(storage); // storage_class is the owner's declaration; only install writes it
       atomic(receiptFile, JSON.stringify(receipt));
       fs.rmSync(defaultPath(home, '.config/dot-bridge', 'service-catalog.json'), { force: true });
@@ -577,8 +605,12 @@ export async function updateService({ home, check = false, yes = false, retry = 
 // Only outcomes persisted by updateService are accepted; recovery commands return their own ephemeral status.
 const UPDATE_RESULT_OUTCOMES = new Set([
   'update_available', 'up_to_date', 'skipped_failed_release', 'connector_refresh_required',
+<<<<<<< HEAD
   'updated', 'failed', 'rolled_back', 'rollback_failed', 'commit_uncertain',
   'candidate_migration_failed', 'candidate_schema_mismatch', 'candidate_issuer_mismatch', 'candidate_workspace_mismatch',
+=======
+  'updated', 'failed', 'rolled_back', 'rollback_failed', 'commit_uncertain', 'managed_entry_drift',
+>>>>>>> 6d1fdecd (Install and update refuse to overwrite a unit you edited by hand)
 ]);
 
 // Persisted fields written by updateService; do not publish arbitrary file keys.

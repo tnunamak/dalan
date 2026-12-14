@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { defaultPath } from './paths.mjs';
 import { matchesStoredServiceHome, serviceHomeDirectoryDigest } from './service-home-binding.mjs';
+import { verifyManagedEntries } from './service-manifest.mjs';
 import { installPlanBindingMatches } from './service-plan-binding.mjs';
 
 const maxReceiptBytes = 64 * 1024;
@@ -52,10 +53,13 @@ export function readServiceReadiness(home) {
     if (Object.hasOwn(receipt, 'install_home_sha256') &&
         !matchesStoredServiceHome(receipt, serviceHomeDirectoryDigest(home, parent))) return unknown('installer-home-binding-mismatch');
     if (!installPlanBindingMatches(receipt)) return unknown('installer-plan-binding-mismatch');
-    if (receipt.enrollment_pending) return report('enrollment-pending', 'installer-enrollment-pending');
-    if (receipt.install_phase === 'prepared') return report('prepared', 'installer-install-prepared');
-    if (receipt.install_phase === 'completed') return report('completed', 'installer-install-completed');
-    return report('recorded', 'installer-record-present');
+    const manifest = verifyManagedEntries(receipt);
+    const recorded = (installation, reason) => ({ ...report(installation, reason), managed_entries: manifest.status,
+      ...(manifest.drifted.length ? { managed_entries_drifted: manifest.drifted.map(entry => entry.path) } : {}) });
+    if (receipt.enrollment_pending) return recorded('enrollment-pending', 'installer-enrollment-pending');
+    if (receipt.install_phase === 'prepared') return recorded('prepared', 'installer-install-prepared');
+    if (receipt.install_phase === 'completed') return recorded('completed', 'installer-install-completed');
+    return recorded('recorded', 'installer-record-present');
   } catch (error) {
     return error.code === 'ENOENT' ? missing() : unusable();
   } finally {

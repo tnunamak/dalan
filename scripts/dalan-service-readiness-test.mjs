@@ -106,6 +106,7 @@ const json = (home, selected = home) => {
 };
 const report = (installation, reason) => ({
   schema_version: 1, installation, reason, runtime: 'not-checked', managed_readiness: 'unqualified',
+  ...(installation === 'unknown' ? {} : { managed_entries: 'unrecorded' }),
 });
 
 

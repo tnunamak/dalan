@@ -122,7 +122,7 @@ test('new installs default off and retries preserve the saved update choice', as
     assert(receipt.unit_dir.startsWith(f.root));
     assert(calls.some(call => call[2] === 'enable' && call.some(arg => arg.endsWith('-update.timer'))));
     const oldReceipt = { ...receipt };
-    for (const key of ['repo', 'node', 'unit_dir', 'auto_update']) delete oldReceipt[key];
+    for (const key of ['repo', 'node', 'unit_dir', 'auto_update', 'managed_entries', 'manifest_schema', 'operation_id']) delete oldReceipt[key]; // a legacy receipt has no manifest
     fs.writeFileSync(path.join(f.config, 'service-install.json'), JSON.stringify(oldReceipt));
     const serviceFile = path.join(receipt.unit_dir, `${receipt.unit}.service`);
     fs.writeFileSync(serviceFile, fs.readFileSync(serviceFile, 'utf8')
