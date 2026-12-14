@@ -144,6 +144,10 @@ export const COMMANDS = [
   { name: 'pause', group: 'operator', summary: 'Stop handing out new jobs', usage: 'dalan pause --reason TEXT' },
   { name: 'resume', group: 'operator', summary: 'Resume handing out jobs', usage: 'dalan resume' },
   // Reachable, but not on the first screen.
+  { name: 'backup', summary: 'Copy the bridge database, safe while the bridge runs', usage: 'dalan backup [--out FILE] [--json]',
+    detail: ['Writes a complete, consistent copy of the bridge database (mode 0600) and prints its path, size and schema version. The bridge can keep running.', 'Without --out the copy is named bridge.db.backup-<UTC time>.bak beside the database. An existing file is never overwritten.', 'The copy holds the database only; see docs/operations.md#backups for the keys and other files a full recovery needs.'] },
+  { name: 'restore', summary: 'List or restore a backup of the bridge database', usage: 'dalan restore --list [--dir DIR] [--json] | dalan restore FILE [--yes] [--json]',
+    detail: ['--list shows the copies made before upgrades and by dalan backup, with their schema version and whether this Dalan can open each one.', 'restore FILE checks the file, then prints a plan. With --yes it moves the current database aside under a kept name (never deletes it), puts the copy in place and runs restore-check. The service must be stopped first.', 'Jobs created after the backup are not in the restored copy; the plan says how many. See docs/dalan-upgrade.md#go-back-to-an-earlier-version.'] },
   { name: 'quiesce', summary: 'Drain new work and seal mutations for restart', usage: 'dalan quiesce on|off|status|drain|seal [--json]',
     detail: ['drain stops new offers and claims while workers can progress, ask and consume answers, renew, or finish work they hold. seal stops further changes, including worker reads that would update the lease. Wait for status to report phase sealed before stopping the bridge and copying state.', '', 'on selects the legacy freeze. off reopens the gate. A restart also reopens the gate.'] },
   { name: 'artifact', summary: 'Download a job artifact', usage: 'dalan artifact ID --output PATH' },

@@ -324,6 +324,41 @@ A job's sender can attach command tools: `dalan submit --worker NAME --tool FILE
 
 The owner defines what a tool may name in `lent-exec.json` next to `checks.json` (`DALAN_LENT_EXEC_FILE` overrides the path): `resources` (names that serialize runs, first in first out) and `environments` (`variables`, `env_files` of secrets at mode 0600, `path`, and `limits` of `wall_ms`, `memory_bytes`, `tasks`, `cpu_weight`, `nice`). `default` always exists: 4 hours, 8 GiB, 2048 tasks, nice 10. Secret values from `env_files` are masked in everything a worker reads. Limits: 3 active runs per worker, 6 per bridge, 8 queued. Finished runs keep their log and files 3 days and their manifest and row 30 days. Owner commands: `dalan run list|get|tail|files|cancel|purge`. A tool refused at submit names why: `attach_requires_owner`, `environment_unknown`, `resource_unknown`, `systemd_unavailable`, `tool_name_in_use`, `invalid_tool`.
 
+## Backups
+
+`dalan backup` writes a complete, consistent copy of the bridge database while the bridge runs. The copy is mode 0600, and the command prints its path, size and schema version. It never overwrites a file.
+
+```sh
+dalan backup                              # bridge.db.backup-<UTC time>.bak beside the database
+dalan backup --out /mnt/other-disk/dalan/bridge.db.$(date -u +%Y%m%dT%H%M%SZ).bak
+dalan restore --list --dir /mnt/other-disk/dalan   # what is on the other disk
+```
+
+The copy holds the bridge database only: jobs, reports, claims and history. It does not hold the keys (`bridge.db.secrets/storage.key`, `as-storage.key`), owner receipts, artifact bytes or the delivery-acknowledgment ledger. For a disk failure, back those up too; the [full recipe](#backup-and-operational-rollback) lists them. A database copy without its storage key cannot decrypt stored subscription secrets.
+
+**Copy to another disk on a schedule.** Run the command as the user that owns the bridge, with the service's own `HOME` or `DALAN_HOME`. A systemd user timer:
+
+```ini
+# ~/.config/systemd/user/dalan-backup.service
+[Service]
+Type=oneshot
+Environment=DALAN_HOME=/home/you/dalan-home
+ExecStart=/bin/sh -c 'dalan backup --out /mnt/other-disk/dalan/bridge.db.$(date -u +%%Y%%m%%dT%%H%%M%%SZ).bak'
+
+# ~/.config/systemd/user/dalan-backup.timer
+[Timer]
+OnCalendar=hourly
+Persistent=true
+[Install]
+WantedBy=timers.target
+```
+
+Enable it with `systemctl --user enable --now dalan-backup.timer`. The cron form is `0 * * * * DALAN_HOME=/home/you/dalan-home dalan backup --out /mnt/other-disk/dalan/bridge.db.$(date -u +\%Y\%m\%dT\%H\%M\%SZ).bak`. Dalan does not delete manual backups; prune the other disk yourself (for example `find /mnt/other-disk/dalan -name 'bridge.db.*.bak' -mtime +14 -delete`). If the target disk is full or missing, the command exits non-zero and leaves no partial file, so a failing timer shows up in `systemctl --user status dalan-backup.service`.
+
+**Pre-upgrade copies.** Before a new Dalan changes the schema of an existing database, it saves `bridge.db.pre-v<old schema>-<UTC time>.bak` beside it (mode 0600, the three newest are kept). `dalan restore --list` shows these and the manual backups, with each copy's schema version and whether this installed Dalan can open it.
+
+**Restore.** `dalan restore FILE` checks the file (SQLite `integrity_check`, a Dalan database, a schema this Dalan can open) and prints a plan. With `--yes`, and only while the service is stopped, it moves the current database and its `-wal`, `-shm` and `-journal` files aside to `bridge.db.replaced-<UTC time>`, copies the backup in with mode 0600 and runs the [restore check](#backup-and-operational-rollback). It never deletes the database it replaces; delete that file yourself when you no longer need it. Jobs created after the backup are not in the restored copy, and the plan says how many. Only `bridge.db` changes: keys, receipts, artifacts and the acknowledgment ledger stay as they are, so a notice the receiver already accepted is not sent again. See [Go back to an earlier version](dalan-upgrade.md#go-back-to-an-earlier-version).
+
 ## Upgrade and rollback
 
 The package version and the bridge database schema number are separate (Dalan 0.9.76 supports schema 82; the release notes give the number for each release). Stop the service and every other writer before making a backup or replacing files; keep them stopped until the complete backup set is captured. Keep each backup set consistent: include `<home>/.local/share/dalan/bridge.db`, `delivery-acks.db`, `notify-sent.db`, `<config>/dalan/as.sqlite` when built-in authorization is used, the private `<config>/dalan` files, owner receipts in `<home>/.local/share/dalan/receipts`, and artifact ownership entries in `<home>/.local/share/dalan/artifact-index`. Preserve file permissions. Do not copy either `bridge.db.secrets/owner.sqlite` or `as-owner.sqlite` lock database; recreate them locally after restoring with the service stopped, as described above. If external OAuth is used, its issuer database is managed separately and is not part of this bridge backup.

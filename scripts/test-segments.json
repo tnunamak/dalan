@@ -594,5 +594,6 @@
   "timeout --kill-after=5s 300s nice -n 10 node --test scripts/prepared-env-test.mjs",
   "node scripts/publish-from-any-client-test.mjs",
   "node --test scripts/forge-verification-test.mjs",
-  "node --test src/refusals-and-upgrade-safety.test.mjs"
+  "node --test src/refusals-and-upgrade-safety.test.mjs",
+  "node --test scripts/backup-restore-test.mjs"
 ]
