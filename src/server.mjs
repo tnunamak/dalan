@@ -811,13 +811,9 @@ const questionPurpose=value=>{
   if(!QUESTION_PURPOSES.includes(value)) throw new Error(`invalid purpose: use ${QUESTION_PURPOSES.join(' or ')}`);
   return value;
 };
-// Any question with a purpose other than clarification is answered by a person holding the operator key. The owner
-// capability alone, which a parent model may hold, is refused before anything is stored.
-function requireOperatorForHumanQuestion(req,requestId,questionId) {
-  const purpose=store.questionPurpose(requestId,questionId);
-  if(purpose===null||purpose==='clarification') return;
-  try { adminOperator(req); }
-  catch { throw new Error(`FORBIDDEN: question ${questionId} on ${requestId} has purpose ${purpose}, reserved for a human; answering it needs the operator key, not the owner capability alone`); }
+// The Store refuses a human-only question unless the caller states operator authority; this says what the request holds.
+function answerAuthority(req) {
+  try { adminOperator(req); return 'operator'; } catch { return 'owner'; }
 }
 
 const event = {
@@ -3462,9 +3458,9 @@ const adminServer=http.createServer(async(req,res)=>{
     if(url.pathname==='/note'&&req.method==='POST') { const requestId=id(body.id); adminOwner(req,requestId); return json(res,200,store.note(requestId,body.text)); }
     if(url.pathname==='/answer'&&req.method==='POST') {
       const requestId=id(body.id); adminOwner(req,requestId);
-      const questionId=str(body.question_id,'question_id',128); requireOperatorForHumanQuestion(req,requestId,questionId);
+      const questionId=str(body.question_id,'question_id',128);
       const result=store.answerQuestion(requestId,questionId,str(body.text,'text',4096),
-        {key:body.command_key,revision:body.expected_revision},req.headers['x-owner-capability']);
+        {key:body.command_key,revision:body.expected_revision},req.headers['x-owner-capability'],answerAuthority(req));
       // A conflict is an already committed receipt, not a Store exception that would roll it back.
       const conflict=result.disposition==='conflict';
       return json(res,conflict?409:200,{...result,...(conflict?{code:'answer_conflict',error:'answer_conflict: the same command key recorded a different answer'}:{}),

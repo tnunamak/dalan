@@ -150,6 +150,9 @@ export function validateProtocol(value) {
 }
 
 const questionError=(code,message)=>Object.assign(new Error(`${code}: ${message}`),{code});
+// Who is answering. A purpose other than clarification marks a question only a human may answer, so the Store refuses it
+// unless the caller states 'operator' authority. A caller that states nothing, or 'owner', has owner authority only.
+export const ANSWER_AUTHORITIES=['operator','owner'];
 const staleQuestion=()=>Object.assign(new Error('This question is no longer open for answers.'),{code:'stale_question'});
 // A purpose other than clarification marks a question only a human may answer. SQLite cannot change a CHECK in place, so the schema 67 list below is the whole set.
 // A bridge handoff starts with a separate short deadline. Observing or replaying the grant never starts it.
@@ -4503,15 +4506,24 @@ export class Store {
       throw new Error(JSON.stringify({...refusal,message:`The lease for question ${question.question_id} on ${id} expired. Ask the worker to reclaim this assignment and ask a new question with a new ID; then answer that new question. This unanswered question remains an audit fact and grants no authority.`}));
     }
   }
-  answerQuestion(id,questionId,text,ctx=null,ownerToken=null) {
-    if(this.isProtocolJob(id)) return answerProtocolQuestion(this,id,questionId,text,ownerToken,ctx);
+  // A human-only question refuses an answer that does not state operator authority, before any row, receipt, wake or event is written.
+  assertAnswerAuthority(id,questionId,authority) {
+    if(authority!==undefined&&!ANSWER_AUTHORITIES.includes(authority)) throw new Error(`invalid answer authority: use ${ANSWER_AUTHORITIES.join(' or ')}`);
+    const purpose=this.questionPurpose(id,questionId);
+    if(purpose===null||purpose==='clarification'||authority==='operator') return;
+    throw questionError('FORBIDDEN',`question ${questionId} on ${id} has purpose ${purpose}, reserved for a human; answering it needs the operator key, not the owner capability alone`);
+  }
+  answerQuestion(id,questionId,text,ctx=null,ownerToken=null,authority=undefined) {
+    if(this.isProtocolJob(id)) return answerProtocolQuestion(this,id,questionId,text,ownerToken,ctx,authority);
     // The HTTP owner boundary supplies the command envelope (possibly without a key). Retain the
     // unwrapped Store primitive for internal callers that ask for its existing exception behavior.
-    if(ctx===null) return this.transaction(()=>this.answerQuestionInTransaction(id,questionId,text,true));
-    return this.transaction(()=>this.answerOrdinaryWithReceipt(id,questionId,text,ctx.key));
+    if(ctx===null) return this.transaction(()=>this.answerQuestionInTransaction(id,questionId,text,true,authority));
+    return this.transaction(()=>this.answerOrdinaryWithReceipt(id,questionId,text,ctx.key,authority));
   }
-  answerOrdinaryWithReceipt(id,questionId,text,key) {
+  answerOrdinaryWithReceipt(id,questionId,text,key,authority) {
     if(!this.db.isTransaction)protocolError('transaction_required');
+    // Stale and conflict outcomes commit a receipt, so a human-only question is refused before any of them.
+    this.assertAnswerAuthority(id,questionId,authority);
     validateQuestion(questionId,text);
     const keyed=key!==undefined&&key!==null;
     if(keyed&&(typeof key!=='string'||key.length<1||key.length>512))throw new Error('invalid command_key');
@@ -4539,7 +4551,7 @@ export class Store {
     const park=parkFor(this.db,id,questionId);
     if(park&&park.state!=='declined'&&question.answered_at===null) {
       if(park.state!=='parked'||this.nowMs()>=park.expires_ms||!['queued','claimed'].includes(assignment.status))return record('stale');
-      this.answerQuestionInTransaction(id,questionId,text);
+      this.answerQuestionInTransaction(id,questionId,text,false,authority);
       return record('answered');
     }
     const declined=this.db.prepare('SELECT 1 FROM continuing_question_declines WHERE request_id=? AND question_id=?').get(id,questionId);
@@ -4552,11 +4564,12 @@ export class Store {
     const claim=this.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id);
     if(assignment.status!=='claimed'||claim?.state!=='active'||claim.claim_id!==question.claim_id||
       claim.epoch!==question.epoch||this.leaseExpired(claim))return record('stale');
-    this.answerQuestionInTransaction(id,questionId,text);
+    this.answerQuestionInTransaction(id,questionId,text,false,authority);
     return record('answered');
   }
-  answerQuestionInTransaction(id,questionId,text,allowExactReplay=false) {
+  answerQuestionInTransaction(id,questionId,text,allowExactReplay=false,authority=undefined) {
     if(!this.db.isTransaction)protocolError('transaction_required');
+    this.assertAnswerAuthority(id,questionId,authority);
     validateQuestion(questionId,text);
     const assignment=this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id);
     if(!assignment) throw new Error('assignment not found');

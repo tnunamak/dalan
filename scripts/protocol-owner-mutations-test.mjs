@@ -60,6 +60,15 @@ try {
     new Date(now+86400000).toISOString(),subject,'dot');
   const id='answer-case',claim=submit(id);
   ask(id,claim,'question');
+  // W2b-20: a human-only protocol question refuses an answer without stated operator authority, before the command receipt or any event.
+  const humanId='human-answer-case',humanClaim=submit(humanId);
+  store.askQuestion(humanId,humanClaim.claim_id,'secret','Please authenticate',subject,'dot',
+    {...context(humanId,'ask-secret'),epoch:humanClaim.epoch},null,'authentication');
+  const humanCommand=context(humanId,'human-answer-key');
+  unchanged(humanId,()=>answerProtocolQuestion(store,humanId,'secret','yes',token,humanCommand),/FORBIDDEN/);
+  unchanged(humanId,()=>answerProtocolQuestion(store,humanId,'secret','yes',token,humanCommand,'owner'),/FORBIDDEN/);
+  unchanged(humanId,()=>store.answerQuestion(humanId,'secret','yes',humanCommand,token),/FORBIDDEN/);
+  assert.equal(answerProtocolQuestion(store,humanId,'secret','yes',token,humanCommand,'operator').answered,true);
   const command=context(id,'answer-key');
   unchanged(id,()=>answerProtocolQuestion(store,id,'question','yes','wrong',command),/owner/);
   unchanged(id,()=>answerProtocolQuestion(store,id,'question','yes',token,{...command,revision:0}),/revision_conflict/);

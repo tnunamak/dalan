@@ -11,10 +11,10 @@ export function requesterCancelReason(value) {
 }
 
 const flatten=receipt=>({...receipt.value,revision:receipt.revision});
-export function answerProtocolQuestion(store,id,questionId,text,ownerToken,ctx) {
+export function answerProtocolQuestion(store,id,questionId,text,ownerToken,ctx,authority) {
   return store.transaction(()=>flatten(executeProtocolOwnerCommand(store,id,ownerToken,
     {...ctx,operation:'answer',args:{questionId,text}},()=>{
-      const value=store.answerQuestionInTransaction(id,questionId,text);
+      const value=store.answerQuestionInTransaction(id,questionId,text,false,authority);
       store.protocolEventInTransaction(id,'answered',{question_id:questionId});
       return value;
     })));
