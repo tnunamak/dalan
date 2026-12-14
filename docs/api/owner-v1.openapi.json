@@ -43,9 +43,9 @@
     "/owner/v1/job/submit": {
       "post": {
         "operationId":"ownerSubmit",
-        "description":"Submit authorized work with the existing owner's work order. Reconcile an uncertain reply under the original identity before retrying.",
+        "description":"Submit authorized work with the existing owner's work order. A definitive opt-in admission deferral returns 409. Reconcile an uncertain reply under the original identity before retrying.",
         "requestBody":{"$ref":"#/components/requestBodies/Submit"},
-        "responses":{"200":{"$ref":"#/components/responses/OwnerJson"},"default":{"$ref":"#/components/responses/OwnerProblem"}}
+        "responses":{"200":{"$ref":"#/components/responses/OwnerJson"},"409":{"$ref":"#/components/responses/OwnerAdmissionDeferred"},"default":{"$ref":"#/components/responses/OwnerProblem"}}
       }
     },
     "/owner/v1/job/submit-w2": {
@@ -57,7 +57,7 @@
           {"type":"object","required":["command_key","w2_return"],"properties":{"w2_return":{"type":"object","required":["kind","minimum_seconds"],
             "additionalProperties":false,"properties":{"kind":{"const":"owner-report"},"minimum_seconds":{"type":"integer","minimum":1},"accept_seconds":{"type":"integer","minimum":1,"maximum":2592000}}}}}
         ]}}}},
-        "responses":{"200":{"$ref":"#/components/responses/OwnerJson"},"default":{"$ref":"#/components/responses/OwnerProblem"}}
+        "responses":{"200":{"$ref":"#/components/responses/OwnerJson"},"409":{"$ref":"#/components/responses/OwnerAdmissionDeferred"},"default":{"$ref":"#/components/responses/OwnerProblem"}}
       }
     },
     "/owner/v1/job/preview-w2": {
@@ -96,10 +96,15 @@
             "inputs":{"type":"array","items":{"type":"object"}},"expected_output":{"type":"string"},"execution_scope":{"type":"string"}}}}}}}}},
     "responses":{
       "OwnerJson":{"description":"The corresponding existing owner result or non-mutating preview verdict.","content":{"application/json":{"schema":{"type":"object"}}}},
-      "OwnerProblem":{"description":"Fixed safe request, unavailable resource, wrong method, or unavailable service problem.","content":{"application/problem+json":{"schema":{"$ref":"#/components/schemas/Problem"}}}}
+      "OwnerProblem":{"description":"Fixed safe request, unavailable resource, wrong method, or unavailable service problem.","content":{"application/problem+json":{"schema":{"$ref":"#/components/schemas/Problem"}}}},
+      "OwnerAdmissionDeferred":{"description":"Definitive admission deferral: this submit attempt did not queue work.","content":{"application/problem+json":{"schema":{"$ref":"#/components/schemas/AdmissionDeferred"}}}}
     },
     "schemas":{
       "JobId":{"type":"string","pattern":"^[A-Za-z0-9_-]{8,128}$"},
+      "AdmissionDeferred":{"type":"object","required":["type","title","status","detail"],"properties":{
+        "type":{"const":"urn:dalan:owner-problem:admission-deferred"},"title":{"type":"string"},"status":{"const":409},"detail":{"type":"string"},
+        "retry_after_seconds":{"type":"integer","minimum":60,"maximum":3600}
+      },"additionalProperties":false},
       "Problem":{"type":"object","required":["type","title","status","detail"],"properties":{
         "type":{"type":"string","enum":["urn:dalan:owner-problem:owner-not-found","urn:dalan:owner-problem:unsupported-method","urn:dalan:owner-problem:owner-store-unavailable","urn:dalan:owner-problem:invalid-owner-request"]},
         "title":{"type":"string"},"status":{"type":"integer","enum":[400,404,405,503]},"detail":{"type":"string"}
