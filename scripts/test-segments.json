@@ -613,5 +613,7 @@
   "node --test scripts/evidence-minimum-test.mjs",
   "node --test scripts/w2b-question-controls-test.mjs",
   "node --test scripts/wake-on-result-test.mjs",
-  "node --test scripts/wake-on-result-route-test.mjs"
+  "node --test scripts/wake-on-result-route-test.mjs",
+  "node --test scripts/w2-owner-policy-test.mjs",
+  "node --test scripts/w2-installation-test.mjs"
 ]

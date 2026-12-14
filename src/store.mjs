@@ -45,6 +45,8 @@ import {migrateLentSnapshotRetention} from './lent-snapshot.mjs';
 import {migrateProtocolOwnerWaiters,materializeProtocolWaiters} from './protocol-owner-waiters.mjs';
 import {bindW2Return,migrateW2ReturnJournal,readW2Admission,readW2Archive,readW2Return,recordW2Lifecycle,w2ReturnIntent} from './w2-return-journal.mjs';
 import {createW2InboxPositions,migrateW2InboxPositions} from './w2-inbox-question.mjs';
+import {migrateW2OwnerPolicy} from './w2-owner-policy.mjs';
+import {migrateW2Installation} from './w2-installation.mjs';
 import {finishProtocol} from './protocol-finish.mjs';
 import {answerProtocolQuestion,cancelProtocolJob} from './protocol-owner-mutations.mjs';
 import {defineProtocolRetentionInTransaction,assertProtocolAvailable as checkProtocolAvailable} from './protocol-retention.mjs';
@@ -1396,6 +1398,8 @@ export class Store {
       migrateLentSnapshotRetention(this.db);
       migrateW2ReturnJournal(this.db);
       migrateW2InboxPositions(this.db);
+      migrateW2OwnerPolicy(this.db);
+      migrateW2Installation(this.db);
       migrateRequesterAllowance(this.db);
       guardDelegatedDeliveryStates(this.db);
       // The lifecycle type list grows without a schema step of its own (work_started joined after 72). A table built

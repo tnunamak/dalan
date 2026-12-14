@@ -1,0 +1,208 @@
+// W2.2 paired installation: the principal that receives owner events and starts sessions for the owner, separate from the
+// owner's own capability (docs/design/target-architecture-v3.md:346,366,373,374). One active incarnation per (owner, harness).
+// Re-pairing advances the incarnation and fences the predecessor in the same transaction; de-pairing revokes on the next
+// Store operation. Credentials are short-lived and stored only as hashes. Receipts are signed with a per-incarnation key.
+import {createHash,createPublicKey,generateKeyPairSync,randomBytes,verify as verifySignature} from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+
+export const CREDENTIAL_TTL_MS=15*60*1000;
+/** One declared verification-overlap window for a rotated receipt key (v3:374, proposed max 15 minutes). */
+export const KEY_OVERLAP_MS=15*60*1000;
+/** v3:374: an isolated owner OS account is the qualified default; a same-UID shared setup is visibly unqualified for
+ *  protected automatic dispatch. */
+export const ISOLATION=Object.freeze({isolated:'isolated-account',sameUid:'same-uid'});
+
+const NAT=value=>Number.isSafeInteger(value)&&value>=0;
+const NAME=/^[A-Za-z0-9_.:@-]{1,128}$/;
+const HARNESS=/^[a-z][a-z0-9-]{0,31}$/;
+const sha=value=>createHash('sha256').update(value).digest('hex');
+const noFence=()=>{};
+
+function requireTransaction(db) { if(!db.isTransaction) throw new Error('w2_transaction_required'); }
+
+export function migrateW2Installation(db) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS w2_installations(
+      installation_id TEXT PRIMARY KEY, owner_ref TEXT NOT NULL, harness TEXT NOT NULL,
+      incarnation INTEGER NOT NULL CHECK(incarnation>=1), state TEXT NOT NULL CHECK(state IN ('active','revoked')),
+      isolation TEXT NOT NULL CHECK(isolation IN ('isolated-account','same-uid')), os_uid INTEGER,
+      paired_at_ms INTEGER NOT NULL, revoked_at_ms INTEGER, refresh_hash TEXT);
+    CREATE UNIQUE INDEX IF NOT EXISTS w2_installations_single_active ON w2_installations(owner_ref,harness) WHERE state='active';
+    CREATE TABLE IF NOT EXISTS w2_installation_keys(
+      installation_id TEXT NOT NULL, incarnation INTEGER NOT NULL, kid TEXT NOT NULL, public_key_pem TEXT NOT NULL,
+      valid_from_ms INTEGER NOT NULL, retired_at_ms INTEGER, PRIMARY KEY(installation_id,kid));
+    CREATE TABLE IF NOT EXISTS w2_installation_credentials(
+      credential_hash TEXT PRIMARY KEY, installation_id TEXT NOT NULL, incarnation INTEGER NOT NULL,
+      issued_at_ms INTEGER NOT NULL, expires_at_ms INTEGER NOT NULL, revoked_at_ms INTEGER);
+    CREATE TABLE IF NOT EXISTS w2_installation_fences(
+      installation_id TEXT NOT NULL, incarnation INTEGER NOT NULL, reason TEXT NOT NULL, fenced_at_ms INTEGER NOT NULL,
+      PRIMARY KEY(installation_id,incarnation));
+  `);
+}
+
+function receiptKey(pem) {
+  try {
+    const key=createPublicKey(pem);
+    if(key.asymmetricKeyType!=='ed25519') return null;
+    const der=key.export({type:'spki',format:'der'});
+    return {pem:key.export({type:'spki',format:'pem'}).toString(),kid:sha(der).slice(0,16)};
+  } catch { return null; }
+}
+
+function issueCredential(db,installationId,incarnation,now) {
+  const credential=randomBytes(32).toString('base64url'), expiresAt=now+CREDENTIAL_TTL_MS;
+  db.prepare('INSERT INTO w2_installation_credentials VALUES(?,?,?,?,?,NULL)').run(sha(credential),installationId,incarnation,now,expiresAt);
+  return {credential,expiresAt};
+}
+
+function fenceIncarnation(db,row,reason,now,fence) {
+  db.prepare('UPDATE w2_installation_credentials SET revoked_at_ms=? WHERE installation_id=? AND incarnation<=? AND revoked_at_ms IS NULL')
+    .run(now,row.installation_id,row.incarnation);
+  db.prepare('UPDATE w2_installation_keys SET retired_at_ms=? WHERE installation_id=? AND incarnation<=? AND (retired_at_ms IS NULL OR retired_at_ms>?)')
+    .run(now,row.installation_id,row.incarnation,now);
+  db.prepare('INSERT OR IGNORE INTO w2_installation_fences VALUES(?,?,?,?)').run(row.installation_id,row.incarnation,reason,now);
+  fence(db,{installationId:row.installation_id,incarnation:row.incarnation,reason});
+}
+
+const activeRow=(db,owner,harness)=>db.prepare(
+  "SELECT * FROM w2_installations WHERE owner_ref=? AND harness=? AND state='active'").get(owner,harness);
+
+/** Pair a new installation, or re-pair (restore) the active one: advance its incarnation and fence the predecessor's
+ *  credentials, keys and unaccepted permits (through `fence`) in this same transaction. */
+export function pairInstallation(db,{owner,harness,receiptPublicKeyPem,isolation,osUid=null,now,fence=noFence}) {
+  requireTransaction(db);
+  if(typeof owner!=='string'||!NAME.test(owner)||typeof harness!=='string'||!HARNESS.test(harness)||!NAT(now)||
+    !Object.values(ISOLATION).includes(isolation)||(osUid!==null&&!NAT(osUid))) throw new Error('w2_installation_invalid_input');
+  const key=receiptKey(receiptPublicKeyPem);
+  if(!key) return {ok:false,reason:'receipt_key_invalid'};
+  const prior=activeRow(db,owner,harness);
+  let installationId, incarnation;
+  if(prior) {
+    fenceIncarnation(db,prior,'incarnation_superseded',now,fence);
+    installationId=prior.installation_id; incarnation=prior.incarnation+1;
+    db.prepare('UPDATE w2_installations SET incarnation=?,isolation=?,os_uid=?,paired_at_ms=? WHERE installation_id=?')
+      .run(incarnation,isolation,osUid,now,installationId);
+  } else {
+    installationId=randomBytes(16).toString('base64url'); incarnation=1;
+    db.prepare("INSERT INTO w2_installations VALUES(?,?,?,?,'active',?,?,?,NULL,NULL)")
+      .run(installationId,owner,harness,incarnation,isolation,osUid,now);
+  }
+  // The refresh token is the installation's standing pairing secret for this incarnation: it only mints 15-minute access
+  // credentials while the route is active, and re-pair or de-pair replaces or clears it.
+  const refreshToken=randomBytes(32).toString('base64url');
+  db.prepare('UPDATE w2_installations SET refresh_hash=? WHERE installation_id=?').run(sha(refreshToken),installationId);
+  if(db.prepare('SELECT 1 FROM w2_installation_keys WHERE installation_id=? AND kid=?').get(installationId,key.kid))
+    return rollbackRefusal('receipt_key_reused');
+  db.prepare('INSERT INTO w2_installation_keys VALUES(?,?,?,?,?,NULL)').run(installationId,incarnation,key.kid,key.pem,now);
+  return {ok:true,installationId,incarnation,kid:key.kid,isolation,refreshToken,...issueCredential(db,installationId,incarnation,now)};
+}
+// A reused key after fencing must not leave a half-advanced incarnation: throw so the caller's transaction rolls back.
+function rollbackRefusal(reason) { const error=new Error(reason); error.code=reason; throw error; }
+
+/** Exact checks in a fixed order. Writes nothing. Every ack, reserve, accept and protected read calls this. */
+export function verifyInstallation(db,{installationId,incarnation,credential,now}) {
+  requireTransaction(db);
+  const row=typeof installationId==='string'?db.prepare('SELECT * FROM w2_installations WHERE installation_id=?').get(installationId):null;
+  if(!row) return {ok:false,reason:'installation_unknown'};
+  if(row.state!=='active') return {ok:false,reason:'installation_revoked'};
+  if(incarnation!==row.incarnation) return {ok:false,reason:'incarnation_superseded'};
+  const cred=typeof credential==='string'?db.prepare('SELECT * FROM w2_installation_credentials WHERE credential_hash=?').get(sha(credential)):null;
+  if(!cred||cred.installation_id!==installationId) return {ok:false,reason:'credential_invalid'};
+  if(cred.incarnation!==row.incarnation) return {ok:false,reason:'incarnation_superseded'};
+  if(cred.revoked_at_ms!==null) return {ok:false,reason:'credential_invalid'};
+  if(!NAT(now)||now>=cred.expires_at_ms) return {ok:false,reason:'credential_expired'};
+  return {ok:true,installationId,owner:row.owner_ref,harness:row.harness,incarnation:row.incarnation,isolation:row.isolation,
+    qualified:row.isolation===ISOLATION.isolated};
+}
+
+/** Mint a fresh 15-minute access credential from the incarnation's refresh token, only while the installation is active and
+ *  the incarnation current (v3:374). Earlier access credentials stay valid until their own expiry. */
+export function refreshCredential(db,{installationId,incarnation,refreshToken,now}) {
+  requireTransaction(db);
+  const row=typeof installationId==='string'?db.prepare('SELECT * FROM w2_installations WHERE installation_id=?').get(installationId):null;
+  if(!row) return {ok:false,reason:'installation_unknown'};
+  if(row.state!=='active') return {ok:false,reason:'installation_revoked'};
+  if(incarnation!==row.incarnation) return {ok:false,reason:'incarnation_superseded'};
+  if(typeof refreshToken!=='string'||!row.refresh_hash||sha(refreshToken)!==row.refresh_hash) return {ok:false,reason:'credential_invalid'};
+  if(!NAT(now)) throw new Error('w2_installation_invalid_input');
+  return {ok:true,installationId,incarnation,...issueCredential(db,installationId,incarnation,now)};
+}
+
+export function depairInstallation(db,{installationId,now,fence=noFence}) {
+  requireTransaction(db);
+  const row=db.prepare('SELECT * FROM w2_installations WHERE installation_id=?').get(installationId);
+  if(!row) return {ok:false,reason:'installation_unknown'};
+  if(row.state!=='active') return {ok:true,already:true};
+  db.prepare("UPDATE w2_installations SET state='revoked',revoked_at_ms=?,refresh_hash=NULL WHERE installation_id=?").run(now,installationId);
+  fenceIncarnation(db,row,'depaired',now,fence);
+  return {ok:true};
+}
+
+export function rotateReceiptKey(db,{installationId,incarnation,credential,receiptPublicKeyPem,now}) {
+  const checked=verifyInstallation(db,{installationId,incarnation,credential,now});
+  if(!checked.ok) return checked;
+  const key=receiptKey(receiptPublicKeyPem);
+  if(!key) return {ok:false,reason:'receipt_key_invalid'};
+  if(db.prepare('SELECT 1 FROM w2_installation_keys WHERE installation_id=? AND kid=?').get(installationId,key.kid))
+    return {ok:false,reason:'receipt_key_reused'};
+  db.prepare(`UPDATE w2_installation_keys SET retired_at_ms=? WHERE installation_id=? AND incarnation=? AND retired_at_ms IS NULL`)
+    .run(now+KEY_OVERLAP_MS,installationId,incarnation);
+  db.prepare('INSERT INTO w2_installation_keys VALUES(?,?,?,?,?,NULL)').run(installationId,incarnation,key.kid,key.pem,now);
+  return {ok:true,kid:key.kid};
+}
+
+/** Verify a receipt signed by the installation's current-incarnation key over the exact payload bytes. */
+export function verifyReceiptSignature(db,{installationId,incarnation,kid,payload,signature,now}) {
+  requireTransaction(db);
+  const row=db.prepare('SELECT * FROM w2_installations WHERE installation_id=?').get(installationId);
+  if(!row) return {ok:false,reason:'installation_unknown'};
+  if(row.state!=='active') return {ok:false,reason:'installation_revoked'};
+  const key=db.prepare('SELECT * FROM w2_installation_keys WHERE installation_id=? AND kid=?').get(installationId,kid);
+  if(!key) return {ok:false,reason:'receipt_key_unknown'};
+  if(key.incarnation!==row.incarnation||incarnation!==row.incarnation) return {ok:false,reason:'incarnation_superseded'};
+  if(!NAT(now)||(key.retired_at_ms!==null&&key.retired_at_ms<=now)) return {ok:false,reason:'receipt_key_retired'};
+  let good=false;
+  try { good=Buffer.isBuffer(payload)&&verifySignature(null,payload,createPublicKey(key.public_key_pem),Buffer.from(signature,'base64url')); }
+  catch { good=false; }
+  return good?{ok:true}:{ok:false,reason:'receipt_signature_invalid'};
+}
+
+// --- host side: the installation's own owner-only state ------------------------------------------------------------------
+export function generateReceiptKeyPair() {
+  const {publicKey,privateKey}=generateKeyPairSync('ed25519');
+  return {publicKeyPem:publicKey.export({type:'spki',format:'pem'}).toString(),
+    privateKeyPem:privateKey.export({type:'pkcs8',format:'pem'}).toString()};
+}
+
+const STATE_FILE='installation.json';
+export function writeInstallationState(dir,state) {
+  fs.mkdirSync(dir,{recursive:true,mode:0o700});
+  fs.chmodSync(dir,0o700);
+  const file=path.join(dir,STATE_FILE), tmp=`${file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+  const fd=fs.openSync(tmp,'wx',0o600);
+  try { fs.writeFileSync(fd,JSON.stringify(state)+'\n'); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+  fs.renameSync(tmp,file);
+  const dfd=fs.openSync(dir,'r'); try { fs.fsyncSync(dfd); } finally { fs.closeSync(dfd); }
+}
+
+export function readInstallationState(dir) {
+  const file=path.join(dir,STATE_FILE);
+  let dirStat, fileStat;
+  try { dirStat=fs.statSync(dir); fileStat=fs.statSync(file); }
+  catch(error) { if(error.code==='ENOENT') return null; throw error; }
+  if((dirStat.mode&0o077)!==0||(fileStat.mode&0o077)!==0||(typeof process.getuid==='function'&&fileStat.uid!==process.getuid())) {
+    const error=new Error('installation_state_mode_unsafe'); error.code='installation_state_mode_unsafe'; throw error;
+  }
+  return JSON.parse(fs.readFileSync(file,'utf8'));
+}
+
+/** What `dalan wake status` prints for an installation. */
+export function describeInstallation(db,{owner,harness}) {
+  const row=activeRow(db,owner,harness);
+  if(!row) return {paired:false};
+  return {paired:true,installation_id:row.installation_id,incarnation:row.incarnation,isolation:row.isolation,
+    qualified:row.isolation===ISOLATION.isolated,
+    qualification:row.isolation===ISOLATION.isolated?'qualified: isolated owner OS account':
+      'unqualified: same-UID shared setup (v3:374); protected automatic dispatch is refused'};
+}
