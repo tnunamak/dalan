@@ -17,6 +17,38 @@ const PARAM_TYPES = new Set(['string', 'integer', 'number', 'boolean']);
 const CHECKOUT = /^[a-z][a-z0-9_]{0,15}$/;
 export const RUN_ID = /^[a-f0-9]{16}$/;
 export const ATTACH_DAYS = 30;
+
+// Call only with the definitions returned from prepareAttach: every definition already passed
+// the owner/job checks and the registry schema. Return labels, never contents or capabilities.
+export function attachedReferenceNames(prepared, requestId) {
+  const names = new Set();
+  const add = value => {
+    if (typeof value === 'string' && value.length <= 256 && /^[A-Za-z0-9_.@-]+(?:\/[A-Za-z0-9_.@-]+)*$/u.test(value)
+        && !value.split('/').some(part => part === '.' || part === '..')) names.add(value);
+  };
+  for (const spec of prepared ?? []) {
+    const handler = spec.handler;
+    if (handler?.attached_request !== requestId) continue;
+    add(spec.name);
+    if (handler.kind === 'snapshot_read') {
+      add(handler.archive);
+      for (const file of handler.files) add(file.path);
+    } else if (handler.kind === 'command') {
+      for (const [alias, checkout] of Object.entries(handler.checkouts ?? {})) {
+        add(alias);
+        add(checkout.repo);
+      }
+      for (const [key, selector] of Object.entries(spec.inputSchema.properties ?? {})) {
+        if (/^(?:path|file|filename|file_name|file_path|artifact_name|artifact_path)$/u.test(key)
+            && selector?.type === 'string' && Array.isArray(selector.enum)) {
+          for (const value of selector.enum) add(value);
+        }
+      }
+    }
+  }
+  return [...names];
+}
+
 const attachedKind = kind => kind === 'command' || kind === 'snapshot_read';
 const asRegistryError = error => error instanceof LentError ? new RegistryError(error.code, error.message) : error;
 
@@ -224,10 +256,10 @@ export function createLentTools({ store, lent, environments, source, claimSource
 
   // ---- the command handler -------------------------------------------------------------------------------------------------
   const paramNames = inputSchema => new Map(Object.entries(inputSchema.properties ?? {}).map(([k, v]) => [k, v]));
-  function validateConfig(config, { inputSchema }) {
-    const bad = message => { throw new RegistryError('invalid_tool', `command tool: ${message}`); };
+  const badCommandConfig = message => { throw new RegistryError('invalid_tool', `command tool: ${message}`); };
+  function validateCommandShape(config, { inputSchema }) {
+    const bad = badCommandConfig;
     const params = paramNames(inputSchema);
-    if (typeof config.attached_request !== 'string' || !/^[-\w]{8,128}$/.test(config.attached_request)) bad('only a requester can attach a command tool (owner-standing tools are not available yet)');
     if (config.environment !== undefined && (typeof config.environment !== 'string' || !ENV_NAME.test(config.environment))) bad('environment must be a name');
     if (config.wall_ms !== undefined && (!Number.isInteger(config.wall_ms) || config.wall_ms < 1000 || config.wall_ms > 24 * 3600_000)) bad('wall_ms must be 1000 to 86400000');
     if (config.requireIdempotencyKey !== undefined && config.requireIdempotencyKey !== true) bad('requireIdempotencyKey can only be true');
@@ -263,6 +295,18 @@ export function createLentTools({ store, lent, environments, source, claimSource
     }
     const resources = config.resources ?? [];
     if (!Array.isArray(resources) || resources.length > 4 || resources.some(x => typeof x !== 'string' || !RESOURCE_NAME.test(x))) bad('resources must be at most 4 names');
+  }
+
+  function validateConfig(config, tool) {
+    if (typeof config.attached_request !== 'string' || !/^[-\w]{8,128}$/.test(config.attached_request))
+      badCommandConfig('only a requester can attach a command tool (owner-standing tools are not available yet)');
+    validateCommandShape(config, tool);
+  }
+
+  function validateReadOnlyDeclaration(config, tool) {
+    if (Object.hasOwn(config, 'attached_request'))
+      badCommandConfig('omit attached_request on a non-executable owner declaration');
+    validateCommandShape(config, tool);
   }
 
   const toArg = value => typeof value === 'string' ? value : String(value);
@@ -310,6 +354,7 @@ export function createLentTools({ store, lent, environments, source, claimSource
       effectClass: 'write', scopedWrite: true, commandHandler: true,
       configKeys: ['environment', 'checkouts', 'argv', 'resources', 'wall_ms', 'requireIdempotencyKey', 'attached_request'],
       validateConfig,
+      validateReadOnlyDeclaration,
       prepareGrant({ scope }) {
         if (Object.keys(scope).sort().join() !== 'expires_at,request_id' || typeof scope.request_id !== 'string') throw new RegistryError('invalid_tool', 'attached tool grant needs request_id and expires_at');
         return { request_id: scope.request_id, expires_at: scope.expires_at };
