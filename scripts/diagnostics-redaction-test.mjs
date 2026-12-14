@@ -236,7 +236,10 @@ await rows('5 support status', {
     };
     const ordinary=run(['--json']);
     assert.equal(ordinary.status,0,ordinary.stderr);
-    assert.deepEqual(JSON.parse(ordinary.stdout),payload,'ordinary status is unchanged');
+    // Ordinary status appends only its local read-outs (shipped caller routes, wake, trust); the bridge's own fields stay unchanged.
+    const {caller_routes,wake,trust,...bridgeFields}=JSON.parse(ordinary.stdout);
+    assert.ok(Array.isArray(caller_routes)&&wake&&trust,'ordinary status keeps its local read-outs');
+    assert.deepEqual(bridgeFields,payload,'ordinary status is unchanged');
     const safe=run(['--support','--json']);
     assert.equal(safe.status,0,safe.stderr);
     assert.equal(safe.stderr,'');
