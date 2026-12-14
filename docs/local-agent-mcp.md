@@ -6,7 +6,7 @@
 
 | Tool | Does | Read-only |
 | --- | --- | --- |
-| `dalan_submit` | Queues an assignment, like `dalan submit`. Returns the `request_id` and the bridge verdict. A `clarify` or `reject` verdict comes back as an error result with its reasons. Optional: `worker`, `execution`, `dry_run`, `queue_anyway`, `refuse_defer`. | no |
+| `dalan_submit` | Queues an assignment, like `dalan submit`. Returns the `request_id` and the bridge verdict. A `clarify` or `reject` verdict comes back as an error result with its reasons. Optional: `worker`, `execution`, `dry_run`, `queue_anyway`, `refuse_defer`. Set `follows` to a finished predecessor owned by this bridge home to link the new job without copying the earlier result. | no |
 | `dalan_forecast` | Returns admission verdict, reasons, and available queue or worker estimates without queuing or reserving a job. Pass `assignment`, with optional `worker` and `execution`. CLI equivalent: `dalan forecast`. | yes |
 | `dalan_correct` | Queues a new job that corrects an earlier job you submitted, like `dalan submit --revises`. Pass `revises` (the earlier request_id) and `assignment`. The earlier job is not cancelled, but its result can no longer be accepted. | no |
 | `dalan_jobs` | Find jobs you asked for in earlier sessions using the same private bridge home. Returns a redacted preview, ID, state, worker and creation time. Optional `limit` (default 15, maximum 50) and `filter`. CLI: `dalan recent-jobs [--limit N] [--filter TEXT] [--json]`. | yes |
@@ -20,7 +20,13 @@
 
 Recent jobs searches the 80 latest private local receipts; jobs without a receipt are not listed. The bridge verifies each receipt and never returns an unowned job, a full brief, or a receipt capability. Reading a list does not authorize or perform cancellation.
 
-Each tool runs the matching `dalan` command with `--json`, so receipts, assignment checks and verdicts are the same as on the command line. Failures are tool results with `isError: true` and a message; they never end the server. Only protocol messages go to standard output; logs go to standard error.
+The job tools run the matching `dalan` command with `--json`, so receipts, assignment checks and verdicts are the same as on the command line. Failures are tool results with `isError: true` and a message; they never end the server. Only protocol messages go to standard output; logs go to standard error.
+
+On the CLI, use `dalan submit --follows REQUEST_ID` for the same link. It cannot be combined with `--eligible`, `--policy`, or `--revises`.
+
+## Continuing work
+
+Use `dalan_work_offer` to get durable work IDs, `dalan_work_recover` to reconnect, and `dalan_work_artifact` to read a sealed artifact. Use `dalan_work_follow` or `dalan_work_correct` for the next job on that handle, and `dalan_work_questions` and `dalan_work_answer` for clarifications. `dalan_work_withdraw` withdraws only work that has not been accepted.
 
 ## Delegate with MCP Tasks
 
