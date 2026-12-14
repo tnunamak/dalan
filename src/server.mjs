@@ -2905,6 +2905,8 @@ const adminServer=http.createServer(async(req,res)=>{
         try{
           assertTarget(repoPolicyFor(payload),name);
           assertRepoAllowed(name,payload);
+          // A worker whose relationship ended is not a candidate: picking it would only end in a relationship_ended refusal.
+          store.relationshipForSubmission(name);
           const snapshot=store.destinationSnapshot(name,jobExecution,payload);
           if(snapshot&&(!snapshot.policy.allowed||snapshot.revision!==destinationRevision)) {
             refusals.set(name,'The worker destination is not approved for this request.');
