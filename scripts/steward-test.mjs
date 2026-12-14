@@ -1305,6 +1305,11 @@ test('a branch published without a pull request is decided by the branch: applie
   const off = await branchOnly({ decide_merged: false });
   off.onBase = true; await off.pass();
   assert.deepEqual(off.calls.decide, []); assert.deepEqual(off.calls.changesOnBase, []);
+  // A job that has a pull request is decided through the pull request, never by its branch.
+  const withPr = world({ repos: { [REPO]: repoEntry() } });
+  withPr.addJob(finishedJob('job-haspr-1')); await withPr.pass();
+  withPr.onBase = true; await withPr.pass();
+  assert.deepEqual(withPr.calls.decide, []); assert.deepEqual(withPr.calls.changesOnBase, []);
   // A dry run records nothing.
   const dry = await branchOnly();
   dry.onBase = true; await dry.pass({ dryRun: true });
