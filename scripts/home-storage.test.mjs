@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { test, after } from 'node:test';
-import { observeHomeStorage, homeStorageRefusal, UNSUPPORTED_FS_MAGIC } from '../src/home-storage.mjs';
+import { observeHomeStorage, observeServiceHome, homeStorageRefusal, UNSUPPORTED_FS_MAGIC } from '../src/home-storage.mjs';
 import { installService } from '../src/service.mjs';
 import { updateService } from '../src/service-update.mjs';
 import { updateFixture } from '../src/test-support/service-update-fixture.mjs';
@@ -120,4 +120,15 @@ test('a committed update refreshes storage_observation and never writes storage_
   await updateService({ home: g.home }, { ...g.seams, statfs: statfsOf(0xef53) });
   assert.equal(g.receipt().storage_class, 'local-unsynced');
   assert.equal(g.receipt().storage_observation.fstype, 'local');
+});
+test('the config and state roots are observed too: a synced config directory is refused', () => {
+  const home = `${root}/cfg-home`;
+  fs.mkdirSync(`${home}/.config/dot-bridge`, { recursive: true });
+  fs.mkdirSync(`${home}/.local/share/dot-bridge`, { recursive: true });
+  fs.writeFileSync(`${home}/.config/dot-bridge/.stfolder`, '');
+  const o = observeServiceHome(home, { platform: 'linux', statfs: statfsOf(0xef53) });
+  assert.equal(o.supported, false);
+  assert.match(o.reason, /\.config\/dot-bridge.*Syncthing|Syncthing/);
+  const mixed = observeServiceHome(home, { observe: dir => ({ path: dir, fstype: 'x', sync_markers: [], supported: dir.includes('state') ? 'unknown' : true, reason: 'r' }) });
+  assert.equal(mixed.supported, 'unknown');
 });

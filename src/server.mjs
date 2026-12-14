@@ -109,7 +109,7 @@ import { createLoopbackProbe } from './loopback-probe.mjs';
 import { logShutdownSignals } from './shutdown-signal.mjs';
 import { canonicalScopes, offeredScopes, legacyScopeNames, wireScope } from './scopes.mjs';
 import { acquireAsOwner, loadAsConfig, loadKeys } from './as-files.mjs';
-import { observeHomeStorage, homeStorageRefusal } from './home-storage.mjs';
+import { worstObservation, homeStorageRefusal } from './home-storage.mjs';
 import { createSignal } from './signal.mjs';
 import { adminSocketPathError, adminSocketPath, ensureAdminSocketDir } from './admin-socket.mjs';
 import { recentOwnedJobs } from './recent-requester-jobs.mjs';
@@ -156,7 +156,7 @@ if(externalPublicBind && readEnv('DALAN_TRUST_PROXY')!=='1' && !testHttpAllowed)
 }
 {
   // Refuse a synced or network-mounted home before any state is written; an unobservable home starts but is not treated as proof.
-  const storage=observeHomeStorage(dataDir);
+  const storage=worstObservation([dataDir,configDir,stateDir]);
   const refusal=homeStorageRefusal(storage);
   if(refusal) throw new Error(refusal);
   if(storage.supported==='unknown') console.error(`dalan: startup: home storage could not be observed (${process.platform}); not treated as isolation evidence`);

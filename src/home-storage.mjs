@@ -103,9 +103,14 @@ export function homeStorageRefusal(observation) {
 
 export const storageObservationRecord = o => ({ fstype: o.fstype, sync_markers: o.sync_markers, supported: o.supported });
 
-// A service home is observed at its root and at the bridge data directory; the worst observation stands.
-export function observeServiceHome(home, options = {}) {
+// The worst observation stands: false beats unknown beats true.
+export function worstObservation(dirs, options = {}) {
   const observe = options.observe ?? observeHomeStorage;
-  const seen = [home, defaultPath(home, '.local/share/dot-bridge')].map(dir => observe(dir, options));
+  const seen = dirs.map(dir => observe(dir, options));
   return seen.find(o => o.supported === false) ?? seen.find(o => o.supported === 'unknown') ?? seen[0];
+}
+
+// A service home is observed at its root and at the data, config (keys, authorization database) and state roots; the worst observation stands.
+export function observeServiceHome(home, options = {}) {
+  return worstObservation([home, ...['.local/share/dot-bridge', '.config/dot-bridge', '.local/state/dot-bridge'].map(rel => defaultPath(home, rel))], options);
 }
