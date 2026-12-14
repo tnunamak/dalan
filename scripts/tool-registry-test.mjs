@@ -368,7 +368,7 @@ test('registering or removing a tool leaves the served tools/list byte for byte 
     const baseline = cli('list', '--json'); assert.equal(baseline.status, 0, baseline.stderr);
     const baselineTools = JSON.parse(baseline.stdout).tools;
     const baselineNames = baselineTools.map(t => t.name);
-    assert.deepEqual(baselineNames.sort(), ['ask_question', 'consume_answer', 'fetch_scoped_input', 'finish_provider_refusal']);
+    assert.deepEqual(baselineNames.sort(), ['ask_question', 'checkpoint', 'consume_answer', 'fetch_scoped_input', 'finish_provider_refusal']);
     assert.deepEqual(baselineTools.find(t => t.name === 'fetch_scoped_input').workers, []);
     let r = cli('add', '--file', specFile, '--json'); assert.equal(r.status, 0, r.stderr + r.stdout);
     r = cli('grant', 'cli_tool', 'dot', '--json'); assert.equal(r.status, 0, r.stderr);
