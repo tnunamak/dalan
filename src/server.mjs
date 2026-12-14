@@ -16,6 +16,7 @@ import { describePullOffer, maxBatchPull, ownerBoundPullWorker } from './pull-pa
 import { updateWindowOpen, refuseDuringUpdate } from './service-update-gate.mjs';
 import {routingPolicy,PULL_PAGE_PREFIX} from './pull-queue.mjs';
 import {inspect} from 'node:util';
+import {createSuccessorGate} from './successor-gate.mjs';
 import { loopbackRequestAllowed } from './loopback.mjs';
 import { normalizeRequestHost } from './gozar-routes.mjs';
 import { watchServicePublication } from './route-publication.mjs';
@@ -274,6 +275,15 @@ if(t3ToolsEnabled) await loadT3Audit();
 const absentId=`req_${randomUUID()}`;
 if(store.hasAssignment(absentId)) throw new Error('absent gate id collision');
 const log = createRequestLog(path.join(stateDir, 'requests.jsonl'));
+// Test seams, not product configuration: where the route records are read from (default: the shipped records), and the
+// caller route of every job. The bridge records no caller route for a job today, so in production every job is unpaired
+// and no successor is offered until a route wave qualifies a pairing and the bridge records the caller route.
+const routeRecordsDir=readEnv('DALAN_ROUTE_RECORDS_DIR');
+const successorGate=createSuccessorGate({dir:routeRecordsDir?pathToFileURL(path.resolve(routeRecordsDir)+path.sep):undefined,log});
+const requesterRouteOf=()=>readEnv('DALAN_TEST_REQUESTER_ROUTE')||null;
+successorGate.announce([...workers.workers].filter(([,w])=>w.finishHandoff).map(([name])=>name));
+// The finish handoff setting, only when the worker's route is qualified for the finished job's caller route (A-23).
+const successorSetting=(worker,requestId)=>successorGate.offered(worker,requesterRouteOf(requestId))?workers.workers.get(worker)?.finishHandoff:undefined;
 { const declared=backfillOrdinaryRetention(store); if(declared)log({kind:'ordinary_retention_backfill',declared}); }
 // Load the thread transport only when an owner thread is configured, so a bridge without one never loads it.
 const ownerT3=redeliveryLimits.ownerThreadId?await import('./t3.mjs'):null;
@@ -1480,7 +1490,7 @@ async function handOffOnPoll(principal,connectionId,freeSlots,signal) {
     if(pending) return {replay:handoffReplay(pending,store)};
     const pickup=batchRoom(principal,freeSlots);
     if(pickup.next<=0||phaseTrace.handoffBackingOff(worker)) { if(exchange) store.w1Exchanges.dispose(exchange.finish_key,'held'); return null; }
-    const next=pickup.ready.find(row=>!store.handoffLapsed(row.request_id,worker));
+    const next=pickup.ready.find(row=>!store.handoffLapsed(row.request_id,worker)&&successorGate.offered(worker,requesterRouteOf(row.request_id)));
     if(!next) { if(exchange) store.w1Exchanges.dispose(exchange.finish_key,'no_matching_work'); return null; }
     try {
       const runCap=store.pollHandoffRunCap(worker,subject);
@@ -1600,7 +1610,7 @@ async function finishReply(reply,{principal,requestId,claimId,outcome,signal}) {
   };
   const paused=pausedReply();
   if(paused) return paused;
-  const setting=workers.workers.get(principal.worker)?.finishHandoff;
+  const setting=successorSetting(principal.worker,requestId);
   if(setting&&reply.receipt_id&&!store.isProtocolJob(requestId)) {
     // A batch worker can opt into multiple successors with its normal working lease.
     // Short idle-lease handoffs still award only one fresh job.

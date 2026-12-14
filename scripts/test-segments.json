@@ -456,6 +456,7 @@
   "node scripts/finish-keeps-result-test.mjs",
   "node scripts/finish-workspace-cleanup-test.mjs",
   "node scripts/finish-handoff-test.mjs",
+  "node scripts/successor-gate-test.mjs",
   "node scripts/finish-advertised-schema-test.mjs",
   "node scripts/builtin-as-complete-crash-test.mjs",
   "node scripts/public-scan.mjs",

@@ -180,6 +180,29 @@ export function capabilityProblems(record, {root = repoRoot} = {}) {
   return out;
 }
 
+/**
+ * Whether one worker route is qualified for one caller route: every packet scenario has a live, passing, non-fixture
+ * receipt paired with that caller, no live receipt for that caller failed, and each receipt passes the same receipt
+ * checks as the whole-route decision. Other callers' evidence neither adds to nor subtracts from this pairing.
+ * Returns {qualified, reasons}.
+ */
+export function pairingQualified(record, partnerRoute, opts = {}) {
+  const route = record.route, reasons = [];
+  if (route.role !== 'worker' || !WORKER_ROUTES.includes(route.route_id)) return {qualified: false, reasons: [`${route.route_id} is not a selected worker route`]};
+  if (!REQUESTER_ROUTES.includes(partnerRoute)) return {qualified: false, reasons: [`${partnerRoute} is not a selected requester route`]};
+  if (!DIGEST.test(route.serving_release_id ?? '')) reasons.push('no exact serving release id');
+  if (route.worker_name !== workerNameFor(route.route_id)) reasons.push(`worker_name must be ${workerNameFor(route.route_id)}`);
+  const receipts = (record.receipts ?? []).filter(r => r.paired_route === partnerRoute);
+  for (const r of receipts) reasons.push(...receiptProblems(record, r, opts));
+  for (const r of receipts) if (r.outcome_kind === 'live' && r.outcome !== 'passed') reasons.push(`${route.route_id}/${r.receipt_id}: live outcome ${r.outcome}`);
+  const live = receipts.filter(r => r.outcome_kind === 'live' && r.outcome === 'passed' && !/^fixture/i.test(r.issuer));
+  for (const scenario of PACKET) if (!live.some(r => r.scenario === scenario)) reasons.push(`no live receipt for ${scenario} paired with ${partnerRoute}`);
+  const scenariosByWork = new Map();
+  for (const r of live) (scenariosByWork.get(r.work_id) ?? scenariosByWork.set(r.work_id, new Set()).get(r.work_id)).add(r.scenario);
+  for (const [work, set] of scenariosByWork) if (set.size > 1) reasons.push(`work ${work} is cited for more than one scenario (${[...set].join(', ')})`);
+  return {qualified: reasons.length === 0, reasons};
+}
+
 /** The stored state must equal the decision: no record may claim more (or less) than its receipts earn. */
 export function stateProblems(record, opts = {}) {
   const out = capabilityProblems(record);

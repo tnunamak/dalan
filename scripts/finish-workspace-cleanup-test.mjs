@@ -16,6 +16,7 @@ import { setTimeout as deadline } from 'node:timers/promises';
 import { generateKeyPairSync, sign, randomUUID } from 'node:crypto';
 import { fetchForPublicHost } from '../src/test-support/public-host-fetch.mjs';
 import { portFromListeningBanner } from '../src/test-support/port.mjs';
+import { writeRouteRecords } from '../src/test-support/route-records-fixture.mjs';
 
 const repo = path.resolve(new URL('..', import.meta.url).pathname);
 const scratch = path.join(os.homedir(), '.tmp');
@@ -46,6 +47,7 @@ fs.writeFileSync(path.join(config, 'oauth.env'), `OAUTH_ISSUER=${issuer}\nOAUTH_
 fs.writeFileSync(path.join(config, 'workers.json'), JSON.stringify({ workers: { dot: {
   connections: [{ issuer, subject: 'dot', client_id: 'fixture' }], repos: ['example-owner/fixture'], workspaceAllowed: true, finish_handoff: { wait_ms: 0 } } }, default_execution: 'none' }), { mode: 0o600 });
 const env = { ...process.env, HOME: home, DALAN_PORT: '0', DALAN_AUTH_MODE: 'oauth', DALAN_TEST_OAUTH: '1',
+  DALAN_ROUTE_RECORDS_DIR: writeRouteRecords(path.join(home, 'route-records'), { callers: ['claude-code-terminal'] }), DALAN_TEST_REQUESTER_ROUTE: 'claude-code-terminal',
   DALAN_ENABLE_WORKSPACE: '1', DALAN_T3_DRY_RUN: '1', DALAN_WORKSPACE_ROOT: workRoot, DALAN_GITHUB_REPO_URL_EXAMPLE_HOWNER_SFIXTURE: repoDir };
 const server = spawn(process.execPath, ['src/server.mjs'], { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'] });
 let childClosed = false;
