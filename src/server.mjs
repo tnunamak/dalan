@@ -59,7 +59,7 @@ import {assertW2PrivateSubmission} from './w2-submit-consent.mjs';
 import {serveW2InboxProjection,serveW2ReportProjection} from './w2-owner-inbox.mjs';
 import { loadMainThreadIds, t3ReadToolsOff } from './limits.mjs';
 import { backfillOrdinaryRetention } from './ordinary-retention.mjs';
-import { assertRequesterAllowance, isTextJob, loadRequesterAllowance, recordRequesterJob } from './requester-allowance.mjs';
+import { assertRequesterAllowance, describeRequesterAllowance, isTextJob, loadRequesterAllowance, recordRequesterJob } from './requester-allowance.mjs';
 import { parseDelivery } from './delivery.mjs';
 import { createDestinations, maxT3ThreadIdLength, routeQualifications } from './destinations/index.mjs';
 import { AckLedger } from './ack-ledger.mjs';
@@ -2886,6 +2886,11 @@ const adminServer=http.createServer(async(req,res)=>{
       const {environmentId,generation}=(dryRun&&order&&order.verdict!=='admissible')?{}:await destination.validate(delivery);
       // An awaited repository/destination lookup may outlive a host policy edit.
       assertRepoAllowed(storedTarget??target??'dot',existingRequest?.assignment??payload);
+      // Who the requester allowance applies to (v3 W6.2): a continuing offer for a text job from a caller without the owner key.
+      const heldToRequesterAllowance=()=>continuingSelection&&!Object.hasOwn(payload,'protocol')&&isTextJob(payload)&&supersedes===null&&revises===null&&follows===null&&
+        (()=>{try{adminOperator(req);return false;}catch{return true;}})();
+      // A preview never says "admissible" for a submit the real call would refuse; it checks the allowance and records nothing.
+      if(dryRun&&payload&&!store.hasAssignment(payload.request_id)&&heldToRequesterAllowance()) assertRequesterAllowance(store.db,loadRequesterAllowance(),store.nowMs());
       if(dryRun) store.checkRetry(submitted,delivery,environmentId,owner,body.review===true,body.background===true?'background':'normal',meta,submitted,target,explicitExecution,requiredCapabilities,commandKey,supersedes,destinationRevision,revises,follows,body.caller_waiting,w2Horizon);
       if(dryRun&&payload&&order&&!['reject','clarify'].includes(order.verdict)&&!order.blocking&&
           !(order.verdict==='defer'&&body.refuse_defer===true&&body.queue_anyway!==true)&&
@@ -2939,8 +2944,7 @@ const adminServer=http.createServer(async(req,res)=>{
       // The requester surface is the continuing offer (dalan_work_offer over MCP), which never holds the owner key; the owner's own CLI
       // and scripts submit without continuing_worker_selection. Corrections and follow-ups continue a job already started.
       // Check and record happen in this synchronous step.
-      const heldToAllowance=!committedAtSubmit&&continuingSelection&&!Object.hasOwn(payload,'protocol')&&isTextJob(payload)&&supersedes===null&&revises===null&&follows===null&&
-        (()=>{try{adminOperator(req);return false;}catch{return true;}})();
+      const heldToAllowance=!committedAtSubmit&&heldToRequesterAllowance();
       if(heldToAllowance){assertRequesterAllowance(store.db,loadRequesterAllowance(),store.nowMs());recordRequesterJob(store.db,payload.request_id,store.nowMs());}
       mutationMayHaveCommitted=true;
       let result;
@@ -3191,7 +3195,7 @@ const adminServer=http.createServer(async(req,res)=>{
         if(action==='revoke') { toolRegistry.revoke(body.name,body.worker); return json(res,200,{name:body.name,worker:body.worker,granted:false}); }
       } catch(error) { if(error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
     }
-    if(url.pathname==='/status') return json(res,200,{unconsumed_results:store.unreceiptedResults(),...ownerWorkerDestinations(),routes:routeQualifications(),worker_pull_offers:ownerOfferStatus(),owner_alert_channel:ownerNotices.status().channel,owner_attention:ownerNotices.status(),owner_features:{continuing_subagents:1,active_correction:1},effects:store.w2Effects.status(W2_OWNER,store.nowMs()),worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : workers.workers.size === 1 ? [...workers.workers.keys()][0] : null,...store.status({limits:redeliveryLimits,capacity:claimCapacity}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,supported_assignment_versions:[...SUPPORTED_ASSIGNMENT_VERSIONS],owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null});
+    if(url.pathname==='/status') return json(res,200,{unconsumed_results:store.unreceiptedResults(),...ownerWorkerDestinations(),routes:routeQualifications(),worker_pull_offers:ownerOfferStatus(),owner_alert_channel:ownerNotices.status().channel,owner_attention:ownerNotices.status(),owner_features:{continuing_subagents:1,active_correction:1},requester_allowance:describeRequesterAllowance(),effects:store.w2Effects.status(W2_OWNER,store.nowMs()),worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : workers.workers.size === 1 ? [...workers.workers.keys()][0] : null,...store.status({limits:redeliveryLimits,capacity:claimCapacity}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,supported_assignment_versions:[...SUPPORTED_ASSIGNMENT_VERSIONS],owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null});
     if(metricsRead) {
       if(process.env.DALAN_METRICS_DISABLED==='1')return json(res,503,{error:'metrics_disabled',
         reason:'The owner turned metrics off on this bridge because computing them stops it from serving workers. Unset DALAN_METRICS_DISABLED to turn them on again.'});
@@ -3510,7 +3514,7 @@ const adminServer=http.createServer(async(req,res)=>{
     if(infrastructure&&!rejected) log({kind:'admin_infrastructure_error',route:String(req.url).split('?')[0],code:e.code??null,reason:e.message.slice(0,300)});
     const shown=publicErrorText(e,'admin request');
     const advice=e.owner_access_unavailable===true?[adviceFor('owner_access_unavailable')]:adviceFromVerdict({verdict,reasons});
-    json(res,infrastructure?503:400,{...(advice.length?{requester_advice:advice}:{}),...(e.continuing_selection_code?{code:e.continuing_selection_code,selected_worker:null,...(e.continuing_selection_detail?{detail:e.continuing_selection_detail}:{})}:{}),
+    json(res,infrastructure?503:400,{...(advice.length?{requester_advice:advice}:{}),...(Number.isFinite(e.retry_after_seconds)&&reasons?{retry_after_seconds:e.retry_after_seconds}:{}),...(e.continuing_selection_code?{code:e.continuing_selection_code,selected_worker:null,...(e.continuing_selection_detail?{detail:e.continuing_selection_detail}:{})}:{}),
       ...(rejected?{request_certainty:infrastructure||mutationMayHaveCommitted?'unconfirmed':'declined'}:{}),error:infrastructure?'admin service unavailable':shown,...(e.destination?{destination:e.destination}:{}),...(e.stale?{stale:e.stale}:{}),...(infrastructure?{code:e.code??null,reason:shown.slice(0,300)}:{}),...(!infrastructure&&e.suggested_scope_paths?{suggested_scope_paths:e.suggested_scope_paths}:{}),...(reasons?{verdict,reasons,...(e.bytes?{bytes:e.bytes}:{})}:{})});
   } finally { if(tracked)admittedInFlight--; }
 });

@@ -250,6 +250,14 @@ test('a requester without the owner key gets one live text job and three per ten
     assert.equal(db.prepare('SELECT 1 FROM assignments WHERE request_id=?').get('req_allowance_two'),undefined);
     assert.equal(db.prepare('SELECT count(*) n FROM requester_allowance_events').get().n,1,'a refused offer is not charged');
 
+    // A preview refuses what the real offer would refuse, and records nothing.
+    const preview=await f.admin('/submit-preview',{assignment:assignment('req_allowance_preview'),worker,owner_token:owner,subagent_id:handle('p'),command_key:'req_allowance_preview',delivery:'none',execution:'none',continuing_worker_selection:true},{'x-owner-capability':owner});
+    assert.equal(preview.dry_run,true,JSON.stringify(preview));
+    assert.equal(preview.verdict,'reject',JSON.stringify(preview));
+    assert.equal(preview.reasons[0].code,'requester_live_text_job');
+    assert.equal(db.prepare('SELECT count(*) n FROM requester_allowance_events').get().n,1,'a preview is not charged');
+    assert.equal(second.retry_after_seconds,60,'the refusal says how long to wait');
+
     // The owner key lifts the cap for that caller; a plain owner submit (no continuing offer) is not a requester.
     const keyed=await offer('req_allowance_keyed',handle('c'),{},{'x-operator-key':fs.readFileSync(path.join(f.home,'.config/dalan/operator.key'),'utf8').trim()});
     assert.equal(keyed.request_id,'req_allowance_keyed',JSON.stringify(keyed));
