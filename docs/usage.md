@@ -290,13 +290,15 @@ Tests: `scripts/work-order-test.mjs`, `scripts/work-order-e2e.mjs`, `scripts/adm
 
 ## Destination disclosure and claim admission
 
-Workers may opt in with a `destination` object on their existing worker entry. Keep connection, repository and capability settings; the declaration grants none of them. Supported fields are `operator`, `provider`, `data_categories`, `retention`, `training` and `terms`. Example worker-entry fragment:
+Workers may opt in with a `destination` object on their existing worker entry. Keep connection, repository and capability settings; the declaration grants none of them. Supported fields are `operator`, `provider`, `data_categories`, `retention`, `training`, `terms` and optional provider `region`. Example worker-entry fragment:
 
 ```json
-{"destination":{"operator":"Declared operator","provider":"Declared provider","data_categories":["assignments","results"],"retention":"30 days","training":"Declared training terms","terms":"Terms version or reference"}}
+{"destination":{"operator":"Declared operator","provider":"Declared provider","region":"Declared region","data_categories":["assignments","results"],"retention":"30 days","training":"Declared training terms","terms":"Terms version or reference"}}
 ```
 
 Omitted properties are unknown (null), not verified promises. Strings are limited to 2048 characters; data categories are a sorted, deduplicated set of at most 32 nonempty strings of at most 256 characters. Unknown keys and types are refused, and provider is not inferred from a nickname. Disclosure labels worker/job execution as checked, supplied terms as declared, and missing terms as unknown; these labels do not verify vendor behavior.
+
+On the private owner connection, `dalan connect start` and `dalan status` show every configured worker's declarations. Each missing field is `undeclared`; unreadable configuration is `unavailable`, not evidence that nothing was declared. These are operator-provided descriptions, not proof of provider behavior or any access grant. A supplied region is part of the approval revision. Omitting it or setting it to null does not change a previously approved no-region revision.
 
 `POST /submit-preview` on the private owner socket returns `destination_disclosure`, including a `sha256:…` revision. It binds the complete normalized declaration, worker and actual job execution. Current repository-policy results remain separate restrictions. Object-key ordering and category-set ordering do not change identity; changed material terms do. Connection identities (issuer, subject, client_id, and connection_id when configured) are sorted and digested into the revision, so changing an identity requires new approval while reordering does not.
 

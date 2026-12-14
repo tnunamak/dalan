@@ -3,6 +3,7 @@
 
 import path from 'node:path';
 import { docsUrl } from './docs-url.mjs';
+import { terminalSafeLine } from './terminal-safe.mjs';
 
 const CONNECT_URL = docsUrl('README.md', 'connect-your-own-worker');
 
@@ -62,6 +63,11 @@ export function formatStatusSummary(status, { home, url = null, trial = false, n
   const paused = status?.paused === true;
   const lines = [`Bridge: ${paused ? 'running, paused' : 'running'}${url ? ` on ${url}` : ''} (${trial ? 'trial home' : 'home'} ${home})${paused && status.pause_reason ? `. Pause reason: ${status.pause_reason}` : ''}`,
     ...(workers.length ? workers.map(w => w.text) : ['Workers: none yet'])];
+  if(status?.worker_destinations_state==='unavailable') lines.push('Worker destination declarations: unavailable');
+  for (const [name, fields] of Object.entries(status?.worker_destinations ?? {}).sort(([a], [b]) => a.localeCompare(b))) {
+    const details=Object.entries(fields).map(([label,value])=>`${terminalSafeLine(label)}: ${terminalSafeLine(Array.isArray(value)?JSON.stringify(value):value)}`);
+    lines.push(`Worker ${terminalSafeLine(name)} destination declarations (not verified): ${details.join(' · ')}`);
+  }
   if(status?.owner_attention) lines.push(ownerAttentionLine(status.owner_attention));
   for (const [name, offer] of Object.entries(status?.worker_pull_offers ?? {})) {
     const hint = offer.last_observed_hint?.recommended_claims;
