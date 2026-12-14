@@ -109,22 +109,23 @@ test('witness checkpoints are signed and chained, and a restore must match the n
   assert.equal(latestWitness(root, home).witness_generation, 2);
   const check = (candidate, live, issuer = 'g1') => () => checkRestore({ witnessRoot: root, homeId: home, candidate, issuer, live });
   assert.equal(check(state(), state())().witness_generation, 2);
-  assert.equal(check(state(), null)().witness_generation, 2, 'a lost live database does not block disaster recovery');
-  assert.throws(check(stale, state()), error => error.code === 'restore_witness_mismatch');
-  assert.throws(check(state(), state(), 'g2'), error => error.code === 'restore_issuer_mismatch');
+  // Without a readable live database nothing shows that no work was committed after the checkpoint (v3 Amendment 2): archive-only.
+  assert.throws(check(state(), null), error => error.code === 'restore_unverified' && error.reason === 'live_state_unreadable');
+  assert.throws(check(stale, state()), error => error.code === 'restore_unverified' && error.reason === 'restore_witness_mismatch');
+  assert.throws(check(state(), state(), 'g2'), error => error.code === 'restore_unverified' && error.reason === 'restore_issuer_mismatch');
   db.exec("INSERT INTO assignments VALUES ('d','h4','2026-12-04T00:00:00Z',NULL)");
-  assert.throws(check(stale, state()), error => error.code === 'restore_witness_mismatch');
-  assert.throws(check({ ...state(), history_digest: two.history_digest }, state()), error => error.code === 'rollback_past_new_commit');
+  assert.throws(check(stale, state()), error => error.code === 'restore_unverified' && error.reason === 'restore_witness_mismatch');
+  assert.throws(check({ ...state(), history_digest: two.history_digest }, state()), error => error.code === 'restore_unverified' && error.reason === 'rollback_past_new_commit');
   // Removing the newest checkpoint to expose an older one breaks the chain only when the older one was pruned; here it makes generation 1 the newest and valid,
   // which the docs name as a limit of a witness kept on the same account. A checkpoint that is edited is not trusted.
   const folder = path.join(root, home), name = path.join(folder, 'checkpoint-0000000002.json'), text = fs.readFileSync(name, 'utf8');
   fs.writeFileSync(name, text.replace('"kind":"backup"', '"kind":"other_"'));
-  assert.throws(() => latestWitness(root, home), error => error.code === 'restore_witness_invalid');
+  assert.throws(() => latestWitness(root, home), error => error.code === 'restore_unverified' && error.reason === 'restore_witness_invalid');
   fs.writeFileSync(name, text);
   // A gap in the chain is not trusted.
   const three = writeWitness(root, home, { kind: 'backup', state: state(), issuer: 'g1', copy: 'three' });
   fs.rmSync(name);
-  assert.throws(() => latestWitness(root, home), error => error.code === 'restore_witness_invalid');
+  assert.throws(() => latestWitness(root, home), error => error.code === 'restore_unverified' && error.reason === 'restore_witness_invalid');
   assert.equal(three.witness_generation, 3);
   assert.throws(() => writeWitness(path.join(file, 'not-a-folder'), home, { kind: 'backup', state: state(), issuer: 'g1', copy: 'x' }), error => error.code === 'witness_unavailable');
   db.close();

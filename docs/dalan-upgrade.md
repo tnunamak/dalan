@@ -155,7 +155,7 @@ If the new version is broken, you can return to the version you had, with the jo
 
 When you upgrade again later, the newer Dalan upgrades the restored database and saves a new pre-upgrade copy. To keep work done while on the older version, run `dalan backup` first.
 
-A copy made by Dalan 0.9.78 or earlier is a plain file with no witness checkpoint, so `dalan restore --yes` refuses it with `restore_witness_missing`; `--archive OUT` still reads it.
+A copy made by Dalan 0.9.78 or earlier is a plain file with no witness checkpoint, so `dalan restore --yes` refuses it with `restore_unverified: restore_witness_missing`; `--archive OUT` still reads it. Any work done since the copy, including a job that was settled or ended, makes the restore refuse with `restore_unverified: rollback_past_new_commit`, and a missing or unreadable current database makes it refuse with `restore_unverified: live_state_unreadable`, because then nothing shows that the copy is your latest state.
 
 Only the database is restored. Keep the keys, receipts and the delivery-acknowledgment ledger in place, as the [backup procedure](operations.md#backup-and-operational-rollback) says. If no copy exists, install the Dalan version that upgraded the database, or a newer one; never edit `user_version` by hand.
 

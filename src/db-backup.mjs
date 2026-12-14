@@ -12,6 +12,7 @@ import { isSealed, openSealed, readOwnerKey, readSealedHeader, snapshotKey } fro
 import { checkRestore, defaultWitnessRoot, historyState, homeIdOf, issuerGeneration, writeWitness } from './restore-witness.mjs';
 import { archiveRefusal, isArchive, markArchive } from './archive-marker.mjs';
 import { acquireSubscriptionStorage } from './subscription-storage.mjs';
+import { carryLiveHighWater } from './w4-restore.mjs';
 
 const MANUAL_SUFFIX = /\.backup-(\d{8}T\d{6}Z)(?:-(\d+))?\.bak$/;
 const SIDECARS = ['-wal', '-shm', '-journal'];
@@ -149,7 +150,7 @@ const liveState = dbFile => { try { return historyState(dbFile); } catch { retur
 
 // `dalan restore FILE`: check it and describe the plan; with `apply`, put it in place and keep the database it replaces.
 // A copy is restored only when it matches the newest witness checkpoint and the live database holds nothing newer (see restore-witness.mjs);
-// otherwise it is archive-only, and `archive` writes it read-only to a folder outside the home. Every check runs against a staged copy before
+// otherwise it is `restore_unverified` and archive-only, and `archive` writes it read-only to a folder outside the home. Every check runs against a staged copy before
 // anything is moved. `isRunning`, `stopHelp` and `startHelp` come from the caller, which knows how this home is served.
 export function restoreDatabase(dbFile, source, { supported, apply = false, archive = null, isRunning = () => false, stopHelp = '', startHelp = '', configRoot = null, witnessRoot = null, fenceWaitMs = 5000, now = Date.now() } = {}) {
   const file = path.resolve(source);
@@ -184,6 +185,9 @@ export function restoreDatabase(dbFile, source, { supported, apply = false, arch
       const seen = verdict(liveState(dbFile));
       if (!seen.ok) throw seen.error;
       plan.witness = { ok: true, generation: seen.generation, at: seen.at };
+      // The copy keeps the live sequence high-water and gets a new Store incarnation before it is checked and swapped in (v3 W4.2).
+      try { plan.carried = carryLiveHighWater(stage.staged, dbFile); }
+      catch (error) { throw fail('restore_failed', `could not carry the live database's sequence high-water into the copy: ${error.message}. Nothing was changed.`); }
       if (configRoot) {
         // Verify the staged copy with the same detached, read-only check a restored home gets, before the current database moves.
         const keyFile = `${path.join(fs.realpathSync(dir), base)}.secrets/storage.key`;

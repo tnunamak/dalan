@@ -9,6 +9,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { createW4ServiceReference } from './w4-service-health.mjs';
 import { refusalText } from './requester-advice.mjs';
+import { createRecoveryCatchup, RECOVERY_REASON } from './w4-restore.mjs';
 
 export const LOCAL_TENANT = 'local';
 const ELAPSED = 'store-elapsed';
@@ -117,6 +118,7 @@ export function createSettlement(store, options = {}) {
   // The gate arms at the first drain attempt. The bridge starts its drain at boot (server maintain), so a running bridge
   // is always gated; a Store used as a library with no drain has no settlement service to check.
   let armed = false, lastAttemptTick = null, lastError = null, lastDrainTick = null;
+  const recovery = createRecoveryCatchup({ db, tenant: LOCAL_TENANT, openedMs: store.nowMs(), budget: cfg.budget, intervalMs: cfg.intervalMs });
   const row = id => db.prepare("SELECT * FROM settlement_envelopes WHERE kind='job' AND request_id=?").get(id);
   const kindHandlers = new Map(), jobDeadlineHooks = [];
   const meta = () => db.prepare('SELECT * FROM settlement_service WHERE id=1').get();
@@ -167,6 +169,13 @@ export function createSettlement(store, options = {}) {
     }
   }
 
+  // New intake waits until the deadlines already due at open are settled (W4-24); obligations of an existing job are not intake.
+  function assertIntakeOpen(what) {
+    const held = recovery.held(store.nowMs());
+    if (held) throw typed('settlement_service_unverified', `The bridge is settling ${held.remaining} deadlines that came due while it was stopped, oldest first, and admits no new ${what} until they are settled (expected within ${Math.ceil(held.bound_ms / 1000)} s).`,
+      { reason: RECOVERY_REASON });
+  }
+
   return {
     config: cfg,
     gate,
@@ -174,6 +183,7 @@ export function createSettlement(store, options = {}) {
     reserveInTransaction(requestId) {
       if (!db.isTransaction) throw new Error('transaction_required');
       assertServiceOpen('admits no new job until it is');
+      assertIntakeOpen('job');
       const a = db.prepare('SELECT request_id,owner_hash,relationship_id,created_at FROM assignments WHERE request_id=?').get(requestId);
       charge(a.relationship_id ?? 'direct');
       return insertEnvelope(a, 'admission');
@@ -185,6 +195,7 @@ export function createSettlement(store, options = {}) {
       if (!db.isTransaction) throw new Error('transaction_required');
       if (kind === 'job' || !SETTLEMENT_KINDS.includes(kind)) throw new Error(`settlement: invalid obligation kind ${kind}`);
       assertServiceOpen('admits no new obligation until it is');
+      if (requestId == null) assertIntakeOpen(kind.replace('_', ' '));
       const job = requestId == null ? null : row(requestId);
       const due = Math.min(dueMs, job?.due_ms ?? Infinity);
       if (store.nowMs() + cfg.clockUncertaintyMs >= due) throw typed('deadline_unverified', `The ${kind} ${obligationId} would be due before the bridge can record it.`);
@@ -243,6 +254,7 @@ export function createSettlement(store, options = {}) {
     drain() {
       if (lastDrainTick !== null && tick() - lastDrainTick < cfg.intervalMs) return { status: 'not_due', ended: [] };
       armed = true;
+      recovery.arm(store.nowMs());
       lastAttemptTick = tick();
       const o = observer();
       const ended = [];
@@ -347,6 +359,7 @@ export function createSettlement(store, options = {}) {
       return { capacity: cfg.capacity, open: own.n - (own.isolated ?? 0), isolated: own.isolated ?? 0,
         next_due_at: oldest == null ? null : new Date(oldest).toISOString(), opportunity: m.opportunity_seq,
         service: g.status === 'held' ? `held:${g.reason}` : g.status, ...(lastError ? { last_error: lastError } : {}),
+        ...(recovery.status(store.nowMs()) ? { recovery: recovery.status(store.nowMs()) } : {}),
         ...(lastAttemptTick === null ? {} : { last_attempt_ms_ago: tick() - lastAttemptTick }) };
     },
     unalertedFaults() {

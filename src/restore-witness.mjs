@@ -4,8 +4,10 @@
 // A restore is allowed only when the copy matches the newest checkpoint exactly, so a stale copy, a copy from another issuer, or a copy made
 // before newer history was committed is refused ("archive only") instead of becoming the current database.
 //
-// What the digest covers: assignments (id, payload hash, creation time, whether cancelled), claims and reports (the result receipts). It does not
-// cover grants and revocations kept in as.sqlite, owner receipts or artifacts; the docs say so.
+// What the digest covers: assignments (id, payload hash, creation time, whether cancelled), claims and reports (the result receipts), and the W4
+// settlement decisions: every settled or fault-isolated obligation and every admitted one (v3 W4.2 "Restore cannot replay settled decisions",
+// Amendment 2 `RestoreResurrectsSettledRow`). An open envelope the bridge derived for an existing job (backfill, claim) is not history of its own.
+// It does not cover grants and revocations kept in as.sqlite, owner receipts or artifacts; the docs say so.
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
@@ -20,8 +22,12 @@ const TABLES = [
   ['assignments', ['request_id', 'payload_hash', 'created_at', 'cancelled_at IS NOT NULL'], 'request_id'],
   ['claims', ['claim_id', 'request_id'], 'claim_id'],
   ['reports', ['receipt_id', 'request_id', 'outcome'], 'receipt_id'],
+  ['settlement_envelopes', ['seq', 'kind', 'obligation_id', 'state', 'outcome'], 'seq', "state<>'open' OR due_source='admission'"],
 ];
 const refuse = (code, message) => Object.assign(new Error(`${code}: ${message}`), { code });
+// Every way a copy fails to prove it is the latest state is one refusal, `restore_unverified` (v3 Amendment 2: an in-place restore needs a valid
+// witness that the copy is the latest state; otherwise it is refused or archived). `reason` names which proof was missing.
+const unverifiedRestore = (reason, message) => Object.assign(new Error(`restore_unverified: ${reason}: ${message}`), { code: 'restore_unverified', reason });
 
 // What a database file holds, read without changing it. `digest` changes if any covered row is added, removed or changed.
 export function historyState(file) {
@@ -29,10 +35,10 @@ export function historyState(file) {
   try {
     const hash = createHash('sha256'), counts = {};
     let newest = null;
-    for (const [table, columns, order] of TABLES) {
+    for (const [table, columns, order, where] of TABLES) {
       counts[table] = 0;
       if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table)) continue;
-      for (const row of db.prepare(`SELECT ${columns.map((c, i) => `${c} AS c${i}`).join(',')} FROM ${table} ORDER BY ${order}`).iterate()) {
+      for (const row of db.prepare(`SELECT ${columns.map((c, i) => `${c} AS c${i}`).join(',')} FROM ${table}${where ? ` WHERE ${where}` : ''} ORDER BY ${order}`).iterate()) {
         hash.update(`${table}\x1f${columns.map((_, i) => String(row[`c${i}`])).join('\x1f')}\n`);
         counts[table] += 1;
         if (table === 'assignments' && (newest === null || row.c2 > newest)) newest = row.c2;
@@ -104,27 +110,33 @@ export function writeWitness(witnessRoot, homeId, { kind, state, issuer, copy })
 // The newest checkpoint, after checking its signature and its link to the one before it.
 export function latestWitness(witnessRoot, homeId) {
   const dir = path.join(witnessRoot, homeId), names = listNames(dir);
-  if (!names.length) throw refuse('restore_witness_missing', `there is no witness checkpoint for this home in ${dir}. Without one Dalan cannot show that this copy is the latest state, so it is archive-only: nothing was changed. Open it read-only with \`dalan restore FILE --archive OUT\`, or take a new checkpoint with \`dalan backup\` while the database is healthy.`);
+  if (!names.length) throw unverifiedRestore('restore_witness_missing', `there is no witness checkpoint for this home in ${dir}. Without one Dalan cannot show that this copy is the latest state, so it is archive-only: nothing was changed. Open it read-only with \`dalan restore FILE --archive OUT\`, or take a new checkpoint with \`dalan backup\` while the database is healthy.`);
   const key = witnessKey(dir, false);
   const newest = key ? readRecord(dir, names.at(-1), key) : null;
-  if (!newest) throw refuse('restore_witness_invalid', `the newest witness checkpoint in ${dir} is missing its signing key, damaged or not signed by it; it is not trusted. Nothing was changed.`);
+  if (!newest) throw unverifiedRestore('restore_witness_invalid', `the newest witness checkpoint in ${dir} is missing its signing key, damaged or not signed by it; it is not trusted. Nothing was changed.`);
   if (newest.record.prev !== null && names.length > 1) {
     const before = readRecord(dir, names.at(-2), key);
-    if (!before || sha(before.text) !== newest.record.prev || before.record.witness_generation + 1 !== newest.record.witness_generation) throw refuse('restore_witness_invalid', `the witness checkpoints in ${dir} do not chain (one is missing or changed); the newest is not trusted. Nothing was changed.`);
+    if (!before || sha(before.text) !== newest.record.prev || before.record.witness_generation + 1 !== newest.record.witness_generation) throw unverifiedRestore('restore_witness_invalid', `the witness checkpoints in ${dir} do not chain (one is missing or changed); the newest is not trusted. Nothing was changed.`);
   }
   return newest.record;
 }
 
 // Decide whether `candidate` (a `historyState`) may replace the live database. `live` is the live database's state, or null when it is gone
-// or unreadable (disaster recovery). Returns the checkpoint used, or throws a typed refusal; the files are never touched here.
+// or unreadable. Returns the checkpoint used, or throws `restore_unverified`; the files are never touched here.
+// A checkpoint is taken only when a copy is made, so it cannot show that nothing was committed after it. Only the live database can: the copy is
+// the latest state exactly when the live history equals it. With no readable live database nothing proves that, and v1 has no external witness
+// that records every commit (deferred to W6 by v3 Amendment 2), so the copy is archive-only (v3 W6.4: verify against the exact retained Store).
 export function checkRestore({ witnessRoot, homeId, candidate, issuer, live }) {
   const witness = latestWitness(witnessRoot, homeId);
-  if (witness.issuer_generation !== issuer) throw refuse('restore_issuer_mismatch', `this home's issuer key generation is ${issuer ?? 'none'}, but the checkpoint was taken at ${witness.issuer_generation ?? 'none'}. A copy from another issuer generation cannot carry the old authority forward. Nothing was changed.`);
+  if (witness.issuer_generation !== issuer) throw unverifiedRestore('restore_issuer_mismatch', `this home's issuer key generation is ${issuer ?? 'none'}, but the checkpoint was taken at ${witness.issuer_generation ?? 'none'}. A copy from another issuer generation cannot carry the old authority forward. Nothing was changed.`);
   if (candidate.history_digest !== witness.history_digest) {
-    throw refuse('restore_witness_mismatch', `this copy is not the state the newest checkpoint (generation ${witness.witness_generation}, ${witness.at}) recorded: it holds ${candidate.high_water.assignments} jobs and the checkpoint ${witness.high_water.assignments}. A stale or foreign copy is archive-only, never the current database. Nothing was changed. Open it read-only with \`dalan restore FILE --archive OUT\`.`);
+    throw unverifiedRestore('restore_witness_mismatch', `this copy is not the state the newest checkpoint (generation ${witness.witness_generation}, ${witness.at}) recorded: it holds ${candidate.high_water.assignments} jobs and the checkpoint ${witness.high_water.assignments}. A stale or foreign copy is archive-only, never the current database. Nothing was changed. Open it read-only with \`dalan restore FILE --archive OUT\`.`);
   }
-  if (live && live.history_digest !== witness.history_digest) {
-    throw refuse('rollback_past_new_commit', `the live database holds history newer than this copy (${live.high_water.assignments} jobs, ${live.high_water.claims} claims, ${live.high_water.reports} reports now; ${witness.high_water.assignments}, ${witness.high_water.claims}, ${witness.high_water.reports} in the copy). Going back would discard accepted rows, which Dalan never does. Nothing was changed. Keep the new version and repair forward, or read the old copy with \`dalan restore FILE --archive OUT\`.`);
+  if (!live) {
+    throw unverifiedRestore('live_state_unreadable', `the live database is missing or cannot be read, so nothing shows that no work was committed after this copy was made. Restoring it could bring back jobs or decisions that were already settled, which Dalan never does. Nothing was changed. Read the copy with \`dalan restore FILE --archive OUT\`, or repair the live database and keep working from it.`);
+  }
+  if (live.history_digest !== witness.history_digest) {
+    throw unverifiedRestore('rollback_past_new_commit', `the live database holds history newer than this copy (${live.high_water.assignments} jobs, ${live.high_water.claims} claims, ${live.high_water.reports} reports, ${live.high_water.settlement_envelopes ?? 0} settlement records now; ${witness.high_water.assignments}, ${witness.high_water.claims}, ${witness.high_water.reports}, ${witness.high_water.settlement_envelopes ?? 0} in the copy). Going back would discard accepted rows or bring back settled ones, which Dalan never does. Nothing was changed. Keep the new version and repair forward, or read the old copy with \`dalan restore FILE --archive OUT\`.`);
   }
   return witness;
 }

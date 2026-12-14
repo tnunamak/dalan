@@ -111,7 +111,7 @@ test('restore refuses to go back past newer jobs, and the copy can still be read
   const before = fs.readFileSync(db);
   const plan = await cli(home, 'restore', copy);
   assert.equal(plan.status, 0, 'a plan changes nothing, so it is allowed');
-  assert.match(plan.stdout, /witness: NOT OK\. rollback_past_new_commit: .*discard accepted rows/s);
+  assert.match(plan.stdout, /witness: NOT OK\. restore_unverified: rollback_past_new_commit: .*discard accepted rows/s);
   assert.match(plan.stdout, /--yes would refuse the same way/);
   await restoreFail(home, copy, 'rollback_past_new_commit');
   assert.ok(before.equals(fs.readFileSync(db)), 'the live database is untouched');

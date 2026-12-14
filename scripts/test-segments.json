@@ -604,6 +604,7 @@
   "node --test scripts/w4-settlement-live.test.mjs",
   "node --test scripts/w4-settlement-alert.test.mjs",
   "node --test scripts/w4-settlement-limits.test.mjs",
+  "node --test scripts/w4-restore.test.mjs",
   "node --test scripts/w5-finish-intake.test.mjs",
   "node --test src/sealed-patch-completed.test.mjs",
   "node scripts/worker-add-remove-test.mjs",
