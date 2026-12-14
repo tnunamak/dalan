@@ -16,6 +16,10 @@ export const SECRET_MIN_BYTES = 8;
 const GIB = 1024 ** 3;
 // Generous values for a lent run; nice 10 keeps the owner's machine usable.
 export const DEFAULT_LIMITS = Object.freeze({ wall_ms: 4 * 3600_000, memory_bytes: 8 * GIB, tasks: 2048, cpu_weight: 100, nice: 10 });
+// Isolation defaults to today's behavior: the owner's home is visible and the network is on. An owner opts a lent
+// environment into hiding home and/or cutting the network; lent-run maps the choice to systemd-run properties.
+export const DEFAULT_ISOLATION = Object.freeze({ home: 'visible', network: 'on' });
+const ISOLATION_VALUES = { home: ['hidden', 'visible'], network: ['on', 'off'] };
 const LIMIT_RANGES = { wall_ms: [1000, 24 * 3600_000], memory_bytes: [64 * 1024 ** 2, 256 * GIB], tasks: [1, 65536], cpu_weight: [1, 10000], nice: [-20, 19] };
 
 const readJson = file => {
@@ -44,10 +48,18 @@ function checkEnvironment(name, spec) {
   const bad = message => { throw new LentError('lent_exec_invalid', `environment "${name}": ${message}`); };
   if (!ENV_NAME.test(name)) bad('name must match [a-z][a-z0-9_-]{0,31}');
   if (!spec || typeof spec !== 'object' || Array.isArray(spec)) bad('must be an object');
-  for (const key of Object.keys(spec)) if (!['variables', 'env_files', 'path', 'limits'].includes(key)) bad(`unknown key "${key.slice(0, 40)}"`);
+  for (const key of Object.keys(spec)) if (!['variables', 'env_files', 'path', 'limits', 'isolation'].includes(key)) bad(`unknown key "${key.slice(0, 40)}"`);
   for (const [key, value] of Object.entries(spec.variables ?? {})) if (!VAR_NAME.test(key) || typeof value !== 'string') bad('variables must map names to strings');
   if (spec.env_files !== undefined && (!Array.isArray(spec.env_files) || spec.env_files.some(f => typeof f !== 'string' || !f.startsWith('/')))) bad('env_files must be absolute paths');
   if (spec.path !== undefined && typeof spec.path !== 'string') bad('path must be a string');
+  if (spec.isolation !== undefined) {
+    if (!spec.isolation || typeof spec.isolation !== 'object' || Array.isArray(spec.isolation)) bad('isolation must be an object');
+    for (const [key, value] of Object.entries(spec.isolation)) {
+      const allowed = ISOLATION_VALUES[key];
+      if (!allowed) bad(`unknown isolation key "${key.slice(0, 40)}"`);
+      if (!allowed.includes(value)) bad(`isolation ${key} must be one of ${allowed.join(', ')}`);
+    }
+  }
   for (const [key, value] of Object.entries(spec.limits ?? {})) {
     const range = LIMIT_RANGES[key];
     if (!range) bad(`unknown limit "${key.slice(0, 40)}"`);
@@ -97,10 +109,11 @@ export function createLentEnvironments({ file, home = accountHome() } = {}) {
       ...(spec.variables ?? {}), ...secrets,
     };
     const limits = { ...DEFAULT_LIMITS, ...(spec.limits ?? {}) };
+    const isolation = { ...DEFAULT_ISOLATION, ...(spec.isolation ?? {}) };
     const secretValues = Object.values(secrets).filter(v => Buffer.byteLength(v) >= SECRET_MIN_BYTES);
     // Per environment: editing another environment or the resource list does not change this one's version; rotating its own secrets does.
     const version = createHash('sha256').update(JSON.stringify([name, spec, Object.entries(secrets).sort()])).digest('hex').slice(0, 16);
-    return { name, version, env, limits, secretValues };
+    return { name, version, env, limits, isolation, secretValues };
   }
   const hasEnvironment = name => { try { const { environments } = load(); return name === 'default' || Object.hasOwn(environments, name); } catch { return false; } };
   const hasResource = name => load().resources.has(name);

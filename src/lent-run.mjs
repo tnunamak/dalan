@@ -7,7 +7,7 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { LentError } from './lent-env.mjs';
+import { LentError, DEFAULT_ISOLATION } from './lent-env.mjs';
 
 export const TERMINAL = new Set(['succeeded', 'failed', 'cancelled', 'timed_out', 'lost']);
 const ACTIVE = ['preparing', 'starting', 'working', 'stopping'];
@@ -20,6 +20,16 @@ const canonical = value => {
   if (value && typeof value === 'object') return `{${Object.keys(value).sort().map(k => `${JSON.stringify(k)}:${canonical(value[k])}`).join(',')}}`;
   return JSON.stringify(value) ?? 'null';
 };
+// Maps an environment's isolation choice to systemd-run properties. The defaults add nothing, so existing setups launch
+// exactly as before. ProtectHome=tmpfs hides the owner's home directories behind an empty tmpfs; the run's own directory
+// (which usually lives under that home) is bound back in so its sources, log and out/ stay reachable and writable.
+export function isolationProperties(isolation, runDir) {
+  const { home, network } = { ...DEFAULT_ISOLATION, ...(isolation ?? {}) };
+  const properties = [];
+  if (home === 'hidden') properties.push('ProtectHome=tmpfs', `BindPaths=${runDir}`);
+  if (network === 'off') properties.push('PrivateNetwork=yes');
+  return properties;
+}
 export const runId = ({ requestId, tool, schemaHash, key }) => sha256(canonical([requestId, tool, schemaHash, key])).slice(0, 16);
 const iso = ms => new Date(ms).toISOString();
 const run = (file, args, { timeoutMs = 15_000 } = {}) => new Promise(resolve => {
@@ -63,7 +73,7 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     CREATE INDEX IF NOT EXISTS lent_runs_state ON lent_runs(state);
     CREATE INDEX IF NOT EXISTS lent_runs_request ON lent_runs(request_id);`);
   // Existing runs retain their receipts and can still be followed. Do not guess which epoch started one.
-  for (const [name, type] of [['claim_id', 'TEXT'], ['claim_epoch', 'INTEGER'], ['claim_wall_until_ms', 'INTEGER'], ['claim_output_bytes', 'INTEGER NOT NULL DEFAULT 0'], ['claim_live_seen_ms', 'INTEGER']]) {
+  for (const [name, type] of [['claim_id', 'TEXT'], ['claim_epoch', 'INTEGER'], ['claim_wall_until_ms', 'INTEGER'], ['claim_output_bytes', 'INTEGER NOT NULL DEFAULT 0'], ['claim_live_seen_ms', 'INTEGER'], ['isolation', 'TEXT']]) {
     if (!db.prepare("SELECT 1 FROM pragma_table_info('lent_runs') WHERE name=?").get(name)) db.exec(`ALTER TABLE lent_runs ADD COLUMN ${name} ${type}`);
   }
   const row = id => db.prepare('SELECT * FROM lent_runs WHERE id=?').get(id);
@@ -125,9 +135,9 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     fs.mkdirSync(path.join(dir, 'out'), { recursive: true, mode: 0o700 });
     for (const [name, frozen] of Object.entries(sources)) if (frozen.patch !== undefined) { fs.mkdirSync(path.join(dir, 'inputs'), { recursive: true, mode: 0o700 }); fs.writeFileSync(path.join(dir, 'inputs', `${name}.patch`), frozen.patch, { mode: 0o600 }); }
     const frozenRecord = Object.fromEntries(Object.entries(sources).map(([name, frozen]) => [name, source.record(frozen)]));
-    db.prepare(`INSERT INTO lent_runs(id,worker,request_id,tool,schema_hash,idempotency_key,inputs_digest,args_digest,argv,env_name,env_version,dir,state,resources,wall_ms,sources,plan,created_at,claim_id,claim_epoch)
-      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?,?,?,?,?,?)`)
-      .run(id, worker, requestId, tool, schemaHash, key, inputs, argsDigest, JSON.stringify(argv), envName, env.version, dir, JSON.stringify(resources), wallMs ?? env.limits.wall_ms, JSON.stringify(frozenRecord), JSON.stringify({ argv }), iso(now()), claim?.claim_id ?? null, claim?.epoch ?? null);
+    db.prepare(`INSERT INTO lent_runs(id,worker,request_id,tool,schema_hash,idempotency_key,inputs_digest,args_digest,argv,env_name,env_version,dir,state,resources,wall_ms,sources,plan,created_at,claim_id,claim_epoch,isolation)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?,?,?,?,?,?,?)`)
+      .run(id, worker, requestId, tool, schemaHash, key, inputs, argsDigest, JSON.stringify(argv), envName, env.version, dir, JSON.stringify(resources), wallMs ?? env.limits.wall_ms, JSON.stringify(frozenRecord), JSON.stringify({ argv }), iso(now()), claim?.claim_id ?? null, claim?.epoch ?? null, JSON.stringify({ ...DEFAULT_ISOLATION, ...(env.isolation ?? {}) }));
     pending.set(id, { sources, stillCurrent });
     setImmediate(() => advance().catch(error => log({ kind: 'lent_advance_failed', error: String(error.message).slice(0, 200) })));
     return { run_id: id, state: 'queued' };
@@ -192,7 +202,8 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     if (db.prepare("UPDATE lent_runs SET state='starting', unit=?, env_version=?, claim_wall_until_ms=? WHERE id=? AND state='preparing' AND cancel_requested_at IS NULL").run(unit, env.version, now() + r.wall_ms, id).changes !== 1) return cancelled();
     const limits = env.limits;
     const properties = ['Type=exec', `RuntimeMaxSec=${Math.ceil(r.wall_ms / 1000)}`, `MemoryMax=${limits.memory_bytes}`, `TasksMax=${limits.tasks}`, `CPUWeight=${limits.cpu_weight}`,
-      `Nice=${limits.nice}`, 'KillMode=control-group', 'TimeoutStopSec=10s', 'UMask=0077', 'OOMPolicy=continue'];
+      `Nice=${limits.nice}`, 'KillMode=control-group', 'TimeoutStopSec=10s', 'UMask=0077', 'OOMPolicy=continue',
+      ...isolationProperties(env.isolation, dir)];
     try {
       await systemd.launch({ unit, properties, env: { ...env.env, DALAN_RUN_OUT: path.join(dir, 'out'), DALAN_RUN_ID: id }, cwd: path.join(dir, 'src'), argv: [nodePath, wrapper, path.join(dir, 'launch.json')] });
     } catch (error) {
@@ -242,7 +253,7 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     try {
       const log = path.join(done.dir, 'out.log');
       const manifest = { run_id: id, worker: done.worker, request_id: done.request_id, tool: done.tool, args_digest: done.args_digest, argv_digest: sha256(done.argv),
-        environment: done.env_name, environment_version: done.env_version, sources: JSON.parse(done.sources), state, cause: done.cause, exit_code: done.exit_code, signal: done.signal,
+        environment: done.env_name, environment_version: done.env_version, isolation: done.isolation ? JSON.parse(done.isolation) : { ...DEFAULT_ISOLATION }, sources: JSON.parse(done.sources), state, cause: done.cause, exit_code: done.exit_code, signal: done.signal,
         started_at: done.started_at, ended_at: done.ended_at, captured_at: iso(now()),
         out_log_bytes: fs.existsSync(log) ? fs.statSync(log).size : 0, out_log_sha256: fs.existsSync(log) ? hashFile(log) : sha256(''), files: listOut(done.dir) };
       const text = JSON.stringify(manifest, null, 1);
