@@ -192,14 +192,25 @@ try {
     if(!previousRoot)fs.mkdirSync(oldRepo);
     fs.symlinkSync(path.resolve(import.meta.dirname,'..'),path.join(rollbackHome,'current'));
     const oldReceipt={home:rollbackHome,schema_version:1,unit:'fixture-old',platform:'darwin'};
-    fs.writeFileSync(path.join(rollbackHome,'update-transaction.json'),JSON.stringify({
+    const writeJournal=()=>fs.writeFileSync(path.join(rollbackHome,'update-transaction.json'),JSON.stringify({
       phase:'switched',home:rollbackHome,oldReceipt,oldRepo,oldVersion:'0.9.0',snapshot:folder,
       unitFile:null,oldUnit:null,oldCatalogs:{},
     }),{mode:0o600});
-    // Work made after the saved copy blocks the rollback (e34d7ed1): nothing changes and the candidate history stays.
-    assert.throws(()=>recoverService({home:rollbackHome}),/rollback_past_new_commit/);
+    writeJournal();
+    // Work made after the saved copy blocks the rollback (e34d7ed1): the data is not replaced and the candidate history stays.
+    const keptSnapshot=path.join(root,'kept-snapshot');
+    fs.cpSync(folder,keptSnapshot,{recursive:true});
+    // Since a4ce73f9 the refusal does not throw: the service stays on the new release and reports why it rolled forward.
+    const refused=recoverService({home:rollbackHome});
+    assert.equal(refused.outcome,'rolled_forward');
+    assert.equal(refused.code,'rollback_past_new_commit');
     assert.deepEqual(fs.readFileSync(database),candidateBytes,'a refused rollback must leave the live database untouched');
+    assert.equal(fs.existsSync(path.join(rollbackHome,'update-transaction.json')),false,'a refused rollback closes the journal');
+    // The refusal closes the journal and snapshot; put the saved copy back to continue with the migrated-only state.
+    fs.rmSync(folder,{recursive:true,force:true});
+    fs.cpSync(keptSnapshot,folder,{recursive:true});
     fs.writeFileSync(database,migratedOnly);
+    writeJournal();
     assert.deepEqual(recoverService({home:rollbackHome}),{outcome:'recovered'});
     assert.equal(fs.realpathSync(path.join(rollbackHome,'current')),fs.realpathSync(oldRepo));
     assert.deepEqual(fs.readFileSync(database),oldBytes,'restore must recover the actual pre-upgrade file bytes');
