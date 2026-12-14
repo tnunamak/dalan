@@ -36,6 +36,37 @@ function setup(t) {
   return {db,tx,insertJob,insertArtifact,bind,record,project};
 }
 
+test('W2 recovery never serves bytes if the recorded deadline disagrees with the accepted horizon',t=>{
+  const f=setup(t);
+  const lifetime={kind:'owner-report',seconds:60,minimum_seconds:2678400};
+  f.tx(()=>{f.insertJob();f.bind(lifetime);f.insertArtifact();f.record();});
+  const ref={receiptId:receipt,artifactId:artifact.artifact_id,size:artifact.size,sha256:artifact.sha256};
+  let reads=0;
+  const reader=()=>{reads++;return Buffer.from(body);};
+  const archive=(at,after=at)=>journal.readW2Archive(f.db,job,ref,{at,reader,now:()=>after});
+  const project=at=>f.project(at,reader).artifact.state;
+  const setCutoff=cutoff=>f.db.prepare('UPDATE w2_return_terminal SET expires_ms=? WHERE request_id=?').run(cutoff,job);
+  const valid=now+60_000;
+  for(const cutoff of [now+120_000,now+1]) {
+    setCutoff(cutoff);
+    assert.equal(project(now),'unavailable','a false longer or shorter cutoff is not verified metadata');
+    assert.equal(archive(now),null,'retained legacy bytes do not repair a wrong W2 cutoff');
+  }
+  setCutoff(valid);
+  assert.equal(project(now-1),'unavailable','a clock before the receipt is not a valid observation');
+  assert.equal(archive(now-1),null);
+  assert.equal(project(NaN),'unavailable','an unusable clock cannot advertise ready bytes');
+  assert.equal(reads,0,'none of the false observations may even open the archive');
+
+  assert.equal(project(valid-1),'ready');
+  assert.deepEqual(archive(valid-1),body);
+  assert.equal(project(valid),'expired');
+  assert.equal(archive(valid),null);
+  assert.equal(archive(valid-1,valid),null,'expiry while checking bytes fails closed');
+  assert.equal(f.db.prepare('SELECT retention_until FROM artifacts').get().retention_until,new Date(now+14*DAY_MS).toISOString(),
+    'the W2 check does not erase or reduce separate legacy retention');
+});
+
 test('W2 admission is proven only by the original committed owner command receipt',async t=>{
   const {parseW2SubmitConsent}=await import('../src/w2-submit-consent.mjs');
   const f=setup(t);

@@ -1,5 +1,5 @@
 import {createHash} from 'node:crypto';
-import {exactOwnerArtifact,readVerifiedOwnerBytes} from './w2-artifact-retention.mjs';
+import {exactOwnerArtifact,normalizeW2Horizon,readVerifiedOwnerBytes} from './w2-artifact-retention.mjs';
 import {parseW2SubmitConsent,assertW2SubmitReceipt} from './w2-submit-consent.mjs';
 
 export function migrateW2ReturnJournal(db) {
@@ -19,6 +19,27 @@ export function migrateW2ReturnJournal(db) {
 
 const assertTransaction=db=>{if(!db.isTransaction)throw new Error('w2_transaction_required');};
 const bindingFor=(db,id)=>db.prepare('SELECT seconds,minimum_seconds FROM w2_return_binding WHERE request_id=?').get(id);
+
+const epochMs=at=>Number.isSafeInteger(at)&&at>=0&&at<=8_640_000_000_000_000;
+
+/** A stored cutoff is a redundant witness of the accepted lifetime, not independent permission to disclose. */
+function acceptedCutoff(occurred,binding) {
+  if(!epochMs(occurred)||!Number.isSafeInteger(binding.seconds))return null;
+  const {seconds,minimum_seconds:minimum}=binding;
+  try {
+    const selected=normalizeW2Horizon({kind:'owner-report',minimum_seconds:minimum,
+      ...(seconds===minimum?{}:{accept_seconds:seconds})});
+    if(selected.seconds!==seconds)return null;
+    const cutoff=occurred+seconds*1000;
+    return epochMs(cutoff)?cutoff:null;
+  } catch {return null;}
+}
+
+function witnessedCutoff(row) {
+  if(!row)return null;
+  const bound=acceptedCutoff(row.occurred_ms,row);
+  return bound!==null&&row.expires_ms===bound?bound:null;
+}
 
 export function bindW2Return(db,id,horizon) {
   if(!horizon)return;
@@ -47,7 +68,7 @@ export function recordW2Terminal(db,{requestId,receiptId,outcome,archive,at,read
   const binding=bindingFor(db,requestId);
   if(!binding)return;
   assertTransaction(db);
-  if(!Number.isSafeInteger(at)||at<0||typeof outcome!=='string'||!outcome||
+  if(!epochMs(at)||typeof outcome!=='string'||!outcome||
     (outcome==='cancelled'?receiptId!==null:typeof receiptId!=='string'||!receiptId))
     throw new Error('invalid w2 terminal observation');
   const prior=db.prepare('SELECT receipt_id,outcome FROM w2_return_terminal WHERE request_id=?').get(requestId);
@@ -58,11 +79,12 @@ export function recordW2Terminal(db,{requestId,receiptId,outcome,archive,at,read
 
   let row=null, expires=null;
   if(outcome==='completed') {
+    expires=acceptedCutoff(at,binding);
+    if(expires===null)throw new Error('invalid w2 accepted lifetime');
     row=exactOwnerArtifact(db,requestId,archive);
     if(!readVerifiedOwnerBytes(row,reader))throw new Error('w2_artifact_unavailable');
     // This is the same transaction in which the report artifact first becomes visible. Never extend a committed
     // reference or race asynchronous unlink of an already-expired row. No shorter W2 promise shortens legacy retention.
-    expires=at+binding.seconds*1000;
     const minimum=new Date(expires).toISOString();
     db.prepare(`UPDATE artifacts SET retention_until=CASE WHEN retention_until<? THEN ? ELSE retention_until END
                 WHERE id=? AND request_id=?`).run(minimum,minimum,row.id,requestId);
@@ -85,29 +107,34 @@ export function readW2Return(db,id,{at,reader}={}) {
       return {state:'gap',reason:'terminal_journal_missing',horizon};
     return {state:'pending',horizon};
   }
-  const expired=row.expires_ms!==null&&at>=row.expires_ms;
+  const cutoff=row.outcome==='completed'?witnessedCutoff(row):null;
+  const usableClock=epochMs(at)&&at>=row.occurred_ms;
+  const expired=cutoff!==null&&usableClock&&at>=cutoff;
   const ref=row.artifact_id===null?null:{kind:'owner-report',artifact_id:row.artifact_id,size:row.artifact_size,sha256:row.artifact_sha256};
-  const verified=!expired&&ref!==null&&readVerifiedOwnerBytes(exactOwnerArtifact(db,id,ref),reader);
+  const verified=cutoff!==null&&usableClock&&!expired&&ref!==null&&
+    readVerifiedOwnerBytes(exactOwnerArtifact(db,id,ref),reader);
   const artifact=ref===null?{state:'not_applicable'}:expired?{state:'expired'}:verified
-    ?{state:'ready',...ref,expires_at:new Date(row.expires_ms).toISOString()}:{state:'unavailable'};
+    ?{state:'ready',...ref,expires_at:new Date(cutoff).toISOString()}:{state:'unavailable'};
   return {state:'terminal',horizon,event_sequence:1,outcome:row.outcome,receipt_id:row.receipt_id,
     occurred_at:new Date(row.occurred_ms).toISOString(),artifact};
 }
 
 /** Exact original-owner archive read after Store authorization; never substitute a legacy artifact or report. */
 export function readW2Archive(db,id,reference,{at,reader,now=()=>at}={}) {
-  if(!reference||!Number.isSafeInteger(at)||at<0)return null;
+  if(!reference||!epochMs(at))return null;
   const {receiptId,artifactId,size,sha256}=reference;
   if(typeof receiptId!=='string'||typeof artifactId!=='string'||!Number.isSafeInteger(size)||size<1||
     typeof sha256!=='string'||!/^[0-9a-f]{64}$/.test(sha256))return null;
-  const terminal=db.prepare(`SELECT expires_ms FROM w2_return_terminal
-    WHERE request_id=? AND receipt_id=? AND outcome='completed' AND artifact_id=? AND
-      artifact_size=? AND artifact_sha256=? AND expires_ms>?`).get(id,receiptId,artifactId,size,sha256,at);
-  if(!terminal)return null;
+  const terminal=db.prepare(`SELECT b.seconds,b.minimum_seconds,t.occurred_ms,t.expires_ms
+    FROM w2_return_terminal t JOIN w2_return_binding b ON b.request_id=t.request_id
+    WHERE t.request_id=? AND t.receipt_id=? AND t.outcome='completed' AND t.artifact_id=? AND
+      t.artifact_size=? AND t.artifact_sha256=?`).get(id,receiptId,artifactId,size,sha256);
+  const cutoff=witnessedCutoff(terminal);
+  if(cutoff===null||at<terminal.occurred_ms||at>=cutoff)return null;
   const bytes=readVerifiedOwnerBytes(exactOwnerArtifact(db,id,{kind:'owner-report',artifact_id:artifactId,size,sha256}),reader);
   if(!bytes)return null;
   const checkedAt=now();
-  return Number.isSafeInteger(checkedAt)&&checkedAt>=at&&checkedAt<terminal.expires_ms?bytes:null;
+  return epochMs(checkedAt)&&checkedAt>=at&&checkedAt<cutoff?bytes:null;
 }
 
 /** The initial owner command receipt is the admission witness, not job status, report state or retained horizon alone. */
