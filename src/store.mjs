@@ -5789,6 +5789,15 @@ export class Store {
     if(!this.workers.workers.has(worker)) return {status:'unverified_scope'};
     return this.deadlines.localRoundObservation(worker);
   }
+  assessDispatchDeadlineRoundDepartures({worker,limit,cutoff,snapshot}={}) {
+    if(!this.deadlines.observeSettlements) return {status:'disabled'};
+    if(this.db.isTransaction) return {status:'unverified_transaction'};
+    if(!this.workers.workers.has(worker)) return {status:'unverified_scope'};
+    try {
+      return this.transaction(()=>this.deadlines.assessLocalRoundDepartures(
+        {worker,limit,cutoff,observedAt:this.stamp()},snapshot));
+    } catch { return {status:'unverified_storage'}; }
+  }
   recordDispatchDeadlineRoundObservation({worker,limit,cutoff,snapshot}={}) {
     if(!this.deadlines.observeSettlements) return {status:'disabled'};
     if(this.db.isTransaction) return {status:'unverified_transaction'};

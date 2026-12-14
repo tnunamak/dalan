@@ -546,3 +546,72 @@ test('Store local round receipts are off by default and packed under one configu
   assert.equal(store.recordDispatchDeadlineRoundObservation(sameCandidate(select,'dot',2,4000)).status,'local_observation_recorded');
   assert.deepEqual(raw().map(row=>row.worker),['dot']);
 });
+
+test('Store round departures distinguish local pickup, recorded start, and closed-without-start from pending',t=>{
+  const {store,pickup,start,select}=dispatchRoundFixture(t);
+  pickup('pick-closed');
+  pickup('pick-pending');
+  start('work-recorded',{lapse:1050});
+  start('closed-unobserved',{lapse:1100});
+  const input=sameCandidate(select,'dot',4);
+  const noted=store.recordDispatchDeadlineRoundObservation(input);
+  assert.equal(noted.status,'local_observation_recorded');
+  const initial=store.assessDispatchDeadlineRoundDepartures(input);
+  assert.deepEqual(initial,{status:'local_departures',qualification:'not_qualified',
+    receipt_digest:noted.receipt.digest,more:false,
+    counts:{pending:4,pickup_closed:0,start_recorded:0,start_closed_without_work:0,unknown:0}});
+  store.inTransaction(()=>{
+    store.deadlines.closePickup('pick-closed','not_eligible',store.stamp());
+    store.deadlines.started('stage-work-recorded',store.stamp(),'workspace_work');
+    store.db.prepare("UPDATE start_deadlines SET closed_at=? WHERE request_id='closed-unobserved'").run(store.stamp());
+  });
+  const after=store.assessDispatchDeadlineRoundDepartures(input);
+  assert.deepEqual(after.counts,{pending:1,pickup_closed:1,start_recorded:1,start_closed_without_work:1,unknown:0});
+  assert.deepEqual(store.assessDispatchDeadlineRoundDepartures(input),after);
+  assert.deepEqual(store.dispatchDeadlineRoundObservation('dot').receipt,noted.receipt);
+  assert.equal(after.qualification,'not_qualified');
+  for(const name of ['released','settled','expired','effectStopped','dueRoundComplete']) assert.equal(Object.hasOwn(after,name),false);
+});
+test('Store round departures leave missing, replaced, or unreadable original rows unknown',t=>{
+  const {store,pickup,start,select}=dispatchRoundFixture(t);
+  const replaced=pickup('same-request');
+  const removed=pickup('discarded');
+  start('malformed');
+  const input=sameCandidate(select,'dot',3);
+  assert.equal(store.recordDispatchDeadlineRoundObservation(input).status,'local_observation_recorded');
+  store.db.prepare('UPDATE pickup_deadlines SET wake_id=?,closed_at=?,closed_reason=? WHERE id=?')
+    .run('different-fictional-wake',store.stamp(),'not_eligible',replaced);
+  store.db.prepare('DELETE FROM pickup_deadlines WHERE id=?').run(removed);
+  store.db.prepare("UPDATE start_deadlines SET started_at='bad-timestamp' WHERE request_id='malformed'").run();
+  const after=store.assessDispatchDeadlineRoundDepartures(input);
+  assert.deepEqual(after.counts,{pending:0,pickup_closed:0,start_recorded:0,start_closed_without_work:0,unknown:3});
+  assert.equal(JSON.stringify(after).includes('same-request'),false);
+  assert.equal(JSON.stringify(after).includes('different-fictional-wake'),false);
+});
+test('Store round departures require the current committed receipt and never read uncommitted facts',t=>{
+  const off=dispatchRoundFixture(t,{enabled:false});
+  assert.deepEqual(off.store.assessDispatchDeadlineRoundDepartures(),{status:'disabled'});
+  const {store,pickup,select}=dispatchRoundFixture(t);
+  pickup('scoped');
+  const prior=sameCandidate(select,'dot',1);
+  assert.deepEqual(store.assessDispatchDeadlineRoundDepartures(prior),{status:'not_observed'});
+  assert.deepEqual(store.assessDispatchDeadlineRoundDepartures({...prior,worker:'unconfigured'}),{status:'unverified_scope'});
+  assert.equal(store.recordDispatchDeadlineRoundObservation(prior).status,'local_observation_recorded');
+  const altered={...prior.snapshot,items:prior.snapshot.items.map(row=>({...row,wake_id:'changed-fiction'}))};
+  assert.deepEqual(store.assessDispatchDeadlineRoundDepartures({...prior,snapshot:altered}),{status:'unverified_snapshot'});
+  assert.deepEqual(store.recheckDispatchDeadlineRound({...prior,snapshot:{...prior.snapshot,items:Array(1)}}),
+    {status:'unverified_snapshot'});
+  const steadyStamp=store.stamp;
+  store.stamp=()=>offsetStamp(59_999);
+  assert.deepEqual(store.assessDispatchDeadlineRoundDepartures(prior),{status:'unverified_clock'});
+  store.stamp=steadyStamp;
+  assert.throws(()=>store.inTransaction(()=>{
+    assert.deepEqual(store.assessDispatchDeadlineRoundDepartures(prior),{status:'unverified_transaction'});
+    throw new Error('fixture abort');
+  }),/fixture abort/u);
+  pickup('beyond-prefix',{lapse:2000});
+  const later=sameCandidate(select,'dot',1,4000);
+  assert.equal(store.recordDispatchDeadlineRoundObservation(later).status,'local_observation_recorded');
+  assert.deepEqual(store.assessDispatchDeadlineRoundDepartures(prior),{status:'unverified_snapshot'});
+  assert.equal(store.assessDispatchDeadlineRoundDepartures(later).more,true);
+});

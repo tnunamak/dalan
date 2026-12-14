@@ -136,6 +136,30 @@ function readLocalRoundObservations(raw) {
   }
   return records;
 }
+function readableRoundSnapshot(expected,context) {
+  return expected?.status==='local_candidates'&&expected.qualification==='not_qualified'&&
+    expected.basis===context.basis&&expected.worker===context.worker&&expected.cutoff===context.cutoff&&
+    expected.limit===context.limit&&typeof expected.more==='boolean'&&Array.isArray(expected.items)&&
+    expected.items.length<=context.limit&&(!expected.more||expected.items.length===context.limit)&&
+    Array.from(expected.items).every(row=>readableRoundItem(row,context.cutoff));
+}
+function localDeparture(item,row,observedAt) {
+  if(!row||item.request_id!==row.request_id||item.opened_at!==row.opened_at||item.lapsed_at!==row.lapsed_at) return 'unknown';
+  const recorded=at=>canonicalRoundStamp(at)&&at>=item.lapsed_at&&at<=observedAt;
+  const closed=row.closed_at;
+  if(closed!==null&&!recorded(closed)) return 'unknown';
+  if(item.kind==='pickup') {
+    if(row.wake_id!==item.wake_id) return 'unknown';
+    if(closed===null) return row.closed_reason===null?'pending':'unknown';
+    return hasId(row.closed_reason)?'pickup_closed':'unknown';
+  }
+  if(row.claim_id!==item.claim_id||row.observable!==1) return 'unknown';
+  if(row.started_at!==null) {
+    return recorded(row.started_at)&&(closed===null||row.started_at<=closed)?'start_recorded':'unknown';
+  }
+  return closed===null?'pending':'start_closed_without_work';
+}
+
 function localRoundDigest(round) {
   return createHash('sha256').update(JSON.stringify([
     'dalan-local-legacy-dispatch-round/v1',round.worker,round.cutoff,round.limit,round.more,
@@ -170,11 +194,7 @@ export class DispatchDeadlines {
   }
   compareLapsedRound(current,expected) {
     if(current.status!=='local_candidates') return current;
-    if(expected?.status!=='local_candidates'||expected.qualification!=='not_qualified'||
-      expected.basis!==current.basis||expected.worker!==current.worker||expected.cutoff!==current.cutoff||
-      expected.limit!==current.limit||typeof expected.more!=='boolean'||!Array.isArray(expected.items)||
-      expected.items.length>current.limit||(expected.more&&expected.items.length!==current.limit)||
-      expected.items.some(row=>!readableRoundItem(row,current.cutoff))) return {status:'unverified_snapshot'};
+    if(!readableRoundSnapshot(expected,current)) return {status:'unverified_snapshot'};
     const samePrefix=current.more===expected.more&&current.items.length===expected.items.length&&
       current.items.every((row,i)=>roundItemFields.every(key=>row[key]===expected.items[i][key]));
     // The prefix and its lookahead bit match at this read only. No claim about the unseen tail, clock, or right to write.
@@ -192,6 +212,34 @@ export class DispatchDeadlines {
       const receipt=records.find(row=>row.worker===worker);
       return receipt?{status:'local_observation',qualification:'not_qualified',receipt}:{status:'not_observed'};
     } catch { return {status:'unverified_storage'}; }
+  }
+  assessLocalRoundDepartures({worker,limit,cutoff,observedAt},snapshot) {
+    if(!this.observeSettlements) return {status:'disabled'};
+    if(!this.db.isTransaction) return {status:'unverified_transaction'};
+    if(!hasId(worker)||worker.length>256) return {status:'unverified_scope'};
+    if(!canonicalRoundStamp(observedAt)||!canonicalRoundStamp(cutoff)||!Number.isSafeInteger(limit)||
+      limit<1||limit>64) return {status:'unverified_bounds'};
+    const records=this.#localRoundObservations();
+    if(records===undefined) return {status:'unverified_storage'};
+    const receipt=records.find(row=>row.worker===worker);
+    if(!receipt) return {status:'not_observed'};
+    const context={worker,limit,cutoff,basis:localRoundBasis};
+    if(receipt.cutoff!==cutoff||receipt.limit!==limit||!readableRoundSnapshot(snapshot,context)||
+      receipt.count!==snapshot.items.length||receipt.more!==snapshot.more||receipt.digest!==localRoundDigest(snapshot)) {
+      return {status:'unverified_snapshot'};
+    }
+    if(observedAt<receipt.observed_at) return {status:'unverified_clock'};
+    // Only primary-key reads in this Store transaction. A closed marker is bookkeeping, never effect/expiry authority.
+    const pickup=this.db.prepare(`SELECT request_id,wake_id,opened_at,lapsed_at,closed_at,closed_reason
+      FROM pickup_deadlines WHERE worker=? AND id=?`);
+    const start=this.db.prepare(`SELECT request_id,claim_id,opened_at,lapsed_at,closed_at,observable,started_at
+      FROM start_deadlines WHERE worker=? AND claim_id=?`);
+    const counts={pending:0,pickup_closed:0,start_recorded:0,start_closed_without_work:0,unknown:0};
+    for(const item of snapshot.items) {
+      const row=item.kind==='pickup'?pickup.get(worker,item.pickup_id):start.get(worker,item.claim_id);
+      counts[localDeparture(item,row,observedAt)]++;
+    }
+    return {status:'local_departures',qualification:'not_qualified',receipt_digest:receipt.digest,more:receipt.more,counts};
   }
   recordLocalRoundObservation(context,expected,configuredWorkers) {
     if(!this.observeSettlements) return {status:'disabled'};
