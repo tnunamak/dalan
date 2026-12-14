@@ -46,8 +46,16 @@ the reviewed classes in `scripts/test-qualification-policy.json`:
 `scripts/hosted-test-lanes.mjs` stages one clean worktree per lane at the
 tested commit, with its own `npm ci`. Each lane is an ordinary
 `test-segments.mjs --ordinals` run with its own suite HOME, TMPDIR, unit suffix
-and dependency-read checks. A failed lane fails the shard and its log group
-shows the failing segment. Refresh the timings from a passing run when the
+and dependency-read checks. A lane fails the shard if it exits nonzero, ends by signal, or lacks exactly
+one PASS or SKIP line for each assigned ordinal. Its log group shows the failing
+segment. After a lane ends by signal the unreviewed phase does not start.
+
+Loopback lanes run in a user namespace, where root-owned paths appear owned by
+`nobody`. Tests that check filesystem owners, or watch host processes, belong in
+the host or local class. A test that fails only under the lanes' CPU load stays
+out of every class, so it runs in the unreviewed phase until its wait is fixed
+(`check-adoption-test.mjs` today: its stopped install can report before the
+killed process tree has exited). Refresh the timings from a passing run when the
 estimated and actual shard times drift apart:
 
 ```sh

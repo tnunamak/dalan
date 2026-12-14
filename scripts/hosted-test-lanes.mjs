@@ -91,22 +91,46 @@ const results = await Promise.all(lanes.map(async lane => {
 const cpuAfter = cpuTimes();
 const busy = 1 - (cpuAfter.idle - cpuBefore.idle) / Math.max(1, cpuAfter.total - cpuBefore.total);
 
+// A lane's exit status is not enough: require one PASS or SKIP line for each assigned
+// ordinal, and none for any other ordinal, so a lane that ran less than its plan fails.
+const total = JSON.parse(manifest).length;
+const missingReceipts = (log, ordinals) => {
+  const seen = [...log.matchAll(new RegExp(`^=== SEGMENT (\\d+)/${total}: (?:PASS|SKIP)`, 'gm'))].map(match => Number(match[1]));
+  const wanted = [...ordinals].sort((a, b) => a - b);
+  return JSON.stringify([...seen].sort((a, b) => a - b)) === JSON.stringify(wanted) ? null
+    : `expected receipts for ${wanted.length} segments, found ${seen.length}`;
+};
+const failed = [];
 for (const lane of results) {
+  const log = await readFile(lane.log, 'utf8');
   console.log(`::group::${lane.name}: ${lane.ordinals.length} segments, exit ${lane.signal ?? lane.code}, ${lane.seconds.toFixed(1)}s`);
-  process.stdout.write(await readFile(lane.log, 'utf8'));
+  process.stdout.write(log);
   console.log('::endgroup::');
+  const receipts = lane.code === 0 && !lane.signal ? missingReceipts(log, lane.ordinals) : null;
+  if (lane.code !== 0 || lane.signal || receipts) failed.push(`${lane.name}${receipts ? ` (${receipts})` : ''}`);
 }
 console.log(`LANES: ${results.length} lanes in ${((performance.now() - started) / 1000).toFixed(1)}s, ` +
   `runner CPU ${(busy * 100).toFixed(0)}% busy across ${os.availableParallelism()} CPUs`);
 
-let serial = {code: 0, signal: null};
-if (plan.serial.length && !interrupted) {
+// A lane stopped by a signal may not have stopped its own descendants. Do not start
+// the unreviewed phase, which must run with nothing else running.
+const signalled = results.filter(lane => lane.signal).map(lane => lane.name);
+if (plan.serial.length && signalled.length) {
+  failed.push(`unreviewed segments not run after ${signalled.join(', ')} ended by signal`);
+} else if (plan.serial.length && !interrupted) {
   console.log(`\nUNREVIEWED SEGMENTS: ${plan.serial.length}, run with no other lane`);
-  serial = await run(process.execPath, segmentArgs(plan.serial), {cwd: root, env: process.env, stdio: 'inherit'});
+  const log = path.join(scratch, 'unreviewed.log');
+  const file = await open(log, 'wx', 0o600);
+  let serial;
+  try {
+    serial = await run(process.execPath, segmentArgs(plan.serial), {cwd: root, env: process.env, stdio: ['ignore', file.fd, file.fd]});
+  } finally { await file.close(); }
+  const text = await readFile(log, 'utf8');
+  process.stdout.write(text);
+  const receipts = serial.code === 0 && !serial.signal ? missingReceipts(text, plan.serial) : null;
+  if (serial.code !== 0 || serial.signal || receipts) failed.push(`unreviewed segments${receipts ? ` (${receipts})` : ''}`);
 }
 
-const failed = [...results.filter(lane => lane.code !== 0 || lane.signal).map(lane => lane.name),
-  ...(serial.code !== 0 || serial.signal ? ['unreviewed segments'] : [])];
 // Lane checkouts are disposable; the runner is discarded after the job.
 for (const lane of lanes) {
   try { execFileSync('git', ['worktree', 'remove', '--force', lane.checkout], {cwd: root, stdio: 'ignore'}); } catch {}
