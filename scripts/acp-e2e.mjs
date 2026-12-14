@@ -679,6 +679,19 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   { const d = db(); try { assert.equal(d.prepare("SELECT count(*) n FROM lifecycle_events WHERE request_id='dec_build_1' AND type='accepted'").get().n, 1); } finally { d.close(); } }
   console.log('PASS [dot-build] refuses a dirty checkout, submits implementation scope with task_kind build, returns verdict commands; dalan accept works on an ACP row');
 
+  // T3 delegate_task with role "implementation" and no marker: the same repository-backed build, not a read-only job.
+  const roleBrief = 'In a.txt, change one to eins. Check: default.';
+  const rt = ig.prompt(bs, envelope(`[T3 Code: the agent in T3 thread "mcp:launch:e2e" sent this message, not the user.]\n\nAct as the implementation sub-agent for this task.\n\n[dot-decision:dec_build_role]\n${roleBrief}`));
+  await Promise.race([waitFor(() => status('dec_build_role') === 'queued', 'role build submit'), rt.then(r => { if (r.error) throw new Error(JSON.stringify(r.error)); })]);
+  const roleRow = JSON.parse(rows('dec_build_role')[0].payload);
+  assert.equal(roleRow.execution_scope, 'implementation');
+  assert.ok(roleRow.brief.startsWith(`[dot-build]\n${roleBrief}`), roleRow.brief);
+  assert.deepEqual(roleRow.inputs, [{ github_repo: 'acme/packer', base_sha: buildBase, head_sha: buildBase }]);
+  await finish('dec_build_role', await claim('dec_build_role'), 'ROLE BUILD RESULT');
+  assert.equal((await rt).result.stopReason, 'end_turn');
+  assert.match(ig.rawText('agent_message_chunk'), /ROLE BUILD RESULT\n\n--- worker build evidence \(request dec_build_role\) ---/);
+  console.log('PASS T3 role implementation submits a repository-backed build and returns build evidence');
+
   // ---- 8b. cancellation during repository preparation completes before the fallback and submits no job
   const shim = join(workDirs, 'slowgit'); await mkdir(shim, { recursive: true });
   const realGit = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();

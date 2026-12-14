@@ -1,0 +1,158 @@
+// A build delegated over ACP (T3 delegate_task to Dot or Muse) asks for a repository-backed patch or is refused at submit
+// with a typed reason. It is never downgraded to a read-only job. See docs/design/target-architecture-v3.md,
+// "Native-route build input".
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { gitEnv } from '../src/git-env.mjs';
+import { parsePrompt, mentionedRepos, prepareAssignmentWithContext, isBuild } from '../src/acp-bridge.mjs';
+import { envelope } from './acp-t3-fixtures.mjs';
+import { promptText } from '../integrations/t3/acp-kit/src/t3-envelope.mjs';
+
+const ROLE = role => `Act as the ${role} sub-agent for this task.\n\n`;
+const ATTRIBUTION = '[T3 Code: the agent in T3 thread "mcp:launch:abc" sent this message, not the user.]\n\n';
+
+test('T3 role implementation asks for a build; other roles and explicit lines keep their meaning', () => {
+  const sent = promptText([{ type: 'text', text: envelope(`${ATTRIBUTION}${ROLE('implementation')}Add a test for X.`) }]);
+  const built = parsePrompt(sent);
+  assert.equal(built.brief, '[dot-build]\nAdd a test for X.');
+  assert.ok(isBuild(built.brief));
+  // A build and a read of the same text are different work; a non-build role does not change identity.
+  assert.notEqual(built.requestRoot, parsePrompt('Add a test for X.').requestRoot);
+  assert.equal(parsePrompt(`${ROLE('review')}Add a test for X.`).requestRoot, parsePrompt('Add a test for X.').requestRoot);
+  for (const role of ['research', 'review', 'design', 'test']) assert.equal(parsePrompt(`${ROLE(role)}Add a test.`).brief, 'Add a test.');
+  assert.equal(parsePrompt(`${ROLE('implementation')}[dot-build] a.js\nfix`).brief, '[dot-build] a.js\nfix');
+  assert.equal(parsePrompt(`${ROLE('implementation')}[dot-decision:dec_role1234]\npriority: background\nfix`).brief, '[dot-build]\nfix');
+  assert.equal(parsePrompt(`${ROLE('implementation')}[dot-decision:dec_role1234]\nfix`).requestRoot, 'dec_role1234');
+  for (const kept of [`[dalan-read] acme/x@${'a'.repeat(40)} a.js\nread`, 'Follow-up acp-0123456789abcdef\nnext', 'Correct acp-0123456789abcdef\nnew text', '[muse-build]\nx'])
+    assert.equal(parsePrompt(`${ROLE('implementation')}${kept}`).brief, kept);
+  // Only T3's leading preamble counts; the same words later are the requester's text.
+  assert.equal(parsePrompt(`Quote: ${ROLE('implementation')}x`).brief, `Quote: ${ROLE('implementation')}x`);
+});
+
+test('whole-repository links are counted; links into a repository are not', () => {
+  assert.deepEqual(mentionedRepos('Repository: github.com/tnunamak/dalan, base current origin/main.'), ['tnunamak/dalan']);
+  assert.deepEqual(mentionedRepos('See https://github.com/acme/app. Also https://github.com/acme/app.git and github.com/ACME/app'), ['acme/app']);
+  assert.deepEqual(mentionedRepos('https://github.com/acme/app/blob/main/a.js https://github.com/acme/app/pull/3 github.com/acme/app/'), []);
+  assert.deepEqual(mentionedRepos('mirror.github.com/a/b and x@github.com/a/b and notgithub.com/a/b'), []);
+  assert.deepEqual(mentionedRepos('github.com/a/one and https://www.github.com/b/two'), ['a/one', 'b/two']);
+});
+
+const root = fs.mkdtempSync(join(process.env.TMPDIR || os.tmpdir(), 'acp-build-route-'));
+test.after(() => fs.rmSync(root, { recursive: true, force: true }));
+const run = (cwd, ...args) => {
+  const r = spawnSync('git', ['-c', 'user.email=t@example.invalid', '-c', 'user.name=t', '-C', cwd, ...args], { encoding: 'utf8', env: gitEnv() });
+  assert.equal(r.status, 0, r.stderr); return r.stdout.trim();
+};
+// A checkout whose origin is a local bare repository; repoOf maps each bare path to a GitHub name.
+function checkout(name, githubName) {
+  const bare = join(root, `${name}.git`), work = join(root, name);
+  assert.equal(spawnSync('git', ['init', '-q', '--bare', bare], { env: gitEnv() }).status, 0);
+  assert.equal(spawnSync('git', ['init', '-q', '-b', 'main', work], { env: gitEnv() }).status, 0);
+  fs.writeFileSync(join(work, 'a.txt'), 'one\n');
+  run(work, 'add', '.'); run(work, 'commit', '-qm', 'base'); run(work, 'remote', 'add', 'origin', bare); run(work, 'push', '-qu', 'origin', 'main');
+  return { work, bare, githubName, head: () => run(work, 'rev-parse', 'HEAD') };
+}
+const own = checkout('own', 'acme/own');
+const other = checkout('other', 'acme/waspflow');
+const cfg = join(root, 'producer.json');
+fs.writeFileSync(cfg, JSON.stringify({ repo_selection: { exclude: ['acme/excluded'] }, deny_path_terms: ['secret'] }));
+const env = { DALAN_ACP_BUILD_OWNERS: 'acme', DALAN_ACP_REPO_CONFIG: cfg };
+const repoOf = url => [own, other].find(c => c.bare === url)?.githubName ?? null;
+const remoteSha = 'c'.repeat(40);
+function resolver() {
+  const calls = [];
+  const resolveCommit = async (repo, ref) => { calls.push([repo, ref]); if (repo === 'acme/missing') throw new Error('not found'); return remoteSha; };
+  return { calls, resolveCommit };
+}
+const prepare = (cwd, brief, options = {}) => prepareAssignmentWithContext({ cwd, requestId: 'build_route_1', brief, validUntil: '2099-01-01T00:00:00Z' }, { repoOf, ...options }, env);
+const refused = code => error => { assert.equal(error.code, code, error.message); assert.equal(error.failure_type, 'admission_refused'); return true; };
+
+test('a build from a clean pushed checkout works in that checkout', async () => {
+  const { calls, resolveCommit } = resolver();
+  const { assignment, repositoryContext } = await prepare(own.work, '[dot-build]\nAdd a test.', { resolveCommit });
+  assert.equal(assignment.execution_scope, 'implementation');
+  assert.deepEqual(assignment.inputs, [{ github_repo: 'acme/own', base_sha: own.head(), head_sha: own.head() }]);
+  assert.match(repositoryContext, /^Repository input: acme\/own at pushed commit/);
+  // Linking the checkout's own repository changes nothing and resolves nothing.
+  const linked = await prepare(own.work, '[dot-build]\nIn github.com/acme/own and github.com/acme/elsewhere, add a test.', { resolveCommit });
+  assert.deepEqual(linked.assignment.inputs, assignment.inputs);
+  assert.deepEqual(calls, []);
+});
+
+test('a build that links another repository works on its default branch, whatever the current checkout holds', async () => {
+  fs.writeFileSync(join(other.work, 'a.txt'), 'local only\n'); run(other.work, 'commit', '-qam', 'unpushed');
+  try {
+    for (const cwd of [other.work, undefined, join(root, 'missing-dir')]) {
+      const { calls, resolveCommit } = resolver();
+      const { assignment, repositoryContext } = await prepare(cwd, '[dot-build]\nRepository: github.com/acme/target, base current origin/main.\nAdd a test.', { resolveCommit });
+      assert.deepEqual(calls, [['acme/target', undefined]]);
+      assert.equal(assignment.execution_scope, 'implementation');
+      assert.deepEqual(assignment.inputs, [{ github_repo: 'acme/target', base_sha: remoteSha, head_sha: remoteSha }]);
+      assert.deepEqual(assignment.scope_paths, ['.']);
+      assert.ok(assignment.brief.startsWith('[dot-build]\n'), 'no repository note or packed diff');
+      assert.match(repositoryContext, /acme\/target at the default branch commit c{40}\./);
+      assert.match(repositoryContext, /dalan apply <id> --dir <a checkout of acme\/target>/);
+    }
+  } finally { run(other.work, 'reset', '-q', '--hard', 'origin/main'); }
+});
+
+test('an explicit pin or pull request link selects the build base', async () => {
+  const { calls, resolveCommit } = resolver();
+  const sha = 'd'.repeat(40);
+  const pinned = await prepare(other.work, `[dot-build]\nWork on acme/target@${sha}.`, { resolveCommit });
+  assert.deepEqual(pinned.assignment.inputs, [{ github_repo: 'acme/target', base_sha: sha, head_sha: sha }]);
+  const pr = await prepare(other.work, '[dot-build]\nFix the review comments on https://github.com/acme/target/pull/42', { resolveCommit });
+  assert.deepEqual(pr.assignment.inputs, [{ github_repo: 'acme/target', base_sha: remoteSha, head_sha: remoteSha }]);
+  assert.deepEqual(calls, [['acme/target', '#42']]);
+  // A read of a pull request link keeps its old refusal: only builds resolve heads.
+  await assert.rejects(prepare(other.work, 'Review https://github.com/acme/target/pull/42', { resolveCommit }), refused('unresolved_repo'));
+  assert.deepEqual(calls, [['acme/target', '#42']]);
+});
+
+test('a brief that names the current checkout builds there; a pin cited for reference does not move the build', async () => {
+  const { calls, resolveCommit } = resolver();
+  const cited = await prepare(own.work, `[dot-build]\nIn github.com/acme/own, port the fix from acme/target@${'e'.repeat(40)}.`, { resolveCommit });
+  assert.deepEqual(cited.assignment.inputs, [{ github_repo: 'acme/own', base_sha: own.head(), head_sha: own.head() }]);
+  const head = await prepare(own.work, `[dot-build]\nBuild on acme/own@${own.head()}.`, { resolveCommit });
+  assert.deepEqual(head.assignment.inputs, cited.assignment.inputs);
+  // A pin of the checkout's own repository at another commit, or its pull request, keeps the earlier refusal.
+  await assert.rejects(prepare(own.work, `[dot-build]\nBuild on acme/own@${'f'.repeat(40)}.`, { resolveCommit }), refused('unresolved_repo'));
+  await assert.rejects(prepare(own.work, '[dot-build]\nFix https://github.com/acme/own/pull/7', { resolveCommit }), refused('unresolved_repo'));
+  // A pin of one repository and a link to another, neither the checkout, are ambiguous.
+  await assert.rejects(prepare(other.work, `[dot-build]\nPort acme/one@${'e'.repeat(40)} into github.com/acme/two.`, { resolveCommit }), refused('ambiguous_repo'));
+  assert.deepEqual(calls, []);
+});
+
+test('a build that cannot get a published repository is refused at submit with a typed reason', async () => {
+  const { resolveCommit } = resolver();
+  fs.writeFileSync(join(own.work, 'a.txt'), 'dirty\n');
+  try {
+    await assert.rejects(prepare(own.work, '[dot-build]\nAdd a test.', { resolveCommit }), error =>
+      refused('build_input_unpublished')(error) && /commit your changes first/.test(error.message) && /cannot be sent to a worker/.test(error.message));
+    // Naming the checkout's own repository does not skip its local work.
+    await assert.rejects(prepare(own.work, '[dot-build]\ngithub.com/acme/own: add a test.', { resolveCommit }), refused('build_input_unpublished'));
+  } finally { run(own.work, 'checkout', '-q', '--', '.'); }
+  fs.writeFileSync(join(own.work, 'a.txt'), 'two\n'); run(own.work, 'commit', '-qam', 'unpushed');
+  try {
+    await assert.rejects(prepare(own.work, '[dot-build]\nAdd a test.', { resolveCommit }), error =>
+      refused('build_input_unpublished')(error) && /git push origin HEAD:refs\/heads\/main, then delegate again/.test(error.message));
+  } finally { run(own.work, 'reset', '-q', '--hard', 'origin/main'); }
+  await assert.rejects(prepare(undefined, '[dot-build]\nAdd a test.', { resolveCommit }), refused('build_needs_repository'));
+  await assert.rejects(prepare(other.work, '[dot-build]\nPort github.com/acme/one into github.com/acme/two', { resolveCommit }), refused('ambiguous_repo'));
+  await assert.rejects(prepare(other.work, '[dot-build]\nWork in github.com/elsewhere/app', { resolveCommit }), refused('repo_not_allowed'));
+  await assert.rejects(prepare(other.work, '[dot-build]\nWork in github.com/acme/excluded', { resolveCommit }), refused('repo_not_allowed'));
+  await assert.rejects(prepare(other.work, '[dot-build]\nWork in github.com/acme/missing', { resolveCommit }), refused('base_unresolved'));
+});
+
+test('a read keeps its previous repository rules and says it returns no patch', async () => {
+  const { calls, resolveCommit } = resolver();
+  const read = await prepare(other.work, 'Review github.com/acme/target and explain X.', { resolveCommit });
+  assert.equal(read.assignment.execution_scope, 'read-only');
+  assert.deepEqual(read.assignment.inputs, [{ github_repo: 'acme/waspflow', base_sha: other.head(), head_sha: other.head() }]);
+  assert.match(read.repositoryContext, /Read-only: the worker answers in text and changes no files\. For a patch, delegate with role implementation/);
+  assert.deepEqual(calls, []);
+});
