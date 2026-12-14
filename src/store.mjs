@@ -2542,8 +2542,10 @@ export class Store {
       throw new Error('w2_inbox_invalid_binding');
     const scope={owner,installation,stream:hash(JSON.stringify(['w2-owner-recovery-v1',id,harness])),
       filter:kind??'*',requestId:id};
+    // recheck turns on the disposition ledger, so a parked row keeps its reason for this installation after an ack.
     const positions=createW2InboxPositions({db:this.db,authorize:bound=>bound===scope,
-      readRows:(_,{after,limit})=>readContinuingW2Rows(this.db,id,{after,limit})});
+      readRows:(_,{after,limit})=>readContinuingW2Rows(this.db,id,{after,limit}),
+      recheck:(_,{sequence})=>readContinuingW2Rows(this.db,id,{after:sequence-1,limit:1})[0]??null});
     return {positions,scope};
   }
 

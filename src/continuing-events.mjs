@@ -95,13 +95,17 @@ export function continuingPage(db,id,{after=0,limit=50,kind=null}={}){
   return {job_id:id,events,next_cursor:scanned.at(-1)?.seq??after,has_more,...(held?{held:{reason:'verification_pending'}}:{})};
 }
 
-/** W2 scans past unprojectable history without delivering poison or materializing a different route. */
+/** Reason a requester inbox page parks a stored row it cannot show (v3:411: park with a durable reason, never accept). */
+export const W2_INBOX_UNPROJECTABLE='w2_inbox_unprojectable_event';
+
+/** W2 scans past unprojectable history without delivering poison or materializing a different route.
+ * Facts are shown like events; a row of any other kind is a typed gap the requester's ledger parks. */
 export function readContinuingW2Rows(db,id,{after,limit}) {
   return untilCheckSettles(db,id,db.prepare('SELECT seq,kind,reason FROM continuing_events WHERE request_id=? AND seq>? ORDER BY seq LIMIT ?')
     .all(id,after,limit)).rows.map(row=>{
-      const kind=mapped(row,id).kind, visible=eventKinds.includes(kind);
+      const kind=mapped(row,id).kind, visible=isContinuingEventKind(kind);
       const eventId='event_'+createHash('sha256').update(JSON.stringify([id,row.seq])).digest('hex');
-      return {sequence:row.seq,kind:visible?kind:'unknown',eventId,visible};
+      return {sequence:row.seq,kind:visible?kind:'unknown',eventId,visible,...(visible?{}:{gap:W2_INBOX_UNPROJECTABLE})};
     });
 }
 

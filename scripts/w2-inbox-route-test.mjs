@@ -16,21 +16,23 @@ async function fixture(t) {
   let poison;
   mkdirSync(dirname(h.dbPath),{recursive:true});
   // The HTTP submit does not yet seal a W2 return record, so the job and its history are seeded in the Store.
-  h.inspect(s=>{
-    const payload={schema_version:1,request_id:id,inputs:[],brief:'Fictional inbox route fixture',execution_scope:'read-only',expected_output:'fixture only'};
+  const seed=(s,jobId)=>{
+    const payload={schema_version:1,request_id:jobId,inputs:[],brief:'Fictional inbox route fixture',execution_scope:'read-only',expected_output:'fixture only'};
     const args=[payload,{mode:'none'},null,owner,false,null,'normal',null,payload,null,'dot','worker'];
     args[15]='fixture-submit';args[27]={kind:'owner-report',seconds:60,minimum_seconds:60};
     s.submit(...args);
-    const add=kind=>s.db.prepare("INSERT INTO continuing_events(request_id,kind,at,source) VALUES(?,?,?,'inert-fixture')")
-      .run(id,kind,new Date().toISOString());
-    poison=add('unknown-detached-v0').lastInsertRowid;add('accepted');add('accepted');
-  });
+  };
+  const add=(s,jobId,kind)=>Number(s.db.prepare("INSERT INTO continuing_events(request_id,kind,at,source) VALUES(?,?,?,'inert-fixture')")
+    .run(jobId,kind,new Date().toISOString()).lastInsertRowid);
+  h.inspect(s=>{seed(s,id);poison=add(s,id,'unknown-detached-v0');add(s,id,'accepted');add(s,id,'accepted');});
   await h.start();
   const hdr={'x-owner-capability':owner};
   const page=(installation,extra={})=>h.admin(seal+'?'+q({id,installation_ref:installation,harness:'fixture-harness',limit:'1',...extra}),null,hdr);
   const ack=(body,headers=hdr)=>h.admin(ackRoute,{id,harness:'fixture-harness',...body},headers);
   const rows=table=>h.inspect(s=>s.db.prepare(`SELECT count(*) n FROM ${table}`).get().n);
-  return {h,id,owner,hdr,page,ack,rows,poison:Number(poison)};
+  const insert=(jobId,kind)=>h.inspect(s=>add(s,jobId,kind));
+  const seedJob=jobId=>h.inspect(s=>seed(s,jobId));
+  return {h,id,owner,hdr,page,ack,rows,insert,seedJob,poison:Number(poison)};
 }
 const echo=(installation,p,kind)=>({installation_ref:installation,position:p.position,through:p.through,limit:p.limit,witness:p.witness,...(kind?{kind}:{})});
 
@@ -81,48 +83,66 @@ test('paging and acking never enqueue a notification',async t=>{
   assert.equal(f.rows('continuing_events'),events);
 });
 
-test('a bad source row is skipped with a durable reason and later items still page',async t=>{
+// Walk one installation to the end, acknowledging every page; returns everything each page showed.
+async function walk(f,installation,extra={}) {
+  const out={pages:[],events:[],skipped:[],gaps:[]};
+  for(let guard=0;;guard++) {
+    assert(guard<64,'the walk ends');
+    const p=(await f.page(installation,extra)).body;
+    out.pages.push(p);out.events.push(...p.events);out.skipped.push(...p.skipped);out.gaps.push(...(p.gaps??[]));
+    assert.equal((await f.ack(echo(installation,p,extra.kind))).status,200);
+    if(!p.hasMore)return out;
+  }
+}
+
+test('a bad source row is parked with a durable reason and later items still page',async t=>{
   const f=await fixture(t);
-  const walk=async()=>{
-    const out={skipped:[],kinds:[]};
-    for(let more=true,guard=0;more&&guard<20;guard++) {
-      const p=(await f.page('install-1',{kind:'result_accepted'})).body;
-      out.skipped.push(...p.skipped.map(x=>[x.sequence,x.reason]));out.kinds.push(...p.events.map(x=>x.kind));
-      assert.equal((await f.ack(echo('install-1',p,'result_accepted'))).status,200);
-      more=p.hasMore;
-    }
-    return out;
-  };
-  const first=await walk();
-  assert.deepEqual(first.skipped,[[f.poison,'w2_inbox_unprojectable_event']]);
-  assert.deepEqual(first.kinds,['result_accepted','result_accepted'],'items behind the bad row still page');
-  // A fresh installation reads the same history and finds the same reason, after a restart.
+  const first=await walk(f,'install-1',{kind:'result_accepted'});
+  assert.deepEqual(first.skipped,[],'a bad row is never just passed over');
+  assert.deepEqual(first.events.map(e=>e.kind),['result_accepted','result_accepted'],'items behind the bad row still page');
+  assert(first.gaps.some(g=>g.sequence===f.poison&&g.reason==='w2_inbox_unprojectable_event'&&!g.standing));
+  assert.equal(f.h.inspect(s=>s.db.prepare("SELECT count(*) n FROM w2_inbox_dispositions WHERE seq=? AND disposition='parked' AND reason='w2_inbox_unprojectable_event'").get(f.poison).n),1);
+  assert.equal(f.h.inspect(s=>s.db.prepare("SELECT count(*) n FROM w2_inbox_dispositions WHERE seq=? AND disposition='accepted'").get(f.poison).n),0,'bad input is never accepted');
+  // After a restart the installation that acknowledged past it still sees it parked, with its reason.
   await f.h.stop();await f.h.start();
+  const again=(await f.page('install-1',{kind:'result_accepted'})).body;
+  assert.deepEqual(again.events,[]);
+  assert.deepEqual(again.gaps.map(g=>[g.sequence,g.reason,g.standing]),[[f.poison,'w2_inbox_unprojectable_event',true]]);
+  // A fresh installation reads the same history and finds the same reason.
   const other=(await f.page('install-2',{kind:'result_accepted',limit:'64'})).body;
-  assert.deepEqual(other.skipped.map(x=>[x.sequence,x.reason]),[[f.poison,'w2_inbox_unprojectable_event']]);
+  assert.deepEqual(other.gaps.map(g=>[g.sequence,g.reason]),[[f.poison,'w2_inbox_unprojectable_event']]);
   assert.equal(other.events.length,2);
 });
 
-test('pages replay one job in its own event order and a receipt claiming unseen events is refused',async t=>{
+test('pages replay one job in its own event order, apart from another job, and a forged read mark is refused',async t=>{
   const f=await fixture(t);
-  // Interleave more kinds after the fixture's rows so order is not trivially one kind.
-  f.h.inspect(s=>{for(const kind of ['working','claimed','working','accepted'])
-    s.db.prepare("INSERT INTO continuing_events(request_id,kind,at,source) VALUES(?,?,?,'inert-fixture')").run(f.id,kind,new Date().toISOString());});
+  const second='req_'+randomBytes(8).toString('hex');
+  f.seedJob(second);
+  // Interleave the two jobs' rows so one job's page cannot be right by accident.
+  const expected=new Map();
+  for(const [kind,shown] of [['working','progress'],['claimed','accepted'],['requester_use','requester_use'],['working','progress'],['accepted','result_accepted']]) {
+    f.insert(second,'working');
+    expected.set(f.insert(f.id,kind),shown);
+  }
   const source=f.h.inspect(s=>s.db.prepare('SELECT seq FROM continuing_events WHERE request_id=? ORDER BY seq').all(f.id).map(r=>r.seq))
     .filter(seq=>seq!==f.poison);
   const first=(await f.page('install-1')).body;
-  // A receipt that reaches past the page it echoes, or carries a changed witness, never moves the position.
+  assert.equal(first.events.length+(first.gaps?.length??0),1,'limit 1 shows one row');
+  // A mark that reaches past the page it echoes, or carries a changed witness, never moves the position.
   for(const forged of [{through:first.through+1},{witness:'0'.repeat(64)}]) {
     const refused=await f.ack({...echo('install-1',first),...forged});
     assert.equal(refused.status,400,JSON.stringify(refused));
-    assert.equal((await f.page('install-1')).body.position,0,JSON.stringify(forged));
+    assert.match(refused.body.error,/w2_inbox_snapshot_changed/u);
+    assert.equal(f.rows('w2_inbox_positions'),0,JSON.stringify(forged));
+    assert.equal(f.rows('w2_inbox_dispositions'),0,JSON.stringify(forged));
   }
-  const seen=[];
-  for(let p=first,guard=0;guard<20;guard++) {
-    seen.push(...p.events.map(e=>e.sequence));
-    assert.equal((await f.ack(echo('install-1',p))).status,200);
-    if(!p.hasMore)break;
-    p=(await f.page('install-1')).body;
-  }
-  assert.deepEqual(seen,source,'every shown event, in stored order, once');
+  const all=await walk(f,'install-1');
+  for(const p of all.pages)assert(p.events.length<=1,'no page shows more than its limit');
+  assert.equal(all.pages.at(-1).hasMore,false);
+  assert.deepEqual(all.events.map(e=>e.sequence),source,'every shown event of this job, in stored order, once');
+  assert.equal(new Set(all.events.map(e=>e.eventId)).size,all.events.length);
+  for(const [seq,kind] of expected)assert.equal(all.events.find(e=>e.sequence===seq)?.kind,kind,'kind of '+seq);
+  // A second installation sees the same events with the same identities.
+  const again=await walk(f,'install-2',{limit:'64'});
+  assert.deepEqual(again.events,all.events);
 });
