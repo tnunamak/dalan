@@ -47,7 +47,7 @@ function workspaceArtifactSnapshot(id,file) {
     throw new Error('artifact retirement path is not in the workspace artifact directory');
   const info=fs.lstatSync(file,{bigint:true,throwIfNoEntry:false});
   if(!info) return null;
-  return {identity:regularArtifactIdentity(info),size:info.size};
+  return {identity:regularArtifactIdentity(info),size:info.size,modifiedNs:info.mtimeNs};
 }
 function regularArtifactIdentity(info) {
   const identity=[info.dev,info.ino,info.size,info.mtimeNs,info.ctimeNs];
@@ -63,6 +63,8 @@ const WORKSPACE_RETENTION_MS=6*3600000;
 // limits are separate, as is cleanup of unindexed physical leftovers.
 const UPLOAD_STAGE_JOB={count:64,bytes:64*1024*1024};
 const UPLOAD_STAGE_OWNER={count:256,bytes:256*1024*1024};
+// Opaque orphan names have no trustworthy request or owner attribution.
+const ORPHAN_RETIREMENT_RESERVE={count:64,bytes:256*1024*1024};
 
 function requireUploadStageCapacity(db,requestId,principal,addedCount,addedBytes) {
   if(!addedCount&&!addedBytes) return;
@@ -1277,6 +1279,37 @@ export class Workspace {
       } catch(error) { failed({artifact_id:id},error); }
     }
 
+    // First commit any aged unindexed generation into its own bounded
+    // reserve; send it through the same fenced cleanup as other retirements.
+    const orphanCutoff=BigInt(Date.parse(now)-24*60*60*1000)*1000000n;
+    const retiring=db.prepare('SELECT 1 FROM workspace_artifact_retirements WHERE artifact_id=? OR path=? LIMIT 1');
+    const orphanReserve=db.prepare('SELECT count(*) count,total(byte_charge) bytes FROM workspace_orphan_retirement_charges');
+    const chargeOrphan=db.prepare(`INSERT INTO workspace_orphan_retirement_charges
+      (artifact_id,path,file_identity,byte_charge) VALUES(?,?,?,?)`);
+    let entries=[];
+    try { entries=await fs.promises.readdir(artifacts,{withFileTypes:true}); }
+    catch(error) { if(error.code!=='ENOENT') failed({scope:'orphan_artifacts'},error); }
+    for(let i=0;i<entries.length;i++) {
+      if(i%100===0) await yieldLoop();
+      const item=entries[i],id=item.name;
+      if(!item.isFile()||!/^art_[a-zA-Z0-9_-]{8,128}$/.test(id)) continue;
+      const file=path.join(artifacts,id);
+      try {
+        this.store.transaction(()=>{
+          if(indexed.get(id,file)||retiring.get(id,file)) return;
+          const observed=workspaceArtifactSnapshot(id,file);
+          if(!observed||observed.modifiedNs>orphanCutoff) return;
+          const reserve=orphanReserve.get(),limit=BigInt(ORPHAN_RETIREMENT_RESERVE.bytes);
+          // A single oversized file consumes the entire reserve. Do not
+          // count it as a small file or infer ownership from its name.
+          const size=Number(observed.size>limit?limit:observed.size);
+          if(reserve.count>=ORPHAN_RETIREMENT_RESERVE.count||reserve.bytes+size>ORPHAN_RETIREMENT_RESERVE.bytes) return;
+          retire.run(id,file,observed.identity);
+          chargeOrphan.run(id,file,observed.identity,size);
+        });
+      } catch(error) { if(error.code!=='ENOENT') failed({artifact_id:id},error); }
+    }
+
     const retirements=db.prepare('SELECT artifact_id,path,file_identity FROM workspace_artifact_retirements').all();
     const stillRetired=db.prepare('SELECT 1 FROM workspace_artifact_retirements WHERE artifact_id=? AND path=? AND file_identity=?');
     const clearRetired=db.prepare('DELETE FROM workspace_artifact_retirements WHERE artifact_id=? AND path=? AND file_identity=?');
@@ -1298,29 +1331,6 @@ export class Workspace {
         });
         if(removed) summary.artifacts_removed++;
       } catch(error) { failed({artifact_id:id},error); }
-    }
-
-    const orphanCutoff=Date.parse(now)-24*60*60*1000;
-    const retiring=db.prepare('SELECT 1 FROM workspace_artifact_retirements WHERE artifact_id=? OR path=? LIMIT 1');
-    let entries=[];
-    try { entries=await fs.promises.readdir(artifacts,{withFileTypes:true}); }
-    catch(error) { if(error.code!=='ENOENT') failed({scope:'orphan_artifacts'},error); }
-    for(let i=0;i<entries.length;i++) {
-      if(i%100===0) await yieldLoop();
-      const item=entries[i],id=item.name;
-      if(!item.isFile()||!/^art_[a-zA-Z0-9_-]{8,128}$/.test(id)) continue;
-      const file=path.join(artifacts,id);
-      try {
-        // Artifact writers hold this same database write transaction from file creation to index insertion.
-        const removed=this.store.transaction(()=>{
-          if(indexed.get(id,file)||retiring.get(id,file)) return false;
-          const info=fs.lstatSync(file);
-          if(!info.isFile()||info.mtimeMs>orphanCutoff) return false;
-          fs.unlinkSync(file);
-          return true;
-        });
-        if(removed) summary.artifacts_removed++;
-      } catch(error) { if(error.code!=='ENOENT') failed({artifact_id:id},error); }
     }
     const terminal=`SELECT w.request_id,w.path,a.payload,a.status,a.cancelled_at,r.created_at finished_at,
       w.fetched_at

@@ -583,3 +583,60 @@ test('SealGcPowerCut: unknown staging ownership remains request-only, and sealed
       {request_id:'fixture-finisher-b',principal:null,byte_charge:1});
   });
 });
+
+function orphanRetirementCharge(store,id='art_fixture_retirement') {
+  if(!store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workspace_orphan_retirement_charges'").get())
+    return undefined;
+  return store.db.prepare('SELECT byte_charge FROM workspace_orphan_retirement_charges WHERE artifact_id=?').get(id)?.byte_charge;
+}
+
+for(const cut of ['unlink','namespace sync'])
+  test('SealGcPowerCut: an aged orphan reserves its own generation across '+cut+' failure',async t=>{
+    const s=retirementFixture(t);
+    const former={...s.identity(),size:65536n};
+    s.put(former);s.cut(cut);
+    const interrupted=await s.sweep();
+    assert.equal(interrupted.artifacts_removed,0);
+    assert.equal(s.pending(),1,'orphan retirement must commit before attempting deletion');
+    assert.equal(orphanRetirementCharge(s.f.store),65536);
+    assert.equal(pendingStageCharge(s.f.store),null,'opaque path must not invent a job or owner charge');
+    const fresh=s.f.reopen();
+    assert.equal(orphanRetirementCharge(fresh),65536);
+    s.cut(undefined);s.observed.length=0;
+    const newer={...s.identity(2),size:65536n};s.put(newer);
+    assert.equal((await s.sweep(fresh)).artifacts_removed,0);
+    assert.equal(orphanRetirementCharge(fresh),65536);
+    assert.equal(s.item(),newer);assert.deepEqual(s.observed,[]);
+    s.put(former);
+    assert.equal((await s.sweep(fresh)).artifacts_removed,1);
+    assert.equal(orphanRetirementCharge(fresh),undefined);assert.equal(s.pending(fresh),0);
+    assert.equal(s.item(),undefined);assert.equal(s.openCount(),0);
+  });
+
+function fillOrphanRetirementPool(f,count,size) {
+  const db=f.store.db;
+  if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workspace_orphan_retirement_charges'").get()) return;
+  const indexed=db.prepare(`INSERT INTO artifacts(id,request_id,claim_id,kind,path,size,sealed,created_at,origin_claim_id,origin_epoch)
+    VALUES(?,?,?,'upload',?,?,1,?,?,?)`);
+  const retiring=db.prepare('INSERT INTO workspace_artifact_retirements(artifact_id,path,file_identity) VALUES(?,?,?)');
+  const charged=db.prepare('INSERT INTO workspace_orphan_retirement_charges(artifact_id,path,file_identity,byte_charge) VALUES(?,?,?,?)');
+  f.store.transaction(()=>{
+    for(let i=0;i<count;i++) {
+      const id='art_pending_orphan_'+i,file=join(folder,id),generation='synthetic-fenced-old-generation-'+i;
+      // A newer indexed file at the same name keeps the old reservation in
+      // the uncertain state; recovery must not inspect or unlink that name.
+      indexed.run(id,'fixture-verifier-a',f.a.claim_id,file,1,STAMP,f.a.claim_id,f.a.epoch);
+      retiring.run(id,file,generation);charged.run(id,file,generation,size);
+    }
+  });
+}
+
+for(const [dimension,count,size] of [['count',64,0],['bytes',1,256*MiB]])
+  test('SealGcPowerCut: full orphan retirement '+dimension+' pool leaves newly found bytes untouched',async t=>{
+    const s=retirementFixture(t);
+    fillOrphanRetirementPool(s.f,count,size);
+    const orphan=s.identity();s.put(orphan);
+    assert.equal((await s.sweep()).artifacts_removed,0);
+    assert.equal(s.item(),orphan);assert.equal(s.pending(),0);
+    assert.equal(orphanRetirementCharge(s.f.store),undefined);assert.deepEqual(s.observed,[]);
+  });
