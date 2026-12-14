@@ -1,4 +1,4 @@
-// A build delegated over ACP (T3 delegate_task to Dot or Muse) asks for a repository-backed patch or is refused at submit
+// A build delegated over ACP (T3 delegate_task to a worker provider) asks for a repository-backed patch or is refused at submit
 // with a typed reason. It is never downgraded to a read-only job. See docs/design/target-architecture-v3.md,
 // "Native-route build input".
 import test from 'node:test';

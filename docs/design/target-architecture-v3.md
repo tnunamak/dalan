@@ -396,7 +396,7 @@ Prior art checked against the Divan remote-delegation taxonomy and December 5 re
 
 ### Native-route build input, 2026-12-14
 
-Portable context (above) names the inputs a job may carry. It does not say how a native ACP child, such as T3 `delegate_task` to the Dot or Muse provider, chooses them. On 2026-12-14 three of three builds delegated this way came back blocked. Each was admitted read-only with no repository input and a "No repository access" note. Two facts caused this. The route treated only a first-line `[dot-build]` as a build. It also took the repository from the requester's working directory, which was a different repository with an unpushed commit. Prior art agrees on the input. GitHub Codespaces and Cursor background agents start from a pushed ref; local changes travel only as a pushed temporary branch. This amendment fills the gap with existing inputs and refusals and adds no new input type.
+Portable context (above) names the inputs a job may carry. It does not say how a native ACP child, such as T3 `delegate_task` to a worker provider, chooses them. On 2026-12-14 three of three builds delegated this way came back blocked. Each was admitted read-only with no repository input and a "No repository access" note. Two facts caused this. The route treated only a first-line `[dot-build]` as a build. It also took the repository from the requester's working directory, which was a different repository with an unpushed commit. Prior art agrees on the input. GitHub Codespaces and Cursor background agents start from a pushed ref; local changes travel only as a pushed temporary branch. This amendment fills the gap with existing inputs and refusals and adds no new input type.
 
 | Decision | Rule | Falsifier and evidence |
 |---|---|---|
