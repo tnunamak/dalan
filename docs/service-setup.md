@@ -151,7 +151,7 @@ A schedule or hook in the worker's vendor tool is outside Dalan's supported path
 
 ## Service updates
 
-New installs enable a daily update check: a systemd user timer on Linux (daily, up to one hour of random delay) and a launchd agent on macOS (every day at a fixed minute between 03:00 and 03:59 that depends on the home). On Linux, a missed run can run when the user manager next starts. On macOS, a check missed while the Mac is shut down or you are logged out is not caught up at the next login; run `dalan service update --check` yourself or wait for the next scheduled check. Installation with `--no-auto-update` disables the timer; `--auto-update` explicitly enables it. Reinstalling preserves the saved choice unless you pass one of those flags. On Linux, the timer needs your systemd user manager to run; it does not configure login lingering.
+New installs leave automatic updates off. Pass `--auto-update` to enable a daily update check: a systemd user timer on Linux (daily, up to one hour of random delay) and a launchd agent on macOS (every day at a fixed minute between 03:00 and 03:59 that depends on the home). On Linux, a missed run can run when the user manager next starts. On macOS, a check missed while the Mac is shut down or you are logged out is not caught up at the next login; run `dalan service update --check` yourself or wait for the next scheduled check. The install receipt records the installed version as `approved_release`. Reinstalling preserves the saved update preference unless you pass `--auto-update` or `--no-auto-update`. On Linux, the timer needs your systemd user manager to run; it does not configure login lingering.
 
 ```sh
 dalan service update --check

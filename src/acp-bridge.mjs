@@ -133,6 +133,22 @@ export function verdictRefusal(order) {
   return new Refusal(`${lines.join(' | ')}${retry}`, failure_type, { verdict: order.verdict, reasons: order.reasons, bytes: order.bytes, ...(advice.length?{requester_advice:advice}:{}), failure_type_source:'bridge_work_order_verdict' });
 }
 
+// Resolve from the bridge's roster, never by assuming a particular worker name.
+export function resolveAcpDefaultWorker(status) {
+  const names = Object.keys(status.dispatch?.by_worker ?? status.by_worker ?? {}).sort();
+  const selected = status.default_worker;
+  if (typeof selected === 'string' && /^[a-z][a-z0-9_-]{0,31}$/.test(selected)
+      && (!names.length || names.includes(selected))) return selected;
+  if (names.length === 1) return names[0];
+  const code = names.length ? 'default_worker_ambiguous' : 'default_worker_missing';
+  const message = names.length ? 'Choose a worker: ' + names.join(', ') + '.' : 'No default worker is configured.';
+  const fix = 'Set DOT_ACP_WORKER in your ACP adapter configuration.';
+  throw new Refusal(message + ' No work was submitted. ' + fix, 'clarification_required', {
+    code, action: 'submit', verdict: 'clarify', request_certainty: 'declined',
+    reasons: [{ code, message, fix, ...(names.length ? { candidates: names } : {}) }],
+  });
+}
+
 export function unnamedWorkerRefusal(status, worker) {
   const workers = Object.entries(status.by_worker ?? {});
   if (worker || workers.length <= 1) return null;

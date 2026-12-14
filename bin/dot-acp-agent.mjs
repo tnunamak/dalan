@@ -15,7 +15,7 @@ import { acquireLock, LockBusyError } from '../integrations/t3/acp-kit/src/lock.
 import { createRefuse, cancelBudgetMs, CANCEL_CLEANUP_MS } from '../integrations/t3/acp-kit/src/errors.mjs';
 import { detectPresentPatches } from '../src/patch-apply.mjs';
 import {
-  buildExecution, paths, adminRequest, adminRequestThroughRestart, transient, sha256, parsePrompt, attemptId, ownerToken, readOrCreateSecret, bridgeRefusal,
+  buildExecution, paths, adminRequest, adminRequestThroughRestart, transient, sha256, parsePrompt, attemptId, ownerToken, readOrCreateSecret, bridgeRefusal, resolveAcpDefaultWorker,
   prepareAssignmentWithContext, correctionRepositoryContext, explicitReadIntent, nativeContinuingHandle, parseNativeFollow, sizeRefusal, withoutNote, Refusal, verdictRefusal, CONTINUE_PROMPT, promptText, isBuild, materializeBuildResult, decideHint, runBuildProseCheck, adminArtifact, withExpectedWait, workerRunEvidenceLines,
 } from '../src/acp-bridge.mjs';
 
@@ -35,9 +35,10 @@ const SUBMIT_DEADLINE_MS = num('DOT_ACP_SUBMIT_DEADLINE_MS', 30_000);
 const SUBMIT_RETRIES = 2;
 const MAX_ATTEMPTS = 6;
 const MAX_EXPIRIES = 3;
-// One adapter serves several bridge workers: DOT_ACP_WORKER picks the bridge worker that submissions target (unset = the
-// bridge default, the worker), and DOT_ACP_MODEL/DOT_ACP_LABEL name the T3 model. DOT_ACP_SOCKET picks the bridge.
-let WORKER = process.env.DOT_ACP_WORKER || null;
+// DOT_ACP_WORKER is the explicit worker in this adapter's owner configuration. If unset, a
+// bridge default or its sole configured worker may bind the adapter session.
+const CONFIGURED_WORKER = process.env.DOT_ACP_WORKER || null;
+let WORKER = CONFIGURED_WORKER;
 // Same rule as a worker name in workers.json (src/workers.mjs).
 if (WORKER !== null && !/^[a-z][a-z0-9_-]{0,31}$/.test(WORKER)) throw new Error('DOT_ACP_WORKER must be a worker name');
 const MODEL = process.env.DOT_ACP_MODEL || 'dot';
@@ -310,7 +311,9 @@ async function acquire(s, parsed, ctl) {
     }
     const status = ctl.initialStatus??await call('/status', null);
     ctl.initialStatus=null;
-    const target = WORKER ?? status.default_worker ?? 'dot';
+    const target = CONFIGURED_WORKER ?? resolveAcpDefaultWorker(status);
+    if (target !== WORKER) throw new Refusal('The bridge default changed. Restart the adapter or set DOT_ACP_WORKER. No work was submitted.',
+      'clarification_required', { code: 'default_worker_changed', action: 'submit', verdict: 'clarify', request_certainty: 'declined' });
     const workerBreak = status.by_worker?.[target]?.worker_break ?? (target==='dot'?status.worker_break:null);
     const refusal = bridgeRefusal({...status,worker_break:workerBreak}, IN_FLIGHT_CAP+(ctl.correction?.row.status==='queued'?1:0), WORKER, parsed.priority, true);
     if (refusal) throw new Refusal(refusal,'deferred',{failure_type_source:'bridge_status_refusal',verdict:'defer'});
@@ -1050,9 +1053,12 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
       // session/load can precede another process finishing; read again under ownership.
       if (WORKER === null) {
         const status = await call('/status', null, { signal: ctl.abort.signal });
-        // Older bridges have only the legacy default and omit this field.
-        WORKER = status.default_worker === undefined ? 'dot' : status.default_worker;
-        if (typeof WORKER !== 'string' || !/^[a-z][a-z0-9_-]{0,31}$/.test(WORKER)) throw new Refusal('the bridge requires an explicit worker');
+        try { WORKER = resolveAcpDefaultWorker(status); }
+        catch (e) {
+          if (!(e instanceof Refusal)) throw e;
+          const { failure_type, verdict, reasons, code, action, request_certainty } = e;
+          throw refuse(`worker refused: ${e.message}`, { failure_type, verdict, reasons, code, action, request_certainty });
+        }
       }
       const saved = readSession(s.id);
       ctl.pending = s.pending = saved?.pending ?? null;
