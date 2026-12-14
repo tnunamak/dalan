@@ -204,7 +204,7 @@ try {
       const acquire=runInNewContext(source.slice(begin,end)+'\nacquire',{
         explicitReadIntent:()=>null,sha256:()=> 'fixture',MAX_ATTEMPTS:2,attemptId:x=>x,
         readRow:async()=>{if(++reads===1)return null;if(!current)throw Error('fixture refresh unavailable');return current;},
-        WORKER:null,IN_FLIGHT_CAP:5,bridgeRefusal:()=>null,VALID_MS:50_000,
+        WORKER:'dot',CONFIGURED_WORKER:'dot',IN_FLIGHT_CAP:5,bridgeRefusal:()=>null,VALID_MS:50_000,
         prepareAssignmentWithContext:async()=>({assignment:{inputs:[],execution_scope:'read-only'}}),
         tokenFor:()=> 'inert',SUBMIT_DEADLINE_MS:1_000,currentTurn:()=>true,publishPending(){},
         call:async(route)=>{
