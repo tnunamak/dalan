@@ -124,9 +124,9 @@ async function main() {
   const h=await harness('cancel-finish');
   try {
     await h.start();
-    const counts={cancelled:0,finished:0},cancelledIds=new Set(),finishedIds=new Set();
+    const counts={cancelled:0,finished:0},cancelledIds=new Set(),finishedIds=new Set(),finishedFixtures=new Map();
     async function check(f,claim,cancelled,report) {
-      const row=await h.get(f.id),notices=row.delivery.filter(n=>n.kind==='t3');
+      const row=await h.get(f.id),notices=(await h.ownerGet(f)).delivery.filter(n=>n.kind==='t3');
       assert.equal(Object.hasOwn(row.claim,'claim_id'),false,'worker get exposes claim_id');
       assert.equal(Object.hasOwn(row.claim.activity,'acquisition_id'),false,'worker get exposes acquisition_id');
       assert.equal((await h.ownerGet(f)).claim.claim_id,claim.claim_id,'owner get changed claim identity');
@@ -147,7 +147,7 @@ async function main() {
         h.inspect(s=>assert.deepEqual(s.db.prepare("SELECT scope,outcome,actor FROM lifecycle_events WHERE request_id=? AND type='withdraw_work'").all(f.id).map(e=>({...e})),[{scope:'job:'+f.id,outcome:'done',actor:'owner'}]));
         h.inspect(s=>{assert.equal(s.db.prepare('SELECT count(*) n FROM late_evidence WHERE request_id=?').get(f.id).n,1);assert.equal(s.db.prepare('SELECT count(*) n FROM reports WHERE request_id=?').get(f.id).n,0);});
       } else {
-        counts.finished++;finishedIds.add(f.id);
+        counts.finished++;finishedIds.add(f.id);finishedFixtures.set(f.id,f);
         assert.ok(!report.error,JSON.stringify(report));assert.equal(row.report.receipt_id,report.receipt_id);
         assert.equal(cancelled.status,400);assert.equal(cancelled.body.error,'already finished');
         assert.equal(row.status,'finished');assert.equal(report.late,false);assert.equal(report.result_authority,true);assert.equal(report.status,'finished');assert.equal(row.report.result_authority,true);
@@ -184,7 +184,7 @@ async function main() {
       await check(f,claim,cancelled,report);
     }
     await h.waitFor(async()=>{
-      for(const id of finishedIds)if(!(await h.get(id)).delivery.some(n=>n.kind==='t3'&&n.state==='delivered'))return false;
+      for(const id of finishedIds)if(!(await h.ownerGet(finishedFixtures.get(id))).delivery.some(n=>n.kind==='t3'&&n.state==='delivered'))return false;
       return true;
     },'authorized sends',30000);
     await sleep(600);
