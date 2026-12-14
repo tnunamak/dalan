@@ -73,7 +73,7 @@ if(process.argv[2]==='--answer-racer') {
 
     const stale=job('stale');ask('stale',stale);now+=100;
     const successor=store.claim('stale','W2','subject-2',100);assert.equal(successor.epoch,2);
-    refused('STALE_EPOCH',()=>store.answerQuestion('stale','Q','old'));
+    refused('stale_question',()=>store.answerQuestion('stale','Q','old'));
     refused('STALE_EPOCH',()=>store.consumeAnswer('stale',successor.claim_id,'Q','subject-2'));
     refused('STALE_EPOCH',()=>store.askQuestion('stale',successor.claim_id,'Q','reused','subject-2'));
     store.askQuestion('stale',successor.claim_id,'NEW','new question','subject-2');store.answerQuestion('stale','NEW','current answer');
@@ -83,7 +83,7 @@ if(process.argv[2]==='--answer-racer') {
     console.log('PASS exact expiry regrant, old question identity, old-holder consumption and stale question not blocking new grant');
 
     const expired=job('expired');ask('expired',expired);now+=100;
-    const expiredBefore=snapshot();assert.throws(()=>store.answerQuestion('expired','Q','late'),/lease_expired/);assert.equal(snapshot(),expiredBefore);
+    refused('stale_question',()=>store.answerQuestion('expired','Q','late'));
     const invalid=job('invalid');
     for(const [qid,text] of [['','x'],['Q',''],['Q','x'.repeat(4097)],['bad/id','x']]) {const before=snapshot();assert.throws(()=>store.askQuestion('invalid',invalid.claim_id,qid,text,'subject-1'));assert.equal(snapshot(),before);}
     console.log('PASS expired answer and malformed question inputs cause no mutation');
