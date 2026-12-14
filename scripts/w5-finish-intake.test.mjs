@@ -13,26 +13,37 @@ const folder=join(root,'artifacts'), id='art_00000000';
 const file=join(folder,id), bytes=Buffer.from('a sealed candidate\n');
 
 function storage(t,cut=null) {
-  const stages=[], fds=new Map();
-  let dataWritten=false, fileSynced=false, folderSynced=false, rootSynced=false, row=false;
+  // The artifact is written under a private staging name, read back, then linked to its final name.
+  const stages=[], fds=new Map(), stagePattern=new RegExp('^'+folder+'/\\.stage-'+id+'-[0-9a-f]{8}$');
+  let staged=null, stagedBytes=Buffer.alloc(0), fileSynced=false, linked=false, folderSynced=false, rootSynced=false, row=false;
   const step=(name)=>{stages.push(name);if(name===cut) throw new Error('synthetic power cut: '+name);};
   t.mock.method(fs,'openSync',(name,flags)=>{
-    const fd=name===file?101:name===folder?102:name===root?103:0;
+    const fd=stagePattern.test(name)?101:name===folder?102:name===root?103:0;
     assert.notEqual(fd,0,'all storage stays in the synthetic model');
     assert.equal(fd===101?flags==='wx':flags!=='wx',true);
+    if(fd===101) staged=name;
     fds.set(fd,name);return fd;
   });
-  t.mock.method(fs,'writeFileSync',(fd,value)=>{
-    assert.equal(fds.get(fd),file); assert.deepEqual(value,bytes); step('write');dataWritten=true;
+  t.mock.method(fs,'writeSync',(fd,value,offset,length)=>{
+    assert.equal(fds.get(fd),staged); step('write');
+    stagedBytes=Buffer.concat([stagedBytes,value.subarray(offset,offset+length)]);return length;
   });
+  t.mock.method(fs,'readFileSync',name=>{assert.equal(name,staged);return stagedBytes;});
   t.mock.method(fs,'fsyncSync',fd=>{
-    if(fd===101) {assert.equal(dataWritten,true);step('file sync');fileSynced=true;}
-    else if(fd===102) {assert.equal(fileSynced,true);step('artifact dir sync');folderSynced=true;}
+    if(fd===101) {assert.deepEqual(stagedBytes,bytes);step('file sync');fileSynced=true;}
+    else if(fd===102) {assert.equal(linked,true);step('artifact dir sync');folderSynced=true;}
     else if(fd===103) {assert.equal(folderSynced,true);step('workspace dir sync');rootSynced=true;}
     else assert.fail('unknown sync');
   });
+  t.mock.method(fs,'linkSync',(from,to)=>{
+    assert.equal(from,staged);assert.equal(to,file);assert.equal(fileSynced,true);step('link');linked=true;
+  });
+  t.mock.method(fs,'unlinkSync',name=>{assert.equal(name,staged);});
   t.mock.method(fs,'closeSync',fd=>{assert.equal(fds.delete(fd),true);});
-  t.mock.method(fs,'rmSync',name=>{assert.equal(name,file);dataWritten=false;});
+  t.mock.method(fs,'rmSync',name=>{
+    if(name===file) linked=false;
+    else {assert.equal(name,staged);stagedBytes=Buffer.alloc(0);}
+  });
   const workspace=Object.create(Workspace.prototype);
   workspace.retention=()=>null;
   workspace.store={
@@ -49,21 +60,22 @@ function storage(t,cut=null) {
     try{return workspace.saveArtifactInTransaction('fixture','claim','patch',bytes,id,
       callback=>rollbacks.push(callback));}
     catch(error){for(const fn of rollbacks)fn();throw error;}
-  }, view:()=>({row, restartHasBytes:dataWritten&&fileSynced&&folderSynced&&rootSynced, stages, openDescriptors:fds.size})};
+  }, view:()=>({row, restartHasBytes:linked&&fileSynced&&folderSynced&&rootSynced, stages, openDescriptors:fds.size})};
 }
 
 test('SealGcPowerCut: a sealed snapshot row follows the file and directory barriers',t=>{
   const f=storage(t);
   assert.equal(f.save().artifact_id,id);
   assert.deepEqual(f.view(),{row:true,restartHasBytes:true,
-    stages:['write','file sync','artifact dir sync','workspace dir sync','row commit'],openDescriptors:0});
+    stages:['write','file sync','link','artifact dir sync','workspace dir sync','row commit'],openDescriptors:0});
 });
 
-for(const cut of ['write','file sync','artifact dir sync','workspace dir sync','row commit'])
+for(const cut of ['write','file sync','link','artifact dir sync','workspace dir sync','row commit'])
   test('SealGcPowerCut: no sealed snapshot on '+cut+' failure',t=>{
     const f=storage(t,cut);
     assert.throws(()=>f.save(),new RegExp('synthetic power cut: '+cut));
     assert.equal(f.view().row,false);
+    assert.equal(f.view().restartHasBytes,false);
     assert.equal(f.view().openDescriptors,0);
   });
 
