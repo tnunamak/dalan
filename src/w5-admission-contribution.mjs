@@ -31,7 +31,9 @@ export function w5AdmissionContribution(assignment, ownerConfig, execution = 'ho
       plan: Object.freeze({ id: frozen.plan.id, version: frozen.plan.version, provenance: 'owner_checks_json' }),
       dependency_mode: setup ? 'owner_setup' : 'none',
       qualification: 'owner_plan',
-      evidence_class: 'attested_exit', // v1 never observes cases independently
+      // The plan's required class: observed_cases if any check in scope demands it, else attested_exit.
+      // V1 has no producer of observed cases, so such a plan never reaches passed (Amendment 3).
+      evidence_class: scope.some(id => frozen.plan.min_evidence?.[id] === 'observed_cases') ? 'observed_cases' : 'attested_exit',
       readiness: known ? 'known' : 'unknown',
       verification: 'planned',
     });

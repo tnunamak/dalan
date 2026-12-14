@@ -23,6 +23,15 @@ test('PlannedJobNamesScopeAndMode', () => {
   assert(!('eta' in w5));
 });
 
+test('RequiredEvidenceClassFollowsPlanMinimum', () => {
+  const strict = config();
+  strict[repo].verification_plan.min_evidence = { unit: 'observed_cases' };
+  assert.equal(w5AdmissionContribution(job(), strict).evidence_class, 'observed_cases');
+  const lax = config();
+  lax[repo].verification_plan.min_evidence = { unit: 'attested_exit' };
+  assert.equal(w5AdmissionContribution(job(), lax).evidence_class, 'attested_exit');
+});
+
 test('ReadOnlyJobPromisesNothing', () => {
   const w5 = w5AdmissionContribution(job({ execution_scope: 'read-only', inputs: [] }), config());
   assert.deepEqual(w5, { check_scope: [], plan: null, dependency_mode: null, qualification: 'unqualified',
