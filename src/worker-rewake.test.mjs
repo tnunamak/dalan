@@ -216,3 +216,37 @@ test('a named wake on the batch route leads with queue acquisition guidance',t=>
   assert.equal(f.tick(),1);
   assert.deepEqual(JSON.parse(f.list().at(-1).body).data,notification.data);
 });
+test('lease-expired requeue with a failed earlier wake gets exactly one fresh wake',t=>{
+  const f=fixture(t), initial=f.list()[0];
+  const sent=f.store.startAttempt(initial.id,null);
+  assert(sent);
+  f.store.finishAttempt(initial.id,sent.attempt_id,'failed','HTTP 500');
+  const grant=f.store.claim(request,'fixture-claimant',subject,6,null,'dot','fixture-acq',1000,null,connection);
+  assert(grant.claim_id);
+  f.advance(100_000);
+  const abandoned=f.store.abandon(request,{actor:'system',reason:'lease_expired'});
+  assert.equal(abandoned.status,'queued');
+  // The failed submit wake is superseded by one fresh pending wake instead
+  // of deadlocking on the prior-delivered requirement.
+  assert.deepEqual(f.list().map(row=>[row.wake_kind,row.state]),[['submit','suppressed'],['submit','pending']]);
+  f.observe(3);
+  assert.equal(f.tick(),0,'no second wake inside the cadence');
+  assert.equal(f.list().filter(row=>row.state==='pending').length,1,'exactly one fresh wake');
+  const fresh=f.list().at(-1), started=f.store.startAttempt(fresh.id,null);
+  assert(started,'the fresh wake is deliverable');
+  f.store.finishAttempt(fresh.id,started.attempt_id,'delivered');
+  assert.equal(f.store.db.prepare('SELECT count(*) n FROM pickup_deadlines WHERE request_id=? AND closed_at IS NULL').get(request).n,1,
+    'delivery opens a pickup deadline, so eligible_not_woken drops');
+});
+
+test('status names the gate holding a not-woken job',t=>{
+  const f=fixture(t), initial=f.list()[0];
+  const sent=f.store.startAttempt(initial.id,null);
+  assert(sent);
+  f.store.finishAttempt(initial.id,sent.attempt_id,'failed','HTTP 500');
+  f.advance(100_000);
+  f.observe(3);
+  const pickup=f.store.status().by_worker.dot.pickup;
+  assert.equal(pickup.eligible_not_woken,1,JSON.stringify(pickup));
+  assert.deepEqual(pickup.eligible_not_woken_reasons,{prior_wake_not_delivered:1});
+});

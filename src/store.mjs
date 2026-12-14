@@ -269,7 +269,7 @@ const live=nowMs=>`NOT ${expired(nowMs)} AND (request_id NOT IN (SELECT request_
 const noPrClaimBlock=table=>`NOT EXISTS (SELECT 1 FROM pr_claim_blocks b WHERE b.request_id=${table}.request_id)`;
 export const expiredError=(validUntil,{cancelled=false,requeue=false}={})=>`assignment_expired: its prepared inputs were valid until ${validUntil}; ${cancelled?'the bridge cancelled it and will not requeue it':requeue?'the bridge has not cancelled it; the expiry sweep will evaluate whether it can requeue it':'the bridge has not cancelled it yet and will not requeue it'}. Call list_pending, then claim another listed assignment.`;
 const denialPattern=/auto-?review|guardian|denied|not approved|paused out of precaution/i;
-export const workerGuidance='If auto-review or Guardian denies an action, stop that line of work, report BLOCKED: with the denied action, and never retry or rephrase to get around it. A denial or error about one assignment does not affect another: an error naming a different request_id (for example a finished assignment) is not a revocation of this one. An assignment with a new request_id that the owner submitted is a separate, fresh owner request, made after the owner saw the earlier outcome; it is not a retry of a denied action, so judge it on its own merits. If finish answers assignment_cancelled, the owner withdrew that request: this is not a denial and nothing to work around or retry; stop work on it and move on. Read the response to see whether bounded audit evidence was retained; output after the lease deadline is dropped. Check owner_notes on this assignment with get before finishing. Reading UI source that renders or validates a credential input field is ordinary UI work; the restriction is on revealing, copying, changing or transmitting actual secret values.';
+export const workerGuidance='If auto-review or Guardian denies an action, stop that line of work, report BLOCKED: with the denied action, and never retry or rephrase to get around it. A denial or error about one assignment does not affect another: an error naming a different request_id (for example a finished assignment) is not a revocation of this one. An assignment with a new request_id that the owner submitted is a separate, fresh owner request, made after the owner saw the earlier outcome; it is not a retry of a denied action, so judge it on its own merits. If finish answers assignment_cancelled, the owner withdrew that request: this is not a denial and nothing to work around or retry; stop work on it and move on. Read the response to see whether bounded audit evidence was retained; output after the lease deadline is dropped. Check owner_notes on this assignment with get once before finishing; if that get shows no new owner note, finish without calling get again. Reading UI source that renders or validates a credential input field is ordinary UI work; the restriction is on revealing, copying, changing or transmitting actual secret values.';
 export const matchesDenial=text=>denialPattern.test(text);
 // Evidence that the worker cannot take work: its note says the reviewer denied a claim. The worker never retries a denied line, so
 // re-waking that request is noise; a capacity-overrun denial means the worker is full, so no re-wake helps until a slot frees.
@@ -2691,7 +2691,11 @@ export class Store {
     if(!this.subscriptionActive(sub)||!this.mayAct(sub.worker,id)) return null;
     // Only assignment wakes (submit, rewake) dedupe: an owner-note event for the item never stands in for one.
     const existing=this.db.prepare("SELECT id,state FROM notifications WHERE request_id=? AND subscription_id=? AND wake_kind IN ('submit','rewake') AND state IN ('pending','sending','failed','delivered') ORDER BY created_at DESC, rowid DESC LIMIT 1").get(id,sub.id);
-    if (existing && (!force || existing.state!=='delivered')) return existing.id;
+    if (existing && (!force || !['delivered','failed'].includes(existing.state))) return existing.id;
+    // A forced wake (requeue, re-announce) supersedes a failed earlier wake:
+    // deduping to it left no deliverable intent and, because re-wake
+    // eligibility required a prior delivered wake, deadlocked the job.
+    if(existing?.state==='failed') this.db.prepare("UPDATE notifications SET state='suppressed',last_error='superseded by a fresh wake' WHERE id=?").run(existing.id);
     const payload=JSON.parse(this.db.prepare('SELECT payload FROM assignments WHERE request_id=?').get(id).payload);
     if(!this.repositoryReady(payload,sub.worker)) return null;
     // Keep an exact request ID for wake routing while giving a batch worker the action to take first.
@@ -3481,17 +3485,26 @@ export class Store {
     // A current worker declaration and service allowance are independent ceilings.
     return recent?Math.min(observed.free_lanes,service):service;
   }
-  ordinaryRewakeEligible(sub,id,limits=this.limits,{eventId=null}={}) {
-    if(!this.subscriptionActive(sub)||this.holdingBreak(sub.worker)||this.ordinaryWakeCredit(sub,id,limits)<=0)return false;
+  ordinaryRewakeEligible(sub,id,limits=this.limits,options={}) {
+    return this.ordinaryRewakeGate(sub,id,limits,options)===null;
+  }
+  // Why an ordinary re-wake must not be issued now, or null when it may.
+  // Status reports this next to eligible_not_woken so a dispatch gap names
+  // its gate instead of only counting the symptom.
+  ordinaryRewakeGate(sub,id,limits=this.limits,{eventId=null}={}) {
+    if(!this.subscriptionActive(sub))return 'subscription_inactive';
+    if(this.holdingBreak(sub.worker))return 'worker_break';
+    if(this.ordinaryWakeCredit(sub,id,limits)<=0)return 'no_wake_credit';
     const now=this.nowMs(), cadence=Math.max(60_000,limits.rewakeMs??defaultRedeliveryLimits.rewakeMs);
     const assignment=this.db.prepare("SELECT payload,execution FROM assignments WHERE request_id=? AND status='queued' AND cancelled_at IS NULL").get(id);
-    if(!assignment||this.db.prepare('SELECT 1 FROM destination_blocks WHERE request_id=?').get(id))return false;
-    if(this.namedWakeSubscription(sub)&&!this.repositoryOfferReady(JSON.parse(assignment.payload),sub.worker))return false;
+    if(!assignment)return 'not_queued';
+    if(this.db.prepare('SELECT 1 FROM destination_blocks WHERE request_id=?').get(id))return 'destination_blocked';
+    if(this.namedWakeSubscription(sub)&&!this.repositoryOfferReady(JSON.parse(assignment.payload),sub.worker))return 'repository_not_ready';
     const approved=this.destinationApproval(id);
     if(approved){
       let current;
-      try {current=this.destinationSnapshot(sub.worker,assignment.execution,JSON.parse(assignment.payload),{required:true});}catch{return false;}
-      if(current?.revision!==approved.revision||current.policy?.allowed!==true)return false;
+      try {current=this.destinationSnapshot(sub.worker,assignment.execution,JSON.parse(assignment.payload),{required:true});}catch{return 'destination_approval_changed';}
+      if(current?.revision!==approved.revision||current.policy?.allowed!==true)return 'destination_approval_changed';
     }
     const earlier=this.db.prepare(`SELECT state,attempt_started_at,created_at FROM notifications
       WHERE request_id=? AND subscription_id=? AND wake_kind IN ('submit','rewake') AND id IS NOT ?
@@ -3501,15 +3514,23 @@ export class Store {
     if(this.namedWakeSubscription(sub)&&this.db.prepare(`SELECT 1 FROM notifications
       WHERE subscription_id=? AND request_id<>? AND wake_kind IN ('submit','rewake')
         AND state IN ('pending','sending','failed','uncertain','uncertain_terminal')
-        AND CASE WHEN json_valid(body) THEN json_extract(body,'$.data.request_id') END=? LIMIT 1`).get(sub.id,id,id))return false;
-    // New generations require a positive result for the earlier transport.
-    const previous=Date.parse(earlier?.attempt_started_at??earlier?.created_at??'');
-    if(earlier?.state!=='delivered'||!Number.isFinite(previous)||now-previous<cadence)return false;
+        AND CASE WHEN json_valid(body) THEN json_extract(body,'$.data.request_id') END=? LIMIT 1`).get(sub.id,id,id))return 'unresolved_named_wake';
+    // New generations normally require a positive result for the earlier
+    // transport. A job requeued after its claim lease expired (or its run
+    // cap ended) is the exception: it was claimed, so a worker demonstrably
+    // had it, and requiring a prior delivered wake deadlocked it forever
+    // when the original submit wake was pending/failed or never sent.
+    // Cadence, next_due_at and wake credit still apply.
+    const requeued=this.db.prepare(`SELECT abandoned_at FROM claims WHERE request_id=? AND state='abandoned'
+      AND (abandon_reason LIKE 'lease_expired%' OR abandon_reason LIKE 'silent:%' OR abandon_reason='run_cap_ended')`).get(id);
+    if(earlier?.state!=='delivered'&&!requeued)return 'prior_wake_not_delivered';
+    const previous=Date.parse(earlier?.attempt_started_at??earlier?.created_at??requeued?.abandoned_at??'');
+    if(!Number.isFinite(previous)||now-previous<cadence)return 'rewake_cadence';
     if(!eventId){
       const prior=this.db.prepare('SELECT next_due_at FROM assignment_reannouncements WHERE request_id=? AND subscription_id=?').get(id,sub.id);
-      if((prior?.next_due_at??0)>now)return false;
+      if((prior?.next_due_at??0)>now)return 'next_due_at';
     }
-    return true;
+    return null;
   }
   ordinaryRewakeStatus() {
     const recent=iso(this.nowMs()-24*HOUR);
@@ -6239,6 +6260,19 @@ export class Store {
       const eligibleJobs=this.deadlineEligibleJobs(worker,blocked),eligibleIds=new Set(eligibleJobs.map(row=>row.request_id));
       const deadlines=this.deadlines.view(worker,eligibleJobs,workerCapacity,statusNow,
         row=>this.pickupDeadlineClosure(row,()=>eligibleIds),row=>this.deadlineClaimActive(row));
+      if(deadlines.pickup.eligible_not_woken>0){
+        // Name the gate holding each not-woken job, not just the count.
+        const woken=new Set(this.db.prepare('SELECT request_id FROM pickup_deadlines WHERE worker=? AND closed_at IS NULL').all(worker).map(row=>row.request_id));
+        const reasons={};
+        for(const job of eligibleJobs){
+          if(woken.has(job.request_id))continue;
+          const sub=workerSubscriptions.find(row=>this.ordinaryRewake(row,job.request_id));
+          const reason=!workerSubscriptions.length?'no_subscription':!sub?'not_ordinary_rewake':
+            this.ordinaryRewakeGate(sub,job.request_id,limits)??'rewake_due';
+          reasons[reason]=(reasons[reason]??0)+1;
+        }
+        deadlines.pickup.eligible_not_woken_reasons=reasons;
+      }
       const eligible=eligibleByWorker.get(worker);
       const push=workerPushStatus({eligible:eligible?.count??0,oldestEligibleAt:eligible?.oldest??null,
         liveCount:workerSubscriptions.filter(sub=>this.admissionSubscriptionReady(sub)&&sub.verified_at).length,
