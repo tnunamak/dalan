@@ -768,9 +768,6 @@ export function artifactSecretRule(bytes) {
   catch(error){return archiveRefusal(error.archiveReason??'invalid_archive');}
 }
 
-<<<<<<< HEAD
-function artifactTextRule(bytes,scanEncoded=true) {
-=======
 const opaqueChallengeValue=value=>/[A-Za-z0-9_.~+\/=:\-]{16,}/.test(value);
 const standardMetadataSegments=new Set(['.well-known','oauth-protected-resource','oauth-authorization-server','openid-configuration']);
 export function publicChallengeParameterValue(name,value) {
@@ -788,8 +785,7 @@ export function publicChallengeParameterValue(name,value) {
   return /^error_description=$/i.test(name)&&!opaqueChallengeValue(value);
 }
 
-function artifactTextRule(bytes) {
->>>>>>> origin/main
+function artifactTextRule(bytes,scanEncoded=true) {
   const text=bytes.toString('utf8');
   if(knownPattern&&text.search(knownPattern)!==-1) return 'registered_credential';
   if(privateKeyHeader.test(text)||pemBodyRanges(text).next().done===false) return 'private_key_armor';
@@ -801,7 +797,7 @@ function artifactTextRule(bytes) {
     const publicName=/^(?:resource_metadata|error_description)=$/i.test(match[2]);
     const inChallenge=/(?:^|[,{; \t\n])['"]?www-authenticate['"]?\s*:\s*['"]?$/i.test(prefix);
     const opening=match.index+match[0].length;
-    if(publicName&&inChallenge&&text[opening]==='"') {
+    if(scanEncoded&&publicName&&inChallenge&&text[opening]==='"') {
       const end=text.indexOf('"',opening+1);
       if(end!==-1&&publicChallengeParameterValue(match[2],text.slice(opening+1,end))) continue;
     }
