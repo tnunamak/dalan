@@ -104,6 +104,8 @@ function scopePathsOrNull(paths) {
 export const SUPPORTED_SCHEMA_VERSION = 83;
 const ADMISSION_RESERVATION_MS = 15_000;
 const monotonicMs=()=>Number(process.hrtime.bigint())/1e6;
+// last_error of a wake row retired unsent by retireUnsentWakes.
+const unsentWakeRetired='job left the queue before this wake was sent';
 function systemBootId() {
   if(process.platform!=='linux') return null;
   try { const id=fs.readFileSync('/proc/sys/kernel/random/boot_id','utf8').trim(); return id||null; }
@@ -3557,7 +3559,7 @@ export class Store {
       try {current=this.destinationSnapshot(sub.worker,assignment.execution,JSON.parse(assignment.payload),{required:true});}catch{return 'destination_approval_changed';}
       if(current?.revision!==approved.revision||current.policy?.allowed!==true)return 'destination_approval_changed';
     }
-    const earlier=this.db.prepare(`SELECT state,attempt_started_at,created_at FROM notifications
+    const earlier=this.db.prepare(`SELECT state,last_error,attempt_id,attempt_started_at,created_at FROM notifications
       WHERE request_id=? AND subscription_id=? AND wake_kind IN ('submit','rewake') AND id IS NOT ?
       ORDER BY rowid DESC LIMIT 1`).get(id,sub.id,eventId);
     // Older submit notifications could name a different job. An unresolved
@@ -3571,10 +3573,19 @@ export class Store {
     // cap ended) is the exception: it was claimed, so a worker demonstrably
     // had it, and requiring a prior delivered wake deadlocked it forever
     // when the original submit wake was pending/failed or never sent.
-    // Cadence, next_due_at and wake credit still apply.
+    // A wake dropped before any send attempt is the other exception: retired
+    // by retireUnsentWakes, or found stale by startAttempt ('re-wake not
+    // sent: ...'). It never reached a worker, so it fences nothing; otherwise
+    // a job whose next wake was not queued (released or handed back while the
+    // subscription could not take a wake, or a re-wake dropped during a
+    // capacity hold) would never be woken again. Cadence still runs from the
+    // dropped row, so this cannot churn a new wake every tick; next_due_at
+    // and wake credit still apply.
     const requeued=this.db.prepare(`SELECT abandoned_at FROM claims WHERE request_id=? AND state='abandoned'
       AND (abandon_reason LIKE 'lease_expired%' OR abandon_reason LIKE 'silent:%' OR abandon_reason='run_cap_ended')`).get(id);
-    if(earlier?.state!=='delivered'&&!requeued)return 'prior_wake_not_delivered';
+    const droppedUnsent=earlier?.state==='suppressed'&&earlier.attempt_id==null&&
+      (earlier.last_error===unsentWakeRetired||earlier.last_error?.startsWith('re-wake not sent: '));
+    if(earlier?.state!=='delivered'&&!requeued&&!droppedUnsent)return 'prior_wake_not_delivered';
     const previous=Date.parse(earlier?.attempt_started_at??earlier?.created_at??requeued?.abandoned_at??'');
     if(!Number.isFinite(previous)||now-previous<cadence)return 'rewake_cadence';
     if(!eventId){
@@ -3605,16 +3616,21 @@ export class Store {
     return {...summary,wake_states_24h:Object.fromEntries(rows.map(r=>[r.state,r.n])),
       claim_delay_24h:{observed:delays.length,p50_ms:delays.length?delays[Math.ceil(delays.length/2)-1]:null}};
   }
-  // A wake for a job that left the queue (claimed, finished, cancelled) before it
+  // A wake whose job left the queue (claimed, finished, cancelled) before it
   // was ever sent offers nothing, and due() may skip it forever. Left pending, it
   // counted as an in-flight wake below and held the wave full, so no re-wake was
-  // issued for that subscription again. Only never-attempted rows are retired:
-  // nothing about their delivery is unknown. A row whose own job is still queued
-  // stays, because it is that job's wake evidence.
-  retireUnsentWakesForUnqueuedJobs() {
-    return this.db.prepare(`UPDATE notifications SET state='suppressed',last_error='job left the queue before this wake was sent'
-      WHERE kind='event' AND wake_kind IN ('submit','rewake') AND state='pending' AND attempt_id IS NULL
-        AND EXISTS(SELECT 1 FROM assignments a WHERE a.request_id=notifications.request_id AND a.status<>'queued')`).run().changes;
+  // issued for that subscription again. A submit wake can name the queue head
+  // rather than its own job; due() offers the named job, so either job leaving
+  // the queue strands the row. Only never-attempted rows are retired: nothing
+  // about their delivery is unknown, and ordinaryRewakeGate does not let a
+  // retired row fence the job's next wake. Scoped to one subscription so the
+  // per-tick scan uses notifications_wake_gate; it runs before the hold checks
+  // so a held subscription's stale rows do not fence or dedupe its next wake.
+  retireUnsentWakes(subscriptionId) {
+    return this.db.prepare(`UPDATE notifications SET state='suppressed',last_error=?
+      WHERE subscription_id=? AND wake_kind IN ('submit','rewake') AND state='pending' AND kind='event' AND attempt_id IS NULL AND attempts=0
+        AND EXISTS(SELECT 1 FROM assignments a WHERE a.status<>'queued' AND a.request_id IN
+          (notifications.request_id,CASE WHEN json_valid(notifications.body) THEN json_extract(notifications.body,'$.data.request_id') END))`).run(unsentWakeRetired,subscriptionId).changes;
   }
   // Each cadence can offer one distinct job per free lane on a named callback
   // route, or one queue-head notification on other routes. In-flight sends
@@ -3630,7 +3646,6 @@ export class Store {
     // A lane freed since the last tick (laneFreed) waives the rewakeMs cadence once; every other gate below still applies.
     const dispatchNow=this.dispatchWake; this.dispatchWake=false;
     if (this.paused()||!this.db.prepare("SELECT 1 FROM assignments WHERE status='queued'").get()) return {announced:0};
-    this.retireUnsentWakesForUnqueuedJobs();
     const now=this.nowMs(), rewakeMs=dispatchNow?0:limits.rewakeMs??defaultRedeliveryLimits.rewakeMs;
     // During an owner-confirmed usage break the only re-wake is one probe every breakProbeMs (first one breakProbeMs after
     // since). An inferred break is silence, not evidence, so it does not pace re-wakes.
@@ -3644,6 +3659,7 @@ export class Store {
       UNION ALL SELECT max(COALESCE(attempt_started_at,created_at)) FROM notifications WHERE subscription_id=?1 AND state='sending' AND wake_kind IN ('submit','rewake','owner_note'))`);
     let announced=0;
     for (const sub of this.activeSubscriptions()) {
+      this.retireUnsentWakes(sub.id);
       if(this.capacityHoldUntil(sub.worker)) {heldCapacity=true;continue;}
       const brk=this.holdingBreak(sub.worker);
       if(brk&&(probed.has(sub.worker)||now-Date.parse(brk.last_probe_at??brk.since)<(limits.breakProbeMs??defaultRedeliveryLimits.breakProbeMs))) {heldBreak=true;continue;}
