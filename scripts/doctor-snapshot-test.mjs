@@ -8,6 +8,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { adminSocketPath } from '../src/admin-socket.mjs';
 import { initAsFiles } from '../src/as-files.mjs';
+import { buildDoctorLayers } from '../src/doctor-layers.mjs';
 
 const cli=fileURLToPath(new URL('../bin/dalan.mjs',import.meta.url));
 const tripwire='data:text/javascript,'+encodeURIComponent(`
@@ -277,4 +278,30 @@ test('findings: stale plan, home drift, silent worker, clock and token expiry ca
   await withSnapshot(t,goodSnapshot({update_restore_marker:true,port_bound:false}),async f=>{
     assertActionable(JSON.parse((await runAsync({...f.env,DALAN_MIN_FREE_BYTES:String(2**50)})).stdout),'faults');
   });
+});
+
+test('W6b-02: doctor reports sync markers and unsupported mounts; unobserved storage is never ok',async t=>{
+  await withSnapshot(t,goodSnapshot(),async f=>{
+    const clean=JSON.parse((await runAsync(f.env)).stdout);
+    const facts=getLayer(clean,'home_platform_service').facts.home_storage;
+    assert.deepEqual(Object.keys(facts).sort(),['fstype','supported','sync_markers']);
+    assert.equal(facts.supported,true);
+    assert.equal(allFindings(clean).some(row=>row.id.startsWith('home_storage')),false);
+    fs.mkdirSync(path.join(f.home,'.stfolder'));
+    const marked=JSON.parse((await runAsync(f.env)).stdout);
+    const home=getLayer(marked,'home_platform_service');
+    assert.equal(home.facts.home_storage.supported,false);
+    assert.match(home.facts.home_storage.sync_markers.join(' '),/Syncthing/);
+    const row=home.findings.find(entry=>entry.id==='home_storage_unsupported');
+    assert.deepEqual([row.status,row.actor,row.remedy],['blocked','owner','move the home to a local, unsynced disk']);
+    assert.equal(marked.first_blocking,'home_platform_service');
+  });
+  // Unknown storage is a finding that keeps the layer from being observed; it is never ok.
+  const base={homeSelected:true,running:true,snapshot:goodSnapshot(),diskFree:10**12,diskFloor:1,resourceOrigin:null,hostReady:true,workers:[]};
+  const unknown=buildDoctorLayers({...base,homeStorage:{fstype:'unknown',sync_markers:[],supported:'unknown'}}).layers[0];
+  assert.equal(unknown.status,'unknown');
+  const row=unknown.findings.find(entry=>entry.id==='home_storage_not_observed');
+  assert.deepEqual([row.status,row.actor],['unknown','owner']);
+  assert.ok(row.remedy);
+  assert.equal(buildDoctorLayers({...base,homeStorage:{fstype:'local',sync_markers:[],supported:true}}).layers[0].status,'observed');
 });

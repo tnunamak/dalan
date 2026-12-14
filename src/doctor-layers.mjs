@@ -15,7 +15,7 @@ const NOT_OBSERVED_V1 = 'not checked in v1 (one-owner bridge); no step to take';
 
 export function buildDoctorLayers(facts) {
   const { homeSelected, running, snapshot, snapshotReason, diskFree, diskFloor = DOCTOR_DISK_FLOOR_BYTES, resourceOrigin, hostReady, hostReason, workers,
-    serviceInstall = null, cli = 'dalan', homeArg = 'DIR', hostRemedy = 'see docs/operations.md', workerIdleMs = DOCTOR_WORKER_IDLE_MS } = facts;
+    serviceInstall = null, homeStorage = null, homeStorageReason = null, cli = 'dalan', homeArg = 'DIR', hostRemedy = 'see docs/operations.md', workerIdleMs = DOCTOR_WORKER_IDLE_MS } = facts;
   const tri = value => typeof value === 'boolean' ? value : null;
   const home = [];
   if (!homeSelected) home.push(finding('no_bridge_home', 'blocked', 'no_bridge_home_selected', `export DALAN_HOME=DIR for a bridge home, or run: ${cli} try`));
@@ -28,6 +28,9 @@ export function buildDoctorLayers(facts) {
   if (diskFree !== null && diskFree < diskFloor) home.push(finding('disk_low', 'blocked', 'disk_free_below_floor', `free disk space on the volume that holds ${homeArg} until at least ${diskFloor} bytes are free`));
   if (serviceInstall === 'installer-plan-binding-mismatch') home.push(finding('stale_plan', 'blocked', serviceInstall, `the install record no longer matches its setup plan; run again: ${cli} service install --home ${homeArg}`));
   if (serviceInstall === 'installer-home-binding-mismatch') home.push(finding('home_drift', 'blocked', serviceInstall, `the install record belongs to a different home or config directory; select that home, or run: ${cli} service install --home ${homeArg}`));
+  // A marker or unsupported mount is reported where observable; finding none is not evidence that the home is isolated.
+  if (homeStorage?.supported === false) home.push(finding('home_storage_unsupported', 'blocked', homeStorageReason ?? 'home_storage_unsupported', 'move the home to a local, unsynced disk'));
+  else if (homeStorage?.supported === 'unknown') home.push(finding('home_storage_not_observed', 'unknown', homeStorageReason ?? 'home_storage_not_observed', 'run doctor on Linux, or check by hand that the home is on a local, unsynced disk'));
   home.push(finding('clock', 'unknown', 'not_observed_in_v1', NOT_OBSERVED_V1));
   const identity = [finding('token_expiry', 'unknown', 'not_observed_in_v1', NOT_OBSERVED_V1)];
   const scope = [];
@@ -38,9 +41,9 @@ export function buildDoctorLayers(facts) {
   const status = (findings, observed) => findings.some(f => f.status === 'blocked') ? 'blocked' : observed ? 'observed' : 'unknown';
   const layer = (name, findings, observed, facts) => ({ name, status: status(findings, observed), facts, findings });
   const layers = [
-    layer('home_platform_service', home, Boolean(snapshot),
+    layer('home_platform_service', home, Boolean(snapshot) && homeStorage?.supported !== 'unknown',
       { home_selected: homeSelected, platform: facts.platform, admin_socket: homeSelected ? running : null, port_bound: tri(snapshot?.port_bound),
-        disk_free_bytes: diskFree, disk_floor_bytes: diskFloor, update_restore_marker: tri(snapshot?.update_restore_marker) }),
+        disk_free_bytes: diskFree, disk_floor_bytes: diskFloor, home_storage: homeStorage, update_restore_marker: tri(snapshot?.update_restore_marker) }),
     layer('origin_identity_role', identity, resourceOrigin !== null, { resource_origin: resourceOrigin }),
     layer('tools_attestor', [], false, {}),
     layer('scope_capacity_checks', scope, hostReady === true, { host_executor_ready: tri(hostReady) }),
