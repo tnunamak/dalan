@@ -244,3 +244,22 @@ await test('an omitted pinned read-only scope uses the approved repository, neve
   assert.throws(()=>validateSubmission({...read,execution_scope:'implementation'},{scanInput}),/scope_paths required/);
   assert.equal(validateSubmission({...read,inputs:[]},{scanInput}).scope_paths,undefined);
 });
+
+await test('admitted non-repository labels do not widen primary workspace scope', () => {
+  const check=(brief,options={})=>validateSubmission(task(brief),{scanInput:scan,...options});
+  const names={admittedNonRepoNames:['report.json','archives/summary.json','fixture/auxiliary.repo']};
+  assert.deepEqual(check('Use report.json, archives/summary.json, and fixture/auxiliary.repo.',names).scope_paths,['src']);
+  assert.throws(()=>check('Use report.json.'),/unknown bare filename "report.json"/);
+  assert.throws(()=>check('Read deploy/server.key.',{admittedNonRepoNames:['deploy/server.key']}),/hard sensitive path exclusion/);
+  assert.throws(()=>check('Edit README.md.',{admittedNonRepoNames:['README.md']}),/ambiguous bare filename/);
+  assert.throws(()=>validateSubmission(task('Describe the report.',['report.json']),{scanInput:scan,...names}),/unknown scope path/);
+});
+
+await test('external markers are informational per occurrence and cannot stand for real files', () => {
+  const check=brief=>validateSubmission(task(brief),{scanInput:scan});
+  assert.deepEqual(check('Archive label external:untracked-summary.json is illustrative.').scope_paths,['src']);
+  assert.throws(()=>check('Archive label external:untracked-summary.json; then open untracked-summary.json.'),/unknown bare filename/);
+  assert.throws(()=>check('The label external:.env is illustrative.'),/hard sensitive path exclusion/);
+  assert.throws(()=>check('The label external:../outside.json is illustrative.'),/undeclared instruction path/);
+  assert.throws(()=>check('Read-list: external:untracked-summary.json'),/contradictory brief read-list/);
+});
