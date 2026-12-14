@@ -5,35 +5,39 @@ import {
   configFilePath, literalAbsolutePath, renderFragment, requesterClientProfile, serverEntry,
 } from './requester-client-profile.mjs';
 
-export const CLIENT_SETUP_USAGE = 'usage: dalan setup --client NAME [--write] [--path FILE] [--command ABSOLUTE_DALAN] [--home ABSOLUTE_BRIDGE_HOME]';
-const FLAGS = new Set(['--client', '--write', '--path', '--command', '--home']);
+export const CLIENT_SETUP_USAGE = 'usage: dalan setup --client NAME [--write [--replace-existing]] [--path FILE] [--command ABSOLUTE_DALAN] [--home ABSOLUTE_BRIDGE_HOME]';
+const FLAGS = new Set(['--client', '--write', '--replace-existing', '--path', '--command', '--home']);
 
 // Option parsing for the client mode only. Route options are rejected: this mode never reads a route or contacts Gozar.
 export function parseClientSetupArgs(argv) {
-  const out = { client: undefined, write: false, path: undefined, command: undefined, home: undefined };
+  const out = { client: undefined, write: false, replaceExisting: false, path: undefined, command: undefined, home: undefined };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     const [name, inline] = arg.startsWith('--') && arg.includes('=') ? [arg.slice(0, arg.indexOf('=')), arg.slice(arg.indexOf('=') + 1)] : [arg, undefined];
     if (!FLAGS.has(name)) throw new Error(`unknown option ${arg}; ${CLIENT_SETUP_USAGE}`);
-    if (name === '--write') { if (inline !== undefined) throw new Error(`--write takes no value; ${CLIENT_SETUP_USAGE}`); out.write = true; continue; }
+    if (name === '--write' || name === '--replace-existing') {
+      if (inline !== undefined) throw new Error(`${name} takes no value; ${CLIENT_SETUP_USAGE}`);
+      out[name === '--write' ? 'write' : 'replaceExisting'] = true;
+      continue;
+    }
     const key = name.slice(2);
     if (out[key] !== undefined) throw new Error(`Choose only one ${name}.`);
     const value = inline ?? argv[++i];
     if (!value || value.startsWith('--')) throw new Error(`${name} needs a value; ${CLIENT_SETUP_USAGE}`);
     out[key] = value;
   }
+  if (out.replaceExisting && !out.write) throw new Error(`--replace-existing requires --write; ${CLIENT_SETUP_USAGE}`);
   return out;
 }
 
 const isRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 
-// Merge the Dalan entry into a parsed or empty settings document. Only the `dalan` key under the client's server
-// key changes; every other server and setting keeps its place. Returns { text, action } or throws with the reason.
-export function mergeClientConfig(text, profile, entry, file = 'the settings file') {
+// Merge only the `dalan` key under the client's server key. A conflicting entry carries no file contents.
+export function mergeClientConfig(text, profile, entry, file = 'the settings file', { replaceExisting = false } = {}) {
   let document = {};
   if (String(text ?? '').trim()) {
     try { document = JSON.parse(text); }
-    catch (error) { throw new Error(`${file} is not plain JSON (${error.message}); add the entry by hand`); }
+    catch { throw new Error(`${file} is not plain JSON; add the entry by hand`); }
     if (!isRecord(document)) throw new Error(`${file} is not a JSON object; add the entry by hand`);
   }
   let holder = document;
@@ -44,8 +48,11 @@ export function mergeClientConfig(text, profile, entry, file = 'the settings fil
     else if (!isRecord(holder[key])) throw new Error(`${file}: "${trail.join('.')}" is not an object; add the entry by hand`);
     holder = holder[key];
   }
-  const previous = Object.hasOwn(holder, 'dalan') ? holder.dalan : undefined;
-  const action = previous === undefined ? 'added' : util.isDeepStrictEqual(previous, entry) ? 'unchanged' : 'replaced';
+  if (Object.hasOwn(holder, 'dalan')) {
+    if (util.isDeepStrictEqual(holder.dalan, entry)) return { action: 'unchanged', text };
+    if (!replaceExisting) return { action: 'conflict' };
+  }
+  const action = Object.hasOwn(holder, 'dalan') ? 'replaced' : 'added';
   holder.dalan = entry;
   return { text: `${JSON.stringify(document, null, 2)}\n`, action };
 }
@@ -91,8 +98,15 @@ export function runClientSetup({ argv, env = process.env, platform = process.pla
   }
   const file = path.resolve(options.path ?? configFilePath(profile, { env, platform }));
   const existing = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
-  const merged = mergeClientConfig(existing, profile, entry, file);
-  if (merged.action !== 'unchanged' || !fs.existsSync(file)) writeAtomically(file, merged.text);
-  say(`${merged.action === 'unchanged' ? 'Already up to date' : merged.action === 'added' ? 'Added the dalan entry to' : 'Replaced the dalan entry in'} ${file}. Your other servers and settings are unchanged. Restart ${profile.name} to load it.`);
-  return { client: profile.id, changed: merged.action !== 'unchanged', action: merged.action, written: file };
+  const merged = mergeClientConfig(existing, profile, entry, file, options);
+  if (merged.action === 'conflict') {
+    throw new Error(`The existing dalan entry in ${file} differs. Nothing was written. To preview the proposed entry, rerun with the same client, home and command but without --write or --path. To replace it, add --replace-existing to your original command.`);
+  }
+  if (merged.action === 'unchanged') {
+    say(`Already up to date: ${file}. Nothing was written.`);
+    return { client: profile.id, changed: false, action: merged.action, written: file };
+  }
+  writeAtomically(file, merged.text);
+  say(`${merged.action === 'added' ? 'Added the dalan entry to' : 'Replaced the dalan entry in'} ${file}. Your other servers and settings are unchanged. Restart ${profile.name} to load it.`);
+  return { client: profile.id, changed: true, action: merged.action, written: file };
 }

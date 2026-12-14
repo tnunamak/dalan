@@ -91,13 +91,6 @@ export const TOOLS = [
       reason: { type: 'string', minLength: 1, maxLength: REQUESTER_CANCEL_REASON_MAX_BYTES,
         description: `Optional free-text cancellation note, stored with the job. Use at most ${REQUESTER_CANCEL_REASON_MAX_BYTES} UTF-8 bytes, or omit it.` } } },
     annotations: { title: 'Cancel a job', readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false } },
-  { name: 'dalan_note', title: 'Add a job note',
-    description: 'Append an owner note to a job you submitted. This does not answer a question or change the job scope.',
-    inputSchema: { type: 'object', additionalProperties: false, required: ['request_id', 'text'], properties: {
-      request_id: existingRequestId,
-      text: { ...inboxText, maxLength: submissionLimits.note,
-        description: `Note text, at most ${submissionLimits.note} UTF-8 bytes. The CLI does not accept a leading dash.` } } },
-    annotations: { title: 'Add a job note', readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false } },
   { name: 'dalan_tell', title: 'Message a worker',
     description: 'Queue a worker-inbox message. Optionally link it to an open job you submitted. Repeating the call can create another message.',
     inputSchema: { type: 'object', additionalProperties: false, required: ['text'], properties: {
@@ -141,6 +134,13 @@ export const TOOLS = [
       question_id: { type: 'string', pattern: '^(?!-)[A-Za-z0-9_.:-]{1,128}$' },
       text: { type: 'string', description: `Nonblank answer, at most ${MAX_ANSWER_BYTES} UTF-8 bytes. Text beginning with a dash is not supported by the CLI.` } } },
     annotations: { title: 'Answer a job question', readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false } },
+  { name: 'dalan_note', title: 'Add an owner note to a job',
+    description: 'Add context to a job you submitted using its saved owner receipt in this bridge home. A note is not an answer to an identified question; use dalan_answer for that.',
+    inputSchema: { type: 'object', additionalProperties: false, required: ['request_id', 'text'], properties: {
+      request_id: existingRequestId,
+      text: { type: 'string', minLength: 1, maxLength: submissionLimits.note,
+        description: `Nonblank note, at most ${submissionLimits.note} UTF-8 bytes. Text beginning with a dash is not supported by the CLI.` } } },
+    annotations: { title: 'Add an owner note to a job', readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false } },
   { name: 'dalan_status', title: 'Bridge status',
     description: 'Show the bridge status (`dalan status --json`): queue, workers and health.',
     inputSchema: { type: 'object', additionalProperties: false, properties: {} },
@@ -450,7 +450,6 @@ const handlers = {
     return value!==undefined?asResult({value}):asResult(cliError(run,'recent-jobs'));
   },
   dalan_cancel: args => ownerTransition('cancel', args.request_id, '--reason', args.reason),
-  dalan_note: args => cliMutation('note', [args.request_id, messagingArg('note text', args.text, submissionLimits.note)], args.request_id),
   dalan_tell: args => cliMutation('tell', [...messageWorkerFlags(args.worker),
     ...(args.request_id === undefined ? [] : ['--work', args.request_id]), messagingArg('message text', args.text)], args.request_id),
   dalan_untell: args => cliMutation('untell', [args.message_id, ...messageWorkerFlags(args.worker)]),
@@ -484,6 +483,21 @@ const handlers = {
     const run = await runCli(['answer', args.id, args.question_id, args.text]);
     const value = run.code === 0 ? parseJson(run.stdout) : undefined;
     return value !== undefined ? asResult({ value }) : asResult(cliError(run, 'answer', args.id));
+  },
+  async dalan_note(args) {
+    if (!args.text.trim()) throw fail('note text must not be blank');
+    if (Buffer.byteLength(args.text) > submissionLimits.note) throw fail(`note text exceeds ${submissionLimits.note} UTF-8 bytes; nothing was sent`);
+    if (args.text.startsWith('-') || args.text.includes('\u0000')) throw fail('note text must not start with a dash or contain NUL');
+    const run = await runCli(['note', args.request_id, args.text]);
+    if (run.code !== 0) return asResult(cliError(run, 'note', args.request_id));
+    const value = parseJson(run.stdout);
+    // A note appends. If the write reply is uncertain, read the original job before considering another.
+    if (value?.request_id !== args.request_id || typeof value.id !== 'string' || !value.id.startsWith('note_owner_') ||
+        typeof value.at !== 'string' || !Number.isFinite(Date.parse(value.at))) {
+      return asResult({ isError: true, value: { code: 'note_reply_invalid', request_id: args.request_id,
+        error: 'The note reply did not identify the requested job. Read its notes before trying another write.' } });
+    }
+    return asResult({ value: pick(value, ['request_id', 'id', 'at']) });
   },
   async dalan_status() {
     const run = await runCli(['status']);
@@ -763,6 +777,15 @@ export function createRequesterWorkRoute({call, credential, homeCredential, capt
         const matches=Array.isArray(view.artifacts)?view.artifacts.filter(row=>row?.id===id||row?.artifact_id===id):[];
         if(matches.length!==1)throw reject();
         const {sha256,size}=matches[0];
+        if(Number.isSafeInteger(size)&&size>MCP_ARTIFACT_MAX_BYTES&&
+          typeof sha256==='string'&&/^[a-f0-9]{64}$/.test(sha256)) {
+          // The new owner-only guidance needs an exact returned handle, even on a legacy work-bound owner read.
+          if(view.subagent_id!==handle)throw reject();
+          return asResult({isError:true,value:{code:'work_artifact_inline_limit',
+            error:'This sealed artifact exceeds the 512 KiB MCP inline limit. No bytes were fetched.',
+            request_id:work,artifact_id:id,size,inline_limit_bytes:MCP_ARTIFACT_MAX_BYTES,
+            next_step:'With the original saved owner receipt in the same bridge home, run dalan get REQUEST_ID --peek --json. If the artifact is still listed, run dalan artifact ARTIFACT_ID --output NEW_FILE with a new local filename.'}});
+        }
         if(typeof sha256!=='string'||!/^[a-f0-9]{64}$/.test(sha256)||
           !Number.isSafeInteger(size)||size<0||size>MCP_ARTIFACT_MAX_BYTES)throw reject();
         let body;

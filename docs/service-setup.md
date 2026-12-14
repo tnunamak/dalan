@@ -2,16 +2,19 @@
 
 Install Dalan once to keep your MCP agent connected to your Mac or Linux computer. You do not need to run the trial first.
 
-Before you begin, install Node.js 24 or newer. Your agent's account must allow custom MCP connectors. The basic install commands below are the same on macOS and Linux; forwarding to a non-loopback target is Linux-only.
+Before you begin, [install the CLI and check its version](../README.md#install-the-cli). Your agent's account must allow custom MCP connectors. Run the commands below in an interactive shell under the account that will own the bridge.
 
 <a id="owner-setup"></a>
 
 ## Install and connect your agent
 
+- **macOS:** The installer uses a per-user LaunchAgent. Run it as your logged-in user, not with `sudo`.
+- **Linux:** The installer uses the systemd user manager. Run `systemctl --user status` first. If it cannot connect to the user bus or systemd is not running, use the [foreground trial](../README.md#verify-the-install-with-a-local-first-job) instead.
+- **Windows:** There is no native Windows service. Run Dalan inside WSL. Use the Linux service instructions only if systemd and its user manager are available in that distribution; otherwise use the foreground trial. The bridge stops when its WSL distribution stops.
+
 This example names your worker `assistant`. Choose another lowercase name if you prefer, and use it in every command.
 
 ```sh
-npm install -g @tnunamak/dalan
 dalan service install --worker assistant
 dalan connect start --worker assistant
 ```
@@ -38,13 +41,16 @@ Next, [send your first job](../README.md#give-your-connected-agent-a-job), using
 
 ### Optional checks
 
-After pairing, use these if you need to diagnose the service:
-```sh
-dalan status
-dalan doctor --auth
-```
+### Verify the first job in four steps
 
-The authentication check tests the public route and sign-in flow, not whether an agent can complete a job.
+| Check | What it proves | If you are not there yet |
+|---|---|---|
+| **Recorded install:** `dalan doctor --readiness --json` | `installation: completed` is historical local evidence for this home. The output still says `runtime: not-checked` and `managed_readiness: unqualified`. | Use `dalan paths --json` to check the selected home. A missing or unknown record does not say whether the service is running. |
+| **Running bridge:** `dalan status --json` | A reply proves the selected local bridge responded to the status read. It does not prove a worker is connected. | Verify the service in the same home using [the service checks](operations.md#restart-a-service-and-check-its-state). |
+| **Connected worker client:** In the actual worker client, find Dalan in its tools and call `list_pending` once without claiming a job. | A queue reply from that client proves its connector loaded and it can read the queue, even when it is empty. A saved config or an approved pairing alone does not prove this. | Use `dalan connect list` to check that you paired the intended worker, then check that exact client's tool list. |
+| **First job returned:** Keep the request ID from the text-only submit; start the worker as described there. Run `dalan wait REQUEST_ID` and `dalan get REQUEST_ID --json`. | The same request ID with `report.outcome: completed` and the requested report text is the first end-to-end proof. | Check that same request ID again if the wait timed out or the job is still queued. A queued job, a wake, a claim, or a blocked report is not a completed first job. |
+
+`dalan doctor --auth` is optional. On an unpaired worker it can create and revoke a temporary test connection to check the public route and sign-in flow. On an already paired worker it leaves the connection alone and only checks discovery. Neither outcome tests your actual worker client.
 
 ### More workers and advanced setup
 

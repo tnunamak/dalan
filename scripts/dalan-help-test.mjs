@@ -141,6 +141,7 @@ test('mcp help matches both tools/list profiles and documents the delegation req
   assert.deepEqual(documented, modernWithTasks, 'help must match advertised tool names');
   for (const name of legacy) assert.ok(documented.includes(name), name);
   assert.match(run.stdout, /^.*dalan_delegate.*requires the MCP Tasks extension/m);
+  assert.match(run.stdout, /^.*dalan_note adds context to a job you submitted.*It does not answer a question\./m);
   const blocked = await rpc('tools/call', { name: 'dalan_delegate', arguments: {}, _meta: modernMeta() });
   assert.equal(blocked.error.code, -32021);
 });
