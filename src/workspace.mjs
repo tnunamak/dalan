@@ -37,6 +37,18 @@ function syncArtifactDirectories() {
     try {fs.fsyncSync(fd);} finally {fs.closeSync(fd);}
   }
 }
+function workspaceArtifactIdentity(id,file) {
+  if(!/^art_[a-zA-Z0-9_-]{8,128}$/.test(id)||file!==path.join(artifacts,id)||
+    !fs.lstatSync(root,{throwIfNoEntry:false})?.isDirectory()||
+    !fs.lstatSync(artifacts,{throwIfNoEntry:false})?.isDirectory())
+    throw new Error('artifact retirement path is not in the workspace artifact directory');
+  const info=fs.lstatSync(file,{bigint:true,throwIfNoEntry:false});
+  if(!info) return null;
+  const identity=[info.dev,info.ino,info.size,info.mtimeNs,info.ctimeNs];
+  if(!info.isFile()||identity.some(value=>typeof value!=='bigint'))
+    throw new Error('artifact retirement requires a regular file with an exact identity');
+  return identity.join(':');
+}
 // Keep internal finish proof off the public pending reply, including its
 // historical serialized shape. Only this bridge-created object can name it.
 const busyFinishAttempts=new WeakMap();
@@ -1197,16 +1209,57 @@ export class Workspace {
     const failed=(entry,error)=>{summary.errors++;log({kind:'artifact_cleanup_error',...entry,reason:error.message});};
     try { await this.sweepMaterializedOrphans(); }
     catch(error) { failed({kind:'candidate_cleanup_error'},error); }
-    const expiredArtifact=db.prepare('SELECT id,path FROM artifacts WHERE id=? AND retention_until IS NOT NULL AND retention_until<=?');
+    const expiredArtifact=db.prepare(`SELECT x.id,x.path FROM artifacts x
+      WHERE x.id=? AND x.retention_until IS NOT NULL AND x.retention_until<=?
+      AND NOT EXISTS(SELECT 1 FROM assignments a JOIN claims c USING(request_id)
+        WHERE a.request_id=x.request_id AND a.status='claimed' AND c.state='active')`);
     const artifactIds=db.prepare('SELECT id FROM artifacts WHERE retention_until IS NOT NULL AND retention_until<=?').all(now).map(row=>row.id);
+    const indexed=db.prepare('SELECT 1 FROM artifacts WHERE id=? OR path=? LIMIT 1');
+    const retire=db.prepare(`INSERT INTO workspace_artifact_retirements(artifact_id,path,file_identity)
+      VALUES(?,?,?) ON CONFLICT DO NOTHING`);
+    const deleteArtifact=db.prepare('DELETE FROM artifacts WHERE id=? AND path=?');
     for(let i=0;i<artifactIds.length;i++) {
       if(i%100===0) await yieldLoop();
-      const row=expiredArtifact.get(artifactIds[i],now); if(!row) continue;
-      try{await fs.promises.unlink(row.path);}catch(e){if(e.code!=='ENOENT'){failed({artifact_id:row.id},e);continue;}}
-      db.prepare('DELETE FROM artifacts WHERE id=?').run(row.id);summary.artifacts_removed++;
+      const id=artifactIds[i];
+      try {
+        this.store.transaction(()=>{
+          const row=expiredArtifact.get(id,now);
+          if(!row) return;
+          const identity=workspaceArtifactIdentity(id,row.path);
+          if(identity===null) return;
+          // Index removal and the retirement marker commit together. A crash
+          // may leave bytes to clean up, never a live index to removed bytes.
+          retire.run(id,row.path,identity);
+          if(deleteArtifact.run(id,row.path).changes!==1) throw new Error('artifact retirement index changed');
+        });
+      } catch(error) { failed({artifact_id:id},error); }
     }
+
+    const retirements=db.prepare('SELECT artifact_id,path,file_identity FROM workspace_artifact_retirements').all();
+    const stillRetired=db.prepare('SELECT 1 FROM workspace_artifact_retirements WHERE artifact_id=? AND path=? AND file_identity=?');
+    const clearRetired=db.prepare('DELETE FROM workspace_artifact_retirements WHERE artifact_id=? AND path=? AND file_identity=?');
+    for(let i=0;i<retirements.length;i++) {
+      if(i%100===0) await yieldLoop();
+      const {artifact_id:id,path:file,file_identity:retiredIdentity}=retirements[i];
+      try {
+        const removed=this.store.transaction(()=>{
+          if(!stillRetired.get(id,file,retiredIdentity)||indexed.get(id,file)) return false;
+          const identity=workspaceArtifactIdentity(id,file);
+          // The SQLite write lock fences all bridge writers through the
+          // last identity check and unlink. A different generation is not ours.
+          if(identity!==null&&identity!==retiredIdentity) return false;
+          if(identity!==null) {
+            try {fs.unlinkSync(file);} catch(error) {if(error.code!=='ENOENT') throw error;}
+          }
+          syncArtifactDirectories();
+          return clearRetired.run(id,file,retiredIdentity).changes===1;
+        });
+        if(removed) summary.artifacts_removed++;
+      } catch(error) { failed({artifact_id:id},error); }
+    }
+
     const orphanCutoff=Date.parse(now)-24*60*60*1000;
-    const artifactIndexed=db.prepare('SELECT 1 FROM artifacts WHERE id=? OR path=? LIMIT 1');
+    const retiring=db.prepare('SELECT 1 FROM workspace_artifact_retirements WHERE artifact_id=? OR path=? LIMIT 1');
     let entries=[];
     try { entries=await fs.promises.readdir(artifacts,{withFileTypes:true}); }
     catch(error) { if(error.code!=='ENOENT') failed({scope:'orphan_artifacts'},error); }
@@ -1218,7 +1271,7 @@ export class Workspace {
       try {
         // Artifact writers hold this same database write transaction from file creation to index insertion.
         const removed=this.store.transaction(()=>{
-          if(artifactIndexed.get(id,file)) return false;
+          if(indexed.get(id,file)||retiring.get(id,file)) return false;
           const info=fs.lstatSync(file);
           if(!info.isFile()||info.mtimeMs>orphanCutoff) return false;
           fs.unlinkSync(file);

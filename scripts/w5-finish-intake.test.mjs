@@ -334,3 +334,97 @@ test('SealGcPowerCut: an upload digest mismatch publishes no durable seal',t=>{
   assert.equal(f.row().sha256,null);
   assert.equal(f.openCount(),0);
 });
+
+function retirementFixture(t) {
+  const f=fixture(t), id='art_fixture_retirement', file=join(folder,id), opens=new Set();
+  const observed=[];
+  let nextFd=301, item, failing;
+  const step=name=>{observed.push(name);if(failing===name) throw Object.assign(new Error('synthetic retirement cut: '+name),{code:'EIO'});};
+  const missing=()=>Object.assign(new Error('synthetic missing entry'),{code:'ENOENT'});
+  const identity=(generation=1,regular=true)=>({
+    dev:10n,ino:BigInt(generation),size:1n,mtimeNs:1000n,ctimeNs:2000n,mtimeMs:0,
+    isFile:()=>regular,isDirectory:()=>false,
+  });
+  t.mock.method(fs,'lstatSync',(name,opts={})=>{
+    if(name===root||name===folder)return {isDirectory:()=>true,isFile:()=>false};
+    assert.equal(name,file,'only the exact inert artifact can be accessed');
+    if(item)return item;
+    if(opts.throwIfNoEntry===false)return undefined;
+    throw missing();
+  });
+  t.mock.method(fs,'openSync',(name,flags)=>{
+    assert.ok(name===folder||name===root);assert.notEqual(typeof flags,'string');
+    const fd=nextFd++;opens.add(fd);return fd;
+  });
+  t.mock.method(fs,'closeSync',fd=>assert.equal(opens.delete(fd),true));
+  t.mock.method(fs,'fsyncSync',fd=>{assert.equal(opens.has(fd),true);step('namespace sync');});
+  const remove=name=>{assert.equal(name,file);step('unlink');if(!item)throw missing();item=undefined;};
+  t.mock.method(fs,'unlinkSync',remove);
+  t.mock.method(fs.promises,'unlink',async name=>remove(name));
+  t.mock.method(fs.promises,'readdir',async name=>{
+    assert.equal(name,folder);return item?[{name:id,isFile:item.isFile}]:[];
+  });
+  const index=(store=f.store)=>store.db.prepare('SELECT * FROM artifacts WHERE id=?').get(id);
+  const pending=(store=f.store)=>store.db.prepare('SELECT count(*) n FROM workspace_artifact_retirements WHERE artifact_id=?').get(id).n;
+  const register=(sealed=0)=>f.store.db.prepare(`INSERT INTO artifacts(id,request_id,claim_id,kind,path,size,sha256,sealed,
+    created_at,retention_until,origin_claim_id,origin_epoch) VALUES(?,?,?,'upload',?,1,?,?,?,?,?,?)`)
+    .run(id,'fixture-finisher-b',f.b.claim_id,file,sealed?'a'.repeat(64):null,sealed,STAMP,STAMP,f.b.claim_id,f.b.epoch);
+  const sweep=(store=f.store)=>{
+    const ws=Object.create(Workspace.prototype);
+    Object.assign(ws,{store,activeChecks:new Set(),sweepMaterializedOrphans:async()=>0,
+      freeBytes:async()=>Number.MAX_SAFE_INTEGER,sweepOrphanCaches:async()=>0,
+      sweepSharedCaches:async()=>0,sweepMirrors:async()=>0});
+    return ws.sweepExpired(()=>{});
+  };
+  return {f,index,pending,sweep,register,identity,observed,cut:name=>{failing=name;},
+    item:()=>item,put:value=>{item=value;},openCount:()=>opens.size};
+}
+
+test('SealGcPowerCut: a staging hold survives expiry until the claim is terminal',async t=>{
+  const s=retirementFixture(t);
+  s.register();s.put(s.identity());
+  assert.equal((await s.sweep()).artifacts_removed,0);
+  assert.ok(s.index());assert.ok(s.item());assert.deepEqual(s.observed,[]);
+  assert.equal(s.f.finish().terminal,true);
+  assert.equal((await s.sweep()).artifacts_removed,1);
+  assert.equal(s.index(),undefined);assert.equal(s.pending(),0);assert.equal(s.item(),undefined);
+});
+
+for(const cut of ['unlink','namespace sync'])
+  test('SealGcPowerCut: a committed retirement resumes after '+cut+' fails',async t=>{
+    const s=retirementFixture(t);
+    s.register(1);s.put(s.identity());
+    assert.equal(s.f.finish().terminal,true);
+    s.cut(cut);
+    const interrupted=await s.sweep();
+    assert.equal(interrupted.artifacts_removed,0);assert.equal(interrupted.errors,1);
+    assert.equal(s.index(),undefined,'no authoritative artifact reference survives committed retirement');
+    assert.equal(s.pending(),1);assert.equal(!!s.item(),cut==='unlink');
+    const fresh=s.f.reopen();
+    s.cut(undefined);
+    assert.equal((await s.sweep(fresh)).artifacts_removed,1);
+    assert.equal(s.index(fresh),undefined);assert.equal(s.pending(fresh),0);assert.equal(s.item(),undefined);
+    assert.equal((await s.sweep(fresh)).artifacts_removed,0);
+    assert.equal(s.openCount(),0);
+  });
+
+test('SealGcPowerCut: pending retirement does not unlink a different generation at the same name',async t=>{
+  const s=retirementFixture(t);
+  s.register(1);s.put(s.identity(1));
+  assert.equal(s.f.finish().terminal,true);
+  s.cut('unlink');await s.sweep();
+  assert.equal(s.index(),undefined);assert.equal(s.pending(),1);
+  const newer=s.identity(2);s.put(newer);s.cut(undefined);s.observed.length=0;
+  assert.equal((await s.sweep()).artifacts_removed,0);
+  assert.equal(s.pending(),1);assert.equal(s.item(),newer);assert.deepEqual(s.observed,[]);
+});
+
+test('SealGcPowerCut: absent or non-regular identities authorize no unlink',async t=>{
+  const s=retirementFixture(t);
+  s.register(1);assert.equal(s.f.finish().terminal,true);
+  for(const candidate of [undefined,s.identity(1,false)]) {
+    s.put(candidate);
+    assert.equal((await s.sweep()).artifacts_removed,0);
+    assert.ok(s.index());assert.equal(s.pending(),0);assert.deepEqual(s.observed,[]);
+  }
+});
