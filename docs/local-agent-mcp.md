@@ -12,6 +12,9 @@
 | `dalan_jobs` | Find jobs you asked for in earlier sessions using the same private bridge home. Returns a redacted preview, ID, state, worker and creation time. Optional `limit` (default 15, maximum 50) and `filter`. CLI: `dalan recent-jobs [--limit N] [--filter TEXT] [--json]`. | yes |
 | `dalan_cancel` | Cancels a queued job, or asks the worker on a claimed job to stop, like `dalan cancel`. Find the request ID with `dalan_jobs` if needed. Optional `reason`. | no |
 | `dalan_accept` | Records your verdict on a finished job, like `dalan accept` or `dalan reject`. Pass `request_id` and `verdict` (`accept` or `reject`); optional `note`. | no |
+| `dalan_note` | Append an owner note to a job you submitted. Pass `request_id` and `text` (at most 4096 UTF-8 bytes). Equivalent to `dalan note`; it does not answer a question. | no |
+| `dalan_tell` | Queue a worker-inbox message, like `dalan tell`. Pass `text` and optionally `worker` or `request_id` (the CLI's `--work` option). A repeated call can send another message. | no |
+| `dalan_untell` | Withdraw an unacknowledged message, like `dalan untell`. Pass the `message_id` from `dalan_tell`, optionally with `worker`. It does not cancel a job. | no |
 | `dalan_wait` | Waits for a finished report, question, blocker, cancellation, worker break or timeout. `timeout_seconds` defaults to 120 and is capped at 300. A timeout returns `status: timeout`; call again to keep waiting. | yes |
 | `dalan_result` | Returns the job state and, once finished, the report. Secrets are redacted. Output over 32 KiB is cut at 32 KiB and ends with a note on how to read the rest. | yes |
 | `dalan_questions` | Lists identified questions for a job. Pass `id` (the request_id). Human-only questions require operator action. | yes |
@@ -27,6 +30,8 @@ On the CLI, use `dalan submit --follows REQUEST_ID` for the same link. It cannot
 ## Continuing work
 
 Use `dalan_work_offer` to get durable work IDs, `dalan_work_recover` to reconnect, and `dalan_work_artifact` to read a sealed artifact. Use `dalan_work_follow` or `dalan_work_correct` for the next job on that handle, and `dalan_work_questions` and `dalan_work_answer` for clarifications. `dalan_work_withdraw` withdraws only work that has not been accepted.
+
+Note and message text cannot start with a dash, as with the CLI. If a tell call loses its reply, check before sending it again; tell is not idempotent.
 
 ## Delegate with MCP Tasks
 
