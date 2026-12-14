@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { applyPatch } from '../src/patch-apply.mjs';
+import { applyPatch, materializeDecision } from '../src/patch-apply.mjs';
 import { artifactSecretRule, artifactSecretRuleEpoch, registerSecret } from '../src/redaction.mjs';
 
 // BEGIN isolated pre-open permission check
@@ -117,7 +117,7 @@ test('snapshot and rollback preserve filesystem uncertainty', () => {
 
 // Run the exact production materialize coordinator without giving it a checkout, provider,
 // credential reader, or a transport. The two modeled writer calls occur only after its rechecks.
-function materializeFenceProbe(changes = [], initial = {}) {
+function materializeFenceProbe(changes = [], initial = {}, gates = null) {
   const source = fs.readFileSync(new URL('../src/patch-apply.mjs', import.meta.url), 'utf8');
   const start = source.indexOf('export async function materialize(');
   const end = source.indexOf('// Only a matching GitHub push URL', start);
@@ -145,8 +145,8 @@ function materializeFenceProbe(changes = [], initial = {}) {
     'fs', 'os', 'path', 'createHash', 'listPatchFiles', 'writableScope', 'materializePatch', 'publicationError',
     source.slice(start, end).replace('export ', '') + '\nreturn materialize;',
   )(
-    () => ({}),
-    (_grant, _repo, _id, authority) => ({ push: authority?.eligible === true, branch: 'dalan/materialize_fixture' }),
+    () => gates ? gates.policy : ({}),
+    gates ? materializeDecision : (_grant, _repo, _id, authority) => ({ push: authority?.eligible === true, branch: 'dalan/materialize_fixture' }),
     () => ({ read: fn => fn() }), 64 * 1024 * 1024,
     {
       mkdtempSync: () => { events.push('scratch'); return '/fixture'; },
@@ -165,8 +165,8 @@ function materializeFenceProbe(changes = [], initial = {}) {
     (publicationCode, message) => Object.assign(new Error(message), { publicationCode }),
   );
   let checks = 0;
-  const run = () => materialize({
-    id: selected.request_id, got: selected, grantFile: 'fixture-only',
+  const run = ({dryRun, approve, standingOnly} = {}) => materialize({
+    id: selected.request_id, got: selected, grantFile: 'fixture-only', dryRun, approve, standingOnly,
     download: () => { events.push('download'); return bytes; },
     recheck: () => {
       const current = structuredClone(selected);
@@ -176,6 +176,107 @@ function materializeFenceProbe(changes = [], initial = {}) {
   });
   return { run, events, row, commitDates };
 }
+
+test('a publication preview never writes, and a per-job approval cannot replace either grant', async () => {
+  const covering = { relationship_id: 'relationship-fixture', publish_grant: ['repo:fixture/repo'] };
+  const perJob = { mode: 'per_pr', grant: ['repo:fixture/repo'] };
+  for (const policy of [perJob, { ...perJob, mode: 'standing' }]) {
+    const probe = materializeFenceProbe([], { publication_authority: covering }, { policy });
+    const preview = await probe.run({ dryRun: true });
+    assert.equal(preview.reason, policy.mode === 'standing' ? 'standing_grant' : 'per_pr_approval_required');
+    assert.deepEqual(preview.files, ['item.txt']);
+    assert.equal(preview.published, false);
+    assert.deepEqual(probe.events, ['scratch', 'download']);
+  }
+
+  for (const [policy, authority, reason] of [
+    [null, covering, 'no_standing_grant'],
+    [{ ...perJob, grant: ['repo:fixture/other'] }, covering, 'no_standing_grant'],
+    [perJob, null, 'no_work_grant'],
+    [perJob, { ...covering, publish_grant: ['repo:fixture/other'] }, 'no_work_grant'],
+    [perJob, { ...covering, ended: true }, 'relationship_ended'],
+  ]) {
+    const probe = materializeFenceProbe([], { publication_authority: authority }, { policy });
+    const result = await probe.run({ approve: true });
+    assert.equal(result.reason, reason);
+    assert.equal(result.decision.needs_approval, false);
+    assert.equal(result.published, false);
+    assert.deepEqual(probe.events, ['scratch', 'download']);
+  }
+
+  const waiting = materializeFenceProbe([], { publication_authority: covering }, { policy: perJob });
+  assert.equal((await waiting.run()).reason, 'per_pr_approval_required');
+  assert.deepEqual(waiting.events, ['scratch', 'download']);
+  const approved = materializeFenceProbe([], { publication_authority: covering }, { policy: perJob });
+  assert.equal((await approved.run({ approve: true })).published, true);
+  assert.deepEqual(approved.events, ['scratch', 'download', 'existing-writer:branch', 'existing-writer:draft']);
+});
+
+test('recording a decision and applying locally do not go through publication', async () => {
+  const source = fs.readFileSync(new URL('../bin/dot-worker.mjs', import.meta.url), 'utf8');
+  const decide = source.indexOf("    case 'decide':");
+  const publish = source.indexOf("    case 'materialize':", decide);
+  const apply = source.indexOf("    case 'apply':", publish);
+  const end = source.indexOf("    case 'integrate':", apply);
+  assert.ok(decide >= 0 && publish > decide && apply > publish && end > apply);
+  const AsyncFunction = (async () => {}).constructor;
+  const cli = new AsyncFunction('command', 'args', 'fakes', `const {
+    fs, os, path, process, request, receipt, positionalRequestId, decideWords, option,
+    refuseUnknownOptions, indexArtifacts, download, applyPatch, resolveUploadedApplyPatch,
+    patchMatchesWorktree, worktreeRoot, listPatchFiles, materialize, readMaterializeGrant,
+  } = fakes;
+  const json = true;
+  let result, plainOutput = false;
+  switch (command) {
+    ${source.slice(decide, publish)}
+    ${source.slice(apply, end)}
+  }
+  return result;`);
+
+  const {row} = materializeFenceProbe();
+  const got = {...row, publication_authority: null};
+  const id = got.request_id, dir = '/fixture/checkout', events = [];
+  const unexpected = () => assert.fail('unexpected fixture operation');
+  const fakes = {
+    fs: { mkdtempSync: () => '/fixture/scratch', readFileSync: () => Buffer.from('synthetic sealed fixture patch'), rmSync: () => {} },
+    os: { tmpdir: () => '/fixture' }, path,
+    process: { cwd: () => dir, stdout: { isTTY: false } },
+    receipt: () => ({}), positionalRequestId: value => value === id, decideWords: 'accepted',
+    option: flag => { assert.equal(flag, '--dir'); return dir; },
+    refuseUnknownOptions: verb => { assert.equal(verb, 'apply'); return id; },
+    indexArtifacts: () => {}, download: () => { events.push('download-sealed'); },
+    resolveUploadedApplyPatch: unexpected, patchMatchesWorktree: unexpected, worktreeRoot: unexpected,
+    listPatchFiles: unexpected, materialize: unexpected, readMaterializeGrant: unexpected,
+    applyPatch: ({dir: checkout, checkOnly}) => {
+      assert.equal(checkout, dir);
+      events.push(checkOnly ? 'check-local' : 'write-local');
+      return ['item.txt'];
+    },
+    request: async (route, method, body) => {
+      if (route === '/get?id=' + id && method === 'GET') { events.push('get'); return got; }
+      assert.equal(route, '/decide');
+      assert.equal(method, 'POST');
+      if (body?.phase === 'reserve') {
+        assert.deepEqual(body, { id, decision: 'applied', phase: 'reserve', via: 'apply' });
+        events.push('reserve');
+        return { state: 'applying', attempt: 'fixture-attempt' };
+      }
+      if (body?.phase === 'confirm') {
+        assert.deepEqual(body, { id, decision: 'applied', phase: 'confirm', via: 'apply', attempt: 'fixture-attempt' });
+        events.push('confirm-applied');
+        return { decision: 'applied' };
+      }
+      assert.deepEqual(body, { id, decision: 'accepted' });
+      events.push('record-review');
+      return { decision: 'accepted' };
+    },
+  };
+  assert.deepEqual(await cli('decide', [id, 'accepted'], fakes), { decision: 'accepted' });
+  assert.deepEqual(events.splice(0), ['record-review']);
+  assert.deepEqual(await cli('apply', [id, '--dir', dir], fakes),
+    { request_id: id, applied: true, dir, files: ['item.txt'], already_present: false, decision: 'applied' });
+  assert.deepEqual(events, ['get', 'download-sealed', 'check-local', 'reserve', 'write-local', 'confirm-applied']);
+});
 
 test('materialize checks the exact sealed input at the existing branch cut, not just equal patch bytes', async () => {
   for (const drift of [
