@@ -10,6 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { adminSocketPath } from '../src/admin-socket.mjs';
+import { withConsumer } from './lib/test-consumer.mjs';
 import { defaultPath } from '../src/paths.mjs';
 import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
 import { writeRouteRecords } from '../src/test-support/route-records-fixture.mjs';
@@ -91,7 +92,7 @@ async function startBridge(label, workerExtra, limits, extraEnv = {}) {
   const socketPath = adminSocketPath(defaultPath(home, '.local/share/dot-bridge'));
   const admin = (route, body, headers = {}) => new Promise((resolve, reject) => {
     const q = http.request({ socketPath, path: route, method: 'POST', headers: { 'content-type': 'application/json', ...headers } }, r => { let b = ''; r.on('data', x => { b += x; }); r.on('end', () => resolve({ status: r.statusCode, body: b ? JSON.parse(b) : null })); });
-    q.on('error', reject); q.end(JSON.stringify(body));
+    q.on('error', reject); q.end(JSON.stringify(withConsumer(route, body)));
   });
   let call = 0;
   const rpc = async (name, args = {}, signal) => {

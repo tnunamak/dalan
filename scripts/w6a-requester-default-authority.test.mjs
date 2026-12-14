@@ -22,12 +22,13 @@ import { ensureWorkerRelationship } from '../src/workers.mjs';
 import { Store } from '../src/store.mjs';
 import { portFromListeningBanner } from '../src/test-support/port.mjs';
 import { repo } from './w6a-bridge-fixture.mjs';
+import { withConsumer } from './lib/test-consumer.mjs';
 
 const scratch = path.join(os.homedir(), '.tmp');
 fs.mkdirSync(scratch, { recursive: true });
 
 const post = (socketPath, route, body) => new Promise((resolve, reject) => {
-  const data = JSON.stringify(body);
+  const data = JSON.stringify(withConsumer(route, body));
   const req = http.request({ socketPath, path: route, method: 'POST', headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(data) } },
     res => { let text = ''; res.on('data', c => { text += c; }); res.on('end', () => resolve({ status: res.statusCode, text })); });
   req.on('error', reject); req.end(data);

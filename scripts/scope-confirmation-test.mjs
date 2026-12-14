@@ -12,6 +12,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { generateKeyPairSync, randomUUID, sign } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { migrateScopeConfirmations, requireConfirmation, scopeSnapshot, settleConfirmation, CONFIRMATION_TTL_MS } from '../src/scope-confirmation.mjs';
+import { withConsumer } from './lib/test-consumer.mjs';
 
 const repo=path.resolve(new URL('..',import.meta.url).pathname);
 const scratch=path.join(os.homedir(),'.tmp');fs.mkdirSync(scratch,{recursive:true});
@@ -64,7 +65,7 @@ function git(args){const r=spawnSync('git',args,{env,encoding:'utf8'});assert.eq
 function admin(route,body,headers={},method='POST') {return new Promise((resolve,reject)=>{
   const req=http.request({socketPath:path.join(data,'admin.sock'),path:route,method,headers:{'content-type':'application/json',...headers}},res=>{
     let text='';res.on('data',x=>text+=x);res.on('end',()=>resolve({status:res.statusCode,body:JSON.parse(text)}));
-  });req.on('error',reject);req.end(body===undefined?undefined:JSON.stringify(body));
+  });req.on('error',reject);req.end(body===undefined?undefined:JSON.stringify(withConsumer(route,body)));
 });}
 async function rpc(name,args,worker='alpha') {
   const response=await fetch('http://127.0.0.1:'+port+'/'+secret+'/mcp',{method:'POST',
