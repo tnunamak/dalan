@@ -20,6 +20,7 @@ import { normalizeRequestHost } from './gozar-routes.mjs';
 import { watchServicePublication } from './route-publication.mjs';
 import { createPhaseTrace } from './phase-trace.mjs';
 import { createBridgeTelemetry } from './bridge-telemetry.mjs';
+import { createFileTracer } from './telemetry-file-tracer.mjs';
 import { defaultPath,workspaceRoot,rootWarnings } from './paths.mjs';
 import { readEnv } from './env.mjs';
 import { checkUpdateFence } from './update-fence.mjs';
@@ -350,7 +351,8 @@ function pinnedSourceReply(row,principal,connectionId,{claim_id:claimId,input_of
     return refuse('pinned_input_unavailable','Ask the owner to check the stored input and its exact revision.');
   }
 }
-const bridgeTelemetry=createBridgeTelemetry();
+// DALAN_TELEMETRY_FILE (absolute path) turns on a bounded local span file; unset, spans go to whatever tracer provider the host registered (none by default).
+const bridgeTelemetry=createBridgeTelemetry((()=>{try{return process.env.DALAN_TELEMETRY_FILE?{tracer:createFileTracer({file:process.env.DALAN_TELEMETRY_FILE})}:{};}catch(error){console.error('telemetry file sink off: '+error.message);return {};}})());
 const traceBridge=(event,...args)=>{try{bridgeTelemetry[event](...args);}catch{}};
 const phaseTrace=createPhaseTrace({log,telemetry:bridgeTelemetry});
 logShutdownSignals(log);
