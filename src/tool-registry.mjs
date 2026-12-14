@@ -283,8 +283,8 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
 
   function rateLimited(key) {
     const t = now(), recent = (windows.get(key) ?? []).filter(at => t - at < 60_000);
-    if (recent.length >= callsPerMinute) { windows.set(key, recent); return true; }
-    recent.push(t); windows.set(key, recent); return false;
+    if (recent.length >= callsPerMinute) { windows.set(key, recent); return Math.max(1, Math.ceil((recent[0] + 60_000 - t) / 1000)); }
+    recent.push(t); windows.set(key, recent); return 0;
   }
   // One admission budget per verified worker, shared by every tool name and checked before anything else: lookup, refusal,
   // replay and audit. A call past it writes no audit row; it only bumps one counter per worker in tool_registry_meta
@@ -296,9 +296,9 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
     if (recent.length >= admissionPerMinute) {
       admissions.set(key, recent);
       db.prepare("INSERT INTO tool_registry_meta(key,value) VALUES(?,1) ON CONFLICT(key) DO UPDATE SET value=value+1").run(`admission_refused:${key}`);
-      return false;
+      return Math.max(1, Math.ceil((recent[0] + 60_000 - t) / 1000));
     }
-    recent.push(t); admissions.set(key, recent); return true;
+    recent.push(t); admissions.set(key, recent); return 0;
   }
   // Redact first, then cap. A result over the cap becomes {truncated:true, preview} whose serialized form fits the cap.
   const capResult = result => {
@@ -324,7 +324,8 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
   // tools it cannot use. The handler takes its target and config only from the registry row.
   async function callTool({ worker, tool, class: callClass, args, schema_hash: pinnedHash, idempotency_key: key, context = null }) {
     const name = workerName(worker);
-    if (!admit(name)) throw new RegistryError('rate_limited', 'too many calls; retry later');
+    const admitWait = admit(name);
+    if (admitWait) throw new RegistryError('rate_limited', `too many calls; retry_after ${admitWait} s`);
     let digest = null;
     try { digest = sha256(canonical(args ?? null)); } catch { /* an unserializable argument has no digest */ }
     const row = typeof tool === 'string' ? getTool(tool) : null;
@@ -434,7 +435,8 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
       }
     }
     if (!impl?.authorizeReplay) assertArguments();
-    if (rateLimited(`${row.name}\0${name}`)) done('rate_limited', new RegistryError('rate_limited', 'too many calls; retry later'));
+    const rateWait = rateLimited(`${row.name}\0${name}`);
+    if (rateWait) done('rate_limited', new RegistryError('rate_limited', `too many calls; retry_after ${rateWait} s`));
     // Every write below is bound to this call's own lease, so a first attempt that wakes up after a takeover cannot
     // overwrite or delete the taker's row.
     const lease = iso(now() + leaseMs(impl));

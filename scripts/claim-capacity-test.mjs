@@ -60,9 +60,9 @@ try {
     const s=open('subjects');
     submit(s,'a1','a2','a3','b1','b2','b3');
     const a1=s.claim('a1','dot','subject_a',CAP,null,'dot','subject-a-run');s.claim('a2','dot','subject_a',CAP,null,'dot','subject-a-run');
-    assert.throws(()=>s.claim('a3','dot','subject_a',CAP),/^Error: capacity_full$/,'same subject beyond its cap');
+    assert.throws(()=>s.claim('a3','dot','subject_a',CAP),/^Error: \{"error":"capacity_full"/,'same subject beyond its cap');
     s.claim('b1','other','subject_b',CAP);s.claim('b2','other','subject_b',CAP);
-    assert.throws(()=>s.claim('b3','other','subject_b',CAP),/^Error: capacity_full$/);
+    assert.throws(()=>s.claim('b3','other','subject_b',CAP),/^Error: \{"error":"capacity_full"/);
     assert.equal(s.claim('a1','dot','subject_a',CAP,null,'dot','subject-a-run').claim_id,a1.claim_id,'retry at capacity must stay idempotent');
     const st=s.status();
     assert.equal(st.claimed_outer_count,4,'claimed_outer_count must stay the global total');
@@ -82,7 +82,7 @@ try {
     const b1=s.claim('t_b1','other','subject_b',CAP);s.claim('t_b2','other','subject_b',CAP);
     now+=LEASE-1;
     const before=JSON.stringify(s.db.prepare('SELECT * FROM claims WHERE request_id=?').get('t_a'));
-    assert.throws(()=>s.claim('t_a','other','subject_b',CAP),/^Error: capacity_full$/,'takeover must respect the taker cap');
+    assert.throws(()=>s.claim('t_a','other','subject_b',CAP),/^Error: \{"error":"capacity_full"/,'takeover must respect the taker cap');
     assert.equal(JSON.stringify(s.db.prepare('SELECT * FROM claims WHERE request_id=?').get('t_a')),before,'refused takeover changed the claim');
     s.finish('t_b1',b1.claim_id,'completed','done','done','subject_b');
     const taken=s.claim('t_a','other','subject_b',CAP);

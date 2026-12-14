@@ -336,7 +336,8 @@ test('Codex CLI offers native Tasks only on a request that negotiates them', asy
 test('with no profile, the client name a peer reports selects nothing', async () => {
   const meta = { _meta: modern(TASKS, 'cursor-vscode') };
   assert.ok(names(await frame(undefined, 'tools/list', meta)).includes('dalan_delegate'));
-  assert.ok(names(await frame(null, 'tools/list', { _meta: modern({}, 'opencode') })).includes('dalan_delegate'));
+  // The name selects nothing either way: a client that did not declare Tasks is not offered dalan_delegate.
+  assert.ok(!names(await frame(null, 'tools/list', { _meta: modern({}, 'opencode') })).includes('dalan_delegate'));
 });
 
 test('dalan mcp --client starts each profile and refuses an unknown one without writing to the wire', () => {

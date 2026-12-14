@@ -1,4 +1,4 @@
-import {requesterWaitDefaultSec as WAIT_DEFAULT,requesterWaitMaxSec as WAIT_MAX,requesterWaitSeconds,requesterWaitChildMs,requesterWaitExitCodes} from './requester-wait-budget.mjs';
+import {requesterWaitDefaultSec as WAIT_DEFAULT,requesterWaitMaxSec as WAIT_MAX,requesterWaitSeconds,requesterWaitMaxFor,requesterWaitChildMs,requesterWaitExitCodes} from './requester-wait-budget.mjs';
 import {PassThrough, Writable} from 'node:stream';
 import {StdioServerTransport} from '@modelcontextprotocol/server/stdio';
 import {sdkDiscovery} from './mcp-sdk-discovery.mjs';
@@ -872,6 +872,16 @@ const rpcError = (id, code, message, data) => ({ jsonrpc: '2.0', id, error: { co
 const taskMethods = new Set(['tasks/get', 'tasks/update', 'tasks/cancel']);
 
 // One JSON-RPC message in, zero or one frame out.
+// The tool list for one client. A client with a known tool timeout shorter than the wait maximum gets a dalan_wait
+// whose maximum, schema and description say so; the call path lowers a longer request to the same cap.
+function toolsFor(profile) {
+  const cap=requesterWaitMaxFor(profile);
+  if(cap>=WAIT_MAX) return TOOLS;
+  return TOOLS.map(tool=>tool.name!=='dalan_wait'?tool:{...tool,
+    description:tool.description.replace(`maximum ${WAIT_MAX}`,`maximum ${cap} on this client, which stops a tool call after ${profile.toolTimeoutSec} s`),
+    inputSchema:{...tool.inputSchema,properties:{...tool.inputSchema.properties,
+      timeout_seconds:{...tool.inputSchema.properties.timeout_seconds,maximum:cap,description:`Seconds to wait; values above ${cap} are lowered to ${cap} because this client stops a tool call after ${profile.toolTimeoutSec} s.`}}}});
+}
 export async function handleFrame(message, {requesterWork=localRequesterWork,signal,clientProfile}={}) {
   const candidateId = message?.id;
   if (candidateId !== undefined && candidateId !== null && typeof candidateId !== 'string' &&
@@ -896,8 +906,8 @@ export async function handleFrame(message, {requesterWork=localRequesterWork,sig
   }
   const ok = result => ({ jsonrpc: '2.0', id, result: modern
     ? { resultType: 'complete', ...result, _meta: { 'io.modelcontextprotocol/serverInfo': SERVER_INFO } } : result });
-  // 'off' hides native Tasks for the whole session; 'negotiated' offers them only on a request that declares the extension.
-  const tasksMode = clientProfile?.tasks ?? 'always';
+  // 'off' hides native Tasks for the whole session; 'negotiated' (the default, also for a client with no profile) offers them only on a request that declares the extension.
+  const tasksMode = clientProfile?.tasks ?? 'negotiated';
   const offersTasks = tasksMode !== 'off';
   const instructions = clientProfile?.instructions ? `${INSTRUCTIONS} ${clientProfile.instructions}` : INSTRUCTIONS;
   const hasTasks = offersTasks && modern && isRecord(capabilities.extensions) && Object.hasOwn(capabilities.extensions, TASKS_EXTENSION)
@@ -920,7 +930,7 @@ export async function handleFrame(message, {requesterWork=localRequesterWork,sig
       case 'initialize': return ok({ protocolVersion: PROTOCOL_VERSIONS.includes(params?.protocolVersion) ? params.protocolVersion : PROTOCOL_VERSIONS[0],
         capabilities: { tools: {} }, serverInfo: SERVER_INFO, instructions });
       case 'ping': return ok({});
-      case 'tools/list': return ok(modern ? {tools:[...TOOLS,...workTools,...(advertiseTasks?[delegateTool]:[])],ttlMs:0,cacheScope:'private'} : {tools:[...TOOLS,...workTools]});
+      case 'tools/list': return ok(modern ? {tools:[...toolsFor(clientProfile),...workTools,...(advertiseTasks?[delegateTool]:[])],ttlMs:0,cacheScope:'private'} : {tools:[...toolsFor(clientProfile),...workTools]});
       case 'tools/call': {
         if (typeof params?.name !== 'string') return rpcError(id, -32602, 'tools/call requires a tool name');
         if (params.name === delegateTool.name) {
@@ -934,7 +944,9 @@ export async function handleFrame(message, {requesterWork=localRequesterWork,sig
           }
           return ok(await invokeTool(workTool,params.arguments,args=>requesterWork(workTool.name,args)));
         }
-        const result = await callTool(params.name, params.arguments,{signal});
+        const waitCap=params.name==='dalan_wait'&&isRecord(params.arguments)&&Number.isInteger(params.arguments.timeout_seconds)?requesterWaitMaxFor(clientProfile):WAIT_MAX;
+        const callArgs=waitCap<params.arguments?.timeout_seconds?{...params.arguments,timeout_seconds:waitCap}:params.arguments;
+        const result = await callTool(params.name, callArgs,{signal});
         return result ? ok(result) : rpcError(id, -32602, `unknown tool "${params.name}"`);
       }
       default: return rpcError(id, -32601, `method not found: ${method}`);

@@ -9,6 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { workGrantProblem } from './publication-authority.mjs';
+import { adviceFor } from './requester-advice.mjs';
 import { writableScope } from './workspace.mjs';
 import { selectUploadedPatch } from './uploaded-apply-patch.mjs';
 
@@ -226,7 +227,7 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
           }
           const currentDecision=materializeDecision(readMaterializeGrant(grantFile),repo,id,current.publication_authority);
           if(!currentDecision.push && !(currentDecision.needs_approval && approve)) {
-            throw publicationError('authority','materialize authority changed before publication ('+currentDecision.reason+'); '+after);
+            throw publicationError('authority','materialize authority changed before publication ('+currentDecision.reason+(currentDecision.reason==='relationship_ended'?': '+adviceFor('relationship_ended').fix:'')+'); '+after);
           }
         }}));
     }

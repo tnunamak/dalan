@@ -1,4 +1,5 @@
 import { readEnv } from './env.mjs';
+import { refusalText } from './requester-advice.mjs';
 import { isSensitiveRepoPath, sensitivePolicyPaths } from './submission-policy.mjs';
 import { assignmentNamedCheck, isNamedCheck, ownerCheck } from './projects.mjs';
 import { parseHostBudget } from './host-budget.mjs';
@@ -22,7 +23,7 @@ export function hostCheckAuthorization(repo, checkId, expectedSpec = null, assig
   try { parseHostBudget(spec.host_budget); } catch { return { refusal: 'host_budget_missing: declare a valid host_budget in owner configuration' }; }
   if (named) {
     const policy=sensitivePolicyPaths();
-    if (policy.error) return { refusal: 'sensitive_policy_unavailable: restore a valid mode-0600 submission policy before running host checks' };
+    if (policy.error) return { refusal: refusalText('sensitive_policy_unavailable','The owner\'s sensitive-path policy is unavailable, so host checks cannot run.') };
     spec=assignmentNamedCheck(assignment,checkId,spec);
     if (!spec || isSensitiveRepoPath(spec.test_paths[0],policy.paths) ||
         assignment.scope_excluded?.some(entry=>entry.path===spec.test_paths[0]))
@@ -50,13 +51,13 @@ export function hostCheckRefusal(assignment={}, repo=null, checkId=null, expecte
   if(assignment.paged_read_scope===true||narrowScope(assignment)||(assignment.filtered_host_read===true&&!isFilteredHostRead(assignment))||(assignment.scope_excluded?.length&&!excludedPathsAbsent)) {
     return 'scope_paths_read_isolation_unavailable: this executor exposes the whole checkout; a check needs an owner-approved repository-wide read grant';
   }
+  if(process.platform!=='linux') return `resource_limits_unavailable: host checks need Linux (this is ${process.platform}); they are not supported on this platform`;
   if(readEnv('DALAN_HOST_CHECKS')!=='1') return RESOURCE_LIMITS_UNAVAILABLE;
-  if(sensitivePolicyPaths().error) return 'sensitive_policy_unavailable: restore a valid mode-0600 submission policy before running host checks';
+  if(sensitivePolicyPaths().error) return refusalText('sensitive_policy_unavailable','The owner\'s sensitive-path policy is unavailable, so host checks cannot run.');
   if(repo!==null&&checkId!==null) {
     const authorization=hostCheckAuthorization(repo,checkId,expectedSpec,assignment);
     if(authorization.refusal) return authorization.refusal;
   }
-  if(process.platform!=='linux') return `resource_limits_unavailable: no enforced host budget backend on ${process.platform}`;
   if(!fs.existsSync('/usr/bin/systemd-run')||!fs.existsSync('/usr/bin/python3')||!fs.existsSync('/sys/fs/cgroup/cgroup.controllers')) return 'resource_limits_unavailable: Python 3.12+, systemd user services and unified cgroups are required';
   return null;
 }

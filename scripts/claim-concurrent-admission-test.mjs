@@ -42,7 +42,7 @@ if (process.argv[2] === '--contender') {
     for (const child of children) child.send('claim');
     const outcomes = (await Promise.all(results)).map(([message, exit]) => { assert.equal(exit[0], 0); return message[0]; });
     assert.equal(outcomes.filter(result => result.ok).length, 1, 'only one process may acquire the last worker lane');
-    assert.deepEqual(outcomes.filter(result => !result.ok).map(result => result.error), ['capacity_full']);
+    assert.deepEqual(outcomes.filter(result => !result.ok).map(result => JSON.parse(result.error).error), ['capacity_full']);
     assert.equal(store.activeClaims('unrelated-subject', 'dot').length, 1, 'worker lanes count across subjects and DB handles');
     assert.equal(store.db.prepare("SELECT count(*) n FROM lifecycle_events WHERE type='claimed'").get().n, 1, 'loser committed no claim event');
     assert.equal(store.db.prepare("SELECT count(*) n FROM assignments WHERE status='queued' AND target_worker='dot'").get().n, 1);

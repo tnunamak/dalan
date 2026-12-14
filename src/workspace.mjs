@@ -8,6 +8,7 @@ import { spawnSync, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { checkOutcome, withCheckBusy } from './lifecycle.mjs';
 import { CHECK_RESPONSE_MS, checkResponse } from './check-response.mjs';
+import { refusalText } from './requester-advice.mjs';
 import { secretContent, isSensitiveRepoPath, matchesCredentialPathTerm, withheldRepoPath, isSourceExemptionPath, sensitivePolicyPaths } from './submission-policy.mjs';
 import { argvTestFiles, assignmentInput, assignmentNamedCheck, isNamedCheck, prepareGithubRepo, detectCheck, detectCheckWithOrigin, availableChecks, workspaceCheck, mirrorPath, withCheckMetadata, checkSpecsAt, checkSummary, selectCheckTestFiles, isCheckTestPath } from './projects.mjs';
 import { hostBackend, hostReadiness, capabilityNotAvailable, TRUST, withEvidence } from './execution.mjs';
@@ -198,7 +199,7 @@ function scopeOf(assignment) {
       for(let i=file.indexOf('/');i>=0;i=file.indexOf('/',i+1)) dirs.add(file.slice(0,i));
     }
     const sensitive=sensitivePolicyPaths();
-    if(sensitive.error) throw new Error('sensitive_policy_unavailable');
+    if(sensitive.error) throw new Error(refusalText('sensitive_policy_unavailable'));
     // Apply the current owner policy with the same canonical ancestor fence as
     // persisted omissions. Exact file grants must not bypass a policy rotation.
     for(const denied of sensitive.paths) excluded.add(canonicalPath(denied));
@@ -208,7 +209,7 @@ function scopeOf(assignment) {
   const outputs=outputsOf(assignment);
   const denyTerms=assignment.deny_path_terms;
   const sensitive=(assignment.execution_scope==='implementation'||isFilteredHostRead(assignment))&&(excluded.size||denyTerms)?sensitivePolicyPaths():null;
-  if(sensitive?.error) throw new Error('sensitive_policy_unavailable');
+  if(sensitive?.error) throw new Error(refusalText('sensitive_policy_unavailable'));
   return paths||excluded.size||outputs.size||denyTerms?{paths,excluded,outputs,sensitive,denyTerms}:null;
 }
 // output_paths: new files the job may create. They are readable and writable once they exist, and are the only writable
@@ -681,7 +682,7 @@ export function pinnedScopedSource(mirror,assignment,maxBytes=SCOPED_SOURCE_MAX_
     throw new Error('validated pinned source scope required');
   const scope=scopeOf({...assignment,output_paths:[]});
   const policy=sensitivePolicyPaths();
-  if(policy.error) throw new Error('sensitive_policy_unavailable');
+  if(policy.error) throw new Error(refusalText('sensitive_policy_unavailable'));
   const env={...gitEnv(),GIT_NO_REPLACE_OBJECTS:'1',GIT_NO_LAZY_FETCH:'1',GIT_OPTIONAL_LOCKS:'0',GIT_LITERAL_PATHSPECS:'1'};
   const readGit=(args,maxBuffer,input)=>spawnSync('git',['-C',mirror,...args],{env,timeout:3000,maxBuffer,input});
   const anchor=readGit(['cat-file','-t',pin],1024);

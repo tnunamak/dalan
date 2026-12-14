@@ -95,7 +95,7 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   await sub();
   const schemas=(await rpc(secret,'tools/list')).result.tools;
   const futureArgs={list_files:{request_id:'req_example',claim_id:'claim_example'},read_file:{request_id:'req_example',claim_id:'claim_example',path:'README.md'},apply_patch:{request_id:'req_example',claim_id:'claim_example',patch:'patch'},run_check:{request_id:'req_example',claim_id:'claim_example',check_id:'check'},workspace_result:{request_id:'req_example',claim_id:'claim_example'},artifact_chunk:{request_id:'req_example',claim_id:'claim_example',artifact_id:'art_example',offset:0,data_base64:'YQ=='}};
-  for(const [name,args] of Object.entries(futureArgs)) {const x=schemas.find(t=>t.name===name);assert(x?.inputSchema.additionalProperties===false,`schema ${name}`);assert((await tool(secret,name,args)).error==='capability_not_enabled',`disabled ${name} wrong result`);}
+  for(const [name,args] of Object.entries(futureArgs)) {const x=schemas.find(t=>t.name===name);assert(x?.inputSchema.additionalProperties===false,`schema ${name}`);assert(String((await tool(secret,name,args)).error).startsWith('capability_not_enabled:'),`disabled ${name} wrong result`);}
   log('Stage 4 schemas published and disabled');
 
   const id=`req_${randomUUID()}`;
