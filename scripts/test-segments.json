@@ -673,5 +673,6 @@
   "node scripts/requester-allowance-visibility-test.mjs",
   "node --test scripts/w2-attention-ledger-test.mjs",
   "node --test scripts/work-use-receipt-test.mjs",
-  "node scripts/scope-confirmation-test.mjs"
+  "node scripts/scope-confirmation-test.mjs",
+  "node --test scripts/w2-effects-rows-test.mjs"
 ]

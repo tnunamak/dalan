@@ -120,6 +120,15 @@ export function createW2Effects({db,clock,rootOf,readyOf,gates=w2Gates}) {
       throw new Error('w2_reserve_invalid_input');
     const now=clock(), binding=bindingFor(owner,kind,route);
     // 1. the uniqueness root has one row; same generation and digest is a replay (counted once), anything else is a conflict.
+    // v3:452: an occurrence that has an effect row stays on its binding. A reserve through any other binding or route (a missing or
+    // disabled one included) is refused, never started elsewhere. There is no reroute command: if one is ever built it must be an
+    // owner command that needs a recorded rejected_before_accept on the old effect. One kept exception: an alert whose last effect
+    // is a definite non-send (rejected_before_accept) may go to the owner's newly selected alert route, as owner attention's
+    // upgrade path already does. A continuation never switches.
+    const written=db.prepare('SELECT binding_id,state FROM w2_effects WHERE owner_ref=? AND request_id=? AND event_id=? AND action_kind=? ORDER BY revision DESC LIMIT 1')
+      .get(owner,requestId,eventId,kind);
+    if(written&&written.binding_id!==binding?.binding_id&&!(kind==='attention'&&written.state==='rejected_before_accept'))
+      return {state:'refused',reason:'occurrence_route_switch_refused',replayed:false};
     const existing=db.prepare('SELECT * FROM w2_effects WHERE owner_ref=? AND request_id=? AND revision=? AND event_id=? AND action_kind=?')
       .get(owner,requestId,revision,eventId,kind);
     if(existing) {
