@@ -5,6 +5,8 @@ export const ownerOperations=Object.freeze({
   '/owner/v1/job/wait':{method:'GET',legacy:'/wait'},
   '/owner/v1/job/submit':{method:'POST',legacy:'/submit'},
   '/owner/v1/job/preview':{method:'POST',legacy:'/submit-preview'},
+  '/owner/v1/job/submit-w2':{method:'POST',legacy:'/submit',w2Consent:true},
+  '/owner/v1/job/preview-w2':{method:'POST',legacy:'/submit-preview',w2Consent:true},
   '/owner/v1/job/withdraw':{method:'POST',legacy:'/cancel-if-queued'},
 });
 const versioned=new WeakSet();
