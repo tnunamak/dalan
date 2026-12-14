@@ -581,6 +581,36 @@ test('PausedBatchDoesNotPrepareLaterFreshSlotsButReplaysHeldReceipt',async t=>{
   assert.equal(fresh.claims[0].request_id,ids[1]);
 });
 
+test('BatchDisclosureRechecksEarlierLeaseAfterLaterReadback',async t=>{
+  const ids=['disclosure_earlier_lease','disclosure_later_lease'];
+  const {store,advance}=fixture(t,ids);
+  const batch={...options,acquisitionId:'fixture-disclosure-lease'};
+  const grant=take(store,batch);
+  const initial=await store.claimBatch(batch,(id,key,mode)=>{
+    if(id===ids[1])advance(30_000);
+    return grant(id,key,mode);
+  });
+  assert.deepEqual(initial.claims.map(row=>row.request_id),ids);
+  const earlier=store.get(ids[0]).claim, later=store.get(ids[1]).claim;
+  assert.ok(Date.parse(earlier.lease_expires_at)<Date.parse(later.lease_expires_at));
+
+  const inspected=[];
+  const replay=await store.claimBatch(batch,async(id,key,mode)=>{
+    assert.equal(mode,'retry');
+    inspected.push(id);
+    const current=grant(id,key,mode);
+    if(id===ids[1])advance(31_000);
+    return current;
+  });
+  assert.deepEqual(inspected,ids,'both exact attempts were live when their own readback began');
+  assert.deepEqual(replay.claims.map(row=>row.request_id),[ids[1]],'only the still-live attempt may be disclosed');
+  assert.deepEqual(replay.acquisition_receipt,initial.acquisition_receipt,'an expired disclosure does not rewrite grant history');
+  assert.equal(replay.claims[0].claim_id,later.claim_id);
+  const current=store.get(ids[0]).claim;
+  assert.equal(current.claim_id,earlier.claim_id,'a withheld reply does not release or replace the original claim');
+  assert.equal(current.lease_expires_at,earlier.lease_expires_at,'replay must not renew the earlier lease');
+});
+
 test('OwnerWithdrawalFencesOneBatchSlotWithoutBlockingUnrelatedWork',async t=>{
   for(const withinPreparation of [false,true]) await t.test(withinPreparation?'after preparation starts':'before preparation starts',async t=>{
     const ids=['prepare_withdraw_first','prepare_withdraw_target','prepare_withdraw_peer'];

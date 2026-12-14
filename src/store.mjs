@@ -4109,18 +4109,36 @@ export class Store {
     }
 
     const settled=this.sealBatchPlan(key);
-    const claims=[];
-    for(const [slot,id] of plan.ids.entries()) {
-      if(settled.settlement&&settled.settlement.slots[slot].status!=='granted') continue;
+    const candidates=[];
+    const currentHeld=(id,slot)=>{
+      const recorded=settled.settlement?.slots[slot];
+      if(settled.settlement&&recorded?.status!=='granted')return null;
       const held=this.db.prepare("SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE c.request_id=? AND a.status='claimed' AND a.cancelled_at IS NULL").get(id);
-      if(held?.worker!==worker||!this.isExactClaimRetry(held,claimant,subject,perJob(id,slot))) continue;
+      if(held?.worker!==worker||!this.isExactClaimRetry(held,claimant,subject,perJob(id,slot)))return null;
+      if(recorded&&(recorded.claim_id!==held.claim_id||recorded.epoch!==held.epoch))return null;
+      this.assertRetryConnection(id,held,worker,connectionId);
+      this.assertAttachmentRecipientQualified(id);
+      return held;
+    };
+    for(const [slot,id] of plan.ids.entries()) {
       try {
-        this.assertRetryConnection(id,held,worker,connectionId);
+        const held=currentHeld(id,slot);
+        if(!held)continue;
         const reply=firstReplies.get(id)??await grant(id,perJob(id,slot),'retry');
-        if(reply?.claim_id===held.claim_id&&!reply.error) claims.push(reply);
+        if(reply?.claim_id===held.claim_id&&!reply.error)candidates.push({slot,id,reply,epoch:held.epoch});
       } catch { /* Current holder authority can change while the receipt remains sealed. */ }
     }
-    this.assertLiveConnection(acquisitionId,worker,connectionId);
+    // A later reply can have awaited preflight or readback after an earlier one was collected.
+    // Use one bounded local snapshot before disclosure; historical slots are not current authority.
+    const claims=this.transaction(()=>{
+      this.assertLiveConnection(acquisitionId,worker,connectionId);
+      return candidates.flatMap(({slot,id,reply,epoch})=>{
+        try {
+          const held=currentHeld(id,slot);
+          return held?.claim_id===reply.claim_id&&held.epoch===epoch?[reply]:[];
+        } catch { return []; }
+      });
+    });
     if(!settled.settlement&&!claims.length) throw new Error('acquisition_id was already used for a batch whose claims have all ended; call claim again with a fresh acquisition_id');
     return {claims,retry,...(settled.settlement?{acquisition_receipt:{
       acquisition_id:acquisitionId,slots:settled.settlement.slots
