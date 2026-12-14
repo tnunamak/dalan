@@ -22,8 +22,15 @@ test('NFS, SMB, CIFS and FUSE magic are refused', () => {
     assert.ok(UNSUPPORTED_FS_MAGIC.has(magic));
   }
 });
+test('only known local filesystems are supported; tmpfs, overlayfs and any unlisted magic are unknown, not refused', () => {
+  for (const magic of [0x01021994, 0x794c7630, 0x1234abcd]) {
+    const o = observeHomeStorage('/srv/dalan', { platform: 'linux', statfs: statfsOf(magic), exists: none });
+    assert.deepEqual([o.supported, o.fstype], ['unknown', 'unknown'], magic.toString(16));
+    assert.equal(homeStorageRefusal(o), null);
+  }
+});
 test('local Linux filesystems are supported', () => {
-  for (const magic of [0xef53, 0x01021994, 0x9123683e, 0x58465342, 0x2fc12fc1, 0x794c7630]) {
+  for (const magic of [0xef53, 0x9123683e, 0x58465342, 0x2fc12fc1, 0xf2f52010, 0xca451a4e, 0x3153464a, 0x52654973]) {
     const o = observeHomeStorage('/srv/dalan', { platform: 'linux', statfs: statfsOf(magic), exists: none });
     assert.deepEqual([o.supported, o.fstype, o.sync_markers], [true, 'local', []], magic.toString(16));
     assert.equal(homeStorageRefusal(o), null);
