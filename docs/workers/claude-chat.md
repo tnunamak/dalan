@@ -1,18 +1,40 @@
-# Claude chat worker profile
+# Claude as a worker
 
-## What it is
+A Claude chat on claude.ai, or in the Claude desktop and mobile apps, can claim Dalan jobs through a custom connector. It needs a Claude plan that allows custom connectors and a bridge with a public HTTPS address.
+
+## Connect
+
+1. On the bridge computer: `dalan connect start --worker claude`.
+2. In Claude, open Customize, then Connectors, then add a custom connector with the full private connector URL. Claude registers itself and opens the Dalan sign-in page. Its callback is `https://claude.ai/api/mcp/auth_callback`.
+3. On the bridge computer, compare the code with `dalan connect pending`, then `dalan connect approve CODE --worker claude`.
+4. Submit a job with `--worker claude`. In a chat with the connector turned on, ask Claude to claim and finish that request ID.
+
+Exact steps, including plans managed by an organization: [Claude worker onboarding](../claude-worker-onboarding.md).
+
+## What to expect
+
+- A Claude chat acts only while you message it. It does not poll in the background, so queued work waits until you open a chat.
+- Claude ends a single tool call after about 240 seconds.
+- Usage counts against the Claude plan of the account that owns the chat.
+- Claude Code is a different worker type; see [self-hosted workers](self-hosted.md).
+
+## Field notes from one bridge
+
+The rest of this page records how this worker behaved on one long-running bridge, for operators sizing work. Your numbers will differ.
+
+### What it is
 A claude.ai chat connected to the bridge as a remote MCP custom connector (see [Claude worker onboarding](../claude-worker-onboarding.md)). It works only while a person keeps a chat open and asks it to take work. Example profiles on one bridge: `duet-default`, `duet-dondo`.
-## How a run starts
+### How a run starts
 A person opens the chat and asks it to call `list_pending` and `claim`. Push delivery and scheduled wake are not available, so the bridge cannot start it. Queued work for this worker waits until someone opens a chat.
-## Measured limits
+### Measured limits
 Measured on one bridge over the 7 days to 2026-12-08, from lifecycle events.
 - One job at a time (`finish_handoff.max_jobs` 1).
 - 14 jobs claimed across both profiles, all completed; no lease expiries.
 - Pickup from queued to first claim: p50 6 to 90 min, depending on when a chat was opened; 11% to 20% within the 180 s pickup budget.
 - claude.ai ends a held tool call after about 240 s.
 - The chat uses the account holder's Claude plan quota. Route work here only when the owner asks for it.
-## Who can change it
+### Who can change it
 The account holder controls the claude.ai connector and when a chat is open; the bridge operator manages the Dalan profile, grants and limits.
-## How to check
+### How to check
 `dalan status --json` shows `last_worker_call_at` for the profile; a stale value means no chat is open. Do not count on this worker for unattended work.
 Source: [Claude worker onboarding](../claude-worker-onboarding.md), [pull workers](../pull-workers.md).
