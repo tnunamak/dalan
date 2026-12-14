@@ -208,8 +208,83 @@ function evidence(candidate, selection, bound) {
   };
 }
 
+const PUBLICATION_REF_KEYS = [
+  'owner_id', 'forge_id', 'head_namespace_id', 'head_repo_id', 'base_namespace_id', 'base_repo_id',
+  'base_ref', 'original_base_oid', 'work_id', 'generation', 'candidate_commit_oid',
+];
+const PUBLICATION_BINDING_KEYS = [...PUBLICATION_REF_KEYS, 'object_format', 'operation', 'base_advance', 'policy_revision'];
+const PUBLICATION_ADVANCE_POLICIES = ['allow_same_ref', 'archive_only', 'refuse'];
+const validPublicationId = value => typeof value === 'string' && value.length <= 128 && /^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(value)
+  && !/[\s\u0000-\u001f\u007f]/.test(value);
+const validPublicationOid = value => typeof value === 'string' && value.length === 40 && /^[a-f0-9]{40}$/.test(value);
+
+// This additive preview consumes already supplied, read-only observations. They
+// attest to nothing here: neither a bound proposal nor a plausible observation
+// is a publication grant, and no branch or draft is created. A later checked
+// stage can pass ref_identity to the independent pure encoder.
+function publicationBindingPreview(data) {
+  shape(data, ['kind'], ['selection', 'observations', 'previous_binding', 'presentation'], 'input');
+  const selected = data.selection;
+  if (selected !== undefined) shape(selected, [], PUBLICATION_BINDING_KEYS, 'selection');
+  const operation = ['branch', 'draft'].includes(selected?.operation) ? selected.operation : null;
+  const common = {
+    mode: 'dry-run', authorized_to_publish: false, execution: 'not-executed', receipt_kind: 'plan-only',
+    requested_operation: operation, suggested_base_advance: operation === 'draft' ? 'allow_same_ref' : null,
+  };
+  const unavailable = code => frozen({ ...common, status: 'patch-only-proposal', code, binding: null });
+  if (!selected || operation === null) return unavailable('publication_binding_unavailable');
+  if (selected.forge_id !== 'github.com') return unavailable('forge_unsupported');
+  if (selected.object_format !== 'sha1') return unavailable('object_format_unsupported');
+  for (const k of ['owner_id', 'head_namespace_id', 'head_repo_id', 'base_namespace_id', 'base_repo_id', 'work_id', 'policy_revision']) {
+    if (!validPublicationId(selected[k])) return unavailable('publication_binding_unavailable');
+  }
+  if (!validPublicationOid(selected.original_base_oid) || !validPublicationOid(selected.candidate_commit_oid)
+      || !Number.isSafeInteger(selected.generation) || selected.generation < 1) return unavailable('publication_binding_unavailable');
+  try { baseRef(selected.base_ref, 'selection.base_ref'); } catch { return unavailable('publication_binding_unavailable'); }
+  if (data.previous_binding !== undefined && canonical(data.previous_binding) !== canonical(selected)) return unavailable('binding_changed');
+  if (!PUBLICATION_ADVANCE_POLICIES.includes(selected.base_advance)) return unavailable('base_advance_selection_required');
+  if (!data.observations) return unavailable('publication_binding_unavailable');
+
+  const observed = shape(data.observations, [], [
+    'base', 'head', 'policy_revision', 'candidate_objects_available', 'head_write_grant',
+    'fork_relationship_approved', 'draft_route_qualified',
+  ], 'observations');
+  if (!observed.base || !observed.head) return unavailable('publication_binding_unavailable');
+  const base = shape(observed.base, [], ['namespace_id', 'repo_id', 'ref', 'oid', 'continuity'], 'observations.base');
+  const head = shape(observed.head, [], ['namespace_id', 'repo_id'], 'observations.head');
+  if (base.namespace_id !== selected.base_namespace_id || base.repo_id !== selected.base_repo_id
+      || base.ref !== selected.base_ref) return unavailable('base_identity_changed');
+  if (head.namespace_id !== selected.head_namespace_id || head.repo_id !== selected.head_repo_id) {
+    return unavailable('head_identity_changed');
+  }
+  if (observed.policy_revision !== selected.policy_revision) return unavailable('publication_policy_changed');
+  if (observed.candidate_objects_available !== true) return unavailable('candidate_objects_unavailable');
+  if (observed.head_write_grant !== true) return unavailable('head_write_grant_unverified');
+  const fork = selected.head_repo_id !== selected.base_repo_id || selected.head_namespace_id !== selected.base_namespace_id;
+  if (fork && observed.fork_relationship_approved !== true) return unavailable('fork_relationship_unverified');
+  if (operation === 'draft' && observed.draft_route_qualified !== true) return unavailable('draft_route_unqualified');
+
+  if (!validPublicationOid(base.oid)) return unavailable('base_continuity_unverified');
+  let disposition = 'exact_base';
+  if (base.oid === selected.original_base_oid) {
+    if (base.continuity !== 'same') return unavailable('base_continuity_unverified');
+  } else {
+    if (base.continuity !== 'descendant') return unavailable('base_continuity_unverified');
+    if (selected.base_advance === 'refuse') return unavailable('base_advanced_refused');
+    if (selected.base_advance === 'archive_only') {
+      if (operation === 'draft') return unavailable('draft_requires_current_base');
+      disposition = 'archive_only';
+    } else disposition = 'same_ref_advanced';
+  }
+  return frozen({
+    ...common, status: 'bound-preview', disposition, binding: selected, observed_base_oid: base.oid,
+    ref_identity: PUBLICATION_REF_KEYS.map(key => selected[key]),
+  });
+}
+
 export function createPublicationPlan(input) {
   const data = jsonData(input);
+  if (data?.kind === 'publication-binding/v1') return publicationBindingPreview(data);
   shape(data, ['selection', 'candidate', 'presentation'], [], 'input');
   shape(data.selection, ['binding'], ['required_checks', 'verified_receipts'], 'selection');
   shape(data.candidate, ['binding'], ['checks', 'artifact_sealed', 'observations'], 'candidate');
