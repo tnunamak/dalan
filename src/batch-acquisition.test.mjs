@@ -532,3 +532,68 @@ test('OrdinaryBatchReportsAWorkerCapCollisionAtCommit',async t=>{
   assert.deepEqual(result.acquisition_receipt.slots,[noGrant(0,'capacity_unavailable',candidate)]);
   assert.equal(store.get(candidate).status,'queued');
 });
+
+test('RevokedBatchConnectionDoesNotOpenAnotherPreparation',async t=>{
+  const ids=['prepare_authority_first','prepare_authority_later'],connection='fixture-connection';
+  let live=true;
+  const store=new Store(':memory:',{now:()=>start,connectionIsLive:id=>live&&id===connection,
+    destinationProfile:()=>LEGACY_PROFILE});
+  t.after(()=>store.db.close());
+  for(const request_id of ids) store.submit({
+    schema_version:1,request_id,brief:'Ordinary authority fixture.',inputs:[],
+    expected_output:'Result',execution_scope:'read-only',
+  },{mode:'none'},null,'owner');
+  const prepared=[],batch={...options,connectionId:connection,acquisitionId:'prepare-authority'};
+  const grant=take(store,batch);
+  let issued;
+  await assert.rejects(store.claimBatch(batch,(id,key,mode)=>{
+    prepared.push(id);
+    const reply=grant(id,key,mode);
+    if(id===ids[0]){issued=reply;live=false;}
+    return reply;
+  }),/claimant connection is not live/);
+  assert.deepEqual(prepared,[ids[0]],'do not prepare another slot under revoked authority');
+  assert.equal(store.get(ids[1]).status,'queued');
+  live=true;
+  const replay=await store.claimBatch(batch,grant);
+  assert.deepEqual(replay.claims.map(g=>g.claim_id),[issued.claim_id]);
+  assert.deepEqual(replay.acquisition_receipt.slots[1],noGrant(1,'interrupted',ids[1]));
+});
+
+test('PausedBatchDoesNotPrepareLaterFreshSlotsButReplaysHeldReceipt',async t=>{
+  const ids=['prepare_pause_first','prepare_pause_later'];
+  const {store,grant}=freshPrepFixture(t,ids);
+  const batch={...options,acquisitionId:'prepare-owner-pause'},prepared=[];
+  const reply=await store.claimBatch(batch,(id,key,mode,cap)=>{
+    prepared.push(id);
+    const result=grant(id,key,mode,cap);
+    if(id===ids[0])store.setPause('fixture operator pause');
+    return result;
+  });
+  assert.deepEqual(prepared,[ids[0]],'operator pause must precede later new preparation');
+  assert.equal(reply.claims[0].request_id,ids[0]);
+  assert.deepEqual(reply.acquisition_receipt.slots[1],noGrant(1,'admission_paused',ids[1]));
+  const replay=await store.claimBatch(batch,grant);
+  assert.deepEqual(replay.acquisition_receipt,reply.acquisition_receipt);
+  assert.equal(replay.claims[0].claim_id,reply.claims[0].claim_id);
+  store.setPause(null);
+  const fresh=await store.claimBatch({...batch,next:1,acquisitionId:'prepare-unpaused'},grant);
+  assert.equal(fresh.claims[0].request_id,ids[1]);
+});
+
+test('OwnerWithdrawalFencesOneBatchSlotWithoutBlockingUnrelatedWork',async t=>{
+  for(const withinPreparation of [false,true]) await t.test(withinPreparation?'after preparation starts':'before preparation starts',async t=>{
+    const ids=['prepare_withdraw_first','prepare_withdraw_target','prepare_withdraw_peer'];
+    const {store,grant}=freshPrepFixture(t,ids);
+    const prepared=[],batch={...options,next:3,available:3,acquisitionId:'prepare-withdrawal'};
+    const reply=await store.claimBatch(batch,(id,key,mode,cap)=>{
+      prepared.push(id);
+      if(id===(withinPreparation?ids[1]:ids[0]))store.armFacadeWithdrawal(ids[1],'fixture-owner-withdrawal');
+      return grant(id,key,mode,cap);
+    });
+    assert.deepEqual(reply.claims.map(g=>g.request_id),[ids[0],ids[2]]);
+    assert.deepEqual(prepared,withinPreparation?ids:[ids[0],ids[2]],'a known pending withdrawal must not prepare');
+    assert.deepEqual(reply.acquisition_receipt.slots[1],noGrant(1,'queue_entry_changed',ids[1]));
+    assert.equal(store.get(ids[1]).status,'queued');
+  });
+});

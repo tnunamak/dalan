@@ -4070,9 +4070,12 @@ export class Store {
           for(const [slot,id] of plan.ids.entries()) {
             const livePlan=this.batchPlan(key);
             if(livePlan.settlement.sealed) break;
-            // A preceding slot may have waited in preflight. Do not start
-            // another one once the original run elapsed or local room changed.
-            const preparationRefusal=this.workerRunCapEnded(runCap)?'run_cap_ended':
+            // A preceding slot may have waited in preflight. Check the exact
+            // connection again before starting any fresh preparation. A revoked
+            // caller receives no receipt; finally still seals the issued prefix.
+            this.assertLiveConnection(id,worker,connectionId);
+            const preparationRefusal=this.paused()?'admission_paused':
+              this.workerRunCapEnded(runCap)?'run_cap_ended':
               !this.matchesBatchQueueEntry(livePlan,slot,id)?'queue_entry_changed':
               this.ordinaryUnstartedClaimRoom(subject,worker,id)===0?'unstarted_claim_limit':
               this.workerClaimSlotRefusal(worker,id)?'capacity_unavailable':null;
@@ -4091,6 +4094,7 @@ export class Store {
               if(['unstarted_claim_limit','queue_entry_changed','run_cap_ended'].includes(error?.code))
                 refused.set(slot,error.code);
               if(error?.code==='capacity_full'||error?.message==='capacity_full') refused.set(slot,'capacity_unavailable');
+              if(error?.message===pausedClaimMessage) refused.set(slot,'admission_paused');
             }
             // If a grant committed before the reply failed, preserve the issued prefix.
             // A refusal before commit affects only this slot, not the remaining planned jobs.
@@ -4146,7 +4150,8 @@ export class Store {
       CAST((SELECT max(l.rowid) FROM lifecycle_events l WHERE l.request_id=a.request_id
         AND l.type='queued' AND l.reason IS NOT 'expired_requeued') AS TEXT) queue_event
       FROM assignments a LEFT JOIN claims c USING(request_id)
-      WHERE a.request_id=? AND a.status='queued' AND a.cancelled_at IS NULL`).get(id);
+      WHERE a.request_id=? AND a.status='queued' AND a.cancelled_at IS NULL
+      AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=a.request_id)`).get(id);
     // An epoch and a real queue event distinguish tenures even on the same
     // wall-clock tick. A learned deadline refresh did not leave the queue.
     return entry?[entry.target_worker,entry.preceding_epoch,entry.queue_event]:null;
