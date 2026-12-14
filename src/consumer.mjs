@@ -21,6 +21,11 @@ export const CONSUMER_REQUIRED = 'consumer_required';
 const tail = '[A-Za-z0-9._%-]{1,256}';
 const namePattern = new RegExp(`^(?:session:(?:claude|codex):${tail}|subagent:${tail}|t3:[A-Za-z0-9._:%-]{1,1024}|steward|owner-digest)$`);
 
+// DD5: a read-only answer its named consumer took in is accepted by rule (a decisions row with actor kind policy). That is
+// taking in, not use: every display of a job's decision shows it as this value, and no person-or-agent count includes it.
+export const ACCEPTED_BY_POLICY = 'accepted_by_policy';
+export const shownDecision = row => !row ? null : row.decision === 'accepted' && row.actor_kind === 'policy' ? ACCEPTED_BY_POLICY : row.decision;
+
 export const isConsumerName = value => typeof value === 'string' && namePattern.test(value);
 
 // The names this process can speak as, strongest first: the explicit choice, a T3 thread, DALAN_CONSUMER, the agent session. Never invents one.

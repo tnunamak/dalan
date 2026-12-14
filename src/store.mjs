@@ -59,7 +59,7 @@ import {ownerInboxStream} from './w2-owner-inbox-stream.mjs';
 import {migrateW2OwnerPolicy} from './w2-owner-policy.mjs';
 import {migrateW2Installation} from './w2-installation.mjs';
 import {createW2Effects,migrateW2Effects,recordJobChain,walkChain} from './w2-effects.mjs';
-import {assertSameConsumer} from './consumer.mjs';
+import {assertSameConsumer,shownDecision} from './consumer.mjs';
 import {migrateW2HostReceipt} from './w2-host-receipt.mjs';
 import {migrateConsumption,consumptionOf,recordReceipt,settleConsumedWaitNotices,unreceiptedResults} from './consumption.mjs';
 import {backfillAttentionReceipts} from './owner-attention.mjs';
@@ -2024,12 +2024,12 @@ export class Store {
     const since=iso(this.nowMs()-days*86400000);
     const rows=this.db.prepare(`SELECT a.request_id,a.status,r.outcome,r.created_at reported_at,
       CASE WHEN r.claim_id=c.claim_id AND c.state='active' AND r.late=0 THEN c.claimed_at END claimed_at,
-      EXISTS(SELECT 1 FROM decisions d WHERE d.request_id=a.request_id AND d.decision='accepted' AND d.actor='owner') accepted,
+      EXISTS(SELECT 1 FROM decisions d WHERE d.request_id=a.request_id AND d.decision='accepted' AND d.actor='owner' AND COALESCE(d.actor_kind,'')<>'policy') accepted,
       EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='integrated') integrated,
       EXISTS(SELECT 1 FROM decisions d WHERE d.request_id=a.request_id AND d.decision='applied' AND d.actor='owner') applied,
       (SELECT d.decision FROM decisions d WHERE d.request_id=a.request_id ORDER BY d.id DESC LIMIT 1) latest_decision,
       (SELECT d.actor_kind FROM decisions d WHERE d.request_id=a.request_id ORDER BY d.id DESC LIMIT 1) latest_actor_kind,
-      (SELECT d.actor_kind FROM decisions d WHERE d.request_id=a.request_id AND d.decision='accepted' ORDER BY d.id DESC LIMIT 1) accepted_actor_kind,
+      (SELECT d.actor_kind FROM decisions d WHERE d.request_id=a.request_id AND d.decision='accepted' AND d.actor='owner' AND COALESCE(d.actor_kind,'')<>'policy' ORDER BY d.id DESC LIMIT 1) accepted_actor_kind,
       EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='check_passed' AND (e.claim_id IS NULL OR e.claim_id=c.claim_id)) check_passed,
       EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='check_failed' AND (e.claim_id IS NULL OR e.claim_id=c.claim_id)) check_failed,
       dr.report_id IS NOT NULL has_delegated_result,json_extract(dr.fields,'$.verification.state') verification_state
@@ -6958,7 +6958,7 @@ export class Store {
       target_worker:a.target_worker,brief:String(JSON.parse(a.payload).brief??''),created_at:a.created_at,
       finished_at:report?.created_at??null,outcome:report?.outcome??null,
       consumed:!!one("SELECT 1 FROM lifecycle_events WHERE request_id=? AND type='consumed' LIMIT 1",id),
-      decision:this.latestDecision(id)?.decision??null,
+      decision:shownDecision(this.latestDecision(id)),
       // The finished result reached the owner's T3 thread: a 't3' notification the bridge sent ('delivered' via finishAttempt) or
       // that the transcript check confirmed ('delivered' via reconciled). A sent-but-uncertain, failed or pending one does not count.
       delivered_t3:!!one("SELECT 1 FROM notifications WHERE request_id=? AND kind='t3' AND state='delivered' LIMIT 1",id),

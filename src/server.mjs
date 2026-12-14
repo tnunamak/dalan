@@ -113,7 +113,7 @@ import { adminSocketPathError, adminSocketPath, ensureAdminSocketDir } from './a
 import { recentOwnedJobs } from './recent-requester-jobs.mjs';
 import { createToolRegistry, createT3PostHandler, RegistryError } from './tool-registry.mjs';
 import { SUPPORTED_ASSIGNMENT_VERSIONS, ASSIGNMENT_VERSION_REFUSAL, requireSupportedAssignmentVersion } from './contract-versions.mjs';
-import { admissionConsumer as consumerAtAdmission, admissionAction, assertSameConsumer, ACTION_REQUIRED, CONSUMER_REQUIRED, CONSUMER_CHANGED, isConsumerName } from './consumer.mjs';
+import { admissionConsumer as consumerAtAdmission, admissionAction, assertSameConsumer, ACTION_REQUIRED, CONSUMER_REQUIRED, CONSUMER_CHANGED, isConsumerName, shownDecision } from './consumer.mjs';
 import { w1LegacyAdmissionClosed } from './w1-chooser.mjs';
 // A contract-version-1 submit with no consumer stays admitted as unnamed-legacy until the W1 cutover release, then is refused.
 const admissionConsumer=(sent,version)=>consumerAtAdmission(sent,version,!w1LegacyAdmissionClosed());
@@ -3214,7 +3214,7 @@ const adminServer=http.createServer(async(req,res)=>{
       // A peek is a status read and records nothing, unless the caller says it is taking the result in (an offer recovery or a steward pass).
       const received=url.searchParams.get('peek')!=='1'?(store.recordConsumed(requestId,'get',readers),true)
         :['recover','steward-pass'].includes(receiveVia)&&store.receiveResult(requestId,readers,receiveVia);
-      if(received) { got.consumption=store.consumptionFor(requestId); got.decision=store.latestDecision(requestId); }
+      if(received) { got.consumption=store.consumptionFor(requestId); { const latest=store.latestDecision(requestId); got.decision=latest&&{...latest,decision:shownDecision(latest)}; } }
       if(protocolServices&&store.isProtocolJob(requestId))got.protocol_stop=protocolServices.observation(requestId);
       // The owner needs the current revision to build a keyed, revision-checked command such as `dalan answer`. It is null for a job with no protocol revisions.
       got.protocol_revision=store.isProtocolJob(requestId)?store.protocolRevision(requestId):null;

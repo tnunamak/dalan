@@ -729,5 +729,6 @@
   "node --test scripts/w2-inbox-dispositions-test.mjs",
   "node --test scripts/return-binding-default-test.mjs",
   "node scripts/pairing-plan-binding-test.mjs",
-  "node scripts/human-approval-test.mjs"
+  "node scripts/human-approval-test.mjs",
+  "node --test scripts/dd5-policy-acceptance-test.mjs"
 ]

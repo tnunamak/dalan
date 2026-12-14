@@ -6,6 +6,7 @@ import { canonicalMetaValue, canonicalKindSql } from './objectives.mjs';
 import { parseWhen } from './inbox.mjs';
 import { lifecycleTypes } from './lifecycle.mjs';
 import { deliveryUnknown, startReceipt } from './delivery-unknown.mjs';
+import { ACCEPTED_BY_POLICY } from './consumer.mjs';
 
 export const READ_API_SCHEMA_VERSION = 1;
 export const READ_API_COMMANDS = ['jobs', 'events', 'admission-accuracy'];
@@ -117,7 +118,7 @@ export function readPage(file, command, options) {
       (SELECT n.state FROM notifications n WHERE n.request_id=a.request_id AND n.kind IN ('t3','wait') AND n.body IS NULL ORDER BY n.rowid LIMIT 1) AS notice_state,
       (SELECT n.uncertain_reason FROM notifications n WHERE n.request_id=a.request_id AND n.kind IN ('t3','wait') AND n.body IS NULL ORDER BY n.rowid LIMIT 1) AS notice_uncertain_reason,
       (SELECT e.at FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='work_started' AND e.source='live' ORDER BY e.id LIMIT 1) AS work_started_at,
-      (SELECT decision FROM decisions d WHERE d.request_id=a.request_id ORDER BY d.id DESC LIMIT 1) AS decision,
+      (SELECT CASE WHEN d.decision='accepted' AND d.actor_kind='policy' THEN '${ACCEPTED_BY_POLICY}' ELSE d.decision END FROM decisions d WHERE d.request_id=a.request_id ORDER BY d.id DESC LIMIT 1) AS decision,
       (SELECT type FROM lifecycle_events e WHERE e.request_id=a.request_id AND
         (e.type='accepted' OR e.type='consumed' AND e.reason LIKE 'rejected%') ORDER BY e.id DESC LIMIT 1) AS legacy_decision
       FROM assignments a LEFT JOIN claims c USING(request_id) LEFT JOIN reports r USING(request_id)`;
