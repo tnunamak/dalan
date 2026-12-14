@@ -145,10 +145,10 @@ The agent gets `dalan_submit`, `dalan_wait`, `dalan_result`, `dalan_questions`, 
 Send a first job that needs no repository:
 
 ```sh
-dalan submit --worker assistant --execution none --deliver none --wait --brief "Explain what a database index does. Do not read files, run commands or call external services."
+dalan submit --worker assistant --execution none --consumer owner-digest --wait --brief "Explain what a database index does. Do not read files, run commands or call external services."
 ```
 
-`--execution none` lets the job run no commands on your computer. `--deliver none` keeps the result in Dalan, where you read it. `--wait` keeps the command running and prints the result here when the worker finishes. Dalan first prints a request ID.
+`--execution none` lets the job run no commands on your computer. `--consumer owner-digest` says you read the result yourself; inside a Claude Code or Codex session leave it out and that session is the consumer, because every job names who takes its result in and a job with no consumer is refused. `--wait` keeps the command running and prints the result here when the worker finishes. Dalan first prints a request ID.
 
 Paste the line that starts with `Send your worker:` into the worker's chat. This is the one thing you tell the worker: a hosted chat agent acts only when someone messages it, so Dalan cannot start it from outside. If your worker runs on a schedule, skip it; `dalan worker prompt assistant` prints standing instructions for the schedule. See [waking a worker](docs/pull-workers.md).
 
@@ -209,8 +209,8 @@ Replace `assistant` if you used a different worker name. Confirm the repository 
 Preview admission without queuing, then submit if Dalan admits the job:
 
 ```sh
-dalan submit --worker assistant --execution none --deliver none --file repository-job.json --dry-run
-dalan submit --worker assistant --execution none --deliver none --file repository-job.json --json
+dalan submit --worker assistant --execution none --consumer owner-digest --file repository-job.json --dry-run
+dalan submit --worker assistant --execution none --consumer owner-digest --file repository-job.json --json
 ```
 
 Save the returned request ID. If your worker does not poll on its own, ask it to claim that ID as above. Use `dalan wait REQUEST_ID` and `dalan get REQUEST_ID --json` to read the report. This example neither edits the repository nor runs checks. The trial's sample repository does not grant access to your repository.
