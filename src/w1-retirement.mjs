@@ -172,8 +172,7 @@ export function retirementDecisionInTransaction(store,hold,by) {
   // revoked), the sweep releases the lane on that basis (epoch_fenced_no_outside_effect, a release basis, never stop
   // proof); a retirement would spend the allowance for nothing.
   const live=store.db.prepare("SELECT * FROM claims WHERE request_id=? AND claim_id=? AND state='active'").get(hold.request_id,hold.claim_id);
-  // The lease owner is renaming expiredRunStopped to expiredEpochReleasable; this call works with either name.
-  if(live&&store.leaseExpired(live)&&(store.expiredEpochReleasable??store.expiredRunStopped).call(store,live))
+  if(live&&store.leaseExpired(live)&&store.expiredEpochReleasable(live))
     throw refuse('epoch_fenced_no_outside_effect','The old epoch is fenced and has no outside effect, so the bridge releases this lane on its next sweep. That release is not proof the run stopped. No retirement is needed.',fields);
   let review=openReviewFor(store,hold);
   if(!review) {
