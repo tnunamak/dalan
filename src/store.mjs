@@ -6695,7 +6695,7 @@ export class Store {
   sweepStaleLeases(limit=20,{handoffsOnly=false,worker=null}={}) {
     const done=[];
     // v3 W1.3: an untrusted clock freezes release; nothing expires early and nothing is resurrected.
-    if(!this.clockVerified({write:true})) return done;
+    if(!this.clockAllowsRelease()) return done;
     const stale=this.db.prepare(`SELECT c.*,COALESCE(c.last_claim_activity_at,c.claimed_at) activity,
       p.request_id IS NOT NULL AS handoff_pending FROM claims c JOIN assignments a USING(request_id)
       LEFT JOIN pending_handoff_starts p ON p.request_id=c.request_id AND p.claim_id=c.claim_id AND p.epoch=c.epoch

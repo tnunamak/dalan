@@ -6,10 +6,9 @@
 // no realm or capability, and older bridges read every open break as a worker hold, so extending it would
 // either widen a hold to the whole worker or break rollback. A new additive table avoids both.
 
-// W1 v3-silent: v3 names no tolerance for anchor disagreement and the lease code has none. 5 s is a
-// named constant, large enough for NTP slew and sub-second scheduling, small enough to catch a manual step.
+// W1 v3-silent: v3 names no tolerance for anchor disagreement. 5 s is a named constant, large enough for NTP slew and
+// sub-second scheduling, small enough to catch a manual step. The W4 authority clock uses it as its step allowance.
 export const CLOCK_TOLERANCE_MS=5000;
-const HIGH_WATER_KEY='w1_trusted_time_high_water';
 const HOLD_PROVENANCE=new Set(['verified','unknown']);
 const HOLD_PATHS=new Set(['claim','handoff','batch','exchange']);
 const text=(v,name,max=256)=>{
@@ -30,67 +29,36 @@ export const ALLOCATOR_HOLD_SCHEMA=`
     WHERE cleared_at IS NULL AND expired_at IS NULL;`;
 
 export const allocatorHoldMethods={
-  // this.wallClockNow is the raw system wall clock (set in the Store constructor). nowMs is a logical clock
-  // anchored at start, so it cannot see a later step; the raw clock can.
-  readHighWater() {
-    const row=this.db.prepare('SELECT value FROM bridge_state WHERE key=?').get(HIGH_WATER_KEY);
-    if(!row) return null;
-    try { const v=JSON.parse(row.value); return Number.isFinite(v?.wall_ms)?v:null; } catch { return null; }
+  // W1.3 trusted time is the W4 authority clock (src/w4-clock.mjs), the same instance the settlement drain advances: one
+  // persisted high-water and a fixed elapsed anchor with a cumulative drift allowance, so slow drift is caught, not only a
+  // step. A Store used as a library that never ran a drain has no clock row yet and reads plain wall time, as W4 does.
+  // 'draining' means the clock fits again and overdue work is still being ended: release may proceed, new rights wait.
+  assessClock() {
+    const v=this.settlement.readClock();
+    return {state:v.status,verified:v.status==='verified',releasable:v.status!=='unverified',reason:v.reason??null,
+      lower_ms:Number.isFinite(v.L)?Math.floor(v.L):null};
   },
-  // Compare the wall clock with the persisted high-water and the same-boot monotonic relationship.
-  // Pure read unless write is true and the clock is trusted (then the high-water advances).
-  // v3 W1.3 "One clock, one writer boundary": on a running bridge the W4 authority clock (src/w4-clock.mjs) is the one
-  // trusted time. Its unverified or draining states (a suspend, a new boot, a step behind its anchor) freeze W1 rights too,
-  // which the W1 high-water alone cannot see. The W1 high-water still advances and still refuses a step below it.
-  assessClock({write=false}={}) {
-    const own=this.assessW1Clock({write});
-    const authority=this.settlement?.authorityClock?.();
-    if(!authority||!own.verified) return own;
-    const v=authority.read();
-    if(v.status==='verified') return own;
-    return {...own,verified:false,reason:`w4_${v.reason??v.status}`,authority:v.status};
-  },
-  assessW1Clock({write=false}={}) {
-    const wall=this.wallClockNow(), mono=this.monotonicNow(), boot=this.leaseBootId??null;
-    const hw=this.readHighWater();
-    let reason=null;
-    if(hw) {
-      if(wall<hw.wall_ms-CLOCK_TOLERANCE_MS) reason='wall_below_high_water';
-      else if(boot!==null&&hw.boot_id===boot&&Number.isFinite(hw.monotonic_ms)) {
-        // Same boot: wall time must have advanced with the monotonic clock. Only a step back is refused;
-        // a forward jump cannot be told from a legitimate catch-up and only raises the high-water.
-        const expected=hw.wall_ms+(mono-hw.monotonic_ms);
-        if(wall<expected-CLOCK_TOLERANCE_MS) reason='anchors_disagree';
-      }
-    }
-    if(reason) return {verified:false,reason,wall_ms:wall,high_water_ms:hw.wall_ms,boot_id:boot};
-    if(write) {
-      const next={wall_ms:Math.max(wall,hw?.wall_ms??0),boot_id:boot,monotonic_ms:mono};
-      // Persist at most once a second: the anchor only needs to stay within tolerance of itself.
-      if(!hw||wall-hw.wall_ms>=1000||hw.boot_id!==boot)
-        this.db.prepare('INSERT INTO bridge_state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(HIGH_WATER_KEY,JSON.stringify(next));
-    }
-    return {verified:true,reason:null,wall_ms:wall,high_water_ms:Math.max(wall,hw?.wall_ms??0),boot_id:boot};
-  },
-  // New rights, release and launch freeze while the clock is not trusted.
-  clockVerified({write=false}={}) { return this.assessClock({write}).verified; },
+  // Release (lease expiry, hold expiry) freezes while the clock cannot bound the current time.
+  clockAllowsRelease() { return this.assessClock().releasable; },
+  // New rights wait until the clock is verified and any overdue drain is done.
   assertTrustedClock() {
-    const clock=this.assessClock({write:true});
-    if(!clock.verified) throw typed('clock_unverified',{message:'The bridge cannot trust its clock: wall time is below the persisted high-water or disagrees with the monotonic clock. New grants are refused and no lease or hold is released until trusted time is again at or above the high-water.',reason:clock.reason,high_water:new Date(clock.high_water_ms).toISOString()});
+    const clock=this.assessClock();
+    if(!clock.verified) throw typed('clock_unverified',{message:clock.state==='draining'
+      ? 'The bridge clock was verified again and overdue jobs are still being ended. New grants are refused and no deadline moved; they resume when that drain finishes.'
+      : 'The bridge cannot trust its clock: wall time is below the protected high-water or has moved away from the elapsed clock. New grants are refused and no lease or hold is released until the clock is verified again. Read settlement.clock in `dalan status --json`.',
+      reason:clock.state==='draining'?'overdue_draining':clock.reason,
+      lower:clock.lower_ms===null?null:new Date(clock.lower_ms).toISOString()});
   },
 
   // ---- holds ----
   holdDeadlinePassed(hold) {
-    // Expiry is asserted only when the authority clock's lower bound reaches the hold's own cutoff (v3 W1.3).
-    const authority=this.settlement?.authorityClock?.();
-    if(authority) return authority.provedReached(hold.until_wall_ms);
     if(this.leaseBootId&&hold.boot_id===this.leaseBootId&&Number.isFinite(hold.until_monotonic_ms)) return this.monotonicNow()>=hold.until_monotonic_ms;
     return this.nowMs()>=hold.until_wall_ms;
   },
   openAllocatorHolds() { return this.db.prepare('SELECT * FROM w1_holds WHERE cleared_at IS NULL AND expired_at IS NULL ORDER BY id').all(); },
   // A hold is live until its own deadline passes with a trusted clock; while the clock is unverified it stays live.
   liveAllocatorHolds() {
-    const frozen=!this.clockVerified();
+    const frozen=!this.clockAllowsRelease();
     return this.openAllocatorHolds().filter(h=>frozen||!this.holdDeadlinePassed(h));
   },
   recordAllocatorHold({pool,realm,capability,issuer,authority,until,provenance='verified'}) { return this.transaction(()=>{
@@ -124,7 +92,7 @@ export const allocatorHoldMethods={
   }); },
   // Bounded maintenance: marks a hold expired at its own cutoff, never earlier, and not at all on an untrusted clock.
   expireAllocatorHolds() {
-    if(!this.clockVerified()) return [];
+    if(!this.clockAllowsRelease()) return [];
     const done=[];
     for(const h of this.openAllocatorHolds()) if(this.holdDeadlinePassed(h)) {
       this.db.prepare('UPDATE w1_holds SET expired_at=? WHERE id=? AND expired_at IS NULL AND cleared_at IS NULL').run(this.stamp(),h.id);
@@ -156,9 +124,10 @@ export const allocatorHoldMethods={
   allocatorStatus() {
     const clock=this.assessClock();
     const holds=this.openAllocatorHolds().map(h=>({id:h.id,pool:h.pool,realm:h.realm,capability:h.capability,issuer:h.issuer,authority:h.authority,
-      since:h.since,until:h.until,provenance:h.provenance,state:clock.verified&&this.holdDeadlinePassed(h)?'elapsed':'active'}));
-    return {allocator_holds:holds,clock:{state:clock.verified?'trusted':'clock_unverified',...(clock.verified?{}:{reason:clock.reason}),
-      high_water:clock.high_water_ms?new Date(clock.high_water_ms).toISOString():null}};
+      since:h.since,until:h.until,provenance:h.provenance,state:clock.releasable&&this.holdDeadlinePassed(h)?'elapsed':'active'}));
+    return {allocator_holds:holds,clock:{state:clock.verified?'trusted':clock.state==='draining'?'draining':'clock_unverified',
+      ...(clock.verified?{}:{reason:clock.state==='draining'?'overdue_draining':clock.reason}),
+      lower:clock.lower_ms===null?null:new Date(clock.lower_ms).toISOString(),source:'settlement.clock'}};
   },
 };
 

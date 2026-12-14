@@ -72,37 +72,70 @@ test('an unknown-provenance hold suppresses exchange only, and status lists hold
   assert.equal(status.clock.state,'trusted');
 });
 
+// Trusted time is the W4 authority clock: the settlement drain arms it and every W1 gate reads the same instance.
+// c.wall is the host wall clock and c.mono the same-boot elapsed clock; they move together unless a test splits them.
+function armed(t) {
+  const root=mkdtempSync(path.join(os.homedir(),'.tmp','dalan-w1-holds-'));
+  const c={wall:start,mono:1_000_000};
+  const store=new Store(path.join(root,'store.db'),{wallNow:()=>c.wall,elapsedNow:()=>c.mono,bootId:'boot-1',capacity:8,
+    settlement:{intervalMs:0,horizonMs:24*60*MIN,maxDrainAgeMs:1_000_000,maxOldestDueAgeMs:1_000_000,clockUncertaintyMs:2_000}});
+  t.after(()=>{store.db.close();rmSync(root,{recursive:true,force:true});});
+  const submit=id=>store.submit({schema_version:1,request_id:id,brief:'Clock fixture.',inputs:[],expected_output:'Result',execution_scope:'read-only'},{mode:'none'},null,'owner');
+  const claim=id=>store.claim(id,claimant,subject,8,null,worker,`acq-${id}`,60_000);
+  const capability=id=>store.db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(id).execution??'none';
+  const code=fn=>{try{fn();}catch(e){return e.code;}return null;};
+  assert.equal(store.settlement.drain().status,'verified');
+  return {store,c,submit,claim,capability,code};
+}
+
 test('a wall clock stepped below the high-water refuses new grants and releases nothing early',t=>{
-  const {store,claim,set,advance,at}=fixture(t,['e1','e2']);
+  const {store,c,submit,claim,code}=armed(t);
+  submit('e1');submit('e2');
   const first=claim('e1');
   const h=hold(store,{realm:'other'});
-  advance(10*MIN);
-  assert.equal(store.assessClock({write:true}).verified,true);
-  const high=at();
-  set(high-60*MIN);
-  assert.equal(refusal(()=>claim('e2')).error,'clock_unverified');
+  for(let i=0;i<10;i++){c.wall+=MIN;c.mono+=MIN;store.settlement.drain();}
+  c.wall-=60*MIN;
+  assert.equal(store.assessClock().reason,'wall_below_high_water');
+  assert.equal(code(()=>claim('e2')),'clock_unverified');
   assert.equal(store.status().clock.state,'clock_unverified');
+  assert.equal(store.status().clock.source,'settlement.clock');
+  c.mono+=10*MIN;
   assert.deepEqual(store.sweepStaleLeases(),[]);
   assert.equal(store.db.prepare("SELECT state FROM claims WHERE request_id='e1'").get().state,'active');
-  assert.equal(refusal(()=>store.clearAllocatorHold(h.id,{issuer:'provider-observer',authority:'auth-1'})).error,'clock_unverified');
+  assert.equal(code(()=>store.clearAllocatorHold(h.id,{issuer:'provider-observer',authority:'auth-1'})),'clock_unverified');
   assert.equal(store.liveAllocatorHolds().length,1,'a hold is not released while the clock is untrusted');
-  set(high+MIN);
+  // The operator corrects the host clock; the drain records it and reopens rights once the overdue cohort is empty.
+  c.wall+=70*MIN;
+  store.settlement.drain();store.settlement.drain();
+  assert.equal(store.assessClock().verified,true);
   assert.equal(claim('e2').request_id,'e2','trusted time back at the high-water clears the state');
   assert.equal(first.request_id,'e1');
 });
 
-test('same-boot wall time that falls behind the monotonic clock is unverified',t=>{
-  const root=mkdtempSync(path.join(os.homedir(),'.tmp','dalan-w1-holds-'));
-  let wall=start,mono=1000;
-  const store=new Store(path.join(root,'store.db'),{now:()=>start,wallNow:()=>wall,elapsedNow:()=>mono,bootId:'boot-1'});
-  t.after(()=>{store.db.close();rmSync(root,{recursive:true,force:true});});
-  assert.equal(store.assessClock({write:true}).verified,true);
-  wall+=1000;mono+=1000;
-  assert.equal(store.assessClock({write:true}).verified,true);
-  mono+=3_600_000;wall+=60_000;
-  assert.equal(store.assessClock().reason,'anchors_disagree');
-  wall+=3_600_000;
-  assert.equal(store.assessClock().verified,true);
+// The old W1 check rolled its anchor forward every second, so 1 s lost per minute (17 ms a second) never reached its 5 s
+// tolerance. The W4 clock keeps a fixed elapsed anchor, so the same drift trips it after about five minutes.
+test('slow wall-clock drift trips the W4 clock: new grants are refused and a hold stays in force past its deadline',t=>{
+  const {store,c,submit,claim,capability,code}=armed(t);
+  submit('f1');submit('f2');
+  const cap=capability('f1');
+  assert.ok(claim('f1'),'a grant succeeds while the clock is trusted');
+  const h=hold(store,{capability:cap,until:new Date(store.nowMs()+30*MIN).toISOString()});
+  let tripped=null;
+  for(let i=1;i<=45;i++) {
+    c.mono+=MIN;c.wall+=MIN-1_000;
+    store.settlement.drain();
+    if(tripped===null&&!store.assessClock().verified) tripped=i;
+  }
+  assert.ok(tripped>=5&&tripped<=7,`drift tripped after ${tripped} min`);
+  assert.equal(store.assessClock().reason,'wall_behind_elapsed');
+  assert.equal(store.status().clock.state,'clock_unverified');
+  // 45 elapsed minutes passed, beyond the hold's 30-minute deadline: the hold is not released and still refuses.
+  assert.deepEqual(store.expireAllocatorHolds(),[]);
+  assert.equal(store.liveAllocatorHolds().map(x=>x.id).join(),String(h.id));
+  assert.equal(code(()=>store.assertAllocatorGrant(worker,cap==='none'?null:cap)),'clock_unverified');
+  assert.equal(code(()=>claim('f2')),'clock_unverified');
+  assert.equal(code(()=>hold(store,{realm:'third'})),'clock_unverified');
+  assert.deepEqual(store.sweepStaleLeases(),[],'no lease is released on a drifted clock');
 });
 
 // v3 W1.3 "One clock": on a running bridge the W4 authority clock decides trusted time for W1 holds and grants. A restart
