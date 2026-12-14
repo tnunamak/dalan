@@ -65,6 +65,12 @@ await check('W1', 'v3 628: an approval carrying the previewed digest connects, a
   assert.deepEqual(Object.keys(view.plan_facts).sort(), ['client_id', 'pairing_expires_at', 'pairing_ref', 'redirect_origin', 'redirect_uri', 'replaces_connection', 'repos', 'resource', 'scopes', 'window_expires_at', 'window_id', 'worker', 'worker_generation']);
   assert.equal(view.plan_facts.redirect_origin, new URL(CALLBACK).origin); assert.deepEqual(view.plan_facts.repos, ['org/alpha']);
   assert.ok(flow.page.includes(view.plan_digest_short), 'the approval page does not show the short digest');
+  // The shown facts redact the resource's path secret; the digest still binds the raw resource.
+  assert.equal(view.plan_facts.resource, `${pub}/<secret>/mcp`);
+  assert.ok(!JSON.stringify(as.ops.pending()).includes('/secret/'), 'pending discloses the resource path secret');
+  const bound = { ...view.plan_facts, resource, pairing_expires_at: Date.parse(view.plan_facts.pairing_expires_at), window_expires_at: Date.parse(view.plan_facts.window_expires_at) };
+  assert.equal(pairingPlanDigest(bound), view.plan_digest, 'the digest does not bind the raw resource');
+  assert.notEqual(pairingPlanDigest({ ...bound, resource: view.plan_facts.resource }), view.plan_digest);
   const before = connectionCount();
   const approved = await as.ops.approve({ code: flow.code, worker: 'lark', plan_digest: view.plan_digest, replace: true });
   assert.equal(approved.approved, true); assert.equal(connectionCount(), before + 1);

@@ -369,10 +369,11 @@ function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, wor
   };
   const planDigestOf = (pairing, window) => { try { return pairingPlanDigest(planFacts(pairing, window)); } catch { return null; } };
   const shortDigest = digest => digest?.slice(0, 12).match(/.{4}/g).join('-') ?? null;
+  // The digest binds the raw resource; the shown facts carry it with its path secret redacted, like every other owner view.
   const planView = (pairing, window) => {
     try {
       const facts = planFacts(pairing, window), digest = pairingPlanDigest(facts);
-      return { plan_digest: digest, plan_digest_short: shortDigest(digest), plan_facts: { ...facts, pairing_expires_at: new Date(facts.pairing_expires_at).toISOString(), window_expires_at: new Date(facts.window_expires_at).toISOString() } };
+      return { plan_digest: digest, plan_digest_short: shortDigest(digest), plan_facts: { ...facts, resource: shownResource(facts.resource), pairing_expires_at: new Date(facts.pairing_expires_at).toISOString(), window_expires_at: new Date(facts.window_expires_at).toISOString() } };
     } catch { return { plan_digest: null, plan_digest_short: null, plan_facts: null }; }
   };
   async function interactionPage(req, res, uid) {
