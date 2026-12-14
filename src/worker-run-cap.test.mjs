@@ -9,11 +9,12 @@ import {projectWorkerClaim,runCapFields} from './worker-claim-projection.mjs';
 const worker='dot', subject='local-principal', cap=600_000, silence=540_000;
 const start=Date.parse('2026-12-12T22:00:00Z');
 function fixture(t,{capMs=cap,persist=false}={}) {
-  let now=start,mono=5000,store;
+  let now=start,mono=5000,store,boots=0;
   const root=persist?fs.mkdtempSync(path.join(os.tmpdir(),'worker-cap-')):null;
   const file=root?path.join(root,'bridge.db'):':memory:';
   const open=()=>{
-    store=new Store(file,{now:()=>now,elapsedNow:()=>mono,bootId:'fixture-boot'});
+    // Each reopen is a restart, so it gets a new boot id, as the service does.
+    store=new Store(file,{now:()=>now,elapsedNow:()=>mono,bootId:`fixture-boot-${boots++}`});
     store.limits.workerRunCapMs=capMs===null?{}:{[worker]:capMs};
     store.limits.workerClaimSilenceMs={[worker]:silence};
     store.limits.maxClaimExpiriesPerJob=1;
@@ -88,6 +89,10 @@ test('finish handoff cannot start a new run window; restart grace does not exten
   assert.equal(f.store.leaseExpiresAt(f.row('handoff_job')),new Date(start+cap).toISOString());
   f.tick(9999);f.reopen();f.wall(-120_000);f.tick(1);
   assert.throws(()=>f.store.assertClaim('handoff_job',next.claim_id,subject,worker),/lease_expired/);
+  // v3 W1.3: with wall time below the trusted high-water, no lease is released, so the sweep waits; it does not re-window the run.
+  assert.deepEqual(f.store.sweepStaleLeases(20,{handoffsOnly:true,worker}),[]);
+  assert.equal(f.row('handoff_job').state,'active');
+  f.tick(120_000);
   assert.deepEqual(f.store.sweepStaleLeases(20,{handoffsOnly:true,worker}),['handoff_job']);
   assert.equal(f.row('handoff_job').abandon_reason,'run_cap_ended');
 });
