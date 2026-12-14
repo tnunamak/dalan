@@ -18,6 +18,8 @@ dalan connect start --worker assistant
 
 Dalan chooses a free port and asks Gozar which routes meet its requirements. Review the setup steps and approve the route in the terminal. Dalan installs the background service and writes the connector URL after Gozar verifies the route.
 
+Run `dalan doctor --readiness` (or add `--json`) to inspect the selected bridge home's local install record without contacting the service. It distinguishes prepared setup, setup the installer recorded as complete, pending enrollment, older records without a completion milestone, and an unknown state. It does not read the connector URL, open the jobs database, or check whether the bridge is running. The installer records completion only after its existing setup steps succeed and it writes the local connector file. That milestone is not proof of current readiness or a new permission. Use `DALAN_HOME` to select a different bridge home.
+
 Run `dalan setup` to save a route choice for future public runs. To resume cleanup, run `dalan setup --cancel OPERATION_ID` with the setup operation ID printed in the terminal. Review each offered action separately. Removing a resource, revoking its authorization and disconnecting a locally stored credential have separate effects.
 
 Add the private connector URL shown by Dalan to the agent's MCP settings. Start sign-in in that client, then check the pending request:
