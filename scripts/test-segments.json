@@ -647,5 +647,6 @@
   "node scripts/full-lanes-held-work-test.mjs",
   "node --test src/new-session-notice.test.mjs",
   "node --test scripts/artifact-durability-test.mjs",
-  "node --test scripts/service-update-cutover.test.mjs"
+  "node --test scripts/service-update-cutover.test.mjs",
+  "timeout --kill-after=5s 180s node --test --test-timeout=150000 scripts/w1-model-gates-test.mjs"
 ]

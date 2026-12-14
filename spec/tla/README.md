@@ -158,3 +158,13 @@ Charts show only bug paths for the safety model because it exceeds 500 states. T
 ```
 
 TLC outputs (tla2tools 1.7.4, one worker, `-deadlock`): `results/tlc.out` (`Claims.cfg`, no error, 28,998 states generated, 4,296 distinct), `results/lease/tlc.out` (`Lease.cfg`, no error), `results/tlc-reads.out` (`ClaimsReads.cfg`, ReadAdmitted violated: known limit) and `results/queue/tlc.out` (`Queue.cfg`, QueueProgress violated: known limit). Of the earlier rendered charts only [queue progress](results/queue/chart.svg) is kept, with its Mermaid source and shortest-path report; the charts for the safety and lease models showed paths that the code no longer allows.
+
+## W1 model gates
+
+`W1.tla` (config `W1.cfg`, all scenarios, two tenants) models the W1 credit domain: pool cap K, tenant partitions C_t, one H,H,H,L pointer and FIFO sequence per domain, exposure from the grant, unknown stops, one retirement with an immutable decision, held resume, and a discovery scan with a high-water mark. It states five gates: `W1NoUnchargedOrCrossTenantGrant`, `W1ExposedEarlierEpochNeverReissuesEffect`, `W1OneRetirementAndImmutableDecision`, `W1ScopedHeldResumePreservesOrder` (invariants) and `W1BoundedScanProgressGivenFairMaintenance` (temporal, needs fair `StartPass` and `ScanStep`). Same checker as above (everystate 0.4.2).
+
+```sh
+node --test scripts/w1-model-gates-test.mjs   # EVERYSTATE_BIN=path to use a local binary
+```
+
+The test runs the model per scenario and then each mutant (the `Fault` constant), and requires the named property to fail with a trace: exit 12 for an invariant, 13 for the scan property. It does not prove the code; it checks the model at these bounds (5 jobs, K = 2, scan window 2).
