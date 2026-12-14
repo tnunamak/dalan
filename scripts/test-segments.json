@@ -52,6 +52,7 @@
   "node --test scripts/service-update-journey-test.mjs",
   "node --test scripts/activation-crash-model.mjs scripts/activation-crash-cuts-test.mjs",
   "node scripts/service-update-gate-test.mjs",
+  "timeout --kill-after=5s 120s nice -n 10 node scripts/service-check-identity.test.mjs",
   "node --test scripts/service-update-prepared-rollback.test.mjs",
   "node scripts/one-bridge-workers-e2e.mjs",
   "node scripts/test-listing-test.mjs",
