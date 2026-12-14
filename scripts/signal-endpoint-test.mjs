@@ -26,6 +26,11 @@ globalThis.Date = class FixtureDate extends RealDate {
   constructor(...args) { super(...(args.length ? args : [now()])); }
   static now() { return now(); }
 };
+// The bridge's elapsed clock moves with the fixture wall clock. The authority clock (src/w4-clock.mjs) treats wall time
+// that moves ahead of elapsed time as ambiguity and refuses new grants, so a fixture that skips wall time alone would
+// look like a host clock step, not like time passing.
+const realHr = process.hrtime.bigint.bind(process.hrtime), hrBase = realHr(), wallBase = now();
+process.hrtime.bigint = () => hrBase + BigInt(now() - wallBase) * 1000000n;
 `;
 async function check(name, fn) {
   try { await fn(); console.log(`PASS ${name}`); } catch (error) { failures.push(name); console.log(`FAIL ${name}: ${String(error.message).split('\n')[0]}`); }
