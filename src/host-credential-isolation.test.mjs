@@ -18,7 +18,11 @@ const budgets = { cpu_ms: 5000, wall_ms: 15000, memory_bytes: 256 * 1024 * 1024,
 
 // A fixture owner: a home with a gh login in it, the way `gh auth login` leaves one.
 function fixtureOwner(t) {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'cred-home-'));
+  // Not under the system temp directory: the sandbox reserves /tmp, so a toolchain bound from a home there is refused as an
+  // invalid toolchain before the credential check this test is about (hosted CI leaves TMPDIR at /tmp).
+  const base = path.join(os.homedir(), '.tmp');
+  fs.mkdirSync(base, { recursive: true, mode: 0o700 });
+  const home = fs.mkdtempSync(path.join(base, 'cred-home-'));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const ghDir = path.join(home, '.config', 'gh'), credential = path.join(ghDir, 'hosts.yml');
   const marker = 'dalan-fixture-credential-' + randomUUID();
