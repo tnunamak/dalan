@@ -20,14 +20,16 @@ after(()=>fs.rmSync(root,{recursive:true,force:true}));
 const declaration={operator:'Fixture',provider:'Fixture',data_categories:['assignment','results'],retention:'30 days',training:'none',terms:'v1'};
 const assignment=id=>({schema_version:1,request_id:id,brief:'claim fixture',inputs:[],expected_output:'report',execution_scope:'read-only'});
 
+// AsStore.reserve and commitApproval recompute the owner-approved plan digest; this fixture fixes it so it always matches.
+const plan={expected:'plan',digestOf:()=>'plan'};
 function approve(auth,name,worker='dot',replace=false,grantId='grant-'+name,resource='https://fixture.invalid/mcp') {
   auth.closeWindow();const window=auth.openWindow(worker,10),client_id='client-'+name;
   auth.admission.run(window.generation,()=>auth.upsert('Client',client_id,{client_id}));
   if(!auth.find('Grant',grantId))auth.upsert('Grant',grantId,{clientId:client_id},3600);
   const snapshot={client_id,client_name:name,redirect_uri:'https://fixture.invalid/callback',resource,scopes:'dot-bridge.read dot-bridge.work',interaction_expires_at:Date.now()+600000};
   const pairing=auth.pairingFor('interaction-'+name,snapshot,window);
-  if(!auth.reserve(pairing.code))throw new Error('reserve failed');
-  return {...auth.commitApproval({code:pairing.code,worker,grantId,snapshot,replace}),grantId,client_id};
+  if(!auth.reserve(pairing.code,plan))throw new Error('reserve failed');
+  return {...auth.commitApproval({code:pairing.code,worker,grantId,snapshot,replace,plan}),grantId,client_id};
 }
 
 const delay=ms=>new Promise(r=>setTimeout(r,ms));

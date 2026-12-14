@@ -41,14 +41,16 @@ const assignment=(id,{native,sha})=>({schema_version:1,request_id:id,brief:'fenc
   scope_paths:['README.md'],prepared_at:new Date(Date.now()-1000).toISOString(),valid_until:new Date(Date.now()+3600000).toISOString(),
   ...(native?{protocol:{profile:'job-v0',source:'fixture',scope:'fixture',policy:'fixture',destination:'fixture',retain_until_ms:Date.now()+3600000}}:{})});
 
+// AsStore.reserve and commitApproval recompute the owner-approved plan digest; this fixture fixes it so it always matches.
+const plan={expected:'plan',digestOf:()=>'plan'};
 function approve(auth,name,replace,resource) {
   auth.closeWindow();const window=auth.openWindow('dot',10),client_id='client-'+name,grantId='grant-'+name;
   auth.admission.run(window.generation,()=>auth.upsert('Client',client_id,{client_id}));
   if(!auth.find('Grant',grantId))auth.upsert('Grant',grantId,{clientId:client_id},3600);
   const snapshot={client_id,client_name:name,redirect_uri:'https://fixture.invalid/callback',resource,scopes:'dot-bridge.read dot-bridge.work',interaction_expires_at:Date.now()+600000};
   const pairing=auth.pairingFor('interaction-'+name,snapshot,window);
-  if(!auth.reserve(pairing.code))throw new Error('reserve failed');
-  return {...auth.commitApproval({code:pairing.code,worker:'dot',grantId,snapshot,replace}),grantId,client_id};
+  if(!auth.reserve(pairing.code,plan))throw new Error('reserve failed');
+  return {...auth.commitApproval({code:pairing.code,worker:'dot',grantId,snapshot,replace,plan}),grantId,client_id};
 }
 
 async function fixture(t,{native=false}={}) {

@@ -15,6 +15,8 @@ const as = new AsStore(path.join(home, 'as.sqlite'), { now: () => now });
 const workers = parseWorkers({ workers: { dot: {}, lark: {} } }, { builtin: true });
 const store = new Store(path.join(home, 'bridge.db'), { workers, now: () => now, connectionIsLive: id => as.connectionIsLive(id) });
 try {
+  // AsStore.reserve and commitApproval recompute the owner-approved plan digest; this fixture fixes it so it always matches.
+  const plan = { expected: 'plan', digestOf: () => 'plan' };
   const connections = {};
   for (const worker of ['lark', 'dot']) {
     const snapshot = { client_id: `client-${worker}`, client_name: 'fixture', redirect_uri: 'https://vendor.example/cb', resource: 'https://bridge.example/mcp', scopes: 'dot-bridge.read', interaction_expires_at: now + 600000 };
@@ -22,9 +24,9 @@ try {
     as.addStaticClient(snapshot.client_id, { client_id: snapshot.client_id, redirect_uris: [snapshot.redirect_uri], token_endpoint_auth_method: 'none' });
     as.closeWindow();
     const pairing = as.pairingFor(`interaction-${worker}`, snapshot, as.openWindow(worker, 5));
-    assert.equal(as.reserve(pairing.code), true);
+    assert.equal(as.reserve(pairing.code, plan), true);
     const grantId = `grant-${worker}`;
-    connections[worker] = as.commitApproval({ code: pairing.code, worker, grantId, snapshot, replace: false }).connection_id;
+    connections[worker] = as.commitApproval({ code: pairing.code, worker, grantId, snapshot, replace: false, plan }).connection_id;
     as.upsert('Grant', grantId, { clientId: snapshot.client_id }, worker === 'lark' ? 60 : 3600);
     for (const suffix of ['a', 'b']) store.subscribe(`sub-${worker}-${suffix}`, `http://127.0.0.1/${worker}/${suffix}`, 'whsec_fixture', new Date(now + 86400000).toISOString(), 'owner', worker, { builtin: true, connection_id: connections[worker], connection: { worker } });
     const payload = { schema_version: 1, request_id: `req-${worker}`, brief: 'runtime expiry', inputs: [], expected_output: 'report', execution_scope: 'read-only' };
