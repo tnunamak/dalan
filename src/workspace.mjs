@@ -17,6 +17,7 @@ import { resolvePreparedNodeModules, prepareNodeModulesInChild, unsupportedDepen
 import { afterBridgePreparation, bridgePreparedRetentionOptions, rememberBridgePreparation } from './bridge-prepared-retention.mjs';
 import { resolvePreparedGoModules, prepareGoModulesInChild, goModulesUnsupported } from './prepared-go-modules.mjs';
 import { resolvePreparedPnpm, preparePnpmInChild, pnpmUnsupported, pnpmInputFiles } from './prepared-pnpm.mjs';
+import { normalizeSetup, resolveToolchain, toolchainMissingError, preparePreparedEnv } from './prepared-env.mjs';
 import { ownerReportArtifactBytes } from './owner-report-artifact.mjs';
 import { bindFinishMaterialization, materializeDelegatedCandidateInWorker, recheckDelegatedCandidate, removeDelegatedCandidate, sweepDelegatedCandidateOrphans } from './delegated-materialized-candidate.mjs';
 import { readFrozenRequirements, isCheckStillPermitted, matchesFrozenDefinition, verificationLaunchRefusal } from './delegated-frozen-requirements.mjs';
@@ -1557,15 +1558,20 @@ export class Workspace {
       const launchRefusal=hostCheckRefusal(this.store.get(requestId).assignment,input.github_repo,checkId,template,excludedPathsAbsent(dir,this.store.get(requestId).assignment));
       if(launchRefusal) throw new Error(launchRefusal);
       const preparationStarted=Date.now();
+      let environment={state:'none',toolchain:null,preparedEnv:null};
       try {
         const state=await this.prepareDependencies(dir,input.base_sha,{repo:input.github_repo,checkRunId});
-        if(finishFacts&&state!=='none') finishFacts.preparation={state,duration_ms:Math.max(0,Date.now()-preparationStarted)};
+        // The owner's setup command (Design 1 of docs/design/any-client-any-repo.md) and the toolchains outside /usr.
+        environment=await this.prepareEnvironment(dir,input.base_sha,ownerAuthorization.spec,spec,{budgets:jobBudget,maskPaths:masked.paths,
+          cancelled:()=>{try{assertCurrentAuthority();return false;}catch{return true;}}});
+        const combined=environment.state!=='none'?environment.state:state;
+        if(finishFacts&&combined!=='none') finishFacts.preparation={state:combined,duration_ms:Math.max(0,Date.now()-preparationStarted)};
       } catch(error) {
         if(finishFacts) finishFacts.preparation={state:'failed',duration_ms:Math.max(0,Date.now()-preparationStarted)};
         throw error;
       }
       assertCurrentAuthority();
-      const hosted=await this.runConfined(requestId,dir,spec.argv,{...spec,host_budget:jobBudget,maskPaths:masked.paths,sourceExemptions:masked.sourceExemptions},{checkRunId,repo:input.github_repo,checkId,expectedSpec:template,
+      const hosted=await this.runConfined(requestId,dir,spec.argv,{...spec,host_budget:jobBudget,maskPaths:masked.paths,sourceExemptions:masked.sourceExemptions,toolchain:environment.toolchain,preparedEnv:environment.preparedEnv},{checkRunId,repo:input.github_repo,checkId,expectedSpec:template,
         onStarted:phase=>{
           if(phase==='check') try { this.store.recordCheckLaunchForDeadline(requestId,claimId,worker); }
           catch { /* A diagnostics update cannot stop an otherwise allowed check. */ }
@@ -1902,6 +1908,27 @@ export class Workspace {
     if(unprepared(resolvePreparedGoModules)&&unchangedFromBase(goInputs)&&unchangedFromBase(['go.sum'],{optional:true})) await prepare(prepareGoModulesInChild);
     return prepared?'prepared':reused?'reused':'none';
   }
+  // A check's commands may live outside /usr (uv, cargo, a JDK): resolve them on the bridge and bind them read-only. When the owner's
+  // check declares setup, the environment it builds from the base commit is prepared once per key and mounted at /cache.
+  // A job that changed a setup input is refused: the environment would not match the files the check runs on.
+  async prepareEnvironment(dir,baseSha,ownerSpec,spec,{budgets,maskPaths=[],cancelled}={}) {
+    const setup=normalizeSetup(ownerSpec?.setup);
+    const toolchain=resolveToolchain([...(setup?[setup.argv[0]]:[]),...(spec.install_argv?[spec.install_argv[0]]:[]),spec.argv[0]],{cwd:dir});
+    if(toolchain.missing.length) throw toolchainMissingError(toolchain.missing);
+    const bound=toolchain.binds.length||toolchain.pathDirs.length?{binds:toolchain.binds,pathDirs:toolchain.pathDirs}:null;
+    if(!setup) return {state:'none',toolchain:bound,preparedEnv:null};
+    for(const file of setup.inputs) if(comparePinnedDependencyInput(dir,baseSha,file,{optional:true})==='changed') {
+      const code='dependencies_changed_by_job';
+      throw Object.assign(new Error(`${code}: ${file} differs from the base commit; this check's environment is prepared from the base commit's ${setup.inputs.join(', ')}`),{code});
+    }
+    const exportBase=destination=>{
+      const run=spawnSync('/bin/sh',['-c','git -C "$1" archive --format=tar "$2" | tar -x -C "$3"','sh',dir,baseSha,destination],{env:gitEnv(),stdio:['ignore','ignore','pipe'],timeout:300000});
+      if(run.status!==0) throw Object.assign(new Error(`dependencies_install_failed: could not copy the base commit for setup (${String(run.stderr??'').trim().slice(0,300)||run.error?.message||'exit '+run.status})`),{code:'dependencies_install_failed'});
+    };
+    const prepared=await preparePreparedEnv({dir,setup,toolchain,budgets,exportBase,run:runHostBudget,cancelled,
+      maskPaths:source=>maskPaths.filter(name=>{try{fs.lstatSync(path.join(source,name));return true;}catch{return false;}})});
+    return {state:prepared.state,toolchain:bound,preparedEnv:{treePath:prepared.treePath}};
+  }
   async runConfined(requestId,dir,command,spec,{cancelled,checkRunId,repo=null,checkId=null,expectedSpec=null,executionInputSha256=null,onStarted}={}) {
     // Policy is rechecked at the only launch boundary; repository metadata
     // cannot opt the operator in or bypass the whole-repository read grant.
@@ -1928,7 +1955,7 @@ export class Workspace {
       if(fresh.refusal||JSON.stringify(fresh.spec?.first_party_build)!==JSON.stringify(spec.first_party_build))
         throw new Error('first_party_build_authority_changed');
     }
-    return runHostBudget({dir,budgets,...(executionInputSha256?{executionInputSha256}:{}),...(checkRunId?{checkRunId,receiptDir:path.join(root,'host-receipts')}:{}),firstPartyBuild:spec.first_party_build,maskPaths:spec.maskPaths,sourceExemptions:spec.sourceExemptions,
+    return runHostBudget({dir,budgets,...(executionInputSha256?{executionInputSha256}:{}),...(checkRunId?{checkRunId,receiptDir:path.join(root,'host-receipts')}:{}),firstPartyBuild:spec.first_party_build,maskPaths:spec.maskPaths,sourceExemptions:spec.sourceExemptions,toolchain:spec.toolchain??null,preparedEnv:spec.preparedEnv??null,
       onStarted,phases:[...(spec.install_argv?[{name:'install',argv:spec.install_argv}]:[]),{name:'check',argv:command}],
       cancelled:cancelled??(()=>this.store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(requestId)?.status!=='claimed')});
   }

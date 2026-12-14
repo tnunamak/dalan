@@ -31,13 +31,21 @@ if sys.argv[1] != '--inside':
         guest_config['dependencies'] = {key: value for key, value in config['dependencies'].items() if key not in ('treePath', 'workspaceTrees')}
     if config.get('goModules'):
         guest_config['goModules'] = {key: value for key, value in config['goModules'].items() if key != 'treePath'}
+    # The guest learns only that this is a setup run, never the owner's host paths.
+    for key in ('preparedEnv', 'toolchain'):
+        guest_config.pop(key, None)
+    if config.get('setupCache'):
+        guest_config['setupCache'] = True
     os.write(config_fd,json.dumps(guest_config).encode())
     os.lseek(config_fd,0,0)
     extra_fds=[config_fd]
     # No source tree is bound into the guest: masked originals cannot be reached
     # via an alternate /input path. Archive data is streamed, never buffered whole.
     binds = [part for name in ['/usr', '/lib', '/lib64', '/etc/alternatives'] if os.path.exists(name) for part in ['--ro-bind', name, name]]
-    command = ['/usr/bin/bwrap', '--unshare-user', '--unshare-pid', '--unshare-net', '--unshare-ipc', '--unshare-uts', '--unshare-cgroup',
+    # A setup run (prepared-env.mjs) is the one envelope with the network: it fetches dependencies for the base commit.
+    setup_cache = config.get('setupCache')
+    network = [] if setup_cache else ['--unshare-net']
+    command = ['/usr/bin/bwrap', '--unshare-user', '--unshare-pid', *network, '--unshare-ipc', '--unshare-uts', '--unshare-cgroup',
                '--disable-userns', '--as-pid-1', '--die-with-parent', '--new-session', *binds,
                '--symlink', 'usr/bin', '/bin', '--ro-bind', node, '/runtime/node',
                '--ro-bind', os.path.abspath(__file__), '/supervisor.py', '--ro-bind-data', str(config_fd), '/config.json',
@@ -67,6 +75,16 @@ if sys.argv[1] != '--inside':
         for tree in config['dependencies'].get('workspaceTrees', []):
             dest = '/budget/workspace/' + tree['path'] + '/node_modules'
             command += ['--ro-bind', tree['treePath'], dest, *scratch(tree['treePath'], dest)]
+    # Setup writes /cache to the owner's staging directory, which becomes the prepared environment.
+    # A check sees that frozen environment at /cache through an overlay: writes land in a private tmpfs and vanish with the sandbox.
+    if setup_cache:
+        command += ['--bind', setup_cache, '/budget/cache']
+    elif config.get('preparedEnv'):
+        command += ['--overlay-src', config['preparedEnv']['treePath'], '--tmp-overlay', '/budget/cache']
+    # Toolchains outside /usr (a uv binary, a rustup toolchain, a mise install), read-only.
+    toolchain = config.get('toolchain') or {'binds': [], 'pathDirs': []}
+    for bind in toolchain['binds']:
+        command += ['--ro-bind', bind['host'], bind['dest']]
     # The prepared Go module cache (modules plus the toolchain go.mod asks for) is the sandbox's GOMODCACHE, read-only.
     if config.get('goModules'):
         command += ['--ro-bind', config['goModules']['treePath'], '/budget/cache/go/pkg/mod']
@@ -77,7 +95,15 @@ if sys.argv[1] != '--inside':
         command += ['--ro-bind-data', str(empty), '/budget/workspace/' + name]
     # The namespace has only `lo`, but the NAME localhost needs files too. Bridge-generated, host-data-free and read-only:
     # public names still fail at once because there is no resolver and no route.
-    for target, body in (('/etc/hosts', b'127.0.0.1 localhost\n::1 localhost\n'), ('/etc/nsswitch.conf', b'hosts: files\n')):
+    # Setup also needs DNS and the system CA certificates; nothing else of /etc.
+    if setup_cache:
+        for name in ('/etc/ssl', '/etc/ca-certificates', '/etc/pki', '/etc/crypto-policies'):
+            if os.path.isdir(name):
+                command += ['--ro-bind', name, name]
+        if os.path.exists('/etc/resolv.conf'):
+            command += ['--ro-bind', os.path.realpath('/etc/resolv.conf'), '/etc/resolv.conf']
+    hosts_lookup = b'hosts: files dns\n' if setup_cache else b'hosts: files\n'
+    for target, body in (('/etc/hosts', b'127.0.0.1 localhost\n::1 localhost\n'), ('/etc/nsswitch.conf', hosts_lookup)):
         name_fd=os.memfd_create('dot-host-name')
         os.write(name_fd,body)
         os.lseek(name_fd,0,0)
@@ -94,10 +120,16 @@ if sys.argv[1] != '--inside':
                 '--symlink', '/proc/self/fd/1', '/dev/stdout', '--symlink', '/proc/self/fd/2', '/dev/stderr',
                 '--symlink', '/budget/tmp', '/dev/shm',
                 '--proc', '/proc', '--remount-ro', '/proc', '--remount-ro', '/', '--clearenv',
-                '--setenv', 'PATH', '/budget/bin:/runtime:/usr/bin:/bin', '--setenv', 'HOME', '/home/worker', '--setenv', 'TMPDIR', '/tmp',
+                '--setenv', 'PATH', ':'.join(['/budget/bin', '/runtime', *toolchain['pathDirs'], '/usr/bin', '/bin']), '--setenv', 'HOME', '/home/worker', '--setenv', 'TMPDIR', '/tmp',
                 '--setenv', 'XDG_CACHE_HOME', '/cache/xdg', '--setenv', 'npm_config_cache', '/cache/npm', '--setenv', 'UV_CACHE_DIR', '/cache/uv',
                 '--setenv', 'CARGO_HOME', '/cache/cargo', '--setenv', 'GOPATH', '/cache/go', '--setenv', 'GOMODCACHE', '/cache/go/pkg/mod',
                 '--setenv', 'GOPROXY', 'off', '--setenv', 'GOFLAGS', '-mod=readonly',
+                # Where each ecosystem keeps what setup installs, so the check finds it in the prepared environment.
+                '--setenv', 'UV_PROJECT_ENVIRONMENT', '/cache/venv', '--setenv', 'UV_PYTHON_INSTALL_DIR', '/cache/uv-python',
+                '--setenv', 'PIP_CACHE_DIR', '/cache/pip', '--setenv', 'MAVEN_OPTS', '-Dmaven.repo.local=/cache/m2',
+                '--setenv', 'GRADLE_USER_HOME', '/cache/gradle', '--setenv', 'BUNDLE_PATH', '/cache/bundle',
+                '--setenv', 'NUGET_PACKAGES', '/cache/nuget', '--setenv', 'DOTNET_CLI_HOME', '/cache/dotnet',
+                '--setenv', 'DOTNET_CLI_TELEMETRY_OPTOUT', '1',
                 '--', '/usr/bin/python3', '/supervisor.py', '--inside', str(read_fd)]
     try:
         child = subprocess.Popen(command, pass_fds=[read_fd,*extra_fds], stdin=sys.stdin)
@@ -231,7 +263,9 @@ try:
             raise ValueError('private copy does not match the execution input seal')
     stage = 'dependency input verification'
     dependencies = config['dependencies']
-    if dependencies:
+    if config.get('setupCache'):
+        pass  # setup runs on the base commit itself and is what prepares dependencies
+    elif dependencies:
         if dependencies.get('kind') == 'pnpm':
             checks = [('pnpm-lock.yaml', dependencies['lock_sha256']), ('package.json', dependencies['manifest_sha256'])]
             if os.path.lexists('/workspace/package-lock.json'):
@@ -256,7 +290,9 @@ try:
     elif os.path.lexists('/workspace/package-lock.json') or os.path.lexists('/workspace/pnpm-lock.yaml'):
         raise ValueError('dependencies_invalid: copied lock appeared after admission')
     go_modules = config.get('goModules')
-    if go_modules:
+    if config.get('setupCache'):
+        pass
+    elif go_modules:
         for name, key in [('go.mod', 'go_mod_sha256'), ('go.sum', 'go_sum_sha256')]:
             data = b''
             if os.path.lexists('/workspace/' + name):

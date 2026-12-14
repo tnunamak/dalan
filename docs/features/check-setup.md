@@ -1,0 +1,58 @@
+# Checks for any language: setup and toolchains
+
+A check runs in a sandbox with no network. A Node.js or Go repository gets its dependencies from Dalan's own preparers. Every other repository gets them from the check's `setup` command. The owner's check definition in `checks.json` declares it:
+
+```json
+{
+  "argv": ["uv", "run", "--offline", "--frozen", "pytest", "-q"],
+  "setup": { "argv": ["uv", "sync", "--frozen"], "inputs": ["pyproject.toml", "uv.lock"] },
+  "host_budget": { "cpu_ms": 900000, "wall_ms": 1200000, "memory_bytes": 6442450944, "processes": 512, "disk_write_bytes": 2147483648, "output_bytes": 262144 }
+}
+```
+
+`dalan checks enable OWNER/REPO` writes a definition like this for Python, Rust, Java, Ruby and .NET repositories. See [tested results](tested-results.md).
+
+## What setup does
+
+- **When it runs.** The first time a check needs it. It runs again only when its key changes.
+- **Where it runs.** In the same sandbox and resource budget as the check, with three differences:
+  - The network is on.
+  - It runs on the job's base commit, not on the worker's changes.
+  - `/cache` is kept after it ends.
+- **What a check sees.** Later checks see that `/cache` read-only, through a copy-on-write layer. A check can write there, but its writes disappear when it ends, and the stored copy never changes.
+- **The key.** The base-commit bytes of the files in `inputs`, the setup command, and the toolchain the sandbox uses. Change any of them and setup runs again.
+- **A job that edits an input.** If a job changes a file listed in `inputs`, its checks are refused with `dependencies_changed_by_job`. The prepared environment would not match the files under test.
+- **When setup fails.** The check reports `dependencies_install_failed` with the last 2 KiB of setup output, and nothing is stored.
+- **Size limit.** A prepared environment may hold up to 8 GiB.
+- **Where entries live.** Under `~/.dot-bridge/prepared-env` in the bridge's home.
+
+The sandbox points each package manager at `/cache`, so whatever setup installs is where the check looks for it:
+
+| Variable | Value |
+|---|---|
+| `UV_CACHE_DIR`, `UV_PROJECT_ENVIRONMENT`, `UV_PYTHON_INSTALL_DIR` | `/cache/uv`, `/cache/venv`, `/cache/uv-python` |
+| `PIP_CACHE_DIR` | `/cache/pip` |
+| `CARGO_HOME` | `/cache/cargo` |
+| `GOMODCACHE` | `/cache/go/pkg/mod` |
+| `MAVEN_OPTS` | `-Dmaven.repo.local=/cache/m2` |
+| `GRADLE_USER_HOME` | `/cache/gradle` |
+| `BUNDLE_PATH` | `/cache/bundle` |
+| `NUGET_PACKAGES`, `DOTNET_CLI_HOME` | `/cache/nuget`, `/cache/dotnet` |
+
+## Toolchains
+
+The sandbox sees `/usr`, `/lib` and `/etc/alternatives`, so it finds any command installed there. For any other command that a check or setup names (`uv`, `cargo`, `mvn`), the bridge searches `DALAN_TOOL_PATH` and then its own `PATH`. It then makes that command visible, read-only:
+
+- **mise and rustup shims** are replaced by the real binary they select for the repository.
+- **A binary inside a versioned toolchain directory** brings the whole directory, at the same path, with its `bin` on `PATH`. This covers a mise install, a rustup toolchain, an SDKMAN or asdf candidate, a pyenv version, `~/.dotnet`, `/opt/NAME` and `/usr/local/go`.
+- **Any other binary**, such as a single `uv` in `~/.local/bin`, is placed alone in the sandbox's `bin` directory.
+
+Nothing else from the owner's home directory is visible. When a command cannot be found, the check is refused with `toolchain_missing` and the command's name.
+
+`dalan checks enable` stores your shell's `PATH` as `DALAN_TOOL_PATH` in the bridge service environment. If you install a toolchain later, run `dalan checks enable` again, or add its directory to that variable.
+
+## Security
+
+Setup runs code with network access: build backends, dependency build scripts and Maven or Gradle plugins. That code is the owner's repository at the pinned base commit and its locked dependencies, which is the same code the owner's own CI runs. The worker cannot change it. The sandbox has an isolated home directory and no credentials. Sensitive paths stay masked, and the only parts of `/etc` it can see are DNS settings and CA certificates. Setup is opt-in: it runs only when the owner's check definition declares it.
+
+Design: [any client, any repository](../design/any-client-any-repo.md), Design 1.
