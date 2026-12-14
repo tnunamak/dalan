@@ -196,7 +196,12 @@ Before assigning arms, freeze task IDs, full intent and immutable repo input, st
 
 Proposed preregistration threshold for review before the first outcome: use by the intended requester before the frozen boundary plus independent acceptance is primary. Require at least five independently favorable discordant blocks, superiority to current practice by a one-sided paired sign test below 0.05, and no lower matched success count than the simple baseline. Fix the sample size and cluster/attrition rule before enrollment, with exact uncertainty and all missing rows reported. Require zero wrong-owner/stale effects, extra authoritative commitments, prohibited account launches, fabricated verification or unearned qualification. Do not increase avoidable urgent waiting or median active coordination from the matched current workflow. Record quality, timing, requester and human effort, and resource bounds separately. A cohort that cannot separate arms or correlated failures leaves the comparative claim open.
 
-<<<<<<< HEAD
+### Admission: repository paths and external input labels
+
+Resolve repository paths against the pinned primary checkout. Names from already admitted inputs, such as an owner-uploaded snapshot file, an attached tool's exact file selector, or the name of an auxiliary repository declared by an attached tool, may be mentioned without adding them to the primary checkout. A repository name is not permission to infer or scan its paths. An actual primary-tree file still follows the normal scope rules, even if another input uses the same name.
+
+Use `external:report.json` in a brief for a non-repository label that is context only. This annotates that occurrence; it creates no file access or authority to call a tool and does not alter explicit read lists, repository scope, output paths, diffs, or sensitive exclusions. Unbound bare filenames still require correction: give the full repository path, attach the input explicitly, or mark the mention as context only.
+
 ## W4: admission truth and finite settlement
 
 **Adopted design, not implemented or qualified.** An admitted request has an original deadline and a reserved, attributable outcome even when the worker or requester disappears. A broken business record in a healthy Store can be isolated without stalling neighboring jobs. A fault says what cannot be proved; it does not manufacture a result, physical stop, or release of capacity. The R5 independent review was SOUND with no P1; the residuals are incorporated below.
@@ -257,13 +262,6 @@ This replaces the W4 R4 design and keeps its typed inputs and bounded internal s
 **Completeness under identified conditions.** Every admitted open obligation has one registered stable envelope and a protected fate: an independently supported state/result, explicit original-operation uncertainty, or a deterministic isolated fault acknowledgement. Qualified healthy progress is tenant-local with proved deadline position, finite bounded durable work per turn, reserved service and conservative time; no worker or requester participation is needed to settle. An unproved envelope, Store, clock, repair or restore is visible unavailability, not a wall-clock or effect guarantee. A quarantined job has no new authority; its unknown result, protected old fences and withheld capacity do not block unrelated tenants. Independent witness, authorized readback, authorization, effect/stop, slot release and delivery are distinct. No route is certified by this reasoning alone.
 
 **Prior art.** SQLite [SAVEPOINT](https://www.sqlite.org/lang_savepoint.html) makes a local rollback boundary inside a writer transaction and [transactions](https://www.sqlite.org/lang_transaction.html) define lock and commit behavior; neither guarantees fairness, verified writer cancellation or durable deadlines. The Google [Spanner paper](https://research.google/pubs/spanner-googles-globally-distributed-database-2/) motivates explicit clock uncertainty; this proposal requires its own bounded interval evidence, not Spanner. The [OCI content descriptor](https://github.com/opencontainers/image-spec/blob/main/descriptor.md) separates digest, media type and size; W4 additionally binds owner grant and lineage, not an OCI runtime. Kubernetes [resource quotas](https://kubernetes.io/docs/concepts/policy/resource-quotas/) are a useful analogy for scoped ceilings, not for reserved deadline service. These are analogues, not imported capabilities.
-=======
-### Admission: repository paths and external input labels
-
-Resolve repository paths against the pinned primary checkout. Names from already admitted inputs, such as an owner-uploaded snapshot file, an attached tool's exact file selector, or the name of an auxiliary repository declared by an attached tool, may be mentioned without adding them to the primary checkout. A repository name is not permission to infer or scan its paths. An actual primary-tree file still follows the normal scope rules, even if another input uses the same name.
-
-Use `external:report.json` in a brief for a non-repository label that is context only. This annotates that occurrence; it creates no file access or authority to call a tool and does not alter explicit read lists, repository scope, output paths, diffs, or sensitive exclusions. Unbound bare filenames still require correction: give the full repository path, attach the input explicitly, or mark the mention as context only.
->>>>>>> origin/main
 
 ## Execution graph
 
