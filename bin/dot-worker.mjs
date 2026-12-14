@@ -795,14 +795,17 @@ async function main() {
       if(!id) throw Object.assign(new Error(`get needs a request ID: ${cli} get REQUEST_ID (list your jobs with: ${cli} inbox --all)`),{fix:[findRecentJobs()]});
       if(w2Report) {
         if(id.startsWith('msg_')||w2||args.includes('--peek'))throw new Error('usage: dalan get JOB_ID --w2-report [--json]');
-        const owner=receipt(id).token;
-        const exact=await readW2ReportViaOwner(request,(route,options)=>adminRequest(socket,route,options),id,owner);
+        const original=receipt(id);
+        const consent=reconcileW2SubmitConsent(id,null,original);
+        const exact=await readW2ReportViaOwner(request,(route,options)=>adminRequest(socket,route,options),id,original.token,consent);
         result=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(exact));
         break;
       }
       if(w2) {
         if(id.startsWith('msg_')||args.includes('--peek'))throw new Error('usage: dalan get JOB_ID --w2-inbox [--json]');
-        result=await readW2InboxViaOwner(request,id,receipt(id).token);
+        const original=receipt(id);
+        const consent=reconcileW2SubmitConsent(id,null,original);
+        result=await readW2InboxViaOwner(request,id,original.token,consent);
         if(!json&&process.stdout.isTTY){result=formatW2Inbox(result);plainOutput=true;}
         break;
       }

@@ -80,6 +80,56 @@ test('explicit W2 retention consent never weakens or resubmits the saved origina
     horizon:{...accepted.w2_return.horizon,seconds:60}}}),/exact W2 submit receipt/u);
 });
 
+
+test('W2 recovery cannot substitute a different horizon for the saved original consent',async()=>{
+  const {parseW2SubmitConsent,reconcileW2SubmitConsent}=await import('../src/w2-submit-consent.mjs');
+  const {readW2InboxViaOwner,readW2ReportViaOwner}=await import('../src/w2-owner-inbox.mjs');
+  const id='fixture-readback-original', owner='fictional-owner-reference';
+  const opted=parseW2SubmitConsent(id,{minimum:'2678400',shorter:'60'});
+  const saved=reconcileW2SubmitConsent(id,null,JSON.parse(JSON.stringify({request_id:id,w2_submission:opted})));
+  const horizon={kind:'owner-report',minimum_seconds:2678400,seconds:60};
+  const pending={state:'pending',horizon};
+  const gap={state:'gap',reason:'terminal_journal_missing',horizon};
+  const ready={state:'terminal',outcome:'completed',horizon,event_sequence:1,receipt_id:'fixture-receipt',
+    occurred_at:'2034-01-01T00:00:00.000Z',artifact:{state:'ready',kind:'owner-report',
+      artifact_id:'art_fixture_expected',size:body.length,sha256:digest,expires_at:'2034-01-01T00:01:00.000Z'}};
+  let observed=pending, reads=0, downloads=0;
+  const request=async(path,method,payload,headers)=>{
+    reads++;
+    assert.deepEqual([path,method,payload,headers],['/owner/v1/job?id='+id+'&projection=w2-inbox','GET',null,{'x-owner-capability':owner}]);
+    return {kind:'w2-owner-inbox',request_id:id,w2_return:observed};
+  };
+  const report=async(_path,_options)=>{downloads++;return {bytes:body,sha256:digest,requestId:id,receiptId:ready.receipt_id};};
+  const read=consent=>readW2InboxViaOwner(request,id,owner,consent);
+  const archive=consent=>readW2ReportViaOwner(request,report,id,owner,consent);
+
+  assert.deepEqual((await read(saved)).w2_return,pending);
+  observed=gap;
+  assert.deepEqual((await read(saved)).w2_return,gap);
+  await assert.rejects(archive(saved),/No verified W2 report/u);
+  const incompatible=[
+    {state:'not_requested'},
+    {...ready,horizon:{...horizon,seconds:59}},
+    {...ready,horizon:{...horizon,minimum_seconds:60}},
+    {...ready,artifact:{...ready.artifact,expires_at:'2034-01-01T00:01:01.000Z'}},
+  ];
+  for(const result of incompatible) {
+    observed=result;
+    await assert.rejects(read(saved),/saved W2 consent/u);
+    await assert.rejects(archive(saved),/saved W2 consent/u);
+  }
+  const before=reads;
+  await assert.rejects(read({...saved,command_key:'different'}),/saved original request/u);
+  await assert.rejects(read({...saved,request_id:'another-fixture-job'}),/saved original request/u);
+  assert.equal(reads,before,'invalid local evidence cannot contact the bridge');
+  assert.equal(downloads,0,'metadata is never permission to fetch bytes for a different lifetime');
+
+  observed=ready;
+  assert.deepEqual(await archive(saved),body);
+  assert.equal(downloads,1);
+  observed={state:'not_requested'};
+  assert.deepEqual((await read(null)).w2_return,observed,'legacy original owners keep the existing read scope');
+});
 test('W2 report readback binds the original receipt, bytes and accepted horizon',t=>{
   const f=setup(t);
   f.tx(()=>{f.insertJob();f.bind({seconds:60,minimum_seconds:61});f.insertArtifact();});
@@ -211,6 +261,8 @@ test('native ordinary Store keeps one return through rollback, owner re-open and
   assert.equal(store.readW2Inbox(requestId,owner).artifact.state,'ready');
 
   const {serveW2ReportProjection,readW2ReportViaOwner}=await import('../src/w2-owner-inbox.mjs');
+  const {parseW2SubmitConsent}=await import('../src/w2-submit-consent.mjs');
+  const fixtureConsent=parseW2SubmitConsent(requestId,{minimum:String(frozen.minimum_seconds)});
   const fakeInbox=(_route,_method,_body,headers)=>({kind:'w2-owner-inbox',request_id:requestId,
     w2_return:store.readW2Inbox(requestId,headers['x-owner-capability'])});
   const fakeArchive=(route,options)=>{
@@ -226,7 +278,7 @@ test('native ordinary Store keeps one return through rollback, owner re-open and
     }}),true);
     return result;
   };
-  const archived=await readW2ReportViaOwner(fakeInbox,fakeArchive,requestId,owner);
+  const archived=await readW2ReportViaOwner(fakeInbox,fakeArchive,requestId,owner,fixtureConsent);
   assert.equal(JSON.parse(archived.toString('utf8')).result,result);
   assert.equal(createHash('sha256').update(archived).digest('hex'),ready.artifact.sha256);
   const archiveRef={receiptId:ready.receipt_id,artifactId:ready.artifact.artifact_id,

@@ -1,5 +1,6 @@
 import {createHash} from 'node:crypto';
 import {ownerAccessError} from './requester-advice.mjs';
+import {expectedW2ReadbackHorizon} from './w2-submit-consent.mjs';
 
 // Read-only recovery of one original request. No cursor, installation claim, notification or legacy fallback.
 const jobPath='/owner/v1/job';
@@ -44,13 +45,33 @@ export function serveW2InboxProjection({store,requestId,operation,parameters,own
   return true;
 }
 
+
+function confirmSavedHorizon(w2,expected) {
+  if(!expected)return;
+  const observed=w2.horizon;
+  const exactLifetime=observed?.kind===expected.kind&&observed.seconds===expected.seconds&&
+    observed.minimum_seconds===expected.minimum_seconds;
+  let exactExpiry=true;
+  if(w2.artifact?.state==='ready') {
+    const started=Date.parse(w2.occurred_at), expires=Date.parse(w2.artifact.expires_at);
+    exactExpiry=Number.isSafeInteger(started)&&Number.isSafeInteger(expires)&&
+      new Date(started).toISOString()===w2.occurred_at&&new Date(expires).toISOString()===w2.artifact.expires_at&&
+      expires===started+expected.seconds*1000;
+  }
+  if(!exactLifetime||!exactExpiry)
+    throw Object.assign(new Error('The bridge did not confirm the saved W2 consent; check the original request. No report was fetched.'),
+      {local_code:'w2_readback_consent_unconfirmed'});
+}
+
 /** CLI uses the saved original owner receipt already resolved by the caller, never an operator key. */
-export async function readW2InboxViaOwner(request,requestId,owner) {
+export async function readW2InboxViaOwner(request,requestId,owner,savedConsent) {
+  const expected=expectedW2ReadbackHorizon(requestId,savedConsent);
   if(typeof owner!=='string'||!owner)throw new Error('W2 inbox requires the original owner receipt');
   const route=jobPath+'?id='+encodeURIComponent(requestId)+'&projection='+projection;
   const row=await request(route,'GET',null,{'x-owner-capability':owner});
   if(!exact(row,['kind','request_id','w2_return'])||row.kind!==kind||row.request_id!==requestId||!validRecovery(row.w2_return))
     throw new Error('The bridge did not return an exact W2 inbox response; no full job was fetched instead.');
+  confirmSavedHorizon(row.w2_return,expected);
   return row;
 }
 
@@ -95,8 +116,8 @@ export function serveW2ReportProjection({store,method,parameters,owner,res}) {
 }
 
 /** Client accepts only bytes from the exact W2 receipt, never the older unqualified artifact response. */
-export async function readW2ReportViaOwner(request,requestArchive,requestId,owner) {
-  const {w2_return:row}=await readW2InboxViaOwner(request,requestId,owner);
+export async function readW2ReportViaOwner(request,requestArchive,requestId,owner,savedConsent) {
+  const {w2_return:row}=await readW2InboxViaOwner(request,requestId,owner,savedConsent);
   if(row.state!=='terminal'||!shortId(row.receipt_id)||row.artifact.state!=='ready')
     throw new Error('No verified W2 report is available for this request; use --w2-inbox for status.');
   const {artifact_id:artifactId,size,sha256}=row.artifact, receiptId=row.receipt_id;

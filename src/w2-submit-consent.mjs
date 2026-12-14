@@ -90,3 +90,9 @@ export function assertW2SubmitReceipt(intent,reply) {
       {local_code:'w2_submit_unconfirmed',request_certainty:'unconfirmed'});
   }
 }
+
+/** Compare recovery to the original keyed consent without changing owner scope or negotiating another horizon. */
+export function expectedW2ReadbackHorizon(requestId,savedIntent) {
+  if(savedIntent===null||savedIntent===undefined)return null;
+  return normalizeW2Horizon(checkedIntent(requestId,savedIntent).w2_return);
+}
