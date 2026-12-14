@@ -606,6 +606,7 @@ export class Store {
       CREATE INDEX IF NOT EXISTS assignments_worker_status ON assignments(target_worker,status,valid_until,valid_until_source,request_id);
       CREATE INDEX IF NOT EXISTS claims_claimed_at ON claims(claimed_at);
       CREATE INDEX IF NOT EXISTS claims_acquisition ON claims(acquisition_id);
+      CREATE INDEX IF NOT EXISTS check_jobs_pending_stop ON check_jobs(request_id,claim_id) WHERE status='running' OR stop_verified IS NOT 1;
       -- History reads use the expression explicitly, so live lane joins keep their existing access path.
       CREATE INDEX IF NOT EXISTS claims_worker_time ON claims(CAST(worker AS TEXT), claimed_at);`);
   }
@@ -2470,7 +2471,8 @@ export class Store {
     return this.workerRunCap(earliest);
   }
   requireOpenWorkerRunCap(cap) {
-    if(this.workerRunCapEnded(cap))throw new Error('run_cap_ended: this acquisition has ended; use a fresh acquisition_id in a new run');
+    if(this.workerRunCapEnded(cap))
+      throw Object.assign(new Error('run_cap_ended: this acquisition has ended; use a fresh acquisition_id in a new run'),{code:'run_cap_ended'});
   }
   setClaimDeadlineInTransaction(id,leaseMs,runTimeoutMs=null,handoffStartMs=null,runCap=null) {
     const claim=this.db.prepare('SELECT claim_id,epoch,last_claim_activity_at,claimed_at FROM claims WHERE request_id=?').get(id);
@@ -2596,6 +2598,14 @@ export class Store {
   // A takeover excludes the claim being replaced; changing or removing the profile cannot hide other active work.
   activeClaims(subject,worker,exceptId=null) {
     return this.db.prepare("SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active' AND c.worker=? AND (c.lane_scope='worker' OR c.lane_key=?) AND c.request_id IS NOT ?").all(worker,subject,exceptId);
+  }
+  ordinaryLaneOccupancy(subject,worker,exceptId=null,active=this.activeClaims(subject,worker,exceptId),stops=this.localHostStopCharges(worker)) {
+    if(!stops.length)return active.length;
+    const charged=new Set(active.map(row=>row.request_id));
+    // Use the recorded lane binding, just as activeClaims does. In particular,
+    // reconfiguration must not turn an old subject charge into a shared worker charge.
+    for(const row of stops)if(row.lane_scope==='worker'||row.lane_key===subject)charged.add(row.request_id);
+    return charged.size;
   }
   subscriptionFreeLanes(sub,laneCapacity=this.limits.laneCapacity??6,claimCapacity=this.capacity,requestId=null) {
     const reserved=this.admissionReservation(sub.worker);
@@ -3012,12 +3022,20 @@ export class Store {
     this.startHeldHandoff(id,claimId,claim.subject,worker,claim.connection_id);
     return this.recordSuccessfulClaimWork(id,claimId,claim.subject,worker,claim.connection_id);
   }); }
-  assertUnstartedClaimRoom(subject,worker,id) {
+  ordinaryUnstartedClaimRoom(subject,worker,excludeId=null) {
     const max=this.limits.maxUnstartedClaims??0;
-    if(max===0)return;
+    if(max===0)return null; // disabled, not exhausted
+    const held=this.db.prepare(`SELECT c.* FROM claims c JOIN assignments a USING(request_id)
+      WHERE c.subject=? AND c.worker=? AND (? IS NULL OR c.request_id<>?) AND c.state='active'
+      AND a.status='claimed' AND a.cancelled_at IS NULL AND c.last_successful_work_at IS NULL`)
+      .all(subject,worker,excludeId,excludeId);
+    const used=held.filter(c=>!this.isProtocolJob(c.request_id)&&!this.leaseExpired(c)).length;
+    return Math.max(0,max-used);
+  }
+  assertUnstartedClaimRoom(subject,worker,id) {
+    if((this.limits.maxUnstartedClaims??0)===0)return;
     if(!this.db.isTransaction)throw new Error('unstarted claim check requires a caller-owned transaction');
-    const held=this.db.prepare("SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE c.subject=? AND c.worker=? AND c.request_id<>? AND c.state='active' AND a.status='claimed' AND a.cancelled_at IS NULL AND c.last_successful_work_at IS NULL").all(subject,worker,id);
-    if(held.filter(c=>!this.isProtocolJob(c.request_id)&&!this.leaseExpired(c)).length>=max)
+    if(this.ordinaryUnstartedClaimRoom(subject,worker,id)===0)
       throw Object.assign(new Error('unstarted_claim_limit: unstarted claim allowance exhausted; start or finish one before claiming another'),{code:'unstarted_claim_limit'});
   }
   refreshClaimActivity(id,claimId) {
@@ -4117,14 +4135,22 @@ export class Store {
         return {plan:previous,retry:true};
       }
       if(this.paused()) throw new Error(pausedClaimMessage);
-      const ids=available>0?this.listPending(worker,{batch:true}).filter(item=>!item.blocked)
-        .slice(0,Math.min(next,available)).map(item=>item.request_id):[];
-      const slots=Array.from({length:next},(_,slot)=>slot<ids.length?
-        {slot,request_id:ids[slot],status:'pending'}:
-        {slot,status:'not_granted',reason:slot>=available?'capacity_unavailable':'no_eligible_work'});
+      const eligible=available>0?this.ordinaryBatchReady(worker,Math.min(next,Math.floor(available))).map(item=>item.request_id):[];
+      // Advice may predate a competing claim. Do not prepare work for a slot
+      // the current allowance already rules out; the grant guard still rechecks after preflight.
+      const unstarted=this.ordinaryUnstartedClaimRoom(subject,worker);
+      const ids=unstarted===null?eligible:eligible.slice(0,unstarted);
+      const slots=Array.from({length:next},(_,slot)=>{
+        if(slot<ids.length)return {slot,request_id:ids[slot],status:'pending'};
+        if(unstarted!==null&&slot>=unstarted&&(slot<eligible.length||slot>=available&&unstarted<=available)) {
+          return {slot,...(eligible[slot]?{request_id:eligible[slot]}:{}),status:'not_granted',reason:'unstarted_claim_limit'};
+        }
+        return {slot,status:'not_granted',reason:slot>=available?'capacity_unavailable':'no_eligible_work'};
+      });
       // Keep format 2 slot keys on rollback. Older readers see replay-only
       // even if the new plan sealed zero grants.
-      const fresh={parameters,ids,format:2,granted:true,settlement:{sealed:false,slots}};
+      const queue_entries=ids.map(id=>this.batchQueueEntry(id));
+      const fresh={parameters,ids,queue_entries,format:2,granted:true,settlement:{sealed:false,slots}};
       this.db.prepare('INSERT INTO bridge_state(key,value) VALUES(?,?)').run(key,JSON.stringify(fresh));
       return {plan:fresh,retry:false,runCap:this.acquireWorkerRunCap(worker,subject,acquisitionId)};
     });
@@ -4140,7 +4166,22 @@ export class Store {
         const refused=new Map();
         try {
           for(const [slot,id] of plan.ids.entries()) {
-            if(this.batchPlan(key).settlement.sealed) break;
+            const livePlan=this.batchPlan(key);
+            if(livePlan.settlement.sealed) break;
+            // A preceding slot may have waited in preflight. Check the exact
+            // connection again before starting any fresh preparation. A revoked
+            // caller receives no receipt; finally still seals the issued prefix.
+            this.assertLiveConnection(id,worker,connectionId);
+            const preparationRefusal=this.paused()?'admission_paused':
+              this.workerRunCapEnded(runCap)?'run_cap_ended':
+              !this.matchesBatchQueueEntry(livePlan,slot,id)?'queue_entry_changed':
+              this.ordinaryUnstartedClaimRoom(subject,worker,id)===0?'unstarted_claim_limit':
+              this.workerClaimSlotRefusal(worker,id)?'capacity_unavailable':
+              !this.ordinaryBatchOriginalReady(id)?'claim_refused':null;
+            if(preparationRefusal) {
+              refused.set(slot,preparationRefusal);
+              continue;
+            }
             try {
               const reply=await grant(id,perJob(id,slot),'queued',runCap);
               if(!reply) break; // The transport stopped asking for more grants.
@@ -4149,7 +4190,10 @@ export class Store {
                 continue;
               }
             } catch(error) {
-              if(error?.code==='unstarted_claim_limit') refused.set(slot,'unstarted_claim_limit');
+              if(['unstarted_claim_limit','queue_entry_changed','run_cap_ended'].includes(error?.code))
+                refused.set(slot,error.code);
+              if(error?.code==='capacity_full'||error?.message==='capacity_full') refused.set(slot,'capacity_unavailable');
+              if(error?.message===pausedClaimMessage) refused.set(slot,'admission_paused');
             }
             // If a grant committed before the reply failed, preserve the issued prefix.
             // A refusal before commit affects only this slot, not the remaining planned jobs.
@@ -4164,22 +4208,47 @@ export class Store {
     }
 
     const settled=this.sealBatchPlan(key);
-    const claims=[];
-    for(const [slot,id] of plan.ids.entries()) {
-      if(settled.settlement&&settled.settlement.slots[slot].status!=='granted') continue;
+    const candidates=[];
+    const currentHeld=(id,slot)=>{
+      const recorded=settled.settlement?.slots[slot];
+      if(settled.settlement&&recorded?.status!=='granted')return null;
       const held=this.db.prepare("SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE c.request_id=? AND a.status='claimed' AND a.cancelled_at IS NULL").get(id);
-      if(held?.worker!==worker||!this.isExactClaimRetry(held,claimant,subject,perJob(id,slot))) continue;
+      if(held?.worker!==worker||!this.isExactClaimRetry(held,claimant,subject,perJob(id,slot)))return null;
+      if(recorded&&(recorded.claim_id!==held.claim_id||recorded.epoch!==held.epoch))return null;
+      this.assertRetryConnection(id,held,worker,connectionId);
+      this.assertAttachmentRecipientQualified(id);
+      return held;
+    };
+    for(const [slot,id] of plan.ids.entries()) {
       try {
-        this.assertRetryConnection(id,held,worker,connectionId);
+        const held=currentHeld(id,slot);
+        if(!held)continue;
         const reply=firstReplies.get(id)??await grant(id,perJob(id,slot),'retry');
-        if(reply?.claim_id===held.claim_id&&!reply.error) claims.push(reply);
+        if(reply?.claim_id===held.claim_id&&!reply.error)candidates.push({slot,id,reply,epoch:held.epoch});
       } catch { /* Current holder authority can change while the receipt remains sealed. */ }
     }
-    this.assertLiveConnection(acquisitionId,worker,connectionId);
+    // A later reply can have awaited preflight or readback after an earlier one was collected.
+    // Use one bounded local snapshot before disclosure; historical slots are not current authority.
+    const claims=this.transaction(()=>{
+      this.assertLiveConnection(acquisitionId,worker,connectionId);
+      return candidates.flatMap(({slot,id,reply,epoch})=>{
+        try {
+          const held=currentHeld(id,slot);
+          return held?.claim_id===reply.claim_id&&held.epoch===epoch?[reply]:[];
+        } catch { return []; }
+      });
+    });
     if(!settled.settlement&&!claims.length) throw new Error('acquisition_id was already used for a batch whose claims have all ended; call claim again with a fresh acquisition_id');
     return {claims,retry,...(settled.settlement?{acquisition_receipt:{
       acquisition_id:acquisitionId,slots:settled.settlement.slots
     }}:{})};
+  }
+
+  // Like discovery, this is a read of known local blockers, not a fresh
+  // queue scan or a preflight. Neither admission nor expiry settlement runs here.
+  ordinaryBatchOriginalReady(id) {
+    return !!this.db.prepare(`SELECT 1 FROM assignments WHERE request_id=? AND ${live(this.nowMs())}
+      AND ${noPrClaimBlock('assignments')}`).get(id);
   }
 
   batchPlan(key) {
@@ -4198,6 +4267,39 @@ export class Store {
       this.db.prepare('UPDATE bridge_state SET value=? WHERE key=?').run(JSON.stringify(plan),key);
       return plan;
     });
+  }
+
+  batchQueueEntry(id) {
+    const entry=this.db.prepare(`SELECT a.target_worker,COALESCE(c.epoch,0) preceding_epoch,
+      CAST((SELECT max(l.rowid) FROM lifecycle_events l WHERE l.request_id=a.request_id
+        AND l.type='queued' AND l.reason IS NOT 'expired_requeued') AS TEXT) queue_event
+      FROM assignments a LEFT JOIN claims c USING(request_id)
+      WHERE a.request_id=? AND a.status='queued' AND a.cancelled_at IS NULL
+      AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=a.request_id)`).get(id);
+    // An epoch and a real queue event distinguish tenures even on the same
+    // wall-clock tick. A learned deadline refresh did not leave the queue.
+    return entry?[entry.target_worker,entry.preceding_epoch,entry.queue_event]:null;
+  }
+
+  matchesBatchQueueEntry(plan,slot,id) {
+    // Already-persisted pre-upgrade batches retain their replay behavior.
+    if(!Object.hasOwn(plan,'queue_entries'))return true;
+    const expected=plan.queue_entries?.[slot];
+    return plan.ids[slot]===id&&Array.isArray(expected)&&
+      JSON.stringify(expected)===JSON.stringify(this.batchQueueEntry(id));
+  }
+
+  assertBatchQueueEntry(id,acquisitionId) {
+    if(!this.db.isTransaction)throw new Error('batch queue entry check requires a caller-owned transaction');
+    const match=typeof acquisitionId==='string'&&/^batch_([a-f0-9]{64})_([0-7])$/.exec(acquisitionId);
+    if(!match)return;
+    const plan=this.batchPlan('claim_batch_v1_'+match[1]);
+    if(plan?.format!==2||!Object.hasOwn(plan,'queue_entries'))return;
+    const slot=Number(match[2]), pending=plan.settlement?.slots[slot];
+    if(plan.settlement?.sealed||pending?.status!=='pending'||pending.request_id!==id)
+      throw new Error('batch slot is no longer open');
+    if(!this.matchesBatchQueueEntry(plan,slot,id))
+      throw Object.assign(new Error('queue_entry_changed: a fresh batch is required for this queue entry'),{code:'queue_entry_changed'});
   }
 
   // Part of the claim transaction. A late grant rolls back completely if
@@ -4251,17 +4353,40 @@ export class Store {
       } catch { return true; }
     };
   }
-  listPending(worker='dot',{batch=false,handoffExclusions=null,signalCount=false,includeDeferred=false,pickupIds=null}={}) {
+  ordinaryBatchReady(worker,limit=50) {
+    if(!Number.isInteger(limit)||limit<0||limit>50)throw new Error('invalid batch ready limit');
+    return limit===0?[]:this.listPending(worker,{batch:true,batchReadyLimit:limit});
+  }
+  listPending(worker='dot',{batch=false,handoffExclusions=null,signalCount=false,includeDeferred=false,pickupIds=null,batchReadyLimit=null}={}) {
     const blocked=this.destinationBlockRecheck();
     const reservedId=this.admissionReservation(worker)?.request_id;
     const reserveOrder=(a,b)=>Number(b.request_id===reservedId)-Number(a.request_id===reservedId);
     let filler=!includeDeferred&&this.activeCallerReserve(worker)>0?this.fillerRoom(worker):Infinity;
-    const assignments=this.db.prepare(`SELECT request_id,payload,target_worker,execution,delivery,created_at,priority,review,reserve_hold,EXISTS(SELECT 1 FROM pr_claim_blocks b WHERE b.request_id=assignments.request_id) stale_pr,EXISTS(SELECT 1 FROM local_attachment_bindings b WHERE b.work=assignments.request_id) attachment_unqualified FROM assignments WHERE status='queued' AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=assignments.request_id) AND ${live(this.nowMs())}${batch&&this.workers.legacy?' AND skipped_at IS NULL':''}${signalCount?' AND target_worker=?':''} ORDER BY ${listOrder(this.workers.legacy,this.orderStamp('assignments'))}`).all(...(signalCount?[worker]:[])).filter(a=>!isReleaseProbeRow(a)&&this.mayAct(worker,a.request_id)&&this.protocolListingLive(a.request_id)&&this.repositoryOfferReady(JSON.parse(a.payload),worker)&&(!batch||!this.isProtocolJob(a.request_id)&&!this.pullQueue.row(a.request_id))).map(a=>({...a,blocked:!!a.attachment_unqualified||!!a.stale_pr||blocked(a.request_id,a)}))
+    const stream=batchReadyLimit!==null;
+    const query=this.db.prepare(`SELECT request_id,payload,target_worker,execution,delivery,created_at,priority,review,reserve_hold,EXISTS(SELECT 1 FROM pr_claim_blocks b WHERE b.request_id=assignments.request_id) stale_pr,EXISTS(SELECT 1 FROM local_attachment_bindings b WHERE b.work=assignments.request_id) attachment_unqualified FROM assignments WHERE status='queued' AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=assignments.request_id) AND ${live(this.nowMs())}${batch&&this.workers.legacy?' AND skipped_at IS NULL':''}${signalCount||stream?' AND target_worker=?':''} ORDER BY ${stream?'CASE WHEN request_id=? THEN 0 ELSE 1 END,':''}${listOrder(this.workers.legacy,this.orderStamp('assignments'))}`);
+    const bindings=[...(signalCount||stream?[worker]:[]),...(stream?[reservedId??null]:[])];
+    const visible=a=>!isReleaseProbeRow(a)&&this.mayAct(worker,a.request_id)&&this.protocolListingLive(a.request_id)&&this.repositoryOfferReady(JSON.parse(a.payload),worker)&&(!batch||!this.isProtocolJob(a.request_id)&&!this.pullQueue.row(a.request_id));
+    const classify=a=>({...a,blocked:!!a.attachment_unqualified||!!a.stale_pr||blocked(a.request_id,a)});
+    const display=a=>({kind:'assignment',request_id:a.request_id,title:JSON.parse(a.payload).brief.slice(0,160),created_at:a.created_at,...(a.blocked?{blocked:true,...(a.attachment_unqualified?{block_reason:'attachment_recipient_unavailable'}:a.stale_pr?{block_reason:'pr_head_mismatch'}:{})}:triageFields(JSON.parse(a.payload),a))});
+    if(stream) {
+      const ready=[];
+      // Rows already have reservation/priority/queue order. Continue through
+      // filtered or blocked rows, retaining at most the requested ready prefix.
+      for(const row of query.iterate(...bindings)) {
+        if(!visible(row))continue;
+        const candidate=classify(row);
+        if(candidate.blocked||candidate.reserve_hold!==1&&!(filler-- > 0))continue;
+        ready.push(display(candidate));
+        if(ready.length===batchReadyLimit)break;
+      }
+      return ready;
+    }
+    const assignments=query.all(...bindings).filter(visible).map(classify)
       .sort((a,b)=>Number(a.blocked)-Number(b.blocked)||reserveOrder(a,b))
       .filter(a=>handoffExclusions===null||!a.blocked&&a.request_id!==reservedId&&!handoffExclusions.has(a.request_id)&&!this.handoffLapsed(a.request_id,worker))
       .filter(a=>a.reserve_hold===1||filler-- > 0);
     if(signalCount)return assignments.reduce((n,item)=>n+Number(!item.blocked),0);
-    const displayed=assignments.slice(0,50).map(a=>({kind:'assignment',request_id:a.request_id,title:JSON.parse(a.payload).brief.slice(0,160),created_at:a.created_at,...(a.blocked?{blocked:true,...(a.attachment_unqualified?{block_reason:'attachment_recipient_unavailable'}:a.stale_pr?{block_reason:'pr_head_mismatch'}:{})}:triageFields(JSON.parse(a.payload),a))}));
+    const displayed=assignments.slice(0,50).map(display);
     if(batch) return displayed;
     const messages=this.listMessages(worker).map(({preview,...m})=>({kind:'message',request_id:m.message_id,title:preview,...m})).sort((a,b)=>a.created_at.localeCompare(b.created_at));
     const resumeAssignment=this.db.prepare('SELECT request_id,payload,target_worker,execution,delivery FROM assignments WHERE request_id=?');
@@ -4383,6 +4508,7 @@ export class Store {
       if(batchMode==='queued') {
         const selected=this.db.prepare('SELECT status,skipped_at FROM assignments WHERE request_id=?').get(id);
         if(selected?.status!=='queued'||(this.workers.legacy&&selected.skipped_at!==null)) throw new Error('batch assignment no longer eligible');
+        this.assertBatchQueueEntry(id,acquisitionId);
       }
       if(batchMode==='retry'&&!this.isExactClaimRetry(this.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id),claimant,subject,acquisitionId)) throw new Error('batch grant no longer live');
       return this.isProtocolJob(id)
@@ -4439,7 +4565,7 @@ export class Store {
     this.assertWorkerClaimSlot(worker,id);
     const reserved=this.admissionReservation(worker);
     const claimLimit=reserved?Math.min(capacity,this.limits.laneCapacity??6):capacity;
-    if(active.length+(reserved&&reserved.request_id!==id?1:0)>=claimLimit) throw new Error('capacity_full');
+    if(this.ordinaryLaneOccupancy(subject,worker,id,active)+(reserved&&reserved.request_id!==id?1:0)>=claimLimit) throw new Error('capacity_full');
     this.assertUnstartedClaimRoom(subject,worker,id);
     this.assertClaimGap(id,subject,worker,active);
     this.recordPrPreflight(id,'claim',JSON.parse(a.payload),preflight,!!old);
@@ -4467,7 +4593,9 @@ export class Store {
     } else this.db.prepare('INSERT INTO claims(request_id,claimant,claim_id,claimed_at,subject,last_claim_activity_at,last_seen_note_seq,worker,lane_key,lane_scope,acquisition_id,lease_ms,connection_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id,claimant,claimId,claimedAt,subject,claimedAt,seen,worker,laneKey,laneScope,acquisitionId,leaseMs,connectionId??null);
     this.setClaimDeadlineInTransaction(id,leaseMs,runTimeoutMs,handoffStartMs,runCap);
     if(a.status==='queued') {
-      this.recordPassedOver(id,worker);
+      // A bridge-selected batch or handoff is not a worker jumping the line.
+      // Earlier work may have been refused or not available on this route.
+      if(batchMode!=='queued'&&handoffStartMs===null)this.recordPassedOver(id,worker);
       this.db.prepare("UPDATE assignments SET eligible_since=NULL WHERE target_worker=? AND status='queued' AND request_id<>? AND eligible_since IS NOT NULL").run(worker,id);
     }
     this.db.prepare("UPDATE assignments SET status='claimed',listed_count=0,last_listed_at=NULL,skipped_at=NULL,eligible_since=NULL,passed_over=0 WHERE request_id=?").run(id);
@@ -4654,11 +4782,14 @@ export class Store {
     return null;
   }
   batchClaimRoom(subject,worker,laneCapacity,claimCapacity) {
-    const ready=this.listPending(worker,{batch:true}).filter(item=>!item.blocked);
+    const ready=this.ordinaryBatchReady(worker);
     const free_lanes=this.freeLanes(subject,worker,laneCapacity,claimCapacity);
     const reservedId=this.readyReservedLane(subject,worker,ready,laneCapacity,claimCapacity);
     const laneCredit=free_lanes+Number(!!reservedId);
-    return {ready,ready_queued:ready.length,free_lanes,reservedId,...this.claimRoomWithinGap(subject,worker,laneCredit)};
+    const {available,gap_wait_ms}=this.claimRoomWithinGap(subject,worker,laneCredit);
+    const unstarted=this.ordinaryUnstartedClaimRoom(subject,worker);
+    return {ready,ready_queued:ready.length,free_lanes,reservedId,gap_wait_ms,
+      available:Math.min(available,unstarted??Infinity),unstarted_claim_limited:available>0&&unstarted===0};
   }
   claimRoomWithinGap(subject,worker,laneCredit) {
     const gap_wait_ms=this.claimGapRemainingMs(null,subject,worker);
@@ -4690,21 +4821,27 @@ export class Store {
       free<lanesFree?`${lanesFree} ${lanesFree===1?'lane':'lanes'} free, ${next.length} suggested`:`${free} ${free===1?'lane':'lanes'} free`;
     return {next_queued:next,next_action:`${all.length} queued and ${lanes}: claim ${next.map(x=>x.request_id).join(', ')} now (oldest first)`};
   }
+  // Advisory preparation and authoritative admission use the same worker/filler limits.
+  workerClaimSlotRefusal(worker,id) {
+    const max=this.workerMaxClaims(worker);
+    if(max!==null) {
+      const reserved=this.admissionReservation(worker);
+      const held=reserved&&reserved.request_id!==id?1:0;
+      const occupied=this.workerOccupiedClaims(worker,id);
+      if(occupied+held>=max) return {error:'capacity_full',worker,
+        message:occupied>=max?`Worker ${worker} has no free claim slots; live claims and unverified local host stops count`:`Worker ${worker} has a lane reserved for another request`};
+    }
+    if((this.limits?.workerCallerReserve?.[worker]??0)>0&&this.activeCallerReserve(worker)>0&&
+      this.db.prepare("SELECT reserve_hold FROM assignments WHERE request_id=? AND status='queued'").get(id)?.reserve_hold!==1&&this.fillerRoom(worker,id)<=0)
+      return {error:'capacity_full',message:'No background lane is available because of the caller reserve.',worker};
+    return null;
+  }
   // Every inactive-to-live transition must enforce the same worker cap.
   // An exact retry of an already live grant never reaches this gate.
   assertWorkerClaimSlot(worker,id) {
     if(!this.db.isTransaction)protocolError('transaction_required');
-    const max=this.workerMaxClaims(worker);
-    const reserved=this.admissionReservation(worker);
-    const held=reserved&&reserved.request_id!==id?1:0;
-    if(max!==null) {
-      const occupied=this.liveWorkerClaims(worker,id);
-      if(occupied+held>=max) throw new Error(JSON.stringify({error:'capacity_full',worker,
-        message:occupied>=max?`Worker ${worker} already holds its ${max} live claims`:`Worker ${worker} has a lane reserved for another request`}));
-    }
-    if((this.limits?.workerCallerReserve?.[worker]??0)>0&&this.activeCallerReserve(worker)>0&&
-      this.db.prepare("SELECT reserve_hold FROM assignments WHERE request_id=? AND status='queued'").get(id)?.reserve_hold!==1&&this.fillerRoom(worker,id)<=0)
-      throw new Error(JSON.stringify({error:'capacity_full',message:'No background lane is available because of the caller reserve.',worker}));
+    const refusal=this.workerClaimSlotRefusal(worker,id);
+    if(refusal)throw Object.assign(new Error(JSON.stringify(refusal)),{code:'capacity_full'});
   }
   callerCapacity(worker,limits=this.limits,capacity=this.capacity) {
     return Math.min(limits.laneCapacity??6,capacity,this.workerMaxClaims(worker,limits)??Infinity);
@@ -4734,9 +4871,8 @@ export class Store {
     return waiting;
   }
   fillerRoom(worker,exceptId=null) {
-    // Every live claim holds a lane, a running caller's too: room for a normal job is what is left after those and the lanes held for waiting callers.
-    const occupied=this.db.prepare("SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active' AND c.worker=? AND c.request_id IS NOT ?").all(worker,exceptId)
-      .filter(claim=>!this.leaseExpired(claim)).length;
+    // For capped workers a confirmed live lease and an unresolved host check on the same grant occupy one slot.
+    const occupied=this.workerMaxClaims(worker)===null?this.liveWorkerClaims(worker,exceptId):this.workerOccupiedClaims(worker,exceptId);
     const reserved=this.admissionReservation(worker);
     // The reserved request is already a waiting caller. Do not set aside its lane twice.
     const held=Math.max(this.activeCallerReserve(worker),reserved&&reserved.request_id!==exceptId?1:0);
@@ -4750,22 +4886,36 @@ export class Store {
     const ceiling=this.laneCeiling(worker,limits), learned=this.adaptive.effective(worker,ceiling);
     return learned<ceiling?learned:configured;
   }
-  liveWorkerClaims(worker,exceptId=null) {
+  liveWorkerClaimRows(worker,exceptId=null) {
     return this.db.prepare("SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active' AND c.worker=? AND c.request_id IS NOT ?").all(worker,exceptId)
-      .filter(claim=>!this.leaseExpired(claim)).length;
+      .filter(claim=>!this.leaseExpired(claim));
+  }
+  liveWorkerClaims(worker,exceptId=null) { return this.liveWorkerClaimRows(worker,exceptId).length; }
+  localHostStopCharges(worker) {
+    // The same sparse persisted stop evidence applies to both existing caps.
+    return this.db.prepare(`SELECT DISTINCT c.request_id,c.lane_scope,c.lane_key FROM check_jobs j JOIN claims c
+      ON c.request_id=j.request_id AND c.claim_id=j.claim_id
+      WHERE (j.status='running' OR j.stop_verified IS NOT 1) AND c.worker=?`).all(worker);
+  }
+  workerOccupiedClaims(worker,exceptId=null,stops=this.localHostStopCharges(worker)) {
+    const charged=new Set(this.liveWorkerClaimRows(worker,exceptId).map(row=>row.request_id));
+    // Even when this grant is the candidate, expiry or cancellation is not local stop proof.
+    for(const {request_id} of stops)charged.add(request_id);
+    return charged.size;
   }
   assertReservationLane(subject,worker,id) {
     const reserved=this.admissionReservation(worker);
     if(!reserved||reserved.request_id===id) return;
     const limit=Math.min(this.limits.laneCapacity??6,this.capacity);
-    if(this.activeClaims(subject,worker,id).length+1>=limit) throw new Error('capacity_full');
+    if(this.ordinaryLaneOccupancy(subject,worker,id)+1>=limit) throw new Error('capacity_full');
   }
   freeLanes(subject,worker='dot',laneCapacity=this.limits.laneCapacity??6,claimCapacity=this.capacity,requestId=null) {
-    const legacy=Math.min(laneCapacity,claimCapacity)-this.activeClaims(subject,worker).length;
+    const stops=this.localHostStopCharges(worker);
+    const legacy=Math.min(laneCapacity,claimCapacity)-this.ordinaryLaneOccupancy(subject,worker,null,undefined,stops);
     const max=this.workerMaxClaims(worker);
     const reserved=this.admissionReservation(worker);
     const held=reserved&&reserved.request_id!==requestId?1:0;
-    return Math.max(0,(max===null?legacy:Math.min(legacy,max-this.liveWorkerClaims(worker)))-held);
+    return Math.max(0,(max===null?legacy:Math.min(legacy,max-this.workerOccupiedClaims(worker,null,stops)))-held);
   }
   quiesceCounts() {
     const live=this.db.prepare("SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active'").all();

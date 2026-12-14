@@ -30,10 +30,14 @@ export function createW1PickupObservationFixture({enabled=false,threshold=360_00
     if(!r||!e||!Object.hasOwn(issuerFor,e.kind)||issuerFor[e.kind]!==e.issuer||
       !int(e.at)||e.at<r.lastAt||e.at>=r.cutoff) return false;
     switch(e.kind) {
-      case 'eligibility':return typeof e.ready==='boolean';
+      case 'eligibility':
+        // A recovery and a new stall need strictly ordered observations.
+        return typeof e.ready==='boolean' && (!e.ready || r.armed || r.recoveredAt===null || e.at>r.recoveredAt);
       case 'capacity':return int(e.available)&&int(e.until)&&e.until>e.at&&typeof e.held==='boolean';
       case 'transport':return ['ack','lost'].includes(e.state);
-      case 'recovered':return e.cause==='pickup'&&r.armed&&r.firstWorkAt===null;
+      case 'recovered':
+        // Recovery is a decision about this exact stall, not the whole attempt.
+        return e.cause==='pickup'&&r.armed&&r.firstWorkAt===null&&e.episode===r.episode&&e.at>r.episodeStartedAt;
       case 'substantive':return r.grantedAt!==null&&e.at>=r.grantedAt&&r.firstWorkAt===null;
       case 'grant':return r.grantedAt===null&&r.firstWorkAt===null;
       default:return true;
@@ -49,7 +53,8 @@ export function createW1PickupObservationFixture({enabled=false,threshold=360_00
       if(old) return out(old.cutoff===x.cutoff&&old.audience===x.audience&&old.route===x.route?'tracked':'unavailable');
       rows.push({tenant:x.tenant,id:x.id,epoch:x.epoch,audience:x.audience,route:x.route,
         cutoff:x.cutoff,lastAt:0,lastPoll:null,ready:false,capacity:null,transport:null,grantedAt:null,firstWorkAt:null,
-        eligibleWait:0,confirmedCapacityWait:0,episode:0,episodeWait:0,armed:false,intents:[]});
+        eligibleWait:0,confirmedCapacityWait:0,episode:0,episodeWait:0,episodeStartedAt:null,
+        recoveredAt:null,armed:false,intents:[]});
       return out('tracked');
     },
     record(exact,e) {
@@ -60,6 +65,7 @@ export function createW1PickupObservationFixture({enabled=false,threshold=360_00
         case 'eligibility':
           if(e.ready&&!r.armed) {
             r.episode++;
+            r.episodeStartedAt=e.at;
             r.episodeWait=0;
             r.armed=true;
           }
@@ -71,6 +77,7 @@ export function createW1PickupObservationFixture({enabled=false,threshold=360_00
         case 'grant':r.grantedAt=e.at;break;
         case 'substantive':r.firstWorkAt=e.at;break;
         case 'recovered':
+          r.recoveredAt=e.at;
           r.armed=false;
           r.ready=false;
           r.episodeWait=0;
@@ -88,7 +95,8 @@ export function createW1PickupObservationFixture({enabled=false,threshold=360_00
       return out('tracked',{
         route:snapshot.route,eligibleWait:snapshot.eligibleWait,confirmedCapacityWait:snapshot.confirmedCapacityWait,
         lastPoll:snapshot.lastPoll,transport:snapshot.transport,grantedAt:snapshot.grantedAt,
-        firstWorkAt:snapshot.firstWorkAt,intents:snapshot.intents,
+        firstWorkAt:snapshot.firstWorkAt,episode:snapshot.episode,episodeStartedAt:snapshot.episodeStartedAt,
+        recoveredAt:snapshot.recoveredAt,intents:snapshot.intents,
       });
     },
     due(exact,x) {

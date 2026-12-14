@@ -208,3 +208,541 @@ test('the original connection is required even when the sealed receipt has no li
   live=false;
   await assert.rejects(store.claimBatch(connected,impossible),/claimant connection is not live/);
 });
+
+function startupCreditFixture(t,ids) {
+  const store=new Store(':memory:',{now:()=>start,limits:{leaseMs:3600000,laneCapacity:6,maxUnstartedClaims:1}});
+  t.after(()=>store.db.close());
+  for(const request_id of ids) store.submit({
+    schema_version:1,request_id,brief:'Ordinary startup credit fixture.',inputs:[],
+    expected_output:'Result',execution_scope:'read-only',
+  },{mode:'none'},null,'owner');
+  return store;
+}
+
+test('StartupCreditOfferSeparatesFreeLanesAndRealWork',t=>{
+  const heldId='startup_held_fixture',next='startup_next_fixture';
+  const store=startupCreditFixture(t,[heldId,next]);
+  const claim=take(store);
+  const held=claim(heldId,'held-startup',undefined);
+  const room=()=>store.batchClaimRoom(subject,worker,6,6);
+  assert.deepEqual([room().free_lanes,room().ready_queued,room().available],[5,1,0]);
+  assert.equal(room().unstarted_claim_limited,true);
+  assert.ok(store.batchClaimRoom('different-fixture-subject',worker,6,6).available>0);
+
+  assert.equal(claim(heldId,'held-startup',undefined).claim_id,held.claim_id);
+  store.get(heldId);
+  store.progress(heldId,held.claim_id,'Acknowledged, not started.',subject,false,worker);
+  assert.equal(store.recordSuccessfulClaimWork(heldId,'old-fixture-claim',subject,worker),false);
+  assert.equal(room().available,0);
+  assert.equal(store.recordSuccessfulClaimWork(heldId,held.claim_id,subject,worker),true);
+  assert.deepEqual([room().free_lanes,room().available],[5,1]);
+  assert.equal(room().unstarted_claim_limited,false);
+  assert.ok(claim(next,'new-after-startup',undefined).claim_id);
+});
+
+test('StartupCreditPlanDoesNotPrepareDeniedSlotsOrTopUpReplay',async t=>{
+  const heldId='startup_held_plan_fixture',next='startup_next_plan_fixture';
+  const store=startupCreditFixture(t,[heldId,next]);
+  const claim=take(store);
+  const held=claim(heldId,'held-plan',undefined);
+  const batch={...options,next:1,available:6,acquisitionId:'stale-plan'};
+  let prepared=0;
+  const refused=await store.claimBatch(batch,async(...args)=>{prepared++;return claim(...args);});
+  assert.equal(prepared,0,'no denied slot may start preflight');
+  assert.deepEqual(refused.acquisition_receipt.slots,[noGrant(0,'unstarted_claim_limit',next)]);
+  assert.deepEqual(refused.claims,[]);
+  assert.equal(store.get(next).status,'queued');
+
+  assert.equal(store.recordSuccessfulClaimWork(heldId,held.claim_id,subject,worker),true);
+  const replay=await store.claimBatch(batch,impossible);
+  assert.deepEqual(replay,{...refused,retry:true});
+  const granted=await store.claimBatch({...batch,acquisitionId:'fresh-plan'},claim);
+  assert.equal(granted.claims[0].request_id,next);
+});
+
+test('StartupCreditGrantRechecksAfterThePlan',async t=>{
+  const candidate='startup_race_candidate',rival='startup_race_rival';
+  const store=startupCreditFixture(t,[candidate,rival]);
+  const claim=take(store);
+  let grantedToRival=false;
+  const reply=await store.claimBatch({...options,next:1,available:6,acquisitionId:'stale-race-plan'},async(...args)=>{
+    grantedToRival=!!claim(rival,'outside-plan',undefined).claim_id;
+    return claim(...args);
+  });
+  assert.equal(grantedToRival,true);
+  assert.deepEqual(reply.claims,[]);
+  assert.deepEqual(reply.acquisition_receipt.slots,[noGrant(0,'unstarted_claim_limit',candidate)]);
+  assert.equal(store.get(candidate).status,'queued');
+});
+
+test('BatchQueueEntryDoesNotReviveAfterRelease',async t=>{
+  for(const [description,tick] of [['same timer tick',0],['later queue entry',1]]) {
+    await t.test(description,async t=>{
+      const a='queue_tenure_first',b='queue_tenure_peer';
+      let now=start;
+      const store=new Store(':memory:',{now:()=>now,limits:{leaseMs:3600000,laneCapacity:6,fairRequeue:true}});
+      t.after(()=>store.db.close());
+      for(const request_id of [a,b]) store.submit({
+        schema_version:1,request_id,brief:'Ordinary queue-tenure fixture.',inputs:[],
+        expected_output:'Result',execution_scope:'read-only',
+      },{mode:'none'},null,'owner');
+      const takeNow=take(store);
+      const original={...options,acquisitionId:'queue-tenure-original'};
+      let held;
+      const reply=await store.claimBatch(original,(id,acquisitionId,mode)=>{
+        if(id===a) {
+          held=takeNow(a,'queue-tenure-intervening',undefined);
+          assert.equal(held.epoch,1);
+          now+=tick;
+          assert.equal(store.releaseWorkerClaim(a,held.claim_id,held.epoch,undefined,{subject,worker}).released,true);
+          assert.equal(store.get(a).status,'queued');
+          if(tick>0) assert.deepEqual(store.listPending(worker,{batch:true}).map(row=>row.request_id),[b,a]);
+        }
+        return takeNow(id,acquisitionId,mode);
+      });
+      assert.deepEqual(reply.acquisition_receipt.slots[0],noGrant(0,'queue_entry_changed',a));
+      assert.deepEqual(reply.claims.map(grant=>grant.request_id),[b]);
+      assert.equal(store.get(a).status,'queued');
+      assert.deepEqual((await store.claimBatch(original,takeNow)).acquisition_receipt,reply.acquisition_receipt);
+
+      const fresh=await store.claimBatch({...original,next:1,acquisitionId:'queue-tenure-fresh'},takeNow);
+      assert.equal(fresh.claims[0].request_id,a);
+      assert.equal(fresh.claims[0].epoch,held.epoch+1);
+    });
+  }
+});
+
+test('BatchQueueEntrySkipsPreparationForAlreadyStaleSlot',async t=>{
+  const ids=['queue_tenure_prepare_first','queue_tenure_prepare_second'];
+  const store=new Store(':memory:',{now:()=>start});
+  t.after(()=>store.db.close());
+  for(const request_id of ids) store.submit({
+    schema_version:1,request_id,brief:'Ordinary queue-tenure prepare fixture.',inputs:[],
+    expected_output:'Result',execution_scope:'read-only',
+  },{mode:'none'},null,'owner');
+
+  const claim=take(store), prepared=[];
+  const result=await store.claimBatch({...options,acquisitionId:'queue-tenure-prepare'},(id,acquisitionId,mode)=>{
+    prepared.push(id);
+    if(id===ids[0]) {
+      const held=claim(ids[1],'queue-tenure-prepare-intervening',undefined);
+      assert.equal(store.releaseWorkerClaim(ids[1],held.claim_id,held.epoch,undefined,{subject,worker}).released,true);
+    }
+    return claim(id,acquisitionId,mode);
+  });
+  assert.deepEqual(prepared,[ids[0]],'a known stale slot must not prepare work');
+  assert.deepEqual(result.claims.map(g=>g.request_id),[ids[0]]);
+  assert.deepEqual(result.acquisition_receipt.slots[1],noGrant(1,'queue_entry_changed',ids[1]));
+  assert.equal(store.get(ids[1]).status,'queued');
+});
+
+function passOverFixture(t,older,later,{nativeOlder=null}={}) {
+  const store=new Store(':memory:',{now:()=>start});
+  t.after(()=>store.db.close());
+  const submit=(request_id,protocol)=>store.submit({
+    schema_version:1,request_id,brief:'Ordered pass-over fixture.',inputs:[],
+    expected_output:'Result',execution_scope:'read-only',...(protocol?{protocol}:{}),
+  },{mode:'none'},null,'owner');
+  if(nativeOlder) submit(nativeOlder,{profile:'job-v0',source:'fixture',scope:'read-only',
+    policy:'fixture',destination:'owner-inbox',retain_until_ms:start+86400000});
+  submit(older);
+  for(const id of later) submit(id);
+  store.recordListed(store.listPending(worker),8,worker,true);
+  const row=id=>store.db.prepare('SELECT passed_over,skipped_at FROM assignments WHERE request_id=?').get(id);
+  return {store,row};
+}
+
+test('OrderedBatchDoesNotPenalizeAnEarlierRefusedOrSeparateRouteJob',async t=>{
+  const older='pass_over_batch_older',native='pass_over_native_older';
+  const later=['pass_over_batch_later_1','pass_over_batch_later_2','pass_over_batch_later_3'];
+  const {store,row}=passOverFixture(t,older,later,{nativeOlder:native});
+  assert.equal(store.listPending(worker).some(entry=>entry.request_id===native),true);
+  assert.deepEqual(store.listPending(worker,{batch:true}).map(x=>x.request_id),[older,...later]);
+  const claim=take(store);
+  for(const [i,id] of later.entries()) {
+    const result=await store.claimBatch({...options,acquisitionId:'ordered-fairness-'+i},(requestId,key,mode)=>{
+      if(requestId===older)throw new Error('synthetic preflight deferred');
+      return claim(requestId,key,mode);
+    });
+    assert.deepEqual(result.acquisition_receipt.slots[0],noGrant(0,'claim_refused',older));
+    assert.deepEqual(result.claims.map(grant=>grant.request_id),[id]);
+  }
+  assert.deepEqual({...row(older)},{passed_over:0,skipped_at:null});
+  assert.deepEqual({...row(native)},{passed_over:0,skipped_at:null});
+  const fresh=await store.claimBatch({...options,next:1,acquisitionId:'ordered-fairness-refill'},claim);
+  assert.equal(fresh.claims[0].request_id,older);
+});
+
+test('ExplicitSingleClaimsStillRecordAnActualPassOver',t=>{
+  const older='pass_over_exact_older';
+  const later=['pass_over_exact_later_1','pass_over_exact_later_2','pass_over_exact_later_3'];
+  const {store,row}=passOverFixture(t,older,later);
+  const claim=take(store);
+  for(const [i,id] of later.entries()) assert.equal(claim(id,'exact-fairness-'+i,undefined).request_id,id);
+  assert.equal(row(older).passed_over,3);
+  assert.equal(row(older).skipped_at,new Date(start).toISOString());
+});
+
+test('AutomaticHandoffsDoNotPenalizeTheWorkerForAnotherQueueChoice',t=>{
+  const older='pass_over_handoff_older';
+  const later=['pass_over_handoff_later_1','pass_over_handoff_later_2','pass_over_handoff_later_3'];
+  const {store,row}=passOverFixture(t,older,later);
+  for(const [i,id] of later.entries()) {
+    const granted=store.claim(id,claimant,subject,8,null,worker,'handoff-fairness-'+i,
+      options.leaseMs,undefined,null,null,null,30_000);
+    assert.equal(granted.request_id,id);
+  }
+  assert.deepEqual({...row(older)},{passed_over:0,skipped_at:null});
+});
+
+test('OrdinaryBatchScansPastFilteredHeadAndStopsAtRequestedReadyCount',async t=>{
+  const hidden=['ready_scan_hidden_1','ready_scan_hidden_2','ready_scan_hidden_3','ready_scan_hidden_4'];
+  const good=['ready_scan_first','ready_scan_second','ready_scan_unused_1','ready_scan_unused_2','ready_scan_unused_3'];
+  const seen=[];
+  const store=new Store(':memory:',{now:()=>start,repositoryOfferReady:payload=>{
+    seen.push(payload.request_id);
+    return !hidden.includes(payload.request_id);
+  }});
+  t.after(()=>store.db.close());
+  for(const request_id of [...hidden,...good]) store.submit({
+    schema_version:1,request_id,brief:'Ordinary ready-scan fixture.',inputs:[],
+    expected_output:'Result',execution_scope:'read-only',
+  },{mode:'none'},null,'owner');
+  seen.length=0;
+  const result=await store.claimBatch({...options,acquisitionId:'ready-scan-bounded'},take(store));
+  assert.deepEqual(result.claims.map(grant=>grant.request_id),good.slice(0,2));
+  assert.deepEqual(seen,[...hidden,...good.slice(0,2)],'do not evaluate an untouched tail after filling the original plan');
+  assert.equal(store.get(good[2]).status,'queued');
+});
+
+test('OrdinaryBatchReturnsNoWorkOnlyAfterExhaustingFilteredRows',async t=>{
+  const queued=['ready_scan_exhausted_1','ready_scan_exhausted_2','ready_scan_exhausted_3'];
+  const seen=[];
+  const store=new Store(':memory:',{now:()=>start,repositoryOfferReady:payload=>{seen.push(payload.request_id);return false;}});
+  t.after(()=>store.db.close());
+  for(const request_id of queued) store.submit({
+    schema_version:1,request_id,brief:'Ordinary exhausted-scan fixture.',inputs:[],
+    expected_output:'Result',execution_scope:'read-only',
+  },{mode:'none'},null,'owner');
+  seen.length=0;
+  const result=await store.claimBatch({...options,acquisitionId:'ready-scan-exhausted'},impossible);
+  assert.deepEqual(result.claims,[]);
+  assert.deepEqual(result.acquisition_receipt.slots,[noGrant(0,'no_eligible_work'),noGrant(1,'no_eligible_work')]);
+  assert.deepEqual(seen,queued);
+});
+
+test('StreamingBatchPreviewKeepsApprovedReservationPriorityAndWorkerScope',t=>{
+  const normal='scan_order_normal',background='scan_order_background',reserved='scan_order_reserved',other='scan_order_other_worker';
+  const calls=[];
+  const store=new Store(':memory:',{now:()=>start,repositoryOfferReady:(payload,name)=>{
+    calls.push([payload.request_id,name]);return true;
+  }});
+  t.after(()=>store.db.close());
+  for(const [request_id,priority,target] of [
+    [normal,'normal',worker],[background,'background',worker],[reserved,'background',worker],[other,'normal','muse'],
+  ]) store.submit({
+    schema_version:1,request_id,brief:'Ordinary scan-order fixture.',inputs:[],
+    expected_output:'Result',execution_scope:'read-only',
+  },{mode:'none'},null,'owner',false,null,priority,null,null,null,target,'worker');
+  assert.equal(store.get(other).target_worker,'muse');
+  // Only the reservation fact is synthetic; Store runs both discovery paths and all checks.
+  store.admissionReservation=name=>name===worker?{request_id:reserved}:null;
+  assert.deepEqual(store.listPending(worker,{batch:true}).filter(row=>!row.blocked).map(row=>row.request_id),[reserved,normal,background]);
+  calls.length=0;
+  const ready=store.ordinaryBatchReady(worker,2);
+  assert.deepEqual(ready.map(row=>row.request_id),[reserved,normal]);
+  assert.deepEqual(calls,[[reserved,worker],[normal,worker]]);
+  assert.equal(store.batchClaimRoom(subject,worker,6,6).reservedId,reserved);
+});
+
+function freshPrepFixture(t,ids,limits={}) {
+  let now=start;
+  const store=new Store(':memory:',{now:()=>now});
+  store.limits={...store.limits,...limits};
+  t.after(()=>store.db.close());
+  for(const request_id of ids) store.submit({
+    schema_version:1,request_id,brief:'Bounded ordinary preparation fixture.',inputs:[],
+    expected_output:'Result',execution_scope:'read-only',
+  },{mode:'none'},null,'owner');
+  const grant=(id,key,mode,cap)=>store.claim(id,claimant,subject,8,null,worker,key,
+    options.leaseMs,undefined,null,mode,null,null,cap);
+  return {store,grant,at:ms=>{now=start+ms;}};
+}
+
+test('WorkerCeilingRetainsUnverifiedHostCharge',async t=>{
+  const ids=['worker_host_charge_held','worker_host_charge_ready'];
+  const peerWorker='fixture-other-worker';
+  const {store,grant,at}=freshPrepFixture(t,ids,{workerMaxClaims:{[worker]:1,[peerWorker]:1}});
+  const held=grant(ids[0],'host-charge-first',null);
+  const add=store.db.prepare(`INSERT INTO check_jobs
+    (id,request_id,claim_id,check_id,diff_sha256,status,started_at,stop_verified)
+    VALUES(?,?,?,?,?,?,?,?)`);
+  add.run('fixture-host-completed',ids[0],held.claim_id,'fixture','a'.repeat(64),'completed',new Date(start).toISOString(),0);
+  add.run('fixture-host-running',ids[0],held.claim_id,'fixture','b'.repeat(64),'running',new Date(start).toISOString(),1);
+  assert.equal(store.freeLanes(subject,worker,8,8),0);
+  assert.equal(store.freeLanes('fixture-peer-subject',peerWorker,8,8),1,'host charge must use the held worker, not the fleet');
+
+  at(options.leaseMs+1_000);
+  assert.equal(store.liveWorkerClaims(worker),0,'an elapsed lease is not a live claim');
+  assert.throws(()=>grant(ids[1],'host-charge-during-expiry',null),/capacity_full/,
+    'lease expiry must not free a worker cap slot while local host stop is unverified');
+
+  assert.equal(store.cancel(ids[0],'fixture owner cancelled').compute_stopped,false);
+  assert.equal(store.freeLanes(subject,worker,8,8),0,'cancellation does not prove host stop');
+  const batch={...options,next:1,available:1,acquisitionId:'host-charge-batch'};
+  const denied=await store.claimBatch(batch,impossible);
+  assert.deepEqual(denied.claims,[]);
+  assert.deepEqual(denied.acquisition_receipt.slots,[noGrant(0,'capacity_unavailable',ids[1])]);
+  const visible=store.db.prepare('UPDATE check_jobs SET stop_verified=1 WHERE id=?');
+  visible.run('fixture-host-completed');
+  assert.equal(store.freeLanes(subject,worker,8,8),0,'running check still holds the seat despite a stop flag');
+  store.db.prepare("UPDATE check_jobs SET status='completed' WHERE id=?").run('fixture-host-running');
+  assert.equal(store.freeLanes(subject,worker,8,8),1,'all associated checks now have existing local stop verification');
+  assert.deepEqual(await store.claimBatch(batch,impossible),{...denied,retry:true},'freeing capacity cannot reopen a settled slot');
+  const fresh=await store.claimBatch({...batch,acquisitionId:'host-charge-fresh'},grant);
+  assert.deepEqual(fresh.claims.map(row=>row.request_id),[ids[1]]);
+});
+
+test('WorkerCeilingDoesNotDoubleCountOneLiveClaimAndItsChecks',t=>{
+  const ids=['worker_host_one_charge','worker_host_other_charge'];
+  const {store,grant}=freshPrepFixture(t,ids,{workerMaxClaims:{[worker]:2}});
+  const held=grant(ids[0],'host-one-charge',null);
+  const add=store.db.prepare(`INSERT INTO check_jobs
+    (id,request_id,claim_id,check_id,diff_sha256,status,started_at,stop_verified)
+    VALUES(?,?,?,?,?,'completed',?,0)`);
+  for(const key of ['one','two'])add.run('fixture-host-'+key,ids[0],held.claim_id,'fixture','a'.repeat(64),new Date(start).toISOString());
+  assert.equal(store.freeLanes(subject,worker,8,8),1,'the live grant and both exact checks share a single charge');
+  assert.equal(grant(ids[1],'host-independent-charge',null).request_id,ids[1]);
+  assert.equal(store.freeLanes(subject,worker,8,8),0);
+});
+
+test('OrdinaryLaneCapRetainsOnlyTheHistoricalHostChargeScope',async t=>{
+  for(const shared of [false,true])await t.test(shared?'shared worker lane':'original subject lane',t=>{
+    const ids=['ordinary_host_charge_held','ordinary_host_charge_same','ordinary_host_charge_other'];
+    const {store}=freshPrepFixture(t,ids);
+    // These are profile facts for a disposable Store, never a change to a live profile.
+    if(shared)store.workers={...LEGACY_PROFILE,laneScope:'worker'};
+    const primary='host-charge-original-subject',other='host-charge-other-subject';
+    const claim=(id,who,key)=>store.claim(id,claimant,who,1,null,worker,key,options.leaseMs);
+    const held=claim(ids[0],primary,'ordinary-lane-held');
+    const recorded=store.db.prepare('SELECT lane_scope,lane_key FROM claims WHERE request_id=?').get(ids[0]);
+    assert.deepEqual({...recorded},shared?{lane_scope:'worker',lane_key:worker}:{lane_scope:'subject',lane_key:primary});
+    store.db.prepare(`INSERT INTO check_jobs
+      (id,request_id,claim_id,check_id,diff_sha256,status,started_at,stop_verified)
+      VALUES(?,?,?,?,?,'interrupted',?,NULL)`)
+      .run('ordinary-lane-fixture-check',ids[0],held.claim_id,'fixture','c'.repeat(64),new Date(start).toISOString());
+    assert.equal(claim(ids[0],primary,'ordinary-lane-held').claim_id,held.claim_id,'held retry does not need a new lane');
+    assert.equal(store.cancel(ids[0],'fixture owner cancellation').compute_stopped,false);
+    assert.equal(store.activeClaims(primary,worker).length,0,'retained charge is not a live lease');
+    assert.equal(store.freeLanes(primary,worker,1,1),0,'cancellation cannot free an ordinary lane with unverified local host stop');
+    assert.equal(store.batchClaimRoom(primary,worker,1,1).available,0);
+    assert.throws(()=>claim(ids[1],primary,'ordinary-lane-while-held'),/capacity_full/);
+    assert.equal(store.freeLanes(other,worker,1,1),shared?0:1,'use the grant’s original lane scope');
+    if(shared)assert.throws(()=>claim(ids[2],other,'ordinary-lane-other-caller'),/capacity_full/);
+    else assert.equal(claim(ids[2],other,'ordinary-lane-other-caller').request_id,ids[2]);
+    store.db.prepare('UPDATE check_jobs SET stop_verified=1 WHERE id=?').run('ordinary-lane-fixture-check');
+    assert.equal(store.freeLanes(primary,worker,1,1),1);
+    assert.equal(claim(ids[1],primary,'ordinary-lane-fresh').request_id,ids[1]);
+  });
+});
+
+test('OrdinaryBatchStopsFreshPreparationAtItsOriginalRunDeadline',async t=>{
+  const ids=['prep_run_first','prep_run_late','prep_run_unopened'],cap=60_000;
+  const {store,grant,at}=freshPrepFixture(t,ids,{workerRunCapMs:{[worker]:cap}});
+  const prepared=[];
+  const batch={...options,next:3,available:3,acquisitionId:'prep-run-original'};
+  const reply=await store.claimBatch(batch,(id,key,mode,runCap)=>{
+    prepared.push(id);
+    if(id===ids[1])at(cap);
+    return grant(id,key,mode,runCap);
+  });
+  assert.deepEqual(prepared,ids.slice(0,2),'a later slot must not prepare beyond the original run deadline');
+  assert.deepEqual(reply.claims,[],'expired historical receipts do not reissue live grants');
+  assert.equal(reply.acquisition_receipt.slots[0].status,'granted');
+  assert.equal(reply.acquisition_receipt.slots[0].run_cap_deadline_at,new Date(start+cap).toISOString());
+  assert.deepEqual(reply.acquisition_receipt.slots.slice(1),
+    [noGrant(1,'run_cap_ended',ids[1]),noGrant(2,'run_cap_ended',ids[2])]);
+  assert.deepEqual((await store.claimBatch(batch,impossible)).acquisition_receipt,reply.acquisition_receipt);
+  assert.equal(store.get(ids[2]).status,'queued');
+});
+
+test('OrdinaryBatchRechecksAdmissionBeforeOpeningLaterPreparation',async t=>{
+  for(const [description,limits,reason] of [
+    ['startup allowance',{maxUnstartedClaims:2},'unstarted_claim_limit'],
+    ['worker-wide allowance',{workerMaxClaims:{[worker]:2}},'capacity_unavailable'],
+  ]) {
+    await t.test(description,async t=>{
+      const ids=['prep_credit_first','prep_credit_pending','prep_credit_intervening'];
+      const {store,grant}=freshPrepFixture(t,ids,limits);
+      const prepared=[];
+      let intervening;
+      const batch={...options,acquisitionId:'prep-credit-original'};
+      const reply=await store.claimBatch(batch,(id,key,mode,runCap)=>{
+        prepared.push(id);
+        const current=grant(id,key,mode,runCap);
+        if(id===ids[0])intervening=grant(ids[2],'prep-credit-elsewhere',undefined,null);
+        return current;
+      });
+      assert.deepEqual(reply.claims.map(grant=>grant.request_id),[ids[0]]);
+      assert.deepEqual(prepared,[ids[0]],'do not prepare a later job after live admission room was consumed');
+      assert.deepEqual(reply.acquisition_receipt.slots[1],noGrant(1,reason,ids[1]));
+      assert.equal(store.get(ids[1]).status,'queued');
+      store.releaseWorkerClaim(ids[2],intervening.claim_id,intervening.epoch,undefined,{subject,worker});
+      const fresh=await store.claimBatch({...batch,next:1,acquisitionId:'prep-credit-fresh'},grant);
+      assert.equal(fresh.claims[0].request_id,ids[1]);
+    });
+  }
+});
+
+test('OrdinaryBatchReportsAWorkerCapCollisionAtCommit',async t=>{
+  const candidate='prep_commit_candidate',intervening='prep_commit_intervening';
+  const {store,grant}=freshPrepFixture(t,[candidate,intervening],{workerMaxClaims:{[worker]:1}});
+  let prepares=0;
+  const result=await store.claimBatch({...options,next:1,available:1,acquisitionId:'prep-worker-commit-race'},
+    (id,key,mode,runCap)=>{
+      prepares++;
+      assert.equal(grant(intervening,'prep-worker-commit-other',undefined,null).request_id,intervening);
+      return grant(id,key,mode,runCap);
+    });
+  assert.equal(prepares,1,'local room was known before preparation');
+  assert.deepEqual(result.claims,[]);
+  assert.deepEqual(result.acquisition_receipt.slots,[noGrant(0,'capacity_unavailable',candidate)]);
+  assert.equal(store.get(candidate).status,'queued');
+});
+
+test('RevokedBatchConnectionDoesNotOpenAnotherPreparation',async t=>{
+  const ids=['prepare_authority_first','prepare_authority_later'],connection='fixture-connection';
+  let live=true;
+  const store=new Store(':memory:',{now:()=>start,connectionIsLive:id=>live&&id===connection,
+    destinationProfile:()=>LEGACY_PROFILE});
+  t.after(()=>store.db.close());
+  for(const request_id of ids) store.submit({
+    schema_version:1,request_id,brief:'Ordinary authority fixture.',inputs:[],
+    expected_output:'Result',execution_scope:'read-only',
+  },{mode:'none'},null,'owner');
+  const prepared=[],batch={...options,connectionId:connection,acquisitionId:'prepare-authority'};
+  const grant=take(store,batch);
+  let issued;
+  await assert.rejects(store.claimBatch(batch,(id,key,mode)=>{
+    prepared.push(id);
+    const reply=grant(id,key,mode);
+    if(id===ids[0]){issued=reply;live=false;}
+    return reply;
+  }),/claimant connection is not live/);
+  assert.deepEqual(prepared,[ids[0]],'do not prepare another slot under revoked authority');
+  assert.equal(store.get(ids[1]).status,'queued');
+  live=true;
+  const replay=await store.claimBatch(batch,grant);
+  assert.deepEqual(replay.claims.map(g=>g.claim_id),[issued.claim_id]);
+  assert.deepEqual(replay.acquisition_receipt.slots[1],noGrant(1,'interrupted',ids[1]));
+});
+
+test('PausedBatchDoesNotPrepareLaterFreshSlotsButReplaysHeldReceipt',async t=>{
+  const ids=['prepare_pause_first','prepare_pause_later'];
+  const {store,grant}=freshPrepFixture(t,ids);
+  const batch={...options,acquisitionId:'prepare-owner-pause'},prepared=[];
+  const reply=await store.claimBatch(batch,(id,key,mode,cap)=>{
+    prepared.push(id);
+    const result=grant(id,key,mode,cap);
+    if(id===ids[0])store.setPause('fixture operator pause');
+    return result;
+  });
+  assert.deepEqual(prepared,[ids[0]],'operator pause must precede later new preparation');
+  assert.equal(reply.claims[0].request_id,ids[0]);
+  assert.deepEqual(reply.acquisition_receipt.slots[1],noGrant(1,'admission_paused',ids[1]));
+  const replay=await store.claimBatch(batch,grant);
+  assert.deepEqual(replay.acquisition_receipt,reply.acquisition_receipt);
+  assert.equal(replay.claims[0].claim_id,reply.claims[0].claim_id);
+  store.setPause(null);
+  const fresh=await store.claimBatch({...batch,next:1,acquisitionId:'prepare-unpaused'},grant);
+  assert.equal(fresh.claims[0].request_id,ids[1]);
+});
+
+test('BatchDisclosureRechecksEarlierLeaseAfterLaterReadback',async t=>{
+  const ids=['disclosure_earlier_lease','disclosure_later_lease'];
+  const {store,advance}=fixture(t,ids);
+  const batch={...options,acquisitionId:'fixture-disclosure-lease'};
+  const grant=take(store,batch);
+  const initial=await store.claimBatch(batch,(id,key,mode)=>{
+    if(id===ids[1])advance(30_000);
+    return grant(id,key,mode);
+  });
+  assert.deepEqual(initial.claims.map(row=>row.request_id),ids);
+  const earlier=store.get(ids[0]).claim, later=store.get(ids[1]).claim;
+  assert.ok(Date.parse(earlier.lease_expires_at)<Date.parse(later.lease_expires_at));
+
+  const inspected=[];
+  const replay=await store.claimBatch(batch,async(id,key,mode)=>{
+    assert.equal(mode,'retry');
+    inspected.push(id);
+    const current=grant(id,key,mode);
+    if(id===ids[1])advance(31_000);
+    return current;
+  });
+  assert.deepEqual(inspected,ids,'both exact attempts were live when their own readback began');
+  assert.deepEqual(replay.claims.map(row=>row.request_id),[ids[1]],'only the still-live attempt may be disclosed');
+  assert.deepEqual(replay.acquisition_receipt,initial.acquisition_receipt,'an expired disclosure does not rewrite grant history');
+  assert.equal(replay.claims[0].claim_id,later.claim_id);
+  const current=store.get(ids[0]).claim;
+  assert.equal(current.claim_id,earlier.claim_id,'a withheld reply does not release or replace the original claim');
+  assert.equal(current.lease_expires_at,earlier.lease_expires_at,'replay must not renew the earlier lease');
+});
+
+test('OwnerWithdrawalFencesOneBatchSlotWithoutBlockingUnrelatedWork',async t=>{
+  for(const withinPreparation of [false,true]) await t.test(withinPreparation?'after preparation starts':'before preparation starts',async t=>{
+    const ids=['prepare_withdraw_first','prepare_withdraw_target','prepare_withdraw_peer'];
+    const {store,grant}=freshPrepFixture(t,ids);
+    const prepared=[],batch={...options,next:3,available:3,acquisitionId:'prepare-withdrawal'};
+    const reply=await store.claimBatch(batch,(id,key,mode,cap)=>{
+      prepared.push(id);
+      if(id===(withinPreparation?ids[1]:ids[0]))store.armFacadeWithdrawal(ids[1],'fixture-owner-withdrawal');
+      return grant(id,key,mode,cap);
+    });
+    assert.deepEqual(reply.claims.map(g=>g.request_id),[ids[0],ids[2]]);
+    assert.deepEqual(prepared,withinPreparation?ids:[ids[0],ids[2]],'a known pending withdrawal must not prepare');
+    assert.deepEqual(reply.acquisition_receipt.slots[1],noGrant(1,'queue_entry_changed',ids[1]));
+    assert.equal(store.get(ids[1]).status,'queued');
+  });
+});
+
+test('BatchPreparationSkipsLocallyClosedOriginalSlotsWithoutReplacingThem',async t=>{
+  for(const reason of ['exact queue deadline','recorded pin mismatch']) await t.test(reason,async t=>{
+    const ids=['closed_slot_first','closed_slot_original','closed_slot_peer','closed_slot_tail'];
+    const {store,grant,at}=freshPrepFixture(t,ids);
+    const [first,original,peer,tail]=ids;
+    if(reason==='exact queue deadline') {
+      store.db.prepare("UPDATE assignments SET valid_until=?,valid_until_source='sender' WHERE request_id=?")
+        .run(new Date(start+1_000).toISOString(),original);
+    }
+    assert.deepEqual(store.ordinaryBatchReady(worker,3).map(row=>row.request_id),ids.slice(0,3));
+    const prepared=[],batch={...options,next:3,available:3,acquisitionId:'locally-closed-original-slot'};
+    const acquired=await store.claimBatch(batch,async(id,key,mode,cap)=>{
+      prepared.push(id);
+      if(id===first) {
+        const accepted=grant(id,key,mode,cap);
+        await Promise.resolve();
+        if(reason==='exact queue deadline') at(1_000);
+        else {
+          // A persisted mismatch can still be queued pending independent reconciliation.
+          store.db.prepare('INSERT INTO pr_claim_blocks(request_id,pinned,observed,checked_at) VALUES(?,?,?,?)')
+            .run(original,'1'.repeat(40),'2'.repeat(40),new Date(start).toISOString());
+        }
+        assert.equal(store.get(original).status,'queued');
+        return accepted;
+      }
+      // No external preparation is invoked by the test; leave the changed slot ungranted.
+      if(id===original)throw new Error('known local preparation refusal');
+      return grant(id,key,mode,cap);
+    });
+    assert.deepEqual(prepared,[first,peer],'do not open preparation for a locally closed original slot or scan a replacement');
+    assert.deepEqual(acquired.claims.map(row=>row.request_id),[first,peer]);
+    assert.deepEqual(acquired.acquisition_receipt.slots[1],noGrant(1,'claim_refused',original));
+    for(const id of [original,tail]) assert.equal(store.get(id).status,'queued');
+    const replayed=await store.claimBatch(batch,(id,key,mode,cap)=>{
+      assert.equal(mode,'retry','an exact replay cannot run fresh preparation');
+      return grant(id,key,mode,cap);
+    });
+    assert.deepEqual(replayed.acquisition_receipt,acquired.acquisition_receipt);
+    assert.deepEqual(replayed.claims.map(row=>row.claim_id),acquired.claims.map(row=>row.claim_id));
+  });
+});

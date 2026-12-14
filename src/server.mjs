@@ -1215,9 +1215,9 @@ function logPendingReply(reply,{worker,subject},callId,batch={}) {
 // Derive it after the call (and any finish handoff) so it describes remaining capacity.
 function batchRoom(principal,freeSlots,handoffSlots) {
   const {worker,subject}=principal;
-  const {free_lanes,ready,ready_queued,available,gap_wait_ms}=store.batchClaimRoom(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
+  const {free_lanes,ready,ready_queued,available,gap_wait_ms,unstarted_claim_limited}=store.batchClaimRoom(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
   const {next,evidence}=describePullOffer({declared:freeSlots,advised:available,free:free_lanes,available,ready:ready.length,handoffSlots});
-  return {free_lanes,ready,ready_queued,available,desired:evidence.effective_worker_slots,next,evidence,gap_wait_ms};
+  return {free_lanes,ready,ready_queued,available,desired:evidence.effective_worker_slots,next,evidence,gap_wait_ms,unstarted_claim_limited};
 }
 function compactPickupEntry(row) {
   if(row.kind==='message') {
@@ -1260,12 +1260,13 @@ function batchCapacityReply(name,reply,principal,callId,onOffer,freeSlots) {
     request_id:reply.next_job.request_id,claim_id:reply.next_job.claim_id,lease_expires_at:reply.next_job.lease_expires_at,...runCapFields(reply.next_job),
   }]:[]);
   const reserved=handoffs.length+(name==='list_pending'?(reply.handoff_replays?.length??0):0);
-  const {free_lanes,ready,ready_queued,available,desired,next,evidence,gap_wait_ms}=batchRoom(principal,freeSlots,reserved);
+  const {free_lanes,ready,ready_queued,available,desired,next,evidence,gap_wait_ms,unstarted_claim_limited}=batchRoom(principal,freeSlots,reserved);
   const demand_source=freeSlots===undefined?'hosted_advice':'worker_declared';
   const [reason,next_action]=quiescing()?['quiescing',restartQuiesceText]:
     store.paused()?['paused','Claims are paused; call list_pending again later.']:
     next>0?['ready',`claim with next=${next} now`]:
     gap_wait_ms>0&&ready.length>0?['claim_gap',`Continue held work. Retry claiming in ${Math.ceil(gap_wait_ms/1000)} seconds.`]:
+    unstarted_claim_limited&&ready.length>0?['unstarted_claim_limit','Start or finish one of your held jobs before claiming more.']:
     available===0?['lanes_full','Continue held work and finish one before claiming more.']:
     ready.length>0&&desired===0?['no_worker_slots',freeSlots===0
       ?'You declared zero free slots. Continue held work and poll again when you can start another job.'
@@ -1410,9 +1411,11 @@ async function runHandoff({principal,requestId,claimId,waitMs,maxJobs=1,maxNewJo
     if(onlyWhenEmpty&&store.hasQueuedFor([worker])) return {};
     // Rows whose last handoff lapsed untouched are left for the worker's own list_pending: the same rows were handed ten times and never started.
     const pick=free=>(store.nextQueued(free,null,worker,{applyHint:false,handoffExclusions:tried}).next_queued??[]);
+    const freshRoom=()=>Math.min(store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity).free_lanes,
+      store.ordinaryUnstartedClaimRoom(subject,worker)??Infinity);
     for(;;) {
       if(signal?.aborted||store.paused()||store.workerRunCapEnded(runCap)||(batchClaimProfile&&phaseTrace.handoffBackingOff(worker))) return jobs.length?{jobs}:{};
-      const {free_lanes}=store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
+      const free_lanes=freshRoom();
       if(free_lanes<=0) return jobs.length?{jobs}:{};
       if(store.hasQueuedFor([worker])||store.idleClaims(worker).length>0) {
         sawQueued=true;
@@ -1430,7 +1433,7 @@ async function runHandoff({principal,requestId,claimId,waitMs,maxJobs=1,maxNewJo
           tried.add(fresh[0].request_id);
           const job=await claim(fresh[0].request_id,slot);
           if(job) { jobs.push(job); if(jobs.length>=maxNewJobs) return {jobs}; }
-          const left=store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity).free_lanes;
+          const left=freshRoom();
           if(left<=0) return jobs.length?{jobs}:{};
           fresh=pick(left);
         }
