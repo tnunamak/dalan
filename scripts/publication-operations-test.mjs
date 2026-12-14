@@ -55,7 +55,7 @@ function fixture(root) {
   const makeRow = id => ({ request_id: id, status: 'finished', publication_authority: authority,
     assignment: { execution_scope: 'implementation', scope_paths: ['a.txt'], title: 'Change line five', inputs: [{ github_repo: REPO, base_sha: base }] },
     report: { outcome: 'completed', summary: 'Changed a.txt', created_at: '2026-12-14T10:00:00.000Z', receipt_id: 'receipt_' + id,
-      delegated_result: { verification: { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] } },
+      delegated_result: { requirements: { publication: 'draft' }, verification: { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] } },
       workspace_evidence: { patch_artifact: { artifact_id: 'artifact-test', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex') } } } });
   const calls = pattern => fs.existsSync(trace) ? fs.readFileSync(trace, 'utf8').split('\n').filter(l => l && pattern.test(l)).map(l => JSON.parse(l)) : [];
   const pushes = () => calls(/^\["git".*"push"/).length, creates = () => calls(/^\["gh","pr","create"/).length;
@@ -149,7 +149,7 @@ test('W3-31 reserve before write: the push and the draft are sent only after a p
       const denying = ledgerOver(s2, { trace: g.trace });
       const refusing = { ...denying, reserve: async () => ({ ok: false, code: 'claim_unavailable' }) };
       const error = await refused(g.publish(g.makeRow('ledger_order_2'), { ledger: refusing }));
-      assert.equal(error.publicationCode, 'ledger_refused');
+      assert.equal(error.publicationCode, 'ledger_refused'); assert.equal(error.outcome, 'refused_before_write'); assert.equal(error.refusal, 'claim_unavailable');
       assert.equal(g.pushes(), 0); assert.equal(g.creates(), 0); assert.deepEqual(g.remoteBranches(), []);
       const h = fixture(tmp('w3-31c-'));
       const s3 = openStore(h.root, clock);
@@ -173,6 +173,7 @@ test('W3-32 a lost reserve acknowledgement sends nothing, now or on any later ru
     const lossy = ledgerOver(store, { trace: f.trace, hooks: { reserve: () => { throw new Error('socket closed before the reply'); } } });
     const error = await refused(f.publish(f.makeRow('ledger_lost_1'), { ledger: lossy }));
     assert.equal(error.publicationCode, 'ledger_unconfirmed');
+    assert.deepEqual([error.outcome, error.refusal, error.patch_available], ['refused_before_write', 'ledger_unconfirmed', true], 'the typed refusal: nothing written, the patch is still there');
     assert.equal(f.pushes(), 0); assert.equal(f.creates(), 0); assert.deepEqual(f.remoteBranches(), []);
     const [held] = store.publication.forRequest('ledger_lost_1');
     assert.equal(held.stage, 'reserved_branch', 'the row exists with its claim');

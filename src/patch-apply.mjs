@@ -156,8 +156,10 @@ function ledgerRefusal(reply,stage) {
     ref_held_by_other_intent:'this branch name is held by a different publication',
     generation_conflict:'another change already holds this publication number',
   };
-  return Object.assign(publicationError(code==='branch_drifted'?'drifted':['dispatch_uncertain','claim_active','terminal','tombstoned'].includes(code)?'uncertain':'ledger_refused',
+  const error=Object.assign(publicationError(code==='branch_drifted'?'drifted':['dispatch_uncertain','claim_active','terminal','tombstoned'].includes(code)?'uncertain':'ledger_refused',
     'materialize: '+(words[code]??('the publication record refused the '+stage+' ('+code+')'))+'; nothing was sent'+(op?' (operation '+op+')':'')),{local_code:code,...(op?{operation:op}:{})});
+  // A refused branch is a refusal before any write (v3:491). A refused draft comes after the branch was sent, so it is not.
+  return stage==='branch'?refusedBeforeWrite(error,code):error;
 }
 
 export function publicationFailureText(error) {
@@ -656,7 +658,10 @@ async function materializePatch({publisher, dir, temp, body, sha256, baseSha, fi
   const reserveWrite=async stage=>{
     let reply;
     try { reply=await ledgerCall('reserve',{stage}); }
-    catch(error) { throw Object.assign(publicationError('ledger_unconfirmed','materialize could not confirm the publication record, so nothing was sent for the '+stage+' ('+String(error.message).slice(0,200)+')',error),{local_code:'ledger_unconfirmed'}); }
+    catch(error) {
+      const unconfirmed=Object.assign(publicationError('ledger_unconfirmed','materialize could not confirm the publication record, so nothing was sent for the '+stage+' ('+String(error.message).slice(0,200)+')',error),{local_code:'ledger_unconfirmed'});
+      throw stage==='branch'?refusedBeforeWrite(unconfirmed,'ledger_unconfirmed'):unconfirmed;
+    }
     if(reply?.ok!==true) throw ledgerRefusal(reply,stage);
     operation=reply.op.op_id;
     return reply.claim;
