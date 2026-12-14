@@ -663,6 +663,25 @@ test('schema hash covers name, description, schema, class, handler kind and conf
   assert.equal((await registry.callTool({ worker: 'dot', tool: 'subject', class: 'read', args: { text: 'x' }, schema_hash: hashOf(registry, 'dot', 'subject') })).ok, true);
 });
 
+test('a pin taken in one mode is refused after the tool changes mode, and works again after a relist', async () => {
+  const { registry, store, calls } = fixture();
+  registry.register(spec({ name: 'moded' })); registry.grant('moded', 'dot');
+  const args = { text: 'x' };
+  const readPin = hashOf(registry, 'dot', 'moded');
+  assert.equal((await registry.callTool({ worker: 'dot', tool: 'moded', class: 'read', args, schema_hash: readPin })).ok, true);
+  // The owner's record now says write. Nothing else about the tool changes.
+  store.db.prepare("UPDATE registered_tools SET class='write' WHERE name='moded'").run();
+  const writePin = hashOf(registry, 'dot', 'moded');
+  assert.notEqual(writePin, readPin, 'the pin covers the mode');
+  assert.equal(registry.listTools('dot').tools.find(t => t.name === 'moded').class, 'write');
+  const before = calls.length;
+  // Old pin, old mode: refused by mode. Old pin, new mode: refused by the pin. Neither runs the handler.
+  assert.equal(await code(registry.callTool({ worker: 'dot', tool: 'moded', class: 'read', args, schema_hash: readPin })), 'wrong_class');
+  assert.equal(await code(registry.callTool({ worker: 'dot', tool: 'moded', class: 'write', args, schema_hash: readPin, idempotency_key: 'old-pin' })), 'stale_registry');
+  assert.equal(calls.length, before, 'no handler ran on a pin taken in the other mode');
+  assert.equal((await registry.callTool({ worker: 'dot', tool: 'moded', class: 'write', args, schema_hash: writePin, idempotency_key: 'new-pin' })).ok, true);
+  assert.equal(calls.length, before + 1);
+});
 test('a changed handler target is a stale hash even though the input schema is unchanged (the rug pull)', async () => {
   const { registry, store, calls } = fixture();
   registry.register(spec({ class: 'write' })); registry.grant('echo_tool', 'dot');
