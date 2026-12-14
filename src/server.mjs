@@ -70,6 +70,7 @@ import { parseExecution, parseRequiredCapabilities, admitHostExecution, admitAda
 import { isFilteredHostRead } from './host-execution-policy.mjs';
 import { describeHostCheckObservations } from './delegated-result-fields.mjs';
 import { settleVerificationWithoutRun } from './delegated-results-store.mjs';
+import { w5AdmissionContribution } from './w5-admission-contribution.mjs';
 import { assignmentInput, loadCapacity, mirrorPath, ownerChecks, hostGitEnv } from './projects.mjs';
 import { createLentEnvironments, LentError } from './lent-env.mjs';
 import { createLentSource, createMirrorProvider } from './lent-source.mjs';
@@ -2824,7 +2825,8 @@ const adminServer=http.createServer(async(req,res)=>{
       const stored=result.duplicate?JSON.parse(store.db.prepare('SELECT payload FROM assignments WHERE request_id=?').get(payload.request_id).payload):payload;
       if(stored.scope_excluded?.length&&!result.duplicate) log({kind:'scope_excluded',request_id:payload.request_id,excluded:stored.scope_excluded});
       const observedAdmission=result.admission??store.admissionForQueuedRequest(payload.request_id)??admission();
-      return json(res,200,{...result,...store.continuingAttribution(payload.request_id),admission:observedAdmission,execution:store.db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(payload.request_id).execution,...repositoryReadScope(stored),...(stored.scope_excluded?.length?{scope_excluded:stored.scope_excluded,scope_paths:stored.scope_paths}:{}),...(readiness?{check_readiness:readiness}:{}),...(submissionWarnings.length?{submission_warnings:submissionWarnings}:{})});
+      const storedExecution=store.db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(payload.request_id).execution;
+      return json(res,200,{...result,...store.continuingAttribution(payload.request_id),admission:{...observedAdmission,w5:w5AdmissionContribution(stored,(()=>{try{return store.readOwnerVerificationConfig();}catch{return null;}})(),storedExecution)},execution:storedExecution,...repositoryReadScope(stored),...(stored.scope_excluded?.length?{scope_excluded:stored.scope_excluded,scope_paths:stored.scope_paths}:{}),...(readiness?{check_readiness:readiness}:{}),...(submissionWarnings.length?{submission_warnings:submissionWarnings}:{})});
     }
     if(url.pathname==='/admission'&&req.method==='GET') { const requestId=id(url.searchParams.get('id'));const row=store.db.prepare('SELECT cancelled_reason FROM assignments WHERE request_id=?').get(requestId)??store.pullQueue.row(requestId); return json(res,200,{exists:!!row,...(row?.cancelled_reason==='expired'?{cancelled_reason:'expired'}:{})}); }
     if(req.method==='GET'&&(url.pathname==='/continuing/events'||url.pathname==='/continuing/questions')) {
