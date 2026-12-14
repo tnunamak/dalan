@@ -22,6 +22,14 @@ test('Claude consumes the shared type and exact generated package',()=>{
   assert.match(agent,/exact decoded report.result/);
   assert.match(agent,/prior_request_id/);
 });
+test('session start announces unread results through the shipped hook script',()=>{
+  const hooks=JSON.parse(claudeFiles()['hooks/hooks.json']).hooks;
+  assert.deepEqual(Object.keys(hooks),['SessionStart']);
+  const [{hooks:[hook]}]=hooks.SessionStart;
+  assert.equal(hook.command,'node "${CLAUDE_PLUGIN_ROOT}/session-start-inbox.mjs"');
+  assert.ok(hook.timeout>10,'the hook outlives the script\'s own 10 s limit');
+  assert.match(readFileSync(join(root,'claude','session-start-inbox.mjs'),'utf8'),/'inbox','--notice','--json'/);
+});
 test('a bounded wait does not imply cancellation or fallback',()=>{
   const a=claudeFiles({waitSeconds:17})['agents/dalan.md'];
   assert.match(a,/no greater than 17 seconds/);

@@ -13,6 +13,9 @@ export function claudeFiles({waitSeconds=120}={}){
   return {
     '.claude-plugin/plugin.json':json({name:t,description:'Hand a whole task (investigation, build, review, test run) to a configured remote worker, which runs it on its own machine and costs no paid quota. You keep working and collect the exact result later.',version:'1.0.0'}),
     '.mcp.json':json({mcpServers:{[t]:{type:'stdio',command:'dalan',args:['mcp']}}}),
+    // Session start shows unread results from earlier sessions once; session-start-inbox.mjs is quiet on any failure.
+    'hooks/hooks.json':json({description:'Show finished Dalan results from earlier sessions once, at session start.',
+      hooks:{SessionStart:[{hooks:[{type:'command',command:'node "${CLAUDE_PLUGIN_ROOT}/session-start-inbox.mjs"',timeout:15}]}]}}),
     'skills/dalan/SKILL.md':read('SKILL.md'),
     'agents/dalan.md':`---
 name: ${t}

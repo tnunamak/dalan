@@ -1,6 +1,8 @@
 // `dalan inbox`: what of mine finished, is unread, or needs an answer. Pure classification of /owner-states rows;
 // bin/dot-worker.mjs does the reads. Nothing here, or in the batch read behind it, records an owner read.
 
+import fs from 'node:fs';
+import path from 'node:path';
 import { terminalSafeLine } from './terminal-safe.mjs';
 export const inboxGroups=['finished_unread','question','undecided','cancelled_unread','held_wake'];
 export const decideWords='accepted|applied|useful_no_change|useful_negative|not_useful';
@@ -113,4 +115,31 @@ export function formatInbox(inbox) {
   }
   lines.push(`${inbox.total} item${inbox.total===1?'':'s'}: ${inboxGroups.map(g=>`${inbox.counts[g]} ${g}`).join(', ')}${hidden?`; ${hidden}`:''}`);
   return lines.join('\n');
+}
+
+// Session-start notices. A notice is local attention, not an owner read: an empty marker file per finished job, made with an
+// exclusive create before anything prints, so concurrent session starts announce each job at most once. A job already read is
+// no longer unread, so it is never announced. Markers older than the window are removed; their jobs are outside it too.
+export const noticeWindowMs=7*86400000;
+const noticeGroups=new Set(['finished_unread','cancelled_unread']);
+export function claimNotices(dir,items,{now=Date.now()}={}) {
+  fs.mkdirSync(dir,{recursive:true,mode:0o700});
+  for(const name of fs.readdirSync(dir)) {
+    const file=path.join(dir,name);
+    try { if(fs.lstatSync(file).mtimeMs<now-noticeWindowMs) fs.unlinkSync(file); } catch {}
+  }
+  const fresh=[];
+  for(const item of items) {
+    if(!noticeGroups.has(item.group)||!/^[-\w]{8,128}$/.test(item.request_id)) continue;
+    try { fs.closeSync(fs.openSync(path.join(dir,item.request_id),'wx',0o600)); fresh.push(item); }
+    catch(error) { if(error.code!=='EEXIST') throw error; }
+  }
+  return fresh;
+}
+// One line for every job announced at this session start.
+export function formatNotice(items,{shown=5}={}) {
+  if(!items.length) return null;
+  const listed=items.slice(0,shown).map(i=>`${i.request_id}${i.status==='finished'?'':` (${i.status})`} "${i.title.length>60?i.title.slice(0,57)+'...':i.title}"`);
+  const more=items.length>shown?`, and ${items.length-shown} more`:'';
+  return terminalSafeLine(`Dalan: ${items.length} finished job${items.length===1?'':'s'} you have not read: ${listed.join(', ')}${more}. Read one with dalan_result or dalan get ID; list all with dalan_inbox or dalan inbox --all.`);
 }

@@ -20,7 +20,7 @@ import { formatStatusSummary, ownerAttentionLine } from '../src/status-summary.m
 import { explainMetrics } from '../src/lifecycle.mjs';
 import { normalizeMeta, metaFields, deriveObjectives } from '../src/objectives.mjs';
 import { legacyFixLedgerPath } from '../src/legacy-names.mjs';
-import { buildInbox, formatInbox, parseWhen, decideWords, readInboxPages } from '../src/inbox.mjs';
+import { buildInbox, formatInbox, parseWhen, decideWords, readInboxPages, claimNotices, formatNotice, noticeWindowMs } from '../src/inbox.mjs';
 import { decideDrained, drainedExitCodes, terminal } from '../src/drained.mjs';
 import { takeSlot, releaseSlot } from '../src/drained-slot.mjs';
 import { liveWaiter } from '../src/drained-owner.mjs';
@@ -61,6 +61,7 @@ console.error=(...parts)=>writeStderr(...parts.map(part=>typeof part==='string'?
 let endNote=null;
 const args = process.argv.slice(2), command = args.shift(), json = args.includes('--json');
 const home=os.homedir(), root=defaultPath(home,'.local/share/dot-bridge'), socket=adminSocketPath(root), receipts=path.join(root,'receipts');
+const noticeDir=path.join(root,'inbox-noticed');
 
 function workerSetup() {
   const configDir=defaultPath(home,'.config/dot-bridge');
@@ -423,6 +424,10 @@ async function ownerStates(items,legacy,deadline=null,now=()=>performance.now())
 // A peek at the owner's receipts: finished results nobody read, questions, and cancellations. Records no owner read.
 // With --mark-read it records the owner read, without fetching results, for the listed ids or for items older than --before.
 async function inbox() {
+  if(args.includes('--notice')) {
+    if(args.some(a=>!['inbox','--notice','--json'].includes(a))) throw new Error('usage: dalan inbox --notice [--json]');
+    return inboxNotice();
+  }
   const valued=['--producer','--since','--before'];
   refuseUnknownOptions('inbox',{flags:['--all','--json','--mark-read'],values:valued,requestId:true,multipleIds:true,validateValue:(flag,value)=>{
     if(!value||value.startsWith('--')) throw new Error(flag==='--producer'?'invalid --producer':`${flag} requires a time`);
@@ -455,13 +460,29 @@ async function inbox() {
     if(read.legacy) throw new Error('this bridge predates dalan inbox; update and restart it');
     if(read.error) throw read.error;
     if(read.partial_read) process.exitCode=1;
-    return {...buildInbox(read.states,scopeAll?'all':producer,{cutoff}),...(read.partial_read?{partial_read:read.partial_read}:{})};
+    const box=buildInbox(read.states,scopeAll?'all':producer,{cutoff});
+    // A job the owner has seen listed is not announced again at a later session start.
+    try { claimNotices(noticeDir,box.items); } catch {}
+    return {...box,...(read.partial_read?{partial_read:read.partial_read}:{})};
   }
   const read=await ownerStates(receiptsInScope,legacy);
   if(legacy.on) throw new Error('this bridge predates dalan inbox; update and restart it');
   const due=buildInbox(read.states,all?'all':producer).items.filter(i=>i.group!=='question'&&i.group!=='undecided'&&Date.parse(i.updated_at)<beforeCutoff);
   const byId=new Map(receiptsInScope.map(r=>[r.id,r]));
   return markInboxRead(due.map(i=>byId.get(i.request_id)));
+}
+// One line at session start for finished jobs in this bridge home, from any session, not announced before. Best effort:
+// with no bridge or no receipts it returns no notice and never fails, so a session-start hook stays quiet.
+async function inboxNotice() {
+  try {
+    const owned=new Map(nativeInboxReceipts(null).map(r=>[r.id,r]));
+    for(const receipt of producerReceipts(null,new Map())) owned.set(receipt.id,receipt);
+    if(!owned.size) return {notice:null,items:[]};
+    const read=await readInboxPages([...owned.values()],peekInboxPage);
+    if(read.legacy||read.error) return {notice:null,items:[],error:read.legacy?'bridge predates dalan inbox':String(read.error.message)};
+    const fresh=claimNotices(noticeDir,buildInbox(read.states,'all',{cutoff:Date.now()-noticeWindowMs}).items);
+    return {notice:formatNotice(fresh),items:fresh.map(i=>({request_id:i.request_id,status:i.status,title:i.title,updated_at:i.updated_at}))};
+  } catch(error) { return {notice:null,items:[],error:String(error?.message??error)}; }
 }
 async function markInboxRead(items) {
   let marked=0, unknown=[];
@@ -966,7 +987,9 @@ async function main() {
       }
       break;
     }
-    case 'inbox': { result=await inbox(); if(!json) { result='marked' in result?`marked ${result.marked} read${result.unknown?` (${result.unknown.length} not owned: ${result.unknown.join(', ')})`:''}`:formatInbox(result); plainOutput=true; } break; }
+    case 'inbox': { result=await inbox();
+      if('notice' in result&&!json) { if(result.notice) console.log(result.notice); return; }
+      if(!json) { result='marked' in result?`marked ${result.marked} read${result.unknown?` (${result.unknown.length} not owned: ${result.unknown.join(', ')})`:''}`:formatInbox(result); plainOutput=true; } break; }
     case 'wait': { const id=refuseUnknownOptions('wait',{flags:['--json','--drained'],values:['--timeout','--producer-thread','--max-claimed','--max-queued'],requestId:true});
       if(!args.includes('--drained')) {
         for(const flag of ['--producer-thread','--max-claimed','--max-queued'])
