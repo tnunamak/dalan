@@ -7,6 +7,7 @@ import { readDefaultHome } from './default-home.mjs';
 import { resolveHelp } from './cli-help.mjs';
 
 const real = file => { try { return fs.realpathSync(file); } catch { return null; } };
+const recovery = 'Run "dalan doctor --readiness" in the same environment to read the selected bridge home’s install record. For repair options, run "dalan service --help".';
 
 // The entry script to hand over to, or null to stay in this package. `ownBin` is this package's bin/dalan.mjs; `argv` is the
 // command line after the script. An explicit --home names a home other than the default one, so this package runs it.
@@ -18,17 +19,23 @@ export function followTarget({ ownBin, env = process.env, argv = [] }) {
   const home = env.DALAN_HOME ? path.resolve(env.DALAN_HOME) : readDefaultHome(env);
   if (!home) return null;
   const current = path.join(home, 'current');
+  const currentBin = path.join(current, 'bin', 'dalan.mjs');
   // Repair and identification commands run this copy when the pointer is broken, so they stay usable to fix it.
   const repair = ['--help', '-h', 'help', '--version', '-v', 'doctor', 'service', 'setup'].includes(argv[0])
     || (argv.some(arg => arg === '--help' || arg === '-h') && resolveHelp(argv, { freeTextCommandHelp: true })?.code === 0);
-  const unavailable = () => repair ? null : Object.assign(new Error('The service version pointer exists but its CLI cannot be read. Repair or reinstall the service’s current version (dalan doctor, dalan service, or dalan setup), or set DALAN_NO_FOLLOW=1 to use this copy.'), {code:'DALAN_CURRENT_UNAVAILABLE'});
-  const fail = () => { const error = unavailable(); if (error) throw error; return null; };
+  const fail = () => {
+    if (repair) return null;
+    throw Object.assign(new Error(`The service’s current CLI cannot be read at ${JSON.stringify(currentBin)}. ${recovery}`), { code: 'DALAN_CURRENT_UNAVAILABLE' });
+  };
   try { fs.lstatSync(current); }
   catch (error) { if (error?.code === 'ENOENT') return null; return fail(); }
-  const target = real(path.join(current, 'bin', 'dalan.mjs')), own = real(ownBin);
+  const target = real(currentBin), own = real(ownBin);
   if (!target || !own) return fail();
   let stat;
-  try { stat = fs.statSync(target); } catch { return fail(); }
+  try {
+    stat = fs.statSync(target);
+    if (stat.isFile()) fs.accessSync(target, fs.constants.R_OK);
+  } catch { return fail(); }
   if (!stat.isFile()) return fail();
   return target !== own ? target : null;
 }
@@ -37,6 +44,6 @@ export function followTarget({ ownBin, env = process.env, argv = [] }) {
 export function handOver(target, { argv = process.argv.slice(2), env = process.env } = {}) {
   const child = spawn(process.execPath, [target, ...argv], { stdio: 'inherit', env: { ...env, DALAN_FOLLOWED: '1' } });
   for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => child.kill(signal));
-  child.on('error', error => { process.stderr.write(`dalan: could not run the service's current version (${error.message}); set DALAN_NO_FOLLOW=1 to use this copy\n`); process.exit(1); });
+  child.on('error', error => { process.stderr.write(`dalan: could not run the selected service CLI at ${JSON.stringify(target)} (${error.message}). ${recovery}\n`); process.exit(1); });
   child.on('exit', (code, signal) => { if (signal) { process.removeAllListeners(signal); process.kill(process.pid, signal); } else process.exit(code ?? 1); });
 }
