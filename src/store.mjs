@@ -51,6 +51,11 @@ import {migrateW2OwnerPolicy} from './w2-owner-policy.mjs';
 import {migrateW2Installation} from './w2-installation.mjs';
 import {createW2Effects,migrateW2Effects} from './w2-effects.mjs';
 import {migrateConsumption,consumptionOf,recordReceipt,settleConsumedWaitNotices,unreceiptedResults} from './consumption.mjs';
+<<<<<<< HEAD
+=======
+import {createSettlement,limitsSettlement,migrateSettlement} from './w4-settlement.mjs';
+import {backfillAttentionReceipts} from './owner-attention.mjs';
+>>>>>>> e757f01c (Owner alerts now follow the same opt-in and daily limits as automatic continuation)
 import {finishProtocol} from './protocol-finish.mjs';
 import {answerProtocolQuestion,cancelProtocolJob} from './protocol-owner-mutations.mjs';
 import {defineProtocolRetentionInTransaction,assertProtocolAvailable as checkProtocolAvailable} from './protocol-retention.mjs';
@@ -1441,6 +1446,7 @@ export class Store {
       migrateW2OwnerPolicy(this.db);
       migrateW2Installation(this.db);
       migrateW2Effects(this.db);
+      backfillAttentionReceipts(this.db,Date.now());
       migrateRequesterAllowance(this.db);
       // Additive pickup evidence columns and notice episodes; an older binary ignores them.
       migratePickupEvidence(this.db);

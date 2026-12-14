@@ -41,25 +41,89 @@ const publicReceipt=item=>{
   const {route_binding,...legacy}=item;
   return legacy;
 };
-export function attentionStatus(db,threadId,available=true) {
-  const items=db?.prepare(`SELECT value FROM bridge_state WHERE key GLOB 'attention:receipt:*'
-    ORDER BY json_extract(value,'$.at') DESC,key LIMIT 20`).all().map(row=>JSON.parse(row.value))??[];
-  // A reservation still 'logged' means the bridge stopped before it learned whether the send landed: unresolved, not retried.
-  const unresolved=db?.prepare(`SELECT value FROM bridge_state WHERE key GLOB 'attention:receipt:*' AND json_extract(value,'$.state') IN ('unresolved','logged')
-    ORDER BY json_extract(value,'$.at') DESC,key LIMIT 1`).get();
-  const stuck=unresolved&&JSON.parse(unresolved.value);
-  const statusItem=stuck?(stuck.state==='logged'?{...stuck,state:'unresolved',reason:'send_unconfirmed'}:stuck):items[0];
+// Receipts live in the one W2 action ledger (w2_effects, kind 'attention'); nothing is written to bridge_state any more.
+export const ATTENTION_OWNER='owner';
+export const attentionRoute=threadId=>'t3:'+threadId;
+/** Opt-in: an owner thread in limits.json is the owner's choice to receive attention there. Anything else stays disabled (default zero). */
+export function bindOwnerAttention(db,effects,threadId,owner=ATTENTION_OWNER) {
+  const route=threadId?attentionRoute(threadId):null;
+  // A changed or removed owner thread disables every other attention route, so a stale route never sends.
+  for(const b of db.prepare("SELECT route FROM w2_bindings WHERE owner_ref=? AND kind='attention' AND enabled=1").all(owner))
+    if(b.route!==route) effects.bind({owner,kind:'attention',route:b.route,enabled:false,maxUnitCost:0});
+  return route?effects.bind({owner,kind:'attention',route,enabled:true,maxUnitCost:0}):null;
+}
+const EVENT_ID=/^[A-Za-z0-9_.:@%-]{1,256}$/;
+export const attentionEventId=key=>EVENT_ID.test(key)?key:'h:'+digest(key);
+export const LEGACY_ATTENTION_ROUTE='legacy:t3-attention';
+/** W2a-53: fold legacy bridge_state receipts into the ledger by their stable condition keys. Idempotent. Anything not proven
+ *  accepted becomes `uncertain` (a logged alert is never assumed sent, and nothing is resent); only a definite non-send is a rejection. */
+export function backfillAttentionReceipts(db,now=Date.now(),owner=ATTENTION_OWNER) {
+  if(!db.prepare("SELECT 1 FROM sqlite_master WHERE name='bridge_state'").get()) return 0;
+  const rows=db.prepare("SELECT key,value FROM bridge_state WHERE key GLOB 'attention:receipt:*'").all();
+  if(!rows.length) return 0;
+  const bindingId='bind_'+digest(JSON.stringify([owner,'attention',LEGACY_ATTENTION_ROUTE])).slice(0,32);
+  db.prepare("INSERT OR IGNORE INTO w2_bindings VALUES(?,?,'attention',?,1,0,0,?,?)").run(bindingId,owner,LEGACY_ATTENTION_ROUTE,now,now);
+  const insert=db.prepare(`INSERT OR IGNORE INTO w2_effects(effect_key,owner_ref,request_id,revision,event_id,action_kind,binding_id,generation,
+    body_digest,root_ref,caller,cost,state,reason,ready_ms,expires_ms,reserved_ms,updated_ms) VALUES(?,?,'',0,?,'attention',?,1,?,?,'receiver',0,?,?,?,?,?,?)`);
+  let added=0;
+  for(const {key,value} of rows) {
+    let entry; try { entry=JSON.parse(value); } catch { continue; }
+    if(typeof entry?.condition!=='string') continue;
+    const eventId=attentionEventId(entry.condition);
+    const state=entry.state==='accepted'||entry.state==='written'?'host_accepted'
+      :entry.state==='unresolved'&&retryable.has(entry.reason)?'rejected_before_accept':'uncertain';
+    const reason=state==='host_accepted'?entry.state:state==='uncertain'?(entry.state==='logged'?'legacy_logged_unconfirmed':'send_unconfirmed'):entry.reason;
+    const at=Number.isFinite(Date.parse(entry.at))?Date.parse(entry.at):now;
+    added+=insert.run('eff_'+digest(JSON.stringify(['legacy-attention',key])).slice(0,32),owner,eventId,bindingId,
+      digest(eventId),'condition:'+eventId,state,reason,at,at,at,at).changes;
+  }
+  return added;
+}
+const iso=ms=>new Date(ms).toISOString();
+const itemOf=row=>{
+  const thread=row.route.startsWith('t3:')?row.route.slice(3):null;
+  const base={condition:row.event_id,at:iso(row.updated_ms),reason:null,...(thread?{route_binding:routeBinding(thread)}:{})};
+  switch(row.state) {
+    case 'host_accepted': case 'turn_started': case 'used': return {...base,state:row.reason==='written'?'written':'accepted'};
+    case 'rejected_before_accept': return {...base,state:'unresolved',reason:'not_accepted'};
+    case 'suppressed': case 'held': return {...base,state:'suppressed',reason:row.reason};
+    default: return {...base,state:'unresolved',reason:'send_unconfirmed'};
+  }
+};
+export function attentionStatus(db,threadId,available=true,effects=null) {
+  let rows=[];
+  try {
+    rows=db?.prepare(`SELECT e.event_id,e.state,e.reason,e.updated_ms,b.route FROM w2_effects e JOIN w2_bindings b ON b.binding_id=e.binding_id
+      WHERE e.action_kind='attention' ORDER BY e.updated_ms DESC,e.effect_key LIMIT 20`).all()??[];
+  } catch { rows=[]; }
+  const items=rows.map(itemOf);
+  let stuckRow;
+  try {
+    stuckRow=db?.prepare(`SELECT e.event_id,e.state,e.reason,e.updated_ms,b.route FROM w2_effects e JOIN w2_bindings b ON b.binding_id=e.binding_id
+      WHERE e.action_kind='attention' AND e.state IN ('reserved','sending','uncertain','rejected_before_accept')
+      ORDER BY e.updated_ms DESC,e.effect_key LIMIT 1`).get();
+  } catch { stuckRow=undefined; }
+  const stuck=stuckRow&&itemOf(stuckRow);
+  // Suppression is visible in items and counters; it never reads as a failed or delivered send.
+  const statusItem=stuck??items.find(item=>item.state!=='suppressed');
+  const suppressed=items.filter(item=>item.state==='suppressed').map(({condition,reason,at})=>({condition,reason,at}));
+  // Counters only: the owner thread id and route stay out of status.
+  const raw=effects?.status?.(ATTENTION_OWNER,Date.now())?.attention;
+  const budget=raw?{owner_24h:raw.owner_24h,binding_limit_24h:raw.binding_limit_24h,chain_limit_24h:raw.chain_limit_24h,
+    bindings:raw.bindings.map(({route,...rest})=>({binding:digest(route).slice(0,12),...rest}))}:null;
   return {channel:threadId?'t3':'none',state:!threadId||!available?'unresolved':statusItem?.state??'ready',
     reason:!threadId?'no_owner_thread':!available?'t3_unavailable':statusItem?.reason??null,
-    items:items.map(publicReceipt),recovery:attentionRecovery(threadId,available,items,stuck)};
+    items:items.map(publicReceipt),suppressed,budget,recovery:attentionRecovery(threadId,available,items,stuck)};
 }
 
-export function ownerAttention({db,threadId,send,available=()=>true,ledger,log,sanitize,stamp}) {
-  const write=db.prepare('UPDATE bridge_state SET value=? WHERE key=?');
-  const reserve=db.prepare('INSERT INTO bridge_state(key,value) VALUES(?,?) ON CONFLICT(key) DO NOTHING');
-  const saved=db.prepare('SELECT value FROM bridge_state WHERE key=?');
-  const reclaim=db.prepare('UPDATE bridge_state SET value=? WHERE key=? AND value=?');
-  const status=()=>attentionStatus(db,threadId,available());
+/**
+ * `effects` is the Store's W2 action ledger (store.w2Effects); `transact` is the Store transaction wrapper, because reserve()
+ * must run in one. A send is reserved, marked `sending` before the T3 call, then settled from the T3 outcome. An unconfirmed
+ * send stays `uncertain` and is never retried. With no enabled attention binding nothing is sent (default zero).
+ */
+export function ownerAttention({db,threadId,send,available=()=>true,ledger,log,sanitize,stamp,effects,transact=fn=>fn(),owner=ATTENTION_OWNER}) {
+  if(!effects) throw new Error('owner attention requires the W2 action ledger');
+  const status=()=>attentionStatus(db,threadId,available(),effects);
   function destination() {
     if(!threadId) throw noReceipt('no owner thread configured','no_owner_thread');
     if(!available()) throw noReceipt('owner thread transport unavailable','t3_unavailable');
@@ -78,38 +142,53 @@ export function ownerAttention({db,threadId,send,available=()=>true,ledger,log,s
     if(receipt.accepted===true||state==='accepted'||state==='queued') return 'accepted';
     throw new Error('owner thread returned no acceptance receipt');
   }
-  async function alert(title,text,idempotencyKey,{logged=false}={}) {
-    const fields=sanitize(title,text), key=prefix+digest(idempotencyKey);
-    let entry={condition:idempotencyKey,state:'logged',at:stamp(),reason:null};
-    // Private attribution for status only. The idempotency key and send/retry behavior are unchanged.
-    const binding=routeBinding(threadId);
-    if(binding) entry.route_binding=binding;
-    if(reserve.run(key,JSON.stringify(entry)).changes!==1) {
-      const value=saved.get(key)?.value;
-      const previous=value&&JSON.parse(value);
-      if(previous?.state==='accepted'||previous?.state==='written') return true;
-      // A reservation or an unconfirmed send may have reached the thread. Retry only a definite non-send.
-      if(previous?.state!=='unresolved'||!retryable.has(previous.reason)||
-        reclaim.run(JSON.stringify(entry),key,value).changes!==1) return false;
-    }
-    if(!logged)log({kind:'alert',...fields});
+  const accepted=new Set(['host_accepted','turn_started','used']);
+  // One effect: reserve (Store transaction) -> sending (durable, before the call) -> settle from the outcome.
+  // Returns {ok,disposition}. Never sends twice for one key: any existing row other than a fresh reservation means no send here.
+  async function effect(eventId,body) {
+    const eid=attentionEventId(eventId);
+    const reservation=transact(()=>{
+      // A definite non-send (rejected_before_accept) may be tried again as the next revision of the same occurrence; any other
+      // existing row, uncertain included, is replayed and never sent again.
+      const last=db.prepare("SELECT revision,state FROM w2_effects WHERE owner_ref=? AND request_id='' AND event_id=? AND action_kind='attention' ORDER BY revision DESC LIMIT 1").get(owner,eid);
+      const revision=last?(last.state==='rejected_before_accept'?last.revision+1:last.revision):0;
+      return effects.reserve({owner,requestId:'',revision,eventId:eid,kind:'attention',
+        route:attentionRoute(threadId),caller:'receiver',bodyDigest:digest(eid),cost:0});
+    });
+    if(reservation.replayed) return {ok:accepted.has(reservation.state),disposition:reservation.state};
+    if(reservation.state!=='reserved') return {ok:false,disposition:`${reservation.state}:${reservation.reason??''}`};
+    const key=reservation.effectKey;
+    if(!effects.markSending(key)) return {ok:false,disposition:'not_sending'};
+    let outcome;
     try {
-      entry.state=await sendToOwner(`${fields.title}\n${fields.message}`);
+      outcome=await sendToOwner(body);
     } catch(error) {
-      entry.state='unresolved';
-      entry.reason=error?.notifyOutcome==='not_accepted'?(error.notifyReason??'not_accepted'):'send_unconfirmed';
+      if(error?.notifyOutcome==='not_accepted') {
+        effects.transition(key,'sending','rejected_before_accept',error.notifyReason??'not_accepted');
+        return {ok:false,disposition:'rejected_before_accept',notAccepted:true};
+      }
+      effects.transition(key,'sending','uncertain','send_unconfirmed');
+      return {ok:false,disposition:'uncertain',error};
     }
-    entry.at=stamp();
-    write.run(JSON.stringify(entry),key);
-    return entry.state==='accepted'||entry.state==='written';
+    effects.transition(key,'sending','host_accepted',outcome);
+    return {ok:true,disposition:'host_accepted'};
+  }
+  async function alert(title,text,idempotencyKey,{logged=false}={}) {
+    const fields=sanitize(title,text);
+    if(!logged)log({kind:'alert',...fields});
+    // No destination or no transport is a definite non-send: nothing is reserved, so nothing is counted.
+    if(!threadId||!available()) return false;
+    return (await effect(idempotencyKey,`${fields.title}\n${fields.message}`)).ok;
   }
   async function notify(worker,text,key) {
     const id=destination();
     const fields=sanitize('Dalan message',text);
     // Do not mistake a cached receipt for an old destination (including ntfy) for delivery here.
     return ledger.send(`owner-thread:${id}:${worker}`,fields.message,key,async()=>{
-      await sendToOwner(`${fields.title}\n${fields.message}`);
-      return true;
+      const result=await effect(`notify:${worker}:${digest(key??fields.message)}`,`${fields.title}\n${fields.message}`);
+      if(result.ok) return true;
+      if(result.disposition==='uncertain'||result.disposition==='sending'||result.disposition==='reserved') throw result.error??new Error('uncertain notification: owner thread did not confirm the send');
+      throw noReceipt(`owner notification not sent (${result.disposition})`);
     });
   }
   return {status,alert,notify};

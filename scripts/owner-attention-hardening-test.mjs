@@ -2,7 +2,16 @@ import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {DatabaseSync} from 'node:sqlite';
 import {test} from 'node:test';
-import {attentionStatus,ownerAttention} from '../src/owner-attention.mjs';
+import {attentionStatus} from '../src/owner-attention.mjs';
+import {migrateW2Effects,createW2Effects} from '../src/w2-effects.mjs';
+import {ownerAttention as realOwnerAttention,backfillAttentionReceipts} from '../src/owner-attention.mjs';
+const ledgerFor=(db,clock)=>{
+  migrateW2Effects(db);
+  const effects=createW2Effects({db,clock,rootOf:id=>id,readyOf:()=>null,gates:{check:()=>null}});
+  const transact=fn=>{db.exec('BEGIN IMMEDIATE');try{const r=fn();db.exec('COMMIT');return r;}catch(e){if(db.isTransaction)db.exec('ROLLBACK');throw e;}};
+  return {effects,transact};
+};
+const ownerAttention=o=>{if(o.threadId)o.effects.bind({owner:'owner',kind:'attention',route:'t3:'+o.threadId,enabled:true,maxUnitCost:0});return realOwnerAttention(o);};
 import {DispatchDeadlines,migrateDispatchDeadlines} from '../src/dispatch-deadlines.mjs';
 
 const memory=t=>{
@@ -13,7 +22,7 @@ const memory=t=>{
 };
 const log=()=>{};
 const sanitize=(title,message)=>({title,message});
-const notice=t=>({db:memory(t),log,sanitize,stamp:()=>new Date().toISOString()});
+const notice=t=>{const db=memory(t);return {db,log,sanitize,stamp:()=>new Date().toISOString(),...ledgerFor(db,(()=>{let n=Date.UTC(2026,11,1);return ()=>n+=1000;})())};};
 
 test('a definite non-send retries once when the approved route comes up, not on concurrent duplicate calls',async t=>{
   const fixture=notice(t);
@@ -63,6 +72,7 @@ test('a send cut off before its result was written shows as unresolved and is no
   const send=async()=>{sends++;return {accepted:true};};
   const key='attention:receipt:'+createHash('sha256').update('crashed').digest('hex');
   fixture.db.prepare('INSERT INTO bridge_state(key,value) VALUES(?,?)').run(key,JSON.stringify({condition:'crashed',state:'logged',at:'2026-12-01T00:00:00Z',reason:null}));
+  backfillAttentionReceipts(fixture.db);
   const attention=ownerAttention({...fixture,threadId:'fixture-approved',send});
   assert.equal(await attention.alert('Notice','synthetic','crashed'),false);
   assert.equal(sends,0);
@@ -99,9 +109,9 @@ test('recovery guidance distinguishes all five attention states without reading 
   assert.equal(calls,4);
   assert.deepEqual(current.status().recovery,
     {state:'ambiguous_send',next_step:'reconcile_send',reference:'unconfirmed'});
-  assert.deepEqual(current.status().items[1],{
-    condition:'unconfirmed',state:'unresolved',at:'2026-12-01T00:00:05.000Z',reason:'send_unconfirmed',
-  });
+  const {at,...unconfirmed}=current.status().items[1];
+  assert.ok(at);
+  assert.deepEqual(unconfirmed,{condition:'unconfirmed',state:'unresolved',reason:'send_unconfirmed'});
   assert.equal(calls,4,'status did not make an additional send');
 });
 
@@ -113,14 +123,16 @@ test('older, historically unbound and unavailable receipts cannot advise reconci
   const logged={condition:'older-unbound',state:'logged',at:'2026-12-01T00:01:00.000Z',reason:null};
   const insert=fixture.db.prepare('INSERT INTO bridge_state(key,value) VALUES(?,?)');
   insert.run('attention:receipt:'+createHash('sha256').update(logged.condition).digest('hex'),JSON.stringify(logged));
-  const before=fixture.db.prepare('SELECT key,value FROM bridge_state ORDER BY key').all();
+  backfillAttentionReceipts(fixture.db);
+  const before=fixture.db.prepare('SELECT effect_key,state FROM w2_effects ORDER BY effect_key').all();
+  fixture.effects.bind({owner:'owner',kind:'attention',route:'t3:'+liveRoute,enabled:true,maxUnitCost:0});
   fixture.db.exec('PRAGMA query_only=ON');
   const fail=()=>assert.fail('status must not contact transport, enqueue, or log');
   const current=ownerAttention({...fixture,threadId:liveRoute,log:fail,send:fail,ledger:{send:fail}});
   const status=current.status();
   assert.deepEqual(status.recovery,{state:'unknown',next_step:'read_queue'});
-  assert.deepEqual(status.items[0],logged,'legacy receipt shape and fields are unchanged');
-  assert.deepEqual(fixture.db.prepare('SELECT key,value FROM bridge_state ORDER BY key').all(),before);
+  assert.deepEqual(status.items[0],{condition:'older-unbound',state:'unresolved',at:logged.at,reason:'send_unconfirmed'},'a legacy logged receipt reads as an unconfirmed send');
+  assert.deepEqual(fixture.db.prepare('SELECT effect_key,state FROM w2_effects ORDER BY effect_key').all(),before);
   assert.deepEqual(attentionStatus(undefined,liveRoute).recovery,{state:'unknown',next_step:'read_queue'});
 });
 

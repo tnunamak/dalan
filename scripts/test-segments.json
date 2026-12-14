@@ -664,5 +664,12 @@
   "node scripts/checkpoint-second-run-test.mjs",
   "node --test scripts/w6a-requester-end-fences.test.mjs",
   "node scripts/service-trust-test.mjs",
-  "node --test scripts/recipient-admission-test.mjs"
+  "node --test scripts/recipient-admission-test.mjs",
+  "node --test scripts/recipient-admission-test.mjs",
+  "node --test scripts/restore-archive-safety.test.mjs",
+  "node --test scripts/subagent-offer-overlap-test.mjs",
+  "node scripts/w2-owner-inbox-stream-test.mjs",
+  "node --test scripts/t3-scope-gate.test.mjs",
+  "node scripts/requester-allowance-visibility-test.mjs",
+  "node --test scripts/w2-attention-ledger-test.mjs"
 ]
