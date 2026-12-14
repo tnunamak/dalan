@@ -105,12 +105,24 @@ try {
       properties: { ...grant, result: { ...string, minLength: 1 } },
       required: ['request_id', 'claim_id', 'result'],
     },
+    {
+      // v3 W4.3 bounded_archive_read/v1: a claim-scoped read with bounded arguments; no path or command argument.
+      name: 'read_archive_input', class: 'read',
+      properties: {
+        ...grant,
+        alias: { type: 'string', minLength: 1, maxLength: 64, pattern: '^[a-z0-9_-]{1,64}$' },
+        entry: { type: 'string', minLength: 1, maxLength: 255 },
+        offset: { type: 'integer', minimum: 0 },
+        max_bytes: { type: 'integer', minimum: 1, maximum: 65536 },
+      },
+      required: ['request_id', 'claim_id', 'alias'],
+    },
   ];
   assert.deepEqual(parsedList.tools.map(tool => tool.name), expectedBuiltins.map(tool => tool.name));
-  for (const [index, { name, properties, required }] of expectedBuiltins.entries()) {
+  for (const [index, { name, properties, required, class: toolClass = 'write' }] of expectedBuiltins.entries()) {
     const tool = parsedList.tools[index];
     assert.deepEqual(Object.keys(tool).sort(), ['class', 'description', 'input_schema', 'name', 'schema_hash']);
-    assert.equal(tool.class, 'write', name);
+    assert.equal(tool.class, toolClass, name);
     assert(tool.description.length > 0, name);
     assert.match(tool.schema_hash, /^[a-f0-9]{64}$/, name);
     assert.deepEqual(tool.input_schema, { type: 'object', properties, required, additionalProperties: false }, name);

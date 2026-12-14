@@ -32,7 +32,7 @@ function grantsOf(bridge, worker) {
   };
 }
 // Verbs every configured worker owns at start, each bound to a claim the worker must already hold (see setting-not-grant-test).
-const BUILT_IN = ['ask_question', 'checkpoint', 'consume_answer', 'finish_provider_refusal'];
+const BUILT_IN = ['ask_question', 'checkpoint', 'consume_answer', 'finish_provider_refusal', 'read_archive_input'];
 
 test('a successful pairing and `worker add` grant a worker no repository, tool, publication, subscription or destination', async t => {
   const root = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'w6a-grants-'));

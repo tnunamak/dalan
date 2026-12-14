@@ -58,8 +58,17 @@ export async function startBridge(label) {
     });
   }
   let now = 0;
+  const port = portFromListeningBanner(out);
+  const pathSecret = readFileSync(join(config, 'env'), 'utf8').match(/BRIDGE_PATH_SECRET=(.+)/)[1];
+  // A worker tool call over MCP, as the legacy local worker "dot".
+  async function tool(name, args) {
+    const r = await (await fetch(`http://127.0.0.1:${port}/${pathSecret}/mcp`, { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: randomUUID(), method: 'tools/call', params: { name, arguments: args } }) })).json();
+    assert.ok(r.result, JSON.stringify(r));
+    return r.result.isError ? { error: r.result.content[0].text } : JSON.parse(r.result.content[0].text);
+  }
   const bridge = {
-    home, env, admin, operatorKey,
+    home, env, admin, operatorKey, tool,
     get now() { return now; },
     advance(ms) { now += ms; writeFileSync(clockFile, String(now)); },
     // Runs the server's captured maintain/drain intervals once and waits for the acknowledgement.
@@ -226,5 +235,66 @@ test('W4-46 the operator revokes an input after admission; the job shows only th
     const usage = await cli(b, 'input', 'revoke');
     assert.notEqual(usage.code, 0);
     assert.match(usage.stderr, /usage: dalan input revoke ARTIFACT_ID/);
+  } finally { await b.stop(); }
+});
+
+// A ustar member and archive, as `tar --format=ustar` writes them.
+function member(name, data = Buffer.alloc(0), type = '0') {
+  const h = Buffer.alloc(512);
+  h.write(name, 0, 100, 'latin1');
+  h.write('0000644\0', 100); h.write('0000000\0', 108); h.write('0000000\0', 116);
+  h.write(data.length.toString(8).padStart(11, '0') + '\0', 124); h.write('00000000000\0', 136);
+  h.write(type, 156); h.write('ustar\0', 257); h.write('00', 263);
+  h.fill(32, 148, 156);
+  let sum = 0; for (const x of h) sum += x;
+  h.write(sum.toString(8).padStart(6, '0') + '\0 ', 148);
+  return Buffer.concat([h, data, Buffer.alloc((512 - data.length % 512) % 512)]);
+}
+const tarOf = (...members) => Buffer.concat([...members, Buffer.alloc(1024)]);
+
+test('W4-48 a worker reads inside its claimed job\'s archive input only through the pinned bounded reader', async () => {
+  const b = await startBridge('archive');
+  try {
+    const owner = randomBytes(32).toString('hex');
+    const producer = await b.submit({}, owner);
+    // The producing job ran and finished first, as it would when its upload was sealed.
+    const made = await b.tool('claim', { request_id: producer.id, claimant: 'dot' });
+    assert.ok(made.claim_id, JSON.stringify(made));
+    const finished = await b.tool('finish', { request_id: producer.id, claim_id: made.claim_id, outcome: 'completed', summary: 'made', result: 'made the archive' });
+    assert.ok(!finished.error, JSON.stringify(finished));
+    const archive = sealedUpload(b, producer.id, tarOf(member('docs/a.txt', Buffer.from('alpha beta gamma\n')), member('b.txt', Buffer.from('bee\n'))));
+    const entry = { ...inputEntry(archive), alias: 'bundle', media_type: 'application/x-tar' };
+    const job = await b.submit({ brief: 'Read [[input:bundle]].', input_files: [entry] }, owner);
+    const listed = await b.tool('list_tools', {});
+    const spec = listed.tools.find(t => t.name === 'read_archive_input');
+    assert.ok(spec, 'the reader is offered to the worker: ' + JSON.stringify(listed.tools.map(t => t.name)));
+    assert.equal(spec.class, 'read');
+    assert.deepEqual(Object.keys(spec.input_schema.properties).sort(), ['alias', 'claim_id', 'entry', 'max_bytes', 'offset', 'request_id'], 'no path or command argument');
+    const read = args => b.tool('call_tool_read', { tool: 'read_archive_input', arguments: args, schema_hash: spec.schema_hash });
+
+    // Before a claim there is no scope.
+    const unclaimed = await read({ request_id: job.id, claim_id: 'clm_nothing0000', alias: 'bundle' });
+    assert.ok(unclaimed.error, 'no claim, no read');
+    const claim = await b.tool('claim', { request_id: job.id, claimant: 'dot' });
+    assert.ok(claim.claim_id, JSON.stringify(claim));
+    const base = { request_id: job.id, claim_id: claim.claim_id };
+
+    const list = await read({ ...base, alias: 'bundle' });
+    assert.equal(list.reader, 'bounded_archive_read/v1', JSON.stringify(list));
+    assert.deepEqual(list.entries, [{ name: 'docs/a.txt', size: 17 }, { name: 'b.txt', size: 4 }]);
+    const win = await read({ ...base, alias: 'bundle', entry: 'docs/a.txt', offset: 6, max_bytes: 4 });
+    assert.equal(Buffer.from(win.data_base64, 'base64').toString(), 'beta');
+    assert.deepEqual([win.offset, win.size, win.eof], [6, 17, false]);
+
+    // Bounded arguments: an oversized window is refused by the schema; a missing alias or another job's claim is unknown scope.
+    assert.match((await read({ ...base, alias: 'bundle', entry: 'b.txt', max_bytes: 65537 })).error, /max_bytes|invalid_arguments|maximum/);
+    assert.match((await read({ ...base, alias: 'other' })).error, /bounded_archive_read_scope_unknown|not under a live claim|No archive input/);
+    assert.match((await read({ ...base, alias: 'bundle', path: '/etc/passwd' })).error, /invalid_arguments|additional|path/);
+    const crossed = await read({ request_id: producer.id, claim_id: claim.claim_id, alias: 'bundle' });
+    assert.ok(crossed.error, 'a claim on one job is no scope on another');
+
+    // After the operator revokes the input, the read stops with the typed block.
+    assert.equal((await b.admin('/inputs', { action: 'revoke', artifact_id: archive.id }, { 'x-operator-key': b.operatorKey })).status, 200);
+    assert.match((await read({ ...base, alias: 'bundle' })).error, /input_scope_revoked|no longer granted|revoked/);
   } finally { await b.stop(); }
 });

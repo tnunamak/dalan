@@ -90,7 +90,7 @@ try {
   assert(!names.includes('owner_message'));
   const listing = async () => JSON.parse((await s.call('list_tools', {})).text);
   const baseline = (await listing()).tools;
-  assert.deepEqual(baseline.map(t => t.name).sort(), ['ask_question', 'consume_answer', 'finish_provider_refusal']);
+  assert.deepEqual(baseline.map(t => t.name).sort(), ['ask_question', 'checkpoint', 'consume_answer', 'finish_provider_refusal', 'read_archive_input']);
   const customTools = tools => tools.filter(t => !baseline.some(b => b.name === t.name));
   const write = (tool, args, extra = {}) => s.call('call_tool_write', { tool, arguments: args, ...extra });
   const hashFor = async tool => (await listing()).tools.find(t => t.name === tool)?.schema_hash;

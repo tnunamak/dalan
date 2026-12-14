@@ -27,8 +27,9 @@ export const INPUT_RECOVERY_HORIZON_MS = DAY;
 export const INPUT_ARTIFACT_STORE = 'bridge-artifacts/v1';
 export const INPUT_REPO_STORE = 'git-commit/v1';
 export const INPUT_BLOCK_CODES = Object.freeze(['input_scope_revoked', 'input_bytes_unavailable']);
-// Where the bytes and authority are rechecked. 'revoke' marks jobs blocked by the owner's revoke itself.
-export const INPUT_CHECK_STAGES = Object.freeze(['admission', 'start', 'revoke']);
+// Where the bytes and authority are rechecked. 'read' is a worker's read inside an archive input (read_archive_input);
+// 'revoke' marks jobs blocked by the owner's revoke itself.
+export const INPUT_CHECK_STAGES = Object.freeze(['admission', 'start', 'read', 'revoke']);
 
 const sha = v => createHash('sha256').update(v).digest('hex');
 const typed = (code, detail) => Object.assign(new Error(refusalText(code, detail)), { code });

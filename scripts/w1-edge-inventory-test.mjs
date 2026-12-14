@@ -61,6 +61,7 @@ const TOOLS={
 // worker's live current claim on its job and re-checks claim_id and epoch while the run lasts (lent-tools stillCurrent).
 const REGISTRY_HANDLERS={
   scoped_input_artifact:{kind:'claim_edge',file:'src/server.mjs',entry:'store.assertClaim(requestId,claimId,subject,worker)'},
+  bounded_archive_read:{kind:'claim_edge',file:'src/server.mjs',entry:'const claim=store.assertClaim(requestId,claimId,subject,worker);\n    store.assertMutationConnection(requestId,claim,connection);\n    return [requestId,claim.claim_id,claim.epoch,subject,connection];'},
   worker_refusal:{kind:'claim_edge',file:'src/server.mjs',entry:'store.assertFinishClaim(args.request_id,args.claim_id,subject,worker)'},
   worker_question:{kind:'claim_edge',file:'src/server.mjs',entry:'store.assertClaim(args.request_id,args.claim_id,subject,worker)'},
   snapshot_read:{kind:'claim_edge',file:'src/lent-snapshot.mjs',entry:'store.assertClaim(request, args.claim_id, subject, worker)'},

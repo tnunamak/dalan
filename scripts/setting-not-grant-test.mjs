@@ -108,9 +108,10 @@ try {
   assert.equal(status.status,200,JSON.stringify(status.body));
   assert.equal((await admin('/grants',undefined,{method:'GET',operator:true})).status,200);
   // The one thing a worker entry brings with it is the built-in, claim-bound verbs every worker already has (worker_question,
-  // worker_refusal and checkpoint handlers). Pin that set exactly; any other tool grant from configuration is a setting acting as a grant.
+  // worker_refusal and checkpoint handlers, and the claim-scoped archive input reader). Pin that set exactly; any other tool grant
+  // from configuration is a setting acting as a grant.
   const addedGrants=grantRows().filter(row=>!grantsBefore.includes(row));
-  assert.deepEqual(addedGrants,['extra:ask_question','extra:checkpoint','extra:consume_answer','extra:finish_provider_refusal'],'configuring a worker adds only the built-in claim-bound verbs');
+  assert.deepEqual(addedGrants,['extra:ask_question','extra:checkpoint','extra:consume_answer','extra:finish_provider_refusal','extra:read_archive_input'],'configuring a worker adds only the built-in claim-bound verbs');
   assert.deepEqual(grantRows().filter(row=>grantsBefore.includes(row)),grantsBefore,'no existing grant changed');
   assert.deepEqual(counts(),before,'configuring a worker, reloading and reading the configuration created no assignment, claim, notification or tool grant');
   assert.equal(rows("SELECT status FROM assignments WHERE request_id='req_setting_queued'")[0].status,'queued','the configured worker did not pick up queued work');

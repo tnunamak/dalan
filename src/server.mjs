@@ -29,6 +29,7 @@ import { readEnv } from './env.mjs';
 import { checkUpdateFence } from './update-fence.mjs';
 import { issuerGeneration } from './restore-witness.mjs';
 import { pollGeneration, hintGeneration } from './w4-returning-poll.mjs';
+import { boundedArchiveRead, BOUNDED_ARCHIVE_READ, ARCHIVE_LIMITS } from './w4-archive-read.mjs';
 import http from 'node:http';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createWakeGate, inspectClaudeSession, returnRouteIsQuiet, RETURN_BINDING_REASONS, returnBindingReceipt } from './wake.mjs';
@@ -436,6 +437,29 @@ const lentTools=createLentTools({store,lent:lentRuns,environments:lentEnvironmen
 const toolRegistry=createToolRegistry({store,now:()=>store.nowMs(),handlers:{
   ...lentTools.handlers,
   t3_post:t3PostHandler,
+  // v3 W4.3 bounded_archive_read/v1: the one fixed, pinned reader that looks inside a job's archive input. It reads only
+  // the bytes the job's manifest names by alias, under the caller's live current claim, after the input authority
+  // recheck; it takes no path and runs no command. Unqualified or unknown scope refuses; nothing falls back.
+  bounded_archive_read:{
+    effectClass:'read',
+    requireCurrentRead:true,
+    validateConfig(_config,{name}) {
+      if(name!==archiveReadRegistration.name) throw new RegistryError('invalid_tool','unknown archive read tool');
+    },
+    authorizeReplay({args,context}) { return archiveReadClaim(args,context); },
+    run({args,context}) {
+      const requestId=id(args.request_id);
+      try {
+        // A revoked, regranted or changed input stops the read with its typed block, as it stops a start.
+        store.transaction(()=>store.inputAuthority.assertUsableInTransaction(requestId,'read'));
+        return boundedArchiveRead({store,request_id:requestId,alias:args.alias,entry:args.entry,offset:args.offset,max_bytes:args.max_bytes,
+          scopeHolds:()=>{ try { archiveReadClaim(args,context); return true; } catch { return false; } }});
+      } catch(error) {
+        if(ARCHIVE_READ_CODES.has(error?.code)) throw new RegistryError(error.code,error.message);
+        throw assignmentRegistryRefusal(error);
+      }
+    },
+  },
   scoped_input_artifact:{
     effectClass:'read',
     requireCurrentRead:true,
@@ -987,6 +1011,29 @@ const refusalRegistration={
 const refusalFinish={inputSchema:schema({
   ...refusalRegistration.inputSchema.properties,result:message,summary:message,outcome:{type:'string',enum:[PROVIDER_REFUSAL]},
 },['request_id','claim_id','result','outcome'])};
+const archiveReadRegistration={
+  name:'read_archive_input',
+  description:`${BOUNDED_ARCHIVE_READ}: list the files inside a tar archive input of your claimed job, or read one bounded window of one of them. Name the input by its alias from the brief ([[input:ALIAS]]). Omit entry to list. Pass entry, offset and max_bytes (at most ${ARCHIVE_LIMITS.maxReadBytes}) to read; decode data_base64. Omit idempotency_key.`,
+  class:'read',handler:{kind:'bounded_archive_read'},
+  inputSchema:schema({request_id:string,claim_id:string,alias:{type:'string',minLength:1,maxLength:64,pattern:'^[a-z0-9_-]{1,64}$'},
+    entry:{type:'string',minLength:1,maxLength:ARCHIVE_LIMITS.maxNameBytes},offset:{type:'integer',minimum:0},
+    max_bytes:{type:'integer',minimum:1,maximum:ARCHIVE_LIMITS.maxReadBytes}},['request_id','claim_id','alias']),
+};
+const ARCHIVE_READ_CODES=new Set(['bounded_archive_read_unqualified','bounded_archive_read_scope_unknown','input_unverified','input_scope_revoked','input_bytes_unavailable']);
+// The live current claim of the caller on this job: the same checks as every other claim-scoped registry read.
+function archiveReadClaim(args,{worker,subject,builtin,connection_id}) {
+  const connection=builtin?(connection_id??''):null;
+  const requestId=id(args.request_id),claimId=id(args.claim_id,'claim_id');
+  try {
+    if(!store.mayAct(worker,requestId)) throw new Error('assignment not found');
+    store.assertProtocolAvailable(requestId);
+    const row=store.get(requestId);
+    if(row.status!=='claimed'||row.cancelled_at) throw new Error('assignment is not claimed');
+    const claim=store.assertClaim(requestId,claimId,subject,worker);
+    store.assertMutationConnection(requestId,claim,connection);
+    return [requestId,claim.claim_id,claim.epoch,subject,connection];
+  } catch(error) { throw assignmentRegistryRefusal(error); }
+}
 const scopedInputRegistration={
   name:'fetch_scoped_input',
   description:'Read the approved pinned files for this live assignment. Concatenate decoded data_base64 chunks until next_offset is null. For later calls pass that offset and the first sha256. Verify the assembled artifact hash before using the files. Omit idempotency_key.',
@@ -995,7 +1042,7 @@ const scopedInputRegistration={
 };
 if(toolNames.has('list_tools')) {
   const specs=[...registryWorkerDefinitions.map(definition=>({...definition,class:'write',handler:{kind:'worker_question'}})),refusalRegistration];
-  for(const name of [...toolRegistry.initializeWorkerTools(specs,workers.workers.keys()),...toolRegistry.initializeWorkerTools([scopedInputRegistration],[])])
+  for(const name of [...toolRegistry.initializeWorkerTools([...specs,archiveReadRegistration],workers.workers.keys()),...toolRegistry.initializeWorkerTools([scopedInputRegistration],[])])
     log({kind:'worker_tool_registration_conflict',tool:name});
 }
 function assignmentRegistryRefusal(error) {
