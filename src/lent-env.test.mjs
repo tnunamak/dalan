@@ -76,3 +76,31 @@ test('an account without a password entry still loads, with HOME as the run home
   const envs = createLentEnvironments({ file: '/nonexistent/lent-exec.json' });
   assert.equal(envs.environment('default').env.HOME, os.homedir());
 });
+
+for (const [description, fallback] of [['empty', ''], ['null', null]]) {
+  test(`an account with ${description} fallback has no HOME or null values in the child environment`, t => {
+    t.mock.method(os, 'userInfo', () => { throw new Error('no password entry'); });
+    t.mock.method(os, 'homedir', () => fallback);
+    const { env } = createLentEnvironments().environment();
+    assert.deepEqual(Object.entries(env).filter(([key, value]) => key === 'HOME' || value === null), []);
+  });
+}
+
+test('a usable fallback home is inherited but an explicit run home takes precedence', t => {
+  t.mock.method(os, 'userInfo', () => { throw new Error('no password entry'); });
+  t.mock.method(os, 'homedir', () => '/fixture/lent-fallback-home');
+  assert.equal(createLentEnvironments().environment().env.HOME, '/fixture/lent-fallback-home');
+  assert.equal(createLentEnvironments({ home: '/fixture/lent-explicit-home' }).environment().env.HOME, '/fixture/lent-explicit-home');
+});
+
+test('the owner HOME variable overrides the run home even when the account fallback is empty', t => {
+  const dir = scratch();
+  try {
+    const file = path.join(dir, 'lent-exec.json');
+    fs.writeFileSync(file, JSON.stringify({ environments: { default: { variables: { HOME: '/fixture/lent-owner-home' } } } }));
+    t.mock.method(os, 'userInfo', () => { throw new Error('no password entry'); });
+    t.mock.method(os, 'homedir', () => '');
+    assert.equal(createLentEnvironments({ file }).environment().env.HOME, '/fixture/lent-owner-home');
+    assert.equal(createLentEnvironments({ file, home: '/fixture/lent-explicit-home' }).environment().env.HOME, '/fixture/lent-owner-home');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
