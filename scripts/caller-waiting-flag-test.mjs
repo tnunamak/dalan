@@ -1,3 +1,4 @@
+process.env.DALAN_W1_LIVE = '1'; // Release cut 0.9.81 ships W1 off; this test exercises it on.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
