@@ -315,6 +315,16 @@ test('the update result records the drain reply and what stays uncertain across 
   assert.deepEqual(f.result().carried_uncertain, { uncertain_deliveries: 3, uncertain_deliveries_terminal: 1 });
 });
 
+test('the carried uncertain count is read after the old service stops and before the switch', async t => {
+  const f = fixture(t), order = [];
+  let up = false;
+  f.seams.controlService = async (_r, action) => { order.push(action); if (action === 'restart') up = true; };
+  f.seams.probeService = async () => ({ version: up ? '1.0.1' : '1.0.0', catalogs: f.catalogs, enable_workspace: false });
+  f.seams.carriedUncertain = () => { order.push('count'); return { uncertain_deliveries: 1, uncertain_deliveries_terminal: 0 }; };
+  assert.equal((await updateService({ home: f.home }, f.seams)).outcome, 'updated');
+  assert.deepEqual(order.slice(0, 3), ['stop', 'count', 'daemon-reload']);
+});
+
 test('old uncertain rows do not block an update, and a bridge that cannot report them still updates', async t => {
   const f = fixture(t);
   let up = false;

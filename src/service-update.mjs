@@ -603,10 +603,11 @@ export async function updateService({ home, check = false, yes = false, retry = 
         drain = await sealRestart(home) ?? undefined;
         phase='switch';
       }
-      try { carried = readCarried(home) ?? undefined; } catch { /* the count is advisory */ }
       stopRequested=true;
       await control(receipt, 'stop');
       if (configurationDigest(home, receipt) !== configBeforeCandidate) fail('service configuration changed while stopping; update cancelled');
+      // Counted after the old service stopped: nothing can turn a delivery uncertain any more, so the count is final.
+      try { carried = readCarried(home) ?? undefined; } catch { /* the count is advisory */ }
       snapshot(home, txDir);
       if (configurationDigest(home, receipt) !== configBeforeCandidate) fail('service configuration changed while preparing switch; update cancelled');
       tx.phase = 'switched'; tx.fence_release = r.version; atomic(path.join(home, 'update-transaction.json'), JSON.stringify(tx));
