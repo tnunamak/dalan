@@ -587,7 +587,8 @@ if(builtinMode) {
   const { createAs } = await import('./as.mjs');
   const testHttp=process.env.NODE_ENV!=='production'&&readEnv('DALAN_TEST_OAUTH')==='1';
   const mcpUrl=oauth.OAUTH_AUDIENCE;
-  as=createAs({owner:asOwner,dir:configDir,resource:mcpUrl,allowHttp:testHttp,loopback,workerNames:()=>[...workers.workers.keys()],log,t3Tools:t3ToolsEnabled,
+  as=createAs({owner:asOwner,dir:configDir,resource:mcpUrl,allowHttp:testHttp,loopback,workerNames:()=>[...workers.workers.keys()],
+    workerRepos:worker=>loadEffectiveOwnerWorkers(workersFile).repoPolicy(worker)?.repos,log,t3Tools:t3ToolsEnabled,
     onConnectionRevoked:(connectionId,reason)=>store.retireConnectionSubscriptions(connectionId,`connection ${reason}`)});
   oauth.OAUTH_ISSUER=as.issuer; oauth.OAUTH_AUDIENCE=as.resource;
   store.connectionIsLive=connectionId=>as.store.connectionIsLive(connectionId);
@@ -3506,7 +3507,7 @@ const adminServer=http.createServer(async(req,res)=>{
       if(url.pathname==='/connect/stop'&&req.method==='POST') return json(res,200,ops.stop());
       if(url.pathname==='/connect/pending'&&req.method==='GET') return json(res,200,ops.pending());
       if(url.pathname==='/connect/approve'&&req.method==='POST') {
-        const approval=await ops.approve({code:body.code,worker:body.worker,replace:body.replace===true?true:body.replace===undefined?false:body.replace,confirm_redirect:body.confirm_redirect,expectedClientId:body.expected_client_id});
+        const approval=await ops.approve({code:body.code,worker:body.worker,plan_digest:body.plan_digest,replace:body.replace===true?true:body.replace===undefined?false:body.replace,confirm_redirect:body.confirm_redirect,expectedClientId:body.expected_client_id});
         try {ensureWorkerRelationship(store.db,approval.worker);}
         catch(error) {
           try {log({kind:'connection_relationship_enrollment_failed',worker:approval.worker,connection_id:approval.connection_id,reason:safeDiagnostic(error?.message)});}

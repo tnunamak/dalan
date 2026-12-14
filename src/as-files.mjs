@@ -173,6 +173,11 @@ export function saveAsCallbacks(dir, callbacks) {
 // ID-token, session and interaction lifetimes, plus skew. Legacy null stamps remain retained.
 // How long one pairing attempt stays open for the owner to approve.
 export const PAIRING_MINUTES = 10;
+// Hard cap for one pairing window. It does not follow PAIRING_MINUTES or --minutes.
+export const PAIRING_WINDOW_MAX_MINUTES = 10;
+// A pairing code is the secret of one pairing: 26 characters of a 32-letter alphabet are 130 bits from crypto randomness.
+export const PAIRING_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // no 0/O/1/I
+export const PAIRING_CODE_LENGTH = 26;
 export const LIFETIMES = Object.freeze({ idToken: 600, session: 3600, interaction: 600, skew: 75 });
 export const JWKS_RETAIN_MS = (LIFETIMES.idToken + LIFETIMES.skew) * 1000;
 export const COOKIE_RETAIN_MS = (Math.max(LIFETIMES.session, LIFETIMES.interaction) + LIFETIMES.skew) * 1000;

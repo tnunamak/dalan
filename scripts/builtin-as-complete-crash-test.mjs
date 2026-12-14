@@ -10,6 +10,7 @@ import path from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
 import { initAsFiles } from '../src/as-files.mjs';
 import { createAs } from '../src/as.mjs';
+const planOf = (as, code) => as.ops.pending().pending.find(p => p.code.replaceAll('-', '') === code.replaceAll('-', ''))?.plan_digest;
 
 const root = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'dbcomplete-'));
 process.on('exit', () => { try { fs.rmSync(root, { recursive: true, force: true }); } catch { /* best effort */ } });
@@ -55,7 +56,7 @@ const token = (clientId, fields) => fetch(`${oauth}/token`, { method: 'POST', he
 async function connected(worker) {
   as.ops.stop(); as.ops.start({ worker, minutes: 5 });
   const clientId = await register(), flow = await begin(clientId);
-  const approved = await as.ops.approve({ code: flow.code, worker, replace: true });
+  const approved = await as.ops.approve({ code: flow.code, worker, replace: true, plan_digest: planOf(as, flow.code) });
   const code = await finish(flow);
   return { clientId, flow, approved, code };
 }
@@ -66,7 +67,7 @@ const live = accessToken => as.verifyBearer(`Bearer ${accessToken}`).then(() => 
 async function approved(worker) {
   as.ops.stop(); as.ops.start({ worker, minutes: 5 });
   const clientId = await register(), flow = await begin(clientId);
-  const approval = await as.ops.approve({ code: flow.code, worker, replace: true });
+  const approval = await as.ops.approve({ code: flow.code, worker, replace: true, plan_digest: planOf(as, flow.code) });
   return { clientId, flow, approval };
 }
 // Fail `target[method]` once: before it runs, or (after: true) after its write landed.
@@ -124,7 +125,7 @@ await check('C3', 'duplicate completion after success is a no-op: no second code
   const issued = await exchange(c.clientId, c.flow, code); assert.equal(issued.status, 200);
   const before = connectionCount();
   const again = await hit(pub + c.flow.loc, c.flow.jar);
-  assert.ok([400, 410].includes(again.status), `duplicate completion gave ${again.status}`);
+  assert.ok([400, 404, 410].includes(again.status), `duplicate completion gave ${again.status}`);
   assert.ok(!again.headers.get('location'), 'a duplicate completion redirected');
   assert.equal(connectionCount(), before);
   assert.equal(await live(issued.body.access_token), true);

@@ -66,7 +66,8 @@ try {
     const results = await Promise.all(Array.from({ length: 8 }, () => register()));
     assert.equal(results.filter(r => r.status === 201).length, 5, 'window must admit exactly five clients');
     assert.ok(results.filter(r => r.status === 429).length === 3, 'excess clients must be refused');
-    owner('start', '--worker', 'lark');
+    const again = cli('start', '--worker', 'lark');
+    assert.notEqual(again.status, 0, 'an open window was extended'); assert.match(again.stderr + again.stdout, /pairing_window_open/);
     assert.equal((await register()).status, 429, 'extending a window reset its budget');
     owner('reset');
     assert.equal((await register()).status, 201, 'reset did not restore registration');

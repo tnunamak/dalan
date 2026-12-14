@@ -8,6 +8,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { initAsFiles } from '../src/as-files.mjs';
 import { AsStore } from '../src/as-store.mjs';
 import { createAs } from '../src/as.mjs';
+const planOf = (as, code) => as.ops.pending().pending.find(p => p.code.replaceAll('-', '') === code.replaceAll('-', ''))?.plan_digest;
 
 const temp = new URL('../.test-home/', import.meta.url);
 fs.mkdirSync(temp, { recursive: true });
@@ -70,13 +71,13 @@ try {
   const grantsBefore = as.store.db.prepare("SELECT count(*) n FROM oidc WHERE model='Grant'").get().n;
   for (const change of [{ scope: 'dot-bridge.read t3.write' }, { resource: 'https://other.example/mcp' }, { client_id: otherClient }, { response_mode: 'form_post' }]) {
     as.store.upsert('Interaction', pairing.uid, { ...original, params: { ...original.params, ...change } }, 600);
-    await assert.rejects(as.ops.approve({ code, worker: 'lark' }), /pending request changed or expired/, `changed ${Object.keys(change)[0]} was approved`);
+    await assert.rejects(as.ops.approve({ code, worker: 'lark', plan_digest: planOf(as, code) }), /pending request changed or expired/, `changed ${Object.keys(change)[0]} was approved`);
     assert.equal(as.store.pairingByCode(code).state, 'pending', 'refusal did not consume or reserve the pairing');
     assert.equal(as.store.activeConnection('lark'), undefined, 'refusal created no connection');
     assert.equal(as.store.db.prepare("SELECT count(*) n FROM oidc WHERE model='Grant'").get().n, grantsBefore, 'refusal created no grant');
   }
   as.store.upsert('Interaction', pairing.uid, original, 600);
-  await as.ops.approve({ code, worker: 'lark' });
+  await as.ops.approve({ code, worker: 'lark', plan_digest: planOf(as, code) });
   const completed = await hit(pub + location, jar); assert.equal(completed.status, 303);
   const resumed = await hit(completed.headers.get('location'), jar);
   const authorizationCode = new URL(resumed.headers.get('location')).searchParams.get('code');

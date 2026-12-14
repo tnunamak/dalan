@@ -139,6 +139,7 @@ class Bridge {
     return { status: response.status, body: text ? JSON.parse(text) : null };
   }
   async startWindow(worker) {
+    this.cli(['connect', 'stop', '--json']); // a window is never extended: a new one needs a new start
     const result = this.cli(['connect', 'start', '--worker', worker, '--json']);
     assert.equal(result.code, 0, 'could not open pairing window');
   }

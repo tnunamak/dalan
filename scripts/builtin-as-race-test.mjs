@@ -10,6 +10,7 @@ import path from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
 import { initAsFiles } from '../src/as-files.mjs';
 import { createAs, REUSE_WINDOW_MS } from '../src/as.mjs';
+const planOf = (as, code) => as.ops.pending().pending.find(p => p.code.replaceAll('-', '') === code.replaceAll('-', ''))?.plan_digest;
 
 const root = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'dbrace-'));
 process.on('exit', () => { try { fs.rmSync(root, { recursive: true, force: true }); } catch { /* best effort */ } });
@@ -56,7 +57,7 @@ const token = (clientId, fields) => fetch(`${oauth}/token`, { method: 'POST', he
 async function connected(worker) {
   as.ops.stop(); as.ops.start({ worker, minutes: 5 });
   const clientId = await register(), flow = await begin(clientId);
-  const approved = await as.ops.approve({ code: flow.code, worker, replace: true });
+  const approved = await as.ops.approve({ code: flow.code, worker, replace: true, plan_digest: planOf(as, flow.code) });
   const code = await finish(flow);
   return { clientId, flow, approved, code };
 }
@@ -302,7 +303,7 @@ await check('R3', 'adapter level: the second consume of one row throws and revok
   assert.throws(() => as.store.consume('AuthorizationCode', c.code), error => error.error === 'invalid_grant');
   assert.notEqual(as.store.connectionByGrant(c.approved.grant_id).revoked_at, null);
 });
-await check('R4', 'pairing reservation: two approvals of one code, the second held until the first commits, give exactly one connection', async () => {
+await check('R4', 'pairing reservation: two approvals of one code, the second held until the first commits, give exactly one connection (the second returns it)', async () => {
   as.ops.stop(); as.ops.start({ worker: 'lark', minutes: 5 });
   const clientId = await register(), flow = await begin(clientId);
   const before = as.store.db.prepare('SELECT count(*) n FROM connections').get().n;
@@ -310,12 +311,14 @@ await check('R4', 'pairing reservation: two approvals of one code, the second he
   let calls = 0, firstDone; const gate = new Promise(resolve => { firstDone = resolve; });
   as.provider.Client.find = async (...args) => { const mine = ++calls; const client = await original(...args); if (mine === 2) await gate; return client; };
   try {
-    const first = as.ops.approve({ code: flow.code, worker: 'lark', replace: true });
-    const second = as.ops.approve({ code: flow.code, worker: 'lark', replace: true });
+    const plan_digest = planOf(as, flow.code);
+    const first = as.ops.approve({ code: flow.code, worker: 'lark', replace: true, plan_digest });
+    const second = as.ops.approve({ code: flow.code, worker: 'lark', replace: true, plan_digest });
     const a = await first.then(() => 'ok', e => e.message); firstDone();
     const b = await second.then(() => 'ok', e => e.message);
     assert.equal(calls, 2, 'the hook did not see both approvals');
-    assert.deepEqual([a, b].filter(x => x === 'ok').length, 1, `outcomes: ${a} / ${b}`);
+    // The held one is a repeated approval: it gets the first one's connection back, never a second connection (checked below).
+    assert.deepEqual([a, b].filter(x => x === 'ok').length, 2, `outcomes: ${a} / ${b}`);
   } finally { as.provider.Client.find = original; }
   assert.equal(as.store.db.prepare('SELECT count(*) n FROM connections').get().n - before, 1, 'more than one connection was created for one code');
   assert.equal(as.store.db.prepare("SELECT count(*) n FROM connections WHERE revoked_at IS NULL AND client_id=?").get(clientId).n, 1);
@@ -325,7 +328,7 @@ await check('R5', 'worker check: a code pending for lark cannot be approved as d
   const clientId = await register(), flow = await begin(clientId);
   // The window moves without `connect start` (which would purge this attempt): the worker check must hold on its own.
   as.store.closeWindow(); as.store.openWindow('duet', 5);
-  await assert.rejects(as.ops.approve({ code: flow.code, worker: 'duet', replace: true }), /belongs to worker lark/);
+  await assert.rejects(as.ops.approve({ code: flow.code, worker: 'duet', replace: true, plan_digest: '0'.repeat(64) }), /belongs to worker lark/);
   assert.equal(as.store.pairingByCode(flow.code).state, 'pending');
 });
 
@@ -339,7 +342,7 @@ await check('R6', 'a code that a newer attempt superseded while its approval was
   as.provider.Client.find = async (...args) => { const client = await original(...args); reached(); await gate; return client; };
   let newer;
   try {
-    const approving = as.ops.approve({ code: older.code, worker: 'lark', replace: true });
+    const approving = as.ops.approve({ code: older.code, worker: 'lark', replace: true, plan_digest: planOf(as, older.code) });
     const outcome = approving.then(() => 'approved', error => error.message);
     await held;
     as.provider.Client.find = original;
@@ -350,7 +353,7 @@ await check('R6', 'a code that a newer attempt superseded while its approval was
   } finally { as.provider.Client.find = original; release(); }
   assert.equal(as.store.pairingByCode(older.code).state, 'pending', 'the refused attempt was not consumed');
   assert.equal(as.store.db.prepare('SELECT count(*) n FROM connections').get().n, connectionsBefore, 'no connection was made for the superseded code');
-  assert.equal((await as.ops.approve({ code: newer.code, worker: 'lark', replace: true })).approved, true);
+  assert.equal((await as.ops.approve({ code: newer.code, worker: 'lark', replace: true, plan_digest: planOf(as, newer.code) })).approved, true);
 });
 
 server.close(); as.close();

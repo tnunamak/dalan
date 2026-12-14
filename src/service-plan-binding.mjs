@@ -30,3 +30,18 @@ export function installPlanBindingMatches(receipt) {
   const expected = serviceInstallPlanDigest(receipt);
   return expected !== null && receipt.install_plan_sha256 === expected;
 }
+
+// The facts an owner approves when a worker's client pairs: one digest, recomputed from current state when the approval is consumed.
+// A local consistency check like the install digest above, not a signature.
+export const pairingPlanFields = Object.freeze([
+  'worker', 'client_id', 'redirect_origin', 'scopes', 'window_id', 'window_expires_at', 'worker_generation', 'repos',
+]);
+
+export function pairingPlanDigest(facts) {
+  if (!['worker', 'client_id', 'redirect_origin', 'scopes', 'window_id'].every(key => typeof facts?.[key] === 'string' && facts[key].length > 0) ||
+    !Number.isSafeInteger(facts.window_expires_at) || !Number.isSafeInteger(facts.worker_generation) ||
+    !Array.isArray(facts.repos) || !facts.repos.every(repo => typeof repo === 'string')) return null;
+  const scope = ['dalan-pairing-plan-v1', ...pairingPlanFields.map(key => key === 'repos' ? [...new Set(facts.repos)].sort()
+    : key === 'scopes' ? facts.scopes.split(' ').sort().join(' ') : facts[key])];
+  return createHash('sha256').update(JSON.stringify(scope)).digest('hex');
+}

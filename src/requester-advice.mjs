@@ -85,6 +85,9 @@ const facts = new Map(Object.entries({
   capability_not_enabled:['runner','Workspace tools are not enabled for this worker.','Set DALAN_ENABLE_WORKSPACE=1 in the bridge service environment and give this worker the workspace grant (`dalan init --enable-workspace` when creating its profile), then restart the bridge.'],
   sensitive_policy_unavailable:['runner','The owner\'s sensitive-path policy file is missing, unreadable or not mode 0600.','Restore a valid ~/.config/dot-bridge/submission-policy.json and run `chmod 600 ~/.config/dot-bridge/submission-policy.json`.'],
   recipient_not_registered:['admission','That destination is not a registered recipient; job content goes only to the none, t3 or resume destinations the owner registered.','Submit with delivery none, t3:<thread-id> or resume:<harness>:<session-id>, or have the owner register the recipient first.'],
+  pairing_plan_changed:['admission','The pairing facts changed after the preview, so the approval was not applied.','Read the fresh preview (dalan connect approve CODE --worker NAME --preview), compare it, then approve it again.'],
+  pairing_window_too_long:['admission','A pairing window may last at most 10 minutes.','Start a window of 10 minutes or less. To continue after it ends, run dalan connect start again.'],
+  pairing_window_open:['admission','A pairing window is already open and cannot be extended.','Wait for it to end, or run dalan connect stop, then run dalan connect start again.'],
   rate_limited:['runner','Too many calls in the last minute.','Wait for the stated retry_after seconds, then call again.'],
   systemd_unavailable:['runner','Host tools need Linux with a systemd user manager.','Run the bridge on Linux with `systemctl --user` working; on macOS and Windows host tools are not supported on this platform.'],
 }));

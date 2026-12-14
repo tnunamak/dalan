@@ -205,7 +205,6 @@ class Bridge {
   submit(id, worker) { return this.cli(['submit', '--stdin', '--json', '--queue-anyway', '--consumer', 'owner-digest', ...(worker ? ['--worker', worker] : [])], JSON.stringify({ schema_version: 1, request_id: id, brief: `as-e2e ${id}`, inputs: [{ revision: 'abc' }], expected_output: 'one result', execution_scope: 'read-only' })); }
   // `connect start` itself drops unapproved attempts left from earlier windows.
   start_window(worker, minutes) { this.stop_window(); const r = this.cli(['connect', 'start', '--worker', worker, ...(minutes ? ['--minutes', String(minutes)] : []), '--json']); assert.equal(r.code, 0, r.stderr + r.stdout); return r.json(); }
-  repeat_window(worker) { const r = this.cli(['connect', 'start', '--worker', worker, '--json']); assert.equal(r.code, 0, r.stderr + r.stdout); return r.json(); }
   stop_window() { return this.cli(['connect', 'stop', '--json']); }
   pending() { const r = this.cli(['connect', 'pending', '--json']); assert.equal(r.code, 0, r.stderr); return r.json(); }
   approve(code, worker, replace = true) {
@@ -529,7 +528,7 @@ try {
     const used = await vendor.begin(); assert.equal(main.approve(used.code, 'lark').code, 0);
     const second = main.approve(used.code, 'lark'); assert.notEqual(second.code, 0); assert.match(second.stderr + second.stdout, /start the sign-in again in the client, then compare codes with dalan connect pending/i);
     const old = await vendor.begin();
-    main.sql('UPDATE pairings SET expires_at=? WHERE code=?', Date.now() - 1000, old.code.replace('-', ''));
+    main.sql('UPDATE pairings SET expires_at=? WHERE code=?', Date.now() - 1000, old.code.replaceAll('-', ''));
     const expired = main.approve(old.code, 'lark'); assert.notEqual(expired.code, 0); assert.match(expired.stderr + expired.stdout, /start the sign-in again in the client, then compare codes with dalan connect pending/i);
     assert.ok(!main.pending().pending.some(p => p.code === old.code), 'an expired code is still listed');
   });
@@ -539,13 +538,13 @@ try {
     const b = await vendorB.begin(), a = await vendor.begin();
     assert.notEqual(a.code, b.code);
     const wrongPath = await hit(main.pub + b.loc, { jar: a.jar }); // A's browser asks for B's page
-    assert.equal(wrongPath.status, 400);
+    assert.equal(wrongPath.status, 404);
     const wrongPath2 = await hit(main.pub + a.loc, { jar: b.jar }); // B's browser asks for A's page
-    assert.equal(wrongPath2.status, 400);
+    assert.equal(wrongPath2.status, 404);
     assert.equal((await hit(main.pub + a.loc, { jar: a.jar })).status, 200);
     const stillWaiting = await hit(main.pub + b.loc, { jar: b.jar }); assert.equal(stillWaiting.status, 200);
     const approved = main.approve(a.code, 'lark'); assert.equal(approved.code, 0, approved.stderr + approved.stdout);
-    assert.ok(main.pending().pending.some(p => p.code === b.code), 'approving A by code leaves B pending');
+    assert.equal(main.pending().pending.some(p => p.code === b.code), approved.json().replaced === null, 'approving A by code leaves B pending, unless the replacement rotated the connection and made B stale');
     assert.equal(main.sql('SELECT state FROM pairings WHERE uid=?', a.uid)[0].state, 'approved');
     assert.equal(main.sql('SELECT state FROM pairings WHERE uid=?', b.uid)[0].state, 'pending');
     main.stop_window(); main.start_window('lark');
@@ -893,7 +892,7 @@ try {
       assert.doesNotMatch(pendingText, /--confirm-redirect/, 'pending output must not present the typo check as proof of identity');
       assert.match(flow.page, /pairing code/i);
       assert.doesNotMatch(flow.page, /--confirm-redirect/, 'the interaction page must not present a copyable confirmation flag');
-      const compactCode = flow.code.replace('-', '');
+      const compactCode = flow.code.replaceAll('-', '');
       const unconfirmed = tls.cli(['connect', 'approve', compactCode, '--worker', 'lark']);
       assert.notEqual(unconfirmed.code, 0, 'native approval proceeded without an explicit redirect confirmation');
       assert.match(unconfirmed.stderr + unconfirmed.stdout, /http:\/\/127\.0\.0\.1:43210\/callback/, 'missing-confirmation error must show the full callback');
@@ -911,7 +910,7 @@ try {
       tls.stop_window(); tls.start_window('lark');
       flow = await native.begin();
       assert.ok(flow.code);
-      const secondApproval = tls.cli(['connect', 'approve', flow.code.replace('-', ''), '--worker', 'lark', '--confirm-redirect', native.redirect, '--replace', '--json']);
+      const secondApproval = tls.cli(['connect', 'approve', flow.code.replaceAll('-', ''), '--worker', 'lark', '--confirm-redirect', native.redirect, '--replace', '--json']);
       assert.equal(secondApproval.code, 0, secondApproval.stderr + secondApproval.stdout);
       assert.ok(!tls.list().connections.some(connection => connection.client_id === registrationB.body.client_id), 'approval of client A creates no connection for client B');
       const callback = await native.finish(flow);
@@ -941,8 +940,9 @@ try {
         res => { let text = ''; res.on('data', chunk => { text += chunk; }); res.on('end', () => resolve({ status: res.statusCode, text })); });
         request.on('error', reject); request.end(body);
       });
+      const plan_digest = tls.pending().pending.find(p => p.code === teammateFlow.code).plan_digest;
       for (const confirm of [{}, { confirm_redirect: 'http://127.0.0.1:43221/callback' }, { confirm_redirect: 'http://127.0.0.1:43220/other' }]) {
-        const refused = await ownerPost('/connect/approve', { code: teammateFlow.code, worker: 'lark', replace: true, ...confirm });
+        const refused = await ownerPost('/connect/approve', { code: teammateFlow.code, worker: 'lark', replace: true, plan_digest, ...confirm });
         assert.notEqual(refused.status, 200, `the server approved a native code with confirmation ${JSON.stringify(confirm)}: ${refused.text}`);
         assert.match(refused.text, /exact redirect confirmation/, 'the refusal names the missing redirect confirmation');
       }
@@ -969,7 +969,9 @@ try {
       }
       // Approving one native code approves no other.
       const retryApproval = tls.cli(['connect', 'approve', retry.code, '--worker', 'lark', '--confirm-redirect', teammate.redirect, '--replace']); assert.equal(retryApproval.code, 0); assert.match(retryApproval.stdout, /Replaced connection .*every queued and future job for worker "lark"/s, 'replacement output names the worker and the hand-over');
-      assert.ok(tls.pending().pending.some(item => item.code === intruderFlow.code), 'approving another native code leaves the later registrant pending');
+      // The replacement rotated the worker's connection: the other code is stale (v3 630), not approved.
+      assert.ok(!tls.pending().pending.some(item => item.code === intruderFlow.code), 'a rotation leaves the other code stale');
+      assert.equal(tls.sql('SELECT state FROM pairings WHERE code=?', intruderFlow.code.replaceAll('-', ''))[0].state, 'pending', 'approving another native code approved the later registrant');
       assert.ok(!tls.list().connections.some(connection => connection.client_id === intruder.client_id), 'no connection for the later registrant');
       for (const changedRedirect of ['http://127.0.0.1:43211/callback', 'http://127.0.0.1:43210/other']) {
         const changedFlow = await native.begin();
@@ -1044,7 +1046,7 @@ try {
     const flow = await vendor.begin(); assert.ok(flow.code);
     assert.equal(main.stop_window().code, 0);
     const auth = await hit(vendor.authUrl({ challenge: pkce().challenge }), { jar: new Jar() }); assert.equal(auth.status, 403); assert.match(await auth.text(), /Not accepting connections/); assert.equal(auth.headers.get('location'), null);
-    const page = await hit(main.pub + flow.loc, { jar: flow.jar }); assert.equal(page.status, 403); assert.match(await page.text(), /Not accepting connections/);
+    const page = await hit(main.pub + flow.loc, { jar: flow.jar }); assert.equal(page.status, 404); assert.match(await page.text(), /Connection attempt unavailable/);
     const approve = main.approve(flow.code, 'lark'); assert.notEqual(approve.code, 0); assert.match(approve.stderr + approve.stdout, /start the sign-in again in the client, then compare codes with dalan connect pending/i);
     assert.equal(main.pending().pending.length, 0, 'pending must be empty outside a window');
     // an expired window behaves like a closed one
@@ -1054,22 +1056,22 @@ try {
     main.start_window('duet'); assert.notEqual(main.cli(['connect', 'start', '--worker', 'lark', '--json']).code, 0, 'a second window for another worker needs the first one stopped');
     main.stop_window();
   });
-  await check('12c2', 'an attempt that expired says so, with the limit and the recovery; a closed window keeps the old wording', async () => {
+  await check('12c2', 'an expired window and an expired attempt get the same uniform answer', async () => {
     main.start_window('lark');
     const flow = await vendor.begin(); assert.ok(flow.code);
     // The window ran out while the attempt waited.
     main.sql('UPDATE windows SET expires_at=?', Date.now() - 1000);
     const expiredWindow = await hit(main.pub + flow.loc, { jar: flow.jar }); const windowText = await expiredWindow.text();
-    assert.equal(expiredWindow.status, 403);
-    assert.match(windowText, /This connection attempt expired\. Attempts last 10 minutes\. Ask the bridge owner to start a new one\./);
-    assert.doesNotMatch(windowText, /not accepting new connections/i);
+    assert.equal(expiredWindow.status, 404);
+    assert.match(windowText, /This connection attempt is not available\. Ask the bridge owner to start a new one\./);
+    assert.doesNotMatch(windowText, /expired|not accepting new connections/i);
     // The attempt itself ran out while the window stayed open.
     main.start_window('lark');
     const second = await vendor.begin(); assert.ok(second.code);
-    main.sql('UPDATE pairings SET expires_at=? WHERE code=?', Date.now() - 1000, second.code.replace('-', ''));
+    main.sql('UPDATE pairings SET expires_at=? WHERE code=?', Date.now() - 1000, second.code.replaceAll('-', ''));
     const expiredPairing = await hit(main.pub + second.loc, { jar: second.jar }); const pairingText = await expiredPairing.text();
-    assert.equal(expiredPairing.status, 403);
-    assert.match(pairingText, /This connection attempt expired\. Attempts last 10 minutes/);
+    assert.equal(expiredPairing.status, 404);
+    assert.equal(pairingText.replace(/<style>.*<\/style>/s, ''), windowText.replace(/<style>.*<\/style>/s, ''), 'an expired window and an expired attempt must read the same');
     main.stop_window();
   });
   await check('12d', 'a pairing code selects one of several pending attempts', async () => {
@@ -1077,7 +1079,9 @@ try {
     const one = await vendor.begin(), two = await vendorB.begin();
     const listed = main.pending().pending; assert.ok(listed.some(p => p.code === one.code) && listed.some(p => p.code === two.code));
     const approved = main.approve(two.code, 'lark'); assert.equal(approved.code, 0, approved.stderr + approved.stdout);
-    assert.ok(main.pending().pending.some(p => p.code === one.code) && !main.pending().pending.some(p => p.code === two.code));
+    // Replacing a connection is a rotation: older codes of the worker are stale (v3 630) and no longer listed. A first link leaves them pending.
+    assert.equal(main.pending().pending.some(p => p.code === one.code), approved.json().replaced === null);
+    assert.ok(!main.pending().pending.some(p => p.code === two.code));
     main.stop_window(); main.start_window('lark');
     const only = await vendor.begin(); assert.ok(only.code);
     assert.equal(main.approve(only.code, 'lark').code, 0);
@@ -1087,7 +1091,8 @@ try {
     main.start_window('lark');
     const flow = await vendor.begin();
     const both = await Promise.all([main.cliAsync(['connect', 'approve', flow.code, '--worker', 'lark', '--replace', '--json']), main.cliAsync(['connect', 'approve', flow.code, '--worker', 'lark', '--replace', '--json'])]);
-    assert.equal(both.filter(r => r.code === 0).length, 1, JSON.stringify(both.map(r => r.stderr + r.stdout)));
+    // A second approval that lands after the first committed is a repeat: it gets the same connection back (checked by the count below).
+    assert.ok(both.filter(r => r.code === 0).length >= 1, JSON.stringify(both.map(r => r.stderr + r.stdout)));
     assert.equal(main.sql("SELECT count(*) n FROM connections WHERE worker='lark' AND grant_id IN (SELECT grant_id FROM pairings WHERE uid=?)", flow.uid)[0].n, 1);
     main.cli(['connect', 'revoke', 'lark', '--json']);
     const f1 = await vendor.begin(), f2 = await vendorB.begin();
@@ -1118,8 +1123,8 @@ try {
     main.start_window('lark');
     const flow = await vendor.begin();
     assert.equal(main.approve(flow.code, 'lark').code, 0);
-    const missing = await hit(main.pub + flow.loc, { jar: new Jar() }); assert.equal(missing.status, 400); assert.equal(missing.headers.get('location'), null);
-    const tampered = new Jar(); tampered.map.set('_interaction', flow.uid); const t = await hit(main.pub + flow.loc, { jar: tampered }); assert.equal(t.status, 400, 'an unsigned cookie must not count');
+    const missing = await hit(main.pub + flow.loc, { jar: new Jar() }); assert.equal(missing.status, 404); assert.equal(missing.headers.get('location'), null);
+    const tampered = new Jar(); tampered.map.set('_interaction', flow.uid); const t = await hit(main.pub + flow.loc, { jar: tampered }); assert.equal(t.status, 404, 'an unsigned cookie must not count');
     assert.equal(main.sql('SELECT state FROM pairings WHERE uid=?', flow.uid)[0].state, 'approved');
     assert.equal((await vendor.finish(flow)).stage, 'callback');
   });
@@ -1408,9 +1413,9 @@ try {
       assert.equal(cap.sql("SELECT count(*) n FROM oidc WHERE model='Interaction'")[0].n, 1, 'only the approved attempt keeps its interaction');
       assert.equal((await v.finish(approved)).stage, 'callback', 'the approved attempt must still complete');
       const fresh = await v.begin(); assert.ok(fresh.code, 'a new attempt must work after the purge');
-      cap.repeat_window('duet');
-      assert.ok(cap.pending().pending.some(p => p.code === fresh.code), 'repeating start must keep its attempts');
-      const approvedPairing = cap.sql("SELECT uid,state FROM pairings WHERE code=?", approved.code.replace('-', ''))[0];
+      assert.notEqual(cap.cli(['connect', 'start', '--worker', 'duet', '--json']).code, 0, 'an open window was extended');
+      assert.ok(cap.pending().pending.some(p => p.code === fresh.code), 'a refused repeat of start must keep its attempts');
+      const approvedPairing = cap.sql("SELECT uid,state FROM pairings WHERE code=?", approved.code.replaceAll('-', ''))[0];
       const unapproved = new Vendor(cap); assert.equal((await unapproved.register()).status, 201);
       const unapprovedFlow = await unapproved.begin(); assert.ok(unapprovedFlow.code);
       const approvedConnection = cap.list().connections.find(c => c.worker === 'lark'); assert.ok(approvedConnection);

@@ -49,7 +49,7 @@ test('committed connection gets a fresh callback budget without re-approval', as
 test('a code that matches no pending pairing names expiry, a mistyped code and the fix', async () => {
   const request = async route => route === '/connect/pending' ? { window: { worker: 'local', expires_at: 'later' }, pending: [] } : assert.fail(`unexpected request ${route}`);
   const options = new Map([['--worker', 'local']]);
-  await assert.rejects(connectCommand(['approve', 'ABCD-EFGH', '--worker', 'local'], { request, operator: () => 'key', option: name => options.get(name) ?? null, json: false }), error => {
+  await assert.rejects(connectCommand(['approve', 'ABCD-EFGH-JKLM-NPQR-STUV-WXYZ-23', '--worker', 'local'], { request, operator: () => 'key', option: name => options.get(name) ?? null, json: false }), error => {
     assert.match(error.message, /^No pending pairing matches this code\./);
     assert.match(error.message, /attempts last 10 minutes/);
     assert.match(error.message, /expired/);
@@ -83,7 +83,7 @@ test('pairing preview classifies only the requested live worker and never writes
   const now = Date.now();
   const window = { worker: 'local', expires_at: new Date(now + 90_000).toISOString() };
   const pairing = {
-    code: 'ABCD-EFGH', worker: 'local', expires_in_seconds: 30, native: true,
+    code: 'ABCD-EFGH-JKLM-NPQR-STUV-WXYZ-23', worker: 'local', expires_in_seconds: 30, native: true,
     redirect_uri: 'http://127.0.0.1:19000/fixture-callback', resource: 'fixture-private-resource',
     client_id: 'fixture-private-client', interaction_fingerprint: 'fixture-private-fingerprint',
   };
@@ -103,10 +103,10 @@ test('pairing preview classifies only the requested live worker and never writes
       if (listReply instanceof Error) throw listReply;
       return listReply;
     };
-    const args = ['approve', 'ABCD-EFGH', '--worker', 'local', '--preview', ...extra];
+    const args = ['approve', 'ABCD-EFGH-JKLM-NPQR-STUV-WXYZ-23', '--worker', 'local', '--preview', ...extra];
     const option = flag => args.includes(flag) ? args[args.indexOf(flag) + 1] : null;
     const out = await connectCommand([...args], { request, operator: () => 'fixture-private-operator', option, json });
-    assert.doesNotMatch(JSON.stringify(out), /ABCD-EFGH|fixture-private|fixture-callback|127\.0\.0\.1|queued-fixture-body/);
+    assert.doesNotMatch(JSON.stringify(out), /ABCD-EFGH-JKLM-NPQR-STUV-WXYZ-23|fixture-private|fixture-callback|127\.0\.0\.1|queued-fixture-body/);
     assert.ok(calls.every(call => call.method === 'GET' && call.body === null));
     return { out, calls: calls.map(c => c.route) };
   };

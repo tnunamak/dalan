@@ -4,7 +4,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { randomInt, randomUUID, randomBytes, createCipheriv, createDecipheriv, createHmac } from 'node:crypto';
 import path from 'node:path';
 import { errors } from 'oidc-provider';
-import { isLoopbackCallback, PAIRING_MINUTES } from './as-files.mjs';
+import { isLoopbackCallback, PAIRING_MINUTES, PAIRING_WINDOW_MAX_MINUTES, PAIRING_CODE_ALPHABET, PAIRING_CODE_LENGTH } from './as-files.mjs';
+import { refusalText } from './requester-advice.mjs';
 
 // Storage of the built-in authorization server. One SQLite file (WAL, synchronous FULL) holds
 //   oidc          every oidc-provider model, through the adapter below
@@ -16,11 +17,14 @@ import { isLoopbackCallback, PAIRING_MINUTES } from './as-files.mjs';
 const CLOCK_TOLERANCE_S = 15; // the provider's default clockTolerance; consumed and expired records live this much longer
 export const LIMITS = Object.freeze({ clients: 100, staleClientMs: 24 * 3600 * 1000 });
 const GRANTABLE = ['AccessToken', 'AuthorizationCode', 'RefreshToken'];
-const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // no 0/O/1/I
+const ATTEMPT_WINDOW_MS = 3600 * 1000; // the per-worker and service-wide attempt ceilings count this far back
+
+// One pairing code: crypto randomness, 26 x 5 bits = 130 bits.
+export const newPairingCode = () => Array.from({ length: PAIRING_CODE_LENGTH }, () => PAIRING_CODE_ALPHABET[randomInt(PAIRING_CODE_ALPHABET.length)]).join('');
 
 import { normalizeCode } from './as-files.mjs';
 export { normalizeCode } from './as-files.mjs';
-const showCode = code => `${code.slice(0, 4)}-${code.slice(4)}`;
+const showCode = code => code.match(/.{1,4}/g).join('-');
 
 // Opens one sealed value. The restore check calls this with the same logic the store uses at startup.
 export function openAsValue(key, value, context) {
@@ -69,10 +73,16 @@ export class AsStore {
         expires_at INTEGER NOT NULL, state TEXT NOT NULL CHECK(state IN ('pending','approving','approved','done','failed')),
         grant_id TEXT, connection_id TEXT);
       CREATE TABLE IF NOT EXISTS windows(id INTEGER PRIMARY KEY CHECK(id=1), worker TEXT NOT NULL, opened_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS worker_generations(worker TEXT PRIMARY KEY, generation INTEGER NOT NULL) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS attempt_log(kind TEXT NOT NULL, worker TEXT NOT NULL, at INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS attempt_log_at ON attempt_log(kind,at);
     `);
     const columns = this.db.prepare('PRAGMA table_info(windows)').all().map(c => c.name);
     if (!columns.includes('registrations')) this.db.exec('ALTER TABLE windows ADD COLUMN registrations INTEGER NOT NULL DEFAULT 0');
     if (!columns.includes('generation')) this.db.exec('ALTER TABLE windows ADD COLUMN generation TEXT');
+    const pairingColumns = this.db.prepare('PRAGMA table_info(pairings)').all().map(c => c.name);
+    if (!pairingColumns.includes('worker_generation')) this.db.exec('ALTER TABLE pairings ADD COLUMN worker_generation INTEGER');
+    if (!pairingColumns.includes('plan_digest')) this.db.exec('ALTER TABLE pairings ADD COLUMN plan_digest TEXT');
     const headColumns = this.db.prepare('PRAGMA table_info(refresh_heads)').all().map(c => c.name);
     if (!headColumns.includes('prev_id')) this.db.exec('ALTER TABLE refresh_heads ADD COLUMN prev_id TEXT');
     if (!headColumns.includes('rotated_at')) this.db.exec('ALTER TABLE refresh_heads ADD COLUMN rotated_at INTEGER');
@@ -285,7 +295,7 @@ export class AsStore {
       // A request that was parsing during reset or stop/start must not recreate cleared state.
       if (!window || window.generation !== this.admission.getStore()) throw new errors.InvalidRequest('pairing window changed; retry', 403);
       if (model === 'Client' && this.clientCount() >= LIMITS.clients) throw new errors.InvalidClientMetadata('the client registration limit is reached');
-      if (model === 'Interaction' && this.interactionsFull()) throw new errors.InvalidRequest('Too many connection attempts are waiting. Ask the owner to run dalan connect reset, then retry.', 503);
+      if (model === 'Interaction' && (this.interactionsFull() || !this.#recordAttempt('interaction', window.worker))) throw new errors.InvalidRequest('Too many connection attempts are waiting. Ask the owner to run dalan connect reset, then retry.', 503);
     }
     const expires = typeof expiresIn === 'number' ? now + (expiresIn + CLOCK_TOLERANCE_S) * 1000 : null;
     const grantId = GRANTABLE.includes(model) || model === 'Grant' ? payload.grantId ?? null : null;
@@ -317,7 +327,9 @@ export class AsStore {
     this.db.prepare('DELETE FROM oidc WHERE grant_id=?').run(grantId);
     this.db.prepare("DELETE FROM oidc WHERE model='Grant' AND id=?").run(grantId);
     this.db.prepare('DELETE FROM refresh_heads WHERE grant_id=?').run(grantId);
+    const connection = this.db.prepare('SELECT worker FROM connections WHERE grant_id=? AND revoked_at IS NULL').get(grantId);
     this.db.prepare('UPDATE connections SET revoked_at=?,revoked_reason=? WHERE grant_id=? AND revoked_at IS NULL').run(now, reason, grantId);
+    if (connection) this.#bumpGeneration(connection.worker); // a code issued before this revocation is stale
   }
   // The one revocation path: tokens, codes and the Grant record go, and the connection row is marked. Idempotent.
   revokeGrant(grantId, reason) {
@@ -383,37 +395,55 @@ export class AsStore {
     // Registered clients that never got a connection are dropped after a day: anonymous registration must not grow without bound.
     const stale = this.db.prepare(`DELETE FROM oidc WHERE model='Client' AND created_at<? AND id NOT IN (SELECT client_id FROM static_clients) AND id NOT IN (SELECT client_id FROM connections)
       AND id NOT IN (SELECT client_id FROM pairings WHERE state IN ('pending','approving','approved'))`).run(now - LIMITS.staleClientMs).changes;
+    this.db.prepare('DELETE FROM attempt_log WHERE at<?').run(now - 2 * ATTEMPT_WINDOW_MS);
     this.db.prepare("DELETE FROM pairings WHERE (state IN ('done','failed') OR expires_at<=?) AND created_at<?").run(now, now - 24 * 3600 * 1000);
     return { expired, stale_clients: stale };
   }
   clientCount() { return this.db.prepare("SELECT count(*) n FROM oidc WHERE model='Client'").get().n; }
 
   // ---- pairing window --------------------------------------------------------------------------------------------
+  // A window is never extended: the owner stops it and starts a new one, which is a new generation for the worker.
   openWindow(worker, minutes) {
+    if (!Number.isInteger(minutes) || minutes < 1) throw new Error('minutes must be a positive integer');
+    if (minutes > PAIRING_WINDOW_MAX_MINUTES) throw new Error(refusalText('pairing_window_too_long'));
     return this.tx(() => {
       const now = this.now(), open = this.window();
       if (open && open.worker !== worker) throw new Error(`a pairing window for ${open.worker} is open until ${new Date(open.expires_at).toISOString()}; stop it first`);
-      if (open) this.db.prepare('UPDATE windows SET expires_at=? WHERE id=1').run(now + minutes * 60000);
-      else this.db.prepare('INSERT INTO windows(id,worker,opened_at,expires_at,registrations,generation) VALUES(1,?,?,?,0,?) ON CONFLICT(id) DO UPDATE SET worker=excluded.worker,opened_at=excluded.opened_at,expires_at=excluded.expires_at,registrations=0,generation=excluded.generation')
+      if (open) throw new Error(refusalText('pairing_window_open', `A pairing window for ${worker} is already open until ${new Date(open.expires_at).toISOString()} and cannot be extended.`));
+      this.db.prepare('INSERT INTO windows(id,worker,opened_at,expires_at,registrations,generation) VALUES(1,?,?,?,0,?) ON CONFLICT(id) DO UPDATE SET worker=excluded.worker,opened_at=excluded.opened_at,expires_at=excluded.expires_at,registrations=0,generation=excluded.generation')
         .run(worker, now, now + minutes * 60000, randomUUID());
+      this.#bumpGeneration(worker);
       return this.window();
     });
+  }
+  // Per worker, monotonic: it grows when a window opens, and when a connection rotates or is revoked.
+  workerGeneration(worker) { return this.db.prepare('SELECT generation FROM worker_generations WHERE worker=?').get(worker)?.generation ?? 0; }
+  #bumpGeneration(worker) {
+    this.db.prepare('INSERT INTO worker_generations(worker,generation) VALUES(?,1) ON CONFLICT(worker) DO UPDATE SET generation=generation+1').run(worker);
+  }
+  #recordAttempt(kind, worker) {
+    const now = this.now(), since = now - ATTEMPT_WINDOW_MS, limit = kind === 'registration' ? this.limits.registrations : this.limits.interactions;
+    const count = (sql, ...args) => this.db.prepare(`SELECT count(*) n FROM attempt_log WHERE kind=? AND at>? ${sql}`).get(kind, since, ...args).n;
+    // The per-window limit comes from the config. Over the last hour a worker may use 10 windows' worth, and the whole service 20.
+    if (count('AND worker=?', worker) >= limit * 10 || count('') >= limit * 20) return false;
+    this.db.prepare('INSERT INTO attempt_log(kind,worker,at) VALUES(?,?,?)').run(kind, worker, now);
+    return true;
   }
   window() {
     const row = this.db.prepare('SELECT * FROM windows WHERE id=1').get();
     return row && row.expires_at > this.now() ? { ...row } : null;
   }
-  // True when a window was opened and ran out; false when it is open, or was closed by the owner.
-  windowExpired() {
-    const row = this.db.prepare('SELECT expires_at FROM windows WHERE id=1').get();
-    return Boolean(row) && row.expires_at <= this.now();
-  }
   closeWindow() { return this.db.prepare('DELETE FROM windows').run().changes; }
 
   // Count attempts before reading DCR bodies, so concurrent and slow registrations cannot bypass the budget.
+  // Three ceilings: per window, per worker over the last hour (all windows), and one for the whole service over the last hour.
   reserveRegistration() {
-    return this.db.prepare('UPDATE windows SET registrations=registrations+1 WHERE id=1 AND expires_at>? AND registrations<?')
-      .run(this.now(), this.limits.registrations).changes === 1;
+    return this.tx(() => {
+      const window = this.window();
+      if (!window || window.registrations >= this.limits.registrations || !this.#recordAttempt('registration', window.worker)) return false;
+      this.db.prepare('UPDATE windows SET registrations=registrations+1 WHERE id=1').run();
+      return true;
+    });
   }
   reset() {
     return this.tx(() => {
@@ -444,10 +474,11 @@ export class AsStore {
     const now = this.now();
     if (this.db.prepare("SELECT count(*) n FROM pairings WHERE state='pending' AND expires_at>?").get(now).n >= this.limits.interactions) throw new Error('too many pending pairings');
     for (let attempt = 0; attempt < 20; attempt++) {
-      const code = Array.from({ length: 8 }, () => ALPHABET[randomInt(ALPHABET.length)]).join('');
+      const code = newPairingCode();
       try {
-        this.db.prepare(`INSERT INTO pairings(code,uid,worker,client_id,client_name,redirect_uri,resource,scopes,created_at,expires_at,state)
-          VALUES(?,?,?,?,?,?,?,?,?,?, 'pending')`).run(code, uid, window.worker, snapshot.client_id, snapshot.client_name, snapshot.redirect_uri, this.#seal(snapshot.resource, `pairings:${code}`), snapshot.scopes, now, Math.min(snapshot.interaction_expires_at, now + PAIRING_MINUTES * 60000));
+        // A pairing never outlives its window, and is bound to the worker's generation at this moment.
+        this.db.prepare(`INSERT INTO pairings(code,uid,worker,client_id,client_name,redirect_uri,resource,scopes,created_at,expires_at,state,worker_generation)
+          VALUES(?,?,?,?,?,?,?,?,?,?, 'pending',?)`).run(code, uid, window.worker, snapshot.client_id, snapshot.client_name, snapshot.redirect_uri, this.#seal(snapshot.resource, `pairings:${code}`), snapshot.scopes, now, Math.min(snapshot.interaction_expires_at, now + PAIRING_MINUTES * 60000, window.expires_at), this.workerGeneration(window.worker));
         return this.#resource(this.db.prepare('SELECT * FROM pairings WHERE code=?').get(code));
       } catch (error) { if (!/UNIQUE/.test(String(error.message))) throw error; }
     }
@@ -457,18 +488,21 @@ export class AsStore {
   pairingByUid(uid) { return this.#resource(this.db.prepare('SELECT * FROM pairings WHERE uid=?').get(uid)); }
   pendingPairings() {
     const now = this.now();
-    return this.db.prepare("SELECT * FROM pairings WHERE state='pending' AND expires_at>? ORDER BY created_at").all(now).map(row => this.#resource(row));
+    return this.db.prepare("SELECT * FROM pairings WHERE state='pending' AND expires_at>? ORDER BY created_at").all(now)
+      .filter(row => row.worker_generation === this.workerGeneration(row.worker)).map(row => this.#resource(row));
   }
   // Atomic reservation: exactly one approval wins a pending code, and it reserves only that code.
   // A web pairing (https redirect) is refused while a newer web pairing at the same redirect origin is pending for the same worker:
   // an app that registered again abandons its older attempts, and a re-registration reaches the same origin. Other origins never displace it.
   // A native pairing (loopback redirect) is never refused for a newer attempt and never displaces another one: its
   // redirect names no party, so a newer registrant must not take the owner's approval from an older teammate.
-  reserve(code) {
+  // `plan` is { expected, digestOf(row, window) }: the digest the owner approved, and how to recompute it from current state.
+  reserve(code, plan) {
     return this.tx(() => {
       const now = this.now();
       const row = this.db.prepare("SELECT rowid AS rid, * FROM pairings WHERE code=? AND state='pending' AND expires_at>?").get(code, now);
       if (!row) return false;
+      this.#assertPlan(row, plan);
       if (!isLoopbackCallback(new URL(row.redirect_uri))) {
         // Only a newer web pairing at the SAME redirect origin displaces this one. A client at another origin cannot starve it.
         const origin = new URL(row.redirect_uri).origin;
@@ -479,14 +513,24 @@ export class AsStore {
       return this.db.prepare("UPDATE pairings SET state='approving' WHERE code=? AND state='pending'").run(code).changes === 1;
     });
   }
+  // The approval is consumed only against the facts it was shown. A pairing from an older generation of its worker, or a
+  // digest that no longer matches the current state, is a typed refusal and the owner reads a new preview.
+  #assertPlan(row, plan) {
+    const changed = detail => Object.assign(new Error(refusalText('pairing_plan_changed', detail)), { code: 'pairing_plan_changed' });
+    const window = this.window();
+    if (!window || window.worker !== row.worker || row.worker_generation !== this.workerGeneration(row.worker)) throw changed('The pairing code is from an earlier window or connection state of this worker.');
+    const digest = plan.digestOf(row, window);
+    if (digest === null || digest !== plan.expected) throw changed();
+  }
   failPairing(code) { this.db.prepare("UPDATE pairings SET state='failed' WHERE code=? AND state='approving'").run(code); }
   // One transaction: the pairing becomes approved, the connection row appears, and (with replace) the old connection ends.
-  commitApproval({ code, worker, grantId, snapshot, replace }) {
+  commitApproval({ code, worker, grantId, snapshot, replace, plan }) {
     return this.tx(() => {
       const now = this.now();
-      const reserved = this.db.prepare("SELECT expires_at FROM pairings WHERE code=? AND state='approving'").get(code);
+      const reserved = this.db.prepare("SELECT * FROM pairings WHERE code=? AND state='approving'").get(code);
       if (!reserved) throw new Error('pairing is no longer being approved');
       if (!Number.isFinite(reserved.expires_at) || reserved.expires_at <= now) throw new Error('pairing approval expired');
+      this.#assertPlan(reserved, plan);
       // Removal and approval serialize here, so a delayed approval cannot recreate a connection after client removal.
       if (!this.db.prepare("SELECT 1 FROM oidc WHERE model='Client' AND id=?").get(snapshot.client_id)) throw new Error('client was removed');
       let replaced = null;
@@ -495,11 +539,12 @@ export class AsStore {
         if (!replace) throw new Error(`worker ${worker} already has an active connection. Approving with --replace ends it and gives the new client every queued and future job for worker ${worker}, including briefs approved before the switch. Approve only a code you started yourself`);
         this.db.prepare("UPDATE connections SET revoked_at=?,revoked_reason='replaced' WHERE connection_id=?").run(now, active.connection_id);
         replaced = this.#resource(active);
+        this.#bumpGeneration(worker); // the connection rotated: older codes of this worker are stale
       }
       const connectionId = randomUUID();
       this.db.prepare('INSERT INTO connections(connection_id,worker,grant_id,client_id,redirect_uri,resource,scopes,created_at) VALUES(?,?,?,?,?,?,?,?)')
         .run(connectionId, worker, grantId, snapshot.client_id, snapshot.redirect_uri, this.#seal(snapshot.resource, `connections:${connectionId}`), snapshot.scopes, now);
-      const done = this.db.prepare("UPDATE pairings SET state='approved',grant_id=?,connection_id=? WHERE code=? AND state='approving'").run(grantId, connectionId, code);
+      const done = this.db.prepare("UPDATE pairings SET state='approved',grant_id=?,connection_id=?,plan_digest=? WHERE code=? AND state='approving'").run(grantId, connectionId, plan.expected, code);
       if (done.changes !== 1) throw new Error('pairing is no longer being approved');
       return { connection_id: connectionId, replaced };
     });
@@ -512,6 +557,10 @@ export class AsStore {
   // ---- connections -----------------------------------------------------------------------------------------------
   connectionByGrant(grantId) { return this.#resource(this.db.prepare('SELECT * FROM connections WHERE grant_id=?').get(grantId)); }
   activeConnection(worker) { return this.#resource(this.db.prepare('SELECT * FROM connections WHERE worker=? AND revoked_at IS NULL').get(worker)); }
+  // The connection a new one replaced: it ended at the moment the new one was created.
+  replacedBy(connection) {
+    return this.#resource(this.db.prepare("SELECT * FROM connections WHERE worker=? AND revoked_reason='replaced' AND revoked_at=? AND connection_id<>?").get(connection.worker, connection.created_at, connection.connection_id));
+  }
   connectionIsLive(connectionId) {
     if(typeof connectionId!=='string'||!connectionId) return false;
     const connection=this.db.prepare('SELECT worker,grant_id,revoked_at FROM connections WHERE connection_id=?').get(connectionId);

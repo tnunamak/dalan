@@ -5,11 +5,13 @@ import { Provider, errors } from 'oidc-provider';
 import { ACCEPTED_SCOPES, ADVERTISED_SCOPES, canonicalScopes, offeredAcceptedScopes } from './scopes.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
-import { acquireAsOwner, asFiles, LIFETIMES, PAIRING_MINUTES, loadAsConfig, loadKeys, isLoopbackCallback, matchesCallback, parseAsConfig, parseCallbackPattern, parseNativeLoopback, saveAsCallbacks, untrusted } from './as-files.mjs';
+import { acquireAsOwner, asFiles, LIFETIMES, PAIRING_MINUTES, PAIRING_CODE_LENGTH, PAIRING_WINDOW_MAX_MINUTES, loadAsConfig, loadKeys, isLoopbackCallback, matchesCallback, parseAsConfig, parseCallbackPattern, parseNativeLoopback, saveAsCallbacks, untrusted } from './as-files.mjs';
 import { AsStore, LIMITS, normalizeCode, showCode } from './as-store.mjs';
 import { matchRegisteredRedirect, validateRedirectUri } from './redirect-policy.mjs';
 import { approvalFacts, approvalRecord, describeClient } from './client-approval.mjs';
 import { SELFCHECK_REDIRECT } from './try-selfcheck.mjs';
+import { pairingPlanDigest } from './service-plan-binding.mjs';
+import { refusalText } from './requester-advice.mjs';
 
 // The built-in authorization server. The protocol (registration, PKCE, codes, tokens, rotation, revocation) is the maintained
 // oidc-provider library. This file holds only configuration, the owner-approval policy around it, and the lookup that turns a
@@ -44,7 +46,7 @@ export function createAs(options) {
   catch (error) { owner.release(); throw error; }
 }
 
-function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, workerNames, log = () => {}, now = Date.now, onConnectionRevoked = () => {}, t3Tools = false }, owner) {
+function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, workerNames, workerRepos = () => [], log = () => {}, now = Date.now, onConnectionRevoked = () => {}, t3Tools = false }, owner) {
   // New consent and discovery offer t3.* only when T3 tools are on. Resource-server info keeps every scope so stored grants are never narrowed.
   const OFFERED = offeredAcceptedScopes(t3Tools);
   const config = loadAsConfig(dir, { allowHttp, loopback });
@@ -356,17 +358,34 @@ function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, wor
   };
   // `openid` is the one scope the server lists itself. A client may ask for it; the grant then carries it. Any other scope is ignored.
   const requestedScopes = scope => [...new Set(String(scope ?? '').split(' ').filter(s => OFFERED.includes(s) || s === 'openid'))];
+  // The facts an approval binds to, from current state. Throws when the worker's repository policy cannot be read.
+  const planFacts = (pairing, window) => {
+    const repos = workerRepos(pairing.worker);
+    if (!Array.isArray(repos)) throw new Error('the worker repository policy is unavailable');
+    return { worker: pairing.worker, client_id: pairing.client_id, redirect_origin: new URL(pairing.redirect_uri).origin, scopes: pairing.scopes.split(' ').sort().join(' '),
+      window_id: window.generation ?? '', window_expires_at: window.expires_at, worker_generation: store.workerGeneration(pairing.worker), repos: [...new Set(repos)].sort() };
+  };
+  const planDigestOf = (pairing, window) => { try { return pairingPlanDigest(planFacts(pairing, window)); } catch { return null; } };
+  const shortDigest = digest => digest?.slice(0, 12).match(/.{4}/g).join('-') ?? null;
+  const planView = (pairing, window) => {
+    try {
+      const facts = planFacts(pairing, window), digest = pairingPlanDigest(facts);
+      return { plan_digest: digest, plan_digest_short: shortDigest(digest), plan_facts: { ...facts, window_expires_at: new Date(facts.window_expires_at).toISOString() } };
+    } catch { return { plan_digest: null, plan_digest_short: null, plan_facts: null }; }
+  };
   async function interactionPage(req, res, uid) {
     if (req.method !== 'GET') { res.writeHead(405, { allow: 'GET' }); res.end(); return; }
     let details;
-    try { details = await provider.interactionDetails(req, res); } catch { return page(res, 400, 'Connection attempt invalid or expired', `<p>This connection attempt is invalid or expired. Attempts last ${PAIRING_MINUTES} minutes. If yours ran out, ask the bridge owner to start a new one. Start a new connection from the app.</p>`); }
+    // One answer for an unknown, expired, finished or guessed attempt: the same status and text, whatever the reason. The owner's own status view shows the reason.
+    const unavailable = () => page(res, 404, 'Connection attempt unavailable', '<p>This connection attempt is not available. Ask the bridge owner to start a new one.</p>');
+    try { details = await provider.interactionDetails(req, res); } catch { return unavailable(); }
     // The cookie names the interaction. The path must name the same one.
-    if (details.uid !== uid) return page(res, 400, 'Connection attempt invalid or expired', `<p>This connection attempt is invalid or expired. Attempts last ${PAIRING_MINUTES} minutes. If yours ran out, ask the bridge owner to start a new one. Start a new connection from the app.</p>`);
+    if (details.uid !== uid) return unavailable();
     const window = store.window();
     let pairing = store.pairingByUid(uid);
     const client = await provider.Client.find(details.params.client_id);
     if (!pairing) {
-      if (!window) return page(res, 403, 'Not accepting connections', '<p>This bridge is not accepting new connections right now.</p>');
+      if (!window) return unavailable();
       const scopes = requestedScopes(details.params.scope);
       const redirect = details.params.redirect_uri;
       if (!scopes.some(s => OFFERED.includes(s))) return page(res, 400, 'No usable scope', '<p>The app asked for no scope that this bridge offers.</p>');
@@ -377,13 +396,13 @@ function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, wor
       } catch (error) { return page(res, 503, 'Busy', `<p>${html(error.message)}.</p>`); }
     }
     if (pairing.state === 'approved') return complete(req, res, details, pairing, client);
-    if (pairing.state !== 'pending' && pairing.state !== 'approving') return page(res, 410, 'Finished', '<p>This connection attempt is already finished. Start again from the app.</p>');
-    if (pairing.expires_at <= now() || (!window && store.windowExpired())) return page(res, 403, 'Connection attempt expired', `<p>This connection attempt expired. Attempts last ${PAIRING_MINUTES} minutes. Ask the bridge owner to start a new one.</p>`);
-    if (!window || window.worker !== pairing.worker) return page(res, 403, 'Not accepting connections', '<p>This bridge is not accepting new connections right now.</p>');
+    if (pairing.state !== 'pending' && pairing.state !== 'approving') return unavailable();
+    if (pairing.expires_at <= now() || !window || window.worker !== pairing.worker || pairing.worker_generation !== store.workerGeneration(pairing.worker)) return unavailable();
     const code = showCode(pairing.code);
     const native = isLoopbackCallback(new URL(pairing.redirect_uri));
     const facts = approvalFacts(describeClient({ name: pairing.client_name, clientId: pairing.client_id, redirectUri: pairing.redirect_uri, worker: pairing.worker, issuer: shownIssuer, resource: shownResource(pairing.resource), scopes: pairing.scopes.split(' '), code }));
-    const factList = `<dl>${facts.map(([label, value]) => `<dt>${html(label)}</dt><dd>${html(value)}</dd>`).join('')}</dl>`;
+    const planShort = planView(pairing, window).plan_digest_short;
+    const factList = `<dl>${[...facts, ...(planShort ? [['Plan digest', planShort], ['Window ends', new Date(window.expires_at).toISOString()]] : [])].map(([label, value]) => `<dt>${html(label)}</dt><dd>${html(value)}</dd>`).join('')}</dl>`;
     page(res, 200, 'Connect to Dalan', `<p>Pairing code</p><p class="code">${html(code)}</p>${factList}<p>Run approval on the bridge computer:</p><pre>dalan connect approve ${html(code)} --worker ${html(pairing.worker)}</pre>${native ? '<p>Native client, identity not verified: host and name prove nothing. The owner must compare this code with the teammate\'s browser page over a trusted channel. The redirect confirmation is only a typo check, not proof of identity.</p>' : '<p>The client name and redirect above are set by the app and are not verified. The owner approves only the code that matches this page.</p>'}<p>This page waits. It checks again every few seconds.</p>`, { refresh: 3 });
   }
   async function complete(req, res, details, pairing, client) {
@@ -428,6 +447,10 @@ function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, wor
       expires_in_seconds: Math.max(0, Math.round((pairing.expires_at - now()) / 1000)),
     };
   };
+  const approvalResult = (connection, pairing, replaced, extra = {}) => {
+    const approval = approvalRecord({ worker: pairing.worker, issuer: shownIssuer, resource: shownResource(pairing.resource), clientId: pairing.client_id, redirectUri: pairing.redirect_uri, scopes: pairing.scopes.split(' '), approvedAt: connection.created_at, connectionId: connection.connection_id });
+    return { approved: true, connection_id: connection.connection_id, worker: pairing.worker, grant_id: connection.grant_id, client_id: pairing.client_id, redirect_uri: pairing.redirect_uri, redirect_origin: approval.redirectOrigin, approval, scopes: pairing.scopes.split(' '), replaced: replaced?.connection_id ?? null, ...extra };
+  };
   const known = worker => typeof worker === 'string' && workerNames().includes(worker);
   const ops = {
     addClient({ redirectUri, name } = {}) {
@@ -466,7 +489,8 @@ function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, wor
     },
     start({ worker, minutes = 10 }) {
       if (!known(worker)) throw new Error(`unknown worker ${JSON.stringify(untrusted(worker, 64))}; configured workers: ${workerNames().join(', ')}`);
-      if (!Number.isInteger(minutes) || minutes < 1 || minutes > 60) throw new Error('minutes must be an integer from 1 to 60');
+      if (!Number.isInteger(minutes) || minutes < 1) throw new Error(`minutes must be an integer from 1 to ${PAIRING_WINDOW_MAX_MINUTES}`);
+      if (minutes > PAIRING_WINDOW_MAX_MINUTES) throw new Error(refusalText('pairing_window_too_long'));
       // An owner action: attempts left over from earlier windows are dropped. A window that is already open keeps its attempts.
       if (!store.window()) store.purgeUnapproved();
       const window = store.openWindow(worker, minutes);
@@ -476,14 +500,27 @@ function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, wor
     stop() { return { closed: store.closeWindow() }; },
     pending() {
       const window = store.window();
-      return { authorization_endpoint_fingerprint: fingerprint(issuer + '/auth'), window: window ? { worker: window.worker, expires_at: new Date(window.expires_at).toISOString() } : null, pending: window ? supersede(store.pendingPairings().filter(p => p.worker === window.worker).map(pendingView)) : [] };
+      return { authorization_endpoint_fingerprint: fingerprint(issuer + '/auth'), window: window ? { worker: window.worker, expires_at: new Date(window.expires_at).toISOString() } : null, pending: window ? supersede(store.pendingPairings().filter(p => p.worker === window.worker).map(p => ({ ...pendingView(p), ...planView(p, window) }))) : [] };
     },
-    async approve({ code, worker, replace = false, confirm_redirect: confirmRedirect, expectedClientId }) {
-      if (typeof code !== 'string' || normalizeCode(code).length !== 8) throw new Error('invalid pairing code');
+    async approve({ code, worker, replace = false, confirm_redirect: confirmRedirect, expectedClientId, plan_digest: planDigest }) {
+      if (typeof code !== 'string' || normalizeCode(code).length !== PAIRING_CODE_LENGTH) throw new Error('invalid pairing code');
       if (typeof replace !== 'boolean') throw new Error('replace must be true or false');
+      // The approval names the plan the owner was shown. Without it nothing is consumed.
+      const planChanged = detail => Object.assign(new Error(refusalText('pairing_plan_changed', detail)), { code: 'pairing_plan_changed' });
+      if (typeof planDigest !== 'string' || !/^[0-9a-f]{64}$/.test(planDigest)) throw planChanged('The approval did not carry the digest of a previewed pairing.');
       const pairing = store.pairingByCode(code);
       if (!pairing) throw new Error('unknown pairing code');
       if(expectedClientId!==undefined&&pairing.client_id!==expectedClientId) throw new Error('pairing is not for the registered self-check client');
+      // A lost reply or a restart: the same approval, repeated for a pairing that already became a connection, gets that connection back.
+      const repeated = latest => {
+        if (!latest?.connection_id || !['approved', 'done'].includes(latest.state)) return null;
+        if (worker !== latest.worker || planDigest !== latest.plan_digest) throw planChanged('This pairing was already approved with different facts.');
+        const connection = store.connectionByGrant(latest.grant_id);
+        log({ kind: 'connection_approval_repeated', connection_id: connection.connection_id, worker });
+        return approvalResult(connection, latest, store.replacedBy(connection), { already_approved: true, revoked: connection.revoked_at !== null });
+      };
+      const original = repeated(pairing);
+      if (original) return original;
       if (pairing.state !== 'pending') throw new Error(`pairing code is ${pairing.state === 'approving' ? 'being approved' : 'already used'}`);
       if (pairing.expires_at <= now()) throw new Error('pairing code expired');
       if (worker !== pairing.worker) throw new Error(`pairing code belongs to worker ${pairing.worker}, not ${JSON.stringify(untrusted(worker, 64))}`);
@@ -498,7 +535,10 @@ function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, wor
       const client = await provider.Client.find(pairing.client_id);
       if (!interaction || !sameRequest(pairing, interaction.params ?? {}, client)) throw new Error('the pending request changed or expired; not approved');
       if (store.activeConnection(worker) && !replace) throw new Error(`worker ${worker} already has an active connection. Approving with --replace ends it and gives the new client every queued and future job for worker ${worker}, including briefs approved before the switch. Approve only a code you started yourself`);
-      if (!store.reserve(pairing.code)) {
+      const plan = { expected: planDigest, digestOf: planDigestOf };
+      if (!store.reserve(pairing.code, plan)) {
+        const raced = repeated(store.pairingByCode(pairing.code)); // the first approval committed while this one waited
+        if (raced) return raced;
         if (store.pairingByCode(pairing.code)?.state === 'pending') throw new Error('pairing code was superseded by a newer attempt for this worker; approve the newest code (dalan connect pending)');
         throw new Error('pairing code is being approved or already used');
       }
@@ -511,11 +551,10 @@ function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, wor
         grant.addOIDCScope(wanted.join(' '));
         grant.addResourceScope(pairing.resource, wanted.filter(scope => scope !== 'openid').join(' '));
         grantId = await grant.save();
-        const { connection_id, replaced } = store.commitApproval({ code: pairing.code, worker, grantId, snapshot: pairing, replace });
+        const { connection_id, replaced } = store.commitApproval({ code: pairing.code, worker, grantId, snapshot: pairing, replace, plan });
         if (replaced) store.revokeGrant(replaced.grant_id, 'replaced');
         log({ kind: 'connection_approved', connection_id, worker, client_id: pairing.client_id, replaced: !!replaced });
-        const approval = approvalRecord({ worker, issuer: shownIssuer, resource: shownResource(pairing.resource), clientId: pairing.client_id, redirectUri: pairing.redirect_uri, scopes: pairing.scopes.split(' '), approvedAt: now(), connectionId: connection_id });
-        return { approved: true, connection_id, worker, grant_id: grantId, client_id: pairing.client_id, redirect_uri: pairing.redirect_uri, redirect_origin: approval.redirectOrigin, approval, scopes: pairing.scopes.split(' '), replaced: replaced?.connection_id ?? null };
+        return approvalResult(store.connectionByGrant(grantId), pairing, replaced);
       } catch (error) {
         store.failPairing(pairing.code);
         if (grantId) { try { store.revokeGrant(grantId, 'approval_failed'); } catch { /* the grant has no connection row; deleting its rows is enough */ } }
