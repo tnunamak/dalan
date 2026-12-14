@@ -2,7 +2,7 @@ import { uaToken } from './mcp-outcome.mjs';
 const GRANT_TYPES = ['authorization_code', 'refresh_token', 'client_credentials'];
 const TOKEN_PARAMS = ['grant_type', 'code', 'redirect_uri', 'client_id', 'client_secret', 'code_verifier', 'refresh_token', 'scope', 'resource', 'client_assertion', 'client_assertion_type'];
 import { Provider, errors } from 'oidc-provider';
-import { ACCEPTED_SCOPES, ADVERTISED_SCOPES, canonicalScopes } from './scopes.mjs';
+import { ACCEPTED_SCOPES, ADVERTISED_SCOPES, canonicalScopes, offeredAcceptedScopes } from './scopes.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { acquireAsOwner, asFiles, LIFETIMES, PAIRING_MINUTES, loadAsConfig, loadKeys, isLoopbackCallback, matchesCallback, parseAsConfig, parseCallbackPattern, parseNativeLoopback, saveAsCallbacks, untrusted } from './as-files.mjs';
@@ -44,7 +44,9 @@ export function createAs(options) {
   catch (error) { owner.release(); throw error; }
 }
 
-function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, workerNames, log = () => {}, now = Date.now, onConnectionRevoked = () => {} }, owner) {
+function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, workerNames, log = () => {}, now = Date.now, onConnectionRevoked = () => {}, t3Tools = false }, owner) {
+  // New consent and discovery offer t3.* only when T3 tools are on. Resource-server info keeps every scope so stored grants are never narrowed.
+  const OFFERED = offeredAcceptedScopes(t3Tools);
   const config = loadAsConfig(dir, { allowHttp, loopback });
   // Ownership precedes every key-state write and stays held while this provider can sign.
   owner.pruneKeys(now());
@@ -109,7 +111,7 @@ function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, wor
     allowOmittingSingleRegisteredRedirectUri: false,
     acceptQueryParamAccessTokens: false,
     responseTypes: ['code'],
-    scopes: [...ACCEPTED_SCOPES],
+    scopes: [...OFFERED],
     pkce: { required: () => true }, // S256 is the only method the library supports
     ttl: { AuthorizationCode: 600, AccessToken: ACCESS_TOKEN_TTL, RefreshToken: 30 * 86400, Grant: 90 * 86400, Interaction: LIFETIMES.interaction, Session: LIFETIMES.session, IdToken: LIFETIMES.idToken, ClientCredentials: 600, DeviceCode: 600 },
     // A reuse inside the window answers with the current head and must not rotate it again.
@@ -151,7 +153,9 @@ function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, wor
         useGrantedResource: async () => true,
         getResourceServerInfo: async (ctx, indicator) => {
           if (indicator !== resource) throw new errors.InvalidTarget();
-          return { scope: ACCEPTED_SCOPES.join(' '), audience: resource, accessTokenTTL: ACCESS_TOKEN_TTL, accessTokenFormat: 'opaque' };
+          // A new sign-in is limited to what is offered. Token requests keep every scope, so a stored grant that already carries t3.* is not narrowed.
+          const signingIn = ['authorization', 'resume'].includes(ctx?.oidc?.route);
+          return { scope: (signingIn ? OFFERED : ACCEPTED_SCOPES).join(' '), audience: resource, accessTokenTTL: ACCESS_TOKEN_TTL, accessTokenFormat: 'opaque' };
         },
       },
     },
@@ -351,7 +355,7 @@ function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, wor
       && params.resource === pairing.resource && (params.response_mode === undefined || params.response_mode === 'query') && registeredRedirectAllowed(client, pairing.redirect_uri) && callbackAllowed(pairing.redirect_uri);
   };
   // `openid` is the one scope the server lists itself. A client may ask for it; the grant then carries it. Any other scope is ignored.
-  const requestedScopes = scope => [...new Set(String(scope ?? '').split(' ').filter(s => ACCEPTED_SCOPES.includes(s) || s === 'openid'))];
+  const requestedScopes = scope => [...new Set(String(scope ?? '').split(' ').filter(s => OFFERED.includes(s) || s === 'openid'))];
   async function interactionPage(req, res, uid) {
     if (req.method !== 'GET') { res.writeHead(405, { allow: 'GET' }); res.end(); return; }
     let details;
@@ -365,7 +369,7 @@ function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, wor
       if (!window) return page(res, 403, 'Not accepting connections', '<p>This bridge is not accepting new connections right now.</p>');
       const scopes = requestedScopes(details.params.scope);
       const redirect = details.params.redirect_uri;
-      if (!scopes.some(s => ACCEPTED_SCOPES.includes(s))) return page(res, 400, 'No usable scope', '<p>The app asked for no scope that this bridge offers.</p>');
+      if (!scopes.some(s => OFFERED.includes(s))) return page(res, 400, 'No usable scope', '<p>The app asked for no scope that this bridge offers.</p>');
       if (!client || !registeredRedirectAllowed(client, redirect) || !callbackAllowed(redirect)) return page(res, 400, 'Callback not allowed', '<p>The app\'s callback address is not an address this bridge accepts (a plain https URL, or a native loopback URL registered by the app).</p>');
       if (details.params.resource !== resource) return page(res, 400, 'Wrong resource', '<p>The app did not ask for this bridge\'s resource.</p>');
       try {

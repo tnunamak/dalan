@@ -97,7 +97,7 @@ import { normalizeMeta } from './objectives.mjs';
 import { createRequestLog } from './request-log.mjs';
 import { createLoopbackProbe } from './loopback-probe.mjs';
 import { logShutdownSignals } from './shutdown-signal.mjs';
-import { ADVERTISED_SCOPES, canonicalScopes, legacyScopeNames, wireScope } from './scopes.mjs';
+import { canonicalScopes, offeredScopes, legacyScopeNames, wireScope } from './scopes.mjs';
 import { acquireAsOwner, loadAsConfig, loadKeys } from './as-files.mjs';
 import { observeHomeStorage, homeStorageRefusal } from './home-storage.mjs';
 import { createSignal } from './signal.mjs';
@@ -180,6 +180,8 @@ const batchClaimProfile=catalogProfile==='batch-claim-v1';
 const t3ToolsSetting=readEnv('DALAN_ENABLE_T3_TOOLS')??'0';
 if(!['0','1'].includes(t3ToolsSetting))throw new Error('DALAN_ENABLE_T3_TOOLS must be 0 or 1');
 const t3ToolsEnabled=t3ToolsSetting==='1';
+// Scope offers follow the same setting: one read of the env, handed to the AS and the metadata config.
+for(const config of [oauth,oauthMetadata]) if(config) config.t3Tools=t3ToolsEnabled;
 if(!['stable','questions-v1','protocol-v0','legacy-v46','batch-claim-v1'].includes(catalogProfile)) throw new Error('DALAN_CATALOG_PROFILE must be stable, questions-v1, protocol-v0, legacy-v46 or batch-claim-v1');
 if(protocolServiceAdapters&&catalogProfile!=='protocol-v0')throw new Error('protocol dependencies require protocol-v0 profile');
 const port=Number(readEnv('DALAN_PORT')||8787);
@@ -542,7 +544,7 @@ if(builtinMode) {
   const { createAs } = await import('./as.mjs');
   const testHttp=process.env.NODE_ENV!=='production'&&readEnv('DALAN_TEST_OAUTH')==='1';
   const mcpUrl=oauth.OAUTH_AUDIENCE;
-  as=createAs({owner:asOwner,dir:configDir,resource:mcpUrl,allowHttp:testHttp,loopback,workerNames:()=>[...workers.workers.keys()],log,
+  as=createAs({owner:asOwner,dir:configDir,resource:mcpUrl,allowHttp:testHttp,loopback,workerNames:()=>[...workers.workers.keys()],log,t3Tools:t3ToolsEnabled,
     onConnectionRevoked:(connectionId,reason)=>store.retireConnectionSubscriptions(connectionId,`connection ${reason}`)});
   oauth.OAUTH_ISSUER=as.issuer; oauth.OAUTH_AUDIENCE=as.resource;
   store.connectionIsLive=connectionId=>as.store.connectionIsLive(connectionId);
@@ -2474,7 +2476,7 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
     if(signal&&signal.handle(req,res)) return;
     if(as&&req.url!==publicPath&&await trackRestartEffect(()=>as.handle(req,res))) return;
     if(req.url!==publicPath) { log({kind:'mcp_inbound',status:404,route:'other',http_method:req.method,path_shape:pathShape(req.url),auth_header_present:(req.headers.authorization??'').startsWith('Bearer '),ua:uaToken(req)}); res.writeHead(404); res.end(); return; }
-    let principal={local:true,subject:'local-principal',scopes:new Set(ADVERTISED_SCOPES)};
+    let principal={local:true,subject:'local-principal',scopes:new Set(offeredScopes(t3ToolsEnabled))};
     if(oauth) { try { principal=as?await as.verifyBearer(req.headers.authorization,outcome.state):await verifyBearer(req.headers.authorization,oauth,outcome.state); } catch { res.writeHead(401,{'WWW-Authenticate':challenge(oauth)});res.end();return; } }
     try { principal.worker=resolveWorker(workers,principal); } catch(error) {
       outcome.state.auth_reason=error.code??'unknown_connection';

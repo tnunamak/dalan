@@ -46,7 +46,7 @@ try {
 }
 // END pairing transaction check
   initAsFiles(home, { publicUrl: pub, allowHttp: true });
-  as = createAs({ dir: home, resource, allowHttp: true, workerNames: () => ['lark'] });
+  as = createAs({ dir: home, resource, allowHttp: true, workerNames: () => ['lark'], t3Tools: true });
   as.ops.allowCallback({ pattern: callback }); as.ops.start({ worker: 'lark', minutes: 5 });
   const issuer = new URL(as.issuer);
   const discoveryResponse = await fetch(new URL(`/.well-known/oauth-authorization-server${issuer.pathname}`, issuer.origin));
