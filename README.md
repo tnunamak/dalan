@@ -2,14 +2,46 @@
 
 Put your MCP-only agent to work on coding jobs from your Mac or Linux computer. The hosted agent is the worker: it connects to your local Dalan bridge over MCP and claims jobs you queue. With explicit repository grants and workspace setup, it can return findings or a patch for you to review. You decide whether to apply changes. Dalan does not run a model or start the agent.
 
-Before you begin, install [Node.js](https://nodejs.org) 24 or newer. Your agent's account must allow custom MCP connectors.
+## Install the CLI
+
+- **macOS or Linux:** Open a terminal. Install [Node.js](https://nodejs.org) 24 or later, with npm.
+- **Windows:** Dalan does not run natively on Windows. Open a Linux distribution under WSL (Windows Subsystem for Linux), install Node.js 24 or later and npm **inside that distribution**, and run the commands below there. Do not use Windows Node.js, PowerShell or Command Prompt for these steps.
+
+```sh
+node --version
+npm --version
+npm install -g @tnunamak/dalan
+dalan --version
+```
+
+If npm installs successfully but `dalan` is not found, add npm's executable directory to your shell's PATH:
+
+```sh
+export PATH="$(npm prefix -g)/bin:$PATH"
+dalan --version
+```
+
+Keep that PATH change in your shell's startup file if new terminals need it. If npm reports a permissions error, use a user-owned Node installation or install into your own prefix instead of running Dalan as root:
+
+```sh
+npm install -g --prefix "$HOME/.local" @tnunamak/dalan
+export PATH="$HOME/.local/bin:$PATH"
+dalan --version
+```
+
+### Verify the install with a local first job
+
+```sh
+dalan try --local </dev/null
+```
+
+Look for `Self-check passed` and then `Stopped.` Dalan starts a private loopback bridge, submits a text job to its built-in demo worker, reads the finished report and stops. The check needs no agent account or public route. If Git and Python are available, it also checks a temporary synthetic repository; neither is needed for the text job. To keep the local bridge open for your own worker, omit `</dev/null` and stop it later with Ctrl-C.
 
 <a id="quickstart"></a>
 
-**Just exploring?** Run a temporary trial that gives your connected worker a text-only job:
+**Want to try your hosted agent?** After [installing the CLI](#install-the-cli), use an interactive terminal and a client account that allows custom MCP connectors:
 
 ```sh
-npm install -g @tnunamak/dalan
 dalan try --public
 ```
 
@@ -37,10 +69,9 @@ If you tried the temporary trial first, save any results you want (see [service 
 unset DALAN_HOME
 ```
 
-The persistent service uses a fresh home and needs a new sign-in. Do not reuse the trial home.
+The persistent service uses a fresh home and needs a new sign-in. Do not reuse the trial home. [Install the CLI](#install-the-cli) first. On Linux, including WSL, the service requires a running systemd user manager; otherwise use the [foreground trial](#verify-the-install-with-a-local-first-job). See [service prerequisites](docs/service-setup.md#owner-setup) before proceeding.
 
 ```sh
-npm install -g @tnunamak/dalan
 dalan service install --worker assistant
 dalan connect start --worker assistant
 ```

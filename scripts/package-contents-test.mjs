@@ -1,9 +1,10 @@
 // What `npm publish` would ship. The package must carry everything its commands load and nothing that is only for
-// tests, local state or build leftovers. This reads `npm pack --dry-run`; it publishes nothing.
+// tests, local state or build leftovers. This checks the pack list and installs a local tarball in a scratch prefix; it publishes nothing.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { marked } from 'marked';
 
@@ -175,4 +176,102 @@ test('shipped deadman unit restarts on any exit without start-limit parking', ()
   assert.throws(() => assertDeadmanRestartPolicy(source.replace('Restart=always', 'Restart=on-failure')));
   assert.throws(() => assertDeadmanRestartPolicy(source.replace('StartLimitIntervalSec=0', 'StartLimitIntervalSec=10s')));
   assert.throws(() => assertDeadmanRestartPolicy(source.replace('StartLimitIntervalSec=0', '# StartLimitIntervalSec=0')));
+});
+
+
+test('an offline packed install returns a first job with the built-in worker and stops', { timeout: 170_000 }, () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-pkg-')));
+  try {
+    const home = path.join(root, 'home');
+    const prefix = path.join(root, 'prefix');
+    const archives = path.join(prefix, 'archives');
+    const temp = path.join(root, 'tmp');
+    const runtime = path.join(root, 'runtime');
+    for (const dir of [home, archives, temp, runtime]) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const userconfig = path.join(root, 'user.npmrc');
+    const globalconfig = path.join(root, 'global.npmrc');
+    fs.writeFileSync(userconfig, '');
+    fs.writeFileSync(globalconfig, '');
+    const npmEnv = {
+      PATH: process.env.PATH, HOME: home, TMPDIR: temp,
+      npm_config_cache: path.join(root, 'cache'),
+      npm_config_userconfig: userconfig, npm_config_globalconfig: globalconfig,
+      npm_config_registry: 'http://127.0.0.1:9/',
+    };
+    const npm = args => execFileSync('npm', [...args, '--offline', '--ignore-scripts', '--no-audit', '--no-fund'], {
+      cwd: prefix, env: npmEnv, encoding: 'utf8', timeout: 75_000, maxBuffer: 24 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    // npm ci has already prepared these exact dependency versions for CI. Pack only those runtime inputs for
+    // the scratch lock; neither the user's npm cache/config nor registry metadata is needed inside the smoke.
+    const lock = JSON.parse(fs.readFileSync(path.join(repo, 'package-lock.json'), 'utf8'));
+    assert.equal(lock.lockfileVersion, 3);
+    assert.deepEqual(lock.packages[''].dependencies, pkg.dependencies);
+    const moduleRoot = fs.realpathSync(path.join(repo, 'node_modules'));
+    const locations = new Map();
+    for (const [key, entry] of Object.entries(lock.packages)) {
+      if (!key || entry.dev) continue;
+      assert.ok(key.startsWith('node_modules/') && path.posix.normalize(key) === key && !entry.link, 'smoke requires locked runtime packages, not workspace links');
+      const directory = path.join(repo, key);
+      if (!fs.existsSync(directory)) {
+        assert.ok(entry.optional, 'missing prepared runtime package: ' + key);
+        locations.set(key, null);
+        continue;
+      }
+      const relative = path.relative(moduleRoot, fs.realpathSync(directory));
+      assert.ok(relative && relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative), 'runtime input is outside the checkout dependencies');
+      const metadata = JSON.parse(fs.readFileSync(path.join(directory, 'package.json'), 'utf8'));
+      assert.equal(metadata.version, entry.version, 'prepared runtime version: ' + key);
+      assert.equal(metadata.name, entry.name ?? key.split('node_modules/').at(-1), 'prepared runtime identity: ' + key);
+      locations.set(key, { directory, id: metadata.name + '@' + metadata.version });
+    }
+    const inputs = new Map([[pkg.name + '@' + pkg.version, repo]]);
+    for (const item of locations.values()) if (item && !inputs.has(item.id)) inputs.set(item.id, item.directory);
+    const artifacts = new Map(JSON.parse(npm(['pack', '--json', '--pack-destination', archives, ...inputs.values()]))
+      .map(item => [item.name + '@' + item.version, item]));
+    const packedLock = id => {
+      const item = artifacts.get(id);
+      assert.ok(item && path.basename(item.filename) === item.filename && item.integrity.startsWith('sha512-'), 'missing packed fixture: ' + id);
+      return { resolved: 'file:archives/' + item.filename, integrity: item.integrity };
+    };
+    const packed = packedLock(pkg.name + '@' + pkg.version);
+    const project = { name: 'dalan-install-fixture', version: '1.0.0', private: true, dependencies: { [pkg.name]: packed.resolved } };
+    const packages = {
+      '': project,
+      ['node_modules/' + pkg.name]: { version: pkg.version, ...packed, bin: pkg.bin, engines: pkg.engines, dependencies: pkg.dependencies },
+    };
+    for (const [key, item] of locations) {
+      const entry = { ...lock.packages[key] };
+      if (item) Object.assign(entry, packedLock(item.id));
+      else {
+        // Platform-optional package absent from the prepared inputs must not resolve against the real registry.
+        entry.resolved = 'file:archives/unavailable-optional-input.tgz';
+        delete entry.integrity;
+      }
+      packages[key] = entry;
+    }
+    fs.writeFileSync(path.join(prefix, 'package.json'), JSON.stringify(project));
+    fs.writeFileSync(path.join(prefix, 'package-lock.json'), JSON.stringify({
+      name: project.name, version: project.version, lockfileVersion: 3, requires: true, packages,
+    }));
+    npm(['ci', '--omit=dev']);
+    const bin = path.join(prefix, 'node_modules', '.bin', 'dalan');
+    assert.equal(fs.realpathSync(bin), path.join(prefix, 'node_modules', pkg.name, pkg.bin.dalan));
+
+    // The installed bin sees Node but no Git, so the only job is the built-in text self-check. EOF prevents
+    // a second, interactive job and exercises normal shutdown. The trial takes no hosted/provider path.
+    fs.symlinkSync(process.execPath, path.join(runtime, 'node'));
+    const run = args => execFileSync(bin, args, {
+      cwd: prefix, env: { PATH: runtime, HOME: home, TMPDIR: temp }, encoding: 'utf8',
+      timeout: 45_000, killSignal: 'SIGTERM', stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    assert.equal(run(['--version']).trim(), pkg.version);
+    const stdout = run(['try', '--local', '--home', path.join(home, 'trial')]);
+    assert.match(stdout, /Bridge up on http:\/\/127\.0\.0\.1:\d+\. Loopback only/);
+    assert.match(stdout, /Self-check passed in [\d.]+ s: a demo worker, approved by this command, finished a job\./);
+    assert.match(stdout, /^Stopped\. Trial home kept /m);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
