@@ -33,29 +33,29 @@ function fixture(t) {
 
 test('a --brief job for a worker with older queued work of the same kind waits its turn, with a typed refusal', t => {
   const f = fixture(t);
-  for (let i = 1; i <= 5; i++) f.submit(`dot-backlog-${i}`, 'dot', 'none');
+  for (let i = 1; i <= 5; i++) f.submit(`pool-backlog-${i}`, 'dot', 'none');
   f.submit('brief-same-kind', 'dot', 'none');
   const refused = (() => { try { f.claim('brief-same-kind', 'dot'); } catch (error) { return error; } })();
   assert.equal(refused?.code, 'allocation_order', 'the exact-ID claim cannot pass the older jobs (v3 line 190)');
   const body = JSON.parse(refused.message);
   assert.equal(body.request_id, 'brief-same-kind');
-  assert.ok(!/dot-backlog/.test(refused.message), 'the refusal names no other request');
+  assert.ok(!/pool-backlog/.test(refused.message), 'the refusal names no other request');
   assert.match(body.message, /keeps its place/, 'a single-job worker is told the job keeps its place');
   assert.match(body.message, /claim it again/, 'and to claim the same job again later');
   // Once the older jobs of that kind have started, the same exact-ID claim is granted.
-  for (let i = 1; i <= 5; i++) f.claim(`dot-backlog-${i}`, 'dot', `standing-${i}`);
+  for (let i = 1; i <= 5; i++) f.claim(`pool-backlog-${i}`, 'dot', `standing-${i}`);
   assert.equal(f.code(() => f.claim('brief-same-kind', 'dot')), 'granted');
 });
 
 test('a --brief job of another kind, or for another worker, is the head of its own queue', t => {
   const f = fixture(t);
-  for (let i = 1; i <= 5; i++) f.submit(`dot-backlog-${i}`, 'dot', 'host');
+  for (let i = 1; i <= 5; i++) f.submit(`pool-backlog-${i}`, 'dot', 'host');
   f.submit('brief-other-execution', 'dot', 'none');
   f.submit('try-local', 'local', 'none');
   assert.equal(f.code(() => f.claim('brief-other-execution', 'dot')), 'granted', 'a different execution kind is a different profile');
-  // `dalan try` submits with --worker local --execution none, so its job is in its own pool and nothing of the dot backlog is ahead of it.
+  // `dalan try` submits with --worker local --execution none, so its job is in its own pool and nothing of the shared backlog is ahead of it.
   const domain = id => w1Domain(f.store.db.prepare('SELECT target_worker,execution,required_capabilities FROM assignments WHERE request_id=?').get(id)).key;
-  assert.notEqual(domain('try-local'), domain('dot-backlog-1'));
+  assert.notEqual(domain('try-local'), domain('pool-backlog-1'));
   assert.notEqual(domain('try-local'), domain('brief-other-execution'));
 });
 
