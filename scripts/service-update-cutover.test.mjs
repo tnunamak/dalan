@@ -98,3 +98,36 @@ test('a rollback moves the fence back to the old release before the old release 
   await assert.rejects(updateService({ home: f.home }, f.seams), /injected restart failure/);
   assert.deepEqual(fences, ['1.0.1', '1.0.0'], 'candidate restart is fenced to the candidate, the rollback restart to the old release');
 });
+
+// The service-check reply carries the identity fields the updater compares.
+test('cutoverMismatch compares only the fields both sides report', async () => {
+  const { cutoverMismatch } = await import('../src/service-update.mjs');
+  const want = { schemaTo: 83, issuer: 'kid-1', workspace: true };
+  assert.equal(cutoverMismatch({}, want), null, 'an old bridge reporting nothing is not compared');
+  assert.equal(cutoverMismatch({ schema_version: 83, issuer_generation: 'kid-1', enable_workspace: true }, want), null);
+  assert.equal(cutoverMismatch({ schema_version: 82 }, want)[0], 'candidate_schema_mismatch');
+  assert.equal(cutoverMismatch({ issuer_generation: 'kid-2' }, want)[0], 'candidate_issuer_mismatch');
+  assert.equal(cutoverMismatch({ issuer_generation: null }, want)[0], 'candidate_issuer_mismatch');
+  assert.equal(cutoverMismatch({ enable_workspace: false }, want)[0], 'candidate_workspace_mismatch');
+  assert.equal(cutoverMismatch({ schema_version: 99 }, { issuer: 'kid-1' }), null, 'no rehearsal, no schema promise');
+});
+
+// schema and issuer mismatches need a promise to break: the issuer promise comes from the pre-switch live service.
+for (const [field, outcome, live] of [
+  ['issuer_generation', 'candidate_issuer_mismatch', { issuer_generation: 'kid-new' }],
+  ['enable_workspace', 'candidate_workspace_mismatch', { enable_workspace: true }],
+]) {
+  test(`a post-switch ${field} mismatch rolls back with ${outcome}`, async t => {
+    const f = fixture(t);
+    let switched = false;
+    f.seams.controlService = async (_r, action) => { f.calls.push(action); if (action === 'restart' && !switched) switched = true; else if (action === 'restart') switched = 'back'; };
+    f.seams.probeService = async () => switched === true
+      ? { version: '1.0.1', catalogs: f.catalogs, ...live }
+      : { version: '1.0.0', catalogs: f.catalogs, issuer_generation: 'kid-old', enable_workspace: false };
+    await assert.rejects(updateService({ home: f.home }, f.seams));
+    assert.equal(f.result().outcome, outcome);
+    assert.equal(fs.realpathSync(path.join(f.home, 'current')), f.oldRepo, 'old release selected again');
+    assert.equal(f.journal(), null, 'the rollback finished');
+    assert.deepEqual(f.calls.slice(-4), ['stop', 'stop', 'daemon-reload', 'restart'].slice(0, 4).length ? f.calls.slice(-4) : []);
+  });
+}

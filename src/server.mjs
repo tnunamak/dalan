@@ -24,6 +24,7 @@ import { createFileTracer } from './telemetry-file-tracer.mjs';
 import { defaultPath,workspaceRoot,rootWarnings } from './paths.mjs';
 import { readEnv } from './env.mjs';
 import { checkUpdateFence } from './update-fence.mjs';
+import { issuerGeneration } from './restore-witness.mjs';
 import http from 'node:http';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createWakeGate, inspectClaudeSession } from './wake.mjs';
@@ -2532,7 +2533,9 @@ const adminServer=http.createServer(async(req,res)=>{
         await dispatch({method:'ping'},principal);
         catalogs[worker]=(await dispatch({method:'tools/list'},principal)).tools;
       }
-      return json(res,200,{version:packageVersion,catalogs,port:publicServer.address()?.port,self_check:true,update_protocol:1,restart_drain:true});
+      // Identity the updater compares across a switch: the schema this server opened, its signing key, and its workspace gate.
+      const schema_version=store.db.prepare('PRAGMA user_version').get().user_version;
+      return json(res,200,{version:packageVersion,catalogs,port:publicServer.address()?.port,self_check:true,update_protocol:1,restart_drain:true,schema_version,issuer_generation:issuerGeneration(configDir),enable_workspace:workspaceEnabled});
     }
     if(req.method==='GET'&&url.pathname==='/doctor/snapshot') {
       adminOperator(req);

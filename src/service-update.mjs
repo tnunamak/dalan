@@ -364,7 +364,14 @@ function recordResult(file, result, startedAtMs) {
     return false;
   }
 }
-const UPDATE_FAILURES = new Set(['rolled_back', 'rollback_failed', 'commit_uncertain']);
+const UPDATE_FAILURES = new Set(['rolled_back', 'rollback_failed', 'commit_uncertain', 'candidate_migration_failed', 'candidate_schema_mismatch', 'candidate_issuer_mismatch', 'candidate_workspace_mismatch']);
+// After the switch, the running service must carry the identity the update promised. Only fields both sides report are compared.
+export function cutoverMismatch(live, { schemaTo, issuer, workspace }) {
+  if (Number.isInteger(schemaTo) && Number.isInteger(live.schema_version) && live.schema_version !== schemaTo) return ['candidate_schema_mismatch', `schema ${live.schema_version}, expected ${schemaTo}`];
+  if (typeof issuer === 'string' && live.issuer_generation !== undefined && live.issuer_generation !== issuer) return ['candidate_issuer_mismatch', 'the issuer key generation changed'];
+  if (typeof live.enable_workspace === 'boolean' && live.enable_workspace !== !!workspace) return ['candidate_workspace_mismatch', `workspace gate ${live.enable_workspace}, expected ${!!workspace}`];
+  return null;
+}
 function failedUpdate(error, phase) {
   const outcome = UPDATE_FAILURES.has(error.updateOutcome) ? error.updateOutcome : 'failed';
   return { outcome, phase, error: `service update failed during ${phase.replaceAll('_', ' ')}` };
@@ -464,6 +471,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
     const liveAgain = await probe(home, receipt);
     if (liveAgain.version !== oldVersion || !legacy && !catalogsEqual(base, liveAgain, workers)) fail('live worker catalog changed during update; retry after connector refresh');
     if (configurationDigest(home, receipt) !== digestBeforeRecheck || digestBeforeRecheck !== configBeforeCandidate) fail('service configuration changed during update; retry after connector refresh');
+    let rehearsal; // the offline migration rehearsal's result, when one ran
     phase = 'switch';
     // A macOS agent runs the package through the home's `current` link, so a switch needs no plist rewrite.
     const unitFile = receipt.unit && receipt.platform !== 'darwin' ? unitPath(receipt, home) : null;
@@ -492,6 +500,8 @@ export async function updateService({ home, check = false, yes = false, retry = 
       phase = 'health_check';
       const live = await probeReady(probe, home, { ...receipt, repo: candidate }, healthTimeoutMs);
       if (live.version !== r.version || !completeCatalogs(tested, live, workers) || !catalogsEqual(tested, live, workers)) fail('updated service health or worker catalogs failed');
+      const mismatch = cutoverMismatch(live, { schemaTo: rehearsal?.schema_to, issuer: liveAgain.issuer_generation, workspace: receipt.enable_workspace });
+      if (mismatch) { const e = new Error(`updated service ${mismatch[1]}`); e.cutoverOutcome = mismatch[0]; throw e; }
       phase = 'commit';
       receipt.repo = candidate; receipt.version = r.version; receipt.release_integrity = r.dist.integrity;
       receipt.storage_observation = storageObservationRecord(storage); // storage_class is the owner's declaration; only install writes it
@@ -544,7 +554,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
         fs.rmSync(path.join(home, 'update-transaction.json'), { force: true }); fs.rmSync(txDir, { recursive: true, force: true });
       } catch (e) { rollbackError = e; }
       if (rollbackError) { const e = new Error(`update failed: ${error.message}; rollback failed: ${rollbackError.message}`); e.updateOutcome = 'rollback_failed'; throw e; }
-      error.updateOutcome = 'rolled_back';
+      error.updateOutcome = error.cutoverOutcome ?? 'rolled_back';
       throw error;
     }
     return result;
@@ -568,6 +578,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
 const UPDATE_RESULT_OUTCOMES = new Set([
   'update_available', 'up_to_date', 'skipped_failed_release', 'connector_refresh_required',
   'updated', 'failed', 'rolled_back', 'rollback_failed', 'commit_uncertain',
+  'candidate_migration_failed', 'candidate_schema_mismatch', 'candidate_issuer_mismatch', 'candidate_workspace_mismatch',
 ]);
 
 // Persisted fields written by updateService; do not publish arbitrary file keys.
