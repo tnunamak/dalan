@@ -28,7 +28,7 @@ test('the base revision must be a full lowercase 40-character hash, never a bran
   }
 });
 
-test('the repository must be owner/name with no dot segments', () => {
+test('the repository must be owner/name with no . or .. path segments', () => {
   for (const repo of [undefined, '', 'no-slash', 'a/b/c', '/b', 'a/', '../x', 'x/..', './x', 'x/.', 'a/b..c', 'a b/c', 'a/b?x', 'a\\b/c']) {
     assert.equal(validRepo(repo), false, String(repo));
     refusal(pinned({ github_repo: repo }), 'github_repo and full base_sha required');
