@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 // Dalan reaches T3 only through supported surfaces, and every T3 failure reaches the caller.
+'dalan-test: reads sources found at run time';
 // Since T3's desktop install, `t3code` on PATH is the desktop app: it ignores CLI arguments, may open a window and exits 0
 // with no output. Dalan ran `t3code ... threads inspect` for every T3 delivery, so each result send failed and was retried
 // quietly for days. This test fails if production code names `t3code` again, if a desktop-app-like `t3` is accepted, or if
