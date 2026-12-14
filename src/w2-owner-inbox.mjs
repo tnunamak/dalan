@@ -1,0 +1,169 @@
+import {createHash} from 'node:crypto';
+import {ownerAccessError} from './requester-advice.mjs';
+import {expectedW2ReadbackHorizon} from './w2-submit-consent.mjs';
+
+// Read-only recovery of one original request. No cursor, installation claim, notification or legacy fallback.
+const jobPath='/owner/v1/job';
+const projection='w2-inbox';
+const kind='w2-owner-inbox';
+const admissionProjection='w2-admission';
+const admissionKind='w2-owner-admission';
+const exact=(row,fields)=>row&&typeof row==='object'&&!Array.isArray(row)&&
+  Object.keys(row).length===fields.length&&fields.every(key=>Object.hasOwn(row,key));
+const positive=n=>Number.isSafeInteger(n)&&n>0;
+const shortId=s=>typeof s==='string'&&/^[-\w]{1,160}$/.test(s);
+const iso=s=>typeof s==='string'&&/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(s);
+
+function validHorizon(h) {
+  return exact(h,['kind','seconds','minimum_seconds'])&&h.kind==='owner-report'&&
+    positive(h.seconds)&&positive(h.minimum_seconds)&&h.minimum_seconds>=h.seconds;
+}
+function validArtifact(a) {
+  if(a?.state!=='ready')return exact(a,['state'])&&['unavailable','expired','not_applicable'].includes(a.state);
+  return exact(a,['state','kind','artifact_id','size','sha256','expires_at'])&&a.kind==='owner-report'&&
+    shortId(a.artifact_id)&&positive(a.size)&&typeof a.sha256==='string'&&/^[a-f0-9]{64}$/.test(a.sha256)&&iso(a.expires_at);
+}
+function validRecovery(w) {
+  if(w?.state==='not_requested')return exact(w,['state']);
+  if(!validHorizon(w?.horizon))return false;
+  if(w.state==='pending')return exact(w,['state','horizon']);
+  if(w.state==='gap')return exact(w,['state','reason','horizon'])&&
+    ['terminal_journal_missing','terminal_journal_conflict'].includes(w.reason);
+  return w.state==='terminal'&&exact(w,['state','horizon','event_sequence','outcome','receipt_id','occurred_at','artifact'])&&
+    w.event_sequence===1&&shortId(w.outcome)&&(w.receipt_id===null||shortId(w.receipt_id))&&
+    iso(w.occurred_at)&&validArtifact(w.artifact);
+}
+
+/** Production owner HTTP branch, before any general-job read/index/consume or artifact response. */
+export function serveW2InboxProjection({store,requestId,operation,parameters,owner,res,json}) {
+  if(!parameters.has('projection'))return false;
+  const selected=parameters.get('projection');
+  if(operation?.path!==jobPath||(selected!==projection&&selected!==admissionProjection)||
+    parameters.getAll('projection').length!==1||parameters.getAll('id').length!==1||
+    parameters.get('id')!==requestId||[...parameters.keys()].some(key=>key!=='id'&&key!=='projection'))
+    throw new Error('invalid owner inbox projection');
+  if(selected===admissionProjection) {
+    const admission=store.readW2Admission(requestId,owner);
+    if(!validAdmission(admission))throw new Error('owner admission receipt is unavailable');
+    res.setHeader('Cache-Control','no-store');
+    json(res,200,{kind:admissionKind,request_id:requestId,w2_admission:admission});
+    return true;
+  }
+  const recovery=store.readW2Inbox(requestId,owner)??{state:'not_requested'};
+  if(!validRecovery(recovery))throw new Error('owner inbox data is unavailable');
+  res.setHeader('Cache-Control','no-store');
+  json(res,200,{kind,request_id:requestId,w2_return:recovery});
+  return true;
+}
+
+
+function confirmSavedHorizon(w2,expected) {
+  if(!expected)return;
+  const observed=w2.horizon;
+  const exactLifetime=observed?.kind===expected.kind&&observed.seconds===expected.seconds&&
+    observed.minimum_seconds===expected.minimum_seconds;
+  let exactExpiry=true;
+  if(w2.artifact?.state==='ready') {
+    const started=Date.parse(w2.occurred_at), expires=Date.parse(w2.artifact.expires_at);
+    exactExpiry=Number.isSafeInteger(started)&&Number.isSafeInteger(expires)&&
+      new Date(started).toISOString()===w2.occurred_at&&new Date(expires).toISOString()===w2.artifact.expires_at&&
+      expires===started+expected.seconds*1000;
+  }
+  if(!exactLifetime||!exactExpiry)
+    throw Object.assign(new Error('The bridge did not confirm the saved W2 consent; check the original request. No report was fetched.'),
+      {local_code:'w2_readback_consent_unconfirmed'});
+}
+
+/** CLI uses the saved original owner receipt already resolved by the caller, never an operator key. */
+export async function readW2InboxViaOwner(request,requestId,owner,savedConsent) {
+  const expected=expectedW2ReadbackHorizon(requestId,savedConsent);
+  if(typeof owner!=='string'||!owner)throw new Error('W2 inbox requires the original owner receipt');
+  const route=jobPath+'?id='+encodeURIComponent(requestId)+'&projection='+projection;
+  const row=await request(route,'GET',null,{'x-owner-capability':owner});
+  if(!exact(row,['kind','request_id','w2_return'])||row.kind!==kind||row.request_id!==requestId||!validRecovery(row.w2_return))
+    throw new Error('The bridge did not return an exact W2 inbox response; no full job was fetched instead.');
+  confirmSavedHorizon(row.w2_return,expected);
+  return row;
+}
+
+
+function validAdmission(row) {
+  return row?.state==='unverified'?exact(row,['state']):
+    row?.state==='admitted'&&exact(row,['state','horizon'])&&validHorizon(row.horizon);
+}
+
+/** Resolve an uncertain W2 submit as a read, never by sending the original command again. */
+export async function readW2AdmissionViaOwner(request,requestId,owner,savedConsent) {
+  const expected=expectedW2ReadbackHorizon(requestId,savedConsent);
+  if(!expected||typeof owner!=='string'||!owner)throw new Error('W2 admission needs the original saved W2 owner receipt');
+  const route=jobPath+'?id='+encodeURIComponent(requestId)+'&projection='+admissionProjection;
+  const row=await request(route,'GET',null,{'x-owner-capability':owner});
+  if(!exact(row,['kind','request_id','w2_admission'])||row.kind!==admissionKind||
+    row.request_id!==requestId||!validAdmission(row.w2_admission))
+    throw new Error('The bridge did not return an exact W2 admission receipt; nothing was resubmitted.');
+  if(row.w2_admission.state==='admitted')confirmSavedHorizon(row.w2_admission,expected);
+  return row;
+}
+
+export function formatW2Admission({w2_admission:row}) {
+  return row.state==='admitted'
+    ?'W2 admission: the bridge saved the original request and its exact return lifetime. This does not say the work finished.'
+    :'W2 admission: the saved request could not be confirmed. Nothing was resubmitted.';
+}
+
+export function formatW2Inbox({w2_return:row}) {
+  if(row.state==='not_requested')return 'W2 inbox: this request has no durable return promise.';
+  if(row.state==='pending')return 'W2 inbox: no terminal result has been recorded yet.';
+  if(row.state==='gap')return row.reason==='terminal_journal_conflict'
+    ?'W2 inbox: the original request status and its durable return receipt disagree. No report was fetched.'
+    :'W2 inbox: the original request ended, but its durable return receipt is missing.';
+  const a=row.artifact;
+  const details={
+    ready:()=>`verified report bytes available until ${a.expires_at}`,
+    expired:()=>'the promised report lifetime ended',
+    unavailable:()=>'the report bytes could not be verified',
+    not_applicable:()=>'no report artifact was promised for this outcome',
+  };
+  return `W2 inbox: ${row.outcome}; ${details[a.state]()}.`;
+}
+
+const reportKeys=['id','w2_job','w2_receipt','w2_size','w2_sha256'];
+const maxReportBytes=8*1024*1024;
+const digestPattern=/^[0-9a-f]{64}$/u;
+const jobIdPattern=/^[-\w]{8,128}$/u;
+
+/** The existing private artifact endpoint serves W2 only when the request includes the complete reference. */
+export function serveW2ReportProjection({store,method,parameters,owner,res}) {
+  if(![...parameters.keys()].some(key=>key.startsWith('w2_')))return false;
+  if(method!=='GET'||[...parameters.keys()].some(key=>!reportKeys.includes(key))||
+    reportKeys.some(key=>parameters.getAll(key).length!==1))throw new Error('invalid W2 report projection');
+  const artifactId=parameters.get('id'), requestId=parameters.get('w2_job'), receiptId=parameters.get('w2_receipt');
+  const sizeText=parameters.get('w2_size'), size=Number(sizeText), sha256=parameters.get('w2_sha256');
+  if(!jobIdPattern.test(artifactId)||!jobIdPattern.test(requestId)||!shortId(receiptId)||
+    !positive(size)||size>maxReportBytes||String(size)!==sizeText||!digestPattern.test(sha256))
+    throw new Error('invalid W2 report projection');
+  let bytes;
+  try { bytes=store.readW2Report(requestId,owner,{receiptId,artifactId,size,sha256}); }
+  catch(error) { if(error?.owner_access_unavailable!==true)throw error; }
+  if(!bytes)throw ownerAccessError('W2 report unavailable for this receipt');
+  res.writeHead(200,{'content-type':'application/octet-stream','cache-control':'no-store',
+    'content-length':bytes.length,'x-artifact-sha256':sha256,
+    'x-dalan-w2-request':requestId,'x-dalan-w2-receipt':receiptId});
+  res.end(bytes);
+  return true;
+}
+
+/** Client accepts only bytes from the exact W2 receipt, never the older unqualified artifact response. */
+export async function readW2ReportViaOwner(request,requestArchive,requestId,owner,savedConsent) {
+  const {w2_return:row}=await readW2InboxViaOwner(request,requestId,owner,savedConsent);
+  if(row.state!=='terminal'||!shortId(row.receipt_id)||row.artifact.state!=='ready')
+    throw new Error('No verified W2 report is available for this request; use --w2-inbox for status.');
+  const {artifact_id:artifactId,size,sha256}=row.artifact, receiptId=row.receipt_id;
+  if(size>maxReportBytes)throw new Error('W2 report exceeds the archive limit.');
+  const query=new URLSearchParams({id:artifactId,w2_job:requestId,w2_receipt:receiptId,w2_size:String(size),w2_sha256:sha256});
+  const reply=await requestArchive('/artifact?'+query,{token:owner,responseType:'w2-report',maxResponseBytes:maxReportBytes});
+  if(!reply||reply.requestId!==requestId||reply.receiptId!==receiptId||reply.sha256!==sha256||
+    !Buffer.isBuffer(reply.bytes)||reply.bytes.length!==size||createHash('sha256').update(reply.bytes).digest('hex')!==sha256)
+    throw new Error('The bridge did not return the verified W2 report; no legacy artifact was fetched instead.');
+  return reply.bytes;
+}
