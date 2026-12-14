@@ -29,8 +29,10 @@ export class AckLedger {
   key(eventId,body,binding) {
     return {eventId,bodySha256:digest(body),bindingSha256:digest(binding)};
   }
+  // An event is acknowledged once per destination binding (v3 P6). The body is kept as evidence of what was sent, but it is not
+  // part of the identity: a resend of the same event with reworded text is the same event and must not be delivered again.
   has(key) {
-    return !!this.db.prepare('SELECT 1 FROM acknowledgments WHERE event_id=? AND body_sha256=? AND binding_sha256=?').get(key.eventId,key.bodySha256,key.bindingSha256);
+    return !!this.db.prepare('SELECT 1 FROM acknowledgments WHERE event_id=? AND binding_sha256=?').get(key.eventId,key.bindingSha256);
   }
   record(key,at=new Date().toISOString()) {
     this.db.exec('BEGIN IMMEDIATE');

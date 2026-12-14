@@ -16,7 +16,7 @@ try {
   assert.equal(ledger.has(key),false,'absence is not positive evidence');
   ledger.record(key,'2026-10-27T12:00:00.000Z');
   assert.equal(ledger.has(key),true,'accepted ACK is durable');
-  assert.equal(ledger.has(ledger.key('event-1','changed body','webhook\0worker-a\0environment-a')),false,'body change cannot reuse proof');
+  assert.equal(ledger.has(ledger.key('event-1','changed body','webhook\0worker-a\0environment-a')),true,'a reworded resend of the same event reuses its proof (v3 P6: key = event id + destination binding)');
   assert.equal(ledger.has(ledger.key('event-1','stable body','webhook\0worker-b\0environment-a')),false,'worker change cannot reuse proof');
   assert.equal(ledger.has(ledger.key('event-1','stable body','webhook\0worker-a\0environment-b')),false,'environment change cannot reuse proof');
   let sends=0;
@@ -30,8 +30,8 @@ try {
   await t3.send(item,{started:attempt,argv:['threads','send']});
   assert.equal(sends,2,'changed T3 worker binding requires a new transport');
   target={...target,report:{...target.report,summary:'changed summary'}};
-  await t3.send(item,{started:attempt,argv:['threads','send']});
-  assert.equal(sends,3,'changed T3 body requires a new transport');
+  assert.equal((await t3.send(item,{started:attempt,argv:['threads','send']})).reason,'recovered from durable T3 acceptance acknowledgment');
+  assert.equal(sends,2,'a reworded T3 message for the same event and binding is not sent again');
   ledger.close();
   await chmod(file,0o644);
   assert.throws(()=>new AckLedger(file),/mode 0600/,'loose proof ledger fails closed');
