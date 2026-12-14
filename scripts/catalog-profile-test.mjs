@@ -106,10 +106,12 @@ try {
   }
   // Lock every prior definition to the old digest and pin the new additive
   // descriptor independently across the modern OAuth profiles.
-  const withoutRelease=tools=>({...tools,tools:tools.tools.filter(tool=>tool.name!=='release')});
-  const releaseTool=golden.tools.tools.find(tool=>tool.name==='release');
-  for(const snapshot of [stableCatalog,enabledCatalog,batchCatalog]) {
-    assert.deepEqual(snapshot.tools.tools.find(tool=>tool.name==='release'),releaseTool);
+  // checkpoint is a second additive descriptor, pinned to the golden the same way as release.
+  const withoutRelease=tools=>({...tools,tools:tools.tools.filter(tool=>!['release','checkpoint'].includes(tool.name))});
+  for(const name of ['release','checkpoint']) {
+    const additive=golden.tools.tools.find(tool=>tool.name===name);
+    assert.ok(additive,name+' is in the golden');
+    for(const snapshot of [stableCatalog,enabledCatalog,batchCatalog]) assert.deepEqual(snapshot.tools.tools.find(tool=>tool.name===name),additive);
   }
   const catalogHashes=Object.fromEntries(Object.entries({stable:withoutRelease(stableCatalog.tools),questions:withoutRelease(withoutFinishEvidence(enabledCatalog)),batch:withoutRelease(withoutFinishEvidence(batchCatalog))})
     .map(([name,tools])=>[name,createHash('sha256').update(encode(tools)).digest('hex')]));
@@ -127,9 +129,9 @@ try {
     for(const field of ['command_key','expected_revision','epoch']) delete tool.inputSchema.properties[field];
     if(tool.name==='artifact_chunk') delete tool.inputSchema.properties.size;
   }
-  // release is not advertised to protocol jobs, which cannot use it; compare everything else.
+  // release and checkpoint are not advertised to protocol jobs, which cannot use them; compare everything else.
   const enabledWithoutRelease=structuredClone(enabledCatalog);
-  enabledWithoutRelease.tools.tools=enabledWithoutRelease.tools.tools.filter(tool=>tool.name!=='release');
+  enabledWithoutRelease.tools.tools=enabledWithoutRelease.tools.tools.filter(tool=>!['release','checkpoint'].includes(tool.name));
   assert.equal(encode(priorProfile),encode(enabledWithoutRelease),'protocol profile changed an existing definition beyond command fields');
   const hiddenRenew=await stable.mcp('W1','renew_claim',{request_id:'req_hidden_profile',claim_id:'hidden',lease_ms:100});
   assert.match(hiddenRenew.error,/unknown tool/);

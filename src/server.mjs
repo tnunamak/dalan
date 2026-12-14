@@ -121,7 +121,7 @@ import { w1LegacyAdmissionClosed } from './w1-chooser.mjs';
 const admissionConsumer=(sent,version)=>consumerAtAdmission(sent,version,!w1LegacyAdmissionClosed());
 // The names a read says it speaks as (comma separated). A caller's claim counts only against the job's stored consumer.
 const readersOf=value=>typeof value==='string'?value.split(',').filter(isConsumerName):[];
-import { WORKER_QUESTION_GUIDANCE } from './worker-instructions.mjs';
+import { WORKER_QUESTION_GUIDANCE, CHECKPOINT_GUIDANCE } from './worker-instructions.mjs';
 import { acceptsMcpEventStream } from './mcp-sse.mjs';
 import { decodeMcpRequestBody, sdkHttpExchange, writeSdkHttpExchange, workerHttpResult } from './mcp-sdk-http.mjs';
 import { sdkDiscovery } from './mcp-sdk-discovery.mjs';
@@ -868,7 +868,9 @@ const tools = [
   { name:'get',description:'Read assignment, available_checks, cancellation, progress, report and delivery facts.',inputSchema:schema({request_id:string},['request_id']) },
   { name:'ack_message',description:'Acknowledge a lightweight message after reading it; no claim or finish is needed.',inputSchema:schema({message_id:string},['message_id']) },
   { name:'progress',description:'Append progress. Set blocker:true or start note with BLOCKED: or QUESTION: to forward a question to the owner thread. A note over 4096 bytes is cut.',inputSchema:schema({request_id:string,claim_id:string,note:message,blocker:bool},['request_id','claim_id','note']) },
-  ...(catalogProfile==='legacy-v46'||catalogProfile==='protocol-v0'?[]:[{name:'release',description:"Give back a live claim when your run is ending without a result. Requires the exact claim and epoch. Do not use for a provider safety refusal.",inputSchema:schema({request_id:string,claim_id:string,epoch:{type:'integer',minimum:1},note:{type:'string',maxLength:4096}},['request_id','claim_id','epoch'])}]),
+  ...(catalogProfile==='legacy-v46'||catalogProfile==='protocol-v0'?[]:[{name:'release',description:"Give back a live claim when your run is ending without a result. Requires the exact claim and epoch. Save a checkpoint first: the next claim of this job receives it as recovery.checkpoint. Do not use for a provider safety refusal.",inputSchema:schema({request_id:string,claim_id:string,epoch:{type:'integer',minimum:1},note:{type:'string',maxLength:4096}},['request_id','claim_id','epoch'])}]),
+  // v3:392: the explicit checkpoint is offered directly wherever release is, so a worker whose run ends can leave one.
+  ...(catalogProfile==='legacy-v46'||catalogProfile==='protocol-v0'?[]:[checkpointDefinition]),
   ...questionDefinitions,
   { name:'finish',description:'Store a terminal worker report; completion is not owner acceptance. summary is optional: when absent it is the first line of result, and one over 4096 bytes is cut.',inputSchema:schema({request_id:string,claim_id:string,outcome:{type:'string',enum:['completed','blocked','failed']},summary:message,result:{type:'string',maxLength:262144},artifact_ids:{type:'array',items:string,maxItems:8},runs:{type:'array',maxItems:8,items:{type:'object'},description:'Worker run receipts: command, exit_code, optional output_tail and source_pin. Set kind to check for an actual verification command, or source_validation for checkout validation alone.'},session:{type:'object'},run_limit:{type:'string',maxLength:1024}},['request_id','claim_id','outcome','result']) },
   { name:'list_files',description:"List files in this assignment's checked-out repository workspace. Read-only; scoped to the assignment. When truncated is true, pass next_cursor as cursor to get the next page.",inputSchema:schema({request_id:string,claim_id:string,path:string,limit:{type:'integer',minimum:1,maximum:200},cursor:{type:'string',maxLength:1024}},['request_id','claim_id']) },
@@ -962,7 +964,7 @@ const READ={readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorl
 const WRITE=idempotentHint=>({readOnlyHint:false,destructiveHint:false,idempotentHint,openWorldHint:false});
 const toolAnnotations={
   list_pending:READ,get:READ,list_files:READ,read_file:READ,workspace_result:READ,t3_thread_list:READ,t3_thread_read:READ,t3_thread_wait:READ,t3_thread_create:WRITE(false),t3_thread_send:WRITE(false),t3_thread_set:WRITE(true),list_tools:READ,call_tool_read:READ,call_tool_write:WRITE(false),
-  claim:WRITE(true),ack_message:WRITE(true),progress:WRITE(false),release:WRITE(true),ask_question:WRITE(true),consume_answer:WRITE(true),finish:WRITE(true),
+  claim:WRITE(true),ack_message:WRITE(true),progress:WRITE(false),release:WRITE(true),checkpoint:WRITE(true),ask_question:WRITE(true),consume_answer:WRITE(true),finish:WRITE(true),
   apply_patch:WRITE(false),run_check:WRITE(false),artifact_chunk:WRITE(true),renew_claim:WRITE(true),
   notify_owner:{...WRITE(false),openWorldHint:true},
 };
@@ -2217,7 +2219,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         return withAvailableChecks({...claimed,...(recovery?.checkpoint||recovery?.predecessor?{recovery}:{}),lease_ms:store.claimLeaseMs(grant),...runCapFields(grant),...(grant.run_timeout_ms==null?{}:{
           heartbeat_interval_ms:Math.max(1,Math.floor(store.claimLeaseMs(grant)/3)),
           run_deadline_at:new Date(Date.parse(grant.claimed_at)+grant.run_timeout_ms).toISOString()
-        }),lease_expires_at:claimed.lease_expires_at??store.leaseExpiresAt(grant),queued_after_claim:queued,free_lanes,...store.nextQueued(free_lanes,requestId,worker,{reservedId:reserved_request_id??null,generation:hintGeneration(principal)}),guidance:`${claimed.guidance} ${store.claimHint(worker)===null?(batchClaimProfile?claimMoreGuidance:plainClaimGuidance(free_lanes,queued)):hintMoreGuidance(store.claimHint(worker))}`},true,worker,subject,workspaceAllowed);
+        }),lease_expires_at:claimed.lease_expires_at??store.leaseExpiresAt(grant),queued_after_claim:queued,free_lanes,...store.nextQueued(free_lanes,requestId,worker,{reservedId:reserved_request_id??null,generation:hintGeneration(principal)}),guidance:`${claimed.guidance} ${store.claimHint(worker)===null?(batchClaimProfile?claimMoreGuidance:plainClaimGuidance(free_lanes,queued)):hintMoreGuidance(store.claimHint(worker))}${!strictJob&&toolNames.has('checkpoint')?' '+CHECKPOINT_GUIDANCE:''}`},true,worker,subject,workspaceAllowed);
       },{acquisitionId:!batchMode&&!strictJob?a.acquisition_id:null,inspect:()=>claimObservation(a,principal)});
     }
     case 'renew_claim': {

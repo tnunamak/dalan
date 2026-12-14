@@ -2,6 +2,8 @@
 // CS-04 (v3 Continuing subagents amendment): a second worker run resumes still-open work from a named
 // checkpoint with no native conversation. Runs against a real bridge process through the worker tool surface.
 import assert from 'node:assert/strict';
+import { fetchForPublicHost } from '../src/test-support/public-host-fetch.mjs';
+const fetch=fetchForPublicHost('dot-bridge.example.test');
 import { DotBridgeAdapter } from './conformance/adapter-dot-bridge.mjs';
 import { installedWorkerInstructions } from '../src/worker-release-instructions.mjs';
 import { WORKER_INSTRUCTIONS } from '../src/worker-instructions.mjs';
@@ -66,5 +68,37 @@ try {
   // Run B continues under its own epoch.
   assert.ok((await save('W1',second.claim_id,'step-2','Compared; ready to report.')).value);
   assert.equal(adapter.q1('SELECT max(epoch) e FROM work_checkpoints WHERE request_id=?',id).e,second.epoch);
+
+  // The direct tool (v3:392): the same checkpoint is offered in tools/list, and the claim guidance and release text
+  // say to save one before a run ends. A run that saves one and then releases mid-way hands it to the next claim.
+  const listing=await fetch(`http://127.0.0.1:${adapter.port}/${adapter.secret}/mcp`,{method:'POST',
+    headers:{'content-type':'application/json',authorization:`Bearer ${adapter.token('W1')}`},
+    body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/list',params:{}}),signal:AbortSignal.timeout(5000)});
+  const direct=(await listing.json()).result.tools;
+  assert.ok(direct.some(item=>item.name==='checkpoint'),'checkpoint is in the direct worker tool list');
+  assert.match(direct.find(item=>item.name==='release').description,/Save a checkpoint first: the next claim of this job receives it as recovery\.checkpoint/);
+  const releasedId=adapter.requestId('checkpoint_released_run');
+  assert.ok((await adapter.admin('POST','/submit',{assignment:{schema_version:1,request_id:releasedId,brief:'Continue after a release',inputs:[],expected_output:'one answer',execution_scope:'read-only'},delivery:'none',owner_token:adapter.ownerToken('checkpoint_released_run')})).value);
+  const runA=(await adapter.mcp('W1','claim',{request_id:releasedId,claimant:'run-a'})).value;
+  assert.ok(runA?.claim_id,JSON.stringify(runA));
+  assert.match(runA.guidance,/Save a checkpoint after each substantive step and before your run ends; the next claim of this job receives the latest one as recovery\.checkpoint\./);
+  const direct1=await adapter.mcp('W1','checkpoint',{request_id:releasedId,claim_id:runA.claim_id,key:'half-way',summary:'Drafted sections 1-2; next write section 3.'});
+  assert.equal(direct1.value?.recorded,true,JSON.stringify(direct1));
+  assert.equal(direct1.value.checkpoint.epoch,runA.epoch);
+  // The run's own time cap ends it mid-way: it releases without a result.
+  const gaveBack=await adapter.mcp('W1','release',{request_id:releasedId,claim_id:runA.claim_id,epoch:runA.epoch,note:'Run ending at its cap.'});
+  assert.equal(gaveBack.value?.released,true,JSON.stringify(gaveBack));
+  const runB=(await adapter.mcp('W1','claim',{request_id:releasedId,claimant:'run-b'})).value;
+  assert.ok(runB?.claim_id&&runB.claim_id!==runA.claim_id&&runB.epoch>runA.epoch,JSON.stringify(runB));
+  assert.equal(runB.recovery?.checkpoint?.summary,'Drafted sections 1-2; next write section 3.');
+  assert.equal(runB.recovery.checkpoint.epoch,runA.epoch);
+  assert.equal(runB.recovery.claim_epoch,runB.epoch,'the recovery view belongs to the new grant');
+  assert.equal(runB.recovery.runtime_state,'not_resumed');
+  // No epoch-1 authority survives the release: run A can neither checkpoint, report progress nor finish.
+  assert.ok((await adapter.mcp('W1','checkpoint',{request_id:releasedId,claim_id:runA.claim_id,key:'late',summary:'Late write from run A.'})).error);
+  assert.ok((await adapter.mcp('W1','progress',{request_id:releasedId,claim_id:runA.claim_id,note:'late note'})).error);
+  assert.ok((await adapter.mcp('W1','finish',{request_id:releasedId,claim_id:runA.claim_id,outcome:'completed',summary:'late',result:'late'})).error);
+  assert.equal(adapter.q1('SELECT count(*) n FROM work_checkpoints WHERE request_id=?',releasedId).n,1);
+  assert.ok((await adapter.mcp('W1','finish',{request_id:releasedId,claim_id:runB.claim_id,outcome:'completed',summary:'done',result:'done'})).value);
   console.log('checkpoint-second-run-test passed');
 } finally { await adapter.close(); }
