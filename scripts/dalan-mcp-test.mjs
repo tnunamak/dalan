@@ -783,7 +783,22 @@ try {
   assert.notEqual(notFinished.isError, true);
   assert.notEqual(textOf(notFinished).status, 'finished');
 
-  const { claim_id } = await workerCall('claim', { request_id: requestId, claimant: 'acme-agent' });
+  // Claims follow one fair queue order. A claim of a job that is not next is refused as allocation_order;
+  // the owner settles the fixture jobs queued ahead of it, as a real owner would, until the queue serves it.
+  const claimAsNext = async id => {
+    for (let round = 0; round < 32; round++) {
+      try { return await workerCall('claim', { request_id: id, claimant: 'acme-agent' }); }
+      catch (error) {
+        assert.match(error.message, /allocation_order/, 'only the fair order refuses this claim');
+        const ahead = (await workerCall('list_pending', {})).assignments.map(item => item.request_id);
+        assert.ok(ahead.includes(id), `${id} stays queued after the refusal`);
+        assert.notEqual(ahead[0], id, 'a refused job is not first in list_pending');
+        assert.notEqual((await call('dalan_cancel', { request_id: ahead[0] })).isError, true);
+      }
+    }
+    throw new Error(`the queue never served ${id}`);
+  };
+  const { claim_id } = await claimAsNext(requestId);
   // Messaging reaches only this disposable bridge and its fixture worker.
   const noteText = 'é'.repeat(2048);
   const note = await call('dalan_note', { request_id: requestId, text: noteText });
@@ -887,7 +902,7 @@ try {
   assert.equal((await modernRpc('tasks/cancel', { taskId: forged })).error?.code, -32602);
   assert.equal((await modernRpc('tasks/get', { taskId: handle })).result.status, 'working');
 
-  const { claim_id: delegatedClaim } = await workerCall('claim', { request_id: delegatedId, claimant: 'acme-agent' });
+  const { claim_id: delegatedClaim } = await claimAsNext(delegatedId);
   await workerCall('ask_question', { request_id: delegatedId, claim_id: delegatedClaim, question_id: 'task.question', text: 'Which phrase goes in the task report?' });
   const input = (await modernRpc('tasks/get', { taskId: handle })).result;
   assert.equal(input.status, 'input_required');
@@ -927,7 +942,7 @@ try {
   const stopping = await modernRpc('tools/call', { ...delegated, arguments: { ...delegated.arguments, assignment: { ...assignment, request_id: stoppingId } } });
   const stoppingHandle = { taskId: stopping.result.taskId };
   // A human-only decision never becomes a form that grants permission through this route.
-  const { claim_id: stoppingClaim } = await workerCall('claim', { request_id: stoppingId, claimant: 'acme-agent' });
+  const { claim_id: stoppingClaim } = await claimAsNext(stoppingId);
   await workerCall('ask_question', { request_id: stoppingId, claim_id: stoppingClaim, question_id: 'human.question', text: 'Approve this decision?', purpose: 'human_decision' });
   assert.equal((await modernRpc('tasks/get', stoppingHandle)).result.inputRequests, undefined);
   assertAck(await modernRpc('tasks/update', { ...stoppingHandle, inputResponses: { 'human.question': { action: 'accept', content: { answer: 'yes' } } } }));
@@ -1030,7 +1045,7 @@ try {
   // The original owner can recover exact bytes; a worker read remains redacted.
   const bigId = `req_${randomUUID()}`;
   await call('dalan_submit', { assignment: { ...assignment, request_id: bigId }, execution: 'none' });
-  const bigClaim = await workerCall('claim', { request_id: bigId, claimant: 'acme-agent' });
+  const bigClaim = await claimAsNext(bigId);
   const secretLine = `token ${'ghp_'}${'a1B2c3D4e5F6g7H8i9J0k1L2'}`;
   const exactReport=`${secretLine}\n${'x'.repeat(60_000)}`;
   await workerCall('finish', { request_id: bigId, claim_id: bigClaim.claim_id, outcome: 'completed', summary: 'big', result: exactReport });

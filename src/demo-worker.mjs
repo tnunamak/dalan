@@ -121,12 +121,23 @@ export async function openSession(mcpUrl, token, { signal } = {}) {
   };
 }
 
+// Claims a job the way a worker must under the fair queue order: the claim succeeds only when the
+// queue serves this job next. The demo never works a different job, so a refusal names the cause.
+export async function claimQueued(call, requestId, claimant) {
+  const pending = await call('list_pending', {});
+  if (!pending.assignments.some(a => a.request_id === requestId)) throw new Error(`job ${requestId} is not pending`);
+  try {
+    return await call('claim', { request_id: requestId, claimant });
+  } catch (error) {
+    if (!/allocation_order/.test(error.message)) throw error;
+    throw new Error(`job ${requestId} is queued behind other work for this worker; the queue serves the first job list_pending lists, so finish or cancel that work and try again`);
+  }
+}
+
 // The job lifecycle a worker follows: initialize, list, claim, report progress, finish.
 export async function workJob(mcpUrl, token, requestId, { claimant = 'dalan-demo', report, signal }) {
   const call = await openSession(mcpUrl, token, { signal });
-  const pending = await call('list_pending', {});
-  if (!pending.assignments.some(a => a.request_id === requestId)) throw new Error(`job ${requestId} is not pending`);
-  const { claim_id } = await call('claim', { request_id: requestId, claimant });
+  const { claim_id } = await claimQueued(call, requestId, claimant);
   await call('progress', { request_id: requestId, claim_id, note: 'writing the report' });
   return call('finish', { request_id: requestId, claim_id, outcome: 'completed', summary: report, result: report });
 }
@@ -134,9 +145,7 @@ export async function workJob(mcpUrl, token, requestId, { claimant = 'dalan-demo
 // A repository job: the same lifecycle, plus the workspace tools. The report names the README title and the pinned revision.
 export async function workRepositoryJob(mcpUrl, token, requestId, { claimant = 'dalan-demo', sha, signal } = {}) {
   const call = await openSession(mcpUrl, token, { signal });
-  const pending = await call('list_pending', {});
-  if (!pending.assignments.some(a => a.request_id === requestId)) throw new Error(`job ${requestId} is not pending`);
-  const { claim_id } = await call('claim', { request_id: requestId, claimant });
+  const { claim_id } = await claimQueued(call, requestId, claimant);
   const files = await call('list_files', { request_id: requestId, claim_id });
   if (!JSON.stringify(files).includes('README.md')) throw new Error('the workspace does not list README.md');
   const file = await call('read_file', { request_id: requestId, claim_id, path: 'README.md' });
