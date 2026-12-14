@@ -10,7 +10,7 @@ import { execFile } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { Store, SUPPORTED_SCHEMA_VERSION } from '../src/store.mjs';
 import { adminSocketPath, ensureAdminSocketDir } from '../src/admin-socket.mjs';
-import { restoreDatabase } from '../src/db-backup.mjs';
+import { backupDatabase, listCopies, restoreDatabase } from '../src/db-backup.mjs';
 
 const repo = path.resolve(import.meta.dirname, '..');
 const scratch = process.env.TMPDIR ?? path.join(process.env.HOME, '.tmp');
@@ -327,4 +327,25 @@ test('the refusal without any copy still names the way back', () => {
   addJobs(db, ['x']);
   setVersion(db, SUPPORTED_SCHEMA_VERSION + 1);
   assert.throws(() => openStore(db), /Fix: .*dalan restore --list.*install the Dalan version that upgraded this database, or a newer one/s);
+});
+
+test('restore --archive never deletes a file that is already at OUT, and archives are not offered as restorable', async () => {
+  const { home, data, db } = makeHome();
+  addJobs(db, ['a']);
+  const copy = JSON.parse((await cli(home, 'backup', '--json')).stdout).path;
+  const elsewhere = fs.mkdtempSync(path.join(scratch, 'archive-'));
+  const out = path.join(elsewhere, 'precious.db');
+  fs.writeFileSync(out, 'owner data that must survive');
+  const refused = await cli(home, 'restore', copy, '--archive', out);
+  assert.notEqual(refused.status, 0);
+  assert.match(refused.stderr, /restore_archive_exists.*nothing was changed/s);
+  assert.equal(fs.readFileSync(out, 'utf8'), 'owner data that must survive');
+  // An archive is listed as not restorable, is never recommended by the schema refusal, and is not backed up.
+  const archive = path.join(elsewhere, 'old.db');
+  assert.equal((await cli(home, 'restore', copy, '--archive', archive)).status, 0);
+  const listed = listCopies(db, SUPPORTED_SCHEMA_VERSION, { extraDirs: [elsewhere] }).find(entry => entry.path === archive);
+  assert.equal(listed.openable, false);
+  assert.match(listed.problem, /read-only archive, not restorable/);
+  assert.throws(() => backupDatabase(archive, { out: path.join(elsewhere, 'b.bak') }), error => error.code === 'archive_not_writable');
+  assert.ok(!fs.existsSync(path.join(elsewhere, 'b.bak')));
 });

@@ -45,6 +45,10 @@ export function backupDatabase(dbFile, { out, now = Date.now(), witnessRoot, con
   if (fs.existsSync(dest)) throw fail('backup_exists', `${dest} already exists; choose another --out so an earlier backup is not overwritten`);
   if (!fs.statSync(path.dirname(dest), { throwIfNoEntry: false })?.isDirectory()) throw fail('backup_failed', `the folder ${path.dirname(dest)} does not exist; create it first`);
   const source = new DatabaseSync(dbFile);
+  // A read-only archive is not a database to back up: its copy would carry no history a restore could trust, and a checkpoint of it would mislead.
+  let archived = false;
+  try { archived = isArchive(source); } catch { /* an unreadable file fails below, in VACUUM */ }
+  if (archived) { source.close(); throw archiveRefusal(); }
   try {
     source.exec('PRAGMA busy_timeout=30000');
     // SQLite accepts an empty target file, so the copy never exists with wider permissions than 0600.
@@ -88,8 +92,8 @@ export function listCopies(dbFile, supported, { extraDirs = [] } = {}) {
       const at = match ? isoOfStamp(match[pre ? 2 : 1]) : stat.mtime.toISOString().replace(/\.\d+Z$/, 'Z');
       entries.push({ path: file, kind: pre ? 'pre-upgrade' : 'backup', at, seq: Number(match?.[pre ? 3 : 2] ?? 0),
         size: stat.size, schema: info.error ? null : info.schema, ...(info.encrypted ? { encrypted: true } : {}),
-        openable: readable && info.schema <= supported,
-        ...(!readable ? { problem: 'not a readable Dalan database' } : info.schema > supported ? { problem: `schema ${info.schema} is newer than this Dalan supports (${supported})` } : {}) });
+        openable: readable && !info.archive && info.schema <= supported,
+        ...(!readable ? { problem: 'not a readable Dalan database' } : info.archive ? { problem: 'read-only archive, not restorable' } : info.schema > supported ? { problem: `schema ${info.schema} is newer than this Dalan supports (${supported})` } : {}) });
     }
   }
   return entries.sort((a, b) => b.at.localeCompare(a.at) || b.seq - a.seq || b.path.localeCompare(a.path)).map(({ seq, ...rest }) => rest);
@@ -223,14 +227,17 @@ export function restoreDatabase(dbFile, source, { supported, apply = false, arch
 function archiveCopy(stage, backup, out, dir, now) {
   if (out === dir || out.startsWith(`${dir}${path.sep}`)) throw fail('restore_archive_inside_home', `${out} is inside the bridge data folder ${dir}; choose a folder outside the home. Nothing was written.`);
   if (!fs.statSync(path.dirname(out), { throwIfNoEntry: false })?.isDirectory()) throw fail('restore_archive_failed', `the folder ${path.dirname(out)} does not exist; create it first`);
+  if (fs.existsSync(out) || fs.lstatSync(out, { throwIfNoEntry: false })) throw fail('restore_archive_exists', `restore_archive_exists: ${out} already exists, so nothing was changed. Choose a file name that does not exist yet.`);
+  let created = false;
   try {
     fs.copyFileSync(stage.staged, out, fs.constants.COPYFILE_EXCL);
+    created = true;
     fs.chmodSync(out, 0o600);
     const db = new DatabaseSync(out);
     try { markArchive(db, { now }); } finally { db.close(); }
     fs.chmodSync(out, 0o400);
   } catch (error) {
-    try { fs.chmodSync(out, 0o600); fs.unlinkSync(out); } catch { /* nothing was written */ }
+    if (created) try { fs.chmodSync(out, 0o600); fs.unlinkSync(out); } catch { /* nothing was written */ }
     throw fail('restore_archive_failed', `could not write ${out}: ${error.message}; nothing was changed`);
   }
   return { backup, current: null, jobs_not_in_backup: null, applied: false, archived: out };
