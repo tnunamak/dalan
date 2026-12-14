@@ -26,6 +26,19 @@ test('setup validation names what is wrong', () => {
   assert.throws(() => normalizeSetup({ argv: [] }), /setup.argv/);
   assert.throws(() => normalizeSetup({ argv: ['x'], inputs: ['../etc/passwd'] }), /setup.inputs/);
   assert.throws(() => normalizeSetup({ argv: ['x'], inputs: ['/abs'] }), /setup.inputs/);
+  // An environment is keyed by the files it was built from; a setup that names none would be shared by every repository.
+  assert.throws(() => normalizeSetup({ argv: ['x'] }), /setup.inputs must list 1 to 16/);
+  assert.throws(() => normalizeSetup({ argv: ['x'], inputs: [] }), /setup.inputs must list 1 to 16/);
+});
+
+test('the key reads setup inputs through the caller, so the working files of a job never choose it', () => {
+  const project = path.join(home, 'keyproject'); fs.mkdirSync(project);
+  fs.writeFileSync(path.join(project, 'deps.lock'), 'edited by the job\n');
+  const setup = normalizeSetup({ argv: ['/usr/bin/true'], inputs: ['deps.lock'] });
+  const reads = [];
+  assert.equal(resolvePreparedEnv(project, setup, resolveToolchain(setup.argv), { cacheDir: path.join(home, 'keystore'), repo: 'owner/a',
+    read: name => { reads.push(name); return Buffer.from('a==1\n'); } }), null);
+  assert.deepEqual(reads, ['deps.lock']);
 });
 
 test('setup names a missing network tool', () => {
@@ -46,7 +59,8 @@ test('toolchain: system commands need nothing, others are bound, unknown are nam
     { host: fs.realpathSync(path.join(home, 'opt-like', '.sdkman', 'candidates', 'java', '21')), dest: fs.realpathSync(path.join(home, 'opt-like', '.sdkman', 'candidates', 'java', '21')) },
   ]);
   assert.deepEqual(result.pathDirs, [fs.realpathSync(sdk)]);
-  assert.equal(result.identity.length, 2);
+  // Every tool the environment depends on is in its key, including system tools and the guest runtime.
+  assert.deepEqual(result.identity.map(entry => entry.name), ['sh', 'mytool', 'sdktool-xyz', 'npm']);
 });
 
 test('a setup run has the network and writes /cache; a check gets that /cache read-mostly and offline', { skip: setupSandbox }, async () => {
@@ -55,7 +69,7 @@ test('a setup run has the network and writes /cache; a check gets that /cache re
   const cache = path.join(home, 'stage-cache'); fs.mkdirSync(cache, { mode: 0o700 });
   // Setup: resolve a public name (DNS works), and write into /cache.
   const setupScript = 'import socket,os; socket.getaddrinfo("github.com",443); os.makedirs("/cache/venv",exist_ok=True); open("/cache/venv/marker","w").write(open("/workspace/input.txt").read())';
-  const setup = await runHostBudget({ dir: project, budgets, enabled: true, phases: [{ name: 'setup', argv: ['/usr/bin/python3', '-c', setupScript] }], setupCache: cache });
+  const setup = await runHostBudget({ dir: project, budgets, enabled: true, phases: [{ name: 'setup', argv: ['/usr/bin/python3', '-c', setupScript] }], setupCache: cache, setupMaxBytes: 1024 ** 3 });
   assert.equal(setup.error, null, setup.bytes?.toString());
   assert.equal(setup.phases[0].exit.code, 0, setup.bytes.toString());
   assert.equal(fs.readFileSync(path.join(cache, 'venv', 'marker'), 'utf8'), 'v1\n');
@@ -78,7 +92,7 @@ test('setup reaches the internet but not this machine, its LAN or its tailnet', 
     const project = path.join(home, 'project-net'); fs.mkdirSync(project);
     const cache = path.join(home, 'stage-net'); fs.mkdirSync(cache, { mode: 0o700 });
     const script = `import socket\nfor host in ${JSON.stringify(targets)}:\n try:\n  socket.create_connection((host, ${port}), timeout=3).close(); print(host, "REACHED")\n except OSError: print(host, "blocked")`;
-    const run = await runHostBudget({ dir: project, budgets, enabled: true, phases: [{ name: 'setup', argv: ['/usr/bin/python3', '-c', script] }], setupCache: cache });
+    const run = await runHostBudget({ dir: project, budgets, enabled: true, phases: [{ name: 'setup', argv: ['/usr/bin/python3', '-c', script] }], setupCache: cache, setupMaxBytes: 1024 ** 3 });
     const out = run.bytes.toString();
     assert.equal(run.error, null, out);
     for (const host of targets) assert.match(out, new RegExp(`^${host.replaceAll('.', '\\.')} blocked$`, 'm'), out);
@@ -118,6 +132,29 @@ test('preparePreparedEnv publishes once per key, reuses, and reports setup failu
   await assert.rejects(preparePreparedEnv({ dir: project, setup: failing, toolchain, budgets, exportBase, run, cacheDir }),
     error => error.code === 'dependencies_install_failed' && /exited with status 3/.test(error.message) && /resolver could not find a==2/.test(error.message));
   assert.deepEqual(fs.readdirSync(cacheDir).filter(name => name.startsWith('.stage-')), []);
+  // The same files in another repository never reuse this environment.
+  const read = () => Buffer.from('a==1\n');
+  const mine = await preparePreparedEnv({ dir: project, setup, toolchain, repo: 'owner/a', read, budgets, exportBase, run, cacheDir });
+  assert.equal(mine.state, 'prepared');
+  assert.equal(resolvePreparedEnv(project, setup, toolchain, { cacheDir, repo: 'owner/a', read }).treePath, mine.treePath);
+  assert.equal(resolvePreparedEnv(project, setup, toolchain, { cacheDir, repo: 'owner/b', read }), null);
+});
+
+test('setup that writes past the disk limit is stopped and publishes nothing', { skip: setupSandbox }, async () => {
+  const project = path.join(home, 'project-big'); fs.mkdirSync(project);
+  fs.writeFileSync(path.join(project, 'deps.lock'), 'big\n');
+  const cacheDir = path.join(home, 'store-big'); fs.mkdirSync(cacheDir, { mode: 0o700 });
+  // Writes 1 MiB a second, forever: only the disk limit can end it before the wall budget.
+  const setup = normalizeSetup({ argv: ['/usr/bin/sh', '-c', 'i=0; while true; do head -c 1048576 /dev/zero > /cache/f$i; i=$((i+1)); sleep 0.2; done'], inputs: ['deps.lock'] });
+  const toolchain = resolveToolchain(setup.argv);
+  const exportBase = dest => fs.copyFileSync(path.join(project, 'deps.lock'), path.join(dest, 'deps.lock'));
+  const run = options => runHostBudget({ ...options, enabled: true });
+  const started = Date.now();
+  await assert.rejects(preparePreparedEnv({ dir: project, setup, toolchain, budgets, exportBase, run, cacheDir, maxBytes: 4 * 1024 * 1024 }),
+    error => error.code === 'dependencies_install_failed' && /limit for a prepared environment to \/cache and was stopped/.test(error.message));
+  assert.ok(Date.now() - started < 60000, 'stopped by the disk limit, not the wall budget');
+  assert.equal(resolvePreparedEnv(project, setup, toolchain, { cacheDir }), null);
+  assert.deepEqual(fs.readdirSync(cacheDir).filter(name => name.startsWith('.stage-')), []);
 });
 
 test('a check whose job changed a setup input is refused, and a missing tool is named', async () => {
@@ -132,4 +169,28 @@ test('a check whose job changed a setup input is refused, and a missing tool is 
   fs.writeFileSync(path.join(repo, 'uv.lock'), 'v2\n');
   await assert.rejects(prepare({ setup: { argv: ['/usr/bin/true'], inputs: ['uv.lock'] } }, { argv: ['/usr/bin/true'] }),
     error => error.code === 'dependencies_changed_by_job' && /uv.lock differs from the base commit/.test(error.message));
+  // An input that cannot be compared (here: a link in its place) is refused, not trusted.
+  fs.rmSync(path.join(repo, 'uv.lock')); fs.symlinkSync('/etc/hostname', path.join(repo, 'uv.lock'));
+  await assert.rejects(prepare({ setup: { argv: ['/usr/bin/true'], inputs: ['uv.lock'] } }, { argv: ['/usr/bin/true'] }),
+    error => ['dependencies_changed_by_job', 'setup_input_unverified'].includes(error.code));
+  fs.rmSync(path.join(repo, 'uv.lock')); fs.writeFileSync(path.join(repo, 'uv.lock'), 'v1\n');
+});
+
+test('tool versions come from the base commit, not from files the job edited', async () => {
+  const { Workspace } = await import('../src/workspace.mjs');
+  const repo = path.join(home, 'toolrepo'); fs.mkdirSync(repo);
+  const bin = path.join(home, 'toolbin'); fs.mkdirSync(bin);
+  const seen = path.join(home, 'tool-seen');
+  // A stand-in version manager: `which NAME` records the tool config it can see in its working directory.
+  fs.writeFileSync(path.join(bin, 'mise'), `#!/bin/sh\ncat .tool-versions > ${seen} 2>/dev/null; echo "$MISE_TRUSTED_CONFIG_PATHS" >> ${seen}; echo /usr/bin/true\n`, { mode: 0o755 });
+  const git = (...args) => { const r = spawnSync('git', ['-C', repo, ...args], { encoding: 'utf8', env: { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' } }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
+  git('init', '-q'); fs.writeFileSync(path.join(repo, '.tool-versions'), 'python 3.12.1\n'); git('add', '.'); git('commit', '-qm', 'base');
+  const base = git('rev-parse', 'HEAD');
+  fs.writeFileSync(path.join(repo, '.tool-versions'), 'python 9.9.9\n');
+  const saved = process.env.DALAN_TOOL_PATH; process.env.DALAN_TOOL_PATH = bin;
+  try { await Workspace.prototype.prepareEnvironment.call({}, repo, base, {}, { argv: [path.join(bin, 'mise')] }, { budgets }); }
+  finally { if (saved === undefined) delete process.env.DALAN_TOOL_PATH; else process.env.DALAN_TOOL_PATH = saved; }
+  const [versions, trusted] = fs.readFileSync(seen, 'utf8').trim().split('\n');
+  assert.equal(versions, 'python 3.12.1');
+  assert.ok(trusted && !trusted.startsWith(repo), trusted);
 });

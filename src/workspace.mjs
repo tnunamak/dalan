@@ -3,6 +3,7 @@ import { readEnv } from './env.mjs';
 import {gitEnv} from './git-env.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 import zlib from 'node:zlib';
 import { spawnSync, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
@@ -137,6 +138,26 @@ function dependencyAttributes(dir,file,baseSha) {
     values[key]=fields[i*3+2];
   }
   return values;
+}
+// The bytes of a file at the base commit, or null. cat-file blob runs no filter drivers.
+function baseBlob(dir,baseSha,name) {
+  const run=spawnSync('git',['-C',dir,'cat-file','blob',`${baseSha}:${relative(name)}`],{env:gitEnv(),maxBuffer:64*1024*1024,timeout:10000});
+  return run.status===0?run.stdout:null;
+}
+// Version managers (mise, rustup) read tool config from the directory they run in, and mise can run code from a trusted config.
+// Resolve in a private directory that holds only the base commit's tool config files, so a job's edits cannot pick or run the tool.
+const TOOL_CONFIG_FILES=['.tool-versions','mise.toml','.mise.toml','.config/mise.toml','mise.local.toml','rust-toolchain','rust-toolchain.toml','.python-version','.node-version','.nvmrc','.go-version','.java-version','.ruby-version'];
+function resolveBaseToolchain(dir,baseSha,commands) {
+  const scratch=fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()),'dalan-toolcfg-'));
+  try {
+    for(const name of TOOL_CONFIG_FILES) {
+      const bytes=baseBlob(dir,baseSha,name);
+      if(!bytes) continue;
+      fs.mkdirSync(path.dirname(path.join(scratch,name)),{recursive:true,mode:0o700});
+      fs.writeFileSync(path.join(scratch,name),bytes,{mode:0o600});
+    }
+    return resolveToolchain(commands,{cwd:scratch,env:{...process.env,MISE_TRUSTED_CONFIG_PATHS:scratch}});
+  } finally { fs.rmSync(scratch,{recursive:true,force:true}); }
 }
 const gitCrlfToLf=bytes=>Buffer.from(bytes.toString('latin1').replace(/\r\n/g,'\n'),'latin1');
 const missingDependencyEntry=error=>['ENOENT','ENOTDIR','EISDIR','ELOOP'].includes(error.code);
@@ -1562,7 +1583,7 @@ export class Workspace {
       try {
         const state=await this.prepareDependencies(dir,input.base_sha,{repo:input.github_repo,checkRunId});
         // The owner's setup command (Design 1 of docs/design/any-client-any-repo.md) and the toolchains outside /usr.
-        environment=await this.prepareEnvironment(dir,input.base_sha,ownerAuthorization.spec,spec,{budgets:jobBudget,maskPaths:masked.paths,
+        environment=await this.prepareEnvironment(dir,input.base_sha,ownerAuthorization.spec,spec,{repo:input.github_repo,budgets:jobBudget,maskPaths:masked.paths,
           cancelled:()=>{try{assertCurrentAuthority();return false;}catch{return true;}}});
         const combined=environment.state!=='none'?environment.state:state;
         if(finishFacts&&combined!=='none') finishFacts.preparation={state:combined,duration_ms:Math.max(0,Date.now()-preparationStarted)};
@@ -1911,21 +1932,25 @@ export class Workspace {
   // A check's commands may live outside /usr (uv, cargo, a JDK): resolve them on the bridge and bind them read-only. When the owner's
   // check declares setup, the environment it builds from the base commit is prepared once per key and mounted at /cache.
   // A job that changed a setup input is refused: the environment would not match the files the check runs on.
-  async prepareEnvironment(dir,baseSha,ownerSpec,spec,{budgets,maskPaths=[],cancelled}={}) {
+  async prepareEnvironment(dir,baseSha,ownerSpec,spec,{repo=null,budgets,maskPaths=[],cancelled}={}) {
     const setup=normalizeSetup(ownerSpec?.setup);
-    const toolchain=resolveToolchain([...(setup?[setup.argv[0]]:[]),...(spec.install_argv?[spec.install_argv[0]]:[]),spec.argv[0]],{cwd:dir});
+    const toolchain=resolveBaseToolchain(dir,baseSha,[...(setup?[setup.argv[0]]:[]),...(spec.install_argv?[spec.install_argv[0]]:[]),spec.argv[0]]);
     if(toolchain.missing.length) throw toolchainMissingError(toolchain.missing);
     const bound=toolchain.binds.length||toolchain.pathDirs.length?{binds:toolchain.binds,pathDirs:toolchain.pathDirs}:null;
     if(!setup) return {state:'none',toolchain:bound,preparedEnv:null};
-    for(const file of setup.inputs) if(comparePinnedDependencyInput(dir,baseSha,file,{optional:true})==='changed') {
-      const code='dependencies_changed_by_job';
-      throw Object.assign(new Error(`${code}: ${file} differs from the base commit; this check's environment is prepared from the base commit's ${setup.inputs.join(', ')}`),{code});
+    for(const file of setup.inputs) {
+      const compared=comparePinnedDependencyInput(dir,baseSha,file,{optional:true});
+      if(compared==='unchanged') continue;
+      const code=compared==='changed'?'dependencies_changed_by_job':'setup_input_unverified';
+      throw Object.assign(new Error(compared==='changed'
+        ?`${code}: ${file} differs from the base commit; this check's environment is prepared from the base commit's ${setup.inputs.join(', ')}`
+        :`${code}: could not confirm that ${file} matches the base commit; restore it to the base commit's bytes and run the check again`),{code});
     }
     const exportBase=destination=>{
       const run=spawnSync('/bin/sh',['-c','git -C "$1" archive --format=tar "$2" | tar -x -C "$3"','sh',dir,baseSha,destination],{env:gitEnv(),stdio:['ignore','ignore','pipe'],timeout:300000});
       if(run.status!==0) throw Object.assign(new Error(`dependencies_install_failed: could not copy the base commit for setup (${String(run.stderr??'').trim().slice(0,300)||run.error?.message||'exit '+run.status})`),{code:'dependencies_install_failed'});
     };
-    const prepared=await preparePreparedEnv({dir,setup,toolchain,budgets,exportBase,run:runHostBudget,cancelled,
+    const prepared=await preparePreparedEnv({dir,setup,toolchain,repo,read:name=>baseBlob(dir,baseSha,name),budgets,exportBase,run:runHostBudget,cancelled,
       maskPaths:source=>maskPaths.filter(name=>{try{fs.lstatSync(path.join(source,name));return true;}catch{return false;}})});
     return {state:prepared.state,toolchain:bound,preparedEnv:{treePath:prepared.treePath}};
   }

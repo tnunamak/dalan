@@ -181,8 +181,10 @@ if sys.argv[1] != '--inside':
     # public names still fail at once because there is no resolver and no route.
     # Setup also needs DNS and the system CA certificates; nothing else of /etc.
     if setup_cache:
-        for name in ('/etc/ssl', '/etc/ca-certificates', '/etc/pki', '/etc/crypto-policies'):
-            if os.path.isdir(name):
+        # Only the CA bundles and TLS settings, never private keys (/etc/ssl/private, /etc/pki/tls/private).
+        for name in ('/etc/ssl/certs', '/etc/ssl/openssl.cnf', '/usr/share/ca-certificates', '/etc/ca-certificates',
+                     '/etc/pki/tls/certs', '/etc/pki/tls/openssl.cnf', '/etc/pki/ca-trust/extracted', '/etc/crypto-policies'):
+            if os.path.exists(name):
                 command += ['--ro-bind', name, name]
     hosts_lookup = b'hosts: files dns\n' if setup_cache else b'hosts: files\n'
     name_files = [('/etc/hosts', b'127.0.0.1 localhost\n::1 localhost\n'), ('/etc/nsswitch.conf', hosts_lookup)]
@@ -257,6 +259,36 @@ if sys.argv[1] != '--inside':
 
     producer = threading.Thread(target=produce, daemon=True)
     producer.start()
+    if setup_cache:
+        # Setup writes to the host disk, not a tmpfs: stop it once it writes more than the prepared-environment limit.
+        limit = config['setupMaxBytes']
+
+        def tree_bytes(root):
+            total, pending = 0, [root]
+            while pending:
+                try:
+                    entries = list(os.scandir(pending.pop()))
+                except OSError:
+                    continue
+                for entry in entries:
+                    try:
+                        info = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    total += info.st_blocks * 512
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(entry.path)
+            return total
+
+        def watch_disk():
+            while child.poll() is None:
+                if tree_bytes(setup_cache) > limit:
+                    send({'event': 'result', 'result': {'error': 'budget exceeded: setup disk'}})
+                    # Leaving the unit's main process stops the unit; systemd kills the whole control group.
+                    os._exit(125)
+                time.sleep(1)
+
+        threading.Thread(target=watch_disk, daemon=True).start()
     code = child.wait()
     if code == 0:
         producer.join()

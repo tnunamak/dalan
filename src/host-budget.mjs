@@ -124,12 +124,13 @@ export async function runHostBudget(options) {
   } catch(error) { if(spawned) error.hostInvoked=true;throw error; }
 }
 
-async function runHostBudgetAttempt({ dir, budgets, phases, firstPartyBuild, maskPaths = [], sourceExemptions = [], executionInputSha256 = null, checkRunId, receiptDir, setupCache = null, preparedEnv = null, toolchain = null, cancelled = () => false, onStarted, onOutputStarted, enabled = readEnv('DALAN_HOST_CHECKS') === '1', now = () => performance.now() }, onSpawned) {
+async function runHostBudgetAttempt({ dir, budgets, phases, firstPartyBuild, maskPaths = [], sourceExemptions = [], executionInputSha256 = null, checkRunId, receiptDir, setupCache = null, setupMaxBytes = null, preparedEnv = null, toolchain = null, cancelled = () => false, onStarted, onOutputStarted, enabled = readEnv('DALAN_HOST_CHECKS') === '1', now = () => performance.now() }, onSpawned) {
   if (!enabled) throw new Error('host_execution_disabled: set DALAN_HOST_CHECKS=1 to opt in');
   if (process.platform !== 'linux') throw new Error(`host budget backend unavailable on ${process.platform}`);
   budgets = parseHostBudget(budgets);
   // A setup run (prepared-env.mjs) is its own single phase, on the base commit, with the network on and /cache on the owner's disk.
-  if (setupCache !== null && (typeof setupCache !== 'string' || !path.isAbsolute(setupCache) || preparedEnv || firstPartyBuild !== undefined || executionInputSha256 !== null || sourceExemptions.length))
+  if (setupCache !== null && (typeof setupCache !== 'string' || !path.isAbsolute(setupCache) || preparedEnv || firstPartyBuild !== undefined || executionInputSha256 !== null || sourceExemptions.length ||
+      !(Number.isSafeInteger(setupMaxBytes) && setupMaxBytes > 0)))
     throw new Error('invalid host setup run');
   const validOrder = Array.isArray(phases) && (
     (setupCache !== null && phases.length === 1 && phases[0]?.name === 'setup') ||
@@ -182,7 +183,7 @@ async function runHostBudgetAttempt({ dir, budgets, phases, firstPartyBuild, mas
       ...tools.binds.map(bind=>bind.host),...(preparedEnv?[preparedEnv.treePath]:[])]);
   }
   const config = { dir: workingDir, budgets, phases, maskPaths, sourceExemptions, dependencies, goModules, toolchain: tools,
-    ...(setupCache!==null?{setupCache:fs.realpathSync(setupCache)}:{}),...(preparedEnv?{preparedEnv:{treePath:fs.realpathSync(preparedEnv.treePath)}}:{}), ...(rebuild?{firstPartyOutputPaths:rebuild.output_paths}:{}), node: process.execPath, ...(receipts?{receipts}:{}),
+    ...(setupCache!==null?{setupCache:fs.realpathSync(setupCache),setupMaxBytes}:{}),...(preparedEnv?{preparedEnv:{treePath:fs.realpathSync(preparedEnv.treePath)}}:{}), ...(rebuild?{firstPartyOutputPaths:rebuild.output_paths}:{}), node: process.execPath, ...(receipts?{receipts}:{}),
     ...(executionInputSha256?{executionInputSha256}:{}) };
   const serialized = JSON.stringify(config);
   if (Buffer.byteLength(serialized) > 65536) throw new Error('host budget configuration exceeds 64 KiB');
@@ -207,7 +208,7 @@ async function runHostBudgetAttempt({ dir, budgets, phases, firstPartyBuild, mas
   onSpawned();
   child.stdin.write(serialized+'\n');
   let buffer = '', message = null, stopped = null, pid = null, stderr = '', invalidResponse = false;
-  let callbackError = null, cancellationSent = false, cpuExceeded = false, childClosed = false;
+  let callbackError = null, cancellationSent = false, cpuExceeded = false, setupDiskExceeded = false, childClosed = false;
   const pendingNotifications = new Set();
   const launched = [];
   const partial = new Map();
@@ -263,6 +264,7 @@ async function runHostBudgetAttempt({ dir, budgets, phases, firstPartyBuild, mas
         if (event.event === 'result') {
           // Both supervisors report here; EOF cleanup cannot undo an observed limit.
           cpuExceeded ||= event.result?.error === 'budget exceeded: cpu';
+          setupDiskExceeded ||= event.result?.error === 'budget exceeded: setup disk';
           message = event.result;
         }
         if (event.event === 'stopped') stopped = event.stop;
@@ -291,7 +293,7 @@ async function runHostBudgetAttempt({ dir, budgets, phases, firstPartyBuild, mas
   // Never use this diagnosis to mark a started check stopped or retry it.
   const busy = Number.isInteger(exit.code) && exit.code !== 0 && !exit.signal && received === 0 && !stopEvidence &&
     stderr.includes('Failed to start transient service unit:') && stderr.includes('already loaded or has a fragment file');
-  let error = cpuExceeded ? 'budget exceeded: cpu' : message?.error ?? null;
+  let error = cpuExceeded ? 'budget exceeded: cpu' : setupDiskExceeded ? 'budget exceeded: setup disk' : message?.error ?? null;
   if (stopped?.oom_kill > 0 || stopped?.result === 'oom-kill') error = 'budget exceeded: memory';
   else if (stopped?.result === 'timeout') error = 'budget exceeded: wall';
   else if (stopped && !message) {

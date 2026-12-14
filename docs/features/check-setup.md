@@ -20,11 +20,10 @@ A check runs in a sandbox with no network. A Node.js or Go repository gets its d
   - It runs on the job's base commit, not on the worker's changes.
   - `/cache` is kept after it ends.
 - **What a check sees.** Later checks see that `/cache` read-only, through a copy-on-write layer. A check can write there, but its writes disappear when it ends, and the stored copy never changes.
-- **The key.** The base-commit bytes of the files in `inputs`, the setup command, and the toolchain the sandbox uses. Change any of them and setup runs again.
-- **A job that edits an input.** If a job changes a file listed in `inputs`, its checks are refused with `dependencies_changed_by_job`. The prepared environment would not match the files under test.
-- **Disk.** Each prepared environment may hold at most 8 GiB. `dalan prepare-deps --prune [--keep N]` removes old ones, together with the npm and Go stores. It keeps the newest N for each repository and inputs, 4 by default.
+- **The key.** The repository, the base-commit bytes of the files in `inputs`, the setup command, the toolchain the sandbox uses, and the operating system release. Change any of them and setup runs again. `inputs` must list 1 to 16 files: the manifests and lock files setup reads. Two repositories never share an environment.
+- **A job that edits an input.** If a job changes a file listed in `inputs`, its checks are refused with `dependencies_changed_by_job`. The prepared environment would not match the files under test. If the bridge cannot compare an input with the base commit (for example, the job put a link in its place), the check is refused with `setup_input_unverified`.
+- **Disk.** Each prepared environment may hold at most 8 GiB. Setup is stopped as soon as it writes more, and nothing is stored. `dalan prepare-deps --prune [--keep N]` removes old environments, together with the npm and Go stores. It keeps the newest N for each repository and inputs, 4 by default.
 - **When setup fails.** The check reports `dependencies_install_failed` with the last 2 KiB of setup output, and nothing is stored.
-- **Size limit.** A prepared environment may hold up to 8 GiB.
 - **Where entries live.** Under `~/.dot-bridge/prepared-env` in the bridge's home.
 
 The sandbox points each package manager at `/cache`, so whatever setup installs is where the check looks for it:
@@ -44,7 +43,7 @@ The sandbox points each package manager at `/cache`, so whatever setup installs 
 
 The sandbox sees `/usr`, `/lib` and `/etc/alternatives`, so it finds any command installed there. For any other command that a check or setup names (`uv`, `cargo`, `mvn`), the bridge searches `DALAN_TOOL_PATH` and then its own `PATH`. It then makes that command visible, read-only:
 
-- **mise and rustup shims** are replaced by the real binary they select for the repository.
+- **mise and rustup shims** are replaced by the real binary they select for the repository. They read only the base commit's tool version files (`.tool-versions`, `mise.toml`, `rust-toolchain.toml` and similar), never files a job changed.
 - **A binary inside a versioned toolchain directory** brings the whole directory, at the same path, with its `bin` on `PATH`. This covers a mise install, a rustup toolchain, an SDKMAN or asdf candidate, a pyenv version, `~/.dotnet`, `/opt/NAME` and `/usr/local/go`.
 - **Any other binary**, such as a single `uv` in `~/.local/bin`, is placed alone in the sandbox's `bin` directory.
 
