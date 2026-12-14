@@ -8,7 +8,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtemp, open, readFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, open, readFile } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -53,7 +53,11 @@ const cpuTimes = () => {
 };
 
 const commit = execFileSync('git', ['rev-parse', 'HEAD'], {cwd: root, encoding: 'utf8'}).trim();
-const scratch = await mkdtemp(path.join(process.env.RUNNER_TEMP || os.tmpdir(), 'lanes-'));
+// Prepared dependency caches refuse a checkout below a directory other users can
+// write, such as the runner's shared temp directory. Use the private home scratch.
+const homeScratch = path.join(os.homedir(), '.tmp');
+await mkdir(homeScratch, {recursive: true, mode: 0o700});
+const scratch = await mkdtemp(path.join(homeScratch, 'lanes-'));
 const lanes = plan.lanes.map((lane, index) => ({...lane, name: `lane-${index + 1}-${lane.network}`,
   checkout: path.join(scratch, String(index + 1)), log: path.join(scratch, `lane-${index + 1}.log`)}));
 
