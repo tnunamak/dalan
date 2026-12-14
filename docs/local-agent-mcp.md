@@ -52,7 +52,7 @@ This version is Dalan's job format. It is not the MCP protocol version, which th
 
 ## Continuing work
 
-Use `dalan_work_offer` to get durable work IDs, `dalan_work_recover` to reconnect, and `dalan_work_artifact` to read a sealed artifact. Use `dalan_work_follow` or `dalan_work_correct` for the next job on that handle, and `dalan_work_questions` and `dalan_work_answer` for clarifications. `dalan_work_withdraw` withdraws only work that has not been accepted.
+Use `dalan_work_offer` to get durable work IDs, `dalan_work_recover` to reconnect, and `dalan_work_artifact` to read a sealed artifact. Use `dalan_work_follow` or `dalan_work_correct` for the next job on that handle, and `dalan_work_questions` and `dalan_work_answer` for clarifications. `dalan_work_withdraw` withdraws only work that has not been accepted. `dalan_work_use` records what you did with a finished result (accepted, applied, useful_no_change, useful_negative or not_useful) and returns a receipt; the same use again returns the original.
 
 To continue a finished job, use `dalan_result` to read the predecessor, then submit a new assignment with its own `request_id` and the predecessor’s ID in `follows`. The bridge records the link but does not copy the report. Include only the approved details the next worker needs in its brief. See [chaining two jobs](cookbook/05-chain-two-tasks.md).
 

@@ -125,7 +125,7 @@ export const COMMANDS = [
       'Job tools: dalan_submit, dalan_forecast, dalan_jobs, dalan_inbox, dalan_cancel, dalan_accept, dalan_correct, dalan_wait, dalan_result, dalan_artifact, dalan_questions, dalan_answer, dalan_status, dalan_tools.',
       'Publishing: dalan_publish previews, or with dry_run false opens, a finished job\'s patch as a draft pull request from a local clone. It never approves.',
       'Job notes: dalan_note adds context to a job you submitted using its saved owner receipt. It does not answer a question.',
-      'Continuing work: dalan_work_offer, dalan_work_recover, dalan_work_artifact, dalan_work_follow, dalan_work_correct, dalan_work_questions, dalan_work_answer, dalan_work_withdraw.',
+      'Continuing work: dalan_work_offer, dalan_work_recover, dalan_work_artifact, dalan_work_follow, dalan_work_correct, dalan_work_questions, dalan_work_answer, dalan_work_withdraw, dalan_work_use.',
       'Messaging: dalan_note adds a note to a job you submitted; dalan_tell queues a worker message; dalan_untell withdraws an unacknowledged message.',
       'Delegation: dalan_delegate (requires the MCP Tasks extension).',
       `--client NAME (${requesterClientIds().join(', ')}) selects the local client profile. Print its configuration with dalan setup --client NAME.`,

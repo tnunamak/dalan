@@ -7,6 +7,7 @@ import {implementationGuidance,implementationCompletionWarning,repositoryReadJob
 import {starvationSchema} from './worker-starvation.mjs';
 import {collectWorkTiming,summarizeWorkTiming} from './work-timing.mjs';
 import {workerPushStatus} from './worker-push-status.mjs';
+import {WORK_CONTRACT_VERSION} from './contract-versions.mjs';
 import {attemptRef,continuingEvent,continuingPage,isContinuingEventKind,readContinuingW2Rows,setupContinuingEvents} from './continuing-events.mjs';
 import {migrateWorkRecovery,isRecoveryCheckpoint,saveWorkCheckpoint,projectWorkRecovery} from './work-recovery.mjs';
 import {PullQueue,migratePullQueue,PULL_PAGE_PREFIX} from './pull-queue.mjs';
@@ -677,16 +678,21 @@ export class Store {
   transaction(fn) {
     this.db.exec('BEGIN IMMEDIATE');
     this.afterCommitQueue=[];
+    this.afterRollbackQueue=[];
     this.artifactTransactionEnd=[];
     let result;
     try { result=fn(); this.db.exec('COMMIT'); } catch(error) {
       this.afterCommitQueue=[];
+      const rolledBack=this.afterRollbackQueue; this.afterRollbackQueue=[];
       // A failed COMMIT may already have ended the SQLite transaction. In
       // that case we can close descriptors, but cannot remove a file safely.
       this.completeArtifactTransaction(this.db.isTransaction?'rolling_back':'unknown');
       if(this.db.isTransaction) this.db.exec('ROLLBACK');
+      // Facts observed on a refusal path are written after the refused change is undone. A failed write never replaces the refusal.
+      if(!this.db.isTransaction) for(const effect of rolledBack) { try { effect(); } catch {} }
       throw error;
     }
+    this.afterRollbackQueue=[];
     this.completeArtifactTransaction('committed');
     const queue=this.afterCommitQueue; this.afterCommitQueue=[];
     for(const effect of queue) { try { effect(); } catch(error) { this.afterCommitFailed?.(error); } }
@@ -704,6 +710,8 @@ export class Store {
     }
   }
   // Runs `effect` once the open transaction commits (never on rollback); at once when none is open. For in-memory state that must not outlive a rolled-back write.
+  // Run effect once the current transaction has rolled back, or at once outside a transaction. Not run on commit.
+  afterRollback(effect) { if(this.db.isTransaction) (this.afterRollbackQueue??=[]).push(effect); else try { effect(); } catch {} }
   afterCommit(effect) { if(this.db.isTransaction) this.afterCommitQueue.push(effect); else effect(); }
   profileModeSeen() { return this.db.prepare("SELECT 1 FROM bridge_state WHERE key='workers_profile_seen'").get()!==undefined; }
   markProfileModeSeen() { this.db.prepare("INSERT INTO bridge_state(key,value) VALUES('workers_profile_seen','1') ON CONFLICT(key) DO NOTHING").run(); }
@@ -1523,6 +1531,13 @@ export class Store {
         progress_id INTEGER UNIQUE REFERENCES progress(id) ON DELETE SET NULL
       );`);
       // Additive evidence; legacy projections and ordinary unkeyed withdraw replies remain unchanged.
+      // The requester's recorded use of a result: one receipt per recorded use, kept apart from the consumption receipt
+      // (the consumer read it) and from verification. The decision row it wraps stays the owner decision of record.
+      this.db.exec(`CREATE TABLE IF NOT EXISTS requester_use_receipts(
+        seq INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT NOT NULL REFERENCES assignments(request_id) ON DELETE CASCADE,
+        subagent_id TEXT NOT NULL, use TEXT NOT NULL, reason TEXT, recorded_at TEXT NOT NULL, contract_version INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS requester_use_by_request ON requester_use_receipts(request_id,seq);`);
       this.db.exec(`CREATE TABLE IF NOT EXISTS offer_withdraw_receipts(
         request_id TEXT PRIMARY KEY REFERENCES assignments(request_id) ON DELETE CASCADE,
         key_digest TEXT NOT NULL, owner_digest TEXT NOT NULL, receipt TEXT NOT NULL
@@ -5495,7 +5510,17 @@ export class Store {
       typeof this.connectionIsLive!=='function')throw refuse();
     let live=false;
     try { live=this.connectionIsLive(connectionId)===true; } catch { /* Fail closed without disclosing auth internals. */ }
-    if(!live)throw refuse();
+    if(!live) {
+      // The claim holder's own connection was revoked or closed while it holds the claim: record that as its own fact.
+      if(claim.connection_id===connectionId&&claim.claim_id)this.afterRollback(()=>this.recordClaimFact(id,claim,'credential_revoked','connection_not_live'));
+      throw refuse();
+    }
+  }
+  // One continuing event of a claim-bound fact, at most once per claim and kind. Observation only: no state changes.
+  recordClaimFact(id,claim,kind,detail=null) {
+    if(this.db.prepare('SELECT 1 FROM continuing_events WHERE request_id=? AND claim_id=? AND kind=?').get(id,claim.claim_id,kind))return false;
+    continuingEvent(this.db,id,kind,this.stamp(),{claim_id:claim.claim_id,epoch:claim.epoch??null},detail);
+    return true;
   }
   // revive:false is for owner-side checks (answering a question): only the worker's own call shows its run came back.
   assertClaim(id,claimId,subject='local-principal',worker='dot',{release=false,revive=true}={}) {
@@ -6482,6 +6507,27 @@ export class Store {
       } else if(decision==='not_useful') this.lifecycle(id,'consumed','owner',note?`rejected: ${note}`:'rejected');
     }
     return {request_id:id,decision,note,actor,actor_kind:kind,result_digest,via,at};
+  }
+  // The requester records what it did with a result. It goes through the one decision path (recordDecision), so the closed
+  // decision set, the stale fence and the delegated-use receipt apply unchanged; this adds a typed receipt and a distinct
+  // requester_use event. The same use and reason again returns the original receipt and records nothing.
+  recordUse(id,subagentId,use,reason=null) {
+    if(!decisionTypes.includes(use)||use==='stale')throw new Error(`use must be one of ${decisionTypes.filter(d=>d!=='stale').join(', ')}`);
+    if(typeof reason!=='string'&&reason!==null&&reason!==undefined)throw new Error('invalid reason');
+    const note=reason??null;
+    return this.transaction(() => {
+      const membership=this.db.prepare('SELECT subagent_id FROM continuing_subagent_jobs WHERE request_id=?').get(id);
+      if(!membership||membership.subagent_id!==subagentId)throw Object.assign(new Error('subagent_unavailable'),{owner_access_unavailable:true});
+      const shape=row=>({request_id:row.request_id,subagent_id:row.subagent_id,use:row.use,...(row.reason===null?{}:{reason:row.reason}),recorded_at:row.recorded_at,contract_version:row.contract_version});
+      const last=this.db.prepare('SELECT * FROM requester_use_receipts WHERE request_id=? ORDER BY seq DESC LIMIT 1').get(id);
+      if(last&&last.use===use&&last.reason===note)return {...shape(last),duplicate:true};
+      const decided=this.recordDecision(id,use,{note,actor:'owner',via:'mcp',actorKind:'agent'});
+      if(decided.stale_refusal)return {request_id:id,subagent_id:subagentId,refused:'result_revised',revised_by:decided.stale_refusal.revised_by};
+      const at=this.stamp();
+      this.db.prepare('INSERT INTO requester_use_receipts(request_id,subagent_id,use,reason,recorded_at,contract_version) VALUES(?,?,?,?,?,?)').run(id,subagentId,use,note,at,WORK_CONTRACT_VERSION);
+      continuingEvent(this.db,id,'requester_use',at,null,'use:'+use);
+      return {...shape(this.db.prepare('SELECT * FROM requester_use_receipts WHERE request_id=? ORDER BY seq DESC LIMIT 1').get(id)),duplicate:false};
+    });
   }
   // Owner verdicts on a finished report (accept and reject, kept as aliases of decide accepted and not_useful).
   verdict(id,accepted,note=null,opts={}) {

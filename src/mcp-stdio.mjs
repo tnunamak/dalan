@@ -254,6 +254,10 @@ const workTools = [
   workTool('dalan_work_withdraw','Withdraw unaccepted work','Withdraw only still-queued work and return the exact keyed disposition; never cancel a grant.',
     {...workIdProps,command_key:{type:'string',pattern:'^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}$'}},
     ['subagent_id','request_id','command_key'],false,true),
+  workTool('dalan_work_use','Record use of a work result','Record what the requester did with a finished result: accepted, applied, useful_no_change, useful_negative or not_useful. Returns a typed receipt; the same use again returns the original receipt. This is not delivery, consumption or verification.',
+    {...workIdProps,use:{type:'string',enum:['accepted','applied','useful_no_change','useful_negative','not_useful'],description:'What happened to the result. The same closed set as dalan decide.'},
+      reason:{type:'string',maxLength:4096,description:'Optional short reason, kept with the receipt.'}},
+    ['subagent_id','request_id','use']),
 ];
 const submitTool = TOOLS[0];
 const { dry_run: _dryRun, ...delegateProperties } = submitTool.inputSchema.properties;
@@ -962,6 +966,13 @@ export function createRequesterWorkRoute({call, credential, homeCredential, capt
         if(!args.text.trim()||Buffer.byteLength(args.text)>MAX_ANSWER_BYTES||args.text.includes('\0')) throw fail('invalid clarification text');
         mutationSent=true;
         return asResult({value:await sendOwner(work,'/answer',token,'POST',{id:work,question_id:args.question_id,text:args.text},holder)});
+      }
+      if(name==='dalan_work_use') {
+        mutationSent=true;
+        const receipt=await sendOwner(work,'/use',token,'POST',{id:work,subagent_id:handle,use:args.use,...(args.reason===undefined?{}:{reason:args.reason})},holder);
+        if(receipt?.request_id!==work||receipt.subagent_id!==handle)
+          throw unavailable('work_receipt_unconfirmed','The bridge did not return the matching use receipt. Check the original request before retrying.');
+        return asResult({value:receipt});
       }
       if(name==='dalan_work_withdraw') {
         const view=await sendOwner(work,'/get'+suffix+'&peek=1',token,'GET',undefined,holder);

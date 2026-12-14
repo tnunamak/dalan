@@ -73,6 +73,7 @@ Ready-made setups for more clients ship in the `integrations/harnesses` folder: 
 | Read an artifact | `dalan_artifact`, `dalan_work_artifact` | `dalan artifact` | |
 | Answer questions | `dalan_questions`, `dalan_answer`, `dalan_work_questions`, `dalan_work_answer` | `dalan questions`, `dalan answer` | [Questions and messages](../features/messaging.md) |
 | Chain jobs | `dalan_submit` with `after` and `pass_result`, `dalan_work_follow`, `dalan_submit` with `follows`, `dalan_correct` | `dalan submit --after --pass-result`, `dalan follow`, `dalan submit --follows`, `dalan correct` | [Chain jobs](../features/chaining.md) |
+| Record use of a result | `dalan_work_use` | `dalan decide` | |
 | Cancel or withdraw | `dalan_cancel`, `dalan_work_withdraw` | `dalan cancel`, `dalan cancel-if-queued` | |
 | Accept or reject | `dalan_accept` | `dalan decide` | |
 | Attach a host tool | none yet | `dalan submit --tool FILE` | [Host tool calls](../features/host-tools.md) |

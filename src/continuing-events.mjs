@@ -2,7 +2,14 @@ import {createHash} from 'node:crypto';
 const eventKinds=['queued','reserved','accepted','started','progress','blocked','completed','result_accepted','abandoned','cancelled','artifact_ready','question_open','question_answered','question_declined','question_consumed','question_retired'];
 // artifact_ready carries its identity in `reason`: artifact:<id>:<sha256>:<size>:<revision|->
 const artifactReason=/^artifact:(art_[A-Za-z0-9_-]{8,128}):([a-f0-9]{64}):(\d+):(\d+|-)$/;
+// Facts observed on their own, apart from the job's lifecycle: the requester's use of a result, a provider call that timed out,
+// and a claim holder's connection that was revoked. They carry a short typed detail and are not part of the W2 return stream.
+const factKinds=['requester_use','provider_timeout','credential_revoked'];
 const mapped=(row,id)=>{
+  if(factKinds.includes(row.kind)){
+    const detail=/^[\w.:-]{1,64}$/.test(row.reason??'')?row.reason:null;
+    return {kind:row.kind,...(detail?{detail}:{})};
+  }
   const a=artifactReason.exec(row.reason??'');
   if(row.kind==='artifact_ready'&&a)return {kind:'artifact_ready',artifact_id:a[1],request_id:id,revision:a[4]==='-'?null:Number(a[4]),sha256:a[2],size:Number(a[3])};
   const q=/^question:(ask|answer|consume|decline|retire):([\w.:-]{1,128})$/.exec(row.reason??'');
@@ -43,7 +50,7 @@ export function setupContinuingEvents(db){
 }
 
 export function continuingEvent(db,id,kind,at,claim,reason=null){
-  if(!eventKinds.includes(kind))throw Error('invalid continuing event kind');
+  if(!eventKinds.includes(kind)&&!factKinds.includes(kind))throw Error('invalid continuing event kind');
   db.prepare("INSERT INTO continuing_events(request_id,claim_id,epoch,kind,at,source,reason) VALUES(?,?,?,?,?,'live',?)")
     .run(id,claim?.claim_id??null,claim?.epoch??null,kind,at,reason);
 }
@@ -58,12 +65,12 @@ export function artifactReadyEvent(db,id,claim,{artifact_id,sha256,size,revision
 
 export function continuingPage(db,id,{after=0,limit=50,kind=null}={}){
   if(!Number.isSafeInteger(after)||after<0||!Number.isSafeInteger(limit)||limit<1||limit>100||
-      (kind!==null&&!eventKinds.includes(kind)))throw Error('invalid_continuing_cursor');
+      (kind!==null&&!eventKinds.includes(kind)&&!factKinds.includes(kind)))throw Error('invalid_continuing_cursor');
   const rows=db.prepare('SELECT seq,claim_id,epoch,kind,at,source,reason FROM continuing_events WHERE request_id=? AND seq>? ORDER BY seq LIMIT ?').all(id,after,limit+1);
   const scanned=rows.slice(0,limit), has_more=rows.length>limit;
   const events=scanned.flatMap(row=>{
     const projected=mapped(row,id);
-    if(!eventKinds.includes(projected.kind)||kind!==null&&kind!==projected.kind)return [];
+    if(!eventKinds.includes(projected.kind)&&!factKinds.includes(projected.kind)||kind!==null&&kind!==projected.kind)return [];
     return [{seq:row.seq,job_id:id,attempt_id:attemptRef(id,row.epoch,row.claim_id),epoch:row.epoch,at:row.at,
       source:row.source,...projected}];
   });
@@ -80,4 +87,4 @@ export function readContinuingW2Rows(db,id,{after,limit}) {
     });
 }
 
-export const isContinuingEventKind=kind=>eventKinds.includes(kind);
+export const isContinuingEventKind=kind=>eventKinds.includes(kind)||factKinds.includes(kind);

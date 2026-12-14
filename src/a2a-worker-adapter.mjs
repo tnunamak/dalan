@@ -1,6 +1,7 @@
 import {createHash} from 'node:crypto';
 import {Role,TaskState} from '@a2a-js/sdk';
 import {ClientFactory,JsonRpcTransportFactory,RestTransportFactory} from '@a2a-js/sdk/client';
+import {continuingEvent} from './continuing-events.mjs';
 const digest=x=>createHash('sha256').update(x).digest('hex');
 const validId=x=>typeof x==='string'&&/^[-A-Za-z0-9_.:]{1,160}$/.test(x);
 const tag='dev.dalan/operation';
@@ -67,6 +68,10 @@ export function createA2aWorkerAdapter({db,client,route,authorize,finish,questio
     db.prepare('INSERT OR IGNORE INTO outbound_a2a_bindings(binding,task_id,context_id) VALUES(?,?,?)').run(b,task.id,task.contextId);
     return task;
   }
+  const noteProviderTimeout=(ctx,detail)=>{
+    if(db.prepare('SELECT 1 FROM continuing_events WHERE request_id=? AND claim_id=? AND kind=? AND reason=?').get(ctx.request_id,ctx.claim_id,'provider_timeout',detail))return;
+    continuingEvent(db,ctx.request_id,'provider_timeout',new Date(now()).toISOString(),{claim_id:ctx.claim_id,epoch:ctx.epoch},detail);
+  };
   const signalFor=ctx=>AbortSignal.timeout(Math.max(1,Math.min(60000,ctx.deadline_ms-now())));
   function message(opId,text,task){
     return {tenant:'',message:{messageId:opId,taskId:task?.task_id??'',contextId:task?.context_id??'',role:Role.ROLE_USER,
@@ -92,7 +97,11 @@ export function createA2aWorkerAdapter({db,client,route,authorize,finish,questio
     }
     let reply;
     try{reply=await client.sendMessage(message(op,text,kind==='answer'?task:null),{signal:signalFor(ctx)});}
-    catch{return {state:'acceptance_unresolved',operation_id:op};}
+    catch(error){
+      // The remote provider did not answer in time: its own fact, apart from the unresolved acceptance it leaves behind.
+      if(error?.name==='TimeoutError'){try{noteProviderTimeout(ctx,'send:'+kind);}catch{/* observation only */}}
+      return {state:'acceptance_unresolved',operation_id:op};
+    }
     check(ctx);
     const parsed=taskBinding(b,taskOf(reply));
     db.prepare("UPDATE outbound_a2a_operations SET status='bound',task_id=?,context_id=? WHERE op_id=?").run(parsed.id,parsed.contextId,op);

@@ -3182,6 +3182,11 @@ const adminServer=http.createServer(async(req,res)=>{
       return attachmentReply(res,()=>store.acceptLocalAttachment(work,{capability,decision:'applied',via:'apply',
         key:body.key===undefined?undefined:str(body.key,'key',128)}));
     }
+    // Record the requester's use of a continuing job's result. Same owner fence as /decide; the typed receipt is the reply.
+    if(url.pathname==='/use'&&req.method==='POST') {
+      const requestId=id(body.id); adminOwner(req,requestId);
+      return json(res,200,store.recordUse(requestId,id(body.subagent_id,'subagent_id'),String(body.use),body.reason===undefined||body.reason===null?null:str(body.reason,'reason',4096)));
+    }
     if(url.pathname==='/result-ack'&&req.method==='POST') {
       const requestId=id(body.id); adminOwner(req,requestId);
       return json(res,200,store.ackLegacyResult(requestId,req.headers['x-owner-capability'],{

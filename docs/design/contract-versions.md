@@ -22,3 +22,33 @@ All checks read one constant, so discovery and refusal cannot disagree. The refu
 ## Not built
 
 Version 2 differs from 1 only in that it requires a named consumer (see dalan-design.md), so there is no translation layer and no per-account default version. No `Dalan-Version` header: the field already lives in the assignment. No new initialize field on the worker server.
+
+## Work operations and receipts (CS-20, CS-24)
+
+One versioned contract covers every continuing work operation: offer, inspect and recover, answer, correct, follow-up, withdraw, fetch result and record use. The version is `WORK_CONTRACT_VERSION` in `src/contract-versions.mjs` (1). A use receipt carries it as `contract_version`.
+
+`dalan_work_use` (arguments `subagent_id`, `request_id`, `use`, optional `reason`) records what the requester did with a finished result. `use` is the closed decision set of `dalan decide`: accepted, applied, useful_no_change, useful_negative, not_useful. It uses the owner credential of the handle, like recover and follow, and a wrong owner or handle gets the same `owner_access_unavailable` refusal. It writes through the one decision path, so the stale-revision fence and the delegated-use receipt apply unchanged. The reply is a typed receipt (`request_id`, `subagent_id`, `use`, `reason`, `recorded_at`, `contract_version`, `duplicate`). The same use and reason again returns the original receipt and records nothing; a different use is a new receipt and the latest wins. Each recorded use appends a `requester_use` continuing event (`detail` `use:<use>`).
+
+The harness contract (`integrations/harnesses/shared/contract.json`) lists the child agent's tools. Recording use is a requester decision made by the parent, so `dalan_work_use` is not added there, as with withdraw, correct and artifact.
+
+### Seven separately observed facts
+
+| Fact | Observed as | Where |
+| --- | --- | --- |
+| Stop | `interrupt_foreground` and `detach` control events with `outcome` (unknown until confirmed); `abandoned`; `compute_stopped` in the cancel reply | `lifecycle_events`, `Store.recordControl`, `stopReport` |
+| Withdrawal | `withdraw_work` then `cancelled` events; keyed receipt `offer_withdraw_receipts` | `cancelInTransaction`, `cancelIfQueued` |
+| Provider timeout | `provider_timeout` continuing event (`detail` `send:<kind>`), once per claim and operation, when the A2A provider call hits its deadline | `continuing_events`, `a2a-worker-adapter.mjs` |
+| Credential revocation | `revoke_grant` control event (requester side); `credential_revoked` continuing event (`detail` `connection_not_live`) once per claim when the claim holder's own connection is no longer live at a claim mutation | `continuing_events`, `Store.assertMutationConnection` |
+| Delivery | `delivery_sent`, `delivery_uncertain`, `reconciled` events; `notifications` state | `lifecycle_events`, `notifications` |
+| Verification | `check_started`, `check_passed`, `check_failed`, `check_skipped` events; `check_runs` | `lifecycle_events`, `check_runs` |
+| Requester use | `requester_use` continuing event and `requester_use_receipts` row, over the `decisions` row | `continuing_events`, `requester_use_receipts`, `decisions` |
+
+Consumption (the named consumer read the result) is a separate receipt in `consumption_receipts`; it is none of the seven and none of them stands in for it.
+
+The two new continuing kinds are observation only. The revocation event is written after the refused change is rolled back (`Store.afterRollback`), so the refusal and every other effect are unchanged. Neither kind is part of the W2 return stream.
+
+### Not observed
+
+- Provider timeout on the get, cancel and reconcile calls of the A2A adapter: those calls surface their error to the caller and have no claim-bound record to attach to; only the send (offer and answer) call, whose timeout leaves acceptance unresolved, is recorded.
+- Revocation of a grant (OAuth) while a claim runs: the authorization server revokes it in its own store with no job reference. It is seen only at the next claim mutation, as `credential_revoked`.
+- Lent-run wall-clock timeouts are a tool run's own state (`lent_runs.state='timed_out'`, `cause` `wall_limit`), not a provider fact, and are left there.
