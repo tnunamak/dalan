@@ -288,12 +288,15 @@ function validateWorkspaceRuntime(home) {
   }
 }
 
+// What may sit at the top of a service home. `update-backup.kept-*` is what a refused rollback leaves (src/service-update.mjs `keepForward`): the saved copy
+// of the data from before the update. It is Dalan's own, so a reinstall over the home must not refuse it.
+const SERVICE_HOME_ENTRIES = ['.config', '.local', '.tmp', 'resource-url', 'logs', 'current', 'versions', 'update-result.json', 'update-failed.json', 'update-transaction.json', 'update-backup', 'update-lock.sqlite', 'update-lock.sqlite-journal'];
+export const isServiceHomeEntry = name => SERVICE_HOME_ENTRIES.includes(name) || /^update-backup\.kept-[0-9TZ]+-[0-9]+$/.test(name);
 function checkHomeScope(home, configDir, o, workers) {
   if (!fs.existsSync(home)) return { receiptFile: path.join(configDir, 'service-install.json'), hasReceipt: false };
   const rootEntries = fs.readdirSync(home);
   if (!rootEntries.length) return { receiptFile: path.join(configDir, 'service-install.json'), hasReceipt: false };
-  const rootAllowed = ['.config', '.local', '.tmp', 'resource-url', 'logs', 'current', 'versions', 'update-result.json', 'update-failed.json', 'update-transaction.json', 'update-backup', 'update-lock.sqlite', 'update-lock.sqlite-journal'];
-  if (rootEntries.some(name => !rootAllowed.includes(name))) fail(`${home} contains unrelated data; use a fresh home or one created by dalan service migrate-workers`);
+  if (rootEntries.some(name => !isServiceHomeEntry(name))) fail(`${home} contains unrelated data; use a fresh home or one created by dalan service migrate-workers`);
   if (!rootEntries.includes('.config')) fail(`${home} has no Dalan config directory; refusing to adopt it`);
   const configRoot = path.join(home, '.config');
   if (fs.lstatSync(configRoot).isSymbolicLink() || !fs.lstatSync(configRoot).isDirectory()) fail(`${configRoot} must be a real directory`);

@@ -294,19 +294,28 @@ function refuseRollbackPastNewRows(home, tx) {
   const rows = state => Object.values(state.high_water).reduce((sum, n) => sum + (typeof n === 'number' ? n : 0), 0);
   if (before && before.history_digest === now.history_digest) return;
   if (before === null && rows(now) === 0) return;
-  throw Object.assign(new Error(`rollback_past_new_commit: the update could not be undone because ${before === undefined ? 'the copy of your data saved before it cannot be read' : 'your data holds jobs, claims or results newer than the copy saved before it'}. Nothing was changed: the service was not stopped and still runs the release selected now. The earlier release cannot take over newer data, so going on means fixing forward. Run \`dalan service update\` again once a corrected release is out, or read the saved copy without replacing anything with \`dalan restore ${saved} --archive DIR\`. Your current data is ${live}.`), { code: 'rollback_past_new_commit' });
+  throw Object.assign(new Error(`rollback_past_new_commit: the update could not be undone because ${before === undefined ? 'the copy of your data saved before it cannot be read' : 'your data holds jobs, claims or results newer than the copy saved before it'}. The earlier release cannot take over newer data, so going on means fixing forward: run \`dalan service update\` again once a corrected release is out, or read the saved copy without replacing anything with \`dalan restore ${saved} --archive DIR\`. Your current data is ${live}.`), { code: 'rollback_past_new_commit' });
 }
-// The guard is checked before anything is stopped or rewritten, so a refusal changes nothing. The pending update is then closed as a forward repair:
-// the journal and the saved copy move to update-backup.kept-<time> (never deleted), so no later start or update retries the rollback.
+// The guard decides twice and rewrites nothing in between. Once before the service is stopped (a cheap early exit), and once after it has stopped and
+// drained, when no writer is left, so a claim taken during the drain is seen. Only the second answer is final: if it refuses, the service is started
+// again as it was, the fence is left naming the release that was running, and the pending update is closed as a forward repair: the journal and the
+// saved copy move to update-backup.kept-<time> (never deleted), so no later start or update retries the rollback.
 function rollbackRefusal(home, tx) {
   try { refuseRollbackPastNewRows(home, tx); return null; } catch (error) { if (error.code === 'rollback_past_new_commit') return error; throw error; }
 }
-function keepForward(home, tx, refusal) {
+// What is true now, read from the service itself: it answers its health probe or it does not.
+async function serviceStateSentence(probe, home, receipt) {
+  try {
+    const live = await probeReady(probe, home, receipt, 3000);
+    return `The service is running release ${live.version}.`;
+  } catch { return 'The service is not answering. Start it again; the release selected now is the only one that can open your data.'; }
+}
+function keepForward(home, tx, refusal, state = '') {
   const kept = path.join(home, `update-backup.kept-${new Date().toISOString().replace(/[-:.]/g, '').slice(0, 15)}-${process.pid}`);
   fs.mkdirSync(kept, { mode: 0o700 });
   fs.renameSync(path.join(home, 'update-transaction.json'), path.join(kept, 'update-transaction.json'));
   fs.renameSync(path.dirname(tx.snapshot), path.join(kept, 'update-backup'));
-  refusal.message += ` The pending update was closed; its saved copy is kept in ${path.join(kept, 'update-backup')}.`;
+  refusal.message += `${state ? ` ${state}` : ''} The pending update was closed; its saved copy is kept in ${path.join(kept, 'update-backup')}.`;
   refusal.kept = kept;
   return refusal;
 }
@@ -332,7 +341,7 @@ function restoreFromJournal(home, tx) {
   if (tx.phase === 'switched') {
     validateSnapshot(tx);
     const refusal = rollbackRefusal(home, tx);
-    if (refusal) return { forward: keepForward(home, tx, refusal) };
+    if (refusal) return { forward: keepForward(home, tx, refusal, 'The service starts on the release selected now.') };
     restoreFiles(home, tx);
   }
   discardJournal(home, tx);
@@ -376,16 +385,20 @@ async function recover(home, control, probe, healthTimeoutMs, outcome = {}) {
     outcome.receipt = rollbackReceipt({ home, repo: tx.oldRepo, receipt: oldReceipt, live, databaseRestored: false });
   } else {
     validateSnapshot(tx);
-    const refusal = rollbackRefusal(home, tx);
+    let refusal = rollbackRefusal(home, tx);
+    if (!refusal) {
+      await control(oldReceipt, 'stop');
+      refusal = rollbackRefusal(home, tx);
+      if (refusal) { try { await control(oldReceipt, 'restart'); } catch { /* the state sentence says whether it runs */ } }
+    }
     if (refusal) {
-      keepForward(home, tx, refusal);
+      keepForward(home, tx, refusal, await serviceStateSentence(probe, home, { ...oldReceipt, repo: tx.candidate ?? tx.oldRepo }));
       outcome.receipt = rollbackReceipt({ home, repo: tx.oldRepo, receipt: oldReceipt, live: null, databaseRestored: false });
-      outcome.forward = refusal.message;
       return;
     }
     // The old release is about to serve again: the fence must name it before it starts.
     atomic(path.join(home, 'update-transaction.json'), JSON.stringify({ ...tx, fence_release: tx.oldVersion }));
-    await control(oldReceipt, 'stop'); restoreFiles(home, tx);
+    restoreFiles(home, tx);
     await control(oldReceipt, 'daemon-reload'); await control(oldReceipt, 'restart');
     const live = await probeReady(probe, home, { ...oldReceipt, repo: tx.oldRepo }, healthTimeoutMs);
     if (tx.oldCatalogs && (live.version !== tx.oldVersion || hasCatalogs(tx.oldCatalogs) && !catalogsEqual({ catalogs: tx.oldCatalogs }, live, Object.keys(tx.oldCatalogs)))) fail('interrupted update recovery restored selection but old service health failed');
@@ -625,9 +638,17 @@ export async function updateService({ home, check = false, yes = false, retry = 
         if (tx.phase === 'switched') {
           validateSnapshot(tx);
           const refusal = rollbackRefusal(home, tx);
-          if (refusal) throw keepForward(home, tx, refusal);
+          if (refusal) throw keepForward(home, tx, refusal, await serviceStateSentence(probe, home, receipt));
         }
         await control(receipt, 'stop');
+        if (tx.phase === 'switched') {
+          // The service has stopped and drained: this answer sees every row it wrote, and is the one that counts.
+          const refusal = rollbackRefusal(home, tx);
+          if (refusal) {
+            try { await control(receipt, 'restart'); } catch { /* the state sentence says whether it runs */ }
+            throw keepForward(home, tx, refusal, await serviceStateSentence(probe, home, receipt));
+          }
+        }
         // The old release is about to serve again: the fence must name it before it starts.
         if (tx.phase === 'switched') { tx.fence_release = oldVersion; atomic(path.join(home, 'update-transaction.json'), JSON.stringify(tx)); }
         if (tx.phase === 'switched') restoreFiles(home, tx);
