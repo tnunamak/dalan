@@ -560,6 +560,12 @@
   "node --test src/lent-attach.test.mjs",
   "node --test src/lent-claim-activity.test.mjs",
   "node --test src/worker-run-cap.test.mjs",
+  "node --test scripts/w1-allocation-test.mjs",
+  "node --test scripts/w1-clock-hold-test.mjs",
+  "node --test scripts/w1-debt-retirement-test.mjs",
+  "node --test scripts/w1-disclosure-fence-test.mjs",
+  "node --test scripts/w1-finish-exchange-test.mjs",
+  "node --test scripts/w1-pickup-observation-test.mjs",
   "node --test scripts/w4-r5-settlement-drain.test.mjs",
   "node --test scripts/w4-r5-clock-watchdog.test.mjs"
 ]
