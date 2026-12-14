@@ -17,7 +17,7 @@ dalan questions REQUEST_ID --json
 Answer an identified question with its `question_id` from that listing:
 
 ```sh
-dalan answer REQUEST_ID QUESTION_ID "Use the staging database, not production." --json
+dalan answer REQUEST_ID QUESTION_ID "Use the one-sentence version." --json
 ```
 
 Then wait on the same job again — do not submit a replacement:
@@ -26,10 +26,10 @@ Then wait on the same job again — do not submit a replacement:
 dalan wait REQUEST_ID
 ```
 
-For a plain `QUESTION:` or `BLOCKED:` progress note that is not an identified question, reply with an owner note instead:
+For a plain `QUESTION:` or `BLOCKED:` progress note that is not an identified question, reply with an owner note instead. It cannot answer an identified question or take an operator action:
 
 ```sh
-dalan note REQUEST_ID "Use the staging database." --json
+dalan note REQUEST_ID "Use the one-sentence version." --json
 ```
 
 If `dalan questions` marks a question human-only, owner authority cannot answer it: take the required operator action yourself, then run `dalan wait` again. If there is only a blocker and no identified question, run `dalan get REQUEST_ID --json`, read the blocker, and resolve it before waiting again.

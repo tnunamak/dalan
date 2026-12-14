@@ -11,7 +11,7 @@ Gemini CLI runs Dalan as a local MCP requester. It can submit a job to your conn
 
 ## Send one job and read its result
 
-1. Ask Gemini CLI to call `dalan_submit` with the input below. Replace `WORKER` with the connected worker's name and pick a fresh request ID each time you intend a new job.
+1. Ask Gemini CLI to call `dalan_submit` with the input below. Replace `WORKER` with the connected worker's name and replace `NEW_REQUEST_ID` with a fresh `req_` plus UUID for this job.
 
 ```json
 {
@@ -19,7 +19,7 @@ Gemini CLI runs Dalan as a local MCP requester. It can submit a job to your conn
   "execution": "none",
   "assignment": {
     "schema_version": 1,
-    "request_id": "gemini-first-job-001",
+    "request_id": "NEW_REQUEST_ID",
     "brief": "Name one reason to index a database column and one tradeoff.",
     "inputs": [],
     "expected_output": "Two bullets, with no repository or external work.",
@@ -29,7 +29,7 @@ Gemini CLI runs Dalan as a local MCP requester. It can submit a job to your conn
 ```
 
 2. Save the returned `request_id`. Submitting does not prove the worker has picked it up. If your worker does not poll automatically, give it the ID yourself.
-3. Call `dalan_wait` with `{"request_id":"gemini-first-job-001","timeout_seconds":30}`. A wait timeout does not cancel the job. Call again later or use `dalan_result` with the same `request_id` to read the current state and finished report. After closing Gemini CLI, use the same bridge home and recover the ID with `dalan_jobs` or your saved value.
+3. Call `dalan_wait` with `{"request_id":"REQUEST_ID","timeout_seconds":30}`, using the ID returned by `dalan_submit`. A wait timeout does not cancel the job. Call again later or use `dalan_result` with the same `request_id` to read the current state and finished report. After closing Gemini CLI, use the same bridge home and recover the ID with `dalan_jobs` or your saved value.
 4. If the worker asks for clarification, call `dalan_questions` with `id` set to the job ID, then call `dalan_answer` with that `id`, the returned `question_id` and your answer text. Questions that require a human still need one.
 
 ## What this profile does and does not do
