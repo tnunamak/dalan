@@ -438,6 +438,7 @@ async function materializePatch({dir, temp, body, sha256, baseSha, files, commit
   // The receipt survives a failed removal. It names only this checkout and its linked worktree.
   fs.writeFileSync(path.join(temp,'cleanup.json'),JSON.stringify({checkout:dir,worktree}),{mode:0o600,flag:'wx'});
   let branchState, draftAttempted = false;
+  let initialBranchReadback = 'not_observed', finalBranchReadback = 'not_observed';
   try {
     if(createHash('sha256').update(body).digest('hex')!==sha256) {
       throw publicationError('selection','materialize sealed patch changed during preparation');
@@ -481,6 +482,7 @@ async function materializePatch({dir, temp, body, sha256, baseSha, files, commit
       const cols=tip.split(/\s+/);
       if(cols.length!==2 || !/^[a-f0-9]{40}$/.test(cols[0]) || cols[1]!==ref) throw new Error('materialize received an invalid remote ref');
       branchState = 'observed';
+      initialBranchReadback = cols[0]===preparedHead ? 'exact_prepared_head' : 'different_head';
       // An equivalent tree is not proof of the prepared commit or a prior dispatch receipt.
       if(cols[0]!==preparedHead) {
         throw publicationError('identity','materialize existing branch does not identify the exact prepared commit');
@@ -542,15 +544,23 @@ async function materializePatch({dir, temp, body, sha256, baseSha, files, commit
     }
     // The existing scoped branch must identify the exact prepared commit.
     // Refuse success if its head moved before the final observation.
+    finalBranchReadback = 'unconfirmed';
     const remoteHead=gitCmd(worktree,['ls-remote','--heads',remote,ref],'verify published head',undefined,true);
     const [head,remoteRef,...extra]=remoteHead.split(/\s+/);
+    if(remoteRef===ref && extra.length===0 && /^[a-f0-9]{40}$/.test(head)) {
+      finalBranchReadback = head===expectedHead ? 'exact_prepared_head' : 'different_head';
+    }
     if(head!==expectedHead || remoteRef!==ref || extra.length) {
       throw publicationError('identity','materialize published head changed; draft may exist, publication not verified');
     }
     budget.remaining();
     return {branch,pr_url,verified_head_sha:head};
   } catch (error) {
-    if (branchState) error.remote_effect = {branch, branch_state:branchState, draft_attempted:draftAttempted};
+    // These are local observations, not authorship, approval or a durable action receipt.
+    if (branchState) error.remote_effect = Object.freeze({
+      branch, branch_state:branchState, draft_attempted:draftAttempted,
+      branch_readback:Object.freeze({initial:initialBranchReadback,final:finalBranchReadback}),
+    });
     throw error;
   } finally {
     try { prepGit(dir,['worktree','remove','--force',worktree],'remove temporary worktree',true); }
