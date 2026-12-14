@@ -12,7 +12,9 @@ const root=path.resolve(new URL('..',import.meta.url).pathname);
 const home=fs.mkdtempSync(path.join(process.env.TMPDIR??os.tmpdir(),'dalan-bridge-grant-lease-http-'));
 const config=path.join(home,'.config/dot-bridge');
 fs.mkdirSync(config,{recursive:true});
-fs.writeFileSync(path.join(config,'limits.json'),JSON.stringify({claim_lease_ms:60000,max_claimed_outer_assignments:6}),{mode:0o600});
+// Expiry requeues here only because the owner opted these workers into recovery without stop proof
+// (worker_recover_without_stop_proof); stop-unproved-hold-test.mjs covers the default hold.
+fs.writeFileSync(path.join(config,'limits.json'),JSON.stringify({claim_lease_ms:60000,max_claimed_outer_assignments:6,worker_recover_without_stop_proof:{dot:true}}),{mode:0o600});
 const env={...process.env,HOME:home, DALAN_LEGACY_PROFILE: '1',DOT_BRIDGE_PORT:'0',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_T3_DRY_RUN:'1'};
 let service,side,endpoint;
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));

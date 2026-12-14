@@ -11,7 +11,8 @@ import { Store } from '../src/store.mjs';
 // No HTTP server, host activation, network or product changes.
 if (process.argv[2] === '--answer-racer') {
   const [file, id, clock] = process.argv.slice(3);
-  const store = new Store(file, { now: () => Number(clock), limits: { leaseMs: 100 }, resumeIdleMs: 0 });
+  // Expiry starts a new epoch here only because the owner opted dot into recovery without stop proof.
+  const store = new Store(file, { now: () => Number(clock), limits: { leaseMs: 100, workerRecoverWithoutStopProof: { dot: true } }, resumeIdleMs: 0 });
   try {
     store.answerQuestion(id, 'Q', 'child answer');
     console.log(JSON.stringify(store.db.prepare('SELECT * FROM job_questions WHERE request_id=?').get(id)));
@@ -20,7 +21,7 @@ if (process.argv[2] === '--answer-racer') {
   const root = fs.mkdtempSync(path.join(process.env.DOT_BRIDGE_TEST_TMP ?? os.tmpdir(), 'characterize-questions-'));
   const file = path.join(root, 'state.db');
   let now = 1000000;
-  const open = () => new Store(file, { now: () => now, limits: { leaseMs: 100 }, resumeIdleMs: 0 });
+  const open = () => new Store(file, { now: () => now, limits: { leaseMs: 100, workerRecoverWithoutStopProof: { dot: true } }, resumeIdleMs: 0 });
   let store = open();
   let asserted = 0;
   const rows = id => Object.fromEntries(

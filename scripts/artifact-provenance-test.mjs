@@ -11,7 +11,9 @@ process.env.HOME=home; // src/workspace.mjs reads HOME at import
 const { Store } = await import('../src/store.mjs');
 const { Workspace } = await import('../src/workspace.mjs');
 const MIN=60000,HOUR=60*MIN; let now=Date.parse('2026-10-24T00:00:00.000Z');
-const limits={intervalMs:10*MIN,maxCount:3,silenceMs:20*MIN,leaseMs:HOUR};
+// Expiry requeues here only because the owner opted these workers into recovery without stop proof
+// (worker_recover_without_stop_proof); stop-unproved-hold-test.mjs covers the default hold.
+const limits={intervalMs:10*MIN,maxCount:3,silenceMs:20*MIN,leaseMs:HOUR,workerRecoverWithoutStopProof:{dot:true}};
 try {
   const s=new Store(path.join(home,'bridge.db'),{now:()=>now,capacity:2,limits});
   const ws=new Workspace(s,false);

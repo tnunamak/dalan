@@ -16,7 +16,9 @@ const MIN=60000, START=Date.parse('2026-12-11T00:00:00.000Z');
 const W='helper', SUBJECT='helper-subject';
 let now=START;
 const workers=parseWorkers({workers:{[W]:{connections:[{issuer:'https://fixture.invalid',subject:SUBJECT,client_id:'fixture-client'}]}}});
-const base={leaseMs:60*MIN,laneCapacity:4};
+// Expiry requeues here only because the owner opted these workers into recovery without stop proof
+// (worker_recover_without_stop_proof); stop-unproved-hold-test.mjs covers the default hold.
+const base={leaseMs:60*MIN,laneCapacity:4,workerRecoverWithoutStopProof:{[W]:true}};
 const stores=[];
 const open=(name,limits={})=>{
   now=START; // every store starts at minute 0, so its start time is before its first claim

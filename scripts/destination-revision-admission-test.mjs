@@ -26,7 +26,10 @@ function fixture(t,{declared=true,durable=false}={}) {
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'destination-admission-'));
   let current=profile(declared?declaration():null),now=Date.now();
   const file=path.join(dir,'bridge.db'),database=durable?file:':memory:';
+  // Expiry requeues here only because the owner opted these workers into recovery without stop proof
+  // (worker_recover_without_stop_proof); stop-unproved-hold-test.mjs covers the default hold.
   const store=new Store(database,{workers:current,destinationProfile:()=>current,now:()=>now,resumeIdleMs:1});
+  store.limits={...store.limits,workerRecoverWithoutStopProof:{alpha:true,beta:true,dot:true}};
   t.after(()=>{if(store.db.isOpen)store.db.close();fs.rmSync(dir,{recursive:true,force:true});});
   return {dir,file,store,set:p=>{current=p;},clock:ms=>{now+=ms;},get current(){return current;}};
 }

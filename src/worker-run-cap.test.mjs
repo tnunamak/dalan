@@ -16,7 +16,9 @@ function fixture(t,{capMs=cap,persist=false}={}) {
     store=new Store(file,{now:()=>now,elapsedNow:()=>mono,bootId:'fixture-boot'});
     store.limits.workerRunCapMs=capMs===null?{}:{[worker]:capMs};
     store.limits.workerClaimSilenceMs={[worker]:silence};
-    store.limits.maxClaimExpiriesPerJob=1;
+    // Expiry requeues here only because the owner opted these workers into recovery without stop proof
+    // (worker_recover_without_stop_proof); stop-unproved-hold-test.mjs covers the default hold.
+    store.limits.maxClaimExpiriesPerJob=1;store.limits.workerRecoverWithoutStopProof={[worker]:true};
     return store;
   };
   open();

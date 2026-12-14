@@ -1,5 +1,5 @@
 {
-  "manifest_sha256": "3835d8392aa0ca203412e54ba9fc1b9479ee05e9dd55a8ed945c1864a4a73ed0",
+  "manifest_sha256": "c1d600367cc8de0e03dc1967b5aab352927972a7483bfacb1501626aca945ddb",
   "local_lanes": 3,
   "host": [
     87,
@@ -470,6 +470,7 @@
     481,
     482,
     483,
-    484
+    484,
+    608
   ]
 }

@@ -60,7 +60,8 @@ const MIN = 60000;
 let now = Date.parse('2026-10-08T00:00:00.000Z');
 const openStore = (name, options = {}) => new Store(path.join(root, `${name}.db`), {
   now: () => now, capacity: 6,
-  limits: { intervalMs: 10 * MIN, maxCount: 3, silenceMs: 20 * MIN, leaseMs: 60 * MIN },
+  // Post-expiry rotation and takeover need the owner's opt-in (worker_recover_without_stop_proof).
+  limits: { intervalMs: 10 * MIN, maxCount: 3, silenceMs: 20 * MIN, leaseMs: 60 * MIN, workerRecoverWithoutStopProof: { dot: true } },
   resumeIdleMs: 120000, ...options,
 });
 const payload = id => ({ schema_version: 1, request_id: id, brief: `redaction ${id}`, inputs: [], expected_output: 'one result', execution_scope: 'read-only' });
@@ -203,7 +204,7 @@ async function startServer(name, workers) {
   const home = path.join(root, name), config = path.join(home, '.config/dot-bridge');
   fs.mkdirSync(path.join(home, 'bin'), { recursive: true }); fs.mkdirSync(config, { recursive: true });
   fs.writeFileSync(path.join(config, 'oauth.env'), `OAUTH_ISSUER=${issuer}\nOAUTH_AUDIENCE=${audience}\nOAUTH_JWKS_URI=${issuer.replace('/realm', '/jwks')}\nOAUTH_ALLOWED_SUBJECTS=owner\n`, { mode: 0o600 });
-  fs.writeFileSync(path.join(config, 'limits.json'), JSON.stringify({ max_claimed_outer_assignments: 10 }), { mode: 0o600 }); // claiming checks below each keep their claim open; 10 is the largest allowed cap
+  fs.writeFileSync(path.join(config, 'limits.json'), JSON.stringify({ max_claimed_outer_assignments: 10, worker_recover_without_stop_proof: { dot: true, lark: true } }), { mode: 0o600 }); // claiming checks below each keep their claim open; 10 is the largest allowed cap
   fs.writeFileSync(path.join(config, 'alerts.env'), `NTFY_URL=http://127.0.0.1:${ntfy.address().port}/alert\n`, { mode: 0o600 });
   if(workers) for(const worker of Object.values(workers.workers)) worker.workspaceAllowed=true;
   if (workers) fs.writeFileSync(path.join(config, 'workers.json'), JSON.stringify(workers), { mode: 0o600 });

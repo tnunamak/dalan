@@ -12,7 +12,9 @@ if(process.argv[2]==='reserve') {
   const held=s.claimWaiterDelivery(id,0);process.send({id:held.id});setInterval(()=>{},1000);
 } else {
   for(const mode of ['idle','resume','reclaim']) {
-    let now=100000;const s=new Store(':memory:',{now:()=>now,resumeIdleMs:1,limits:{leaseMs:1000}}),id='req_wait_'+mode;
+    // Expiry requeues here only because the owner opted these workers into recovery without stop proof
+    // (worker_recover_without_stop_proof); stop-unproved-hold-test.mjs covers the default hold.
+    let now=100000;const s=new Store(':memory:',{now:()=>now,resumeIdleMs:1,limits:{leaseMs:1000,workerRecoverWithoutStopProof:{dot:true}}}),id='req_wait_'+mode;
     const rotate=()=>{if(mode==='resume')return s.resume(id,'owner');if(mode==='reclaim')s.abandon(id);return s.claim(id,'second','owner',6,null,'dot','second');};
     try {
       s.submit(payload(id),{mode:'t3',threadId:'fixture-thread'},'env','owner');const first=s.claim(id,'first','owner',6,null,'dot','first');

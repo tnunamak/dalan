@@ -94,6 +94,8 @@ function capture(store,notice) {
 {
   const {store:s,submit,advance}=fixture();
   try {
+    // A takeover of an expired claim exists only under the owner's recovery policy; without it the job stays held.
+    s.limits={...s.limits,workerRecoverWithoutStopProof:{dot:true}};
     submit('lease_fences');const old=s.claim('lease_fences','holder','owner',2,null,'dot','run-old');
     release(s,'lease_fences');advance(s.limits.leaseMs);
     assert.throws(()=>s.progress('lease_fences',old.claim_id,'late','owner',false,'dot'),/lease_expired/,'delivery release extended the old lease');

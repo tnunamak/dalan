@@ -26,7 +26,9 @@ async function startBridge(label, workerExtra, limits, extraEnv = {}) {
   const home = fs.mkdtempSync(path.join(root, `finish-handoff-${label}-`));
   const env = fixtureEnv(home, { DOT_BRIDGE_PORT: '0', DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1', DOT_BRIDGE_BIND_HOST: '127.0.0.1', DOT_BRIDGE_RESUME_IDLE_MS: '0', ...extraEnv });
   delete env.DALAN_LEGACY_PROFILE;
-  if (limits) { fs.mkdirSync(path.join(home, '.config/dalan'), { recursive: true }); fs.writeFileSync(path.join(home, '.config/dalan/limits.json'), JSON.stringify(limits), { mode: 0o600 }); }
+  // These bridges test requeue after expiry, so the owner opts dot into recovery without stop proof.
+  limits = { worker_recover_without_stop_proof: { dot: true }, ...(limits ?? {}) };
+  fs.mkdirSync(path.join(home, '.config/dalan'), { recursive: true }); fs.writeFileSync(path.join(home, '.config/dalan/limits.json'), JSON.stringify(limits), { mode: 0o600 });
   const workersFile = path.join(home, 'workers.json');
   fs.writeFileSync(workersFile, JSON.stringify({ workers: { dot: {
     connections: [{ issuer: 'https://issuer.test', subject: 'local-principal', client_id: 'fixture' }], ...workerExtra } }, default_execution: 'none' }), { mode: 0o600 });
@@ -197,7 +199,9 @@ if (process.env.DALAN_POLL_HANDOFF_FIXTURE === '1') process.exit(0);
 // Real Store, synthetic jobs and a fake clock: only a recorded start promotes the lease.
 for(const [configured,global,expected] of [[900000,1200000,900000],[undefined,1200000,600000],[1200000,750000,750000]]) {
   let now=Date.parse('2026-11-27T00:00:00.000Z');
-  const store=new Store(':memory:',{now:()=>now,limits:{leaseMs:global,...(configured===undefined?{}:{workerClaimLeaseMs:{dot:configured}})}});
+  // Expiry requeues here only because the owner opted these workers into recovery without stop proof
+  // (worker_recover_without_stop_proof); stop-unproved-hold-test.mjs covers the default hold.
+  const store=new Store(':memory:',{now:()=>now,limits:{leaseMs:global,workerRecoverWithoutStopProof:{dot:true},...(configured===undefined?{}:{workerClaimLeaseMs:{dot:configured}})}});
   try {
     const ids=['req_waiting_handoff','req_started_handoff','req_ordinary_grant'];
     for(const id of ids)store.submit(assignment(id),{mode:'none'},null,'owner');
@@ -256,7 +260,7 @@ for(const [configured,global,expected] of [[900000,1200000,900000],[undefined,12
   const worker='alpha',subject='local-principal';
   const workers=parseWorkers({workers:{[worker]:{connections:[{issuer:'issuer',subject,client_id:'fixture'}]}}});
   let now=Date.parse('2026-11-27T00:00:00Z');
-  const store=new Store(':memory:',{now:()=>now,workers,limits:{leaseMs:600000}});
+  const store=new Store(':memory:',{now:()=>now,workers,limits:{leaseMs:600000,workerRecoverWithoutStopProof:{[worker]:true}}});
   try {
     const hold=id=>{
       store.submit(assignment(id),{mode:'none'},null,'owner',false,null,'normal',null,assignment(id),null,worker);
@@ -299,7 +303,7 @@ for(const [configured,global,expected] of [[900000,1200000,900000],[undefined,12
   const worker='alpha',subject='local-principal';
   const workers=parseWorkers({workers:{[worker]:{connections:[{issuer:'issuer',subject,client_id:'fixture'}]}}});
   let now=Date.parse('2026-11-27T00:00:00Z');
-  const store=new Store(':memory:',{now:()=>now,workers,limits:{leaseMs:600000}});
+  const store=new Store(':memory:',{now:()=>now,workers,limits:{leaseMs:600000,workerRecoverWithoutStopProof:{[worker]:true}}});
   const workspace=Object.assign(Object.create(Workspace.prototype),{store,activeChecks:new Set()});
   const patch='diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1,2 +1,2 @@\n-before\n+after\n unchanged\n';
   const dir=fs.mkdtempSync(path.join(root,'handoff-preflight-'));
@@ -370,7 +374,7 @@ for(const [configured,global,expected] of [[900000,1200000,900000],[undefined,12
 // Direct takeover sees the same expiry reason and must not suppress its new epoch.
 {
   let now=Date.parse('2026-11-27T00:00:00Z');
-  const store=new Store(':memory:', {now:()=>now});
+  const store=new Store(':memory:', {now:()=>now});store.limits={...store.limits,workerRecoverWithoutStopProof:{dot:true}};
   try {
     const id='req_takeover_unstarted_handoff';
     store.submit(assignment(id),{mode:'none'},null,'owner');
@@ -413,6 +417,7 @@ for(const [configured,global,expected] of [[900000,1200000,900000],[undefined,12
 {
   let now = Date.parse('2026-11-27T01:00:00.000Z');
   const store = new Store(':memory:', {now:()=>now,resumeIdleMs:1000});
+  store.limits={...store.limits,workerRecoverWithoutStopProof:{dot:true}}; // expired claims are offered again only under the owner's policy
   try {
     const id='req_fixture_handoff_resume';
     store.submit(assignment(id), {mode:'none'}, null, 'owner');
@@ -430,6 +435,7 @@ for(const [configured,global,expected] of [[900000,1200000,900000],[undefined,12
 {
   let now = Date.parse('2026-11-27T01:00:00.000Z');
   const store = new Store(':memory:', {now:()=>now,resumeIdleMs:1000});
+  store.limits={...store.limits,workerRecoverWithoutStopProof:{dot:true}}; // expired claims are offered again only under the owner's policy
   try {
     const id='req_fixture_expired_handoff_resume', queued='req_fixture_expired_handoff_fresh';
     store.submit({...assignment(id),valid_until:new Date(now+2000).toISOString()}, {mode:'none'}, null, 'owner');
@@ -446,6 +452,7 @@ for(const [configured,global,expected] of [[900000,1200000,900000],[undefined,12
 {
   let now = Date.parse('2026-11-27T01:00:00.000Z');
   const store = new Store(':memory:', {now:()=>now,resumeIdleMs:1000});
+  store.limits={...store.limits,workerRecoverWithoutStopProof:{dot:true}}; // expired claims are offered again only under the owner's policy
   try {
     const id='req_fixture_unswept_handoff';
     store.submit(assignment(id), {mode:'none'}, null, 'owner');

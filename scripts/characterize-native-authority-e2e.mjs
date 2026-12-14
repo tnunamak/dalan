@@ -31,7 +31,8 @@ function rejectOld(s,id,claimId) {
 }
 if(process.argv[2]==='--stale-holder') {
   const [file,clock,id,claimId]=process.argv.slice(3);
-  const s=new Store(file,{now:()=>Number(clock),limits:{leaseMs:100},resumeIdleMs:0});
+  // Expiry starts a new epoch here only because the owner opted dot into recovery without stop proof.
+  const s=new Store(file,{now:()=>Number(clock),limits:{leaseMs:100,workerRecoverWithoutStopProof:{dot:true}},resumeIdleMs:0});
   try {rejectOld(s,id,claimId);} finally {s.db.close();}
 } else {
   // Constructor clock/config: store.mjs 291-319.
@@ -39,7 +40,7 @@ if(process.argv[2]==='--stale-holder') {
   const dir=mkdtempSync(join(process.env.DOT_BRIDGE_TEST_TMP??tmpdir(),'dalan-authority-'));
   const file=join(dir,'fixture.sqlite');
   let now=Date.parse('2026-11-15T00:00:00Z'),s,asserted=0,gaps=0;
-  const open=()=>new Store(file,{now:()=>now,limits:{leaseMs:100},resumeIdleMs:0});
+  const open=()=>new Store(file,{now:()=>now,limits:{leaseMs:100,workerRecoverWithoutStopProof:{dot:true}},resumeIdleMs:0});
   const gap=(id,why)=>{gaps++;console.log('GAP '+id+': '+why);};
   const submit=id=>s.submit(payload(id),{mode:'none'},null,'owner');
   // Positional claim API: store.mjs 2378-2384.

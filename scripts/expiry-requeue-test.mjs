@@ -18,7 +18,9 @@ const log=message=>console.log(`PASS ${message}`);
 const MIN=60000,HOUR=3600000,key=`whsec_${randomBytes(32).toString('base64')}`;
 let now=Date.parse('2026-10-10T16:00:00.000Z');
 const iso=ms=>new Date(ms).toISOString();
-const limits={intervalMs:10*MIN,maxCount:3,silenceMs:20*MIN,leaseMs:HOUR,laneCapacity:6,rewakeMs:90000,rewakeWindowMs:2*HOUR,breakSilenceMs:20*MIN,breakProbeMs:30*MIN,maxClaimsPerHour:30,maxToolCallsPerHour:330,maxResponseBytesPerHour:2500000};
+// Expiry requeues here only because the owner opted these workers into recovery without stop proof
+// (worker_recover_without_stop_proof); stop-unproved-hold-test.mjs covers the default hold.
+const limits={intervalMs:10*MIN,maxCount:3,silenceMs:20*MIN,leaseMs:HOUR,laneCapacity:6,rewakeMs:90000,rewakeWindowMs:2*HOUR,breakSilenceMs:20*MIN,breakProbeMs:30*MIN,maxClaimsPerHour:30,maxToolCallsPerHour:330,maxResponseBytesPerHour:2500000,workerRecoverWithoutStopProof:{dot:true}};
 const payload=(id,validUntil)=>({schema_version:1,request_id:id,brief:`expiry requeue test ${id}`,inputs:[],expected_output:'findings',execution_scope:'read-only',...(validUntil!==undefined?{prepared_at:iso(now-MIN),valid_until:validUntil}:{})});
 const fresh=(name,options={})=>{const s=new Store(join(home,`${name}.db`),{now:()=>now,capacity:6,backgroundMaxInFlight:2,limits,...options});s.subscribe('sub_a','http://127.0.0.1/hook',key,new Date(now+48*HOUR).toISOString());return s;};
 const seed=(s,n)=>{for(let i=0;i<n;i++){const id=`seed_${i}`;s.submit(payload(id,iso(now+HOUR)),{mode:'none'},'','owner');s.claim(id,'dot','local-principal',6);}};

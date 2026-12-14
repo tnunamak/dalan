@@ -472,7 +472,9 @@ function freshPrepFixture(t,ids,limits={}) {
 test('WorkerCeilingRetainsUnverifiedHostCharge',async t=>{
   const ids=['worker_host_charge_held','worker_host_charge_ready'];
   const peerWorker='fixture-other-worker';
-  const {store,grant,at}=freshPrepFixture(t,ids,{workerMaxClaims:{[worker]:1,[peerWorker]:1}});
+  // Expiry requeues here only because the owner opted these workers into recovery without stop proof
+  // (worker_recover_without_stop_proof); stop-unproved-hold-test.mjs covers the default hold.
+  const {store,grant,at}=freshPrepFixture(t,ids,{workerMaxClaims:{[worker]:1,[peerWorker]:1},workerRecoverWithoutStopProof:{[worker]:true}});
   const held=grant(ids[0],'host-charge-first',null);
   const add=store.db.prepare(`INSERT INTO check_jobs
     (id,request_id,claim_id,check_id,diff_sha256,status,started_at,stop_verified)

@@ -10,7 +10,9 @@ import { dropEmptyPost54FixtureState } from '../src/test-support/pre-worker-fixt
 
 const root=fs.mkdtempSync(path.join(process.env.TMPDIR??os.tmpdir(),'dalan-bridge-grant-lease-'));
 const file=path.join(root,'bridge.db');
-const limits={leaseMs:2000};
+// Expiry requeues here only because the owner opted these workers into recovery without stop proof
+// (worker_recover_without_stop_proof); stop-unproved-hold-test.mjs covers the default hold.
+const limits={leaseMs:2000,workerRecoverWithoutStopProof:{dot:true,muse:true}};
 let now=Date.parse('2026-10-30T12:00:00.000Z');
 const open=(name=file,leaseMs=limits.leaseMs)=>new Store(name,{now:()=>now,limits:{...limits,leaseMs},resumeIdleMs:0});
 const payload=id=>({schema_version:1,request_id:id,brief:'grant lease test',inputs:[],expected_output:'lease evidence',execution_scope:'read-only'});
@@ -98,7 +100,7 @@ try {
   assert.throws(()=>store.progress('req_persist',persisted.claim_id,'expired authority','local-principal'),/lease_expired/,'old authority remained usable at its deadline');
   // Worker policy caps the persisted lease, including sliding and explicit renewal.
   const cap=900000, hour=3600000;
-  const capped=new Store(path.join(root,'worker-cap.db'),{now:()=>now,limits:{leaseMs:hour,workerClaimLeaseMs:{muse:cap}},
+  const capped=new Store(path.join(root,'worker-cap.db'),{now:()=>now,limits:{leaseMs:hour,workerClaimLeaseMs:{muse:cap},workerRecoverWithoutStopProof:{dot:true,muse:true}},
     workers:parseWorkers({workers:{dot:{connections:[{issuer:'issuer',subject:'dot',client_id:'dot'}]},muse:{connections:[{issuer:'issuer',subject:'muse',client_id:'muse'}]}}})});
   try {
     const row=id=>capped.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id);

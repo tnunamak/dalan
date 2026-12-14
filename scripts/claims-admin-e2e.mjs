@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import http from 'node:http';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
@@ -22,6 +22,9 @@ const cli=(...args)=>new Promise(done=>{const c=spawn(process.execPath,['bin/dal
 const admin=(route,method='GET',body=null,headers={})=>new Promise((done,fail)=>{const bytes=body?JSON.stringify(body):'';const req=http.request({socketPath:join(home,'.local/share/dalan/admin.sock'),path:route,method,headers:{'content-type':'application/json','content-length':Buffer.byteLength(bytes),...headers}},res=>{let t='';res.on('data',b=>t+=b);res.on('end',()=>done({status:res.statusCode,value:JSON.parse(t)}));});req.on('error',fail);req.end(bytes);});
 let service=null,side=null;
 try {
+  // The takeover below needs the owner's opt-in: without it an expired claim stays with its run (stop_unproved).
+  await mkdir(join(home,'.config/dalan'),{recursive:true,mode:0o700});
+  await writeFile(join(home,'.config/dalan/limits.json'),JSON.stringify({worker_recover_without_stop_proof:{dot:true}}),{mode:0o600});
   service=spawn(process.execPath,['src/server.mjs'],{cwd:repo,env,stdio:['ignore','pipe','pipe']});
   let out='';service.stdout.on('data',b=>{out+=b;port=portFromListeningBanner(out);});service.stderr.on('data',b=>process.stderr.write(b));
   for(let i=0;i<100&&!(port&&out.includes('admin socket'));i++) await sleep(100);

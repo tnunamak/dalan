@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import {Store,UNCERTAIN_DELIVERY_MAX_AGE_MS} from '../src/store.mjs';
 for(const route of ['idle','resume','reclaim']) {
   let now=Date.parse('2026-10-29T00:00:00Z');
-  const s=new Store(':memory:',{now:()=>now,resumeIdleMs:1,limits:{leaseMs:1000}}),id='req_unknown_'+route;
+  // Expiry requeues here only because the owner opted these workers into recovery without stop proof
+  // (worker_recover_without_stop_proof); stop-unproved-hold-test.mjs covers the default hold.
+  const s=new Store(':memory:',{now:()=>now,resumeIdleMs:1,limits:{leaseMs:1000,workerRecoverWithoutStopProof:{dot:true}}}),id='req_unknown_'+route;
   const rotate=()=>{if(route==='resume')return s.resume(id,'owner');if(route==='reclaim')s.abandon(id);return s.claim(id,'second','owner',6,null,'dot','second');};
   try {
     s.submit({schema_version:1,request_id:id,brief:'unknown effect fence',inputs:[],expected_output:'one result',execution_scope:'read-only'},{mode:'t3',threadId:'fixture-thread'},'fixture-environment','owner');

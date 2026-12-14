@@ -63,7 +63,9 @@ test('C1: slow old failures cannot starve a newer result',t=>{
 test('C2: committed finish retry survives expiry and reopen without granting new writes',t=>{
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-bridge-finish-retry-'));
   let now=Date.parse('2026-10-27T12:00:00Z');
-  const file=path.join(dir,'bridge.db');let store=new Store(file,{now:()=>now});
+  // Resume at a new epoch after expiry exists only under the owner's recovery policy for this worker.
+  const recover=s=>{s.limits={...s.limits,workerRecoverWithoutStopProof:{dot:true}};return s;};
+  const file=path.join(dir,'bridge.db');let store=recover(new Store(file,{now:()=>now}));
   t.after(()=>{store.db.close();fs.rmSync(dir,{recursive:true,force:true});});
   const id='req_finished';store.submit(payload(id),{mode:'none'},null,'owner');
   const original=store.claim(id,'holder');
@@ -74,7 +76,7 @@ test('C2: committed finish retry survives expiry and reopen without granting new
   const claim=store.resume(id,'local-principal');
   const receipt=finish(store,id,claim);
   const activity=store.get(id).claim.last_claim_activity_at,lease=store.limits.leaseMs;
-  store.db.close();now+=lease;store=new Store(file,{now:()=>now});
+  store.db.close();now+=lease;store=recover(new Store(file,{now:()=>now}));
   assert.equal(store.leaseExpired(store.get(id).claim),true);
   const duplicate=finish(store,id,claim);
   assert.equal(duplicate.receipt_id,receipt.receipt_id);assert.equal(duplicate.duplicate,true);
@@ -132,6 +134,8 @@ test('C2: MCP returns the committed receipt after reopening beyond the lease',as
 
 ['none','t3'].forEach(delivery=>test(`C3: ${delivery} repeats identical questions after an answer and a new epoch`,async t=>{
   const {store,id,claim,advance}=fixture(t,delivery);let currentClaim=claim;
+  // A new epoch after expiry exists only under the owner's recovery policy for this worker.
+  store.limits={...store.limits,workerRecoverWithoutStopProof:{dot:true}};
   const sent=[];
   const destination=createT3Destination({store,quiet:()=>null,inspectThread:async()=>({state:'active'}),callT3:async(argv,text)=>sent.push(text),env:{}});
   const ask=()=>store.progress(id,currentClaim.claim_id,question);

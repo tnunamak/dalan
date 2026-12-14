@@ -15,7 +15,9 @@ function fixture(mode, delivery='t3') {
   const home=path.join(root,String(++serial));fs.mkdirSync(home,{mode:0o700});
   let now=Date.parse('2026-01-01T00:00:00Z');
   const store=new Store(path.join(home,'bridge.sqlite'),{now:()=>now,resumeIdleMs:mode==='idle'?1:0});
-  store.limits={...store.limits,leaseMs:60000};
+  // Expiry requeues here only because the owner opted these workers into recovery without stop proof
+  // (worker_recover_without_stop_proof); stop-unproved-hold-test.mjs covers the default hold.
+  store.limits={...store.limits,leaseMs:60000,workerRecoverWithoutStopProof:{dot:true}};
   const id='question-'+serial;
   store.submit({schema_version:1,request_id:id,brief:'Synthetic question fence',
     inputs:[],scope_paths:[],execution_scope:'read-only',expected_output:'Synthetic result'},

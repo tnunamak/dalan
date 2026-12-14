@@ -38,7 +38,11 @@ function seed(home,{paused=false,webhookUrl=null,expireQueued=true,expireLease=t
     // Clear the same-boot monotonic deadline too; otherwise it, not the wall-clock deadline, decides expiry.
     store.db.prepare("UPDATE claims SET lease_deadline_at=?,lease_boot_id=NULL,lease_deadline_monotonic_ms=NULL WHERE request_id='claimed_lease'").run(new Date(Date.now()-1000).toISOString());
   }
+  // Expiry requeues here only because the owner opted these workers into recovery without stop proof
+  // (worker_recover_without_stop_proof); stop-unproved-hold-test.mjs covers the default hold.
   store.db.close();
+  fs.mkdirSync(path.join(home,'.config/dot-bridge'),{recursive:true});
+  fs.writeFileSync(path.join(home,'.config/dot-bridge/limits.json'),JSON.stringify({worker_recover_without_stop_proof:{dot:true}}),{mode:0o600});
   return {dbPath};
 }
 

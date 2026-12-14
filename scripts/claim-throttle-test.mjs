@@ -11,7 +11,9 @@ import { parseWorkers } from '../src/workers.mjs';
 
 const MIN=60000, GAP=20000, CAP=8, dir=mkdtempSync(join(tmpdir(),'dalan-claim-throttle-'));
 let now=Date.parse('2026-11-25T00:00:00.000Z');
-const base={intervalMs:10*MIN,maxCount:3,silenceMs:20*MIN,leaseMs:60*MIN};
+// Expiry requeues here only because the owner opted these workers into recovery without stop proof
+// (worker_recover_without_stop_proof); stop-unproved-hold-test.mjs covers the default hold.
+const base={intervalMs:10*MIN,maxCount:3,silenceMs:20*MIN,leaseMs:60*MIN,workerRecoverWithoutStopProof:{dot:true,muse:true}};
 const open=(name,limits,options={})=>{
   const s=new Store(join(dir,`${name}.db`),{now:()=>now,random:()=>0.5,capacity:CAP,limits:{...base,...limits},...options});
   const connections=subject=>[{issuer:'issuer',subject,client_id:'client'}];

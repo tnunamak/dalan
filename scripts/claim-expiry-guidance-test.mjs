@@ -7,7 +7,8 @@ const root=process.env.DOT_BRIDGE_TEST_TMP??path.join(os.homedir(),'.tmp');
 fs.mkdirSync(root,{recursive:true});
 const dir=fs.mkdtempSync(path.join(root,'claim-guidance-'));
 let now=100000;
-const store=new Store(path.join(dir,'state.db'),{now:()=>now,limits:{leaseMs:100}});
+// dot opts into recovery without stop proof, so the sweep requeues and a new claim starts a new epoch.
+const store=new Store(path.join(dir,'state.db'),{now:()=>now,limits:{leaseMs:100,workerRecoverWithoutStopProof:{dot:true}}});
 const make=id=>{
   store.submit({schema_version:1,request_id:id,brief:'guidance',inputs:[],expected_output:'one',execution_scope:'read-only'},{mode:'none'},null,'owner');
   return store.claim(id,'worker','subject',10);
@@ -52,7 +53,7 @@ try {
   assert.equal(Object.hasOwn(loadRedeliveryLimits(limitsFile),'workerHeartbeatMs'),false,'missing heartbeat configuration remains absent');
   fs.writeFileSync(limitsFile,JSON.stringify({worker_heartbeat_ms:valid}),{mode:0o600});
   assert.deepEqual(loadRedeliveryLimits(limitsFile).workerHeartbeatMs,valid);
-  const configured=new Store(path.join(dir,'heartbeat.db'),{now:()=>now,limits:{leaseMs:480000,workerHeartbeatMs:{dot:120000}}});
+  const configured=new Store(path.join(dir,'heartbeat.db'),{now:()=>now,limits:{leaseMs:480000,workerHeartbeatMs:{dot:120000},workerRecoverWithoutStopProof:{dot:true}}});
   try {
     configured.submit({schema_version:1,request_id:'heartbeat',brief:'guidance',inputs:[],expected_output:'one',execution_scope:'read-only'},{mode:'none'},null,'owner');
     const first=configured.claim('heartbeat','worker','subject',10);

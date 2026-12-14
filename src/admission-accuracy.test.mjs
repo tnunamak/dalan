@@ -15,7 +15,10 @@ test('operator sees exact first admission versus attempt-fenced starts, not repl
   const dbPath=join(dir,'bridge.db');
   let now=Date.now()-20*60_000;
   const nowISO=()=>new Date(now).toISOString();
+  // Expiry requeues here only because the owner opted these workers into recovery without stop proof
+  // (worker_recover_without_stop_proof); stop-unproved-hold-test.mjs covers the default hold.
   const store=new Store(dbPath,{now:()=>now});
+  store.limits={...store.limits,workerRecoverWithoutStopProof:{dot:true}};
   const owner='synthetic-owner', subject='synthetic-worker', none={mode:'none'};
   const storeForecast=store.admissionForQueuedRequest.bind(store);
   let suppliedForecast, calls=0;

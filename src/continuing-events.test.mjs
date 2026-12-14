@@ -45,6 +45,8 @@ test('old retained history is backfilled as history only; a filtered empty page 
 test('accepted then unstarted loss is not a start; stale attempts cannot answer',()=>fixture(file=>{
   let time=Date.now();
   const store=new Store(file,{now:()=>time});
+  // The owner opted dot into recovery without stop proof, so this lease expiry requeues the job for a new attempt.
+  store.limits={...store.limits,workerRecoverWithoutStopProof:{dot:true}};
   const job='fixture_late_attempt';
   try{
     store.submit(payload(job),none,null,owner);

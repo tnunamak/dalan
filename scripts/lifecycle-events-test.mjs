@@ -11,7 +11,9 @@ import { lifecycleMetrics, retainLifecycle, backfillLifecycle, explainMetrics } 
 
 const MIN=60000, HOUR=60*MIN, DAY=24*HOUR, LEASE=HOUR, dir=mkdtempSync(join(tmpdir(),'dalan-bridge-lifecycle-'));
 let now=Date.parse('2026-10-08T00:00:00.000Z');
-const limits={intervalMs:10*MIN,maxCount:3,silenceMs:20*MIN,leaseMs:LEASE,laneCapacity:2};
+// Expiry requeues here only because the owner opted these workers into recovery without stop proof
+// (worker_recover_without_stop_proof); stop-unproved-hold-test.mjs covers the default hold.
+const limits={intervalMs:10*MIN,maxCount:3,silenceMs:20*MIN,leaseMs:LEASE,laneCapacity:2,workerRecoverWithoutStopProof:{dot:true,muse:true}};
 const open=name=>new Store(join(dir,`${name}.db`),{now:()=>now,random:()=>0.5,capacity:2,limits});
 const payload=(id,extra={})=>({schema_version:1,request_id:id,brief:`lifecycle ${id}`,inputs:[],expected_output:'one result',execution_scope:'read-only',...extra});
 const events=(s,id)=>s.db.prepare('SELECT type,actor,source,reason,claim_id,epoch FROM lifecycle_events WHERE request_id=? ORDER BY id').all(id).map(e=>({...e}));

@@ -13,7 +13,9 @@ process.env.DOT_BRIDGE_RESUME_IDLE_MS='0';
 
 const MIN=60000, LEASE=60*MIN, dir=mkdtempSync(join(tmpdir(),'dalan-bridge-claim-epoch-'));
 let now=Date.parse('2026-10-08T00:00:00.000Z');
-const limits={intervalMs:10*MIN,maxCount:3,silenceMs:20*MIN,leaseMs:LEASE};
+// Expiry requeues here only because the owner opted these workers into recovery without stop proof
+// (worker_recover_without_stop_proof); stop-unproved-hold-test.mjs covers the default hold.
+const limits={intervalMs:10*MIN,maxCount:3,silenceMs:20*MIN,leaseMs:LEASE,workerRecoverWithoutStopProof:{dot:true}};
 const open=(name,options={})=>new Store(join(dir,`${name}.db`),{now:()=>now,random:()=>0.5,capacity:6,limits,...options});
 const payload=id=>({schema_version:1,request_id:id,brief:`epoch test ${id}`,inputs:[],expected_output:'one result',execution_scope:'read-only'});
 const row=(s,id)=>s.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id);

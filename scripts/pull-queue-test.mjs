@@ -74,7 +74,10 @@ try {
     const connections={alpha:live.alpha[0],beta:live.beta[0]},owner=randomUUID();
     const profile=parseWorkers({workers:{alpha:{},beta:{}},default_execution:'worker'},{builtin:true,builtinConnectionIds:worker=>live[worker]??[]});
     let now=Date.now();
+    // Expiry requeues here only because the owner opted these workers into recovery without stop proof
+    // (worker_recover_without_stop_proof); stop-unproved-hold-test.mjs covers the default hold.
     const store=new Store(path.join(root,'manual-'+failure+'.db'),{workers:profile,destinationProfile:()=>profile,connectionIsLive:id=>Object.values(live).flat().includes(id),now:()=>now});
+    store.limits={...store.limits,workerRecoverWithoutStopProof:{alpha:true,beta:true}};
     const admit=worker=>{if(!profile.workers.has(worker)||!live[worker]?.length)throw new Error('worker unavailable');};
     const options={delivery:{mode:'none'},environmentId:'',execution:'worker',review:false,priority:'normal',meta:null};
     const create=(id,allowed)=>{
@@ -185,6 +188,8 @@ try {
   await adapter.init();await adapter.reset();await adapter.killServer();
   const workers={workers:Object.fromEntries(['W1','W2','W3'].map((subject,i)=>[['alpha','beta','stranger'][i],{connections:[{issuer:`http://127.0.0.1:${adapter.jwksPort}/realms/fake`,subject,client_id:'pull-test'}],repos:[]}]))};
   const workerFile=path.join(adapter.home,'.config/dot-bridge/workers.json');fs.writeFileSync(workerFile,JSON.stringify(workers),{mode:0o600});
+  const limitsFile=path.join(adapter.home,'.config/dot-bridge/limits.json');
+  fs.writeFileSync(limitsFile,JSON.stringify({...JSON.parse(fs.readFileSync(limitsFile,'utf8')),worker_recover_without_stop_proof:{alpha:true,beta:true,stranger:true}}),{mode:0o600});
   adapter.token=subject=>{const head=Buffer.from(JSON.stringify({alg:'RS256',kid:'conf',typ:'JWT'})).toString('base64url'),body=Buffer.from(JSON.stringify({iss:`http://127.0.0.1:${adapter.jwksPort}/realms/fake`,aud:'https://dot-bridge.example.test',exp:Math.floor(Date.now()/1000)+3600,sub:subject,azp:'pull-test',scope:'dot-bridge.read dot-bridge.work'})).toString('base64url'),input=`${head}.${body}`;return `${input}.${sign('RSA-SHA256',Buffer.from(input),adapter.privateKey).toString('base64url')}`;};
   await adapter.startServer();
   const payload=assignment('req_pull_http'),body={assignment:payload,routing:policy,owner_token:owner,delivery:'none',execution:'worker'};

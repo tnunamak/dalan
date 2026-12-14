@@ -22,7 +22,10 @@ async function fixture(t, { claimMs = 20_000, hardMs = null, wallMs = command.ha
   let starts = 0, acquisitions = 0;
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lent-claim-'));
   const store = new Store(':memory:', { now: () => now });
+  // Expiry requeues here only because the owner opted these workers into recovery without stop proof
+  // (worker_recover_without_stop_proof); stop-unproved-hold-test.mjs covers the default hold.
   store.limits.workerClaimSilenceMs = { [worker]: 10_000 };
+  store.limits.workerRecoverWithoutStopProof = { [worker]: true };
   if (capMs !== null) store.limits.workerRunCapMs = { [worker]: capMs };
   t.after(() => { store.db.close(); fs.rmSync(root, { recursive: true, force: true }); });
   const systemd = {

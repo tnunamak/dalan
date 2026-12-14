@@ -1077,9 +1077,10 @@ function notifyStalePrCancellation(requestId) {
     json(waiter.res,200,waitSummary(requestId));
   }
 }
-// Abandon claims whose lease ran out (Store.sweepStaleLeases): the row is requeued and its lane is free.
+// Expired claims (Store.sweepStaleLeases): held as stop_unproved, or requeued for a worker whose owner allows recovery without stop proof.
 function sweepStaleLeases(options) {
   const ids=store.sweepStaleLeases(20,options);
+  if(ids.held?.length) log({kind:'claims_stop_unproved',count:ids.held.length,request_ids:ids.held});
   const idle=[],hard=[],capped=[],unstarted=[],silent=[],lost=[];
   for(const id of ids) {
     const claim=store.db.prepare('SELECT run_timeout_ms,claimed_at,lease_deadline_at,worker,abandon_reason FROM claims WHERE request_id=?').get(id);

@@ -21,15 +21,17 @@ export function approve(auth,name,worker='dot',replace=false,grantId='grant-'+na
   if(!auth.reserve(pairing.code))throw new Error('reserve failed');
   return {...auth.commitApproval({code:pairing.code,worker,grantId,snapshot,replace}),grantId,client_id};
 }
-export function fixture(t) {
+// recover: opt dot into worker_recover_without_stop_proof, so an expiry requeues (takeover and idle rotation exist only then).
+export function fixture(t,{recover=false}={}) {
   const dir=fs.mkdtempSync(path.join(root,'store-')),file=path.join(dir,'bridge.db');
   const auth=new AsStore(path.join(dir,'as.sqlite'));
   let now=Date.now();
   const profile=workers.parseWorkers({default_execution:'worker',workers:{dot:{destination:declaration,guidance:'resume'},other:{destination:declaration}}},{builtin:true,builtinConnectionIds:w=>auth.liveConnectionIds(w)});
   const options={workers:profile,destinationProfile:()=>profile,now:()=>now,resumeIdleMs:1,connectionIsLive:c=>auth.connectionIsLive(c)};
-  let store=new Store(file,options);
+  const open=()=>{const s=new Store(file,options);if(recover)s.limits={...s.limits,workerRecoverWithoutStopProof:{dot:true}};return s;};
+  let store=open();
   t.after(()=>{store.db.close();auth.close();fs.rmSync(dir,{recursive:true,force:true});});
-  const f={auth,profile,clock:ms=>now+=ms,restart:()=>{store.db.close();store=new Store(file,options);},get store(){return store;},
+  const f={auth,profile,clock:ms=>now+=ms,restart:()=>{store.db.close();store=open();},get store(){return store;},
     approve:(name,w='dot',replace=false)=>approve(auth,name,w,replace)};
   f.submit=(id='req_statechart',revision=workers.destinationDisclosure(profile,'dot','worker',assignment(id)).revision)=>store.submit(assignment(id),{mode:'none'},'','owner',false,null,'normal',{source:'agent'},assignment(id),null,'dot','worker','worker',null,null,null,null,revision);
   f.claim=(id='req_statechart',who='run',acq='acq',conn=f.a.connection_id)=>store.claim(id,who,'owner',100,null,'dot',acq,10,null,conn);

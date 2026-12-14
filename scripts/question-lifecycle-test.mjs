@@ -10,14 +10,16 @@ import { messageFor } from '../src/destinations/t3.mjs';
 
 if(process.argv[2]==='--answer-racer') {
   const [file,id,text,clock]=process.argv.slice(3);
-  const store=new Store(file,{now:()=>Number(clock),limits:{leaseMs:100}});
+  // Expiry requeues here only because the owner opted these workers into recovery without stop proof
+  // (worker_recover_without_stop_proof); stop-unproved-hold-test.mjs covers the default hold.
+  const store=new Store(file,{now:()=>Number(clock),limits:{leaseMs:100,workerRecoverWithoutStopProof:{dot:true}}});
   try { store.answerQuestion(id,'Q',text);console.log(JSON.stringify({won:true})); }
   catch(error) { assert.equal(error.code,'ALREADY_ANSWERED');console.log(JSON.stringify({won:false})); }
   finally {store.db.close();}
 } else {
   const root=fs.mkdtempSync(path.join(process.env.DOT_BRIDGE_TEST_TMP??os.tmpdir(),'ql-'));
   const file=path.join(root,'state.db');let now=1000000;
-  const open=()=>new Store(file,{now:()=>now,limits:{leaseMs:100},resumeIdleMs:0});
+  const open=()=>new Store(file,{now:()=>now,limits:{leaseMs:100,workerRecoverWithoutStopProof:{dot:true}},resumeIdleMs:0});
   let store=open();
   const payload=id=>({schema_version:1,request_id:id,brief:'structured question fixture',inputs:[],expected_output:'one answer',execution_scope:'read-only'});
   const job=id=>{store.submit(payload(id),{mode:'none'},null,'owner');return store.claim(id,'W1','subject-1',100);};

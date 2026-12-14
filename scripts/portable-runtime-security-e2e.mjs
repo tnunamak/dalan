@@ -42,6 +42,9 @@ class Bridge {
     delete this.env.DALAN_LEGACY_PROFILE; // these tests exercise the missing-profile refusal; the shared fixture env opts in
     fs.mkdirSync(this.config, { recursive: true });
     fs.writeFileSync(path.join(this.config, 'workers.json'), JSON.stringify({ workers: { dot: {workspaceAllowed:true,repos:['test/runtime']}, lark: {workspaceAllowed:true,repos:['test/runtime']}, duet: {workspaceAllowed:true,repos:['test/runtime']} } }), { mode: 0o600 });
+    // Expiry requeues here only because the owner opted these workers into recovery without stop proof
+    // (worker_recover_without_stop_proof); stop-unproved-hold-test.mjs covers the default hold.
+    fs.writeFileSync(path.join(this.config, 'limits.json'), JSON.stringify({ worker_recover_without_stop_proof: { dot: true, lark: true, duet: true } }), { mode: 0o600 });
     must(this.cli(['as-init', '--public-url', this.url]).code === 0, 'as-init failed (output withheld)');
     this.secret = randomBytes(32).toString('hex');
     fs.writeFileSync(path.join(this.config, 'env'), `BRIDGE_PATH_SECRET=${this.secret}\n`, { mode: 0o600 });

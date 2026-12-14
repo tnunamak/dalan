@@ -60,6 +60,9 @@ async function fixture(name) {
   const { parseWorkers } = await workersModule();
   let now = Date.parse('2026-10-22T00:00:00Z');
   const store = new Store(path.join(root, `${name}.db`), { now: () => now, capacity: 6, workers: parseWorkers(profileJson) });
+  // Expired claims resume or move to another run here only because the owner opted these workers into recovery
+  // without stop proof (worker_recover_without_stop_proof); stop-unproved-hold-test.mjs covers the default hold.
+  store.limits = { ...store.limits, workerRecoverWithoutStopProof: { dot:true, lark:true, grok:true } };
   const future = new Date(now + hours(48)).toISOString();
   const subs = {};
   for (const worker of ['dot', 'lark', 'grok']) { subs[worker] = `sub_${worker}`; store.subscribe(subs[worker], `http://127.0.0.1/${worker}`, 'whsec_test', future, 'owner', worker, profileJson.workers[worker].connections[0]); }
@@ -562,12 +565,12 @@ await check('claim admission counts recorded lanes after either profile switch a
   const {parseWorkers,LEGACY_PROFILE}=await workersModule(),profile=parseWorkers(profileJson);
   for(const reverse of [false,true]) {
     const file=path.join(root,`admission-switch-${reverse}.db`);
-    let now=Date.parse('2026-10-22T00:00:00Z'),store=new Store(file,{now:()=>now,capacity:2,workers:reverse?profile:LEGACY_PROFILE});
+    let now=Date.parse('2026-10-22T00:00:00Z'),store=new Store(file,{now:()=>now,capacity:2,workers:reverse?profile:LEGACY_PROFILE});store.limits={...store.limits,workerRecoverWithoutStopProof:{dot:true,lark:true,grok:true}};
     const ids=Array.from({length:3},()=>rid('admission'));
     for(const id of ids) store.submit(assignment(id),{mode:'none'},null,'owner');
     const claims=ids.slice(0,2).map(id=>store.claim(id,'dot','owner',2,null,'dot','admission-run'));
     const recorded=store.db.prepare('SELECT request_id,lane_key,lane_scope FROM claims ORDER BY request_id').all();
-    store.db.close();store=new Store(file,{now:()=>now,capacity:2,workers:reverse?LEGACY_PROFILE:profile});
+    store.db.close();store=new Store(file,{now:()=>now,capacity:2,workers:reverse?LEGACY_PROFILE:profile});store.limits={...store.limits,workerRecoverWithoutStopProof:{dot:true,lark:true,grok:true}};
     assert.throws(()=>store.claim(ids[2],'dot','owner',2),/capacity_full/);
     assert.deepEqual(store.db.prepare('SELECT request_id,lane_key,lane_scope FROM claims ORDER BY request_id').all(),recorded);
     assert.equal(store.subscriptionFreeLanes({principal:'owner',worker:'dot'},2,2),0);

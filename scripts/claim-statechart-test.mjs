@@ -68,20 +68,24 @@ test('RevokedCannotCommit control: a live connection commits one finish with the
   assert.equal(s.assignment.status,'finished');assert.equal(s.reports.length,1);assert.equal(s.reports[0].claim_id,a.claim_id);
 });
 
-// The exact transition a lease sweep must make for a dead holder: sweep returns the id, the job is queued again,
-// the claim is abandoned for lease_expired and the log shows one abandoned event by actor system. Both tests below require this same transition.
-function assertSweptAsLeaseExpired(a,swept,s) {
-  assert.deepEqual(swept,[ID]);
-  assert.equal(s.assignment.status,'queued');assert.equal(s.assignment.cancelled_reason,null);
-  assert.equal(s.claims.length,1);assert.equal(s.claims[0].claim_id,a.claim_id);
-  // The stored reason is `lease_expired` plus a diagnostic suffix, for example `lease_expired: 0 calls, no workspace tool`.
-  const reason=/^lease_expired(: .+)?$/;
-  assert.equal(s.claims[0].state,'abandoned');assert.match(s.claims[0].abandon_reason,reason);
-  const abandoned=s.lifecycle.filter(e=>e.type==='abandoned');
-  assert.equal(abandoned.length,1);
-  assert.deepEqual({...abandoned[0],reason:undefined},{claim_id:a.claim_id,epoch:1,type:'abandoned',actor:'system',reason:undefined});
-  assert.equal(abandoned[0].reason,s.claims[0].abandon_reason);assert.match(abandoned[0].reason,reason);
+// The exact transition a lease sweep must make for a dead holder: expiry is not stop proof, so the sweep abandons
+// nothing. It reports the id as held, keeps the claim active (its lane stays charged), and logs one stop-unproved
+// revoke by actor system. The job is not stuck silently: an owner abandon is recorded and requeues it.
+function assertHeldStopUnproved(f,a,swept,s) {
+  assert.deepEqual([...swept],[]);assert.deepEqual(swept.held,[ID]);
+  assert.equal(s.assignment.status,'claimed');assert.equal(s.assignment.cancelled_reason,null);
+  assert.equal(s.claims.length,1);assert.equal(s.claims[0].claim_id,a.claim_id);assert.equal(s.claims[0].state,'active');
+  assert.equal(s.lifecycle.filter(e=>e.type==='abandoned').length,0);
+  const held=s.lifecycle.filter(e=>e.type==='revoke_grant');
+  assert.equal(held.length,1);assert.equal(held[0].actor,'system');assert.match(held[0].reason,/^stop_unproved: lease_expired(: .+)?$/);
   assert.deepEqual(s.reports,[]);
+  assert.equal(f.store.stopUnprovedHold(ID,a.claim_id)?.epoch,1);
+  f.store.abandon(ID,{actor:'operator',reason:'owner checked the run stopped'});
+  const released=stateOf(db(f),ID);
+  assert.equal(released.assignment.status,'queued');assert.equal(released.claims[0].state,'abandoned');
+  assert.ok(!f.store.stopUnprovedHold(ID,a.claim_id),'the owner abandon resolves the hold');
+  const row=db(f).prepare('SELECT resolution,resolved_by FROM stop_unproved_holds WHERE request_id=?').get(ID);
+  assert.equal(row.resolution,'owner_released');assert.match(row.resolved_by,/^operator: owner checked the run stopped$/);
 }
 function deadHolder(f,{withBreak}) {
   const a=claimed(f);
@@ -94,16 +98,16 @@ function deadHolder(f,{withBreak}) {
   assert.equal(f.store.leaseExpired(row),true);assert.equal(stateOf(db(f),ID).assignment.status,'claimed');
   return a;
 }
-test('NoStuck: expired dead holder is swept during a usage break',async t=>{
+test('NoStuck: expired dead holder is held visibly during a usage break',async t=>{
   const f=fixture(t);const a=deadHolder(f,{withBreak:true});
   const swept=f.store.sweepStaleLeases(); // an operation error fails the test
   const after=stateOf(db(f),ID);
-  await t.test('desired contract',()=>assertSweptAsLeaseExpired(a,swept,after));
+  await t.test('desired contract',()=>assertHeldStopUnproved(f,a,swept,after));
 });
-test('NoStuck control: the same dead holder is swept with no usage break',t=>{
+test('NoStuck control: the same dead holder is held visibly with no usage break',t=>{
   const f=fixture(t);const a=deadHolder(f,{withBreak:false});
   const swept=f.store.sweepStaleLeases();
-  assertSweptAsLeaseExpired(a,swept,stateOf(db(f),ID));
+  assertHeldStopUnproved(f,a,swept,stateOf(db(f),ID));
 });
 
 // Known limit (SECURITY.md, "Known limits"): a queued job whose approved destination drifted and that has no deadline is not
@@ -147,8 +151,8 @@ test('CancelWins: cancelled finish keeps audit evidence, no result',t=>{
   assert.equal(f.store.get('req_statechart').report,null);assert.equal(f.store.db.prepare('SELECT count(*) n FROM late_evidence').get().n,1);
 });
 
-test('fresh, idle rotation and takeover refuse drift; ordinary expiry frees dead claim',t=>{
-  const f=fixture(t);f.submit();const a=f.claim();
+test('fresh, idle rotation and takeover refuse drift; ordinary expiry frees dead claim under the recovery policy',t=>{
+  const f=fixture(t,{recover:true});f.submit();const a=f.claim();
   assert.equal(f.store.mayAct('other','req_statechart'),false);
   f.approve('B','dot',true);f.clock(11);
   const b=f.auth.liveConnectionIds('dot')[0];

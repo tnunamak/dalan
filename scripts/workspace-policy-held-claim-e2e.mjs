@@ -138,10 +138,11 @@ try {
   fs.writeFileSync(workersFile,'{ invalid json',{mode:0o600});
   const expiredFinish=await rawTool('finish',{request_id:expiredRequest,claim_id:expiredClaim.claim_id,outcome:'completed',summary:'expired claim',result:'must be refused'});
   assert.equal(expiredFinish.isError,true,'expired claim cannot use the broken-policy fallback');assert.match(expiredFinish.content[0].text,/lease_expired/);assert.equal(stateOf(expiredRequest).report,null);
-  // The live lease sweeper may already have requeued this expired claim.
-  // Exercise that order deterministically; cancellation accepts either state.
+  // The live lease sweeper may already have held this expired claim. Exercise that order deterministically:
+  // expiry is not stop proof, so the sweep keeps the claim and its lane and records a stop-unproved hold.
   withStore(store=>{store.startedMs=0;store.sweepStaleLeases();});
-  assert.equal(activeClaims(expiredRequest),0,'the sweeper has already released the expired claim');
+  assert.equal(activeClaims(expiredRequest),1,'an expired claim stays held until stop evidence or an owner action');
+  assert.ok(withStore(store=>store.stopUnprovedHold(expiredRequest,expiredClaim.claim_id)),'the sweep records the stop-unproved hold');
   withStore(store=>store.cancel(expiredRequest,'fixture cleanup after expired-claim refusal'));
 
   writeWorkers(true);const held=submit('read-only'),heldClaim=await tool('claim',{request_id:held,claimant:'held'});

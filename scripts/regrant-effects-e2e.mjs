@@ -22,7 +22,9 @@ async function until(test,label){for(let i=0;i<300;i++){if(await test())return;a
 let adapter;
 try {
   for(const route of ['idle','resume','abandon']) {
-    let now=100000;const store=new Store(path.join(temp,`${route}.db`),{now:()=>now,resumeIdleMs:10,limits:{leaseMs:1000}});
+    // Expiry requeues here only because the owner opted these workers into recovery without stop proof
+    // (worker_recover_without_stop_proof); stop-unproved-hold-test.mjs covers the default hold.
+    let now=100000;const store=new Store(path.join(temp,`${route}.db`),{now:()=>now,resumeIdleMs:10,limits:{leaseMs:1000,workerRecoverWithoutStopProof:{dot:true}}});
     try {
       const id=`req_${route}`;store.submit(assignment(id),{mode:'none'},null,'owner');
       const old=store.claim(id,'first','subject',6);now+=999;
@@ -38,7 +40,7 @@ try {
     }finally{store.db.close();}
   }
   {
-    let now=100000;const store=new Store(path.join(temp,'ancestor.db'),{now:()=>now,limits:{leaseMs:1000}});
+    let now=100000;const store=new Store(path.join(temp,'ancestor.db'),{now:()=>now,limits:{leaseMs:1000,workerRecoverWithoutStopProof:{dot:true}}});
     try {
       const id='req_ancestor';store.submit(assignment(id),{mode:'none'},null,'owner');
       const first=store.claim(id,'first','subject',6);now+=1000;
@@ -54,7 +56,7 @@ try {
   {
     process.env.DOT_BRIDGE_WORKSPACE_ROOT=path.join(temp,'recovered-work');
     const {Workspace}=await import('../src/workspace.mjs');
-    let now=100000;const store=new Store(path.join(temp,'recovery.db'),{now:()=>now,limits:{leaseMs:1000}});
+    let now=100000;const store=new Store(path.join(temp,'recovery.db'),{now:()=>now,limits:{leaseMs:1000,workerRecoverWithoutStopProof:{dot:true}}});
     try {
       const id='req_recovered';store.submit(assignment(id),{mode:'none'},null,'owner');
       const first=store.claim(id,'first','subject',6);
@@ -70,7 +72,7 @@ try {
     process.env.DOT_BRIDGE_WORKSPACE_ROOT=path.join(temp,'publication-race-work');
     const {Workspace}=await import('../src/workspace.mjs');
     let now=100000;const db=path.join(temp,'publication-race.db');
-    const a=new Store(db,{now:()=>now,limits:{leaseMs:1000}}),b=new Store(db,{now:()=>now,limits:{leaseMs:1000}});
+    const a=new Store(db,{now:()=>now,limits:{leaseMs:1000,workerRecoverWithoutStopProof:{dot:true}}}),b=new Store(db,{now:()=>now,limits:{leaseMs:1000,workerRecoverWithoutStopProof:{dot:true}}});
     try {
       const id='req_publication_race';a.submit(assignment(id),{mode:'none'},null,'owner');
       const old=a.claim(id,'first','subject',6);

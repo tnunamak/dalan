@@ -19,7 +19,9 @@ const { parseWorkers } = await import('../src/workers.mjs');
 const { createSignal } = await import('../src/signal.mjs');
 const { lifecycleMetrics, explainMetrics } = await import('../src/lifecycle.mjs');
 const MIN=60000, IDLE=2*MIN, LEASE=20*MIN; let now=Date.parse('2026-10-24T00:00:00.000Z');
-const limits={intervalMs:10*MIN,maxCount:3,silenceMs:20*MIN,leaseMs:LEASE};
+// Expiry requeues here only because the owner opted these workers into recovery without stop proof
+// (worker_recover_without_stop_proof); stop-unproved-hold-test.mjs covers the default hold.
+const limits={intervalMs:10*MIN,maxCount:3,silenceMs:20*MIN,leaseMs:LEASE,workerRecoverWithoutStopProof:{dot:true,lark:true,other:true}};
 const workers=parseWorkers({workers:{lark:{guidance:'resume'},other:{}}},{builtin:true});
 const file=path.join(home,'bridge.db');
 const open=(extra={})=>new Store(file,{now:()=>now,capacity:6,limits,workers,...extra});
@@ -163,6 +165,9 @@ async function mcpAcquisitions() {
   fs.mkdirSync(data,{recursive:true});
   const store=new Store(path.join(data,'bridge.db'));
   store.submit(payload('req_00000000-0000-4000-8000-000000000001'),{mode:'none'},'','owner');
+  // The owner opted dot into recovery without stop proof, so an expired claim can start a new epoch.
+  fs.mkdirSync(path.join(serverHome,'.config/dot-bridge'),{recursive:true,mode:0o700});
+  fs.writeFileSync(path.join(serverHome,'.config/dot-bridge/limits.json'),JSON.stringify({worker_recover_without_stop_proof:{dot:true}}),{mode:0o600});
   const child=spawn(process.execPath,['src/server.mjs'],{env:{...process.env,HOME:serverHome,NODE_ENV:'test',DOT_BRIDGE_AUTH_MODE:'',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_PORT:'0',DOT_BRIDGE_RESUME_IDLE_MS:String(IDLE)},stdio:['ignore','pipe','pipe']});
   const exited=new Promise(resolve=>child.once('exit',resolve));
   let output='',port=null; child.stdout.on('data',chunk=>{ output+=String(chunk); port=portFromListeningBanner(output); });

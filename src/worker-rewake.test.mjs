@@ -14,7 +14,9 @@ function fixture(t,optionsOverride={}){
   const options={capacity:8,now:()=>now,workers,destinationProfile:()=>workers,connectionIsLive:id=>live&&id===connection,...optionsOverride};
   const open=()=>{
     const store=new Store(file,options);
-    store.limits={...store.limits,laneCapacity:8};
+    // Expiry requeues here only because the owner opted these workers into recovery without stop proof
+    // (worker_recover_without_stop_proof); stop-unproved-hold-test.mjs covers the default hold.
+    store.limits={...store.limits,laneCapacity:8,workerRecoverWithoutStopProof:{dot:true}};
     return store;
   };
   let store=open();

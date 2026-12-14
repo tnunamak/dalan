@@ -15,7 +15,9 @@ let now=START;
 const stores=new Set();
 const open=name=>{
   const s=new Store(join(dir,name+'.db'),{now:()=>now,capacity:1,
-    resumeIdleMs:0,limits:{leaseMs:LEASE,laneCapacity:1}});
+// Expiry requeues here only because the owner opted these workers into recovery without stop proof
+// (worker_recover_without_stop_proof); stop-unproved-hold-test.mjs covers the default hold.
+    resumeIdleMs:0,limits:{leaseMs:LEASE,laneCapacity:1,workerRecoverWithoutStopProof:{dot:true,lark:true}}});
   stores.add(s);return s;
 };
 const close=s=>{s.db.close();stores.delete(s);};
@@ -118,7 +120,7 @@ try {
   }
   for(const clear of [false,true]) {
     const id=clear?'lark-cleared-break':'lark-break',D=START+LEASE;now=START;
-    const s=new Store(join(dir,id+'.db'),{now:()=>now,capacity:1,resumeIdleMs:0,limits:{leaseMs:LEASE,laneCapacity:1},
+    const s=new Store(join(dir,id+'.db'),{now:()=>now,capacity:1,resumeIdleMs:0,limits:{leaseMs:LEASE,laneCapacity:1,workerRecoverWithoutStopProof:{dot:true,lark:true}},
       workers:parseWorkers({workers:{lark:{}}},{builtin:true})});stores.add(s);
     s.submit(payload(id),{mode:'none'},'','owner',false,null,'normal',null,payload(id),null,'lark');
     const c=s.claim(id,'holder','subject',1,null,'lark',null,LEASE,null);

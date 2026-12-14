@@ -16,7 +16,9 @@ const stores=new Set();
 const HOLD=2*minute;
 let holds={};
 const open=name=>{
-  const s=new Store(join(dir,name+'.db'),{now:()=>now,capacity:1,resumeIdleMs:0,limits:{leaseMs:LEASE,laneCapacity:1,workerPostStartHoldMs:holds}});
+// Expiry requeues here only because the owner opted these workers into recovery without stop proof
+// (worker_recover_without_stop_proof); stop-unproved-hold-test.mjs covers the default hold.
+  const s=new Store(join(dir,name+'.db'),{now:()=>now,capacity:1,resumeIdleMs:0,limits:{leaseMs:LEASE,laneCapacity:1,workerPostStartHoldMs:holds,workerRecoverWithoutStopProof:{dot:true}}});
   stores.add(s);return s;
 };
 const close=s=>{s.db.close();stores.delete(s);};

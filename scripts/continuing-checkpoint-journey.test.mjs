@@ -24,7 +24,10 @@ test('ordinary work has a current-claim recovery view, never inferred from a hea
 
 function continuationLeaseFixture(t,id) {
   let now=Date.parse('2026-11-18T09:00:00Z');
+  // Expiry requeues here only because the owner opted these workers into recovery without stop proof
+  // (worker_recover_without_stop_proof); stop-unproved-hold-test.mjs covers the default hold.
   const store=new Store(':memory:',{now:()=>now,resumeIdleMs:0});
+  store.limits={...store.limits,workerRecoverWithoutStopProof:{dot:true}};
   t.after(()=>store.db.close());
   store.submit({schema_version:1,request_id:id,brief:'Fixture work',inputs:[],
     expected_output:'One result',execution_scope:'read-only'},{mode:'none'},null,'fixture owner');
@@ -158,7 +161,7 @@ test('expired-host recovery carries only the accepted checkpoint and keeps origi
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'checkpoint-interrupted-'));
   const dbPath=path.join(dir,'bridge.db');
   let now=Date.parse('2026-11-18T10:00:00Z');
-  const open=()=>new Store(dbPath,{now:()=>now,resumeIdleMs:0});
+  const open=()=>{const s=new Store(dbPath,{now:()=>now,resumeIdleMs:0});s.limits={...s.limits,workerRecoverWithoutStopProof:{dot:true}};return s;};
   let store=open();
   t.after(()=>{store.db.close();fs.rmSync(dir,{recursive:true,force:true});});
   const work='fixture_interrupted_checkpoint';
@@ -232,6 +235,7 @@ test('only a current same-recipient claim can read the authoritative prior resul
   const connection='fixture registered connection', subject='fixture authenticated subject';
   const store=new Store(path.join(dir,'bridge.db'),{now:()=>now,resumeIdleMs:0,
     connectionIsLive:id=>id===connection&&live,destinationProfile:()=>LEGACY_PROFILE});
+  store.limits={...store.limits,workerRecoverWithoutStopProof:{dot:true}};
   t.after(()=>{store.db.close();fs.rmSync(dir,{recursive:true,force:true});});
   store.db.prepare('INSERT INTO relationships(relationship_id,my_roles,counterpart_ref,pattern,continuity,onward,created_at) VALUES(?,?,?,?,?,?,?)')
     .run('fixture relation','requester','dot','outbound_only','checkpoint_replay','none',store.stamp());
@@ -310,7 +314,7 @@ test('fresh attempt restores the same follow-up context and checkpoint, then sea
   let now=Date.parse('2026-11-18T10:00:00Z');
   const conn='fixture-connection',owner='fixture owner',subject='fixture-worker-subject';
   const open=()=>new Store(db,{now:()=>now,connectionIsLive:id=>id===conn,destinationProfile:()=>LEGACY_PROFILE,
-    limits:{leaseMs:1000}});
+    limits:{leaseMs:1000,workerRecoverWithoutStopProof:{dot:true}}});
   let store=open();
   t.after(()=>{store.db.close();fs.rmSync(dir,{recursive:true,force:true});});
   const handle='sg_'+'r'.repeat(30),prior='fixture_linked_prior',work='fixture_linked_interrupted';
