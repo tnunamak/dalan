@@ -414,6 +414,20 @@ try {
   assert(rows("SELECT 1 FROM progress WHERE request_id=? AND note LIKE '[bridge] applied the uploaded patch%'",up).length===1);
   console.log('PASS an uploaded patch is applied before the automatic check and kept as the stored patch');
 
+  // 14b. A sealed patch finished blocked for a caveat is turned back once; the completed finish then stores the patch.
+  const sp=submit('host'),spClaim=await claimJob(sp);
+  await call('apply_patch',{request_id:sp,claim_id:spClaim,patch:patch('caveat.txt')});
+  const turned=await call('finish',{request_id:sp,claim_id:spClaim,outcome:'blocked',summary:'reason: needs_decision, the typecheck did not run here',result:'Patch sealed; typecheck not run.'});
+  assert.equal(turned.deferred,true,JSON.stringify(turned));
+  assert.equal(turned.reason,'sealed_patch_is_completed');
+  assert.equal(rows('SELECT 1 FROM reports WHERE request_id=?',sp).length,0);
+  assert.equal(rows("SELECT 1 FROM artifacts WHERE request_id=? AND kind='patch'",sp).length,0,'the turned-back finish keeps no patch artifact');
+  await call('finish',{request_id:sp,claim_id:spClaim,outcome:'completed',summary:'Patch sealed; typecheck not run',result:'Patch sealed.\nNot run: typecheck.'});
+  const spReport=rows('SELECT outcome,workspace_evidence FROM reports WHERE request_id=?',sp)[0];
+  assert.equal(spReport.outcome,'completed');
+  assert(JSON.parse(spReport.workspace_evidence).patch_artifact?.size>0,'the completed report keeps the sealed patch');
+  console.log('PASS a sealed patch finished blocked for a caveat is turned back once and then stored as completed');
+
   // 15. A blocked report with a change also gets its tests run, and the check chosen is the test-file check that matches the change.
   fs.writeFileSync(path.join(config,'checks.json'),JSON.stringify({'example-owner/fixture':{checks:{
     default:{argv:['/runtime/node','-e','console.log("DEFAULT_RAN")'],host_budget:budget,timeout_ms:15000,output_bytes:8192},

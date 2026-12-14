@@ -1,0 +1,74 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {createHash} from 'node:crypto';
+import {Store} from './store.mjs';
+import {IMPLEMENTATION_PATCH_GUIDANCE,SEALED_PATCH_TURN_BACK,hasSealedWorkspacePatch} from './implementation-patch-guidance.mjs';
+
+const patch=Buffer.from('diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-before\n+after\n');
+const sha=createHash('sha256').update(patch).digest('hex');
+const sealed={diff_bytes:patch.length,diff_sha256:sha,patch_artifact:{kind:'patch',size:patch.length,sha256:sha}};
+const empty={diff_bytes:0,diff_sha256:null,patch_artifact:{kind:'patch',size:0,sha256:null}};
+
+function fixture(t,scope='implementation') {
+  const s=new Store(':memory:'), id=`sealed-patch-${scope}`;
+  t.after(()=>s.db.close());
+  s.submit({schema_version:1,request_id:id,brief:'Fixture build',execution_scope:scope},{mode:'none'},null,'fixture-owner');
+  const claim=s.claim(id,'fixture worker');
+  return {s,id,c:claim.claim_id};
+}
+// Each capture call stands in for the workspace snapshot: it counts calls and registers a rollback like the real one.
+function capture(evidence,calls) {
+  return onRollback=>{ calls.captured++; onRollback?.(()=>calls.rolledBack++); return {...evidence}; };
+}
+const finish=(f,outcome,summary,result,evidence,calls)=>f.s.finish(f.id,f.c,outcome,summary,result,'local-principal',null,'dot',null,capture(evidence,calls));
+
+test('a sealed patch finished blocked for a caveat is turned back once, then stored as completed', t=>{
+  const f=fixture(t), calls={captured:0,rolledBack:0};
+  const summary='reason: needs_decision, the typecheck could not run on this worker';
+  const first=finish(f,'blocked',summary,'Patch sealed; typecheck not run.',sealed,calls);
+  assert.equal(first.deferred,true);
+  assert.equal(first.terminal,false);
+  assert.equal(first.reason,'sealed_patch_is_completed');
+  assert.equal(first.guidance,SEALED_PATCH_TURN_BACK);
+  assert.equal(calls.rolledBack,1,'the evidence captured for the turned-back finish is rolled back');
+  assert.equal(f.s.get(f.id).status,'claimed');
+  assert.equal(f.s.get(f.id).report,null);
+  assert.ok(f.s.get(f.id).owner_notes.some(note=>note.text===SEALED_PATCH_TURN_BACK),'the turn-back is visible to the worker on get');
+  const done=finish(f,'completed','Patch sealed; typecheck not run','Patch sealed.\nNot run: typecheck (no runner on this worker).',sealed,calls);
+  assert.ok(done.receipt_id);
+  assert.equal(f.s.get(f.id).report.outcome,'completed');
+});
+
+test('a worker that insists on blocked after the turn-back is stored as blocked', t=>{
+  const f=fixture(t), calls={captured:0,rolledBack:0};
+  const summary='reason: other, the patch must not be used: it breaks the public contract';
+  assert.equal(finish(f,'blocked',summary,'Do not use this patch.',sealed,calls).deferred,true);
+  const stored=finish(f,'blocked',summary,'Do not use this patch.',sealed,calls);
+  assert.ok(stored.receipt_id);
+  assert.equal(f.s.get(f.id).report.outcome,'blocked');
+  assert.equal(f.s.get(f.id).report.blocked_reason,'other');
+});
+
+test('blocked finishes without a sealed patch, or for a reason no patch can fix, are stored at once', t=>{
+  for(const [summary,evidence,scope] of [
+    ['reason: needs_decision, which archive rule applies is the owner\'s choice',empty,'implementation'],
+    ['reason: scope_denied, the fix needs a file outside the allowed paths',sealed,'implementation'],
+    ['reason: pin_unavailable, the pinned commit is not in the grant',sealed,'implementation'],
+    ['reason: needs_decision, the requested archive is not attached',sealed,'read-only'],
+  ]) {
+    const f=fixture(t,scope), calls={captured:0,rolledBack:0};
+    const stored=finish(f,'blocked',summary,'Detail.',evidence,calls);
+    assert.ok(stored.receipt_id,summary);
+    assert.equal(f.s.get(f.id).report.outcome,'blocked',summary);
+    assert.equal(calls.rolledBack,0,summary);
+  }
+});
+
+test('guidance tells implementation workers that a sealed patch is a completed result', ()=>{
+  assert.match(IMPLEMENTATION_PATCH_GUIDANCE,/A sealed patch is a completed result: finish completed even when a check could not run/);
+  assert.match(IMPLEMENTATION_PATCH_GUIDANCE,/Finish blocked only when you return no usable patch/);
+  assert.match(IMPLEMENTATION_PATCH_GUIDANCE,/The bridge seals the patch itself: when you finish, it saves the exact workspace diff\. Do not copy, upload, export or hash the patch/);
+  assert.equal(hasSealedWorkspacePatch(sealed),true);
+  assert.equal(hasSealedWorkspacePatch(empty),false);
+  assert.equal(hasSealedWorkspacePatch({...sealed,diff_bytes:sealed.diff_bytes+1}),false);
+});
