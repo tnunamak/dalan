@@ -58,6 +58,7 @@ import {ownerInboxStream} from './w2-owner-inbox-stream.mjs';
 import {migrateW2OwnerPolicy} from './w2-owner-policy.mjs';
 import {migrateW2Installation} from './w2-installation.mjs';
 import {createW2Effects,migrateW2Effects,recordJobChain,walkChain} from './w2-effects.mjs';
+import {migrateW2HostReceipt} from './w2-host-receipt.mjs';
 import {migrateConsumption,consumptionOf,recordReceipt,settleConsumedWaitNotices,unreceiptedResults} from './consumption.mjs';
 import {backfillAttentionReceipts} from './owner-attention.mjs';
 import {createSettlement,limitsSettlement,migrateSettlement} from './w4-settlement.mjs';
@@ -1476,6 +1477,7 @@ export class Store {
       migrateW2Installation(this.db);
       migrateW2Effects(this.db);
       backfillAttentionReceipts(this.db,Date.now());
+      migrateW2HostReceipt(this.db);
       migrateRequesterAllowance(this.db);
       // Additive pickup evidence columns and notice episodes; an older binary ignores them.
       migratePickupEvidence(this.db);
