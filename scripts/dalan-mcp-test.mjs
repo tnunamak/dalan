@@ -17,6 +17,7 @@ import { adminSocketPath } from '../src/admin-socket.mjs';
 import { defaultPath, ownerReceiptFile } from '../src/paths.mjs';
 import { workOfferFingerprint } from '../src/owner-capability.mjs';
 import { recentReceiptProofs } from '../src/recent-requester-jobs.mjs';
+import { completeRequest } from '../src/requester-defaults.mjs';
 
 import { createRequesterWorkRoute, handleFrame, main, projectAdmission, TOOLS } from '../src/mcp-stdio.mjs';
 import { DatabaseSync } from 'node:sqlite';
@@ -26,12 +27,14 @@ process.env.DALAN_TEST_NO_GITHUB = '1';
 // This branch executes fully wired stdio dispatch against the fake owner adapter without opening a socket.
 if(process.argv.includes('--continuing-fixture-only')) {
   const ids={first:'fixture_mcp_first',next:'fixture_mcp_next',subagent:'sg_'+ 'A'.repeat(26)};
-  const postCalls=[], ownerJobs=new Map(), fingerprints=new Map();
+  const bridgeCalls=[], postCalls=[], ownerJobs=new Map(), fingerprints=new Map();
+  let completionCalls=0;
   let legacy=false, offer=true, native=false, verifyOffer=true;
   const credential=()=> 'fixture qualification';
   const call=async(route,{method,token,payload})=>{
     assert.equal(token,'fixture qualification');
     const url=new URL(route,'http://fixture.invalid');
+    bridgeCalls.push([method,url.pathname]);
     if(method==='POST')postCalls.push([url.pathname,payload]);
     if(url.pathname==='/subagent') {
       if(legacy)throw Object.assign(new Error('not found'),{http_status:404});
@@ -62,7 +65,7 @@ if(process.argv.includes('--continuing-fixture-only')) {
     throw new Error('unexpected owner route');
   };
   const newSession=()=>{
-    const requesterWork=createRequesterWorkRoute({call,credential});
+    const requesterWork=createRequesterWorkRoute({call,credential,complete:args=>{ completionCalls++; return completeRequest(args); }});
     return (name,args)=>handleFrame({jsonrpc:'2.0',id:21,method:'tools/call',
       params:{name,arguments:args,...(native?{_meta:{
         'io.modelcontextprotocol/protocolVersion':'2026-07-28',
@@ -83,6 +86,36 @@ if(process.argv.includes('--continuing-fixture-only')) {
     assert.equal(refused.error,error);
     assert.equal(refused.request_certainty,'not_sent');
   }
+  const beforeConflicts={bridge:bridgeCalls.length,completion:completionCalls};
+  for(const name of ['dalan_work_offer','dalan_work_follow','dalan_work_correct']) {
+    for(const fields of [
+      {brief:'The nested brief.'},
+      {objective:'The nested objective.',stop_rule:'The nested stopping rule.'},
+      {brief:'The nested brief.',objective:'The nested objective.',stop_rule:'The nested stopping rule.'},
+    ]) {
+      const frame=await rpc(name,{...initial,task:'The top-level task.',
+        assignment:{...assignment,brief:undefined,...fields},
+        ...(name==='dalan_work_offer'?{}:{prior_request_id:ids.next})});
+      const refused=frame.result?.structuredContent;
+      assert.equal(frame.result?.isError,true,name);
+      assert.equal(refused?.code,'invalid_work_assignment',name);
+      assert.equal(refused.request_certainty,'not_sent',name);
+      assert.match(refused.error,/top-level task/,name);
+      assert.match(refused.error,/not sent/,name);
+      assert.match(refused.fix,/one place/,name);
+      assert.match(refused.fix,/delete top-level task/i,name);
+      for(const field of Object.keys(fields))assert.ok(refused.error.includes('assignment.'+field),name+': '+field);
+    }
+  }
+  const conflictBeforePin=await rpc('dalan_work_offer',{...initial,task:'The top-level task.',repo:'example-owner/fixture'});
+  assert.equal(conflictBeforePin.result?.structuredContent?.code,'invalid_work_assignment',
+    'refuse mixed instructions before resolving an unpinned repository');
+  const correctionWithTaskOnly=await rpc('dalan_work_correct',{...initial,prior_request_id:ids.next,
+    task:'The top-level task.',assignment:{...assignment,brief:undefined}});
+  assert.equal(correctionWithTaskOnly.result.isError,true,'active corrections still require assignment instructions');
+  assert.deepEqual({bridge:bridgeCalls.length,completion:completionCalls},beforeConflicts,
+    'instruction conflicts do not resolve defaults or contact the bridge');
+  assert.equal(postCalls.length,0,'instruction conflicts do not post');
   const nested={github_repo:'example-owner/fixture',base_sha:'a'.repeat(40),head_sha:'b'.repeat(40)};
   const nestedAssignment={...assignment,request_id:'fixture_nested_pin',inputs:[nested]};
   const mixed=(await rpc('dalan_work_offer',{...initial,assignment:nestedAssignment,repo:nested.github_repo,base:nested.base_sha})).result.structuredContent;
@@ -90,12 +123,13 @@ if(process.argv.includes('--continuing-fixture-only')) {
   assert.equal(mixed.request_certainty,'not_sent');
   assert.match(mixed.fix,/assignment\.inputs\[0\]\.head_sha/);
   assert.equal(postCalls.length,0,'incomplete or mixed repository offers do not submit');
-  const first=await rpc('dalan_work_offer',initial);
+  const first=await rpc('dalan_work_offer',{...initial,task:'Use the top-level task.',assignment:{...assignment,brief:undefined}});
   assert.equal(first.result.structuredContent.request_id,ids.first);
   assert.equal(first.result.structuredContent.subagent_id,ids.subagent);
   assert.equal(first.result.structuredContent.status,'queued');
   assert.ok(!JSON.stringify(first).includes('fixture qualification'));
   assert.equal(postCalls.length,1);
+  assert.equal(postCalls[0][1].assignment.brief,'Use the top-level task.');
   assert.equal((await rpc('dalan_work_offer',{...initial,require_native_tasks:true})).error.code,-32021);
   native=true;
   assert.equal((await rpc('dalan_work_offer',{...initial,require_native_tasks:true})).error.code,-32602);
@@ -127,7 +161,10 @@ if(process.argv.includes('--continuing-fixture-only')) {
   assert.equal((await rpc('dalan_work_withdraw',{...next,command_key:'fixture-withdraw'})).result.structuredContent.disposition,'already_accepted');
   assert.equal(postCalls[3][1].command_key,'fixture-withdraw');
   const tools=(await handleFrame({jsonrpc:'2.0',id:3,method:'tools/list'})).result.tools;
-  assert.equal(tools.filter(t=>t.name.startsWith('dalan_work_')).length,6);
+  assert.deepEqual(tools.map(t=>t.name).filter(name=>name.startsWith('dalan_work_')).sort(),[
+    'dalan_work_answer','dalan_work_artifact','dalan_work_correct','dalan_work_follow',
+    'dalan_work_offer','dalan_work_questions','dalan_work_recover','dalan_work_withdraw',
+  ]);
   // A caller must be able to recover whether an ambiguous response precedes or follows commit.
   for(const loss of ['before_commit','lost_reply','missing_receipt']) {
     const key={subagent_id:ids.subagent,request_id:'fixture_recover_'+loss};
@@ -581,10 +618,13 @@ try {
   assert.notEqual(taskSubmit.isError, true, JSON.stringify(taskSubmit));
   assert.equal(textOf(await call('dalan_result', { request_id: taskId })).assignment.brief, 'Report the named task.');
   for (const field of ['brief', 'objective', 'stop_rule']) {
-    const conflictId = `req_${randomUUID()}`;
-    const conflict = await call('dalan_submit', { assignment: { ...taskAssignment, request_id: conflictId, [field]: 'Different instructions.' }, task: 'Original instructions.', execution: 'none' });
-    assert.equal(conflict.isError, true, `${field} must conflict with task`);
-    assert.equal((await call('dalan_result', { request_id: conflictId })).isError, true, 'conflicting task stores no assignment');
+    for (const name of ['dalan_submit', 'dalan_correct']) {
+      const conflictId = `req_${randomUUID()}`;
+      const conflict = await call(name, { assignment: { ...taskAssignment, request_id: conflictId, [field]: 'Different instructions.' },
+        task: 'Original instructions.', execution: 'none', ...(name === 'dalan_correct' ? { revises: requestId } : {}) });
+      assert.equal(conflict.isError, true, name + ': ' + field + ' must conflict with task');
+      assert.equal((await call('dalan_result', { request_id: conflictId })).isError, true, 'conflicting task stores no assignment');
+    }
   }
   const partialRepo = await call('dalan_submit', { assignment: taskAssignment, repo: 'example/repo' });
   assert.equal(partialRepo.isError, true);

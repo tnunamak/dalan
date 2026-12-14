@@ -1,0 +1,112 @@
+// Disabled, synthetic W1 observation fixture. No delivery destination, polling
+// transport, real Store, or externally effectful monitor is reachable here.
+const out=(status,extra={})=>({status,...extra});
+const int=n=>Number.isSafeInteger(n)&&n>=0;
+const key=x=>typeof x==='string'&&x.startsWith('fixture-')&&x.trim()===x&&x.length<=80&&/^[a-z0-9-]+$/.test(x);
+const scopes=(a,b)=>!!b&&a.tenant===b.tenant&&a.id===b.id&&a.epoch===b.epoch;
+const issuerFor={
+  eligibility:'fixture-admission',capacity:'fixture-allocator',grant:'fixture-allocator',
+  poll:'fixture-poller',transport:'fixture-transport',substantive:'fixture-work-observer',
+  recovered:'fixture-qualified-monitor',terminal:'fixture-w4',
+};
+
+export function createW1PickupObservationFixture({enabled=false,threshold=360_000}={}) {
+  if(enabled!==true) return {status:'disabled'};
+  if(!int(threshold)||threshold===0) throw new Error('invalid fixture threshold');
+  const rows=[];
+  const find=x=>rows.find(r=>scopes(r,x));
+  function advance(r,at) {
+    const end=Math.min(at,r.cutoff), full=Math.max(0,end-r.lastAt);
+    if(r.ready&&r.firstWorkAt===null) {
+      r.eligibleWait+=full;
+      r.episodeWait+=full;
+      if(r.capacity&&r.capacity.available>0&&!r.capacity.held) {
+        r.confirmedCapacityWait+=Math.max(0,Math.min(end,r.capacity.until)-r.lastAt);
+      }
+    }
+    r.lastAt=at;
+  }
+  function valid(r,e) {
+    if(!r||!e||!Object.hasOwn(issuerFor,e.kind)||issuerFor[e.kind]!==e.issuer||
+      !int(e.at)||e.at<r.lastAt||e.at>=r.cutoff) return false;
+    switch(e.kind) {
+      case 'eligibility':return typeof e.ready==='boolean';
+      case 'capacity':return int(e.available)&&int(e.until)&&e.until>e.at&&typeof e.held==='boolean';
+      case 'transport':return ['ack','lost'].includes(e.state);
+      case 'recovered':return e.cause==='pickup'&&r.armed&&r.firstWorkAt===null;
+      case 'substantive':return r.grantedAt!==null&&e.at>=r.grantedAt&&r.firstWorkAt===null;
+      case 'grant':return r.grantedAt===null&&r.firstWorkAt===null;
+      default:return true;
+    }
+  }
+  return Object.freeze({
+    status:'fixture',
+    begin(x) {
+      if(!x||![x.tenant,x.id,x.audience].every(key)||!int(x.epoch)||x.epoch<1||
+        x.issuer!=='fixture-admission'||!int(x.cutoff)||x.cutoff===0||
+        !['poll-only','verified-push'].includes(x.route)) return out('unavailable');
+      const old=find(x);
+      if(old) return out(old.cutoff===x.cutoff&&old.audience===x.audience&&old.route===x.route?'tracked':'unavailable');
+      rows.push({tenant:x.tenant,id:x.id,epoch:x.epoch,audience:x.audience,route:x.route,
+        cutoff:x.cutoff,lastAt:0,lastPoll:null,ready:false,capacity:null,transport:null,grantedAt:null,firstWorkAt:null,
+        eligibleWait:0,confirmedCapacityWait:0,episode:0,episodeWait:0,armed:false,intents:[]});
+      return out('tracked');
+    },
+    record(exact,e) {
+      const r=find(exact);
+      if(!valid(r,e))return out('unavailable');
+      advance(r,e.at);
+      switch(e.kind) {
+        case 'eligibility':
+          if(e.ready&&!r.armed) {
+            r.episode++;
+            r.episodeWait=0;
+            r.armed=true;
+          }
+          r.ready=e.ready;
+          break;
+        case 'capacity':r.capacity={available:e.available,held:e.held,until:e.until};break;
+        case 'poll':r.lastPoll=e.at;break;
+        case 'transport':r.transport=e.state;break;
+        case 'grant':r.grantedAt=e.at;break;
+        case 'substantive':r.firstWorkAt=e.at;break;
+        case 'recovered':
+          r.armed=false;
+          r.ready=false;
+          r.episodeWait=0;
+          r.capacity=null;
+          break;
+        case 'terminal':r.cutoff=e.at;break;
+      }
+      return out('recorded');
+    },
+    read(exact,at) {
+      const r=find(exact);
+      if(!r||!int(at)||at<r.lastAt)return out('unavailable');
+      const snapshot=structuredClone(r);
+      advance(snapshot,at);
+      return out('tracked',{
+        route:snapshot.route,eligibleWait:snapshot.eligibleWait,confirmedCapacityWait:snapshot.confirmedCapacityWait,
+        lastPoll:snapshot.lastPoll,transport:snapshot.transport,grantedAt:snapshot.grantedAt,
+        firstWorkAt:snapshot.firstWorkAt,intents:snapshot.intents,
+      });
+    },
+    due(exact,x) {
+      const r=find(exact);
+      if(!r||!int(x?.at)||x.at<r.lastAt||
+        !['fixture-store-drain','fixture-store-read','fixture-monitor'].includes(x.source)||
+        x.source==='fixture-monitor'&&x.monitor!==true) return out('unavailable');
+      if(x.at>=r.cutoff||r.firstWorkAt!==null||!r.armed)return out('not-due');
+      advance(r,x.at);
+      const existing=r.intents.find(n=>n.episode===r.episode);
+      if(existing)return out('intent',{notice:structuredClone(existing)});
+      if(!r.ready||r.episodeWait<threshold)return out('not-due');
+      // Stable outbox intent only. No transport operation or recipient change;
+      // receipt/ack/use would be separate qualified W2 facts.
+      const notice={id:JSON.stringify([r.tenant,r.id,r.epoch,'pickup',r.episode]),episode:r.episode,
+        audience:r.audience,kind:'fixture-eligible-wait',transportUse:'unverified'};
+      r.intents.push(notice);
+      return out('intent',{notice:structuredClone(notice)});
+    },
+  });
+}
