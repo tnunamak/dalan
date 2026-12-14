@@ -777,7 +777,8 @@ try {
   const note = await call('dalan_note', { request_id: requestId, text: noteText });
   assert.notEqual(note.isError, true, JSON.stringify(note));
   const noted = textOf(note);
-  assert.deepEqual(Object.keys(noted).sort(), ['at', 'id', 'request_id'], 'the owner reply is a receipt, not a text echo');
+  assert.deepEqual(Object.keys(noted).sort(), ['at', 'id', 'receipt', 'request_id'], 'the owner reply is a receipt, not a text echo');
+  assert.deepEqual(noted.receipt, { state: 'queued', since: noted.at }, 'a new note reports that it is queued');
   assert.equal(noted.request_id, requestId);
   assert.match(noted.id, /^note_owner_/);
   assert.ok(Number.isFinite(Date.parse(noted.at)), 'the owner receipt has a valid timestamp');
