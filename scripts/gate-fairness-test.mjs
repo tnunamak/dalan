@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+process.env.DALAN_W1_LIVE = '1'; // Release cut 0.9.81 ships W1 off; this test exercises it on.
 // Scheduling under the rolling-usage estimates, store level with an injected clock. No estimate (claims, tool calls,
 // response bytes; hourly or 24 h; configured or learned) holds either class of work: reaching one is reported as
 // over_estimate and changes no re-wake, list_pending entry or submit event. What remains is ordering: agent-requested

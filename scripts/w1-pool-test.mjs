@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+process.env.DALAN_W1_LIVE = '1'; // Release cut 0.9.81 ships W1 off; this test exercises it on.
 // W1 pool cap K on the product Store: K defaults to each worker's live job limit, every new charge is refused at K across
 // subjects, retries and held claims are not new charges, configuration needs the owner and the current generation, and
 // (Amendment 1) a second tenant is always refused in v1 with its reasons named.

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+process.env.DALAN_W1_LIVE = '1'; // Release cut 0.9.81 ships W1 off; this test exercises it on.
 // Replays a synthetic queue sequence against a Store with an injected clock. Three claims
 // of later-listed work must mark the older queued item as skipped_by_worker.
 import { mkdtemp, rm, readFile } from 'node:fs/promises';

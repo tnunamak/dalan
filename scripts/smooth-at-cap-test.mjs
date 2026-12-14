@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+process.env.DALAN_W1_LIVE = '1'; // Release cut 0.9.81 ships W1 off; this test exercises it on.
 // Hosted workers at their lane cap: silence expiry (worker_claim_silence_ms), fair requeue (fair_requeue), the repeat-expiry stop
 // (max_claim_expiries_per_job), the retired adaptive_lanes refusal and the logged request path of a failed file read. Store level, injected clock.
 import assert from 'node:assert/strict';
