@@ -902,7 +902,7 @@ export function assertWorkspacePins(mirror,input,readGit=git) {
   }
 }
 export class Workspace {
-  constructor(store,recover=true,{freeBytes,checkResponseOptions,stopReverify,requirePreparedMirror=false}={}) { this.requirePreparedMirror=requirePreparedMirror;this.checkResponseOptions=checkResponseOptions;this.stopReverify=stopReverify; if(freeBytes) this.freeBytes=freeBytes; this.store=store;this.activeChecks=new Set();this.autoChecked=new Map();this.checkEffects=new Map();this.cleanupInFlight=new Set();fs.mkdirSync(worktrees,{recursive:true,mode:0o700});fs.mkdirSync(artifacts,{recursive:true,mode:0o700});fs.mkdirSync(caches,{recursive:true,mode:0o700});if(recover) this.sweepDigestScratch();if(recover) store.transaction(()=>{ for(const job of store.db.prepare("SELECT id,request_id,claim_id,check_id FROM check_jobs WHERE status='running'").all()) { store.db.prepare("UPDATE check_jobs SET status='interrupted',stop_verified=NULL,finished_at=? WHERE id=?").run(new Date().toISOString(),job.id); store.lifecycle(job.request_id,'check_failed','system',checkOutcome({...job,status:'interrupted'})[1],{claim_id:job.claim_id}); } });if(recover) { this.reconcileHostStops();this.recoverUnmaterializedVerification();void this.sweepMaterializedOrphans().catch(error=>console.error(JSON.stringify({kind:'candidate_cleanup_error',reason:error.message}))); } }
+  constructor(store,recover=true,{freeBytes,checkResponseOptions,stopReverify,requirePreparedMirror=false}={}) { this.requirePreparedMirror=requirePreparedMirror;this.checkResponseOptions=checkResponseOptions;this.stopReverify=stopReverify; if(freeBytes) this.freeBytes=freeBytes; this.store=store;this.activeChecks=new Set();this.autoChecked=new Map();this.checkEffects=new Map();this.pendingChecks=new Map();this.activeCheckSelections=new Map();this.cleanupInFlight=new Set();fs.mkdirSync(worktrees,{recursive:true,mode:0o700});fs.mkdirSync(artifacts,{recursive:true,mode:0o700});fs.mkdirSync(caches,{recursive:true,mode:0o700});if(recover) this.sweepDigestScratch();if(recover) store.transaction(()=>{ for(const job of store.db.prepare("SELECT id,request_id,claim_id,check_id,status FROM check_jobs WHERE status IN ('running','queued')").all()) { store.db.prepare("UPDATE check_jobs SET status='interrupted',stop_verified=?,finished_at=? WHERE id=?").run(job.status==='queued'?1:null,new Date().toISOString(),job.id); store.lifecycle(job.request_id,'check_failed','system',checkOutcome({...job,status:'interrupted'})[1],{claim_id:job.claim_id}); } });if(recover) { this.reconcileHostStops();this.recoverUnmaterializedVerification();void this.sweepMaterializedOrphans().catch(error=>console.error(JSON.stringify({kind:'candidate_cleanup_error',reason:error.message}))); } }
   // Only called after expiry/revocation: the host supervisor observes loss of
   // authority and stops the whole unit. Await its receipt and discarded output.
   async quiesce(requestId) {
@@ -1649,7 +1649,55 @@ export class Workspace {
     const jobBudget=Object.fromEntries(Object.entries(authorizedBudget).map(([key,value])=>[key,Math.min(value,candidateBudget[key])]));
     return {admitted:true,named,origin,template,ownerAuthorization,preDiff,preDiffError,spec:ownerAuthorization.spec.first_party_build?{...spec,first_party_build:ownerAuthorization.spec.first_party_build}:spec,jobBudget};
   }
-  async check(requestId,claimId,subject,checkId,worker='dot',testFiles,connectionId=undefined,responseMs=undefined,initiatedByFinish=false,finishDiff=null) {
+
+  // run_check dedupe: a repeat call for the same claim+check on the same workspace
+  // state returns the running check instead of queueing another (a retrying worker
+  // once created ~30 checks). If the workspace (or test selection) changed since
+  // the running check started, exactly one follow-up is queued per claim+check;
+  // repeats return that same queued id. The queued row is visible via
+  // workspace_result and transitions queued->running under the same id.
+  activeCheckReply(requestId,claimId,subject,worker,checkId,testFiles,currentDiffSha,queueCheck) {
+    const row=this.store.db.prepare("SELECT * FROM check_jobs WHERE request_id=? AND status='running' ORDER BY started_at DESC LIMIT 1").get(requestId);
+    if(!row) return null;
+    const guidance='poll workspace_result for this check_run_id instead of calling run_check again';
+    if(row.claim_id!==claimId||row.check_id!==checkId)
+      throw new Error(`check already running (${row.id}, check_id=${row.check_id}); ${guidance}`);
+    const selection=JSON.stringify(testFiles??null);
+    const sameSelection=this.activeCheckSelections.has(requestId)
+      ? this.activeCheckSelections.get(requestId)===selection
+      : testFiles===undefined;
+    const workspaceChanged=row.diff_sha256!==currentDiffSha;
+    if(!workspaceChanged&&sameSelection)
+      return {check_run_id:row.id,check_id:checkId,status:'running',deduplicated:true,workspace_changed:false,guidance};
+    const key=[requestId,claimId,checkId].join('\0');
+    const existing=this.pendingChecks.get(key)
+      ?? this.store.db.prepare("SELECT id FROM check_jobs WHERE request_id=? AND claim_id=? AND check_id=? AND status='queued' ORDER BY started_at LIMIT 1").get(requestId,claimId,checkId);
+    if(existing)
+      return {check_run_id:existing.id,check_id:checkId,status:'queued',deduplicated:true,workspace_changed:workspaceChanged,selection_changed:!sameSelection,running_check_run_id:row.id,guidance};
+    const queuedId=`check_${randomUUID()}`;
+    this.store.transaction(()=>{
+      this.store.assertClaim(requestId,claimId,subject,worker);
+      this.store.db.prepare('INSERT INTO check_jobs(id,request_id,claim_id,check_id,diff_sha256,status,started_at,stop_verified) VALUES(?,?,?,?,?,?,?,1)')
+        .run(queuedId,requestId,claimId,checkId,currentDiffSha??'unavailable','queued',new Date().toISOString());
+    });
+    const pending={id:queuedId};
+    this.pendingChecks.set(key,pending);
+    const running=this.checkEffects.get(requestId);
+    Promise.resolve(running).catch(()=>{}).finally(async()=>{
+      if(this.pendingChecks.get(key)!==pending) return;
+      this.pendingChecks.delete(key);
+      try {
+        const result=await queueCheck(queuedId);
+        // A queued check that was refused/skipped before starting must not orphan.
+        this.store.db.prepare("UPDATE check_jobs SET status='failed',error=?,finished_at=? WHERE id=? AND status='queued'")
+          .run(result?.error??result?.reason??'queued_check_not_started',new Date().toISOString(),queuedId);
+      } catch(error) {
+        try{this.store.db.prepare("UPDATE check_jobs SET status='failed',error=?,finished_at=? WHERE id=? AND status='queued'").run(error.message,new Date().toISOString(),queuedId);}catch{}
+      }
+    });
+    return {check_run_id:queuedId,check_id:checkId,status:'queued',deduplicated:false,workspace_changed:workspaceChanged,selection_changed:!sameSelection,running_check_run_id:row.id,guidance};
+  }
+  async check(requestId,claimId,subject,checkId,worker='dot',testFiles,connectionId=undefined,responseMs=undefined,initiatedByFinish=false,finishDiff=null,queuedCheckRunId=null) {
     const context=this.context(requestId,claimId,subject,false,worker);
     const filtered=isFilteredHostRead(context.a.assignment);
     if(!filtered&&context.a.assignment.execution_scope!=='implementation') this.context(requestId,claimId,subject,true,worker);
@@ -1672,13 +1720,13 @@ export class Workspace {
     const readiness=hostReadiness();
     if(!readiness.ready) return refuse(`host_execution (${readiness.reason})`);
     if(this.activeChecks.has(requestId)) {
-      // A template run's ID cannot be reused for a different test selection.
-      if(testFiles!==undefined||hostCheckAuthorization(inputForPolicy.github_repo,checkId,null,context.a.assignment).spec?.test_path_globs)
-        throw new Error('check already running; poll workspace_result');
-      const row=this.store.db.prepare("SELECT * FROM check_jobs WHERE request_id=? AND status='running' ORDER BY started_at DESC LIMIT 1").get(requestId);
       const workspace=this.store.db.prepare('SELECT path,base_sha FROM workspaces WHERE request_id=?').get(requestId);
-      if(row?.claim_id===claimId&&row.check_id===checkId&&workspace&&row.diff_sha256===this.diff(workspace.path,workspace.base_sha).sha256) return {check_run_id:row.id,status:'running'};
-      throw new Error('check already running');
+      let currentDiffSha='unavailable';
+      try{ if(workspace) currentDiffSha=this.diff(workspace.path,workspace.base_sha).sha256; }catch{}
+      const reply=this.activeCheckReply(requestId,claimId,subject,worker,checkId,testFiles,currentDiffSha,
+        queuedId=>this.check(requestId,claimId,subject,checkId,worker,testFiles,connectionId,responseMs,initiatedByFinish,finishDiff,queuedId));
+      if(reply) return reply;
+      throw new Error('check already running; poll workspace_result');
     }
     const {dir,input,claim,a}=this.ensure(requestId,claimId,subject,false,worker);
     const resolved=this.resolveWorkspaceCheck({dir,input,a},checkId,testFiles);
@@ -1694,7 +1742,7 @@ export class Workspace {
     // The same definition resolved from the base commit alone: equal means the candidate did not change what the check is.
     let baseSpec=null;
     try{baseSpec=named?ownerAuthorization.spec:withCheckMetadata(savedWorkspaceMirror(dir,requestId),input.base_sha,base=>detectCheck(input.github_repo,base,checkId));}catch{}
-    const checkRunId=`check_${randomUUID()}`;
+    const checkRunId=queuedCheckRunId??`check_${randomUUID()}`;
     // A diff that git cannot produce (an unreadable path) is recorded as unavailable; the check still runs and its row is kept.
     const diffSha=preDiff?.sha256??'unavailable';
     let baseTree=null;try{baseTree=git(['-C',dir,'rev-parse','--verify',`${input.base_sha}^{tree}`]).trim();}catch{}
@@ -1703,11 +1751,14 @@ export class Workspace {
       // No wait or host work is started until validation and the current-claim fence pass.
       this.store.assertClaim(requestId,claimId,subject,worker);
       if(connectionId!==undefined)this.store.startHeldHandoff(requestId,claimId,subject,worker,connectionId);
-      this.store.db.prepare('INSERT INTO check_jobs(id,request_id,claim_id,check_id,diff_sha256,status,started_at,stop_evidence) VALUES(?,?,?,?,?,?,?,?)').run(checkRunId,requestId,claimId,checkId,diffSha,'running',new Date().toISOString(),JSON.stringify({host:{verified:false,receipt_protocol:1,reason:'durable_host_admission_pending'}}));
+      if(queuedCheckRunId) {
+        const started=this.store.db.prepare("UPDATE check_jobs SET diff_sha256=?,status='running',started_at=?,stop_verified=NULL,stop_evidence=? WHERE id=? AND request_id=? AND claim_id=? AND check_id=? AND status='queued'").run(diffSha,new Date().toISOString(),JSON.stringify({host:{verified:false,receipt_protocol:1,reason:'durable_host_admission_pending'}}),checkRunId,requestId,claimId,checkId);
+        if(!started.changes) throw new Error('queued check is no longer pending');
+      } else this.store.db.prepare('INSERT INTO check_jobs(id,request_id,claim_id,check_id,diff_sha256,status,started_at,stop_evidence) VALUES(?,?,?,?,?,?,?,?)').run(checkRunId,requestId,claimId,checkId,diffSha,'running',new Date().toISOString(),JSON.stringify({host:{verified:false,receipt_protocol:1,reason:'durable_host_admission_pending'}}));
       this.store.lifecycle(requestId,'check_started',`worker:${subject}`,`check_id=${checkId};check_run_id=${checkRunId}`,{claim_id:claimId});
     });
     // From here every mutation (apply_patch, a second check) is refused until the check ends, so the digest below is of the tree the command starts on.
-    this.activeChecks.add(requestId);
+    this.activeChecks.add(requestId);this.activeCheckSelections.set(requestId,JSON.stringify(testFiles??null));
     // An ordinary host check can later satisfy finish; keep observed preparation either way.
     const finishFacts={preparation:null,environment:null,host_invoked:false};
     const work=(async()=>{ let scratch=null,hostInvoked=false; try {
@@ -1824,7 +1875,7 @@ export class Workspace {
       });
       this.reconcileHostStops(requestId);
       return {check_run_id:checkRunId,status:'failed',error:error.message};
-    } finally {try{if(scratch) fs.rmSync(scratch,{recursive:true,force:true});}finally{this.activeChecks.delete(requestId);this.checkEffects.delete(requestId);}} })();
+    } finally {try{if(scratch) fs.rmSync(scratch,{recursive:true,force:true});}finally{this.activeChecks.delete(requestId);this.checkEffects.delete(requestId);this.activeCheckSelections.delete(requestId);}} })();
     this.checkEffects.set(requestId,work);
     const responseOptions=responseMs===undefined?this.checkResponseOptions:{
       ...this.checkResponseOptions,responseMs:Math.min(responseMs,this.checkResponseOptions?.responseMs??CHECK_RESPONSE_MS),
@@ -1922,7 +1973,7 @@ export class Workspace {
         if(!work||!this.activeChecks.has(requestId)) return;
         let timer;
         try { await Promise.race([work.catch(()=>{}),new Promise(resolve=>{timer=setTimeout(resolve,remaining());})]); } finally { clearTimeout(timer); }
-        if(this.activeChecks.has(requestId)) throw new FinishCheckPending();
+        if(this.activeChecks.has(requestId)||[...this.pendingChecks.keys()].some(key=>key.startsWith(requestId+'\0'))) throw new FinishCheckPending();
       };
       // A check the worker started (any check id) must end first, whether or not the bridge would start one itself: the snapshot
       // below cannot be taken while any check runs.
@@ -1985,7 +2036,7 @@ export class Workspace {
     } catch(error) {
       if(error instanceof FinishCheckPending) {
         if(!deferPending) throw error;
-        const pending=this.store.db.prepare("SELECT id FROM check_jobs WHERE request_id=? AND claim_id=? AND status='running' ORDER BY started_at DESC LIMIT 1").get(requestId,claimId);
+        const pending=this.store.db.prepare("SELECT id FROM check_jobs WHERE request_id=? AND claim_id=? AND status IN ('running','queued') ORDER BY started_at DESC LIMIT 1").get(requestId,claimId);
         return {checks_pending:true,...(pending?{check_run_id:pending.id}:{})};
       }
       // Cleanup may throw after check() has already persisted a completed result.
