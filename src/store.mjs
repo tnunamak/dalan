@@ -6677,7 +6677,7 @@ export class Store {
     if(a.status!=='queued') return {request_id:id,status:a.status,cancelled:false};
     if(this.db.prepare('DELETE FROM admission_reservations WHERE request_id=?').run(id).changes>0) this.laneFreed();
     this.db.prepare("UPDATE assignments SET status='cancelled',cancelled_at=? WHERE request_id=? AND status='queued'").run(this.stamp(),id);
-    retireParksInTransaction(this,id,'cancelled');
+    this.retireOpenQuestionsInTransaction(id,this.stamp());
     this.lifecycle(id,'withdraw_work','owner',null,undefined,{scope:`job:${id}`,outcome:'done'});
     this.lifecycle(id,'cancelled','owner');
     this.db.prepare("UPDATE notifications SET state='suppressed' WHERE request_id=? AND state IN ('pending','failed','waiting')").run(id);
