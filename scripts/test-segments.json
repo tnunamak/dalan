@@ -559,5 +559,10 @@
   "node --test src/lent-tools.test.mjs",
   "node --test src/lent-attach.test.mjs",
   "node --test src/lent-claim-activity.test.mjs",
-  "node --test src/worker-run-cap.test.mjs"
+  "node --test src/worker-run-cap.test.mjs",
+  "node --test scripts/publication-binding-offline.test.mjs",
+  "node --test scripts/publication-branch-draft-offline.test.mjs",
+  "node --test scripts/publication-epoch-ledger-offline.test.mjs",
+  "node --test scripts/publication-prepared-commit-offline.test.mjs",
+  "node --test scripts/publication-route-gate.test.mjs"
 ]
