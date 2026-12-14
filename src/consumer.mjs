@@ -48,9 +48,9 @@ export const consumerRequiredError = () => Object.assign(
 
 export const CONSUMER_CHANGED = 'consumer_changed';
 // A retry under an admitted request ID that names a different consumer is changed intent (as a changed action is).
-// A retry that omits the consumer keeps the admitted one. A job admitted before consumers were stored (NULL) accepts any.
+// A retry that omits the consumer keeps the admitted one. A job admitted before consumers were stored reads as unnamed-legacy (the column default, never NULL) and accepts any.
 export function assertSameConsumer(admitted, sent) {
-  if (admitted != null && sent != null && admitted !== sent)
+  if (admitted != null && admitted !== UNNAMED_LEGACY && sent != null && admitted !== sent)
     throw Object.assign(new Error(`${CONSUMER_CHANGED}: this request ID was admitted with a different consumer; send a new request ID for changed intent`), { code: CONSUMER_CHANGED });
 }
 
