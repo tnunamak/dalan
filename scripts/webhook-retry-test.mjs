@@ -10,8 +10,10 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { Store } from '../src/store.mjs';
-import { sendWebhook, webhookFailureState } from '../src/webhooks.mjs';
+import { ownerAttention } from '../src/owner-attention.mjs';
+import { sendWebhook, webhookFailureState, httpsIpLiteral, HTTPS_IP_LITERAL_REASON } from '../src/webhooks.mjs';
 
 process.env.DALAN_ALLOW_PRIVATE_WEBHOOKS = '1';
 const secret = 'whsec_' + Buffer.alloc(32, 7).toString('base64');
@@ -88,6 +90,32 @@ try {
   assert.ok(!store.due().some(row => row.request_id === 'req_mismatch'), 'a name mismatch is never retried');
   console.log('PASS expired cert ends failed and is due again; name mismatch ends suppressed');
 
+  // Existing https IP-literal subscription: retire once with the reason, tell the owner once.
+  const legacy = subscribe('sub_literal', 'https://203.0.113.9/h');
+  assert.equal(httpsIpLiteral(legacy.url), true);
+  assert.equal(httpsIpLiteral(`https://${name}/h`), false);
+  assert.equal(httpsIpLiteral('http://203.0.113.9/h'), false);
+  assert.equal(httpsIpLiteral('https://[2001:db8::1]/h'), true);
+  store.submit(payload('req_literal_a'), { mode: 'none' }, null, 'owner');
+  store.submit(payload('req_literal_b'), { mode: 'none' }, null, 'owner');
+  const first = store.queueEvent('req_literal_a', legacy, false, null, 'owner_note');
+  const second = store.queueEvent('req_literal_b', legacy, false, null, 'owner_note');
+  const started = store.startAttempt(first, null);
+  store.retireSubscription(legacy.id, HTTPS_IP_LITERAL_REASON);
+  store.finishAttempt(first, started.attempt_id, 'suppressed', HTTPS_IP_LITERAL_REASON);
+  for (const id of [first, second]) {
+    const row = store.db.prepare('SELECT state,last_error FROM notifications WHERE id=?').get(id);
+    assert.deepEqual({ ...row }, { state: 'suppressed', last_error: HTTPS_IP_LITERAL_REASON });
+  }
+  assert.equal(store.db.prepare('SELECT state FROM subscriptions WHERE id=?').get(legacy.id).state, 'revoked');
+  const db = new DatabaseSync(':memory:');
+  db.exec('CREATE TABLE bridge_state(key TEXT PRIMARY KEY,value TEXT NOT NULL)');
+  let sends = 0;
+  const notices = ownerAttention({ db, threadId: 'fixture-thread', log: () => {}, sanitize: (title, message) => ({ title, message }),
+    stamp: () => new Date().toISOString(), send: async () => { sends++; return { state: 'accepted' }; } });
+  for (let i = 0; i < 3; i++) await notices.alert('Dalan attention', 'webhook subscription needs a hostname', `webhook-ip-literal:${legacy.id}`);
+  assert.equal(sends, 1, 'the owner is told once for this subscription');
+  console.log('PASS https IP-literal subscription is retired with its reason and the owner is told once');
 } finally {
   dns.lookup = realLookup;
   for (const s of servers) { s.closeAllConnections?.(); s.close(); }

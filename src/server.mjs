@@ -39,7 +39,7 @@ import { parseWorkerRuns, parseWorkerSession } from './worker-runs.mjs';
 import { boundWorkerPinChecks, workerCheckReadiness } from './worker-check-pin.mjs';
 import { Store, HANDOFF_ACQUISITION_PREFIX, HANDOFF_START_MS, QUESTION_PURPOSES, PROVIDER_REFUSAL, nonterminalOutcome, validateProtocol, loadRedeliveryLimits, resumeNudge, pausedClaimMessage } from './store.mjs';
 import {createArtifactDownloadGuard,protocolArtifactChunk} from './protocol-artifact-commands.mjs';
-import { sendWebhook, validSecret, WEBHOOK_TRANSPORT_UNSUPPORTED, webhookFailureState } from './webhooks.mjs';
+import { sendWebhook, validSecret, WEBHOOK_TRANSPORT_UNSUPPORTED, webhookFailureState, httpsIpLiteral, HTTPS_IP_LITERAL_REASON } from './webhooks.mjs';
 import { checkAlerts, sanitizeAlertFields, redactNote } from './alerts.mjs';
 import { ownerAttention } from './owner-attention.mjs';
 import { redactOutput, redactSinkText, redactLogEntry, registerSecret } from './redaction.mjs';
@@ -3433,6 +3433,15 @@ async function drain() {
             state='suppressed'; reason='subscription inactive';
           }
           else if(!store.mayAct(sub.worker,item.request_id??item.message_id)) { state='suppressed'; reason='worker cannot see event'; }
+          else if(httpsIpLiteral(sub.url)) {
+            // A subscription made before the hostname rule cannot be name-bound. Say so once, then retire it
+            // (which also suppresses its other queued events) rather than suppress every event in silence.
+            store.retireSubscription(sub.id,HTTPS_IP_LITERAL_REASON);
+            state='suppressed'; reason=HTTPS_IP_LITERAL_REASON;
+            log({kind:'webhook_subscription_retired',subscription_id:sub.id,reason});
+            void trackRestartEffect(()=>ownerNotices.alert('Dalan attention',`A webhook subscription for ${sub.worker} points at an IP address over https, which cannot be checked against a name, so its notices are no longer sent. Re-subscribe with a hostname.`,`webhook-ip-literal:${sub.id}`))
+              .catch(error=>log({kind:'webhook_notice_error',subscription_id:sub.id,reason:redactNote(error.message)}));
+          }
           else {
             const binding=`webhook\0${sub.id}\0${sub.url}\0${sub.worker}\0${sub.principal}\0${readEnv('DALAN_ENVIRONMENT_ID')??os.hostname()}`;
             const ack=ackLedger.key(item.id,item.body,binding);
