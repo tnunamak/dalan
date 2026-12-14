@@ -1205,9 +1205,9 @@ function sweepStaleLeases(options) {
 // obligation is settled as not run, and its checkout is removed. Called after the transaction that wrote the report commits.
 store.onRepeatedExpiry=(requestId,receiptId)=>{
   try {
-    notifyAttachedWaiter(requestId);
     store.transaction(()=>settleVerificationWithoutRun(store.db,requestId,receiptId,'verification_lease_expired_repeatedly',store.stamp()));
     cleanupFinishedWorkspace(requestId);
+    deliverSettledResult(requestId);
   } catch(error) { log({kind:'lease_expired_repeatedly_followup_failed',request_id:requestId,reason:error.message}); }
 };
 // Wake on result: a finished job resumes the Claude Code session that asked for it, once its process has exited. The start goes
