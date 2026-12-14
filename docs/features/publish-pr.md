@@ -1,6 +1,6 @@
 # Publish a pull request
 
-Dalan can open a finished patch as a draft on GitHub. It commits at the job's pinned base in a temporary worktree, pushes a new branch `dalan/REQUEST_ID`, and opens a draft. It never merges, replaces an existing branch, or records an owner decision.
+Dalan can open a finished patch as a draft on GitHub. It commits at the job's pinned base in a temporary worktree, pushes a new branch `dalan/v1/HASH` (named for the commit it holds), and opens a draft when your grant says so. It never merges, replaces an existing branch, or records an owner decision.
 
 ## What you need once
 
@@ -38,9 +38,12 @@ When the preview reports `standing_grant`, publication does not need `--approve`
 
 - **Caller.** `dalan materialize` and `dalan_publish` read the job with the owner receipt this bridge home saved when the job was submitted. A caller with only a request ID, or from another home, is refused with `unknown_request`.
 - **Patch.** Only the sealed patch is published: its SHA-256 must match the report, and the result is checked again before the push and before the draft opens.
-- **Destination.** The draft is always a draft, on a new `dalan/REQUEST_ID` branch of the job's repository, pushed only to the one remote whose push URL matches it. Uncommitted files in the clone are never used: the commit is built from the job's pinned base in a private index.
+- **Destination.** The draft is always a draft, on a new `dalan/v1/HASH` branch of the job's repository (a branch published under the old name `dalan/REQUEST_ID` is still recognized), pushed only to the one remote whose push URL matches it. Uncommitted files in the clone are never used: the commit is built from the job's pinned base in a private index.
+- **Moved base.** Before it publishes, Dalan compares the job's base with the current tip of the target branch. If the base is an older commit of that branch, it applies the sealed patch onto the tip in a private index. A clean apply is published as a commit on the tip, the job's own base is kept in the publication record, and earlier verification is marked "not current for this head"; the pull request body says: "Made on SHA, N commits behind BRANCH; rebased cleanly; the checks on this pull request are the only checks of the current base". A conflict pushes nothing and the outcome is `base_moved_conflict`, with a fix: apply the patch yourself with `dalan apply`. A base that is not on the branch (for example after a force-push) is refused. `steward.json` takes `base_advance`: `allow_same_ref` (the default) or `refuse`; `refuse` stops with `base_moved_refused`. Nothing is rebased after the first push.
+- **Drafts are off by default.** A standing grant allows the branch push only. A draft pull request needs `"draft": true` on the grant; a missing field is false. Without it Dalan publishes the branch and no pull request.
+- **No worker text in the pull request.** The title is the assignment's title, at most 120 characters, scanned for secrets. The body holds only facts: the job id, the result digest, the base and head commits, the verification state and the line `dalan get REQUEST_ID`. Nothing the worker wrote.
 - **Once per job.** A second call finds the same branch and draft and returns the same URL.
-- **Audit.** Each published job adds one line to `materialize-audit.jsonl`, next to `materialize.json`, with the time, request ID, repository, patch digest, branch, head commit and draft URL.
+- **Audit.** Each published job adds one line to `materialize-audit.jsonl`, next to `materialize.json`, with the time, request ID, repository, patch digest, branch, generation, head commit and draft URL. The generation counts the published branches of one job; the steward finds a job from its branch through this record, not by reading the branch name.
 
 ## From an agent with no terminal
 
