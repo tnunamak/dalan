@@ -135,7 +135,7 @@ function materializeFenceProbe(changes = [], initial = {}, gates = null) {
     },
     report: {
       receipt_id: 'report_fixture', outcome: 'completed', late: false, result_authority: true,
-      delegated_result: { verification: { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] } },
+      delegated_result: { requirements: { publication: 'branch' }, verification: { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] } },
       workspace_evidence: {
         base_sha: base, diff_sha256: 'b'.repeat(64),
         patch_artifact: { artifact_id: 'artifact_fixture', size: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') },

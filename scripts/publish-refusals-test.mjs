@@ -8,6 +8,29 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { materialize, REFUSED_BEFORE_WRITE } from '../src/patch-apply.mjs';
+import { evaluateFrozenAdmission, publicFrozenRequirements } from '../src/delegated-frozen-requirements.mjs';
+import { reasonsFromError } from '../src/work-order.mjs';
+
+// W3-09: the requester states the publication intent at admission, and the bridge freezes it with the owner check plan (v3:551).
+{
+  const repo = 'example-owner/example-repo';
+  const owner = { [repo]: { verification_plan: { id: 'plan', version: 1, checks: ['unit'] }, checks: { unit: { argv: ['node', '--test', 'scripts/example-test.mjs'] } } } };
+  const job = extra => ({ execution_scope: 'implementation', inputs: [{ github_repo: repo, base_sha: 'a'.repeat(40) }], ...extra });
+  const admit = (assignment, config = owner, execution = 'host') => evaluateFrozenAdmission(assignment, { execution, readConfig: () => config });
+  for (const publication of ['patch_only', 'branch', 'draft']) {
+    assert.equal(admit(job({ publication })).publication, publication, publication + ' is frozen');
+    assert.equal(publicFrozenRequirements(admit(job({ publication }))).publication, publication, publication + ' is shown with the plan');
+  }
+  const silent = admit(job({}));
+  assert.equal(Object.hasOwn(silent, 'publication'), false, 'nothing declared stays absent, never a default');
+  assert.equal(Object.hasOwn(publicFrozenRequirements(silent), 'publication'), false);
+  assert.throws(() => admit(job({ publication: 'pull_request' })), error => error.code === 'invalid_publication');
+  // A branch or a draft needs a plan that can commit it; without one the request is refused at admission, by field.
+  for (const [config, execution] of [[{}, 'host'], [owner, 'worker']]) {
+    assert.throws(() => admit(job({ publication: 'branch' }), config, execution), error => error.code === 'publication_not_committable' && reasonsFromError(error)[0].field === 'publication');
+    assert.equal(admit(job({ publication: 'patch_only' }), config, execution), null, 'patch_only needs no plan');
+  }
+}
 
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'publish-refusals-')));
 const remote = 'https://github.com/example-owner/example-repo.git';
@@ -43,9 +66,9 @@ try {
   fs.writeFileSync(grantFile, JSON.stringify({ mode: 'standing', grant: ['org:example-owner'] }), { mode: 0o600 });
   const authority = { relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner'] };
   const passed = { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] };
-  const makeRow = (id, patch, { outcome = 'completed', verification = passed, base_sha = base, scope = ['a.txt', 'link.txt', 'sub'] } = {}) => ({ request_id: id, status: 'finished', publication_authority: authority,
+  const makeRow = (id, patch, { outcome = 'completed', verification = passed, base_sha = base, scope = ['a.txt', 'link.txt', 'sub'], publication = 'branch' } = {}) => ({ request_id: id, status: 'finished', publication_authority: authority,
     assignment: { execution_scope: 'implementation', scope_paths: scope, title: 'Change a', inputs: [{ github_repo: 'example-owner/example-repo', base_sha }] },
-    report: { outcome, summary: 'Changed a.txt', created_at: '2026-12-14T10:00:00.000Z', receipt_id: 'receipt_' + id, delegated_result: { verification },
+    report: { outcome, summary: 'Changed a.txt', created_at: '2026-12-14T10:00:00.000Z', receipt_id: 'receipt_' + id, delegated_result: { ...(publication === null ? {} : { requirements: { publication } }), verification },
       workspace_evidence: { patch_artifact: { artifact_id: 'artifact-' + id, size: patch.length, sha256: createHash('sha256').update(patch).digest('hex') } } } });
   const writes = () => fs.existsSync(trace) ? fs.readFileSync(trace, 'utf8').split('\n').filter(l => /^\["git".*"push"|^\["gh","pr","create"/.test(l)).length : 0;
   const publish = (row, patch, extra = {}) => materialize({ id: row.request_id, got: row, dir: work, grantFile, download: async () => patch, recheck: async () => row, ...extra });
@@ -98,12 +121,12 @@ try {
   await thrown(makeRow('refuse_fork_1', regular), regular, 'unsupported_fork', /a fork of example-owner\/example-repo/);
   git(work, 'remote', 'set-url', 'origin', remote);
   // W3-07: a request that needs a draft, on a grant without drafts, is refused before any write.
-  await thrown(makeRow('refuse_draft_1', regular), regular, 'draft_not_allowed', /needs a draft pull request/, { requireDraft: true });
+  await thrown(makeRow('refuse_draft_1', regular, { publication: 'draft' }), regular, 'draft_not_allowed', /needs a draft pull request/, { requireDraft: true });
   // --branch-only on a grant that allows drafts publishes the branch and opens no draft; it cannot be combined with --require-draft.
   fs.writeFileSync(grantFile, JSON.stringify({ mode: 'standing', draft: true, grant: ['org:example-owner'] }), { mode: 0o600 });
   {
     const drafts = () => fs.readFileSync(trace, 'utf8').split('\n').filter(l => l.startsWith('["gh","pr","create"')).length, before = drafts();
-    const branchOnly = await publish(makeRow('refuse_branchonly_1', regular), regular, { branchOnly: true, routeQualified: () => true });
+    const branchOnly = await publish(makeRow('refuse_branchonly_1', regular, { publication: 'draft' }), regular, { branchOnly: true, routeQualified: () => true });
     assert.equal(branchOnly.published, true); assert.ok(!branchOnly.pr_url); assert.equal(drafts(), before, '--branch-only opens no draft');
   }
   fs.writeFileSync(grantFile, JSON.stringify({ mode: 'standing', grant: ['org:example-owner'] }), { mode: 0o600 });
@@ -111,8 +134,23 @@ try {
     const cli = spawnSync(process.execPath, [path.join(path.dirname(new URL(import.meta.url).pathname), '..', 'bin', 'dalan.mjs'), 'materialize', 'refuse_cli_flags_1', '--require-draft', '--branch-only'], { encoding: 'utf8', env: { ...process.env, DALAN_URL: 'http://127.0.0.1:9' } });
     assert.notEqual(cli.status, 0); assert.match(cli.stderr + cli.stdout, /\[--require-draft \| --branch-only\]/, 'the two flags are one choice');
   }
+  // W3-09: publish only what the requester declared at admission.
+  await returned(makeRow('refuse_intent_1', regular, { publication: null }), regular, 'publication_intent_not_declared');
+  await returned(makeRow('refuse_intent_2', regular, { publication: null }), regular, 'publication_intent_not_declared', { standingOnly: true });
+  await returned(makeRow('refuse_intent_3', regular, { publication: 'patch_only' }), regular, 'publication_not_requested');
+  await returned(makeRow('refuse_intent_4', regular, { publication: 'branch' }), regular, 'draft_not_requested', { requireDraft: true });
+  // A declared draft is a required draft: on a grant without drafts it is refused, not turned into a branch.
+  await thrown(makeRow('refuse_intent_5', regular, { publication: 'draft' }), regular, 'draft_not_allowed', /needs a draft pull request/);
+  // A declared branch never opens a pull request, even on a grant that allows drafts.
+  fs.writeFileSync(grantFile, JSON.stringify({ mode: 'standing', draft: true, grant: ['org:example-owner'] }), { mode: 0o600 });
+  {
+    const drafts = () => fs.readFileSync(trace, 'utf8').split('\n').filter(l => l.startsWith('["gh","pr","create"')).length, before = drafts();
+    const branch = await publish(makeRow('refuse_intent_6', regular, { publication: 'branch' }), regular, { routeQualified: () => true });
+    assert.equal(branch.published, true); assert.ok(!branch.pr_url); assert.equal(drafts(), before, 'a declared branch opens no pull request');
+  }
+  fs.writeFileSync(grantFile, JSON.stringify({ mode: 'standing', grant: ['org:example-owner'] }), { mode: 0o600 });
   // The same work with nothing wrong publishes: the refusals above are the cause, not the fixture.
-  const ok = await publish(makeRow('refuse_none_1', regular), regular);
+  const ok = await publish(makeRow('refuse_none_1', regular, { publication: 'branch' }), regular);
   assert.equal(ok.published, true); assert.equal(ok.outcome, undefined);
   console.log('publish refusals: ok');
 } finally { fs.rmSync(root, { recursive: true, force: true }); }

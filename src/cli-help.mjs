@@ -84,6 +84,7 @@ export const COMMANDS = [
       '  --queue-anyway            queue even when the bridge would defer or warn', '  --refuse-defer            fail instead of deferring',
       '  --allow-scope-prune       when submit rejects the brief for naming files outside scope_paths, let it fix scope_paths and retry once',
       '  --execution none|worker|host   execution capability for the job (default: the profile\'s default_execution, none for a new profile)',
+      '  --publication patch_only|branch|draft', '                            what Dalan may do with the checked patch. Left out, nothing is published',
       '  --require-capability LIST      comma-separated backend capabilities the job needs (default: none)',
       '  --follows REQUEST_ID      link to a finished job from this bridge home;',
       '                            its result is not copied. Cannot combine with --eligible, --policy, or --revises.',

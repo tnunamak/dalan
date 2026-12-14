@@ -203,7 +203,7 @@ const FIRST_JOB_URL=docsUrl('docs/manual-setup.md','submit-finish-and-read-the-r
 const cli=json?'dalan':cliCommand(process.argv[1]);
 // Every option a command reads. An option it does not know is refused, so a typo is not ignored in silence.
 const SUBMIT_FLAGS=['--stdin','--json','--review','--wait','--dry-run','--queue-anyway','--refuse-defer','--allow-scope-prune','--fix-scope','--background','--caller-waiting','--native-tasks','--allow-main','--exclude-sensitive','--pass-result'];
-const SUBMIT_VALUES=['--consumer','--action','--eligible','--policy','--file','--brief','--worker','--thread','--deliver','--timeout','--execution','--require-capability','--objective-key','--revision','--task-kind','--source','--revises','--follows','--after','--on-failure','--sensitive-scope-override','--defer-if-queued','--producer-thread','--tool','--use-tool','--w2-retain-seconds','--w2-accept-shorter-seconds'];
+const SUBMIT_VALUES=['--publication','--consumer','--action','--eligible','--policy','--file','--brief','--worker','--thread','--deliver','--timeout','--execution','--require-capability','--objective-key','--revision','--task-kind','--source','--revises','--follows','--after','--on-failure','--sensitive-scope-override','--defer-if-queued','--producer-thread','--tool','--use-tool','--w2-retain-seconds','--w2-accept-shorter-seconds'];
 const SUBMIT_OPTIONS=[...SUBMIT_FLAGS,...SUBMIT_VALUES];
 const existingRequestId=/^[-\w]{8,128}$/;
 // A single-dash request ID is positional; double-dash words are still options.
@@ -898,6 +898,12 @@ async function main() {
       if(args.includes('--require-capability')&&(!requireCaps||requireCaps.startsWith('--'))) throw new Error('--require-capability requires a comma-separated list');
       const requiredCapabilities=requireCaps?parseRequiredCapabilities(requireCaps.split(',')):null;
       if(review&&body.execution_scope===undefined) body.execution_scope='implementation';
+      // What Dalan may do with the checked patch; the bridge freezes it with the owner check plan (v3:551).
+      if(args.includes('--publication')) {
+        if(Object.hasOwn(body,'publication')) throw new Error('--publication cannot be combined with an assignment that sets publication');
+        if(!['patch_only','branch','draft'].includes(option('--publication'))) throw new Error('--publication must be patch_only, branch or draft');
+        body.publication=option('--publication');
+      }
       for(const flag of ['--objective-key','--revision','--task-kind','--source']) if(args.includes(flag)&&(!option(flag)||option(flag).startsWith('--'))) throw new Error(`${flag} requires a value`);
       // Objective identity travels beside the assignment, never inside it; a plain dalan submit is an agent's.
       const given=normalizeMeta({objective_key:option('--objective-key'),revision:option('--revision'),task_kind:option('--task-kind'),source:option('--source')});

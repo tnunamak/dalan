@@ -54,11 +54,11 @@ after(() => fs.rmSync(root, {recursive: true, force: true}));
 
 const calls = pattern => fs.existsSync(trace) ? fs.readFileSync(trace, 'utf8').split('\n').filter(l => l && pattern.test(l)) : [];
 const pushes = () => calls(/^\["git".*"push"/).length, ghCalls = () => calls(/^\["gh"/).length, drafts = () => calls(/^\["gh","pr","create"/).length;
-const publish = (file, extra = {}) => {
+const publish = (file, { publication = 'draft', ...extra } = {}) => {
   const id = 'route_gate_' + (++n);
   const row = {request_id: id, status: 'finished', publication_authority: {relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner']},
     assignment: {execution_scope: 'implementation', scope_paths: ['a.txt'], title: 'Change line two', inputs: [{github_repo: 'example-owner/example-repo', base_sha: base}]},
-    report: {outcome: 'completed', summary: 'done', created_at: '2026-12-14T10:00:00.000Z', receipt_id: 'receipt_' + id, delegated_result: {verification: {state: 'passed', checks: [{check_id: 'unit', state: 'passed'}]}},
+    report: {outcome: 'completed', summary: 'done', created_at: '2026-12-14T10:00:00.000Z', receipt_id: 'receipt_' + id, delegated_result: {requirements: {publication}, verification: {state: 'passed', checks: [{check_id: 'unit', state: 'passed'}]}},
       workspace_evidence: {patch_artifact: {artifact_id: 'artifact-test', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex')}}}};
   return materialize({id, got: row, dir: work, grantFile, download: async () => patch, recheck: async () => row, fetchBase: true, routeRecordFile: file, ...extra});
 };
@@ -90,7 +90,7 @@ test('a live receipt alone qualifies the branch route but not drafts', async () 
   assert.deepEqual(publicationRouteDecision(record), {qualified: true, fenced: false, reasons: []});
   assert.deepEqual(stateProblems(record), []);
   const before = drafts();
-  const result = await publish(recordFile('live', record));
+  const result = await publish(recordFile('live', record), {publication: 'branch'});
   assert.equal(result.published, true, 'the branch is published'); assert.ok(!result.pr_url); assert.equal(result.decision.draft_refused, 'draft_route_unfenced');
   assert.equal(drafts(), before, 'no draft');
 });

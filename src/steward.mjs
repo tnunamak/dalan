@@ -9,7 +9,7 @@ const HOUR_MS = 3600 * 1000;
 const STEWARD_JOB = /^steward-(?:fix|merge)-/;
 // The base branch moved and the change no longer fits it, or is already in it: nothing was pushed and the owner decides.
 // A refusal that cannot change; the others can change when the owner edits a grant or the policy.
-const TERMINAL_REASONS = new Set(['relationship_ended', 'patch_outside_scope', 'report_not_completed', 'check_failed', 'check_receipt_absent']);
+const TERMINAL_REASONS = new Set(['relationship_ended', 'patch_outside_scope', 'report_not_completed', 'check_failed', 'check_receipt_absent', 'publication_intent_not_declared', 'publication_not_requested', 'draft_not_requested']);
 // Final refusals only the owner can act on: the pass lists each job once, when it ends, and the bridge pages the owner with it.
 const OWNER_ALERT_REASONS = new Set(['check_receipt_absent', 'check_failed']);
 const MAX_PUBLISH_ERROR_ATTEMPTS = 5;

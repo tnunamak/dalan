@@ -52,9 +52,9 @@ try {
   fs.writeFileSync(grantFile, JSON.stringify({ mode: 'standing', draft: true, grant: ['org:example-owner'] }), { mode: 0o600 });
   const authority = { relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner'] };
   const bridgeVerified = { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] };
-  const makeRow = id => ({ request_id: id, status: 'finished', publication_authority: authority,
+  const makeRow = (id, publication = 'draft') => ({ request_id: id, status: 'finished', publication_authority: authority,
     assignment: { execution_scope: 'implementation', scope_paths: ['a.txt'], title: 'Change line five', inputs: [{ github_repo: 'example-owner/example-repo', base_sha: base }] },
-    report: { outcome: 'completed', summary: 'Changed a.txt', created_at: '2026-12-14T10:00:00.000Z', receipt_id: 'receipt_' + id, delegated_result: { verification: bridgeVerified },
+    report: { outcome: 'completed', summary: 'Changed a.txt', created_at: '2026-12-14T10:00:00.000Z', receipt_id: 'receipt_' + id, delegated_result: { requirements: { publication }, verification: bridgeVerified },
       workspace_evidence: { patch_artifact: { artifact_id: 'artifact-test', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex') } } } });
   const calls = pattern => fs.existsSync(trace) ? fs.readFileSync(trace, 'utf8').split('\n').filter(l => l && pattern.test(l)).map(l => JSON.parse(l)) : [];
   const pushes = () => calls(/^\["git".*"push"/).length, drafts = () => calls(/^\["gh","pr","create"/);
@@ -113,7 +113,7 @@ try {
   // 4. archive_only: the branch only, never a draft, recorded stale; a request that needs a draft is refused before any write.
   const archive = { ...qualified, baseAdvanceFor: () => 'archive_only' };
   const draftsBefore = drafts().length;
-  const archived = await publish(makeRow('moved_archive_1'), archive);
+  const archived = await publish(makeRow('moved_archive_1', 'branch'), archive);
   assert.equal(archived.published, true); assert.equal(archived.stale, true); assert.ok(!archived.pr_url, 'no pull request');
   assert.equal(drafts().length, draftsBefore, 'archive_only opens no draft');
   const logged = fs.readFileSync(path.join(path.dirname(grantFile), 'materialize-audit.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l)).filter(r => r.request_id === 'moved_archive_1');

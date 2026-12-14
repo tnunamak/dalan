@@ -25,6 +25,17 @@ export function verificationLaunchRefusal(frozen,checkId,execution,spec=null) {
 }
 const refuse = (code, message) => Object.assign(new Error(message), { code });
 
+// What the requester asks Dalan to do with a checked patch (v3:551). patch_only: the patch only, never pushed.
+// branch: a branch, never a pull request. draft: a draft pull request. Absent means nothing was declared,
+// and it stays absent in the frozen record: publication then refuses with publication_intent_not_declared.
+export const PUBLICATION_INTENTS = Object.freeze(['patch_only', 'branch', 'draft']);
+export function publicationIntent(assignment) {
+  if (!Object.hasOwn(assignment, 'publication')) return undefined;
+  if (!PUBLICATION_INTENTS.includes(assignment.publication))
+    throw refuse('invalid_publication', 'publication must be patch_only, branch or draft.');
+  return assignment.publication;
+}
+
 function evidenceMinimums(plan) {
   if (!Object.hasOwn(plan,'min_evidence')) return {};
   const map = plan.min_evidence;
@@ -75,6 +86,7 @@ function normalizedDefinition(catalog, checkId) {
 }
 export function freezeRequirements(assignment, ownerConfig) {
   const acceptance=acceptanceList(assignment);
+  const publication=publicationIntent(assignment);
   const repo=pinnedImplementationRepo(assignment);
   const entry=repo===null?null:own(ownerConfig,repo);
   const configured=own(entry,'verification_plan');
@@ -108,11 +120,21 @@ export function freezeRequirements(assignment, ownerConfig) {
     ...(Object.keys(minEvidence).length ? {min_evidence:minEvidence} : {}),
     ...(own(configured,'allow_partial')===true?{allow_partial:true}:{})},
     acceptance:[...acceptance],checkDigests,
-    ...(setup.length?{setup_checks:setup}:{})};
+    ...(setup.length?{setup_checks:setup}:{}),
+    ...(publication!==undefined?{publication}:{})};
 }
 
 /** Both preview and commit use this gate; optional plan problems do not reject old jobs. */
-export function evaluateFrozenAdmission(assignment,{execution,readConfig,onWarning=()=>{}}) {
+export function evaluateFrozenAdmission(assignment,options) {
+  const publication=publicationIntent(assignment);
+  const frozen=frozenPlan(assignment,options);
+  // A branch or a draft is an obligation only when it is committed with the owner check plan that proves the patch (v3:551).
+  // Without a frozen plan nothing can commit it, so the request is refused now rather than at publication.
+  if(frozen===null&&(publication==='branch'||publication==='draft')) throw refuse('publication_not_committable',
+    'A branch or draft publication needs host-run implementation work on one pinned repository whose owner check plan is on (dalan checks enable OWNER/REPO). Leave publication out or use patch_only.');
+  return frozen;
+}
+function frozenPlan(assignment,{execution,readConfig,onWarning=()=>{}}) {
   const acceptance=acceptanceList(assignment);
   if(!acceptance.length&&(execution!=='host'||!pinnedImplementationRepo(assignment))) return null;
   if(!pinnedImplementationRepo(assignment)) return freezeRequirements(assignment,{});
@@ -143,7 +165,8 @@ export function readFrozenRequirements(db, requestId) {
 }
 
 export function publicFrozenRequirements(frozen) {
-  return frozen ? { plan:frozen.plan, acceptance:frozen.acceptance } : null;
+  return frozen ? { plan:frozen.plan, acceptance:frozen.acceptance,
+    ...(frozen.publication!==undefined?{publication:frozen.publication}:{}) } : null;
 }
 
 // The receipt must name the frozen plan version. Current policy can keep

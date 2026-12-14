@@ -120,6 +120,9 @@ const reasonHelp = {
   check_receipt_absent: ['no passed owner host check is recorded for this result, so nothing was pushed', id => 'turn on owner checks for the repository with dalan checks enable OWNER/REPO, then submit the work again; or apply it yourself with dalan apply ' + id + ' --dir DIR'],
   check_failed: ['the owner host checks of this result failed, so nothing was pushed', id => 'read the failure with dalan get ' + id + ', then apply and fix it yourself with dalan apply ' + id + ' --dir DIR'],
   draft_route_unfenced: ['no publication route is qualified for draft pull requests yet, so a request that needs a draft is refused before any write', id => 'publish the branch only with dalan materialize ' + id + ' --dir DIR --branch-only'],
+  publication_intent_not_declared: ['the requester did not say at submit what to do with this patch, so nothing was pushed', id => 'apply it yourself with dalan apply ' + id + ' --dir DIR, or submit the work again with --publication branch or --publication draft'],
+  publication_not_requested: ['the requester asked for the patch only, so nothing was pushed', id => 'apply it yourself with dalan apply ' + id + ' --dir DIR'],
+  draft_not_requested: ['the requester asked for a branch only, not a draft pull request', id => 'publish the branch only with dalan materialize ' + id + ' --dir DIR --branch-only'],
   route_unqualified: ['the GitHub publication route has no qualification record that allows it, so nothing was pushed', id => 'apply the patch yourself with dalan apply ' + id + ' --dir DIR, or ask the owner to record the route in qualification/publication-routes/github-create-once.json'],
   base_moved_archive_only: ['the branch moved after the worker made this change and this repository\'s base_advance is archive_only, which never opens a draft', id => 'publish the branch only with dalan materialize ' + id + ' --dir DIR --branch-only, or set base_advance to allow_same_ref'],
 };
@@ -257,6 +260,14 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
   // Forge CI on the pull request comes on top of it, never in place of it. Checked before the draft gates, so the owner sees this first.
   const checkState=got.report?.delegated_result?.verification?.state;
   if(checkState!=='passed' && couldWrite) return refused(result,decision,checkState==='failed'?'check_failed':'check_receipt_absent');
+  // W3-09: publish only what the requester declared at admission and the bridge froze with the check plan (v3:551).
+  // Nothing declared publishes nothing; patch_only never pushes; branch never opens a pull request; draft needs a draft.
+  const intent=got.report?.delegated_result?.requirements?.publication;
+  if(couldWrite && intent===undefined) return refused(result,decision,'publication_intent_not_declared');
+  if(couldWrite && intent==='patch_only') return refused(result,decision,'publication_not_requested');
+  if(couldWrite && intent==='branch' && requireDraft && !branchOnly) return refused(result,decision,'draft_not_requested');
+  if(intent==='branch') branchOnly=true;
+  if(intent==='draft') requireDraft=true;
   // The publication route must be qualified (v3:445, v3:503): an unqualified route writes nothing, not even a branch.
   if(couldWrite && !publicationRouteQualified(repo,{recordFile:routeRecordFile}).qualified) return refused(result,decision,'route_unqualified');
   // A request that needs a draft pull request and cannot get one stops here, before any write, unless the owner chose branch-only.
