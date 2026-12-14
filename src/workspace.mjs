@@ -55,6 +55,35 @@ function regularArtifactIdentity(info) {
     throw new Error('artifact retirement requires a regular file with an exact identity');
   return identity.join(':');
 }
+// Verify one bounded byte stream and keep that descriptor pinned through
+// the optional durability barriers and final pathname-generation comparison.
+function inspectWorkspaceUpload(row,{sync=false}={}) {
+  if(!Number.isSafeInteger(row.size)||row.size<0||row.size>8*1024*1024) throw new Error('artifact integrity failure');
+  const named=workspaceArtifactIdentity(row.id,row.path);
+  if(named===null) throw new Error('artifact integrity failure');
+  const fd=fs.openSync(row.path,(sync?fs.constants.O_RDWR:fs.constants.O_RDONLY)|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK);
+  try {
+    const observed=fs.fstatSync(fd,{bigint:true});
+    if(observed.size!==BigInt(row.size)||regularArtifactIdentity(observed)!==named)
+      throw new Error('artifact generation changed');
+    const contents=Buffer.alloc(row.size);
+    let offset=0;
+    while(offset<contents.length) {
+      const n=fs.readSync(fd,contents,offset,contents.length-offset,offset);
+      if(n===0) throw new Error('artifact integrity failure');
+      offset+=n;
+    }
+    if(sha(contents)!==row.sha256) throw new Error(sync?'artifact digest mismatch':'artifact integrity failure');
+    if(sync) {
+      fs.fsyncSync(fd);
+      syncArtifactDirectories();
+    }
+    if(regularArtifactIdentity(fs.fstatSync(fd,{bigint:true}))!==named||workspaceArtifactIdentity(row.id,row.path)!==named)
+      throw new Error('artifact generation changed');
+    return contents;
+  } finally {fs.closeSync(fd);}
+}
+
 // Keep internal finish proof off the public pending reply, including its
 // historical serialized shape. Only this bridge-created object can name it.
 const busyFinishAttempts=new WeakMap();
@@ -2291,15 +2320,24 @@ export class Workspace {
     const current=this.store.get(requestId);this.store.assertClaim(requestId,claimId,subject,worker);if(current.status!=='claimed'||current.cancelled_at) throw closedWorkspace(current,requestId,claimId);
     let row=this.store.db.prepare("SELECT * FROM artifacts WHERE request_id=? AND COALESCE(client_artifact_id,id)=? AND kind='upload'").get(requestId,id);
     const previous=row?{...row}:null;
-    const publishMutation=duplicate=>{
+    const publishMutation=(duplicate,verifiedBytes)=>{
       if(!onMutation) return;
       const native=this.store.db.prepare('SELECT * FROM artifacts WHERE id=?').get(row.id);
-      const actual=fs.readFileSync(native.path);
+      const actual=verifiedBytes??fs.readFileSync(native.path);
       if(actual.length!==native.size) throw new Error('artifact integrity failure');
       const result=onMutation({row:native,duplicate,offset,chunkSize:bytes.length,chunkSha256:sha(actual.subarray(offset,offset+bytes.length)),size:actual.length,sha256:sha(actual),reference:native.id});
       if(result&&typeof result.then==='function') throw new Error('async native upload callback forbidden');
     };
     if(row&&row.claim_id!==claimId) throw new Error('artifact binding mismatch');
+    if(row?.sealed) {
+      if(!final||typeof expected!=='string'||expected.toLowerCase()!==row.sha256||offset+bytes.length!==row.size)
+        throw new Error('artifact sealed');
+      // A matching tail is not proof that the complete sealed artifact survived.
+      const actual=inspectWorkspaceUpload(row);
+      if(!actual.subarray(offset).equals(bytes)) throw new Error('artifact sealed');
+      publishMutation(true,actual);
+      return {artifact_id:id,offset:row.size,sealed:true,sha256:row.sha256};
+    }
     const retiring=this.store.db.prepare('SELECT 1 FROM workspace_artifact_retirements WHERE artifact_id=? OR path=? LIMIT 1');
     const assertNotRetiring=(artifact,file)=>{
       if(retiring.get(artifact,file)) throw coded('upload_generation_retiring','This upload name is still reserved by artifact retirement.');
@@ -2346,10 +2384,6 @@ export class Workspace {
       allocatedFd=fs.openSync(allocatedPath,'wx+',0o600);
     }
     const readAt=position=>{const previous=Buffer.alloc(bytes.length),fd=fs.openSync(row.path,'r');try{fs.readSync(fd,previous,0,bytes.length,position);}finally{fs.closeSync(fd);}return previous;};
-    if(row.sealed) {
-      if(final&&typeof expected==='string'&&expected.toLowerCase()===row.sha256&&offset+bytes.length===row.size&&readAt(offset).equals(bytes)) {publishMutation(true);return {artifact_id:id,offset:row.size,sealed:true,sha256:row.sha256};}
-      throw new Error('artifact sealed');
-    }
     const actual=fs.statSync(row.path).size;
     if(actual<row.size) throw new Error('upload file truncated');
     if(actual>row.size) {
@@ -2366,25 +2400,15 @@ export class Workspace {
       this.store.db.prepare('UPDATE artifacts SET size=? WHERE id=?').run(row.size+bytes.length,row.id);
     } else throw new Error('wrong upload offset');
     const size=fs.statSync(row.path).size;
+    let verifiedBytes;
     if(final) {
       if(typeof expected!=='string'||!expected) throw new Error('final chunk needs sha256: the 64 hex digits of the whole file');
       expected=expected.toLowerCase();
-      let digest;
-      const fd=fs.openSync(row.path,'r+');
-      try {
-        const contents=fs.readFileSync(fd);
-        if(contents.length!==size) throw new Error('artifact integrity failure');
-        digest=sha(contents);
-        if(digest!==expected) throw new Error('artifact digest mismatch');
-        // Exact retries can reach here without an append. Flush the same
-        // file we checked and its namespace before committing the seal.
-        fs.fsyncSync(fd);
-      } finally {fs.closeSync(fd);}
-      syncArtifactDirectories();
-      this.store.db.prepare('UPDATE artifacts SET sha256=?,sealed=1 WHERE id=?').run(digest,row.id);
+      verifiedBytes=inspectWorkspaceUpload({...row,size,sha256:expected},{sync:true});
+      this.store.db.prepare('UPDATE artifacts SET sha256=?,sealed=1 WHERE id=?').run(expected,row.id);
       this.store.db.prepare('DELETE FROM workspace_upload_stage_owners WHERE artifact_id=?').run(row.id);
     }
-    publishMutation(!!previous&&previous.size===size&&!!previous.sealed===final);
+    publishMutation(!!previous&&previous.size===size&&!!previous.sealed===final,verifiedBytes);
     if(connectionId!==undefined) {
       // Start only after accepted bytes (or the first nonempty seal), not a repeated or invalid upload.
       if(size>(previous?.size??0)||(final&&size>0))this.store.startHeldHandoff(requestId,claimId,subject,worker,connectionId);

@@ -248,6 +248,7 @@ function uploadStorage(t) {
   workspace.retention=()=>null;
   const uploadId='art_fixture_durable_upload', fds=new Map(), events=[];
   let nextFd=200, serial=10, generation, filePath, contents, durableBytes, durableDirectory=false, durableRoot=false, fault;
+  let replaceOnDirSync=false, requireDescriptor=false;
   const removed=[];
   const allocate=(name,data)=>{
     inside(name);assert.equal(contents,undefined);filePath=name;contents=Buffer.from(data);generation=++serial;
@@ -261,7 +262,14 @@ function uploadStorage(t) {
   t.mock.method(fs,'openSync',(name,mode)=>{
     if(name===folder||name===root) assert.notEqual(typeof mode,'string');
     else if(mode==='wx+') allocate(name,Buffer.alloc(0));
-    else {inside(name);assert.equal(name,filePath);assert.ok(['r','r+','a'].includes(mode));}
+    else {
+      inside(name);assert.equal(name,filePath);
+      if(typeof mode==='number') {
+        assert.ok(mode&fs.constants.O_NOFOLLOW);assert.ok(mode&fs.constants.O_NONBLOCK);
+        mode=mode&fs.constants.O_RDWR?'r+':'r';
+      }
+      assert.ok(['r','r+','a'].includes(mode));
+    }
     const fd=nextFd++;fds.set(fd,{name,mode,generation});return fd;
   });
   const readable=fd=>{
@@ -272,7 +280,7 @@ function uploadStorage(t) {
   });
   t.mock.method(fs,'readFileSync',subject=>{
     if(typeof subject==='number') readable(subject);
-    else {inside(subject);assert.equal(subject,filePath);}
+    else {assert.equal(requireDescriptor,false,'final seal must not reopen its verified payload by pathname');inside(subject);assert.equal(subject,filePath);}
     return Buffer.from(contents);
   });
   t.mock.method(fs,'writeSync',(fd,data,offset,length)=>{
@@ -282,7 +290,10 @@ function uploadStorage(t) {
   });
   t.mock.method(fs,'fsyncSync',fd=>{
     const {name,mode}=fds.get(fd);
-    if(name===folder){step('artifact directory');durableDirectory=true;}
+    if(name===folder){
+      step('artifact directory');durableDirectory=true;
+      if(replaceOnDirSync){replaceOnDirSync=false;generation=++serial;}
+    }
     else if(name===root){step('workspace directory');durableRoot=true;}
     else {
       readable(fd);step(mode==='a'?'append bytes':'sealed bytes');
@@ -312,6 +323,8 @@ function uploadStorage(t) {
   return {store,a,b,workspace,reopen,upload,row,events,removed,body:()=>contents?.toString(),path:()=>filePath,
     replaceIdentity:()=>{generation=++serial;},cut:name=>{fault=name;},openCount:()=>fds.size,
     interruptedSuffix:text=>{contents=Buffer.concat([contents,Buffer.from(text)]);},
+    replaceSameLength:text=>{assert.equal(Buffer.byteLength(text),contents.length);contents=Buffer.from(text);},
+    replaceOnDirectorySync:()=>{replaceOnDirSync=true;},requireDescriptor:()=>{requireDescriptor=true;},
     restartBytes:()=>durableDirectory&&durableRoot?durableBytes?.toString():undefined};
 }
 
@@ -349,6 +362,43 @@ test('SealGcPowerCut: an upload digest mismatch publishes no durable seal',t=>{
   assert.deepEqual(f.events,['append bytes']);
   assert.equal(f.row().sealed,0);
   assert.equal(f.row().sha256,null);
+  assert.equal(f.openCount(),0);
+});
+
+test('SealGcPowerCut: the same final chunk cannot replay a seal after earlier bytes change',t=>{
+  const f=uploadStorage(t), digest=textHash('part-tail');
+  assert.equal(f.upload(0,'part',false).offset,4);
+  assert.equal(f.upload(4,'-tail',true,digest).sealed,true);
+  const fresh=f.reopen(),resumed=Object.create(f.workspace);
+  resumed.store=fresh;
+  const replay=()=>f.upload(4,'-tail',true,digest,{workspace:resumed});
+  assert.equal(replay().sha256,digest,'intact final receipt survives an exact retry after reopen');
+  const published=f.events.length;
+  f.replaceSameLength('PART-tail'); // Same size and same exact terminal chunk; different whole-file digest.
+  assert.throws(replay,/artifact integrity failure/);
+  assert.equal(f.events.length,published,'no duplicate proof was published for altered bytes');
+  assert.equal(f.openCount(),0);
+  assert.equal(f.row().sha256,digest,'declining replay does not rewrite historical metadata');
+});
+
+test('SealGcPowerCut: same bytes on a replacement pathname cannot inherit an in-flight seal',t=>{
+  const f=uploadStorage(t),digest=textHash('part');
+  f.upload(0,'part',false);f.replaceOnDirectorySync();
+  assert.throws(()=>f.upload(0,'part',true,digest),/artifact generation changed/);
+  assert.equal(f.row().sealed,0);
+  assert.equal(f.row().sha256,null);
+  assert.equal(f.body(),'part','replacement fixture bytes remain untouched');
+  assert.deepEqual(f.events,['append bytes','sealed bytes','artifact directory','workspace directory']);
+  assert.deepEqual(f.removed,[]);
+  assert.equal(f.openCount(),0);
+});
+
+test('SealGcPowerCut: the native final receipt only consumes the same verified descriptor bytes',t=>{
+  const f=uploadStorage(t),digest=textHash('part-tail');
+  assert.equal(f.upload(0,'part',false).offset,4);
+  f.requireDescriptor();
+  assert.equal(f.upload(4,'-tail',true,digest).sha256,digest);
+  assert.equal(f.upload(4,'-tail',true,digest).sha256,digest);
   assert.equal(f.openCount(),0);
 });
 
