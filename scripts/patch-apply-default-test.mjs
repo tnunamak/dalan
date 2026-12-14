@@ -8,7 +8,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { applyPatch } from '../src/patch-apply.mjs';
 import { artifactSecretRule, artifactSecretRuleEpoch, registerSecret } from '../src/redaction.mjs';
+<<<<<<< HEAD
 import { buildResultText } from '../src/acp-bridge.mjs';
+=======
+>>>>>>> origin/main
 
 // BEGIN isolated pre-open permission check
 {
@@ -268,7 +271,11 @@ test('materialize will not carry a sealed time or captured draft text across a c
 // The actual materializer runs against an injected command transcript. Every result is fictional;
 // no command, remote, configuration file, credential reader, or endpoint is opened by this probe.
 function preparedCommitProbe({ changedParent = false, changedTree = false, wrongChangedPath = false,
+<<<<<<< HEAD
   priorTip = null, finalTip, listedDraft = true, loseDraftReply = false, rawChanges, actualChanges, objectBodies = new Map(), blobFailure, files = ['item.txt'], title = 'Fixture patch', description = 'Fixture',
+=======
+  priorTip = null, listedDraft = true, loseDraftReply = false, rawChanges, actualChanges, objectBodies = new Map(), blobFailure, files = ['item.txt'], title = 'Fixture patch', description = 'Fixture',
+>>>>>>> origin/main
   introduction = 'Fixture', selectionCut = () => {}, alterCommit = text => text, incorrectCommitOid = false } = {}) {
   const source = fs.readFileSync(new URL('../src/patch-apply.mjs', import.meta.url), 'utf8');
   const marker = source.indexOf('function githubPushRepo(');
@@ -288,7 +295,10 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
   const seal = createHash('sha256').update(body).digest('hex');
   const row = stdout => ({ status: 0, stdout, stderr: '' });
   let postCheck = false, remoteHead = priorTip === 'exact' ? head : priorTip;
+<<<<<<< HEAD
   let remoteReads = 0;
+=======
+>>>>>>> origin/main
   const forgeCommands = [];
   const gitReply = (args, input, env, encoding) => {
     commands.push(args);
@@ -340,10 +350,14 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
       return row([head, changedParent ? 'e'.repeat(40) : base, changedTree ? 'f'.repeat(40) : tree].join(' '));
     }
     if (args.includes('rev-parse') && args.includes('HEAD')) return row(postCheck ? 'e'.repeat(40) : head);
+<<<<<<< HEAD
     if (args.includes('ls-remote')) {
       const observed = ++remoteReads === 2 && finalTip !== undefined ? finalTip : remoteHead;
       return row(observed ? observed + ' ' + ref : '');
     }
+=======
+    if (args.includes('ls-remote')) return row(remoteHead ? remoteHead + ' ' + ref : '');
+>>>>>>> origin/main
     if (args.includes('push')) {
       const selected = args.at(-1).split(':', 1)[0];
       remoteHead = selected === 'HEAD' ? (postCheck ? 'e'.repeat(40) : head) : selected;
@@ -414,6 +428,7 @@ test('materialize an exact existing branch can recover an observed draft without
   assert.equal(f.commands.filter(args => args.includes('push') || args.includes('fetch')).length, 0);
 });
 
+<<<<<<< HEAD
 function assertUnverifiedBranchReadback(remoteError, expected, text) {
   const receipt = remoteError.remote_effect;
   assert.deepEqual(receipt.branch_readback, expected);
@@ -431,17 +446,28 @@ test('materialize an equivalent but different existing commit never becomes the 
     return error.publicationCode === 'identity'
       && error.remote_effect?.branch_state === 'observed' && error.remote_effect.draft_attempted === false;
   });
+=======
+test('materialize an equivalent but different existing commit never becomes the prepared object', async () => {
+  const f = preparedCommitProbe({ priorTip: 'e'.repeat(40) });
+  await assert.rejects(f.run(), error => error.publicationCode === 'identity'
+    && error.remote_effect?.branch_state === 'observed' && error.remote_effect.draft_attempted === false);
+>>>>>>> origin/main
   assert.ok(!f.forgeCommands.some(args => args.includes('create') || args.includes('list') || args.includes('api')));
   assert.ok(!f.commands.some(args => args.includes('push') || args.includes('fetch')));
 });
 
 test('materialize an existing branch without visible draft does not start another write', async () => {
   const f = preparedCommitProbe({ priorTip: 'exact', listedDraft: false });
+<<<<<<< HEAD
   await assert.rejects(f.run(), error => {
     assertUnverifiedBranchReadback(error, {initial:'exact_prepared_head',final:'not_observed'}, /Readback found the prepared commit/);
     return error.publicationCode === 'draft_unconfirmed'
       && error.remote_effect?.branch_state === 'observed' && error.remote_effect.draft_attempted === false;
   });
+=======
+  await assert.rejects(f.run(), error => error.publicationCode === 'draft_unconfirmed'
+    && error.remote_effect?.branch_state === 'observed' && error.remote_effect.draft_attempted === false);
+>>>>>>> origin/main
   assert.equal(f.forgeCommands.filter(args => args.includes('list')).length, 1);
   assert.ok(!f.forgeCommands.some(args => args.includes('create')));
 });
@@ -453,15 +479,21 @@ test('materialize a fresh branch gets one draft attempt and a lost reply allows 
   assert.equal(matched.forgeCommands.filter(args => args.includes('list')).length, 1);
 
   const unknown = preparedCommitProbe({ loseDraftReply: true, listedDraft: false });
+<<<<<<< HEAD
   await assert.rejects(unknown.run(), error => {
     assertUnverifiedBranchReadback(error, {initial:'not_observed',final:'not_observed'}, /Push command succeeded; remote head not independently verified/);
     return error.publicationCode === 'draft_unconfirmed'
       && error.remote_effect?.branch_state === 'push_succeeded' && error.remote_effect.draft_attempted === true;
   });
+=======
+  await assert.rejects(unknown.run(), error => error.publicationCode === 'draft_unconfirmed'
+    && error.remote_effect?.branch_state === 'push_succeeded' && error.remote_effect.draft_attempted === true);
+>>>>>>> origin/main
   assert.equal(unknown.forgeCommands.filter(args => args.includes('create')).length, 1);
   assert.equal(unknown.forgeCommands.filter(args => args.includes('list')).length, 1);
 });
 
+<<<<<<< HEAD
 test('materialize records final head drift or unavailable readback without another operation', async () => {
   for (const [tip, final, wording] of [
     ['e'.repeat(40), 'different_head', /Final branch readback did not match the prepared commit/],
@@ -478,6 +510,8 @@ test('materialize records final head drift or unavailable readback without anoth
   }
 });
 
+=======
+>>>>>>> origin/main
 const priorTestBlob = Buffer.from('fictional original notes\n');
 const currentTestBlob = Buffer.from('fictional updated notes\n');
 function preparedTestBlobOid(bytes) {
