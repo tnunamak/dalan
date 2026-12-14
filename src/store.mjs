@@ -7,7 +7,7 @@ import {starvationSchema} from './worker-starvation.mjs';
 import {AdaptiveLanes} from './adaptive-lanes.mjs';
 import {collectWorkTiming,summarizeWorkTiming} from './work-timing.mjs';
 import {workerPushStatus} from './worker-push-status.mjs';
-import {attemptRef,continuingEvent,continuingPage,setupContinuingEvents} from './continuing-events.mjs';
+import {attemptRef,continuingEvent,continuingPage,isContinuingEventKind,readContinuingW2Rows,setupContinuingEvents} from './continuing-events.mjs';
 import {migrateWorkRecovery,isRecoveryCheckpoint,saveWorkCheckpoint,projectWorkRecovery} from './work-recovery.mjs';
 import {PullQueue,migratePullQueue,PULL_PAGE_PREFIX} from './pull-queue.mjs';
 import { defaultPath } from './paths.mjs';
@@ -38,6 +38,8 @@ import {localAttachmentPublicationRestriction,assertOrdinaryLocalAttachmentBound
 import {migrateJobRetention} from './job-retention.mjs';
 import {migrateLentSnapshotRetention} from './lent-snapshot.mjs';
 import {migrateProtocolOwnerWaiters,materializeProtocolWaiters} from './protocol-owner-waiters.mjs';
+import {bindW2Return,migrateW2ReturnJournal,readW2Return,recordW2Lifecycle,w2ReturnIntent} from './w2-return-journal.mjs';
+import {createW2InboxPositions,migrateW2InboxPositions} from './w2-inbox-question.mjs';
 import {finishProtocol} from './protocol-finish.mjs';
 import {answerProtocolQuestion,cancelProtocolJob} from './protocol-owner-mutations.mjs';
 import {defineProtocolRetentionInTransaction,assertProtocolAvailable as checkProtocolAvailable} from './protocol-retention.mjs';
@@ -582,6 +584,7 @@ export class Store {
     const epoch=claim?.claim_id&&claim.epoch==null?this.db.prepare('SELECT epoch FROM claims WHERE claim_id=?').get(claim.claim_id)?.epoch??this.db.prepare('SELECT epoch FROM lifecycle_events WHERE claim_id=? AND epoch IS NOT NULL LIMIT 1').get(claim.claim_id)?.epoch??null:claim?.epoch??null;
     const worker=claim?.worker??(claim?.claim_id?this.db.prepare('SELECT worker FROM claims WHERE claim_id=?').get(claim.claim_id)?.worker??this.db.prepare('SELECT worker FROM lifecycle_events WHERE claim_id=? LIMIT 1').get(claim.claim_id)?.worker:null)??'unknown';
     this.db.prepare("INSERT INTO lifecycle_events(request_id,claim_id,epoch,type,at,actor,source,reason,worker,scope,outcome) VALUES(?,?,?,?,?,?,'live',?,?,?,?)").run(id,claim?.claim_id??null,epoch,type,this.stamp(),actor,reason,worker,extra.scope??null,extra.outcome??null);
+    if(type==='completed'||type==='cancelled')recordW2Lifecycle(this.db,id,type,this.nowMs());
   }
   // Record a control request (detach, interrupt_foreground, withdraw_work, revoke_grant) with the scope it named.
   // The outcome is 'unknown' unless the caller holds an observation (confirmed). A denial is a request that did not take
@@ -1273,6 +1276,8 @@ export class Store {
       if(version<82) { migrateDispatchDeadlines(this.db); this.db.exec('PRAGMA user_version=82;'); }
       // Additive registry retention rules also apply to databases already at schema 82.
       migrateLentSnapshotRetention(this.db);
+      migrateW2ReturnJournal(this.db);
+      migrateW2InboxPositions(this.db);
       guardDelegatedDeliveryStates(this.db);
       // The lifecycle type list grows without a schema step of its own (work_started joined after 72). A table built
       // before a type was added rejects every write of it, so widen it on every open; a current table is left as it is.
@@ -1984,7 +1989,8 @@ export class Store {
     if(result?.destination_refusal)throw destinationError(result.destination_refusal);
     return result;
   }
-  checkRetry(payload, deliveryOrThreadId, environmentId, ownerToken, review=false, priority='normal', meta=null, identity=payload, targetWorker=undefined, execution=null, requiredCapabilities=null, commandKey=null, supersedes=null, destinationRevision=null, revises=null, follows=null, callerWaiting=undefined) {
+  checkRetry(payload, deliveryOrThreadId, environmentId, ownerToken, review=false, priority='normal', meta=null, identity=payload, targetWorker=undefined, execution=null, requiredCapabilities=null, commandKey=null, supersedes=null, destinationRevision=null, revises=null, follows=null, callerWaiting=undefined,w2Horizon=null) {
+    identity=w2ReturnIntent(identity,w2Horizon);
     validateSubmitKey(commandKey);
     const m=normalizeMeta(meta);
     const {deliveryValue}=deliveryColumns(deliveryOrThreadId);
@@ -2113,13 +2119,48 @@ export class Store {
     }
     return {id:subagentId,binding};
   }
+  readW2Inbox(id,ownerToken) {
+    this.owner(id,ownerToken);
+    return readW2Return(this.db,id,{at:this.nowMs()});
+  }
+
+  // These are internal Store seams only. A future transport must authenticate the installation and harness,
+  // not pass through requester-chosen labels. No call here changes execution, delivery, or a waiter.
+  #w2InboxPosition(id,ownerToken,{installation,harness,kind=null}={}) {
+    this.owner(id,ownerToken);
+    const owner=this.db.prepare(`SELECT a.owner_hash FROM assignments a
+      JOIN w2_return_binding b USING(request_id) WHERE a.request_id=?`).get(id)?.owner_hash;
+    if(!owner)throw ownerAccessError('w2_inbox_unavailable');
+    const label=value=>typeof value==='string'&&/^[A-Za-z0-9_-]{1,128}$/.test(value);
+    if(!label(installation)||!label(harness)||(kind!==null&&!isContinuingEventKind(kind)))
+      throw new Error('w2_inbox_invalid_binding');
+    const scope={owner,installation,stream:hash(JSON.stringify(['w2-owner-recovery-v1',id,harness])),
+      filter:kind??'*',requestId:id};
+    const positions=createW2InboxPositions({db:this.db,authorize:bound=>bound===scope,
+      readRows:(_,{after,limit})=>readContinuingW2Rows(this.db,id,{after,limit})});
+    return {positions,scope};
+  }
+
+  readW2InboxPage(id,ownerToken,binding,options) {
+    const {positions,scope}=this.#w2InboxPosition(id,ownerToken,binding);
+    return positions.read(scope,options);
+  }
+
+  acknowledgeW2InboxPage(id,ownerToken,binding,receipt) {
+    return this.inTransaction(()=>{
+      const {positions,scope}=this.#w2InboxPosition(id,ownerToken,binding);
+      return positions.acknowledge(scope,receipt);
+    });
+  }
+
   continuingEvents(id,ownerToken,options) {
     this.owner(id,ownerToken);
     this.assertProtocolAvailable(id);
     const page=continuingPage(this.db,id,options);
+    const w2=readW2Return(this.db,id,{at:this.nowMs()});
     const current=this.db.prepare('SELECT claim_id,epoch FROM claims WHERE request_id=?').get(id);
     return {...page,current_attempt_id:attemptRef(id,current?.epoch,current?.claim_id),
-      offer:this.ownerOfferView(id),history_retention:'retained_lifecycle_at_migration_and_new_events'};
+      offer:this.ownerOfferView(id),history_retention:'retained_lifecycle_at_migration_and_new_events',...(w2?{w2_return:w2}:{})};
   }
   // Only authenticated owner projections may call this, after owner/job fencing.
   continuingAttribution(id) {
@@ -2150,7 +2191,7 @@ export class Store {
       onWarning:code=>{if(warn) {try {this.onVerificationConfigWarning(payload.request_id,code);}catch{}}}});
   }
   submit(...args) { return this.transaction(()=>this.submitInTransaction(...args)); }
-  submitInTransaction(payload, deliveryOrThreadId, environmentId, ownerToken, review=false, preflight=null, priority='normal', meta=null, identity=payload, maxQueued=null, targetWorker=undefined, execution=null, defaultExecution='host', requiredCapabilities=null, defaultValidUntil=null, commandKey=null, supersedes=null, destinationRevision=null, inheritedOwnerHash=null, parentGeneration=null, relationshipId=null, revises=null, follows=null, callerWaiting=undefined, subagentOptions=undefined, captureAdmission=false,acceptedFrozenRequirements=undefined) {
+  submitInTransaction(payload, deliveryOrThreadId, environmentId, ownerToken, review=false, preflight=null, priority='normal', meta=null, identity=payload, maxQueued=null, targetWorker=undefined, execution=null, defaultExecution='host', requiredCapabilities=null, defaultValidUntil=null, commandKey=null, supersedes=null, destinationRevision=null, inheritedOwnerHash=null, parentGeneration=null, relationshipId=null, revises=null, follows=null, callerWaiting=undefined, subagentOptions=undefined, captureAdmission=false,acceptedFrozenRequirements=undefined,w2Horizon=null) {
     if(!this.db.isTransaction) throw new Error('transaction_required');
     if(callerWaiting!==undefined&&typeof callerWaiting!=='boolean') throw new Error('invalid caller_waiting');
     if(payload.request_id.startsWith(PULL_PAGE_PREFIX)||!inheritedOwnerHash&&this.pullQueue.row(payload.request_id)) throw new Error('request_id reserved for policy work');
@@ -2164,8 +2205,12 @@ export class Store {
     const {delivery,mode:deliveryAdapter,address:deliveryAddress,version:deliveryAdapterVersion,threadId,deliveryValue}=deliveryColumns(deliveryOrThreadId);
     const m=normalizeMeta(meta);
     if(!['normal','background'].includes(priority)) throw new Error('invalid priority');
-    const retry=this.checkRetry(payload,deliveryOrThreadId,environmentId,ownerToken,review,priority,meta,identity,targetWorker,execution,requiredCapabilities,commandKey,supersedes,destinationRevision,revises,follows,callerWaiting);
+    if(w2Horizon&&(!commandKey||payload.execution_scope!=='read-only'||payload.paged_read_scope||protocol||
+       inheritedOwnerHash||subagentOptions?.id!==undefined||deliveryAdapter!=='none'))
+      throw new Error('w2_inbox_only_requires_keyed_ordinary_read_only');
+    const retry=this.checkRetry(payload,deliveryOrThreadId,environmentId,ownerToken,review,priority,meta,identity,targetWorker,execution,requiredCapabilities,commandKey,supersedes,destinationRevision,revises,follows,callerWaiting,w2Horizon);
     if(retry) return subagent?{...retry,subagent_id:subagent.id}:retry;
+    identity=w2ReturnIntent(identity,w2Horizon);
     let relationship;
     if(inheritedOwnerHash) {
       const order=this.pullQueue.row(payload.request_id);
@@ -2222,6 +2267,7 @@ export class Store {
     // The target is a column, not payload: an omitted worker means 'dot'.
     this.db.prepare('INSERT INTO assignments(request_id,payload,payload_hash,thread_id,environment_id,status,created_at,owner_hash,review,delivery,priority,objective_key,revision,task_kind,source,target_worker,execution,required_capabilities,delivery_adapter,delivery_address,delivery_adapter_version,caller_waiting,reserve_hold) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id,body,payloadHash,threadId,environmentId??'','queued',this.stamp(),ownerHash,review?1:0,deliveryValue,priority,...metaFields.map(k=>k==='source'?toStoredSource(m[k],this.legacyFixNames):m[k]),targetWorker??'dot',execution??defaultExecution,requiredCapabilities?JSON.stringify(requiredCapabilities):null,deliveryAdapter,deliveryAddress,deliveryAdapterVersion,callerWaiting?1:0,callerWaiting?1:0);
     recordFrozenRequirements(this.db,id,requirements);
+    bindW2Return(this.db,id,w2Horizon);
     if(typeof parentGeneration==='string')this.db.prepare('UPDATE assignments SET parent_generation=? WHERE request_id=?').run(parentGeneration,id);
     if(relationship) this.db.prepare('UPDATE assignments SET relationship_id=? WHERE request_id=?').run(relationship.relationship_id,id);
     if(subagent) {
@@ -2277,7 +2323,7 @@ export class Store {
       if(callerWaiting===true&&priority==='normal'&&!protocol&&!inheritedOwnerHash) this.reserveAdmissionLane(id,targetWorker??'dot');
       for (const sub of this.activeSubscriptions()) this.submitWake(id,sub);
     }
-    const receipt={request_id:id,status,duplicate:false,...(subagent?{subagent_id:subagent.id}:{}),...(revises?.withdraw_prior?{withdraw_prior:true}:{}),...(revises?.require_active_prior?{require_active_prior:true}:{}),...(protocol?{revision:this.protocolRevision(id)}:{}),...this.destinationFields(id)};
+    const receipt={request_id:id,status,duplicate:false,...(subagent?{subagent_id:subagent.id}:{}),...(revises?.withdraw_prior?{withdraw_prior:true}:{}),...(revises?.require_active_prior?{require_active_prior:true}:{}),...(protocol?{revision:this.protocolRevision(id)}:{}),...(w2Horizon?{w2_return:{state:'pending',horizon:w2Horizon}}:{}),...this.destinationFields(id)};
     if(commandKey!==null) {
       const intent=submitIntentDigest(identity,deliveryValue,environmentId,review,priority,m,targetWorker??'dot',execution??defaultExecution,requiredCapabilities,destinationRevision,this.legacyFixNames);
       const storedReceipt=subagent&&subagentOptions.offerFingerprint?

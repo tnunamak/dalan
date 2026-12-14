@@ -1,0 +1,321 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
+import { test } from 'node:test';
+import * as journal from '../src/w2-return-journal.mjs';
+import { DAY_MS, normalizeW2Horizon, readVerifiedOwnerBytes } from '../src/w2-artifact-retention.mjs';
+
+const now=Date.UTC(2034,0,1);
+const job='fixture-w2-return';
+const receipt='fixture-receipt';
+const body=Buffer.from('exact synthetic owner report\n');
+const digest=createHash('sha256').update(body).digest('hex');
+const artifact={artifact_id:'art_fixture_owner_report',kind:'owner-report',size:body.length,sha256:digest};
+const frozen={kind:'owner-report',seconds:30*86400,minimum_seconds:30*86400};
+
+function setup(t) {
+  const db=new DatabaseSync(':memory:');
+  t.after(()=>db.close());
+  db.exec(`PRAGMA foreign_keys=ON;
+    CREATE TABLE assignments(request_id TEXT PRIMARY KEY,status TEXT NOT NULL DEFAULT 'queued');
+    CREATE TABLE artifacts(id TEXT PRIMARY KEY,request_id TEXT,kind TEXT,path TEXT,size INTEGER,sha256 TEXT,sealed INTEGER,retention_until TEXT);`);
+  assert.equal(typeof journal.migrateW2ReturnJournal,'function','the new Store journal must exist');
+  journal.migrateW2ReturnJournal(db);
+  const tx=fn=>{
+    db.exec('BEGIN IMMEDIATE');
+    try {const result=fn();db.exec('COMMIT');return result;}
+    catch(error){db.exec('ROLLBACK');throw error;}
+  };
+  const insertJob=()=>db.prepare('INSERT INTO assignments(request_id) VALUES(?)').run(job);
+  const insertArtifact=()=>db.prepare('INSERT INTO artifacts VALUES(?,?,?,?,?,?,1,?)')
+    .run(artifact.artifact_id,job,artifact.kind,'/synthetic/owner-report',artifact.size,artifact.sha256,new Date(now+14*DAY_MS).toISOString());
+  const reader=()=>Buffer.from(body);
+  const bind=(h=frozen)=>journal.bindW2Return(db,job,h);
+  const record=(values={})=>journal.recordW2Terminal(db,{requestId:job,receiptId:receipt,outcome:'completed',archive:artifact,at:now,reader,...values});
+  const project=(at=now,read=reader)=>journal.readW2Return(db,job,{at,reader:read});
+  return {db,tx,insertJob,insertArtifact,bind,record,project};
+}
+
+test('exact terminal result survives artifact and journal crash cuts',t=>{
+  const f=setup(t);
+  f.tx(()=>{f.insertJob();f.bind();});
+  assert.throws(()=>f.tx(()=>f.record()),/w2_artifact_unavailable/u);
+  assert.equal(f.project().state,'pending');
+  assert.throws(()=>f.tx(()=>{f.insertArtifact();f.record();throw new Error('cut-before-commit');}),/cut-before-commit/u);
+  assert.equal(f.project().state,'pending');
+  assert.equal(f.db.prepare('SELECT count(*) AS n FROM artifacts').get().n,0);
+  f.tx(()=>{f.insertArtifact();f.record();});
+  assert.equal(f.project().event_sequence,1);
+  assert.equal(f.project().receipt_id,receipt);
+  assert.equal(f.project().artifact.state,'ready');
+  assert.equal(f.db.prepare('SELECT retention_until FROM artifacts').get().retention_until,new Date(now+30*DAY_MS).toISOString());
+  assert.throws(()=>f.tx(()=>f.record({receiptId:'different'})),/w2_terminal_conflict/u);
+  assert.equal(f.project().receipt_id,receipt);
+});
+
+test('artifact horizon is verified as bytes, not metadata',t=>{
+  const f=setup(t);
+  assert.throws(()=>normalizeW2Horizon({kind:'owner-report',minimum_seconds:31*86400}),/w2_horizon_unavailable/u);
+  const accepted=normalizeW2Horizon({kind:'owner-report',minimum_seconds:31*86400,accept_seconds:60});
+  assert.equal(accepted.seconds,60);
+  f.tx(()=>{f.insertJob();f.bind(accepted);f.insertArtifact();f.record();});
+  assert.equal(f.project(now+59_999).artifact.state,'ready');
+  assert.equal(f.project(now+60_000).artifact.state,'expired');
+  assert.equal(f.project(now+10,()=>null).artifact.state,'unavailable');
+  assert.equal(f.project(now+10,()=>Buffer.from('different')).artifact.state,'unavailable');
+  assert.equal(f.db.prepare('SELECT retention_until FROM artifacts').get().retention_until,new Date(now+14*DAY_MS).toISOString());
+  assert.equal(readVerifiedOwnerBytes(f.db.prepare('SELECT * FROM artifacts').get(),()=>Buffer.from(body)).length,body.length);
+});
+
+test('closed requester recovers without arming a second delivery',t=>{
+  const f=setup(t);
+  f.tx(()=>{f.insertJob();f.bind();f.record({receiptId:null,outcome:'cancelled',archive:null});});
+  assert.deepEqual(f.project().artifact,{state:'not_applicable'});
+  assert.equal(f.project().outcome,'cancelled');
+  assert.equal(f.project().event_sequence,1);
+  assert.equal(f.project().receipt_id,null);
+  assert.throws(()=>f.tx(()=>{f.insertArtifact();f.record();}),/w2_terminal_conflict/u);
+  assert.equal(f.project().outcome,'cancelled');
+  assert.equal(f.db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name LIKE '%notification%'").get().n,0);
+});
+
+// Real Store and protected artifact path, disposable directory, fixed clock, and no callback, host or network.
+test('native ordinary Store keeps one return through rollback, owner re-open and cancel ordering',async t=>{
+  const fs=await import('node:fs');
+  const {tmpdir}=await import('node:os');
+  const {join}=await import('node:path');
+  const root=fs.mkdtempSync(join(tmpdir(),'w2-native-fixture-'));
+  const previousRoot=process.env.DOT_BRIDGE_WORKSPACE_ROOT;
+  process.env.DOT_BRIDGE_WORKSPACE_ROOT=join(root,'workspace');
+  let store;
+  t.after(()=>{
+    store?.db.close();
+    if(previousRoot===undefined)delete process.env.DOT_BRIDGE_WORKSPACE_ROOT;
+    else process.env.DOT_BRIDGE_WORKSPACE_ROOT=previousRoot;
+    fs.rmSync(root,{recursive:true,force:true});
+  });
+  const {Store}=await import('../src/store.mjs');
+  const {Workspace}=await import('../src/workspace.mjs');
+  const {captureOwnerReportArtifact}=await import('../src/owner-report-artifact.mjs');
+  let clock=now;
+  const open=()=>new Store(join(root,'store.sqlite'),{now:()=>clock});
+  store=open();
+  const owner='fixture-owner',subject='fixture-subject';
+  function submit(requestId,horizon=frozen,capability=owner) {
+    const payload={schema_version:1,request_id:requestId,inputs:[],brief:'Offline W2 fixture',
+      execution_scope:'read-only',expected_output:'fixture only'};
+    const args=[payload,{mode:'none'},null,capability,false,null,'normal',null,payload,null,'dot','worker'];
+    args[15]='fixture-submit';
+    args[27]=horizon;
+    return store.submit(...args);
+  }
+  const requestId='fixture-w2-native-report';
+  assert.equal(typeof store.readW2Inbox,'function','native owner read must be wired');
+  const submitted=submit(requestId);
+  assert.equal(submitted.w2_return.state,'pending');
+  assert.equal(submit(requestId).duplicate,true);
+  assert.throws(()=>submit(requestId,{...frozen,seconds:60}),/KEY_CONFLICT/u);
+  assert.throws(()=>submit(requestId,frozen,'other-fixture-owner'),/invalid owner capability/u);
+  assert.throws(()=>store.readW2Inbox(requestId,'other-fixture-owner'),/invalid owner capability/u);
+  let claim=store.claim(requestId,'fixture-worker',subject,30,null,'dot','fixture-acq-native',1000);
+  const workspace=new Workspace(store,false), summary='Fixture summary', result='Fixture result';
+  const finish=c=>store.finish(requestId,claim.claim_id,'completed',summary,result,subject,null,'dot',null,c);
+  const capture=onRollback=>({owner_report_artifact:captureOwnerReportArtifact(store,workspace,
+    {requestId,claimId:claim.claim_id,outcome:'completed',summary,result,onRollback})});
+  assert.throws(()=>finish(onRollback=>{capture(onRollback);throw new Error('fixture cut before terminal commit');}),/fixture cut/u);
+  assert.equal(store.readW2Inbox(requestId,owner).state,'pending');
+  assert.equal(store.db.prepare('SELECT count(*) n FROM reports WHERE request_id=?').get(requestId).n,0);
+  assert.equal(store.db.prepare('SELECT count(*) n FROM artifacts WHERE request_id=?').get(requestId).n,0);
+  const resultReceipt=finish(capture);
+  const ready=store.readW2Inbox(requestId,owner);
+  assert.equal(ready.artifact.state,'ready');
+  assert.equal(ready.receipt_id,resultReceipt.receipt_id);
+  assert.equal(finish(()=>{throw new Error('duplicate re-captured bytes');}).duplicate,true);
+  assert.throws(()=>store.cancel(requestId),/already finished/u);
+  const count=()=>store.db.prepare("SELECT count(*) n FROM notifications WHERE request_id=? AND kind!='wait'").get(requestId).n;
+  const before=count();
+  store.db.close();store=open();
+  assert.deepEqual(store.readW2Inbox(requestId,owner),ready);
+  assert.deepEqual(store.continuingEvents(requestId,owner,{after:0,limit:30}).w2_return,ready);
+  assert.equal(count(),before,'new recovery must not arm any delivery');
+  clock=now+30*DAY_MS-1;
+  assert.equal(store.readW2Inbox(requestId,owner).artifact.state,'ready');
+  clock++;
+  assert.equal(store.readW2Inbox(requestId,owner).artifact.state,'expired');
+  const cancelled='fixture-w2-native-cancel';
+  submit(cancelled);
+  claim=store.claim(cancelled,'fixture-worker',subject,30,null,'dot','fixture-acq-cancel',1000);
+  store.cancel(cancelled);
+  assert.equal(store.readW2Inbox(cancelled,owner).outcome,'cancelled');
+  assert.throws(()=>store.finish(cancelled,claim.claim_id,'completed',summary,result,subject,null,'dot'),/assignment_cancelled/u);
+  assert.equal(store.readW2Inbox(cancelled,owner).outcome,'cancelled');
+});
+
+test('a W2 promise never installs an expiry on a formerly indefinite owner-report row',t=>{
+  const f=setup(t);
+  f.tx(()=>{
+    f.insertJob();f.bind();f.insertArtifact();
+    f.db.prepare('UPDATE artifacts SET retention_until=NULL').run();
+    f.record();
+  });
+  assert.equal(f.db.prepare('SELECT retention_until FROM artifacts').get().retention_until,null);
+  assert.equal(f.project(now+30*DAY_MS).artifact.state,'expired');
+});
+
+
+test('a terminal assignment without an exact W2 journal is a gap, not a pending job or a result',t=>{
+  const f=setup(t);
+  f.tx(()=>{f.insertJob();f.bind();f.insertArtifact();});
+  assert.equal(f.project().state,'pending');
+  for(const status of ['finished','cancelled']) {
+    f.db.prepare('UPDATE assignments SET status=? WHERE request_id=?').run(status,job);
+    let reads=0;
+    const notAResult=f.project(now,()=>{reads++;return Buffer.from(body);});
+    assert.equal(reads,0,'gap must not read artifact bytes');
+    assert.deepEqual(notAResult,{state:'gap',reason:'terminal_journal_missing',
+      horizon:{kind:'owner-report',seconds:frozen.seconds,minimum_seconds:frozen.minimum_seconds}});
+    assert.equal(f.db.prepare('SELECT count(*) n FROM w2_return_terminal').get().n,0);
+  }
+  f.tx(()=>f.record({receiptId:null,outcome:'cancelled',archive:null}));
+  assert.equal(f.project().state,'terminal');
+  assert.equal(f.project().outcome,'cancelled');
+});
+
+test('an isolated schema-82 fixture adds W2 on reopen without reenqueuing legacy work',async t=>{
+  const {mkdtempSync,rmSync}=await import('node:fs');
+  const {tmpdir}=await import('node:os');
+  const {join}=await import('node:path');
+  const {Store}=await import('../src/store.mjs');
+  const root=mkdtempSync(join(tmpdir(),'w2-schema82-fixture-'));
+  const file=join(root,'store.sqlite');
+  const open=()=>new Store(file,{now:()=>now});
+  let store=open();
+  t.after(()=>{store?.db.close();rmSync(root,{recursive:true,force:true});});
+
+  const owner='fixture-v82-original-owner', foreign='fixture-v82-other-owner';
+  const legacy='fixture-v82-inflight', w2='fixture-v82-w2-return';
+  function submit(requestId,horizon) {
+    const payload={schema_version:1,request_id:requestId,inputs:[],brief:'Inert schema-82 fixture',
+      execution_scope:'read-only',expected_output:'fixture only'};
+    const args=[payload,{mode:'none'},null,owner,false,null,'normal',null,payload,null,'dot','worker'];
+    args[15]='fixture-schema82-submit';
+    if(horizon)args[27]=horizon;
+    return store.submit(...args);
+  }
+  function schema() {
+    return store.db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name IN ('w2_return_binding','w2_return_terminal','w2_inbox_positions') ORDER BY name").all().map(row=>row.name);
+  }
+  const marker=()=>store.db.prepare('PRAGMA user_version').get().user_version;
+  const snapshot=()=>Object.fromEntries(['assignments','claims','reports','lifecycle_events','notifications'].map(table=>
+    [table,store.db.prepare(`SELECT * FROM "${table}" ORDER BY rowid`).all()]));
+  const deliveries=()=>store.db.prepare('SELECT * FROM notifications ORDER BY rowid').all();
+  function reopen() {
+    store.db.close();store=null;
+    store=open();
+  }
+
+  submit(legacy);
+  const original=store.claim(legacy,'fixture-worker','fixture-subject',30,null,'dot','fixture-v82-acquire',1000);
+  assert.equal(marker(),82);
+  store.inTransaction(()=>store.db.exec('DROP TABLE w2_inbox_positions; DROP TABLE w2_return_terminal; DROP TABLE w2_return_binding'));
+  assert.deepEqual(schema(),[]);
+  const before=snapshot();
+  // Synthetic saved v82: current fixture with no W2 tables. Not historical runtime bytes.
+  reopen();
+  assert.equal(marker(),82);
+  assert.deepEqual(schema(),['w2_inbox_positions','w2_return_binding','w2_return_terminal']);
+  assert.deepEqual(snapshot(),before,'additive open must not recreate legacy job, claim, event or notification');
+  assert.equal(store.get(legacy).claim.claim_id,original.claim_id);
+  assert.equal(store.readW2Inbox(legacy,owner),null,'legacy work acquires no new artifact promise');
+  assert.deepEqual(store.db.prepare('PRAGMA foreign_key_check').all(),[]);
+
+  assert.equal(submit(w2,frozen).w2_return.state,'pending');
+  store.cancel(w2);
+  assert.equal(store.readW2Inbox(w2,owner).state,'terminal');
+  // Synthetic missing-journal cut only. No old binary or live writer is being impersonated.
+  store.db.prepare('DELETE FROM w2_return_terminal WHERE request_id=?').run(w2);
+  const beforeRead=deliveries();
+  const expected={state:'gap',reason:'terminal_journal_missing',
+    horizon:{kind:'owner-report',seconds:frozen.seconds,minimum_seconds:frozen.minimum_seconds}};
+  assert.throws(()=>store.readW2Inbox(w2,foreign),/invalid owner capability/u);
+  assert.deepEqual(store.readW2Inbox(w2,owner),expected);
+  assert.deepEqual(store.continuingEvents(w2,owner,{after:0,limit:30}).w2_return,expected);
+  reopen();
+  assert.equal(marker(),82);
+  assert.deepEqual(store.readW2Inbox(w2,owner),expected);
+  assert.deepEqual(deliveries(),beforeRead,'gap recovery and reopen must not enqueue a delivery');
+  assert.equal(store.db.prepare('SELECT count(*) n FROM w2_return_terminal WHERE request_id=?').get(w2).n,0,
+    'a read must not manufacture a terminal receipt from legacy rows');
+  const {serveW2InboxProjection,readW2InboxViaOwner}=await import('../src/w2-owner-inbox.mjs');
+  const {ownerOperation}=await import('../src/owner-http-problems.mjs');
+  const readback=(requestId,owner)=>readW2InboxViaOwner((route,method,_body,headers)=>{
+    const url=new URL(route,'http://fixture.invalid');
+    let data;
+    assert.equal(serveW2InboxProjection({store,requestId,operation:ownerOperation(url.pathname,method),
+      parameters:url.searchParams,owner:headers['x-owner-capability'],res:{setHeader(){}},
+      json:(_res,status,result)=>{assert.equal(status,200);data=result;}}),true);
+    return data;
+  },requestId,owner);
+  assert.deepEqual((await readback(legacy,owner)).w2_return,{state:'not_requested'});
+  assert.deepEqual((await readback(w2,owner)).w2_return,expected);
+  await assert.rejects(readback(w2,foreign),/invalid owner capability/u);
+  assert.deepEqual(deliveries(),beforeRead,'the actual owner inbox path never queues delivery');
+});
+
+test('the shipped W2 owner read uses one original-receipt GET, never a fallback or a delivery',async()=>{
+  const {serveW2InboxProjection,readW2InboxViaOwner,formatW2Inbox}=await import('../src/w2-owner-inbox.mjs');
+  const {ownerOperation,ownerProblem}=await import('../src/owner-http-problems.mjs');
+  const requestId='fixture-w2-owner-existing', token='fictional-original-capability';
+  const horizon={kind:'owner-report',seconds:60,minimum_seconds:60};
+  const states=[
+    null,{state:'pending',horizon},{state:'gap',reason:'terminal_journal_missing',horizon},
+    {state:'terminal',horizon,event_sequence:1,outcome:'completed',receipt_id:'fixture-report-id',
+      occurred_at:'2034-01-01T00:00:00.000Z',artifact:{state:'ready',kind:'owner-report',
+        artifact_id:'art_fixture_readback',sha256:'a'.repeat(64),size:10,expires_at:'2034-01-01T00:01:00.000Z'}},
+  ];
+  let current=states[0], calls=0;
+  const store=new Proxy({readW2Inbox:(id,owner)=>{
+    assert.equal(id,requestId);assert.equal(owner,token,'use only the original saved capability');
+    calls++;return current;
+  }},{get(obj,key) {assert.equal(key,'readW2Inbox','no general owner report, fetch or delivery side effects');return obj[key];}});
+  function fakeRequest(path,method,body,headers) {
+    assert.deepEqual([method,body,Object.keys(headers)],['GET',null,['x-owner-capability']]);
+    const url=new URL(path,'http://fixture.invalid');
+    const cache=[];
+    const reply={setHeader:(key,value)=>cache.push([key,value])};
+    let data;
+    assert.equal(serveW2InboxProjection({store,requestId,operation:ownerOperation(url.pathname,method),
+      parameters:url.searchParams,owner:headers['x-owner-capability'],res:reply,
+      json:(seen,status,result)=>{assert.equal(seen,reply);assert.equal(status,200);data=result;}}),true);
+    assert.deepEqual(cache,[['Cache-Control','no-store']]);
+    return data;
+  }
+  for(const state of states) {
+    current=state;
+    const got=await readW2InboxViaOwner(fakeRequest,requestId,token);
+    assert.deepEqual(got,{kind:'w2-owner-inbox',request_id:requestId,w2_return:state??{state:'not_requested'}});
+    assert.match(formatW2Inbox(got),/^W2 inbox:/u);
+  }
+  assert.equal(calls,states.length);
+  const refuse=(path,query,useStore=store)=>serveW2InboxProjection({store:useStore,requestId,
+    operation:ownerOperation(path,'GET'),parameters:new URLSearchParams(query),owner:token,
+    res:{setHeader(){throw Error('must not send a rejected projection');}},json(){assert.fail('must not write body');}});
+  for(const [path,query] of [
+    ['/get','id='+requestId+'&projection=w2-inbox'],
+    ['/owner/v1/job','id='+requestId+'&projection=w2-inbox&peek=1'],
+    ['/owner/v1/job','id='+requestId+'&projection=w2-inbox&projection=w2-inbox'],
+    ['/owner/v1/job','id=another-fictional-id&projection=w2-inbox'],
+  ]) assert.throws(()=>refuse(path,query),/invalid owner inbox projection/u);
+  assert.equal(refuse('/owner/v1/job','id='+requestId),false);
+  assert.equal(calls,states.length);
+  let fallbacks=0;
+  await assert.rejects(readW2InboxViaOwner(async()=>{fallbacks++;return {request_id:requestId,report:{result:'fixture legacy body'}};},
+    requestId,token),/exact W2 inbox response/u);
+  await assert.rejects(readW2InboxViaOwner(async()=>({kind:'w2-owner-inbox',request_id:'another-fictional-id',w2_return:{state:'not_requested'}}),
+    requestId,token),/exact W2 inbox response/u);
+  await assert.rejects(readW2InboxViaOwner(async()=>({kind:'w2-owner-inbox',request_id:requestId,
+    w2_return:{...states[3],artifact:{...states[3].artifact,path:'fixture path'}}}),requestId,token),/exact W2 inbox response/u);
+  assert.equal(fallbacks,1,'an unqualified daemon response never falls back to the broad get');
+  await assert.rejects(readW2InboxViaOwner(()=>assert.fail('missing authority cannot call the bridge'),requestId,''),/original owner receipt/u);
+  assert.deepEqual(ownerProblem(400,{error:'invalid owner capability'}),ownerProblem(404,{error:'assignment not found'}));
+});
