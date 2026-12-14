@@ -43,6 +43,50 @@ if (!/^The store key is SHA-256 over the UTF-8 compact JSON encoding of this fix
   fail('check-companion-inputs.md: the versioned full-identity cache key and exact-match refusal are required');
 }
 // END companion contract assertions.
+
+// Protect named core entry points from direct imports of owner configuration
+// and client/orchestration adapters. This is an import-direction guard, not a
+// claim that every existing transitive dependency has already been extracted.
+const guardedCore = new Set([
+  'src/store.mjs',
+  'src/admission-accuracy.mjs',
+  'src/dispatch-deadlines.mjs',
+  'src/claim-command-ledger.mjs',
+  'src/delegated-results-store.mjs',
+  'src/worker-runs.mjs',
+  'src/worker-claim-projection.mjs',
+]);
+const outsideCore = new Set([
+  'src/projects.mjs', 'src/env.mjs', 'src/paths.mjs', 'src/workers.mjs',
+  'src/default-home.mjs', 'src/requester-client-profile.mjs', 'src/setup.mjs',
+  'src/destinations/index.mjs', 'src/tool-registry.mjs', 'src/host-check-allowlist.mjs',
+  'src/mcp-stdio.mjs', 'src/mcp-tasks.mjs', 'src/server.mjs',
+]);
+// Exact existing direct edges, not exceptions for arbitrary future modules.
+const legacyStoreEdges = new Set([
+  'src/env.mjs', 'src/paths.mjs', 'src/workers.mjs', 'src/destinations/index.mjs',
+]);
+const assignmentInput = 'src/assignment-input.mjs';
+function localImportSpecifiers(source) {
+  // Repository ESM uses literal specifiers. Cover multiline imports, bare
+  // imports, export-from declarations and literal dynamic imports.
+  const edge = /(?:^[ \t]*(?:import|export)\s+(?:[^;'"]*?\s+from\s+)?|\bimport\s*\(\s*)(['"])(\.\.?\/[^'"\r\n]+)\1/gm;
+  return Array.from(source.matchAll(edge), match => match[2]);
+}
+for (const core of guardedCore) {
+  const file = resolve(root, core);
+  let source;
+  try { source = readFileSync(file, 'utf8'); }
+  catch (error) { fail(core + ': cannot read the guarded core module: ' + error.message); continue; }
+  for (const specifier of localImportSpecifiers(source)) {
+    const target = relative(root, resolve(dirname(file), specifier)).split(sep).join('/');
+    if (target === assignmentInput) guardedCore.add(target);
+    if (outsideCore.has(target) && !(core === 'src/store.mjs' && legacyStoreEdges.has(target))) {
+      fail(core + ': core must not import ' + target);
+    }
+    if (core === assignmentInput) fail(core + ': pinned input validation must not import ' + target);
+  }
+}
 let citations = 0;
 for (const [name, text] of documents) {
   // Every inline backtick span containing # is a path#symbol citation.
