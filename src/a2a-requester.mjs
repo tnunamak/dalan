@@ -104,7 +104,7 @@ export function createA2aRequester({db,endpoint,worker,authorize,credential,admi
       if(!existing.submitted){
         const owner=token(existing);
         let admitted;
-        try { admitted=await admin('/submit',{method:'POST',token:owner,payload:{owner_token:owner,subagent_id:existing.context_id,
+        try { admitted=await admin('/submit',{method:'POST',token:owner,payload:{owner_token:owner,subagent_id:existing.context_id,consumer:`subagent:${existing.context_id}`,
           command_key:existing.task_id,worker,execution:'worker',delivery:'none',
           assignment:{schema_version:1,request_id:existing.task_id,brief:text,inputs:[],scope_paths:[],
             execution_scope:'read-only',expected_output:'A text result.'},

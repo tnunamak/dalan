@@ -51,6 +51,7 @@ import { terminalSafe, jsonTerminalSafe } from '../src/terminal-safe.mjs';
 import { hasInstalledDatabase, legacyMarkerPath, loadOwnerWorkers, parseWorkers, submitTarget, submitFreshExplicitTarget, updateWorkerRepoPolicy, addWorker, removeWorker, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT, LEGACY_PROFILE } from '../src/workers.mjs';
 import { adminSocketPathError, adminSocketPath } from '../src/admin-socket.mjs';
 import { answerThroughJournal, MAX_ANSWER_BYTES } from '../src/answer-journal.mjs';
+import { consumerCandidates, consumerRequiredError, isConsumerName, UNNAMED_LEGACY } from '../src/consumer.mjs';
 import { SESSION_ID, readJsonPrivate, sessionPath } from '../integrations/t3/acp-kit/src/session-store.mjs';
 // An answer reply that takes longer than this counts as lost; the journaled envelope is sent again.
 const ANSWER_TIMEOUT_MS=30000;
@@ -190,7 +191,7 @@ const FIRST_JOB_URL=docsUrl('docs/manual-setup.md','submit-finish-and-read-the-r
 const cli=json?'dalan':cliCommand(process.argv[1]);
 // Every option a command reads. An option it does not know is refused, so a typo is not ignored in silence.
 const SUBMIT_FLAGS=['--stdin','--json','--review','--wait','--dry-run','--queue-anyway','--refuse-defer','--allow-scope-prune','--fix-scope','--background','--caller-waiting','--allow-main','--exclude-sensitive','--pass-result'];
-const SUBMIT_VALUES=['--eligible','--policy','--file','--brief','--worker','--thread','--deliver','--timeout','--execution','--require-capability','--objective-key','--revision','--task-kind','--source','--revises','--follows','--after','--on-failure','--sensitive-scope-override','--defer-if-queued','--producer-thread','--tool','--use-tool','--w2-retain-seconds','--w2-accept-shorter-seconds'];
+const SUBMIT_VALUES=['--consumer','--eligible','--policy','--file','--brief','--worker','--thread','--deliver','--timeout','--execution','--require-capability','--objective-key','--revision','--task-kind','--source','--revises','--follows','--after','--on-failure','--sensitive-scope-override','--defer-if-queued','--producer-thread','--tool','--use-tool','--w2-retain-seconds','--w2-accept-shorter-seconds'];
 const SUBMIT_OPTIONS=[...SUBMIT_FLAGS,...SUBMIT_VALUES];
 const existingRequestId=/^[-\w]{8,128}$/;
 // A single-dash request ID is positional; double-dash words are still options.
@@ -404,7 +405,7 @@ function jobVerification(job) {
 async function waitForAssignment(id, timeout) {
   const seconds=timeout===null?300:Number(timeout);
   if(!Number.isInteger(seconds)||seconds<1||seconds>3600) throw new Error('wait timeout must be an integer from 1 to 3600 seconds');
-  return request(`/wait?id=${encodeURIComponent(id)}&timeout=${seconds}`,'GET',null,{'x-owner-capability':receipt(id).token},0); // The server owns the long-poll deadline.
+  return request(`/wait?id=${encodeURIComponent(id)}&timeout=${seconds}${readerQuery()}`,'GET',null,{'x-owner-capability':receipt(id).token},0); // The server owns the long-poll deadline.
 }
 // Records which request owns each artifact so `artifact ART_ID` can find the owner receipt. Called by get and wait.
 function indexArtifacts(requestId,result) {
@@ -462,6 +463,18 @@ function producerId() {
   if(flag!==null) { if(!producerPattern.test(flag)) throw new Error('invalid --producer-thread'); return flag; }
   return [process.env.CLAUDE_CODE_SESSION_ID,process.env.CODEX_THREAD_ID].find(v=>v&&producerPattern.test(v))??null;
 }
+// Who takes a job's result in. `--consumer NAME` wins, then a T3 thread, then the agent session (Claude Code or Codex), then
+// DALAN_CONSUMER. Nothing is guessed: with none of these a submit is refused, not stored without a consumer.
+let readerThread=null;
+function explicitConsumer() {
+  const value=option('--consumer');
+  if(value===null) return null;
+  if(!isConsumerName(value)||value===UNNAMED_LEGACY) throw Object.assign(new Error(`invalid --consumer ${JSON.stringify(String(value).slice(0,80))}`),{fix:['use owner-digest, steward, t3:THREAD_ID, session:claude:ID or session:codex:ID']});
+  return value;
+}
+const consumerNames=()=>consumerCandidates({explicit:explicitConsumer(),thread:readerThread});
+// The names a read speaks as, sent with get, wait and inbox --mark-read. The bridge records a receipt only when one of them is the job's consumer.
+const readerQuery=()=>{ const names=consumerNames(); return names.length?'&reader='+encodeURIComponent(names.join(',')):''; };
 const drainedDir=defaultPath(home,'.local/state/dot-bridge/drained');
 function drainedPidfile(producer) { return path.join(drainedDir,createHash('sha256').update(producer).digest('hex').slice(0,32)+'.json'); }
 // Producer receipts. A parsed receipt never changes, so it is read once; one still being written is retried next time.
@@ -536,9 +549,9 @@ async function inbox() {
     if(args.some(a=>!['inbox','--notice','--json'].includes(a))) throw new Error('usage: dalan inbox --notice [--json]');
     return inboxNotice();
   }
-  const valued=['--producer','--since','--before'];
+  const valued=['--producer','--since','--before','--consumer'];
   refuseUnknownOptions('inbox',{flags:['--all','--json','--mark-read'],values:valued,requestId:true,multipleIds:true,validateValue:(flag,value)=>{
-    if(!value||value.startsWith('--')) throw new Error(flag==='--producer'?'invalid --producer':`${flag} requires a time`);
+    if(!value||value.startsWith('--')) throw new Error(flag==='--producer'?'invalid --producer':flag==='--consumer'?'invalid --consumer':`${flag} requires a time`);
   }});
   const all=args.includes('--all'), explicit=option('--producer');
   if(args.includes('--producer')&&(explicit===null||!producerPattern.test(explicit))) throw new Error('invalid --producer');
@@ -595,7 +608,7 @@ async function inboxNotice() {
 async function markInboxRead(items) {
   let marked=0, unknown=[];
   for(let i=0;i<items.length;i+=500) {
-    let part; try { part=await request('/owner-mark-read','POST',{items:items.slice(i,i+500).map(x=>({id:x.id,capability:x.token}))}); }
+    let part; try { part=await request('/owner-mark-read','POST',{items:items.slice(i,i+500).map(x=>({id:x.id,capability:x.token})),reader:consumerNames().join(',')}); }
     catch(e) { if(e.http_status===404) throw new Error('this bridge predates dalan inbox --mark-read; update and restart it'); throw e; }
     marked+=part.marked; unknown.push(...part.results.filter(r=>r.error).map(r=>r.request_id));
   }
@@ -770,7 +783,7 @@ async function main() {
       if (delivery !== 'none' && !/^t3:[A-Za-z0-9._:%-]{8,1024}$/.test(delivery)) throw new Error('invalid delivery; expected none or t3:<thread-id>');
       const jobFix=(message,...fix)=>Object.assign(new Error(message),{fix});
       const stdin=args.includes('--stdin'), briefGiven=args.includes('--brief'), briefText=option('--brief');
-      if (!file && !stdin && !briefGiven) throw jobFix('submit needs a job: pass --file PATH, --stdin or --brief TEXT', `for the first job: ${cli} submit --worker local --execution none --deliver none --file first-job.json`, `first-job.json is in ${FIRST_JOB_URL}`, `or for a text-only question: ${cli} submit --worker local --brief "your question"`);
+      if (!file && !stdin && !briefGiven) throw jobFix('submit needs a job: pass --file PATH, --stdin or --brief TEXT', `for the first job: ${cli} submit --worker local --execution none --consumer owner-digest --file first-job.json`, `first-job.json is in ${FIRST_JOB_URL}`, `or for a text-only question: ${cli} submit --worker local --consumer owner-digest --brief "your question"`);
       if ([file,stdin,briefGiven].filter(Boolean).length>1) throw jobFix('submit reads one job: pass exactly one of --file PATH, --stdin and --brief TEXT, not several', 'run the same command again with only one of them');
       if (briefGiven&&(briefText===undefined||briefText===null||SUBMIT_OPTIONS.includes(briefText)||!briefText.trim())) throw jobFix('--brief needs the text of the job, and it is empty or missing', `pass the text after --brief, in quotes: ${cli} submit --brief "your question"`);
       let input;
@@ -832,6 +845,10 @@ async function main() {
       const dryRun=args.includes('--dry-run'), queueAnyway=args.includes('--queue-anyway'), refuseDefer=args.includes('--refuse-defer');
       if(dryRun&&queueAnyway) throw new Error('--dry-run stores nothing; it cannot be combined with --queue-anyway');
       if(dryRun&&args.includes('--wait')) throw new Error('--dry-run stores nothing; it cannot be combined with --wait');
+      // The consumer is named before anything is sent or saved. A dry run only previews, so it needs none.
+      readerThread=thread??(delivery.startsWith('t3:')?delivery.slice(3):null);
+      const consumer=consumerNames()[0]??null;
+      if(!consumer&&!dryRun) throw consumerRequiredError();
       if(args.includes('--defer-if-queued')&&!(Number.isSafeInteger(Number(option('--defer-if-queued')))&&Number(option('--defer-if-queued'))>=1)) throw new Error('--defer-if-queued requires a positive integer');
       for(const flag of ['--w2-retain-seconds','--w2-accept-shorter-seconds'])
         if(args.filter(arg=>arg===flag).length>1)throw new Error('repeat W2 consent flags are not allowed');
@@ -914,7 +931,7 @@ async function main() {
       const useTools=args.flatMap((a,i)=>a==='--use-tool'?[args[i+1]]:[]);
       if(args.includes('--use-tool')&&useTools.some(n=>!n||n.startsWith('--'))) throw new Error('--use-tool requires the name of a saved tool (list them with: dalan tool saved)');
       if((attachTools.length||useTools.length)&&!worker) throw jobFix(`${attachTools.length?'--tool':'--use-tool'} needs --worker NAME: attached tools belong to one worker`,'add --worker NAME (the worker that should run the job)');
-      const send=()=>request(dryRun?'/submit-preview':'/submit', 'POST', { ...(attachTools.length?{tools:attachTools}:{}), ...(useTools.length?{tool_names:useTools}:{}), ...(worker?{worker}:{}), ...(routing?{routing,destination_revisions:destinationRevisions}:{}), delivery, assignment: body, owner_token:saved.token, review, ...(background?{background:true}:{}), ...(callerWaiting?{caller_waiting:true}:{}), meta, ...(revisesId?{revises:{prior_id:revisesId,prior_token:receipt(revisesId).token}}:{}), ...(followsId?{follows:{prior_id:followsId,prior_token:receipt(followsId).token}}:{}), ...(afterGiven?{after:{prior_id:afterGiven,prior_token:receipt(afterGiven).token,...(args.includes('--pass-result')?{pass_result:true}:{}),...(args.includes('--on-failure')?{on_failure:option('--on-failure')}:{})}}:{}), ...(args.includes('--sensitive-scope-override')?{sensitive_scope_override:option('--sensitive-scope-override')}:{}), ...(args.includes('--allow-main')?{allow_main:true}:{}), ...(args.includes('--exclude-sensitive')?{exclude_sensitive:true}:{}), ...(execution?{execution}:{}), ...(requiredCapabilities?{required_capabilities:requiredCapabilities}:{}), ...(dryRun?{dry_run:true}:{...(refuseDefer?{refuse_defer:true}:{}),...(queueAnyway?{queue_anyway:true}:{})}), ...(args.includes('--defer-if-queued')?{defer_queued:Number(option('--defer-if-queued'))}:{}) },args.includes('--allow-main')||attachTools.length?{'x-operator-key':operator()}:{});
+      const send=()=>request(dryRun?'/submit-preview':'/submit', 'POST', { ...(attachTools.length?{tools:attachTools}:{}), ...(useTools.length?{tool_names:useTools}:{}), ...(worker?{worker}:{}), ...(routing?{routing,destination_revisions:destinationRevisions}:{}), delivery, ...(consumer?{consumer}:{}), assignment: body, owner_token:saved.token, review, ...(background?{background:true}:{}), ...(callerWaiting?{caller_waiting:true}:{}), meta, ...(revisesId?{revises:{prior_id:revisesId,prior_token:receipt(revisesId).token}}:{}), ...(followsId?{follows:{prior_id:followsId,prior_token:receipt(followsId).token}}:{}), ...(afterGiven?{after:{prior_id:afterGiven,prior_token:receipt(afterGiven).token,...(args.includes('--pass-result')?{pass_result:true}:{}),...(args.includes('--on-failure')?{on_failure:option('--on-failure')}:{})}}:{}), ...(args.includes('--sensitive-scope-override')?{sensitive_scope_override:option('--sensitive-scope-override')}:{}), ...(args.includes('--allow-main')?{allow_main:true}:{}), ...(args.includes('--exclude-sensitive')?{exclude_sensitive:true}:{}), ...(execution?{execution}:{}), ...(requiredCapabilities?{required_capabilities:requiredCapabilities}:{}), ...(dryRun?{dry_run:true}:{...(refuseDefer?{refuse_defer:true}:{}),...(queueAnyway?{queue_anyway:true}:{})}), ...(args.includes('--defer-if-queued')?{defer_queued:Number(option('--defer-if-queued'))}:{}) },args.includes('--allow-main')||attachTools.length?{'x-operator-key':operator()}:{});
       try {
         try { result=await send(); }
         catch(error) {
@@ -973,7 +990,7 @@ async function main() {
     }
     case 'get': {
       const w2=args.includes('--w2-inbox'), w2Report=args.includes('--w2-report'), w2Admission=args.includes('--w2-admission');
-      const id=refuseUnknownOptions('get',{flags:['--json','--peek','--w2-inbox','--w2-report','--w2-admission'],requestId:true,strictPositionals:w2||w2Report||w2Admission});
+      const id=refuseUnknownOptions('get',{flags:['--json','--peek','--w2-inbox','--w2-report','--w2-admission'],values:['--consumer'],requestId:true,strictPositionals:w2||w2Report||w2Admission});
       if(!id) throw Object.assign(new Error(`get needs a request ID: ${cli} get REQUEST_ID (list your jobs with: ${cli} inbox --all)`),{fix:[findRecentJobs()]});
       if(w2Admission) {
         if(id.startsWith('msg_')||w2||w2Report||args.includes('--peek'))throw new Error('usage: dalan get JOB_ID --w2-admission [--json]');
@@ -999,7 +1016,7 @@ async function main() {
         if(!json&&process.stdout.isTTY){result=formatW2Inbox(result);plainOutput=true;}
         break;
       }
-      const headers=getReadHeaders(id); result=await request('/get?id='+encodeURIComponent(id)+(headers['x-operator-key']||args.includes('--peek')?'&peek=1':''),'GET',null,headers); if(!id.startsWith('msg_')) indexArtifacts(id,result);
+      const headers=getReadHeaders(id); result=await request('/get?id='+encodeURIComponent(id)+(headers['x-operator-key']||args.includes('--peek')?'&peek=1':'')+readerQuery(),'GET',null,headers); if(!id.startsWith('msg_')) indexArtifacts(id,result);
       if(!id.startsWith('msg_')&&result?.status==='finished') result.verification_evidence=jobVerification(result);
       // Human mode: one extra line on stderr so stdout stays the JSON document.
       if(!json&&result?.claim?.activity) { const a=result.claim.activity, age=a.last_tool_at?Math.max(0,Math.round((Date.now()-Date.parse(a.last_tool_at))/1000)):null;
@@ -1131,7 +1148,7 @@ async function main() {
     case 'inbox': { result=await inbox();
       if('notice' in result&&!json) { if(result.notice) console.log(result.notice); return; }
       if(!json) { result='marked' in result?`marked ${result.marked} read${result.unknown?` (${result.unknown.length} not owned: ${result.unknown.join(', ')})`:''}`:formatInbox(result); plainOutput=true; } break; }
-    case 'wait': { const id=refuseUnknownOptions('wait',{flags:['--json','--drained'],values:['--timeout','--producer-thread','--max-claimed','--max-queued'],requestId:true});
+    case 'wait': { const id=refuseUnknownOptions('wait',{flags:['--json','--drained'],values:['--consumer','--timeout','--producer-thread','--max-claimed','--max-queued'],requestId:true});
       if(!args.includes('--drained')) {
         for(const flag of ['--producer-thread','--max-claimed','--max-queued'])
           if(args.includes(flag)) throw new Error(`${flag} needs --drained`);
@@ -1268,6 +1285,34 @@ async function main() {
       }
       break;
     }
+<<<<<<< HEAD
+=======
+    case 'steward': {
+      const {stewardCommand}=await import('../src/steward-cli.mjs');
+      const outcome=await stewardCommand(args,{home,root,receipts,request,receiptFor:receipt,
+        downloadBytes:async(artifactId,ownerHeaders)=>{
+          const temp=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-download-')), file=path.join(temp,'patch.diff');
+          try { await download(artifactId,file,ownerHeaders); return fs.readFileSync(file); }
+          finally { fs.rmSync(temp,{recursive:true,force:true}); }
+        },
+        // The steward submits through this same command, so a job it sends has the receipt any other job has.
+        submitFile:async(payload,worker,execution)=>{
+          const temp=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-steward-')), file=path.join(temp,'job.json');
+          try {
+            fs.writeFileSync(file,payload,{mode:0o600});
+            const {spawn}=await import('node:child_process');
+            await new Promise((resolve,reject)=>{
+              const child=spawn(process.execPath,[process.argv[1],'submit','--file',file,'--worker',worker,'--execution',execution,'--deliver','none','--consumer','steward','--json'],{stdio:['ignore','ignore','pipe']});
+              let stderr=''; child.stderr.on('data',chunk=>{ if(stderr.length<4000) stderr+=chunk; });
+              child.on('error',reject);
+              child.on('close',code=>code===0?resolve():reject(new Error(`submit failed (exit ${code}): ${stderr.trim().split('\n').filter(Boolean).slice(-2).join(' ')}`)));
+            });
+          } finally { fs.rmSync(temp,{recursive:true,force:true}); }
+        }});
+      result=outcome.result; plainOutput=outcome.plain; process.exitCode=outcome.exitCode;
+      break;
+    }
+>>>>>>> 149412a2 (Make the command line and requester tools say who reads the result)
     case 'apply': {
       const id=refuseUnknownOptions('apply',{flags:['--json','--release'],values:['--dir'],requestId:true,strictPositionals:true,validateValue:(_flag,value)=>{
         if(!value||value.startsWith('--')) throw new Error('--dir requires a path');

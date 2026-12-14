@@ -398,8 +398,8 @@ export async function runHosted({ options, env, out, input, signal, errorContext
     const phrase = `${REPORT} ${randomBytes(4).toString('hex')}`;
     const requestFile = path.join(home, `${requestId}.json`);
     fs.writeFileSync(requestFile, JSON.stringify({ schema_version: 1, request_id: requestId, brief: `Report the exact phrase: ${phrase}. Do not read files, run commands or call external services.`, inputs: [], expected_output: `Text report containing: ${phrase}.`, execution_scope: 'read-only' }), { mode: 0o600 });
-    await dalan(['submit', '--worker', HOSTED_WORKER, '--execution', 'none', '--deliver', 'none', '--file', requestFile, '--json']);
-    const job = async () => JSON.parse(await dalan(['get', requestId, '--json']));
+    await dalan(['submit', '--worker', HOSTED_WORKER, '--execution', 'none', '--deliver', 'none', '--consumer', 'owner-digest', '--file', requestFile, '--json']);
+    const job = async () => JSON.parse(await dalan(['get', requestId, '--consumer', 'owner-digest', '--json']));
     const pendingNow = async () => parsePending(JSON.parse(await dalan(['connect', 'pending', '--json'])));
 
     const trialOver = () => expired || (trialEndsAt !== null && clock.now() >= trialEndsAt);

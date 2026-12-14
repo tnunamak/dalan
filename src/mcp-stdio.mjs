@@ -33,6 +33,7 @@ import { ownerToken, readOrCreateSecret, workOfferFingerprint } from './owner-ca
 import { captureRequesterLocalContext, requesterAdvertisedContextLimit, withRequesterLocalContext } from './requester-local-context.mjs';
 import { isLiteralScopePath, sensitivePolicyPaths, submissionLimits } from './submission-policy.mjs';
 import { SUPPORTED_ASSIGNMENT_VERSIONS, assignmentVersionRefusal, isSupportedAssignmentVersion } from './contract-versions.mjs';
+import { consumerCandidates } from './consumer.mjs';
 import { createTaskRoute, TaskError, TASKS_CAPABILITIES, TASKS_EXTENSION } from './mcp-tasks.mjs';
 
 const MODERN_VERSION = '2026-07-28';
@@ -59,13 +60,14 @@ const workExecutionScopes = ['read-only','implementation'];
 const ASSIGNMENT_DEFAULTS = { schema_version: 1, inputs: [], expected_output: 'A plain-text answer.', execution_scope: 'read-only' };
 const submitProperties = {
   assignment: { type: 'object', description: 'The assignment. Only brief is needed for a text question. Left out, these are filled in for you: request_id (a new req_ ID; if you set one: 8-128 letters, digits, _ or -; cannot start with a dash), schema_version 1, inputs [] (no repository), expected_output "A plain-text answer.", execution_scope "read-only". Set execution_scope to "implementation" for a change. Other fields are those `dalan submit` accepts. Shortcut: pass top-level brief (or task) and worker instead of an assignment.',
-    required: [], properties: { request_id: requestId, schema_version: { type: 'integer', const: 1 }, brief: { type: 'string', description: 'The job text, used exactly as written.' }, inputs: { type: 'array', description: 'Repository pins, [] for none.' },
+    required: [], properties: { request_id: requestId, schema_version: { type: 'integer', enum: [1, 2] }, brief: { type: 'string', description: 'The job text, used exactly as written.' }, inputs: { type: 'array', description: 'Repository pins, [] for none.' },
       expected_output: { type: 'string', description: 'What the report should contain.' },
       execution_scope: { type: 'string', enum: workExecutionScopes, description: 'read-only (default) or implementation (the worker may change files).' },
       required_acceptance_checks: { type: 'array', items: { type: 'string', maxLength: 128 },
         description: 'Mandatory named acceptance checks from the repository owner verification plan; not commands.' } } },
   task: { type: 'string', description: 'Task text; maps to assignment.brief. Omit when assignment contains brief, objective or stop_rule.' },
   priority_class: { type: 'string', enum: ['normal', 'background'], description: 'Queue priority (default normal).' },
+  consumer: { type: 'string', maxLength: 300, description: 'Who takes the result in: session:claude:ID, session:codex:ID, t3:THREAD, steward or owner-digest. Left out, it is the agent session from CLAUDE_CODE_SESSION_ID or CODEX_THREAD_ID, or for continuing work the subagent handle. A job with no consumer is refused.' },
   requirements: { type: 'array', items: { type: 'string' }, description: 'Required supported backend or adapter capability names.' },
   repo: { type: 'string', description: 'GitHub owner/repo, with an empty assignment.inputs. Scope defaults to the whole repository and a build defaults to host execution, so its tests run.' },
   base: { type: 'string', description: 'Where the work starts: a commit SHA, a branch, or #N for a pull request head. Omit for the default branch.' },
@@ -465,6 +467,7 @@ async function submit(rawArgs, extraFlags = [], {forecast = false} = {}) {
   for (const name of args.tools ?? []) flags.push('--use-tool', name);
   if (args.execution) flags.push('--execution', args.execution);
   if (args.priority_class === 'background') flags.push('--background');
+  if (rawArgs.consumer !== undefined) flags.push('--consumer', String(rawArgs.consumer));
   if (args.requirements?.length) flags.push('--require-capability', args.requirements.join(','));
   for (const [key, flag] of [['dry_run', '--dry-run'], ['queue_anyway', '--queue-anyway'], ['refuse_defer', '--refuse-defer']]) if (!forecast && args[key]) flags.push(flag);
   const run = await runCli(['submit', '--stdin', ...flags], { input: JSON.stringify(assignment) });
@@ -501,6 +504,8 @@ async function readCli(command, id, flags = []) {
   const value = run.code === 0 ? parseJson(run.stdout) : undefined;
   return value !== undefined ? { value } : cliError(run, command, id);
 }
+// A continuing offer names its consumer: the explicit choice, else the agent session this server runs in, else the subagent handle.
+const workConsumer = (args, handle) => args.consumer ?? consumerCandidates({ env: process.env })[0] ?? `subagent:${handle}`;
 const readJob = (id, { peek = false } = {}) => readCli('get', id, peek ? ['--peek'] : []);
 const readQuestions = id => readCli('questions', id);
 const submitJob = (args, flags = []) => {
@@ -821,7 +826,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential, capt
         // On an older /submit, an unknown field might be ignored and work would
         // still be queued. Prove the owner endpoint first; do not fall back.
         await history(handle,token,0,prior===undefined);
-        const payload={assignment:a,subagent_id:handle,delivery:'none',owner_token:token,command_key:a.request_id,
+        const payload={assignment:a,subagent_id:handle,delivery:'none',consumer:workConsumer(args,handle),owner_token:token,command_key:a.request_id,
           ...(args.worker?{worker:args.worker}:{}),...(args.execution?{execution:args.execution}:{}),
           ...(args.priority_class==='background'?{background:true}:{}),
           ...(args.requirements?{required_capabilities:args.requirements}:{}),
@@ -849,7 +854,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential, capt
         const fingerprint=args.offer_fingerprint;
         const unverified=()=>asResult({isError:true,value:{request_id:work,subagent_id:handle,
           code:'work_offer_unverified',error:'The bridge could not verify this offer. No result was returned.'}});
-        const route='/get'+suffix+'&peek=1&subagent_id='+esc(handle)+
+        const route='/get'+suffix+'&peek=1&receive=recover&reader='+esc(consumerCandidates({explicit:args.consumer,env:process.env}).concat('subagent:'+handle).join(','))+'&subagent_id='+esc(handle)+
           (fingerprint===undefined?'':'&offer_fingerprint='+esc(fingerprint));
         let result;
         try { result=await sendOwner(work,route,token,'GET',undefined,holder); }
