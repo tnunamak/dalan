@@ -164,7 +164,7 @@ test('a job stores its consumer; no consumer means unnamed-legacy; get shows bot
 test('existing jobs migrate to unnamed-legacy and are neither decided nor moved', () => {
   const { store, submit, finish, file } = makeStore('store-migrate');
   const id = submit('req_mig_000000001', 'steward'); finish(id);
-  const before = dump(store, 'assignments').replace(/"consumer":"[^"]*",?/g, '');
+  const before = dump(store, 'assignments').replace(/,?"consumer":"[^"]*"/g, '');
   const decisionsBefore = dump(store, 'decisions');
   store.db.exec('DROP TABLE consumption_receipts; ALTER TABLE assignments DROP COLUMN consumer;');
   store.db.close();
@@ -172,7 +172,7 @@ test('existing jobs migrate to unnamed-legacy and are neither decided nor moved'
   const row = reopened.db.prepare('SELECT consumer,status FROM assignments WHERE request_id=?').get(id);
   assert.deepEqual({ ...row }, { consumer: 'unnamed-legacy', status: 'finished' });
   assert.equal(dump(reopened, 'decisions'), decisionsBefore, 'the migration decides nothing');
-  assert.equal(dump(reopened, 'assignments').replace(/"consumer":"[^"]*",?/g, ''), before, 'the migration moves nothing');
+  assert.equal(dump(reopened, 'assignments').replace(/,?"consumer":"[^"]*"/g, ''), before, 'the migration moves nothing');
   assert.equal(reopened.receiveResult(id, ['unnamed-legacy'], 'get'), null, 'a legacy job has no named consumer to receive it');
   assert.ok(reopened.db.prepare("SELECT 1 FROM sqlite_master WHERE name='consumption_receipts'").get());
 });
