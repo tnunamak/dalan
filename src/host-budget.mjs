@@ -5,6 +5,7 @@ import {resolvePreparedGoModules} from './prepared-go-modules.mjs';
 import {resolvePreparedPnpm} from './prepared-pnpm.mjs';
 import path from 'node:path';
 import {prepareHostReceipts,assertHostReceiptIsolation,readVerifiedHostStop} from './host-budget-receipts.mjs';
+import {credentialIsolationRefusal} from './host-credential-isolation.mjs';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -173,6 +174,20 @@ async function runHostBudgetAttempt({ dir, budgets, phases, firstPartyBuild, mas
       if(host===tree||host.startsWith(tree+path.sep)||tree.startsWith(host+path.sep)) throw new Error('dependencies_invalid: overlay exposes dependency tree');
     }
   }
+  // Every host path the sandbox mounts, and the checkout it copies in (host-budget-storage.py). None may be or hold the owner
+  // home or the publisher credential; otherwise nothing launches and the check is not run (v3 Amendment 3, item 3).
+  const isolation=credentialIsolationRefusal([
+    ...['/usr','/lib','/lib64','/etc/alternatives'].filter(name=>fs.existsSync(name)).map(name=>['system directory',name]),
+    ['checkout',workingDir],['runtime',process.execPath],['npm install',path.resolve(path.dirname(process.execPath),'../lib/node_modules/npm')],
+    ...[service,fileURLToPath(new URL('./host-budget-storage.py',import.meta.url)),fileURLToPath(new URL('./host-budget-seccomp.py',import.meta.url)),
+      fileURLToPath(new URL('./host-budget-content-digest.py',import.meta.url))].map(file=>['Dalan supervisor',file]),
+    ...(dependencies?[dependencies.treePath,...dependencies.workspaceTrees.map(tree=>tree.treePath)]:[]).map(tree=>['prepared dependency tree',tree]),
+    ...(goModules?[['prepared Go module cache',goModules.treePath]]:[]),
+    ...tools.binds.map(bind=>['toolchain',bind.host]),
+    ...(preparedEnv?[['prepared environment',preparedEnv.treePath]]:[]),
+    ...(setupCache!==null?[['setup cache',setupCache]]:[]),
+    ...sourceExemptions.map(entry=>['source exemption',entry.hostPath])]);
+  if(isolation) throw new Error(isolation);
   if(receipts) {
     assertHostReceiptIsolation(receipts.receiptDir,[workingDir,'/usr','/lib','/lib64','/etc/alternatives',process.execPath,
       path.resolve(path.dirname(process.execPath),'../lib/node_modules/npm'),service,stopRecorder,

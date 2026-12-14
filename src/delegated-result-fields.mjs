@@ -62,7 +62,7 @@ const checkStates = new Set(['failed', 'not_run', 'passed']);
 // Ordered, closed reasons from bridge-owned observations. Never use worker
 // prose, stdout, historical claims, or a check receipt as proof of E5 here.
 export const VERIFICATION_NOT_RUN_REASONS = Object.freeze([
-  'dependency_preparation_timed_out','scope_paths_read_isolation_unavailable','no_check_for_changed_paths',
+  'dependency_preparation_timed_out','scope_paths_read_isolation_unavailable','credential_isolation_unavailable','no_check_for_changed_paths',
   'check_not_allowlisted','host_busy','check_still_running','host_execution_not_used','worker_started_check_only','owner_plan_not_recorded'
 ]);
 const earliest = observed => VERIFICATION_NOT_RUN_REASONS.find(reason=>observed.has(reason)) ?? 'owner_plan_not_recorded';
@@ -72,6 +72,7 @@ function classifiedBridgeEvent(event) {
   if(event.phase==='install'&&(event.timed_out===1||event.timed_out===true||error==='budget exceeded: wall'))
     return 'dependency_preparation_timed_out';
   if(/^scope_paths_read_isolation_unavailable(?::|$)/.test(error)) return 'scope_paths_read_isolation_unavailable';
+  if(/^credential_isolation_unavailable(?::|$)/.test(error)) return 'credential_isolation_unavailable';
   if(/^(?:no_default_check|no_check_for_changed_paths|check_path_not_covered)(?::|$)/.test(error))
     return 'no_check_for_changed_paths';
   if(/^(?:host_check_not_allowlisted|check_not_allowlisted)(?::|$)/.test(error)) return 'check_not_allowlisted';

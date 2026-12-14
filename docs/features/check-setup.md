@@ -49,6 +49,8 @@ The sandbox sees `/usr`, `/lib` and `/etc/alternatives`, so it finds any command
 
 Nothing else from the owner's home directory is visible. When a command cannot be found, the check is refused with `toolchain_missing` and the command's name.
 
+No check or setup ever sees your GitHub login (the gh login that Dalan publishes with) or your home directory itself. Before a run starts, the bridge looks at every directory the sandbox would mount. If one of them is your home directory, a parent of it, or holds the gh login, the check does not run. It is reported as not run with `credential_isolation_unavailable`, never as passed or failed.
+
 `dalan checks enable` stores your shell's `PATH` as `DALAN_TOOL_PATH` in the bridge service environment. If you install a toolchain later, run `dalan checks enable` again, or add its directory to that variable.
 
 ## Security
