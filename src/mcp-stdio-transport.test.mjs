@@ -9,8 +9,77 @@ import {recentJobCliOptions, recentOwnedJobs, recentReceiptProofs} from './recen
 import {EventEmitter} from 'node:events';
 import {syncBuiltinESMExports} from 'node:module';
 import {test} from 'node:test';
+import {fileURLToPath} from 'node:url';
 import {cliError,handleFrame} from './mcp-stdio.mjs';
 import {adminRequestContext,requesterTransportFields} from './requester-advice.mjs';
+
+test('VS Code Copilot requester config is print-only and launches the ordinary tool profile', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-vscode-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const copilot = path.join(root, '.copilot');
+  const existing = path.join(copilot, 'mcp-config.json');
+  const before = '{"mcpServers":{"other":{"type":"stdio","command":"/fixture/other","tools":["*"]}}}\n';
+  fs.mkdirSync(copilot);
+  fs.writeFileSync(existing, before);
+  const bridge = path.join(root, 'selected bridge');
+  const env = { PATH: process.env.PATH, HOME: root, USERPROFILE: root, COPILOT_HOME: copilot, DALAN_NO_FOLLOW: '1' };
+  const bin = fileURLToPath(new URL('../bin/dalan.mjs', import.meta.url));
+  const cli = (args, input='', entry=bin, extraEnv={}) => childProcess.spawnSync(process.execPath,
+    [entry, ...args],
+    { env: { ...env, ...extraEnv }, input, encoding: 'utf8', timeout: 12000 });
+  const config = cli(['setup', '--client', 'vscode-copilot', '--command', bin, '--home', bridge]);
+  assert.equal(config.status, 0, config.error?.message ?? config.stderr);
+  const snippet = JSON.parse(config.stdout);
+  assert.deepEqual(snippet, { mcpServers: { dalan: {
+    type: 'stdio', command: bin, args: ['mcp', '--client', 'vscode-copilot'],
+    tools: ['*'], env: { DALAN_HOME: bridge },
+  } } });
+  assert.equal(fs.readFileSync(existing, 'utf8'), before);
+  assert.equal(fs.existsSync(bridge), false, 'printing must not initialize a bridge');
+  const ordinary = cli(['setup', '--client', 'vscode-copilot', '--command', process.execPath]);
+  assert.equal(ordinary.status, 0, ordinary.stderr);
+  assert.equal(Object.hasOwn(JSON.parse(ordinary.stdout).mcpServers.dalan, 'env'), false);
+  for (const args of [['setup', '--client', 'unknown', '--command', process.execPath],
+    ['setup', '--client', 'vscode-copilot', '--command', 'relative/dalan'],
+    ['setup', '--client', 'vscode-copilot', '--command', process.execPath, '--home', '~/bridge'],
+    ['mcp', '--client', 'unknown']]) {
+    const invalid = cli(args);
+    assert.equal(invalid.status, 2, invalid.error?.message ?? invalid.stderr);
+    assert.equal(invalid.stdout, '');
+  }
+
+  const meta = {
+    'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+    'io.modelcontextprotocol/clientCapabilities': { extensions: { 'io.modelcontextprotocol/tasks': {} } },
+  };
+  const frame = (id, method, params={}) => JSON.stringify({ jsonrpc: '2.0', id, method, params });
+  const input = [
+    frame(1, 'initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'vscode-fixture', version: '0' } }),
+    frame(2, 'tools/list'),
+    frame(3, 'tools/list', { _meta: meta }),
+    frame(4, 'tools/call', { _meta: meta, name: 'dalan_delegate', arguments: {} }),
+    frame(5, 'tasks/get', { _meta: meta, taskId: 'never-accessed-fixture' }),
+    frame(7, 'server/discover', { _meta: meta }),
+  ].join('\n') + '\n';
+  const { command, args, env: serverEnv } = snippet.mcpServers.dalan;
+  const cliRun = cli(args, input, command, serverEnv);
+  assert.equal(cliRun.status, 0, cliRun.error?.message ?? cliRun.stderr);
+  const replies = new Map(cliRun.stdout.trim().split('\n').map(line => { const f=JSON.parse(line); return [f.id, f]; }));
+  assert.deepEqual(replies.get(1).result.capabilities, { tools: {} });
+  assert.match(replies.get(1).result.instructions, /wait or check the same request ID/i);
+  for (const id of [2,3]) {
+    const names = replies.get(id).result.tools.map(tool => tool.name);
+    for (const name of ['dalan_submit','dalan_wait','dalan_result','dalan_questions','dalan_answer','dalan_work_follow','dalan_work_questions']) assert.ok(names.includes(name), name);
+    assert.ok(!names.includes('dalan_delegate'));
+  }
+  for (const id of [4,5]) assert.equal(replies.get(id).error.code, -32021);
+  const discovery = replies.get(7).result;
+  assert.ok(discovery, JSON.stringify(replies.get(7)));
+  assert.ok(!JSON.stringify(discovery).includes('io.modelcontextprotocol/tasks'));
+  const generic = cli(['mcp'], frame(6, 'tools/list', { _meta: meta })+'\n');
+  assert.equal(generic.status, 0, generic.stderr);
+  assert.ok(JSON.parse(generic.stdout).result.tools.some(tool => tool.name === 'dalan_delegate'));
+});
 
 function startWait(t,{seconds=1,signal}={}) {
   const child = new EventEmitter();

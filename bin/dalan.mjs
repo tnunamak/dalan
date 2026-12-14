@@ -10,6 +10,7 @@ import { unsupportedRuntime } from '../src/runtime-check.mjs';
 import { followTarget, handOver } from '../src/follow-current.mjs';
 import { readDefaultHome } from '../src/default-home.mjs';
 import { resolveHelp } from '../src/cli-help.mjs';
+import { stdioClientProfile, usesClientFlag, vscodeCopilotConfig } from '../src/vscode-copilot-requester.mjs';
 // Follow the version the service runs, so the CLI and the service never drift. Then find the recorded home without DALAN_HOME.
 let followed;
 try { followed = followTarget({ ownBin: fileURLToPath(import.meta.url), argv: process.argv.slice(2) }); }
@@ -36,9 +37,21 @@ if (help) {
   process.exitCode = help.code;
 } else if (process.argv[2] === 'mcp') {
   // stdout is the protocol channel: nothing else may print to it. The tools run the CLI, which applies the DALAN_HOME rules.
-  await (await import('../src/mcp-stdio.mjs')).main();
+  const args = process.argv.slice(3);
+  let clientProfile;
+  if (usesClientFlag(args)) {
+    try { clientProfile = stdioClientProfile(args); }
+    catch (error) { process.stderr.write(`dalan: ${error.message}\n`); process.exitCode = 2; }
+  }
+  if (!process.exitCode) await (await import('../src/mcp-stdio.mjs')).main({ clientProfile });
 } else if (process.argv[2] === 'setup') {
-  await (await import('../src/setup.mjs')).main(process.argv.slice(3));
+  const args = process.argv.slice(3);
+  if (usesClientFlag(args)) {
+    try { process.stdout.write(JSON.stringify(vscodeCopilotConfig(args), null, 2) + '\n'); }
+    catch (error) { process.stderr.write(`dalan: ${error.message}\n`); process.exitCode = 2; }
+  } else {
+    await (await import('../src/setup.mjs')).main(args);
+  }
 } else if (process.argv[2] === 'service') {
   try { await (await import('../src/service.mjs')).serviceMain(process.argv.slice(3)); }
   catch (error) {

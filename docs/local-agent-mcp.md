@@ -42,6 +42,10 @@ Answers starting with a dash are refused; ask the person to rephrase so the answ
 
 The server has the access of the user who starts it: it reaches the bridge through the local admin socket, as the CLI does. It opens no network port and has no separate credential. Do not run it for someone you would not give `dalan` to. For a service made by `dalan service install`, `dalan mcp` finds the remembered service home, so you set nothing. For a `dalan try` bridge or a bridge you started by hand, set `DALAN_HOME` in this MCP server's environment to the exact home of the running bridge, using the Home line that the running trial printed. A local `dalan try` prints `$HOME/.local/share/dalan-trial`; a public trial prints its own home. A trial home is not the CLI's normal default, and `dalan mcp` does not stop to ask which home you meant.
 
+## VS Code with GitHub Copilot
+
+Use the [VS Code Copilot quickstart](clients/vscode-copilot.md) to print a private stdio requester entry and submit a job in Agent mode. Its explicit profile uses plain MCP tools and wait/poll, not native Tasks.
+
 ## Claude Code
 
 For a service made by `dalan service install`:
