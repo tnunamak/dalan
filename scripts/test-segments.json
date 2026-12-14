@@ -416,6 +416,7 @@
   "node scripts/process-stop-test.mjs",
   "node scripts/artifact-protocol-test.mjs",
   "node scripts/artifact-journal-store-test.mjs",
+  "node scripts/artifact-ready-event-test.mjs",
   "node scripts/claim-command-ledger-test.mjs",
   "node scripts/claim-command-store-test.mjs",
   "node scripts/durable-waiters-test.mjs",

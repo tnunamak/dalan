@@ -1,3 +1,4 @@
+import { artifactReadyEvent } from './continuing-events.mjs';
 import { workspaceRoot } from './paths.mjs';
 import { readEnv } from './env.mjs';
 import {gitEnv} from './git-env.mjs';
@@ -2396,7 +2397,7 @@ export class Workspace {
     if(!this.store.db.isTransaction) throw new Error('chunk requires a caller-owned transaction');
     if(onMutation!==null&&typeof onMutation!=='function') throw new Error('invalid native upload callback');
     if(!this.store.mayAct(worker,requestId)) throw new Error('assignment not found');
-    const a=this.store.get(requestId);this.store.assertClaim(requestId,claimId,subject,worker);
+    const a=this.store.get(requestId);const liveClaim=this.store.assertClaim(requestId,claimId,subject,worker);
     if(a.status!=='claimed'||a.cancelled_at) throw closedWorkspace(a,requestId,claimId);
     if(a.assignment.paged_read_scope===true) throw new Error('paged read scope does not support artifacts');
     if(typeof id!=='string'||!/^art_[a-zA-Z0-9_-]{8,128}$/.test(id)) throw new Error('invalid artifact_id: must match art_ followed by 8 to 128 letters, digits, _ or -');
@@ -2495,6 +2496,7 @@ export class Workspace {
       verifiedBytes=inspectWorkspaceUpload({...row,size,sha256:expected},{sync:true});
       this.store.db.prepare('UPDATE artifacts SET sha256=?,sealed=1 WHERE id=?').run(expected,row.id);
       this.store.db.prepare('DELETE FROM workspace_upload_stage_owners WHERE artifact_id=?').run(row.id);
+      artifactReadyEvent(this.store.db,requestId,liveClaim,{artifact_id:id,sha256:expected,size,revision:this.store.protocolRevision(requestId)},this.store.stamp());
     }
     publishMutation(!!previous&&previous.size===size&&!!previous.sealed===final,verifiedBytes);
     if(connectionId!==undefined) {

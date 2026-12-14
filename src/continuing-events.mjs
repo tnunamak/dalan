@@ -1,6 +1,10 @@
 import {createHash} from 'node:crypto';
-const eventKinds=['queued','reserved','accepted','started','progress','blocked','completed','result_accepted','abandoned','cancelled','question_open','question_answered','question_declined','question_consumed','question_retired'];
-const mapped=row=>{
+const eventKinds=['queued','reserved','accepted','started','progress','blocked','completed','result_accepted','abandoned','cancelled','artifact_ready','question_open','question_answered','question_declined','question_consumed','question_retired'];
+// artifact_ready carries its identity in `reason`: artifact:<id>:<sha256>:<size>:<revision|->
+const artifactReason=/^artifact:(art_[A-Za-z0-9_-]{8,128}):([a-f0-9]{64}):(\d+):(\d+|-)$/;
+const mapped=(row,id)=>{
+  const a=artifactReason.exec(row.reason??'');
+  if(row.kind==='artifact_ready'&&a)return {kind:'artifact_ready',artifact_id:a[1],request_id:id,revision:a[4]==='-'?null:Number(a[4]),sha256:a[2],size:Number(a[3])};
   const q=/^question:(ask|answer|consume|decline|retire):([\w.:-]{1,128})$/.exec(row.reason??'');
   if(q)return {kind:{ask:'question_open',answer:'question_answered',consume:'question_consumed',decline:'question_declined',retire:'question_retired'}[q[1]],question_id:q[2]};
   return {kind:{claimed:'accepted',accepted:'result_accepted',working:'progress'}[row.kind]??row.kind};
@@ -44,13 +48,21 @@ export function continuingEvent(db,id,kind,at,claim,reason=null){
     .run(id,claim?.claim_id??null,claim?.epoch??null,kind,at,reason);
 }
 
+/** One artifact_ready per sealed artifact identity; replays and chunks append nothing. */
+export function artifactReadyEvent(db,id,claim,{artifact_id,sha256,size,revision=null},at){
+  const prefix='artifact:'+artifact_id+':';
+  if(db.prepare("SELECT 1 FROM continuing_events WHERE request_id=? AND kind='artifact_ready' AND substr(reason,1,?)=?").get(id,prefix.length,prefix))return false;
+  continuingEvent(db,id,'artifact_ready',at,claim,`${prefix}${sha256}:${size}:${revision??'-'}`);
+  return true;
+}
+
 export function continuingPage(db,id,{after=0,limit=50,kind=null}={}){
   if(!Number.isSafeInteger(after)||after<0||!Number.isSafeInteger(limit)||limit<1||limit>100||
       (kind!==null&&!eventKinds.includes(kind)))throw Error('invalid_continuing_cursor');
   const rows=db.prepare('SELECT seq,claim_id,epoch,kind,at,source,reason FROM continuing_events WHERE request_id=? AND seq>? ORDER BY seq LIMIT ?').all(id,after,limit+1);
   const scanned=rows.slice(0,limit), has_more=rows.length>limit;
   const events=scanned.flatMap(row=>{
-    const projected=mapped(row);
+    const projected=mapped(row,id);
     if(!eventKinds.includes(projected.kind)||kind!==null&&kind!==projected.kind)return [];
     return [{seq:row.seq,job_id:id,attempt_id:attemptRef(id,row.epoch,row.claim_id),epoch:row.epoch,at:row.at,
       source:row.source,...projected}];
@@ -62,7 +74,7 @@ export function continuingPage(db,id,{after=0,limit=50,kind=null}={}){
 export function readContinuingW2Rows(db,id,{after,limit}) {
   return db.prepare('SELECT seq,kind,reason FROM continuing_events WHERE request_id=? AND seq>? ORDER BY seq LIMIT ?')
     .all(id,after,limit).map(row=>{
-      const kind=mapped(row).kind, visible=eventKinds.includes(kind);
+      const kind=mapped(row,id).kind, visible=eventKinds.includes(kind);
       const eventId='event_'+createHash('sha256').update(JSON.stringify([id,row.seq])).digest('hex');
       return {sequence:row.seq,kind:visible?kind:'unknown',eventId,visible};
     });
