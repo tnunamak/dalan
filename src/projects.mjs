@@ -354,16 +354,28 @@ function normalizeTestTemplate(check,id) {
     throw new Error(`invalid test-file template ${id}`);
   return {test_path_globs:[...new Set(globs)]};
 }
+const selectionError=(code,advice)=>Object.assign(new Error(advice?code+': '+advice:code),{code});
+
 export function selectCheckTestFiles(spec,named,changed,present) {
   if(!spec.test_path_globs) {
-    if(named!==undefined) throw new Error('check_test_files_not_supported');
+    if(named!==undefined) throw selectionError('check_test_files_not_supported');
     return spec;
   }
+  const explicit=named!==undefined;
+  const invalid=()=>selectionError('check_test_files_invalid','choose 1 to 16 distinct repository-relative test file paths');
+  if(explicit&&!Array.isArray(named)) throw invalid();
+  // Exact repository paths only. A check name or a basename mentioned in argv is not a selection.
   const permitted=p=>isCheckTestPath(p)&&spec.test_path_globs.some(g=>path.matchesGlob(p,g));
-  const candidates=named===undefined?changed.filter(p=>permitted(p)&&present(p)):named;
-  if(!Array.isArray(candidates)||!candidates.length||candidates.length>MAX_SELECTED_TESTS||
-      new Set(candidates).size!==candidates.length||!candidates.every(p=>permitted(p)&&present(p)))
-    throw new Error('check_test_files_invalid: choose 1 to 16 existing permitted test files');
+  const candidates=explicit?[...named]:changed.filter(p=>permitted(p)&&present(p));
+  if(!candidates.length) throw selectionError('check_test_files_empty',explicit
+    ? 'the explicit list is empty; choose at least one existing permitted test file'
+    : 'no changed test file matches this check; choose permitted files with test_files if your client supports it');
+  if(candidates.length>MAX_SELECTED_TESTS||new Set(candidates).size!==candidates.length||!candidates.every(isCheckTestPath)) throw invalid();
+  if(explicit&&!candidates.every(permitted))
+    throw selectionError('check_test_files_nonmatching','a requested file is outside the permitted patterns for this check; use its permitted repository-relative paths');
+  // The caller deliberately combines unavailable, withheld and missing. Never bypass the predicate or name a refused path.
+  if(explicit&&!candidates.every(present))
+    throw selectionError('check_test_files_unavailable','a requested file is missing or unavailable in this scoped checkout; choose an existing permitted test file');
   return {...spec,argv:[...spec.argv.slice(0,-1),'--',...candidates.map(p=>'./'+p)],test_paths:[...candidates],test_paths_reason:null};
 }
 
