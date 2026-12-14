@@ -11,7 +11,7 @@ import { checkTuningOracles, manifestFile, refusal, readSourceConstants } from '
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const scratch = fs.mkdtempSync(path.join(process.env.TMPDIR ?? path.join(os.homedir(), '.tmp'), 'tuning-oracle-'));
-const copies = ['src/store.mjs', 'src/pull-pacing.mjs', manifestFile];
+const copies = ['src/store.mjs', 'src/pull-pacing.mjs', 'src/worker-silence.mjs', manifestFile];
 
 function copyTree() {
   const dir = fs.mkdtempSync(path.join(scratch, 'tree-'));
@@ -41,6 +41,8 @@ try {
   assert.deepEqual(byName['defaultRedeliveryLimits.workerClaimHint'], {});
   assert.equal(byName.learnedFloorFraction, 0.25);
   assert.equal(byName.maxBatchPull, 8);
+  // A limits entry that names a constant shared from another module is read at that module's value.
+  assert.equal(byName['defaultRedeliveryLimits.silenceMs'], 1_200_000);
 
   // 1. A value changed in source, manifest untouched.
   for (const [file, from, to, name] of [
@@ -54,6 +56,9 @@ try {
     edit(dir, file, t => { assert.ok(t.includes(from), `${from} is in ${file}`); return t.replace(from, to); });
     refused(dir, name);
   }
+
+  // 1b. The shared silence default changed in its own module, manifest untouched: the entry in store.mjs still reads it.
+  { const dir = copyTree(); edit(dir, 'src/worker-silence.mjs', t => { assert.ok(t.includes('1_200_000')); return t.replace('1_200_000', '1_500_000'); }); refused(dir, 'defaultRedeliveryLimits.silenceMs'); }
 
   // 2. A constant added to source without a manifest entry.
   { const dir = copyTree(); edit(dir, 'src/store.mjs', t => t.replace('laneCapacity:6,', 'laneCapacity:6,fakeTuningMs:5000,')); refused(dir, 'defaultRedeliveryLimits.fakeTuningMs'); }
@@ -94,6 +99,8 @@ try {
 
   // 6. A value the parser cannot read fails closed instead of passing unseen.
   { const dir = copyTree(); edit(dir, 'src/store.mjs', t => t.replace('laneCapacity:6', 'laneCapacity:Number(process.env.LANES)')); refused(dir, 'cannot read'); }
+  { const dir = copyTree(); fs.rmSync(path.join(dir, 'src/worker-silence.mjs')); refused(dir, 'cannot read'); }
+  { const dir = copyTree(); edit(dir, 'src/worker-silence.mjs', t => t.replace('=1_200_000', '=Number(process.env.SILENCE)')); refused(dir, 'cannot read'); }
   { const dir = copyTree(); edit(dir, 'src/store.mjs', t => t.replace('const defaultRedeliveryLimits=', 'const renamedLimits=')); refused(dir, 'defaultRedeliveryLimits is missing'); }
   { const dir = copyTree(); fs.rmSync(path.join(dir, manifestFile)); refused(dir, 'unreadable'); }
   console.log('tuning oracle gate: ok');

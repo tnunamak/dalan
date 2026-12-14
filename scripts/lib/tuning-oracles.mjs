@@ -42,9 +42,10 @@ export const preV3Baseline = {
 const numericExpression = /^[0-9_.*+\-/\s()]+$/;
 // A tuning value is a number literal or arithmetic on literals, or an empty per-worker table. Anything else cannot be read
 // reliably from text, so it is refused: write the constant as a plain number.
-function parseValue(text) {
+function parseValue(text, shared = {}) {
   const t = text.trim();
   if (t === '{}') return {};
+  if (Object.hasOwn(shared, t)) return shared[t];
   if (numericExpression.test(t)) {
     try { const n = Function(`"use strict"; return (${t});`)(); if (Number.isFinite(n)) return n; } catch { /* fall through */ }
   }
@@ -72,7 +73,24 @@ function topLevelEntries(body) {
   return parts.map(s => s.trim()).filter(Boolean);
 }
 
-function limitsConstants(file, text) {
+// A limits entry may name a constant that src/ shares with another module, e.g. `silenceMs:DEFAULT_WORKER_SILENCE_MS`. Resolve
+// each name this file imports from a sibling module to that module's plain-number export, so the value the gate compares is the
+// one in force. A name that does not resolve to a plain number stays unreadable and is refused.
+function importedNumbers(root, file, text) {
+  const shared = {};
+  for (const m of text.matchAll(/^import\s*\{([^}]*)\}\s*from\s*'(\.\/[^']+)'/gm)) {
+    const target = path.join(root, path.dirname(file), m[2]);
+    if (!fs.existsSync(target)) continue;
+    const names = m[1].split(',').map(n => n.trim()).filter(Boolean);
+    for (const n of names) {
+      const def = new RegExp(`^export\\s+const\\s+${n}\\s*=\\s*([^;\\n]+);`, 'm').exec(fs.readFileSync(target, 'utf8'));
+      if (def && numericExpression.test(def[1])) shared[n] = parseValue(def[1]);
+    }
+  }
+  return shared;
+}
+
+function limitsConstants(file, text, shared) {
   const head = /\bconst\s+defaultRedeliveryLimits\s*=\s*\{/.exec(text);
   if (!head) throw new Error(`${file}: defaultRedeliveryLimits is missing or no longer an object literal`);
   const open = head.index + head[0].length - 1;
@@ -80,7 +98,7 @@ function limitsConstants(file, text) {
   return topLevelEntries(body).map(entry => {
     const m = /^([A-Za-z_$][\w$]*)\s*:\s*([\s\S]+)$/.exec(entry);
     if (!m) throw new Error(`${file}: cannot read defaultRedeliveryLimits entry "${entry}"; write each as name:number`);
-    return {file, name: `defaultRedeliveryLimits.${m[1]}`, value: parseValue(m[2])};
+    return {file, name: `defaultRedeliveryLimits.${m[1]}`, value: parseValue(m[2], shared)};
   });
 }
 
@@ -100,7 +118,7 @@ export function readSourceConstants(root) {
   const read = f => fs.readFileSync(path.join(root, f), 'utf8');
   const store = read('src/store.mjs');
   const found = [
-    ...limitsConstants('src/store.mjs', store),
+    ...limitsConstants('src/store.mjs', store, importedNumbers(root, 'src/store.mjs', store)),
     ...numericConstants('src/store.mjs', store, ['learnedFloorFraction']),
     ...numericConstants('src/pull-pacing.mjs', read('src/pull-pacing.mjs')),
   ];
