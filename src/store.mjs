@@ -2173,7 +2173,7 @@ export class Store {
   }
   readW2Inbox(id,ownerToken) {
     this.owner(id,ownerToken);
-    return readW2Return(this.db,id,{at:this.nowMs()});
+    return readW2Return(this.db,id,{at:this.nowMs(),now:()=>this.nowMs()});
   }
   readW2Report(id,ownerToken,reference) {
     return this.inTransaction(()=>{
@@ -2215,7 +2215,7 @@ export class Store {
     this.owner(id,ownerToken);
     this.assertProtocolAvailable(id);
     const page=continuingPage(this.db,id,options);
-    const w2=readW2Return(this.db,id,{at:this.nowMs()});
+    const w2=readW2Return(this.db,id,{at:this.nowMs(),now:()=>this.nowMs()});
     const current=this.db.prepare('SELECT claim_id,epoch FROM claims WHERE request_id=?').get(id);
     return {...page,current_attempt_id:attemptRef(id,current?.epoch,current?.claim_id),
       offer:this.ownerOfferView(id),history_retention:'retained_lifecycle_at_migration_and_new_events',...(w2?{w2_return:w2}:{})};

@@ -583,5 +583,6 @@
   "node --test scripts/artifact-secret-rule-test.mjs",
   "node --test scripts/deadman-timing-replay-test.mjs",
   "node --test scripts/service-candidate-config.test.mjs",
+  "node scripts/resume-destination-test.mjs",
   "node --test scripts/w5-finish-intake.test.mjs"
 ]

@@ -692,7 +692,15 @@ export function buildResultText(row, text, patch, proseCheck = null, publication
   const remote = published ? null : publication?.remote_effect;
   if (remote) {
     lines.push(`Publication unverified: ${publication.reason}`);
-    const branchStatus = remote.branch_state === 'push_succeeded' ? 'Branch push succeeded'
+    const readback = remote.branch_readback;
+    const branchStatus = readback?.final === 'different_head' ? 'Final branch readback did not match the prepared commit'
+      : readback?.final === 'exact_prepared_head' ? 'Final readback found the prepared commit'
+      : readback?.final === 'unconfirmed' && readback.initial === 'exact_prepared_head'
+        ? 'Earlier readback matched the prepared commit; final readback did not confirm it'
+      : readback?.final === 'unconfirmed' ? 'Final branch readback did not confirm the prepared commit'
+      : readback?.initial === 'different_head' ? 'Remote branch did not match the prepared commit'
+      : readback?.initial === 'exact_prepared_head' ? 'Readback found the prepared commit'
+      : remote.branch_state === 'push_succeeded' ? 'Push command succeeded; remote head not independently verified'
       : remote.branch_state === 'observed' ? 'Observed remote branch' : 'Branch push unconfirmed';
     lines.push(`${branchStatus}: ${remote.branch}.`);
     if (remote.draft_attempted) lines.push('A draft pull request may already exist.');

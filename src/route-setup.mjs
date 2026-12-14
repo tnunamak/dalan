@@ -172,12 +172,19 @@ export async function cancelRouteSetup({ gozar, home, operationId, env, say, ask
   }).filter(({ ref }) => ref.home === home && ref.operationId === operationId);
   if (found.length !== 1) throw new Error('No exact Dalan setup reference matches that operation.');
   const { ref, file } = found[0];
-  if (!ask || !yes(await ask('Cancel this Gozar setup operation? [y/N] '))) return false;
+  if (!ask || !yes(await ask('Cancel this Gozar setup operation? [y/N] '))) {
+    say('No cancellation was requested. The local setup reference was kept.');
+    return false;
+  }
   const view = await drive({ gozar, ref, view: await gozar.cancelSetupOperation(ref), say, ask, cancelling: true });
   const settled = view.evidence.known && !view.nextAction && view.resources.every(resource => resource.removal === 'retained' ||
     (resource.ownership === 'owned' && resource.removal === 'confirmed' && resource.presence.known && !resource.presence.value));
-  if (settled) fs.unlinkSync(file);
-  else say(`Cleanup is unconfirmed. Resume operation ${ref.operationId} after following the current Gozar instructions.`);
+  if (settled) {
+    fs.unlinkSync(file);
+    say('Cleanup confirmed for this setup operation. The local setup reference was removed; resources marked retained were not removed.');
+  } else {
+    say(`Cleanup is unconfirmed. The local setup reference was kept. Check the current Gozar setup status for operation ${ref.operationId} before requesting cleanup again.`);
+  }
   return settled;
 }
 

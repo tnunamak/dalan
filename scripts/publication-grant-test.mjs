@@ -9,7 +9,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { materialize } from '../src/patch-apply.mjs';
-const root = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'publication-grant-'));
+const root = fs.realpathSync(fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'publication-grant-')));
 const saved = { ...process.env };
 const remote = 'https://github.com/example-owner/example-repo.git';
 const git = (dir, ...args) => { const r = spawnSync('git', ['-C', dir, ...args], { encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
@@ -214,7 +214,7 @@ try {
   assert.deepEqual([pushes(), drafts()], [beforeLostAuthority[0]+1, beforeLostAuthority[1]]);
   assert.match(git(root, 'ls-remote', bare, 'refs/heads/dalan/pubgrant_late_reply_1'), /^[a-f0-9]{40}/);
   assert.match(lostAuthorityReply, /Publication unverified: publication authority changed/);
-  assert.match(lostAuthorityReply, /Branch push succeeded: dalan\/pubgrant_late_reply_1/);
+  assert.match(lostAuthorityReply, /Push command succeeded; remote head not independently verified: dalan\/pubgrant_late_reply_1/);
   assert.match(lostAuthorityReply, /Check the existing branch and any draft before retrying/);
   assert.match(lostAuthorityReply, /patch: .*artifact artifact-test/);
   assert.doesNotMatch(lostAuthorityReply, /dalan apply|push only|Verified head SHA:/);
@@ -293,7 +293,7 @@ try {
   assert.equal(authorityAborted,true);
   assert.deepEqual([pushes(),drafts()],[beforeAuthority[0]+1,beforeAuthority[1]]);
   assert.match(authorityReply,/Publication unverified:.*deadline reached/);
-  assert.match(authorityReply,/Branch push succeeded: dalan\/pubgrant_stalled_authority_1/);
+  assert.match(authorityReply,/Push command succeeded; remote head not independently verified: dalan\/pubgrant_stalled_authority_1/);
   assert.doesNotMatch(authorityReply,/draft pull request may already exist|dalan apply|push only/);
   assert.doesNotMatch(authorityReply,/Verified head SHA:/);
 
