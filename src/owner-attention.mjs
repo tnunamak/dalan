@@ -1,5 +1,6 @@
 // An alert is not delivered until the one approved transport returns a receipt.
 import { createHash } from 'node:crypto';
+import { unseenAlerts } from './owner-unseen.mjs';
 
 const prefix='attention:receipt:';
 const digest=text=>createHash('sha256').update(text).digest('hex');
@@ -119,7 +120,8 @@ export function attentionStatus(db,threadId,available=true,effects=null) {
     bindings:raw.bindings.map(({route,...rest})=>({binding:digest(route).slice(0,12),...rest}))}:null;
   return {channel:threadId?'t3':'none',state:!threadId||!available?'unresolved':statusItem?.state??'ready',
     reason:!threadId?'no_owner_thread':!available?'t3_unavailable':statusItem?.reason??null,
-    items:items.map(publicReceipt),suppressed,budget,recovery:attentionRecovery(threadId,available,items,stuck)};
+    items:items.map(publicReceipt),suppressed,budget,recovery:attentionRecovery(threadId,available,items,stuck),
+    unseen:unseenAlerts(db,Date.now(),{channel:threadId?'t3':'none',suppressed:suppressed.length})};
 }
 
 /**

@@ -1,0 +1,69 @@
+// With no owner alert channel, nothing is sent, but everything the owner would be alerted about is counted and shown.
+// Real Store; the status document is what /status serves (attentionStatus) and the line is what `dalan status` prints.
+import assert from 'node:assert/strict';
+import {mkdtempSync,rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {test} from 'node:test';
+import {Store} from '../src/store.mjs';
+import {attentionStatus} from '../src/owner-attention.mjs';
+import {OWNER_UNSEEN_KINDS,unseenAlerts} from '../src/owner-unseen.mjs';
+import {formatStatusSummary,ownerUnseenLine} from '../src/status-summary.mjs';
+
+const dir=mkdtempSync(join(tmpdir(),'owner-unseen-'));
+process.on('exit',()=>rmSync(dir,{recursive:true,force:true}));
+let now=Date.UTC(2026,11,14,12);
+const store=new Store(join(dir,'store.sqlite'),{now:()=>now});
+const owner='fixture-owner',subject='fixture-subject';
+const payload=id=>({schema_version:1,request_id:id,brief:'unseen fixture',inputs:[],execution_scope:'read-only',expected_output:'fixture'});
+const open=id=>{store.submit(payload(id),{mode:'none'},null,owner,false,null,'normal',null,payload(id),null,'dot','worker');return store.claim(id,'fixture',subject,10,null,'dot',`acq-${id}`,10000);};
+const status=()=>attentionStatus(store.db,null,true,null);
+const counts=()=>status().unseen.counts;
+
+test('a bridge with no owner thread counts every alert the owner has not seen, and the line says so',()=>{
+  assert.equal(status().channel,'none');
+  assert.equal(status().unseen.total,0);
+  assert.equal(ownerUnseenLine(status().unseen),null,'nothing unseen prints nothing');
+
+  const note=open('unseen-note');
+  store.progress('unseen-note',note.claim_id,'BLOCKED: diff held as private key material',subject,false,'dot');
+  const ask=open('unseen-question');
+  store.askQuestion('unseen-question',ask.claim_id,'q1','Which fixture?',subject,'dot');
+  const done=open('unseen-result');
+  store.transaction(()=>store.finishOnce('unseen-result',done.claim_id,'blocked','reason: other, release evidence refused','result',subject,null,'dot'));
+  store.db.prepare("INSERT INTO held_followups(request_id,prior_id,owner_hash,submit_body,pass_result,on_failure,state,created_at) VALUES('held-1','unseen-result','h','{}',0,'cancel','held',?)").run(new Date(now-5*3600*1000).toISOString());
+  store.db.prepare("INSERT INTO t3_audit(at,call_id,subject,tool,args_summary,result_status) VALUES(?,?,?,?,?,?)").run(new Date(now-3600*1000).toISOString(),'c1','owner','notify_owner','{}','error: no owner thread configured');
+
+  const c=counts();
+  assert.deepEqual(Object.keys(c),[...OWNER_UNSEEN_KINDS]);
+  for(const kind of OWNER_UNSEEN_KINDS) assert.equal(c[kind],1,kind);
+  const unseen=status().unseen;
+  assert.equal(unseen.total,5);
+  assert.equal(unseen.reason,'no_owner_thread');
+  assert.ok(unseen.oldest_age_seconds>=3600);
+  const text=formatStatusSummary({owner_attention:status(),by_worker:{},counts:[]},{home:'/h'});
+  assert.match(text,/Owner alerts not seen: 1 blocked note, 1 blocked result, 1 question, 1 held, 1 refused note \(oldest \d+h\) - no alert channel set; run `dalan inbox`/);
+});
+
+test('the counts drop once the owner answers, reads or settles each item',()=>{
+  store.owner('unseen-note',owner);store.note('unseen-note','Proceed; the key is a fixture.');
+  assert.equal(counts().blocked_notes,0,'an answered blocker is seen');
+  store.owner('unseen-question',owner);store.answerQuestion('unseen-question','q1','Fixture A');
+  assert.equal(counts().open_questions,0,'an answered question is seen');
+  const consumer=store.db.prepare('SELECT consumer FROM assignments WHERE request_id=?').get('unseen-result').consumer;
+  store.db.prepare("INSERT INTO consumption_receipts(request_id,consumer,at,result_digest,path) VALUES('unseen-result',?,?,'d','get')").run(consumer,new Date(now).toISOString());
+  assert.equal(counts().blocked_results,0,'a blocked result its consumer took in is seen');
+  store.db.prepare("UPDATE held_followups SET state='released' WHERE request_id='held-1'").run();
+  assert.equal(counts().held,0);
+  now+=8*24*3600*1000;
+  assert.equal(unseenAlerts(store.db,now).counts.refused_notes,0,'a refused note ages out of the window');
+  assert.deepEqual(unseenAlerts(store.db,now).counts,{blocked_notes:0,blocked_results:0,open_questions:0,held:0,refused_notes:0});
+});
+
+test('with an owner thread the counts stay and the reason is not the missing channel',()=>{
+  const ask=open('unseen-question-2');
+  store.askQuestion('unseen-question-2',ask.claim_id,'q1','Another?',subject,'dot');
+  const withThread=attentionStatus(store.db,'thread-1',true,null);
+  assert.equal(withThread.unseen.counts.open_questions,1);
+  assert.equal(withThread.unseen.reason,'unread');
+});
