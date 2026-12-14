@@ -11,9 +11,9 @@ Hosted workers no longer stall on a job that is waiting for its checks: `get` sa
 - Owners can copy a bounded status summary without jobs or credentials, and status shows which recent evidence it checked (#886, #934).
 - A health check rejects malformed replies instead of calling them healthy, and an unrecognized update journal keeps writes on hold until the update state is clear (#929, #930).
 - When the Git fallback cannot prove the requested ref, the job is refused instead of pinned to the first matching row; a requested test list that is empty, outside the approved check or missing is reported instead of silently replaced (#928, #915).
-- A delivered notice no longer removes an unread result from the inbox, and the owner recovery inbox checks the exact owner before reading a page binding (#922, #925).
-- Build results say whether this run tried to open a draft pull request, and pending verification is not shown green when the owner's current rules do not allow the checks (#914, #863).
-- Batches skip preparation for jobs the bridge already knows have expired or are blocked; poll handoffs keep the earliest live run window; dispatch evidence survives a clock that steps backward (#860, #729, #862).
+- A delivered notice no longer removes an unread result from the inbox (#922).
+- Poll handoffs keep the earliest live run window (#729).
+- Not yet live: this release also carries building blocks from the ongoing W1–W6 design builds (#860, #862, #863, #914, #925). Apart from the opt-in W2 owner recovery inbox, they are modules and tests that the running bridge does not call yet, so they change nothing you can see. The same is true of the earlier build pull requests (#757 to #888): their descriptions read as shipped behavior, but that behavior is not wired in.
 - Versioned clients can tell when a submit was definitely not queued; latency, adoption and migration reports distinguish cancelled, custom-worker and empty-inventory cases (#937, #935, #933, #936).
 - An unreadable service CLI is reported with its exact path; `dalan` can list the worker-policy backup inputs it uses (#913, #920).
 - Installed Claude, Codex, Goose and Kiro guidance routes self-contained GitHub tasks to Dalan, and its skill frontmatter is valid YAML (#723).
