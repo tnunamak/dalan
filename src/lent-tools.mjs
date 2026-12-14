@@ -126,7 +126,7 @@ export function createLentTools({ store, lent, environments, source, claimSource
   };
   const view = r => {
     const log = logOf(r), stat = fs.existsSync(log) ? fs.statSync(log) : null, t = now();
-    return { run_id: r.id, tool: r.tool, state: r.state, ...(r.cause ? { cause: r.cause } : {}), exit: exitOf(r), started_at: r.started_at, ended_at: r.ended_at,
+    return { run_id: r.id, tool: r.tool, state: r.state, isolation: r.isolation ? JSON.parse(r.isolation) : { home: 'visible', network: 'on' }, ...(r.cause ? { cause: r.cause } : {}), exit: exitOf(r), started_at: r.started_at, ended_at: r.ended_at,
       elapsed_ms: r.started_at ? Math.max(0, (r.ended_at ? Date.parse(r.ended_at) : t) - Date.parse(r.started_at)) : 0,
       output_bytes: stat?.size ?? 0, last_output_age_ms: stat && stat.size ? Math.max(0, t - stat.mtimeMs) : null, ...(r.purged_at ? { bytes: 'purged' } : {}) };
   };
@@ -248,7 +248,7 @@ export function createLentTools({ store, lent, environments, source, claimSource
         try { const secrets = secretsFor(r); fileList = fileList.map(f => ({ ...f, path: maskBuffer(Buffer.from(f.path), secrets).toString() })); }
         catch { fileList = []; withheld = true; }
       }
-      return { run_id: r.id, tool: r.tool, state: TERMINAL.has(r.state) ? r.state : 'in_flight', ...(TERMINAL.has(r.state) ? {} : { run_state: r.state }),
+      return { run_id: r.id, tool: r.tool, isolation: r.isolation ? JSON.parse(r.isolation) : { home: 'visible', network: 'on' }, state: TERMINAL.has(r.state) ? r.state : 'in_flight', ...(TERMINAL.has(r.state) ? {} : { run_state: r.state }),
         exit: exitOf(r), started_at: r.started_at, ended_at: r.ended_at, argv_digest: sha256(r.argv), out_log_sha256: manifest?.out_log_sha256 ?? null, files: fileList, ...(withheld ? { files_withheld: true } : {}),
         ...(r.cause ? { cause: r.cause } : {}) };
     });
