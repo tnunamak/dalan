@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+process.env.DALAN_W1_LIVE = '1'; // Release cut 0.9.81 ships W1 off; this test exercises it on.
 // The server repairs a missing or long finish summary and a long progress note (finish-keeps-result-test.mjs), but an MCP
 // client that validates arguments against the advertised tools/list schema never reaches that repair. The advertised
 // schemas must therefore accept those calls. legacy-v46 is a frozen catalog and is covered by catalog-legacy-v46-test.mjs.

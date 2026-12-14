@@ -207,6 +207,7 @@ export function deriveActorKind({actor='owner',via='cli',actorKind=null,actor_ki
 export const MAX_INTEGRATION_PATCH_BYTES=262144;
 import { cancelHeld, heldOwnerRow, migrateHeldFollowups } from './held-followups.mjs';
 import { w1RetirementSchema, openDebtReviewInTransaction, retirementDecisionInTransaction, journalRetirementRefusal, retirementPolicy, setRetirementPolicy, retire, openLinkedReview, sweepDebtReviews, listDebtReviews } from './w1-retirement.mjs';
+const w1Live = () => process.env.DALAN_W1_LIVE === '1';
 import { assertPoolCapacity, enrollTenant, migrateW1Pools, poolRoom, poolsView, recordDefaultPools, setPoolCap, W1_DEFAULT_POOL_CAP_K } from './w1-pool.mjs';
 import { migrateOwnerUseReceipts, checkOwnerUse, priorUse, writeOwnerUse, useStates, useStateCounts } from './owner-use.mjs';
 import os from 'node:os';
@@ -5176,7 +5177,8 @@ export class Store {
   pendingBlocked(a,blocked) { return !!a.attachment_unqualified||!!a.stale_pr||blocked(a.request_id,a)||this.inputAuthority.isBlocked(a.request_id); }
   // W1 v3-silent: the chooser orders ordinary queued assignments. Protocol jobs and pull-queue
   // orders are claimed through their own routes and are not yet in its domains.
-  w1Chooses(a) { return !this.isProtocolJob(a.request_id)&&!this.pullQueue.row(a.request_id); }
+  // Release cut 0.9.81: the W1 chooser ships switched off unless DALAN_W1_LIVE=1; claims keep the previous order.
+  w1Chooses(a) { return w1Live()&&!this.isProtocolJob(a.request_id)&&!this.pullQueue.row(a.request_id); }
   w1Pointer(domainKey) { return this.db.prepare('SELECT next_index FROM w1_domain_pointer WHERE domain=?').get(domainKey)?.next_index??0; }
   // Reorder the selectable rows of each domain into the chooser's service order. Each domain keeps
   // the list positions it already had, so only the order inside a domain changes.
@@ -5987,7 +5989,8 @@ export class Store {
   }
   liveWorkerClaims(worker,exceptId=null) { return this.liveWorkerClaimRows(worker,exceptId).length; }
   // W1 pool cap (src/w1-pool.mjs). Every grant of a new charge calls assertPoolCapacity in its admission transaction.
-  assertPoolCapacity(id,worker,subject,capacity) { assertPoolCapacity(this,id,worker,subject,capacity); }
+  // Release cut 0.9.81: the W1 pool cap ships switched off unless DALAN_W1_LIVE=1; the existing worker limits still apply.
+  assertPoolCapacity(id,worker,subject,capacity) { if(!w1Live())return; assertPoolCapacity(this,id,worker,subject,capacity); }
   withPoolWitness(write) { this.poolWitnessDepth=(this.poolWitnessDepth??0)+1; try { return write(); } finally { this.poolWitnessDepth--; } }
   pools() { return poolsView(this); }
   setPoolCap(pool,capK,expectedGeneration,actor) { return setPoolCap(this,pool,capK,expectedGeneration,actor); }

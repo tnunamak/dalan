@@ -1,3 +1,4 @@
+process.env.DALAN_W1_LIVE = '1'; // Release cut 0.9.81 ships W1 off; this test exercises it on.
 // W1.1 transactional chooser on the product Store (docs/design/target-architecture-v3.md W1.1):
 // service sequence FIFO, one persisted H,H,H,L pointer per domain, typed allocation_order,
 // a persisted discovery pass and held resume outside the chooser.
