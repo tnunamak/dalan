@@ -12,7 +12,8 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Store } from '../src/store.mjs';
-import { ownerAttention } from '../src/owner-attention.mjs';
+import { ownerAttention, bindOwnerAttention } from '../src/owner-attention.mjs';
+import { migrateW2Effects, createW2Effects } from '../src/w2-effects.mjs';
 import { sendWebhook, webhookFailureState, httpsIpLiteral, HTTPS_IP_LITERAL_REASON } from '../src/webhooks.mjs';
 
 process.env.DALAN_ALLOW_PRIVATE_WEBHOOKS = '1';
@@ -110,9 +111,14 @@ try {
   assert.equal(store.db.prepare('SELECT state FROM subscriptions WHERE id=?').get(legacy.id).state, 'revoked');
   const db = new DatabaseSync(':memory:');
   db.exec('CREATE TABLE bridge_state(key TEXT PRIMARY KEY,value TEXT NOT NULL)');
+  // Owner attention sends only through the W2 action ledger and an enabled attention binding.
+  migrateW2Effects(db);
+  const effects = createW2Effects({ db, clock: Date.now, rootOf: id => id, readyOf: () => null, gates: { check: () => null } });
+  const transact = fn => { db.exec('BEGIN IMMEDIATE'); try { const r = fn(); db.exec('COMMIT'); return r; } catch (e) { if (db.isTransaction) db.exec('ROLLBACK'); throw e; } };
+  bindOwnerAttention(db, effects, 'fixture-thread');
   let sends = 0;
   const notices = ownerAttention({ db, threadId: 'fixture-thread', log: () => {}, sanitize: (title, message) => ({ title, message }),
-    stamp: () => new Date().toISOString(), send: async () => { sends++; return { state: 'accepted' }; } });
+    stamp: () => new Date().toISOString(), effects, transact, send: async () => { sends++; return { state: 'accepted' }; } });
   for (let i = 0; i < 3; i++) await notices.alert('Dalan attention', 'webhook subscription needs a hostname', `webhook-ip-literal:${legacy.id}`);
   assert.equal(sends, 1, 'the owner is told once for this subscription');
   console.log('PASS https IP-literal subscription is retired with its reason and the owner is told once');
