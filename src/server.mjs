@@ -3098,6 +3098,8 @@ const adminServer=http.createServer(async(req,res)=>{
       } catch(error) {
         if(heldToAllowance&&!store.hasAssignment(payload.request_id)) store.db.prepare('DELETE FROM requester_allowance_events WHERE request_id=?').run(payload.request_id);
         if(!store.hasAssignment(payload.request_id)) for(const spec of attachPrepared??[]) { try { if(toolRegistry.getTool(spec.name)?.handler.attached_request===payload.request_id) toolRegistry.remove(spec.name); } catch {} }
+        // store.submit is one transaction: when it threw and this request has no row, nothing was queued, so the refusal is definite.
+        try { if(!store.hasAssignment(payload.request_id)) mutationMayHaveCommitted=false; } catch { /* unreadable store: stay unconfirmed */ }
         throw error;
       }
       // Only a committed first replacement wakes the TARGET's already-attached waiter.
