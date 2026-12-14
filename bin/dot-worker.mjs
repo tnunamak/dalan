@@ -43,7 +43,7 @@ import { formatGetSummary, formatGetEndNote, formatWaitLine } from '../src/get-s
 import { cliCommand } from '../src/cli-name.mjs';
 import { applyPatch, listPatchFiles, materialize, readMaterializeGrant, patchMatchesWorktree, worktreeRoot, resolveUploadedApplyPatch } from '../src/patch-apply.mjs';
 import { terminalSafe, jsonTerminalSafe } from '../src/terminal-safe.mjs';
-import { loadOwnerWorkers, parseWorkers, submitTarget, submitFreshExplicitTarget, updateWorkerRepoPolicy, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT } from '../src/workers.mjs';
+import { hasInstalledDatabase, legacyMarkerPath, loadOwnerWorkers, parseWorkers, submitTarget, submitFreshExplicitTarget, updateWorkerRepoPolicy, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT } from '../src/workers.mjs';
 import { adminSocketPathError, adminSocketPath } from '../src/admin-socket.mjs';
 import { answerThroughJournal, MAX_ANSWER_BYTES } from '../src/answer-journal.mjs';
 import { SESSION_ID, readJsonPrivate, sessionPath } from '../integrations/t3/acp-kit/src/session-store.mjs';
@@ -58,6 +58,17 @@ console.error=(...parts)=>writeStderr(...parts.map(part=>typeof part==='string'?
 let endNote=null;
 const args = process.argv.slice(2), command = args.shift(), json = args.includes('--json');
 const home=os.homedir(), root=defaultPath(home,'.local/share/dot-bridge'), socket=adminSocketPath(root), receipts=path.join(root,'receipts');
+
+function workerSetup() {
+  const configDir=defaultPath(home,'.config/dot-bridge');
+  const workersFile=readEnv('DALAN_WORKERS_FILE')||path.join(configDir,'workers.json');
+  // Match server startup: a schema-less placeholder is not an existing bridge.
+  const configured=!!(fs.statSync(workersFile,{throwIfNoEntry:false})||
+    readEnv('DALAN_LEGACY_PROFILE')==='1'||fs.existsSync(legacyMarkerPath(configDir))||
+    hasInstalledDatabase(path.join(root,'bridge.db')));
+  return {workersFile,configured};
+}
+
 function missingProfileWarning(worker,policy) {
   if(policy?.source==='admitted-history')return `worker "${worker}" uses a persisted exact repository list; no identity profile was created`;
   return `worker "${worker}" has no workers.json; repository jobs are denied until an explicit repository allow-list is configured (docs/operations.md#legacy-repository-policy-migration)`;
@@ -107,8 +118,19 @@ function bridgeNotRunning(error) {
   const selected=process.env.DALAN_HOME, trialHome=selected&&fs.existsSync(path.join(home,'.dalan-trial'));
   const cause=`connect ${error.code} ${socket}`;
   if(trialHome) return Object.assign(error,{message:`cannot reach the bridge: the trial bridge in ${home} is not running (${cause})`,fix:[`start it in another terminal, then run this command again: ${cli} try --home ${shellQuote(home)}`]});
-  if(selected) return Object.assign(error,{message:`cannot reach the bridge: no bridge is running for DALAN_HOME=${selected} (${cause})`,fix:[`start the bridge for this home the way you set it up (${docsUrl('docs/manual-setup.md','owner-and-requester-setup')}), then run this command again`]});
-  return Object.assign(error,{message:`cannot reach the bridge: DALAN_HOME is not set and no bridge is running in ${home} (${cause})`,fix:[`export DALAN_HOME=DIR for the bridge home you made, or start a trial bridge with: ${cli} try`]});
+  const details=selected?{message:`cannot reach the bridge: no bridge is running for DALAN_HOME=${selected} (${cause})`,fix:[`start the bridge for this home the way you set it up (${docsUrl('docs/manual-setup.md','owner-and-requester-setup')}), then run this command again`]}:
+    {message:`cannot reach the bridge: DALAN_HOME is not set and no bridge is running in ${home} (${cause})`,fix:[`export DALAN_HOME=DIR for the bridge home you made, or start a trial bridge with: ${cli} try`]};
+  // A setup hint explains a confirmed disconnected fresh home. It is not an admission check for reads.
+  if(command==='submit'||command==='status'&&!args.includes('--request')) {
+    let needsSetup=false;
+    try { needsSetup=!workerSetup().configured; } catch { /* Do not guess about inaccessible setup files. */ }
+    if(needsSetup) {
+      details.message+=`\nNo worker is configured in this bridge home: ${home}`;
+      details.fix.push('run dalan service install --worker NAME, or dalan init --worker NAME --public-url URL');
+      details.local_code='worker_setup_required';
+    }
+  }
+  return Object.assign(error,details);
 }
 function request(route, method = 'GET', payload, headers={}, timeoutMs=30000, wallDeadline=false) {
   return new Promise((resolve, reject) => {
@@ -126,7 +148,7 @@ function request(route, method = 'GET', payload, headers={}, timeoutMs=30000, wa
       }
       const diagnosed=stopped?bridgeNotRunning(error):error;
       reject(Object.assign(diagnosed,{...detail,kind:'transport',message:stopped?diagnosed.message:detail.error,
-        fix:stopped?diagnosed.fix:detail.fix,local_code:detail.code}));
+        fix:stopped?diagnosed.fix:detail.fix,local_code:diagnosed.local_code??detail.code}));
     };
     const socketPathError=adminSocketPathError(socket); if(socketPathError) return reject(socketPathError);
     const req = http.request({ socketPath: socket, path: route, method, headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(bytes),...headers } }, res => {
@@ -656,8 +678,16 @@ async function main() {
       if(args.includes('--defer-if-queued')&&!(Number.isSafeInteger(Number(option('--defer-if-queued')))&&Number(option('--defer-if-queued'))>=1)) throw new Error('--defer-if-queued requires a positive integer');
       // Refuse a new local request before creating its durable owner receipt. The server repeats this check from its current
       // workers.json, so a stale CLI profile cannot authorize an assignment.
+      let localWorkers=null;
       if(!dryRun&&!fs.existsSync(receiptPath(id))) {
-        const policy=loadOwnerWorkers(readEnv('DALAN_WORKERS_FILE')||defaultPath(home,'.config/dot-bridge/workers.json'));
+        const {workersFile,configured}=workerSetup();
+        // A responding bridge is authoritative even if the CLI has no local profile.
+        // Before creating an owner receipt, diagnose a disconnected unconfigured home.
+        if(!configured&&!(await socketListening(socket)))await request('/status');
+        if(configured||body.inputs.length||routing||revisesGiven||followsGiven)localWorkers=workersFile;
+      }
+      if(localWorkers) {
+        const policy=loadOwnerWorkers(localWorkers);
         // A new explicit worker name may differ in capitals, as on the server; follow-ups and revisions keep exact names.
         const freshExplicit=worker!==null&&worker!==undefined&&!routing&&!revisesGiven&&!followsGiven;
         const targets=routing?.allowed_workers??[(freshExplicit?submitFreshExplicitTarget(policy,worker):submitTarget(policy,worker??undefined))??'dot'],inputs=body.inputs;
