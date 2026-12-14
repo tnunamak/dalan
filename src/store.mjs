@@ -551,7 +551,7 @@ export class Store {
         CREATE TABLE IF NOT EXISTS bridge_state (key TEXT PRIMARY KEY,value TEXT NOT NULL) WITHOUT ROWID;
         CREATE INDEX IF NOT EXISTS notifications_due ON notifications(state,next_at);`);
       this.migrate();
-      this.deadlines=new DispatchDeadlines(this.db);
+      this.deadlines=new DispatchDeadlines(this.db,{observeSettlements:options.observeDispatchDeadlineSettlements===true});
       this.ensureReadIndexes();
       this.pullQueue=new PullQueue(this);
       this.initializeLeaseClock();
@@ -5772,6 +5772,7 @@ export class Store {
     this.deadlines.sweep(this.stamp(),{pickupClosure:row=>this.pickupDeadlineClosure(row,eligible),
       claimStillActive:row=>this.deadlineClaimActive(row),allLanesStarted:worker=>this.allDeadlineLanesStarted(worker)});
   }); }
+  dispatchDeadlineSettlementEvidence() { return this.deadlines.settlementEvidence(); }
   dispatchObligations() {
     // Keep the old status key; project the new open deadlines rather than the old per-worker row.
     return this.db.prepare(`SELECT wake_id id,request_id,worker,opened_at,bound_ms,paused_ms,paused_since,

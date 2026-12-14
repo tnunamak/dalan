@@ -109,3 +109,97 @@ test('a claim made before start deadlines existed holds its lane, and status lea
   store.deadlineEligibleJobs=()=>[];
   assert.deepEqual(store.dispatchObligations(),[]);
 }));
+
+const settlementKey='dispatch_deadline_local_observation:v1';
+const deadlineFixture=(t,{enabled=true}={})=>{
+  let time=Date.parse(at);
+  const store=new Store(':memory:',{now:()=>time,observeDispatchDeadlineSettlements:enabled});
+  t.after(()=>store.db.close());
+  const advance=ms=>{time+=ms;};
+  const add=(id,{started=false}={})=>{
+    store.db.prepare(`INSERT INTO pickup_deadlines(request_id,worker,wake_id,capacity_state,opened_at,bound_ms)
+      VALUES(?, 'dot', 'fixture-wake', 'known', ?, 1000)`).run(id,store.stamp());
+    store.db.prepare(`INSERT INTO start_deadlines(claim_id,request_id,worker,opened_at,bound_ms,observable,started_at)
+      VALUES(?, ?, 'dot', ?, 1000, 1, ?)`).run('fixture-claim-'+id,id,store.stamp(),started?store.stamp():null);
+  };
+  let close=false;
+  store.pickupDeadlineClosure=()=>close?'not_eligible':null;
+  store.deadlineClaimActive=()=>!close;
+  store.allDeadlineLanesStarted=()=>false;
+  return {store,advance,add,close:()=>{close=true;}};
+};
+
+test('local dispatch observation does not count a heartbeat, lapse or empty reread as closed work',t=>{
+  const {store,advance,add,close}=deadlineFixture(t);
+  const observation=()=>store.dispatchDeadlineSettlementEvidence();
+  assert.deepEqual(observation(),{status:'not_observed'});
+  store.sweepDispatchDeadlines();
+  assert.equal(observation().pickup_pending,false);
+  assert.equal(observation().start_pending,false);
+  assert.equal(observation().closure_sequence,0);
+  const empty=observation();
+  advance(100);
+  store.sweepDispatchDeadlines();
+  assert.deepEqual(observation(),empty);
+  add('a');
+  advance(1100);
+  store.sweepDispatchDeadlines();
+  const lapsed=observation();
+  assert.equal(lapsed.qualification,'not_qualified');
+  assert.equal(lapsed.pickup_pending,true);
+  assert.equal(lapsed.start_pending,true);
+  assert.equal(lapsed.closure_sequence,0);
+  assert.equal(store.deadlines.lapsedJobs('dot').length,2);
+  advance(1100);
+  store.sweepDispatchDeadlines();
+  assert.deepEqual(observation(),lapsed);
+  close();
+  store.sweepDispatchDeadlines();
+  const closed=observation();
+  assert.equal(closed.closure_sequence,1);
+  assert.deepEqual(closed.last_closure,{at:store.stamp(),pickup_closed:1,start_closed:1});
+  assert.equal(closed.pickup_pending,false);
+  assert.equal(closed.start_pending,false);
+  assert.deepEqual(store.deadlines.lapsedJobs('dot'),[]);
+  advance(1200);
+  store.sweepDispatchDeadlines();
+  assert.deepEqual(observation(),closed);
+});
+
+test('real Store dispatch close and observation roll back together and have no uncommitted readback',t=>{
+  const {store,add,close}=deadlineFixture(t);
+  add('rolled');
+  store.sweepDispatchDeadlines();
+  const before=store.dispatchDeadlineSettlementEvidence();
+  close();
+  const aborted=new Error('fixture rollback');
+  assert.throws(()=>store.inTransaction(()=>{
+    store.sweepDispatchDeadlines();
+    assert.deepEqual(store.dispatchDeadlineSettlementEvidence(),{status:'unverified_transaction'});
+    assert.ok(store.db.prepare("SELECT closed_at FROM pickup_deadlines WHERE request_id='rolled'").get().closed_at);
+    throw aborted;
+  }),error=>error===aborted);
+  assert.equal(store.db.prepare("SELECT closed_at FROM pickup_deadlines WHERE request_id='rolled'").get().closed_at,null);
+  assert.deepEqual(store.dispatchDeadlineSettlementEvidence(),before);
+  store.sweepDispatchDeadlines();
+  assert.equal(store.dispatchDeadlineSettlementEvidence().closure_sequence,1);
+});
+
+test('dispatch evidence is opt-in, ignores a closed start already satisfied, and keeps unreadable evidence unknown',t=>{
+  const off=deadlineFixture(t,{enabled:false});
+  off.add('legacy');
+  off.close();
+  off.store.sweepDispatchDeadlines();
+  assert.equal(off.store.db.prepare("SELECT closed_reason FROM pickup_deadlines WHERE request_id='legacy'").get().closed_reason,'not_eligible');
+  assert.deepEqual(off.store.dispatchDeadlineSettlementEvidence(),{status:'disabled'});
+  assert.equal(off.store.db.prepare('SELECT 1 FROM bridge_state WHERE key=?').get(settlementKey),undefined);
+  const on=deadlineFixture(t);
+  on.add('begun',{started:true});
+  on.close();
+  on.store.sweepDispatchDeadlines();
+  assert.deepEqual(on.store.dispatchDeadlineSettlementEvidence().last_closure,
+    {at:on.store.stamp(),pickup_closed:1,start_closed:0});
+  on.store.db.prepare('UPDATE bridge_state SET value=? WHERE key=?').run('{malformed',settlementKey);
+  on.store.sweepDispatchDeadlines();
+  assert.deepEqual(on.store.dispatchDeadlineSettlementEvidence(),{status:'unverified'});
+});
