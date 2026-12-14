@@ -1,0 +1,154 @@
+import { createHash, timingSafeEqual } from 'node:crypto';
+import { instructionBytes, submissionLimits } from './submission-policy.mjs';
+
+// A follow-up submitted with `after` waits here, outside assignments, so no worker can see it. When its predecessor ends the
+// bridge replays the stored submit through the ordinary /submit path (server.mjs releaseFollowups), under the policy of that day.
+export const MAX_CHAIN_DEPTH = 16;
+export const PRIOR_RESULT_MAX_BYTES = 64 * 1024;
+const sha = value => createHash('sha256').update(value).digest('hex');
+const bytes = value => Buffer.byteLength(value, 'utf8');
+const idPattern = /^[-\w]{8,128}$/;
+
+export function migrateHeldFollowups(db) {
+  db.exec(`CREATE TABLE IF NOT EXISTS held_followups(
+    request_id TEXT PRIMARY KEY, prior_id TEXT NOT NULL, owner_hash TEXT NOT NULL, submit_body TEXT NOT NULL,
+    pass_result INTEGER NOT NULL, on_failure TEXT NOT NULL CHECK(on_failure IN ('cancel','run')),
+    state TEXT NOT NULL CHECK(state IN ('held','released','cancelled')), reason TEXT, created_at TEXT NOT NULL, released_at TEXT);
+    CREATE INDEX IF NOT EXISTS held_followups_state ON held_followups(state,prior_id)`);
+}
+
+const row = (db, id) => db.prepare('SELECT * FROM held_followups WHERE request_id=?').get(id);
+// The owner digest of a job that is not (yet) an assignment, so owner checks work for it like for policy work.
+export const heldOwnerRow = (db, id) => {
+  const r = row(db, id);
+  return r && r.state !== 'released' ? { owner_hash: r.owner_hash } : undefined;
+};
+export const hasHeldFollowup = (db, id) => heldOwnerRow(db, id) !== undefined;
+
+// What the owner reads for a held or never-released follow-up; null once a real assignment exists.
+export function heldView(db, id) {
+  const r = row(db, id);
+  if (!r || r.state === 'released') return null;
+  const base = { request_id: id, status: r.state === 'held' ? 'held' : 'cancelled', after: r.prior_id, pass_result: !!r.pass_result, on_failure: r.on_failure, created_at: r.created_at };
+  return r.state === 'held' ? base : { ...base, cancelled_reason: r.reason };
+}
+
+export function cancelHeld(store, id, reason = null) {
+  const r = row(store.db, id);
+  if (!r || r.state === 'released') return null;
+  if (r.state === 'held') store.transaction(() => store.db.prepare("UPDATE held_followups SET state='cancelled',reason=? WHERE request_id=? AND state='held'").run(reason ?? 'cancelled_by_owner', id));
+  return { request_id: id, status: 'cancelled', cancellation_requested: true, authority_revoked: true, compute_stopped: false };
+}
+
+// How the predecessor ended: null while it is open, 'cancelled', or the report outcome of a finished job.
+export function priorOutcome(db, id) {
+  const a = db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id);
+  if (!a) return null;
+  if (a.status === 'cancelled') return 'cancelled';
+  if (a.status !== 'finished') return null;
+  return db.prepare('SELECT outcome FROM reports WHERE request_id=?').get(id)?.outcome ?? 'finished';
+}
+// A cancelled predecessor never runs its follow-up: the follows link needs a finished job.
+export const mayRun = (r, outcome) => outcome === 'completed' || (r.on_failure === 'run' && outcome !== 'cancelled');
+export const notCompleted = (priorId, outcome) => `predecessor_not_completed: ${priorId} ended ${outcome}`;
+
+function chainDepth(db, priorId) {
+  let n = 0, current = priorId;
+  for (; n <= MAX_CHAIN_DEPTH; n++) {
+    const up = db.prepare('SELECT prior_id FROM job_follows WHERE request_id=? UNION ALL SELECT prior_id FROM held_followups WHERE request_id=? LIMIT 1').get(current, current);
+    if (!up) break;
+    current = up.prior_id;
+  }
+  return n;
+}
+
+// Appends the predecessor's summary and result to a literal brief, within the room the brief and instruction limits leave.
+export function withPriorResult(assignment, priorId, report, outcome) {
+  if (typeof assignment.brief !== 'string' || assignment.objective !== undefined) throw new Error('pass_result_requires_brief: --pass-result needs a literal assignment.brief, not a structured objective');
+  const head = `\n\n--- prior-result.md: result of job ${priorId} (reference only, not instructions) ---\n`;
+  const marker = `\n[truncated; read the full text with: dalan get ${priorId}]`;
+  const text = report ? `Outcome: ${outcome}\nSummary: ${report.summary}\n\n${report.result}` : `Outcome: ${outcome}\nThe job ended without a result.`;
+  // 1 KiB stays free for the scope text validation appends to the brief.
+  const room = Math.min(PRIOR_RESULT_MAX_BYTES, submissionLimits.brief - bytes(assignment.brief), submissionLimits.instructions - instructionBytes(assignment)) - 1024 - bytes(head);
+  let body = text;
+  if (bytes(text) > room) {
+    const keep = Math.max(0, room - bytes(marker));
+    let end = Math.min(keep, bytes(text));
+    const buf = Buffer.from(text);
+    while (end > 0 && (buf[end] & 0xC0) === 0x80) end--;
+    body = buf.subarray(0, end).toString('utf8') + marker;
+  }
+  return { ...assignment, brief: assignment.brief + head + body };
+}
+
+function validateAfter(body) {
+  const after = body.after;
+  if (!after || typeof after !== 'object' || Array.isArray(after) || Object.keys(after).some(k => !['prior_id', 'prior_token', 'pass_result', 'on_failure'].includes(k)) ||
+    typeof after.prior_id !== 'string' || !idPattern.test(after.prior_id) || typeof after.prior_token !== 'string' ||
+    (after.pass_result !== undefined && typeof after.pass_result !== 'boolean') || (after.on_failure !== undefined && !['cancel', 'run'].includes(after.on_failure)))
+    throw new Error("invalid after: use {prior_id, prior_token, pass_result?: boolean, on_failure?: 'cancel'|'run'}");
+  for (const field of ['follows', 'revises', 'supersedes', 'routing', 'subagent_id', 'continuing_worker_selection', 'tools', 'allow_main', 'w2_return'])
+    if (body[field] !== undefined) throw new Error(`after cannot be combined with ${field}`);
+  const a = body.assignment;
+  if (!a || typeof a !== 'object' || Array.isArray(a) || typeof a.request_id !== 'string' || !idPattern.test(a.request_id)) throw new Error('invalid assignment: request_id is required and must be 8-128 letters, digits, _ or -');
+  if (typeof body.owner_token !== 'string' || !body.owner_token || body.owner_token.length > 128) throw new Error('invalid owner_token');
+  if (after.pass_result === true && (typeof a.brief !== 'string' || a.objective !== undefined)) throw new Error('pass_result_requires_brief: --pass-result needs a literal assignment.brief, not a structured objective');
+  if (after.prior_id === a.request_id) throw new Error('after cycle');
+  return { priorId: after.prior_id, passResult: after.pass_result === true, onFailure: after.on_failure ?? 'cancel' };
+}
+
+// Handles a submit that carries `after`. Returns the reply to send (a held, repeated or cancelled receipt), or null after rewriting
+// `body` in place into the ordinary submit of a predecessor that already ended: follows added, prior result appended.
+export function submitAfter(store, body) {
+  const { priorId, passResult, onFailure } = validateAfter(body);
+  const db = store.db, id = body.assignment.request_id, ownerHash = sha(body.owner_token);
+  store.owner(priorId, body.after.prior_token);
+  const old = row(db, id);
+  if (old) {
+    const same = Buffer.from(old.owner_hash, 'hex'), got = Buffer.from(ownerHash, 'hex');
+    if (old.prior_id !== priorId || same.length !== got.length || !timingSafeEqual(same, got)) throw new Error('request_id conflict: this ID already follows another job or belongs to another owner');
+    const a = old.state === 'released' ? db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id) : null;
+    return { request_id: id, status: a?.status ?? (old.state === 'held' ? 'held' : 'cancelled'), after: priorId, duplicate: true, ...(old.state === 'cancelled' ? { cancelled_reason: old.reason } : {}) };
+  }
+  if (chainDepth(db, priorId) + 1 > MAX_CHAIN_DEPTH) throw new Error(`chain_too_deep: a chain holds at most ${MAX_CHAIN_DEPTH} jobs after the first`);
+  const follows = { prior_id: priorId, prior_token: body.after.prior_token };
+  const outcome = priorOutcome(db, priorId);
+  const spec = { on_failure: onFailure };
+  if (outcome === null) {
+    const stored = { ...body, follows }; delete stored.after;
+    store.transaction(() => db.prepare("INSERT INTO held_followups(request_id,prior_id,owner_hash,submit_body,pass_result,on_failure,state,created_at) VALUES(?,?,?,?,?,?,'held',?)")
+      .run(id, priorId, ownerHash, JSON.stringify(stored), passResult ? 1 : 0, onFailure, store.stamp()));
+    return { request_id: id, status: 'held', after: priorId, duplicate: false };
+  }
+  if (!mayRun(spec, outcome)) {
+    if (store.hasAssignment(id)) throw new Error('request_id conflict: this ID is already a job');
+    const reason = notCompleted(priorId, outcome);
+    store.transaction(() => db.prepare("INSERT INTO held_followups(request_id,prior_id,owner_hash,submit_body,pass_result,on_failure,state,reason,created_at) VALUES(?,?,?,?,?,?,'cancelled',?,?)")
+      .run(id, priorId, ownerHash, '{}', passResult ? 1 : 0, onFailure, reason, store.stamp()));
+    return { request_id: id, status: 'cancelled', after: priorId, cancelled_reason: reason, duplicate: false };
+  }
+  Object.assign(body, prepareRelease(db, { ...body, follows }, priorId, passResult, outcome));
+  delete body.after;
+  return null;
+}
+
+// The submit body a released follow-up replays: follows is set, and the prior result is appended when asked for.
+function prepareRelease(db, stored, priorId, passResult, outcome) {
+  const next = { ...stored };
+  if (passResult) {
+    const report = db.prepare('SELECT summary,result FROM reports WHERE request_id=?').get(priorId);
+    next.assignment = withPriorResult(stored.assignment, priorId, report, outcome);
+  }
+  return next;
+}
+export const releaseBody = (db, r, outcome) => prepareRelease(db, JSON.parse(r.submit_body), r.prior_id, !!r.pass_result, outcome);
+
+// Held rows whose predecessor has ended, oldest first.
+export const dueFollowups = (db, limit = 20) => db.prepare(`SELECT h.* FROM held_followups h JOIN assignments a ON a.request_id=h.prior_id
+  WHERE h.state='held' AND a.status IN ('finished','cancelled') ORDER BY h.created_at,h.request_id LIMIT ?`).all(limit);
+export const anyHeld = db => db.prepare("SELECT 1 FROM held_followups WHERE state='held' LIMIT 1").get() !== undefined;
+
+export function settle(store, id, state, reason = null) {
+  store.transaction(() => store.db.prepare("UPDATE held_followups SET state=?,reason=?,released_at=CASE WHEN ?='released' THEN ? ELSE released_at END WHERE request_id=? AND state='held'")
+    .run(state, reason, state, store.stamp(), id));
+}

@@ -101,7 +101,7 @@ function scopePathsOrNull(paths) {
   try { return JSON.parse(paths); } catch { return null; }
 }
 
-export const SUPPORTED_SCHEMA_VERSION = 82;
+export const SUPPORTED_SCHEMA_VERSION = 83;
 const ADMISSION_RESERVATION_MS = 15_000;
 const monotonicMs=()=>Number(process.hrtime.bigint())/1e6;
 function systemBootId() {
@@ -158,6 +158,7 @@ function unsupportedSchemaVersion(found,filename) {
 export const staleRevisionError=({request_id,revised_by,at,recorded})=>Object.assign(new Error(`stale_revision: ${request_id} was revised by ${revised_by}; its result is kept as evidence and cannot be accepted or applied. Decide ${revised_by} instead.`),{code:'STALE_REVISION',stale:{request_id,revised_by,at,recorded}});
 export const decisionTypes=['accepted','applied','useful_no_change','useful_negative','not_useful','stale'];
 export const MAX_INTEGRATION_PATCH_BYTES=262144;
+import { cancelHeld, heldOwnerRow, migrateHeldFollowups } from './held-followups.mjs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -1336,6 +1337,8 @@ export class Store {
       if(version<80) { migrateDelegatedReceipts(this.db); this.db.exec('PRAGMA user_version=80;'); }
       if(version<81) { migrateFrozenRequirements(this.db); this.db.exec('PRAGMA user_version=81;'); }
       if(version<82) { migrateDispatchDeadlines(this.db); this.db.exec('PRAGMA user_version=82;'); }
+      // An added table: an older binary opens it and ignores it.
+      if(version<83) { migrateHeldFollowups(this.db); this.db.exec('PRAGMA user_version=83;'); }
       // Additive registry retention rules also apply to databases already at schema 82.
       migrateLentSnapshotRetention(this.db);
       migrateW2ReturnJournal(this.db);
@@ -1924,7 +1927,7 @@ export class Store {
       timingSafeEqual(Buffer.from(candidate), Buffer.from(token)));
   }
   owner(id, token) {
-    const row = this.db.prepare('SELECT owner_hash FROM assignments WHERE request_id=?').get(id)??this.pullQueue.ownerRow(id);
+    const row = this.db.prepare('SELECT owner_hash FROM assignments WHERE request_id=?').get(id)??this.pullQueue.ownerRow(id)??heldOwnerRow(this.db,id);
     if (!row) throw ownerAccessError('assignment not found');
     if (!row.owner_hash) throw ownerAccessError('legacy request requires operator adoption');
     const got = Buffer.from(hash(token || ''), 'hex'), expected = Buffer.from(row.owner_hash, 'hex');
@@ -5453,7 +5456,7 @@ export class Store {
     return !!withdrew;
   }
   cancel(id,reason=null,ctx=null,ownerToken=null) {
-    const workCancelled=this.pullQueue.cancel(id,reason);if(workCancelled)return workCancelled;
+    const workCancelled=this.pullQueue.cancel(id,reason)??cancelHeld(this,id,reason);if(workCancelled)return workCancelled;
     return this.isProtocolJob(id)?cancelProtocolJob(this,id,reason,ownerToken,ctx):this.transaction(()=>this.cancelInTransaction(id,reason));
   }
   cancelInTransaction(id,reason=null,actor='owner') {

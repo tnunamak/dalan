@@ -126,7 +126,7 @@ test('the 81-to-82 Store migration retains queue rows and status includes a seco
   submit('job-preserve','dot');submit('job-muse','muse');
   store.db.exec('DROP TABLE pickup_deadlines; DROP TABLE start_deadlines; PRAGMA user_version=81;');
   store.db.close();store=make();t.after(()=>store.db.close());
-  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,82);
+  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,83);
   assert.equal(store.get('job-preserve').status,'queued');
   assert.equal(store.get('job-muse').status,'queued');
   const sub='muse-sub';
