@@ -1,6 +1,6 @@
 # Use Dalan from a local agent (`dalan mcp`)
 
-`dalan mcp` is a local MCP server on standard input and output. It lets an agent on the bridge computer (Claude Code, Codex, [Gemini CLI](clients/gemini-cli.md)) hand off a job and read the result as tool calls, without shell commands. It is not the worker endpoint: workers and ChatGPT connect to the bridge over HTTP as described in [connect any worker](worker-clients.md).
+`dalan mcp` is a local MCP server on standard input and output. It lets an agent on the bridge computer ([Claude Code](clients/claude-code.md), [Codex CLI](clients/codex-cli.md), [Cursor](clients/cursor.md), [Claude Desktop](clients/claude-desktop.md), [Gemini CLI](clients/gemini-cli.md), [VS Code Copilot](clients/vscode-copilot.md), [Zed](clients/zed.md), [Windsurf](clients/windsurf.md), [OpenCode](clients/opencode.md)) hand off a job and read the result as tool calls, without shell commands. It is not the worker endpoint: workers and ChatGPT connect to the bridge over HTTP as described in [connect any worker](worker-clients.md).
 
 ## Tools
 
@@ -12,10 +12,14 @@
 | `dalan_jobs` | Find jobs you asked for in earlier sessions using the same private bridge home. Returns a redacted preview, ID, state, worker and creation time. Optional `limit` (default 15, maximum 50) and `filter`. CLI: `dalan recent-jobs [--limit N] [--filter TEXT] [--json]`. | yes |
 | `dalan_cancel` | Cancels a queued job, or asks the worker on a claimed job to stop, like `dalan cancel`. Find the request ID with `dalan_jobs` if needed. Optional `reason`. | no |
 | `dalan_accept` | Records your verdict on a finished job, like `dalan accept` or `dalan reject`. Pass `request_id` and `verdict` (`accept` or `reject`); optional `note`. | no |
+| `dalan_note` | Append an owner note to a job you submitted. Pass `request_id` and `text` (at most 4096 UTF-8 bytes). Equivalent to `dalan note`; it does not answer a question. | no |
+| `dalan_tell` | Queue a worker-inbox message, like `dalan tell`. Pass `text` and optionally `worker` or `request_id` (the CLI's `--work` option). A repeated call can send another message. | no |
+| `dalan_untell` | Withdraw an unacknowledged message, like `dalan untell`. Pass the `message_id` from `dalan_tell`, optionally with `worker`. It does not cancel a job. | no |
 | `dalan_wait` | Waits for a finished report, question, blocker, cancellation, worker break or timeout. `timeout_seconds` defaults to 120 and is capped at 300. A timeout returns `status: timeout`; call again to keep waiting. | yes |
 | `dalan_result` | Returns the job state and, once finished, the report. Secrets are redacted. Output over 32 KiB is cut at 32 KiB and ends with a note on how to read the rest. | yes |
 | `dalan_questions` | Lists identified questions for a job. Pass `id` (the request_id). Human-only questions require operator action. | yes |
 | `dalan_answer` | Answers a question through the answer journal. Pass `id`, `question_id` and `text`. Exact retries reuse the saved attempt; different text is refused. Cannot answer human-only questions with owner authority alone. | no |
+| `dalan_note` | Adds context to a job you submitted in this bridge home. Pass `request_id` and `text`; the bridge uses the saved owner receipt. A note does not answer a question. If a reply is uncertain, read the job’s notes before trying another write. | no |
 | `dalan_status` | Returns `dalan status --json`. | yes |
 
 Recent jobs searches the 80 latest private local receipts; jobs without a receipt are not listed. The bridge verifies each receipt and never returns an unowned job, a full brief, or a receipt capability. Reading a list does not authorize or perform cancellation.
@@ -27,6 +31,8 @@ On the CLI, use `dalan submit --follows REQUEST_ID` for the same link. It cannot
 ## Continuing work
 
 Use `dalan_work_offer` to get durable work IDs, `dalan_work_recover` to reconnect, and `dalan_work_artifact` to read a sealed artifact. Use `dalan_work_follow` or `dalan_work_correct` for the next job on that handle, and `dalan_work_questions` and `dalan_work_answer` for clarifications. `dalan_work_withdraw` withdraws only work that has not been accepted.
+
+Note and message text cannot start with a dash, as with the CLI. If a tell call loses its reply, check before sending it again; tell is not idempotent.
 
 ## Delegate with MCP Tasks
 
@@ -47,6 +53,20 @@ Answers starting with a dash are refused; ask the person to rephrase so the answ
 ## Access
 
 The server has the access of the user who starts it: it reaches the bridge through the local admin socket, as the CLI does. It opens no network port and has no separate credential. Do not run it for someone you would not give `dalan` to. For a service made by `dalan service install`, `dalan mcp` finds the remembered service home, so you set nothing. For a `dalan try` bridge or a bridge you started by hand, set `DALAN_HOME` in this MCP server's environment to the exact home of the running bridge, using the Home line that the running trial printed. A local `dalan try` prints `$HOME/.local/share/dalan-trial`; a public trial prints its own home. A trial home is not the CLI's normal default, and `dalan mcp` does not stop to ask which home you meant.
+
+## Other clients
+
+Each client below has a profile in one table, so setup and the wire behavior match what that client supports. `dalan setup --client NAME` prints the entry for its settings file, and `--write` merges it without touching your other servers (not for Codex CLI, which uses TOML). `dalan mcp --client NAME` is what that entry runs. The [client matrix](clients/README.md) compares them.
+
+| Client | `NAME` | Quickstart |
+|---|---|---|
+| Claude Desktop | `claude-desktop` | [Claude Desktop](clients/claude-desktop.md) |
+| Cursor | `cursor` | [Cursor](clients/cursor.md) |
+| Gemini CLI | `gemini-cli` | [Gemini CLI](clients/gemini-cli.md) |
+| VS Code with GitHub Copilot | `vscode-copilot` | [VS Code Copilot](clients/vscode-copilot.md) |
+| Zed | `zed` | [Zed](clients/zed.md) |
+| Windsurf | `windsurf` | [Windsurf](clients/windsurf.md) |
+| OpenCode | `opencode` | [OpenCode](clients/opencode.md) |
 
 ## Claude Code
 
@@ -78,23 +98,9 @@ dalan connect approve CODE --worker W --replace
 
 `--replace` ends the old connection for worker `W`. The new connection receives every queued and future job for `W`, including briefs you approved before the switch. Use it only for a code you started yourself.
 
-## Codex
+## Codex CLI
 
-Add this to `~/.codex/config.toml`:
-
-```toml
-[mcp_servers.dalan]
-command = "/path/to/dalan"
-args = ["mcp"]
-tool_timeout_sec = 340
-env = { DALAN_HOME = "/absolute/path/to/the-running-bridge-home" }
-```
-
-Omit the `env` line for a service made by `dalan service install`.
-
-Replace `/path/to/dalan` with the output of `command -v dalan`, or with `node /path/to/dalan/bin/dalan.mjs` split into `command = "node"` and `args = ["/path/to/dalan/bin/dalan.mjs", "mcp"]`.
-
-Use an absolute home path in the TOML; do not leave `$HOME` or `~` in it. Start a new client session and ask it to call `dalan_status`. Check that the returned status belongs to your running bridge before submitting a job. If the call cannot connect, verify the configured home and run `dalan status --json` in a shell that selects the same home. For a complete submit-and-result example, follow [Send one small job and read the result](codex-to-muse.md#4-send-one-small-job-and-read-the-result), using your connected worker's name.
+Run `dalan setup --client codex-cli` to print a local stdio snippet. It does not change your configuration. See the [Codex CLI quickstart](clients/codex-cli.md) for non-overwriting setup, plain-tool delegation and capability limits.
 
 ### Background delegation in Codex
 

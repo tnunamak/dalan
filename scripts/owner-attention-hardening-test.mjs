@@ -70,3 +70,71 @@ test('a send cut off before its result was written shows as unresolved and is no
   assert.equal(status.state,'unresolved');
   assert.equal(status.reason,'send_unconfirmed');
 });
+
+const liveRoute='fixture-current-route';
+const counterStamp=()=>{let n=0;return ()=>new Date(Date.UTC(2026,11,1,0,0,n++)).toISOString();};
+
+test('recovery guidance distinguishes all five attention states without reading a remote channel',async t=>{
+  const fixtures={...notice(t),stamp:counterStamp()};
+  let calls=0;
+  let answer;
+  const send=async()=>{calls++;return answer;};
+  const current=ownerAttention({...fixtures,threadId:liveRoute,send});
+  const off=ownerAttention({...fixtures,threadId:liveRoute,available:()=>false,send});
+  assert.deepEqual(ownerAttention({...fixtures,threadId:null,send}).status().recovery,
+    {state:'no_route',next_step:'read_queue'});
+  assert.deepEqual(off.status().recovery,{state:'inactive_route',next_step:'read_queue'});
+  assert.deepEqual(current.status().recovery,{state:'unknown',next_step:'read_queue'});
+  assert.equal(calls,0);
+  answer={state:'queued'};
+  assert.equal(await current.alert('Notice','synthetic','queued'),true);
+  assert.deepEqual(current.status().recovery,{state:'reader_unverified',next_step:'read_queue'});
+  answer={state:'refused'};
+  assert.equal(await current.alert('Notice','synthetic','refused'),false);
+  assert.deepEqual(current.status().recovery,{state:'definite_non_send',next_step:'read_queue'});
+  answer={};
+  assert.equal(await current.alert('Notice','synthetic','unconfirmed'),false);
+  answer={state:'written'};
+  assert.equal(await current.alert('Notice','synthetic','written-after-uncertainty'),true);
+  assert.equal(calls,4);
+  assert.deepEqual(current.status().recovery,
+    {state:'ambiguous_send',next_step:'reconcile_send',reference:'unconfirmed'});
+  assert.deepEqual(current.status().items[1],{
+    condition:'unconfirmed',state:'unresolved',at:'2026-12-01T00:00:05.000Z',reason:'send_unconfirmed',
+  });
+  assert.equal(calls,4,'status did not make an additional send');
+});
+
+test('older, historically unbound and unavailable receipts cannot advise reconciliation or current acknowledgment',async t=>{
+  const fixture={...notice(t),stamp:counterStamp()};
+  const old=ownerAttention({...fixture,threadId:'fixture-older-route',send:async()=>({written:true})});
+  await old.alert('Notice','synthetic','older-accepted');
+  assert.deepEqual(attentionStatus(fixture.db,liveRoute).recovery,{state:'unknown',next_step:'read_queue'});
+  const logged={condition:'older-unbound',state:'logged',at:'2026-12-01T00:01:00.000Z',reason:null};
+  const insert=fixture.db.prepare('INSERT INTO bridge_state(key,value) VALUES(?,?)');
+  insert.run('attention:receipt:'+createHash('sha256').update(logged.condition).digest('hex'),JSON.stringify(logged));
+  const before=fixture.db.prepare('SELECT key,value FROM bridge_state ORDER BY key').all();
+  fixture.db.exec('PRAGMA query_only=ON');
+  const fail=()=>assert.fail('status must not contact transport, enqueue, or log');
+  const current=ownerAttention({...fixture,threadId:liveRoute,log:fail,send:fail,ledger:{send:fail}});
+  const status=current.status();
+  assert.deepEqual(status.recovery,{state:'unknown',next_step:'read_queue'});
+  assert.deepEqual(status.items[0],logged,'legacy receipt shape and fields are unchanged');
+  assert.deepEqual(fixture.db.prepare('SELECT key,value FROM bridge_state ORDER BY key').all(),before);
+  assert.deepEqual(attentionStatus(undefined,liveRoute).recovery,{state:'unknown',next_step:'read_queue'});
+});
+
+test('a pending receipt on the current route exposes only an already-visible local reference',async t=>{
+  const fixture={...notice(t),stamp:counterStamp()};
+  let settle;
+  const owner=ownerAttention({...fixture,threadId:liveRoute,send:()=>new Promise(resolve=>{settle=resolve;})});
+  const pending=owner.alert('Notice','synthetic','local:pending-session');
+  const status=owner.status();
+  assert.deepEqual(status.recovery,{state:'ambiguous_send',next_step:'reconcile_send',reference:'local:pending-session'});
+  assert.equal(status.items[0].condition,status.recovery.reference);
+  assert.equal(Object.hasOwn(status.items[0],'route_binding'),false);
+  assert.equal(JSON.stringify(status).includes(liveRoute),false);
+  settle({state:'written'});
+  await pending;
+  assert.deepEqual(owner.status().recovery,{state:'reader_unverified',next_step:'read_queue'});
+});
