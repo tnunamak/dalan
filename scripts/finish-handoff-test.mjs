@@ -732,11 +732,13 @@ try {
     assert.equal(two.queue_empty, true);
     // Short idle lease: an untouched handoff returns to the queue; a touched one stays claimed.
     const s = await start('idle-short', { finish_handoff: { wait_ms: WAIT_MS, idle_lease_ms: 2000 } }, { max_claimed_outer_assignments: 3 });
+    // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order, so the
+    // second held job is claimed before the two handoff rows are queued (it used to be claimed after them).
     const f = await s.claimNew('req_short_first');
+    const f2 = await s.claimNew('req_short_second');
     for (const id of ['req_short_stranded', 'req_short_started']) await s.submit(id);
     const h1 = await s.finish(f);
     assert.equal(h1.next_job.request_id, 'req_short_stranded');
-    const f2 = await s.claimNew('req_short_second');
     const h2 = await s.finish(f2);
     assert.equal(h2.next_job.request_id, 'req_short_started');
     const idleRemaining = leaseLeft(h2.next_job);
@@ -754,14 +756,18 @@ try {
   // never started (62 of 117 handed claims were repeats). The worker still claims such a row from its own list.
   {
     const b = await start('lapsed', { finish_handoff: { wait_ms: WAIT_MS, idle_lease_ms: 2000 } }, { max_claimed_outer_assignments: 4 });
+    // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order, and the lapsed
+    // row stays queued ahead of any later job, so every held job is claimed before the lapsed row is first queued.
     const f1 = await b.claimNew('req_lapse_first');
+    const f2 = await b.claimNew('req_lapse_second');
+    const f3 = await b.claimNew('req_lapse_third');
+    const f4 = await b.claimNew('req_lapse_fourth');
     await b.submit('req_lapse_a');
     const lapsed=(await b.finish(f1)).next_job;
     assert.equal(lapsed.request_id, 'req_lapse_a');
     await b.awaitRequeue(lapsed);
     assert.equal((await b.ok('get', { request_id: 'req_lapse_a' })).status, 'queued', 'the untouched handoff lapsed');
     // Only the lapsed row is queued: nothing is handed, the finish does not wait, and the old hint lists the row.
-    const f2 = await b.claimNew('req_lapse_second');
     const started = Date.now();
     const bare = await b.finish(f2);
     assert.ok(Date.now() - started < 1000, 'no wait when only a lapsed row is queued');
@@ -769,7 +775,6 @@ try {
     assert.equal(bare.next_queued?.[0]?.request_id, 'req_lapse_a', JSON.stringify(bare));
     // A fresh row behind it is handed; the lapsed one is skipped.
     await b.submit('req_lapse_fresh');
-    const f3 = await b.claimNew('req_lapse_third');
     assert.equal((await b.finish(f3)).next_job?.request_id, 'req_lapse_fresh');
     // The worker claims the lapsed row itself, works on it, and its short lease runs out: that abandon says it was worked, so a finish may hand it again.
     const own = await b.ok('claim', { request_id: 'req_lapse_a', claimant: 'fixture-worker', lease_ms: 2000 });
@@ -777,7 +782,6 @@ try {
     await b.ok('progress', { request_id: 'req_lapse_a', claim_id: own.claim_id, note: 'started' });
     await b.awaitRequeue(own);
     assert.equal((await b.ok('get', { request_id: 'req_lapse_a' })).status, 'queued', 'the worked claim lapsed too');
-    const f4 = await b.claimNew('req_lapse_fourth');
     const r4 = await b.finish(f4);
     assert.equal(r4.next_job?.request_id, 'req_lapse_a', `only the latest abandon counts: ${JSON.stringify(r4).slice(0, 300)}`);
     pass('a handoff that lapsed untouched is not pushed again; a fresh row is handed instead; the worker can still claim it; a later abandon of a worked claim clears it');
@@ -1057,7 +1061,8 @@ try {
     const replay=await b.finish(first);
     assert.equal(replay.receipt_id,done.receipt_id);
     assert.deepEqual(replay.handoff_replays?.map(job=>job.claim_id),[existing.claim_id]);
-    assert.deepEqual(await b.queuedIds(),['req_replay_expired','req_replay_fresh']);
+    // v3 W1.1 (target-architecture-v3.md line 104): the expired job's requeue takes a new tail sequence, behind the fresh job.
+    assert.deepEqual(await b.queuedIds(),['req_replay_fresh','req_replay_expired']);
     pass('batch finish replay recovers only a live handoff and leaves expired and fresh work queued');
   }
 
@@ -1065,14 +1070,15 @@ try {
   // the pick must reach the fresh row behind it, not stop at a one-row window that the lapsed filter empties.
   {
     const b = await start('hint-lapsed', { finish_handoff: { wait_ms: WAIT_MS, idle_lease_ms: 2000 } }, { max_claimed_outer_assignments: 4, worker_claim_hint: { dot: 1 } });
+    // v3 W1.1 (target-architecture-v3.md line 104): the lapsed row stays queued ahead of later jobs, so the second held job is claimed first.
     const f1 = await b.claimNew('req_hl_first');
+    const f2 = await b.claimNew('req_hl_second');
     await b.submit('req_hl_a');
     const lapsed=(await b.finish(f1)).next_job;
     assert.equal(lapsed.request_id, 'req_hl_a');
     await b.awaitRequeue(lapsed);
     assert.equal((await b.ok('get', { request_id: 'req_hl_a' })).status, 'queued', 'the untouched handoff lapsed');
     await b.submit('req_hl_fresh');
-    const f2 = await b.claimNew('req_hl_second');
     assert.equal((await b.finish(f2)).next_job?.request_id, 'req_hl_fresh', 'the fresh row behind the lapsed one is handed, hint or not');
     pass('claim hint + finish handoff: the handoff pick ignores the hint and reaches the fresh row behind a lapsed one');
   }

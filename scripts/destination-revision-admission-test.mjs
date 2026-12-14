@@ -476,9 +476,11 @@ test('successful admission clears a destination block and requeued work regains 
   assert.equal(f.store.get(older).destination_changed,undefined);
   f.store.abandon(older);
   const listed=f.store.listPending('alpha');
-  assert.deepEqual(listed.map(x=>x.request_id),[older,newer]);
+  // v3 W1.1 (target-architecture-v3.md line 104): a job requeued after a grant takes a new tail sequence, so it
+  // is served after the job that stayed queued.
+  assert.deepEqual(listed.map(x=>x.request_id),[newer,older]);
   assert.ok(listed.every(x=>x.blocked!==true));
-  assert.equal(f.store.nextQueued(1,null,'alpha').next_queued[0].request_id,older);
+  assert.equal(f.store.nextQueued(1,null,'alpha').next_queued[0].request_id,newer);
   assert.equal(f.store.laneState('subject','alpha').queued,2);
 });
 
@@ -497,6 +499,9 @@ test('pass-over accounting follows the capped runnable list',t=>{
   f.set(profile());for(const id of blocked)refusal(()=>claim(f,id),'destination_approval_required');
   const jobs=['req_pass_a','req_pass_b','req_pass_c','req_pass_d'];
   for(const id of jobs){submit(f,id);f.clock(1);}
+  // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order, so the job that
+  // is passed over is put in its own profile; the other three are then claimed in their own queue order.
+  f.store.db.prepare('UPDATE assignments SET required_capabilities=? WHERE request_id=?').run('["w1-fixture-other"]',jobs[0]);
   for(const id of jobs.slice(1)){f.store.recordListed(f.store.listPending('alpha'),6,'alpha');claim(f,id);f.clock(1);}
   assert.equal(f.store.get(jobs[0]).skipped_by_worker.passed_over,3);
   const row=f.store.db.prepare('SELECT passed_over,eligible_since FROM assignments WHERE request_id=?').get(blocked[0]);

@@ -84,6 +84,9 @@ test('admission and report parity over the bridge', async t => {
       assert.equal((await admin(`/get?id=${requestId}&peek=1`)).value.status,'queued');
     } finally {
       assert.equal((await admin('/break',{clear:true})).status,200);
+      // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order, so this
+      // fixture job must not stay queued ahead of the jobs the next test claims.
+      assert.equal((await admin('/cancel',{id:requestId,reason:'Fixture done'})).status,200);
     }
   });
 

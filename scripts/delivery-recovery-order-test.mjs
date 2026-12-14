@@ -25,7 +25,9 @@ try {
   await h.tool('finish',{request_id:f.id,claim_id:claim.claim_id,outcome:'completed',summary:'positive evidence',result:'done'});
   await h.waitFor(async()=>(await h.get(f.id)).delivery.some(n=>n.kind==='t3'&&n.state==='delivered'),'recorded positive ACK');
   const queued=h.fixture(),held=h.fixture();
-  for(const job of [queued,held])assert.equal((await h.admin('/submit',{delivery:'none',execution:'none',owner_token:job.owner,assignment:job.assignment})).status,200);
+  // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order, so the job to be
+  // held is submitted (and claimed) ahead of the one that must stay queued.
+  for(const job of [held,queued])assert.equal((await h.admin('/submit',{delivery:'none',execution:'none',owner_token:job.owner,assignment:job.assignment})).status,200);
   assert((await h.tool('claim',{request_id:held.id,claimant:'retained-holder'})).claim_id);
   const legacyWorkspace=join(h.home,'.tmp/dot-bridge');await mkdir(join(legacyWorkspace,'host-receipts'),{recursive:true});
   await writeFile(join(legacyWorkspace,'host-receipts','continuity'),'retained receipt');

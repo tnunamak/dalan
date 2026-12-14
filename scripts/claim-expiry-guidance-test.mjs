@@ -119,6 +119,9 @@ try {
     // A working worker sends notes between successfully recorded check groups.
     // A stopped attempt sends nothing. Once its idle deadline passes, polling
     // or a late report from that attempt must leave the replacement's lease alone.
+    // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; the handoff job
+    // above would requeue behind a new tail sequence and head the queue, so cancel it before this unrelated job.
+    configured.cancel(next);
     const local='local-checks';
     configured.submit({schema_version:1,request_id:local,brief:'Check in groups',inputs:[],
       expected_output:'Each check result',execution_scope:'read-only'},{mode:'none'},null,'owner');

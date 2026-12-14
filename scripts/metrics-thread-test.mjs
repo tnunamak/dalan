@@ -212,6 +212,9 @@ test('an old queued job and an expired claim stay visible despite later closure'
     limits: store.limits, workerNames: [], nowMs: cutoff });
   try {
     submit('older-queue-fixture');
+    // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order, so the job
+    // that must stay queued is put in its own profile; the two later jobs are then each at the head of theirs.
+    store.db.prepare('UPDATE assignments SET required_capabilities=? WHERE request_id=?').run('["w1-fixture-other"]', 'older-queue-fixture');
     now = cutoff - 4 * MIN;
     submit('old-lease-fixture');
     store.claim('old-lease-fixture', 'fixture-worker', 'local-principal', 6);
