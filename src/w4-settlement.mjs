@@ -477,6 +477,9 @@ export function createSettlement(store, options = {}) {
       if (after.state === 'open') return { settlement: 'unknown', reason: 'writer_unverified' };
       return { settlement: after.state, outcome: after.outcome, ended };
     },
+    // v3 W1.3 "One clock": the W1 allocator (src/allocator-holds.mjs) reads trusted time from this authority clock once the
+    // drain has armed it. null while unarmed (a Store used as a library), where W1 keeps its own high-water check.
+    authorityClock: () => (armed ? { read: clock.read, provedReached } : null),
     acknowledgeIncident: (id, by) => clock.acknowledge(id, by),
     attestClock: by => clock.attest(by),
     reconcileVersion: by => clock.reconcileVersion(by),

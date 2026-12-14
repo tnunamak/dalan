@@ -39,7 +39,18 @@ export const allocatorHoldMethods={
   },
   // Compare the wall clock with the persisted high-water and the same-boot monotonic relationship.
   // Pure read unless write is true and the clock is trusted (then the high-water advances).
+  // v3 W1.3 "One clock, one writer boundary": on a running bridge the W4 authority clock (src/w4-clock.mjs) is the one
+  // trusted time. Its unverified or draining states (a suspend, a new boot, a step behind its anchor) freeze W1 rights too,
+  // which the W1 high-water alone cannot see. The W1 high-water still advances and still refuses a step below it.
   assessClock({write=false}={}) {
+    const own=this.assessW1Clock({write});
+    const authority=this.settlement?.authorityClock?.();
+    if(!authority||!own.verified) return own;
+    const v=authority.read();
+    if(v.status==='verified') return own;
+    return {...own,verified:false,reason:`w4_${v.reason??v.status}`,authority:v.status};
+  },
+  assessW1Clock({write=false}={}) {
     const wall=this.wallClockNow(), mono=this.monotonicNow(), boot=this.leaseBootId??null;
     const hw=this.readHighWater();
     let reason=null;
@@ -70,6 +81,9 @@ export const allocatorHoldMethods={
 
   // ---- holds ----
   holdDeadlinePassed(hold) {
+    // Expiry is asserted only when the authority clock's lower bound reaches the hold's own cutoff (v3 W1.3).
+    const authority=this.settlement?.authorityClock?.();
+    if(authority) return authority.provedReached(hold.until_wall_ms);
     if(this.leaseBootId&&hold.boot_id===this.leaseBootId&&Number.isFinite(hold.until_monotonic_ms)) return this.monotonicNow()>=hold.until_monotonic_ms;
     return this.nowMs()>=hold.until_wall_ms;
   },

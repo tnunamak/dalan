@@ -104,3 +104,34 @@ test('same-boot wall time that falls behind the monotonic clock is unverified',t
   wall+=3_600_000;
   assert.equal(store.assessClock().verified,true);
 });
+
+// v3 W1.3 "One clock": on a running bridge the W4 authority clock decides trusted time for W1 holds and grants. A restart
+// on a new boot whose wall clock jumped past a hold's cutoff is ambiguity, not progress: the bridge's maintenance round
+// (server maintain: settlement drain, then expireAllocatorHolds) must not release the hold early or grant new work until
+// the W4 clock requalifies.
+test('after a restart on a new boot past a hold cutoff, maintenance keeps the hold and refuses grants until W4 requalifies',t=>{
+  const root=mkdtempSync(path.join(os.homedir(),'.tmp','dalan-w1-holds-'));
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  const file=path.join(root,'store.db'), settlement={intervalMs:0,maxDrainAgeMs:1_000_000,maxOldestDueAgeMs:1_000_000};
+  const c={wall:start,mono:1_000_000};
+  const open=boot=>new Store(file,{now:()=>c.wall,wallNow:()=>c.wall,elapsedNow:()=>c.mono,bootId:boot,settlement});
+  const maintain=s=>{s.settlement.drain();return s.expireAllocatorHolds();};
+  let store=open('boot-a');
+  assert.equal(store.settlement.drain().status,'verified');
+  for(const request_id of ['r1','r2']) store.submit({schema_version:1,request_id,brief:'Hold fixture.',inputs:[],expected_output:'Result',execution_scope:'read-only'},{mode:'none'},null,'owner');
+  const cap=store.db.prepare("SELECT execution FROM assignments WHERE request_id='r1'").get().execution??'none';
+  const h=hold(store,{capability:cap});
+  store.db.close();
+  // The host was off for ten minutes; the new boot's wall clock reads well past the 300 s cutoff.
+  c.wall+=10*MIN; c.mono=5_000;
+  store=open('boot-b');
+  t.after(()=>{try{store.db.close();}catch{}});
+  assert.deepEqual(maintain(store),[],'no hold is expired while the authority clock is unverified');
+  assert.equal(store.allocatorHold(h.id).expired_at,null);
+  assert.equal(store.status().clock.state,'clock_unverified');
+  assert.equal(refusal(()=>store.assertTrustedClock()).error,'clock_unverified');
+  // Wall and elapsed time agree for the requalify window; the overdue cohort drains, then the hold ends at its own cutoff.
+  for(let i=0;i<8;i++){c.wall+=20_000;c.mono+=20_000;maintain(store);}
+  assert.equal(store.status().clock.state,'trusted');
+  assert.ok(store.allocatorHold(h.id).expired_at,'the hold ends once trusted time proves its cutoff passed');
+});
