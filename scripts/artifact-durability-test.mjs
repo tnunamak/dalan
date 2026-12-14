@@ -1,0 +1,96 @@
+#!/usr/bin/env node
+// v3 line 352: artifact bytes are durable (file and directory synced, length and digest checked) before the terminal
+// Store commit; the retention sweep never takes bytes a W2 terminal result still promises or a fresh staging file.
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {test} from 'node:test';
+
+const home=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-artifact-durable-'));
+process.env.HOME=home; // src/workspace.mjs reads HOME at import
+process.env.DOT_BRIDGE_MIN_FREE_BYTES='0';
+const {Store}=await import('../src/store.mjs');
+const {Workspace}=await import('../src/workspace.mjs');
+const {ARTIFACT_STAGING_HORIZON_MS,ARTIFACT_STAGING_PREFIX}=await import('../src/artifact-durable-write.mjs');
+const MIN=60000,HOUR=60*MIN,now=Date.parse('2026-12-14T00:00:00.000Z');
+const limits={intervalMs:10*MIN,maxCount:3,silenceMs:20*MIN,leaseMs:HOUR};
+const store=new Store(path.join(home,'bridge.db'),{now:()=>now,capacity:10,limits});
+const ws=new Workspace(store,false);
+let n=0;
+const job=()=>{
+  const id=`req_dur_${++n}`;
+  store.submit({schema_version:1,request_id:id,brief:'durable',inputs:[],expected_output:'one',execution_scope:'read-only'},{mode:'none'},'','owner');
+  return {id,claim:store.claim(id,'worker-a','sub-a',10)};
+};
+const spyIo=({failFsyncOn}={})=>{
+  const log=[],fdPath=new Map();
+  const io={...fs,
+    openSync:(p,...a)=>{const fd=fs.openSync(p,...a);fdPath.set(fd,String(p));return fd;},
+    fsyncSync:fd=>{const p=fdPath.get(fd);log.push(['fsync',p]);if(failFsyncOn&&failFsyncOn(p))throw new Error('injected fsync failure');return fs.fsyncSync(fd);},
+    linkSync:(a,b)=>{log.push(['link',b]);return fs.linkSync(a,b);}};
+  return {io,log};
+};
+process.on('exit',()=>fs.rmSync(home,{recursive:true,force:true}));
+
+for(const kind of ['patch','check-output']) test(`fsync of file and parent directory precedes the seal row for ${kind}`,()=>{
+  const {id,claim}=job(),{io,log}=spyIo();
+  ws.artifactIo=io;
+  let saved;
+  try {saved=ws.saveArtifact(id,claim.claim_id,kind,Buffer.from(`${kind} bytes`));} finally {ws.artifactIo=undefined;}
+  const row=store.db.prepare('SELECT path,size,sha256,sealed FROM artifacts WHERE id=?').get(saved.artifact_id);
+  const names=log.map(([op,p])=>op==='fsync'&&fs.existsSync(p)&&fs.statSync(p).isDirectory()?'fsync-dir':op==='fsync'?'fsync-file':op);
+  assert.deepEqual(names.slice(0,3),['fsync-file','link','fsync-dir'],JSON.stringify(log));
+  assert.equal(fs.readFileSync(row.path).length,row.size);
+  assert.equal(fs.readdirSync(path.dirname(row.path)).filter(x=>x.startsWith(ARTIFACT_STAGING_PREFIX)).length,0,'no staging name left behind');
+});
+
+test('a failed file fsync leaves the job unfinished and no artifact bytes or row',()=>{
+  const {id,claim}=job(),{io}=spyIo({failFsyncOn:p=>!fs.statSync(p).isDirectory()});
+  ws.artifactIo=io;
+  try {assert.throws(()=>ws.saveArtifact(id,claim.claim_id,'patch',Buffer.from('lost')),/injected fsync failure/);} finally {ws.artifactIo=undefined;}
+  assert.equal(store.db.prepare('SELECT count(*) n FROM artifacts WHERE request_id=?').get(id).n,0);
+  assert.equal(store.get(id).status,'claimed');
+  assert.equal(fs.readdirSync(findArtifactsDir()).filter(x=>x.startsWith(ARTIFACT_STAGING_PREFIX)).length,0);
+});
+
+test('a failed directory fsync aborts the owner-report capture inside the finish transaction',async()=>{
+  const {captureOwnerReportArtifact}=await import('../src/owner-report-artifact.mjs');
+  const {id,claim}=job(),{io}=spyIo({failFsyncOn:p=>fs.statSync(p).isDirectory()});
+  ws.artifactIo=io;
+  const rollback=[];
+  try {assert.throws(()=>store.transaction(()=>captureOwnerReportArtifact(store,ws,{requestId:id,claimId:claim.claim_id,outcome:'completed',summary:'s',result:'r',onRollback:c=>rollback.push(c)})),/injected fsync failure/);}
+  finally {ws.artifactIo=undefined;}
+  assert.equal(store.db.prepare('SELECT count(*) n FROM artifacts WHERE request_id=?').get(id).n,0);
+  assert.equal(store.get(id).status,'claimed');
+  assert.equal(fs.readdirSync(findArtifactsDir()).filter(x=>x.startsWith(ARTIFACT_STAGING_PREFIX)).length,0);
+});
+
+function findArtifactsDir() { return path.dirname(store.db.prepare('SELECT path FROM artifacts LIMIT 1').get().path); }
+
+test('the sweep keeps bytes a W2 terminal row promises and a fresh staging file, and removes an unreferenced expired one',async()=>{
+  const {id,claim}=job();
+  const kept=ws.saveArtifact(id,claim.claim_id,'check-output',Buffer.from('promised bytes'));
+  const gone=ws.saveArtifact(id,claim.claim_id,'check-output',Buffer.from('unreferenced bytes'));
+  const dir=path.dirname(store.db.prepare('SELECT path FROM artifacts WHERE id=?').get(kept.artifact_id).path);
+  store.finish(id,claim.claim_id,'completed','done','ok','sub-a',{artifacts:[]},'dot');
+  store.db.prepare("INSERT INTO w2_return_binding VALUES(?,?,?)").run(id,3600,3600);
+  store.db.prepare("INSERT INTO w2_return_terminal VALUES(?,?,?,?,?,?,?,?)").run(id,'rcpt','completed',1,kept.artifact_id,kept.size,kept.sha256,Date.now()+HOUR);
+  store.db.prepare("UPDATE artifacts SET retention_until='2020-01-01T00:00:00.000Z' WHERE request_id=?").run(id);
+  const fresh=path.join(dir,`${ARTIFACT_STAGING_PREFIX}art_freshstaging1-0123abcd`);
+  const stale=path.join(dir,`${ARTIFACT_STAGING_PREFIX}art_stalestaging1-0123abcd`);
+  fs.writeFileSync(fresh,'x');fs.writeFileSync(stale,'x');
+  const old=new Date(Date.now()-ARTIFACT_STAGING_HORIZON_MS-60000);fs.utimesSync(stale,old,old);
+  const summary=await ws.sweepExpired(()=>{});
+  assert.equal(summary.errors,0);
+  assert.ok(fs.existsSync(path.join(dir,kept.artifact_id)),'promised artifact bytes survive');
+  assert.ok(store.db.prepare('SELECT 1 FROM artifacts WHERE id=?').get(kept.artifact_id),'promised artifact row survives');
+  assert.ok(fs.existsSync(fresh),'fresh staging survives');
+  assert.ok(!fs.existsSync(stale),'staging past the horizon is removed');
+  assert.ok(!fs.existsSync(path.join(dir,gone.artifact_id)),'unreferenced expired bytes are removed');
+  assert.equal(store.db.prepare('SELECT 1 FROM artifacts WHERE id=?').get(gone.artifact_id),undefined);
+  // once the W2 promise lapses the same artifact is collectable
+  store.db.prepare('UPDATE w2_return_terminal SET expires_ms=? WHERE request_id=?').run(Date.now()-1,id);
+  await ws.sweepExpired(()=>{});
+  assert.ok(!fs.existsSync(path.join(dir,kept.artifact_id)),'lapsed promise releases the bytes');
+});

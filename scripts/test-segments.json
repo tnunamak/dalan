@@ -645,5 +645,6 @@
   "node --test scripts/mcp-tasks-required-test.mjs",
   "node scripts/setting-not-grant-test.mjs",
   "node scripts/full-lanes-held-work-test.mjs",
-  "node --test src/new-session-notice.test.mjs"
+  "node --test src/new-session-notice.test.mjs",
+  "node --test scripts/artifact-durability-test.mjs"
 ]

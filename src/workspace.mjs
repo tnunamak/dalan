@@ -30,6 +30,7 @@ import { withCheckCoverage } from './check-coverage.mjs';
 import { runHostBudget, parseHostBudget } from './host-budget.mjs';
 import { readVerifiedHostStop, sealHostNotStarted } from './host-budget-receipts.mjs';
 import { uploadedArtifactId } from './uploaded-apply-patch.mjs';
+import { writeArtifactDurably, ARTIFACT_STAGING_HORIZON_MS, isArtifactStagingName } from './artifact-durable-write.mjs';
 import { reverifyHostStop } from './host-stop-reverify.mjs';
 
 const sha=b=>createHash('sha256').update(b).digest('hex');
@@ -1303,10 +1304,13 @@ export class Workspace {
       LEFT JOIN claims c ON c.request_id=x.request_id AND c.claim_id=x.claim_id
       WHERE x.id=? AND x.retention_until IS NOT NULL AND x.retention_until<=?
       AND NOT EXISTS(SELECT 1 FROM assignments a JOIN claims held USING(request_id)
-        WHERE a.request_id=x.request_id AND a.status='claimed' AND held.state='active')`);
+        WHERE a.request_id=x.request_id AND a.status='claimed' AND held.state='active')
+      AND NOT EXISTS(SELECT 1 FROM w2_return_terminal t WHERE t.artifact_id=x.id AND t.expires_ms>?)`);
     const artifactIds=db.prepare('SELECT id FROM artifacts WHERE retention_until IS NOT NULL AND retention_until<=?').all(now).map(row=>row.id);
     const indexed=db.prepare('SELECT 1 FROM artifacts WHERE id=? OR path=? LIMIT 1');
     const retiring=db.prepare('SELECT 1 FROM workspace_artifact_retirements WHERE artifact_id=? OR path=? LIMIT 1');
+    // A W2 terminal result still promises these bytes; no sweep may take them while that promise stands.
+    const promised=db.prepare('SELECT 1 FROM w2_return_terminal WHERE artifact_id=? AND expires_ms>? LIMIT 1');
     const retire=db.prepare(`INSERT INTO workspace_artifact_retirements(artifact_id,path,file_identity)
       VALUES(?,?,?) ON CONFLICT DO NOTHING`);
     const chargeRetirement=db.prepare(`INSERT INTO workspace_upload_retirement_charges
@@ -1317,7 +1321,7 @@ export class Workspace {
       const id=artifactIds[i];
       try {
         this.store.transaction(()=>{
-          const row=expiredArtifact.get(id,now);
+          const row=expiredArtifact.get(id,now,Date.parse(now));
           // A historical overlap may have a different generation recorded
           // under this ID or pathname. Do not replace its charge or the current index.
           if(!row||retiring.get(id,row.path)) return;
@@ -1351,11 +1355,22 @@ export class Workspace {
     for(let i=0;i<entries.length;i++) {
       if(i%100===0) await yieldLoop();
       const item=entries[i],id=item.name;
+      if(item.isFile()&&isArtifactStagingName(id)) {
+        // A leftover staging name is never indexed; it is removable only once older than the staging horizon.
+        const staged=path.join(artifacts,id);
+        try {
+          this.store.transaction(()=>{
+            if(Date.now()-fs.statSync(staged).mtimeMs<ARTIFACT_STAGING_HORIZON_MS) return;
+            fs.unlinkSync(staged);summary.artifacts_removed++;
+          });
+        } catch(error) { if(error.code!=='ENOENT') failed({artifact_id:id},error); }
+        continue;
+      }
       if(!item.isFile()||!/^art_[a-zA-Z0-9_-]{8,128}$/.test(id)) continue;
       const file=path.join(artifacts,id);
       try {
         this.store.transaction(()=>{
-          if(indexed.get(id,file)||retiring.get(id,file)) return;
+          if(indexed.get(id,file)||retiring.get(id,file)||promised.get(id,Date.parse(now))) return;
           const observed=workspaceArtifactSnapshot(id,file);
           if(!observed||observed.modifiedNs>orphanCutoff) return;
           const reserve=orphanReserve.get(),limit=BigInt(ORPHAN_RETIREMENT_RESERVE.bytes);
@@ -1440,14 +1455,10 @@ export class Workspace {
     this.store.assertClaim(requestId,claimId,grant.subject,grant.worker);
     const current=this.store.get(requestId);
     if(current.status!=='claimed'||current.cancelled_at) throw closedWorkspace(current,requestId,claimId);
-    const file=path.join(artifacts,id),fd=fs.openSync(file,'wx',0o600);
+    const file=path.join(artifacts,id);
+    // Every kind is durable on disk (file and directory entries synced) before the caller's terminal transaction can commit.
+    writeArtifactDurably({file,bytes,io:this.artifactIo??fs,alsoSync:[root]});
     onRollback(()=>fs.rmSync(file,{force:true}));
-    try {
-      fs.writeFileSync(fd,bytes);
-      if(kind==='patch') fs.fsyncSync(fd);
-    } finally {fs.closeSync(fd);}
-    // Sync directory entries before the caller can commit the seal.
-    if(kind==='patch') syncArtifactDirectories();
     this.store.db.prepare('INSERT INTO artifacts(id,request_id,claim_id,kind,path,size,sha256,sealed,created_at,retention_until,origin_claim_id,origin_epoch) VALUES(?,?,?,?,?,?,?,?,?,?,?,(SELECT epoch FROM claims WHERE request_id=?))')
       .run(id,requestId,claimId,kind,file,bytes.length,sha(bytes),1,new Date().toISOString(),this.retention(requestId),claimId,requestId);
     return {artifact_id:id,size:bytes.length,sha256:sha(bytes),kind};
