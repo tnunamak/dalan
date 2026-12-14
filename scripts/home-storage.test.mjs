@@ -92,6 +92,7 @@ test('an unobservable home installs and the receipt says unknown', async () => {
   const box = installBox(root, 'unknown');
   await installService(box.options(), { ...box.seams, platform: 'linux', statfs: () => { throw Object.assign(new Error('x'), { code: 'EIO' }); } });
   assert.equal(box.receipt().storage_observation.supported, 'unknown');
+  assert.equal(box.receipt().storage_class, 'unobserved', 'a receipt never claims local-unsynced for storage that was not observed');
 });
 test('update refuses an unsupported observation before the switch, with or without a declaration', async () => {
   for (const extra of [{ storage_class: 'local-unsynced' }, {}]) {

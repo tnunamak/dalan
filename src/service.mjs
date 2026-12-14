@@ -549,7 +549,7 @@ async function installServiceLocked(o, seams) {
   const storage = observeServiceHome(o.home, { platform, observe: seams.observeHomeStorage, statfs: seams.statfs, exists: seams.exists });
   const storageRefusal = homeStorageRefusal(storage);
   if (storageRefusal) fail(storageRefusal);
-  const storageFields = { storage_class: 'local-unsynced', storage_observation: storageObservationRecord(storage) };
+  const storageFields = { storage_class: storage.supported === true ? 'local-unsynced' : 'unobserved', storage_observation: storageObservationRecord(storage) };
   // A public route is allocated after the preflight checks pass. Later writes or startup can still fail.
   const saved = !o.writeUnitsOnly && o.auto && o.route === undefined ? readRouteSetting(env) : null;
   const gozarHome = o.writeUnitsOnly ? null : (saved?.gozarHome ?? gozarHomeFor(env));
