@@ -54,8 +54,10 @@ Loopback lanes run in a user namespace, where root-owned paths appear owned by
 `nobody`. Tests that check filesystem owners, or watch host processes, belong in
 the host or local class. A test that fails only under the lanes' CPU load stays
 out of every class, so it runs in the unreviewed phase until its wait is fixed
-(`check-adoption-test.mjs` today: its stopped install can report before the
-killed process tree has exited). Refresh the timings from a passing run when the
+(`check-adoption-test.mjs` and `prepare-kill-scope-test.mjs` today: a timed-out
+dependency preparation gives up waiting after `STOP_CLEANUP_GRACE_MS` (100 ms) in
+`src/prepared-node-modules.mjs`, so under load it can report before the killed
+process is reaped). Refresh the timings from a passing run when the
 estimated and actual shard times drift apart:
 
 ```sh
