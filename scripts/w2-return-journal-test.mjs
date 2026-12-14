@@ -271,6 +271,32 @@ test('W2 inbox metadata never promises availability past verification cutoff',t=
   assert.deepEqual(project(before,NaN),{state:'unavailable'});
   assert.deepEqual(project(cutoff,cutoff+1),{state:'expired'});
 });
+
+test('W2 inbox cannot advertise an artifact binding that changed while it verified bytes',t=>{
+  const f=setup(t);
+  f.tx(()=>{f.insertJob();f.bind();f.insertArtifact();f.record();});
+  const ready={state:'ready',...artifact,expires_at:new Date(now+30*DAY_MS).toISOString()};
+  const mutations=[
+    ['DELETE FROM artifacts WHERE id=?',[artifact.artifact_id]],
+    ['UPDATE artifacts SET path=? WHERE id=?',['/synthetic/other-protected-owner-report',artifact.artifact_id]],
+  ];
+  for(const [sql,params] of mutations) {
+    f.db.exec('SAVEPOINT fictional_index_retirement');
+    try {
+      let changed=0;
+      const observed=journal.readW2Return(f.db,job,{at:now,reader:()=>{
+        changed=f.db.prepare(sql).run(...params).changes;
+        return Buffer.from(body);
+      }});
+      assert.equal(changed,1,'the disposable mutation happened during the exact read');
+      assert.equal(observed.state,'terminal');
+      assert.equal(observed.receipt_id,receipt);
+      assert.deepEqual(observed.artifact,{state:'unavailable'});
+    } finally { f.db.exec('ROLLBACK TO fictional_index_retirement; RELEASE fictional_index_retirement'); }
+    assert.deepEqual(f.project().artifact,ready,'unchanged current artifact remains available');
+  }
+});
+
 test('W2 admission is proven only by the original committed owner command receipt',async t=>{
   const {parseW2SubmitConsent}=await import('../src/w2-submit-consent.mjs');
   const f=setup(t,{originalCommand:false});
@@ -563,6 +589,37 @@ test('native ordinary Store keeps one return through rollback, owner re-open and
     } finally { fs.default.readSync=originalRead; }
   }
   assert.equal(count(),before,'expiry still may not arm any delivery');
+  // Only the disposable artifact binding changes during these reads. The bytes it
+  // opened are still valid, but retirement/rebinding makes that observation stale.
+  const retire=store.db.prepare('DELETE FROM artifacts WHERE id=?');
+  const rebind=store.db.prepare('UPDATE artifacts SET path=? WHERE id=?');
+  for(const readProjection of [projectedInbox,readEvents]) {
+    for(const change of [
+      ()=>retire.run(ready.artifact.artifact_id).changes,
+      ()=>rebind.run(artifactPath+'.fictional-replacement',ready.artifact.artifact_id).changes,
+    ]) {
+      clock=atCutoff-1;
+      assert.deepEqual(readProjection().artifact,ready.artifact);
+      store.db.exec('SAVEPOINT fictional_artifact_change');
+      let changed=0;
+      fs.default.readSync=(fd,...args)=>{
+        const n=originalRead(fd,...args), stat=fs.fstatSync(fd);
+        if(n>0&&changed===0&&stat.ino===artifactStat.ino&&stat.dev===artifactStat.dev) changed=change();
+        return n;
+      };
+      try {
+        const observed=readProjection();
+        assert.equal(changed,1,'retirement/rebind happened during the protected read');
+        assert.equal(observed.receipt_id,resultReceipt.receipt_id);
+        assert.deepEqual(observed.artifact,{state:'unavailable'});
+      } finally {
+        fs.default.readSync=originalRead;
+        store.db.exec('ROLLBACK TO fictional_artifact_change; RELEASE fictional_artifact_change');
+      }
+      assert.deepEqual(readProjection().artifact,ready.artifact,'the unchanged binding still verifies');
+    }
+  }
+  assert.equal(count(),before,'retirement observation did not arm any delivery');
   clock=now+30*DAY_MS-1;
   assert.equal(store.readW2Inbox(requestId,owner).artifact.state,'ready');
 

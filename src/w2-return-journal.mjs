@@ -166,13 +166,17 @@ export function readW2Return(db,id,{at,reader,now=()=>at}={}) {
   const usableClock=epochMs(at)&&at>=row.occurred_ms;
   const expired=cutoff!==null&&usableClock&&at>=cutoff;
   const ref=row.artifact_id===null?null:{kind:'owner-report',artifact_id:row.artifact_id,size:row.artifact_size,sha256:row.artifact_sha256};
-  const verified=cutoff!==null&&usableClock&&!expired&&ref!==null&&
-    readVerifiedOwnerBytes(exactOwnerArtifact(db,id,ref),reader);
-  // A ready descriptor is an availability claim about these exact bytes. The verification
-  // may have crossed the cutoff, and a backwards/unavailable clock cannot establish readiness.
+  const candidate=cutoff!==null&&usableClock&&!expired&&ref!==null ? exactOwnerArtifact(db,id,ref):null;
+  const verified=readVerifiedOwnerBytes(candidate,reader);
+  // An open file can still verify after its private index has been retired or rebound.
+  // Keep availability tied to the same committed reference, without exposing its path.
+  const current=verified?exactOwnerArtifact(db,id,ref):null;
+  const sameBinding=current!==null&&current.path===candidate.path&&current.claim_id===candidate.claim_id&&
+    current.origin_claim_id===candidate.origin_claim_id&&current.origin_epoch===candidate.origin_epoch;
+  // Sample time after the last read; a backwards/unavailable clock cannot establish readiness.
   const checkedAt=verified?now():null;
   const verifiedTime=epochMs(checkedAt)&&checkedAt>=at;
-  const artifact=ref===null?{state:'not_applicable'}:(expired||verifiedTime&&checkedAt>=cutoff)?{state:'expired'}:verifiedTime
+  const artifact=ref===null?{state:'not_applicable'}:(expired||verifiedTime&&checkedAt>=cutoff)?{state:'expired'}:verifiedTime&&sameBinding
     ?{state:'ready',...ref,expires_at:new Date(cutoff).toISOString()}:{state:'unavailable'};
   // Historical cancellation journals sampled the clock later. The ordinary durable cancellation,
   // not that secondary sample, is the timestamp we can report without rewriting history.

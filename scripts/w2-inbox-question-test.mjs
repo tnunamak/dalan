@@ -155,6 +155,14 @@ test('native W2 recovery pages survive reopen without acknowledging another inst
   assert.throws(()=>store.readW2InboxPage(job,other,first),/invalid owner capability/u);
   assert.throws(()=>store.readW2InboxPage(legacy,owner,first),/w2_inbox_unavailable/u);
   assert.throws(()=>store.readW2InboxPage(job,owner,{...first,harness:''}),/w2_inbox_invalid_binding/u);
+  for(const malformed of [null, [], {...first, extra:'fixture'}]) {
+    assert.throws(()=>store.readW2InboxPage(job,other,malformed),/invalid owner capability/u);
+    assert.throws(()=>store.readW2InboxPage(job,owner,malformed),/w2_inbox_invalid_binding/u);
+    assert.throws(()=>store.acknowledgeW2InboxPage(job,owner,malformed,{}),/w2_inbox_invalid_binding/u);
+  }
+  for(const malformed of [null, [], {limit:1, offset:9}])
+    assert.throws(()=>store.readW2InboxPage(job,owner,first,malformed),/w2_inbox_invalid_options/u);
+  assert.throws(()=>store.readW2InboxPage(job,owner,first,{limit:0}),/w2_inbox_invalid_limit/u);
   assert.equal(store.continuingEvents(job,owner,{after:0}).events.some(x=>x.kind==='result_accepted'),true);
   assert.equal(positions(),0,'read-only owner display and page preparation make no position');
   const filtered=read();
