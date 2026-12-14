@@ -763,6 +763,15 @@ export function createRequesterWorkRoute({call, credential, homeCredential, capt
         const matches=Array.isArray(view.artifacts)?view.artifacts.filter(row=>row?.id===id||row?.artifact_id===id):[];
         if(matches.length!==1)throw reject();
         const {sha256,size}=matches[0];
+        if(Number.isSafeInteger(size)&&size>MCP_ARTIFACT_MAX_BYTES&&
+          typeof sha256==='string'&&/^[a-f0-9]{64}$/.test(sha256)) {
+          // The new owner-only guidance needs an exact returned handle, even on a legacy work-bound owner read.
+          if(view.subagent_id!==handle)throw reject();
+          return asResult({isError:true,value:{code:'work_artifact_inline_limit',
+            error:'This sealed artifact exceeds the 512 KiB MCP inline limit. No bytes were fetched.',
+            request_id:work,artifact_id:id,size,inline_limit_bytes:MCP_ARTIFACT_MAX_BYTES,
+            next_step:'With the original saved owner receipt in the same bridge home, run dalan get REQUEST_ID --peek --json. If the artifact is still listed, run dalan artifact ARTIFACT_ID --output NEW_FILE with a new local filename.'}});
+        }
         if(typeof sha256!=='string'||!/^[a-f0-9]{64}$/.test(sha256)||
           !Number.isSafeInteger(size)||size<0||size>MCP_ARTIFACT_MAX_BYTES)throw reject();
         let body;
