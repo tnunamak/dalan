@@ -84,6 +84,9 @@ export function freezeRequirements(assignment, ownerConfig) {
     throw refuse('owner_verification_plan_invalid','The owner verification plan or one of its check definitions is invalid.');
   }
   const minEvidence = evidenceMinimums(configured);
+  if (own(configured,'allow_partial') !== undefined && typeof configured.allow_partial !== 'boolean') {
+    throw refuse('owner_verification_plan_invalid','The owner verification plan allow_partial must be a boolean.');
+  }
   if (acceptance.some(checkId => !allowed.includes(checkId))) {
     throw refuse('acceptance_check_not_authorized', 'A requested acceptance check is not authorized by this repository’s owner verification plan.');
   }
@@ -93,7 +96,8 @@ export function freezeRequirements(assignment, ownerConfig) {
     throw refuse('owner_verification_plan_invalid','The owner verification plan or one of its check definitions is invalid.');
   const checkDigests=Object.fromEntries([...normalized].map(([checkId,definition])=>[checkId,fingerprint(definition)]));
   return {repo,plan:{id:configured.id,version:configured.version,checks:[...configured.checks],
-    ...(Object.keys(minEvidence).length ? {min_evidence:minEvidence} : {})},
+    ...(Object.keys(minEvidence).length ? {min_evidence:minEvidence} : {}),
+    ...(own(configured,'allow_partial')===true?{allow_partial:true}:{})},
     acceptance:[...acceptance],checkDigests};
 }
 

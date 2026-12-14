@@ -55,7 +55,13 @@ function checkEvidenceLines(verification) {
     : EVIDENCE_WORDS[verification.evidence] ?? EVIDENCE_WORDS.none;
   const reason = verification.reason === 'evidence_below_minimum'
     ? 'the owner requires independently observed test cases' : verification.reason;
+  const coverage = verification.coverage;
+  const coverageLines = Array.isArray(coverage?.covered) && Array.isArray(coverage?.omitted) ? [
+    `  Checks covered: ${coverage.covered.join(', ') || 'none'}.`,
+    `  Checks omitted: ${coverage.omitted.join(', ') || 'none'}.`
+  ] : [];
   return [`Verification: ${verification.state}${reason ? ` (${reason})` : ''}. Evidence: ${evidence}.`,
+    ...coverageLines,
     ...verification.checks.map(check => `  ${check.check_id}: ${checkWords(check)}; evidence ${check.evidence ?? 'none'}${check.evidence_required === 'observed_cases' ? '; independently observed test cases required' : ''}`)];
 }
 

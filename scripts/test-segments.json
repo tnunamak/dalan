@@ -618,5 +618,6 @@
   "node --test scripts/w2-installation-test.mjs",
   "node scripts/tuning-oracle-test.mjs",
   "node --test scripts/route-qualification-test.mjs",
-  "node --test scripts/doctor-snapshot-test.mjs"
+  "node --test scripts/doctor-snapshot-test.mjs",
+  "node --test scripts/partial-coverage-test.mjs"
 ]
