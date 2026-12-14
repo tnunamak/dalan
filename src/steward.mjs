@@ -368,25 +368,32 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
           write(() => record.note(`pr:${obj}`, obj, 'pr_state', pull.merged ? 'merged' : 'closed'));
           const jobs = [record.get(`publish:${id}`)?.state === 'done' ? id : null,
             ...record.byAction('apply_fix', obj).filter(row => row.state === 'done').map(row => row.key.slice('apply:'.length))].filter(Boolean);
-          for (const jobId of jobs) await decide(jobId, obj, pull);
+          if (!jobs.length || jobs.every(jobId => record.get(`decide:${jobId}`)?.state === 'done')) return;
+          let note = `merged in ${pull.url}`;
+          if (!pull.merged) {
+            // Closed without a merge. The changes may still have landed (folded into another pull request, or squashed by hand), so
+            // the steward records `applied` only when the base already holds them, and otherwise records nothing: whether closed work
+            // was useful is the owner's call, and the bridge's own sweep marks it stale.
+            const onBase = await ops.changesOnBase(name, entry, pull);
+            if (onBase !== true) { if (dryRun) act(obj, 'decide', `decide:${obj}`, onBase === false ? 'would_leave_undecided (closed; its changes are not on the base)' : 'would_leave_undecided (closed; git could not tell)'); return; }
+            note = `pull request #${pull.number} closed; its changes are on ${pull.base}`;
+          }
+          for (const jobId of jobs) await decide(jobId, note);
         });
       }
     });
   }
 
-  // Merged: `applied`. Closed without a merge: `not_useful`. Each word has its own key, so each fires once, and a pull request that is
-  // reopened and merged later still gets `applied` (decisions are append-only).
-  async function decide(jobId, obj, pull) {
-    const word = pull.merged ? 'applied' : 'not_useful';
-    const key = word === 'applied' ? `decide:${jobId}` : `decide-not_useful:${jobId}`;
-    const note = pull.merged ? `merged in ${pull.url}` : `pull request #${pull.number} closed without merge`;
+  // `applied`, once per job: the pull request merged, or it closed and the base already holds its changes. Decisions are append-only.
+  async function decide(jobId, note) {
+    const key = `decide:${jobId}`;
     if (record.get(key)?.state === 'done') return;
-    if (dryRun) { act(jobId, 'decide', key, `would_record_${word}`); return; }
-    record.begin({ key, object: jobId, action: 'decide', input: `${word} ${pull.url}` });
-    try { await ops.decide(jobId, word, note); }
+    if (dryRun) { act(jobId, 'decide', key, 'would_record_applied'); return; }
+    record.begin({ key, object: jobId, action: 'decide', input: `applied ${note}` });
+    try { await ops.decide(jobId, 'applied', note); }
     catch (error) { record.settle(key, 'retry', first(error.message)); throw error; }
-    record.settle(key, 'done', pull.url);
-    act(jobId, 'decide', key, `${word} (${note})`, 'decided');
+    record.settle(key, 'done', note);
+    act(jobId, 'decide', key, `applied (${note})`, 'decided');
   }
 
   return { actions, errors, counts };

@@ -59,7 +59,7 @@ The exact submit payload is stored with the intent row and resent byte for byte 
 
 ### Decide
 
-A merged pull request whose patch job is `done` or that has applied fix jobs records `applied` once per job (`decide:<jobId>`) when `decide_merged` is true. A pull request closed without a merge records `not_useful` with the note `pull request #N closed without merge`, once per job (`decide-not_useful:<jobId>`), for the patch and every applied fix. The two words have separate keys. Decisions are append-only, so a pull request that is reopened and merged later still gets `applied`.
+A merged pull request whose patch job is `done` or that has applied fix jobs records `applied` once per job (`decide:<jobId>`) when `decide_merged` is true. A pull request closed without a merge records `applied` under the same key only when the base already holds its changes: `git merge-tree` of the base tip and the pull request head (fetched from `refs/pull/<n>/head` if the branch is gone) yields the base tree unchanged. That test holds however the changes arrived (squashed, folded into another pull request, cherry-picked). Otherwise nothing is recorded, never `not_useful`: a closed pull request may have been folded into a landing branch that has not merged yet, and a wrong `not_useful` is worse than none; the bridge's 7-day sweep marks unsettled work stale. The check repeats each pass until every job of the pull request is decided or it leaves the 200 most recently closed. A base that later changes one of the same lines again makes the test false (known limit).
 
 ### Adopt
 
