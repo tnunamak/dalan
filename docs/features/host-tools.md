@@ -76,7 +76,7 @@ Save a tool once on the bridge computer, then any agent that can submit a job (C
 ```
 dalan tool save --file print_receipt.json   # same checks as --tool FILE; refused with the same message if invalid
 dalan tool saved                            # list names, classes and descriptions (add --json)
-dalan submit --worker dot --use-tool print_receipt --brief "..."   # repeat --use-tool for more
+dalan submit --worker my-worker --use-tool print_receipt --brief "..."   # repeat --use-tool for more
 dalan tool unsave print_receipt             # delete it
 ```
 
