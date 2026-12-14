@@ -157,10 +157,19 @@ const tail = bytes => { const text = Buffer.from(bytes ?? []).subarray(-2048).to
 const inFlight = new Map();
 // dir: the job checkout (only read for the input hashes, which the caller has already compared with the base commit).
 // exportBase(destination): writes the base commit's files into destination. run(options): runHostBudget.
+// A setup run's public-only network comes from pasta and ip (host-budget-storage.py, start_setup_sandbox).
+const SYSTEM_BIN = ['/usr/bin', '/usr/sbin', '/bin', '/sbin'];
+export function setupNetworkMissing(exists = fs.existsSync) {
+  return ['pasta', 'ip'].filter(name => !SYSTEM_BIN.some(dir => exists(path.join(dir, name))));
+}
+
 export function preparePreparedEnv({ dir, setup, toolchain, budgets, exportBase, run, maskPaths = () => [], cancelled, cacheDir, maxBytes = PREPARED_ENV_MAX_BYTES }) {
   const input = inputs(dir, setup, toolchain), base = store({ cacheDir });
   const found = lookup(input, base);
   if (found) return Promise.resolve({ ...found, state: 'reused' });
+  const missingNetwork = setupNetworkMissing();
+  if (missingNetwork.length) return Promise.reject(failure('setup_network_unavailable',
+    `setup needs ${missingNetwork.join(' and ')} on the bridge computer, for a network that reaches public addresses only; install passt and iproute2 (for example \`sudo apt install passt iproute2\`)`));
   const flight = `${input.name}/${input.key}`;
   if (inFlight.has(flight)) return inFlight.get(flight);
   const work = (async () => {

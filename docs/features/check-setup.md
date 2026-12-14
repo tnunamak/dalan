@@ -16,7 +16,7 @@ A check runs in a sandbox with no network. A Node.js or Go repository gets its d
 
 - **When it runs.** The first time a check needs it. It runs again only when its key changes.
 - **Where it runs.** In the same sandbox and resource budget as the check, with three differences:
-  - The network is on.
+  - It can reach public internet addresses, but not this machine, the local network, a tailnet or a cloud metadata address (see Security).
   - It runs on the job's base commit, not on the worker's changes.
   - `/cache` is kept after it ends.
 - **What a check sees.** Later checks see that `/cache` read-only, through a copy-on-write layer. A check can write there, but its writes disappear when it ends, and the stored copy never changes.
@@ -53,6 +53,18 @@ Nothing else from the owner's home directory is visible. When a command cannot b
 
 ## Security
 
-Setup runs code with network access: build backends, dependency build scripts and Maven or Gradle plugins. That code is the owner's repository at the pinned base commit and its locked dependencies, which is the same code the owner's own CI runs. The worker cannot change it. The sandbox has an isolated home directory and no credentials. Sensitive paths stay masked, and the only parts of `/etc` it can see are DNS settings and CA certificates. Setup is opt-in: it runs only when the owner's check definition declares it.
+Setup runs code with network access: build backends, dependency build scripts and Maven or Gradle plugins. That code is the repository at the job's base commit and its locked dependencies. Only the owner's own agents can submit a job and choose its base commit, and they can already run that code on this machine. The worker cannot change it: a job that edits an input is refused.
+
+Setup still gets much less than the owner's own `uv sync` or `cargo fetch`:
+
+- **No owner files.** It has an isolated home directory and no credentials. Sensitive paths stay masked, and the only parts of `/etc` it can see are CA certificates.
+- **Public addresses only.** Setup runs in its own network namespace from pasta, the rootless network tool that Podman uses. Its traffic leaves through ordinary sockets of this machine.
+  - The machine's own loopback services are not mapped.
+  - The private ranges are blackhole routes: 10/8, 172.16/12 and 192.168/16, 100.64/10 (carrier-grade NAT, which includes tailnets), 169.254/16 (link-local, which includes cloud metadata), and IPv6 unique-local and link-local addresses.
+  - DNS goes through pasta's forwarder to this machine's resolver.
+  - So setup can reach package registries, but not a database on localhost, a router, a NAS or a tailnet peer.
+- **Opt-in.** Setup runs only when the owner's check definition declares it.
+
+Setup needs `pasta` (the `passt` package) and `ip` (`iproute2`). Without them, setup is refused with `setup_network_unavailable`, and nothing runs. To install them on Debian or Ubuntu, run `sudo apt install passt iproute2`. On Fedora, run `sudo dnf install passt iproute`.
 
 Design: [any client, any repository](../design/any-client-any-repo.md), Design 1.

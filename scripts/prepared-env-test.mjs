@@ -8,7 +8,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { spawnSync } from 'node:child_process';
 import { runHostBudget } from '../src/host-budget.mjs';
-import { normalizeSetup, resolveToolchain, resolvePreparedEnv, preparePreparedEnv } from '../src/prepared-env.mjs';
+import { normalizeSetup, resolveToolchain, resolvePreparedEnv, preparePreparedEnv, setupNetworkMissing } from '../src/prepared-env.mjs';
 
 // The prepared store refuses group- or world-writable parents, so the fixture lives in a private directory under the home directory.
 const home = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'prepared-env-test-'));
@@ -17,6 +17,8 @@ const budgets = { cpu_ms: 120000, wall_ms: 180000, memory_bytes: 1024 * 1024 * 1
 const linux = process.platform === 'linux';
 const bwrapOk = linux && spawnSync('/usr/bin/bwrap', ['--version']).status === 0;
 const sandbox = !bwrapOk && 'Linux with bubblewrap and systemd user services required';
+// A setup run also needs pasta (the passt package) for its public-only network.
+const setupSandbox = sandbox || (!['/usr/bin/pasta', '/usr/sbin/pasta', '/bin/pasta'].some(file => fs.existsSync(file)) && 'pasta (passt) not installed');
 
 test('setup validation names what is wrong', () => {
   assert.equal(normalizeSetup(undefined), null);
@@ -24,6 +26,11 @@ test('setup validation names what is wrong', () => {
   assert.throws(() => normalizeSetup({ argv: [] }), /setup.argv/);
   assert.throws(() => normalizeSetup({ argv: ['x'], inputs: ['../etc/passwd'] }), /setup.inputs/);
   assert.throws(() => normalizeSetup({ argv: ['x'], inputs: ['/abs'] }), /setup.inputs/);
+});
+
+test('setup names a missing network tool', () => {
+  assert.deepEqual(setupNetworkMissing(() => false), ['pasta', 'ip']);
+  assert.deepEqual(setupNetworkMissing(file => file === '/usr/bin/pasta' || file === '/sbin/ip'), []);
 });
 
 test('toolchain: system commands need nothing, others are bound, unknown are named', () => {
@@ -42,7 +49,7 @@ test('toolchain: system commands need nothing, others are bound, unknown are nam
   assert.equal(result.identity.length, 2);
 });
 
-test('a setup run has the network and writes /cache; a check gets that /cache read-mostly and offline', { skip: sandbox }, async () => {
+test('a setup run has the network and writes /cache; a check gets that /cache read-mostly and offline', { skip: setupSandbox }, async () => {
   const project = path.join(home, 'project'); fs.mkdirSync(project);
   fs.writeFileSync(path.join(project, 'input.txt'), 'v1\n');
   const cache = path.join(home, 'stage-cache'); fs.mkdirSync(cache, { mode: 0o700 });
@@ -60,6 +67,24 @@ test('a setup run has the network and writes /cache; a check gets that /cache re
   assert.equal(fs.existsSync(path.join(cache, 'venv', 'scratch')), false);
 });
 
+test('setup reaches the internet but not this machine, its LAN or its tailnet', { skip: setupSandbox }, async () => {
+  const http = await import('node:http');
+  const server = http.createServer((req, res) => res.end('host')).listen(0, '0.0.0.0');
+  await new Promise(resolve => server.once('listening', resolve));
+  try {
+    const port = server.address().port;
+    const own = Object.values(os.networkInterfaces()).flat().filter(a => a && a.family === 'IPv4' && !a.internal).map(a => a.address);
+    const targets = ['127.0.0.1', ...own];
+    const project = path.join(home, 'project-net'); fs.mkdirSync(project);
+    const cache = path.join(home, 'stage-net'); fs.mkdirSync(cache, { mode: 0o700 });
+    const script = `import socket\nfor host in ${JSON.stringify(targets)}:\n try:\n  socket.create_connection((host, ${port}), timeout=3).close(); print(host, "REACHED")\n except OSError: print(host, "blocked")`;
+    const run = await runHostBudget({ dir: project, budgets, enabled: true, phases: [{ name: 'setup', argv: ['/usr/bin/python3', '-c', script] }], setupCache: cache });
+    const out = run.bytes.toString();
+    assert.equal(run.error, null, out);
+    for (const host of targets) assert.match(out, new RegExp(`^${host.replaceAll('.', '\\.')} blocked$`, 'm'), out);
+  } finally { server.close(); }
+});
+
 test('a check sees a bound toolchain on PATH', { skip: sandbox }, async () => {
   const bin = path.join(home, 'tc', 'bin'); fs.mkdirSync(bin, { recursive: true });
   fs.writeFileSync(path.join(bin, 'hello-tool'), '#!/bin/sh\necho tool-ran\n', { mode: 0o755 });
@@ -70,7 +95,7 @@ test('a check sees a bound toolchain on PATH', { skip: sandbox }, async () => {
   assert.equal(result.bytes.toString(), 'tool-ran\n');
 });
 
-test('preparePreparedEnv publishes once per key, reuses, and reports setup failure output', { skip: sandbox }, async () => {
+test('preparePreparedEnv publishes once per key, reuses, and reports setup failure output', { skip: setupSandbox }, async () => {
   const project = path.join(home, 'project3'); fs.mkdirSync(project);
   fs.writeFileSync(path.join(project, 'deps.lock'), 'a==1\n');
   const cacheDir = path.join(home, 'store'); fs.mkdirSync(cacheDir, { mode: 0o700 });

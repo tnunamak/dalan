@@ -6,12 +6,95 @@ import base64
 import json
 import os
 import selectors
+import shutil
+import socket
 import signal
 import subprocess
 import sys
 import tarfile
+import tempfile
 import threading
 import time
+
+# Setup fetches packages, so it needs the internet, but the code it runs (build hooks of the base commit's dependencies)
+# must not reach the owner's own services. pasta (the passt package, Podman's rootless network) gives the sandbox its
+# own network namespace whose traffic leaves through ordinary host sockets: the host's loopback is not mapped (--no-map-gw),
+# the namespace address and gateway are outside every private range, and the private, link-local, carrier-grade NAT
+# (tailnet) and unique-local ranges are blackhole routes. So setup reaches public registries and nothing on the host,
+# the LAN, the tailnet or a cloud metadata address.
+SETUP_DNS = '169.254.1.53'
+SETUP_BLOCKED_V4 = ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '100.64.0.0/10', '169.254.0.0/16', '0.0.0.0/8', '198.18.0.0/15')
+SETUP_BLOCKED_V6 = ('fc00::/7', 'fe80::/10')
+# Runs inside pasta's namespace, where it holds the network capability: it adds the routes, takes the sandbox's
+# descriptors from the bridge (pasta closes inherited ones) and becomes bwrap.
+SETUP_LAUNCHER = r"""
+import fcntl, json, os, socket, subprocess, sys
+path, ip, dns, blocked = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4].split()
+def run(*args):
+    subprocess.run([ip, *args], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+try:
+    dev = subprocess.run([ip, '-4', 'route', 'show', 'default'], check=True, capture_output=True, text=True).stdout.split()[4]
+    run('route', 'add', '198.18.0.1/32', 'dev', dev)
+    run('route', 'add', dns + '/32', 'via', '198.18.0.1', 'dev', dev)
+    for net in blocked:
+        run('-6' if ':' in net else '-4', 'route', 'add', 'blackhole', net)
+    subprocess.run([ip, 'route', 'del', '198.18.0.0/30', 'dev', dev], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+except (subprocess.CalledProcessError, IndexError) as error:
+    print('setup_network_unavailable: could not configure the setup network: ' + str(getattr(error, 'stderr', '') or error).strip(), file=sys.stderr, flush=True)
+    sys.exit(125)
+connection = socket.socket(socket.AF_UNIX)
+connection.connect(path)
+message, fds, _, _ = socket.recv_fds(connection, 65536, 64)
+connection.close()
+# Lift the received descriptors above every target number first, so that no dup2 overwrites one not yet moved.
+held = [fcntl.fcntl(fd, fcntl.F_DUPFD, 1000) for fd in fds]
+for fd in fds:
+    os.close(fd)
+for target, fd in zip(json.loads(message), held):
+    os.dup2(fd, target)
+for fd in held:
+    os.close(fd)
+os.execv(sys.argv[6], sys.argv[6:])
+"""
+
+def find_tool(name):
+    for directory in ('/usr/bin', '/usr/sbin', '/bin', '/sbin'):
+        if os.access(os.path.join(directory, name), os.X_OK):
+            return os.path.join(directory, name)
+    return None
+
+def start_setup_sandbox(command, fds):
+    pasta, ip = find_tool('pasta'), find_tool('ip')
+    if not pasta or not ip:
+        print('setup_network_unavailable: a setup run needs pasta (the passt package) and ip (iproute2), so that it can fetch packages '
+              'without reaching this machine\'s own services; install them, for example `sudo apt install passt iproute2`', file=sys.stderr, flush=True)
+        sys.exit(126)
+    directory = tempfile.mkdtemp(prefix='dalan-setup-')
+    path = os.path.join(directory, 'fds')
+    listener = socket.socket(socket.AF_UNIX)
+    try:
+        listener.bind(path)
+        listener.listen(1)
+        listener.settimeout(30)
+        # pasta's AppArmor profile (Ubuntu) allows starting programs under /usr/bin, so the launcher is the system python3.
+        child = subprocess.Popen([pasta, '--config-net', '--no-map-gw', '--quiet', '-T', 'none', '-U', 'none', '--dns-forward', SETUP_DNS,
+                                  '-a', '198.18.0.2', '-n', '30', '-g', '198.18.0.1', '--',
+                                  '/usr/bin/python3', '-I', '-c', SETUP_LAUNCHER, path, ip, SETUP_DNS,
+                                  ' '.join(SETUP_BLOCKED_V4 + SETUP_BLOCKED_V6), '--', *command], stdin=subprocess.DEVNULL)
+        try:
+            connection, _ = listener.accept()
+        except OSError:
+            child.kill()
+            child.wait()
+            print('setup_network_unavailable: the setup network did not start', file=sys.stderr, flush=True)
+            sys.exit(125)
+        with connection:
+            socket.send_fds(connection, [json.dumps([0, *fds]).encode()], [sys.stdin.fileno(), *fds])
+        return child
+    finally:
+        listener.close()
+        shutil.rmtree(directory, ignore_errors=True)
+
 
 
 def send(value):
@@ -42,7 +125,8 @@ if sys.argv[1] != '--inside':
     # No source tree is bound into the guest: masked originals cannot be reached
     # via an alternate /input path. Archive data is streamed, never buffered whole.
     binds = [part for name in ['/usr', '/lib', '/lib64', '/etc/alternatives'] if os.path.exists(name) for part in ['--ro-bind', name, name]]
-    # A setup run (prepared-env.mjs) is the one envelope with the network: it fetches dependencies for the base commit.
+    # A setup run (prepared-env.mjs) is the one envelope with the network: it fetches dependencies for the base commit,
+    # in pasta's namespace (start_setup_sandbox), which reaches public addresses only.
     setup_cache = config.get('setupCache')
     network = [] if setup_cache else ['--unshare-net']
     command = ['/usr/bin/bwrap', '--unshare-user', '--unshare-pid', *network, '--unshare-ipc', '--unshare-uts', '--unshare-cgroup',
@@ -100,10 +184,12 @@ if sys.argv[1] != '--inside':
         for name in ('/etc/ssl', '/etc/ca-certificates', '/etc/pki', '/etc/crypto-policies'):
             if os.path.isdir(name):
                 command += ['--ro-bind', name, name]
-        if os.path.exists('/etc/resolv.conf'):
-            command += ['--ro-bind', os.path.realpath('/etc/resolv.conf'), '/etc/resolv.conf']
     hosts_lookup = b'hosts: files dns\n' if setup_cache else b'hosts: files\n'
-    for target, body in (('/etc/hosts', b'127.0.0.1 localhost\n::1 localhost\n'), ('/etc/nsswitch.conf', hosts_lookup)):
+    name_files = [('/etc/hosts', b'127.0.0.1 localhost\n::1 localhost\n'), ('/etc/nsswitch.conf', hosts_lookup)]
+    if setup_cache:
+        # The only resolver is pasta's DNS forwarder (start_setup_sandbox), never the host's own resolver address.
+        name_files.append(('/etc/resolv.conf', ('nameserver ' + SETUP_DNS + '\n').encode()))
+    for target, body in name_files:
         name_fd=os.memfd_create('dot-host-name')
         os.write(name_fd,body)
         os.lseek(name_fd,0,0)
@@ -132,7 +218,10 @@ if sys.argv[1] != '--inside':
                 '--setenv', 'DOTNET_CLI_TELEMETRY_OPTOUT', '1',
                 '--', '/usr/bin/python3', '/supervisor.py', '--inside', str(read_fd)]
     try:
-        child = subprocess.Popen(command, pass_fds=[read_fd,*extra_fds], stdin=sys.stdin)
+        if setup_cache:
+            child = start_setup_sandbox(command, [read_fd, *extra_fds])
+        else:
+            child = subprocess.Popen(command, pass_fds=[read_fd,*extra_fds], stdin=sys.stdin)
     except BaseException:
         os.close(write_fd)
         raise
