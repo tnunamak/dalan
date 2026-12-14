@@ -10,7 +10,7 @@
   },
   "P2-2": {
     "tests": [
-      { "file": "scripts/w2-effect-fence-test.mjs", "test": "accepted turn rechecks live reference at actual start" }
+      { "file": "scripts/w2-effects-test.mjs", "test": "startRead withholds after a digest, size or authority change and never returns old bytes" }
     ],
     "deferral": {
       "version": "0.9",
@@ -42,7 +42,8 @@
   },
   "P2-6": {
     "tests": [
-      { "file": "scripts/w2-effect-fence-test.mjs", "test": "native and receiver contenders share one qualified permit" }
+      { "file": "scripts/w2-effects-test.mjs", "test": "native and receiver are two callers of one reserve: only the first acquires" },
+      { "file": "scripts/w2-effects-test.mjs", "test": "real gates: policy, installation and incarnation refuse continuation with typed reasons; attention only honours quiet hours" }
     ],
     "deferral": {
       "version": "0.9",
