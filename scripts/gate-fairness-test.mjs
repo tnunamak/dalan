@@ -32,7 +32,11 @@ const tickNamed = (s, limits) => {
 };
 // Each estimate, reached: one hourly estimate per kind, and the 24 h estimate.
 const gates = {
-  claims_per_hour: { limits: { ...base, maxClaimsPerHour: 1 }, trip: s => { submit(s, 'burn', 'normal'); s.claim('burn', 'dot', 'local-principal', 6); } },
+  claims_per_hour: { limits: { ...base, maxClaimsPerHour: 1 }, trip: s => {
+    // v3 W1.1: the burn claim must not bypass the queued work's service order, so it uses its own profile.
+    submit(s, 'burn', 'normal'); s.db.prepare(`UPDATE assignments SET required_capabilities='["w1-burn"]' WHERE request_id='burn'`).run();
+    s.claim('burn', 'dot', 'local-principal', 6);
+  } },
   tool_calls_per_hour: { limits: { ...base, maxToolCallsPerHour: 5 }, trip: s => calls(s, 6) },
   response_bytes_per_hour: { limits: { ...base, maxResponseBytesPerHour: 100000 }, trip: s => { s.recordWorkerCall('dot', 'read_file'); s.recordResponseBytes('dot', 'read_file', 100000); } },
   tool_calls_per_24h: { limits: { ...base, maxToolCallsPerHour: 100000, maxToolCallsPer24h: 10 }, trip: s => calls(s, 11) },
@@ -51,11 +55,17 @@ try {
       now += age;
       normals.push(`n_${now}`); submit(s, normals.at(-1), 'normal');
       const ids = s.listPending().map(x => x.request_id);
-      assert(ids.join() === [...normals, 'bg1', 'bg2'].join(), `normal first (oldest first), background after, at any normal age: ${ids}`);
+      // v3 W1.1 (target-architecture-v3.md line 104): one H,H,H,L pointer per domain gives background every fourth grant.
+      const ring = [], h = [...normals], l = ['bg1', 'bg2'];
+      for (let i = 0; h.length || l.length; i++) ring.push((i % 4 === 3 ? l.shift() : h.shift()) ?? (h.shift() ?? l.shift()));
+      assert(ids.join() === ring.join(), `normal oldest first, background every fourth position: ${ids}`);
       const rows = s.queuedRows().map(x => x.request_id);
       assert(rows.join() === ids.join(), `queuedRows must match list_pending order: ${rows} vs ${ids}`);
     }
-    assert(s.claim('bg1', 'dot', 'local-principal', 6).claim_id, 'background claim must not be refused because normal work is waiting');
+    // v3 W1.1: an exact-ID claim cannot bypass the chosen order; background is granted at the fourth grant.
+    let threw = false; try { s.claim('bg1', 'dot', 'local-principal', 6); } catch (error) { threw = /allocation_order/.test(error.message); }
+    assert(threw, 'an exact-ID claim of background ahead of its turn is refused with allocation_order');
+    for (const id of ['n1', normals[1], normals[2], 'bg1']) assert(s.claim(id, 'dot', 'local-principal', 6).claim_id, `chooser head ${id} granted`);
     assert(s.db.prepare("SELECT count(*) n FROM assignments WHERE status='queued' AND priority='normal'").get().n > 0, 'normal work still queued after the background claim');
     s.db.close();
     console.log('PASS priority orders list_pending and queuedRows, never hides or refuses background work');
@@ -77,8 +87,9 @@ try {
     now += 2 * MIN; poll(1);
     assert(s.get('n1').skipped_by_worker !== null, 'ten minutes claimable, never claimed: marked: ' + JSON.stringify(s.get('n1').skipped_by_worker));
     assert(s.get('n2').skipped_by_worker === null && s.get('bg1').skipped_by_worker === null, 'only the item in the claimable position is marked');
-    assert(s.listPending().map(x => x.request_id).join() === 'n2,n1,bg1', 'skipped normal goes behind its normal peers: ' + s.listPending().map(x => x.request_id));
-    assert(s.queuedRows().map(x => x.request_id).join() === 'n2,n1,bg1', 'queuedRows follows');
+    // v3 W1.1 (line 104): FIFO by service sequence within a class, no additional aging, so the mark no longer reorders.
+    assert(s.listPending().map(x => x.request_id).join() === 'n1,n2,bg1', 'skipped normal keeps its service position: ' + s.listPending().map(x => x.request_id));
+    assert(s.queuedRows().map(x => x.request_id).join() === 'n1,n2,bg1', 'queuedRows follows');
     const st = s.status({ limits: base });
     assert(st.skipped_by_worker.count === 1 && st.skipped_by_worker.request_ids.join() === 'n1', 'status.skipped_by_worker: ' + JSON.stringify(st.skipped_by_worker));
     assert(s.claim('n1', 'dot', 'local-principal', 6).claim_id && s.get('n1').skipped_by_worker === null && s.skippedByDot().length === 0, 'claim clears the mark');
@@ -89,7 +100,11 @@ try {
   // Passed over: claims of items listed behind it, which the worker saw it list, mark it at the third.
   {
     const s = fresh('passed-over');
-    for (const id of ['old', 'b1', 'b2', 'b3', 'b4']) { submit(s, id, 'background'); now += 1000; }
+    // v3 W1.1: within one fairness domain an exact-ID claim cannot pass over the head, so 'old' is in
+    // a different compatibility profile (its own required capabilities) of the same execution class.
+    submit(s, 'old', 'background'); now += 1000;
+    s.db.prepare(`UPDATE assignments SET required_capabilities='["w1-fixture-profile"]' WHERE request_id='old'`).run();
+    for (const id of ['b1', 'b2', 'b3', 'b4']) { submit(s, id, 'background'); now += 1000; }
     const claim = id => { now += 1000; s.claim(id, 'dot', 'local-principal', 6); };
     claim('b1'); // 'old' was never listed to the worker: new work ordering ahead of an unseen item is not a pass-over
     assert(s.get('old').skipped_by_worker === null && s.db.prepare("SELECT passed_over n FROM assignments WHERE request_id='old'").get().n === 0, 'an item the worker has not listed is not passed over');
@@ -99,6 +114,7 @@ try {
     claim('b4');
     assert(s.get('old').skipped_by_worker?.passed_over === 3, 'third pass-over marks: ' + JSON.stringify(s.get('old').skipped_by_worker));
     now += 4 * MIN; submit(s, 'b5', 'background'); now += 1000; submit(s, 'b6', 'background'); now += 1000;
+    s.db.prepare(`UPDATE assignments SET required_capabilities='["w1-fixture-profile"]' WHERE request_id='b5'`).run();
     claim('b6'); // b5 ordered ahead of b6 but listed after the worker's last poll: not a pass-over
     assert(s.db.prepare("SELECT passed_over n FROM assignments WHERE request_id='b5'").get().n === 0, 'unseen item: no pass-over');
     s.db.close();

@@ -45,6 +45,8 @@ import {localAttachmentPublicationRestriction,assertOrdinaryLocalAttachmentBound
 import {migrateLocalAttachmentRoute} from './local-attachment-route.mjs';
 import {migrateLocalAttachmentVerifications,hasSettledLocalAttachmentAcceptance,LOCAL_ATTACHMENT_ENVELOPE} from './local-attachment-result-route.mjs';
 import {migrateJobRetention} from './job-retention.mjs';
+import {DALAN_VERSION} from './contract-versions.mjs';
+import {migrateW1Chooser,w1Domain,w1ClassOf,w1ClassCompare,w1RingPick,w1ServiceOrder,allocationOrderError,allocationContendedError,scanInProgressError,legacyAdmissionClosedError,w1LegacyAdmissionClosed,w1IsLegacyRow,W1_SERVICE_RING,W1_DISCOVERY_WINDOW_M,W1_DISCOVERY_MIN_SLICE_S,W1_DISCOVERY_SLICES_PER_CALL,W1_DISCOVERY_BOUND_SOURCE} from './w1-chooser.mjs';
 import {declareOrdinaryRetentionInTransaction,readOrdinaryRetention} from './ordinary-retention.mjs';
 import {migrateRequesterAllowance} from './requester-allowance.mjs';
 import {migrateScopeConfirmations,consumeConfirmation,repoConfirmed} from './scope-confirmation.mjs';
@@ -295,6 +297,8 @@ const triageFields=(payload,row)=>{
 // Only a submit and a real requeue after a claim ended move a job back. sweepExpired's 'expired_requeued' renews a learned deadline on a
 // job that never left the queue, so it does not count: the longest waiters must not fall behind new work.
 const queueStampSql=table=>queuedAtFor(table," AND l.reason IS NOT 'expired_requeued'");
+// The queued-row fields the pending listing and the W1 claim gate both classify.
+const PENDING_COLUMNS="request_id,consumer,payload,target_worker,execution,required_capabilities,delivery,created_at,priority,caller_waiting,review,reserve_hold,skipped_at,service_sequence,EXISTS(SELECT 1 FROM pr_claim_blocks b WHERE b.request_id=assignments.request_id) stale_pr,EXISTS(SELECT 1 FROM local_attachment_bindings b WHERE b.work=assignments.request_id) attachment_unqualified";
 const listOrder=(legacy,stamp)=>`CASE WHEN priority='background' THEN 2 WHEN caller_waiting=1 THEN 0 ELSE 1 END,CASE WHEN ${legacy?1:0} THEN skipped_at IS NOT NULL ELSE 0 END,${stamp??'created_at'},rowid`;
 // An item is marked skipped_by_worker when the worker passes it over, by either of two signals:
 //  - passed over: the worker claimed an assignment listed after it, SKIP_AFTER_PASSED times, while it had listed this one within
@@ -575,6 +579,8 @@ export class Store {
     this.reserveIdleMinutesCache=new Map();
     this.batchSettlements=new Map();
     this.limits=options.limits??{...defaultRedeliveryLimits};
+    this.w1Discovery=options.w1Discovery??null; // test-only override of the W1 discovery window and slices per call
+    this.w1Release=options.release??DALAN_VERSION; // the running release; a test may name another to cross the W1-19 cutover
     this.skipExpireMs=options.skipExpireMs??6*3600000;
     this.connectionIsLive=options.connectionIsLive??null;
     this.repositoryReady=options.repositoryReady??(()=>true);
@@ -1620,6 +1626,7 @@ export class Store {
         served_chunks INTEGER NOT NULL, all_chunks INTEGER NOT NULL,
         PRIMARY KEY(request_id,epoch,sha256)
       ) WITHOUT ROWID;`);
+      migrateW1Chooser(this.db);
       // Which spelling of the fix-loop source this database stores. Schemas created before the rename list the earlier
       // spelling in the CHECK constraint on assignments.source; newer schemas list only the neutral one.
       this.legacyFixNames=!!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='assignments' AND instr(sql,?)>0").get(`'${legacyFixLoopName}'`);
@@ -2959,8 +2966,9 @@ export class Store {
   }
   // Queued assignments in list_pending order (waiting normal before other normal, then background and oldest) with queued_at (see queuedAt).
   queuedRows(blocked=this.destinationBlockRecheck()) {
-    return this.db.prepare(`SELECT a.request_id,a.payload,a.priority,a.caller_waiting,a.target_worker,a.execution,a.delivery,${queuedAt} queued_at FROM assignments a WHERE a.status='queued' AND a.cancelled_at IS NULL AND ${live(this.nowMs())} AND ${noPrClaimBlock('a')} ORDER BY ${listOrder(this.workers.legacy,this.orderStamp('a'))}`).all()
-      .filter(row=>!isReleaseProbeRow(row)&&!blocked(row.request_id,row)&&this.repositoryOfferReady(JSON.parse(row.payload),row.target_worker));
+    // W1.1: re-wakes name work in the chooser's service order, the order claim() grants.
+    return this.w1Arrange(this.db.prepare(`SELECT a.request_id,a.payload,a.priority,a.caller_waiting,a.target_worker,a.execution,a.required_capabilities,a.service_sequence,a.reserve_hold,a.delivery,${queuedAt} queued_at FROM assignments a WHERE a.status='queued' AND a.cancelled_at IS NULL AND ${live(this.nowMs())} AND ${noPrClaimBlock('a')} ORDER BY ${listOrder(this.workers.legacy,this.orderStamp('a'))}`).all()
+      .filter(row=>!isReleaseProbeRow(row)&&!blocked(row.request_id,row)&&this.repositoryOfferReady(JSON.parse(row.payload),row.target_worker)),{fillerOpen:true});
   }
   // Break intervals [since, until or open] in ms. Owner since never reaches back before the previous break's end, so they are disjoint.
   breakIntervals(worker='dot') {
@@ -4921,31 +4929,177 @@ export class Store {
     if(!Number.isInteger(limit)||limit<0||limit>50)throw new Error('invalid batch ready limit');
     return limit===0?[]:this.listPending(worker,{batch:true,batchReadyLimit:limit});
   }
+  // Shared by the pending listing and the W1 claim gate so both judge one selectable set.
+  pendingVisible(a,worker,batch) {
+    return !isReleaseProbeRow(a)&&this.mayAct(worker,a.request_id)&&this.protocolListingLive(a.request_id)&&this.repositoryOfferReady(JSON.parse(a.payload),worker)&&(!batch||!this.isProtocolJob(a.request_id)&&!this.pullQueue.row(a.request_id));
+  }
+  pendingBlocked(a,blocked) { return !!a.attachment_unqualified||!!a.stale_pr||blocked(a.request_id,a); }
+  // W1 v3-silent: the chooser orders ordinary queued assignments. Protocol jobs and pull-queue
+  // orders are claimed through their own routes and are not yet in its domains.
+  w1Chooses(a) { return !this.isProtocolJob(a.request_id)&&!this.pullQueue.row(a.request_id); }
+  w1Pointer(domainKey) { return this.db.prepare('SELECT next_index FROM w1_domain_pointer WHERE domain=?').get(domainKey)?.next_index??0; }
+  // Reorder the selectable rows of each domain into the chooser's service order. Each domain keeps
+  // the list positions it already had, so only the order inside a domain changes.
+  w1Arrange(rows,{fillerOpen,reservedId=null,excluded=null}) {
+    const groups=new Map();
+    const slots=rows.map(row=>{
+      if(row.blocked||!(row.reserve_hold===1||fillerOpen)||excluded?.(row)||!this.w1Chooses(row))return null;
+      const key=w1Domain(row).key;
+      if(!groups.has(key))groups.set(key,[]);
+      groups.get(key).push(row);
+      return key;
+    });
+    const ordered=new Map([...groups].map(([key,list])=>[key,w1ServiceOrder(list,this.w1Pointer(key),reservedId).map(x=>x.row)]));
+    return rows.map((row,i)=>slots[i]===null?row:ordered.get(slots[i]).shift());
+  }
+  // The selectable predicate for one claim route; the same rules the listing applies for it.
+  w1Selection(worker,{batch=false,handoff=false}={}) {
+    const blocked=this.destinationBlockRecheck();
+    const reservedId=this.admissionReservation(worker)?.request_id??null;
+    const fillerOpen=!(this.activeCallerReserve(worker)>0)||this.fillerRoom(worker)>0;
+    const legacy=this.workers.legacy, legacyClosed=w1LegacyAdmissionClosed(this.w1Release);
+    return {reservedId:handoff?null:reservedId,selectable:row=>this.pendingVisible(row,worker,batch)&&!this.pendingBlocked(row,blocked)&&
+      !(legacyClosed&&w1IsLegacyRow(row))&&
+      (row.reserve_hold===1||fillerOpen)&&this.w1Chooses(row)&&(!batch||!legacy||row.skipped_at===null)&&
+      (!handoff||row.request_id!==reservedId&&!this.handoffLapsed(row.request_id,worker))};
+  }
+  w1DiscoveryLimits() {
+    const m=this.w1Discovery?.window??W1_DISCOVERY_WINDOW_M, slices=this.w1Discovery?.slicesPerCall??W1_DISCOVERY_SLICES_PER_CALL;
+    if(!Number.isSafeInteger(m)||m<W1_DISCOVERY_MIN_SLICE_S||!Number.isSafeInteger(slices)||slices<1)throw new Error('invalid W1 discovery window');
+    return {m,slices};
+  }
+  // v3 W1.1 transactional chooser for a fresh grant of queued request a. Runs inside the claim
+  // transaction after every per-request refusal, so a refusal never reaches it. Returns
+  // {domain,index} for the commit, {w1_scan} when the persisted pass needs another call, or null
+  // when the request is outside the chooser's selectable set (its own admission rules decide).
+  // Throws allocation_order when another request is the chosen head; that rolls back everything.
+  w1GateInTransaction(a,worker,route={}) {
+    if(!this.db.isTransaction)protocolError('transaction_required');
+    // Amendment 6 W1-19: after the contract-v1 submit cutover a queued legacy job gets no fresh grant.
+    if(a.status==='queued'&&w1IsLegacyRow(a)&&w1LegacyAdmissionClosed(this.w1Release))throw legacyAdmissionClosedError(a.request_id);
+    if(a.status!=='queued'||!this.w1Chooses(a))return null;
+    const domain=w1Domain(a), {m,slices}=this.w1DiscoveryLimits();
+    const {selectable,reservedId}=this.w1Selection(worker,route);
+    const inDomain=`status='queued' AND target_worker=? AND execution=? AND required_capabilities IS ?
+      AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=assignments.request_id) AND ${live(this.nowMs())}`;
+    const keys=[domain.pool,domain.execution,domain.required_capabilities];
+    const one=this.db.prepare(`SELECT ${PENDING_COLUMNS} FROM assignments WHERE request_id=? AND ${inDomain}`);
+    const requested=one.get(a.request_id,...keys);
+    if(!requested||!selectable(requested))return null;
+    const page=this.db.prepare(`SELECT ${PENDING_COLUMNS} FROM assignments WHERE ${inDomain}
+      AND service_sequence>? AND service_sequence<=? ORDER BY service_sequence,request_id LIMIT ?`);
+    const better=(cls,row,best)=>!best||w1ClassCompare(cls)(row,best)<0;
+    let scan=this.db.prepare('SELECT * FROM w1_scan WHERE domain=?').get(domain.key)??null, persisted=!!scan;
+    let best={H:null,L:null};
+    if(scan) {
+      // Revalidate what the earlier slices found; a candidate that left or became ineligible restarts the pass.
+      for(const [cls,id] of [['H',scan.best_h],['L',scan.best_l]]) if(id!==null) {
+        const row=one.get(id,...keys);
+        if(row&&selectable(row))best[cls]=row; else scan=null;
+      }
+      if(!scan)best={H:null,L:null};
+    }
+    for(let slice=0,passes=0;;slice++) {
+      if(scan&&scan.cursor>=scan.high_water&&!best.H&&!best.L&&passes++===0) {
+        // An exhausted pass with no candidate captures the next high-water, never reports no work.
+        scan=null;
+      }
+      if(!scan) {
+        const high=this.db.prepare(`SELECT max(service_sequence) n FROM assignments WHERE ${inDomain}`).get(...keys).n;
+        scan={domain:domain.key,high_water:high??0,cursor:0,best_h:null,best_l:null,slices:0,pass_started_at:this.stamp()};
+      }
+      if(scan.cursor>=scan.high_water)break;
+      if(slice>=slices) {
+        // A progressing nonfinal slice is durable: the next call resumes this cursor and high-water.
+        this.db.prepare(`INSERT INTO w1_scan(domain,high_water,cursor,best_h,best_l,slices,pass_started_at) VALUES(?,?,?,?,?,?,?)
+          ON CONFLICT(domain) DO UPDATE SET high_water=excluded.high_water,cursor=excluded.cursor,best_h=excluded.best_h,best_l=excluded.best_l,slices=excluded.slices,pass_started_at=excluded.pass_started_at`)
+          .run(scan.domain,scan.high_water,scan.cursor,best.H?.request_id??null,best.L?.request_id??null,scan.slices,scan.pass_started_at);
+        return {w1_scan:{high_water:scan.high_water,cursor:scan.cursor}};
+      }
+      const rows=page.all(...keys,scan.cursor,scan.high_water,m);
+      for(const row of rows) {
+        if(!selectable(row))continue;
+        const cls=w1ClassOf(row);
+        if(better(cls,row,best[cls]))best[cls]=row;
+      }
+      scan.cursor=rows.length<m?scan.high_water:rows.at(-1).service_sequence;
+      scan.slices++;
+    }
+    if(persisted)this.db.prepare('DELETE FROM w1_scan WHERE domain=?').run(domain.key);
+    const pointer=this.w1Pointer(domain.key);
+    const reserved=reservedId===null?null:one.get(reservedId,...keys);
+    let head,index;
+    if(reserved&&selectable(reserved)) {
+      head=reserved; index=w1RingPick(pointer,cls=>cls===w1ClassOf(reserved));
+    } else {
+      index=w1RingPick(pointer,cls=>!!best[cls]);
+      head=index===null?null:best[W1_SERVICE_RING[index]];
+    }
+    // The requested row is selectable and in the pass, so a head exists. It may still be newer than a
+    // persisted high-water: it queued beyond H and waits for the next pass.
+    if(head?.request_id!==a.request_id)throw allocationOrderError(a.request_id);
+    return {domain:domain.key,index,service_sequence:a.service_sequence};
+  }
+  // On a committed grant at ring position j, store (j + 1) mod 4 in the same transaction.
+  w1CommitInTransaction(choice,id) {
+    if(!choice?.domain)return;
+    this.db.prepare(`INSERT INTO w1_domain_pointer(domain,next_index,generation,last_request_id,last_service_sequence,updated_at) VALUES(?,?,1,?,?,?)
+      ON CONFLICT(domain) DO UPDATE SET next_index=excluded.next_index,generation=generation+1,last_request_id=excluded.last_request_id,
+        last_service_sequence=excluded.last_service_sequence,updated_at=excluded.updated_at`)
+      .run(choice.domain,(choice.index+1)%W1_SERVICE_RING.length,id,choice.service_sequence??null,this.stamp());
+  }
+  // Read-only view for dalan status: per domain, the pointer, the discovery pass and the head.
+  w1AllocationStatus() {
+    const domains=new Map();
+    const add=key=>{
+      if(!domains.has(key)) {
+        const [pool,profile]=JSON.parse(key);
+        domains.set(key,{pool,profile,execution:null,pointer_index:0,next_class:W1_SERVICE_RING[0],grants:0,queued:0,head_service_sequence:null,
+          scan:null,discovery:{qualified:false,bound_source:W1_DISCOVERY_BOUND_SOURCE,reason:'no W4 admission bound is declared for this profile',window_m:this.w1DiscoveryLimits().m,min_slice_s:W1_DISCOVERY_MIN_SLICE_S}});
+      }
+      return domains.get(key);
+    };
+    for(const row of this.db.prepare("SELECT target_worker,execution,required_capabilities,count(*) n,min(service_sequence) head FROM assignments WHERE status='queued' AND cancelled_at IS NULL GROUP BY target_worker,execution,required_capabilities").all()) {
+      const d=w1Domain(row), entry=add(d.key);
+      entry.execution=d.execution; entry.queued+=row.n;
+      entry.head_service_sequence=entry.head_service_sequence===null?row.head:Math.min(entry.head_service_sequence,row.head);
+    }
+    for(const row of this.db.prepare('SELECT * FROM w1_domain_pointer').all()) {
+      const entry=add(row.domain);
+      entry.pointer_index=row.next_index; entry.next_class=W1_SERVICE_RING[row.next_index]; entry.grants=row.generation;
+    }
+    for(const row of this.db.prepare('SELECT * FROM w1_scan').all())
+      add(row.domain).scan={state:'scan_in_progress',high_water:row.high_water,cursor:row.cursor,slices:row.slices,pass_started_at:row.pass_started_at};
+    return {ring:[...W1_SERVICE_RING],domains:[...domains.values()]};
+  }
   listPending(worker='dot',{batch=false,handoffExclusions=null,signalCount=false,includeDeferred=false,pickupIds=null,batchReadyLimit=null}={}) {
     const blocked=this.destinationBlockRecheck();
     const reservedId=this.admissionReservation(worker)?.request_id;
     const reserveOrder=(a,b)=>Number(b.request_id===reservedId)-Number(a.request_id===reservedId);
     let filler=!includeDeferred&&this.activeCallerReserve(worker)>0?this.fillerRoom(worker):Infinity;
     const stream=batchReadyLimit!==null;
-    const query=this.db.prepare(`SELECT request_id,payload,target_worker,execution,delivery,created_at,priority,review,reserve_hold,EXISTS(SELECT 1 FROM pr_claim_blocks b WHERE b.request_id=assignments.request_id) stale_pr,EXISTS(SELECT 1 FROM local_attachment_bindings b WHERE b.work=assignments.request_id) attachment_unqualified FROM assignments WHERE status='queued' AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=assignments.request_id) AND ${live(this.nowMs())}${batch&&this.workers.legacy?' AND skipped_at IS NULL':''}${signalCount||stream?' AND target_worker=?':''} ORDER BY ${stream?'CASE WHEN request_id=? THEN 0 ELSE 1 END,':''}${listOrder(this.workers.legacy,this.orderStamp('assignments'))}`);
+    const query=this.db.prepare(`SELECT ${PENDING_COLUMNS} FROM assignments WHERE status='queued' AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=assignments.request_id) AND ${live(this.nowMs())}${batch&&this.workers.legacy?' AND skipped_at IS NULL':''}${signalCount||stream?' AND target_worker=?':''} ORDER BY ${stream?'CASE WHEN request_id=? THEN 0 ELSE 1 END,':''}${listOrder(this.workers.legacy,this.orderStamp('assignments'))}`);
     const bindings=[...(signalCount||stream?[worker]:[]),...(stream?[reservedId??null]:[])];
-    const visible=a=>!isReleaseProbeRow(a)&&this.mayAct(worker,a.request_id)&&this.protocolListingLive(a.request_id)&&this.repositoryOfferReady(JSON.parse(a.payload),worker)&&(!batch||!this.isProtocolJob(a.request_id)&&!this.pullQueue.row(a.request_id));
-    const classify=a=>({...a,blocked:!!a.attachment_unqualified||!!a.stale_pr||blocked(a.request_id,a)});
+    const visible=a=>this.pendingVisible(a,worker,batch);
+    const classify=a=>({...a,blocked:this.pendingBlocked(a,blocked)});
     const display=a=>({kind:'assignment',request_id:a.request_id,title:JSON.parse(a.payload).brief.slice(0,160),created_at:a.created_at,...(a.blocked?{blocked:true,...(a.attachment_unqualified?{block_reason:'attachment_recipient_unavailable'}:a.stale_pr?{block_reason:'pr_head_mismatch'}:{})}:triageFields(JSON.parse(a.payload),a))});
+    // W1.1: within each fairness domain the listing follows the chooser's service order, so the
+    // first listed job of a domain is the one claim() will grant. A finish handoff never takes the
+    // reserved job or a lapsed one, so its order is computed without them.
+    const handoffExcluded=handoffExclusions===null?null:a=>a.request_id===reservedId||this.handoffLapsed(a.request_id,worker);
+    const arrange=rows=>signalCount?rows:this.w1Arrange(rows,{fillerOpen:filler>0,reservedId:handoffExcluded?null:reservedId??null,excluded:handoffExcluded});
     if(stream) {
       const ready=[];
-      // Rows already have reservation/priority/queue order. Continue through
+      // Rows have reservation and chooser order. Continue through
       // filtered or blocked rows, retaining at most the requested ready prefix.
-      for(const row of query.iterate(...bindings)) {
-        if(!visible(row))continue;
-        const candidate=classify(row);
+      for(const candidate of arrange(query.all(...bindings).filter(visible).map(classify))) {
         if(candidate.blocked||candidate.reserve_hold!==1&&!(filler-- > 0))continue;
         ready.push(display(candidate));
         if(ready.length===batchReadyLimit)break;
       }
       return ready;
     }
-    const assignments=query.all(...bindings).filter(visible).map(classify)
+    const assignments=arrange(query.all(...bindings).filter(visible).map(classify))
       .sort((a,b)=>Number(a.blocked)-Number(b.blocked)||reserveOrder(a,b))
       .filter(a=>handoffExclusions===null||!a.blocked&&a.request_id!==reservedId&&!handoffExclusions.has(a.request_id)&&!this.handoffLapsed(a.request_id,worker))
       .filter(a=>a.reserve_hold===1||filler-- > 0);
@@ -5068,7 +5222,7 @@ export class Store {
   }
   claim(id,claimant,subject='local-principal',capacity=1,preflight=null,worker='dot',acquisitionId=null,leaseMs=this.limits.leaseMs,ctx=null,connectionId=null,batchMode=null,runTimeoutMs=null,handoffStartMs=null,runCap=null) {
     const requestedLeaseMs=arguments[7]??null;
-    const claim=this.destinationOutcome(this.transaction(()=>{
+    const claim=this.destinationOutcome(this.w1Contended(id,()=>this.transaction(()=>{
       if(batchMode==='queued') {
         const selected=this.db.prepare('SELECT status,skipped_at FROM assignments WHERE request_id=?').get(id);
         if(selected?.status!=='queued'||(this.workers.legacy&&selected.skipped_at!==null)) throw new Error('batch assignment no longer eligible');
@@ -5078,9 +5232,20 @@ export class Store {
       return this.isProtocolJob(id)
         ?this.protocolClaimInTransaction(id,claimant,subject,capacity,preflight,worker,acquisitionId,leaseMs,ctx?{...ctx,requestedLeaseMs}:ctx,connectionId,runCap)
         :this.claimInTransaction(id,claimant,subject,capacity,preflight,worker,acquisitionId,leaseMs,connectionId,runTimeoutMs,batchMode,handoffStartMs,runCap);
-    }));
+    })));
+    // The scan cursor committed above; the caller sees scan-in-progress, not "no work".
+    if(claim?.w1_scan_in_progress) throw scanInProgressError(id,claim.w1_scan_in_progress);
     if(claim?.lease_expired_repeatedly) throw new Error(JSON.stringify({error:'lease_expired_repeatedly',message:`Assignment ${id} ended: its claim lease expired ${claim.lease_expired_repeatedly.count} times without a finish, so the bridge closed it as failed and kept what the worker left behind. Nothing more is needed for ${id}; your other assignments are unaffected.`,request_id:id}));
     return nonterminalOutcome(id,{...claim,...this.heartbeatForHeldClaim(id,claim.claim_id,worker)});
+  }
+  // A racing loser that cannot take the write lock gets allocation_contended: nothing was
+  // granted, charged or aged out, and its queue position is unchanged (v3 W1.1).
+  w1Contended(id,run) {
+    try { return run(); }
+    catch(error) {
+      if(error?.errcode===5||error?.errcode===6||/database is (locked|busy)|SQLITE_BUSY/.test(String(error?.message)))throw allocationContendedError(id);
+      throw error;
+    }
   }
   claimInTransaction(id,claimant,subject='local-principal',capacity=1,preflight=null,worker='dot',acquisitionId=null,leaseMs=this.limits.leaseMs,connectionId=null,runTimeoutMs=null,batchMode=null,handoffStartMs=null,runCap=null) {
     if(!this.db.isTransaction)protocolError('transaction_required');
@@ -5144,6 +5309,10 @@ export class Store {
     this.assertClaimGap(id,subject,worker,active);
     this.recordPrPreflight(id,'claim',JSON.parse(a.payload),preflight,!!old);
     if(preflight) this.clearPrClaimMismatch(id,preflight);
+    // v3 W1.1: a fresh grant of queued work passes the one transactional chooser, after every
+    // refusal above, so a refusal or preview never moves the pointer or consumes a position.
+    const w1Choice=this.w1GateInTransaction(a,worker,{batch:batchMode==='queued',handoff:handoffStartMs!==null});
+    if(w1Choice?.w1_scan) return {w1_scan_in_progress:{request_id:id,...w1Choice.w1_scan}};
     if(takeover) {
       const capped=this.workerRunCapEnded(old),unstarted=this.handoffAwaitingStart(old),silent=!this.deadlineExpired(old);
       const why=capped?'run_cap_ended':unstarted?'handoff_start_expired':this.expiryReason(old,silent);
@@ -5177,6 +5346,7 @@ export class Store {
     this.db.prepare('DELETE FROM admission_reservations WHERE request_id=?').run(id);
     this.openStartDeadline(a,worker,claimId,claimedAt);
     this.markBatchGrant(id,acquisitionId,batchMode);
+    this.w1CommitInTransaction(w1Choice,id);
     this.lifecycle(id,'claimed',`worker:${subject}`,takeover?'takeover':old?'reclaim':'new',{claim_id:claimId,epoch:old?old.epoch+1:1,worker});
     this.db.prepare('DELETE FROM claim_denials WHERE request_id=?').run(id);
     return {...(old?this.takePreviousRunNotice(id,claimId):{}),request_id:id,claim_id:claimId,epoch:old?old.epoch+1:1,assignment:JSON.parse(a.payload),owner_notes:this.ownerNotes(id),duplicate:false,guidance:this.guidanceFor(worker,JSON.parse(a.payload)),...this.destinationGrantedInTransaction(id)};

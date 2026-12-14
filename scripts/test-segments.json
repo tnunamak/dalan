@@ -686,5 +686,6 @@
   "node scripts/cancel-route-propagation-test.mjs",
   "node scripts/inbox-uncertain-delivery-e2e.mjs",
   "node --test scripts/w5-verification-environment-test.mjs",
-  "node --test scripts/assignment-input-pin-test.mjs"
+  "node --test scripts/assignment-input-pin-test.mjs",
+  "node --test src/w1-chooser.test.mjs"
 ]

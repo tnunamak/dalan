@@ -27,7 +27,10 @@ const unscopedIgnored=new Set(['alert_cursors','alert_episodes','break_notices',
 const unscopedCompared=new Set(['relationships','continuing_subagents','hosted_run_caps','messages','subscriptions','t3_audit','registered_tools','tool_grants','tool_registry_log',
   'tool_outbox','tool_idempotency','tool_post_log','tool_registry_meta','worker_sessions',
   'worker_instruction_releases','worker_instruction_input_shapes','worker_instruction_tool_shapes',
-  'worker_instruction_receipts','worker_instruction_session_events','w2_bindings','w2_owner_policy','w2_installations','w2_installation_keys','w2_installation_credentials','w2_installation_fences']);
+  'worker_instruction_receipts','worker_instruction_session_events','w2_bindings','w2_owner_policy','w2_installations','w2_installation_keys','w2_installation_credentials','w2_installation_fences',
+  // W1.1 chooser state is per fairness domain: a refusal, preview or contention never moves the pointer,
+  // the service counter or the discovery pass.
+  'w1_domain_pointer','w1_service_counter','w1_scan']);
 
 // Only these attachment tables use work as the assignment foreign identity.
 const workScoped=new Set(['local_attachment_bindings','local_attachment_manifests','local_attachment_receipts','local_attachment_verifications','local_attachment_refusals']);

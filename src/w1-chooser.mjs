@@ -1,0 +1,141 @@
+// W1.1 transactional chooser: the pure ordering rules shared by the Store's claim gate and its
+// pending listing. The Store owns the persisted pointer, service sequence and discovery pass;
+// this module only orders rows it is given. Names follow docs/design/target-architecture-v3.md W1.1.
+import { createHash } from 'node:crypto';
+import { DALAN_VERSION } from './contract-versions.mjs';
+import { UNNAMED_LEGACY } from './consumer.mjs';
+
+// Amendment 6 W1-10: H is ordinary work (priority 'normal'), L is 'background'.
+export const W1_PRIORITY_CLASS = Object.freeze({ normal: 'H', background: 'L' });
+// v3 W1.1: "One persisted H,H,H,L pointer per D".
+export const W1_SERVICE_RING = Object.freeze(['H', 'H', 'H', 'L']);
+// v3 W1.1: a qualified profile proves a finite bound N from W4 admission; none exists on this
+// bridge yet, so discovery is reported unqualified and no bounded scan claim is made.
+export const W1_DISCOVERY_BOUND_SOURCE = 'w4_admission_bound';
+// v3 W1.1 legacy sunset: rows queued before the chooser existed get sequences in their old order
+// and count like any other grant; there is no separate pointer or priority jump.
+export const W1_LEGACY_CLAIMS_COUNT_AGAINST_K = true;
+// Amendment 6 W1-19: legacy admission ends at the contract-v1 submit cutover (W2a-11; Amendment 5:
+// "From release 0.9.81 a contract-v1 submit with no named consumer is refused"). From that release a
+// queued legacy job (consumer unnamed-legacy) gets no fresh grant. A held legacy claim keeps its
+// rights: held work never passes the chooser, and it leaves only by stop proof or retirement.
+// The signal is the running release (contract-versions.mjs DALAN_VERSION), not a clock.
+export const W1_LEGACY_ADMISSION_CUTOVER_RELEASE = '0.9.81';
+const releaseParts = v => String(v).split(/[.+-]/).slice(0, 3).map(n => Number.parseInt(n, 10) || 0);
+export function w1LegacyAdmissionClosed(release = DALAN_VERSION) {
+  const have = releaseParts(release), cut = releaseParts(W1_LEGACY_ADMISSION_CUTOVER_RELEASE);
+  for (let i = 0; i < 3; i++) if (have[i] !== cut[i]) return have[i] > cut[i];
+  return true;
+}
+export const w1IsLegacyRow = row => row.consumer === UNNAMED_LEGACY;
+// v3 W1.1: each discovery window has at most M positions; each progressing slice covers at least S.
+export const W1_DISCOVERY_WINDOW_M = 64;
+export const W1_DISCOVERY_MIN_SLICE_S = 1;
+// W1 v3-silent: how many windows one claim transaction may scan before it commits the cursor and
+// answers scan_in_progress. 16 x 64 positions keeps a normal queue to one call.
+export const W1_DISCOVERY_SLICES_PER_CALL = 16;
+
+export const w1ClassOf = row => W1_PRIORITY_CLASS[row.priority === 'background' ? 'background' : 'normal'];
+
+// W1 v3-silent (owner default): pool = the target worker; profile = target worker + execution +
+// required-capabilities hash. Capabilities are hashed as stored, so differently spelled sets
+// split into separate profiles (v3: "if they differ, split profiles").
+export function w1Domain(row) {
+  const pool = row.target_worker ?? 'dot';
+  const execution = row.execution ?? 'host';
+  const capabilities = row.required_capabilities ?? null;
+  const profile = 'p_' + createHash('sha256').update(JSON.stringify([pool, execution, capabilities])).digest('hex').slice(0, 16);
+  return { key: JSON.stringify([pool, profile]), pool, profile, execution, required_capabilities: capabilities };
+}
+
+// v3 W1.1: FIFO by outstanding service sequence, then stable ID, within each class.
+// Amendment 6 W1-10: caller_waiting or any other requester-set label orders no job.
+const bySequence = (a, b) => (a.service_sequence ?? 0) - (b.service_sequence ?? 0) || (a.request_id < b.request_id ? -1 : a.request_id > b.request_id ? 1 : 0);
+export function w1ClassCompare() {
+  return bySequence;
+}
+
+// Starting at the stored index, inspect cyclic positions until the first class that has a candidate.
+export function w1RingPick(pointer, available) {
+  for (let k = 0; k < W1_SERVICE_RING.length; k++) {
+    const index = (pointer + k) % W1_SERVICE_RING.length;
+    if (available(W1_SERVICE_RING[index])) return index;
+  }
+  return null;
+}
+
+// The order the chooser would serve these selectable rows of one domain, simulating the pointer
+// as each grant commits. A live admission reservation was issued to the head at its time and
+// stays the head while it lasts (W1 v3-silent: a reservation preserves an earlier choice).
+export function w1ServiceOrder(rows, pointer, reservedId = null) {
+  const lists = { H: [], L: [] };
+  for (const row of rows) lists[w1ClassOf(row)].push(row);
+  lists.H.sort(w1ClassCompare('H'));
+  lists.L.sort(w1ClassCompare('L'));
+  const out = [];
+  let next = pointer;
+  const reserved = reservedId === null ? null : rows.find(row => row.request_id === reservedId);
+  if (reserved) {
+    const cls = w1ClassOf(reserved);
+    lists[cls].splice(lists[cls].indexOf(reserved), 1);
+    const index = w1RingPick(next, c => c === cls);
+    out.push({ row: reserved, index });
+    next = (index + 1) % W1_SERVICE_RING.length;
+  }
+  for (;;) {
+    const index = w1RingPick(next, cls => lists[cls].length > 0);
+    if (index === null) return out;
+    out.push({ row: lists[W1_SERVICE_RING[index]].shift(), index });
+    next = (index + 1) % W1_SERVICE_RING.length;
+  }
+}
+
+export const allocationOrderError = id => Object.assign(new Error(JSON.stringify({
+  error: 'allocation_order', request_id: id,
+  message: `Request ${id} is not next in its queue's service order, so it was not granted and nothing was charged. Call list_pending and claim the first listed job.`,
+})), { code: 'allocation_order' });
+export const allocationContendedError = id => Object.assign(new Error(JSON.stringify({
+  error: 'allocation_contended', request_id: id,
+  message: `Another grant held the queue while claiming ${id}; nothing was charged and its queue position is kept. Call claim again.`,
+})), { code: 'allocation_contended' });
+export const legacyAdmissionClosedError = id => Object.assign(new Error(JSON.stringify({
+  error: 'legacy_admission_closed', request_id: id, cutover_release: W1_LEGACY_ADMISSION_CUTOVER_RELEASE,
+  message: 'this job was admitted without a named consumer before the contract-v1 cutover; this release grants no new claim for it. Cancel it and submit it again with a named consumer.',
+})), { code: 'legacy_admission_closed' });
+export const scanInProgressError = (id, scan) => Object.assign(new Error(JSON.stringify({
+  error: 'scan_in_progress', request_id: id, high_water: scan.high_water, cursor: scan.cursor,
+  message: `The queue for ${id} is still being searched (position ${scan.cursor} of ${scan.high_water}); nothing was charged. Call claim again to continue the search.`,
+})), { code: 'scan_in_progress' });
+
+// Additive and idempotent, like the other unnumbered Store migrations. The triggers live in the
+// database, so every writer (including an older Dalan still open on it) gets a service sequence:
+// a first enqueue takes the next sequence, and any return to 'queued' after a committed grant
+// takes a new tail sequence (v3 W1.1). created_at stays the original arrival.
+export function migrateW1Chooser(db) {
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('assignments') WHERE name='service_sequence'").get())
+    db.exec('ALTER TABLE assignments ADD COLUMN service_sequence INTEGER');
+  db.exec(`CREATE TABLE IF NOT EXISTS w1_service_counter(
+      singleton INTEGER PRIMARY KEY CHECK(singleton=1), last INTEGER NOT NULL CHECK(last>=0));
+    CREATE TABLE IF NOT EXISTS w1_domain_pointer(
+      domain TEXT PRIMARY KEY, next_index INTEGER NOT NULL CHECK(next_index BETWEEN 0 AND 3),
+      generation INTEGER NOT NULL DEFAULT 0, last_request_id TEXT, last_service_sequence INTEGER, updated_at TEXT);
+    CREATE TABLE IF NOT EXISTS w1_scan(
+      domain TEXT PRIMARY KEY, high_water INTEGER NOT NULL, cursor INTEGER NOT NULL,
+      best_h TEXT, best_l TEXT, slices INTEGER NOT NULL DEFAULT 0, pass_started_at TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS assignments_w1_service ON assignments(status,service_sequence);`);
+  if (!db.prepare('SELECT 1 FROM w1_service_counter WHERE singleton=1').get())
+    db.prepare('INSERT INTO w1_service_counter(singleton,last) VALUES(1,?)')
+      .run(db.prepare('SELECT COALESCE(max(service_sequence),0) n FROM assignments').get().n);
+  // Legacy rows queued before this migration keep their old arrival order.
+  const legacy = db.prepare("SELECT rowid FROM assignments WHERE status='queued' AND service_sequence IS NULL ORDER BY created_at,rowid").all();
+  const bump = db.prepare('UPDATE w1_service_counter SET last=last+1 WHERE singleton=1 RETURNING last');
+  const set = db.prepare('UPDATE assignments SET service_sequence=? WHERE rowid=?');
+  for (const { rowid } of legacy) set.run(bump.get().last, rowid);
+  const take = `UPDATE w1_service_counter SET last=last+1 WHERE singleton=1;
+    UPDATE assignments SET service_sequence=(SELECT last FROM w1_service_counter WHERE singleton=1) WHERE rowid=new.rowid;`;
+  db.exec(`CREATE TRIGGER IF NOT EXISTS w1_service_sequence_enqueue AFTER INSERT ON assignments WHEN new.status='queued'
+      BEGIN ${take} END;
+    CREATE TRIGGER IF NOT EXISTS w1_service_sequence_requeue AFTER UPDATE OF status ON assignments
+      WHEN new.status='queued' AND old.status IS NOT 'queued'
+      BEGIN ${take} END;`);
+}

@@ -1,0 +1,224 @@
+// W1.1 transactional chooser on the product Store (docs/design/target-architecture-v3.md W1.1):
+// service sequence FIFO, one persisted H,H,H,L pointer per domain, typed allocation_order,
+// a persisted discovery pass and held resume outside the chooser.
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { Store } from './store.mjs';
+import { W1_SERVICE_RING, W1_PRIORITY_CLASS, W1_LEGACY_ADMISSION_CUTOVER_RELEASE, w1Domain, w1LegacyAdmissionClosed } from './w1-chooser.mjs';
+
+process.env.DOT_BRIDGE_RESUME_IDLE_MS = '0';
+const subject = 'local-principal', worker = 'dot', claimant = 'w1-fixture';
+const start = Date.parse('2026-12-14T00:00:00Z');
+const limits = { intervalMs: 600000, maxCount: 3, silenceMs: 1200000, leaseMs: 3600000, laneCapacity: 10 };
+
+function fixture(t, options = {}) {
+  const root = mkdtempSync(path.join(os.tmpdir(), 'dalan-w1-chooser-'));
+  const file = path.join(root, 'store.db');
+  let now = start;
+  const stores = [];
+  const open = (more = {}) => {
+    const store = new Store(file, { now: () => now, random: () => 0.5, capacity: 10, limits, ...options, ...more });
+    stores.push(store);
+    return store;
+  };
+  t.after(() => {
+    for (const store of stores) if (store.db.isOpen) store.db.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+  return { open, tick: (ms = 1000) => { now += ms; } };
+}
+function submit(store, id, priority = 'normal') {
+  store.submit({ schema_version: 1, request_id: id, brief: `W1 chooser ${id}`, inputs: [], expected_output: 'Result', execution_scope: 'read-only' },
+    { mode: 'none' }, null, 'owner', false, null, priority);
+}
+const claim = (store, id, acquisition = null) => store.claim(id, claimant, subject, store.capacity, null, worker, acquisition);
+const head = store => store.listPending(worker).find(item => item.kind === 'assignment' && !item.blocked)?.request_id;
+const row = (store, id) => store.db.prepare('SELECT status,service_sequence,created_at FROM assignments WHERE request_id=?').get(id);
+const pointers = store => store.db.prepare('SELECT domain,next_index,generation FROM w1_domain_pointer ORDER BY domain').all();
+const charges = store => store.db.prepare("SELECT count(*) n FROM claims WHERE state='active'").get().n;
+const domainKey = store => w1Domain(store.db.prepare("SELECT target_worker,execution,required_capabilities FROM assignments LIMIT 1").get()).key;
+const free = (store, id) => store.transaction(() => store.cancelInTransaction(id, 'fixture frees the lane'));
+const classOf = id => id.startsWith('L') ? 'L' : 'H';
+
+test('constants are the amendment names', () => {
+  assert.deepEqual(W1_SERVICE_RING, ['H', 'H', 'H', 'L']);
+  assert.deepEqual(W1_PRIORITY_CLASS, { normal: 'H', background: 'L' });
+});
+
+test('with both classes queued, grants follow H,H,H,L then H,H; listing and batch agree', t => {
+  const { open, tick } = fixture(t);
+  const store = open();
+  // Interleave arrivals so FIFO alone would alternate classes.
+  for (const id of ['H1', 'L1', 'H2', 'L2', 'H3', 'L3', 'H4', 'H5']) { submit(store, id, id.startsWith('L') ? 'background' : 'normal'); tick(); }
+  assert.deepEqual(store.ordinaryBatchReady(worker, 6).map(item => item.request_id), ['H1', 'H2', 'H3', 'L1', 'H4', 'H5'],
+    'batch planning uses the same chooser order');
+  const served = [];
+  for (let i = 0; i < 6; i++) {
+    const id = head(store);
+    assert.equal(claim(store, id).request_id, id);
+    served.push(id);
+  }
+  assert.deepEqual(served, ['H1', 'H2', 'H3', 'L1', 'H4', 'H5']);
+  assert.deepEqual(served.map(classOf), ['H', 'H', 'H', 'L', 'H', 'H']);
+  assert.deepEqual(pointers(store).map(p => [p.next_index, p.generation]), [[2, 6]]);
+});
+
+test('with only L queued, L is served and the pointer advances past the L position', t => {
+  const { open, tick } = fixture(t);
+  const store = open();
+  submit(store, 'H1'); tick(); submit(store, 'L1', 'background'); tick();
+  claim(store, 'H1');
+  assert.deepEqual(pointers(store).map(p => p.next_index), [1]);
+  assert.equal(head(store), 'L1');
+  claim(store, 'L1');
+  assert.deepEqual(pointers(store).map(p => [p.next_index, p.generation]), [[0, 2]], 'served at ring index 3, stored (3 + 1) mod 4');
+});
+
+test('an exact-ID claim of a non-head returns allocation_order and moves nothing', t => {
+  const { open, tick } = fixture(t);
+  const store = open();
+  submit(store, 'H1'); tick(); submit(store, 'H2'); tick(); submit(store, 'L1', 'background'); tick();
+  const before = row(store, 'H2');
+  for (const id of ['H2', 'L1']) {
+    assert.throws(() => claim(store, id), error => {
+      const body = JSON.parse(error.message);
+      assert.equal(body.error, 'allocation_order');
+      assert.equal(error.code, 'allocation_order');
+      assert.ok(!error.message.includes('H1'), 'the refusal does not disclose another request');
+      return true;
+    });
+  }
+  assert.deepEqual(pointers(store), []);
+  assert.equal(charges(store), 0);
+  assert.deepEqual(row(store, 'H2'), before, 'a refusal never consumes the queue position');
+  assert.equal(claim(store, 'H1').request_id, 'H1');
+});
+
+test('a refused claim of the head (capability) moves nothing', t => {
+  const { open, tick } = fixture(t);
+  const store = open();
+  store.db.exec("UPDATE assignments SET required_capabilities=NULL");
+  submit(store, 'H1'); tick(); submit(store, 'H2'); tick();
+  store.db.prepare("UPDATE assignments SET required_capabilities='[\"gpu\"]'").run();
+  store.admitClaimCapabilities = () => { throw new Error('capability_refused: fixture worker lacks gpu'); };
+  assert.throws(() => claim(store, 'H1'), /capability_refused/);
+  assert.deepEqual(pointers(store), []);
+  assert.equal(row(store, 'H1').status, 'queued');
+  delete store.admitClaimCapabilities;
+  claim(store, 'H1');
+  assert.deepEqual(pointers(store).map(p => p.next_index), [1]);
+});
+
+test('a requeued granted item takes a new tail sequence but keeps created_at', t => {
+  const { open, tick } = fixture(t);
+  const store = open();
+  submit(store, 'H1'); tick(); submit(store, 'H2'); tick(); submit(store, 'H3'); tick();
+  const before = row(store, 'H1');
+  claim(store, 'H1');
+  store.abandon('H1', { reason: 'fixture requeue' });
+  const after = row(store, 'H1');
+  assert.equal(after.status, 'queued');
+  assert.equal(after.created_at, before.created_at, 'original arrival stays visible');
+  assert.ok(after.service_sequence > row(store, 'H3').service_sequence, 'retry joins behind waiting work');
+  assert.deepEqual(store.listPending(worker).filter(item => item.kind === 'assignment').map(item => item.request_id), ['H2', 'H3', 'H1']);
+});
+
+test('held resume does not move the pointer even when the domain is full', t => {
+  const { open, tick } = fixture(t, { capacity: 1 });
+  const store = open();
+  submit(store, 'H1'); tick(); submit(store, 'H2'); tick();
+  const grant = claim(store, 'H1', 'acq-held');
+  const pointer = pointers(store);
+  const again = claim(store, 'H1', 'acq-held');
+  assert.equal(again.duplicate, true);
+  assert.equal(again.claim_id, grant.claim_id);
+  assert.deepEqual(pointers(store), pointer, 'held work neither debits nor advances the pointer');
+  assert.throws(() => claim(store, 'H2'), /capacity|claims/i, 'the domain is full for new work');
+  assert.deepEqual(pointers(store), pointer);
+});
+
+test('caller_waiting orders no job: H stays FIFO by service sequence (Amendment 6 W1-10)', t => {
+  const { open, tick } = fixture(t);
+  const store = open();
+  submit(store, 'H1'); tick(); submit(store, 'H2'); tick();
+  store.db.prepare('UPDATE assignments SET caller_waiting=1 WHERE request_id=?').run('H2');
+  assert.equal(head(store), 'H1');
+  assert.throws(() => claim(store, 'H2'), error => error.code === 'allocation_order');
+  assert.ok(claim(store, 'H1').claim_id);
+});
+
+test('legacy admission ends at the contract-v1 cutover; a held legacy claim keeps its rights (Amendment 6 W1-19)', t => {
+  assert.equal(W1_LEGACY_ADMISSION_CUTOVER_RELEASE, '0.9.81');
+  assert.equal(w1LegacyAdmissionClosed('0.9.80'), false);
+  assert.equal(w1LegacyAdmissionClosed('0.9.81'), true);
+  assert.equal(w1LegacyAdmissionClosed('0.10.0'), true);
+  const { open, tick } = fixture(t);
+  const before = open({ release: '0.9.80' });
+  // submit names no consumer, so these rows are legacy (consumer unnamed-legacy).
+  submit(before, 'H1'); tick(); submit(before, 'H2'); tick(); submit(before, 'H3'); tick();
+  before.db.prepare("UPDATE assignments SET consumer='owner-digest' WHERE request_id='H3'").run();
+  const held = claim(before, 'H1', 'acq-legacy');
+  assert.ok(held.claim_id, 'before the cutover a legacy job is still granted');
+  before.db.close();
+  const after = open({ release: '0.9.81' });
+  const pointer = pointers(after);
+  assert.throws(() => claim(after, 'H2'), error => {
+    assert.equal(error.code, 'legacy_admission_closed');
+    assert.equal(JSON.parse(error.message).cutover_release, '0.9.81');
+    return true;
+  });
+  assert.deepEqual(pointers(after), pointer, 'a refused legacy claim moves nothing');
+  assert.equal(row(after, 'H2').status, 'queued');
+  const again = claim(after, 'H1', 'acq-legacy');
+  assert.equal(again.duplicate, true, 'the held legacy claim resumes outside the chooser');
+  assert.equal(again.claim_id, held.claim_id);
+  assert.ok(claim(after, 'H3').claim_id, 'the stranded legacy job does not hide later eligible work');
+});
+
+test('the discovery cursor persists across reopen and reaches a target beyond the first window', t => {
+  const { open, tick } = fixture(t, { w1Discovery: { window: 2, slicesPerCall: 1 } });
+  const blockedIds = new Set(['B1', 'B2']);
+  const block = store => { store.destinationBlockRecheck = () => id => blockedIds.has(id); return store; };
+  let store = block(open());
+  for (const id of ['B1', 'B2', 'T']) { submit(store, id); tick(); }
+  assert.throws(() => claim(store, 'T'), error => JSON.parse(error.message).error === 'scan_in_progress');
+  const scan = store.db.prepare('SELECT high_water,cursor FROM w1_scan').get();
+  assert.deepEqual({ ...scan }, { high_water: row(store, 'T').service_sequence, cursor: row(store, 'B2').service_sequence });
+  assert.equal(charges(store), 0);
+  assert.equal(store.w1AllocationStatus().domains[0].scan.state, 'scan_in_progress');
+  submit(store, 'N1'); // a new arrival queues beyond the high-water and does not restart the pass
+  store.db.close();
+  store = block(open());
+  assert.deepEqual({ ...store.db.prepare('SELECT high_water,cursor FROM w1_scan').get() }, { ...scan }, 'restart resumes the same cursor and boundary');
+  assert.equal(claim(store, 'T').request_id, 'T');
+  assert.equal(store.db.prepare('SELECT count(*) n FROM w1_scan').get().n, 0, 'a grant ends the pass');
+  const status = store.w1AllocationStatus().domains.find(d => d.pool === worker);
+  assert.equal(status.discovery.qualified, false);
+  assert.equal(status.discovery.bound_source, 'w4_admission_bound');
+  assert.equal(status.pointer_index, 1);
+});
+
+test('bound: a target with b ahead in its class is selected within 4(b+1) grants', t => {
+  const { open, tick } = fixture(t);
+  const store = open();
+  // Target is L with b = 2 older L positions ahead of it; H work keeps arriving.
+  for (const id of ['L1', 'L2', 'LT']) { submit(store, id, 'background'); tick(); }
+  let n = 0;
+  for (let i = 0; i < 12; i++) { submit(store, `H${++n}`); tick(); }
+  const b = 2;
+  let grants = 0, selected = false;
+  while (grants < 4 * (b + 1) && !selected) {
+    const id = head(store);
+    claim(store, id);
+    grants++;
+    selected = id === 'LT';
+    free(store, id);
+    submit(store, `H${++n}`); tick(); // new H arrivals never restore b
+  }
+  assert.ok(selected, `target not selected within ${4 * (b + 1)} grants`);
+  assert.ok(grants <= 4 * (b + 1));
+  assert.equal(domainKey(store), pointers(store)[0].domain);
+});

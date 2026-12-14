@@ -103,8 +103,10 @@ try {
     at(2);const c=claim(s,'old');
     at(3);s.abandon('old',{actor:'system',reason:'lease_expired'});
     assert.equal(s.get('old').created_at,new Date(START).toISOString(),'created_at stays the submit time');
-    assert.deepEqual(order(s),fair?['newer','old']:['old','newer'],`requeued job order with fair_requeue=${fair}`);
-    assert.deepEqual(s.queuedRows().map(r=>r.request_id),fair?['newer','old']:['old','newer'],'dispatch order agrees');
+    // v3 W1.1 (target-architecture-v3.md line 104): a committed grant consumes the queue position, and any
+    // permitted retry takes a new tail service sequence, so the requeued job goes behind newer work either way.
+    assert.deepEqual(order(s),['newer','old'],`requeued job order with fair_requeue=${fair}`);
+    assert.deepEqual(s.queuedRows().map(r=>r.request_id),['newer','old'],'dispatch order agrees');
     assert.equal(s.admissionAnswer(W,'read-only','normal').ahead.count,2,'a new job sees both ahead of it');
     const first=s.admissionAnswer(W,'read-only','normal',{excludeIds:['old']}).ahead.count;
     assert.equal(first,fair?1:0,'the queue position of the requeued job counts the job already waiting');
@@ -174,7 +176,9 @@ try {
     at(31);assert.deepEqual(s.sweepStaleLeases(),[],'the answer is accepted, and the claim stays until the worker has consumed it');
     at(61);assert.deepEqual(s.sweepStaleLeases(),['asking'],'the lease still governs once it ends');
     // Without a question, the same silence expires the claim.
-    submit(s,'plain');at(100);claim(s,'plain');at(110);assert.deepEqual(s.sweepStaleLeases(),['plain']);
+// v3 W1.1 (line 104): the expired job requeues at the head of its class, and an exact-ID claim cannot bypass it; cancel it first.
+    s.transaction(()=>s.cancelInTransaction('asking','fixture: free the head'));
+        submit(s,'plain');at(100);claim(s,'plain');at(110);assert.deepEqual(s.sweepStaleLeases(),['plain']);
     pass('a claim waiting on a question is not silence-expired; the answer is accepted after a long wait');
   }
   { // P2: a call still running is activity; a refused call does not revive a silent claim; the message names the silence.
@@ -185,7 +189,9 @@ try {
     call(s,'long',c,'apply_patch');s.endCall(c.claim_id);
     at(38);assert.deepEqual(s.sweepStaleLeases(),[],'the call finishing counts as a call');
     at(39);assert.deepEqual(s.sweepStaleLeases(),['long']);
-    submit(s,'refused');at(50);const r=claim(s,'refused');at(60);
+// v3 W1.1 (line 104): the expired job requeues at the head of its class, and an exact-ID claim cannot bypass it; cancel it first.
+    s.transaction(()=>s.cancelInTransaction('long','fixture: free the head'));
+        submit(s,'refused');at(50);const r=claim(s,'refused');at(60);
     const before=s.db.prepare("SELECT tool_calls,last_tool_at FROM claims WHERE request_id='refused'").get();
     assert.equal(s.beginCall('refused',r.claim_id,SUBJECT,W),false,'a silence-expired claim is not marked in flight');
     call(s,'refused',r,'get');
