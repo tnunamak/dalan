@@ -16,6 +16,7 @@
 | `dalan_result` | Returns the job state and, once finished, the report. Secrets are redacted. Output over 32 KiB is cut at 32 KiB and ends with a note on how to read the rest. | yes |
 | `dalan_questions` | Lists identified questions for a job. Pass `id` (the request_id). Human-only questions require operator action. | yes |
 | `dalan_answer` | Answers a question through the answer journal. Pass `id`, `question_id` and `text`. Exact retries reuse the saved attempt; different text is refused. Cannot answer human-only questions with owner authority alone. | no |
+| `dalan_note` | Adds context to a job you submitted in this bridge home. Pass `request_id` and `text`; the bridge uses the saved owner receipt. A note does not answer a question. If a reply is uncertain, read the job’s notes before trying another write. | no |
 | `dalan_status` | Returns `dalan status --json`. | yes |
 
 Recent jobs searches the 80 latest private local receipts; jobs without a receipt are not listed. The bridge verifies each receipt and never returns an unowned job, a full brief, or a receipt capability. Reading a list does not authorize or perform cancellation.

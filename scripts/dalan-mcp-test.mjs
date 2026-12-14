@@ -404,7 +404,7 @@ try {
 
   // tools/list: exact names, schemas and annotations.
   const tools = (await rpc('tools/list', {})).result.tools;
-  assert.deepEqual(tools.map(t => t.name).sort(), ['dalan_accept', 'dalan_answer', 'dalan_cancel', 'dalan_correct', 'dalan_forecast', 'dalan_jobs', 'dalan_questions', 'dalan_result', 'dalan_status', 'dalan_submit', 'dalan_wait', 'dalan_work_answer', 'dalan_work_artifact', 'dalan_work_correct', 'dalan_work_follow', 'dalan_work_offer', 'dalan_work_questions', 'dalan_work_recover', 'dalan_work_withdraw']);
+  assert.deepEqual(tools.map(t => t.name).sort(), ['dalan_accept', 'dalan_answer', 'dalan_cancel', 'dalan_correct', 'dalan_forecast', 'dalan_jobs', 'dalan_note', 'dalan_questions', 'dalan_result', 'dalan_status', 'dalan_submit', 'dalan_wait', 'dalan_work_answer', 'dalan_work_artifact', 'dalan_work_correct', 'dalan_work_follow', 'dalan_work_offer', 'dalan_work_questions', 'dalan_work_recover', 'dalan_work_withdraw']);
   const byName = Object.fromEntries(tools.map(t => [t.name, t]));
   for (const tool of tools) {
     assert.equal(tool.inputSchema.type, 'object', tool.name);
@@ -432,6 +432,9 @@ try {
   assert.match('fixture-question:1', qidPattern);
   assert.equal(byName.dalan_answer.annotations.readOnlyHint, false);
   assert.equal(byName.dalan_answer.annotations.idempotentHint, true);
+  assert.deepEqual(byName.dalan_note.inputSchema.required, ['request_id', 'text']);
+  assert.equal(byName.dalan_note.annotations.readOnlyHint, false);
+  assert.equal(byName.dalan_note.annotations.idempotentHint, false);
   assert.match(byName.dalan_wait.description, /dalan_questions.*dalan_answer.*dalan_wait/);
   for (const [name, destructiveHint] of [['dalan_cancel', true], ['dalan_accept', false], ['dalan_correct', false]]) {
     const { annotations: { readOnlyHint, destructiveHint: destructive, idempotentHint, openWorldHint } } = byName[name];
