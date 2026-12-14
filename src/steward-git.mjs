@@ -127,12 +127,13 @@ export function baseTipOrNull({ clone, remote, base }) {
 // Whether the base tip already holds everything a closed pull request changed: merging its head into the base tip would leave the
 // base tree as it is. That is true however the changes arrived (a squash, or folded into another pull request). null when git
 // cannot tell, for example when the head commit can no longer be fetched.
-export function changesOnBase({ clone, remote, baseTip, number, headSha }) {
-  if (!sha40.test(String(headSha)) || !sha40.test(String(baseTip)) || !Number.isInteger(number) || number < 1) return null;
+// A pull request's head is fetched from refs/pull/<number>/head; a branch with no pull request (`branch`) from refs/heads/<branch>. Reads only.
+export function changesOnBase({ clone, remote, baseTip, number = null, branch = null, headSha }) {
+  if (!sha40.test(String(headSha)) || !sha40.test(String(baseTip)) || (branch ? !branchName.test(branch) : !Number.isInteger(number) || number < 1)) return null;
   try {
     const has = () => run(clone, ['cat-file', '-e', `${headSha}^{commit}`], { env: gitEnv(), label: 'look for the commit' }).status === 0;
     if (!has()) {
-      run(clone, ['fetch', '--no-tags', '--no-write-fetch-head', remote, `refs/pull/${number}/head`], { env: { ...ghEnv(), GIT_TERMINAL_PROMPT: '0' }, label: 'fetch a closed pull request' });
+      run(clone, ['fetch', '--no-tags', '--no-write-fetch-head', remote, branch ? `refs/heads/${branch}` : `refs/pull/${number}/head`], { env: { ...ghEnv(), GIT_TERMINAL_PROMPT: '0' }, label: 'fetch a closed pull request' });
       if (!has()) return null;
     }
     const merged = run(clone, ['merge-tree', '--write-tree', '--no-messages', baseTip, headSha], { env: gitEnv(), label: 'try the merge' });
