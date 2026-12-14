@@ -228,6 +228,94 @@ if(sub==='inspect'||sub==='read') {
     'a receipt replay or a refused retry added a second message');
   log('a lost destination receipt stays uncertain across a bridge restart; one effect, changed destination and missing authority refused');
 
+  // T14, exact route. The advertised native destination is one thread in one environment. A recovered event names that
+  // exact target: the stored binding, the original event key, and the receiver's own receipt for it. Another thread or
+  // environment is refused and adds nothing to the transcript.
+  const otherThread = '00000000-0000-4000-8000-0000000000f9';
+  async function assertExactRoute(id, notice, label) {
+    const row = query('SELECT thread_id,environment_id,delivery_adapter,delivery_address,target_worker FROM assignments WHERE request_id=?', id)[0];
+    assert(row.delivery_adapter === 't3' && row.delivery_address === thread && row.thread_id === thread, `${label}: stored route is not the exact target thread ${JSON.stringify(row)}`);
+    assert(query('SELECT COUNT(*) n FROM notifications WHERE request_id=? AND id=?', id, notice.id)[0].n === 1, `${label}: the event key is not unique`);
+    const lines = await transcript(), at = lines.findIndex(text => text.includes(`[dot-bridge event ${notice.id}]`));
+    assert(at >= 0, `${label}: the exact event is not in the destination`);
+    const before = lines.length, receipt = await dispatchT3Result(thread, environmentId, id, notice.id, `${label} replay`);
+    assert(receipt?.sequence === at + 1, `${label}: the recovered receipt is not the receiver's receipt for this event (${JSON.stringify(receipt)} at ${at})`);
+    await rejects(dispatchT3Result(otherThread, environmentId, id, notice.id, `${label} other thread`), /thread binding changed|HTTP 404/);
+    await rejects(dispatchT3Result(thread, 'other-fixture-environment', id, notice.id, `${label} other environment`), /environment binding changed/);
+    assert((await transcript()).length === before && (await marked(notice.id)).length === 1, `${label}: a replay or a wrong-target send added a message`);
+  }
+  await assertExactRoute(lost, lostNotice, 'question');
+  log('exact route, question: the recovered event names the exact thread, environment and event key; other targets refused');
+
+  // T14, refusal: the worker stops on its own execution-risk check. The bridge records it as a provider refusal and sends
+  // the owner-visible refusal to the same destination under the same cuts as a question or a completion.
+  const refusalText = tag => `BLOCKED: The checkout tripped an execution-risk notice, so no build commands were run. ${tag}`;
+  const finishRefused = async (id, claimId, tag) => tool('finish', { request_id: id, claim_id: claimId, outcome: 'blocked', summary: refusalText(tag), result: refusalText(tag) }).catch(error => ({ error: String(error) }));
+  const resultNotice = id => notices(id).find(n => n.kind === 't3');
+  // (a) Host accepted, acknowledgement lost before the local receipt commit (the bridge dies), then restart.
+  const refusedLost = `req_${randomUUID()}`;
+  await stop(); await start('after_t3_send', refusedLost);
+  await submit(refusedLost);
+  const refusedClaim = await tool('claim', { request_id: refusedLost, claimant: 'dot' });
+  assert(refusedClaim.claim_id, `claim ${refusedLost}: ${JSON.stringify(refusedClaim)}`);
+  await finishRefused(refusedLost, refusedClaim.claim_id, 'first');
+  await waitFor(() => (service.exitCode !== null || service.signalCode !== null), 'crash after the refusal was sent');
+  const refusedNotice = resultNotice(refusedLost);
+  assert(refusedNotice && refusedNotice.state !== 'delivered', `refusal delivery committed before the crash: ${JSON.stringify(refusedNotice)}`);
+  assert((await marked(refusedNotice.id)).length === 1, 'T3 did not take the refusal before the crash');
+  const ticketsAtRefusalCrash = tickets;
+  await start();
+  await waitFor(() => resultNotice(refusedLost)?.state === 'delivered', 'restart reconciles the lost refusal acknowledgement');
+  assert(tickets === ticketsAtRefusalCrash, `restart dispatched the refusal again (${tickets - ticketsAtRefusalCrash} extra)`);
+  assert((await marked(refusedNotice.id)).length === 1, 'restart duplicated the refusal');
+  assert(notices(refusedLost).filter(n => n.kind === 't3').length === 1 && resultNotice(refusedLost).id === refusedNotice.id, 'restart changed the refusal event identity');
+  assert((await cli('get', refusedLost)).value.report?.outcome === 'refused_by_provider', 'the refusal report was lost');
+  log('refusal cut: host accepted, acknowledgement lost, restart: one receipt under the original event key, zero resends');
+  await assertExactRoute(refusedLost, refusedNotice, 'refusal');
+  log('exact route, refusal: the recovered refusal names the exact thread, environment and event key; other targets refused');
+
+  // The same cut for a completion, at the exact target.
+  const doneLost = `req_${randomUUID()}`;
+  await stop(); await start('after_t3_send', doneLost);
+  await submit(doneLost);
+  const doneClaim = await tool('claim', { request_id: doneLost, claimant: 'dot' });
+  await tool('finish', { request_id: doneLost, claim_id: doneClaim.claim_id, outcome: 'completed', summary: 'done', result: 'done' }).catch(() => null);
+  await waitFor(() => (service.exitCode !== null || service.signalCode !== null), 'crash after the completion was sent');
+  const doneNotice = resultNotice(doneLost);
+  assert(doneNotice && doneNotice.state !== 'delivered' && (await marked(doneNotice.id)).length === 1, `completion cut did not land after send: ${JSON.stringify(doneNotice)}`);
+  const ticketsAtDoneCrash = tickets;
+  await start();
+  await waitFor(() => resultNotice(doneLost)?.state === 'delivered', 'restart reconciles the lost completion acknowledgement');
+  assert(tickets === ticketsAtDoneCrash && (await marked(doneNotice.id)).length === 1 && resultNotice(doneLost).id === doneNotice.id, 'restart resent the completion or changed its event identity');
+  await assertExactRoute(doneLost, doneNotice, 'completion');
+  log('exact route, completion: host accepted, acknowledgement lost, restart: one receipt at the exact thread, environment and event key');
+
+  // (b) Host accepted but no receipt came back and nothing can read it back: the refusal stays uncertain, visible in the
+  // inbox, and is never sent a second time.
+  const refusedBlind = `req_${randomUUID()}`;
+  await submit(refusedBlind);
+  const blindClaim = await tool('claim', { request_id: refusedBlind, claimant: 'dot' });
+  await writeFile(join(home, 'drop-receipt'), '1');
+  ticketLimit = tickets + 1;
+  await finishRefused(refusedBlind, blindClaim.claim_id, 'QRECEIPT');
+  await waitFor(async () => { const n = resultNotice(refusedBlind); return n && (await marked(n.id)).length === 1; }, 'destination accepted the refusal without returning a response');
+  await stop();
+  const blindNotice = resultNotice(refusedBlind);
+  assert(blindNotice.state !== 'delivered', 'the bridge recorded a refusal receipt it never received');
+  ticketLimit = Infinity;
+  await start();
+  const afterRefusal = `req_${randomUUID()}`;
+  await submit(afterRefusal);
+  await ask(afterRefusal, 'QAFTERREFUSAL', 'Question after the refusal restart?');
+  await waitFor(() => questionNotice(afterRefusal)?.state === 'delivered', 'a wake after the restart is delivered');
+  assert(resultNotice(refusedBlind)?.state === 'uncertain', `an unacknowledged accepted refusal must stay uncertain: ${JSON.stringify(resultNotice(refusedBlind))}`);
+  assert((await marked(blindNotice.id)).length === 1, 'restart sent the unacknowledged refusal a second time');
+  assert(resultNotice(refusedBlind).id === blindNotice.id, 'restart changed the refusal event identity');
+  assert((await cli('inbox', '--all', '--json')).value.items.some(i => i.request_id === refusedBlind), 'the uncertain refusal is not recoverable from the inbox');
+  assert((await cli('get', refusedBlind)).value.report?.outcome === 'refused_by_provider', 'the refusal report is not readable');
+  await assertExactRoute(refusedBlind, blindNotice, 'uncertain refusal');
+  log('refusal cut, no readback: the accepted refusal stays uncertain and inbox-recoverable with zero resends at the exact target');
+
   // 4. F21/F22/F05: a parent whose latest run is interrupted holds the wake. Stop and interrupt look the same.
   let heldJobs = 0;
   for (const state of ['interrupted', 'stopped']) {
