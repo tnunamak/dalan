@@ -430,6 +430,8 @@ try {
       return id;
     }
     function finish(id,outcome='completed',message='done',duration=60000,worker='dot') {
+      // This fixture replays history by moving the fake clock back; forget the trusted-time high-water so each claim is judged on its own.
+      record.db.prepare("DELETE FROM bridge_state WHERE key='w1_trusted_time_high_water'").run();
       const g=record.claim(id,'fixture','local-principal',20,null,worker);
       assert.ok(g.claim_id);
       nowTrack+=duration;
