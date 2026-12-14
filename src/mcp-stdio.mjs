@@ -340,10 +340,25 @@ const projectAnswer = value => ({ ...value, ...(value.admission ? { admission: p
 const forecastAnswer = value => Object.fromEntries(['verdict', 'reasons', 'admission', 'track_record']
   .filter(key => Object.hasOwn(value, key)).map(key => [key, value[key]]));
 
+function taskInstructionFields(args) {
+  if (args?.task === undefined) return [];
+  return ['brief', 'objective', 'stop_rule'].filter(field => args.assignment?.[field] !== undefined);
+}
+
+function workInstructionRefusal(name,args) {
+  const fields=taskInstructionFields(args).map(field=>'assignment.'+field);
+  if (!fields.length) return null;
+  const other=name==='dalan_work_correct'?'':', or delete '+fields.join(' and ')+' and keep top-level task';
+  return {code:'invalid_work_assignment',
+    error:'Conflicting instruction fields: '+['top-level task',...fields].join(', ')+'. This request was not sent.',
+    fix:'Send instructions in one place: delete top-level task and keep the assignment instructions'+other+'.',
+    request_certainty:'not_sent',selected_worker:null};
+}
+
 function normalizedAssignment(args) {
   if (args.worker?.startsWith('-') || args.worker?.includes('\u0000')) throw fail('worker name must not start with a dash or contain NUL');
   if ((args.repo === undefined) !== (args.base === undefined)) throw fail('repo and base must be supplied together');
-  if (args.task !== undefined && ['brief', 'objective', 'stop_rule'].some(field => args.assignment[field] !== undefined)) throw fail('supply task or assignment brief/objective/stop_rule, not both');
+  if (taskInstructionFields(args).length) throw fail('supply task or assignment brief/objective/stop_rule, not both');
   if (args.repo !== undefined && (!Array.isArray(args.assignment.inputs) || args.assignment.inputs.length)) throw fail('repo and base require empty assignment.inputs');
   const assignment = { ...args.assignment, ...(args.task !== undefined ? { brief: args.task } : {}),
     ...(args.repo !== undefined ? { inputs: [{ github_repo: args.repo, base_sha: args.base, head_sha: args.base }] } : {}) };
@@ -557,6 +572,10 @@ export function createRequesterWorkRoute({call, credential, homeCredential, capt
     const correcting=name==='dalan_work_correct';
     let args=rawArgs, filled=[];
     try {
+      if(name==='dalan_work_offer'||name==='dalan_work_follow'||correcting) {
+        const refusal=workInstructionRefusal(name,rawArgs);
+        if(refusal) return asResult({isError:true,value:refusal});
+      }
       // Selected-local-context implementation already has a stricter pre-I/O
       // validator with stable refusal codes. Keep checking raw shorthand here
       // because normalization would otherwise discard its original shape.
@@ -759,7 +778,19 @@ const tasks = createTaskRoute({
 });
 
 async function invokeTool(tool, rawArgs, call) {
-  try { return await call(validate(tool, rawArgs)); }
+  try {
+    // Active corrections still take instructions only inside assignment. Give a
+    // duplicate top-level task the same refusal without making it a valid input.
+    if(tool.name==='dalan_work_correct'&&typeof rawArgs?.task==='string') {
+      const refusal=workInstructionRefusal(tool.name,rawArgs);
+      if(refusal) {
+        const {task,...correction}=rawArgs;
+        validate(tool,correction);
+        return asResult({isError:true,value:refusal});
+      }
+    }
+    return await call(validate(tool, rawArgs));
+  }
   catch (error) {
     if (error instanceof TaskError) throw error;
     if (error instanceof SafeError) return asResult({ message: error.message });
