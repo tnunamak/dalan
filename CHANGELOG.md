@@ -2,6 +2,16 @@
 
 This file lists user-visible changes, newest first. Check the section for your target release before you upgrade.
 
+## Unreleased
+
+Going back to an earlier version is now guarded. The copy Dalan saves before an upgrade is encrypted to your own key, and a restore refuses any copy that is stale, unrecorded, from a different issuer, or older than work you have done since.
+
+- The pre-upgrade copy is encrypted and authenticated with a key derived from `bridge.db.secrets/storage.key`; there is no plain copy. Without a usable key the upgrade stops before it changes anything with `owner_key_required`. Copies made by 0.9.78 or earlier stay plain.
+- `dalan backup` and each pre-upgrade copy record a signed witness checkpoint (issuer key generation, schema, history digest) in `DALAN_WITNESS_DIR`, outside the Dalan folders. `dalan restore --yes` needs the copy to match the newest checkpoint and the live database to hold nothing newer; otherwise it refuses (`restore_witness_missing`, `restore_witness_invalid`, `restore_issuer_mismatch`, `restore_witness_mismatch`, `rollback_past_new_commit`). Going back after you have committed newer jobs is no longer possible: keep the new version and repair forward, or read the old copy with `dalan restore FILE --archive OUT`. Copies made before this release have no checkpoint, so `--yes` refuses them; `--archive` still reads them.
+- Restore now runs its key and config check on the staged copy before it moves anything, and holds the Store against other writers from the comparison to the swap. A failed check no longer leaves the failed copy installed.
+- New installs leave automatic updates off unless you pass `--auto-update`, and the install records the approved release. When several workers are available and none is the default, the ACP adapter asks you to choose one instead of assuming `dot`.
+- Limits: the witness folder is on the same disk and account unless you point `DALAN_WITNESS_DIR` elsewhere; the digest covers jobs, claims and result receipts, not grants, owner receipts or artifacts; `dalan backup` copies are not encrypted. The automatic rollback in `dalan service update` still does not check for newer rows.
+
 ## 0.9.78
 
 You can now chain jobs so the next one starts when the first ends, publish a finished job as a pull request from any agent, turn on tested results for a repository with one command, and add or remove workers after install. Checks can test Python, Rust and other non-JS repositories.

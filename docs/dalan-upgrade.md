@@ -138,7 +138,7 @@ The upgrade does not rewrite the service that an older release generated. That s
 
 ## Go back to an earlier version
 
-If the new version is broken, you can return to the version you had, with the jobs and history you had before the upgrade. The new version saved a copy of your database before it changed it. You restore that copy, install the older version and start it. Jobs made after the upgrade are not in the copy; `dalan restore` says how many. The steps use only documented commands. Run every `dalan` command with the service's own `HOME` or `DALAN_HOME`.
+If the new version is broken, you can return to the version you had, with the jobs and history you had before the upgrade. The new version saved a copy of your database before it changed it. You restore that copy, install the older version and start it. Jobs made after the upgrade are not in the copy, so `dalan restore` refuses to go back once any exist (`rollback_past_new_commit`): going back would discard accepted work. It restores only a copy that matches the newest [witness checkpoint](operations.md#backups). With newer jobs, keep the new version and repair forward, or read the old copy with `dalan restore FILE --archive OUT`. The steps use only documented commands. Run every `dalan` command with the service's own `HOME` or `DALAN_HOME`.
 
 1. Stop the service. `dalan restore` prints the exact stop command for your home when you run it without `--yes`. On Linux it looks like `systemctl --user stop dalan-XXXXXXXXXX.service`.
 2. With the new version still installed (an older release has no `restore` command), list the copies and pick the one made just before the upgrade. Its `schema` must be one the version you are going back to can open; a copy named `bridge.db.pre-v70-...` holds schema 70. If the new version is no longer installed, run the command from it without installing: `npx @tnunamak/dalan@NEW_VERSION restore --list`.
@@ -149,11 +149,13 @@ If the new version is broken, you can return to the version you had, with the jo
    dalan restore ~/.local/share/dalan/bridge.db.pre-v70-20261214T101500Z.bak --yes
    ```
 
-   Use the path your own `--list` prints. `restore` refuses while the service runs, refuses a corrupt copy, keeps the upgraded database as `bridge.db.replaced-<UTC time>` (it never deletes it) and runs the restore check.
+   Use the path your own `--list` prints. `restore` refuses while the service runs, refuses a corrupt, changed or stale copy, runs the restore check on the copy before it replaces anything, and keeps the upgraded database as `bridge.db.replaced-<UTC time>` (it never deletes it). The pre-upgrade copy is encrypted to your `bridge.db.secrets/storage.key`; without that key `restore` stops with `owner_key_required`.
 3. Install the older version the same way you installed the new one, for example `npm install -g @tnunamak/dalan@OLD_VERSION`, and check `dalan --version`.
 4. Start the service and check `dalan status`. If you start the older version before restoring, it refuses the upgraded database with `database schema version N is newer than supported version M` and names the newest copy it can open; nothing is changed by that refusal.
 
 When you upgrade again later, the newer Dalan upgrades the restored database and saves a new pre-upgrade copy. To keep work done while on the older version, run `dalan backup` first.
+
+A copy made by Dalan 0.9.78 or earlier is a plain file with no witness checkpoint, so `dalan restore --yes` refuses it with `restore_witness_missing`; `--archive OUT` still reads it.
 
 Only the database is restored. Keep the keys, receipts and the delivery-acknowledgment ledger in place, as the [backup procedure](operations.md#backup-and-operational-rollback) says. If no copy exists, install the Dalan version that upgraded the database, or a newer one; never edit `user_version` by hand.
 

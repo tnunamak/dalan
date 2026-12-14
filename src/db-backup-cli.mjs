@@ -5,10 +5,11 @@ import path from 'node:path';
 import { backupDatabase, listCopies, restoreDatabase } from './db-backup.mjs';
 import { SUPPORTED_SCHEMA_VERSION } from './store.mjs';
 import { unitName } from './service.mjs';
+import { witnessRootFor } from './restore-witness.mjs';
 
 const usage = {
   backup: 'usage: dalan backup [--out FILE] [--json]',
-  restore: 'usage: dalan restore --list [--dir DIR] [--json] | dalan restore FILE [--yes] [--json]',
+  restore: 'usage: dalan restore --list [--dir DIR] [--json] | dalan restore FILE [--yes] [--json] | dalan restore FILE --archive OUT [--json]',
 };
 function parse(command, args, { flags, values }) {
   const out = { flags: new Set(), values: {}, positional: [] };
@@ -31,30 +32,30 @@ export function serviceCommands(bridgeHome, realHome = os.userInfo().homedir) {
 }
 
 // Returns { result, plain }: plain text for people, an object for --json.
-export function dbBackupCommand(command, args, { dbFile, configRoot, bridgeHome, json, isRunning }) {
+export function dbBackupCommand(command, args, { dbFile, configRoot, bridgeHome, json, isRunning, witnessRoot = witnessRootFor(bridgeHome) }) {
   if (command === 'backup') {
     const opts = parse('backup', args, { flags: ['--json'], values: ['--out'] });
     if (opts.positional.length) throw new Error(usage.backup);
-    const copy = backupDatabase(dbFile, { out: opts.values['--out'] });
-    const note = 'This is the bridge database only. Keys, receipts and artifacts are not in it; see docs/operations.md#backups for the full set.';
+    const copy = backupDatabase(dbFile, { out: opts.values['--out'], witnessRoot, configRoot });
+    const note = `This is the bridge database only, and it is not encrypted. Keys, receipts and artifacts are not in it; see docs/operations.md#backups for the full set. A witness checkpoint of this state was recorded in ${witnessRoot} (generation ${copy.witness_generation}); a restore needs it.`;
     return json ? { result: { ...copy, note }, plain: false }
       : { result: `backup written: ${copy.path}\nsize: ${copy.size} bytes (${mb(copy.size)})\nschema: ${copy.schema}\n${note}`, plain: true };
   }
-  const opts = parse('restore', args, { flags: ['--json', '--list', '--yes'], values: ['--dir'] });
+  const opts = parse('restore', args, { flags: ['--json', '--list', '--yes'], values: ['--dir', '--archive'] });
   if (opts.flags.has('--list')) {
-    if (opts.positional.length || opts.flags.has('--yes')) throw new Error(usage.restore);
+    if (opts.positional.length || opts.flags.has('--yes') || opts.values['--archive']) throw new Error(usage.restore);
     const copies = listCopies(dbFile, SUPPORTED_SCHEMA_VERSION, { extraDirs: opts.values['--dir'] ? [path.resolve(opts.values['--dir'])] : [] });
     if (json) return { result: { supported_schema: SUPPORTED_SCHEMA_VERSION, copies }, plain: false };
-    const lines = copies.map(copy => `${copy.openable ? 'ok  ' : 'NO  '} ${copy.at}  schema ${copy.schema ?? '?'}  ${mb(copy.size).padStart(9)}  ${copy.kind}  ${copy.path}${copy.problem ? `  (${copy.problem})` : ''}`);
+    const lines = copies.map(copy => `${copy.openable ? 'ok  ' : 'NO  '} ${copy.at}  schema ${copy.schema ?? '?'}  ${mb(copy.size).padStart(9)}  ${copy.kind}${copy.encrypted ? ' (encrypted)' : ''}  ${copy.path}${copy.problem ? `  (${copy.problem})` : ''}`);
     return { result: copies.length ? [`This Dalan opens schema ${SUPPORTED_SCHEMA_VERSION} and older. Newest first; "ok" means this Dalan can open the schema; restore also checks integrity. Restore with: dalan restore FILE`, ...lines].join('\n')
       : `no pre-upgrade copies or backups beside ${dbFile}. Make one with: dalan backup`, plain: true };
   }
-  if (opts.positional.length !== 1 || opts.values['--dir']) throw new Error(usage.restore);
+  if (opts.positional.length !== 1 || opts.values['--dir'] || (opts.values['--archive'] && opts.flags.has('--yes'))) throw new Error(usage.restore);
   const yes = opts.flags.has('--yes'), cmds = serviceCommands(bridgeHome);
   const target = fs.existsSync(opts.positional[0]) ? opts.positional[0] : path.join(path.dirname(dbFile), opts.positional[0]);
-  const plan = restoreDatabase(dbFile, target, { supported: SUPPORTED_SCHEMA_VERSION, apply: yes, isRunning, stopHelp: cmds.stop, startHelp: cmds.start, configRoot });
-  if (plan.restore_check && !plan.restore_check.ok) process.exitCode = 1;
+  const plan = restoreDatabase(dbFile, target, { supported: SUPPORTED_SCHEMA_VERSION, apply: yes, archive: opts.values['--archive'] ?? null, isRunning, stopHelp: cmds.stop, startHelp: cmds.start, configRoot, witnessRoot });
   if (json) return { result: plan, plain: false };
+  if (plan.archived) return { result: `archive written: ${plan.archived} (read-only)\nschema ${plan.backup.schema}, ${plan.backup.jobs} jobs${plan.backup.encrypted ? ', opened from an encrypted copy' : ''}. It is not the current database and carries no authority; nothing in the bridge home changed.`, plain: true };
   const lost = plan.jobs_not_in_backup;
   const lostLine = lost === null ? 'Jobs made after the backup cannot be counted here; they are not in the restored copy.'
     : lost === 0 ? 'No job in the current database is newer than the backup.'
@@ -63,12 +64,13 @@ export function dbBackupCommand(command, args, { dbFile, configRoot, bridgeHome,
     `${yes ? 'Restored' : 'Plan: restore'} ${plan.backup.path} (schema ${plan.backup.schema}, ${plan.backup.jobs} jobs, ${mb(plan.backup.size)})`,
     plan.current ? `current database: ${plan.current.path} (${plan.current.jobs ?? '?'} jobs)` : 'current database: none',
     lostLine,
+    plan.witness.ok ? `witness: checkpoint generation ${plan.witness.generation} (${plan.witness.at}) matches this copy${yes ? ' and the live database held nothing newer' : ''}.` : `witness: NOT OK. ${plan.witness.message}`,
     'Only the bridge database changes; keys, receipts, artifacts and the delivery-acknowledgment ledger are left as they are.',
   ];
-  if (!yes) lines.push(`Nothing was changed. The service must be stopped first. ${cmds.stop}`, 'To go ahead, run the same command with --yes.');
+  if (!yes) lines.push(...(plan.witness.ok ? [`Nothing was changed. The service must be stopped first. ${cmds.stop}`, 'To go ahead, run the same command with --yes.'] : ['Nothing was changed, and --yes would refuse the same way.']));
   else {
     lines.push(plan.moved_aside ? `The database it replaced is kept at ${plan.moved_aside} (and its -wal/-shm files). Delete it yourself when you no longer need it.` : 'There was no database to move aside.');
-    if (plan.restore_check) lines.push(plan.restore_check.ok ? `restore-check: ok ${plan.restore_check.output}` : `restore-check FAILED: ${plan.restore_check.output}\nThe copy is in place but the check above must be fixed before you start the service.`);
+    if (plan.restore_check) lines.push(`restore-check (run on the copy before it replaced anything): ok ${plan.restore_check.output}`);
     lines.push(cmds.start);
   }
   return { result: lines.join('\n'), plain: true };

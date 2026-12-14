@@ -1,5 +1,6 @@
 // `dalan backup` and `dalan restore` against a real Store in an isolated home: take a copy, simulate an upgrade that an
-// older Dalan refuses, go back with the CLI, and find the original jobs. Never touches a live bridge.
+// older Dalan refuses, go back with the CLI, and find the original jobs. The pre-upgrade copy is encrypted to the owner's key, and a restore
+// needs a matching witness checkpoint kept outside the home. Never touches a live bridge.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -9,6 +10,7 @@ import { execFile } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { Store, SUPPORTED_SCHEMA_VERSION } from '../src/store.mjs';
 import { adminSocketPath, ensureAdminSocketDir } from '../src/admin-socket.mjs';
+import { restoreDatabase } from '../src/db-backup.mjs';
 
 const repo = path.resolve(import.meta.dirname, '..');
 const scratch = process.env.TMPDIR ?? path.join(process.env.HOME, '.tmp');
@@ -28,13 +30,23 @@ function addJobs(file, ids) {
   for (const id of ids) store.submit(job(id), { mode: 'none' }, null, 'fixture owner');
   store.db.close();
 }
+const readUserVersion = file => { const d = new DatabaseSync(file, { readOnly: true }); try { return d.prepare('PRAGMA user_version').get().user_version; } finally { d.close(); } };
 const jobIds = file => { const db = new DatabaseSync(file, { readOnly: true }); try { return db.prepare('SELECT request_id FROM assignments ORDER BY request_id').all().map(r => r.request_id); } finally { db.close(); } };
 function setVersion(file, version) { const db = new DatabaseSync(file); db.exec(`PRAGMA user_version=${version}`); db.close(); }
 const cli = (home, ...args) => new Promise(resolve => execFile(process.execPath, ['--disable-warning=ExperimentalWarning', path.join(repo, 'bin/dot-worker.mjs'), ...args],
   { env: { ...process.env, HOME: home, DALAN_HOME: home }, encoding: 'utf8' }, (error, stdout, stderr) => resolve({ status: error ? (error.code ?? 1) : 0, stdout, stderr })));
+const witnessDir = home => path.join(home, '.local/share/dalan-witness');
+const restoreFail = async (home, file, code, ...more) => {
+  const run = await cli(home, 'restore', file, '--yes', ...more);
+  assert.notEqual(run.status, 0, `${code}: ${run.stdout}`);
+  assert.match(run.stderr, new RegExp(code));
+  assert.match(run.stderr, /[Nn]othing was changed/);
+  return run;
+};
+const stageDirs = data => fs.readdirSync(data).filter(name => name.startsWith('.restore-stage-'));
 const asideFiles = data => fs.readdirSync(data).filter(name => name.startsWith('bridge.db.replaced-') && !/-(wal|shm|journal)$/.test(name));
 
-test('upgrade, refusal by older code, restore the pre-upgrade copy, original jobs are back', async () => {
+test('upgrade, refusal by older code, restore the sealed pre-upgrade copy, original jobs are back', async () => {
   const { home, data, db } = makeHome();
   addJobs(db, ['job-before-1', 'job-before-2']);
   // An older database upgraded by this Dalan leaves a pre-upgrade copy.
@@ -42,7 +54,12 @@ test('upgrade, refusal by older code, restore the pre-upgrade copy, original job
   openStore(db).db.close();
   const copies = fs.readdirSync(data).filter(name => /\.pre-v70-.*\.bak$/.test(name));
   assert.equal(copies.length, 1);
-  addJobs(db, ['job-after-upgrade']);
+  const sealed = fs.readFileSync(path.join(data, copies[0]));
+  assert.ok(sealed.subarray(0, 10).equals(Buffer.from('DALANSNAP1')), 'the pre-upgrade copy is a sealed file, not a SQLite file');
+  assert.ok(!sealed.includes('job-before-1') && !sealed.includes('SQLite format'), 'the owner\'s data is not readable in the copy');
+  assert.equal(fs.statSync(path.join(data, copies[0])).mode & 0o777, 0o600);
+  assert.equal(fs.readdirSync(data).filter(name => name.includes('.sealing-')).length, 0, 'no plain scratch copy is left');
+  assert.equal(fs.readdirSync(path.join(witnessDir(home), fs.readdirSync(witnessDir(home))[0])).filter(name => name.startsWith('checkpoint-')).length, 1, 'a witness checkpoint was recorded outside the home');
   // The next Dalan version upgrades the schema; this build is now the older code.
   setVersion(db, SUPPORTED_SCHEMA_VERSION + 1);
   assert.throws(() => openStore(db), error => {
@@ -58,27 +75,161 @@ test('upgrade, refusal by older code, restore the pre-upgrade copy, original job
   assert.equal(list.copies[0].kind, 'pre-upgrade');
   assert.equal(list.copies[0].schema, 70, 'the copy holds the database as it was before the upgrade');
   assert.equal(list.copies[0].openable, true);
-  // Without --yes: a plan only.
+  assert.equal(list.copies[0].encrypted, true);
+  // Without --yes: a plan only, and it says the witness matches.
   const plan = await cli(home, 'restore', path.join(data, copies[0]));
   assert.equal(plan.status, 0, plan.stderr);
-  assert.match(plan.stdout, /1 job in the current database is newer than the backup/);
+  assert.match(plan.stdout, /No job in the current database is newer than the backup/);
+  assert.match(plan.stdout, /witness: checkpoint generation 1 .* matches this copy/);
   assert.match(plan.stdout, /Nothing was changed/);
   assert.deepEqual(asideFiles(data), []);
   const done = await cli(home, 'restore', path.join(data, copies[0]), '--yes');
   assert.equal(done.status, 0, done.stderr + done.stdout);
   assert.match(done.stdout, /Restored .*\n/);
-  assert.match(done.stdout, /restore-check: ok/);
+  assert.match(done.stdout, /restore-check \(run on the copy before it replaced anything\): ok/);
   assert.match(done.stdout, /is kept at .*bridge\.db\.replaced-/);
   assert.equal((fs.statSync(db).mode & 0o777), 0o600);
   const kept = asideFiles(data);
   assert.equal(kept.length, 1, 'the replaced database is kept, not deleted');
-  assert.ok(jobIds(path.join(data, kept[0])).includes('job-after-upgrade'));
+  assert.equal(readUserVersion(path.join(data, kept[0])), SUPPORTED_SCHEMA_VERSION + 1);
+  assert.deepEqual(stageDirs(data), []);
   // The restored home opens with this code and has the original jobs; the pre-upgrade copy is still there.
   const store = openStore(db);
   assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, SUPPORTED_SCHEMA_VERSION);
   store.db.close();
   assert.deepEqual(jobIds(db), ['job-before-1', 'job-before-2']);
   assert.ok(fs.existsSync(path.join(data, copies[0])));
+});
+
+test('restore refuses to go back past newer jobs, and the copy can still be read as an archive', async () => {
+  const { home, data, db } = makeHome();
+  addJobs(db, ['job-before-1']);
+  setVersion(db, 70);
+  openStore(db).db.close();
+  addJobs(db, ['job-after-upgrade']);
+  const copy = path.join(data, fs.readdirSync(data).find(name => /\.pre-v70-.*\.bak$/.test(name)));
+  const before = fs.readFileSync(db);
+  const plan = await cli(home, 'restore', copy);
+  assert.equal(plan.status, 0, 'a plan changes nothing, so it is allowed');
+  assert.match(plan.stdout, /witness: NOT OK\. rollback_past_new_commit: .*discard accepted rows/s);
+  assert.match(plan.stdout, /--yes would refuse the same way/);
+  await restoreFail(home, copy, 'rollback_past_new_commit');
+  assert.ok(before.equals(fs.readFileSync(db)), 'the live database is untouched');
+  assert.deepEqual(asideFiles(data), []);
+  assert.deepEqual(stageDirs(data), []);
+  // An archive is for reading: outside the home, mode 0400, never the current database.
+  const elsewhere = fs.mkdtempSync(path.join(scratch, 'archive-'));
+  const archive = path.join(elsewhere, 'old.db');
+  const read = await cli(home, 'restore', copy, '--archive', archive);
+  assert.equal(read.status, 0, read.stderr);
+  assert.match(read.stdout, /not the current database and carries no authority/);
+  assert.equal(fs.statSync(archive).mode & 0o777, 0o400);
+  assert.deepEqual(jobIds(archive), ['job-before-1']);
+  const inside = await cli(home, 'restore', copy, '--archive', path.join(data, 'inside.db'));
+  assert.notEqual(inside.status, 0);
+  assert.match(inside.stderr, /inside the bridge data folder/);
+  assert.ok(before.equals(fs.readFileSync(db)));
+});
+
+test('the sealed copy is authenticated: a changed or cut-short copy is refused and a missing key is a typed refusal', async () => {
+  const { home, data, db } = makeHome();
+  addJobs(db, ['sealed-1']);
+  setVersion(db, 70);
+  openStore(db).db.close();
+  const copy = path.join(data, fs.readdirSync(data).find(name => /\.pre-v70-.*\.bak$/.test(name)));
+  const good = fs.readFileSync(copy);
+  const live = fs.readFileSync(db);
+  fs.writeFileSync(copy, Buffer.concat([good.subarray(0, good.length - 40), Buffer.from(good.subarray(good.length - 40).map(byte => byte ^ 1))]));
+  await restoreFail(home, copy, 'restore_unreadable.*authentication');
+  fs.writeFileSync(copy, good.subarray(0, good.length - 1));
+  await restoreFail(home, copy, 'restore_unreadable.*authentication');
+  fs.writeFileSync(copy, good);
+  // Without the owner's key the copy cannot be opened, and nothing falls back to plain.
+  const keyFile = path.join(`${db}.secrets`, 'storage.key'), key = fs.readFileSync(keyFile);
+  fs.rmSync(keyFile);
+  await restoreFail(home, copy, 'owner_key_required');
+  fs.writeFileSync(keyFile, Buffer.alloc(32, 7), { mode: 0o600 });
+  await restoreFail(home, copy, 'owner_key_required.*different key');
+  fs.writeFileSync(keyFile, key, { mode: 0o600 });
+  assert.ok(live.equals(fs.readFileSync(db)));
+  assert.deepEqual(stageDirs(data), []);
+  const ok = await cli(home, 'restore', copy, '--yes');
+  assert.equal(ok.status, 0, ok.stderr);
+});
+
+test('restore needs a matching witness checkpoint: stale, missing, forged and foreign-issuer copies are archive-only', async () => {
+  const { home, data, db } = makeHome();
+  const config = path.join(home, '.config/dalan');
+  fs.writeFileSync(path.join(config, 'as-jwks.json'), JSON.stringify({ signing_kid: 'issuer-gen-1' }));
+  addJobs(db, ['w-1']);
+  const first = JSON.parse((await cli(home, 'backup', '--json')).stdout).path;
+  addJobs(db, ['w-2']);
+  const second = JSON.parse((await cli(home, 'backup', '--json')).stdout).path;
+  assert.notEqual(first, second);
+  // The older copy is not the state the newest checkpoint recorded.
+  await restoreFail(home, first, 'restore_witness_mismatch');
+  // The newest copy matches, but a different issuer generation does not carry the old authority forward.
+  fs.writeFileSync(path.join(config, 'as-jwks.json'), JSON.stringify({ signing_kid: 'issuer-gen-2' }));
+  await restoreFail(home, second, 'restore_issuer_mismatch');
+  fs.writeFileSync(path.join(config, 'as-jwks.json'), JSON.stringify({ signing_kid: 'issuer-gen-1' }));
+  // A checkpoint that is changed, or has no key, is not trusted.
+  const dir = path.join(witnessDir(home), fs.readdirSync(witnessDir(home))[0]);
+  const newest = path.join(dir, 'checkpoint-0000000002.json'), text = fs.readFileSync(newest, 'utf8');
+  fs.writeFileSync(newest, text.replace(/"history_digest":"[0-9a-f]/, '"history_digest":"0'));
+  await restoreFail(home, second, 'restore_witness_invalid');
+  fs.writeFileSync(newest, text);
+  const key = fs.readFileSync(path.join(dir, 'witness.key'));
+  fs.rmSync(path.join(dir, 'witness.key'));
+  await restoreFail(home, second, 'restore_witness_invalid');
+  fs.writeFileSync(path.join(dir, 'witness.key'), key, { mode: 0o600 });
+  // A copy made by an earlier Dalan has no checkpoint at all.
+  const noWitness = fs.mkdtempSync(path.join(scratch, 'no-witness-'));
+  fs.cpSync(witnessDir(home), path.join(noWitness, 'w'), { recursive: true });
+  fs.rmSync(witnessDir(home), { recursive: true });
+  await restoreFail(home, second, 'restore_witness_missing');
+  assert.equal(jobIds(db).length, 2, 'the live database was never touched');
+  fs.cpSync(path.join(noWitness, 'w'), witnessDir(home), { recursive: true });
+  const ok = await cli(home, 'restore', second, '--yes');
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.match(ok.stdout, /witness: checkpoint generation 2 .* matches this copy and the live database held nothing newer/);
+  assert.deepEqual(jobIds(db), ['w-1', 'w-2']);
+  void data;
+});
+
+test('the check runs on the staged copy first: a failing check leaves the current database in place', async () => {
+  const { home, data, db } = makeHome();
+  const config = path.join(home, '.config/dalan');
+  addJobs(db, ['v-1']);
+  const copy = JSON.parse((await cli(home, 'backup', '--json')).stdout).path;
+  // An authorization store that needs a key the home does not have fails the restore check.
+  const as = new DatabaseSync(path.join(config, 'as.sqlite'));
+  as.exec('CREATE TABLE as_storage_meta(id INTEGER PRIMARY KEY, verifier TEXT)');
+  as.close();
+  const before = fs.readFileSync(db);
+  const run = await restoreFail(home, copy, 'restore_check_failed');
+  assert.match(run.stderr, /authorization storage key is missing/);
+  assert.match(run.stderr, /current database is still in place/);
+  assert.ok(before.equals(fs.readFileSync(db)), 'the failed candidate was never installed');
+  assert.deepEqual(asideFiles(data), []);
+  assert.deepEqual(stageDirs(data), []);
+  fs.rmSync(path.join(config, 'as.sqlite'));
+  assert.equal((await cli(home, 'restore', copy, '--yes')).status, 0);
+});
+
+test('while a restore compares and swaps, a writer that holds the Store makes it stop', () => {
+  const { home, data, db } = makeHome();
+  addJobs(db, ['f-1']);
+  const copy = path.join(data, 'bridge.db.backup-20261201T000000Z.bak');
+  const src = new DatabaseSync(db); src.prepare('VACUUM INTO ?').run(copy); src.close();
+  void home;
+  const writer = new DatabaseSync(db);
+  writer.exec('PRAGMA busy_timeout=1000; BEGIN IMMEDIATE');
+  try {
+    const before = fs.readFileSync(db);
+    assert.throws(() => restoreDatabase(db, copy, { supported: SUPPORTED_SCHEMA_VERSION, apply: true, fenceWaitMs: 100, witnessRoot: path.join(home, 'w') }), error => error.code === 'restore_fence_busy' && /another process is writing/.test(error.message));
+    assert.ok(before.equals(fs.readFileSync(db)));
+    assert.deepEqual(stageDirs(data), []);
+  } finally { writer.exec('ROLLBACK'); writer.close(); }
 });
 
 test('backup copies a live database consistently, mode 0600, never overwrites, and can go to another folder', async () => {
@@ -140,8 +291,7 @@ test('restore refuses a corrupt file, a too-new file and a non-bridge file, and 
 test('restore refuses while the bridge is running and tells the person to stop it', async () => {
   const { home, data, db } = makeHome();
   addJobs(db, ['run-1']);
-  const copy = path.join(data, 'bridge.db.backup-20261201T000000Z.bak');
-  const source = new DatabaseSync(db); source.prepare('VACUUM INTO ?').run(copy); source.close();
+  const copy = JSON.parse((await cli(home, 'backup', '--json')).stdout).path;
   const socket = adminSocketPath(data);
   ensureAdminSocketDir(socket);
   const server = net.createServer(connection => connection.end());
@@ -161,16 +311,13 @@ test('restore refuses while the bridge is running and tells the person to stop i
 test('restore keeps the replaced database and its -wal/-shm, even when run twice', async () => {
   const { home, data, db } = makeHome();
   addJobs(db, ['a']);
-  const copy = path.join(data, 'bridge.db.backup-20261201T000000Z.bak');
-  const source = new DatabaseSync(db); source.prepare('VACUUM INTO ?').run(copy); source.close();
-  addJobs(db, ['b']);
+  const copy = JSON.parse((await cli(home, 'backup', '--json')).stdout).path;
   fs.writeFileSync(`${db}-wal`, ''); fs.writeFileSync(`${db}-shm`, '');
   assert.equal((await cli(home, 'restore', copy, '--yes')).status, 0);
   assert.equal((await cli(home, 'restore', copy, '--yes')).status, 0);
   const names = fs.readdirSync(data).filter(name => name.startsWith('bridge.db.replaced-'));
   assert.equal(names.filter(name => !/-(wal|shm)$/.test(name)).length, 2, 'both replaced databases are kept');
   assert.equal(names.filter(name => /-wal$/.test(name)).length, 1);
-  assert.ok(names.some(name => !/-(wal|shm)$/.test(name) && jobIds(path.join(data, name)).includes('b')));
   assert.ok(fs.existsSync(copy), 'the backup itself is kept');
   assert.deepEqual(jobIds(db), ['a']);
 });
