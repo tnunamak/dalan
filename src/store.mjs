@@ -32,6 +32,8 @@ import fs from 'node:fs';
 import {migrateClaimCommands,createClaimCommands} from './claim-command-ledger.mjs';
 import {isReleaseProbeRow} from './release-probe.mjs';
 import {migrateArtifactJournal} from './artifact-journal.mjs';
+import {assertW2Replay,bindW2Admission,hasW2Return,migrateW2Return,recordW2Return,w2Inbox} from './w2-return-journal.mjs';
+import {readW2Horizon} from './w2-artifact-retention.mjs';
 import {migrateResultBindings} from './result-binding.mjs';
 import {migrateLocalAttachments} from './local-attachment-authority.mjs';
 import {localAttachmentPublicationRestriction,assertOrdinaryLocalAttachmentBoundary,hasLocalAttachment} from './local-attachment-result.mjs';
@@ -97,7 +99,7 @@ function scopePathsOrNull(paths) {
   try { return JSON.parse(paths); } catch { return null; }
 }
 
-const SUPPORTED_SCHEMA_VERSION = 82;
+const SUPPORTED_SCHEMA_VERSION = 83;
 const ADMISSION_RESERVATION_MS = 15_000;
 const monotonicMs=()=>Number(process.hrtime.bigint())/1e6;
 function systemBootId() {
@@ -582,6 +584,16 @@ export class Store {
     const epoch=claim?.claim_id&&claim.epoch==null?this.db.prepare('SELECT epoch FROM claims WHERE claim_id=?').get(claim.claim_id)?.epoch??this.db.prepare('SELECT epoch FROM lifecycle_events WHERE claim_id=? AND epoch IS NOT NULL LIMIT 1').get(claim.claim_id)?.epoch??null:claim?.epoch??null;
     const worker=claim?.worker??(claim?.claim_id?this.db.prepare('SELECT worker FROM claims WHERE claim_id=?').get(claim.claim_id)?.worker??this.db.prepare('SELECT worker FROM lifecycle_events WHERE claim_id=? LIMIT 1').get(claim.claim_id)?.worker:null)??'unknown';
     this.db.prepare("INSERT INTO lifecycle_events(request_id,claim_id,epoch,type,at,actor,source,reason,worker,scope,outcome) VALUES(?,?,?,?,?,?,'live',?,?,?,?)").run(id,claim?.claim_id??null,epoch,type,this.stamp(),actor,reason,worker,extra.scope??null,extra.outcome??null);
+    if((type==='completed'||type==='cancelled')&&hasW2Return(this.db,id)) {
+      if(type==='cancelled') {
+        recordW2Return(this.db,{id,status:'cancelled',terminalAt:this.nowMs()});
+      } else {
+        const report=this.db.prepare('SELECT * FROM reports WHERE request_id=? AND late=0').get(id);
+        if(report)recordW2Return(this.db,{id,status:'finished',reportId:report.receipt_id,outcome:report.outcome,
+          archive:report.workspace_evidence?JSON.parse(report.workspace_evidence).owner_report_artifact:null,
+          claimId:report.claim_id,terminalAt:Date.parse(report.created_at)});
+      }
+    }
   }
   // Record a control request (detach, interrupt_foreground, withdraw_work, revoke_grant) with the scope it named.
   // The outcome is 'unknown' unless the caller holds an observation (confirmed). A denial is a request that did not take
@@ -1271,6 +1283,7 @@ export class Store {
       if(version<80) { migrateDelegatedReceipts(this.db); this.db.exec('PRAGMA user_version=80;'); }
       if(version<81) { migrateFrozenRequirements(this.db); this.db.exec('PRAGMA user_version=81;'); }
       if(version<82) { migrateDispatchDeadlines(this.db); this.db.exec('PRAGMA user_version=82;'); }
+      if(version<83) { migrateW2Return(this.db); this.db.exec('PRAGMA user_version=83;'); }
       // Additive registry retention rules also apply to databases already at schema 82.
       migrateLentSnapshotRetention(this.db);
       guardDelegatedDeliveryStates(this.db);
@@ -1984,7 +1997,7 @@ export class Store {
     if(result?.destination_refusal)throw destinationError(result.destination_refusal);
     return result;
   }
-  checkRetry(payload, deliveryOrThreadId, environmentId, ownerToken, review=false, priority='normal', meta=null, identity=payload, targetWorker=undefined, execution=null, requiredCapabilities=null, commandKey=null, supersedes=null, destinationRevision=null, revises=null, follows=null, callerWaiting=undefined) {
+  checkRetry(payload, deliveryOrThreadId, environmentId, ownerToken, review=false, priority='normal', meta=null, identity=payload, targetWorker=undefined, execution=null, requiredCapabilities=null, commandKey=null, supersedes=null, destinationRevision=null, revises=null, follows=null, callerWaiting=undefined,w2Spec=null) {
     validateSubmitKey(commandKey);
     const m=normalizeMeta(meta);
     const {deliveryValue}=deliveryColumns(deliveryOrThreadId);
@@ -1995,6 +2008,10 @@ export class Store {
       typeof supersedes.target_id!=='string'||!/^[-\w]{8,128}$/.test(supersedes.target_id))) throw new Error('invalid supersedes');
     const targetId=supersedes?.target_id??null;
     const previous=this.db.prepare('SELECT target_id FROM submit_supersedes WHERE request_id=?').get(payload.request_id);
+    if(old&&(w2Spec||hasW2Return(this.db,payload.request_id))) {
+      this.owner(payload.request_id,ownerToken);
+      assertW2Replay(this.db,payload.request_id,w2Spec);
+    }
     if(targetId===payload.request_id) throw new Error('supersede_cycle');
     // A correction proves the prior owner's capability. Withdrawal is a separate, keyed opt-in.
     if(revises!==null) {
@@ -2113,12 +2130,18 @@ export class Store {
     }
     return {id:subagentId,binding};
   }
+  // The same job owner capability protects W2 readback and the existing event page.
+  w2Return(id,ownerToken) {
+    this.owner(id,ownerToken);
+    return w2Inbox(this.db,id,this.nowMs());
+  }
   continuingEvents(id,ownerToken,options) {
     this.owner(id,ownerToken);
     this.assertProtocolAvailable(id);
     const page=continuingPage(this.db,id,options);
     const current=this.db.prepare('SELECT claim_id,epoch FROM claims WHERE request_id=?').get(id);
-    return {...page,current_attempt_id:attemptRef(id,current?.epoch,current?.claim_id),
+    const recovery=w2Inbox(this.db,id,this.nowMs());
+    return {...page,...(recovery?{w2_return:recovery}:{}),current_attempt_id:attemptRef(id,current?.epoch,current?.claim_id),
       offer:this.ownerOfferView(id),history_retention:'retained_lifecycle_at_migration_and_new_events'};
   }
   // Only authenticated owner projections may call this, after owner/job fencing.
@@ -2150,7 +2173,7 @@ export class Store {
       onWarning:code=>{if(warn) {try {this.onVerificationConfigWarning(payload.request_id,code);}catch{}}}});
   }
   submit(...args) { return this.transaction(()=>this.submitInTransaction(...args)); }
-  submitInTransaction(payload, deliveryOrThreadId, environmentId, ownerToken, review=false, preflight=null, priority='normal', meta=null, identity=payload, maxQueued=null, targetWorker=undefined, execution=null, defaultExecution='host', requiredCapabilities=null, defaultValidUntil=null, commandKey=null, supersedes=null, destinationRevision=null, inheritedOwnerHash=null, parentGeneration=null, relationshipId=null, revises=null, follows=null, callerWaiting=undefined, subagentOptions=undefined, captureAdmission=false,acceptedFrozenRequirements=undefined) {
+  submitInTransaction(payload, deliveryOrThreadId, environmentId, ownerToken, review=false, preflight=null, priority='normal', meta=null, identity=payload, maxQueued=null, targetWorker=undefined, execution=null, defaultExecution='host', requiredCapabilities=null, defaultValidUntil=null, commandKey=null, supersedes=null, destinationRevision=null, inheritedOwnerHash=null, parentGeneration=null, relationshipId=null, revises=null, follows=null, callerWaiting=undefined, subagentOptions=undefined, captureAdmission=false,acceptedFrozenRequirements=undefined,w2Requested=undefined) {
     if(!this.db.isTransaction) throw new Error('transaction_required');
     if(callerWaiting!==undefined&&typeof callerWaiting!=='boolean') throw new Error('invalid caller_waiting');
     if(payload.request_id.startsWith(PULL_PAGE_PREFIX)||!inheritedOwnerHash&&this.pullQueue.row(payload.request_id)) throw new Error('request_id reserved for policy work');
@@ -2164,7 +2187,11 @@ export class Store {
     const {delivery,mode:deliveryAdapter,address:deliveryAddress,version:deliveryAdapterVersion,threadId,deliveryValue}=deliveryColumns(deliveryOrThreadId);
     const m=normalizeMeta(meta);
     if(!['normal','background'].includes(priority)) throw new Error('invalid priority');
-    const retry=this.checkRetry(payload,deliveryOrThreadId,environmentId,ownerToken,review,priority,meta,identity,targetWorker,execution,requiredCapabilities,commandKey,supersedes,destinationRevision,revises,follows,callerWaiting);
+    const w2=readW2Horizon(w2Requested);
+    if(w2&&(inheritedOwnerHash||protocol||Object.hasOwn(payload,'protocol')||subagent||commandKey===null||
+        payload.execution_scope!=='read-only'||payload.paged_read_scope))
+      throw Object.assign(new Error('w2_return requires a keyed ordinary read-only job with local owner-report storage'),{code:'w2_return_unsupported'});
+    const retry=this.checkRetry(payload,deliveryOrThreadId,environmentId,ownerToken,review,priority,meta,identity,targetWorker,execution,requiredCapabilities,commandKey,supersedes,destinationRevision,revises,follows,callerWaiting,w2);
     if(retry) return subagent?{...retry,subagent_id:subagent.id}:retry;
     let relationship;
     if(inheritedOwnerHash) {
@@ -2221,6 +2248,7 @@ export class Store {
       ? this.verificationRequirements(payload,execution??defaultExecution) : acceptedFrozenRequirements;
     // The target is a column, not payload: an omitted worker means 'dot'.
     this.db.prepare('INSERT INTO assignments(request_id,payload,payload_hash,thread_id,environment_id,status,created_at,owner_hash,review,delivery,priority,objective_key,revision,task_kind,source,target_worker,execution,required_capabilities,delivery_adapter,delivery_address,delivery_adapter_version,caller_waiting,reserve_hold) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id,body,payloadHash,threadId,environmentId??'','queued',this.stamp(),ownerHash,review?1:0,deliveryValue,priority,...metaFields.map(k=>k==='source'?toStoredSource(m[k],this.legacyFixNames):m[k]),targetWorker??'dot',execution??defaultExecution,requiredCapabilities?JSON.stringify(requiredCapabilities):null,deliveryAdapter,deliveryAddress,deliveryAdapterVersion,callerWaiting?1:0,callerWaiting?1:0);
+    bindW2Admission(this.db,id,w2);
     recordFrozenRequirements(this.db,id,requirements);
     if(typeof parentGeneration==='string')this.db.prepare('UPDATE assignments SET parent_generation=? WHERE request_id=?').run(parentGeneration,id);
     if(relationship) this.db.prepare('UPDATE assignments SET relationship_id=? WHERE request_id=?').run(relationship.relationship_id,id);
@@ -2277,7 +2305,7 @@ export class Store {
       if(callerWaiting===true&&priority==='normal'&&!protocol&&!inheritedOwnerHash) this.reserveAdmissionLane(id,targetWorker??'dot');
       for (const sub of this.activeSubscriptions()) this.submitWake(id,sub);
     }
-    const receipt={request_id:id,status,duplicate:false,...(subagent?{subagent_id:subagent.id}:{}),...(revises?.withdraw_prior?{withdraw_prior:true}:{}),...(revises?.require_active_prior?{require_active_prior:true}:{}),...(protocol?{revision:this.protocolRevision(id)}:{}),...this.destinationFields(id)};
+    const receipt={request_id:id,status,duplicate:false,...(w2?{w2_return_policy:w2}:{}),...(subagent?{subagent_id:subagent.id}:{}),...(revises?.withdraw_prior?{withdraw_prior:true}:{}),...(revises?.require_active_prior?{require_active_prior:true}:{}),...(protocol?{revision:this.protocolRevision(id)}:{}),...this.destinationFields(id)};
     if(commandKey!==null) {
       const intent=submitIntentDigest(identity,deliveryValue,environmentId,review,priority,m,targetWorker??'dot',execution??defaultExecution,requiredCapabilities,destinationRevision,this.legacyFixNames);
       const storedReceipt=subagent&&subagentOptions.offerFingerprint?
