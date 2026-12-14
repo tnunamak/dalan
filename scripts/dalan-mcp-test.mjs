@@ -51,7 +51,7 @@ async function checkNativeTaskFallback() {
       actions.push(command);
       let body, error = false;
       if (command === 'submit') {
-        assert.deepEqual(flags, ['--stdin', '--caller-waiting', '--worker', 'alpha', '--execution', 'none', '--json']);
+        assert.deepEqual(flags, ['--stdin', '--caller-waiting', '--native-tasks', '--worker', 'alpha', '--execution', 'none', '--json']);
         assert.equal(JSON.parse(input).request_id, state.id);
         error = state.name === 'declined';
         body = error ? { error: 'Fixture admission refused.', request_certainty: 'declined', verdict: 'reject', request_id: state.id }
@@ -732,7 +732,7 @@ try {
     const reply = textOf(pinned);
     assert.ok(JSON.stringify(reply).includes(pinnedId));
     assert.equal(reply.recovery.get, `dalan get ${pinnedId}`, 'the submit response gives the caller a durable work handle immediately');
-    assert.equal(reply.next, 'Check dalan_status or dalan_result later; a later session finds the result with dalan_inbox.', 'MCP polling is stated honestly instead of claiming a wake');
+    assert.ok(reply.next.startsWith('Check dalan_status or dalan_result later; a later session finds the result with dalan_inbox.') && /No wake is registered/.test(reply.next), 'MCP polling is stated honestly instead of claiming a wake');
   } finally { pinnedDb.close(); }
   for (const name of ['dalan_forecast', 'dalan_submit']) {
     const previewId = `req_${randomUUID()}`;
