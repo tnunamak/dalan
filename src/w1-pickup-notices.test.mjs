@@ -145,7 +145,7 @@ test('Store: the due scan, the lazy owner read and the alert path share one epis
   store.allDeadlineLanesStarted=()=>false;
   store.sweepDispatchDeadlines();
   const status=store.status();
-  const item=status.by_worker.dot.pickup.items[0];
+  const item=status.by_worker['dot'].pickup.items[0];
   assert.equal(item.request_id,'job-wait');
   assert.ok(item.eligible_wait_ms>=PICKUP_NOTICE_THRESHOLDS_MS['180s']);
   assert.equal(item.confirmed_capacity_ms,0);
