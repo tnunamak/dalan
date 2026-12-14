@@ -28,8 +28,18 @@ try {
   const completed=a.requestId('rel_completed'), cap2=a.ownerToken('rel_completed');assert((await submit(completed,cap2)).value);
   const claim2=(await a.mcp('W1','claim',{request_id:completed,claimant:'W1',acquisition_id:'second',lease_ms:60000})).value;assert(claim2);
   assert((await a.mcp('W1','finish',{request_id:completed,claim_id:claim2.claim_id,outcome:'completed',summary:'done',result:'preserved'})).value);
-  const receipts=()=>JSON.stringify(['assignments','job_questions','reports'].map(t=>a.q(`SELECT * FROM ${t} WHERE request_id IN (?,?,?) ORDER BY rowid`,running,completed,expiredRequest)));
-  const before=receipts();
+  const queued=a.requestId('rel_queued'), queuedOwner=a.ownerToken('rel_queued');
+  assert.equal((await submit(queued,queuedOwner)).value.status,'queued');
+  const receipts=()=>JSON.stringify(['assignments','job_questions','reports'].map(t=>a.q(`SELECT * FROM ${t} WHERE request_id IN (?,?,?,?) ORDER BY rowid`,running,completed,expiredRequest,queued)));
+  const retainedGrants=()=>cli('grants').grants.filter(g=>
+    g.enforcer==='claim_lease'&&g.request_id===running||
+    g.enforcer==='owner_capability'&&g.request_id===running&&g.relationship_id==='rel_fixture'||
+    g.enforcer==='tool_registry'&&g.tool==='fixture'
+  ).map(({enforcer, request_id, relationship_id, tool, expires_at})=>({enforcer,request_id,relationship_id,tool,expires_at}))
+    .sort((left,right)=>left.enforcer.localeCompare(right.enforcer));
+  const before=receipts(), grantsBefore=retainedGrants();
+  assert.deepEqual(grantsBefore.map(g=>g.enforcer),['claim_lease','owner_capability','tool_registry']);
+
   cli('relationships','end','rel_fixture');
   assert.match((await submit(a.requestId('rel_after'),a.ownerToken('rel_after'))).error,/relationship_ended/);
   assert.match((await submit(a.requestId('rel_explicit'),a.ownerToken('rel_explicit'),'rel_fixture')).error,/relationship_ended/);
@@ -41,6 +51,11 @@ try {
   assert.match((await submit(a.requestId('rel_restart'),a.ownerToken('rel_restart'))).error,/relationship_ended/);
   assert.equal(receipts(),before);
   assert(cli('relationships','list').relationships.some(r=>r.relationship_id==='rel_fixture'&&r.ended_at));
+  assert.deepEqual(retainedGrants(),grantsBefore,'ending admissions does not revoke independent grants');
+  const peek=(await a.admin('GET',`/get?id=${running}&peek=1`,undefined,cap)).value;
+  assert.equal(peek?.status,'claimed');
+  assert.notEqual(peek.cancellation_requested,true);
+  assert.notEqual(peek.compute_stopped,true,'ending admissions is not proof of a physical stop');
   const grants=cli('grants');assert(grants.relationships.some(r=>r.relationship_id==='rel_fixture'&&r.ended_at));
   assert(grants.grants.some(g=>g.enforcer==='claim_lease'&&g.request_id===running&&g.expires_at));
   assert(grants.grants.some(g=>g.enforcer==='tool_registry'&&g.tool==='fixture'&&g.expires_at===null));
@@ -55,6 +70,9 @@ try {
   assert((await a.admin('POST','/answer',{id:running,question_id:'Q',text:'yes'},cap)).value);
   assert.equal((await a.mcp('W1','consume_answer',{request_id:running,claim_id:claim.claim_id,question_id:'Q'})).value.answer,'yes');
   assert((await a.mcp('W1','finish',{request_id:running,claim_id:claim.claim_id,outcome:'completed',summary:'done',result:'after end'})).value);
+  const queuedClaim=(await a.mcp('W1','claim',{request_id:queued,claimant:'W1',acquisition_id:'already-admitted-after-end',lease_ms:60000})).value;
+  assert.ok(queuedClaim?.claim_id,'an admitted job can still be claimed after the relationship ends');
+  assert((await a.mcp('W1','finish',{request_id:queued,claim_id:queuedClaim.claim_id,outcome:'completed',summary:'queued job done',result:'already admitted'})).value);
   fs.writeFileSync(path.join(a.home,'.config/dot-bridge/workers.json'),JSON.stringify({workers:{dot:{connections:[{issuer:'fixture',subject:'W1',client_id:'fixture'}],repos:[]},other:{connections:[{issuer:'fixture',subject:'W2',client_id:'fixture'}],repos:[]}}}),{mode:0o600});
   cli('worker','allow','dot','example/repo');
   assert.equal(a.q('SELECT count(*) AS n FROM relationships WHERE counterpart_ref=?','dot')[0].n,1);
@@ -65,5 +83,5 @@ try {
   cli('relationships','end',other.relationship_id);
   await a.control({op:'restart'});
   assert(a.q('SELECT ended_at FROM relationships WHERE relationship_id=?',other.relationship_id)[0].ended_at);
-  console.log('PASS relationship end fences new work while jobs, questions and results survive restart',before);
+  console.log('PASS relationship end fences new admissions while independent grants and existing queued or active jobs survive');
 } finally {await a.close();}
