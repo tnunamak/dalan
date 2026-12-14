@@ -11,6 +11,7 @@ import { Readable } from 'node:stream';
 import { main, createRequesterWorkRoute } from '../src/mcp-stdio.mjs';
 import { SUPPORTED_ASSIGNMENT_VERSIONS, DALAN_VERSION, assignmentVersionRefusal } from '../src/contract-versions.mjs';
 import { stopChild } from '../src/test-support/process.mjs';
+import { withConsumer } from './lib/test-consumer.mjs';
 
 const repo = path.resolve(new URL('..', import.meta.url).pathname);
 const pkg = JSON.parse(fs.readFileSync(path.join(repo, 'package.json'), 'utf8'));
@@ -30,7 +31,7 @@ function admin(route, method, payload) {
   return new Promise((resolve, reject) => {
     const req = http.request({ socketPath: socket, path: route, method, headers: { 'content-type': 'application/json' } }, res => {
       let text = ''; res.on('data', b => text += b); res.on('end', () => resolve({ status: res.statusCode, body: JSON.parse(text) }));
-    }); req.on('error', reject); req.end(payload === undefined ? undefined : JSON.stringify(payload));
+    }); req.on('error', reject); req.end(payload === undefined ? undefined : JSON.stringify(withConsumer(route, payload)));
   });
 }
 const submit = assignment => admin('/submit', 'POST', { assignment, owner_token: 'fixture-version-owner', delivery: 'none', execution: 'none' });

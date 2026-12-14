@@ -8,6 +8,7 @@ import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
+import { withConsumer } from './lib/test-consumer.mjs';
 
 const repo=path.resolve(new URL('..',import.meta.url).pathname);
 const home=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-pr-preflight-'));
@@ -19,7 +20,7 @@ const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 function git(args) { const result=spawnSync('git',args,{encoding:'utf8',env});assert.equal(result.status,0,result.stderr);return result.stdout.trim(); }
 function observe(value) {fs.writeFileSync(observation,JSON.stringify(value));}
 function calls() {try {return fs.readFileSync(path.join(home,'gh-api.log'),'utf8').trim().split('\n').filter(Boolean).length;}catch {return 0;}}
-function admin(route,body,headers={},method='POST') {return new Promise((resolve,reject)=>{const req=http.request({socketPath:path.join(home,'.local/share/dalan/admin.sock'),path:route,method,headers:{'content-type':'application/json',...headers}},res=>{let data='';res.on('data',b=>data+=b);res.on('end',()=>resolve({code:res.statusCode,body:JSON.parse(data)}));});req.on('error',reject);req.end(body===undefined?undefined:JSON.stringify(body));});}
+function admin(route,body,headers={},method='POST') {return new Promise((resolve,reject)=>{const req=http.request({socketPath:path.join(home,'.local/share/dalan/admin.sock'),path:route,method,headers:{'content-type':'application/json',...headers}},res=>{let data='';res.on('data',b=>data+=b);res.on('end',()=>resolve({code:res.statusCode,body:JSON.parse(data)}));});req.on('error',reject);req.end(body===undefined?undefined:JSON.stringify(withConsumer(route,body)));});}
 function submit(assignment) {return admin('/submit',{delivery:'none',assignment,owner_token:owner});}
 function get(id) {return admin(`/get?id=${encodeURIComponent(id)}`,undefined,{'x-owner-capability':owner},'GET');}
 function countRows(table,id) {const db=new DatabaseSync(path.join(home,'.local/share/dalan/bridge.db'));try {return db.prepare(`SELECT count(*) n FROM ${table} WHERE request_id=?`).get(id).n;}finally {db.close();}}

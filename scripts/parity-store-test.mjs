@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
+import { withConsumer } from './lib/test-consumer.mjs';
 
 test('admission and report parity over the bridge', async t => {
   const root=path.join(os.homedir(),'.tmp');
@@ -49,7 +50,7 @@ test('admission and report parity over the bridge', async t => {
     });
     req.on('error',reject);
     req.setTimeout(5000,()=>req.destroy(new Error('fixture admin request timed out')));
-    req.end(body?JSON.stringify(body):undefined);
+    req.end(body?JSON.stringify(withConsumer(route,body)):undefined);
   });
   const rpc=async(method,params={})=>{
     const res=await fetch(`http://127.0.0.1:${port}/${secret}/mcp`,{method:'POST',headers:{'content-type':'application/json'},

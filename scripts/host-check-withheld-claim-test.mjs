@@ -14,6 +14,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { generateKeyPairSync, sign, randomUUID } from 'node:crypto';
 import { stopChild } from '../src/test-support/process.mjs';
 import { writeOwnerHostChecks } from './lib/owner-host-checks.mjs';
+import { withConsumer } from './lib/test-consumer.mjs';
 
 const fetch = fetchForPublicHost('dot-bridge.example.test');
 const scratch = path.join(os.homedir(), '.tmp');
@@ -102,8 +103,8 @@ try {
   const { request: ownerRequest } = await import('node:http');
   const { adminSocketPath } = await import('../src/admin-socket.mjs');
   const sendOwner = (assignment, action) => new Promise((resolve,reject) => {
-    const bytes = JSON.stringify({assignment,subagent_id:filteredHandle,owner_token:filteredOwner,
-      execution:'host',delivery:'none',worker:'dot',exclude_sensitive:true});
+    const bytes = JSON.stringify(withConsumer(action,{assignment,subagent_id:filteredHandle,owner_token:filteredOwner,
+      execution:'host',delivery:'none',worker:'dot',exclude_sensitive:true}));
     const req = ownerRequest({socketPath:adminSocketPath(path.join(home,'.local/share/dot-bridge')),
       path:action,method:'POST',headers:{'x-owner-capability':filteredOwner,
         'content-type':'application/json','content-length':Buffer.byteLength(bytes)}}, res => {

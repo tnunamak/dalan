@@ -9,7 +9,7 @@ import { DotBridgeAdapter } from './conformance/adapter-dot-bridge.mjs';
 const a=new DotBridgeAdapter();
 const payload=id=>({schema_version:1,request_id:id,brief:'relationship lifetime',inputs:[],expected_output:'answer',execution_scope:'read-only'});
 const cli=(...args)=>{const p=spawnSync(process.execPath,['bin/dot-worker.mjs',...args,'--json'],{env:{...process.env,HOME:a.home},encoding:'utf8'});assert.equal(p.status,0,p.stderr);return JSON.parse(p.stdout);};
-async function submit(id,cap,relationship_id){return a.admin('POST','/submit',{assignment:payload(id),delivery:'none',owner_token:cap,...(relationship_id?{relationship_id}:{})});}
+async function submit(id,cap,relationship_id){return a.admin('POST','/submit',{consumer:'owner-digest',assignment:payload(id),delivery:'none',owner_token:cap,...(relationship_id?{relationship_id}:{})});}
 try {
   await a.init();await a.reset();
   const db=new DatabaseSync(a.dbFile);

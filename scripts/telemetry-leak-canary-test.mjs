@@ -3,6 +3,7 @@
 // Every exported span (the local telemetry file) and every phase-trace log line must be free of it, and every exported attribute
 // must be in the allow-list. A second part feeds the gate directly with hostile spans.
 import assert from 'node:assert/strict';
+import {withConsumer} from './lib/test-consumer.mjs';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -65,7 +66,7 @@ try {
   const operator = { 'x-operator-key': fs.readFileSync(find('operator.key'), 'utf8').trim() };
   const admin = (route, body) => new Promise((resolve, reject) => {
     const q = http.request({ socketPath, path: route, method: 'POST', headers: { 'content-type': 'application/json', ...operator } }, r => { let b = ''; r.on('data', x => { b += x; }); r.on('end', () => resolve({ status: r.statusCode, body: b })); });
-    q.on('error', reject); q.end(JSON.stringify(body));
+    q.on('error', reject); q.end(JSON.stringify(withConsumer(route, body)));
   });
   let call = 0;
   const ok = async (name, args) => {

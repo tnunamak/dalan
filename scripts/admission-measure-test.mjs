@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
+import { withConsumer } from './lib/test-consumer.mjs';
 const home=fs.mkdtempSync(path.join(os.homedir(),'.tmp','dalan-move2-measure-'));
 process.env.HOME=home;
 const {measureRefusals,measureTerminalFacts}=await import('./admission-measure.mjs');
@@ -74,7 +75,7 @@ try {
       });
     });
     const requestAssignment=(raw,route='/submit-preview')=>new Promise((resolve,reject)=>{
-      const body=typeof raw==='string'?raw:JSON.stringify(raw);
+      const body=typeof raw==='string'?raw:JSON.stringify(withConsumer(route,raw));
       const req=request({socketPath,path:route,method:'POST',headers:{'content-type':'application/json','content-length':Buffer.byteLength(body)}},res=>{
         const parts=[];res.on('data',chunk=>parts.push(chunk));res.on('error',reject);
         res.on('end',()=>{try{resolve({status:res.statusCode,value:JSON.parse(Buffer.concat(parts).toString())});}catch(error){reject(error);}});

@@ -11,6 +11,7 @@ import http from 'node:http';
 import {fixtureEnv} from '../src/test-support/fixture-env.mjs';
 import {adminSocketPath} from '../src/admin-socket.mjs';
 import {migrateDurableWaiters,createDurableWaiters} from '../src/durable-waiters.mjs';
+import { withConsumer } from './lib/test-consumer.mjs';
 const dir=mkdtempSync(join(tmpdir(),'waiter-native-')),file=join(dir,'store.sqlite');
 let now=Date.UTC(2026,0,1),store;
 try {
@@ -136,7 +137,7 @@ try {
         let body='';res.on('data',chunk=>body+=chunk);
         res.on('end',()=>resolve({status:res.statusCode,body:JSON.parse(body)}));
       });req.on('error',reject);req.setTimeout(5000,()=>req.destroy(Error('fixture wait timeout')));
-      req.end(payload?JSON.stringify(payload):undefined);
+      req.end(payload?JSON.stringify(withConsumer(route,payload)):undefined);
     });
     const call=async(name,args)=>{
       const r=await fetch(`http://127.0.0.1:${port}/${secret}/mcp`,{method:'POST',

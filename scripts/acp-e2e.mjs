@@ -13,9 +13,11 @@ import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { startAdapter } from './acp-client.mjs';
 import { runtimeBlock, envelope } from './acp-t3-fixtures.mjs';
-import { buildExecution, buildIneligible, buildResultText, runBuildProseCheck, isBuild, adminRequest, githubRepoOf, buildAssignment, parsePrompt, attemptId, ownerToken, readOrCreateSecret, unwrapUserRequest, withoutNote, sha256, NO_REPO_NOTE } from '../src/acp-bridge.mjs';
+import { buildExecution, buildIneligible, buildResultText, runBuildProseCheck, isBuild, adminRequest as bridgeAdminRequest, githubRepoOf, buildAssignment, parsePrompt, attemptId, ownerToken, readOrCreateSecret, unwrapUserRequest, withoutNote, sha256, NO_REPO_NOTE } from '../src/acp-bridge.mjs';
 import { portFromListeningBanner } from '../src/test-support/port.mjs';
 import { Store } from '../src/store.mjs';
+import { withConsumer } from './lib/test-consumer.mjs';
+const adminRequest = (socket, route, options) => bridgeAdminRequest(socket, route, options?.payload ? { ...options, payload: withConsumer(route, options.payload) } : options);
 
 const repo = resolve(new URL('..', import.meta.url).pathname), home = await mkdtemp(join(tmpdir(), 'dalan-acp-e2e-'));
 let port = null;

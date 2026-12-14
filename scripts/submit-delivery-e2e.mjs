@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { preWorkerFixture } from '../src/test-support/pre-worker-fixture.mjs';
+import {withConsumer} from './lib/test-consumer.mjs';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
@@ -115,7 +116,7 @@ try {
     assert.equal(allowed.code,0,allowed.stderr);
   }
   const operator=readFileSync(join(home,'.config','dot-bridge','operator.key'),'utf8').trim();
-  function admin(route,body,headers={}) { return new Promise((resolveAdmin,reject)=>{const req=http.request({socketPath:join(home,'.local/share/dot-bridge/admin.sock'),path:route,method:'POST',headers:{'content-type':'application/json',...headers}},res=>{let text='';res.on('data',b=>text+=b);res.on('end',()=>resolveAdmin({code:res.statusCode,body:JSON.parse(text)}));});req.on('error',reject);req.end(JSON.stringify(body));}); }
+  function admin(route,body,headers={}) { return new Promise((resolveAdmin,reject)=>{const req=http.request({socketPath:join(home,'.local/share/dot-bridge/admin.sock'),path:route,method:'POST',headers:{'content-type':'application/json',...headers}},res=>{let text='';res.on('data',b=>text+=b);res.on('end',()=>resolveAdmin({code:res.statusCode,body:JSON.parse(text)}));});req.on('error',reject);req.end(JSON.stringify(withConsumer(route,body)));}); }
   const bypass=await admin('/submit',{delivery:`t3:${delegated}`,assignment:assignment(`req_${randomUUID()}`),owner_token:'owner',allow_main:true});
   assert.equal(bypass.code,400); assert.match(bypass.body.error,/invalid operator key/); assert.doesNotMatch(bypass.body.error,/allow-main/);
   const admitted=await admin('/submit',{delivery:`t3:${delegated}`,assignment:assignment(`req_${randomUUID()}`),owner_token:'owner',allow_main:true},{'x-operator-key':operator}); assert.equal(admitted.code,200);

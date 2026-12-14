@@ -11,6 +11,7 @@ import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
 import { workspaceRoot } from '../src/paths.mjs';
 import { workerCheckPin } from '../src/worker-check-pin.mjs';
 import { updateWorkerRepoPolicy } from '../src/workers.mjs';
+import { withConsumer } from './lib/test-consumer.mjs';
 
 test('worker pin requires the tracked blobs in a clean checkout', t => {
   const root=path.join(os.homedir(),'.tmp');
@@ -83,7 +84,7 @@ test('ideal Dalan group c: run receipts, publication grant, session length', asy
     });
     req.on('error',reject);
     req.setTimeout(5000,()=>req.destroy(new Error('fixture admin request timed out')));
-    req.end(body?JSON.stringify(body):undefined);
+    req.end(body?JSON.stringify(withConsumer(route,body)):undefined);
   });
   const rpc=async(method,params={})=>{
     const res=await fetch(`http://127.0.0.1:${port}/${secret}/mcp`,{method:'POST',headers:{'content-type':'application/json'},

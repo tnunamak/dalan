@@ -97,7 +97,7 @@ async function runtime() {
     // never load/copy a real operator or connection credential.
     const cap = adapter.ownerToken('host_neutrality');
     const unwrap = reply => { assert.equal(reply.error, undefined, reply.error); assert(reply.value); return reply.value; };
-    unwrap(await adapter.admin('POST', '/submit', {
+    unwrap(await adapter.admin('POST', '/submit', {consumer:'owner-digest',
       assignment:{schema_version:1,request_id:id,brief:'Host-neutrality fixture',inputs:[],expected_output:'one answer',execution_scope:'read-only'},
       delivery:'none',owner_token:cap,
     }));

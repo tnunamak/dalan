@@ -6,6 +6,7 @@ import path from 'node:path';
 import http from 'node:http';
 import {adminSocketPath} from '../src/admin-socket.mjs';
 import {reservedPort} from '../src/test-support/port.mjs';
+import { withConsumer } from './lib/test-consumer.mjs';
 import {spawn,execFileSync} from 'node:child_process';
 import {once} from 'node:events';
 import {DatabaseSync} from 'node:sqlite';
@@ -94,7 +95,7 @@ Workspace.prototype.quiesce=async function(id,...args) {
     auth.upsert('AccessToken',token,{jti:token,kind:'AccessToken',accountId:'owner',clientId:c.client_id,grantId:c.grantId,aud:resource,scope:'dot-bridge.read dot-bridge.work',iat,exp:iat+3600},3600);
     return {...c,token};
   }
-  function admin(route,body,headers={}) {return new Promise((resolve,reject)=>{const req=http.request({socketPath:socket,path:route,method:'POST',headers:{'content-type':'application/json',...headers}},res=>{let s='';res.on('data',b=>s+=b);res.on('end',()=>resolve(JSON.parse(s)));});req.on('error',reject);req.end(JSON.stringify(body));});}
+  function admin(route,body,headers={}) {return new Promise((resolve,reject)=>{const req=http.request({socketPath:socket,path:route,method:'POST',headers:{'content-type':'application/json',...headers}},res=>{let s='';res.on('data',b=>s+=b);res.on('end',()=>resolve(JSON.parse(s)));});req.on('error',reject);req.end(JSON.stringify(withConsumer(route,body)));});}
   async function rpc(c,name,args={}) {
     const r=await fetch(resource,{method:'POST',headers:{authorization:'Bearer '+c.token,'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:randomUUID(),method:'tools/call',params:{name,arguments:args}})});
     if(!r.ok)return {error:`HTTP ${r.status}`};

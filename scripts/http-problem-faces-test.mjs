@@ -7,11 +7,12 @@ import {defaultPath} from '../src/paths.mjs';
 import {problemDocument,writeProblem,isProblemCandidate,PROBLEM_CONTENT_TYPE} from '../src/http-problems.mjs';
 import {refuseDuringUpdate} from '../src/service-update-gate.mjs';
 import {writeOwnerCloudEventsPage} from '../src/owner-feed-cloud-events.mjs';
+import { withConsumer } from './lib/test-consumer.mjs';
 
 const fake=()=>{const r={headers:null,body:null,status:null,setHeader(){},writeHead(s,h){r.status=s;r.headers=h;return r;},end(b){r.body=b;}};return r;};
 function adminRaw(h,route,payload){
   return new Promise((done,reject)=>{
-    const body=payload?JSON.stringify(payload):'';
+    const body=payload?JSON.stringify(withConsumer(route,payload)):'';
     const req=http.request({socketPath:adminSocketPath(defaultPath(h.home,'.local/share/dot-bridge')),path:route,method:payload?'POST':'GET',
       headers:{'content-type':'application/json','content-length':Buffer.byteLength(body)}},res=>{
       let text='';res.on('data',b=>text+=b);res.on('end',()=>done({status:res.statusCode,type:res.headers['content-type'],body:text?JSON.parse(text):null}));});

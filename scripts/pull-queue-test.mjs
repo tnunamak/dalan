@@ -187,7 +187,7 @@ try {
   const workerFile=path.join(adapter.home,'.config/dot-bridge/workers.json');fs.writeFileSync(workerFile,JSON.stringify(workers),{mode:0o600});
   adapter.token=subject=>{const head=Buffer.from(JSON.stringify({alg:'RS256',kid:'conf',typ:'JWT'})).toString('base64url'),body=Buffer.from(JSON.stringify({iss:`http://127.0.0.1:${adapter.jwksPort}/realms/fake`,aud:'https://dot-bridge.example.test',exp:Math.floor(Date.now()/1000)+3600,sub:subject,azp:'pull-test',scope:'dot-bridge.read dot-bridge.work'})).toString('base64url'),input=`${head}.${body}`;return `${input}.${sign('RSA-SHA256',Buffer.from(input),adapter.privateKey).toString('base64url')}`;};
   await adapter.startServer();
-  const payload=assignment('req_pull_http'),body={assignment:payload,routing:policy,owner_token:owner,delivery:'none',execution:'worker'};
+  const payload=assignment('req_pull_http'),body={consumer:'owner-digest',assignment:payload,routing:policy,owner_token:owner,delivery:'none',execution:'worker'};
   let r=await adapter.admin('POST','/submit',body);assert.ok(r.value,r.error);assert.ok(r.value.work_order_id);
   assert.equal((await adapter.admin('POST','/submit',body)).value.duplicate,true);
   assert.equal((await adapter.admin('GET','/get?id='+payload.request_id,undefined,owner)).value.status,'queued');
@@ -203,17 +203,17 @@ try {
   const got=(await adapter.admin('GET','/get?id='+payload.request_id,undefined,owner)).value;assert.equal(got.report.summary,'Inspected.');
   r=await adapter.admin('POST','/decide',{id:payload.request_id,decision:'accepted'},owner);assert.ok(r.value,r.error);
   // Legacy jobs still route to exactly one named worker.
-  const legacy=assignment('req_pull_legacy');r=await adapter.admin('POST','/submit',{assignment:legacy,worker:'alpha',owner_token:owner,delivery:'none',execution:'worker'});assert.ok(r.value,r.error);
+  const legacy=assignment('req_pull_legacy');r=await adapter.admin('POST','/submit',{consumer:'owner-digest',assignment:legacy,worker:'alpha',owner_token:owner,delivery:'none',execution:'worker'});assert.ok(r.value,r.error);
   assert.ok(!(await adapter.mcp('W2','list_pending',{})).value.assignments.some(item=>item.request_id===legacy.request_id));
   assert.match((await adapter.mcp('W2','claim',{request_id:legacy.request_id,claimant:'rival'})).error,/not found/);
   assert.ok((await adapter.mcp('W1','claim',{request_id:legacy.request_id,claimant:'legacy'})).value);
-  const recoveryPayload=assignment('req_pull_http_recovery');r=await adapter.admin('POST','/submit',{...body,assignment:recoveryPayload});assert.ok(r.value,r.error);
+  const recoveryPayload=assignment('req_pull_http_recovery');r=await adapter.admin('POST','/submit',{consumer:'owner-digest',...body,assignment:recoveryPayload});assert.ok(r.value,r.error);
   const firstEpoch=(await adapter.mcp('W1','claim',{request_id:recoveryPayload.request_id,claimant:'first-run',acquisition_id:'initial-recovery',lease_ms:1000})).value;assert.ok(firstEpoch);
   await adapter.control({op:'advance',to:2001});
   const secondEpoch=await adapter.mcp('W1','claim',{request_id:recoveryPayload.request_id,claimant:'second-run',acquisition_id:'new-recovery',lease_ms:1000});assert.ok(secondEpoch.value,secondEpoch.error);assert.equal(secondEpoch.value.epoch,2);assert.notEqual(secondEpoch.value.claim_id,firstEpoch.claim_id);
   assert.equal(adapter.q1('SELECT child_request_id FROM policy_work_orders WHERE request_id=?',recoveryPayload.request_id).child_request_id,recoveryPayload.request_id);
   const deadlinePayload={...assignment('req_pull_wait_deadline'),valid_until:new Date(adapter.baseMs+10000).toISOString()};
-  r=await adapter.admin('POST','/submit',{...body,assignment:deadlinePayload});assert.ok(r.value,r.error);
+  r=await adapter.admin('POST','/submit',{consumer:'owner-digest',...body,assignment:deadlinePayload});assert.ok(r.value,r.error);
   const deadlineWait=adapter.admin('GET','/wait?id='+deadlinePayload.request_id+'&timeout=3',undefined,owner);
   for(let i=0;i<100;i++) {
     if((await adapter.admin('GET','/status')).value.owner_waiter_count===1)break;
@@ -228,7 +228,7 @@ try {
   assert.equal(expiredWait.value.status,'cancelled');assert.equal(expiredWait.value.cancelled_reason,'expired');
   assert.equal(adapter.q1('SELECT state FROM policy_work_orders WHERE request_id=?',deadlinePayload.request_id).state,'cancelled');
   const timeoutPayload={...assignment('req_pull_wait_boundary'),valid_until:new Date(adapter.baseMs+11000).toISOString()};
-  r=await adapter.admin('POST','/submit',{...body,assignment:timeoutPayload});assert.ok(r.value,r.error);
+  r=await adapter.admin('POST','/submit',{consumer:'owner-digest',...body,assignment:timeoutPayload});assert.ok(r.value,r.error);
   const boundaryWait=adapter.admin('GET','/wait?id='+timeoutPayload.request_id+'&timeout=1',undefined,owner);
   for(let i=0;i<100;i++) {
     if((await adapter.admin('GET','/status')).value.owner_waiter_count===1)break;
@@ -256,7 +256,7 @@ try {
   workers.workers.alpha.destination=declaration;workers.workers.beta.destination=declaration;fs.writeFileSync(workerFile,JSON.stringify(workers),{mode:0o600});
   const approvedPayload={...assignment('req_policy_file_cli')};delete approvedPayload.valid_until;
   const approvedPolicy={version:1,allowed_workers:['alpha','beta'],deadline_at:new Date(Date.now()+3600000).toISOString()};
-  const preview=await adapter.admin('POST','/submit-preview',{assignment:approvedPayload,routing:approvedPolicy,owner_token:owner,delivery:'none',execution:'worker'});assert.ok(preview.value,preview.error);assert.equal(preview.value.stored,false);
+  const preview=await adapter.admin('POST','/submit-preview',{consumer:'owner-digest',assignment:approvedPayload,routing:approvedPolicy,owner_token:owner,delivery:'none',execution:'worker'});assert.ok(preview.value,preview.error);assert.equal(preview.value.stored,false);
   const revisions=Object.fromEntries(Object.entries(preview.value.destination_disclosures).map(([worker,snapshot])=>[worker,snapshot.revision]));
   fs.writeFileSync(jobFile,JSON.stringify(approvedPayload));const policyFile=path.join(adapter.home,'policy.json');fs.writeFileSync(policyFile,JSON.stringify({routing:approvedPolicy,destination_revisions:revisions}));
   output=await cli('submit','--file',jobFile,'--policy',policyFile,'--execution','worker','--dry-run','--json');assert.equal(output.code,0,output.stderr);
@@ -266,9 +266,9 @@ try {
   assert.match((await adapter.mcp('W2','claim',{request_id:approvedPayload.request_id,claimant:'beta',acquisition_id:'drift'})).error,/not found/);
   assert.ok((await adapter.mcp('W1','claim',{request_id:approvedPayload.request_id,claimant:'alpha',acquisition_id:'approved'})).value);
   output=await cli('cancel',approvedPayload.request_id,'--json');assert.equal(output.code,0,output.stderr);
-  r=await adapter.admin('POST','/submit',{...body,assignment:{...assignment('req_bad_policy_schema'),schema_version:3}});assert.match(r.error,/schema_version 3 is not supported/);
-  r=await adapter.admin('POST','/submit',{...body,assignment:{...assignment('req_bad_policy_scope'),execution_scope:'implementation'}});assert.match(r.error,/read-only/);
-  r=await adapter.admin('POST','/submit',{...body,assignment:assignment('req_bad_policy_host'),execution:'host'});assert.match(r.error,/none or worker/);
+  r=await adapter.admin('POST','/submit',{consumer:'owner-digest',...body,assignment:{...assignment('req_bad_policy_schema'),schema_version:3}});assert.match(r.error,/schema_version 3 is not supported/);
+  r=await adapter.admin('POST','/submit',{consumer:'owner-digest',...body,assignment:{...assignment('req_bad_policy_scope'),execution_scope:'implementation'}});assert.match(r.error,/read-only/);
+  r=await adapter.admin('POST','/submit',{consumer:'owner-digest',...body,assignment:assignment('req_bad_policy_host'),execution:'host'});assert.match(r.error,/none or worker/);
   const deniedPayload={...assignment('req_denied_policy_repo'),inputs:[{github_repo:'acme/denied',base_sha:'a'.repeat(40)}],scope_paths:['README.md']};fs.writeFileSync(jobFile,JSON.stringify(deniedPayload));
   output=await cli('submit','--file',jobFile,'--eligible','alpha,beta','--execution','worker','--json');assert.equal(output.code,1);assert.match(output.stderr,/not allowed/);
   console.log('PASS CLI eligible and policy-file submissions, preview/exact candidate approvals, drift refusal, owner get/wait/inbox/cancel and repo denial');

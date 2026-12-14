@@ -14,7 +14,7 @@ import { DOCS_BASE, docsUrl } from '../src/docs-url.mjs';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-first-run-'));
 process.on('exit', () => fs.rmSync(tmp, { recursive: true, force: true }));
-const env = (home, extra = {}) => { const e = { ...process.env, HOME: home, NO_COLOR: '1', ...extra }; for (const k of ['DALAN_HOME', 'DALAN_WORKERS_FILE', 'DALAN_ENABLE_T3_TOOLS', 'npm_command', 'CLAUDE_CODE_SESSION_ID', 'CODEX_THREAD_ID']) if (!(k in extra)) delete e[k]; return e; };
+const env = (home, extra = {}) => { const e = { ...process.env, HOME: home, NO_COLOR: '1', DALAN_CONSUMER: 'owner-digest', ...extra }; for (const k of ['DALAN_HOME', 'DALAN_WORKERS_FILE', 'DALAN_ENABLE_T3_TOOLS', 'npm_command', 'CLAUDE_CODE_SESSION_ID', 'CODEX_THREAD_ID']) if (!(k in extra)) delete e[k]; return e; };
 const dalan = (args, home, extra) => spawnSync(process.execPath, ['bin/dalan.mjs', ...args], { env: env(home, extra), encoding: 'utf8' });
 const run = (args, home, extra, input) => new Promise(resolve => {
   const child = spawn(process.execPath, ['bin/dalan.mjs', ...args], { env: env(home, extra) });

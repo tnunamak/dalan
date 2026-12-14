@@ -9,7 +9,7 @@ after(()=>adapter.close());
 const ok=reply=>{assert.equal(reply.error,undefined,JSON.stringify(reply));assert.ok(reply.value);return reply.value;};
 const submit=async job=>{
   const id=adapter.requestId(job),token=adapter.ownerToken(job);
-  ok(await adapter.admin('POST','/submit',{assignment:{schema_version:1,request_id:id,brief:`Receipt fixture ${job}`,inputs:[],execution_scope:'read-only',expected_output:'fixture result'},delivery:'none',owner_token:token}));
+  ok(await adapter.admin('POST','/submit',{assignment:{schema_version:1,request_id:id,brief:`Receipt fixture ${job}`,inputs:[],execution_scope:'read-only',expected_output:'fixture result'},delivery:'none',owner_token:token,consumer:'owner-digest'}));
   return {id,token,mcp:async(name,args)=>ok(await adapter.mcp('W1',name,{request_id:id,...args})),
     owner:async()=>ok(await adapter.admin('GET',`/get?id=${id}`,undefined,token)),
     deliveries:()=>adapter.q('SELECT note_id,epoch,claim_id FROM note_deliveries WHERE request_id=?',id)};

@@ -1,6 +1,7 @@
 // Attach on submit, end to end: the real server, the real `dalan submit --tool` and `dalan run` commands, and a fake worker that
 // speaks list_tools / call_tool_* / claim / finish. The command only prints a receipt (the benign proof before any real use).
 import test from 'node:test';
+import {withConsumer} from '../scripts/lib/test-consumer.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -53,7 +54,7 @@ const tool = (over = {}) => ({
   ...over,
 });
 const postAdmin = (socketPath, route, body, headers = {}) => new Promise((resolve, reject) => {
-  const data = JSON.stringify(body);
+  const data = JSON.stringify(withConsumer(route, body));
   const req = http.request({ socketPath, path: route, method: 'POST', headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(data), ...headers } }, res => {
     let text = ''; res.on('data', c => text += c); res.on('end', () => resolve({ status: res.statusCode, text }));
   });

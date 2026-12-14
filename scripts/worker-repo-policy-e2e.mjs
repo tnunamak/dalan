@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { fetchForPublicHost } from '../src/test-support/public-host-fetch.mjs';
+import {withConsumer} from './lib/test-consumer.mjs';
 const fetch=fetchForPublicHost('bridge.example.test');
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -77,7 +78,7 @@ async function rpc(worker,name,args) {
   assert.equal(response.status,200,JSON.stringify(body));return {ok:true,value:JSON.parse(body.result.content[0].text)};
 }
 async function adminSubmit(id,worker,repoName,route='/submit',overrides={}) {
-  const payload=JSON.stringify({assignment:assignment(id,repoName),owner_token:`raw-${id}`,delivery:'none',worker,...overrides});
+  const payload=JSON.stringify(withConsumer(route,{assignment:assignment(id,repoName),owner_token:`raw-${id}`,delivery:'none',worker,...overrides}));
   return new Promise((resolve,reject)=>{
     const request=http.request({socketPath:path.join(env.HOME,'.local/share/dot-bridge/admin.sock'),path:route,method:'POST',headers:{'content-type':'application/json','content-length':Buffer.byteLength(payload)}},response=>{let body='';response.on('data',chunk=>body+=chunk);response.on('end',()=>resolve({status:response.statusCode,body:JSON.parse(body)}));});
     request.on('error',reject);request.end(payload);

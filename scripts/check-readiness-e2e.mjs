@@ -9,6 +9,7 @@ import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
+import { withConsumer } from './lib/test-consumer.mjs';
 const repo=path.resolve(new URL('..',import.meta.url).pathname);
 const home=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-check-readiness-'));
 const fixture=path.join(home,'fixture');
@@ -26,7 +27,7 @@ const probe=a=>{
 const owner='check-readiness-owner';
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 function git(...args) { const r=spawnSync('git',['-C',fixture,...args],{encoding:'utf8',env});assert.equal(r.status,0,r.stderr);return r.stdout.trim(); }
-function admin(route,body) { return new Promise((resolve,reject)=>{const req=http.request({socketPath:path.join(home,'.local/share/dot-bridge/admin.sock'),path:route,method:'POST',headers:{'content-type':'application/json'}},res=>{let b='';res.on('data',s=>b+=s);res.on('end',()=>resolve({code:res.statusCode,body:JSON.parse(b)}));});req.on('error',reject);req.end(JSON.stringify(body));}); }
+function admin(route,body) { return new Promise((resolve,reject)=>{const req=http.request({socketPath:path.join(home,'.local/share/dot-bridge/admin.sock'),path:route,method:'POST',headers:{'content-type':'application/json'}},res=>{let b='';res.on('data',s=>b+=s);res.on('end',()=>resolve({code:res.statusCode,body:JSON.parse(b)}));});req.on('error',reject);req.end(JSON.stringify(withConsumer(route,body)));}); }
 const rows=id=>{const db=new DatabaseSync(path.join(home,'.local/share/dot-bridge/bridge.db'));try{return db.prepare('SELECT count(*) n FROM assignments WHERE request_id=?').get(id).n;}finally{db.close();}};
 function commit(name,files) {
   for(const [file,text] of Object.entries(files)) {fs.mkdirSync(path.dirname(path.join(fixture,file)),{recursive:true});fs.writeFileSync(path.join(fixture,file),text);}

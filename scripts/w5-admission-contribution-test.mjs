@@ -97,7 +97,7 @@ test('SubmitReplyCarriesW5', async () => {
     assert(output.includes('admin socket'), errors);
     const id = `req_${randomUUID()}`;
     const body = JSON.stringify({ assignment: { schema_version: 1, request_id: id, brief: 'w5 reply', inputs: [], expected_output: 'one result', execution_scope: 'read-only' },
-      owner_token: 'fixture-w5-owner', delivery: 'none', execution: 'none' });
+      owner_token: 'fixture-w5-owner', delivery: 'none', execution: 'none', consumer: 'owner-digest' });
     const reply = await new Promise((resolve, reject) => {
       const req = http.request({ socketPath: socket, path: '/submit', method: 'POST', headers: { 'content-type': 'application/json' } },
         res => { let t = ''; res.on('data', b => t += b); res.on('end', () => resolve({ status: res.statusCode, body: JSON.parse(t) })); });

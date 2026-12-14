@@ -133,7 +133,7 @@ try {
   }),{mode:0o600});
   const job='effect-job',id=adapter.requestId(job),cap=adapter.ownerToken(job);
   const payload={...assignment(id),execution_scope:'implementation',scope_paths:['.'],inputs:[{github_repo:repoName,base_sha:base}]};
-  const submitted=await adapter.admin('POST','/submit',{assignment:payload,delivery:'none',execution:'host',owner_token:cap});assert.ok(!submitted.error,submitted.error);
+  const submitted=await adapter.admin('POST','/submit',{consumer:'owner-digest',assignment:payload,delivery:'none',execution:'host',owner_token:cap});assert.ok(!submitted.error,submitted.error);
   const first=await adapter.mcp('W1','claim',{request_id:id,claimant:'first',acquisition_id:'first'});assert.ok(first.value,first.error);
   const old=first.value.claim_id;
   const check=adapter.mcp('W1','run_check',{request_id:id,claim_id:old,check_id:'default'});

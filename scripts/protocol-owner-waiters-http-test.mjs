@@ -12,7 +12,7 @@ try {
  const assignment={schema_version:1,request_id:id,brief:'Real owner waiter HTTP fixture',inputs:[],
    execution_scope:'read-only',expected_output:'fixture',protocol:{profile:'job-v0',source:'git:BASE',
    scope:'read:fixture',policy:'P0',destination:'owner-inbox',retain_until_ms:adapter.baseMs+100000}};
- ok(await adapter.admin('POST','/submit',{assignment,delivery:'none',owner_token:token,command_key:'submit'}));
+ ok(await adapter.admin('POST','/submit',{consumer:'owner-digest',assignment,delivery:'none',owner_token:token,command_key:'submit'}));
  const revision=()=>adapter.q1('SELECT revision FROM claim_command_revisions WHERE job=?',id).revision;
  const facts=()=>adapter.q('SELECT * FROM protocol_events WHERE request_id=? ORDER BY seq',id);
  const snapshot=()=>JSON.stringify({revision:revision(),facts:facts(),

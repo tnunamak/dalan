@@ -13,6 +13,7 @@ import { Store } from '../src/store.mjs';
 import { completeJsonLines } from './jsonl.mjs';
 import { startT3ResultFixture } from '../src/test-support/t3-result-fixture.mjs';
 import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
+import { withConsumer } from './lib/test-consumer.mjs';
 const repo=resolve(new URL('..',import.meta.url).pathname);
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 function listeningPort(stdout) {
@@ -69,7 +70,7 @@ export async function harness(label,{legacyHome=false,isolatedServiceHome=false,
   }
   async function admin(route,payload,headers={}) {
     return new Promise((done,reject)=>{
-      const body=payload?JSON.stringify(payload):'';
+      const body=payload?JSON.stringify(withConsumer(route,payload)):'';
       const req=http.request({socketPath:adminSocketPath(defaultPath(home,'.local/share/dot-bridge')),path:route,
         method:payload?'POST':'GET',headers:{...headers,'content-type':'application/json','content-length':Buffer.byteLength(body)}},res=>{
         let text='';res.on('data',b=>text+=b);res.on('end',()=>{try{done({status:res.statusCode,body:JSON.parse(text)});}catch(e){reject(e);}});

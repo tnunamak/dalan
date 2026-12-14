@@ -23,6 +23,7 @@ import { FIXTURE_PROFILE_VERSION } from './profile-version.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import {protocolServiceCapability} from '../../src/protocol-services.mjs';
 import {createInertProtocolFixtures} from '../../src/test-support/protocol-service-fixtures.mjs';
+import {withConsumer} from '../lib/test-consumer.mjs';
 
 const REPO = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../..');
 const PRELOAD = path.join(path.dirname(new URL(import.meta.url).pathname), 'clock-preload.mjs');
@@ -196,7 +197,7 @@ export class DotBridgeAdapter {
   async admin(method, pathName, body, capability, { signal,serviceRole } = {}) {
     const serviceCap=serviceRole?protocolServiceCapability(fs.readFileSync(path.join(this.home,'.config/dot-bridge/operator.key'),'utf8').trim(),serviceRole):null;
     const headers = { 'content-type': 'application/json', ...(capability ? { 'x-owner-capability': capability } : {}),...(serviceCap?{'x-protocol-service-capability':serviceCap}:{}) };
-    const r = await request({ socketPath: this.socket, method, pathName, headers, body: body === undefined ? undefined : body, signal });
+    const r = await request({ socketPath: this.socket, method, pathName, headers, body: body === undefined ? undefined : withConsumer(pathName, body), signal });
     let j;
     try { j = JSON.parse(r.text); }
     catch {

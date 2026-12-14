@@ -621,7 +621,7 @@ try {
   fs.mkdirSync(otherReceipts, { mode: 0o700, recursive: true });
   const otherProof = randomBytes(32).toString('hex');
   const foreignSubmit = await adminRequest(recentSocket, '/submit', { method: 'POST',
-    payload: { assignment: foreign, owner_token: otherProof, worker: WORKER, execution: 'none' } });
+    payload: { assignment: foreign, owner_token: otherProof, worker: WORKER, execution: 'none', consumer: 'owner-digest' } });
   assert.equal(foreignSubmit.status, 'queued');
   fs.writeFileSync(ownerReceiptFile(otherReceipts, foreign.request_id),
     JSON.stringify({ request_id: foreign.request_id, token: otherProof }), { mode: 0o600 });

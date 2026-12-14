@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
+import { withConsumer } from './lib/test-consumer.mjs';
 
 const repo = path.resolve(new URL('..', import.meta.url).pathname);
 const root = process.env.DOT_BRIDGE_TEST_TMP || path.join(os.homedir(), '.tmp');
@@ -36,7 +37,7 @@ async function startBridge(label, workerExtra, limits, extraEnv = {}) {
   const socketPath = [path.join(home, '.local/share/dalan/admin.sock'), path.join(home, '.local/share/dot-bridge/admin.sock')].find(f => fs.existsSync(f));
   const admin = (route, body, headers = {}) => new Promise((resolve, reject) => {
     const q = http.request({ socketPath, path: route, method: 'POST', headers: { 'content-type': 'application/json', ...headers } }, r => { let b = ''; r.on('data', x => { b += x; }); r.on('end', () => resolve({ status: r.statusCode, body: b ? JSON.parse(b) : null })); });
-    q.on('error', reject); q.end(JSON.stringify(body));
+    q.on('error', reject); q.end(JSON.stringify(withConsumer(route,body)));
   });
   let call = 0;
   const rpc = async (name, args = {}, signal) => {

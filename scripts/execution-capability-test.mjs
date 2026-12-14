@@ -11,6 +11,7 @@ import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { parseWorkers } from '../src/workers.mjs';
 import { admitHostExecution, hostBackend, hostReadiness } from '../src/execution.mjs';
+import { withConsumer } from './lib/test-consumer.mjs';
 
 const repo = path.resolve(new URL('..', import.meta.url).pathname);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -77,7 +78,7 @@ async function withServer({ port, workersFile, hideBwrap }, fn) {
   try {
     for (let i = 0; i < 200 && !ready; i++) await sleep(25);
     assert(ready, stderr);
-    const admin = (route, body) => new Promise((resolve, reject) => { const req = http.request({ socketPath: path.join(home, '.local/share/dot-bridge/admin.sock'), path: route, method: 'POST', headers: { 'content-type': 'application/json' } }, res => { let b = ''; res.on('data', s => b += s); res.on('end', () => resolve({ code: res.statusCode, body: JSON.parse(b) })); }); req.on('error', reject); req.end(JSON.stringify(body)); });
+    const admin = (route, body) => new Promise((resolve, reject) => { const req = http.request({ socketPath: path.join(home, '.local/share/dot-bridge/admin.sock'), path: route, method: 'POST', headers: { 'content-type': 'application/json' } }, res => { let b = ''; res.on('data', s => b += s); res.on('end', () => resolve({ code: res.statusCode, body: JSON.parse(b) })); }); req.on('error', reject); req.end(JSON.stringify(withConsumer(route,body))); });
     const db = () => new DatabaseSync(path.join(home, '.local/share/dot-bridge/bridge.db'));
     const row = id => { const d = db(); try { return d.prepare('SELECT execution,required_capabilities,payload FROM assignments WHERE request_id=?').get(id); } finally { d.close(); } };
     const task = (extra = {}) => ({ schema_version: 1, request_id: `req_${randomUUID()}`, brief: 'Fix the bug in src/a.js', inputs: [{ github_repo: 'test/fixture', base_sha: base }], expected_output: 'A patch', execution_scope: 'implementation', scope_paths: ['src/a.js'], ...extra });

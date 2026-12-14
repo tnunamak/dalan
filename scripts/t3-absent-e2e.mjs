@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { fetchForPublicHost } from '../src/test-support/public-host-fetch.mjs';
+import {withConsumer} from './lib/test-consumer.mjs';
 const fetch=fetchForPublicHost('dot-bridge.example.test');
 // A fresh install works with T3 absent. HOME is new, PATH holds node, git and coreutils but no t3 command, and workers.json
 // (profile mode) names one generic worker w1. The real server, the real dot-worker CLI and an MCP-over-HTTP worker run one
@@ -90,7 +91,7 @@ async function startServer(name, workers, { loaderGuard = false } = {}) {
       response.setEncoding('utf8'); response.on('data', chunk => { text += chunk; });
       response.on('end', () => resolve({ status: response.statusCode, body: JSON.parse(text) }));
     });
-    request.once('error', reject); request.end(JSON.stringify(body));
+    request.once('error', reject); request.end(JSON.stringify(withConsumer(route, body)));
   });
   server.t3Loads = t3Loads;
   server.t3GuardDisabled = t3GuardDisabled;

@@ -3,6 +3,7 @@
 // typed reasons with fixes and byte accounting; a real submit refuses with the same reasons and exit codes (reject 2, clarify 3,
 // defer 4); defers queue by default unless --refuse-defer; typed failure reasons show in get; an owner cannot fake an expiry.
 import assert from 'node:assert/strict';
+import {withConsumer} from './lib/test-consumer.mjs';
 import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -19,7 +20,7 @@ const assignment = (extra = {}) => ({ schema_version: 1, request_id: `req_${rand
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 function git(args) { const r = spawnSync('git', args, { encoding: 'utf8', env }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); }
 function cli(args, input = '') { return new Promise(resolve => { const c = spawn(process.execPath, ['bin/dalan.mjs', ...args], { cwd: repo, env }); let stdout = '', stderr = ''; c.stdout.on('data', b => stdout += b); c.stderr.on('data', b => stderr += b); c.on('close', code => resolve({ code, stdout, stderr })); c.stdin.end(input); }); }
-function admin(route, body, headers = {}, method = 'POST', splitAt = null) { return new Promise((resolve, reject) => { const req = http.request({ socketPath: path.join(home, '.local/share/dot-bridge/admin.sock'), path: route, method, headers: { 'content-type': 'application/json', ...headers } }, res => { let b = ''; res.on('data', s => b += s); res.on('end', () => resolve({ code: res.statusCode, body: JSON.parse(b) })); }); req.on('error', reject); const bytes = body === undefined ? undefined : Buffer.from(JSON.stringify(body)); if (splitAt === null) req.end(bytes); else { req.write(bytes.subarray(0, splitAt)); setTimeout(() => req.end(bytes.subarray(splitAt)), 50); } }); }
+function admin(route, body, headers = {}, method = 'POST', splitAt = null) { return new Promise((resolve, reject) => { const req = http.request({ socketPath: path.join(home, '.local/share/dot-bridge/admin.sock'), path: route, method, headers: { 'content-type': 'application/json', ...headers } }, res => { let b = ''; res.on('data', s => b += s); res.on('end', () => resolve({ code: res.statusCode, body: JSON.parse(b) })); }); req.on('error', reject); const bytes = body === undefined ? undefined : Buffer.from(JSON.stringify(withConsumer(route, body))); if (splitAt === null) req.end(bytes); else { req.write(bytes.subarray(0, splitAt)); setTimeout(() => req.end(bytes.subarray(splitAt)), 50); } }); }
 const rows = () => { const s = new Store(dbFile); const n = s.db.prepare('SELECT count(*) n FROM assignments').get().n; const e = s.db.prepare('SELECT count(*) n FROM lifecycle_events').get().n; s.db.close(); return { assignments: n, events: e }; };
 const hasRow = id => { const s = new Store(dbFile); const r = s.hasAssignment(id); s.db.close(); return r; };
 const receiptCount = () => { const dir = path.join(home, '.local/share/dot-bridge/receipts'); try { return fs.readdirSync(dir).length; } catch { return 0; } };

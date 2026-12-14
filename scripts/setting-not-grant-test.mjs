@@ -7,6 +7,7 @@
 //   (b) a configured worker without a valid bearer is refused list_pending and claim, and no claim row is written;
 //   (c) a tool that is only declared (owner_declared_unenforced) is not a grant, and callTool refuses to run it even once granted.
 import assert from 'node:assert/strict';
+import {withConsumer} from './lib/test-consumer.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -53,7 +54,7 @@ const counts=()=>Object.fromEntries(COUNTED.map(table=>[table,rows(`SELECT COUNT
 const operatorKey=()=>fs.readFileSync(path.join(config,'operator.key'),'utf8').trim();
 function admin(route,body,{method='POST',operator=false}={}) {
   return new Promise((resolve,reject)=>{
-    const text=body===undefined?'':JSON.stringify(body);
+    const text=body===undefined?'':JSON.stringify(withConsumer(route,body));
     const req=http.request({socketPath:socket,path:route,method,headers:{'content-type':'application/json',...(operator?{'x-operator-key':operatorKey()}:{})}},res=>{
       let s='';res.on('data',b=>s+=b);res.on('end',()=>{let json;try{json=JSON.parse(s);}catch{json=s;}resolve({status:res.statusCode,body:json});});});
     req.on('error',reject);req.end(text);

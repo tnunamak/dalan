@@ -9,7 +9,7 @@ try {
   await adapter.init(); await adapter.reset();
   const job = 'mask', id = adapter.requestId(job), owner = adapter.ownerToken(job);
   const assignment = { schema_version: 1, request_id: id, brief: 'Read a file', inputs: [], execution_scope: 'read-only', expected_output: 'text' };
-  ok(await adapter.admin('POST', '/submit', { assignment, delivery: 'none', owner_token: owner }));
+  ok(await adapter.admin('POST', '/submit', {consumer:'owner-digest', assignment, delivery: 'none', owner_token: owner }));
   const grant = ok(await adapter.mcp('W1', 'claim', { request_id: id, claimant: 'W1', acquisition_id: 'mask-acq', lease_ms: 60000 }));
   const finish = { request_id: id, claim_id: grant.claim_id, outcome: 'completed', summary: `found ${TOKEN}`, result: `the key is ${TOKEN}` };
   ok(await adapter.mcp('W1', 'finish', finish));

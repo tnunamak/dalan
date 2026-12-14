@@ -63,7 +63,7 @@ try {
     const id=adapter.requestId(name),token=adapter.ownerToken(name);
     const assignment={schema_version:1,request_id:id,brief:`question purpose fixture ${name}`,inputs:[],execution_scope:'read-only',expected_output:'fixture',
       protocol:{profile:'job-v0',source:'git:BASE',scope:'read:fixture',policy:'P0',destination:'owner-inbox',retain_until_ms:adapter.baseMs+100000}};
-    ok(await adapter.admin('POST','/submit',{assignment,delivery:'none',owner_token:token,command_key:'submit'}));
+    ok(await adapter.admin('POST','/submit',{consumer:'owner-digest',assignment,delivery:'none',owner_token:token,command_key:'submit'}));
     const revision=()=>adapter.q1('SELECT revision FROM claim_command_revisions WHERE job=?',id).revision;
     const grant=ok(await adapter.mcp('W1','claim',{request_id:id,claimant:'W1',acquisition_id:`acq-${name}`,lease_ms:60000,command_key:'claim',expected_revision:revision()}));
     return {id,token,grant,revision,
@@ -136,7 +136,7 @@ try {
 
   // ---- the same rules on a plain (non-protocol) job ----
   const id=adapter.requestId('plain'),token=adapter.ownerToken('plain');
-  ok(await adapter.admin('POST','/submit',{assignment:{schema_version:1,request_id:id,brief:'plain question purpose',inputs:[],expected_output:'one answer',execution_scope:'read-only'},delivery:'none',owner_token:token}));
+  ok(await adapter.admin('POST','/submit',{consumer:'owner-digest',assignment:{schema_version:1,request_id:id,brief:'plain question purpose',inputs:[],expected_output:'one answer',execution_scope:'read-only'},delivery:'none',owner_token:token}));
   const grant=ok(await adapter.mcp('W1','claim',{request_id:id,claimant:'W1',acquisition_id:'plain'}));
   ok(await adapter.mcp('W1','ask_question',{request_id:id,claim_id:grant.claim_id,question_id:'P1',text:'Allow the push?',purpose:'human_decision'}));
   ok(await adapter.mcp('W1','ask_question',{request_id:id,claim_id:grant.claim_id,question_id:'P2',text:'Which name?'}));

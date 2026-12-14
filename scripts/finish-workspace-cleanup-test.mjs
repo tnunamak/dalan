@@ -17,6 +17,7 @@ import { generateKeyPairSync, sign, randomUUID } from 'node:crypto';
 import { fetchForPublicHost } from '../src/test-support/public-host-fetch.mjs';
 import { portFromListeningBanner } from '../src/test-support/port.mjs';
 import { writeRouteRecords } from '../src/test-support/route-records-fixture.mjs';
+import { withConsumer } from './lib/test-consumer.mjs';
 
 const repo = path.resolve(new URL('..', import.meta.url).pathname);
 const scratch = path.join(os.homedir(), '.tmp');
@@ -95,7 +96,7 @@ try {
   const admin = (route, body) => new Promise((resolve, reject) => {
     const q = http.request({ socketPath: socket, path: route, method: 'POST', headers: { 'content-type': 'application/json' } },
       r => { let b = ''; r.on('data', x => b += x); r.on('end', () => resolve({ status: r.statusCode, body: b ? JSON.parse(b) : null })); });
-    q.on('error', reject); q.end(JSON.stringify(body));
+    q.on('error', reject); q.end(JSON.stringify(withConsumer(route,body)));
   });
   const impl = id => ({ schema_version: 1, request_id: id, brief: `finish cleanup ${id}`, inputs: [{ github_repo: 'example-owner/fixture', base_sha: baseSha }], scope_paths: ['hello.txt'], expected_output: 'patch', execution_scope: 'implementation' });
   const submit = async assignment => { const r = await admin('/submit', { delivery: 'none', owner_token: 'fixture-owner', assignment }); assert(r.status === 200, `submit failed: ${JSON.stringify(r.body)}`); };

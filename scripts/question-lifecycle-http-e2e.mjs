@@ -13,7 +13,7 @@ const payload=id=>({schema_version:1,request_id:id,brief:'question HTTP fixture'
 const tool=(worker,name,id,grant,extra={})=>adapter.mcp(worker,name,{request_id:id,claim_id:grant.claim_id,...extra});
 async function job(name) {
   const id=adapter.requestId(name),cap=adapter.ownerToken(name);
-  const result=await adapter.admin('POST','/submit',{assignment:payload(id),delivery:'none',owner_token:cap});assert(result.value,JSON.stringify(result));
+  const result=await adapter.admin('POST','/submit',{consumer:'owner-digest',assignment:payload(id),delivery:'none',owner_token:cap});assert(result.value,JSON.stringify(result));
   const grant=(await adapter.mcp('W1','claim',{request_id:id,claimant:'W1',acquisition_id:'first',lease_ms:100})).value;assert(grant);
   return {id,cap,grant};
 }

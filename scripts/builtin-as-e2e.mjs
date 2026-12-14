@@ -202,7 +202,7 @@ class Bridge {
     const text = body.result.content[0].text;
     return body.result.isError ? { ok: false, error: text } : { ok: true, value: JSON.parse(text) };
   }
-  submit(id, worker) { return this.cli(['submit', '--stdin', '--json', '--queue-anyway', ...(worker ? ['--worker', worker] : [])], JSON.stringify({ schema_version: 1, request_id: id, brief: `as-e2e ${id}`, inputs: [{ revision: 'abc' }], expected_output: 'one result', execution_scope: 'read-only' })); }
+  submit(id, worker) { return this.cli(['submit', '--stdin', '--json', '--queue-anyway', '--consumer', 'owner-digest', ...(worker ? ['--worker', worker] : [])], JSON.stringify({ schema_version: 1, request_id: id, brief: `as-e2e ${id}`, inputs: [{ revision: 'abc' }], expected_output: 'one result', execution_scope: 'read-only' })); }
   // `connect start` itself drops unapproved attempts left from earlier windows.
   start_window(worker, minutes) { this.stop_window(); const r = this.cli(['connect', 'start', '--worker', worker, ...(minutes ? ['--minutes', String(minutes)] : []), '--json']); assert.equal(r.code, 0, r.stderr + r.stdout); return r.json(); }
   repeat_window(worker) { const r = this.cli(['connect', 'start', '--worker', worker, '--json']); assert.equal(r.code, 0, r.stderr + r.stdout); return r.json(); }

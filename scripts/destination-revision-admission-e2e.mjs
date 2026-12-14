@@ -10,6 +10,7 @@ import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { generateKeyPairSync, randomUUID, sign } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
+import { withConsumer } from './lib/test-consumer.mjs';
 
 const repo=path.resolve(new URL('..',import.meta.url).pathname),home=fs.mkdtempSync(path.join(os.tmpdir(),'destination-http-'));
 const config=path.join(home,'.config/dalan'),data=path.join(home,'.local/share/dalan');
@@ -51,7 +52,7 @@ function admin(route,body,owner,method='POST') {return new Promise((resolve,reje
   const req=http.request({socketPath:path.join(data,'admin.sock'),path:route,method,
     headers:{'content-type':'application/json',...(owner?{'x-owner-capability':owner}:{})}},res=>{
       let text='';res.on('data',x=>text+=x);res.on('end',()=>resolve({status:res.statusCode,body:JSON.parse(text)}));
-    });req.on('error',reject);req.end(body===undefined?undefined:JSON.stringify(body));
+    });req.on('error',reject);req.end(body===undefined?undefined:JSON.stringify(withConsumer(route,body)));
 });}
 async function rpc(name,args,worker='alpha') {
   const response=await fetch('http://127.0.0.1:'+port+'/'+secret+'/mcp',{method:'POST',

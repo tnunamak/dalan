@@ -12,6 +12,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fetchForPublicHost } from '../src/test-support/public-host-fetch.mjs';
 import { portFromListeningBanner } from '../src/test-support/port.mjs';
 import { adminSocketPath } from '../src/admin-socket.mjs';
+import { withConsumer } from './lib/test-consumer.mjs';
 
 const subject = 'worker-subject';
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -114,7 +115,7 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
       });
     });
     req.on('error', reject);
-    req.end(JSON.stringify(body));
+    req.end(JSON.stringify(withConsumer(route,body)));
   });
   try {
     await launch(new URL('../src/server.mjs',import.meta.url).pathname);

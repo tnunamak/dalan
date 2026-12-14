@@ -162,14 +162,14 @@ async function main() {
 
   const requestId = `req_${randomUUID()}`;
   const payload = { schema_version: 1, request_id: requestId, brief: 'Fake worker e2e tiny assignment', inputs: [], expected_output: 'one line', execution_scope: 'read-only' };
-  const submit = await run([process.execPath, 'bin/dalan.mjs', 'submit', '--thread', threadId, '--stdin', '--allow-main', '--json'], JSON.stringify(payload));
+  const submit = await run([process.execPath, 'bin/dalan.mjs', 'submit', '--thread', threadId, '--stdin', '--consumer', 'owner-digest', '--allow-main', '--json'], JSON.stringify(payload));
   assert(submit.code === 0, `submit failed ${submit.stderr}`);
-  const dupSubmit = await run([process.execPath, 'bin/dalan.mjs', 'submit', '--thread', threadId, '--stdin', '--allow-main', '--json'], JSON.stringify(payload));
+  const dupSubmit = await run([process.execPath, 'bin/dalan.mjs', 'submit', '--thread', threadId, '--stdin', '--consumer', 'owner-digest', '--allow-main', '--json'], JSON.stringify(payload));
   assert(JSON.parse(dupSubmit.stdout).duplicate === true, 'duplicate submit not idempotent');
   const reordered = Object.fromEntries(Object.entries(payload).reverse());
-  const reorderedSubmit = await run([process.execPath, 'bin/dalan.mjs', 'submit', '--thread', threadId, '--stdin', '--allow-main', '--json'], JSON.stringify(reordered));
+  const reorderedSubmit = await run([process.execPath, 'bin/dalan.mjs', 'submit', '--thread', threadId, '--stdin', '--consumer', 'owner-digest', '--allow-main', '--json'], JSON.stringify(reordered));
   assert(JSON.parse(reorderedSubmit.stdout).duplicate === true, 'property order changed request identity');
-  const conflictingSubmit = await run([process.execPath, 'bin/dalan.mjs', 'submit', '--thread', threadId, '--stdin', '--allow-main', '--json'], JSON.stringify({ ...payload, brief: 'changed objective' }));
+  const conflictingSubmit = await run([process.execPath, 'bin/dalan.mjs', 'submit', '--thread', threadId, '--stdin', '--consumer', 'owner-digest', '--allow-main', '--json'], JSON.stringify({ ...payload, brief: 'changed objective' }));
   assert(conflictingSubmit.code !== 0 && conflictingSubmit.stderr.includes('conflict'), 'changed duplicate submit was accepted');
   await waitFor(() => received.length === 1, 'assignment event');
   assert(received[0].data.name === 'assignment.available' && received[0].data.data.request_id === requestId, 'wrong event payload');
@@ -177,13 +177,13 @@ async function main() {
 
   const reviewId = `req_${randomUUID()}`;
   const reviewPayload = { schema_version: 1, request_id: reviewId, brief: 'Fake worker review submission', inputs: [], expected_output: 'findings', execution_scope: 'read-only' };
-  const reviewSubmit = await run([process.execPath, 'bin/dalan.mjs', 'submit', '--thread', threadId, '--stdin', '--allow-main', '--review', '--json'], JSON.stringify(reviewPayload));
+  const reviewSubmit = await run([process.execPath, 'bin/dalan.mjs', 'submit', '--thread', threadId, '--stdin', '--consumer', 'owner-digest', '--allow-main', '--review', '--json'], JSON.stringify(reviewPayload));
   assert(reviewSubmit.code === 0, `review submit failed ${reviewSubmit.stderr}`);
-  const reviewDup = await run([process.execPath, 'bin/dalan.mjs', 'submit', '--thread', threadId, '--stdin', '--allow-main', '--review', '--json'], JSON.stringify(reviewPayload));
+  const reviewDup = await run([process.execPath, 'bin/dalan.mjs', 'submit', '--thread', threadId, '--stdin', '--consumer', 'owner-digest', '--allow-main', '--review', '--json'], JSON.stringify(reviewPayload));
   assert(JSON.parse(reviewDup.stdout).duplicate === true, 'review retry not idempotent');
-  const reviewNoFlag = await run([process.execPath, 'bin/dalan.mjs', 'submit', '--thread', threadId, '--stdin', '--allow-main', '--json'], JSON.stringify(reviewPayload));
+  const reviewNoFlag = await run([process.execPath, 'bin/dalan.mjs', 'submit', '--thread', threadId, '--stdin', '--consumer', 'owner-digest', '--allow-main', '--json'], JSON.stringify(reviewPayload));
   assert(reviewNoFlag.code !== 0 && reviewNoFlag.stderr.includes('conflict'), 'duplicate submit without --review must conflict');
-  const plainWithReview = await run([process.execPath, 'bin/dalan.mjs', 'submit', '--thread', threadId, '--stdin', '--allow-main', '--review', '--json'], JSON.stringify(payload));
+  const plainWithReview = await run([process.execPath, 'bin/dalan.mjs', 'submit', '--thread', threadId, '--stdin', '--consumer', 'owner-digest', '--allow-main', '--review', '--json'], JSON.stringify(payload));
   assert(plainWithReview.code !== 0 && plainWithReview.stderr.includes('conflict'), 'duplicate submit with --review of a plain request must conflict');
   const reviewGet = JSON.parse((await run([process.execPath, 'bin/dalan.mjs', 'get', reviewId, '--json'])).stdout);
   assert(reviewGet.review === true && !('review' in reviewGet.assignment), 'owner get must show review:true outside the assignment payload');
@@ -193,14 +193,14 @@ async function main() {
 
   const mainId = `req_${randomUUID()}`;
   const mainPayload = { schema_version: 1, request_id: mainId, brief: 'Main thread guard', inputs: [], expected_output: 'one line', execution_scope: 'read-only' };
-  const mainDenied = await run([process.execPath, 'bin/dalan.mjs', 'submit', '--thread', threadId, '--stdin', '--json'], JSON.stringify(mainPayload));
+  const mainDenied = await run([process.execPath, 'bin/dalan.mjs', 'submit', '--thread', threadId, '--stdin', '--consumer', 'owner-digest', '--json'], JSON.stringify(mainPayload));
   assert(mainDenied.code !== 0 && mainDenied.stderr.includes('protected T3 destination'), 'main thread submit without --allow-main was accepted');
-  const mainAllowed = await run([process.execPath, 'bin/dalan.mjs', 'submit', '--thread', threadId, '--stdin', '--allow-main', '--json'], JSON.stringify(mainPayload));
+  const mainAllowed = await run([process.execPath, 'bin/dalan.mjs', 'submit', '--thread', threadId, '--stdin', '--consumer', 'owner-digest', '--allow-main', '--json'], JSON.stringify(mainPayload));
   assert(mainAllowed.code === 0 && JSON.parse(mainAllowed.stdout).duplicate === false, `main thread submit with --allow-main failed ${mainAllowed.stderr}`);
-  const mainRetry = await run([process.execPath, 'bin/dalan.mjs', 'submit', '--thread', threadId, '--stdin', '--allow-main', '--json'], JSON.stringify(mainPayload));
+  const mainRetry = await run([process.execPath, 'bin/dalan.mjs', 'submit', '--thread', threadId, '--stdin', '--consumer', 'owner-digest', '--allow-main', '--json'], JSON.stringify(mainPayload));
   assert(mainRetry.code === 0 && JSON.parse(mainRetry.stdout).duplicate === true, 'receipt retry of an accepted main-thread request must keep working');
   const direct = await new Promise((resolveDirect, rejectDirect) => {
-    const bytes = JSON.stringify({ delivery: `t3:${threadId}`, assignment: { ...mainPayload, request_id: `req_${randomUUID()}` }, owner_token: randomBytes(32).toString('hex') });
+    const bytes = JSON.stringify({ delivery: `t3:${threadId}`, assignment: { ...mainPayload, request_id: `req_${randomUUID()}` }, owner_token: randomBytes(32).toString('hex'), consumer: 'owner-digest' });
     const req = http.request({ socketPath: join(home, '.local', 'share', 'dot-bridge', 'admin.sock'), path: '/submit', method: 'POST', headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(bytes) } }, (res) => { let out = ''; res.on('data', (b) => { out += b; }); res.on('end', () => resolveDirect({ status: res.statusCode, body: out })); });
     req.on('error', rejectDirect); req.end(bytes);
   });
