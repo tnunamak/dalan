@@ -103,6 +103,7 @@
       }
     },
     {
+<<<<<<< HEAD
       "id": "codex-cli",
       "name": "OpenAI Codex CLI",
       "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PGNpcmNsZSBjeD0iMzIiIGN5PSIzMiIgcj0iMzAiIGZpbGw9IiMxMGEzN2YiLz48dGV4dCB4PSIzMiIgeT0iNDIiIGZvbnQtZmFtaWx5PSJzYW5zLXNlcmlmIiBmb250LXNpemU9IjMwIiBmb250LXdlaWdodD0iNzAwIiB0ZXh0LWFuY2hvcj0ibWlkZGxlIiBmaWxsPSIjZmZmIj5DPC90ZXh0Pjwvc3ZnPg==",
@@ -114,6 +115,19 @@
       ],
       "evidence": {
         "sourceUrl": "https://learn.chatgpt.com/docs/extend/mcp?surface=cli",
+=======
+      "id": "gemini-cli",
+      "name": "Gemini CLI",
+      "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PGNpcmNsZSBjeD0iMzIiIGN5PSIzMiIgcj0iMzAiIGZpbGw9IiMyOTRlZDQiLz48dGV4dCB4PSIzMiIgeT0iNDIiIGZpbGw9IndoaXRlIiB0ZXh0LWFuY2hvcj0ibWlkZGxlIiBmb250LWZhbWlseT0ic2Fucy1zZXJpZiIgZm9udC1zaXplPSIzMCIgZm9udC13ZWlnaHQ9IjcwMCI+RzwvdGV4dD48L3N2Zz4=",
+      "verifiedRedirectOrigins": [],
+      "deepLink": null,
+      "setupHints": [
+        "Run dalan setup --client gemini-cli on the bridge computer to print the local configuration.",
+        "Add only the Dalan entry to Gemini CLI settings and keep your other servers."
+      ],
+      "evidence": {
+        "sourceUrl": "https://geminicli.com/docs/tools/mcp-server/",
+>>>>>>> origin/main
         "checkedAt": "2026-12-14",
         "runtimeTested": false
       }

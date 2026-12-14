@@ -834,14 +834,22 @@ export async function handleFrame(message, {requesterWork=localRequesterWork,sig
   }
   const ok = result => ({ jsonrpc: '2.0', id, result: modern
     ? { resultType: 'complete', ...result, _meta: { 'io.modelcontextprotocol/serverInfo': SERVER_INFO } } : result });
-  const hasTasks = modern && isRecord(capabilities.extensions) && Object.hasOwn(capabilities.extensions, TASKS_EXTENSION)
+  const offersTasks = clientProfile?.nativeTasks !== false;
+  const instructions = clientProfile?.instructions ? `${INSTRUCTIONS} ${clientProfile.instructions}` : INSTRUCTIONS;
+  const hasTasks = offersTasks && modern && isRecord(capabilities.extensions) && Object.hasOwn(capabilities.extensions, TASKS_EXTENSION)
     && isRecord(capabilities.extensions[TASKS_EXTENSION]);
+<<<<<<< HEAD
   // Local operator selection changes what is advertised, never what is authorized.
   // Neither a client name nor a profile can substitute for the on-wire Tasks proof.
   const profile=localMcpClientProfile(clientProfile);
   const advertiseTasks=profile?.taskAdvertisement==='negotiated-only' ? hasTasks : modern;
   const missingTasks = () => rpcError(id, -32021, 'Dalan delegation requires the MCP Tasks extension',
     { requiredCapabilities: TASKS_CAPABILITIES });
+=======
+  const missingTasks = () => offersTasks
+    ? rpcError(id, -32021, 'Dalan delegation requires the MCP Tasks extension', { requiredCapabilities: TASKS_CAPABILITIES })
+    : rpcError(id, -32021, 'This requester profile uses ordinary tools. Use dalan_submit and dalan_wait or dalan_result.');
+>>>>>>> origin/main
   try {
     if (taskMethods.has(method) && modern) {
       return hasTasks ? ok(await tasks.request(method, params, capabilities)) : missingTasks();
@@ -849,14 +857,23 @@ export async function handleFrame(message, {requesterWork=localRequesterWork,sig
     switch (method) {
       case 'server/discover': {
         try {return {jsonrpc:'2.0',id,result:await sdkDiscovery({identity:SERVER_INFO,
+<<<<<<< HEAD
           capabilities:{tools:{},...(advertiseTasks?TASKS_CAPABILITIES:{})},params,
           instructions:advertiseTasks ? `${INSTRUCTIONS} Use dalan_delegate to follow a job as an MCP task when the client supports the Tasks extension.` : INSTRUCTIONS})};}
+=======
+          capabilities:{tools:{},...(offersTasks?TASKS_CAPABILITIES:{})},params,
+          instructions:offersTasks ? `${instructions} Use dalan_delegate to follow a job as an MCP task when the client supports the Tasks extension.` : instructions})};}
+>>>>>>> origin/main
         catch(error){return rpcError(id,error.code??-32603,error.message,error.data);}
       }
       case 'initialize': return ok({ protocolVersion: PROTOCOL_VERSIONS.includes(params?.protocolVersion) ? params.protocolVersion : PROTOCOL_VERSIONS[0],
-        capabilities: { tools: {} }, serverInfo: SERVER_INFO, instructions: INSTRUCTIONS });
+        capabilities: { tools: {} }, serverInfo: SERVER_INFO, instructions });
       case 'ping': return ok({});
+<<<<<<< HEAD
       case 'tools/list': return ok(modern ? {tools:[...TOOLS,...workTools,...(advertiseTasks?[delegateTool]:[])],ttlMs:0,cacheScope:'private'} : {tools:[...TOOLS,...workTools]});
+=======
+      case 'tools/list': return ok(modern ? {tools:[...TOOLS,...workTools,...(offersTasks?[delegateTool]:[])],ttlMs:0,cacheScope:'private'} : {tools:[...TOOLS,...workTools]});
+>>>>>>> origin/main
       case 'tools/call': {
         if (typeof params?.name !== 'string') return rpcError(id, -32602, 'tools/call requires a tool name');
         if (params.name === delegateTool.name) {
@@ -912,7 +929,11 @@ async function* inputFrames(input, limit) {
   if (used || discard) yield read();
 }
 
+<<<<<<< HEAD
 export async function main({ input = process.stdin, output = process.stdout, maxFrameBytes = MAX_INPUT_FRAME_BYTES, requesterWork = localRequesterWork, clientProfile = process.env[LOCAL_MCP_PROFILE_ENV] } = {}) {
+=======
+export async function main({ input = process.stdin, output = process.stdout, maxFrameBytes = MAX_INPUT_FRAME_BYTES, requesterWork = localRequesterWork, clientProfile } = {}) {
+>>>>>>> origin/main
   if (!Number.isSafeInteger(maxFrameBytes) || maxFrameBytes <= 0 || maxFrameBytes > MAX_INPUT_FRAME_BYTES) {
     throw new RangeError('invalid stdio frame limit');
   }
