@@ -308,6 +308,8 @@ try {
   // Learned claims limit: 70% of the busiest rolling hour of claims in the 24 h before the break, not the (possibly quiet) last hour.
   {
     const s=fresh('learn-claims');
+    // This measures the claim rate, not pool width: raise the W1 pool cap K (default 8) above the 11 claims it holds.
+    s.setPoolCap('dot',16,1,'operator');
     const ids=Array.from({length:12},(_,i)=>`c${i}`);submit(s,...ids);deliverAll(s);
     for(let i=0;i<10;i++){s.claim(ids[i],'dot','local-principal',100);now+=3*MIN;}   // 10 claims within 30 min
     now+=5*HOUR;s.claim(ids[10],'dot','local-principal',100);now+=2*HOUR;           // a quiet stretch: 0 claims in the last hour

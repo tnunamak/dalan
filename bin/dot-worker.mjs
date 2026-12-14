@@ -1321,6 +1321,19 @@ async function main() {
         await request('/quiesce','POST',{on:mode!=='off',...(phase?{phase}:{})},headers);
       break;
     }
+    case 'pool': {
+      // W1 pool cap K (owner only): show K, charges, the enrolled tenant and the generation each write must name.
+      const [sub,...rest]=args.filter(a=>a!=='--json'), headers={'x-operator-key':operator()};
+      const generation=()=>{ const i=rest.indexOf('--generation'), n=Number(rest[i+1]); if(i<0||!/^\d+$/.test(rest[i+1]??'')) throw new Error('pool writes require --generation N from dalan pool show'); rest.splice(i,2); return n; };
+      const count=(value,name)=>{ if(!/^\d+$/.test(value??'')) throw new Error(`${name} must be a whole number`); return Number(value); };
+      if(sub==='show'&&!rest.length) {
+        result=await request('/pool','GET',null,headers);
+        if(!json) { result=result.pools.map(p=>`${p.pool}: K=${p.cap_k} (${p.cap_k_source==='configured'?'set by the owner':'the worker job limit'}) charged=${p.charges}${p.retained_charges?` retained=${p.retained_charges}`:''}${p.over_cap?' (over cap: fresh grants refused)':''} generation=${p.generation}${p.recorded?'':' (default, not yet recorded)'}\n  tenant: ${p.tenants.map(t=>`${t.tenant}${t.cap_c_recorded===null?'':` (C_t ${t.cap_c_recorded} recorded, not in force)`}`).join(', ')}`).join('\n'); plainOutput=true; }
+      } else if(sub==='set-cap') { const g=generation(); if(rest.length!==2) throw new Error('usage: dalan pool set-cap WORKER K|live --generation N'); result=await request('/pool','POST',{op:'set_cap',pool:rest[0],cap_k:rest[1]==='live'?null:count(rest[1],'K'),generation:g},headers); }
+      else if(sub==='enroll-tenant') { const g=generation(), i=rest.indexOf('--cap'); const cap=i<0?null:count(rest[i+1],'--cap'); if(i>=0) rest.splice(i,2); if(rest.length!==2) throw new Error('usage: dalan pool enroll-tenant WORKER TENANT [--cap C] --generation N'); result=await request('/pool','POST',{op:'enroll_tenant',pool:rest[0],tenant:rest[1],cap_c:cap,generation:g},headers); }
+      else throw new Error('pool takes show, set-cap WORKER K|live or enroll-tenant WORKER TENANT [--cap C], with --generation N for writes (optional --json)');
+      break;
+    }
     case 'claims': { if(args.some(a=>a!=='--json')) throw new Error('claims accepts only --json'); result=await request('/claims','GET',null,{'x-operator-key':operator()}); break; }
     case 'retire': {
       // v3 W1.2 explicit retirement of one held charge (owner only; off by default).

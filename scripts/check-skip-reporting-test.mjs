@@ -28,6 +28,8 @@ git('add','file.mjs');git('commit','-qm','synthetic check fixture');
 const base=git('rev-parse','HEAD');
 process.env.DOT_BRIDGE_GITHUB_URL_TEST_FIXTURE=repo;
 const file=path.join(home,'bridge.db'),store=new Store(file),ws=new Workspace(store,false);
+// Each case holds its own claim for the whole file; raise the W1 pool cap K (default 8) so the cases never share one.
+store.setPoolCap('dot',64,1,'operator');
 console.log(`Check fixtures retained: ${home}`);
 after(()=>store.db.close());
 

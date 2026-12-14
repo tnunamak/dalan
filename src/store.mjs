@@ -199,6 +199,7 @@ export function deriveActorKind({actor='owner',via='cli',actorKind=null,actor_ki
 export const MAX_INTEGRATION_PATCH_BYTES=262144;
 import { cancelHeld, heldOwnerRow, migrateHeldFollowups } from './held-followups.mjs';
 import { w1RetirementSchema, openDebtReviewInTransaction, retirementDecisionInTransaction, journalRetirementRefusal, retirementPolicy, setRetirementPolicy, retire, openLinkedReview, sweepDebtReviews, listDebtReviews } from './w1-retirement.mjs';
+import { assertPoolCapacity, enrollTenant, migrateW1Pools, poolRoom, poolsView, recordDefaultPools, setPoolCap, W1_DEFAULT_POOL_CAP_K } from './w1-pool.mjs';
 import os from 'node:os';
 import { ALLOCATOR_HOLD_SCHEMA, installAllocatorHolds } from './allocator-holds.mjs';
 import path from 'node:path';
@@ -1622,6 +1623,9 @@ export class Store {
       ) WITHOUT ROWID;`);
       setupAdmissionAccuracy(this.db);
       migrateWorkRecovery(this.db);
+      // W1 pool cap K, tenants C_t and seats. Additive tables; an older binary ignores them.
+      migrateW1Pools(this.db,()=>this.poolWitnessDepth>0);
+      recordDefaultPools(this);
       // Worker run receipts (D9), hosted-session lifetimes (D14) and the publication grant on a relationship (D10).
       // Additive and idempotent, so it needs no schema number: older code ignores these tables and column.
       {
@@ -4862,7 +4866,7 @@ export class Store {
             } catch(error) {
               if(['unstarted_claim_limit','queue_entry_changed','run_cap_ended'].includes(error?.code))
                 refused.set(slot,error.code);
-              if(error?.code==='capacity_full'||error?.message==='capacity_full') refused.set(slot,'capacity_unavailable');
+              if(error?.code==='capacity_full'||error?.message==='capacity_full'||error?.code==='capacity_unavailable') refused.set(slot,'capacity_unavailable');
               if(error?.message===pausedClaimMessage) refused.set(slot,'admission_paused');
             }
             // If a grant committed before the reply failed, preserve the issued prefix.
@@ -5326,6 +5330,7 @@ export class Store {
         if(selected?.status!=='queued'||(this.workers.legacy&&selected.skipped_at!==null)) throw new Error('batch assignment no longer eligible');
         this.assertBatchQueueEntry(id,acquisitionId);
       }
+      this.assertPoolCapacity(id,worker,subject,capacity);
       if(batchMode==='retry'&&!this.isExactClaimRetry(this.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id),claimant,subject,acquisitionId)) throw new Error('batch grant no longer live');
       return this.isProtocolJob(id)
         ?this.protocolClaimInTransaction(id,claimant,subject,capacity,preflight,worker,acquisitionId,leaseMs,ctx?{...ctx,requestedLeaseMs}:ctx,connectionId,runCap)
@@ -5400,9 +5405,8 @@ export class Store {
     if(old) this.assertNoUncertainDelivery(id);
     const active=this.activeClaims(subject,worker,id);
     this.assertWorkerClaimSlot(worker,id);
-    const reserved=this.admissionReservation(worker);
-    const claimLimit=reserved?Math.min(capacity,this.limits.laneCapacity??6):capacity;
-    if(this.ordinaryLaneOccupancy(subject,worker,id,active)+(reserved&&reserved.request_id!==id?1:0)>=claimLimit) throw capacityFull(worker,`Worker ${worker} already holds ${claimLimit} live claims for this principal.`,'wait for a running job to finish, or raise worker_lane_capacity (up to 10) in limits.json');
+    const claimLimit=this.laneClaimRefusal(subject,worker,id,capacity,active);
+    if(claimLimit!==null) throw capacityFull(worker,`Worker ${worker} already holds ${claimLimit} live claims for this principal.`,'wait for a running job to finish, or raise worker_lane_capacity (up to 10) in limits.json');
     this.assertUnstartedClaimRoom(subject,worker,id);
     this.assertClaimGap(id,subject,worker,active);
     this.recordPrPreflight(id,'claim',JSON.parse(a.payload),preflight,!!old);
@@ -5754,11 +5758,26 @@ export class Store {
     const caps=limits.workerMaxClaims??{};
     return Object.hasOwn(caps,worker)?caps[worker]:null;
   }
+  // A worker's live job limit, as freeLanes and the claim caps apply it: the owner's worker_max_claims for this worker,
+  // otherwise the lane and outer claim caps. The default W1 pool cap K of the worker is this value.
+  // W1 v3-silent: with per-principal lanes (the legacy profile) the lane caps bound each principal, not the worker, so
+  // only worker_max_claims bounds the worker and K falls back to W1_DEFAULT_POOL_CAP_K.
+  workerClaimLimit(worker,limits=this.limits,capacity=this.capacity) {
+    const lanes=this.workers.laneScope==='subject'?null:Math.min(limits.laneCapacity??6,capacity);
+    const limit=this.workerMaxClaims(worker,limits)??lanes;
+    return Number.isSafeInteger(limit)&&limit>=0?limit:W1_DEFAULT_POOL_CAP_K;
+  }
   liveWorkerClaimRows(worker,exceptId=null) {
     return this.db.prepare("SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active' AND c.worker=? AND c.request_id IS NOT ?").all(worker,exceptId)
       .filter(claim=>!this.leaseExpired(claim)||!this.expiredRunStopped(claim));
   }
   liveWorkerClaims(worker,exceptId=null) { return this.liveWorkerClaimRows(worker,exceptId).length; }
+  // W1 pool cap (src/w1-pool.mjs). Every grant of a new charge calls assertPoolCapacity in its admission transaction.
+  assertPoolCapacity(id,worker,subject,capacity) { assertPoolCapacity(this,id,worker,subject,capacity); }
+  withPoolWitness(write) { this.poolWitnessDepth=(this.poolWitnessDepth??0)+1; try { return write(); } finally { this.poolWitnessDepth--; } }
+  pools() { return poolsView(this); }
+  setPoolCap(pool,capK,expectedGeneration,actor) { return setPoolCap(this,pool,capK,expectedGeneration,actor); }
+  enrollTenant(pool,tenant,capC,expectedGeneration,actor) { return enrollTenant(this,pool,tenant,capC,expectedGeneration,actor); }
   // Lanes still charged after their job left 'claimed', because a stop is unproved: a host check with no verified stop, and a
   // held epoch whose job the W4 deadline ended as execution_unknown (heldJobDeadline). Each keeps its lane until stop proof.
   chargesWithoutStopProof(worker) {
@@ -5797,6 +5816,12 @@ export class Store {
     for(const {request_id} of stops)charged.add(request_id);
     return charged.size;
   }
+  // The per-lane claim limit a new claim would exceed, or null when the lane has room.
+  laneClaimRefusal(subject,worker,id,capacity,active=this.activeClaims(subject,worker,id)) {
+    const reserved=this.admissionReservation(worker);
+    const claimLimit=reserved?Math.min(capacity,this.limits.laneCapacity??6):capacity;
+    return this.ordinaryLaneOccupancy(subject,worker,id,active)+(reserved&&reserved.request_id!==id?1:0)>=claimLimit?claimLimit:null;
+  }
   assertReservationLane(subject,worker,id) {
     const reserved=this.admissionReservation(worker);
     if(!reserved||reserved.request_id===id) return;
@@ -5809,7 +5834,8 @@ export class Store {
     const max=this.workerMaxClaims(worker);
     const reserved=this.admissionReservation(worker);
     const held=reserved&&reserved.request_id!==requestId?1:0;
-    return Math.max(0,(max===null?legacy:Math.min(legacy,max-this.workerOccupiedClaims(worker,null,stops)))-held);
+    // Advice never invites a claim the pool cap K would refuse.
+    return Math.max(0,Math.min(poolRoom(this,worker),(max===null?legacy:Math.min(legacy,max-this.workerOccupiedClaims(worker,null,stops))))-held);
   }
   quiesceCounts() {
     const live=this.db.prepare("SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active'").all();

@@ -232,6 +232,8 @@ try {
   {
     let clock=Date.parse('2026-10-21T00:00:00Z');
     const hist=new Store(path.join(home,'admission.db'),{now:()=>clock,capacity:50});
+    // These history cases keep every grant live; raise the W1 pool cap K (default 8) to the capacity they use.
+    hist.setPoolCap('dot',50,1,'operator');
     const create=(worker='dot',kind='review',extra={})=>{
       const p=assignment({request_id:`admission_${++seq}`,...extra});
       hist.submit(p,{mode:'none'},'',`owner_${seq}`,false,null,'normal',{task_kind:kind},p,null,worker,null,'host');

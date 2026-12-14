@@ -1,0 +1,183 @@
+#!/usr/bin/env node
+// W1 pool cap K on the product Store: K defaults to each worker's live job limit, every new charge is refused at K across
+// subjects, retries and held claims are not new charges, configuration needs the owner and the current generation, and
+// (Amendment 1) a second tenant is always refused in v1 with its reasons named.
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
+import { join } from 'node:path';
+import { homedir } from 'node:os';
+import { Store } from '../src/store.mjs';
+import { parseWorkers } from '../src/workers.mjs';
+import { W1_DEFAULT_POOL_CAP_K } from '../src/w1-pool.mjs';
+
+const MIN=60000, LEASE=60*MIN, CAP=10;
+const root=join(homedir(),'.tmp'), dir=mkdtempSync(join(root,'dalan-w1-pool-'));
+let now=Date.parse('2026-12-14T00:00:00.000Z');
+const limits={intervalMs:10*MIN,maxCount:3,silenceMs:20*MIN,leaseMs:LEASE,laneCapacity:CAP};
+const open=(name,options={})=>new Store(join(dir,`${name}.db`),{now:()=>now,random:()=>0.5,capacity:CAP,limits,...options});
+const payload=id=>({schema_version:1,request_id:id,brief:`pool ${id}`,inputs:[],expected_output:'one result',execution_scope:'read-only'});
+const submit=(s,...ids)=>{for(const id of ids){s.submit(payload(id),'thread_fake','env_fake','owner');s.db.prepare("UPDATE notifications SET state='delivered' WHERE request_id=?").run(id);}};
+const refused=(code)=>error=>error?.code===code&&JSON.parse(error.message).error===code;
+const pool=s=>s.pools().pools.find(p=>p.pool==='dot');
+const pass=message=>console.log(`PASS ${message}`);
+
+try {
+  {
+    const s=open('default');
+    assert.equal(W1_DEFAULT_POOL_CAP_K,8);
+    const audit=JSON.stringify(s.pools().audit);
+    submit(s,'d1');
+    s.claim('d1','dot','subject_a',CAP);
+    const p=pool(s);
+    assert.equal(s.workerClaimLimit('dot'),W1_DEFAULT_POOL_CAP_K,'per-principal lanes do not bound the worker, so K falls back to 8');
+    assert.deepEqual([p.cap_k,p.cap_k_source,p.cap_k_configured,p.generation,p.recorded,p.updated_by,p.charges,p.enrolled_tenants],[W1_DEFAULT_POOL_CAP_K,'worker_limit',null,1,true,'default',1,1],
+      'the Store records the default row when it opens; K follows the worker job limit');
+    assert.equal(JSON.stringify(s.pools().audit),audit,'a claim writes no configuration');
+    assert.deepEqual(p.tenants.map(t=>[t.tenant,t.cap_c,t.cap_c_recorded]),[['owner',W1_DEFAULT_POOL_CAP_K,null]],'the bridge owner is the single tenant; C_t = K');
+    assert.equal(s.pools().audit[0].kind,'default');
+    s.db.close();
+  }
+  pass('the default K is the worker job limit (8 with per-principal lanes), recorded when the Store opens, with the owner as the one tenant; a claim writes no configuration');
+
+  {
+    // Two workers, worker_lane_capacity 8 and max_claimed_outer_assignments 8: K cuts no live capacity.
+    const workers=parseWorkers({workers:{dot:{connections:[{issuer:'https://fixture.invalid',subject:'dot-a',client_id:'fixture-client'}]},
+      muse:{connections:[{issuer:'https://fixture.invalid',subject:'muse-a',client_id:'fixture-client'}]}}});
+    const both=(name,extra={})=>new Store(join(dir,`${name}.db`),{now:()=>now,random:()=>0.5,capacity:8,limits:{...limits,laneCapacity:8,...extra},workers});
+    const queue=(s,worker,ids)=>{for(const id of ids){const work=payload(id);s.submit(work,{mode:'none'},'','owner',false,null,'normal',null,work,null,worker);}};
+    const s=both('live-limit');
+    const ids=worker=>Array.from({length:9},(_,i)=>`${worker}-${i+1}`);
+    queue(s,'dot',ids('dot'));queue(s,'muse',ids('muse'));
+    for(const worker of ['dot','muse']) for(const id of ids(worker).slice(0,8)) s.claim(id,`${worker}-run`,`${worker}-a`,8,null,worker);
+    const view=s.pools().pools;
+    assert.deepEqual(['dot','muse'].map(w=>{const p=view.find(x=>x.pool===w);return [p.cap_k,p.cap_k_source,p.charges];}),[[8,'worker_limit',8],[8,'worker_limit',8]],'each worker holds 8 grants at once, 16 in all');
+    assert.throws(()=>s.claim('dot-9','dot-run','dot-a',8,null,'dot'),error=>['capacity_full','capacity_unavailable'].includes(JSON.parse(error.message).error),'the ninth grant for one worker is refused');
+    assert.equal(s.freeLanes('dot-a','dot'),0);
+    s.db.close();
+    const capped=both('live-limit-max',{workerMaxClaims:{muse:5}});
+    assert.deepEqual(['dot','muse'].map(w=>capped.pools().pools.find(x=>x.pool===w).cap_k),[8,5],'worker_max_claims {muse:5} gives that pool K = 5; the other keeps 8');
+    queue(capped,'muse',ids('muse').slice(0,6));
+    for(const id of ids('muse').slice(0,5)) capped.claim(id,'muse-run','muse-a',8,null,'muse');
+    assert.throws(()=>capped.claim('muse-6','muse-run','muse-a',8,null,'muse'),error=>JSON.parse(error.message).error==='capacity_full','the worker claim cap keeps its own refusal when K equals it');
+    capped.db.close();
+  }
+  pass('K defaults to each worker job limit: two workers hold 8 each and the ninth is refused; worker_max_claims sets that pool K alone');
+
+  {
+    const s=open('cap');
+    submit(s,'a1','a2','b1','b2');
+    s.setPoolCap('dot',3,1,'operator');
+    const a1=s.claim('a1','dot','subject_a',CAP,null,'dot','run-a');
+    s.claim('a2','dot','subject_a',CAP);
+    s.claim('b1','other','subject_b',CAP);
+    const before=s.db.prepare("SELECT count(*) n FROM claims").get().n;
+    assert.throws(()=>s.claim('b2','other','subject_b',CAP),refused('capacity_unavailable'),'K refuses the (K+1)th grant across two subjects');
+    assert.equal(s.db.prepare("SELECT count(*) n FROM claims").get().n,before,'a refusal writes no claim');
+    assert.equal(s.get('b2').status,'queued');
+    assert.equal(s.claim('a1','dot','subject_a',CAP,null,'dot','run-a').claim_id,a1.claim_id,'an exact retry at cap still returns its grant');
+    assert.equal(s.claim('a1','dot','subject_a',CAP,null,'dot','run-a').duplicate,true);
+    assert.equal(s.freeLanes('subject_b','dot',CAP,CAP),0,'lane advice never invites a claim K refuses');
+    s.finish('a1',a1.claim_id,'completed','done','done','subject_a');
+    assert.equal(s.claim('b2','other','subject_b',CAP).duplicate,false,'a released seat admits the next grant');
+    s.db.close();
+  }
+  pass('K refuses the (K+1)th grant across subjects; an exact retry at cap succeeds; release admits again');
+
+  {
+    const s=open('cut');
+    submit(s,'c1','c2','c3','c4');
+    const grants=['c1','c2','c3'].map(id=>s.claim(id,'dot','subject_a',CAP));
+    const generation=pool(s).generation;
+    const cut=s.setPoolCap('dot',1,generation,'operator');
+    assert.deepEqual([cut.cap_k,cut.charges,cut.over_cap,cut.generation],[1,3,true,generation+1],'a cap cut below charges is accepted and shown over cap');
+    assert.equal(s.db.prepare("SELECT count(*) n FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active'").get().n,3,'a cap cut frees no lane');
+    assert.throws(()=>s.claim('c4','dot','subject_a',CAP),refused('capacity_unavailable'),'over cap refuses fresh grants');
+    s.finish('c1',grants[0].claim_id,'completed','done','done','subject_a');
+    assert.throws(()=>s.claim('c4','dot','subject_a',CAP),refused('capacity_unavailable'),'still over cap after one release');
+    s.finish('c2',grants[1].claim_id,'completed','done','done','subject_a');
+    s.finish('c3',grants[2].claim_id,'completed','done','done','subject_a');
+    assert.equal(s.claim('c4','dot','subject_a',CAP).duplicate,false,'under cap admits again');
+    s.db.close();
+  }
+  pass('a cap cut refuses fresh grants until under cap and frees nothing');
+
+  {
+    const s=open('witness');
+    assert.throws(()=>s.setPoolCap('dot',4,1,'worker:subject_a'),refused('config_authority_required'),'a worker principal cannot set K');
+    assert.throws(()=>s.setPoolCap('dot',4,1,'dot'),refused('config_authority_required'));
+    s.setPoolCap('dot',4,1,'operator');
+    assert.throws(()=>s.setPoolCap('dot',9,1,'operator'),refused('generation_conflict'),'a stale generation is refused');
+    assert.throws(()=>s.setPoolCap('dot',9,7,'operator'),refused('generation_conflict'));
+    assert.throws(()=>s.setPoolCap('dot',65,2,'operator'),refused('invalid_cap'));
+    assert.equal(pool(s).cap_k_source,'configured');
+    assert.throws(()=>s.setPoolCap('nobody',4,0,'operator'),refused('invalid_pool'));
+    assert.equal(pool(s).cap_k,4);
+    // Raw writes outside the Store's configuration transition, deletes, backdating and audit rewrites all abort.
+    for(const sql of ["UPDATE w1_pools SET cap_k=64","DELETE FROM w1_pools","INSERT INTO w1_pools VALUES('x',64,1,1,'p','a','t')",
+      "DELETE FROM w1_pool_audit","UPDATE w1_pool_audit SET actor='x'","DELETE FROM w1_tenants","UPDATE w1_tenants SET cap_c=64","UPDATE w1_pools SET enrolled_tenants=2"])
+      assert.throws(()=>s.db.exec(sql),/requires the pool configuration witness|retained history|append-only|generation must advance/,sql);
+    s.withPoolWitness(()=>{
+      assert.throws(()=>s.db.exec("UPDATE w1_pools SET generation=generation-1"),/generation must advance/,'generation cannot go back');
+      assert.throws(()=>s.db.exec("UPDATE w1_pools SET generation=generation+1,updated_at='2000-01-01T00:00:00.000Z'"),/without backdating/,'updated_at cannot go back');
+      assert.throws(()=>s.db.exec("UPDATE w1_pools SET cap_k=64"),/generation must advance/,'a write must take the next generation');
+      assert.throws(()=>s.db.exec("UPDATE w1_pools SET enrolled_tenants=2,generation=generation+1"),/CHECK constraint/,'the recorded tenant count stays 1');
+    });
+    s.db.close();
+    // A second connection (for example the sqlite3 shell) has no witness at all.
+    const raw=new DatabaseSync(join(dir,'witness.db'));
+    assert.throws(()=>raw.exec("UPDATE w1_pools SET cap_k=64"),/w1_pool_witness/);
+    raw.close();
+    const reopened=open('witness');
+    assert.equal(pool(reopened).cap_k,4,'K survives reopen');
+    const live=reopened.setPoolCap('dot',null,2,'operator');
+    assert.deepEqual([live.cap_k,live.cap_k_source],[W1_DEFAULT_POOL_CAP_K,'worker_limit'],'set-cap live returns K to the worker job limit');
+    assert.deepEqual(reopened.pools().audit.map(a=>[a.kind,a.generation,a.actor,a.next.cap_k]),[['set_cap',3,'operator',null],['set_cap',2,'operator',4],['default',1,'default',null]]);
+    reopened.db.close();
+  }
+  pass('configuration needs the owner and the current generation; raw, backdated or deleting writes abort');
+
+  {
+    const s=open('tenants');
+    submit(s,'t1','t2','t3','t4');
+    s.setPoolCap('dot',3,1,'operator');
+    s.enrollTenant('dot','owner',1,2,'operator');
+    assert.deepEqual(pool(s).tenants.map(t=>[t.tenant,t.cap_c,t.cap_c_recorded]),[['owner',3,1]],'a recorded C_t is shown but C_t = K');
+    for(const id of ['t1','t2','t3']) s.claim(id,'dot','subject_a',CAP);
+    assert.throws(()=>s.claim('t4','dot','subject_b',CAP),refused('capacity_unavailable'),'with one tenant, K is the only cap');
+    const before=JSON.stringify(s.pools());
+    const second=(capC,generation=3)=>{ try { s.enrollTenant('dot','second',capC,generation,'operator'); } catch(error) { assert.equal(error.code,'tenant_enrollment_refused'); return JSON.parse(error.message); } assert.fail('a second tenant was enrolled'); };
+    const gates=['tenant_fairness_domain_not_in_chooser','two_principal_approval_not_enforced'];
+    assert.deepEqual(second(null).reasons,['tenant_caps_missing',...gates],'a second tenant without C_t is refused, reason named');
+    assert.deepEqual(second(3).reasons,['tenant_caps_exceed_k',...gates],'C_t values with sum > K are refused');
+    const refusal=second(2);
+    assert.deepEqual(refusal.reasons,gates,'C_t values with sum <= K are still refused: the tenant D and two-principal gates are off');
+    assert.equal(refusal.enrolled_tenants,1);
+    assert.equal(JSON.stringify(s.pools()),before,'a refused enrollment writes nothing');
+    s.db.close();
+  }
+  pass('with one tenant K is the only cap; a second tenant is refused as tenant_enrollment_refused with its reasons named');
+
+  {
+    const s=open('conjunctive');
+    submit(s,'k1','k2');
+    const capped=open('conjunctive-max',{limits:{...limits,workerMaxClaims:{dot:1}}});
+    capped.setPoolCap('dot',8,1,'operator');
+    submit(capped,'m1','m2');
+    capped.claim('m1','dot','subject_a',CAP);
+    assert.throws(()=>capped.claim('m2','other','subject_b',CAP),/capacity_full/,'the configured worker claim cap still refuses when K has room');
+    capped.db.close();
+    const narrow=open('conjunctive-limit',{capacity:1});
+    narrow.setPoolCap('dot',8,1,'operator');
+    submit(narrow,'n1','n2');
+    narrow.claim('n1','dot','subject_a',1);
+    assert.throws(()=>narrow.claim('n2','dot','subject_a',1),/capacity_full/,'the existing lane limit still refuses when K has room');
+    assert.equal(pool(narrow).charges,1);assert.equal(pool(narrow).cap_k,8);
+    narrow.db.close();
+    s.setPause('maintenance');
+    assert.throws(()=>s.claim('k2','dot','subject_a',CAP),/paus/i,'a paused bridge still refuses when K has room');
+    s.setPause(null);
+    s.db.close();
+  }
+  pass('existing worker cap, lane limit and pause refusals still apply when K has room');
+} finally { rmSync(dir,{recursive:true,force:true}); }

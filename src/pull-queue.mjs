@@ -175,6 +175,7 @@ export class PullQueue {
       // Both insert and ordinary claim join this transaction. A failed capacity,
       // destination or preflight check leaves no child and no consumed slot.
       this.store.submitInTransaction({...payload,valid_until:routing.deadline_at},options.delivery,options.environmentId,'',options.review,preflight,options.priority,options.meta,payload,null,worker,options.execution,options.execution,null,null,null,null,approval??null,row.owner_hash,null,null,null,null,undefined,undefined,false,options.acceptedFrozenRequirements,null,options.consumer??null);
+      this.store.assertPoolCapacity(id,worker,subject,capacity);
       const claimed=this.store.claimInTransaction(id,claimant,subject,capacity,preflight,worker,acquisitionId,leaseMs??this.store.limits.leaseMs,connectionId);
       if(!claimed.claim_id) throw new Error('policy child admission refused');
       const held=this.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id);

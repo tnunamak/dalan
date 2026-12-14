@@ -3535,6 +3535,17 @@ const adminServer=http.createServer(async(req,res)=>{
       return json(res,404,{error:'unknown wake action'});
     }
     if(url.pathname==='/claims'&&req.method==='GET') { adminOperator(req); return json(res,200,{lease_ms:store.limits.leaseMs,claims:store.claims()}); }
+    // W1 pool cap K and the enrolled tenant: owner-only reads and generation-witnessed writes (src/w1-pool.mjs).
+    if(url.pathname==='/pool'&&req.method==='GET') { adminOperator(req); return json(res,200,store.pools()); }
+    if(url.pathname==='/pool'&&req.method==='POST') {
+      adminOperator(req);
+      const pool=str(body.pool,'pool',128), generation=body.generation;
+      const result=body.op==='set_cap'?store.setPoolCap(pool,body.cap_k??null,generation,'operator'):
+        body.op==='enroll_tenant'?store.enrollTenant(pool,str(body.tenant,'tenant',128),body.cap_c??null,generation,'operator'):null;
+      if(!result) throw new Error('pool op must be set_cap or enroll_tenant');
+      log({kind:'pool_configured',op:body.op,pool,generation:result.generation});
+      return json(res,200,result);
+    }
     if(url.pathname==='/abandon'&&req.method==='POST') {
       adminOperator(req);
       const requestId=id(body.id),result=store.abandon(requestId,{actor:'operator',reason:body.reason===undefined||body.reason===null?'operator_abandon':str(body.reason,'reason',512)});

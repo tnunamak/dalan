@@ -1,0 +1,207 @@
+// W1 pool cap K and its witnessed configuration (target-architecture-v3 W1.1, W1.3, Amendment 1).
+// Store.claim() and the policy work-order grant call (read only, in the grant transaction) assertPoolCapacity before a new charge;
+// the owner CLI (`dalan pool show|set-cap|enroll-tenant`) reaches the configuration writes through the admin socket.
+
+// W1 v3-silent: pool identity = the canonical worker name; one pool per configured worker.
+// Amendment 6: the default K of a worker's pool is that worker's current live job limit (Store.workerClaimLimit);
+// W1_DEFAULT_POOL_CAP_K is only the fallback when no limit is set.
+export const W1_DEFAULT_POOL_CAP_K=8;
+// Migration and legacy claims are charges like any other grant; no row is filtered by age, origin or schema.
+export const W1_LEGACY_CLAIMS_COUNT_AGAINST_K=true;
+export const MAX_POOL_CAP_K=64;
+// Amendment 1: one owner per bridge. That owner is the pool's one tenant and every seat is bound to it.
+export const DEFAULT_TENANT='owner';
+// Amendment 1 item 2: the Store records the count of enrolled tenants (1) and checks it when a tenant is enrolled.
+export const W1_ENROLLED_TENANTS=1;
+// The admin socket's operator key is the bridge owner's authority (the same one `dalan abandon` or `dalan break` use).
+export const POOL_CONFIG_ACTOR='operator';
+const label=value=>typeof value==='string'&&/^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,127}$/.test(value);
+const capValue=value=>Number.isSafeInteger(value)&&value>=0&&value<=MAX_POOL_CAP_K;
+
+const refusal=(error,message,details={})=>Object.assign(new Error(JSON.stringify({error,message,...details})),{code:error});
+
+// Connection-local witness: only this Store's own configuration transition (and the default-row record) may write the
+// pool tables. A second connection or a raw sqlite3 writer has no such function or no open witness, so its write aborts.
+export function migrateW1Pools(db,witness) {
+  db.function('w1_pool_witness',{deterministic:false},()=>witness()?1:0);
+  // cap_k NULL: K follows the worker's live job limit. enrolled_tenants is the recorded count of Amendment 1 item 2.
+  db.exec(`CREATE TABLE IF NOT EXISTS w1_pools(
+      pool TEXT PRIMARY KEY, cap_k INTEGER CHECK(cap_k IS NULL OR cap_k BETWEEN 0 AND ${MAX_POOL_CAP_K}),
+      enrolled_tenants INTEGER NOT NULL CHECK(enrolled_tenants=${W1_ENROLLED_TENANTS}),
+      generation INTEGER NOT NULL CHECK(generation>=1), profile TEXT NOT NULL,
+      updated_by TEXT NOT NULL, updated_at TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS w1_tenants(
+      pool TEXT NOT NULL REFERENCES w1_pools(pool), tenant TEXT NOT NULL,
+      cap_c INTEGER CHECK(cap_c IS NULL OR cap_c BETWEEN 0 AND ${MAX_POOL_CAP_K}),
+      generation INTEGER NOT NULL, PRIMARY KEY(pool,tenant));
+    CREATE TABLE IF NOT EXISTS w1_pool_audit(
+      seq INTEGER PRIMARY KEY AUTOINCREMENT, pool TEXT NOT NULL, kind TEXT NOT NULL, generation INTEGER NOT NULL,
+      actor TEXT NOT NULL, at TEXT NOT NULL, previous TEXT, next TEXT NOT NULL);`);
+  for(const table of ['w1_pools','w1_tenants','w1_pool_audit']) {
+    db.exec(`CREATE TRIGGER IF NOT EXISTS ${table}_witness_insert BEFORE INSERT ON ${table} WHEN w1_pool_witness()=0
+        BEGIN SELECT RAISE(ABORT,'${table} requires the pool configuration witness'); END;
+      CREATE TRIGGER IF NOT EXISTS ${table}_no_delete BEFORE DELETE ON ${table}
+        BEGIN SELECT RAISE(ABORT,'${table} rows are retained history'); END;`);
+    if(table==='w1_pool_audit') db.exec(`CREATE TRIGGER IF NOT EXISTS w1_pool_audit_no_update BEFORE UPDATE ON w1_pool_audit
+      BEGIN SELECT RAISE(ABORT,'w1_pool_audit is append-only'); END;`);
+    else db.exec(`CREATE TRIGGER IF NOT EXISTS ${table}_witness_update BEFORE UPDATE ON ${table} WHEN w1_pool_witness()=0
+      BEGIN SELECT RAISE(ABORT,'${table} requires the pool configuration witness'); END;`);
+  }
+  // Generation only moves forward one step per configuration change and never backdates; keys never change.
+  db.exec(`CREATE TRIGGER IF NOT EXISTS w1_pools_generation BEFORE UPDATE ON w1_pools
+      WHEN NEW.pool<>OLD.pool OR NEW.generation<>OLD.generation+1 OR NEW.updated_at<OLD.updated_at
+      BEGIN SELECT RAISE(ABORT,'w1_pools generation must advance by one without backdating'); END;
+    CREATE TRIGGER IF NOT EXISTS w1_tenants_generation BEFORE UPDATE ON w1_tenants
+      WHEN NEW.pool<>OLD.pool OR NEW.tenant<>OLD.tenant OR NEW.generation<=OLD.generation
+      BEGIN SELECT RAISE(ABORT,'w1_tenants generation must advance'); END;`);
+}
+
+// Hook for retained charges with no claim row of their own (for example a retired-risk review). Held claims whose stop
+// is unproved stay live claims and are counted in poolCharges.
+export function retainedChargeCount(store,pool) { return 0; }
+
+// Every charge of the pool across subjects, aliases, connections and legacy claims: live claims (a held claim counts
+// once) plus charges whose stop is unproved (Store.chargesWithoutStopProof). Request id -> claim subject.
+function poolCharges(store,pool) {
+  const charged=new Map();
+  for(const row of store.liveWorkerClaimRows(pool)) charged.set(row.request_id,row.subject);
+  const subjectOf=store.db.prepare('SELECT subject FROM claims WHERE request_id=?');
+  for(const {request_id} of store.chargesWithoutStopProof(pool))
+    if(!charged.has(request_id)) charged.set(request_id,subjectOf.get(request_id)?.subject??null);
+  // An open stop_unproved hold keeps its claim live, so it is normally already counted above; never count it twice.
+  for(const {request_id,subject} of store.db.prepare('SELECT request_id,subject FROM stop_unproved_holds WHERE worker=? AND resolved_at IS NULL').all(pool))
+    if(!charged.has(request_id)) charged.set(request_id,subject);
+  return charged;
+}
+
+// The pool as configured, with the K in force: the owner's recorded K, otherwise the worker's live job limit.
+function readPool(store,pool) {
+  const row=store.db.prepare('SELECT * FROM w1_pools WHERE pool=?').get(pool);
+  const tenants=store.db.prepare('SELECT tenant,cap_c,generation FROM w1_tenants WHERE pool=? ORDER BY tenant').all(pool);
+  const base=row?{...row,recorded:true,tenants}:{pool,cap_k:null,enrolled_tenants:W1_ENROLLED_TENANTS,generation:0,profile:poolProfile(pool),
+    updated_by:'default',updated_at:null,recorded:false,tenants:[{tenant:DEFAULT_TENANT,cap_c:null,generation:0}]};
+  const configured=base.cap_k;
+  return {...base,cap_k_configured:configured,cap_k:configured??store.workerClaimLimit(pool),cap_k_source:configured===null?'worker_limit':'configured'};
+}
+// W1 v3-silent: the pool's approved compatibility profile is its worker; the per-job profile (execution and required
+// capabilities) is the chooser's fairness domain, not a separate cap.
+const poolProfile=pool=>`worker:${pool}`;
+
+function writeAudit(store,pool,kind,generation,actor,previous,next) {
+  store.db.prepare('INSERT INTO w1_pool_audit(pool,kind,generation,actor,at,previous,next) VALUES(?,?,?,?,?,?,?)')
+    .run(pool,kind,generation,actor,store.stamp(),previous===null?null:JSON.stringify(previous),JSON.stringify(next));
+}
+const snapshot=state=>({cap_k:state.cap_k_configured,tenants:state.tenants.map(({tenant,cap_c})=>({tenant,cap_c}))});
+
+// Records the default row of every configured worker's pool when the Store opens, so later configuration has a
+// generation to witness and a claim (or its refusal) never writes configuration. The default K follows the live limit.
+export function recordDefaultPools(store) {
+  for(const pool of store.workers.workers.keys()) {
+    if(readPool(store,pool).recorded) continue;
+    store.withPoolWitness(()=>{
+      store.db.prepare('INSERT INTO w1_pools(pool,cap_k,enrolled_tenants,generation,profile,updated_by,updated_at) VALUES(?,NULL,?,1,?,?,?)')
+        .run(pool,W1_ENROLLED_TENANTS,poolProfile(pool),'default',store.stamp());
+      store.db.prepare('INSERT INTO w1_tenants(pool,tenant,cap_c,generation) VALUES(?,?,NULL,1)').run(pool,DEFAULT_TENANT);
+      writeAudit(store,pool,'default',1,'default',null,snapshot(readPool(store,pool)));
+    });
+  }
+}
+
+// Free charges in a pool, read only. Keeps worker lane advice (Store.freeLanes) within K.
+// With one tenant enrolled, K is the only cap (Amendment 1): a recorded C_t partitions nothing.
+export function poolRoom(store,pool) {
+  return Math.max(0,readPool(store,pool).cap_k-poolCharges(store,pool).size-retainedChargeCount(store,pool));
+}
+
+// The K gate for a new charge. A request that already holds a charge (an exact retry, a held resume or a takeover of a
+// claim that is still charged) adds none, so it is not tested here. Every other admission check runs as well: conjunctive.
+export function assertPoolCapacity(store,id,pool,subject,capacity) {
+  if(!store.db.isTransaction) throw new Error('pool admission requires a transaction');
+  const status=store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id)?.status;
+  // A missing, finished or cancelled request gets its own refusal from the claim path.
+  if(status!=='queued'&&status!=='claimed') return;
+  const charged=poolCharges(store,pool);
+  if(charged.has(id)) return;
+  const state=readPool(store,pool), total=charged.size+retainedChargeCount(store,pool);
+  if(total<state.cap_k) return;
+  // When K is the worker's own live limit, the existing worker and lane caps enforce that limit too. Where one of them
+  // refuses this grant, its refusal (capacity_full) keeps its code and advice. The lane cap is consulted only for a
+  // request with no active claim: such a grant always reaches that cap (an idle resume does not).
+  if(state.cap_k_source==='worker_limit'&&(store.workerClaimSlotRefusal(pool,id)||
+    !store.db.prepare("SELECT 1 FROM claims WHERE request_id=? AND state='active'").get(id)&&store.laneClaimRefusal(subject,pool,id,capacity)!==null)) return;
+  throw refusal('capacity_unavailable',`Pool ${pool} has ${total} of ${state.cap_k} charged seats in use; this claim waits until a seat is released. Nothing about this request changed.`,
+    {worker:pool,pool,cap_k:state.cap_k,charged:total,request_id:id,fix:'wait for a running job to finish, or have the owner raise the pool cap with dalan pool set-cap'});
+}
+
+// One witnessed configuration transition: exact owner authority and the expected pool generation (0 before the pool
+// was first recorded). The change commits one generation step and one audit row, or nothing.
+function configure(store,pool,expectedGeneration,actor,kind,change) {
+  if(actor!==POOL_CONFIG_ACTOR) throw refusal('config_authority_required','Only the bridge owner can change pool configuration.',{pool});
+  if(!label(pool)) throw refusal('invalid_pool','Pool must be a worker name.',{pool});
+  if(!Number.isSafeInteger(expectedGeneration)||expectedGeneration<0) throw refusal('generation_conflict','Pass the current pool generation from dalan pool show.',{pool});
+  return store.transaction(()=>{
+    if(!store.workers.workers.has(pool)) throw refusal('invalid_pool',`No configured worker is named ${pool}.`,{pool});
+    const current=readPool(store,pool);
+    if(current.generation!==expectedGeneration) throw refusal('generation_conflict',`Pool ${pool} is at generation ${current.generation}, not ${expectedGeneration}; read it again with dalan pool show.`,
+      {pool,generation:current.generation,expected_generation:expectedGeneration});
+    const next={cap_k_configured:current.cap_k_configured,tenants:current.tenants.map(t=>({...t}))};
+    change(next,current);
+    const generation=current.generation+1, at=store.stamp();
+    store.withPoolWitness(()=>{
+      if(current.recorded) store.db.prepare('UPDATE w1_pools SET cap_k=?,generation=?,updated_by=?,updated_at=? WHERE pool=?').run(next.cap_k_configured,generation,actor,at,pool);
+      else store.db.prepare('INSERT INTO w1_pools(pool,cap_k,enrolled_tenants,generation,profile,updated_by,updated_at) VALUES(?,?,?,?,?,?,?)')
+        .run(pool,next.cap_k_configured,W1_ENROLLED_TENANTS,generation,poolProfile(pool),actor,at);
+      for(const tenant of next.tenants) {
+        const was=current.recorded?current.tenants.find(t=>t.tenant===tenant.tenant):null;
+        if(!was) store.db.prepare('INSERT INTO w1_tenants(pool,tenant,cap_c,generation) VALUES(?,?,?,?)').run(pool,tenant.tenant,tenant.cap_c,generation);
+        else if(was.cap_c!==tenant.cap_c) store.db.prepare('UPDATE w1_tenants SET cap_c=?,generation=? WHERE pool=? AND tenant=?').run(tenant.cap_c,generation,pool,tenant.tenant);
+      }
+      writeAudit(store,pool,kind,generation,actor,current.recorded?snapshot(current):null,snapshot(next));
+    });
+    return poolStatus(store,pool);
+  });
+}
+
+// capK null returns K to the worker's live job limit. A cap cut below current charges is accepted: it refuses fresh
+// grants until charges fall under K and frees nothing.
+export function setPoolCap(store,pool,capK,expectedGeneration,actor) {
+  if(capK!==null&&!capValue(capK)) throw refusal('invalid_cap',`K must be an integer from 0 to ${MAX_POOL_CAP_K}, or live to follow the worker's job limit.`,{pool});
+  return configure(store,pool,expectedGeneration,actor,'set_cap',next=>{ next.cap_k_configured=capK; });
+}
+
+// Records C_t for the enrolled tenant (it partitions nothing while one tenant is enrolled), or refuses a second tenant.
+// Amendment 1 item 4: a second tenant is refused until C_t is recorded for every enrolled tenant with sum(C_t) <= K,
+// the tenant dimension of D is in the chooser, and two-principal approval is enforced. The last two are not built in
+// v1, so a second enrollment is always refused, with every unmet condition named.
+// W1 v3-silent: the refusal code is tenant_enrollment_refused; the reasons are named below.
+export function enrollTenant(store,pool,tenant,capC,expectedGeneration,actor) {
+  if(!label(tenant)) throw refusal('invalid_tenant','Tenant must be a short name.',{pool});
+  if(capC!==null&&!capValue(capC)) throw refusal('invalid_cap',`C_t must be an integer from 0 to ${MAX_POOL_CAP_K}.`,{pool});
+  return configure(store,pool,expectedGeneration,actor,'enroll_tenant',(next,current)=>{
+    const row=next.tenants.find(t=>t.tenant===tenant);
+    if(row) { row.cap_c=capC; return; }
+    if(current.enrolled_tenants!==W1_ENROLLED_TENANTS||current.tenants.length!==W1_ENROLLED_TENANTS) throw new Error('w1 enrolled tenant count does not match its record');
+    const caps=[...next.tenants.map(t=>t.cap_c),capC];
+    const reasons=[...(caps.some(c=>c===null)?['tenant_caps_missing']:[]),
+      ...(caps.every(c=>c!==null)&&caps.reduce((sum,c)=>sum+c,0)>current.cap_k?['tenant_caps_exceed_k']:[]),
+      'tenant_fairness_domain_not_in_chooser','two_principal_approval_not_enforced'];
+    throw refusal('tenant_enrollment_refused',`Pool ${pool} has one enrolled tenant; a second tenant is refused until every rule that partitions it is in force.`,
+      {pool,enrolled_tenants:current.enrolled_tenants,tenant,cap_k:current.cap_k,tenants:[...next.tenants.map(({tenant,cap_c})=>({tenant,cap_c})),{tenant,cap_c:capC}],reasons});
+  });
+}
+
+export function poolStatus(store,pool) {
+  const state=readPool(store,pool), charged=poolCharges(store,pool), retained=retainedChargeCount(store,pool);
+  // With one tenant, C_t = K; a recorded C_t is shown but is not a partition in force.
+  const tenants=state.tenants.map(t=>({tenant:t.tenant,cap_c:state.cap_k,cap_c_recorded:t.cap_c,generation:t.generation,charges:charged.size}));
+  return {pool,cap_k:state.cap_k,cap_k_source:state.cap_k_source,cap_k_configured:state.cap_k_configured,generation:state.generation,recorded:state.recorded,
+    profile:state.profile,enrolled_tenants:state.enrolled_tenants,updated_by:state.updated_by,updated_at:state.updated_at,
+    charges:charged.size,retained_charges:retained,over_cap:charged.size+retained>state.cap_k,tenants};
+}
+
+export function poolsView(store) {
+  const names=new Set([...store.workers.workers.keys(),...store.db.prepare('SELECT pool FROM w1_pools').all().map(r=>r.pool)]);
+  const audit=store.db.prepare('SELECT seq,pool,kind,generation,actor,at,previous,next FROM w1_pool_audit ORDER BY seq DESC LIMIT 20').all()
+    .map(r=>({...r,previous:r.previous===null?null:JSON.parse(r.previous),next:JSON.parse(r.next)}));
+  return {pools:[...names].sort().map(pool=>poolStatus(store,pool)),audit};
+}
