@@ -39,7 +39,7 @@ CREATE TABLE IF NOT EXISTS settlement_service(
 CREATE TABLE IF NOT EXISTS settlement_envelopes(
   seq INTEGER PRIMARY KEY AUTOINCREMENT,
   kind TEXT NOT NULL CHECK(kind IN ${sqlList(SETTLEMENT_KINDS)}), obligation_id TEXT NOT NULL,
-  request_id TEXT REFERENCES assignments(request_id) ON DELETE CASCADE,
+  request_id TEXT,
   tenant TEXT NOT NULL, owner_hash TEXT NOT NULL, relationship TEXT NOT NULL,
   generation INTEGER NOT NULL CHECK(generation>=1), due_ms INTEGER NOT NULL,
   due_source TEXT NOT NULL CHECK(due_source IN ('admission','backfill','claim')),
@@ -66,6 +66,11 @@ BEGIN
       ELSE COALESCE((SELECT outcome FROM reports WHERE request_id=NEW.request_id AND late=0
         AND outcome IN ('completed','failed','blocked') ORDER BY created_at DESC LIMIT 1),'finished') END
   WHERE kind='job' AND request_id=NEW.request_id AND state='open';
+END;
+-- No foreign key: with foreign_keys=ON, a table-rebuild migration's DROP TABLE assignments would cascade-delete every
+-- envelope. A purged job (retention) removes its envelopes through this trigger instead.
+CREATE TRIGGER IF NOT EXISTS settlement_job_deleted AFTER DELETE ON assignments BEGIN
+  DELETE FROM settlement_envelopes WHERE request_id=OLD.request_id;
 END;
 CREATE TRIGGER IF NOT EXISTS settlement_fence_insert AFTER INSERT ON claims BEGIN
   UPDATE settlement_envelopes SET fence_ref=NEW.claim_id||':'||NEW.epoch WHERE kind='job' AND request_id=NEW.request_id;
