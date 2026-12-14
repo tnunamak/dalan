@@ -1353,6 +1353,9 @@ try {
   await check('15d', 'a write retried after a token refresh keeps the connection\'s scope and takes effect once', async () => {
     const c = await vendor.connect('lark');
     const id = `req_r_${randomUUID().slice(0, 8)}`;
+    // Earlier checks leave their own unclaimed jobs queued for lark. Fair order makes a claim wait for the oldest job of its
+    // own profile, and this check is about a retried write, not order: park those jobs in a profile of their own.
+    main.bridgeDb("UPDATE assignments SET required_capabilities='[\"w1-fixture-other\"]' WHERE status='queued'");
     assert.equal(main.submit(id, 'lark').code, 0);
     const claim = await main.tool(c.access, 'claim', { request_id: id, claimant: 'lark' }); assert.equal(claim.ok, true, JSON.stringify(claim));
     const finish = { request_id: id, claim_id: claim.value.claim_id, outcome: 'completed', summary: 'retry across refresh', result: 'one result' };
@@ -1362,7 +1365,10 @@ try {
     const retry = await main.tool(refreshed.body.access_token, 'finish', finish);
     assert.equal(retry.ok, true, JSON.stringify(retry));
     assert.equal(first.value.duplicate, false);
-    assert.deepEqual(retry.value, { ...first.value, duplicate: true }, 'the retried write returns the original receipt, marked as a duplicate');
+    // The first reply also carries live scheduling advice for the lark job parked above (free_lanes, next_queued, ...);
+    // a duplicate returns the stored receipt only, so compare the receipt, not the advice of that moment.
+    const { free_lanes, guidance, next_action, next_queued, queued_after_finish, ...receipt } = first.value;
+    assert.deepEqual(retry.value, { ...receipt, duplicate: true }, 'the retried write returns the original receipt, marked as a duplicate');
     assert.equal(main.bridgeDb('SELECT count(*) n FROM delegated_results WHERE request_id=?', id)[0].n, 1, 'the retry added a second result');
     const other = await main.tool(refreshed.body.access_token, 'finish', { ...finish, result: 'a different result' });
     assert.equal(other.ok, false, 'a changed retry under the refreshed token must not replace the first result');
