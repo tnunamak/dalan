@@ -1239,12 +1239,12 @@ async function main() {
     }
     case 'materialize': {
       const id=args[0], flags=args.slice(1), parsed=new Map();
-      const usage='usage: dalan materialize ID [--dir PATH] [--approve | --standing-only] [--dry-run] [--json]';
+      const usage='usage: dalan materialize ID [--dir PATH] [--base BRANCH] [--approve | --standing-only] [--dry-run] [--json]';
       for(let i=0;i<flags.length;i++) {
         const flag=flags[i];
-        if(!['--dir','--approve','--standing-only','--dry-run','--json'].includes(flag) || parsed.has(flag)) throw new Error(usage);
-        const value=flag==='--dir' ? flags[++i] : true;
-        if(!value || (flag==='--dir' && value.startsWith('--'))) throw new Error(usage);
+        if(!['--dir','--base','--approve','--standing-only','--dry-run','--json'].includes(flag) || parsed.has(flag)) throw new Error(usage);
+        const value=['--dir','--base'].includes(flag) ? flags[++i] : true;
+        if(!value || (['--dir','--base'].includes(flag) && value.startsWith('--'))) throw new Error(usage);
         parsed.set(flag,value);
       }
       if(!/^[-\w]{8,128}$/.test(id??'') || (parsed.has('--dry-run') || parsed.has('--standing-only')) && parsed.has('--approve')) throw new Error(usage);
@@ -1270,6 +1270,31 @@ async function main() {
         result=[result.repo+' at '+result.base_sha, message, ...result.files.map(file=>'  '+file)].join('\n');
         plainOutput=true;
       }
+      break;
+    }
+    case 'steward': {
+      const {stewardCommand}=await import('../src/steward-cli.mjs');
+      const outcome=await stewardCommand(args,{home,root,receipts,request,receiptFor:receipt,
+        downloadBytes:async(artifactId,ownerHeaders)=>{
+          const temp=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-download-')), file=path.join(temp,'patch.diff');
+          try { await download(artifactId,file,ownerHeaders); return fs.readFileSync(file); }
+          finally { fs.rmSync(temp,{recursive:true,force:true}); }
+        },
+        // The steward submits through this same command, so a job it sends has the receipt any other job has.
+        submitFile:async(payload,worker,execution)=>{
+          const temp=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-steward-')), file=path.join(temp,'job.json');
+          try {
+            fs.writeFileSync(file,payload,{mode:0o600});
+            const {spawn}=await import('node:child_process');
+            await new Promise((resolve,reject)=>{
+              const child=spawn(process.execPath,[process.argv[1],'submit','--file',file,'--worker',worker,'--execution',execution,'--deliver','none','--json'],{stdio:['ignore','ignore','pipe']});
+              let stderr=''; child.stderr.on('data',chunk=>{ if(stderr.length<4000) stderr+=chunk; });
+              child.on('error',reject);
+              child.on('close',code=>code===0?resolve():reject(new Error(`submit failed (exit ${code}): ${stderr.trim().split('\n').filter(Boolean).slice(-2).join(' ')}`)));
+            });
+          } finally { fs.rmSync(temp,{recursive:true,force:true}); }
+        }});
+      result=outcome.result; plainOutput=outcome.plain; process.exitCode=outcome.exitCode;
       break;
     }
     case 'apply': {
