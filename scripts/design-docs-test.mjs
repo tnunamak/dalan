@@ -27,6 +27,22 @@ for (const name of names) {
 for (const name of required) {
   if (!documents.has(name)) fail('Missing required document: ' + name);
 }
+// BEGIN companion contract assertions: also runnable against the single scoped document.
+const companion = documents.get('check-companion-inputs.md') ?? '';
+if (!/^Read the companion definition only from the owner-authorized check definition pinned to the job's base commit or a sealed owner offer bound to that base and check ID\./m.test(companion) ||
+    !/^Admission and preparation resolve that same immutable definition and pin; neither reads the worker's tree, patch, or a dirty checkout\./m.test(companion)) {
+  fail('check-companion-inputs.md: admission and preparation must share the authorized pinned definition, never the worker checkout');
+}
+if (!/^\- If present, the field is exactly one object, not a list\. Its \x60name\x60 must match \x60\^\[a-z\]\[a-z0-9_\]\{0,31\}\$\x60 as written, without normalization\./m.test(companion) ||
+    !/^Mount that single tree read-only at \x60\/companions\/<name>\x60 and set the fixed variable \x60DALAN_COMPANION_PATH=\/companions\/<name>\x60\./m.test(companion)) {
+  fail('check-companion-inputs.md: require one canonical companion name, mount and fixed environment variable');
+}
+if (!/^The store key is SHA-256 over the UTF-8 compact JSON encoding of this fixed-order tuple:\s*\x60\["dalan-companion-v1", repo, commit, deps_mode, lock_inputs, preparer_version, secret_filter_version, platform, runtime\]\x60\./m.test(companion) ||
+    !/^\x60platform\x60 includes OS, architecture and ABI; \x60runtime\x60 records the exact runtime and package-manager versions\./m.test(companion) ||
+    !/^Reuse requires an exact identity match and current authorization; otherwise report \x60dependencies_unprepared\x60, never a partial match\./m.test(companion)) {
+  fail('check-companion-inputs.md: the versioned full-identity cache key and exact-match refusal are required');
+}
+// END companion contract assertions.
 let citations = 0;
 for (const [name, text] of documents) {
   // Every inline backtick span containing # is a path#symbol citation.
