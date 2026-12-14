@@ -15,7 +15,7 @@ const NOT_OBSERVED_V1 = 'not checked in v1 (one-owner bridge); no step to take';
 
 export function buildDoctorLayers(facts) {
   const { homeSelected, running, snapshot, snapshotReason, diskFree, diskFloor = DOCTOR_DISK_FLOOR_BYTES, resourceOrigin, hostReady, hostReason, workers,
-    serviceInstall = null, homeStorage = null, homeStorageReason = null, cli = 'dalan', homeArg = 'DIR', hostRemedy = 'see docs/operations.md', workerIdleMs = DOCTOR_WORKER_IDLE_MS } = facts;
+    serviceInstall = null, homeStorage = null, homeStorageReason = null, cli = 'dalan', homeArg = 'DIR', hostRemedy = 'see docs/operations.md', workerIdleMs = DOCTOR_WORKER_IDLE_MS, serviceSchema = null, supportedSchema = null } = facts;
   const tri = value => typeof value === 'boolean' ? value : null;
   const home = [];
   if (!homeSelected) home.push(finding('no_bridge_home', 'blocked', 'no_bridge_home_selected', `export DALAN_HOME=DIR for a bridge home, or run: ${cli} try`));
@@ -31,6 +31,18 @@ export function buildDoctorLayers(facts) {
   // A marker or unsupported mount is reported where observable; finding none is not evidence that the home is isolated.
   if (homeStorage?.supported === false) home.push(finding('home_storage_unsupported', 'blocked', homeStorageReason ?? 'home_storage_unsupported', 'move the home to a local, unsynced disk'));
   else if (homeStorage?.supported === 'unknown') home.push(finding('home_storage_not_observed', 'unknown', homeStorageReason ?? 'home_storage_not_observed', 'run doctor on Linux, or check by hand that the home is on a local, unsynced disk'));
+  // v3 W6.4 unsupported store/replica. A restore archive copy is never written inside a home (restore refuses that path), so no replica check is made here.
+  // Nothing observed is `unknown`; `ok` needs both the storage and the schema observed.
+  const storageObserved = typeof homeStorage?.supported === 'boolean', schemaObserved = Number.isSafeInteger(serviceSchema) && Number.isSafeInteger(supportedSchema);
+  if (homeStorage?.supported === false) home.push({ ...finding('store_unsupported', 'blocked', 'storage_unsupported',
+    `move the home to a local, unsynced disk with ${cli} service install --home <new> and restore from a backup`), detail: homeStorageReason ?? 'home_storage_unsupported' });
+  if (schemaObserved && serviceSchema > supportedSchema) home.push({ ...finding('store_unsupported', 'blocked', 'schema_newer_than_release',
+    `update this CLI to the newer release with ${cli} service update --home ${homeArg}; never downgrade`), detail: `service schema ${serviceSchema} is newer than the ${supportedSchema} this CLI supports` });
+  if (!home.some(f => f.id === 'store_unsupported')) {
+    if (storageObserved && schemaObserved) home.push(finding('store_unsupported', 'ok', 'store_supported'));
+    else home.push(finding('store_unsupported', 'unknown', storageObserved ? 'schema_not_observed' : schemaObserved ? 'storage_not_observed' : 'store_not_observed',
+      `${cli} doctor needs a running service (and Linux storage observation) to check the store; start the service for this home, then run ${cli} doctor again`));
+  }
   home.push(finding('clock', 'unknown', 'not_observed_in_v1', NOT_OBSERVED_V1));
   const identity = [finding('token_expiry', 'unknown', 'not_observed_in_v1', NOT_OBSERVED_V1)];
   const scope = [];

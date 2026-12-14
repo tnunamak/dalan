@@ -1749,10 +1749,17 @@ async function main() {
         const observed=observeServiceHome(home);
         homeStorage=storageObservationRecord(observed);homeStorageReason=observed.reason;
       } catch { homeStorage={fstype:'unknown',sync_markers:[],supported:'unknown'}; /* Storage was not observed: never reported as fine. */ }
+      // The service's database schema comes from /service-check (the doctor snapshot carries only its own format version). Read-only; unreadable stays null.
+      let serviceSchema=null, supportedSchema=null;
+      try { supportedSchema=(await import('../src/store.mjs')).SUPPORTED_SCHEMA_VERSION; } catch { /* Not observed. */ }
+      if(snapshot) try {
+        const check=await request('/service-check','GET',undefined,{'x-operator-key':operator()},4000,true);
+        if(Number.isSafeInteger(check?.schema_version)) serviceSchema=check.schema_version;
+      } catch { /* Schema was not observed. */ }
       const envFloor=readEnv('DALAN_MIN_FREE_BYTES'), diskFloor=envFloor!=null&&Number.isSafeInteger(Number(envFloor))?Number(envFloor):DOCTOR_DISK_FLOOR_BYTES;
       const {layers,first_blocking:firstBlocking}=buildDoctorLayers({homeSelected,running,snapshot,snapshotReason,diskFree,diskFloor,resourceOrigin,
         hostReady:readiness.ready,hostReason:readiness.reason,workers:workersObserved,platform:process.platform,
-        serviceInstall:homeSelected?readServiceReadiness(home).reason:null,homeStorage,homeStorageReason,cli,homeArg:shellQuote(home),
+        serviceInstall:homeSelected?readServiceReadiness(home).reason:null,homeStorage,homeStorageReason,serviceSchema,supportedSchema,cli,homeArg:shellQuote(home),
         hostRemedy:macHost?macReason:`to turn host checks on, see ${docsUrl('docs/operations.md','execution-capability-and-check-evidence')}`});
       const t3Warnings=readEnv('DALAN_ENABLE_T3_TOOLS')==='1'?[]:[...doctorWorkers.workers].filter(([,worker])=>worker.capabilities.has('t3')).map(([worker])=>`worker "${worker}" has the t3 capability, but reverse-control tools are off; set DALAN_ENABLE_T3_TOOLS=1 (legacy: DOT_BRIDGE_ENABLE_T3_TOOLS=1) to retain them`);
       result={bridge_home:bridgeHome,snapshot_schema_version:snapshot?.schema_version??null,layers,first_blocking:firstBlocking,owner_alert_channel:ownerAlerts.channel,owner_attention:ownerAlerts,host_executor:{ready:readiness.ready,reason:readiness.reason,pasta,checks_disabled:readiness.reason===RESOURCE_LIMITS_UNAVAILABLE},backend,repository_access:{workers:repoPolicies,warnings:[...repoNotes,...repoWarnings],unaudited_grants:grantAudit.unaudited,audit_integrity_error:grantAudit.integrity_error,changes:repoHistory.events},t3:{enabled:readEnv('DALAN_ENABLE_T3_TOOLS')==='1',warnings:t3Warnings,stop_fence:T3_STOP_FENCE_LINE},

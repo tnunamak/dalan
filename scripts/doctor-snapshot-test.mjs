@@ -84,7 +84,7 @@ test('plain doctor reads a bounded operator snapshot; rejects stale versioned st
   try {
     const live=await runAsync(f.env);
     assert.equal(live.code,0,live.stderr);
-    assert.deepEqual(received,[['GET','/doctor/snapshot',operator]]);
+    assert.deepEqual(received,[['GET','/doctor/snapshot',operator],['GET','/service-check',operator]],'two read-only GETs: the snapshot, then the schema from the service check');
     const report=JSON.parse(live.stdout);
     assert.equal(report.snapshot_schema_version,1);
     assert.equal(getLayer(report,'home_platform_service').status,'observed');
@@ -121,7 +121,7 @@ async function withSnapshot(t,reply,run) {
   fs.writeFileSync(path.join(f.config,'operator.key'),'doctor-fixture-operator\n',{mode:0o600});
   const srv=http.createServer((req,res)=>{
     res.setHeader('Content-Type','application/json');
-    if(typeof reply==='function'){const r=reply();res.statusCode=r.status??200;return res.end(JSON.stringify(r.body));}
+    if(typeof reply==='function'){const r=reply(req);res.statusCode=r.status??200;return res.end(JSON.stringify(r.body));}
     res.end(JSON.stringify(reply));
   });
   const socket=adminSocketPath(f.data);
@@ -304,4 +304,39 @@ test('W6b-02: doctor reports sync markers and unsupported mounts; unobserved sto
   assert.deepEqual([row.status,row.actor],['unknown','owner']);
   assert.ok(row.remedy);
   assert.equal(buildDoctorLayers({...base,homeStorage:{fstype:'local',sync_markers:[],supported:true}}).layers[0].status,'observed');
+});
+
+test('W6b-33: store_unsupported names unsupported storage and a newer schema; unobserved is unknown, never ok',async t=>{
+  const base={homeSelected:true,running:true,snapshot:goodSnapshot(),diskFree:10**12,diskFloor:1,resourceOrigin:null,hostReady:true,workers:[],cli:'dalan',homeArg:'HOME'};
+  const rows=facts=>buildDoctorLayers({...base,...facts}).layers[0].findings.filter(row=>row.id==='store_unsupported');
+  const local={fstype:'local',sync_markers:[],supported:true};
+  // (a) unsupported storage
+  const [a]=rows({homeStorage:{fstype:'nfs',sync_markers:[],supported:false},homeStorageReason:'/h is on NFS storage',serviceSchema:5,supportedSchema:5});
+  assert.deepEqual([a.status,a.reason,a.actor,a.detail],['blocked','storage_unsupported','owner','/h is on NFS storage']);
+  assert.equal(a.remedy,'move the home to a local, unsynced disk with dalan service install --home <new> and restore from a backup');
+  // (b) newer schema
+  const [b]=rows({homeStorage:local,serviceSchema:9,supportedSchema:5});
+  assert.deepEqual([b.status,b.reason,b.actor],['blocked','schema_newer_than_release','owner']);
+  assert.match(b.remedy,/dalan service update/);
+  assert.match(b.remedy,/never downgrade/);
+  // Equal or older schema with supported storage is ok; each missing observation is unknown, never ok.
+  assert.deepEqual(rows({homeStorage:local,serviceSchema:5,supportedSchema:5}).map(r=>r.status),['ok']);
+  assert.deepEqual(rows({homeStorage:local,serviceSchema:null,supportedSchema:5}).map(r=>[r.status,r.reason]),[['unknown','schema_not_observed']]);
+  assert.deepEqual(rows({homeStorage:{fstype:'unknown',sync_markers:[],supported:'unknown'},serviceSchema:5,supportedSchema:5}).map(r=>[r.status,r.reason]),[['unknown','storage_not_observed']]);
+  const none=rows({});
+  assert.deepEqual(none.map(r=>[r.status,r.reason,r.actor]),[['unknown','store_not_observed','owner']]);
+  assert.ok(none[0].remedy);
+  // End to end: the CLI reads the schema from /service-check and never opens the database.
+  await withSnapshot(t,req=>({body:req.url==='/service-check'?{schema_version:99999}:goodSnapshot()}),async f=>{
+    const out=await runAsync(f.env);
+    assert.equal(out.code,0,out.stderr);
+    const row=JSON.parse(out.stdout).layers[0].findings.find(entry=>entry.id==='store_unsupported');
+    assert.deepEqual([row.status,row.reason],['blocked','schema_newer_than_release']);
+    assert.equal(fs.existsSync(f.opened),false,'doctor must never open a SQLite file');
+  });
+  await withSnapshot(t,req=>req.url==='/service-check'?{status:500,body:{error:'x'}}:{body:goodSnapshot()},async f=>{
+    const row=JSON.parse((await runAsync(f.env)).stdout).layers[0].findings.find(entry=>entry.id==='store_unsupported');
+    assert.equal(row.status==='ok',false);
+    assert.equal(fs.existsSync(f.opened),false);
+  });
 });
