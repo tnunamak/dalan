@@ -1815,7 +1815,7 @@ async function main() {
       let repo;
       for(let i=1;i<args.length;i++) {
         const a=args[i];
-        if(['--dir','--check','--argv','--setup','--inputs'].includes(a)) { i++; continue; }
+        if(['--dir','--check','--argv','--setup','--inputs','--companion'].includes(a)) { i++; continue; }
         if(['--yes','--json'].includes(a)) continue;
         if(a.startsWith('-')) throw new Error(`checks enable: unknown option ${JSON.stringify(a)}. See the options with: dalan checks --help`);
         if(repo) throw new Error(`checks enable: unexpected argument ${JSON.stringify(a)}`);
@@ -1824,8 +1824,8 @@ async function main() {
       if(!repo) throw new Error('checks enable requires OWNER/REPO');
       // Host checks are Linux only: say so before asking for anything, and write nothing.
       if(platform!=='linux') { const step=hostChecksStep({platform}); result=json?{written:false,host_checks:step}:`${repo}: ${step.message}`; plainOutput=!json; break; }
-      const argvText=need('--argv'), setupText=need('--setup'), inputsText=need('--inputs');
-      const plan=planEnable({repo,dir:need('--dir')??undefined,checkId:need('--check')??'default',argv:argvText?parseJson('--argv',argvText):undefined,setup:setupText?parseJson('--setup',setupText):undefined,inputs:inputsText?inputsText.split(',').map(x=>x.trim()).filter(Boolean):undefined});
+      const argvText=need('--argv'), setupText=need('--setup'), inputsText=need('--inputs'), companionText=need('--companion');
+      const plan=planEnable({repo,companion:companionText?parseJson('--companion',companionText):undefined,dir:need('--dir')??undefined,checkId:need('--check')??'default',argv:argvText?parseJson('--argv',argvText):undefined,setup:setupText?parseJson('--setup',setupText):undefined,inputs:inputsText?inputsText.split(',').map(x=>x.trim()).filter(Boolean):undefined});
       if(!json) console.log(describePlan(plan,files));
       if(!args.includes('--yes')) {
         if(!process.stdin.isTTY||!process.stdout.isTTY) throw Object.assign(new Error('confirmation_required: rerun with --yes'),{local_code:'confirmation_required'});

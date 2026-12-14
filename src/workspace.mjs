@@ -23,6 +23,7 @@ import { sweepStoreTombstones } from './prepared-store-prune.mjs';
 import { afterBridgePreparation, bridgePreparedRetentionOptions, rememberBridgePreparation } from './bridge-prepared-retention.mjs';
 import { resolvePreparedGoModules, prepareGoModulesInChild, goModulesUnsupported, preparedGoStore } from './prepared-go-modules.mjs';
 import { resolvePreparedPnpm, preparePnpmInChild, pnpmUnsupported, pnpmInputFiles } from './prepared-pnpm.mjs';
+import { verifyCompanionBinding } from './check-companions.mjs';
 import { normalizeSetup, resolveToolchain, toolchainMissingError, preparePreparedEnv, preparedEnvStore } from './prepared-env.mjs';
 import { ownerReportArtifactBytes } from './owner-report-artifact.mjs';
 import { bindFinishMaterialization, materializeDelegatedCandidateInWorker, recheckDelegatedCandidate, removeDelegatedCandidate, sweepDelegatedCandidateOrphans } from './delegated-materialized-candidate.mjs';
@@ -1860,6 +1861,7 @@ export class Workspace {
           cancelled:()=>{try{assertCurrentAuthority();return false;}catch{return true;}}});
         const combined=environment.state!=='none'?environment.state:state;
         if(finishFacts&&combined!=='none') finishFacts.preparation={state:combined,duration_ms:Math.max(0,Date.now()-preparationStarted)};
+        if(finishFacts&&environment.companion) finishFacts.companion=environment.companion;
       } catch(error) {
         if(finishFacts) finishFacts.preparation={state:'failed',duration_ms:Math.max(0,Date.now()-preparationStarted)};
         throw error;
@@ -2211,11 +2213,13 @@ export class Workspace {
   // check declares setup, the environment it builds from the base commit is prepared once per key and mounted at /cache.
   // A job that changed a setup input is refused: the environment would not match the files the check runs on.
   async prepareEnvironment(dir,baseSha,ownerSpec,spec,{repo=null,budgets,maskPaths=[],cancelled}={}) {
+    // The owner-approved companion is verified against the pinned base commit's bytes before any setup or toolchain lookup runs.
+    const companion=verifyCompanionBinding({approved:ownerSpec?.companion??null,baseSha,readBlob:name=>baseBlob(dir,baseSha,name)});
     const setup=normalizeSetup(ownerSpec?.setup);
     const toolchain=resolveBaseToolchain(dir,baseSha,[...(setup?[setup.argv[0]]:[]),...(spec.install_argv?[spec.install_argv[0]]:[]),spec.argv[0]]);
     if(toolchain.missing.length) throw toolchainMissingError(toolchain.missing);
     const bound=toolchain.binds.length||toolchain.pathDirs.length?{binds:toolchain.binds,pathDirs:toolchain.pathDirs}:null;
-    if(!setup) return {state:'none',toolchain:bound,preparedEnv:null};
+    if(!setup) return {state:'none',toolchain:bound,preparedEnv:null,...(companion?{companion}:{})};
     for(const file of setup.inputs) {
       const compared=comparePinnedDependencyInput(dir,baseSha,file,{optional:true});
       if(compared==='unchanged') continue;
@@ -2230,7 +2234,7 @@ export class Workspace {
     };
     const prepared=await preparePreparedEnv({dir,setup,toolchain,repo,read:name=>baseBlob(dir,baseSha,name),budgets,exportBase,run:runHostBudget,cancelled,
       maskPaths:source=>maskPaths.filter(name=>{try{fs.lstatSync(path.join(source,name));return true;}catch{return false;}})});
-    return {state:prepared.state,toolchain:bound,preparedEnv:{treePath:prepared.treePath}};
+    return {state:prepared.state,toolchain:bound,preparedEnv:{treePath:prepared.treePath},...(companion?{companion}:{})};
   }
   async runConfined(requestId,dir,command,spec,{cancelled,checkRunId,repo=null,checkId=null,expectedSpec=null,executionInputSha256=null,onStarted}={}) {
     // Policy is rechecked at the only launch boundary; repository metadata

@@ -11,6 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { assignmentInput, validRepo } from './assignment-input.mjs';
+import { normalizeCompanion } from './check-companions.mjs';
 
 export { assignmentInput };
 
@@ -469,7 +470,8 @@ function normalizeSetup(setup,id) {
 
 export function normalizeOwnerCheck(check, id) {
   try {
-    const normalized={...normalizeCheck(check,id),...(check.setup===undefined?{}:{setup:normalizeSetup(check.setup,id)})};
+    const companion=normalizeCompanion(check.companion);
+    const normalized={...normalizeCheck(check,id),...(check.setup===undefined?{}:{setup:normalizeSetup(check.setup,id)}),...(companion?{companion}:{})};
     return check.first_party_build===undefined ? normalized :
       {...normalized,first_party_build:normalizeFirstPartyBuild(check.first_party_build)};
   }
@@ -481,7 +483,7 @@ export function normalizeOwnerCheck(check, id) {
       ['invalid check ', 'argv'], ['invalid install ', 'install_argv'], ['invalid dependencies ', 'dependencies'],
       ['invalid timeout ', 'timeout_ms'], ['invalid output cap ', 'output_bytes'], ['invalid readiness ', 'readiness_argv'],
       ['invalid test_paths ', 'test_paths'], ['test_paths ', 'test_paths'], ['invalid prerequisite', 'prerequisites'],
-      ['invalid setup ', 'setup'], ['invalid test-file template ', 'test_path_globs'], ['host_budget requires ', 'host_budget'],
+      ['invalid setup ', 'setup'], ['companion', 'companion'], ['invalid test-file template ', 'test_path_globs'], ['host_budget requires ', 'host_budget'],
     ].find(([prefix]) => message.startsWith(prefix))?.[1];
     const detail = budget ? `${budget[1]}: ${budget[2]}` : setting ? `review ${setting}` : 'review its command and limits';
     const name = /^[A-Za-z0-9_.\/-]{1,128}$/.test(id) ? `"${id}"` : 'with an unsupported id';
