@@ -213,3 +213,108 @@ test('N2: requester build summary names the skipped default segment',()=>{
   const text=buildResultText({request_id:'synthetic',report:{workspace_evidence:{checks:[check]}}},'done',null);
   assert.match(text,/worker checks: default skipped.*scripts\/npm-question-test\.mjs/);
 });
+
+test('P11: nested-only skips stay incomplete across stored and truncated-preview readback',()=>{
+  const output=[
+    'TEST SEGMENTS: 2 total, 2 passed, 0 failed, 0 skipped, 3 checks skipped',
+    'SKIPPED CHECK #1/2 count=2: optional read tests — no fixture',
+    'SKIPPED CHECK #2/2 count=1: optional write test — no fixture',
+    '',
+  ].join('\n');
+  const row=fixture(output);
+  row.output_preview='HEAD\n[omitted]\nTAIL';
+  const saved=ws.recordCheckResult(row,Buffer.from(output));
+  const job=store.db.prepare('SELECT * FROM check_jobs WHERE id=?').get(row.id);
+  const run=store.db.prepare('SELECT * FROM check_runs WHERE id=?').get(row.id);
+  const owner=withEvidence({...job,...run,status:job.status});
+  const worker=ws.result(row.request_id,row.claim_id,row.request_id).checks[0];
+  for(const shown of [saved,owner,worker]) {
+    assert.equal(shown.status,'skipped');
+    assert.equal(shown.skipped_segments,0);
+    assert.deepEqual(shown.skipped_segment_names,[]);
+    assert.equal(shown.skipped_checks,3);
+    assert.deepEqual(shown.skipped_check_names,['optional read tests','optional write test']);
+    assert.equal(shown.evidence.skipped_checks,3);
+    assert.match(shown.check_summary,/3 skipped checks/);
+  }
+  assert.match(buildResultText({request_id:'synthetic',report:{workspace_evidence:{checks:[worker]}}},'done',null),
+    /worker checks: default skipped.*3 skipped checks/);
+  assert.equal(store.db.prepare("SELECT type FROM lifecycle_events WHERE request_id=? AND type LIKE 'check_%'").get(row.request_id).type,'check_skipped');
+});
+
+test('P11: counted detail rows and their footer do not add to each other or to whole segments',()=>{
+  const output=[
+    'ok 2 - optional read tests # SKIP unavailable',
+    'TEST SEGMENTS: 3 total, 1 passed, 0 failed, 2 skipped, 3 checks skipped',
+    'SKIP #1/3: node scripts/optional.mjs',
+    'SKIP #2/3: node scripts/optional.mjs',
+    'SKIPPED CHECK #3/3 count=2: optional read tests — no fixture',
+    'SKIPPED CHECK #3/3 count=1: optional write test — no fixture',
+    '',
+  ].join('\r\n');
+  const row=fixture(output),saved=ws.recordCheckResult(row,Buffer.from(output));
+  assert.equal(saved.status,'skipped');
+  assert.equal(saved.skipped_segments,2);
+  assert.deepEqual(saved.skipped_segment_names,['scripts/optional.mjs']);
+  assert.equal(saved.skipped_checks,3);
+  assert.deepEqual(saved.skipped_check_names,['optional read tests','optional write test']);
+  assert.match(saved.check_summary,/2 skipped segments.*3 skipped checks/);
+});
+
+test('P11: footer-only or detail-only child evidence cannot become a full pass',()=>{
+  for(const output of [
+    'TEST SEGMENTS: 1 total, 1 passed, 0 failed, 0 skipped, 2 checks skipped\n',
+    'SKIPPED CHECK #1/1 count=2: optional read tests — no fixture\n',
+  ]) {
+    const row=fixture(output,0),saved=ws.recordCheckResult(row,Buffer.from(output));
+    assert.equal(saved.status,'skipped');
+    assert.equal(saved.skipped_segments,0);
+    assert.equal(saved.skipped_checks,2);
+  }
+});
+
+test('P11: an older zero-segment receipt uses available child evidence in its preview',()=>{
+  const output='TEST SEGMENTS: 1 total, 1 passed, 0 failed, 0 skipped, 2 checks skipped\n';
+  const row=fixture(output,0);
+  const legacy={...row.evidence,skipped_segments:0,skipped_segment_names:[]};
+  store.db.prepare("UPDATE check_jobs SET status='completed',output_preview=? WHERE id=?").run(output,row.id);
+  store.db.prepare('INSERT INTO check_runs(id,request_id,claim_id,check_id,exit_code,timed_out,output_artifact_id,output_sha256,duration_ms,created_at,phase,evidence) VALUES(?,?,?,?,?,0,?,?,1,?,?,?)')
+    .run(row.id,row.request_id,row.claim_id,row.check_id,0,row.output_artifact_id,row.output_sha256,new Date().toISOString(),'check',JSON.stringify(legacy));
+  const shown=ws.result(row.request_id,row.claim_id,row.request_id).checks[0];
+  assert.equal(shown.status,'skipped');
+  assert.equal(shown.skipped_segments,0);
+  assert.equal(shown.skipped_checks,2);
+});
+
+test('P11: child evidence never upgrades a failed, interrupted, timed-out or cancelled check',()=>{
+  const output='TEST SEGMENTS: 1 total, 1 passed, 0 failed, 0 skipped, 1 checks skipped\n';
+  for(const [exit,extra,wanted] of [
+    [1,{},'failed'],
+    [0,{timed_out:true},'failed'],
+    [0,{cancelled:true},'failed'],
+    [0,{status:'failed'},'failed'],
+    [0,{status:'interrupted'},'interrupted'],
+    [0,{phase:'install'},'failed'],
+  ]) {
+    const row=fixture(output,exit,extra),saved=ws.recordCheckResult(row,Buffer.from(output));
+    assert.equal(saved.status,wanted);
+    assert.equal(saved.skipped_checks,1);
+    const worker=ws.result(row.request_id,row.claim_id,row.request_id).checks[0];
+    assert.equal(worker.status,wanted);
+    assert.equal(store.db.prepare("SELECT type FROM lifecycle_events WHERE request_id=? AND type LIKE 'check_%'").get(row.request_id).type,'check_failed');
+  }
+});
+
+test('P11: clean legacy and explicit-zero modern summaries still pass',()=>{
+  for(const footer of [
+    'TEST SEGMENTS: 1 total, 1 passed, 0 failed, 0 skipped',
+    'TEST SEGMENTS: 1 total, 1 passed, 0 failed, 0 skipped, 0 checks skipped',
+  ]) {
+    const row=fixture(footer+'\n'),saved=ws.recordCheckResult(row,Buffer.from(footer+'\n'));
+    assert.equal(saved.status,'completed');
+    assert.equal(saved.skipped_segments,0);
+    assert.equal(saved.skipped_checks,0);
+    assert.equal(saved.check_summary,null);
+    assert.equal(store.db.prepare("SELECT type FROM lifecycle_events WHERE request_id=? AND type LIKE 'check_%'").get(row.request_id).type,'check_passed');
+  }
+});
