@@ -605,5 +605,6 @@
   "node scripts/decision-actor-digest-test.mjs",
   "node --test scripts/tool-grant-expiry-test.mjs",
   "node scripts/steward-test.mjs",
-  "node --test scripts/service-steward-test.mjs"
+  "node --test scripts/service-steward-test.mjs",
+  "node --test scripts/w2b-question-controls-test.mjs"
 ]
