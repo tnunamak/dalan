@@ -7,6 +7,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-check-test-paths-'));
 process.env.HOME = home;
@@ -20,7 +22,7 @@ const { Workspace } = await import('../src/workspace.mjs');
 const run = (cmd, args, cwd, env) => { const x = spawnSync(cmd, args, { cwd, encoding: 'utf8', env: env ?? process.env }); if (x.status !== 0) throw new Error(x.stderr || x.stdout); return x.stdout.trim(); };
 const NODE = '/runtime/node';
 
-try {
+function checkFocusedSelection() {
   // Load: a test_path must be named in argv, as an element or a word inside a bash -c script.
   assert.equal(argvNamesPath(['node', '--test', 'tests/a.test.mjs'], 'tests/a.test.mjs'), true);
   assert.equal(argvNamesPath(['bash', '-c', 'node --test tests/a.test.mjs tests/b.test.mjs'], 'tests/b.test.mjs'), true);
@@ -41,13 +43,37 @@ try {
   const selected=selectCheckTestFiles(template,undefined,['README.md','docs/c.test.mjs','tests/a.test.mjs','tests/deep/b.test.mjs'],present);
   assert.deepEqual(selected.argv,[NODE,'--test','--','./tests/a.test.mjs','./tests/deep/b.test.mjs']);
   assert.deepEqual(selected.test_paths,['tests/a.test.mjs','tests/deep/b.test.mjs']);
-  assert.deepEqual(selectCheckTestFiles(template,['tests/deep/b.test.mjs'],[],present).test_paths,['tests/deep/b.test.mjs']);
-  for(const invalid of [[],['docs/c.test.mjs'],['tests/../tests/a.test.mjs'],['tests/*.mjs'],['tests/a.test.mjs','tests/a.test.mjs']])
-    assert.throws(()=>selectCheckTestFiles(template,invalid,[],present),/check_test_files_invalid/);
-  assert.throws(()=>selectCheckTestFiles(template,undefined,[],present),/check_test_files_invalid/);
-  assert.throws(()=>selectCheckTestFiles(detectCheck('o/r',ok,'focused'),['tests/a.test.mjs'],[],present),/check_test_files_not_supported/);
+  const explicit=selectCheckTestFiles(template,['tests/deep/b.test.mjs'],['tests/a.test.mjs','docs/c.test.mjs'],present);
+  assert.deepEqual(explicit.argv,[NODE,'--test','--','./tests/deep/b.test.mjs']);
+  assert.deepEqual(explicit.test_paths,['tests/deep/b.test.mjs'],'explicit selection wins over changed files');
+  const fixed=detectCheck('o/r',ok,'focused');
+  assert.equal(selectCheckTestFiles(fixed,undefined,['tests/deep/b.test.mjs'],present),fixed,'an ordinary check keeps its owner-approved profile');
+  assert.throws(()=>selectCheckTestFiles(fixed,['tests/a.test.mjs'],[],present),/check_test_files_not_supported/);
+
+  const refusal=(code,advice)=>({code,message:new RegExp('^'+code+': .*'+advice)});
+  assert.throws(()=>selectCheckTestFiles(template,[],['tests/a.test.mjs'],present),
+    refusal('check_test_files_empty','explicit'), 'an empty explicit list cannot fall back to changed tests');
+  assert.throws(()=>selectCheckTestFiles(template,undefined,['README.md','docs/c.test.mjs'],present),
+    refusal('check_test_files_empty','changed'));
+  assert.throws(()=>selectCheckTestFiles(template,['docs/c.test.mjs'],['tests/a.test.mjs'],
+    ()=>assert.fail('unpermitted paths must not be probed')),
+    refusal('check_test_files_nonmatching','permitted'));
+  assert.throws(()=>selectCheckTestFiles(template,['tests/deep/a.test.mjs'],['tests/a.test.mjs'],present),
+    refusal('check_test_files_unavailable','missing or unavailable'), 'a same-basename file elsewhere is not evidence for the requested file');
+  assert.throws(()=>selectCheckTestFiles(template,undefined,['tests/deep/a.test.mjs'],present),
+    refusal('check_test_files_empty','changed'), 'a same-basename file elsewhere is not a changed-file match');
+  assert.throws(()=>selectCheckTestFiles(template,['tests/a.test.mjs','tests/deep/a.test.mjs'],[],present), error=>{
+    assert.equal(error.code,'check_test_files_unavailable');
+    assert.doesNotMatch(error.message,/a\.test\.mjs/,'no requested, missing or withheld names are exposed');
+    return true;
+  });
+  for(const invalid of [null,['tests/../tests/a.test.mjs'],['tests/*.mjs'],['tests/a.test.mjs','tests/a.test.mjs'],Array(1)])
+    assert.throws(()=>selectCheckTestFiles(template,invalid,[],present),refusal('check_test_files_invalid','repository-relative'));
   assert.throws(()=>normalizeCheck({argv:['bash','-c','{test_files}'],test_path_globs:['tests/*.mjs']},'unsafe'),/invalid test-file template/);
   assert.throws(()=>normalizeCheck({argv:[NODE,'--test','{test_files}'],test_path_globs:['tests/*.mjs']}),/invalid test-file template/);
+}
+
+async function legacyJourney() {
   await import('./require-host-checks.mjs');
 
   // Run: the declared file is missing from the checkout, so nothing runs.
@@ -128,4 +154,41 @@ try {
   const parsed = JSON.parse(out.stdout);
   assert.equal(parsed.checks.find(x => x.repo === 'o/r2').checks[0].warnings.length, 1);
   console.log('check-test-paths-test ok');
+}
+
+async function guardedJourney(probe, runJourney, skip) {
+  const guard = probe();
+  assert.ifError(guard.error);
+  assert.equal(guard.signal, null, 'legacy guard must finish normally');
+  if (guard.status === 77) {
+    assert.match(guard.stdout, /^SKIP host executor journey: /m, 'only the original guard can skip the journey');
+    skip('original host guard refused; legacy journey was not entered');
+    return;
+  }
+  assert.equal(guard.status, 0, 'legacy guard failed without an explicit skip');
+  await runJourney();
+}
+
+try {
+  // The isolated Node test child classifies the inherited exit 77 as a subtest skip.
+  // Standalone invocation still executes the original guard inline and retains its exit status.
+  if (['child', 'child-v8'].includes(process.env.NODE_TEST_CONTEXT)) {
+    await test('focused test selection', checkFocusedSelection);
+    await test('legacy guard refusal cannot enter the host journey', async () => {
+      const blocked = { status: 77, signal: null, stdout: 'SKIP host executor journey: fixture refusal\n' };
+      let entered = 0, skipped = 0;
+      const enter = () => { entered++; };
+      const skip = () => { skipped++; };
+      await guardedJourney(() => blocked, enter, skip);
+      await assert.rejects(guardedJourney(() => ({ ...blocked, stdout: '' }), enter, skip));
+      await assert.rejects(guardedJourney(() => ({ ...blocked, status: 1 }), enter, skip));
+      assert.deepEqual([entered, skipped], [0, 1]);
+    });
+    await test('legacy host executor journey', t => guardedJourney(() =>
+      spawnSync(process.execPath, [fileURLToPath(new URL('./require-host-checks.mjs', import.meta.url))], { encoding: 'utf8' }),
+      legacyJourney, reason => t.skip(reason)));
+  } else {
+    checkFocusedSelection();
+    await legacyJourney();
+  }
 } finally { fs.rmSync(home, { recursive: true, force: true }); }
