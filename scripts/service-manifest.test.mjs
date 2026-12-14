@@ -7,7 +7,7 @@ import { test, after } from 'node:test';
 import { installService } from '../src/service.mjs';
 import { updateService } from '../src/service-update.mjs';
 import { autoUpdateUnits } from '../src/service-auto-update.mjs';
-import { managedEntries, verifyManagedEntries } from '../src/service-manifest.mjs';
+import { managedEntries, verifyManagedEntries, handEdited } from '../src/service-manifest.mjs';
 import { installBox, makeRoot } from '../src/test-support/service-install-box.mjs';
 import { updateFixture } from '../src/test-support/service-update-fixture.mjs';
 
@@ -120,4 +120,18 @@ test('a recorded entry whose file was removed is drift in the doctor view but do
   assert.equal(check.status, 'drift'); assert.equal(check.drifted[0].actual, null);
   await installService(box.options(), box.seams);
   assert.equal(verifyManagedEntries(box.receipt()).status, 'ok');
+});
+
+test('a link or folder in place of a managed file is drift, not "removed"; a missing file stays fine', async () => {
+  const box = installBox(root, 'nonregular');
+  await installService(box.options(), box.seams);
+  const unit = path.join(box.unitDir, `${box.receipt().unit}.service`), saved = fs.readFileSync(unit);
+  fs.rmSync(unit);
+  assert.deepEqual(handEdited(verifyManagedEntries(box.receipt())), [], 'a removed file is not a hand edit');
+  fs.symlinkSync('/etc/hostname', unit);
+  assert.equal(handEdited(verifyManagedEntries(box.receipt())).length, 1);
+  await assert.rejects(installService(box.options(), box.seams), /managed_entry_drift: .* was changed by hand/);
+  fs.rmSync(unit); fs.mkdirSync(unit);
+  assert.equal(handEdited(verifyManagedEntries(box.receipt())).length, 1);
+  fs.rmdirSync(unit); fs.writeFileSync(unit, saved);
 });
