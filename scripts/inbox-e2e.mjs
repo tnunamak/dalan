@@ -204,7 +204,8 @@ try {
   assert.deepEqual(blockerItem.next,[`dalan get ${q.request_id} --json`]);
   assert.equal(consumed(),beforeQuestionReads,'questions, legacy notes and blocker guidance do not consume a result');
   // 4. Expiry cancels a queued request; the owner sees the reason until it reads it. An owner cancel is not listed.
-  const soon=new Date(Date.now()+1500).toISOString(), prepared=new Date(Date.now()-60000).toISOString();
+  // The deadline leaves room for a slow CLI submit on a busy host; the bridge refuses a deadline that passed before admission.
+  const soon=new Date(Date.now()+4000).toISOString(), prepared=new Date(Date.now()-60000).toISOString();
   const expiring=await submit(producer,'expiring task',{prepared_at:prepared,valid_until:soon});
   const mine=await submit(); await cli('cancel',mine,'--json');
   await waitFor(async()=>(await inbox()).counts.cancelled_unread===1,'expiry cancellation to appear');
@@ -255,7 +256,7 @@ try {
   assert.equal(via().n,3);
   assert.equal(writeDb(db=>db.prepare("SELECT count(*) n FROM assignments WHERE request_id=? AND owner_read_at IS NOT NULL").get(fresh.request_id).n),0);
   // A cancelled-by-expiry row is marked through owner_read_at.
-  const exp2=await submit(producer,'expiring two',{prepared_at:new Date(Date.now()-60000).toISOString(),valid_until:new Date(Date.now()+1200).toISOString()});
+  const exp2=await submit(producer,'expiring two',{prepared_at:new Date(Date.now()-60000).toISOString(),valid_until:new Date(Date.now()+4000).toISOString()});
   await waitFor(async()=>(await inbox()).counts.cancelled_unread===1,'second expiry');
   m=await cli('inbox','--mark-read',exp2,'--json'); assert.equal(json(m).marked,1);
   assert.equal((await inbox()).counts.cancelled_unread,0);
