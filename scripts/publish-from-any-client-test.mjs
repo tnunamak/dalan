@@ -68,7 +68,7 @@ try {
   const authority = { relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner'] };
   const row = id => ({ request_id: id, status: 'finished', publication_authority: authority,
     assignment: { execution_scope: 'implementation', scope_paths: ['a.txt'], title: 'Change a', inputs: [{ github_repo: repoName, base_sha: base }] },
-    report: { outcome: 'completed', summary: 'Changed a.txt', workspace_evidence: { patch_artifact: { artifact_id: 'artifact-test', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex') } } } });
+    report: { outcome: 'completed', summary: 'Changed a.txt', created_at: '2026-12-14T00:00:00.000Z', receipt_id: 'receipt_fixture', workspace_evidence: { patch_artifact: { artifact_id: 'artifact-test', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex') } } } });
   const publish = (id, dir = work) => { const got = row(id); return materialize({ id, got, dir, grantFile, download: async () => patch, recheck: async () => got }); };
 
   // gh is not installed, then not signed in.
@@ -115,6 +115,15 @@ try {
   // The aliased remote publishes, and the draft comes back with its URL.
   const done = await publish('anyclient_alias_ok');
   assert.equal(done.published, true); assert.match(done.pr_url, /\/pull\/1$/);
+  // One audit line with the sealed patch digest and the draft; a second call returns the same draft and adds no line.
+  const auditFile = path.join(path.dirname(grantFile), 'materialize-audit.jsonl');
+  const lines = () => fs.readFileSync(auditFile, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  assert.deepEqual(lines().map(({ request_id, repo, patch_sha256, pr_url }) => ({ request_id, repo, patch_sha256, pr_url })),
+    [{ request_id: 'anyclient_alias_ok', repo: repoName, patch_sha256: createHash('sha256').update(patch).digest('hex'), pr_url: done.pr_url }]);
+  assert.equal(fs.statSync(auditFile).mode & 0o777, 0o600);
+  const again = await publish('anyclient_alias_ok');
+  assert.equal(again.pr_url, done.pr_url, 'a second publish returns the first draft');
+  assert.equal(lines().length, 1, 'a replay adds no audit line');
 
   // Every refusal reason the decision can return carries a meaning and a fix.
   const owner = { mode: 'per_pr', grant: ['repo:' + repoName] };

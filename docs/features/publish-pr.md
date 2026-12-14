@@ -34,6 +34,14 @@ dalan materialize REQUEST_ID --dir ~/code/REPO --approve
 
 When the preview reports `standing_grant`, publication does not need `--approve`. Use `--standing-only` to publish only when standing permission already covers a successful, current result. Do not combine it with `--approve`. The preview does not reserve authority: Dalan checks the result and both grants again before the push and before opening the draft. A pushed branch is not confirmation that the draft was opened.
 
+## What is bound, and the audit line
+
+- **Caller.** `dalan materialize` and `dalan_publish` read the job with the owner receipt this bridge home saved when the job was submitted. A caller with only a request ID, or from another home, is refused with `unknown_request`.
+- **Patch.** Only the sealed patch is published: its SHA-256 must match the report, and the result is checked again before the push and before the draft opens.
+- **Destination.** The draft is always a draft, on a new `dalan/REQUEST_ID` branch of the job's repository, pushed only to the one remote whose push URL matches it. Uncommitted files in the clone are never used: the commit is built from the job's pinned base in a private index.
+- **Once per job.** A second call finds the same branch and draft and returns the same URL.
+- **Audit.** Each published job adds one line to `materialize-audit.jsonl`, next to `materialize.json`, with the time, request ID, repository, patch digest, branch, head commit and draft URL.
+
 ## From an agent with no terminal
 
 The MCP tool `dalan_publish` takes `request_id`, `dir` (the absolute path of the local clone) and `dry_run`. It runs the same code as `dalan materialize`. `dry_run` defaults to `true`: the first call previews and changes nothing. With `dry_run` set to `false` it publishes only when a standing grant in `materialize.json` covers the repository, and it returns the draft pull request URL. It never passes `--approve`. When the policy is `per_pr` it returns the error `owner_approval_required`, whose fix is the exact command for the owner to run: `dalan materialize REQUEST_ID --dir DIR --approve`. Any other refusal comes back as `not_published` with the reason, what it means and the fix.

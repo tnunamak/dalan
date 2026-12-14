@@ -251,6 +251,16 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
         }}));
     }
     result.published=!!result.pr_url;
+    if(result.pr_url) {
+      // One line per published job, next to the owner policy: the sealed patch digest and the draft it became.
+      // A replay that finds the same draft adds nothing. A failed write is reported, never hidden, and never undoes the draft.
+      try {
+        const log=path.join(path.dirname(grantFile),'materialize-audit.jsonl');
+        const line=JSON.stringify({at:new Date().toISOString(),request_id:id,repo,patch_sha256:art.sha256,branch:result.branch,pr_url:result.pr_url,head_sha:result.verified_head_sha});
+        const seen=fs.existsSync(log)&&fs.readFileSync(log,'utf8').split('\n').some(row=>{try{const v=JSON.parse(row);return v.request_id===id&&v.pr_url===result.pr_url;}catch{return false;}});
+        if(!seen) fs.appendFileSync(log,line+'\n',{mode:0o600});
+      } catch(error) { result.audit_error='could not write materialize-audit.jsonl: '+error.message; }
+    }
     return result;
   } catch(error) {
     failure=error;
