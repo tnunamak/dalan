@@ -170,7 +170,7 @@ export function checkPerformance(dir = root) {
     workflow.includes('run: node scripts/check-test-performance.mjs') &&
     workflow.includes('run: node --test scripts/test-performance.test.mjs') &&
     workflow.includes('node scripts/hosted-test-shards.mjs') &&
-    workflow.includes('node scripts/test-segments.mjs --ordinals "$TEST_ORDINALS" --manifest-sha256 "$MANIFEST_SHA256"') &&
+    workflow.includes('node scripts/hosted-test-lanes.mjs --plan "$RUNNER_PLAN" --manifest-sha256 "$MANIFEST_SHA256"') &&
     workflow.includes("DALAN_TEST_VERIFY_DEPENDENCIES: '1'"),
   'Require the Performance policy and all manifest-bound test shards on every PR.');
   check(/assertTestPerformance\(\);\s*const result = await runTestQualification/.test(files['scripts/test-segments.mjs']),

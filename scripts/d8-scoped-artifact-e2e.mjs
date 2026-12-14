@@ -160,7 +160,7 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
       delivery: 'none', sensitive_scope_override: 'approved-signature',
     });
     const relationshipId = 'rel_scoped_input_fixture';
-    const db = new DatabaseSync(join(data, 'bridge.db'));
+    const db = new DatabaseSync(join(data, 'bridge.db'), { timeout: 5000 });
     try {
       db.exec('PRAGMA busy_timeout=5000');
       db.prepare("INSERT INTO relationships(relationship_id,my_roles,counterpart_ref,pattern,continuity,onward,created_at) VALUES(?,?,'dot','outbound_only','unknown','none',?)")

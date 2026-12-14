@@ -139,13 +139,13 @@ try {
       await stop();
       // the process was down for 11 minutes: age the stamp the way real downtime would
       const old=new Date(Date.now()-11*MIN).toISOString();
-      const d=new DatabaseSync(join(h,'.local/share/dalan/bridge.db'));
+      const d=new DatabaseSync(join(h,'.local/share/dalan/bridge.db'),{timeout:5000});
       const had=d.prepare("UPDATE assignments SET eligible_since=? WHERE request_id='sk_boot_restart' AND eligible_since IS NOT NULL").run(old).changes;
       d.close();
       assert(had===(quiesced?0:1),quiesced?'entering quiesce did not clear eligibility':'first listing did not stamp eligibility');
       start();await until('server did not restart');
       await list();
-      const e=new DatabaseSync(join(h,'.local/share/dalan/bridge.db'));
+      const e=new DatabaseSync(join(h,'.local/share/dalan/bridge.db'),{timeout:5000});
       const row=e.prepare("SELECT skipped_at FROM assignments WHERE request_id='sk_boot_restart'").get();
       e.close();
       assert((row.skipped_at===null)===quiesced,quiesced?'quiesced time counted toward skipping':'ordinary restart discarded accrued eligibility');

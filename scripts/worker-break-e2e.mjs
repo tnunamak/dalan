@@ -41,7 +41,7 @@ try {
   const adminPost=(route,payload)=>new Promise((resolve,reject)=>{const req=http.request({socketPath:join(root,'admin.sock'),path:route,method:'POST',headers:{'content-type':'application/json'}},res=>{let b='';res.on('data',c=>b+=c);res.on('end',()=>resolve(JSON.parse(b)));});req.on('error',reject);req.end(JSON.stringify(payload));});
   assert.deepEqual((await adminPost('/owner-states',{items:[]})).refill,{held:null,paused:false,worker_break:false,break_active:false,throttled:false},'refill with no break');
   {
-    const db=new DatabaseSync(join(root,'bridge.db'));
+    const db=new DatabaseSync(join(root,'bridge.db'),{timeout:5000});
     db.prepare("INSERT INTO worker_breaks(since,reason,source,usage,created_at) VALUES(?,?,'inferred','{}',?)").run(new Date(Date.now()-3600000).toISOString(),'no worker tool call for 60 min',new Date().toISOString());
     status=await ok('status','--json');assert(status.worker_break.active&&status.worker_break.source==='inferred','inferred break not active: '+JSON.stringify(status.worker_break));
     assert.deepEqual((await adminPost('/owner-states',{items:[]})).refill,{held:null,paused:false,worker_break:false,break_active:true,throttled:false},'an inferred break held refill, or was not reported active');

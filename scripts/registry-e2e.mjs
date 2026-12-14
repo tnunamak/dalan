@@ -115,7 +115,7 @@ try {
   const beforeGrant = await listing();
   await s.dalan(['tool', 'grant', 'owner_message', 'dot']);
   // A malformed persisted scope must remain visible without breaking the operator's other grants.
-  const db = new DatabaseSync(path.join(path.dirname(await s.adminSocket()), 'bridge.db'));
+  const db = new DatabaseSync(path.join(path.dirname(await s.adminSocket()), 'bridge.db'), { timeout: 5000 });
   const setScope = db.prepare('UPDATE tool_grants SET scope=? WHERE tool=? AND worker=?');
   const readGrants = async () => JSON.parse(await s.dalan(['grants', '--json'])).grants;
   try {
