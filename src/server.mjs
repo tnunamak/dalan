@@ -112,7 +112,7 @@ import { adminSocketPathError, adminSocketPath, ensureAdminSocketDir } from './a
 import { recentOwnedJobs } from './recent-requester-jobs.mjs';
 import { createToolRegistry, createT3PostHandler, RegistryError } from './tool-registry.mjs';
 import { SUPPORTED_ASSIGNMENT_VERSIONS, ASSIGNMENT_VERSION_REFUSAL, requireSupportedAssignmentVersion } from './contract-versions.mjs';
-import { admissionConsumer, CONSUMER_REQUIRED, isConsumerName } from './consumer.mjs';
+import { admissionConsumer, admissionAction, ACTION_REQUIRED, CONSUMER_REQUIRED, isConsumerName } from './consumer.mjs';
 // The names a read says it speaks as (comma separated). A caller's claim counts only against the job's stored consumer.
 const readersOf=value=>typeof value==='string'?value.split(',').filter(isConsumerName):[];
 import { WORKER_QUESTION_GUIDANCE } from './worker-instructions.mjs';
@@ -1764,6 +1764,7 @@ async function submitPolicy(body,req,dryRun) {
   if(!Array.isArray(body.assignment.inputs)) throw new Error('invalid assignment inputs');
   requireSupportedAssignmentVersion(body.assignment);
   const consumer=admissionConsumer(typeof body.consumer==='string'?body.consumer:undefined,body.assignment.schema_version);
+  const action=admissionAction(body.action,body.assignment.schema_version);
   if(typeof body.assignment.brief!=='string'||!body.assignment.brief.trim()||typeof body.assignment.expected_output!=='string'||typeof body.assignment.execution_scope!=='string')throw new Error('invalid assignment: needs schema_version 1, brief, inputs, expected_output and execution_scope');
   const identity=renderAssignment(body.assignment),routing=routingPolicy(body.routing,identity),owner=str(body.owner_token,'owner_token',128);
   const old=store.pullQueue.row(identity.request_id),oldOptions=old?JSON.parse(old.options):null;
@@ -1778,7 +1779,7 @@ async function submitPolicy(body,req,dryRun) {
   if(!old) { const refused=unprovenSource({request_id:identity.request_id,payload:identity,meta},priority);if(refused)throw new Error(refused); }
   const approvals=body.destination_revisions??{};
   if(!approvals||typeof approvals!=='object'||Array.isArray(approvals)||Object.keys(approvals).some(worker=>!routing.allowed_workers.includes(worker)))throw new Error('invalid destination_revisions');
-  const options={delivery,environmentId:oldOptions?.environmentId??'',execution,review:body.review===true,priority,meta,...(old?(oldOptions?.consumer?{consumer:oldOptions.consumer}:{}):{consumer})};
+  const options={delivery,environmentId:oldOptions?.environmentId??'',execution,review:body.review===true,priority,meta,...(old?(oldOptions?.consumer?{consumer:oldOptions.consumer}:{}):{consumer}),...(old?(oldOptions?.action?{action:oldOptions.action}:{}):(action?{action}:{}))};
   if(oldOptions&&Object.hasOwn(oldOptions,'relationships')) options.relationships=oldOptions.relationships;
   if(old)return store.pullQueue.submit(JSON.parse(old.payload),identity,options,routing,approvals,owner,{dryRun});
   let payload=identity,preflight=null;
@@ -2734,6 +2735,7 @@ const adminServer=http.createServer(async(req,res)=>{
     if(url.pathname==='/submit'&&body.after!==undefined) {
       // A held job is replayed later, so a missing consumer is refused now, not when the predecessor ends.
       admissionConsumer(typeof body.consumer==='string'?body.consumer:undefined,body.assignment?.schema_version);
+      admissionAction(body.action,body.assignment?.schema_version);
       // A predecessor still open: the submit is held and answered here. One that ended: body is rewritten and submitted below.
       const reply=submitAfter(store,body);
       if(reply) return json(res,200,reply);
@@ -2792,6 +2794,7 @@ const adminServer=http.createServer(async(req,res)=>{
       const privateOwnerProse=quietRoute&&subagentGrant!==null&&req.headers['x-owner-capability']===owner;
       requireSupportedAssignmentVersion(body.assignment);
       const consumer=admissionConsumer(typeof body.consumer==='string'?body.consumer:undefined,body.assignment.schema_version);
+      const action=admissionAction(body.action,body.assignment.schema_version);
       let payload=renderAssignment(body.assignment);
       if(!payload||!payload.brief||!Array.isArray(payload.inputs)||typeof payload.expected_output!=='string'||typeof payload.execution_scope!=='string') {
         const wrong=payload?[!payload.brief&&'brief',!Array.isArray(payload.inputs)&&'inputs (an array)',typeof payload.expected_output!=='string'&&'expected_output (a string)',typeof payload.execution_scope!=='string'&&'execution_scope (a string)'].filter(Boolean):[];
@@ -3055,7 +3058,7 @@ const adminServer=http.createServer(async(req,res)=>{
       mutationMayHaveCommitted=true;
       let result;
       try {
-            result=store.submit(payload,delivery,environmentId,owner,body.review===true,preflight,body.background===true?'background':'normal',meta,(()=>{const r=renderAssignment(submitted);return payload.brief!==r.brief||JSON.stringify(payload.scope_paths)!==JSON.stringify(r.scope_paths);})()?submitted:payload,body.max_queued??null,commitTarget,explicitExecution,workers.defaultExecution,requiredCapabilities,defaultValidity?.valid_until??null,commandKey,supersedes,destinationRevision,null,generation??null,body.relationship_id??null,revises,follows,body.caller_waiting,subagentOptions,true,undefined,w2Horizon,consumer,resolveRequesterRoute({headers:req.headers,body,secret:readOwnerSecret(store.ownerSecretFile)}),returnRequest);
+            result=store.submit(payload,delivery,environmentId,owner,body.review===true,preflight,body.background===true?'background':'normal',meta,(()=>{const r=renderAssignment(submitted);return payload.brief!==r.brief||JSON.stringify(payload.scope_paths)!==JSON.stringify(r.scope_paths);})()?submitted:payload,body.max_queued??null,commitTarget,explicitExecution,workers.defaultExecution,requiredCapabilities,defaultValidity?.valid_until??null,commandKey,supersedes,destinationRevision,null,generation??null,body.relationship_id??null,revises,follows,body.caller_waiting,subagentOptions,true,undefined,w2Horizon,consumer,action,resolveRequesterRoute({headers:req.headers,body,secret:readOwnerSecret(store.ownerSecretFile)}),returnRequest);
       } catch(error) {
         if(heldToAllowance&&!store.hasAssignment(payload.request_id)) store.db.prepare('DELETE FROM requester_allowance_events WHERE request_id=?').run(payload.request_id);
         if(!store.hasAssignment(payload.request_id)) for(const spec of attachPrepared??[]) { try { if(toolRegistry.getTool(spec.name)?.handler.attached_request===payload.request_id) toolRegistry.remove(spec.name); } catch {} }
@@ -3661,8 +3664,8 @@ const adminServer=http.createServer(async(req,res)=>{
       return json(res,503,{code:e.code,error:e.message,request_certainty:mutationMayHaveCommitted?'unconfirmed':'declined'});
     }
     if(e.code===ASSIGNMENT_VERSION_REFUSAL&&e.refusal)return json(res,400,{...e.refusal,request_certainty:'declined'});
-    if(e.code===CONSUMER_REQUIRED||e.code==='invalid_consumer')return json(res,400,{code:e.code,error:e.message,fix:e.fix??[],request_certainty:'declined'});
     if(['confirmation_required','confirmation_stale','confirmation_declined'].includes(e.code)&&e.confirmation!==undefined)return json(res,409,{code:e.code,error:e.message,confirmation:e.confirmation,request_certainty:'declined'});
+    if(e.code===CONSUMER_REQUIRED||e.code==='invalid_consumer'||e.code===ACTION_REQUIRED||e.code==='invalid_action'||e.code==='action_changed')return json(res,400,{code:e.code,error:e.message,fix:e.fix??[],request_certainty:'declined'});
     if(e.code==='unknown_request')return json(res,404,{code:'unknown_request',error:e.message,request_certainty:'not_sent'});
     if(e.code==='owner_unattributable')return json(res,400,{code:'owner_unattributable',error:e.message,request_certainty:'not_sent'});
     if(e.code==='subagent_offer_unresolved')return json(res,409,{code:e.code,error:e.message,unresolved_request_id:e.unresolved_request_id,remedies:e.remedies,request_certainty:'declined'});

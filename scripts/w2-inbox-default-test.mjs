@@ -14,7 +14,8 @@ import * as journal from '../src/w2-return-journal.mjs';
 import { continuingPage } from '../src/continuing-events.mjs';
 import { reasonsFromError } from '../src/work-order.mjs';
 
-const RETURN_TAIL = [null, null];
+// consumer, action, requester route: the admission arguments between the W2 horizon and the return request.
+const RETURN_TAIL = [null, null, null];
 
 const DAY = 86_400_000;
 const dir = fs.mkdtempSync(path.join(process.env.TMPDIR ?? path.join(os.homedir(), '.tmp'), 'w2-inbox-default-'));

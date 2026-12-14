@@ -73,6 +73,7 @@ const submitProperties = {
   task: { type: 'string', description: 'Task text; maps to assignment.brief. Omit when assignment contains brief, objective or stop_rule.' },
   priority_class: { type: 'string', enum: ['normal', 'background'], description: 'Queue priority (default normal).' },
   consumer: { type: 'string', maxLength: 300, description: 'Who takes the result in: session:claude:ID, session:codex:ID, t3:THREAD, steward or owner-digest. Left out, it is the agent session from CLAUDE_CODE_SESSION_ID or CODEX_THREAD_ID, or for continuing work the subagent handle. A job with no consumer is refused.' },
+  action: { type: 'string', minLength: 1, maxLength: 280, description: 'What the consumer will do with the result, one line (for example: merge into v3-all if tests pass, or read and answer the owner\'s question). Required on job format version 2; a job that says nothing about it is refused.' },
   requirements: { type: 'array', items: { type: 'string' }, description: 'Required supported backend or adapter capability names.' },
   repo: { type: 'string', description: 'GitHub owner/repo, with an empty assignment.inputs. Scope defaults to the whole repository and a build defaults to host execution, so its tests run.' },
   base: { type: 'string', description: 'Where the work starts: a commit SHA, a branch, or #N for a pull request head. Omit for the default branch.' },
@@ -504,6 +505,7 @@ async function submit(rawArgs, extraFlags = [], {forecast = false} = {}) {
   if (args.execution) flags.push('--execution', args.execution);
   if (args.priority_class === 'background') flags.push('--background');
   if (rawArgs.consumer !== undefined) flags.push('--consumer', String(rawArgs.consumer));
+  if (rawArgs.action !== undefined) flags.push('--action', String(rawArgs.action));
   if (args.requirements?.length) flags.push('--require-capability', args.requirements.join(','));
   for (const [key, flag] of [['dry_run', '--dry-run'], ['queue_anyway', '--queue-anyway'], ['refuse_defer', '--refuse-defer']]) if (!forecast && args[key]) flags.push(flag);
   const run = await runCli(['submit', '--stdin', ...flags], { input: JSON.stringify(assignment) });
@@ -919,7 +921,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential, capt
           }
         }
         const delivery=returnRoute(rawArgs.return_to);
-        const payload={assignment:a,subagent_id:handle,delivery,consumer:workConsumer(args,handle),owner_token:token,command_key:a.request_id,
+        const payload={assignment:a,subagent_id:handle,delivery,consumer:workConsumer(args,handle),...(args.action!==undefined?{action:args.action}:{}),owner_token:token,command_key:a.request_id,
           ...(args.worker?{worker:args.worker}:{}),...(args.execution?{execution:args.execution}:{}),
           ...(args.priority_class==='background'?{background:true}:{}),
           ...(args.requirements?{required_capabilities:args.requirements}:{}),

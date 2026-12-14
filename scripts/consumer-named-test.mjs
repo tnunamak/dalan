@@ -10,6 +10,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { Store } from '../src/store.mjs';
+import { ACTION_MAX_CHARS, ACTION_REQUIRED } from '../src/consumer.mjs';
 
 const repo = path.resolve(new URL('..', import.meta.url).pathname);
 const tmp = fs.mkdtempSync(path.join(process.env.TMPDIR ?? os.tmpdir(), 'dalan-consumer-'));
@@ -122,6 +123,10 @@ test('every internal submit path names a consumer', () => {
   has('src/try.mjs', /'--consumer', 'owner-digest', '--file'/, 'dalan try');
   has('src/try-hosted.mjs', /'--consumer', 'owner-digest', '--file'/, 'the hosted trial');
   has('src/server.mjs', /admissionConsumer\(/, 'the bridge decides the consumer of every /submit');
+  has('bin/dot-worker.mjs', /\.\.\.\(action\?\{action\}:\{\}\)/, 'the CLI submit body carries the action');
+  has('src/mcp-stdio.mjs', /flags\.push\('--action'/, 'dalan_submit, dalan_forecast and dalan_correct pass an action to the CLI');
+  has('src/mcp-stdio.mjs', /action:args\.action/, 'continuing work offers and follow-ups pass the action');
+  has('src/server.mjs', /admissionAction\(/, 'the bridge decides the action of every /submit');
   has('src/pull-queue.mjs', /options\.consumer/, 'policy work admitted from the queue');
   // A silent --deliver none must not remain in anything a person copies from.
   const silent = [];
@@ -164,7 +169,7 @@ test('a job stores its consumer; no consumer means unnamed-legacy; get shows bot
 test('existing jobs migrate to unnamed-legacy and are neither decided nor moved', () => {
   const { store, submit, finish, file } = makeStore('store-migrate');
   const id = submit('req_mig_000000001', 'steward'); finish(id);
-  const before = dump(store, 'assignments').replace(/,?"consumer":"[^"]*"/g, '');
+  const before = dump(store, 'assignments').replace(/"(?:consumer|action)":(?:"[^"]*"|null),?/g, '').replace(/,(?=[}\]])/g, '');
   const decisionsBefore = dump(store, 'decisions');
   store.db.exec('DROP TABLE consumption_receipts; ALTER TABLE assignments DROP COLUMN consumer;');
   store.db.close();
@@ -172,7 +177,7 @@ test('existing jobs migrate to unnamed-legacy and are neither decided nor moved'
   const row = reopened.db.prepare('SELECT consumer,status FROM assignments WHERE request_id=?').get(id);
   assert.deepEqual({ ...row }, { consumer: 'unnamed-legacy', status: 'finished' });
   assert.equal(dump(reopened, 'decisions'), decisionsBefore, 'the migration decides nothing');
-  assert.equal(dump(reopened, 'assignments').replace(/,?"consumer":"[^"]*"/g, ''), before, 'the migration moves nothing');
+  assert.equal(dump(reopened, 'assignments').replace(/"(?:consumer|action)":(?:"[^"]*"|null),?/g, '').replace(/,(?=[}\]])/g, ''), before, 'the migration moves nothing');
   assert.equal(reopened.receiveResult(id, ['unnamed-legacy'], 'get'), null, 'a legacy job has no named consumer to receive it');
   assert.ok(reopened.db.prepare("SELECT 1 FROM sqlite_master WHERE name='consumption_receipts'").get());
 });
@@ -312,7 +317,7 @@ test('the bridge refuses a current-version submit with no consumer and keeps old
     assert.equal(await count(), 0);
 
     const named = job(undefined, 2);
-    const ok = await bridge.call('/submit', 'POST', submitBody(named, { consumer: 'session:claude:s1' }));
+    const ok = await bridge.call('/submit', 'POST', submitBody(named, { consumer: 'session:claude:s1', action: 'read and answer the owner\'s question' }));
     assert.equal(ok.status, 200, JSON.stringify(ok.body));
     const legacy = job(undefined, 1);
     const old = await bridge.call('/submit', 'POST', submitBody(legacy));
@@ -454,4 +459,70 @@ test('status counts finished results with no receipt, per consumer kind, with th
   const now = Date.parse('2026-12-14T00:00:00.000Z') + 120_000;
   const got = store.unreceiptedResults(now);
   assert.deepEqual(got, { session: { count: 2, oldest_age_seconds: 120 }, t3: { count: 1, oldest_age_seconds: 60 }, steward: { count: 1, oldest_age_seconds: 60 }, 'unnamed-legacy': { count: 1, oldest_age_seconds: 60 } });
+});
+
+test('the bridge refuses a version 2 job with no action, stores a given one, and keeps version 1 without one', async () => {
+  const bridge = await bridgeUp('http-action');
+  try {
+    const count = async () => { const s = bridge.db(); try { return s.db.prepare('SELECT count(*) n FROM assignments').get().n; } finally { s.db.close(); } };
+    const named = { consumer: 'owner-digest' };
+    const none = await bridge.call('/submit', 'POST', submitBody(job(undefined, 2), named));
+    assert.equal(none.status, 400, JSON.stringify(none.body));
+    assert.equal(none.body.code, ACTION_REQUIRED);
+    assert.match(none.body.fix.join(' '), /--action TEXT/);
+    assert.equal(none.body.request_certainty, 'declined');
+    assert.equal(await count(), 0, 'a refusal stores nothing');
+    const held = await bridge.call('/submit', 'POST', submitBody(job(undefined, 2), { ...named, after: { prior_id: 'req_unknown_prior', prior_token: 'x' } }));
+    assert.equal(held.body.code, ACTION_REQUIRED, 'a held chain job is refused now');
+    for (const bad of ['', '   ', 'x'.repeat(ACTION_MAX_CHARS + 1), 'merge\u0007it', 'two\nlines', 7]) {
+      const refused = await bridge.call('/submit', 'POST', submitBody(job(undefined, 2), { ...named, action: bad }));
+      assert.equal(refused.status, 400, JSON.stringify(bad));
+      assert.equal(refused.body.code, 'invalid_action', JSON.stringify(bad));
+    }
+    assert.equal(await count(), 0);
+
+    const withAction = job(undefined, 2);
+    const ok = await bridge.call('/submit', 'POST', submitBody(withAction, { ...named, action: `  ${'y'.repeat(ACTION_MAX_CHARS)}  ` }));
+    assert.equal(ok.status, 200, JSON.stringify(ok.body));
+    const v1 = job(undefined, 1);
+    assert.equal((await bridge.call('/submit', 'POST', submitBody(v1, named))).status, 200);
+    const stored = bridge.db();
+    try {
+      assert.equal(stored.get(withAction.request_id).action, 'y'.repeat(ACTION_MAX_CHARS), 'stored trimmed, 280 characters is allowed');
+      assert.equal(stored.get(v1.request_id).action, null, 'version 1 stores no action');
+      assert.equal(stored.get(v1.request_id).consumer, 'owner-digest');
+    } finally { stored.db.close(); }
+
+    // An exact retry returns the original receipt; a changed action under the same request ID is changed intent.
+    const again = await bridge.call('/submit', 'POST', submitBody(withAction, { ...named, action: 'y'.repeat(ACTION_MAX_CHARS) }));
+    assert.equal(again.status, 200, JSON.stringify(again.body));
+    assert.equal(again.body.duplicate, true);
+    assert.equal(again.body.request_id, withAction.request_id);
+    const changed = await bridge.call('/submit', 'POST', submitBody(withAction, { ...named, action: 'something else' }));
+    assert.equal(changed.status, 400, JSON.stringify(changed.body));
+    assert.equal(changed.body.code, 'action_changed');
+    assert.equal(await count(), 2);
+    const got = await bridge.call(`/get?id=${withAction.request_id}&peek=1`, 'GET', undefined, { 'x-owner-capability': 'owner-x' });
+    assert.equal(got.body.action, 'y'.repeat(ACTION_MAX_CHARS), JSON.stringify(got.body).slice(0, 300));
+    assert.equal(got.body.consumer, 'owner-digest');
+  } finally { await bridge.stop(); }
+});
+
+test('the CLI sends --action, and refuses a version 2 job with none before anything is sent', async () => {
+  const home = fresh('cli-action'), b = await standIn(home);
+  try {
+    const sent = await run(submitArgs('--consumer', 'owner-digest', '--action', 'answer the owner\'s question', '--json'), home);
+    assert.equal(sent.code, 0, sent.stderr);
+    assert.equal(b.seen.at(-1).sent.action, 'answer the owner\'s question');
+    const v1 = await run(submitArgs('--consumer', 'owner-digest', '--json'), home);
+    assert.equal(v1.code, 0, v1.stderr);
+    assert.equal('action' in b.seen.at(-1).sent, false, 'version 1 sends none');
+    const file = path.join(home, 'v2.json'); fs.writeFileSync(file, JSON.stringify(job(undefined, 2)));
+    const before = b.seen.length;
+    const refused = await run(['submit', '--file', file, '--worker', 'local', '--execution', 'none', '--consumer', 'owner-digest'], home);
+    assert.notEqual(refused.code, 0);
+    assert.match(refused.stderr, /action_required/);
+    assert.match(refused.stderr, /--action TEXT/);
+    assert.equal(b.seen.length, before, 'nothing was sent');
+  } finally { await b.close(); }
 });

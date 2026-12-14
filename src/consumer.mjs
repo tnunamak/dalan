@@ -46,3 +46,26 @@ export function admissionConsumer(sent, version) {
   throw consumerRequiredError();
 }
 
+
+// What the named consumer will do with the result, in plain text (v3 line 264: admit a concrete requested task with a consumer
+// and action). The length is a default chosen where v3 is silent: one or two sentences, never a brief.
+export const ACTION_MAX_CHARS = 280;
+export const ACTION_REQUIRED = 'action_required';
+export const ACTION_FIX = 'say what the consumer will do with the result: pass --action TEXT, or `action` in the tool call';
+export const actionRequiredError = () => Object.assign(
+  new Error(`${ACTION_REQUIRED}: this job says nothing about what will be done with its result`),
+  { code: ACTION_REQUIRED, fix: [ACTION_FIX] });
+
+// The action a request on the wire stores (trimmed text, or null for contract version 1 when none is sent), or a refusal.
+export function admissionAction(sent, version) {
+  if (sent !== undefined && sent !== null) {
+    const text = typeof sent === 'string' ? sent.trim() : '';
+    // eslint-disable-next-line no-control-regex
+    if (!text || [...text].length > ACTION_MAX_CHARS || /[\u0000-\u001f\u007f-\u009f]/.test(text)) {
+      throw Object.assign(new Error(`invalid action: send 1 to ${ACTION_MAX_CHARS} characters of plain text with no control characters`), { code: 'invalid_action', fix: [ACTION_FIX] });
+    }
+    return text;
+  }
+  if (!(version >= CONSUMER_CONTRACT_VERSION)) return null;
+  throw actionRequiredError();
+}

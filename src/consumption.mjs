@@ -13,6 +13,9 @@ export function migrateConsumption(db) {
       !db.prepare("SELECT 1 FROM pragma_table_info('assignments') WHERE name='consumer'").get()) {
     db.exec(`ALTER TABLE assignments ADD COLUMN consumer TEXT NOT NULL DEFAULT '${UNNAMED_LEGACY}'`); added = true;
   }
+  // What the consumer will do with the result; null for a job admitted without one (contract version 1, or before actions).
+  if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='assignments'").get() &&
+      !db.prepare("SELECT 1 FROM pragma_table_info('assignments') WHERE name='action'").get()) db.exec('ALTER TABLE assignments ADD COLUMN action TEXT');
   db.exec(`CREATE TABLE IF NOT EXISTS consumption_receipts(
     request_id TEXT NOT NULL REFERENCES assignments(request_id), consumer TEXT NOT NULL, at TEXT NOT NULL,
     result_digest TEXT NOT NULL, path TEXT NOT NULL, PRIMARY KEY(request_id, consumer)) WITHOUT ROWID`);
