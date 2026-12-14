@@ -3,7 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { runRouteSetup } from '../src/route-setup.mjs';
+import { cancelRouteSetup, runRouteSetup } from '../src/route-setup.mjs';
+import { OWNER } from '../src/gozar-routes.mjs';
 
 for (const mode of ['advanced', 'action-error', 'referenced']) {
   test('setup keeps its own outcome when intake disposal is '+mode, async t => {
@@ -51,5 +52,52 @@ for (const mode of ['advanced', 'action-error', 'referenced']) {
     assert.ok(bytes.every(value=>value===0));
     assert.equal(output.some(line=>/cleanup is unconfirmed/.test(line)),mode!=='referenced');
     assert.equal(output.some(line=>/private backend diagnostic|synthetic-intake-handle|synthetic-only-input/.test(line)),false);
+  });
+}
+
+for (const mode of ['declined', 'confirmed', 'unknown-resource', 'wrong-operation']) {
+  test('cancel setup retains the exact local reference unless cleanup is proven: '+mode, async t => {
+    const dir=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-setup-cancel-'));
+    t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+    const home=path.join(dir,'route-home'), env={XDG_CONFIG_HOME:dir};
+    const refs=path.join(dir,'dalan','route-setup');
+    fs.mkdirSync(refs,{recursive:true,mode:0o700});
+    const target={home,owner:OWNER,providerId:'fixture-provider',operationId:'fixture-cancel-exact'};
+    const other={...target,providerId:'other-provider',operationId:'fixture-other-operation'};
+    const exactPath=path.join(refs,'a'.repeat(64)+'.json');
+    const otherPath=path.join(refs,'b'.repeat(64)+'.json');
+    fs.writeFileSync(exactPath,JSON.stringify(target),{mode:0o600});
+    fs.writeFileSync(otherPath,JSON.stringify(other),{mode:0o600});
+    const seen=[], output=[];
+    const gozar={
+      async cancelSetupOperation(ref) {
+        seen.push(ref);
+        return {
+          operationId:mode==='wrong-operation' ? other.operationId : target.operationId,
+          scope:{providerId:target.providerId},
+          state:'cancelled', nextAction:null,
+          evidence:{known:true,value:{summary:'Fixture evidence'}},
+          resources:[
+            {label:'Fixture retained',ownership:'foreign',presence:{known:true,value:true},removal:'retained'},
+            mode==='unknown-resource'
+              ? {label:'Fixture unknown',ownership:'owned',presence:{known:false},removal:'confirmed'}
+              : {label:'Fixture removed',ownership:'owned',presence:{known:true,value:false},removal:'confirmed'},
+          ],
+        };
+      },
+    };
+    const run=cancelRouteSetup({gozar,home,operationId:target.operationId,env,
+      ask:async()=>mode==='declined'?'no':'yes',say:line=>output.push(line)});
+    if (mode==='wrong-operation') await assert.rejects(run,/does not match the retained operation/);
+    else assert.equal(await run,mode==='confirmed');
+    assert.deepEqual(seen,mode==='declined'?[]:[target]);
+    assert.equal(fs.existsSync(exactPath),mode!=='confirmed');
+    if(mode!=='confirmed') assert.equal(fs.readFileSync(exactPath,'utf8'),JSON.stringify(target));
+    assert.equal(fs.readFileSync(otherPath,'utf8'),JSON.stringify(other));
+    const summary=output.at(-1);
+    if(mode==='declined') assert.match(summary,/No cancellation was requested/);
+    if(mode==='confirmed') assert.match(summary,/Cleanup confirmed.+reference was removed.+retained were not removed/);
+    if(mode==='unknown-resource') assert.match(summary,/unconfirmed.+reference was kept.+fixture-cancel-exact/);
+    assert.equal(output.some(line=>line.includes(other.operationId)),false);
   });
 }
