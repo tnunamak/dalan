@@ -2,6 +2,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { readFileSync } from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
+import { syncBuiltinESMExports } from 'node:module';
 import { runInNewContext } from 'node:vm';
 import * as connect from '../src/connect-cli.mjs';
 const { connectCommand } = connect;
@@ -71,4 +74,93 @@ test('notification failure reports the committed connection without retrying or 
     return true;
   });
   assert.equal(calls, 1);
+});
+
+
+test('pairing preview classifies only the requested live worker and never writes or contacts a client', async t => {
+  const now = Date.now();
+  const window = { worker: 'local', expires_at: new Date(now + 90_000).toISOString() };
+  const pairing = {
+    code: 'ABCD-EFGH', worker: 'local', expires_in_seconds: 30, native: true,
+    redirect_uri: 'http://127.0.0.1:19000/fixture-callback', resource: 'fixture-private-resource',
+    client_id: 'fixture-private-client', interaction_fingerprint: 'fixture-private-fingerprint',
+  };
+  const active = { worker: 'local', connection_id: 'fixture-private-connection', revoked_at: null };
+  const revoked = { ...active, connection_id: 'fixture-private-retired', revoked_at: new Date(now - 30_000).toISOString() };
+  const pending = { window, pending: [pairing] };
+  const list = { window, connections: [] };
+  const routes = ['/connect/pending', '/connect/list'];
+  const onlyPending = routes.slice(0, 1);
+  const preview = async (pendingReply, listReply, { json = true, extra = [] } = {}) => {
+    const calls = [];
+    const request = async (route, method, body) => {
+      calls.push({ route, method, body });
+      if (method !== 'GET' || body !== null) assert.fail('pairing preview attempted a write');
+      if (route === '/connect/pending') return pendingReply;
+      if (route !== '/connect/list') assert.fail('pairing preview used an unrelated route');
+      if (listReply instanceof Error) throw listReply;
+      return listReply;
+    };
+    const args = ['approve', 'ABCD-EFGH', '--worker', 'local', '--preview', ...extra];
+    const option = flag => args.includes(flag) ? args[args.indexOf(flag) + 1] : null;
+    const out = await connectCommand([...args], { request, operator: () => 'fixture-private-operator', option, json });
+    assert.doesNotMatch(JSON.stringify(out), /ABCD-EFGH|fixture-private|fixture-callback|127\.0\.0\.1|queued-fixture-body/);
+    assert.ok(calls.every(call => call.method === 'GET' && call.body === null));
+    return { out, calls: calls.map(c => c.route) };
+  };
+
+  let clientRequests = 0;
+  const forbidden = () => {
+    clientRequests++;
+    throw new Error('pairing preview attempted a client request');
+  };
+  t.mock.method(http, 'request', forbidden);
+  t.mock.method(https, 'request', forbidden);
+  t.mock.method(globalThis, 'fetch', forbidden);
+  syncBuiltinESMExports();
+  try {
+    const cases = [
+      ['first_link', pending, { ...list, connections: [{ ...active, worker: 'other' }] }, routes],
+      ['replacement', pending, { ...list, connections: [{ ...active, brief: 'queued-fixture-body' }, revoked] }, routes],
+      ['relink', pending, { ...list, connections: [revoked] }, routes],
+      ['superseded', { window, pending: [{ ...pairing, superseded: true, superseded_by: 'fixture-private-code' }] }, list, onlyPending],
+      ['no_match_or_expired', { window, pending: [{ ...pairing, expires_in_seconds: 0 }] }, list, onlyPending],
+      ['no_match_or_expired', { window, pending: [{ ...pairing, worker: 'other' }] }, list, onlyPending],
+      ['no_match_or_expired', { window: { ...window, worker: 'other' }, pending: [pairing] }, list, onlyPending],
+      ['no_match_or_expired', { window, pending: [] }, list, onlyPending],
+      ['unknown', { window, pending: [pairing, pairing] }, list, onlyPending],
+      ['unknown', pending, { ...list, window: { ...window, expires_at: new Date(now + 91_000).toISOString() } }, routes],
+      ['unknown', pending, { ...list, connections: [{ ...active, revoked_at: undefined }] }, routes],
+      ['unknown', pending, { ...list, connections: [active, { ...active, connection_id: 'fixture-private-duplicate' }] }, routes],
+      ['unknown', pending, new Error('fixture-private-socket'), routes],
+    ];
+    for (const [status, pendingReply, listReply, expectedRoutes] of cases) {
+      const { out, calls } = await preview(pendingReply, listReply);
+      assert.deepEqual(Object.keys(out.result).sort(), ['message', 'read_only', 'status']);
+      assert.equal(out.result.status, status);
+      assert.equal(out.result.read_only, true);
+      assert.match(out.result.message, /Nothing was approved\. This preview does not verify client identity\./);
+      assert.deepEqual(calls, expectedRoutes, status);
+    }
+
+    const { out, calls } = await preview(pending, { ...list, connections: [active] },
+      { json: false, extra: ['--replace', '--confirm-redirect', pairing.redirect_uri] });
+    assert.deepEqual(calls, routes);
+    assert.equal(out.plain, true);
+    assert.match(out.result, /Replacement:.*already queued briefs.*Nothing was approved/);
+    assert.equal(clientRequests, 0);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+});
+
+test('preview-only flag cannot start or complete a pairing', async () => {
+  for (const subcommand of ['start', 'complete', 'stop', 'revoke', 'list']) {
+    await assert.rejects(connectCommand([subcommand, '--preview'], {
+      request: async () => assert.fail('a non-approve command performed an operation in preview mode'),
+      operator: () => assert.fail('a non-approve preview requested owner credentials'),
+      option: () => null, json: false,
+    }), /--preview is only valid for connect approve/);
+  }
 });
