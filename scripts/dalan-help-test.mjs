@@ -180,7 +180,7 @@ test('submit help states every default and shows the first-job sequence', () => 
   assert.match(text, /--worker NAME .*default: /);
   assert.match(text, /^Examples\b.*:$/m);
   const examples = text.slice(text.indexOf('Examples'));
-  const order = ['dalan submit --worker local --execution none --deliver none --file first-job.json --json', 'dalan wait REQUEST_ID', 'dalan get REQUEST_ID\n', 'dalan decide REQUEST_ID accepted'];
+  const order = ['dalan submit --worker local --execution none --consumer owner-digest --file first-job.json --json', 'dalan wait REQUEST_ID', 'dalan get REQUEST_ID\n', 'dalan decide REQUEST_ID accepted'];
   let at = 0;
   for (const line of order) { const i = examples.indexOf(line, at); assert.ok(i >= at, line); at = i + line.length; }
   assert.match(examples, /REQUEST_ID/);
