@@ -13,6 +13,13 @@ export const UNSUPPORTED_FS_MAGIC = Object.freeze(new Map([
   [0x65735546, 'fuse'],
 ]));
 
+// Known local, durable filesystems (linux/magic.h and statfs(2)). A magic not listed here, tmpfs and overlayfs included, is not proved local:
+// it is observed as unknown, and unknown is never supported.
+export const LOCAL_FS_MAGIC = Object.freeze(new Map([
+  [0xef53, 'ext'], [0x58465342, 'xfs'], [0x9123683e, 'btrfs'], [0x2fc12fc1, 'zfs'],
+  [0xf2f52010, 'f2fs'], [0xca451a4e, 'bcachefs'], [0x3153464a, 'jfs'], [0x52654973, 'reiserfs'],
+]));
+
 const SYNC_ENTRIES = [
   ['.dropbox', 'Dropbox'], ['.dropbox.cache', 'Dropbox'], ['.stfolder', 'Syncthing'],
 ];
@@ -65,7 +72,8 @@ function observeType(dir, platform, statfs) {
   if (platform !== 'linux') return { fstype: 'unknown' };
   const type = stat ? Number(stat.type) >>> 0 : NaN;
   if (!Number.isFinite(type)) return { fstype: 'unknown' };
-  return { fstype: UNSUPPORTED_FS_MAGIC.get(type) ?? 'local', magic: type };
+  if (UNSUPPORTED_FS_MAGIC.has(type)) return { fstype: UNSUPPORTED_FS_MAGIC.get(type), magic: type };
+  return { fstype: LOCAL_FS_MAGIC.has(type) ? 'local' : 'unknown', magic: type };
 }
 
 export function observeHomeStorage(dir, { platform = process.platform, statfs = fs.statfsSync, exists = lstatExists } = {}) {
