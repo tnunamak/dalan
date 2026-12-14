@@ -248,6 +248,29 @@ test('W2 recovery never serves bytes if the recorded deadline disagrees with the
     'the W2 check does not erase or reduce separate legacy retention');
 });
 
+
+test('W2 inbox metadata never promises availability past verification cutoff',t=>{
+  const f=setup(t), lifetime={kind:'owner-report',seconds:60,minimum_seconds:2678400};
+  f.tx(()=>{f.insertJob();f.bind(lifetime);f.insertArtifact();f.record();});
+  const cutoff=now+60_000, before=cutoff-1;
+  const project=(at,after)=>{
+    let reads=0;
+    const result=journal.readW2Return(f.db,job,{at,reader:()=>{reads++;return Buffer.from(body);},now:()=>{
+      assert.equal(reads,1,'the second clock sample must follow exact byte verification');
+      return after;
+    }});
+    assert.equal(reads,at>=cutoff?0:1);
+    assert.equal(result.state,'terminal');
+    assert.equal(result.receipt_id,receipt);
+    return result.artifact;
+  };
+  assert.deepEqual(project(before,before),{state:'ready',...artifact,expires_at:new Date(cutoff).toISOString()});
+  assert.deepEqual(project(before,cutoff),{state:'expired'});
+  assert.deepEqual(project(before,cutoff+1),{state:'expired'});
+  assert.deepEqual(project(before,before-1),{state:'unavailable'});
+  assert.deepEqual(project(before,NaN),{state:'unavailable'});
+  assert.deepEqual(project(cutoff,cutoff+1),{state:'expired'});
+});
 test('W2 admission is proven only by the original committed owner command receipt',async t=>{
   const {parseW2SubmitConsent}=await import('../src/w2-submit-consent.mjs');
   const f=setup(t,{originalCommand:false});
@@ -505,6 +528,41 @@ test('native ordinary Store keeps one return through rollback, owner re-open and
   assert.deepEqual(store.readW2Inbox(requestId,owner),ready);
   assert.deepEqual(store.continuingEvents(requestId,owner,{after:0,limit:30}).w2_return,ready);
   assert.equal(count(),before,'new recovery must not arm any delivery');
+  // Move only the fixture clock while reading the exact disposable artifact.
+  // This exercises both shipped projections, not just the journal with an injected reader.
+  const {serveW2InboxProjection}=await import('../src/w2-owner-inbox.mjs');
+  const projectedInbox=()=>{
+    let answer;
+    assert.equal(serveW2InboxProjection({store,requestId,owner,operation:{path:'/owner/v1/job'},
+      parameters:new URLSearchParams({id:requestId,projection:'w2-inbox'}),res:{setHeader(){}},
+      json:(_response,status,body)=>{assert.equal(status,200);answer=body;}}),true);
+    return answer.w2_return;
+  };
+  const readEvents=()=>store.continuingEvents(requestId,owner,{after:0,limit:30}).w2_return;
+  const artifactPath=store.db.prepare('SELECT path FROM artifacts WHERE id=?').get(ready.artifact.artifact_id).path;
+  const artifactStat=fs.statSync(artifactPath), originalRead=fs.default.readSync;
+  const atCutoff=now+30*DAY_MS;
+  for(const readProjection of [projectedInbox,readEvents]) {
+    clock=atCutoff-1;
+    assert.deepEqual(readProjection().artifact,ready.artifact);
+    let crossed=false;
+    fs.default.readSync=(fd,...args)=>{
+      const n=originalRead(fd,...args);
+      const stat=fs.fstatSync(fd);
+      if(n>0&&stat.ino===artifactStat.ino&&stat.dev===artifactStat.dev) {
+        crossed=true;
+        clock=atCutoff;
+      }
+      return n;
+    };
+    try {
+      const observed=readProjection();
+      assert.ok(crossed,'the real protected file read crossed the fixture clock');
+      assert.deepEqual(observed.artifact,{state:'expired'},'the projected descriptor cannot outlive verification');
+      assert.equal(observed.receipt_id,resultReceipt.receipt_id,'terminal metadata remains recoverable');
+    } finally { fs.default.readSync=originalRead; }
+  }
+  assert.equal(count(),before,'expiry still may not arm any delivery');
   clock=now+30*DAY_MS-1;
   assert.equal(store.readW2Inbox(requestId,owner).artifact.state,'ready');
 
