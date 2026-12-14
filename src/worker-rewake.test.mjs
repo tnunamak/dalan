@@ -250,3 +250,26 @@ test('status names the gate holding a not-woken job',t=>{
   assert.equal(pickup.eligible_not_woken,1,JSON.stringify(pickup));
   assert.deepEqual(pickup.eligible_not_woken_reasons,{prior_wake_not_delivered:1});
 });
+
+test('a never-sent wake for a job that left the queue does not hold re-wakes shut',t=>{
+  const f=fixture(t),gone='fixture_left_queue_job',waiting='fixture_still_queued_job';
+  const initial=f.list()[0], sent=f.store.startAttempt(initial.id,null);
+  assert(sent);
+  f.store.finishAttempt(initial.id,sent.attempt_id,'delivered');
+  // Another job's wake is never sent, and that job is claimed from list_pending.
+  f.advance(1);f.submit(gone);
+  const orphan=f.list(gone)[0];
+  assert.equal(orphan.state,'pending');
+  assert(f.store.claim(gone,'fixture-claimant',subject,6,null,'dot','fixture-acq-gone',60000,null,connection).claim_id);
+  f.advance(100_000);
+  f.observe(1);
+  assert.equal(f.tick(),1,'the free lane gets a re-wake');
+  assert.equal(f.list().at(-1).wake_kind,'rewake');
+  const retired=f.store.db.prepare('SELECT state,attempts,last_error FROM notifications WHERE id=?').get(orphan.id);
+  assert.deepEqual({...retired},{state:'suppressed',attempts:0,last_error:'job left the queue before this wake was sent'});
+  // A queued job's own unsent wake is its wake evidence and stays.
+  f.advance(1);f.submit(waiting);
+  const kept=f.list(waiting)[0];
+  f.advance(100_000);f.tick();
+  assert.equal(f.store.db.prepare('SELECT state FROM notifications WHERE id=?').get(kept.id).state,'pending');
+});
