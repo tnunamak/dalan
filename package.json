@@ -33,6 +33,7 @@
     "scripts/verify-worker-check-pin.mjs",
     "scripts/verify-worker-instruction-canary.mjs",
     "scripts/worker-adoption-report.mjs",
+    "scripts/a2a-live-config-check.mjs",
     "scripts/live-trial/common.mjs",
     "docs/",
     "CONTRIBUTING.md",

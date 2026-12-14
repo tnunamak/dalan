@@ -1,0 +1,38 @@
+// Offline check of the outbound A2A route before a restart. It runs the bridge's own startup parsers (worker profile
+// loader, loadA2aOwnerConfig, createA2aOwnerWorker) against the files the service will read, then checks the pieces a
+// parser cannot: the approved destination names the same endpoint, and the pinned connection is active. It makes no
+// network request, writes nothing, and never prints the token.
+// usage: node scripts/a2a-live-config-check.mjs --home HOME --config /abs/a2a-worker.json --env-file /abs/a2a.env
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import {DatabaseSync} from 'node:sqlite';
+import {defaultPath} from '../src/paths.mjs';
+import {loadWorkers,destinationDisclosure} from '../src/workers.mjs';
+import {loadA2aOwnerConfig,createA2aOwnerWorker} from '../src/a2a-owner-worker.mjs';
+
+const args=process.argv.slice(2),opt=name=>{const i=args.indexOf(name);return i<0?null:args[i+1];};
+const home=opt('--home'),file=opt('--config'),envFile=opt('--env-file');
+if(!home||!file||!envFile||args.length!==6){console.error('usage: a2a-live-config-check.mjs --home HOME --config ABSOLUTE_FILE --env-file ABSOLUTE_FILE');process.exit(2);}
+const fail=message=>{console.error('FAIL '+message);process.exit(1);};
+try{
+  const info=fs.statSync(envFile);
+  if(!info.isFile()||(info.mode&0o777)!==0o600)fail('token env file must be a regular mode-0600 file');
+  const token=fs.readFileSync(envFile,'utf8').match(/^DALAN_A2A_WORKER_TOKEN=(.+)$/m)?.[1]?.trim();
+  const configDir=defaultPath(home,'.config/dot-bridge');
+  const workers=loadWorkers(path.join(configDir,'workers.json'),{builtin:true});
+  const config=loadA2aOwnerConfig({file,token,workers});
+  const connection=new DatabaseSync(path.join(configDir,'as.sqlite'),{readOnly:true});
+  let row;
+  try{row=connection.prepare('SELECT connection_id,scopes FROM connections WHERE worker=? AND revoked_at IS NULL').get(config.worker);}finally{connection.close();}
+  assert.ok(row,`no active connection for worker ${config.worker}; run dalan connect for it first`);
+  assert.equal(row.connection_id,config.connection_id,'the config names a connection that is not the active one');
+  assert.ok(row.scopes.split(/\s+/).includes('dalan.work'),'the connection lacks dalan.work');
+  const disclosure=destinationDisclosure({...workers,builtinConnectionIds:()=>[config.connection_id]},config.worker,'worker',{});
+  assert.ok(disclosure,'the worker has no destination declaration');
+  assert.equal(disclosure.declaration.provider,new URL(config.endpoint).href,'destination provider must be the exact endpoint');
+  const noIO=()=>{throw Error('the check makes no request');};
+  const route=createA2aOwnerWorker({config,connectionLive:()=>false,authenticatedFetch:noIO});
+  assert.equal(typeof route,'function');
+  console.log(`PASS bridge parsers accept the A2A route: worker=${config.worker} endpoint=${config.endpoint} connection=${config.connection_id} destination_revision_base=${disclosure.revision} (no request made, token not shown)`);
+}catch(error){fail(error.code?`${error.code}: ${error.message}`:error.message);}

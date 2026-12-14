@@ -8,7 +8,7 @@ import { createWorkerListenBoundary, isWorkerListen, writeWorkerListen } from '.
 import { writeOwnerCloudEventsPage, ownerCloudEventsMediaType } from './owner-feed-cloud-events.mjs';
 import { ACCOUNT as builtinAccount } from './as.mjs';
 import { createWorkerInstructionRelease, releaseMetadataKey, builtinReleaseTargets, compatibleReleaseReply } from './worker-release-instructions.mjs';
-import { createA2aOwnerWorker } from './a2a-owner-worker.mjs';
+import { createA2aOwnerWorker, loadA2aOwnerConfig } from './a2a-owner-worker.mjs';
 import { createA2aRequester } from './a2a-requester.mjs';
 import { adminRequest } from './admin-http-client.mjs';
 import { describePullOffer, maxBatchPull, ownerBoundPullWorker } from './pull-pacing.mjs';
@@ -557,13 +557,9 @@ store.afterCommitFailed=error=>{ try { log({kind:'after_commit_failed',reason:St
 const a2aRouteFile=readEnv('DALAN_A2A_WORKER_CONFIG');
 let a2aOwnerWorker=null;
 if(a2aRouteFile){
-  if(!as||!path.isAbsolute(a2aRouteFile))throw Error('A2A worker needs an absolute private config path and built-in authorization');
-  const info=fs.lstatSync(a2aRouteFile);
-  if(!info.isFile()||(info.mode&0o777)!==0o600||info.size>1048576||(process.getuid&&info.uid!==process.getuid()))
-    throw Error('A2A worker config must be a local owned mode-0600 regular file');
-  const config=JSON.parse(fs.readFileSync(a2aRouteFile,'utf8'));
+  if(!as)throw Error('A2A worker needs an absolute private config path and built-in authorization');
   const token=readEnv('DALAN_A2A_WORKER_TOKEN');
-  if(!token||!workers.workers.has(config.worker))throw Error('A2A worker configuration or authentication is missing');
+  const config=loadA2aOwnerConfig({file:a2aRouteFile,token,workers});
   registerSecret(token);
   a2aOwnerWorker=createA2aOwnerWorker({store,config,
     connectionLive:(id,worker)=>as.store.liveConnectionIds(worker).includes(id),
