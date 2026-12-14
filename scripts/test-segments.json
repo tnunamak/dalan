@@ -201,8 +201,6 @@
   "node scripts/pr-preflight-commit-test.mjs",
   "node scripts/pr-preflight-e2e.mjs",
   "node scripts/check-metadata-test.mjs",
-  "node scripts/ecosystem-checks-test.mjs",
-  "node scripts/checks-enable-test.mjs",
   "node --test src/nr-bf72bd92.test.mjs",
   "node scripts/check-test-paths-test.mjs",
   "node scripts/check-readiness-e2e.mjs",
@@ -587,5 +585,7 @@
   "node --test scripts/service-candidate-config.test.mjs",
   "node scripts/resume-destination-test.mjs",
   "node --test scripts/w4-r5-settlement-drain.test.mjs",
-  "node --test scripts/w4-r5-clock-watchdog.test.mjs"
+  "node --test scripts/w4-r5-clock-watchdog.test.mjs",
+  "node scripts/ecosystem-checks-test.mjs",
+  "node scripts/checks-enable-test.mjs"
 ]

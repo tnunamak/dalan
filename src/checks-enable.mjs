@@ -63,7 +63,7 @@ function detectFrom({ repo, dir }) {
 // What enable would write. Pure of writes: validates the entry with the same normalizer the bridge uses at run time.
 export function planEnable({ repo, dir, checkId = 'default', argv, setup, inputs }, detect = detectFrom) {
   if (!validRepo(repo)) throw refuse('invalid_repo', 'expected OWNER/REPO');
-  if (!checkIdOk(checkId)) throw refuse('invalid_check', 'a check ID is letters, digits, dot, dash or underscore, up to 64 characters');
+  if (!checkIdOk(checkId)) throw refuse('invalid_check', 'a check ID is letters, digits, period, dash or underscore, up to 64 characters');
   const detected = argv && !dir ? null : detect({ repo, dir });
   if (!argv && !detected) throw refuse('no_default_check', 'no known test setup found in the repository root; pass --argv JSON (and --setup JSON) to name the command');
   const base = argv ? null : detected;
