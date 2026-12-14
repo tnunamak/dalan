@@ -7,11 +7,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { spawnSync } from 'node:child_process';
-import { COMPANION_DIGEST_ALGORITHM, companionDigest, normalizeCompanion } from '../src/check-companions.mjs';
+import { COMPANION_DIGEST_ALGORITHM, COMPANION_ISSUER, companionDigest, normalizeCompanion, planDigest, prepareCompanionFile } from '../src/check-companions.mjs';
+import { runHostBudget } from '../src/host-budget.mjs';
 import { normalizeOwnerCheck } from '../src/projects.mjs';
 
 const home = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'check-companions-test-'));
-process.on('exit', () => fs.rmSync(home, { recursive: true, force: true }));
+process.on('exit', () => { spawnSync('chmod', ['-R', 'u+w', home]); fs.rmSync(home, { recursive: true, force: true }); });
 const env = { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' };
 const git = (repo, ...args) => { const r = spawnSync('git', ['-C', repo, ...args], { encoding: 'utf8', env }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
 const budgets = { cpu_ms: 120000, wall_ms: 180000, memory_bytes: 1024 ** 3, processes: 128, disk_write_bytes: 256 * 1024 ** 2, output_bytes: 65536 };
@@ -24,9 +25,10 @@ const makeRepo = (name, text) => {
   git(repo, 'init', '-q'); fs.writeFileSync(path.join(repo, DECL), text); git(repo, 'add', '.'); git(repo, 'commit', '-qm', 'base');
   return { repo, base: git(repo, 'rev-parse', 'HEAD') };
 };
+const store = path.join(home, 'companion-store');
 const prepare = async (repo, base, ownerSpec) => {
   const { Workspace } = await import('../src/workspace.mjs');
-  return Workspace.prototype.prepareEnvironment.call({}, repo, base, ownerSpec, { argv: ['/usr/bin/true'] }, { budgets });
+  return Workspace.prototype.prepareEnvironment.call({}, repo, base, ownerSpec, { argv: ['/usr/bin/true'] }, { budgets, companionCacheDir: store });
 };
 const approved = bytes => ({ repo: 'tnunamak/pdpp', path: DECL, digest: companionDigest(Buffer.from(bytes)) });
 
@@ -52,8 +54,9 @@ test('a companion entry is exactly one object with a known shape, and only an ow
 test('a base whose declaration matches the approved digest is accepted, and the receipt names it', async () => {
   const text = 'PDPP_SUITE_COMMIT=3fe23437\n';
   const { repo, base } = makeRepo('accepted', text);
-  const result = await prepare(repo, base, { companion: approved(text) });
-  assert.deepEqual(result.companion, { repo: 'tnunamak/pdpp', path: DECL, digest: companionDigest(Buffer.from(text)), algorithm: 'sha256-blob-bytes', base_sha: base });
+  const owner = { companion: approved(text), argv: ['/usr/bin/true'] };
+  const result = await prepare(repo, base, owner);
+  assert.deepEqual(result.companion, { plan_digest: planDigest(owner), base_sha: base, path: DECL, digest: companionDigest(Buffer.from(text)), issuer: COMPANION_ISSUER, repo: 'tnunamak/pdpp', algorithm: 'sha256-blob-bytes' });
 });
 
 test('a check without a companion behaves as before', async () => {
@@ -88,4 +91,68 @@ test('line-ending changes and the git object digest do not satisfy the approval'
   await assert.rejects(prepare(repo, base, { companion: approved(lf) }), error => error.code === 'companion_digest_mismatch');
   const objectDigest = git(repo, 'rev-parse', `${base}:${DECL}`);
   await assert.rejects(prepare(repo, base, { companion: { ...approved(lf), digest: objectDigest.padEnd(64, '0') } }), error => error.code === 'companion_digest_mismatch');
+});
+
+test('the receipt names a different plan when the approved plan changes', () => {
+  const a = { companion: approved('x\n'), argv: ['a'] };
+  assert.equal(planDigest(a), planDigest({ argv: ['a'], companion: approved('x\n') }));
+  assert.notEqual(planDigest(a), planDigest({ ...a, argv: ['b'] }));
+  assert.notEqual(planDigest(a), planDigest({ ...a, companion: approved('y\n') }));
+});
+
+test('a check whose approved plan names no companion gets none, even when the repository holds a declaration', async () => {
+  const { repo, base } = makeRepo('unnamed', 'PDPP_SUITE_COMMIT=3fe23437\n');
+  const result = await prepare(repo, base, { argv: ['/usr/bin/true'] });
+  assert.equal('companion' in result, false);
+  assert.equal('companionMount' in result, false);
+});
+
+test('prepareCompanionFile freezes exactly the verified bytes read-only and replaces a tampered copy', () => {
+  const bytes = Buffer.from('PDPP_SUITE_COMMIT=3fe23437\n'), digest = companionDigest(bytes), cacheDir = path.join(home, 'freeze');
+  const mount = prepareCompanionFile({ bytes, digest, name: DECL, cacheDir });
+  assert.equal(mount.sandboxPath, '/companions/suite.env');
+  assert.deepEqual(fs.readFileSync(mount.hostPath), bytes);
+  assert.equal(fs.statSync(mount.hostPath).mode & 0o222, 0);
+  assert.throws(() => prepareCompanionFile({ bytes: Buffer.from('other'), digest, name: DECL, cacheDir }), /companion_digest_mismatch/);
+  fs.chmodSync(path.dirname(mount.hostPath), 0o700); fs.chmodSync(mount.hostPath, 0o600); fs.writeFileSync(mount.hostPath, 'tampered'); fs.chmodSync(path.dirname(mount.hostPath), 0o500);
+  const again = prepareCompanionFile({ bytes, digest, name: DECL, cacheDir });
+  assert.deepEqual(fs.readFileSync(again.hostPath), bytes);
+});
+
+const linux = process.platform === 'linux';
+const sandbox = !(linux && spawnSync('/usr/bin/bwrap', ['--version']).status === 0) && 'Linux with bubblewrap required';
+test('a check reads the verified bytes at DALAN_COMPANION_PATH and cannot write to them', { skip: sandbox }, async () => {
+  const text = 'PDPP_SUITE_COMMIT=3fe23437\n';
+  const { repo, base } = makeRepo('mounted', text);
+  fs.writeFileSync(path.join(repo, DECL), 'edited in the working tree\n');
+  const prepared = await prepare(repo, base, { companion: approved(text) });
+  const project = path.join(home, 'project'); fs.mkdirSync(project);
+  const script = 'import os,hashlib\np=os.environ["DALAN_COMPANION_PATH"]\nprint(p)\nprint(hashlib.sha256(open(p,"rb").read()).hexdigest())\ntry:\n open(p,"ab").write(b"x"); print("WROTE")\nexcept OSError: print("READONLY")\ntry:\n os.remove(p); print("REMOVED")\nexcept OSError: print("KEPT")\nfor line in open("/proc/self/mountinfo"):\n f=line.split()\n if f[4]==p: print("MOUNT-RO" if "ro" in f[5].split(",") else "MOUNT-RW")';
+  const run = await runHostBudget({ dir: project, budgets, enabled: true, companionMount: prepared.companionMount, phases: [{ name: 'check', argv: ['/usr/bin/python3', '-c', script] }] });
+  assert.equal(run.error, null, run.bytes?.toString());
+  assert.equal(run.bytes.toString(), `/companions/suite.env\n${companionDigest(Buffer.from(text))}\nREADONLY\nKEPT\nMOUNT-RO\n`);
+  assert.deepEqual(fs.readFileSync(prepared.companionMount.hostPath), Buffer.from(text));
+  // A check without a companion has no such variable.
+  const none = await runHostBudget({ dir: project, budgets, enabled: true, phases: [{ name: 'check', argv: ['/usr/bin/python3', '-c', 'import os; print("DALAN_COMPANION_PATH" in os.environ)'] }] });
+  assert.equal(none.bytes.toString(), 'False\n');
+});
+
+test('prepare-deps --companion freezes the same verified bytes, and refuses a changed base or an unapproved check', async () => {
+  const { prepareCompanionForCheck } = await import('../src/check-companions-prepare.mjs');
+  const text = 'PDPP_SUITE_COMMIT=3fe23437\n';
+  const { repo, base } = makeRepo('cli', text);
+  fs.writeFileSync(path.join(repo, DECL), 'PDPP_SUITE_COMMIT=a72a061e\n'); git(repo, 'commit', '-qam', 'changed');
+  const changed = git(repo, 'rev-parse', 'HEAD');
+  const file = path.join(home, 'checks.json');
+  fs.writeFileSync(file, JSON.stringify({ 'owner/repo': { checks: { default: { argv: ['/usr/bin/true'], companion: approved(text) }, plain: { argv: ['/usr/bin/true'] } } } }), { mode: 0o600 });
+  const saved = process.env.DALAN_CHECKS_FILE; process.env.DALAN_CHECKS_FILE = file;
+  try {
+    const cacheDir = path.join(home, 'cli-store');
+    const done = prepareCompanionForCheck({ repo: 'owner/repo', baseSha: base, dir: repo, cacheDir });
+    assert.deepEqual(fs.readFileSync(done.stored), Buffer.from(text));
+    assert.equal(done.companion.issuer, COMPANION_ISSUER);
+    assert.equal(done.companion.base_sha, base);
+    assert.throws(() => prepareCompanionForCheck({ repo: 'owner/repo', baseSha: changed, dir: repo, cacheDir }), /companion_digest_mismatch/);
+    assert.throws(() => prepareCompanionForCheck({ repo: 'owner/repo', checkId: 'plain', baseSha: base, dir: repo, cacheDir }), /companion_not_approved/);
+  } finally { if (saved === undefined) delete process.env.DALAN_CHECKS_FILE; else process.env.DALAN_CHECKS_FILE = saved; }
 });

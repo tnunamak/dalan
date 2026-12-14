@@ -1,4 +1,8 @@
 import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { defaultPath } from './paths.mjs';
 import { failure } from './prepared-node-modules.mjs';
 
 
@@ -33,5 +37,32 @@ export function verifyCompanionBinding({ approved, baseSha, readBlob }) {
   const actual = companionDigest(bytes);
   if (actual !== approved.digest)
     throw failure('companion_digest_mismatch', `${approved.path} at the base commit does not match the owner-approved digest; approve the new digest before this check can run; no setup or command ran`);
-  return { repo: approved.repo, path: approved.path, digest: actual, algorithm: COMPANION_DIGEST_ALGORITHM, base_sha: baseSha };
+  return { receipt: { repo: approved.repo, path: approved.path, digest: actual, algorithm: COMPANION_DIGEST_ALGORITHM, base_sha: baseSha }, bytes };
+}
+
+// The receipt names the approved plan (a digest of the owner's normalized check entry, so a changed command or companion is a different plan) and who vouches for it.
+export const COMPANION_ISSUER = 'owner_host_check';
+const canonical = value => Array.isArray(value) ? value.map(canonical) : value && typeof value === 'object'
+  ? Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])])) : value;
+export const planDigest = spec => createHash('sha256').update(JSON.stringify(canonical(spec))).digest('hex');
+export const companionReceipt = (receipt, spec) => ({ plan_digest: planDigest(spec), base_sha: receipt.base_sha, path: receipt.path, digest: receipt.digest, issuer: COMPANION_ISSUER, repo: receipt.repo, algorithm: receipt.algorithm });
+
+// The verified bytes, frozen where a check can mount them read-only: one owner-owned file in a directory named by its digest.
+// A file already there is used only if its bytes still hash to the name; anything else is replaced.
+export const companionStore = ({ cacheDir } = {}) => path.resolve(cacheDir ?? defaultPath(os.homedir(), '.dot-bridge/companions'));
+export function prepareCompanionFile({ bytes, digest, name, cacheDir }) {
+  if (companionDigest(bytes) !== digest) throw failure('companion_digest_mismatch', 'the bytes to freeze do not match the approved digest');
+  const base = path.basename(name).replace(/[^A-Za-z0-9._-]/g, '_') || 'companion';
+  const dir = path.join(companionStore({ cacheDir }), digest), file = path.join(dir, base);
+  const intact = () => { try { const st = fs.lstatSync(file); return st.isFile() && st.uid === process.getuid() && (st.mode & 0o222) === 0 && companionDigest(fs.readFileSync(file)) === digest; } catch { return false; } };
+  if (!intact()) {
+    fs.mkdirSync(path.dirname(dir), { recursive: true, mode: 0o700 });
+    fs.chmodSync(path.dirname(dir), 0o700);
+    if (fs.existsSync(dir)) { fs.chmodSync(dir, 0o700); fs.rmSync(dir, { recursive: true, force: true }); }
+    fs.mkdirSync(dir, { mode: 0o700 });
+    fs.writeFileSync(file, bytes, { mode: 0o400, flag: 'wx' });
+    fs.chmodSync(dir, 0o500);
+    if (!intact()) throw failure('dependencies_invalid', 'the frozen companion file failed validation');
+  }
+  return { hostPath: file, sandboxPath: `/companions/${base}` };
 }

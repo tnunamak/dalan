@@ -23,7 +23,7 @@ import { sweepStoreTombstones } from './prepared-store-prune.mjs';
 import { afterBridgePreparation, bridgePreparedRetentionOptions, rememberBridgePreparation } from './bridge-prepared-retention.mjs';
 import { resolvePreparedGoModules, prepareGoModulesInChild, goModulesUnsupported, preparedGoStore } from './prepared-go-modules.mjs';
 import { resolvePreparedPnpm, preparePnpmInChild, pnpmUnsupported, pnpmInputFiles } from './prepared-pnpm.mjs';
-import { verifyCompanionBinding } from './check-companions.mjs';
+import { verifyCompanionBinding, prepareCompanionFile, companionReceipt } from './check-companions.mjs';
 import { normalizeSetup, resolveToolchain, toolchainMissingError, preparePreparedEnv, preparedEnvStore } from './prepared-env.mjs';
 import { ownerReportArtifactBytes } from './owner-report-artifact.mjs';
 import { bindFinishMaterialization, materializeDelegatedCandidateInWorker, recheckDelegatedCandidate, removeDelegatedCandidate, sweepDelegatedCandidateOrphans } from './delegated-materialized-candidate.mjs';
@@ -1867,7 +1867,7 @@ export class Workspace {
         throw error;
       }
       assertCurrentAuthority();
-      const hosted=await this.runConfined(requestId,dir,spec.argv,{...spec,host_budget:jobBudget,maskPaths:masked.paths,sourceExemptions:masked.sourceExemptions,toolchain:environment.toolchain,preparedEnv:environment.preparedEnv},{checkRunId,repo:input.github_repo,checkId,expectedSpec:template,
+      const hosted=await this.runConfined(requestId,dir,spec.argv,{...spec,host_budget:jobBudget,maskPaths:masked.paths,sourceExemptions:masked.sourceExemptions,toolchain:environment.toolchain,preparedEnv:environment.preparedEnv,companionMount:environment.companionMount??null},{checkRunId,repo:input.github_repo,checkId,expectedSpec:template,
         onStarted:phase=>{
           if(phase==='check') try { this.store.recordCheckLaunchForDeadline(requestId,claimId,worker); }
           catch { /* A diagnostics update cannot stop an otherwise allowed check. */ }
@@ -2212,14 +2212,17 @@ export class Workspace {
   // A check's commands may live outside /usr (uv, cargo, a JDK): resolve them on the bridge and bind them read-only. When the owner's
   // check declares setup, the environment it builds from the base commit is prepared once per key and mounted at /cache.
   // A job that changed a setup input is refused: the environment would not match the files the check runs on.
-  async prepareEnvironment(dir,baseSha,ownerSpec,spec,{repo=null,budgets,maskPaths=[],cancelled}={}) {
+  async prepareEnvironment(dir,baseSha,ownerSpec,spec,options={}) {
+    const {repo=null,budgets,maskPaths=[],cancelled}=options;
     // The owner-approved companion is verified against the pinned base commit's bytes before any setup or toolchain lookup runs.
-    const companion=verifyCompanionBinding({approved:ownerSpec?.companion??null,baseSha,readBlob:name=>baseBlob(dir,baseSha,name)});
+    const verified=verifyCompanionBinding({approved:ownerSpec?.companion??null,baseSha,readBlob:name=>baseBlob(dir,baseSha,name)});
+    const companion=verified?companionReceipt(verified.receipt,ownerSpec):null;
+    const companionMount=verified?prepareCompanionFile({bytes:verified.bytes,digest:verified.receipt.digest,name:verified.receipt.path,cacheDir:options.companionCacheDir}):null;
     const setup=normalizeSetup(ownerSpec?.setup);
     const toolchain=resolveBaseToolchain(dir,baseSha,[...(setup?[setup.argv[0]]:[]),...(spec.install_argv?[spec.install_argv[0]]:[]),spec.argv[0]]);
     if(toolchain.missing.length) throw toolchainMissingError(toolchain.missing);
     const bound=toolchain.binds.length||toolchain.pathDirs.length?{binds:toolchain.binds,pathDirs:toolchain.pathDirs}:null;
-    if(!setup) return {state:'none',toolchain:bound,preparedEnv:null,...(companion?{companion}:{})};
+    if(!setup) return {state:'none',toolchain:bound,preparedEnv:null,...(companion?{companion,companionMount}:{})};
     for(const file of setup.inputs) {
       const compared=comparePinnedDependencyInput(dir,baseSha,file,{optional:true});
       if(compared==='unchanged') continue;
@@ -2234,7 +2237,7 @@ export class Workspace {
     };
     const prepared=await preparePreparedEnv({dir,setup,toolchain,repo,read:name=>baseBlob(dir,baseSha,name),budgets,exportBase,run:runHostBudget,cancelled,
       maskPaths:source=>maskPaths.filter(name=>{try{fs.lstatSync(path.join(source,name));return true;}catch{return false;}})});
-    return {state:prepared.state,toolchain:bound,preparedEnv:{treePath:prepared.treePath},...(companion?{companion}:{})};
+    return {state:prepared.state,toolchain:bound,preparedEnv:{treePath:prepared.treePath},...(companion?{companion,companionMount}:{})};
   }
   async runConfined(requestId,dir,command,spec,{cancelled,checkRunId,repo=null,checkId=null,expectedSpec=null,executionInputSha256=null,onStarted}={}) {
     // Policy is rechecked at the only launch boundary; repository metadata
@@ -2262,7 +2265,7 @@ export class Workspace {
       if(fresh.refusal||JSON.stringify(fresh.spec?.first_party_build)!==JSON.stringify(spec.first_party_build))
         throw new Error('first_party_build_authority_changed');
     }
-    return runHostBudget({dir,budgets,...(executionInputSha256?{executionInputSha256}:{}),...(checkRunId?{checkRunId,receiptDir:path.join(root,'host-receipts')}:{}),firstPartyBuild:spec.first_party_build,maskPaths:spec.maskPaths,sourceExemptions:spec.sourceExemptions,toolchain:spec.toolchain??null,preparedEnv:spec.preparedEnv??null,
+    return runHostBudget({dir,budgets,...(executionInputSha256?{executionInputSha256}:{}),...(checkRunId?{checkRunId,receiptDir:path.join(root,'host-receipts')}:{}),firstPartyBuild:spec.first_party_build,maskPaths:spec.maskPaths,sourceExemptions:spec.sourceExemptions,toolchain:spec.toolchain??null,preparedEnv:spec.preparedEnv??null,companionMount:spec.companionMount??null,
       onStarted,phases:[...(spec.install_argv?[{name:'install',argv:spec.install_argv}]:[]),{name:'check',argv:command}],
       cancelled:cancelled??(()=>this.store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(requestId)?.status!=='claimed')});
   }
@@ -2378,7 +2381,7 @@ export class Workspace {
           let hosted;
           try {
             hosted=await this.runConfined(requestId,materialized_path,spec.argv,{...spec,maskPaths:[],sourceExemptions:[],
-              toolchain:environment.toolchain,preparedEnv:environment.preparedEnv},{
+              toolchain:environment.toolchain,preparedEnv:environment.preparedEnv,companionMount:environment.companionMount??null},{
               repo:frozen.repo,checkId:check_id,expectedSpec:spec,checkRunId:'check_'+run_id,executionInputSha256:input,cancelled});
           } catch(error) {
             if(String(error?.message).startsWith(CREDENTIAL_ISOLATION_UNAVAILABLE+':')) return notRun(CREDENTIAL_ISOLATION_UNAVAILABLE);

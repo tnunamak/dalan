@@ -1688,11 +1688,21 @@ async function main() {
     case 'reconcile': { const id=args[0]; if(!id) throw new Error('reconcile requires id'); const adopt=args.includes('--adopt'); let ownerToken; if(adopt) ownerToken=writeReceipt(id,randomBytes(32).toString('hex'),'', '').token; result=await request('/reconcile','POST',{id,adopt,owner_token:ownerToken},{'x-operator-key':operator()}); break; }
     case 'verify-stops': { const id=args.find(a=>a!=='--json'); result=await request('/verify-stops','POST',id?{id}:{},{'x-operator-key':operator()}); break; }
     case 'prepare-deps': {
-      const usage='usage: dalan prepare-deps SOURCE_DIRECTORY [--go|--pnpm] [--json] [--replace-invalid] | dalan prepare-deps --prune [--keep N] [--json]';
+      const usage='usage: dalan prepare-deps SOURCE_DIRECTORY [--go|--pnpm] [--json] [--replace-invalid] | dalan prepare-deps --companion OWNER/REPO --base SHA [--check ID] [--dir CHECKOUT] [--json] | dalan prepare-deps --prune [--keep N] [--json]';
       if(args.includes('--prune')) {
         const at=args.indexOf('--keep'),keep=at<0?4:Number(args[at+1]);
         if(args.some((a,i)=>!['--prune','--json','--keep'].includes(a)&&!(at>=0&&i===at+1))||!Number.isInteger(keep)||keep<1) throw new Error(usage);
         result={...pruneNodeStore({keep}),go:pruneGoStore({keep}),env:prunePreparedEnvStore({keep})};
+        break;
+      }
+      if(args.includes('--companion')) {
+        // Freeze the owner-approved companion declaration from the same verified bytes a check mounts: the blob at BASE:PATH, checked against the owner's approved digest.
+        const cusage='usage: dalan prepare-deps --companion OWNER/REPO --base SHA [--check ID] [--dir CHECKOUT] [--json]';
+        const crepo=option('--companion'),cbase=option('--base'),cdir=option('--dir')??undefined,ccheck=option('--check')??'default';
+        const known=['--companion','--base','--check','--dir','--json'];
+        if(!crepo||crepo.startsWith('-')||!cbase||!/^[0-9a-f]{40}$/.test(cbase)||args.some((a,i)=>a.startsWith('-')&&!known.includes(a)&&!(i>0&&known.includes(args[i-1])))) throw new Error(cusage);
+        const {prepareCompanionForCheck}=await import('../src/check-companions-prepare.mjs');
+        result=prepareCompanionForCheck({repo:crepo,checkId:ccheck,baseSha:cbase,dir:cdir});
         break;
       }
       const positional=args.filter(a=>!['--json','--replace-invalid','--go','--pnpm'].includes(a));

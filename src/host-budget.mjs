@@ -125,7 +125,7 @@ export async function runHostBudget(options) {
   } catch(error) { if(spawned) error.hostInvoked=true;throw error; }
 }
 
-async function runHostBudgetAttempt({ dir, budgets, phases, firstPartyBuild, maskPaths = [], sourceExemptions = [], executionInputSha256 = null, checkRunId, receiptDir, setupCache = null, setupMaxBytes = null, preparedEnv = null, toolchain = null, cancelled = () => false, onStarted, onOutputStarted, enabled = readEnv('DALAN_HOST_CHECKS') === '1', now = () => performance.now() }, onSpawned) {
+async function runHostBudgetAttempt({ dir, budgets, phases, firstPartyBuild, maskPaths = [], sourceExemptions = [], executionInputSha256 = null, checkRunId, receiptDir, setupCache = null, setupMaxBytes = null, preparedEnv = null, companionMount = null, toolchain = null, cancelled = () => false, onStarted, onOutputStarted, enabled = readEnv('DALAN_HOST_CHECKS') === '1', now = () => performance.now() }, onSpawned) {
   if (!enabled) throw new Error('host_execution_disabled: set DALAN_HOST_CHECKS=1 to opt in');
   if (process.platform !== 'linux') throw new Error(`host budget backend unavailable on ${process.platform}`);
   budgets = parseHostBudget(budgets);
@@ -153,6 +153,7 @@ async function runHostBudgetAttempt({ dir, budgets, phases, firstPartyBuild, mas
   const goModules=setupCache!==null?null:resolvePreparedGoModules(workingDir);
   const tools=normalizeToolchain(toolchain);
   if(preparedEnv!==null&&(typeof preparedEnv?.treePath!=='string'||!path.isAbsolute(preparedEnv.treePath))) throw new Error('invalid prepared environment');
+  if(companionMount!==null&&(typeof companionMount?.hostPath!=='string'||!path.isAbsolute(companionMount.hostPath)||!/^\/companions\/[A-Za-z0-9._-]+$/.test(companionMount.sandboxPath))) throw new Error('invalid companion mount');
   const protectedPaths=['node_modules','package.json','package-lock.json','pnpm-lock.yaml','pnpm-workspace.yaml','go.mod','go.sum',...Object.keys(dependencies?.workspaces??{}).flatMap(name=>[`${name}/node_modules`,`${name}/package.json`]),...Object.keys(dependencies?.local_files??{})];
   const overlaps=(a,b)=>a===b||a.startsWith(b+'/')||b.startsWith(a+'/');
   const rebuild=firstPartyBuild===undefined ? null : normalizeFirstPartyBuild(firstPartyBuild);
@@ -184,7 +185,7 @@ async function runHostBudgetAttempt({ dir, budgets, phases, firstPartyBuild, mas
     ...(dependencies?[dependencies.treePath,...dependencies.workspaceTrees.map(tree=>tree.treePath)]:[]).map(tree=>['prepared dependency tree',tree]),
     ...(goModules?[['prepared Go module cache',goModules.treePath]]:[]),
     ...tools.binds.map(bind=>['toolchain',bind.host]),
-    ...(preparedEnv?[['prepared environment',preparedEnv.treePath]]:[]),
+    ...(preparedEnv?[['prepared environment',preparedEnv.treePath]]:[]),...(companionMount?[['companion file',companionMount.hostPath]]:[]),
     ...(setupCache!==null?[['setup cache',setupCache]]:[]),
     ...sourceExemptions.map(entry=>['source exemption',entry.hostPath])]);
   if(isolation) throw new Error(isolation);
@@ -195,10 +196,10 @@ async function runHostBudgetAttempt({ dir, budgets, phases, firstPartyBuild, mas
       fileURLToPath(new URL('./host-budget-storage.py',import.meta.url)),fileURLToPath(new URL('./host-budget-seccomp.py',import.meta.url)),
       ...(executionInputSha256?[fileURLToPath(new URL('./host-budget-content-digest.py',import.meta.url))]:[]),
       ...sourceExemptions.map(entry=>entry.hostPath),...(dependencies?[dependencies.treePath,...dependencies.workspaceTrees.map(tree=>tree.treePath)]:[]),...(goModules?[goModules.treePath]:[]),
-      ...tools.binds.map(bind=>bind.host),...(preparedEnv?[preparedEnv.treePath]:[])]);
+      ...tools.binds.map(bind=>bind.host),...(preparedEnv?[preparedEnv.treePath]:[]),...(companionMount?[companionMount.hostPath]:[])]);
   }
   const config = { dir: workingDir, budgets, phases, maskPaths, sourceExemptions, dependencies, goModules, toolchain: tools,
-    ...(setupCache!==null?{setupCache:fs.realpathSync(setupCache),setupMaxBytes}:{}),...(preparedEnv?{preparedEnv:{treePath:fs.realpathSync(preparedEnv.treePath)}}:{}), ...(rebuild?{firstPartyOutputPaths:rebuild.output_paths}:{}), node: process.execPath, ...(receipts?{receipts}:{}),
+    ...(setupCache!==null?{setupCache:fs.realpathSync(setupCache),setupMaxBytes}:{}),...(preparedEnv?{preparedEnv:{treePath:fs.realpathSync(preparedEnv.treePath)}}:{}),...(companionMount?{companion:{hostPath:fs.realpathSync(companionMount.hostPath),sandboxPath:companionMount.sandboxPath}}:{}), ...(rebuild?{firstPartyOutputPaths:rebuild.output_paths}:{}), node: process.execPath, ...(receipts?{receipts}:{}),
     ...(executionInputSha256?{executionInputSha256}:{}) };
   const serialized = JSON.stringify(config);
   if (Buffer.byteLength(serialized) > 65536) throw new Error('host budget configuration exceeds 64 KiB');
