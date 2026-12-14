@@ -116,6 +116,16 @@ const localRoundKey='dispatch_deadline_round_observations:v1';
 const localRoundLimit=64;
 const localRoundBasis='recorded_legacy_lapse';
 const roundDigestPattern=/^[0-9a-f]{64}$/u;
+function readLocalDepartureObservation(value,round) {
+  if(!value||round.count===0||value.worker!==round.worker||value.round_digest!==round.digest||
+    !canonicalRoundStamp(value.observed_at)||value.observed_at<round.observed_at||value.more!==round.more) return undefined;
+  const {pickup_closed,start_recorded,start_closed_without_work}=value.counts??{};
+  if(![pickup_closed,start_recorded,start_closed_without_work].every(n=>count(n)&&n<=round.count)||
+    pickup_closed+start_recorded+start_closed_without_work!==round.count) return undefined;
+  return {worker:round.worker,round_digest:round.digest,observed_at:value.observed_at,more:round.more,
+    counts:{pickup_closed,start_recorded,start_closed_without_work}};
+}
+function publicRoundReceipt({departure_observation,...receipt}) { return receipt; }
 function readLocalRoundObservations(raw) {
   if(raw===undefined) return [];
   if(typeof raw!=='string'||raw.length>32_768) return undefined;
@@ -131,8 +141,13 @@ function readLocalRoundObservations(raw) {
       return undefined;
     }
     seen.add(r.worker);
-    records.push({worker:r.worker,cutoff:r.cutoff,limit:r.limit,basis:r.basis,
-      observed_at:r.observed_at,count:r.count,more:r.more,digest:r.digest});
+    const round={worker:r.worker,cutoff:r.cutoff,limit:r.limit,basis:r.basis,
+      observed_at:r.observed_at,count:r.count,more:r.more,digest:r.digest};
+    if(r.departure_observation!==undefined) {
+      round.departure_observation=readLocalDepartureObservation(r.departure_observation,round);
+      if(round.departure_observation===undefined) return undefined;
+    }
+    records.push(round);
   }
   return records;
 }
@@ -203,6 +218,13 @@ export class DispatchDeadlines {
   #localRoundObservations() {
     return readLocalRoundObservations(this.db.prepare('SELECT value FROM bridge_state WHERE key=?').get(localRoundKey)?.value);
   }
+  #writeLocalRoundObservations(records) {
+    const serialized=JSON.stringify(records);
+    if(serialized.length>32_768) return false;
+    this.db.prepare('INSERT INTO bridge_state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
+      .run(localRoundKey,serialized);
+    return true;
+  }
   localRoundObservation(worker) {
     if(!this.observeSettlements) return {status:'disabled'};
     if(this.db.isTransaction) return {status:'unverified_transaction'};
@@ -210,10 +232,10 @@ export class DispatchDeadlines {
       const records=this.#localRoundObservations();
       if(records===undefined) return {status:'unverified_storage'};
       const receipt=records.find(row=>row.worker===worker);
-      return receipt?{status:'local_observation',qualification:'not_qualified',receipt}:{status:'not_observed'};
+      return receipt?{status:'local_observation',qualification:'not_qualified',receipt:publicRoundReceipt(receipt)}:{status:'not_observed'};
     } catch { return {status:'unverified_storage'}; }
   }
-  assessLocalRoundDepartures({worker,limit,cutoff,observedAt},snapshot) {
+  #matchLocalRound({worker,limit,cutoff,observedAt},snapshot) {
     if(!this.observeSettlements) return {status:'disabled'};
     if(!this.db.isTransaction) return {status:'unverified_transaction'};
     if(!hasId(worker)||worker.length>256) return {status:'unverified_scope'};
@@ -229,6 +251,9 @@ export class DispatchDeadlines {
       return {status:'unverified_snapshot'};
     }
     if(observedAt<receipt.observed_at) return {status:'unverified_clock'};
+    return {status:'local_round_match',records,receipt};
+  }
+  #localDepartureCounts(worker,observedAt,snapshot) {
     // Only primary-key reads in this Store transaction. A closed marker is bookkeeping, never effect/expiry authority.
     const pickup=this.db.prepare(`SELECT request_id,wake_id,opened_at,lapsed_at,closed_at,closed_reason
       FROM pickup_deadlines WHERE worker=? AND id=?`);
@@ -239,7 +264,46 @@ export class DispatchDeadlines {
       const row=item.kind==='pickup'?pickup.get(worker,item.pickup_id):start.get(worker,item.claim_id);
       counts[localDeparture(item,row,observedAt)]++;
     }
+    return counts;
+  }
+  assessLocalRoundDepartures(context,snapshot) {
+    const match=this.#matchLocalRound(context,snapshot);
+    if(match.status!=='local_round_match') return match;
+    const {receipt}=match;
+    const counts=this.#localDepartureCounts(context.worker,context.observedAt,snapshot);
     return {status:'local_departures',qualification:'not_qualified',receipt_digest:receipt.digest,more:receipt.more,counts};
+  }
+  localRoundDepartureObservation(worker,digest) {
+    if(!this.observeSettlements) return {status:'disabled'};
+    if(this.db.isTransaction) return {status:'unverified_transaction'};
+    if(typeof digest!=='string'||!roundDigestPattern.test(digest)) return {status:'unverified_snapshot'};
+    try {
+      const records=this.#localRoundObservations();
+      if(records===undefined) return {status:'unverified_storage'};
+      const round=records.find(row=>row.worker===worker);
+      if(!round) return {status:'not_observed'};
+      if(round.digest!==digest) return {status:'unverified_snapshot'};
+      return round.departure_observation
+        ?{status:'local_departure_observation',qualification:'not_qualified',receipt:round.departure_observation}
+        :{status:'not_observed'};
+    } catch { return {status:'unverified_storage'}; }
+  }
+  recordLocalRoundDepartures(context,snapshot) {
+    const match=this.#matchLocalRound(context,snapshot);
+    if(match.status!=='local_round_match') return match;
+    const {receipt:round,records}=match;
+    if(round.departure_observation) {
+      if(context.observedAt<round.departure_observation.observed_at) return {status:'unverified_clock'};
+      return {status:'local_departure_observation_replay',qualification:'not_qualified',receipt:round.departure_observation};
+    }
+    if(round.count===0) return {status:'local_departures_empty'};
+    const {pending,unknown,...counts}=this.#localDepartureCounts(context.worker,context.observedAt,snapshot);
+    if(pending||unknown) return {status:'local_departures_incomplete'};
+    // All rows in this recorded prefix have local bookkeeping outcomes; an unseen tail or effect stays unverified.
+    const receipt={worker:round.worker,round_digest:round.digest,observed_at:context.observedAt,more:round.more,counts};
+    round.departure_observation=receipt;
+    if(!this.#writeLocalRoundObservations(records)) return {status:'unverified_storage'};
+    return {status:'local_departure_observation_recorded',qualification:'not_qualified',receipt};
   }
   recordLocalRoundObservation(context,expected,configuredWorkers) {
     if(!this.observeSettlements) return {status:'disabled'};
@@ -257,15 +321,14 @@ export class DispatchDeadlines {
     if(original&&original.cutoff>current.cutoff) return {status:'stale_local_observation'};
     if(original&&original.cutoff===current.cutoff) {
       return original.digest===digest
-        ?{status:'local_observation_replay',qualification:'not_qualified',receipt:original}
+        ?{status:'local_observation_replay',qualification:'not_qualified',receipt:publicRoundReceipt(original)}
         :{status:'same_cutoff_local_round_changed'};
     }
     const receipt={worker:current.worker,cutoff:current.cutoff,limit:current.limit,basis:localRoundBasis,
       observed_at:context.observedAt,count:current.items.length,more:current.more,digest};
     const next=previous.filter(row=>configuredWorkers.has(row.worker)&&row.worker!==current.worker);
     next.push(receipt);
-    this.db.prepare('INSERT INTO bridge_state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
-      .run(localRoundKey,JSON.stringify(next));
+    if(!this.#writeLocalRoundObservations(next)) return {status:'unverified_storage'};
     return {status:'local_observation_recorded',qualification:'not_qualified',receipt};
   }
   #settlementRecord() {
