@@ -557,6 +557,10 @@
     "imports": [],
     "tokens": 0
   },
+  "src/w4-obligation-kinds.mjs": {
+    "imports": [],
+    "tokens": 1
+  },
   "src/webhooks.mjs": {
     "imports": [],
     "tokens": 0
