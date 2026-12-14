@@ -227,7 +227,11 @@ try {
     });
 
     await check('dot-worker status stays T3-free and an unknown id reports its missing owner receipt', () => {
-      const withoutCheckout = text => text.replaceAll(repo, '<checkout>');
+      // Status lists every registered delivery route (7b256371) and every requester route with its qualification (dc6f72e6) by name,
+      // including the T3 ones. Those listing lines are the deliberate place it may name T3; every other line must stay T3-free.
+      const withoutCheckout = text => text.replaceAll(repo, '<checkout>')
+        .replace(/^Route \S+: (qualified|compatibility) route, .*$/gm, '<route>')
+        .replace(/^[^\n]+: (un)?qualified\b.*$/gm, '<requester route>');
       assert.match(withoutCheckout(`T3 runtime; ${repo}`), /t3|thread/i, 'checkout masking still detects actual T3 text');
       const status = server.cli(['status']);
       assert.equal(status.code, 0, status.stderr);
