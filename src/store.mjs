@@ -1362,6 +1362,8 @@ export class Store {
       // An added table: an older binary opens it and ignores it.
       if(version<83) { migrateHeldFollowups(this.db); this.db.exec('PRAGMA user_version=83;'); }
       // Additive registry retention rules also apply to databases already at schema 82.
+      // Optional per-grant expiry: NULL keeps a grant open-ended, so existing grants never end.
+      if(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tool_grants'").get()&&!this.db.prepare("SELECT 1 FROM pragma_table_info('tool_grants') WHERE name='expires_at'").get()) this.db.exec('ALTER TABLE tool_grants ADD COLUMN expires_at TEXT');
       migrateLentSnapshotRetention(this.db);
       migrateW2ReturnJournal(this.db);
       migrateW2InboxPositions(this.db);

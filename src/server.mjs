@@ -2983,7 +2983,7 @@ const adminServer=http.createServer(async(req,res)=>{
         const action=url.pathname.slice(7);
         if(action==='add') return json(res,200,toolRegistry.registerOwner(body.spec));
         if(action==='remove') return json(res,200,toolRegistry.remove(body.name));
-        if(action==='grant') { toolRegistry.grant(body.name,body.worker,body.scope); return json(res,200,{name:body.name,worker:body.worker,granted:true}); }
+        if(action==='grant') { const granted=toolRegistry.grant(body.name,body.worker,body.scope,{for:body.for,expires_at:body.expires_at}); return json(res,200,{name:body.name,worker:body.worker,granted:true,expires_at:granted.expires_at}); }
         if(action==='revoke') { toolRegistry.revoke(body.name,body.worker); return json(res,200,{name:body.name,worker:body.worker,granted:false}); }
       } catch(error) { if(error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
     }
@@ -3072,15 +3072,15 @@ const adminServer=http.createServer(async(req,res)=>{
       const currentWorkers=loadEffectiveOwnerWorkers(workersFile);
       const grants=[
         ...store.db.prepare("SELECT c.*,a.relationship_id FROM claims c JOIN assignments a USING(request_id) WHERE c.state='active' AND a.status='claimed'").all().filter(row=>!store.leaseExpired(row)).map(row=>({request_id:row.request_id,worker:row.worker,relationship_id:row.relationship_id,expires_at:store.leaseExpiresAt(row),enforcer:'claim_lease'})),
-        ...store.db.prepare('SELECT g.tool,g.worker,g.granted_at,g.scope FROM tool_grants g JOIN registered_tools t ON t.name=g.tool WHERE t.enabled=1')
-          .all().map(({scope:rawScope,...row})=>{
+        ...store.db.prepare('SELECT g.tool,g.worker,g.granted_at,g.scope,g.expires_at AS grant_expires_at FROM tool_grants g JOIN registered_tools t ON t.name=g.tool WHERE t.enabled=1')
+          .all().map(({scope:rawScope,grant_expires_at,...row})=>{
             let scope=rawScope;
             if(rawScope!==null) {
               try {scope=JSON.parse(rawScope);}
               catch {scope=safeDiagnostic(rawScope,300);}
             }
             return {...row,worker:row.worker.startsWith('@')?row.worker.slice(1):row.worker,
-              scope,expires_at:scope?.expires_at??null,enforcer:'tool_registry'};
+              scope,expires_at:grant_expires_at??scope?.expires_at??null,age_seconds:Math.max(0,Math.floor((Date.now()-Date.parse(row.granted_at))/1000)),enforcer:'tool_registry'};
           }),
         ...store.db.prepare('SELECT d.request_id,d.revision,d.approved_at,a.relationship_id FROM destination_approvals d JOIN assignments a USING(request_id)').all().map(row=>({...row,enforcer:'destination_approval',expires_at:null})),
         ...store.activeSubscriptions().map(({id,principal,worker,expires_at})=>({id,principal,worker,expires_at,enforcer:'subscription'})),

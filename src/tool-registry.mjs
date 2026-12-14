@@ -42,6 +42,13 @@ const workerName = worker => typeof worker === 'string' ? worker : worker?.name;
 // Older dispatchers ignore scope on ordinary grants. The reserved key never matches an authenticated worker.
 const scopedGrantWorker = worker => '@' + worker;
 const publicGrantWorker = worker => worker.startsWith('@') ? worker.slice(1) : worker;
+// Owner grant durations for `dalan tool grant --for`: a positive count plus s, m, h, d or w (for example 2h, 7d).
+export function parseGrantDurationMs(value) {
+  const match = typeof value === 'string' ? /^(\d+)([smhdw])$/.exec(value.trim()) : null;
+  const ms = match ? Number(match[1]) * { s: 1_000, m: 60_000, h: 3_600_000, d: 86_400_000, w: 604_800_000 }[match[2]] : NaN;
+  if (!Number.isSafeInteger(ms) || ms <= 0) refuse('invalid_tool', 'grant duration must look like 30m, 2h, 7d or 2w');
+  return ms;
+}
 const grantScope = row => row.scope === null ? null : JSON.parse(row.scope);
 const configStrings = (value, out = []) => {
   if (typeof value === 'string') out.push(value);
@@ -73,12 +80,15 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
   const handlerFor = row => handlers[JSON.parse(row.handler).kind];
   const isOwnerDeclaration = row => JSON.parse(row.handler).kind === OWNER_READ_DECLARATION;
   const toolClass = row => isOwnerDeclaration(row) ? 'write' : handlerFor(row)?.effectClass ?? row.class;
-  const readGrant = (tool, worker) => db.prepare('SELECT worker,scope FROM tool_grants WHERE tool=? AND worker=?').get(tool, worker);
+  const readGrant = (tool, worker) => db.prepare('SELECT worker,scope,expires_at FROM tool_grants WHERE tool=? AND worker=?').get(tool, worker);
+  const grantExpired = grant => grant?.expires_at != null && !(Date.parse(grant.expires_at) > now());
   const currentGrant = (row, worker) => {
     if (typeof worker !== 'string' || !WORKER.test(worker)) return null;
-    const grant = db.prepare('SELECT worker,scope FROM tool_grants WHERE tool=? AND worker IN (?,?) ORDER BY worker LIMIT 1')
+    const grant = db.prepare('SELECT worker,scope,expires_at FROM tool_grants WHERE tool=? AND worker IN (?,?) ORDER BY worker LIMIT 1')
       .get(row.name, worker, scopedGrantWorker(worker));
-    if (!grant || grant.worker === worker) return grant;
+    // An expired owner grant counts exactly like an absent grant everywhere a grant is checked.
+    if (!grant || grantExpired(grant)) return null;
+    if (grant.worker === worker) return grant;
     // A handler that declares scopedWrite may hold an assignment-scoped grant for a write tool (an attached command tool).
     if (!handlerFor(row)?.authorizeGrant || (toolClass(row) !== 'read' && handlerFor(row).scopedWrite !== true)) return null;
     const scope = grantScope(grant);
@@ -98,7 +108,7 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
   }
   const callerHash = (row, worker) => sha256(canonical({
     name: row.name, description: row.description, input_schema: JSON.parse(row.input_schema), class: toolClass(row), handler: JSON.parse(row.handler),
-    caller: worker, grants: db.prepare('SELECT tool,scope FROM tool_grants WHERE worker IN (?,?) ORDER BY tool,worker')
+    caller: worker, grants: db.prepare('SELECT tool,scope,expires_at FROM tool_grants WHERE worker IN (?,?) ORDER BY tool,worker')
       .all(worker,scopedGrantWorker(worker)),
   }));
   // Owner views retain the registration/audit definition hash; only worker views pin caller grants.
@@ -214,7 +224,14 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
       record({ kind: enabled ? 'enable' : 'disable', tool: name, outcome: 'ok', schema_hash: row.schema_hash });
     });
   }
-  function grantChange(kind, name, worker, scope) {
+  function grantChange(kind, name, worker, scope, options = {}) {
+    // --for DURATION (or an explicit expires_at) bounds an owner grant; neither keeps it open-ended.
+    let expiresAt = null;
+    if (kind === 'grant' && options?.for !== undefined) expiresAt = iso(now() + parseGrantDurationMs(options.for));
+    else if (kind === 'grant' && options?.expires_at !== undefined) {
+      if (typeof options.expires_at !== 'string' || !(Date.parse(options.expires_at) > now())) refuse('invalid_tool', 'grant expires_at must be a future time');
+      expiresAt = iso(Date.parse(options.expires_at));
+    }
     const row = getTool(name);
     if (!row) refuse('unknown_tool', `tool "${String(name).slice(0, 64)}" is not registered`);
     if (typeof worker !== 'string' || !WORKER.test(worker)) refuse('invalid_tool', 'worker must be a worker name');
@@ -235,24 +252,32 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
       } else if (restricted) {
         const bound = impl.prepareGrant({ worker, scope });
         remove.run(name, worker);
-        db.prepare('INSERT INTO tool_grants(tool,worker,granted_at,scope) VALUES(?,?,?,?) ON CONFLICT(tool,worker) DO UPDATE SET scope=excluded.scope,granted_at=excluded.granted_at')
+        db.prepare('INSERT INTO tool_grants(tool,worker,granted_at,scope,expires_at) VALUES(?,?,?,?,NULL) ON CONFLICT(tool,worker) DO UPDATE SET scope=excluded.scope,granted_at=excluded.granted_at,expires_at=NULL')
           .run(name, reserved, iso(now()), JSON.stringify(bound));
       } else {
         if (readGrant(name, reserved)) refuse('invalid_tool', 'revoke the assignment grant before adding a worker-wide grant');
-        if (scope === undefined) db.prepare('INSERT OR IGNORE INTO tool_grants(tool,worker,granted_at) VALUES(?,?,?)').run(name,worker,iso(now()));
-        else db.prepare('INSERT INTO tool_grants(tool,worker,granted_at,scope) VALUES(?,?,?,?) ON CONFLICT(tool,worker) DO UPDATE SET scope=excluded.scope').run(name, worker, iso(now()), scope===null?null:JSON.stringify(scope));
+        if (scope === undefined && expiresAt === null) db.prepare('INSERT OR IGNORE INTO tool_grants(tool,worker,granted_at) VALUES(?,?,?)').run(name,worker,iso(now()));
+        else if (scope === undefined) db.prepare('INSERT INTO tool_grants(tool,worker,granted_at,expires_at) VALUES(?,?,?,?) ON CONFLICT(tool,worker) DO UPDATE SET granted_at=excluded.granted_at,expires_at=excluded.expires_at').run(name, worker, iso(now()), expiresAt);
+        else db.prepare('INSERT INTO tool_grants(tool,worker,granted_at,scope,expires_at) VALUES(?,?,?,?,?) ON CONFLICT(tool,worker) DO UPDATE SET scope=excluded.scope,expires_at=COALESCE(excluded.expires_at,tool_grants.expires_at)').run(name, worker, iso(now()), scope===null?null:JSON.stringify(scope), expiresAt);
       }
       bump();
       record({ kind, tool: name, worker, outcome: 'ok', schema_hash: row.schema_hash });
     });
+    const stored = kind === 'grant' ? readGrant(name, worker) ?? readGrant(name, scopedGrantWorker(worker)) : null;
+    return { name, worker, granted: kind === 'grant', expires_at: stored?.expires_at ?? null };
   }
-  const grant = (name, worker, scope) => grantChange('grant', name, worker, scope);
+  const grant = (name, worker, scope, options) => grantChange('grant', name, worker, scope, options);
   const revoke = (name, worker) => grantChange('revoke', name, worker);
 
   function list() {
     return db.prepare('SELECT * FROM registered_tools ORDER BY name').all().map(row => ({
       ...view(row), handler: JSON.parse(row.handler), enabled: row.enabled === 1, created_at: row.created_at,
       workers: db.prepare('SELECT worker FROM tool_grants WHERE tool=? ORDER BY worker').all(row.name).map(g => publicGrantWorker(g.worker)),
+      grants: db.prepare('SELECT worker,granted_at,expires_at FROM tool_grants WHERE tool=? ORDER BY worker').all(row.name).map(g => ({
+        worker: publicGrantWorker(g.worker), granted_at: g.granted_at, expires_at: g.expires_at,
+        age_seconds: Math.max(0, Math.floor((now() - Date.parse(g.granted_at)) / 1000)),
+        expired: grantExpired(g),
+      })),
       uncertain: db.prepare('SELECT count(*) n FROM tool_outbox WHERE tool=? AND sent_at IS NULL AND uncertain_at IS NOT NULL').get(row.name).n,
     }));
   }
@@ -345,7 +370,8 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
     const authorize = (current, previousHash) => {
       if (!current || JSON.parse(current.handler).kind === 't3_control') return unavailable('unknown_tool');
       const grant = authorizedGrant(current, name, args);
-      if (!grant) return unavailable('not_granted');
+      // Same refusal as an absent grant; only the owner-visible registry log names the expiry.
+      if (!grant) return unavailable(typeof name === 'string' && grantExpired(readGrant(current.name, name)) ? 'grant_expired' : 'not_granted');
       const { scope } = grant;
       if (current.enabled !== 1) return unavailable('disabled');
       const cls = toolClass(current);
@@ -550,8 +576,8 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
   }
   function t3Threads(tool, principal) {
     // The legacy local principal also resolves to a worker; it has no owner bypass.
-    const row=db.prepare("SELECT g.scope FROM tool_grants g JOIN registered_tools t ON t.name=g.tool WHERE g.tool=? AND g.worker=? AND t.enabled=1 AND json_extract(t.handler,'$.kind')='t3_control'").get(tool,principal.worker);
-    if(!row) refuse('tool_unavailable','tool unavailable');
+    const row=db.prepare("SELECT g.scope,g.expires_at FROM tool_grants g JOIN registered_tools t ON t.name=g.tool WHERE g.tool=? AND g.worker=? AND t.enabled=1 AND json_extract(t.handler,'$.kind')='t3_control'").get(tool,principal.worker);
+    if(!row||grantExpired(row)) refuse('tool_unavailable','tool unavailable');
     const scope=row.scope===null?null:JSON.parse(row.scope);
     if(scope!==null&&(!Array.isArray(scope.threads)||Object.keys(scope).join()!=='threads')) refuse('tool_unavailable','tool unavailable');
     const threads=new Set();
@@ -566,10 +592,11 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
     return threads;
   }
   function listGrants() {
-    return db.prepare('SELECT g.tool,g.worker,g.granted_at,g.scope FROM tool_grants g JOIN registered_tools t ON t.name=g.tool WHERE t.enabled=1')
+    return db.prepare('SELECT g.tool,g.worker,g.granted_at,g.scope,g.expires_at FROM tool_grants g JOIN registered_tools t ON t.name=g.tool WHERE t.enabled=1')
       .all().map(row => {
         const scope = grantScope(row);
-        return {...row,worker:publicGrantWorker(row.worker),scope,expires_at:scope?.expires_at??null};
+        return {...row,worker:publicGrantWorker(row.worker),scope,expires_at:row.expires_at??scope?.expires_at??null,
+          age_seconds:Math.max(0,Math.floor((now()-Date.parse(row.granted_at))/1000)),expired:grantExpired(row)};
       });
   }
   return { register, registerOwner, prepare, getTool: name => { const row = getTool(name); return row ? { ...row, handler: JSON.parse(row.handler) } : null; }, remove, grant, revoke, list, listGrants, listTools, hasWorkerTools, registryVersion, callTool, hasScopedReadGrant, setEnabled, lastChange, initializeT3Grants, initializeWorkerTools, t3Threads };
@@ -666,7 +693,8 @@ export function createT3PostHandler({ store, post, command, timeoutMs, now = Dat
   // its thread) is discarded, so it cannot sit in the queue forever or be revived by a later grant.
   const pruneUndeliverable = () => db.prepare(`DELETE FROM tool_outbox WHERE sent_at IS NULL AND (thread_id = '' OR NOT EXISTS (
     SELECT 1 FROM registered_tools t JOIN tool_grants g ON g.tool=t.name
-    WHERE t.name=tool_outbox.tool AND t.enabled=1 AND g.worker=tool_outbox.worker AND json_extract(t.handler,'$.thread_id')=tool_outbox.thread_id))`).run();
+    WHERE t.name=tool_outbox.tool AND t.enabled=1 AND g.worker=tool_outbox.worker AND (g.expires_at IS NULL OR g.expires_at > ?)
+      AND json_extract(t.handler,'$.thread_id')=tool_outbox.thread_id))`).run(iso(now()));
   // Timer path: retry held messages whose rate window has passed. Returns the number of messages sent.
   async function flushDue() {
     pruneUndeliverable();
@@ -675,7 +703,7 @@ export function createT3PostHandler({ store, post, command, timeoutMs, now = Dat
     for (const { tool, worker, thread_id } of groups) {
       // Authority is checked again at delivery: the tool is still registered and enabled, the worker still holds its grant,
       // and the tool still points at the thread the message was queued for.
-      const row = db.prepare('SELECT t.handler FROM registered_tools t JOIN tool_grants g ON g.tool=t.name WHERE t.name=? AND t.enabled=1 AND g.worker=?').get(tool, worker);
+      const row = db.prepare('SELECT t.handler FROM registered_tools t JOIN tool_grants g ON g.tool=t.name WHERE t.name=? AND t.enabled=1 AND g.worker=? AND (g.expires_at IS NULL OR g.expires_at > ?)').get(tool, worker, iso(now()));
       if (!row || JSON.parse(row.handler).thread_id !== thread_id) continue;
       try { sent += (await flush(tool, worker, thread_id, { timer: true })).sent ?? 0; }
       catch { /* kept queued; the next tick or call retries */ }
