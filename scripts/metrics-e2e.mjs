@@ -132,7 +132,10 @@ try {
   const submittedSecond=await cli('submit','--file',file,'--execution','none','--json');
   assert.equal(submittedSecond.code,0,submittedSecond.err);
   const claimedSecond=await tool('claim',{request_id:second,claimant:'dot'});
-  await tool('finish',{request_id:second,claim_id:claimedSecond.claim_id,outcome:'blocked',summary:'reason: other, review blocked',result:'cannot finish review'});
+  // The first verdict-less finish of an unread repository review is turned back once; the repeat is stored.
+  const blockedSecond={request_id:second,claim_id:claimedSecond.claim_id,outcome:'blocked',summary:'reason: other, review blocked',result:'cannot finish review'};
+  assert.equal((await tool('finish',blockedSecond)).deferred,true);
+  await tool('finish',blockedSecond);
   const two=await cli('metrics','--json'); assert.equal(two.code,0,two.err);
   const grouped=two.value.by_kind;
   assert.deepEqual(two.value.blocked_reports_by_reason,{other:n(1)});

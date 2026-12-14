@@ -14,8 +14,10 @@ import {isDeepStrictEqual} from 'node:util';
 const unscopedIgnored=new Set(['alert_cursors','alert_episodes','break_notices','bridge_state','worker_breaks','scoped_worker_breaks','integration_verifications',
   'learned_limits','lifecycle_daily','lifecycle_retention','ordinary_rewake_capacity','operator_state','protocol_delivery_attempts','schema_migrations',
   'subscription_storage_meta','worker_activity','worker_calls','worker_starvation_intervals']);
-// Not scoped to one assignment, but a claim-bound tool call must never write them.
-const unscopedCompared=new Set(['relationships','continuing_subagents','messages','subscriptions','t3_audit','registered_tools','tool_grants','tool_registry_log',
+// Not scoped to one assignment, but a refused bound call must not change them.
+// hosted_run_caps is keyed by the outer acquisition, which can cover multiple jobs
+// and outlive an individual claim. Compare it globally rather than ignoring it.
+const unscopedCompared=new Set(['relationships','continuing_subagents','hosted_run_caps','messages','subscriptions','t3_audit','registered_tools','tool_grants','tool_registry_log',
   'tool_outbox','tool_idempotency','tool_post_log','tool_registry_meta','worker_sessions',
   'worker_instruction_releases','worker_instruction_input_shapes','worker_instruction_tool_shapes',
   'worker_instruction_receipts','worker_instruction_session_events']);
@@ -50,8 +52,15 @@ export function fileSnapshot(root,id) {
     for(const entry of entries.sort((a,b)=>a.name<b.name?-1:1)) {
       const full=path.join(dir,entry.name),matches=inside||entry.name===id||entry.name.startsWith(id+'.');
       if(entry.isDirectory()) walk(full,matches);
-      else if(matches) out[path.relative(root,full)]=entry.isSymbolicLink()?'symlink:'+fs.readlinkSync(full):
-        createHash('sha256').update(fs.readFileSync(full)).digest('hex');
+      else if(matches) {
+        // Background cleanup after an accepted call may remove a file between
+        // readdir and read. A vanished file is left out, so it still differs
+        // from a snapshot that recorded it.
+        try {
+          out[path.relative(root,full)]=entry.isSymbolicLink()?'symlink:'+fs.readlinkSync(full):
+            createHash('sha256').update(fs.readFileSync(full)).digest('hex');
+        } catch(error) {if(error.code!=='ENOENT')throw error;}
+      }
     }
   };
   walk(root,false);

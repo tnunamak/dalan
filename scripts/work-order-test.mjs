@@ -8,6 +8,7 @@ const home=fs.mkdtempSync(path.join(os.homedir(),'.tmp','dalan-move2-unit-'));
 process.env.HOME=home;
 const {compileWorkOrder,VERDICT_EXIT,formatVerdict,reasonsFromError}=await import('../src/work-order.mjs');
 const {validateSubmission,validateSubmissionAsync,renderAssignment,submissionLimits}=await import('../src/submission-policy.mjs');
+const {registerSecret}=await import('../src/redaction.mjs');
 const {Store,QUEUE_WINDOW}=await import('../src/store.mjs');
 const {admitAdapterCapabilities}=await import('../src/execution.mjs');
 const {parseWorkers}=await import('../src/workers.mjs');
@@ -21,6 +22,21 @@ const assignment=(extra={})=>({schema_version:1,request_id:`req_${Math.random().
 const state=(extra={})=>({paused:false,pause_reason:null,worker_break:null,queued:0,...extra});
 const compile=(a,request={},deps={})=>compileWorkOrder({assignment:a,review:false,meta:{},target:'dot',jobExecution:'host',requiredCapabilities:null,...request},{render:renderAssignment,admitExecution:()=>{},validate:(p,{warnings})=>Promise.resolve().then(()=>validateSubmission(p,{scanInput:scan,warnings})),admitReadiness:()=>null,preflight:()=>null,state:()=>state(),kind:(r,p)=>r.meta?.task_kind??p.execution_scope,defaultValidity:()=>null,retryAfterSeconds:()=>120,...deps});
 try {
+  {
+    const nested=reasonsFromError(new Error('hard sensitive content exclusion: inputs[0].input_patch (line 3, rule fixture)'));
+    assert.equal(nested[0].code,'secret_content');
+    assert.equal(nested[0].field,'inputs[0].input_patch');
+    const unknown=reasonsFromError(new Error('hard sensitive content exclusion: inputs[0].unknown (rule fixture)'));
+    assert.equal(unknown[0].field,'inputs');
+    assert.doesNotMatch(unknown[0].message,/inputs\[0\]\.unknown/);
+    const sentinel=['fixture','private','diagnostic','value'].join('-');
+    registerSecret(sentinel);
+    const located=await compile(assignment({inputs:[{url:`https://fixture.invalid/${sentinel}`}]}));
+    assert.equal(located.verdict,'reject');
+    assert.equal(located.reasons[0].code,'secret_content');
+    assert.equal(located.reasons[0].field,'inputs[0].url');
+    assert.ok(!JSON.stringify(located.reasons).includes(sentinel));
+  }
   const fullWorker='configured-worker', availableWorker='available-worker';
   const queues={by_worker:{[fullWorker]:{queued_normal:5},[availableWorker]:{queued_normal:0}},default_worker:fullWorker};
   assert.equal(bridgeRefusal(queues,5,fullWorker,'normal'),`worker ${fullWorker} queue is full (5 queued, in-flight cap 5)`);
@@ -455,6 +471,15 @@ try {
       record.decide(otherWorker,'accepted');
       assert.equal(record.trackRecord('muse','review').accepted,1);
       add('still_queued');
+      // Each finish above recorded a typed result that the bridge did not verify, so none counts as tested.
+      const typed=record.trackRecord('dot','review');
+      assert.equal(typed.check_passed,0);
+      assert.equal(typed.outcomes.check_passed??0,0);
+      assert.equal(typed.outcomes.checks_failed??0,0);
+      // Remove only the typed-result rows, as a store from before them holds, so the legacy rule stays under test.
+      record.db.exec(`DELETE FROM delegated_result_receipts WHERE request_id LIKE 'track!_%' ESCAPE '!';
+        DELETE FROM delegated_result_obligations WHERE request_id LIKE 'track!_%' ESCAPE '!';
+        DELETE FROM delegated_results WHERE request_id LIKE 'track!_%' ESCAPE '!';`);
       const got=record.trackRecord('dot','review');
       console.log('track record observation',JSON.stringify(got));
       assert.equal(got.accepted,2);
@@ -566,10 +591,23 @@ try {
   assert.deepEqual(store.db.prepare("SELECT name FROM sqlite_schema WHERE name IN ('worker_sessions','worker_runs','worker_run_limits')").all(),[]);
   store.db.exec('DROP INDEX IF EXISTS assignments_worker_status; ALTER TABLE assignments DROP COLUMN valid_until_source; PRAGMA user_version=44;'); store.db.close();
   const upgraded=new Store(path.join(home,'queue.db'),{now:()=>now,capacity:50,backgroundMaxInFlight:50});
-  assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version,78); upgraded.migrate(); assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version,78);
+  assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version,82); upgraded.migrate(); assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version,82);
   assert.equal(upgraded.db.prepare("SELECT name FROM pragma_table_info('assignments') WHERE name='valid_until_source'").get().name,'valid_until_source');
   assert.ok(upgraded.db.prepare('SELECT request_id,valid_until FROM assignments LIMIT 1').get());
   assert.equal(upgraded.db.prepare('SELECT valid_until_source FROM assignments WHERE valid_until IS NOT NULL LIMIT 1').get().valid_until_source,null,'historical deadline provenance remains NULL');
   upgraded.db.close(); log('migration: baseline v44 upgrade, idempotence, old-column read compatibility');
+{
+  // A secret refusal names where it is: the changed file, line and rule for the pinned change; the field otherwise.
+  const [patch]=reasonsFromError(new Error('hard sensitive patch content exclusion: src/a.ts (removed line 11, rule password_url)'));
+  assert.equal(patch.code,'secret_content'); assert.equal(patch.field,'inputs');
+  assert.equal(patch.message,'the change to src/a.ts holds what looks like a secret value (removed line 11, rule password_url)');
+  assert.match(patch.fix,/--exclude-sensitive/);
+  const [brief]=reasonsFromError(new Error('hard sensitive content exclusion: expected_output (line 2, rule token_format)'));
+  assert.equal(brief.field,'expected_output'); assert.match(brief.message,/^expected_output holds .* \(line 2, rule token_format\)$/);
+  assert.equal(reasonsFromError(new Error('hard sensitive content exclusion: inputs[0].input_patch (line 3, rule password_url)'))[0].field,'inputs[0].input_patch');
+  const [bare]=reasonsFromError(new Error('hard sensitive content exclusion'));
+  assert.equal(bare.field,'brief'); assert.equal(bare.fix,'remove the secret and refer to it by name');
+  log('secret_content refusals name the file or field, line and rule');
+}
 } finally { fs.rmSync(home,{recursive:true,force:true}); }
 console.log('work-order-test: PASS');

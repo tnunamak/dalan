@@ -1,0 +1,54 @@
+import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
+import { test } from 'node:test';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { ownerAttention } from './owner-attention.mjs';
+import { NotifyLedger } from './notify-ledger.mjs';
+
+function fixture(t,threadId) {
+  const db=new DatabaseSync(':memory:');
+  db.exec('CREATE TABLE bridge_state(key TEXT PRIMARY KEY,value TEXT)');
+  const dir=mkdtempSync(join(tmpdir(),'dalan-attention-'));
+  const ledger=new NotifyLedger(join(dir,'notify.db'));
+  const calls=[],logs=[];
+  let reply={written:true};
+  const create=id=>ownerAttention({db,threadId:id,ledger,log:x=>logs.push(x),sanitize:(title,message)=>({title,message}),
+    stamp:()=>new Date().toISOString(),send:async args=>{calls.push(args);if(reply instanceof Error)throw reply;return reply;}});
+  t.after(()=>{ledger.close();db.close();rmSync(dir,{recursive:true,force:true});});
+  return {create,calls,logs,route:create(threadId),reply:x=>{reply=x;}};
+}
+test('missing destination logs, stays unresolved, and never tries a fallback',async t=>{
+  const h=fixture(t,null);
+  assert.equal(await h.route.alert('Attention','fixture','test'),false);
+  assert.equal(h.logs.length,1);assert.deepEqual(h.calls,[]);
+  assert.equal(h.route.status().state,'unresolved');
+  await assert.rejects(h.route.notify('dot','fixture','key'),/no owner thread/);
+});
+test('a positive T3 receipt is distinct from a written message; one episode sends once',async t=>{
+  const h=fixture(t,'lead-thread');
+  h.reply({state:'accepted'});
+  assert.equal(await h.route.alert('Attention','fixture','episode'),true);
+  assert.equal(h.route.status().items[0].state,'accepted');
+  assert.equal(await h.create('lead-thread').alert('Attention','fixture','episode'),true);
+  assert.equal(h.calls.length,1);
+  assert.deepEqual(h.calls[0],{threadId:'lead-thread',message:'Attention\nfixture',mode:'queue'});
+  h.reply({written:true});
+  assert.equal(await h.route.alert('Attention','again','episode-2'),true);
+  assert.ok(h.route.status().items.some(x=>x.state==='written'));
+});
+test('refusals and missing receipts never become successful alerts or worker notifications',async t=>{
+  const h=fixture(t,'lead-thread');
+  h.reply({ok:false});
+  assert.equal(await h.route.alert('Attention','fixture','episode'),false);
+  assert.equal(h.route.status().state,'unresolved');
+  h.reply(null);
+  await assert.rejects(h.route.notify('dot','fixture','key'),/no acceptance receipt/);
+  h.reply({written:true});
+  await assert.rejects(h.create('lead-thread').notify('dot','fixture','key'),/uncertain notification/);
+  assert.equal(h.calls.length,2,'uncertain send does not fall back or retry without evidence');
+  assert.deepEqual(await h.route.notify('dot','fixture','new-key'),{notified:true});
+  assert.deepEqual(await h.route.notify('dot','fixture','new-key'),{notified:true});
+  assert.equal(h.calls.length,3);
+});

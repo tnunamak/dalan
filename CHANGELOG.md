@@ -2,6 +2,76 @@
 
 This file lists user-visible changes, newest first. Check the section for your target release before you upgrade.
 
+## 0.9.74
+
+- When a configured hosted worker reaches its run time limit, its unfinished jobs return promptly to the queue (#719). Set `worker_run_cap_ms` per worker to enable this behavior.
+- The bridge database remains at schema 82; this release adds claim columns and a `hosted_run_caps` table. Keep a verified backup and the previous installation until post-upgrade checks pass.
+
+## 0.9.73
+
+- Workers keep their jobs while long attached command runs are working, and a reclaimed job finds its existing run instead of starting another (#717).
+- The bridge database remains at schema 82. Keep a verified backup and the previous installation until post-upgrade checks pass.
+
+## 0.9.72
+
+- Job senders can attach exported evidence files for a worker to read through `snapshot_read`, without running commands on the owner's computer. Reading the files keeps the worker active (#715).
+- A host check's timeout can now reach the host wall-clock ceiling of 30 minutes (#714).
+- Missed-deadline alerts repeat when the backlog grows materially, while small changes stay quiet (#713).
+- A narrow-scope build that needs host checks now gets a shorter refusal with both ways to proceed: widen the scope or run without host checks (#712).
+- A late alert delivery refusal no longer reopens a missed-heartbeat episode after the worker has recovered (#711).
+- The bridge database remains at schema 82. Keep a verified backup and the previous installation until post-upgrade checks pass.
+
+## 0.9.71
+
+- A job's sender can give the remote worker tools that run on the owner's computer. `dalan submit --worker NAME --tool FILE` attaches a command tool to one job (only with the owner key). The worker calls it through `call_tool_write`; each call starts a durable run in its own systemd user unit, which keeps going if the bridge restarts or the worker's turn ends. The worker follows a run with `run_follow` and reads its files with `run_files` (short calls, redacted output), and can stop it with `run_cancel`. `dalan run list|get|tail|files|cancel|purge` is the owner's view of the same runs, and the job result lists them. Environments (variables, secret env files, limits) and resources a tool may name come from the new `lent-exec.json` next to `checks.json`; secrets are masked in everything a worker reads. No bridge approvals are involved. The design is `docs/design/owner-lent-execution.md`.
+- The hard ceilings for a host check's `host_budget` are higher: cpu 1,800,000 ms, wall 1,800,000 ms, 1024 processes, 16 GiB memory, 4 GiB writable storage and 8 MiB output. The minima are unchanged, and each check still asks for what it needs in `checks.json`.
+- No database schema change (a new `lent_runs` table is added when the service starts; an older binary ignores it), so a rollback needs no data change.
+
+## 0.9.70
+
+- A worker can take one job without hiding the rest of the queue. Dalan tracks pickup for each waiting job and start for each claim; a poll or progress note does not substitute for either.
+- Attention and worker notices go to the configured owner thread. Status and doctor show unresolved sends instead of treating a log line as delivery. ntfy still supports basic authentication for separate paging.
+- The bridge database moves to schema 82. To roll back, restore a backup taken before this upgrade; an older binary cannot use the upgraded database.
+
+## 0.9.69
+
+- An agent can ask for a review of a whole repository at a commit or pull request head without listing paths. The offer leaves the scope to the bridge, which reads the whole repository and withholds secret files, instead of refusing the job because the repository holds an environment example file. A build offer that names only the new files it adds gets the whole repository as scope instead of a missing-scope refusal (#697).
+- When a job is refused for naming credential, key or signing material, the refusal names the exact string that matched and the field that held it (for example the brief), with a fix for that field, instead of always pointing at `scope_paths`. A host path such as one under the home directory is echoed as written (#697).
+- A tested build (`--execution host`) whose `scope_paths` hides part of the repository is refused when it is submitted, with code `host_checks_unrunnable` and a fix (scope the whole repository and name the files in the brief, or submit with `--execution worker`), instead of being admitted and finishing with no check run (#696).
+- Corrections for the lane-cap settings in 0.9.68 (#693). `worker_claim_silence_ms` frees a claim after that long with no call that names the assignment (claim, read, progress, workspace tool, check, finish); thread-control and `notify_owner` calls do not count. With `adaptive_lanes`, each lease or silence expiry lowers the worker's lane count by one, except that expiries within 60 seconds of a cut, and expiries of claims that had already gone quiet before the last cut, count as part of the same incident and do not cut again; a claim that was still active after the last cut and then expires does cut again. The count never rises above the smallest of `worker_lane_capacity`, the bridge capacity and the worker's max claims, and never falls below 2 lanes when that ceiling is at least 2 (the floor is `min(ceiling, max(2, ceil(ceiling/4)))`; this replaces "a quarter of it, at least 1").
+- With `fair_requeue` on, `dalan status` still measures the oldest queued age from the job's submit time and names that job; the requeue time only orders the queue.
+
+## 0.9.68
+
+- Trusted workers can open a draft pull request for an implementation job, the way the owner's own agents do. With `publish: "draft_pr"` set for a worker in `workers.json`, and only when the job's existing publish grant covers its single repository, the worker pushes a new `dalan/<request_id>` branch from the job's pinned base commit, opens a draft pull request against the base branch the brief names (or the repository's default branch), never pushes to an existing branch, and starts its report with `PR: <url>`. It still returns the sealed patch. Workers without the setting behave as before (#692).
+- Four new owner settings in `limits.json` help a worker run at its lane limit without losing lane time to dead claims. All are off unless set. `worker_claim_silence_ms` (per worker, at least 300000) frees a claim after that long with no worker call of any kind, through the existing lease-expiry path; a call still in flight counts as activity, and a claim waiting for the owner's answer to the worker's question is exempt. `fair_requeue` sends a job that returns after its claim ended behind jobs already waiting, instead of ahead of them. `max_claim_expiries_per_job` ends a job as failed (`worker_session_lost`) after that many expiries, notifying the waiting thread. `adaptive_lanes` (per worker) lowers a worker's lanes by one after a burst of expiries from one session and raises them by one after a window of clean finishes, never above the owner's `worker_lane_capacity` and never below a quarter of it (at least 1); the learned value resets to the ceiling when the bridge restarts (#693).
+- An abandon reason caused by a job's `run_timeout_ms` deadline now ends with ` (run deadline)` (#693).
+
+## 0.9.67
+
+- The bridge now checks a finished build itself. When the repository owner has a verification plan, the bridge freezes the required checks when the job is admitted, builds its own copy of the finished change where the worker cannot touch it, and runs the frozen checks on that copy. A result reads `passed` only when every frozen check ran unchanged, with the owner's grant, on input proven equal to the sealed change, and `failed` (reason `required_check_failed`) when a frozen check ran and failed. Anything else reads `not_run` with the reason, and a check cut off by a restart is kept as unresolved rather than run again. A result the bridge did not verify is no longer counted as tested in track records or metrics. A check that rebuilds a first-party package cannot verify yet and reads `not_run` (#665, #666, #667, #670, #671, #672, #675, #677, #680, #681, #685).
+- Workers gain a `release` tool to give a job back as soon as their run ends, with a note of up to 4096 bytes (longer notes are clipped, never refused). A note that starts with `BLOCKED:` or `QUESTION:` is forwarded to the owner; any other note is kept with the job only. Connectors on the stable, questions-v1 and batch-claim-v1 catalogs see one new tool and refresh their tool list once (legacy-v46 and protocol-v0 are unchanged); workers that never call it behave as before (#678, #682).
+- A routed read-only job that names an acceptance check it may not run is refused when it is submitted or previewed, including jobs queued before this release, instead of only when a worker picks it up (#679, #687). A refused submission names the exact field that held secret-like text, and a refused offer names the path to leave out (#674, #686). A workspace whose pnpm settings cannot be read safely is now refused before dependency preparation, and archive reads during preparation are bounded (#674).
+- Checks rebuild a first-party package's output when its source changed instead of reusing stale output (#668, #673). A half-built change copy left by a crash is cleaned up at the next start or sweep, and the prepared dependency store is bounded (#664, #684). Lifecycle metrics no longer read the whole jobs table to find which jobs were still waiting; the numbers are unchanged (#683).
+- A worker connection whose owner secret differs from the bridge's now fails each new task with a message naming `DOT_ACP_SECRET_FILE`, instead of calling it someone else's work (#689, #690).
+- The bridge database moves to schema 81. Earlier versions refuse to open it, so roll back only from a backup taken before the upgrade.
+
+## 0.9.66
+
+- A finished job's result now carries `delegated_result`: its outcome, whether the bridge verified the change, whether it was published, and what is still owed on it, such as delivering the result. Receipts record the exact change handed back, its dependency preparation, its timings, the checks the bridge ran, its delivery and, later, whether it was applied. The result and this record are saved together. Verification reads `not_run` until owner plans are frozen in a later release. Nothing else a caller or worker sees changes, and nothing new runs or is sent (#659, #661).
+- The bridge database moves to schema 80. Earlier versions refuse to open it, so roll back only from a backup taken before the upgrade.
+
+## 0.9.65
+
+- A worker handed its next job when it finishes one can start that job again. Since 0.9.63 every such start failed, so each handed job sat unstarted for 90 seconds and went back to the queue. An older bridge database is updated the first time 0.9.65 opens it, and its history is kept (#656).
+
+## 0.9.64
+
+- A pull request review is no longer refused because test code in the change holds a made-up password in a link to a reserved test host (`*.test`, `*.example`, `*.invalid`, `*.localhost`). Such values are still hidden in output. A link with a password to a real server whose name only starts with a local name (`localhost.evil.com`, `db.evil.com`) is now refused and hidden; short local service names such as `postgres-db:5432` are still accepted (#651).
+- A refused change now names the file, the line and the rule that matched, instead of "brief". With `--exclude-sensitive`, a read-only review leaves out the changed files that hold a secret and reviews the rest, and their content stays out of the diff the reviewer sees (#651).
+- A reviewer of a pinned repository is told the revision is already checked out and to read it with the workspace tools, not to clone it. A review that ends with no verdict and never read its workspace is turned back once with that route; a block for a scope denial, an unclear brief or an owner decision is stored at once (#651).
+- `docs/service-setup.md` says how to print the installed version; test coverage fixes.
+
 ## 0.9.63
 
 - Repositories that keep packages as tarball files inside the repository (DataConnect) can now have their dependencies prepared, so their checks run. A tarball must sit inside the repository and match the hash in the lock. Dependencies from GitHub or other URLs, outside paths and folders are still refused, and lock or workspace files written in YAML forms pnpm never writes are refused (#640).

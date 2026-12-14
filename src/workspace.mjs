@@ -14,9 +14,14 @@ import { hostBackend, hostReadiness, capabilityNotAvailable, TRUST, withEvidence
 import { redactSecrets, redactOutput, privateKeyHeader } from './redaction.mjs';
 import { hostCheckRefusal, hostCheckAuthorization, isFilteredHostRead } from './host-execution-policy.mjs';
 import { resolvePreparedNodeModules, prepareNodeModulesInChild, unsupportedDependencies, localInputFiles } from './prepared-node-modules.mjs';
+import { afterBridgePreparation, bridgePreparedRetentionOptions, rememberBridgePreparation } from './bridge-prepared-retention.mjs';
 import { resolvePreparedGoModules, prepareGoModulesInChild, goModulesUnsupported } from './prepared-go-modules.mjs';
 import { resolvePreparedPnpm, preparePnpmInChild, pnpmUnsupported, pnpmInputFiles } from './prepared-pnpm.mjs';
 import { ownerReportArtifactBytes } from './owner-report-artifact.mjs';
+import { bindFinishMaterialization, materializeDelegatedCandidateInWorker, recheckDelegatedCandidate, removeDelegatedCandidate, sweepDelegatedCandidateOrphans } from './delegated-materialized-candidate.mjs';
+import { readFrozenRequirements, isCheckStillPermitted, matchesFrozenDefinition, verificationLaunchRefusal } from './delegated-frozen-requirements.mjs';
+import { scheduleCommittedVerification } from './delegated-verification-followup.mjs';
+import { readPrivateMaterializedCandidate, settleVerificationWithoutRun } from './delegated-results-store.mjs';
 import { withCheckCoverage } from './check-coverage.mjs';
 import { runHostBudget, parseHostBudget } from './host-budget.mjs';
 import { readVerifiedHostStop, sealHostNotStarted } from './host-budget-receipts.mjs';
@@ -25,6 +30,7 @@ import { reverifyHostStop } from './host-stop-reverify.mjs';
 
 const sha=b=>createHash('sha256').update(b).digest('hex');
 const root=workspaceRoot();
+const materializedCandidates=path.join(root,'materialized-candidates');
 const WORKSPACE_RETENTION_MS=6*3600000;
 // Cleanup runs inside the live server, so every step is an awaited child process or fs.promises call:
 // Synchronous cleanup can block restarts and periodic work; use asynchronous operations.
@@ -157,18 +163,19 @@ export function comparePinnedDependencyInput(dir,baseSha,file,{optional=false}={
     if(!stat.isFile()||((stat.mode&0o100)!==0)!==(pinned[1]==='100755')) return 'changed';
     const current=fs.readFileSync(fd);
     const base=git(['-C',dir,'cat-file','blob',pinned[2]],{encoding:'buffer'});
-    if(current.equals(base)) return 'unchanged';
-    if(!TEXT_DEPENDENCY_NAMES.has(path.basename(name))) return 'changed';
+    const identical=current.equals(base);
+    if(!TEXT_DEPENDENCY_NAMES.has(path.basename(name))) return identical?'unchanged':'changed';
     const pinnedAttrs=dependencyAttributes(dir,name,baseSha), currentAttrs=dependencyAttributes(dir,name);
     if(!pinnedAttrs||!currentAttrs) return 'unverified';
+    if(DEPENDENCY_ATTRIBUTES.some(key=>pinnedAttrs[key]!==currentAttrs[key])) return 'changed';
+    if(identical) return 'unchanged';
     // An external filter, recoding or ident expansion cannot be verified here by a bounded byte comparison.
-    for(const attrs of [pinnedAttrs,currentAttrs]) {
-      if(['filter','working-tree-encoding','ident'].some(key=>!['unspecified','unset'].includes(attrs[key]))) return 'unverified';
-    }
+    if(['filter','working-tree-encoding','ident'].some(key=>!['unspecified','unset'].includes(pinnedAttrs[key]))) return 'unverified';
     const {text,eol}=pinnedAttrs;
-    if(text!==currentAttrs.text||eol!==currentAttrs.eol) return 'changed';
     const explicitText=text==='set'||text==='unspecified'&&['crlf','lf'].includes(eol);
-    if(explicitText&&gitCrlfToLf(current).equals(base)) return 'unchanged';
+    // With text=auto, permit CRLF normalization only for clearly textual data; Git leaves binary inputs alone.
+    const autoCrlfText=text==='auto'&&eol==='crlf'&&!/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]|\r(?!\n)/.test(current.toString('latin1'));
+    if((explicitText||autoCrlfText)&&gitCrlfToLf(current).equals(base)) return 'unchanged';
     return 'changed';
   } catch(error) {
     return missingDependencyEntry(error)?'changed':'unverified';
@@ -547,6 +554,54 @@ export function sensitiveMasks(dir,repo,copyDir) {
   if(maskedPaths.length>MASK_LIMIT) throw new Error(`sensitive_mask_limit: ${maskedPaths.length} sensitive files in the checkout (limit ${MASK_LIMIT}); a check cannot be confined around that many`);
   return {paths:maskedPaths,sourceExemptions,policyError:policy.error};
 }
+// A path as git writes it in a diff header, read back: C-quoted names are decoded.
+function gitPathRead(text) {
+  if(!text.startsWith('"')) return text;
+  const named={a:7,b:8,t:9,n:10,v:11,f:12,r:13,'"':0x22,'\\':0x5c},bytes=[];
+  for(let i=1;i<text.length-1;i++) {
+    if(text[i]!=='\\') {bytes.push(...Buffer.from(text[i],'utf8'));continue;}
+    const next=text[++i];
+    if(/[0-7]/.test(next)) {bytes.push(parseInt(text.slice(i,i+3),8));i+=2;}
+    else bytes.push(named[next]??next.charCodeAt(0));
+  }
+  return Buffer.from(bytes).toString('utf8');
+}
+// The paths one diff section names: its ---/+++ lines, and its header when both sides spell the same path.
+function sectionPaths(lines) {
+  const found=new Set(),strip=(side,value)=>{const path=gitPathRead(value);if(path.startsWith(side))found.add(path.slice(side.length));};
+  for(const line of lines) {
+    if(line.startsWith('--- ')&&line!=='--- /dev/null') strip('a/',line.slice(4));
+    if(line.startsWith('+++ ')&&line!=='+++ /dev/null') strip('b/',line.slice(4));
+  }
+  const rest=lines[0].slice('diff --git '.length);
+  const quoted=/^("(?:[^"\\]|\\.)*") ("(?:[^"\\]|\\.)*")$/.exec(rest);
+  if(quoted) {strip('a/',quoted[1]);strip('b/',quoted[2]);}
+  else if(rest.length%2===1) {
+    const half=(rest.length-1)/2,left=rest.slice(0,half),right=rest.slice(half+1);
+    if(rest[half]===' '&&left.startsWith('a/')&&right.startsWith('b/')&&left.slice(2)===right.slice(2)) found.add(left.slice(2));
+  }
+  return found;
+}
+// Drop each file section that names an excluded path or a file below an excluded directory, naming it in
+// omissions. Only the shown text changes; the patch and its digest stay whole for the owner. A changed file under
+// an exclusion whose section cannot be found withholds the whole shown diff, so an exclusion never leaks by a spelling.
+export function withoutExcludedSections(patch,excluded,omissions,changed=[]) {
+  // The same canonical comparison as read_file's exclusion, so a case or NFC alias of an excluded name is caught too.
+  const roots=new Set((excluded??[]).map(entry=>entry?.path).filter(file=>typeof file==='string').map(canonicalPath));
+  if(!roots.size||!patch) return {text:patch,withheld:false};
+  const isExcluded=file=>isExcludedPath(file,roots);
+  let text='';const dropped=new Set();
+  for(const section of patch.split(/^(?=diff --git )/m)) {
+    if(!section.startsWith('diff --git ')) {text+=section;continue;}
+    const lines=section.split('\n'),body=lines.findIndex((line,i)=>i>0&&/^(?:@@ |GIT binary patch$|Binary files )/.test(line));
+    const paths=[...sectionPaths(lines.slice(0,body<0?lines.length:body))];
+    const hit=paths.find(isExcluded);
+    if(hit===undefined) {text+=section;continue;}
+    for(const path of paths) dropped.add(canonicalPath(path));
+    omissions.push({path:hit,size:null,reason:'excluded'});
+  }
+  return {text,withheld:changed.some(file=>isExcluded(file)&&!dropped.has(canonicalPath(file)))};
+}
 // Excluded implementation files never enter the runner's source tree. Skip-worktree
 // keeps these deliberate omissions out of the worker's patch without reading blobs.
 export function withholdExcludedPaths(dir,assignment) {
@@ -742,7 +797,7 @@ export function assertWorkspacePins(mirror,input,readGit=git) {
   }
 }
 export class Workspace {
-  constructor(store,recover=true,{freeBytes,checkResponseOptions,stopReverify,requirePreparedMirror=false}={}) { this.requirePreparedMirror=requirePreparedMirror;this.checkResponseOptions=checkResponseOptions;this.stopReverify=stopReverify; if(freeBytes) this.freeBytes=freeBytes; this.store=store;this.activeChecks=new Set();this.autoChecked=new Map();this.checkEffects=new Map();this.cleanupInFlight=new Set();fs.mkdirSync(worktrees,{recursive:true,mode:0o700});fs.mkdirSync(artifacts,{recursive:true,mode:0o700});fs.mkdirSync(caches,{recursive:true,mode:0o700});if(recover) this.sweepDigestScratch();if(recover) store.transaction(()=>{ for(const job of store.db.prepare("SELECT id,request_id,claim_id,check_id FROM check_jobs WHERE status='running'").all()) { store.db.prepare("UPDATE check_jobs SET status='interrupted',stop_verified=NULL,finished_at=? WHERE id=?").run(new Date().toISOString(),job.id); store.lifecycle(job.request_id,'check_failed','system',checkOutcome({...job,status:'interrupted'})[1],{claim_id:job.claim_id}); } });if(recover) this.reconcileHostStops(); }
+  constructor(store,recover=true,{freeBytes,checkResponseOptions,stopReverify,requirePreparedMirror=false}={}) { this.requirePreparedMirror=requirePreparedMirror;this.checkResponseOptions=checkResponseOptions;this.stopReverify=stopReverify; if(freeBytes) this.freeBytes=freeBytes; this.store=store;this.activeChecks=new Set();this.autoChecked=new Map();this.checkEffects=new Map();this.cleanupInFlight=new Set();fs.mkdirSync(worktrees,{recursive:true,mode:0o700});fs.mkdirSync(artifacts,{recursive:true,mode:0o700});fs.mkdirSync(caches,{recursive:true,mode:0o700});if(recover) this.sweepDigestScratch();if(recover) store.transaction(()=>{ for(const job of store.db.prepare("SELECT id,request_id,claim_id,check_id FROM check_jobs WHERE status='running'").all()) { store.db.prepare("UPDATE check_jobs SET status='interrupted',stop_verified=NULL,finished_at=? WHERE id=?").run(new Date().toISOString(),job.id); store.lifecycle(job.request_id,'check_failed','system',checkOutcome({...job,status:'interrupted'})[1],{claim_id:job.claim_id}); } });if(recover) { this.reconcileHostStops();this.recoverUnmaterializedVerification();void this.sweepMaterializedOrphans().catch(error=>console.error(JSON.stringify({kind:'candidate_cleanup_error',reason:error.message}))); } }
   // Only called after expiry/revocation: the host supervisor observes loss of
   // authority and stops the whole unit. Await its receipt and discarded output.
   async quiesce(requestId) {
@@ -778,6 +833,11 @@ export class Workspace {
     let removed=0;
     for(const name of names) { if(!name.startsWith('digest-')) continue;const full=path.join(dir,name);try{if(Date.now()-fs.statSync(full).mtimeMs>=maxAgeMs){fs.rmSync(full,{recursive:true,force:true});removed++;}}catch{} }
     return removed;
+  }
+  sweepMaterializedOrphans() {
+    const building=this.materializingCandidateNames??=new Set();
+    return this.candidateSweep??=sweepDelegatedCandidateOrphans(materializedCandidates,this.store.db,building)
+      .finally(()=>{this.candidateSweep=null;});
   }
   // A warm, initialized checkout lets a valid operation start before housekeeping.
   // Without that state, let apply/check do their normal validation and start: a
@@ -1093,9 +1153,16 @@ export class Workspace {
     // Only a terminal assignment loses its tree. A late or audit-only finish can be recorded while a replacement grant is live.
     if(!this.store.db.prepare("SELECT 1 FROM assignments WHERE request_id=? AND status IN ('finished','cancelled')").get(requestId)) return null;
     if(!cacheOnly&&this.cleanupInFlight.has(requestId)) return null;
+    if(!cacheOnly&&this.materializationInFlight?.has(requestId)) return null;
+    if(!cacheOnly&&(this.verificationInFlight?.has(requestId)||this.store.db.prepare(`SELECT 1 FROM delegated_result_obligations WHERE kind='verification' AND state IN ('open','unresolved')
+      AND report_id=(SELECT receipt_id FROM reports WHERE request_id=?)`).get(requestId))) return null;
     if(!cacheOnly) this.cleanupInFlight.add(requestId);
     try {
       const row=this.store.db.prepare('SELECT path FROM workspaces WHERE request_id=?').get(requestId);
+      // Candidate cleanup has its own identity and does not require the worktree or mirror row.
+      const candidate=!cacheOnly?readPrivateMaterializedCandidate(this.store.db,requestId):null;
+      if(candidate&&!removeDelegatedCandidate(materializedCandidates,candidate))
+        throw new Error('materialized candidate cleanup could not be confirmed');
       if(!row) return null;
       const expectedPath=path.join(worktrees,requestId);
       let treeAbsent=false;
@@ -1111,7 +1178,6 @@ export class Workspace {
       if(row.path!==expectedPath) throw Object.assign(new Error('workspace cleanup path mismatch'),{request_id:requestId,cleanup_integrity:true});
       if(treeAbsent&&(pathExistsOrThrow(row.path)||fs.lstatSync(worktrees,{throwIfNoEntry:false})?.isDirectory()!==true)) return null;
       if(!treeAbsent&&pathExistsOrThrow(row.path)) await gitAsync(['-C',mirror,'worktree','remove','--force',row.path]);
-      // Keep the row until the sidecar is gone, so the sweep can retry after the tree is removed.
       fs.rmSync(this.ignoredWrittenFile(requestId),{force:true});
       this.store.db.prepare('DELETE FROM workspaces WHERE request_id=?').run(requestId);
       return 'removed';
@@ -1120,6 +1186,8 @@ export class Workspace {
   async sweepExpired(log) {
     const now=new Date().toISOString(),summary={artifacts_removed:0,workspaces_removed:0,caches_removed:0,shared_caches_removed:0,mirrors_removed:0,pressure:false,errors:0},db=this.store.db;
     const failed=(entry,error)=>{summary.errors++;log({kind:'artifact_cleanup_error',...entry,reason:error.message});};
+    try { await this.sweepMaterializedOrphans(); }
+    catch(error) { failed({kind:'candidate_cleanup_error'},error); }
     const expiredArtifact=db.prepare('SELECT id,path FROM artifacts WHERE id=? AND retention_until IS NOT NULL AND retention_until<=?');
     const artifactIds=db.prepare('SELECT id FROM artifacts WHERE retention_until IS NOT NULL AND retention_until<=?').all(now).map(row=>row.id);
     for(let i=0;i<artifactIds.length;i++) {
@@ -1351,7 +1419,7 @@ export class Workspace {
       evidence_ms:evidenceMs,detail_artifact_id:detailArtifact?.artifact_id??null,...(detailTruncated?{detail_artifact_truncated:detailTruncated}:{}),worker_written_ignored_paths:preview(workerIgnored?.paths??[],PREVIEW_SHOWN),...(workerIgnored?.unavailable?{worker_written_ignored_paths_unavailable:workerIgnored.unavailable}:{}),runtime:runtimeVersions(),not_identified:NOT_IDENTIFIED};
     const short=h=>h?h.slice(0,12):'unavailable';
     evidence.observed=[
-      phase==='not_started'?'No phase was observed to start; the phase was not started or its launch receipt was lost.':`The bridge ran ${JSON.stringify(phase==='install'?spec.install_argv:spec.argv)} (phase ${phase}) confined by ${backend.name} v${backend.version}. The candidate source at the start of that phase had git tree ${short(inputSnap.sha256)}${inputSnap.reason?` (unavailable: ${inputSnap.reason})`:''} and a diff against base ${short(input.base_sha)} with digest ${short(inputDiff?.sha256)}.`,
+      phase==='not_started'?'No phase was observed to start; the phase was not started or its launch receipt was lost.':`The bridge ran ${JSON.stringify(phase==='build'?spec.first_party_build?.argv:phase==='install'?spec.install_argv:spec.argv)} (phase ${phase}) confined by ${backend.name} v${backend.version}. The candidate source at the start of that phase had git tree ${short(inputSnap.sha256)}${inputSnap.reason?` (unavailable: ${inputSnap.reason})`:''} and a diff against base ${short(input.base_sha)} with digest ${short(inputDiff?.sha256)}.`,
       installInput&&checkInput?(evidence.check_input_differs_from_install_input===true?`The install phase changed the candidate source before the check ran: ${installChanged?.slice(0,10).join(', ')}.`:evidence.check_input_differs_from_install_input===false?'The install phase left the candidate source unchanged.':''):'',
       `The envelope ended with exit code ${receipt.exit.code}${receipt.timedOut?' after the time limit':''}${receipt.cancelled?' after a cancel':''}. The output has sha256 ${short(evidence.output_sha256)}${outputTruncated?' and was cut at the output cap':''}.`,
       `The check definition (sha256 ${short(evidence.definition.sha256)}) came from ${source==='base'?'the base commit and is unchanged':source==='modified'?'the candidate source and differs from the base commit':'the owner configuration'}.`,
@@ -1405,9 +1473,9 @@ export class Workspace {
       candidateBudget=candidateSpec?.host_budget?parseHostBudget(candidateSpec.host_budget):authorizedBudget;
     } catch{return {missingBudget:'host_budget_missing: declare a valid host_budget in owner configuration'};}
     const jobBudget=Object.fromEntries(Object.entries(authorizedBudget).map(([key,value])=>[key,Math.min(value,candidateBudget[key])]));
-    return {admitted:true,named,origin,template,ownerAuthorization,preDiff,preDiffError,spec,jobBudget};
+    return {admitted:true,named,origin,template,ownerAuthorization,preDiff,preDiffError,spec:ownerAuthorization.spec.first_party_build?{...spec,first_party_build:ownerAuthorization.spec.first_party_build}:spec,jobBudget};
   }
-  async check(requestId,claimId,subject,checkId,worker='dot',testFiles,connectionId=undefined,responseMs=undefined) {
+  async check(requestId,claimId,subject,checkId,worker='dot',testFiles,connectionId=undefined,responseMs=undefined,initiatedByFinish=false,finishDiff=null) {
     const context=this.context(requestId,claimId,subject,false,worker);
     const filtered=isFilteredHostRead(context.a.assignment);
     if(!filtered&&context.a.assignment.execution_scope!=='implementation') this.context(requestId,claimId,subject,true,worker);
@@ -1415,7 +1483,10 @@ export class Workspace {
     const execution=this.store.db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(requestId).execution;
     const refuse=reason=>{
       const result=capabilityNotAvailable(execution,reason);
-      this.store.transaction(()=>this.store.lifecycle(requestId,'check_skipped',`worker:${subject}`,`check_id=${checkId};${result.reason}`,{claim_id:claimId}));
+      const exact=initiatedByFinish&&/^[a-f0-9]{64}$/.test(finishDiff??'');
+      const scope=exact?'check-input:'+finishDiff:null;
+      this.store.transaction(()=>this.store.lifecycle(requestId,'check_skipped',`worker:${subject}`,
+        `check_id=${checkId};${result.reason}`,{claim_id:claimId},{scope}));
       return result;
     };
     if(execution!=='host') return refuse();
@@ -1463,6 +1534,8 @@ export class Workspace {
     });
     // From here every mutation (apply_patch, a second check) is refused until the check ends, so the digest below is of the tree the command starts on.
     this.activeChecks.add(requestId);
+    // An ordinary host check can later satisfy finish; keep observed preparation either way.
+    const finishFacts={preparation:null,environment:null,host_invoked:false};
     const work=(async()=>{ let scratch=null,hostInvoked=false; try {
       const assertCurrentAuthority=()=>{
         const assignment=this.store.get(requestId),currentClaim=this.store.assertClaim(requestId,claimId,subject,worker);
@@ -1483,29 +1556,46 @@ export class Workspace {
       assertCurrentAuthority();
       const launchRefusal=hostCheckRefusal(this.store.get(requestId).assignment,input.github_repo,checkId,template,excludedPathsAbsent(dir,this.store.get(requestId).assignment));
       if(launchRefusal) throw new Error(launchRefusal);
-      await this.prepareDependencies(dir,input.base_sha);assertCurrentAuthority();
-      const hosted=await this.runConfined(requestId,dir,spec.argv,{...spec,host_budget:jobBudget,maskPaths:masked.paths,sourceExemptions:masked.sourceExemptions},{checkRunId,repo:input.github_repo,checkId,expectedSpec:template,cancelled:()=>{
-        try { assertCurrentAuthority(); return false; } catch { return true; }
-      }});
+      const preparationStarted=Date.now();
+      try {
+        const state=await this.prepareDependencies(dir,input.base_sha,{repo:input.github_repo,checkRunId});
+        if(finishFacts&&state!=='none') finishFacts.preparation={state,duration_ms:Math.max(0,Date.now()-preparationStarted)};
+      } catch(error) {
+        if(finishFacts) finishFacts.preparation={state:'failed',duration_ms:Math.max(0,Date.now()-preparationStarted)};
+        throw error;
+      }
+      assertCurrentAuthority();
+      const hosted=await this.runConfined(requestId,dir,spec.argv,{...spec,host_budget:jobBudget,maskPaths:masked.paths,sourceExemptions:masked.sourceExemptions},{checkRunId,repo:input.github_repo,checkId,expectedSpec:template,
+        onStarted:phase=>{
+          if(phase==='check') try { this.store.recordCheckLaunchForDeadline(requestId,claimId,worker); }
+          catch { /* A diagnostics update cannot stop an otherwise allowed check. */ }
+        },cancelled:()=>{
+          try { assertCurrentAuthority(); return false; } catch { return true; }
+        }});
       hostInvoked=!hosted.notStarted;
+      if(finishFacts) {
+        finishFacts.host_invoked=hostInvoked;
+        finishFacts.environment=hosted.dependencies?{lock_sha256:hosted.dependencies.lock_sha256}:null;
+      }
       this.store.recordSandboxStop(checkRunId,'host',{...(hosted.notStarted?{verified:true,reason:'host_supervisor_not_started'}:hosted.stop),receipt_protocol:1});
       assertCurrentAuthority(); // Discard output if authority expired while the host ran.
-      const busy=this.recordHostBudgetBusy(hosted,{requestId,claimId,checkId,checkRunId});
+      const busy=this.recordHostBudgetBusy(hosted,{requestId,claimId,checkId,checkRunId,finishFacts});
       if(busy) {
         this.reconcileHostStops(requestId);
         return busy;
       }
       const install=hosted.phases.find(p=>p.name==='install')??null;
+      const build=hosted.phases.find(p=>p.name==='build')??null;
       const check=hosted.phases.find(p=>p.name==='check')??null;
       const installInput=install?firstSnap:null;
-      const checkInput=check?(install?{sha256:null,reason:'private_execution_copy_after_install'}:firstSnap):null;
-      const inputDiff=install?null:preDiff,inputDiffError=install?'private_execution_copy_after_install':preDiffError;
+      const checkInput=check?(build?{sha256:null,reason:'private_execution_copy_after_build'}:install?{sha256:null,reason:'private_execution_copy_after_install'}:firstSnap):null;
+      const inputDiff=install||build?null:preDiff,inputDiffError=build?'private_execution_copy_after_build':install?'private_execution_copy_after_install':preDiffError;
       const blocker=hosted.error?redactSecrets(hosted.error).text:(!hosted.stop.verified?'host_stop_unverified':null);
       if(install) this.store.recordSandboxStop(checkRunId,'install',hosted.stop);
       if(check) this.store.recordSandboxStop(checkRunId,'check',hosted.stop);
-      const receipt={...(check||install),exit:hosted.exit,timedOut:hosted.timedOut,cancelled:hosted.cancelled};
-      const rawCombined=Buffer.concat([...(install?[Buffer.from('INSTALL\n'),install.bytes]:[]),...(check?[Buffer.from('\nCHECK\n'),check.bytes]:[])]);
-      const completedPhase=check||install,failed=completedPhase?.exit.code!==0||completedPhase?.timedOut||completedPhase?.cancelled;
+      const receipt={...(check||build||install),exit:hosted.exit,timedOut:hosted.timedOut,cancelled:hosted.cancelled};
+      const rawCombined=Buffer.concat([...(install?[Buffer.from('INSTALL\n'),install.bytes]:[]),...(build?[Buffer.from('\nBUILD\n'),build.bytes]:[]),...(check?[Buffer.from('\nCHECK\n'),check.bytes]:[])]);
+      const completedPhase=check||build||install,failed=completedPhase?.exit.code!==0||completedPhase?.timedOut||completedPhase?.cancelled;
       const maskedNote=failed?maskedOutputNote(masked.paths,rawCombined.toString('utf8')):'';
       const diagnostic=Buffer.from(redactSecrets(maskedNote).text);
       const clean=Buffer.from(redactSecrets(rawCombined.toString('utf8')).text);
@@ -1518,7 +1608,7 @@ export class Workspace {
       // label host hashes as observations of that copy's phase/post-run tree.
       const post={sha256:null,reason:'private_execution_copy_not_exported'},rawPost=null;
       const postDiff=preDiff,postDiffError=preDiffError;
-      const checkedDiff=postDiff?.sha256??null,phase=check?'check':install?'install':'not_started',inputSnap=checkInput||installInput||firstSnap;
+      const checkedDiff=postDiff?.sha256??null,phase=check?'check':build?'build':install?'install':'not_started',inputSnap=checkInput||installInput||firstSnap;
       let changed=null,installChanged=null,mutatedPaths=null;
       await timed(async()=>{
         changed=await treePathsChanged(dir,scratch,commonDir,baseTree,inputSnap.sha256);
@@ -1535,19 +1625,22 @@ export class Workspace {
       const evidence=redactOutput(this.buildEvidence({...evidenceArgs,detailArtifact,detailTruncated}));
       evidence.host_budget={dependencies:hosted.dependencies,limits:hosted.budgets,usage:hosted.usage,usage_complete:hosted.usage_complete,error:blocker,stop:hosted.stop};
       evidence.execution_storage='private_tmpfs_copy_not_exported';
+      if(build) evidence.first_party_build={state:build.exit.code===0&&!hosted.error?'rebuilt':'failed',reuse:'not_attempted',stop:build.stop};
       evidence.claims.source_observation='Host candidate observed before copying. Install/check mutations in the private execution copy are not exported or hashed by this receipt.';
       evidence.observed+=' Execution used a private tmpfs copy; phase and post-run hashes of that copy are unavailable.';
       const result={id:checkRunId,check_run_id:checkRunId,status:blocker?'failed':'completed',...(blocker?{blocker,error:blocker}:{}),request_id:requestId,claim_id:claimId,check_id:checkId,test_paths:evidence.test_paths,
         phase,exit_code:receipt.exit.code,timed_out:receipt.timedOut,cancelled:receipt.cancelled,output_artifact_id:artifact.artifact_id,
         output_sha256:artifact.sha256,diff_sha256:checkedDiff??diffSha,output_preview:previewHeadTail(redactSecrets(output.toString('utf8')).text),duration_ms:hosted.duration_ms,evidence_ms:evidenceMs,trust:evidence.trust,evidence};
-      const saved=this.recordCheckResult(result,rawCombined,checkedDiff,connectionId);
+      const saved=this.recordCheckResult(result,rawCombined,checkedDiff,connectionId,finishFacts);
       this.reconcileHostStops(requestId);
       return saved;
     } catch(error) {
       if(error.hostInvoked) hostInvoked=true;
+      if(finishFacts) finishFacts.host_invoked=hostInvoked;
       if(!hostInvoked) this.store.recordSandboxStop(checkRunId,'host',{verified:true,reason:'host_not_started',receipt_protocol:1});
       this.store.transaction(()=>{
-        this.store.db.prepare("UPDATE check_jobs SET status='failed',error=?,finished_at=? WHERE id=?").run(error.message,new Date().toISOString(),checkRunId);
+        this.store.db.prepare("UPDATE check_jobs SET status='failed',error=?,finished_at=?,delegated_finish_facts=? WHERE id=?")
+          .run(error.message,new Date().toISOString(),finishFacts?JSON.stringify(finishFacts):null,checkRunId);
         this.store.lifecycle(requestId,'check_failed','system',checkOutcome({id:checkRunId,check_id:checkId,status:'failed'})[1],{claim_id:claimId});
       });
       this.reconcileHostStops(requestId);
@@ -1628,12 +1721,13 @@ export class Workspace {
       this.store.transaction(()=>{
         this.store.assertClaim(requestId,claimId,subject,worker);
         const detail=redactOutput(String(reason)).slice(0,200);
+        const scope=/^[a-f0-9]{64}$/.test(diffSha??'')?'check-input:'+diffSha:null;
         // A worker refusal already describes a skipped check unless a later check actually started.
         const recent=this.store.db.prepare("SELECT type,reason FROM lifecycle_events WHERE request_id=? AND claim_id=? AND (type='check_started' OR (type='check_skipped' AND substr(reason,1,9)='check_id=' AND reason NOT LIKE '%;check_busy')) ORDER BY id DESC LIMIT 1").get(requestId,claimId);
         if(recent?.type==='check_skipped') return;
         // A retried finish with a different reason must still be recorded.
         const last=this.store.db.prepare("SELECT reason FROM lifecycle_events WHERE request_id=? AND claim_id=? AND type='check_skipped' AND substr(reason,1,9)<>'check_id=' ORDER BY id DESC LIMIT 1").get(requestId,claimId);
-        if(last?.reason!==detail) this.store.lifecycle(requestId,'check_skipped',`worker:${subject}`,detail,{claim_id:claimId});
+        if(last?.reason!==detail) this.store.lifecycle(requestId,'check_skipped',`worker:${subject}`,detail,{claim_id:claimId},{scope});
       });
       return null;
     };
@@ -1642,8 +1736,8 @@ export class Workspace {
       const began=Date.now(), replyBudget=deferPending?Math.min(waitMs,CHECK_RESPONSE_MS):waitMs;
       const remaining=()=>Math.max(0,replyBudget-(Date.now()-began));
       const start=checkId=>deferPending
-        ?this.check(requestId,claimId,subject,checkId,worker,undefined,undefined,remaining())
-        :this.check(requestId,claimId,subject,checkId,worker);
+        ?this.check(requestId,claimId,subject,checkId,worker,undefined,undefined,remaining(),true,diffSha)
+        :this.check(requestId,claimId,subject,checkId,worker,undefined,undefined,undefined,true,diffSha);
       const settle=async()=>{
         const work=this.checkEffects.get(requestId);
         if(!work||!this.activeChecks.has(requestId)) return;
@@ -1715,11 +1809,11 @@ export class Workspace {
       return skipped(checkSkipReason(error));
     }
   }
-  recordHostBudgetBusy(hosted,{requestId,claimId,checkId,checkRunId}) {
+  recordHostBudgetBusy(hosted,{requestId,claimId,checkId,checkRunId,finishFacts=null}) {
     if(hosted.check_busy!==true) return null;
     this.store.transaction(()=>{
-      const update=this.store.db.prepare("UPDATE check_jobs SET status='busy',error='check_busy',finished_at=? WHERE id=? AND request_id=? AND claim_id=? AND check_id=? AND status='running'")
-        .run(new Date().toISOString(),checkRunId,requestId,claimId,checkId);
+      const update=this.store.db.prepare("UPDATE check_jobs SET status='busy',error='check_busy',finished_at=?,delegated_finish_facts=? WHERE id=? AND request_id=? AND claim_id=? AND check_id=? AND status='running'")
+        .run(new Date().toISOString(),finishFacts?JSON.stringify({...finishFacts,host_invoked:false}):null,checkRunId,requestId,claimId,checkId);
       if(!update.changes) {
         const prior=this.store.db.prepare("SELECT 1 FROM check_jobs WHERE id=? AND request_id=? AND claim_id=? AND check_id=? AND status='busy' AND error='check_busy'").get(checkRunId,requestId,claimId,checkId);
         if(!prior) throw new Error('check_busy_receipt_not_current');
@@ -1732,14 +1826,14 @@ export class Workspace {
   }
   // Classify original output before redacting metadata and storing the row atomically;
   // preview truncation must not discard skipped-segment metadata.
-  recordCheckResult(result,output,checkedDiff=result.diff_sha256,connectionId=undefined) {
+  recordCheckResult(result,output,checkedDiff=result.diff_sha256,connectionId=undefined,finishFacts=null) {
     const saved=redactOutput(withCheckCoverage(result,output.toString('utf8')));
     this.store.transaction(()=>{
       const grant=this.store.db.prepare('SELECT subject,worker FROM claims WHERE request_id=? AND claim_id=?').get(saved.request_id,saved.claim_id);if(!grant) throw new Error('invalid claim');this.store.assertClaim(saved.request_id,saved.claim_id,grant.subject,grant.worker);const current=this.store.get(saved.request_id);if(current.status!=='claimed'||current.cancelled_at) throw closedWorkspace(current,saved.request_id,saved.claim_id);
       this.store.db.prepare('INSERT INTO check_runs(id,request_id,claim_id,check_id,exit_code,timed_out,output_artifact_id,output_sha256,duration_ms,created_at,diff_sha256,phase,evidence) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)')
         .run(saved.id,saved.request_id,saved.claim_id,saved.check_id,saved.exit_code,Number(saved.timed_out),saved.output_artifact_id,saved.output_sha256,saved.duration_ms,new Date().toISOString(),checkedDiff,saved.phase,JSON.stringify(saved.evidence));
-      this.store.db.prepare('UPDATE check_jobs SET status=?,error=?,output_preview=?,finished_at=? WHERE id=?')
-        .run(saved.status,saved.blocker??null,saved.output_preview,new Date().toISOString(),saved.id);
+      this.store.db.prepare('UPDATE check_jobs SET status=?,error=?,output_preview=?,finished_at=?,delegated_finish_facts=? WHERE id=?')
+        .run(saved.status,saved.blocker??null,saved.output_preview,new Date().toISOString(),finishFacts?JSON.stringify(finishFacts):null,saved.id);
       const [type,reason]=saved.blocker?['check_failed',`check_id=${saved.check_id};check_run_id=${saved.id};blocker=${saved.blocker}${saved.check_summary?';'+saved.check_summary:''}`]:checkOutcome(saved,saved);
       this.store.lifecycle(saved.request_id,type,'system',reason,{claim_id:saved.claim_id});
       if(type==='check_passed'&&connectionId!==undefined)
@@ -1751,28 +1845,64 @@ export class Workspace {
   // pinned base commit's package.json and lockfile (the owner's trust decision: the repository and check are allowlisted),
   // an absent entry is built once here instead of failing every check with an owner-only recovery command. A changed
   // manifest or lock is the worker's own input, so it is never installed here: the check fails as before.
-  async prepareDependencies(dir,baseSha) {
+  async prepareDependencies(dir,baseSha,{repo=null,checkRunId=null}={}) {
     const changedByJob=file=>{
       const code='dependencies_changed_by_job';
       throw Object.assign(new Error(`${code}: ${file} differs from the base commit; checks use dependencies prepared from the base commit's manifests and lock only`),{code});
     };
-    const unchangedFromBase=(files,options)=>files.every(file=>{
-      const comparison=comparePinnedDependencyInput(dir,baseSha,file,options);
-      if(comparison==='changed') changedByJob(file);
-      return comparison==='unchanged';
-    });
-    const unprepared=resolve=>{try{resolve(dir);return false;}catch(error){return error.code==='dependencies_unprepared';}};
+    const unchangedFromBase=(files,options)=>{
+      let unchanged=true;
+      for(const file of files) {
+        const comparison=comparePinnedDependencyInput(dir,baseSha,file,options);
+        if(comparison==='changed') changedByJob(file);
+        if(comparison!=='unchanged') unchanged=false;
+      }
+      return unchanged;
+    };
+    let reused=false, prepared=false;
+    const retention=bridgePreparedRetentionOptions();
+    const mayEvict=()=>{
+      if(!checkRunId) return false;
+      // On the single service, no other check may resolve/launch during this
+      // synchronous guard and rename. Also respect incomplete stop proof
+      // from across a restart. This never takes a lock held by a check.
+      return !this.store.db.prepare(`SELECT 1 FROM check_jobs WHERE id<>? AND
+        (status='running' OR (status='interrupted' AND stop_verified IS NOT 1) OR stop_verified=0) LIMIT 1`).get(checkRunId);
+    };
+    const unprepared=resolve=>{
+      try {
+        const entry=resolve(dir);
+        if(entry) {
+          reused=true;
+          try {rememberBridgePreparation(entry.treePath,repo,{allowInitialize:false});} catch {}
+        }
+        return false;
+      } catch(error) {return error.code==='dependencies_unprepared';}
+    };
+    const prepare=async fn=>{
+      const entry=await fn(dir);
+      prepared=true;
+      try {afterBridgePreparation(entry,repo,{...retention,mayEvict});}
+      catch { /* a failed best-effort sweep must not fail a prepared check */ }
+    };
+    // Attribute edits before a resolver can treat missing or invalid inputs as unsupported. An input absent
+    // from both the base and workspace isn't an edit. Keep the required-file verification before a cold install.
+    const npmInputs=['package.json','package-lock.json'];
+    const goInputs=['go.mod'];
+    unchangedFromBase(npmInputs,{optional:true});
+    unchangedFromBase(goInputs,{optional:true});
     // Workspace manifests and local tarballs are inputs of the prepared tree too: each must equal the pinned base.
     const localFiles=()=>{try{return localInputFiles(fs.readFileSync(path.join(dir,'package-lock.json')));}catch{return [];}};
-    if(unprepared(resolvePreparedNodeModules)&&unchangedFromBase(['package.json','package-lock.json'])&&unchangedFromBase(localFiles())) await prepareNodeModulesInChild(dir);
+    if(unprepared(resolvePreparedNodeModules)&&unchangedFromBase(npmInputs)&&unchangedFromBase(localFiles())) await prepare(prepareNodeModulesInChild);
     // A pnpm repository: pnpm-lock.yaml, the root and importer manifests must equal the pinned base; pnpm-workspace.yaml may be absent from the base, and then must be absent here.
     const pnpmInputs=()=>{try{return pnpmInputFiles(fs.readFileSync(path.join(dir,'pnpm-lock.yaml')));}catch{return null;}};
     const pnpmFiles=pnpmInputs();
-    if(pnpmFiles&&unprepared(resolvePreparedPnpm)&&unchangedFromBase(pnpmFiles)&&unchangedFromBase(['pnpm-workspace.yaml'],{optional:true})) await preparePnpmInChild(dir);
+    if(pnpmFiles&&unprepared(resolvePreparedPnpm)&&unchangedFromBase(pnpmFiles)&&unchangedFromBase(['pnpm-workspace.yaml'],{optional:true})) await prepare(preparePnpmInChild);
     // go.sum is optional, but absence must agree in the base tree, index, and worktree.
-    if(unprepared(resolvePreparedGoModules)&&unchangedFromBase(['go.mod'])&&unchangedFromBase(['go.sum'],{optional:true})) await prepareGoModulesInChild(dir);
+    if(unprepared(resolvePreparedGoModules)&&unchangedFromBase(goInputs)&&unchangedFromBase(['go.sum'],{optional:true})) await prepare(prepareGoModulesInChild);
+    return prepared?'prepared':reused?'reused':'none';
   }
-  async runConfined(requestId,dir,command,spec,{cancelled,checkRunId,repo=null,checkId=null,expectedSpec=null}={}) {
+  async runConfined(requestId,dir,command,spec,{cancelled,checkRunId,repo=null,checkId=null,expectedSpec=null,executionInputSha256=null,onStarted}={}) {
     // Policy is rechecked at the only launch boundary; repository metadata
     // cannot opt the operator in or bypass the whole-repository read grant.
     const refusal=hostCheckRefusal(this.store.get(requestId).assignment,repo,checkId,expectedSpec,excludedPathsAbsent(dir,this.store.get(requestId).assignment));
@@ -1793,8 +1923,13 @@ export class Workspace {
     const budgets=parseHostBudget(spec.host_budget);
     budgets.wall_ms=Math.min(budgets.wall_ms,spec.timeout_ms??budgets.wall_ms);
     budgets.output_bytes=Math.min(budgets.output_bytes,spec.output_bytes??budgets.output_bytes);
-    return runHostBudget({dir,budgets,...(checkRunId?{checkRunId,receiptDir:path.join(root,'host-receipts')}:{}),maskPaths:spec.maskPaths,sourceExemptions:spec.sourceExemptions,
-      phases:[...(spec.install_argv?[{name:'install',argv:spec.install_argv}]:[]),{name:'check',argv:command}],
+    if(spec.first_party_build) {
+      const fresh=hostCheckAuthorization(repo,checkId,expectedSpec,this.store.get(requestId).assignment);
+      if(fresh.refusal||JSON.stringify(fresh.spec?.first_party_build)!==JSON.stringify(spec.first_party_build))
+        throw new Error('first_party_build_authority_changed');
+    }
+    return runHostBudget({dir,budgets,...(executionInputSha256?{executionInputSha256}:{}),...(checkRunId?{checkRunId,receiptDir:path.join(root,'host-receipts')}:{}),firstPartyBuild:spec.first_party_build,maskPaths:spec.maskPaths,sourceExemptions:spec.sourceExemptions,
+      onStarted,phases:[...(spec.install_argv?[{name:'install',argv:spec.install_argv}]:[]),{name:'check',argv:command}],
       cancelled:cancelled??(()=>this.store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(requestId)?.status!=='claimed')});
   }
 
@@ -1816,15 +1951,21 @@ export class Workspace {
       const matches=check.status!=='busy'&&diff.sha256!==null&&(check.evidence?check.evidence.input_diff_sha256:check.diff_sha256)===diff.sha256;
       return {...check,id:check.check_run_id,applies_to_current_diff:matches,matches_current_diff:matches};
     });
-    const checks_skipped=this.store.db.prepare("SELECT reason,at FROM lifecycle_events WHERE request_id=? AND claim_id=? AND type='check_skipped' ORDER BY id").all(requestId,claimId).map(({reason,at})=>({reason:redactOutput(String(reason).replace(/^check_id=[^;]*;/,'')).slice(0,200),at}));
-    let display=redactSecrets(diff.patch).text;
-    if(/^GIT binary patch$/m.test(diff.patch)) display='[binary diff withheld; owner patch required]';
+    const checks_skipped=this.store.db.prepare("SELECT reason,at FROM lifecycle_events WHERE request_id=? AND claim_id=? AND type='check_skipped' ORDER BY id").all(requestId,claimId).map(({reason,at})=>({reason:redactOutput(String(reason).replace(/^(?:diff_sha256=[a-f0-9]{64};)?(?:check_id=[^;]*;)?/,'')).slice(0,200),at}));
+    // A read-only job's excluded files stay out of the diff it is shown, as read_file keeps them out of reach.
+    const shown=a.assignment.execution_scope==='implementation'?{text:diff.patch,withheld:false}:withoutExcludedSections(diff.patch,a.assignment.scope_excluded,diff.omissions,diff.paths);
+    let display=redactSecrets(shown.text).text;
+    if(/^GIT binary patch$/m.test(shown.text)) display='[binary diff withheld; owner patch required]';
+    if(shown.withheld) display='[diff withheld: an excluded file could not be separated from it; owner patch required]';
     if(diff.patch) {
       // Ordinary hunks may start inside a PEM body. Inspect complete tracked context
       // before displaying any hunk; the owner-only patch and its digest stay intact.
       try {
         const full=git(['-C',dir,'diff','--no-ext-diff','--no-textconv','--unified=2147483647',this.diffFilter(a.assignment)?'HEAD':input.base_sha]);
-        if(privateKeyHeader.test(full)) display='[redacted secret: diff contains private key material; owner patch required]';
+        // A read-only job's excluded files are never shown, so only the sections it may see are scanned.
+        const scanned=a.assignment.execution_scope==='implementation'?{text:full,withheld:false}:withoutExcludedSections(full,a.assignment.scope_excluded,[],diff.paths);
+        if(scanned.withheld) display='[diff withheld: an excluded file could not be separated from it; owner patch required]';
+        else if(privateKeyHeader.test(scanned.text)) display='[redacted secret: diff contains private key material; owner patch required]';
       } catch { display='[diff preview unavailable: complete secret scan failed]'; }
     }
     return redactOutput({base_sha:input.base_sha,head_sha:input.head_sha||null,execution:a.execution,...(checks.some(c=>c.evidence)?{not_identified:NOT_IDENTIFIED}:{}),output_redaction_version:1,diff_sha256:diff.sha256,...(diffError?{diff_unavailable:diffError}:{}),diff_bytes:diff.bytes,diff_omissions:diff.omissions.slice(0,CHANGED_PATHS_SHOWN),diff_omissions_total:diff.omissions.length,diff_preview:display.slice(0,32768),diff_preview_applicable:false,...this.availableChecksResponse(a.assignment,dir,a.execution),checks,checks_skipped,artifacts});
@@ -1834,6 +1975,149 @@ export class Workspace {
     try {return this.store.transaction(()=>this.snapshotInTransaction(requestId,claimId,subject,worker,cleanup=>rollback.push(cleanup)));}
     catch(error) {for(const cleanup of rollback)cleanup();throw error;}
   }
+  verifyCommittedMaterialization(requestId,reportId,candidate) {
+    const frozen=readFrozenRequirements(this.store.db,requestId);
+    if(!frozen) return null;
+    const stillPermitted=checkId=>isCheckStillPermitted(frozen,this.store.readOwnerVerificationConfig(),checkId);
+    const readTreeDigest=seal=>{
+      if(seal.request_id!==requestId||seal.report_id!==reportId||seal.tree_digest!==candidate.tree_digest||
+        seal.materialized_path!==candidate.materialized_path) return null;
+      return recheckDelegatedCandidate(materializedCandidates,candidate).tree_digest;
+    };
+    return scheduleCommittedVerification(this.store,{requestId,reportId,readRequirements:()=>frozen,
+      stillPermitted,readTreeDigest,
+      runCheck:async ({check_id,run_id,materialized_path})=>{
+        const notRun=reason=>({state:'not_run',reason});
+        if(!recheckDelegatedCandidate(materializedCandidates,candidate).ok) return notRun('candidate_changed');
+        const job=this.store.get(requestId);
+        const admissionRefusal=verificationLaunchRefusal(frozen,check_id,job.execution);
+        if(admissionRefusal) return notRun(admissionRefusal);
+        const assignment=job.assignment;
+        const authorization=hostCheckAuthorization(frozen.repo,check_id,null,assignment);
+        if(authorization.refusal) return notRun('check_not_allowlisted');
+        if(!stillPermitted(check_id)) return notRun('check_not_allowlisted');
+        // This is an opt-in per-run attestation, not a capability claimed by
+        // ordinary mutable checks on the same backend.
+        const backend=hostBackend(), input=candidate.execution_input_sha256;
+        if(backend.name!=='linux-bwrap-systemd'||backend.capabilities.runner_observed_evidence!=='verified'||
+          typeof input!=='string'||!/^[a-f0-9]{64}$/.test(input))
+          return notRun('host_immutable_snapshot_unavailable');
+        const spec=authorization.spec;
+        const executionRefusal=verificationLaunchRefusal(frozen,check_id,job.execution,spec);
+        if(executionRefusal) return notRun(executionRefusal);
+        const refusal=hostCheckRefusal(assignment,frozen.repo,check_id,spec);
+        if(refusal) return notRun(refusal.startsWith('scope_paths')?'scope_paths_read_isolation_unavailable':'host_execution_unavailable');
+        const scratch=fs.mkdtempSync(path.join(root,'candidate-check-'));
+        try {
+          const mask=sensitiveMasks(materialized_path,frozen.repo,scratch);
+          if(mask.policyError||mask.paths.length||mask.sourceExemptions.length)
+            return notRun('scope_paths_read_isolation_unavailable');
+          const hosted=await this.runConfined(requestId,materialized_path,spec.argv,{...spec,maskPaths:[],sourceExemptions:[]},{
+            repo:frozen.repo,checkId:check_id,expectedSpec:spec,checkRunId:'check_'+run_id,executionInputSha256:input,
+            cancelled:()=>!stillPermitted(check_id)||
+              readPrivateMaterializedCandidate(this.store.db,requestId)?.tree_digest!==candidate.tree_digest});
+          if(!recheckDelegatedCandidate(materializedCandidates,candidate).ok) return notRun('candidate_changed');
+          if(!stillPermitted(check_id)) return notRun('check_not_allowlisted');
+          const current=hostCheckAuthorization(frozen.repo,check_id,spec,assignment);
+          if(current.refusal||!matchesFrozenDefinition(frozen,check_id,current.spec))
+            return notRun('verification_definition_changed');
+          if(hosted.check_busy===true||hosted.error==='check_busy') return notRun('host_busy');
+          if(!hosted.stop?.verified) return notRun('host_stop_unverified');
+          if(hosted.error==='host_execution_input_mismatch'||(hosted.executionInputSha256&&hosted.executionInputSha256!==input))
+            return notRun('host_execution_input_mismatch');
+          if(hosted.executionInputSha256!==input) return notRun('host_immutable_snapshot_unavailable');
+          const phase=hosted.phases.find(item=>item.name==='check');
+          if(!phase||hosted.error||hosted.cancelled||hosted.timedOut||!Number.isInteger(phase.exit?.code))
+            return notRun('host_execution_unavailable');
+          return {state:'exited',exit_code:phase.exit.code,execution_input_sha256:input};
+        } finally {fs.rmSync(scratch,{recursive:true,force:true});}
+      }});
+  }
+
+
+  finishVerificationNotRun(requestId,reportId,reason,disposition='failed') {
+    return this.store.transaction(()=>settleVerificationWithoutRun(this.store.db,requestId,reportId,reason,this.store.stamp(),disposition));
+  }
+  recoverUnmaterializedVerification() {
+    // A restarted service never replays a possibly executed check blindly.
+    const stranded=this.store.db.prepare(`SELECT o.request_id,o.report_id,
+      json_extract(d.fields,'$.candidate.state') AS candidate
+      FROM delegated_result_obligations o JOIN delegated_results d USING(report_id)
+      WHERE o.kind='verification' AND o.state='open'`).all();
+    for(const row of stranded) {
+      if(row.candidate==='materialized')
+        this.finishVerificationNotRun(row.request_id,row.report_id,'verification_interrupted_unconfirmed','unresolved');
+      else this.finishVerificationNotRun(row.request_id,row.report_id,'verification_materialization_interrupted');
+    }
+  }
+
+  scheduleCommittedMaterialization(requestId,reportId,run=materializeDelegatedCandidateInWorker) {
+    const active=this.materializationInFlight??=new Set();
+    if(active.has(requestId)||this.verificationInFlight?.has(requestId)) return null;
+    if(active.size>=2||this.cleanupInFlight?.has(requestId)) {
+      this.finishVerificationNotRun(requestId,reportId,'verification_materialization_not_scheduled');
+      return null;
+    }
+    active.add(requestId);
+    const name='candidate-'+randomUUID().replaceAll('-','');
+    const building=this.materializingCandidateNames??=new Set();
+    building.add(name);
+    return new Promise(resolve=>setImmediate(resolve)).then(async()=>{
+      const row=this.store.db.prepare(`SELECT r.claim_id,r.workspace_evidence,rr.body,c.epoch,w.path
+        FROM reports r JOIN assignments a USING(request_id)
+        JOIN delegated_result_receipts rr ON rr.report_id=r.receipt_id AND rr.request_id=r.request_id
+        JOIN claims c ON c.request_id=r.request_id AND c.claim_id=r.claim_id
+        JOIN workspaces w ON w.request_id=r.request_id
+        WHERE r.request_id=? AND r.receipt_id=? AND r.late=0 AND a.status='finished'`).get(requestId,reportId);
+      if(!row||row.path!==path.join(worktrees,requestId)) return null;
+      const sealedPatch=JSON.parse(row.body).candidate;
+      const baseSha=JSON.parse(row.workspace_evidence??'null')?.base_sha;
+      if(!sealedPatch?.artifact_id||!baseSha||sealedPatch.size>16*1024*1024) return null;
+      const mirror=savedWorkspaceMirror(row.path,requestId);
+      if(!mirror) return null;
+      const stored=this.artifact(sealedPatch.artifact_id,requestId);
+      if(stored.row.kind!=='patch'||stored.row.claim_id!==row.claim_id||
+        stored.row.origin_claim_id!==row.claim_id||stored.row.origin_epoch!==row.epoch||
+        stored.row.sha256!==sealedPatch.sha256||stored.bytes.length!==sealedPatch.size) return null;
+      fs.mkdirSync(materializedCandidates,{recursive:true,mode:0o700});
+      const result=await run({root:materializedCandidates,mirror,workerWorkspace:row.path,directory_name:name,
+        request_id:requestId,report_id:reportId,base_sha:baseSha,patch_sha256:sealedPatch.sha256,patch:stored.bytes});
+      const binding=bindFinishMaterialization({request_id:requestId,report_id:reportId,claim_id:row.claim_id,epoch:row.epoch,
+        base_sha:baseSha,patch_sha256:sealedPatch.sha256,...result},
+        {requestId,claimId:row.claim_id,epoch:row.epoch,sealedPatch,baseSha});
+      let updated=false;
+      try {
+        if(!binding) return null;
+        updated=this.store.transaction(()=>this.store.db.prepare(`UPDATE delegated_results
+          SET fields=json_set(fields,'$.candidate',json(?))
+          WHERE report_id=? AND request_id=? AND json_type(fields,'$.candidate') IS NULL
+            AND EXISTS(SELECT 1 FROM reports r JOIN assignments a USING(request_id)
+              WHERE r.receipt_id=? AND r.request_id=? AND r.claim_id=? AND r.late=0 AND a.status='finished')`)
+          .run(JSON.stringify(binding.candidate),reportId,requestId,reportId,requestId,row.claim_id).changes===1);
+        if(updated&&binding.candidate.state==='materialized') {
+          // Keep this candidate while proving it, without occupying a
+          // materialization slot. The host owns separate check admission.
+          const verifying=this.verificationInFlight??=new Set();
+          verifying.add(requestId);
+          active.delete(requestId);
+          try { await this.verifyCommittedMaterialization(requestId,reportId,binding.candidate); }
+          finally { verifying.delete(requestId); }
+        }
+        return updated?binding.candidate:null;
+      } finally {
+        if(result?.candidate&&(!updated||binding?.candidate?.state!=='materialized'))
+          removeDelegatedCandidate(materializedCandidates,result.candidate);
+      }
+    }).then(candidate=>{
+      this.finishVerificationNotRun(requestId,reportId,candidate?.state==='materialized'?
+        'verification_not_settled':'verification_materialization_unavailable');
+      return candidate;
+    }).catch(error=>{
+      this.finishVerificationNotRun(requestId,reportId,'verification_interrupted');
+      throw error;
+    }).finally(()=>{ building.delete(name);active.delete(requestId); });
+  }
+
   snapshotInTransaction(requestId,claimId,subject,worker,onRollback) {
     if(!this.store.db.isTransaction)throw new Error('snapshot requires a caller-owned transaction');
     if(this.activeChecks.has(requestId))throw new Error('check still running');

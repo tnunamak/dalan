@@ -125,6 +125,90 @@ try {
   assert.equal(flapNotices.length, 1, 'flap does not duplicate initial alert');
   await m.close();
 
+  // Two processes can observe the same episode while the first publisher still waits for a reply.
+  let enteredPublish, releasePublish;
+  const entered=new Promise(resolve=>{enteredPublish=resolve;});
+  const delayed=new Promise(resolve=>{releasePublish=resolve;});
+  const delayedMonitor=monitor('late-publish-closed.sqlite',async()=>{enteredPublish();return delayed;});
+  const recoveryMonitor=monitor('late-publish-closed.sqlite',async()=>assert.fail('a closed episode cannot send a reminder'));
+  const publishing=tick(delayedMonitor,5*minute+1);
+  await entered;
+  try {
+    await heartbeat(recoveryMonitor);
+    await recoverSteadily(recoveryMonitor);
+    advance(minute);
+    await heartbeat(recoveryMonitor);
+    assert.equal(recoveryMonitor.status().active_episode_id,null);
+    releasePublish({accepted:true});
+    await publishing;
+    const closed=delayedMonitor.status().episodes[0];
+    assert.equal(closed.initial_state,'sent','keep evidence of the actual late publication');
+    assert.equal(closed.reminder_state,'suppressed_recovered','late publication must not reopen reminder work');
+  } finally {
+    releasePublish({accepted:true});
+    await publishing;
+    await delayedMonitor.close();
+    await recoveryMonitor.close();
+  }
+
+  // A late definite failure must not rearm the closed episode, including on restart.
+  for (const phase of ['initial','reminder']) {
+    const db = `late-config-${phase}.sqlite`;
+    let entered, release, sends=0, restarted;
+    const inFlight = new Promise(resolve=>{ entered=resolve; });
+    const delayedFailure = new Promise(resolve=>{ release=resolve; });
+    const sender = monitor(db, async()=>{
+      if (++sends === 1 && phase === 'reminder') return {accepted:true};
+      entered();
+      return delayedFailure;
+    });
+    const recovery = monitor(db, async()=>assert.fail('recovered episode cannot send'));
+    const start = async()=>{
+      await tick(sender,5*minute+1);
+      if (phase === 'reminder') await tick(sender,120*minute);
+    };
+    const sending = start();
+    try {
+      await inFlight;
+      const id=sender.status().active_episode_id;
+      await heartbeat(recovery);
+      await recoverSteadily(recovery);
+      advance(minute);
+      await heartbeat(recovery);
+      assert.equal(recovery.status().active_episode_id,null);
+      release({status:307});
+      await sending;
+      for (let i=0;i<3;i++) { advance(minute); await heartbeat(recovery); }
+      const before=sender.status().episodes[0];
+      assert.equal(before.id,id);
+      assert(before.closed_at);
+      assert.equal(before.last_error,'publisher_redirect_http_307');
+      // Reopen a row left in the legacy state by a prior monitor build.
+      const oldDb=new DatabaseSync(path.join(root,db));
+      try {
+        const state=phase==='initial'?'initial_state':'reminder_state';
+        oldDb.prepare(`UPDATE episodes SET ${state}='configuration_error' WHERE id=? AND closed_at IS NOT NULL`).run(id);
+      } finally { oldDb.close(); }
+      restarted=monitor(db,async()=>assert.fail('restart cannot resend a closed episode'));
+      await heartbeat(restarted);
+      const after=restarted.status().episodes[0];
+      assert.equal(after.id,id);
+      assert.equal(after.closed_at,before.closed_at);
+      assert.equal(after.last_error,'publisher_redirect_http_307');
+      assert.equal(after.initial_state,phase==='initial'?'suppressed_recovered':'sent');
+      assert.equal(after.reminder_state,'suppressed_recovered');
+      assert.equal(before[phase+'_state'],'suppressed_recovered','late configuration failure is evidence, not pending work');
+      assert.equal(restarted.status().active_episode_id,null);
+      assert.equal(sends,phase==='initial'?1:2);
+    } finally {
+      release({status:307});
+      await sending;
+      await restarted?.close();
+      await sender.close();
+      await recovery.close();
+    }
+  }
+
   m = monitor('late-heartbeat.sqlite', async () => ({ accepted: true }));
   await tick(m, 5 * minute + 1);
   await heartbeat(m);

@@ -769,7 +769,7 @@ async function startServer(name, workers, { allowed = 'owner', rawWorkers = null
   if (!reuse) {
   fs.mkdirSync(path.join(home, 'bin'), { recursive: true }); fs.mkdirSync(config, { recursive: true });
   fs.writeFileSync(path.join(config, 'oauth.env'), `OAUTH_ISSUER=${issuer}\nOAUTH_AUDIENCE=${audience}\nOAUTH_JWKS_URI=${issuer.replace('/realm', '/jwks')}\nOAUTH_ALLOWED_SUBJECTS=${allowed}\n`, { mode: 0o600 });
-  fs.writeFileSync(path.join(config, 'limits.json'), JSON.stringify({ max_claimed_outer_assignments: 3 }), { mode: 0o600 }); // room for queue hints to name a next job
+  fs.writeFileSync(path.join(config, 'limits.json'), JSON.stringify({ max_claimed_outer_assignments: 3, owner_thread_id: "thread_owner_fixture" }), { mode: 0o600 }); // room for queue hints to name a next job
   fs.writeFileSync(path.join(config, 'alerts.env'), `NTFY_URL=http://127.0.0.1:${ntfy.address().port}/alert\n`, { mode: 0o600 });
   // An install that predates workers.json already has a database; a bare home does not (and must name its worker).
   if (!workers && !rawWorkers && !envOverrides.NO_EXISTING_DB) { fs.mkdirSync(path.join(home, '.local/share/dot-bridge'), { recursive: true }); { const fixture = new DatabaseSync(path.join(home, '.local/share/dot-bridge/bridge.db')); fixture.exec('PRAGMA user_version=1'); fixture.close(); } }
@@ -1350,6 +1350,66 @@ await check('HTTP mixed-scope list, claim and late-finish hints have no phantom 
   } finally {await server.stop();}
 });
 
+await check('authenticated refill: one finished slot lists the queue head and claims exactly one back to zero free lanes', async () => {
+  const refill = await startServer('refill-slot', liveProfile); // limits.json in startServer caps claimed assignments at three
+  try {
+    assert.notEqual(refill.port, null, `server did not start: ${refill.stderr}`);
+    const active = Array.from({ length: 3 }, () => rid('refill-active'));
+    const eligible = Array.from({ length: 8 }, () => rid('refill-eligible'));
+    const control = rid('refill-control');
+    const grants = [];
+    for (const id of active) {
+      assert.equal(refill.submit(id, 'dot').code, 0);
+      const claimed = await refill.tool(T.dot, 'claim', { request_id: id, claimant: 'refill-fixture' });
+      assert.equal(claimed.ok, true, claimed.error);
+      grants.push(claimed.value);
+    }
+    assert.equal(grants[2].free_lanes, 0, 'three active grants fill the cap of three');
+    for (const id of eligible) assert.equal(refill.submit(id, 'dot').code, 0);
+    assert.equal(refill.submit(control, 'lark').code, 0);
+
+    const listedIds = listed => listed.value.assignments.map(a => a.request_id);
+    const before = await refill.tool(T.dot, 'list_pending');
+    assert.equal(before.ok, true, before.error);
+    assert.equal(before.value.free_lanes, 0, 'no free lane before the finish');
+    assert.deepEqual(listedIds(before), eligible, 'exactly the eight eligible jobs are listed, oldest first');
+    assert.deepEqual((before.value.next_queued ?? []).map(x => x.request_id), [], 'no queue head is offered at zero free lanes');
+
+    const finished = await refill.tool(T.dot, 'finish', { request_id: active[0], claim_id: grants[0].claim_id, outcome: 'completed', summary: 'refill fixture', result: 'fixture' });
+    assert.equal(finished.ok, true, finished.error);
+    assert.deepEqual((finished.value.next_queued ?? []).map(x => x.request_id), [eligible[0]], 'the finish hint names only the queue head for the one freed slot');
+
+    const listedAt = Date.now();
+    const after = await refill.tool(T.dot, 'list_pending');
+    assert.equal(after.ok, true, after.error);
+    assert.equal(after.value.free_lanes, 1, 'exactly one lane is free after one finish');
+    assert.deepEqual(listedIds(after), eligible, 'the same eight eligible jobs remain listed, oldest first');
+    assert.deepEqual((after.value.next_queued ?? []).map(x => x.request_id), [eligible[0]], 'the listing offers only the expected queue head ID');
+
+    const refilled = await refill.tool(T.dot, 'claim', { request_id: eligible[0], claimant: 'refill-fixture' });
+    console.log(`OBSERVE refill listing-to-claim interval ${Date.now() - listedAt}ms`);
+    assert.equal(refilled.ok, true, refilled.error);
+    assert.equal(refilled.value.request_id, eligible[0], 'exactly the queue head was claimed');
+    assert.equal(refilled.value.free_lanes, 0, 'the refill returns to zero free lanes');
+    assert.equal(refilled.value.queued_after_claim, 7, 'seven eligible jobs remain queued after the refill');
+    assert.deepEqual((refilled.value.next_queued ?? []).map(x => x.request_id), [], 'no further queue head is offered at zero free lanes');
+
+    const settled = await refill.tool(T.dot, 'list_pending');
+    assert.equal(settled.ok, true, settled.error);
+    assert.equal(settled.value.free_lanes, 0);
+    assert.deepEqual(listedIds(settled), eligible.slice(1), 'exactly the seven remaining eligible jobs are listed');
+
+    const other = await refill.tool(T.lark, 'list_pending');
+    assert.equal(other.ok, true, other.error);
+    assert.deepEqual(listedIds(other), [control], 'the other worker still sees only its own job');
+    const ghost = rid('refill-ghost');
+    const crossWorker = await refill.tool(T.lark, 'claim', { request_id: eligible[1], claimant: 'refill-fixture' });
+    const missing = await refill.tool(T.lark, 'claim', { request_id: ghost, claimant: 'refill-fixture' });
+    assert.equal(crossWorker.ok, false, 'the other worker claimed an eligible job that is not its own');
+    assert.equal(crossWorker.error, missing.error, 'a direct cross-worker claim fails exactly as for a nonexistent ID');
+  } finally { await refill.stop(); }
+});
+
 await check('HTTP worker client rotation restores wakes with the stable ID; legacy subscription ID is unchanged',async()=>{
   let server=await startServer('client-rotation',liveProfile);
   const params={name:'assignment.available',arguments:{},delivery:{mode:'webhook',url:`http://127.0.0.1:${hookServer.address().port}/rotation`,secret:`whsec_${randomBytes(32).toString('base64')}`}};
@@ -1590,13 +1650,13 @@ await check('migration identity is durable from a synthesized schema 34; abandon
   }
   const file=path.join(root,'identity-synthesized.db'),old=new Store(file);preWorkerFixture(old);
   assert.equal(old.db.prepare('PRAGMA user_version').get().user_version,34);old.db.close();
-  const next=new Store(file);assert.equal(next.db.prepare('PRAGMA user_version').get().user_version,78);
+  const next=new Store(file);assert.equal(next.db.prepare('PRAGMA user_version').get().user_version,82);
   assert.equal(next.db.prepare('SELECT identity FROM schema_migrations').get().identity,'s1v2-worker-facts-20261022');next.db.close();
 });
 
 await historicalCheck('migration identity is durable from the pre-public base release',[BASE_COMMIT],async()=>{
   const Old=await baseStore(),file=path.join(root,'identity.db');new Old(file).db.close();
-  const next=new Store(file);assert.equal(next.db.prepare('PRAGMA user_version').get().user_version,78);
+  const next=new Store(file);assert.equal(next.db.prepare('PRAGMA user_version').get().user_version,82);
   assert.equal(next.db.prepare('SELECT identity FROM schema_migrations').get().identity,'s1v2-worker-facts-20261022');next.db.close();
 });
 
@@ -1604,7 +1664,7 @@ await check('an identified review-build version 35 DB drops the obsolete subscri
   const file=path.join(root,'review-v35.db'),old=new Store(file);
   old.db.exec("ALTER TABLE subscriptions ADD COLUMN lane_key TEXT NOT NULL DEFAULT 'old-lane'; CREATE TRIGGER subscriptions_lane_key_immutable BEFORE UPDATE OF lane_key ON subscriptions BEGIN SELECT RAISE(ABORT,'immutable'); END;");old.db.close();
   const next=new Store(file);
-  assert.equal(next.db.prepare('PRAGMA user_version').get().user_version,78);
+  assert.equal(next.db.prepare('PRAGMA user_version').get().user_version,82);
   assert.equal(next.db.prepare("SELECT 1 FROM pragma_table_info('subscriptions') WHERE name='lane_key'").get(),undefined);next.db.close();
 });
 
@@ -1622,7 +1682,7 @@ await historicalCheck('migration marks unsupported base subjects unknown and den
   assert.equal(next.rollingUsage().claims_last_hour,0);assert.equal(next.rollingUsage().tool_calls_last_hour,0);next.db.close();
 });
 
-await historicalCheck('v0.2.0 live claim survives upgrade to schema 78',['v0.2.0'], async () => {
+await historicalCheck('v0.2.0 live claim survives upgrade to schema 82',['v0.2.0'], async () => {
   const OldStore = await baseStore('v0.2.0');
   const file = path.join(root, 'upgrade-020-live-claim.db');
   const now = Date.parse('2026-11-01T00:00:00Z');
@@ -1653,7 +1713,7 @@ await historicalCheck('v0.2.0 live claim survives upgrade to schema 78',['v0.2.0
     old.db.close(); old = null;
 
     current = new Store(file, options);
-    assert.equal(current.db.prepare('PRAGMA user_version').get().user_version,78);
+    assert.equal(current.db.prepare('PRAGMA user_version').get().user_version,82);
     const migrated = current.get(inFlight);
     assert.equal(migrated.status, 'claimed');
     assert.equal(migrated.claim.state, 'active');

@@ -9,7 +9,15 @@ import http from 'node:http';
 import {test} from 'node:test';
 import {spawn} from 'node:child_process';
 import {generateKeyPairSync} from 'node:crypto';
-import {registerSecret,redactLogEntry,redactOutput} from '../src/redaction.mjs';
+import {publicChallengeParameterValue,registerSecret,redactLogEntry,redactOutput} from '../src/redaction.mjs';
+
+// Use ordinary inert text and test the value boundary directly.
+assert.equal(publicChallengeParameterValue('resource_metadata=','https://example.test/metadata'),true);
+assert.equal(publicChallengeParameterValue('resource_metadata=','not a metadata URL'),false);
+assert.equal(publicChallengeParameterValue('resource_metadata=','https://example.invalid/.well-known/oauth-protected-resource'),true);
+assert.equal(publicChallengeParameterValue('error_description=','Read the public docs.'),true);
+assert.equal(publicChallengeParameterValue('error_description=','This request has no usable credential.'),true);
+assert.equal(publicChallengeParameterValue('error_description=','PUBLIC-DIAGNOSTIC-LABEL-WITHOUT-SEPARATION'),false);
 
 test('credential fields mask whole structured values', () => {
   const input = {
@@ -196,4 +204,17 @@ test('redaction matrix: normal text passes every sink unchanged',async() => {
     await new Promise(r=>admin.close(r));
     fs.rmSync(home,{recursive:true,force:true});
   }
+});
+
+test('artifact scan distinguishes an OAuth challenge parameter name from a bearer value',async()=>{
+  const {artifactSecretRule,registerSecret}=await import('../src/redaction.mjs');
+  const publicChallenge=['Bearer','resource_metadata="https://unit.invalid/metadata"'].join(' ');
+  const input=Buffer.from("{'www-authenticate':'"+publicChallenge+"'}");
+  assert.equal(artifactSecretRule(input),null);
+  const opaque='fixture-only-opaque-value-77831';
+  const supplied=['Bearer',opaque].join(' ');
+  assert.equal(artifactSecretRule(Buffer.from('Authorization: '+supplied)),'bearer_credential');
+  assert.equal(artifactSecretRule(Buffer.from('WWW-Authenticate: '+publicChallenge+'\nAuthorization: '+supplied)),'bearer_credential');
+  registerSecret(opaque);
+  assert.equal(artifactSecretRule(Buffer.from('WWW-Authenticate: '+publicChallenge.replace('metadata"',opaque+'"'))),'registered_credential');
 });

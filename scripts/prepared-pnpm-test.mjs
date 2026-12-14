@@ -15,7 +15,8 @@ const root = fs.realpathSync(fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'pnp
 const realHome = process.env.HOME;
 const thaw = dir => { try { const st = fs.lstatSync(dir); if (!st.isDirectory() || st.isSymbolicLink()) return; fs.chmodSync(dir, 0o700); for (const name of fs.readdirSync(dir)) thaw(path.join(dir, name)); } catch {} };
 process.on('exit', () => { thaw(root); fs.rmSync(root, { recursive: true, force: true }); });
-const { preparePnpm, resolvePreparedPnpm, pnpmUnsupportedReason, pnpmUnsupported, pnpmInputFiles, parseLock, workspaceYamlReason } = await import('../src/prepared-pnpm.mjs');
+const { preparePnpm, resolvePreparedPnpm, pnpmUnsupportedReason, pnpmUnsupported, pnpmInputFiles, parseLock, workspaceGlobs, workspaceYamlReason } = await import('../src/prepared-pnpm.mjs');
+const { parseYamlStrict } = await import('../src/yaml-subset.mjs');
 const { validateTree, freezeTree, npmCliPath } = await import('../src/prepared-node-modules.mjs');
 const { markUsed } = await import('../src/prepared-node-modules.mjs');
 const { pruneNodeStore } = await import('../src/prepared-store-prune.mjs');
@@ -89,6 +90,22 @@ const lockText = (importers = ['.', 'packages/w1']) => `lockfileVersion: '9.0'\n
 const reasonOf = (files) => pnpmUnsupportedReason(name => files[name] === undefined ? null : Buffer.from(files[name]));
 const base = (extra = {}) => ({ 'pnpm-lock.yaml': lockText(), 'package.json': JSON.stringify({ packageManager: 'pnpm@12.0.0' }), 'pnpm-workspace.yaml': 'packages:\n  - "packages/*"\n', ...extra });
 
+test('ambiguous policy-sensitive lock keys are refused before preparation',()=>{
+  const root=lockText();
+  for(const key of ['specifier','version','patchedDependencies','integrityTarget']) {
+    const quoted=root+'\n"'+key+'": literal\n';
+    const spaced=root+'\n'+key+' : literal\n';
+    assert.match(parseLock(quoted).error,/non-canonical/);
+    assert.match(parseLock(spaced).error,/non-canonical/);
+  }
+  assert.match(parseLock(root+'\nsettings: { harmless: true }\n').error,/inline pnpm lock settings/);
+  assert.match(parseLock(root+'\nsettings:\n  { harmless: true }\n').error,/inline pnpm lock settings/);
+  assert.match(parseLock(root+'\n"settings":\n  harmless: true\n').error,/non-canonical settings/);
+  assert.equal(parseLock('\uFEFF'+root).error,undefined);
+  assert.equal(parseLock('\uFEFFpatchedDependencies: {}\n'+root).patched,true);
+  assert.equal(parseLock(root).error,undefined);
+});
+
 
 test('metadata readers refuse YAML features outside the supported literal format', () => {
   const reason = /YAML anchors, aliases, tags, explicit keys and block scalars are unsupported/;
@@ -103,12 +120,15 @@ test('metadata readers refuse YAML features outside the supported literal format
   ];
   for (const yaml of neutral) {
     assert.match(parseLock(lockText() + '\n' + yaml + '\n').error, reason, yaml);
+    assert.ok(parseYamlStrict(yaml + '\n').error, yaml);
     assert.match(workspaceYamlReason(yaml + '\n'), reason, yaml);
     assert.match(reasonOf(base({ 'pnpm-workspace.yaml': yaml + '\n' })), reason, yaml);
   }
   assert.match(parseLock('---\ncolor: &label blue\n---\n' + lockText()).error, reason, 'the lock guard covers both documents');
 });
 test('workspace metadata requires an unindented mapping before indented content', () => {
+  assert.match(parseYamlStrict('  packages: []\n').error, /must start without indentation/);
+  assert.deepEqual(parseYamlStrict('- packages/*\n').docs, [['packages/*']]);
   const reason = /must start with an unindented mapping key/;
   for (const yaml of ['  packages:\n    - packages/*\n', '# comment\n\n  shade: blue\npackages:\n  - packages/*\n',
     '---\n  packages:\n    - packages/*\n', '- packages/*\n', 'packages: []\n---\n  shade: blue\n']) {
@@ -118,10 +138,62 @@ test('workspace metadata requires an unindented mapping before indented content'
 });
 test('metadata readers keep plain globs, quoted stars and literal indicator characters', () => {
   const yaml = "# comment: &literal\n---\npackages:\n  - packages/*\n  - '*'\n  - 'packages/!color'\npublicHoistPattern: ['*', \"? * & ! | >\", 'it''s *'] # *literal\n";
+  assert.deepEqual(parseYamlStrict(yaml).docs, [new Map([
+    ['packages', ['packages/*', '*', 'packages/!color']],
+    ['publicHoistPattern', ['*', '? * & ! | >', "it's *"]],
+  ])]);
   const lock = lockText().replaceAll('specifier: 1.0.0', "specifier: '*'");
   assert.equal(workspaceYamlReason(yaml), null);
   assert.deepEqual(parseLock(lock).importers, ['.', 'packages/w1']);
   assert.equal(reasonOf(base({ 'pnpm-lock.yaml': lock, 'pnpm-workspace.yaml': yaml })), null);
+});
+
+test('workspace admission uses the parsed package sequence from flow YAML', () => {
+  const workspace = "packages: ['packages/*', '!packages/example']\n";
+  assert.deepEqual(workspaceGlobs(workspace), ['packages/*', '!packages/example']);
+  assert.equal(workspaceYamlReason(workspace), null);
+  const linked = target => reasonOf(base({
+    'pnpm-workspace.yaml': workspace,
+    'pnpm-lock.yaml': lockText().replace('version: 1.0.0', 'version: link:' + target),
+  }));
+  assert.equal(linked('packages/new-package'), null);
+  assert.match(linked('packages/example'), /not workspace packages/);
+});
+
+test('workspace admission refuses duplicate unambiguous settings', () => {
+  assert.match(workspaceYamlReason('packages: []\npackages: []\n'), /duplicate key packages/);
+});
+
+test('workspace admission refuses an additional YAML document', () => {
+  assert.match(workspaceYamlReason('packages: []\n---\npackages: []\n'), /one document/);
+});
+
+test('strict workspace YAML parser refuses out-of-subset and malformed inputs with reasons', () => {
+  for (const [yaml, reason] of [
+    ['colors:\n  blue: light\n  "blue": dark\n', /duplicate key blue/],
+    ['colors: {blue: light, blue: dark}\n', /duplicate key blue/],
+    ['colors:\n  <<: plain\n', /merge keys/],
+    ['%YAML 1.2\n---\ncolors: []\n', /directives/],
+    ['colors:\n\t- blue\n', /tab indentation/],
+    ['colors: {[blue, green]: bright}\n', /non-scalar mapping keys/],
+    ['colors: [blue, green\n', /flow collection/],
+    ['colors: "blue\n', /unterminated quoted scalars/],
+    ['colors:\r  - blue\n', /line breaks other than LF/],
+    ['colors:\u2028  - blue\n', /line breaks other than LF/],
+    ['colors: "bl\\u0075e"\n', /escape sequences/],
+    ['colors: ' + '['.repeat(55) + 'blue' + ']'.repeat(55), /nesting/],
+  ]) assert.match(parseYamlStrict(yaml).error, reason, yaml);
+  assert.match(parseYamlStrict(null).error, /must be text/);
+});
+
+test('strict workspace YAML parser preserves single-document values and separates documents', () => {
+  assert.deepEqual(parseYamlStrict('\uFEFF---\r\ncolors:\r\n- blue\r\n- "green # leaves"\r\n').docs,
+    [new Map([['colors', ['blue', 'green # leaves']]])]);
+  assert.deepEqual(parseYamlStrict('---\ncolors: ["blue", green]\n---\ncount: 2\n').docs,
+    [new Map([['colors', ['blue', 'green']]]), new Map([['count', '2']])]);
+  assert.deepEqual(parseYamlStrict('choose: {"color":"blue # sky", shade: bright}\nnone:\n').docs,
+    [new Map([['choose', new Map([['color', 'blue # sky'], ['shade', 'bright']])], ['none', null]])]);
+  assert.match(workspaceYamlReason('preferWorkspacePackages: "false"\n'), /unsupported preferWorkspacePackages setting/);
 });
 
 test('lock parser: importers come from the project document of a two-document lock', () => {
@@ -148,6 +220,19 @@ test('repository settings that run code or reach other hosts are refused however
   assert.match(manifestReason({ configDependencies: { x: '1.0.0' } }), /pnpm\.configDependencies/);
   assert.equal(manifestReason({ overrides: { a: '1.0.0' } }), null);
   assert.match(reasonOf(base({ 'package.json': '{not json' })), /valid JSON/);
+});
+test('strict workspace YAML parser reads the pdpp-style settings fixture as values', () => {
+  const yaml = 'packages:\n  - "packages/*"\noverrides:\n  a: 1.0.0\n  "@pdpp/x": "workspace:*"\n' +
+    '# comment\npublicHoistPattern:\n  - "@types/react"\nchildConcurrency: 1\nallowBuilds:\n  "esbuild": true\n' +
+    'minimumReleaseAgeExclude:\n  - a@1.0.0\n';
+  assert.deepEqual(parseYamlStrict(yaml).docs, [new Map([
+    ['packages', ['packages/*']],
+    ['overrides', new Map([['a', '1.0.0'], ['@pdpp/x', 'workspace:*']])],
+    ['publicHoistPattern', ['@types/react']],
+    ['childConcurrency', '1'],
+    ['allowBuilds', new Map([['esbuild', 'true']])],
+    ['minimumReleaseAgeExclude', ['a@1.0.0']],
+  ])]);
 });
 test('git, URL, directory and runtime resolutions are refused in block layout as well as one line', () => {
   const block = entry => reasonOf(base({ 'pnpm-lock.yaml': lockText() + entry }));
@@ -214,6 +299,18 @@ function localArchiveFixture() {
 }
 const localRead = files => name => files[name] === undefined ? null : Buffer.isBuffer(files[name]) ? files[name] :
   Buffer.from(typeof files[name] === 'string' ? files[name] : JSON.stringify(files[name]));
+
+test('canonical workspace tarball peer variants keep the same pinned archive',()=>{
+  const files=localArchiveFixture(), lock=files['pnpm-lock.yaml'];
+  const dependency=archiveName+'@file:'+archivePath;
+  const variant=lock.replace("version: '"+dependency+"'", "version: '"+dependency+"(fixture-peer@1.0.0)'")
+    .replace("snapshots:\n  '"+dependency+"':", "snapshots:\n  '"+dependency+"(fixture-peer@1.0.0)':")
+    .replace("      '"+archiveName+"': file:"+archivePath, "      '"+archiveName+"': file:"+archivePath+"(fixture-peer@1.0.0)");
+  const result=parseLock(variant);
+  assert.equal(result.error,undefined);
+  assert.deepEqual(result.archives.get(archivePath),parseLock(lock).archives.get(archivePath));
+  assert.equal(result.importerArchives.size,2);
+});
 test('local pnpm archive aliases, specifiers, overrides and snapshots share pinned bytes', () => {
   const files = localArchiveFixture(), lock = files['pnpm-lock.yaml'];
   const opened = [];
@@ -265,6 +362,15 @@ function writeLocalFixture(dir, files) {
     } else put(dir, name, value);
   }
 }
+
+test('an oversized local archive is refused before pnpm is started',()=>{
+  const dir=path.join(root,'local-tarball-oversized'), cacheDir=cacheOf('local-tarball-oversized-cache');
+  writeLocalFixture(dir,localArchiveFixture());
+  // Sparse fixture: never create or fetch a large package from outside the test.
+  fs.truncateSync(path.join(dir,archivePath),33*1024*1024);
+  assert.throws(()=>preparePnpm(dir,{cacheDir,env:{...process.env,PATH:path.join(root,'no-pnpm')}}),
+    {code:'dependencies_invalid',message:/compressed size limit/});
+});
 test('bad archive bytes and symlinks cannot reach pnpm or the prepared cache', () => {
   const dir = path.join(root, 'local-tarball-invalid'), cacheDir = cacheOf('local-tarball-invalid-cache');
   const files = localArchiveFixture(), target = path.join(dir, archivePath);
@@ -479,8 +585,18 @@ test('a pinned checkout prepares in a child; changed pnpm inputs name the first 
   git('init', '-q'); git('add', '-A'); git('commit', '-q', '-m', 'base');
   const baseSha = git('rev-parse', 'HEAD');
   const { Workspace } = await import('../src/workspace.mjs');
-  const saved = { HOME: process.env.HOME, registry: process.env.pnpm_config_registry, retries: process.env.pnpm_config_fetch_retries };
+  const saved = { HOME: process.env.HOME, registry: process.env.pnpm_config_registry, retries: process.env.pnpm_config_fetch_retries, path: process.env.PATH };
   Object.assign(process.env, { HOME: home, pnpm_config_registry: registryUrl, pnpm_config_fetch_retries: '0' });
+  // The version check must not depend on the host's pnpm: a shim on PATH answers
+  // --version with the pinned version and records every call, passing anything else
+  // to the real pnpm found before the shim was added.
+  const realPnpm = process.env.PATH.split(path.delimiter).map(part => path.join(part, 'pnpm')).find(candidate => { try { fs.accessSync(candidate, fs.constants.X_OK); return true; } catch { return false; } });
+  const shimBin = path.join(root, 'pinned-pnpm-bin'), shimLog = path.join(root, "pinned-pnpm's.log");
+  fs.mkdirSync(shimBin, { recursive: true });
+  const shellWord = value => "'" + value.replaceAll("'", "'\\''") + "'";
+  fs.writeFileSync(path.join(shimBin, 'pnpm'), `#!/bin/sh\necho "ARGS $*" >> ${shellWord(shimLog)}\nif [ "$1" = "--version" ]; then echo ${pnpmVersion}; exit 0; fi\n${realPnpm ? `exec ${shellWord(realPnpm)} "$@"` : `echo "no host pnpm for $*" >&2; exit 1`}\n`);
+  fs.chmodSync(path.join(shimBin, 'pnpm'), 0o755);
+  process.env.PATH = `${shimBin}${path.delimiter}${process.env.PATH}`;
   try {
     assert.equal(Workspace.prototype.dependenciesUnsupported.call({}, {}, dir), null);
     const lock = 'pnpm-lock.yaml', importer = 'packages/w1/package.json', yaml = 'pnpm-workspace.yaml';
@@ -505,9 +621,13 @@ test('a pinned checkout prepares in a child; changed pnpm inputs name the first 
     }, 'unchanged inputs still use the owner recovery error if preparation is missing');
     await check();
     assert.equal(resolvePreparedPnpm(dir, { cacheDir, env: offlineEnv() }).kind, 'pnpm');
+    const shimCalls = fs.readFileSync(shimLog, 'utf8');
+    assert.match(shimCalls, /^ARGS --version$/m, 'the version check went through the shim, not the host pnpm');
+    assert.match(shimCalls, /^ARGS fetch /m, 'the child fetch went through the shim');
+    assert.match(shimCalls, /^ARGS install /m, 'the child install went through the shim');
     fs.writeFileSync(path.join(dir, '.npmrc'), 'registry=https://evil.example/\n');
     assert.match(Workspace.prototype.dependenciesUnsupported.call({}, {}, dir), /\.npmrc/);
-  } finally { for (const [key, name] of [['HOME', 'HOME'], ['registry', 'pnpm_config_registry'], ['retries', 'pnpm_config_fetch_retries']]) { if (saved[key] === undefined) delete process.env[name]; else process.env[name] = saved[key]; } }
+  } finally { for (const [key, name] of [['HOME', 'HOME'], ['registry', 'pnpm_config_registry'], ['retries', 'pnpm_config_fetch_retries'], ['path', 'PATH']]) { if (saved[key] === undefined) delete process.env[name]; else process.env[name] = saved[key]; } }
 });
 
 // ---- prune ----

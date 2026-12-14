@@ -3,6 +3,9 @@ import { performance } from 'node:perf_hooks';
 import { redactNote } from './alerts.mjs';
 
 const responses = new WeakMap();
+// The path argument of a read_file or list_files call. Never part of the logged state unless that call fails for a path reason.
+const requestedPaths = new WeakMap();
+const PATH_ERROR = /file not found|outside scope_paths/i;
 
 // `worker` is the configured worker name the verified connection maps to (set after auth; null before it), so a call can be
 // attributed to one worker. It is a name from the owner's workers.json, never a client-provided string.
@@ -54,6 +57,8 @@ export function beginMcpOutcome(req, res, log, toolNames, authRequired) {
         // Only an ID-shaped request_id is logged (the same shape the bridge accepts); never the rest of the arguments.
         const requestId = rpc.params?.arguments?.request_id;
         if (state.tool !== 'unknown' && typeof requestId === 'string' && /^[-\w]{8,128}$/.test(requestId)) state.request_id = requestId;
+        const path = rpc.params?.arguments?.path;
+        if ((state.tool === 'read_file' || state.tool === 'list_files') && typeof path === 'string') requestedPaths.set(res, path);
       }
     },
   };
@@ -68,6 +73,9 @@ export function recordMcpResponse(res, value, bytes) {
   state.tool_error = typeof value?.result?.isError === 'boolean' ? value.result.isError : null;
   const text = value?.result?.content?.[0]?.text;
   state.tool_error_message = state.tool_error === true && typeof text === 'string' ? redactNote(text).slice(0, 300) : null;
+  // Log-only: the worker never gets this back. Names the path behind a not-found or out-of-scope error.
+  const path = requestedPaths.get(res);
+  if (state.tool_error === true && path !== undefined && PATH_ERROR.test(String(text))) state.requested_path = redactNote(path).slice(0, 300);
   state.response_kind = value?.jsonrpc === '2.0' ? (value.error ? 'rpc_error' : 'rpc_result') : 'other_json';
 }
 

@@ -584,9 +584,10 @@ registerCase(16, async () => fixture(async f => {
   assert.equal(settled,false);
   f.rows.get('review_progress').progress=[{note:'Stored progress',created_at:'2026-01-01T00:00:00Z'}];
   await waitFor(()=>a.rawText('agent_message_chunk').includes('Stored progress'),'stored progress relay');
-  await sleep(100);
-  assert.equal(a.rawText('agent_message_chunk').match(/Stored progress/g).length,1);
+  const storedProgressPoll=polls;
+  await waitFor(()=>polls>storedProgressPoll,'child polls again after stored progress receipt');
   f.hook(async()=>false);f.finish('review_progress','DONE');await bounded(p);
+  assert.equal(a.rawText('agent_message_chunk').match(/Stored progress/g)?.length,1,'one durable progress receipt across the completed child turn');
   if(host.childRunning){host.childRunning=false;host.parentWakeCount++;}
   assert.equal(host.childRunning,false);assert.equal(host.parentWakeCount,1,'completion creates exactly one parent wake');
 }));
@@ -2094,6 +2095,46 @@ registerCase(413, async () => fixture(async f => {
   assert.doesNotMatch(notice,/slot reserved|8 jobs ahead/);
   f.finish(rid,'fixture complete');
   assert.equal((await bounded(prompt)).result?.stopReason,'end_turn');
+}));
+
+// A bridge that reads a different ACP secret refuses every id, even a fresh one: name the configuration fault, and
+// never call it someone else's work. The verdict is not cached: once the secrets match, a held id reads as foreign.
+registerCase(415, async () => fixture(async f => {
+  let submits=0, mode='all';
+  const peeks=[];
+  f.hook(async ({url,rid,res,json}) => {
+    if(url.pathname==='/submit'||url.pathname==='/submit-preview') submits++;
+    if(url.pathname!=='/get') return false;
+    peeks.push({rid,peek:url.searchParams.get('peek'),admission:url.searchParams.get('admission')});
+    const deny=()=>json(res,{error:'The original work is unavailable to this requester.',requester_advice:[{code:'owner_access_unavailable'}]},400);
+    if(mode==='all'||rid==='review_held_elsewhere') { deny(); return true; }
+    if(mode==='unverified') { json(res,{code:'unknown_request',error:`no job "${rid}" in this bridge home`},404); return true; }
+    return false;
+  });
+  const a=await f.adapter(), sid=(await a.newSession(f.cwd)).sessionId;
+  const result=await bounded(a.prompt(sid,'[dot-decision:review_fresh_secret]\na new offer'));
+  const message=result.error?.message ?? '';
+  assert.match(message,/does not recognize this adapter's owner secret/);
+  assert.match(message,/DOT_ACP_SECRET_FILE/);
+  assert.doesNotMatch(message,/original work is unavailable/i);
+  assert.equal(result.error?.data?.failure_type,'adapter_error',JSON.stringify(result.error));
+  assert.equal(result.error?.data?.failure_type_source,'dot_acp_config');
+  const probe=peeks.find(p=>p.rid!=='review_fresh_secret');
+  assert.ok(probe&&/^acp-[a-f0-9]{24}$/.test(probe.rid),JSON.stringify(peeks));
+  assert.deepEqual([probe.peek,probe.admission],['1','1'],'the probe is an owner admission peek of a fresh ACP id');
+  assert.equal(submits,0,'nothing is submitted under a secret the bridge does not recognize');
+  // A bridge that knows this home's credentials but cannot verify the ACP secret answers unknown_request: same fault.
+  mode='unverified';
+  const s2=(await a.newSession(f.cwd)).sessionId;
+  const unverified=await bounded(a.prompt(s2,'[dot-decision:review_held_elsewhere]\nan id the bridge holds'));
+  assert.equal(unverified.error?.data?.failure_type_source,'dot_acp_config',JSON.stringify(unverified.error));
+  // Secrets now match: fresh ids read as absent, so a denied id is someone else's work, with no stale verdict.
+  mode='matched';
+  const s3=(await a.newSession(f.cwd)).sessionId;
+  const foreign=await bounded(a.prompt(s3,'[dot-decision:review_held_elsewhere]\nan id the bridge holds'));
+  assert.match(foreign.error?.message ?? '',/original work is unavailable to this requester/i);
+  assert.equal(foreign.error?.data?.failure_type_source,'dot_acp_bridge_response');
+  assert.equal(submits,0);
 }));
 
 registerCase(414, async () => {

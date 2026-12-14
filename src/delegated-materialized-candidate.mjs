@@ -1,0 +1,282 @@
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { isMainThread, parentPort, Worker, workerData } from 'node:worker_threads';
+import { gitEnv } from './git-env.mjs';
+
+const sha1 = value => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value);
+const sha256 = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+const label = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,160}$/.test(value);
+const candidateName = value => typeof value === 'string' && /^candidate-[a-zA-Z0-9]+$/.test(value);
+const contains = (root, other) => {
+  const relative = path.relative(root, other);
+  return relative === '' || (relative !== '..' && !relative.startsWith('..'+path.sep) && !path.isAbsolute(relative));
+};
+
+// These commands only read a bridge-owned local object store. No agent
+// Git configuration, hooks, external filters, credentials, or network protocol.
+function runGit(cwd, args, input) {
+  const result=spawnSync('git',['-c','protocol.allow=never','-c','protocol.file.allow=always',
+    '-c','core.autocrlf=false',...args], {
+    cwd,input,encoding:'utf8',timeout:30000,maxBuffer:1024*1024,
+    env:gitEnv({PATH:process.env.PATH??'/usr/bin:/bin',GIT_TERMINAL_PROMPT:'0'})
+  });
+  return result.status===0&&!result.error ? result.stdout.trim() : null;
+}
+
+function privateRoot(root) {
+  const st=fs.lstatSync(root);
+  if(!st.isDirectory() || (process.getuid && st.uid!==process.getuid()) || (st.mode&0o077)!==0)
+    throw new Error('candidate_root_not_private');
+  const canonical=fs.realpathSync(root);
+  for(let parent=path.dirname(canonical);;parent=path.dirname(parent)) {
+    const ancestor=fs.lstatSync(parent);
+    if(!ancestor.isDirectory() ||
+      (process.getuid && ancestor.uid!==0 && ancestor.uid!==process.getuid()) ||
+      ((ancestor.mode&0o022)!==0 && !(ancestor.uid===0 && (ancestor.mode&0o1000)!==0)))
+      throw new Error('candidate_root_ancestor_untrusted');
+    if(parent===path.dirname(parent)) break;
+  }
+  return canonical;
+}
+
+function candidateDir(root, directory) {
+  const realRoot=privateRoot(root);
+  const absolute=path.resolve(directory);
+  if(path.dirname(absolute)!==realRoot || !candidateName(path.basename(absolute)))
+    throw new Error('candidate_path_invalid');
+  const stat=fs.lstatSync(absolute);
+  if(!stat.isDirectory() || fs.realpathSync(absolute)!==absolute ||
+    (process.getuid && stat.uid!==process.getuid()) || (stat.mode&0o077)!==0)
+    throw new Error('candidate_path_invalid');
+  return absolute;
+}
+
+const sameFile=(a,b)=>a.dev===b.dev&&a.ino===b.ino&&a.size===b.size&&a.mode===b.mode&&
+  a.mtimeNs===b.mtimeNs&&a.ctimeNs===b.ctimeNs;
+
+// Seal raw worktree and Git state. Never run Git to recheck a candidate:
+// its untrusted-on-reopen local config must not be interpreted first.
+function digestTree(directory,baseSha,gitTree,executionInput=null) {
+  if(!sha1(baseSha)||!sha1(gitTree)) throw new Error('candidate_identity_invalid');
+  const hash=createHash('sha256');
+  hash.update(JSON.stringify(['candidate-v2',baseSha,gitTree])+'\n');
+  // This content digest intentionally records Git's executable-bit model, not
+  // full filesystem modes or metadata; the existing tree_digest remains unchanged.
+  const executionHash=executionInput&&createHash('sha256').update('dalan-execution-source-v1\n');
+  let executionCompatible=true;
+  const inputEntry=(kind,relative,detail='')=>
+    executionHash?.update(kind+':'+Buffer.from(relative).toString('base64')+':'+detail+'\n');
+  const expectedHead=createHash('sha256').update(baseSha+'\n').digest('hex');
+  const chunk=Buffer.allocUnsafe(64*1024);
+  let entries=0,bytes=0n,headSeen=false,indexSeen=false;
+  function walk(relative) {
+    const folder=path.join(directory,relative);
+    const folderBefore=fs.lstatSync(folder,{bigint:true});
+    if(!folderBefore.isDirectory()) throw new Error('candidate_changed');
+    for(const rawName of fs.readdirSync(folder,{encoding:'buffer'}).sort(Buffer.compare)) {
+      if(++entries>50000) throw new Error('candidate_tree_too_large');
+      const name=rawName.toString('utf8');
+      if(!Buffer.from(name).equals(rawName)) throw new Error('candidate_tree_path_encoding');
+      const child=path.join(relative,name), file=path.join(directory,child);
+      const before=fs.lstatSync(file,{bigint:true});
+      const mode=Number(before.mode&0o7777n);
+      const sourcePath=child.split(path.sep).join('/');
+      const parts=sourcePath.split('/');
+      const sourceEntry=parts[0]!=='.git'&&!parts.includes('.git')&&!parts.includes('node_modules');
+      if(parts[0]!=='.git'&&!sourceEntry) executionCompatible=false;
+      if(before.isDirectory()) {
+        hash.update(JSON.stringify(['dir',child,mode])+'\n');
+        if(sourceEntry) inputEntry('d',sourcePath);
+        walk(child);
+        continue;
+      }
+      if(before.isSymbolicLink() && child!=='.git' && !child.startsWith('.git'+path.sep)) {
+        const target=fs.readlinkSync(file,{encoding:'buffer'});
+        if(!sameFile(before,fs.lstatSync(file,{bigint:true}))) throw new Error('candidate_changed');
+        hash.update(JSON.stringify(['symlink',child,mode,target.toString('base64')])+'\n');
+        if(sourceEntry) inputEntry('l',sourcePath,target.toString('base64'));
+        continue;
+      }
+      if(!before.isFile() || child==='.git') throw new Error('candidate_tree_special_file');
+      bytes+=before.size;
+      if(bytes>1024n*1024n*1024n) throw new Error('candidate_tree_too_large');
+      const fd=fs.openSync(file,fs.constants.O_RDONLY|(fs.constants.O_NOFOLLOW??0));
+      try {
+        const opened=fs.fstatSync(fd,{bigint:true});
+        if(!sameFile(before,opened)) throw new Error('candidate_changed');
+        const raw=createHash('sha256');
+        for(let n;(n=fs.readSync(fd,chunk,0,chunk.length,null))!==0;) raw.update(chunk.subarray(0,n));
+        if(!sameFile(opened,fs.fstatSync(fd,{bigint:true})) ||
+           !sameFile(opened,fs.lstatSync(file,{bigint:true}))) throw new Error('candidate_changed');
+        const rawDigest=raw.digest('hex');
+        if(child===path.join('.git','HEAD')) {
+          if(rawDigest!==expectedHead) throw new Error('candidate_head_changed');
+          headSeen=true;
+        }
+        if(child===path.join('.git','index')) indexSeen=true;
+        hash.update(JSON.stringify(['file',child,mode,rawDigest])+'\n');
+      if(sourceEntry) inputEntry('f',sourcePath,((mode&0o100)?'1:':'0:')+rawDigest);
+      } finally { fs.closeSync(fd); }
+    }
+    if(!sameFile(folderBefore,fs.lstatSync(folder,{bigint:true}))) throw new Error('candidate_changed');
+  }
+  walk('');
+  if(!headSeen||!indexSeen) throw new Error('candidate_git_state_missing');
+  if(executionInput) executionInput.sha256=executionCompatible?executionHash.digest('hex'):null;
+  return hash.digest('hex');
+}
+
+function remove(root,dir) {
+  try { fs.rmSync(candidateDir(root,dir),{recursive:true,force:false}); return true; }
+  catch(error) { return error.code==='ENOENT' && fs.existsSync(root); }
+}
+
+/**
+ * Bridge-side only. The caller obtains patch bytes from the sealed artifact
+ * whose request, report, current claim and epoch it already verified. Root
+ * is an existing owner-private directory never mounted in the worker
+ * sandbox, not a location in the checkout. The caller must establish that
+ * isolation separately: path checks and filesystem modes cannot exclude a
+ * worker running as the same uid. The local mirror is bridge-owned.
+ * No report or landing side effect is performed here. A failed Git stage is
+ * a candidate-none fact; a finish adapter may still record the worker report.
+ */
+export function materializeDelegatedCandidate({ root, mirror, workerWorkspace, request_id,
+  report_id, base_sha, patch_sha256, patch, directory_name, created_at=new Date().toISOString() }) {
+  if(!label(request_id)||!label(report_id)||!sha1(base_sha)||!sha256(patch_sha256)||
+    !Buffer.isBuffer(patch)||patch.length===0||patch.length>16*1024*1024||
+    createHash('sha256').update(patch).digest('hex')!==patch_sha256)
+    return {candidate:null,reason:'sealed_patch_invalid'};
+  let realRoot, directory;
+  const fail=reason=>{
+    if(directory&&!remove(realRoot,directory)) return {candidate:null,reason,cleanup_pending:true};
+    return {candidate:null,reason};
+  };
+  try {
+    realRoot=privateRoot(root);
+    const working=fs.realpathSync(workerWorkspace), local=fs.realpathSync(mirror);
+    if([[realRoot,working],[realRoot,local],[working,local]].some(([a,b])=>contains(a,b)||contains(b,a)))
+      return fail('candidate_root_not_private');
+    if(directory_name===undefined) directory=fs.mkdtempSync(path.join(realRoot,'candidate-'));
+    else {
+      if(!candidateName(directory_name)) return fail('candidate_materialization_failed');
+      const reserved=path.join(realRoot,directory_name);
+      fs.mkdirSync(reserved,{mode:0o700}); // Never take ownership of a preexisting path.
+      directory=reserved;
+    }
+    fs.chmodSync(directory,0o700);
+    if(runGit(directory,['init','--quiet','--template=','--object-format=sha1'])===null)
+      return fail('candidate_checkout_unavailable');
+    // Fetch just the pinned commit from the exact absolute local mirror path.
+    // A missing/stripped local commit is not repaired by reaching a forge.
+    if(runGit(directory,['fetch','--quiet','--no-tags','--no-recurse-submodules','--depth=1','--',local,base_sha])===null ||
+       runGit(directory,['rev-parse','FETCH_HEAD'])!==base_sha ||
+       runGit(directory,['checkout','--quiet','--detach',base_sha])===null ||
+       runGit(directory,['rev-parse','HEAD'])!==base_sha) return fail('candidate_base_unavailable');
+    if(runGit(directory,['apply','--index','--whitespace=nowarn','-'],patch)===null)
+      return fail('patch_does_not_apply');
+    const git_tree=runGit(directory,['write-tree']);
+    if(!sha1(git_tree)) return fail('candidate_tree_unavailable');
+    const executionInput={};
+    const tree_digest=digestTree(directory,base_sha,git_tree,executionInput);
+    return {candidate:Object.freeze({request_id,report_id,base_sha,patch_sha256,tree_digest,git_tree,
+      execution_input_sha256:executionInput.sha256,materialized_path:directory,created_at}),reason:null};
+  } catch {
+    return fail('candidate_materialization_failed');
+  }
+}
+
+/** Recompute materialization; an unverifiable tree must never be reused. */
+export function recheckDelegatedCandidate(root, candidate) {
+  try {
+    if(!sha256(candidate?.tree_digest)) throw new Error('candidate_digest_missing');
+    const executionInput={};
+    const observed=digestTree(candidateDir(root,candidate.materialized_path),candidate.base_sha,candidate.git_tree,executionInput);
+    if(candidate.execution_input_sha256!=null&&executionInput.sha256!==candidate.execution_input_sha256)
+      return {ok:false,reason:'candidate_changed',tree_digest:observed};
+    return observed===candidate.tree_digest ? {ok:true,tree_digest:observed} :
+      {ok:false,reason:'candidate_changed',tree_digest:observed};
+  } catch {
+    return {ok:false,reason:'candidate_changed',tree_digest:null};
+  }
+}
+
+/** Only remove the named immediate child of the configured private root. */
+export function removeDelegatedCandidate(root,candidate) {
+  return Boolean(candidate?.materialized_path)&&remove(root,candidate.materialized_path);
+}
+
+// The protected set is sampled only after readdir. A worker reserves its
+// unique name before launch and keeps it until its result is durable or removed.
+// Sample active names together with the database paths before any removal awaits.
+export async function sweepDelegatedCandidateOrphans(root, db, building=new Set()) {
+  let canonical, entries;
+  try {
+    canonical=privateRoot(root);
+    entries=(await fs.promises.readdir(canonical,{withFileTypes:true}))
+      .filter(entry=>entry.isDirectory()&&candidateName(entry.name));
+  } catch(error) {
+    if(error.code==='ENOENT') return 0;
+    throw error;
+  }
+  if(!entries.length) return 0;
+  const protectedNames=new Set(building);
+  const names=new Set(entries.map(entry=>entry.name));
+  for(const {materialized_path} of db.prepare(`SELECT json_extract(fields,'$.candidate.materialized_path') AS materialized_path
+    FROM delegated_results WHERE json_type(fields,'$.candidate.materialized_path')='text'`).iterate()) {
+    if(path.dirname(materialized_path)===canonical&&names.has(path.basename(materialized_path)))
+      protectedNames.add(path.basename(materialized_path));
+  }
+  let removed=0, firstError;
+  for(const {name} of entries) {
+    if(protectedNames.has(name)||building.has(name)) continue;
+    try {
+      const directory=candidateDir(canonical,path.join(canonical,name));
+      await fs.promises.rm(directory,{recursive:true,force:false});
+      removed++;
+    } catch(error) {
+      if(error.code!=='ENOENT') firstError??=error;
+    }
+  }
+  if(firstError) throw firstError;
+  return removed;
+}
+
+// Run database-free Git work off the request/lease event loop.
+export function materializeDelegatedCandidateInWorker(args) {
+  return new Promise((resolve,reject)=>{
+    const worker=new Worker(new URL(import.meta.url),{workerData:{operation:'materialize-delegated-candidate',args}});
+    worker.once('message',resolve);
+    worker.once('error',reject);
+    worker.once('exit',()=>reject(new Error('candidate materialization worker stopped before reporting')));
+  });
+}
+if(!isMainThread&&workerData?.operation==='materialize-delegated-candidate') {
+  const args=workerData.args;
+  parentPort.postMessage(materializeDelegatedCandidate({...args,patch:Buffer.from(args.patch)}));
+}
+
+// The in-process metadata key cannot be supplied by a worker JSON payload.
+export const FINISH_MATERIALIZATION = Symbol('finish-materialization');
+const failureCodes = new Set(['sealed_patch_invalid','candidate_root_not_private',
+  'candidate_checkout_unavailable','candidate_base_unavailable','patch_does_not_apply',
+  'candidate_tree_unavailable','candidate_materialization_failed']);
+
+export function bindFinishMaterialization(prepared, {requestId, claimId, epoch, sealedPatch, baseSha}) {
+  if(!prepared || prepared.request_id!==requestId || prepared.claim_id!==claimId || prepared.epoch!==epoch ||
+     !/^report_[a-f0-9-]{36}$/.test(prepared.report_id??'')) return null;
+  if(!sealedPatch) return {report_id:prepared.report_id,candidate:{state:'none',reason:'sealed_patch_unavailable'}};
+  if(prepared.patch_sha256!==sealedPatch.sha256 || prepared.base_sha!==baseSha)
+    return {report_id:prepared.report_id,candidate:{state:'none',reason:'candidate_changed'}};
+  const c=prepared.candidate;
+  if(!c) return {report_id:prepared.report_id,candidate:{state:'none',
+    reason:failureCodes.has(prepared.reason)?prepared.reason:'candidate_materialization_failed'}};
+  if(c.request_id!==requestId||c.report_id!==prepared.report_id||c.base_sha!==baseSha||
+    c.patch_sha256!==sealedPatch.sha256||!sha256(c.tree_digest)||!sha1(c.git_tree)||
+    (c.execution_input_sha256!=null&&!sha256(c.execution_input_sha256))||
+    typeof c.materialized_path!=='string'||!path.isAbsolute(c.materialized_path))
+    return {report_id:prepared.report_id,candidate:{state:'none',reason:'candidate_changed'}};
+  return {report_id:prepared.report_id,candidate:{state:'materialized',...c,artifact_id:sealedPatch.artifact_id}};
+}

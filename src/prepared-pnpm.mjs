@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
+import { parseYamlStrict, yamlCollectionStyle, yamlEntryStyle } from './yaml-subset.mjs';
 import { sensitivePolicyPaths, withheldRepoPath } from './submission-policy.mjs';
 import { hash, failure, markUsed, addScratchMountpoints, repairScratchMountpoints, readRegular, checkDirectory, checkParents, validateTree, freezeTree, thawTree, shellQuote, prepareInChild, preparedNodeStore } from './prepared-node-modules.mjs';
 
@@ -17,19 +18,14 @@ const safeImporter = value => typeof value === 'string' && value.split('/').ever
 const SETTINGS_FILES = ['.npmrc', '.pnpmfile.cjs', '.pnpmfile.mjs', 'pnpmfile.cjs'];
 // pnpm-workspace.yaml is an allow-list, not a deny-list: pnpm reads any top-level key as a setting, and quoted or flow-style spellings of
 // registry, pnpmfile or configDependencies keys are real settings that run repository code or reach other hosts. A key that is not here,
-// or any YAML shape this line reader does not understand, makes the repository unsupported.
+// or any YAML shape outside the strict subset, makes the repository unsupported.
 // Workspace links/preferences affect resolution only, verifyDepsBeforeRun is not used by fetch/install, and permissions
 // accepts build choices (ignored with scripts off) and explicit skill denials; the stage enables no skill links.
 // Lifecycle scripts stay disabled for both commands.
 const WORKSPACE_KEYS = new Set(['packages', 'catalog', 'catalogs', 'overrides', 'publicHoistPattern', 'hoistPattern', 'childConcurrency', 'allowBuilds', 'onlyBuiltDependencies', 'ignoredBuiltDependencies', 'neverBuiltDependencies', 'minimumReleaseAge', 'minimumReleaseAgeExclude', 'linkWorkspacePackages', 'preferWorkspacePackages', 'verifyDepsBeforeRun', 'permissions']);
 // package.json#pnpm: the same rule for the root manifest's `pnpm` block.
 const MANIFEST_PNPM_KEYS = new Set(['overrides', 'onlyBuiltDependencies', 'ignoredBuiltDependencies', 'neverBuiltDependencies', 'allowBuilds', 'peerDependencyRules']);
-function workspaceSetting(line) {
-  const key = /^(?:'([^']+)'|"([^"]+)"|([A-Za-z][A-Za-z0-9_]*))\s*:(?:\s+(.*)|$)/.exec(line);
-  return key ? [key[1] ?? key[2] ?? key[3], key[4] ?? ''] : null;
-}
-// These readers match literal text. A YAML double-quoted escape (`"tar\u0062all"`) is decoded by pnpm but not by them, so a
-// backslash anywhere in the lock or pnpm-workspace.yaml fails closed; pnpm itself never writes one.
+// The legacy lock reader still uses literal text and refuses backslashes.
 const YAML_ESCAPE_REASON = 'escape sequences in pnpm-lock.yaml or pnpm-workspace.yaml are unsupported';
 // Inspect token starts, not characters inside a quoted string, comment or plain scalar (such as packages/*).
 // Apply the same narrow guard to the block layout and the inline collections in pnpm's output.
@@ -73,43 +69,56 @@ function yamlFeatureReason(text) {
   }
   return null;
 }
-export function workspaceYamlReason(yaml) {
-  const text = String(yaml), feature = yamlFeatureReason(text);
-  if (feature) return feature;
-  let current, permission, hasRoot = false;
-  const permissionKeys = new Set();
-  for (const line of text.split(/\r?\n/)) {
-    if (/^\s*(#|$)/.test(line)) continue;
-    if (/^---\s*$/.test(line)) {
-      current = permission = undefined; hasRoot = false; permissionKeys.clear(); continue;
-    }
-    if (/^[ \t]/.test(line) || /^-(\s|$)/.test(line)) {
-      if (!hasRoot) return 'pnpm-workspace.yaml must start with an unindented mapping key';
-      if (current !== 'permissions') continue;
-      const owner = /^ {2}\S/.test(line) ? mapping(line.slice(2)) : null;
-      if (owner && PACKAGE_NAME.test(owner[0]) && !owner[1] && !permissionKeys.has(owner[0])) {
-        permission = owner[0]; permissionKeys.add(permission);
-        continue;
-      }
-      const field = /^ {4}(build|skills):\s*(true|false)\s*$/.exec(line);
-      if (field?.[1] === 'skills' && field[2] !== 'false') return 'pnpm-workspace.yaml cannot enable skill linking during preparation';
-      if (field && permission && !permissionKeys.has(permission + ':' + field[1])) {
-        permissionKeys.add(permission + ':' + field[1]); continue;
-      }
-      return 'pnpm-workspace.yaml has an unsupported permissions shape';
-    }
-    const setting = workspaceSetting(line);
-    if (!setting) return 'pnpm-workspace.yaml has a shape this reader does not understand';
-    hasRoot = true;
-    const [key, value] = setting;
-    if (!WORKSPACE_KEYS.has(key)) return 'pnpm-workspace.yaml sets ' + key + ', which is unsupported';
-    if ((key === 'verifyDepsBeforeRun' || key === 'preferWorkspacePackages') && !/^(true|false)$/.test(value) ||
-        key === 'linkWorkspacePackages' && !/^(true|false|deep)$/.test(value) ||
-        key === 'permissions' && value && value !== '{}') return 'pnpm-workspace.yaml has an unsupported ' + key + ' setting';
-    current = key === 'permissions' && value === '{}' ? null : key;
-    permission = null;
+const workspaceRootReason = 'pnpm-workspace.yaml must start with an unindented mapping key';
+const workspaceShapeReason = 'pnpm-workspace.yaml has a shape this reader does not understand';
+const workspaceSettingReason = key => 'pnpm-workspace.yaml has an unsupported ' + key + ' setting';
+function parseWorkspaceYaml(yaml) {
+  const text = String(yaml);
+  const { docs, error } = parseYamlStrict(text);
+  if (error) {
+    if (error === 'a YAML document must start without indentation') return { error: workspaceRootReason };
+    // Retain established diagnostics for workspace YAML that the strict parser
+    // already refused. The lock reader still uses this guard independently.
+    return { error: (text.length <= 1024 * 1024 && yamlFeatureReason(text)) || workspaceShapeReason + ': ' + error };
   }
-  return null;
+  if (docs.length > 1) return { error: 'pnpm-workspace.yaml must contain one document' };
+  if (!docs.length || yamlEntryStyle(docs, 0) === 'empty') return { workspace: new Map(), globs: [] };
+  const [workspace] = docs;
+  if (!(workspace instanceof Map)) return { error: Array.isArray(workspace) ? workspaceRootReason : workspaceShapeReason };
+  if (yamlCollectionStyle(workspace) !== 'block') return { error: workspaceShapeReason };
+
+  for (const [key, value] of workspace) {
+    if (!WORKSPACE_KEYS.has(key)) return { error: 'pnpm-workspace.yaml sets ' + key + ', which is unsupported' };
+    if (['verifyDepsBeforeRun', 'preferWorkspacePackages', 'linkWorkspacePackages'].includes(key)) {
+      const accepted = key === 'linkWorkspacePackages' ? ['true', 'false', 'deep'] : ['true', 'false'];
+      if (yamlEntryStyle(workspace, key) !== 'plain' || !accepted.includes(value))
+        return { error: workspaceSettingReason(key) };
+    }
+    if (key !== 'permissions') continue;
+    if (yamlEntryStyle(workspace, key) === 'empty') continue;
+    if (!(value instanceof Map) || value.size > 0 && yamlCollectionStyle(value) !== 'block')
+      return { error: workspaceSettingReason(key) };
+    for (const [owner, fields] of value) {
+      const error = 'pnpm-workspace.yaml has an unsupported permissions shape';
+      if (!PACKAGE_NAME.test(owner)) return { error };
+      if (yamlEntryStyle(value, owner) === 'empty') continue;
+      if (!(fields instanceof Map) || yamlCollectionStyle(fields) !== 'block') return { error };
+      for (const [field, enabled] of fields) {
+        if (!['build', 'skills'].includes(field) || yamlEntryStyle(fields, field) !== 'plain' ||
+            !['true', 'false'].includes(enabled)) return { error };
+        if (field === 'skills' && enabled === 'true')
+          return { error: 'pnpm-workspace.yaml cannot enable skill linking during preparation' };
+      }
+    }
+  }
+  const globs = workspace.get('packages');
+  if (globs != null && (!Array.isArray(globs) || globs.some(glob => typeof glob !== 'string')))
+    return { error: workspaceSettingReason('packages') };
+  return { workspace, globs: globs ?? [] };
+}
+
+export function workspaceYamlReason(yaml) {
+  return parseWorkspaceYaml(yaml).error ?? null;
 }
 
 const LOCAL = /(?:^|[\s'"@])file:/i;
@@ -130,8 +139,20 @@ const mapping = text => {
   const entry = /^(?:'([^']+)'|"([^"]+)"|([^\s'":#].*?)):(?:\s+(.*)|\s*$)/.exec(text);
   return entry ? [entry[1] ?? entry[2] ?? entry[3], entry[4] ?? ''] : null;
 };
-function localArchive(value, importer = '.') {
-  const spec = scalar(value);
+// An importer version or snapshot may append one or more registry peer
+// identities. Parse only canonical package@semver groups and never treat
+// peer syntax as an archive location or as its integrity declaration.
+function stripArchivePeerSuffix(spec) {
+  const hit=/\.tgz(?=\()/.exec(spec??'');
+  if(!hit) return spec;
+  const end=hit.index+4, suffix=spec.slice(end);
+  if(!/^(?:\((?:@[A-Za-z0-9_.-]+\/)?[A-Za-z0-9_.-]+@[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?(?:\+[A-Za-z0-9.-]+)?\))+$/.test(suffix))
+    throw new Error('unsupported local tarball peer identities');
+  return spec.slice(0,end);
+}
+function localArchive(value, importer = '.', allowPeerSuffix = false) {
+  const raw = scalar(value);
+  const spec = allowPeerSuffix ? stripArchivePeerSuffix(raw) : raw;
   const match = /^(?:(.+)@)?file:(\S+)$/.exec(spec ?? '');
   const name = match?.[1] ?? null;
   const suffix = match?.[2]?.replace(/^\.\//, '');
@@ -171,9 +192,25 @@ function requireArchive(archives, value, knownName = null) {
 
 // Only pnpm's explicit v9 forms are accepted: importer specifiers are relative to the importer; versions,
 // overrides, package/resolution and snapshot references are relative to the repository. Unknown local forms refuse.
+// Until a pinned YAML 1.2 parser is available, decline spellings that
+// the line-based admission reader cannot unambiguously re-report. This is
+// a temporary narrowing guard, not a YAML parser.
+function unsupportedCriticalLockKey(line) {
+  const trimmed=line.trimStart();
+  const key=/^(?:'([A-Za-z]+)'|"([A-Za-z]+)"|([A-Za-z]+))[ \t]*:(?=\s|$)/.exec(trimmed);
+  const name=key?.[1]??key?.[2]??key?.[3];
+  if(['specifier','version','patchedDependencies','integrityTarget','settings'].includes(name) && key[0]!==name+':')
+    return 'pnpm lock uses a non-canonical '+name+' key';
+  if(name==='settings' && /^\s*\{/.test(trimmed.slice(key[0].length)))
+    return 'inline pnpm lock settings are unsupported';
+  return null;
+}
+
 export function parseLock(lockText) {
-  const raw = String(lockText), feature = yamlFeatureReason(raw);
+  const raw = String(lockText).replace(/^\uFEFF/u, ''), feature = yamlFeatureReason(raw);
   if (feature) return { error: feature };
+  const critical=raw.split(/\r?\n/).map(unsupportedCriticalLockKey).find(Boolean);
+  if(critical) return {error:critical};
   const text = raw.replace(/\r\n/g, '\n'), divider = text.lastIndexOf('\n---\n');
   const environment = divider < 0 ? '' : text.slice(0, divider);
   const lines = text.slice(divider + 1).split('\n');
@@ -191,6 +228,7 @@ export function parseLock(lockText) {
         section = /^([A-Za-z][A-Za-z0-9_]*):/.exec(line)?.[1] ?? '';
         current = group = requested = null;
       }
+      if(section==='settings'&&line.trimStart().startsWith('{')) throw new Error('inline pnpm lock settings are unsupported');
       const item = /^ {2}\S/.test(line) ? mapping(line.slice(2)) : null;
       if (section === 'importers') {
         if (item && /^(?:\{\s*\})?$/.test(item[1])) { current = item[0]; importers.push(current); group = requested = null; continue; }
@@ -245,12 +283,12 @@ export function parseLock(lockText) {
       if (section === 'snapshots' && LOCAL.test(line)) {
         // A snapshot with no dependencies is written `key: {}`.
         if (item && /^(?:\{\s*\})?$/.test(item[1])) {
-          const value = localArchive(item[0]);
+          const value = localArchive(item[0],'.',true);
           if (value.name) { references.push({ value }); continue; }
         }
         const dep = /^ {6}\S/.test(line) ? mapping(line.slice(6)) : null;
         if (dep && PACKAGE_NAME.test(dep[0]) && LOCAL.test(dep[1])) {
-          const value = localArchive(dep[1]);
+          const value = localArchive(dep[1],'.',true);
           references.push({ value, name: value.name ?? dep[0] });
           continue;
         }
@@ -269,7 +307,7 @@ export function parseLock(lockText) {
       const localSpec = LOCAL.test(row.specifier ?? ''), localVersion = LOCAL.test(row.version ?? '');
       if (!localSpec && !localVersion) continue;
       if (!localVersion || row.importer !== '.' && !safeImporter(row.importer)) throw new Error('local .tgz importer is missing its pinned resolution or has an unsupported path');
-      const version = localArchive(row.version), archive = requireArchive(archives, version, version.name ?? row.dep);
+      const version = localArchive(row.version,'.',true), archive = requireArchive(archives, version, version.name ?? row.dep);
       if (localSpec) {
         const spec = localArchive(row.specifier, row.importer);
         if (spec.file !== archive.file || spec.name && spec.name !== archive.name) throw new Error('local .tgz importer specifier and version disagree');
@@ -283,16 +321,9 @@ export function parseLock(lockText) {
 // Workspace package directories come from the `packages:` globs of pnpm-workspace.yaml. A workspace package with no dependencies has no
 // importer block in the lock, yet others link to it, so the globs (not only the importers) say which directories a link may name.
 export function workspaceGlobs(yaml) {
-  const globs = [], lines = String(yaml).split('\n');
-  const start = lines.findIndex(line => /^packages:\s*$/.test(line));
-  if (start < 0) return globs;
-  for (const line of lines.slice(start + 1)) {
-    if (/^\S/.test(line)) break;
-    const item = /^\s+-\s*(?:'([^']*)'|"([^"]*)"|([^\s#]+))\s*(?:#.*)?$/.exec(line);
-    if (item) globs.push(item[1] ?? item[2] ?? item[3]);
-  }
-  return globs;
+  return parseWorkspaceYaml(yaml).globs ?? [];
 }
+
 const globRegex = glob => new RegExp('^' + glob.replace(/^\.\//, '').replace(/\/$/, '').split('/').map(part => part === '**' ? '.*' : part.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '[^/]+')).join('/') + '$');
 export function inWorkspaceGlobs(globs, target) {
   const include = globs.filter(glob => !glob.startsWith('!')), exclude = globs.filter(glob => glob.startsWith('!'));
@@ -338,21 +369,30 @@ function verifyOverride(parsed, name, spec) {
   requireArchive(parsed.archives, value, name);
   if (parsed.overrideArchives.get(name)?.file !== value.file) throw new Error('local .tgz override does not match the lock');
 }
-function verifyWorkspaceSpellings(parsed, yaml) {
-  let current;
-  for (const line of yaml.split(/\r?\n/)) {
-    if (/^\s*(#|$)/.test(line)) continue;
-    if (/^\S/.test(line) && !line.startsWith('-')) current = workspaceSetting(line)?.[0];
-    if (!LOCAL.test(line)) continue;
-    const entry = /^ {2}\S/.test(line) ? mapping(line.slice(2)) : null;
-    if (current === 'overrides' && entry && LOCAL.test(entry[1]) && PACKAGE_NAME.test(entry[0])) verifyOverride(parsed, ...entry);
-    else if (current === 'allowBuilds' && entry && LOCAL.test(entry[0]) && /^(true|false)$/.test(entry[1])) {
-      const value = localArchive(entry[0]);
-      if (!value.name) throw new Error('unsupported local .tgz allowBuilds selector');
-      requireArchive(parsed.archives, value);
-    } else throw new Error('unsupported local .tgz spelling in pnpm-workspace.yaml');
+const hasLocalWorkspaceValue = value => typeof value === 'string' ? LOCAL.test(value) :
+  Array.isArray(value) ? value.some(hasLocalWorkspaceValue) : value instanceof Map &&
+    [...value].some(([key, child]) => LOCAL.test(key) || hasLocalWorkspaceValue(child));
+const unsupportedLocalWorkspace = () => new Error('unsupported local .tgz spelling in pnpm-workspace.yaml');
+function verifyWorkspaceSpellings(parsed, workspace) {
+  for (const [section, contents] of workspace) {
+    if (!hasLocalWorkspaceValue(contents)) continue;
+    if (!(contents instanceof Map) || yamlCollectionStyle(contents) !== 'block' ||
+        !['overrides', 'allowBuilds'].includes(section)) throw unsupportedLocalWorkspace();
+    for (const [key, value] of contents) {
+      const localKey = LOCAL.test(key), localValue = hasLocalWorkspaceValue(value);
+      if (!localKey && !localValue) continue;
+      if (section === 'overrides' && !localKey && typeof value === 'string' && scalar(value) === value && PACKAGE_NAME.test(key))
+        verifyOverride(parsed, key, value);
+      else if (section === 'allowBuilds' && localKey && scalar(key) === key && yamlEntryStyle(contents, key) === 'plain' &&
+          ['true', 'false'].includes(value)) {
+        const archive = localArchive(key);
+        if (!archive.name) throw new Error('unsupported local .tgz allowBuilds selector');
+        requireArchive(parsed.archives, archive);
+      } else throw unsupportedLocalWorkspace();
+    }
   }
 }
+
 function verifyManifestSpellings(parsed, manifest, importer) {
   for (const group of ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies']) {
     for (const [name, value] of Object.entries(manifest?.[group] ?? {})) {
@@ -398,10 +438,9 @@ function inspectPnpm(read) {
   const importers = new Set(parsed.importers);
   if (!importers.has('.')) return { unsupported: 'the pnpm lock has no root importer' };
   for (const name of importers) if (name !== '.' && !safeImporter(name)) return { unsupported: 'an importer path is unsupported' };
-  const workspaceYaml = read('pnpm-workspace.yaml'), yaml = workspaceYaml?.toString('utf8') ?? '';
-  const yamlReason = workspaceYamlReason(yaml);
+  const workspaceYaml = read('pnpm-workspace.yaml');
+  const { workspace, globs, error: yamlReason } = parseWorkspaceYaml(workspaceYaml?.toString('utf8') ?? '');
   if (yamlReason) return { unsupported: yamlReason };
-  const globs = workspaceGlobs(yaml);
   for (const link of parsed.links) {
     const target = link.kind === 'link' && !path.posix.isAbsolute(link.target) && !link.target.includes('\\')
       ? path.posix.normalize(path.posix.join(link.importer, link.target)) : null;
@@ -409,9 +448,9 @@ function inspectPnpm(read) {
   }
   for (const name of SETTINGS_FILES) if (read(name)) return { unsupported: 'a repository ' + name + ' is unsupported' };
   for (const name of Object.keys(packageJson.pnpm ?? {})) if (!MANIFEST_PNPM_KEYS.has(name)) return { unsupported: 'package.json sets pnpm.' + name + ', which is unsupported' };
-  try { verifyWorkspaceSpellings(parsed, yaml); verifyManifestSpellings(parsed, packageJson, '.'); }
+  try { verifyWorkspaceSpellings(parsed, workspace); verifyManifestSpellings(parsed, packageJson, '.'); }
   catch (error) { return { unsupported: error.message }; }
-  return { lock, manifest, workspaceYaml, parsed, pinned };
+  return { lock, manifest, workspaceYaml, parsed, pinned, globs };
 }
 // Offer callers may supply only a metadata reader (and may have a mutable checkout). Do not use it to open
 // newly discovered archive or importer paths; inputs() opens those through the canonical regular-file boundary.
@@ -439,8 +478,13 @@ function inputs(source, env = process.env, versionTimeoutMs = 5000) {
   const root = path.resolve(source);
   if (fs.realpathSync(root) !== root || !fs.lstatSync(root).isDirectory()) throw failure('dependencies_invalid', 'source directory must be canonical');
   const captured = new Map();
-  const read = name => {
-    if (captured.has(name)) return captured.get(name);
+  const read = (name,capBytes=null) => {
+    if(captured.has(name)) {
+      const previous=captured.get(name);
+      if(capBytes!==null&&previous&&previous.length>capBytes)
+        throw failure('dependencies_invalid','local tarball exceeds its compressed size limit');
+      return previous;
+    }
     const file = path.join(root, name), dir = path.dirname(file);
     try {
       if (dir !== root && fs.realpathSync(dir) !== dir) throw failure('dependencies_invalid', 'workspace or tarball path must not contain links');
@@ -448,7 +492,7 @@ function inputs(source, env = process.env, versionTimeoutMs = 5000) {
       if (error.code === 'dependencies_invalid') throw error;
       throw failure('dependencies_invalid', 'cannot resolve workspace input directory: ' + name);
     }
-    const bytes = readRegular(file, true);
+    const bytes = readRegular(file, true, capBytes);
     captured.set(name, bytes);
     return bytes;
   };
@@ -459,12 +503,16 @@ function inputs(source, env = process.env, versionTimeoutMs = 5000) {
   const workspaceYaml = input.workspaceYaml ?? Buffer.alloc(0);
   const policy = parsed.archives.size ? sensitivePolicyPaths() : null;
   if (policy?.error) throw failure('dependencies_invalid', 'local .tgz cannot be prepared while the owner path policy is unavailable');
+  const maximumLocalArchiveBytes=32*1024*1024;
+  let remainingLocalArchiveBytes=128*1024*1024;
   const archives = verifyArchives(parsed, name => {
     if (withheldRepoPath(name, policy.paths)) throw failure('dependencies_invalid', 'local .tgz is excluded by the owner path policy');
     const file = path.join(root, name);
     try {
       if (fs.realpathSync(file) !== file) throw failure('dependencies_invalid', 'local .tgz path must not contain links: ' + name);
-      return read(name);
+      const archive=read(name,Math.min(maximumLocalArchiveBytes,remainingLocalArchiveBytes));
+      remainingLocalArchiveBytes-=archive?.length??0;
+      return archive;
     } catch (error) {
       if (error.code === 'dependencies_invalid') throw error;
       throw failure('dependencies_invalid', 'cannot read regular local .tgz: ' + name);
@@ -484,7 +532,7 @@ function inputs(source, env = process.env, versionTimeoutMs = 5000) {
   }
   const reported = hostPnpmVersion(pinned, env, versionTimeoutMs);
   if (reported !== pinned) throw failure('dependencies_unsupported', "the host's pnpm (" + (reported ?? 'missing') + ') is not the pinned packageManager pnpm@' + pinned);
-  const linkable = [...new Set([...importers, ...workspaceDirectories(root, workspaceGlobs(workspaceYaml.toString('utf8')))])].sort();
+  const linkable = [...new Set([...importers, ...workspaceDirectories(root, input.globs)])].sort();
   const runtime = { node: process.version, pnpm: pinned, platform: process.platform, arch: process.arch };
   const identity = { kind: 'pnpm', lock_sha256: hash(lock), manifest_sha256: hash(manifest), workspace_yaml_sha256: hash(workspaceYaml), workspaces: Object.fromEntries(importers.map(name => [name, hash(files.get(name))])), runtime };
   if (archives.size) identity.local_files = Object.fromEntries([...archives].map(([name, bytes]) => [name, hash(bytes)]));

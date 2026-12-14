@@ -41,6 +41,7 @@ try {
     golden.discover._meta['io.modelcontextprotocol/serverInfo'].version=version;
     golden.initialize.serverInfo.version=version;
     assert.equal(text, JSON.stringify(golden,null,1)+'\n', 'advertised catalog changed: this needs a deliberate release with a Refresh + reboot');
+    assert.equal(catalog.tools.tools.filter(tool=>tool.name==='release').length,1,'modern stable release is additive');
     console.log(`PASS advertised catalog identical to golden (${catalog.tools.tools.length} tools)`);
   }
 } finally {

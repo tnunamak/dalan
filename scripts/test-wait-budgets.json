@@ -159,5 +159,8 @@
   "scripts/workspace-http-e2e.mjs": [2,100],
   "scripts/workspace-nosandbox-e2e.mjs": [1,50],
   "scripts/workspace-policy-held-claim-e2e.mjs": [1,50],
-  "src/get-summary-revisions.test.mjs": [1,10]
+  "src/get-summary-revisions.test.mjs": [1,10],
+  "src/lent-attach.test.mjs": [1,50],
+  "src/lent-run.test.mjs": [3,120150],
+  "src/lent-tools.test.mjs": [1,100]
 }

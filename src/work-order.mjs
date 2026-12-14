@@ -10,7 +10,8 @@
 // preflight) and maps what they throw to typed reasons {code, field, message, fix}. It writes nothing to the store: the same
 // call serves `submit --dry-run` and the real submit, so a preview cannot disagree with the decision. The checks read the pinned
 // repository through the bridge mirror (a fetch may refresh that cache); that is the only side effect.
-import { submissionLimits, instructionBytes, malformedSubmissionBytes } from './submission-policy.mjs';
+import { submissionLimits, instructionBytes, malformedSubmissionBytes, secretDiagnosticField } from './submission-policy.mjs';
+import { HOST_CHECK_SCOPE_FIX, safeExcludedScopePath } from './requester-advice.mjs';
 import { decodeRequesterLocalContext, requesterLocalContextMarker, requesterLocalContextMaxBytes } from './requester-local-context.mjs';
 
 export const VERDICTS = Object.freeze(['admissible', 'clarify', 'reject', 'defer']);
@@ -24,6 +25,16 @@ const fmt = n => n == null || !Number.isFinite(Number(n)) ? 'unknown' : Number(n
 
 // A thrown check error to typed reasons. Each rule: [pattern, build(match, error) -> reason | reason[]]; the first match wins.
 // `verdict` is the class the reason belongs to. Unmatched errors are rejections with code 'refused' and the original text.
+// Where the check found the path, if it reported an assignment field from the closed list.
+const refusedPathFields = new Set(['scope_paths', 'output_paths', 'read_paths', 'read_list', 'brief', 'expected_output', 'objective', 'stop_rule', 'scope_text', 'inputs']);
+const refusedPathField = error => refusedPathFields.has(error?.sensitive_field) ? error.sensitive_field : null;
+function unattributedPathReason(code,error) {
+  const excluded=safeExcludedScopePath(error?.sensitive_path);
+  return {verdict:'reject',code,
+    message:(excluded??'A path in the job')+(code==='sensitive_path_hard'
+      ? ' names credential, key or signing material and can never be in scope' : ' matches the sensitive-path rules'),
+    fix:'remove '+(excluded??'the protected path')+' from the job'};
+}
 const rules = [
   [/^(brief|task instructions|expected output): (\d+) UTF-8 bytes exceeds (\d+)/, m => {
     const field = m[1] === 'brief' ? 'brief' : m[1] === 'expected output' ? 'expected_output' : 'instructions';
@@ -32,10 +43,25 @@ const rules = [
       fix: `cut at least ${fmt(cut)} bytes${field === 'instructions' ? ' from the brief, expected_output or scope lists' : ''}${field === 'brief' ? ' (the bridge may append a scope allow-list; the count already includes it where it was added)' : ''}` };
   }],
   [/^(?:aggregate )?owner note/, m => ({ verdict: 'reject', code: 'note_too_large', field: 'note', message: m.input, fix: 'shorten the note' })],
-  [/^hard sensitive path exclusion: (.+)$/, m => ({ verdict: 'reject', code: 'sensitive_path_hard', field: 'scope_paths', message: `${m[1]} is credential, key or signing material and can never be in scope`, fix: `remove ${m[1]} from scope_paths and from the brief` })],
-  [/^sensitive scope path: (.+?)(?: \((.*)\))?$/, m => ({ verdict: 'reject', code: 'sensitive_path', field: 'scope_paths', message: `${m[1]} matches the sensitive-path rules${m[2] ? ` (${m[2]})` : ''}`,
-    fix: `remove ${m[1]} from scope_paths, or for read-only work submit with exclude_sensitive (--exclude-sensitive) to drop sensitive files from a directory scope` })],
-  [/^hard sensitive (?:patch )?content exclusion$/, m => ({ verdict: 'reject', code: 'secret_content', field: 'brief', message: 'the assignment contains what looks like a secret value (key, token or password URL)', fix: 'remove the secret and refer to it by name' })],
+  [/^hard sensitive path exclusion: (.+)$/, (m, error) => { const field = refusedPathField(error);
+    if(!field) return unattributedPathReason('sensitive_path_hard',error);
+    return { verdict: 'reject', code: 'sensitive_path_hard', field,
+    message: `${m[1]}${field === 'scope_paths' ? '' : ` (in ${field})`} names credential, key or signing material and can never be in scope`,
+    fix: field === 'scope_paths' ? `remove ${m[1]} from scope_paths` : `remove ${m[1]} from ${field}, or reword it so it does not read as a file name` }; }],
+  [/^sensitive scope path: (.+?)(?: \((.*)\))?$/, (m, error) => { const field = refusedPathField(error);
+    if(!field) return unattributedPathReason('sensitive_path',error);
+    return { verdict: 'reject', code: 'sensitive_path', field,
+    message: `${m[1]}${field === 'scope_paths' ? '' : ` (in ${field})`} matches the sensitive-path rules${m[2] ? ` (${m[2]})` : ''}`,
+    fix: `remove ${m[1]} from ${field}, or for read-only work submit with exclude_sensitive (--exclude-sensitive) to drop sensitive files from a directory scope` }; }],
+  [/^hard sensitive patch content exclusion(?:: (.+) \((.+)\))?$/, m => ({ verdict: 'reject', code: 'secret_content', field: 'inputs',
+    message: m[1] ? `the change to ${m[1]} holds what looks like a secret value (${m[2]})` : 'the pinned change holds what looks like a secret value (key, token or password URL)',
+    fix: 'if it is a real credential, remove it from the change and rotate it; otherwise, for read-only work, submit with exclude_sensitive (--exclude-sensitive) to leave that file out and review the rest' })],
+  [/^hard sensitive content exclusion(?:: (\S+) \((.+)\))?$/, m => {
+    const field=secretDiagnosticField(m[1]);
+    return { verdict:'reject',code:'secret_content',field,
+      message:m[1]?`${field} holds what looks like a secret value (${m[2]})`:'the assignment contains what looks like a secret value (key, token or password URL)',
+      fix:'remove the secret and refer to it by name' };
+  }],
   [/^live-slot or expanded-authority claim in instructions$/, () => ({ verdict: 'reject', code: 'authority_claim', field: 'brief', message: 'the instructions claim live slots or expanded authority', fix: 'remove the claim; the bridge, not the brief, grants capacity and authority' })],
   [/^invalid (scope_paths|read_paths|read_list|brief read-list|mention|sensitive_paths|exception path); explicit repository-relative paths required$/, m => ({ verdict: 'reject', code: 'invalid_path', field: m[1], message: `${m[1]} holds a path that is not repository-relative (absolute, "..", glob or control characters)`, fix: 'name each file or directory by its path from the repository root' })],
   [/^invalid output_paths: (.+)$/s, m => ({ verdict: 'reject', code: 'invalid_output_paths', field: 'output_paths', message: m[1], fix: 'list up to 10 new repository-relative file paths, with no globs or directories' })],
@@ -59,6 +85,7 @@ const rules = [
   [/^valid_until has expired$/, m => ({ verdict: 'reject', code: 'validity_expired', field: 'valid_until', message: m.input, fix: 'refresh the pinned inputs and provide a new future valid_until; the bridge will not extend a caller deadline' })],
   [/^regression_test_scope: /, m => ({ verdict: 'clarify', code: 'missing_test_scope', field: 'scope_paths', message: m.input, fix: 'add a test path to scope_paths, or drop the regression-test request from expected_output' })],
   [/^BLOCKED: check prerequisites unmet: /, m => ({ verdict: 'defer', code: 'check_prerequisites_unmet', field: 'checks', message: m.input.replace(/^BLOCKED: /, ''), fix: 'install the missing prerequisite on the bridge host, or submit with --execution worker', retry: true, blocking: true })],
+  [/^BLOCKED: no check can run: (.+)$/s, m => ({ verdict: 'clarify', code: 'host_checks_unrunnable', field: 'scope_paths', message: m[1], fix: HOST_CHECK_SCOPE_FIX })],
   [/^BLOCKED: check metadata unreadable/, m => ({ verdict: 'reject', code: 'check_metadata_unreadable', field: 'checks', message: m.input.replace(/^BLOCKED: /, ''), fix: 'fix the check metadata file at base_sha, or submit with --execution worker' })],
   [/^capability_not_available: (\w+) \((adapter [\w-]+ declares (?:unknown|unsupported))\)$/, m => ({
     verdict: 'reject', code: 'capability_unsupported', field: 'required_capabilities', message: `${m[1]}: ${m[2]}`,
@@ -81,6 +108,9 @@ const candidatesIn = text => { const m = /\(([^)]*)\)/.exec(text); return m ? m[
 // One thrown error to its reasons (multi-line refusals split into one reason per problem).
 export function reasonsFromError(error) {
   const message = String(error?.message ?? error);
+  if(['invalid_acceptance_checks','acceptance_check_not_authorized','owner_verification_plan_invalid','owner_verification_config_unavailable'].includes(error?.code))
+    return [{verdict:'reject',code:error.code,field:'required_acceptance_checks',message,
+      fix:'Use named checks authorized by the repository owner verification plan.'}];
   if(error?.code==='context_too_large'||message==='context_too_large')
     return [{verdict:'reject',code:'context_too_large',field:'local_context_file',message:`selected local text is over ${fmt(requesterLocalContextMaxBytes)} UTF-8 bytes`,fix:'select a smaller Markdown or text file'}];
   const out = [];
@@ -109,7 +139,10 @@ export function reasonsFromError(error) {
     if (!m) continue;
     m.input = message;
     const built = build(m, error);
-    return (Array.isArray(built) ? built : [built]);
+    const excluded_path=safeExcludedScopePath(error?.sensitive_path);
+    return (Array.isArray(built) ? built : [built]).map(reason=>
+      (reason.code==='sensitive_path'||reason.code==='sensitive_path_hard')&&excluded_path
+        ? {...reason,excluded_path} : reason);
   }
   return [{ verdict: 'reject', code: 'refused', field: 'assignment', message, fix: 'see the message; correct the assignment and submit again' }];
 }

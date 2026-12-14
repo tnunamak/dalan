@@ -1,9 +1,33 @@
 // Worker guidance and advisory evidence only; neither changes scope or admission.
+import {publishEntry,workGrantProblem} from './publication-authority.mjs';
 export const IMPLEMENTATION_PATCH_GUIDANCE="For implementation assignments, a sealed patch is required. Make the safe, authorized scoped change you can verify. If only part applies, seal that patch and list each unapplied result ID and reason in the report; dispositions never replace the patch. If no safe, authorized patch is possible, finish blocked with a reason code and detail, or state the reason in the detail if a code is unavailable. Do not fabricate changes or test evidence.";
 export const SPLIT_IMPLEMENTATION_BRIEF_BYTES=70*1024;
 
-export function implementationGuidance(base,assignment) {
-  return assignment?.execution_scope==='implementation'?base+' '+IMPLEMENTATION_PATCH_GUIDANCE:base;
+// A read-only job on a pinned repository has that revision checked out by the bridge. A worker that clones the
+// repository itself can be stopped by its own sandbox and end with no verdict, so it is told the route that works.
+export const REPOSITORY_READ_GUIDANCE="The bridge has checked out this job's repository at the pinned revision (the head, for a review). Read it with list_files and read_file; workspace_result shows the change against the base. Do not clone or download the repository yourself.";
+
+export function repositoryReadJob(assignment) {
+  return assignment?.execution_scope==='read-only'&&assignment.paged_read_scope!==true&&
+    Array.isArray(assignment.inputs)&&assignment.inputs.some(input=>typeof input?.github_repo==='string');
+}
+
+export const IMPLEMENTATION_DRAFT_PR_GUIDANCE=IMPLEMENTATION_PATCH_GUIDANCE+" Once the patch is sealed, recheck this work's publication authority before each external write. Only if it still covers the exact repository and your client independently permits publication, use your own GitHub access to create a new branch named dalan/<request_id> from this job's pinned base commit and open a draft pull request against the base branch the brief names, or the repository's default branch if it names none. Put its verified URL on the first line of the report as PR: <url>. Never push to the base or any existing branch, force-push, or merge. Do not publish private inputs. If scope, authority, or GitHub access cannot be verified, return the sealed patch and the specific blocker instead. This preference grants no permission.";
+
+function isDraftPrEligible(assignment,authority) {
+  if(authority?.publish_restriction!==undefined||!Array.isArray(assignment.inputs)) return false;
+  const repositories=assignment.inputs.filter(input=>input?.github_repo!==undefined).map(input=>input.github_repo);
+  if(!repositories.length||repositories.some(repo=>typeof repo!=='string'||!publishEntry.test('repo:'+repo))) return false;
+  const repos=new Set(repositories.map(repo=>repo.toLowerCase()));
+  return repos.size===1&&workGrantProblem(authority,repositories[0])===null;
+}
+
+export function implementationGuidance(base,assignment,{workspaceReads=false,publish,publicationAuthority}={}) {
+  if(assignment?.execution_scope==='implementation') {
+    const draft=publish==='draft_pr'&&isDraftPrEligible(assignment,publicationAuthority);
+    return base+' '+(draft?IMPLEMENTATION_DRAFT_PR_GUIDANCE:IMPLEMENTATION_PATCH_GUIDANCE);
+  }
+  return workspaceReads&&repositoryReadJob(assignment)?base+' '+REPOSITORY_READ_GUIDANCE:base;
 }
 
 export function implementationSubmissionWarnings(assignment) {

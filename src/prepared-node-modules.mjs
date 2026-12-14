@@ -12,11 +12,29 @@ export const preparedNodeStore = options => path.resolve(options.cacheDir ?? def
 export const failure = (code, message) => Object.assign(new Error(`${code}: ${message}`), { code });
 const recovery = source => `dalan prepare-deps ${shellQuote(path.resolve(source))}`;
 
-export function readRegular(file, optional = false) {
+export function readRegular(file, optional = false, capBytes = null) {
   let fd;
   try {
     fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
-    if (!fs.fstatSync(fd).isFile()) throw failure('dependencies_invalid', 'manifest must be a regular file');
+    const before=fs.fstatSync(fd);
+    if (!before.isFile()) throw failure('dependencies_invalid', 'manifest must be a regular file');
+    if (capBytes !== null) {
+      if (!Number.isSafeInteger(capBytes) || capBytes < 0 || before.size > capBytes)
+        throw failure('dependencies_invalid','local tarball exceeds its compressed size limit');
+      // Read at most the size observed on the already-open descriptor. A
+      // concurrent grow cannot turn the bound into an unbounded readFile.
+      const bytes=Buffer.alloc(before.size);
+      let offset=0;
+      while (offset<bytes.length) {
+        const n=fs.readSync(fd,bytes,offset,bytes.length-offset,offset);
+        if(n===0) break;
+        offset+=n;
+      }
+      const after=fs.fstatSync(fd);
+      if(offset!==bytes.length||after.size!==before.size||after.mtimeMs!==before.mtimeMs||after.ctimeMs!==before.ctimeMs)
+        throw failure('dependencies_invalid','local tarball changed while being read');
+      return bytes;
+    }
     return fs.readFileSync(fd);
   } catch (e) {
     if (optional && e.code === 'ENOENT') return null;
@@ -129,11 +147,11 @@ export function validateTree(root, place = null) {
   walk(root);
 }
 function entryPath(base, input) { return path.join(base, input.identity.lock_sha256, input.key); }
-// Record that a check resolved this entry: the prune ranks entries by the mtime of metadata.json. Touching at most hourly keeps the
-// metadata write rare; an owner-only 0400 file can still have its times set by its owner, and a failure here never fails a lookup.
+// Refresh the exact last-use clock on each resolution; an hourly throttle
+// can make a just-resolved entry look cold during a one-hour retention pass.
 export function markUsed(entry, now = Date.now()) {
   const meta = path.join(entry, 'metadata.json');
-  try { if (now - fs.lstatSync(meta).mtimeMs >= 3600e3) fs.utimesSync(meta, now / 1000, now / 1000); } catch { /* best effort */ }
+  try { if(now>fs.lstatSync(meta).mtimeMs) fs.utimesSync(meta,now/1000,now/1000); } catch { /* best effort */ }
 }
 // Tools write caches and temp files under node_modules: vite bundles its config into node_modules/.vite-temp (and fails the whole run when it
 // cannot), vitest and vite keep results in .vite, babel, eslint and prettier in .cache. The sandbox mounts the tree read-only, so each of these
@@ -300,7 +318,8 @@ export function prepareInChild({ root, key, base, flags, timeoutMs = 600000, env
   const childEnv = Object.fromEntries(Object.entries(env).filter(([name]) => /^(PATH|HOME|LANG|TMPDIR|NODE_EXTRA_CA_CERTS|SSL_CERT_FILE|(npm|pnpm)_config_.*|GOPROXY|GOSUMDB|(https?|no)_proxy)$/i.test(name)));
   const done = new Promise((resolve, reject) => {
     // Own process group: npm runs under the CLI's synchronous spawn, so killing the CLI alone would leave npm installing.
-    const child = spawn(process.execPath, [cli, 'prepare-deps', root, '--json', ...flags], { env: childEnv, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    // Retention runs in the bridge after publication, with live checks visible there.
+    const child = spawn(process.execPath, [cli, 'prepare-deps', root, '--json', ...flags], { env: {...childEnv,DALAN_INTERNAL_BRIDGE_PREPARE:'1'}, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '', err = '', timedOut = false, closed = false, cleanupDeadline;
     const timeoutFailure = () => failure('dependencies_install_failed', `automatic preparation failed (timed out after ${Math.round(timeoutMs / 1000)} s)`);
     child.stdout.on('data', chunk => { if (out.length < 1 << 20) out += chunk; });

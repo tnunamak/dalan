@@ -1,0 +1,341 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { projectLegacyResult } from '../src/delegated-result-fields.mjs';
+import { Store } from '../src/store.mjs';
+import { Workspace } from '../src/workspace.mjs';
+import { readFrozenRequirements, isCheckStillPermitted } from '../src/delegated-frozen-requirements.mjs';
+import { formatGetSummary } from '../src/get-summary.mjs';
+import { ownerReportProjection } from '../src/owner-report-return.mjs';
+
+const owner='fixture-owner', subject='fixture-subject', worker='dot';
+function fixture(t) {
+  const dir=mkdtempSync(join(tmpdir(),'dalan-delegated-results-'));
+  const path=join(dir,'isolated.sqlite');
+  let store=new Store(path);
+  t.after(()=>{store.db.close();rmSync(dir,{recursive:true,force:true});});
+  return {get store(){return store;}, reopen(){store.db.close();store=new Store(path);return store;}};
+}
+function start(store,id) {
+  const p={schema_version:1,request_id:id,brief:'Observe atomic recording of result fields',
+    inputs:[],execution_scope:'implementation',expected_output:'fixture'};
+  store.submit(p,{mode:'none'},null,owner,false,null,'normal',null,p,null,worker,'worker');
+  return store.claim(id,'fixture',subject,10,null,worker,'first',10000).claim_id;
+}
+const finalDiff='a'.repeat(64),diffMarker='diff_sha256='+finalDiff+';';
+const finish=(store,id,claim,evidence=null)=>store.finish(id,claim,'blocked',
+  'reason: tests_not_runnable, diagnostic fixture','exact result',subject,null,worker,null,evidence?()=>evidence:null);
+const counts=store=>['reports','delegated_results','delegated_result_obligations'].map(table=>
+  store.db.prepare('SELECT count(*) AS n FROM '+table).get().n);
+
+test('a failure creating obligations rolls back the report and terminal notification',t=>{
+  const {store}=fixture(t), id='record-atomic', claim=start(store,id);
+  const events=()=>store.db.prepare("SELECT id,state FROM notifications WHERE request_id=? ORDER BY id").all(id);
+  const originalEvents=events();
+  store.db.exec(`CREATE TEMP TRIGGER abort_obligation BEFORE INSERT ON delegated_result_obligations
+    WHEN NEW.kind='delivery' BEGIN SELECT RAISE(ABORT,'interruption inside result transaction'); END;`);
+  assert.throws(()=>finish(store,id,claim),/interruption inside result transaction/);
+  assert.deepEqual(counts(store),[0,0,0]);
+  assert.deepEqual(events(),originalEvents);
+  assert.equal(store.get(id).status,'claimed');
+  store.db.exec('DROP TRIGGER abort_obligation');
+  const done=finish(store,id,claim);
+  assert.deepEqual(counts(store),[1,1,1]);
+  assert.equal(finish(store,id,claim).receipt_id,done.receipt_id);
+  assert.deepEqual(counts(store),[1,1,1]);
+
+  const {report, result_delivery}=store.get(id);
+  const {outcome,blocked_reason,summary,result,delegated_result}=report;
+  assert.equal(outcome,'blocked');
+  assert.equal(blocked_reason,'tests_not_runnable');
+  assert.equal(summary,'reason: tests_not_runnable, diagnostic fixture');
+  assert.equal(result,'exact result');
+  assert.deepEqual(projectLegacyResult(delegated_result),{outcome,reason:blocked_reason});
+  assert.equal(delegated_result.verification.state,'not_run');
+  assert.equal(delegated_result.verification.reason,'host_execution_not_used');
+  assert.deepEqual(delegated_result.landing,{state:'not_requested'});
+  assert.deepEqual(delegated_result.obligations.map(o=>o.kind),['delivery']);
+  for(const [kind,state] of [['verification','refused'],['landing','done']]) store.db.prepare(`
+    INSERT INTO delegated_result_obligations(report_id,request_id,kind,state,operation_id,receipt,created_at,updated_at)
+    VALUES(?,?,?,?,?,NULL,?,?)`).run(done.receipt_id,id,kind,state,`historical:${kind}`,report.created_at,report.created_at);
+  assert.deepEqual(store.get(id).report.delegated_result.obligations.map(o=>o.kind),['delivery']);
+  const delivery=()=>store.get(id).report.delegated_result.obligations.find(o=>o.kind==='delivery');
+  assert.equal(delivery().operation_id,result_delivery.event_id);
+  const newRead=store.get(id), oldRead={...newRead,report:{...report}};
+  delete oldRead.report.delegated_result;
+  const ownerOld=ownerReportProjection(oldRead,true), ownerNew=ownerReportProjection(newRead,true);
+  const {delegated_result: exposed,...preserved}=ownerNew.report;
+  assert.deepEqual(exposed,delegated_result);
+  assert.equal(JSON.stringify(preserved),JSON.stringify(ownerOld.report));
+  assert.equal(formatGetSummary(newRead,{id,cli:'dalan'}),formatGetSummary(oldRead,{id,cli:'dalan'}));
+  assert.equal(delivery().state,'open');
+  // Observe the existing legacy waiter delivery, without opening a socket or
+  // notifying anyone. Completing the report is not completing its delivery.
+  const attention=store.claimWaiterDelivery(id,0);
+  assert.equal(attention.id,result_delivery.event_id);
+  assert.equal(delivery().state,'open');
+  store.settleWaiterDelivery(attention.id);
+  assert.equal(delivery().state,'done');
+  assert.deepEqual(delivery().receipt,{event_id:attention.id,notification_state:'delivered',attempts:0});
+  assert.equal(delivery().operation_id,result_delivery.event_id);
+});
+
+test('the delivery obligation follows the result notification, and a retryable failure stays open',t=>{
+  const f=fixture(t), id='delivery-states', claim=start(f.store,id);
+  const {store}=f;
+  finish(store,id,claim);
+  const eventId=store.get(id).result_delivery.event_id;
+  const delivery=()=>store.get(id).report.delegated_result.obligations.find(o=>o.kind==='delivery');
+  const set=state=>store.db.prepare('UPDATE notifications SET state=? WHERE id=?').run(state,eventId);
+  for(const [state,expected,receipt] of [['failed','open',true],['pending','open',false],['uncertain','unresolved',true],
+    ['uncertain_terminal','indeterminate',true],['suppressed','refused',true],['quarantined','refused',true],['delivered','done',true]]) {
+    set(state);
+    assert.equal(delivery().state,expected,state);
+    assert.equal(delivery().receipt?.notification_state??null,receipt?state:null,state);
+  }
+  // Another notification on the same request never moves the result's delivery obligation.
+  store.db.prepare('INSERT INTO notifications(id,kind,request_id,created_at,state) VALUES(?,?,?,?,?)').run('evt_other','event',id,new Date().toISOString(),'pending');
+  store.db.prepare("UPDATE notifications SET state='failed' WHERE id='evt_other'").run();
+  assert.equal(delivery().state,'done');
+  assert.equal(store.db.prepare("UPDATE notifications SET state='future_other' WHERE id='evt_other'").run().changes,1);
+  store.db.exec('DROP TRIGGER delegated_result_delivery_state_guard');
+  const reopened=f.reopen();
+  assert.throws(()=>reopened.db.prepare('UPDATE notifications SET state=? WHERE id=?').run('future_delivery',eventId),
+    /unrecognized delegated result delivery state/);
+  assert.equal(reopened.db.prepare('SELECT state FROM notifications WHERE id=?').get(eventId).state,'delivered');
+  assert.equal(reopened.get(id).report.delegated_result.obligations.find(o=>o.kind==='delivery').state,'done');
+});
+
+test('opening a v78 store twice preserves the existing result and lifecycle',t=>{
+  const f=fixture(t), id='old-result', claim=start(f.store,id);
+  finish(f.store,id,claim);
+  const rawReport=()=>f.store.db.prepare('SELECT * FROM reports WHERE request_id=?').get(id);
+  const lifecycle=()=>f.store.db.prepare('SELECT * FROM lifecycle_events WHERE request_id=? ORDER BY id').all(id);
+  const reportBefore=JSON.stringify(rawReport()), lifecycleBefore=JSON.stringify(lifecycle());
+  const {delegated_result,check_evidence_scope,...before}=f.store.get(id).report;
+  // The migration is additive; remove exactly its objects to recreate a v78
+  // database with an existing report, claim, notification and lifecycle.
+  f.store.db.exec(`DROP TRIGGER delegated_result_delivery_state_guard; DROP TRIGGER delegated_result_delivery_state; DROP TABLE delegated_result_obligations;
+    DROP TABLE delegated_result_receipts; DROP TABLE delegated_results;
+    DROP TABLE frozen_requirements;
+    ALTER TABLE check_jobs DROP COLUMN delegated_finish_facts; PRAGMA user_version=78;`);
+  for(let i=0;i<2;i++) {
+    const store=f.reopen();
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,82);
+    assert.equal(JSON.stringify(rawReport()),reportBefore);
+    assert.equal(JSON.stringify(lifecycle()),lifecycleBefore);
+    assert.equal(JSON.stringify(store.get(id).report),JSON.stringify(before));
+    assert.deepEqual(counts(store),[1,0,0]);
+    assert.deepEqual(store.db.prepare('PRAGMA foreign_key_check').all(),[]);
+  }
+});
+
+
+test('admission freezes owner requirements, rejects unauthorized checks, and keeps older reports unchanged',()=>{
+  const repo='fixture/repository', base_sha='a'.repeat(40);
+  let current={};
+  const store=new Store(':memory:',{readOwnerVerificationConfig:()=>current});
+  const submit=(request_id,required_acceptance_checks)=> {
+    const payload={schema_version:1,request_id,brief:'Validation fixture mentioning a prose-only check',
+      inputs:[{github_repo:repo,base_sha}],execution_scope:'implementation',expected_output:'fixture',
+      ...(required_acceptance_checks===undefined?{}:{required_acceptance_checks})};
+    return store.submit(payload,{mode:'none'},null,owner,false,null,'normal',null,payload,null,worker,'worker');
+  };
+  try {
+    submit('pre_plan');
+    current={[repo]:{
+      checks:{unit:{argv:['node','unit.mjs']},acceptance:{argv:['node','acceptance.mjs']},other:{argv:['node','other.mjs']}},
+      verification_plan:{id:'pinned',version:1,checks:['unit'],acceptance_checks:['acceptance']}
+    }};
+    assert.throws(()=>submit('refused',['other']),error=>error.code==='acceptance_check_not_authorized');
+    assert.equal(store.hasAssignment('refused'),false);
+    assert.equal(readFrozenRequirements(store.db,'refused'),null);
+
+    submit('frozen',['acceptance']);
+    const frozen=readFrozenRequirements(store.db,'frozen');
+    assert.deepEqual(frozen.plan,{id:'pinned',version:1,checks:['unit']});
+    assert.deepEqual(frozen.acceptance,['acceptance']);
+    assert.equal(isCheckStillPermitted(frozen,current,'unit'),true);
+    assert.equal(isCheckStillPermitted(frozen,current,'acceptance'),true);
+    assert.equal(isCheckStillPermitted(frozen,current,'other'),false);
+
+    current[repo].verification_plan.version=2;
+    current[repo].verification_plan.checks=['unit','other'];
+    assert.equal(isCheckStillPermitted(frozen,current,'unit'),true);
+    current[repo].checks.unit.argv[1]='changed.mjs';
+    current[repo].verification_plan.acceptance_checks=[];
+    assert.equal(isCheckStillPermitted(frozen,current,'unit'),false);
+    assert.equal(isCheckStillPermitted(frozen,current,'acceptance'),false);
+    assert.deepEqual(readFrozenRequirements(store.db,'frozen'),frozen);
+    // This is a retry, not a new submission or a replacement plan.
+    submit('frozen',['acceptance']);
+    assert.deepEqual(readFrozenRequirements(store.db,'frozen'),frozen);
+
+    for(const id of ['pre_plan','frozen']) {
+      const claim=store.claim(id,'fixture',subject,10,null,worker,'first',10000).claim_id;
+      finish(store,id,claim);
+    }
+    assert.equal(store.get('pre_plan').report.delegated_result.requirements,undefined);
+    assert.deepEqual(store.get('frozen').report.delegated_result.requirements,{
+      plan:{id:'pinned',version:1,checks:['unit']},acceptance:['acceptance']
+    });
+  } finally {store.db.close();}
+});
+
+const planRepo='fixture/planned';
+const pinnedAcceptance=(id,checks)=>({
+  schema_version:1,request_id:id,brief:'Admission fixture',
+  inputs:[{github_repo:planRepo,base_sha:'b'.repeat(40)}],
+  execution_scope:'implementation',expected_output:'one fixture result',
+  ...(checks===undefined?{}:{required_acceptance_checks:checks})
+});
+const plannedConfig=()=>({[planRepo]:{
+  checks:{unit:{argv:['node','check.mjs']}},
+  verification_plan:{id:'rev',version:1,checks:['unit'],acceptance_checks:['unit']}
+}});
+const planSubmit=(store,payload,execution)=>store.submit(payload,{mode:'none'},null,owner,
+  false,null,'normal',null,payload,null,worker,execution);
+
+test('old host jobs tolerate optional bad config; worker jobs do not read it',()=>{
+  let reads=0, mode='malformed';
+  const warnings=[];
+  const store=new Store(':memory:',{readOwnerVerificationConfig:()=>{
+    reads++;
+    if(mode==='unreadable') throw new Error('opaque detail');
+    return {[planRepo]:{verification_plan:{id:'invalid',checks:['unit']}}};
+  },onVerificationConfigWarning:(id,code)=>warnings.push([id,code])});
+  try {
+    planSubmit(store,pinnedAcceptance('optional_bad_plan'),'host');
+    assert.equal(store.get('optional_bad_plan').status,'queued');
+    assert.equal(readFrozenRequirements(store.db,'optional_bad_plan'),null);
+    assert.deepEqual(warnings,[['optional_bad_plan','owner_verification_plan_invalid']]);
+    mode='unreadable';
+    planSubmit(store,pinnedAcceptance('optional_unreadable_worker'),'worker');
+    planSubmit(store,pinnedAcceptance('optional_unreadable_none'),'none');
+    assert.equal(reads,1);
+    planSubmit(store,pinnedAcceptance('optional_unreadable_host'),'host');
+    assert.equal(reads,2);
+    assert.deepEqual(warnings.at(-1),['optional_unreadable_host','owner_verification_config_unavailable']);
+    assert.throws(()=>planSubmit(store,pinnedAcceptance('explicit_unreadable',['unit']),'host'),
+      error=>error.code==='owner_verification_config_unavailable'&&!error.message.includes('opaque'));
+    assert.equal(store.hasAssignment('explicit_unreadable'),false);
+  } finally {store.db.close();}
+});
+
+test('preview and submit both gate explicit scope; duplicates and equivalent defaults are not new requirements',()=>{
+  const current=plannedConfig();
+  const store=new Store(':memory:',{readOwnerVerificationConfig:()=>current});
+  try {
+    const bad=pinnedAcceptance('unauthorized_preview',['different']);
+    for(const attempt of [()=>store.verificationRequirements(bad,'host',{warn:false}),()=>planSubmit(store,bad,'host')])
+      assert.throws(attempt,error=>error.code==='acceptance_check_not_authorized');
+    assert.equal(store.hasAssignment('unauthorized_preview'),false);
+    const duplicate=pinnedAcceptance('deduped',['unit','unit']);
+    assert.deepEqual(store.verificationRequirements(duplicate,'host').acceptance,['unit']);
+    planSubmit(store,duplicate,'host');
+    const frozen=readFrozenRequirements(store.db,'deduped');
+    assert.deepEqual(frozen.acceptance,['unit']);
+
+    current[planRepo].verification_plan.version=2;
+    current[planRepo].verification_plan.acceptance_checks=[];
+    current[planRepo].checks.unit.timeout_ms=120000;
+    assert.equal(isCheckStillPermitted(frozen,current,'unit'),true,'same normalized command, still in owner plan');
+    current[planRepo].verification_plan.id='replacement';
+    assert.equal(isCheckStillPermitted(frozen,current,'unit'),false);
+    current[planRepo].verification_plan.id='rev';
+    current[planRepo].verification_plan.acceptance_checks=['unit'];
+    current[planRepo].checks.unit.argv=[];
+    assert.throws(()=>planSubmit(store,pinnedAcceptance('invalid_authorized',['unit']),'host'),
+      error=>error.code==='owner_verification_plan_invalid');
+    assert.equal(store.hasAssignment('invalid_authorized'),false);
+  } finally {store.db.close();}
+});
+
+const nativeObservation=(store,id,claim,{checkId='unit',phase=null,timedOut=0,state='failed',error=null,finishReceipt=false,diff=finalDiff,suffix='native'}={})=>{
+  const at=store.stamp(), run=`${id}-${suffix}`;
+  store.db.prepare(`INSERT INTO check_jobs(id,request_id,claim_id,check_id,diff_sha256,status,started_at,error,delegated_finish_facts)
+    VALUES(?,?,?,?,?,?,?,?,?)`).run(run,id,claim,checkId,diff,state,at,error,finishReceipt?'{}':null);
+  if(phase) store.db.prepare(`INSERT INTO check_runs(id,request_id,claim_id,check_id,exit_code,timed_out,
+    output_artifact_id,output_sha256,duration_ms,created_at,phase)
+    VALUES(?,?,?,?,?,?,'fixture-output',?,0,?,?)`).run(run,id,claim,checkId,timedOut?125:0,timedOut,'b'.repeat(64),at,phase);
+};
+const reasons = [
+  ['dependency_preparation_timed_out',(s,i,c)=>nativeObservation(s,i,c,{phase:'install',timedOut:1,error:'budget exceeded: wall',finishReceipt:true}),'unit'],
+  ['scope_paths_read_isolation_unavailable',(s,i,c)=>s.lifecycle(i,'check_skipped','system',diffMarker+'check_id=unit;scope_paths_read_isolation_unavailable: fixture',{claim_id:c}),'unit'],
+  ['no_check_for_changed_paths',(s,i,c)=>s.lifecycle(i,'check_skipped','system',diffMarker+'no_default_check',{claim_id:c})],
+  ['check_not_allowlisted',(s,i,c)=>s.lifecycle(i,'check_skipped','system',diffMarker+'check_id=unit;host_check_not_allowlisted: fixture',{claim_id:c}),'unit'],
+  ['host_busy',(s,i,c)=>nativeObservation(s,i,c,{state:'busy',error:'check_busy'}),'unit'],
+  ['host_execution_not_used',(s,i)=>s.db.prepare("UPDATE assignments SET execution='none' WHERE request_id=?").run(i)],
+  ['worker_started_check_only',(s,i,c)=>nativeObservation(s,i,c,{phase:'check',state:'completed'}),'unit'],
+  ['owner_plan_not_recorded',()=>{}]
+];
+for(const [expected,observe,checkId] of reasons) {
+  test(`stored bridge facts explain not_run: ${expected}`,t=>{
+    const {store}=fixture(t), id='notrun-fixture', c=start(store,id);
+    store.db.prepare("UPDATE assignments SET execution='host' WHERE request_id=?").run(id);
+    observe(store,id,c);
+    finish(store,id,c,{diff_sha256:finalDiff});
+    const v=store.get(id).report.delegated_result.verification;
+    assert.equal(v.state,'not_run');
+    assert.equal(v.reason,expected);
+    assert.deepEqual(v.checks,checkId?[{check_id:checkId,state:'not_run',reason:expected,check_run_id:null,receipt_ids:[]}]:[]);
+  });
+}
+
+test('workspace finish records the no-default-check fact on the final diff',async t=>{
+  const {store}=fixture(t), id='notrun-workspace-finish', claim=start(store,id);
+  const input={github_repo:'fixture/repo',base_sha:'a'.repeat(40)};
+  store.db.prepare("UPDATE assignments SET execution='host',payload=json_set(payload,'$.inputs',json(?)) WHERE request_id=?")
+    .run(JSON.stringify([input]),id);
+  // Stub repository preparation, not the check path or lifecycle write.
+  const workspace=Object.assign(Object.create(Workspace.prototype),{store,
+    checkEffects:new Map(),activeChecks:new Set(),
+    ensure:()=>({dir:'/fixture',input}),
+    diff:()=>({sha256:finalDiff,paths:['fixture.mjs']}),
+    finishCheckChoice:()=>null
+  });
+  const actor=store.db.prepare("SELECT actor,reason,scope FROM lifecycle_events WHERE request_id=? AND type='check_skipped' ORDER BY id DESC");
+  await workspace.checkBeforeFinish(id,claim,subject,worker);
+  await workspace.checkBeforeFinish(id,claim,subject,worker);
+  assert.deepEqual(actor.all(id).map(event=>({...event})),[{actor:`worker:${subject}`,reason:'no_default_check',scope:'check-input:'+finalDiff}]);
+  finish(store,id,claim,{diff_sha256:finalDiff});
+  const result=store.get(id).report.delegated_result.verification;
+  assert.equal(result.state,'not_run');
+  assert.equal(result.reason,'no_check_for_changed_paths');
+});
+test('stored E5 diagnostics follow reason precedence and are not recomputed on read',t=>{
+  const {store}=fixture(t), id='notrun-priority', claim=start(store,id);
+  store.db.prepare("UPDATE assignments SET execution='host' WHERE request_id=?").run(id);
+  store.lifecycle(id,'check_skipped','system',diffMarker+'check_id=unit;host_check_not_allowlisted',{claim_id:claim});
+  nativeObservation(store,id,claim,{phase:'install',timedOut:1,finishReceipt:true});
+  finish(store,id,claim,{diff_sha256:finalDiff});
+  const v=store.get(id).report.delegated_result.verification;
+  assert.equal(v.reason,'dependency_preparation_timed_out');
+  assert.equal(v.checks[0].reason,'dependency_preparation_timed_out');
+  // An already-written historical result is a preserved record, not a join at read time.
+  store.db.prepare("UPDATE delegated_results SET fields=json_set(fields,'$.verification.reason','owner_plan_not_recorded','$.verification.checks',json('[]')) WHERE request_id=?").run(id);
+  assert.equal(store.get(id).report.delegated_result.verification.reason,'owner_plan_not_recorded');
+});
+
+test('not_run ignores unbound and superseded attempts, while preserving a final typed refusal',t=>{
+  const {store}=fixture(t), id='notrun-final-diff', claim=start(store,id);
+  store.db.prepare("UPDATE assignments SET execution='host' WHERE request_id=?").run(id);
+  nativeObservation(store,id,claim,{phase:'install',timedOut:1,diff:'e'.repeat(64),suffix:'previous-diff'});
+  nativeObservation(store,id,claim,{phase:'install',timedOut:1,suffix:'retry-replaced'});
+  nativeObservation(store,id,claim,{phase:'check',state:'completed',finishReceipt:true,suffix:'final-check'});
+  store.lifecycle(id,'check_skipped','worker:fixture-subject',
+    diffMarker+'check_id=foreign;scope_paths_read_isolation_unavailable',{claim_id:claim});
+  store.lifecycle(id,'check_skipped','system',
+    'check_id=older-unbound;no_default_check',{claim_id:claim});
+  store.lifecycle(id,'check_skipped','system',
+    diffMarker+'check_id=final-gate;scope_paths_read_isolation_unavailable',{claim_id:claim});
+  store.lifecycle(id,'check_skipped','system',
+    diffMarker+'check_id=final-gate;host_check_not_allowlisted',{claim_id:claim});
+  finish(store,id,claim,{diff_sha256:finalDiff});
+  const v=store.get(id).report.delegated_result.verification;
+  assert.equal(v.state,'not_run');
+  assert.equal(v.reason,'check_not_allowlisted');
+  assert.deepEqual(v.checks.map(x=>x.check_id),['final-gate']);
+});

@@ -1,3 +1,6 @@
+import { secretContentRule } from './redaction.mjs';
+
+export const HOST_CHECK_SCOPE_FIX = 'For a tested change, with owner approval, set scope_paths to ["."] and name the allowed edits in the brief. To keep the narrow scope, use --execution worker or --execution none; neither runs checks on the bridge host.';
 // Safe requester presentation, not a grant or proof that a mutation did not run.
 // Reconstruct text from closed codes; never copy upstream strings, paths or payloads.
 const facts = new Map(Object.entries({
@@ -14,8 +17,8 @@ const facts = new Map(Object.entries({
   undeclared_path:['admission','The brief references a path outside its declared scope.','Remove the reference or declare the permitted path explicitly.'],
   contradictory_scope:['admission','The scope declarations disagree.','Use one consistent set of permitted paths.'],
   diff_outside_scope:['admission','The patch extends beyond the declared scope.','Limit the patch to the permitted scope. New files the job may add must be listed in output_paths; for a review, pin the head with inputs head_sha and scope the files the head changes that exist at the head.'],
-  sensitive_path:['admission','A path is not permitted in the submission.','Remove the excluded path and its content from the assignment.'],
-  sensitive_path_hard:['admission','A path is not permitted in the submission.','Remove the excluded path and its content from the assignment.'],
+  sensitive_path:['admission','A path is not permitted in the submission.','Narrow scope_paths and the brief to permitted files. For an authorized read-only review of a whole repository, leave scope_paths out; the bridge withholds secret files automatically. For a build, name only permitted files in scope_paths.'],
+  sensitive_path_hard:['admission','The submission includes a hard-excluded sensitive path.','Remove the protected path and its contents from scope_paths and the brief. Use explicit permitted paths.'],
   secret_content:['admission','The submission was refused by the sensitive-content check.','Remove credential material and use an authorized reference.'],
   authority_claim:['admission','The assignment text does not establish the requested authority.','Remove the authority claim and use the existing owner-approved route.'],
   scope_too_wide:['admission','The repository scope is too broad.','Narrow it to the files needed for the result.'],
@@ -40,6 +43,7 @@ const facts = new Map(Object.entries({
   background_capacity_full:['activation','The background lane is full.','Wait for background capacity.'],
   capability_unsupported:['runner','The selected route does not support a required capability.','Choose an already eligible worker and execution profile that declares that capability.'],
   capability_unavailable:['runner','A required execution capability is unavailable.','Check the configured runner or choose an already eligible execution profile.'],
+  host_checks_unrunnable:['admission','The bridge host cannot run checks with the requested repository scope.',HOST_CHECK_SCOPE_FIX],
   check_prerequisites_unmet:['runner','The runner cannot start the requested checks.','Have the runner owner verify check prerequisites, or use permitted owner-side checks.'],
   check_metadata_unreadable:['runner','The check configuration could not be read.','Verify the registered check metadata at the pinned revision.'],
   check_failed:['runner','A check failure was observed.','Inspect the authorized check evidence for the exact work.'],
@@ -60,12 +64,46 @@ export function adviceFor(code) {
   const fact=typeof code==='string'?facts.get(code):undefined;
   return fact?{stage:fact[0],code,cause:fact[1],fix:fact[2]}:null;
 }
+
+// The refused string as the requester wrote it, when it is safe to echo: a repository path, or a host-style spelling
+// (a leading /, ~/ or $HOME/) whose rest follows the same rules. Never a secret-shaped value.
+export function safeExcludedScopePath(value) {
+  if(typeof value!=='string'||value.length>180||value!==value.trim()) return null;
+  const rest=value.replace(/^(?:~|\$HOME)?\//,'');
+  if(!/^[A-Za-z0-9_.()@/-]+$/.test(rest)||rest.split('/').some(part=>!part||part==='.'||part==='..')||secretContentRule(value)) return null;
+  return value;
+}
+const hasPathDetail=code=>code==='sensitive_path'||code==='sensitive_path_hard';
+// The assignment fields a refused path can be reported in. Anything else is not echoed.
+const pathFields=new Set(['scope_paths','output_paths','read_paths','read_list','brief','expected_output','objective','stop_rule','scope_text','inputs']);
+function scopedAdvice(code, path, field) {
+  const base=adviceFor(code), excluded_path=hasPathDetail(code)?safeExcludedScopePath(path):null;
+  if(base&&hasPathDetail(code)&&!pathFields.has(field)) {
+    const fix=excluded_path?'Remove "'+excluded_path+'" from the job.':'Remove the protected path from the job.';
+    return {...base,fix,...(excluded_path?{excluded_path,cause:base.cause+' The path is "'+excluded_path+'".'}:{})};
+  }
+  if(!base||!excluded_path) return base;
+  const where=field;
+  const what=code==='sensitive_path_hard'?'names credential, key or signing material':'matches the owner\'s sensitive-path rules';
+  return {...base,excluded_path,field:where,
+    cause:`"${excluded_path}" in ${where} ${what}, ${code==='sensitive_path_hard'?'so no worker may be sent it':'which refuse the job as written'}.`,
+    fix:where==='scope_paths'?`Remove "${excluded_path}" from scope_paths.`:`Remove "${excluded_path}" from ${where}, or reword it so it does not read as a file name.`};
+}
+function reasonsToAdvice(items,max) {
+  const picked=new Map();
+  for(const raw of items.slice(0,max)) {
+    const advice=scopedAdvice(raw?.code,raw?.excluded_path,raw?.field);
+    if(advice&&(!picked.has(advice.code)||!picked.get(advice.code).excluded_path))
+      picked.set(advice.code,advice);
+  }
+  return [...picked.values()].slice(0,4);
+}
 export function adviceFromVerdict(value) {
   if(!verdicts.has(value?.verdict)||!Array.isArray(value.reasons))return [];
-  return [...new Set(value.reasons.slice(0,24).map(reason=>reason?.code))].map(adviceFor).filter(Boolean).slice(0,4);
+  return reasonsToAdvice(value.reasons,24);
 }
 export function safeRequesterAdvice(value) {
-  return Array.isArray(value)?[...new Set(value.slice(0,16).map(item=>item?.code))].map(adviceFor).filter(Boolean).slice(0,4):[];
+  return Array.isArray(value)?reasonsToAdvice(value,16):[];
 }
 export function lifecycleAdvice(row) {
   const codes=[];
@@ -134,6 +172,8 @@ export function requesterErrorFields(error,{mutationSent=false, action}={}) {
     const definite=error?.kind==='http'&&[400,409,422].includes(error.http_status)&&error.request_certainty!=='unconfirmed';
     const uncertain=mutationSent&&!definite;
     return {code:uncertain?'owner_result_unconfirmed':'owner_request_refused',cause_code:advice[0].code,verdict:error.verdict,
+      ...(!uncertain&&advice[0].excluded_path?{
+        ...(advice[0].field?{field:advice[0].field}:{}),excluded_path:advice[0].excluded_path}:{}),
       request_certainty:mutationSent?(definite?'declined':'unconfirmed'):'not_sent',
       error:advice[0].cause,requester_advice:uncertain?[...advice,adviceFor('owner_result_unconfirmed')]:advice};
   }
@@ -141,6 +181,14 @@ export function requesterErrorFields(error,{mutationSent=false, action}={}) {
   // not uncertain, even when it names no reason this requester knows.
   const declined=error?.kind==='http'&&[400,409,422].includes(error.http_status)&&error.request_certainty==='declined';
   if(declined) {
+    // Some native HTTP refusals keep a typed admission code but carry no reasons array.
+    // Only trust an existing closed admission code; never mirror the raw backend detail.
+    const typed=[error.cause_code,error.code].map(adviceFor).find(item=>item?.stage==='admission');
+    if(typed) {
+      const item=hasPathDetail(typed.code)?scopedAdvice(typed.code):typed;
+      return {code:'owner_request_refused',cause_code:item.code,request_certainty:'declined',
+        error:item.cause,requester_advice:[item]};
+    }
     const item=adviceFor('owner_request_refused');
     return {code:item.code,cause_code:item.code,request_certainty:'declined',error:item.cause,requester_advice:[item]};
   }

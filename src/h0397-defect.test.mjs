@@ -12,6 +12,7 @@ test('ordinary finish defers and returns an unseen owner note before evidence or
     assertQuestionsResolved() {},
     finishPatchOutcome: (_id, _claimId, outcome, summary) => ({outcome,summary}),
     isProtocolJob: () => false,
+    unreadRepositoryFinish: () => null,
     db: { prepare(sql) {
       if (sql.startsWith('SELECT 1 FROM local_attachment_bindings')) return {get:() => null};
       if (sql.startsWith('SELECT * FROM reports')) return {get:() => null};

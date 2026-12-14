@@ -42,18 +42,35 @@ export async function runAuthCheck({ home, workers, worker, request, operator, f
     say(`FAIL input: ${detail}`); say('RESULT FAIL'); return fail('input', detail);
   }
   let approved = false;
+  let outcome, cleanupFailed = false, registeredClient=null, registrationCleanup=null;
   const approve = async ({ code }) => {
-    try { await request('/connect/approve', 'POST', { code, worker, replace: false }, headers()); approved = true; }
+    if(!registeredClient) throw new Error('no self-check registration was recorded');
+    try { await request('/connect/approve', 'POST', { code, worker, replace: false, expected_client_id:registeredClient }, headers()); approved = true; }
     catch (error) { throw new Error(`the owner approval was refused: ${String(error?.message ?? error).split('\n')[0].replaceAll(code, '[code]').slice(0, 120)}`); }
   };
-  let outcome, cleanupFailed = false;
   try { await request('/connect/start', 'POST', { worker }, headers()); }
   catch (error) { const detail = `cannot open the pairing window: ${String(error?.message ?? error).split('\n')[0].slice(0, 120)}`; say(`FAIL bridge: ${detail}`); say('RESULT FAIL'); return fail('bridge', detail); }
-  try { outcome = await runSelfCheck({ url, fetchImpl, say, approve, approveWaitMs }); }
+  try { outcome = await runSelfCheck({ url, fetchImpl, say, approve, approveWaitMs,
+    onRegistered:({clientId})=>{registeredClient=clientId;}
+  }); }
   finally {
     // Leave the worker as it was: this walk's one connection goes, and a window it opened closes.
-    if (approved) { try { await request('/connect/revoke', 'POST', { worker }, headers()); say(`cleanup: the self-check connection for worker ${worker} was revoked`); } catch { cleanupFailed = true; say('FAIL cleanup: the self-check connection could not be revoked; run: dalan connect revoke ' + worker); } }
+    if (approved) { try { await request('/connect/revoke', 'POST', { worker,expected_client_id:registeredClient }, headers()); say(`cleanup: the self-check connection for worker ${worker} was revoked`); } catch { cleanupFailed = true; say('FAIL cleanup: the self-check connection could not be revoked; no other connection was touched'); } }
+    if (registeredClient) {
+      try {
+        const receipt=await request('/connect/cleanup-self-check','POST',{client_id:registeredClient},headers());
+        if(receipt?.client_id!==registeredClient||receipt?.removed!==true) throw new Error('cleanup not confirmed');
+        registrationCleanup={name:'registered self-check client',status:'PASS',detail:'the registration was removed'};
+        say('cleanup: the registered self-check client was removed');
+      } catch {
+        cleanupFailed=true;
+        registrationCleanup={name:'registered self-check client',status:'FAIL',detail:'registration removal was not confirmed'};
+        say('FAIL cleanup: registration removal was not confirmed');
+      }
+    }
     try { await request('/connect/stop', 'POST', {}, headers()); } catch { /* the window expires by itself */ }
   }
-  return cleanupFailed ? { ok: false, results: [...outcome.results, { name: 'cleanup', status: 'FAIL', detail: `the self-check connection for worker ${worker} was not revoked` }] } : outcome;
+  const cleanup = cleanupFailed ? [{name:'cleanup',status:'FAIL',detail:'self-check cleanup was not fully confirmed'}] : [];
+  return cleanup.length||registrationCleanup
+    ? {...outcome,ok:outcome.ok&&!cleanupFailed,results:[...outcome.results,...(registrationCleanup?[registrationCleanup]:[]),...cleanup]} : outcome;
 }

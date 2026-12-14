@@ -34,6 +34,7 @@ await new Promise(resolve=>ntfy.listen(0,'127.0.0.1',resolve));
 await mkdir(join(home,'bin'),{recursive:true});
 await mkdir(join(home,'.config','dot-bridge'),{recursive:true});
 await writeFile(join(home,'.config','dot-bridge','alerts.env'),`NTFY_URL=http://127.0.0.1:${ntfy.address().port}/alert\n`,{mode:0o600});
+await writeFile(join(home,'.config','dot-bridge','limits.json'),JSON.stringify({owner_thread_id:'thread_owner_fixture'}),{mode:0o600});
 await writeFile(join(home,'bin','t3code'),`#!/usr/bin/env node
 const args=process.argv.slice(2);
 const command=args[args.indexOf('threads')+1];
@@ -49,6 +50,10 @@ process.stdin.on('data',b=>stdin+=b);
 process.stdin.on('end',()=>{
   const command=args[args.indexOf('threads')+1];
   require('fs').appendFileSync(process.env.HOME+'/t3-invocations',command+'\\n');
+  if(command==='send' && args[args.indexOf('--thread')+1]==='thread_owner_fixture') {
+    require('fs').appendFileSync(process.env.HOME+'/owner-notices',JSON.stringify({args,stdin})+'\\n');
+    return console.log(JSON.stringify({ok:true,data:{written:true}}));
+  }
   if(stdin.includes('force failure')) { console.error('forced failure'); process.exit(7); }
   const data={command,args,stdin,thread:{id:'thread_fake',projectId:'project_fake',latestRun:{runId:'run_fake'}},message:{messageId:'message_fake'}};
   if(command==='list' && args.includes('active')) return import(${JSON.stringify(join(repo,'scripts/fixtures/t3-threads.mjs'))}).then(m=>console.log(JSON.stringify({ok:true,data:{...m.syntheticThreadList(),args}})));
@@ -88,20 +93,22 @@ try {
   const partial=toolResult(await rpc(secret,'t3_thread_wait',{threadId:'thread_fake',timeoutMs:1}));
   assert(partial.still_running===true&&partial.partial.thread.id==='thread_fake','wait partial');
   assert(toolResult(await rpc(secret,'t3_thread_set',{threadId:'thread_fake',provider:'claudeAgent',model:'claude-haiku-4-5'})).command==='set','set command');
+  const ownerNotices=async()=>(await readFile(join(home,'owner-notices'),'utf8')).trim().split('\n').map(JSON.parse);
   // One notify scenario: concurrent/sequential retries replay the first success.
   const notices=(await Promise.all([rpc(secret,'notify_owner',{text:'short alert'}),rpc(secret,'notify_owner',{text:'short alert'})])).map(toolResult);
   notices.push(toolResult(await rpc(secret,'notify_owner',{text:'short alert'})));
   assert(notices.every(result=>JSON.stringify(result)==='{"notified":true}'),'notify identical first result');
-  assert(calls.filter(call=>call.kind==='ntfy').length===1&&calls.find(call=>call.kind==='ntfy').body==='short alert','notify payload retries sent more than once');
+  const [first,...duplicates]=await ownerNotices();
+  assert(duplicates.length===0&&first.stdin==='Dalan message\nshort alert'&&first.args[first.args.indexOf('--if-busy')+1]==='queue','notify does not queue exactly once');
   const meta={'dot-bridge/idempotencyKey':'fixture-notice'};
   const keyed=toolResult(await rpc(secret,'notify_owner',{text:'keyed alert'},meta));
   const replay=toolResult(await rpc(secret,'notify_owner',{text:'changed payload for same key'},meta));
-  assert(JSON.stringify(keyed)===JSON.stringify(replay)&&calls.filter(call=>call.kind==='ntfy').length===2,'notify key did not replay first result');
+  assert(JSON.stringify(keyed)===JSON.stringify(replay)&&(await ownerNotices()).length===2,'notify key did not replay first result');
   for(const key of ['',null,123,'x'.repeat(257)]) {
     const invalid=await rpc(secret,'notify_owner',{text:'must not send'},{'dot-bridge/idempotencyKey':key});
     assert(invalid.result.isError,'invalid explicit notify key accepted');
   }
-  assert(calls.filter(call=>call.kind==='ntfy').length===2,'invalid key caused ntfy effect');
+  assert((await ownerNotices()).length===2&&calls.length===0,'invalid key or ntfy fallback caused another effect');
   const failed=await rpc(secret,'t3_thread_send',{threadId:'thread_fake',message:'force failure'});
   assert(failed.result.isError,'expected t3 failure');
   const epiped=await rpc(secret,'t3_thread_send',{threadId:'thread_epipe',message:'x'.repeat(262144)});

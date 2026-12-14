@@ -357,6 +357,24 @@ export class AsStore {
     for (const grantId of grantIds) this.onGrantRevoked(grantId, 'client_removed');
     return { client_id: clientId, revoked_grants: grantIds.length };
   }
+  // Standalone doctor must never remove a static/active client or a pending
+  // external interaction. Exact DCR identity is checked in the same transaction.
+  removeInactiveSelfCheckClient(clientId,redirect) {
+    return this.tx(()=>{
+      const row=this.db.prepare(`SELECT c.payload,c.created_at FROM oidc c
+        WHERE c.model='Client' AND c.id=? AND NOT EXISTS(SELECT 1 FROM static_clients s WHERE s.client_id=c.id)`).get(clientId);
+      if(!row || this.now()-row.created_at>60*60000) return {client_id:clientId,removed:false};
+      const meta=JSON.parse(this.#open(row.payload,`oidc:Client:${clientId}`));
+      if(meta.client_name!=='dalan self-check'||meta.token_endpoint_auth_method!=='none'||
+        !Array.isArray(meta.redirect_uris)||meta.redirect_uris.length!==1||meta.redirect_uris[0]!==redirect)
+        return {client_id:clientId,removed:false};
+      if(this.db.prepare('SELECT 1 FROM connections WHERE client_id=? AND revoked_at IS NULL').get(clientId)||
+         this.db.prepare(`SELECT 1 FROM pairings WHERE client_id=? AND state IN ('pending','approving','approved') AND expires_at>?`).get(clientId,this.now()))
+        return {client_id:clientId,removed:false};
+      const removed=this.db.prepare("DELETE FROM oidc WHERE model='Client' AND id=?").run(clientId).changes===1;
+      return {client_id:clientId,removed};
+    });
+  }
   purge() {
     const now = this.now();
     this.db.prepare('DELETE FROM refresh_receipts WHERE deadline<=?').run(now);

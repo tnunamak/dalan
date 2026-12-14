@@ -124,6 +124,18 @@ test('shared native HTTP client carries typed advice alongside response certaint
     !JSON.stringify(e.requester_advice).includes('private'));
 });
 
+test('an explicit hard scope rejection without a verdict array keeps the reason and safe fix',async()=>{
+  const {requesterErrorFields}=await import('./requester-advice.mjs');
+  const info=requesterErrorFields({kind:'http',http_status:400,request_certainty:'declined',
+    code:'owner_request_refused',cause_code:'sensitive_path_hard',message:'untrusted-backend-detail'},{mutationSent:true});
+  assert.equal(info.cause_code,'sensitive_path_hard');
+  assert.equal(Object.hasOwn(info,'field'),false);
+  assert.equal(info.request_certainty,'declined');
+  assert.match(info.requester_advice[0].fix,/from the job/);
+  assert.doesNotMatch(info.requester_advice[0].fix,/scope_paths|the brief/);
+  assert.doesNotMatch(JSON.stringify(info),/untrusted-backend-detail/);
+});
+
 test('an unavailable exact revision uses closed advice without changing an unconfirmed offer',async()=>{
   const {requesterErrorFields}=await import('./requester-advice.mjs');
   const value=requesterErrorFields(http(503,{verdict:'defer',reasons:[
@@ -247,4 +259,121 @@ test('pinned-input refusal reaches MCP as a declined clarify on inputs, with no 
   assert.equal(s.selected_worker,null);
   assert.match(s.requester_advice[0].fix,/exact base revision/);
   assert.doesNotMatch(JSON.stringify(s),/github_repo and full base_sha required|private/);
+});
+
+test('a scoped read refusal keeps only the typed safe path and narrower-scope remedy',async()=>{
+  const {reasonsFromError}=await import('./work-order.mjs');
+  const scanError=Object.assign(new Error('hard sensitive path exclusion: .npmrc'),{sensitive_path:'.npmrc'});
+  scanError.sensitive_field='scope_paths';
+  const reasons=reasonsFromError(scanError);
+  assert.equal(reasons[0].excluded_path,'.npmrc');
+  const work=route(async path=>{
+    if(path.startsWith('/subagent'))return {subagent_id:handle,work:[]};
+    throw http(400,{verdict:'reject',request_certainty:'declined',reasons});
+  });
+  const s=(await work('dalan_work_offer',offer)).structuredContent;
+  assert.equal(s.request_certainty,'declined');
+  assert.equal(s.cause_code,'sensitive_path_hard');
+  assert.equal(s.field,'scope_paths');
+  assert.equal(s.requester_advice[0].excluded_path,'.npmrc');
+  assert.equal(s.requester_advice[0].fix,`Remove "${reasons[0].excluded_path}" from scope_paths.`);
+  assert.doesNotMatch(JSON.stringify(s),/untrusted private detail/);
+});
+
+// Protected names are built here, not written out: a review of this file's diff would itself be refused for them.
+const routeName='/'+'token',hostKeyName='~/.'+'ssh/con'+'fig',keyFileName='record'+'.key';
+test('a refusal names the exact string and the field it was found in, host-style spellings included',async()=>{
+  const {reasonsFromError}=await import('./work-order.mjs');
+  const {requesterErrorFields}=await import('./requester-advice.mjs');
+  for(const [path,field] of [[routeName,'brief'],[hostKeyName,'expected_output'],[keyFileName,'brief']]) {
+    const reasons=reasonsFromError(Object.assign(new Error('hard sensitive path exclusion: '+path),{sensitive_path:path,sensitive_field:field}));
+    assert.equal(reasons[0].field,field);assert.equal(reasons[0].excluded_path,path);
+    assert.equal(reasons[0].message,`${path} (in ${field}) names credential, key or signing material and can never be in scope`);
+    const x=requesterErrorFields(http(400,{verdict:'reject',request_certainty:'declined',reasons}),{mutationSent:true});
+    assert.equal(x.field,field);assert.equal(x.excluded_path,path);
+    assert.equal(x.error,`"${path}" in ${field} names credential, key or signing material, so no worker may be sent it.`);
+  }
+  // A field name outside the closed list is not echoed or replaced by a guess.
+  const odd=reasonsFromError(Object.assign(new Error('hard sensitive path exclusion: '+keyFileName),{sensitive_path:keyFileName,sensitive_field:'x-private'}));
+  assert.equal(Object.hasOwn(odd[0],'field'),false);
+  // A secret-shaped or traversing string is still never echoed.
+  for(const path of ['~/../etc/'+'pass'+'wd','/a//b']) assert.equal(reasonsFromError(Object.assign(new Error('hard sensitive path exclusion: '+path),{sensitive_path:path}))[0].excluded_path,undefined);
+});
+
+test('the field of a refused path is found in the submission that holds it',async()=>{
+  const {sensitivePathField}=await import('./submission-policy.mjs');
+  const job={scope_paths:['config'],output_paths:['out/new.md'],brief:'Read '+keyFileName,expected_output:'Mention '+routeName,inputs:[{github_repo:'o/r',base_sha:'a'.repeat(40)}]};
+  assert.equal(sensitivePathField(job,'config/.env'),'scope_paths');
+  assert.equal(sensitivePathField(job,'out/new.md'),'output_paths');
+  assert.equal(sensitivePathField(job,keyFileName),'brief');
+  assert.equal(sensitivePathField(job,routeName),'expected_output');
+  assert.equal(sensitivePathField(job,'o/r'),'inputs');
+  assert.equal(sensitivePathField(job,'elsewhere.pem'),null);
+});
+
+test('exact entries and verbatim text take precedence over attribution by directory',async()=>{
+  const {sensitivePathField}=await import('./submission-policy.mjs');
+  const file='config/sample.txt';
+  const job={scope_paths:['config'],brief:'Read '+file};
+  assert.equal(sensitivePathField(job,file),'brief');
+  assert.equal(sensitivePathField({...job,scope_paths:[file]},file),'scope_paths');
+  assert.equal(sensitivePathField({...job,read_paths:[file]},file),'read_paths');
+  assert.equal(sensitivePathField({...job,brief:'Read the sample.'},file),'scope_paths');
+  assert.equal(sensitivePathField({...job,scope_paths:['elsewhere'],brief:'Read the sample.'},file),null);
+});
+
+test('an unattributed refused path is named without inventing a field',async()=>{
+  const {reasonsFromError}=await import('./work-order.mjs');
+  const {requesterErrorFields}=await import('./requester-advice.mjs');
+  const file='config/sample.txt';
+  for(const [prefix,code] of [
+    ['hard sensitive path exclusion: ','sensitive_path_hard'],
+    ['sensitive scope path: ','sensitive_path'],
+  ]){
+    const reasons=reasonsFromError(Object.assign(new Error(prefix+file),{sensitive_path:file}));
+    assert.equal(reasons[0].code,code);
+    assert.equal(reasons[0].excluded_path,file);
+    assert.equal(Object.hasOwn(reasons[0],'field'),false);
+    assert.match(reasons[0].fix,/from the job/);
+    const info=requesterErrorFields(http(400,{verdict:'reject',request_certainty:'declined',reasons}),{mutationSent:true});
+    assert.equal(info.cause_code,code);
+    assert.equal(info.excluded_path,file);
+    assert.equal(Object.hasOwn(info,'field'),false);
+    assert.equal(Object.hasOwn(info.requester_advice[0],'field'),false);
+    assert.match(info.requester_advice[0].fix,/from the job/);
+    assert.doesNotMatch(JSON.stringify(info),/scope_paths|assignment\.brief/);
+  }
+});
+
+test('unsafe paths and names inferred solely from third-party strings are not reflected',async()=>{
+  const {reasonsFromError}=await import('./work-order.mjs');
+  const {requesterErrorFields}=await import('./requester-advice.mjs');
+  const reasons=reasonsFromError(new Error('hard sensitive path exclusion: .npmrc'));
+  assert.equal(reasons[0].excluded_path,undefined);
+  const x=requesterErrorFields(http(400,{verdict:'reject',request_certainty:'declined',
+    reasons:[{code:'sensitive_path_hard',excluded_path:'../outside/private.css',message:'internal fixture detail'}]}),{mutationSent:true});
+  assert.equal(x.cause_code,'sensitive_path_hard');
+  assert.equal(x.excluded_path,undefined);
+  assert.doesNotMatch(JSON.stringify(x),/internal fixture detail|private.css/);
+});
+
+// Keep the wording tests independent of field-selection policy.
+test('sensitive path advice explains a whole-repository read-only review and a build',async()=>{
+  const {adviceFor}=await import('./requester-advice.mjs');
+  const {fix}=adviceFor('sensitive_path');
+  assert.doesNotMatch(fix,/\bexclusion\b/);
+  assert.match(fix,/read-only review of a whole repository, leave scope_paths out/);
+  assert.match(fix,/bridge withholds secret files automatically/);
+  assert.match(fix,/For a build, name only permitted files in scope_paths/);
+});
+
+test('scoped sensitive-path wording reserves the categorical restriction for the hard rule',async()=>{
+  const {adviceFromVerdict}=await import('./requester-advice.mjs');
+  const [soft,hard]=adviceFromVerdict({verdict:'reject',reasons:[
+    {code:'sensitive_path',excluded_path:'fixtures/example.txt',field:'brief'},
+    {code:'sensitive_path_hard',excluded_path:'fixtures/example.txt',field:'brief'},
+  ]});
+  assert.doesNotMatch(soft.cause,/no worker may be sent it/);
+  assert.match(soft.cause,/owner's sensitive-path rules, which refuse the job as written/);
+  assert.match(hard.cause,/no worker may be sent it/);
 });

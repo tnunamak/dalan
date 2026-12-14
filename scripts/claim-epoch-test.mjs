@@ -40,7 +40,7 @@ try {
     raw.close();
     now+=2*LEASE; // req_old_idle is far past its lease when the migration runs
     s=open('migrate');
-    assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,78);
+    assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,82);
     for(const [id,c] of [['req_old_fresh',fresh],['req_old_idle',idle]]) {
       const r=row(s,id);
       assert.equal(r.claim_id,c.claim_id,'migration changed a claim_id');assert.equal(r.epoch,1);assert.equal(r.state,'active');assert.equal(r.abandoned_at,null);
@@ -56,7 +56,7 @@ try {
     assert.equal(s.claims().find(c=>c.request_id==='req_old_idle').expired,false,'grant remains valid after its accepted progress');
     assert.equal(s.claim('req_old_fresh','dot','subject_a',6).claim_id,fresh.claim_id,'pre-migration claim retry changed the claim_id');
     s.db.close();
-    s=open('migrate');assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,78);s.db.close();
+    s=open('migrate');assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,82);s.db.close();
   }
   pass('v19 migration keeps claim_ids valid at epoch 1, abandons nothing, reopens cleanly');
 
@@ -108,10 +108,13 @@ try {
       assert.throws(()=>s.progress(target,old.claim_id,'fixture note','subject_a'),mismatch);
       assert.throws(()=>s.finish(target,old.claim_id,'completed','done','done','subject_a'),mismatch);
       assert.throws(()=>s.progress(target,'claim_fixture_unknown','fixture note','subject_a'),/^Error: invalid claim$/);
-      assert.equal(s.refuseClaim(target,old.claim_id,'subject_a','fixture-other').message,'invalid claim');
+      assert.equal(JSON.parse(s.refuseClaim(target,old.claim_id,'subject_a','dot').message).error,'claim_mismatch');
       assert.throws(()=>s.progress(target,old.claim_id,'fixture note','subject_b'),/^Error: invalid claim$/);
       assert.deepEqual(row(s,target),claimBefore,'no lease, activity or holder change');
       assert.equal(journal(),beforeEvents,'a refusal never changes the journal');
+      now+=LEASE+1;
+      assert.equal(s.refuseClaim(target,old.claim_id,'subject_a','dot').message,'invalid claim',
+        'a stale cross-job claim is not disclosed after the target lease expires');
     } finally {s.db.close();}
   }
 

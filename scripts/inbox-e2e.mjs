@@ -178,15 +178,20 @@ try {
   // Synthetic receipts expose only recovery labels, never capability or body.
   const bodySecret='SYNTHETIC_BODY_SECRET_RECOVERY_1026', tokenSecret='SYNTHETIC_TOKEN_SECRET_RECOVERY_1026';
   const noLeak=r=>{ for(const secret of [bodySecret,tokenSecret]) assert(!(r.stdout+r.stderr).includes(secret),'submit leaked a synthetic secret'); };
-  const recoverySubmit=(body,flags=[],extra={})=>run([process.execPath,'bin/dalan.mjs','submit','--deliver','none','--stdin',...flags],JSON.stringify(body),extra);
+  const recoverySubmit=(body,flags=[],extra={})=>run([process.execPath,'bin/dalan.mjs','submit','--deliver','none','--stdin',...flags],body,extra);
   const receiptDir=join(home,'.local/share/dot-bridge/receipts');
   await mkdir(receiptDir,{recursive:true,mode:0o700});
+  const receiptTemplate={token:tokenSecret,delivery:'none',meta:{source:'agent'}};
+  const wrongOwner=await claim(await submit(other,'foreign receipt for owner isolation'));
+  await finish(wrongOwner);
+  assert((await rawInbox('--producer',other)).items.some(x=>x.request_id===wrongOwner.request_id),'foreign receipt was not seeded');
   for(const bound of [producer,null]) {
     const id=`req_${randomUUID()}`, body={schema_version:1,request_id:id,brief:'recovery fixture '+bodySecret,inputs:[],expected_output:'x',execution_scope:'read-only'};
     const receiptFile=join(receiptDir,createHash('sha256').update(id).digest('hex')+'.json');
-    const bytes=JSON.stringify({request_id:id,token:tokenSecret,body:JSON.stringify(body),delivery:'none',meta:{source:'agent'},...(bound?{producer:bound}:{})})+'\n';
+    const bodyBytes=JSON.stringify(body);
+    const bytes=JSON.stringify({...receiptTemplate,request_id:id,body:bodyBytes,...(bound?{producer:bound}:{})})+'\n';
     await writeFile(receiptFile,bytes,{mode:0o600});
-    const initial=await recoverySubmit(body,['--json',...(bound?['--producer-thread',bound]:[])]);
+    const initial=await recoverySubmit(bodyBytes,['--json',...(bound?['--producer-thread',bound]:[])]);
     assert.equal(initial.code,0,initial.stderr);noLeak(initial);
     const first=json(initial);assert.equal(first.request_id,id);assert.equal(first.status,'queued');assert.equal(first.duplicate,false);
     assert.equal(first.recovery.producer,bound);assert.equal(first.recovery.get,'dalan get '+id);
@@ -196,32 +201,36 @@ try {
     await finish(await claim(id));const beforeRead=consumed();
     const resumed=await run([process.execPath,'bin/dalan.mjs','inbox','--json'],undefined,{CODEX_THREAD_ID:other});
     assert.equal(resumed.code,0,resumed.stderr);assert(!json(resumed).items.some(x=>x.request_id===id));
-    assert.equal((await rawInbox('--producer',producer)).items.some(x=>x.request_id===id),bound!==null);
+    const producerRows=(await rawInbox('--producer',producer)).items;
+    assert.equal(producerRows.some(x=>x.request_id===id),bound!==null);
+    assert(!producerRows.some(x=>x.request_id===wrongOwner.request_id),'owner inbox included a genuine foreign receipt');
     assert((await rawInbox('--all')).items.some(x=>x.request_id===id));assert.equal(consumed(),beforeRead);
-    const retry=await recoverySubmit(body,['--json','--producer-thread',other]);
+    const retry=await recoverySubmit(bodyBytes,['--json','--producer-thread',other]);
     assert.equal(retry.code,0,retry.stderr);noLeak(retry);assert.equal(json(retry).duplicate,true);
     assert.equal(json(retry).recovery.producer,bound);assert.equal(json(retry).recovery.binding,bound?'different':'missing');
     assert.equal(await readFile(receiptFile,'utf8'),bytes,'retry rewrote capability/binding');
-    const human=await recoverySubmit(body,['--producer-thread',other]);noLeak(human);
+    const human=await recoverySubmit(bodyBytes,['--producer-thread',other]);noLeak(human);
     assert.equal(human.code,0,human.stderr);assert.equal(json(human).duplicate,true);assert(!Object.hasOwn(json(human),'recovery'));
     const hints=human.stderr.trim().split('\n');assert.equal(hints.length,1);assert(hints[0].length<=800);
     // The hint names the CLI as this test runs it: node and the path of bin/dalan.mjs, which is not on PATH here.
     const cliRun=`node '${new URL('../bin/dalan.mjs',import.meta.url).pathname}'`;
     assert.equal(hints[0].split('. List your jobs')[0],`Next: send your worker the job, then run: ${cliRun} wait ${id} (check it any time with: ${cliRun} get ${id})`);assert(!hints[0].includes('no waiter'));
     if(bound) assert(hints[0].includes('inbox --producer '+bound));else assert(!hints[0].includes('inbox --producer'));
-    const conflict=await recoverySubmit({...body,brief:body.brief+' changed'},['--json','--producer-thread',other]);
+    const conflict=await recoverySubmit(JSON.stringify({...body,brief:body.brief+' changed'}),['--json','--producer-thread',other]);
     assert.notEqual(conflict.code,0);noLeak(conflict);assert.equal(await readFile(receiptFile,'utf8'),bytes);
-    const invalid=await recoverySubmit(body,['--producer-thread',bodySecret+' invalid']);
+    const invalid=await recoverySubmit(bodyBytes,['--producer-thread',bodySecret+' invalid']);
     assert.notEqual(invalid.code,0);noLeak(invalid);
     await cli('get',id,'--json');assert.equal(consumed(),beforeRead+1);
     await cli('get',id,'--json');assert.equal(consumed(),beforeRead+1);
     assert.equal(writeDb(db=>db.prepare('SELECT owner_read_at FROM assignments WHERE request_id=?').get(id).owner_read_at),null);
-    const waited=await recoverySubmit(body,['--json','--wait','--producer-thread',other]);noLeak(waited);
+    const waited=await recoverySubmit(bodyBytes,['--json','--wait','--producer-thread',other]);noLeak(waited);
     assert.equal(waited.code,0,waited.stderr);assert.equal(json(waited).status,'finished');
     assert(Object.hasOwn(json(waited),'report_summary'));assert(Array.isArray(json(waited).artifact_ids));
     assert.equal(json(waited).recovery.wake,'wait_returned');assert.equal(json(waited).recovery.producer,bound);
     assert.equal(await readFile(receiptFile,'utf8'),bytes);assert.equal(consumed(),beforeRead+1);
   }
+  await cli('get',wrongOwner.request_id,'--json');
+  assert.equal((await cli('decide',wrongOwner.request_id,'useful_no_change')).code,0);
 
   // An admitted native task can lose its facade before a result exists.
   // Recovery reads the existing private requester state and uses the same owner authority.

@@ -1,6 +1,6 @@
 import { defaultPath } from './paths.mjs';
 import { serviceHomeFor } from './default-home.mjs';
-import { secretContent, hasSecretContent, hasCredentialHints, registerSecret, registeredSecrets } from './redaction.mjs';
+import { secretContent, secretContentRule, hasSecretContent, hasCredentialHints, registerSecret, registeredSecrets } from './redaction.mjs';
 import {gitEnv} from './git-env.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -468,7 +468,26 @@ export function validateNamedCheckTargets(namedPaths, scan, outputSet) {
 // Only the private continuing owner route selects this mode. Inert prose
 // cannot grow a repository allow-list; actual declarations still use all normal
 // repository/path policy, input-patch checks, worker authority and exclusions.
+// Prefer a literal list entry, then verbatim text, then an enclosing list directory. A directory
+// merely covering a path is not evidence that the requester named the file there.
+export function sensitivePathField(assignment,path) {
+  if(typeof path!=='string'||!path) return null;
+  const lists=['scope_paths','output_paths','read_paths','read_list'];
+  const entries=field=>Array.isArray(assignment?.[field])?assignment[field]:[];
+  for(const field of lists) if(entries(field).includes(path)) return field;
+  for(const field of ['brief','expected_output','objective','stop_rule','scope_text']) if(typeof assignment?.[field]==='string'&&assignment[field].includes(path)) return field;
+  for(const field of lists) if(entries(field).some(entry=>typeof entry==='string'&&path.startsWith(entry.replace(/\/+$/,'')+'/'))) return field;
+  if(JSON.stringify(assignment?.inputs??[]).includes(path)) return 'inputs';
+  return null;
+}
 export function validateSubmission(assignment,options={}) {
+  try { return validateSubmissionChecked(assignment,options); }
+  catch(error) {
+    if(typeof error?.sensitive_path==='string'&&error.sensitive_field===undefined) error.sensitive_field=sensitivePathField(assignment,error.sensitive_path);
+    throw error;
+  }
+}
+function validateSubmissionChecked(assignment,options) {
   if(options.privateOwnerProse===true) {
     const rendered=renderAssignment(assignment);
     const snapshot=decodeRequesterLocalContext(rendered.brief);
@@ -506,7 +525,7 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
   checkInstructionSize(pagedReadPrior?{...rendered,scope_paths:[]}:rendered);
   if([authority,grantedAuthority].some(pattern=>pattern.test([rendered.brief,rendered.expected_output,scopeText].join('\n')))) throw new Error('live-slot or expanded-authority claim in instructions');
   // A caller-provided diff header is not proof that its text came from the pinned source.
-  if(hasSecretContent(rendered)) throw new Error('hard sensitive content exclusion');
+  if(hasSecretContent(rendered)) throw secretTextRefusal(rendered);
   // Labelled values are medium precision: every output sink masks them, so intake warns instead of refusing.
   if(hasCredentialHints(rendered)) warn('the assignment contains a credential-labelled value; output to the worker masks it, so pass credentials through the bridge, not the brief');
   for(const candidate of rendered.inputs??[]) {
@@ -773,6 +792,17 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
       if(rest.length) error.suggested_scope_paths=rest;
       throw error;
     }
+    // A changed file whose part of the pinned diff holds secret content refuses the job, naming the file, line and rule.
+    // A read-only job submitted with --exclude-sensitive leaves such files out instead and reviews the rest.
+    const diffSecrets=diffSecretLocations(scan.diff,scan.diffFiles);
+    const secretDropped=new Set();
+    if(diffSecrets.length&&excludeSensitive&&rendered.execution_scope!=='implementation') {
+      for(const hit of diffSecrets) {
+        if(hit.path===null) throw secretPatchRefusal(hit);
+        secretDropped.add(hit.path);
+        if(!dropped.some(d=>d.path===hit.path)) dropped.push({path:hit.path,reason:`secret content in this change (${describeSecretHit(hit)})`});
+      }
+    }
     // Implementation scopes keep their directory grants and physically withhold unnamed
     // sensitive files. Read-only directory scopes are narrowed to exclude them.
     // Named paths and patch paths still refuse above and below.
@@ -819,7 +849,7 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
     const inspectPatchPath=file=>{
       inspectPath(file);
       const key=file.normalize('NFC').toLowerCase();
-      if(dropped.some(({path})=>{const excluded=path.normalize('NFC').toLowerCase();return key===excluded||key.startsWith(`${excluded}/`);})) throw new Error(`patch touches excluded scope path: ${file}`);
+      if(!secretDropped.has(file)&&dropped.some(({path})=>{const excluded=path.normalize('NFC').toLowerCase();return key===excluded||key.startsWith(`${excluded}/`);})) throw new Error(`patch touches excluded scope path: ${file}`);
       if(!within(file,scope)) throw new Error(`patch outside scope_paths: ${file}`);
     };
     for(const file of scan.diffFiles) inspectPatchPath(file);
@@ -835,7 +865,13 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
       }
     }
     const patch=[scan.diff,input.input_patch||''].join('\n');
-    if(secretContent.test(patch)) throw new Error('hard sensitive patch content exclusion');
+    const unexcluded=diffSecrets.find(hit=>!secretDropped.has(hit.path));
+    if(unexcluded) throw secretPatchRefusal(unexcluded);
+    const kept=secretDropped.size?withoutDiffFiles(scan.diff,scan.diffFiles,secretDropped):scan.diff;
+    if(secretContent.test([kept,input.input_patch||''].join('\n'))) {
+      const [hit]=input.input_patch?diffSecretLocations(input.input_patch,[]):[];
+      throw secretPatchRefusal(hit??{path:null,line:null,change:null,rule:secretContentRule(kept)});
+    }
     // The PR diff and input_patch are code under review: path-shaped tokens get the hard and policy checks, like an inlined diff.
     codeInDiffFences(patch,inspectCode);
     for(const m of patch.matchAll(/^(?:diff --git a\/(.+) b\/(.+)|(?:---|\+\+\+) [ab]\/(.+)|(?:rename (?:from|to)|copy (?:from|to)) (.+))$/gm)) for(const file of m.slice(1).filter(Boolean)) {
@@ -887,6 +923,84 @@ function pagedReadFiles(regularFiles,scope,dropped) {
   // Bound the persisted and machine-readable list independently of the brief.
   return bytes(JSON.stringify(files))<=pagedReadListLimit?files:null;
 }
+// Diff sections by file. The b/ side names the file, matched against git's own name list so a path with
+// spaces is read whole; a header no listed name ends is left unnamed.
+function* diffSections(diff,names) {
+  for(const section of String(diff).split(/^(?=diff --git )/m)) {
+    if(!section.startsWith('diff --git ')) continue;
+    const header=section.split('\n',1)[0];
+    // Without authoritative diff names, ambiguity is safer than assigning a hit to the wrong path.
+    const parts=header.split(' b/');
+    const unnamed=parts.length===2&&parts[0].startsWith('diff --git a/')&&parts[1]?parts[1]:null;
+    const path=names.length?names.filter(name=>header.endsWith(` b/${name}`)).sort((a,b)=>b.length-a.length)[0]??null:unnamed;
+    yield {path,section};
+  }
+}
+// Each changed file whose diff holds secret content, with the first line that shows it: the new-file line for an
+// added or context line, the old-file line for a removed one. Never the matched text. A match spread over several
+// lines (a key body) has no single line; a path that itself looks secret is not named.
+export function diffSecretLocations(diff,names=[]) {
+  const out=[];
+  for(const {path,section} of diffSections(diff,names)) {
+    if(!hasSecretContent(section)) continue;
+    let oldLine=0,newLine=0,inHunk=false,found=null;
+    for(const line of section.split('\n')) {
+      const hunk=/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
+      if(hunk) {oldLine=Number(hunk[1]);newLine=Number(hunk[2]);inHunk=true;continue;}
+      if(!inHunk) continue;
+      const change=line[0]==='+'?'added':line[0]==='-'?'removed':line[0]===' '?'context':null;
+      if(!change) {inHunk=line==='\\ No newline at end of file';continue;}
+      const rule=secretContentRule(line.slice(1));
+      if(rule) {found={line:change==='removed'?oldLine:newLine,change,rule};break;}
+      if(change!=='added') oldLine++;
+      if(change!=='removed') newLine++;
+    }
+    out.push({path:path!==null&&!hasSecretContent(path)?path:null,line:found?.line??null,change:found?.change??null,rule:found?.rule??secretContentRule(section)??'private_key_armor'});
+  }
+  return out;
+}
+function withoutDiffFiles(diff,names,leave) {
+  let kept='';
+  for(const section of String(diff).split(/^(?=diff --git )/m)) {
+    const [file]=section.startsWith('diff --git ')?[...diffSections(section,names)]:[];
+    if(!file||file.path===null||!leave.has(file.path)) kept+=section;
+  }
+  return kept;
+}
+const describeSecretHit=hit=>[hit.line!==null?`${hit.change} line ${hit.line}`:null,`rule ${hit.rule}`].filter(Boolean).join(', ');
+function secretPatchRefusal(hit) {
+  return new Error(`hard sensitive patch content exclusion: ${hit.path??'a changed file'} (${describeSecretHit(hit)})`);
+}
+// Diagnostic labels come from the bridge's vocabulary, never from object keys
+// supplied by a requester. The scanner still rejects the same submitted content.
+const secretDiagnosticFields=['brief','expected_output','objective','stop_rule','scope_text','request_id','valid_until'];
+const secretInputFields=['github_repo','base_sha','head_sha','source_sha','input_patch','url','path','artifact_id','text','body'];
+const secretArrayFields=['scope_paths','output_paths','deny_path_terms','required_acceptance_checks'];
+export function secretDiagnosticField(field) {
+  if(typeof field!=='string') return 'brief';
+  if(secretDiagnosticFields.includes(field)||secretArrayFields.includes(field)||field==='inputs') return field;
+  const input=/^inputs\[\d{1,6}\]\.([a-z_]+)$/.exec(field);
+  if(input) return secretInputFields.includes(input[1])?field:'inputs';
+  const indexed=/^([a-z_]+)\[\d{1,6}\]$/.exec(field);
+  if(indexed&&secretArrayFields.includes(indexed[1])) return field;
+  return field.startsWith('inputs[')?'inputs':'brief';
+}
+function secretTextRefusal(rendered) {
+  const inputs=Array.isArray(rendered.inputs)?rendered.inputs:[];
+  const fields=[
+    ...inputs.flatMap((input,i)=>secretInputFields.map(key=>[`inputs[${i}].${key}`,input?.[key]])),
+    ...secretArrayFields.flatMap(key=>Array.isArray(rendered[key])
+      ?rendered[key].map((value,i)=>[`${key}[${i}]`,value]):[]),
+    ...secretDiagnosticFields.map(key=>[key,key==='brief'&&requesterBriefByRenderedAssignment.has(rendered)
+      ?requesterBriefByRenderedAssignment.get(rendered):rendered[key]])].filter(([,value])=>typeof value==='string');
+  for(const [field,value] of fields) {
+    if(!hasSecretContent(value)) continue;
+    const lines=value.split('\n'),at=lines.findIndex(line=>secretContentRule(line));
+    const rule=at>=0?secretContentRule(lines[at]):secretContentRule(value)??'private_key_armor';
+    return new Error(`hard sensitive content exclusion: ${secretDiagnosticField(field)} (${at>=0?`line ${at+1}, `:''}rule ${rule})`);
+  }
+  return new Error('hard sensitive content exclusion');
+}
 export function narrowScope(scope,files,bad) {
   const badSet=new Set(bad),badDirs=new Set(),children=new Map(),add=(dir,child)=>{if(!children.has(dir)) children.set(dir,new Set());children.get(dir).add(child);};
   for(const file of files) {
@@ -928,7 +1042,7 @@ export function awaitSubmissionScanner(worker, assignment, options = {}) {
     // The worker holds a snapshot of the registry taken when it started. A secret registered later is checked here,
     // in the main thread, before any verdict is returned.
     const lateSecret=()=>{try{return hasSecretContent(renderAssignment(assignment));}catch{return false;}};
-    worker.once('message',message=>{replied=true;clearTimeout(timer);if(lateSecret())reject(new Error('hard sensitive content exclusion'));else if(message.error)reject(message.code==='DOT_BRIDGE_INFRASTRUCTURE'?infrastructureError(message.error):Object.assign(new Error(message.error),message.suggested_scope_paths?{suggested_scope_paths:message.suggested_scope_paths}:{},message.candidates?{candidates:message.candidates}:{},message.expandedPayload?{expandedPayload:message.expandedPayload}:{}));else {for(const w of message.warnings||[]) if(options.warnings&&!options.warnings.includes(w)) options.warnings.push(w);resolve(message.assignment);}});
+    worker.once('message',message=>{replied=true;clearTimeout(timer);if(lateSecret()) { let refusal;try { refusal=secretTextRefusal(renderAssignment(assignment)); } catch { refusal=new Error('hard sensitive content exclusion'); }reject(refusal); }else if(message.error)reject(message.code==='DOT_BRIDGE_INFRASTRUCTURE'?infrastructureError(message.error):Object.assign(new Error(message.error),message.suggested_scope_paths?{suggested_scope_paths:message.suggested_scope_paths}:{},message.candidates?{candidates:message.candidates}:{},message.expandedPayload?{expandedPayload:message.expandedPayload}:{},typeof message.sensitive_path==='string'?{sensitive_path:message.sensitive_path,sensitive_field:typeof message.sensitive_field==='string'?message.sensitive_field:null}:{}));else {for(const w of message.warnings||[]) if(options.warnings&&!options.warnings.includes(w)) options.warnings.push(w);resolve(message.assignment);}});
     worker.once('error',error=>{clearTimeout(timer);reject(infrastructureError(error.message));});
     worker.once('exit',code=>{
       clearTimeout(timer);
@@ -940,5 +1054,5 @@ export function awaitSubmissionScanner(worker, assignment, options = {}) {
 if(!isMainThread&&workerData?.operation==='submission') {
   for(const secret of workerData.secrets??[]) registerSecret(secret);
   try {const warnings=[];parentPort.postMessage({assignment:validateSubmission(workerData.assignment,{...workerData.options,warnings}),warnings});}
-  catch(error) {parentPort.postMessage({error:error.message,code:error.code,suggested_scope_paths:error.suggested_scope_paths,candidates:error.candidates,expandedPayload:error.expandedPayload??null});}
+  catch(error) {parentPort.postMessage({error:error.message,code:error.code,suggested_scope_paths:error.suggested_scope_paths,candidates:error.candidates,sensitive_path:error.sensitive_path,sensitive_field:error.sensitive_field,expandedPayload:error.expandedPayload??null});}
 }

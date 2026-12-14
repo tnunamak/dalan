@@ -131,6 +131,41 @@
   }
  },
  {
+  "name": "release",
+  "description": "Give back a live claim when your run is ending without a result. Requires the exact claim and epoch. Do not use for a provider safety refusal.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "request_id": {
+     "type": "string"
+    },
+    "claim_id": {
+     "type": "string"
+    },
+    "epoch": {
+     "type": "integer",
+     "minimum": 1
+    },
+    "note": {
+     "type": "string",
+     "maxLength": 4096
+    }
+   },
+   "required": [
+    "request_id",
+    "claim_id",
+    "epoch"
+   ],
+   "additionalProperties": false
+  },
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": false,
+   "idempotentHint": true,
+   "openWorldHint": false
+  }
+ },
+ {
   "name": "finish",
   "description": "Store a terminal worker report; completion is not owner acceptance. summary is optional: when absent it is the first line of result, and one over 4096 bytes is cut.",
   "inputSchema": {

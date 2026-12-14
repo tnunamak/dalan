@@ -34,7 +34,7 @@ try {
 
   const tools = (await rpc('tools/list')).tools;
   const names = tools.map(tool => tool.name);
-  assert.deepEqual(names, ['list_pending', 'claim', 'get', 'ack_message', 'progress', 'finish', 'list_files', 'read_file', 'apply_patch', 'run_check', 'workspace_result', 'artifact_chunk', 't3_thread_list', 't3_thread_read', 't3_thread_create', 't3_thread_send', 't3_thread_wait', 't3_thread_set', 'notify_owner', 'list_tools', 'call_tool_read', 'call_tool_write'], 'exact stable tool list');
+  assert.deepEqual(names, ['list_pending', 'claim', 'get', 'ack_message', 'progress', 'release', 'finish', 'list_files', 'read_file', 'apply_patch', 'run_check', 'workspace_result', 'artifact_chunk', 't3_thread_list', 't3_thread_read', 't3_thread_create', 't3_thread_send', 't3_thread_wait', 't3_thread_set', 'notify_owner', 'list_tools', 'call_tool_read', 'call_tool_write'], 'exact stable tool list');
   for (const removed of ['capabilities']) assert(!names.includes(removed), `${removed} must be gone`);
   assert(!JSON.stringify(tools).includes('extensions'), 'no extensions anywhere in the catalog');
 
@@ -43,7 +43,7 @@ try {
   const expected = {
     list_pending: READ, get: READ, list_files: READ, read_file: READ, workspace_result: READ, t3_thread_list: READ, t3_thread_read: READ, t3_thread_wait: READ, t3_thread_create: W(false), t3_thread_send: W(false), t3_thread_set: W(true),
     list_tools: READ, call_tool_read: READ,
-    claim: W(true), ack_message: W(true), progress: W(false), finish: W(true), apply_patch: W(false), run_check: W(false), artifact_chunk: W(true),
+    claim: W(true), ack_message: W(true), progress: W(false), release: W(true), finish: W(true), apply_patch: W(false), run_check: W(false), artifact_chunk: W(true),
     notify_owner: W(false, true), call_tool_write: W(false),
   };
   for (const tool of tools) assert.deepEqual(tool.annotations, expected[tool.name], `${tool.name} annotations`);

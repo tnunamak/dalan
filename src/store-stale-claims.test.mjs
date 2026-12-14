@@ -139,6 +139,68 @@ test('trial self-check reports the failed result without echoing the attempted U
   assert.doesNotMatch(result.stdout + result.stderr, /fixture-marker|fixture connection failed/);
 });
 
+test('standalone auth doctor records a registration immediately and cleans it up before closing the window',async t=>{
+  const {runAuthCheck}=await import('./auth-check.mjs');
+  const home=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-doctor-receipt-'));
+  t.after(()=>fs.rmSync(home,{recursive:true,force:true}));
+  const url='https://unit.invalid/example-path/mcp';
+  fs.writeFileSync(path.join(home,'resource-url'),url);
+  const response=(data,status=200)=>new Response(JSON.stringify(data),{status});
+  const responses=[
+    new Response('',{status:401,headers:{'www-authenticate':'Bearer resource_metadata="https://unit.invalid/metadata"'}}),
+    response({resource:url,authorization_servers:['https://unit.invalid']}),
+    response({issuer:'https://unit.invalid',authorization_endpoint:'https://unit.invalid/authorize',
+      token_endpoint:'https://unit.invalid/token',registration_endpoint:'https://unit.invalid/register',
+      code_challenge_methods_supported:['S256']}),
+    response({client_id:'fixture-client',token_endpoint_auth_method:'unexpected-method'},201)
+  ];
+  const events=[],output=[];
+  const result=await runAuthCheck({home,workers:['dot'],operator:()=>null,
+    say:line=>output.push(line),
+    fetchImpl:async()=>{assert.ok(responses.length);return responses.shift();},
+    request:async (route,method,body)=>{
+      events.push([route,method,body]);
+      if(route==='/connect/list') return {connections:[],window:null};
+      if(route==='/connect/cleanup-self-check') return {client_id:body.client_id,removed:true};
+      return {};
+    }});
+  assert.equal(result.ok,false,'registration validation failed intentionally, before authorization');
+  assert.deepEqual(events.map(([route])=>route),
+    ['/connect/list','/connect/start','/connect/cleanup-self-check','/connect/stop']);
+  assert.deepEqual(events[2][2],{client_id:'fixture-client'});
+  assert.equal(result.results.find(row=>row.name==='registered self-check client')?.status,'PASS');
+  assert.doesNotMatch(output.join(' '),/fixture-client|example-path/);
+});
+
+test('cleanup removes only an inactive exact self-check DCR registration',async t=>{
+  const {AsStore}=await import('./as-store.mjs');
+  const {SELFCHECK_REDIRECT}=await import('./try-selfcheck.mjs');
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-selfcheck-local-state-'));
+  const store=new AsStore(path.join(dir,'as.sqlite'));
+  t.after(()=>{store.db.close();fs.rmSync(dir,{recursive:true,force:true});});
+  const meta={client_name:'dalan self-check',token_endpoint_auth_method:'none',redirect_uris:[SELFCHECK_REDIRECT]};
+  const {generation}=store.openWindow('dot',1);
+  store.admission.run(generation,()=>{
+    store.upsert('Client','our-fixture',meta);
+    store.upsert('Client','other-fixture',{...meta,client_name:'unrelated fixture'});
+  });
+  assert.equal(store.removeInactiveSelfCheckClient('other-fixture',SELFCHECK_REDIRECT).removed,false);
+  store.addStaticClient('static-fixture',meta);
+  assert.equal(store.removeInactiveSelfCheckClient('static-fixture',SELFCHECK_REDIRECT).removed,false);
+  assert.equal(store.removeInactiveSelfCheckClient('our-fixture',SELFCHECK_REDIRECT).removed,true);
+  assert.equal(store.find('Client','our-fixture'),undefined);
+  assert.ok(store.find('Client','other-fixture'));
+});
+
+test('redaction removes the complete encoded field when it contains a known synthetic value',async()=>{
+  const {registerSecret,maskText}=await import('./redaction.mjs');
+  const fixture='fixture data only v73489';
+  registerSecret(fixture);
+  const encoded=Buffer.from(fixture).toString('base64');
+  assert.equal(maskText('before '+encoded+' after-open'), 'before [redacted secret] after-open');
+  assert.equal(maskText('before after-open'),'before after-open');
+});
+
 test('CLI help preserves structured unknown-command guidance for script callers', async () => {
   const { resolveHelp } = await import('./cli-help.mjs');
   const result = resolveHelp(['stauts', '--json']);

@@ -2,7 +2,15 @@ import {crc32,gunzipSync,inflateRawSync} from 'node:zlib';
 
 // One content policy for admission and every worker-visible text path.
 // Known-prefix families match even glued to a word character; the generic shapes keep a leading word boundary.
-const tokenContent=/(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{30,}|AKIA[A-Z0-9]{16}|\bsk-[A-Za-z0-9_-]{24,}|sk_(?:live|test)_[A-Za-z0-9]{16,}|rk_live_[A-Za-z0-9]{16,}|(?:xoxe\.)?(?:xox[abposr]|xapp)-[A-Za-z0-9-]{10,}|xoxe-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{35}|whsec_[A-Za-z0-9+/=_-]{8,}|glpat-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{36}|(?:https:\/\/)?hooks\.slack\.com\/services\/T[A-Z0-9]{8,}\/B[A-Z0-9]{8,}\/[A-Za-z0-9]{20,}|\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|GOCSPX-[A-Za-z0-9_-]{20,}|\bya29\.[A-Za-z0-9_-]{20,}|\b1\/\/[A-Za-z0-9_-]{30,}|\b\d{8,10}:[A-Za-z0-9_-]{35}|\b[A-Za-z0-9_-]{24}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27})\b|(?<![a-z0-9+.-])\b[a-z][a-z0-9+.-]*:\/\/[^\s:@\/]+:[^\s@\/]+@(?!(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|db|postgres|mysql|redis|mongo|example\.(?:com|org|net)|host\.docker\.internal)\b)[^\s\/]+/i;
+// Token families, then URL userinfo (a password in a URL), which skips local hosts. Output masks every such URL.
+// Admission refuses one only when its host can be a real service: RFC 2606 and RFC 6761 reserved names
+// (*.test, *.example, *.invalid, *.localhost) are fixtures, so a test that writes one is not refused. The reserved
+// name must end the host (a path, port, query, quote or the end follows) and no later @ may follow before a space, path,
+// query or fragment; tabs and line breaks do not end the search, as URL parsers drop them. So u:p@x.test@real.host is refused.
+const tokenFamilies=/(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{30,}|AKIA[A-Z0-9]{16}|\bsk-[A-Za-z0-9_-]{24,}|sk_(?:live|test)_[A-Za-z0-9]{16,}|rk_live_[A-Za-z0-9]{16,}|(?:xoxe\.)?(?:xox[abposr]|xapp)-[A-Za-z0-9-]{10,}|xoxe-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{35}|whsec_[A-Za-z0-9+/=_-]{8,}|glpat-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{36}|(?:https:\/\/)?hooks\.slack\.com\/services\/T[A-Z0-9]{8,}\/B[A-Z0-9]{8,}\/[A-Za-z0-9]{20,}|\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|GOCSPX-[A-Za-z0-9_-]{20,}|\bya29\.[A-Za-z0-9_-]{20,}|\b1\/\/[A-Za-z0-9_-]{30,}|\b\d{8,10}:[A-Za-z0-9_-]{35}|\b[A-Za-z0-9_-]{24}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27})\b/i;
+const passwordUrl=/(?<![a-z0-9+.-])\b[a-z][a-z0-9+.-]*:\/\/[^\s:@\/]+:[^\s@\/]+@(?!(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|db|postgres|mysql|redis|mongo|example\.(?:com|org|net)|host\.docker\.internal)(?:[-_][a-z0-9_-]*)?\.?(?=$|[\/:?#\s"'`)\]>,;])(?![^ \/?#]*@))[^\s\/]+/i;
+const refusablePasswordUrl=/(?<![a-z0-9+.-])\b[a-z][a-z0-9+.-]*:\/\/[^\s:@\/]+:[^\s@\/]+@(?!(?:(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|db|postgres|mysql|redis|mongo|example\.(?:com|org|net)|host\.docker\.internal)(?:[-_][a-z0-9_-]*)?\.?(?=$|[\/:?#\s"'`)\]>,;])|(?:[a-z0-9-]+\.)+(?:test|example|invalid|localhost)\.?(?=$|[\/:?#\s"'`)\]>,;]))(?![^ \/?#]*@))[^\s\/]+/i;
+const tokenContent=new RegExp(`${tokenFamilies.source}|${passwordUrl.source}`,'i');
 
 function dashEnd(input,start) {
   let end=start+1;
@@ -340,7 +348,16 @@ export const privateKeyHeader=Object.freeze({test(value) {
   for(const marker of legacyArmorMarkers(input)) if(marker.kind==='BEGIN') return true;
   return false;
 }});
-export const secretContent=Object.freeze({test(value) {return knownSecretRanges(String(value)).length>0||privateKeyHeader.test(value)||tokenContent.test(value);}});
+export const secretContent=Object.freeze({test(value) {const text=String(value);return knownSecretRanges(text).length>0||privateKeyHeader.test(text)||tokenFamilies.test(text)||refusablePasswordUrl.test(text);}});
+// The rule secretContent matched, for a refusal that must say why without echoing the value.
+export function secretContentRule(value) {
+  const text=String(value);
+  if(knownSecretRanges(text).length) return 'registered_credential';
+  if(privateKeyHeader.test(text)||pemBodyRanges(text).next().done===false) return 'private_key_armor';
+  if(tokenFamilies.test(text)) return 'token_format';
+  if(refusablePasswordUrl.test(text)) return 'password_url';
+  return null;
+}
 
 // Intake refuses only known values and strong formats (armor, PEM bodies, token families, URL userinfo).
 // Inspect actual string values: JSON serialization hides marker line breaks.
@@ -542,6 +559,7 @@ const realCookie = raw => {
 // Jenkins). Raw values need at least 6 characters, derived forms 3; literals such as `true` are never registered.
 const knownSecrets = new Set();
 const registeredValues = new Set();
+const registeredEncodedForms = new Set();
 let knownPattern = null;
 let artifactRuleEpoch = 0;
 export const artifactSecretRuleEpoch = () => artifactRuleEpoch;
@@ -558,7 +576,13 @@ export function registerSecret(value) {
   const bytes = Buffer.from(raw);
   const hex = [...bytes].map(byte => byte.toString(16).padStart(2, '0'));
   forms.push(hex.map(h => `%${h}`).join(''), hex.map(h => `%${h.toUpperCase()}`).join(''), encodeURIComponent(raw), JSON.stringify(raw).slice(1, -1), raw.replaceAll("'", `'\\''`), raw.replace(/[^\w@%+=:,./-]/g, '\\$&'));
-  for (const offset of [0, 1, 2]) forms.push(base64At(bytes, offset), base64At(bytes, offset).replaceAll('+', '-').replaceAll('/', '_'));
+  for (const offset of [0, 1, 2]) {
+    const base64=base64At(bytes,offset);
+    for(const encoded of [base64,base64.replaceAll('+','-').replaceAll('/','_')]) {
+      forms.push(encoded);
+      if(encoded.length>=6) registeredEncodedForms.add(encoded);
+    }
+  }
   const before = knownSecrets.size;
   for (const form of forms) if (form.length >= 3) knownSecrets.add(form);
   if (knownSecrets.size === before) return;
@@ -570,7 +594,22 @@ export function registerSecret(value) {
 export const registeredSecrets = () => [...registeredValues];
 function knownSecretRanges(input) {
   if (!knownPattern) return [];
-  return [...input.matchAll(knownPattern)].map(match => ({ start: match.index, end: match.index + match[0].length }));
+  const ranges=[];
+  let covered=0;
+  const encodedChar=character=>character!==undefined&&/[A-Za-z0-9+/_=-]/.test(character);
+  for(const match of input.matchAll(knownPattern)) {
+    let start=match.index,end=start+match[0].length;
+    if(end<=covered) continue;
+    // A known encoded value identifies its surrounding field as sensitive.
+    // Never retain a partial encoded value by masking only the matched core.
+    if(registeredEncodedForms.has(match[0])) {
+      while(start>0&&encodedChar(input[start-1])) start--;
+      while(encodedChar(input[end])) end++;
+      covered=end;
+    }
+    ranges.push({start,end});
+  }
+  return ranges;
 }
 // Credential-named environment values are known at load time (Buildkite `*_TOKEN`-style anchored names).
 for (const [name, value] of Object.entries(process.env)) {
@@ -729,11 +768,45 @@ export function artifactSecretRule(bytes) {
   catch(error){return archiveRefusal(error.archiveReason??'invalid_archive');}
 }
 
+<<<<<<< HEAD
 function artifactTextRule(bytes,scanEncoded=true) {
+=======
+const opaqueChallengeValue=value=>/[A-Za-z0-9_.~+\/=:\-]{16,}/.test(value);
+const standardMetadataSegments=new Set(['.well-known','oauth-protected-resource','oauth-authorization-server','openid-configuration']);
+export function publicChallengeParameterValue(name,value) {
+  if(typeof value!=='string'||/[\r\n]/.test(value)) return false;
+  if(/^resource_metadata=$/i.test(name)) {
+    if(/\s/.test(value)) return false;
+    try {
+      const url=new URL(value);
+      if(!['http:','https:'].includes(url.protocol)||!url.hostname||url.username||url.password) return false;
+      const pathname=decodeURIComponent(url.pathname);
+      return !pathname.split('/').some(part=>!standardMetadataSegments.has(part)&&opaqueChallengeValue(part))&&
+        !opaqueChallengeValue(decodeURIComponent(url.search))&&!opaqueChallengeValue(decodeURIComponent(url.hash));
+    } catch { return false; }
+  }
+  return /^error_description=$/i.test(name)&&!opaqueChallengeValue(value);
+}
+
+function artifactTextRule(bytes) {
+>>>>>>> origin/main
   const text=bytes.toString('utf8');
   if(knownPattern&&text.search(knownPattern)!==-1) return 'registered_credential';
   if(privateKeyHeader.test(text)||pemBodyRanges(text).next().done===false) return 'private_key_armor';
-  if(text.search(bearerText)!==-1) return 'bearer_credential';
+  for(const match of text.matchAll(bearerText)) {
+    // A quoted public parameter name in the WWW-Authenticate challenge is
+    // not itself a bearer value. Other headers and every other scanner still
+    // see the original text, including the parameter's value.
+    const prefix=text.slice(Math.max(0,match.index-48),match.index);
+    const publicName=/^(?:resource_metadata|error_description)=$/i.test(match[2]);
+    const inChallenge=/(?:^|[,{; \t\n])['"]?www-authenticate['"]?\s*:\s*['"]?$/i.test(prefix);
+    const opening=match.index+match[0].length;
+    if(publicName&&inChallenge&&text[opening]==='"') {
+      const end=text.indexOf('"',opening+1);
+      if(end!==-1&&publicChallengeParameterValue(match[2],text.slice(opening+1,end))) continue;
+    }
+    return 'bearer_credential';
+  }
   if(text.search(basicText)!==-1) return 'basic_credential';
   if(tokenContent.test(text)) return 'token_format';
   if(scanEncoded) for(const match of text.matchAll(/(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/_-]{32,}={0,2}(?![A-Za-z0-9+/_-])/g)) {

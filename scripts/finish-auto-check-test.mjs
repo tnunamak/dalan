@@ -169,7 +169,8 @@ try {
   const waited=await waitForResult(a);
   assert.equal(waited.status,'finished',JSON.stringify(waited));
   assert.deepEqual(waited.checks.map(c=>[c.check_id,c.status,c.exit_code,c.timed_out]),[['default','completed',0,false]],JSON.stringify(waited.checks));
-  assert.match(waited.checks_summary,/^Checks recorded on the owner's machine: default passed in \d+\.\d s \(delivered diff\)\.$/);
+  // A typed result keeps the factual exit but does not call a workspace check a verification of the change.
+  assert.match(waited.checks_summary,/^Workspace check observations, not candidate verification: default observed exit 0 in \d+\.\d s \(matching recorded diff digest\)\.$/);
   assert.deepEqual(waited.checks.map(c=>[c.phase,c.diff_relation,c.claim_relation]),[['check','delivered','report_claim']]);
   console.log('PASS the wait result identifies the successful check of the delivered diff');
 
@@ -193,7 +194,7 @@ try {
   assert.deepEqual(revisedWait.checks.map(check=>[check.diff_relation,check.claim_relation]),[
     ['earlier','report_claim'],['delivered','report_claim'],
   ]);
-  assert.match(revisedWait.checks_summary,/\(earlier diff\).*\(delivered diff\)/);
+  assert.match(revisedWait.checks_summary,/\(earlier diff\).*\(matching recorded diff digest\)/);
   console.log('PASS the wait result distinguishes the earlier check from the delivered diff check');
 
   // 4. A failing check is recorded and the report is still stored.
@@ -221,6 +222,12 @@ try {
   assert.equal(evidence(narrow).checks.length,0);
   assert.deepEqual([e,f,narrow].map(id=>evidence(id).checks_skipped?.at(-1)?.reason?.split(':')[0]),['no_changes','execution_not_host','scope_paths_read_isolation_unavailable']);
   assert.deepEqual(events(narrow).map(e=>e.type),['check_skipped']);
+  const scopeDb=new Store(dbPath);
+  try {
+    const scoped=scopeDb.db.prepare("SELECT reason,scope FROM lifecycle_events WHERE request_id=? AND type='check_skipped'").get(narrow);
+    assert.match(scoped.reason,/^check_id=[^;]+;scope_paths_read_isolation_unavailable/);
+    assert.equal(scoped.scope,'check-input:'+evidence(narrow).diff_sha256);
+  } finally {scopeDb.db.close();}
   console.log('PASS narrow scope and non-host builds store the reason no check ran');
   console.log('PASS no patch and no host execution run no automatic check');
 

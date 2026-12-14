@@ -108,3 +108,17 @@ test('attachment binding and receipts use explicit work scope without ignoring u
   db.exec('CREATE TABLE future_work_table(work TEXT PRIMARY KEY)');
   assert.throws(()=>fullSnapshot(db,'r1'),/full snapshot cannot scope table future_work_table/);
 });
+
+test('run-cap acquisition deadlines remain visible across assignment snapshots',t=>{
+  const db=memory(t);
+  db.exec(`
+    CREATE TABLE hosted_run_caps(acquisition_key TEXT PRIMARY KEY,run_cap_deadline_at TEXT NOT NULL,
+      run_cap_boot_id TEXT,run_cap_monotonic_ms INTEGER);
+    INSERT INTO hosted_run_caps VALUES ('outer-acquisition','2026-12-13T03:00:00.000Z','fixture-boot',3000);
+  `);
+  const before=fullSnapshot(db,'fixture-first');
+  assert.deepEqual(fullSnapshot(db,'fixture-second'),before);
+  db.exec("UPDATE hosted_run_caps SET run_cap_monotonic_ms=4000 WHERE acquisition_key='outer-acquisition'");
+  const after=fullSnapshot(db,'fixture-first');
+  assert.deepEqual(changedColumns(before.hosted_run_caps[0],after.hosted_run_caps[0]),['run_cap_monotonic_ms']);
+});

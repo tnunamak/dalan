@@ -44,7 +44,8 @@ test('metrics snapshot and store agree for wall, same-boot, foreign-boot and inv
   for (const [label, wall, leaseBoot, deadline, expired] of cases) {
     const claim = { lease_deadline_at: wall, lease_boot_id: leaseBoot, lease_deadline_monotonic_ms: deadline };
     const db = { prepare: () => ({ all: () => [claim] }) };
-    assert.equal(Store.prototype.leaseExpired.call(storeClock, claim), expired, label);
+    // The snapshot mirrors the lease deadline; silence expiry (limits.json worker_claim_silence_ms) is applied by the store's sweep.
+    assert.equal(Store.prototype.deadlineExpired.call(storeClock, claim), expired, label);
     assert.equal(snapshotExpiredClaims(db, nowMs, monotonic, boot).length, expired ? 1 : 0, label);
   }
 });

@@ -1,0 +1,203 @@
+// Additive delegated result facts (design delegated-builds-amendment, E5).
+// This module does not read a report, launch a check, or authorize an effect.
+
+// Only genuinely pre-delegated reports keep their historical interpretation.
+// A present but unknown typed value is not a reason to consult legacy evidence.
+export function isBridgeVerified(hasDelegatedResult, verificationState, legacyPassed) {
+  return hasDelegatedResult ? verificationState === 'passed' : Boolean(legacyPassed);
+}
+const id = value => typeof value === 'string' && value.trim() === value && value.length > 0;
+
+export const HOST_CHECK_EVIDENCE_SCOPE='workspace_observation_not_candidate_verification';
+
+// Legacy results keep their historical prose. Typed reports keep the raw
+// bridge observation, but only delegated_result.verification can say the
+// candidate passed or failed.
+export function describeHostCheckObservations(checks,delegated) {
+  const observedOnly=delegated!=null;
+  const word=c=>c.status!=='completed'?c.status:c.timed_out?'timed out':
+    c.exit_code===null?'outcome unavailable':observedOnly?`observed exit ${c.exit_code}`:
+      c.exit_code===0?(c.phase==='check'?'passed':'completed'):`failed (exit ${c.exit_code})`;
+  const labels={delivered:observedOnly?'matching recorded diff digest':'delivered diff',
+    earlier:'earlier diff',unavailable:'diff unavailable'};
+  const said=checks.map(c=>`${c.check_id}${c.phase==='install'?' install phase':''} ${word(c)}${c.duration_ms!=null?` in ${(c.duration_ms/1000).toFixed(1)} s`:''} (${labels[c.diff_relation]}${c.claim_relation==='prior_claim'?'; prior claim':''})`);
+  const introduction=observedOnly?'Workspace check observations, not candidate verification':"Checks recorded on the owner's machine";
+  return {
+    checks:observedOnly?checks.map(check=>({...check,evidence_scope:HOST_CHECK_EVIDENCE_SCOPE})):checks,
+    ...(observedOnly?{check_evidence_scope:HOST_CHECK_EVIDENCE_SCOPE}:{}),
+    checks_summary:checks.length?`${introduction}: ${said.join('; ')}.`:"No check ran on the owner's machine for this job."
+  };
+}
+const version = value => id(value) || (Number.isSafeInteger(value) && value >= 0);
+const digest = value => typeof value === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value);
+const reasonCode = value => typeof value === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(value);
+const checkStates = new Set(['failed', 'not_run', 'passed']);
+
+// Ordered, closed reasons from bridge-owned observations. Never use worker
+// prose, stdout, historical claims, or a check receipt as proof of E5 here.
+export const VERIFICATION_NOT_RUN_REASONS = Object.freeze([
+  'dependency_preparation_timed_out','scope_paths_read_isolation_unavailable','no_check_for_changed_paths',
+  'check_not_allowlisted','host_busy','host_execution_not_used','worker_started_check_only','owner_plan_not_recorded'
+]);
+const earliest = observed => VERIFICATION_NOT_RUN_REASONS.find(reason=>observed.has(reason)) ?? 'owner_plan_not_recorded';
+const named = value => typeof value==='string'&&/^[A-Za-z0-9_./-]{1,128}$/.test(value);
+function classifiedBridgeEvent(event) {
+  const error=typeof event.error==='string'?event.error:'';
+  if(event.phase==='install'&&(event.timed_out===1||event.timed_out===true||error==='budget exceeded: wall'))
+    return 'dependency_preparation_timed_out';
+  if(/^scope_paths_read_isolation_unavailable(?::|$)/.test(error)) return 'scope_paths_read_isolation_unavailable';
+  if(/^(?:no_default_check|no_check_for_changed_paths|check_path_not_covered)(?::|$)/.test(error))
+    return 'no_check_for_changed_paths';
+  if(/^(?:host_check_not_allowlisted|check_not_allowlisted)(?::|$)/.test(error)) return 'check_not_allowlisted';
+  if(event.status==='busy'||/^check_busy(?::|$)/.test(error)) return 'host_busy';
+  return null;
+}
+
+/** Additive diagnostics for a newly stored unverified result, never a new plan. */
+export function explainUnrunVerification(verification,{execution,checks=[],skipped=[],workerCheck=false}={}) {
+  if(verification.state!=='not_run'||verification.reason!=='owner_plan_not_recorded') return verification;
+  const all=new Set(),counted=new Map();
+  const observe=(checkId,reason)=>{
+    if(!reason) return;
+    all.add(reason);
+    if(!named(checkId)) return;
+    const reasons=counted.get(checkId)??new Set();
+    reasons.add(reason);counted.set(checkId,reasons);
+  };
+  const finishedCheck=checks.some(row=>row.finish_observation===1&&row.phase==='check');
+  for(const row of checks) {
+    const workerOnly=!finishedCheck&&!row.finish_observation&&row.phase==='check'&&['completed','failed'].includes(row.status);
+    observe(row.check_id,classifiedBridgeEvent(row) ?? (workerOnly?'worker_started_check_only':null));
+  }
+  for(const value of skipped) {
+    if(typeof value!=='string') continue;
+    const match=/^check_id=([A-Za-z0-9_./-]{1,128});([\s\S]*)$/.exec(value);
+    observe(match?.[1],classifiedBridgeEvent({error:match?.[2]??value}));
+  }
+  if(execution==='none'||execution==='worker') all.add('host_execution_not_used');
+  if(workerCheck&&!finishedCheck) all.add('worker_started_check_only');
+  const reason=earliest(all);
+  return reason==='owner_plan_not_recorded' ? verification : {...verification,reason,
+    checks:[...counted].map(([check_id,reasons])=>({check_id,state:'not_run',reason:earliest(reasons),
+      check_run_id:null,receipt_ids:[]}))};
+}
+
+function resultOutcome({ legacyOutcome, hasCandidate, noChange }) {
+  if (legacyOutcome === 'refused_by_provider' || legacyOutcome === 'refused') return 'refused';
+  if (hasCandidate === false && noChange === true) return 'no_change';
+  if (legacyOutcome === 'completed') return hasCandidate === false ? 'no_candidate' : 'completed';
+  return hasCandidate === true ? 'partial' : 'blocked';
+}
+
+function normalizePlan(plan) {
+  if (plan == null) return { reason: 'owner_plan_not_recorded', plan: null, checks: [] };
+  if (!id(plan.id) || !version(plan.version) || !Array.isArray(plan.checks) ||
+      !Array.from(plan.checks).every(id) || new Set(plan.checks).size !== plan.checks.length) {
+    return { reason: 'owner_plan_invalid', plan: null, checks: [] };
+  }
+  const reference = { id: plan.id, version: plan.version };
+  return {
+    reason: plan.checks.length ? null : 'owner_plan_empty',
+    plan: reference,
+    checks: [...plan.checks]
+  };
+}
+
+function recordsForPlan(rows, plan, checks, candidateDigest) {
+  const planned = new Set(checks);
+  const byRun = new Map();
+  const conflicts = new Set();
+  for (const row of Array.isArray(rows) ? rows : []) {
+    // Issuer is stamped by the Store adapter, never derived from report text,
+    // a worker_runs row, or a worker's run_check on its mutable workspace.
+    if (row?.issuer !== 'bridge_finish' || row.planId !== plan.id ||
+        row.planVersion !== plan.version || row.candidateDigest !== candidateDigest ||
+        !planned.has(row.checkId) || !id(row.runId) || !checkStates.has(row.state)) continue;
+    const prior = byRun.get(row.runId);
+    if (prior && (prior.checkId !== row.checkId || prior.state !== row.state)) {
+      conflicts.add(row.runId);
+    } else if (!prior) {
+      byRun.set(row.runId, row);
+    }
+  }
+  const byCheck = new Map();
+  for (const row of byRun.values()) {
+    if (conflicts.has(row.runId)) continue;
+    const group = byCheck.get(row.checkId) ?? [];
+    group.push(row);
+    byCheck.set(row.checkId, group);
+  }
+  return byCheck;
+}
+
+function plannedCheck(checkId, observations, missingReason) {
+  // Preserve a witnessed failure; a missing receipt never erases it. An
+  // explicitly unavailable check is also not repaired by weaker evidence.
+  const row = observations.find(check => check.state === 'failed') ??
+    observations.find(check => check.state === 'not_run') ?? observations[0];
+  if (!row) {
+    return { check_id: checkId, state: 'not_run', reason: missingReason, check_run_id: null, receipt_ids: [] };
+  }
+  const receipts = Array.isArray(row.receiptIds) ? row.receiptIds.filter(id) : [];
+  const reason = row.state === 'passed' ? null :
+    reasonCode(row.reason) ? row.reason : row.state === 'failed' ? 'bridge_check_failed' : 'bridge_check_not_run';
+  return {
+    check_id: checkId, state: row.state, reason, check_run_id: row.runId,
+    receipt_ids: [...new Set([row.runId, ...receipts])]
+  };
+}
+
+function verificationFor({ hasCandidate, candidateDigest, plan: suppliedPlan, bridgeChecks }) {
+  const { reason: planReason, plan, checks } = normalizePlan(suppliedPlan);
+  if (planReason) return { state: 'not_run', reason: planReason, plan, checks: [], acceptance: [] };
+  const missingReason = hasCandidate !== true ? 'candidate_not_recorded' :
+    digest(candidateDigest) ? null : 'candidate_identity_not_recorded';
+  const rows = missingReason ? new Map() : recordsForPlan(bridgeChecks, plan, checks, candidateDigest);
+  const observed = checks.map(checkId => plannedCheck(checkId, rows.get(checkId) ?? [], missingReason ?? 'bridge_check_missing'));
+  const state = observed.some(check => check.state === 'failed') ? 'failed' :
+    observed.every(check => check.state === 'passed') ? 'passed' : 'not_run';
+  const reason = state === 'passed' ? null : state === 'failed' ? 'required_check_failed' :
+    missingReason ?? 'required_checks_not_run';
+  return { state, reason, plan, checks: observed, acceptance: [] };
+}
+
+function unappliedResults(values) {
+  const seen = new Set();
+  const entries = [];
+  for (const row of Array.isArray(values) ? values : []) {
+    if (!id(row?.result_id) || !reasonCode(row.reason) || seen.has(row.result_id)) continue;
+    seen.add(row.result_id);
+    entries.push({ result_id: row.result_id, reason: row.reason });
+  }
+  return entries;
+}
+
+/**
+ * Internal Store-only normalized input:
+ * - legacyOutcome/legacyReason: the exact facts produced by the old path.
+ * - hasCandidate/noChange/candidateDigest: facts evidenced by the bridge; omit unknowns.
+ * - plan: {id, version, checks: [owner-required check IDs]}, one exact owner plan.
+ * - bridgeChecks: [{issuer: 'bridge_finish', checkId, runId, candidateDigest,
+ *   planId, planVersion, state, reason?, receiptIds?}]. The adapter stamps
+ *   issuer only from attributable persisted finish-verifier check-phase receipts,
+ *   never from a result, worker claim, build log text, or unsealed working check.
+ * - notApplied: [{result_id, reason}], only existing attributable exclusions.
+ * No frozen acceptance plan or landing is supplied in this additive step.
+ */
+export function deriveResultFields(input) {
+  const legacy_projection = { outcome: input.legacyOutcome };
+  if (Object.hasOwn(input, 'legacyReason')) legacy_projection.reason = input.legacyReason;
+  return {
+    result_outcome: resultOutcome(input),
+    verification: verificationFor(input),
+    landing: { state: 'not_requested' },
+    not_applied: unappliedResults(input.notApplied),
+    legacy_projection
+  };
+}
+
+/** Existing consumers keep their old facts, not an inference from a new outcome. */
+export function projectLegacyResult(fields) {
+  const legacy = fields.legacy_projection;
+  return Object.hasOwn(legacy, 'reason') ? { outcome: legacy.outcome, reason: legacy.reason } : { outcome: legacy.outcome };
+}

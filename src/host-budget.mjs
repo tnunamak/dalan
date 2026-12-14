@@ -9,12 +9,13 @@ import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createHash, randomUUID } from 'node:crypto';
+import { normalizeFirstPartyBuild } from './delegated-build-output-cache.mjs';
 
 // The fixed production unit reserves one active envelope per Unix user.
 // The 4 GiB memory ceiling covers the heaviest measured suite-class workload. The metric is the cgroup's peak, which counts page cache and
 // tmpfs pages, so it runs well above the largest single process: a vitest suite on my-two-cents peaked at 2.2 GiB (1.2 GiB resident) on
 // 2026-11-26, and the full suite at over 3.1 GiB when stopped. One unit runs per user at a time.
-export const HOST_BUDGET_CEILINGS = Object.freeze({ cpu_ms: 120000, wall_ms: 180000, memory_bytes: 4 * 1024 ** 3, processes: 192, disk_write_bytes: 512 * 1024 ** 2, output_bytes: 1024 ** 2 });
+export const HOST_BUDGET_CEILINGS = Object.freeze({ cpu_ms: 1800000, wall_ms: 1800000, memory_bytes: 16 * 1024 ** 3, processes: 1024, disk_write_bytes: 4 * 1024 ** 3, output_bytes: 8 * 1024 ** 2 });
 // The 512 MiB disk ceiling (the tmpfs also holds the candidate copy) covers a cold Go build: the build cache of a mid-size module
 // (clawmeter: 143 MB cached, about the same again in $WORK) did not fit in 256 MiB, measured 2026-11-26. A check asks for what it needs.
 // A workload the kernel OOM-killed is not restarted at once: the same workload
@@ -83,6 +84,10 @@ async function waitForHostAdmission(until, cancelled) {
 
 const busyBeforeStart = Symbol('busyBeforeStart');
 const NOTIFICATION_DEADLINE_MS = 5000;
+// host-budget-storage.py reports progress at most every 100 ms. A progress frame
+// without output is about 200 bytes at the budget ceilings; 512 leaves headroom.
+const PROGRESS_FRAME_INTERVAL_MS = 100;
+const PROGRESS_FRAME_BYTES = 512;
 
 export async function runHostBudget(options) {
   let spawned=false, waitStarted, busyRetries=0;
@@ -105,7 +110,7 @@ export async function runHostBudget(options) {
   } catch(error) { if(spawned) error.hostInvoked=true;throw error; }
 }
 
-async function runHostBudgetAttempt({ dir, budgets, phases, maskPaths = [], sourceExemptions = [], checkRunId, receiptDir, cancelled = () => false, onStarted, onOutputStarted, enabled = readEnv('DALAN_HOST_CHECKS') === '1', now = () => performance.now() }, onSpawned) {
+async function runHostBudgetAttempt({ dir, budgets, phases, firstPartyBuild, maskPaths = [], sourceExemptions = [], executionInputSha256 = null, checkRunId, receiptDir, cancelled = () => false, onStarted, onOutputStarted, enabled = readEnv('DALAN_HOST_CHECKS') === '1', now = () => performance.now() }, onSpawned) {
   if (!enabled) throw new Error('host_execution_disabled: set DALAN_HOST_CHECKS=1 to opt in');
   if (process.platform !== 'linux') throw new Error(`host budget backend unavailable on ${process.platform}`);
   budgets = parseHostBudget(budgets);
@@ -117,12 +122,25 @@ async function runHostBudgetAttempt({ dir, budgets, phases, maskPaths = [], sour
   // Bound the serialized plan instead of inventing a separate argument-count limit.
   if (!validOrder || !phases.every(validArgv) || Buffer.byteLength(JSON.stringify(phases)) > 65536)
     throw new Error('invalid host phases');
+  if (executionInputSha256!==null&&(typeof executionInputSha256!=='string'||!(/^[a-f0-9]{64}$/.test(executionInputSha256))||
+      maskPaths.length||sourceExemptions.length))
+    throw new Error('host_execution_input_attestation_unavailable');
+  if (executionInputSha256!==null&&phases.length!==1) throw new Error('verification_install_unsupported');
   const receipts=prepareHostReceipts({checkRunId,receiptDir});
   const workingDir=fs.realpathSync(dir);
   const dependencies=resolvePreparedNodeModules(workingDir)??resolvePreparedPnpm(workingDir);
   const goModules=resolvePreparedGoModules(workingDir);
   const protectedPaths=['node_modules','package.json','package-lock.json','pnpm-lock.yaml','pnpm-workspace.yaml','go.mod','go.sum',...Object.keys(dependencies?.workspaces??{}).flatMap(name=>[`${name}/node_modules`,`${name}/package.json`]),...Object.keys(dependencies?.local_files??{})];
   const overlaps=(a,b)=>a===b||a.startsWith(b+'/')||b.startsWith(a+'/');
+  const rebuild=firstPartyBuild===undefined ? null : normalizeFirstPartyBuild(firstPartyBuild);
+  if(rebuild) {
+    const roots=Object.keys(dependencies?.workspaces??{});
+    if(rebuild.output_paths.some(name=>!roots.some(root=>name.startsWith(root+'/'))||
+      [...protectedPaths,...maskPaths,...sourceExemptions.map(e=>e.path)].some(p=>overlaps(name,p))))
+      throw new Error('first_party_build_output_outside_workspace');
+    phases=[...phases.slice(0,-1),{name:'build',argv:rebuild.argv},phases.at(-1)];
+    if(Buffer.byteLength(JSON.stringify(phases))>65536) throw new Error('invalid host phases');
+  }
   for(const name of [...maskPaths,...sourceExemptions.map(entry=>entry.path)]) {
     if(typeof name!=='string'||!name||path.posix.normalize(name)!==name||name.startsWith('/')||name==='..'||name.startsWith('../')||protectedPaths.some(p=>overlaps(name,p))) throw new Error('dependencies_invalid: overlay overlaps dependency inputs');
   }
@@ -138,9 +156,11 @@ async function runHostBudgetAttempt({ dir, budgets, phases, maskPaths = [], sour
       path.resolve(path.dirname(process.execPath),'../lib/node_modules/npm'),service,stopRecorder,
       cgroupReader,processSignaler,
       fileURLToPath(new URL('./host-budget-storage.py',import.meta.url)),fileURLToPath(new URL('./host-budget-seccomp.py',import.meta.url)),
+      ...(executionInputSha256?[fileURLToPath(new URL('./host-budget-content-digest.py',import.meta.url))]:[]),
       ...sourceExemptions.map(entry=>entry.hostPath),...(dependencies?[dependencies.treePath,...dependencies.workspaceTrees.map(tree=>tree.treePath)]:[]),...(goModules?[goModules.treePath]:[])]);
   }
-  const config = { dir: workingDir, budgets, phases, maskPaths, sourceExemptions, dependencies, goModules, node: process.execPath, ...(receipts?{receipts}:{}) };
+  const config = { dir: workingDir, budgets, phases, maskPaths, sourceExemptions, dependencies, goModules, ...(rebuild?{firstPartyOutputPaths:rebuild.output_paths}:{}), node: process.execPath, ...(receipts?{receipts}:{}),
+    ...(executionInputSha256?{executionInputSha256}:{}) };
   const serialized = JSON.stringify(config);
   if (Buffer.byteLength(serialized) > 65536) throw new Error('host budget configuration exceeds 64 KiB');
   const properties = [
@@ -190,9 +210,10 @@ async function runHostBudgetAttempt({ dir, budgets, phases, maskPaths = [], sour
   };
   // Trusted supervisor messages only: guest stdout/stderr never reach this pipe
   // directly. Still cap transport before parsing, including a broken supervisor.
-  // Output appears once in partial frames and once in the final receipt; the
-  // fixed allowance covers 10 reports per second at the maximum wall budget.
-  const transportCap = budgets.output_bytes * 3 + 1048576;
+  // Output appears once in partial frames and once in the final receipt. The
+  // supervisor also sends a usage frame every 100 ms for the whole run, even
+  // when the check is silent, so the allowance grows with the wall budget.
+  const transportCap = budgets.output_bytes * 3 + Math.ceil(budgets.wall_ms / PROGRESS_FRAME_INTERVAL_MS) * PROGRESS_FRAME_BYTES + 1048576;
   let received = 0;
   child.stdout.on('data', chunk => {
     received += chunk.length;
@@ -266,5 +287,5 @@ async function runHostBudgetAttempt({ dir, budgets, phases, maskPaths = [], sour
   const bytes = Buffer.concat(phaseResults.map(p => p.bytes)).subarray(0, budgets.output_bytes);
   const notStarted=provesHostNotStarted({spawnError:exit.error,pid,stopped}); // stderr is not trusted for this decision.
   const usage = message?.usage ? { ...partialUsage, ...message.usage } : partialUsage;
-  return { ...(busy ? {[busyBeforeStart]:true} : {}), unit, dependencies: dependencies ? {lock_sha256:dependencies.lock_sha256,manifest_sha256:dependencies.manifest_sha256,runtime:dependencies.runtime,...(dependencies.kind?{kind:dependencies.kind,workspace_yaml_sha256:dependencies.workspace_yaml_sha256}:{}),...(dependencies.workspaces?{workspaces:dependencies.workspaces}:{})} : null, go_modules: goModules ? {go_mod_sha256:goModules.go_mod_sha256,go_sum_sha256:goModules.go_sum_sha256,runtime:goModules.runtime} : null, exit: error ? { code: 125 } : message?.exit ?? { code: 125 }, error, budgets, usage, usage_complete: !!message?.usage && !!message?.phases?.length && stopped?.result !== 'timeout' && !stopped?.oom_kill, bytes, phases: phaseResults, stop, notStarted, timedOut: error === 'budget exceeded: wall', cancelled: !!message?.cancelled, truncated: error === 'budget exceeded: output', duration_ms: Math.round(performance.now()-started) };
+  return { ...(busy ? {[busyBeforeStart]:true} : {}), unit, ...(executionInputSha256?{executionInputSha256:typeof message?.executionInputSha256==='string'&&/^[a-f0-9]{64}$/.test(message.executionInputSha256)?message.executionInputSha256:null}:{}), dependencies: dependencies ? {lock_sha256:dependencies.lock_sha256,manifest_sha256:dependencies.manifest_sha256,runtime:dependencies.runtime,...(dependencies.kind?{kind:dependencies.kind,workspace_yaml_sha256:dependencies.workspace_yaml_sha256}:{}),...(dependencies.workspaces?{workspaces:dependencies.workspaces}:{})} : null, go_modules: goModules ? {go_mod_sha256:goModules.go_mod_sha256,go_sum_sha256:goModules.go_sum_sha256,runtime:goModules.runtime} : null, exit: error ? { code: 125 } : message?.exit ?? { code: 125 }, error, budgets, usage, usage_complete: !!message?.usage && !!message?.phases?.length && stopped?.result !== 'timeout' && !stopped?.oom_kill, bytes, phases: phaseResults, stop, notStarted, timedOut: error === 'budget exceeded: wall', cancelled: !!message?.cancelled, truncated: error === 'budget exceeded: output', duration_ms: Math.round(performance.now()-started) };
 }
