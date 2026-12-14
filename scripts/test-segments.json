@@ -245,7 +245,7 @@
   "node scripts/revises-e2e.mjs",
   "node --test scripts/followup-link-test.mjs",
   "node scripts/jsonl-test.mjs",
-  "node scripts/wake-test.mjs",
+  "node scripts/wake-on-result-test.mjs",
   "node scripts/list-triage-test.mjs",
   "node scripts/dispatch-gap-test.mjs",
   "node scripts/queue-wake-e2e.mjs",
@@ -603,5 +603,7 @@
   "node --test scripts/first-run-steps-test.mjs",
   "node scripts/assignment-version-test.mjs",
   "node scripts/decision-actor-digest-test.mjs",
-  "node --test scripts/tool-grant-expiry-test.mjs"
+  "node --test scripts/tool-grant-expiry-test.mjs",
+  "node --test scripts/wake-on-result-test.mjs",
+  "node --test scripts/wake-on-result-route-test.mjs"
 ]
