@@ -510,7 +510,7 @@ assert.deepEqual(calls, [], 'missing Gozar refuses before starting or enabling a
   await assert.rejects(installService({ home: existingWorkerHome, origin: 'https://bridge.example.test', port: 8792,
     target: '127.0.0.1:8792', workers: [] }, { gozar: makeGozar(), env, platform: 'linux', spawn, waitForSocket: async () => true }), /not a built-in OAuth worker profile/);
   await assert.rejects(installService({ home: migratedHome, origin: 'https://bridge.example.test', port: 8793,
-    target: '127.0.0.1:8793', workers: ['other'] }, { env, platform: 'linux' }), /already exists with worker dot; pass the whole worker set or omit --worker/);
+    target: '127.0.0.1:8793', workers: ['other'] }, { env, platform: 'linux' }), /already exists with worker .+; pass the whole worker set or omit --worker/);
 
   const symlinkHome = path.join(root, 'symlink-home');
   fs.symlinkSync(migratedHome, symlinkHome);

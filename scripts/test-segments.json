@@ -362,7 +362,6 @@
   "node scripts/legacy-acquisition-guidance-test.mjs",
   "node scripts/worker-repo-policy-test.mjs",
   "node scripts/worker-grant-audit-test.mjs",
-  "node scripts/worker-add-remove-test.mjs",
   "node scripts/worker-grant-audit-integrity-test.mjs",
   "node scripts/worker-repo-policy-e2e.mjs",
   "node --test scripts/destination-revision-admission-test.mjs",
@@ -586,5 +585,6 @@
   "node --test scripts/service-candidate-config.test.mjs",
   "node scripts/resume-destination-test.mjs",
   "node --test scripts/w4-r5-settlement-drain.test.mjs",
-  "node --test scripts/w4-r5-clock-watchdog.test.mjs"
+  "node --test scripts/w4-r5-clock-watchdog.test.mjs",
+  "node scripts/worker-add-remove-test.mjs"
 ]
