@@ -70,7 +70,7 @@ try {
   const grantedAuthority = { relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner'] };
   const makeRow = (id, over = {}) => ({ request_id: id, status: 'finished', publication_authority: grantedAuthority,
     assignment: { execution_scope: 'implementation', scope_paths: ['a.txt'], title: 'Change a', inputs: [{ github_repo: 'example-owner/example-repo', base_sha: base }] },
-    report: { outcome: 'completed', summary: 'Changed a.txt', workspace_evidence: { patch_artifact: { artifact_id: 'artifact-test', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex') } } }, ...over });
+    report: { delegated_result: { verification: { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] } }, outcome: 'completed', summary: 'Changed a.txt', workspace_evidence: { patch_artifact: { artifact_id: 'artifact-test', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex') } } }, ...over });
   const calls = pattern => fs.existsSync(trace) ? fs.readFileSync(trace, 'utf8').split('\n').filter(l => l && pattern.test(l)).length : 0;
   const pushes = () => calls(/^\["git".*"push"/), drafts = () => calls(/^\["gh","pr","create"/);
   const publish = (row, recheck = async () => row, extra = {}) => materialize({ id: row.request_id, got: row, dir: work, grantFile: installFile, download: async () => patch, recheck, fetchBase: true, ...extra });

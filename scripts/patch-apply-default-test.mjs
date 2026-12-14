@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { applyPatch, materializeDecision, publicationVerificationLine } from '../src/patch-apply.mjs';
+import { applyPatch, materializeDecision, publicationVerificationLine, ghLoginCount } from '../src/patch-apply.mjs';
 import { encodePublicationRef } from '../src/publication-ref.mjs';
 import { artifactSecretRule, artifactSecretRuleEpoch, registerSecret } from '../src/redaction.mjs';
 import { buildResultText } from '../src/acp-bridge.mjs';
@@ -134,6 +134,7 @@ function materializeFenceProbe(changes = [], initial = {}, gates = null) {
     },
     report: {
       receipt_id: 'report_fixture', outcome: 'completed', late: false, result_authority: true,
+      delegated_result: { verification: { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] } },
       workspace_evidence: {
         base_sha: base, diff_sha256: 'b'.repeat(64),
         patch_artifact: { artifact_id: 'artifact_fixture', size: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') },
@@ -214,6 +215,27 @@ test('a publication preview never writes, and a per-job approval cannot replace 
   const approved = materializeFenceProbe([], { publication_authority: covering }, { policy: perJob });
   assert.equal((await approved.run({ approve: true })).published, true);
   assert.deepEqual(approved.events, ['scratch', 'download', 'existing-writer:branch', 'existing-writer:draft']);
+});
+
+test('publication needs the job\'s own passed owner check receipt, and refuses before any write without it (W3-12)', async () => {
+  const covering = { relationship_id: 'relationship-fixture', publish_grant: ['repo:fixture/repo'] };
+  const policy = { mode: 'standing', grant: ['repo:fixture/repo'] };
+  for (const [verification, reason] of [[undefined, 'check_receipt_absent'], [{ state: 'not_run', reason: 'owner_plan_not_recorded' }, 'check_receipt_absent'],
+    [{ state: 'failed', checks: [{ check_id: 'unit', state: 'failed' }] }, 'check_failed']]) {
+    const probe = materializeFenceProbe([], { publication_authority: covering }, { policy });
+    const row = probe.row;
+    const report = { ...row.report, delegated_result: verification === undefined ? undefined : { verification } };
+    const gated = materializeFenceProbe([], { publication_authority: covering, report }, { policy });
+    for (const options of [{}, { approve: true }, { standingOnly: true }]) {
+      const result = await gated.run(options);
+      assert.equal(result.reason, reason); assert.equal(result.published, false); assert.equal(result.decision.push, false);
+    }
+    assert.equal(gated.events.filter(event => event.startsWith('existing-writer')).length, 0, reason + ': no branch and no draft');
+  }
+  // A receipt that changes between the decision and the push stops the push.
+  const flipped = materializeFenceProbe([current => { current.report.delegated_result.verification.state = 'failed'; }], { publication_authority: covering }, { policy });
+  await assert.rejects(flipped.run(), /result changed before publication; nothing pushed/);
+  assert.equal(flipped.events.filter(event => event.startsWith('existing-writer')).length, 0);
 });
 
 test('recording a decision and applying locally do not go through publication', async () => {
@@ -462,7 +484,7 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
   const producer = new Function(
     'path', 'materializeRepo', 'spawnSync', 'process', 'ghEnv', 'gitEnv', 'fs', 'publicationError',
     'applyPatch', 'createHash', 'decodePatchPathOutput', 'artifactSecretRule', 'artifactSecretRuleEpoch',
-    'redactSinkText', 'shellWord', 'prerequisiteError', 'BASE_ADVANCE', 'movedBaseLine', 'randomBytes', 'encodePublicationRef',
+    'redactSinkText', 'shellWord', 'prerequisiteError', 'BASE_ADVANCE', 'movedBaseLine', 'randomBytes', 'encodePublicationRef', 'ghLoginCount',
     source.slice(marker, end) + '\nreturn materializePatch;',
   )(
     path, /^[a-z]+\/[a-z]+$/u,
@@ -483,7 +505,7 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
     { writeFileSync: () => {} }, (publicationCode, message) => Object.assign(new Error(message), { publicationCode }),
     () => { commands.push(['old-working-tree-apply']); }, createHash, bytes => bytes.toString('utf8'), artifactSecretRule, artifactSecretRuleEpoch,
     text => text, text => text, (code, message) => Object.assign(new Error(code + ': ' + message), { local_code: code }),
-    ['allow_same_ref', 'refuse'], () => '', () => Buffer.alloc(6), encodePublicationRef,
+    ['allow_same_ref', 'refuse'], () => '', () => Buffer.alloc(6), encodePublicationRef, ghLoginCount,
   );
   const run = () => producer({
     dir: '/fixture/repo', temp: '/fixture/private', body, sha256: seal, baseSha: base, files,

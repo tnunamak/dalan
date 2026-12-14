@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// A change published from a base that moved is checked against the branch's current tip first. Offline: a local bare repository
+// A change published from a base that moved is the original verified commit, never a rebase (v3:479). Offline: a local bare repository
 // stands in for GitHub (a git wrapper maps the GitHub push URL to it) and a fake gh records every call.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -67,78 +67,80 @@ try {
     return result;
   };
 
-  // 1. The base is still the tip: published as before, on the job's own base, with no moved-base line.
-  const same = await publish(makeRow('moved_same_1'));
+  const qualified = { routeQualified: () => true };
+  // 1. The base is still the tip: published as before, on the job's own base, with no moved-base receipt.
+  const same = await publish(makeRow('moved_same_1'), qualified);
   assert.equal(same.published, true); assert.equal(same.base_moved, undefined);
   assert.equal(git(bare, 'rev-parse', same.branch + '^'), base, 'the commit sits on the job\'s base');
   const sameBody = drafts().at(-1)[drafts().at(-1).indexOf('--body') + 1];
-  assert.doesNotMatch(sameBody, /commits? behind/);
+  assert.doesNotMatch(sameBody, /Base advanced since verification/);
   assert.match(sameBody, /Dalan verification \(bridge_verified/);
-  assert.equal(readPublication(grantFile, 'moved_same_1').verification_current, undefined);
+  assert.equal(readPublication(grantFile, 'moved_same_1').base_moved, undefined);
 
-  // 2. The branch moved on a file the patch does not touch: published rebased on the current tip, both bases recorded, and the
-  //    verification of the original candidate is not current for this head.
+  // 2. allow_same_ref (v3:479): the branch moved, and Dalan publishes the original verified commit, never a rebase, with a receipt
+  //    naming both commits. The bridge verdict still belongs to this head, because it is the same commit.
   const tip1 = advance('b.txt', 'b moved\n', 'move b');
-  const moved = await publish(makeRow('moved_clean_1'));
+  const moved = await publish(makeRow('moved_clean_1'), qualified);
   assert.equal(moved.published, true);
-  assert.equal(git(bare, 'rev-parse', moved.branch + '^'), tip1, 'the commit\'s parent is the current tip');
-  assert.equal(git(bare, 'show', moved.branch + ':b.txt'), 'b moved', 'the tip\'s own change is kept');
-  assert.match(git(bare, 'show', moved.branch + ':a.txt'), /line five/, 'the worker\'s change is applied');
+  assert.equal(git(bare, 'rev-parse', moved.branch + '^'), base, 'the parent is still the job\'s base: no rebase');
+  assert.equal(git(bare, 'show', moved.branch + ':b.txt'), 'b', 'the tip\'s change is not in the published commit');
+  assert.match(git(bare, 'show', moved.branch + ':a.txt'), /line five/, 'the worker\'s change is the commit');
+  assert.equal(git(bare, 'rev-parse', moved.branch + '^{tree}'), git(bare, 'rev-parse', same.branch + '^{tree}'), 'the same verified tree as on the unmoved base');
   assert.deepEqual(moved.base_moved, { original_base: base, observed_tip: tip1, commits_behind: 1, branch: 'main' });
   const record = readPublication(grantFile, 'moved_clean_1');
   assert.deepEqual(record.base_moved, moved.base_moved);
-  assert.equal(record.verification_current, false);
+  assert.equal(record.verification_current, undefined); assert.equal(record.stale, undefined);
   assert.equal(record.head_sha, moved.verified_head_sha);
   const body = drafts().at(-1)[drafts().at(-1).indexOf('--body') + 1];
-  assert.match(body, new RegExp('Made on `' + base.slice(0, 12) + '`, 1 commit behind `main`; rebased cleanly; the checks on this pull request are the only checks of the current base'));
-  assert.match(body, /Checks must run on this head/);
-  assert.doesNotMatch(body, /Dalan verification \(bridge_verified/, 'the old verification is not claimed for the new head');
-  const view = verificationEvidence(makeRow('moved_clean_1'), { forge: { reason: 'forge_ci_none' }, publication: record });
-  assert.equal(view.label, 'not_run'); assert.ok(view.reasons.some(r => r.reason === 'checks_must_run_on_this_head'));
-  assert.equal(verificationEvidence(makeRow('moved_clean_1'), { forge: { reason: 'forge_ci_none' } }).label, 'bridge_verified', 'without a moved base the bridge verdict stands');
+  assert.match(body, new RegExp('Base advanced since verification: this is the original verified commit, made on `' + base.slice(0, 12) + '`; `main` was at `' + tip1.slice(0, 12) + '`, 1 commit later'));
+  assert.match(body, /It was not rebased/);
+  assert.match(body, /Dalan verification \(bridge_verified/, 'the verdict is about this exact head');
+  assert.equal(verificationEvidence(makeRow('moved_clean_1'), { forge: { reason: 'forge_ci_none' }, publication: record }).label, 'bridge_verified');
 
   // 2b. A job an earlier version already published under the old name `dalan/ID` is never given a second branch or pull request.
   git(bare, 'update-ref', 'refs/heads/dalan/moved_legacy_1', tip1);
-  await nothingPushed(assert.rejects(publish(makeRow('moved_legacy_1')), /from an earlier publication of this job/), 'legacy branch');
+  await nothingPushed(assert.rejects(publish(makeRow('moved_legacy_1'), qualified), /from an earlier publication of this job/), 'legacy branch');
 
-  // 3. The tip changed the patch's own context: a plain apply fails, a three-way merge of the same patch is clean.
-  const tip2 = advance('a.txt', lines(10).replace('line 3\n', 'line three\n'), 'edit line three');
-  const merged = await publish(makeRow('moved_threeway_1'));
-  assert.equal(merged.published, true);
-  const mergedText = git(bare, 'show', merged.branch + ':a.txt');
-  assert.match(mergedText, /line three/); assert.match(mergedText, /line five/);
-  assert.equal(git(bare, 'rev-parse', merged.branch + '^'), tip2);
-  assert.equal(merged.base_moved.commits_behind, 2);
-
-  // 4. The tip changed the very lines the patch changes: nothing is pushed, and the result says what to do.
-  advance('a.txt', lines(10).replace('line 3\n', 'line three\n').replace('line 5\n', 'line 5 upstream\n'), 'edit line five');
-  const branchesBefore = remoteBranches();
-  const conflict = await nothingPushed(publish(makeRow('moved_conflict_1')), 'conflict');
-  assert.equal(conflict.published, false); assert.equal(conflict.reason, 'base_moved_conflict'); assert.equal(conflict.decision.reason, 'base_moved_conflict');
-  assert.equal(conflict.decision.push, false); assert.equal(conflict.pr_url, undefined);
-  assert.equal(remoteBranches(), branchesBefore, 'no branch was created');
-  assert.equal(readPublication(grantFile, 'moved_conflict_1'), null, 'nothing is recorded as published');
-  const { publicationReasonHelp } = await import('../src/patch-apply.mjs');
-  assert.match(publicationReasonHelp('base_moved_conflict', 'moved_conflict_1'), /no longer applies[\s\S]*Fix: .*dalan apply moved_conflict_1/);
+  // 3. The tip changed the very lines the patch changes: still the original commit, never merged with the tip.
+  const tip2 = advance('a.txt', lines(10).replace('line 5\n', 'line 5 upstream\n'), 'edit line five');
+  const clash = await publish(makeRow('moved_clash_1'), qualified);
+  assert.equal(clash.published, true);
+  assert.equal(git(bare, 'rev-parse', clash.branch + '^'), base);
+  assert.doesNotMatch(git(bare, 'show', clash.branch + ':a.txt'), /upstream/);
+  assert.equal(clash.base_moved.observed_tip, tip2); assert.equal(clash.base_moved.commits_behind, 2);
   assert.equal(git(work, 'worktree', 'list', '--porcelain').split('\n').filter(l => l.startsWith('worktree ')).length, 1, 'the private worktree is gone');
 
+  // 4. archive_only: the branch only, never a draft, recorded stale; a request that needs a draft is refused before any write.
+  const archive = { ...qualified, baseAdvanceFor: () => 'archive_only' };
+  const draftsBefore = drafts().length;
+  const archived = await publish(makeRow('moved_archive_1'), archive);
+  assert.equal(archived.published, true); assert.equal(archived.stale, true); assert.ok(!archived.pr_url, 'no pull request');
+  assert.equal(drafts().length, draftsBefore, 'archive_only opens no draft');
+  const logged = fs.readFileSync(path.join(path.dirname(grantFile), 'materialize-audit.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l)).filter(r => r.request_id === 'moved_archive_1');
+  assert.equal(logged.at(-1).stale, true, 'the record marks the archived branch stale');
+  await nothingPushed(assert.rejects(publish(makeRow('moved_archive_draft_1'), { ...archive, requireDraft: true }),
+    error => error.local_code === 'base_moved_archive_only'), 'archive_only with a required draft');
+
   // 5. The owner chose to refuse a moved base: refused before any push, with the choice named.
-  await nothingPushed(assert.rejects(publish(makeRow('moved_refuse_1'), { baseAdvanceFor: repo => (repo === 'example-owner/example-repo' ? 'refuse' : undefined) }),
-    error => error.local_code === 'base_moved_refused' && error.base_moved.commits_behind === 3 && /base_advance is "refuse"/.test(error.message)), 'refuse policy');
+  await nothingPushed(assert.rejects(publish(makeRow('moved_refuse_1'), { ...qualified, baseAdvanceFor: repo => (repo === 'example-owner/example-repo' ? 'refuse' : undefined) }),
+    error => error.local_code === 'base_moved_refused' && error.base_moved.commits_behind === 2 && /base_advance is "refuse"/.test(error.message)), 'refuse policy');
   await assert.rejects(publish(makeRow('moved_policy_bad_1'), { baseAdvanceFor: () => 'rebase_always' }), /base_advance must be/);
-  // No choice made means the default (rebase when clean), not a refusal.
-  assert.equal((await publish(makeRow('moved_default_1'), { baseAdvanceFor: () => undefined })).reason, 'base_moved_conflict');
+  // No choice made means the default, allow_same_ref: published as the original commit, not refused.
+  const byDefault = await publish(makeRow('moved_default_1'), { ...qualified, baseAdvanceFor: () => undefined });
+  assert.equal(byDefault.published, true); assert.equal(git(bare, 'rev-parse', byDefault.branch + '^'), base);
+  const branchesBefore = remoteBranches();
 
   // 6. The base is no longer on the branch (it was rewritten): refused, never published on unrelated history.
   git(other, 'checkout', '-q', '--orphan', 'rewritten'); git(other, 'rm', '-rfq', '.');
   fs.writeFileSync(path.join(other, 'a.txt'), lines(10)); git(other, 'add', '.'); git(other, 'commit', '-m', 'rewritten root'); git(other, 'push', '--force', 'origin', 'rewritten:main');
   await nothingPushed(assert.rejects(publish(makeRow('moved_rewritten_1')), error => error.local_code === 'base_not_on_pr_base'), 'rewritten base');
-  assert.equal(remoteBranches(), branchesBefore, 'a rewritten base creates no branch either');
+  assert.equal(remoteBranches(), branchesBefore, 'a rewritten base creates no branch');
   // The owner's choice lives in steward.json per repository and nowhere else; an unknown word is refused with its fix.
   const doc = value => ({ schema_version: 1, publish_since: '2026-12-14T00:00:00Z', repos: { 'example-owner/example-repo': { clone: '/home/x/repo', publish: true, ...value } } });
   assert.equal(baseAdvanceOf(validateStewardPolicy(doc({ base_advance: 'refuse' })))('Example-Owner/example-repo'), 'refuse');
   assert.equal(baseAdvanceOf(validateStewardPolicy(doc({})))('example-owner/example-repo'), undefined);
   assert.equal(baseAdvanceOf(null)('example-owner/example-repo'), undefined);
-  assert.throws(() => validateStewardPolicy(doc({ base_advance: 'archive_only' })), error => error.field === 'repos.example-owner/example-repo.base_advance' && /Fix:/.test(error.message));
+  assert.equal(baseAdvanceOf(validateStewardPolicy(doc({ base_advance: 'archive_only' })))('example-owner/example-repo'), 'archive_only');
+  assert.throws(() => validateStewardPolicy(doc({ base_advance: 'rebase' })), error => error.field === 'repos.example-owner/example-repo.base_advance' && /Fix:/.test(error.message));
   console.log('publish moved base: ok');
 } finally { fs.rmSync(root, { recursive: true, force: true }); }

@@ -46,7 +46,7 @@ export function validateStewardPolicy(parsed) {
     if (entry.decide_merged !== undefined && typeof entry.decide_merged !== 'boolean') throw refuse(`${at}.decide_merged`, 'must be true or false', 'remove it (default true) or set a boolean');
     if (entry.pr_base !== undefined && !validPrBase(entry.pr_base)) throw refuse(`${at}.pr_base`, 'must be one branch name', 'write the branch the pull requests must target, for example "main"');
     if (entry.base_advance !== undefined && !BASE_ADVANCE.includes(entry.base_advance)) {
-      throw refuse(`${at}.base_advance`, `must be one of ${BASE_ADVANCE.join(', ')}`, 'remove it (default allow_same_ref: publish a change rebased onto a base that moved) or write "refuse" to publish only on the base the job was made on');
+      throw refuse(`${at}.base_advance`, `must be one of ${BASE_ADVANCE.join(', ')}`, 'remove it (default allow_same_ref: publish the original verified commit, with a note that the base advanced), write "archive_only" to publish it as a branch only, recorded stale, or write "refuse" to publish nothing once the base moved');
     }
     if (entry.exclude !== undefined) {
       if (!Array.isArray(entry.exclude) || entry.exclude.length > 64 || entry.exclude.some(item => typeof item !== 'string' || !excludePattern.test(item))) {

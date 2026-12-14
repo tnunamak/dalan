@@ -8,9 +8,8 @@ import { legacyRequestId } from './publication-ref.mjs';
 const HOUR_MS = 3600 * 1000;
 const STEWARD_JOB = /^steward-(?:fix|merge)-/;
 // The base branch moved and the change no longer fits it, or is already in it: nothing was pushed and the owner decides.
-const MOVED_BASE_REASONS = new Set(['base_moved_conflict', 'base_moved_already_applied']);
 // A refusal that cannot change; the others can change when the owner edits a grant or the policy.
-const TERMINAL_REASONS = new Set(['relationship_ended', 'patch_outside_scope', 'report_not_completed']);
+const TERMINAL_REASONS = new Set(['relationship_ended', 'patch_outside_scope', 'report_not_completed', 'check_failed']);
 const MAX_PUBLISH_ERROR_ATTEMPTS = 5;
 const NO_EVIDENCE = 'no_failure_evidence';
 const MAX_NO_EVIDENCE_PASSES = 3;
@@ -43,7 +42,7 @@ export function requestIdFor(kind, repo, pr, head) {
 
 // Publication cannot be proved to have failed for good when the branch already exists: materialize never replaces it.
 const branchExists = error => !!error?.remote_effect?.branch_state || error?.publicationCode === 'draft_unconfirmed';
-const terminalError = error => error?.publicationCode === 'content_unqualified' || error?.local_code === 'base_moved_refused' ||
+const terminalError = error => error?.publicationCode === 'content_unqualified' || ['base_moved_refused', 'base_moved_archive_only'].includes(error?.local_code) ||
   /sealed patch could not be prepared/.test(error?.message ?? '');
 
 export function fixBrief({ repo, pull, failures }) {
@@ -169,8 +168,6 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
       return;
     }
     const reason = result?.decision?.reason ?? result?.reason ?? 'not_published';
-    // The branch moved and the change no longer fits (or is already in it): there is no pull request to repair, so the owner decides.
-    if (MOVED_BASE_REASONS.has(reason)) { record.settle(key, 'terminal', JSON.stringify({ reason })); act(id, 'publish', key, `${reason}: nothing was pushed; see dalan materialize ${id}`, 'needs_owner'); return; }
     if (TERMINAL_REASONS.has(reason)) { record.settle(key, 'terminal', JSON.stringify({ reason })); act(id, 'publish', key, `refused: ${reason}`); return; }
     waitRetry(key, reason);
     act(id, 'publish', key, `waiting: ${reason}`, 'waiting');

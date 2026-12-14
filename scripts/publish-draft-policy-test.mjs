@@ -39,7 +39,7 @@ try {
     const r=spawnSync('git',args.map(a=>a===${JSON.stringify(remote)}?${JSON.stringify(bare)}:a),{stdio:'inherit'});process.exit(r.status??1);`);
   executable(process.env.DALAN_GH, `const fs=require('node:fs'),{spawnSync}=require('node:child_process');const a=process.argv.slice(2);
     fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(['gh',...a])+'\\n');
-    if(a[0]==='auth') process.exit(0);
+    if(a[0]==='auth') { if(fs.existsSync(${JSON.stringify(path.join(root,'two-logins'))})) console.error('  ✓ Logged in to github.com account one (keyring)\\n  ✓ Logged in to github.com account two (keyring)'); process.exit(0); }
     if(a[0]==='repo') console.log('main');
     else if(a[1]==='create') console.log('https://github.com/example-owner/example-repo/pull/'+(1+fs.readFileSync(${JSON.stringify(trace)},'utf8').split('\\n').filter(l=>l.startsWith('["gh","pr","create"')).length));
     else if(a[0]==='api') {
@@ -102,8 +102,29 @@ try {
   // ...unless the owner separately chose branch-only.
   assert.equal((await publish(makeRow('draft_required_2'), { requireDraft: true, branchOnly: true })).pr_url, null);
 
-  // 5. With draft: true on the grant the draft is opened, and a required draft is allowed.
+  // 5. Drafts need a qualified, fenced route (v3:447, v3:476 as amended: one owner service, one gh login). A route that is not
+  //    qualified, or a gh with more than one github.com login, publishes the branch only with the reason named, and a request that
+  //    needs a draft is refused before any write.
   writeGrant({ mode: 'standing', draft: true, grant: ['org:example-owner'] });
+  const unqualified = { routeQualified: () => false };
+  const unfenced = materializeDecision(readMaterializeGrant(grantFile), 'example-owner/example-repo', 'draft_unfenced_1', authority, unqualified.routeQualified);
+  assert.equal(unfenced.push, true); assert.equal(unfenced.draft_pr, false); assert.equal(unfenced.draft_refused, 'draft_route_unfenced');
+  assert.equal(materializeDecision(readMaterializeGrant(grantFile), 'example-owner/example-repo', 'draft_fenced_1', authority).draft_pr, true,
+    'a github.com repository on the one-owner host is a qualified draft route');
+  const branchOnlyUnfenced = await publish(makeRow('draft_unfenced_1'), unqualified);
+  assert.ok(branchOnlyUnfenced.published); assert.ok(!branchOnlyUnfenced.pr_url); assert.equal(drafts().length, 0, 'no draft on an unfenced route');
+  const unfencedWrites = pushes();
+  await assert.rejects(publish(makeRow('draft_unfenced_2'), { requireDraft: true, ...unqualified }), error => error.local_code === 'draft_route_unfenced');
+  assert.equal(pushes(), unfencedWrites, 'a required draft on an unfenced route writes nothing'); assert.equal(drafts().length, 0);
+  // Two gh logins: the route is not fenced, so the branch only, and a required draft refuses before any push.
+  fs.writeFileSync(path.join(root, 'two-logins'), '');
+  const twoLogins = await publish(makeRow('draft_two_logins_1'));
+  assert.ok(twoLogins.published); assert.ok(!twoLogins.pr_url); assert.equal(twoLogins.draft_refused, 'draft_route_unfenced'); assert.equal(drafts().length, 0);
+  const twoLoginWrites = pushes();
+  await assert.rejects(publish(makeRow('draft_two_logins_2'), { requireDraft: true }), error => error.local_code === 'draft_route_unfenced');
+  assert.equal(pushes(), twoLoginWrites, 'a required draft with two gh logins writes nothing'); assert.equal(drafts().length, 0);
+  fs.unlinkSync(path.join(root, 'two-logins'));
+  // One owner service and one gh login: draft: true opens the draft, and a required draft is allowed.
   const drafted = await publish(makeRow('draft_yes_1'), { requireDraft: true });
   assert.match(drafted.pr_url, /\/pull\/\d+$/); assert.equal(drafts().length, 1);
   assert.equal(readPublication(grantFile, 'draft_yes_1').head_sha, drafted.verified_head_sha);

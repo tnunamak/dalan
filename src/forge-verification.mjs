@@ -27,12 +27,12 @@ function readLog(file) {
 }
 
 // One line per confirmed draft: the binding from job and sealed patch to the head SHA Dalan verified on the forge.
-// A pull request rebased onto a base that moved also records where the base was, where it is, how far behind, and that the
-// verification of the original candidate is not current for this head.
-export function recordPublication(grantFile, { request_id, repo, patch_sha256, branch, pr_url, head_sha, generation, base_moved, verification_current }, now = new Date()) {
+// A publication on a base that moved also records where the base was, where it was at publication and how far behind (v3:479 receipt);
+// the head is still the original verified commit. archive_only marks it stale.
+export function recordPublication(grantFile, { request_id, repo, patch_sha256, branch, pr_url, head_sha, generation, base_moved, stale }, now = new Date()) {
   const log = path.join(path.dirname(grantFile), PUBLICATION_LOG);
   if (readLog(log).some(row => row?.request_id === request_id && row.pr_url === pr_url && row.head_sha === head_sha)) return;
-  fs.appendFileSync(log, JSON.stringify({ at: now.toISOString(), request_id, repo, patch_sha256, branch, pr_url, head_sha, ...(Number.isSafeInteger(generation) ? { generation } : {}), ...(base_moved ? { base_moved, verification_current: verification_current === false ? false : undefined } : {}) }) + '\n', { mode: 0o600 });
+  fs.appendFileSync(log, JSON.stringify({ at: now.toISOString(), request_id, repo, patch_sha256, branch, pr_url, head_sha, ...(Number.isSafeInteger(generation) ? { generation } : {}), ...(base_moved ? { base_moved, ...(stale === true ? { stale: true } : {}) } : {}) }) + '\n', { mode: 0o600 });
 }
 
 // Which publication of this job and sealed patch a head is: the generation of the record that already holds this head, else one more
@@ -127,7 +127,6 @@ const FIXES = {
   not_published: [publish],
   forge_ci_none: ['The repository\'s CI ran no check on the published commit; add a workflow that runs on pull_request, or use owner host checks.', hostPlan],
   forge_ci_unreadable: ['Dalan could not read the forge\'s checks; check gh auth status --hostname github.com, then dalan get {id}.'],
-  checks_must_run_on_this_head: ['The base branch moved after the worker made this change, so Dalan published it rebased; its earlier verification is not current. Checks must run on this head: let the repository\'s CI check the pull request.', hostPlan],
   no_change_to_check: ['Nothing to check: the job made no change. If you expected one, read the report with dalan get {id}.'],
 };
 export const NOT_RUN_REASONS_WITH_FIXES = Object.freeze(Object.keys(FIXES));
@@ -160,15 +159,14 @@ const pickForge = forge => Object.fromEntries(['detail', 'head_sha', 'pr_url'].f
 export function verificationEvidence(job, { forge = null, repo = jobRepo(job), publication = null } = {}) {
   const id = job?.request_id ?? 'ID';
   const verification = job?.report?.delegated_result?.verification ?? null;
-  // The bridge checked the candidate on its original base. A head rebased onto a moved base is a different tree, so that check is not this head's.
-  const notCurrent = publication?.verification_current === false;
-  const evidence = [notCurrent ? null : bridgeEntry(verification), forge?.entry ?? null, workerEntry(job)].filter(Boolean);
+  // The published head is always the verified candidate (a moved base is never rebased), so the bridge's verdict is this head's.
+  const evidence = [bridgeEntry(verification), forge?.entry ?? null, workerEntry(job)].filter(Boolean);
   const decisive = evidence.find(entry => entry.label === 'bridge_verified') ?? evidence.find(entry => entry.label === 'forge_ci');
   if (decisive) return { label: decisive.label, state: decisive.state, by: decisive.by, evidence };
   const reasons = [];
   if (!jobPatchSha256(job)) reasons.push('no_change_to_check');
   else {
-    reasons.push(notCurrent ? 'checks_must_run_on_this_head' : verification ? verification.reason : 'bridge_verification_not_recorded');
+    reasons.push(verification ? verification.reason : 'bridge_verification_not_recorded');
     if (forge?.reason) reasons.push(forge.reason);
   }
   return { label: 'not_run', state: 'not_run', by: null,
