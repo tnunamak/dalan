@@ -61,6 +61,14 @@ try {
     for(const id of ids('muse').slice(0,5)) capped.claim(id,'muse-run','muse-a',8,null,'muse');
     assert.throws(()=>capped.claim('muse-6','muse-run','muse-a',8,null,'muse'),error=>JSON.parse(error.message).error==='capacity_full','the worker claim cap keeps its own refusal when K equals it');
     capped.db.close();
+    // A bridge that raised max_claimed_outer_assignments to 10 but left worker_lane_capacity unset (advice 6) runs 10
+    // jobs at once today, so its default K is 10, not 6.
+    const wide=new Store(join(dir,'live-limit-wide.db'),{now:()=>now,random:()=>0.5,capacity:10,limits:{...limits,laneCapacity:undefined},workers});
+    assert.equal(wide.workerClaimLimit('dot'),10);
+    queue(wide,'dot',Array.from({length:10},(_,i)=>`wide-${i+1}`));
+    for(let i=1;i<=10;i++) wide.claim(`wide-${i}`,'dot-run','dot-a',10,null,'dot');
+    assert.equal(wide.pools().pools.find(x=>x.pool==='dot').charges,10,'all 10 grants a bridge gives today still fit under the default K');
+    wide.db.close();
   }
   pass('K defaults to each worker job limit: two workers hold 8 each and the ninth is refused; worker_max_claims sets that pool K alone');
 

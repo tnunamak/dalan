@@ -5853,8 +5853,11 @@ export class Store {
   // otherwise the lane and outer claim caps. The default W1 pool cap K of the worker is this value.
   // W1 v3-silent: with per-principal lanes (the legacy profile) the lane caps bound each principal, not the worker, so
   // only worker_max_claims bounds the worker and K falls back to W1_DEFAULT_POOL_CAP_K.
+  // The limit a claim is actually refused at: the worker's own cap, else the claim capacity (max_claimed_outer_assignments).
+  // worker_lane_capacity only bounds claims while an admission reservation is open (laneClaimRefusal), so it is not used
+  // here: a K from it would cut a worker that runs more jobs than its lane advice today.
   workerClaimLimit(worker,limits=this.limits,capacity=this.capacity) {
-    const lanes=this.workers.laneScope==='subject'?null:Math.min(limits.laneCapacity??6,capacity);
+    const lanes=this.workers.laneScope==='subject'?null:capacity;
     const limit=this.workerMaxClaims(worker,limits)??lanes;
     return Number.isSafeInteger(limit)&&limit>=0?limit:W1_DEFAULT_POOL_CAP_K;
   }
