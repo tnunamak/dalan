@@ -1,6 +1,10 @@
 # Use Dalan from a local agent (`dalan mcp`)
 
+<<<<<<< HEAD
 `dalan mcp` is a local MCP server on standard input and output. It lets an agent on the bridge computer ([Cursor](clients/cursor.md), Claude Code, Codex) hand off a job and read the result as tool calls, without shell commands. It is not the worker endpoint: workers and ChatGPT connect to the bridge over HTTP as described in [connect any worker](worker-clients.md).
+=======
+`dalan mcp` is a local MCP server on standard input and output. It lets an agent on the bridge computer (Claude Code, Codex, [Gemini CLI](clients/gemini-cli.md)) hand off a job and read the result as tool calls, without shell commands. It is not the worker endpoint: workers and ChatGPT connect to the bridge over HTTP as described in [connect any worker](worker-clients.md).
+>>>>>>> origin/main
 
 ## Tools
 
