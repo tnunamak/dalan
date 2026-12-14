@@ -149,6 +149,8 @@ async function t3Json(command, args, input) {
   let stdout;
   try {
     const pending = execFileAsync(command, args, { timeout: 60000, maxBuffer: 16 * 1024 * 1024 });
+    // A t3 that exits before reading stdin closes the pipe; its exit status, not EPIPE, is the error to report.
+    pending.child.stdin.on('error', () => {});
     pending.child.stdin.end(input ?? '');
     ({ stdout } = await pending);
   }
