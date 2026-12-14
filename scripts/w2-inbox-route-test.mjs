@@ -5,6 +5,7 @@ import {mkdirSync} from 'node:fs';
 import {dirname} from 'node:path';
 import {test} from 'node:test';
 import {harness} from './fault-cancel-finish-e2e.mjs';
+import {unseenAlerts} from '../src/owner-unseen.mjs';
 
 const seal='/continuing/inbox', ackRoute='/continuing/inbox/ack';
 const q=o=>new URLSearchParams(o).toString();
@@ -120,7 +121,8 @@ test('pages replay one job in its own event order, apart from another job, and a
   f.seedJob(second);
   // Interleave the two jobs' rows so one job's page cannot be right by accident.
   const expected=new Map();
-  for(const [kind,shown] of [['working','progress'],['claimed','accepted'],['requester_use','requester_use'],['working','progress'],['accepted','result_accepted']]) {
+  for(const [kind,shown] of [['working','progress'],['claimed','accepted'],['requester_use','requester_use'],['provider_timeout','provider_timeout'],
+    ['credential_revoked','credential_revoked'],['publication_evidence','publication_evidence'],['working','progress'],['accepted','result_accepted']]) {
     f.insert(second,'working');
     expected.set(f.insert(f.id,kind),shown);
   }
@@ -145,4 +147,23 @@ test('pages replay one job in its own event order, apart from another job, and a
   // A second installation sees the same events with the same identities.
   const again=await walk(f,'install-2',{limit:'64'});
   assert.deepEqual(again.events,all.events);
+  // A fact kind can be the filter, and then only that fact shows.
+  const facts=await walk(f,'install-3',{kind:'provider_timeout'});
+  assert.deepEqual(facts.events.map(e=>e.kind),['provider_timeout']);
+});
+
+test('every parked row stays listed at page size 1, and the owner counts each parked event once',async t=>{
+  const f=await fixture(t);
+  const later=f.insert(f.id,'unknown-detached-v1');
+  f.insert(f.id,'accepted');
+  const parkedAt=p=>(p.gaps??[]).filter(g=>g.standing).map(g=>g.sequence).sort((a,b)=>a-b);
+  await walk(f,'install-1');
+  const after=(await f.page('install-1')).body;
+  assert.deepEqual(parkedAt(after),[f.poison,later],'both parked rows, not only the newest');
+  assert.equal(after.parked_truncated,undefined);
+  assert.equal(after.hasMore,false);
+  await walk(f,'install-2');
+  await walk(f,'install-2',{kind:'result_accepted'});
+  assert.equal(f.rows('w2_inbox_dispositions')>=6,true,'three readers parked both rows');
+  assert.equal(f.h.inspect(s=>unseenAlerts(s.db).counts.held),2,'one count per parked event');
 });

@@ -21,9 +21,9 @@ const QUERIES={
       AND NOT EXISTS(SELECT 1 FROM consumption_receipts c WHERE c.request_id=a.request_id AND c.consumer=a.consumer)`,
   open_questions:`SELECT q.request_id||':'||q.question_id id,q.asked_at at FROM job_questions q JOIN assignments a USING(request_id)
     WHERE q.answer IS NULL AND a.status NOT IN ('finished','cancelled')`,
-  // Wakes held for a stopped parent, inbox events held or parked, and follow-ups held for a result.
+  // Wakes held for a stopped parent, inbox events held or parked (once per event, however many readers parked it), and follow-ups held for a result.
   held:`SELECT id,created_at at FROM notifications WHERE held_kind IS NOT NULL AND state IN ('pending','quiet')
-    UNION ALL SELECT event_id,first_at FROM w2_inbox_dispositions WHERE disposition IN ('held','parked')
+    UNION ALL SELECT event_id,MIN(first_at) FROM w2_inbox_dispositions WHERE disposition IN ('held','parked') GROUP BY event_id
     UNION ALL SELECT request_id,created_at FROM held_followups WHERE state='held'`,
   // notify_owner calls that reached no channel. The audit row is the typed disposition (result_status says why).
   refused_notes:`SELECT call_id,at FROM t3_audit WHERE tool='notify_owner' AND result_status LIKE 'error:%' AND at>=?`,
