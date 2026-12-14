@@ -959,7 +959,13 @@ for(const mode of ['new','takeover','reclaim','idle-rotation','resume']) test('e
   const b=approve('record-b','alpha',true);
   if(mode==='reclaim')f.store.abandon(id);
   f.clock(11);
-  if(mode==='resume')f.store.resume(id,'subject',b.connection_id);
+  if(mode==='resume') {
+    // A resume continues the grant only under the credential that holds it (W4-35). The re-paired connection b replaced a, so b is
+    // refused and the grant keeps recording the connection that still holds it; it is never silently moved to b.
+    assert.throws(()=>f.store.resume(id,'subject',b.connection_id),/no active claim for this subject/);
+    assert.equal(recorded(),a.connection_id);
+    return;
+  }
   else if(mode==='takeover')claimWithConnection(f,id,b.connection_id,'other','rival','other');
   else if(mode==='reclaim')claimWithConnection(f,id,b.connection_id,'other','subject','other');
   else claimWithConnection(f,id,b.connection_id,'run','subject','second');
