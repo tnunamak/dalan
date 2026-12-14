@@ -20,7 +20,10 @@ function validateEmptyPost54State(db) {
   const existing = [];
   for (const table of post54Tables) {
     if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table)) continue;
-    const count = db.prepare(`SELECT count(*) AS count FROM "${table}"`).get().count;
+    // Ordinary results declare a retention floor when they finish; only a protocol job's retention is post-54 state.
+    const count = table === 'job_retention_policy' && db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='protocol_jobs'").get()
+      ? db.prepare('SELECT count(*) AS count FROM job_retention_policy WHERE job IN (SELECT request_id FROM protocol_jobs)').get().count
+      : db.prepare(`SELECT count(*) AS count FROM "${table}"`).get().count;
     if (count !== 0) throw new Error(`historical fixture cannot drop nonempty ${table}`);
     existing.push(table);
   }

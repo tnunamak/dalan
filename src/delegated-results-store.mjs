@@ -1,4 +1,4 @@
-import { deriveResultFields, explainUnrunVerification } from './delegated-result-fields.mjs';
+import { deriveResultFields, explainUnrunVerification, withCheckEvidence } from './delegated-result-fields.mjs';
 import { readFrozenRequirements } from './delegated-frozen-requirements.mjs';
 
 export const BUSY_FINISH_REPLAY=Symbol('busy finish replay');
@@ -180,6 +180,7 @@ export function readDelegatedResult(db,receipt) {
   if(!row) return null;
   const fields=JSON.parse(row.fields);
   delete fields._busy_finish_replay;
+  fields.verification=withCheckEvidence(fields.verification);
   const obligations=db.prepare(`SELECT kind,state,operation_id,receipt,created_at,updated_at
     FROM delegated_result_obligations WHERE report_id=? ORDER BY kind`).all(receipt)
     // Old stores wrote no-op rows; do not expose them as success or refusal.

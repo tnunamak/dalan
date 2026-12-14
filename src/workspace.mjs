@@ -2242,7 +2242,8 @@ export class Workspace {
           const phase=hosted.phases.find(item=>item.name==='check');
           if(!phase||hosted.error||hosted.cancelled||hosted.timedOut||!Number.isInteger(phase.exit?.code))
             return notRun('host_execution_unavailable');
-          return {state:'exited',exit_code:phase.exit.code,execution_input_sha256:input};
+          // The host saw the command exit. That says nothing about whether any test ran (v3 W5: attested exit).
+          return {state:'exited',exit_code:phase.exit.code,execution_input_sha256:input,evidence:'attested_exit'};
         } finally {fs.rmSync(scratch,{recursive:true,force:true});}
       }});
   }
