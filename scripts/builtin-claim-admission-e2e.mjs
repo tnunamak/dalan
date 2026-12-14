@@ -13,6 +13,7 @@ import {DatabaseSync} from 'node:sqlite';
 import {randomUUID} from 'node:crypto';
 import os from 'node:os';
 import {AsStore} from '../src/as-store.mjs';
+import {openWitnessedDb} from '../src/test-support/witnessed-db.mjs';
 const code=path.resolve(new URL('..',import.meta.url).pathname);
 const scratch=path.join(os.homedir(),'.tmp');fs.mkdirSync(scratch,{recursive:true});
 const root=fs.mkdtempSync(path.join(scratch,'builtin-claim-http-'));
@@ -154,7 +155,8 @@ test('built-in revoke during awaited claim quiesce prevents a successor grant',{
   const f=await fixture(t),id='req_http_revoke_claim';await f.submit(id);
   const args={request_id:id,claimant:'run',acquisition_id:'acq'};
   assert.ok((await f.rpc(f.a,'claim',args)).claim_id);
-  const db=new DatabaseSync(f.dbFile);db.exec('PRAGMA busy_timeout=5000');t.after(()=>db.close());
+  // Aging the lease edits claims from outside the Store, so the connection needs the Store's write witness.
+  const db=openWitnessedDb(f.dbFile);db.exec('PRAGMA busy_timeout=5000');t.after(()=>db.close());
   db.prepare("UPDATE claims SET last_claim_activity_at='2000-01-01T00:00:00.000Z',lease_deadline_at='2000-01-01T00:00:00.000Z',lease_boot_id=NULL,lease_deadline_monotonic_ms=NULL WHERE request_id=?").run(id);
   const before=db.prepare('SELECT * FROM claims WHERE request_id=?').get(id);
   const gate=once(f.child,'message');
