@@ -65,7 +65,7 @@ function checkEvidenceLines(verification) {
     ? `attested exit only, for the ${ran} of ${verification.checks.length} checks that ran (no test cases were observed)`
     : EVIDENCE_WORDS[verification.evidence] ?? EVIDENCE_WORDS.none;
   const reason = verification.reason === 'evidence_below_minimum'
-    ? 'the owner requires independently observed test cases' : verification.reason;
+    ? 'the owner plan requires observed test cases, and this version of Dalan cannot observe them yet; the check itself did not fail, and the owner can lower the minimum to attested exit' : verification.reason;
   const coverage = verification.coverage;
   const coverageLines = Array.isArray(coverage?.covered) && Array.isArray(coverage?.omitted) ? [
     `  Checks covered: ${coverage.covered.join(', ') || 'none'}.`,

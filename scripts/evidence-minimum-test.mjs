@@ -33,6 +33,9 @@ test('an exit is not enough when independent cases are required', () => {
   assert.equal(verification.checks[0].evidence, 'attested_exit');
   assert.match(formatGetSummary({ status: 'finished', report: { delegated_result: { verification } } },
     { id: 'fixture', cli: 'dalan' }), /independently observed test cases required/);
+  const words = formatGetSummary({ status: 'finished', report: { delegated_result: { verification } } },
+    { id: 'fixture', cli: 'dalan' });
+  assert.match(words, /cannot observe them yet; the check itself did not fail, and the owner can lower the minimum/);
   assert.equal(verify(minimum('observed_cases'), { ...receipt, state: 'failed' }).state, 'failed');
 });
 test('independent bridge evidence satisfies the higher minimum', () => {
