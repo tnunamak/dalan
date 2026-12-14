@@ -535,7 +535,6 @@ if(signal)store.signalPollSubject=worker=>{
 store.retireUnknownSubscriptions();
 // Config and auth validation above must finish before Store opens or migrates the database.
 store.capacity=claimCapacity; store.limits=redeliveryLimits;
-store.onLaneAdjust=change=>{ try { log({kind:'lane_adjust',...change}); } catch { /* a failed log line must not turn a stored finish into an error */ } };
 store.afterCommitFailed=error=>{ try { log({kind:'after_commit_failed',reason:String(error?.message??error).slice(0,200)}); } catch { /* the log itself failed; nothing else to do */ } };
 const a2aRouteFile=readEnv('DALAN_A2A_WORKER_CONFIG');
 let a2aOwnerWorker=null;
@@ -2509,6 +2508,31 @@ const adminServer=http.createServer(async(req,res)=>{
         catalogs[worker]=(await dispatch({method:'tools/list'},principal)).tools;
       }
       return json(res,200,{version:packageVersion,catalogs,port:publicServer.address()?.port,self_check:true,update_protocol:1,restart_drain:true});
+    }
+    if(req.method==='GET'&&url.pathname==='/doctor/snapshot') {
+      adminOperator(req);
+      res.setHeader('Cache-Control','no-store');
+      const capturedAt=Date.now(), alert=ownerNotices.status();
+      const lastCall=store.db.prepare('SELECT max(last_call_at) AS at FROM worker_activity WHERE worker=?');
+      const workersSeen=[...workers.workers.keys()].sort().map(name=>{
+        const at=Date.parse(lastCall.get(name).at??'');
+        return {name,last_activity_age_ms:Number.isFinite(at)&&at<=capturedAt?capturedAt-at:null};
+      });
+      let origin=null, pendingRestore=null;
+      try {
+        const resource=new URL(oauth?.OAUTH_AUDIENCE);
+        if(['http:','https:'].includes(resource.protocol))origin=resource.origin;
+      } catch { /* The configured resource is not available. */ }
+      try {
+        const marker=fs.lstatSync(path.join(home,'update-transaction.json'));
+        if(marker.isFile()&&(marker.mode&0o777)===0o600)pendingRestore=true;
+      } catch(error) {
+        if(error.code==='ENOENT')pendingRestore=false;
+      }
+      return json(res,200,{schema_version:1,captured_at_ms:capturedAt,
+        owner_attention:{channel:alert.channel,state:alert.state,reason:alert.reason},
+        workers:workersSeen,resource_origin:origin,port_bound:typeof publicServer.address()?.port==='number',
+        update_restore_marker:pendingRestore});
     }
     dryRequested=url.pathname==='/submit-preview';
     if(operation?.w2Consent===true)assertW2PrivateSubmission(body);

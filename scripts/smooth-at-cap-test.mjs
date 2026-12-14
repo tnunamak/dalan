@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Hosted workers at their lane cap: silence expiry (worker_claim_silence_ms), fair requeue (fair_requeue), the repeat-expiry stop
-// (max_claim_expiries_per_job), adaptive lanes (adaptive_lanes) and the logged request path of a failed file read. Store level, injected clock.
+// (max_claim_expiries_per_job), the retired adaptive_lanes refusal and the logged request path of a failed file read. Store level, injected clock.
 import assert from 'node:assert/strict';
 import {EventEmitter} from 'node:events';
 import {mkdtempSync,writeFileSync,chmodSync,rmSync} from 'node:fs';
@@ -8,7 +8,6 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {Store,loadRedeliveryLimits} from '../src/store.mjs';
 import {parseWorkers} from '../src/workers.mjs';
-import {AdaptiveLanes,floorFor} from '../src/adaptive-lanes.mjs';
 import {beginMcpOutcome,recordMcpResponse} from '../src/mcp-outcome.mjs';
 
 const dir=mkdtempSync(join(tmpdir(),'dalan-smooth-at-cap-'));
@@ -149,104 +148,19 @@ try {
       writeFileSync(file,JSON.stringify({max_claim_expiries_per_job:bad}));chmodSync(file,0o600);
       assert.throws(()=>loadRedeliveryLimits(file),/invalid max_claim_expiries_per_job/);
     }
-    for(const [key,value,message] of [['worker_claim_silence_ms',{[W]:1000},/invalid worker_claim_silence_ms/],['worker_claim_silence_ms',null,/invalid worker_claim_silence_ms/],['adaptive_lanes',{[W]:1},/invalid adaptive_lanes/],['fair_requeue','yes',/invalid fair_requeue/]]) {
+    for(const [key,value,message] of [['worker_claim_silence_ms',{[W]:1000},/invalid worker_claim_silence_ms/],['worker_claim_silence_ms',null,/invalid worker_claim_silence_ms/],['adaptive_lanes',{[W]:1},/invalid adaptive_lanes/],['adaptive_lanes',{[W]:true},/adaptive_lanes is retired/],['fair_requeue','yes',/invalid fair_requeue/]]) {
       const file=join(dir,`limits-${key}.json`);
       writeFileSync(file,JSON.stringify({[key]:value}));chmodSync(file,0o600);
       assert.throws(()=>loadRedeliveryLimits(file),message);
     }
     const good=join(dir,'limits-good.json');
-    writeFileSync(good,JSON.stringify({worker_claim_silence_ms:{[W]:540000},max_claim_expiries_per_job:2,adaptive_lanes:{[W]:true},fair_requeue:true}));chmodSync(good,0o600);
+    writeFileSync(good,JSON.stringify({worker_claim_silence_ms:{[W]:540000},max_claim_expiries_per_job:2,adaptive_lanes:{[W]:false},fair_requeue:true}));chmodSync(good,0o600);
     const loaded=loadRedeliveryLimits(good);
-    assert.deepEqual([loaded.workerClaimSilenceMs,loaded.maxClaimExpiriesPerJob,loaded.adaptiveLanes,loaded.fairRequeue],[{[W]:540000},2,{[W]:true},true]);
+    assert.deepEqual([loaded.workerClaimSilenceMs,loaded.maxClaimExpiriesPerJob,'adaptiveLanes' in loaded,loaded.fairRequeue],[{[W]:540000},2,false,true]);
     const empty=join(dir,'limits-empty.json');writeFileSync(empty,'{}');chmodSync(empty,0o600);
     const defaults=loadRedeliveryLimits(empty);
     assert(!('workerClaimSilenceMs' in defaults)&&!('maxClaimExpiriesPerJob' in defaults)&&!('adaptiveLanes' in defaults)&&!('fairRequeue' in defaults),'absent settings add nothing');
     pass('limits.json validation of the four new settings, and absent means unchanged');
-  }
-
-  // D. Adaptive lanes.
-  {
-    const adaptive={adaptiveLanes:{[W]:true},workerMaxClaims:{[W]:4}};
-    const makeJobs=(s,n,prefix)=>{const ids=[];for(let i=0;i<n;i++){const id=`${prefix}${i}`;submit(s,id);ids.push(id);}return ids;};
-    const lanes=s=>s.freeLanes(SUBJECT,W,4,4);
-    const capacity=s=>s.workerCapacityEvidence(W,[],s.limits,4);
-    const s=open('adaptive',{...adaptive,workerClaimSilenceMs:{[W]:SILENCE}});
-    const changes=[];s.onLaneAdjust=change=>changes.push(change);
-    assert.deepEqual([capacity(s).effective_lanes,capacity(s).ceiling,capacity(s).last_adjustment],[4,4,null],'starts at the ceiling');
-    at(0);const ids=makeJobs(s,4,'a');ids.forEach(id=>claim(s,id));
-    assert.equal(lanes(s),0);
-    // Burst: one dead session orphans all four claims in one sweep: one decrease.
-    at(10);assert.equal(s.sweepStaleLeases().length,4);
-    assert.equal(capacity(s).effective_lanes,3,'four expiries inside 60 seconds count as one decrease');
-    assert.equal(changes.length,1);
-    assert.deepEqual({reason:changes[0].reason,from:changes[0].from,to:changes[0].to,worker:changes[0].worker},{reason:'claim_expired',from:4,to:3,worker:W});
-    assert.equal(capacity(s).last_adjustment.to,3);assert.equal(capacity(s).last_adjustment.at,new Date(now).toISOString());
-    assert.equal(lanes(s),3,'free lanes use the effective count');
-    const over=makeJobs(s,4,'b');
-    at(11);over.slice(0,3).forEach(id=>claim(s,id));
-    assert.throws(()=>claim(s,over[3]),error=>JSON.parse(error.message).error==='capacity_full','a claim above the effective count is refused');
-    // Floor: ceil(4/4)=1.
-    for(const [minute,expected] of [[30,2],[50,2],[70,2]]) {
-      at(minute-10);for(const id of s.db.prepare("SELECT request_id FROM assignments WHERE status='queued'").all().map(r=>r.request_id)) { if(s.freeLanes(SUBJECT,W,4,4)>0) { try{claim(s,id);}catch{} } }
-      at(minute);s.sweepStaleLeases();
-      assert.equal(capacity(s).effective_lanes,expected,`decrease to ${expected} at minute ${minute}`);
-    }
-    assert.deepEqual([4,8,10,1,2,3].map(floorFor),[2,2,3,1,2,2],'floor is min(ceiling, max(2, ceil(ceiling/4)))');
-    pass('adaptive lanes: burst counts once, free lanes and claims follow the effective count, floor holds');
-  }
-  {
-    // Increase: additive, after `effective` consecutive good finishes while holding at least effective-1 claims; never above the ceiling.
-    const a=new AdaptiveLanes();
-    const t=0;
-    a.expired(W,4,0);a.expired(W,4,120000);a.expired(W,4,240000);
-    assert.equal(a.effective(W,4),2,'the floor of a ceiling of 4 is 2');
-    a.finished(W,4,1,1);assert.equal(a.effective(W,4),2,'one finish at effective 2 is not a window');
-    a.finished(W,4,2,2);assert.equal(a.effective(W,4),3,'two finishes at effective 2');
-    a.finished(W,4,0,3);a.finished(W,4,0,4);assert.equal(a.effective(W,4),3,'finishes while holding too little do not count');
-    a.finished(W,4,3,5);a.finished(W,4,3,6);a.finished(W,4,3,7);assert.equal(a.effective(W,4),4,'three finishes at effective 3');
-    a.expired(W,4,10*MIN);assert.equal(a.effective(W,4),3);
-    a.finished(W,4,3,11*MIN);a.expired(W,4,12*MIN+1);
-    assert.equal(a.effective(W,4),2);
-    a.expired(W,4,12*MIN+2);assert.equal(a.effective(W,4),2,'an expiry inside the burst window decreases nothing');
-    a.finished(W,4,2,13*MIN);assert.equal(a.effective(W,4),2);a.finished(W,4,2,13*MIN+1);assert.equal(a.effective(W,4),3,'two finishes at effective 2 raise it again');
-    a.finished(W,4,3,15*MIN);a.finished(W,4,3,15*MIN+1);a.expired(W,4,20*MIN);assert.equal(a.effective(W,4),2);
-    a.finished(W,4,2,21*MIN);assert.equal(a.effective(W,4),2,'an expiry restarts the success count: one finish is not a window');
-    for(let n=0;n<20;n++)a.finished(W,4,4,20*MIN+n);
-    assert.equal(a.effective(W,4),4,'increase stops at the ceiling');
-    for(let n=0;n<20;n++)a.finished(W,4,4,30*MIN+n);
-    assert.equal(a.effective(W,4),4,'never above the ceiling');
-    assert.equal(a.effective(W,2),2,'a ceiling lowered by the owner caps the learned value');
-    pass('adaptive lanes: additive increase per window, ceiling is hard, expiry restarts the count');
-  }
-  {
-    // Through the store: finishes raise the count again; a restart resets it to the ceiling.
-    const adaptive={adaptiveLanes:{[W]:true},workerMaxClaims:{[W]:4},workerClaimSilenceMs:{[W]:SILENCE}};
-    let s=open('adaptive-store',adaptive);
-    at(0);submit(s,'x1');claim(s,'x1');at(10);s.sweepStaleLeases();
-    assert.equal(s.workerCapacityEvidence(W,[],s.limits,4).effective_lanes,3);
-    at(11);
-    const held=[];for(const id of ['y1','y2','y3','y4','y5','y6']) submit(s,id);
-    for(const id of ['y1','y2','y3']) held.push([id,claim(s,id)]);
-    let next=4;at(12);
-    assert.throws(()=>s.claim('y4','h',SUBJECT,4,null,W),error=>JSON.parse(error.message).error==='capacity_full','effective 3: a fourth claim is refused');
-    for(let n=0;n<3;n++) { // keep three claims held while they finish one by one
-      const [id,c]=held.shift();
-      s.finish(id,c.claim_id,'completed','done','done',SUBJECT,null,W);
-      if(n<2) { const nid=`y${next++}`;held.push([nid,claim(s,nid)]); }
-    }
-    assert.equal(s.workerCapacityEvidence(W,[],s.limits,4).effective_lanes,4,'three good finishes at effective 3 restore the ceiling');
-    assert.equal(s.workerCapacityEvidence(W,[],s.limits,4).last_adjustment.reason,'successful_finishes');
-    s.db.close();
-    s=new Store(join(dir,'adaptive-store.db'),{now:()=>now,capacity:4,resumeIdleMs:0,workers,limits:{...base,...adaptive}});stores.push(s);
-    at(20);submit(s,'w1');claim(s,'w1');at(40);s.sweepStaleLeases();
-    s.db.close();
-    s=new Store(join(dir,'adaptive-store.db'),{now:()=>now,capacity:4,resumeIdleMs:0,workers,limits:{...base,...adaptive}});stores.push(s);
-    assert.equal(s.workerCapacityEvidence(W,[],s.limits,4).effective_lanes,4,'a restart resets to the ceiling');
-    assert.equal(s.workerCapacityEvidence(W,[],s.limits,4).last_adjustment,null);
-    // A worker that is not adaptive gets none of the fields.
-    const plain=open('adaptive-off',{workerMaxClaims:{[W]:4}});
-    assert.equal(plain.workerCapacityEvidence(W,[],plain.limits,4).effective_lanes,undefined);
-    pass('adaptive lanes through the store: finishes raise the count, restart resets, non-adaptive workers unchanged');
   }
 
   // Review fixes.
@@ -306,7 +220,7 @@ try {
     pass('fair requeue ignores expired_requeued and counts only a submit and a requeue after a claim');
   }
   { // P2/P3: the bridge ends a lost job with the steps a worker finish gets; classification; takeover; run deadline; hook.
-    const s=open('lost-follow',{workerClaimSilenceMs:{[W]:SILENCE},maxClaimExpiriesPerJob:2,adaptiveLanes:{[W]:true},workerMaxClaims:{[W]:4}});
+    const s=open('lost-follow',{workerClaimSilenceMs:{[W]:SILENCE},maxClaimExpiriesPerJob:2,workerMaxClaims:{[W]:4}});
     const lostCalls=[];s.onSessionLost=(id,receipt)=>lostCalls.push([id,receipt,s.db.isTransaction]);
     at(0);submit(s,'swept');claim(s,'swept');at(10);s.sweepStaleLeases();claim(s,'swept');at(20);s.sweepStaleLeases();
     assert.equal(lostCalls.length,1,'the follow-up hook runs once, for the job the sweep ended');
@@ -321,70 +235,20 @@ try {
     assert.equal(lostCalls.at(-1)[0],'taken');
     assert.equal(s.get('taken').report.outcome,'failed');
     // A run_timeout hard deadline is the worker's own limit: not a lost session for C or D.
-    const d=open('hard-deadline',{maxClaimExpiriesPerJob:1,adaptiveLanes:{[W]:true},workerMaxClaims:{[W]:4}});
+    const d=open('hard-deadline',{maxClaimExpiriesPerJob:1,workerMaxClaims:{[W]:4}});
     at(0);submit(d,'bounded');claim(d,'bounded',{runTimeoutMs:5*MIN});at(6);d.sweepStaleLeases();
     assert.equal(status(d,'bounded'),'queued','a run deadline does not end the job at max_claim_expiries_per_job=1');
     assert.equal(d.claimExpiries('bounded'),0,'it is not counted');
-    assert.equal(d.workerCapacityEvidence(W,[],d.limits,4).effective_lanes,4,'and it does not lower the lane count');
     pass('lost jobs run the follow-up hook, classify as expiry, are enforced on takeover; a run deadline is not a lost session');
   }
-  { // P2: lane cuts are per incident, not per session id. Rollback undoes nothing.
-    now=START;
-    const s=new Store(join(dir,'session-burst.db'),{now:()=>now,capacity:8,resumeIdleMs:0,workers,limits:{...base,laneCapacity:8,adaptiveLanes:{[W]:true},workerMaxClaims:{[W]:8}}});stores.push(s);
-    const lanes=()=>s.workerCapacityEvidence(W,[],s.limits,8).effective_lanes;
-    // One dead session holds 8 batch claims whose deadlines are 75 seconds apart: one cut, not eight.
-    for(let n=0;n<8;n++) submit(s,`b${n}`);
-    at(0);
-    const grant=async(id,perJob,mode)=>{ if(id!=='b0') now+=75000; return s.claim(id,'batch-holder',SUBJECT,8,null,W,perJob,20*MIN,undefined,null,mode); };
-    const batch=await s.claimBatch({next:8,available:8,worker:W,subject:SUBJECT,connectionId:null,claimant:'batch-holder',acquisitionId:'batch-dead',leaseMs:20*MIN},grant);
-    assert.equal(batch.claims.length,8);
-    assert.equal(new Set(batch.claims.map(c=>c.acquisition_id??null)).size<=8,true);
-    const firstExpiry=START+20*MIN;
-    for(let n=0;n<8;n++){now=firstExpiry+n*75000;s.sweepStaleLeases();}
-    now=firstExpiry+9*75000;s.sweepStaleLeases();
-    assert.equal(s.db.prepare("SELECT count(*) n FROM assignments WHERE status='queued'").get().n,8,'all eight claims expired');
-    assert.equal(lanes(),7,'eight claims of one dead session, deadlines 75 s apart: one cut');
-    // A genuinely later death: a claim taken and active after the cut, then expiring, cuts again.
-    now+=60000;claim(s,'b0');now+=5*MIN;call(s,'b0',s.db.prepare("SELECT * FROM claims WHERE request_id='b0'").get(),'get');
-    now+=61*MIN;s.sweepStaleLeases();
-    assert.equal(lanes(),6,'a claim that was active after the first cut cuts again');
-    // A claim that was already dead at the last cut does not cut again even if it expires long after (an outage longer than the lease).
-    for(const id of ['o1','o2']) {submit(s,id);now+=1000;claim(s,id);}
-    now+=61*MIN;s.sweepStaleLeases();assert.equal(lanes(),5,'both claims died together: one cut');
-    submit(s,'o3');now+=10*MIN;claim(s,'o3');s.db.prepare("UPDATE claims SET claimed_at=?,last_claim_activity_at=?,lease_deadline_at=? WHERE request_id='o3'").run(new Date(now-3*60*MIN).toISOString(),new Date(now-3*60*MIN).toISOString(),new Date(now-1000).toISOString());
-    s.sweepStaleLeases();assert.equal(lanes(),5,'a claim last active before the previous cut belongs to the same incident');
-    // A rolled-back transaction leaves the learned count alone.
-    submit(s,'r1');now+=60000;claim(s,'r1');now+=61*MIN;
-    assert.throws(()=>s.transaction(()=>{s.abandonInTransaction('r1',{actor:'system',reason:'lease_expired'});throw new Error('rolled back');}),/rolled back/);
-    assert.equal(lanes(),5,'a rolled-back expiry does not lower the lane count');
-    assert.equal(status(s,'r1'),'claimed');
-    s.sweepStaleLeases();assert.equal(lanes(),4,'the committed expiry does');
-    // A failing follow-up effect is logged and does not stop the others.
+  { // A failing follow-up effect is logged and does not stop the others.
+    const s=open('after-commit',{});
     const failures=[],ran=[];s.afterCommitFailed=error=>failures.push(error.message);
     s.transaction(()=>{s.afterCommit(()=>{throw new Error('disk full');});s.afterCommit(()=>ran.push('second'));});
     assert.deepEqual([failures,ran],[['disk full'],['second']],'one throwing effect neither aborts the transaction call nor drops the rest');
     s.afterCommitFailed=null;
     s.transaction(()=>{s.afterCommit(()=>{throw new Error('unreported');});});
-    // ... and one throwing log hook cannot abort a sweep that ended claims.
-    s.onLaneAdjust=()=>{throw new Error('log failed');};
-    submit(s,'t1');now+=60000;claim(s,'t1');now+=61*MIN;assert.deepEqual(s.sweepStaleLeases(),['t1'],'the sweep completes although the lane-adjust hook throws');
-    pass('adaptive lanes: one incident cuts once (batch of 8 claims 75 s apart, an outage longer than the lease), a later death cuts again, a rollback decreases nothing, a throwing effect is contained');
-  }
-  { // P3: the lane count follows the stored outcome: a completed finish turned into a failure is not a good finish.
-    const s=open('final-outcome',{adaptiveLanes:{[W]:true},workerMaxClaims:{[W]:4}});
-    s.adaptive.expired(W,4,0);s.adaptive.expired(W,4,2*MIN);
-    assert.equal(s.workerCapacityEvidence(W,[],s.limits,4).effective_lanes,2);
-    const impl=id=>({...payload(id),execution_scope:'implementation'});
-    for(const id of ['p1','p2']) { s.submit(impl(id),{mode:'none'},'','owner',false,null,'normal',null,impl(id),null,W); }
-    at(0);const c1=claim(s,'p1');
-    s.recordPatchAttempt('p1',c1.claim_id,'rejected','refused',SUBJECT,W);
-    const done=s.finish('p1',c1.claim_id,'completed','all done','all done',SUBJECT,null,W);
-    assert.equal(s.db.prepare("SELECT outcome FROM reports WHERE request_id='p1'").get().outcome,'failed','every patch rejected: the stored outcome is failed');
-    assert.ok(done.receipt_id);
-    const c2=claim(s,'p2');s.finish('p2',c2.claim_id,'completed','ok','ok',SUBJECT,null,W);
-    assert.equal(s.db.prepare("SELECT outcome FROM reports WHERE request_id='p2'").get().outcome,'completed');
-    assert.equal(s.adaptive.state.get(W).streak,1,'only the stored completed finish counted');
-    pass('adaptive lanes count the stored outcome after finishPatchOutcome');
+    pass('a throwing after-commit effect is contained');
   }
 
   // E. The requested path is logged, never returned.

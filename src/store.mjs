@@ -4,7 +4,6 @@ import { assignmentInput } from './assignment-input.mjs';
 import {blockedReportReason,checkBlockedReportReason,checkFinishResult} from './finish-result.mjs';
 import {implementationGuidance,implementationCompletionWarning,repositoryReadJob,REPOSITORY_READ_GUIDANCE,SEALED_PATCH_TURN_BACK,sealedPatchBlockedFinish} from './implementation-patch-guidance.mjs';
 import {starvationSchema} from './worker-starvation.mjs';
-import {AdaptiveLanes} from './adaptive-lanes.mjs';
 import {collectWorkTiming,summarizeWorkTiming} from './work-timing.mjs';
 import {workerPushStatus} from './worker-push-status.mjs';
 import {attemptRef,continuingEvent,continuingPage,isContinuingEventKind,readContinuingW2Rows,setupContinuingEvents} from './continuing-events.mjs';
@@ -182,6 +181,7 @@ import { cancelHeld, heldOwnerRow, migrateHeldFollowups } from './held-followups
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { assertLinkedReplacementAllowed } from './linked-replacement.mjs';
 
 function canonical(value) {
   if (Array.isArray(value)) return value.map(canonical);
@@ -216,6 +216,7 @@ const storedMeta=(meta,legacy)=>({...meta,objective_key:storedObjectiveKey(meta.
 function submitIntentDigest(identity,delivery,environmentId,review,priority,meta,targetWorker,execution,requiredCapabilities,destinationRevision=null,legacyFixNames=true) {
   return hash(JSON.stringify(canonical({payload:identity,delivery,environmentId:environmentId??'',review:!!review,priority,meta:storedMeta(normalizeMeta(meta),legacyFixNames),targetWorker,execution,requiredCapabilities,...(destinationRevision===null?{}:{destination_revision:destinationRevision})})));
 }
+export const ADAPTIVE_LANES_RETIRED='adaptive_lanes is retired: Dalan v3 adopts no per-worker inferred capacity as an authority (v3:41). Remove it from limits.json or set every worker to false; use worker_max_claims for a fixed cap.';
 const defaultRedeliveryLimits={dispatchBoundMs:1_200_000,startBoundMs:1_200_000,intervalMs:600000,maxCount:3,silenceMs:1200000,claimIdleWarningMs:900000,leaseMs:3600000,workerClaimLeaseMs:{},workerPostStartHoldMs:{},workerClaimHint:{},workerClaimMinGapMs:{},laneCapacity:6,rewakeMs:90000,rewakeWindowMs:7200000,rewakeStaleMs:1200000,breakSilenceMs:1200000,breakProbeMs:1800000,maxClaimsPerHour:90,maxToolCallsPerHour:1000,maxToolCallsPer24h:10000,maxResponseBytesPerHour:8000000,maxResponseBytesPer24h:100000000};
 const RUN_DEADLINE_MARK=' (run deadline)';
 const HOUR=3600000, iso=ms=>new Date(ms).toISOString();
@@ -339,11 +340,15 @@ export function loadRedeliveryLimits(file=defaultPath(os.homedir(),'.config/dot-
   const maxClaimExpiriesPerJob=value.max_claim_expiries_per_job??null;
   if(maxClaimExpiriesPerJob!==null&&(!Number.isSafeInteger(maxClaimExpiriesPerJob)||maxClaimExpiriesPerJob<1||maxClaimExpiriesPerJob>100))
     throw new Error('invalid max_claim_expiries_per_job');
-  // Workers whose lane count adapts below the configured ceiling (additive increase, decrease on expiry).
+  // adaptive_lanes is retired: a worker's lane count learned from expiries and finishes is inferred capacity, and v3:41 adopts
+  // no per-worker inferred capacity as an authority (v3:43 defers adaptive control constants). An empty or all-false map
+  // still loads so existing limits files keep working; turning it on is refused.
   const adaptiveLanes=value.adaptive_lanes??{};
   if(value.adaptive_lanes===null||typeof adaptiveLanes!=='object'||Array.isArray(adaptiveLanes)||
     Object.entries(adaptiveLanes).some(([worker,flag])=>!/^[a-z][a-z0-9_-]{0,31}$/.test(worker)||typeof flag!=='boolean'))
     throw new Error('invalid adaptive_lanes');
+  if(Object.values(adaptiveLanes).some(Boolean))
+    throw new Error(ADAPTIVE_LANES_RETIRED);
   // Requeued work goes behind work that is already waiting.
   const fairRequeue=value.fair_requeue??false;
   if(typeof fairRequeue!=='boolean') throw new Error('invalid fair_requeue');
@@ -417,7 +422,7 @@ export function loadRedeliveryLimits(file=defaultPath(os.homedir(),'.config/dot-
   const ownerThreadId=value.owner_thread_id??null;
   if(ownerThreadId!==null&&(typeof ownerThreadId!=='string'||!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(ownerThreadId)))
     throw new Error('invalid owner_thread_id');
-  return {dispatchBoundMs,startBoundMs,ownerThreadId,intervalMs,maxCount,silenceMs,claimIdleWarningMs,leaseMs,recentClaimWorkMs,maxUnstartedClaims,workerClaimLeaseMs,...(Object.keys(workerClaimSilenceMs).length?{workerClaimSilenceMs}:{}),...(Object.keys(workerRunCapMs).length?{workerRunCapMs}:{}),...(maxClaimExpiriesPerJob===null?{}:{maxClaimExpiriesPerJob}),...(Object.values(adaptiveLanes).some(Boolean)?{adaptiveLanes}:{}),...(fairRequeue?{fairRequeue}:{}),...(Object.keys(workerHeartbeatMs).length?{workerHeartbeatMs}:{}),workerPostStartHoldMs,workerClaimHint,...(Object.keys(workerMaxClaims).length?{workerMaxClaims}:{}),...(Object.keys(workerCallerReserve).length?{workerCallerReserve}:{}),workerClaimMinGapMs,laneCapacity,rewakeMs,rewakeWindowMs,rewakeStaleMs,breakSilenceMs,breakProbeMs,maxClaimsPerHour,maxToolCallsPerHour,maxToolCallsPer24h,maxResponseBytesPer24h,maxResponseBytesPerHour};
+  return {dispatchBoundMs,startBoundMs,ownerThreadId,intervalMs,maxCount,silenceMs,claimIdleWarningMs,leaseMs,recentClaimWorkMs,maxUnstartedClaims,workerClaimLeaseMs,...(Object.keys(workerClaimSilenceMs).length?{workerClaimSilenceMs}:{}),...(Object.keys(workerRunCapMs).length?{workerRunCapMs}:{}),...(maxClaimExpiriesPerJob===null?{}:{maxClaimExpiriesPerJob}),...(fairRequeue?{fairRequeue}:{}),...(Object.keys(workerHeartbeatMs).length?{workerHeartbeatMs}:{}),workerPostStartHoldMs,workerClaimHint,...(Object.keys(workerMaxClaims).length?{workerMaxClaims}:{}),...(Object.keys(workerCallerReserve).length?{workerCallerReserve}:{}),workerClaimMinGapMs,laneCapacity,rewakeMs,rewakeWindowMs,rewakeStaleMs,breakSilenceMs,breakProbeMs,maxClaimsPerHour,maxToolCallsPerHour,maxToolCallsPer24h,maxResponseBytesPer24h,maxResponseBytesPerHour};
 }
 
 // Gates that cap one rolling hour. They hold background work before agent-requested work (see rollingUsage).
@@ -541,11 +546,8 @@ export class Store {
       this.monotonicForWallDeadline=deadline=>Number(elapsed+BigInt(deadline-epoch)*1000000n)/1e6;
     }
     this.capacity=options.capacity??6;
-    // In-memory learned lane counts (limits.json adaptive_lanes). server.mjs sets onLaneAdjust to write the request log.
-    this.onLaneAdjust=null;
     this.onSessionLost=null;
     this.callsInFlight=new Map();
-    this.adaptive=new AdaptiveLanes({onChange:change=>this.onLaneAdjust?.(change)});
     this.reserveIdleMinutesCache=new Map();
     this.batchSettlements=new Map();
     this.limits=options.limits??{...defaultRedeliveryLimits};
@@ -2159,6 +2161,7 @@ export class Store {
           .get(revises.prior_id,targetWorker??'dot');
         if(!active) throw new Error('revises_prior_not_active: the prior job no longer waits for this worker');
       }
+      if(!old) assertLinkedReplacementAllowed(this.db,revises.prior_id,prior.status,payload.request_id);
       if(!old&&revises.withdraw_prior&&['queued','claimed'].includes(prior.status)&&this.isProtocolJob(revises.prior_id))
         throw new Error('withdraw_prior requires the protocol cancellation path for this prior job');
       // The same revision under another request_id is a duplicate in the metrics, not a correction.
@@ -3434,22 +3437,6 @@ export class Store {
     // The server finishes what a worker's own finish would: wake a waiter, settle the verification obligation, remove the checkout.
     this.afterCommit(()=>this.onSessionLost?.(id,receipt));
     return receipt;
-  }
-  // A lease or silence expiry teaches the worker's learned lane count (limits.json adaptive_lanes), once the transaction commits.
-  // One dead session orphans many claims whose deadlines differ, so the count is cut by incident: a claim whose newest activity
-  // came before the worker's last cut was already dead then, and does not cut again (see AdaptiveLanes.expired).
-  noteClaimExpiry(old) {
-    if(!this.limits?.adaptiveLanes?.[old.worker]||this.hardDeadlineReached(old)||this.workerRunCapEnded(old)) return;
-    const activityMs=Math.max(...[old.claimed_at,old.last_claim_activity_at,old.last_tool_at,old.last_progress_at].map(t=>Date.parse(t)).filter(Number.isFinite));
-    this.afterCommit(()=>this.adaptive.expired(old.worker,this.laneCeiling(old.worker),this.nowMs(),'claim_expired',{activityMs}));
-  }
-  // The owner's configured lane count for a worker: the learned count never rises above it.
-  laneCeiling(worker,limits=this.limits) {
-    const configured=limits.workerMaxClaims?.[worker];
-    return Math.min(limits.laneCapacity??6,this.capacity,configured??Infinity);
-  }
-  adaptiveLaneFields(worker,limits=this.limits) {
-    return limits.adaptiveLanes?.[worker]?this.adaptive.view(worker,this.laneCeiling(worker,limits)):{};
   }
   // limits.json worker_claim_silence_ms: the newest call on the claim that names the assignment (claim, read, progress, workspace tool, check; thread-control and notify_owner calls are not counted) is
   // older than the limit. Reads and retries never extend the lease deadline, but they do prove the session is alive, so they count here.
@@ -4869,7 +4856,6 @@ export class Store {
       const why=capped?'run_cap_ended':unstarted?'handoff_start_expired':this.expiryReason(old,silent);
       this.db.prepare("UPDATE claims SET state='abandoned',abandoned_at=?,abandon_reason=? WHERE request_id=?").run(this.stamp(),why,id);
       this.lifecycle(id,'abandoned','system',why,old);
-      if(!unstarted&&!capped) this.noteClaimExpiry(old);
       this.laneFreed();
       // The job's last allowed session was this one: end it as a failure instead of granting it again.
       const lost=!unstarted&&!capped&&!this.hardDeadlineReached(old)?this.sessionLost(id):null;
@@ -4994,7 +4980,6 @@ export class Store {
     this.lifecycle(id,'abandoned',actor,reason,old);
     this.db.prepare('DELETE FROM pending_handoff_starts WHERE request_id=? AND claim_id=? AND epoch=?').run(id,old.claim_id,old.epoch);
     if(expired&&!unstarted&&!capped) {
-      this.noteClaimExpiry(old);
       const lost=this.hardDeadlineReached(old)?null:this.sessionLost(id);
       if(lost) {
         this.failSessionLost(id,old,lost);
@@ -5174,13 +5159,10 @@ export class Store {
     const held=Math.max(this.activeCallerReserve(worker),reserved&&reserved.request_id!==exceptId?1:0);
     return this.callerCapacity(worker)-held-occupied;
   }
-  // The claim cap for a worker. An adaptive worker's learned count replaces the configured cap only while it is below it.
+  // The claim cap for a worker: only the owner's configured value. Nothing learned from expiries or finishes replaces it (v3:41).
   workerMaxClaims(worker,limits=this.limits) {
     const caps=limits.workerMaxClaims??{};
-    const configured=Object.hasOwn(caps,worker)?caps[worker]:null;
-    if(!limits.adaptiveLanes?.[worker]) return configured;
-    const ceiling=this.laneCeiling(worker,limits), learned=this.adaptive.effective(worker,ceiling);
-    return learned<ceiling?learned:configured;
+    return Object.hasOwn(caps,worker)?caps[worker]:null;
   }
   liveWorkerClaimRows(worker,exceptId=null) {
     return this.db.prepare("SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active' AND c.worker=? AND c.request_id IS NOT ?").all(worker,exceptId)
@@ -5447,8 +5429,6 @@ export class Store {
     }
     // Thrown after the transaction commits so the evidence row stays. TERMINAL: the worker has nothing more to do for this request.
     // The stored outcome counts, not the submitted one: finishPatchOutcome turns an implementation whose every patch was refused into a failure.
-    if(!done.cancelled&&!done.deferred&&!done.duplicate&&this.limits?.adaptiveLanes?.[worker]&&this.db.prepare('SELECT outcome FROM reports WHERE request_id=?').get(id)?.outcome==='completed')
-      this.adaptive.finished(worker,this.laneCeiling(worker),this.liveWorkerClaims(worker)+1,this.nowMs());
     if(done.cancelled) throw new Error(JSON.stringify({error:'assignment_cancelled',message:`${id} was cancelled${done.reason?` (reason: ${done.reason})`:''} before this finish. Your output was kept as audit evidence only (not a result); nothing more is needed for ${id}; your other assignments are unaffected.${done.contradiction?' A different output was already kept for this request; this one was not stored.':''}`,request_id:id}));
     return done;
   }
@@ -6652,7 +6632,7 @@ export class Store {
     const liveClaims=this.liveWorkerClaims(worker);
     const reserveIdle=this.reserveIdleMinutes24h(worker,limits,capacity);
     const callerRoom=Math.max(0,this.callerCapacity(worker,limits,capacity)-liveClaims);
-    const workerCap={...this.adaptiveLaneFields(worker,limits),caller_reserve:this.callerReserve(worker,limits,capacity),
+    const workerCap={caller_reserve:this.callerReserve(worker,limits,capacity),
       ...(reserveIdle===null?{}:{reserve_idle_minutes_24h:reserveIdle}),
       free_lanes_for_callers:callerRoom===0?0:null,
       ...(max===null?{}:{worker_max_claims:max,worker_free_claims:Math.max(0,max-liveClaims)})};

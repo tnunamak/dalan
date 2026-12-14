@@ -126,7 +126,8 @@ function normalizePlan(plan) {
     return { reason: 'owner_plan_invalid', plan: null, checks: [] };
   }
   const reference = { id: plan.id, version: plan.version,
-    ...(Object.keys(minimums).length ? {min_evidence:{...minimums}} : {}) };
+    ...(Object.keys(minimums).length ? {min_evidence:{...minimums}} : {}),
+    ...(Object.hasOwn(plan,'allow_partial') && plan.allow_partial === true ? {allow_partial:true} : {}) };
   return {
     reason: plan.checks.length ? null : 'owner_plan_empty',
     plan: reference,
@@ -191,11 +192,17 @@ function verificationFor({ hasCandidate, candidateDigest, plan: suppliedPlan, br
       ? {...check, evidence_required: minimum, evidence_reason: 'evidence_below_minimum'} : check;
   });
   const insufficient = observed.some(check => check.evidence_reason === 'evidence_below_minimum');
+  const coverage = plan.allow_partial === true && !missingReason ? {
+    covered: observed.filter(check => check.state !== 'not_run').map(check => check.check_id),
+    omitted: observed.filter(check => check.state === 'not_run').map(check => check.check_id)
+  } : null;
   const state = observed.some(check => check.state === 'failed') ? 'failed' :
-    !insufficient && observed.every(check => check.state === 'passed') ? 'passed' : 'not_run';
+    !insufficient && observed.every(check => check.state === 'passed') ? 'passed' :
+    coverage?.covered.length && coverage.omitted.length ? 'partial' : 'not_run';
   const reason = state === 'passed' ? null : state === 'failed' ? 'required_check_failed' :
+    state === 'partial' ? 'required_checks_omitted' :
     insufficient ? 'evidence_below_minimum' : missingReason ?? 'required_checks_not_run';
-  return { state, reason, plan, checks: observed, acceptance: [] };
+  return { state, reason, plan, checks: observed, acceptance: [], ...(coverage ? {coverage} : {}) };
 }
 
 function unappliedResults(values) {

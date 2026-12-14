@@ -619,5 +619,11 @@
   "node --test scripts/w2-owner-policy-test.mjs",
   "node --test scripts/w2-installation-test.mjs",
   "node scripts/tuning-oracle-test.mjs",
-  "node --test scripts/route-qualification-test.mjs"
+  "node --test scripts/route-qualification-test.mjs",
+  "node scripts/linked-replacement-guard-test.mjs",
+  "node scripts/artifact-ready-event-test.mjs",
+  "node scripts/adaptive-lanes-retired-test.mjs",
+  "node --test scripts/doctor-snapshot-test.mjs",
+  "node --test scripts/partial-coverage-test.mjs",
+  "node --test scripts/w2-p2-receipts-test.mjs"
 ]
