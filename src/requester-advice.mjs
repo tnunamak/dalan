@@ -1,4 +1,5 @@
 import { secretContentRule } from './redaction.mjs';
+import { acceptabilityOf, withAcceptability } from './refusal-acceptability.mjs';
 
 export const HOST_CHECK_SCOPE_FIX = 'For a tested change, with owner approval, set scope_paths to ["."] and name the allowed edits in the brief. To keep the narrow scope, use --execution worker or --execution none; neither runs checks on the bridge host.';
 // Safe requester presentation, not a grant or proof that a mutation did not run.
@@ -6,7 +7,7 @@ export const HOST_CHECK_SCOPE_FIX = 'For a tested change, with owner approval, s
 const facts = new Map(Object.entries({
   missing_scope:['admission','The job needs an explicit repository scope.','Add the permitted repository-relative files or directories to scope_paths.'],
   missing_inputs:['admission','Repository scope has no pinned input.','Add the permitted repository and exact base revision, or remove the repository scope.'],
-  pinned_source_unavailable:['admission','The exact pinned revision is unavailable to this worker.','Restore the exact revision on the approved worker and check the original request before retrying. Do not substitute another revision.'],
+  pinned_source_unavailable:['admission','The exact pinned revision is unavailable to this worker.','No job was created. Pin a base_sha that exists in the repository and is available to the approved worker. Do not substitute another revision.'],
   invalid_field:['admission','An assignment field has the wrong type.','Use the documented field type and revalidate the assignment.'],
   invalid_schema:['admission','The submission has invalid fields.','Correct the assignment fields and validate the same intended work before offering it again.'],
   invalid_path:['admission','A scope path is not repository-relative.','Use explicit repository-relative file or directory paths.'],
@@ -48,15 +49,15 @@ const facts = new Map(Object.entries({
   check_metadata_unreadable:['runner','The check configuration could not be read.','Verify the registered check metadata at the pinned revision.'],
   check_failed:['runner','A check failure was observed.','Inspect the authorized check evidence for the exact work.'],
   worker_blocked:['runner','The worker reported being blocked.','Read the original report for the authorized next step.'],
-  provider_refused:['runner','The execution provider refused the work.','Read the original provider outcome; do not retry a policy refusal via another route.'],
+  provider_refused:['runner','The execution provider refused the work.','Read the original provider outcome; a policy refusal does not change by choosing another route.'],
   lease_expired:['runner','The worker lease ended.','Recover the original work and check whether another attempt holds it.'],
-  delivery_unconfirmed:['delivery','Result delivery has not been confirmed.','Read the original result directly and reconcile delivery before sending it again.'],
-  delivery_failed:['delivery','A result delivery attempt failed.','Read the original result and inspect its delivery state before any resend.'],
+  delivery_unconfirmed:['delivery','Result delivery has not been confirmed.','Read the original result directly and reconcile its delivery state.'],
+  delivery_failed:['delivery','A result delivery attempt failed.','Read the original result and inspect its delivery state.'],
   unknown_request:['response','No job with this ID exists on the bridge, so nothing was queued.','Resubmit the identical offer with the same request_id and subagent_id.'],
   owner_access_unavailable:['response','The original work is unavailable to this requester.','Use the original owner context and retained work identity to recover it.'],
-  owner_response_unavailable:['response','The bridge reply is unavailable.','Restore the bridge connection, then retry the read or check the original request before repeating a mutation.'],
-  owner_result_unconfirmed:['response','The owner reply could not be confirmed.','Recover the original request with the same identity before repeating any action.'],
-  owner_request_refused:['response','No supported refusal detail was returned.','Run `dalan get ID` (or dalan_result) for this job to read the original outcome, then retry from the same owner context.'],
+  owner_response_unavailable:['response','The bridge reply is unavailable.','Restore the bridge connection, then read the original request to learn whether anything was sent.'],
+  owner_result_unconfirmed:['response','The owner reply could not be confirmed.','Recover the original request with the same identity and read its state.'],
+  owner_request_refused:['response','No supported refusal detail was returned.','Run `dalan get ID` (or dalan_result) for this job to read the original outcome from the same owner context.'],
   capacity_full:['activation','Every claim lane for this worker is in use.','Wait for a running job to finish, or raise worker_lane_capacity (or worker_max_claims for one worker) in limits.json.'],
   relationship_not_found:['admission','No relationship with that ID exists.','Run `dalan relationships` to see the current ones; `dalan worker allow` or `dalan connect start --worker NAME` creates one.'],
   relationship_ended:['admission','The relationship for this worker has ended.','Run `dalan relationships` to see it; `dalan worker allow` or `dalan connect start --worker NAME` restores it.'],
@@ -74,7 +75,7 @@ export function refusalText(code,detail='') {
 const verdicts=new Set(['clarify','reject','defer']);
 export function adviceFor(code) {
   const fact=typeof code==='string'?facts.get(code):undefined;
-  return fact?{stage:fact[0],code,cause:fact[1],fix:fact[2]}:null;
+  return fact?{stage:fact[0],code,cause:fact[1],fix:fact[2],acceptable:acceptabilityOf(code)}:null;
 }
 
 // The refused string as the requester wrote it, when it is safe to echo: a repository path, or a host-style spelling
@@ -152,7 +153,10 @@ const pinnedInputRefusal='github_repo and full base_sha required';
 const isPinnedInputRefusal=error=>error?.message===pinnedInputRefusal||
   (Array.isArray(error?.reasons)&&error.reasons.some(reason=>reason?.message===pinnedInputRefusal));
 
-export function requesterErrorFields(error,{mutationSent=false, action}={}) {
+// The refusal's class comes from its cause when the bridge named one; an unconfirmed send is unknown whatever its cause.
+const classOf=fields=>['owner_result_unconfirmed','owner_response_unavailable'].includes(fields.code)?fields.code:(fields.cause_code??fields.code);
+export const requesterErrorFields=(error,options)=>{const fields=requesterErrorFieldsUnclassed(error,options);return withAcceptability(fields,classOf(fields));};
+function requesterErrorFieldsUnclassed(error,{mutationSent=false, action}={}) {
   if(error?.kind==='http'&&error.http_status===400&&error.request_certainty==='declined'&&isContinuingSelectionCode(error.code)) {
     const item=adviceFor(error.code);
     return {code:error.code,request_certainty:'declined',selected_worker:null,error:continuingSelectionMessages[error.code],...(typeof error.detail==='string'&&error.detail?{detail:error.detail}:{}),
@@ -232,7 +236,7 @@ export function requesterTransportFields({action,requestId,mutation}, {mayHaveRe
   const uncertain = mutation && mayHaveReachedBridge;
   const reason = uncertain ? 'owner_result_unconfirmed' : 'owner_response_unavailable';
   const item = adviceFor(reason), id=safeId(requestId);
-  return {error:item.cause,code:reason,cause_code:reason,request_certainty:uncertain?'unconfirmed':'not_sent',
+  return {error:item.cause,code:reason,cause_code:reason,acceptable:acceptabilityOf(reason),request_certainty:uncertain?'unconfirmed':'not_sent',
     ...(safeId(action)?{action}:{}),...(id?{request_id:id}:{}),fix:[item.fix],requester_advice:[item]};
 }
 export const publicOwnerDenial = () => requesterErrorFields({owner_access_unavailable:true});

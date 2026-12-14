@@ -115,7 +115,7 @@ try {
       const reason={code:'invalid_field',field:'brief',message:'brief must be text',fix:'send brief as a string and submit again'};
       const result=await compile(malformed,{}, {admitExecution:()=>assert.fail('do not admit a malformed brief')});
       assert.equal(result.verdict,'reject');
-      assert.deepEqual(result.reasons,[reason]);
+      assert.deepEqual(result.reasons,[{...reason,acceptable:'yes_after_fix'}]);
       assert.equal(result.bytes.brief,null);
       assert.equal(result.bytes.instructions,null);
       assert.deepEqual(result.bytes.invalid_fields,['brief']);

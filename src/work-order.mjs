@@ -10,6 +10,7 @@
 // preflight) and maps what they throw to typed reasons {code, field, message, fix}. It writes nothing to the store: the same
 // call serves `submit --dry-run` and the real submit, so a preview cannot disagree with the decision. The checks read the pinned
 // repository through the bridge mirror (a fetch may refresh that cache); that is the only side effect.
+import { acceptabilityOf } from './refusal-acceptability.mjs';
 import { submissionLimits, instructionBytes, malformedSubmissionBytes, secretDiagnosticField } from './submission-policy.mjs';
 import { HOST_CHECK_SCOPE_FIX, safeExcludedScopePath } from './requester-advice.mjs';
 import { decodeRequesterLocalContext, requesterLocalContextMarker, requesterLocalContextMaxBytes } from './requester-local-context.mjs';
@@ -151,7 +152,7 @@ export const strongest = reasons => reasons.reduce((v, r) => rank[r.verdict] > r
 // Reasons as the public shape {code, field, message, fix, ...hints}.
 // A `blocking` defer is a host that cannot run the job at all (no executor, unmet check prerequisite): it always refuses, and
 // --queue-anyway does not apply, because a queued job would only fail later.
-const publicReason = ({ verdict, retry, blocking, ...r }) => r;
+const publicReason = ({ verdict, retry, blocking, ...r }) => ({ ...r, acceptable: acceptabilityOf(r.code) });
 function inputShape(inputs=[]) {
   const repositoryPins=[];
   for(const input of listOf(inputs)) {

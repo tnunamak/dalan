@@ -2378,7 +2378,7 @@ export class Store {
   }
   requireRepositoryReady(assignment,worker) {
     if(!this.repositoryReady(assignment,worker))
-      throw Object.assign(new Error('pinned_source_unavailable: the exact revision is not materialized for this worker'),{code:'DOT_BRIDGE_INFRASTRUCTURE'});
+      throw Object.assign(new Error('pinned_source_unavailable: the exact revision is not materialized for this worker'),{code:'DOT_BRIDGE_INFRASTRUCTURE',pinnedSourceUnavailable:true});
   }
   verificationRequirements(payload,execution,{warn=true}={}) {
     return evaluateFrozenAdmission(payload,{execution,readConfig:this.readOwnerVerificationConfig,

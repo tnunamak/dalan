@@ -3356,7 +3356,10 @@ const adminServer=http.createServer(async(req,res)=>{
     if(e.code==='owner_unattributable')return json(res,400,{code:'owner_unattributable',error:e.message,request_certainty:'not_sent'});
     if(e.owner_access_unavailable===true) return json(res,400,publicOwnerDenial());
     if(e.code==='stale_question')return json(res,400,{code:'stale_question',error:e.message});
-    const infrastructure=e.code==='DOT_BRIDGE_INFRASTRUCTURE'||e.code==='ERR_SQLITE_ERROR'||['EIO','ENOSPC','EMFILE','ENFILE','EROFS','ENOENT','EACCES','EPERM'].includes(e.code);
+    // A pin the worker mirror cannot materialize is the requester's input to fix: a typed refusal, not a bridge outage.
+    const pinRefusal=e.pinnedSourceUnavailable===true&&rejected;
+    if(pinRefusal) { e.reasons=[{code:'pinned_source_unavailable',field:'inputs',message:'the exact pinned revision is not available to this worker',fix:'pin a base_sha that exists in the repository and is available to the approved worker'}]; e.verdict='clarify'; }
+    const infrastructure=!pinRefusal&&(e.code==='DOT_BRIDGE_INFRASTRUCTURE'||e.code==='ERR_SQLITE_ERROR'||['EIO','ENOSPC','EMFILE','ENFILE','EROFS','ENOENT','EACCES','EPERM'].includes(e.code));
     // Every refusal of a submit carries typed reasons and a verdict, whichever check threw (the compiler or an earlier request check).
     const reasons=!infrastructure&&rejected?(e.reasons??reasonsFromError(e).map(({verdict,retry,blocking,...r})=>r)):null;
     const verdict=reasons?(e.verdict??strongest(reasonsFromError(e))):null;

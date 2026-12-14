@@ -3,6 +3,7 @@ import {PassThrough, Writable} from 'node:stream';
 import {StdioServerTransport} from '@modelcontextprotocol/server/stdio';
 import {sdkDiscovery} from './mcp-sdk-discovery.mjs';
 import { requesterTransportFields } from './requester-advice.mjs';
+import { withAcceptability } from './refusal-acceptability.mjs';
 // `dalan mcp`: a local MCP server on stdio. It lets an agent on the bridge computer submit jobs, wait for them and read
 // their results as tool calls. It is not the worker-facing endpoint in server.mjs. Each tool runs the matching `dalan`
 // CLI command with --json, so owner receipts, admin-socket access, assignment checks and verdicts stay in one place.
@@ -371,6 +372,9 @@ function capped(value,allowOwnerExact=false,ownerHistory=false) {
 // The one exit for tool results: every message and value is redacted, success or error.
 const asResult = ({ isError, value, message, allowOwnerExact=false, ownerHistory=false }) => {
   if (message !== undefined) return { content: [{ type: 'text', text: redactSinkText(message) }], isError: true };
+  // The one place typed requester refusals are serialized: each states whether the work could have been accepted.
+  if (isError && typeof value?.code === 'string')
+    value = value.acceptable === undefined ? withAcceptability(value) : value.acceptable === 'yes_after_fix' ? value : withAcceptability(value, value.code, value.acceptable);
   const { text, structured } = capped(value,allowOwnerExact,ownerHistory);
   return { content: [{ type: 'text', text }], ...(structured && typeof structured === 'object' ? { structuredContent: structured } : {}), ...(isError ? { isError: true } : {}) };
 };

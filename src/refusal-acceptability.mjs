@@ -1,0 +1,47 @@
+// One closed answer to "could this work have been accepted?" for every typed requester refusal code.
+//   yes_after_fix  the same work is admissible once the named fix is applied (or the named wait ends)
+//   no             this work can never be admitted on this route; the fix changes what is being asked for
+//   unknown        the bridge cannot tell (transport uncertain, outcome unread); never paired with a retry hint
+// A code missing here serializes as "unknown" and fails scripts/refusal-acceptability-test.mjs, so a new code must be classified.
+const classes = {
+  yes_after_fix: ['missing_scope','missing_inputs','pinned_source_unavailable','invalid_field','invalid_schema','invalid_path','invalid_output_paths',
+    'unknown_scope_path','ambiguous_path','unknown_path','undeclared_path','contradictory_scope','diff_outside_scope','sensitive_path','authority_claim',
+    'scope_too_wide','brief_too_large','expected_output_too_large','instructions_too_large','missing_test_scope','invalid_valid_until',
+    'head_sha_unsupported','validity_expired','expired','worker_pin_required','no_eligible_worker','continuing_worker_conflict','worker_paused',
+    'worker_break','usage_break','queue_depth','queue_full','background_capacity_full','capacity_full','capability_unsupported','capability_unavailable',
+    'host_checks_unrunnable','check_prerequisites_unmet','check_metadata_unreadable','unknown_request','relationship_not_found','relationship_ended',
+    'capability_not_enabled','sensitive_policy_unavailable','rate_limited','systemd_unavailable',
+    'context_too_large','context_not_plain_text','context_invalid_selection','context_unsupported_document','context_unsupported_file',
+    'context_selection_changed','context_invalid_utf8','context_requires_literal_brief','context_selection_required','context_root_unavailable',
+    'invalid_work_assignment','implementation_worker_required','implementation_source_required','implementation_writable_scope_required',
+    'invalid_repository_inputs','multiple_repository_inputs','invalid_repo','invalid_base','base_unresolved','request_incomplete',
+    'note_too_large','output_paths_in_review','output_paths_with_patch','output_path_taken','invalid_input_patch','symlink_in_scope','unknown_override',
+    'work_offer_conflict','owner_approval_required'],
+  no: ['sensitive_path_hard','secret_content','output_path_sensitive','provider_refused','owner_access_unavailable','owner_cancelled',
+    'context_sensitive_content_withheld','context_path_withheld','context_local_requester_required'],
+  unknown: ['skipped_by_bridge','check_failed','worker_blocked','lease_expired','delivery_unconfirmed','delivery_failed','owner_response_unavailable',
+    'owner_result_unconfirmed','owner_request_refused','refused','cli_deadline','cli_exec_failed','wait_interrupted','wait_reply_invalid',
+    'wait_identity_mismatch','work_offer_unverified','work_receipt_unconfirmed','work_artifact_unavailable','work_artifact_inline_limit',
+    'owner_work_capability_unavailable','active_correction_unavailable','context_limit_unavailable','context_policy_unavailable',
+    'context_selection_unavailable','context_invalid_manifest','context_digest_mismatch','note_reply_invalid','not_published'],
+};
+export const REFUSAL_ACCEPTABILITY = Object.freeze(Object.fromEntries(
+  Object.entries(classes).flatMap(([cls, codes]) => codes.map(code => [code, cls]))));
+export const ACCEPTABLE_CLASSES = Object.freeze(Object.keys(classes));
+export const acceptabilityOf = code => (typeof code === 'string' && Object.hasOwn(REFUSAL_ACCEPTABILITY, code)) ? REFUSAL_ACCEPTABILITY[code] : 'unknown';
+
+// A retry instruction in prose or fields. Only a yes_after_fix refusal may carry one.
+export const retryWord = /\b(retry|retrying|resend|resubmit|resubmitted|again|repeat|repeating)\b/i;
+export const carriesRetryHint = body => body?.retry_after_seconds !== undefined || body?.retryable === true && body?.request_certainty !== 'not_sent' ||
+  [].concat(body?.fix ?? []).some(text => typeof text === 'string' && retryWord.test(text));
+
+// Stamp the class on a refusal body; a refusal that is not yes_after_fix never carries a retry field.
+export function withAcceptability(body, code = body?.code, given) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return body;
+  const acceptable = given ?? acceptabilityOf(code);
+  if (acceptable === 'yes_after_fix') return { ...body, acceptable };
+  // A read that sent nothing may stay marked retryable even when the class is unknown: repeating it cannot repeat an effect.
+  const readOnlyRetry = acceptable === 'unknown' && body.request_certainty === 'not_sent';
+  const { retry_after_seconds, retryable, ...rest } = body;
+  return { ...rest, ...(readOnlyRetry && retryable !== undefined ? { retryable } : {}), acceptable };
+}
