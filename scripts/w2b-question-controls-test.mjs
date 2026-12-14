@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {Store} from '../src/store.mjs';
+import {createHash} from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {answerThroughJournal,journalPath} from '../src/answer-journal.mjs';
 
 test('W2b-05: second ordinary clarification is refused before storage or wake',t=>{
   const store=new Store(':memory:');
@@ -121,4 +126,74 @@ test('W2b-10: cancel, withdrawing correction and allowed finish retire open ques
     const [question]=store.questions(id);
     assert.equal(question.answered_at,null,'an audit question survives retirement');
   }
+});
+const digest=text=>createHash('sha256').update(text).digest('hex');
+const receipts=(store,id)=>store.db.prepare(`SELECT request_id,question_id,key_digest,body_digest,disposition,at
+  FROM ordinary_question_answer_receipts WHERE request_id=? ORDER BY rowid`).all(id).map(row=>({...row}));
+
+function newQuestion(t,id,{leaseMs=100}={}){
+  let now=Date.parse('2026-01-01T00:00:00.000Z');
+  const store=new Store(':memory:',{now:()=>now,limits:{leaseMs},resumeIdleMs:0});
+  t.after(()=>store.db.close());
+  store.submit({schema_version:1,request_id:id,brief:'Synthetic fixture'},{mode:'none'},null,'synthetic-owner');
+  const grant=store.claim(id,'fixture-worker');
+  store.askQuestion(id,grant.claim_id,'Q','Which synthetic option?');
+  const read=()=>['assignments','claims','job_questions','notifications','question_answer_wakes','lifecycle_events','progress']
+    .map(table=>store.db.prepare(`SELECT * FROM ${table} WHERE request_id=? ORDER BY rowid`).all(id));
+  return {store,grant,read,advance:ms=>{now+=ms;}};
+}
+
+test('W2b-14: terminal or lease-lost answers store digests without changing job or wake state',t=>{
+  for(const end of ['terminal','expired']){
+    const id='req_w2b_stale_'+end, {store,grant,read,advance}=newQuestion(t,id);
+    if(end==='terminal')store.finish(id,grant.claim_id,'blocked','reason: needs_decision, fixture ended','No answer needed');
+    else advance(101);
+    const original=read(), text='Synthetic answer after '+end, key='fixture:'+end;
+    const stale={request_id:id,question_id:'Q',disposition:'stale'};
+    assert.deepEqual(store.answerQuestion(id,'Q',text,{key}),stale);
+    assert.deepEqual(store.answerQuestion(id,'Q',text,{key}),stale,'an exact retry does not apply an answer');
+    assert.deepEqual(read(),original);
+    const stored=receipts(store,id);
+    assert.equal(stored.length,1);
+    assert.deepEqual(stored[0],{request_id:id,question_id:'Q',key_digest:digest(JSON.stringify(['ordinary-answer-key',key])),
+      body_digest:digest(text),disposition:'stale',at:store.stamp()});
+    assert.equal(JSON.stringify(stored).includes(text),false);
+    assert.equal(store.questions(id)[0].answer_receipt,undefined,'worker view has no owner receipt');
+    assert.deepEqual(store.ownerQuestions(id)[0].answer_receipt,{disposition:'stale',at:store.stamp()});
+  }
+});
+
+test('W2b-15: exact owner retries replay once; altered same-key answers durably conflict',t=>{
+  const id='req_w2b_keyed', {store,read}=newQuestion(t,id);
+  const key='fixture:answer', text='Fixture first answer', altered='Fixture conflicting body';
+  const accepted={request_id:id,question_id:'Q',answered:true};
+  assert.deepEqual(store.answerQuestion(id,'Q',text,{key}),accepted);
+  const original=read();
+  assert.deepEqual(store.answerQuestion(id,'Q',text,{key}),accepted);
+  const conflict={request_id:id,question_id:'Q',disposition:'conflict'};
+  assert.deepEqual(store.answerQuestion(id,'Q',altered,{key}),conflict);
+  assert.deepEqual(store.answerQuestion(id,'Q',altered,{key}),conflict);
+  assert.deepEqual(store.answerQuestion(id,'Q',text,{key}),accepted,'conflict does not replace the original receipt');
+  assert.throws(()=>store.answerQuestion(id,'Q',text,{key:'other:answer'}),/ALREADY_ANSWERED/);
+  assert.deepEqual(read(),original);
+  assert.deepEqual(receipts(store,id).map(({body_digest,disposition})=>[body_digest,disposition]),
+    [[digest(text),'answered'],[digest(altered),'conflict']]);
+  assert.deepEqual(store.ownerQuestions(id)[0].answer_receipt,{disposition:'conflict',at:store.stamp()});
+});
+
+test('an exact stale CLI receipt remains stale and leaves no plaintext in the saved journal',async t=>{
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'w2b-journal-'));
+  t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+  const job='req_w2b_stale_client',questionId='Q',text='Synthetic answer that was not applied';
+  const stale={request_id:job,question_id:questionId,disposition:'stale'};
+  let posts=0;
+  const options={receiptsDir:root,job,questionId,text,readRevision:async()=>null,post:async()=>{posts++;return stale;}};
+  assert.deepEqual(await answerThroughJournal(options),stale);
+  assert.deepEqual(await answerThroughJournal(options),stale);
+  assert.equal(posts,1);
+  const filename=journalPath(root,job,questionId);
+  const entry=JSON.parse(fs.readFileSync(filename,'utf8'));
+  assert.equal(entry.state,'stale');
+  assert.equal(Object.hasOwn(entry,'text'),false);
+  assert.equal(entry.text_sha256,digest(text));
 });

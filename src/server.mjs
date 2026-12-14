@@ -3073,8 +3073,17 @@ const adminServer=http.createServer(async(req,res)=>{
       return json(res,200,store.integrated(id(body.id),body.reason===undefined||body.reason===null?null:str(body.reason,'reason',512)));
     }
     if(url.pathname==='/note'&&req.method==='POST') { const requestId=id(body.id); adminOwner(req,requestId); return json(res,200,store.note(requestId,body.text)); }
-    if(url.pathname==='/answer'&&req.method==='POST') { const requestId=id(body.id); adminOwner(req,requestId);const questionId=str(body.question_id,'question_id',128); requireOperatorForHumanQuestion(req,requestId,questionId);return json(res,200,{...store.answerQuestion(requestId,questionId,str(body.text,'text',4096),{key:body.command_key,revision:body.expected_revision},req.headers['x-owner-capability']),...store.continuingAttribution(requestId)}); }
-    if(url.pathname==='/questions'&&req.method==='GET') { const requestId=id(url.searchParams.get('id'));adminOwner(req,requestId);return json(res,200,{request_id:requestId,questions:store.questions(requestId),...store.continuingAttribution(requestId)}); }
+    if(url.pathname==='/answer'&&req.method==='POST') {
+      const requestId=id(body.id); adminOwner(req,requestId);
+      const questionId=str(body.question_id,'question_id',128); requireOperatorForHumanQuestion(req,requestId,questionId);
+      const result=store.answerQuestion(requestId,questionId,str(body.text,'text',4096),
+        {key:body.command_key,revision:body.expected_revision},req.headers['x-owner-capability']);
+      // A conflict is an already committed receipt, not a Store exception that would roll it back.
+      const conflict=result.disposition==='conflict';
+      return json(res,conflict?409:200,{...result,...(conflict?{code:'answer_conflict',error:'answer_conflict: the same command key recorded a different answer'}:{}),
+        ...store.continuingAttribution(requestId)});
+    }
+    if(url.pathname==='/questions'&&req.method==='GET') { const requestId=id(url.searchParams.get('id'));adminOwner(req,requestId);return json(res,200,{request_id:requestId,questions:store.ownerQuestions(requestId),...store.continuingAttribution(requestId)}); }
     if(url.pathname==='/tell'&&req.method==='POST') {
       const text=str(body.text,'text',4096);
       if(body.request_id!==undefined) {
