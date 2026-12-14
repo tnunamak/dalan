@@ -1355,6 +1355,55 @@ async function main() {
         ...(macHost?[]:[readiness.ready?'Host checks are on.':`Host checks are off. The first job does not need them; to turn them on, see ${docsUrl('docs/operations.md', 'execution-capability-and-check-evidence')}`])].join('\n'); plainOutput=true; }
       break;
     }
+    case 'checks': {
+      const sub=args[0];
+      const {planEnable,describePlan,applyEnable,applyDisable,hostChecksStep,listChecks,defaultFiles,NEEDS_LINUX}=await import('../src/checks-enable.mjs');
+      const files=defaultFiles(), platform=process.platform;
+      const parseJson=(flag,text)=>{ try { return JSON.parse(text); } catch { throw new Error(`checks: ${flag} must be valid JSON`); } };
+      const need=flag=>{ const v=option(flag); if(args.includes(flag)&&(v==null||v.startsWith('--'))) throw new Error(`checks: ${flag} requires a value`); return v; };
+      if(sub==='list') {
+        refuseUnknownOptions('checks list',{flags:['list','--json']});
+        const rows=listChecks(files);
+        result=json?{checks:rows}:rows.length?rows.map(r=>`${r.repo}  ${r.check_id}  ${r.enabled?'allowed':'not allowed'}${r.command?`  ${r.command}`:''}${r.setup?`  [setup: ${r.setup}]`:''}`).join('\n'):'no owner checks configured';
+        plainOutput=!json; break;
+      }
+      if(sub==='disable') {
+        const [repo,id,...extra]=args.slice(1).filter(a=>a!=='--json');
+        if(!repo||extra.length||repo.startsWith('-')||(id&&id.startsWith('-'))) throw new Error('checks disable requires OWNER/REPO [ID]');
+        const done=applyDisable({repo,checkId:id},files);
+        result=json?done:done.removed_pairs.length?`disabled ${repo}: ${done.removed_pairs.join(', ')}${done.removed_entries.length?`; removed check entries: ${done.removed_entries.join(', ')}`:''}`:`nothing to disable for ${repo}`;
+        plainOutput=!json; break;
+      }
+      if(sub!=='enable') throw new Error('checks requires enable OWNER/REPO, list, or disable OWNER/REPO [ID]');
+      let repo;
+      for(let i=1;i<args.length;i++) {
+        const a=args[i];
+        if(['--dir','--check','--argv','--setup','--inputs'].includes(a)) { i++; continue; }
+        if(['--yes','--json'].includes(a)) continue;
+        if(a.startsWith('-')) throw new Error(`checks enable: unknown option ${JSON.stringify(a)}. See the options with: dalan checks --help`);
+        if(repo) throw new Error(`checks enable: unexpected argument ${JSON.stringify(a)}`);
+        repo=a;
+      }
+      if(!repo) throw new Error('checks enable requires OWNER/REPO');
+      // Host checks are Linux only: say so before asking for anything, and write nothing.
+      if(platform!=='linux') { const step=hostChecksStep({platform}); result=json?{written:false,host_checks:step}:`${repo}: ${step.message}`; plainOutput=!json; break; }
+      const argvText=need('--argv'), setupText=need('--setup'), inputsText=need('--inputs');
+      const plan=planEnable({repo,dir:need('--dir')??undefined,checkId:need('--check')??'default',argv:argvText?parseJson('--argv',argvText):undefined,setup:setupText?parseJson('--setup',setupText):undefined,inputs:inputsText?inputsText.split(',').map(x=>x.trim()).filter(Boolean):undefined});
+      if(!json) console.log(describePlan(plan,files));
+      if(!args.includes('--yes')) {
+        if(!process.stdin.isTTY||!process.stdout.isTTY) throw Object.assign(new Error('confirmation_required: rerun with --yes'),{local_code:'confirmation_required'});
+        const {createInterface}=await import('node:readline/promises');
+        const rl=createInterface({input:process.stdin,output:process.stdout});
+        let answer; try { answer=await rl.question('Write these now? [y/N] '); } finally { rl.close(); }
+        if(!/^y(es)?$/i.test(answer.trim())) { result=json?{written:false,declined:true}:'nothing written'; plainOutput=!json; break; }
+      }
+      const written=applyEnable(plan,files);
+      const step=hostChecksStep({platform,home,restart:args.includes('--yes')});
+      result=json?{written:true,repo,check_id:plan.check_id,...written,host_checks:step}
+        :[written.already_enabled?`already enabled: ${repo} ${plan.check_id} (nothing changed)`:`enabled ${repo} ${plan.check_id}${[written.checks.backup,written.allowlist.backup].filter(Boolean).map(b=>`\n  backup: ${b}`).join('')}`,
+          `host checks: ${step.message}`,...(step.restart?[`restart the service to apply: ${step.restart}`]:[]),...(step.restarted?['service restarted']:[]),...(step.state==='on'||step.state==='enabled'?[]:[`jobs on this repository return untested patches until host checks are on`])].join('\n');
+      plainOutput=!json; break;
+    }
     default: throw new Error(`unknown command "${command}"`);
   }
   console.log(plainOutput ? terminalSafe(result) : jsonTerminalSafe(waitOutput||json ? JSON.stringify(result) : JSON.stringify(result, null, 2)));

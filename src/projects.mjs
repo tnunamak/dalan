@@ -16,7 +16,7 @@ export { assignmentInput };
 
 const mirrorRoot = worker => worker ? path.join(workspaceRoot(), 'mirrors', 'workers', safeWorker(worker)) : path.join(workspaceRoot(), 'mirrors');
 function safeWorker(worker) { if(typeof worker!=='string'||!/^[a-z][a-z0-9_-]{0,31}$/.test(worker)) throw new Error('invalid verified worker');return worker; }
-const overrideFile = () => readEnv('DALAN_CHECKS_FILE') || defaultPath(os.homedir(),'.config/dot-bridge/checks.json');
+export const ownerChecksFile = () => readEnv('DALAN_CHECKS_FILE') || defaultPath(os.homedir(),'.config/dot-bridge/checks.json');
 // Discovery reads only this allowlist. The integrator shares it so changes to
 // discovery inputs or ecosystem lockfiles always require owner approval.
 export const CHECK_INPUT_FILES = Object.freeze(['.dalan.json','.dot-bridge.json','package.json','package-lock.json','npm-shrinkwrap.json','pnpm-lock.yaml','yarn.lock','pyproject.toml','pytest.ini','uv.lock','Cargo.toml','Cargo.lock','go.mod','go.sum','Makefile']);
@@ -423,7 +423,7 @@ function hasPackageDependencies(pkg) {
 
 // The owner's checks.json parsed from an owner-owned mode-0600 regular file; {} when absent.
 export function ownerChecks() {
-  const file = overrideFile();
+  const file = ownerChecksFile();
   let entry;
   try { entry = fs.lstatSync(file); } catch (error) { if (error.code === 'ENOENT') return {}; throw new Error('cannot read check override configuration'); }
   if (!entry.isFile() || entry.isSymbolicLink() || entry.uid !== process.getuid() || (entry.mode & 0o777) !== 0o600) throw new Error('check override file must be an owner-owned mode-0600 regular file');
@@ -446,9 +446,18 @@ export function ownerCheck(repo, checkId) {
   return normalizeOwnerCheck(checks[checkId], checkId);
 }
 
-function normalizeOwnerCheck(check, id) {
+// Network setup is owner-only authority: a repository's own check file never carries it, so normalizeCheck ignores the key.
+const SETUP_KEYS=['argv','inputs'], MAX_SETUP_INPUTS=16;
+function normalizeSetup(setup,id) {
+  if(!setup||typeof setup!=='object'||Array.isArray(setup)||Object.keys(setup).some(k=>!SETUP_KEYS.includes(k))||!argvOk(setup.argv)||
+      !Array.isArray(setup.inputs)||setup.inputs.length>MAX_SETUP_INPUTS||!setup.inputs.every(p=>relPath(p)&&!p.startsWith('-'))||new Set(setup.inputs).size!==setup.inputs.length)
+    throw new Error(`invalid setup ${id}`);
+  return {argv:setup.argv,inputs:[...setup.inputs]};
+}
+
+export function normalizeOwnerCheck(check, id) {
   try {
-    const normalized=normalizeCheck(check,id);
+    const normalized={...normalizeCheck(check,id),...(check.setup===undefined?{}:{setup:normalizeSetup(check.setup,id)})};
     return check.first_party_build===undefined ? normalized :
       {...normalized,first_party_build:normalizeFirstPartyBuild(check.first_party_build)};
   }
@@ -460,7 +469,7 @@ function normalizeOwnerCheck(check, id) {
       ['invalid check ', 'argv'], ['invalid install ', 'install_argv'], ['invalid dependencies ', 'dependencies'],
       ['invalid timeout ', 'timeout_ms'], ['invalid output cap ', 'output_bytes'], ['invalid readiness ', 'readiness_argv'],
       ['invalid test_paths ', 'test_paths'], ['test_paths ', 'test_paths'], ['invalid prerequisite', 'prerequisites'],
-      ['invalid test-file template ', 'test_path_globs'], ['host_budget requires ', 'host_budget'],
+      ['invalid setup ', 'setup'], ['invalid test-file template ', 'test_path_globs'], ['host_budget requires ', 'host_budget'],
     ].find(([prefix]) => message.startsWith(prefix))?.[1];
     const detail = budget ? `${budget[1]}: ${budget[2]}` : setting ? `review ${setting}` : 'review its command and limits';
     const name = /^[A-Za-z0-9_.\/-]{1,128}$/.test(id) ? `"${id}"` : 'with an unsupported id';
@@ -501,7 +510,7 @@ export function detectCheckWithOrigin(repo, dir, checkId = 'default') {
   return spec ? { spec, from: 'detected' } : null;
 }
 
-function detectFromFiles(dir, checkId) {
+export function detectFromFiles(dir, checkId) {
   if (checkId !== 'default') return null;
   const packageText = readCheckMetadata(dir, 'package.json');
   if (packageText !== null) {

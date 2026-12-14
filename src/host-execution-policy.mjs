@@ -56,7 +56,11 @@ export function hostCheckRefusal(assignment={}, repo=null, checkId=null, expecte
     const authorization=hostCheckAuthorization(repo,checkId,expectedSpec,assignment);
     if(authorization.refusal) return authorization.refusal;
   }
+  return hostBudgetBackendRefusal();
+}
+// The platform part of hostCheckRefusal, for callers that ask before the opt-in is set.
+export function hostBudgetBackendRefusal(exists=fs.existsSync) {
   if(process.platform!=='linux') return `resource_limits_unavailable: no enforced host budget backend on ${process.platform}`;
-  if(!fs.existsSync('/usr/bin/systemd-run')||!fs.existsSync('/usr/bin/python3')||!fs.existsSync('/sys/fs/cgroup/cgroup.controllers')) return 'resource_limits_unavailable: Python 3.12+, systemd user services and unified cgroups are required';
+  if(!exists('/usr/bin/systemd-run')||!exists('/usr/bin/python3')||!exists('/sys/fs/cgroup/cgroup.controllers')) return 'resource_limits_unavailable: Python 3.12+, systemd user services and unified cgroups are required';
   return null;
 }
