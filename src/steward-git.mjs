@@ -63,9 +63,15 @@ function remoteTip(clone, remote, ref, env) {
 
 // Returns {sha, pushed:true}, {sha, already:true} when the branch already holds this exact commit, or {stale:true}.
 // beforePush(sha) runs once the commit exists and before the push, so the caller can record the SHA it is about to publish.
-export function applySealedPatchToBranch({ clone, remote, branch, expectedSha, patchBytes, message, commitDate = null, beforePush = () => {}, timeoutMs = 120000 }) {
+// A fix applies to the branch head (expectedSha) and has it as its one parent. A merge applies to another commit (`treeBase`,
+// the tip of the base branch) and is committed with `parents` (the branch head, then that tip), so git sees the base's history
+// as merged. In both cases the push is leased on expectedSha, the head the caller saw.
+export function applySealedPatchToBranch({ clone, remote, branch, expectedSha, patchBytes, message, treeBase = expectedSha, parents = [expectedSha], commitDate = null, beforePush = () => {}, timeoutMs = 120000 }) {
   if (typeof clone !== 'string' || !path.isAbsolute(clone)) throw new Error('steward: a fix needs an absolute clone path');
   if (!branchName.test(branch) || !sha40.test(expectedSha)) throw new Error('steward: a fix needs a dalan branch and the exact commit it was made against');
+  if (!sha40.test(treeBase) || !Array.isArray(parents) || !parents.length || parents.length > 2 || !parents.every(parent => sha40.test(parent)) || !parents.includes(expectedSha)) {
+    throw new Error('steward: a merge needs the commit it applies to and up to two parent commits, one of them the branch head');
+  }
   const body = Buffer.isBuffer(patchBytes) ? patchBytes : Buffer.from(patchBytes);
   const ref = `refs/heads/${branch}`;
   const budget = publicationBudget(timeoutMs);
@@ -73,21 +79,22 @@ export function applySealedPatchToBranch({ clone, remote, branch, expectedSha, p
   const netEnv = { ...ghEnv(), GIT_TERMINAL_PROMPT: '0' };
   must(clone, ['rev-parse', '--show-toplevel'], { env: localEnv, label: 'verify the clone' });
   const has = sha => run(clone, ['cat-file', '-e', `${sha}^{commit}`], { env: localEnv, label: 'look for the commit' }).status === 0;
-  if (!has(expectedSha)) {
-    run(clone, ['fetch', '--no-tags', remote, ref], { env: netEnv, label: 'fetch the branch' });
-    if (!has(expectedSha)) run(clone, ['fetch', '--no-tags', remote, expectedSha], { env: netEnv, label: 'fetch the base commit' });
-    if (!has(expectedSha)) throw new Error('steward: the commit this fix was made against is not in the clone or on the remote');
+  for (const sha of new Set([expectedSha, treeBase, ...parents])) {
+    if (has(sha)) continue;
+    if (sha === expectedSha) run(clone, ['fetch', '--no-tags', remote, ref], { env: netEnv, label: 'fetch the branch' });
+    if (!has(sha)) run(clone, ['fetch', '--no-tags', remote, sha], { env: netEnv, label: 'fetch a commit' });
+    if (!has(sha)) throw new Error(`steward: commit ${sha.slice(0, 12)} is not in the clone or on the remote`);
   }
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-steward-'));
   try {
     const files = listPatchFiles(temp, body, undefined, budget.git);
     const indexEnv = { ...localEnv, GIT_INDEX_FILE: path.join(temp, 'index') };
-    must(clone, ['read-tree', expectedSha], { env: indexEnv, label: 'read the base tree' });
+    must(clone, ['read-tree', treeBase], { env: indexEnv, label: 'read the base tree' });
     for (const phase of [['--check'], []]) {
       const applied = run(clone, ['-c', 'apply.ignoreWhitespace=no', 'apply', '--cached', '--whitespace=nowarn', ...phase, '-'], { input: body, env: indexEnv, label: 'apply the sealed patch' });
       if (applied.status !== 0) throw Object.assign(new Error('steward: the sealed patch does not apply to the commit it was made against'), { local_code: 'patch_does_not_apply' });
     }
-    const baseTree = must(clone, ['rev-parse', `${expectedSha}^{tree}`], { env: localEnv, label: 'read the base tree' });
+    const baseTree = must(clone, ['rev-parse', `${treeBase}^{tree}`], { env: localEnv, label: 'read the base tree' });
     const tree = must(clone, ['write-tree'], { env: indexEnv, label: 'write the patched tree' });
     if (tree === baseTree) throw Object.assign(new Error('steward: the sealed patch changes nothing'), { local_code: 'patch_empty' });
     const changed = run(clone, ['diff-tree', '-r', '--raw', '--no-abbrev', '-z', '--no-renames', '--ignore-submodules=none', '--no-ext-diff', '--no-textconv', '--no-relative', baseTree, tree],
@@ -97,7 +104,7 @@ export function applySealedPatchToBranch({ clone, remote, branch, expectedSha, p
     scanPublicationText(Buffer.from(message), budget);
     verifyPreparedBlobs(clone, prepared.objects, budget, localEnv);
     const commitEnv = commitIdentity(clone, commitDate);
-    const sha = must(clone, ['commit-tree', tree, '-p', expectedSha, '-m', message], { env: commitEnv, label: 'commit the patched tree' });
+    const sha = must(clone, ['commit-tree', tree, ...parents.flatMap(parent => ['-p', parent]), '-m', message], { env: commitEnv, label: 'commit the patched tree' });
     if (!sha40.test(sha)) throw new Error('steward: git did not return a commit');
     const tip = remoteTip(clone, remote, ref, netEnv);
     if (tip === sha) return { sha, already: true };
@@ -113,16 +120,25 @@ export function applySealedPatchToBranch({ clone, remote, branch, expectedSha, p
   } finally { fs.rmSync(temp, { recursive: true, force: true }); }
 }
 
-// The files a merge of the pull request branch into its base would conflict on, or [] when git cannot tell (older git, no network).
-export function conflictingPaths({ clone, remote, base, branch }) {
+// The commit a branch of the remote points at now, fetched into the clone.
+export function fetchBranchTip({ clone, remote, branch }) {
+  must(clone, ['fetch', '--no-tags', remote, `refs/heads/${branch}`], { env: { ...ghEnv(), GIT_TERMINAL_PROMPT: '0' }, label: 'fetch a branch' });
+  const tip = must(clone, ['rev-parse', 'FETCH_HEAD'], { env: gitEnv(), label: 'read the fetched commit' });
+  if (!sha40.test(tip)) throw new Error('steward: git did not return a commit');
+  return tip;
+}
+
+// What a merge job needs: the tip of the base branch it is pinned to, and the files a merge of the pull request branch into that
+// tip would conflict on ([] when git cannot tell, for example an older git).
+export function mergeInputs({ clone, remote, base, branch }) {
+  const baseTip = fetchBranchTip({ clone, remote, branch: base });
+  const headTip = fetchBranchTip({ clone, remote, branch });
+  return { baseTip, paths: conflictPathsBetween(clone, baseTip, headTip) };
+}
+
+export function conflictPathsBetween(clone, baseTip, headTip) {
   try {
-    const env = { ...ghEnv(), GIT_TERMINAL_PROMPT: '0' }, local = gitEnv();
-    const tip = ref => {
-      must(clone, ['fetch', '--no-tags', remote, ref], { env, label: 'fetch a branch' });
-      return must(clone, ['rev-parse', 'FETCH_HEAD'], { env: local, label: 'read the fetched commit' });
-    };
-    const baseTip = tip(`refs/heads/${base}`), headTip = tip(`refs/heads/${branch}`);
-    const merged = run(clone, ['merge-tree', '--write-tree', '--name-only', '--no-messages', baseTip, headTip], { env: local, label: 'try the merge' });
+    const merged = run(clone, ['merge-tree', '--write-tree', '--name-only', '--no-messages', baseTip, headTip], { env: gitEnv(), label: 'try the merge' });
     if (merged.status !== 1) return [];
     const [, ...rest] = String(merged.stdout).split('\n');
     return [...new Set(rest.slice(0, rest.indexOf('') < 0 ? rest.length : rest.indexOf('')))].filter(Boolean).slice(0, 50);

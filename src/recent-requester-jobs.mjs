@@ -176,3 +176,6 @@ export function recentOwnedJobs(store,{items,limit,filter}={}) {
   }
   return recentResult(jobs);
 }
+
+// The steward reads every receipt header itself (it cannot rely on the newest-80 window above).
+export { readReceiptHeader };

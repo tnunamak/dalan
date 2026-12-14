@@ -7,14 +7,15 @@ import { materialize, materializeDecision, readMaterializeGrant } from './patch-
 import { loadStewardPolicy, repoPolicy } from './steward-policy.mjs';
 import { acquirePassLock, openRecord, readLastPass, sha256, stewardDir, writeLastPass } from './steward-record.mjs';
 import { runStewardPass } from './steward.mjs';
-import { applySealedPatchToBranch, conflictingPaths, remoteForRepo } from './steward-git.mjs';
+import { applySealedPatchToBranch, mergeInputs, remoteForRepo } from './steward-git.mjs';
+import { ownerStatuses, scanOwnerReceipts } from './steward-receipts.mjs';
 import * as github from './steward-github.mjs';
-import { recentJobOptions, recentReceiptProofs } from './recent-requester-jobs.mjs';
 import { loadOwnerWorkers } from './workers.mjs';
 import { readEnv } from './env.mjs';
 
 const version = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
-const usage = 'usage: dalan steward tick [--dry-run] [--json] | check [--json] | status [--json]';
+const usage = 'usage: dalan steward tick [--dry-run] [--json] | check [--json] | status [--json] | adopt OWNER/REPO#N [--json]';
+const adoptTarget = /^([A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9._-]{1,100})#([1-9]\d{0,8})$/;
 export const stewardPolicyFile = home => defaultPath(home, '.config/dot-bridge', 'steward.json');
 
 // deps: { home, root, receipts, request(route,method,payload,headers), receiptFor(id), downloadBytes(artifactId, headers), submitFile(payloadText, worker, execution) }
@@ -23,22 +24,16 @@ export function createStewardOps(deps, { policy, grantFile = defaultPath(deps.ho
   const getJob = id => deps.request('/get?id=' + encodeURIComponent(id) + '&peek=1', 'GET', null, headers(id));
   const remoteFor = (clone, repo) => remoteForRepo(clone, repo);
   return {
-    // The newest owner receipts in this home, which is where a job finished since the last pass shows up.
-    async listOwned() {
-      const { items } = recentReceiptProofs(deps.receipts);
-      const jobs = [];
-      for (let i = 0; i < items.length; i += 40) {
-        const page = await deps.request('/owner-recent-jobs', 'POST', { ...recentJobOptions(50, ''), items: items.slice(i, i + 40) });
-        jobs.push(...page.jobs.map(job => ({ id: job.request_id, status: job.status })));
-      }
-      return jobs;
-    },
+    // Every receipt this home holds since `sinceMs`, except the jobs already settled; then their states from the bridge.
+    scanReceipts: ({ sinceMs, settled }) => scanOwnerReceipts(deps.receipts, { sinceMs, settled }),
+    statuses: (items, options) => ownerStatuses((route, method, payload) => deps.request(route, method, payload), items, options),
     getJob,
     owns: id => fs.existsSync(ownerReceiptFile(deps.receipts, id)),
     listPulls: repo => fetchGithub.listDalanPulls(repo),
     baseFailures: (repo, branch) => fetchGithub.baseBranchFailures(repo, branch),
     failureBrief: (repo, failed) => fetchGithub.failureBrief(repo, failed),
-    conflictPaths: (repo, entry, pull) => conflictingPaths({ clone: entry.clone, remote: remoteFor(entry.clone, repo), base: pull.base, branch: pull.head }),
+    getPull: (repo, number) => fetchGithub.pullByNumber(repo, number),
+    mergeInputs: (repo, entry, pull) => mergeInputs({ clone: entry.clone, remote: remoteFor(entry.clone, repo), base: pull.base, branch: pull.head }),
     grantFingerprint() { try { return sha256(fs.readFileSync(grantFile)); } catch { return ''; } },
     async materialize({ id, clone, prBase }) {
       const got = await getJob(id), h = headers(id);
@@ -50,10 +45,10 @@ export function createStewardOps(deps, { policy, grantFile = defaultPath(deps.ho
       const decision = materializeDecision(readMaterializeGrant(grantFile), repo, got.request_id, got.publication_authority);
       return { push: decision.push, reason: decision.reason };
     },
-    async applyFix({ clone, repo, branch, expectedSha, got, art, message, beforePush }) {
+    async applyFix({ clone, repo, branch, expectedSha, treeBase, parents, got, art, message, beforePush }) {
       const bytes = await deps.downloadBytes(art.artifact_id, headers(got.request_id));
       const recorded = got.report?.created_at, ms = Date.parse(recorded);
-      return applySealedPatchToBranch({ clone, remote: remoteFor(clone, repo), branch, expectedSha, patchBytes: bytes, message,
+      return applySealedPatchToBranch({ clone, remote: remoteFor(clone, repo), branch, expectedSha, patchBytes: bytes, message, treeBase, parents,
         commitDate: Number.isFinite(ms) ? `${Math.floor(ms / 1000)} +0000` : null, beforePush });
     },
     submit: ({ payload, worker, execution }) => deps.submitFile(payload, worker, execution),
@@ -78,7 +73,7 @@ function checkPolicyAgainstHome(policy, deps) {
 export async function stewardCommand(args, deps, seams = {}) {
   const [sub, ...rest] = args.filter(arg => arg !== '--json');
   const dryRun = rest.includes('--dry-run');
-  if (!['tick', 'check', 'status'].includes(sub) || rest.some(arg => arg !== '--dry-run') || (dryRun && sub !== 'tick')) throw new Error(usage);
+  if (sub === 'adopt' ? rest.length !== 1 || !adoptTarget.test(rest[0]) : !['tick', 'check', 'status'].includes(sub) || rest.some(arg => arg !== '--dry-run') || (dryRun && sub !== 'tick')) throw new Error(usage);
   const json = args.includes('--json'), file = stewardPolicyFile(deps.home), dir = stewardDir(deps.home);
   const policy = loadStewardPolicy(file);
   if (sub === 'status') return status(dir, policy, json);
@@ -86,6 +81,7 @@ export async function stewardCommand(args, deps, seams = {}) {
   const problems = checkPolicyAgainstHome(policy, deps);
   if (problems.length) throw Object.assign(new Error(`steward policy: ${problems[0]}`), { fix: problems.slice(1) });
   const ops = seams.ops ?? createStewardOps(deps, { policy });
+  if (sub === 'adopt') return adopt(rest[0], { policy, ops, dir, json });
   const preview = sub === 'check' || dryRun;
   const unlock = preview ? () => {} : acquirePassLock(dir);
   const record = openRecord(dir, { dryRun: preview });
@@ -101,6 +97,30 @@ export async function stewardCommand(args, deps, seams = {}) {
     if (sub === 'check') lines.unshift(`policy ${file} is valid (${Object.keys(policy.repos).length} repositor${Object.keys(policy.repos).length === 1 ? 'y' : 'ies'})`);
     return { result: lines.join('\n'), plain: true, exitCode };
   } finally { record.close(); unlock(); }
+}
+
+// `dalan steward adopt OWNER/REPO#N`: the owner says the head of this pull request is Dalan's, so the steward may repair it. A pull
+// request published before the steward ran has a head the steward never pushed and is otherwise treated as a person's.
+async function adopt(target, { policy, ops, dir, json }) {
+  const [, repoArg, number] = adoptTarget.exec(target), pr = Number(number);
+  const refuse = (problem, fix) => { throw new Error(`steward adopt: ${target} ${problem}. Fix: ${fix}`); };
+  const entry = repoPolicy(policy, repoArg);
+  if (!entry) refuse('is in a repository the steward policy does not list', 'add the repository to steward.json');
+  if (!entry.repair) refuse('is in a repository with no repair entry', 'add a repair entry for the repository in steward.json');
+  const pull = await ops.getPull(entry.name, pr);
+  if (!pull) refuse('does not exist', 'check the number');
+  const match = /^dalan\/([-\w]{8,128})$/.exec(pull.head);
+  if (!match) refuse(`has the branch ${pull.head}, not dalan/<request id>`, 'the steward only adopts pull requests that Dalan opened');
+  if (!(await ops.owns(match[1]))) refuse(`belongs to job ${match[1]}, and this bridge home holds no receipt for it`, 'run the command in the home that submitted the job');
+  if (pull.state !== 'open' || pull.merged) refuse('is not open', 'there is nothing to repair');
+  const unlock = acquirePassLock(dir), record = openRecord(dir);
+  try {
+    record.addPushed(entry.name, pr, pull.headSha);
+    record.forget(`human_owned:${entry.name}#${pr}`);
+    record.forget(`pr:${entry.name}#${pr}`);
+  } finally { record.close(); unlock(); }
+  const result = { adopted: true, repo: entry.name, pull_request: pr, head: pull.headSha };
+  return { result: json ? result : `adopted ${entry.name}#${pr}: its head ${pull.headSha.slice(0, 7)} now counts as Dalan's, so the steward will repair this pull request`, plain: !json, exitCode: 0 };
 }
 
 function status(dir, policy, json) {

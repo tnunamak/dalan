@@ -42,12 +42,12 @@ export function openRecord(dir, { now = () => new Date(), dryRun = false } = {})
   const get = key => db.prepare('SELECT * FROM actions WHERE key=?').get(key) ?? null;
   return {
     get,
-    // Write the intent before the effect. The payload is kept as first written: a retry resends those bytes. A row in
+    // Write the intent before the effect. A payload, once stored, is kept as first written: a retry resends those bytes. A row in
     // `retry` becomes an intent again and counts the attempt; a settled row stays as it is.
     begin({ key, object, action, input, payload = null }) {
       const at = stamp();
       db.prepare(`INSERT INTO actions(key,object,action,input_sha,state,detail,payload,attempts,created_at,updated_at) VALUES(?,?,?,?,'intent',NULL,?,1,?,?)
-        ON CONFLICT(key) DO UPDATE SET state='intent', attempts=attempts+1, updated_at=excluded.updated_at WHERE state='retry'`)
+        ON CONFLICT(key) DO UPDATE SET state='intent', attempts=attempts+1, payload=COALESCE(actions.payload, excluded.payload), updated_at=excluded.updated_at WHERE state='retry'`)
         .run(key, object, action, input === undefined ? null : sha256(input), payload, at, at);
       return get(key);
     },
@@ -68,6 +68,14 @@ export function openRecord(dir, { now = () => new Date(), dryRun = false } = {})
     addPushed: (repo, pr, sha) => { db.prepare('INSERT OR IGNORE INTO pushed(repo,pr,sha) VALUES(?,?,?)').run(repo.toLowerCase(), pr, sha); },
     isPushed: (repo, pr, sha) => !!db.prepare('SELECT 1 FROM pushed WHERE repo=? AND pr=? AND sha=?').get(repo.toLowerCase(), pr, sha),
     pushedFor: (repo, pr) => db.prepare('SELECT sha FROM pushed WHERE repo=? AND pr=?').all(repo.toLowerCase(), pr).map(row => row.sha),
+    // Jobs the steward never needs to fetch again: published or refused for good, or found unable to ever publish. An
+    // `ineligible` note that depends on the policy (the repository was not published) counts only under the policy it was made under.
+    settledPublishIds: policySha => {
+      const ids = new Set();
+      for (const row of db.prepare("SELECT key FROM actions WHERE key LIKE 'publish:%' AND state IN ('done','terminal')").all()) ids.add(row.key.slice('publish:'.length));
+      for (const row of db.prepare(`SELECT key FROM actions WHERE key LIKE 'ineligible:%' AND (json_extract(detail,'$.policy') IS NULL OR json_extract(detail,'$.policy')=?)`).all(policySha)) ids.add(row.key.slice('ineligible:'.length));
+      return ids;
+    },
     stateCounts: () => Object.fromEntries(db.prepare("SELECT state, count(*) n FROM actions WHERE action<>'pr_state' GROUP BY state").all().map(row => [row.state, row.n])),
     close() { db.close(); },
   };

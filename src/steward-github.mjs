@@ -35,9 +35,17 @@ export function normalizePull(raw) {
     checks: (raw.statusCheckRollup ?? []).map(normalizeCheck).filter(check => check.name) };
 }
 
+const PULL_FIELDS = 'number,headRefName,headRefOid,baseRefName,mergeable,state,mergedAt,url,statusCheckRollup';
+
+// One pull request by number, whoever opened it, or null when there is none.
+export function pullByNumber(repo, number) {
+  try { return normalizePull(json(['pr', 'view', String(number), '--repo', repo, '--json', PULL_FIELDS])); }
+  catch (error) { if (/Could not resolve|no pull requests found|not found/i.test(error.message)) return null; throw error; }
+}
+
 // Open and recently changed pull requests whose branch Dalan names.
 export function listDalanPulls(repo) {
-  const rows = json(['pr', 'list', '--repo', repo, '--state', 'all', '--limit', '200', '--json', 'number,headRefName,headRefOid,baseRefName,mergeable,state,mergedAt,url,statusCheckRollup']);
+  const rows = json(['pr', 'list', '--repo', repo, '--state', 'all', '--limit', '200', '--json', PULL_FIELDS]);
   return rows.filter(row => /^dalan\/[-\w]{8,128}$/.test(row.headRefName)).map(normalizePull);
 }
 
@@ -75,6 +83,10 @@ export function failureExcerpt(log, limit = MAX_EXCERPT_LINES_PER_CHECK) {
   return stripAbsolutePaths(redactSinkText(picked.join('\n')));
 }
 
+const STAND_IN = /^\((?:no log is available|the log could not be read|the log has no error lines)/;
+// A line that stands in for a log excerpt that could not be had. It tells a worker nothing about the failure.
+export const isStandIn = excerpt => STAND_IN.test(String(excerpt).trim());
+
 export function checkLogExcerpt(repo, check) {
   if (!check.jobId) return '(no log is available for this check)';
   try { return failureExcerpt(gh(['run', 'view', '--repo', repo, '--job', check.jobId, '--log-failed'], { timeout: 120000 })) || '(the log has no error lines)'; }
@@ -82,15 +94,18 @@ export function checkLogExcerpt(repo, check) {
 }
 
 // Excerpts for every failed check, newest information first, within MAX_EXCERPT_CHARS in total.
+// Returns {text, evidence}: `evidence` is true when at least one check has a real excerpt, not a stand-in.
 export function failureBrief(repo, failed, readExcerpt = check => checkLogExcerpt(repo, check)) {
   const parts = [];
-  let used = 0;
+  let used = 0, evidence = false;
   for (const check of failed) {
     const room = MAX_EXCERPT_CHARS - used;
     if (room < 200) { parts.push(`${check.name}: (log omitted to keep this brief short)`); continue; }
-    const text = `### ${check.name}\n${readExcerpt(check).slice(0, room - check.name.length - 10)}`;
+    const excerpt = readExcerpt(check);
+    if (!isStandIn(excerpt)) evidence = true;
+    const text = `### ${check.name}\n${excerpt.slice(0, room - check.name.length - 10)}`;
     parts.push(text);
     used += text.length;
   }
-  return parts.join('\n\n');
+  return { text: parts.join('\n\n'), evidence };
 }

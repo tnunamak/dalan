@@ -9,6 +9,9 @@ const STEWARD_JOB = /^steward-(?:fix|merge)-/;
 // A refusal that cannot change; the others can change when the owner edits a grant or the policy.
 const TERMINAL_REASONS = new Set(['relationship_ended', 'patch_outside_scope', 'report_not_completed']);
 const MAX_PUBLISH_ERROR_ATTEMPTS = 5;
+const NO_EVIDENCE = 'no_failure_evidence';
+const MAX_NO_EVIDENCE_PASSES = 3;
+const SUBMIT_LEAD_MS = 48 * HOUR_MS;
 
 const parse = text => { try { return JSON.parse(text) ?? {}; } catch { return {}; } };
 const first = text => String(text ?? '').split('\n')[0].slice(0, 300);
@@ -26,9 +29,9 @@ export function fixBrief({ repo, pull, failures }) {
     'Failing checks and the lines of their logs that name the error:', '', failures].join('\n');
 }
 export function mergeBrief({ repo, pull, paths }) {
-  return [`Pull request ${pull.url} on ${repo} conflicts with its base branch ${pull.base}.`, '',
-    `Produce a change that makes this branch contain the work now on ${pull.base} as well as its own changes, so the pull request merges cleanly. Work from the pinned base commit, which is the head of the pull request branch. Keep the intent of this branch where both sides changed the same lines.`, '',
-    paths?.length ? `Files that conflict:\n${paths.map(path => `- ${path}`).join('\n')}` : 'The conflicting files are not known; compare this branch with the base branch to find them.'].join('\n');
+  return [`Apply the changes of pull request ${pull.url} (branch ${pull.head}, head ${pull.headSha}) on top of this commit, keeping the branch's intent where both sides changed the same lines.`, '',
+    `The pull request on ${repo} conflicts with its base branch ${pull.base}, and this commit is the current tip of ${pull.base}. Produce a patch against this commit that holds all the changes of the pull request, so that a merge of your result with the branch is clean.`, '',
+    paths?.length ? `Files that conflict:\n${paths.map(path => `- ${path}`).join('\n')}` : 'The conflicting files are not known; compare the pull request branch with this commit to find them.'].join('\n');
 }
 
 export async function runStewardPass({ policy, record, ops, now = () => new Date(), dryRun = false }) {
@@ -50,26 +53,50 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     if (!baseFailuresByRepo.has(key)) baseFailuresByRepo.set(key, await ops.baseFailures(repo, branch));
     return baseFailuresByRepo.get(key);
   };
+  // An `excluded` note stays good while a repository still lists that pattern, so an excluded job is not fetched every pass.
+  const entryExcludes = (pattern, id) => Object.values(policy.repos).some(entry => entry.exclude.includes(pattern) && excludeMatcher([pattern])(id));
   const owned = async id => (await ops.owns(id)) || record.get(`publish:${id}`)?.state === 'done';
 
   // ---- 1. Publish finished patches ----
   const publishing = Object.values(policy.repos).some(entry => entry.publish);
   if (publishing) await guard('publish', async () => {
-    for (const job of await ops.listOwned()) {
-      if (job.status !== 'finished' || STEWARD_JOB.test(job.id)) continue;
+    // Every receipt submitted since a little before the cutover, minus what is already settled. The extra 48 hours let a job
+    // submitted shortly before the cutover and finished after it publish; publish_since still decides by the finish time.
+    const sinceMs = Date.parse(policy.publish_since) - SUBMIT_LEAD_MS;
+    const candidates = [];
+    for (const item of await ops.scanReceipts({ sinceMs, settled: record.settledPublishIds(policy.policy_sha256) })) {
+      if (STEWARD_JOB.test(item.id)) { ineligible(item.id, 'steward_job'); continue; }
+      candidates.push(item);
+    }
+    for (const job of await ops.statuses(candidates, { onUnreadable: (id, error) => errors.push({ object: id, message: `its state could not be read: ${first(error?.message)}` }) })) {
+      if (job.status === 'cancelled') { ineligible(job.id, 'cancelled'); continue; }
+      if (job.status !== 'finished') continue;
       await guard(job.id, () => publishOne(job.id));
     }
   });
+
+  // A job that can never publish is written down once, so later passes do not fetch it again. `policyBound` reasons depend on
+  // the policy file and are forgotten when it changes.
+  function ineligible(id, reason, { policyBound = false } = {}) {
+    write(() => record.note(`ineligible:${id}`, id, 'ineligible', JSON.stringify({ reason, ...(policyBound ? { policy: policy.policy_sha256 } : {}) })));
+  }
 
   async function publishOne(id) {
     const key = `publish:${id}`, row = record.get(key);
     if (row && (row.state === 'done' || row.state === 'terminal')) return;
     if (!retryDue(row)) { act(id, 'publish', key, 'waiting_to_retry', 'waiting'); return; }
+    const excluded = record.get(`excluded:${id}`);
+    if (excluded && entryExcludes(excluded.detail, id)) return;
     const got = await ops.getJob(id);
     const input = got?.assignment?.inputs?.[0], art = got?.report?.workspace_evidence?.patch_artifact;
     const entry = input?.github_repo ? repoPolicy(policy, input.github_repo) : null;
-    if (!entry?.publish || got.status !== 'finished' || got.revised_by || got.cancellation_requested === true || got.assignment?.execution_scope !== 'implementation' || !art?.artifact_id) return;
-    if (!(Date.parse(got.report?.created_at) >= Date.parse(policy.publish_since))) return;
+    if (got?.status !== 'finished') return;
+    if (!entry?.publish) { ineligible(id, 'repository_not_published', { policyBound: true }); return; }
+    if (got.revised_by) { ineligible(id, 'revised'); return; }
+    if (got.cancellation_requested === true) { ineligible(id, 'cancelled'); return; }
+    if (got.assignment?.execution_scope !== 'implementation') { ineligible(id, 'not_implementation'); return; }
+    if (!art?.artifact_id) { ineligible(id, 'no_patch'); return; }
+    if (!(Date.parse(got.report?.created_at) >= Date.parse(policy.publish_since))) { ineligible(id, 'finished_before_publish_since'); return; }
     const pattern = entry.exclude.find(item => excludeMatcher([item])(id));
     if (pattern) {
       write(() => record.note(`excluded:${id}`, id, 'excluded', pattern));
@@ -138,15 +165,20 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
         running = true; continue;
       }
       const art = got.report?.workspace_evidence?.patch_artifact, baseSha = got.assignment?.inputs?.[0]?.base_sha;
+      // A fix is made against the branch head. A merge job is made against the tip of the base branch and is committed as a
+      // merge of the branch head with that tip, so it is stale only when the branch head moved; the base moving again is fine.
+      const isMerge = job.key.startsWith('merge:'), madeAgainst = isMerge ? parse(job.detail).expected_head : baseSha;
       if (got.report?.outcome !== 'completed' || !art?.artifact_id) { write(() => { record.begin({ key: applyKey, object: obj, action: 'apply_fix', input: fixId }); record.settle(applyKey, 'terminal', 'fix job finished without a patch'); }); act(obj, 'fix_failed', applyKey, 'fix job finished without a patch'); continue; }
-      if (baseSha !== pull.headSha) { write(() => { record.begin({ key: applyKey, object: obj, action: 'apply_fix', input: fixId }); record.settle(applyKey, 'terminal', 'fix_stale'); }); act(obj, 'fix_stale', applyKey, `fix was made against ${head7(baseSha)}, the branch is at ${currentHead}`); continue; }
+      if (madeAgainst !== pull.headSha) { write(() => { record.begin({ key: applyKey, object: obj, action: 'apply_fix', input: fixId }); record.settle(applyKey, 'terminal', 'fix_stale'); }); act(obj, 'fix_stale', applyKey, `${isMerge ? 'merge' : 'fix'} was made for ${head7(madeAgainst)}, the branch is at ${currentHead}`); continue; }
       if (dryRun) { act(obj, 'apply_fix', applyKey, 'would_apply'); running = true; continue; }
       const authority = ops.authorizeFix(got, repo);
       if (!authority.push) { settleRetry(applyKey, authority.reason); act(obj, 'apply_fix', applyKey, `waiting: ${authority.reason}`, 'waiting'); running = true; continue; }
       record.begin({ key: applyKey, object: obj, action: 'apply_fix', input: art.sha256 ?? fixId });
       let outcome;
       try {
-        outcome = await ops.applyFix({ clone: entry.clone, repo, branch: pull.head, expectedSha: pull.headSha, got, art, message: `Fix CI on ${pull.head} (${fixId})`,
+        outcome = await ops.applyFix({ clone: entry.clone, repo, branch: pull.head, expectedSha: pull.headSha, got, art,
+          message: isMerge ? `Merge ${pull.base} into ${pull.head} (${fixId})` : `Fix CI on ${pull.head} (${fixId})`,
+          ...(isMerge ? { treeBase: baseSha, parents: [pull.headSha, baseSha] } : {}),
           beforePush: sha => record.addPushed(repo, pull.number, sha) });
       } catch (error) { settleRetry(applyKey, 'error', { message: first(error.message) }); throw error; }
       if (outcome.stale) { record.settle(applyKey, 'terminal', 'fix_stale'); act(obj, 'fix_stale', applyKey, 'the branch moved before the push'); state('waiting'); return; }
@@ -179,13 +211,27 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     return `steward-${kind}-${obj.split('#')[1]}-${sha}`;
   }
 
+  function noEvidence(key, obj, state) {
+    const attempts = record.begin({ key, object: obj, action: 'fix_job', input: NO_EVIDENCE }).attempts;
+    if (attempts >= MAX_NO_EVIDENCE_PASSES) {
+      record.settle(key, 'terminal', JSON.stringify({ reason: NO_EVIDENCE, passes: attempts }));
+      state('needs_owner');
+      act(obj, 'needs_owner', key, `no failure evidence after ${attempts} passes: the logs of the failed checks could not be read`, 'needs_owner');
+      return;
+    }
+    settleRetry(key, NO_EVIDENCE);
+    state('waiting_checks');
+    act(obj, 'wait', key, `no failure evidence yet (pass ${attempts} of ${MAX_NO_EVIDENCE_PASSES}); no fix job sent`, 'waiting');
+  }
+
   async function submit(kind, { repo, entry, pull, obj, state, failed }) {
     const sha = head7(pull.headSha), key = `${kind}:${obj}:${sha}`, requestId = `steward-${kind}-${pull.number}-${sha}`;
     let row = record.get(key);
     if (row?.state === 'done') { state('fix_running'); return; }
-    if (row?.state === 'terminal') { state('waiting'); return; }
-    const used = record.byAction('fix_job', obj).length;
-    if (!row && used >= entry.repair.max_fix_attempts) {
+    if (row?.state === 'terminal') { state(parse(row.detail).reason === NO_EVIDENCE ? 'needs_owner' : 'waiting'); return; }
+    // Jobs that were never sent (no failure evidence yet) do not use up the budget.
+    const used = record.byAction('fix_job', obj).filter(item => item.payload).length;
+    if (!row?.payload && used >= entry.repair.max_fix_attempts) {
       const stopKey = `needs_owner:${obj}`;
       if (!record.get(stopKey)) { write(() => { record.begin({ key: stopKey, object: obj, action: 'needs_owner', input: String(used) }); record.settle(stopKey, 'terminal', `${used} fix jobs used`); }); }
       state('needs_owner');
@@ -193,16 +239,26 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
       return;
     }
     if (dryRun) { act(obj, kind === 'fix' ? 'submit_fix' : 'submit_merge', key, 'would_submit'); return; }
-    if (!row) {
-      const brief = kind === 'fix' ? fixBrief({ repo, pull, failures: await ops.failureBrief(repo, failed) }) : mergeBrief({ repo, pull, paths: await ops.conflictPaths?.(repo, entry, pull) });
-      const payload = JSON.stringify({ schema_version: 1, request_id: requestId, brief, inputs: [{ github_repo: repo, base_sha: pull.headSha }],
-        expected_output: 'A patch against the pinned base commit that fixes the problem described in the brief.', execution_scope: 'implementation', scope_paths: ['.'] });
+    if (!row?.payload) {
+      // A merge job is pinned to the tip of the base branch (what the branch must absorb), not to the branch head.
+      const merge = kind === 'merge' ? await ops.mergeInputs(repo, entry, pull) : null;
+      let brief;
+      if (merge) brief = mergeBrief({ repo, pull, paths: merge.paths });
+      else {
+        // A fix brief with no failure in it only gets a blocked job back. Wait for the logs; they often appear a minute later.
+        const failures = await ops.failureBrief(repo, failed);
+        if (!failures.evidence) { noEvidence(key, obj, state); return; }
+        brief = fixBrief({ repo, pull, failures: failures.text });
+      }
+      const payload = JSON.stringify({ schema_version: 1, request_id: requestId, brief, inputs: [{ github_repo: repo, base_sha: merge ? merge.baseTip : pull.headSha }],
+        expected_output: kind === 'fix' ? 'A patch against the pinned base commit that fixes the problem described in the brief.' : 'A patch against the pinned base commit that holds all the changes of the pull request.',
+        execution_scope: 'implementation', scope_paths: ['.'] });
       row = record.begin({ key, object: obj, action: 'fix_job', input: payload, payload });
     } else row = record.begin({ key, object: obj, action: 'fix_job', input: row.payload, payload: row.payload });
     // The stored bytes are the job: a retry never rebuilds a brief for an ID already used.
     try { await ops.submit({ payload: row.payload, worker: entry.repair.worker, execution: entry.repair.execution }); }
     catch (error) { record.settle(key, 'retry', first(error.message)); throw error; }
-    record.settle(key, 'done', JSON.stringify({ request_id: requestId }));
+    record.settle(key, 'done', JSON.stringify({ request_id: requestId, expected_head: pull.headSha }));
     state('fix_running');
     act(obj, kind === 'fix' ? 'submit_fix' : 'submit_merge', key, `submitted ${requestId}`, 'fix_submitted');
   }
