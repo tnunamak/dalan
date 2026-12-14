@@ -559,5 +559,9 @@
   "node --test src/lent-tools.test.mjs",
   "node --test src/lent-attach.test.mjs",
   "node --test src/lent-claim-activity.test.mjs",
-  "node --test src/worker-run-cap.test.mjs"
+  "node --test src/worker-run-cap.test.mjs",
+  "node --test scripts/w6-r3-cutover-restore.test.mjs",
+  "node --test scripts/w6-r3-direct-intent-w7.test.mjs",
+  "node --test scripts/w6-r3-origin-recipient-proof.test.mjs",
+  "node --test scripts/w6-r3-tenant-enrollment.test.mjs"
 ]
