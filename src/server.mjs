@@ -2891,7 +2891,7 @@ const adminServer=http.createServer(async(req,res)=>{
       adminOperator(req);
       try {
         const action=url.pathname.slice(7);
-        if(action==='add') return json(res,200,toolRegistry.register(body.spec));
+        if(action==='add') return json(res,200,toolRegistry.registerOwner(body.spec));
         if(action==='remove') return json(res,200,toolRegistry.remove(body.name));
         if(action==='grant') { toolRegistry.grant(body.name,body.worker,body.scope); return json(res,200,{name:body.name,worker:body.worker,granted:true}); }
         if(action==='revoke') { toolRegistry.revoke(body.name,body.worker); return json(res,200,{name:body.name,worker:body.worker,granted:false}); }
