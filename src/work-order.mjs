@@ -113,9 +113,9 @@ export function reasonsFromError(error) {
   if(['invalid_acceptance_checks','acceptance_check_not_authorized','owner_verification_plan_invalid','owner_verification_config_unavailable'].includes(error?.code))
     return [{verdict:'reject',code:error.code,field:'required_acceptance_checks',message,
       fix:'Use named checks authorized by the repository owner verification plan.'}];
-  if(['invalid_publication','publication_not_committable'].includes(error?.code))
+  if(error?.code==='invalid_publication')
     return [{verdict:'reject',code:error.code,field:'publication',message,
-      fix:'Set publication to patch_only, branch or draft; branch and draft need the repository owner check plan.'}];
+      fix:'Set publication to patch_only, branch or draft (dalan submit --publication VALUE, or assignment.publication).'}];
   if(['return_mode_unsupported','return_mode_invalid','return_mode_requires_native_tasks','return_mode_conflict'].includes(error?.code))
     return [{verdict:'reject',code:error.code,field:'return_mode',message,
       fix:'Leave the return mode unset: every job returns to the inbox (inbox_only). native_followed is only for the MCP Tasks route.'}];

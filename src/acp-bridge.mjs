@@ -605,11 +605,14 @@ export function buildExecution(env = process.env) {
   return value;
 }
 
+// A build's checked patch is published as a branch on the owner's standing grant; it never asks for a pull request.
+// The requester states this at submit (W3-09, v3:551), so the adapter declares it for every build it sends.
+export const ACP_BUILD_PUBLICATION = 'branch';
 export function buildAssignment({ requestId, brief, inputs, validUntil, build = false, denyPathTerms = [] }) {
   return {
     schema_version: 1, request_id: requestId, brief, inputs,
     ...(inputs.length ? { scope_paths: ['.'] } : {}),
-    ...(build ? { deny_path_terms: denyPathTerms } : {}),
+    ...(build ? { deny_path_terms: denyPathTerms, publication: ACP_BUILD_PUBLICATION } : {}),
     expected_output: build ? BUILD_OUTPUT : 'A complete answer as plain text. Put the result in the finish call.' +
       (inputs.length ? ' When asked to run checks, use your own permitted tools on the authorized files at the pinned commit. '+
         'Use a disposable checkout only if your repository grant permits it, or use the granted scoped file set. '+

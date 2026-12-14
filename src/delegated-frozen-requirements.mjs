@@ -126,13 +126,10 @@ export function freezeRequirements(assignment, ownerConfig) {
 
 /** Both preview and commit use this gate; optional plan problems do not reject old jobs. */
 export function evaluateFrozenAdmission(assignment,options) {
-  const publication=publicationIntent(assignment);
-  const frozen=frozenPlan(assignment,options);
+  publicationIntent(assignment);
   // A branch or a draft is an obligation only when it is committed with the owner check plan that proves the patch (v3:551).
-  // Without a frozen plan nothing can commit it, so the request is refused now rather than at publication.
-  if(frozen===null&&(publication==='branch'||publication==='draft')) throw refuse('publication_not_committable',
-    'A branch or draft publication needs host-run implementation work on one pinned repository whose owner check plan is on (dalan checks enable OWNER/REPO). Leave publication out or use patch_only.');
-  return frozen;
+  // Without a frozen plan nothing commits it: the work still runs, and publication later refuses check_receipt_absent.
+  return frozenPlan(assignment,options);
 }
 function frozenPlan(assignment,{execution,readConfig,onWarning=()=>{}}) {
   const acceptance=acceptanceList(assignment);

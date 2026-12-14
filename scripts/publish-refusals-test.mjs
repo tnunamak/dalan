@@ -7,9 +7,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { materialize, REFUSED_BEFORE_WRITE } from '../src/patch-apply.mjs';
+import { materialize, publicationReasonHelp, REFUSED_BEFORE_WRITE } from '../src/patch-apply.mjs';
 import { evaluateFrozenAdmission, publicFrozenRequirements } from '../src/delegated-frozen-requirements.mjs';
 import { reasonsFromError } from '../src/work-order.mjs';
+import { buildAssignment } from '../src/acp-bridge.mjs';
 
 // W3-09: the requester states the publication intent at admission, and the bridge freezes it with the owner check plan (v3:551).
 {
@@ -25,11 +26,14 @@ import { reasonsFromError } from '../src/work-order.mjs';
   assert.equal(Object.hasOwn(silent, 'publication'), false, 'nothing declared stays absent, never a default');
   assert.equal(Object.hasOwn(publicFrozenRequirements(silent), 'publication'), false);
   assert.throws(() => admit(job({ publication: 'pull_request' })), error => error.code === 'invalid_publication');
-  // A branch or a draft needs a plan that can commit it; without one the request is refused at admission, by field.
+  assert.equal(reasonsFromError(Object.assign(new Error('x'), { code: 'invalid_publication' }))[0].field, 'publication');
+  // Without a plan nothing commits a branch or a draft: the work is still admitted, and publication later refuses check_receipt_absent.
   for (const [config, execution] of [[{}, 'host'], [owner, 'worker']]) {
-    assert.throws(() => admit(job({ publication: 'branch' }), config, execution), error => error.code === 'publication_not_committable' && reasonsFromError(error)[0].field === 'publication');
-    assert.equal(admit(job({ publication: 'patch_only' }), config, execution), null, 'patch_only needs no plan');
+    for (const publication of ['patch_only', 'branch', 'draft']) assert.equal(admit(job({ publication }), config, execution), null, publication + ' without a plan is admitted, not committed');
   }
+  // The editor adapter declares a branch for every build it sends, and nothing for a read-only job.
+  assert.equal(buildAssignment({ requestId: 'acp_build_1', brief: '[dot-build] x', inputs: [], build: true }).publication, 'branch');
+  assert.equal(Object.hasOwn(buildAssignment({ requestId: 'acp_read_1', brief: 'x', inputs: [] }), 'publication'), false);
 }
 
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'publish-refusals-')));
@@ -136,6 +140,7 @@ try {
   }
   // W3-09: publish only what the requester declared at admission.
   await returned(makeRow('refuse_intent_1', regular, { publication: null }), regular, 'publication_intent_not_declared');
+  assert.match(publicationReasonHelp('publication_intent_not_declared', 'refuse_intent_1'), /dalan submit --publication branch \(or draft\), or with "publication": "branch" \(or "draft"\) in the assignment or the dalan_submit tool/);
   await returned(makeRow('refuse_intent_2', regular, { publication: null }), regular, 'publication_intent_not_declared', { standingOnly: true });
   await returned(makeRow('refuse_intent_3', regular, { publication: 'patch_only' }), regular, 'publication_not_requested');
   await returned(makeRow('refuse_intent_4', regular, { publication: 'branch' }), regular, 'draft_not_requested', { requireDraft: true });
