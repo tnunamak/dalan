@@ -438,6 +438,9 @@ try {
     const workersFile = path.join(home, '.config/dalan/workers.json');
     const workers = JSON.parse(fs.readFileSync(workersFile, 'utf8'));
     workers.workers[WORKER].adapter = 'protocol-v0';
+    // The fixture worker holds no credentials of its own. Declaring that lets the fence release its question-parked
+    // run (v3 Amendment 6); an undeclared worker's run stays held until stop proof.
+    workers.workers[WORKER].unmediated_effects = false;
     fs.writeFileSync(workersFile, JSON.stringify(workers), { mode: 0o600 });
     updateWorkerRepoPolicy(workersFile, WORKER, 'allow', 'example/fixture');
     const fd = fs.openSync(log, 'w', 0o600);
@@ -868,7 +871,8 @@ try {
   assert.match(mismatch.content[0].text, /answer_text_mismatch|different text/);
   const answeredQuestions = textOf(await call('dalan_questions', { id: requestId }));
   assert.equal(answeredQuestions.questions.find(q => q.question_id === questionId).answer, answerText);
-  // The question parked the asking run. This catalog has no release; the fence is the run's stop proof, so a successor
+  // The question parked the asking run. This catalog has no release; the fence is the release basis for this no-effect
+  // job on a worker that declared no unmediated effects, so a successor
   // claim consumes the answer and finishes.
   const { claim_id: nextClaim } = await claimAsNext(requestId);
   await workerCall('consume_answer', { request_id: requestId, claim_id: nextClaim, question_id: questionId });
