@@ -1,7 +1,7 @@
 # A host check can mount one prepared, read-only companion repository (design, 12-08)
 
 ## Problem
-Conformance checks in data-connect, personal-server-ts and uu-api need the PDPP suite at a pinned commit (3fe23437 or a72a061e, named in each repo's `suite.env`) with its dependencies installed. The host-check sandbox has no network, git or pnpm, and a check can mount only the checkout under test plus its own prepared dependencies. Dot's builds in those repos therefore come back unverified.
+Conformance checks in data-connect, personal-server-ts and uu-api need the PDPP suite at a pinned commit (3fe23437 or a72a061e, named in each repo's `suite.env`) with its dependencies installed. The host-check sandbox has no network, git or pnpm, and a check can mount only the checkout under test plus its own prepared dependencies. The worker's builds in those repos therefore come back unverified.
 
 ## Prior art
 - `docs/design/pnpm-prepared-dependencies.md` (this repo, 11-26) and the divan entry `sandboxing/fast-untrusted-jobs-should-reuse-verified-immutable-dependencies-before-warm-machines-or-memory-snapshots`: prepare once on the host with network, freeze, validate, key by content identity, run offline and read-only. This is how the bridge already treats check inputs. CI systems with setup scripts (Codex, Copilot, Devin, Jules) and Nix follow the same shape: fetch with network once, freeze, run offline.
