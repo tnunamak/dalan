@@ -54,16 +54,20 @@ export function recordW2Terminal(db,{requestId,receiptId,outcome,archive,at,read
     return;
   }
 
+  // A missing, oversized or unreadable archive must never undo the finish that produced it: record the terminal
+  // row without an artifact and let readW2Return report it as unavailable. Any finished outcome keeps its archive.
   let row=null, expires=null;
-  if(outcome==='completed') {
-    row=exactOwnerArtifact(db,requestId,archive);
-    if(!readVerifiedOwnerBytes(row,reader))throw new Error('w2_artifact_unavailable');
-    // This is the same transaction in which the report artifact first becomes visible. Never extend a committed
-    // reference or race asynchronous unlink of an already-expired row. No shorter W2 promise shortens legacy retention.
-    expires=at+binding.seconds*1000;
-    const minimum=new Date(expires).toISOString();
-    db.prepare(`UPDATE artifacts SET retention_until=CASE WHEN retention_until<? THEN ? ELSE retention_until END
-                WHERE id=? AND request_id=?`).run(minimum,minimum,row.id,requestId);
+  if(outcome!=='cancelled') {
+    const found=exactOwnerArtifact(db,requestId,archive);
+    if(readVerifiedOwnerBytes(found,reader)) {
+      row=found;
+      // This is the same transaction in which the report artifact first becomes visible. Never extend a committed
+      // reference or race asynchronous unlink of an already-expired row. No shorter W2 promise shortens legacy retention.
+      expires=at+binding.seconds*1000;
+      const minimum=new Date(expires).toISOString();
+      db.prepare(`UPDATE artifacts SET retention_until=CASE WHEN retention_until<? THEN ? ELSE retention_until END
+                  WHERE id=? AND request_id=?`).run(minimum,minimum,row.id,requestId);
+    }
   }
   db.prepare('INSERT INTO w2_return_terminal VALUES(?,?,?,?,?,?,?,?)')
     .run(requestId,receiptId,outcome,at,row?.id??null,row?.size??null,row?.sha256??null,expires);
@@ -79,7 +83,7 @@ export function readW2Return(db,id,{at,reader}={}) {
   const expired=row.expires_ms!==null&&at>=row.expires_ms;
   const ref=row.artifact_id===null?null:{kind:'owner-report',artifact_id:row.artifact_id,size:row.artifact_size,sha256:row.artifact_sha256};
   const verified=!expired&&ref!==null&&readVerifiedOwnerBytes(exactOwnerArtifact(db,id,ref),reader);
-  const artifact=ref===null?{state:'not_applicable'}:expired?{state:'expired'}:verified
+  const artifact=ref===null?{state:row.outcome==='cancelled'?'not_applicable':'unavailable'}:expired?{state:'expired'}:verified
     ?{state:'ready',...ref,expires_at:new Date(row.expires_ms).toISOString()}:{state:'unavailable'};
   return {state:'terminal',horizon,event_sequence:1,outcome:row.outcome,receipt_id:row.receipt_id,
     occurred_at:new Date(row.occurred_ms).toISOString(),artifact};

@@ -39,8 +39,6 @@ function setup(t) {
 test('exact terminal result survives artifact and journal crash cuts',t=>{
   const f=setup(t);
   f.tx(()=>{f.insertJob();f.bind();});
-  assert.throws(()=>f.tx(()=>f.record()),/w2_artifact_unavailable/u);
-  assert.equal(f.project().state,'pending');
   assert.throws(()=>f.tx(()=>{f.insertArtifact();f.record();throw new Error('cut-before-commit');}),/cut-before-commit/u);
   assert.equal(f.project().state,'pending');
   assert.equal(f.db.prepare('SELECT count(*) AS n FROM artifacts').get().n,0);
@@ -51,6 +49,30 @@ test('exact terminal result survives artifact and journal crash cuts',t=>{
   assert.equal(f.db.prepare('SELECT retention_until FROM artifacts').get().retention_until,new Date(now+30*DAY_MS).toISOString());
   assert.throws(()=>f.tx(()=>f.record({receiptId:'different'})),/w2_terminal_conflict/u);
   assert.equal(f.project().receipt_id,receipt);
+});
+
+test('a finish whose archive is missing or unreadable still records its terminal result as unavailable',t=>{
+  for(const outcome of ['completed','blocked','failed']) {
+    const f=setup(t);
+    f.tx(()=>{f.insertJob();f.bind();f.record({outcome});});
+    const seen=f.project();
+    assert.equal(seen.state,'terminal');
+    assert.equal(seen.outcome,outcome);
+    assert.deepEqual(seen.artifact,{state:'unavailable'});
+  }
+  const f=setup(t);
+  f.tx(()=>{f.insertJob();f.bind();f.insertArtifact();f.record({reader:()=>null});});
+  assert.deepEqual(f.project().artifact,{state:'unavailable'});
+});
+
+test('blocked and failed finishes keep their archive for the returning owner',t=>{
+  for(const outcome of ['blocked','failed']) {
+    const f=setup(t);
+    f.tx(()=>{f.insertJob();f.bind();f.insertArtifact();f.record({outcome});});
+    assert.equal(f.project().outcome,outcome);
+    assert.equal(f.project().artifact.state,'ready');
+    assert.equal(f.project().artifact.artifact_id,artifact.artifact_id);
+  }
 });
 
 test('artifact horizon is verified as bytes, not metadata',t=>{
