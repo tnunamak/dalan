@@ -33,6 +33,7 @@ const projections = {
     { id: 'm1', role: 'user', runId: run(2).id, text: 'hello [dot-bridge event evt_1]' }, { id: 'm2', role: 'assistant', runId: run(2).id, text: 'answer' }] },
   running: { thread: { id: thread, projectId: 'p1', archivedAt: null, deletedAt: null }, runs: [run(1, 'completed'), run(2, 'running')], messages: [] },
   interrupted: { thread: { id: thread, projectId: 'p1', archivedAt: null, deletedAt: null }, runs: [run(3, 'interrupted')], messages: [] },
+  settled: { thread: { id: thread, projectId: 'p1', archivedAt: null, deletedAt: null, settledAt: '2026-12-14T00:00:00.000Z' }, runs: [run(1, 'completed')], messages: [] },
   archived: { thread: { id: thread, projectId: 'p1', archivedAt: '2026-12-14T00:00:00.000Z', deletedAt: null }, runs: [run(1, 'completed')], messages: [] },
 };
 
@@ -43,6 +44,10 @@ const a = process.argv.slice(2);
 if (a[0] === '--version') { process.stdout.write(${JSON.stringify(version)}); process.exit(0); }
 if (a[0] === 'auth' && a[2] === 'issue') { process.stdout.write(JSON.stringify({ sessionId: 's1', token: ${JSON.stringify(token)} })); process.exit(0); }
 if (a[0] === 'auth' && a[2] === 'revoke') process.exit(0);
+if (a[0] === 'thread' && a[1] === 'start') {
+  // Echo what arrived so the test sees the message came on stdin, not as an argument.
+  let input = ''; process.stdin.on('data', d => { input += d; }).on('end', () => { process.stdout.write(JSON.stringify({ threadId: 'new', projectId: JSON.stringify({ last: a.at(-1), input }) })); process.exit(0); });
+} else
 process.exit(2);
 `).then(() => chmod(file, 0o755));
 }
@@ -125,6 +130,8 @@ try {
   assert.deepEqual(active, { state: 'active', generation: { threadId: thread, environmentId: env, runId: run(2).id, ordinal: 2 } });
   threadState = 'interrupted';
   assert.equal((await t3.inspectThread(thread, env)).state, 'held');
+  threadState = 'settled';
+  assert.equal((await t3.inspectThread(thread, env)).state, 'settled', 'a settled thread holds result delivery');
   threadState = 'archived';
   assert.equal((await t3.inspectThread(thread, env)).state, 'archived');
   assert.deepEqual(await t3.inspectThread('thread-gone', env), { state: 'unavailable' }, 'a missing thread is a definite answer');
@@ -151,6 +158,20 @@ try {
   dispatchExit = 'Failure';
   await assert.rejects(t3.callT3(t3.sendArgs(thread), 'refused'), /T3 rejected message dispatch/);
   dispatchExit = 'Success';
+
+  // 6b. A settled thread takes a send only with --wake-settled; an archived thread takes none.
+  threadState = 'settled';
+  const before = dispatched.length;
+  await assert.rejects(t3.callT3(t3.threadSendArgs({ thread }), 'note'), /settled/);
+  assert.equal(dispatched.length, before, 'nothing is dispatched to a settled thread without --wake-settled');
+  await t3.callT3(t3.threadSendArgs({ thread, wake_settled: true }), 'wake');
+  assert.equal(dispatched.at(-1).text, 'wake');
+  threadState = 'archived';
+  await assert.rejects(t3.callT3(t3.threadSendArgs({ thread, wake_settled: true }), 'note'), /archived/);
+
+  // 6c. Create passes the message on stdin, so text that looks like a flag stays text.
+  const created = await t3.callT3(['threads', 'create', '--cwd', '/w'], '--model evil');
+  assert.deepEqual(JSON.parse(created.thread.projectId), { last: '-', input: '--model evil' });
 
   // 7. Lists come from the shell snapshot; an option with no supported equivalent fails instead of being dropped.
   const listed = await t3.callT3(t3.listArgs({ project: 'p1' }));

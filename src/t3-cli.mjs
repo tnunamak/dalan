@@ -72,6 +72,9 @@ async function bounded(s, threadId) {
 const runView = run => run ? { runId: run.id, ordinal: run.ordinal, status: run.status, requestedAt: run.requestedAt ?? null, startedAt: run.startedAt ?? null, completedAt: run.completedAt ?? null } : null;
 const byOrdinal = runs => [...(Array.isArray(runs) ? runs : [])].sort((a, b) => (a.ordinal ?? 0) - (b.ordinal ?? 0));
 
+// A thread's lifecycle as Dalan names it. A settled thread stays settled until a send wakes it.
+const lifecycle = thread => thread.deletedAt ? 'deleted' : thread.archivedAt ? 'archived' : thread.settledAt ? 'settled' : 'active';
+
 // The thread metadata Dalan reads: lifecycle, latest and active run, queue and open requests.
 export function threadMetadata(projection) {
   const thread = projection.thread;
@@ -80,7 +83,7 @@ export function threadMetadata(projection) {
   const active = runs.filter(run => activeStatuses.has(run.status)).at(-1);
   return {
     id: thread.id, projectId: thread.projectId ?? null, title: thread.title ?? null,
-    status: thread.deletedAt ? 'deleted' : thread.archivedAt ? 'archived' : 'active',
+    status: lifecycle(thread),
     runStatus: latest?.status ?? null,
     activeRun: runView(active), latestRun: runView(latest),
     queue: runs.filter(run => run.status === 'queued' || run.queuePosition != null).map(runView),
@@ -142,9 +145,13 @@ async function projects(s) {
   return (data?.projects ?? []).filter(project => !project.deletedAt).map(project => ({ id: project.id, title: project.title ?? null, workspaceRoot: project.workspaceRoot ?? null, archivedAt: project.archivedAt ?? null }));
 }
 
-async function t3Json(command, args) {
+async function t3Json(command, args, input) {
   let stdout;
-  try { ({ stdout } = await execFileAsync(command, args, { timeout: 60000, maxBuffer: 16 * 1024 * 1024 })); }
+  try {
+    const pending = execFileAsync(command, args, { timeout: 60000, maxBuffer: 16 * 1024 * 1024 });
+    pending.child.stdin.end(input ?? '');
+    ({ stdout } = await pending);
+  }
   catch (error) { throw new T3CliError('T3_COMMAND', `t3 ${args.slice(0, 2).join(' ')} failed: ${(error.stderr || error.message || '').toString().slice(0, 500)}`); }
   try { return JSON.parse(stdout); } catch { throw new T3CliError('T3_COMMAND', `t3 ${args.slice(0, 2).join(' ')} printed invalid JSON`); }
 }
@@ -176,6 +183,9 @@ export async function run(argv, stdin = readStdin) {
     return withSession(async s => {
       const projection = await bounded(s, flags.thread);
       if (!projection) throw new T3CliError('THREAD_NOT_FOUND', 'thread not found');
+      const state = lifecycle(projection.thread);
+      if (state === 'deleted' || state === 'archived') throw new T3CliError(state === 'deleted' ? 'THREAD_DELETED' : 'THREAD_ARCHIVED', `thread is ${state}`);
+      if (state === 'settled' && !flags['wake-settled']) throw new T3CliError('THREAD_SETTLED', 'thread is settled; pass --wake-settled to wake it');
       const messageId = `dalan-message:${randomUUID()}`;
       const receipt = await dispatch(s, {
         type: 'message.dispatch', threadId: flags.thread, messageId, text, attachments: [], createdBy: 'user', creationSource: 'web',
@@ -199,8 +209,10 @@ export async function run(argv, stdin = readStdin) {
       }
       if (flags['workspace-mode'] === 'worktree') args.push('--worktree', 'HEAD');
       else if (flags['workspace-mode'] && flags['workspace-mode'] !== 'local') throw new T3CliError('T3_UNSUPPORTED', `threads create: --workspace-mode ${flags['workspace-mode']} has no equivalent`);
-      args.push(flags.cwd, text);
-      const started = await t3Json(s.command, args);
+      // The message goes on stdin ('-'), so text that starts with '--' is never read as a flag.
+      if (flags.cwd.startsWith('-')) throw new T3CliError('T3_USAGE', 'threads create: --cwd must be a path');
+      args.push(flags.cwd, '-');
+      const started = await t3Json(s.command, args, text);
       const id = started?.threadId ?? started?.thread?.threadId ?? started?.id;
       if (typeof id !== 'string') throw new T3CliError('T3_COMMAND', 't3 thread start did not return a thread id');
       return { thread: { id, projectId: started?.projectId ?? started?.thread?.projectId ?? null }, runtime: { environmentId: s.environmentId } };
@@ -232,7 +244,6 @@ export async function run(argv, stdin = readStdin) {
         projectIds = new Set(chosen.map(project => project.id));
       }
       const status = flags.status ?? 'active';
-      const lifecycle = t => t.deletedAt ? 'deleted' : t.archivedAt ? 'archived' : t.settledAt ? 'settled' : 'active';
       const rows = [...(shell?.threads ?? []), ...(shell?.archivedThreads ?? [])]
         .filter(t => !t.deletedAt && (!projectIds || projectIds.has(t.projectId)) && (status === 'all' || lifecycle(t) === status))
         .sort((a, b) => String(b.updatedAt ?? '').localeCompare(String(a.updatedAt ?? '')));
