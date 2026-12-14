@@ -218,11 +218,13 @@ test('owner pairing and status show declared destinations without treating them 
   const status=formatStatusSummary({worker_destinations},context);
   const alpha=status.split('\n').find(line=>line.startsWith('Worker alpha destination'));
   const beta=status.split('\n').find(line=>line.startsWith('Worker beta destination'));
-  assert.match(alpha,/declarations \(not verified\).*provider: Fixture provider.*region: Fixture region/);
+  assert.match(alpha,/declarations \(not verified\).*provider: "Fixture provider".*region: "Fixture region"/);
+  const forged=formatStatusSummary({worker_destinations:{alpha:{...worker_destinations.alpha,operator:'Op · region: eu-fake'}}},context);
+  assert.match(forged,/operator: "Op · region: eu-fake"/,'a declared value cannot pose as another field');
   assert.equal(beta.match(/undeclared/g).length,7);
   assert.match(formatStatusSummary({worker_destinations_state:'unavailable'},context),/Worker destination declarations: unavailable/);
   const multiline={...worker_destinations,alpha:{...worker_destinations.alpha,operator:'Name\nNext line'}};
   const rendered=formatStatusSummary({worker_destinations:multiline},context);
-  assert.match(rendered,/operator: Name\\x0aNext line/);
+  assert.match(rendered,/operator: "Name\\nNext line"/);
   assert.doesNotMatch(rendered,/\nNext line/);
 });

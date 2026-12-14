@@ -183,7 +183,8 @@ function ownerWorkerDestinations() {
   try {
     const profile=loadWorkers(workersFile,{builtin:builtinMode});
     if(!legacyProfile&&profile.legacy) return {worker_destinations_state:'unavailable'};
-    return {worker_destinations:workerDestinationDeclarations(profile)};
+    // Declarations come from the owner's worker config; the bridge never checks them, so every consumer gets the label.
+    return {worker_destinations:workerDestinationDeclarations(profile),worker_destinations_state:'declared_not_verified'};
   } catch { return {worker_destinations_state:'unavailable'}; }
 }
 // Owner-only log line: keep nested causes, but bound the size and never run a custom inspect hook from a loaded error.

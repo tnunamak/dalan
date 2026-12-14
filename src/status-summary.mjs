@@ -65,7 +65,7 @@ export function formatStatusSummary(status, { home, url = null, trial = false, n
     ...(workers.length ? workers.map(w => w.text) : ['Workers: none yet'])];
   if(status?.worker_destinations_state==='unavailable') lines.push('Worker destination declarations: unavailable');
   for (const [name, fields] of Object.entries(status?.worker_destinations ?? {}).sort(([a], [b]) => a.localeCompare(b))) {
-    const details=Object.entries(fields).map(([label,value])=>`${terminalSafeLine(label)}: ${terminalSafeLine(Array.isArray(value)?JSON.stringify(value):value)}`);
+    const details=Object.entries(fields).map(([label,value])=>`${terminalSafeLine(label)}: ${terminalSafeLine(value==='undeclared'?value:JSON.stringify(value))}`);
     lines.push(`Worker ${terminalSafeLine(name)} destination declarations (not verified): ${details.join(' · ')}`);
   }
   if(status?.owner_attention) lines.push(ownerAttentionLine(status.owner_attention));
