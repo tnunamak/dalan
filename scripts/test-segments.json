@@ -608,5 +608,6 @@
   "node scripts/t3-deliver-production-path-e2e.mjs",
   "node scripts/requester-allowance-test.mjs",
   "node scripts/ordinary-retention-test.mjs",
-  "node --test scripts/evidence-minimum-test.mjs"
+  "node --test scripts/evidence-minimum-test.mjs",
+  "node --test scripts/w2b-question-controls-test.mjs"
 ]

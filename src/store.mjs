@@ -5230,6 +5230,12 @@ export class Store {
         if(old.purpose!==(question.purpose??'clarification')) throw questionError('KEY_CONFLICT','question identity has a different purpose');
         return {recorded:true,question_id:question.questionId,duplicate:true};
       }
+      if(!this.isProtocolJob(id)&&(question.purpose??'clarification')==='clarification'&&
+        this.db.prepare(`SELECT 1 FROM job_questions q
+          LEFT JOIN continuing_question_declines d USING (request_id,question_id)
+          WHERE q.request_id=? AND q.claim_id=? AND q.epoch=? AND q.purpose='clarification'
+          AND q.answered_at IS NULL AND d.question_id IS NULL LIMIT 1`).get(id,claimId,claim.epoch))
+        throw questionError('QUESTION_OPEN','a clarification is already awaiting an answer');
       this.db.prepare('INSERT INTO job_questions(request_id,question_id,claim_id,epoch,worker,subject,text,asked_at,purpose) VALUES(?,?,?,?,?,?,?,?,?)').run(id,question.questionId,claimId,claim.epoch,worker,subject,question.text,this.stamp(),question.purpose??'clarification');
     }
     const protocol=this.isProtocolJob(id),handoff=claim.acquisition_id?.startsWith(HANDOFF_ACQUISITION_PREFIX)===true;
