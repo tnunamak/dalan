@@ -548,5 +548,22 @@
   "node --test scripts/delegated-result-fields-test.mjs",
   "node --test scripts/delegated-result-transaction-test.mjs",
   "node --test scripts/delegated-result-receipts-test.mjs",
-  "node scripts/smooth-at-cap-test.mjs"
+  "node scripts/smooth-at-cap-test.mjs",
+  "node scripts/offer-refusal-replay-e2e.mjs",
+  "node --test scripts/owner-attention-hardening-test.mjs",
+  "node --test scripts/dispatch-deadline-store-test.mjs",
+  "node --test src/dispatch-deadlines.test.mjs src/owner-attention.test.mjs",
+  "node --test src/lent-run.test.mjs",
+  "node --test src/lent-env.test.mjs",
+  "node --test src/lent-source.test.mjs",
+  "node --test src/lent-tools.test.mjs",
+  "node --test src/lent-attach.test.mjs",
+  "node --test src/lent-claim-activity.test.mjs",
+  "node --test src/worker-run-cap.test.mjs",
+  "node --test scripts/w1-allocation-test.mjs",
+  "node --test scripts/w1-clock-hold-test.mjs",
+  "node --test scripts/w1-debt-retirement-test.mjs",
+  "node --test scripts/w1-disclosure-fence-test.mjs",
+  "node --test scripts/w1-finish-exchange-test.mjs",
+  "node --test scripts/w1-pickup-observation-test.mjs"
 ]

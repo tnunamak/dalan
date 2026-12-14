@@ -41,10 +41,13 @@ export function isFilteredHostRead(assignment) {
     typeof input?.github_repo==='string'&&/^[a-f0-9]{40}$/.test(input.base_sha??'')&&
     (!input.head_sha||input.head_sha===input.base_sha)&&input.input_patch===undefined;
 }
+// A scope that leaves out part of the repository. Every host check runs on the whole checkout, so a narrowed job can run none.
+export function narrowScope(assignment) {
+  const scope=assignment?.scope_paths;
+  return Array.isArray(scope)&&scope.length>0&&!scope.some(p=>p.replace(/^\.\//,'').replace(/\/$/,'')==='.');
+}
 export function hostCheckRefusal(assignment={}, repo=null, checkId=null, expectedSpec=null,excludedPathsAbsent=false) {
-  const scope=assignment.scope_paths;
-  const narrow=Array.isArray(scope)&&scope.length&&!scope.some(p=>p.replace(/^\.\//,'').replace(/\/$/,'')==='.');
-  if(assignment.paged_read_scope===true||narrow||(assignment.filtered_host_read===true&&!isFilteredHostRead(assignment))||(assignment.scope_excluded?.length&&!excludedPathsAbsent)) {
+  if(assignment.paged_read_scope===true||narrowScope(assignment)||(assignment.filtered_host_read===true&&!isFilteredHostRead(assignment))||(assignment.scope_excluded?.length&&!excludedPathsAbsent)) {
     return 'scope_paths_read_isolation_unavailable: this executor exposes the whole checkout; a check needs an owner-approved repository-wide read grant';
   }
   if(readEnv('DALAN_HOST_CHECKS')!=='1') return RESOURCE_LIMITS_UNAVAILABLE;

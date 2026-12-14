@@ -220,16 +220,16 @@ test('supervisor killed mid-check stops detached descendants and collects its un
   assert.equal(good.exit.code, 0, JSON.stringify(good));
 });
 
-test("host process allowance accepts 192 without changing other budget ceilings", () => {
-  const max = { ...HOST_BUDGET_CEILINGS, processes: 192 };
-  assert.equal(HOST_BUDGET_CEILINGS.processes, 192);
+test("host process allowance accepts 1024 without changing other budget ceilings", () => {
+  const max = { ...HOST_BUDGET_CEILINGS, processes: 1024 };
+  assert.equal(HOST_BUDGET_CEILINGS.processes, 1024);
   assert.equal(parseHostBudget({ ...budgets, processes: 129 }).processes, 129);
   assert.deepEqual(parseHostBudget(max), max);
   assert.equal(parseHostBudget({ ...budgets, processes: 16 }).processes, 16);
   assert.throws(() => parseHostBudget({ ...budgets, processes: 15 }), /invalid host_budget\.processes/);
-  assert.throws(() => parseHostBudget({ ...budgets, processes: 193 }), /invalid host_budget\.processes/);
-  const otherCeilings = { cpu_ms: 120000, wall_ms: 180000, memory_bytes: 4 * 1024 ** 3,
-    disk_write_bytes: 512 * 1024 ** 2, output_bytes: 1024 ** 2 };
+  assert.throws(() => parseHostBudget({ ...budgets, processes: 1025 }), /invalid host_budget\.processes/);
+  const otherCeilings = { cpu_ms: 1800000, wall_ms: 1800000, memory_bytes: 16 * 1024 ** 3,
+    disk_write_bytes: 4 * 1024 ** 3, output_bytes: 8 * 1024 ** 2 };
   for (const [name, limit] of Object.entries(otherCeilings)) {
     assert.equal(HOST_BUDGET_CEILINGS[name], limit);
     const excess = name === "memory_bytes" || name === "disk_write_bytes" ? 4096 : 1;
@@ -245,10 +245,10 @@ test('default off and all six finite integer budgets are mandatory', async () =>
     for (const value of [0, -1, Infinity, NaN, 1.5, '1000', Number.MAX_SAFE_INTEGER]) assert.throws(() => parseHostBudget({ ...budgets, [key]: value }), /host_budget/);
   }
   assert.throws(() => parseHostBudget({ ...budgets, extra: 1 }), /host_budget/);
-  // The memory ceiling is 4 GiB: a 2.75 GiB suite fits, anything above the ceiling is refused.
+  // The memory ceiling is 16 GiB: a 2.75 GiB suite fits, anything above the ceiling is refused.
   assert.equal(parseHostBudget({ ...budgets, memory_bytes: 2816 * 1024 * 1024 }).memory_bytes, 2816 * 1024 * 1024);
-  assert.equal(parseHostBudget({ ...budgets, memory_bytes: 4 * 1024 ** 3 }).memory_bytes, 4 * 1024 ** 3);
-  assert.throws(() => parseHostBudget({ ...budgets, memory_bytes: 4 * 1024 ** 3 + 4096 }), /expected 134217728\.\.4294967296/);
+  assert.equal(parseHostBudget({ ...budgets, memory_bytes: 16 * 1024 ** 3 }).memory_bytes, 16 * 1024 ** 3);
+  assert.throws(() => parseHostBudget({ ...budgets, memory_bytes: 16 * 1024 ** 3 + 4096 }), /expected 134217728\.\.17179869184/);
   await assert.rejects(runHostBudget({ dir: home, budgets, enabled: false, phases: [] }), /host_execution_disabled/);
 });
 

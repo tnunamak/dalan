@@ -20,6 +20,7 @@ import { failureTypes } from './failure-type.mjs';
 import { completeRequest } from './requester-defaults.mjs';
 import { adviceFor, requesterErrorFields, lifecycleAdvice, safeRequesterAdvice } from './requester-advice.mjs';
 import { MAX_ANSWER_BYTES } from './answer-journal.mjs';
+import { REQUESTER_CANCEL_REASON_MAX_BYTES } from './protocol-owner-mutations.mjs';
 import { adminRequest } from './admin-http-client.mjs';
 import { adminSocketPath } from './admin-socket.mjs';
 import { defaultPath, ownerReceiptFile } from './paths.mjs';
@@ -84,7 +85,8 @@ export const TOOLS = [
     description: 'Stop a queued job or ask the worker on a claimed job to stop. Use dalan_jobs first if you do not know the request ID. The reply states the job’s state.',
     inputSchema: { type: 'object', additionalProperties: false, required: ['request_id'], properties: {
       request_id: existingRequestId,
-      reason: { type: 'string', description: 'Optional reason for cancelling the job.' } } },
+      reason: { type: 'string', minLength: 1, maxLength: REQUESTER_CANCEL_REASON_MAX_BYTES,
+        description: `Optional free-text cancellation note, stored with the job. Use at most ${REQUESTER_CANCEL_REASON_MAX_BYTES} UTF-8 bytes, or omit it.` } } },
     annotations: { title: 'Cancel a job', readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false } },
   { name: 'dalan_accept', title: 'Accept or reject a job result',
     description: 'Record an accept or reject verdict for a job result as its requester, using the existing CLI checks.',
@@ -338,10 +340,25 @@ const projectAnswer = value => ({ ...value, ...(value.admission ? { admission: p
 const forecastAnswer = value => Object.fromEntries(['verdict', 'reasons', 'admission', 'track_record']
   .filter(key => Object.hasOwn(value, key)).map(key => [key, value[key]]));
 
+function taskInstructionFields(args) {
+  if (args?.task === undefined) return [];
+  return ['brief', 'objective', 'stop_rule'].filter(field => args.assignment?.[field] !== undefined);
+}
+
+function workInstructionRefusal(name,args) {
+  const fields=taskInstructionFields(args).map(field=>'assignment.'+field);
+  if (!fields.length) return null;
+  const other=name==='dalan_work_correct'?'':', or delete '+fields.join(' and ')+' and keep top-level task';
+  return {code:'invalid_work_assignment',
+    error:'Conflicting instruction fields: '+['top-level task',...fields].join(', ')+'. This request was not sent.',
+    fix:'Send instructions in one place: delete top-level task and keep the assignment instructions'+other+'.',
+    request_certainty:'not_sent',selected_worker:null};
+}
+
 function normalizedAssignment(args) {
   if (args.worker?.startsWith('-') || args.worker?.includes('\u0000')) throw fail('worker name must not start with a dash or contain NUL');
   if ((args.repo === undefined) !== (args.base === undefined)) throw fail('repo and base must be supplied together');
-  if (args.task !== undefined && ['brief', 'objective', 'stop_rule'].some(field => args.assignment[field] !== undefined)) throw fail('supply task or assignment brief/objective/stop_rule, not both');
+  if (taskInstructionFields(args).length) throw fail('supply task or assignment brief/objective/stop_rule, not both');
   if (args.repo !== undefined && (!Array.isArray(args.assignment.inputs) || args.assignment.inputs.length)) throw fail('repo and base require empty assignment.inputs');
   const assignment = { ...args.assignment, ...(args.task !== undefined ? { brief: args.task } : {}),
     ...(args.repo !== undefined ? { inputs: [{ github_repo: args.repo, base_sha: args.base, head_sha: args.base }] } : {}) };
@@ -555,6 +572,10 @@ export function createRequesterWorkRoute({call, credential, homeCredential, capt
     const correcting=name==='dalan_work_correct';
     let args=rawArgs, filled=[];
     try {
+      if(name==='dalan_work_offer'||name==='dalan_work_follow'||correcting) {
+        const refusal=workInstructionRefusal(name,rawArgs);
+        if(refusal) return asResult({isError:true,value:refusal});
+      }
       // Selected-local-context implementation already has a stricter pre-I/O
       // validator with stable refusal codes. Keep checking raw shorthand here
       // because normalization would otherwise discard its original shape.
@@ -757,7 +778,19 @@ const tasks = createTaskRoute({
 });
 
 async function invokeTool(tool, rawArgs, call) {
-  try { return await call(validate(tool, rawArgs)); }
+  try {
+    // Active corrections still take instructions only inside assignment. Give a
+    // duplicate top-level task the same refusal without making it a valid input.
+    if(tool.name==='dalan_work_correct'&&typeof rawArgs?.task==='string') {
+      const refusal=workInstructionRefusal(tool.name,rawArgs);
+      if(refusal) {
+        const {task,...correction}=rawArgs;
+        validate(tool,correction);
+        return asResult({isError:true,value:refusal});
+      }
+    }
+    return await call(validate(tool, rawArgs));
+  }
   catch (error) {
     if (error instanceof TaskError) throw error;
     if (error instanceof SafeError) return asResult({ message: error.message });
@@ -776,7 +809,7 @@ const rpcError = (id, code, message, data) => ({ jsonrpc: '2.0', id, error: { co
 const taskMethods = new Set(['tasks/get', 'tasks/update', 'tasks/cancel']);
 
 // One JSON-RPC message in, zero or one frame out.
-export async function handleFrame(message, {requesterWork=localRequesterWork,signal}={}) {
+export async function handleFrame(message, {requesterWork=localRequesterWork,signal,clientProfile}={}) {
   const candidateId = message?.id;
   if (candidateId !== undefined && candidateId !== null && typeof candidateId !== 'string' &&
       (typeof candidateId !== 'number' || !Number.isFinite(candidateId))) return rpcError(null, -32600, 'invalid request');
@@ -800,10 +833,13 @@ export async function handleFrame(message, {requesterWork=localRequesterWork,sig
   }
   const ok = result => ({ jsonrpc: '2.0', id, result: modern
     ? { resultType: 'complete', ...result, _meta: { 'io.modelcontextprotocol/serverInfo': SERVER_INFO } } : result });
-  const hasTasks = modern && isRecord(capabilities.extensions) && Object.hasOwn(capabilities.extensions, TASKS_EXTENSION)
+  const offersTasks = clientProfile?.nativeTasks !== false;
+  const instructions = clientProfile?.instructions ? `${INSTRUCTIONS} ${clientProfile.instructions}` : INSTRUCTIONS;
+  const hasTasks = offersTasks && modern && isRecord(capabilities.extensions) && Object.hasOwn(capabilities.extensions, TASKS_EXTENSION)
     && isRecord(capabilities.extensions[TASKS_EXTENSION]);
-  const missingTasks = () => rpcError(id, -32021, 'Dalan delegation requires the MCP Tasks extension',
-    { requiredCapabilities: TASKS_CAPABILITIES });
+  const missingTasks = () => offersTasks
+    ? rpcError(id, -32021, 'Dalan delegation requires the MCP Tasks extension', { requiredCapabilities: TASKS_CAPABILITIES })
+    : rpcError(id, -32021, 'This requester profile uses ordinary tools. Use dalan_submit and dalan_wait or dalan_result.');
   try {
     if (taskMethods.has(method) && modern) {
       return hasTasks ? ok(await tasks.request(method, params, capabilities)) : missingTasks();
@@ -811,14 +847,14 @@ export async function handleFrame(message, {requesterWork=localRequesterWork,sig
     switch (method) {
       case 'server/discover': {
         try {return {jsonrpc:'2.0',id,result:await sdkDiscovery({identity:SERVER_INFO,
-          capabilities:{tools:{},...TASKS_CAPABILITIES},params,
-          instructions:`${INSTRUCTIONS} Use dalan_delegate to follow a job as an MCP task when the client supports the Tasks extension.`})};}
+          capabilities:{tools:{},...(offersTasks?TASKS_CAPABILITIES:{})},params,
+          instructions:offersTasks ? `${instructions} Use dalan_delegate to follow a job as an MCP task when the client supports the Tasks extension.` : instructions})};}
         catch(error){return rpcError(id,error.code??-32603,error.message,error.data);}
       }
       case 'initialize': return ok({ protocolVersion: PROTOCOL_VERSIONS.includes(params?.protocolVersion) ? params.protocolVersion : PROTOCOL_VERSIONS[0],
-        capabilities: { tools: {} }, serverInfo: SERVER_INFO, instructions: INSTRUCTIONS });
+        capabilities: { tools: {} }, serverInfo: SERVER_INFO, instructions });
       case 'ping': return ok({});
-      case 'tools/list': return ok(modern ? {tools:[...TOOLS,...workTools,delegateTool],ttlMs:0,cacheScope:'private'} : {tools:[...TOOLS,...workTools]});
+      case 'tools/list': return ok(modern ? {tools:[...TOOLS,...workTools,...(offersTasks?[delegateTool]:[])],ttlMs:0,cacheScope:'private'} : {tools:[...TOOLS,...workTools]});
       case 'tools/call': {
         if (typeof params?.name !== 'string') return rpcError(id, -32602, 'tools/call requires a tool name');
         if (params.name === delegateTool.name) {
@@ -874,7 +910,7 @@ async function* inputFrames(input, limit) {
   if (used || discard) yield read();
 }
 
-export async function main({ input = process.stdin, output = process.stdout, maxFrameBytes = MAX_INPUT_FRAME_BYTES, requesterWork = localRequesterWork } = {}) {
+export async function main({ input = process.stdin, output = process.stdout, maxFrameBytes = MAX_INPUT_FRAME_BYTES, requesterWork = localRequesterWork, clientProfile } = {}) {
   if (!Number.isSafeInteger(maxFrameBytes) || maxFrameBytes <= 0 || maxFrameBytes > MAX_INPUT_FRAME_BYTES) {
     throw new RangeError('invalid stdio frame limit');
   }
@@ -901,7 +937,7 @@ export async function main({ input = process.stdin, output = process.stdout, max
       if(ownerWaits.has(message.id)){void send(rpcError(message.id,-32600,'Duplicate active request ID')).catch(()=>{});return;}
       controller=new AbortController();ownerWaits.set(message.id,controller);
     }
-    const work=handleFrame(message,{requesterWork,signal:controller?.signal}).then(frame=>frame&&!controller?.signal.aborted?send(frame):undefined,error=>{
+    const work=handleFrame(message,{requesterWork,signal:controller?.signal,clientProfile}).then(frame=>frame&&!controller?.signal.aborted?send(frame):undefined,error=>{
       process.stderr.write(`dalan mcp: ${safeDiagnostic(error.stack??error,4000)}\n`);
       return send(rpcError(message?.id??null,-32603,'internal error'));
     }).finally(()=>{inflight.delete(work);if(controller)ownerWaits.delete(message.id);});

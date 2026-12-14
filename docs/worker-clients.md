@@ -27,6 +27,15 @@ Install your client and sign in to it first: [Claude Code](https://code.claude.c
 
 The MCP URL contains a secret path, so give it only to the client that you connect.
 
+### Hosted clients with a fixed run limit
+
+If a hosted client stops each run after a fixed time, set its worker key and duration in milliseconds in `limits.json`, for example `"worker_run_cap_ms": {"hosted-worker": 600000}`. The bridge starts the clock when it first observes the acquisition; that is not the provider's session start or timeout receipt. Use one acquisition ID per run. A native batch shares one clock, and a job handed over in a finish reply inherits the same deadline. When no acquisition ID is supplied, a fresh standalone claim starts its own clock.
+
+An unfinished claim loses authority at the deadline and returns to the queue on the next sweep, with its progress preserved. Existing checks for unsettled delivery or unverified host effects still apply. A lent command can continue under its own limits: reclaim the assignment in a new run and use `run_follow` rather than launching it again. Leave the setting absent for workers without a fixed cap. Set it before the next acquisition; it does not guess deadlines for work already claimed.
+
+Muse's hosted run cap is 600 seconds. On December 12 at 22:38 and 23:12 UTC, the coordinator hit that cap without recording the end, leaving lanes held for roughly another nine minutes until the silence sweep. This timer does not depend on a final call from the coordinator.
+
+
 ## Native CLI worker: Claude Code
 
 **From `dalan try`.** The bridge, the worker `local` and the callback pattern already exist. Register the server, then sign in:

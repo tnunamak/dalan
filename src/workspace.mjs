@@ -163,18 +163,19 @@ export function comparePinnedDependencyInput(dir,baseSha,file,{optional=false}={
     if(!stat.isFile()||((stat.mode&0o100)!==0)!==(pinned[1]==='100755')) return 'changed';
     const current=fs.readFileSync(fd);
     const base=git(['-C',dir,'cat-file','blob',pinned[2]],{encoding:'buffer'});
-    if(current.equals(base)) return 'unchanged';
-    if(!TEXT_DEPENDENCY_NAMES.has(path.basename(name))) return 'changed';
+    const identical=current.equals(base);
+    if(!TEXT_DEPENDENCY_NAMES.has(path.basename(name))) return identical?'unchanged':'changed';
     const pinnedAttrs=dependencyAttributes(dir,name,baseSha), currentAttrs=dependencyAttributes(dir,name);
     if(!pinnedAttrs||!currentAttrs) return 'unverified';
+    if(DEPENDENCY_ATTRIBUTES.some(key=>pinnedAttrs[key]!==currentAttrs[key])) return 'changed';
+    if(identical) return 'unchanged';
     // An external filter, recoding or ident expansion cannot be verified here by a bounded byte comparison.
-    for(const attrs of [pinnedAttrs,currentAttrs]) {
-      if(['filter','working-tree-encoding','ident'].some(key=>!['unspecified','unset'].includes(attrs[key]))) return 'unverified';
-    }
+    if(['filter','working-tree-encoding','ident'].some(key=>!['unspecified','unset'].includes(pinnedAttrs[key]))) return 'unverified';
     const {text,eol}=pinnedAttrs;
-    if(text!==currentAttrs.text||eol!==currentAttrs.eol) return 'changed';
     const explicitText=text==='set'||text==='unspecified'&&['crlf','lf'].includes(eol);
-    if(explicitText&&gitCrlfToLf(current).equals(base)) return 'unchanged';
+    // With text=auto, permit CRLF normalization only for clearly textual data; Git leaves binary inputs alone.
+    const autoCrlfText=text==='auto'&&eol==='crlf'&&!/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]|\r(?!\n)/.test(current.toString('latin1'));
+    if((explicitText||autoCrlfText)&&gitCrlfToLf(current).equals(base)) return 'unchanged';
     return 'changed';
   } catch(error) {
     return missingDependencyEntry(error)?'changed':'unverified';
@@ -1564,9 +1565,13 @@ export class Workspace {
         throw error;
       }
       assertCurrentAuthority();
-      const hosted=await this.runConfined(requestId,dir,spec.argv,{...spec,host_budget:jobBudget,maskPaths:masked.paths,sourceExemptions:masked.sourceExemptions},{checkRunId,repo:input.github_repo,checkId,expectedSpec:template,cancelled:()=>{
-        try { assertCurrentAuthority(); return false; } catch { return true; }
-      }});
+      const hosted=await this.runConfined(requestId,dir,spec.argv,{...spec,host_budget:jobBudget,maskPaths:masked.paths,sourceExemptions:masked.sourceExemptions},{checkRunId,repo:input.github_repo,checkId,expectedSpec:template,
+        onStarted:phase=>{
+          if(phase==='check') try { this.store.recordCheckLaunchForDeadline(requestId,claimId,worker); }
+          catch { /* A diagnostics update cannot stop an otherwise allowed check. */ }
+        },cancelled:()=>{
+          try { assertCurrentAuthority(); return false; } catch { return true; }
+        }});
       hostInvoked=!hosted.notStarted;
       if(finishFacts) {
         finishFacts.host_invoked=hostInvoked;
@@ -1845,11 +1850,15 @@ export class Workspace {
       const code='dependencies_changed_by_job';
       throw Object.assign(new Error(`${code}: ${file} differs from the base commit; checks use dependencies prepared from the base commit's manifests and lock only`),{code});
     };
-    const unchangedFromBase=(files,options)=>files.every(file=>{
-      const comparison=comparePinnedDependencyInput(dir,baseSha,file,options);
-      if(comparison==='changed') changedByJob(file);
-      return comparison==='unchanged';
-    });
+    const unchangedFromBase=(files,options)=>{
+      let unchanged=true;
+      for(const file of files) {
+        const comparison=comparePinnedDependencyInput(dir,baseSha,file,options);
+        if(comparison==='changed') changedByJob(file);
+        if(comparison!=='unchanged') unchanged=false;
+      }
+      return unchanged;
+    };
     let reused=false, prepared=false;
     const retention=bridgePreparedRetentionOptions();
     const mayEvict=()=>{
@@ -1876,18 +1885,24 @@ export class Workspace {
       try {afterBridgePreparation(entry,repo,{...retention,mayEvict});}
       catch { /* a failed best-effort sweep must not fail a prepared check */ }
     };
+    // Attribute edits before a resolver can treat missing or invalid inputs as unsupported. An input absent
+    // from both the base and workspace isn't an edit. Keep the required-file verification before a cold install.
+    const npmInputs=['package.json','package-lock.json'];
+    const goInputs=['go.mod'];
+    unchangedFromBase(npmInputs,{optional:true});
+    unchangedFromBase(goInputs,{optional:true});
     // Workspace manifests and local tarballs are inputs of the prepared tree too: each must equal the pinned base.
     const localFiles=()=>{try{return localInputFiles(fs.readFileSync(path.join(dir,'package-lock.json')));}catch{return [];}};
-    if(unprepared(resolvePreparedNodeModules)&&unchangedFromBase(['package.json','package-lock.json'])&&unchangedFromBase(localFiles())) await prepare(prepareNodeModulesInChild);
+    if(unprepared(resolvePreparedNodeModules)&&unchangedFromBase(npmInputs)&&unchangedFromBase(localFiles())) await prepare(prepareNodeModulesInChild);
     // A pnpm repository: pnpm-lock.yaml, the root and importer manifests must equal the pinned base; pnpm-workspace.yaml may be absent from the base, and then must be absent here.
     const pnpmInputs=()=>{try{return pnpmInputFiles(fs.readFileSync(path.join(dir,'pnpm-lock.yaml')));}catch{return null;}};
     const pnpmFiles=pnpmInputs();
     if(pnpmFiles&&unprepared(resolvePreparedPnpm)&&unchangedFromBase(pnpmFiles)&&unchangedFromBase(['pnpm-workspace.yaml'],{optional:true})) await prepare(preparePnpmInChild);
     // go.sum is optional, but absence must agree in the base tree, index, and worktree.
-    if(unprepared(resolvePreparedGoModules)&&unchangedFromBase(['go.mod'])&&unchangedFromBase(['go.sum'],{optional:true})) await prepare(prepareGoModulesInChild);
+    if(unprepared(resolvePreparedGoModules)&&unchangedFromBase(goInputs)&&unchangedFromBase(['go.sum'],{optional:true})) await prepare(prepareGoModulesInChild);
     return prepared?'prepared':reused?'reused':'none';
   }
-  async runConfined(requestId,dir,command,spec,{cancelled,checkRunId,repo=null,checkId=null,expectedSpec=null,executionInputSha256=null}={}) {
+  async runConfined(requestId,dir,command,spec,{cancelled,checkRunId,repo=null,checkId=null,expectedSpec=null,executionInputSha256=null,onStarted}={}) {
     // Policy is rechecked at the only launch boundary; repository metadata
     // cannot opt the operator in or bypass the whole-repository read grant.
     const refusal=hostCheckRefusal(this.store.get(requestId).assignment,repo,checkId,expectedSpec,excludedPathsAbsent(dir,this.store.get(requestId).assignment));
@@ -1914,7 +1929,7 @@ export class Workspace {
         throw new Error('first_party_build_authority_changed');
     }
     return runHostBudget({dir,budgets,...(executionInputSha256?{executionInputSha256}:{}),...(checkRunId?{checkRunId,receiptDir:path.join(root,'host-receipts')}:{}),firstPartyBuild:spec.first_party_build,maskPaths:spec.maskPaths,sourceExemptions:spec.sourceExemptions,
-      phases:[...(spec.install_argv?[{name:'install',argv:spec.install_argv}]:[]),{name:'check',argv:command}],
+      onStarted,phases:[...(spec.install_argv?[{name:'install',argv:spec.install_argv}]:[]),{name:'check',argv:command}],
       cancelled:cancelled??(()=>this.store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(requestId)?.status!=='claimed')});
   }
 

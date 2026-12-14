@@ -41,10 +41,10 @@ test('Linux catalog fixtures do not inherit a long temporary directory',()=>{
 // This is an explicit opt-in upgrade: no claim is made that an unchanged install keeps T3 enabled.
 test('explicit T3 opt-in allows only announced schema changes; default refuses reverse control',{timeout:45000},async()=>{
  const scratch=fs.mkdtempSync(catalogFixturePrefix()),running=new Set(),notices=[];
- const ntfy=http.createServer(async(req,res)=>{let body='';for await(const chunk of req)body+=chunk;notices.push(body);res.end('ok');});
+ const ntfy=http.createServer(async(req,res)=>{for await(const chunk of req);notices.push('unexpected ntfy');res.end('ok');});
  await new Promise(resolve=>ntfy.listen(0,'127.0.0.1',resolve));
  const t3Stub=path.join(scratch,'t3code');
- fs.writeFileSync(t3Stub,'#!/usr/bin/env node\nrequire("fs").writeFileSync(require("path").join(process.env.HOME,"t3-called"),"called");process.exit(99);\n',{mode:0o755});
+ fs.writeFileSync(t3Stub,'#!/usr/bin/env node\nconst fs=require("fs"), path=require("path");const a=process.argv.slice(2);if(a[a.indexOf("--thread")+1]==="thread_owner_fixture"&&a[a.indexOf("--if-busy")+1]==="queue"){let t="";process.stdin.on("data",b=>t+=b);process.stdin.on("end",()=>{fs.appendFileSync(path.join(process.env.HOME,"owner-notices"),JSON.stringify(t)+"\\n");console.log(JSON.stringify({ok:true,data:{written:true}}));});}else{fs.writeFileSync(path.join(process.env.HOME,"t3-called"),"called");process.exit(99);}\n',{mode:0o755});
  const notice=(server,name,text)=>server.rpc('tools/call',{name,arguments:{text},_meta:{'dot-bridge/idempotencyKey':'upgrade-notice'}});
  async function start(codeRoot,home,profile,enable,extra={}) {
   if(process.platform==='linux')assert.ok(Buffer.byteLength(path.join(home,'.local/share/dot-bridge/admin.sock'))<=SOCKET_PATH_LIMIT,
@@ -65,6 +65,7 @@ test('explicit T3 opt-in allows only announced schema changes; default refuses r
   for(const profile of ['stable','questions-v1','protocol-v0','legacy-v46']) {
    const home=path.join(scratch,profile);fs.mkdirSync(path.join(home,'.config/dot-bridge'),{recursive:true,mode:0o700});
    fs.writeFileSync(path.join(home,'.config/dot-bridge/alerts.env'),`NTFY_URL=http://127.0.0.1:${ntfy.address().port}/alerts\n`,{mode:0o600});
+   fs.writeFileSync(path.join(home,'.config/dot-bridge/limits.json'),JSON.stringify({owner_thread_id:'thread_owner_fixture'}),{mode:0o600});
    let beforeTools=profile==='stable'?parentTools:null;
    let before=profile==='stable'?frozen:profile==='legacy-v46'?schemas(legacy):null;
    if(process.env.DALAN_TEST_UPGRADE_FROM) {
@@ -86,7 +87,7 @@ test('explicit T3 opt-in allows only announced schema changes; default refuses r
    if(beforeTools)assert.deepEqual(actualTools.filter(tool=>!['release','notify_owner','list_tools','call_tool_read','call_tool_write'].includes(tool.name)).map(v1Surface),beforeTools,profile+' changed an existing tool field despite explicit T3 opt-in');
    if(profile==='stable') {
     const replay=await notice(enabled,'notify_owner','changed text after upgrade');
-    assert.equal(replay.isError,false);assert.deepEqual(JSON.parse(replay.content[0].text),{notified:true});assert.equal(notices.length,1,'alias sent a duplicate after restart');
+    assert.equal(replay.isError,false);assert.deepEqual(JSON.parse(replay.content[0].text),{notified:true});assert.equal(fs.readFileSync(path.join(home,'owner-notices'),'utf8').trim().split('\n').length,1,'duplicate owner notice after restart');assert.equal(notices.length,0,'owner notice fell back to ntfy');
     const db=new DatabaseSync(path.join(home,'.local/share/dot-bridge/bridge.db'),{readOnly:true});
     try {for(const name of ['notify_owner'])assert(db.prepare("SELECT 1 FROM t3_audit WHERE tool=? AND result_status='success'").get(name),name+' missing audit');}finally{db.close();}
    }

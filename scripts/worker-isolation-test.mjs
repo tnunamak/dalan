@@ -769,7 +769,7 @@ async function startServer(name, workers, { allowed = 'owner', rawWorkers = null
   if (!reuse) {
   fs.mkdirSync(path.join(home, 'bin'), { recursive: true }); fs.mkdirSync(config, { recursive: true });
   fs.writeFileSync(path.join(config, 'oauth.env'), `OAUTH_ISSUER=${issuer}\nOAUTH_AUDIENCE=${audience}\nOAUTH_JWKS_URI=${issuer.replace('/realm', '/jwks')}\nOAUTH_ALLOWED_SUBJECTS=${allowed}\n`, { mode: 0o600 });
-  fs.writeFileSync(path.join(config, 'limits.json'), JSON.stringify({ max_claimed_outer_assignments: 3 }), { mode: 0o600 }); // room for queue hints to name a next job
+  fs.writeFileSync(path.join(config, 'limits.json'), JSON.stringify({ max_claimed_outer_assignments: 3, owner_thread_id: "thread_owner_fixture" }), { mode: 0o600 }); // room for queue hints to name a next job
   fs.writeFileSync(path.join(config, 'alerts.env'), `NTFY_URL=http://127.0.0.1:${ntfy.address().port}/alert\n`, { mode: 0o600 });
   // An install that predates workers.json already has a database; a bare home does not (and must name its worker).
   if (!workers && !rawWorkers && !envOverrides.NO_EXISTING_DB) { fs.mkdirSync(path.join(home, '.local/share/dot-bridge'), { recursive: true }); { const fixture = new DatabaseSync(path.join(home, '.local/share/dot-bridge/bridge.db')); fixture.exec('PRAGMA user_version=1'); fixture.close(); } }
@@ -1650,13 +1650,13 @@ await check('migration identity is durable from a synthesized schema 34; abandon
   }
   const file=path.join(root,'identity-synthesized.db'),old=new Store(file);preWorkerFixture(old);
   assert.equal(old.db.prepare('PRAGMA user_version').get().user_version,34);old.db.close();
-  const next=new Store(file);assert.equal(next.db.prepare('PRAGMA user_version').get().user_version,81);
+  const next=new Store(file);assert.equal(next.db.prepare('PRAGMA user_version').get().user_version,82);
   assert.equal(next.db.prepare('SELECT identity FROM schema_migrations').get().identity,'s1v2-worker-facts-20261022');next.db.close();
 });
 
 await historicalCheck('migration identity is durable from the pre-public base release',[BASE_COMMIT],async()=>{
   const Old=await baseStore(),file=path.join(root,'identity.db');new Old(file).db.close();
-  const next=new Store(file);assert.equal(next.db.prepare('PRAGMA user_version').get().user_version,81);
+  const next=new Store(file);assert.equal(next.db.prepare('PRAGMA user_version').get().user_version,82);
   assert.equal(next.db.prepare('SELECT identity FROM schema_migrations').get().identity,'s1v2-worker-facts-20261022');next.db.close();
 });
 
@@ -1664,7 +1664,7 @@ await check('an identified review-build version 35 DB drops the obsolete subscri
   const file=path.join(root,'review-v35.db'),old=new Store(file);
   old.db.exec("ALTER TABLE subscriptions ADD COLUMN lane_key TEXT NOT NULL DEFAULT 'old-lane'; CREATE TRIGGER subscriptions_lane_key_immutable BEFORE UPDATE OF lane_key ON subscriptions BEGIN SELECT RAISE(ABORT,'immutable'); END;");old.db.close();
   const next=new Store(file);
-  assert.equal(next.db.prepare('PRAGMA user_version').get().user_version,81);
+  assert.equal(next.db.prepare('PRAGMA user_version').get().user_version,82);
   assert.equal(next.db.prepare("SELECT 1 FROM pragma_table_info('subscriptions') WHERE name='lane_key'").get(),undefined);next.db.close();
 });
 
@@ -1682,7 +1682,7 @@ await historicalCheck('migration marks unsupported base subjects unknown and den
   assert.equal(next.rollingUsage().claims_last_hour,0);assert.equal(next.rollingUsage().tool_calls_last_hour,0);next.db.close();
 });
 
-await historicalCheck('v0.2.0 live claim survives upgrade to schema 81',['v0.2.0'], async () => {
+await historicalCheck('v0.2.0 live claim survives upgrade to schema 82',['v0.2.0'], async () => {
   const OldStore = await baseStore('v0.2.0');
   const file = path.join(root, 'upgrade-020-live-claim.db');
   const now = Date.parse('2026-11-01T00:00:00Z');
@@ -1713,7 +1713,7 @@ await historicalCheck('v0.2.0 live claim survives upgrade to schema 81',['v0.2.0
     old.db.close(); old = null;
 
     current = new Store(file, options);
-    assert.equal(current.db.prepare('PRAGMA user_version').get().user_version,81);
+    assert.equal(current.db.prepare('PRAGMA user_version').get().user_version,82);
     const migrated = current.get(inFlight);
     assert.equal(migrated.status, 'claimed');
     assert.equal(migrated.claim.state, 'active');

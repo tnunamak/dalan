@@ -1,5 +1,13 @@
 # Dalan operations
 
+## Wake delivery and job pickup
+
+An accepted wake means the receiver took the event, not that the worker took a job. Dalan starts a pickup clock for each live, eligible job when a wake is accepted, and the worker's capacity shows a free lane. A worker with unknown capacity gets no pickup clock. Polling does not stop that clock; claiming that job does. Later wakes and restarts do not reset it. A queued job waiting for a fresh accepted wake is shown separately as eligible, not woken.
+
+Each workspace claim gets its own start clock. Reading or listing nonempty workspace content, applying a patch, or launching a check counts as a start. A progress note does not. Jobs that have no observable workspace keep their leases and are shown separately. The pickup clock pauses only while all of the worker's lanes hold started work. `dispatch_bound_ms` and `start_bound_ms` both default to 1,200,000 ms and accept 60,000 through 86,400,000.
+
+`dalan status --json` shows pickup and start evidence for each worker. Set `owner_thread_id` in `limits.json` to the approved T3 owner thread. Dalan queues attention and worker `notify_owner` messages to that thread only. A log or an unconfirmed send does not count as delivery. If the destination is missing or cannot receive a message, `dalan status` and `dalan doctor` show it as unresolved; workers can still claim jobs. ntfy remains available for separately configured pages; it is not a fallback for attention alerts.
+
 Use this reference to operate an existing bridge. For installation, start with the [README](../README.md).
 
 - [Recover a stalled job or delivery](#recovery-and-operation)
@@ -17,7 +25,11 @@ Fresh homes use Dalan directories; existing installations retain their populated
 `dalan recent-jobs` lists this home's recent jobs with their request IDs.
 Run `dalan recent-jobs --filter notes --limit 10` or call the local `dalan_jobs` tool. It lists jobs whose private receipts are available to the same bridge home, not general bridge history. It returns request IDs, state, worker, creation time and a redacted one-line preview. Use the exact request ID separately with `dalan get` or, if authorized to stop that job, `dalan cancel`.
 
+<<<<<<< HEAD
 `dalan claims` lists active worker claims.
+=======
+`dalan audit` shows the audit trail.
+>>>>>>> origin/main
 
 ## Stable read interface
 
@@ -35,6 +47,8 @@ Both responses carry `schema_version: 1`, an array (`jobs` or `events`), and `ne
 Jobs support exact `--worker` (the assigned target), `--status`, `--kind` (task kind), and `--source` filters. Filters combine with AND. Status is `queued`, `claimed`, `finished`, or `cancelled`. Source is `agent`, `drainer`, `fix-loop`, or `unknown`. Kind is `build`, `review`, `fix-loop`, or a task kind already recorded in this home's store. Historical fix-loop metadata spellings are normalized as in other Dalan metadata output. Events support exact `--worker` and `--type` filters; the allowed types are listed under **Lifecycle events** below. Both commands accept any worker name (a name with no matches returns an empty page). Invalid enum filters print the allowed values, and a cursor for another schema version names both versions. Unknown options, missing values, invalid filters, times, limits or cursors fail with exit 1 and a JSON error on stderr carrying `schema_version: 1`; stdout remains empty. These verbs print JSON even without `--json`.
 
 ### Admission accuracy
+
+Use `dalan forecast` to preview a job's admission without queuing it.
 
 Run `dalan admission-accuracy --json [--worker W] [--since T]` on the bridge host. It reads retained data without changing jobs or retrieving results. The default is seven days by assignment creation; use `--since all` for the retained history. The response gives one cohort size and one outcome per admission, not per claim or retry.
 
@@ -75,6 +89,8 @@ Consumers must check `schema_version` and ignore added fields. Incompatible fiel
 No columns read by these four callers remain uncovered. Aggregation and result-ID selection remain caller-side operations over all pages. Migrating those callers is separate work; these commands do not change fleet tools.
 
 ## Versions and upgrades
+
+**Rollback from schema 82.** Restore a backup taken before the upgrade before starting an older binary. Do not open or relabel the schema-82 database with the older version.
 
 **Versions (0.6.0).** Package releases and SQLite schema numbers are
 separate: this package is 0.6.0 and `Store` supports schema 66. The recorded
@@ -301,6 +317,12 @@ worker-wide grant. Older versions cannot use the assignment grant.
 The download is a JSON bundle. Its `pin` is the anchor commit. Each file includes its path, length, SHA-256 and base64-encoded bytes. After decoding the chunks, verify the bundle SHA-256 and then each file hash. The requester can see the matching manifests in `dalan get ID --json`, under `scoped_input_manifests`. Each receipt names the worker and claim epoch. `all_chunks_served` records whether the bridge authorized and prepared every chunk for its reply. The worker verifies receipt by hashing the assembled bytes. The requester receipt contains file metadata without file contents.
 
 Scoped-file grants authorize reads only. The owner's standing policy in `materialize.json` and the relationship's current publication grant must both cover a result before Dalan can publish it. Use `dalan relationships publish RELATIONSHIP_ID --revoke` to withdraw publication permission separately from the scoped-file grant.
+
+## Lent execution: tools that run on this computer
+
+A job's sender can attach command tools: `dalan submit --worker NAME --tool FILE --brief ...` (repeat `--tool` for more; the owner key is required, and the job must name its worker). The file has the shape in [owner-lent-execution](design/owner-lent-execution.md) section 6. The worker calls the tool with `call_tool_write`; each call starts a run, a durable record plus its own `dalan-run-ID` systemd user unit, that survives a bridge restart and ends by itself at its wall limit. The worker follows it with `run_follow` (output by byte offset, waits of at most 12 s) and reads `out/` with `run_files`; `run_cancel` stops it. Runs live in `runs/` under the bridge data directory. A run belongs to its worker and job, not to one claim, and the job result lists it under `runs`.
+
+The owner defines what a tool may name in `lent-exec.json` next to `checks.json` (`DALAN_LENT_EXEC_FILE` overrides the path): `resources` (names that serialize runs, first in first out) and `environments` (`variables`, `env_files` of secrets at mode 0600, `path`, and `limits` of `wall_ms`, `memory_bytes`, `tasks`, `cpu_weight`, `nice`). `default` always exists: 4 hours, 8 GiB, 2048 tasks, nice 10. Secret values from `env_files` are masked in everything a worker reads. Limits: 3 active runs per worker, 6 per bridge, 8 queued. Finished runs keep their log and files 3 days and their manifest and row 30 days. Owner commands: `dalan run list|get|tail|files|cancel|purge`. A tool refused at submit names why: `attach_requires_owner`, `environment_unknown`, `resource_unknown`, `systemd_unavailable`, `tool_name_in_use`, `invalid_tool`.
 
 ## Upgrade and rollback
 
@@ -604,12 +626,12 @@ Owner-side integrator verification also requires `DALAN_HOST_CHECKS=1`. Each evi
 
 | Field | Allowed range | Enforcement |
 | --- | --- | --- |
-| `cpu_ms` | 50–120,000 ms | Whole-service `cpu.stat` usage, including short-lived children and execution preparation. Git fetching and other host work outside the service are not budgeted. An external supervisor and namespace supervisor sample every 10 ms and stop the job on exhaustion. `CPUQuota=100%` limits aggregate CPU rate. |
-| `wall_ms` | 100–180,000 ms | systemd `RuntimeMaxSec`, independent of the bridge and check supervisor. Cleanup sends SIGKILL without a graceful execution extension. |
-| `memory_bytes` | 128 MiB–4 GiB, multiples of 4096 | Kernel `MemoryMax`, including supervisor processes and tmpfs pages; `MemorySwapMax=0` and whole-group kernel OOM kills. After a kernel OOM kill, the same workload (directory, phases and budgets) on the same unit fails fast with reason `oom` for 60 s (`HOST_CHECK_OOM_RETRY_DELAY_MS` in `src/host-budget.mjs`); other workloads still start. |
-| `processes` | 16–192 tasks | Kernel `TasksMax` / `pids.max`, including threads and trusted supervision. A failed fork increments `pids.events` and fails the check. |
-| `disk_write_bytes` | 1–512 MiB, multiples of 4096 | One size-limited tmpfs holds the candidate copy, writable cache, HOME and temporary files. Prepared dependencies are mounted read-only and do not consume this writable-storage allowance. Root and proc are read-only; only fixed null/random devices are exposed, and shared-memory files use the bounded tmpfs. No PTY allocator is exposed. There are no writable host binds or shared writable caches. |
-| `output_bytes` | 1 KiB–1 MiB | Combined stdout/stderr across both phases. The supervisor retains only the allowance and kills the namespace when another byte arrives. The bridge separately caps the receipt transport. |
+| `cpu_ms` | 50–1,800,000 ms | Whole-service `cpu.stat` usage, including short-lived children and execution preparation. Git fetching and other host work outside the service are not budgeted. An external supervisor and namespace supervisor sample every 10 ms and stop the job on exhaustion. `CPUQuota=100%` limits aggregate CPU rate. |
+| `wall_ms` | 100–1,800,000 ms | systemd `RuntimeMaxSec`, independent of the bridge and check supervisor. Cleanup sends SIGKILL without a graceful execution extension. |
+| `memory_bytes` | 128 MiB–16 GiB, multiples of 4096 | Kernel `MemoryMax`, including supervisor processes and tmpfs pages; `MemorySwapMax=0` and whole-group kernel OOM kills. After a kernel OOM kill, the same workload (directory, phases and budgets) on the same unit fails fast with reason `oom` for 60 s (`HOST_CHECK_OOM_RETRY_DELAY_MS` in `src/host-budget.mjs`); other workloads still start. |
+| `processes` | 16–1024 tasks | Kernel `TasksMax` / `pids.max`, including threads and trusted supervision. A failed fork increments `pids.events` and fails the check. |
+| `disk_write_bytes` | 1–4096 MiB, multiples of 4096 | One size-limited tmpfs holds the candidate copy, writable cache, HOME and temporary files. Prepared dependencies are mounted read-only and do not consume this writable-storage allowance. Root and proc are read-only; only fixed null/random devices are exposed, and shared-memory files use the bounded tmpfs. No PTY allocator is exposed. There are no writable host binds or shared writable caches. |
+| `output_bytes` | 1 KiB–8 MiB | Combined stdout/stderr across both phases. The supervisor retains only the allowance and kills the namespace when another byte arrives. The bridge separately caps the receipt transport. |
 
 Production uses the fixed `dot-bridge-host-check.service` unit as one active envelope per Unix user, shared by every bridge process. If systemd refuses to start a check because that unit is already loaded, Dalan retries admission for up to two minutes before marking the check failed with `host budget admission failed` (exit 125), without running install or check or using their wall-time budget. The test runner sets `DALAN_HOST_CHECK_UNIT_SUFFIX` once per suite to select `dot-bridge-host-check-<suffix>.service`; segments share that reservation, while separate suites use different names. This variable is for test isolation and must remain unset in production. A process that is not started with `NODE_ENV=production` and has no suffix (a bare test or script run) uses a unit of its own, `dot-bridge-host-check-proc-<pid>-<uuid>.service`, so it cannot occupy the live unit. systemd applies the kernel limits and `Nice=10` before the source producer starts. The service verifies them before transferring any repository bytes. It owns the whole process tree with `KillMode=control-group`; a main-supervisor crash kills descendants. Closing the bridge control pipe stops the service, with the independent wall deadline as fallback. The exact unit is returned by the runner and recorded in the start receipt’s control-group path. To stop a stuck check manually, inspect that receipt and stop only that unit with `systemctl --user stop UNIT`; do not stop units by a shared name or wildcard. Stop re-verification also uses that recorded unit, for both the production name and suffixed test names. No application reservation files or expiry timestamps are needed. The unit is collected after cleanup. The stop receipt includes its invocation ID and checks that only the stop recorder remains in the cgroup; a missing receipt or surviving process never becomes a verified stop.
 

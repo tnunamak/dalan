@@ -34,12 +34,25 @@ function workerLine(name, w, { now, oldestMs }) {
     push?.queued_without_verified_subscription?
       `${push.eligible_queued} eligible with no verified push${reason?` (${reason})`:''}`:null;
   const parts = [connection, `${queued} queued${queued && oldestMs != null ? ` (oldest ${age(oldestMs)})` : ''}`,
-    ...(claimed ? [`${claimed} in progress`] : []), ...others, `${finished} finished`,...(alert?[alert]:[])];
+    ...(claimed ? [`${claimed} in progress`] : []), ...others, `${finished} finished`,...(alert?[alert]:[]),
+    ...(w.pickup&&w.start?[`pickup: ${w.pickup.open} open, ${w.pickup.lapsed} lapsed, ${w.pickup.eligible_not_woken} eligible not woken`,
+      `start: ${w.start.open} open, ${w.start.lapsed} lapsed, ${w.start.not_observable} not observable`]:[])];
   return { text: `Worker ${name}: ${parts.join(' · ')}`, queued, total: (w.counts ?? []).reduce((n, c) => n + c.count, 0) };
 }
 
 // status: the /status document. home: the bridge home. url: the bridge's public origin, or null. trial: a `dalan try` home.
 // cli: how to name this CLI in the commands it prints (`dalan`, `npx @tnunamak/dalan` or node and a path).
+// Owner alerts in plain words. Without a configured route the line names no transport, so a bridge without one stays neutral.
+// Reasons specific to the owner thread's transport are shown as their code; they only occur once a thread is configured.
+const attentionReasons={no_owner_thread:'no alert route configured, alerts are only logged',
+  not_accepted:'the last alert was refused',send_unconfirmed:'the last alert may not have arrived',
+  local_alert_state_unavailable:'the alert record could not be read'};
+export function ownerAttentionLine(attention) {
+  if(!attention) return null;
+  const route=attention.channel==='none'?'none':attention.channel==='unknown'?'unknown':'owner thread';
+  const state=attention.state==='unresolved'?`unresolved: ${attentionReasons[attention.reason]??attention.reason??'unknown'}`:attention.state;
+  return `Owner alerts: ${route} (${state})`;
+}
 export function formatStatusSummary(status, { home, url = null, trial = false, now = Date.now(), cli = 'dalan', envHome = null } = {}) {
   const byWorker = Object.entries(status?.by_worker ?? {}).sort(([a], [b]) => a.localeCompare(b));
   // The bridge reports the oldest queued age for all workers together, so it is shown only when one worker has queued work.
@@ -49,6 +62,7 @@ export function formatStatusSummary(status, { home, url = null, trial = false, n
   const paused = status?.paused === true;
   const lines = [`Bridge: ${paused ? 'running, paused' : 'running'}${url ? ` on ${url}` : ''} (${trial ? 'trial home' : 'home'} ${home})${paused && status.pause_reason ? `. Pause reason: ${status.pause_reason}` : ''}`,
     ...(workers.length ? workers.map(w => w.text) : ['Workers: none yet'])];
+  if(status?.owner_attention) lines.push(ownerAttentionLine(status.owner_attention));
   for (const [name, offer] of Object.entries(status?.worker_pull_offers ?? {})) {
     const hint = offer.last_observed_hint?.recommended_claims;
     lines.push(`${name} pull: ${offer.free_lanes} free lanes, ${offer.ready_queued} ready, last hint ${hint ?? 'unknown'}`);

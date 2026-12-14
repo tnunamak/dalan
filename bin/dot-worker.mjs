@@ -16,7 +16,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomBytes, randomUUID, createHash, createHmac } from 'node:crypto';
 import { explainStatus } from '../src/status-evidence.mjs';
-import { formatStatusSummary } from '../src/status-summary.mjs';
+import { formatStatusSummary, ownerAttentionLine } from '../src/status-summary.mjs';
 import { explainMetrics } from '../src/lifecycle.mjs';
 import { normalizeMeta, metaFields, deriveObjectives } from '../src/objectives.mjs';
 import { legacyFixLedgerPath } from '../src/legacy-names.mjs';
@@ -75,7 +75,7 @@ const FIRST_JOB_URL=docsUrl('docs/manual-setup.md','submit-finish-and-read-the-r
 const cli=json?'dalan':cliCommand(process.argv[1]);
 // Every option a command reads. An option it does not know is refused, so a typo is not ignored in silence.
 const SUBMIT_FLAGS=['--stdin','--json','--review','--wait','--dry-run','--queue-anyway','--refuse-defer','--allow-scope-prune','--fix-scope','--background','--caller-waiting','--allow-main','--exclude-sensitive'];
-const SUBMIT_VALUES=['--eligible','--policy','--file','--brief','--worker','--thread','--deliver','--timeout','--execution','--require-capability','--objective-key','--revision','--task-kind','--source','--revises','--follows','--sensitive-scope-override','--defer-if-queued','--producer-thread'];
+const SUBMIT_VALUES=['--eligible','--policy','--file','--brief','--worker','--thread','--deliver','--timeout','--execution','--require-capability','--objective-key','--revision','--task-kind','--source','--revises','--follows','--sensitive-scope-override','--defer-if-queued','--producer-thread','--tool'];
 const SUBMIT_OPTIONS=[...SUBMIT_FLAGS,...SUBMIT_VALUES];
 const existingRequestId=/^[-\w]{8,128}$/;
 // A single-dash request ID is positional; double-dash words are still options.
@@ -704,7 +704,12 @@ async function main() {
       const meta=Object.fromEntries(metaFields.map(k=>[k,given[k]??savedMeta()[k]??(k==='source'?'agent':null)]));
       const revisesId=revisesGiven??saved.revises??null;
       const followsId=followsGiven??saved.follows??null;
-      const send=()=>request(dryRun?'/submit-preview':'/submit', 'POST', { ...(worker?{worker}:{}), ...(routing?{routing,destination_revisions:destinationRevisions}:{}), delivery, assignment: body, owner_token:saved.token, review, ...(background?{background:true}:{}), ...(callerWaiting?{caller_waiting:true}:{}), meta, ...(revisesId?{revises:{prior_id:revisesId,prior_token:receipt(revisesId).token}}:{}), ...(followsId?{follows:{prior_id:followsId,prior_token:receipt(followsId).token}}:{}), ...(args.includes('--sensitive-scope-override')?{sensitive_scope_override:option('--sensitive-scope-override')}:{}), ...(args.includes('--allow-main')?{allow_main:true}:{}), ...(args.includes('--exclude-sensitive')?{exclude_sensitive:true}:{}), ...(execution?{execution}:{}), ...(requiredCapabilities?{required_capabilities:requiredCapabilities}:{}), ...(dryRun?{dry_run:true}:{...(refuseDefer?{refuse_defer:true}:{}),...(queueAnyway?{queue_anyway:true}:{})}), ...(args.includes('--defer-if-queued')?{defer_queued:Number(option('--defer-if-queued'))}:{}) },args.includes('--allow-main')?{'x-operator-key':operator()}:{});
+      // --tool FILE (repeatable): command tools the worker may call for this job. Reading and parsing happen here; the bridge validates.
+      const toolFiles=args.flatMap((a,i)=>a==='--tool'?[args[i+1]]:[]);
+      if(args.includes('--tool')&&toolFiles.some(f=>!f||f.startsWith('--'))) throw new Error('--tool requires the path of a tool definition file');
+      const attachTools=toolFiles.map(f=>{ let text; try { text=fs.readFileSync(f,'utf8'); } catch(e) { throw jobFix(`cannot read the tool file ${JSON.stringify(f)}: ${e.code==='ENOENT'?'no such file':e.message}`,'check the path, then run the same dalan submit command again'); } try { return JSON.parse(text); } catch(e) { throw jobFix(`the tool file ${JSON.stringify(f)} is not valid JSON: ${e.message}`,'correct the JSON, then run the same dalan submit command again'); } });
+      if(attachTools.length&&!worker) throw jobFix('--tool needs --worker NAME: attached tools belong to one worker','add --worker NAME (the worker that should run the job)');
+      const send=()=>request(dryRun?'/submit-preview':'/submit', 'POST', { ...(attachTools.length?{tools:attachTools}:{}), ...(worker?{worker}:{}), ...(routing?{routing,destination_revisions:destinationRevisions}:{}), delivery, assignment: body, owner_token:saved.token, review, ...(background?{background:true}:{}), ...(callerWaiting?{caller_waiting:true}:{}), meta, ...(revisesId?{revises:{prior_id:revisesId,prior_token:receipt(revisesId).token}}:{}), ...(followsId?{follows:{prior_id:followsId,prior_token:receipt(followsId).token}}:{}), ...(args.includes('--sensitive-scope-override')?{sensitive_scope_override:option('--sensitive-scope-override')}:{}), ...(args.includes('--allow-main')?{allow_main:true}:{}), ...(args.includes('--exclude-sensitive')?{exclude_sensitive:true}:{}), ...(execution?{execution}:{}), ...(requiredCapabilities?{required_capabilities:requiredCapabilities}:{}), ...(dryRun?{dry_run:true}:{...(refuseDefer?{refuse_defer:true}:{}),...(queueAnyway?{queue_anyway:true}:{})}), ...(args.includes('--defer-if-queued')?{defer_queued:Number(option('--defer-if-queued'))}:{}) },args.includes('--allow-main')||attachTools.length?{'x-operator-key':operator()}:{});
       try {
         try { result=await send(); }
         catch(error) {
@@ -834,6 +839,21 @@ async function main() {
         if (json) result = { ...result, explanation, ...(metrics ? { metrics } : {}) };
         else { result = explanation+recoveryLine; plainOutput = true; }
       } else if (!json) { result = formatStatusSummary(result, { home, url: bridgeOrigin(), trial: fs.existsSync(path.join(home, '.dalan-trial')), cli, envHome: process.env.DALAN_HOME })+recoveryLine; plainOutput = true; }
+      break;
+    }
+    case 'run': {
+      const usage='usage: dalan run list | get RUN_ID | tail RUN_ID [--offset N] [--lines N] [--wait MS] | files RUN_ID [PATH [--grep REGEX] [--offset N]] | cancel RUN_ID | purge [--json]';
+      const rest=args.filter(a=>a!=='--json'), [action,id]=rest, headers={'x-operator-key':operator()};
+      const flag=name=>{const i=rest.indexOf(name);return i<0?undefined:rest[i+1];};
+      const q=params=>Object.entries(params).filter(([,v])=>v!==undefined).map(([k,v])=>`${k}=${encodeURIComponent(v)}`).join('&');
+      const runId=/^[a-f0-9]{16}$/;
+      if(action==='list'&&rest.length===1) { result=await request('/runs','GET',null,headers); if(!json) { result=result.runs.length?result.runs.map(r=>`${r.run_id} ${r.state.padEnd(10)} ${r.worker} ${r.tool} job ${r.request_id} ${r.output_bytes} bytes${r.exit?` exit ${r.exit.code??r.exit.signal}`:''}`).join('\n'):'no runs'; plainOutput=true; } }
+      else if(action==='get'&&runId.test(id??'')) result=await request('/runs/get?'+q({id}),'GET',null,headers);
+      else if(action==='tail'&&runId.test(id??'')) { result=await request('/runs/tail?'+q({id,offset:flag('--offset'),tail_lines:flag('--lines'),wait_ms:flag('--wait')}),'GET',null,headers); if(!json) { result=`${result.chunk}${result.chunk.endsWith('\n')||!result.chunk?'':'\n'}-- ${result.state}, next offset ${result.next_offset}${result.exit?`, exit ${result.exit.code??result.exit.signal}`:''}`; plainOutput=true; } }
+      else if(action==='files'&&runId.test(id??'')) { const filePath=rest[2]&&!rest[2].startsWith('--')?rest[2]:undefined; result=await request('/runs/files?'+q({id,path:filePath,grep:flag('--grep'),offset:flag('--offset')}),'GET',null,headers); }
+      else if(action==='cancel'&&runId.test(id??'')) result=await request('/runs/cancel','POST',{id},headers);
+      else if(action==='purge'&&rest.length===1) result=await request('/runs/purge','POST',{},headers);
+      else throw new Error(usage);
       break;
     }
     case 'tool': {
@@ -1215,10 +1235,20 @@ async function main() {
       if(grantAudit.integrity_error) repoWarnings.push(`${grantAudit.integrity_error}. ${AUDIT_INTEGRITY_HINT}`);
       repoWarnings.push(...grantAudit.unaudited.map(({worker,repos})=>`worker "${worker}" has repository grants with no audit record (${repos.join(', ')}), probably from editing workers.json by hand. The bridge records them when it next loads the file and applies them only if that record is written. Use dalan worker allow/deny to change grants.`),
         ...grantAudit.recorded.map(({worker,repos,at})=>`worker "${worker}": the bridge recorded ${repos.join(', ')} at ${at} because the grant had no audit record (workers.json edited by hand, or a list that predates the audit). Confirm you intended it.`));
+      const {attentionStatus}=await import('../src/owner-attention.mjs');
+      let ownerAlerts={channel:'none',state:'unresolved',reason:'no_owner_thread',items:[]}, alertDb;
+      if(homeSelected) try {
+        const [{loadRedeliveryLimits},{t3Available}]=await Promise.all([import('../src/store.mjs'),import('../src/t3.mjs')]);
+        const {ownerThreadId}=loadRedeliveryLimits();
+        if(fs.existsSync(path.join(root,'bridge.db'))) alertDb=new DatabaseSync(path.join(root,'bridge.db'),{readOnly:true});
+        ownerAlerts=attentionStatus(alertDb,ownerThreadId,t3Available());
+      } catch {
+        ownerAlerts={channel:'unknown',state:'unresolved',reason:'local_alert_state_unavailable',items:[]};
+      } finally {alertDb?.close();}
       const t3Warnings=readEnv('DALAN_ENABLE_T3_TOOLS')==='1'?[]:[...doctorWorkers.workers].filter(([,worker])=>worker.capabilities.has('t3')).map(([worker])=>`worker "${worker}" has the t3 capability, but reverse-control tools are off; set DALAN_ENABLE_T3_TOOLS=1 (legacy: DOT_BRIDGE_ENABLE_T3_TOOLS=1) to retain them`);
-      result={bridge_home:bridgeHome,host_executor:{ready:readiness.ready,reason:readiness.reason,pasta,checks_disabled:readiness.reason===RESOURCE_LIMITS_UNAVAILABLE},backend,repository_access:{workers:repoPolicies,warnings:[...repoNotes,...repoWarnings],unaudited_grants:grantAudit.unaudited,audit_integrity_error:grantAudit.integrity_error,changes:repoHistory.events},t3:{enabled:readEnv('DALAN_ENABLE_T3_TOOLS')==='1',warnings:t3Warnings},
+      result={bridge_home:bridgeHome,owner_alert_channel:ownerAlerts.channel,owner_attention:ownerAlerts,host_executor:{ready:readiness.ready,reason:readiness.reason,pasta,checks_disabled:readiness.reason===RESOURCE_LIMITS_UNAVAILABLE},backend,repository_access:{workers:repoPolicies,warnings:[...repoNotes,...repoWarnings],unaudited_grants:grantAudit.unaudited,audit_integrity_error:grantAudit.integrity_error,changes:repoHistory.events},t3:{enabled:readEnv('DALAN_ENABLE_T3_TOOLS')==='1',warnings:t3Warnings},
         note:macHost?null:`Historical backend values come from ${backend.measured_by.script} (which measured v1). Live capabilities are unknown while the executor is disabled; execution probes report SKIP.`};
-      if(!json) { result=[homeLine,...(bridgeHome.fix&&homeSelected?[`fix: ${bridgeHome.fix}`]:[]),macHost?`host executor: ${macReason}`:`host executor: ${backend.name} v${backend.version}: ${readiness.ready?'ready':readiness.reason===RESOURCE_LIMITS_UNAVAILABLE?'off (optional: only jobs that run checks on this computer need it; a first job does not)':`not ready (${readiness.reason})`}`,...(macHost?[]:[`pasta (install phase network): ${pasta??'not found; the install phase fails closed'}`,...(readiness.ready?['declared capabilities:',...Object.entries(backend.capabilities).map(([name,state])=>`  ${name}: ${state}`)]:['declared capabilities: not checked while host checks are off'])]),...(hasProfile?['repository access:',...repoPolicies.map(policy=>`  ${policy.worker}: ${policy.mode}${policy.repos?.length?` (${policy.repos.join(', ')})`:''}${policy.denied?.length?` except ${policy.denied.join(', ')}`:''}`),...repoNotes,...[...repoWarnings,...t3Warnings].map(warning=>`WARNING: ${warning}`)]:[]),
+      if(!json) { result=[homeLine,...(bridgeHome.fix&&homeSelected?[`fix: ${bridgeHome.fix}`]:[]),ownerAttentionLine(ownerAlerts),macHost?`host executor: ${macReason}`:`host executor: ${backend.name} v${backend.version}: ${readiness.ready?'ready':readiness.reason===RESOURCE_LIMITS_UNAVAILABLE?'off (optional: only jobs that run checks on this computer need it; a first job does not)':`not ready (${readiness.reason})`}`,...(macHost?[]:[`pasta (install phase network): ${pasta??'not found; the install phase fails closed'}`,...(readiness.ready?['declared capabilities:',...Object.entries(backend.capabilities).map(([name,state])=>`  ${name}: ${state}`)]:['declared capabilities: not checked while host checks are off'])]),...(hasProfile?['repository access:',...repoPolicies.map(policy=>`  ${policy.worker}: ${policy.mode}${policy.repos?.length?` (${policy.repos.join(', ')})`:''}${policy.denied?.length?` except ${policy.denied.join(', ')}`:''}`),...repoNotes,...[...repoWarnings,...t3Warnings].map(warning=>`WARNING: ${warning}`)]:[]),
         ...(macHost?[]:[readiness.ready?'Host checks are on.':`Host checks are off. The first job does not need them; to turn them on, see ${docsUrl('docs/operations.md', 'execution-capability-and-check-evidence')}`])].join('\n'); plainOutput=true; }
       break;
     }

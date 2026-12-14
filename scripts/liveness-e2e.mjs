@@ -7,7 +7,7 @@ import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { Store, loadRedeliveryLimits } from '../src/store.mjs';
-import { checkAlerts, redactNote } from '../src/alerts.mjs';
+import { checkAlerts, publishAlert, redactNote } from '../src/alerts.mjs';
 
 const repo=resolve(new URL('..',import.meta.url).pathname),home=await mkdtemp(join(tmpdir(),'dalan-bridge-liveness-'));
 let port;
@@ -160,6 +160,8 @@ try {
   // alerts
   await mkdir(join(home,'.config/dot-bridge'),{recursive:true});
   const received=[];
+  // Alert timing and recovery are under test here, not the route: a stand-in owner route that pages the fixture publisher.
+  const pager={alert:(title,message,idempotencyKey)=>publishAlert(title,message,()=>{},{idempotencyKey})};
   ntfy=http.createServer(async(req,res)=>{let body='';for await(const b of req)body+=b;received.push({title:req.headers.title,body});res.writeHead(200).end('ok');});
   await new Promise(r=>ntfy.listen(0,'127.0.0.1',r));
   const alertsFile=join(home,'alerts.env');
@@ -170,21 +172,21 @@ try {
     const s=fresh('alerts');
     s.submit(payload('a1'),'t','e','owner');s.submit(payload('a2'),'t','e','owner');deliver(s,'a1');deliver(s,'a2');
     now+=47*MIN;
-    await checkAlerts(s,()=>{});await checkAlerts(s,()=>{});
+    await checkAlerts(s,()=>{},pager);await checkAlerts(s,()=>{},pager);
     assert(!received.some(x=>x.body.startsWith('pause_suspected:')),'pause suspicion paged before 30 observed minutes');
-    now+=30*MIN;await checkAlerts(s,()=>{});await checkAlerts(s,()=>{});
+    now+=30*MIN;await checkAlerts(s,()=>{},pager);await checkAlerts(s,()=>{},pager);
     const pause=received.filter(x=>x.body.startsWith('pause_suspected:'));
     assert(pause.length===1,'pause_suspected alert count');
     assert(pause[0].body==='pause_suspected: no worker tool call for 77 min while 2 assignments are queued (0 of 2 slots claimed). Pause cause unconfirmed.','pause_suspected text: '+pause[0].body);
     assert(!pause[0].body.includes('liveness test'),'assignment text in alert');
     s.recordWorkerCall('local-principal','list_pending');
-    await checkAlerts(s,()=>{});
+    await checkAlerts(s,()=>{},pager);
     assert(received.some(x=>x.title==='Dalan recovered'&&x.body==='pause_suspected resolved'),'pause_suspected recovery missing');
     s.cancel('a1');s.cancel('a2');
     const c=s.claim.bind(s);s.submit(payload('a3'),'t','e','owner');c('a3','dot','local-principal',2);
-    now+=50*MIN;await checkAlerts(s,()=>{});await checkAlerts(s,()=>{});
+    now+=50*MIN;await checkAlerts(s,()=>{},pager);await checkAlerts(s,()=>{},pager);
     assert(!received.some(x=>x.body.startsWith('stale_claims:')),'stale claims paged before 30 observed minutes');
-    now+=30*MIN;await checkAlerts(s,()=>{});await checkAlerts(s,()=>{});
+    now+=30*MIN;await checkAlerts(s,()=>{},pager);await checkAlerts(s,()=>{},pager);
     const stale=received.filter(x=>x.body.startsWith('stale_claims:'));
     assert(stale.length===1&&/idle up to 80 min \(1 of 2 slots claimed\)/.test(stale[0].body),'stale_claims alert: '+stale[0]?.body);
     // Test note alerts on a fresh grant; a3's persisted lease expired during the stale-claim scenario.
@@ -192,14 +194,14 @@ try {
     const claim=s.claim('denial','dot','local-principal',2).claim_id;
     s.progress('denial',claim,'Auto-review denied git push token ' + 'ghp_' + 'abcdefghijklmnopqrstuvwxyz0123456789' + ' Bearer ' + ['eyJhbGciOiJIUzI1NiJ9', 'eyJzdWIiOiJ4In0', 'c2lnbmF0dXJl'].join('.') + ' and then a very long trailing explanation of everything that happened',  'local-principal');
     const logged=[],logTo=entry=>logged.push(entry);
-    await checkAlerts(s,logTo);await checkAlerts(s,logTo);
+    await checkAlerts(s,logTo,pager);await checkAlerts(s,logTo,pager);
     assert(!received.some(x=>x.body.startsWith('denial_mentioned:')),'denial_mentioned paged ntfy; it must be log-only');
     const denial=logged.filter(x=>x.kind==='alert'&&x.message.startsWith('denial_mentioned:'));
     assert(denial.length===1,'denial alert not deduplicated');
     const quoted=denial[0].message.match(/"([^"]*)"/)[1];
     assert(quoted.length<=80&&!/ghp_abc|Bearer eyJ/.test(denial[0].message),'denial alert leaks token or exceeds 80 chars: '+denial[0].message);
     s.progress('denial',claim,'routine update, nothing to see','local-principal');
-    await checkAlerts(s,logTo);
+    await checkAlerts(s,logTo,pager);
     assert(logged.filter(x=>x.kind==='alert'&&x.message.startsWith('denial_mentioned:')).length===1,'benign note raised denial alert');
     // Alert notes have no generic hex rule: a commit hash stays readable.
     assert(redactNote('0123456789abcdef'.repeat(2) + '0123 ok')==='0123456789abcdef'.repeat(2) + '0123 ok','hex changed');

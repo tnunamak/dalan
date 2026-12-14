@@ -48,6 +48,87 @@ try {
 
   assert.throws(() => resolvePreparedNodeModules(repo), { code: 'dependencies_unprepared' }, 'nothing is prepared at first');
 
+  // Keep these independent so the unmodified implementation shows exactly which issue claims still fail.
+  const dependencyFailures = [];
+  const dependencyCase = async (name, fn) => {
+    try { await fn(); console.log(`PASS dependency attribution: ${name}`); }
+    catch (error) { dependencyFailures.push(error); console.error(`FAIL dependency attribution: ${name}: ${error.message}`); }
+  };
+  const dependencyFixture = files => {
+    const dir = fs.realpathSync(fs.mkdtempSync(path.join(home, 'dependency-input-')));
+    git(dir, 'init', '-q'); git(dir, 'config', 'user.name', 'Fixture'); git(dir, 'config', 'user.email', 'fixture@example.test');
+    git(dir, 'config', 'core.autocrlf', 'false');
+    for (const [file, content] of Object.entries(files)) fs.writeFileSync(path.join(dir, file), content);
+    git(dir, 'add', '.'); git(dir, 'commit', '-qm', 'pinned inputs');
+    return { dir, pin: git(dir, 'rev-parse', 'HEAD') };
+  };
+  const npmFiles = {
+    'package.json': JSON.stringify(manifest) + '\n',
+    'package-lock.json': JSON.stringify({ ...manifest, lockfileVersion: 3, packages: { '': manifest } }) + '\n',
+  };
+  const cleanText = '{\n  "name": "dependency-fixture"\n}\n';
+  const checkoutText = cleanText.replace(/\n/g, '\r\n');
+  await dependencyCase('text=auto eol=crlf keeps an untouched checkout', () => {
+    const {dir,pin} = dependencyFixture({'.gitattributes': 'package.json text=auto eol=crlf\n', 'package.json': cleanText});
+    fs.unlinkSync(path.join(dir, 'package.json'));
+    git(dir, 'checkout', '-q', '--', 'package.json');
+    assert.equal(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'), checkoutText);
+    assert.equal(git(dir, 'show', 'HEAD:package.json'), cleanText.trim(), 'pinned text is LF');
+    assert.equal(comparePinnedDependencyInput(dir, pin, 'package.json'), 'unchanged');
+    fs.writeFileSync(path.join(dir, 'package.json'), checkoutText.replace('dependency-fixture', 'edited'));
+    assert.equal(comparePinnedDependencyInput(dir, pin, 'package.json'), 'changed');
+  });
+  await dependencyCase('text=auto does not normalize Git-binary dependency inputs', () => {
+    const input = 'before\0after\n';
+    const {dir,pin} = dependencyFixture({'.gitattributes': 'package.json text=auto eol=crlf\n', 'package.json': input});
+    const file = path.join(dir, 'package.json');
+    fs.unlinkSync(file);
+    git(dir, 'checkout', '-q', '--', 'package.json');
+    assert.equal(fs.readFileSync(file, 'utf8'), input, 'Git kept LF because it detected binary content');
+    fs.writeFileSync(file, input.replace(/\n/g, '\r\n'));
+    assert.equal(comparePinnedDependencyInput(dir, pin, 'package.json'), 'changed');
+  });
+  for (const [file, files] of [['package-lock.json', npmFiles], ['go.mod', {'go.mod': 'module example.test/fixture\n\ngo 1.23\n'}]]) {
+    const {dir,pin} = dependencyFixture(files);
+    fs.unlinkSync(path.join(dir, file));
+    await dependencyCase(`deleted ${file} is changed in direct comparison`, () => {
+      assert.equal(comparePinnedDependencyInput(dir, pin, file), 'changed');
+    });
+    await dependencyCase(`deleted ${file} stops dependency preparation`, async () => {
+      await assert.rejects(() => Workspace.prototype.prepareDependencies.call({}, dir, pin),
+        { code: 'dependencies_changed_by_job', message: new RegExp(` ${file.replace('.', '[.]')} differs`) });
+    });
+  }
+  await dependencyCase('deleted lock is attributed even when another input is unverified', async () => {
+    const {dir,pin} = dependencyFixture({
+      ...npmFiles, '.gitattributes': 'package.json text eol=crlf filter=inert-fixture-absent\n', 'package.json': cleanText,
+    });
+    fs.writeFileSync(path.join(dir, 'package.json'), checkoutText);
+    assert.equal(comparePinnedDependencyInput(dir, pin, 'package.json'), 'unverified');
+    fs.unlinkSync(path.join(dir, 'package-lock.json'));
+    await assert.rejects(() => Workspace.prototype.prepareDependencies.call({}, dir, pin),
+      { code: 'dependencies_changed_by_job', message: /package-lock[.]json differs/ });
+  });
+  await dependencyCase('invalid package.json stops dependency preparation', async () => {
+    const {dir,pin} = dependencyFixture(npmFiles);
+    fs.writeFileSync(path.join(dir, 'package.json'), '{"name":');
+    assert.equal(comparePinnedDependencyInput(dir, pin, 'package.json'), 'changed');
+    await assert.rejects(() => Workspace.prototype.prepareDependencies.call({}, dir, pin),
+      { code: 'dependencies_changed_by_job', message: /package[.]json differs/ });
+  });
+  for (const [suffix, eol, current] of [['CRLF checkout', 'crlf', checkoutText], ['identical bytes', 'lf', cleanText]]) {
+    await dependencyCase(`new filter is attributed with ${suffix}`, () => {
+      const attrs = `package.json text eol=${eol}`;
+      const {dir,pin} = dependencyFixture({'.gitattributes': attrs+'\n', 'package.json': cleanText});
+      fs.writeFileSync(path.join(dir, 'package.json'), current);
+      assert.equal(comparePinnedDependencyInput(dir, pin, 'package.json'), 'unchanged');
+      // The extra attribute is intentionally unconfigured. No Git filter driver is run.
+      fs.writeFileSync(path.join(dir, '.gitattributes'), attrs+' filter=inert-fixture-absent\n');
+      assert.equal(comparePinnedDependencyInput(dir, pin, 'package.json'), 'changed');
+    });
+  }
+  if (dependencyFailures.length) throw new AggregateError(dependencyFailures, `${dependencyFailures.length} dependency attribution regressions`);
+
   // A worker-changed lockfile is never installed by the bridge.
   fs.writeFileSync(path.join(repo, 'package-lock.json'), JSON.stringify({ ...manifest, lockfileVersion: 3, packages: { '': { ...manifest, description: 'changed' } } }));
   await assert.rejects(() => prepare(repo), { code: 'dependencies_changed_by_job', message: /package-lock\.json differs/ });

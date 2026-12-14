@@ -285,6 +285,13 @@ try {
   assert.equal(response.host_execution_available,false,'unregistered fixture repository cannot execute');
   assert.equal(typeof response.host_execution_unavailable_reason,'string');
 
+  await test('owner check timeout follows the host wall ceiling', () => {
+    const spec={argv:['true'],timeout_ms:1500000,host_budget:{...HOST_BUDGET_CEILINGS,wall_ms:1800000}};
+    assert.equal(normalizeCheck(spec,'long').timeout_ms,1500000);
+    assert.equal(normalizeCheck({...spec,timeout_ms:HOST_BUDGET_CEILINGS.wall_ms},'long').timeout_ms,HOST_BUDGET_CEILINGS.wall_ms);
+    assert.throws(()=>normalizeCheck({...spec,timeout_ms:HOST_BUDGET_CEILINGS.wall_ms+1},'long'),/invalid timeout long/);
+  });
+
   await test('one invalid owner budget is diagnosed by check and does not hide runnable siblings', () => {
     const checkHome=fs.mkdtempSync(path.join(home,'owner-catalog-'));
     const config=path.join(checkHome,'.config','dalan');
@@ -296,7 +303,7 @@ try {
       const repo='fixture/check-isolation';
       const budget={cpu_ms:120000,wall_ms:1000,memory_bytes:134217728,processes:16,disk_write_bytes:1048576,output_bytes:1024};
       const good={argv:['true'],host_budget:budget};
-      const bad={argv:['node','--test','{test_files}'],test_path_globs:['*.test.mjs'],host_budget:{...budget,cpu_ms:240000}};
+      const bad={argv:['node','--test','{test_files}'],test_path_globs:['*.test.mjs'],host_budget:{...budget,cpu_ms:3600000}};
       const write=checks=>fs.writeFileSync(checksFile,JSON.stringify({[repo]:{checks}}),{mode:0o600});
       write({default:good,lint:good,tests:bad});
       fs.writeFileSync(path.join(config,'host-check-allowlist.json'),JSON.stringify({
@@ -305,8 +312,8 @@ try {
       const dir=fixture({'.dot-bridge.json':{checks:{tests:good}},'example.test.mjs':''});
       const invalid=new Map();
       assert.deepEqual(availableChecks(repo,dir,invalid),['default','lint']);
-      assert.match(invalid.get('tests').reason,/^owner_check_invalid: check "tests" is invalid; host_budget\.cpu_ms: expected 50\.\.120000/);
-      assert.doesNotMatch(invalid.get('tests').reason,/240000|test_files/);
+      assert.match(invalid.get('tests').reason,/^owner_check_invalid: check "tests" is invalid; host_budget\.cpu_ms: expected 50\.\.1800000/);
+      assert.doesNotMatch(invalid.get('tests').reason,/3600000|test_files/);
       assert.throws(()=>detectCheck(repo,dir,'tests'),{code:'owner_check_invalid'},'never fall back to the repository definition');
       assert.equal(hostCheckAuthorization(repo,'default').spec?.id,'default');
       assert.equal(hostCheckAuthorization(repo,'lint').spec?.id,'lint');
@@ -321,7 +328,7 @@ try {
       assert.equal(Workspace.prototype.finishCheckChoice(repo,dir,['lib.mjs']),'default');
       assert.equal(Workspace.prototype.finishCheckChoice(repo,dir,['example.test.mjs']),'tests','report a refusal for the selected check, not a different test');
 
-      write({default:{...good,host_budget:{...budget,cpu_ms:240000}},lint:good});
+      write({default:{...good,host_budget:{...budget,cpu_ms:3600000}},lint:good});
       assert.deepEqual(availableChecks(repo,dir),['lint','tests'],'a broken default does not fall back to detection or remove other checks');
       assert.equal(Workspace.prototype.finishCheckChoice(repo,dir,['lib.mjs']),'default','an automatic default remains explicitly required');
       assert.match(hostCheckAuthorization(repo,'default').refusal,/owner_check_invalid: check "default".*host_budget\.cpu_ms/);

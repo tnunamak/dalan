@@ -15,7 +15,7 @@ import { normalizeFirstPartyBuild } from './delegated-build-output-cache.mjs';
 // The 4 GiB memory ceiling covers the heaviest measured suite-class workload. The metric is the cgroup's peak, which counts page cache and
 // tmpfs pages, so it runs well above the largest single process: a vitest suite on my-two-cents peaked at 2.2 GiB (1.2 GiB resident) on
 // 2026-11-26, and the full suite at over 3.1 GiB when stopped. One unit runs per user at a time.
-export const HOST_BUDGET_CEILINGS = Object.freeze({ cpu_ms: 120000, wall_ms: 180000, memory_bytes: 4 * 1024 ** 3, processes: 192, disk_write_bytes: 512 * 1024 ** 2, output_bytes: 1024 ** 2 });
+export const HOST_BUDGET_CEILINGS = Object.freeze({ cpu_ms: 1800000, wall_ms: 1800000, memory_bytes: 16 * 1024 ** 3, processes: 1024, disk_write_bytes: 4 * 1024 ** 3, output_bytes: 8 * 1024 ** 2 });
 // The 512 MiB disk ceiling (the tmpfs also holds the candidate copy) covers a cold Go build: the build cache of a mid-size module
 // (clawmeter: 143 MB cached, about the same again in $WORK) did not fit in 256 MiB, measured 2026-11-26. A check asks for what it needs.
 // A workload the kernel OOM-killed is not restarted at once: the same workload
@@ -84,6 +84,10 @@ async function waitForHostAdmission(until, cancelled) {
 
 const busyBeforeStart = Symbol('busyBeforeStart');
 const NOTIFICATION_DEADLINE_MS = 5000;
+// host-budget-storage.py reports progress at most every 100 ms. A progress frame
+// without output is about 200 bytes at the budget ceilings; 512 leaves headroom.
+const PROGRESS_FRAME_INTERVAL_MS = 100;
+const PROGRESS_FRAME_BYTES = 512;
 
 export async function runHostBudget(options) {
   let spawned=false, waitStarted, busyRetries=0;
@@ -206,9 +210,10 @@ async function runHostBudgetAttempt({ dir, budgets, phases, firstPartyBuild, mas
   };
   // Trusted supervisor messages only: guest stdout/stderr never reach this pipe
   // directly. Still cap transport before parsing, including a broken supervisor.
-  // Output appears once in partial frames and once in the final receipt; the
-  // fixed allowance covers 10 reports per second at the maximum wall budget.
-  const transportCap = budgets.output_bytes * 3 + 1048576;
+  // Output appears once in partial frames and once in the final receipt. The
+  // supervisor also sends a usage frame every 100 ms for the whole run, even
+  // when the check is silent, so the allowance grows with the wall budget.
+  const transportCap = budgets.output_bytes * 3 + Math.ceil(budgets.wall_ms / PROGRESS_FRAME_INTERVAL_MS) * PROGRESS_FRAME_BYTES + 1048576;
   let received = 0;
   child.stdout.on('data', chunk => {
     received += chunk.length;

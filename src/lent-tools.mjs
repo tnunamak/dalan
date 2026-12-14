@@ -1,0 +1,455 @@
+// The registry side of lent execution: the `command` handler (an attached tool that starts a run), the run verbs a worker
+// follows it with (run_follow, run_files, run_cancel), the owner's views of the same runs, and the attach step of a submit.
+// Every read is a short call: a chunk is at most 16 KiB of redacted text and a wait is at most 12 s.
+import fs from 'node:fs';
+import path from 'node:path';
+import { createHash } from 'node:crypto';
+import { RegistryError } from './tool-registry.mjs';
+import { LentError, ENV_NAME, RESOURCE_NAME, maskBuffer, readMasked, maxSecretBytes as maxSecret } from './lent-env.mjs';
+import { TERMINAL } from './lent-run.mjs';
+import { validRepo, validSha } from './lent-source.mjs';
+import { redactOutput } from './redaction.mjs';
+import { createLentSnapshotHandler, snapshotSchema } from './lent-snapshot.mjs';
+
+export const FOLLOW = Object.freeze({ chunkBytes: 16384, replyBytes: 30000, maxWaitMs: 12000, maxFiles: 200, maxGrepLines: 200, grepMs: 2000, grepFileBytes: 64 * 1024 ** 2 });
+const sha256 = value => createHash('sha256').update(value).digest('hex');
+const PARAM_TYPES = new Set(['string', 'integer', 'number', 'boolean']);
+const CHECKOUT = /^[a-z][a-z0-9_]{0,15}$/;
+export const RUN_ID = /^[a-f0-9]{16}$/;
+export const ATTACH_DAYS = 30;
+const attachedKind = kind => kind === 'command' || kind === 'snapshot_read';
+const asRegistryError = error => error instanceof LentError ? new RegistryError(error.code, error.message) : error;
+
+// ---- reading bytes ---------------------------------------------------------------------------------------------------------
+// Cuts a buffer to at most `max` bytes ending on a line boundary when the window holds one, else on a character boundary.
+// atEnd: the window reaches the end of the file, so a trailing partial line is returned whole.
+export function cutWindow(buffer, max, atEnd) {
+  let skip = 0;
+  while (skip < buffer.length && (buffer[skip] & 0xc0) === 0x80) skip++; // an offset inside a character starts at the next one
+  const body = buffer.subarray(skip, skip + max);
+  if (atEnd && skip + body.length === buffer.length && buffer.length - skip <= max) return { skip, bytes: body };
+  const newline = body.lastIndexOf(10);
+  if (newline >= 0) return { skip, bytes: body.subarray(0, newline + 1) };
+  let end = body.length;
+  for (let back = 1; back <= 3 && back <= body.length; back++) {
+    const lead = body[body.length - back];
+    if ((lead & 0xc0) === 0x80) continue;
+    const need = lead >= 0xf0 ? 4 : lead >= 0xe0 ? 3 : lead >= 0xc0 ? 2 : 1;
+    if (need > back) end = body.length - back;
+    break;
+  }
+  return { skip, bytes: body.subarray(0, Math.max(end, Math.min(body.length, 1))) };
+}
+
+// Reads one chunk of a file at a byte offset, masked, and shrinks it until `build(text)` serializes under the reply cap.
+export function readChunk(file, offset, secrets, build, { maxBytes = FOLLOW.chunkBytes, ino, lookahead = 0 } = {}) {
+  let fd;
+  try { fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW); } catch (error) { if (error.code === 'ENOENT') return { text: '', next: offset, size: 0 }; throw error; }
+  try {
+    const stat = fs.fstatSync(fd), size = Math.max(0, stat.size - lookahead);
+    // The file opened is the regular file that was checked, not something swapped in between.
+    if (!stat.isFile() || (ino !== undefined && stat.ino !== ino)) throw new RegistryError('invalid_path', 'the file changed while it was being opened');
+    if (offset >= size) return { text: '', next: size, size };
+    let want = Math.min(maxBytes, size - offset);
+    for (;;) {
+      const window = readMasked(fd, offset, want, secrets);
+      const { skip, bytes } = cutWindow(window, want, offset + want >= size);
+      const text = bytes.toString('utf8');
+      if (Buffer.byteLength(JSON.stringify(build(text))) <= FOLLOW.replyBytes || want <= 256) return { text, next: offset + skip + bytes.length, size };
+      want = Math.floor(want * 0.7);
+    }
+  } finally { fs.closeSync(fd); }
+}
+const tailText = (file, lines, secrets, lookahead = 0) => {
+  const size = fs.existsSync(file) ? Math.max(0, fs.statSync(file).size - lookahead) : 0;
+  if (!size) return { text: '', next: 0, size: 0 };
+  const fd = fs.openSync(file, 'r');
+  try {
+    const start = Math.max(0, size - 65536);
+    const text = readMasked(fd, start, size - start, secrets).toString('utf8').split('\n');
+    if (text.at(-1) === '') text.pop();
+    return { text: `${text.slice(-lines).join('\n')}\n`, next: size, size };
+  } finally { fs.closeSync(fd); }
+};
+
+export function createLentTools({ store, lent, environments, source, claimSource, now = () => Date.now(), log = () => {} }) {
+  const db = store.db;
+  // Fail closed: if the environment cannot be read, its secrets cannot be masked, so nothing is returned.
+  // A run's output is masked with the environment version it ran under. After that environment's secrets rotate, a worker read is refused
+  // (the old values are no longer known); the owner's own view uses what is current.
+  const secretsFor = (r, { owner = false } = {}) => {
+    try {
+      const env = environments.environment(r.env_name);
+      if (!owner && r.env_version && env.version !== r.env_version) throw new Error('rotated');
+      return env.secretValues;
+    }
+    catch { throw new RegistryError('redaction_unavailable', 'the run\'s environment cannot be read, so its output cannot be masked; ask the owner to restore lent-exec.json'); }
+  };
+  const logOf = r => path.join(r.dir, 'out.log');
+  const exitOf = r => r.exit_code === null && r.signal === null ? null : { code: r.exit_code, signal: r.signal };
+  const ownRun = (worker, id) => {
+    const r = typeof id === 'string' ? lent.row(id) : null;
+    if (!r || (worker !== undefined && r.worker !== worker)) throw new RegistryError('run_not_found', 'no such run');
+    return r;
+  };
+  const view = r => {
+    const log = logOf(r), stat = fs.existsSync(log) ? fs.statSync(log) : null, t = now();
+    return { run_id: r.id, tool: r.tool, state: r.state, ...(r.cause ? { cause: r.cause } : {}), exit: exitOf(r), started_at: r.started_at, ended_at: r.ended_at,
+      elapsed_ms: r.started_at ? Math.max(0, (r.ended_at ? Date.parse(r.ended_at) : t) - Date.parse(r.started_at)) : 0,
+      output_bytes: stat?.size ?? 0, last_output_age_ms: stat && stat.size ? Math.max(0, t - stat.mtimeMs) : null, ...(r.purged_at ? { bytes: 'purged' } : {}) };
+  };
+
+  // ---- run_follow ----------------------------------------------------------------------------------------------------------
+  async function follow(r, { offset = 0, wait_ms = 0, tail_lines } = {}, { owner = false } = {}) {
+    const wait = Math.min(wait_ms, FOLLOW.maxWaitMs), deadline = now() + wait;
+    const secrets = secretsFor(r, { owner });
+    for (;;) {
+      r = await lent.reconcile(r.id) ?? r;
+      const size = fs.existsSync(logOf(r)) ? fs.statSync(logOf(r)).size : 0;
+      if (size > offset || TERMINAL.has(r.state) || now() >= deadline || tail_lines) break;
+      await new Promise(done => setTimeout(done, Math.min(250, Math.max(1, deadline - now()))));
+    }
+    const head = view(r);
+    const reply = text => ({ ...head, next_offset: 0, poll_after_ms: 0, chunk: text });
+    // While the run is live the last bytes may be the start of a secret that is still being written: withhold them until more arrives.
+    const lookahead = TERMINAL.has(r.state) ? 0 : Math.max(0, maxSecret(secrets) - 1);
+    const got = tail_lines ? tailText(logOf(r), tail_lines, secrets, lookahead) : readChunk(logOf(r), offset, secrets, reply, { lookahead });
+    const quiet = head.last_output_age_ms ?? 0;
+    const poll = TERMINAL.has(r.state) ? 0 : got.text ? 1000 : Math.min(30000, Math.max(2000, Math.floor(quiet / 2)));
+    return { ...head, next_offset: got.next, poll_after_ms: poll, chunk: redactOutput(got.text), ...(TERMINAL.has(r.state) ? {} : { in_flight: true }) };
+  }
+  // Prefer in-flight runs over recent receipts so a reclaim still sees work it should resume.
+  // An exact assignment's complete run list remains available through get, then follow by run_id.
+  const list = worker => ({ runs: db.prepare(`SELECT * FROM lent_runs WHERE worker=?
+    ORDER BY CASE WHEN state IN ('queued','preparing','starting','working','stopping') THEN 0 ELSE 1 END,
+      created_at DESC, rowid DESC LIMIT 20`).all(worker).map(r => ({ ...view(r), request_id: r.request_id })) });
+
+  // ---- run_files -----------------------------------------------------------------------------------------------------------
+  const outRoot = r => path.join(r.dir, 'out');
+  function resolveOut(r, rel) {
+    if (typeof rel !== 'string' || !rel || path.isAbsolute(rel) || rel.split(/[\\/]/).includes('..')) throw new RegistryError('invalid_path', 'path must be relative to out/ and stay inside it');
+    const root = fs.realpathSync(outRoot(r));
+    let real;
+    try { real = fs.realpathSync(path.join(root, rel)); } catch { throw new RegistryError('file_not_found', 'no such file'); }
+    if (real !== root && !real.startsWith(root + path.sep)) throw new RegistryError('invalid_path', 'path must stay inside out/');
+    if (!fs.statSync(real).isFile()) throw new RegistryError('invalid_path', 'path is not a file');
+    return real;
+  }
+  function listFiles(r) {
+    if (r.purged_at) return { files: [], bytes: 'purged' };
+    const files = [];
+    const walk = rel => {
+      let entries = [];
+      try { entries = fs.readdirSync(path.join(outRoot(r), rel), { withFileTypes: true }); } catch { return; }
+      for (const e of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+        if (files.length >= FOLLOW.maxFiles) return;
+        const p = path.join(rel, e.name);
+        if (e.isDirectory()) walk(p);
+        else if (e.isFile()) {
+          const full = path.join(outRoot(r), p), stat = fs.statSync(full);
+          files.push({ path: p, bytes: stat.size, sha256: stat.size <= 16 * 1024 ** 2 ? sha256(fs.readFileSync(full)) : null });
+        }
+      }
+    };
+    walk('');
+    return { files };
+  }
+  function grepFile(r, file, pattern, cursor, pinned, owner) {
+    let regex;
+    try { if (pattern.length > 200) throw new Error('long'); regex = new RegExp(pattern); } catch { throw new RegistryError('invalid_arguments', 'grep must be a regular expression of at most 200 characters'); }
+    // One descriptor, opened without following a link and checked against the file that was validated, serves the whole search.
+    let content, secrets, visible;
+    const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+    try {
+      const stat = fs.fstatSync(fd);
+      if (!stat.isFile() || stat.ino !== pinned) throw new RegistryError('invalid_path', 'the file changed while it was being opened');
+      if (stat.size > FOLLOW.grepFileBytes) throw new RegistryError('too_large', 'file is too large to search; read it in chunks');
+      // Mask the whole snapshot first, so a secret that crosses the visibility boundary is seen whole; only then cut the live tail off.
+      secrets = secretsFor(r, { owner });
+      visible = Math.max(0, stat.size - (TERMINAL.has(r.state) ? 0 : Math.max(0, maxSecret(secrets) - 1)));
+      content = Buffer.alloc(stat.size);
+      fs.readSync(fd, content, 0, stat.size, 0);
+    } finally { fs.closeSync(fd); }
+    const lines = maskBuffer(content, secrets).subarray(0, visible).toString('utf8').split('\n');
+    const end = now() + FOLLOW.grepMs, matches = [];
+    let at = cursor ?? 0, next = null, bytes = 0;
+    for (; at < lines.length; at++) {
+      if (now() > end) { next = at; break; }
+      if (!regex.test(lines[at])) continue;
+      const hit = { line: at + 1, text: lines[at].slice(0, 500), before: lines.slice(Math.max(0, at - 2), at).map(l => l.slice(0, 500)), after: lines.slice(at + 1, at + 3).map(l => l.slice(0, 500)) };
+      bytes += Buffer.byteLength(JSON.stringify(hit));
+      if (matches.length >= FOLLOW.maxGrepLines || bytes > FOLLOW.replyBytes - 2000) { next = at; break; }
+      matches.push(hit);
+    }
+    return { matches, next_cursor: next, total_lines: lines.length };
+  }
+  function files(r, { path: rel, offset = 0, length, grep, cursor } = {}, { owner = false } = {}) {
+    const head = view(r);
+    if (rel === undefined) { const secrets = secretsFor(r, { owner }); const listed = listFiles(r); return { ...head, ...listed, ...(listed.files ? { files: listed.files.map(f => ({ ...f, path: maskBuffer(Buffer.from(f.path), secrets).toString() })) } : {}) }; }
+    if (r.purged_at) throw new RegistryError('purged', 'the files of this run were purged; its manifest remains');
+    const file = resolveOut(r, rel);
+    const pinned = fs.lstatSync(file).ino;
+    if (grep !== undefined) return { ...head, path: rel, ...grepFile(r, file, grep, cursor, pinned, owner) };
+    const reply = text => ({ ...head, path: rel, next_offset: 0, size: 0, chunk: text });
+    const got = readChunk(file, offset, secretsFor(r, { owner }), reply, { maxBytes: Math.min(length ?? FOLLOW.chunkBytes, FOLLOW.chunkBytes), ino: pinned, lookahead: TERMINAL.has(r.state) ? 0 : Math.max(0, maxSecret(secretsFor(r, { owner })) - 1) });
+    return { ...head, path: rel, size: got.size, next_offset: got.next, chunk: redactOutput(got.text), eof: got.next >= got.size };
+  }
+
+  // ---- the owner's views (dalan run ...) -------------------------------------------------------------------------------------
+  const manifestOf = r => { try { return JSON.parse(fs.readFileSync(path.join(r.dir, 'manifest.json'), 'utf8')); } catch { return null; } };
+  const owner = {
+    list: () => ({ runs: db.prepare('SELECT * FROM lent_runs ORDER BY created_at DESC LIMIT 50').all().map(r => ({ ...view(r), worker: r.worker, request_id: r.request_id })) }),
+    get: id => { const r = ownRun(undefined, id); return { ...view(r), worker: r.worker, request_id: r.request_id, environment: r.env_name, unit: r.unit, sources: JSON.parse(r.sources), manifest: manifestOf(r) }; },
+    tail: (id, args) => follow(ownRun(undefined, id), args, { owner: true }),
+    files: (id, args) => files(ownRun(undefined, id), args, { owner: true }),
+    cancel: async id => view(await lent.cancel(id)),
+    purge: () => ({ purged: lent.purge({ force: true }) }),
+  };
+
+  // What a job's result carries about the runs it started: terminal runs from the immutable manifest, live ones as in_flight.
+  function runsFor(requestId, { masked = false } = {}) {
+    return lent.forRequest(requestId).map(r => {
+      const manifest = TERMINAL.has(r.state) ? manifestOf(r) : null;
+      // A worker-facing projection masks file names with the run's own environment mask, or withholds them when that mask is unavailable.
+      let fileList = manifest?.files ?? [], withheld = false;
+      if (masked) {
+        try { const secrets = secretsFor(r); fileList = fileList.map(f => ({ ...f, path: maskBuffer(Buffer.from(f.path), secrets).toString() })); }
+        catch { fileList = []; withheld = true; }
+      }
+      return { run_id: r.id, tool: r.tool, state: TERMINAL.has(r.state) ? r.state : 'in_flight', ...(TERMINAL.has(r.state) ? {} : { run_state: r.state }),
+        exit: exitOf(r), started_at: r.started_at, ended_at: r.ended_at, argv_digest: sha256(r.argv), out_log_sha256: manifest?.out_log_sha256 ?? null, files: fileList, ...(withheld ? { files_withheld: true } : {}),
+        ...(r.cause ? { cause: r.cause } : {}) };
+    });
+  }
+
+  // ---- the command handler -------------------------------------------------------------------------------------------------
+  const paramNames = inputSchema => new Map(Object.entries(inputSchema.properties ?? {}).map(([k, v]) => [k, v]));
+  function validateConfig(config, { inputSchema }) {
+    const bad = message => { throw new RegistryError('invalid_tool', `command tool: ${message}`); };
+    const params = paramNames(inputSchema);
+    if (typeof config.attached_request !== 'string' || !/^[-\w]{8,128}$/.test(config.attached_request)) bad('only a requester can attach a command tool (owner-standing tools are not available yet)');
+    if (config.environment !== undefined && (typeof config.environment !== 'string' || !ENV_NAME.test(config.environment))) bad('environment must be a name');
+    if (config.wall_ms !== undefined && (!Number.isInteger(config.wall_ms) || config.wall_ms < 1000 || config.wall_ms > 24 * 3600_000)) bad('wall_ms must be 1000 to 86400000');
+    if (config.requireIdempotencyKey !== undefined && config.requireIdempotencyKey !== true) bad('requireIdempotencyKey can only be true');
+    const checkouts = config.checkouts ?? {};
+    if (typeof checkouts !== 'object' || Array.isArray(checkouts) || Object.keys(checkouts).length > 4) bad('checkouts must be an object of at most 4 entries');
+    const paramOf = (name, what) => { const schema = params.get(name); if (!schema || schema.type !== 'string') bad(`${what} names parameter "${String(name).slice(0, 40)}", which is not a string parameter`); };
+    for (const [name, spec] of Object.entries(checkouts)) {
+      if (!CHECKOUT.test(name)) bad(`checkout name "${name.slice(0, 40)}" is invalid`);
+      if (!spec || typeof spec !== 'object' || !validRepo(spec.repo)) bad(`checkout "${name}" needs a repo OWNER/NAME`);
+      const modes = ['sha', 'sha_param', 'claim_or_sha', 'claim'].filter(k => spec[k] !== undefined);
+      if (modes.length !== 1 || Object.keys(spec).some(k => !['repo', 'sha', 'sha_param', 'claim_or_sha', 'claim'].includes(k))) bad(`checkout "${name}" must name exactly one of sha, sha_param, claim_or_sha, claim`);
+      if (spec.sha !== undefined && !validSha(spec.sha)) bad(`checkout "${name}" sha must be 40 hex characters`);
+      if (spec.sha_param !== undefined) paramOf(spec.sha_param, `checkout "${name}"`);
+      if (spec.claim !== undefined && spec.claim !== true) bad(`checkout "${name}" claim must be true`);
+      if (spec.claim_or_sha !== undefined) {
+        const m = spec.claim_or_sha;
+        if (!m || typeof m !== 'object' || Object.keys(m).sort().join() !== 'mode_param,sha_param') bad(`checkout "${name}" claim_or_sha needs mode_param and sha_param`);
+        paramOf(m.mode_param, `checkout "${name}" mode_param`); paramOf(m.sha_param, `checkout "${name}" sha_param`);
+        if (!(params.get(m.mode_param).enum ?? []).every(v => ['claim', 'sha'].includes(v)) || !params.get(m.mode_param).enum) bad(`mode_param "${m.mode_param}" must be an enum of claim and sha`);
+      }
+    }
+    const argv = config.argv;
+    if (!Array.isArray(argv) || argv.length < 1 || argv.length > 64) bad('argv must be an array of 1 to 64 items');
+    if (typeof argv[0] !== 'string' || !argv[0]) bad('the first argv item must be the command, as a literal');
+    for (const item of argv) {
+      if (typeof item === 'string') { if (item.length > 1024 || item.includes('\0')) bad('an argv literal is too long'); continue; }
+      const keys = item && typeof item === 'object' ? Object.keys(item) : [];
+      if (keys.length !== 1) bad('an argv item must be a string, {param}, {checkout} or {out:true}');
+      if (keys[0] === 'param') { const schema = params.get(item.param); if (!schema || !PARAM_TYPES.has(schema.type)) bad(`argv names parameter "${String(item.param).slice(0, 40)}", which is not a scalar parameter`); }
+      else if (keys[0] === 'checkout') { if (!Object.hasOwn(checkouts, item.checkout)) bad(`argv names checkout "${String(item.checkout).slice(0, 40)}", which is not declared`); }
+      else if (keys[0] === 'out') { if (item.out !== true) bad('{out} must be true'); }
+      else bad('an argv item must be a string, {param}, {checkout} or {out:true}');
+    }
+    const resources = config.resources ?? [];
+    if (!Array.isArray(resources) || resources.length > 4 || resources.some(x => typeof x !== 'string' || !RESOURCE_NAME.test(x))) bad('resources must be at most 4 names');
+  }
+
+  const toArg = value => typeof value === 'string' ? value : String(value);
+  async function runCommand({ tool, worker, args, config, idempotencyKey, grantScope }) {
+    const requestId = grantScope?.request_id;
+    let row;
+    try { row = store.get(requestId); } catch { throw new RegistryError('tool_unavailable', 'tool unavailable'); }
+    // The store row is a projection that keeps showing a claim after its lease ran out; the real claim row and the store's own lease test decide.
+    const leaseLive = claimId => { try { const c = db.prepare("SELECT * FROM claims WHERE request_id=? AND claim_id=? AND state='active'").get(requestId, claimId); return !!c && !store.leaseExpired(c); } catch { return false; } };
+    const holds = row.status === 'claimed' && !row.cancelled_at && row.claim && (row.claim.worker === undefined || row.claim.worker === worker) && leaseLive(row.claim.claim_id) ? row.claim : null;
+    const sources = {}, facts = {};
+    const claimed = () => {
+      if (!holds) throw new RegistryError('no_active_claim', 'this tool starts runs only while you hold the claim on its job; claim the job first');
+      return holds;
+    };
+    try {
+      claimed(); // a run starts only under a live claim, whatever its checkouts are
+      for (const [name, spec] of Object.entries(config.checkouts ?? {})) {
+        let frozen;
+        const mode = spec.claim_or_sha ? args[spec.claim_or_sha.mode_param] : spec.claim ? 'claim' : 'sha';
+        if (mode === 'claim') {
+          const claim = claimed();
+          const actual = claimSource({ requestId, claimId: claim.claim_id, worker });
+          if (String(actual.repo).toLowerCase() !== spec.repo.toLowerCase()) throw new RegistryError('claim_repo_mismatch', `checkout "${name}" names ${spec.repo}, but the claimed workspace is ${actual.repo}`);
+          frozen = source.freezeClaim({ ...actual, repo: actual.repo });
+        } else {
+          const sha = spec.sha ?? args[spec.sha_param ?? spec.claim_or_sha?.sha_param];
+          if (!validSha(sha)) throw new RegistryError('invalid_arguments', `checkout "${name}" needs a 40-character commit in its sha parameter`);
+          frozen = source.freezeRepo({ repo: spec.repo, sha });
+        }
+        sources[name] = frozen; facts[name] = source.digestOf(frozen);
+      }
+      const argv = config.argv.map(item => typeof item === 'string' ? item : item.param !== undefined ? toArg(args[item.param] ?? '') : item);
+      const row2 = db.prepare('SELECT schema_hash FROM registered_tools WHERE name=?').get(tool);
+      const started = lent.start({ worker, requestId, claim: holds, tool, schemaHash: row2.schema_hash, key: idempotencyKey, argsDigest: sha256(JSON.stringify(args)), argv, envName: config.environment ?? 'default',
+        resources: config.resources ?? [], wallMs: config.wall_ms, sources, sourceFacts: facts,
+        stillCurrent: () => { try { const now2 = store.get(requestId); return now2.status === 'claimed' && !now2.cancelled_at && now2.claim?.claim_id === holds?.claim_id && now2.claim?.epoch === holds?.epoch && leaseLive(holds.claim_id); } catch { return false; } } });
+      return { run_id: started.run_id, state: started.state, follow_with: 'run_follow', ...(started.replayed ? { replayed: true } : {}) };
+    } catch (error) { throw asRegistryError(error); }
+  }
+
+  const handlers = {
+    snapshot_read: createLentSnapshotHandler({ store }),
+    command: {
+      effectClass: 'write', scopedWrite: true, commandHandler: true,
+      configKeys: ['environment', 'checkouts', 'argv', 'resources', 'wall_ms', 'requireIdempotencyKey', 'attached_request'],
+      validateConfig,
+      prepareGrant({ scope }) {
+        if (Object.keys(scope).sort().join() !== 'expires_at,request_id' || typeof scope.request_id !== 'string') throw new RegistryError('invalid_tool', 'attached tool grant needs request_id and expires_at');
+        return { request_id: scope.request_id, expires_at: scope.expires_at };
+      },
+      authorizeGrant(scope, _args, worker) { try { return store.mayAct(worker, scope.request_id); } catch { return false; } },
+      run: runCommand,
+    },
+    lent_follow: { effectClass: 'read', timeoutMs: 14_000, configKeys: [], run: async ({ worker, args }) => {
+      try { return args.run_id === undefined ? list(worker) : await follow(ownRun(worker, args.run_id), args); } catch (error) { throw asRegistryError(error); } } },
+    lent_files: { effectClass: 'read', configKeys: [], run: async ({ worker, args }) => {
+      try { return args.run_id === undefined ? list(worker) : files(ownRun(worker, args.run_id), args); } catch (error) { throw asRegistryError(error); } } },
+    lent_cancel: { effectClass: 'write', configKeys: [], run: async ({ worker, args }) => {
+      try { ownRun(worker, args.run_id); return view(await lent.cancel(args.run_id, { worker })); } catch (error) { throw asRegistryError(error); } } },
+  };
+
+  const idString = { type: 'string', pattern: '^[a-f0-9]{16}$' };
+  const verbs = [
+    { name: 'run_follow', class: 'read', handler: { kind: 'lent_follow' },
+      description: 'Follow a run started by an attached tool. With no run_id it lists your runs. Pass offset (the next_offset of the last reply) to read new output; wait_ms (up to 12000) waits for output. The reply has state, exit, output_bytes, next_offset, chunk (redacted output) and poll_after_ms (when to call again). A run keeps going after your turn ends; a later call with the same run_id continues.',
+      inputSchema: { type: 'object', properties: { run_id: idString, offset: { type: 'integer', minimum: 0, maximum: 4503599627370496 }, wait_ms: { type: 'integer', minimum: 0, maximum: FOLLOW.maxWaitMs }, tail_lines: { type: 'integer', minimum: 1, maximum: 200 } }, additionalProperties: false } },
+    { name: 'run_files', class: 'read', handler: { kind: 'lent_files' },
+      description: 'Read the files a run wrote into its out/ directory. With only run_id it lists them with sizes and SHA-256. With path (relative to out/) it returns a chunk (offset, length up to 16384), or with grep (a regular expression) the matching lines with 2 lines of context and a cursor for more.',
+      inputSchema: { type: 'object', properties: { run_id: idString, path: { type: 'string', minLength: 1, maxLength: 300 }, offset: { type: 'integer', minimum: 0, maximum: 4503599627370496 }, length: { type: 'integer', minimum: 1, maximum: FOLLOW.chunkBytes }, grep: { type: 'string', minLength: 1, maxLength: 200 }, cursor: { type: 'integer', minimum: 0, maximum: 100000000 } }, additionalProperties: false } },
+    { name: 'run_cancel', class: 'write', handler: { kind: 'lent_cancel' },
+      description: 'Stop a run you started. The process group gets SIGTERM, then SIGKILL after 10 seconds. A finished run cannot be cancelled.',
+      inputSchema: { type: 'object', properties: { run_id: idString }, required: ['run_id'], additionalProperties: false } },
+  ];
+
+  // ---- attach ----------------------------------------------------------------------------------------------------------------
+  function assertSameAttachment(registry, spec, requestId) {
+    const hash = registry.prepare(spec, { allowExisting: true }).hash;
+    const retired = spec.handler.kind === 'snapshot_read'
+      ? db.prepare('SELECT schema_hash FROM retired_lent_snapshots WHERE request_id=? AND name=?').get(requestId, spec.name)
+      : null;
+    const held = retired ?? registry.getTool(spec.name);
+    if (!held || (!retired && held.handler.attached_request !== requestId) || held.schema_hash !== hash)
+      throw new LentError('attach_after_submit', `tool "${String(spec.name).slice(0, 40)}" cannot be attached to a job that already exists; submit a new job`);
+  }
+  // Everything that can be refused is refused here, before the job is stored. Returns the specs to register once it is.
+  async function prepareAttach(registry, tools, { requestId, worker, exists = false }) {
+    if (!Array.isArray(tools) || !tools.length || tools.length > 4) throw new LentError('invalid_tool', 'tools must be a list of 1 to 4 tool definitions');
+    if (typeof worker !== 'string') throw new LentError('invalid_tool', 'a job with attached tools must name its worker (--worker NAME)');
+    const seen = new Set(), prepared = [];
+    for (const raw of tools) {
+      if (!raw || typeof raw !== 'object' || !attachedKind(raw.handler?.kind))
+        throw new LentError('invalid_tool', 'an attached tool must have handler.kind "command" or "snapshot_read"');
+      const command = raw.handler.kind === 'command';
+      if (command && !await lent.systemd.available()) throw new LentError('systemd_unavailable', 'this computer has no user systemd manager, so it cannot run lent commands');
+      if (!command && raw.inputSchema !== undefined) throw new LentError('invalid_tool', 'omit inputSchema for snapshots; the bridge supplies it');
+      const spec = { ...raw, ...(!command ? { inputSchema: snapshotSchema } : {}),
+        handler: { ...raw.handler, attached_request: requestId } };
+      if (seen.has(spec.name)) throw new LentError('invalid_tool', `tool "${String(spec.name).slice(0, 40)}" is attached twice`);
+      seen.add(spec.name);
+      if (command) {
+        const env = spec.handler.environment ?? 'default';
+        if (!environments.hasEnvironment(env)) throw new LentError('environment_unknown', `environment "${String(env).slice(0, 40)}" is not defined by the owner (lent-exec.json)`);
+        for (const resource of spec.handler.resources ?? []) if (!environments.hasResource(resource)) throw new LentError('resource_unknown', `resource "${String(resource).slice(0, 40)}" is not defined by the owner (lent-exec.json)`);
+      }
+      // An exact submission retry never reattaches a retired snapshot, even if its name has been reused.
+      if (exists) {
+        assertSameAttachment(registry, spec, requestId);
+        prepared.push(spec);
+        continue;
+      }
+      const existing = registry.getTool(spec.name);
+      if (existing && !(attachedKind(existing.handler.kind) && existing.handler.attached_request === requestId)) {
+        const other = attachedKind(existing.handler.kind) ? existing.handler.attached_request : null;
+        let live = false;
+        try { const row = other ? store.get(other) : null; live = !!row && ['queued', 'claimed', 'running', 'pending'].includes(row.status) && !row.cancelled_at; } catch { live = false; }
+        if (!other || live) throw new LentError('tool_name_in_use', `a tool named "${spec.name}" is already registered${other ? ' for a job still in progress' : ''}; choose another name`);
+      }
+      try { registry.prepare(spec, { allowExisting: true }); } catch (error) { throw error instanceof RegistryError ? new LentError(error.code, error.message) : error; }
+      prepared.push(spec);
+    }
+    return prepared;
+  }
+  // A name held by an earlier job's attached tool is released when that job is over (or gone); a live one refuses.
+  function commitAttach(registry, prepared, { requestId, worker, exists = false }) {
+    // `exists` is read at the committing boundary, with no await before the job is stored. A job that is already stored is only ever
+    // given the identical tools it already has; nothing is written otherwise.
+    if (exists) {
+      for (const spec of prepared) assertSameAttachment(registry, spec, requestId);
+      return prepared.map(s => s.name);
+    }
+    const registeredNow = [];
+    try {
+    const expires_at = new Date(now() + ATTACH_DAYS * 86_400_000).toISOString();
+    const done = [];
+    for (const spec of prepared) {
+      const existing = registry.getTool(spec.name);
+      if (existing) {
+        if (attachedKind(existing.handler.kind) && existing.handler.attached_request === requestId) {
+          if (existing.schema_hash !== registry.prepare(spec, { allowExisting: true }).hash) throw new LentError('attach_conflict', `tool "${spec.name}" is already attached to this job with a different definition`);
+          done.push(spec.name); continue;
+        }
+        const other = attachedKind(existing.handler.kind) ? existing.handler.attached_request : null;
+        let live = false;
+        try { const row = other ? store.get(other) : null; live = !!row && ['queued', 'claimed', 'running', 'pending'].includes(row.status) && !row.cancelled_at; } catch { live = false; }
+        if (!other || live) throw new LentError('tool_name_in_use', `a tool named "${spec.name}" is already registered${other ? ' for a job still in progress' : ''}; choose another name`);
+        registry.remove(spec.name);
+      }
+      registry.register(spec); registeredNow.push(spec.name);
+      registry.grant(spec.name, worker, { request_id: requestId, expires_at });
+      done.push(spec.name);
+    }
+    for (const verb of prepared.some(spec => spec.handler.kind === 'command') ? verbs : []) {
+      if (!registry.getTool(verb.name)) registry.register(verb);
+      registry.grant(verb.name, worker);
+    }
+    return done;
+    } catch (error) {
+      for (const name of registeredNow) { try { registry.remove(name); } catch { /* already gone */ } }
+      throw error;
+    }
+  }
+  // Tools registered for a request that never became a job (an interrupted or refused first submit) carry no authority.
+  function dropOrphans(registry, exists, requestId) {
+    for (const row of db.prepare("SELECT name,handler FROM registered_tools WHERE handler LIKE '%attached_request%'").all()) {
+      try {
+        const handler = JSON.parse(row.handler);
+        if (!attachedKind(handler.kind) || !handler.attached_request) continue;
+        if (requestId !== undefined && handler.attached_request !== requestId) continue;
+        if (!exists(handler.attached_request)) registry.remove(row.name);
+      } catch (error) { if (requestId !== undefined) throw error; /* a startup sweep skips a damaged row */ }
+    }
+  }
+  // The names a worker should see on its claim: the job's attached tools and the verbs that follow them.
+  function attachedNames(requestId) {
+    // Read as text and parse in JavaScript: one damaged registry row must never break a claim.
+    const names = [];
+    let command = false;
+    for (const row of db.prepare("SELECT name,handler FROM registered_tools WHERE enabled=1 AND handler LIKE '%attached_request%' ORDER BY name").all()) {
+      try {
+        const handler = JSON.parse(row.handler);
+        if (!attachedKind(handler.kind) || handler.attached_request !== requestId) continue;
+        names.push(row.name);
+        command ||= handler.kind === 'command';
+      } catch { /* not ours */ }
+    }
+    return command ? [...names, ...verbs.map(v => v.name)] : names;
+  }
+  return { handlers, verbs, follow, files, owner, runsFor, prepareAttach, commitAttach, dropOrphans, attachedNames, view, secretsFor };
+}
