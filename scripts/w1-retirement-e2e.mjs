@@ -12,7 +12,6 @@ import { portFromListeningBanner } from '../src/test-support/port.mjs';
 
 const repo=resolve(new URL('..',import.meta.url).pathname),home=await mkdtemp(join(tmpdir(),'dalan-w1-retire-'));
 let port=null;
-const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 const pass=message=>console.log(`PASS ${message}`);
 const payload=id=>({schema_version:1,request_id:id,brief:'retirement e2e',inputs:[{revision:'abc'}],expected_output:'one result',execution_scope:'read-only'});
 const env={...process.env,HOME:home, DALAN_LEGACY_PROFILE: '1', DALAN_CATALOG_PROFILE:'batch-claim-v1',DOT_BRIDGE_PORT:'0',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_ALLOW_PRIVATE_WEBHOOKS:'1',DOT_BRIDGE_T3_DRY_RUN:'1'};
@@ -21,8 +20,14 @@ const admin=(route,method='GET',body=null,headers={})=>new Promise((done,fail)=>
 let service=null,side=null;
 try {
   service=spawn(process.execPath,['src/server.mjs'],{cwd:repo,env,stdio:['ignore','pipe','pipe']});
-  let out='';service.stdout.on('data',b=>{out+=b;port=portFromListeningBanner(out);});service.stderr.on('data',b=>process.stderr.write(b));
-  for(let i=0;i<100&&!(port&&out.includes('admin socket'));i++) await sleep(100);
+  let out='';service.stderr.on('data',b=>process.stderr.write(b));
+  // Wait for the server's own banners (port and admin socket), or its exit, or 10 s.
+  await new Promise(ready=>{
+    const timer=setTimeout(ready,10000);
+    const done=()=>{clearTimeout(timer);ready();};
+    service.stdout.on('data',b=>{out+=b;port=portFromListeningBanner(out);if(port&&out.includes('admin socket')) done();});
+    service.on('exit',done);
+  });
   assert.ok(port&&out.includes('admin socket'),'server did not start');
   const secret=(await readFile(join(home,'.config/dalan/env'),'utf8')).match(/BRIDGE_PATH_SECRET=(.+)/)[1];
   const rpc=async(method,params={})=>(await fetch(`http://127.0.0.1:${port}/${secret}/mcp`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:randomUUID(),method,params})})).json();
@@ -37,9 +42,10 @@ try {
   pass('retirement routes need the operator key; the policy is off by default');
 
   // A held run: the hold is written directly (its lease stays live, so the server sweep leaves it alone).
-  // The worker holds a command tool, so its old epoch keeps an outside effect and the fence cannot release its jobs.
+  // The worker holds a write tool whose effects the bridge cannot observe (not a host command, which the host stop
+  // observer can clear), so its old epoch keeps an outside effect and the fence cannot release its jobs.
   side.db.prepare("INSERT INTO registered_tools(name,description,input_schema,class,handler,schema_hash,enabled,created_at) VALUES(?,?,?,'write',?,?,1,?)")
-    .run('fixture_publish','fixture tool','{}',JSON.stringify({kind:'command'}),'0'.repeat(64),side.stamp());
+    .run('fixture_publish','fixture tool','{}',JSON.stringify({kind:'http'}),'0'.repeat(64),side.stamp());
   side.db.prepare('INSERT INTO tool_grants(tool,worker,granted_at,expires_at,scope) VALUES(?,?,?,?,?)').run('fixture_publish','dot',side.stamp(),null,null);
   const id=`req_${randomUUID()}`;
   side.submit(payload(id),{mode:'none'},null,'owner');

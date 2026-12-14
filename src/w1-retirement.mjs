@@ -172,7 +172,8 @@ export function retirementDecisionInTransaction(store,hold,by) {
   // revoked), the sweep releases the lane on that basis (epoch_fenced_no_outside_effect, a release basis, never stop
   // proof); a retirement would spend the allowance for nothing.
   const live=store.db.prepare("SELECT * FROM claims WHERE request_id=? AND claim_id=? AND state='active'").get(hold.request_id,hold.claim_id);
-  if(live&&store.leaseExpired(live)&&store.expiredRunStopped(live))
+  // The lease owner is renaming expiredRunStopped to expiredEpochReleasable; this call works with either name.
+  if(live&&store.leaseExpired(live)&&(store.expiredEpochReleasable??store.expiredRunStopped).call(store,live))
     throw refuse('epoch_fenced_no_outside_effect','The old epoch is fenced and has no outside effect, so the bridge releases this lane on its next sweep. That release is not proof the run stopped. No retirement is needed.',fields);
   let review=openReviewFor(store,hold);
   if(!review) {
@@ -192,7 +193,7 @@ export function retirementDecisionInTransaction(store,hold,by) {
   if(blocker) { const {reason,message,...extra}=blocker; throw refuse(reason,message,{...scoped,...extra}); }
   const at=store.stamp();
   const audit={roles:ROLES_NOTE,decision:by,charge:{...fields,pool:review.pool},held_at:hold.held_at,hold_reason:hold.reason,
-    possibly_continuing:hold.fence_refused??null,stop:'unknown',cooling_until:review.cooling_until,cutoff_at:review.cutoff_at,
+    possibly_continuing:hold.fence_refused??null,residual:hold.residual??null,stop:'unknown',cooling_until:review.cooling_until,cutoff_at:review.cutoff_at,
     allowance:{per_24h:policy.allowance_per_24h,used_before:usedAllowance(store,review.pool)},policy_generation:policy.generation,enabled_source:policy.enabled_source,
     releases:'exactly this one lane; the old job record, epoch and exposure history stay',notice:'owner notice intent: lifecycle revoke_grant',
     ...(review.audit_json?{request:JSON.parse(review.audit_json)}:{})};

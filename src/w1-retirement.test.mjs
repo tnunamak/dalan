@@ -14,11 +14,11 @@ const payload=id=>({schema_version:1,request_id:id,brief:`retire ${id}`,inputs:[
 let n=0;
 function grantTool(s,name) {
   s.db.prepare("INSERT INTO registered_tools(name,description,input_schema,class,handler,schema_hash,enabled,created_at) VALUES(?,?,?,'write',?,?,1,?)")
-    .run(name,'fixture tool','{}',JSON.stringify({kind:'command'}),'0'.repeat(64),s.stamp());
+    .run(name,'fixture tool','{}',JSON.stringify({kind:'http'}),'0'.repeat(64),s.stamp());
   s.db.prepare('INSERT INTO tool_grants(tool,worker,granted_at,expires_at,scope) VALUES(?,?,?,?,?)').run(name,'dot',s.stamp(),null,null);
 }
 // opaque: the hold's only fence refusal is one the bridge cannot clear by revoking a grant (as for a native protocol job),
-// so the charge is a candidate for retirement. outside: the worker holds a live command tool, so the old epoch is unfenced.
+// so the charge is a candidate for retirement. outside: the worker holds a live write tool the bridge cannot observe, so the old epoch is unfenced.
 function fixture({opaque=true,outside=false,limits=base}={}) {
   const clock={now:Date.parse('2026-12-14T00:00:00.000Z')};
   const s=new Store(join(home,`s${n++}.db`),{now:()=>clock.now,capacity:3,limits});
@@ -185,8 +185,8 @@ test('a held run whose old epoch is now fenced with no outside effect needs no r
 test('one limits.json setting, held_run_retirement, turns retirement on for a worker without a code change', ()=>{
   const file=join(home,'limits.json');
   const write=value=>writeFileSync(file,JSON.stringify(value),{mode:0o600});
-  for(const bad of [null,[],{dot:'yes'},{'Bad Name':true}]) { write({held_run_retirement:bad}); assert.throws(()=>loadRedeliveryLimits(file),/invalid held_run_retirement/); }
-  write({held_run_retirement:{dot:true}});
+  for(const bad of [null,[],{'dot':'yes'},{'Bad Name':true}]) { write({held_run_retirement:bad}); assert.throws(()=>loadRedeliveryLimits(file),/invalid held_run_retirement/); }
+  write({held_run_retirement:{'dot':true}});
   const limits={...base,heldRunRetirement:loadRedeliveryLimits(file).heldRunRetirement};
   const {s,clock}=fixture({limits});
   held(s,clock,'a');
@@ -200,7 +200,7 @@ test('one limits.json setting, held_run_retirement, turns retirement on for a wo
   assert.equal(out.review.state,'retired_risk_accepted'); assert.equal(out.review.audit.enabled_source,'limits.json held_run_retirement');
   assert.equal(status(s,'a'),'queued');
   // false pins it off even when the stored policy was turned on.
-  const off=fixture({limits:{...base,heldRunRetirement:{dot:false}}});
+  const off=fixture({limits:{...base,heldRunRetirement:{'dot':false}}});
   held(off.s,off.clock,'b'); off.clock.now+=HOUR;
   assert.equal(off.s.retirementPolicy('dot').enabled,false);
   assert.equal(typed(()=>off.s.abandon('b',{actor:'operator'})),'disabled');
