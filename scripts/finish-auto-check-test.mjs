@@ -93,8 +93,9 @@ const token = () => {
 };
 
 try {
-  for (let i = 0; i < 160 && !ready; i++) await new Promise(resolve => setTimeout(resolve, 25));
-  assert(ready, `server did not start: ${stderr}`);
+  // Wait for the bridge's listening banner, or its exit, not a fixed time: a loaded host can take far longer than 4 s to start.
+  for (let i = 0; i < 2400 && !ready && service.exitCode === null; i++) await new Promise(resolve => setTimeout(resolve, 25));
+  assert(ready, `server did not start (exit ${service.exitCode}): ${stderr}`);
   const secret = fs.readFileSync(path.join(config, 'env'), 'utf8').match(/^BRIDGE_PATH_SECRET=(.+)$/m)[1];
   const auth = token();
   const call = async (name, args) => {
