@@ -89,7 +89,7 @@ function runOwnerCommand(argv,args) {
 
 // The exact host supplies the binding inspector and authorized wrapper. No implicit harness is supported.
 export function createResumeDestination({store,ackLedger,resumeBridgeHome,resumeCommands,
-  inspectResumeSession,runResume,runnerClaims=false,wakeGate,installationFor=()=>null,notify=()=>{},now=Date.now}={}) {
+  inspectResumeSession,runResume,runnerClaims=false,wakeGate,notify=()=>{},now=Date.now}={}) {
   const commands=new Map(Object.entries(resumeCommands??{}).filter(([name,argv])=>
     /^[a-z][a-z0-9-]{0,31}$/.test(name)&&validCommand(argv)).map(([name,argv])=>[name,[...argv]]));
   const runner=runResume??(args=>runOwnerCommand(resumeArgv(commands.get(args.harness),args),args));
@@ -163,7 +163,7 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
       effects.bind({owner:W2_OWNER,kind:'continue',route,enabled:true,maxUnitCost:WAKE_UNIT_COST});
       return effects.reserve({owner:W2_OWNER,requestId:row.request_id,revision:Number.isSafeInteger(revision)&&revision>=0?revision:0,
         eventId:item.id,kind:'continue',route,caller:'receiver',bodyDigest:createHash('sha256').update(prompt).digest('hex'),
-        cost:WAKE_UNIT_COST,...(ctx??installationFor(row)??{})});
+        cost:WAKE_UNIT_COST,...(ctx??{})});
     };
     // A runner with host receipts reserves inside its own Store transaction, the one that verified its key proof, so the
     // ledger's gates see that installation's fresh credential.
