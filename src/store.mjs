@@ -1448,6 +1448,19 @@ export class Store {
         request_id TEXT NOT NULL REFERENCES assignments(request_id) ON DELETE CASCADE,
         claim_id TEXT NOT NULL, epoch INTEGER NOT NULL, subject TEXT NOT NULL, worker TEXT NOT NULL,
         connection_key TEXT NOT NULL, PRIMARY KEY(request_id,claim_id,epoch));`);
+      // One row per expired epoch that had no stop proof. An open row (resolved_at NULL) holds the claim and its lane.
+      this.db.exec(`CREATE TABLE IF NOT EXISTS stop_unproved_holds(
+        request_id TEXT NOT NULL REFERENCES assignments(request_id) ON DELETE CASCADE,
+        claim_id TEXT NOT NULL, epoch INTEGER NOT NULL, worker TEXT NOT NULL, subject TEXT NOT NULL,
+        reason TEXT NOT NULL, fence_refused TEXT, held_at TEXT NOT NULL, resolved_at TEXT,
+        resolution TEXT CHECK(resolution IN ('worker_released','holder_returned','owner_released','credential_fenced','stop_proved')),
+        resolved_by TEXT, successor_claim_id TEXT, PRIMARY KEY(request_id,claim_id));`);
+      // A call refused because its epoch was fenced (superseded or expired): one row per claim, error and tool, with a count.
+      this.db.exec(`CREATE TABLE IF NOT EXISTS fenced_call_refusals(
+        request_id TEXT NOT NULL REFERENCES assignments(request_id) ON DELETE CASCADE,
+        claim_id TEXT NOT NULL, epoch INTEGER, worker TEXT NOT NULL, tool TEXT NOT NULL, error TEXT NOT NULL,
+        first_at TEXT NOT NULL, last_at TEXT NOT NULL, count INTEGER NOT NULL DEFAULT 1,
+        PRIMARY KEY(request_id,claim_id,error,tool));`);
       this.db.exec(starvationSchema);
       this.db.exec(`CREATE TABLE IF NOT EXISTS legacy_result_acks(
         request_id TEXT PRIMARY KEY REFERENCES assignments(request_id) ON DELETE CASCADE,
@@ -3541,6 +3554,108 @@ export class Store {
       throw new Error('claim_effects_unverified: prior host work has not verifiably stopped');
     }
   }
+  // v3 W1.2: lease, silence, pending-start and run-cap expiry are not stop proof. What can be proof is the fence: once an
+  // expired epoch's claim is abandoned, the bridge refuses that epoch's every later call and finish, and publication runs
+  // only from a current finish. So for a job whose grant opens no effect outside those fenced calls, the fence is the stop
+  // proof: the job requeues, recorded as credential_fenced. Otherwise (a native protocol job, or a worker granted a write
+  // tool that acts outside the claim) the epoch is held: the claim stays active and keeps its lane, and no other run gets
+  // the job until the held run releases or comes back, or the owner abandons it (recorded).
+  // Write-tool kinds whose effects pass only through fenced bridge calls: questions and refusals act under the current
+  // claim, run_cancel only stops a lent run, and T3 control reaches only threads of the worker's live, unexpired claims.
+  static FENCED_TOOL_KINDS=['worker_question','worker_refusal','lent_cancel','t3_control'];
+  // A job's write tools: the worker's own grants, plus grants scoped to this job ('@worker' rows, for example an attached
+  // command tool). A command handler counts as an outside effect whatever class it was registered with.
+  outsideEffectTools(c) {
+    const now=this.stamp();
+    return this.db.prepare(`SELECT DISTINCT t.name FROM tool_grants g JOIN registered_tools t ON t.name=g.tool
+      WHERE t.enabled=1 AND (t.class='write' OR json_extract(t.handler,'$.kind')='command')
+      AND json_extract(t.handler,'$.kind') NOT IN (${Store.FENCED_TOOL_KINDS.map(()=>'?').join(',')})
+      AND (g.expires_at IS NULL OR g.expires_at>?)
+      AND (g.worker=? OR (g.worker=? AND json_extract(g.scope,'$.request_id')=? AND json_extract(g.scope,'$.expires_at')>?)) ORDER BY t.name`)
+      .all(...Store.FENCED_TOOL_KINDS,now,c.worker,'@'+c.worker,c.request_id,now).map(row=>row.name);
+  }
+  // Why the fence is not stop proof for this claim's job, or null when it is.
+  fenceRefusal(c) {
+    if(this.isProtocolJob(c.request_id)) return 'native_protocol_job';
+    const tools=this.outsideEffectTools(c);
+    return tools.length?`outside_effect_tools: ${tools.join(',')}`:null;
+  }
+  fenceProvesStop(c) { return this.fenceRefusal(c)===null; }
+  // v3 line 120 retirement of a held run, the seam for the W1 retirement policy. Off by default: an owner abandon of a run
+  // without stop proof is refused. The policy returns the basis text it retired the run on (recorded as owner_released), or null to refuse; a refusal throws, so it rolls back what the hook wrote.
+  static HELD_RUN_RETIREMENT='off';
+  // hold: the open stop_unproved_holds row, or for an expired claim not yet swept, the claim row. by: '<actor>: <reason>'.
+  retirementDecisionInTransaction(hold,by) { return null; }
+  // The expired epoch may be freed: the fence proves its stop, or a qualified observer proved it (resolution stop_proved).
+  expiredRunStopped(c) {
+    return this.fenceProvesStop(c)||!!this.db.prepare("SELECT 1 FROM stop_unproved_holds WHERE request_id=? AND claim_id=? AND resolution='stop_proved'").get(c.request_id,c.claim_id);
+  }
+  // Records a worker call refused because its claim's epoch is fenced. Runs outside the refused call's transaction.
+  recordFencedCallRefusal({request_id,claim_id,worker,tool,error}) {
+    if(!['claim_superseded','lease_expired','assignment_cancelled'].includes(error)||typeof request_id!=='string'||typeof claim_id!=='string') return false;
+    const claim=this.db.prepare('SELECT epoch FROM lifecycle_events WHERE request_id=? AND claim_id=? AND type=\'claimed\' AND worker=? LIMIT 1').get(request_id,claim_id,worker);
+    if(!claim) return false;
+    const at=this.stamp();
+    this.db.prepare(`INSERT INTO fenced_call_refusals(request_id,claim_id,epoch,worker,tool,error,first_at,last_at) VALUES(?,?,?,?,?,?,?,?)
+      ON CONFLICT(request_id,claim_id,error,tool) DO UPDATE SET last_at=excluded.last_at,count=count+1`)
+      .run(request_id,claim_id,claim.epoch??null,worker,Store.clipBytes(String(tool),128),error,at,at);
+    return true;
+  }
+  stopUnprovedHold(id,claimId) {
+    return this.db.prepare('SELECT * FROM stop_unproved_holds WHERE request_id=? AND claim_id=? AND resolved_at IS NULL').get(id,claimId)??null;
+  }
+  holdStopUnprovedInTransaction(old,reason) {
+    if(!this.db.isTransaction) throw new Error('stop_unproved hold requires a transaction');
+    // A run that came back (holder_returned) keeps its claim, so its next expiry reopens the same row.
+    this.db.prepare(`INSERT INTO stop_unproved_holds(request_id,claim_id,epoch,worker,subject,reason,fence_refused,held_at) VALUES(?,?,?,?,?,?,?,?)
+      ON CONFLICT(request_id,claim_id) DO UPDATE SET reason=excluded.reason,fence_refused=excluded.fence_refused,held_at=excluded.held_at,
+      resolved_at=NULL,resolution=NULL,resolved_by=NULL WHERE stop_unproved_holds.resolution='holder_returned'`)
+      .run(old.request_id,old.claim_id,old.epoch,old.worker,old.subject,reason,this.fenceRefusal(old),this.stamp());
+    this.lifecycle(old.request_id,'revoke_grant','system',`stop_unproved: ${reason}`,old,{scope:`claim:${old.claim_id}@${old.epoch}`,outcome:'done'});
+  }
+  resolveStopUnprovedInTransaction(id,claimId,resolution,by) {
+    return this.db.prepare('UPDATE stop_unproved_holds SET resolved_at=?,resolution=?,resolved_by=? WHERE request_id=? AND claim_id=? AND resolved_at IS NULL')
+      .run(this.stamp(),resolution,Store.clipBytes(String(by),512),id,claimId).changes>0;
+  }
+  // Records the basis of a recovery from an expired epoch: the fence (see fenceRefusal), never the expiry itself.
+  // A stop_proved row already records its basis and is kept.
+  recordFencedRecovery(old,reason,by) {
+    this.db.prepare(`INSERT INTO stop_unproved_holds(request_id,claim_id,epoch,worker,subject,reason,held_at) VALUES(?,?,?,?,?,?,?)
+      ON CONFLICT(request_id,claim_id) DO UPDATE SET reason=excluded.reason,fence_refused=NULL,held_at=excluded.held_at,resolved_at=NULL,resolution=NULL,resolved_by=NULL
+      WHERE stop_unproved_holds.resolution='holder_returned'`)
+      .run(old.request_id,old.claim_id,old.epoch,old.worker,old.subject,reason,this.stamp());
+    this.resolveStopUnprovedInTransaction(old.request_id,old.claim_id,'credential_fenced',by);
+  }
+  // A takeover of an expired epoch needs stop proof, which no lease, silence or start timer gives.
+  assertStopProvedForTakeover(old) {
+    if(this.expiredRunStopped(old)) return;
+    const id=old.request_id;
+    throw Object.assign(new Error(JSON.stringify({error:'stop_unproved',
+      message:`Request ${id}: its earlier run (epoch ${old.epoch}) went quiet and the bridge has no proof that it stopped, so the job stays with that run. If that run is you, continue with your own claim ID. Otherwise pick other work. This affects only ${id}.`,
+      request_id:id,epoch:old.epoch})),{code:'stop_unproved'});
+  }
+  // The first new epoch after an owner released a held epoch learns that the earlier run may still be working.
+  takePreviousRunNotice(id,claimId) {
+    const row=this.db.prepare(`SELECT * FROM stop_unproved_holds WHERE request_id=? AND resolution='owner_released'
+      AND successor_claim_id IS NULL ORDER BY epoch DESC LIMIT 1`).get(id);
+    if(!row) return {};
+    this.db.prepare('UPDATE stop_unproved_holds SET successor_claim_id=? WHERE request_id=? AND claim_id=?').run(claimId,id,row.claim_id);
+    return {previous_run:{epoch:row.epoch,stop:'unproved',ended_by:row.reason,
+      note:`Epoch ${row.epoch} of this job ended without proof that its run stopped, so that run may still be working. Before you change anything, read get for its progress notes and look for a branch, commits or pull request it made. Build on what it did; do not make the same change twice.`}};
+  }
+  // The held run comes back under its own claim: it is the only run of this job, so it continues under the same epoch.
+  reviveHeldClaim(c) {
+    if(this.workerRunCapEnded(c)||this.hardDeadlineReached(c)) return false;
+    return this.inTransaction(()=>{
+      const live=this.db.prepare("SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE c.request_id=? AND c.claim_id=? AND c.state='active' AND a.status='claimed' AND a.cancelled_at IS NULL").get(c.request_id,c.claim_id);
+      if(!live||!this.resolveStopUnprovedInTransaction(c.request_id,c.claim_id,'holder_returned',`worker:${c.subject}`)) return false;
+      this.observeClaimActivity(c.request_id,c.claim_id);
+      this.setClaimDeadlineInTransaction(c.request_id,this.claimLeaseMs(live),live.run_timeout_ms??null,null,this.workerRunCap(live));
+      this.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)')
+        .run(c.request_id,`[bridge] run returned after its lease expired; epoch ${c.epoch} holds this job again`,this.stamp(),c.worker);
+      return true;
+    });
+  }
   // Deliveries that may already have reached a destination. Reclaim and abandon wait while this notice is uncertain or sending.
   // Aging ends automatic retries, not the authority fence: a terminal unknown can still land late.
   // Owner-facing deliveries only: a webhook availability event in flight is not a result that may have reached the owner.
@@ -3860,13 +3975,19 @@ export class Store {
     this.db.prepare("UPDATE subscriptions SET state='revoked' WHERE id=?").run(id);
     this.db.prepare("UPDATE notifications SET state='suppressed',last_error='subscription revoked' WHERE subscription_id=? AND state IN ('pending','failed')").run(id);
   }); }
+  stopUnprovedView(claim) {
+    const hold=claim.state==='active'?this.stopUnprovedHold(claim.request_id,claim.claim_id):null;
+    return hold?{stop_unproved:{epoch:hold.epoch,held_at:hold.held_at,reason:hold.reason,fence_refused:hold.fence_refused,
+      meaning:'This run went quiet and the bridge has no proof it stopped: it may still act outside this bridge (see fence_refused). The job stays with it and is not offered to another run.',
+      remedy:'The job is freed when the run comes back or releases it, or when stop proof for it is recorded. An owner abandon is refused unless the held-run retirement policy allows it (off by default).'}}:{};
+  }
   get(id) {
     const a=this.db.prepare('SELECT * FROM assignments WHERE request_id=?').get(id); if(!a) { const work=this.pullQueue.row(id);if(work)return this.pullQueue.project(work);throw new Error('assignment not found'); }
     this.assertProtocolAvailable(id);
     const claimRow=this.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id);
     const claim=claimRow&&(({acquisition_id,tool_calls,last_tool,last_tool_at,last_tool_error,first_workspace_tool_at,destination_revision,run_timeout_ms,run_cap_monotonic_ms,run_cap_boot_id,run_cap_deadline_at,...rest})=>({...rest,...(run_timeout_ms==null?{}:{
       run_deadline_at:iso(Date.parse(rest.claimed_at)+run_timeout_ms),heartbeat_interval_ms:Math.max(1,Math.floor(this.claimLeaseMs(rest)/3))
-    }),...(run_cap_deadline_at?{run_cap_deadline_at}:{}),...(destination_revision?{destination_revision}:{}),lease_expires_at:this.leaseExpiresAt(claimRow),activity:Store.toolActivity(claimRow)}))(claimRow);
+    }),...(run_cap_deadline_at?{run_cap_deadline_at}:{}),...(destination_revision?{destination_revision}:{}),lease_expires_at:this.leaseExpiresAt(claimRow),activity:Store.toolActivity(claimRow),...this.stopUnprovedView(claimRow)}))(claimRow);
     const report=this.db.prepare('SELECT * FROM reports WHERE request_id=?').get(id);
     if(report?.workspace_evidence) report.workspace_evidence=JSON.parse(report.workspace_evidence);
     if(report?.outcome===PROVIDER_REFUSAL) report.refusal_notice=reportedRefusalKind(report.summary,report.result)==='execution_risk'
@@ -4060,7 +4181,7 @@ export class Store {
       if(minimalAnswerError) throw staleQuestion();
       throw questionError('STALE_EPOCH','question belongs to an earlier grant. Ask the worker to claim or continue this assignment and ask a new question with a new ID; then answer that new question.');
     }
-    try { return this.assertClaim(id,question.claim_id,question.subject,question.worker); }
+    try { return this.assertClaim(id,question.claim_id,question.subject,question.worker,{revive:false}); }
     catch(error) {
       let refusal;try{refusal=JSON.parse(error.message);}catch{throw error;}
       if(refusal.error!=='lease_expired') throw error;
@@ -4341,7 +4462,7 @@ export class Store {
   // This worker's expired claims, eligible only after verified host cessation.
   idleClaims(worker) {
     if(this.resumeIdleMs()<=0) return [];
-    return this.db.prepare(`SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND a.cancelled_at IS NULL AND c.state='active' AND c.worker=? AND NOT ${expired(this.nowMs())} ORDER BY c.last_claim_activity_at`).all(worker).filter(c=>this.isIdleClaim(c));
+    return this.db.prepare(`SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND a.cancelled_at IS NULL AND c.state='active' AND c.worker=? AND NOT ${expired(this.nowMs())} ORDER BY c.last_claim_activity_at`).all(worker).filter(c=>this.isIdleClaim(c)&&this.fenceProvesStop(c));
   }
   workerClaimGapMs(worker) {
     const gaps=this.limits.workerClaimMinGapMs??{};
@@ -4884,7 +5005,13 @@ export class Store {
     const laneScope=old?.lane_scope??this.workers.laneScope;
     const laneKey=laneScope==='subject'?subject:worker;
     const takeover=old?.state==='active';
-    if(this.isExactClaimRetry(old,claimant,subject,acquisitionId)) {
+    // The held run repeats its own claim (same claimant, subject and acquisition): it continues under the same epoch.
+    if(takeover&&acquisitionId!==null&&old.claimant===claimant&&old.subject===subject&&old.acquisition_id===acquisitionId&&
+      this.leaseExpired(old)&&this.stopUnprovedHold(id,old.claim_id)) {
+      this.assertRetryConnection(id,old,worker,connectionId);
+      this.reviveHeldClaim(old);
+    }
+    if(this.isExactClaimRetry(this.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id)??old,claimant,subject,acquisitionId)) {
       this.assertRetryConnection(id,old,worker,connectionId);
       if(batchMode!=='retry') {this.touchHeldClaim(id,old.claim_id,subject,worker);this.markNotesSeen(id,subject,worker);}
       return {request_id:id,claim_id:old.claim_id,epoch:old.epoch,assignment:JSON.parse(a.payload),owner_notes:this.ownerNotes(id),duplicate:true,guidance:this.guidanceFor(worker,JSON.parse(a.payload)),...this.destinationClaimFields(id)};
@@ -4897,6 +5024,7 @@ export class Store {
     if(a.required_capabilities) this.admitClaimCapabilities?.(worker,a.execution,JSON.parse(a.required_capabilities));
     this.assertAllocatorGrant(worker,a.execution,handoffStartMs===null?'claim':'handoff');
     if(old && (old.state!=='active' || this.leaseExpired(old))) this.assertRegrantReady(old);
+    if(takeover&&this.leaseExpired(old)) this.assertStopProvedForTakeover(old);
     if(takeover&&old.subject===subject&&this.isIdleClaim(old)) {
       this.assertClaimGap(id,subject,worker);
       return this.rotateIdleClaim(old,a,claimant,subject,worker,acquisitionId,leaseMs,connectionId,runTimeoutMs,batchMode,handoffStartMs,runCap);
@@ -4923,6 +5051,7 @@ export class Store {
       const why=capped?'run_cap_ended':unstarted?'handoff_start_expired':this.expiryReason(old,silent);
       this.db.prepare("UPDATE claims SET state='abandoned',abandoned_at=?,abandon_reason=? WHERE request_id=?").run(this.stamp(),why,id);
       this.lifecycle(id,'abandoned','system',why,old);
+      this.recordFencedRecovery(old,why,`worker:${subject}`);
       this.laneFreed();
       // The job's last allowed session was this one: end it as a failure instead of granting it again.
       const lost=!unstarted&&!capped&&!this.hardDeadlineReached(old)?this.sessionLost(id):null;
@@ -4952,7 +5081,7 @@ export class Store {
     this.markBatchGrant(id,acquisitionId,batchMode);
     this.lifecycle(id,'claimed',`worker:${subject}`,takeover?'takeover':old?'reclaim':'new',{claim_id:claimId,epoch:old?old.epoch+1:1,worker});
     this.db.prepare('DELETE FROM claim_denials WHERE request_id=?').run(id);
-    return {request_id:id,claim_id:claimId,epoch:old?old.epoch+1:1,assignment:JSON.parse(a.payload),owner_notes:this.ownerNotes(id),duplicate:false,guidance:this.guidanceFor(worker,JSON.parse(a.payload)),...this.destinationGrantedInTransaction(id)};
+    return {...(old?this.takePreviousRunNotice(id,claimId):{}),request_id:id,claim_id:claimId,epoch:old?old.epoch+1:1,assignment:JSON.parse(a.payload),owner_notes:this.ownerNotes(id),duplicate:false,guidance:this.guidanceFor(worker,JSON.parse(a.payload)),...this.destinationGrantedInTransaction(id)};
   }
   // Resume wake: the same worker and subject claims its own idle claim. The claim moves to a new claim_id and the next epoch in one
   // transaction, so a run still alive under the old claim_id is refused on its next call (claim_superseded). Worktree and sealed
@@ -4967,11 +5096,12 @@ export class Store {
     const destinationRefusal=this.destinationAdmissionInTransaction(id);
     if(destinationRefusal)return destinationRefusal;
     this.assertNoUncertainDelivery(id);
+    this.recordFencedRecovery(old,this.expiryReason(old,!this.deadlineExpired(old)),`worker:${subject}`);
     const {claimId,at,epoch}=this.startNextEpoch(old,claimant,acquisitionId,leaseMs,connectionId,runTimeoutMs,handoffStartMs,runCap);
     this.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)').run(id,`[bridge] run resumed: epoch ${old.epoch} lease expired after ${idleS}s without activity; epoch ${epoch} continues under a new claim`,at,worker);
     this.markBatchGrant(id,acquisitionId,batchMode);
     this.lifecycle(id,'claimed',`worker:${subject}`,'resume',{claim_id:claimId,epoch,worker});
-    return {request_id:id,claim_id:claimId,epoch,previous_epoch:old.epoch,resumed:true,idle_seconds:idleS,assignment:JSON.parse(a.payload),owner_notes:this.ownerNotes(id),duplicate:false,guidance:this.guidanceFor(worker,JSON.parse(a.payload)),...this.destinationGrantedInTransaction(id)};
+    return {...this.takePreviousRunNotice(id,claimId),request_id:id,claim_id:claimId,epoch,previous_epoch:old.epoch,resumed:true,idle_seconds:idleS,assignment:JSON.parse(a.payload),owner_notes:this.ownerNotes(id),duplicate:false,guidance:this.guidanceFor(worker,JSON.parse(a.payload)),...this.destinationGrantedInTransaction(id)};
   }
   // The one re-grant of an existing claim row: new claim_id and epoch, and every old-epoch field (progress, tool counters, acquisition, lease) reset.
   // rotateIdleClaim (claim wake) and resume both call it, so the two paths cannot drift.
@@ -5003,6 +5133,8 @@ export class Store {
     const old=this.db.prepare("SELECT * FROM claims WHERE request_id=? AND state='active'").get(id);
     if(!old||old.subject!==subject||a.status!=='claimed') throw new Error('no active claim for this subject');
     this.assertLiveConnection(id,old.worker,connectionId);
+    const expiredWithoutProof=this.leaseExpired(old);
+    if(expiredWithoutProof) this.assertStopProvedForTakeover(old);
     this.assertAttachmentRecipientQualified(id);
     this.assertRegrantReady(old);
     this.assertWorkerClaimSlot(old.worker,id);
@@ -5010,6 +5142,7 @@ export class Store {
     const destinationRefusal=this.destinationAdmissionInTransaction(id);
     if(destinationRefusal)return destinationRefusal;
     this.assertNoUncertainDelivery(id);
+    if(expiredWithoutProof) this.recordFencedRecovery(old,this.expiryReason(old,!this.deadlineExpired(old)),`worker:${subject}`);
     const {claimId}=this.startNextEpoch(old,old.claimant,old.acquisition_id,this.claimLeaseMs(old),connectionId??old.connection_id,old.run_timeout_ms??null); // resume cannot ask for a lease or an acquisition, so the epoch keeps the ones the worker was granted (its exact retry of a lost reply still matches)
     this.lifecycle(id,'claimed',`worker:${subject}`,'resume',{claim_id:claimId,epoch:old.epoch+1});
     if(this.isProtocolJob(id)) {
@@ -5031,13 +5164,33 @@ export class Store {
       old.lease_deadline_at!==fence.lease_deadline_at||old.lease_boot_id!==fence.lease_boot_id||
       old.lease_deadline_monotonic_ms!==fence.lease_deadline_monotonic_ms||
       !this.leaseExpired(old)||this.heldAfterStart(old,this.handoffAwaitingStart(old)))) return null;
-    this.assertNoUncertainDelivery(id);
     const at=this.stamp();
-    const expired=reason==='lease_expired'&&this.leaseExpired(old);
+    // Only the bridge's own expiry path (actor system) is an expiry; an operator abandon is an owner action whatever its reason.
+    const expired=actor==='system'&&reason==='lease_expired'&&this.leaseExpired(old);
     const capped=expired&&this.workerRunCapEnded(old);
     const unstarted=expired&&!capped&&this.handoffAwaitingStart(old);
     const silent=expired&&!capped&&!unstarted&&!this.deadlineExpired(old);
     if(reason==='lease_expired') reason=capped?'run_cap_ended':unstarted?'handoff_start_expired':this.expiryReason(old,silent);
+    if(expired&&!this.expiredRunStopped(old)) {
+      // Expiry is not stop proof and the fence is not either: keep the claim (and its lane) for the expired run.
+      if(this.stopUnprovedHold(id,old.claim_id)) return null;
+      if(silent) this.db.prepare('UPDATE claims SET lease_deadline_at=?,lease_boot_id=?,lease_deadline_monotonic_ms=? WHERE request_id=? AND claim_id=?')
+        .run(at,this.leaseBootId??null,this.leaseBootId?Math.floor(this.monotonicNow()):null,id,old.claim_id);
+      this.holdStopUnprovedInTransaction(old,reason);
+      return {request_id:id,status:'claimed',stop_unproved:{claim_id:old.claim_id,epoch:old.epoch,reason,held_at:at}};
+    }
+    this.assertNoUncertainDelivery(id);
+    const hold=this.stopUnprovedHold(id,old.claim_id);
+    // Amendment 1 item 3: only stop evidence or the held-run retirement policy frees an expired run without stop proof.
+    const unproved=!expired&&!actor.startsWith('worker:')&&(hold||this.leaseExpired(old)&&!this.expiredRunStopped(old));
+    const retirement=unproved?this.retirementDecisionInTransaction(hold??old,`${actor}: ${reason}`):null;
+    if(unproved&&!retirement) throw Object.assign(new Error(JSON.stringify({error:'stop_unproved',
+      message:`Request ${id}: its run (epoch ${old.epoch}) went quiet without proof that it stopped, and the held-run retirement policy is off, so the job stays with that run. It is freed when the run comes back or releases it, or when stop proof is recorded.`,
+      request_id:id,epoch:old.epoch,retirement_policy:Store.HELD_RUN_RETIREMENT})),{code:'stop_unproved'});
+    if(unproved&&!hold) this.holdStopUnprovedInTransaction(old,`${actor}: ${reason}`);
+    if(expired) this.recordFencedRecovery(old,reason,actor);
+    else if(unproved) this.resolveStopUnprovedInTransaction(id,old.claim_id,'owner_released',`${actor}: ${reason}; ${retirement}`);
+    else if(hold) this.resolveStopUnprovedInTransaction(id,old.claim_id,'worker_released',`${actor}: ${reason}`);
     this.db.prepare("UPDATE claims SET state='abandoned',abandoned_at=?,abandon_reason=? WHERE request_id=?").run(at,reason,id);
     // A silence expiry ends the grant now, so every later check sees the same expired lease (as a voluntary release does).
     if(silent) this.db.prepare('UPDATE claims SET lease_deadline_at=?,lease_boot_id=?,lease_deadline_monotonic_ms=? WHERE request_id=? AND claim_id=?')
@@ -5093,7 +5246,7 @@ export class Store {
         this.assertMutationConnection(id,legacy,connectionId);
         return {request_id:id,claim_id:claimId,epoch,released:true,duplicate:true};
       }
-      const claim=this.assertClaim(id,claimId,subject,worker);
+      const claim=this.assertClaim(id,claimId,subject,worker,{release:true});
       if(claim.epoch!==epoch) throw new Error('claim epoch is not current');
       this.assertMutationConnection(id,claim,connectionId);
       if(this.db.prepare(`SELECT 1 FROM check_jobs WHERE request_id=? AND
@@ -5233,7 +5386,7 @@ export class Store {
   }
   liveWorkerClaimRows(worker,exceptId=null) {
     return this.db.prepare("SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active' AND c.worker=? AND c.request_id IS NOT ?").all(worker,exceptId)
-      .filter(claim=>!this.leaseExpired(claim));
+      .filter(claim=>!this.leaseExpired(claim)||!this.expiredRunStopped(claim));
   }
   liveWorkerClaims(worker,exceptId=null) { return this.liveWorkerClaimRows(worker,exceptId).length; }
   localHostStopCharges(worker) {
@@ -5271,7 +5424,7 @@ export class Store {
   claims() {
     return this.db.prepare("SELECT c.*,a.priority FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active' ORDER BY +c.claimed_at,c.rowid").all().map(c=>({
       request_id:c.request_id,claimant:c.claimant,subject:c.subject,claim_id:c.claim_id,epoch:c.epoch,claimed_at:c.claimed_at,last_activity_at:c.last_claim_activity_at??c.claimed_at,
-      lease_expires_at:this.leaseExpiresAt(c),expired:this.leaseExpired(c),priority:c.priority,uncertain_deliveries:this.uncertainDeliveries(c.request_id)}));
+      lease_expires_at:this.leaseExpiresAt(c),expired:this.leaseExpired(c),priority:c.priority,uncertain_deliveries:this.uncertainDeliveries(c.request_id),...this.stopUnprovedView(c)}));
   }
   // Uploads are rebound to each new claim_id. Bridge-written check output and patches keep the claim_id they ran under and stay citable.
   assertSealedArtifacts(id,claimId,artifactIds) {
@@ -5310,11 +5463,17 @@ export class Store {
     try { live=this.connectionIsLive(connectionId)===true; } catch { /* Fail closed without disclosing auth internals. */ }
     if(!live)throw refuse();
   }
-  assertClaim(id,claimId,subject='local-principal',worker='dot') {
+  // revive:false is for owner-side checks (answering a question): only the worker's own call shows its run came back.
+  assertClaim(id,claimId,subject='local-principal',worker='dot',{release=false,revive=true}={}) {
     const c=this.db.prepare("SELECT * FROM claims WHERE request_id=? AND claim_id=? AND state='active'").get(id,claimId);
     if(!c||c.subject!==subject||c.worker!==worker||!this.mayAct(worker,id)) throw this.refuseClaim(id,claimId,subject,worker);
     this.assertProtocolAvailable(id);
     if(this.isProtocolJob(id)&&this.db.prepare("SELECT 1 FROM assignments WHERE request_id=? AND status='finished'").get(id)) throw questionError('TERMINAL','assignment is terminal');
+    if(this.leaseExpired(c)&&this.stopUnprovedHold(id,claimId)) {
+      // A held epoch is still the job's only run: its release is stop evidence, and any other call brings it back.
+      if(release) return c;
+      if(revive&&this.reviveHeldClaim(c)) return this.db.prepare("SELECT * FROM claims WHERE request_id=? AND claim_id=? AND state='active'").get(id,claimId);
+    }
     if(this.leaseExpired(c)) {
       const silence=this.workerRunCapEnded(c)||this.deadlineExpired(c)?null:this.silence(c);
       const deadline=silence?iso(silence.at):this.leaseExpiresAt(c);
@@ -5842,11 +6001,16 @@ export class Store {
       .all(...(handoffsOnly?[worker]:[]))
       .filter(c=>!handoffsOnly||c.handoff_pending||this.workerRunCapEnded(c))
       .filter(c=>!this.heldAfterStart(c,c.handoff_pending))
+      .filter(c=>this.fenceProvesStop(c)||!this.stopUnprovedHold(c.request_id,c.claim_id))
       .filter(c=>this.leaseExpired(c)).sort((a,b)=>a.activity<b.activity?-1:1).slice(0,limit);
+    // Held ids ride along unenumerated, so callers comparing the abandoned ids are unchanged.
+    Object.defineProperty(done,'held',{value:[]});
     for(const {request_id,claim_id,epoch,lease_deadline_at,lease_boot_id,lease_deadline_monotonic_ms} of stale) {
       try {
         const fence={claim_id,epoch,lease_deadline_at,lease_boot_id,lease_deadline_monotonic_ms};
-        if(this.abandon(request_id,{actor:'system',reason:'lease_expired',fence})) done.push(request_id);
+        const result=this.abandon(request_id,{actor:'system',reason:'lease_expired',fence});
+        if(result?.stop_unproved) done.held.push(request_id);
+        else if(result) done.push(request_id);
       }
       catch(e) { if(!/uncertain_delivery|no active claim|terminal/.test(e.message)) throw e; }
     }

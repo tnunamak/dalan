@@ -123,6 +123,8 @@ try {
   const oldId='epoch-case',old=submit(oldId);ask(oldId,old,'old-question');
   now+=1001;
   unchanged(oldId,()=>answerProtocolQuestion(store,oldId,'old-question','yes',token,context(oldId,'expired-answer')),/no longer open/i);
+  // The expired native job is held; the old run releases (stop proof) before a successor may claim.
+  store.sweepStaleLeases();store.releaseWorkerClaim(oldId,old.claim_id,old.epoch,'stopped',{subject,worker:'dot'});
   const fresh=store.claim(oldId,'offline-next',subject,10,null,'dot','next-acquisition',1000,context(oldId,'next-claim'));
   assert.equal(fresh.epoch,old.epoch+1);
   unchanged(oldId,()=>answerProtocolQuestion(store,oldId,'old-question','yes',token,context(oldId,'old-answer')),/no longer open/i);

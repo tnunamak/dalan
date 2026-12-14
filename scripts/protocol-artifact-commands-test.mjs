@@ -94,6 +94,8 @@ try {
  protocolArtifactChunk(store,workspace,params(regrantId,oldGrant,0,'old'),ctx(regrantId,oldGrant,'old-prefix'));
  const oldRow={...row(regrantId)},oldJournal=store.db.prepare('SELECT * FROM artifact_mutation_journal WHERE job=?').all(regrantId);
  now+=1001;
+ // The expired native job is held; the old run releases (stop proof) before a successor may claim.
+ store.sweepStaleLeases();store.releaseWorkerClaim(regrantId,oldGrant.claim_id,oldGrant.epoch,'stopped',{subject,worker:'dot'});
  const newGrant=store.claim(regrantId,'successor',subject,20,null,'dot','next',1000,{key:'regrant',revision:store.protocolRevision(regrantId)});
  assert.equal(store.db.prepare('SELECT client_artifact_id FROM artifacts WHERE id=?').get(oldRow.id).client_artifact_id,null);
  unchanged(regrantId,()=>protocolArtifactChunk(store,workspace,params(regrantId,oldGrant,0,'stale'),ctx(regrantId,oldGrant,'stale')),/claim|authority/i);

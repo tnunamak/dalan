@@ -11,6 +11,10 @@ import { Store } from './store.mjs';
 import { createToolRegistry } from './tool-registry.mjs';
 
 const requestId = 'lent_activity_fixture', worker = 'dot', subject = 'local-principal';
+// The attached lent command acts outside the claim fence, so expiry holds the job (stop_unproved) instead of requeueing it.
+// `expired` lists what a sweep expired: requeued ids plus held ids.
+const expired = store => { const swept = store.sweepStaleLeases(); return [...swept, ...(swept.held ?? [])]; };
+const heldReason = (store, claim) => store.stopUnprovedHold(requestId, claim.claim_id)?.reason;
 const command = {
   name: 'run_fixture', description: 'Run the fixture.', class: 'write',
   inputSchema: { type: 'object', properties: {}, additionalProperties: false },
@@ -90,8 +94,8 @@ test('ordinary silence expiry applies after the run ends', async t => {
   f.tick(9_999);
   assert.deepEqual(f.store.sweepStaleLeases(), []);
   f.tick(1);
-  assert.deepEqual(f.store.sweepStaleLeases(), [requestId]);
-  assert.match(f.current().abandon_reason, /^silent:/);
+  assert.deepEqual(expired(f.store), [requestId]);
+  assert.match(heldReason(f.store, f.claim), /^silent:/);
 });
 
 test('the lent wall limit and a separate hard claim deadline still win', async t => {
@@ -100,13 +104,13 @@ test('the lent wall limit and a separate hard claim deadline still win', async t
   const before = wall.current().lease_deadline_at;
   await wall.lent.reconcile(wall.run_id); // A stale manager result cannot buy more time after the wall limit.
   assert.equal(wall.current().lease_deadline_at, before);
-  assert.deepEqual(wall.store.sweepStaleLeases(), [requestId]);
+  assert.deepEqual(expired(wall.store), [requestId]);
   const hard = await fixture(t, { hardMs: 5_000 });
   hard.tick(4_500);
   await hard.lent.reconcile(hard.run_id);
   assert.equal(Date.parse(hard.current().lease_deadline_at), hard.now() + 500);
   hard.tick(500);
-  assert.deepEqual(hard.store.sweepStaleLeases(), [requestId]);
+  assert.deepEqual(expired(hard.store), [requestId]);
 });
 
 test('reclaim follows the same run despite newer receipts without lending it to the new lease', async t => {
@@ -129,7 +133,7 @@ test('reclaim follows the same run despite newer receipts without lending it to 
   f.tick(10_000);
   await f.lent.reconcile(f.run_id);
   assert.equal(f.current().last_successful_work_at, null);
-  assert.deepEqual(f.store.sweepStaleLeases(), [requestId]);
+  assert.deepEqual(expired(f.store), [requestId]);
 });
 
 test('a 20s lent lease survives the 30s reconcile gap without extending ordinary grants', async t => {
@@ -151,8 +155,8 @@ test('a known wrapper exit ends the claim hold even if the manager is unreachabl
   f.tick(12_000);
   fs.writeFileSync(path.join(f.lent.runDir(f.run_id), 'exit.json'), JSON.stringify({ code: 0, signal: null, ended_at: new Date(f.now()).toISOString() }));
   assert.equal((await f.lent.reconcile(f.run_id)).state, 'working', 'unverified unit still reserves resources');
-  assert.deepEqual(f.store.sweepStaleLeases(), [requestId]);
-  assert.match(f.current().abandon_reason, /^silent:/);
+  assert.deepEqual(expired(f.store), [requestId]);
+  assert.match(heldReason(f.store, f.claim), /^silent:/);
 });
 
 test('stale manager evidence cannot hold or revive a grant until a longer run wall limit', async t => {
@@ -164,10 +168,13 @@ test('stale manager evidence cannot hold or revive a grant until a longer run wa
   f.tick(30_001);
   f.manager({ LoadState: 'loaded', ActiveState: 'active', Result: 'success' });
   await f.lent.reconcile(f.run_id);
-  assert.deepEqual(f.store.sweepStaleLeases(), [requestId], 'late positive observation cannot resurrect an expired claim');
+  const swept = f.store.sweepStaleLeases();
+  assert.deepEqual([...swept], [], 'the lent command is outside the claim fence, so expiry does not requeue it');
+  assert.deepEqual(swept.held, [requestId], 'late positive observation cannot resurrect an expired claim; it is held for its run');
+  assert.equal(f.store.stopUnprovedHold(requestId, f.claim.claim_id).fence_refused, 'outside_effect_tools: run_fixture');
 });
 
-test('a capped claim requeues at run end while its lent command keeps working', async t => {
+test('a capped claim is held at run end while its lent command keeps working, until its stop is proved', async t => {
   const f = await fixture(t, { capMs: 60_000, wallMs: 180_000 });
   f.tick(30_000);
   await f.lent.reconcile(f.run_id);
@@ -175,8 +182,15 @@ test('a capped claim requeues at run end while its lent command keeps working', 
   await f.lent.reconcile(f.run_id);
   assert.deepEqual(f.store.sweepStaleLeases(), []);
   f.tick(1);
-  assert.deepEqual(f.store.sweepStaleLeases(), [requestId]);
-  assert.equal(f.current().abandon_reason, 'run_cap_ended');
+  const swept = f.store.sweepStaleLeases();
+  assert.deepEqual([...swept], []);
+  assert.deepEqual(swept.held, [requestId]);
+  assert.match(f.store.stopUnprovedHold(requestId, f.claim.claim_id).reason, /^run_cap_ended/);
+  assert.throws(() => f.take(), /stop_unproved/);
+  assert.throws(() => f.store.abandon(requestId, { actor: 'operator', reason: 'owner accepts overlap' }), /retirement policy is off/);
+  f.store.transaction(() => f.store.resolveStopUnprovedInTransaction(requestId, f.claim.claim_id, 'stop_proved', 'fixture: stop proved'));
+  assert.deepEqual([...f.store.sweepStaleLeases()], [requestId]);
+  assert.equal(f.current().state, 'abandoned');
   assert.equal(f.lent.row(f.run_id).state, 'working');
   const next = f.take();
   assert.equal(next.epoch, f.claim.epoch + 1);

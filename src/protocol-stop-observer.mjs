@@ -99,7 +99,9 @@ export function createProtocolStopObserver(store, {authorize,resolveEvidence} = 
       if (next.identity!==first.identity||json(next.b)!==json(first.b)) fail('stale_observer');
       if (store.protocolRevision(job)!==input.revision) fail('revision_conflict');
       const status=db.prepare('SELECT status FROM assignments WHERE request_id=?').get(job)?.status;
-      if (!['cancelled','finished'].includes(status)) fail('terminal_required');
+      // A held epoch (its lease expired without stop proof, v3 W1.2) may also be observed: a confirmed stop is the proof that frees it.
+      const held=status==='claimed'&&store.stopUnprovedHold(job,next.b.claim)?.epoch===next.b.epoch;
+      if (!['cancelled','finished'].includes(status) && !held) fail('terminal_required');
       if (!evidence || evidence.verified!==true || json(evidence.binding)!==json(next.b) ||
           typeof evidence.stopped!=='boolean' || !Array.isArray(evidence.remaining_pids) ||
           evidence.remaining_pids.some(p=>!Number.isSafeInteger(p)||p<=0) ||
@@ -114,6 +116,7 @@ export function createProtocolStopObserver(store, {authorize,resolveEvidence} = 
       db.prepare('INSERT INTO protocol_stop_observations VALUES(?,?,?) ON CONFLICT(job) DO UPDATE SET binding=excluded.binding,observation=excluded.observation')
         .run(job,json(next.b),json(observation));
       store.protocolEventInTransaction(job,'stop_observed',observation,next.b.epoch);
+      if (held && input.stop==='confirmed') store.resolveStopUnprovedInTransaction(job,next.b.claim,'stop_proved',`observer:${next.observer}: ${input.evidence}`);
       const reply={revision,stop:input.stop};
       db.prepare('INSERT INTO protocol_stop_receipts VALUES(?,?,?,?,?)').run(job,next.observer,input.key,next.identity,json(reply));
       return reply;

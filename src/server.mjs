@@ -1109,9 +1109,10 @@ function notifyStalePrCancellation(requestId) {
     json(waiter.res,200,waitSummary(requestId));
   }
 }
-// Abandon claims whose lease ran out (Store.sweepStaleLeases): the row is requeued and its lane is free.
+// Expired claims (Store.sweepStaleLeases): requeued when the claim fence proves the run can change nothing, else held as stop_unproved.
 function sweepStaleLeases(options) {
   const ids=store.sweepStaleLeases(20,options);
+  if(ids.held?.length) log({kind:'claims_stop_unproved',count:ids.held.length,request_ids:ids.held});
   const idle=[],hard=[],capped=[],unstarted=[],silent=[],lost=[];
   for(const id of ids) {
     const claim=store.db.prepare('SELECT run_timeout_ms,claimed_at,lease_deadline_at,worker,abandon_reason FROM claims WHERE request_id=?').get(id);
@@ -2307,6 +2308,8 @@ async function dispatch(message,principal,signal,callId,onOffer,onReleaseSent) {
         return {content:[{type:'text',text:JSON.stringify(redactOutput(result))}],isError:false};
       } catch(e) {
         traceBridge('refuse',p.arguments?.request_id,p.name);
+        // v3 W1.2: a refused call from a fenced epoch is stored, so the fence can be shown from the bridge's own records.
+        try { const refusal=JSON.parse(e.message); if(refusal?.request_id===p.arguments?.request_id) store.recordFencedCallRefusal({request_id:refusal.request_id,claim_id:p.arguments?.claim_id,worker:principal.worker,tool:p.name,error:refusal.error}); } catch {}
         // An actionable finish-input refusal is domain data, not a connector error.
         // Keep it distinguishable from a finish receipt (and available on older connectors).
         if(p.name==='finish') {

@@ -654,5 +654,6 @@
   "node --test scripts/service-update-rollback-newer-rows-test.mjs",
   "node --test scripts/destination-route-qualification-test.mjs",
   "node --test scripts/w2-return-pins-test.mjs",
-  "node --test scripts/w2-effects-test.mjs"
+  "node --test scripts/w2-effects-test.mjs",
+  "node --test scripts/stop-unproved-hold-test.mjs"
 ]
