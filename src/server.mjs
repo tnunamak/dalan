@@ -3085,7 +3085,7 @@ const adminServer=http.createServer(async(req,res)=>{
     }
     if(url.pathname==='/break'&&req.method==='POST') {
       adminOperator(req);
-      const worker=body.worker===undefined?'dot':assertTarget(workers,body.worker);
+      const worker=submitTarget(workers,body.worker,'break')??'dot';
       if(body.clear===true) { const cleared=store.clearBreak(worker); sweepExpired(); return json(res,200,cleared); }
       const time=field=>{
         const value=body[field];
@@ -3095,7 +3095,7 @@ const adminServer=http.createServer(async(req,res)=>{
         return new Date(value).toISOString();
       };
       const result=store.setBreak(str(body.reason,'reason',512),time('since'),time('until'),worker);
-      log({kind:'worker_break_set',source:'owner',since:result.since});
+      log({kind:'worker_break_set',source:'owner',since:result.since,...(worker==='dot'?{}:{worker})});
       return json(res,200,result);
     }
     if(url.pathname==='/break-usage-backfill'&&req.method==='POST') { adminOperator(req); return json(res,200,store.mergeBreakUsage(body.id,body.since,body.windows)); }
@@ -3106,7 +3106,7 @@ const adminServer=http.createServer(async(req,res)=>{
     }
     if(url.pathname==='/breaks'&&req.method==='GET') {
       adminOperator(req);
-      const worker=url.searchParams.has('worker')?assertTarget(workers,url.searchParams.get('worker')):'dot';
+      const worker=submitTarget(workers,url.searchParams.get('worker')??undefined,'breaks')??'dot';
       return json(res,200,{worker_break:store.breakState(worker),breaks:worker==='dot'?store.breaks():store.scopedBreaks(worker)});
     }
     if(url.pathname==='/verify-stops'&&req.method==='POST') {

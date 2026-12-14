@@ -657,12 +657,12 @@ export function readWorkerRepoHistory(file,{workersFile=path.join(path.dirname(f
   } finally {if(fd!==undefined)fs.closeSync(fd);}
 }
 // Profile mode needs a named target. A one-worker profile defaults to that worker; otherwise the caller must choose.
-export function submitTarget(profile,requested) {
+export function submitTarget(profile,requested,command='submit') {
   if(requested!==undefined) return assertTarget(profile,requested);
   if(profile.legacy===true) return undefined;
   const names=[...profile.workers.keys()];
   if(names.length===1) return names[0];
-  throw new Error(`submit needs a target worker: use --worker NAME; configured: ${names.join(', ')}`);
+  throw new Error(`${command} needs a target worker: use --worker NAME; configured: ${names.join(', ')}`);
 }
 
 

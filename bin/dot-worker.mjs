@@ -923,23 +923,38 @@ async function main() {
     case 'audit': { const since=option('--since'); result=await request('/audit'+(since?'?since='+encodeURIComponent(since):''),'GET',null,{'x-operator-key':operator()}); break; }
     case 'pause': { const reason=option('--reason'); if(!reason) throw new Error('pause requires --reason'); result=await request('/pause','POST',{reason},{'x-operator-key':operator()}); break; }
     case 'break': {
-      if(args.some((a,i)=>a.startsWith('--')&&!['--json','--clear','--reason','--since'].includes(a)&&!['--reason','--since'].includes(args[i-1]))) throw new Error('break accepts only --reason TEXT, --since RFC3339, --clear and --json');
-      if(args.includes('--clear')) { if(args.includes('--reason')||args.includes('--since')) throw new Error('break --clear takes no --reason or --since'); result=await request('/break','POST',{clear:true},{'x-operator-key':operator()}); break; }
-      const reason=option('--reason'); if(!reason||reason.startsWith('--')) throw new Error('break requires --reason TEXT (or --clear)');
-      if(args.includes('--since')&&(!option('--since')||option('--since').startsWith('--'))) throw new Error('--since requires an RFC 3339 time');
-      result=await request('/break','POST',{reason,...(option('--since')?{since:option('--since')}:{})},{'x-operator-key':operator()}); break;
+      const selection={}, seen=new Set();
+      let clear=false;
+      for(let i=0;i<args.length;i++) {
+        const arg=args[i];
+        if(seen.has(arg)) throw new Error(`break: repeated option ${arg}`);
+        seen.add(arg);
+        if(arg==='--json') continue;
+        if(arg==='--clear') { clear=true;continue; }
+        if(!['--worker','--reason','--since'].includes(arg)) throw new Error('break accepts only --worker NAME, --reason TEXT, --since RFC3339, --clear and --json');
+        const value=args[++i];
+        if(!value||value.startsWith('--')) throw new Error(arg==='--since'?'--since requires an RFC 3339 time':`${arg} requires a value`);
+        selection[arg.slice(2)]=value;
+      }
+      if(clear&&(selection.reason||selection.since)) throw new Error('break --clear takes no --reason or --since');
+      if(!clear&&!selection.reason) throw new Error('break requires --reason TEXT (or --clear)');
+      result=await request('/break','POST',{...selection,...(clear?{clear:true}:{})},{'x-operator-key':operator()}); break;
     }
     case 'learned': {
       if(args.some(a=>!['--json','--clear'].includes(a))) throw new Error('learned accepts only --clear and --json');
       result=args.includes('--clear')?await request('/learned','POST',{clear:true},{'x-operator-key':operator()}):await request('/learned','GET',null,{'x-operator-key':operator()}); break;
     }
-    case 'breaks': { if(args.some(a=>a!=='--json')) throw new Error('breaks accepts only --json'); result=await request('/breaks','GET',null,{'x-operator-key':operator()}); break; }
+    case 'breaks': {
+      const rest=args.filter(a=>a!=='--json');
+      if(rest.length&&(rest.length!==2||rest[0]!=='--worker'||!rest[1]||rest[1].startsWith('--'))) throw new Error('breaks accepts only --worker NAME and --json');
+      result=await request('/breaks'+(rest.length?'?worker='+encodeURIComponent(rest[1]):''),'GET',null,{'x-operator-key':operator()}); break;
+    }
     case 'break-usage-backfill': {
       if(args.some((a,i)=>a.startsWith('--')&&!['--json','--id','--log'].includes(a)&&!['--id','--log'].includes(args[i-1]))) throw new Error('break-usage-backfill accepts only --id N, --log PATH and --json');
       const breakId=Number(option('--id')), logFile=option('--log')??defaultPath(home,'.local/state/dot-bridge/requests.jsonl');
       if(!Number.isInteger(breakId)||breakId<1) throw new Error('break-usage-backfill requires --id N');
       if(args.includes('--log')&&(!option('--log')||option('--log').startsWith('--'))) throw new Error('--log requires a path');
-      const key=operator(), target=(await request('/breaks','GET',null,{'x-operator-key':key})).breaks.find(b=>b.id===breakId);
+      const key=operator(), target=(await request('/breaks?worker=dot','GET',null,{'x-operator-key':key})).breaks.find(b=>b.id===breakId);
       if(!target) throw new Error(`break ${breakId} not found`);
       const scanned=await requestLogUsage(logFile,Date.parse(target.since));
       result={...await request('/break-usage-backfill','POST',{id:breakId,since:target.since,windows:scanned.windows},{'x-operator-key':key}),log:scanned.log};
