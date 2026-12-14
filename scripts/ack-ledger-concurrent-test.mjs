@@ -69,3 +69,13 @@ test('exclusive creation errors other than EEXIST are rethrown unchanged',t=>{
   try { assert.throws(()=>new AckLedger(file),error=>error===failure); }
   finally { mock.mock.restore(); }
 });
+
+test('an acknowledgment covers the event on its binding, whatever the wording of a resend',t=>{
+  const ledger=new AckLedger(fixture(t));
+  try {
+    ledger.record(ledger.key('event-1','Result ready: job A','binding-a'));
+    assert.equal(ledger.has(ledger.key('event-1','Result ready for job A (reworded)','binding-a')),true,'a reworded resend is the same event');
+    assert.equal(ledger.has(ledger.key('event-1','Result ready: job A','binding-b')),false,'another destination is not acknowledged');
+    assert.equal(ledger.has(ledger.key('event-2','Result ready: job A','binding-a')),false,'another event is not acknowledged');
+  } finally { ledger.close(); }
+});
