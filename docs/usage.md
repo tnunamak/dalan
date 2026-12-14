@@ -482,4 +482,4 @@ Use the Git blob hash of the reviewed file, for example `git rev-parse HEAD:src/
 
 ## Turn on tested results
 
-A job's patch is untested until the repository's checks may run on your computer. Run `dalan checks enable OWNER/REPO` (Linux only): it detects the repository's test command and dependency setup, shows them, and after you confirm writes the owner check and the allowlist entry. See [Turn on tested results](features/tested-results.md) for the per-ecosystem table and custom commands.
+A job's patch is untested until the repository's checks may run on your computer. Run `dalan checks enable OWNER/REPO` (Linux only): it detects the repository's test command and dependency setup, shows them, and after you confirm writes the owner check and the allowlist entry. It also adds the check to the repository's verification plan, so a published job reports whether Dalan's own run of that check passed. A verification plan you wrote by hand is left unchanged. See [Turn on tested results](features/tested-results.md) for the per-ecosystem table and custom commands.

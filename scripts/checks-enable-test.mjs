@@ -47,6 +47,10 @@ try {
   const first = applyEnable(plan, files);
   assert.equal(first.already_enabled, false);
   assert.equal(first.checks.backup, null);
+  // The enabled check becomes the repository's verification plan, so a published job gets Dalan's own verdict.
+  const planOf = repo => JSON.parse(fs.readFileSync(files.checks, 'utf8'))[repo].verification_plan;
+  assert.equal(first.verification_plan, 'written');
+  assert.deepEqual(planOf('o/r'), { id: 'dalan-checks-enable', version: 1, checks: ['default'] });
   assert.deepEqual([mode(files.checks), mode(files.allowlist)], [0o600, 0o600]);
   assert.equal(fs.statSync(files.checks).uid, process.getuid());
   assert.deepEqual(ownerCheck('o/r', 'default').setup, { argv: ['uv', 'sync', '--frozen'], inputs: ['pyproject.toml', 'uv.lock'] });
@@ -57,6 +61,7 @@ try {
   // Idempotent: the same enable changes nothing and makes no backup.
   const again = applyEnable(planEnable({ repo: 'o/r', dir: clone }), files);
   assert.equal(again.already_enabled, true);
+  assert.deepEqual(planOf('o/r'), { id: 'dalan-checks-enable', version: 1, checks: ['default'] });
   assert.deepEqual(fs.readdirSync(config).filter(n => n.includes('.bak-')), []);
 
   // Another repository keeps the first; changed contents back up the previous file; owners' other keys survive.
@@ -92,6 +97,7 @@ try {
 
   // disable removes the pair and its entry; the default entry stays while a named pair needs it.
   applyEnable(planEnable({ repo: 'o/r', dir: clone, checkId: 'named' }), files);
+  assert.deepEqual(planOf('o/r'), { id: 'dalan-checks-enable', version: 2, checks: ['default', 'named'] });
   fs.writeFileSync(files.allowlist, JSON.stringify({ version: 1, checks: [{ repo: 'o/r', check_id: 'default' }, { repo: 'o/r', check_id: 'named' }] }), { mode: 0o600 });
   let done = applyDisable({ repo: 'o/r', checkId: 'default' }, files);
   assert.deepEqual([done.removed_pairs, done.removed_entries], [['default'], []]);
@@ -99,8 +105,17 @@ try {
   done = applyDisable({ repo: 'o/r' }, files);
   assert.deepEqual(done.removed_pairs, ['named']);
   assert.equal(hostCheckPairAllowed('o/r', 'named'), false);
+  assert.deepEqual(planOf('o/r'), { id: 'dalan-checks-enable', version: 3, checks: ['default'] });
   done = applyDisable({ repo: 'o/r', checkId: 'default' }, files);
   assert.deepEqual(done, { repo: 'o/r', removed_pairs: [], removed_entries: [] });
+  // A verification plan the owner wrote is never changed by enable or disable.
+  const hand = JSON.parse(fs.readFileSync(files.checks, 'utf8'));
+  hand['o/hand'] = { verification_plan: { id: 'mine', version: 'v7', checks: ['ci'] } };
+  fs.writeFileSync(files.checks, JSON.stringify(hand), { mode: 0o600 });
+  assert.equal(applyEnable(planEnable({ repo: 'o/hand', checkId: 'unit', argv: ['make', 'test'] }), files).verification_plan, 'owner_plan_kept');
+  assert.deepEqual(planOf('o/hand'), { id: 'mine', version: 'v7', checks: ['ci'] });
+  applyDisable({ repo: 'o/hand', checkId: 'unit' }, files);
+  assert.deepEqual(planOf('o/hand'), { id: 'mine', version: 'v7', checks: ['ci'] });
 
   // Host checks: macOS and Windows write nothing; Linux writes a drop-in only with prerequisites and an installed unit.
   const unitDir = path.join(home, 'units');

@@ -91,7 +91,7 @@ export function describePlan(plan, files) {
     `Check: ${say(plan.entry.argv)}`,
     `Limits: ${plan.entry.timeout_ms / 60000} min wall, ${plan.entry.host_budget.memory_bytes / 2 ** 30} GiB memory, ${plan.entry.host_budget.processes} processes, ${plan.entry.host_budget.disk_write_bytes / 2 ** 30} GiB disk writes`,
     ...(plan.note ? [`Note: ${plan.note}`] : []),
-    `Will write: ${files.checks} (check entry), ${files.allowlist} (allow ${plan.repo} ${plan.check_id})`,
+    `Will write: ${files.checks} (check entry and verification plan), ${files.allowlist} (allow ${plan.repo} ${plan.check_id})`,
   ].join('\n');
 }
 
@@ -125,15 +125,30 @@ function readAllowlistPairs(file) {
 }
 const writeAllowlist = (file, pairs) => backupThenWrite(file, json({ version: 1, checks: pairs }));
 
+// The verification plan that makes an enabled check count as Dalan's own verdict on a published job. Enable owns only the plan
+// it wrote (id ENABLE_PLAN_ID); a plan the owner wrote by hand is never changed.
+export const ENABLE_PLAN_ID = 'dalan-checks-enable';
+function planWith(existing, add, remove) {
+  if (existing && existing.id !== ENABLE_PLAN_ID) return existing;
+  const before = existing?.checks ?? [];
+  const checks = [...new Set([...before.filter(id => !remove.includes(id)), ...add])];
+  if (!checks.length) return undefined;
+  if (existing && checks.length === before.length && checks.every(id => before.includes(id))) return existing;
+  return { id: ENABLE_PLAN_ID, version: (Number.isSafeInteger(existing?.version) ? existing.version : 0) + 1, checks };
+}
+const withPlan = (entry, plan) => { const { verification_plan: _old, ...rest } = entry; return plan ? { ...rest, verification_plan: plan } : rest; };
+
 export function applyEnable(plan, files) {
   const current = ownerChecks();
   const repoEntry = current[plan.repo] ?? {};
-  const next = { ...current, [plan.repo]: { ...repoEntry, checks: { ...(repoEntry.checks ?? {}), [plan.check_id]: plan.entry } } };
+  const verification = planWith(repoEntry.verification_plan, [plan.check_id], []);
+  const next = { ...current, [plan.repo]: withPlan({ ...repoEntry, checks: { ...(repoEntry.checks ?? {}), [plan.check_id]: plan.entry } }, verification) };
   const pairs = readAllowlistPairs(files.allowlist);
   const pairsNext = pairs.some(p => p.repo === plan.repo && p.check_id === plan.check_id) ? pairs : [...pairs, { repo: plan.repo, check_id: plan.check_id }];
   const checks = backupThenWrite(files.checks, json(next));
   const allowlist = writeAllowlist(files.allowlist, pairsNext);
-  return { checks, allowlist, already_enabled: !checks.changed && !allowlist.changed };
+  return { checks, allowlist, already_enabled: !checks.changed && !allowlist.changed,
+    verification_plan: verification?.id === ENABLE_PLAN_ID ? 'written' : 'owner_plan_kept' };
 }
 
 export function applyDisable({ repo, checkId }, files) {
@@ -151,8 +166,10 @@ export function applyDisable({ repo, checkId }, files) {
   const next = { ...current };
   if (dropped.length) {
     const { checks: _gone, ...rest } = next[repo];
-    if (Object.keys(entries).length) next[repo] = { ...rest, checks: entries };
-    else if (Object.keys(rest).length) next[repo] = rest;
+    const verification = planWith(rest.verification_plan, [], dropped);
+    const remaining = withPlan(rest, verification);
+    if (Object.keys(entries).length) next[repo] = { ...remaining, checks: entries };
+    else if (Object.keys(remaining).length) next[repo] = remaining;
     else delete next[repo];
   }
   if (removed.length) writeAllowlist(files.allowlist, kept);
