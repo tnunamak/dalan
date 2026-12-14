@@ -1,7 +1,8 @@
 // W2.2 paired installation: the principal that receives owner events and starts sessions for the owner, separate from the
 // owner's own capability (docs/design/target-architecture-v3.md:346,366,373,374). One active incarnation per (owner, harness).
 // Re-pairing advances the incarnation and fences the predecessor in the same transaction; de-pairing revokes on the next
-// Store operation. Credentials are short-lived and stored only as hashes. Receipts are signed with a per-incarnation key.
+// Store operation. The installation's only standing secret is its Ed25519 key, which never leaves its own account; it proves
+// possession over a bridge nonce to get a 15-minute access credential, stored here only as a hash. Receipts use the same key.
 import {createHash,createPublicKey,generateKeyPairSync,randomBytes,verify as verifySignature} from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -27,7 +28,7 @@ export function migrateW2Installation(db) {
       installation_id TEXT PRIMARY KEY, owner_ref TEXT NOT NULL, harness TEXT NOT NULL,
       incarnation INTEGER NOT NULL CHECK(incarnation>=1), state TEXT NOT NULL CHECK(state IN ('active','revoked')),
       isolation TEXT NOT NULL CHECK(isolation IN ('isolated-account','same-uid')), os_uid INTEGER,
-      paired_at_ms INTEGER NOT NULL, revoked_at_ms INTEGER, refresh_hash TEXT);
+      paired_at_ms INTEGER NOT NULL, revoked_at_ms INTEGER);
     CREATE UNIQUE INDEX IF NOT EXISTS w2_installations_single_active ON w2_installations(owner_ref,harness) WHERE state='active';
     CREATE TABLE IF NOT EXISTS w2_installation_keys(
       installation_id TEXT NOT NULL, incarnation INTEGER NOT NULL, kid TEXT NOT NULL, public_key_pem TEXT NOT NULL,
@@ -35,6 +36,8 @@ export function migrateW2Installation(db) {
     CREATE TABLE IF NOT EXISTS w2_installation_credentials(
       credential_hash TEXT PRIMARY KEY, installation_id TEXT NOT NULL, incarnation INTEGER NOT NULL,
       issued_at_ms INTEGER NOT NULL, expires_at_ms INTEGER NOT NULL, revoked_at_ms INTEGER);
+    CREATE TABLE IF NOT EXISTS w2_installation_auth_nonces(
+      nonce_hash TEXT PRIMARY KEY, installation_id TEXT NOT NULL, used_at_ms INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS w2_installation_fences(
       installation_id TEXT NOT NULL, incarnation INTEGER NOT NULL, reason TEXT NOT NULL, fenced_at_ms INTEGER NOT NULL,
       PRIMARY KEY(installation_id,incarnation));
@@ -85,17 +88,14 @@ export function pairInstallation(db,{owner,harness,receiptPublicKeyPem,isolation
       .run(incarnation,isolation,osUid,now,installationId);
   } else {
     installationId=randomBytes(16).toString('base64url'); incarnation=1;
-    db.prepare("INSERT INTO w2_installations VALUES(?,?,?,?,'active',?,?,?,NULL,NULL)")
+    db.prepare(`INSERT INTO w2_installations(installation_id,owner_ref,harness,incarnation,state,isolation,os_uid,paired_at_ms)
+      VALUES(?,?,?,?,'active',?,?,?)`)
       .run(installationId,owner,harness,incarnation,isolation,osUid,now);
   }
-  // The refresh token is the installation's standing pairing secret for this incarnation: it only mints 15-minute access
-  // credentials while the route is active, and re-pair or de-pair replaces or clears it.
-  const refreshToken=randomBytes(32).toString('base64url');
-  db.prepare('UPDATE w2_installations SET refresh_hash=? WHERE installation_id=?').run(sha(refreshToken),installationId);
   if(db.prepare('SELECT 1 FROM w2_installation_keys WHERE installation_id=? AND kid=?').get(installationId,key.kid))
     return rollbackRefusal('receipt_key_reused');
   db.prepare('INSERT INTO w2_installation_keys VALUES(?,?,?,?,?,NULL)').run(installationId,incarnation,key.kid,key.pem,now);
-  return {ok:true,installationId,incarnation,kid:key.kid,isolation,refreshToken,...issueCredential(db,installationId,incarnation,now)};
+  return {ok:true,installationId,incarnation,kid:key.kid,isolation};
 }
 // A reused key after fencing must not leave a half-advanced incarnation: throw so the caller's transaction rolls back.
 function rollbackRefusal(reason) { const error=new Error(reason); error.code=reason; throw error; }
@@ -116,16 +116,22 @@ export function verifyInstallation(db,{installationId,incarnation,credential,now
     qualified:row.isolation===ISOLATION.isolated};
 }
 
-/** Mint a fresh 15-minute access credential from the incarnation's refresh token, only while the installation is active and
- *  the incarnation current (v3:374). Earlier access credentials stay valid until their own expiry. */
-export function refreshCredential(db,{installationId,incarnation,refreshToken,now}) {
+/** The exact bytes an installation signs to prove it holds its current receipt key for one bridge-issued nonce. */
+export const authMessage=({nonce,installationId,incarnation,kid})=>
+  Buffer.from(`dalan-w2-auth\n${nonce}\n${installationId}\n${incarnation}\n${kid}`,'utf8');
+
+/** Mint a 15-minute access credential for an installation that proves possession of its current-incarnation key over a
+ *  fresh bridge nonce. No standing secret leaves the installation's own account: the key never does. Only an active
+ *  installation of the current incarnation gets one (v3:374 "refresh only on an active route"). */
+export function authenticateInstallation(db,{installationId,incarnation,kid,nonce,signature,now}) {
   requireTransaction(db);
-  const row=typeof installationId==='string'?db.prepare('SELECT * FROM w2_installations WHERE installation_id=?').get(installationId):null;
-  if(!row) return {ok:false,reason:'installation_unknown'};
-  if(row.state!=='active') return {ok:false,reason:'installation_revoked'};
-  if(incarnation!==row.incarnation) return {ok:false,reason:'incarnation_superseded'};
-  if(typeof refreshToken!=='string'||!row.refresh_hash||sha(refreshToken)!==row.refresh_hash) return {ok:false,reason:'credential_invalid'};
-  if(!NAT(now)) throw new Error('w2_installation_invalid_input');
+  if(typeof nonce!=='string'||!/^[A-Za-z0-9_-]{32,128}$/.test(nonce)) return {ok:false,reason:'auth_nonce_invalid'};
+  const proof=verifyReceiptSignature(db,{installationId,incarnation,kid,payload:authMessage({nonce,installationId,incarnation,kid}),
+    signature,now});
+  if(!proof.ok) return proof;
+  // Each nonce mints at most one credential, so a proof seen on the wire cannot be replayed.
+  if(db.prepare('INSERT OR IGNORE INTO w2_installation_auth_nonces VALUES(?,?,?)').run(sha(nonce),installationId,now).changes!==1)
+    return {ok:false,reason:'auth_nonce_reused'};
   return {ok:true,installationId,incarnation,...issueCredential(db,installationId,incarnation,now)};
 }
 
@@ -134,7 +140,7 @@ export function depairInstallation(db,{installationId,now,fence=noFence}) {
   const row=db.prepare('SELECT * FROM w2_installations WHERE installation_id=?').get(installationId);
   if(!row) return {ok:false,reason:'installation_unknown'};
   if(row.state!=='active') return {ok:true,already:true};
-  db.prepare("UPDATE w2_installations SET state='revoked',revoked_at_ms=?,refresh_hash=NULL WHERE installation_id=?").run(now,installationId);
+  db.prepare("UPDATE w2_installations SET state='revoked',revoked_at_ms=? WHERE installation_id=?").run(now,installationId);
   fenceIncarnation(db,row,'depaired',now,fence);
   return {ok:true};
 }

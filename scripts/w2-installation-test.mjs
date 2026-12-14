@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
-import {createPrivateKey,generateKeyPairSync,sign} from 'node:crypto';
+import {createPrivateKey,generateKeyPairSync,randomBytes,sign} from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import {test} from 'node:test';
-import {CREDENTIAL_TTL_MS,ISOLATION,KEY_OVERLAP_MS,depairInstallation,describeInstallation,generateReceiptKeyPair,
-  migrateW2Installation,pairInstallation,readInstallationState,refreshCredential,rotateReceiptKey,verifyInstallation,
+import {CREDENTIAL_TTL_MS,ISOLATION,KEY_OVERLAP_MS,authMessage,authenticateInstallation,depairInstallation,describeInstallation,generateReceiptKeyPair,
+  migrateW2Installation,pairInstallation,readInstallationState,rotateReceiptKey,verifyInstallation,
   verifyReceiptSignature,writeInstallationState} from '../src/w2-installation.mjs';
 
 function store(t) {
@@ -15,9 +15,15 @@ function store(t) {
   db.exec('CREATE TABLE fenced(installation_id TEXT, incarnation INTEGER, reason TEXT)');
   const fence=(tx,{installationId,incarnation,reason})=>tx.prepare('INSERT INTO fenced VALUES(?,?,?)').run(installationId,incarnation,reason);
   const tx=fn=>{ db.exec('BEGIN IMMEDIATE'); try { const out=fn(); db.exec('COMMIT'); return out; } catch(e) { db.exec('ROLLBACK'); throw e; } };
-  const pair=(keys,now=1000)=>tx(()=>pairInstallation(db,{owner:'owner-1',harness:'claude',receiptPublicKeyPem:keys.publicKeyPem,
-    isolation:ISOLATION.isolated,osUid:2001,now,fence}));
-  return {db,tx,fence,pair};
+  // Key-proof login: the installation signs a fresh bridge nonce with its current key to get a 15-minute credential.
+  const auth=(keys,{installationId,incarnation,kid},now,nonce=randomBytes(32).toString('base64url'))=>tx(()=>authenticateInstallation(db,
+    {installationId,incarnation,kid,nonce,signature:signWith(keys,authMessage({nonce,installationId,incarnation,kid})),now}));
+  const pair=(keys,now=1000)=>{
+    const p=tx(()=>pairInstallation(db,{owner:'owner-1',harness:'claude',receiptPublicKeyPem:keys.publicKeyPem,
+      isolation:ISOLATION.isolated,osUid:2001,now,fence}));
+    return p.ok?{...p,...auth(keys,p,now)}:p;
+  };
+  return {db,tx,fence,pair,auth};
 }
 const signWith=(keys,payload)=>sign(null,payload,createPrivateKey(keys.privateKeyPem)).toString('base64url');
 
@@ -46,25 +52,32 @@ test('re-pair advances the incarnation and fences the predecessor in the same tr
   assert.equal(tx(()=>verifyInstallation(db,{installationId:first.installationId,incarnation:2,credential:second.credential,now:3001})).ok,true);
 });
 
-test('a credential expires at exactly its TTL; only the current refresh token mints a new one', t => {
-  const {db,tx,pair}=store(t);
-  const p=pair(generateReceiptKeyPair()), id=p.installationId;
+test('a credential expires at exactly its TTL; only a fresh proof by the current key mints a new one', t => {
+  const {db,tx,pair,auth}=store(t);
+  const keys=generateReceiptKeyPair(), p=pair(keys), id=p.installationId;
   assert.equal(tx(()=>verifyInstallation(db,{installationId:id,incarnation:1,credential:p.credential,now:p.expiresAt})).reason,'credential_expired');
-  const r=tx(()=>refreshCredential(db,{installationId:id,incarnation:1,refreshToken:p.refreshToken,now:p.expiresAt+60_000}));
-  assert.equal(r.ok,true,'refresh after the access credential lapsed');
+  const r=auth(keys,p,p.expiresAt+60_000);
+  assert.equal(r.ok,true,'a new proof after the access credential lapsed');
   assert.equal(tx(()=>verifyInstallation(db,{installationId:id,incarnation:1,credential:r.credential,now:p.expiresAt+60_001})).ok,true);
-  assert.equal(tx(()=>refreshCredential(db,{installationId:id,incarnation:1,refreshToken:p.credential,now:1})).reason,'credential_invalid');
-  pair(generateReceiptKeyPair(),p.expiresAt+70_000);
-  assert.equal(tx(()=>refreshCredential(db,{installationId:id,incarnation:1,refreshToken:p.refreshToken,now:p.expiresAt+70_001})).reason,'incarnation_superseded');
-  assert.equal(tx(()=>refreshCredential(db,{installationId:id,incarnation:2,refreshToken:p.refreshToken,now:p.expiresAt+70_001})).reason,'credential_invalid');
+  assert.equal(auth(generateReceiptKeyPair(),p,1).reason,'receipt_signature_invalid','another key cannot log in');
+  const nonce=randomBytes(32).toString('base64url');
+  assert.equal(tx(()=>authenticateInstallation(db,{installationId:id,incarnation:1,kid:p.kid,nonce:randomBytes(32).toString('base64url'),
+    signature:signWith(keys,authMessage({nonce,installationId:id,incarnation:1,kid:p.kid})),now:2})).reason,'receipt_signature_invalid','proof is bound to its nonce');
+  assert.equal(auth(keys,p,3,'short').reason,'auth_nonce_invalid');
+  const once=randomBytes(32).toString('base64url');
+  assert.equal(auth(keys,p,4,once).ok,true); assert.equal(auth(keys,p,5,once).reason,'auth_nonce_reused','a proof cannot be replayed');
+  const next=generateReceiptKeyPair(), second=pair(next,p.expiresAt+70_000);
+  assert.equal(auth(keys,p,p.expiresAt+70_001).reason,'incarnation_superseded');
+  assert.equal(auth(keys,{...p,incarnation:2},p.expiresAt+70_001).ok,false,'the old key cannot claim the new incarnation');
+  assert.equal(auth(next,second,p.expiresAt+70_001).ok,true);
 });
 
 test('de-pair revokes on the next operation; pairing again makes a new installation', t => {
-  const {db,tx,fence,pair}=store(t);
-  const p=pair(generateReceiptKeyPair());
+  const {db,tx,fence,pair,auth}=store(t);
+  const keys=generateReceiptKeyPair(), p=pair(keys);
   assert.equal(tx(()=>depairInstallation(db,{installationId:p.installationId,now:1500,fence})).ok,true);
   assert.equal(tx(()=>verifyInstallation(db,{installationId:p.installationId,incarnation:1,credential:p.credential,now:1501})).reason,'installation_revoked');
-  assert.equal(tx(()=>refreshCredential(db,{installationId:p.installationId,incarnation:1,refreshToken:p.refreshToken,now:1501})).reason,'installation_revoked');
+  assert.equal(auth(keys,p,1501).reason,'installation_revoked');
   assert.equal(db.prepare("SELECT reason FROM fenced").get().reason,'depaired');
   const again=pair(generateReceiptKeyPair(),1600);
   assert.notEqual(again.installationId,p.installationId); assert.equal(again.incarnation,1);
@@ -101,9 +114,9 @@ test('non-Ed25519 receipt keys are refused', t => {
 test('raw credentials never reach the Store', t => {
   const {db,pair}=store(t);
   const p=pair(generateReceiptKeyPair());
-  const dump=JSON.stringify(['w2_installations','w2_installation_keys','w2_installation_credentials','w2_installation_fences']
+  const dump=JSON.stringify(['w2_installations','w2_installation_keys','w2_installation_credentials','w2_installation_auth_nonces','w2_installation_fences']
     .flatMap(name=>db.prepare(`SELECT * FROM ${name}`).all()));
-  assert.equal(dump.includes(p.credential),false); assert.equal(dump.includes(p.refreshToken),false);
+  assert.equal(typeof p.credential,'string'); assert.equal(dump.includes(p.credential),false);
 });
 
 test('same-UID setups are visibly unqualified', t => {
