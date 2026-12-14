@@ -175,6 +175,7 @@ try {
   let enteredDestination=false, resumeDestination;
   const destination=new Promise(resolve=>{resumeDestination=resolve;});
   const store={
+    verificationSettling:()=>false,
     get:id=>({request_id:id,target_worker:'dot',status,delivery_mode:'none'}),
     holdingBreak:()=>{if(failBreakRead)throw Error('synthetic break storage fault');return activeBreak;},
     recordFetched(){if(failRecord)throw Error('synthetic storage fault');},
@@ -239,6 +240,7 @@ try {
     let status=path==='immediate'?'finished':'claimed',failSummary=true,offerAttention=false;
     const report={status:'finished',report_summary:'original report',outcome:'provider_refusal',report_result:'exact refusal text'};
     const store={
+      verificationSettling:()=>false,
       get:()=>({request_id:'fixture',status,target_worker:'dot',delivery_mode:'none'}),
       recordFetched:()=>calls.push('fetched'),
       recordConsumed:()=>calls.push('consumed'),
