@@ -942,8 +942,12 @@ async function main() {
       } catch(error) {
         if(dryRun&&error.kind==='http'&&error.http_status===404) throw new Error('bridge does not support the safe /submit-preview route; no submission was attempted');
         if(error.kind==='http'&&error.http_status===400&&!error.fix&&!error.verdict&&/^invalid assignment\b/.test(error.message)) error.fix=['correct the job, then run the same dalan submit command again',`a valid example: ${JOB_EXAMPLE_URL}`];
-        if(activeW2&&error.request_certainty==='unconfirmed')
-          error.fix=[`check original admission without resubmitting: ${cli} get ${id} --w2-admission`,...(Array.isArray(error.fix)?error.fix:[])];
+        if(activeW2&&error.request_certainty==='unconfirmed') {
+          const recovery=`check original admission without resubmitting: ${cli} get ${id} --w2-admission`;
+          error.fix=[recovery,...(Array.isArray(error.fix)?error.fix:[])];
+          // Keep the receipt's local ID for human output; this does not change the JSON error envelope.
+          if(!dryRun&&error.kind==='http') error.unconfirmedSubmit={id,recovery};
+        }
         // Refused (400): the bridge stored nothing, so a receipt this call created goes too.
         if(fresh&&!activeW2&&error.kind==='http'&&error.request_certainty!=='unconfirmed'&&
           !error.requester_advice?.some(item=>item.code==='owner_access_unavailable')&&
@@ -1615,6 +1619,11 @@ async function main() {
 // Human error text. A refused assignment that only failed the schema check reads like any other error: the cause, one
 // fix with the example, and "nothing was queued". Byte counts are shown only when the bridge measured the brief.
 function humanError(e) {
+  if(e.kind==='http'&&e.request_certainty==='unconfirmed'&&e.unconfirmedSubmit) {
+    const {id,recovery}=e.unconfirmedSubmit;
+    const httpStatus=Number.isInteger(e.http_status)?` (HTTP ${e.http_status})`:'';
+    return `dalan: admission unknown for request ${id}${httpStatus}\ndalan: fix: ${recovery}`;
+  }
   const fixFor=r=>r.code==='invalid_schema'&&r.field==='assignment'?{...r,fix:`add the missing fields; a valid example: ${JOB_EXAMPLE_URL}`}:r;
   let fix=e.fix, verdict=e.verdict&&Array.isArray(e.reasons)?e:null;
   let message=e.message;

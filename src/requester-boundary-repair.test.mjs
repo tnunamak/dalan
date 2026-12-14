@@ -7,6 +7,7 @@ import {runInNewContext} from 'node:vm';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {adminRequestContext,ownerAccessError,publicOwnerDenial,requesterErrorFields,requesterTransportFields} from './requester-advice.mjs';
+import {safeRequesterAdvice} from './requester-advice.mjs';
 import {asFreshAcpIntent,ownerToken} from './owner-capability.mjs';
 import {cliError} from './mcp-stdio.mjs';
 import {requesterEvidenceOffer} from './requester-evidence-offer.mjs';
@@ -41,6 +42,77 @@ test('real CLI HTTP wrapper sees one committed effect and an aborted reply, reta
     return true;
   });
   assert.equal(sends,1);assert.deepEqual([...effects],['original_fixture_01']);
+});
+
+// Inject response bytes into the actual requester wrapper, then exercise the original-submit
+// error branch and the human formatter without loading or running the CLI.
+function formatW2HttpSubmit(httpStatus, certainty) {
+  const source=readFileSync(new URL('../bin/dot-worker.mjs',import.meta.url),'utf8');
+  const start=source.indexOf('function request('),end=source.indexOf('function download(');
+  const humanStart=source.indexOf('function humanError('),humanEnd=source.indexOf('main().catch(');
+  const w2Start=source.indexOf("if(dryRun&&error.kind==='http'&&error.http_status===404)");
+  const w2End=source.indexOf('// Refused (400):',w2Start);
+  assert.ok(start>=0&&end>start&&humanStart>=0&&humanEnd>humanStart&&w2Start>=0&&w2End>w2Start);
+  const id='original_http_fixture_01';
+  const seen=[];
+  const http={request(options,receive){
+    const req=new EventEmitter();
+    req.setTimeout=()=>{};
+    req.end=body=>{
+      seen.push([options.socketPath,options.path,options.method,JSON.parse(body).assignment.request_id]);
+      const response=new EventEmitter();
+      response.statusCode=httpStatus;
+      receive(response);
+      response.emit('data',JSON.stringify({
+        error:'invalid assignment: fictional bridge reply',
+        request_certainty:certainty,
+        request_id:'unrelated_reply_fixture_02',
+      }));
+      response.emit('end');
+    };
+    return req;
+  }};
+  const {request,humanError,applyW2Error}=runInNewContext(
+    source.slice(start,end)+source.slice(humanStart,humanEnd)+
+      `function applyW2Error(error,id) { const activeW2=true,dryRun=false,cli='dalan'; ${source.slice(w2Start,w2End)} }\n({request,humanError,applyW2Error})`,
+    {http,Buffer,socket:'/inert',supportMode:false,adminSocketPathError:()=>null,adminRequestContext,requesterTransportFields,safeRequesterAdvice,
+      JOB_EXAMPLE_URL:'https://fixture.invalid/job.json'},
+  );
+  return {id,seen,send:()=>request('/submit','POST',{assignment:{request_id:id}}),humanError,applyW2Error};
+}
+
+test('unconfirmed HTTP submit names the original request and admission check, never a new submission',async()=>{
+  const fixture=formatW2HttpSubmit(400,'unconfirmed');
+  await assert.rejects(fixture.send(),error=>{
+    assert.equal(error.kind,'http');
+    assert.equal(error.http_status,400);
+    assert.equal(error.request_certainty,'unconfirmed');
+    fixture.applyW2Error(error,fixture.id);
+    const recovery=`check original admission without resubmitting: dalan get ${fixture.id} --w2-admission`;
+    assert.deepEqual(Array.from(error.fix),[
+      recovery,'correct the job, then run the same dalan submit command again','a valid example: https://fixture.invalid/job.json',
+    ],'the existing error.fix wire shape is unchanged');
+    const text=fixture.humanError(error);
+    assert.match(text,new RegExp(`admission unknown.*${fixture.id}`,'i'));
+    assert.ok(text.includes(recovery),text);
+    assert.doesNotMatch(text,/nothing was queued|run the same dalan submit|new submission|unrelated_reply_fixture_02/i);
+    return true;
+  });
+  assert.deepEqual(fixture.seen,[['/inert','/submit','POST',fixture.id]],'never retry or fetch on this path');
+});
+
+test('a definite HTTP refusal keeps the existing human refusal and correction hint',async()=>{
+  const fixture=formatW2HttpSubmit(400,'declined');
+  await assert.rejects(fixture.send(),error=>{
+    fixture.applyW2Error(error,fixture.id);
+    const text=fixture.humanError(error);
+    assert.match(text,/invalid assignment: fictional bridge reply/);
+    assert.match(text,/nothing was queued or changed/);
+    assert.match(text,/correct the job, then run the same dalan submit command again/);
+    assert.doesNotMatch(text,/admission unknown|--w2-admission|unrelated_reply_fixture_02/i);
+    return true;
+  });
+  assert.deepEqual(fixture.seen,[['/inert','/submit','POST',fixture.id]]);
 });
 
 test('no-body MCP read, validation preview and mutation produce typed but different certainty',()=>{
