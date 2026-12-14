@@ -10,6 +10,7 @@ import {
 } from './gozar-routes.mjs';
 import { cancelRouteSetup, muteableTerminal, runRouteSetup, safeRouteOutput } from './route-setup.mjs';
 import { inspectRouteSetting, writeRouteSetting } from './route-setting.mjs';
+import { requesterClientProfile } from './requester-client-profile.mjs';
 
 export const SWITCH_NOTE = 'Next: run `dalan try --public`, then in your MCP client remove the trial connector and add the new URL it prints; a new address cannot reuse the trial sign-in.';
 export const ROUTE_ID = 'dalan-main';
@@ -21,12 +22,26 @@ export function parseSetupArgs(argv) {
     const arg = argv[i];
     if (arg === '--route') { out.route = argv[++i]; if (out.route === undefined) throw new Error('--route needs a name'); } else if (arg.startsWith('--route=')) out.route = arg.slice(8);
     else if (arg === '--cancel') { out.cancel = argv[++i]; if (!out.cancel) throw new Error('--cancel needs the setup operation ID'); }
+<<<<<<< HEAD
     else if (arg === '--client') { out.client = argv[++i]; if (!out.client) throw new Error('--client needs a name'); } else if (arg.startsWith('--client=')) out.client = arg.slice(9);
     else if (arg === '--write') out.write = true;
     else throw new Error(`unknown option ${arg}; usage: dalan setup [--route NAME | --cancel OPERATION_ID | --client NAME [--write]]`);
   }
   if ([out.cancel, out.route, out.client].filter(value => value !== undefined).length > 1) throw new Error('Choose exactly one of --cancel, --route or --client.');
   if (out.write && out.client === undefined) throw new Error('--write needs --client NAME.');
+=======
+    else if (arg === '--client') {
+      if (out.client !== undefined) throw new Error('Choose only one requester client profile.');
+      out.client = argv[++i];
+      if (!out.client || out.client.startsWith('--')) throw new Error('--client needs a requester client profile name');
+    }
+    else throw new Error(`unknown option ${arg}; usage: dalan setup [--route NAME | --cancel OPERATION_ID | --client NAME]`);
+  }
+  if (out.cancel && out.route !== undefined) throw new Error('Choose either --cancel or --route.');
+  if (out.client !== undefined && (out.route !== undefined || out.cancel !== undefined)) {
+    throw new Error('Choose either --client, --cancel, or --route.');
+  }
+>>>>>>> origin/main
   return out;
 }
 
@@ -65,8 +80,17 @@ export async function runSetup({
   argv = [], env = process.env, out = process.stdout, input = process.stdin, interactive = Boolean(process.stdin.isTTY), gozar, gozarHome, answers, port = DEFAULT_PORT,
 } = {}) {
   const say = safeRouteOutput(out);
+<<<<<<< HEAD
   const { route: routeName, cancel, client, write } = parseSetupArgs(argv);
   if (client !== undefined) return runClientSetup({ client, write, env, say });
+=======
+  const { route: routeName, cancel, client } = parseSetupArgs(argv);
+  if (client !== undefined) {
+    // Print configuration without looking at any client settings or resolving a public route.
+    out.write(JSON.stringify(requesterClientProfile(client).setup(env), null, 2) + '\n');
+    return { route: null, changed: false, client };
+  }
+>>>>>>> origin/main
   const found = inspectRouteSetting(env);
   if (!cancel && found.state === 'legacy') {
     say('A saved 0.6 route setting exists. It is left untouched. Moving it to Gozar is a separate, journaled step that keeps the same address; setup never rewrites it.');
