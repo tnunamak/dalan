@@ -2,6 +2,15 @@
 
 This file lists user-visible changes, newest first. Check the section for your target release before you upgrade.
 
+## 0.9.80
+
+Agents that hand work to Dalan through its MCP tools get a fair-use allowance, results show what kind of evidence their checks produced, and finished results are kept for at least 30 days.
+
+- Requester allowance: an agent requester that submits through the MCP tools without the owner key may have 1 live text job and start 3 per 10 minutes. Past that, it gets a typed refusal that says when to retry. Owners set `requester_allowance` in limits.json to `{"max_live": N, "max_per_window": N, "window_minutes": N}`, or to `"off"` (#984).
+- `dalan get` shows the evidence class for each check: `attested_exit` (the check's exit code), `observed_cases` (test cases seen), or `none` (#984).
+- A finished result records a 30-day retention floor, and `dalan get` shows the date it is kept until (#984).
+- The bridge database stays at schema 83.
+
 ## 0.9.79
 
 Results reach the T3 thread that asked for them again, and a hosted worker is woken again for jobs that went back to the queue.
