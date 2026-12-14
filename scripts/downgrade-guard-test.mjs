@@ -170,6 +170,9 @@ try {
     const retry=candidate.submit(originalJob,{mode:'none'},null,'original fixture owner',false,null,
       'normal',null,originalJob,null,undefined,null,'none',null,null,'original command');
     assert.deepEqual(retry,{...original,duplicate:true});
+    // The candidate has migrated but holds no new work yet: this is the state a failed update rolls back from.
+    candidate.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    const migratedOnly=fs.readFileSync(database);
     const newer={...originalJob,request_id:'rollback_candidate_work'};
     candidate.submit(newer,{mode:'none'},null,'candidate fixture owner',false,null,'normal',null,newer,null,
       undefined,null,'none',null,null,'candidate command',null,null,null,null,null,null,null,undefined,
@@ -193,6 +196,10 @@ try {
       phase:'switched',home:rollbackHome,oldReceipt,oldRepo,oldVersion:'0.9.0',snapshot:folder,
       unitFile:null,oldUnit:null,oldCatalogs:{},
     }),{mode:0o600});
+    // Work made after the saved copy blocks the rollback (e34d7ed1): nothing changes and the candidate history stays.
+    assert.throws(()=>recoverService({home:rollbackHome}),/rollback_past_new_commit/);
+    assert.deepEqual(fs.readFileSync(database),candidateBytes,'a refused rollback must leave the live database untouched');
+    fs.writeFileSync(database,migratedOnly);
     assert.deepEqual(recoverService({home:rollbackHome}),{outcome:'recovered'});
     assert.equal(fs.realpathSync(path.join(rollbackHome,'current')),fs.realpathSync(oldRepo));
     assert.deepEqual(fs.readFileSync(database),oldBytes,'restore must recover the actual pre-upgrade file bytes');

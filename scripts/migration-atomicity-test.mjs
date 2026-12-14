@@ -34,7 +34,8 @@ async function midMigrationFailure(name, file, seed) {
     seeded.close();
     assert.throws(() => new Store(file), /worker_calls_v35 already exists/);
     db = new DatabaseSync(file);
-    assert.equal(db.prepare('SELECT count(*) n FROM bridge_state').get().n, 0, 'failed migration recorded no profile state');
+    // The trusted-clock high-water mark is monotonic safety state the Store records on open, whatever the schema does.
+    assert.equal(db.prepare("SELECT count(*) n FROM bridge_state WHERE key<>'w1_trusted_time_high_water'").get().n, 0, 'failed migration recorded no profile state');
     assert.deepEqual(snapshot(db), before, 'failed migration must roll back every schema, attribution and version write');
     db.exec('DROP TABLE worker_calls_v35'); db.close(); db = null;
     current = new Store(file);
