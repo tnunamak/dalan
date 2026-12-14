@@ -1,16 +1,23 @@
 import { deriveResultFields, explainUnrunVerification, withCheckEvidence } from './delegated-result-fields.mjs';
 import { readFrozenRequirements } from './delegated-frozen-requirements.mjs';
 
-export const BUSY_FINISH_REPLAY=Symbol('busy finish replay');
-
-// This legacy envelope declares an unordered set of artifact IDs. The
-// finalized patch digest is already bound in delegated receipts.
-export function canonicalBusyFinishAttachments(ids) {
+// A finish names an unordered set of artifact IDs. The finalized patch digest
+// is already bound in delegated receipts.
+export function canonicalFinishAttachments(ids) {
   return Array.isArray(ids)&&ids.every(id=>typeof id==='string'&&id.length>0)
     ? JSON.stringify([...new Set(ids)].sort()) : null;
 }
 
-export function readPrivateBusyFinishReplay(db,requestId,reportId) {
+// The one replay identity for a repeated finish (v3 W5.3 item 2): outcome,
+// exact result bytes and the canonical attachment set. The display summary,
+// runs and session are not part of it. null means the finish cannot replay.
+export function finishReplayIdentity({outcome,result,attachmentSet}) {
+  return typeof attachmentSet==='string'?JSON.stringify([outcome,result,attachmentSet]):null;
+}
+
+// Each report keeps its submitted outcome and attachment set at first
+// acceptance. The field name predates ordinary finishes; stored rows keep it.
+export function readPrivateFinishReplay(db,requestId,reportId) {
   const row=db.prepare(`SELECT json_extract(fields,'$._busy_finish_replay') replay
     FROM delegated_results WHERE request_id=? AND report_id=?`).get(requestId,reportId);
   return row?.replay==null?undefined:JSON.parse(row.replay);
@@ -104,7 +111,7 @@ function bridgeVerificationFacts(db, requestId, receipt, finalDiff) {
   return {execution:identity.execution,checks:[...latest.values()],skipped};
 }
 
-export function recordDelegatedResult(db,{requestId,receipt,notificationId,at,outcome,reason,implementation,evidence,sealedCandidate,materializedCandidate}) {
+export function recordDelegatedResult(db,{requestId,receipt,notificationId,at,outcome,reason,implementation,evidence,sealedCandidate,materializedCandidate,replay}) {
   if(typeof requestId!=='string'||!requestId) throw new Error('delegated result requires its request id');
   if(!db.isTransaction) throw new Error('delegated result requires the report transaction');
   const candidateDigest=sealedCandidate?.sha256??null;
@@ -128,9 +135,8 @@ export function recordDelegatedResult(db,{requestId,receipt,notificationId,at,ou
   if(implementation) fields.verification=explainUnrunVerification(fields.verification,
     bridgeVerificationFacts(db,requestId,receipt,candidateDigest??evidence?.diff_sha256));
   const frozen=readFrozenRequirements(db,requestId);
-  const attachmentSet=evidence?.[BUSY_FINISH_REPLAY];
-  if(!frozen&&outcome==='completed'&&sealedCandidate&&typeof attachmentSet==='string')
-    fields._busy_finish_replay={version:1,attachment_set:attachmentSet};
+  if(typeof replay?.attachmentSet==='string')
+    fields._busy_finish_replay={version:1,attachment_set:replay.attachmentSet,outcome:replay.outcome};
   if(frozen) fields.verification={...fields.verification,state:'not_run',reason:'verification_pending'};
   // A job that sealed no change has nothing for any plan to check. Say so,
   // rather than blaming a missing owner plan that may well exist (Amendment 3).

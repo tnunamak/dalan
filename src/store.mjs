@@ -61,7 +61,7 @@ import {answerProtocolQuestion,cancelProtocolJob} from './protocol-owner-mutatio
 import {defineProtocolRetentionInTransaction,assertProtocolAvailable as checkProtocolAvailable} from './protocol-retention.mjs';
 import {migrateProtocolDelivery} from './protocol-delivery-driver.mjs';
 import {migrateProtocolStopObserver} from './protocol-stop-observer.mjs';
-import { canonicalBusyFinishAttachments, migrateDelegatedResults, guardDelegatedDeliveryStates, recordDelegatedResult, readDelegatedResult, readPrivateBusyFinishReplay } from './delegated-results-store.mjs';
+import { canonicalFinishAttachments, finishReplayIdentity, migrateDelegatedResults, guardDelegatedDeliveryStates, recordDelegatedResult, readDelegatedResult, readPrivateFinishReplay } from './delegated-results-store.mjs';
 import { HOST_CHECK_EVIDENCE_SCOPE, isBridgeVerified } from './delegated-result-fields.mjs';
 import { delegatedCandidate, migrateDelegatedReceipts, recordDelegatedReceipts, recordDelegatedUse } from './delegated-receipts-store.mjs';
 import { bindFinishMaterialization, FINISH_MATERIALIZATION } from './delegated-materialized-candidate.mjs';
@@ -5771,15 +5771,15 @@ export class Store {
     ({outcome,summary}=this.finishPatchOutcome(id,claimId,outcome,summary));
     const old=this.db.prepare('SELECT * FROM reports WHERE request_id=?').get(id);
     if(old) {
-      const replay=readPrivateBusyFinishReplay(this.db,id,old.receipt_id);
-      if(replay!==undefined) {
-        const attachmentSet=canonicalBusyFinishAttachments(replayArtifactIds);
-        if(replay?.version!==1||attachmentSet===null||old.outcome!==submittedOutcome||
-          old.result!==result||replay.attachment_set!==attachmentSet) {
-          throw new Error(JSON.stringify({error:'already_accepted',message:'This finish already has a different stored result or attachment set.',
-            request_id:id,receipt_id:old.receipt_id}));
-        }
-      } else if(old.outcome!==outcome||old.summary!==summary||old.result!==result) throw new Error('contradictory report: this request already has a different stored report, which is kept; do not call finish again with other text. Call list_pending for your next job.');
+      // A changed display summary replays; the first accepted summary stays. A report stored
+      // before its attachment set was kept compares its stored outcome and exact result only.
+      const replay=readPrivateFinishReplay(this.db,id,old.receipt_id), attachmentSet=canonicalFinishAttachments(replayArtifactIds);
+      const stored=replay===undefined?finishReplayIdentity({outcome:old.outcome,result:old.result,attachmentSet}):
+        replay?.version===1?finishReplayIdentity({outcome:replay.outcome??old.outcome,result:old.result,attachmentSet:replay.attachment_set}):null;
+      const submitted=finishReplayIdentity({outcome:replay===undefined?outcome:submittedOutcome,result,attachmentSet});
+      if(submitted===null||stored!==submitted) throw new Error(JSON.stringify({error:'already_accepted',
+        message:'This request already has a different accepted outcome, result or attachment set, which is kept. Do not call finish again with other text; call list_pending for your next job.',
+        request_id:id,receipt_id:old.receipt_id}));
       const completionWarning=old.workspace_evidence?JSON.parse(old.workspace_evidence)?.implementation_completion_warning:null; return {...(completionWarning?{completion_warning:completionWarning}:{}),receipt_id:old.receipt_id,request_id:id,duplicate:true,late:!!old.late,...Store.resultAuthority(!!old.late)};
     }
     checkFinishResult(result,summary,{allowExplicitEmpty:outcome!=='completed'});
@@ -5860,7 +5860,7 @@ export class Store {
     this.db.prepare('INSERT INTO notifications(id,kind,request_id,created_at) VALUES(?,?,?,?)').run(notificationId,this.deliveryKind(id,'t3'),id,this.stamp());
     recordDelegatedResult(this.db,{requestId:id,receipt,notificationId,at:iso(recordedAt),outcome,
       reason:blockedReportReason(summary),implementation:a.execution_scope==='implementation',evidence,sealedCandidate,
-      materializedCandidate:materialization?.candidate});
+      materializedCandidate:materialization?.candidate,replay:{outcome:submittedOutcome,attachmentSet:canonicalFinishAttachments(replayArtifactIds)}});
     recordDelegatedReceipts(this.db,{reportId:receipt,requestId:id,claimId,epoch:claim.epoch,
       notificationId,at:iso(recordedAt),candidate:sealedCandidate});
     this.updatePickupClock(claim.worker);
