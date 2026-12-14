@@ -552,6 +552,7 @@
   "node --test scripts/w5-admission-contribution-test.mjs",
   "node --test scripts/delegated-result-receipts-test.mjs",
   "node scripts/smooth-at-cap-test.mjs",
+  "node scripts/adaptive-lanes-retired-test.mjs",
   "node scripts/offer-refusal-replay-e2e.mjs",
   "node --test scripts/owner-attention-hardening-test.mjs",
   "node --test scripts/dispatch-deadline-store-test.mjs",
