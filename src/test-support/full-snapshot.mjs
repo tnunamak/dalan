@@ -25,6 +25,12 @@ const unscopedCompared=new Set(['relationships','continuing_subagents','hosted_r
 // Only these two attachment tables use work as the assignment foreign identity.
 const workScoped=new Set(['local_attachment_bindings','local_attachment_receipts']);
 
+// A retiring upload can outlive its artifact metadata row. A durable charge
+// names its exact generation; existing metadata can also tie the same ID and path
+// to a job. Include both bindings if inconsistent, so the oracle never hides a
+// bad attributable row. Completely unattributed cleanup has no owning work.
+const retirementScoped=new Set(['workspace_artifact_retirements','workspace_orphan_retirement_charges']);
+
 export function fullSnapshot(db,id) {
   const out={};
   const quote=name=>'"'+name.replaceAll('"','""')+'"';
@@ -37,6 +43,20 @@ export function fullSnapshot(db,id) {
       :'rowid';
     const key=columns.includes('request_id')?'request_id':columns.includes('job')?'job':workScoped.has(name)&&columns.includes('work')?'work':null;
     if(key) { out[name]=db.prepare(`SELECT * FROM ${quote(name)} WHERE ${key}=? ORDER BY ${order}`).all(id); continue; }
+    if(retirementScoped.has(name)) {
+      out[name]=db.prepare(`SELECT r.* FROM ${quote(name)} r WHERE
+        EXISTS(SELECT 1 FROM workspace_upload_retirement_charges c WHERE c.request_id=?1
+          AND c.artifact_id=r.artifact_id AND c.path=r.path AND c.file_identity=r.file_identity)
+        OR EXISTS(SELECT 1 FROM artifacts a WHERE a.request_id=?1 AND a.id=r.artifact_id AND a.path=r.path)
+        ORDER BY ${order}`).all(id);
+      continue;
+    }
+    if(name==='workspace_upload_stage_owners') {
+      out[name]=db.prepare(`SELECT s.* FROM ${quote(name)} s
+        WHERE EXISTS(SELECT 1 FROM artifacts a WHERE a.request_id=? AND a.id=s.artifact_id)
+        ORDER BY ${order}`).all(id);
+      continue;
+    }
     if(unscopedCompared.has(name)) { out[name]=db.prepare(`SELECT * FROM ${quote(name)} ORDER BY ${order}`).all(); continue; }
     if(!unscopedIgnored.has(name)) throw new Error(`full snapshot cannot scope table ${name}: add a request_id/job column or list it`);
   }
