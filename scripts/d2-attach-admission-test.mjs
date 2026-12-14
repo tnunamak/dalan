@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { mkdtemp, mkdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -157,12 +158,15 @@ function verifyReservationContention() {
 
 const env={HOME:home,DALAN_HOME:home,DALAN_PORT:'0',DALAN_BIND_HOST:'127.0.0.1',
   DALAN_AUTH_MODE:'builtin',DALAN_TEST_OAUTH:'1',DALAN_LEGACY_PROFILE:'1',DALAN_ENABLE_WORKSPACE:'0',DOT_ACP_SOCKET:socket,DOT_ACP_SECRET_FILE:secretFile,
-  DOT_ACP_STATE_DIR:join(home,'sessions'),DOT_ACP_HEARTBEAT_MS:'50'};
+  DOT_ACP_WORKER:'dot',DOT_ACP_STATE_DIR:join(home,'sessions'),DOT_ACP_HEARTBEAT_MS:'50'};
 const serverEnv={...env,PATH:process.env.PATH};
 let server,serverExited,adapter;
 try {
   verifyReservationContention();
   execFileSync(process.execPath,[fileURLToPath(new URL('../bin/dalan.mjs',import.meta.url)),'init','--worker','dot','--public-url','http://127.0.0.1:4200'],{env,cwd:process.cwd(),stdio:'pipe'});
+  // A job queued for a worker missing from workers.json is cancelled at startup (v3 W6.1), so register lark too.
+  const workersFile=join(home,'.config','dalan','workers.json'),profile=JSON.parse(readFileSync(workersFile,'utf8'));
+  profile.workers.lark={repos:[]};writeFileSync(workersFile,JSON.stringify(profile,null,2));
   await mkdir(data,{recursive:true});
   const store=new Store(dbPath);
   try {
