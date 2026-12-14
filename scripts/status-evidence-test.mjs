@@ -8,6 +8,7 @@ import os from 'node:os';
 import { mkdtemp, mkdir, rm } from 'node:fs/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { Store } from '../src/store.mjs';
+import { formatStatusSummary } from '../src/status-summary.mjs';
 
 const repo = path.resolve(new URL('..', import.meta.url).pathname);
 const home = await mkdtemp(path.join(os.tmpdir(), 'dalan-status-evidence-'));
@@ -25,6 +26,54 @@ const runCli = args => new Promise((resolve, reject) => {
 });
 let admin;
 let legacyStatus = false;
+
+function checkPickupGuidance() {
+  const opts = { home: '/fixture-bridge', now };
+  const render = snapshot => {
+    const before = structuredClone(snapshot);
+    const text = formatStatusSummary(snapshot, opts);
+    assert.deepEqual(snapshot, before, 'plain status does not alter the snapshot or queue');
+    const next = text.split('\n').find(line => line.startsWith('Next: '));
+    assert.match(next, /dalan status --request REQUEST_ID --json/);
+    assert.doesNotMatch(next, /\bdalan (?:resume|cancel|abandon|submit)\b/);
+    assert.doesNotMatch(text, /\bin progress\b|\bworker (?:is )?running\b/i);
+    return { next, text };
+  };
+  const queued = [{ status: 'queued', count: 1 }];
+  const ready = {
+    paused: false,
+    counts: queued,
+    worker_pull_offers: { fixture: { ready_queued: 1, free_lanes: 1 } },
+    by_worker: { fixture: {
+      counts: queued,
+      event_subscription: { last_callback_2xx_at: new Date(now).toISOString(), eligible_queued: 1 },
+      pickup: { open: 1, lapsed: 0, eligible_not_woken: 0 },
+    } },
+  };
+  const woke = render(ready);
+  assert.match(woke.next, /ready work is queued and unclaimed.*wake alone does not prove pickup/);
+  assert.match(woke.text, /1 queued/);
+  assert.doesNotMatch(woke.text, /\b1 claimed\b/);
+
+  const claimed = [{ status: 'claimed', count: 1 }];
+  const lease = render({ paused: false, counts: claimed, by_worker: { fixture: {
+    counts: claimed, start: { open: 1, lapsed: 0, not_observable: 0 },
+  } } });
+  assert.match(lease.text, /1 claimed.*first work: 1 awaiting observation/);
+  assert.match(lease.next, /a claim does not show that work started/);
+  const unobservable = render({ paused: false, counts: claimed, by_worker: { fixture: { counts: claimed } } });
+  assert.match(unobservable.text, /1 claimed.*first-work observation unavailable/);
+
+  assert.match(render({ paused: false, counts: queued }).next, /work is queued.*does not confirm readiness/);
+  const unknown = render({ by_worker: { fixture: {} } });
+  assert.match(unknown.text, /queue count unknown/);
+  assert.match(unknown.next, /pickup state is unknown/);
+  const held = render({ ...ready, paused: true });
+  assert.match(held.text, /1 queued/);
+  assert.match(held.next, /dispatch is paused; queued jobs stay queued/);
+  assert.doesNotMatch(held.next, /ready work is queued/);
+  console.log('PASS plain pickup guidance keeps wake, claim, observed first work, pause and unknown separate');
+}
 
 function checkRewakeHops() {
   const db = new DatabaseSync(':memory:');
@@ -108,6 +157,7 @@ function checkAdmissionEvidence() {
 }
 
 try {
+  checkPickupGuidance();
   checkRewakeHops();
   checkAdmissionEvidence();
   await mkdir(path.dirname(socket), { recursive: true, mode: 0o700 });

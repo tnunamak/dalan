@@ -4,25 +4,32 @@ Use this page when a job is not moving and you need to find out why.
 
 ## A job nobody picks up
 
-Queuing a job does not start the worker. A hosted agent acts only when messaged; a pull worker acts only when something wakes a run. See [docs/pull-workers.md](../pull-workers.md) for how workers are woken.
+Read the exact job first. Replace `REQUEST_ID` with the ID from submit, and use the same bridge home:
 
-Check the bridge and the queue:
+```sh
+dalan status --request REQUEST_ID --json
+```
+
+Queuing a job does not start a worker. A wake accepted by its delivery route is not a claim. A claim records that the worker took the job; it does not prove the worker made its first substantive call. If a start observation is absent or unavailable, treat the start as unknown.
+
+Read the status before deciding what to do:
+
+- **Ready and unclaimed:** The bridge sees eligible work waiting. Check how that worker receives work in the [pull worker guide](../pull-workers.md). An accepted wake is not evidence that the worker took this job.
+- **Claimed:** Check the exact job for a first-work observation and progress. Use `dalan get REQUEST_ID --json` for the claim and job history. Do not assume a running worker from the claim alone.
+- **Paused:** Dispatch is held and queued jobs stay queued. Leave the original job in place. Only the operator should decide whether and when to resume dispatch.
+- **Unknown:** The status has not established readiness or pickup. The exact job and the read-only checks below can help; do not interpret missing evidence as either a confirmed start or a reason to requeue.
+
+Use these read-only checks for context:
 
 ```sh
 dalan status --explain
 dalan status --json
-dalan status --request REQUEST_ID --json
-```
-
-`status --explain` describes the bridge state; `--json` shows queue counts, per-worker state (`dispatch`, `free_lanes`, subscriptions) and dispatch state: `dispatch_gap` (free lanes and queued work — the worker should claim), `supply_gap` (nothing queued), `full`, `paused` or `unknown`. Then check the surroundings:
-
-```sh
-dalan connect list          # is the worker connected at all?
-dalan worker list WORKER    # does the worker have the repositories the job needs?
+dalan connect list          # what connections does the bridge know about?
+dalan worker list WORKER    # what is this worker allowed to use?
 dalan breaks --json         # is a usage break holding re-wakes?
 ```
 
-A paused bridge holds dispatch until `dalan resume`. If the job must move now, cancel it and resubmit: `dalan cancel REQUEST_ID --reason "stuck"`.
+Dispatch summaries can be `dispatch_gap`, `supply_gap`, `full`, `paused`, or `unknown`. They describe the bridge, not whether this particular worker has started the exact job. Do not cancel or resubmit simply because progress is missing.
 
 ## A refused job
 
