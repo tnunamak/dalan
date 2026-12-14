@@ -1,5 +1,6 @@
 import { workerRunEvidenceLines } from './worker-runs.mjs';
 import { verificationLines } from './forge-verification.mjs';
+import { ordinaryRetentionStatement } from './ordinary-retention.mjs';
 
 // The short terminal view of `dalan get`. Report text comes from a worker, so the caller prints it through
 // terminalSafe. A job that is not finished gets the command that moves it on, never a decision.
@@ -23,6 +24,7 @@ export function formatGetSummary(job, { id, cli }) {
   if (checked.length) lines.push('', ...checked);
   const verification = checkEvidenceLines(report?.delegated_result?.verification);
   if (verification.length) lines.push('', ...verification);
+  if (!report?.retention?.retain_until && (state === 'queued' || state === 'claimed')) lines.push('', ordinaryRetentionStatement);
   if (report?.retention?.retain_until) lines.push('', `Result kept until: ${report.retention.retain_until} (${report.retention.days}-day floor after completion)`);
   // BLOCKED: and QUESTION: progress notes are how a worker asks the owner for something; a running job shows them.
   const asks = state === 'finished' || state === 'cancelled' ? [] : (job.progress ?? []).map(p => p?.note).filter(n => typeof n === 'string' && /^\s*(?:BLOCKED:|QUESTION:)/i.test(n));

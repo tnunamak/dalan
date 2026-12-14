@@ -628,5 +628,6 @@
   "node --test scripts/doctor-snapshot-test.mjs",
   "node --test scripts/partial-coverage-test.mjs",
   "node --test scripts/w2-p2-receipts-test.mjs",
-  "node scripts/release-capacity-claims-test.mjs"
+  "node scripts/release-capacity-claims-test.mjs",
+  "node scripts/ordinary-retention-backfill-test.mjs"
 ]

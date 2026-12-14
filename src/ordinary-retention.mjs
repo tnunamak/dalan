@@ -37,3 +37,28 @@ export function readOrdinaryRetention(store,id) {
   const row=store.db.prepare('SELECT retain_until FROM job_retention_policy WHERE job=?').get(id);
   return row?{kind:'floor',days:ORDINARY_RETENTION_DAYS,retain_until:new Date(row.retain_until).toISOString()}:null;
 }
+
+// At service start: declare the floor for finished ordinary results stored before it was declared. The floor counts from
+// the stored report; a result already older than the floor is declared from now, so the stated date is never in the past.
+// Idempotent: a job with a policy row, and every protocol job, is left as it is. Returns how many rows were added.
+export function backfillOrdinaryRetention(store) {
+  return store.transaction(()=>{
+    const rows=store.db.prepare(`SELECT a.request_id id, max(r.created_at) stored_at FROM assignments a JOIN reports r ON r.request_id=a.request_id
+      WHERE a.status='finished' AND a.owner_hash IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM job_retention_policy p WHERE p.job=a.request_id)
+        AND NOT EXISTS (SELECT 1 FROM protocol_jobs j WHERE j.request_id=a.request_id)
+        AND NOT EXISTS (SELECT 1 FROM job_retention_tombstones t WHERE t.job=a.request_id)
+      GROUP BY a.request_id`).all();
+    const now=store.nowMs();
+    let added=0;
+    for(const row of rows){
+      const storedAt=Date.parse(row.stored_at);
+      const terminalAt=Number.isFinite(storedAt)&&storedAt+ORDINARY_RETENTION_DAYS*DAY_MS>now?storedAt:now;
+      if(declareOrdinaryRetentionInTransaction(store,row.id,terminalAt))added++;
+    }
+    return added;
+  });
+}
+
+// What a requester is told before the result exists.
+export const ordinaryRetentionStatement=`The result is kept at least ${ORDINARY_RETENTION_DAYS} days after the job finishes.`;
