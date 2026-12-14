@@ -937,9 +937,11 @@ async function main() {
       // wake is on. A retry keeps the route its receipt recorded. An explicit --deliver none is the caller's own opt-out.
       let bindingReason=null;
       if(delivery===null) {
-        const bound=defaultReturnBinding({consumer,callerWaiting:callerWaiting||args.includes('--wait'),
+        // A retry reads its saved receipt first: it keeps the recorded route and the waiting intent the first attempt sent,
+        // so a retry that omits --caller-waiting sends the same request.
+        let kept=null, keptWaiting=false; try { const saved=dryRun?null:receipt(id); kept=saved?.delivery??null; keptWaiting=saved?.caller_waiting===true; } catch {}
+        const bound=defaultReturnBinding({consumer,callerWaiting:callerWaiting||keptWaiting||args.includes('--wait'),
           w2Return:args.includes('--w2-retain-seconds')||args.includes('--w2-accept-shorter-seconds')});
-        let kept=null; try { kept=dryRun?null:receipt(id).delivery??null; } catch {}
         delivery=kept??bound.route??'none';
         bindingReason=delivery==='none'?bound.reason??RETURN_BINDING_OPTED_OUT:null;
         if(delivery.startsWith('resume:claude:')) try { currentSession({dataDir:root}); } catch {}
