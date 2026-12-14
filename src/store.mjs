@@ -8,7 +8,7 @@ import {starvationSchema} from './worker-starvation.mjs';
 import {collectWorkTiming,summarizeWorkTiming} from './work-timing.mjs';
 import {deliveryUnknown,startReceipt} from './delivery-unknown.mjs';
 import {workerPushStatus} from './worker-push-status.mjs';
-import {attemptRef,continuingEvent,continuingPage,isContinuingEventKind,readContinuingW2Rows,setupContinuingEvents} from './continuing-events.mjs';
+import {OVERLAP_REASON,SUBAGENT_OFFER_REMEDIES,SUBAGENT_OFFER_UNRESOLVED,attemptRef,continuingEvent,continuingPage,isContinuingEventKind,readContinuingW2Rows,setupContinuingEvents} from './continuing-events.mjs';
 import {migrateWorkRecovery,isRecoveryCheckpoint,saveWorkCheckpoint,projectWorkRecovery} from './work-recovery.mjs';
 import {PullQueue,migratePullQueue,PULL_PAGE_PREFIX} from './pull-queue.mjs';
 import { defaultPath } from './paths.mjs';
@@ -2355,7 +2355,18 @@ export class Store {
       if(this.db.prepare('SELECT subagent_id FROM continuing_subagent_jobs WHERE request_id=?').get(linked)?.subagent_id!==subagentId)
         throw ownerAccessError('subagent_unavailable');
     }
-    return {id:subagentId,binding};
+    // v3 Rv3-A: new logical work after an unresolved offer needs a named choice: wait, stop, or explicit overlap.
+    let overlap=false;
+    if(!known&&exists&&!links.some(Boolean)) {
+      if(options.overlap!==undefined&&typeof options.overlap!=='boolean') throw new Error('invalid overlap');
+      const open=this.db.prepare(`SELECT j.request_id FROM continuing_subagent_jobs j JOIN assignments a ON a.request_id=j.request_id
+        WHERE j.subagent_id=? AND a.status IN ('queued','claimed') ORDER BY j.seq LIMIT 1`).get(subagentId);
+      if(open&&options.overlap===true) overlap=true;
+      else if(open) throw Object.assign(new Error(`subagent_offer_unresolved: ${open.request_id} is still open on this handle. `+
+        'Wait for it (dalan_work_recover), stop it (dalan_work_withdraw while queued, otherwise cancel), or resend with overlap:true.'),
+        {code:SUBAGENT_OFFER_UNRESOLVED,unresolved_request_id:open.request_id,remedies:SUBAGENT_OFFER_REMEDIES});
+    }
+    return {id:subagentId,binding,overlap};
   }
   readW2Admission(id,ownerToken) {
     this.owner(id,ownerToken);
@@ -2545,6 +2556,7 @@ export class Store {
     this.db.prepare('UPDATE assignments SET valid_until=?,valid_until_source=? WHERE request_id=?').run(effectiveValidUntil,requestedValidUntil?'requester':effectiveValidUntil?'queue_p90':null,id);
     this.recordPrPreflight(id,'submit',payload,preflight);
     this.lifecycle(id,'queued','owner',null,null);
+    if(subagent?.overlap) this.db.prepare("UPDATE continuing_events SET reason=? WHERE request_id=? AND kind='queued'").run(OVERLAP_REASON,id);
     if(protocol) {
       this.db.prepare('INSERT INTO protocol_jobs VALUES(?,?)').run(id,JSON.stringify(canonical(protocol)));
       defineProtocolRetentionInTransaction(this,id);

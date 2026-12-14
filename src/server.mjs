@@ -2654,7 +2654,7 @@ const adminServer=http.createServer(async(req,res)=>{
         if(catalogProfile!=='protocol-v0')throw new Error('protocol jobs require DALAN_CATALOG_PROFILE=protocol-v0');
         validateProtocol(body.assignment.protocol);
       }
-      const subagentOptions={id:body.subagent_id,credential:req.headers['x-subagent-owner-capability'],offerFingerprint};
+      const subagentOptions={id:body.subagent_id,credential:req.headers['x-subagent-owner-capability'],offerFingerprint,overlap:body.overlap};
       if(body.subagent_id!==undefined&&Object.hasOwn(body.assignment,'protocol')) throw ownerAccessError('subagent_unavailable');
       const subagentGrant=store.checkSubagentSubmission(body.assignment.request_id,owner,subagentOptions,
         [follows?.prior_id,revises?.prior_id,supersedes?.target_id]);
@@ -3432,6 +3432,7 @@ const adminServer=http.createServer(async(req,res)=>{
     if(e.code===CONSUMER_REQUIRED||e.code==='invalid_consumer')return json(res,400,{code:e.code,error:e.message,fix:e.fix??[],request_certainty:'declined'});
     if(e.code==='unknown_request')return json(res,404,{code:'unknown_request',error:e.message,request_certainty:'not_sent'});
     if(e.code==='owner_unattributable')return json(res,400,{code:'owner_unattributable',error:e.message,request_certainty:'not_sent'});
+    if(e.code==='subagent_offer_unresolved')return json(res,409,{code:e.code,error:e.message,unresolved_request_id:e.unresolved_request_id,remedies:e.remedies,request_certainty:'declined'});
     if(e.owner_access_unavailable===true) return json(res,400,publicOwnerDenial());
     if(e.code==='stale_question')return json(res,400,{code:'stale_question',error:e.message});
     // A pin the worker mirror cannot materialize is the requester's input to fix: a typed refusal, not a bridge outage.

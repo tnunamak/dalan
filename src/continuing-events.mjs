@@ -2,12 +2,14 @@ import {createHash} from 'node:crypto';
 const eventKinds=['queued','reserved','accepted','started','progress','blocked','completed','result_accepted','abandoned','cancelled','artifact_ready','question_open','question_answered','question_declined','question_consumed','question_retired'];
 // artifact_ready carries its identity in `reason`: artifact:<id>:<sha256>:<size>:<revision|->
 const artifactReason=/^artifact:(art_[A-Za-z0-9_-]{8,128}):([a-f0-9]{64}):(\d+):(\d+|-)$/;
+export const SUBAGENT_OFFER_UNRESOLVED='subagent_offer_unresolved', OVERLAP_REASON='overlap';
+export const SUBAGENT_OFFER_REMEDIES=Object.freeze(['wait','stop','overlap']);
 const mapped=(row,id)=>{
   const a=artifactReason.exec(row.reason??'');
   if(row.kind==='artifact_ready'&&a)return {kind:'artifact_ready',artifact_id:a[1],request_id:id,revision:a[4]==='-'?null:Number(a[4]),sha256:a[2],size:Number(a[3])};
   const q=/^question:(ask|answer|consume|decline|retire):([\w.:-]{1,128})$/.exec(row.reason??'');
   if(q)return {kind:{ask:'question_open',answer:'question_answered',consume:'question_consumed',decline:'question_declined',retire:'question_retired'}[q[1]],question_id:q[2]};
-  return {kind:{claimed:'accepted',accepted:'result_accepted',working:'progress'}[row.kind]??row.kind};
+  return {kind:{claimed:'accepted',accepted:'result_accepted',working:'progress'}[row.kind]??row.kind,...(row.kind==='queued'&&row.reason===OVERLAP_REASON?{overlap:true}:{})};
 };
 export const attemptRef=(id,epoch,claimId)=>claimId==null||epoch==null?null:
   'run_'+createHash('sha256').update(JSON.stringify([id,epoch,claimId])).digest('hex').slice(0,32);
