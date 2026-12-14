@@ -71,11 +71,18 @@ export function recordW2Terminal(db,{requestId,receiptId,outcome,archive,at,read
 
 /** Authenticated owner read only: unchanged legacy routing, no dispatch, and no artifact bodies. */
 export function readW2Return(db,id,{at,reader}={}) {
-  const binding=bindingFor(db,id);
-  if(!binding)return null;
-  const horizon={kind:'owner-report',...binding};
-  const row=db.prepare('SELECT * FROM w2_return_terminal WHERE request_id=?').get(id);
-  if(!row)return {state:'pending',horizon};
+  // Read the assignment status and journal presence in one SQLite snapshot. A finish between
+  // separate reads would look like a missing receipt even though it committed with the terminal state.
+  const row=db.prepare(`SELECT a.status AS assignment_status,b.seconds,b.minimum_seconds,t.*
+    FROM w2_return_binding b JOIN assignments a ON a.request_id=b.request_id
+    LEFT JOIN w2_return_terminal t ON t.request_id=b.request_id WHERE b.request_id=?`).get(id);
+  if(!row)return null;
+  const horizon={kind:'owner-report',seconds:row.seconds,minimum_seconds:row.minimum_seconds};
+  if(row.request_id===null) {
+    if(row.assignment_status==='finished'||row.assignment_status==='cancelled')
+      return {state:'gap',reason:'terminal_journal_missing',horizon};
+    return {state:'pending',horizon};
+  }
   const expired=row.expires_ms!==null&&at>=row.expires_ms;
   const ref=row.artifact_id===null?null:{kind:'owner-report',artifact_id:row.artifact_id,size:row.artifact_size,sha256:row.artifact_sha256};
   const verified=!expired&&ref!==null&&readVerifiedOwnerBytes(exactOwnerArtifact(db,id,ref),reader);

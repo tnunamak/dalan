@@ -17,7 +17,7 @@ function setup(t) {
   const db=new DatabaseSync(':memory:');
   t.after(()=>db.close());
   db.exec(`PRAGMA foreign_keys=ON;
-    CREATE TABLE assignments(request_id TEXT PRIMARY KEY);
+    CREATE TABLE assignments(request_id TEXT PRIMARY KEY,status TEXT NOT NULL DEFAULT 'queued');
     CREATE TABLE artifacts(id TEXT PRIMARY KEY,request_id TEXT,kind TEXT,path TEXT,size INTEGER,sha256 TEXT,sealed INTEGER,retention_until TEXT);`);
   assert.equal(typeof journal.migrateW2ReturnJournal,'function','the new Store journal must exist');
   journal.migrateW2ReturnJournal(db);
@@ -26,7 +26,7 @@ function setup(t) {
     try {const result=fn();db.exec('COMMIT');return result;}
     catch(error){db.exec('ROLLBACK');throw error;}
   };
-  const insertJob=()=>db.prepare('INSERT INTO assignments VALUES(?)').run(job);
+  const insertJob=()=>db.prepare('INSERT INTO assignments(request_id) VALUES(?)').run(job);
   const insertArtifact=()=>db.prepare('INSERT INTO artifacts VALUES(?,?,?,?,?,?,1,?)')
     .run(artifact.artifact_id,job,artifact.kind,'/synthetic/owner-report',artifact.size,artifact.sha256,new Date(now+14*DAY_MS).toISOString());
   const reader=()=>Buffer.from(body);
@@ -160,4 +160,90 @@ test('a W2 promise never installs an expiry on a formerly indefinite owner-repor
   });
   assert.equal(f.db.prepare('SELECT retention_until FROM artifacts').get().retention_until,null);
   assert.equal(f.project(now+30*DAY_MS).artifact.state,'expired');
+});
+
+
+test('a terminal assignment without an exact W2 journal is a gap, not a pending job or a result',t=>{
+  const f=setup(t);
+  f.tx(()=>{f.insertJob();f.bind();f.insertArtifact();});
+  assert.equal(f.project().state,'pending');
+  for(const status of ['finished','cancelled']) {
+    f.db.prepare('UPDATE assignments SET status=? WHERE request_id=?').run(status,job);
+    let reads=0;
+    const notAResult=f.project(now,()=>{reads++;return Buffer.from(body);});
+    assert.equal(reads,0,'gap must not read artifact bytes');
+    assert.deepEqual(notAResult,{state:'gap',reason:'terminal_journal_missing',
+      horizon:{kind:'owner-report',seconds:frozen.seconds,minimum_seconds:frozen.minimum_seconds}});
+    assert.equal(f.db.prepare('SELECT count(*) n FROM w2_return_terminal').get().n,0);
+  }
+  f.tx(()=>f.record({receiptId:null,outcome:'cancelled',archive:null}));
+  assert.equal(f.project().state,'terminal');
+  assert.equal(f.project().outcome,'cancelled');
+});
+
+test('an isolated schema-82 fixture adds W2 on reopen without reenqueuing legacy work',async t=>{
+  const {mkdtempSync,rmSync}=await import('node:fs');
+  const {tmpdir}=await import('node:os');
+  const {join}=await import('node:path');
+  const {Store}=await import('../src/store.mjs');
+  const root=mkdtempSync(join(tmpdir(),'w2-schema82-fixture-'));
+  const file=join(root,'store.sqlite');
+  const open=()=>new Store(file,{now:()=>now});
+  let store=open();
+  t.after(()=>{store?.db.close();rmSync(root,{recursive:true,force:true});});
+
+  const owner='fixture-v82-original-owner', foreign='fixture-v82-other-owner';
+  const legacy='fixture-v82-inflight', w2='fixture-v82-w2-return';
+  function submit(requestId,horizon) {
+    const payload={schema_version:1,request_id:requestId,inputs:[],brief:'Inert schema-82 fixture',
+      execution_scope:'read-only',expected_output:'fixture only'};
+    const args=[payload,{mode:'none'},null,owner,false,null,'normal',null,payload,null,'dot','worker'];
+    args[15]='fixture-schema82-submit';
+    if(horizon)args[27]=horizon;
+    return store.submit(...args);
+  }
+  function schema() {
+    return store.db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name IN ('w2_return_binding','w2_return_terminal','w2_inbox_positions') ORDER BY name").all().map(row=>row.name);
+  }
+  const marker=()=>store.db.prepare('PRAGMA user_version').get().user_version;
+  const snapshot=()=>Object.fromEntries(['assignments','claims','reports','lifecycle_events','notifications'].map(table=>
+    [table,store.db.prepare(`SELECT * FROM "${table}" ORDER BY rowid`).all()]));
+  const deliveries=()=>store.db.prepare('SELECT * FROM notifications ORDER BY rowid').all();
+  function reopen() {
+    store.db.close();store=null;
+    store=open();
+  }
+
+  submit(legacy);
+  const original=store.claim(legacy,'fixture-worker','fixture-subject',30,null,'dot','fixture-v82-acquire',1000);
+  assert.equal(marker(),82);
+  store.inTransaction(()=>store.db.exec('DROP TABLE w2_inbox_positions; DROP TABLE w2_return_terminal; DROP TABLE w2_return_binding'));
+  assert.deepEqual(schema(),[]);
+  const before=snapshot();
+  // Synthetic saved v82: current fixture with no W2 tables. Not historical runtime bytes.
+  reopen();
+  assert.equal(marker(),82);
+  assert.deepEqual(schema(),['w2_inbox_positions','w2_return_binding','w2_return_terminal']);
+  assert.deepEqual(snapshot(),before,'additive open must not recreate legacy job, claim, event or notification');
+  assert.equal(store.get(legacy).claim.claim_id,original.claim_id);
+  assert.equal(store.readW2Inbox(legacy,owner),null,'legacy work acquires no new artifact promise');
+  assert.deepEqual(store.db.prepare('PRAGMA foreign_key_check').all(),[]);
+
+  assert.equal(submit(w2,frozen).w2_return.state,'pending');
+  store.cancel(w2);
+  assert.equal(store.readW2Inbox(w2,owner).state,'terminal');
+  // Synthetic missing-journal cut only. No old binary or live writer is being impersonated.
+  store.db.prepare('DELETE FROM w2_return_terminal WHERE request_id=?').run(w2);
+  const beforeRead=deliveries();
+  const expected={state:'gap',reason:'terminal_journal_missing',
+    horizon:{kind:'owner-report',seconds:frozen.seconds,minimum_seconds:frozen.minimum_seconds}};
+  assert.throws(()=>store.readW2Inbox(w2,foreign),/invalid owner capability/u);
+  assert.deepEqual(store.readW2Inbox(w2,owner),expected);
+  assert.deepEqual(store.continuingEvents(w2,owner,{after:0,limit:30}).w2_return,expected);
+  reopen();
+  assert.equal(marker(),82);
+  assert.deepEqual(store.readW2Inbox(w2,owner),expected);
+  assert.deepEqual(deliveries(),beforeRead,'gap recovery and reopen must not enqueue a delivery');
+  assert.equal(store.db.prepare('SELECT count(*) n FROM w2_return_terminal WHERE request_id=?').get(w2).n,0,
+    'a read must not manufacture a terminal receipt from legacy rows');
 });
