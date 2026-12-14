@@ -610,5 +610,7 @@
   "node scripts/requester-allowance-test.mjs",
   "node scripts/ordinary-retention-test.mjs",
   "node --test scripts/evidence-minimum-test.mjs",
-  "node --test scripts/w2b-question-controls-test.mjs"
+  "node --test scripts/w2b-question-controls-test.mjs",
+  "node --test scripts/wake-on-result-test.mjs",
+  "node --test scripts/wake-on-result-route-test.mjs"
 ]
