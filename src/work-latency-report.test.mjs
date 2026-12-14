@@ -15,7 +15,7 @@ test('operator metrics separate claim, substantive start and result for each log
     VALUES(?,?,?,?,?,?,'dot',?)`);
   const report=s.db.prepare(`INSERT INTO reports(request_id,claim_id,outcome,summary,result,receipt_id,created_at,late,worker)
     VALUES(?,?,'completed','omitted','private report body',?,?,?, 'dot')`);
-  const put=(id,type,time,epoch=1,source='live')=>event.run(id,type,epoch==null?null:`${id}-${epoch}`,epoch,at(time),type==='queued'?'owner':'worker:operator-fixture',source);
+  const put=(id,type,time,epoch=1,source='live')=>event.run(id,type,epoch==null?null:`${id}-${epoch}`,epoch,at(time),type==='queued'||type==='cancelled'?'owner':'worker:operator-fixture',source);
   const job=(id,status='finished',kind='implementation',priority='normal',source='live',created=0)=>{
     insert.run(id,status,at(created),priority,kind);
     put(id,'queued',created,null,source);
@@ -65,6 +65,11 @@ test('operator metrics separate claim, substantive start and result for each log
   assert.deepEqual(row.started,{n:6,p50_ms:12000,p90_ms:30000,right_censored:2,unknown:1});
   assert.deepEqual(row.result,{n:5,p50_ms:30000,p90_ms:50000,right_censored:2,unknown:2});
   assert.deepEqual(r.by_class_and_kind[0].result,{n:0,p50_ms:null,p90_ms:null,right_censored:1,unknown:0});
+  assert.deepEqual(row.censoring,{
+    claimed:{cancelled_before_milestone:1,ongoing_at_cutoff:0,unverified:0},
+    started:{cancelled_before_milestone:1,ongoing_at_cutoff:1,unverified:0},
+    result:{cancelled_before_milestone:1,ongoing_at_cutoff:1,unverified:0},
+  },'the late report does not change the cancellation or count as a result');
   assert.ok(!JSON.stringify(r).includes('private report body'));
 });
 
@@ -99,4 +104,60 @@ test('a missing middle grant is unknown rather than no observed start yet',()=>{
   const {by_class_and_kind:[row]}=workLatencyReport(db,new Map([[job.request_id,events]]),{since:at(0),until:at(100)});
   assert.equal(row.claimed.n,1);
   assert.deepEqual(row.started,{n:0,p50_ms:null,p90_ms:null,right_censored:0,unknown:1});
+});
+
+const cancelledBefore={cancelled_before_milestone:1,ongoing_at_cutoff:0,unverified:0};
+const ongoing={cancelled_before_milestone:0,ongoing_at_cutoff:1,unverified:0};
+const uncertain={cancelled_before_milestone:0,ongoing_at_cutoff:0,unverified:1};
+const none={cancelled_before_milestone:0,ongoing_at_cutoff:0,unverified:0};
+function latencyRow(status, steps, {historicalStatus=()=>status}={}) {
+  const job={request_id:'fixture-job',priority:'normal',kind:'review',status,created_at:at(0)};
+  const events=steps.map(([type,sec,epoch=null,opts={}])=>({
+    request_id:job.request_id,type,epoch,at:at(sec),ms:origin+sec*1000,
+    claim_id:epoch===null?null:'claim-'+epoch,worker:'fixture-worker',
+    actor:type==='queued'||type==='cancelled'||type==='withdraw_work'?'owner':'worker:fixture',
+    source:'live',reason:null,...opts,
+  }));
+  const db={prepare:()=>({all:()=>[job]})};
+  return workLatencyReport(db,new Map([[job.request_id,events]]),{since:at(0),until:at(100),statusAt:historicalStatus}).by_class_and_kind[0];
+}
+
+test('explicit live cancellation belongs to the still-unreached exact milestones only',()=>{
+  const queued=['queued',0], claim=['claimed',2,1], start=['work_started',3,1], cancel=['cancelled',4,1];
+  for(const {steps,expected,seen} of [
+    {steps:[queued,['cancelled',4]],expected:[cancelledBefore,cancelledBefore,cancelledBefore],seen:[0,0,0]},
+    {steps:[queued,claim,['withdraw_work',3,1,{outcome:'done',scope:'job:fixture-job'}],cancel],
+      expected:[none,cancelledBefore,cancelledBefore],seen:[1,0,0]},
+    {steps:[queued,claim,start,cancel],expected:[none,none,cancelledBefore],seen:[1,1,0]},
+  ]){
+    const row=latencyRow('cancelled',steps);
+    for(const [i,key] of ['claimed','started','result'].entries()){
+      assert.equal(row[key].n,seen[i],key);
+      assert.deepEqual(row.censoring[key],expected[i],key);
+      assert.equal(Object.values(row.censoring[key]).reduce((sum,n)=>sum+n,0),row[key].right_censored,key);
+    }
+  }
+});
+
+test('ongoing cutoff is separate from legacy gaps, mismatched claims and weak terminal events',()=>{
+  const queued=['queued',0], claim=['claimed',2,1];
+  const active=latencyRow('claimed',[queued,claim,['cancelled',101,1]],{historicalStatus:()=> 'claimed'});
+  assert.deepEqual(active.censoring,{claimed:none,started:ongoing,result:ongoing});
+  const live=latencyRow('queued',[queued]);
+  assert.deepEqual(live.censoring,{claimed:ongoing,started:ongoing,result:ongoing});
+  const legacy=latencyRow('cancelled',[
+    ['queued',0,null,{source:'backfill'}],['cancelled',4,null,{source:'backfill'}],
+  ]);
+  assert.equal(legacy.result.unknown,1);
+  assert.deepEqual(legacy.censoring.result,none);
+  for(const steps of [
+    [queued,claim,['cancelled',4,2]], // the cancel references an unobserved grant
+    [queued,claim,['work_started',3,2],['cancelled',4,1]], // unmatched start
+    [queued,claim,['completed',3,1],['cancelled',4,1]], // a contradictory earlier close
+    [queued,claim,['withdraw_work',4,1,{outcome:'done',scope:'job:fixture-job'}]], // no exact cancel event
+  ]){
+    const row=latencyRow('cancelled',steps);
+    assert.equal(row.result.right_censored,1);
+    assert.deepEqual(row.censoring.result,uncertain);
+  }
 });
