@@ -25,6 +25,8 @@ Host checks need Linux. On macOS and Windows the command says so and writes noth
 | `package.json` with a test script | none; the existing npm or pnpm preparer | as before |
 | `Makefile` with a `test:` target | none | `make test` |
 
+Proved end to end on Linux, with setup prepared once and the check passing offline: `uv`, `pip` with a virtual environment, Cargo, Go and npm. The Maven, Gradle, Bundler and .NET defaults are not yet proved. Some of their tools fetch more on the first offline run than the setup step fetched; for example, Maven's `dependency:go-offline` can miss test plugins. If such a check fails offline, give it a setup command that fetches what the test needs (see "A different command" below); for example, run the tests once during setup.
+
 The setup step lists its input files (manifests and lock files). If a job changes one of them, the check is refused, because the job could otherwise change what setup runs. The test command runs without network.
 
 ## A different command
