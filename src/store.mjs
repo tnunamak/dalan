@@ -598,6 +598,7 @@ export class Store {
     this.batchSettlements=new Map();
     this.limits=options.limits??{...defaultRedeliveryLimits};
     this.w1Discovery=options.w1Discovery??null; // test-only override of the W1 discovery window and slices per call
+    this.w1PlanMemo=null; this.w1BatchMemos=new Map(); // W1.1 per-batch visibility answers (see claimBatch)
     this.w1Release=options.release??DALAN_VERSION; // the running release; a test may name another to cross the W1-19 cutover
     this.skipExpireMs=options.skipExpireMs??6*3600000;
     this.connectionIsLive=options.connectionIsLive??null;
@@ -4808,6 +4809,7 @@ export class Store {
     const digest=hash(worker,subject,acquisitionId);
     const key='claim_batch_v1_'+digest;
     const parameters=hash(connectionId,claimant,next,leaseMs??null,...(heartbeatMs===undefined?[]:[heartbeatMs,runTimeoutMs]));
+    const planMemo=new Map();
     const {plan,retry,runCap}=this.transaction(()=>{
       this.assertLiveConnection(acquisitionId,worker,connectionId);
       const previous=this.batchPlan(key);
@@ -4818,7 +4820,9 @@ export class Store {
       if(this.paused()) throw new Error(pausedClaimMessage);
       this.assertTrustedClock();
       // W1.3: a typed hold on this worker's realm and capability keeps that job out of the plan; other capabilities proceed.
-      const eligible=available>0?this.ordinaryBatchReady(worker,Math.min(next,Math.floor(available))).map(item=>item.request_id)
+      // W1.1: the plan's visibility answers are reused by this batch's own chooser checks below, so a
+      // costly repository check runs once per row for the whole batch, not again at each grant.
+      const eligible=available>0?this.w1WithPlanMemo(planMemo,()=>this.ordinaryBatchReady(worker,Math.min(next,Math.floor(available)))).map(item=>item.request_id)
         .filter(rid=>!this.allocatorHoldFor(worker,worker,this.db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(rid)?.execution??'none','batch')):[];
       // Advice may predate a competing claim. Do not prepare work for a slot
       // the current allowance already rules out; the grant guard still rechecks after preflight.
@@ -4868,7 +4872,10 @@ export class Store {
               continue;
             }
             try {
-              const reply=await grant(id,perJob(id,slot),'queued',runCap);
+              let reply;
+              this.w1BatchMemos.set(perJob(id,slot),planMemo);
+              try {reply=await grant(id,perJob(id,slot),'queued',runCap);}
+              finally {this.w1BatchMemos.delete(perJob(id,slot));}
               if(!reply) break; // The transport stopped asking for more grants.
               if(reply.claim_id&&!reply.error) {
                 firstReplies.set(id,reply);
@@ -5044,6 +5051,13 @@ export class Store {
     return limit===0?[]:this.listPending(worker,{batch:true,batchReadyLimit:limit});
   }
   // Shared by the pending listing and the W1 claim gate so both judge one selectable set.
+  w1WithPlanMemo(memo,run) { this.w1PlanMemo=memo; try { return run(); } finally { this.w1PlanMemo=null; } }
+  // pendingVisible through an optional per-batch memo keyed by request ID.
+  w1Visible(a,worker,batch,memo=this.w1PlanMemo) {
+    if(!memo)return this.pendingVisible(a,worker,batch);
+    if(!memo.has(a.request_id))memo.set(a.request_id,this.pendingVisible(a,worker,batch));
+    return memo.get(a.request_id);
+  }
   pendingVisible(a,worker,batch) {
     return !isReleaseProbeRow(a)&&this.mayAct(worker,a.request_id)&&this.protocolListingLive(a.request_id)&&this.repositoryOfferReady(JSON.parse(a.payload),worker)&&(!batch||!this.isProtocolJob(a.request_id)&&!this.pullQueue.row(a.request_id));
   }
@@ -5066,13 +5080,64 @@ export class Store {
     const ordered=new Map([...groups].map(([key,list])=>[key,w1ServiceOrder(list,this.w1Pointer(key),reservedId).map(x=>x.row)]));
     return rows.map((row,i)=>slots[i]===null?row:ordered.get(slots[i]).shift());
   }
+  // The same order as w1Arrange over the rows check() keeps, computed on demand: check(row) returns
+  // the classified row or null when the row is not visible, and runs at most once per row, only
+  // for rows the caller's iteration reaches (a domain's next pick may look ahead in its class).
+  *w1ArrangeLazily(rows,check,{fillerOpen,reservedId=null,excluded=null}) {
+    const inDomain=row=>!row.blocked&&(row.reserve_hold===1||fillerOpen)&&!excluded?.(row)&&this.w1Chooses(row);
+    const domains=new Map();
+    for(const row of rows) {
+      const key=w1Domain(row).key;
+      if(!domains.has(key))domains.set(key,{rows:[]});
+      domains.get(key).rows.push(row);
+    }
+    const domainOf=key=>{
+      const d=domains.get(key);
+      if(!d.lists) {
+        d.lists={H:[],L:[]};
+        for(const row of d.rows)d.lists[w1ClassOf(row)].push(row);
+        d.lists.H.sort(w1ClassCompare('H')); d.lists.L.sort(w1ClassCompare('L'));
+        d.at={H:0,L:0}; d.next=this.w1Pointer(key); d.taken=new Set();
+        d.reserved=reservedId===null?null:d.rows.find(row=>row.request_id===reservedId)??null;
+      }
+      return d;
+    };
+    const eligible=row=>{ const c=check(row); return c&&inDomain(c)?c:null; };
+    const head=(d,cls)=>{
+      const list=d.lists[cls];
+      for(;d.at[cls]<list.length;d.at[cls]++) {
+        const row=list[d.at[cls]];
+        if(!d.taken.has(row.request_id)&&eligible(row))return row;
+      }
+      return null;
+    };
+    const pick=d=>{
+      if(d.reserved) {
+        const r=d.reserved; d.reserved=null;
+        const c=eligible(r);
+        if(c) { const index=w1RingPick(d.next,cls=>cls===w1ClassOf(r)); d.next=(index+1)%W1_SERVICE_RING.length; d.taken.add(r.request_id); return c; }
+      }
+      const index=w1RingPick(d.next,cls=>head(d,cls)!==null);
+      if(index===null)return null;
+      const row=head(d,W1_SERVICE_RING[index]);
+      d.next=(index+1)%W1_SERVICE_RING.length; d.taken.add(row.request_id);
+      return check(row);
+    };
+    for(const row of rows) {
+      const c=check(row);
+      if(!c)continue;
+      if(!inDomain(c)) { yield c; continue; }
+      const next=pick(domainOf(w1Domain(c).key));
+      if(next)yield next;
+    }
+  }
   // The selectable predicate for one claim route; the same rules the listing applies for it.
-  w1Selection(worker,{batch=false,handoff=false}={}) {
+  w1Selection(worker,{batch=false,handoff=false,memo=null}={}) {
     const blocked=this.destinationBlockRecheck();
     const reservedId=this.admissionReservation(worker)?.request_id??null;
     const fillerOpen=!(this.activeCallerReserve(worker)>0)||this.fillerRoom(worker)>0;
     const legacy=this.workers.legacy, legacyClosed=w1LegacyAdmissionClosed(this.w1Release);
-    return {reservedId:handoff?null:reservedId,selectable:row=>this.pendingVisible(row,worker,batch)&&!this.pendingBlocked(row,blocked)&&
+    return {reservedId:handoff?null:reservedId,selectable:row=>this.w1Visible(row,worker,batch,memo)&&!this.pendingBlocked(row,blocked)&&
       !(legacyClosed&&w1IsLegacyRow(row))&&
       (row.reserve_hold===1||fillerOpen)&&this.w1Chooses(row)&&(!batch||!legacy||row.skipped_at===null)&&
       (!handoff||row.request_id!==reservedId&&!this.handoffLapsed(row.request_id,worker))};
@@ -5103,6 +5168,17 @@ export class Store {
     const page=this.db.prepare(`SELECT ${PENDING_COLUMNS} FROM assignments WHERE ${inDomain}
       AND service_sequence>? AND service_sequence<=? ORDER BY service_sequence,request_id LIMIT ?`);
     const better=(cls,row,best)=>!best||w1ClassCompare(cls)(row,best)<0;
+    const pointer=this.w1Pointer(domain.key);
+    const reserved=reservedId===null?null:one.get(reservedId,...keys);
+    if(reserved&&selectable(reserved)) {
+      // A live admission reservation keeps the head it was issued for; no discovery is needed.
+      if(reserved.request_id!==a.request_id)throw allocationOrderError(a.request_id);
+      return {domain:domain.key,index:w1RingPick(pointer,cls=>cls===w1ClassOf(reserved)),service_sequence:a.service_sequence};
+    }
+    // Rows are read in service order, so the first selectable row of a class is that class's head.
+    // Discovery stops once the class at the stored pointer has its head; only when that class has
+    // none does the pass continue to its end to find the next class's head.
+    const first=W1_SERVICE_RING[pointer];
     let scan=this.db.prepare('SELECT * FROM w1_scan WHERE domain=?').get(domain.key)??null, persisted=!!scan;
     let best={H:null,L:null};
     if(scan) {
@@ -5113,7 +5189,7 @@ export class Store {
       }
       if(!scan)best={H:null,L:null};
     }
-    for(let slice=0,passes=0;;slice++) {
+    for(let slice=0,passes=0;!best[first];slice++) {
       if(scan&&scan.cursor>=scan.high_water&&!best.H&&!best.L&&passes++===0) {
         // An exhausted pass with no candidate captures the next high-water, never reports no work.
         scan=null;
@@ -5131,24 +5207,20 @@ export class Store {
         return {w1_scan:{high_water:scan.high_water,cursor:scan.cursor}};
       }
       const rows=page.all(...keys,scan.cursor,scan.high_water,m);
+      let examined=rows.length<m?scan.high_water:rows.at(-1)?.service_sequence;
       for(const row of rows) {
-        if(!selectable(row))continue;
         const cls=w1ClassOf(row);
+        // Only a class whose head is still unknown needs the (possibly costly) selectable check.
+        if(best[cls]||!selectable(row))continue;
         if(better(cls,row,best[cls]))best[cls]=row;
+        if(best[first]) { examined=row.service_sequence; break; }
       }
-      scan.cursor=rows.length<m?scan.high_water:rows.at(-1).service_sequence;
+      scan.cursor=examined;
       scan.slices++;
     }
     if(persisted)this.db.prepare('DELETE FROM w1_scan WHERE domain=?').run(domain.key);
-    const pointer=this.w1Pointer(domain.key);
-    const reserved=reservedId===null?null:one.get(reservedId,...keys);
-    let head,index;
-    if(reserved&&selectable(reserved)) {
-      head=reserved; index=w1RingPick(pointer,cls=>cls===w1ClassOf(reserved));
-    } else {
-      index=w1RingPick(pointer,cls=>!!best[cls]);
-      head=index===null?null:best[W1_SERVICE_RING[index]];
-    }
+    const index=w1RingPick(pointer,cls=>!!best[cls]);
+    const head=index===null?null:best[W1_SERVICE_RING[index]];
     // The requested row is selectable and in the pass, so a head exists. It may still be newer than a
     // persisted high-water: it queued beyond H and waits for the next pass.
     if(head?.request_id!==a.request_id)throw allocationOrderError(a.request_id);
@@ -5194,7 +5266,7 @@ export class Store {
     const stream=batchReadyLimit!==null;
     const query=this.db.prepare(`SELECT ${PENDING_COLUMNS} FROM assignments WHERE status='queued' AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=assignments.request_id) AND ${live(this.nowMs())}${batch&&this.workers.legacy?' AND skipped_at IS NULL':''}${signalCount||stream?' AND target_worker=?':''} ORDER BY ${stream?'CASE WHEN request_id=? THEN 0 ELSE 1 END,':''}${listOrder(this.workers.legacy,this.orderStamp('assignments'))}`);
     const bindings=[...(signalCount||stream?[worker]:[]),...(stream?[reservedId??null]:[])];
-    const visible=a=>this.pendingVisible(a,worker,batch);
+    const visible=a=>this.w1Visible(a,worker,batch);
     const classify=a=>({...a,blocked:this.pendingBlocked(a,blocked)});
     const display=a=>({kind:'assignment',request_id:a.request_id,title:JSON.parse(a.payload).brief.slice(0,160),created_at:a.created_at,...(a.blocked?{blocked:true,...(a.attachment_unqualified?{block_reason:'attachment_recipient_unavailable'}:a.stale_pr?{block_reason:'pr_head_mismatch'}:{})}:triageFields(JSON.parse(a.payload),a))});
     // W1.1: within each fairness domain the listing follows the chooser's service order, so the
@@ -5205,8 +5277,12 @@ export class Store {
     if(stream) {
       const ready=[];
       // Rows have reservation and chooser order. Continue through
-      // filtered or blocked rows, retaining at most the requested ready prefix.
-      for(const candidate of arrange(query.all(...bindings).filter(visible).map(classify))) {
+      // filtered or blocked rows, retaining at most the requested ready prefix. The chooser order is
+      // produced lazily, so the visibility check (which can read a repository) runs only on the rows
+      // this scan reaches, and the scan stops at the requested ready count.
+      const checked=new Map();
+      const check=row=>{ if(!checked.has(row.request_id))checked.set(row.request_id,visible(row)?classify(row):null); return checked.get(row.request_id); };
+      for(const candidate of this.w1ArrangeLazily(query.all(...bindings),check,{fillerOpen:filler>0,reservedId:handoffExcluded?null:reservedId??null,excluded:handoffExcluded})) {
         if(candidate.blocked||candidate.reserve_hold!==1&&!(filler-- > 0))continue;
         ready.push(display(candidate));
         if(ready.length===batchReadyLimit)break;
@@ -5425,7 +5501,7 @@ export class Store {
     if(preflight) this.clearPrClaimMismatch(id,preflight);
     // v3 W1.1: a fresh grant of queued work passes the one transactional chooser, after every
     // refusal above, so a refusal or preview never moves the pointer or consumes a position.
-    const w1Choice=this.w1GateInTransaction(a,worker,{batch:batchMode==='queued',handoff:handoffStartMs!==null});
+    const w1Choice=this.w1GateInTransaction(a,worker,{batch:batchMode==='queued',handoff:handoffStartMs!==null,memo:batchMode==='queued'?this.w1BatchMemos.get(acquisitionId)??null:null});
     if(w1Choice?.w1_scan) return {w1_scan_in_progress:{request_id:id,...w1Choice.w1_scan}};
     if(takeover) {
       const capped=this.workerRunCapEnded(old),unstarted=this.handoffAwaitingStart(old),silent=!this.deadlineExpired(old);

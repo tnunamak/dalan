@@ -151,6 +151,9 @@ test('a lost partial reply and concurrent retry recover the original IDs and dea
 test('a refusal before the first grant does not stop the remaining planned slots',async t=>{
   const refusedId='batch_refused_fixture',readyId='batch_still_ready_fixture',spareId='batch_never_planned_fixture';
   const {store,open}=fixture(t,[refusedId,readyId,spareId]);
+  // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; the refused job sits in its own profile (domain) so the ready job is still the head of its domain.
+
+  store.db.prepare("UPDATE assignments SET required_capabilities=? WHERE request_id=?").run('["w1-fixture-other"]',refusedId);
   const grant=take(store);
   const reply=await store.claimBatch(options,async(id,perJob,mode)=>{
     if(id===refusedId) throw new Error('pinned revision moved just before claim');
@@ -263,6 +266,9 @@ test('StartupCreditPlanDoesNotPrepareDeniedSlotsOrTopUpReplay',async t=>{
 test('StartupCreditGrantRechecksAfterThePlan',async t=>{
   const candidate='startup_race_candidate',rival='startup_race_rival';
   const store=startupCreditFixture(t,[candidate,rival]);
+  // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; the rival job sits in its own profile (domain) so it can be claimed outside the plan while the candidate stays queued.
+
+  store.db.prepare("UPDATE assignments SET required_capabilities=? WHERE request_id=?").run('["w1-fixture-other"]',rival);
   const claim=take(store);
   let grantedToRival=false;
   const reply=await store.claimBatch({...options,next:1,available:6,acquisitionId:'stale-race-plan'},async(...args)=>{
@@ -321,6 +327,9 @@ test('BatchQueueEntrySkipsPreparationForAlreadyStaleSlot',async t=>{
     expected_output:'Result',execution_scope:'read-only',
   },{mode:'none'},null,'owner');
 
+  // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; the intervening job sits in its own profile (domain) so it can be claimed and released while the first job stays queued.
+
+  store.db.prepare("UPDATE assignments SET required_capabilities=? WHERE request_id=?").run('["w1-fixture-other"]',ids[1]);
   const claim=take(store), prepared=[];
   const result=await store.claimBatch({...options,acquisitionId:'queue-tenure-prepare'},(id,acquisitionId,mode)=>{
     prepared.push(id);
@@ -346,6 +355,8 @@ function passOverFixture(t,older,later,{nativeOlder=null}={}) {
   if(nativeOlder) submit(nativeOlder,{profile:'job-v0',source:'fixture',scope:'read-only',
     policy:'fixture',destination:'owner-inbox',retain_until_ms:start+86400000});
   submit(older);
+  // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; the older job sits in its own profile (domain) so the later jobs are each the head of theirs while it stays queued.
+  store.db.prepare("UPDATE assignments SET required_capabilities=? WHERE request_id=?").run('["w1-fixture-other"]',older);
   for(const id of later) submit(id);
   store.recordListed(store.listPending(worker),8,worker,true);
   const row=id=>store.db.prepare('SELECT passed_over,skipped_at FROM assignments WHERE request_id=?').get(id);
@@ -520,6 +531,9 @@ test('OrdinaryLaneCapRetainsOnlyTheHistoricalHostChargeScope',async t=>{
   for(const shared of [false,true])await t.test(shared?'shared worker lane':'original subject lane',t=>{
     const ids=['ordinary_host_charge_held','ordinary_host_charge_same','ordinary_host_charge_other'];
     const {store}=freshPrepFixture(t,ids);
+    // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; the job claimed by the other caller sits in its own profile (domain) so it can be claimed while ids[1] stays queued.
+
+    store.db.prepare("UPDATE assignments SET required_capabilities=? WHERE request_id=?").run('["w1-fixture-other"]',ids[2]);
     // These are profile facts for a disposable Store, never a change to a live profile.
     if(shared)store.workers={...LEGACY_PROFILE,laneScope:'worker'};
     const primary='host-charge-original-subject',other='host-charge-other-subject';
@@ -574,6 +588,8 @@ test('OrdinaryBatchRechecksAdmissionBeforeOpeningLaterPreparation',async t=>{
     await t.test(description,async t=>{
       const ids=['prep_credit_first','prep_credit_pending','prep_credit_intervening'];
       const {store,grant}=freshPrepFixture(t,ids,limits);
+  // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; the intervening claimant's job sits in its own profile (domain) so it can be claimed while the older candidate stays queued.
+      store.db.prepare("UPDATE assignments SET required_capabilities=? WHERE request_id=?").run('["w1-fixture-other"]',ids[2]);
       const prepared=[];
       let intervening;
       const batch={...options,acquisitionId:'prep-credit-original'};
@@ -597,6 +613,8 @@ test('OrdinaryBatchRechecksAdmissionBeforeOpeningLaterPreparation',async t=>{
 test('OrdinaryBatchReportsAWorkerCapCollisionAtCommit',async t=>{
   const candidate='prep_commit_candidate',intervening='prep_commit_intervening';
   const {store,grant}=freshPrepFixture(t,[candidate,intervening],{workerMaxClaims:{[worker]:1}});
+  // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; the intervening claimant's job sits in its own profile (domain) so it can be claimed while the older candidate stays queued.
+  store.db.prepare("UPDATE assignments SET required_capabilities=? WHERE request_id=?").run('["w1-fixture-other"]',intervening);
   let prepares=0;
   const result=await store.claimBatch({...options,next:1,available:1,acquisitionId:'prep-worker-commit-race'},
     (id,key,mode,runCap)=>{
@@ -819,7 +837,8 @@ test('A-17 RequesterHoldAndServiceBoundsStayIndependent',async t=>{
 
 test('A-22 ZeroGrantPlanKeepsTheRequesterHoldAndReplaysUnchanged',async t=>{
   const {store,put,putWaiting,claim,holdRow}=requesterHoldFixture(t);
-  put('zero_filler');putWaiting('zero_requester');
+  // v3 W1.1 (target-architecture-v3.md line 104): caller_waiting orders nothing; the requester is submitted first so FIFO still serves it first.
+  putWaiting('zero_requester');put('zero_filler');
   // Explicit zero demand: the plan seals every slot as not granted. The requester hold survives it.
   const zero=await store.claimBatch({...options,next:2,available:0,acquisitionId:'zero-demand'},impossible);
   assert.deepEqual(zero.acquisition_receipt.slots,[noGrant(0,'capacity_unavailable'),noGrant(1,'capacity_unavailable')]);
