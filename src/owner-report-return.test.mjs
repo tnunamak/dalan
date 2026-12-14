@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import {test} from 'node:test';
 import {captureOwnerReportArtifact,ownerReportArtifactBytes,prepareOwnerReportArtifact} from './owner-report-artifact.mjs';
 const fixture=('Public documentation for a queue. Path-like text is not input.\r\n').repeat(405)+'End of report.\n';
@@ -133,3 +136,123 @@ test('worker publish preference validates and reaches store claim guidance',()=>
   facade.publicationAuthority=()=>{throw new Error('unavailable');};
   assert.doesNotMatch(Store.prototype.guidanceFor.call(facade,'helper',assignment),/open a draft pull request/);
 });
+
+function reportFinishFixture(t,id) {
+  const store=new Store(':memory:');
+  t.after(()=>store.db.close());
+  const owner='fixture-owner',subject='fixture-subject';
+  const summary='Exact \u00e9 summary\r\n',result='Owner output only.\r\n\u96ea\n';
+  const at='2026-12-05T00:00:00.000Z';
+  store.submit({schema_version:1,request_id:id,brief:'Inert archive capacity fixture.',inputs:[],expected_output:'Fixture report.',execution_scope:'read-only'},{mode:'none'},null,owner,false);
+  const claim=store.claim(id,'fixture-archive-reader',subject,20);
+  assert.ok(claim.claim_id);
+  const insert=store.db.prepare('INSERT INTO progress(request_id,note,created_at) VALUES(?,?,?)');
+  return {
+    store,owner,summary,result,at,
+    notes(text,count=1) {
+      return store.transaction(()=>{
+        let row;
+        for(let i=0;i<count;i++)row=insert.run(id,text,at);
+        return Number(row.lastInsertRowid);
+      });
+    },
+    finish(workspace,captureStore=store) {
+      return store.finish(id,claim.claim_id,'completed',summary,result,subject,null,undefined,null,onRollback=>{
+        const archive=captureOwnerReportArtifact(captureStore,workspace,{
+          requestId:id,claimId:claim.claim_id,outcome:'completed',summary,result,onRollback,
+        });
+        return archive?{owner_report_artifact:archive}:null;
+      });
+    },
+  };
+}
+
+for(const [label,note] of [
+  ['raw UTF-8 order-limit','x'.repeat(4096)],
+  ['escaped JSON order-limit','\n'.repeat(2048)],
+]){
+  test('owner finish keeps exact inline result without an oversized '+label+' archive',t=>{
+    const id='fixture_archive_'+label.split(' ')[0],job=reportFinishFixture(t,id);
+    const count=2100;
+    job.notes(note,count);
+    let rowsRead=0,writes=0;
+    const db=job.store.db;
+    const counted={db:{
+      get isTransaction(){return db.isTransaction;},
+      prepare(sql) {
+        const statement=db.prepare(sql);
+        if(!/\bFROM progress\b/i.test(sql))return statement;
+        return {
+          all(...args){const rows=statement.all(...args);rowsRead+=rows.length;return rows;},
+          *iterate(...args){for(const row of statement.iterate(...args)){rowsRead++;yield row;}},
+        };
+      },
+    }};
+    const done=job.finish({saveArtifactInTransaction(){writes++;assert.fail('no artifact write is allowed after capacity is exceeded');}},counted);
+    assert.equal(done.terminal,true);
+    assert.equal(done.status,'finished');
+    assert.equal(done.result_authority,true);
+    assert.ok(rowsRead>0&&rowsRead<count,'archiving stops before reading the whole oversized history');
+    assert.equal(writes,0);
+    assert.equal(db.prepare('SELECT count(*) n FROM artifacts WHERE request_id=?').get(id).n,0);
+    assert.equal(db.prepare('SELECT count(*) n FROM progress WHERE request_id=?').get(id).n,count);
+    job.store.owner(id,job.owner);
+    const saved=db.prepare('SELECT receipt_id,summary,result,workspace_evidence FROM reports WHERE request_id=?').get(id);
+    assert.equal(saved.receipt_id,done.receipt_id);
+    assert.equal(saved.workspace_evidence,null);
+    const exact=JSON.parse(encodeRequesterResult(ownerReportProjection({report:saved},true),true));
+    assert.equal(exact.report.summary,job.summary);
+    assert.equal(exact.report.result,job.result);
+  });
+}
+
+function fixtureArchiveSaver(t,store,mode) {
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-owner-archive-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const file=path.join(dir,'archive.json');
+  const writer={saveArtifactInTransaction(id,claimId,kind,prepared,artifactId,onRollback) {
+    const saved=ownerReportArtifactBytes(prepared);
+    if(mode==='corrupt')saved[0]^=1;
+    if(mode!=='missing'){
+      fs.writeFileSync(file,saved,{mode:0o600});
+      onRollback(()=>fs.rmSync(file,{force:true}));
+    }
+    store.db.prepare('INSERT INTO artifacts(id,request_id,claim_id,kind,path,size,sha256,sealed,created_at) VALUES(?,?,?,?,?,?,?,1,?)')
+      .run(artifactId,id,claimId,kind,file,prepared.size,prepared.sha256,'2026-12-05T00:00:00.000Z');
+    return {artifact_id:artifactId,kind,size:prepared.size,sha256:prepared.sha256};
+  }};
+  return {writer,file};
+}
+
+test('below the limit the owner archive still binds exact Unicode, line endings and ordered progress',t=>{
+  const id='fixture_archive_exact',job=reportFinishFixture(t,id);
+  const rows=['Inert \u96ea\r\n','\nSecond note with "quotes" and \\slashes'].map(text=>({sequence:job.notes(text),at:job.at,text}));
+  const {writer,file}=fixtureArchiveSaver(t,job.store,'exact');
+  const done=job.finish(writer);
+  assert.equal(done.status,'finished');
+  const saved=job.store.get(id).report,bytes=fs.readFileSync(file);
+  const wanted={format:'dalan-owner-report',version:1,summary:job.summary,result:job.result,progress:rows};
+  assert.equal(saved.receipt_id,done.receipt_id);
+  assert.deepEqual(bytes,Buffer.from(JSON.stringify(wanted)+'\n'));
+  assert.equal(saved.workspace_evidence.owner_report_artifact.sha256,createHash('sha256').update(bytes).digest('hex'));
+  assert.equal(saved.workspace_evidence.owner_report_artifact.size,bytes.length);
+});
+
+test('archive capacity handling does not hide an invalid stored progress row',t=>{
+  const id='fixture_archive_invalid',job=reportFinishFixture(t,id);
+  job.notes(Buffer.from([0x78]));
+  assert.throws(()=>job.finish({saveArtifactInTransaction(){assert.fail('invalid input must not write an artifact');}}),/invalid owner report artifact document/);
+  assert.equal(job.store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id).status,'claimed');
+  assert.equal(job.store.db.prepare('SELECT count(*) n FROM reports WHERE request_id=?').get(id).n,0);
+});
+
+for(const [mode,error] of [['corrupt',/owner report artifact integrity failure/],['missing',{code:'ENOENT'}]]){
+  test('archive capacity handling does not hide '+mode+' artifact bytes',t=>{
+    const id='fixture_archive_'+mode,job=reportFinishFixture(t,id);
+    const {writer}=fixtureArchiveSaver(t,job.store,mode);
+    assert.throws(()=>job.finish(writer),error);
+    assert.equal(job.store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id).status,'claimed');
+    assert.equal(job.store.db.prepare('SELECT count(*) n FROM reports WHERE request_id=?').get(id).n,0);
+    assert.equal(job.store.db.prepare('SELECT count(*) n FROM artifacts WHERE request_id=?').get(id).n,0);
+  });
+}
