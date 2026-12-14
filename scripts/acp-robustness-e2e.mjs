@@ -35,7 +35,7 @@ import { safeRequesterAdvice } from '../src/requester-advice.mjs';
   const response = new Promise(resolve => { returnSubmit = resolve; });
   const runTurn = runInNewContext(exact + '\nrunTurn', {
     Date, Buffer, MAX_ATTEMPTS: 2, MAX_EXPIRIES: 2, VALID_MS: 60000, SUBMIT_RETRIES: 0, SUBMIT_DEADLINE_MS: 100,
-    IN_FLIGHT_CAP: 2, WORKER: 'fixture', CONTINUE_PROMPT: 'continue', isContinuation: text => text.trim().replace(/\s+/g, ' ') === 'continue', parsePrompt: () => parsed,
+    IN_FLIGHT_CAP: 2, WORKER: 'fixture', CONFIGURED_WORKER: 'fixture', CONTINUE_PROMPT: 'continue', isContinuation: text => text.trim().replace(/\s+/g, ' ') === 'continue', parsePrompt: () => parsed,
     explicitReadIntent, parseNativeFollow, sha256: () => 'fixture hash', withoutNote: value => value, attemptId: root => root,
     readRow: async () => committed ? row : null, readRowOrThrow: async () => row,
     bridgeRefusal: () => null, withExpectedWait: ack => ack,
