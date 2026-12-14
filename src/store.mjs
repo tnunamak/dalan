@@ -503,7 +503,7 @@ function refuseDefaultHomeMigration(file, authorized) {
 }
 
 // A claim refused for lack of lanes: the typed JSON refusal every capacity throw shares, with the fix in it.
-const capacityFull=(worker,message,fix)=>new Error(JSON.stringify({error:'capacity_full',worker,message,fix}));
+const capacityFull=(worker,message,fix)=>Object.assign(new Error(JSON.stringify({error:'capacity_full',worker,message,fix})),{code:'capacity_full'});
 
 export class Store {
   constructor(file, options={}) {

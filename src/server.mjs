@@ -3428,7 +3428,7 @@ async function releaseFollowups() {
       // An owner cancel between the read of the due rows and now wins.
       if(heldView(store.db,held.request_id)?.status!=='held') continue;
       let replay;
-      try { replay=releaseBody(store.db,held,outcome); }
+      try { replay=releaseBody(store,held,outcome); }
       catch(error) { settle(store,held.request_id,'cancelled',`release_refused: ${String(error?.message).slice(0,500)}`); continue; }
       let reply;
       try { reply=await replaySubmit(replay); }

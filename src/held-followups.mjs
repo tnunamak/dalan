@@ -18,6 +18,11 @@ export function migrateHeldFollowups(db) {
 }
 
 const row = (db, id) => db.prepare('SELECT * FROM held_followups WHERE request_id=?').get(id);
+// The stored submit carries the job's owner token and the prior's token, which replay needs. Seal it with the store key
+// (backups and copies of bridge.db never hold them in plain text) and wipe it once the row is settled.
+const bodyContext = id => `held_followups:${id}:submit_body`;
+const sealBody = (store, id, body) => store.subscriptionCodec.seal(JSON.stringify(body), bodyContext(id));
+const openBody = (store, r) => JSON.parse(store.subscriptionCodec.open(r.submit_body, bodyContext(r.request_id)));
 // The owner digest of a job that is not (yet) an assignment, so owner checks work for it like for policy work.
 export const heldOwnerRow = (db, id) => {
   const r = row(db, id);
@@ -36,7 +41,7 @@ export function heldView(db, id) {
 export function cancelHeld(store, id, reason = null) {
   const r = row(store.db, id);
   if (!r || r.state === 'released') return null;
-  if (r.state === 'held') store.transaction(() => store.db.prepare("UPDATE held_followups SET state='cancelled',reason=? WHERE request_id=? AND state='held'").run(reason ?? 'cancelled_by_owner', id));
+  if (r.state === 'held') store.transaction(() => store.db.prepare("UPDATE held_followups SET state='cancelled',reason=?,submit_body='{}' WHERE request_id=? AND state='held'").run(reason ?? 'cancelled_by_owner', id));
   return { request_id: id, status: 'cancelled', cancellation_requested: true, authority_revoked: true, compute_stopped: false };
 }
 
@@ -117,7 +122,7 @@ export function submitAfter(store, body) {
   if (outcome === null) {
     const stored = { ...body, follows }; delete stored.after;
     store.transaction(() => db.prepare("INSERT INTO held_followups(request_id,prior_id,owner_hash,submit_body,pass_result,on_failure,state,created_at) VALUES(?,?,?,?,?,?,'held',?)")
-      .run(id, priorId, ownerHash, JSON.stringify(stored), passResult ? 1 : 0, onFailure, store.stamp()));
+      .run(id, priorId, ownerHash, sealBody(store, id, stored), passResult ? 1 : 0, onFailure, store.stamp()));
     return { request_id: id, status: 'held', after: priorId, duplicate: false };
   }
   if (!mayRun(spec, outcome)) {
@@ -141,7 +146,7 @@ function prepareRelease(db, stored, priorId, passResult, outcome) {
   }
   return next;
 }
-export const releaseBody = (db, r, outcome) => prepareRelease(db, JSON.parse(r.submit_body), r.prior_id, !!r.pass_result, outcome);
+export const releaseBody = (store, r, outcome) => prepareRelease(store.db, openBody(store, r), r.prior_id, !!r.pass_result, outcome);
 
 // Held rows whose predecessor has ended, oldest first.
 export const dueFollowups = (db, limit = 20) => db.prepare(`SELECT h.* FROM held_followups h JOIN assignments a ON a.request_id=h.prior_id
@@ -149,6 +154,6 @@ export const dueFollowups = (db, limit = 20) => db.prepare(`SELECT h.* FROM held
 export const anyHeld = db => db.prepare("SELECT 1 FROM held_followups WHERE state='held' LIMIT 1").get() !== undefined;
 
 export function settle(store, id, state, reason = null) {
-  store.transaction(() => store.db.prepare("UPDATE held_followups SET state=?,reason=?,released_at=CASE WHEN ?='released' THEN ? ELSE released_at END WHERE request_id=? AND state='held'")
+  store.transaction(() => store.db.prepare("UPDATE held_followups SET state=?,reason=?,submit_body='{}',released_at=CASE WHEN ?='released' THEN ? ELSE released_at END WHERE request_id=? AND state='held'")
     .run(state, reason, state, store.stamp(), id));
 }

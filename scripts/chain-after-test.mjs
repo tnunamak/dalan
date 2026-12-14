@@ -206,12 +206,20 @@ test('a bridge that restarts releases a held job whose prior ended while it was 
     const claim = store.claim('req_down_prior', 'fixture');
     store.finish('req_down_prior', claim.claim_id, 'completed', 'finished while down', 'DOWN-RESULT');
     store.cancel('req_down_cancelled_prior', 'test');
+    const heldBody = store.db.prepare("SELECT submit_body FROM held_followups WHERE request_id='req_down_next'").get().submit_body;
+    assert.match(heldBody, /^v1\./, 'a held submit is sealed with the store key');
+    assert.doesNotMatch(heldBody, /owner_token|prior_token/, 'no owner capability is stored in plain text');
     store.db.close();
     await b.start();
     const released = await b.settled('req_down_next');
     assert.equal(released.status, 'queued');
     assert.match(released.assignment.brief, /DOWN-RESULT/);
     assert.equal((await b.settled('req_down_cancelled_next')).status, 'cancelled');
+    await b.stop();
+    const after = new Store(b.dbFile());
+    const bodies = after.db.prepare("SELECT request_id,submit_body FROM held_followups WHERE request_id IN ('req_down_next','req_down_cancelled_next') ORDER BY request_id").all();
+    after.db.close();
+    assert.deepEqual(bodies.map(row => row.submit_body), ['{}', '{}'], 'a settled follow-up keeps no stored submit');
   } finally { await b.stop(); b.cleanup(); }
 });
 
