@@ -32,7 +32,7 @@ try {
   for (const bad of [
     { argv: [], inputs: [] }, { argv: ['x'] }, { argv: ['x'], inputs: ['/abs'] }, { argv: ['x'], inputs: ['../up'] },
     { argv: ['x'], inputs: Array.from({ length: 17 }, (_, i) => `f${i}`) }, { argv: ['x'], inputs: [], network: true },
-    { argv: ['x'], inputs: ['a', 'a'] }, 'uv sync', ['uv', 'sync'], null,
+    { argv: ['x'], inputs: ['a', 'a'] }, { argv: ['x'], inputs: [] }, 'uv sync', ['uv', 'sync'], null,
   ]) assert.throws(() => normalizeOwnerCheck({ ...ok, setup: bad }, 'default'), /owner_check_invalid: .*review setup/, JSON.stringify(bad));
   // A repository's own check file never gains setup.
   fs.writeFileSync(path.join(clone, '.dalan.json'), JSON.stringify({ checks: { default: { argv: ['true'], setup: { argv: ['curl', 'x'], inputs: [] } } } }));
@@ -85,6 +85,7 @@ try {
   assert.throws(() => planEnable({ repo: 'o/empty', dir: fs.mkdtempSync(path.join(home, 'empty-')) }), /no_default_check/);
   assert.throws(() => planEnable({ repo: 'bad', dir: clone }), /invalid_repo/);
   assert.throws(() => planEnable({ repo: 'o/r', argv: ['x'], setup: { argv: ['x'], inputs: ['/abs'] } }), /invalid_check/);
+  assert.throws(() => planEnable({ repo: 'o/r', argv: ['x'], setup: ['uv', 'sync'] }), /setup needs --inputs/);
   fs.chmodSync(files.allowlist, 0o644);
   assert.throws(() => applyEnable(plan, files), /allowlist_invalid/);
   fs.chmodSync(files.allowlist, 0o600);

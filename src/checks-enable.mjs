@@ -69,6 +69,8 @@ export function planEnable({ repo, dir, checkId = 'default', argv, setup, inputs
   const base = argv ? null : detected;
   const setupArgv = setup ? (Array.isArray(setup) ? setup : setup.argv) : base?.setup?.argv;
   const setupInputs = inputs ?? (setup && !Array.isArray(setup) ? setup.inputs : undefined) ?? (argv ? detected?.inputs : base?.inputs) ?? [];
+  // A prepared environment is keyed by the files setup reads; with none, any change to them would reuse a stale environment.
+  if (setupArgv && !setupInputs.length) throw refuse('invalid_check', 'setup needs --inputs: the manifest and lock files it reads, comma separated (for example pyproject.toml,uv.lock)');
   const entry = {
     argv: argv ?? base.argv,
     ...(base?.install_argv ? { install_argv: base.install_argv } : {}),

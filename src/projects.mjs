@@ -450,7 +450,7 @@ export function ownerCheck(repo, checkId) {
 const SETUP_KEYS=['argv','inputs'], MAX_SETUP_INPUTS=16;
 function normalizeSetup(setup,id) {
   if(!setup||typeof setup!=='object'||Array.isArray(setup)||Object.keys(setup).some(k=>!SETUP_KEYS.includes(k))||!argvOk(setup.argv)||
-      !Array.isArray(setup.inputs)||setup.inputs.length>MAX_SETUP_INPUTS||!setup.inputs.every(p=>relPath(p)&&!p.startsWith('-'))||new Set(setup.inputs).size!==setup.inputs.length)
+      !Array.isArray(setup.inputs)||!setup.inputs.length||setup.inputs.length>MAX_SETUP_INPUTS||!setup.inputs.every(p=>relPath(p)&&!p.startsWith('-'))||new Set(setup.inputs).size!==setup.inputs.length)
     throw new Error(`invalid setup ${id}`);
   return {argv:setup.argv,inputs:[...setup.inputs]};
 }
