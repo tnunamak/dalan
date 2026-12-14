@@ -5,6 +5,7 @@ import {
 } from './gozar-routes.mjs';
 import { cancelRouteSetup, muteableTerminal, runRouteSetup, safeRouteOutput } from './route-setup.mjs';
 import { inspectRouteSetting, writeRouteSetting } from './route-setting.mjs';
+import { cursorRequesterConfig } from './cursor-requester-profile.mjs';
 
 export const SWITCH_NOTE = 'Next: run `dalan try --public`, then in your MCP client remove the trial connector and add the new URL it prints; a new address cannot reuse the trial sign-in.';
 export const ROUTE_ID = 'dalan-main';
@@ -25,6 +26,12 @@ export function parseSetupArgs(argv) {
 export async function runSetup({
   argv = [], env = process.env, out = process.stdout, input = process.stdin, interactive = Boolean(process.stdin.isTTY), gozar, gozarHome, answers, port = DEFAULT_PORT,
 } = {}) {
+  if (argv[0] === '--client') {
+    if (argv.length !== 2 || argv[1] !== 'cursor') throw new Error('usage: dalan setup --client cursor');
+    const config = cursorRequesterConfig();
+    out.write(JSON.stringify(config, null, 2) + '\n');
+    return { client: 'cursor', changed: false, config };
+  }
   const say = safeRouteOutput(out);
   const { route: routeName, cancel } = parseSetupArgs(argv);
   const found = inspectRouteSetting(env);

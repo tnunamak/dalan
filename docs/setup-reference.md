@@ -21,6 +21,8 @@ Set server variables in the process or service environment, then restart the bri
 
 The corresponding old `DOT_BRIDGE_*` environment names remain readable for compatibility. Existing storage paths such as `.config/dot-bridge` are technical compatibility names, not worker identities. Startup never moves or merges data. To change roots, stop every component and follow the [explicit path migration](dalan-upgrade.md#existing-homes-and-explicit-path-migration) steps; do not rename state directories ad hoc. A service setup writes its private resource URL to `<bridge home>/resource-url`; manual init creates the OAuth files and the server creates the secret path configuration.
 
+To configure Cursor as a **local requester**, run `dalan setup --client cursor`. It prints a JSON template and does not write to Cursor or change the bridge route. See [the Cursor quickstart](clients/cursor.md).
+
 ## Requester commands
 
 The table lists the common commands. Run `dalan help --all` to see every command. Every command must read the same home and private receipts: a service home is remembered; for a trial or a bridge you started by hand, export `DALAN_HOME` in each shell.

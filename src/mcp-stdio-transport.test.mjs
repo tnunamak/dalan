@@ -12,6 +12,69 @@ import {test} from 'node:test';
 import {cliError,handleFrame} from './mcp-stdio.mjs';
 import {adminRequestContext,requesterTransportFields} from './requester-advice.mjs';
 
+import {fileURLToPath} from 'node:url';
+
+test('Cursor config is print-only and selects the ordinary requester wire profile', t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-cursor-config-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const cli = (commandArgs, frames = []) => childProcess.spawnSync(process.execPath, [
+    fileURLToPath(new URL('../bin/dalan.mjs', import.meta.url)), ...commandArgs,
+  ], {
+    cwd: home,
+    env: { ...process.env, HOME: home, DALAN_HOME: home, DALAN_NO_FOLLOW: '1' },
+    input: frames.map(frame => JSON.stringify(frame)).join('\n') + '\n',
+    encoding: 'utf8', timeout: 10_000,
+  });
+  const selected = cli(['setup', '--client', 'cursor']);
+  assert.equal(selected.status, 0, selected.stderr);
+  const config = JSON.parse(selected.stdout);
+  assert.deepEqual(config, { mcpServers: { dalan: { command: 'dalan', args: ['mcp', '--client', 'cursor'] } } });
+  assert.deepEqual(fs.readdirSync(home), [], 'print-config does not create or edit any files');
+  const invalid = cli(['mcp', '--client', 'unrecognized-client']);
+  assert.equal(invalid.status, 2, invalid.stderr);
+  assert.equal(invalid.stdout, '', 'a CLI error must not write on the wire');
+
+  const meta = {
+    'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+    'io.modelcontextprotocol/clientCapabilities': { extensions: { 'io.modelcontextprotocol/tasks': {} }, elicitation: { form: {} } },
+    'io.modelcontextprotocol/clientInfo': { name: 'cursor-vscode', version: '0.0-fixture' },
+  };
+  const rpc = (id, method, params) => ({ jsonrpc: '2.0', id, method, params });
+  const list = rpc(3, 'tools/list', { _meta: meta });
+  const wire = cli(config.mcpServers.dalan.args, [
+    rpc(1, 'initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'cursor-vscode', version: '0.0-fixture' } }),
+    rpc(2, 'tools/list'),
+    list,
+    rpc(4, 'server/discover', { _meta: meta }),
+    rpc(5, 'tools/call', { _meta: meta, name: 'dalan_delegate', arguments: {} }),
+    rpc(6, 'tasks/get', { _meta: meta, taskId: 'fixture-not-a-job' }),
+    rpc(7, 'tools/call', { _meta: meta, name: 'dalan_work_offer', arguments: { require_native_tasks: true } }),
+  ]);
+  assert.equal(wire.status, 0, wire.stderr);
+  const replies = new Map(wire.stdout.trim().split('\n').map(JSON.parse).map(frame => [frame.id, frame]));
+  assert.deepEqual(replies.get(1).result.capabilities, { tools: {} });
+  assert.match(replies.get(1).result.instructions, /does not require native Tasks/i);
+  for (const id of [2, 3]) {
+    const names = replies.get(id).result.tools.map(tool => tool.name);
+    for (const tool of ['dalan_status', 'dalan_submit', 'dalan_wait', 'dalan_result', 'dalan_questions', 'dalan_answer', 'dalan_work_follow']) {
+      assert.ok(names.includes(tool), tool);
+    }
+    assert.ok(!names.includes('dalan_delegate'));
+  }
+  const discovered = replies.get(4).result;
+  assert.ok(Object.hasOwn(discovered.capabilities, 'tools'));
+  assert.ok(!Object.hasOwn(discovered.capabilities, 'extensions'));
+  for (const id of [5, 6, 7]) {
+    assert.equal(replies.get(id).error.code, -32021);
+    assert.match(replies.get(id).error.message, /dalan_submit.*dalan_result/);
+  }
+  const ordinary = cli(['mcp'], [list]);
+  assert.equal(ordinary.status, 0, ordinary.stderr);
+  assert.ok(JSON.parse(ordinary.stdout).result.tools.some(tool => tool.name === 'dalan_delegate'),
+    'a self-reported Cursor name does not select a profile or change generic negotiation');
+  assert.deepEqual(fs.readdirSync(home), [], 'discovery and denied native calls create no local state');
+});
+
 function startWait(t,{seconds=1,signal}={}) {
   const child = new EventEmitter();
   child.stdin = new EventEmitter();
