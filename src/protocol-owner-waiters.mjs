@@ -23,9 +23,13 @@ export function createProtocolOwnerWaiters(store) {
   const waiters=createDurableWaiters({
     db,clock:()=>store.nowMs(),
     authorize:({job,owner})=>store.isProtocolJob(job)&&db.prepare('SELECT owner_hash FROM assignments WHERE request_id=?').get(job)?.owner_hash===owner,
-    readEvents:({job,afterSeq})=>store.protocolFacts(job).filter(event=>event.seq>afterSeq).map(event=>({
-      ...event,id:`${job}:${event.seq}`,job,type:event.type??event.event_type,
-    })),
+    // v3 Amendment 3 item 4: a checked job's finish wakes no waiter while its owner check is open. The scan
+    // stops before that event, so it is not skipped; settling the check materializes the waiters again.
+    readEvents:({job,afterSeq})=>{
+      const facts=store.protocolFacts(job).filter(event=>event.seq>afterSeq);
+      const held=store.verificationSettling(job)?facts.findIndex(event=>(event.type??event.event_type)==='finished'):-1;
+      return (held<0?facts:facts.slice(0,held)).map(event=>({...event,id:`${job}:${event.seq}`,job,type:event.type??event.event_type}));
+    },
     predicates:{terminal:event=>['finished','cancelled'].includes(event.type),input:event=>event.type==='questioned',any:()=>true},
   });
   function register(job,token,input) { return store.transaction(()=>{

@@ -33,7 +33,7 @@ import { createWakeGate, inspectClaudeSession, resumeIsQuiet } from './wake.mjs'
 import { W2_OWNER } from './w2-effects.mjs';
 import { createW2Wake } from './w2-wake-service.mjs';
 import { createBuiltinHttpServer } from './builtin-http.mjs';
-import { createProtocolOwnerWaiters } from './protocol-owner-waiters.mjs';
+import { createProtocolOwnerWaiters, materializeProtocolWaiters } from './protocol-owner-waiters.mjs';
 import {createProtocolServices} from './protocol-services.mjs';
 import {requesterCancelReason} from './protocol-owner-mutations.mjs';
 import fs from 'node:fs';
@@ -1234,6 +1234,7 @@ const resultReady=(row,requestId)=>row?.status==='cancelled'||row?.status==='fin
 // The check settled: send the now-terminal result to the pushed route and to a waiter that attached during the check.
 function deliverSettledResult(requestId) {
   if(store.verificationSettling(requestId)) return;
+  if(store.isProtocolJob(requestId)) store.transaction(()=>materializeProtocolWaiters(store,requestId));
   runDrain();
   if(notifyAttachedWaiter(requestId)) return;
   const waiter=waiters.get(requestId);
