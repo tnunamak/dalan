@@ -75,6 +75,7 @@ export function publicationFailureText(error) {
   if(error?.publicationCode==='identity') return 'draft identity or state changed; publication not verified';
   if(error?.publicationCode==='authority') return 'publication authority changed';
   if(error?.publicationCode==='selection') return 'sealed publication inputs changed';
+  if(error?.publicationCode==='content_unqualified') return 'prepared file types could not be verified for publication';
   if(error?.publicationCode==='draft_unconfirmed') return 'draft pull request not confirmed';
   return 'could not verify publication';
 }
@@ -250,6 +251,37 @@ function githubPushRepo(url) {
   return (ssh?.[1] ?? absolute?.[1])?.replace(/\.git$/i, '').toLowerCase();
 }
 
+// Paths alone do not qualify how the outgoing tree represents them. Require
+// exact raw entry evidence; this is a mode boundary, not a content/history scan.
+function verifyPreparedEntries(changed, files) {
+  const refuse=()=>publicationError('content_unqualified','materialize needs complete regular-file tree evidence');
+  if(changed.error || changed.status!==0 || !Buffer.isBuffer(changed.stdout)) throw refuse();
+  let records;
+  try { records=decodePatchPathOutput(changed.stdout).split('\0'); }
+  catch { throw refuse(); }
+  if(records.pop()!=='' || !records.length || records.length%2!==0) throw refuse();
+
+  const allowed=new Set(files), seen=new Set();
+  const regular=mode=>mode==='100644' || mode==='100755';
+  const zero='0'.repeat(40);
+  for(let i=0;i<records.length;i+=2) {
+    const entry=/^:([0-7]{6}) ([0-7]{6}) ([a-f0-9]{40}) ([a-f0-9]{40}) ([AMD])$/u.exec(records[i]);
+    const name=records[i+1];
+    if(!entry || entry[0]!==records[i] || !name || seen.has(name)) throw refuse();
+    const [,before,after,oldObject,newObject,status]=entry;
+    const oldRegular=regular(before) && oldObject!==zero;
+    const newRegular=regular(after) && newObject!==zero;
+    const verified=status==='A' ? before==='000000' && oldObject===zero && newRegular
+      : status==='D' ? oldRegular && after==='000000' && newObject===zero
+      : oldRegular && newRegular && (before!==after || oldObject!==newObject);
+    if(!verified) throw refuse();
+    if(!allowed.has(name)) {
+      throw publicationError('selection','materialize private index changed paths outside the sealed patch');
+    }
+    seen.add(name);
+  }
+}
+
 async function materializePatch({dir, temp, body, sha256, baseSha, files, commitDate, repo, branch, title, description, introduction, recheck, fetchBase, budget, rememberCleanup}) {
   if(typeof dir!=='string' || !path.isAbsolute(dir)) throw new Error('materialize requires a checkout directory');
   const ref = 'refs/heads/' + branch;
@@ -332,13 +364,10 @@ async function materializePatch({dir, temp, body, sha256, baseSha, files, commit
     if(!/^[a-f0-9]{40}$/.test(baseTree) || !/^[a-f0-9]{40}$/.test(preparedTree) || preparedTree===baseTree) {
       throw publicationError('selection','materialize private index did not produce a changed tree');
     }
-    const changed=budget.git(worktree,['diff-tree','-r','--no-renames','--name-only','-z',baseTree,preparedTree],
+    const changed=budget.git(worktree,['diff-tree','-r','--raw','--no-abbrev','-z','--no-renames',
+      '--ignore-submodules=none','--no-ext-diff','--no-textconv','--no-relative',baseTree,preparedTree],
       undefined,privateEnv,'buffer');
-    const names=changed.status===0 && !changed.error ? decodePatchPathOutput(changed.stdout).split('\0') : [];
-    const allowed=new Set(files);
-    if(names.length<2 || names.pop()!=='' || names.some(name=>!name || !allowed.has(name))) {
-      throw publicationError('selection','materialize private index changed paths outside the sealed patch');
-    }
+    verifyPreparedEntries(changed,files);
     prepGit(worktree,['commit','--no-gpg-sign','-m',title,'-m',introduction],'commit private index with local identity',
       undefined,commitEnv);
     const [preparedHead,parent,committedTree,...preparedExtra]=prepGit(worktree,['show','-s','--format=%H %P %T','HEAD'],

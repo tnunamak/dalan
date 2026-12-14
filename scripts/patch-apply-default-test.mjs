@@ -266,7 +266,7 @@ test('materialize will not carry a sealed time or captured draft text across a c
 // The actual materializer runs against an injected command transcript. Every result is fictional;
 // no command, remote, configuration file, credential reader, or endpoint is opened by this probe.
 function preparedCommitProbe({ changedParent = false, changedTree = false, wrongChangedPath = false,
-  priorTip = null, listedDraft = true, loseDraftReply = false } = {}) {
+  priorTip = null, listedDraft = true, loseDraftReply = false, rawChanges, actualChanges } = {}) {
   const source = fs.readFileSync(new URL('../src/patch-apply.mjs', import.meta.url), 'utf8');
   const marker = source.indexOf('function githubPushRepo(');
   const end = source.indexOf('// git apply from a subdirectory', marker);
@@ -289,7 +289,12 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
     if (args.includes('var')) return row('Fictional Owner <owner@example.invalid> 1700000000 +0000');
     if (args.includes('write-tree')) return row(tree);
     if (args.includes('rev-parse') && args.some(arg => arg === base + '^{tree}')) return row(baseTree);
-    if (args.includes('diff-tree')) return row(Buffer.from((wrongChangedPath ? 'unapproved.txt' : 'item.txt') + '\0'));
+    if (args.includes('diff-tree')) {
+      const changedPath = wrongChangedPath ? 'unapproved.txt' : 'item.txt';
+      if (actualChanges) return row(actualChanges(args));
+      if (!args.includes('--raw')) return row(Buffer.from(changedPath + '\0'));
+      return row(Buffer.from(rawChanges ?? materializeRawChange({ name: changedPath })));
+    }
     if (args.includes('fetch')) return row('');
     if (args.includes('show')) {
       if (args.includes('--format=%P %T')) return row(base + ' ' + tree);
@@ -394,4 +399,87 @@ test('materialize a fresh branch gets one draft attempt and a lost reply allows 
     && error.remote_effect?.branch_state === 'push_succeeded' && error.remote_effect.draft_attempted === true);
   assert.equal(unknown.forgeCommands.filter(args => args.includes('create')).length, 1);
   assert.equal(unknown.forgeCommands.filter(args => args.includes('list')).length, 1);
+});
+
+function materializeRawChange({ oldMode = '100644', newMode = '100644', oldObject = '1'.repeat(40),
+  newObject = '2'.repeat(40), status = 'M', name = 'item.txt' } = {}) {
+  return ':' + oldMode + ' ' + newMode + ' ' + oldObject + ' ' + newObject + ' ' + status + '\0' + name + '\0';
+}
+
+test('materialize checks exact changed-entry metadata and accepts ordinary executable-bit changes', async () => {
+  for (const rawChanges of [
+    materializeRawChange({ newMode: '100755', newObject: '1'.repeat(40) }),
+    materializeRawChange({ oldMode: '000000', oldObject: '0'.repeat(40), status: 'A' }),
+    materializeRawChange({ newMode: '000000', newObject: '0'.repeat(40), status: 'D' }),
+  ]) {
+    const fixture = preparedCommitProbe({ rawChanges });
+    assert.equal((await fixture.run()).verified_head_sha, fixture.head);
+    const operations = fixture.commands.find(args => args.includes('diff-tree'));
+    assert.ok(operations?.includes('--raw') && operations.includes('--no-abbrev') && operations.includes('-z'));
+  }
+});
+
+test('materialize keeps sealed patches with changed non-regular entries from outbound writes', async () => {
+  for (const rawChanges of [
+    materializeRawChange({ newMode: '120000', status: 'T' }),
+    materializeRawChange({ oldMode: '120000', newMode: '120000' }),
+    materializeRawChange({ newMode: '160000', status: 'T' }),
+    materializeRawChange({ oldMode: '160000', newMode: '000000', newObject: '0'.repeat(40), status: 'D' }),
+  ]) {
+    const fixture = preparedCommitProbe({ rawChanges });
+    await assert.rejects(fixture.run(), { publicationCode: 'content_unqualified' });
+    assert.ok(!fixture.commands.some(args => args.includes('commit') || args.includes('ls-remote') || args.includes('push')));
+    assert.ok(!fixture.forgeCommands.some(args => args.includes('create')));
+  }
+});
+
+test('materialize refuses missing or inconsistent private tree evidence rather than assuming file content', async () => {
+  for (const rawChanges of [
+    '',
+    materializeRawChange().slice(0, -1),
+    materializeRawChange().replace('M\0', 'M\n\0'),
+    materializeRawChange({ newMode: '000000' }),
+    materializeRawChange({ newObject: '0'.repeat(40) }),
+    materializeRawChange({ newObject: '1'.repeat(40) }),
+    materializeRawChange() + materializeRawChange(),
+  ]) {
+    const fixture = preparedCommitProbe({ rawChanges });
+    await assert.rejects(fixture.run(), { publicationCode: 'content_unqualified' });
+    assert.ok(!fixture.commands.some(args => args.includes('commit') || args.includes('ls-remote') || args.includes('push')));
+  }
+});
+
+test('native local Git raw records preserve mode-only changes and identify a changed link', async () => {
+  // Disposable object store only: no checkout hook or transport, no provider read or write.
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-w3-mode-'));
+  const run = (...args) => {
+    const result = spawnSync('git', ['-C', directory, '-c', 'core.hooksPath=/dev/null', ...args], {
+      env: { PATH: process.env.PATH, HOME: directory, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' },
+    });
+    assert.equal(result.status, 0, result.stderr.toString());
+    return result.stdout;
+  };
+  try {
+    run('init', '--quiet');
+    fs.writeFileSync(path.join(directory, 'item.txt'), 'fictional note\n');
+    run('add', '--', 'item.txt');
+    const baseTree = run('write-tree').toString().trim();
+    let nativeCommandCount = 0;
+    const actualChanges = args => {
+      nativeCommandCount++;
+      return run(...args.slice(0, -2), baseTree, run('write-tree').toString().trim());
+    };
+    run('update-index', '--chmod=+x', '--', 'item.txt');
+    const ordinary = preparedCommitProbe({ actualChanges });
+    assert.equal((await ordinary.run()).verified_head_sha, ordinary.head);
+    fs.unlinkSync(path.join(directory, 'item.txt'));
+    fs.symlinkSync('fictional-target', path.join(directory, 'item.txt'));
+    run('add', '--', 'item.txt');
+    const unsupported = preparedCommitProbe({ actualChanges });
+    await assert.rejects(unsupported.run(), { publicationCode: 'content_unqualified' });
+    assert.equal(nativeCommandCount, 2);
+    assert.ok(!unsupported.commands.some(args => args.includes('commit') || args.includes('ls-remote') || args.includes('push')));
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
 });
