@@ -47,8 +47,8 @@ function approve(auth,name,replace,resource) {
   if(!auth.find('Grant',grantId))auth.upsert('Grant',grantId,{clientId:client_id},3600);
   const snapshot={client_id,client_name:name,redirect_uri:'https://fixture.invalid/callback',resource,scopes:'dot-bridge.read dot-bridge.work',interaction_expires_at:Date.now()+600000};
   const pairing=auth.pairingFor('interaction-'+name,snapshot,window);
-  if(!auth.reserve(pairing.code))throw new Error('reserve failed');
-  return {...auth.commitApproval({code:pairing.code,worker:'dot',grantId,snapshot,replace}),grantId,client_id};
+  if(!auth.reserve(pairing.code,{expected:'fixture-plan',digestOf:()=>'fixture-plan'}))throw new Error('reserve failed');
+  return {...auth.commitApproval({code:pairing.code,worker:'dot',grantId,snapshot,replace,plan:{expected:'fixture-plan',digestOf:()=>'fixture-plan'}}),grantId,client_id};
 }
 
 async function fixture(t,{native=false}={}) {

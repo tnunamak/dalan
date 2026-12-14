@@ -111,8 +111,8 @@ test('encrypted built-in storage projects exact serving resource, expires and ro
     db.addStaticClient(client_id,{client_id,redirect_uris:[snapshot.redirect_uri],token_endpoint_auth_method:'none'});
     db.closeWindow();
     const pairing=db.pairingFor('interaction-'+label,snapshot,db.openWindow(worker,5));
-    assert.equal(db.reserve(pairing.code),true);
-    const {connection_id}=db.commitApproval({code:pairing.code,worker,grantId,snapshot,replace});
+    assert.equal(db.reserve(pairing.code,{expected:'fixture-plan',digestOf:()=>'fixture-plan'}),true);
+    const {connection_id}=db.commitApproval({code:pairing.code,worker,grantId,snapshot,replace,plan:{expected:'fixture-plan',digestOf:()=>'fixture-plan'}});
     db.upsert('Grant',grantId,{clientId:client_id},expiry);
     return connection_id;
   }
