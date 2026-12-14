@@ -71,4 +71,50 @@ export function rootWarnings(home=os.homedir()) {
   });
 }
 
+
+// A path inventory is not a backup or confirmation that a log matches its
+// checkpoint. Inspect file metadata only, including the leaf symlink itself.
+const backupFileState=(file,source)=>{
+  if(file===null) return {path:null,source,state:'unresolved'};
+  try {
+    const stat=fs.lstatSync(file);
+    return {path:file,source,state:stat.isFile()?'regular_file':'unresolved'};
+  } catch(error) {
+    return {path:file,source,state:error.code==='ENOENT'?'absent':'unresolved'};
+  }
+};
+const safeLocalPath=value=>typeof value==='string'&&value.length>0&&value.length<=4096&&
+  !/[\u0000-\u001f\u007f]/u.test(value)&&
+  !/[A-Za-z][A-Za-z0-9+.-]*:\/\//u.test(value)&&
+  !/^(?:https?|file|ftp|ssh|sftp|mailto|data|wss?):/iu.test(value);
+function absoluteBackupInput(file,cwd) {
+  if(!safeLocalPath(file)||file.split(path.sep).includes('..')||['','.'].includes(file.split(path.sep).at(-1))) return null;
+  const resolved=path.isAbsolute(file)?path.normalize(file):safeLocalPath(cwd)&&path.isAbsolute(cwd)?path.resolve(cwd,file):null;
+  return safeLocalPath(resolved)?resolved:null;
+}
+
+// Match the process-local HOME/override precedence of the worker commands.
+// Historical companions are selected by workers.mjs from the configured name
+// and directory, not from the target of a symlink or an alternate root.
+export function backupInputPaths(home=os.homedir(),env=process.env) {
+  const override=readEnv('DALAN_WORKERS_FILE',env);
+  let file=null,source=override?(env.DALAN_WORKERS_FILE!==undefined?'DALAN_WORKERS_FILE':'DOT_BRIDGE_WORKERS_FILE'):'selected_config_root';
+  try {
+    if(override) file=absoluteBackupInput(override,path.isAbsolute(override)?undefined:process.cwd());
+    else if(safeLocalPath(home)) {
+      const selected=defaultPath(home,'.config/dot-bridge/workers.json');
+      file=absoluteBackupInput(selected,path.isAbsolute(selected)?undefined:process.cwd());
+      if(file!==null) source=path.basename(path.dirname(file))==='dot-bridge'?'legacy_config_root':'dalan_config_root';
+    }
+  } catch { /* A path we cannot resolve is not evidence for a default file. */ }
+  const dir=file===null?null:path.dirname(file);
+  const sibling=name=>dir===null?null:path.join(dir,name);
+  return {
+    workers_file:backupFileState(file,source),
+    migration_journal:backupFileState(file===null?null:sibling(path.basename(file,'.json')+'-repos.json'),'workers_file_basename'),
+    audit_log:backupFileState(sibling('workers-audit.jsonl'),'workers_file_directory'),
+    audit_checkpoint:backupFileState(sibling('workers-audit-checkpoint.sqlite'),'workers_file_directory'),
+  };
+}
+
 export const ownerReceiptFile = (directory, requestId) => path.join(directory, createHash('sha256').update(requestId).digest('hex') + '.json');
