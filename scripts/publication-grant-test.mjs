@@ -98,7 +98,7 @@ try {
 
   // Current work grant + install file + in-scope patch: branch and draft PR, no prompt.
   const ok = await publish(makeRow('pubgrant_ok_1'));
-  assert.equal(ok.published, true); assert.equal(ok.branch, 'dalan/pubgrant_ok_1'); assert.match(ok.pr_url, /\/pull\/1$/);
+  assert.equal(ok.published, true); assert.match(ok.branch, /^dalan\/v1\/[a-f0-9]{40}$/); assert.match(ok.pr_url, /\/pull\/1$/);
   assert.equal(pushes(), 1); assert.equal(drafts(), 1);
   const pushed = git(root, 'ls-remote', bare, 'refs/heads/' + ok.branch).split(/\s+/)[0];
   assert.equal(ok.verified_head_sha, pushed, 'published receipt identifies the verified remote commit');
@@ -201,7 +201,7 @@ try {
   // Withdrawn between push and PR: the branch exists, no PR opens, and the report says exactly that.
   const late = makeRow('pubgrant_late_1'); let reads = 0;
   await assert.rejects(publish(late, async () => ++reads < 2 ? late : { ...late, publication_authority: { ...grantedAuthority, ended: true } }),
-    /branch dalan\/pubgrant_late_1 exists; draft pull request not confirmed\. .*relationship_ended.*the branch was pushed, so it exists, but no draft pull request was opened/);
+    /branch dalan\/v1\/[a-f0-9]{40} exists; draft pull request not confirmed\. .*relationship_ended.*the branch was pushed, so it exists, but no draft pull request was opened/);
   assert.equal(pushes(), before[0] + 1); assert.equal(drafts(), before[1], 'no draft PR after the grant ended');
   const lostAuthority = makeRow('pubgrant_late_reply_1');
   const beforeLostAuthority = [pushes(), drafts()];
@@ -213,9 +213,11 @@ try {
     },
   });
   assert.deepEqual([pushes(), drafts()], [beforeLostAuthority[0]+1, beforeLostAuthority[1]]);
-  assert.match(git(root, 'ls-remote', bare, 'refs/heads/dalan/pubgrant_late_reply_1'), /^[a-f0-9]{40}/);
+  const lateBranch = /remote head not independently verified: (dalan\/v1\/[a-f0-9]{40})/.exec(lostAuthorityReply)?.[1];
+  assert.ok(lateBranch, 'the reply names the branch that was pushed');
+  assert.match(git(root, 'ls-remote', bare, 'refs/heads/' + lateBranch), /^[a-f0-9]{40}/);
   assert.match(lostAuthorityReply, /Publication unverified: publication authority changed/);
-  assert.match(lostAuthorityReply, /Push command succeeded; remote head not independently verified: dalan\/pubgrant_late_reply_1/);
+  assert.match(lostAuthorityReply, /Push command succeeded; remote head not independently verified: dalan\/v1\//);
   assert.match(lostAuthorityReply, /Check the existing branch and any draft before retrying/);
   assert.match(lostAuthorityReply, /patch: .*artifact artifact-test/);
   assert.doesNotMatch(lostAuthorityReply, /dalan apply|push only|Verified head SHA:/);
@@ -226,8 +228,9 @@ try {
   });
   fs.unlinkSync(path.join(root,'lost-push-reply'));
   assert.deepEqual([pushes(), drafts()], [beforeLostPush[0]+1, beforeLostPush[1]]);
-  assert.match(git(root, 'ls-remote', bare, 'refs/heads/dalan/pubgrant_lost_push_1'), /^[a-f0-9]{40}/);
-  assert.match(lostPushReply, /Branch push unconfirmed: dalan\/pubgrant_lost_push_1/);
+  const lostBranch = /Branch push unconfirmed: (dalan\/v1\/[a-f0-9]{40})/.exec(lostPushReply)?.[1];
+  assert.ok(lostBranch, 'the reply names the branch whose push was not confirmed');
+  assert.match(git(root, 'ls-remote', bare, 'refs/heads/' + lostBranch), /^[a-f0-9]{40}/);
   assert.match(lostPushReply, /Check the existing branch and any draft before retrying/);
   assert.doesNotMatch(lostPushReply, /dalan apply|push only|Verified head SHA:/);
 
@@ -272,7 +275,7 @@ try {
   const started=Date.now();
   const timedText=await materializeBuildResult(stalled,'Changed a.txt',patch,null,{cwd:work,getCurrent:async()=>stalled,timeoutMs:6500});
   assert.match(timedText,/Publication unverified:.*deadline reached/);
-  assert.match(timedText,/^Final branch readback did not confirm the prepared commit: dalan\/pubgrant_stalled_1\.$/m);
+  assert.match(timedText,/^Final branch readback did not confirm the prepared commit: dalan\/v1\/[a-f0-9]{40}\.$/m);
   assert.match(timedText,/^Readback found the expected open draft at the time checked\.$/m);
   assert.match(timedText,/Check the existing branch and any draft before retrying/);
   assert.doesNotMatch(timedText,/dalan apply|push only/);
@@ -295,7 +298,7 @@ try {
   assert.equal(authorityAborted,true);
   assert.deepEqual([pushes(),drafts()],[beforeAuthority[0]+1,beforeAuthority[1]]);
   assert.match(authorityReply,/Publication unverified:.*deadline reached/);
-  assert.match(authorityReply,/Push command succeeded; remote head not independently verified: dalan\/pubgrant_stalled_authority_1/);
+  assert.match(authorityReply,/Push command succeeded; remote head not independently verified: dalan\/v1\/[a-f0-9]{40}/);
   assert.doesNotMatch(authorityReply,/draft pull request may already exist|dalan apply|push only/);
   assert.doesNotMatch(authorityReply,/Verified head SHA:/);
 

@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { applyPatch, materializeDecision, publicationVerificationLine } from '../src/patch-apply.mjs';
+import { encodePublicationRef } from '../src/publication-ref.mjs';
 import { artifactSecretRule, artifactSecretRuleEpoch, registerSecret } from '../src/redaction.mjs';
 import { buildResultText } from '../src/acp-bridge.mjs';
 
@@ -387,7 +388,9 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
     createHash('sha1').update('commit ' + rawCommit.length + '\0').update(rawCommit).digest('hex');
   const body = Buffer.from('sealed fixture patch');
   const commands = [];
-  const ref = 'refs/heads/dalan/fixture-request';
+  // The branch is named for the commit it holds: fixture owner and repository, base `main`, parent `base`, first publication.
+  const legacyRef = 'refs/heads/dalan/fixture-request';
+  const ref = encodePublicationRef(['fixture', 'github.com', 'fixture', 'repo', 'fixture', 'repo', 'refs/heads/main', base, 'fixture-request', 1, head]).ref;
   const seal = createHash('sha256').update(body).digest('hex');
   const row = stdout => ({ status: 0, stdout, stderr: '' });
   let postCheck = false, remoteHead = priorTip === 'exact' ? head : priorTip;
@@ -459,7 +462,7 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
   const producer = new Function(
     'path', 'materializeRepo', 'spawnSync', 'process', 'ghEnv', 'gitEnv', 'fs', 'publicationError',
     'applyPatch', 'createHash', 'decodePatchPathOutput', 'artifactSecretRule', 'artifactSecretRuleEpoch',
-    'redactSinkText', 'shellWord', 'prerequisiteError', 'BASE_ADVANCE', 'movedBaseLine', 'randomBytes',
+    'redactSinkText', 'shellWord', 'prerequisiteError', 'BASE_ADVANCE', 'movedBaseLine', 'randomBytes', 'encodePublicationRef',
     source.slice(marker, end) + '\nreturn materializePatch;',
   )(
     path, /^[a-z]+\/[a-z]+$/u,
@@ -473,18 +476,18 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
         return row('https://github.com/fixture/repo/pull/1');
       }
       if (args.includes('list')) return row(listedDraft ? 'https://github.com/fixture/repo/pull/1' : '');
-      if (args.includes('api')) return row(draftObservation('fixture/repo ' + remoteHead + ' dalan/fixture-request fixture/repo main open true'));
+      if (args.includes('api')) return row(draftObservation('fixture/repo ' + remoteHead + ' ' + ref.slice('refs/heads/'.length) + ' fixture/repo main open true'));
       throw new Error('unexpected synthetic forge command');
     },
     { env: { DALAN_GIT: 'fixture-git', DALAN_GH: 'fixture-gh' } }, () => ({}), () => ({}),
     { writeFileSync: () => {} }, (publicationCode, message) => Object.assign(new Error(message), { publicationCode }),
     () => { commands.push(['old-working-tree-apply']); }, createHash, bytes => bytes.toString('utf8'), artifactSecretRule, artifactSecretRuleEpoch,
     text => text, text => text, (code, message) => Object.assign(new Error(code + ': ' + message), { local_code: code }),
-    ['allow_same_ref', 'refuse'], () => '', () => Buffer.alloc(6),
+    ['allow_same_ref', 'refuse'], () => '', () => Buffer.alloc(6), encodePublicationRef,
   );
   const run = () => producer({
     dir: '/fixture/repo', temp: '/fixture/private', body, sha256: seal, baseSha: base, files,
-    repo: 'fixture/repo', branch: 'dalan/fixture-request', title, buildDescription: () => description,
+    repo: 'fixture/repo', branch: 'dalan/fixture-request', title, buildDescription: () => description, generationFor: () => 1,
     introduction, fetchBase: false, budget: {
       remaining: () => 100, git: (_dir, args, input, env, encoding) => {
         if (args.includes('apply')) assert.deepEqual(input, body);

@@ -1547,8 +1547,8 @@ test('materialize opens the pull request against a named base branch', async () 
   assert.equal(result.pr_url, `https://github.com/${REPO}/pull/5`);
   const args = JSON.parse(fs.readFileSync(f.trace, 'utf8').trim());
   assert.equal(args[args.indexOf('--base') + 1], 'ship');
-  assert.equal(git(f.bare, 'rev-parse', 'refs/heads/dalan/job-shipped-1^'), f.shipBase);
-  assert.equal(git(f.bare, 'show', 'refs/heads/dalan/job-shipped-1:new.txt'), 'hello');
+  assert.equal(git(f.bare, 'rev-parse', 'refs/heads/'+result.branch+'^'), f.shipBase);
+  assert.equal(git(f.bare, 'show', 'refs/heads/'+result.branch+':new.txt'), 'hello');
 });
 
 test('materialize refuses a base branch that does not hold the job\'s base commit, and a bad branch name', async () => {

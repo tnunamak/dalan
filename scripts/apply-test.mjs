@@ -341,7 +341,8 @@ try {
     child.stderr.on('data',b=>stderr+=b);
     child.on('close',code=>resolve({code,stdout,stderr}));
   });
-  const branch='refs/heads/dalan/'+RID;
+  const legacyBranch='refs/heads/dalan/'+RID;
+  let branch;
   const worktrees=git(checkout,'worktree','list','--porcelain');
   const empty=()=>assert.equal(git(bare,'for-each-ref','--format=%(refname)','refs/heads'),'');
   const denied=await materialize();
@@ -362,17 +363,26 @@ try {
   const published=await materialize('--approve');
   fs.unlinkSync(createFails);
   assert.equal(published.code,0,published.stderr);
-  assert.equal(JSON.parse(published.stdout).branch,'dalan/'+RID);
+  // The branch is named for the commit it holds, not for the job alone.
+  const publishedBranch=JSON.parse(published.stdout).branch;
+  assert.match(publishedBranch,/^dalan\/v1\/[a-f0-9]{40}$/);
+  branch='refs/heads/'+publishedBranch;
   assert.match(JSON.parse(published.stdout).pr_url,/\/pull\/1$/);
   assert.equal(git(bare,'cat-file','-t',branch+':new.txt'),'blob');
   assert.equal(git(bare,'show','-s','--format=%ae',branch),'materialize@example.test');
   const args=JSON.parse(fs.readFileSync(trace,'utf8').trim());
   assert.ok(args.includes('--draft'));
   assert.equal(args[args.indexOf('--base')+1],'main');
-  assert.equal(args[args.indexOf('--head')+1],'dalan/'+RID);
+  assert.equal(args[args.indexOf('--head')+1],publishedBranch);
   assert.equal(git(checkout,'worktree','list','--porcelain'),worktrees);
   git(checkout,'push','--force',bare,'HEAD:'+branch);
-  assert.notEqual((await materialize('--approve')).code,0);
+  // This result carries no timestamp, so a rerun makes a different commit: it gets a new
+  // generation and a new branch name, and never touches the branch someone else moved.
+  const reforce=await materialize('--approve');
+  assert.equal(reforce.code,0,reforce.stderr);
+  const second=JSON.parse(reforce.stdout);
+  assert.notEqual(second.branch,publishedBranch);
+  assert.equal(second.generation,2);
   assert.equal(git(bare,'rev-parse',branch),CLI_BASE);
   assert.equal(git(checkout,'worktree','list','--porcelain'),worktrees);
 
