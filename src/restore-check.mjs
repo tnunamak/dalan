@@ -24,12 +24,34 @@ const hasTable = (db, name) => db.prepare("SELECT 1 FROM sqlite_master WHERE typ
 
 const file = path.join(dataRoot, 'bridge.db');
 if (!fs.existsSync(file)) fail(`no bridge.db in ${dataRoot}`);
+// This diagnostic accepts the detached copies emitted by the backup recipe.
+// A journal, WAL or shared-memory file may belong to state not represented
+// by those exact copies. Never let SQLite interpret or clean it up here.
+for (const [root, basename] of [[dataRoot, 'bridge.db'], [configRoot, 'as.sqlite'], [configRoot, 'workers-audit-checkpoint.sqlite']]) {
+  for (const suffix of ['-journal', '-wal', '-shm']) {
+    const name = basename + suffix;
+    if (fs.lstatSync(path.join(root, name), { throwIfNoEntry: false })) {
+      fail(`archive-sqlite-sidecar: ${name}; use a fresh detached SQLite backup, not a live directory copy`);
+    }
+  }
+}
 const db = new DatabaseSync(file, { readOnly: true });
 try {
   const integrity = db.prepare('PRAGMA integrity_check').get().integrity_check;
   if (integrity !== 'ok') fail(`bridge.db integrity_check: ${integrity}`);
   const version = db.prepare('PRAGMA user_version').get().user_version;
-  const report = { bridge_db: 'ok', schema: version };
+  const report = {
+    bridge_db: 'ok',
+    schema: version,
+    // This command checks only what is present in the copy. Its own report
+    // cannot attest the latest external history or fence a previous writer.
+    restore_qualification: {
+      status: 'archive-only',
+      independent_latest_history: 'not-verified',
+      previous_writer_stop: 'not-verified',
+      target_requalification: 'not-verified',
+    },
+  };
   // The same test the bridge applies when it opens the store: schema 52 or newer, or the storage marker table, means encrypted.
   if (version >= 52 || hasTable(db, 'subscription_storage_meta')) {
     const codec = new SubscriptionCodec(readKey(path.join(`${fs.realpathSync(file)}.secrets`, 'storage.key'), 'subscription storage key'));
