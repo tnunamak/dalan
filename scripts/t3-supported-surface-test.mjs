@@ -34,6 +34,7 @@ const projections = {
   running: { thread: { id: thread, projectId: 'p1', archivedAt: null, deletedAt: null }, runs: [run(1, 'completed'), run(2, 'running')], messages: [] },
   interrupted: { thread: { id: thread, projectId: 'p1', archivedAt: null, deletedAt: null }, runs: [run(3, 'interrupted')], messages: [] },
   settled: { thread: { id: thread, projectId: 'p1', archivedAt: null, deletedAt: null, settledAt: '2026-12-14T00:00:00.000Z' }, runs: [run(1, 'completed')], messages: [] },
+  deleted: { thread: { id: thread, projectId: 'p1', archivedAt: null, deletedAt: '2026-12-14T00:00:00.000Z' }, runs: [run(1, 'completed')], messages: [] },
   archived: { thread: { id: thread, projectId: 'p1', archivedAt: '2026-12-14T00:00:00.000Z', deletedAt: null }, runs: [run(1, 'completed')], messages: [] },
 };
 
@@ -168,6 +169,8 @@ try {
   assert.equal(dispatched.at(-1).text, 'wake');
   threadState = 'archived';
   await assert.rejects(t3.callT3(t3.threadSendArgs({ thread, wake_settled: true }), 'note'), /archived/);
+  threadState = 'deleted';
+  await assert.rejects(t3.callT3(t3.threadSendArgs({ thread, wake_settled: true }), 'note'), /deleted/);
 
   // 6c. Create passes the message on stdin, so text that looks like a flag stays text.
   const created = await t3.callT3(['threads', 'create', '--cwd', '/w'], '--model evil');
