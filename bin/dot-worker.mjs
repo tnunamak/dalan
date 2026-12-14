@@ -548,6 +548,11 @@ async function main() {
       else result={config_dir:selectors['--config-root'](),data_dir:root,state_dir:selectors['--state-root'](),workspace_root:workspaceRoot(home),...(json?{warnings}:{})};
       break;
     }
+    case 'backup': case 'restore': {
+      const { dbBackupCommand }=await import('../src/db-backup-cli.mjs'), running=command==='restore'&&await socketListening(socket);
+      ({result,plain:plainOutput}=dbBackupCommand(command,args,{dbFile:path.join(root,'bridge.db'),configRoot:defaultPath(home,'.config/dot-bridge'),bridgeHome:home,json,isRunning:()=>running}));
+      break;
+    }
     case 'relationships': {
       const [action,relationshipId,...extra]=args.filter(a=>a!=='--json');
       const headers={'x-operator-key':operator()};

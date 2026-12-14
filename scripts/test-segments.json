@@ -586,5 +586,6 @@
   "node scripts/resume-destination-test.mjs",
   "node --test scripts/w4-r5-settlement-drain.test.mjs",
   "node --test scripts/w4-r5-clock-watchdog.test.mjs",
-  "node --test src/refusals-and-upgrade-safety.test.mjs"
+  "node --test src/refusals-and-upgrade-safety.test.mjs",
+  "node --test scripts/backup-restore-test.mjs"
 ]

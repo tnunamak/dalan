@@ -24,6 +24,7 @@ import { LEGACY_PROFILE, canSee, resolveWorker, destinationDisclosure, destinati
 import { TRUST } from './execution.mjs';
 import { inferWorkerReport, observeTransition } from './failure-type.mjs';
 import { backupBeforeMigration } from './pre-migration-backup.mjs';
+import { schemaRefusalFix } from './db-backup.mjs';
 import { ownerAccessError, refusalText } from './requester-advice.mjs';
 import { homeOwnerTokens, readOwnerSecret } from './owner-capability.mjs';
 import { DatabaseSync } from 'node:sqlite';
@@ -149,8 +150,8 @@ function validateQuestion(questionId,text) {
   if(arguments.length>1&&(typeof text!=='string'||!text.trim()||Buffer.byteLength(text)>4096)) throw new Error('question text must be 1-4096 UTF-8 bytes');
 }
 
-function unsupportedSchemaVersion(found) {
-  return new Error(`database schema version ${found} is newer than supported version ${SUPPORTED_SCHEMA_VERSION}; use matching or newer Dalan code, or restore a consistent compatible backup. Do not reset user_version.`);
+function unsupportedSchemaVersion(found,filename) {
+  return new Error(`database schema version ${found} is newer than supported version ${SUPPORTED_SCHEMA_VERSION}, so this Dalan cannot open it. ${schemaRefusalFix(filename,SUPPORTED_SCHEMA_VERSION)} Do not reset user_version.`);
 }
 
 // Owner decisions on a finished result, in the words the CLI takes. 'stale' is only ever written by the sweep.
@@ -532,17 +533,18 @@ export class Store {
     this.startedMs=this.nowMs();
     refuseDefaultHomeMigration(file,options.allowDefaultHomeMigration===true);
     this.db = new DatabaseSync(file);
+    this.dbPath=databasePath(file);
     let storage;
     try {
       this.db.exec('PRAGMA busy_timeout=30000');
       const version = this.db.prepare('PRAGMA user_version').get().user_version;
-      if (version > SUPPORTED_SCHEMA_VERSION) throw unsupportedSchemaVersion(version);
+      if (version > SUPPORTED_SCHEMA_VERSION) throw unsupportedSchemaVersion(version,this.dbPath);
       // An upgrade of an existing database keeps a consistent pre-upgrade copy first; a new or in-memory one has nothing to keep.
       const filename=databasePath(file);
       if (version > 0 && version < SUPPORTED_SCHEMA_VERSION && filename) backupBeforeMigration(this.db,filename,version);
       storage = acquireSubscriptionStorage(file);
       const current = this.db.prepare('PRAGMA user_version').get().user_version;
-      if (current > SUPPORTED_SCHEMA_VERSION) throw unsupportedSchemaVersion(current);
+      if (current > SUPPORTED_SCHEMA_VERSION) throw unsupportedSchemaVersion(current,this.dbPath);
       const hasStorage = !!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='subscription_storage_meta'").get();
       this.subscriptionCodec = new SubscriptionCodec(storage.key ?? storage.loadKey(current >= 52 || hasStorage));
       this.db.exec(`PRAGMA secure_delete=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA recursive_triggers=ON; PRAGMA busy_timeout=5000;
@@ -619,7 +621,7 @@ export class Store {
   migrate() {
     this.transaction(() => {
       const version = this.db.prepare('PRAGMA user_version').get().user_version;
-      if (version > SUPPORTED_SCHEMA_VERSION) throw unsupportedSchemaVersion(version);
+      if (version > SUPPORTED_SCHEMA_VERSION) throw unsupportedSchemaVersion(version,this.dbPath);
       if(version>=35&&(!this.db.prepare("SELECT 1 FROM sqlite_master WHERE name='schema_migrations'").get()||!this.db.prepare("SELECT 1 FROM schema_migrations WHERE identity='s1v2-worker-facts-20261022'").get()))
         throw new Error('abandoned worker-isolation schema: missing s1v2-worker-facts-20261022; restore the pre-isolation backup');
       if (version < 2) {

@@ -128,6 +128,27 @@ Before replacing or relinking the old checkout, use `node "$HOME/dalan-drain/bin
 
 The upgrade does not rewrite the service that an older release generated. That service keeps its unit or plist name (on macOS, the launchd label that release created), its `DOT_BRIDGE_*` environment names and its `~/.config/dot-bridge`, `~/.local/share/dot-bridge` and `~/.local/state/dot-bridge` directories. It works as it did, and each start logs one deprecation line for the old environment names. `worker-bridge-setup.mjs --remove` finds only the current label. Stop an agent of a release before 0.4.0 and delete its plist by hand before you remove the install; do not delete a home while another unit file in the user's unit directory names it or a process holds its `bridge.db` open. Do not run `worker-bridge-setup.mjs` again for the same worker to "refresh" it: it refuses to overwrite an existing unit.
 
+## Go back to an earlier version
+
+If the new version is broken, you can return to the version you had, with the jobs and history you had before the upgrade. The new version saved a copy of your database before it changed it. You restore that copy, install the older version and start it. Jobs made after the upgrade are not in the copy; `dalan restore` says how many. The steps use only documented commands. Run every `dalan` command with the service's own `HOME` or `DALAN_HOME`.
+
+1. Stop the service. `dalan restore` prints the exact stop command for your home when you run it without `--yes`. On Linux it looks like `systemctl --user stop dalan-XXXXXXXXXX.service`.
+2. With the new version still installed (an older release has no `restore` command), list the copies and pick the one made just before the upgrade. Its `schema` must be one the version you are going back to can open; a copy named `bridge.db.pre-v70-...` holds schema 70. If the new version is no longer installed, run the command from it without installing: `npx @tnunamak/dalan@NEW_VERSION restore --list`.
+
+   ```sh
+   dalan restore --list
+   dalan restore ~/.local/share/dalan/bridge.db.pre-v70-20261214T101500Z.bak          # prints the plan, changes nothing
+   dalan restore ~/.local/share/dalan/bridge.db.pre-v70-20261214T101500Z.bak --yes
+   ```
+
+   Use the path your own `--list` prints. `restore` refuses while the service runs, refuses a corrupt copy, keeps the upgraded database as `bridge.db.replaced-<UTC time>` (it never deletes it) and runs the restore check.
+3. Install the older version the same way you installed the new one, for example `npm install -g @tnunamak/dalan@OLD_VERSION`, and check `dalan --version`.
+4. Start the service and check `dalan status`. If you start the older version before restoring, it refuses the upgraded database with `database schema version N is newer than supported version M` and names the newest copy it can open; nothing is changed by that refusal.
+
+When you upgrade again later, the newer Dalan upgrades the restored database and saves a new pre-upgrade copy. To keep work done while on the older version, run `dalan backup` first.
+
+Only the database is restored. Keep the keys, receipts and the delivery-acknowledgment ledger in place, as the [backup procedure](operations.md#backup-and-operational-rollback) says. If no copy exists, install the Dalan version that upgraded the database, or a newer one; never edit `user_version` by hand.
+
 ## Route credentials and existing services
 
 Dalan keeps the existing worker profiles, grants and signing keys on upgrade. Gozar 0.5 binds setup approvals and credential references to a specific owner and configuration. If Gozar requests configuration migration, keep the old installation and its route records. Resolve or close the exact old route with that installation before setting up a new private Gozar home. Enter credentials through the approval prompts when Gozar requests them. Copying old credentials or private route records cannot grant setup authority.
