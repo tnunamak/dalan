@@ -625,6 +625,7 @@
   "node scripts/tuning-oracle-test.mjs",
   "node --test scripts/route-qualification-test.mjs",
   "node scripts/linked-replacement-guard-test.mjs",
+  "node scripts/replacement-limit-test.mjs",
   "node scripts/artifact-ready-event-test.mjs",
   "node scripts/adaptive-lanes-retired-test.mjs",
   "node --test scripts/doctor-snapshot-test.mjs",

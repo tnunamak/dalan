@@ -2137,6 +2137,31 @@ export class Store {
     if(result?.destination_refusal)throw destinationError(result.destination_refusal);
     return result;
   }
+  // A job that ended with nothing to apply: cancelled (other than withdrawn by a live correction), or finished with no patch.
+  // The patch fact is the stored result outcome (delegated_results.fields.result_outcome: completed/partial carry a result or
+  // candidate); a report with no delegated result row falls back to reports.outcome.
+  terminalNoPatch(id) {
+    const a=this.db.prepare('SELECT status,cancelled_reason FROM assignments WHERE request_id=?').get(id);
+    if(a?.status==='cancelled') return a.cancelled_reason!=='revised';
+    if(a?.status!=='finished') return false;
+    const r=this.db.prepare("SELECT r.outcome,json_extract(dr.fields,'$.result_outcome') result_outcome FROM reports r LEFT JOIN delegated_results dr ON dr.report_id=r.receipt_id WHERE r.request_id=?").get(id);
+    if(!r) return true;
+    return r.result_outcome!==null?!['completed','partial'].includes(r.result_outcome):r.outcome!=='completed';
+  }
+  // H-13: a terminal no-patch job gets one linked replacement per lineage, and only after its effects are settled.
+  // Checked inside the submit transaction, so two racing corrections cannot both pass. No trigger: that would need a migration.
+  assertReplacementAllowed(priorId) {
+    if(!this.terminalNoPatch(priorId)) return;
+    // A second replacement of the same job is refused earlier by assertLinkedReplacementAllowed (replacement_already_linked).
+    // This adds the lineage cap: the one replacement may not itself be replaced when it also ends with no patch.
+    const parent=this.db.prepare('SELECT prior_id FROM job_revisions WHERE request_id=?').get(priorId);
+    if(parent&&this.terminalNoPatch(parent.prior_id)) throw new Error(`replacement_limit: ${priorId} is itself the one replacement of ${parent.prior_id}; send a new job instead of a second correction`);
+    const unsettled=[];
+    if(this.uncertainDeliveries(priorId)) unsettled.push('a result delivery may have reached its destination');
+    const stop=this.sandboxStop(priorId,true).sandbox_stop.unverified;
+    if(stop.length) unsettled.push(`${stop.length} check sandbox(es) not proven stopped`);
+    if(unsettled.length) throw new Error(`replacement_prior_effects_unknown: ${priorId} has unsettled effects (${unsettled.join('; ')}). Reconcile first, then send the correction again.`);
+  }
   checkRetry(payload, deliveryOrThreadId, environmentId, ownerToken, review=false, priority='normal', meta=null, identity=payload, targetWorker=undefined, execution=null, requiredCapabilities=null, commandKey=null, supersedes=null, destinationRevision=null, revises=null, follows=null, callerWaiting=undefined,w2Horizon=null) {
     identity=w2ReturnIntent(identity,w2Horizon);
     validateSubmitKey(commandKey);
@@ -2174,6 +2199,7 @@ export class Store {
       // The same revision under another request_id is a duplicate in the metrics, not a correction.
       if(m.revision!==null&&prior.revision!==null&&canonicalMetaValue('revision',prior.revision)===canonicalMetaValue('revision',m.revision)) throw new Error('revises_same_revision: a correction must carry a different --revision (meta.revision) from the job it revises');
     }
+    if(revises&&!old) this.assertReplacementAllowed(revises.prior_id);
     const priorId=revises?.prior_id??null;
     if(follows!==null) {
       if(!follows||typeof follows!=='object'||Array.isArray(follows)||Object.keys(follows).some(k=>!['prior_id','prior_token'].includes(k))||
