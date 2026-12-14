@@ -273,8 +273,15 @@ export function createW2Effects({db,clock,rootOf,readyOf,gates=w2Gates}) {
     // v3:468: a new revision of an occurrence is a retry. It needs a definite pre-accept refusal before it, an unspent attempt budget
     // and the backoff time; it never starts after unknown acceptance and never extends the permit time.
     if(written&&!existing) {
-      const refusal=retryRefusal(written,now);
-      if(refusal) return {state:'refused',reason:refusal,replayed:false};
+      // An alert that a cap suppressed never reached the host, so it has no attempt to retry: once the cap has room it may be raised
+      // again as the next revision. While the cap still binds, the existing suppressed row is the answer and nothing is written.
+      const capSuppressed=kind==='attention'&&written.state==='suppressed'&&String(written.reason).startsWith('suppressed:attention_cap');
+      if(capSuppressed) {
+        if(binding?.enabled===1&&capRefusal({owner,kind,binding,rootRef:written.root_ref,now})) return view(written,true);
+      } else {
+        const refusal=retryRefusal(written,now);
+        if(refusal) return {state:'refused',reason:refusal,replayed:false};
+      }
     }
     // 2. default zero.
     if(!binding||binding.enabled!==1) return {state:'inbox_only',reason:'inbox_only:no_binding',replayed:false};

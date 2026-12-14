@@ -44,12 +44,18 @@ const publicReceipt=item=>{
 // Receipts live in the one W2 action ledger (w2_effects, kind 'attention'); nothing is written to bridge_state any more.
 export const ATTENTION_OWNER='owner';
 export const attentionRoute=threadId=>'t3:'+threadId;
+/** Worker notes (notify_owner) draw on their own binding, so a chatty worker cannot use up the bridge's own alert budget.
+ *  v3 is silent on worker notes; the default is the same 6 per binding per 24 h that the ledger applies to any attention binding. */
+export const workerNotesRoute=threadId=>'t3-notes:'+threadId;
+/** v3-silent default (named): identical keyless worker text is one note inside this window, then a new note. */
+export const NOTE_DEDUPE_WINDOW_MS=10*60*1000;
 /** Opt-in: an owner thread in limits.json is the owner's choice to receive attention there. Anything else stays disabled (default zero). */
 export function bindOwnerAttention(db,effects,threadId,owner=ATTENTION_OWNER) {
-  const route=threadId?attentionRoute(threadId):null;
+  const route=threadId?attentionRoute(threadId):null, notes=threadId?workerNotesRoute(threadId):null;
   // A changed or removed owner thread disables every other attention route, so a stale route never sends.
   for(const b of db.prepare("SELECT route FROM w2_bindings WHERE owner_ref=? AND kind='attention' AND enabled=1").all(owner))
-    if(b.route!==route) effects.bind({owner,kind:'attention',route:b.route,enabled:false,maxUnitCost:0});
+    if(b.route!==route&&b.route!==notes) effects.bind({owner,kind:'attention',route:b.route,enabled:false,maxUnitCost:0});
+  if(notes) effects.bind({owner,kind:'attention',route:notes,enabled:true,maxUnitCost:0});
   return route?effects.bind({owner,kind:'attention',route,enabled:true,maxUnitCost:0}):null;
 }
 const EVENT_ID=/^[A-Za-z0-9_.:@%-]{1,256}$/;
@@ -145,15 +151,19 @@ export function ownerAttention({db,threadId,send,available=()=>true,ledger,log,s
   const accepted=new Set(['host_accepted','turn_started','used']);
   // One effect: reserve (Store transaction) -> sending (durable, before the call) -> settle from the outcome.
   // Returns {ok,disposition}. Never sends twice for one key: any existing row other than a fresh reservation means no send here.
-  async function effect(eventId,body) {
+  async function effect(eventId,body,route=attentionRoute(threadId)) {
     const eid=attentionEventId(eventId);
     const reservation=transact(()=>{
       // A definite non-send (rejected_before_accept) may be tried again as the next revision of the same occurrence; any other
       // existing row, uncertain included, is replayed and never sent again.
-      const last=db.prepare("SELECT revision,state FROM w2_effects WHERE owner_ref=? AND request_id='' AND event_id=? AND action_kind='attention' ORDER BY revision DESC LIMIT 1").get(owner,eid);
-      const revision=last?(last.state==='rejected_before_accept'?last.revision+1:last.revision):0;
+      const last=db.prepare("SELECT revision,state,reason FROM w2_effects WHERE owner_ref=? AND request_id='' AND event_id=? AND action_kind='attention' ORDER BY revision DESC LIMIT 1").get(owner,eid);
+      // Already delivered, on this route or on a legacy one: final. Report it done so the caller stops raising it.
+      if(last&&accepted.has(last.state)) return {state:last.state,replayed:true};
+      // A cap-suppressed alert never reached the host: the ledger re-raises it as the next revision once the cap has room.
+      const again=last&&(last.state==='rejected_before_accept'||(last.state==='suppressed'&&String(last.reason).startsWith('suppressed:attention_cap')));
+      const revision=last?(again?last.revision+1:last.revision):0;
       return effects.reserve({owner,requestId:'',revision,eventId:eid,kind:'attention',
-        route:attentionRoute(threadId),caller:'receiver',bodyDigest:digest(eid),cost:0});
+        route,caller:'receiver',bodyDigest:digest(eid),cost:0});
     });
     if(reservation.replayed) return {ok:accepted.has(reservation.state),disposition:reservation.state};
     if(reservation.state!=='reserved') return {ok:false,disposition:`${reservation.state}:${reservation.reason??''}`};
@@ -184,8 +194,10 @@ export function ownerAttention({db,threadId,send,available=()=>true,ledger,log,s
     const id=destination();
     const fields=sanitize('Dalan message',text);
     // Do not mistake a cached receipt for an old destination (including ntfy) for delivery here.
-    return ledger.send(`owner-thread:${id}:${worker}`,fields.message,key,async()=>{
-      const result=await effect(`notify:${worker}:${digest(key??fields.message)}`,`${fields.title}\n${fields.message}`);
+    // Without a caller key, identical text is one note per window, not one note forever.
+    const dedupe=key??`text:${digest(fields.message)}:${Math.floor(Date.parse(stamp())/NOTE_DEDUPE_WINDOW_MS)}`;
+    return ledger.send(`owner-thread:${id}:${worker}`,fields.message,dedupe,async()=>{
+      const result=await effect(`notify:${worker}:${digest(dedupe)}`,`${fields.title}\n${fields.message}`,workerNotesRoute(id));
       if(result.ok) return true;
       if(result.disposition==='uncertain'||result.disposition==='sending'||result.disposition==='reserved') throw result.error??new Error('uncertain notification: owner thread did not confirm the send');
       throw noReceipt(`owner notification not sent (${result.disposition})`);
