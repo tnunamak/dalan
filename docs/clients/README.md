@@ -3,7 +3,7 @@
 A requester is the agent that sends work: your coding agent, or you at a terminal. Any requester can use Dalan in one of two ways:
 
 - **The `dalan` CLI.** Any agent that can run a shell command can run `dalan submit`, `wait`, `get` and the rest. This path has every feature.
-- **Dalan's local MCP tools.** Add this server to the client's MCP settings. It runs on your computer and talks to your Dalan service; it needs no URL or token.
+- **Dalan's local MCP tools.** Add this server to the client's MCP settings. It runs as your user on the same supported host as your Dalan bridge and uses its local admin socket, not a remote URL or token.
 
   ```json
   { "mcpServers": { "dalan": { "command": "dalan", "args": ["mcp"] } } }
@@ -11,7 +11,9 @@ A requester is the agent that sends work: your coding agent, or you at a termina
 
   For Codex CLI, Cursor, Gemini CLI, VS Code Copilot, Claude Desktop, OpenCode, Windsurf and Zed, `dalan setup --client NAME` prints the right entry for that client's settings file and `--write` merges it. See [local MCP profiles](#local-mcp-profiles-what-each-client-row-says).
 
-  Desktop apps may not see the folder where npm installs global commands. If the client cannot start `dalan`, replace `"dalan"` with the full path that `command -v dalan` prints.
+  Desktop apps may not inherit your terminal's PATH. On the macOS or Linux bridge host, use `command -v dalan` and `command -v node` to see what your shell resolves. For a profile that launches without a shell, use its print-only setup output rather than pasting a shell alias or shim. On Windows, PowerShell's `Get-Command -Name node.exe, dalan.cmd -CommandType Application -ErrorAction SilentlyContinue` is a path check only. Finding those files does not make native Windows a Dalan host.
+
+  A client configuration path is not a service support claim. The [Dalan service installer](../service-setup.md) targets macOS (a per-user LaunchAgent) and Linux (the systemd user manager). The Claude Desktop profile also records a native Windows config location and a community Linux location; neither establishes an installed Desktop integration. The native Windows Dalan CLI refuses to run. See [Claude Desktop](claude-desktop.md#which-platforms-this-covers) for the boundary; a Windows Desktop connection into WSL or a remote bridge is not verified by this profile.
 
 ## What each client gets
 
