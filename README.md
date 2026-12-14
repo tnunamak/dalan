@@ -110,31 +110,38 @@ Add the private connector URL that Dalan prints to your agent's MCP settings and
 dalan connect pending
 ```
 
-Only if they match, approve it:
+Approve only the expected connection. Compare the code, worker name and redirect from the browser with the pending attempt. For a hosted browser callback:
 
 ```sh
 dalan connect approve CODE --worker assistant
 ```
 
-Keep the connector URL and pairing codes private. Worker-specific steps are in the [worker guides](docs/workers/README.md).
+A native callback also needs `--confirm-redirect URI`. Review the full redirect as described in [native worker setup](docs/worker-clients.md); the flag catches a typo, not an unexpected client. Keep the connector URL and codes private.
+
+Before submitting, ask the worker client to call `list_pending` without claiming anything. A queue reply, even if empty, shows that this client can read the bridge. Pairing alone does not. See [service readiness](docs/service-setup.md#verify-the-first-job-in-four-steps).
 
 <a id="send-jobs-from-your-local-agent"></a>
 
 ### 4. Connect your coding agent as the requester
 
-Any agent that can run a shell command can use the `dalan` CLI directly. An agent that speaks MCP can use Dalan's local tools. For Cursor, Claude Desktop, Gemini CLI, VS Code Copilot, Zed, Windsurf, OpenCode and Codex CLI, one command prints the exact entry for that client's settings file, and `--write` merges it without touching your other servers:
+Your coding agent is the requester: it sends the job and reads the result. The worker from step 3 claims and runs the job. On the bridge computer pick one path:
+
+- **Shell:** Use `dalan submit`, `wait`, `get` and `decide`. No MCP setup is needed. See [instructions for a shell agent](docs/local-agent-requester.md#instructions-to-paste).
+- **Local MCP:** Use [`dalan mcp`](docs/local-agent-mcp.md) over stdio, not the private worker URL. An installed service uses its remembered home. For a trial or a manually started bridge, set the client's `DALAN_HOME` to the same absolute bridge home as the shell, or use `dalan setup --client NAME --home ABSOLUTE_BRIDGE_HOME`.
+
+For a supported client, `dalan setup --client NAME` prints the entry. For Cursor, this merges it without changing your other servers:
 
 ```sh
 dalan setup --client cursor --write
 ```
 
-Replace `cursor` with `claude-desktop`, `gemini-cli`, `vscode-copilot`, `zed`, `windsurf` or `opencode`. For `codex-cli`, the command prints the TOML to paste by hand. For any other MCP client, add this server to its MCP settings:
+Follow the [requester client matrix](docs/clients/README.md) for other clients. For `codex-cli`, omit `--write` and merge the printed TOML by hand. For another client that supports local stdio, add its equivalent of this entry:
 
 ```json
 { "mcpServers": { "dalan": { "command": "dalan", "args": ["mcp"] } } }
 ```
 
-The agent gets `dalan_submit`, `dalan_wait`, `dalan_result`, `dalan_questions`, `dalan_answer` and more. The [requester client matrix](docs/clients/README.md) shows what each client supports and links its setup guide.
+Reload your local MCP client and call `dalan_status`. Confirm that it sees the same bridge and worker as `dalan status --json` before submitting. If the client cannot find `dalan`, set its command to the absolute path from `command -v dalan`.
 
 ## Give your connected agent a job
 
@@ -144,7 +151,7 @@ Send a first job that needs no repository:
 dalan submit --worker assistant --execution none --deliver none --brief "Explain what a database index does. Do not read files, run commands or call external services."
 ```
 
-`--execution none` lets the job run no commands on your computer. `--deliver none` keeps the result in Dalan, where you read it. Dalan prints a request ID.
+`--execution none` disables Dalan host execution for this job. `--deliver none` stores the result for you to read without pushing it elsewhere. Save the returned request ID. Use it to claim, wait and read. If you chose MCP, use your [client guide's first-job example](docs/clients/README.md) instead of submitting the same job twice.
 
 Queuing a job does not start the worker. Unless your worker runs on a schedule, send it this message in its chat, with your request ID:
 
@@ -169,19 +176,47 @@ dalan decide REQUEST_ID accepted
 
 Accepting records your review. It does not change any files.
 
-From an MCP requester, the same steps are `dalan_submit`, `dalan_wait`, `dalan_result` and `dalan_accept`.
+From an MCP requester, the same steps are `dalan_submit`, `dalan_wait`, `dalan_result` and `dalan_accept`. Next, try [answering a worker's question](docs/cookbook/03-answer-a-worker-question.md) or [chaining jobs](docs/cookbook/05-chain-two-tasks.md).
 
 <a id="separate-repository-assignment"></a>
 
 ## Repository jobs and pull requests
 
-A worker can read a repository at a pinned commit and return a patch. On the computer that runs Dalan, you need Git, Python 3.8 or newer, a GitHub credential that can read the repository (`gh auth login`), and a service installed with `--enable-workspace`. Then grant the worker one repository:
+The text job shows that the bridge can return a report. Repository access is separate. On the bridge computer you need Git, Python 3.8 or newer and a GitHub credential that can read the repository. The service must have been installed with `--enable-workspace`. Repeating install with that flag or granting a repository cannot turn it on for an existing service. If it is off, stop here; the [manual loopback recipe](docs/manual-setup.md#owner-and-requester-setup) uses a different home, not a service upgrade.
+
+Grant only the repository you want the worker to read and check the list. Replace `assistant` if you connected a different worker:
 
 ```sh
 dalan worker allow assistant OWNER/REPO
+dalan worker list assistant --json
 ```
 
-Submit a job with the repository and commit in the assignment file. The [manual setup guide](docs/manual-setup.md#owner-and-requester-setup) has a complete `repository-job.json`. When the job finishes with a patch, inspect it, then apply it to your clone:
+Save this as `repository-job.json`. Replace `NEW_REQUEST_ID` with a fresh `req_` plus UUID, `OWNER/REPO` with the granted repository, and `FULL_PUSHED_COMMIT_SHA` with the full 40-character SHA of a pushed commit that contains `README.md`.
+
+```json
+{
+  "schema_version": 1,
+  "request_id": "NEW_REQUEST_ID",
+  "brief": "Read README.md at the pinned commit and summarize this repository. Do not edit files, run commands or call external services.",
+  "inputs": [{ "github_repo": "OWNER/REPO", "base_sha": "FULL_PUSHED_COMMIT_SHA" }],
+  "execution_scope": "read-only",
+  "scope_paths": ["README.md"],
+  "expected_output": "A short summary based only on README.md."
+}
+```
+
+Run the first command to preview without queuing a job. Run the second only if Dalan admits the assignment.
+
+```sh
+dalan submit --worker assistant --execution none --deliver none --file repository-job.json --dry-run
+dalan submit --worker assistant --execution none --deliver none --file repository-job.json --json
+```
+
+Save the returned ID and ask the worker to claim it if it does not poll automatically. Use `dalan wait REQUEST_ID` and `dalan get REQUEST_ID --json` with that ID. This job returns a report, not a patch. The trial's synthetic repository does not give access to yours.
+
+### Apply or publish a patch
+
+A separately authorized job can return a patch. Review it before applying it to your clone:
 
 ```sh
 dalan apply REQUEST_ID --dir PATH

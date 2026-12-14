@@ -48,3 +48,27 @@ for (const shell of ['bash', 'zsh']) {
     assert.deepEqual(argv, ['submit', '--worker', 'assistant', '--execution', 'none', '--deliver', 'none', '--brief', brief]);
   });
 }
+
+test('repository quickstart separates its read-only submission from the dry run', () => {
+  const section = readme.split('## Repository jobs and pull requests')[1]?.split('### Apply or publish a patch')[0] ?? '';
+  const sample = section.match(/```json\n([\s\S]*?)```/)?.[1] ?? '';
+  assert.ok(sample, 'repository quickstart needs a complete pinned example');
+  const example = JSON.parse(sample);
+  assert.deepEqual([example.schema_version, example.execution_scope, example.scope_paths], [1, 'read-only', ['README.md']]);
+  assert.deepEqual(example.inputs, [{ github_repo: 'OWNER/REPO', base_sha: 'FULL_PUSHED_COMMIT_SHA' }]);
+  assert.equal(example.request_id, 'NEW_REQUEST_ID');
+  assert.deepEqual(section.split('\n').filter(line => line.startsWith('dalan submit ')), [
+    'dalan submit --worker assistant --execution none --deliver none --file repository-job.json --dry-run',
+    'dalan submit --worker assistant --execution none --deliver none --file repository-job.json --json',
+  ]);
+});
+
+test('Gemini example keeps the assignment schema version, one ID and the returned wait ID', () => {
+  const guide = fs.readFileSync(new URL('../docs/clients/gemini-cli.md', import.meta.url), 'utf8');
+  const sample = guide.match(/```json\n([\s\S]*?)```/)?.[1] ?? '';
+  const { assignment } = JSON.parse(sample);
+  assert.equal(assignment.schema_version, 1);
+  assert.equal(assignment.request_id, 'NEW_REQUEST_ID');
+  assert.equal([...sample.matchAll(/"request_id"\s*:/g)].length, 1);
+  assert.match(guide, /\{"request_id":"REQUEST_ID","timeout_seconds":30\}/);
+});
