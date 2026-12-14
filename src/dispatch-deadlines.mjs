@@ -368,9 +368,12 @@ export class DispatchDeadlines {
     const digest=localRoundDigest(current);
     const original=previous.find(row=>row.worker===current.worker);
     if(original&&original.cutoff>current.cutoff) return {status:'stale_local_observation'};
+<<<<<<< HEAD
     // The latest saved witness is a floor for this local record only; it cannot authorize a deadline.
     const lastObserved=original?.departure_observation?.observed_at??original?.empty_observation?.observed_at??original?.observed_at;
     if(lastObserved&&context.observedAt<lastObserved) return {status:'unverified_clock'};
+=======
+>>>>>>> origin/main
     if(original&&original.cutoff===current.cutoff) {
       return original.digest===digest
         ?{status:'local_observation_replay',qualification:'not_qualified',receipt:publicRoundReceipt(original)}

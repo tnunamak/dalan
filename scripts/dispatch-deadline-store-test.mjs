@@ -327,8 +327,13 @@ test('legacy snapshot upgrades in place only when opt-in, with no default milest
 });
 
 const offsetStamp=(ms)=>new Date(Date.parse(at)+ms).toISOString();
+<<<<<<< HEAD
 function dispatchRoundFixture(t,{enabled=true,now=()=>Date.parse(at)+60_000}={}) {
   const store=new Store(':memory:',{now,observeDispatchDeadlineSettlements:enabled});
+=======
+function dispatchRoundFixture(t,{enabled=true}={}) {
+  const store=new Store(':memory:',{now:()=>Date.parse(at)+60_000,observeDispatchDeadlineSettlements:enabled});
+>>>>>>> origin/main
   t.after(()=>store.db.close());
   const pickup=(id,{worker='dot',opened=0,lapse=1000,closed=null}={})=>store.db.prepare(
     `INSERT INTO pickup_deadlines(request_id,worker,wake_id,capacity_state,opened_at,bound_ms,lapsed_at,closed_at)
@@ -861,6 +866,7 @@ test('Store exposes no empty round proof from a failed write or malformed persis
   assert.deepEqual(read(),{status:'unverified_storage'});
   assert.deepEqual(write(),{status:'unverified_storage'});
 });
+<<<<<<< HEAD
 
 for(const kind of ['capture','empty','departure']) test(`Store local ${kind} witness survives a backwards observation clock`,t=>{
   let observed=12_000;
@@ -904,3 +910,5 @@ for(const kind of ['capture','empty','departure']) test(`Store local ${kind} wit
   assert.equal(replacement.receipt.observed_at,offsetStamp(witnessAt));
   assert.equal(replacement.receipt.cutoff,successor.cutoff);
 });
+=======
+>>>>>>> origin/main
