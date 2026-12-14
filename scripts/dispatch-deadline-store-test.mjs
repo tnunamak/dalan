@@ -779,3 +779,85 @@ test('legacy departure receipts explicitly lack residue and are never refreshed 
   put(old);
   assert.deepEqual(store.dispatchDeadlineRoundDepartureObservation('dot',captured.receipt.digest),{status:'unverified_storage'});
 });
+
+test('Store commits exact scoped emptiness separately from departures and replays only the historical observation',t=>{
+  const {store,pickup,select}=dispatchRoundFixture(t);
+  const foreign=pickup('fixture-foreign-empty',{worker:'fixture-peer'});
+  const future=pickup('fixture-after-cutoff',{lapse:3001});
+  const input=sameCandidate(select,'dot',2);
+  assert.equal(input.snapshot.items.length,0);
+  const original=store.recordDispatchDeadlineRoundObservation(input);
+  const read=()=>store.dispatchDeadlineEmptyRoundObservation('dot',original.receipt.digest);
+  const write=()=>store.recordDispatchDeadlineEmptyRound(input);
+  assert.deepEqual(read(),{status:'not_observed'});
+  assert.deepEqual(store.recordDispatchDeadlineRoundDepartures(input),{status:'local_departures_empty'});
+  const committed=write();
+  assert.deepEqual(committed,{status:'local_empty_round_recorded',qualification:'not_qualified',
+    receipt:{worker:'dot',round_digest:original.receipt.digest,cutoff:input.cutoff,
+      observed_at:store.stamp(),basis:'recorded_legacy_lapse'}});
+  assert.deepEqual(read(),{status:'local_empty_round_observation',qualification:'not_qualified',receipt:committed.receipt});
+  assert.deepEqual(store.dispatchDeadlineRoundObservation('dot').receipt,original.receipt);
+  assert.deepEqual(store.dispatchDeadlineRoundDepartureObservation('dot',original.receipt.digest),{status:'not_observed'});
+  for(const id of [foreign,future]) assert.equal(store.db.prepare('SELECT closed_at FROM pickup_deadlines WHERE id=?').get(id).closed_at,null);
+  const raw=()=>store.db.prepare('SELECT value FROM bridge_state WHERE key=?').get(localRoundKey).value;
+  const before=raw();
+  pickup('fixture-later-arrival',{lapse:1500});
+  assert.deepEqual(write(),{status:'local_empty_round_replay',qualification:'not_qualified',receipt:committed.receipt});
+  assert.equal(raw(),before);
+  const next=store.recordDispatchDeadlineRoundObservation(sameCandidate(select,'dot',2,4000));
+  assert.equal(next.status,'local_observation_recorded');
+  assert.deepEqual(read(),{status:'unverified_snapshot'});
+  assert.deepEqual(write(),{status:'unverified_snapshot'});
+});
+
+test('Store cannot prove captured emptiness from stale, unreadable or foreign local selections',t=>{
+  const off=dispatchRoundFixture(t,{enabled:false});
+  assert.deepEqual(off.store.recordDispatchDeadlineEmptyRound(),{status:'disabled'});
+  assert.deepEqual(off.store.dispatchDeadlineEmptyRoundObservation(),{status:'disabled'});
+  const {store,pickup,select}=dispatchRoundFixture(t);
+  const input=sameCandidate(select,'dot',1);
+  assert.deepEqual(store.recordDispatchDeadlineEmptyRound(input),{status:'not_observed'});
+  const original=store.recordDispatchDeadlineRoundObservation(input);
+  const id=pickup('fixture-new-within-cutoff');
+  const raw=()=>store.db.prepare('SELECT value FROM bridge_state WHERE key=?').get(localRoundKey).value;
+  const before=raw();
+  assert.deepEqual(store.recordDispatchDeadlineEmptyRound(input),{status:'local_round_not_empty'});
+  store.db.prepare("UPDATE pickup_deadlines SET opened_at='unreadable' WHERE id=?").run(id);
+  assert.deepEqual(store.recordDispatchDeadlineEmptyRound(input),{status:'unverified_storage'});
+  assert.deepEqual(store.dispatchDeadlineEmptyRoundObservation('dot',original.receipt.digest),{status:'not_observed'});
+  assert.deepEqual(store.recordDispatchDeadlineEmptyRound({...input,worker:'unconfigured'}),{status:'unverified_scope'});
+  assert.deepEqual(store.dispatchDeadlineEmptyRoundObservation('unconfigured',original.receipt.digest),{status:'unverified_scope'});
+  assert.deepEqual(store.recordDispatchDeadlineEmptyRound({...input,limit:2}),{status:'unverified_snapshot'});
+  assert.equal(raw(),before);
+  store.db.prepare('UPDATE pickup_deadlines SET opened_at=? WHERE id=?').run(offsetStamp(0),id);
+  const newer=sameCandidate(select,'dot',1,4000);
+  assert.equal(store.recordDispatchDeadlineRoundObservation(newer).status,'local_observation_recorded');
+  assert.deepEqual(store.recordDispatchDeadlineEmptyRound(newer),{status:'local_round_not_empty'});
+});
+
+test('Store exposes no empty round proof from a failed write or malformed persisted receipt',t=>{
+  const {store,select}=dispatchRoundFixture(t);
+  const input=sameCandidate(select,'dot',1);
+  const original=store.recordDispatchDeadlineRoundObservation(input);
+  const write=()=>store.recordDispatchDeadlineEmptyRound(input);
+  const read=()=>store.dispatchDeadlineEmptyRoundObservation('dot',original.receipt.digest);
+  const raw=()=>store.db.prepare('SELECT value FROM bridge_state WHERE key=?').get(localRoundKey).value;
+  const before=raw();
+  assert.throws(()=>store.inTransaction(()=>{
+    assert.deepEqual(write(),{status:'unverified_transaction'});
+    assert.deepEqual(read(),{status:'unverified_transaction'});
+    throw new Error('fixture rollback');
+  }),/fixture rollback/u);
+  store.db.exec(`CREATE TEMP TRIGGER fixture_empty_abort BEFORE UPDATE ON bridge_state
+    WHEN NEW.key='dispatch_deadline_round_observations:v1' BEGIN SELECT RAISE(ABORT,'fixture abort'); END;`);
+  assert.deepEqual(write(),{status:'unverified_storage'});
+  assert.deepEqual(read(),{status:'not_observed'});
+  assert.equal(raw(),before);
+  store.db.exec('DROP TRIGGER fixture_empty_abort');
+  assert.equal(write().status,'local_empty_round_recorded');
+  const malformed=JSON.parse(raw());
+  malformed.find(row=>row.worker==='dot').empty_observation.cutoff=offsetStamp(9000);
+  store.db.prepare('UPDATE bridge_state SET value=? WHERE key=?').run(JSON.stringify(malformed),localRoundKey);
+  assert.deepEqual(read(),{status:'unverified_storage'});
+  assert.deepEqual(write(),{status:'unverified_storage'});
+});
