@@ -4,10 +4,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { defaultPath, ownerReceiptFile } from './paths.mjs';
 import { materialize, materializeDecision, readMaterializeGrant } from './patch-apply.mjs';
+import { readPublicationByBranch } from './forge-verification.mjs';
+import { isDalanBranch, legacyRequestId } from './publication-ref.mjs';
 import { loadStewardPolicy, repoPolicy } from './steward-policy.mjs';
 import { acquirePassLock, openRecord, readLastPass, sha256, stewardDir, writeLastPass } from './steward-record.mjs';
 import { runStewardPass } from './steward.mjs';
-import { applySealedPatchToBranch, mergeInputs, remoteForRepo } from './steward-git.mjs';
+import { buildFixCommit, remoteForRepo } from './steward-git.mjs';
 import { ownerStatuses, scanOwnerReceipts } from './steward-receipts.mjs';
 import * as github from './steward-github.mjs';
 import { loadOwnerWorkers } from './workers.mjs';
@@ -35,23 +37,20 @@ export function createStewardOps(deps, { policy, grantFile = defaultPath(deps.ho
     baseFailures: (repo, branch) => fetchGithub.baseBranchFailures(repo, branch),
     failureBrief: (repo, failed) => fetchGithub.failureBrief(repo, failed),
     getPull: (repo, number) => fetchGithub.pullByNumber(repo, number),
-    mergeInputs: (repo, entry, pull) => mergeInputs({ clone: entry.clone, remote: remoteFor(entry.clone, repo), base: pull.base, branch: pull.head }),
     grantFingerprint() { try { return sha256(fs.readFileSync(grantFile)); } catch { return ''; } },
     async materialize({ id, clone, prBase }) {
       const got = await getJob(id), h = headers(id);
       return materialize({ id, got, grantFile, dir: clone, standingOnly: true, fetchBase: true, quietFetch: true, prBase, baseAdvanceFor: baseAdvanceOf(policy),
         recheck: () => getJob(id), download: art => deps.downloadBytes(art.artifact_id, h) });
     },
-    // The grant that lets materialize publish this repository also lets the steward push a fix onto the branch it published.
-    authorizeFix(got, repo) {
-      const decision = materializeDecision(readMaterializeGrant(grantFile), repo, got.request_id, got.publication_authority);
-      return { push: decision.push, reason: decision.reason };
-    },
-    async applyFix({ clone, repo, branch, expectedSha, treeBase, parents, got, art, message, beforePush }) {
+    // The job a content-addressed branch was published for, from the publication record.
+    requestIdForBranch: (branch, repo) => readPublicationByBranch(grantFile, branch, { repo })?.request_id ?? null,
+    // Builds the fix commit and keeps it in the clone. Nothing is written to the remote.
+    async buildFix({ clone, repo, branch, expectedSha, got, art, message }) {
       const bytes = await deps.downloadBytes(art.artifact_id, headers(got.request_id));
       const recorded = got.report?.created_at, ms = Date.parse(recorded);
-      return applySealedPatchToBranch({ clone, remote: remoteFor(clone, repo), branch, expectedSha, patchBytes: bytes, message, treeBase, parents,
-        commitDate: Number.isFinite(ms) ? `${Math.floor(ms / 1000)} +0000` : null, beforePush });
+      return buildFixCommit({ clone, remote: remoteFor(clone, repo), branch, expectedSha, patchBytes: bytes, message,
+        commitDate: Number.isFinite(ms) ? `${Math.floor(ms / 1000)} +0000` : null });
     },
     submit: ({ payload, worker, execution }) => deps.submitFile(payload, worker, execution),
     decide: (id, decision, note) => deps.request('/decide', 'POST', { id, decision, note }, headers(id)),
@@ -113,9 +112,9 @@ async function adopt(target, { policy, ops, dir, json }) {
   if (!entry.repair) refuse('is in a repository with no repair entry', 'add a repair entry for the repository in steward.json');
   const pull = await ops.getPull(entry.name, pr);
   if (!pull) refuse('does not exist', 'check the number');
-  const match = /^dalan\/([-\w]{8,128})$/.exec(pull.head);
-  if (!match) refuse(`has the branch ${pull.head}, not dalan/<request id>`, 'the steward only adopts pull requests that Dalan opened');
-  if (!(await ops.owns(match[1]))) refuse(`belongs to job ${match[1]}, and this bridge home holds no receipt for it`, 'run the command in the home that submitted the job');
+  const jobId = legacyRequestId(pull.head) ?? (isDalanBranch(pull.head) ? ops.requestIdForBranch?.(pull.head, entry.name) : null);
+  if (!jobId) refuse(`has the branch ${pull.head}, which no Dalan publication record names`, 'the steward only adopts pull requests that Dalan opened');
+  if (!(await ops.owns(jobId))) refuse(`belongs to job ${jobId}, and this bridge home holds no receipt for it`, 'run the command in the home that submitted the job');
   if (pull.state !== 'open' || pull.merged) refuse('is not open', 'there is nothing to repair');
   const unlock = acquirePassLock(dir), record = openRecord(dir);
   try {
