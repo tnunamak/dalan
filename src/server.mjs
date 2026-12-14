@@ -780,10 +780,14 @@ function cancelOwner(req,requestId) {
     throw e;
   }
 }
+// A finished job whose owner check is still open reads as checking to its requester, so no status read ends a
+// wait on a pending check (v3 Amendment 3 item 4). Clients treat any status other than finished or cancelled as open.
+const RESULT_CHECKING_STATUS='checking';
+const requesterStatus=(status,requestId)=>status==='finished'&&store.verificationSettling(requestId)?RESULT_CHECKING_STATUS:status;
 function ownerStateRow(requestId) {
   const row=store.db.prepare('SELECT status,target_worker FROM assignments WHERE request_id=?').get(requestId)??(store.pullQueue.row(requestId)?store.get(requestId):null);
   const blockers=store.db.prepare('SELECT note FROM progress WHERE request_id=? ORDER BY id').all(requestId).map(p=>p.note).filter(note=>/^\s*(?:BLOCKED:|QUESTION:)/im.test(note));
-  return {request_id:requestId,status:row.status,worker_break:!!activeBreakWait({...row,request_id:requestId}),blocker_count:blockers.length,last_blocker:blockers.at(-1)??null,inbox:store.ownerInbox(requestId)};
+  return {request_id:requestId,status:requesterStatus(row.status,requestId),worker_break:!!activeBreakWait({...row,request_id:requestId}),blocker_count:blockers.length,last_blocker:blockers.at(-1)??null,inbox:store.ownerInbox(requestId)};
 }
 function adminOperator(req) { authorize(req.headers['x-operator-key'],operatorKey,'operator key'); }
 const questionPurpose=value=>{
@@ -3168,6 +3172,7 @@ const adminServer=http.createServer(async(req,res)=>{
       store.recordFetched(requestId);
       // Read before recording consumption: the response then matches a peek read, which records no consumption.
       const got=projectedOwnerRead(withAvailableChecks(store.get(requestId)),!operatorPeek);
+      got.status=requesterStatus(got.status,requestId);
       if(!operatorPeek) {
         const recovery=store.readW2Inbox(requestId,req.headers['x-owner-capability']);
         if(recovery) got.w2_return=recovery;
