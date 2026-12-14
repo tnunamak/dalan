@@ -20,7 +20,7 @@ fs.writeFileSync(path.join(trial, '.dalan-trial'), '');
 const binDir = path.join(tmp, 'bin');
 fs.mkdirSync(binDir);
 fs.symlinkSync(path.resolve('bin/dalan.mjs'), path.join(binDir, 'dalan'));
-const env = extra => { const e = { ...process.env, PATH: `${binDir}${path.delimiter}${process.env.PATH}`, HOME: realHome, NO_COLOR: '1', ...extra }; for (const k of ['DALAN_HOME', 'npm_command', 'CLAUDE_CODE_SESSION_ID', 'CODEX_THREAD_ID']) if (!(k in extra)) delete e[k]; return e; };
+const env = extra => { const e = { ...process.env, PATH: `${binDir}${path.delimiter}${process.env.PATH}`, HOME: realHome, NO_COLOR: '1', ...extra }; for (const k of ['DALAN_HOME', 'DALAN_CONSUMER', 'npm_command', 'CLAUDE_CODE_SESSION_ID', 'CODEX_THREAD_ID']) if (!(k in extra)) delete e[k]; return e; };
 const dalan = (args, extra = { DALAN_HOME: trial }, input) => spawnSync(process.execPath, ['bin/dalan.mjs', ...args], { env: env(extra), encoding: 'utf8', input });
 const dataRoot = dalan(['paths', '--data-root']).stdout.trim();
 const job = path.join(tmp, 'first-job.json');
