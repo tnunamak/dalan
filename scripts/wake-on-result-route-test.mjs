@@ -10,7 +10,7 @@ import {Store} from '../src/store.mjs';
 import {parseDelivery} from '../src/destinations/index.mjs';
 import {createRequesterWorkRoute,handleFrame} from '../src/mcp-stdio.mjs';
 
-const handle='sg_'+'b'.repeat(43), owner='fixture-owner-token', worker='dot', route='resume:claude:sess-route-0001';
+const handle='sg_'+'b'.repeat(43), owner='fixture-owner-token', worker='dot', route='resume:claude:595cb45e-a67f-4ec0-8c62-727ae9870028';
 const assignment=(request_id,brief)=>({request_id,schema_version:1,brief,inputs:[],expected_output:'One label',execution_scope:'read-only'});
 function fixture(t,returnRoute) {
   const store=new Store(':memory:'), saved=[], seen=[];
@@ -63,6 +63,9 @@ test('the CLI accepts a resume route and still refuses a malformed one',()=>{
       {encoding:'utf8',env:{...process.env,HOME:home,DALAN_HOME:home},timeout:30000});
     assert.doesNotMatch(run(route).stderr+run(route).stdout,/invalid delivery/);
     assert.match(run('resume:claude:x').stderr+run('resume:claude:x').stdout,/invalid delivery/);
+    const flag=run('resume:claude:--dangerously-skip-permissions'), other=run('resume:fixture:-session-100');
+    assert.match(flag.stderr+flag.stdout,/invalid delivery/,'a session id is never a flag');
+    assert.match(other.stderr+other.stdout,/invalid delivery/);
   } finally { fs.rmSync(home,{recursive:true,force:true}); }
 });
 test('the Store exposes what dalan status shows: counters used and remaining per kind, and the last dispositions',t=>{
@@ -71,4 +74,9 @@ test('the Store exposes what dalan status shows: counters used and remaining per
   assert.deepEqual([status.continue.chain_limit,status.continue.binding_limit_24h,status.continue.owner_24h.limit,status.continue.window_minutes],[2,4,8,15]);
   assert.deepEqual([status.attention.chain_limit_24h,status.attention.binding_limit_24h,status.attention.owner_24h.limit],[2,6,12]);
   assert.equal(status.continue.owner_24h.remaining,8); assert.deepEqual(status.recent,[]);
+});
+test('(P1-3) return_to refuses a session id that starts with a dash',async()=>{
+  const bad=await handleFrame({jsonrpc:'2.0',id:4,method:'tools/call',params:{name:'dalan_submit',arguments:{brief:'x',return_to:'resume:claude:--dangerously-skip-permissions'}}},{});
+  assert.ok(bad.result?.isError||bad.error,JSON.stringify(bad).slice(0,300));
+  assert.match(JSON.stringify(bad),/return_to/);
 });

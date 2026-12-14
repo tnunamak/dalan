@@ -6,8 +6,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
+import { parseResumeAddress, validResumeSession } from './destinations/index.mjs';
 
-const sessionPattern=/^[A-Za-z0-9._:%-]{8,128}$/;
+const claudeSession=id=>validResumeSession('claude',id);
 export const wakeDir=dataDir=>path.join(dataDir,'wake');
 const sessionsDir=dataDir=>path.join(wakeDir(dataDir),'sessions');
 export const wakeConfigFile=configDir=>path.join(configDir,'wake.json');
@@ -71,7 +72,7 @@ export function readRecords(dataDir) {
   let names=[];
   try { names=fs.readdirSync(sessionsDir(dataDir)); } catch { return []; }
   return names.filter(name=>/^\d+\.json$/.test(name)).map(name=>readJson(path.join(sessionsDir(dataDir),name)))
-    .filter(r=>r&&r.harness==='claude'&&sessionPattern.test(r.session_id)&&Number.isSafeInteger(r.pid));
+    .filter(r=>r&&r.harness==='claude'&&claudeSession(r.session_id)&&Number.isSafeInteger(r.pid));
 }
 function saveRecord(dataDir,record) { writePrivate(recordFile(dataDir,record.pid),JSON.stringify(record)+'\n'); return record; }
 
@@ -87,13 +88,17 @@ export function claudeAncestor(dataDir,start=process.pid,env=process.env) {
 }
 
 /** Called by the SessionStart hook (through `dalan wake record`): the session this Claude Code process now runs. */
-export function recordSession(dataDir,{pid,sessionId,transcriptPath=null,cwd=null,configDir=null,now=Date.now()}) {
-  if(!Number.isSafeInteger(pid)||!sessionPattern.test(sessionId)) throw new Error('invalid session record');
+export function recordSession(dataDir,{pid,sessionId,transcriptPath=null,cwd=null,configDir=null,env=process.env,now=Date.now()}) {
+  if(!Number.isSafeInteger(pid)||!claudeSession(sessionId)) throw new Error('invalid session record');
   const config=configDir||null;
   const absolute=value=>typeof value==='string'&&path.isAbsolute(value)&&value.length<4096?value:null;
   const found=config&&locateTranscript(config,sessionId);
-  const transcript=absolute(transcriptPath)??found?.file??null;
-  return saveRecord(dataDir,{harness:'claude',session_id:sessionId,pid,proc_start:processStart(pid),cwd:absolute(cwd),
+  // A caller may only name a transcript that Claude Code itself would write: <config>/projects/**/<session>.jsonl. A cwd must exist.
+  const projects=path.join(path.resolve(config||claudeHome(env)),'projects')+path.sep, named=absolute(transcriptPath);
+  const insideProjects=named&&path.resolve(named).startsWith(projects)&&path.basename(named)===`${sessionId}.jsonl`;
+  const isDir=value=>{ try { return fs.statSync(value).isDirectory(); } catch { return false; } };
+  const transcript=(insideProjects?named:null)??found?.file??null;
+  return saveRecord(dataDir,{harness:'claude',session_id:sessionId,pid,proc_start:processStart(pid),cwd:absolute(cwd)&&isDir(cwd)?cwd:null,
     config_dir:absolute(config),transcript_path:transcript,transcript_seen:!!(transcript&&fs.existsSync(transcript)),
     source:'hook',written_at:now});
 }
@@ -104,8 +109,8 @@ export function currentSession({dataDir,env=process.env,cwd=process.cwd(),now=Da
   const pid=claudeAncestor(dataDir,start);
   if(!pid) return null;
   const saved=readJson(recordFile(dataDir,pid));
-  const hook=saved&&saved.pid===pid&&sessionPattern.test(saved.session_id)&&String(saved.proc_start??'')===String(processStart(pid)??'')?saved:null;
-  const fromEnv=sessionPattern.test(env.CLAUDE_CODE_SESSION_ID??'');
+  const hook=saved&&saved.pid===pid&&claudeSession(saved.session_id)&&String(saved.proc_start??'')===String(processStart(pid)??'')?saved:null;
+  const fromEnv=claudeSession(env.CLAUDE_CODE_SESSION_ID);
   const sessionId=fromEnv?env.CLAUDE_CODE_SESSION_ID:hook?.session_id;
   if(!sessionId) return null;
   const same=hook&&hook.session_id===sessionId?hook:null;
@@ -128,7 +133,7 @@ export const continuationUnavailableReason=`continuation_unavailable:${continuat
 /** The route to put on a job: none while wake is off or unqualified; else an explicit return_to, else this session, else none. */
 export function returnRoute({returnTo,configDir,dataDir,env=process.env,cwd,start,qualified=continuationPartsLive}) {
   if(!qualified()||!wakeEnabled(configDir,'claude')) return 'none';
-  if(returnTo!==undefined) return returnTo;
+  if(returnTo!==undefined) { if(returnTo==='none'||(returnTo.startsWith('resume:')&&parseResumeAddress(returnTo.slice(7)))) return returnTo; throw new Error('invalid return_to'); }
   const session=currentSession({dataDir,env,cwd,start});
   return session?`resume:claude:${session.session_id}`:'none';
 }
@@ -149,9 +154,10 @@ function firstRecordTime(file) {
  *  deleted: a record for exactly this session says its transcript existed, and it is gone from the whole config folder.
  *  running, unknown: keep the wake pending. Only a positive match of a deletion may end it. */
 export function inspectClaudeSession({dataDir,sessionId}) {
-  const record=readRecords(dataDir).filter(r=>r.session_id===sessionId).sort((a,b)=>b.written_at-a.written_at)[0];
+  const records=readRecords(dataDir).filter(r=>r.session_id===sessionId), record=records.sort((a,b)=>b.written_at-a.written_at)[0];
   if(!record) return {state:'unknown'};
-  if(processAlive(record.pid,record.proc_start)) return {state:'running'};
+  // One session can have a record per process: any live one means it is running, not only the newest.
+  if(records.some(r=>processAlive(r.pid,r.proc_start))) return {state:'running'};
   const found=record.transcript_path&&fs.existsSync(record.transcript_path)?{file:record.transcript_path}:
     record.config_dir?locateTranscript(record.config_dir,sessionId):null;
   if(!found) {
@@ -162,6 +168,10 @@ export function inspectClaudeSession({dataDir,sessionId}) {
   const createdAt=firstRecordTime(found.file);
   return createdAt===null?{state:'unknown'}:{state:'active',createdAt,record:{cwd:record.cwd,config_dir:record.config_dir,transcript_path:found.file}};
 }
+
+// The submit-side test for treating a resume route as quiet: wake is on for the harness and the session was recorded here.
+export const resumeIsQuiet=({configDir,dataDir,harness,sessionId})=>wakeEnabled(configDir,harness)&&
+  readRecords(dataDir).some(r=>r.harness===harness&&r.session_id===sessionId);
 
 // --- the owner's switch ---------------------------------------------------------------------------------------------------
 export function readWakeConfig(configDir) {

@@ -28,7 +28,7 @@ import { checkUpdateFence } from './update-fence.mjs';
 import { issuerGeneration } from './restore-witness.mjs';
 import http from 'node:http';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { createWakeGate, inspectClaudeSession } from './wake.mjs';
+import { createWakeGate, inspectClaudeSession, resumeIsQuiet } from './wake.mjs';
 import { W2_OWNER } from './w2-effects.mjs';
 import { createBuiltinHttpServer } from './builtin-http.mjs';
 import { createProtocolOwnerWaiters } from './protocol-owner-waiters.mjs';
@@ -2726,7 +2726,8 @@ const adminServer=http.createServer(async(req,res)=>{
       if(body.subagent_id!==undefined&&Object.hasOwn(body.assignment,'protocol')) throw ownerAccessError('subagent_unavailable');
       const subagentGrant=store.checkSubagentSubmission(body.assignment.request_id,owner,subagentOptions,
         [follows?.prior_id,revises?.prior_id,supersedes?.target_id]);
-      const quietRoute=delivery.mode==='none'||delivery.mode==='resume'; // a wake only reaches the owner's own session
+      // A wake only reaches the owner's own session: quiet only while wake is on for the harness and that session was recorded.
+      const quietRoute=delivery.mode==='none'||(delivery.mode==='resume'&&resumeIsQuiet({configDir,dataDir,...delivery}));
       const privateOwnerProse=quietRoute&&subagentGrant!==null&&req.headers['x-owner-capability']===owner;
       requireSupportedAssignmentVersion(body.assignment);
       const consumer=admissionConsumer(typeof body.consumer==='string'?body.consumer:undefined,body.assignment.schema_version);

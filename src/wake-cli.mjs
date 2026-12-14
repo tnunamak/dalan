@@ -38,15 +38,22 @@ export function wakeCommand(args,{configDir,dataDir,env=process.env}) {
 
 const text=content=>typeof content==='string'?content:Array.isArray(content)?content.map(part=>part?.text??'').join('\n'):'';
 export const wakeMarker=effectId=>`[dalan wake ${effectId}]`;
-/** True when the transcript, from byte `from`, has a user record carrying the marker. The host-receipt build calls this. */
-export function userRecordWith(file,from,marker) {
-  let buffer;
-  try { const fd=fs.openSync(file,'r'); try { const size=fs.fstatSync(fd).size; buffer=Buffer.alloc(Math.max(0,size-from)); fs.readSync(fd,buffer,0,buffer.length,from); } finally { fs.closeSync(fd); } }
-  catch { return false; }
-  return buffer.toString('utf8').split('\n').some(line=>{
-    try { const row=JSON.parse(line); return row.type==='user'&&text(row.message?.content).includes(marker); } catch { return false; }
-  });
+// Reads only the bytes appended since the last poll. Whole lines are consumed; a partial last line waits for its newline.
+export function markerWatcher(file,from,marker) {
+  let offset=from, pending=Buffer.alloc(0);
+  const has=line=>{ try { const row=JSON.parse(line); return row.type==='user'&&text(row.message?.content).includes(marker); } catch { return false; } };
+  return ()=>{
+    try { const fd=fs.openSync(file,'r'); try {
+      const size=fs.fstatSync(fd).size;
+      if(size>offset) { const chunk=Buffer.alloc(size-offset); fs.readSync(fd,chunk,0,chunk.length,offset); offset=size; pending=Buffer.concat([pending,chunk]); }
+    } finally { fs.closeSync(fd); } } catch { return false; }
+    const end=pending.lastIndexOf(10), whole=pending.subarray(0,end+1), rest=pending.subarray(end+1);
+    pending=Buffer.from(rest);
+    return whole.toString('utf8').split('\n').some(has)||has(rest.toString('utf8'));
+  };
 }
+/** True when the transcript, from byte `from`, has a user record carrying the marker. The host-receipt build calls this. */
+export const userRecordWith=(file,from,marker)=>markerWatcher(file,from,marker)();
 
 /** Resume the recorded session with the prompt, then print a delivered receipt only when the transcript shows a new user record
  *  carrying the effect id. Anything else prints nothing and exits non-zero: the bridge records the send as uncertain. */
@@ -57,16 +64,21 @@ export async function resumeRun([harness,sessionId,effectId,prompt],{dataDir,env
   const {cwd,config_dir:configDir,transcript_path:file}=target.record;
   const from=fs.statSync(file).size, marker=wakeMarker(effectId);
   let failed=null;
-  const child=spawn('claude',['--resume',sessionId,'-p',`${prompt}\n${marker}`],{detached:true,stdio:'ignore',
+  const sawMarker=markerWatcher(file,from,marker);
+  const child=spawn('claude',[`--resume=${sessionId}`,'-p',`${prompt}\n${marker}`],{detached:true,stdio:'ignore',
     cwd:cwd&&fs.existsSync(cwd)?cwd:undefined,env:{...env,...(configDir?{CLAUDE_CONFIG_DIR:configDir}:{})}});
   child.once('error',error=>{ failed=error; });
   child.once('exit',code=>{ if(code!==0) failed=new Error(`claude exited ${code}`); });
   const deadline=Date.now()+timeoutMs;
   try {
     for(;;) {
-      if(userRecordWith(file,from,marker)) return {state:'delivered',session_id:sessionId,effect_id:effectId};
+      if(sawMarker()) return {state:'delivered',session_id:sessionId,effect_id:effectId};
       if(failed) throw failed;
-      if(Date.now()>=deadline) throw new Error('the transcript did not show the wake in time');
+      if(Date.now()>=deadline) {
+        // No marker: the child never delivered. Kill exactly that child's process group (it is detached, so its pgid is its pid).
+        try { process.kill(-child.pid,'SIGKILL'); } catch {}
+        throw new Error('the transcript did not show the wake in time');
+      }
       await new Promise(resolve=>setTimeout(resolve,pollMs));
     }
   } finally { child.unref(); }

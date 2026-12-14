@@ -3,6 +3,7 @@ import { safeRequesterAdvice, adminRequestContext, requesterTransportFields } fr
 import { requesterWaitExitCodes } from '../src/requester-wait-budget.mjs';
 import { defaultPath,workspaceRoot,rootWarnings,ownerReceiptFile } from '../src/paths.mjs';
 import { readEnv } from '../src/env.mjs';
+import { parseResumeAddress } from '../src/destinations/index.mjs';
 import { metricsClientTimeoutMs } from '../src/metrics-deadline.mjs';
 import http from 'node:http';
 import net from 'node:net';
@@ -843,7 +844,7 @@ async function main() {
       const thread = option('--thread'), requestedDelivery = option('--deliver'), file = option('--file');
       if (thread && requestedDelivery) throw new Error('submit accepts either --thread or --deliver, not both');
       const delivery = requestedDelivery ?? (thread ? `t3:${thread}` : 'none');
-      if (delivery !== 'none' && !/^t3:[A-Za-z0-9._:%-]{8,1024}$/.test(delivery) && !/^resume:[a-z][a-z0-9-]{0,31}:[A-Za-z0-9._:%-]{8,128}$/.test(delivery)) throw new Error('invalid delivery; expected none, t3:<thread-id> or resume:<harness>:<session-id>');
+      if (delivery !== 'none' && !/^t3:[A-Za-z0-9._:%-]{8,1024}$/.test(delivery) && !(delivery.startsWith('resume:')&&parseResumeAddress(delivery.slice(7)))) throw new Error('invalid delivery; expected none, t3:<thread-id> or resume:<harness>:<session-id>');
       const jobFix=(message,...fix)=>Object.assign(new Error(message),{fix});
       const stdin=args.includes('--stdin'), briefGiven=args.includes('--brief'), briefText=option('--brief');
       if (!file && !stdin && !briefGiven) throw jobFix('submit needs a job: pass --file PATH, --stdin or --brief TEXT', `for the first job: ${cli} submit --worker local --execution none --consumer owner-digest --file first-job.json`, `first-job.json is in ${FIRST_JOB_URL}`, `or for a text-only question: ${cli} submit --worker local --consumer owner-digest --brief "your question"`);

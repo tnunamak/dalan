@@ -66,10 +66,14 @@ registerDestination(legacyThreadDestination,{
   load:deps=>deps.loadT3?deps.loadT3():import('./t3.mjs').then(({createT3Destination})=>createT3Destination(deps)),
 });
 
+// A session id is passed to a harness command line: never a flag, and a Claude Code id is always a UUID.
+const claudeSessionId=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export const validResumeSession=(harness,id)=>validT3ThreadId(id)&&id.length<=128&&!id.startsWith('-')&&(harness!=='claude'||claudeSessionId.test(id));
+
 export function parseResumeAddress(address) {
   if(typeof address!=='string'||address.length>1057) return null;
   const [harness,sessionId]=split(address);
-  if(!/^[a-z][a-z0-9-]{0,31}$/.test(harness)||!validT3ThreadId(sessionId)) return null;
+  if(!/^[a-z][a-z0-9-]{0,31}$/.test(harness)||!validResumeSession(harness,sessionId)) return null;
   return {mode:'resume',address,harness,sessionId,threadId:address};
 }
 

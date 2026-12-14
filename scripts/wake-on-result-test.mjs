@@ -72,49 +72,49 @@ const dispositions=b=>b.db.prepare('SELECT request_id,state,reason FROM w2_effec
 
 test('(f) wake off keeps the route none, on routes the session, an explicit none wins',async()=>{
   wakeOn(false);
-  const s=await session('sess-off-0001',[{transcript:'sess-off-0001'},{probe:true},{probe:true,returnTo:'resume:claude:other-session-1'}]);
+  const s=await session('cde64b12-4828-4ac5-8b25-3464a8f9ae50',[{transcript:'cde64b12-4828-4ac5-8b25-3464a8f9ae50'},{probe:true},{probe:true,returnTo:'resume:claude:6c936625-78c8-4f4a-885d-0691534db2e4'}]);
   assert.equal(s.out.route,'none'); await s.end();
   wakeOn(true);
-  const t=await session('sess-on-00001',[{transcript:'sess-on-00001'},{probe:true}]);
-  assert.equal(t.out.route,'resume:claude:sess-on-00001');
+  const t=await session('4a788802-d67d-4648-8ced-116dde892346',[{transcript:'4a788802-d67d-4648-8ced-116dde892346'},{probe:true}]);
+  assert.equal(t.out.route,'resume:claude:4a788802-d67d-4648-8ced-116dde892346');
   await t.end();
-  const u=await session('sess-on-00002',[{probe:true,returnTo:'none'}]); assert.equal(u.out.route,'none'); await u.end();
+  const u=await session('66371338-c2ac-48d8-8a92-0125db1a779a',[{probe:true,returnTo:'none'}]); assert.equal(u.out.route,'none'); await u.end();
   const none=await session(null,[{probe:true}]); assert.equal(none.out.route,'none','no session known, no override'); await none.end();
 });
 
 test('(h) two live sessions and the hook record each find their own session',async()=>{
   wakeOn(true);
-  const a=await session('sess-two-aaaa',[{transcript:'sess-two-aaaa'},{probe:true}]);
-  const b=await session('sess-two-bbbb',[{transcript:'sess-two-bbbb'},{probe:true}]);
-  assert.equal(a.out.route,'resume:claude:sess-two-aaaa'); assert.equal(b.out.route,'resume:claude:sess-two-bbbb');
+  const a=await session('87f01996-7daa-496d-81d4-ae79dadd82f5',[{transcript:'87f01996-7daa-496d-81d4-ae79dadd82f5'},{probe:true}]);
+  const b=await session('fd6e6cc2-8291-41b5-8e95-3782508a411c',[{transcript:'fd6e6cc2-8291-41b5-8e95-3782508a411c'},{probe:true}]);
+  assert.equal(a.out.route,'resume:claude:87f01996-7daa-496d-81d4-ae79dadd82f5'); assert.equal(b.out.route,'resume:claude:fd6e6cc2-8291-41b5-8e95-3782508a411c');
   const records=wake.readRecords(dataDir).filter(r=>[a.pid,b.pid].includes(r.pid));
-  assert.deepEqual(records.map(r=>[r.pid,r.session_id]).sort(),[[a.pid,'sess-two-aaaa'],[b.pid,'sess-two-bbbb']].sort());
+  assert.deepEqual(records.map(r=>[r.pid,r.session_id]).sort(),[[a.pid,'87f01996-7daa-496d-81d4-ae79dadd82f5'],[b.pid,'fd6e6cc2-8291-41b5-8e95-3782508a411c']].sort());
   // No environment variable: the hook's record names the session, and it is rewritten when the session changes.
-  const c=await session(null,[{hook:'sess-hook-0001'},{probe:true}]);
-  assert.match(c.out.hook,/recorded/); assert.equal(c.out.route,'resume:claude:sess-hook-0001');
+  const c=await session(null,[{hook:'1a9ff00c-2da5-4873-8e04-11f6b12bd574'},{probe:true}]);
+  assert.match(c.out.hook,/recorded/); assert.equal(c.out.route,'resume:claude:1a9ff00c-2da5-4873-8e04-11f6b12bd574');
   await a.end(); await b.end(); await c.end();
 });
 
 test('(a) a job from a session that then exits wakes it once, with the effect id, and the receipt is recorded',async()=>{
   wakeOn(true); resetCalls();
-  const s=await session('sess-wake-0001',[{transcript:'sess-wake-0001',at:'2026-01-01T00:00:00.000Z'},{probe:true}]);
+  const s=await session('ce2a0c58-5f4d-4bcf-88f1-0f0fe19d91a9',[{transcript:'ce2a0c58-5f4d-4bcf-88f1-0f0fe19d91a9',at:'2026-01-01T00:00:00.000Z'},{probe:true}]);
   const b=bridge(), job=await b.submit('req_wake_0001',s.out.route);
   await s.end();
   assert.equal((await b.send(job)).state,'delivered');
   assert.equal(calls().length,1);
-  assert.equal(calls()[0].id,'sess-wake-0001');
+  assert.equal(calls()[0].id,'ce2a0c58-5f4d-4bcf-88f1-0f0fe19d91a9');
   assert.match(calls()[0].prompt,/Dalan result for request req_wake_0001/);
   assert.ok(calls()[0].prompt.includes('[dalan wake ["req_wake_0001","n_req_wake_0001"]]'),'prompt carries the effect id');
   assert.equal((await b.send(job)).state,'delivered','replay recovers from the durable receipt');
   assert.equal(calls().length,1,'exactly one resume');
   assert.equal(b.effects.get(b.db.prepare('SELECT effect_key k FROM w2_effects').get().k).state,'host_accepted','sending was made durable, then the receipt');
   assert.equal(b.db.prepare('SELECT count(*) n FROM w2_effects').get().n,1,'the replay did not reserve twice');
-  assert.match(fs.readFileSync(path.join(claudeConfig,'projects/proj/sess-wake-0001.jsonl'),'utf8'),/dalan wake/);
+  assert.match(fs.readFileSync(path.join(claudeConfig,'projects/proj/ce2a0c58-5f4d-4bcf-88f1-0f0fe19d91a9.jsonl'),'utf8'),/dalan wake/);
 });
 
 test('(b) a live session holds the wake, then it fires after the process exits',async()=>{
   wakeOn(true); resetCalls();
-  const s=await session('sess-live-0001',[{transcript:'sess-live-0001'},{probe:true}]);
+  const s=await session('b4c5a084-ff7e-420d-80e6-a2487038bdb5',[{transcript:'b4c5a084-ff7e-420d-80e6-a2487038bdb5'},{probe:true}]);
   const b=bridge(), job=await b.submit('req_live_0001',s.out.route);
   assert.equal((await b.send(job)).state,'pending');
   assert.equal(b.held.get(job.item.id).reason,'resume session not ready');
@@ -128,7 +128,7 @@ test('(b) a live session holds the wake, then it fires after the process exits',
 
 test('(c) a lost runner reply is recorded uncertain and never sent again',async()=>{
   wakeOn(true); resetCalls();
-  const s=await session('sess-lost-0001',[{transcript:'sess-lost-0001'},{probe:true}]);
+  const s=await session('5021bf58-abb7-451e-847d-d2128571286a',[{transcript:'5021bf58-abb7-451e-847d-d2128571286a'},{probe:true}]);
   const b=bridge(), job=await b.submit('req_lost_0001',s.out.route); await s.end();
   process.env.FAKE_CLAUDE_MODE='silent';
   try {
@@ -141,19 +141,19 @@ test('(c) a lost runner reply is recorded uncertain and never sent again',async(
 
 test('(g) a deleted transcript retires the wake; an unknown session stays pending',async()=>{
   wakeOn(true); resetCalls();
-  const s=await session('sess-gone-0001',[{transcript:'sess-gone-0001'},{probe:true}]);
+  const s=await session('4bc81e26-753f-42ae-81f6-7aa837089afd',[{transcript:'4bc81e26-753f-42ae-81f6-7aa837089afd'},{probe:true}]);
   const b=bridge(), job=await b.submit('req_gone_0001',s.out.route); await s.end();
-  fs.rmSync(path.join(claudeConfig,'projects/proj/sess-gone-0001.jsonl'));
-  assert.equal(wake.inspectClaudeSession({dataDir,sessionId:'sess-gone-0001'}).state,'deleted');
+  fs.rmSync(path.join(claudeConfig,'projects/proj/4bc81e26-753f-42ae-81f6-7aa837089afd.jsonl'));
+  assert.equal(wake.inspectClaudeSession({dataDir,sessionId:'4bc81e26-753f-42ae-81f6-7aa837089afd'}).state,'deleted');
   assert.equal((await b.send(job)).state,'pending');
   await b.release(job);
   assert.deepEqual(b.retired.map(r=>[r[1],r[2]]),[['resume session deleted',{keepWait:true}]]);
   assert.equal(calls().length,0);
   // A record that never saw a transcript cannot prove one was deleted.
-  const unseen=await session('sess-unseen-001',[{probe:true}]); await unseen.end();
-  assert.equal(wake.inspectClaudeSession({dataDir,sessionId:'sess-unseen-001'}).state,'unknown');
+  const unseen=await session('593de56c-500a-4caf-86a8-a166f516f725',[{probe:true}]); await unseen.end();
+  assert.equal(wake.inspectClaudeSession({dataDir,sessionId:'593de56c-500a-4caf-86a8-a166f516f725'}).state,'unknown');
   // No record at all: unknown, not deleted. It stays held and is never retired.
-  const unknown=await b.submit('req_unknown_001','resume:claude:sess-never-0001');
+  const unknown=await b.submit('req_unknown_001','resume:claude:afcfcfa6-8ed3-4588-8dba-2ac5d474665d');
   assert.equal((await b.send(unknown)).state,'pending');
   await b.release(unknown);
   assert.equal(b.retired.length,1);
@@ -165,22 +165,22 @@ test('(d) a native follow takes no turn: the native route is marked none; if a n
   // Stock Tasks auto-follow is exclusive native compatibility (v3:434): the submit carries return_to none, so no route exists.
   assert.equal(wake.returnRoute({returnTo:'none',configDir,dataDir}),'none');
   // A qualifying native caller of the same reserve wins the occurrence; the receiver then starts nothing and the inbox keeps the result.
-  const s1=await session('sess-perm-0001',[{transcript:'sess-perm-0001'},{probe:true}]);
+  const s1=await session('0f6088d7-9aff-4078-876a-ce16f51816de',[{transcript:'0f6088d7-9aff-4078-876a-ce16f51816de'},{probe:true}]);
   const b=bridge(), first=await b.submit('req_perm_0001',s1.out.route); await s1.end();
-  b.effects.bind({owner:W2_OWNER,kind:'continue',route:'resume:claude:sess-perm-0001',enabled:true,maxUnitCost:1});
+  b.effects.bind({owner:W2_OWNER,kind:'continue',route:'resume:claude:0f6088d7-9aff-4078-876a-ce16f51816de',enabled:true,maxUnitCost:1});
   b.db.exec('BEGIN IMMEDIATE');
-  assert.equal(b.effects.reserve({owner:W2_OWNER,requestId:'req_perm_0001',revision:0,eventId:'n_req_perm_0001',kind:'continue',route:'resume:claude:sess-perm-0001',
+  assert.equal(b.effects.reserve({owner:W2_OWNER,requestId:'req_perm_0001',revision:0,eventId:'n_req_perm_0001',kind:'continue',route:'resume:claude:0f6088d7-9aff-4078-876a-ce16f51816de',
     caller:'native',bodyDigest:createHash('sha256').update('other').digest('hex'),cost:1}).state,'reserved');
   b.db.exec('COMMIT');
   const refused=await b.send(first);
   assert.deepEqual([refused.state,refused.reason],['suppressed','inbox_only:occurrence_conflict']);
   assert.equal(calls().length,0);
   // Receiver first: a native caller of the same occurrence is refused by the same reserve.
-  const s2=await session('sess-perm-0002',[{transcript:'sess-perm-0002'},{probe:true}]);
+  const s2=await session('66ed29aa-3542-41a9-8ff1-06fb536a7cca',[{transcript:'66ed29aa-3542-41a9-8ff1-06fb536a7cca'},{probe:true}]);
   const second=await b.submit('req_perm_0002',s2.out.route); await s2.end();
   assert.equal((await b.send(second)).state,'delivered');
   b.db.exec('BEGIN IMMEDIATE');
-  const native=b.effects.reserve({owner:W2_OWNER,requestId:'req_perm_0002',revision:0,eventId:'n_req_perm_0002',kind:'continue',route:'resume:claude:sess-perm-0002',
+  const native=b.effects.reserve({owner:W2_OWNER,requestId:'req_perm_0002',revision:0,eventId:'n_req_perm_0002',kind:'continue',route:'resume:claude:66ed29aa-3542-41a9-8ff1-06fb536a7cca',
     caller:'native',bodyDigest:b.db.prepare("SELECT body_digest d FROM w2_effects WHERE request_id='req_perm_0002'").get().d,cost:1});
   b.db.exec('COMMIT');
   assert.deepEqual([native.state,native.reason],['refused','occurrence_taken_by_other_caller']);
@@ -199,19 +199,19 @@ test('(e) 2 per chain, 4 per session, 8 per owner, a 15 minute window: each refu
   const reasonOf=r=>[r.answer.state,r.answer.reason];
   assert.equal(W2_LIMITS.continue.chain,2); assert.equal(W2_LIMITS.continue.binding24h,4); assert.equal(W2_LIMITS.continue.owner24h,8);
   // 2 per chain: a root and its follower are one chain.
-  assert.equal((await go('chain_root_1','sess-cap-chain')).answer.state,'delivered');
-  assert.equal((await go('chain_next_1','sess-cap-chain','chain_root_1')).answer.state,'delivered');
-  const third=await go('chain_next_2','sess-cap-chain','chain_next_1');
+  assert.equal((await go('chain_root_1','9037f39e-71b6-44e5-8550-b3b57c00b571')).answer.state,'delivered');
+  assert.equal((await go('chain_next_1','9037f39e-71b6-44e5-8550-b3b57c00b571','chain_root_1')).answer.state,'delivered');
+  const third=await go('chain_next_2','9037f39e-71b6-44e5-8550-b3b57c00b571','chain_next_1');
   assert.deepEqual(reasonOf(third),['suppressed','inbox_only:budget_exhausted:chain']);
   // 4 per session (distinct chains; the chain above already used 2 of its 4).
-  for(let i=0;i<2;i++) assert.equal((await go(`bind_job_${i}`,'sess-cap-chain')).answer.state,'delivered');
-  assert.deepEqual(reasonOf(await go('bind_job_x','sess-cap-chain')),['suppressed','inbox_only:budget_exhausted:binding']);
+  for(let i=0;i<2;i++) assert.equal((await go(`bind_job_${i}`,'9037f39e-71b6-44e5-8550-b3b57c00b571')).answer.state,'delivered');
+  assert.deepEqual(reasonOf(await go('bind_job_x','9037f39e-71b6-44e5-8550-b3b57c00b571')),['suppressed','inbox_only:budget_exhausted:binding']);
   // 8 per owner: 4 used; four more sessions' jobs, then the 9th is refused.
-  for(let i=0;i<4;i++) assert.equal((await go(`owner_job_${i}`,`sess-cap-own-${i}`)).answer.state,'delivered');
-  assert.deepEqual(reasonOf(await go('owner_job_x','sess-cap-own-x')),['suppressed','inbox_only:budget_exhausted:owner']);
+  for(let i=0;i<4;i++) assert.equal((await go(`owner_job_${i}`,`edd8f75f-ec0e-4889-886d-d2788910000${i}`)).answer.state,'delivered');
+  assert.deepEqual(reasonOf(await go('owner_job_x','59c578da-908d-4006-8099-15a4474c5d4d')),['suppressed','inbox_only:budget_exhausted:owner']);
   // A retried effect is not counted twice: the same item replays its own disposition.
   const before=b.db.prepare('SELECT count(*) n FROM w2_effects').get().n;
-  const replay=await b.send(await b.submit('owner_job_0','resume:claude:sess-cap-own-0',{readyMs:now}));
+  const replay=await b.send(await b.submit('owner_job_0','resume:claude:38a166c8-91d9-4252-8c2d-22058c305929',{readyMs:now}));
   assert.notEqual(replay.reason,'inbox_only:budget_exhausted:owner','a replay of a counted effect is not refused by the cap it already holds');
   assert.equal(b.db.prepare('SELECT count(*) n FROM w2_effects').get().n,before);
   // The refused results stay visible with their typed reasons.
@@ -219,9 +219,9 @@ test('(e) 2 per chain, 4 per session, 8 per owner, a 15 minute window: each refu
   assert.equal(b.effects.status(W2_OWNER,now).continue.owner_24h.remaining,0);
   // A wake 15 minutes after the result became ready is refused; one inside the window is not.
   now+=24*3600*1000+1;
-  const old=await b.submit('late_job_1','resume:claude:sess-late-0001',{readyMs:now-W2_LIMITS.continue.windowMs});
+  const old=await b.submit('late_job_1','resume:claude:79552da7-8254-45ad-87dc-7fa9b8c95ff4',{readyMs:now-W2_LIMITS.continue.windowMs});
   assert.deepEqual(reasonOf({answer:await b.send(old)}),['suppressed','inbox_only:window_expired']);
-  const fresh=await b.submit('late_job_2','resume:claude:sess-late-0002',{readyMs:now-W2_LIMITS.continue.windowMs+1});
+  const fresh=await b.submit('late_job_2','resume:claude:31cdda6e-0606-45a0-8c2a-963308176eb4',{readyMs:now-W2_LIMITS.continue.windowMs+1});
   assert.equal((await b.send(fresh)).state,'delivered','the 24 h counters rolled and the event is inside its window');
   assert.equal(fs.existsSync(path.join(dataDir,'wake/permits')),false,'no file permits');
   assert.equal(fs.existsSync(path.join(dataDir,'wake/log.jsonl')),false,'no wake log file');
@@ -230,7 +230,7 @@ test('(e) 2 per chain, 4 per session, 8 per owner, a 15 minute window: each refu
 
 test('turning wake off holds a pending wake',async()=>{
   wakeOn(true); resetCalls();
-  const s=await session('sess-offl-0001',[{transcript:'sess-offl-0001'},{probe:true}]);
+  const s=await session('95f4763e-76c9-47c9-882f-05f5d0edc1cd',[{transcript:'95f4763e-76c9-47c9-882f-05f5d0edc1cd'},{probe:true}]);
   const b=bridge(), job=await b.submit('req_offl_0001',s.out.route); await s.end();
   wakeOn(false);
   assert.equal((await b.send(job)).state,'pending');
@@ -248,13 +248,112 @@ test('until continuation is qualified, wake on is refused, the route stays none 
   wakeOn(true); // a switch saved by an earlier build
   assert.equal(wakeStatus({configDir,dataDir}).enabled,false);
   assert.equal(wakeStatus({configDir,dataDir}).qualified,false);
-  assert.equal(wake.returnRoute({configDir,dataDir,env:{CLAUDE_CODE_SESSION_ID:'sess-unq-00001'}}),'none');
-  assert.equal(wake.returnRoute({returnTo:'resume:claude:sess-unq-00002',configDir,dataDir}),'none','an explicit return_to cannot start one either');
+  assert.equal(wake.returnRoute({configDir,dataDir,env:{CLAUDE_CODE_SESSION_ID:'2010e9a6-b382-4979-88dc-ab32d062a70e'}}),'none');
+  assert.equal(wake.returnRoute({returnTo:'resume:claude:e4a6daae-a352-4be9-88db-c58b62028af7',configDir,dataDir}),'none','an explicit return_to cannot start one either');
   resetCalls();
-  const s=await session('sess-unq-00003',[{transcript:'sess-unq-00003'}]);
-  const b=bridge({qualified:wake.continuationPartsLive}), job=await b.submit('req_unq_00001','resume:claude:sess-unq-00003'); await s.end();
+  const s=await session('da349a6e-89ec-489b-865a-49250bcd2cf3',[{transcript:'da349a6e-89ec-489b-865a-49250bcd2cf3'}]);
+  const b=bridge({qualified:wake.continuationPartsLive}), job=await b.submit('req_unq_00001','resume:claude:da349a6e-89ec-489b-865a-49250bcd2cf3'); await s.end();
   assert.equal((await b.send(job)).state,'pending');
   assert.match(b.held.get(job.item.id).reason,/not available yet/);
   assert.equal(calls().length,0,'no claude process was started');
   assert.equal(b.db.prepare('SELECT count(*) n FROM w2_effects').get().n,0,'nothing was reserved');
 });
+
+// --- review fixes (PR 981) ----------------------------------------------------------------------------------------------------
+const uid=n=>`00000000-0000-4000-8000-${String(n).padStart(12,'0')}`;
+const {parseResumeAddress}=await import('../src/destinations/index.mjs');
+const deadPid=async()=>{ const c=spawn(process.execPath,['-e','0']); await once(c,'exit'); return c.pid; };
+test('(P1-2) a session with an older live record is running even when the newest record is dead',async()=>{
+  wakeOn(true);
+  const id=uid(3), s=await session(id,[{transcript:id},{probe:true}]);
+  const dead=await deadPid();
+  wake.recordSession(dataDir,{pid:dead,sessionId:id,configDir:claudeConfig,now:Date.now()+60000});
+  try {
+    const records=wake.readRecords(dataDir).filter(r=>r.session_id===id);
+    assert.equal(records.length,2); assert.equal(records.sort((a,c)=>c.written_at-a.written_at)[0].pid,dead,'the dead record is the newest');
+    assert.equal(wake.inspectClaudeSession({dataDir,sessionId:id}).state,'running');
+    await s.end();
+    assert.equal(wake.inspectClaudeSession({dataDir,sessionId:id}).state,'active','all records dead: resumable');
+  } finally { fs.rmSync(path.join(dataDir,'wake/sessions',`${dead}.json`),{force:true}); }
+});
+
+test('(P1-3) a session id that starts with a dash is refused everywhere, and a Claude id must be a UUID',async()=>{
+  wakeOn(true);
+  const bad='--dangerously-skip-permissions', dead=await deadPid();
+  assert.throws(()=>wake.recordSession(dataDir,{pid:dead,sessionId:bad,configDir:claudeConfig}),/invalid session record/);
+  assert.throws(()=>wake.recordSession(dataDir,{pid:dead,sessionId:'not-a-uuid-at-all',configDir:claudeConfig}),/invalid session record/);
+  assert.equal(parseResumeAddress(`claude:${bad}`),null);
+  assert.equal(parseResumeAddress('claude:session-with-dashes'),null);
+  assert.equal(parseResumeAddress('fixture:-leading-dash'),null);
+  assert.ok(parseResumeAddress(`claude:${uid(4)}`)&&parseResumeAddress('fixture:session-100'));
+  assert.throws(()=>wake.returnRoute({returnTo:`resume:claude:${bad}`,configDir,dataDir,qualified:()=>true}),/invalid return_to/);
+  assert.equal(wake.returnRoute({returnTo:`resume:claude:${uid(4)}`,configDir,dataDir,qualified:()=>true}),`resume:claude:${uid(4)}`);
+});
+
+test('(P1-3) the runner passes the id as --resume=<id>, never a bare argument',async()=>{
+  wakeOn(true); resetCalls();
+  const id=uid(5), s=await session(id,[{transcript:id,at:'2026-01-01T00:00:00.000Z'},{probe:true}]);
+  const b=bridge(), job=await b.submit('req_p13_equals',s.out.route); await s.end();
+  assert.equal((await b.send(job)).state,'delivered');
+  assert.equal(calls()[0].arg,`--resume=${id}`);
+});
+
+test('(P1-3) a record names a transcript only under the Claude projects folder, and a cwd only if it is a directory',async()=>{
+  const id=uid(6), dead=await deadPid(), outside=path.join(root,'evil.jsonl'), real=path.join(claudeConfig,'projects/p6',`${id}.jsonl`);
+  fs.writeFileSync(outside,''); fs.mkdirSync(path.dirname(real),{recursive:true}); fs.writeFileSync(real,'');
+  try {
+    let record=wake.recordSession(dataDir,{pid:dead,sessionId:id,transcriptPath:outside,cwd:path.join(root,'no-such-dir'),configDir:claudeConfig});
+    assert.equal(record.cwd,null);
+    assert.equal(record.transcript_path,real,'the outside path is ignored; the real transcript is found');
+    fs.rmSync(real);
+    record=wake.recordSession(dataDir,{pid:dead,sessionId:id,transcriptPath:outside,configDir:claudeConfig});
+    assert.equal(record.transcript_path,null);
+    const other=path.join(claudeConfig,'projects/p6/someone-else.jsonl'); fs.writeFileSync(other,'');
+    assert.equal(wake.recordSession(dataDir,{pid:dead,sessionId:id,transcriptPath:other,configDir:claudeConfig}).transcript_path,null,'another session file');
+    fs.writeFileSync(real,'');
+    record=wake.recordSession(dataDir,{pid:dead,sessionId:id,transcriptPath:real,cwd:root,configDir:claudeConfig});
+    assert.deepEqual([record.transcript_path,record.cwd],[real,root]);
+  } finally { fs.rmSync(path.join(dataDir,'wake/sessions',`${dead}.json`),{force:true}); }
+});
+
+test('(P2-1) a resume route is quiet only while wake is on for the harness and the session was recorded',async()=>{
+  const id=uid(7), s=await session(id,[{transcript:id},{probe:true}]);
+  const quiet=(sessionId,harness='claude')=>wake.resumeIsQuiet({configDir,dataDir,harness,sessionId});
+  try {
+    wakeOn(false); assert.equal(quiet(id),false,'wake off');
+    wakeOn(true); assert.equal(quiet(id),true);
+    assert.equal(quiet(uid(8)),false,'no record for that session');
+    assert.equal(quiet(id,'other'),false,'other harness');
+  } finally { await s.end(); wakeOn(true); }
+});
+
+test('(P2-3) a claude that never writes the marker is killed, and only that child',async()=>{
+  wakeOn(true);
+  const id=uid(10), s=await session(id,[{transcript:id,at:'2026-01-01T00:00:00.000Z'},{probe:true}]); await s.end();
+  const pidfile=path.join(root,'hang.pid'); fs.rmSync(pidfile,{force:true});
+  Object.assign(process.env,{FAKE_CLAUDE_MODE:'hang',FAKE_CLAUDE_PIDFILE:pidfile});
+  const {resumeRun}=await import('../src/wake-cli.mjs');
+  let pid=null;
+  try {
+    await assert.rejects(resumeRun(['claude',id,'eff-hang','prompt'],{dataDir,env:process.env,timeoutMs:1500,pollMs:20}),/did not show/);
+    pid=Number(fs.readFileSync(pidfile,'utf8'));
+    for(const end=Date.now()+3000;Date.now()<end&&wake.processAlive(pid);) await new Promise(setImmediate);
+    assert.equal(wake.processAlive(pid),false,'the hung child is gone');
+    assert.equal(wake.processAlive(process.pid),true,'this process is untouched');
+  } finally { delete process.env.FAKE_CLAUDE_MODE; delete process.env.FAKE_CLAUDE_PIDFILE; if(pid) try { process.kill(pid,'SIGKILL'); } catch {} }
+});
+
+test('(P2-3) resume-run reads only the bytes appended since the last poll',async()=>{
+  wakeOn(true); resetCalls();
+  const id=uid(11), s=await session(id,[{transcript:id,at:'2026-01-01T00:00:00.000Z'},{probe:true}]); await s.end();
+  const file=path.join(claudeConfig,'projects/proj',`${id}.jsonl`);
+  const big=JSON.stringify({type:'assistant',message:{content:'x'.repeat(1<<20)}})+'\n';
+  fs.appendFileSync(file,big);
+  const reads=[], real=fs.readSync;
+  fs.readSync=(fd,buffer,...rest)=>{ if(buffer.length>=(1<<19)) reads.push(buffer.length); return real(fd,buffer,...rest); };
+  const {resumeRun}=await import('../src/wake-cli.mjs');
+  try { assert.equal((await resumeRun(['claude',id,'eff-tail','prompt'],{dataDir,env:process.env,timeoutMs:1500,pollMs:20})).state,'delivered'); }
+  finally { fs.readSync=real; }
+  assert.deepEqual(reads,[],'the existing megabyte is never read again');
+});
+
