@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { loadRedeliveryLimits } from './store.mjs';
+import { stewardHealth } from './steward-health.mjs';
 import { redactSinkText, registerSecret } from './redaction.mjs';
 
 function config() {
@@ -252,6 +253,9 @@ async function checkAlertsNow(store,log,ownerAttention) {
   // Estimated limits are metrics: reaching one pages once and holds nothing.
   const over=store.overEstimate(limits);
   const denied=status.claim_denied??{count:0,request_ids:[]};
+  let steward;try {steward=stewardHealth({nowMs:store.nowMs()});} catch {steward={enabled:false,errors:[]};}
+  const stewardFix=`Check systemctl --user status ${steward.timer} and run dalan steward status.`;
+  const firstError=steward.errors[0];
   const conditions={
     claim_denied:{active:denied.count>0,message:()=>`claim_denied: the worker reported that its reviewer denied the claim of ${denied.count} queued assignment(s): ${denied.request_ids.join(', ')}${denied.capacity_hold_until?`. It was a capacity overrun, so re-wakes hold until a claimed assignment ends (at most until ${denied.capacity_hold_until})`:''}. The worker will not retry them and the bridge no longer re-wakes them; cancel or resubmit. Inspect with dalan get ID.`},
     skipped_by_worker:{active:status.skipped_by_worker.count>0,message:()=>`skipped_by_worker: the worker listed but did not claim ${status.skipped_by_worker.count} queued assignment(s) despite free lanes: ${status.skipped_by_worker.request_ids.join(', ')}. They now list after their peers; cancel and re-issue, or take the work yourself.`},
@@ -262,6 +266,8 @@ async function checkAlertsNow(store,log,ownerAttention) {
     pause_suspected:{active:classes.pause_suspected>0&&queued>0,message:()=>`pause_suspected: no worker tool call for ${minutes(live.worker_silence_ms??live.oldest_unclaimed_event_2xx_age_ms??0)} min while ${queued} assignments are queued (${slots}). Pause cause unconfirmed.`},
     stale_claims:{active:live.stale_claims.count>0,message:()=>`stale_claims: ${live.stale_claims.count} claimed assignments idle up to ${minutes(live.stale_claims.max_idle_ms)} min (${slots}). Their leases have expired, so another claimant may take them over; the bridge does not abandon them by itself. Inspect with dalan claims.`},
     unclaimed_queued:{active:(live.unclaimed_after_reannounce?.count??0)>0,message:()=>`unclaimed_queued: ${live.unclaimed_after_reannounce.count} queued assignments outlived the ${minutes(limits.rewakeWindowMs)} min re-wake window without a claim (oldest queued ${minutes(live.unclaimed_after_reannounce.oldest_age_ms??0)} min, ${slots}). They are re-woken at most every ${minutes(limits.rewakeStaleMs??1200000)} min; the bridge does not cancel or park them. Inspect with dalan status --json.`},
+    steward_stale:{active:steward.enabled&&steward.stale,message:()=>`steward_stale: the steward schedule is on but ${steward.last_pass_at?`its last pass finished ${minutes((steward.age_seconds??0)*1000)} min ago`:'no pass has finished yet'}, so finished patches are not being published and failing pull requests are not being repaired. ${stewardFix}`},
+    steward_failing:{active:steward.enabled&&steward.failing,message:()=>`steward_failing: the last steward pass finished with an error${firstError?`: ${redactNote(firstError.object?`${firstError.object}: ${firstError.message}`:firstError.message??'unknown').slice(0,200)}`:''}. ${stewardFix}`},
     transport_failing:{active:classes.transport_failing>0,message:()=>`transport_failing: ${classes.transport_failing} queued assignments never had an event accepted (oldest unclaimed age ${minutes(live.oldest_queue_age_ms??0)} min).`}
   };
   Object.assign(conditions,workerPushMissingConditions(store,status));
