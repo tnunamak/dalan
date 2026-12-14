@@ -85,6 +85,7 @@ const formSupported = capabilities => {
 };
 
 const complete = { resultType: 'complete' };
+const jobStatuses = new Set(['queued', 'claimed', 'finished', 'cancelled']);
 const terminal = row => ['finished', 'cancelled'].includes(row.status);
 
 export function createTaskRoute({ submit, readJob, readQuestions, answer, cancel, asResult }) {
@@ -99,14 +100,34 @@ export function createTaskRoute({ submit, readJob, readQuestions, answer, cancel
       }
       const admission = await submit(args);
       if (admission.isError) return asResult(admission);
-      const taskId = `${requestId}.${taskSignature(requestId)}`;
-      const row = checkRead(await readJob(requestId, { peek: true }));
-      const seed = describeJob(row, taskId);
-      if (row.status === 'queued' && admission.value.admission?.worker_state === 'break') {
-        const until = admission.value.admission.until ?? 'unknown';
-        seed.statusMessage = safeDiagnostic(`Work ${requestId}: queued during worker usage break (expected end: ${until}).`, 500);
+      // A successful transport, a forecast, or an echoed ID alone does not prove a committed job.
+      const receipt = admission.value;
+      if (!receipt || receipt.request_id !== requestId || typeof receipt.duplicate !== 'boolean' ||
+          !jobStatuses.has(receipt.status) || receipt.stored === false || receipt.dry_run === true ||
+          ['declined', 'not_sent', 'unconfirmed'].includes(receipt.request_certainty)) {
+        return { ...complete, ...asResult({ isError: true, value: {
+          request_id: requestId,
+          next: 'Dalan could not confirm acceptance for this request. Check the original ID with dalan_result or dalan get in the same bridge home before deciding what to do. Do not delegate again based on this reply.',
+        } }) };
       }
-      return { resultType: 'task', ...seed };
+
+      try {
+        const taskId = `${requestId}.${taskSignature(requestId)}`;
+        const row = checkRead(await readJob(requestId, { peek: true }));
+        if (row?.request_id !== requestId || !jobStatuses.has(row.status)) throw new Error('Inconsistent task status');
+        const seed = describeJob(row, taskId);
+        if (row.status === 'queued' && receipt.admission?.worker_state === 'break') {
+          const until = receipt.admission.until ?? 'unknown';
+          seed.statusMessage = safeDiagnostic(`Work ${requestId}: queued during worker usage break (expected end: ${until}).`, 500);
+        }
+        return { resultType: 'task', ...seed };
+      } catch {
+        // The original admission is known. Do not return a signed handle, receipt or status read error.
+        return { ...complete, ...asResult({ value: {
+          request_id: requestId,
+          next: 'Dalan accepted the job, but a native task handle is unavailable. Do not delegate again. Use dalan_result or dalan get with this request ID in the same bridge home.',
+        } }) };
+      }
     },
 
     async request(method, params, capabilities) {
