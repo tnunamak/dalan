@@ -5,34 +5,46 @@ Most work is more than one job: investigate, then fix, then review. Dalan gives 
 | You want | Use | Worker |
 |---|---|---|
 | The next step from the same worker, which keeps its context where the client allows | `dalan offer` then `dalan follow`, or `dalan_work_offer` then `dalan_work_follow` | The same worker |
-| A new job that records which finished job it builds on | `dalan submit --follows PRIOR_ID`, or `dalan_submit` with `follows` | Any worker |
-| To replace a job's brief because it was wrong | `dalan correct PRIOR_ID`, or `dalan_correct` | Any worker; the old result can no longer be accepted |
+| A new job that records which finished job it builds on | `dalan submit --follows PRIOR_ID`, or `dalan_submit` with `follows` | Any eligible worker |
+| To replace a job's brief because it was wrong | `dalan correct PRIOR_ID`, or `dalan_correct` | Any eligible worker; the old result can no longer be accepted |
 
-Dalan does not copy one job's result into the next job. Put what the next job needs in its brief, or point it at a commit or pull request the earlier job produced. Dalan does not start the next job by itself when the first one finishes; your agent or script submits it after reading the result.
+`--follows` records history. It does not copy the report, give the next worker access to a file or artifact, accept a result, or apply a patch. Dalan does not start the next job when the first finishes.
 
-## Example: investigate, then fix, from an MCP agent
+## Read the exact report before you follow
 
-Ask your agent to do this, or call the tools yourself:
+Using ordinary MCP tools, call `dalan_wait` with the saved `request_id` if the job is still open. Then call `dalan_result` with that same ID. For example, its arguments are:
 
-1. `dalan_work_offer` with the first assignment. Save the `subagent_id` and `request_id` it returns.
-2. `dalan_wait` with that `request_id`, then `dalan_result` to read the findings.
-3. `dalan_work_follow` with the same `subagent_id`, `prior_request_id` set to the first `request_id`, and a new assignment whose brief quotes the findings it needs.
+```json
+{"request_id":"investigate-login-1"}
+```
 
-From a shell, the same chain is:
+Check that the returned `request_id` matches, `status` is `finished`, and `report.outcome` is `completed`. Read `report.result` and decide if it is useful for the next step. A completed review or read-only job can give you findings to build on; it does not show that a change was made. If the result is truncated, recover the exact report before using it.
+
+For a blocker, question, cancellation, `blocked` or `failed` report, or an unknown state or outcome, stop the chain. Read the original job and surface what needs a decision. A wait timeout means the job can still be open; check the same ID before waiting again. None of these states is a reason to submit the work again.
+
+## Investigate, then fix, on the same handle
+
+1. Use `dalan_work_offer` for the investigation. Save the returned `subagent_id` and `request_id`.
+2. Check the investigation's exact report as above. If it gives you a fix worth making and that fix is authorized, prepare a fresh assignment. Include only the findings the new job may use. If it needs repository files, set the exact repository and full accessible commit in its inputs.
+3. Use `dalan_work_follow` with the original `subagent_id`, the first ID as `prior_request_id`, and the new `assignment`.
+
+From a shell, the same steps use an assignment file for each job:
 
 ```sh
 dalan offer --file investigate.json --context-file notes.md --worker assistant --execution none --json
-dalan wait REQUEST_ID
-dalan follow SUBAGENT_ID REQUEST_ID --request-id fix-login-2 --brief "Fix the cause you found in the login timeout. Change only src/session.js." --json
 ```
 
-`offer` needs one local text file as context (`--context-file`), relative to your configured requester folder. Give each follow-up its own request ID. If a reply is lost, look up that exact request ID with `dalan get` before you retry.
-
-## Example: link any later job
+Use the [read-only shell check](../cookbook/05-chain-two-tasks.md#read-the-exact-report-first) with the ID that offer returns. After reviewing the result and approving the next scope, run:
 
 ```sh
-dalan submit --worker reviewer --follows fix-login-2 --brief "Review the patch from job fix-login-2 at commit abc1234 for missed error paths."
+dalan follow SUBAGENT_ID FIRST_REQUEST_ID --file fix-job.json --json
 ```
 
-The predecessor must be a finished job from this bridge home. `dalan get` on the new job shows the link under `follows`.
+`offer` needs a local text file as context, relative to your configured requester folder. The follow-up file has its own `request_id` and explicitly states its `execution_scope`; use `implementation` only for an authorized change. The inline `follow --brief` form is for a read-only answer.
+
+## Link a new job without reusing the handle
+
+Use `dalan submit --follows FIRST_REQUEST_ID` or ordinary `dalan_submit` with `follows` set to the saved first ID. The predecessor must be finished and owned by this bridge home. Give the new assignment a separate ID. If it needs exact bytes, pin an accessible commit or an independently authorized artifact reference as shown in the [cookbook](../cookbook/05-chain-two-tasks.md).
+
+If a submit, offer, or follow reply is lost, check the exact ID of **that attempt** in the same bridge home with `dalan get ID --peek --json` or `dalan_result`. An unclear read or missing receipt does not prove that nothing was queued. Do not automatically retry or invent a replacement ID.
 
