@@ -15,7 +15,8 @@ const root = fs.realpathSync(fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'pnp
 const realHome = process.env.HOME;
 const thaw = dir => { try { const st = fs.lstatSync(dir); if (!st.isDirectory() || st.isSymbolicLink()) return; fs.chmodSync(dir, 0o700); for (const name of fs.readdirSync(dir)) thaw(path.join(dir, name)); } catch {} };
 process.on('exit', () => { thaw(root); fs.rmSync(root, { recursive: true, force: true }); });
-const { preparePnpm, resolvePreparedPnpm, pnpmUnsupportedReason, pnpmUnsupported, pnpmInputFiles, parseLock, workspaceYamlReason } = await import('../src/prepared-pnpm.mjs');
+const { preparePnpm, resolvePreparedPnpm, pnpmUnsupportedReason, pnpmUnsupported, pnpmInputFiles, parseLock, workspaceGlobs, workspaceYamlReason } = await import('../src/prepared-pnpm.mjs');
+const { parseYamlStrict } = await import('../src/yaml-subset.mjs');
 const { validateTree, freezeTree, npmCliPath } = await import('../src/prepared-node-modules.mjs');
 const { markUsed } = await import('../src/prepared-node-modules.mjs');
 const { pruneNodeStore } = await import('../src/prepared-store-prune.mjs');
@@ -119,12 +120,15 @@ test('metadata readers refuse YAML features outside the supported literal format
   ];
   for (const yaml of neutral) {
     assert.match(parseLock(lockText() + '\n' + yaml + '\n').error, reason, yaml);
+    assert.ok(parseYamlStrict(yaml + '\n').error, yaml);
     assert.match(workspaceYamlReason(yaml + '\n'), reason, yaml);
     assert.match(reasonOf(base({ 'pnpm-workspace.yaml': yaml + '\n' })), reason, yaml);
   }
   assert.match(parseLock('---\ncolor: &label blue\n---\n' + lockText()).error, reason, 'the lock guard covers both documents');
 });
 test('workspace metadata requires an unindented mapping before indented content', () => {
+  assert.match(parseYamlStrict('  packages: []\n').error, /must start without indentation/);
+  assert.deepEqual(parseYamlStrict('- packages/*\n').docs, [['packages/*']]);
   const reason = /must start with an unindented mapping key/;
   for (const yaml of ['  packages:\n    - packages/*\n', '# comment\n\n  shade: blue\npackages:\n  - packages/*\n',
     '---\n  packages:\n    - packages/*\n', '- packages/*\n', 'packages: []\n---\n  shade: blue\n']) {
@@ -134,10 +138,62 @@ test('workspace metadata requires an unindented mapping before indented content'
 });
 test('metadata readers keep plain globs, quoted stars and literal indicator characters', () => {
   const yaml = "# comment: &literal\n---\npackages:\n  - packages/*\n  - '*'\n  - 'packages/!color'\npublicHoistPattern: ['*', \"? * & ! | >\", 'it''s *'] # *literal\n";
+  assert.deepEqual(parseYamlStrict(yaml).docs, [new Map([
+    ['packages', ['packages/*', '*', 'packages/!color']],
+    ['publicHoistPattern', ['*', '? * & ! | >', "it's *"]],
+  ])]);
   const lock = lockText().replaceAll('specifier: 1.0.0', "specifier: '*'");
   assert.equal(workspaceYamlReason(yaml), null);
   assert.deepEqual(parseLock(lock).importers, ['.', 'packages/w1']);
   assert.equal(reasonOf(base({ 'pnpm-lock.yaml': lock, 'pnpm-workspace.yaml': yaml })), null);
+});
+
+test('workspace admission uses the parsed package sequence from flow YAML', () => {
+  const workspace = "packages: ['packages/*', '!packages/example']\n";
+  assert.deepEqual(workspaceGlobs(workspace), ['packages/*', '!packages/example']);
+  assert.equal(workspaceYamlReason(workspace), null);
+  const linked = target => reasonOf(base({
+    'pnpm-workspace.yaml': workspace,
+    'pnpm-lock.yaml': lockText().replace('version: 1.0.0', 'version: link:' + target),
+  }));
+  assert.equal(linked('packages/new-package'), null);
+  assert.match(linked('packages/example'), /not workspace packages/);
+});
+
+test('workspace admission refuses duplicate unambiguous settings', () => {
+  assert.match(workspaceYamlReason('packages: []\npackages: []\n'), /duplicate key packages/);
+});
+
+test('workspace admission refuses an additional YAML document', () => {
+  assert.match(workspaceYamlReason('packages: []\n---\npackages: []\n'), /one document/);
+});
+
+test('strict workspace YAML parser refuses out-of-subset and malformed inputs with reasons', () => {
+  for (const [yaml, reason] of [
+    ['colors:\n  blue: light\n  "blue": dark\n', /duplicate key blue/],
+    ['colors: {blue: light, blue: dark}\n', /duplicate key blue/],
+    ['colors:\n  <<: plain\n', /merge keys/],
+    ['%YAML 1.2\n---\ncolors: []\n', /directives/],
+    ['colors:\n\t- blue\n', /tab indentation/],
+    ['colors: {[blue, green]: bright}\n', /non-scalar mapping keys/],
+    ['colors: [blue, green\n', /flow collection/],
+    ['colors: "blue\n', /unterminated quoted scalars/],
+    ['colors:\r  - blue\n', /line breaks other than LF/],
+    ['colors:\u2028  - blue\n', /line breaks other than LF/],
+    ['colors: "bl\\u0075e"\n', /escape sequences/],
+    ['colors: ' + '['.repeat(55) + 'blue' + ']'.repeat(55), /nesting/],
+  ]) assert.match(parseYamlStrict(yaml).error, reason, yaml);
+  assert.match(parseYamlStrict(null).error, /must be text/);
+});
+
+test('strict workspace YAML parser preserves single-document values and separates documents', () => {
+  assert.deepEqual(parseYamlStrict('\uFEFF---\r\ncolors:\r\n- blue\r\n- "green # leaves"\r\n').docs,
+    [new Map([['colors', ['blue', 'green # leaves']]])]);
+  assert.deepEqual(parseYamlStrict('---\ncolors: ["blue", green]\n---\ncount: 2\n').docs,
+    [new Map([['colors', ['blue', 'green']]]), new Map([['count', '2']])]);
+  assert.deepEqual(parseYamlStrict('choose: {"color":"blue # sky", shade: bright}\nnone:\n').docs,
+    [new Map([['choose', new Map([['color', 'blue # sky'], ['shade', 'bright']])], ['none', null]])]);
+  assert.match(workspaceYamlReason('preferWorkspacePackages: "false"\n'), /unsupported preferWorkspacePackages setting/);
 });
 
 test('lock parser: importers come from the project document of a two-document lock', () => {
@@ -164,6 +220,19 @@ test('repository settings that run code or reach other hosts are refused however
   assert.match(manifestReason({ configDependencies: { x: '1.0.0' } }), /pnpm\.configDependencies/);
   assert.equal(manifestReason({ overrides: { a: '1.0.0' } }), null);
   assert.match(reasonOf(base({ 'package.json': '{not json' })), /valid JSON/);
+});
+test('strict workspace YAML parser reads the pdpp-style settings fixture as values', () => {
+  const yaml = 'packages:\n  - "packages/*"\noverrides:\n  a: 1.0.0\n  "@pdpp/x": "workspace:*"\n' +
+    '# comment\npublicHoistPattern:\n  - "@types/react"\nchildConcurrency: 1\nallowBuilds:\n  "esbuild": true\n' +
+    'minimumReleaseAgeExclude:\n  - a@1.0.0\n';
+  assert.deepEqual(parseYamlStrict(yaml).docs, [new Map([
+    ['packages', ['packages/*']],
+    ['overrides', new Map([['a', '1.0.0'], ['@pdpp/x', 'workspace:*']])],
+    ['publicHoistPattern', ['@types/react']],
+    ['childConcurrency', '1'],
+    ['allowBuilds', new Map([['esbuild', 'true']])],
+    ['minimumReleaseAgeExclude', ['a@1.0.0']],
+  ])]);
 });
 test('git, URL, directory and runtime resolutions are refused in block layout as well as one line', () => {
   const block = entry => reasonOf(base({ 'pnpm-lock.yaml': lockText() + entry }));
