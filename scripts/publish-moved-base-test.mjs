@@ -97,6 +97,10 @@ try {
   assert.equal(view.label, 'not_run'); assert.ok(view.reasons.some(r => r.reason === 'checks_must_run_on_this_head'));
   assert.equal(verificationEvidence(makeRow('moved_clean_1'), { forge: { reason: 'forge_ci_none' } }).label, 'bridge_verified', 'without a moved base the bridge verdict stands');
 
+  // 2b. A job an earlier version already published under the old name `dalan/ID` is never given a second branch or pull request.
+  git(bare, 'update-ref', 'refs/heads/dalan/moved_legacy_1', tip1);
+  await nothingPushed(assert.rejects(publish(makeRow('moved_legacy_1')), /from an earlier publication of this job/), 'legacy branch');
+
   // 3. The tip changed the patch's own context: a plain apply fails, a three-way merge of the same patch is clean.
   const tip2 = advance('a.txt', lines(10).replace('line 3\n', 'line three\n'), 'edit line three');
   const merged = await publish(makeRow('moved_threeway_1'));

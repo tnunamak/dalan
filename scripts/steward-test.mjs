@@ -41,6 +41,7 @@ test('the policy refuses what it cannot trust and says how to fix it', () => {
     ['decide_merged', doc => { doc.repos[REPO].decide_merged = 'yes'; }],
     ['pr_base', doc => { doc.repos[REPO].pr_base = 'a..b'; }],
     ['pr_base', doc => { doc.repos[REPO].pr_base = '--force'; }],
+    ['base_advance', doc => { doc.repos[REPO].base_advance = 'always'; }],
     ['exclude', doc => { doc.repos[REPO].exclude = 'draft-*'; }],
     ['exclude', doc => { doc.repos[REPO].exclude = ['']; }],
     ['exclude', doc => { doc.repos[REPO].exclude = ['has space']; }],
