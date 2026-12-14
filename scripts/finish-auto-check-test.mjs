@@ -126,6 +126,7 @@ try {
     return (await response.json()).result;
   };
   const reported=id=>rows('SELECT 1 FROM reports WHERE request_id=?',id).length===1;
+  const ownerReport=id=>{const db=new Store(dbPath);try{return db.get(id).report;}finally{db.db.close();}};
 
   // A worker can select an unchanged existing test after a source-only patch.
   fs.writeFileSync(path.join(config,'checks.json'),JSON.stringify({'example-owner/fixture':{checks:{
@@ -268,49 +269,38 @@ try {
   await finish(v,vClaim);
   console.log('PASS an out-of-scope diff stores scope_violation, not the raw error');
 
-  // 6. A pending check yields a nonterminal MCP reply. The worker can see that check and retry the same finish.
+  // 6. A check still running when the bounded finish wait ends does not defer the finish (v3 W5.1, 6fa36f1f).
+  // The report is stored once, the check is a typed not run, and the same finish replays the same receipt.
   // Use shorter response and finish budgets for these requests only. The check still completes inside the real sandbox.
-  const pendingFinish=(reply,id)=>{
+  const finishedWhileRunning=(reply,id)=>{
     assert.equal(reply.isError,false,reply.content?.[0]?.text);
-    const pending=JSON.parse(reply.content[0].text);
-    assert.equal(pending.request_id,id);
-    assert.equal(pending.status,'claimed');
-    assert.equal(pending.deferred,true);
-    assert.equal(pending.terminal,false);
-    assert.equal(pending.reason,'checks_running');
-    assert.match(pending.guidance,/Poll workspace_result.*same arguments/);
-    assert.equal(pending.receipt_id,undefined);
-    assert.equal(pending.next_job,undefined);
-    assert.equal(pending.handoff_claims,undefined);
-    assert.equal(typeof pending.check_run_id,'string');
-    return pending.check_run_id;
+    const receipt=JSON.parse(reply.content[0].text);
+    assert.equal(receipt.request_id,id);
+    assert.equal(receipt.status,'finished',JSON.stringify(receipt));
+    assert.equal(receipt.deferred,undefined);
+    assert.equal(receipt.reason,undefined);
+    assert.equal(typeof receipt.receipt_id,'string');
+    const verification=ownerReport(id).delegated_result.verification;
+    assert.equal(verification.state,'not_run',JSON.stringify(verification));
+    assert.equal(verification.reason,'check_still_running');
+    return receipt.receipt_id;
   };
+  const checkRunning=id=>rows("SELECT 1 FROM check_jobs WHERE request_id=? AND status='running'",id).length>0;
+  const untilCheckEnds=async id=>{for(let i=0;i<400&&checkRunning(id);i++)await new Promise(resolve=>setTimeout(resolve,100));};
   writeCheck('setTimeout(()=>console.log("SLOW_CHECK_DONE"),5000)');
   const g=submit('host'),gClaim=await claimJob(g);
   fs.writeFileSync(retryFixture,g,{mode:0o600});
   await call('apply_patch',{request_id:g,claim_id:gClaim,patch:patch('hello.txt')});
-  const early=await finishRaw(g,gClaim);
-  const gCheck=pendingFinish(early,g);
-  assert(!reported(g),'no report while the check runs');
-  assert.deepEqual(rows("SELECT id FROM check_jobs WHERE request_id=? AND status='running'",g).map(row=>row.id),[gCheck]);
-  const visible=await call('workspace_result',{request_id:g,claim_id:gClaim});
-  assert(visible.checks.some(check=>check.check_run_id===gCheck),'the pending run is visible to the worker');
-  // get must surface the same pending check: a worker that polls get instead
-  // of workspace_result otherwise sees claimed/report null with no exit.
-  const during=await call('get',{request_id:g});
-  assert.equal(during.checks_pending,true,JSON.stringify(during));
-  assert.equal(during.check_run_id,gCheck);
-  assert.equal(during.reason,'checks_running');
-  assert.match(during.guidance,/Poll workspace_result.*finish with the same arguments/);
+  const gReceipt=finishedWhileRunning(await finishRaw(g,gClaim),g);
+  assert(reported(g),'the report is stored while the check runs');
   fs.unlinkSync(retryFixture);
-  for(let i=0;i<400&&rows("SELECT 1 FROM check_jobs WHERE request_id=? AND status='running'",g).length;i++)await new Promise(resolve=>setTimeout(resolve,100));
-  const settled=await call('get',{request_id:g});
-  assert.equal(settled.checks_pending,false,'get stops reporting a pending check once it ends');
-  await finish(g,gClaim);
-  assert(reported(g),'the retried finish stores the report');
-  assert.deepEqual(events(g).map(e=>e.type),['check_started','check_passed'],JSON.stringify(events(g)));
-  assert.equal(rows('SELECT COUNT(*) n FROM check_jobs WHERE request_id=?',g)[0].n,1,'the retry reuses the first check');
-  console.log('PASS a pending check leaves finish nonterminal and the same finish stores one report when retried');
+  await untilCheckEnds(g);
+  const gReplay=await finish(g,gClaim);
+  assert.equal(gReplay.receipt_id,gReceipt,'the same finish replays the first receipt');
+  assert.equal(rows('SELECT COUNT(*) n FROM reports WHERE request_id=?',g)[0].n,1);
+  assert.equal(rows('SELECT COUNT(*) n FROM check_jobs WHERE request_id=?',g)[0].n,1,'the replay starts no second check');
+  assert.equal(ownerReport(g).delegated_result.verification.reason,'check_still_running','the check ending later changes no report');
+  console.log('PASS a check still running at finish is a typed not run, and the same finish replays one receipt');
 
   // 7. A check job that failed to complete does not stand in for a check of that diff.
   writeCheck('console.log("AUTO_CHECK_RAN")');
@@ -366,23 +356,21 @@ try {
   assert.equal(rows('SELECT COUNT(*) n FROM check_jobs WHERE request_id=?',cleanup)[0].n,1);
   console.log('PASS scratch cleanup failure after recording the check does not strand finish');
 
-  // 12. A late failing automatic check is recorded once; retry does not restart it.
+  // 12. A late failing automatic check does not change the stored result; the replay does not restart it.
   writeCheck('setTimeout(()=>process.exit(3),5000)');
   const late=submit('host'),lateClaim=await claimJob(late);
   fs.writeFileSync(retryFixture,late,{mode:0o600});
   await call('apply_patch',{request_id:late,claim_id:lateClaim,patch:patch('late.txt')});
-  const lateEarly=await finishRaw(late,lateClaim);
-  const lateCheck=pendingFinish(lateEarly,late);
-  assert(!reported(late),'no report while the late check runs');
-  assert.deepEqual(rows("SELECT id FROM check_jobs WHERE request_id=? AND status='running'",late).map(row=>row.id),[lateCheck]);
+  const lateReceipt=finishedWhileRunning(await finishRaw(late,lateClaim),late);
   fs.unlinkSync(retryFixture);
-  for(let i=0;i<400&&rows("SELECT 1 FROM check_jobs WHERE request_id=? AND status='running'",late).length;i++)await new Promise(resolve=>setTimeout(resolve,100));
-  await finish(late,lateClaim);
-  assert(reported(late),'retry stores exactly one report after the failure');
-  assert.deepEqual(events(late).map(e=>e.type),['check_started','check_failed']);
-  assert.match(events(late)[1].reason,/phase=check/);
+  await untilCheckEnds(late);
+  assert.equal((await finish(late,lateClaim)).receipt_id,lateReceipt);
+  assert.equal(rows('SELECT COUNT(*) n FROM reports WHERE request_id=?',late)[0].n,1);
   assert.equal(rows('SELECT COUNT(*) n FROM check_jobs WHERE request_id=?',late)[0].n,1);
-  console.log('PASS retry after a late failed automatic check stores the report without starting another check');
+  const lateVerification=ownerReport(late).delegated_result.verification;
+  assert.equal(lateVerification.state,'not_run','a check that fails after intake is never a failed result');
+  assert.equal(lateVerification.reason,'check_still_running');
+  console.log('PASS a check that fails after finish changes no stored result and is not started again');
 
   // 13. A registered default outside the host allowlist is skipped, not started.
   writeCheck('console.log("DEFAULT_MUST_NOT_START")');
