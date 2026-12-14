@@ -84,12 +84,12 @@ const roundIndexes=`
     WHERE closed_at IS NULL AND started_at IS NULL AND observable=1 AND lapsed_at IS NOT NULL;`;
 const roundSelection=`
   WITH pickup_prefix AS (
-    SELECT 'pickup' AS kind,id AS pickup_id,NULL AS claim_id,request_id,opened_at,lapsed_at
+    SELECT 'pickup' AS kind,id AS pickup_id,wake_id,NULL AS claim_id,request_id,opened_at,lapsed_at
     FROM pickup_deadlines INDEXED BY pickup_lapsed_round
     WHERE worker=$worker AND closed_at IS NULL AND lapsed_at IS NOT NULL AND lapsed_at<=$cutoff
     ORDER BY lapsed_at,opened_at,id LIMIT $lookahead
   ), start_prefix AS (
-    SELECT 'start' AS kind,NULL AS pickup_id,claim_id,request_id,opened_at,lapsed_at
+    SELECT 'start' AS kind,NULL AS pickup_id,NULL AS wake_id,claim_id,request_id,opened_at,lapsed_at
     FROM start_deadlines INDEXED BY start_lapsed_round
     WHERE worker=$worker AND closed_at IS NULL AND started_at IS NULL AND observable=1
       AND lapsed_at IS NOT NULL AND lapsed_at<=$cutoff
@@ -101,6 +101,14 @@ function canonicalRoundStamp(value) {
   return stamp(value)&&new Date(value).toISOString()===value;
 }
 const hasId=value=>typeof value==='string'&&value.trim().length>0;
+const roundItemFields=['kind','pickup_id','wake_id','claim_id','request_id','opened_at','lapsed_at'];
+function readableRoundItem(row,cutoff) {
+  return hasId(row?.request_id)&&canonicalRoundStamp(row.opened_at)&&canonicalRoundStamp(row.lapsed_at)&&
+    row.opened_at<=row.lapsed_at&&row.lapsed_at<=cutoff&&
+    (row.kind==='pickup'
+      ? Number.isSafeInteger(row.pickup_id)&&row.pickup_id>0&&hasId(row.wake_id)&&row.claim_id===null
+      : row.kind==='start'&&row.pickup_id===null&&row.wake_id===null&&hasId(row.claim_id));
+}
 
 export class DispatchDeadlines {
   constructor(db,{observeSettlements=false}={}) {
@@ -119,14 +127,22 @@ export class DispatchDeadlines {
       // Both prefixes come from one SQLite statement snapshot; even the merge sorts only two bounded sets.
       rows=this.db.prepare(roundSelection).all({$worker:worker,$cutoff:cutoff,$lookahead:limit+1});
     } catch { return {status:'unverified_storage'}; }
-    if(rows.some(row=>!hasId(row.request_id)||!canonicalRoundStamp(row.opened_at)||!canonicalRoundStamp(row.lapsed_at)||
-      row.opened_at>row.lapsed_at||
-      (row.kind==='pickup'?!(Number.isSafeInteger(row.pickup_id)&&row.pickup_id>0):!hasId(row.claim_id)))) {
-      return {status:'unverified_storage'};
-    }
+    if(rows.some(row=>!readableRoundItem(row,cutoff))) return {status:'unverified_storage'};
     // Empty here means only no matching legacy index rows. Neither a timer nor this read can settle or release anything.
     return {status:'local_candidates',qualification:'not_qualified',basis:'recorded_legacy_lapse',
-      worker,cutoff,more:rows.length>limit,items:rows.slice(0,limit).map(row=>({...row}))};
+      worker,limit,cutoff,more:rows.length>limit,items:rows.slice(0,limit).map(row=>({...row}))};
+  }
+  compareLapsedRound(current,expected) {
+    if(current.status!=='local_candidates') return current;
+    if(expected?.status!=='local_candidates'||expected.qualification!=='not_qualified'||
+      expected.basis!==current.basis||expected.worker!==current.worker||expected.cutoff!==current.cutoff||
+      expected.limit!==current.limit||typeof expected.more!=='boolean'||!Array.isArray(expected.items)||
+      expected.items.length>current.limit||(expected.more&&expected.items.length!==current.limit)||
+      expected.items.some(row=>!readableRoundItem(row,current.cutoff))) return {status:'unverified_snapshot'};
+    const samePrefix=current.more===expected.more&&current.items.length===expected.items.length&&
+      current.items.every((row,i)=>roundItemFields.every(key=>row[key]===expected.items[i][key]));
+    // The prefix and its lookahead bit match at this read only. No claim about the unseen tail, clock, or right to write.
+    return {status:samePrefix?'local_same_prefix':'local_prefix_changed',qualification:'not_qualified'};
   }
   #settlementRecord() {
     return settlementRecord(this.db.prepare('SELECT value FROM bridge_state WHERE key=?').get(settlementKey)?.value);

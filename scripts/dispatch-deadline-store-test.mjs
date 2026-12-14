@@ -402,3 +402,63 @@ test('Store dispatch round is default-off and does not skip over an unreadable s
   assert.equal(on.store.db.prepare("SELECT count(*) n FROM pickup_deadlines WHERE closed_at IS NULL").get().n,2);
   assert.equal(on.store.db.prepare("SELECT count(*) n FROM sqlite_master WHERE name IN ('pickup_lapsed_round','start_lapsed_round')").get().n,2);
 });
+
+test('Store round recheck binds accepted wake and exact claim identities instead of the request name',t=>{
+  const {store,pickup,start,select}=dispatchRoundFixture(t);
+  const key=pickup('shared-request-name');
+  start('same-claim-request',{lapse:1500});
+  const args={worker:'dot',limit:4,cutoff:offsetStamp(3000)};
+  const selected=select(args.limit);
+  assert.equal(selected.limit,args.limit);
+  assert.equal(selected.items[0].wake_id,'fixture-shared-request-name');
+  assert.equal(selected.items[1].claim_id,'stage-same-claim-request');
+  const match={status:'local_same_prefix',qualification:'not_qualified'};
+  const changed={status:'local_prefix_changed',qualification:'not_qualified'};
+  const verify=()=>store.recheckDispatchDeadlineRound({...args,snapshot:selected});
+  assert.deepEqual(verify(),match);
+  assert.deepEqual(verify(),match);
+  const state=store.dispatchDeadlineSettlementEvidence();
+  store.db.prepare('UPDATE pickup_deadlines SET wake_id=? WHERE id=?').run('fictional-new-wake',key);
+  assert.deepEqual(verify(),changed);
+  store.db.prepare('UPDATE pickup_deadlines SET wake_id=? WHERE id=?').run('fixture-shared-request-name',key);
+  store.db.prepare('UPDATE start_deadlines SET claim_id=? WHERE claim_id=?').run('new-epoch-fixture','stage-same-claim-request');
+  assert.deepEqual(verify(),changed);
+  assert.deepEqual(store.dispatchDeadlineSettlementEvidence(),state);
+  assert.equal(store.db.prepare('SELECT count(*) AS n FROM start_deadlines WHERE closed_at IS NULL').get().n,1);
+});
+test('Store round recheck preserves scope, prefix order and bounded completeness without leaking replacements',t=>{
+  const {store,pickup,select}=dispatchRoundFixture(t);
+  pickup('first');
+  const args={worker:'dot',limit:1,cutoff:offsetStamp(3000)};
+  const snapshot=select(1);
+  const check=(parameters={})=>store.recheckDispatchDeadlineRound({...args,snapshot,...parameters});
+  const changed={status:'local_prefix_changed',qualification:'not_qualified'};
+  assert.deepEqual(check({worker:'unconfigured'}),{status:'unverified_scope'});
+  assert.deepEqual(check({limit:2}),{status:'unverified_snapshot'});
+  assert.deepEqual(check({cutoff:offsetStamp(4000)}),{status:'unverified_snapshot'});
+  assert.deepEqual(check({snapshot:{...snapshot,qualification:'qualified'}}),{status:'unverified_snapshot'});
+  pickup('later',{lapse:1800});
+  assert.deepEqual(check(),changed,'changed lookahead cannot reuse the prior prefix');
+  assert.deepEqual(Object.keys(check()).sort(),['qualification','status']);
+  const two=select(2);
+  const reversed={...two,items:[...two.items].reverse()};
+  assert.deepEqual(check({limit:2,snapshot:reversed}),changed,'ordering is part of identity');
+  assert.deepEqual(check({snapshot:{...snapshot,items:[...snapshot.items,...snapshot.items]}}),
+    {status:'unverified_snapshot'});
+});
+test('Store round recheck withholds uncommitted, malformed and disabled observations',t=>{
+  const off=dispatchRoundFixture(t,{enabled:false});
+  assert.deepEqual(off.store.recheckDispatchDeadlineRound(),{status:'disabled'});
+  const {store,pickup,select}=dispatchRoundFixture(t);
+  pickup('original');
+  const before=select(1), args={worker:'dot',limit:1,cutoff:offsetStamp(3000),snapshot:before};
+  const abort=new Error('fixture rolled back');
+  assert.throws(()=>store.inTransaction(()=>{
+    store.db.prepare("UPDATE pickup_deadlines SET closed_at=? WHERE request_id='original'").run(offsetStamp(4000));
+    assert.deepEqual(store.recheckDispatchDeadlineRound(args),{status:'unverified_transaction'});
+    throw abort;
+  }),error=>error===abort);
+  assert.deepEqual(store.recheckDispatchDeadlineRound(args),{status:'local_same_prefix',qualification:'not_qualified'});
+  store.db.prepare("UPDATE pickup_deadlines SET opened_at='unreadable' WHERE request_id='original'").run();
+  assert.deepEqual(store.recheckDispatchDeadlineRound(args),{status:'unverified_storage'});
+});

@@ -5779,6 +5779,10 @@ export class Store {
     if(!this.workers.workers.has(worker)) return {status:'unverified_scope'};
     return this.deadlines.selectLapsedRound({worker,limit,cutoff,observedAt:this.stamp()});
   }
+  recheckDispatchDeadlineRound({worker,limit,cutoff,snapshot}={}) {
+    const current=this.dispatchDeadlineRoundCandidates({worker,limit,cutoff});
+    return this.deadlines.compareLapsedRound(current,snapshot);
+  }
   dispatchObligations() {
     // Keep the old status key; project the new open deadlines rather than the old per-worker row.
     return this.db.prepare(`SELECT wake_id id,request_id,worker,opened_at,bound_ms,paused_ms,paused_since,
