@@ -89,7 +89,7 @@ A trial is temporary. It grants no access to your repositories, and the public t
 
 ### 3. Install Dalan for real and connect a worker
 
-The lasting setup runs Dalan as a user service and connects one worker. This example names the worker `assistant`. If you plan repository jobs, add `--enable-workspace` to `dalan service install`. Workspace access cannot be turned on later for the same service.
+The lasting setup runs Dalan as a user service and connects one worker. This example names the worker `assistant`. Repository jobs are off until you turn them on. Add `--enable-workspace` to `dalan service install` now, or run `dalan service workspace on` later; that keeps your data and workers.
 
 If you tried the trial first, [save any reports you want to keep](docs/service-setup.md) and stop the trial with Ctrl-C. Use a fresh service home and sign in again; do not reuse the trial home. If you exported the trial’s `DALAN_HOME`, unset it first:
 
@@ -124,12 +124,9 @@ Keep the connector URL and pairing codes private. Worker-specific steps are in t
 
 ### 4. Connect your coding agent as the requester
 
-Your coding agent is the requester: it sends the job and reads the result. Your connected worker claims and runs it. Use either of these paths on the bridge computer:
+You can skip this until after your first result: the first job below is sent from your terminal.
 
-- **Command line:** use `dalan submit`, `wait`, `get` and `decide`. No MCP setup is needed. See [instructions to give your shell agent](docs/local-agent-requester.md#instructions-to-paste).
-- **Local MCP:** use [`dalan mcp`](docs/local-agent-mcp.md), not the worker's private connector URL. An installed service uses its remembered home. For a trial or a manually started bridge, set the MCP server's `DALAN_HOME` to the same bridge home the CLI uses.
-
-For a supported MCP client, `dalan setup --client NAME` prints the entry. This example adds just that entry to Cursor without changing its other servers:
+Any agent that can run a shell command can use the `dalan` CLI directly. An agent that speaks MCP can use Dalan's local tools. For Cursor, Claude Desktop, Gemini CLI, VS Code Copilot, Zed, Windsurf, OpenCode and Codex CLI, one command prints the exact entry for that client's settings file, and `--write` merges it without touching your other servers:
 
 ```sh
 dalan setup --client cursor --write
@@ -148,18 +145,16 @@ The agent gets `dalan_submit`, `dalan_wait`, `dalan_result`, `dalan_questions`, 
 Send a first job that needs no repository:
 
 ```sh
-dalan submit --worker assistant --execution none --deliver none --brief "Explain what a database index does. Do not read files, run commands or call external services."
+dalan submit --worker assistant --execution none --deliver none --wait --brief "Explain what a database index does. Do not read files, run commands or call external services."
 ```
 
-`--execution none` lets the job run no commands on your computer. `--deliver none` keeps the result in Dalan, where you read it. Dalan prints a request ID.
+`--execution none` lets the job run no commands on your computer. `--deliver none` keeps the result in Dalan, where you read it. `--wait` keeps the command running and prints the result here when the worker finishes. Dalan first prints a request ID.
 
-Queuing a job does not start the worker. Unless your worker runs on a schedule, send it this message in its chat, with your request ID:
-
-> Use Dalan to claim job REQUEST_ID, follow its brief, report progress, and finish with your answer. Do not expand its permissions.
-
-For a worker that runs on its own, `dalan worker prompt assistant` prints standing instructions to paste into its schedule or instructions. See [waking a worker](docs/pull-workers.md).
+Paste the line that starts with `Send your worker:` into the worker's chat. This is the one thing you tell the worker: a hosted chat agent acts only when someone messages it, so Dalan cannot start it from outside. If your worker runs on a schedule, skip it; `dalan worker prompt assistant` prints standing instructions for the schedule. See [waking a worker](docs/pull-workers.md).
 
 ### 5. Get the result
+
+`dalan submit --wait` prints the result in the same terminal. For the full report, or if you stopped waiting, run:
 
 ```sh
 dalan wait REQUEST_ID

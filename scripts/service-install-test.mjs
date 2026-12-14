@@ -27,7 +27,7 @@ const xdg = path.join(userHome, '.config');
 const env = { ...process.env, HOME: userHome, XDG_CONFIG_HOME: xdg, GOZAR_HOME: gozarHome };
 const assertPrivateGozarHome = value => assert.ok(typeof value === 'string' && (path.resolve(value) === root || path.resolve(value).startsWith(`${root}${path.sep}`)), `Gozar home must be inside test root: ${value}`);
 const calls = [];
-const installService = (options, seams) => install(options, { consent: async () => true, ...seams });
+const installService = (options, seams) => install({ gozar: true, ...options }, { consent: async () => true, ...seams });
 const route = { origin: 'https://bridge.example.test', target: '192.0.2.10:8787', verification: { status: 'verified', method: 'challenge' } };
 const spawn = (command, args, options = {}) => { assertPrivateGozarHome(options.env?.GOZAR_HOME); calls.push([command, ...args]); return { status: 0, stdout: '', stderr: '' }; };
 // A contract-faithful Gozar (the unreleased runtime is not needed here). It records the call in the same list as systemctl so order is visible.
@@ -197,7 +197,7 @@ import { mock } from 'node:test';
 mock.module('@tnunamak/gozar', { namedExports: {} });
 const { installService } = await import(${JSON.stringify(new URL('../src/service.mjs', import.meta.url).href)});
 const calls = [];
-await assert.rejects(installService(${JSON.stringify({ home: missingHome, origin: route.origin, port: 8787,
+await assert.rejects(installService(${JSON.stringify({ gozar: true, home: missingHome, origin: route.origin, port: 8787,
   target: route.target, lanPort: 8787, workers: ['dot'] })}, {
   env: process.env, platform: 'linux', node: '/usr/bin/node', repo: '/opt/dalan', proxy: '/usr/lib/systemd/systemd-socket-proxyd',
   spawn(command, args) { calls.push([command, ...args]); return { status: 0, stdout: '' }; },

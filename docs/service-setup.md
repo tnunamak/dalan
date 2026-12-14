@@ -74,6 +74,7 @@ Where the README and manual setup use the trial worker `local`, use your service
 
 - Submission: pass `--worker NAME` to `dalan submit` for the first job and for every repository job.
 - Repository grants: `dalan worker allow NAME OWNER/REPO` and `dalan worker list NAME --json`.
+- Repository tools: install with `--enable-workspace`, or run `dalan service workspace on` later. It sets the service and every worker that has no setting of its own, restarts the service, and keeps your home, workers, grants and jobs. Refresh the connector in each hosted worker afterwards so it sees the new tools. `dalan service workspace off` reverses the service setting and leaves the worker settings alone.
 
 `wait`, `get` and `decide` select the job by request ID and take no worker flag.
 
@@ -81,13 +82,13 @@ The rest of this guide covers advanced routes, migration, updates and removal. N
 
 ### An existing reverse proxy
 
-If you already serve a stable HTTPS address through your own reverse proxy, register that address with Gozar, the tool Dalan uses to publish its public route, instead of asking Gozar for a new route. This command is a template. Replace `PUBLIC_HOST` with your proxy's public hostname, `PORT` with a free local port number for Dalan to listen on, and `TARGET_IP:TARGET_PORT` with the IPv4 address and port your proxy forwards to, such as `127.0.0.1:8787` (a hostname is refused):
+If you already serve a stable HTTPS address through your own reverse proxy, give it to the installer. Dalan then does not contact Gozar, the tool it uses to publish a route it allocates, and does not load it. Add `--gozar` if you want Gozar to register the address and check that it reaches Dalan. This command is a template. Replace `PUBLIC_HOST` with your proxy's public hostname, `PORT` with a free local port number for Dalan to listen on, and `TARGET_IP:TARGET_PORT` with the IPv4 address and port your proxy forwards to, such as `127.0.0.1:8787` (a hostname is refused):
 
 ```sh
 dalan service install --worker assistant --public-url https://PUBLIC_HOST --port PORT --target TARGET_IP:TARGET_PORT
 ```
 
-Run this command in a terminal and approve the matching owner-managed offer shown by Gozar. Gozar records and verifies the existing origin and listener. You retain the proxy and its configuration. Prepare the proxy first so the public origin forwards to the address in `--target`, an IPv4 address and port such as `192.168.1.20:8792`. Preserve the public `Host` header. The bridge rejects requests with another Host, including requests that try to replace it with `X-Forwarded-Host`. TLS ends at the proxy. Keep the secret path out of proxy logs.
+Without `--gozar`, Dalan writes the connector URL for your address and does not check that the address reaches the bridge. Open the connector URL from another computer, or run a first job, to prove it. With `--gozar`, run the command in a terminal and approve the matching owner-managed offer shown by Gozar; Gozar then records and verifies the existing origin and listener. You retain the proxy and its configuration either way. Prepare the proxy first so the public origin forwards to the address in `--target`, an IPv4 address and port such as `192.168.1.20:8792`. Preserve the public `Host` header. The bridge rejects requests with another Host, including requests that try to replace it with `X-Forwarded-Host`. TLS ends at the proxy. Keep the secret path out of proxy logs.
 
 The proxy must forward these routes without removing their prefixes, methods, query strings, authorization headers or cookies:
 

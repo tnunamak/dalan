@@ -73,7 +73,7 @@ test('new installs default on, retries preserve opt-out, explicit opt-in works',
   fs.rmSync(f.home, { recursive: true });
   const calls = [];
   const env = { ...process.env, XDG_CONFIG_HOME: path.join(f.root, 'xdg') };
-  const options = { home: f.home, origin: 'https://bridge.example.test', port: 18789, target: '127.0.0.1:18789', workers: ['fern'] };
+  const options = { gozar: true, home: f.home, origin: 'https://bridge.example.test', port: 18789, target: '127.0.0.1:18789', workers: ['fern'] };
   const reviewed = [];
   const approvals = [];
   const fakeGozar = createFakeGozar();

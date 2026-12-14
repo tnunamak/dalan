@@ -93,7 +93,6 @@ import { adminSocketPathError, adminSocketPath, ensureAdminSocketDir } from './a
 import { recentOwnedJobs } from './recent-requester-jobs.mjs';
 import { createToolRegistry, createT3PostHandler, RegistryError } from './tool-registry.mjs';
 import { WORKER_QUESTION_GUIDANCE } from './worker-instructions.mjs';
-import { createServiceVerifier } from '@tnunamak/gozar';
 import { acceptsMcpEventStream } from './mcp-sse.mjs';
 import { decodeMcpRequestBody, sdkHttpExchange, writeSdkHttpExchange, workerHttpResult } from './mcp-sdk-http.mjs';
 import { sdkDiscovery } from './mcp-sdk-discovery.mjs';
@@ -2298,7 +2297,8 @@ async function dispatch(message,principal,signal,callId,onOffer,onReleaseSent) {
     default: throw Object.assign(new Error('method not found'),{code:-32601});
   }
 }
-const verifyService=builtinMode&&readEnv('DALAN_GOZAR_SERVICE')==='1'?createServiceVerifier():null;
+// Gozar loads only for an install that uses one of its routes; an address the owner serves never loads it.
+const verifyService=builtinMode&&readEnv('DALAN_GOZAR_SERVICE')==='1'?(await import('@tnunamak/gozar')).createServiceVerifier():null;
 const requesterWorker=readEnv('DALAN_A2A_REQUESTER_WORKER');
 const requesterConnection=readEnv('DALAN_A2A_REQUESTER_CONNECTION');
 const requesterTarget=readEnv('DALAN_A2A_REQUESTER_TARGET');
