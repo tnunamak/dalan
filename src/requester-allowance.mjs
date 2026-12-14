@@ -1,0 +1,65 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import { defaultPath } from './paths.mjs';
+
+// v3 W6.2: a requester that does not hold the owner key may have one live text job and start three independently
+// initiated text jobs per ten minutes, unless the owner approves more. Approval is a `requester_allowance` entry in
+// limits.json: an object with any of max_live, max_per_window, window_minutes, or the string "off" to lift the cap.
+export const DEFAULT_REQUESTER_ALLOWANCE = Object.freeze({ maxLive: 1, maxPerWindow: 3, windowMs: 10 * 60_000 });
+
+const whole = (value, low, high) => Number.isSafeInteger(value) && value >= low && value <= high;
+
+// Returns null when the owner lifted the cap, otherwise the effective limits. Mirrors limits.mjs: mode 0600, loud on bad values.
+export function loadRequesterAllowance(file = defaultPath(os.homedir(), '.config/dot-bridge/limits.json')) {
+  if (!fs.existsSync(file)) return DEFAULT_REQUESTER_ALLOWANCE;
+  if ((fs.statSync(file).mode & 0o777) !== 0o600) throw new Error('limits policy must be mode 0600');
+  const value = JSON.parse(fs.readFileSync(file, 'utf8')).requester_allowance;
+  if (value === undefined) return DEFAULT_REQUESTER_ALLOWANCE;
+  if (value === 'off') return null;
+  const known = ['max_live', 'max_per_window', 'window_minutes'];
+  if (value === null || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(key => !known.includes(key)))
+    throw new Error('invalid requester_allowance');
+  const maxLive = value.max_live ?? DEFAULT_REQUESTER_ALLOWANCE.maxLive;
+  const maxPerWindow = value.max_per_window ?? DEFAULT_REQUESTER_ALLOWANCE.maxPerWindow;
+  const windowMinutes = value.window_minutes ?? DEFAULT_REQUESTER_ALLOWANCE.windowMs / 60_000;
+  if (!whole(maxLive, 1, 1000) || !whole(maxPerWindow, 1, 10000) || !whole(windowMinutes, 1, 1440))
+    throw new Error('invalid requester_allowance');
+  return { maxLive, maxPerWindow, windowMs: windowMinutes * 60_000 };
+}
+
+export function migrateRequesterAllowance(db) {
+  db.exec(`CREATE TABLE IF NOT EXISTS requester_allowance_events(
+    request_id TEXT PRIMARY KEY, at INTEGER NOT NULL) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS requester_allowance_events_at ON requester_allowance_events(at);`);
+}
+
+// A text job reads no repository: one answer, no checkout. Anything with a repository input is repository work.
+export const isTextJob = assignment =>
+  assignment?.execution_scope === 'read-only' && !(assignment.inputs ?? []).some(input => typeof input?.github_repo === 'string');
+
+const refusal = (code, message, fix, retryAfterSeconds) => Object.assign(new Error(`${code}: ${message}`), {
+  code, verdict: 'reject', retry_after_seconds: retryAfterSeconds,
+  reasons: [{ code, field: 'requester', message, fix }]
+});
+
+// Call in the same synchronous step as the submit it guards, then record the committed job with recordRequesterJob.
+export function assertRequesterAllowance(db, allowance, nowMs) {
+  if (allowance === null) return;
+  const live = db.prepare(`SELECT count(*) n FROM requester_allowance_events e JOIN assignments a ON a.request_id=e.request_id
+    WHERE a.status IN ('queued','claimed')`).get().n;
+  if (live >= allowance.maxLive) {
+    throw refusal('requester_live_text_job', `a requester without the owner key may have ${allowance.maxLive} live text job${allowance.maxLive === 1 ? '' : 's'} at a time, and ${live} ${live === 1 ? 'is' : 'are'} still running`,
+      'wait for the live job to finish (dalan wait ID), or ask the bridge owner to approve more with requester_allowance in limits.json', 60);
+  }
+  const since = nowMs - allowance.windowMs;
+  const recent = db.prepare('SELECT count(*) n, min(at) oldest FROM requester_allowance_events WHERE at>?').get(since);
+  if (recent.n >= allowance.maxPerWindow) {
+    const retry = Math.max(1, Math.ceil((recent.oldest + allowance.windowMs - nowMs) / 1000));
+    throw refusal('requester_rate_limit', `a requester without the owner key may start ${allowance.maxPerWindow} independently initiated text jobs per ${allowance.windowMs / 60_000} minutes, and ${recent.n} started in that time`,
+      `try again in ${retry} s, or ask the bridge owner to approve more with requester_allowance in limits.json`, retry);
+  }
+}
+
+export function recordRequesterJob(db, requestId, nowMs) {
+  db.prepare('INSERT OR IGNORE INTO requester_allowance_events VALUES(?,?)').run(requestId, nowMs);
+}

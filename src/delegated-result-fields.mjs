@@ -10,6 +10,29 @@ const id = value => typeof value === 'string' && value.trim() === value && value
 
 export const HOST_CHECK_EVIDENCE_SCOPE='workspace_observation_not_candidate_verification';
 
+// v3 W5: what a check result proves. An attested exit is a host-observed exit code from the owner's command; a program can
+// exit zero without running any test. Only an independently issued case record is observed_cases. Never round one up to the other.
+export const CHECK_EVIDENCE_CLASSES=Object.freeze(['attested_exit','observed_cases','none']);
+export function checkEvidenceClass(check) {
+  if(check?.state!=='passed'&&check?.state!=='failed') return 'none';
+  const cases=check.case_observation;
+  return cases?.issuer==='bridge_finish'&&Number.isSafeInteger(cases.count)&&cases.count>0?'observed_cases':'attested_exit';
+}
+// The weakest evidence among the checks that ran. Nothing ran: none.
+export function verificationEvidenceClass(checks) {
+  const classes=(checks??[]).map(checkEvidenceClass).filter(c=>c!=='none');
+  return !classes.length?'none':classes.includes('attested_exit')?'attested_exit':'observed_cases';
+}
+// Label stored results, including ones written before the label existed, from their own state.
+export function withCheckEvidence(verification) {
+  if(!verification||typeof verification!=='object') return verification;
+  const label=check=>({...check,evidence:checkEvidenceClass(check)});
+  return {...verification,
+    ...(Array.isArray(verification.checks)?{checks:verification.checks.map(label)}:{}),
+    ...(Array.isArray(verification.acceptance)?{acceptance:verification.acceptance.map(label)}:{}),
+    evidence:verificationEvidenceClass([...(verification.checks??[])])};
+}
+
 // Legacy results keep their historical prose. Typed reports keep the raw
 // bridge observation, but only delegated_result.verification can say the
 // candidate passed or failed.
@@ -23,7 +46,8 @@ export function describeHostCheckObservations(checks,delegated) {
   const said=checks.map(c=>`${c.check_id}${c.phase==='install'?' install phase':''} ${word(c)}${c.duration_ms!=null?` in ${(c.duration_ms/1000).toFixed(1)} s`:''} (${labels[c.diff_relation]}${c.claim_relation==='prior_claim'?'; prior claim':''})`);
   const introduction=observedOnly?'Workspace check observations, not candidate verification':"Checks recorded on the owner's machine";
   return {
-    checks:observedOnly?checks.map(check=>({...check,evidence_scope:HOST_CHECK_EVIDENCE_SCOPE})):checks,
+    checks:observedOnly?checks.map(check=>({...check,evidence_scope:HOST_CHECK_EVIDENCE_SCOPE,
+      evidence:check.status==='completed'&&check.timed_out!==true&&Number.isSafeInteger(check.exit_code)?'attested_exit':'none'})):checks,
     ...(observedOnly?{check_evidence_scope:HOST_CHECK_EVIDENCE_SCOPE}:{}),
     checks_summary:checks.length?`${introduction}: ${said.join('; ')}.`:"No check ran on the owner's machine for this job."
   };
@@ -136,14 +160,14 @@ function plannedCheck(checkId, observations, missingReason) {
   const row = observations.find(check => check.state === 'failed') ??
     observations.find(check => check.state === 'not_run') ?? observations[0];
   if (!row) {
-    return { check_id: checkId, state: 'not_run', reason: missingReason, check_run_id: null, receipt_ids: [] };
+    return { check_id: checkId, state: 'not_run', reason: missingReason, check_run_id: null, receipt_ids: [], evidence: 'none' };
   }
   const receipts = Array.isArray(row.receiptIds) ? row.receiptIds.filter(id) : [];
   const reason = row.state === 'passed' ? null :
     reasonCode(row.reason) ? row.reason : row.state === 'failed' ? 'bridge_check_failed' : 'bridge_check_not_run';
   return {
     check_id: checkId, state: row.state, reason, check_run_id: row.runId,
-    receipt_ids: [...new Set([row.runId, ...receipts])]
+    receipt_ids: [...new Set([row.runId, ...receipts])], evidence: checkEvidenceClass({ state: row.state, case_observation: row.caseObservation })
   };
 }
 

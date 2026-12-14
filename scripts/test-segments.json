@@ -423,6 +423,8 @@
   "node scripts/result-binding-test.mjs",
   "node scripts/native-result-transaction-test.mjs",
   "node scripts/job-retention-test.mjs",
+  "node scripts/requester-allowance-test.mjs",
+  "node scripts/ordinary-retention-test.mjs",
   "node scripts/native-retention-fence-test.mjs",
   "node scripts/native-protocol-commands-test.mjs",
   "node scripts/protocol-scheduler-test.mjs",
