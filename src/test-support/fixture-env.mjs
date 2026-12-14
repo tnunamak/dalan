@@ -11,6 +11,6 @@ export function fixtureEnv(home, extra={}) {
     XDG_DATA_HOME:path.join(home,'.local/share'),
     XDG_STATE_HOME:path.join(home,'.local/state'),
     GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:'/dev/null',
-    DOT_BRIDGE_T3_DRY_RUN:'1',DALAN_LEGACY_PROFILE:'1',...extra,
+    DOT_BRIDGE_T3_DRY_RUN:'1',DALAN_LEGACY_PROFILE:'1',DALAN_CONSUMER:'owner-digest',...extra,
   };
 }

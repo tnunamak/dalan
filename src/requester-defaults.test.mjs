@@ -156,7 +156,7 @@ test('recovering a job the bridge never stored says so and that resubmitting is 
   const route = createRequesterWorkRoute({
     credential: () => 'owner-token',
     call: async path => {
-      assert.match(path, /^\/get\?id=never_stored_01&peek=1&subagent_id=sg_/);
+      assert.match(path, /^\/get\?id=never_stored_01&peek=1&receive=recover&reader=[^&]+&subagent_id=sg_/);
       throw Object.assign(new Error('no job'), { kind: 'http', http_status: 404, code: 'unknown_request' });
     },
   });
