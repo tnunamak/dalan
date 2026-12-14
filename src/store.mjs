@@ -717,13 +717,12 @@ export class Store {
     this.db.exec('BEGIN IMMEDIATE');
     this.afterCommitQueue=[];
     this.afterRollbackQueue=[];
+    this.beforeCommitQueue=[];
     this.artifactTransactionEnd=[];
     let result;
-    try { result=fn(); this.db.exec('COMMIT'); } catch(error) {
-      this.afterCommitQueue=[];
-      const rolledBack=this.afterRollbackQueue; this.afterRollbackQueue=[];
-    this.beforeCommitQueue=[];
+    try { result=fn(); for(const check of this.beforeCommitQueue.splice(0)) check(); this.beforeCommitQueue=null; this.db.exec('COMMIT'); } catch(error) {
       this.afterCommitQueue=[];this.beforeCommitQueue=null;
+      const rolledBack=this.afterRollbackQueue; this.afterRollbackQueue=[];
       // A failed COMMIT may already have ended the SQLite transaction. In
       // that case we can close descriptors, but cannot remove a file safely.
       this.completeArtifactTransaction(this.db.isTransaction?'rolling_back':'unknown');
