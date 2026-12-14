@@ -181,6 +181,11 @@ if(args.includes('inspect')||args.includes('read')) {
     const consumed = await worker('consume_answer', job, { question_id: 'Q' });
     cut(mode, 'consume_answer', () => { assert.equal(consumed.answer, 'JSON'); assert.ok(question(job.id).consumed_at); });
     await finish(job); await adapter.tick(); await adapter.tick();
+    if (mode === 't3') {
+      // The send runs in its own process; wait for the owner's result to land instead of assuming two ticks are enough.
+      const sent = () => messages(job.id).filter(row => row.text.includes('Fetch full report')).length;
+      for (const deadline = Date.now() + 15000; sent() === 0 && Date.now() < deadline;) { await new Promise(r => setTimeout(r, 100)); await adapter.tick(); }
+    }
     if (mode === 'cli') {
       const result = await cli(adapter, ['wait', job.id, '--timeout', '1', '--json']);
       cut(mode, 'finish returns only to eligible parent', () => { assert.equal(json(result).status, 'finished'); assert.equal(messages(job.id).length, 0); });
