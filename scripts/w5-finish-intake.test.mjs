@@ -247,17 +247,22 @@ function uploadStorage(t) {
   const {store,a,b,workspace,reopen}=fixture(t);
   workspace.retention=()=>null;
   const uploadId='art_fixture_durable_upload', fds=new Map(), events=[];
-  let nextFd=200, filePath, contents, durableBytes, durableDirectory=false, durableRoot=false, fault;
+  let nextFd=200, serial=10, generation, filePath, contents, durableBytes, durableDirectory=false, durableRoot=false, fault;
+  const removed=[];
+  const allocate=(name,data)=>{
+    inside(name);assert.equal(contents,undefined);filePath=name;contents=Buffer.from(data);generation=++serial;
+  };
   const step=name=>{events.push(name);if(fault===name) throw new Error('synthetic upload cut: '+name);};
   const inside=name=>assert.ok(typeof name==='string'&&name.startsWith(folder+'/'),'only fake upload path accessed');
   t.mock.method(fs,'existsSync',name=>{inside(name);return name===filePath&&contents!==undefined;});
   t.mock.method(fs,'writeFileSync',(name,data,opts)=>{
-    inside(name);assert.equal(opts.flag,'wx');assert.equal(filePath,undefined);filePath=name;contents=Buffer.from(data);
+    assert.equal(opts.flag,'wx');allocate(name,data);
   });
   t.mock.method(fs,'openSync',(name,mode)=>{
     if(name===folder||name===root) assert.notEqual(typeof mode,'string');
+    else if(mode==='wx+') allocate(name,Buffer.alloc(0));
     else {inside(name);assert.equal(name,filePath);assert.ok(['r','r+','a'].includes(mode));}
-    const fd=nextFd++;fds.set(fd,{name,mode});return fd;
+    const fd=nextFd++;fds.set(fd,{name,mode,generation});return fd;
   });
   const readable=fd=>{
     const opened=fds.get(fd);assert.equal(opened?.name,filePath);return opened;
@@ -285,16 +290,27 @@ function uploadStorage(t) {
     }
   });
   t.mock.method(fs,'statSync',name=>{inside(name);return {size:contents.length};});
+  const fileIdentity=inode=>({dev:7n,ino:BigInt(inode),size:BigInt(contents.length),mtimeNs:1n,ctimeNs:2n,isFile:()=>true});
+  t.mock.method(fs,'lstatSync',name=>{
+    if(name===root||name===folder) return {isDirectory:()=>true};
+    inside(name);return contents===undefined?undefined:fileIdentity(generation);
+  });
+  t.mock.method(fs,'fstatSync',fd=>fileIdentity(readable(fd).generation));
+  t.mock.method(fs,'unlinkSync',name=>{
+    assert.equal(name,filePath);assert.ok(contents);assert.equal(store.db.isTransaction,true);
+    removed.push(generation);contents=undefined;
+  });
   t.mock.method(fs,'closeSync',fd=>{assert.equal(fds.delete(fd),true);});
   const row=()=>store.db.prepare('SELECT size,sealed,sha256 FROM artifacts WHERE client_artifact_id=?').get(uploadId);
-  const upload=(offset,text,final,digest=textHash(text),target={})=>(target.workspace??workspace).chunk(
+  const upload=(offset,text,final,digest=textHash(text),target={})=>(target.workspace??workspace)[target.inner?'chunkInTransaction':'chunk'](
     target.request??'fixture-finisher-b',target.claimId??b.claim_id,target.subject??SUBJECT,uploadId,
     offset,Buffer.from(text).toString('base64'),final,digest,'dot',proof=>{
       if(!final)return;
       assert.equal(proof.row.sealed,1);
       step('seal publication');
     });
-  return {store,a,b,workspace,reopen,upload,row,events,cut:name=>{fault=name;},openCount:()=>fds.size,
+  return {store,a,b,workspace,reopen,upload,row,events,removed,body:()=>contents?.toString(),
+    replaceIdentity:()=>{generation=++serial;},cut:name=>{fault=name;},openCount:()=>fds.size,
     interruptedSuffix:text=>{contents=Buffer.concat([contents,Buffer.from(text)]);},
     restartBytes:()=>durableDirectory&&durableRoot?durableBytes?.toString():undefined};
 }
@@ -485,4 +501,37 @@ test('SealGcPowerCut: a full staging budget still allows exact replay and no-gro
   assert.equal(f.upload(0,'body',true,undefined,target).sealed,true);
   const owned=fresh.db.prepare(`SELECT count(*) n FROM workspace_upload_stage_owners WHERE principal=?`).get(SUBJECT);
   assert.equal(owned.n,0);
+});
+
+test('SealGcPowerCut: a rejected fresh upload leaves no uncharged file',t=>{
+  const f=uploadStorage(t);
+  assert.throws(()=>f.upload(0,'fresh',true,textHash('different')),/artifact digest mismatch/);
+  assert.equal(f.row(),undefined);assert.equal(f.body(),undefined);
+  assert.equal(f.removed.length,1);assert.equal(f.openCount(),0);
+});
+
+test('SealGcPowerCut: native enclosing rollback forgets only its own fresh allocation',t=>{
+  const f=uploadStorage(t);
+  assert.throws(()=>f.store.transaction(()=>{
+    assert.equal(f.upload(0,'fresh',false,undefined,{inner:true}).offset,5);
+    assert.equal(f.body(),'fresh');
+    throw new Error('synthetic enclosing abort');
+  }),/synthetic enclosing abort/);
+  assert.equal(f.row(),undefined);assert.equal(f.body(),undefined);
+  assert.equal(f.removed.length,1);assert.equal(f.openCount(),0);
+});
+
+test('SealGcPowerCut: a prior stage and a conflicting file generation are not erased',t=>{
+  const f=uploadStorage(t);
+  assert.throws(()=>f.store.transaction(()=>{
+    f.upload(0,'kept',false,undefined,{inner:true});
+    f.replaceIdentity();
+    throw new Error('synthetic changed identity');
+  }),/synthetic changed identity/);
+  assert.equal(f.row(),undefined);assert.equal(f.body(),'kept');
+  assert.deepEqual(f.removed,[]);assert.equal(f.openCount(),0);
+  assert.equal(f.upload(0,'kept',false).offset,4);
+  assert.throws(()=>f.upload(0,'kept',true,textHash('different')),/artifact digest mismatch/);
+  assert.equal(f.row().size,4);assert.equal(f.body(),'kept');
+  assert.deepEqual(f.removed,[]);
 });

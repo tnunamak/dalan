@@ -44,6 +44,9 @@ function workspaceArtifactIdentity(id,file) {
     throw new Error('artifact retirement path is not in the workspace artifact directory');
   const info=fs.lstatSync(file,{bigint:true,throwIfNoEntry:false});
   if(!info) return null;
+  return regularArtifactIdentity(info);
+}
+function regularArtifactIdentity(info) {
   const identity=[info.dev,info.ino,info.size,info.mtimeNs,info.ctimeNs];
   if(!info.isFile()||identity.some(value=>typeof value!=='bigint'))
     throw new Error('artifact retirement requires a regular file with an exact identity');
@@ -2284,7 +2287,21 @@ export class Workspace {
     }
     if(!fs.existsSync(row.path)) {
       if(row.size!==0) throw new Error('upload file missing');
-      fs.writeFileSync(row.path,Buffer.alloc(0),{flag:'wx',mode:0o600});
+      const {id:allocatedId,path:allocatedPath}=row;
+      let allocatedFd;
+      // Pin the inode until the transaction decides: a replacement file
+      // cannot inherit this allocation's rollback cleanup.
+      this.store.onArtifactTransactionEnd(state=>{
+        if(allocatedFd===undefined) return;
+        try {
+          if(state!=='rolling_back') return;
+          const allocated=regularArtifactIdentity(fs.fstatSync(allocatedFd,{bigint:true}));
+          if(workspaceArtifactIdentity(allocatedId,allocatedPath)!==allocated) return;
+          fs.unlinkSync(allocatedPath);
+          syncArtifactDirectories();
+        } finally {fs.closeSync(allocatedFd);}
+      });
+      allocatedFd=fs.openSync(allocatedPath,'wx+',0o600);
     }
     const readAt=position=>{const previous=Buffer.alloc(bytes.length),fd=fs.openSync(row.path,'r');try{fs.readSync(fd,previous,0,bytes.length,position);}finally{fs.closeSync(fd);}return previous;};
     if(row.sealed) {

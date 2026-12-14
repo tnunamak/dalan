@@ -577,11 +577,31 @@ export class Store {
   transaction(fn) {
     this.db.exec('BEGIN IMMEDIATE');
     this.afterCommitQueue=[];
+    this.artifactTransactionEnd=[];
     let result;
-    try { result=fn(); this.db.exec('COMMIT'); } catch(error) { this.afterCommitQueue=[]; this.db.exec('ROLLBACK'); throw error; }
+    try { result=fn(); this.db.exec('COMMIT'); } catch(error) {
+      this.afterCommitQueue=[];
+      // A failed COMMIT may already have ended the SQLite transaction. In
+      // that case we can close descriptors, but cannot remove a file safely.
+      this.completeArtifactTransaction(this.db.isTransaction?'rolling_back':'unknown');
+      if(this.db.isTransaction) this.db.exec('ROLLBACK');
+      throw error;
+    }
+    this.completeArtifactTransaction('committed');
     const queue=this.afterCommitQueue; this.afterCommitQueue=[];
     for(const effect of queue) { try { effect(); } catch(error) { this.afterCommitFailed?.(error); } }
     return result;
+  }
+  onArtifactTransactionEnd(effect) {
+    if(!this.db.isTransaction||!Array.isArray(this.artifactTransactionEnd)||typeof effect!=='function')
+      throw new Error('artifact cleanup requires a Store-owned transaction');
+    this.artifactTransactionEnd.push(effect);
+  }
+  completeArtifactTransaction(state) {
+    const callbacks=this.artifactTransactionEnd; this.artifactTransactionEnd=null;
+    for(const effect of callbacks.reverse()) {
+      try { effect(state); } catch { /* Do not obscure the result; leave uncertain bytes for the fenced sweep. */ }
+    }
   }
   // Runs `effect` once the open transaction commits (never on rollback); at once when none is open. For in-memory state that must not outlive a rolled-back write.
   afterCommit(effect) { if(this.db.isTransaction) this.afterCommitQueue.push(effect); else effect(); }
