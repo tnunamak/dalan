@@ -10,6 +10,12 @@ export const ROUTE_IDS = ['chatgpt-dots', 'muse-hosted', 'claude-code-terminal',
 export const WORKER_ROUTES = ['chatgpt-dots', 'muse-hosted'];
 export const WORKER_NAMES = {'chatgpt-dots': 'dot', 'muse-hosted': 'muse'};
 export const REQUESTER_ROUTES = ['claude-code-terminal', 'codex-lane'];
+// A route that may not be run is not required of its partners: each caller pairing qualifies its own route
+// (v3 Amendment 10). The reserved route itself stays unqualified, with this reason, until the owner allows a run.
+export const RESERVED_ROUTES = {
+  'codex-lane': 'no Codex caller run is allowed while Codex is reserved for other work (v3 Amendment 10); the Codex caller proof (v3:337) stays open until the owner allows one small Codex run',
+};
+export const partnersOf = role => role === 'worker' ? REQUESTER_ROUTES.filter(id => !RESERVED_ROUTES[id]) : WORKER_ROUTES;
 // The v3 coordinated-wave packet, in the order the wave runs it.
 export const PACKET = ['submit', 'end_turn', 'recover', 'clarification', 'restart_recovery'];
 export const SCENARIOS = [...PACKET, 'activation'];
@@ -77,11 +83,12 @@ export function qualificationDecision(record, opts = {}) {
   if (JSON.stringify([...route.required_scenarios].sort()) !== JSON.stringify([...required].sort()))
     reasons.push(`required scenarios must be exactly ${required.join(', ')}`);
   if (route.role === 'worker' && route.worker_name !== workerNameFor(route.route_id)) reasons.push(`worker_name must be ${workerNameFor(route.route_id)}`);
-  const partners = route.role === 'worker' ? REQUESTER_ROUTES : WORKER_ROUTES;
+  const partners = partnersOf(route.role);
+  if (RESERVED_ROUTES[route.route_id]) reasons.push(`reserved: ${RESERVED_ROUTES[route.route_id]}`);
   if (!ROUTE_IDS.includes(route.route_id) || (WORKER_ROUTES.includes(route.route_id) ? 'worker' : 'requester') !== route.role)
     reasons.push(`${route.route_id} is not a selected ${route.role} route`);
   if (JSON.stringify([...route.pairing].sort()) !== JSON.stringify([...partners].sort()))
-    reasons.push(`pairing must be every ${route.role === 'worker' ? 'requester' : 'worker'} route: ${partners.join(', ')}`);
+    reasons.push(`pairing must be every ${route.role === 'worker' ? 'unreserved requester' : 'worker'} route: ${partners.join(', ')}`);
   if (!DIGEST.test(route.serving_release_id ?? '')) reasons.push('no exact serving release id');
   // The packet runs for every pairing: each scenario needs a live receipt with each opposite-role route.
   for (const partner of partners)

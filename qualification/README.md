@@ -20,7 +20,7 @@ A receipt names its issuer, date, evidence reference, scenario, paired route, an
 
 - every required scenario (submit, end turn, recover, clarification, restart and recovery) has a passing live receipt, and no live receipt failed, was blocked or was inconclusive;
 - each receipt's work id is in `assignments`, its attempt id is a continuing-event attempt of that work, and a live receipt's work targets the route's own worker (checked against the bridge database read-only, then stamped `bridge_db_readonly`);
-- the packet and the pairing are fixed in `route-records.mjs` (every requester with every worker), so a record cannot shrink its own scope; the exact serving release id is recorded;
+- the packet and the pairing are fixed in `route-records.mjs` (every requester with every worker, except a reserved route: while Codex callers are reserved (v3 Amendment 10), Dots and Muse are proven with the Claude Code caller, and the Codex lane stays unqualified with that reason first in its `limits`), so a record cannot shrink its own scope; the exact serving release id is recorded;
 - if the route claims activation, a live receipt shows an activated run (wake enabled) on the original submitted work and the claimed target. Polling and recovery receipts give no activation credit.
 
 Fixture receipts (`fixture_db_copy`, issuer `fixture:...`) are recorded and never counted. `scripts/qualification-gate-test.mjs` validates every record and refuses a record whose state claims more or less than its receipts earn; set `DALAN_BRIDGE_DB` to re-read each receipt against a bridge database.

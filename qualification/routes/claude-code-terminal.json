@@ -111,9 +111,13 @@
   "qualification": {
     "state": "not_run",
     "evidence_level": "documentation",
-    "run_refs": []
+    "run_refs": [
+      "cs51-claude-caller-qual-1214 (worker muse, finished; Claude Code plugin route `dalan mcp`, Dalan 0.9.79, 2026-12-14): offer, recover by handle, owner report with the exact quote; handle sg_NWyY7aedXRPrN8kU7kAMcsAtbApvpFjfKykERSDXOQ8; decision accepted",
+      "cs51-claude-caller-follow-1214 (worker muse, finished, follows the original on the same handle, 2026-12-14): used the 'under 40 ms' detail; decision accepted; log: ~/.tmp/cs-1214/cs51-record.md"
+    ]
   },
   "limits": [
+    "Observed, not qualified: the CS-51 Claude Code caller run (v3:337, steps 1-5) passed on Dalan 0.9.79 against Muse only. It is not a receipt: it does not cover the Dots pairing, end turn, a real clarification or restart and recovery, and it names no exact serving release. The route stays unqualified until the packet wave records live receipts.",
     "Unqualified. No live receipt exists for this route; fixture runs prove the receipt writer, not the route."
   ],
   "route": {

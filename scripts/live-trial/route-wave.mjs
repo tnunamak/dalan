@@ -18,7 +18,7 @@ import path from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {DatabaseSync} from 'node:sqlite';
 import {
-  PACKET, LIVE_STORE_METHOD, loadRouteRecords, receiptProblems, qualificationDecision, repoRoot,
+  PACKET, LIVE_STORE_METHOD, RESERVED_ROUTES, loadRouteRecords, receiptProblems, qualificationDecision, repoRoot,
 } from '../../qualification/route-records.mjs';
 
 const FIXTURES = ['scripts/t3-wake-fence-e2e.mjs', 'scripts/durability-e2e.mjs'];
@@ -31,9 +31,9 @@ const STEPS = {
 };
 const today = () => new Date().toISOString().slice(0, 10);
 
-/** Every requester paired with every worker. */
+/** Every requester paired with every worker, except a requester that may not be run (v3 Amendment 10). */
 export function pairings(records) {
-  const by = role => records.filter(r => r.route.role === role).map(r => r.route.route_id);
+  const by = role => records.filter(r => r.route.role === role && !RESERVED_ROUTES[r.route.route_id]).map(r => r.route.route_id);
   return by('requester').flatMap(requester => by('worker').map(worker => ({requester, worker})));
 }
 

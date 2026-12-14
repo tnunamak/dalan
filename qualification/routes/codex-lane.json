@@ -114,6 +114,7 @@
     "run_refs": []
   },
   "limits": [
+    "Unqualified: no Codex caller run is allowed while Codex is reserved for other work (v3 Amendment 10). The Codex caller proof (v3:337) stays open until the owner allows one small Codex run.",
     "Unqualified. No live receipt exists for this route; fixture runs prove the receipt writer, not the route."
   ],
   "route": {

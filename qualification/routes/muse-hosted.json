@@ -143,8 +143,7 @@
       "restart_recovery"
     ],
     "pairing": [
-      "claude-code-terminal",
-      "codex-lane"
+      "claude-code-terminal"
     ],
     "worker_name": "muse",
     "serving_release_id": null,
