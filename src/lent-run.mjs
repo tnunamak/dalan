@@ -4,6 +4,7 @@
 // itself (RuntimeMaxSec is enforced by the manager). Recovery never relaunches.
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
@@ -23,12 +24,24 @@ const canonical = value => {
 // Maps an environment's isolation choice to systemd-run properties. The defaults add nothing, so existing setups launch
 // exactly as before. ProtectHome=tmpfs hides the owner's home directories behind an empty tmpfs; the run's own directory
 // (which usually lives under that home) is bound back in so its sources, log and out/ stay reachable and writable.
-export function isolationProperties(isolation, runDir) {
+// Programs the run needs (the node that starts the wrapper, Dalan's own code, and the environment's PATH entries) often
+// live under the home too (nvm, mise, a user npm prefix), so they are bound back read-only; "-" skips a missing path.
+export function isolationProperties(isolation, runDir, readOnly = []) {
   const { home, network } = { ...DEFAULT_ISOLATION, ...(isolation ?? {}) };
   const properties = [];
-  if (home === 'hidden') properties.push('ProtectHome=tmpfs', `BindPaths=${runDir}`);
+  if (home === 'hidden') {
+    properties.push('ProtectHome=tmpfs', `BindPaths=${runDir}`);
+    for (const dir of [...new Set(readOnly.filter(d => typeof d === 'string' && path.isAbsolute(d) && !/\s/.test(d)))]) properties.push(`BindReadOnlyPaths=-${dir}`);
+  }
   if (network === 'off') properties.push('PrivateNetwork=yes');
   return properties;
+}
+// The directories a hidden-home run must still read: the node install (bin's parent), Dalan's package root and each PATH entry.
+export function programDirs(nodePath, wrapper, pathValue = '') {
+  const real = file => { try { return fs.realpathSync(file); } catch { return file; } };
+  const node = path.dirname(path.dirname(real(nodePath)));
+  const pkg = path.dirname(path.dirname(real(wrapper)));
+  return [node, pkg, ...String(pathValue ?? '').split(':').filter(Boolean)];
 }
 export const runId = ({ requestId, tool, schemaHash, key }) => sha256(canonical([requestId, tool, schemaHash, key])).slice(0, 16);
 const iso = ms => new Date(ms).toISOString();
@@ -194,7 +207,12 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     // What was actually measured (repository, commit, tree, patch digest) goes into the record the manifest copies.
     db.prepare('UPDATE lent_runs SET sources=? WHERE id=?').run(JSON.stringify(Object.fromEntries(Object.entries(JSON.parse(row(id).sources)).map(([name, frozen]) => [name, { ...frozen, measured: measured[name] ?? null }]))), id);
     const argv = plan.argv.map(item => typeof item === 'string' ? item : item.checkout ? path.join(dir, 'src', item.checkout) : item.out ? path.join(dir, 'out') : '');
-    fs.writeFileSync(path.join(dir, 'launch.json'), JSON.stringify({ argv, cwd: path.join(dir, 'src') }), { mode: 0o600 });
+    // The wrapper refuses to run the command if the requested isolation did not take effect inside the unit (fail closed):
+    // a user service manager without user-namespace rights logs "proceeding without" and runs the unit unconfined.
+    const isolation = { ...DEFAULT_ISOLATION, ...(env.isolation ?? {}) };
+    const expect = isolation.home === 'hidden' || isolation.network === 'off'
+      ? { isolation, home: os.homedir(), home_dev: fs.statSync(os.homedir()).dev } : undefined;
+    fs.writeFileSync(path.join(dir, 'launch.json'), JSON.stringify({ argv, cwd: path.join(dir, 'src'), ...(expect ? { expect } : {}) }), { mode: 0o600 });
     fs.closeSync(fs.openSync(path.join(dir, 'out.log'), 'a', 0o600));
     const unit = systemd.unitName(id);
     // Intent first, guarded: only a run that is still preparing and not cancelled may take the launch.
@@ -203,7 +221,7 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     const limits = env.limits;
     const properties = ['Type=exec', `RuntimeMaxSec=${Math.ceil(r.wall_ms / 1000)}`, `MemoryMax=${limits.memory_bytes}`, `TasksMax=${limits.tasks}`, `CPUWeight=${limits.cpu_weight}`,
       `Nice=${limits.nice}`, 'KillMode=control-group', 'TimeoutStopSec=10s', 'UMask=0077', 'OOMPolicy=continue',
-      ...isolationProperties(env.isolation, dir)];
+      ...isolationProperties(env.isolation, dir, programDirs(nodePath, wrapper, env.env?.PATH))];
     try {
       await systemd.launch({ unit, properties, env: { ...env.env, DALAN_RUN_OUT: path.join(dir, 'out'), DALAN_RUN_ID: id }, cwd: path.join(dir, 'src'), argv: [nodePath, wrapper, path.join(dir, 'launch.json')] });
     } catch (error) {
