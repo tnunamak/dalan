@@ -56,6 +56,7 @@ export function createStewardOps(deps, { policy, grantFile = defaultPath(deps.ho
   };
 }
 
+const parseDetail = text => { try { return JSON.parse(text) ?? {}; } catch { return {}; } };
 const describe = pass => pass.actions.map(item => `${item.object}  ${item.action}  ${item.result}`);
 
 function checkPolicyAgainstHome(policy, deps) {
@@ -82,9 +83,10 @@ export async function stewardCommand(args, deps, seams = {}) {
   if (problems.length) throw Object.assign(new Error(`steward policy: ${problems[0]}`), { fix: problems.slice(1) });
   const ops = seams.ops ?? createStewardOps(deps, { policy });
   if (sub === 'adopt') return adopt(rest[0], { policy, ops, dir, json });
+  // A preview takes no lock and opens the record read-only: it can write nothing, not even by mistake.
   const preview = sub === 'check' || dryRun;
   const unlock = preview ? () => {} : acquirePassLock(dir);
-  const record = openRecord(dir, { dryRun: preview });
+  const record = openRecord(dir, { dryRun: preview, readOnly: preview });
   const started = new Date();
   try {
     const pass = await runStewardPass({ policy, record, ops, dryRun: preview });
@@ -125,18 +127,21 @@ async function adopt(target, { policy, ops, dir, json }) {
 
 function status(dir, policy, json) {
   const last = readLastPass(dir);
-  const db = fs.existsSync(path.join(dir, 'steward.sqlite')) ? openRecord(dir, { dryRun: true }) : null;
+  const db = fs.existsSync(path.join(dir, 'steward.sqlite')) ? openRecord(dir, { readOnly: true }) : null;
   try {
     const rows = db?.all() ?? [];
     const pulls = rows.filter(row => row.action === 'pr_state' && !['merged', 'closed'].includes(row.detail)).map(row => ({ pull_request: row.object, state: row.detail, since: row.updated_at }));
     const record = db?.stateCounts() ?? {};
-    const summary = { policy: policy ? { sha256: policy.policy_sha256, repos: Object.keys(policy.repos) } : null, last_pass: last, record, pull_requests: pulls };
+    // Jobs the bridge could not give a state for, and the reason, so they are not lost in the record.
+    const unreadable = rows.filter(row => row.action === 'ineligible' && /^owner_state_error/.test(parseDetail(row.detail).reason ?? '')).map(row => ({ job: row.object, reason: parseDetail(row.detail).reason, since: row.updated_at }));
+    const summary = { policy: policy ? { sha256: policy.policy_sha256, repos: Object.keys(policy.repos) } : null, last_pass: last, record, pull_requests: pulls, owner_state_errors: unreadable };
     if (json) return { result: summary, plain: false, exitCode: 0 };
     const lines = [policy ? `policy: ${Object.keys(policy.repos).join(', ')}` : 'policy: none (no steward.json)',
       last ? `last pass: ${last.finished_at} ${last.ok ? 'ok' : 'with errors'}; ${Object.entries(last.counts).map(([key, value]) => `${key.replaceAll('_', ' ')} ${value}`).join(', ')}` : 'last pass: none yet',
       ...(last?.errors ?? []).map(error => `  error ${error.object}: ${error.message}`),
       `record: ${Object.entries(record).map(([key, value]) => `${key} ${value}`).join(', ') || 'empty'}`,
-      ...pulls.map(pr => `${pr.pull_request}  ${pr.state.replaceAll('_', ' ')}`)];
+      ...pulls.map(pr => `${pr.pull_request}  ${pr.state.replaceAll('_', ' ')}`),
+      ...unreadable.map(item => `${item.job}  ${item.reason}`)];
     return { result: lines.join('\n'), plain: true, exitCode: 0 };
   } finally { db?.close(); }
 }

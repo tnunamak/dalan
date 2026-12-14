@@ -12,15 +12,34 @@ const MAX_PUBLISH_ERROR_ATTEMPTS = 5;
 const NO_EVIDENCE = 'no_failure_evidence';
 const MAX_NO_EVIDENCE_PASSES = 3;
 const SUBMIT_LEAD_MS = 48 * HOUR_MS;
+const MAX_APPLY_ERROR_ATTEMPTS = 5;
+// Refusals that change when the owner or the world changes, so they are tried again: never final, never a failed attempt.
+const WAITING_CODES = new Set(['base_not_on_pr_base', 'base_commit_unavailable']);
+// An apply that cannot work however often it is tried.
+const APPLY_REFUSALS = new Set(['patch_does_not_apply', 'patch_empty', 'merge_drops_changes']);
+// Request IDs stay within the bridge's limit (`/^[-\w]{8,128}$/`).
+const MAX_REQUEST_ID = 128;
 
 const parse = text => { try { return JSON.parse(text) ?? {}; } catch { return {}; } };
 const first = text => String(text ?? '').split('\n')[0].slice(0, 300);
 const pullNumber = url => Number(/\/pull\/(\d+)$/.exec(String(url))?.[1]) || null;
 const head7 = sha => String(sha).slice(0, 7);
+const head12 = sha => String(sha).slice(0, 12);
+
+// One check of one workflow: the name of a job alone is not unique across workflows.
+export const checkKey = (workflow, name) => `${workflow ?? ''}\t${name ?? ''}`;
+
+// steward-<kind>-<owner>-<repo>-<pr>-<head12>: unique per repository, so two repositories never share a job ID. The repository part
+// is clipped, never the tail, so the whole ID fits the limit.
+export function requestIdFor(kind, repo, pr, head) {
+  const prefix = `steward-${kind}-`, tail = `-${pr}-${head12(head)}`;
+  const slug = String(repo).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, MAX_REQUEST_ID - prefix.length - tail.length).replace(/-+$/, '');
+  return `${prefix}${slug}${tail}`;
+}
 
 // Publication cannot be proved to have failed for good when the branch already exists: materialize never replaces it.
 const branchExists = error => !!error?.remote_effect?.branch_state || error?.publicationCode === 'draft_unconfirmed';
-const terminalError = error => error?.local_code === 'base_not_on_pr_base' || error?.publicationCode === 'content_unqualified' ||
+const terminalError = error => error?.publicationCode === 'content_unqualified' ||
   /sealed patch could not be prepared/.test(error?.message ?? '');
 
 export function fixBrief({ repo, pull, failures }) {
@@ -46,6 +65,8 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     return parse(row.detail).fingerprint !== fingerprint || now().getTime() - Date.parse(row.updated_at) >= HOUR_MS;
   };
   const settleRetry = (key, reason, extra = {}) => record.settle(key, 'retry', JSON.stringify({ reason, fingerprint, ...extra }));
+  // A refusal that waits for the grant or the policy to change. It is no failed attempt, so it starts the count again.
+  const waitRetry = (key, reason, extra = {}) => { settleRetry(key, reason, extra); record.resetAttempts(key); };
   const pullsByRepo = new Map(), baseFailuresByRepo = new Map();
   const pullsOf = async repo => { if (!pullsByRepo.has(repo)) pullsByRepo.set(repo, await ops.listPulls(repo)); return pullsByRepo.get(repo); };
   const baseFailures = async (repo, branch) => {
@@ -53,8 +74,12 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     if (!baseFailuresByRepo.has(key)) baseFailuresByRepo.set(key, await ops.baseFailures(repo, branch));
     return baseFailuresByRepo.get(key);
   };
-  // An `excluded` note stays good while a repository still lists that pattern, so an excluded job is not fetched every pass.
-  const entryExcludes = (pattern, id) => Object.values(policy.repos).some(entry => entry.exclude.includes(pattern) && excludeMatcher([pattern])(id));
+  // An `excluded` note stays good while the job's own repository still lists that pattern, so an excluded job is not fetched every
+  // pass. A pattern listed for another repository says nothing about this job.
+  const stillExcluded = (row, id) => {
+    const { pattern, repo } = parse(row.detail), entry = repo ? repoPolicy(policy, repo) : null;
+    return !!entry && entry.exclude.includes(pattern) && excludeMatcher([pattern])(id);
+  };
   const owned = async id => (await ops.owns(id)) || record.get(`publish:${id}`)?.state === 'done';
 
   // ---- 1. Publish finished patches ----
@@ -68,7 +93,16 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
       if (STEWARD_JOB.test(item.id)) { ineligible(item.id, 'steward_job'); continue; }
       candidates.push(item);
     }
-    for (const job of await ops.statuses(candidates, { onUnreadable: (id, error) => errors.push({ object: id, message: `its state could not be read: ${first(error?.message)}` }) })) {
+    const options = {
+      onUnreadable: (id, error) => errors.push({ object: id, message: `its state could not be read: ${first(error?.message)}` }),
+      // The bridge answered for this one receipt with an error. It is written down under this policy, so the job is not asked about
+      // every pass, and it is reported once, the first time.
+      onItemError: (id, message) => {
+        if (!record.get(`ineligible:${id}`)) errors.push({ object: id, message: `its owner state could not be read: ${first(message)}` });
+        ineligible(id, `owner_state_error: ${first(message)}`, { policyBound: true });
+      },
+    };
+    for (const job of await ops.statuses(candidates, options)) {
       if (job.status === 'cancelled') { ineligible(job.id, 'cancelled'); continue; }
       if (job.status !== 'finished') continue;
       await guard(job.id, () => publishOne(job.id));
@@ -86,7 +120,7 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     if (row && (row.state === 'done' || row.state === 'terminal')) return;
     if (!retryDue(row)) { act(id, 'publish', key, 'waiting_to_retry', 'waiting'); return; }
     const excluded = record.get(`excluded:${id}`);
-    if (excluded && entryExcludes(excluded.detail, id)) return;
+    if (excluded && stillExcluded(excluded, id)) return;
     const got = await ops.getJob(id);
     const input = got?.assignment?.inputs?.[0], art = got?.report?.workspace_evidence?.patch_artifact;
     const entry = input?.github_repo ? repoPolicy(policy, input.github_repo) : null;
@@ -96,19 +130,26 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     if (got.cancellation_requested === true) { ineligible(id, 'cancelled'); return; }
     if (got.assignment?.execution_scope !== 'implementation') { ineligible(id, 'not_implementation'); return; }
     if (!art?.artifact_id) { ineligible(id, 'no_patch'); return; }
-    if (!(Date.parse(got.report?.created_at) >= Date.parse(policy.publish_since))) { ineligible(id, 'finished_before_publish_since'); return; }
+    if (!(Date.parse(got.report?.created_at) >= Date.parse(policy.publish_since))) { ineligible(id, 'finished_before_publish_since', { policyBound: true }); return; }
     const pattern = entry.exclude.find(item => excludeMatcher([item])(id));
     if (pattern) {
-      write(() => record.note(`excluded:${id}`, id, 'excluded', pattern));
+      write(() => record.note(`excluded:${id}`, id, 'excluded', JSON.stringify({ pattern, repo: entry.name })));
       act(id, 'publish', key, 'excluded');
       return;
     }
     if (dryRun) { act(id, 'publish', key, 'would_publish'); return; }
     write(() => record.forget(`excluded:${id}`));
     const intent = record.begin({ key, object: id, action: 'publish', input: art.sha256 ?? art.artifact_id });
+    // A row still in `intent` was begun by a pass that died. A loop of such deaths ends at the same cap as a loop of errors.
+    if (intent.attempts > MAX_PUBLISH_ERROR_ATTEMPTS) {
+      record.settle(key, 'terminal', JSON.stringify({ reason: 'gave_up', message: 'the pass was interrupted every time' }));
+      throw new Error(`publish gave up after ${intent.attempts - 1} interrupted attempts`);
+    }
     let result;
     try { result = await ops.materialize({ id, clone: entry.clone, prBase: entry.pr_base ?? null }); }
     catch (error) {
+      // The base commit is not on the pull request base yet, or could not be fetched: the branch or the network can change that.
+      if (WAITING_CODES.has(error?.local_code)) { waitRetry(key, error.local_code, { message: first(error.message) }); act(id, 'publish', key, `waiting: ${first(error.message)}`, 'waiting'); return; }
       if (branchExists(error)) { record.settle(key, 'terminal', JSON.stringify({ reason: 'branch_pushed_draft_unconfirmed', message: first(error.message) })); act(id, 'publish', key, 'branch_pushed_draft_unconfirmed', 'needs_owner'); return; }
       if (terminalError(error)) { record.settle(key, 'terminal', JSON.stringify({ reason: error.local_code ?? error.publicationCode ?? 'refused', message: first(error.message) })); act(id, 'publish', key, `refused: ${first(error.message)}`); return; }
       if (intent.attempts >= MAX_PUBLISH_ERROR_ATTEMPTS) { record.settle(key, 'terminal', JSON.stringify({ reason: 'gave_up', message: first(error.message) })); throw new Error(`publish gave up after ${intent.attempts} attempts: ${first(error.message)}`); }
@@ -124,7 +165,7 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     }
     const reason = result?.decision?.reason ?? result?.reason ?? 'not_published';
     if (TERMINAL_REASONS.has(reason)) { record.settle(key, 'terminal', JSON.stringify({ reason })); act(id, 'publish', key, `refused: ${reason}`); return; }
-    settleRetry(key, reason);
+    waitRetry(key, reason);
     act(id, 'publish', key, `waiting: ${reason}`, 'waiting');
   }
 
@@ -149,38 +190,89 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
       return;
     }
     if (record.get(`human_owned:${obj}`)) { state('human_owned'); return; }
-    const currentHead = head7(pull.headSha);
+    const currentHead = head12(pull.headSha);
     for (const row of record.byAction('fix_job', obj)) {
       if ((row.state === 'intent' || row.state === 'retry') && !row.key.endsWith(`:${currentHead}`)) write(() => record.settle(row.key, 'terminal', 'superseded: the branch moved'));
     }
-    // 2. Apply a finished fix, or note that one is still running.
-    let running = false;
+    // 2. Apply a finished fix, or note that one is still running. A job for this head that ends without a usable patch, or whose
+    //    patch cannot be applied, hands the pull request to the owner and is not sent again for this head.
+    let running = false, held = false, stopped = null;
+    const stop = (applyKey, fixId, reason, message) => {
+      write(() => {
+        if (!record.get(applyKey)) record.begin({ key: applyKey, object: obj, action: 'apply_fix', input: fixId });
+        record.settle(applyKey, 'terminal', JSON.stringify({ reason, message }));
+      });
+      act(obj, 'needs_owner', applyKey, message, 'needs_owner');
+      stopped = stopped ?? message;
+    };
     for (const job of record.byAction('fix_job', obj).filter(row => row.state === 'done')) {
       const fixId = parse(job.detail).request_id ?? fixIdOf(job.key, obj);
-      const applyKey = `apply:${fixId}`, applied = record.get(applyKey);
-      if (applied && (applied.state === 'done' || applied.state === 'terminal')) continue;
+      const applyKey = `apply:${fixId}`, applied = record.get(applyKey), forThisHead = job.key.endsWith(`:${currentHead}`);
+      if (applied?.state === 'done') continue;
+      if (applied?.state === 'terminal') {
+        // A stop for this head stays a stop; anything else is finished business.
+        const detail = parse(applied.detail);
+        if (forThisHead && detail.reason && detail.reason !== 'superseded') stopped = stopped ?? detail.message;
+        continue;
+      }
+      if (applied?.state === 'retry' && !retryDue(applied)) { act(obj, 'apply_fix', applyKey, 'waiting_to_retry', 'waiting'); running = held = true; continue; }
       const got = await ops.getJob(fixId);
+      const settleOld = reason => write(() => { if (!record.get(applyKey)) record.begin({ key: applyKey, object: obj, action: 'apply_fix', input: fixId }); record.settle(applyKey, 'terminal', JSON.stringify({ reason })); });
       if (got.status !== 'finished') {
-        if (got.status === 'cancelled' || got.status === 'failed') { write(() => { record.begin({ key: applyKey, object: obj, action: 'apply_fix', input: fixId }); record.settle(applyKey, 'terminal', `fix job ${got.status}`); }); act(obj, 'fix_failed', applyKey, `fix job ${got.status}`); continue; }
+        if (got.status === 'cancelled' || got.status === 'failed') {
+          if (forThisHead) stop(applyKey, fixId, 'no_patch', `fix job ${fixId} returned no patch`); else settleOld('superseded');
+          continue;
+        }
         running = true; continue;
       }
       const art = got.report?.workspace_evidence?.patch_artifact, baseSha = got.assignment?.inputs?.[0]?.base_sha;
+      if (got.report?.outcome !== 'completed' || !art?.artifact_id) {
+        if (forThisHead) stop(applyKey, fixId, 'no_patch', `fix job ${fixId} returned no patch`); else settleOld('superseded');
+        continue;
+      }
       // A fix is made against the branch head. A merge job is made against the tip of the base branch and is committed as a
       // merge of the branch head with that tip, so it is stale only when the branch head moved; the base moving again is fine.
       const isMerge = job.key.startsWith('merge:'), madeAgainst = isMerge ? parse(job.detail).expected_head : baseSha;
-      if (got.report?.outcome !== 'completed' || !art?.artifact_id) { write(() => { record.begin({ key: applyKey, object: obj, action: 'apply_fix', input: fixId }); record.settle(applyKey, 'terminal', 'fix job finished without a patch'); }); act(obj, 'fix_failed', applyKey, 'fix job finished without a patch'); continue; }
-      if (madeAgainst !== pull.headSha) { write(() => { record.begin({ key: applyKey, object: obj, action: 'apply_fix', input: fixId }); record.settle(applyKey, 'terminal', 'fix_stale'); }); act(obj, 'fix_stale', applyKey, `${isMerge ? 'merge' : 'fix'} was made for ${head7(madeAgainst)}, the branch is at ${currentHead}`); continue; }
+      if (madeAgainst !== pull.headSha) {
+        if (forThisHead) stop(applyKey, fixId, 'wrong_base', `fix job ${fixId} was made for ${head7(madeAgainst)}, not for the branch head ${head7(pull.headSha)}`);
+        else { write(() => { if (!record.get(applyKey)) record.begin({ key: applyKey, object: obj, action: 'apply_fix', input: fixId }); record.settle(applyKey, 'terminal', 'fix_stale'); }); act(obj, 'fix_stale', applyKey, `${isMerge ? 'merge' : 'fix'} was made for ${head7(madeAgainst)}, the branch is at ${currentHead}`); }
+        continue;
+      }
       if (dryRun) { act(obj, 'apply_fix', applyKey, 'would_apply'); running = true; continue; }
       const authority = ops.authorizeFix(got, repo);
-      if (!authority.push) { settleRetry(applyKey, authority.reason); act(obj, 'apply_fix', applyKey, `waiting: ${authority.reason}`, 'waiting'); running = true; continue; }
-      record.begin({ key: applyKey, object: obj, action: 'apply_fix', input: art.sha256 ?? fixId });
+      if (!authority.push) {
+        // Written down, so it shows in `dalan steward status` and is tried again when the grant changes or after an hour.
+        if (!applied) record.begin({ key: applyKey, object: obj, action: 'apply_fix', input: fixId });
+        waitRetry(applyKey, authority.reason);
+        act(obj, 'apply_fix', applyKey, `waiting: ${authority.reason}`, 'waiting');
+        running = held = true; continue;
+      }
+      const intent = record.begin({ key: applyKey, object: obj, action: 'apply_fix', input: art.sha256 ?? fixId });
+      if (intent.attempts > MAX_APPLY_ERROR_ATTEMPTS) {
+        stop(applyKey, fixId, 'gave_up', `fix job ${fixId} could not be applied: the pass was interrupted ${intent.attempts - 1} times`);
+        continue;
+      }
       let outcome;
       try {
         outcome = await ops.applyFix({ clone: entry.clone, repo, branch: pull.head, expectedSha: pull.headSha, got, art,
           message: isMerge ? `Merge ${pull.base} into ${pull.head} (${fixId})` : `Fix CI on ${pull.head} (${fixId})`,
           ...(isMerge ? { treeBase: baseSha, parents: [pull.headSha, baseSha] } : {}),
           beforePush: sha => record.addPushed(repo, pull.number, sha) });
-      } catch (error) { settleRetry(applyKey, 'error', { message: first(error.message) }); throw error; }
+      } catch (error) {
+        // One bad fix never stops the rest of this pull request. A refusal that cannot change ends here; anything else is tried
+        // again, up to a cap.
+        const message = first(error?.message ?? error);
+        if (APPLY_REFUSALS.has(error?.local_code)) stop(applyKey, fixId, 'apply_refused', error.local_code === 'merge_drops_changes' ? message : `fix job ${fixId} cannot be applied: ${message}`);
+        else if (intent.attempts >= MAX_APPLY_ERROR_ATTEMPTS) {
+          stop(applyKey, fixId, 'gave_up', `fix job ${fixId} could not be applied after ${intent.attempts} attempts: ${message}`);
+          errors.push({ object: obj, message: `applying ${fixId} gave up after ${intent.attempts} attempts: ${message}` });
+        } else {
+          settleRetry(applyKey, 'error', { message });
+          errors.push({ object: obj, message: `applying ${fixId}: ${message}` });
+          running = true;
+        }
+        continue;
+      }
       if (outcome.stale) { record.settle(applyKey, 'terminal', 'fix_stale'); act(obj, 'fix_stale', applyKey, 'the branch moved before the push'); state('waiting'); return; }
       record.addPushed(repo, pull.number, outcome.sha);
       record.settle(applyKey, 'done', JSON.stringify({ sha: outcome.sha }));
@@ -188,27 +280,26 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
       state('waiting_checks');
       return;
     }
-    if (running) { state('fix_running'); act(obj, 'wait', `pr:${obj}`, 'a fix job is running', 'waiting'); return; }
-    // 3. Checks still running.
-    if (pull.checks.some(check => check.state === 'pending')) { state('waiting_checks'); act(obj, 'wait', `pr:${obj}`, 'checks are running', 'waiting'); return; }
-    // 4. Failed checks.
-    const failed = pull.checks.filter(check => check.state === 'failed');
-    if (failed.length) {
-      const onBase = await baseFailures(repo, entry.pr_base ?? null);
-      const own = failed.filter(check => !onBase.has(check.name));
-      if (own.length) { await submit('fix', { repo, entry, pull, obj, state, failed: own }); return; }
-      state('blocked_by_default_branch');
-      act(obj, 'blocked_by_default_branch', `pr:${obj}`, `${failed.map(check => check.name).join(', ')} also fail on the base branch`, 'waiting');
-    }
-    // 5. Conflicts with the base branch.
+    if (stopped) { state('needs_owner'); return; }
+    if (running) { state('fix_running'); if (!held) act(obj, 'wait', `pr:${obj}`, 'a fix job is running', 'waiting'); return; }
+    // 3. A conflict with the base branch comes first: checks on a conflicting head do not test what will be merged.
     if (pull.mergeable === 'conflicting') { await submit('merge', { repo, entry, pull, obj, state }); return; }
-    if (!failed.length) state('passing');
+    // 4. Checks still running.
+    if (pull.checks.some(check => check.state === 'pending')) { state('waiting_checks'); act(obj, 'wait', `pr:${obj}`, 'checks are running', 'waiting'); return; }
+    // 5. Failed checks. A cancelled check was replaced by a newer run, so it is not a failure.
+    const failed = pull.checks.filter(check => check.state === 'failed');
+    if (!failed.length) { state('passing'); return; }
+    const onBase = await baseFailures(repo, entry.pr_base ?? null);
+    const own = failed.filter(check => !onBase.has(checkKey(check.workflow, check.name)));
+    if (own.length) { await submit('fix', { repo, entry, pull, obj, state, failed: own }); return; }
+    state('blocked_by_default_branch');
+    act(obj, 'blocked_by_default_branch', `pr:${obj}`, `${failed.map(check => check.name).join(', ')} also fail on the base branch`, 'waiting');
   }
 
-  // A fix job's request ID is recoverable from its key: fix:<repo>#<pr>:<head7> -> steward-fix-<pr>-<head7>.
+  // A job's request ID is recoverable from its key: fix:<repo>#<pr>:<head12> -> steward-fix-<repo>-<pr>-<head12>.
   function fixIdOf(key, obj) {
-    const [kind, , sha] = key.split(':');
-    return `steward-${kind}-${obj.split('#')[1]}-${sha}`;
+    const [kind, , head] = key.split(':'), [repo, pr] = obj.split('#');
+    return requestIdFor(kind, repo, Number(pr), head);
   }
 
   function noEvidence(key, obj, state) {
@@ -225,7 +316,7 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
   }
 
   async function submit(kind, { repo, entry, pull, obj, state, failed }) {
-    const sha = head7(pull.headSha), key = `${kind}:${obj}:${sha}`, requestId = `steward-${kind}-${pull.number}-${sha}`;
+    const key = `${kind}:${obj}:${head12(pull.headSha)}`, requestId = requestIdFor(kind, repo, pull.number, pull.headSha);
     let row = record.get(key);
     if (row?.state === 'done') { state('fix_running'); return; }
     if (row?.state === 'terminal') { state(parse(row.detail).reason === NO_EVIDENCE ? 'needs_owner' : 'waiting'); return; }

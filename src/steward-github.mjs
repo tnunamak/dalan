@@ -3,6 +3,7 @@
 import { spawnSync } from 'node:child_process';
 import { ghEnv } from './gh-env.mjs';
 import { redactSinkText } from './redaction.mjs';
+import { checkKey } from './steward.mjs';
 
 export const MAX_EXCERPT_LINES_PER_CHECK = 25;
 export const MAX_EXCERPT_CHARS = 7000;
@@ -14,18 +15,19 @@ function gh(args, { timeout = 60000, env = ghEnv() } = {}) {
 }
 const json = (args, options) => JSON.parse(gh(args, options) || 'null');
 
-const failedConclusions = new Set(['FAILURE', 'TIMED_OUT', 'CANCELLED', 'STARTUP_FAILURE', 'ACTION_REQUIRED', 'ERROR']);
+// A cancelled run is not a failure: a newer run took its place, or someone stopped it.
+const failedConclusions = new Set(['FAILURE', 'TIMED_OUT', 'STARTUP_FAILURE', 'ACTION_REQUIRED', 'ERROR']);
 const okConclusions = new Set(['SUCCESS', 'NEUTRAL', 'SKIPPED']);
 
-// A check run or a commit status, as {name, state: passed|failed|pending, detailsUrl, jobId}.
+// A check run or a commit status, as {name, workflow, state: passed|failed|pending|cancelled, detailsUrl, jobId}.
 export function normalizeCheck(item) {
   if (item?.__typename === 'StatusContext' || item?.context) {
     const state = String(item.state ?? '').toUpperCase();
-    return { name: item.context, state: state === 'SUCCESS' ? 'passed' : ['FAILURE', 'ERROR'].includes(state) ? 'failed' : 'pending', detailsUrl: item.targetUrl ?? null, jobId: jobIdFromUrl(item.targetUrl) };
+    return { name: item.context, workflow: null, state: state === 'SUCCESS' ? 'passed' : ['FAILURE', 'ERROR'].includes(state) ? 'failed' : 'pending', detailsUrl: item.targetUrl ?? null, jobId: jobIdFromUrl(item.targetUrl) };
   }
   const status = String(item?.status ?? '').toUpperCase(), conclusion = String(item?.conclusion ?? '').toUpperCase();
-  const state = status !== 'COMPLETED' ? 'pending' : okConclusions.has(conclusion) ? 'passed' : failedConclusions.has(conclusion) ? 'failed' : 'pending';
-  return { name: item?.name ?? '', state, detailsUrl: item?.detailsUrl ?? null, jobId: jobIdFromUrl(item?.detailsUrl) };
+  const state = status !== 'COMPLETED' ? 'pending' : okConclusions.has(conclusion) ? 'passed' : failedConclusions.has(conclusion) ? 'failed' : conclusion === 'CANCELLED' ? 'cancelled' : 'pending';
+  return { name: item?.name ?? '', workflow: item?.workflowName || null, state, detailsUrl: item?.detailsUrl ?? null, jobId: jobIdFromUrl(item?.detailsUrl) };
 }
 const jobIdFromUrl = url => /\/job\/(\d+)/.exec(String(url ?? ''))?.[1] ?? null;
 
@@ -35,7 +37,8 @@ export function normalizePull(raw) {
     checks: (raw.statusCheckRollup ?? []).map(normalizeCheck).filter(check => check.name) };
 }
 
-const PULL_FIELDS = 'number,headRefName,headRefOid,baseRefName,mergeable,state,mergedAt,url,statusCheckRollup';
+const LIST_FIELDS = 'number,headRefName,headRefOid,baseRefName,state,mergedAt,url';
+const PULL_FIELDS = `${LIST_FIELDS},mergeable,statusCheckRollup`;
 
 // One pull request by number, whoever opened it, or null when there is none.
 export function pullByNumber(repo, number) {
@@ -43,36 +46,51 @@ export function pullByNumber(repo, number) {
   catch (error) { if (/Could not resolve|no pull requests found|not found/i.test(error.message)) return null; throw error; }
 }
 
-// Open and recently changed pull requests whose branch Dalan names.
+// Every open pull request whose branch Dalan names, however many are open, and the recently closed or merged ones (for decisions,
+// which need no checks). `gh` counts a merged pull request apart from a closed one.
 export function listDalanPulls(repo) {
-  const rows = json(['pr', 'list', '--repo', repo, '--state', 'all', '--limit', '200', '--json', PULL_FIELDS]);
-  return rows.filter(row => /^dalan\/[-\w]{8,128}$/.test(row.headRefName)).map(normalizePull);
+  const ask = (state, limit, fields) => json(['pr', 'list', '--repo', repo, '--state', state, '--limit', String(limit), '--json', fields], { timeout: 180000 }) ?? [];
+  const byNumber = new Map();
+  for (const row of [...ask('open', 1000, PULL_FIELDS), ...ask('closed', 200, LIST_FIELDS), ...ask('merged', 200, LIST_FIELDS)]) {
+    if (/^dalan\/[-\w]{8,128}$/.test(row.headRefName) && !byNumber.has(row.number)) byNumber.set(row.number, normalizePull(row));
+  }
+  return [...byNumber.values()];
 }
 
 export const defaultBranch = repo => gh(['repo', 'view', repo, '--json', 'defaultBranchRef', '--jq', '.defaultBranchRef.name']).trim();
 
-// Names of the checks that failed in the latest completed run of each workflow on the base branch.
+// The checks that failed in the latest completed run of each workflow on the base branch, as checkKey(workflow, job name). A job
+// name alone is not enough: two workflows can each have a job called `test`.
 export function baseBranchFailures(repo, branch) {
   const base = branch ?? defaultBranch(repo);
   const runs = json(['run', 'list', '--repo', repo, '--branch', base, '--status', 'completed', '--limit', '60', '--json', 'databaseId,workflowName,conclusion,createdAt']);
   const latest = new Map();
   for (const run of [...runs].sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))) if (!latest.has(run.workflowName)) latest.set(run.workflowName, run);
-  const names = new Set();
+  const keys = new Set();
   for (const run of latest.values()) {
     if (!failedConclusions.has(String(run.conclusion).toUpperCase())) continue;
     const view = json(['run', 'view', String(run.databaseId), '--repo', repo, '--json', 'jobs']);
-    for (const job of view?.jobs ?? []) if (failedConclusions.has(String(job.conclusion).toUpperCase())) names.add(job.name);
+    for (const job of view?.jobs ?? []) if (failedConclusions.has(String(job.conclusion).toUpperCase())) keys.add(checkKey(run.workflowName, job.name));
   }
-  return names;
+  return keys;
 }
 
-const absolutePath = /(?<![\w./~-])((?:\/[\w.@+=-]+){2,})/g;
-// A log names files by where the runner kept them. The worker needs the repository path, not the runner's directory layout.
+const absolutePath = /(?<![\w./~:@-])((?:\/[\w.@+=-]+){2,})/g;
+// A log names files by where the runner kept them. The worker needs the repository path, not the runner's directory layout: a path
+// inside the checkout becomes repository-relative, and any other absolute path keeps only its file name.
 export function stripAbsolutePaths(text) {
-  return text
+  return String(text)
     .replace(/\/(?:home\/runner\/work|__w|github\/workspace)\/[^/\s]+(?:\/[^/\s]+)?\//g, '')
-    .replace(/\/(?:home|Users)\/[^/\s]+\//g, '')
-    .replace(absolutePath, match => match.split('/').slice(-2).join('/'));
+    .replace(/\b[A-Za-z]:\\a\\[^\\\s]+\\[^\\\s]+\\/g, '')
+    .replace(/\b[A-Za-z]:\\(?:[^\\\s:*?"<>|]+\\)*([^\\\s:*?"<>|]+)/g, '$1')
+    .replace(absolutePath, match => match.split('/').pop());
+}
+
+// NAME=value and NAME: value where the name says it holds a secret.
+const secretPair = /\b([A-Za-z0-9_.-]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API[_-]?KEY|PRIVATE|CREDENTIAL)[A-Za-z0-9_.-]*)(\s*[=:]\s*)("[^"\n]*"|'[^'\n]*'|[^\s"',;]+)/gi;
+// Secrets, then runner paths. The one place any text from a log or from `gh` is cleaned for a worker.
+export function cleanLogText(text) {
+  return stripAbsolutePaths(redactSinkText(String(text).replace(secretPair, '$1$2[redacted]')));
 }
 
 const interesting = /\b(error|errors|fail|failed|failure|assert|assertion|expected|panic|exception|cannot|unable|not ok|✗|✖)\b/i;
@@ -80,7 +98,7 @@ const interesting = /\b(error|errors|fail|failed|failure|assert|assertion|expect
 export function failureExcerpt(log, limit = MAX_EXCERPT_LINES_PER_CHECK) {
   const lines = String(log).split(/\r?\n/).map(line => line.replace(/^\S+\t[^\t]*\t/, '').replace(/^\d{4}-\d\d-\d\dT[\d:.]+Z\s*/, '').trimEnd());
   const picked = lines.filter(line => line && interesting.test(line)).slice(0, limit);
-  return stripAbsolutePaths(redactSinkText(picked.join('\n')));
+  return cleanLogText(picked.join('\n'));
 }
 
 const STAND_IN = /^\((?:no log is available|the log could not be read|the log has no error lines)/;
@@ -90,7 +108,7 @@ export const isStandIn = excerpt => STAND_IN.test(String(excerpt).trim());
 export function checkLogExcerpt(repo, check) {
   if (!check.jobId) return '(no log is available for this check)';
   try { return failureExcerpt(gh(['run', 'view', '--repo', repo, '--job', check.jobId, '--log-failed'], { timeout: 120000 })) || '(the log has no error lines)'; }
-  catch (error) { return `(the log could not be read: ${error.message.slice(0, 120)})`; }
+  catch (error) { return `(the log could not be read: ${cleanLogText(error.message).slice(0, 120)})`; }
 }
 
 // Excerpts for every failed check, newest information first, within MAX_EXCERPT_CHARS in total.

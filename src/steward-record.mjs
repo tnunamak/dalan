@@ -26,34 +26,40 @@ export function acquirePassLock(dir) {
   return acquirePrivateLock(path.join(dir, 'pass.lock'), 'another steward pass is running');
 }
 
-// A preview (`dryRun`) of a home with no record yet reads an empty one in memory and creates no file.
-export function openRecord(dir, { now = () => new Date(), dryRun = false } = {}) {
+// A preview (`dryRun`) or a read (`readOnly`) of a home with no record yet reads an empty one in memory and creates no file. With a
+// record, `readOnly` opens the file read-only: nothing can be written, not even by mistake. A dry run has its own in-memory copy.
+export function openRecord(dir, { now = () => new Date(), dryRun = false, readOnly = false } = {}) {
   const file = path.join(dir, 'steward.sqlite');
-  const volatile = dryRun && !fs.existsSync(file);
-  if (!volatile) privateDir(dir);
-  const db = new DatabaseSync(volatile ? ':memory:' : file);
-  if (!volatile) fs.chmodSync(file, 0o600);
-  db.exec(`PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;${volatile ? '' : ' PRAGMA journal_mode=WAL;'}
+  const exists = fs.existsSync(file);
+  const volatile = (dryRun || readOnly) && !exists;
+  if (!volatile && !readOnly) privateDir(dir);
+  const db = new DatabaseSync(volatile ? ':memory:' : file, readOnly && exists ? { readOnly: true } : {});
+  if (!volatile && !readOnly) fs.chmodSync(file, 0o600);
+  if (readOnly && exists) db.exec('PRAGMA busy_timeout=5000;');
+  else db.exec(`PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;${volatile ? '' : ' PRAGMA journal_mode=WAL;'}
     CREATE TABLE IF NOT EXISTS actions(key TEXT PRIMARY KEY, object TEXT, action TEXT, input_sha TEXT,
       state TEXT CHECK(state IN ('intent','done','retry','terminal')), detail TEXT, payload TEXT, attempts INTEGER, created_at TEXT, updated_at TEXT);
     CREATE TABLE IF NOT EXISTS pushed(repo TEXT, pr INTEGER, sha TEXT, PRIMARY KEY(repo,pr,sha));`);
-  if (!volatile) for (const suffix of ['-wal', '-shm']) try { fs.chmodSync(file + suffix, 0o600); } catch { /* not created yet */ }
+  if (!volatile && !readOnly) for (const suffix of ['-wal', '-shm']) try { fs.chmodSync(file + suffix, 0o600); } catch { /* not created yet */ }
   const stamp = () => now().toISOString();
   const get = key => db.prepare('SELECT * FROM actions WHERE key=?').get(key) ?? null;
   return {
     get,
     // Write the intent before the effect. A payload, once stored, is kept as first written: a retry resends those bytes. A row in
-    // `retry` becomes an intent again and counts the attempt; a settled row stays as it is.
+    // `retry` becomes an intent again and counts the attempt. So does a row still in `intent`: its earlier attempt never settled
+    // (the pass died), and a loop of such deaths must reach the same caps as a loop of errors. A settled row stays as it is.
     begin({ key, object, action, input, payload = null }) {
       const at = stamp();
       db.prepare(`INSERT INTO actions(key,object,action,input_sha,state,detail,payload,attempts,created_at,updated_at) VALUES(?,?,?,?,'intent',NULL,?,1,?,?)
-        ON CONFLICT(key) DO UPDATE SET state='intent', attempts=attempts+1, payload=COALESCE(actions.payload, excluded.payload), updated_at=excluded.updated_at WHERE state='retry'`)
+        ON CONFLICT(key) DO UPDATE SET state='intent', attempts=attempts+1, payload=COALESCE(actions.payload, excluded.payload), updated_at=excluded.updated_at WHERE state IN ('retry','intent')`)
         .run(key, object, action, input === undefined ? null : sha256(input), payload, at, at);
       return get(key);
     },
     settle(key, state, detail = null) {
       db.prepare('UPDATE actions SET state=?, detail=?, updated_at=? WHERE key=?').run(state, detail === null ? null : String(detail), stamp(), key);
     },
+    // A refusal that waits for the owner or the policy to change is not a failed attempt: it starts the count again.
+    resetAttempts(key) { db.prepare('UPDATE actions SET attempts=0 WHERE key=?').run(key); },
     // Observations the steward makes without an effect (a pull request's current state). Not an intent.
     note(key, object, action, detail) {
       const at = stamp();

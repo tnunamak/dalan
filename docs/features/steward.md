@@ -10,13 +10,16 @@ One pass (`dalan steward tick`) does three duties in order.
 2. **Repair** (only for repositories with a `repair` entry). For pull requests whose branch is `dalan/<id>` and whose job this computer owns or published:
    - If the branch head is a commit the steward did not push, a person worked on it. The steward records `human_owned` and stops for that pull request.
    - If a fix job it sent has finished, it applies the sealed patch to the branch with a compare-and-set push (`--force-with-lease`). If the branch moved, it records `fix_stale` and decides again on the next pass.
+   - If the branch conflicts with its base, it sends one merge job that starts from the current tip of the base branch, even while checks are still running or failing, and before any fix job. It pushes the result as a merge commit (the branch head and that tip as parents), so GitHub no longer reports a conflict. If the branch moved in the meantime, the merge is recorded as `fix_stale` and decided again. If only the base branch moved again, the push goes ahead and the pull request's own checks test the result. The steward refuses a merge patch that leaves out a change the branch made to a file that did not conflict (`the merge patch drops changes to <path>`): it pushes nothing and stops with `needs_owner`.
    - If checks are still running, it waits.
-   - If checks failed, it drops the checks that also fail on the base branch (`blocked_by_default_branch`) and sends one fix job for the rest. The brief carries the lines of the failed logs that name the error. The steward never sends a fix brief without failure evidence: if no failed check has a readable log, it sends nothing and tries again on the next pass, because logs often appear a minute later. After three passes with no evidence for the same head it stops with `needs_owner`. A merge job needs no log, because it carries the conflict.
-   - If the branch conflicts with its base, it sends one merge job that starts from the current tip of the base branch. It pushes the result as a merge commit (the branch head and that tip as parents), so GitHub no longer reports a conflict. If the branch moved in the meantime, the merge is recorded as `fix_stale` and decided again. If only the base branch moved again, the push goes ahead and the pull request's own checks test the result.
+   - If checks failed, it drops the checks that also fail on the base branch (`blocked_by_default_branch`) and sends one fix job for the rest. A check counts as the same failure only when its workflow and its job name both match; a cancelled check is not a failure, because a newer run replaced it. The brief carries the lines of the failed logs that name the error. The steward never sends a fix brief without failure evidence: if no failed check has a readable log, it sends nothing and tries again on the next pass, because logs often appear a minute later. After three passes with no evidence for the same head it stops with `needs_owner`. A merge job needs no log, because it carries the conflict.
+   - If a fix or merge job ends without a patch (cancelled, failed, or finished with nothing to apply), the pull request goes to `needs_owner` with `fix job <id> returned no patch`, and no new job is sent for that head. The same happens when a sealed patch cannot be applied (`patch_does_not_apply`, `patch_empty`). Any other error while applying is tried again, at most five times, and then the pull request goes to `needs_owner`. One bad fix never stops the steward's work on other pull requests.
    - After `max_fix_attempts` jobs for one pull request it stops with `needs_owner`.
 3. **Decide.** When a pull request it published or fixed is merged, it records `applied` for the patch job and for each fix job it applied, with the note `merged in <url>`. A pull request closed without a merge records `not_useful` with the note `pull request #N closed without merge`, for the patch and for each fix it applied. If you reopen it and merge it later, `applied` is recorded as well.
 
-Each fix job has a fixed request ID (`steward-fix-<pr>-<head7>` or `steward-merge-<pr>-<head7>`), and a retry sends the same bytes. A repeat pass cannot send a second job for the same head.
+Each fix job has a fixed request ID (`steward-fix-<owner>-<repo>-<pr>-<head12>` or `steward-merge-<owner>-<repo>-<pr>-<head12>`, with the repository lowercased and clipped to fit the 128-character limit), and a retry sends the same bytes. Two repositories never share an ID. A repeat pass cannot send a second job for the same head.
+
+The steward lists every open pull request of a repository, however many there are, and the 200 most recently closed and 200 most recently merged ones for decisions.
 
 ## The policy file
 
@@ -75,7 +78,13 @@ A pull request published before the steward ran has a head commit the steward ne
 
 Adopt is the only way to clear `human_owned`. You are vouching for the head: if a person pushed to the branch, do not adopt it. A later push by a person still ends the steward's work.
 
-A second pass while one is running exits with an error: `another steward pass is running`.
+A second pass while one is running exits with an error: `another steward pass is running`. `tick --dry-run`, `check` and `status` open the record read-only and write nothing.
+
+### When something goes wrong
+
+A pass that hits an error (a failed materialize or push, a bridge call that fails, a receipt the bridge cannot read) still finishes the rest of its work, then writes `last-pass.json` with `ok: false` and the errors, and `dalan steward tick` exits 1. The bridge reads that file and raises `ok: false` as `steward_failing`. A pass that never runs, or stops running, leaves the file old, and the bridge raises `steward_stale` once it is more than a few periods old. Both replace the old silent failure, where a missing `node` stopped the old loop for 20 ticks without telling anyone.
+
+If the bridge answers for one receipt with an error of its own (it does not own it, say), the steward writes that job down as `ineligible` with `owner_state_error: <message>` under the current policy, reports it as a pass error the first time, shows it in `dalan steward status`, and does not ask about it again until you change the policy file.
 
 To run it on a schedule, call `dalan steward tick` from a timer or cron entry every five minutes. A pass writes `steward/last-pass.json` in the bridge data folder (`ok`, counts, errors and `period_seconds: 300`), so a monitor can tell when the loop stopped. This version does not install a timer for you.
 
@@ -97,7 +106,7 @@ To run it on a schedule, call `dalan steward tick` from a timer or cron entry ev
 | `waiting_checks` | Checks are still running. | Wait. |
 | `blocked_by_default_branch` | The failing checks also fail on the base branch. | Repair the base branch. |
 | `human_owned` | A person pushed to the branch. | It is yours now. |
-| `needs_owner` | The attempt budget is spent, or no log of a failed check could be read in three passes. A publish that ended in a state the steward cannot resolve (a draft that GitHub did not confirm after the branch was pushed) also adds to the `needs_owner` count of the pass. | Look at it by hand. |
+| `needs_owner` | The attempt budget is spent, no log of a failed check could be read in three passes, a fix or merge job ended without a patch, or a patch could not be applied. A publish that ended in a state the steward cannot resolve (a draft that GitHub did not confirm after the branch was pushed) also adds to the `needs_owner` count of the pass. | Look at it by hand. |
 | `passing` | No failed checks and no conflict. | Merge it when you are ready. |
 
 ## Limits to know

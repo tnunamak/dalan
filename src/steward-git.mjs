@@ -81,8 +81,8 @@ export function applySealedPatchToBranch({ clone, remote, branch, expectedSha, p
   const has = sha => run(clone, ['cat-file', '-e', `${sha}^{commit}`], { env: localEnv, label: 'look for the commit' }).status === 0;
   for (const sha of new Set([expectedSha, treeBase, ...parents])) {
     if (has(sha)) continue;
-    if (sha === expectedSha) run(clone, ['fetch', '--no-tags', remote, ref], { env: netEnv, label: 'fetch the branch' });
-    if (!has(sha)) run(clone, ['fetch', '--no-tags', remote, sha], { env: netEnv, label: 'fetch a commit' });
+    if (sha === expectedSha) run(clone, ['fetch', '--no-tags', '--no-write-fetch-head', remote, ref], { env: netEnv, label: 'fetch the branch' });
+    if (!has(sha)) run(clone, ['fetch', '--no-tags', '--no-write-fetch-head', remote, sha], { env: netEnv, label: 'fetch a commit' });
     if (!has(sha)) throw new Error(`steward: commit ${sha.slice(0, 12)} is not in the clone or on the remote`);
   }
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-steward-'));
@@ -97,6 +97,12 @@ export function applySealedPatchToBranch({ clone, remote, branch, expectedSha, p
     const baseTree = must(clone, ['rev-parse', `${treeBase}^{tree}`], { env: localEnv, label: 'read the base tree' });
     const tree = must(clone, ['write-tree'], { env: indexEnv, label: 'write the patched tree' });
     if (tree === baseTree) throw Object.assign(new Error('steward: the sealed patch changes nothing'), { local_code: 'patch_empty' });
+    // A merge must carry the pull request's changes. A path the branch changed that the new tree holds as the base tip has it, though
+    // the branch's version differed, was dropped; only a path the two sides conflict on may legitimately end up that way.
+    if (parents.length === 2) {
+      const dropped = pathsDropped({ clone, env: localEnv, head: expectedSha, baseTip: treeBase, tree });
+      if (dropped.length) throw Object.assign(new Error(`the merge patch drops changes to ${dropped[0]}${dropped.length > 1 ? ` and ${dropped.length - 1} more` : ''}`), { local_code: 'merge_drops_changes', paths: dropped.slice(0, 20) });
+    }
     const changed = run(clone, ['diff-tree', '-r', '--raw', '--no-abbrev', '-z', '--no-renames', '--ignore-submodules=none', '--no-ext-diff', '--no-textconv', '--no-relative', baseTree, tree],
       { env: localEnv, label: 'list the changed files', encoding: 'buffer' });
     const prepared = verifyPreparedEntries(changed, files);
@@ -120,11 +126,31 @@ export function applySealedPatchToBranch({ clone, remote, branch, expectedSha, p
   } finally { fs.rmSync(temp, { recursive: true, force: true }); }
 }
 
-// The commit a branch of the remote points at now, fetched into the clone.
+// Names that differ between two trees or commits.
+function changedNames(clone, env, a, b) {
+  const result = run(clone, ['diff-tree', '-r', '--name-only', '-z', '--no-renames', '--ignore-submodules=none', '--no-ext-diff', '--no-textconv', a, b], { env, label: 'list the changed files' });
+  if (result.error || result.status !== 0) throw new Error('steward: git could not list the changed files');
+  return new Set(String(result.stdout).split('\0').filter(Boolean));
+}
+
+// Paths the pull request changed (since it left the base branch) that `tree` holds exactly as the base tip does, though the branch
+// holds something else, and that are not in the conflict list.
+function pathsDropped({ clone, env, head, baseTip, tree }) {
+  const fork = run(clone, ['merge-base', head, baseTip], { env, label: 'find the merge base' });
+  if (fork.status !== 0) return [];
+  const mergeBase = String(fork.stdout).trim();
+  const changedByBranch = changedNames(clone, env, mergeBase, head), branchVsBase = changedNames(clone, env, baseTip, head), treeVsBase = changedNames(clone, env, baseTip, tree);
+  const conflicts = new Set(conflictPathsBetween(clone, baseTip, head, Infinity));
+  return [...changedByBranch].filter(name => branchVsBase.has(name) && !treeVsBase.has(name) && !conflicts.has(name));
+}
+
+// The commit a branch of the remote points at now, fetched into the clone. The clone's FETCH_HEAD is the owner's, so it is left alone.
 export function fetchBranchTip({ clone, remote, branch }) {
-  must(clone, ['fetch', '--no-tags', remote, `refs/heads/${branch}`], { env: { ...ghEnv(), GIT_TERMINAL_PROMPT: '0' }, label: 'fetch a branch' });
-  const tip = must(clone, ['rev-parse', 'FETCH_HEAD'], { env: gitEnv(), label: 'read the fetched commit' });
-  if (!sha40.test(tip)) throw new Error('steward: git did not return a commit');
+  const env = { ...ghEnv(), GIT_TERMINAL_PROMPT: '0' };
+  const tip = remoteTip(clone, remote, `refs/heads/${branch}`, env);
+  if (!tip) throw new Error(`steward: the branch ${branch} is not on the remote`);
+  const has = run(clone, ['cat-file', '-e', `${tip}^{commit}`], { env: gitEnv(), label: 'look for the commit' }).status === 0;
+  if (!has) must(clone, ['fetch', '--no-tags', '--no-write-fetch-head', remote, tip], { env, label: 'fetch a branch' });
   return tip;
 }
 
@@ -136,11 +162,11 @@ export function mergeInputs({ clone, remote, base, branch }) {
   return { baseTip, paths: conflictPathsBetween(clone, baseTip, headTip) };
 }
 
-export function conflictPathsBetween(clone, baseTip, headTip) {
+export function conflictPathsBetween(clone, baseTip, headTip, limit = 50) {
   try {
     const merged = run(clone, ['merge-tree', '--write-tree', '--name-only', '--no-messages', baseTip, headTip], { env: gitEnv(), label: 'try the merge' });
     if (merged.status !== 1) return [];
     const [, ...rest] = String(merged.stdout).split('\n');
-    return [...new Set(rest.slice(0, rest.indexOf('') < 0 ? rest.length : rest.indexOf('')))].filter(Boolean).slice(0, 50);
+    return [...new Set(rest.slice(0, rest.indexOf('') < 0 ? rest.length : rest.indexOf('')))].filter(Boolean).slice(0, limit);
   } catch { return []; }
 }

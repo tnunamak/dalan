@@ -34,12 +34,16 @@ export function scanOwnerReceipts(directory, { sinceMs, settled = new Set() }) {
 // Status of each receipt through the owner-states route, 500 per call. A batch the bridge refuses is halved until the one
 // receipt it cannot read is found; that one is reported and skipped, so a single bad receipt never hides the rest.
 // `request(route, method, payload)` is the CLI's own bridge call.
-export async function ownerStatuses(request, items, { onUnreadable = () => {} } = {}) {
+// `onItemError(id, message)` hears of a receipt the bridge answered for with an error of its own (it does not own it, say).
+export async function ownerStatuses(request, items, { onUnreadable = () => {}, onItemError = () => {} } = {}) {
   const out = [];
   const read = async batch => {
     try {
       const reply = await request('/owner-states', 'POST', { items: batch.map(({ id, capability }) => ({ id, capability })) });
-      for (const state of reply.states ?? []) if (!state.error && state.request_id) out.push({ id: state.request_id, status: state.status });
+      for (const state of reply.states ?? []) {
+        if (state.error) onItemError(state.request_id, String(state.error));
+        else if (state.request_id) out.push({ id: state.request_id, status: state.status });
+      }
     } catch (error) {
       // The bridge being away or restarting says nothing about one receipt.
       if (error?.kind === 'transport' || error?.http_status === 503) throw error;

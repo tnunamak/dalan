@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { ghEnv } from './gh-env.mjs';
 import { gitEnv } from './git-env.mjs';
 import { artifactSecretRule, artifactSecretRuleEpoch } from './redaction.mjs';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -429,18 +429,29 @@ async function materializePatch({dir, temp, body, sha256, baseSha, files, commit
   }
   if (urls.size !== 1) throw new Error('materialize requires one matching GitHub push URL');
   const [[, remote]] = urls;
-  if(fetchBase && budget.git(dir,['cat-file','-e',baseSha+'^{commit}']).status!==0) {
-    // Fetch only from the already matched push URL, even if the remote's fetch URL differs.
-    gitCmd(dir,['fetch','--no-tags',remote,baseSha],'fetch pinned base commit',undefined,true);
+  const haveBase=()=>budget.git(dir,['cat-file','-e',baseSha+'^{commit}']).status===0;
+  if((fetchBase||prBase) && !haveBase()) {
+    // Fetch only from the already matched push URL, even if the remote's fetch URL differs. With a named base, FETCH_HEAD (the owner's own) is not written.
+    try { gitCmd(dir,['fetch','--no-tags',...(prBase?['--no-write-fetch-head']:[]),remote,baseSha],'fetch pinned base commit',undefined,true); }
+    catch(error) { if(!prBase||error.publicationCode) throw error; }
   }
   // A repository that builds on a branch other than its default names it; the pinned base must already be part of that branch.
   const targetBase = prBase ?? ghCmd(['repo','view',ghRepo,'--json','defaultBranchRef','--jq','.defaultBranchRef.name'],'read repository default branch');
   if(!targetBase || targetBase===branch) throw new Error('materialize cannot target the default branch for a push');
   gitCmd(dir,['check-ref-format','refs/heads/'+targetBase],prBase?'verify pull request base branch':'verify repository default branch');
   if(prBase) {
-    gitCmd(dir,['fetch','--no-tags',remote,'refs/heads/'+prBase],'fetch pull request base branch',undefined,true);
-    const reachable=budget.git(dir,['merge-base','--is-ancestor',baseSha,'FETCH_HEAD'],undefined,privateEnv).status===0;
-    if(!reachable) throw Object.assign(new Error(`materialize: the job's base commit ${baseSha.slice(0,12)} is not part of the ${prBase} branch of ${ghRepo}, so a pull request into ${prBase} would carry unrelated history. Pin the job to a commit on ${prBase}, or publish without --base`),{local_code:'base_not_on_pr_base'});
+    // The branch is fetched into a private ref and checked there, so the clone's FETCH_HEAD is left as the owner had it.
+    // A base commit that is missing is told apart from one that is not on the branch: only the second is the job's fault.
+    const unavailable=reason=>Object.assign(new Error(`materialize: ${reason}; try again later`),{local_code:'base_commit_unavailable'});
+    if(!haveBase()) throw unavailable(`the job's base commit ${baseSha.slice(0,12)} could not be fetched from ${ghRepo}`);
+    const privateRef=`refs/dalan/materialize-base/${process.pid}-${randomBytes(6).toString('hex')}`;
+    let verdict;
+    try {
+      gitCmd(dir,['fetch','--no-tags','--no-write-fetch-head',remote,`+refs/heads/${prBase}:${privateRef}`],'fetch pull request base branch',undefined,true);
+      verdict=budget.git(dir,['merge-base','--is-ancestor',baseSha,privateRef],undefined,privateEnv).status;
+    } finally { spawnSync(process.env.DALAN_GIT||'git',['-C',dir,'update-ref','-d',privateRef],{stdio:'ignore',timeout:5000,killSignal:'SIGKILL'}); }
+    if(verdict===1) throw Object.assign(new Error(`materialize: the job's base commit ${baseSha.slice(0,12)} is not part of the ${prBase} branch of ${ghRepo}, so a pull request into ${prBase} would carry unrelated history. Pin the job to a commit on ${prBase}, or publish without --base`),{local_code:'base_not_on_pr_base'});
+    if(verdict!==0) throw unavailable(`git could not compare the job's base commit with the ${prBase} branch of ${ghRepo}`);
   }
   const worktree = path.join(temp,'checkout');
   // The receipt survives a failed removal. It names only this checkout and its linked worktree.
