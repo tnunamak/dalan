@@ -1,220 +1,266 @@
 # Dalan
 
-Put your MCP-only agent to work on coding jobs from your Mac or Linux computer. The hosted agent is the worker: it connects to your local Dalan bridge over MCP and claims jobs you queue. With explicit repository grants and workspace setup, it can return findings or a patch for you to review. You decide whether to apply changes. Dalan does not run a model or start the agent.
+Hand a whole task from the agent you work with to another agent, and get the exact result back.
 
-Before you begin, install [Node.js](https://nodejs.org) 24 or newer. Your agent's account must allow custom MCP connectors.
+You ask your coding agent (Claude Code, Codex CLI, Cursor, or any MCP client) to delegate a job. Dalan queues it on your computer. A worker agent picks it up: a hosted agent such as ChatGPT, Claude, or Muse, or an agent you run yourself. The worker reports progress, can ask you questions, and finishes with a report or a patch. You review the result before anything touches your code, and you can publish an accepted patch as a draft pull request.
+
+Dalan does not run a model and does not start any agent. It is the bridge between the agents you already have.
+
+## Who it is for
+
+- **Developers with more agent capacity than attention.** You pay for ChatGPT, Claude, or another hosted agent, and its time goes unused while you work in your editor. Dalan puts that agent to work on investigations, reviews, and patches.
+- **Teams that want delegation with control.** A worker sees only the repositories you grant, works at a commit you pin, and returns a patch you review. Nothing is applied or published until you say so.
+- **Builders of agent workflows.** Any MCP client can send work, and any MCP client can do work. You can chain jobs, message a running worker, answer its questions, and give it tools that run on your computer.
+
+## How it works
+
+```text
+ your coding agent ──(MCP or CLI)──►  Dalan on your computer  ◄──(MCP over HTTPS)── worker agent
+   (the requester)                   queue, grants, results           (ChatGPT, Claude, Muse, ...)
+```
+
+1. The **requester** (your agent, or you at a terminal) submits a job: a brief, an optional repository and commit, and what you expect back.
+2. **Dalan** stores the job and checks it against what the worker may do.
+3. The **worker** connects to Dalan over MCP, claims the job, does the work, and finishes with a report or a patch.
+4. You or your agent read the result, accept or reject it, apply the patch, or publish it as a draft pull request.
 
 <a id="quickstart"></a>
 
-**Just exploring?** Run a temporary trial that gives your connected worker a text-only job:
+## Quickstart
+
+<a id="install-the-cli"></a>
+
+### 1. Install
+
+- **macOS or Linux:** Open a terminal. Install [Node.js](https://nodejs.org) 24 or later, with npm.
+- **Windows:** Dalan does not run natively on Windows. Open a Linux distribution under WSL (Windows Subsystem for Linux), install Node.js 24 or later and npm **inside that distribution**, and run the commands below there. Do not use Windows Node.js, PowerShell or Command Prompt for these steps.
 
 ```sh
+node --version
+npm --version
 npm install -g @tnunamak/dalan
+dalan --version
+```
+
+If npm installs successfully but `dalan` is not found, add npm's executable directory to your shell's PATH:
+
+```sh
+export PATH="$(npm prefix -g)/bin:$PATH"
+dalan --version
+```
+
+Keep that PATH change in your shell's startup file if new terminals need it. If npm reports a permissions error, use a user-owned Node installation or install into your own prefix instead of running Dalan as root:
+
+```sh
+npm install -g --prefix "$HOME/.local" @tnunamak/dalan
+export PATH="$HOME/.local/bin:$PATH"
+dalan --version
+```
+
+#### Verify the install with a local first job
+
+```sh
+dalan try --local </dev/null
+```
+
+Look for `Self-check passed` and then `Stopped.` Dalan starts a private loopback bridge, submits a text job to its built-in demo worker, reads the finished report and stops. The check needs no agent account or public route. If Git and Python are available, it also checks a temporary synthetic repository; neither is needed for the text job. To keep the local bridge open for your own worker, omit `</dev/null` and stop it later with Ctrl-C.
+
+### 2. Try it in one command
+
+To try Dalan with a hosted agent such as ChatGPT, Claude, or Muse, use an interactive terminal and an agent account that allows custom MCP connectors:
+
+```sh
 dalan try --public
 ```
 
-Follow the terminal instructions to add the connector and approve only the matching sign-in code. Paste the supplied prompt into your agent's chat. Success is a report returned to your terminal.
+To try it with an agent on this computer (Claude Code, Codex CLI, or opencode), with no public address:
 
-The public trial is text-only and grants no repository access. Keep private code and secrets out of it. It ends after three hours at most. Its public link can change or stop without warning. For a local-only trial that opens no public route, run `dalan try --local`. That mode may briefly grant its built-in self-check worker access to a synthetic repository created locally, not to your repositories. To connect a worker client by hand, see [manual setup](docs/manual-setup.md#worker-setup). For a persistent connection, use the installation steps below.
+```sh
+dalan try --local
+```
 
-### Stop a trial
+Follow the terminal: add the connector it prints to your agent, approve only the sign-in code that matches, and paste the prompt it gives you into the agent's chat. Success is a report that comes back to your terminal.
 
-Ctrl-C stops the bridge and asks Gozar to close the trial's recorded route. If Gozar cannot confirm removal, rerun the trial with the same `--home DIR`. Dalan checks the retained route before it asks Gozar for a new one.
-
-A trial prints its own home. Set `DALAN_HOME` to that home before you run other `dalan` commands against the trial. On stop, Dalan removes the connector URL file and the bridge's secret file for temporary routes.
+A trial is temporary. It grants no access to your repositories, and the public trial ends after three hours at most. Keep private code and secrets out of it. Ctrl-C stops it. If you used `--home DIR`, rerun with the same `--home DIR` to clean up a route that did not close.
 
 <a id="expose-your-bridge"></a>
 
-## Install a persistent connection
+### 3. Install Dalan for real and connect a worker
 
-This example names your hosted worker `assistant`; use that name consistently.
+The lasting setup runs Dalan as a user service and connects one worker. This example names the worker `assistant`. If you plan repository jobs, add `--enable-workspace` to `dalan service install`. Workspace access cannot be turned on later for the same service.
 
-If you plan repository jobs, include `--enable-workspace` in the service install command below.
-
-If you tried the temporary trial first, save any results you want (see [service setup](docs/service-setup.md)), stop it with Ctrl-C, and unset the trial's `DALAN_HOME` before you install:
+If you tried the trial first, [save any reports you want to keep](docs/service-setup.md) and stop the trial with Ctrl-C. Use a fresh service home and sign in again; do not reuse the trial home. If you exported the trial’s `DALAN_HOME`, unset it first:
 
 ```sh
 unset DALAN_HOME
 ```
 
-The persistent service uses a fresh home and needs a new sign-in. Do not reuse the trial home.
+On Linux, including WSL, the service requires a running systemd user manager. If that is not available, use the [foreground trial](#verify-the-install-with-a-local-first-job) instead. See [service prerequisites](docs/service-setup.md#owner-setup).
 
 ```sh
-npm install -g @tnunamak/dalan
 dalan service install --worker assistant
 dalan connect start --worker assistant
 ```
 
-Add the private connector URL shown by Dalan to your agent's MCP settings and start sign-in. Compare the code shown in your client with the pending code in your terminal:
+A hosted worker reaches Dalan over a public HTTPS address. The install asks which route to use and shows what each one offers. For a lasting connection, pick a route that stays up, such as your own HTTPS address; free tunnel routes can end with the session. See [service setup](docs/service-setup.md).
+
+Add the private connector URL that Dalan prints to your agent's MCP settings and start its sign-in. Compare the code your agent's browser shows with the code here:
+
 ```sh
 dalan connect pending
 ```
 
-Only if they match, replace `CODE` below with that code and approve:
+Only if they match, approve it:
+
 ```sh
 dalan connect approve CODE --worker assistant
 ```
 
-Keep the connector URL and pairing codes private. You are ready to send a job when the client finishes sign-in.
+Keep the connector URL and pairing codes private. Worker-specific steps are in the [worker guides](docs/workers/README.md).
 
-Dalan runs as a user service. On macOS it starts at login and stops at logout. On Linux it follows the systemd user manager; starting before login needs administrator setup. Installing a service does not start your AI agent. On macOS, jobs run with `--execution none`.
+<a id="send-jobs-from-your-local-agent"></a>
 
-Automatic updates are enabled by default. Updates that change the tools exposed to your agent require approval and a connector refresh. See [service setup](docs/service-setup.md) for diagnostics, update controls, other routes and recovery.
+### 4. Connect your coding agent as the requester
+
+Any agent that can run a shell command can use the `dalan` CLI directly. An agent that speaks MCP can use Dalan's local tools. For Cursor, Claude Desktop, Gemini CLI, VS Code Copilot, Zed, Windsurf, OpenCode and Codex CLI, one command prints the exact entry for that client's settings file, and `--write` merges it without touching your other servers:
+
+```sh
+dalan setup --client cursor --write
+```
+
+Replace `cursor` with `claude-desktop`, `gemini-cli`, `vscode-copilot`, `zed`, `windsurf` or `opencode`. For `codex-cli`, the command prints the TOML to paste by hand. For any other MCP client, add this server to its MCP settings:
+
+```json
+{ "mcpServers": { "dalan": { "command": "dalan", "args": ["mcp"] } } }
+```
+
+The agent gets `dalan_submit`, `dalan_wait`, `dalan_result`, `dalan_questions`, `dalan_answer` and more. The [requester client matrix](docs/clients/README.md) shows what each client supports and links its setup guide.
 
 ## Give your connected agent a job
 
-In another terminal, send a text-only job to the worker you just connected. If you chose a name other than `assistant`, use it instead. `--execution none` lets the job run no commands on your computer; `--deliver none` sends the result nowhere except back to Dalan, where you read it:
+Send a first job that needs no repository:
 
 ```sh
 dalan submit --worker assistant --execution none --deliver none --brief "Explain what a database index does. Do not read files, run commands or call external services."
 ```
 
-This first job needs no repository and returns a report, not a patch. Copy the request ID that Dalan prints. In the connected agent's chat, send this, replacing `REQUEST_ID` with that ID:
+`--execution none` lets the job run no commands on your computer. `--deliver none` keeps the result in Dalan, where you read it. Dalan prints a request ID.
+
+Queuing a job does not start the worker. Unless your worker runs on a schedule, send it this message in its chat, with your request ID:
 
 > Use Dalan to claim job REQUEST_ID, follow its brief, report progress, and finish with your answer. Do not expand its permissions.
 
-Queuing a job does not start the agent. After you have prompted it, replace `REQUEST_ID` with the same ID, then wait and read the result:
+For a worker that runs on its own, `dalan worker prompt assistant` prints standing instructions to paste into its schedule or instructions. See [waking a worker](docs/pull-workers.md).
+
+### 5. Get the result
 
 ```sh
 dalan wait REQUEST_ID
 dalan get REQUEST_ID --json
 ```
 
-Read the answer in `report.result` and its outcome in `report.outcome`. A missing or null report means there is no report yet. A blocked or failed outcome is not a successful answer.
+The answer is in `report.result`, and the outcome in `report.outcome`. A blocked or failed outcome is not an answer. `wait` waits up to 300 seconds by default. Its exit code tells you what happened: 0 finished, 3 the worker has a question or a blocker, 4 cancelled, 5 the worker is on a usage break, 124 still running. A timeout does not mean the job failed, so do not submit it again; wait again.
 
-`wait` defaults to 300 seconds. Exit 0 means finished, 3 a question or blocker, 4 cancelled, 5 the worker is on a usage break, and 124 timed out with the job still open. After a nonzero exit, inspect the job with `dalan get` before you continue. Do not submit again only because the wait timed out.
-
-Run `dalan cancel REQUEST_ID` to cancel a job you submitted.
-
-Only after you read a finished answer and find it useful, record your decision:
+If the result is useful, record that:
 
 ```sh
 dalan decide REQUEST_ID accepted
 ```
 
-A finished job and an accepted result are separate steps. Acceptance records your review; it does not change your files.
+Accepting records your review. It does not change any files.
 
-The text-only job above returns no patch to apply. A later [repository job](#separate-repository-assignment) can return one. Inspect it first, then replace `REQUEST_ID` with that job's ID and `PATH` with your local repository directory:
+From an MCP requester, the same steps are `dalan_submit`, `dalan_wait`, `dalan_result` and `dalan_accept`.
+
+<a id="separate-repository-assignment"></a>
+
+## Repository jobs and pull requests
+
+A worker can read a repository at a pinned commit and return a patch. On the computer that runs Dalan, you need Git, Python 3.8 or newer, a GitHub credential that can read the repository (`gh auth login`), and a service installed with `--enable-workspace`. Then grant the worker one repository:
+
+```sh
+dalan worker allow assistant OWNER/REPO
+```
+
+Submit a job with the repository and commit in the assignment file. The [manual setup guide](docs/manual-setup.md#owner-and-requester-setup) has a complete `repository-job.json`. When the job finishes with a patch, inspect it, then apply it to your clone:
 
 ```sh
 dalan apply REQUEST_ID --dir PATH
 ```
 
-<a id="send-jobs-from-your-local-agent"></a>
-
-## Send jobs from your local agent
-
-A local coding agent with a shell (Claude Code, Codex CLI) can be the requester. It runs `dalan submit`, `wait`, `get` and `decide`. The hosted agent, such as Muse, stays the worker: it connects over MCP and claims the job. The requester needs no MCP connection. Copy the [instruction block](docs/local-agent-requester.md#instructions-to-paste) into your agent's instructions. Before submitting, use the [admission preview](#reference) with the same job and worker options.
-
-<a id="separate-repository-assignment"></a>
-
-## Give a worker a repository job
-
-The text-only job proves pairing and reporting, not coding access. Keep using the same persistent bridge home and connected worker from the installation above. Before submitting a repository job, install Git and Python 3.8 or newer on the bridge computer, provide a host GitHub credential that can read the repository, and enable workspace access for both the host and worker. Then grant only the repository below. A repository grant alone does not enable workspaces.
-
-The [manual setup guide](docs/manual-setup.md#owner-and-requester-setup) creates a separate loopback bridge in a new home; it is not an upgrade path for your persistent service. If your existing service has no workspace access, stop before submitting a repository job. Reinstalling with `--enable-workspace` is refused because the saved service configuration must match; it cannot enable workspace access in place.
-
-The first repository job below reads one file at a pinned commit. It does not edit files or run checks. The trial's synthetic repository self-check is not a grant for this job; use the persistent service and the explicit grant below.
-
-Replace `WORKER` with your worker's name (`assistant` above) and `OWNER/REPO` with the repository:
+Or publish it as a draft pull request on a new branch `dalan/REQUEST_ID`. Preview first:
 
 ```sh
-dalan worker allow WORKER OWNER/REPO
-dalan worker list WORKER --json
+dalan materialize REQUEST_ID --dir PATH --dry-run
+dalan materialize REQUEST_ID --dir PATH --approve
 ```
 
-Revoke access when the worker no longer needs it:
+Dalan never merges and never replaces an existing branch. Publishing needs a publication grant; see [publish a pull request](docs/features/publish-pr.md).
+
+Remove access when the worker no longer needs it:
 
 ```sh
-dalan worker deny WORKER OWNER/REPO
+dalan worker deny assistant OWNER/REPO
 ```
-
-For a read-only repository job, replace the request ID (`req_` plus a new lowercase UUID), repository and full commit SHA below. Choose a file that exists at that commit:
-
-```json
-{
-  "schema_version": 1,
-  "request_id": "req_<new UUID>",
-  "brief": "Read README.md at the pinned commit and report its title. Do not run checks or change files.",
-  "inputs": [{"github_repo": "OWNER/REPO", "base_sha": "<full 40-character commit SHA>"}],
-  "expected_output": "README title and pinned revision; no patch or check claim.",
-  "scope_paths": ["README.md"],
-  "execution_scope": "read-only"
-}
-```
-
-Save it as `repository-job.json`. Replace `WORKER` as above, then submit:
-
-```sh
-dalan submit --worker WORKER --execution none --deliver none --file repository-job.json --json
-```
-
-Copy the request ID that `submit` prints. In your connected hosted agent's chat, send this, replacing `REQUEST_ID` with that ID:
-
-> Use Dalan to claim job REQUEST_ID, follow its brief, report progress, and finish with your answer. Do not expand its permissions.
-
-Queuing does not start the agent. After you have prompted it, use the same bridge home and request ID to wait and read the report:
-
-```sh
-dalan wait REQUEST_ID
-dalan get REQUEST_ID --json
-```
-
-Inspect `report.result` and `report.outcome`. A missing or null report means there is no report yet; a blocked or failed outcome is not a successful answer. After a nonzero `wait` exit, inspect the job before continuing, as described for the first job above.
-
-Pause here to review the finished report. Only if you find it useful, record acceptance:
-
-```sh
-dalan decide REQUEST_ID accepted
-```
-
-The host's GitHub credential must be able to read the repository. For local clones, manual bridge setup and workspace configuration, see [manual setup](docs/manual-setup.md#owner-and-requester-setup) and the [setup reference](docs/setup-reference.md). Keep private repository credentials out of the job brief.
 
 <a id="support-matrix"></a>
 <a id="connect-your-own-worker"></a>
 
-## Connect any MCP worker
+## Works with the agents you have
 
-Any client that speaks HTTP MCP and completes the bridge's OAuth sign-in can be a worker. Start with the [worker guide](docs/worker-clients.md).
+**Requesters**, the agents that send work: Claude Code, T3 Code, Codex CLI, Cursor, Gemini CLI, VS Code Copilot, Claude Desktop, Windsurf, Zed, OpenCode, and any MCP client. The [requester client matrix](docs/clients/README.md) shows what each one gets and how it degrades.
 
-| Client | Guide |
+**Workers**, the agents that do work: any agent that speaks MCP over HTTPS with OAuth sign-in.
+
+| Worker | Guide |
 |---|---|
-| Any MCP client | [Connect a worker client](docs/worker-clients.md) |
-| Codex CLI | [Native CLI worker: Codex CLI](docs/worker-clients.md#native-cli-worker-codex-cli) |
-| Claude Code | [Native CLI worker: Claude Code](docs/worker-clients.md#native-cli-worker-claude-code) |
-| opencode | [CLI worker: opencode](docs/worker-clients.md#cli-worker-opencode) |
-| ChatGPT | [Connect ChatGPT](docs/connect-chatgpt.md) |
-| Claude on the web | [Claude cloud worker](docs/claude-worker-onboarding.md) |
+| ChatGPT | [ChatGPT](docs/workers/chatgpt.md) |
+| Claude on the web or desktop | [Claude](docs/workers/claude-chat.md) |
+| Muse | [Muse](docs/workers/muse.md) |
+| Gemini | [Gemini](docs/workers/gemini.md) |
+| An agent you run yourself (Claude Code, Codex CLI, opencode, your own code) | [Self-hosted](docs/workers/self-hosted.md) |
+| Any other MCP client | [Worker guide](docs/workers/README.md) |
 
-## Upgrade
+## What else you can do
 
-For an installed service, follow [service updates](docs/service-setup.md#service-updates). Dalan checks daily by default; a tool-catalog change waits for your approval before switching and requires a refresh in each connected client.
+| Feature | What it does | Guide |
+|---|---|---|
+| Questions | The worker asks; you or your agent answer; the job continues. | [Questions and messages](docs/features/messaging.md) |
+| Messaging | Send a note to a running job, or a message to a worker. | [Questions and messages](docs/features/messaging.md) |
+| Chaining | Follow one job with another, on the same worker or a new one. | [Chain jobs](docs/features/chaining.md) |
+| Host tools | Give a worker a tool that runs a command on your computer, such as a test suite. | [Host tool calls](docs/features/host-tools.md) |
+| Pull requests | Publish an accepted patch as a draft pull request. | [Publish a pull request](docs/features/publish-pr.md) |
+| Corrections | Replace a job's brief; the old result can no longer be accepted. | `dalan correct --help` |
 
-For an older or manually managed installation, follow the [upgrade guide](docs/dalan-upgrade.md). Before upgrading or restoring, use the [backup and rollback instructions](docs/operations.md#upgrade-and-rollback). Do not copy keys alone or mix files from different backups.
+<a id="next-steps"></a>
+
+## Next steps
+
+- Connect your coding agent: [requester clients](docs/clients/README.md).
+- Connect another worker: [worker guides](docs/workers/README.md).
+- Recipes for common tasks: [cookbook](docs/cookbook/README.md).
+- Run the service, back it up, and upgrade it: [service setup](docs/service-setup.md) and [operations](docs/operations.md).
+- Every option in one place: [setup reference](docs/setup-reference.md) and [usage](docs/usage.md).
 
 ## Reference
 
 Replace `REQUEST_ID` with a job's ID.
 
-Run `dalan metrics` to see the bridge's metrics.
-
 | Need | Command or guide |
 | --- | --- |
 | Command help | `dalan help --all` |
-| Trial options | `dalan help try` |
-| Preview admission without queuing the job | `dalan forecast --worker NAME --file job.json --json` |
 | Bridge and queue state | `dalan status --json` |
-| Job notices across all requesters on this host (last 72 hours by default) | `dalan inbox --all` |
-| Summary of rejected jobs | `dalan rejections` |
+| Jobs and messages that need you, across all requesters (last 72 hours) | `dalan inbox --all` |
 | A full job record | `dalan get REQUEST_ID --json` |
-| A job's open worker questions | `dalan questions REQUEST_ID` |
+| Cancel a job | `dalan cancel REQUEST_ID` |
 | Host diagnostics | `dalan doctor --json` |
 | File locations | `dalan paths --json` |
-| Cancel a job | `dalan cancel REQUEST_ID` |
-| Run a bridge in the background | [Service setup](docs/service-setup.md) |
-| Upgrade or remove an installation | [Operations](docs/operations.md) |
+| Upgrade | [Service updates](docs/service-setup.md#service-updates); older installs: [upgrade guide](docs/dalan-upgrade.md) |
+| Back up and roll back | [Operations](docs/operations.md#upgrade-and-rollback) |
 | Release changes | [Changelog](CHANGELOG.md) |
+| Report a security issue | [Security](SECURITY.md) |
 
-When asking for help, share the failing step and error. Do not share private connector URLs, pairing codes or credentials.
+Automatic updates are on by default. An update that changes the tools your worker sees waits for your approval, and each connected client then needs a refresh.
+
+When you ask for help, share the failing step and the error. Never share connector URLs, pairing codes or credentials.
 
 Licensed under Apache-2.0.

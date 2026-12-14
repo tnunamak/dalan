@@ -26,7 +26,16 @@ function ownerItem(state,v) {
   // Read (or delivered to T3) and not decided: the inbox asks for one word. A stale expiry counts as decided; the owner may still overwrite it.
   if(state.status==='finished'&&(v.consumed||v.delivered_t3)&&v.decision===null) return {group:'undecided',...base,...failure,status:v.outcome==='blocked'?'blocked':'finished',finished_at:v.finished_at,updated_at:v.finished_at,next:[`dalan decide ${state.request_id} ${decideWords}`]};
   if(state.status==='cancelled'&&!v.read&&!v.cancelled_by_owner) return {group:'cancelled_unread',...base,...failure,...(v.failure_type==='expired'?{expired:true}:{}),status:state.status,reason:v.cancelled_reason,updated_at:v.cancelled_at,next:[get]};
-  if(state.status!=='finished'&&state.status!=='cancelled'&&v.unanswered_blocker) return {group:'question',...base,status:/^\s*QUESTION:/im.test(v.unanswered_blocker.text)?'question':'blocker',text:firstLine(v.unanswered_blocker.text),updated_at:v.unanswered_blocker.at,next:[get,`dalan note ${state.request_id} "..."`]};
+  if(state.status!=='finished'&&state.status!=='cancelled'&&v.unanswered_blocker) {
+    const question=/^\s*QUESTION:/im.test(v.unanswered_blocker.text);
+    const next=question?[
+      `dalan questions ${state.request_id} --json`,
+      'If the question has a non-clarification purpose, it is human-only: take the required operator action yourself.',
+      `Otherwise, answer the matching open question using its listed question_id: dalan answer ${state.request_id} QUESTION_ID "..." --json`,
+      `Only for a legacy progress note, after the lookup shows no matching identified question: dalan note ${state.request_id} "..." --json`,
+    ]:[`${get} --json`];
+    return {group:'question',...base,status:question?'question':'blocker',text:firstLine(v.unanswered_blocker.text),updated_at:v.unanswered_blocker.at,next};
+  }
   return null;
 }
 

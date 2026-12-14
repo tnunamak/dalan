@@ -27,6 +27,66 @@ for (const name of names) {
 for (const name of required) {
   if (!documents.has(name)) fail('Missing required document: ' + name);
 }
+// BEGIN companion contract assertions: also runnable against the single scoped document.
+const companion = documents.get('check-companion-inputs.md') ?? '';
+if (!/^Read the companion definition only from the owner-authorized check definition pinned to the job's base commit or a sealed owner offer bound to that base and check ID\./m.test(companion) ||
+    !/^Admission and preparation resolve that same immutable definition and pin; neither reads the worker's tree, patch, or a dirty checkout\./m.test(companion)) {
+  fail('check-companion-inputs.md: admission and preparation must share the authorized pinned definition, never the worker checkout');
+}
+if (!/^\- If present, the field is exactly one object, not a list\. Its \x60name\x60 must match \x60\^\[a-z\]\[a-z0-9_\]\{0,31\}\$\x60 as written, without normalization\./m.test(companion) ||
+    !/^Mount that single tree read-only at \x60\/companions\/<name>\x60 and set the fixed variable \x60DALAN_COMPANION_PATH=\/companions\/<name>\x60\./m.test(companion)) {
+  fail('check-companion-inputs.md: require one canonical companion name, mount and fixed environment variable');
+}
+if (!/^The store key is SHA-256 over the UTF-8 compact JSON encoding of this fixed-order tuple:\s*\x60\["dalan-companion-v1", repo, commit, deps_mode, lock_inputs, preparer_version, secret_filter_version, platform, runtime\]\x60\./m.test(companion) ||
+    !/^\x60platform\x60 includes OS, architecture and ABI; \x60runtime\x60 records the exact runtime and package-manager versions\./m.test(companion) ||
+    !/^Reuse requires an exact identity match and current authorization; otherwise report \x60dependencies_unprepared\x60, never a partial match\./m.test(companion)) {
+  fail('check-companion-inputs.md: the versioned full-identity cache key and exact-match refusal are required');
+}
+// END companion contract assertions.
+
+// Protect named core entry points from direct imports of owner configuration
+// and client/orchestration adapters. This is an import-direction guard, not a
+// claim that every existing transitive dependency has already been extracted.
+const guardedCore = new Set([
+  'src/store.mjs',
+  'src/admission-accuracy.mjs',
+  'src/dispatch-deadlines.mjs',
+  'src/claim-command-ledger.mjs',
+  'src/delegated-results-store.mjs',
+  'src/worker-runs.mjs',
+  'src/worker-claim-projection.mjs',
+]);
+const outsideCore = new Set([
+  'src/projects.mjs', 'src/env.mjs', 'src/paths.mjs', 'src/workers.mjs',
+  'src/default-home.mjs', 'src/requester-client-profile.mjs', 'src/setup.mjs',
+  'src/destinations/index.mjs', 'src/tool-registry.mjs', 'src/host-check-allowlist.mjs',
+  'src/mcp-stdio.mjs', 'src/mcp-tasks.mjs', 'src/server.mjs',
+]);
+// Exact existing direct edges, not exceptions for arbitrary future modules.
+const legacyStoreEdges = new Set([
+  'src/env.mjs', 'src/paths.mjs', 'src/workers.mjs', 'src/destinations/index.mjs',
+]);
+const assignmentInput = 'src/assignment-input.mjs';
+function localImportSpecifiers(source) {
+  // Repository ESM uses literal specifiers. Cover multiline imports, bare
+  // imports, export-from declarations and literal dynamic imports.
+  const edge = /(?:^[ \t]*(?:import|export)\s+(?:[^;'"]*?\s+from\s+)?|\bimport\s*\(\s*)(['"])(\.\.?\/[^'"\r\n]+)\1/gm;
+  return Array.from(source.matchAll(edge), match => match[2]);
+}
+for (const core of guardedCore) {
+  const file = resolve(root, core);
+  let source;
+  try { source = readFileSync(file, 'utf8'); }
+  catch (error) { fail(core + ': cannot read the guarded core module: ' + error.message); continue; }
+  for (const specifier of localImportSpecifiers(source)) {
+    const target = relative(root, resolve(dirname(file), specifier)).split(sep).join('/');
+    if (target === assignmentInput) guardedCore.add(target);
+    if (outsideCore.has(target) && !(core === 'src/store.mjs' && legacyStoreEdges.has(target))) {
+      fail(core + ': core must not import ' + target);
+    }
+    if (core === assignmentInput) fail(core + ': pinned input validation must not import ' + target);
+  }
+}
 let citations = 0;
 for (const [name, text] of documents) {
   // Every inline backtick span containing # is a path#symbol citation.

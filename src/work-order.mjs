@@ -122,7 +122,7 @@ export function reasonsFromError(error) {
         fix: error.suggested_scope_paths ? `add ${list(m[1]).join(', ')} to scope_paths (corrected scope_paths: ${JSON.stringify(error.suggested_scope_paths)}), or remove the mention from the brief` : `remove ${m[1]} from the brief, or name the repository file that scope_paths should hold`, ...(error.suggested_scope_paths ? { suggested_scope_paths: error.suggested_scope_paths } : {}) });
       else if ((m = /^(ambiguous (?:bare filename|abbreviated path)) "([^"]+)"/.exec(line))) out.push({ verdict: 'clarify', code: 'ambiguous_path', field: 'brief', message: line, candidates: candidatesIn(line),
         fix: `write the full repository path of the one you mean instead of "${m[2]}"` });
-      else if ((m = /^unknown bare filename "([^"]+)"/.exec(line))) out.push({ verdict: 'clarify', code: 'unknown_path', field: 'brief', message: line, candidates: [], fix: `write the full repository path of ${m[1]} (a new file needs its full path, in output_paths)` });
+      else if ((m = /^unknown bare filename "([^"]+)"/.exec(line))) out.push({ verdict: 'clarify', code: 'unknown_path', field: 'brief', message: line, candidates: [], fix: `write the full repository path of ${m[1]} (use output_paths for a new file); attach the source if outside the checkout, or use external:${m[1]} for context only` });
     }
     return out;
   }

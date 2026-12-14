@@ -169,6 +169,30 @@ export function writeAgentFile(file, text) {
   return true;
 }
 
+// An offline preview is not approval to replace a generated or edited plist.
+export function preflightAgentPreview(file, text) {
+  const existing = readOwnedAgentFile(file);
+  if (existing !== null && existing !== text) {
+    fail(`offline unit preview will not replace a different file: ${file}`);
+  }
+  return existing === null;
+}
+
+export function writeAgentPreviewFile(file, text) {
+  if (!preflightAgentPreview(file, text)) return false;
+  return withStagedPlist(file, text, temp => {
+    try {
+      // Publish the finished bytes exclusively. A different file appearing
+      // between inspection and publication is never overwritten.
+      fs.linkSync(temp, file);
+      return true;
+    } catch (error) {
+      if (error.code === 'EEXIST' && !preflightAgentPreview(file, text)) return false;
+      throw error;
+    }
+  });
+}
+
 export function lintPlist(file, { spawn = spawnSync } = {}) {
   const result = spawn('plutil', ['-lint', file], { encoding: 'utf8' });
   if (result.error) return result.error.code === 'ENOENT' ? null : false;
