@@ -27,7 +27,7 @@ function fixture(overrides = {}) {
   const seams = {
     latestRelease: async () => release,
     installRelease: async (_home, r) => { events.push('install'); const candidate = path.join(home, 'versions', r.version, 'node_modules', '@tnunamak', 'dalan'); fs.mkdirSync(candidate, { recursive: true }); fs.writeFileSync(path.join(candidate, 'package.json'), JSON.stringify({ name: '@tnunamak/dalan', version: r.version })); return candidate; },
-    probeService: async home => ({ version: JSON.parse(fs.readFileSync(path.join(fs.realpathSync(path.join(home, 'current')), 'package.json'), 'utf8')).version, catalogs: { codex: [{ name: 'ping', inputSchema: { type: 'object' } }] } }),
+    probeService: async home => ({ version: JSON.parse(fs.readFileSync(path.join(fs.realpathSync(path.join(home, 'current')), 'package.json'), 'utf8')).version, catalogs: { codex: [{ name: 'ping', inputSchema: { type: 'object' } }] }, enable_workspace: false }),
     probeCandidate: async () => ({ version: '0.7.0', catalogs: { codex: [{ name: 'ping', inputSchema: { type: 'object' } }] } }),
     controlService: async (_receipt, action) => { events.push(action); },
     ...overrides,
@@ -320,7 +320,7 @@ try {
   }
   {
     const changed = { codex: [{ name: 'new-tool' }] };
-    const f = fixture({ probeService: async home => ({ version: JSON.parse(fs.readFileSync(path.join(fs.realpathSync(path.join(home, 'current')), 'package.json'), 'utf8')).version, catalogs: fs.realpathSync(path.join(home, 'current')).includes('0.7.0') ? changed : { codex: [{ name: 'ping', inputSchema: { type: 'object' } }] } }), probeCandidate: async () => ({ version: '0.7.0', catalogs: changed }) });
+    const f = fixture({ probeService: async home => ({ enable_workspace: false, version: JSON.parse(fs.readFileSync(path.join(fs.realpathSync(path.join(home, 'current')), 'package.json'), 'utf8')).version, catalogs: fs.realpathSync(path.join(home, 'current')).includes('0.7.0') ? changed : { codex: [{ name: 'ping', inputSchema: { type: 'object' } }] } }), probeCandidate: async () => ({ version: '0.7.0', catalogs: changed }) });
     const r = await updateService({ home: f.home }, f.seams);
     assert.equal(r.outcome, 'connector_refresh_required'); assert.ok(!f.events.includes('stop'));
   }
@@ -328,7 +328,7 @@ try {
     const original = [{ name: 'ping', inputSchema: { type: 'object', properties: {} } }];
     const changed = [{ name: 'ping', inputSchema: { type: 'object', properties: { request_id: { type: 'string' } }, required: ['request_id'] } }];
     const f = fixture({
-      probeService: async () => ({ version: '0.6.0', catalogs: { codex: original, muse: original } }),
+      probeService: async () => ({ enable_workspace: false, version: '0.6.0', catalogs: { codex: original, muse: original } }),
       probeCandidate: async () => ({ version: '0.7.0', catalogs: { codex: original, muse: changed } }),
     });
     // A worker added after install is absent from the receipt but still must be checked.
@@ -339,7 +339,7 @@ try {
   }
   {
     const changed = { codex: [{ name: 'new-tool' }] };
-    const f = fixture({ probeService: async home => ({ version: JSON.parse(fs.readFileSync(path.join(fs.realpathSync(path.join(home, 'current')), 'package.json'), 'utf8')).version, catalogs: fs.realpathSync(path.join(home, 'current')).includes('0.7.0') ? changed : { codex: [{ name: 'ping', inputSchema: { type: 'object' } }] } }), probeCandidate: async () => ({ version: '0.7.0', catalogs: changed }) });
+    const f = fixture({ probeService: async home => ({ enable_workspace: false, version: JSON.parse(fs.readFileSync(path.join(fs.realpathSync(path.join(home, 'current')), 'package.json'), 'utf8')).version, catalogs: fs.realpathSync(path.join(home, 'current')).includes('0.7.0') ? changed : { codex: [{ name: 'ping', inputSchema: { type: 'object' } }] } }), probeCandidate: async () => ({ version: '0.7.0', catalogs: changed }) });
     const r = await updateService({ home: f.home, yes: true }, f.seams);
     assert.equal(r.outcome, 'updated');
   }
@@ -356,7 +356,7 @@ try {
       if (options?.timeout !== undefined) timeouts.push(options.timeout);
       const version = JSON.parse(fs.readFileSync(path.join(receipt.repo, 'package.json'), 'utf8')).version;
       if (version === '0.7.0') { candidateHealthAttempts++; throw new Error('candidate admin unavailable'); }
-      return { version: '0.6.0', catalogs: { codex: [{ name: 'ping', inputSchema: { type: 'object' } }] } };
+      return { enable_workspace: false, version: '0.6.0', catalogs: { codex: [{ name: 'ping', inputSchema: { type: 'object' } }] } };
     } });
     await assert.rejects(updateService({ home: f.home, yes: true }, { ...f.seams, healthTimeoutMs: 80 }), /candidate admin unavailable/);
     assert.ok(candidateHealthAttempts <= 3, `candidate health retried ${candidateHealthAttempts} times`);
@@ -383,7 +383,7 @@ try {
   {
     let probes = 0;
     const f = fixture({
-      probeService: async home => { if (++probes >= 3) throw new Error('old service unhealthy'); return { version: JSON.parse(fs.readFileSync(path.join(fs.realpathSync(path.join(home, 'current')), 'package.json'), 'utf8')).version, catalogs: { codex: [{ name: 'ping', inputSchema: { type: 'object' } }] } }; },
+      probeService: async home => { if (++probes >= 3) throw new Error('old service unhealthy'); return { enable_workspace: false, version: JSON.parse(fs.readFileSync(path.join(fs.realpathSync(path.join(home, 'current')), 'package.json'), 'utf8')).version, catalogs: { codex: [{ name: 'ping', inputSchema: { type: 'object' } }] } }; },
       controlService: async (_receipt, action) => { f.events.push(action); if (action === 'restart' && f.events.filter(x => x === 'restart').length === 1) throw new Error('candidate restart failed'); },
     });
     await assert.rejects(updateService({ home: f.home, yes: true }, { ...f.seams, healthTimeoutMs: 100 }), /rollback failed: service health check timed out.*old service unhealthy/);
@@ -406,7 +406,7 @@ try {
     try {
       const seams = { ...f.seams, probeService: async (_home, receipt) => {
         if (receipt.repo.includes('/0.7.0/')) fs.writeFileSync(marker, 'candidate mutation');
-        return { version: receipt.repo.includes('/0.7.0/') ? '0.7.0' : '0.6.0', catalogs: { codex: [{ name: 'ping', inputSchema: { type: 'object' } }] } };
+        return { enable_workspace: false, version: receipt.repo.includes('/0.7.0/') ? '0.7.0' : '0.6.0', catalogs: { codex: [{ name: 'ping', inputSchema: { type: 'object' } }] } };
       } };
       await assert.rejects(updateService({ home: f.home }, seams), /committed journal rename failed/);
     } finally { fs.renameSync = rename; }
@@ -428,7 +428,7 @@ try {
     try {
       const seams = { ...f.seams, probeService: async (_home, receipt) => {
         if (receipt.repo.includes('/0.7.0/')) fs.writeFileSync(marker, 'candidate mutation');
-        return { version: receipt.repo.includes('/0.7.0/') ? '0.7.0' : '0.6.0', catalogs: { codex: [{ name: 'ping', inputSchema: { type: 'object' } }] } };
+        return { enable_workspace: false, version: receipt.repo.includes('/0.7.0/') ? '0.7.0' : '0.6.0', catalogs: { codex: [{ name: 'ping', inputSchema: { type: 'object' } }] } };
       } };
       result = await updateService({ home: f.home }, seams);
     } finally { fs.renameSync = rename; }
@@ -452,7 +452,7 @@ try {
     try {
       const seams = { ...f.seams, probeService: async (_home, receipt) => {
         if (receipt.repo.includes('/0.7.0/')) fs.writeFileSync(marker, 'candidate mutation');
-        return { version: receipt.repo.includes('/0.7.0/') ? '0.7.0' : '0.6.0', catalogs: { codex: [{ name: 'ping', inputSchema: { type: 'object' } }] } };
+        return { enable_workspace: false, version: receipt.repo.includes('/0.7.0/') ? '0.7.0' : '0.6.0', catalogs: { codex: [{ name: 'ping', inputSchema: { type: 'object' } }] } };
       } };
       await assert.rejects(updateService({ home: f.home }, seams), /commit state is uncertain/);
     } finally { fs.renameSync = rename; }
@@ -568,7 +568,7 @@ try {
     fs.writeFileSync(unitFile, `[Service]\nWorkingDirectory=${legacyRepo}${slash}\nExecStart=${misoNode} ${path.join(legacyRepo, 'src/server.mjs')}\n`, { mode: 0o600 });
     let probedWith; const previousXdg = process.env.XDG_CONFIG_HOME; process.env.XDG_CONFIG_HOME = xdg;
     try {
-      f.seams.probeService = async home => ({ version: fs.existsSync(path.join(home, 'current')) && fs.realpathSync(path.join(home, 'current')).includes('0.7.0') ? '0.7.0' : '0.6.0', catalogs: { codex: [{ name: 'ping', inputSchema: { type: 'object' } }] } });
+      f.seams.probeService = async home => ({ enable_workspace: false, version: fs.existsSync(path.join(home, 'current')) && fs.realpathSync(path.join(home, 'current')).includes('0.7.0') ? '0.7.0' : '0.6.0', catalogs: { codex: [{ name: 'ping', inputSchema: { type: 'object' } }] } });
       f.seams.probeCandidate = async (_home, receipt) => { probedWith = receipt; return { version: '0.7.0', catalogs: { codex: [{ name: 'ping', inputSchema: { type: 'object' } }] } }; };
       const r = await updateService({ home: f.home }, f.seams);
       assert.equal(r.outcome, 'updated');

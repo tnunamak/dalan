@@ -68,7 +68,7 @@ function fixture(t, { oldVersion = '1.0.0', newVersion = '1.0.1' } = {}) {
   const seams = {
     latestRelease: async () => ({ name: '@tnunamak/dalan', version: newVersion, dist: { integrity: 'sha512-fixture' } }),
     installRelease: async () => candidate,
-    probeService: async () => ({ version: oldVersion, catalogs }),
+    probeService: async () => ({ version: oldVersion, catalogs, enable_workspace: false }),
     probeCandidate: async () => ({ version: newVersion, catalogs }),
     controlService: async (_receipt, action) => { calls.push(action); },
     healthTimeoutMs: 500,
@@ -81,7 +81,7 @@ function fixture(t, { oldVersion = '1.0.0', newVersion = '1.0.1' } = {}) {
 test('the journal names the release allowed to serve at each phase', async t => {
   const f = fixture(t), seen = [];
   f.seams.controlService = async (_r, action) => { f.calls.push(action); seen.push([f.calls.length, action, f.journal()?.phase, f.journal()?.fence_release]); };
-  f.seams.probeService = async () => ({ version: seen.some(x => x[1] === 'restart') ? '1.0.1' : '1.0.0', catalogs: f.catalogs });
+  f.seams.probeService = async () => ({ version: seen.some(x => x[1] === 'restart') ? '1.0.1' : '1.0.0', catalogs: f.catalogs, enable_workspace: false });
   assert.equal((await updateService({ home: f.home }, f.seams)).outcome, 'updated');
   const stop = seen.find(x => x[1] === 'stop'), restart = seen.find(x => x[1] === 'restart');
   assert.deepEqual([stop[2], stop[3]], ['prepared', '1.0.0']);
@@ -99,17 +99,26 @@ test('a rollback moves the fence back to the old release before the old release 
   assert.deepEqual(fences, ['1.0.1', '1.0.0'], 'candidate restart is fenced to the candidate, the rollback restart to the old release');
 });
 
-// The service-check reply carries the identity fields the updater compares.
-test('cutoverMismatch compares only the fields both sides report', async () => {
+// The service-check reply carries the identity fields the updater compares. A promise that exists is never skipped.
+test('cutoverMismatch treats a missing or wrong-typed field as a mismatch wherever a promise exists', async () => {
   const { cutoverMismatch } = await import('../src/service-update.mjs');
   const want = { schemaTo: 83, issuer: 'kid-1', workspace: true };
-  assert.equal(cutoverMismatch({}, want), null, 'an old bridge reporting nothing is not compared');
-  assert.equal(cutoverMismatch({ schema_version: 83, issuer_generation: 'kid-1', enable_workspace: true }, want), null);
-  assert.equal(cutoverMismatch({ schema_version: 82 }, want)[0], 'candidate_schema_mismatch');
-  assert.equal(cutoverMismatch({ issuer_generation: 'kid-2' }, want)[0], 'candidate_issuer_mismatch');
-  assert.equal(cutoverMismatch({ issuer_generation: null }, want)[0], 'candidate_issuer_mismatch');
-  assert.equal(cutoverMismatch({ enable_workspace: false }, want)[0], 'candidate_workspace_mismatch');
-  assert.equal(cutoverMismatch({ schema_version: 99 }, { issuer: 'kid-1' }), null, 'no rehearsal, no schema promise');
+  const good = { schema_version: 83, issuer_generation: 'kid-1', enable_workspace: true };
+  assert.equal(cutoverMismatch(good, want), null);
+  assert.equal(cutoverMismatch({}, want)[0], 'candidate_schema_mismatch', 'a reply that reports nothing is not trusted');
+  assert.equal(cutoverMismatch({ ...good, schema_version: 82 }, want)[0], 'candidate_schema_mismatch');
+  assert.equal(cutoverMismatch({ ...good, schema_version: '83' }, want)[0], 'candidate_schema_mismatch', 'wrong type');
+  assert.equal(cutoverMismatch({ ...good, schema_version: undefined }, want)[0], 'candidate_schema_mismatch');
+  assert.equal(cutoverMismatch({ ...good, issuer_generation: 'kid-2' }, want)[0], 'candidate_issuer_mismatch');
+  assert.equal(cutoverMismatch({ ...good, issuer_generation: null }, want)[0], 'candidate_issuer_mismatch');
+  assert.equal(cutoverMismatch({ ...good, issuer_generation: undefined }, want)[0], 'candidate_issuer_mismatch');
+  assert.equal(cutoverMismatch({ ...good, enable_workspace: false }, want)[0], 'candidate_workspace_mismatch');
+  assert.equal(cutoverMismatch({ ...good, enable_workspace: undefined }, want)[0], 'candidate_workspace_mismatch');
+  assert.equal(cutoverMismatch({ ...good, enable_workspace: 'true' }, want)[0], 'candidate_workspace_mismatch', 'wrong type');
+  assert.equal(cutoverMismatch({ enable_workspace: false }, { workspace: undefined }), null, 'workspace off and reported off');
+  assert.equal(cutoverMismatch({}, { workspace: false })[0], 'candidate_workspace_mismatch', 'the workspace gate is always promised');
+  // Only a missing promise skips a leg.
+  assert.equal(cutoverMismatch({ schema_version: 99, enable_workspace: true }, { issuer: null, workspace: true }), null, 'no rehearsal and no issuer key: no schema or issuer promise');
 });
 
 // schema and issuer mismatches need a promise to break: the issuer promise comes from the pre-switch live service.
@@ -122,13 +131,35 @@ for (const [field, outcome, live] of [
     let switched = false;
     f.seams.controlService = async (_r, action) => { f.calls.push(action); if (action === 'restart' && !switched) switched = true; else if (action === 'restart') switched = 'back'; };
     f.seams.probeService = async () => switched === true
-      ? { version: '1.0.1', catalogs: f.catalogs, ...live }
+      ? { version: '1.0.1', catalogs: f.catalogs, issuer_generation: 'kid-old', enable_workspace: false, ...live }
       : { version: '1.0.0', catalogs: f.catalogs, issuer_generation: 'kid-old', enable_workspace: false };
     await assert.rejects(updateService({ home: f.home }, f.seams));
     assert.equal(f.result().outcome, outcome);
     assert.equal(fs.realpathSync(path.join(f.home, 'current')), f.oldRepo, 'old release selected again');
     assert.equal(f.journal(), null, 'the rollback finished');
-    assert.deepEqual(f.calls.slice(-4), ['stop', 'stop', 'daemon-reload', 'restart'].slice(0, 4).length ? f.calls.slice(-4) : []);
+    assert.deepEqual(f.calls, ['stop', 'daemon-reload', 'restart', 'stop', 'daemon-reload', 'restart'], 'switch, then the rollback stops, reloads and restarts');
+  });
+}
+
+// A candidate whose service-check omits or mis-types a promised field is not trusted: the update rolls back.
+for (const [name, live] of [
+  ['the wrong schema', { schema_version: 82 }],
+  ['no schema version at all', { schema_version: undefined }],
+  ['a schema version of the wrong type', { schema_version: '83' }],
+]) {
+  test(`a candidate reporting ${name} after the switch rolls back with candidate_schema_mismatch`, async t => {
+    const f = fixture(t);
+    f.seams.rehearseMigration = async () => ({ schema_from: 82, schema_to: 83, ok: true });
+    let restarts = 0;
+    f.seams.controlService = async (_r, action) => { f.calls.push(action); if (action === 'restart') restarts++; };
+    f.seams.probeService = async () => restarts === 1
+      ? { version: '1.0.1', catalogs: f.catalogs, schema_version: 83, enable_workspace: false, ...live }
+      : { version: '1.0.0', catalogs: f.catalogs, schema_version: 82, enable_workspace: false };
+    await assert.rejects(updateService({ home: f.home }, f.seams));
+    assert.equal(f.result().outcome, 'candidate_schema_mismatch');
+    assert.equal(fs.realpathSync(path.join(f.home, 'current')), f.oldRepo, 'old release selected again');
+    assert.equal(f.journal(), null, 'the rollback finished');
+    assert.equal(restarts, 2, 'the candidate started, then the old release came back');
   });
 }
 
@@ -213,7 +244,7 @@ test('a successful rehearsal is recorded, and a schema that differs from it roll
   ok.seams.rehearseMigration = async () => ({ schema_from: 82, schema_to: 83, ok: true });
   let up = false;
   ok.seams.controlService = async (_r, action) => { ok.calls.push(action); if (action === 'restart') up = true; };
-  ok.seams.probeService = async () => up ? { version: '1.0.1', catalogs: ok.catalogs, schema_version: 83 } : { version: '1.0.0', catalogs: ok.catalogs, schema_version: 82 };
+  ok.seams.probeService = async () => up ? { version: '1.0.1', catalogs: ok.catalogs, schema_version: 83, enable_workspace: false } : { version: '1.0.0', catalogs: ok.catalogs, schema_version: 82, enable_workspace: false };
   const done = await updateService({ home: ok.home }, ok.seams);
   assert.deepEqual(done.migration_rehearsal, { schema_from: 82, schema_to: 83, ok: true });
   assert.deepEqual(ok.result().migration_rehearsal, { schema_from: 82, schema_to: 83, ok: true });
@@ -222,7 +253,7 @@ test('a successful rehearsal is recorded, and a schema that differs from it roll
   bad.seams.rehearseMigration = async () => ({ schema_from: 82, schema_to: 83, ok: true });
   let back = 0;
   bad.seams.controlService = async (_r, action) => { bad.calls.push(action); if (action === 'restart') back++; };
-  bad.seams.probeService = async () => back === 1 ? { version: '1.0.1', catalogs: bad.catalogs, schema_version: 82 } : { version: '1.0.0', catalogs: bad.catalogs, schema_version: 82 };
+  bad.seams.probeService = async () => back === 1 ? { version: '1.0.1', catalogs: bad.catalogs, schema_version: 82, enable_workspace: false } : { version: '1.0.0', catalogs: bad.catalogs, schema_version: 82, enable_workspace: false };
   await assert.rejects(updateService({ home: bad.home }, bad.seams));
   assert.equal(bad.result().outcome, 'candidate_schema_mismatch');
   assert.equal(fs.realpathSync(path.join(bad.home, 'current')), bad.oldRepo);
@@ -235,7 +266,7 @@ test('the update result records the drain reply and what stays uncertain across 
   const f = fixture(t);
   let up = false;
   f.seams.controlService = async (_r, action) => { f.calls.push(action); if (action === 'restart') up = true; };
-  f.seams.probeService = async () => ({ version: up ? '1.0.1' : '1.0.0', catalogs: f.catalogs, restart_drain: true });
+  f.seams.probeService = async () => ({ version: up ? '1.0.1' : '1.0.0', catalogs: f.catalogs, restart_drain: true, enable_workspace: false });
   const drain = { phase: 'sealed', already_quiesced: false, in_flight_at_start: { admitted_in_flight: 2, delivery_in_flight: 1, host_checks_unverified: 0 }, in_flight_at_seal: { admitted_in_flight: 0, delivery_in_flight: 0, host_checks_unverified: 0 } };
   f.seams.sealServiceRestart = async () => drain;
   f.seams.carriedUncertain = () => ({ uncertain_deliveries: 3, uncertain_deliveries_terminal: 1 });
@@ -249,7 +280,7 @@ test('old uncertain rows do not block an update, and a bridge that cannot report
   const f = fixture(t);
   let up = false;
   f.seams.controlService = async (_r, action) => { f.calls.push(action); if (action === 'restart') up = true; };
-  f.seams.probeService = async () => ({ version: up ? '1.0.1' : '1.0.0', catalogs: f.catalogs });
+  f.seams.probeService = async () => ({ version: up ? '1.0.1' : '1.0.0', catalogs: f.catalogs, enable_workspace: false });
   f.seams.carriedUncertain = () => { throw new Error('unreadable'); };
   const done = await updateService({ home: f.home }, f.seams);
   assert.equal(done.outcome, 'updated');

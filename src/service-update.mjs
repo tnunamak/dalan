@@ -462,11 +462,13 @@ function recordResult(file, result, startedAtMs) {
   }
 }
 const UPDATE_FAILURES = new Set(['rolled_back', 'rollback_failed', 'commit_uncertain', 'candidate_migration_failed', 'candidate_schema_mismatch', 'candidate_issuer_mismatch', 'candidate_workspace_mismatch']);
-// After the switch, the running service must carry the identity the update promised. Only fields both sides report are compared.
+// After the switch, the running service must carry the identity the update promised. A promise that exists is checked
+// against what the service reported: a field it left out, or sent as the wrong type, is a mismatch, never a skip.
+// A leg is skipped only when there is no promise (no rehearsal schema, no issuer key on the old service).
 export function cutoverMismatch(live, { schemaTo, issuer, workspace }) {
-  if (Number.isInteger(schemaTo) && Number.isInteger(live.schema_version) && live.schema_version !== schemaTo) return ['candidate_schema_mismatch', `schema ${live.schema_version}, expected ${schemaTo}`];
-  if (typeof issuer === 'string' && live.issuer_generation !== undefined && live.issuer_generation !== issuer) return ['candidate_issuer_mismatch', 'the issuer key generation changed'];
-  if (typeof live.enable_workspace === 'boolean' && live.enable_workspace !== !!workspace) return ['candidate_workspace_mismatch', `workspace gate ${live.enable_workspace}, expected ${!!workspace}`];
+  if (Number.isInteger(schemaTo) && live.schema_version !== schemaTo) return ['candidate_schema_mismatch', Number.isInteger(live.schema_version) ? `schema ${live.schema_version}, expected ${schemaTo}` : `did not report its schema version, expected ${schemaTo}`];
+  if (typeof issuer === 'string' && live.issuer_generation !== issuer) return ['candidate_issuer_mismatch', typeof live.issuer_generation === 'string' ? 'the issuer key generation changed' : 'did not report its issuer key generation'];
+  if (live.enable_workspace !== !!workspace) return ['candidate_workspace_mismatch', typeof live.enable_workspace === 'boolean' ? `workspace gate ${live.enable_workspace}, expected ${!!workspace}` : `did not report its workspace gate, expected ${!!workspace}`];
   return null;
 }
 function failedUpdate(error, phase) {
