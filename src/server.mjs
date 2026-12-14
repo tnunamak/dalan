@@ -1443,6 +1443,10 @@ async function handOffOnPoll(principal,connectionId,freeSlots,signal) {
     return offer?.grant?{replay:{...offer.grant,replay:true}}:offer;
   }
   const offer=async()=>{
+    // W1: while a failure exchange waits for ready_at, the pull gets no grant. Inside the window the grant is the exchange's.
+    const exchange=store.w1Exchanges.openFor(worker,subject,connectionId);
+    if(exchange&&Date.now()<Date.parse(exchange.ready_at)) return null;
+    if(exchange&&!store.w1Exchanges.mayGrant(exchange)) store.w1Exchanges.dispose(exchange.finish_key,'expired');
     const pending=store.db.prepare(`SELECT c.* FROM claims c JOIN assignments a USING(request_id)
       JOIN pending_handoff_starts p ON p.request_id=c.request_id AND p.claim_id=c.claim_id AND p.epoch=c.epoch
       WHERE c.worker=? AND c.subject=? AND c.connection_id IS ? AND c.state='active'
@@ -1450,14 +1454,15 @@ async function handOffOnPoll(principal,connectionId,freeSlots,signal) {
       ORDER BY +c.claimed_at,c.rowid`).all(worker,subject,connectionId).find(c=>!store.leaseExpired(c));
     if(pending) return {replay:handoffReplay(pending,store)};
     const pickup=batchRoom(principal,freeSlots);
-    if(pickup.next<=0||phaseTrace.handoffBackingOff(worker)) return null;
+    if(pickup.next<=0||phaseTrace.handoffBackingOff(worker)) { if(exchange) store.w1Exchanges.dispose(exchange.finish_key,'held'); return null; }
     const next=pickup.ready.find(row=>!store.handoffLapsed(row.request_id,worker));
-    if(!next) return null;
+    if(!next) { if(exchange) store.w1Exchanges.dispose(exchange.finish_key,'no_matching_work'); return null; }
     try {
       const runCap=store.pollHandoffRunCap(worker,subject);
       const grant=await tool('claim',{request_id:next.request_id,claimant:worker,
         acquisition_id:`${HANDOFF_ACQUISITION_PREFIX}poll-${randomUUID()}`,lease_ms:store.handoffWorkingLeaseMs(worker)},
         principal,undefined,signal,null,null,Math.min(HANDOFF_START_MS,setting.idleLeaseMs??Infinity),runCap);
+      if(exchange&&store.w1Exchanges.mayGrant(exchange)) store.w1Exchanges.dispose(exchange.finish_key,grant?.claim_id?'granted':'no_matching_work',grant?.claim_id?grant.request_id:null);
       return grant?.claim_id?{grant:{request_id:grant.request_id,claim_id:grant.claim_id,lease_expires_at:grant.lease_expires_at,...runCapFields(grant)}}:null;
     } catch(error) {
       log({kind:'poll_handoff_error',worker,reason:redactNote(String(error?.message??error))});
@@ -1537,7 +1542,32 @@ async function runHandoff({principal,requestId,claimId,waitMs,maxJobs=1,maxNewJo
     }
   } catch(error) { log({kind:'finish_handoff_error',request_id:requestId,reason:redactNote(String(error?.message??error))}); return jobs.length?{jobs}:{}; }
 }
-async function finishReply(reply,{principal,requestId,claimId,signal}) {
+// W1 finish exchange (v3 W1.1). The ledger records one exchange per accepted finish; grants still run through claim().
+// W1 v3-silent: "safely resolved job-local failure" is a finish with outcome 'failed'; its exchange opens 30 s later.
+function openFinishExchange({principal,requestId,claimId,outcome,signal}) {
+  try {
+    const held=store.db.prepare('SELECT epoch,connection_id FROM claims WHERE request_id=? AND claim_id=?').get(requestId,claimId);
+    if(!held) return null;
+    const connectionId=principal.builtin?(principal.connection_id??''):null;
+    const row=store.w1Exchanges.open({requestId,claimId,epoch:held.epoch,worker:principal.worker,subject:principal.subject,connectionId,
+      jobLocalFailure:outcome==='failed'});
+    if(row.disposition===null&&(signal?.aborted||(connectionId&&!store.connectionIsLive?.(connectionId))))
+      store.w1Exchanges.dispose(row.finish_key,'departed');
+    return store.w1Exchanges.get(row.finish_key);
+  } catch(error) { log({kind:'w1_exchange_error',request_id:requestId,reason:redactNote(String(error?.message??error))}); return null; }
+}
+const exchangeField=row=>row?{finish_exchange:store.w1Exchanges.view(store.w1Exchanges.get(row.finish_key))}:{};
+// No grant at this point is a typed zero, not another tenant's job or a second exchange. A failure retry before ready_at stays open.
+function disposeFinishExchange(row,{job,empty,principal,signal}) {
+  const key=row.finish_key,x=store.w1Exchanges;
+  if(job) return x.dispose(key,'granted',job.request_id);
+  if(signal?.aborted) return x.dispose(key,'departed');
+  if(store.paused()||quiescing()) return x.dispose(key,'stopped');
+  if(empty) return x.dispose(key,'no_matching_work');
+  const free=store.laneState(principal.subject,principal.worker,redeliveryLimits.laneCapacity,claimCapacity).free_lanes;
+  return x.dispose(key,free<=0||(batchClaimProfile&&phaseTrace.handoffBackingOff(principal.worker))?'held':'no_matching_work');
+}
+async function finishReply(reply,{principal,requestId,claimId,outcome,signal}) {
   const pausedReply = () => {
     if (!store.paused() && !quiescing()) return null;
     const {next_queued,next_action,...rest}=reply;
@@ -1550,10 +1580,15 @@ async function finishReply(reply,{principal,requestId,claimId,signal}) {
     // A batch worker can opt into multiple successors with its normal working lease.
     // Short idle-lease handoffs still award only one fresh job.
     const workingBatch=batchClaimProfile&&setting.maxJobs>1&&setting.lease==='working';
-    const recoverOnly=reply.duplicate===true||(batchClaimProfile&&setting.maxJobs>1&&!workingBatch);
+    // W1: one exchange per accepted finish. A replayed finish reads the original row and grants nothing more.
+    const exchange=openFinishExchange({principal,requestId,claimId,outcome,signal});
+    const exchangeOpen=!!exchange&&store.w1Exchanges.mayGrant(exchange);
+    const recoverOnly=reply.duplicate===true||!!exchange&&!exchangeOpen||(batchClaimProfile&&setting.maxJobs>1&&!workingBatch);
     // Poll refill can add the next job after a start. Preserve replay of earlier larger cohorts.
     const maxNewJobs=setting.onPoll?1:setting.maxJobs;
     const {jobs,replays,empty,waited_ms}=await handOffNextJob({principal,requestId,claimId,waitMs:setting.waitMs,maxJobs:setting.maxJobs,maxNewJobs,idleLeaseMs:setting.idleLeaseMs,onlyWhenEmpty:setting.onlyWhenEmpty,recoverOnly,signal}),job=jobs?.[0];
+    if(exchangeOpen) disposeFinishExchange(exchange,{job:job??replays?.[0],empty,principal,signal});
+    reply={...reply,...exchangeField(exchange)};
     log({kind:'finish_handoff',request_id:requestId,next_request_id:job?.request_id??null,jobs:jobs?.length??0,result:job?'claimed':empty?'empty':'none',waited_ms:waited_ms??0});
     const {next_queued,next_action,...rest}=reply;
     const recovered=replays?.length?{handoff_replays:replays}:{};
@@ -2234,7 +2269,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
           cleanupFinishedWorkspace(requestId);
         }
         return finishReply({...receipt,...repaired.marks,...(busyIntake&&!receipt.duplicate&&!receipt.late
-          ?{verification_state:'not_run',verification_reason:'host_busy'}:{})},{principal,requestId,claimId,signal});
+          ?{verification_state:'not_run',verification_reason:'host_busy'}:{})},{principal,requestId,claimId,outcome:a.outcome,signal});
       }
     case 'list_files': await workspace.makeRoom(id(a.request_id));workspaceFence();return workspace.list(id(a.request_id),id(a.claim_id,'claim_id'),subject,a.path,a.limit??200,worker,a.cursor);
     case 'read_file': await workspace.makeRoom(id(a.request_id));workspaceFence();return workspace.read(id(a.request_id),id(a.claim_id,'claim_id'),subject,a.path,a.start_line??1,a.max_lines??200,worker);
@@ -3011,6 +3046,8 @@ const adminServer=http.createServer(async(req,res)=>{
       if(!operatorPeek)Object.assign(got,store.continuingAttribution(requestId));
       const offer=operatorPeek?store.offerView(requestId):store.ownerOfferView(requestId);
       if(offer)got.offer=offer;
+      const finishExchange=store.w1Exchanges.viewFor(requestId);
+      if(finishExchange)got.finish_exchange=finishExchange;
       const manifests=store.scopedInputManifests(requestId);
       if(manifests.length) got.scoped_input_manifests=manifests;
       if(req.method==='GET'&&url.searchParams.get('admission')==='1'&&got.status==='queued') {
@@ -3633,6 +3670,7 @@ function maintain() {
     sweepSkipped();
     sweepStaleLeases();
     store.expireAllocatorHolds();
+    store.w1Exchanges.sweep(id=>!store.connectionIsLive||store.connectionIsLive(id));
     store.retireUnknownSubscriptions();
   } catch(error) { log({kind:'maintenance_error',reason:error.message}); }
 }

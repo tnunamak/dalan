@@ -1,0 +1,85 @@
+// W1 finish exchange (v3 W1.1): one 120 s exchange per accepted finish, persisted on the bridge DB.
+// The ledger only records the exchange and its typed disposition. Every grant still goes through Store.claim().
+export const W1_EXCHANGE_MS=120_000;
+export const W1_RETRY_DELAY_MIN_MS=30_000;
+export const W1_DISPOSITIONS=Object.freeze(['granted','no_matching_work','expired','held','stopped','departed']);
+
+// Pending-start is a verified per-route policy, not a universal 30 s / 90 s. Those two stay as the proposed default
+// and ceiling on a qualified fast route. W1 v3-silent: which routes are "qualified fast": none until a route record
+// says so, so every route keeps today's start bound and the row records the policy name that applied.
+export const W1_PENDING_START_POLICY=Object.freeze({default_ms:30_000,ceiling_ms:90_000,qualified_routes:Object.freeze({})});
+export const W1_LEGACY_START_POLICY='legacy_start_bound';
+
+// Clamp to the earlier of the policy bound, the job deadline, the grant lease and the run cap (absolute ms or null).
+export function pendingStartBound({worker,legacyBoundMs,atMs,jobDeadlineMs=null,leaseDeadlineMs=null,runCapMs=null,policy=W1_PENDING_START_POLICY}) {
+  const route=Object.hasOwn(policy.qualified_routes,worker)?policy.qualified_routes[worker]:null;
+  const base=route?Math.min(route.pending_start_ms??policy.default_ms,policy.ceiling_ms):legacyBoundMs;
+  const bound=Math.max(0,Math.min(base,...[jobDeadlineMs,leaseDeadlineMs,runCapMs].filter(Number.isFinite).map(t=>t-atMs)));
+  return {bound_ms:bound,policy:route?`qualified:${worker}`:W1_LEGACY_START_POLICY};
+}
+
+export function migrateW1Exchanges(db) {
+  db.exec(`CREATE TABLE IF NOT EXISTS w1_exchanges(
+    finish_key TEXT PRIMARY KEY,
+    request_id TEXT NOT NULL,
+    worker TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    connection_id TEXT,
+    profile TEXT NOT NULL DEFAULT '',
+    opened_at TEXT NOT NULL,
+    ready_at TEXT NOT NULL,
+    ends_at TEXT NOT NULL,
+    taken_request_id TEXT,
+    disposition TEXT CHECK(disposition IN ('granted','no_matching_work','expired','held','stopped','departed')),
+    disposed_at TEXT);
+    CREATE INDEX IF NOT EXISTS w1_exchanges_request ON w1_exchanges(request_id);
+    CREATE INDEX IF NOT EXISTS w1_exchanges_open ON w1_exchanges(worker,subject) WHERE disposition IS NULL;`);
+  if(!db.prepare("SELECT 1 FROM pragma_table_info('start_deadlines') WHERE name='policy'").get()&&
+    db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='start_deadlines'").get())
+    db.exec('ALTER TABLE start_deadlines ADD COLUMN policy TEXT');
+}
+
+export const finishKey=(requestId,claimId,epoch)=>`${requestId}\0${claimId}\0${epoch}`;
+const iso=ms=>new Date(ms).toISOString();
+
+export class W1Exchanges {
+  constructor(db,nowMs) { this.db=db; this.nowMs=nowMs; }
+  // One row per finish: a replayed finish reads the original and never opens or grants again.
+  open({requestId,claimId,epoch,worker,subject,connectionId=null,profile='',jobLocalFailure=false}) {
+    const key=finishKey(requestId,claimId,epoch),at=this.nowMs();
+    this.db.prepare(`INSERT OR IGNORE INTO w1_exchanges(finish_key,request_id,worker,subject,connection_id,profile,opened_at,ready_at,ends_at)
+      VALUES(?,?,?,?,?,?,?,?,?)`).run(key,requestId,worker,subject,connectionId,profile,iso(at),
+      iso(at+(jobLocalFailure?W1_RETRY_DELAY_MIN_MS:0)),iso(at+W1_EXCHANGE_MS));
+    return this.get(key);
+  }
+  get(key) { return this.db.prepare('SELECT * FROM w1_exchanges WHERE finish_key=?').get(key); }
+  // True only while the exchange may still grant: undisposed, past ready_at, before ends_at.
+  mayGrant(row,at=this.nowMs()) { return !!row&&row.disposition===null&&at>=Date.parse(row.ready_at)&&at<Date.parse(row.ends_at); }
+  dispose(key,disposition,takenRequestId=null) {
+    if(!W1_DISPOSITIONS.includes(disposition)) throw new Error(`unknown exchange disposition ${disposition}`);
+    const at=this.nowMs();
+    return this.db.prepare('UPDATE w1_exchanges SET disposition=?,taken_request_id=?,disposed_at=? WHERE finish_key=? AND disposition IS NULL')
+      .run(disposition,takenRequestId,iso(at),key).changes===1;
+  }
+  // The undisposed exchange of this exact worker/subject/connection (a same-run pull).
+  openFor(worker,subject,connectionId=null) {
+    return this.db.prepare(`SELECT * FROM w1_exchanges WHERE worker=? AND subject=? AND connection_id IS ? AND disposition IS NULL
+      ORDER BY opened_at,rowid LIMIT 1`).get(worker,subject,connectionId);
+  }
+  // No timer acquires for a departed worker: a sweep only writes typed zeros.
+  sweep(connectionLive=()=>true) {
+    const at=this.nowMs();
+    for(const row of this.db.prepare('SELECT * FROM w1_exchanges WHERE disposition IS NULL').all()) {
+      if(at>=Date.parse(row.ends_at)) this.dispose(row.finish_key,'expired');
+      else if(row.connection_id&&!connectionLive(row.connection_id)) this.dispose(row.finish_key,'departed');
+    }
+  }
+  view(row) {
+    return row?{exchange:'w1',opened_at:row.opened_at,ready_at:row.ready_at,ends_at:row.ends_at,
+      disposition:row.disposition??'open',...(row.taken_request_id?{taken_request_id:row.taken_request_id}:{}),
+      ...(row.disposed_at?{disposed_at:row.disposed_at}:{})}:null;
+  }
+  viewFor(requestId) {
+    return this.view(this.db.prepare('SELECT * FROM w1_exchanges WHERE request_id=? ORDER BY opened_at DESC,rowid DESC LIMIT 1').get(requestId));
+  }
+}

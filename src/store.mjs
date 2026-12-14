@@ -1,4 +1,5 @@
 import {recordSubmitAdmission,setupAdmissionAccuracy} from './admission-accuracy.mjs';
+import { W1Exchanges, migrateW1Exchanges, pendingStartBound } from './w1-exchange-ledger.mjs';
 import { DispatchDeadlines, migrateDispatchDeadlines, pickupAge } from './dispatch-deadlines.mjs';
 import { migratePickupEvidence } from './pickup-evidence.mjs';
 import { assignmentInput } from './assignment-input.mjs';
@@ -647,6 +648,7 @@ export class Store {
         CREATE INDEX IF NOT EXISTS artifacts_upload_stage_request ON artifacts(request_id)
           WHERE kind='upload' AND sealed=0;`);
       this.deadlines=new DispatchDeadlines(this.db,{observeSettlements:options.observeDispatchDeadlineSettlements===true});
+      this.w1Exchanges=new W1Exchanges(this.db,()=>this.nowMs());
       this.ensureReadIndexes();
       this.pullQueue=new PullQueue(this);
       this.initializeLeaseClock();
@@ -1449,6 +1451,7 @@ export class Store {
       migrateLocalAttachmentRoute(this.db);
       migrateLocalAttachmentVerifications(this.db);
       migrateW2ReturnJournal(this.db);
+      migrateW1Exchanges(this.db);
       migrateW2InboxPositions(this.db);
       migrateW2OwnerPolicy(this.db);
       migrateW2Installation(this.db);
@@ -6659,7 +6662,13 @@ export class Store {
     // A start is seen only through workspace reads, and a workspace exists only for a job with one pinned input.
     let workspace=false;
     try { assignmentInput(JSON.parse(a.payload)); workspace=true; } catch { /* no workspace: the start cannot be observed */ }
-    this.deadlines.claim({requestId:a.request_id,claimId,worker,at,bound:this.limits.startBoundMs??defaultRedeliveryLimits.startBoundMs,
+    // W1: the start bound is a per-route policy clamped to the earlier job, grant-lease and run-cap bound.
+    const held=this.db.prepare('SELECT lease_deadline_at,run_cap_deadline_at FROM claims WHERE request_id=? AND claim_id=?').get(a.request_id,claimId);
+    const ms=value=>value?Date.parse(value):null,atMs=Date.parse(at);
+    const {bound_ms,policy}=pendingStartBound({worker,legacyBoundMs:this.limits.startBoundMs??defaultRedeliveryLimits.startBoundMs,atMs,
+      jobDeadlineMs:ms(this.db.prepare('SELECT valid_until FROM assignments WHERE request_id=?').get(a.request_id)?.valid_until),
+      leaseDeadlineMs:ms(held?.lease_deadline_at),runCapMs:ms(held?.run_cap_deadline_at)});
+    this.deadlines.claim({requestId:a.request_id,claimId,worker,at,bound:bound_ms,policy,
       observable:workspace&&this.workspaceReadsAvailable(worker,a.request_id)});
     this.updatePickupClock(worker,at);
   }

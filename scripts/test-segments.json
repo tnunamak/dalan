@@ -578,6 +578,7 @@
   "node --test scripts/w1-debt-retirement-test.mjs",
   "node --test scripts/w1-disclosure-fence-test.mjs",
   "node --test scripts/w1-finish-exchange-test.mjs",
+  "node --test src/w1-exchange.test.mjs",
   "node --test scripts/w1-pickup-observation-test.mjs",
   "node --test src/w1-holds-clock.test.mjs",
   "node --test scripts/publication-binding-offline.test.mjs",
