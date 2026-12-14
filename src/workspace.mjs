@@ -35,6 +35,7 @@ import { uploadedArtifactId } from './uploaded-apply-patch.mjs';
 import { writeArtifactDurably, ARTIFACT_STAGING_HORIZON_MS, isArtifactStagingName } from './artifact-durable-write.mjs';
 import { reverifyHostStop } from './host-stop-reverify.mjs';
 import { LOCAL_ATTACHMENT_ENVELOPE } from './local-attachment-result-route.mjs';
+import { hasLocalAttachment } from './local-attachment-result.mjs';
 
 const sha=b=>createHash('sha256').update(b).digest('hex');
 const root=workspaceRoot();
@@ -979,14 +980,14 @@ export class Workspace {
     await this.makeRoom(requestId);
   }
   initializedHandoffWorkspace(requestId,claimId,a) {
-    const row=this.store.db.prepare('SELECT claim_id,base_sha,path,initial_patch_applied FROM workspaces WHERE request_id=?').get(requestId);
+    const row=this.store.db.prepare('SELECT claim_id,base_sha,path,initial_patch_applied,input_commit FROM workspaces WHERE request_id=?').get(requestId);
     const dir=path.join(worktrees,requestId),input=assignmentInput(a.assignment);
     if(row?.claim_id!==claimId||row.base_sha!==input.base_sha||row.path!==dir||row.initial_patch_applied!==1||fs.realpathSync(dir)!==dir) return null;
     const mirror=savedWorkspaceMirror(dir,requestId);
     if(!mirror) return null;
     assertWorkspacePins(mirror,input);
     const checkoutSha=(a.assignment.execution_scope==='read-only'||a.review)&&input.head_sha?input.head_sha:input.base_sha;
-    if(git(['-C',dir,'rev-parse','HEAD']).trim()!==checkoutSha) return null;
+    if(git(['-C',dir,'rev-parse','HEAD']).trim()!==(row.input_commit??checkoutSha)) return null;
     return {a,dir,input};
   }
   handoffMutationAdmitted(requestId,claimId,current,{patch,checkId,testFiles}) {
@@ -1041,9 +1042,17 @@ export class Workspace {
         .run(requestId,claimId,ctx.input.base_sha,dir,new Date().toISOString());
       row=this.store.db.prepare('SELECT * FROM workspaces WHERE request_id=?').get(requestId);
     }
-    if(row.claim_id!==claimId||row.base_sha!==ctx.input.base_sha||row.path!==dir||git(['-C',dir,'rev-parse','HEAD']).trim()!==checkoutSha) throw new Error('workspace binding mismatch');
+    // A job with a local attachment sits on its recorded input commit (published base plus the attached edits).
+    if(row.claim_id!==claimId||row.base_sha!==ctx.input.base_sha||row.path!==dir||git(['-C',dir,'rev-parse','HEAD']).trim()!==(row.input_commit??checkoutSha)) throw new Error('workspace binding mismatch');
     withholdExcludedPaths(dir,ctx.a.assignment);
+    const attached=hasLocalAttachment(this.store.db,requestId);
+    // Every read or apply needs the live claim and the live disclosure binding, not only the first.
+    if(attached&&row.initial_patch_applied) this.localAttachmentRoute().assertLiveForWorkspace({work:requestId,claim_id:claimId,epoch:ctx.claim.epoch,subject,worker});
     if(!row.initial_patch_applied) {
+      if(attached) {
+        this.materializeLocalAttachment(requestId,claimId,subject,worker,ctx,dir);
+        return {...ctx,dir};
+      }
       if(ctx.input.input_patch) {
         const reverse=spawnSync('git',['-C',dir,'apply','--reverse','--check','-'],{input:ctx.input.input_patch,encoding:'utf8',timeout:10000,env:gitEnv()});
         if(reverse.status!==0) applyPatchToTree(dir,ctx.input.input_patch,scopeOf(ctx.a.assignment));
@@ -1051,6 +1060,28 @@ export class Workspace {
       this.store.db.prepare('UPDATE workspaces SET initial_patch_applied=1 WHERE request_id=?').run(requestId);
     }
     return {...ctx,dir};
+  }
+  localAttachmentRoute() {
+    const route=this.store.localAttachmentRoute;
+    if(!route) throw coded('attachment_recipient_unavailable','This bridge has no route that can open the attached local changes.');
+    return route;
+  }
+  // Applies the sealed attachment at the published base and commits it as the local input commit. Its sha is the
+  // input_commit the workspace pin checks accept and the output delta is measured from. The tree may differ from
+  // manifest.input_tree where the workspace withholds paths, so it is never compared to it here.
+  materializeLocalAttachment(requestId,claimId,subject,worker,ctx,dir) {
+    const route=this.localAttachmentRoute();
+    const {bytes}=route.readForWorkspace({work:requestId,claim_id:claimId,epoch:ctx.claim.epoch,subject,worker});
+    const patch=bytes.toString('utf8'),paths=(route.manifestFor(requestId)?.manifest.entries??[]).map(entry=>entry.path);
+    if(!paths.length) throw coded('attachment_manifest_missing','The attachment manifest is missing.');
+    // A run stopped between apply and commit leaves the patch already in the tree.
+    const reverse=spawnSync('git',['-C',dir,'apply','--reverse','--check','-'],{input:patch,encoding:'utf8',timeout:10000,env:gitEnv()});
+    if(reverse.status!==0) applyPatchToTree(dir,patch,scopeOf(ctx.a.assignment));
+    git(['-C',dir,'--literal-pathspecs','add','-A','--',...paths]);
+    git(['-C',dir,'-c','user.name=Dalan','-c','user.email=dalan@localhost.invalid','-c','commit.gpgsign=false',
+      'commit','--no-verify','--allow-empty','-q','-m','Dalan local attachment input']);
+    const commit=git(['-C',dir,'rev-parse','HEAD']).trim();
+    this.store.db.prepare('UPDATE workspaces SET input_commit=?,initial_patch_applied=1 WHERE request_id=?').run(commit,requestId);
   }
   list(requestId,claimId,subject,p='',limit=200,worker='dot',cursor='') {
     const {dir,a}=this.ensure(requestId,claimId,subject,false,worker),scope=scopeOf(a.assignment);

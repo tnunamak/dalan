@@ -1915,7 +1915,7 @@ export class Store {
         AND r.issued_at<=? AND r.expires_at>? AND ${live(this.nowMs())}
         AND ${noPrClaimBlock('a')}
         AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=a.request_id)
-        AND NOT EXISTS(SELECT 1 FROM local_attachment_bindings b WHERE b.work=a.request_id)`).get(worker,now,now);
+        AND ${this.attachmentOfferGate('a')}`).get(worker,now,now);
     if(!row||row.boot_id!==this.leaseBootId) return null;
     if(row.boot_id!==null&&!(row.monotonic_deadline_ms>this.monotonicNow())) return null;
     const {payload,...reservation}=row;
@@ -2971,7 +2971,7 @@ export class Store {
       FROM assignments a WHERE a.status='queued' AND a.target_worker=? AND a.request_id IS NOT ? AND ${live(this.nowMs())}
       AND ${noPrClaimBlock('a')}
       AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=a.request_id)
-      AND NOT EXISTS(SELECT 1 FROM local_attachment_bindings b WHERE b.work=a.request_id)`).all(worker,excludeId);
+      AND ${this.attachmentOfferGate('a')}`).all(worker,excludeId);
     const blocked=this.destinationBlockRecheck();
     let queued=0,queued_same_priority=0;
     for(const row of rows) {
@@ -3593,7 +3593,7 @@ export class Store {
     const summary=`lease_expired_repeatedly: this job's claim lease expired ${count} time${count===1?'':'s'} without a finish; split it into smaller jobs or resubmit`;
     const notes=this.db.prepare('SELECT note FROM progress WHERE request_id=? ORDER BY id DESC LIMIT 5').all(id).reverse()
       .map(r=>`- ${Store.clipBytes(redactOutput(String(r.note)),400).replace(/\s+/g,' ')}`);
-    const artifacts=this.db.prepare('SELECT id,kind,size,sealed FROM artifacts WHERE request_id=? ORDER BY created_at LIMIT 8').all(id)
+    const artifacts=this.db.prepare('SELECT id,kind,size,sealed FROM artifacts WHERE request_id=? AND kind<>\'local_attachment\' ORDER BY created_at LIMIT 8').all(id)
       .map(r=>`- ${r.id} (${r.kind}, ${r.size} bytes${r.sealed?', sealed':''})`);
     const result=[summary+'.',
       notes.length?`Last progress notes from the worker:\n${notes.join('\n')}`:'The worker sent no progress notes.',
@@ -4816,7 +4816,7 @@ export class Store {
       if(held?.worker!==worker||!this.isExactClaimRetry(held,claimant,subject,perJob(id,slot)))return null;
       if(recorded&&(recorded.claim_id!==held.claim_id||recorded.epoch!==held.epoch))return null;
       this.assertRetryConnection(id,held,worker,connectionId);
-      this.assertAttachmentRecipientQualified(id);
+      this.assertAttachmentRecipientQualified(id,worker,subject);
       return held;
     };
     for(const [slot,id] of plan.ids.entries()) {
@@ -4986,7 +4986,7 @@ export class Store {
     const reservedId=this.admissionReservation(worker)?.request_id??null;
     const fillerOpen=!(this.activeCallerReserve(worker)>0)||this.fillerRoom(worker)>0;
     const legacy=this.workers.legacy, legacyClosed=w1LegacyAdmissionClosed(this.w1Release);
-    return {reservedId:handoff?null:reservedId,selectable:row=>this.pendingVisible(row,worker,batch)&&!this.pendingBlocked(row,blocked)&&
+    return {reservedId:handoff?null:reservedId,selectable:row=>this.pendingVisible(row,worker,batch)&&!this.pendingBlocked({...row,attachment_unqualified:row.attachment_unqualified?this.localAttachmentRefusal(row.request_id,worker):null},blocked)&&
       !(legacyClosed&&w1IsLegacyRow(row))&&
       (row.reserve_hold===1||fillerOpen)&&this.w1Chooses(row)&&(!batch||!legacy||row.skipped_at===null)&&
       (!handoff||row.request_id!==reservedId&&!this.handoffLapsed(row.request_id,worker))};
@@ -5109,8 +5109,8 @@ export class Store {
     const query=this.db.prepare(`SELECT ${PENDING_COLUMNS} FROM assignments WHERE status='queued' AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=assignments.request_id) AND ${live(this.nowMs())}${batch&&this.workers.legacy?' AND skipped_at IS NULL':''}${signalCount||stream?' AND target_worker=?':''} ORDER BY ${stream?'CASE WHEN request_id=? THEN 0 ELSE 1 END,':''}${listOrder(this.workers.legacy,this.orderStamp('assignments'))}`);
     const bindings=[...(signalCount||stream?[worker]:[]),...(stream?[reservedId??null]:[])];
     const visible=a=>this.pendingVisible(a,worker,batch);
-    const classify=a=>({...a,blocked:this.pendingBlocked(a,blocked)});
-    const display=a=>({kind:'assignment',request_id:a.request_id,title:JSON.parse(a.payload).brief.slice(0,160),created_at:a.created_at,...(a.blocked?{blocked:true,...(a.attachment_unqualified?{block_reason:'attachment_recipient_unavailable'}:a.stale_pr?{block_reason:'pr_head_mismatch'}:{})}:triageFields(JSON.parse(a.payload),a))});
+    const classify=a=>{const attachment=a.attachment_unqualified?this.localAttachmentRefusal(a.request_id,worker):null;const row={...a,attachment_unqualified:attachment};return {...row,blocked:this.pendingBlocked(row,blocked)};};
+    const display=a=>({kind:'assignment',request_id:a.request_id,title:JSON.parse(a.payload).brief.slice(0,160),created_at:a.created_at,...(a.blocked?{blocked:true,...(a.attachment_unqualified?{block_reason:a.attachment_unqualified}:a.stale_pr?{block_reason:'pr_head_mismatch'}:{})}:triageFields(JSON.parse(a.payload),a))});
     // W1.1: within each fairness domain the listing follows the chooser's service order, so the
     // first listed job of a domain is the one claim() will grant. A finish handoff never takes the
     // reserved job or a lapsed one, so its order is computed without them.
@@ -5138,8 +5138,8 @@ export class Store {
     const resumeAssignment=this.db.prepare('SELECT request_id,payload,target_worker,execution,delivery FROM assignments WHERE request_id=?');
     const resumes=this.idleClaims(worker).filter(c=>this.protocolListingLive(c.request_id)&&
       !isReleaseProbeRow(resumeAssignment.get(c.request_id))&&this.repositoryOfferReady(JSON.parse(resumeAssignment.get(c.request_id).payload),worker)).map(c=>({kind:'assignment',request_id:c.request_id,resume:true,idle_seconds:Math.floor(this.claimIdleMs(c)/1000),previous_epoch:c.epoch,
-      ...(hasLocalAttachment(this.db,c.request_id)?{blocked:true,block_reason:'attachment_recipient_unavailable'}:
-        blocked(c.request_id)?{blocked:true}:{}),
+      ...(()=>{const attachment=this.localAttachmentRefusal(c.request_id,worker);
+        return attachment?{blocked:true,block_reason:attachment}:blocked(c.request_id)?{blocked:true}:{};})(),
       note:'The prior lease expired. Call claim(request_id, claimant, acquisition_id) to request a new epoch after old host work has verifiably stopped. Read progress and owner notes with get first.'}));
     if(handoffExclusions!==null) {
       const eligible=resumes.filter(row=>!row.blocked&&row.request_id!==reservedId&&
@@ -5290,7 +5290,7 @@ export class Store {
     const old=this.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id);
     if(old&&old.worker!==worker) throw new Error('invalid claim');
     this.assertLiveConnection(id,worker,connectionId);
-    this.assertAttachmentRecipientQualified(id);
+    this.assertAttachmentRecipientQualified(id,worker,subject);
     const laneScope=old?.lane_scope??this.workers.laneScope;
     const laneKey=laneScope==='subject'?subject:worker;
     const takeover=old?.state==='active';
@@ -5401,17 +5401,27 @@ export class Store {
   }
   // The one re-grant of an existing claim row: new claim_id and epoch, and every old-epoch field (progress, tool counters, acquisition, lease) reset.
   // rotateIdleClaim (claim wake) and resume both call it, so the two paths cannot drift.
-  // Hosted claims attest holder and registered connection, but not an independent
-  // worker destination address, relationship side or attachment materialization.
-  // No runtime adapter qualifies yet, so a reserved/queued ordinary offer must
-  // never be upgraded to a grant for a job bound to a local attachment.
-  assertAttachmentRecipientQualified(id) {
-    if(hasLocalAttachment(this.db,id))throw Object.assign(new Error('attachment_recipient_unavailable'),{code:'attachment_recipient_unavailable'});
+  // A job bound to a local attachment is offered and granted only on the qualified route (local-attachment-route.mjs):
+  // the claimant's registered destination equals the binding recipient and the binding is live (not revoked, expired or
+  // terminal). Without that route, or for any other destination, the typed refusal stays.
+  localAttachmentRefusal(id,worker,subject=null) {
+    if(!hasLocalAttachment(this.db,id))return null;
+    const verdict=this.localAttachmentRoute?.qualifiesClaim(id,{worker,subject});
+    return verdict?.qualified===true?null:verdict?.code??'attachment_recipient_unavailable';
+  }
+  // Queue counts, reservations and offers prefilter in SQL; localAttachmentRefusal makes the exact check at list and claim.
+  attachmentOfferGate(alias) {
+    const bound=`SELECT 1 FROM local_attachment_bindings lab WHERE lab.work=${alias}.request_id`;
+    return this.localAttachmentRoute?`NOT EXISTS(${bound} AND (lab.revoked_at IS NOT NULL OR lab.finished IS NOT NULL OR json_extract(lab.binding,'$.expires_at')<=${Math.floor(this.nowMs())} OR json_extract(lab.binding,'$.recipient.address')<>${alias}.target_worker))`:`NOT EXISTS(${bound})`;
+  }
+  assertAttachmentRecipientQualified(id,worker,subject) {
+    const code=this.localAttachmentRefusal(id,worker,subject);
+    if(code)throw Object.assign(new Error(code),{code});
   }
   startNextEpoch(old,claimant,acquisitionId,leaseMs,connectionId,runTimeoutMs=null,handoffStartMs=null,runCap=null) {
     runCap??=(acquisitionId===old.acquisition_id?this.workerRunCap(old):null)??this.acquireWorkerRunCap(old.worker,old.subject,acquisitionId);
     this.requireOpenWorkerRunCap(runCap);
-    this.assertAttachmentRecipientQualified(old.request_id);
+    this.assertAttachmentRecipientQualified(old.request_id,old.worker,old.subject);
     const id=old.request_id, claimId=`claim_${randomUUID()}`, at=this.stamp(), epoch=old.epoch+1;
     if(!this.isProtocolJob(id))this.assertUnstartedClaimRoom(old.subject,old.worker,id);
     const seen=this.db.prepare('SELECT COALESCE(max(sequence),0) n FROM owner_notes WHERE request_id=?').get(id).n;
@@ -5431,7 +5441,7 @@ export class Store {
     this.assertLiveConnection(id,old.worker,connectionId);
     const expiredWithoutProof=this.leaseExpired(old);
     if(expiredWithoutProof) this.assertStopProvedForTakeover(old);
-    this.assertAttachmentRecipientQualified(id);
+    this.assertAttachmentRecipientQualified(id,old.worker,subject);
     this.assertRegrantReady(old);
     this.assertWorkerClaimSlot(old.worker,id);
     this.assertReservationLane(subject,old.worker,id);
@@ -5662,7 +5672,7 @@ export class Store {
       FROM assignments a WHERE a.status='queued' AND a.target_worker=? AND a.reserve_hold=1 AND ${live(this.nowMs())}
         AND ${noPrClaimBlock('a')}
         AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=a.request_id)
-        AND NOT EXISTS(SELECT 1 FROM local_attachment_bindings b WHERE b.work=a.request_id)`).all(worker);
+        AND ${this.attachmentOfferGate('a')}`).all(worker);
     const blocked=this.destinationBlockRecheck();
     let waiting=0;
     for(const row of rows) {
@@ -5730,7 +5740,7 @@ export class Store {
   assertSealedArtifacts(id,claimId,artifactIds) {
     const ids=[...new Set(artifactIds)];
     if(!ids.length)return [];
-    const read=this.db.prepare("SELECT * FROM artifacts WHERE COALESCE(client_artifact_id,id)=? AND request_id=? AND (claim_id=? OR kind<>'upload') AND sealed=1");
+    const read=this.db.prepare("SELECT * FROM artifacts WHERE COALESCE(client_artifact_id,id)=? AND request_id=? AND (claim_id=? OR kind<>'upload') AND kind<>'local_attachment' AND sealed=1");
     return ids.map(artifactId=>{
       const row=read.get(artifactId,id,claimId);
       if(!row)throw new Error('invalid sealed artifact');
@@ -6903,7 +6913,7 @@ export class Store {
     return this.db.prepare(`SELECT a.request_id,a.payload,a.target_worker,a.execution,a.delivery FROM assignments a
       WHERE a.target_worker=? AND a.status='queued' AND a.cancelled_at IS NULL AND ${live(this.nowMs())} AND ${noPrClaimBlock('a')}
       AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=a.request_id)
-      AND NOT EXISTS(SELECT 1 FROM local_attachment_bindings b WHERE b.work=a.request_id)`).all(worker)
+      AND ${this.attachmentOfferGate('a')}`).all(worker)
       .filter(row=>!isReleaseProbeRow(row)&&!blocked(row.request_id,row)&&this.repositoryOfferReady(JSON.parse(row.payload),worker));
   }
   deadlineCapacity(worker) {
@@ -7135,7 +7145,7 @@ export class Store {
         FROM assignments a WHERE a.status='queued' AND a.cancelled_at IS NULL
           AND ${live(statusNow)} AND ${noPrClaimBlock('a')}
           AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=a.request_id)
-          AND NOT EXISTS(SELECT 1 FROM local_attachment_bindings x WHERE x.work=a.request_id)`).all()){
+          AND ${this.attachmentOfferGate('a')}`).all()){
       if(blocked(row.request_id,row)||!this.repositoryOfferReady(JSON.parse(row.payload),row.target_worker))continue;
       const eligible=eligibleByWorker.get(row.target_worker);
       eligibleByWorker.set(row.target_worker,{

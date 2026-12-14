@@ -53,7 +53,8 @@ import { ownerAttention, bindOwnerAttention } from './owner-attention.mjs';
 import { redactOutput, redactSinkText, redactLogEntry, registerSecret } from './redaction.mjs';
 import { isCrash, safeDiagnostic } from './diagnostic.mjs';
 import {ClaimRecoveryError,observeClaimFailure,runRecoverableClaim} from './claim-recovery.mjs';
-import { Workspace, NOT_IDENTIFIED, pinnedScopedSource, SCOPED_SOURCE_MAX_BYTES } from './workspace.mjs';
+import { Workspace, NOT_IDENTIFIED, pinnedScopedSource, SCOPED_SOURCE_MAX_BYTES, ARTIFACT_RETENTION_MS } from './workspace.mjs';
+import { createLocalAttachmentRoute, LOCAL_ATTACHMENT_ROUTE } from './local-attachment-route.mjs';
 import { captureOwnerReportArtifact } from './owner-report-artifact.mjs';
 import { ownerReportProjection, isExactOwnerArtifact } from './owner-report-return.mjs';
 import {normalizeW2Horizon} from './w2-artifact-retention.mjs';
@@ -68,7 +69,7 @@ import { createDestinations, maxT3ThreadIdLength, routeQualifications } from './
 import { AckLedger } from './ack-ledger.mjs';
 import { NotifyLedger, notifyKey } from './notify-ledger.mjs';
 import { createDrainRunner } from './drain-runner.mjs';
-import { renderAssignment, validateSubmissionAsync, canonicalGithubRepo } from './submission-policy.mjs';
+import { renderAssignment, validateSubmissionAsync, canonicalGithubRepo, sensitivePolicyPaths } from './submission-policy.mjs';
 import { compileWorkOrder, reasonsFromError, strongest } from './work-order.mjs';
 import { requesterLocalContextMaxBytes } from './requester-local-context.mjs';
 import { anyHeld, dueFollowups, hasHeldFollowup, heldView, mayRun, notCompleted, priorOutcome, releaseBody, settle, submitAfter } from './held-followups.mjs';
@@ -613,6 +614,10 @@ function mayPrepareCheckMetadata(response,worker,subject=null) {
 function workerWorkspaceAllowed(worker,requestId=null) { const policy=repoPolicyFor({request_id:requestId});return policy.legacy||policy.workers.get(worker)?.workspaceAllowed===true; }
 // Claim guidance and the unread-repository finish check point a worker at workspace reads only when it has them.
 store.workspaceReads=(worker,requestId)=>workspaceEnabled&&workerWorkspaceAllowed(worker,requestId);
+// The only route that can materialize a sealed local attachment: the bridge workspace, for a worker allowed it.
+const localAttachmentRoute=createLocalAttachmentRoute({store,workers:currentRepoPolicy,retentionMs:ARTIFACT_RETENTION_MS,
+  workerWorkspaceAllowed:(worker,work)=>{try{return workspaceEnabled&&workerWorkspaceAllowed(worker,work);}catch{return false;}}});
+store.localAttachmentRoute=localAttachmentRoute;
 function hasWorkspaceFinishEvidence(requestId) {
   return !!store.db.prepare(`SELECT
     EXISTS(SELECT 1 FROM workspaces WHERE request_id=?) OR
@@ -1028,7 +1033,7 @@ function validate(name,args,definition=tools.find(x=>x.name===name)) { if(!defin
 // the existing durable T3 delivery path.
 const waiters=new Map();
 function artifactIdsFor(requestId, report) {
-  const ids=new Set(store.db.prepare("SELECT id FROM artifacts WHERE request_id=? AND sealed=1 ORDER BY id").all(requestId).map(row=>row.id));
+  const ids=new Set(store.db.prepare("SELECT id FROM artifacts WHERE request_id=? AND sealed=1 AND kind<>'local_attachment' ORDER BY id").all(requestId).map(row=>row.id));
   const evidence=report?.workspace_evidence;
   if(evidence?.patch_artifact?.artifact_id) ids.add(evidence.patch_artifact.artifact_id);
   for(const artifact of evidence?.artifacts??[]) if(artifact?.id) ids.add(artifact.id);
@@ -2593,6 +2598,19 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
     if(outcome.state.tool) try { store.recordResponseBytes(principal.subject,outcome.state.tool,outcome.state.response_bytes,principal.worker); } catch(e) { log({kind:'response_bytes_error',call_id:outcome.state.call_id,reason:e.message}); }
   } catch(e) { const errorType=e.message==='body too large'?'body_too_large':req.aborted?'request_aborted':'request_error';if(outcome)outcome.state.error_type=errorType;log({kind:'inbound_error',call_id:outcome?.state.call_id,error_type:errorType}); if(!res.headersSent&&!res.destroyed) json(res,400,rpcError(null,-32700,publicErrorText(e,'request'))); }
 });
+// Checks the attachment fields of a local attachment send, then strips them so the rest is an ordinary /submit body.
+function prepareLocalAttachmentSubmit(body) {
+  const {manifest,manifest_sha256,patch_base64,approval}=body;
+  for(const field of ['manifest','manifest_sha256','patch_base64','approval']) delete body[field];
+  for(const field of ['after','routing','dry_run','tools','tool_names','w2_return'])
+    if(body[field]!==undefined) throw Object.assign(new Error('attachment_submit_option_unsupported'),{code:'attachment_submit_option_unsupported'});
+  if(typeof body.worker!=='string'||!body.worker) throw Object.assign(new Error('attachment_recipient_unavailable'),{code:'attachment_recipient_unavailable'});
+  const policy=sensitivePolicyPaths();
+  if(policy.error) throw Object.assign(new Error('attachment_policy_unavailable'),{code:'attachment_policy_unavailable'});
+  const execution=body.execution===undefined?workers.defaultExecution:parseExecution(body.execution);
+  const {patch}=localAttachmentRoute.validateSubmission({assignment:body.assignment,manifest,manifest_sha256,patch_base64,approval,execution,policyPaths:policy.paths});
+  return {manifest,manifest_sha256,patch,approval};
+}
 const adminServer=http.createServer(async(req,res)=>{
   // A refused submit is logged with its reason so the owner can distinguish rejected requests from stored assignments.
   const requestStartedAt=Date.now();
@@ -2611,6 +2629,15 @@ const adminServer=http.createServer(async(req,res)=>{
     // The authenticated read-only snapshot is exempt like /service-check: doctor must see an update or restart in progress.
     const doctorSnapshot=url.pathname==='/doctor/snapshot'&&req.method==='GET';
     if(updateWindowOpen()&&!(req.method==='GET'&&url.pathname==='/service-check')&&!doctorSnapshot) return refuseDuringUpdate(res);
+    // A local attachment send runs the ordinary /submit admission below; its job row, sealed patch, manifest and
+    // binding then commit in one Store transaction, so the job is never visible without its binding.
+    let localAttachment=null;
+    if(url.pathname==='/local-attachments/submit'&&req.method==='POST') {
+      adminOperator(req);
+      try { localAttachment=prepareLocalAttachmentSubmit(body); }
+      catch(error) { if(/^attachment_[a-z_]+$/.test(error.code??''))localAttachmentRoute.recordRefusal(body.assignment?.request_id,error.code);throw error; }
+      url.pathname='/submit';
+    }
     const quiesceControl=url.pathname==='/quiesce'&&['GET','POST'].includes(req.method);
     const serviceCheck=url.pathname==='/service-check'&&req.method==='GET';
     const metricsRead=url.pathname==='/metrics'&&req.method==='GET';
@@ -2623,7 +2650,7 @@ const adminServer=http.createServer(async(req,res)=>{
     // The owner Unix socket advertises the same cap used by the authoritative decoder.
     if(req.method==='GET'&&url.pathname==='/requester-capabilities') {
       res.setHeader('Cache-Control','no-store');
-      return json(res,200,{selected_context_max_bytes:requesterLocalContextMaxBytes});
+      return json(res,200,{selected_context_max_bytes:requesterLocalContextMaxBytes,...(workspaceEnabled?{local_attachment_route:LOCAL_ATTACHMENT_ROUTE}:{})});
     }
     if(req.method==='GET'&&url.pathname==='/continuing/events'&&req.headers.accept===ownerCloudEventsMediaType) {
       return writeOwnerCloudEventsPage({
@@ -3008,8 +3035,13 @@ const adminServer=http.createServer(async(req,res)=>{
       mutationMayHaveCommitted=true;
       let result;
       try {
-            result=store.submit(payload,delivery,environmentId,owner,body.review===true,preflight,body.background===true?'background':'normal',meta,(()=>{const r=renderAssignment(submitted);return payload.brief!==r.brief||JSON.stringify(payload.scope_paths)!==JSON.stringify(r.scope_paths);})()?submitted:payload,body.max_queued??null,commitTarget,explicitExecution,workers.defaultExecution,requiredCapabilities,defaultValidity?.valid_until??null,commandKey,supersedes,destinationRevision,null,generation??null,body.relationship_id??null,revises,follows,body.caller_waiting,subagentOptions,true,undefined,w2Horizon,consumer,resolveRequesterRoute({headers:req.headers,body,secret:readOwnerSecret(store.ownerSecretFile)}));
+            const submitArgs=[payload,delivery,environmentId,owner,body.review===true,preflight,body.background===true?'background':'normal',meta,(()=>{const r=renderAssignment(submitted);return payload.brief!==r.brief||JSON.stringify(payload.scope_paths)!==JSON.stringify(r.scope_paths);})()?submitted:payload,body.max_queued??null,commitTarget,explicitExecution,workers.defaultExecution,requiredCapabilities,defaultValidity?.valid_until??null,commandKey,supersedes,destinationRevision,null,generation??null,body.relationship_id??null,revises,follows,body.caller_waiting,subagentOptions,true,undefined,w2Horizon,consumer,resolveRequesterRoute({headers:req.headers,body,secret:readOwnerSecret(store.ownerSecretFile)})];
+            result=localAttachment?store.transaction(()=>{
+              const submittedNow=store.submitInTransaction(...submitArgs);
+              return {...submittedNow,local_attachment:localAttachmentRoute.sealSubmitted({work:payload.request_id,duplicate:submittedNow.duplicate===true,...localAttachment})};
+            }):store.submit(...submitArgs);
       } catch(error) {
+        if(localAttachment&&/^attachment_[a-z_]+$/.test(error.code??''))localAttachmentRoute.recordRefusal(payload.request_id,error.code);
         if(heldToAllowance&&!store.hasAssignment(payload.request_id)) store.db.prepare('DELETE FROM requester_allowance_events WHERE request_id=?').run(payload.request_id);
         if(!store.hasAssignment(payload.request_id)) for(const spec of attachPrepared??[]) { try { if(toolRegistry.getTool(spec.name)?.handler.attached_request===payload.request_id) toolRegistry.remove(spec.name); } catch {} }
         throw error;
@@ -3027,6 +3059,19 @@ const adminServer=http.createServer(async(req,res)=>{
       const observedAdmission=result.admission??store.admissionForQueuedRequest(payload.request_id)??admission();
       const storedExecution=store.db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(payload.request_id).execution;
       return json(res,200,{...result,...store.continuingAttribution(payload.request_id),admission:{...observedAdmission,w5:readW5Admission(store.db,payload.request_id)},execution:storedExecution,...repositoryReadScope(stored),...(stored.scope_excluded?.length?{scope_excluded:stored.scope_excluded,scope_paths:stored.scope_paths}:{}),...(readiness?{check_readiness:readiness}:{}),...(submissionWarnings.length?{submission_warnings:submissionWarnings}:{})});
+    }
+    if(url.pathname==='/local-attachments/recipient'&&req.method==='GET') {
+      adminOperator(req);
+      return json(res,200,{recipient:localAttachmentRoute.recipientFor(assertTarget(workers,url.searchParams.get('worker')??'')),max_expires_in_ms:ARTIFACT_RETENTION_MS});
+    }
+    if(url.pathname==='/local-attachments/revoke'&&req.method==='POST') {
+      adminOperator(req);
+      return json(res,200,{work:id(body.work),...localAttachmentRoute.revoke(id(body.work))});
+    }
+    if(url.pathname==='/local-attachments/status'&&req.method==='GET') {
+      adminOperator(req);
+      const work=id(url.searchParams.get('work'));
+      return json(res,200,{work,...localAttachmentRoute.status(work)});
     }
     if(url.pathname==='/admission'&&req.method==='GET') { const requestId=id(url.searchParams.get('id'));const row=store.db.prepare('SELECT cancelled_reason FROM assignments WHERE request_id=?').get(requestId)??store.pullQueue.row(requestId); return json(res,200,{exists:!!row,...(row?.cancelled_reason==='expired'?{cancelled_reason:'expired'}:{})}); }
     if(req.method==='GET'&&(url.pathname==='/continuing/events'||url.pathname==='/continuing/questions')) {

@@ -158,11 +158,13 @@ export function createLocalAttachmentRoute({store,workers,workerWorkspaceAllowed
     return {patch,patch_sha256};
   }
   // Inside the caller's Store transaction, right after the job row is written: stage, record the manifest, seal.
-  function sealSubmitted({work,manifest,manifest_sha256,patch,approval}) {
+  function sealSubmitted({work,manifest,manifest_sha256,patch,approval,duplicate=false}) {
     if(!db.isTransaction)fail('transaction_required');
     const recipient=registeredDestination(work);
-    if(!approval?.recipient||!sameRecipient(recipient,approval.recipient))fail('attachment_audience_mismatch');
+    if(!approval?.recipient||typeof approval.recipient!=='object'||!sameRecipient(recipient,approval.recipient))fail('attachment_audience_mismatch');
     const existing=binding(work);
+    // An existing job without a binding may already be offered or claimed; it never gains one afterwards.
+    if(duplicate&&!existing)fail('attachment_binding_conflict');
     if(existing){
       // A replay of the same send: the same binding, never a second artifact.
       const b=existing.binding;
@@ -214,7 +216,7 @@ export function createLocalAttachmentRoute({store,workers,workerWorkspaceAllowed
   function revoke(work) { return store.inTransaction(()=>authority.revoke({work,capability:ownerCapability(work)})); }
   function status(work) {
     const {bytes,...meta}=authority.reopen({work,capability:ownerCapability(work),includeBytes:false});
-    return meta;
+    return {state:meta.revoked_at?'revoked':clock()>=meta.expires_at?'expired':'live',...meta};
   }
   // A bound job is offered and claimable only for the worker whose registered destination equals the binding
   // recipient on this route, while the binding is live. Returns {qualified} plus the typed refusal code.
