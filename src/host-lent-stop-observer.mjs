@@ -1,0 +1,72 @@
+// Host stop observer for a held epoch (v3 amendment 6, lines 118/120/203/483; P4 at line 140).
+// v3 names no observer for a job whose only outside effects are host command runs, so this one is Dalan's own. The bridge is
+// the only executor of a command tool, and it records every systemd unit it starts in lent_runs (a direct call_tool_write
+// reaches lent.start through the command handler and nothing else starts one). That record, read again from the systemd
+// manager after the hold began, is independent positive host evidence for this issuer and this class only (line 203).
+//
+// It writes one thing: the hold's stop_proved resolution, with the run ids and the observation time. The stop request
+// (lent cancel_requested_at), the revocation (the fence, fenced_call_refusals) and this observed stop stay separate records.
+import { TERMINAL } from './lent-run.mjs';
+
+export const HOST_LENT_STOP_OBSERVER = 'host-lent-runs';
+// The only handler kind whose effects this observer can see. Any other outside-effect tool keeps the hold.
+export const HOST_STOP_TOOL_KIND = 'command';
+const UNIT_ACTIVE = new Set(['active', 'activating', 'deactivating', 'reloading']);
+
+// A lent run has ended when the run record says so (the existing terminal check of lent-run.mjs) and carries its end time.
+export const runEnded = run => TERMINAL.has(run.state) && !!run.ended_at;
+// The manager's answer for one unit: stopped means a read that succeeded and shows the unit not active (or gone).
+export const unitStopped = shown => !!shown && !(shown.LoadState !== 'not-found' && UNIT_ACTIVE.has(shown.ActiveState));
+
+export function createHostLentStopObserver({ store, systemd, log = () => {}, runEnded: ended = runEnded }) {
+  const db = store.db;
+  const hasRuns = () => !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='lent_runs'").get();
+  // The claim an open hold belongs to, only while it is still the job's current active epoch.
+  const currentClaim = hold => db.prepare(`SELECT c.* FROM claims c JOIN assignments a USING(request_id)
+    WHERE c.request_id=? AND c.claim_id=? AND c.epoch=? AND c.state='active' AND a.status='claimed'`).get(hold.request_id, hold.claim_id, hold.epoch);
+  // Every host-run record of this epoch. A row with no claim recorded (made before the columns existed) cannot be placed in an
+  // epoch, so it counts for every epoch of its job.
+  const epochRuns = claim => hasRuns() ? db.prepare('SELECT * FROM lent_runs WHERE request_id=? AND ((claim_id=? AND claim_epoch=?) OR claim_id IS NULL) ORDER BY created_at, id')
+    .all(claim.request_id, claim.claim_id, claim.epoch) : [];
+  const onlyHostCommands = claim => {
+    const tools = store.outsideEffectTools(claim);
+    if (!tools.length) return false;
+    return tools.every(name => JSON.parse(db.prepare('SELECT handler FROM registered_tools WHERE name=?').get(name)?.handler ?? '{}').kind === HOST_STOP_TOOL_KIND);
+  };
+  const hostChecksOpen = id => !!db.prepare("SELECT 1 FROM check_jobs WHERE request_id=? AND (status='running' OR stop_verified IS NOT 1) LIMIT 1").get(id);
+  // Whether the hold may be resolved from these runs and these unit readings. Pure: no write, so it can run twice.
+  const provable = (claim, hold, runs, readings) => {
+    if (hold.fence_refused?.startsWith('native_protocol_job') || store.isProtocolJob(claim.request_id)) return false;
+    if (!onlyHostCommands(claim) || hostChecksOpen(claim.request_id)) return false;
+    return runs.every(run => ended(run) && (!run.unit || (readings.has(run.unit) && unitStopped(readings.get(run.unit)))));
+  };
+
+  // One pass over the open holds. Returns the request ids it resolved.
+  async function sweep() {
+    const resolved = [];
+    const holds = db.prepare(`SELECT h.* FROM stop_unproved_holds h JOIN assignments a USING(request_id)
+      WHERE h.resolved_at IS NULL AND a.status='claimed' ORDER BY h.held_at LIMIT 50`).all();
+    for (const first of holds) {
+      try {
+        const claim = currentClaim(first);
+        if (!claim || !onlyHostCommands(claim)) continue;
+        // Read the manager now, after the hold began; the decision below uses only these readings.
+        const readings = new Map();
+        for (const run of epochRuns(claim)) if (run.unit && !readings.has(run.unit)) readings.set(run.unit, await systemd.show(run.unit));
+        const observedAt = store.stamp();
+        if (store.transaction(() => {
+          const hold = store.stopUnprovedHold(first.request_id, first.claim_id);
+          const live = hold && hold.epoch === first.epoch ? currentClaim(hold) : null;
+          if (!live || !(Date.parse(observedAt) > Date.parse(hold.held_at))) return false;
+          const runs = epochRuns(live);
+          // A run started since the readings were taken has no reading, so it blocks until the next pass.
+          if (!provable(live, hold, runs, readings)) return false;
+          return store.resolveStopUnprovedInTransaction(hold.request_id, hold.claim_id, 'stop_proved',
+            `observer:${HOST_LENT_STOP_OBSERVER}: at ${observedAt}: ${runs.map(run => run.id).join(',') || 'none'}`);
+        })) resolved.push(first.request_id);
+      } catch (error) { log({ kind: 'host_lent_stop_observer_failed', request_id: first.request_id, reason: String(error?.message).slice(0, 200) }); }
+    }
+    return resolved;
+  }
+  return { sweep };
+}

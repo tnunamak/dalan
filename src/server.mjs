@@ -83,6 +83,7 @@ import { assignmentInput, loadCapacity, mirrorPath, ownerChecks, hostGitEnv } fr
 import { createLentEnvironments, LentError } from './lent-env.mjs';
 import { createLentSource, createMirrorProvider } from './lent-source.mjs';
 import { createLentRuns } from './lent-run.mjs';
+import { createHostLentStopObserver } from './host-lent-stop-observer.mjs';
 import { attachedReferenceNames, createLentTools } from './lent-tools.mjs';
 import { createSavedTools } from './saved-tools.mjs';
 import { createPinOfferReadiness } from './pin-offer-readiness.mjs';
@@ -377,6 +378,9 @@ const lentEnvironments=createLentEnvironments({file:readEnv('DALAN_LENT_EXEC_FIL
 const lentSource=createLentSource({mirrorFor:createMirrorProvider({root:path.join(dataDir,'lent-mirrors'),env:()=>hostGitEnv(),
   candidates:(repo,{worker}={})=>[()=>mirrorPath(repo,{worker}),()=>mirrorPath(repo)].flatMap(f=>{try{return [f()];}catch{return [];}})})});
 const lentRuns=createLentRuns({store,root:path.join(dataDir,'runs'),environments:lentEnvironments,source:lentSource,log:entry=>log(entry)});
+// Frees a held epoch whose only outside effects are host command runs once the host shows those runs stopped (or none started).
+const hostLentStop=createHostLentStopObserver({store,systemd:lentRuns.systemd,log:entry=>log(entry)});
+let hostLentStopRunning=false;
 // The worker's claimed workspace as a frozen source: its pinned base and its patch, read the same way workspace_result reads them.
 const lentClaimSource=({requestId,claimId,worker})=>{
   if(!workspace) throw new LentError('workspace_unavailable','this bridge has no workspace support, so a claimed workspace cannot be a run source');
@@ -3640,6 +3644,7 @@ function maintain() {
     for(const requestId of store.sweepPrClaimMismatches()) notifyStalePrCancellation(requestId);
     sweepSkipped();
     sweepStaleLeases();
+    if(!hostLentStopRunning) { hostLentStopRunning=true; hostLentStop.sweep().catch(error=>log({kind:'host_lent_stop_observer_failed',reason:String(error?.message).slice(0,200)})).finally(()=>{hostLentStopRunning=false;}); }
     store.expireAllocatorHolds();
     store.retireUnknownSubscriptions();
   } catch(error) { log({kind:'maintenance_error',reason:error.message}); }
