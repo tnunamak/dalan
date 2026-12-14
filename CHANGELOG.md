@@ -4,13 +4,12 @@ This file lists user-visible changes, newest first. Check the section for your t
 
 ## 0.9.78
 
-You can now chain jobs so the next one starts when the first ends, publish a finished job as a pull request from any agent, turn on tested results for a repository with one command, and add or remove workers after install. Checks can test Python, Rust and other non-JS repositories. The steward commands are included but stay off in this release.
+You can now chain jobs so the next one starts when the first ends, publish a finished job as a pull request from any agent, turn on tested results for a repository with one command, and add or remove workers after install. Checks can test Python, Rust and other non-JS repositories.
 
 - Chain jobs: `--after` starts the next job when the first ends and can pass its result; held follow-up bodies are stored sealed (#948).
 - Publish a finished job from any agent; a failed publish names the fix, for example `gh auth login` (#945). A finished job shows who checked its change, or why nobody did (#974, #958).
 - `dalan checks enable` turns on tested results for a repository; checks run for non-JS repositories (#946, #947).
 - `dalan worker add` and `dalan worker remove` change workers after install; install warns when Linux lingering is off (#943).
-- The `dalan steward` and `dalan service steward on|off` commands are included but off: nothing runs until you write a steward policy and turn the timer on, and you should not do that yet. A later release changes how the steward handles failing pull requests before it is turned on (#956, #954).
 - Any agent can use a saved host tool by name; tool grants can expire (#942, #960).
 - Correction receipts say whether a note landed and what a cancel stopped; decisions record who made them and a digest of the result (#957, #959).
 - Unread results show in your next session; an agent's first calls work in any MCP client (#963, #962).
