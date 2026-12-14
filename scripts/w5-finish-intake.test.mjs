@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { constants as sqlite } from 'node:sqlite';
@@ -240,4 +241,96 @@ test('FinishCanonicalReplayMatrix: changed outcome, result bytes or attachment s
     !error.message.includes(accepted.receipt_id)&&!error.message.includes('already_accepted'));
   assert.equal(f.store.get('fixture-finisher-b').report.receipt_id,accepted.receipt_id);
   assert.equal(f.captured.length,1);
+});
+
+function uploadStorage(t) {
+  const {store,b,workspace}=fixture(t);
+  workspace.retention=()=>null;
+  const uploadId='art_fixture_durable_upload', fds=new Map(), events=[];
+  let nextFd=200, filePath, contents, durableBytes, durableDirectory=false, durableRoot=false, fault;
+  const step=name=>{events.push(name);if(fault===name) throw new Error('synthetic upload cut: '+name);};
+  const inside=name=>assert.ok(typeof name==='string'&&name.startsWith(folder+'/'),'only fake upload path accessed');
+  t.mock.method(fs,'existsSync',name=>{inside(name);return name===filePath&&contents!==undefined;});
+  t.mock.method(fs,'writeFileSync',(name,data,opts)=>{
+    inside(name);assert.equal(opts.flag,'wx');assert.equal(filePath,undefined);filePath=name;contents=Buffer.from(data);
+  });
+  t.mock.method(fs,'openSync',(name,mode)=>{
+    if(name===folder||name===root) assert.notEqual(typeof mode,'string');
+    else {inside(name);assert.equal(name,filePath);assert.ok(['r','r+','a'].includes(mode));}
+    const fd=nextFd++;fds.set(fd,{name,mode});return fd;
+  });
+  const readable=fd=>{
+    const opened=fds.get(fd);assert.equal(opened?.name,filePath);return opened;
+  };
+  t.mock.method(fs,'readSync',(fd,out,ofs,len,position)=>{
+    readable(fd);return contents.copy(out,ofs,position,position+len);
+  });
+  t.mock.method(fs,'readFileSync',subject=>{
+    if(typeof subject==='number') readable(subject);
+    else {inside(subject);assert.equal(subject,filePath);}
+    return Buffer.from(contents);
+  });
+  t.mock.method(fs,'writeSync',(fd,data,offset,length)=>{
+    assert.equal(readable(fd).mode,'a');
+    contents=Buffer.concat([contents,data.subarray(offset,offset+length)]);
+    return length;
+  });
+  t.mock.method(fs,'fsyncSync',fd=>{
+    const {name,mode}=fds.get(fd);
+    if(name===folder){step('artifact directory');durableDirectory=true;}
+    else if(name===root){step('workspace directory');durableRoot=true;}
+    else {
+      readable(fd);step(mode==='a'?'append bytes':'sealed bytes');
+      durableBytes=Buffer.from(contents);
+    }
+  });
+  t.mock.method(fs,'statSync',name=>{inside(name);return {size:contents.length};});
+  t.mock.method(fs,'closeSync',fd=>{assert.equal(fds.delete(fd),true);});
+  const row=()=>store.db.prepare('SELECT size,sealed,sha256 FROM artifacts WHERE client_artifact_id=?').get(uploadId);
+  const upload=(offset,text,final,digest=textHash(text))=>workspace.chunk('fixture-finisher-b',
+    b.claim_id,SUBJECT,uploadId,offset,Buffer.from(text).toString('base64'),final,digest,'dot',proof=>{
+      if(!final)return;
+      assert.equal(proof.row.sealed,1);
+      step('seal publication');
+    });
+  return {upload,row,events,cut:name=>{fault=name;},openCount:()=>fds.size,
+    interruptedSuffix:text=>{contents=Buffer.concat([contents,Buffer.from(text)]);},
+    restartBytes:()=>durableDirectory&&durableRoot?durableBytes?.toString():undefined};
+}
+
+const textHash=text=>createHash('sha256').update(text).digest('hex');
+
+test('SealGcPowerCut: an exact interrupted upload is synced before the durable seal',t=>{
+  const f=uploadStorage(t);
+  assert.equal(f.upload(0,'part',false).sealed,false);
+  f.interruptedSuffix('-end');
+  const digest=textHash('part-end');
+  const receipt=f.upload(4,'-end',true,digest);
+  assert.equal(receipt.sealed,true);
+  assert.equal(f.row().sha256,digest);
+  assert.deepEqual(f.events,['append bytes','sealed bytes','artifact directory','workspace directory','seal publication']);
+  assert.equal(f.restartBytes(),'part-end');
+  assert.equal(f.openCount(),0);
+});
+
+for(const cut of ['sealed bytes','artifact directory','workspace directory','seal publication'])
+  test('SealGcPowerCut: uploaded bytes cannot gain a seal when '+cut+' fails',t=>{
+    const f=uploadStorage(t);
+    f.upload(0,'body',false);
+    f.cut(cut);
+    assert.throws(()=>f.upload(0,'body',true),new RegExp('synthetic upload cut: '+cut));
+    assert.equal(f.row().sealed,0);
+    assert.equal(f.row().sha256,null);
+    assert.equal(f.openCount(),0);
+    if(cut!=='seal publication') assert.equal(f.restartBytes(),undefined);
+  });
+
+test('SealGcPowerCut: an upload digest mismatch publishes no durable seal',t=>{
+  const f=uploadStorage(t);
+  f.upload(0,'body',false);
+  assert.throws(()=>f.upload(0,'body',true,textHash('different')),/artifact digest mismatch/);
+  assert.deepEqual(f.events,['append bytes']);
+  assert.equal(f.row().sealed,0);
+  assert.equal(f.row().sha256,null);
+  assert.equal(f.openCount(),0);
 });

@@ -31,6 +31,12 @@ import { reverifyHostStop } from './host-stop-reverify.mjs';
 const sha=b=>createHash('sha256').update(b).digest('hex');
 const root=workspaceRoot();
 const materializedCandidates=path.join(root,'materialized-candidates');
+function syncArtifactDirectories() {
+  for(const directory of [artifacts,root]) {
+    const fd=fs.openSync(directory,fs.constants.O_RDONLY|fs.constants.O_DIRECTORY);
+    try {fs.fsyncSync(fd);} finally {fs.closeSync(fd);}
+  }
+}
 // Keep internal finish proof off the public pending reply, including its
 // historical serialized shape. Only this bridge-created object can name it.
 const busyFinishAttempts=new WeakMap();
@@ -1276,13 +1282,8 @@ export class Workspace {
       fs.writeFileSync(fd,bytes);
       if(kind==='patch') fs.fsyncSync(fd);
     } finally {fs.closeSync(fd);}
-    if(kind==='patch') {
-      // Sync data and directory entries before the caller can commit the seal.
-      for(const directory of [artifacts,root]) {
-        const dirFd=fs.openSync(directory,fs.constants.O_RDONLY|fs.constants.O_DIRECTORY);
-        try {fs.fsyncSync(dirFd);} finally {fs.closeSync(dirFd);}
-      }
-    }
+    // Sync directory entries before the caller can commit the seal.
+    if(kind==='patch') syncArtifactDirectories();
     this.store.db.prepare('INSERT INTO artifacts(id,request_id,claim_id,kind,path,size,sha256,sealed,created_at,retention_until,origin_claim_id,origin_epoch) VALUES(?,?,?,?,?,?,?,?,?,?,?,(SELECT epoch FROM claims WHERE request_id=?))')
       .run(id,requestId,claimId,kind,file,bytes.length,sha(bytes),1,new Date().toISOString(),this.retention(requestId),claimId,requestId);
     return {artifact_id:id,size:bytes.length,sha256:sha(bytes),kind};
@@ -2229,8 +2230,18 @@ export class Workspace {
     if(final) {
       if(typeof expected!=='string'||!expected) throw new Error('final chunk needs sha256: the 64 hex digits of the whole file');
       expected=expected.toLowerCase();
-      const digest=sha(fs.readFileSync(row.path));
-      if(digest!==expected) throw new Error('artifact digest mismatch');
+      let digest;
+      const fd=fs.openSync(row.path,'r+');
+      try {
+        const contents=fs.readFileSync(fd);
+        if(contents.length!==size) throw new Error('artifact integrity failure');
+        digest=sha(contents);
+        if(digest!==expected) throw new Error('artifact digest mismatch');
+        // Exact retries can reach here without an append. Flush the same
+        // file we checked and its namespace before committing the seal.
+        fs.fsyncSync(fd);
+      } finally {fs.closeSync(fd);}
+      syncArtifactDirectories();
       this.store.db.prepare('UPDATE artifacts SET sha256=?,sealed=1 WHERE id=?').run(digest,row.id);
     }
     publishMutation(!!previous&&previous.size===size&&!!previous.sealed===final);
