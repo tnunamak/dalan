@@ -1377,6 +1377,11 @@ async function main() {
       else if(!['attest-clock','reconcile-version'].includes(action)||args.length!==1) throw new Error('settlement requires ack INCIDENT_ID, attest-clock or reconcile-version');
       result=await request('/settlement','POST',{action,...(action==='ack'?{incident_id:args[1]}:{})},{'x-operator-key':operator()}); break;
     }
+    case 'input': {
+      const [action,artifactId,...extra]=args.filter(a=>a!=='--json');
+      if(!['revoke','regrant'].includes(action)||extra.length||!/^[-\w]{8,128}$/.test(artifactId??'')) throw new Error('usage: dalan input revoke ARTIFACT_ID | dalan input regrant ARTIFACT_ID [--json]');
+      result=await request('/inputs','POST',{action,artifact_id:artifactId},{'x-operator-key':operator()}); break;
+    }
     case 'claims': { if(args.some(a=>a!=='--json')) throw new Error('claims accepts only --json'); result=await request('/claims','GET',null,{'x-operator-key':operator()}); break; }
     case 'retire': {
       // v3 W1.2 explicit retirement of one held charge (owner only; off by default).

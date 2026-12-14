@@ -3205,6 +3205,9 @@ const adminServer=http.createServer(async(req,res)=>{
       if(offer)got.offer=offer;
       const finishExchange=store.w1Exchanges.viewFor(requestId);
       if(finishExchange)got.finish_exchange=finishExchange;
+      // W4.3: per input alias only bound or its typed block (input_scope_revoked, input_bytes_unavailable), never the bytes.
+      const inputBinding=store.inputAuthority.view(requestId);
+      if(inputBinding) got.input_binding=inputBinding;
       const manifests=store.scopedInputManifests(requestId);
       if(manifests.length) got.scoped_input_manifests=manifests;
       if(req.method==='GET'&&url.searchParams.get('admission')==='1'&&got.status==='queued') {
@@ -3709,6 +3712,15 @@ const adminServer=http.createServer(async(req,res)=>{
       if(body.action==='attest-clock') return json(res,200,store.settlement.attestClock('operator'));
       if(body.action==='reconcile-version') return json(res,200,store.settlement.reconcileVersion('operator'));
       throw new Error('settlement action must be ack, attest-clock or reconcile-version');
+    }
+    // W4 input revocation (v3 W4.3): the operator withdraws a sealed artifact as a job input, or grants it again as a new
+    // generation. Every open job bound to a revoked artifact is blocked at once and keeps its original deadline.
+    if(url.pathname==='/inputs'&&req.method==='POST') {
+      adminOperator(req);
+      const artifactId=id(body.artifact_id,'artifact_id');
+      if(body.action==='revoke') return json(res,200,store.transaction(()=>store.inputAuthority.revokeArtifactInTransaction(artifactId)));
+      if(body.action==='regrant') return json(res,200,store.transaction(()=>store.inputAuthority.regrantArtifactInTransaction(artifactId)));
+      throw new Error('inputs action must be revoke or regrant');
     }
     if(url.pathname==='/allocator-holds'&&req.method==='POST') {
       adminOperator(req);

@@ -3,14 +3,15 @@
 //   GET /get        an authorized read of an exactly-due job ends it through the normal transition, grants nothing,
 //                   and a foreign caller learns nothing (same answer as for an ID that does not exist).
 //   POST /settlement the operator's acknowledge, attest-clock and reconcile-version actions; owner callers are refused.
+//   POST /inputs    the operator revokes or regrants a sealed input (`dalan input`); a bound job then shows only the typed block.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { spawn } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
+import { spawn, execFile } from 'node:child_process';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, realpathSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
-import { randomBytes, randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID, createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { defaultPath } from '../src/paths.mjs';
 import { adminSocketPath } from '../src/admin-socket.mjs';
@@ -71,8 +72,8 @@ export async function startBridge(label) {
     // Read-only view of the bridge database (a second connection; the server keeps writing).
     write(sql, ...args) { const db = new DatabaseSync(dbFile); try { db.exec('PRAGMA busy_timeout=5000'); return db.prepare(sql).run(...args); } finally { db.close(); } },
     read(sql, ...args) { const db = new DatabaseSync(dbFile, { readOnly: true }); try { return db.prepare(sql).all(...args); } finally { db.close(); } },
-    async submit(extra = {}) {
-      const id = `req_${randomUUID()}`, owner = randomBytes(32).toString('hex');
+    async submit(extra = {}, owner = randomBytes(32).toString('hex')) {
+      const id = `req_${randomUUID()}`;
       const assignment = { schema_version: 1, request_id: id, brief: 'w4 http route fixture', inputs: [], expected_output: 'one report', execution_scope: 'read-only', ...extra };
       const r = await admin('/submit', { delivery: 'none', owner_token: owner, assignment });
       assert.equal(r.status, 200, JSON.stringify(r.body));
@@ -166,5 +167,64 @@ test('W4 POST /settlement takes the operator key and refuses owners and unknown 
     assert.equal(ack.status, 200, JSON.stringify(ack.body));
     assert.ok(b.read('SELECT acked_at FROM settlement_incidents WHERE incident_id=?', incident)[0].acked_at, 'the incident is acknowledged');
     assert.equal(envelope(b, job.id).state, 'open', 'operator actions never end or extend a job');
+  } finally { await b.stop(); }
+});
+
+// A sealed upload owned by `owner`'s job, written as the workspace seals one (path, size, digest, retention).
+function sealedUpload(b, producerId, bytes = Buffer.from('hello input\n')) {
+  const id = `art_w4http${randomBytes(6).toString('hex')}`, at = join(realpathSync(b.home), id);
+  writeFileSync(at, bytes);
+  b.write(`INSERT INTO artifacts(id,request_id,claim_id,kind,path,size,sha256,sealed,created_at,retention_until)
+    VALUES(?,?,'fixture','upload',?,?,?,1,?,?)`, id, producerId, at, bytes.length, createHash('sha256').update(bytes).digest('hex'),
+  new Date().toISOString(), new Date(Date.now() + 14 * 86_400_000).toISOString());
+  return { id, bytes };
+}
+const inputEntry = art => ({ alias: 'notes', kind: 'artifact_file', artifact_id: art.id, producer_kind: 'upload', generation: 1,
+  projection: 'bytes/v1', sha256: createHash('sha256').update(art.bytes).digest('hex'), size: art.bytes.length, media_type: 'text/plain' });
+const cli = (b, ...args) => new Promise(done => execFile(process.execPath, ['bin/dalan.mjs', ...args], { cwd: repo, env: b.env, timeout: 30_000 },
+  (error, stdout, stderr) => done({ code: error ? error.code ?? 1 : 0, stdout, stderr })));
+
+test('W4-46 the operator revokes an input after admission; the job shows only the typed block and keeps its deadline', async () => {
+  const b = await startBridge('revoke');
+  try {
+    const owner = randomBytes(32).toString('hex');
+    const producer = await b.submit({}, owner);
+    const art = sealedUpload(b, producer.id);
+    const job = await b.submit({ brief: 'Read [[input:notes]].', input_files: [inputEntry(art)] }, owner);
+    const before = envelope(b, job.id);
+    const bound = await b.admin(`/get?id=${job.id}&peek=1`, null, { 'x-owner-capability': owner });
+    assert.equal(bound.status, 200, JSON.stringify(bound.body));
+    assert.deepEqual(bound.body.input_binding?.inputs, [{ alias: 'notes', state: 'bound' }]);
+
+    // Only the operator may revoke: an owner capability or no key is refused and changes nothing.
+    const asOwner = await b.admin('/inputs', { action: 'revoke', artifact_id: art.id }, { 'x-owner-capability': owner });
+    assert.match(asOwner.body.error, /invalid operator key/);
+    assert.equal(b.read('SELECT count(*) n FROM input_artifact_revocations')[0].n, 0);
+    const bad = await b.admin('/inputs', { action: 'delete', artifact_id: art.id }, { 'x-operator-key': b.operatorKey });
+    assert.match(bad.body.error, /inputs action must be revoke or regrant/);
+
+    // The operator's command, through the real CLI.
+    const revoked = await cli(b, 'input', 'revoke', art.id, '--json');
+    assert.equal(revoked.code, 0, revoked.stderr);
+    assert.deepEqual([JSON.parse(revoked.stdout).revoked, JSON.parse(revoked.stdout).jobs_blocked], [true, 1]);
+
+    const got = await b.admin(`/get?id=${job.id}&peek=1`, null, { 'x-owner-capability': owner });
+    assert.equal(got.status, 200);
+    assert.deepEqual(got.body.input_binding.inputs, [{ alias: 'notes', state: 'input_scope_revoked' }]);
+    assert.ok(!JSON.stringify(got.body.input_binding).includes(art.bytes.toString().trim()), 'the block discloses no bytes');
+    assert.equal(got.body.status, 'queued', 'revocation cancels nothing');
+    assert.deepEqual(envelope(b, job.id), before, 'the job keeps its original deadline');
+    // An unknown artifact is refused.
+    const unknown = await b.admin('/inputs', { action: 'revoke', artifact_id: 'art_missing0000' }, { 'x-operator-key': b.operatorKey });
+    assert.equal(unknown.status, 400);
+    // Regrant is a new generation; the old job stays blocked.
+    const regrant = await cli(b, 'input', 'regrant', art.id, '--json');
+    assert.equal(regrant.code, 0, regrant.stderr);
+    assert.equal(JSON.parse(regrant.stdout).generation, 2);
+    const still = await b.admin(`/get?id=${job.id}&peek=1`, null, { 'x-owner-capability': owner });
+    assert.deepEqual(still.body.input_binding.inputs, [{ alias: 'notes', state: 'input_scope_revoked' }]);
+    const usage = await cli(b, 'input', 'revoke');
+    assert.notEqual(usage.code, 0);
+    assert.match(usage.stderr, /usage: dalan input revoke ARTIFACT_ID/);
   } finally { await b.stop(); }
 });
