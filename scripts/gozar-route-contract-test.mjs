@@ -486,11 +486,12 @@ test('a committed approval with no callback reports its connection without appro
     return {
       window: { worker: 'hosted' },
       authorization_endpoint_fingerprint: digest(issuer + '/auth'),
-      pending: [{ worker: 'hosted', interaction_fingerprint: digest(uid), native: true, redirect_uri: callback, code: 'fixture-code' }],
+      pending: [{ worker: 'hosted', interaction_fingerprint: digest(uid), native: true, redirect_uri: callback, code: 'fixture-code', scopes: ['dot-bridge.read'], plan_digest: 'a'.repeat(64) }],
     };
   };
   await assert.rejects(connectCommand(['complete', auth.href, '--worker', 'hosted'], {
     request, operator: () => 'fixture-only', option: name => name === '--worker' ? 'hosted' : null,
+    human: { interactive: () => true, show() {}, typed: async (_prompt, expected) => expected }, // the owner types the digest shown
   }), error => error instanceof PostApprovalCallbackError && error.code === 'post_approval_callback_failed' &&
     error.connection_id === 'fixture-connection' && /do not approve again/.test(error.message));
   assert.equal(approved, 1);

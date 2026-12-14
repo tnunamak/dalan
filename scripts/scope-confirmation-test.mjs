@@ -135,6 +135,18 @@ try {
     assert.equal((await admin('/confirmation?id='+held.request_id,undefined,headers,'GET')).status>=400,true);
   }
   assert.equal((await submit(held)).status,409,'a refused confirmation admits nothing');
+  // And no requester path reaches the owner's approval at all: the public port refuses both owner routes for a valid requester
+  // bearer, and the requester's MCP tools name neither a pairing approval nor a confirmation.
+  for(const route of ['/confirmation','/connect/approve','/connect/approved']) {
+    for(const url of ['http://127.0.0.1:'+port+route,'http://127.0.0.1:'+port+'/'+secret+route]) {
+      const response=await fetch(url,{method:'POST',headers:{authorization:'Bearer '+token('alpha'),'content-type':'application/json'},body:JSON.stringify({id:held.request_id,revision:preview.revision,decision:'confirm',code:'x',worker:'alpha',plan_digest:'0'.repeat(64)})});
+      assert.ok(response.status>=400,route+' on the public port gave '+response.status);
+    }
+  }
+  assert.deepEqual(states(held.request_id),['pending'],'the public port confirmed nothing');
+  const { advertisedToolNames } = await import('../src/mcp-stdio.mjs');
+  assert.deepEqual(advertisedToolNames().filter(name=>/approve|confirm|pair|connect/i.test(name)),[],'no requester MCP tool approves or confirms');
+  for(const file of ['mcp-stdio.mjs','mcp-sdk-http.mjs','mcp-tasks.mjs']) assert.doesNotMatch(fs.readFileSync(path.join(repo,'src',file),'utf8'),/\/connect\/approve|\/confirmation['"`?]/,file+' reaches an owner approval route');
 
   // A changed preview re-presents; confirming the old revision is stale.
   const changed=repoJob(held.request_id,'acme/other','CANARY a different task.');
@@ -165,12 +177,18 @@ try {
   assert.equal(count('assignments',rider.request_id),0);
 
   // The owner's command: with an ID it shows the preview; with the revision it settles that exact preview.
-  const cli=(...args)=>spawnSync(process.execPath,['bin/dot-worker.mjs',...args,'--json'],{cwd:repo,env,encoding:'utf8'});
+  const cli=(...args)=>{const extra=typeof args.at(-1)==='object'?args.pop():{};return spawnSync(process.execPath,['bin/dot-worker.mjs',...args,'--json'],{cwd:repo,env:{...env,...extra},encoding:'utf8'});};
   const viaCli=repoJob('req_scope_cli','acme/other','CANARY confirm from the command line.'),cliHold=await submit(viaCli);
   const shown=cli('approve',viaCli.request_id);assert.equal(shown.status,0,shown.stderr);
   assert.equal(JSON.parse(shown.stdout).confirmation.revision,cliHold.body.confirmation.revision);
   assert.notEqual(cli('approve',viaCli.request_id,'--revision','sha256:'+'0'.repeat(64)).status,0,'a wrong revision is refused');
-  const done=cli('approve',viaCli.request_id,'--revision',cliHold.body.confirmation.revision);
+  // v3 W6.2 fallback: the confirmation is recorded only by a person at a terminal. A pipe (no terminal) is refused with the typed
+  // refusal and the hold stays pending; the same command with a person's typed digest (the seam) commits.
+  const piped=cli('approve',viaCli.request_id,'--revision',cliHold.body.confirmation.revision);
+  assert.notEqual(piped.status,0,'a confirmation without a terminal is refused');
+  assert.match(piped.stderr+piped.stdout,/human_confirmation_required/);assert.deepEqual(states(viaCli.request_id),['pending'],'nothing was confirmed');
+  assert.equal((await submit(viaCli)).status,409,'the held job is still held');
+  const done=cli('approve',viaCli.request_id,'--revision',cliHold.body.confirmation.revision,{DALAN_HUMAN_SEAM:'parent'});
   assert.equal(done.status,0,done.stderr);assert.equal(JSON.parse(done.stdout).confirmation.state,'confirmed');
   assert.equal((await submit(viaCli)).status,200);assert.equal(count('assignments',viaCli.request_id),1);
 

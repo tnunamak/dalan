@@ -408,7 +408,7 @@ git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'comm
 const fixtureSha = git('rev-parse', 'HEAD');
 let port = null;
 const env = { PATH: process.env.PATH, DALAN_CONSUMER: 'owner-digest', HOME: home, DALAN_LOOPBACK: '1', DALAN_AUTH_MODE: 'builtin', DALAN_PORT: '0', DALAN_CATALOG_PROFILE: 'protocol-v0', DALAN_GITHUB_URL_EXAMPLE_FIXTURE: fixtureRepo };
-const dalan = args => new Promise((resolve, reject) => execFile(process.execPath, [path.join(repo, 'bin/dalan.mjs'), ...args], { env, cwd: repo, timeout: 30_000 },
+const dalan = args => new Promise((resolve, reject) => execFile(process.execPath, [path.join(repo, 'bin/dalan.mjs'), ...args], { env: { ...env, DALAN_HUMAN_SEAM: 'parent' }, cwd: repo, timeout: 30_000 },
   (error, stdout, stderr) => error ? reject(new Error(`dalan ${args.slice(0, 2).join(' ')}: ${(stderr || stdout || error.message).trim()}`)) : resolve(stdout)));
 const log = path.join(home, 'server.log');
 let server, mcp;
@@ -680,7 +680,7 @@ try {
   assert.deepEqual(textOf(badForecast).reasons, textOf(dryRun).reasons);
 
   // The CLI verbs: `dalan forecast` is a dry-run submit and queues nothing; `dalan correct` refuses a flag in the request id slot.
-  const cli = (args, input) => new Promise(resolve => { const child = execFile(process.execPath, [path.join(repo, 'bin/dalan.mjs'), ...args], { env, cwd: repo }, (error, stdout, stderr) => resolve({ code: error ? error.code : 0, stdout, stderr })); if (input !== undefined) child.stdin.end(input); });
+  const cli = (args, input) => new Promise(resolve => { const child = execFile(process.execPath, [path.join(repo, 'bin/dalan.mjs'), ...args], { env: { ...env, DALAN_HUMAN_SEAM: 'parent' }, cwd: repo }, (error, stdout, stderr) => resolve({ code: error ? error.code : 0, stdout, stderr })); if (input !== undefined) child.stdin.end(input); });
   const cliId = `req_${randomUUID()}`;
   const cliForecast = await cli(['forecast', '--stdin', '--execution', 'none', '--json'], JSON.stringify({ ...assignment, request_id: cliId }));
   assert.equal(cliForecast.code, 0, cliForecast.stderr);

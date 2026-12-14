@@ -6,6 +6,7 @@ import { request as httpRequest } from 'node:http';
 import { assertPrivateDir, isLoopbackCallback, untrusted, writeAtomic } from './as-files.mjs';
 import { normalizeCode, PAIRING_MINUTES, PAIRING_CODE_LENGTH } from './as-files.mjs';
 import { refusalText } from './requester-advice.mjs';
+import { humanSeam, requireHuman } from './human-confirmation.mjs';
 const WAKE_POLL_SECONDS = 60;
 
 // `dalan connect ...`: the owner's side of the built-in authorization server. Every call goes through the owner Unix
@@ -126,7 +127,7 @@ function sendLocalCallback(url, signal) {
   });
 }
 
-async function completeLocalConnection(input, worker, replace, request, headers, outerSignal) {
+async function completeLocalConnection(input, worker, replace, request, headers, outerSignal, human = humanSeam) {
   let auth;
   try { auth = new URL(input); } catch { throw new Error('Use this bridge’s exact authorization endpoint URL.'); }
   if (!['http:', 'https:'].includes(auth.protocol) || auth.username || auth.password || auth.hash) throw new Error('Use this bridge’s exact authorization endpoint URL.');
@@ -162,6 +163,7 @@ async function completeLocalConnection(input, worker, replace, request, headers,
   if (matches.length !== 1 || pairing.worker !== worker || !pairing.native || pairing.redirect_uri !== redirects[0]) {
     throw new Error('Could not verify the exact loopback pairing for this authorization request.');
   }
+  await requireHuman({ digest: pairing.plan_digest, what: `approve the local sign-in for worker ${worker}`, preview: formatPending({ window: current.window, pending: [pairing] }), human });
   const result = await owner('/connect/approve', 'POST', { worker, replace, code: pairing.code, confirm_redirect: pairing.redirect_uri, plan_digest: pairing.plan_digest });
   // Approval committed. Reuse the same interaction and cookies, with a new bounded
   // callback phase. Do not retry the approval if local notification fails.
@@ -251,7 +253,18 @@ async function pairingPreview(code, worker, request, headers, found = {}) {
   }
 }
 
-export async function connectCommand(args, { request, operator, option, json, signal }) {
+// Reads what an earlier approval of this code made. Returns that approval's answer, or null when no approval of this code exists.
+async function replayApproval({ code, worker, wanted, request, headers }) {
+  const { approved } = await request('/connect/approved?code=' + encodeURIComponent(code), 'GET', null, headers());
+  if (!approved || approved.worker !== worker) return null;
+  const wantedHex = wanted?.replaceAll('-', '').toLowerCase() ?? null;
+  if (wantedHex !== null && !(/^[0-9a-f]{12,64}$/.test(wantedHex) && approved.plan_digest.startsWith(wantedHex))) {
+    throw new Error(`${refusalText('pairing_plan_changed', `This code was already approved with a different plan (${approved.plan_digest_short}).`)} Nothing new was approved.`);
+  }
+  return request('/connect/approve', 'POST', { code, worker, replace: false, plan_digest: approved.plan_digest }, headers());
+}
+
+export async function connectCommand(args, { request, operator, option, json, signal, human = humanSeam }) {
   const sub = args.shift();
   const headers = () => ({ 'x-operator-key': operator() });
   const preview = args.includes('--preview');
@@ -311,7 +324,7 @@ export async function connectCommand(args, { request, operator, option, json, si
     case 'complete': {
       if (positional.length !== 1 || !worker || args.filter(arg => arg === '--worker').length !== 1
           || args.some((arg, i) => arg.startsWith('--') && !['--worker', '--replace', '--json'].includes(arg))) throw new Error(USAGE);
-      const result = await completeLocalConnection(positional[0], worker, args.includes('--replace'), request, headers, signal);
+      const result = await completeLocalConnection(positional[0], worker, args.includes('--replace'), request, headers, signal, human);
       return json ? { result } : { result: 'Connected: ' + q(result.connection_id), plain: true };
     }
     case 'approve': {
@@ -328,6 +341,11 @@ export async function connectCommand(args, { request, operator, option, json, si
       }
       const view = await request('/connect/pending', 'GET', null, headers());
       const matches = view.pending.filter(item => normalizeCode(item.code) === normalizeCode(positional[0]));
+      if (matches.length === 0) {
+        // A lost reply: the first approval committed, so the same approval repeated returns that connection and commits nothing new.
+        const replay = await replayApproval({ code: positional[0], worker, wanted: option('--plan-digest'), request, headers });
+        if (replay) return json ? { result: replay } : { result: `Already approved ${q(replay.connection_id)} for worker ${q(worker)}. This is the original connection${replay.revoked ? ', which has since been revoked' : ''}; nothing new was approved.`, plain: true };
+      }
       if (matches.length !== 1) {
         const reason = matches.length ? 'More than one pending pairing matches this code. Run dalan connect pending and compare codes before approval.'
           : `No pending pairing matches this code. The attempt may have expired (attempts last ${PAIRING_MINUTES} minutes) or the code may be mistyped. Start the sign-in again in the client, then compare codes with dalan connect pending before approval.`;
@@ -345,6 +363,7 @@ export async function connectCommand(args, { request, operator, option, json, si
       if (!digest) throw new Error('The bridge could not compute the plan digest for this pairing, so nothing was approved. Check the worker repository policy, then run dalan connect pending.');
       const wantedHex = wanted?.replaceAll('-', '').toLowerCase();
       if (wanted !== null && !(/^[0-9a-f]{12,64}$/.test(wantedHex) && digest.startsWith(wantedHex))) throw new Error(`${refusalText('pairing_plan_changed', `The plan digest ${q(wanted)} does not match this pairing (now ${pairing.plan_digest_short}).`)} Nothing was approved.\n\n${formatPending({ ...view, pending: [pairing] })}`);
+      await requireHuman({ digest, what: `approve worker ${q(pairing.worker)}`, preview: formatPending({ ...view, pending: [pairing] }), human });
       let approval;
       try { approval = await request('/connect/approve', 'POST', { code: positional[0], worker, replace: args.includes('--replace'), plan_digest: digest, ...(confirmRedirect !== null ? { confirm_redirect: confirmRedirect } : {}) }, headers()); }
       catch (error) {

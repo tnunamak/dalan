@@ -65,7 +65,7 @@ let resource;
 function cli(args, input) {
   const result = spawnSync(process.execPath, ['bin/dot-worker.mjs', ...args], {
     cwd: repo,
-    env: serverEnv,
+    env: { ...serverEnv, DALAN_HUMAN_SEAM: 'parent' },
     input,
     encoding: 'utf8',
     timeout: 15000,

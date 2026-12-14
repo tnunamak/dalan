@@ -27,7 +27,7 @@ const home = fs.mkdtempSync(path.join(tempRoot, 'neutral-'));
 let port = null;
 const env = { PATH: process.env.PATH, HOME: home, DALAN_CONSUMER: 'owner-digest', DALAN_LOOPBACK: '1', DALAN_AUTH_MODE: 'builtin', DALAN_PORT: '0' };
 const seen = [];
-const dalan = args => new Promise((resolve, reject) => execFile(process.execPath, [path.join(repo, 'bin/dalan.mjs'), ...args], { env, cwd: repo, timeout: 30_000 },
+const dalan = args => new Promise((resolve, reject) => execFile(process.execPath, [path.join(repo, 'bin/dalan.mjs'), ...args], { env: { ...env, DALAN_HUMAN_SEAM: 'parent' }, cwd: repo, timeout: 30_000 },
   (error, stdout, stderr) => {
     seen.push([`cli: dalan ${args.slice(0, 2).join(' ')} (stdout)`, stdout], [`cli: dalan ${args.slice(0, 2).join(' ')} (stderr)`, stderr]);
     if (error) { reject(Object.assign(new Error(`dalan ${args.slice(0, 2).join(' ')}: ${(stderr || stdout || error.message).trim()}`), { code: error.code, stdout })); } else { resolve(stdout); }

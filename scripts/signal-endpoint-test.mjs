@@ -51,7 +51,7 @@ class Bridge {
     fs.writeFileSync(this.clockFile + '.next', String(this.clockNow), { mode: 0o600 });
     fs.renameSync(this.clockFile + '.next', this.clockFile);
   }
-  cli(args, input) { const r = spawnSync(process.execPath, ['bin/dot-worker.mjs', ...args], { cwd: repo, env: this.env, input, encoding: 'utf8' }); return { code: r.status, stdout: r.stdout, stderr: r.stderr }; }
+  cli(args, input) { const r = spawnSync(process.execPath, ['bin/dot-worker.mjs', ...args], { cwd: repo, env: { ...this.env, DALAN_HUMAN_SEAM: 'parent' }, input, encoding: 'utf8' }); return { code: r.status, stdout: r.stdout, stderr: r.stderr }; }
   async init() {
     this.port = await freePort(); this.pub = `http://127.0.0.1:${this.port}`;
     fs.mkdirSync(this.config, { recursive: true });

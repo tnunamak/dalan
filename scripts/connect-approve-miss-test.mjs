@@ -22,10 +22,11 @@ test('committed connection gets a fresh callback budget without re-approval', as
   const interaction = new URL(origin + '/fixture/interaction/fixture001');
   const callback = new URL(redirect);
   const pending = { authorization_endpoint_fingerprint: 'fixture', window: { worker: 'local' },
-    pending: [{ interaction_fingerprint: 'fixture', worker: 'local', native: true, redirect_uri: redirect, code: 'fixture' }] };
+    pending: [{ interaction_fingerprint: 'fixture', worker: 'local', native: true, redirect_uri: redirect, code: 'fixture', scopes: ['dot-bridge.read'], plan_digest: 'b'.repeat(64) }] };
   const complete = runInNewContext(code + '\ncompleteLocalConnection', {
     URL, fingerprint: () => 'fixture', authorityEndpoint: () => 'fixture', isLocalRedirect: () => true,
-    q: JSON.stringify,
+    q: JSON.stringify, formatPending: () => '', humanSeam: { interactive: () => true, show() {}, typed: async (_prompt, expected) => expected },
+    requireHuman: (await import('../src/human-confirmation.mjs')).requireHuman,
     AbortSignal: { timeout: () => (++timers === 1 ? first : second) },
     interactionBrowser: (_issuer, initial) => async (url, phase = initial) => {
       if (phase.aborted) throw new Error('fixture deadline expired');
@@ -47,7 +48,7 @@ test('committed connection gets a fresh callback budget without re-approval', as
 });
 
 test('a code that matches no pending pairing names expiry, a mistyped code and the fix', async () => {
-  const request = async route => route === '/connect/pending' ? { window: { worker: 'local', expires_at: 'later' }, pending: [] } : assert.fail(`unexpected request ${route}`);
+  const request = async route => route === '/connect/pending' ? { window: { worker: 'local', expires_at: 'later' }, pending: [] } : route.startsWith('/connect/approved') ? { approved: null } : assert.fail(`unexpected request ${route}`);
   const options = new Map([['--worker', 'local']]);
   await assert.rejects(connectCommand(['approve', 'ABCD-EFGH-JKLM-NPQR-STUV-WXYZ-23', '--worker', 'local'], { request, operator: () => 'key', option: name => options.get(name) ?? null, json: false }), error => {
     assert.match(error.message, /^No pending pairing matches this code\./);

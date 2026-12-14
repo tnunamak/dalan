@@ -42,6 +42,7 @@ import { RESOURCE_LIMITS_UNAVAILABLE } from '../src/host-execution-policy.mjs';
 import { summarizeRejections, formatRejections } from '../src/rejections.mjs';
 import { VERDICT_EXIT, formatVerdict } from '../src/work-order.mjs';
 import { connectCommand } from '../src/connect-cli.mjs';
+import { requireHuman } from '../src/human-confirmation.mjs';
 import { runAuthCheck } from '../src/auth-check.mjs';
 import { initAsFiles, rotateKeys } from '../src/as-files.mjs';
 import { docsUrl } from '../src/docs-url.mjs';
@@ -769,6 +770,12 @@ async function main() {
       if(!positionalRequestId(id)||args.slice(1).some(a=>!['--revision','--decline','--json'].includes(a)&&a!==option('--revision'))||args.includes('--decline')&&!args.includes('--revision')) throw new Error(usage);
       const headers={'x-operator-key':operator()}, revision=args.includes('--revision')?option('--revision'):null;
       if(args.includes('--revision')&&!revision) throw new Error('--revision requires a digest');
+      if(revision!==null&&!args.includes('--decline')) {
+        // The owner sees the exact held preview and types back its digest; a model's pipe has no terminal and is refused.
+        const held=(await request('/confirmation?id='+encodeURIComponent(id),'GET',null,headers))?.confirmation;
+        const shown=held?.snapshot??{};
+        await requireHuman({digest:held?.revision??revision,what:`confirm held job ${id}`,preview:`Held job ${id}\nrevision ${held?.revision??revision}\nexceeds ${(shown?.exceeds??[]).join(', ')||'the standing scope'}\nworker ${shown?.worker??'unknown'}`});
+      }
       result=revision===null?await request('/confirmation?id='+encodeURIComponent(id),'GET',null,headers)
         :await request('/confirmation','POST',{id,revision,decision:args.includes('--decline')?'decline':'confirm'},headers);
       break;

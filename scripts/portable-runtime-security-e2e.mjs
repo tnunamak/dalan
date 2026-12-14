@@ -179,7 +179,7 @@ try {
     // Redirects are judged by their own properties (src/redirect-policy.mjs), not by an owner callback list.
     for (const redirect of ['http://runtime-vendor.example/callback', 'https://user:pass@runtime-vendor.example/callback', `${callback}#fragment`, 'https://RUNTIME-VENDOR.example/callback']) must(await new Vendor(bridge, redirect).register() === 400, 'unsafe or non-canonical callback accepted');
     must(await new Vendor(bridge).register([callback, 'http://runtime-vendor.example/callback']) === 400, 'mixed redirect list accepted');
-    must(bridge.cli(['connect', 'start', '--worker', 'dot', '--json']).code === 0, 'window failed');
+    must(bridge.cli(['connect', 'stop', '--json']).code === 0 && bridge.cli(['connect', 'start', '--worker', 'dot', '--json']).code === 0, 'window failed');
     for (const extra of [{ code_challenge: null, code_challenge_method: null }, { code_challenge_method: 'plain' }, { redirect_uri: `${callback}/` }]) {
       const denied = await a.begin(extra); must(!denied.pairing, 'invalid PKCE or redirect reached owner pairing');
       if (denied.location && !denied.location.startsWith('/')) must(!new URL(denied.location).searchParams.has('code'), 'invalid flow issued code');

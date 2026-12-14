@@ -117,7 +117,7 @@ class Bridge {
     await new Promise(resolve => { child.once('exit', resolve); child.kill('SIGTERM'); });
   }
   cli(args, input) {
-    const result = spawnSync(process.execPath, ['bin/dot-worker.mjs', ...args], { cwd: this.codeRoot, env: this.env, encoding: 'utf8', input });
+    const result = spawnSync(process.execPath, ['bin/dot-worker.mjs', ...args], { cwd: this.codeRoot, env: { ...this.env, DALAN_HUMAN_SEAM: 'parent' }, encoding: 'utf8', input });
     return { code: result.status, stdout: result.stdout, stderr: result.stderr, json: () => JSON.parse(result.stdout) };
   }
   sql(query, ...args) {

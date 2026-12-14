@@ -13,7 +13,7 @@ export function fixtureEnv(home, extra={}) {
     XDG_DATA_HOME:path.join(home,'.local/share'),
     XDG_STATE_HOME:path.join(home,'.local/state'),
     GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:'/dev/null',
-    DOT_BRIDGE_T3_DRY_RUN:'1',DALAN_LEGACY_PROFILE:'1',DALAN_CONSUMER:'owner-digest',
+    DOT_BRIDGE_T3_DRY_RUN:'1',DALAN_HUMAN_SEAM:'parent',DALAN_LEGACY_PROFILE:'1',DALAN_CONSUMER:'owner-digest',
     // A fixture bridge's jobs come from one caller route, qualified for the hosted workers, unless a test says otherwise
     // (DALAN_ROUTE_RECORDS_DIR or DALAN_TEST_REQUESTER_ROUTE in extra).
     DALAN_TEST_REQUESTER_ROUTE:FIXTURE_CALLER,

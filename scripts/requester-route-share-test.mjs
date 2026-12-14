@@ -25,7 +25,7 @@ const secretFile = path.join(home, 'acp-secret');
 const secret = readOrCreateSecret(secretFile);
 const dataDir = path.join(home, '.local/share/dalan');
 const env = { DOT_ACP_SOCKET: adminSocketPath(dataDir), PATH: process.env.PATH, HOME: home, DALAN_LOOPBACK: '1', DALAN_AUTH_MODE: 'builtin', DALAN_PORT: '0', DOT_ACP_SECRET_FILE: secretFile };
-const dalan = args => new Promise((resolve, reject) => execFile(process.execPath, [path.join(repo, 'bin/dalan.mjs'), ...args], { env, cwd: repo, timeout: 30_000 },
+const dalan = args => new Promise((resolve, reject) => execFile(process.execPath, [path.join(repo, 'bin/dalan.mjs'), ...args], { env: { ...env, DALAN_HUMAN_SEAM: 'parent' }, cwd: repo, timeout: 30_000 },
   (error, stdout, stderr) => error ? reject(new Error(`dalan ${args.slice(0, 2).join(' ')}: ${(stderr || stdout || error.message).trim()}`)) : resolve(stdout)));
 const job = brief => ({ schema_version: 1, request_id: `req_${randomUUID()}`, brief, inputs: [], expected_output: 'Text report.', execution_scope: 'read-only' });
 let server, mcp;

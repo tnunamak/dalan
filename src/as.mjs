@@ -502,6 +502,13 @@ function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, wor
       const window = store.window();
       return { authorization_endpoint_fingerprint: fingerprint(issuer + '/auth'), window: window ? { worker: window.worker, expires_at: new Date(window.expires_at).toISOString() } : null, pending: window ? supersede(store.pendingPairings().filter(p => p.worker === window.worker).map(p => ({ ...pendingView(p), ...planView(p, window) }))) : [] };
     },
+    // Read-only: the connection an earlier approval of this code made, so a repeated approval after a lost reply can be answered.
+    approvedPairing({ code }) {
+      if (typeof code !== 'string' || normalizeCode(code).length !== PAIRING_CODE_LENGTH) return null;
+      const row = store.pairingByCode(code);
+      if (!row?.connection_id || !['approved', 'done'].includes(row.state) || !row.plan_digest) return null;
+      return { code: showCode(row.code), worker: row.worker, plan_digest: row.plan_digest, plan_digest_short: shortDigest(row.plan_digest), connection_id: row.connection_id };
+    },
     async approve({ code, worker, replace = false, confirm_redirect: confirmRedirect, expectedClientId, plan_digest: planDigest }) {
       if (typeof code !== 'string' || normalizeCode(code).length !== PAIRING_CODE_LENGTH) throw new Error('invalid pairing code');
       if (typeof replace !== 'boolean') throw new Error('replace must be true or false');

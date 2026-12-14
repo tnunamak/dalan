@@ -164,8 +164,8 @@ class Bridge {
     return true;
   }
   async stop() { if (this.child && this.child.exitCode === null && this.child.signalCode === null) { this.child.kill('SIGTERM'); await new Promise(resolve => this.child.once('exit', resolve)); } }
-  cli(args, input) { const r = spawnSync(process.execPath, ['bin/dot-worker.mjs', ...args], { cwd: repo, env: this.env, input, encoding: 'utf8' }); return { code: r.status, stdout: r.stdout, stderr: r.stderr, json() { return JSON.parse(r.stdout); } }; }
-  cliAsync(args) { return new Promise(resolve => { const c = spawn(process.execPath, ['bin/dot-worker.mjs', ...args], { cwd: repo, env: this.env }); let stdout = '', stderr = ''; c.stdout.on('data', b => { stdout += b; }); c.stderr.on('data', b => { stderr += b; }); c.on('exit', code => resolve({ code, stdout, stderr })); }); }
+  cli(args, input) { const r = spawnSync(process.execPath, ['bin/dot-worker.mjs', ...args], { cwd: repo, env: { ...this.env, DALAN_HUMAN_SEAM: 'parent' }, input, encoding: 'utf8' }); return { code: r.status, stdout: r.stdout, stderr: r.stderr, json() { return JSON.parse(r.stdout); } }; }
+  cliAsync(args) { return new Promise(resolve => { const c = spawn(process.execPath, ['bin/dot-worker.mjs', ...args], { cwd: repo, env: { ...this.env, DALAN_HUMAN_SEAM: 'parent' } }); let stdout = '', stderr = ''; c.stdout.on('data', b => { stdout += b; }); c.stderr.on('data', b => { stderr += b; }); c.on('exit', code => resolve({ code, stdout, stderr })); }); }
   tokenId(model, token) {
     return createHmac('sha256', fs.readFileSync(path.join(this.config, 'as-storage.key'))).update(`id:${model}`).update('\0').update(token).digest('base64url');
   }
@@ -525,8 +525,9 @@ try {
     main.start_window('lark');
     assert.notEqual(main.approve('ZZZZ-ZZZZ', 'lark').code, 0);
     assert.notEqual(main.approve('nonsense', 'lark').code, 0);
-    const used = await vendor.begin(); assert.equal(main.approve(used.code, 'lark').code, 0);
-    const second = main.approve(used.code, 'lark'); assert.notEqual(second.code, 0); assert.match(second.stderr + second.stdout, /start the sign-in again in the client, then compare codes with dalan connect pending/i);
+    // v3 rule (g) at the CLI: a consumed code approved again after a lost reply returns the original connection, not an error.
+    const used = await vendor.begin(), first = main.approve(used.code, 'lark'); assert.equal(first.code, 0);
+    const second = main.approve(used.code, 'lark'); assert.equal(second.code, 0, second.stderr + second.stdout); assert.equal(second.json().connection_id, first.json().connection_id); assert.equal(second.json().already_approved, true);
     const old = await vendor.begin();
     main.sql('UPDATE pairings SET expires_at=? WHERE code=?', Date.now() - 1000, old.code.replaceAll('-', ''));
     const expired = main.approve(old.code, 'lark'); assert.notEqual(expired.code, 0); assert.match(expired.stderr + expired.stdout, /start the sign-in again in the client, then compare codes with dalan connect pending/i);
@@ -1365,7 +1366,8 @@ try {
     assert.equal((await main.rpc(c.access, 'tools/list')).status, 401);
     assert.equal((await vendor.refresh(c.refresh)).status, 400);
     main.start_window('lark');
-    const again = main.approve(used, 'lark'); assert.notEqual(again.code, 0); assert.match(again.stderr + again.stdout, /start the sign-in again in the client, then compare codes with dalan connect pending/i);
+    const again = main.approve(used, 'lark'); assert.equal(again.code, 0, again.stderr + again.stdout); assert.equal(again.json().already_approved, true); assert.equal(again.json().revoked, true, 'a restart answers with the revoked original, it does not revive it');
+    assert.ok(!main.list().connections.some(item => item.worker === 'lark' && item.revoked_at === null), 'the repeated approval created or revived a connection');
     const replay = await hit(main.pub + c.flow.loc, { jar: c.flow.jar }); assert.ok(replay.status >= 400, 'a finished interaction came back to life');
   });
 
@@ -1454,7 +1456,7 @@ try {
     assert.deepEqual(sinkHits, [], `outbound requests happened: ${sinkHits.join(', ')}`);
   });
   await check('16d', 'owner approval is unreachable through the public listener; the owner socket needs the operator key and is mode 0600', async () => {
-    for (const p of ['/connect/approve', '/connect/list', '/connect/pending', '/connect/start', '/connect/revoke', '/connect/reset', '/oauth/connect/approve', `/${main.secret}/oauth/interaction/aaaaaaaaaaaa/approve`, '/submit', '/status', '/admin']) {
+    for (const p of ['/connect/approve', '/connect/approved', '/connect/list', '/connect/pending', '/connect/start', '/connect/revoke', '/connect/reset', '/oauth/connect/approve', `/${main.secret}/oauth/interaction/aaaaaaaaaaaa/approve`, '/submit', '/status', '/admin']) {
       for (const method of ['GET', 'POST']) { const r = await raw(main.port, { path: p, method, headers: { host: `127.0.0.1:${main.port}`, 'content-type': 'application/json', 'content-length': '2' }, body: '{}' }); assert.ok([404, 405, 403].includes(r.status) && !/approved|connections/.test(r.text), `${method} ${p} -> ${r.status} ${r.text.slice(0, 80)}`); }
     }
     const sock = path.join(main.home, '.local/share/dot-bridge/admin.sock');

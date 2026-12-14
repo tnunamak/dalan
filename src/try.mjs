@@ -403,7 +403,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
   let port = null;
   const dalan = async args => { await beforeCommand?.(args); return runDalan(args); };
   const runDalan = args => new Promise((resolve, reject) => execFile(process.execPath, [path.join(repo, 'bin/dalan.mjs'), ...args],
-    { env: { ...baseEnv, DALAN_PORT: String(port) }, cwd: repo, timeout: 30_000, signal }, (error, stdout, stderr) =>
+    { env: { ...baseEnv, DALAN_PORT: String(port), ...(args[0] === 'connect' && args[1] === 'approve' ? { DALAN_HUMAN_SEAM: 'parent' } : {}) }, cwd: repo, timeout: 30_000, signal }, (error, stdout, stderr) =>
       error ? reject(new Error(`dalan ${args.slice(0, 2).join(' ')} failed: ${safeDiagnostic((stderr || stdout || error.message).trim(), 4000)}`)) : resolve(stdout)));
 
   // The trial owns `demo/` and the `req_*.json` request files in its home. Its one authority change is the demo grant.
@@ -522,6 +522,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
     writeWorkerInstructions(home);
 
     for (const pattern of [...DEFAULT_CALLBACKS, ...options.callbacks]) await dalan(['connect', 'allow-callback', pattern]);
+    await dalan(['connect', 'stop']); // a window left from an earlier run cannot be extended
     await dalan(['connect', 'start', '--worker', WORKER]);
 
     const submit = async () => {
