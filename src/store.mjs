@@ -3605,6 +3605,17 @@ export class Store {
     return {...summary,wake_states_24h:Object.fromEntries(rows.map(r=>[r.state,r.n])),
       claim_delay_24h:{observed:delays.length,p50_ms:delays.length?delays[Math.ceil(delays.length/2)-1]:null}};
   }
+  // A wake for a job that left the queue (claimed, finished, cancelled) before it
+  // was ever sent offers nothing, and due() may skip it forever. Left pending, it
+  // counted as an in-flight wake below and held the wave full, so no re-wake was
+  // issued for that subscription again. Only never-attempted rows are retired:
+  // nothing about their delivery is unknown. A row whose own job is still queued
+  // stays, because it is that job's wake evidence.
+  retireUnsentWakesForUnqueuedJobs() {
+    return this.db.prepare(`UPDATE notifications SET state='suppressed',last_error='job left the queue before this wake was sent'
+      WHERE kind='event' AND wake_kind IN ('submit','rewake') AND state='pending' AND attempt_id IS NULL
+        AND EXISTS(SELECT 1 FROM assignments a WHERE a.request_id=notifications.request_id AND a.status<>'queued')`).run().changes;
+  }
   // Each cadence can offer one distinct job per free lane on a named callback
   // route, or one queue-head notification on other routes. In-flight sends
   // count toward the wave. Re-wakes still require each job's prior delivery
@@ -3619,6 +3630,7 @@ export class Store {
     // A lane freed since the last tick (laneFreed) waives the rewakeMs cadence once; every other gate below still applies.
     const dispatchNow=this.dispatchWake; this.dispatchWake=false;
     if (this.paused()||!this.db.prepare("SELECT 1 FROM assignments WHERE status='queued'").get()) return {announced:0};
+    this.retireUnsentWakesForUnqueuedJobs();
     const now=this.nowMs(), rewakeMs=dispatchNow?0:limits.rewakeMs??defaultRedeliveryLimits.rewakeMs;
     // During an owner-confirmed usage break the only re-wake is one probe every breakProbeMs (first one breakProbeMs after
     // since). An inferred break is silence, not evidence, so it does not pace re-wakes.
