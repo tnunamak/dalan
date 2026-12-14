@@ -89,7 +89,7 @@ function runOwnerCommand(argv,args) {
 
 // The exact host supplies the binding inspector and authorized wrapper. No implicit harness is supported.
 export function createResumeDestination({store,ackLedger,resumeBridgeHome,resumeCommands,
-  inspectResumeSession,runResume,wakeGate,installationFor=()=>null,notify=()=>{},now=Date.now}={}) {
+  inspectResumeSession,runResume,runnerClaims=false,wakeGate,installationFor=()=>null,notify=()=>{},now=Date.now}={}) {
   const commands=new Map(Object.entries(resumeCommands??{}).filter(([name,argv])=>
     /^[a-z][a-z0-9-]{0,31}$/.test(name)&&validCommand(argv)).map(([name,argv])=>[name,[...argv]]));
   const runner=runResume??(args=>runOwnerCommand(resumeArgv(commands.get(args.harness),args),args));
@@ -155,16 +155,19 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
   }
   /** The reserve call of v3:356 for the receiver caller. The owner's switch for this harness is the binding for this exact session
    *  (named default: the enable-switch build replaces the auto-bind with explicit bindings). */
-  function reserveWake(row,item,prompt) {
+  function reserveWake(row,item,prompt,ctx=null) {
     const effects=store.w2Effects;
     if(!effects||typeof store.transaction!=='function') return {ok:false,reason:'inbox_only:ledger_unavailable'};
     const route=`resume:${row.thread_id}`, revision=Number(row.revision);
-    const out=store.transaction(()=>{
+    const run=()=>{
       effects.bind({owner:W2_OWNER,kind:'continue',route,enabled:true,maxUnitCost:WAKE_UNIT_COST});
       return effects.reserve({owner:W2_OWNER,requestId:row.request_id,revision:Number.isSafeInteger(revision)&&revision>=0?revision:0,
         eventId:item.id,kind:'continue',route,caller:'receiver',bodyDigest:createHash('sha256').update(prompt).digest('hex'),
-        cost:WAKE_UNIT_COST,...(installationFor(row)??{})});
-    });
+        cost:WAKE_UNIT_COST,...(ctx??installationFor(row)??{})});
+    };
+    // A runner with host receipts reserves inside its own Store transaction, the one that verified its key proof, so the
+    // ledger's gates see that installation's fresh credential.
+    const out=ctx&&store.db?.isTransaction?run():store.transaction(run);
     if(out.state==='reserved') return {ok:true,effectKey:out.effectKey};
     // A replay of an effect already past `reserved` may have started: never start it again.
     if(out.replayed&&SETTLED_STATES.includes(out.state)) return {ok:false,uncertain:true};
@@ -201,25 +204,39 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
         if(ledger.has(attempt)) return uncertain(false);
 
         // The Store's action ledger decides whether this wake may start (v3:347, 356, 358, 360): one reserve in one transaction,
-        // then `sending` made durable before the first invocation. A refusal is a typed `inbox_only:` reason, never a retry.
-        const claimed=reserveWake(current,item,prompt);
-        if(claimed.uncertain) return uncertain(false);
-        if(!claimed.ok) return answer('suppressed',claimed.reason);
-        effectKey=claimed.effectKey;
-        if(!store.w2Effects.markSending(effectKey)) return answer('suppressed','inbox_only:window_expired');
-        // Fence the non-idempotent side effect before invoking the runner. A crash anywhere after
-        // writing the marker can lose a wake, but it must not wake a session a second time blindly.
-        ledger.record(attempt);
-        if(!ledger.has(attempt)) return uncertain(false);
-        sendStarted=true;
-        const result=await runner({harness:latest.saved.harness,sessionId:latest.saved.session_id,prompt,effectId:effectFor(item)});
-        // No refund for an ambiguous acceptance (v3:360). The host-receipt owner replaces these two edges with its signed receipt.
-        store.w2Effects.transition(effectKey,'sending',result?.state==='delivered'?'host_accepted':'uncertain',result?.state==='delivered'?null:'resume_unconfirmed');
+        // then `sending` made durable before anything can start a turn. A refusal is a typed `inbox_only:` reason, never a retry.
+        // A runner with host receipts (runnerClaims) calls `claim` itself, after its installation proved its key.
+        const claim=(ctx=null)=>{
+          const claimed=reserveWake(current,item,prompt,ctx);
+          if(claimed.uncertain) return {state:'uncertain'};
+          if(!claimed.ok) return {state:'refused',reason:claimed.reason};
+          if(!store.w2Effects.markSending(claimed.effectKey)) return {state:'refused',reason:'inbox_only:window_expired'};
+          // Fence the non-idempotent side effect. A crash anywhere after writing the marker can lose a wake, but it must not
+          // wake a session a second time blindly.
+          ledger.record(attempt);
+          if(!ledger.has(attempt)) throw new Error('resume attempt marker not durable');
+          effectKey=claimed.effectKey; sendStarted=true;
+          return {state:'sending',effectKey};
+        };
+        if(!runnerClaims) {
+          const claimed=claim();
+          if(claimed.state==='uncertain') return uncertain(false);
+          if(claimed.state!=='sending') return answer('suppressed',claimed.reason);
+        }
+        const result=await runner({harness:latest.saved.harness,sessionId:latest.saved.session_id,prompt,effectId:effectFor(item),
+          kind:item.kind,route:`resume:${current.thread_id}`,revision:Number(current.revision)||0,claim});
+        if(!sendStarted) return result?.state==='uncertain'?uncertain(false):answer('suppressed',typedReason(result?.reason));
+        // No refund for an ambiguous acceptance (v3:360). A runner with host receipts settled the effect from its signed
+        // receipt; these interim edges are only for a runner without one.
+        if(store.w2Effects.get(effectKey)?.state==='sending')
+          store.w2Effects.transition(effectKey,'sending',result?.state==='delivered'?'host_accepted':'uncertain',result?.state==='delivered'?null:'resume_unconfirmed');
+        // Refused before the installation accepted it: no turn started. The attempt marker still stops any second try.
+        if(result?.state==='held') return answer('suppressed',typedReason(result.reason));
         if(result?.state!=='delivered') return uncertain(true);
         ledger.record(ack);
         return ledger.has(ack)?answer('delivered','',true):uncertain(true);
       } catch {
-        if(sendStarted) try { store.w2Effects.transition(effectKey,'sending','uncertain','resume_unconfirmed'); } catch {}
+        if(sendStarted&&store.w2Effects.get(effectKey)?.state==='sending') try { store.w2Effects.transition(effectKey,'sending','uncertain','resume_unconfirmed'); } catch {}
         return sendStarted?uncertain(true):answer('pending','resume wake preparation failed');
       }
     },

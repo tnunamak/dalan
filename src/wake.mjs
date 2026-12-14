@@ -121,14 +121,14 @@ export function currentSession({dataDir,env=process.env,cwd=process.cwd(),now=Da
     source:same?same.source:fromEnv?'env':'hook',written_at:now});
 }
 
-// Automatic continuation is refused until v3 W2's host receipt, installation proof and quiet hours are live (v3 Amendment 5:
-// "Enabling an automatic continuation on any binding is refused until host receipt and quiet hours have ended this way").
-// Until then a finished result waits in the inbox and no session is started. The parts that lift this are owned by
-// the W2 continuation-parts build; they replace this constant with a check of their live gates.
-export const continuationPartsLive=()=>false;
+// Automatic continuation runs only through the W2 parts (v3 Amendment 5, lifted 12-14): host receipt, the paired
+// installation and quiet hours (src/w2-wake-service.mjs). The parts are built, so a requester may put its session on a job once
+// the owner turned wake on; the bridge then checks its Store on every start (`createWakeGate({qualified})` and
+// `w2Wake.live()`), and anything not live there leaves the result in the inbox.
+export const continuationPartsLive=()=>true;
 export const CONTINUATION_UNAVAILABLE='continuation_unavailable';
-export const continuationUnavailableDetail='host_receipt,installation,quiet_hours_not_live (v3 Amendment 5)';
-export const continuationUnavailableReason=`continuation_unavailable:${continuationUnavailableDetail}: automatic continuation is not available yet, because Dalan cannot yet prove a resumed session accepted the wake and quiet hours are not built; the result stays in your inbox`;
+export const continuationUnavailableDetail='w2_not_live_on_this_bridge';
+export const continuationUnavailableReason=`continuation_unavailable:${continuationUnavailableDetail}: automatic continuation is not set up on this bridge (it needs a sealed owner policy, a paired installation and dalan wake on); the result stays in your inbox`;
 
 /** The route to put on a job: none while wake is off or unqualified; else an explicit return_to, else this session, else none. */
 export function returnRoute({returnTo,configDir,dataDir,env=process.env,cwd,start,qualified=continuationPartsLive}) {

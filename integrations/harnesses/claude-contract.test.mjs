@@ -40,11 +40,17 @@ test('installed descriptions invite proactive repository handoff without moving 
 
 test('session start announces unread results through the shipped hook script',()=>{
   const hooks=JSON.parse(claudeFiles()['hooks/hooks.json']).hooks;
-  assert.deepEqual(Object.keys(hooks),['SessionStart']);
+  assert.deepEqual(Object.keys(hooks),['SessionStart','UserPromptSubmit']);
   const [{hooks:[hook]}]=hooks.SessionStart;
   assert.equal(hook.command,'node "${CLAUDE_PLUGIN_ROOT}/session-start-inbox.mjs"');
   assert.ok(hook.timeout>10,'the hook outlives the script\'s own 10 s limit');
   assert.match(readFileSync(join(root,'claude','session-start-inbox.mjs'),'utf8'),/'inbox','--notice','--json'/);
+});
+test('each typed prompt records owner presence without blocking the prompt',()=>{
+  const [{hooks:[hook]}]=JSON.parse(claudeFiles()['hooks/hooks.json']).hooks.UserPromptSubmit;
+  assert.equal(hook.command,'node "${CLAUDE_PLUGIN_ROOT}/user-prompt-present.mjs"');
+  const script=readFileSync(join(root,'claude','user-prompt-present.mjs'),'utf8');
+  assert.match(script,/'wake','present','--json'/); assert.match(script,/detached:true/); assert.doesNotMatch(script,/stdout\.write|console\.log/);
 });
 test('a bounded wait does not imply cancellation or fallback',()=>{
   const a=claudeFiles({waitSeconds:17})['agents/dalan.md'];

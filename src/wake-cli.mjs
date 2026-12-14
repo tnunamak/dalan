@@ -1,30 +1,54 @@
 // `dalan wake` (the owner's switch, and the SessionStart hook's record) and `dalan resume-run` (the runner the bridge starts).
 import fs from 'node:fs';
 import { spawn } from 'node:child_process';
-import { CONTINUATION_UNAVAILABLE, claudeAncestor, continuationPartsLive, continuationUnavailableReason, inspectClaudeSession, readWakeConfig, recordSession, setWake } from './wake.mjs';
+import { CONTINUATION_UNAVAILABLE, claudeAncestor, continuationUnavailableReason, inspectClaudeSession, readWakeConfig, recordSession, setWake } from './wake.mjs';
 import { W2_LIMITS } from './w2-effects.mjs';
 
-/** The caps are the ledger's named constants. Counters used and remaining, and why each wake was refused, come from the bridge
- *  as `effects` in `dalan status --json` (the Store owns them). */
-export function wakeStatus({configDir}) {
+/** `bridge` is the bridge's `/w2/wake/status`: whether automatic continuation is live there, and why not. The caps are the
+ *  ledger's named constants; counters used and remaining, and why each wake was refused, are the bridge's `ledger`. */
+export function wakeStatus({configDir},bridge=null) {
   const config=readWakeConfig(configDir), {continue:limits}=W2_LIMITS;
-  return {enabled:continuationPartsLive()&&config.harnesses.claude?.enabled===true,qualified:continuationPartsLive(),harnesses:config.harnesses,
+  const qualified=bridge?.live===true;
+  return {enabled:qualified&&bridge.on===true&&config.harnesses.claude?.enabled===true,qualified,
+    ...(bridge&&!qualified?{reason:bridge.reason??'unknown'}:{}),clarify:bridge?.clarify===true,
+    installation:bridge?.installation??null,policy:bridge?.policy??null,ledger:bridge?.ledger??null,harnesses:config.harnesses,
     caps:{per_chain:limits.chain,per_session_24h:limits.binding24h,per_owner_24h:limits.owner24h,event_window_minutes:limits.windowMs/60000}};
 }
 
-export function wakeCommand(args,{configDir,dataDir,env=process.env}) {
+const unavailable=(reason,fix)=>Object.assign(new Error(`${continuationUnavailableReason} (${reason})`),{code:CONTINUATION_UNAVAILABLE,
+  fix:[...(fix?[fix]:[]),'read results with: dalan inbox --all (each finished job is kept there)']});
+// "HH:MM-HH:MM,HH:MM-HH:MM" -> [{start,end}]
+const quietIntervals=text=>text===undefined||text===''?[]:text.split(',').map(part=>{ const [start,end]=part.split('-'); return {start,end}; });
+
+/** `dalan wake on|off|status|pair|depair|policy|present|record`. Everything but `record` asks the bridge, which holds the
+ *  owner's switch, policy and paired installation in its Store. `request(path,method,body)` reaches the owner routes. */
+export async function wakeCommand(args,{configDir,dataDir,env=process.env,request}) {
   const [action,...rest]=args.filter(a=>a!=='--json');
   const value=flag=>{ const i=rest.indexOf(flag); return i<0?undefined:rest[i+1]; };
+  const ask=(path,method='POST',body={})=>request(`/w2/wake/${path}`,method,method==='GET'?null:body);
   if(action==='on'||action==='off') {
     const harness=value('--harness')??'claude';
-    if(action==='on'&&!continuationPartsLive())
-      throw Object.assign(new Error(continuationUnavailableReason),{code:CONTINUATION_UNAVAILABLE,
-        fix:['read results with: dalan inbox --all (each finished job is kept there)','run dalan wake on again after a Dalan release says automatic continuation is available']});
+    if(harness!=='claude') throw new Error('only --harness claude can be woken');
+    if(action==='on') {
+      const result=await ask('on','POST',{clarify:rest.includes('--clarify')});
+      if(!result?.ok) throw unavailable(result?.reason??'bridge_refused',result?.fix);
+    } else await ask('off');
     setWake(configDir,harness,action==='on');
-    return {...wakeStatus({configDir,dataDir}),harness,changed:action,
+    return {...wakeStatus({configDir,dataDir},await ask('status','GET')),harness,changed:action,
       note:action==='on'?'Each wake is a model turn on your own plan. Results stay in the inbox either way.':'Results stay in the inbox.'};
   }
-  if(action==='status'&&!rest.length) return wakeStatus({configDir,dataDir});
+  if(action==='status'&&!rest.length) return wakeStatus({configDir,dataDir},await ask('status','GET'));
+  if(action==='pair') return ask('pair','POST',{isolation:value('--isolation')??'isolated-account'});
+  if(action==='depair') return ask('depair');
+  if(action==='policy') {
+    const zone=value('--zone');
+    if(!zone) throw new Error('usage: dalan wake policy --zone IANA_ZONE [--quiet HH:MM-HH:MM[,...]] [--presence-required]');
+    return ask('policy','POST',{time_zone:zone,quiet:quietIntervals(value('--quiet')),presence_required:rest.includes('--presence-required')});
+  }
+  if(action==='present') {
+    // Run by the Claude Code UserPromptSubmit hook: the owner typed, so they are present for five minutes. Never fails the prompt.
+    try { return await ask('present','POST',{surface:'user-prompt-hook'}); } catch { return {ok:false,reason:'bridge_unavailable'}; }
+  }
   if(action==='record') {
     // Run by the Claude Code SessionStart hook. Quiet when this is not under Claude Code.
     const pid=claudeAncestor(dataDir,process.pid,env);
@@ -33,7 +57,7 @@ export function wakeCommand(args,{configDir,dataDir,env=process.env}) {
       configDir:env.CLAUDE_CONFIG_DIR||undefined});
     return {recorded:true,session_id:record.session_id};
   }
-  throw new Error('usage: dalan wake on|off [--harness claude] | dalan wake status [--json]');
+  throw new Error('usage: dalan wake on [--clarify]|off|status|pair [--isolation isolated-account|same-uid]|depair|policy --zone Z [--quiet HH:MM-HH:MM]|present');
 }
 
 const text=content=>typeof content==='string'?content:Array.isArray(content)?content.map(part=>part?.text??'').join('\n'):'';

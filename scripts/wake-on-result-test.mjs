@@ -239,22 +239,23 @@ test('turning wake off holds a pending wake',async()=>{
   wakeOn(true);
 });
 
-// v3 Amendment 5: no automatic start until host receipt and quiet hours are live. The shipped default refuses everywhere.
-test('until continuation is qualified, wake on is refused, the route stays none and a saved switch starts nothing',async()=>{
+// v3 Amendment 5: no automatic start until the bridge's W2 parts (policy, paired installation, wake on) are live in its Store.
+test('until the bridge reports continuation live, wake on is refused and a saved switch starts nothing',async()=>{
   const {wakeCommand,wakeStatus}=await import('../src/wake-cli.mjs');
-  assert.equal(wake.continuationPartsLive(),false);
-  assert.throws(()=>wakeCommand(['on'],{configDir,dataDir}),e=>e.code==='continuation_unavailable'&&e.message.startsWith('continuation_unavailable:host_receipt,installation,quiet_hours_not_live (v3 Amendment 5)')&&/inbox/.test(e.message)&&e.fix.length>0);
-  assert.equal(wakeCommand(['off'],{configDir,dataDir}).enabled,false,'off still works');
+  const notLive={live:false,reason:'installation_missing',on:false};
+  const request=async(route,method)=>route==='/w2/wake/on'?{ok:false,reason:'installation_missing',fix:'dalan wake pair --isolation isolated-account'}:
+    route==='/w2/wake/status'?notLive:{ok:true};
+  await assert.rejects(wakeCommand(['on'],{configDir,dataDir,request}),e=>e.code==='continuation_unavailable'&&
+    e.message.startsWith('continuation_unavailable:w2_not_live_on_this_bridge')&&/installation_missing/.test(e.message)&&/inbox/.test(e.message)&&e.fix.length>1);
+  assert.equal((await wakeCommand(['off'],{configDir,dataDir,request})).enabled,false,'off still works');
   wakeOn(true); // a switch saved by an earlier build
-  assert.equal(wakeStatus({configDir,dataDir}).enabled,false);
-  assert.equal(wakeStatus({configDir,dataDir}).qualified,false);
-  assert.equal(wake.returnRoute({configDir,dataDir,env:{CLAUDE_CODE_SESSION_ID:'2010e9a6-b382-4979-88dc-ab32d062a70e'}}),'none');
-  assert.equal(wake.returnRoute({returnTo:'resume:claude:e4a6daae-a352-4be9-88db-c58b62028af7',configDir,dataDir}),'none','an explicit return_to cannot start one either');
+  assert.equal(wakeStatus({configDir,dataDir},notLive).enabled,false);
+  assert.equal(wakeStatus({configDir,dataDir},notLive).qualified,false);
   resetCalls();
   const s=await session('da349a6e-89ec-489b-865a-49250bcd2cf3',[{transcript:'da349a6e-89ec-489b-865a-49250bcd2cf3'}]);
-  const b=bridge({qualified:wake.continuationPartsLive}), job=await b.submit('req_unq_00001','resume:claude:da349a6e-89ec-489b-865a-49250bcd2cf3'); await s.end();
+  const b=bridge({qualified:()=>false}), job=await b.submit('req_unq_00001','resume:claude:da349a6e-89ec-489b-865a-49250bcd2cf3'); await s.end();
   assert.equal((await b.send(job)).state,'pending');
-  assert.match(b.held.get(job.item.id).reason,/not available yet/);
+  assert.match(b.held.get(job.item.id).reason,/not set up on this bridge/);
   assert.equal(calls().length,0,'no claude process was started');
   assert.equal(b.db.prepare('SELECT count(*) n FROM w2_effects').get().n,0,'nothing was reserved');
 });

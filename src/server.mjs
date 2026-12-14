@@ -30,6 +30,7 @@ import http from 'node:http';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createWakeGate, inspectClaudeSession, resumeIsQuiet } from './wake.mjs';
 import { W2_OWNER } from './w2-effects.mjs';
+import { createW2Wake } from './w2-wake-service.mjs';
 import { createBuiltinHttpServer } from './builtin-http.mjs';
 import { createProtocolOwnerWaiters } from './protocol-owner-waiters.mjs';
 import {createProtocolServices} from './protocol-services.mjs';
@@ -1177,14 +1178,22 @@ store.onRepeatedExpiry=(requestId,receiptId)=>{
     cleanupFinishedWorkspace(requestId);
   } catch(error) { log({kind:'lease_expired_repeatedly_followup_failed',request_id:requestId,reason:error.message}); }
 };
-// Wake on result: a finished job resumes the Claude Code session that asked for it, once its process has exited. The runner is
-// `dalan resume-run`; the owner's switch lives in wake.json and is read on every check; caps and permits live in the Store's W2 ledger.
+// Wake on result: a finished job resumes the Claude Code session that asked for it, once its process has exited. The start goes
+// through the paired installation (src/w2-wake-service.mjs), which runs `dalan resume-run` after the Store accepts it; the
+// owner's switch, policy and installation are read from the Store on every check, and caps and permits are the W2 ledger's.
 const resumeRunner=fileURLToPath(new URL('../bin/dalan.mjs',import.meta.url));
+const w2Wake=createW2Wake({store,
+  inspectSession:async sessionId=>inspectClaudeSession({dataDir,sessionId}),
+  runnerFile:fileURLToPath(new URL('./w2-wake-runner.mjs',import.meta.url)),resumeCli:resumeRunner,
+  stateDir:path.join(dataDir,'w2-installation')});
 const destinations=createDestinations({store,ackLedger,notify:notifyAttachedWaiter,log,crashAt,exit:code=>process.exit(code),
   resumeBridgeHome:dataDir,
   resumeCommands:{claude:[process.execPath,resumeRunner,'resume-run','claude','{session_id}','{effect_id}','{prompt}']},
+  runResume:args=>w2Wake.deliver(args),runnerClaims:true,
   inspectResumeSession:async({harness,sessionId,bridgeHome})=>harness==='claude'?{harness,sessionId,bridgeHome,...inspectClaudeSession({dataDir,sessionId})}:null,
-  wakeGate:createWakeGate({configDir})});
+  wakeGate:createWakeGate({configDir,qualified:()=>w2Wake.live().ok})});
+w2Wake.reconcile().then(n=>{ if(n) log({kind:'w2_wake_reconciled',accepted_without_receipt:n}); },
+  error=>log({kind:'w2_wake_reconcile_failed',reason:error.message}));
 // Each worker notification has one durable delivery owner. Extra HTTP waits
 // observe the same terminal row without competing to settle that delivery.
 const terminalWaiters=new Map();
@@ -3448,6 +3457,19 @@ const adminServer=http.createServer(async(req,res)=>{
         restartPhase=!body.on?'open':body.phase==='sealed'?'sealing':body.phase??'legacy';
       }
       return json(res,200,quiesceStatus());
+    }
+    if(url.pathname.startsWith('/w2/wake/')) {
+      adminOperator(req);
+      const action=url.pathname.slice('/w2/wake/'.length);
+      if(action==='status'&&req.method==='GET') return json(res,200,w2Wake.status());
+      if(req.method!=='POST') return json(res,405,{error:'method not allowed'});
+      if(action==='pair') return json(res,200,await w2Wake.pair({isolation:body.isolation}));
+      if(action==='depair') return json(res,200,w2Wake.depair());
+      if(action==='policy') return json(res,200,w2Wake.policy({timeZone:body.time_zone,quiet:body.quiet,presenceRequired:body.presence_required===true}));
+      if(action==='present') return json(res,200,w2Wake.present({surface:body.surface}));
+      if(action==='on') return json(res,200,w2Wake.on({clarify:body.clarify===true}));
+      if(action==='off') return json(res,200,w2Wake.off());
+      return json(res,404,{error:'unknown wake action'});
     }
     if(url.pathname==='/claims'&&req.method==='GET') { adminOperator(req); return json(res,200,{lease_ms:store.limits.leaseMs,claims:store.claims()}); }
     if(url.pathname==='/abandon'&&req.method==='POST') {
