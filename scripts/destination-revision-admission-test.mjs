@@ -1131,6 +1131,15 @@ test('external OAuth mutations without a connection remain compatible',t=>{
 // ---- Complete fence, Store level: the choke point, the workspace pre-check, the note cursor, cancelled finish ------
 // Every refusal compares every table row for the assignment (fullSnapshot), not only the error code.
 const snapshotOf=(f,id)=>fullSnapshot(f.store.db,id);
+// A refused call by the claim holder whose own connection was revoked leaves exactly one observation (CS-24): a credential_revoked
+// continuing event, written after the refusal rolls back. Nothing else about the assignment may differ.
+function assertRefusalChangedNothing(after,before,{revoked=false}={}) {
+  const kept=before.continuing_events.length;
+  assert.deepEqual(after.continuing_events.slice(0,kept),before.continuing_events,'no earlier fact changed');
+  assert.deepEqual(after.continuing_events.slice(kept).map(row=>[row.kind,row.reason]),
+    revoked?[['credential_revoked','connection_not_live']]:[],'only the revoked-connection fact may be added');
+  assert.deepEqual({...after,continuing_events:before.continuing_events},before);
+}
 function heldFixture(t,{native,id,mode='live'}) {
   const f=fixture(t,{declared:false}),live=new Set(['fixture-connection','second-connection']);
   f.set(profile(null,['acme/project'],()=>[...live]));
@@ -1150,7 +1159,7 @@ for(const mode of ['second-live','null-stored','revoked','omitted']) test('proto
   const before=snapshotOf(f,id);
   refusal(()=>run(mode==='omitted'?undefined:caller),'connection_not_live');
   assert.equal(ran,0,'the mutation callback never ran');
-  assert.deepEqual(snapshotOf(f,id),before);
+  assertRefusalChangedNothing(snapshotOf(f,id),before,{revoked:mode==='revoked'});
 });
 test('protocolMutationInTransaction: the holding live connection runs the command once',t=>{
   const id='req_choke_control',{f,claim}=heldFixture(t,{native:true,id});
@@ -1173,7 +1182,7 @@ test('assertWorkerConnection (workspace tools) refuses '+mode+' and writes nothi
   const id='req_ws_pre_'+mode.replaceAll('-','_')+'_'+native,{f,claim,caller}=heldFixture(t,{native,id,mode});
   const before=snapshotOf(f,id);
   refusal(()=>f.store.assertWorkerConnection(id,claim.claim_id,'subject','alpha',caller),'connection_not_live');
-  assert.deepEqual(snapshotOf(f,id),before);
+  assertRefusalChangedNothing(snapshotOf(f,id),before,{revoked:mode==='revoked'});
 });
 test('assertWorkerConnection: the live holder passes; an unknown or expired claim is left to the tool\'s own error',t=>{
   const id='req_ws_pre_control',{f,claim}=heldFixture(t,{native:true,id}),before=snapshotOf(f,id);
@@ -1242,7 +1251,7 @@ for(const native of [false,true]) test('cancelled assignment: a late finish is f
   assert.deepEqual(snapshotOf(f,id),before);assert.equal(late(),0);
   live.delete('fixture-connection');
   refusal(()=>send('fixture-connection'),'connection_not_live');
-  assert.deepEqual(snapshotOf(f,id),before);assert.equal(late(),0);
+  assertRefusalChangedNothing(snapshotOf(f,id),before,{revoked:true});assert.equal(late(),0);
   live.add('fixture-connection');
   assert.throws(()=>send('fixture-connection'),error=>JSON.parse(error.message).error==='assignment_cancelled');
   assert.equal(late(),1,'the live holder\'s late evidence is kept');
@@ -1258,7 +1267,7 @@ test('finishProtocol called directly on a cancelled native job keeps the connect
   const before=snapshotOf(f,id);
   refusal(()=>send('second-connection'),'connection_not_live');
   live.delete('fixture-connection');refusal(()=>send('fixture-connection'),'connection_not_live');
-  assert.deepEqual(snapshotOf(f,id),before);assert.equal(late(),0);
+  assertRefusalChangedNothing(snapshotOf(f,id),before,{revoked:true});assert.equal(late(),0);
   live.add('fixture-connection');
   assert.throws(()=>send('fixture-connection'),error=>JSON.parse(error.message).error==='assignment_cancelled');
   assert.equal(late(),1);
