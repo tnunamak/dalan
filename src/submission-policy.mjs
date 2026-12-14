@@ -468,13 +468,15 @@ export function validateNamedCheckTargets(namedPaths, scan, outputSet) {
 // Only the private continuing owner route selects this mode. Inert prose
 // cannot grow a repository allow-list; actual declarations still use all normal
 // repository/path policy, input-patch checks, worker authority and exclusions.
-// The assignment field a refused path came from, so the refusal says where to change it. Lists are matched first (a scope entry
-// or a file under it), then text fields in the order a reader would look. null when no field holds the string verbatim.
+// Prefer a literal list entry, then verbatim text, then an enclosing list directory. A directory
+// merely covering a path is not evidence that the requester named the file there.
 export function sensitivePathField(assignment,path) {
   if(typeof path!=='string'||!path) return null;
-  const listHas=list=>Array.isArray(list)&&list.some(entry=>typeof entry==='string'&&(entry===path||path.startsWith(entry.replace(/\/+$/,'')+'/')));
-  for(const field of ['scope_paths','output_paths','read_paths','read_list']) if(listHas(assignment?.[field])) return field;
+  const lists=['scope_paths','output_paths','read_paths','read_list'];
+  const entries=field=>Array.isArray(assignment?.[field])?assignment[field]:[];
+  for(const field of lists) if(entries(field).includes(path)) return field;
   for(const field of ['brief','expected_output','objective','stop_rule','scope_text']) if(typeof assignment?.[field]==='string'&&assignment[field].includes(path)) return field;
+  for(const field of lists) if(entries(field).some(entry=>typeof entry==='string'&&path.startsWith(entry.replace(/\/+$/,'')+'/'))) return field;
   if(JSON.stringify(assignment?.inputs??[]).includes(path)) return 'inputs';
   return null;
 }
