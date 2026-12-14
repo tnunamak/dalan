@@ -90,6 +90,8 @@ export function formatStatusSummary(status, { home, url = null, trial = false, n
     const hint = offer.last_observed_hint?.recommended_claims;
     lines.push(`${name} pull: ${offer.free_lanes} free lanes, ${offer.ready_queued} ready, last hint ${hint ?? 'unknown'}`);
   }
+  const use = status?.use_states;
+  if (use?.finished > 0) lines.push(`Finished jobs, last ${use.window_days} days (${use.finished}): ${use.stale} stale, ${use.unread} unread, ${use.fetched} fetched, ${use.verified} verified, ${use.landed} landed, ${use.used} used${use.used_revision_unknown ? ` (${use.used_revision_unknown} without a revision)` : ''}`);
   // A wake held because its parent stopped is invisible in the queue counts: it left the send queue and waits for the parent.
   const held = Number.isInteger(status?.held_wakes) ? status.held_wakes : 0;
   if (held > 0) lines.push(`${held} held wake${held === 1 ? '' : 's'}: the parent thread stopped, so the wake waits until it runs again (see: ${cli} inbox --all)`);

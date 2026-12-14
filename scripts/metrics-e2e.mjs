@@ -73,12 +73,19 @@ try {
   assert.match(gotHuman.err,/^worker activity: \d+ calls?, last \w+ at \d\d:\d\d:\d\dZ \(\d+[smh] ago\)/m,gotHuman.err);
   const accepted=await cli('accept',id,'--note','looks right','--json');
   assert.equal(accepted.code,0,accepted.err); assert.equal(accepted.value.verdict,'accepted');
-  const integrated=await cli('integrate',id,'--reason','merged https://github.com/example-owner/fixture/pull/1','--json');
+  const sha='b'.repeat(40), pr='https://github.com/example-owner/fixture/pull/1';
+  assert.match((await cli('integrate',id,'--reason','no revision','--json')).err,/usage: .*integrate ID --revision SHA --receipt REF/);
+  const integrated=await cli('integrate',id,'--revision',sha,'--receipt',pr,'--reason','merged '+pr,'--json');
   assert.equal(integrated.code,0,integrated.err); assert.equal(integrated.value.duplicate,false);
-  assert.equal((await cli('integrate',id,'--json')).value.duplicate,true);
+  assert.equal((await cli('integrate',id,'--revision',sha,'--receipt',pr,'--json')).value.duplicate,true);
   const key=fs.readFileSync(path.join(config,'operator.key'),'utf8').trim();
   assert.equal((await admin('/lifecycle','POST',{id,type:'accepted'},{'x-operator-key':key})).value.error,'only type integrated is accepted');
   assert.equal((await admin('/lifecycle','POST',{id,type:'integrated'})).value.error,'invalid operator key');
+  assert.match((await admin('/lifecycle','POST',{id,type:'integrated'},{'x-operator-key':key})).value.error,/integrate needs --revision/);
+  assert.match((await admin('/lifecycle','POST',{id,type:'integrated',revision:sha},{'x-operator-key':key})).value.error,/integrate needs --receipt/);
+  assert.match((await admin('/lifecycle','POST',{id,type:'integrated',revision:'c'.repeat(40),receipt:pr},{'x-operator-key':key})).value.error,/integrated_revision_conflict/);
+  const used=(await cli('get',id,'--peek','--json')).value.use_states;
+  assert.deepEqual([used.used.value,used.used.evidence.revision,used.used.evidence.receipt,used.fetched.value,used.unread.value],[true,sha,pr,true,false]);
   assert.equal((await admin('/accept','POST',{id})).value.code,'owner_access_unavailable');
   assert.deepEqual(events(id).map(e=>[e.type,e.actor,e.reason]),[
     ['queued','owner',null],['claimed','worker:dot','new'],['working','worker:dot',null],

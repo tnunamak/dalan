@@ -244,6 +244,7 @@
   "node scripts/lifecycle-events-test.mjs",
   "node scripts/metrics-e2e.mjs",
   "node --test scripts/metrics-thread-test.mjs",
+  "node scripts/use-states-test.mjs",
   "node scripts/objectives-test.mjs",
   "node scripts/objectives-e2e.mjs",
   "node scripts/revises-stale-guard-test.mjs",

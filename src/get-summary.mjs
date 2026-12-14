@@ -1,4 +1,5 @@
 import { workerRunEvidenceLines } from './worker-runs.mjs';
+import { formatUseStates } from './owner-use.mjs';
 import { verificationLines } from './forge-verification.mjs';
 import { ordinaryRetentionStatement } from './ordinary-retention.mjs';
 
@@ -35,6 +36,8 @@ export function formatGetSummary(job, { id, cli }) {
   const count = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
   const artifacts = (job.artifacts?.length ?? 0) || (job.artifact_ids?.length ?? 0), checks = job.checks?.length ?? 0;
   if (artifacts || checks) lines.push('', `Evidence: ${[artifacts && count(artifacts, 'artifact'), checks && count(checks, 'check')].filter(Boolean).join(', ')}`);
+  const use = state === 'finished' ? formatUseStates(job.use_states) : null;
+  if (use) lines.push('', use);
   const partial = partialPatch(job);
   if (partial) lines.push('', `Partial patch: ${partial.size} bytes (the build is still blocked; review before applying).`);
   const next = correctionAction(job, cli) ?? (partial ? `${cli} apply ${id} --dir CHECKOUT` : state === 'finished' ? (hasSuccessfulReport(job) ? `${cli} decide ${id} accepted` : null)

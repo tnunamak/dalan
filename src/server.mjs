@@ -3390,7 +3390,10 @@ const adminServer=http.createServer(async(req,res)=>{
     if(url.pathname==='/lifecycle'&&req.method==='POST') {
       adminOperator(req);
       if(body.type!=='integrated') throw new Error('only type integrated is accepted');
-      return json(res,200,store.integrated(id(body.id),body.reason===undefined||body.reason===null?null:str(body.reason,'reason',512)));
+      // New events name the owner's commit and where its use can be seen; neither is optional on this route.
+      if(body.revision===undefined||body.revision===null) throw new Error('integrate needs --revision: the 40-hex commit SHA on your branch that holds the result');
+      if(body.receipt===undefined||body.receipt===null) throw new Error('integrate needs --receipt: a short reference to where the use can be seen (a PR URL or repo@ref)');
+      return json(res,200,store.integrated(id(body.id),body.reason===undefined||body.reason===null?null:str(body.reason,'reason',512),{revision:body.revision,receipt:body.receipt}));
     }
     if(url.pathname==='/note'&&req.method==='POST') { const requestId=id(body.id); adminOwner(req,requestId); return json(res,200,store.note(requestId,body.text)); }
     if(url.pathname==='/answer'&&req.method==='POST') {
