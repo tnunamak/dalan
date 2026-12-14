@@ -1,0 +1,135 @@
+// Uninstall says which access stays active and revokes chosen roles only on request.
+// Restore-check and install say plainly when keys are lost.
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { spawnSync } from 'node:child_process';
+import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
+import { defaultPath } from '../src/paths.mjs';
+import { installService, uninstallService, serviceMain } from '../src/service.mjs';
+import { AsStore } from '../src/as-store.mjs';
+import { LOST_KEYS_SENTENCE } from '../src/lost-keys.mjs';
+
+const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const scratch = path.join(os.homedir(), '.tmp');
+fs.mkdirSync(scratch, { recursive: true, mode: 0o700 });
+const root = fs.mkdtempSync(path.join(fs.realpathSync(scratch), 'sur-'));
+process.on('exit', () => fs.rmSync(root, { recursive: true, force: true }));
+const userHome = path.join(root, 'user');
+fs.mkdirSync(userHome, { mode: 0o700 });
+const env = { ...process.env, HOME: userHome, XDG_CONFIG_HOME: path.join(userHome, '.config') };
+const spawn = (_command, args) => ({ status: 0, stdout: args[1] === 'show' ? 'LoadState=loaded\nActiveState=inactive\n' : '', stderr: '' });
+let port = 8901;
+const ports = new Map();
+
+async function installedHome(name) {
+  const home = path.join(root, name);
+  ports.set(home, port);
+  await installService({ home, origin: `https://${name}.example.test`, port: port, target: `127.0.0.1:${port++}`, workers: ['dot', 'muse'] },
+    { env, platform: 'linux', node: '/usr/bin/node', repo: '/opt/dalan', spawn, waitForSocket: async () => true });
+  return home;
+}
+const configOf = home => defaultPath(home, '.config/dot-bridge');
+// One live worker connection ("dot"), one revoked ("muse"), and one owner-added requester client.
+function seedStore(home) {
+  const store = new AsStore(path.join(configOf(home), 'as.sqlite'));
+  store.addStaticClient('requester_client_1', { client_name: 'Laptop requester', redirect_uris: ['http://127.0.0.1:1/cb'] });
+  // A hosted app registers itself (not a static client) and is paired as a worker connection.
+  const window = store.openWindow('dot', 10);
+  store.admission.run(window.generation, () => store.upsert('Client', 'dcr_client_1', { client_name: 'Hosted app', redirect_uris: ['https://claude.ai/cb'] }, undefined));
+  store.closeWindow();
+  const pair = (worker, uid, code, grantId) => {
+    store.openWindow(worker, 10);
+    store.pairingFor(uid, { client_id: 'dcr_client_1', client_name: 'Hosted app', redirect_uri: 'https://claude.ai/cb', resource: 'https://r.example.test/x/mcp',
+      scopes: 'dalan.work', interaction_expires_at: Date.now() + 600000 }, store.window());
+    const row = store.db.prepare('SELECT code FROM pairings WHERE uid=?').get(uid);
+    assert.ok(store.reserve(row.code));
+    store.commitApproval({ code: row.code, worker, grantId, snapshot: { client_id: 'dcr_client_1', redirect_uri: 'https://claude.ai/cb', resource: 'https://r.example.test/x/mcp', scopes: 'dalan.work' }, replace: false });
+    store.closeWindow();
+  };
+  pair('dot', 'uid-dot', 'x', 'g1');
+  pair('muse', 'uid-muse', 'y', 'g2');
+  store.revokeGrant('g2', 'owner_revoked');
+  store.db.close();
+}
+function state(home) {
+  const db = new DatabaseSync(path.join(configOf(home), 'as.sqlite'), { readOnly: true });
+  try {
+    return { active: db.prepare('SELECT worker FROM connections WHERE revoked_at IS NULL').all().map(r => r.worker),
+      statics: db.prepare('SELECT client_id FROM static_clients').all().map(r => r.client_id) };
+  } finally { db.close(); }
+}
+// Reads a backed-up copy of the home's state that has been moved aside.
+const moved = result => { assert.ok(result.moved_to); return result.moved_to; };
+
+test('uninstall lists the roles left active and revokes nothing by default', async () => {
+  const home = await installedHome('list');
+  seedStore(home);
+  const result = await uninstallService({ home }, { env, platform: 'linux', spawn });
+  assert.deepEqual(result.roles_left_active, { workers: ['dot'], requesters: ['Laptop requester'] });
+  assert.equal(result.revoked, undefined);
+  assert.deepEqual(state(moved(result)), { active: ['dot'], statics: ['requester_client_1'] });
+});
+
+test('--revoke workers revokes worker connections only', async () => {
+  const home = await installedHome('workers');
+  seedStore(home);
+  const out = [];
+  const result = await serviceMain(['uninstall', '--home', home, '--revoke', 'workers'], { env, platform: 'linux', spawn, out: line => out.push(line) });
+  assert.deepEqual(result.revoked, { workers: ['dot'] });
+  assert.deepEqual(result.roles_left_active, { workers: [], requesters: ['Laptop requester'] });
+  assert.deepEqual(state(moved(result)), { active: [], statics: ['requester_client_1'] });
+  assert.ok(out.includes(`Revoked workers: ${'dot'}`));
+  assert.ok(out.some(line => /Still authorized \(requesters\): Laptop requester\. Revoke with dalan service uninstall --revoke requesters/.test(line)));
+  assert.ok(!out.some(line => /Still authorized \(workers\)/.test(line)));
+});
+
+test('--revoke workers --revoke requesters revokes both; a bad kind is refused', async () => {
+  const bad = await installedHome('bad');
+  await assert.rejects(uninstallService({ home: bad, revoke: ['proxy'] }, { env, platform: 'linux', spawn }), /--revoke takes workers or requesters/);
+  assert.ok(fs.existsSync(bad));
+  const home = await installedHome('both');
+  seedStore(home);
+  const result = await serviceMain(['uninstall', '--home', home, '--revoke=workers', '--revoke', 'requesters', '--json'], { env, platform: 'linux', spawn, out() {} });
+  assert.deepEqual(result.revoked, { workers: ['dot'], requesters: ['Laptop requester'] });
+  assert.deepEqual(state(moved(result)), { active: [], statics: [] });
+});
+
+test('an unreadable store gives unknown with a reason, never an empty list', async () => {
+  const home = await installedHome('unreadable');
+  fs.writeFileSync(path.join(configOf(home), 'as.sqlite'), 'this is not a database', { mode: 0o600 });
+  const result = await uninstallService({ home }, { env, platform: 'linux', spawn });
+  for (const kind of ['workers', 'requesters']) {
+    assert.equal(result.roles_left_active[kind].unknown, true);
+    assert.match(result.roles_left_active[kind].reason, /could not be read/);
+  }
+  const missing = await installedHome('missing');
+  const result2 = await uninstallService({ home: missing }, { env, platform: 'linux', spawn });
+  assert.equal(result2.roles_left_active.workers.unknown, true);
+  assert.match(result2.roles_left_active.workers.reason, /missing/);
+});
+
+test('restore-check with a missing key reports recovery new_home_required and the sentence', () => {
+  const data = path.join(root, 'rc-data'), config = path.join(root, 'rc-config');
+  fs.mkdirSync(data, { mode: 0o700 }); fs.mkdirSync(config, { mode: 0o700 });
+  const db = new DatabaseSync(path.join(data, 'bridge.db'));
+  db.exec('CREATE TABLE subscription_storage_meta(id INTEGER PRIMARY KEY, verifier TEXT); CREATE TABLE assignments(request_id TEXT, status TEXT); PRAGMA user_version=52');
+  db.close();
+  const run = spawnSync(process.execPath, [path.join(repo, 'src/restore-check.mjs'), data, config], { encoding: 'utf8' });
+  assert.equal(run.status, 1);
+  assert.equal(JSON.parse(run.stdout).recovery, 'new_home_required');
+  assert.ok(run.stderr.includes(LOST_KEYS_SENTENCE));
+});
+
+test('service install over a home whose store key is gone says keys are lost', async () => {
+  const home = await installedHome('lostkey');
+  const store = new AsStore(path.join(configOf(home), 'as.sqlite'));
+  store.db.close();
+  fs.rmSync(path.join(configOf(home), 'as-storage.key'));
+  const opts = { home, origin: 'https://lostkey.example.test', port: ports.get(home), target: `127.0.0.1:${ports.get(home)}`, workers: ['dot', 'muse'] };
+  await assert.rejects(installService(opts, { env, platform: 'linux', node: '/usr/bin/node', repo: '/opt/dalan', spawn, waitForSocket: async () => true }),
+    error => error.recovery === 'new_home_required' && error.message.includes(LOST_KEYS_SENTENCE));
+});

@@ -23,6 +23,8 @@ import { observeServiceHome, homeStorageRefusal, storageObservationRecord } from
 import { acquirePrivateLock } from './service-update-lock.mjs';
 import { autoUpdateUnits, setAutoUpdate } from './service-auto-update.mjs';
 import { serviceHomeFor, readDefaultHome, recordDefaultHome, forgetDefaultHome, DEFAULT_SERVICE_HOME } from './default-home.mjs';
+import { LOST_KEYS_SENTENCE, RECOVERY_NEW_HOME, findLostKeys } from './lost-keys.mjs';
+import { REVOKE_KINDS, readRolesLeftActive, revokeRoles } from './service-roles.mjs';
 import { launchdLabels, launchAgentsDir, servicePlist, updatePlist, preflightAgentFile, preflightAgentPreview, writeAgentFile, writeAgentPreviewFile, loadAgent, unloadAgent, removeAgents, lintPlist, isLoaded } from './service-launchd.mjs';
 
 const REPO = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
@@ -574,6 +576,9 @@ async function installServiceLocked(o, seams) {
   assertRealDirectoryPath(unitDir, { owner: true });
   const configDir = path.dirname(profile.file);
   const homeScope = checkHomeScope(o.home, configDir, o, profile.workers);
+  // A home that holds encrypted bridge data but no key cannot start. Say so plainly instead of failing later in the bridge.
+  const lostKeys = findLostKeys({ dataRoot: defaultPath(o.home, '.local/share/dot-bridge'), configRoot: configDir });
+  if (lostKeys) throw Object.assign(new Error(`${LOST_KEYS_SENTENCE} (${lostKeys})`), { recovery: RECOVERY_NEW_HOME });
   if (mac && !(o.target.host === '127.0.0.1' && o.target.port === o.port)) fail('on macOS the target must be 127.0.0.1:<port> (the same as --port)');
   const proxy = o.target.host === '127.0.0.1' && o.target.port === o.port ? null : (seams.proxy ?? findProxy());
   const repo = seams.repo ?? REPO, node = seams.node ?? nodePath(process.execPath);
@@ -791,13 +796,15 @@ async function installServiceLocked(o, seams) {
 
 // Confirm cleanup of any saved public route before removing local service definitions and forgetting the default home.
 // The home itself (secrets, grants, data) stays; delete it by hand if you also want that gone.
-export async function uninstallService({ home, confirmRouteStop }, seams = {}) {
+// Roles stay authorized unless `revoke` names them: ['workers'] and/or ['requesters'].
+export async function uninstallService({ home, confirmRouteStop, revoke = [] }, seams = {}) {
   const env = seams.env ?? process.env;
   home = path.resolve(home);
-  return withRouteInstallLock(env, home, () => uninstallServiceLocked({ home, confirmRouteStop }, seams));
+  for (const kind of revoke) if (!REVOKE_KINDS.includes(kind)) fail(`--revoke takes workers or requesters, not ${JSON.stringify(kind)}`);
+  return withRouteInstallLock(env, home, () => uninstallServiceLocked({ home, confirmRouteStop, revoke: [...new Set(revoke)] }, seams));
 }
 
-async function uninstallServiceLocked({ home, confirmRouteStop }, seams) {
+async function uninstallServiceLocked({ home, confirmRouteStop, revoke }, seams) {
   const env = seams.env ?? process.env, platform = seams.platform ?? process.platform, mac = platform === 'darwin';
   const receipt = readReceipt(home);
   const pendingPath = pendingInstallPath(env, home);
@@ -877,13 +884,29 @@ async function uninstallServiceLocked({ home, confirmRouteStop }, seams) {
     }
     runCommand('systemctl', ['--user', 'daemon-reload'], { env, spawn });
   }
+  // The service is stopped here. Reading is read-only; only --revoke takes the AS owner lock.
+  const configDir = defaultPath(home, '.config/dot-bridge');
+  const roles_left_active = readRolesLeftActive(configDir);
+  const revoked = revoke.length ? revokeRoles(configDir, revoke) : null;
+  for (const kind of revoke) roles_left_active[kind] = [];
   forgetDefaultHome(home, env);
   // The home holds secrets, grants and data, so it is moved aside, never deleted. A new install then starts from a fresh home at the same path.
   const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 12);
   let aside = `${home}.removed-${stamp}`;
   for (let n = 2; fs.existsSync(aside); n++) aside = `${home}.removed-${stamp}-${n}`;
   fs.renameSync(home, aside);
-  return { home, removed, kept: `${aside} (secrets and data, moved aside; delete it yourself to remove them)`, moved_to: aside };
+  return { home, removed, kept: `${aside} (secrets and data, moved aside; delete it yourself to remove them)`, moved_to: aside, roles_left_active, ...(revoked ? { revoked } : {}) };
+}
+
+// One line per role kind that stays authorized. `unknown` says why; it is never shown as an empty list.
+export function rolesLeftLines(roles) {
+  const lines = [];
+  for (const kind of REVOKE_KINDS) {
+    const value = roles?.[kind];
+    if (value?.unknown) lines.push(`Still authorized (${kind}): unknown, ${value.reason}. Revoke with dalan service uninstall --revoke ${kind}, or keep them for a later reinstall.`);
+    else if (value?.length) lines.push(`Still authorized (${kind}): ${value.join(', ')}. Revoke with dalan service uninstall --revoke ${kind}, or keep them for a later reinstall.`);
+  }
+  return lines;
 }
 
 export async function serviceMain(argv, seams = {}) {
@@ -940,11 +963,17 @@ export async function serviceMain(argv, seams = {}) {
     return result;
   }
   if (action === 'help' || action === '--help' || !action) {
-    (seams.out ?? console.log)('Usage: dalan service install --worker NAME [--route NAME] [--home DIR] [--enable-workspace] [--enable-t3] [--auto-update|--no-auto-update]\n       dalan service install --public-url https://HOST --port N --target HOST:PORT [--home DIR] [--lan-port N] [--worker NAME ...] [--verify-cmd COMMAND] [--gozar] [--write-units-only]   (an address you already serve; --gozar also registers it with Gozar to check it)\n       dalan service uninstall [--home DIR]\n       dalan service migrate-workers --home DIR --source workers.json [--source workers.json ...] [--source-db DB ...] [--workspace-worker NAME ...] [--json]\n       dalan service update [--check|--yes] [--retry] [--home DIR] [--json]\n       dalan service auto-update on|off [--home DIR]\n       dalan service workspace on|off [--home DIR]   (repository tools; keeps your data)\n       dalan service status [--home DIR] [--json]\n       dalan service recover --home DIR [--quiet]\nNew installs leave automatic updates off unless you pass --auto-update. Enabled checks run daily with jitter. Catalog changes stage until --yes authorizes a connector refresh. --check reports availability without installing. Runs under systemd on Linux and launchd on macOS.\nUninstall confirms removal of the saved public route before removing local files.');
+    (seams.out ?? console.log)('Usage: dalan service install --worker NAME [--route NAME] [--home DIR] [--enable-workspace] [--enable-t3] [--auto-update|--no-auto-update]\n       dalan service install --public-url https://HOST --port N --target HOST:PORT [--home DIR] [--lan-port N] [--worker NAME ...] [--verify-cmd COMMAND] [--gozar] [--write-units-only]   (an address you already serve; --gozar also registers it with Gozar to check it)\n       dalan service uninstall [--home DIR] [--revoke workers|requesters ...]\n       dalan service migrate-workers --home DIR --source workers.json [--source workers.json ...] [--source-db DB ...] [--workspace-worker NAME ...] [--json]\n       dalan service update [--check|--yes] [--retry] [--home DIR] [--json]\n       dalan service auto-update on|off [--home DIR]\n       dalan service workspace on|off [--home DIR]   (repository tools; keeps your data)\n       dalan service status [--home DIR] [--json]\n       dalan service recover --home DIR [--quiet]\nNew installs leave automatic updates off unless you pass --auto-update. Enabled checks run daily with jitter. Catalog changes stage until --yes authorizes a connector refresh. --check reports availability without installing. Runs under systemd on Linux and launchd on macOS.\nUninstall confirms removal of the saved public route before removing local files.');
     return null;
   }
   if (action === 'uninstall') {
-    const parsed = parseArgs(args, { values: ['--home'], flags: ['--json', '--help'] });
+    const revoke = [], rest = [];
+    for (let i = 0; i < args.length; i++) {
+      if (args[i] === '--revoke') revoke.push(args[++i] ?? '');
+      else if (args[i].startsWith('--revoke=')) revoke.push(args[i].slice('--revoke='.length));
+      else rest.push(args[i]);
+    }
+    const parsed = parseArgs(rest, { values: ['--home'], flags: ['--json', '--help'] });
     if (parsed['--help']) return serviceMain(['help'], seams);
     if (parsed._.length) fail(`unexpected argument ${parsed._[0]}`);
     const confirmRouteStop = seams.confirmRouteStop ?? (async handle => {
@@ -956,9 +985,15 @@ export async function serviceMain(argv, seams = {}) {
       try { return /^y(es)?$/i.test((await rl.question(question)).trim()); }
       finally { rl.close(); }
     });
-    const result = await uninstallService({ home: parsed['--home'] ?? serviceHomeFor(seams.env ?? process.env), confirmRouteStop }, seams);
+    const result = await uninstallService({ home: parsed['--home'] ?? serviceHomeFor(seams.env ?? process.env), confirmRouteStop, revoke }, seams);
     const out = seams.out ?? console.log;
-    if (parsed['--json']) out(JSON.stringify(result)); else { for (const line of result.removed) out(line); out(`Kept: ${result.kept}`); }
+    if (parsed['--json']) out(JSON.stringify(result));
+    else {
+      for (const line of result.removed) out(line);
+      for (const [kind, names] of Object.entries(result.revoked ?? {})) out(`Revoked ${kind}: ${names.length ? names.join(', ') : 'none were active'}`);
+      for (const line of rolesLeftLines(result.roles_left_active)) out(line);
+      out(`Kept: ${result.kept}`);
+    }
     return result;
   }
   if (action !== 'install') fail('use dalan service install, uninstall, update, auto-update, workspace, status, recover or migrate-workers');
@@ -987,7 +1022,12 @@ export async function serviceMain(argv, seams = {}) {
       }, handoff: href => process.stdout.write(`${href}\n`) });
     } finally { rl.close(); }
   };
-  const result = await installService(o, { ...seams, consent, setup });
+  let result;
+  try { result = await installService(o, { ...seams, consent, setup }); }
+  catch (error) {
+    if (error.recovery && o.json) (seams.out ?? console.log)(JSON.stringify({ error: error.message, recovery: error.recovery }));
+    throw error;
+  }
   if (o.json) (seams.out ?? console.log)(JSON.stringify(result));
   else {
     const out = seams.out ?? console.log;
