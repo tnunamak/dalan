@@ -224,6 +224,7 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
     if(!dryRun && (decision.push || decision.needs_approval && approve)) {
       const title=String(got.assignment?.title ?? 'Dalan patch '+id).split(/\r?\n/,1)[0].trim().slice(0,240) || 'Dalan patch '+id;
       const introduction='The requester can review the changes a worker made and decide whether to merge them.';
+      const unverified='The checks listed below were run and reported by the worker; Dalan has not verified this change; merge only after the repository\'s own required checks pass on this exact head.';
       const summary=String(got.report?.summary ?? '').trim().slice(0,30000);
       const evidence=[
         '## Worker result and evidence',
@@ -238,7 +239,9 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
       const exits=reportedExits(got);
       if (exits.length) evidence.push('Worker-reported exit codes (worker_attested, not checked by Dalan): '+exits.join(', ')+'.');
       evidence.push(publicationVerificationLine(got.report?.delegated_result?.verification));
-      const description=[introduction,...evidence].join('\n\n');
+      // The worker-reported caveat applies only when the bridge itself did not verify this exact change.
+      const bridgeVerified=['passed','failed'].includes(got.report?.delegated_result?.verification?.state);
+      const description=[introduction,...(bridgeVerified?[]:[unverified]),...evidence].join('\n\n');
       Object.assign(result,await materializePatch({dir,temp,body,sha256:art.sha256,baseSha:base_sha,files:result.files,commitDate,
         repo,branch:decision.branch,title,description,introduction,fetchBase,budget,
         rememberCleanup:()=>{ cleanupPending=true; },recheck:async(phase='push')=>{
