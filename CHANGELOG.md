@@ -2,7 +2,7 @@
 
 This file lists user-visible changes, newest first. Check the section for your target release before you upgrade.
 
-## 0.9.75
+## 0.9.76
 
 You can now connect Cursor, Claude Desktop, VS Code Copilot, Zed, Windsurf, OpenCode and Codex CLI to Dalan, as well as Gemini CLI, with one command per agent: `dalan setup --client NAME` prints the settings entry and `--write` adds only the Dalan entry to that agent's own settings file. Every agent has a guide and a row in one comparison page. This release also adds a cookbook of everyday tasks (delegate and wait, answer a worker's question, publish a pull request, troubleshoot), clearer help text and refusals, and a bridge that starts for any user account.
 
