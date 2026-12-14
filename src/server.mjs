@@ -9,7 +9,7 @@ import { writeOwnerCloudEventsPage, ownerCloudEventsMediaType } from './owner-fe
 import { ACCOUNT as builtinAccount } from './as.mjs';
 import { createWorkerInstructionRelease, releaseMetadataKey, builtinReleaseTargets, compatibleReleaseReply } from './worker-release-instructions.mjs';
 import { createA2aOwnerWorker, loadA2aOwnerConfig } from './a2a-owner-worker.mjs';
-import { createA2aRequester } from './a2a-requester.mjs';
+import { createA2aRequester, assertA2aRequesterConfig } from './a2a-requester.mjs';
 import { adminRequest } from './admin-http-client.mjs';
 import { describePullOffer, maxBatchPull, ownerBoundPullWorker } from './pull-pacing.mjs';
 import { updateWindowOpen, refuseDuringUpdate } from './service-update-gate.mjs';
@@ -2389,9 +2389,7 @@ const requesterConnection=readEnv('DALAN_A2A_REQUESTER_CONNECTION');
 const requesterTarget=readEnv('DALAN_A2A_REQUESTER_TARGET');
 let a2aRequester=null;
 if(requesterWorker||requesterConnection||requesterTarget){
-  if(!as||!requesterWorker||!requesterConnection||!requesterTarget||requesterWorker===requesterTarget||
-    !workers.workers.has(requesterWorker)||!workers.workers.has(requesterTarget))
-    throw Error('A2A requester requires built-in auth, one pinned requester connection and a separate configured worker');
+  assertA2aRequesterConfig({builtin:!!as,worker:requesterWorker,connection:requesterConnection,target:requesterTarget,workers});
   a2aRequester=createA2aRequester({db:store.db,endpoint:new URL('/a2a',as.publicUrl).href,worker:requesterTarget,
     authorize:p=>p?.builtin===true&&p.connection?.worker===requesterWorker&&p.connection_id===requesterConnection&&
       p.scopes.has('dalan.read')&&p.scopes.has('dalan.work')&&as.store.connectionIsLive(p.connection_id),
