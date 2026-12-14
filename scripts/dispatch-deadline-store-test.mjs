@@ -109,3 +109,219 @@ test('a claim made before start deadlines existed holds its lane, and status lea
   store.deadlineEligibleJobs=()=>[];
   assert.deepEqual(store.dispatchObligations(),[]);
 }));
+
+const settlementKey='dispatch_deadline_local_observation:v1';
+const deadlineFixture=(t,{enabled=true}={})=>{
+  let time=Date.parse(at);
+  const store=new Store(':memory:',{now:()=>time,observeDispatchDeadlineSettlements:enabled});
+  t.after(()=>store.db.close());
+  const advance=ms=>{time+=ms;};
+  const add=(id,{started=false}={})=>{
+    store.db.prepare(`INSERT INTO pickup_deadlines(request_id,worker,wake_id,capacity_state,opened_at,bound_ms)
+      VALUES(?, 'dot', 'fixture-wake', 'known', ?, 1000)`).run(id,store.stamp());
+    store.db.prepare(`INSERT INTO start_deadlines(claim_id,request_id,worker,opened_at,bound_ms,observable,started_at)
+      VALUES(?, ?, 'dot', ?, 1000, 1, ?)`).run('fixture-claim-'+id,id,store.stamp(),started?store.stamp():null);
+  };
+  let close=false;
+  store.pickupDeadlineClosure=()=>close?'not_eligible':null;
+  store.deadlineClaimActive=()=>!close;
+  store.allDeadlineLanesStarted=()=>false;
+  return {store,advance,add,close:()=>{close=true;}};
+};
+
+test('local dispatch observation does not count a heartbeat, lapse or empty reread as closed work',t=>{
+  const {store,advance,add,close}=deadlineFixture(t);
+  const observation=()=>store.dispatchDeadlineSettlementEvidence();
+  assert.deepEqual(observation(),{status:'not_observed'});
+  store.sweepDispatchDeadlines();
+  assert.equal(observation().pickup_pending,false);
+  assert.equal(observation().start_pending,false);
+  assert.equal(observation().closure_sequence,0);
+  const empty=observation();
+  advance(100);
+  store.sweepDispatchDeadlines();
+  assert.deepEqual(observation(),empty);
+  add('a');
+  advance(1100);
+  store.sweepDispatchDeadlines();
+  const lapsed=observation();
+  assert.equal(lapsed.qualification,'not_qualified');
+  assert.equal(lapsed.pickup_pending,true);
+  assert.equal(lapsed.start_pending,true);
+  assert.equal(lapsed.closure_sequence,0);
+  assert.equal(store.deadlines.lapsedJobs('dot').length,2);
+  advance(1100);
+  store.sweepDispatchDeadlines();
+  assert.deepEqual(observation(),lapsed);
+  close();
+  store.sweepDispatchDeadlines();
+  const closed=observation();
+  assert.equal(closed.closure_sequence,1);
+  assert.deepEqual(closed.last_closure,{at:store.stamp(),pickup_closed:1,start_closed:1});
+  assert.equal(closed.pickup_pending,false);
+  assert.equal(closed.start_pending,false);
+  assert.deepEqual(store.deadlines.lapsedJobs('dot'),[]);
+  advance(1200);
+  store.sweepDispatchDeadlines();
+  assert.deepEqual(observation(),closed);
+});
+
+test('real Store dispatch close and observation roll back together and have no uncommitted readback',t=>{
+  const {store,add,close}=deadlineFixture(t);
+  add('rolled');
+  store.sweepDispatchDeadlines();
+  const before=store.dispatchDeadlineSettlementEvidence();
+  close();
+  const aborted=new Error('fixture rollback');
+  assert.throws(()=>store.inTransaction(()=>{
+    store.sweepDispatchDeadlines();
+    assert.deepEqual(store.dispatchDeadlineSettlementEvidence(),{status:'unverified_transaction'});
+    assert.ok(store.db.prepare("SELECT closed_at FROM pickup_deadlines WHERE request_id='rolled'").get().closed_at);
+    throw aborted;
+  }),error=>error===aborted);
+  assert.equal(store.db.prepare("SELECT closed_at FROM pickup_deadlines WHERE request_id='rolled'").get().closed_at,null);
+  assert.deepEqual(store.dispatchDeadlineSettlementEvidence(),before);
+  store.sweepDispatchDeadlines();
+  assert.equal(store.dispatchDeadlineSettlementEvidence().closure_sequence,1);
+});
+
+test('dispatch evidence is opt-in, ignores a closed start already satisfied, and keeps unreadable evidence unknown',t=>{
+  const off=deadlineFixture(t,{enabled:false});
+  off.add('legacy');
+  off.close();
+  off.store.sweepDispatchDeadlines();
+  assert.equal(off.store.db.prepare("SELECT closed_reason FROM pickup_deadlines WHERE request_id='legacy'").get().closed_reason,'not_eligible');
+  assert.deepEqual(off.store.dispatchDeadlineSettlementEvidence(),{status:'disabled'});
+  assert.equal(off.store.db.prepare('SELECT 1 FROM bridge_state WHERE key=?').get(settlementKey),undefined);
+  const on=deadlineFixture(t);
+  on.add('begun',{started:true});
+  on.close();
+  on.store.sweepDispatchDeadlines();
+  assert.deepEqual(on.store.dispatchDeadlineSettlementEvidence().last_closure,
+    {at:on.store.stamp(),pickup_closed:1,start_closed:0});
+  on.store.db.prepare('UPDATE bridge_state SET value=? WHERE key=?').run('{malformed',settlementKey);
+  on.store.sweepDispatchDeadlines();
+  assert.deepEqual(on.store.dispatchDeadlineSettlementEvidence(),{status:'unverified'});
+});
+
+function milestoneFixture(t,enabled=true) {
+  let now=Date.parse(at);
+  const store=new Store(':memory:',{now:()=>now,observeDispatchDeadlineSettlements:enabled});
+  t.after(()=>store.db.close());
+  store.workspaceReads=()=>true;
+  store.deadlineCapacity=()=>({state:'known',free_lanes:4,lane_capacity:4,scope:'worker'});
+  const tick=()=>{now+=1000;return store.stamp();};
+  const enqueue=id=>queue(store,id,[{github_repo:'fixture/example',base_sha:SHA}]);
+  const grant=id=>store.claim(id,'dot','fixture-subject',1,null,'dot');
+  const work=(id,claimId,options={})=>store.recordToolActivity(id,'fixture-subject','dot','read_file',
+    {workspace:true,startedWork:true,claimId,...options});
+  const evidence=()=>store.dispatchDeadlineSettlementEvidence();
+  const last=stage=>evidence().milestones?.[stage]??null;
+  return {store,tick,enqueue,grant,work,evidence,last};
+}
+
+test('accepted wake, exact grant and first successful workspace work are separate local observations',t=>{
+  const {store,tick,enqueue,grant,work,evidence,last}=milestoneFixture(t);
+  const id='milestones-real-entry';
+  enqueue(id);
+  let n=0;
+  const attempt=state=>{
+    const subscription='fixture-wake-'+(++n);
+    store.subscribe(subscription, 'https://fixture.invalid/'+subscription, 'fictional-fixture-key-'+n,
+      new Date(Date.parse(at)+86_400_000).toISOString());
+    const wake=store.due().find(row=>row.kind==='event'&&row.subscription_id===subscription);
+    assert.ok(wake);
+    const active=store.startAttempt(wake.id,null);
+    store.finishAttempt(wake.id,active.attempt_id,state,'fixture delivery');
+  };
+  attempt('failed');
+  attempt('uncertain');
+  assert.deepEqual(evidence(),{status:'not_observed'});
+  const wakeAt=tick();
+  attempt('delivered');
+  assert.deepEqual(last('pickup_registered'),{sequence:1,at:wakeAt,source:'accepted_wake'});
+  assert.equal(last('grant_recorded'),null);
+  assert.equal(last('work_started'),null);
+  assert.equal(evidence().pickup_pending,true);
+  tick();
+  attempt('delivered');
+  assert.deepEqual(last('pickup_registered'),{sequence:1,at:wakeAt,source:'accepted_wake'});
+  const grantAt=tick();
+  const first=grant(id);
+  const claimId=first?.claim_id??first?.claim?.claim_id;
+  assert.ok(claimId);
+  assert.deepEqual(last('grant_recorded'),{sequence:1,at:grantAt,source:'claim_grant'});
+  assert.equal(last('work_started'),null);
+  assert.equal(evidence().pickup_pending,false);
+  assert.equal(evidence().start_pending,true);
+  store.recordToolActivity(id,'fixture-subject','dot','get',{claimId,workspace:false,startedWork:false});
+  work(id,'different-id');
+  work(id,claimId,{error:'fictional read failure'});
+  assert.equal(last('work_started'),null);
+  const startedAt=tick();
+  work(id,claimId);
+  assert.deepEqual(last('work_started'),{sequence:1,at:startedAt,source:'workspace_work'});
+  assert.equal(evidence().start_pending,false);
+  tick();
+  work(id,claimId);
+  assert.deepEqual(last('work_started'),{sequence:1,at:startedAt,source:'workspace_work'});
+  assert.equal(evidence().closure_sequence,0);
+  assert.equal(evidence().qualification,'not_qualified');
+});
+
+test('real Store claim and start provenance cannot escape rollback or replay an already recorded start',t=>{
+  const {store,tick,enqueue,grant,work,evidence,last}=milestoneFixture(t);
+  const id='milestones-rollback';
+  enqueue(id);
+  const rollback=new Error('rollback fixture');
+  assert.throws(()=>store.inTransaction(()=>{
+    const result=store.claimInTransaction(id,'dot','fixture-subject',1,null,'dot');
+    assert.ok(result?.claim_id??result?.claim?.claim_id);
+    assert.deepEqual(evidence(),{status:'unverified_transaction'});
+    throw rollback;
+  }),error=>error===rollback);
+  assert.deepEqual(evidence(),{status:'not_observed'});
+  const accepted=grant(id);
+  const claimId=accepted?.claim_id??accepted?.claim?.claim_id;
+  assert.ok(claimId);
+  assert.equal(last('grant_recorded')?.sequence,1);
+  tick();
+  assert.throws(()=>store.inTransaction(()=>{
+    work(id,claimId);
+    assert.deepEqual(evidence(),{status:'unverified_transaction'});
+    throw rollback;
+  }),error=>error===rollback);
+  assert.equal(last('work_started'),null);
+  assert.equal(evidence().start_pending,true);
+  store.recordCheckLaunchForDeadline(id,'different-id','dot');
+  assert.equal(last('work_started'),null);
+  const launchAt=tick();
+  store.recordCheckLaunchForDeadline(id,claimId,'dot');
+  assert.deepEqual(last('work_started'),{sequence:1,at:launchAt,source:'registered_check_launch'});
+  assert.equal(evidence().start_pending,false);
+  tick();
+  work(id,claimId);
+  store.recordCheckLaunchForDeadline(id,claimId,'dot');
+  assert.deepEqual(last('work_started'),{sequence:1,at:launchAt,source:'registered_check_launch'});
+});
+
+test('legacy snapshot upgrades in place only when opt-in, with no default milestone authority',t=>{
+  const off=milestoneFixture(t,false);
+  off.enqueue('milestone-disabled');
+  const c=off.grant('milestone-disabled');
+  const id=c?.claim_id??c?.claim?.claim_id;
+  assert.ok(id);
+  off.work('milestone-disabled',id);
+  assert.deepEqual(off.evidence(),{status:'disabled'});
+  assert.equal(off.store.db.prepare('SELECT value FROM bridge_state WHERE key=?').get(settlementKey),undefined);
+  const on=milestoneFixture(t);
+  const expected={observed_at:at,closure_sequence:0,pickup_pending:false,start_pending:false,last_closure:null};
+  on.store.db.prepare('INSERT INTO bridge_state(key,value) VALUES(?,?)').run(settlementKey,JSON.stringify(expected));
+  const existing=on.evidence();
+  assert.deepEqual(existing,{status:'local_observation',qualification:'not_qualified',...expected});
+  on.enqueue('milestone-upgrade');
+  on.grant('milestone-upgrade');
+  assert.equal(on.last('grant_recorded')?.sequence,1);
+  assert.equal(on.last('work_started'),null);
+  assert.equal(on.evidence().closure_sequence,0);
+});

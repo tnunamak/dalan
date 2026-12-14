@@ -38,27 +38,109 @@ export function pickupAge(row,now) {
   return Math.max(0,(Number.isFinite(paused)?paused:now)-Date.parse(row.opened_at)-row.paused_ms);
 }
 
+const settlementKey='dispatch_deadline_local_observation:v1';
+const milestoneSources={
+  pickup_registered:['accepted_wake'],
+  grant_recorded:['claim_grant'],
+  work_started:['workspace_work','registered_check_launch'],
+};
+const count=n=>Number.isSafeInteger(n)&&n>=0;
+const stamp=value=>typeof value==='string'&&value.length===24&&Number.isFinite(Date.parse(value));
+function settlementRecord(raw) {
+  if(raw===undefined) return null;
+  if(typeof raw!=='string'||raw.length>1024) return undefined;
+  let row;
+  try { row=JSON.parse(raw); } catch { return undefined; }
+  if(!stamp(row?.observed_at)||!count(row.closure_sequence)||typeof row.pickup_pending!=='boolean'||
+    typeof row.start_pending!=='boolean') return undefined;
+  const closure=row.last_closure;
+  if(!row.closure_sequence) {
+    if(closure!==null) return undefined;
+  } else if(!stamp(closure?.at)||!count(closure.pickup_closed)||!count(closure.start_closed)||
+    !(closure.pickup_closed||closure.start_closed)) return undefined;
+  // A prior v1 sweep-only snapshot remains readable without manufacturing a milestone.
+  let milestones;
+  if(row.milestones!==undefined) {
+    if(!row.milestones||typeof row.milestones!=='object'||Array.isArray(row.milestones)) return undefined;
+    milestones={};
+    for(const [stage,sources] of Object.entries(milestoneSources)) {
+      const value=row.milestones[stage];
+      if(value===undefined) continue;
+      if(!stamp(value?.at)||!count(value.sequence)||value.sequence===0||!sources.includes(value.source)) return undefined;
+      milestones[stage]={sequence:value.sequence,at:value.at,source:value.source};
+    }
+  }
+  // Retain only the bounded, non-sensitive facts defined by this version of the snapshot.
+  return {observed_at:row.observed_at,closure_sequence:row.closure_sequence,pickup_pending:row.pickup_pending,
+    start_pending:row.start_pending,last_closure:closure===null?null:{at:closure.at,pickup_closed:closure.pickup_closed,start_closed:closure.start_closed},
+    ...(milestones===undefined?{}:{milestones})};
+}
+
 export class DispatchDeadlines {
-  constructor(db) { this.db=db; }
+  constructor(db,{observeSettlements=false}={}) { this.db=db; this.observeSettlements=observeSettlements===true; }
+  #settlementRecord() {
+    return settlementRecord(this.db.prepare('SELECT value FROM bridge_state WHERE key=?').get(settlementKey)?.value);
+  }
+  settlementEvidence() {
+    if(!this.observeSettlements) return {status:'disabled'};
+    if(this.db.isTransaction) return {status:'unverified_transaction'};
+    const snapshot=this.#settlementRecord();
+    if(snapshot===null) return {status:'not_observed'};
+    if(snapshot===undefined) return {status:'unverified'};
+    return {status:'local_observation',qualification:'not_qualified',...snapshot};
+  }
+  #requireObservationTransaction() {
+    if(this.observeSettlements&&!this.db.isTransaction) throw new Error('deadline observation requires the existing writer transaction');
+  }
+  #recordSettlement(at,pickupClosed,startClosed,milestone=null) {
+    const previous=this.#settlementRecord();
+    if(previous===undefined||!stamp(at)) return;
+    const pickupPending=!!this.db.prepare('SELECT 1 FROM pickup_deadlines WHERE closed_at IS NULL LIMIT 1').get();
+    const startPending=!!this.db.prepare('SELECT 1 FROM start_deadlines WHERE closed_at IS NULL AND started_at IS NULL LIMIT 1').get();
+    const closed=pickupClosed>0||startClosed>0;
+    if(!closed&&!milestone&&previous&&previous.pickup_pending===pickupPending&&previous.start_pending===startPending) return;
+    const next=(previous?.closure_sequence??0)+Number(closed);
+    if(!count(next)) return;
+    let milestones=previous?.milestones;
+    if(milestone) {
+      const {stage,source}=milestone;
+      const sequence=(milestones?.[stage]?.sequence??0)+1;
+      if(!count(sequence)) return;
+      milestones={...milestones,[stage]:{sequence,at,source}};
+    }
+    this.db.prepare('INSERT INTO bridge_state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
+      .run(settlementKey,JSON.stringify({observed_at:at,closure_sequence:next,pickup_pending:pickupPending,
+        start_pending:startPending,last_closure:closed?{at,pickup_closed:pickupClosed,start_closed:startClosed}:previous?.last_closure??null,
+        ...(milestones===undefined?{}:{milestones})}));
+  }
   wake({worker,jobs,capacity,wakeId,at,bound}) {
     if(capacity.state!=='known'||!(capacity.free_lanes>0)) return;
+    this.#requireObservationTransaction();
     const open=this.db.prepare(`INSERT INTO pickup_deadlines(request_id,worker,wake_id,capacity_state,opened_at,bound_ms)
       VALUES(?,?,?,?,?,?) ON CONFLICT(request_id) WHERE closed_at IS NULL DO NOTHING`);
-    for(const job of jobs) open.run(job.request_id,worker,wakeId,capacity.state,at,bound);
+    let inserted=0;
+    for(const job of jobs) inserted+=open.run(job.request_id,worker,wakeId,capacity.state,at,bound).changes;
+    if(this.observeSettlements&&inserted) this.#recordSettlement(at,0,0,{stage:'pickup_registered',source:'accepted_wake'});
   }
   claim({requestId,claimId,worker,at,bound,observable}) {
+    this.#requireObservationTransaction();
     this.db.prepare(`UPDATE pickup_deadlines SET closed_at=?,closed_reason=CASE WHEN worker=? THEN 'claimed' ELSE 'claimed_elsewhere' END,claim_id=?
       WHERE request_id=? AND closed_at IS NULL`).run(at,worker,claimId,requestId);
     this.db.prepare('UPDATE start_deadlines SET closed_at=? WHERE request_id=? AND closed_at IS NULL').run(at,requestId);
     this.db.prepare(`INSERT INTO start_deadlines(claim_id,request_id,worker,opened_at,bound_ms,observable)
       VALUES(?,?,?,?,?,?)`).run(claimId,requestId,worker,at,bound,Number(observable));
+    if(this.observeSettlements) this.#recordSettlement(at,0,0,{stage:'grant_recorded',source:'claim_grant'});
   }
-  started(claimId,at) {
-    this.db.prepare(`UPDATE start_deadlines SET started_at=?
+  started(claimId,at,source) {
+    this.#requireObservationTransaction();
+    const {changes}=this.db.prepare(`UPDATE start_deadlines SET started_at=?
       WHERE claim_id=? AND observable=1 AND started_at IS NULL AND closed_at IS NULL`).run(at,claimId);
+    if(this.observeSettlements&&changes&&milestoneSources.work_started.includes(source)) {
+      this.#recordSettlement(at,0,0,{stage:'work_started',source});
+    }
   }
   closePickup(requestId,reason,at) {
-    this.db.prepare('UPDATE pickup_deadlines SET closed_at=?,closed_reason=? WHERE request_id=? AND closed_at IS NULL').run(at,reason,requestId);
+    return this.db.prepare('UPDATE pickup_deadlines SET closed_at=?,closed_reason=? WHERE request_id=? AND closed_at IS NULL').run(at,reason,requestId);
   }
   clock(worker,at,allLanesStarted) {
     if(allLanesStarted) {
@@ -72,11 +154,13 @@ export class DispatchDeadlines {
     }
   }
   sweep(at,{pickupClosure,claimStillActive,allLanesStarted}) {
+    if(this.observeSettlements&&!this.db.isTransaction) throw new Error('deadline observation must commit with the sweep');
     const now=Date.parse(at);
+    let pickupClosed=0,startClosed=0;
     const pickups=this.db.prepare('SELECT * FROM pickup_deadlines WHERE closed_at IS NULL').all();
     for(const row of pickups) {
       const reason=pickupClosure(row);
-      if(reason) this.closePickup(row.request_id,reason,at);
+      if(reason) pickupClosed+=this.closePickup(row.request_id,reason,at).changes;
     }
     const markPickup=this.db.prepare('UPDATE pickup_deadlines SET lapsed_at=? WHERE id=? AND lapsed_at IS NULL');
     // Evaluate elapsed time with the last observed pause before starting a new one.
@@ -85,13 +169,18 @@ export class DispatchDeadlines {
       if(pickupAge(row,now)>=row.bound_ms) markPickup.run(at,row.id);
     }
     for(const worker of new Set(pickups.map(row=>row.worker))) this.clock(worker,at,allLanesStarted(worker));
-    const closeStart=this.db.prepare('UPDATE start_deadlines SET closed_at=? WHERE claim_id=?');
+    const closeStart=this.db.prepare('UPDATE start_deadlines SET closed_at=? WHERE claim_id=? AND closed_at IS NULL');
     const markStart=this.db.prepare('UPDATE start_deadlines SET lapsed_at=? WHERE claim_id=? AND lapsed_at IS NULL');
     for(const row of this.db.prepare('SELECT * FROM start_deadlines WHERE closed_at IS NULL').all()) {
-      if(!claimStillActive(row)) closeStart.run(at,row.claim_id);
+      if(!claimStillActive(row)) {
+        const {changes}=closeStart.run(at,row.claim_id);
+        if(!row.started_at) startClosed+=changes;
+      }
       else if(row.observable&&!row.started_at&&!row.lapsed_at&&now-Date.parse(row.opened_at)>=row.bound_ms)
         markStart.run(at,row.claim_id);
     }
+    // This is legacy local closure evidence only, not W4 service, expiry, stop, or release.
+    if(this.observeSettlements) this.#recordSettlement(at,pickupClosed,startClosed);
   }
   view(worker,jobs,capacity,now,pickupClosure,claimStillActive) {
     const rows=this.db.prepare('SELECT * FROM pickup_deadlines WHERE worker=? AND closed_at IS NULL ORDER BY opened_at,id').all(worker).filter(row=>!pickupClosure(row));

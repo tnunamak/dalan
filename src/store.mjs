@@ -553,7 +553,7 @@ export class Store {
         CREATE TABLE IF NOT EXISTS bridge_state (key TEXT PRIMARY KEY,value TEXT NOT NULL) WITHOUT ROWID;
         CREATE INDEX IF NOT EXISTS notifications_due ON notifications(state,next_at);`);
       this.migrate();
-      this.deadlines=new DispatchDeadlines(this.db);
+      this.deadlines=new DispatchDeadlines(this.db,{observeSettlements:options.observeDispatchDeadlineSettlements===true});
       this.ensureReadIndexes();
       this.pullQueue=new PullQueue(this);
       this.initializeLeaseClock();
@@ -3078,7 +3078,7 @@ export class Store {
     this.db.prepare("UPDATE claims SET tool_calls=tool_calls+1,last_tool=?,last_tool_at=?,last_tool_error=?,first_workspace_tool_at=CASE WHEN ? THEN COALESCE(first_workspace_tool_at,?) ELSE first_workspace_tool_at END WHERE request_id=? AND subject=? AND worker=? AND state='active'").run(tool,at,error===null?null:String(error).slice(0,200),workspace?1:0,at,id,subject,worker);
     if(startedWork&&workspace&&error===null&&claimId===claim.claim_id&&!this.leaseExpired(claim)&&
        this.deadlineClaimActive({claim_id:claimId,request_id:id})) {
-      this.deadlines.started(claimId,at);
+      this.deadlines.started(claimId,at,'workspace_work');
       this.updatePickupClock(worker,at);
     }
     if(workspace&&error===null&&claimId===claim.claim_id&&!this.leaseExpired(claim)&&
@@ -3091,7 +3091,7 @@ export class Store {
   recordCheckLaunchForDeadline(requestId,claimId,worker) { return this.inTransaction(()=>{
     if(!this.deadlineClaimActive({request_id:requestId,claim_id:claimId}))return;
     const at=this.stamp();
-    this.deadlines.started(claimId,at);
+    this.deadlines.started(claimId,at,'registered_check_launch');
     this.updatePickupClock(worker,at);
   }); }
   static toolActivity(c) { return {acquisition_id:c.acquisition_id??null,tool_calls:c.tool_calls??0,last_tool:c.last_tool??null,last_tool_at:c.last_tool_at??null,last_tool_error:c.last_tool_error??null,first_workspace_tool_at:c.first_workspace_tool_at??null}; }
@@ -5876,6 +5876,7 @@ export class Store {
     this.deadlines.sweep(this.stamp(),{pickupClosure:row=>this.pickupDeadlineClosure(row,eligible),
       claimStillActive:row=>this.deadlineClaimActive(row),allLanesStarted:worker=>this.allDeadlineLanesStarted(worker)});
   }); }
+  dispatchDeadlineSettlementEvidence() { return this.deadlines.settlementEvidence(); }
   dispatchObligations() {
     // Keep the old status key; project the new open deadlines rather than the old per-worker row.
     return this.db.prepare(`SELECT wake_id id,request_id,worker,opened_at,bound_ms,paused_ms,paused_since,
