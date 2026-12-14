@@ -327,8 +327,8 @@ test('legacy snapshot upgrades in place only when opt-in, with no default milest
 });
 
 const offsetStamp=(ms)=>new Date(Date.parse(at)+ms).toISOString();
-function dispatchRoundFixture(t,{enabled=true}={}) {
-  const store=new Store(':memory:',{now:()=>Date.parse(at)+60_000,observeDispatchDeadlineSettlements:enabled});
+function dispatchRoundFixture(t,{enabled=true,now=()=>Date.parse(at)+60_000}={}) {
+  const store=new Store(':memory:',{now,observeDispatchDeadlineSettlements:enabled});
   t.after(()=>store.db.close());
   const pickup=(id,{worker='dot',opened=0,lapse=1000,closed=null}={})=>store.db.prepare(
     `INSERT INTO pickup_deadlines(request_id,worker,wake_id,capacity_state,opened_at,bound_ms,lapsed_at,closed_at)
@@ -860,4 +860,47 @@ test('Store exposes no empty round proof from a failed write or malformed persis
   store.db.prepare('UPDATE bridge_state SET value=? WHERE key=?').run(JSON.stringify(malformed),localRoundKey);
   assert.deepEqual(read(),{status:'unverified_storage'});
   assert.deepEqual(write(),{status:'unverified_storage'});
+});
+
+for(const kind of ['capture','empty','departure']) test(`Store local ${kind} witness survives a backwards observation clock`,t=>{
+  let observed=12_000;
+  const {store,pickup,select}=dispatchRoundFixture(t,{now:()=>Date.parse(at)+observed});
+  if(kind==='departure') pickup('fixture-clock-fenced-departure');
+  const original=sameCandidate(select,'dot',1);
+  const captured=store.recordDispatchDeadlineRoundObservation(original);
+  assert.equal(captured.status,'local_observation_recorded');
+  assert.equal(captured.qualification,'not_qualified');
+  const {digest}=captured.receipt;
+  const read=()=>kind==='empty'?store.dispatchDeadlineEmptyRoundObservation('dot',digest):
+    kind==='departure'?store.dispatchDeadlineRoundDepartureObservation('dot',digest):
+      store.dispatchDeadlineRoundObservation('dot');
+  const witnessAt=kind==='capture'?12_000:18_000;
+  observed=witnessAt;
+  if(kind==='empty') {
+    assert.equal(store.recordDispatchDeadlineEmptyRound(original).status,'local_empty_round_recorded');
+  }
+  if(kind==='departure') {
+    store.inTransaction(()=>store.deadlines.closePickup('fixture-clock-fenced-departure','not_eligible',store.stamp()));
+    assert.equal(store.recordDispatchDeadlineRoundDepartures(original).status,'local_departure_observation_recorded');
+  }
+  const witness=read();
+  assert.equal(witness.qualification,'not_qualified');
+  assert.equal(witness.receipt.observed_at,offsetStamp(witnessAt));
+  const raw=()=>store.db.prepare('SELECT value FROM bridge_state WHERE key=?').get(localRoundKey).value;
+  const before=raw();
+  observed=witnessAt-1;
+  const successor=sameCandidate(select,'dot',1,4000);
+  assert.equal(successor.snapshot.status,'local_candidates');
+  assert.deepEqual(store.recordDispatchDeadlineRoundObservation(successor),{status:'unverified_clock'});
+  if(kind!=='departure') {
+    assert.deepEqual(store.recordDispatchDeadlineRoundObservation(original),{status:'unverified_clock'});
+  }
+  assert.deepEqual(read(),witness);
+  assert.equal(raw(),before);
+  observed=witnessAt;
+  const replacement=store.recordDispatchDeadlineRoundObservation(successor);
+  assert.equal(replacement.status,'local_observation_recorded');
+  assert.equal(replacement.qualification,'not_qualified');
+  assert.equal(replacement.receipt.observed_at,offsetStamp(witnessAt));
+  assert.equal(replacement.receipt.cutoff,successor.cutoff);
 });
