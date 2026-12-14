@@ -1,0 +1,288 @@
+// W4 authority clock, incident service and version-skew pause on the running bridge (v3 W4.1 "Use a qualified
+// authority time interval", "Repair ownership and version skew", "Service watchdog, admission and readback").
+//
+// Authority time is the wall clock read as an interval [L,U] = [wall - u, wall + u]. It is trusted only while it keeps
+// its relation to an elapsed anchor: the same-boot monotonic clock read when the relation was last verified. The anchor
+// is not rolled forward, so the allowed drift is cumulative (W4_CLOCK_STEP_MS + W4_CLOCK_DRIFT_PPM of the elapsed time),
+// never "the last small step". The lower bound L is protected by a persisted high-water that never decreases.
+//
+// The monotonic clock stops while the host is suspended and restarts at a new boot. Wall time that moved ahead of it
+// (suspend, a manual step forward, fast creep) or a new boot is ambiguity, never progress: rights stay frozen until the
+// relation holds steady again for W4_CLOCK_REQUALIFY_MS and the overdue rows are drained. While frozen, L stays at the
+// high-water: the elapsed clock detects invalid authority evidence but never supplies a replacement L or U, so nothing
+// is ended early and the debt is kept for the drain that follows requalification.
+//
+// The same monotonic clock is the separate elapsed monitor for incident service (acknowledgement and escalation). It
+// never supplies expiry authority. An incident opened under another boot, or on a Store with no elapsed witness, has
+// no verified monitor: it is reported as settlement_monitor_unverified / clock_monitor_unverified and escalated at
+// once without asserting an elapsed time.
+import { randomUUID } from 'node:crypto';
+import { CLOCK_TOLERANCE_MS } from './allocator-holds.mjs';
+import { refusalText } from './requester-advice.mjs';
+
+// v3-silent defaults (reported to the amendment owner). Illustrative, not measured.
+// Allowed absolute step between wall time and the elapsed anchor: the W1 trusted-time tolerance, so the bridge has one value.
+export const W4_CLOCK_STEP_MS = CLOCK_TOLERANCE_MS;
+// Cumulative rate allowance. On Linux wall and monotonic time share NTP frequency slewing, so only steps and suspend move
+// them apart; 100 ppm also covers platforms whose monotonic clock is not slewed (macOS slews at most 500 ppm, briefly).
+export const W4_CLOCK_DRIFT_PPM = 100;
+// A broken relation is trusted again only after wall and elapsed time agree for this long (catches an NTP step that
+// lands seconds after boot or resume).
+export const W4_CLOCK_REQUALIFY_MS = 60_000;
+// v3 W4.1 "5m acknowledgement and 15m escalation are illustrative only".
+export const W4_INCIDENT_ACK_MS = 5 * 60_000;
+export const W4_INCIDENT_ESCALATE_MS = 15 * 60_000;
+// Future-kind or future-version faults before the profile is marked version-unverified (v3 "qualified finite burst limit").
+export const W4_VERSION_SKEW_BURST = 4;
+
+// Ambiguity that a steady window can settle: the gap is unexplained, but the wall clock is at or above everything the
+// elapsed evidence proves. A wall clock behind its elapsed anchor is provably wrong and needs correction or attestation.
+const REQUALIFIABLE = new Set(['boot_changed', 'wall_ahead_elapsed']);
+
+const schema = `
+CREATE TABLE IF NOT EXISTS settlement_clock(
+  id INTEGER PRIMARY KEY CHECK(id=1),
+  state TEXT NOT NULL CHECK(state IN ('verified','draining','unverified')), reason TEXT, since TEXT,
+  anchor_boot TEXT, anchor_wall_ms INTEGER, anchor_mono_ms REAL,
+  high_water_ms INTEGER NOT NULL,
+  steady_boot TEXT, steady_wall_ms INTEGER, steady_mono_ms REAL,
+  restored_cutoff_ms INTEGER, incident_id TEXT
+);
+CREATE TABLE IF NOT EXISTS settlement_profile(
+  id INTEGER PRIMARY KEY CHECK(id=1),
+  version_state TEXT NOT NULL CHECK(version_state IN ('verified','version_unverified')), since TEXT,
+  skew_base_seq INTEGER NOT NULL DEFAULT 0, incident_id TEXT
+);
+CREATE TABLE IF NOT EXISTS settlement_incidents(
+  incident_id TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('fault','clock','version')), detail TEXT,
+  opened_at TEXT NOT NULL, opened_boot TEXT, opened_mono_ms REAL,
+  noticed_at TEXT, reminded_at TEXT, escalated_at TEXT, escalation TEXT,
+  acked_at TEXT, acked_by TEXT, closed_at TEXT
+);`;
+
+export function migrateSettlementClock(db) {
+  db.exec(schema);
+  db.prepare("INSERT OR IGNORE INTO settlement_profile(id,version_state,skew_base_seq) VALUES(1,'verified',0)").run();
+}
+
+// Pure: the authority interval for one sample against the persisted relation. No writes.
+export function evaluateClock(row, s, k) {
+  const env = dt => k.stepMs + Math.abs(dt) * k.driftPpm / 1e6;
+  if (!row) return { status: 'verified', reason: null, L: s.wall - k.uncertaintyMs, U: s.wall + k.uncertaintyMs };
+  const hw = row.high_water_ms;
+  let reason = null;
+  if (s.wall + k.uncertaintyMs < hw) reason = 'wall_below_high_water';
+  else if (k.witness) {
+    if (!row.anchor_boot || row.anchor_boot !== s.boot) reason = 'boot_changed';
+    else {
+      const dt = s.mono - row.anchor_mono_ms;
+      const off = s.wall - (row.anchor_wall_ms + dt);
+      if (dt < 0) reason = 'elapsed_rollback';
+      else if (off < -env(dt)) reason = 'wall_behind_elapsed';
+      else if (off > env(dt)) reason = 'wall_ahead_elapsed';
+    }
+  }
+  if (reason) return { status: 'unverified', reason, L: hw, U: Infinity };
+  return { status: 'verified', reason: null, L: Math.max(s.wall - k.uncertaintyMs, hw), U: s.wall + k.uncertaintyMs };
+}
+
+export function createSettlementClock(store, { uncertaintyMs, elapsedWitness = true } = {}) {
+  const db = store.db;
+  migrateSettlementClock(db);
+  // Without a boot id (non-Linux, or an injected clock) the process itself is the boot: a restart is a new relation.
+  const processBoot = `proc:${randomUUID()}`;
+  const k = { uncertaintyMs, stepMs: W4_CLOCK_STEP_MS, driftPpm: W4_CLOCK_DRIFT_PPM, witness: elapsedWitness };
+  const sample = () => ({ wall: Math.floor(store.wallClockNow()), mono: store.monotonicNow(), boot: store.leaseBootId ?? processBoot });
+  const get = () => db.prepare('SELECT * FROM settlement_clock WHERE id=1').get();
+  const profile = () => db.prepare('SELECT * FROM settlement_profile WHERE id=1').get();
+  const early = { count: 0, last: null };
+
+  function openIncidentInTransaction(kind, detail, incidentId = `inc_${randomUUID()}`) {
+    const s = sample();
+    db.prepare(`INSERT OR IGNORE INTO settlement_incidents(incident_id,kind,detail,opened_at,opened_boot,opened_mono_ms)
+      VALUES(?,?,?,?,?,?)`).run(incidentId, kind, detail ?? null, store.stamp(), elapsedWitness ? s.boot : null, elapsedWitness ? s.mono : null);
+    return incidentId;
+  }
+  const closeIncident = id => { if (id) db.prepare('UPDATE settlement_incidents SET closed_at=? WHERE incident_id=? AND closed_at IS NULL').run(store.stamp(), id); };
+
+  // The persisted state combined with a live sample: a live break refuses at once even before a drain round records it.
+  function read() {
+    const row = get(), s = sample();
+    const v = evaluateClock(row, s, k);
+    if (v.status === 'unverified') return v;
+    if (row && row.state !== 'verified') {
+      // Persisted unverified with a live sample that again fits the anchor: still frozen until the drain records it.
+      return { status: row.state, reason: row.state === 'draining' ? 'overdue_draining' : row.reason, L: row.state === 'draining' ? v.L : row.high_water_ms, U: row.state === 'draining' ? v.U : Infinity };
+    }
+    return v;
+  }
+
+  // Once per drain round, inside its transaction: record transitions, advance the high-water, return the interval.
+  function advanceInTransaction() {
+    const row = get(), s = sample(), now = store.stamp();
+    if (!row) {
+      const L = s.wall - uncertaintyMs;
+      db.prepare(`INSERT INTO settlement_clock(id,state,since,anchor_boot,anchor_wall_ms,anchor_mono_ms,high_water_ms)
+        VALUES(1,'verified',?,?,?,?,?)`).run(now, s.boot, s.wall, s.mono, L);
+      return { status: 'verified', reason: null, L, U: s.wall + uncertaintyMs };
+    }
+    const v = evaluateClock(row, s, k);
+    const hw = Math.max(row.high_water_ms, Math.floor(v.L));
+    if (v.status === 'verified') {
+      // A rollback below the high-water that has caught up again: the anchor still fits, drain before reopening.
+      const state = row.state === 'unverified' ? 'draining' : row.state;
+      db.prepare(`UPDATE settlement_clock SET state=?,reason=?,since=?,high_water_ms=?,
+        steady_boot=NULL,steady_wall_ms=NULL,steady_mono_ms=NULL,restored_cutoff_ms=? WHERE id=1`)
+        .run(state, state === 'verified' ? null : row.reason, state === row.state ? row.since : now, hw,
+          state === 'draining' ? (row.state === 'draining' ? row.restored_cutoff_ms : hw) : null);
+      return state === 'verified' ? { ...v, L: hw } : { status: 'draining', reason: 'overdue_draining', L: hw, U: v.U };
+    }
+    let incident = row.incident_id;
+    if (!incident) incident = openIncidentInTransaction('clock', v.reason);
+    // Requalify an ambiguous relation once wall and elapsed time agree for W4_CLOCK_REQUALIFY_MS. A wall clock below the
+    // high-water or behind its anchor never requalifies by itself: it must be corrected (or attested) first (no time reset).
+    let steady = { boot: row.steady_boot, wall: row.steady_wall_ms, mono: row.steady_mono_ms };
+    const fits = steady.boot === s.boot && Number.isFinite(steady.mono) && s.mono >= steady.mono &&
+      Math.abs((s.wall - steady.wall) - (s.mono - steady.mono)) <= k.stepMs + (s.mono - steady.mono) * k.driftPpm / 1e6;
+    if (!fits) steady = { boot: s.boot, wall: s.wall, mono: s.mono };
+    if (REQUALIFIABLE.has(v.reason) && (!k.witness || fits) && s.mono - steady.mono >= W4_CLOCK_REQUALIFY_MS) {
+      const L = Math.max(s.wall - uncertaintyMs, hw);
+      db.prepare(`UPDATE settlement_clock SET state='draining',reason=?,since=?,anchor_boot=?,anchor_wall_ms=?,anchor_mono_ms=?,
+        high_water_ms=?,steady_boot=NULL,steady_wall_ms=NULL,steady_mono_ms=NULL,restored_cutoff_ms=?,incident_id=? WHERE id=1`)
+        .run(v.reason, now, s.boot, s.wall, s.mono, L, L, incident);
+      return { status: 'draining', reason: 'overdue_draining', L, U: s.wall + uncertaintyMs };
+    }
+    db.prepare(`UPDATE settlement_clock SET state='unverified',reason=?,since=?,
+      steady_boot=?,steady_wall_ms=?,steady_mono_ms=?,restored_cutoff_ms=NULL,incident_id=? WHERE id=1`)
+      .run(v.reason, row.state === 'unverified' ? row.since : now, steady.boot, steady.wall, steady.mono, incident);
+    return { status: 'unverified', reason: v.reason, L: row.high_water_ms, U: Infinity };
+  }
+
+  // After the round's due index is read: rights reopen only once the overdue cohort is drained (v3 "original overdue work drained").
+  function afterRoundInTransaction({ cutoff, empty }) {
+    const row = get();
+    if (row?.state !== 'draining' || !empty || cutoff < row.restored_cutoff_ms) return;
+    db.prepare("UPDATE settlement_clock SET state='verified',reason=NULL,since=?,restored_cutoff_ms=NULL,incident_id=NULL WHERE id=1").run(store.stamp());
+    closeIncident(row.incident_id);
+  }
+
+  // Grant gate for one deadline d. Never accept a new right unless U < d; L >= d means d is reached (equality is past).
+  // L < d <= U is an early gate refusal, not expiry.
+  function assertGrant(d, what) {
+    const v = read();
+    if (v.status !== 'verified') {
+      throw Object.assign(new Error(refusalText('clock_unverified', v.status === 'draining'
+        ? `The bridge clock was re-verified and overdue jobs are still being ended, so it ${what}. This is an early gate refusal, not expiry; no deadline moved.`
+        : `The bridge cannot bound the current time (${v.reason}), so it ${what}. This is an early gate refusal, not expiry; no deadline moved.`)),
+      { code: 'clock_unverified', reason: v.reason, gate: 'early_refusal' });
+    }
+    if (d != null && !(v.U < d)) {
+      const reached = v.L >= d;
+      if (!reached) { early.count++; early.last = { at: store.stamp(), due_at: new Date(d).toISOString() }; }
+      return { reached, L: v.L, U: v.U };
+    }
+    return null;
+  }
+
+  // The page for one pending notice: incident id, kind and class only, never job content. A missing monitor asserts no time.
+  function noticeText(r) {
+    const what = r.kind === 'clock' ? `clock_unverified (${r.detail}): the bridge grants no new right until its clock is verified again`
+      : r.kind === 'version' ? `settlement_version_unverified (${r.detail}): new intake and the deadline drain are paused`
+        : `settlement_fault (${r.detail}): one obligation is held for repair; its reservation and fences stay held`;
+    const ack = `Acknowledge with \`dalan settlement ack ${r.incident_id}\`.`;
+    if (r.stage === 'notice') return { title: 'Dalan attention', message: `${what}. Incident ${r.incident_id}. ${ack}`, key: `alert:settlement_incident:${r.incident_id}:notice` };
+    if (r.stage === 'reminder') return { title: 'Dalan attention', message: `Unacknowledged ${what}. Incident ${r.incident_id}, open ${Math.round(r.age_ms / 60_000)} min. ${ack}`, key: `alert:settlement_incident:${r.incident_id}:reminder` };
+    const when = r.monitor === 'verified' ? `unacknowledged for ${Math.round(r.age_ms / 60_000)} min` : `${r.monitor}: the bridge cannot measure how long it has been open`;
+    return { title: 'Dalan escalation', message: `Backup escalation: ${what}. Incident ${r.incident_id}, ${when}. ${ack}`, key: `alert:settlement_incident:${r.incident_id}:escalation` };
+  }
+
+  return {
+    read, advanceInTransaction, afterRoundInTransaction, assertGrant, openIncidentInTransaction,
+    // Operator attestation: re-anchor at the current wall time. Refused below the high-water (no time reset).
+    attest(by = 'operator') {
+      return store.transaction(() => {
+        const row = get(), s = sample();
+        if (!row || row.state === 'verified') return { status: row ? 'verified' : 'unarmed' };
+        if (s.wall + uncertaintyMs < row.high_water_ms) {
+          throw Object.assign(new Error(refusalText('clock_unverified', `Wall time ${new Date(s.wall).toISOString()} is below the protected high-water ${new Date(row.high_water_ms).toISOString()}; the bridge never moves trusted time back. Correct the host clock first.`)), { code: 'clock_unverified' });
+        }
+        const L = Math.max(s.wall - uncertaintyMs, row.high_water_ms);
+        db.prepare(`UPDATE settlement_clock SET state='draining',reason=?,since=?,anchor_boot=?,anchor_wall_ms=?,anchor_mono_ms=?,high_water_ms=?,
+          steady_boot=NULL,steady_wall_ms=NULL,steady_mono_ms=NULL,restored_cutoff_ms=? WHERE id=1`)
+          .run(`attested:${by}`, store.stamp(), s.boot, s.wall, s.mono, L, L);
+        return { status: 'draining', restored_cutoff: new Date(L).toISOString() };
+      });
+    },
+    // ---- version skew (v3 "future-kind/generation faults reach the profile's qualified finite burst limit") ----
+    versionPaused() { return profile().version_state === 'version_unverified'; },
+    noteSkewInTransaction() {
+      const p = profile();
+      if (p.version_state !== 'verified') return false;
+      const n = db.prepare("SELECT count(*) n FROM settlement_faults WHERE repair_class='kind_unsupported' AND seq>?").get(p.skew_base_seq).n;
+      if (n < W4_VERSION_SKEW_BURST) return false;
+      const id = openIncidentInTransaction('version', `${n} future-kind or future-version settlement rows`);
+      db.prepare("UPDATE settlement_profile SET version_state='version_unverified',since=?,incident_id=? WHERE id=1").run(store.stamp(), id);
+      return true;
+    },
+    reconcileVersion(by = 'operator') {
+      return store.transaction(() => {
+        const p = profile();
+        if (p.version_state === 'verified') return { status: 'verified' };
+        const base = db.prepare('SELECT coalesce(max(seq),0) m FROM settlement_faults').get().m;
+        db.prepare("UPDATE settlement_profile SET version_state='verified',since=?,skew_base_seq=?,incident_id=NULL WHERE id=1").run(store.stamp(), base);
+        db.prepare('UPDATE settlement_incidents SET acked_at=coalesce(acked_at,?),acked_by=coalesce(acked_by,?),closed_at=? WHERE incident_id=?').run(store.stamp(), by, store.stamp(), p.incident_id);
+        return { status: 'verified' };
+      });
+    },
+    // ---- incident service ----
+    acknowledge(incidentId, by = 'operator') {
+      return store.transaction(() => {
+        const row = db.prepare('SELECT * FROM settlement_incidents WHERE incident_id=?').get(incidentId);
+        if (!row) throw Object.assign(new Error('settlement_incident_not_found: no settlement incident has this id. Run `dalan status --json` and read settlement.incidents.'), { code: 'settlement_incident_not_found' });
+        if (!row.acked_at) db.prepare('UPDATE settlement_incidents SET acked_at=?,acked_by=? WHERE incident_id=?').run(store.stamp(), by, incidentId);
+        // Acknowledgement never releases the reservation, the fence or the held row.
+        return { incident_id: incidentId, kind: row.kind, acknowledged_at: row.acked_at ?? store.stamp(), charge: 'retained' };
+      });
+    },
+    // Every open incident whose next notice is due: the first notice (clock and version; faults have their own first
+    // alert), the acknowledgement reminder, then the backup escalation. A missing monitor escalates at once.
+    pendingNotices() {
+      const s = sample(), out = [];
+      for (const r of db.prepare('SELECT * FROM settlement_incidents WHERE closed_at IS NULL AND acked_at IS NULL ORDER BY opened_at LIMIT 20').all()) {
+        const verified = elapsedWitness && r.opened_boot === s.boot && Number.isFinite(r.opened_mono_ms);
+        const age = verified ? s.mono - r.opened_mono_ms : null;
+        const missing = r.kind === 'clock' ? 'clock_monitor_unverified' : 'settlement_monitor_unverified';
+        if (r.kind !== 'fault' && !r.noticed_at) out.push({ ...r, stage: 'notice', monitor: verified ? 'verified' : missing });
+        else if (!verified && !r.escalated_at) out.push({ ...r, stage: 'escalation', monitor: missing });
+        else if (verified && !r.escalated_at && age >= W4_INCIDENT_ESCALATE_MS) out.push({ ...r, stage: 'escalation', monitor: 'verified', age_ms: age });
+        else if (verified && !r.reminded_at && !r.escalated_at && age >= W4_INCIDENT_ACK_MS) out.push({ ...r, stage: 'reminder', monitor: 'verified', age_ms: age });
+      }
+      return out.map(r => ({ ...r, ...noticeText(r) }));
+    },
+    markNotice(incidentId, stage, monitor) {
+      const col = { notice: 'noticed_at', reminder: 'reminded_at', escalation: 'escalated_at' }[stage];
+      if (!col) throw new Error(`settlement: unknown notice stage ${stage}`);
+      db.prepare(`UPDATE settlement_incidents SET ${col}=?${stage === 'escalation' ? ',escalation=?' : ''} WHERE incident_id=? AND ${col} IS NULL`)
+        .run(...(stage === 'escalation' ? [store.stamp(), monitor ?? 'verified', incidentId] : [store.stamp(), incidentId]));
+    },
+    status() {
+      const row = get(), v = read(), p = profile(), s = sample();
+      const incidents = db.prepare('SELECT * FROM settlement_incidents WHERE closed_at IS NULL ORDER BY opened_at LIMIT 20').all().map(r => {
+        const verified = elapsedWitness && r.opened_boot === s.boot && Number.isFinite(r.opened_mono_ms);
+        return { incident_id: r.incident_id, kind: r.kind, opened_at: r.opened_at, acknowledged: !!r.acked_at,
+          escalated: !!r.escalated_at, monitor: verified ? 'verified' : r.kind === 'clock' ? 'clock_monitor_unverified' : 'settlement_monitor_unverified',
+          ...(verified ? { age_ms: Math.round(s.mono - r.opened_mono_ms) } : {}) };
+      });
+      return {
+        clock: { state: row ? (v.status === 'verified' ? 'verified' : v.status === 'draining' ? 'draining' : 'clock_unverified') : 'unarmed',
+          ...(v.reason ? { reason: v.reason } : {}),
+          lower: Number.isFinite(v.L) ? new Date(Math.floor(v.L)).toISOString() : null,
+          upper: Number.isFinite(v.U) ? new Date(Math.ceil(v.U)).toISOString() : null,
+          high_water: row ? new Date(row.high_water_ms).toISOString() : null,
+          monitor: elapsedWitness ? 'verified' : 'clock_monitor_unverified',
+          early_refusals: early.count, ...(early.last ? { last_early_refusal: early.last } : {}) },
+        version: p.version_state, incidents,
+      };
+    },
+  };
+}

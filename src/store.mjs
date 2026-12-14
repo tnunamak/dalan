@@ -681,7 +681,8 @@ export class Store {
       this.pullQueue=new PullQueue(this);
       this.initializeLeaseClock();
       this.initializeSubscriptionStorage();
-      this.settlement=createSettlement(this,{...limitsSettlement(this.limits),...options.settlement});
+      // An injected wall clock with no injected elapsed clock has no elapsed witness for the W4 authority clock.
+      this.settlement=createSettlement(this,{...limitsSettlement(this.limits),elapsedWitness:!(options.now&&!options.elapsedNow),...options.settlement});
       this.inputs=createInputs(this);
       this.transaction(()=>this.settlement.backfillInTransaction());
       this.settlement.onJobDeadline(envelope=>this.heldJobDeadline(envelope));

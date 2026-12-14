@@ -16,15 +16,16 @@ const classes = {
     'invalid_work_assignment','implementation_worker_required','implementation_source_required','implementation_writable_scope_required',
     'invalid_repository_inputs','multiple_repository_inputs','invalid_repo','invalid_base','base_unresolved','request_incomplete',
     'note_too_large','output_paths_in_review','output_paths_with_patch','output_path_taken','invalid_input_patch','symlink_in_scope','unknown_override',
-    'work_offer_conflict','owner_approval_required','input_ref_required','input_unverified','immutable_input_unsupported'],
+    'work_offer_conflict','owner_approval_required','input_ref_required','input_unverified','immutable_input_unsupported',
+    'settlement_capacity_full','settlement_service_unverified','clock_unverified','settlement_version_unverified'],
   no: ['sensitive_path_hard','secret_content','output_path_sensitive','provider_refused','owner_access_unavailable','owner_cancelled',
     'context_sensitive_content_withheld','context_path_withheld','context_local_requester_required',
-    'bounded_archive_read_unqualified','bounded_archive_read_scope_unknown'],
+    'bounded_archive_read_unqualified','bounded_archive_read_scope_unknown','deadline_unverified','settlement_deadline'],
   unknown: ['skipped_by_bridge','check_failed','worker_blocked','lease_expired','delivery_unconfirmed','delivery_failed','owner_response_unavailable',
     'owner_result_unconfirmed','owner_request_refused','refused','cli_deadline','cli_exec_failed','wait_interrupted','wait_reply_invalid',
     'wait_identity_mismatch','work_offer_unverified','work_receipt_unconfirmed','work_artifact_unavailable','work_artifact_inline_limit',
     'owner_work_capability_unavailable','active_correction_unavailable','context_limit_unavailable','context_policy_unavailable',
-    'context_selection_unavailable','context_invalid_manifest','context_digest_mismatch','note_reply_invalid','not_published'],
+    'context_selection_unavailable','context_invalid_manifest','context_digest_mismatch','note_reply_invalid','not_published','settlement_fault'],
 };
 export const REFUSAL_ACCEPTABILITY = Object.freeze(Object.fromEntries(
   Object.entries(classes).flatMap(([cls, codes]) => codes.map(code => [code, cls]))));

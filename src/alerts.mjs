@@ -232,6 +232,9 @@ async function checkAlertsNow(store,log,ownerAttention) {
     const message=`settlement_fault: ${faults.length} job(s) could not be ended cleanly and are held for repair: ${faults.map(f=>`${f.request_id??`${f.kind} ${f.obligation_id}`} (${f.repair_class}, ${f.incident_id})`).join(', ')}. Other jobs are not affected.`;
     if(await send('Dalan attention',message,`alert:settlement_fault:${faults[0].incident_id}`)) store.settlement.markFaultsAlerted(faults.map(f=>f.incident_id));
   }
+  // W4: each open settlement incident's notice, acknowledgement reminder (5 min) and backup escalation (15 min) (src/w4-clock.mjs).
+  for(const n of store.settlement.pendingIncidentNotices())
+    if(await send(n.title,n.message,n.key)) store.settlement.markIncidentNotice(n.incident_id,n.stage,n.monitor);
   for(const alert of store.pendingDeliveryAlerts()) {
     const message=`uncertain_delivery: ${alert.request_id?`request ${alert.request_id}`:`message ${alert.message_id??alert.notification_id}`}, notification ${alert.notification_id}: ${redactNote(alert.reason)}. This notice will not be resent automatically. No action is required.`;
     if(!alert.logged_at) {

@@ -3139,6 +3139,9 @@ const adminServer=http.createServer(async(req,res)=>{
       if(operatorPeek) adminOperator(req);
       else adminOwner(req,requestId);
       store.assertProtocolAvailable(requestId);
+      // W4 lazy settle: this authorized read closes the exact due original through the normal or fault transition, granting nothing.
+      const lazySettle=store.settlement.settleDueOriginal(requestId);
+      if(lazySettle?.ended?.length) answerSettled(lazySettle.ended);
       if(offerFingerprint!==null) {
         if(operatorPeek) throw ownerAccessError('offer recovery requires the owner capability');
         const saved=store.db.prepare(`SELECT json_extract(c.receipt,'$.offer_fingerprint') AS fingerprint
@@ -3155,6 +3158,7 @@ const adminServer=http.createServer(async(req,res)=>{
         if(recovery) got.w2_return=recovery;
       }
       if(offerFingerprint!==null)got.offer_identity_verified=true;
+      if(lazySettle&&(lazySettle.ended?.length||lazySettle.settlement==='unknown'))got.settlement_read={settlement:lazySettle.settlement,...(lazySettle.outcome?{outcome:lazySettle.outcome}:{}),...(lazySettle.reason?{reason:lazySettle.reason}:{})};
       Object.assign(got,repositoryReadScope(got.assignment));
       const membership=store.db.prepare('SELECT subagent_id FROM continuing_subagent_jobs WHERE request_id=?').get(requestId);
       if(membership)got.subagent_id=membership.subagent_id;
@@ -3638,6 +3642,14 @@ const adminServer=http.createServer(async(req,res)=>{
       return json(res,200,{worker_break:store.breakState(worker),breaks:worker==='dot'?store.breaks():store.scopedBreaks(worker)});
     }
     if(url.pathname==='/allocator-holds'&&req.method==='GET') { adminOperator(req); return json(res,200,store.allocatorStatus()); }
+    // W4 operator actions: acknowledge a settlement incident, attest the clock, reconcile a version-skew pause.
+    if(url.pathname==='/settlement'&&req.method==='POST') {
+      adminOperator(req);
+      if(body.action==='ack') return json(res,200,store.settlement.acknowledgeIncident(String(body.incident_id??''),'operator'));
+      if(body.action==='attest-clock') return json(res,200,store.settlement.attestClock('operator'));
+      if(body.action==='reconcile-version') return json(res,200,store.settlement.reconcileVersion('operator'));
+      throw new Error('settlement action must be ack, attest-clock or reconcile-version');
+    }
     if(url.pathname==='/allocator-holds'&&req.method==='POST') {
       adminOperator(req);
       if(body.clear!==undefined) return json(res,200,store.clearAllocatorHold(body.clear,{issuer:body.issuer,authority:body.authority}));
@@ -3835,8 +3847,9 @@ function settleDeadlines() {
   const round=store.settlement.drain();
   if(round.status==='unverified') log({kind:'settlement_drain_error',reason:round.reason});
   if(round.ended.length) log({kind:'settlement_deadline',count:round.ended.length,request_ids:round.ended.slice(0,20)});
-  for(const requestId of round.ended) { const waiter=waiters.get(requestId); if(waiter) { waiters.delete(requestId); clearTimeout(waiter.timer); json(waiter.res,200,waitSummary(requestId)); } }
+  answerSettled(round.ended);
 }
+function answerSettled(ids) { for(const requestId of ids) { const waiter=waiters.get(requestId); if(waiter) { waiters.delete(requestId); clearTimeout(waiter.timer); json(waiter.res,200,waitSummary(requestId)); } } }
 function maintain() {
   if(sealing())return;
   try { settleDeadlines(); } catch(error) { log({kind:'settlement_drain_error',reason:error.message}); }

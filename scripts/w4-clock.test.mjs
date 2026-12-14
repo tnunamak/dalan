@@ -1,0 +1,331 @@
+// W4 authority clock on the real Store: the [L,U] grant gate, cumulative drift against a fixed elapsed anchor,
+// suspend and reboot treated as ambiguity, requalification with drain-before-reopen, the protected high-water, the
+// incident service (acknowledgement, reminder, backup escalation, missing monitor), the version-skew pause, lazy
+// settle on read, and a capacity cut that keeps every existing obligation.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { Store } from '../src/store.mjs';
+import { checkAlerts } from '../src/alerts.mjs';
+import { W4_CLOCK_REQUALIFY_MS, W4_INCIDENT_ACK_MS, W4_INCIDENT_ESCALATE_MS, W4_VERSION_SKEW_BURST } from '../src/w4-clock.mjs';
+
+const SEC = 1000, MIN = 60 * SEC, U = 2000;
+const home = mkdtempSync(join(tmpdir(), 'dalan-w4-clock-'));
+test.after(() => rmSync(home, { recursive: true, force: true }));
+const payload = id => ({ schema_version: 1, request_id: id, brief: `clock test ${id}`, inputs: [], expected_output: 'findings', execution_scope: 'read-only' });
+// The drain watchdog is tested elsewhere; keep it out of the way so each refusal here is the clock's own.
+const quiet = { intervalMs: 0, horizonMs: 10 * MIN, maxDrainAgeMs: 1_000_000, maxOldestDueAgeMs: 1_000_000, clockUncertaintyMs: U };
+let n = 0;
+// c.wall is the host wall clock, c.mono the same-boot monotonic clock; they move together unless a test splits them.
+function open(settlement = {}, { c = { mono: 1_000_000, wall: Date.now(), boot: 'boot-a' }, file = join(home, `c${++n}.db`) } = {}) {
+  const store = new Store(file, { elapsedNow: () => c.mono, wallNow: () => c.wall, bootId: c.boot, capacity: 8, settlement: { ...quiet, ...settlement } });
+  return { store, c, file };
+}
+const advance = (c, ms) => { c.mono += ms; c.wall += ms; };
+const atWall = (c, wall) => advance(c, wall - c.wall);
+const submit = (s, id) => s.submit(payload(id), { mode: 'none' }, '', 'owner');
+const claim = (s, id) => s.claim(id, 'dot', 'local-principal', 8);
+const env = (s, id) => s.db.prepare("SELECT * FROM settlement_envelopes WHERE kind='job' AND request_id=?").get(id);
+const clockRow = s => s.db.prepare('SELECT * FROM settlement_clock WHERE id=1').get();
+const status = (s, id) => s.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id).status;
+const refusal = fn => { try { fn(); } catch (error) { return error; } return null; };
+// Drain rounds every 20 s of steady time until `ms` has passed.
+function steady(s, c, ms) { for (let t = 0; t < ms; t += 20 * SEC) { advance(c, 20 * SEC); s.settlement.drain(); } }
+
+test('W4-29 W4-23: U < d grants; L < d <= U is an early refusal that ends nothing; L == d is reached', () => {
+  const { store, c } = open();
+  assert.equal(store.settlement.drain().status, 'verified');
+  // Far from d: a new start is granted.
+  submit(store, 'far'); assert.ok(claim(store, 'far').claim_id);
+  submit(store, 'near'); submit(store, 'edge');
+  const d = env(store, 'near').due_ms;
+  // L < d <= U: refused as a gate refusal, the job and its deadline untouched.
+  atWall(c, d - 1000);
+  assert.equal(store.settlement.drain().ended.length, 0);
+  const early = refusal(() => claim(store, 'near'));
+  assert.equal(early?.code, 'deadline_unverified');
+  assert.equal(early.gate, 'early_refusal');
+  assert.match(early.message, /early gate refusal, not expiry/);
+  assert.equal(env(store, 'near').state, 'open');
+  assert.equal(env(store, 'near').due_ms, d, 'no deadline moved');
+  assert.equal(status(store, 'near'), 'queued');
+  assert.equal(store.settlement.status().clock.early_refusals, 1);
+  // Equality: L = wall - u == d counts as past. The start is refused as reached and the drain ends the job.
+  atWall(c, d + U);
+  const reached = refusal(() => claim(store, 'near'));
+  assert.equal(reached?.code, 'deadline_unverified');
+  assert.equal(reached.gate, 'deadline_reached');
+  const round = store.settlement.drain();
+  assert.deepEqual(round.ended.sort(), ['edge', 'far', 'near']);
+  assert.equal(env(store, 'far').outcome, 'execution_unknown');
+  assert.equal(env(store, 'edge').outcome, 'capacity_timeout');
+  assert.equal(status(store, 'edge'), 'cancelled');
+  store.db.close();
+});
+
+test('W4-23: an obligation whose deadline the clock cannot place in the future is refused, not inserted', () => {
+  const { store } = open({ horizonMs: U });
+  store.settlement.drain();
+  const refused = refusal(() => submit(store, 'short'));
+  assert.equal(refused?.code, 'deadline_unverified');
+  assert.equal(store.db.prepare("SELECT 1 FROM assignments WHERE request_id='short'").get(), undefined);
+  assert.equal(env(store, 'short'), undefined);
+  store.db.close();
+});
+
+test('W4-30 W4-31: a suspend (wall jumps, monotonic stops) is ambiguity: no right granted and no job ended early', () => {
+  const { store, c } = open({ budget: 1 });
+  store.settlement.drain();
+  submit(store, 's1'); submit(store, 's2'); submit(store, 'spare');
+  const hw0 = clockRow(store).high_water_ms;
+  // Host suspended for an hour: wall time moves, the monotonic clock does not.
+  c.wall += 60 * MIN;
+  const claimRefused = refusal(() => claim(store, 's1'));
+  assert.equal(claimRefused?.code, 'clock_unverified');
+  assert.equal(claimRefused.gate, 'early_refusal');
+  assert.match(claimRefused.message, /wall_ahead_elapsed/);
+  assert.equal(refusal(() => submit(store, 's-new'))?.code, 'clock_unverified');
+  const round = store.settlement.drain();
+  assert.equal(round.ended.length, 0, 'the gap is never used as progress');
+  assert.equal(env(store, 's1').state, 'open');
+  assert.equal(clockRow(store).state, 'unverified');
+  assert.equal(clockRow(store).high_water_ms, hw0, 'L stays at the high-water while frozen');
+  assert.equal(store.settlement.status().clock.state, 'clock_unverified');
+  assert.equal(store.settlement.status().incidents.filter(i => i.kind === 'clock').length, 1);
+  // Still frozen before the steady window ends.
+  steady(store, c, W4_CLOCK_REQUALIFY_MS - 20 * SEC);
+  assert.equal(clockRow(store).state, 'unverified');
+  // The relation holds for the window: re-anchored, then the overdue work drains one row per round (budget 1) before
+  // any right reopens.
+  advance(c, 20 * SEC);
+  const first = store.settlement.drain();
+  assert.equal(first.ended.length, 1);
+  assert.equal(clockRow(store).state, 'draining');
+  assert.equal(refusal(() => claim(store, 'spare'))?.code, 'clock_unverified', 'no right while overdue work remains');
+  const second = store.settlement.drain();
+  assert.equal(second.ended.length, 1);
+  store.settlement.drain();
+  store.settlement.drain();
+  assert.equal(clockRow(store).state, 'verified');
+  assert.equal(env(store, 's1').outcome, 'capacity_timeout', 'the original deadline was kept: no resurrection');
+  assert.equal(store.settlement.status().incidents.filter(i => i.kind === 'clock').length, 0, 'the clock incident closes');
+  assert.ok(clockRow(store).high_water_ms >= hw0);
+  submit(store, 'after');
+  assert.ok(env(store, 'after').due_ms >= c.wall + 10 * MIN, 'a new deadline is stamped on the authority clock, not the lagging record time');
+  assert.ok(claim(store, 'after').claim_id);
+  store.db.close();
+});
+
+test('W4-30: cumulative creep is refused even when every step is inside the step allowance', () => {
+  const { store, c } = open({ horizonMs: 60 * MIN });
+  store.settlement.drain();
+  submit(store, 'creep');
+  // Two 3 s steps forward, ten minutes apart: each alone is under the 5 s allowance, together they are not.
+  for (const step of [1, 2]) {
+    advance(c, 10 * MIN); c.wall += 3 * SEC;
+    store.settlement.drain();
+    if (step === 1) assert.equal(clockRow(store).state, 'verified', 'one small step is inside the envelope');
+  }
+  assert.equal(clockRow(store).state, 'unverified');
+  assert.equal(clockRow(store).reason, 'wall_ahead_elapsed');
+  assert.equal(refusal(() => claim(store, 'creep'))?.code, 'clock_unverified');
+  store.db.close();
+});
+
+test('W4-30 W4-31: a rollback below the high-water refuses; attestation cannot move trusted time back', () => {
+  const { store, c } = open();
+  store.settlement.drain();
+  submit(store, 'rb');
+  advance(c, 30 * SEC); store.settlement.drain();
+  const hw = clockRow(store).high_water_ms;
+  c.wall -= 60 * MIN;
+  assert.equal(refusal(() => claim(store, 'rb'))?.code, 'clock_unverified');
+  store.settlement.drain();
+  assert.equal(clockRow(store).reason, 'wall_below_high_water');
+  steady(store, c, 2 * W4_CLOCK_REQUALIFY_MS);
+  assert.equal(clockRow(store).state, 'unverified', 'a wall clock below the high-water never requalifies by waiting');
+  assert.equal(refusal(() => store.settlement.attestClock('test'))?.code, 'clock_unverified');
+  assert.equal(clockRow(store).high_water_ms, hw, 'the high-water never decreases');
+  // The host clock is corrected: the anchor fits again. Nothing is overdue, so the same round drains and reopens.
+  c.wall += 60 * MIN;
+  store.settlement.drain();
+  assert.equal(clockRow(store).state, 'verified');
+  assert.ok(claim(store, 'rb').claim_id);
+  store.db.close();
+});
+
+test('W4-31: a wall clock behind its anchor needs operator attestation, then drains before reopening', () => {
+  const { store, c } = open();
+  store.settlement.drain();
+  submit(store, 'behind');
+  c.mono += 60 * SEC; c.wall += 50 * SEC; // the wall clock lost 10 s against elapsed time
+  store.settlement.drain();
+  assert.equal(clockRow(store).reason, 'wall_behind_elapsed');
+  steady(store, c, 2 * W4_CLOCK_REQUALIFY_MS);
+  assert.equal(clockRow(store).state, 'unverified');
+  assert.equal(store.settlement.attestClock('test').status, 'draining');
+  store.settlement.drain();
+  assert.equal(clockRow(store).state, 'verified');
+  assert.ok(claim(store, 'behind').claim_id);
+  store.db.close();
+});
+
+test('W4-31 W4-28: a reboot is a new relation; the old incident has no verified monitor and escalates at once', () => {
+  const c = { mono: 1_000_000, wall: Date.now(), boot: 'boot-a' };
+  const { store, file } = open({}, { c });
+  submit(store, 'bad'); submit(store, 'keep');
+  store.db.prepare("UPDATE assignments SET payload='{not json' WHERE request_id='bad'").run();
+  store.settlement.drain();
+  advance(c, 11 * MIN);
+  store.settlement.drain();
+  assert.equal(env(store, 'bad').state, 'isolated');
+  store.db.close();
+  // New boot: the monotonic clock restarts.
+  Object.assign(c, { boot: 'boot-b', mono: 5_000 });
+  c.wall += 2 * MIN;
+  const { store: again } = open({}, { c, file });
+  submit(again, 'post-boot-ok-later');
+  again.settlement.drain();
+  assert.equal(clockRow(again).reason, 'boot_changed');
+  const pending = again.settlement.pendingIncidentNotices();
+  const fault = pending.find(p => p.kind === 'fault');
+  assert.equal(fault.stage, 'escalation');
+  assert.equal(fault.monitor, 'settlement_monitor_unverified');
+  assert.equal(fault.title, 'Dalan escalation');
+  assert.match(fault.message, /cannot measure how long/);
+  assert.equal(again.settlement.status().incidents.find(i => i.kind === 'fault').monitor, 'settlement_monitor_unverified');
+  steady(again, c, W4_CLOCK_REQUALIFY_MS);
+  again.settlement.drain();
+  assert.equal(clockRow(again).state, 'verified');
+  again.db.close();
+});
+
+test('W4-20 W4-32: a fault arms acknowledgement and backup escalation on the elapsed monitor; ack keeps the charge', async t => {
+  const prior = { HOME: process.env.HOME, TMPDIR: process.env.TMPDIR, DALAN_ALERTS_FILE: process.env.DALAN_ALERTS_FILE };
+  Object.assign(process.env, { HOME: home, TMPDIR: home, DALAN_ALERTS_FILE: join(home, 'no-config') });
+  t.after(() => { for (const [k, v] of Object.entries(prior)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; } });
+  const { store, c } = open();
+  submit(store, 'f1');
+  store.db.prepare("UPDATE assignments SET payload='{not json' WHERE request_id='f1'").run();
+  store.settlement.drain();
+  advance(c, 11 * MIN);
+  store.settlement.drain();
+  const sent = [];
+  const publisher = { alert: (title, message, key) => { sent.push({ title, message, key }); return true; } };
+  await checkAlerts(store, () => {}, publisher);
+  assert.equal(sent.length, 1, 'only the first fault alert at once');
+  assert.match(sent[0].key, /^alert:settlement_fault:/);
+  const incident = store.settlement.status().incidents.find(i => i.kind === 'fault');
+  assert.equal(incident.monitor, 'verified');
+  advance(c, W4_INCIDENT_ACK_MS); store.settlement.drain();
+  await checkAlerts(store, () => {}, publisher);
+  assert.equal(sent.at(-1).key, `alert:settlement_incident:${incident.incident_id}:reminder`);
+  await checkAlerts(store, () => {}, publisher);
+  assert.equal(sent.length, 2, 'the reminder is sent once');
+  advance(c, W4_INCIDENT_ESCALATE_MS - W4_INCIDENT_ACK_MS); store.settlement.drain();
+  await checkAlerts(store, () => {}, publisher);
+  assert.equal(sent.at(-1).title, 'Dalan escalation');
+  assert.equal(sent.at(-1).key, `alert:settlement_incident:${incident.incident_id}:escalation`);
+  assert.ok(!sent.some(x => x.message.includes('clock test')), 'no job content in a page');
+  const ack = store.settlement.acknowledgeIncident(incident.incident_id, 'test');
+  assert.equal(ack.charge, 'retained');
+  assert.equal(env(store, 'f1').state, 'isolated', 'acknowledgement never releases the held row');
+  assert.equal(store.settlement.status().isolated, 1);
+  advance(c, 60 * MIN); store.settlement.drain();
+  assert.deepEqual(store.settlement.pendingIncidentNotices(), []);
+  assert.equal(refusal(() => store.settlement.acknowledgeIncident('inc_missing'))?.code, 'settlement_incident_not_found');
+  store.db.close();
+});
+
+test('W4-32: with no elapsed clock the clock incident reports clock_monitor_unverified and escalates', () => {
+  let now = Date.now();
+  const store = new Store(join(home, `c${++n}.db`), { now: () => now, capacity: 8, settlement: quiet });
+  store.settlement.drain();
+  assert.equal(store.settlement.status().clock.monitor, 'clock_monitor_unverified');
+  now -= 60 * MIN;
+  store.settlement.drain();
+  const [notice] = store.settlement.pendingIncidentNotices();
+  assert.equal(notice.kind, 'clock');
+  assert.equal(notice.stage, 'notice');
+  assert.equal(notice.monitor, 'clock_monitor_unverified');
+  store.settlement.markIncidentNotice(notice.incident_id, notice.stage, notice.monitor);
+  const [next] = store.settlement.pendingIncidentNotices();
+  assert.equal(next.stage, 'escalation');
+  assert.equal(next.monitor, 'clock_monitor_unverified');
+  store.db.close();
+});
+
+test('W4-21: a burst of future-version rows pauses intake and the drain until the operator reconciles', () => {
+  const { store, c } = open();
+  store.settlement.drain();
+  const ids = Array.from({ length: W4_VERSION_SKEW_BURST }, (_, i) => `v${i}`);
+  for (const id of ids) submit(store, id);
+  submit(store, 'v-ok');
+  store.db.prepare(`UPDATE settlement_envelopes SET version=2 WHERE request_id IN (${ids.map(() => '?').join(',')})`).run(...ids);
+  advance(c, 11 * MIN);
+  const round = store.settlement.drain();
+  assert.deepEqual(round.ended, ['v-ok'], 'other rows still settle in the round that finds the skew');
+  assert.equal(store.db.prepare("SELECT count(*) n FROM settlement_faults WHERE repair_class='kind_unsupported'").get().n, W4_VERSION_SKEW_BURST);
+  assert.equal(store.settlement.status().version, 'version_unverified');
+  assert.equal(store.settlement.status().intake, 'settlement_version_unverified');
+  assert.equal(refusal(() => submit(store, 'v-new'))?.code, 'settlement_version_unverified');
+  assert.equal(store.settlement.drain().status, 'paused');
+  assert.equal(store.settlement.reconcileVersion('test').status, 'verified');
+  assert.equal(store.settlement.drain().status, 'verified');
+  submit(store, 'v-new');
+  store.db.close();
+});
+
+test('W4-21: fewer future-version rows than the burst limit isolate only those rows', () => {
+  const { store, c } = open();
+  store.settlement.drain();
+  submit(store, 'one');
+  store.db.prepare("UPDATE settlement_envelopes SET version=2 WHERE request_id='one'").run();
+  advance(c, 11 * MIN);
+  assert.equal(store.settlement.drain().status, 'verified');
+  assert.equal(env(store, 'one').state, 'isolated');
+  assert.equal(store.settlement.status().version, 'verified');
+  submit(store, 'two');
+  store.db.close();
+});
+
+test('W4-27: a read lazily ends the exact due original; it answers open or unknown when the clock cannot prove it', () => {
+  const { store, c } = open();
+  store.settlement.drain();
+  submit(store, 'lazy'); submit(store, 'other');
+  const d = env(store, 'lazy').due_ms;
+  assert.deepEqual(store.settlement.settleDueOriginal('lazy'), { settlement: 'open' });
+  atWall(c, d - 500);
+  assert.deepEqual(store.settlement.settleDueOriginal('lazy'), { settlement: 'unknown', reason: 'deadline_unverified' });
+  atWall(c, d + U);
+  c.wall += 60 * MIN; // suspended past the deadline: not proof
+  assert.deepEqual(store.settlement.settleDueOriginal('lazy'), { settlement: 'unknown', reason: 'clock_unverified' });
+  c.wall -= 60 * MIN;
+  const read = store.settlement.settleDueOriginal('lazy');
+  assert.equal(read.settlement, 'settled');
+  assert.equal(read.outcome, 'capacity_timeout');
+  assert.deepEqual(read.ended, ['lazy']);
+  assert.equal(env(store, 'other').state, 'open', 'only the exact original');
+  assert.deepEqual(store.settlement.settleDueOriginal('lazy'), { settlement: 'settled', outcome: 'capacity_timeout' });
+  store.db.close();
+});
+
+test('W4-09: a capacity cut keeps every obligation and closes intake until occupancy is under the new cap', () => {
+  const c = { mono: 1_000_000, wall: Date.now(), boot: 'boot-a' };
+  const { store, file } = open({ capacity: 3 }, { c });
+  for (const id of ['k1', 'k2', 'k3']) submit(store, id);
+  const before = store.db.prepare("SELECT request_id,due_ms,state FROM settlement_envelopes ORDER BY seq").all();
+  store.db.close();
+  const { store: cut } = open({ capacity: 2 }, { c, file });
+  assert.deepEqual(cut.db.prepare("SELECT request_id,due_ms,state FROM settlement_envelopes ORDER BY seq").all(), before);
+  assert.equal(cut.settlement.status().intake, 'closed_until_capacity');
+  assert.equal(refusal(() => submit(cut, 'k4'))?.code, 'settlement_capacity_full');
+  cut.cancel('k1', 'owner');
+  assert.equal(cut.settlement.status().intake, 'closed_until_capacity', '2 open against a cap of 2');
+  cut.cancel('k2', 'owner');
+  assert.equal(cut.settlement.status().intake, 'open');
+  submit(cut, 'k4');
+  cut.db.close();
+});

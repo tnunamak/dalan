@@ -1336,6 +1336,12 @@ async function main() {
       else throw new Error('pool takes show, set-cap WORKER K|live or enroll-tenant WORKER TENANT [--cap C], with --generation N for writes (optional --json)');
       break;
     }
+    case 'settlement': {
+      const action=args[0];
+      if(action==='ack'){ if(args.length!==2||!/^inc_[0-9a-f-]{36}$/.test(args[1])) throw new Error('settlement ack requires one incident id (inc_...)'); }
+      else if(!['attest-clock','reconcile-version'].includes(action)||args.length!==1) throw new Error('settlement requires ack INCIDENT_ID, attest-clock or reconcile-version');
+      result=await request('/settlement','POST',{action,...(action==='ack'?{incident_id:args[1]}:{})},{'x-operator-key':operator()}); break;
+    }
     case 'claims': { if(args.some(a=>a!=='--json')) throw new Error('claims accepts only --json'); result=await request('/claims','GET',null,{'x-operator-key':operator()}); break; }
     case 'retire': {
       // v3 W1.2 explicit retirement of one held charge (owner only; off by default).

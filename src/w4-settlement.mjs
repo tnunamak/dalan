@@ -8,6 +8,7 @@
 // N_i is the bridge's settlement capacity. Relationship caps N_i,r apply per worker relationship.
 import { createHash, randomUUID } from 'node:crypto';
 import { createW4ServiceReference } from './w4-service-health.mjs';
+import { createSettlementClock } from './w4-clock.mjs';
 import { refusalText } from './requester-advice.mjs';
 import { createRecoveryCatchup, RECOVERY_REASON } from './w4-restore.mjs';
 
@@ -129,6 +130,8 @@ export function createSettlement(store, options = {}) {
   // is always gated; a Store used as a library with no drain has no settlement service to check.
   let armed = false, lastAttemptTick = null, lastError = null, lastDrainTick = null;
   const recovery = createRecoveryCatchup({ db, tenant: LOCAL_TENANT, openedMs: store.nowMs(), budget: cfg.budget, intervalMs: cfg.intervalMs });
+  // The authority clock, incident service and version-skew pause (src/w4-clock.mjs).
+  const clock = createSettlementClock(store, { uncertaintyMs: cfg.clockUncertaintyMs, elapsedWitness: cfg.elapsedWitness !== false });
   const row = id => db.prepare("SELECT * FROM settlement_envelopes WHERE kind='job' AND request_id=?").get(id);
   const kindHandlers = new Map(), jobDeadlineHooks = [];
   const meta = () => db.prepare('SELECT * FROM settlement_service WHERE id=1').get();
@@ -145,9 +148,9 @@ export function createSettlement(store, options = {}) {
         e.incarnation, e.version, integrityOf(e), store.stamp());
     return db.prepare('SELECT * FROM settlement_envelopes WHERE seq=?').get(lastInsertRowid);
   }
-  const insertEnvelope = (assignment, dueSource) => insert({ kind: 'job', obligation_id: assignment.request_id,
+  const insertEnvelope = (assignment, dueSource, dueMs = Date.parse(assignment.created_at) + cfg.horizonMs) => insert({ kind: 'job', obligation_id: assignment.request_id,
     request_id: assignment.request_id, owner_hash: assignment.owner_hash ?? '', relationship: assignment.relationship_id ?? 'direct',
-    due_ms: Date.parse(assignment.created_at) + cfg.horizonMs }, dueSource);
+    due_ms: dueMs }, dueSource);
   // Capacity is charged for every open or isolated envelope of any kind (v3 W4.1 occupancy).
   function charge(relationship) {
     const own = occupancy();
@@ -182,10 +185,95 @@ export function createSettlement(store, options = {}) {
       throw typed('settlement_service_unverified', `The bridge cannot show that it is settling job deadlines (${verdict.reason}${lastError ? `; last drain error: ${lastError}` : ''}), so it ${action}.`,
         { reason: verdict.reason });
     }
+    if (armed) clock.assertGrant(null, action);
+  }
+  // A new right against deadline d: U < d is required. L >= d means d is reached; L < d <= U is an early gate refusal.
+  // A Store used as a library (no drain) keeps the plain wall-time check.
+  function deadlineGate(d, what) {
+    if (armed) return clock.assertGrant(d, what);
+    const now = store.nowMs();
+    return now + cfg.clockUncertaintyMs < d ? null : { reached: now - cfg.clockUncertaintyMs >= d };
+  }
+
+  // The normal transition of one due envelope. Throws to isolate it (or, for a storage failure, to abort the round).
+  function settleNormally(e, ended) {
+    const settle = outcome => {
+      if (!SETTLEMENT_OUTCOMES.includes(outcome)) throw new Error(`disposition refused: outcome ${outcome}`);
+      db.prepare("UPDATE settlement_envelopes SET state='settled',outcome=?,settled_at=? WHERE seq=? AND state='open'").run(outcome, store.stamp(), e.seq);
+    };
+    if (e.kind !== 'job') {
+      const handler = kindHandlers.get(e.kind);
+      if (!handler) throw Object.assign(new Error(`no settlement handler for kind ${e.kind}`), { repairClass: 'kind_unsupported' });
+      settle(handler(e)?.outcome);
+      return;
+    }
+    const a = db.prepare('SELECT request_id,status,payload,cancelled_reason FROM assignments WHERE request_id=?').get(e.request_id);
+    if (!a) throw new Error('job record missing');
+    JSON.parse(a.payload);
+    const custom = (a.status === 'queued' || a.status === 'claimed') ? jobDeadlineHooks.map(h => h(e, a)).find(Boolean) : null;
+    if (custom) {
+      settle(custom.outcome);
+      custom.end();
+      ended.push(e.request_id);
+    } else if (a.status === 'queued' || a.status === 'claimed') {
+      // Mark the typed end first; the cancel's own terminal trigger then finds nothing open to overwrite.
+      settle(a.status === 'queued' ? 'capacity_timeout' : 'execution_unknown');
+      store.cancelInTransaction(e.request_id, 'settlement_deadline', 'system');
+      ended.push(e.request_id);
+    } else if (a.status === 'finished' || a.status === 'cancelled') {
+      // Already ended under another path: a reread, not a fault.
+      settle(a.status === 'cancelled' ? (a.cancelled_reason === 'expired' ? 'expired' : 'cancelled') : 'finished');
+    } else throw new Error(`unknown job state ${a.status}`);
+  }
+  // One due envelope through its normal, retry or fault transition, in the caller's transaction. Pushes ended job ids.
+  // Returns false when a transient refusal left it open and charged for a later attempt.
+  function settleOne(e, ended, now) {
+    const clearRetry = () => db.prepare('DELETE FROM settlement_retries WHERE seq=?').run(e.seq);
+    // A row written by a newer Dalan version is a future-generation fault, not a storage failure (v3 W4.1 version skew).
+    let fault = e.version > ENVELOPE_VERSION
+      ? Object.assign(new Error(`envelope version ${e.version} is newer than this bridge`), { repairClass: 'kind_unsupported' }) : null;
+    if (!fault) {
+      if (e.version !== ENVELOPE_VERSION || integrityOf(e) !== e.integrity) throw unverified(`envelope ${e.seq} failed its integrity check`);
+      db.exec('SAVEPOINT settlement_row');
+      try {
+        settleNormally(e, ended);
+        db.exec('RELEASE settlement_row');
+        clearRetry();
+        return true;
+      } catch (error) {
+        db.exec('ROLLBACK TO settlement_row');
+        db.exec('RELEASE settlement_row');
+        if (storageFailure(error) || error?.settlementStorage) throw error;
+        const attempts = (db.prepare('SELECT attempts FROM settlement_retries WHERE seq=?').get(e.seq)?.attempts ?? 0) + 1;
+        if (transientFault(error) && attempts < cfg.retryLimit) {
+          // Still open and still charged; the next attempt comes after a doubling backoff.
+          db.prepare(`INSERT INTO settlement_retries(seq,attempts,next_ms,last_error) VALUES(?,?,?,?)
+            ON CONFLICT(seq) DO UPDATE SET attempts=excluded.attempts,next_ms=excluded.next_ms,last_error=excluded.last_error`)
+            .run(e.seq, attempts, now + cfg.intervalMs * 2 ** (attempts - 1), String(error?.message ?? error).slice(0, 200));
+          return false;
+        }
+        fault = error;
+        clearRetry();
+      }
+    }
+    const isolated = db.prepare("UPDATE settlement_envelopes SET state='isolated',outcome='settlement_fault',settled_at=? WHERE seq=? AND state='open'")
+      .run(store.stamp(), e.seq);
+    if (isolated.changes !== 1) throw unverified(`envelope ${e.seq} changed during its fault transition`);
+    const incidentId = `inc_${randomUUID()}`, repairClass = fault.repairClass ??
+      (/job record|JSON|unknown job state/.test(String(fault?.message)) ? 'job_record_unreadable' : 'disposition_refused');
+    db.prepare('INSERT INTO settlement_faults(seq,kind,obligation_id,request_id,incident_id,repair_class,at) VALUES(?,?,?,?,?,?,?)')
+      .run(e.seq, e.kind, e.obligation_id, e.request_id, incidentId, repairClass, store.stamp());
+    // A committed fault arms the operator acknowledgement and backup escalation (v3 W4.1 repair ownership).
+    clock.openIncidentInTransaction('fault', repairClass, incidentId);
+    return true;
   }
 
   // New intake waits until the deadlines already due at open are settled (W4-24); obligations of an existing job are not intake.
   function assertIntakeOpen(what) {
+    // v3 W4.1 version skew: a version-unverified profile pauses new intake until the operator reconciles it.
+    if (clock.versionPaused()) {
+      throw typed('settlement_version_unverified', `The bridge found settlement records from a newer Dalan version and paused new ${what} intake until the operator reconciles them.`);
+    }
     const held = recovery.held(store.nowMs());
     if (held) throw typed('settlement_service_unverified', `The bridge is settling ${held.remaining} deadlines that came due while it was stopped, oldest first, and admits no new ${what} until they are settled (expected within ${Math.ceil(held.bound_ms / 1000)} s).`,
       { reason: RECOVERY_REASON });
@@ -200,8 +288,12 @@ export function createSettlement(store, options = {}) {
       assertServiceOpen('admits no new job until it is');
       assertIntakeOpen('job');
       const a = db.prepare('SELECT request_id,owner_hash,relationship_id,created_at FROM assignments WHERE request_id=?').get(requestId);
+      // A new deadline is stamped on the clock that ends it. The job's record time follows the process's elapsed clock,
+      // which falls behind wall time across a host suspend; a deadline from it would shorten the job by that gap.
+      const due = Math.max(Date.parse(a.created_at), armed ? Math.floor(store.wallClockNow()) : 0) + cfg.horizonMs;
+      if (deadlineGate(due, 'admits no new job until it is')) throw typed('deadline_unverified', `Job ${requestId} would be due before the bridge can record it.`);
       charge(a.relationship_id ?? 'direct');
-      return insertEnvelope(a, 'admission');
+      return insertEnvelope(a, 'admission', due);
     },
     // A non-job obligation (v3 W4.1 kinds) reserved in its owner's admitting transaction. When it belongs to a job its
     // deadline is clamped to the job's: a new obligation never extends the job's hard bound. An obligation already due
@@ -213,7 +305,8 @@ export function createSettlement(store, options = {}) {
       if (requestId == null) assertIntakeOpen(kind.replace('_', ' '));
       const job = requestId == null ? null : row(requestId);
       const due = Math.min(dueMs, job?.due_ms ?? Infinity);
-      if (store.nowMs() + cfg.clockUncertaintyMs >= due) throw typed('deadline_unverified', `The ${kind} ${obligationId} would be due before the bridge can record it.`);
+      // v3 W4.1: once d is proved reached, no new row enters ahead of the target.
+      if (deadlineGate(due, 'admits no new obligation until it is')) throw typed('deadline_unverified', `The ${kind} ${obligationId} would be due before the bridge can record it.`);
       charge(job?.relationship ?? relationship);
       return insert({ kind, obligation_id: obligationId, request_id: requestId, owner_hash: job?.owner_hash ?? ownerHash,
         relationship: job?.relationship ?? relationship, due_ms: due }, 'admission');
@@ -260,8 +353,11 @@ export function createSettlement(store, options = {}) {
       if (e.state === 'settled') return;
       // The early refusal keeps a start from racing the drain that will end the job. With no drain running (a Store
       // used as a library) nothing would end it, so refusing would only strand the job.
-      if (armed && store.nowMs() + cfg.clockUncertaintyMs >= e.due_ms) {
-        throw typed('deadline_unverified', `Job ${requestId} is too close to its settlement deadline ${new Date(e.due_ms).toISOString()} for a new start. This is an early refusal, not expiry.`);
+      const near = armed ? clock.assertGrant(e.due_ms, 'grants no new claim until it is') : null;
+      if (near) {
+        throw typed('deadline_unverified', near.reached
+          ? `Job ${requestId} reached its settlement deadline ${new Date(e.due_ms).toISOString()}; the bridge ends it and grants no new start.`
+          : `Job ${requestId} is too close to its settlement deadline ${new Date(e.due_ms).toISOString()} for a new start. This is an early gate refusal, not expiry.`, { gate: near.reached ? 'deadline_reached' : 'early_refusal' });
       }
     },
     // One drain opportunity: settle up to `budget` due envelopes, oldest (due_ms, seq) first, then prove the due index
@@ -271,6 +367,8 @@ export function createSettlement(store, options = {}) {
       armed = true;
       recovery.arm(store.nowMs());
       lastAttemptTick = tick();
+      // v3 W4.1: a version-unverified profile pauses its normal drain until the operator reconciles it.
+      if (clock.versionPaused()) { lastError = 'settlement_version_unverified'; return { status: 'paused', reason: lastError, ended: [] }; }
       const o = observer();
       const ended = [];
       let receipt;
@@ -278,80 +376,20 @@ export function createSettlement(store, options = {}) {
         receipt = store.transaction(() => {
           const m = meta();
           const step = m.opportunity_seq + 1;
+          // The cutoff is the authority clock's protected lower bound L: a row is ended only once its deadline is proved
+          // reached. Retry backoff is scheduled on the bridge's elapsed time (now), never on the authority clock.
+          const cutoff = Math.max(Math.floor(clock.advanceInTransaction().L), m.cutoff_ms);
           const now = store.nowMs();
-          const cutoff = Math.max(now - cfg.clockUncertaintyMs, m.cutoff_ms);
           const due = db.prepare(`SELECT * FROM settlement_envelopes WHERE ${READY} ORDER BY due_ms,seq LIMIT ?`)
             .all(LOCAL_TENANT, cutoff, now, cfg.budget);
-          const retry = db.prepare('SELECT attempts FROM settlement_retries WHERE seq=?');
-          const clearRetry = db.prepare('DELETE FROM settlement_retries WHERE seq=?');
           const removed = [];
-          for (const e of due) {
-            if (e.version !== ENVELOPE_VERSION || integrityOf(e) !== e.integrity) throw unverified(`envelope ${e.seq} failed its integrity check`);
-            db.exec('SAVEPOINT settlement_row');
-            let fault = null;
-            const settle = outcome => {
-              if (!SETTLEMENT_OUTCOMES.includes(outcome)) throw new Error(`disposition refused: outcome ${outcome}`);
-              db.prepare("UPDATE settlement_envelopes SET state='settled',outcome=?,settled_at=? WHERE seq=? AND state='open'").run(outcome, store.stamp(), e.seq);
-            };
-            try {
-              if (e.kind !== 'job') {
-                const handler = kindHandlers.get(e.kind);
-                if (!handler) throw Object.assign(new Error(`no settlement handler for kind ${e.kind}`), { repairClass: 'kind_unsupported' });
-                settle(handler(e)?.outcome);
-                db.exec('RELEASE settlement_row');
-                clearRetry.run(e.seq);
-                removed.push(`e${e.seq}`);
-                continue;
-              }
-              const a = db.prepare('SELECT request_id,status,payload,cancelled_reason FROM assignments WHERE request_id=?').get(e.request_id);
-              if (!a) throw new Error('job record missing');
-              JSON.parse(a.payload);
-              const custom = (a.status === 'queued' || a.status === 'claimed') ? jobDeadlineHooks.map(h => h(e, a)).find(Boolean) : null;
-              if (custom) {
-                settle(custom.outcome);
-                custom.end();
-                ended.push(e.request_id);
-              } else if (a.status === 'queued' || a.status === 'claimed') {
-                // Mark the typed end first; the cancel's own terminal trigger then finds nothing open to overwrite.
-                db.prepare("UPDATE settlement_envelopes SET state='settled',outcome=?,settled_at=? WHERE seq=? AND state='open'")
-                  .run(a.status === 'queued' ? 'capacity_timeout' : 'execution_unknown', store.stamp(), e.seq);
-                store.cancelInTransaction(e.request_id, 'settlement_deadline', 'system');
-                ended.push(e.request_id);
-              } else if (a.status === 'finished' || a.status === 'cancelled') {
-                // Already ended under another path: a reread, not a fault.
-                db.prepare("UPDATE settlement_envelopes SET state='settled',outcome=?,settled_at=? WHERE seq=? AND state='open'")
-                  .run(a.status === 'cancelled' ? (a.cancelled_reason === 'expired' ? 'expired' : 'cancelled') : 'finished', store.stamp(), e.seq);
-              } else throw new Error(`unknown job state ${a.status}`);
-              db.exec('RELEASE settlement_row');
-              clearRetry.run(e.seq);
-            } catch (error) {
-              db.exec('ROLLBACK TO settlement_row');
-              db.exec('RELEASE settlement_row');
-              if (storageFailure(error) || error?.settlementStorage) throw error;
-              const attempts = (retry.get(e.seq)?.attempts ?? 0) + 1;
-              if (transientFault(error) && attempts < cfg.retryLimit) {
-                // Still open and still charged; the next attempt comes after a doubling backoff.
-                db.prepare(`INSERT INTO settlement_retries(seq,attempts,next_ms,last_error) VALUES(?,?,?,?)
-                  ON CONFLICT(seq) DO UPDATE SET attempts=excluded.attempts,next_ms=excluded.next_ms,last_error=excluded.last_error`)
-                  .run(e.seq, attempts, now + cfg.intervalMs * 2 ** (attempts - 1), String(error?.message ?? error).slice(0, 200));
-                continue;
-              }
-              fault = error;
-              clearRetry.run(e.seq);
-            }
-            if (fault) {
-              const isolated = db.prepare("UPDATE settlement_envelopes SET state='isolated',outcome='settlement_fault',settled_at=? WHERE seq=? AND state='open'")
-                .run(store.stamp(), e.seq);
-              if (isolated.changes !== 1) throw unverified(`envelope ${e.seq} changed during its fault transition`);
-              db.prepare('INSERT INTO settlement_faults(seq,kind,obligation_id,request_id,incident_id,repair_class,at) VALUES(?,?,?,?,?,?,?)')
-                .run(e.seq, e.kind, e.obligation_id, e.request_id, `inc_${randomUUID()}`, fault.repairClass ??
-                  (/job record|JSON|unknown job state/.test(String(fault?.message)) ? 'job_record_unreadable' : 'disposition_refused'), store.stamp());
-            }
-            removed.push(`e${e.seq}`);
-          }
+          for (const e of due) if (settleOne(e, ended, now)) removed.push(`e${e.seq}`);
+          // v3 W4.1 version skew: a burst of future-kind/version faults pauses intake and drain for operator reconciliation.
+          clock.noteSkewInTransaction();
           const empty = !db.prepare(`SELECT 1 FROM settlement_envelopes WHERE ${READY} LIMIT 1`).get(LOCAL_TENANT, cutoff, now);
           db.prepare('UPDATE settlement_service SET opportunity_seq=?,cutoff_ms=?,removed=?,empty=?,at=? WHERE id=1')
             .run(step, cutoff, removed.length, empty ? 1 : 0, store.stamp());
+          clock.afterRoundInTransaction({ cutoff, empty });
           return { status: 'committed', tenant: LOCAL_TENANT, step, cutoff, now, removed, empty };
         });
       } catch (error) {
@@ -375,6 +413,36 @@ export function createSettlement(store, options = {}) {
       lastDrainTick = o.tick;
       return { status: 'verified', step: receipt.step, removed: receipt.removed.length, empty: receipt.empty, ended };
     },
+    // v3 W4.1 lazy settle: an authorized read closes the exact due original through the same normal or fault transition,
+    // granting nothing. 'unknown' when the clock cannot prove the deadline reached or the writer cannot commit.
+    settleDueOriginal(requestId) {
+      const e = row(requestId);
+      if (!e) return null;
+      if (e.state !== 'open') return { settlement: e.state, outcome: e.outcome };
+      if (clock.versionPaused()) return { settlement: 'unknown', reason: 'settlement_version_unverified' };
+      const v = clock.read();
+      if (!(v.L >= e.due_ms)) return v.U < e.due_ms ? { settlement: 'open' } : { settlement: 'unknown', reason: v.status === 'verified' ? 'deadline_unverified' : 'clock_unverified' };
+      const ended = [];
+      try {
+        store.transaction(() => {
+          const now = store.nowMs();
+          // A row waiting out a retry backoff is attempted again only by the drain.
+          const fresh = db.prepare(`SELECT * FROM settlement_envelopes WHERE seq=? AND ${READY}`).get(e.seq, LOCAL_TENANT, Number.MAX_SAFE_INTEGER, now);
+          if (fresh) settleOne(fresh, ended, now);
+        });
+      } catch (error) {
+        return { settlement: 'unknown', reason: 'writer_unverified' };
+      }
+      const after = row(requestId);
+      // Still open: a transient refusal is waiting for its next attempt, so the writer has not proved the end.
+      if (after.state === 'open') return { settlement: 'unknown', reason: 'writer_unverified' };
+      return { settlement: after.state, outcome: after.outcome, ended };
+    },
+    acknowledgeIncident: (id, by) => clock.acknowledge(id, by),
+    attestClock: by => clock.attest(by),
+    reconcileVersion: by => clock.reconcileVersion(by),
+    pendingIncidentNotices: () => clock.pendingNotices(),
+    markIncidentNotice: (id, stage, monitor) => clock.markNotice(id, stage, monitor),
     view(requestId) {
       const e = row(requestId);
       if (!e) return null;
@@ -385,7 +453,9 @@ export function createSettlement(store, options = {}) {
       const m = meta();
       const oldest = db.prepare("SELECT min(due_ms) due FROM settlement_envelopes WHERE tenant=? AND state='open'").get(LOCAL_TENANT).due;
       const g = gate();
+      // v3 W4.1: a cap cut never discards or moves an obligation; intake stays closed until occupancy is below the cap.
       return { capacity: cfg.capacity, open: own.n - (own.isolated ?? 0), isolated: own.isolated ?? 0,
+        intake: own.n >= cfg.capacity ? 'closed_until_capacity' : clock.versionPaused() ? 'settlement_version_unverified' : 'open', ...clock.status(),
         next_due_at: oldest == null ? null : new Date(oldest).toISOString(), opportunity: m.opportunity_seq,
         service: g.status === 'held' ? `held:${g.reason}` : g.status, ...(lastError ? { last_error: lastError } : {}),
         ...(recovery.status(store.nowMs()) ? { recovery: recovery.status(store.nowMs()) } : {}),
