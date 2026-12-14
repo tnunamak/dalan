@@ -65,7 +65,7 @@ dalan service install --worker assistant
 dalan connect start --worker assistant
 ```
 
-A hosted worker reaches Dalan over a public HTTPS address. The install asks which route to use and shows what each one offers. For a lasting connection, pick a route that stays up, such as your own HTTPS address or Tailscale Funnel; free tunnel routes can end with the session. See [service setup](docs/service-setup.md).
+A hosted worker reaches Dalan over a public HTTPS address. The install asks which route to use and shows what each one offers. For a lasting connection, pick a route that stays up, such as your own HTTPS address; free tunnel routes can end with the session. See [service setup](docs/service-setup.md).
 
 Add the private connector URL that Dalan prints to your agent's MCP settings and start its sign-in. Compare the code your agent's browser shows with the code here:
 
