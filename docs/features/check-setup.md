@@ -22,6 +22,7 @@ A check runs in a sandbox with no network. A Node.js or Go repository gets its d
 - **What a check sees.** Later checks see that `/cache` read-only, through a copy-on-write layer. A check can write there, but its writes disappear when it ends, and the stored copy never changes.
 - **The key.** The base-commit bytes of the files in `inputs`, the setup command, and the toolchain the sandbox uses. Change any of them and setup runs again.
 - **A job that edits an input.** If a job changes a file listed in `inputs`, its checks are refused with `dependencies_changed_by_job`. The prepared environment would not match the files under test.
+- **Disk.** Each prepared environment may hold at most 8 GiB. `dalan prepare-deps --prune [--keep N]` removes old ones, together with the npm and Go stores. It keeps the newest N for each repository and inputs, 4 by default.
 - **When setup fails.** The check reports `dependencies_install_failed` with the last 2 KiB of setup output, and nothing is stored.
 - **Size limit.** A prepared environment may hold up to 8 GiB.
 - **Where entries live.** Under `~/.dot-bridge/prepared-env` in the bridge's home.
