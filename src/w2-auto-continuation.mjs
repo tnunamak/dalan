@@ -1,4 +1,4 @@
-// v3 W2.3 and the Lead ruling of 12-14 on Amendment 5: the requester's own model answers a worker's question in its
+// v3 W2.3 and the 12-14 ruling on Amendment 5: the requester's own model answers a worker's question in its
 // own turn, through the inbox. The bridge may not start a requester turn by itself (a wake, a resume or any other
 // automatic continuation) until host receipt, installation/incarnation and quiet hours are live. Until then this is
 // the one refusal every automatic-continuation path calls. The W2 continuation owner turns it on when those land.

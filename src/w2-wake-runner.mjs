@@ -126,8 +126,9 @@ async function start(args,{stateDir}) {
   for(const k of ['effect-key','generation','body-digest','session','stop-generation','prompt','owner-exec']) if(args[k]===undefined) throw new Fail('usage',EXIT.usage);
   if(!['sudo','direct'].includes(args['owner-exec'])) throw new Fail('usage',EXIT.usage);
   const key=args['effect-key'], generation=Number(args.generation), digest=args['body-digest'], session=args.session;
-  const stopGeneration=Number(args['stop-generation']);
-  if(!Number.isSafeInteger(generation)||!Number.isSafeInteger(stopGeneration)) throw new Fail('usage',EXIT.usage);
+  const stopGeneration=args['stop-generation'];
+  if(!Number.isSafeInteger(generation)||!/^[0-9a-f]{64}$/.test(stopGeneration)||!/^eff_[0-9a-f]{16,64}$/.test(key)||
+    !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(session)) throw new Fail('usage',EXIT.usage);
   const state=readState(stateDir);
   if(!state) throw new Fail('not_paired',EXIT.internal);
   const common={installation_id:state.installation_id,incarnation:state.incarnation};

@@ -7,6 +7,8 @@ import {spawn,spawnSync} from 'node:child_process';
 import {test} from 'node:test';
 import {fileURLToPath} from 'node:url';
 
+const KEY1='eff_00000000000000a1',KEY2='eff_00000000000000a2',KEY9='eff_00000000000000a9',KEYR='eff_00000000000000ab';
+const SESS='123e4567-e89b-42d3-a456-426614174000',STOP='f'.repeat(64);
 const RUNNER=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../src/w2-wake-runner.mjs');
 const TMP=path.join(os.homedir(),'.tmp'); fs.mkdirSync(TMP,{recursive:true});
 
@@ -38,9 +40,9 @@ if(process.env.FAKE_DELIVER==='0'){process.exit(1);}console.log(JSON.stringify({
     const req=await io.recv(); f.pairReq=req; f.pairedKeyPem=req.receipt_public_key_pem;
     io.send({op:'paired',installation_id:'inst1',incarnation:3,kid:'kid1'}); });
   // bridge script for start: handshake, then accept answer, then receipt_result
-  f.start=(key='K1',{deliver=true,digest='D1',acceptReply=accept,stopAt=null,hold=null}={})=>{
+  f.start=(key=KEY1,{deliver=true,digest='D1',acceptReply=accept,stopAt=null,hold=null}={})=>{
     const session={msgs:[]}; f.sessions.push(session);
-    return drive(['start','--effect-key',key,'--generation','1','--body-digest',digest,'--session','S1','--stop-generation','4',
+    return drive(['start','--effect-key',key,'--generation','1','--body-digest',digest,'--session',SESS,'--stop-generation',STOP,
       '--prompt','go','--owner-exec','direct',...f.sd],async io=>{
       session.hello=await io.recv(); if(stopAt==='hello') return io.close();
       session.nonce='n-'+key; io.send({op:'challenge',nonce:session.nonce});
@@ -96,10 +98,10 @@ test('start handshake: auth signature verifies, accept ok, delivered, signed rec
   const f=await fixture(t); await f.pair();
   const r=await f.start(); const se=f.sessions[0];
   assert.equal(r.code,0); assert.equal(r.last.stage,'turn_started'); assert.equal(f.invoked(),1);
-  assert.deepEqual(se.hello,{op:'hello',installation_id:'inst1',incarnation:3,kid:'kid1',effect_key:'K1'});
+  assert.deepEqual(se.hello,{op:'hello',installation_id:'inst1',incarnation:3,kid:'kid1',effect_key:KEY1});
   const authText=`dalan-w2-auth\n${se.nonce}\ninst1\n3\nkid1`;
   assert.equal(verify(null,Buffer.from(authText),createPublicKey(f.pairedKeyPem),Buffer.from(se.auth.signature,'base64url')),true);
-  assert.deepEqual(se.next,{op:'accept',credential:'cred-1',effect_key:'K1',generation:1,body_digest:'D1',session_id:'S1',stop_generation:4});
+  assert.deepEqual(se.next,{op:'accept',credential:'cred-1',effect_key:KEY1,generation:1,body_digest:'D1',session_id:SESS,stop_generation:STOP});
   assert.equal(se.receipt.op,'receipt'); assert.equal(verifies(f.pairedKeyPem,se.receipt),true);
   const payload=decode(se.receipt); assert.equal(payload.stage,'turn_started'); assert.equal(payload.receipt_id,r.last.receipt_id);
   assert.equal(payload.v,1); assert.deepEqual(Object.keys(payload),Object.keys(payload).slice().sort());
@@ -124,23 +126,23 @@ test('a refused accept exits 3, never invokes, and sends a signed preaccept_reje
 
 test('a refused credential exits 3 before any accept',async t=>{
   const f=await fixture(t); await f.pair();
-  const r=await f.start('KR',{stopAt:'refuse'});
+  const r=await f.start(KEYR,{stopAt:'refuse'});
   assert.equal(r.code,3); assert.equal(r.seen.some(o=>o.op==='accept'),false); assert.equal(f.invoked(),0);
 });
 
 test('stdin closing before the accept answer exits 2 as not_observed, writes no record, never invokes',async t=>{
   const f=await fixture(t); await f.pair();
-  const r=await f.start('K9',{stopAt:'accept'});
+  const r=await f.start(KEY9,{stopAt:'accept'});
   assert.equal(r.code,2); assert.equal(r.last.stage,'not_observed'); assert.equal(f.invoked(),0);
   assert.equal(fs.existsSync(path.join(f.stateDir,'effects')),false);
 });
 
 test('a failed owner run is uncertain, exit 2, never retried',async t=>{
   const f=await fixture(t); await f.pair();
-  const r=await f.start('K2',{deliver:false});
+  const r=await f.start(KEY2,{deliver:false});
   assert.equal(r.code,2); assert.equal(r.last.stage,'uncertain'); assert.equal(f.invoked(),1);
   assert.equal(decode(f.sessions[0].receipt).stage,'uncertain');
-  const again=await f.start('K2'); assert.equal(again.code,2); assert.equal(f.invoked(),1);
+  const again=await f.start(KEY2); assert.equal(again.code,2); assert.equal(f.invoked(),1);
   assert.equal(again.seen.some(o=>o.op==='accept'),false);
 });
 
@@ -154,8 +156,8 @@ test('query is read-only and answers not_observed or the signed stage',async t=>
   const before=JSON.stringify(listing(f.stateDir));
   const q=(key,digest,id)=>plain(['query','--effect-key',key,'--generation','1','--body-digest',digest,'--query-id',id,...f.sd]);
   const unknown=await q('NOPE','D1','q1'); assert.equal(decode(unknown.last).stage,'not_observed');
-  const mismatch=await q('K1','OTHER','q2'); assert.equal(decode(mismatch.last).stage,'not_observed');
-  const known=await q('K1','D1','q3'); const p=decode(known.last);
+  const mismatch=await q(KEY1,'OTHER','q2'); assert.equal(decode(mismatch.last).stage,'not_observed');
+  const known=await q(KEY1,'D1','q3'); const p=decode(known.last);
   assert.equal(p.stage,'turn_started'); assert.equal(p.query_id,'q3'); assert.ok(p.receipt_id);
   assert.equal(verifies(f.pairedKeyPem,known.last),true);
   assert.equal(JSON.stringify(listing(f.stateDir)),before);
@@ -166,4 +168,14 @@ test('a 0644 state file is refused before any handshake',async t=>{
   fs.chmodSync(path.join(f.stateDir,'installation.json'),0o644);
   const r=await f.start();
   assert.equal(r.code,70); assert.equal(r.last.error,'installation_state_mode_unsafe'); assert.equal(r.seen.some(o=>o.op==='hello'),false);
+});
+
+test('start refuses malformed effect key, session or stop generation before any handshake',async t=>{
+  const f=await fixture(t); await f.pair();
+  const base={'effect-key':KEY1,generation:'1','body-digest':'D1',session:SESS,'stop-generation':STOP,prompt:'go','owner-exec':'direct'};
+  for(const bad of [{'stop-generation':'4'},{'effect-key':'K1'},{session:'not-a-uuid'}]) {
+    const a=Object.entries({...base,...bad}).flatMap(([k,v])=>[`--${k}`,v]);
+    const r=await plain(['start',...a,...f.sd]);
+    assert.equal(r.code,64); assert.equal(r.seen.some(o=>o.op==='hello'),false);
+  }
 });
