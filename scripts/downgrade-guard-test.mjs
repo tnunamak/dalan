@@ -52,7 +52,7 @@ try {
   assert.equal(server.signal, null, 'refusal must complete without a timeout or signal');
   assert.equal(server.status, 1, 'server must refuse startup for a future schema');
   assert.match(output, /schema version 84.*supported version 83/);
-  assert.match(output, /matching or newer dot-bridge code|consistent compatible backup/);
+  assert.match(output, /install the Dalan version that upgraded this database, or a newer one|dalan restore --list/);
   assert.doesNotMatch(output, /MCP listening|admin socket/);
   assert.deepEqual(snapshot(path.join(home, '.local/share/dot-bridge/bridge.db')), before, 'startup must not alter schema, claims, lifecycle history, or version');
   assert.throws(() => new Store(file), /schema version 84.*supported version 83/);

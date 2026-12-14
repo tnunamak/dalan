@@ -260,6 +260,8 @@ test('a one-dash request ID reaches each command as data, not an option', async 
     assert.deepEqual(seen,[
       ['GET',`/get?id=${id}&peek=1`,null,'fixture-owner'],
       ['GET',`/wait?id=${id}&timeout=2`,null,'fixture-owner'],
+      // A finished wait reads the job once more for its verification evidence.
+      ['GET',`/get?id=${id}&peek=1`,null,'fixture-owner'],
       ['POST','/note',{id,text:'fixture note'},'fixture-owner'],
       ['POST','/abandon',{id,reason:'fixture reason'},'fixture-operator'],
       ['POST','/decide',{id,decision:'accepted',note:'fixture decision'},'fixture-owner'],

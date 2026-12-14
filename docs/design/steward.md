@@ -59,11 +59,11 @@ The exact submit payload is stored with the intent row and resent byte for byte 
 
 ### Decide
 
-A merged pull request whose patch job is `done` or that has applied fix jobs records `applied` once per job (`decide:<jobId>`) when `decide_merged` is true. A pull request closed without a merge records `not_useful` with the note `pull request #N closed without merge`, once per job (`decide-not_useful:<jobId>`), for the patch and every applied fix. The two words have separate keys. Decisions are append-only, so a pull request that is reopened and merged later still gets `applied`.
+A merged pull request whose patch job is `done` or that has applied fix jobs records `applied` once per job (`decide:<jobId>`) when `decide_merged` is true. A pull request closed without a merge records `not_useful` with a note that gives the pull request number and says it closed without merge, once per job (`decide-not_useful:<jobId>`), for the patch and every applied fix. The two words have separate keys. Decisions are append-only, so a pull request that is reopened and merged later still gets `applied`.
 
 ### Adopt
 
-`dalan steward adopt OWNER/REPO#N` records the pull request's current head in `pushed` and deletes the `human_owned` row, after checking the repository has `repair`, the branch is `dalan/<id>`, the pull request is open and this home holds the receipt for `<id>`. It takes the pass lock. It is the only way to clear `human_owned`.
+`dalan steward adopt` with the pull request as `OWNER/REPO` plus its number records the pull request's current head in `pushed` and deletes the `human_owned` row, after checking the repository has `repair`, the branch is `dalan/<id>`, the pull request is open and this home holds the receipt for `<id>`. It takes the pass lock. It is the only way to clear `human_owned`.
 
 ## Record and idempotency
 
