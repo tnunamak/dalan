@@ -704,3 +704,45 @@ test('OwnerWithdrawalFencesOneBatchSlotWithoutBlockingUnrelatedWork',async t=>{
     assert.equal(store.get(ids[1]).status,'queued');
   });
 });
+
+test('BatchPreparationSkipsLocallyClosedOriginalSlotsWithoutReplacingThem',async t=>{
+  for(const reason of ['exact queue deadline','recorded pin mismatch']) await t.test(reason,async t=>{
+    const ids=['closed_slot_first','closed_slot_original','closed_slot_peer','closed_slot_tail'];
+    const {store,grant,at}=freshPrepFixture(t,ids);
+    const [first,original,peer,tail]=ids;
+    if(reason==='exact queue deadline') {
+      store.db.prepare("UPDATE assignments SET valid_until=?,valid_until_source='sender' WHERE request_id=?")
+        .run(new Date(start+1_000).toISOString(),original);
+    }
+    assert.deepEqual(store.ordinaryBatchReady(worker,3).map(row=>row.request_id),ids.slice(0,3));
+    const prepared=[],batch={...options,next:3,available:3,acquisitionId:'locally-closed-original-slot'};
+    const acquired=await store.claimBatch(batch,async(id,key,mode,cap)=>{
+      prepared.push(id);
+      if(id===first) {
+        const accepted=grant(id,key,mode,cap);
+        await Promise.resolve();
+        if(reason==='exact queue deadline') at(1_000);
+        else {
+          // A persisted mismatch can still be queued pending independent reconciliation.
+          store.db.prepare('INSERT INTO pr_claim_blocks(request_id,pinned,observed,checked_at) VALUES(?,?,?,?)')
+            .run(original,'1'.repeat(40),'2'.repeat(40),new Date(start).toISOString());
+        }
+        assert.equal(store.get(original).status,'queued');
+        return accepted;
+      }
+      // No external preparation is invoked by the test; leave the changed slot ungranted.
+      if(id===original)throw new Error('known local preparation refusal');
+      return grant(id,key,mode,cap);
+    });
+    assert.deepEqual(prepared,[first,peer],'do not open preparation for a locally closed original slot or scan a replacement');
+    assert.deepEqual(acquired.claims.map(row=>row.request_id),[first,peer]);
+    assert.deepEqual(acquired.acquisition_receipt.slots[1],noGrant(1,'claim_refused',original));
+    for(const id of [original,tail]) assert.equal(store.get(id).status,'queued');
+    const replayed=await store.claimBatch(batch,(id,key,mode,cap)=>{
+      assert.equal(mode,'retry','an exact replay cannot run fresh preparation');
+      return grant(id,key,mode,cap);
+    });
+    assert.deepEqual(replayed.acquisition_receipt,acquired.acquisition_receipt);
+    assert.deepEqual(replayed.claims.map(row=>row.claim_id),acquired.claims.map(row=>row.claim_id));
+  });
+});

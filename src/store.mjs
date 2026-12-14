@@ -4087,7 +4087,8 @@ export class Store {
               this.workerRunCapEnded(runCap)?'run_cap_ended':
               !this.matchesBatchQueueEntry(livePlan,slot,id)?'queue_entry_changed':
               this.ordinaryUnstartedClaimRoom(subject,worker,id)===0?'unstarted_claim_limit':
-              this.workerClaimSlotRefusal(worker,id)?'capacity_unavailable':null;
+              this.workerClaimSlotRefusal(worker,id)?'capacity_unavailable':
+              !this.ordinaryBatchOriginalReady(id)?'claim_refused':null;
             if(preparationRefusal) {
               refused.set(slot,preparationRefusal);
               continue;
@@ -4152,6 +4153,13 @@ export class Store {
     return {claims,retry,...(settled.settlement?{acquisition_receipt:{
       acquisition_id:acquisitionId,slots:settled.settlement.slots
     }}:{})};
+  }
+
+  // Like discovery, this is a read of known local blockers, not a fresh
+  // queue scan or a preflight. Neither admission nor expiry settlement runs here.
+  ordinaryBatchOriginalReady(id) {
+    return !!this.db.prepare(`SELECT 1 FROM assignments WHERE request_id=? AND ${live(this.nowMs())}
+      AND ${noPrClaimBlock('assignments')}`).get(id);
   }
 
   batchPlan(key) {
