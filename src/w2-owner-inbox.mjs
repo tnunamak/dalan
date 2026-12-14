@@ -27,7 +27,8 @@ function validRecovery(w) {
   if(w?.state==='not_requested')return exact(w,['state']);
   if(!validHorizon(w?.horizon))return false;
   if(w.state==='pending')return exact(w,['state','horizon']);
-  if(w.state==='gap')return exact(w,['state','reason','horizon'])&&w.reason==='terminal_journal_missing';
+  if(w.state==='gap')return exact(w,['state','reason','horizon'])&&
+    ['terminal_journal_missing','terminal_journal_conflict'].includes(w.reason);
   return w.state==='terminal'&&exact(w,['state','horizon','event_sequence','outcome','receipt_id','occurred_at','artifact'])&&
     w.event_sequence===1&&shortId(w.outcome)&&(w.receipt_id===null||shortId(w.receipt_id))&&
     iso(w.occurred_at)&&validArtifact(w.artifact);
@@ -113,7 +114,9 @@ export function formatW2Admission({w2_admission:row}) {
 export function formatW2Inbox({w2_return:row}) {
   if(row.state==='not_requested')return 'W2 inbox: this request has no durable return promise.';
   if(row.state==='pending')return 'W2 inbox: no terminal result has been recorded yet.';
-  if(row.state==='gap')return 'W2 inbox: the original request ended, but its durable return receipt is missing.';
+  if(row.state==='gap')return row.reason==='terminal_journal_conflict'
+    ?'W2 inbox: the original request status and its durable return receipt disagree. No report was fetched.'
+    :'W2 inbox: the original request ended, but its durable return receipt is missing.';
   const a=row.artifact;
   const details={
     ready:()=>`verified report bytes available until ${a.expires_at}`,

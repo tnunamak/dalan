@@ -31,10 +31,66 @@ function setup(t) {
     .run(artifact.artifact_id,job,artifact.kind,'/synthetic/owner-report',artifact.size,artifact.sha256,new Date(now+14*DAY_MS).toISOString());
   const reader=()=>Buffer.from(body);
   const bind=(h=frozen)=>journal.bindW2Return(db,job,h);
-  const record=(values={})=>journal.recordW2Terminal(db,{requestId:job,receiptId:receipt,outcome:'completed',archive:artifact,at:now,reader,...values});
+  const record=(values={})=>{
+    const observation={requestId:job,receiptId:receipt,outcome:'completed',archive:artifact,at:now,reader,...values};
+    journal.recordW2Terminal(db,observation);
+    // Model the ordinary Store finish/cancel status write in the same transaction.
+    db.prepare('UPDATE assignments SET status=? WHERE request_id=?')
+      .run(observation.outcome==='cancelled'?'cancelled':'finished',job);
+  };
   const project=(at=now,read=reader)=>journal.readW2Return(db,job,{at,reader:read});
   return {db,tx,insertJob,insertArtifact,bind,record,project};
 }
+
+test('W2 return does not promote a terminal journal from a contradictory original snapshot',async t=>{
+  const {serveW2InboxProjection,readW2InboxViaOwner,formatW2Inbox}=await import('../src/w2-owner-inbox.mjs');
+  const {ownerOperation}=await import('../src/owner-http-problems.mjs');
+  const f=setup(t),owner='fictional-read-authority';
+  const ref={receiptId:receipt,artifactId:artifact.artifact_id,size:artifact.size,sha256:artifact.sha256};
+  let opens=0;
+  const reader=()=>{opens++;return Buffer.from(body);};
+  const readArchive=()=>journal.readW2Archive(f.db,job,ref,{at:now,reader});
+  const status=name=>f.db.prepare('UPDATE assignments SET status=? WHERE request_id=?').run(name,job);
+  f.tx(()=>{f.insertJob();f.bind();f.insertArtifact();f.record();});
+  const expected={state:'gap',reason:'terminal_journal_conflict',horizon:frozen};
+  for(const contradiction of ['queued','claimed','cancelled']) {
+    status(contradiction);
+    assert.deepEqual(f.project(now,reader),expected,'an unmatched durable original state is not a terminal result');
+    assert.equal(readArchive(),null,'a conflicted archive is denied even with the exact stale reference');
+  }
+  assert.equal(opens,0,'a contradiction is detected before opening any report bytes');
+
+  const readback=await readW2InboxViaOwner((route,method,_body,headers)=>{
+    const url=new URL(route,'http://fixture.invalid');
+    const store={readW2Inbox(id,authority) {
+      assert.deepEqual([id,authority],[job,owner]);return f.project(now,reader);
+    }};
+    let value;
+    assert.equal(serveW2InboxProjection({store,requestId:job,operation:ownerOperation(url.pathname,method),
+      parameters:url.searchParams,owner:headers['x-owner-capability'],
+      res:{setHeader:(name,val)=>assert.deepEqual([name,val],['Cache-Control','no-store'])},
+      json:(_,code,reply)=>{assert.equal(code,200);value=reply;}}),true);
+    return value;
+  },job,owner);
+  assert.deepEqual(readback.w2_return,expected);
+  assert.match(formatW2Inbox(readback),/disagree/iu);
+  assert.equal(opens,0);
+  status('finished');
+  assert.equal(f.project(now,reader).artifact.state,'ready');
+  assert.deepEqual(readArchive(),body);
+  assert.equal(opens,2,'the same original bytes can be read under the matching durable state');
+  assert.equal(f.db.prepare('SELECT count(*) n FROM w2_return_terminal').get().n,1,'reading does not modify or recreate the original journal');
+});
+
+test('W2 distinguishes a real cancellation from a cancellation row under a finished job',t=>{
+  const f=setup(t);
+  f.tx(()=>{f.insertJob();f.bind();f.record({receiptId:null,outcome:'cancelled',archive:null});});
+  const read=()=>f.project(now,()=>assert.fail('cancellation/conflict must not read bytes'));
+  assert.equal(read().outcome,'cancelled');
+  f.db.prepare("UPDATE assignments SET status='finished' WHERE request_id=?").run(job);
+  assert.deepEqual(read(),{state:'gap',reason:'terminal_journal_conflict',horizon:frozen});
+  assert.equal(f.db.prepare('SELECT outcome FROM w2_return_terminal WHERE request_id=?').get(job).outcome,'cancelled');
+});
 
 test('W2 recovery never serves bytes if the recorded deadline disagrees with the accepted horizon',t=>{
   const f=setup(t);

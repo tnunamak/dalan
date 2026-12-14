@@ -107,6 +107,11 @@ export function readW2Return(db,id,{at,reader}={}) {
       return {state:'gap',reason:'terminal_journal_missing',horizon};
     return {state:'pending',horizon};
   }
+  // Treat disagreed restore/migration evidence as neither completed nor
+  // pending. The normal terminal writer records both in one transaction.
+  const originalTerminalStatus=row.outcome==='cancelled'?'cancelled':'finished';
+  if(row.assignment_status!==originalTerminalStatus)
+    return {state:'gap',reason:'terminal_journal_conflict',horizon};
   const cutoff=row.outcome==='completed'?witnessedCutoff(row):null;
   const usableClock=epochMs(at)&&at>=row.occurred_ms;
   const expired=cutoff!==null&&usableClock&&at>=cutoff;
@@ -127,6 +132,7 @@ export function readW2Archive(db,id,reference,{at,reader,now=()=>at}={}) {
     typeof sha256!=='string'||!/^[0-9a-f]{64}$/.test(sha256))return null;
   const terminal=db.prepare(`SELECT b.seconds,b.minimum_seconds,t.occurred_ms,t.expires_ms
     FROM w2_return_terminal t JOIN w2_return_binding b ON b.request_id=t.request_id
+    JOIN assignments a ON a.request_id=t.request_id AND a.status='finished'
     WHERE t.request_id=? AND t.receipt_id=? AND t.outcome='completed' AND t.artifact_id=? AND
       t.artifact_size=? AND t.artifact_sha256=?`).get(id,receiptId,artifactId,size,sha256);
   const cutoff=witnessedCutoff(terminal);
