@@ -236,6 +236,21 @@ test('a candidate that cannot open the copy fails the rehearsal and the copy is 
   await assert.rejects(rehearseMigration({ home, candidate: mk(t) }), /no database migration entry/);
 });
 
+test('the rehearsal child runs with its home inside the rehearsal folder, never the owner home', async t => {
+  const home = mk(t), probe = mk(t);
+  seedDatabase(home);
+  fs.mkdirSync(path.join(probe, 'src'));
+  fs.writeFileSync(path.join(probe, 'src/store.mjs'), "import os from 'node:os';\nexport class Store { constructor() { throw new Error('CHILD_HOME=' + os.homedir() + ' HOME=' + process.env.HOME + ' XDG=' + process.env.XDG_CONFIG_HOME); } }\n");
+  await assert.rejects(rehearseMigration({ home, candidate: probe }), error => {
+    const m = /CHILD_HOME=(\S+) HOME=(\S+) XDG=(\S+)/.exec(error.message);
+    assert.ok(m, error.message);
+    const prefix = path.join(home, 'update-backup', 'rehearsal-');
+    for (const value of [m[1], m[2], m[3]]) assert.ok(value.startsWith(prefix), `${value} is inside the rehearsal folder`);
+    assert.notEqual(m[1], os.homedir());
+    return true;
+  });
+});
+
 test('a live database that needs an upgrade but has lost its storage key fails the rehearsal with owner_key_required, before any switch', async t => {
   const home = mk(t);
   seedDatabase(home);
