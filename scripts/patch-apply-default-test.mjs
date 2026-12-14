@@ -82,8 +82,9 @@ test('materialize rejects invalid or oversized sealed lengths before fixture I/O
   const from = source.indexOf('export async function materialize('), end = source.indexOf('  const temp=fs.realpathSync', from);
   assert.ok(from >= 0 && end > from);
   const preflight = new Function('readMaterializeGrant', 'materializeDecision', 'publicationBudget',
-    'MAX_MATERIALIZE_PATCH_BYTES', source.slice(from, end).replace('export ', '') + 'return budget; } return materialize;')(
-    () => null, () => ({push: false}), () => 'before fixture I/O', 64 * 1024 * 1024,
+    'MAX_MATERIALIZE_PATCH_BYTES', 'draftRouteQualified', 'publicationRouteQualified',
+    source.slice(from, end).replace('export ', '') + 'return budget; } return materialize;')(
+    () => null, () => ({push: false}), () => 'before fixture I/O', 64 * 1024 * 1024, () => true, () => ({qualified: true, fenced: true}),
   );
   const row = size => ({request_id: 'fixture', status: 'finished',
     report: {workspace_evidence: {patch_artifact: {artifact_id: 'fixture', size, sha256: 'a'.repeat(64)}}},
@@ -146,7 +147,7 @@ function materializeFenceProbe(changes = [], initial = {}, gates = null) {
   const materialize = new Function(
     'readMaterializeGrant', 'materializeDecision', 'publicationBudget', 'MAX_MATERIALIZE_PATCH_BYTES',
     'fs', 'os', 'path', 'createHash', 'listPatchFiles', 'writableScope', 'materializePatch', 'publicationError',
-    'publicationVerificationLine', 'recordPublication', 'PUBLICATION_LOG',
+    'publicationVerificationLine', 'recordPublication', 'PUBLICATION_LOG', 'draftRouteQualified', 'publicationRouteQualified',
     source.slice(start, end).replace('export ', '') + '\nreturn materialize;',
   )(
     () => gates ? gates.policy : ({}),
@@ -167,7 +168,7 @@ function materializeFenceProbe(changes = [], initial = {}, gates = null) {
       return { pr_url: 'fixture-result-no-provider' };
     },
     (publicationCode, message) => Object.assign(new Error(message), { publicationCode }),
-    publicationVerificationLine, () => {}, 'materialize-audit.jsonl',
+    publicationVerificationLine, () => {}, 'materialize-audit.jsonl', () => true, () => ({qualified: true, fenced: true}),
   );
   let checks = 0;
   const run = ({dryRun, approve, standingOnly} = {}) => materialize({

@@ -14,6 +14,7 @@ import { writableScope } from './workspace.mjs';
 import { selectUploadedPatch } from './uploaded-apply-patch.mjs';
 import { PUBLICATION_LOG, nextGeneration, recordPublication } from './forge-verification.mjs';
 import { encodePublicationRef } from './publication-ref.mjs';
+import { publicationRouteQualified } from '../qualification/publication-routes.mjs';
 
 // What Dalan itself established at publication, by its closed reason codes only. The forge's CI on this draft is a separate check.
 export function publicationVerificationLine(verification) {
@@ -36,7 +37,8 @@ export const movedBaseLine = moved => 'Base advanced since verification: this is
 // service and no publisher takeover, so a github.com repository qualifies here; the publish itself then refuses a draft when gh holds
 // more than one github.com login (ghLoginCount below). Any other route stays unqualified, and draft: true publishes the branch only.
 export const DRAFT_ROUTE = 'github_one_owner_one_login';
-export const draftRouteQualified = repo => typeof repo === 'string' && materializeRepo.test(repo);
+// The route record (qualification/publication-routes/github-create-once.json) decides: a draft needs a fenced route.
+export const draftRouteQualified = (repo, {recordFile} = {}) => typeof repo === 'string' && materializeRepo.test(repo) && publicationRouteQualified(repo, {recordFile}).fenced === true;
 // The number of github.com accounts `gh auth status` lists. Older gh prints no account lines for its one login: that counts as one.
 export const ghLoginCount = text => Math.max(1, (String(text ?? '').match(/Logged in to github\.com (?:account|as) /g) ?? []).length);
 
@@ -114,6 +116,7 @@ const reasonHelp = {
   check_receipt_absent: ['no passed owner host check is recorded for this result, so nothing was pushed', id => 'turn on owner checks for the repository with dalan checks enable OWNER/REPO, then submit the work again; or apply it yourself with dalan apply ' + id + ' --dir DIR'],
   check_failed: ['the owner host checks of this result failed, so nothing was pushed', id => 'read the failure with dalan get ' + id + ', then apply and fix it yourself with dalan apply ' + id + ' --dir DIR'],
   draft_route_unfenced: ['no publication route is qualified for draft pull requests yet, so a request that needs a draft is refused before any write', id => 'publish the branch only with dalan materialize ' + id + ' --dir DIR --branch-only'],
+  route_unqualified: ['the GitHub publication route has no qualification record that allows it, so nothing was pushed', id => 'apply the patch yourself with dalan apply ' + id + ' --dir DIR, or ask the owner to record the route in qualification/publication-routes/github-create-once.json'],
   base_moved_archive_only: ['the branch moved after the worker made this change and this repository\'s base_advance is archive_only, which never opens a draft', id => 'publish the branch only with dalan materialize ' + id + ' --dir DIR --branch-only, or set base_advance to allow_same_ref'],
 };
 // One line: the meaning and the fix for a closed reason code, or '' for a code with no entry.
@@ -178,7 +181,7 @@ function publicationBudget(timeoutMs) {
 
 // Shared owner-side publication path. Approval and formatting belong to the caller.
 export async function materialize({id, got, dir, grantFile, download, recheck,
-  dryRun=false, approve=false, standingOnly=false, fetchBase=false, quietFetch=false, prBase=null, baseAdvanceFor=null, requireDraft=false, branchOnly=false, timeoutMs=30000, routeQualified=undefined}) {
+  dryRun=false, approve=false, standingOnly=false, fetchBase=false, quietFetch=false, prBase=null, baseAdvanceFor=null, requireDraft=false, branchOnly=false, timeoutMs=30000, routeQualified=undefined, routeRecordFile=undefined}) {
   if(got?.request_id!==id) throw new Error('materialize result does not match the requested work');
   if(prBase!==null&&!validPrBase(prBase)) throw new Error('materialize: the pull request base must be one branch name such as main');
   const grant=readMaterializeGrant(grantFile);
@@ -234,9 +237,14 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
   const originalPin=pinResult(got);
   // A result built on a sealed local attachment never reaches the forge from here, with or without --approve (v2 §15.3 D3/D15).
   const attached=got.report?.workspace_evidence?.local_attachment?{publish_restriction:'attachment_standing_publication_forbidden'}:null;
-  const decision=materializeDecision(grant,repo,id,attached??got.publication_authority,routeQualified);
+  const draftRoute=routeQualified??(r=>draftRouteQualified(r,{recordFile:routeRecordFile}));
+  const decision=materializeDecision(grant,repo,id,attached??got.publication_authority,draftRoute);
   const result={request_id:id,repo,base_sha,files:[],decision,published:false,branch:decision.branch,reason:decision.reason};
   if(standingOnly && !decision.push) return result;
+  // The publication route must be qualified (v3:445, v3:503): an unqualified route writes nothing, not even a branch.
+  if((decision.push || decision.needs_approval) && !publicationRouteQualified(repo,{recordFile:routeRecordFile}).qualified) {
+    return {...result,decision:{...decision,push:false,draft_pr:false,needs_approval:false,reason:'route_unqualified'},reason:'route_unqualified'};
+  }
   // A request that needs a draft pull request and cannot get one stops here, before any write, unless the owner chose branch-only.
   if(requireDraft && !branchOnly && (decision.push || decision.needs_approval && approve) && !decision.draft_pr) {
     if(decision.draft_refused) throw grantError('draft_route_unfenced','this request needs a draft pull request, and no publication route is qualified for drafts yet (publish the branch only)');
@@ -304,7 +312,7 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
           if(currentlyWritable && result.files.some(file=>!currentlyWritable(file))) {
             throw publicationError('selection','materialize scope changed before publication; '+after);
           }
-          const currentDecision=materializeDecision(readMaterializeGrant(grantFile),repo,id,current.publication_authority,routeQualified);
+          const currentDecision=materializeDecision(readMaterializeGrant(grantFile),repo,id,current.publication_authority,draftRoute);
           if(!currentDecision.push && !(currentDecision.needs_approval && approve)) {
             throw publicationError('authority','materialize authority changed before publication ('+currentDecision.reason+(currentDecision.reason==='relationship_ended'?': '+adviceFor('relationship_ended').fix:'')+'); '+after);
           }

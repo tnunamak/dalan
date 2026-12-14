@@ -1,0 +1,17 @@
+{
+  "route_id": "github-create-once",
+  "forge": "github.com",
+  "object_format": "sha1",
+  "effects": ["branch_create_once", "draft_pr"],
+  "namespace": "refs/heads/dalan/v1/",
+  "state": "qualified_fenced",
+  "receipts": [
+    {
+      "receipt_id": "amendment-v3-476-one-owner",
+      "kind": "amendment",
+      "issuer": "Lead (via the Dalan audit thread)",
+      "date": "2026-12-14",
+      "evidence_ref": "v3:476 amendment: one owner service, one gh login"
+    }
+  ]
+}
