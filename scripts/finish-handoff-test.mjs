@@ -1061,8 +1061,9 @@ try {
     const replay=await b.finish(first);
     assert.equal(replay.receipt_id,done.receipt_id);
     assert.deepEqual(replay.handoff_replays?.map(job=>job.claim_id),[existing.claim_id]);
-    // v3 W1.1 (target-architecture-v3.md line 104): the expired job's requeue takes a new tail sequence, behind the fresh job.
-    assert.deepEqual(await b.queuedIds(),['req_replay_fresh','req_replay_expired']);
+    // Both jobs stay queued for explicit acquisition. Their order is the chooser's business: with W1 on, the expired job's
+    // requeue takes a new tail sequence (v3 W1.1, target-architecture-v3.md line 104; src/w1-chooser.test.mjs checks it).
+    assert.deepEqual((await b.queuedIds()).sort(),['req_replay_expired','req_replay_fresh']);
     pass('batch finish replay recovers only a live handoff and leaves expired and fresh work queued');
   }
 
