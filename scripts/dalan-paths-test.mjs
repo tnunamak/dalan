@@ -6,6 +6,9 @@ import path from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {defaultPath,rootWarnings} from '../src/paths.mjs';
 import {workspaceCheck} from '../src/projects.mjs';
+const incompleteAdvice={reason:'incomplete_alternate_root',
+ next_step:'Keep using the selected root. If you meant to migrate, verify a complete backup before moving anything.'};
+
 test('passed-over warnings name missing files only for populated incomplete config, data and state roots',()=>{
  const base=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-root-warnings-'));
  try {
@@ -17,7 +20,8 @@ test('passed-over warnings name missing files only for populated incomplete conf
    assert.equal(defaultPath(home,parent+'/dot-bridge'),legacy);assert.deepEqual(rootWarnings(home),[],'empty scaffolding is not passed over');
    fs.writeFileSync(path.join(current,'keep'),'private current contents');
    assert.equal(defaultPath(home,parent+'/dot-bridge'),legacy);
-   assert.deepEqual(rootWarnings(home),[{area,chosen:legacy,passed_over:current,missing:[missing]}]);
+   const warning={area,chosen:legacy,passed_over:current,missing:[missing],...incompleteAdvice};
+   assert.deepEqual(rootWarnings(home),[warning]);
    fs.mkdirSync(path.dirname(path.join(current,missing)),{recursive:true});fs.writeFileSync(path.join(current,missing),'replacement contents');
    assert.equal(defaultPath(home,parent+'/dot-bridge'),current);assert.deepEqual(rootWarnings(home),[],'a complete new root wins without warning');
   }
@@ -31,7 +35,7 @@ test('passed-over warnings report each area once and keep signal token rotation 
    const legacy=path.join(home,parent,'dot-bridge'),current=path.join(home,parent,'dalan');
    fs.mkdirSync(legacy,{recursive:true});fs.mkdirSync(current,{recursive:true});
    fs.writeFileSync(path.join(legacy,missing),'legacy');fs.writeFileSync(path.join(current,'keep'),'current');
-   expected.push({area,chosen:legacy,passed_over:current,missing:[missing]});
+   expected.push({area,chosen:legacy,passed_over:current,missing:[missing],...incompleteAdvice});
   }
   const legacy=expected[0].chosen,current=expected[0].passed_over;
   for(const name of ['signal-token.worker-a','signal-token.old'])fs.writeFileSync(path.join(legacy,name),'private token value');
@@ -51,13 +55,14 @@ test('paths exposes warning metadata in JSON and on plain stderr without changin
   for(const variant of ['empty','partial','complete']) {
    if(variant==='partial')fs.writeFileSync(path.join(current,'keep'),privateValue);
    if(variant==='complete')fs.writeFileSync(path.join(current,'limits.json'),privateValue);
-   const warnings=variant==='partial'?[{area:'config',chosen:legacy,passed_over:current,missing:['limits.json']}]:[],chosen=variant==='complete'?current:legacy;
+   const warnings=variant==='partial'?[{area:'config',chosen:legacy,passed_over:current,missing:['limits.json'],...incompleteAdvice}]:[],chosen=variant==='complete'?current:legacy;
    const json=cli(['--json']),plain=cli([]),selected=cli(['--config-root']);
    assert.equal(JSON.parse(json.stdout).config_dir,chosen);assert.deepEqual(JSON.parse(json.stdout).warnings,warnings);assert(!json.stderr.includes('root_passed_over'));
    assert.equal(JSON.parse(plain.stdout).config_dir,chosen);assert.equal(selected.stdout.trim(),chosen);
    for(const result of [plain,selected]) {
     const lines=result.stderr.split('\n').filter(line=>line.startsWith('dalan: WARNING root_passed_over '));assert.equal(lines.length,warnings.length);
-    if(warnings.length)for(const value of ['config',legacy,current,'limits.json'])assert(lines[0].includes(value));
+    if(warnings.length)assert.equal(lines[0],
+      `dalan: WARNING root_passed_over config: using ${JSON.stringify(legacy)}; passed over ${JSON.stringify(current)}; missing ["limits.json"]`);
    }
   }
  } finally {fs.rmSync(home,{recursive:true,force:true});}
@@ -213,6 +218,7 @@ test('signal tokens count as a family: rotation and stale copies neither block n
  } finally {fs.rmSync(base,{recursive:true,force:true});}
 });
 
+<<<<<<< HEAD
 test('backup input paths reflect the selected workers file and its actual companions without reading contents', () => {
  const root=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-backup-inputs-'));
  const cli=path.resolve('bin/dalan.mjs'), cwd=path.join(root,'working area'), home=path.join(root,'isolated-home');
@@ -281,4 +287,62 @@ test('backup input paths reflect the selected workers file and its actual compan
   assert.deepEqual(rejected.audit_checkpoint,row(null,'workers_file_directory','unresolved'));
   assert.equal(fs.existsSync(path.join(home,'.local/share')),false,'a diagnostic never opens or creates bridge storage');
  } finally {fs.rmSync(root,{recursive:true,force:true});}
+=======
+
+test('deliberate mixed roots and linked complete roots do not produce warnings',()=>{
+ const home=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-warn-mixed-'));
+ const oldConfig=path.join(home,'.config/dot-bridge'),modernData=path.join(home,'.local/share/dalan');
+ const modernConfig=path.join(home,'.config/dalan'),linked=path.join(home,'selected-config-fixture');
+ try {
+  for(const dir of [oldConfig,modernData,linked])fs.mkdirSync(dir,{recursive:true});
+  fs.writeFileSync(path.join(oldConfig,'limits.json'),'old fixture limit');
+  fs.writeFileSync(path.join(modernData,'bridge.db'),'new fixture data');
+  fs.writeFileSync(path.join(linked,'limits.json'),'linked fixture limit');
+  assert.equal(defaultPath(home,'.config/dot-bridge'),oldConfig);
+  assert.equal(defaultPath(home,'.local/share/dot-bridge'),modernData);
+  assert.deepEqual(rootWarnings(home),[],'a complete deliberate mix is not an incomplete root');
+  fs.symlinkSync(linked,modernConfig,'dir');
+  assert.equal(defaultPath(home,'.config/dot-bridge'),modernConfig,'the explicit link keeps its existing selection');
+  assert.deepEqual(rootWarnings(home),[]);
+  fs.unlinkSync(modernConfig);
+  fs.symlinkSync(path.join(home,'missing-target-fixture'),modernConfig,'dir');
+  assert.equal(defaultPath(home,'.config/dot-bridge'),oldConfig);
+  assert.deepEqual(rootWarnings(home),[{area:'config',chosen:oldConfig,passed_over:modernConfig,
+    missing:['limits.json'],...incompleteAdvice}],'no linked target path is included in the warning');
+ } finally {fs.rmSync(home,{recursive:true,force:true});}
+});
+
+test('an unexplained passed-over choice stays unknown and reads no contents or writes',()=>{
+ const home=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-warn-unknown-'));
+ const legacy=path.join(home,'.config/dot-bridge'),current=path.join(home,'.config/dalan');
+ const alternateComponent=path.join(current,'limits.json');
+ try {
+  for(const dir of [legacy,current])fs.mkdirSync(dir,{recursive:true});
+  fs.writeFileSync(path.join(legacy,'limits.json'),'old fixture setting');
+  fs.writeFileSync(path.join(current,'a-fixture-entry'),'selected alternate is populated');
+  fs.writeFileSync(alternateComponent,'rechecked fixture setting');
+  const forbidden=['readFileSync','writeFileSync','openSync','renameSync','copyFileSync','rmSync','readlinkSync'];
+  const originals=Object.fromEntries(forbidden.map(name=>[name,fs[name]]));
+  const lstat=fs.lstatSync,readdir=fs.readdirSync;
+  let observed=0;
+  try {
+   // Synthesize a changing metadata observation without any concurrent filesystem writes.
+   fs.readdirSync=(file,...args)=>{
+    const names=readdir(file,...args);
+    return file===current?[...names].sort():names;
+   };
+   fs.lstatSync=(file,...args)=>{
+    if(file===alternateComponent&&observed++===0)throw Object.assign(new Error('fixture not yet present'),{code:'ENOENT'});
+    return lstat(file,...args);
+   };
+   for(const name of forbidden)fs[name]=()=>assert.fail('diagnosis must not call '+name);
+   assert.deepEqual(rootWarnings(home),[{area:'config',chosen:legacy,passed_over:current,missing:[],
+     reason:'unknown',next_step:'Keep using the selected root. Run dalan paths --json again under the service HOME before changing files.'}]);
+   assert(observed>1,'the current component was separately observed while explaining the chosen root');
+  } finally {
+   fs.lstatSync=lstat;fs.readdirSync=readdir;
+   for(const name of forbidden)fs[name]=originals[name];
+  }
+ } finally {fs.rmSync(home,{recursive:true,force:true});}
+>>>>>>> origin/main
 });
