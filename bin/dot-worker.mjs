@@ -45,6 +45,7 @@ import { readJobVerification } from '../src/forge-verification.mjs';
 import {readW2InboxViaOwner,readW2ReportViaOwner,readW2AdmissionViaOwner,formatW2Inbox,formatW2Admission} from '../src/w2-owner-inbox.mjs';
 import {adminRequest} from '../src/admin-http-client.mjs';
 import {parseW2SubmitConsent,reconcileW2SubmitConsent,w2SubmitEnvelope,assertW2SubmitReceipt,assertW2OrdinarySubmission} from '../src/w2-submit-consent.mjs';
+import { parseDelivery, routeQualification } from '../src/destinations/index.mjs';
 import { cliCommand } from '../src/cli-name.mjs';
 import { applyPatch, listPatchFiles, materialize, publicationReasonHelp, readMaterializeGrant, patchMatchesWorktree, worktreeRoot, resolveUploadedApplyPatch } from '../src/patch-apply.mjs';
 import { terminalSafe, jsonTerminalSafe } from '../src/terminal-safe.mjs';
@@ -966,7 +967,7 @@ async function main() {
       const binding=producer===null?'missing':producer!==producerId()?'different':'saved';
       const recovery={producer,get:`${cli} get ${id}${activeW2?' --w2-inbox':''}`,...(producer?{inbox:`${cli} inbox --producer ${producer}`}:{}),
         binding,wake:args.includes('--wait')?'wait_returned':delivery==='none'?'not_registered_by_this_submit':'delivery_destination'};
-      if(json) result={...result,recovery};
+      if(json) result={...result,recovery,route_qualification:routeQualification(parseDelivery(delivery).mode)};
       // Human mode: one plain next step on stderr, so stdout stays the JSON document. --json carries the full recovery record.
       else if(activeW2)endNote=`W2 return: check the saved original request with ${recovery.get}`;
       else endNote=`${briefGiven&&!earlyId?`Request ID: ${id}\nSend your worker: ${workerPrompt(id)}\n`:''}Next: ${recovery.wake==='wait_returned'?`read the result with: ${recovery.get}`:recovery.wake==='delivery_destination'?`the result goes to ${delivery}; check it any time with: ${recovery.get}`:`send your worker the job, then run: ${cli} wait ${id} (check it any time with: ${recovery.get})`}${recovery.inbox?`. List your jobs with: ${recovery.inbox}`:''}`;

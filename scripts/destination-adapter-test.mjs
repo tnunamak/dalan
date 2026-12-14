@@ -17,7 +17,7 @@ import { r4ThreadStates, r4Inspect } from './fixtures/t3-r4-thread-states.mjs';
 {
   const seen=[];
   let loads=0;
-  registerDestination('peer',{version:'2',parse(address) {
+  registerDestination('peer',{version:'2',qualification:'compatibility',readback:'transport',parse(address) {
     if(address!=='abc') throw Error('invalid peer address');
     return {mode:'peer',address};
   },load:()=>{ loads++; return {name:'peer',send:async item=>{ seen.push(item.id); return {state:'delivered'}; }}; }});
@@ -44,13 +44,13 @@ import { r4ThreadStates, r4Inspect } from './fixtures/t3-r4-thread-states.mjs';
   assert.deepEqual(parseDelivery('none'),{mode:'none',threadId:null});
   assert.throws(()=>parseDelivery('foo:x'),/none.*t3.*peer/);
   assert.throws(()=>parseDelivery('peer:bad'),/invalid delivery/);
-  assert.throws(()=>registerDestination('peer',{parse:()=>{},load:()=>{}}),/already registered/);
+  assert.throws(()=>registerDestination('peer',{qualification:'compatibility',readback:'none',parse:()=>{},load:()=>{}}),/already registered/);
 }
 
 {
   let loads=0, parses=0;
   const load=()=>{loads++;return {name:'fixture'};};
-  registerDestination('fixture-parser',{parse(address) {
+  registerDestination('fixture-parser',{qualification:'compatibility',readback:'none',parse(address) {
     parses++;
     if(address==='throws') throw Error('synthetic parser refusal');
     if(address==='none') return null;
@@ -70,7 +70,7 @@ import { r4ThreadStates, r4Inspect } from './fixtures/t3-r4-thread-states.mjs';
   await assert.rejects(routes.for(wrongType),{code:'INVALID_DELIVERY_MODE'});
   assert.equal(parses,before,'non-string addresses must not reach a permissive parser');
   assert.equal(loads,0,'refused records must not instantiate the adapter');
-  registerDestination('fixture-bare',{bare:true,
+  registerDestination('fixture-bare',{bare:true,qualification:'compatibility',readback:'none',
     parse:address=>address===undefined?{mode:'fixture-bare'}:null,load});
   assert.equal(destinationName('fixture-bare'),'fixture-bare');
   assert.equal(destinationName({mode:'fixture-bare'}),'fixture-bare');

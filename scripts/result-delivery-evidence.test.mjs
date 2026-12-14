@@ -115,7 +115,7 @@ test('pull-only terminal returns use exact saved routes and report identities wi
   let parses=0,loads=0;
   const adapter='fixture-pull-accounting';
   registerDestination(adapter,{
-    routeLabel:'inbox',
+    routeLabel:'inbox',qualification:'compatibility',readback:'none',
     parse(){parses++;throw new Error('metrics must not parse a destination');},
     load(){loads++;throw new Error('metrics must not load a delivery adapter');},
   });

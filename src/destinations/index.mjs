@@ -18,17 +18,32 @@ const split=value=>{
   return colon<0?[value,undefined]:[value.slice(0,colon),value.slice(colon+1)];
 };
 
-export function registerDestination(name,{parse,load,version='1',...builtIn}={}) {
+// Every route declares how far it is proven (v3 W2: keep compatibility routes visibly distinct from new qualifications)
+// and what it can read back. Only a route with turn readback may prove a turn; every other route is notification only.
+export const ROUTE_QUALIFICATIONS=Object.freeze(['qualified','compatibility']);
+export const ROUTE_READBACKS=Object.freeze(['none','transport','turn']);
+
+export function registerDestination(name,{parse,load,version='1',qualification,readback,...builtIn}={}) {
   if(typeof name!=='string'||!/^[a-z][a-z0-9-]*$/.test(name)||typeof parse!=='function'||typeof load!=='function'||typeof version!=='string'||!/^\S{1,64}$/.test(version))
     throw new TypeError('invalid destination registration');
+  if(!ROUTE_QUALIFICATIONS.includes(qualification)||!ROUTE_READBACKS.includes(readback))
+    throw new TypeError(`destination ${name} must declare qualification (${ROUTE_QUALIFICATIONS.join('|')}) and readback (${ROUTE_READBACKS.join('|')})`);
   if(destinations.has(name)) throw new Error(`destination already registered: ${name}`);
-  destinations.set(name,{parse,load,version,...builtIn});
+  destinations.set(name,{parse,load,version,qualification,readback,...builtIn});
 }
+
+const routeSummary={none:'inbox only: the result waits in your inbox, nothing is sent',
+  transport:'notification only: shows the message was sent, never that a turn started',
+  turn:'turn readback: shows the receiving turn started'};
+const qualificationRecord=(name,adapter)=>({name,form:adapter.form??`${name}:<address>`,qualification:adapter.qualification,
+  readback:adapter.readback,notification_only:adapter.readback!=='turn',summary:routeSummary[adapter.readback]});
+export const routeQualification=name=>destinations.has(name)?qualificationRecord(name,destinations.get(name)):null;
+export const routeQualifications=()=>[...destinations].map(([name,adapter])=>qualificationRecord(name,adapter));
 
 export const destinationVersion=name=>destinations.get(name)?.version;
 
 registerDestination('none',{
-  version:'1',form:'none', bare:true,
+  version:'1',form:'none', bare:true, qualification:'qualified', readback:'none',
   routeLabel:'inbox',
   routes:(value,address)=>address===undefined,
   parse:address=>address===undefined?{mode:'none',threadId:null}:null,
@@ -39,7 +54,7 @@ const legacyThreadDestination='t3';
 export const assignmentDeliveryMuted=row=>Boolean(row?.[`${legacyThreadDestination}_muted`]);
 
 registerDestination(legacyThreadDestination,{
-  version:'1',
+  version:'1', qualification:'compatibility', readback:'transport',
   form:'t3:<thread-id>',
   // This destination can prove a bound host ACK for a legacy terminal result.
   // Its terminal notifications carry its own name as their kind, plus 'wait'.
@@ -58,7 +73,7 @@ export function parseResumeAddress(address) {
 }
 
 registerDestination('resume',{
-  version:'1',form:'resume:<harness>:<session-id>',
+  version:'1', qualification:'compatibility', readback:'transport',form:'resume:<harness>:<session-id>',
   // Store routes use the bare mode for loading and retain the complete address as thread_id.
   routes:(value,address)=>value==='resume'||!!parseResumeAddress(typeof value==='string'?address:value?.address),
   parse:parseResumeAddress,

@@ -1,0 +1,87 @@
+// Delivery routes declare compatibility vs qualified and their readback; routes without turn readback are notification only.
+import assert from 'node:assert/strict';
+import {test} from 'node:test';
+import {spawn,spawnSync} from 'node:child_process';
+import {readFileSync} from 'node:fs';
+import {mkdtemp,rm} from 'node:fs/promises';
+import {get} from 'node:http';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {createInterface} from 'node:readline';
+import {fileURLToPath} from 'node:url';
+import {registerDestination,routeQualification,routeQualifications} from '../src/destinations/index.mjs';
+import {formatStatusSummary} from '../src/status-summary.mjs';
+
+const root=new URL('../',import.meta.url);
+
+test('every registered destination declares both fields and only turn readback proves a turn',()=>{
+  const all=routeQualifications();
+  assert.deepEqual(all.map(r=>r.name),['none','t3','resume']);
+  for(const r of all) {
+    assert.ok(['qualified','compatibility'].includes(r.qualification),r.name);
+    assert.ok(['none','transport','turn'].includes(r.readback),r.name);
+    assert.equal(r.notification_only,r.readback!=='turn');
+  }
+});
+
+test('none is the qualified inbox floor; t3 and resume are notification-only compatibility routes',()=>{
+  assert.deepEqual(routeQualification('none'),{name:'none',form:'none',qualification:'qualified',readback:'none',notification_only:true,
+    summary:'inbox only: the result waits in your inbox, nothing is sent'});
+  for(const name of ['t3','resume']) {
+    const r=routeQualification(name);
+    assert.equal(r.qualification,'compatibility');
+    assert.equal(r.readback,'transport');
+    assert.equal(r.notification_only,true);
+  }
+  assert.equal(routeQualification('nope'),null);
+});
+
+test('a registration without a declared qualification or readback is refused',()=>{
+  const base={parse:()=>null,load:()=>({})};
+  assert.throws(()=>registerDestination('undeclared-a',base),TypeError);
+  assert.throws(()=>registerDestination('undeclared-b',{...base,qualification:'qualified'}),/qualification.*readback/);
+  assert.throws(()=>registerDestination('undeclared-c',{...base,readback:'turn'}),TypeError);
+  assert.throws(()=>registerDestination('undeclared-d',{...base,qualification:'proven',readback:'turn'}),TypeError);
+  assert.equal(routeQualification('undeclared-a'),null);
+});
+
+test('the human status prints one line per route',()=>{
+  const text=formatStatusSummary({routes:routeQualifications(),by_worker:{}},{home:'/h'});
+  assert.match(text,/Route t3: compatibility route, notification only: shows the message was sent, never that a turn started/);
+  assert.match(text,/Route none: qualified route, inbox only/);
+});
+
+test('submit --json reports the route qualification for the job delivery',()=>{
+  const out=spawnSync(process.execPath,['--input-type=module','-e',
+    `import {parseDelivery,routeQualification} from './src/destinations/index.mjs';
+     console.log(JSON.stringify(['none','t3:thread-12345678'].map(d=>routeQualification(parseDelivery(d).mode))))`],
+    {cwd:fileURLToPath(root),encoding:'utf8'});
+  const [none,t3]=JSON.parse(out.stdout);
+  assert.equal(none.qualification,'qualified');
+  assert.equal(t3.notification_only,true);
+  assert.match(readFileSync(new URL('bin/dot-worker.mjs',root),'utf8'),/route_qualification:routeQualification\(parseDelivery\(delivery\)\.mode\)/);
+});
+
+test('the running bridge /status JSON includes routes',async()=>{
+  const home=await mkdtemp(join(tmpdir(),'dalan-routes-'));
+  const child=spawn(process.execPath,[fileURLToPath(new URL('src/server.mjs',root))],{cwd:root,
+    env:{HOME:home,USERPROFILE:home,PATH:process.env.PATH,NODE_ENV:'test',DALAN_PORT:'0',DALAN_BIND_HOST:'127.0.0.1',
+      DALAN_DEV_ALLOW_UNAUTHENTICATED:'1',DALAN_LEGACY_PROFILE:'1',DALAN_LOOPBACK_PROBE_MS:'0'},stdio:['ignore','pipe','pipe']});
+  const lines=createInterface({input:child.stdout});
+  try {
+    const socketPath=await new Promise((resolve,reject)=>{
+      const t=setTimeout(()=>reject(new Error('admin socket did not start')),20_000);
+      child.once('exit',code=>reject(new Error('server exited '+code)));
+      lines.on('line',l=>{if(l.startsWith('admin socket ')){clearTimeout(t);resolve(l.slice(13));}});
+    });
+    const status=await new Promise((resolve,reject)=>{
+      get({socketPath,path:'/status',signal:AbortSignal.timeout(5_000)},res=>{let b='';res.setEncoding('utf8');
+        res.on('data',c=>{b+=c;});res.on('end',()=>{try{resolve(JSON.parse(b));}catch(e){reject(e);}});}).on('error',reject);
+    });
+    assert.deepEqual(status.routes,routeQualifications());
+  } finally {
+    lines.close();child.kill('SIGTERM');
+    await new Promise(r=>{child.once('close',r);setTimeout(()=>{child.kill('SIGKILL');r();},3000);});
+    await rm(home,{recursive:true,force:true});
+  }
+});
