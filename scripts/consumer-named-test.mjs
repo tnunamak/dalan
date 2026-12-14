@@ -334,6 +334,39 @@ test('the bridge refuses a current-version submit with no consumer and keeps old
   } finally { await bridge.stop(); }
 });
 
+test('a retry keeps its admitted consumer: an exact or consumer-less retry returns the receipt, a different consumer is refused', async () => {
+  const bridge = await bridgeUp('http-consumer-retry');
+  try {
+    const sent = { consumer: 'session:claude:s1', action: 'merge the fix' };
+    const direct = job(undefined, 2);
+    const first = await bridge.call('/submit', 'POST', submitBody(direct, sent));
+    assert.equal(first.status, 200, JSON.stringify(first.body));
+    const exact = await bridge.call('/submit', 'POST', submitBody(direct, sent));
+    assert.equal(exact.status, 200, JSON.stringify(exact.body));
+    assert.equal(exact.body.duplicate, true, 'an exact retry returns the original receipt');
+    const omitted = await bridge.call('/submit', 'POST', submitBody(direct, { action: sent.action }));
+    assert.equal(omitted.status, 200, JSON.stringify(omitted.body));
+    assert.equal(omitted.body.duplicate, true, 'a retry that omits the consumer keeps the admitted one');
+    const changed = await bridge.call('/submit', 'POST', submitBody(direct, { ...sent, consumer: 'owner-digest' }));
+    assert.equal(changed.status, 400, JSON.stringify(changed.body));
+    assert.equal(changed.body.code, 'consumer_changed', JSON.stringify(changed.body));
+    const stored = bridge.db();
+    try { assert.equal(stored.get(direct.request_id).consumer, 'session:claude:s1', 'no retry rewrites the admitted consumer'); }
+    finally { stored.db.close(); }
+
+    // Policy work follows the same retry rules.
+    const policyJob = { ...job(undefined, 2), valid_until: new Date(Date.now() + 3_600_000).toISOString() };
+    const routed = extra => bridge.call('/submit', 'POST', submitBody(policyJob, { execution: 'worker', routing: { version: 1, allowed_workers: ['dot'], fan_out: 1 }, ...extra }));
+    assert.equal((await routed(sent)).status, 200);
+    assert.equal((await routed(sent)).status, 200, 'an exact policy retry is accepted');
+    const policyOmitted = await routed({ action: sent.action });
+    assert.equal(policyOmitted.status, 200, JSON.stringify(policyOmitted.body));
+    const policyChanged = await routed({ ...sent, consumer: 'owner-digest' });
+    assert.equal(policyChanged.status, 400, JSON.stringify(policyChanged.body));
+    assert.equal(policyChanged.body.code, 'consumer_changed', JSON.stringify(policyChanged.body));
+  } finally { await bridge.stop(); }
+});
+
 test('each read path records the receipt for the named consumer only, and a listing records none', async () => {
   const ids = {};
   const bridge = await bridgeUp('http-reads', store => {

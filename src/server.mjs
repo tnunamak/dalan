@@ -112,7 +112,7 @@ import { adminSocketPathError, adminSocketPath, ensureAdminSocketDir } from './a
 import { recentOwnedJobs } from './recent-requester-jobs.mjs';
 import { createToolRegistry, createT3PostHandler, RegistryError } from './tool-registry.mjs';
 import { SUPPORTED_ASSIGNMENT_VERSIONS, ASSIGNMENT_VERSION_REFUSAL, requireSupportedAssignmentVersion } from './contract-versions.mjs';
-import { admissionConsumer, admissionAction, ACTION_REQUIRED, CONSUMER_REQUIRED, isConsumerName } from './consumer.mjs';
+import { admissionConsumer, admissionAction, assertSameConsumer, ACTION_REQUIRED, CONSUMER_REQUIRED, CONSUMER_CHANGED, isConsumerName } from './consumer.mjs';
 // The names a read says it speaks as (comma separated). A caller's claim counts only against the job's stored consumer.
 const readersOf=value=>typeof value==='string'?value.split(',').filter(isConsumerName):[];
 import { WORKER_QUESTION_GUIDANCE } from './worker-instructions.mjs';
@@ -1767,10 +1767,13 @@ async function submitPolicy(body,req,dryRun) {
   if(!body.assignment||typeof body.assignment!=='object'||Array.isArray(body.assignment)||typeof body.assignment.request_id!=='string'||!/^[-\w]{8,128}$/.test(body.assignment.request_id)||body.assignment.request_id.startsWith(PULL_PAGE_PREFIX)) throw new Error('invalid assignment request_id');
   if(!Array.isArray(body.assignment.inputs)) throw new Error('invalid assignment inputs');
   requireSupportedAssignmentVersion(body.assignment);
-  const consumer=admissionConsumer(typeof body.consumer==='string'?body.consumer:undefined,body.assignment.schema_version);
+  const sentConsumer=typeof body.consumer==='string'?body.consumer:undefined;
   if(typeof body.assignment.brief!=='string'||!body.assignment.brief.trim()||typeof body.assignment.expected_output!=='string'||typeof body.assignment.execution_scope!=='string')throw new Error('invalid assignment: needs schema_version 1, brief, inputs, expected_output and execution_scope');
   const identity=renderAssignment(body.assignment),routing=routingPolicy(body.routing,identity),owner=str(body.owner_token,'owner_token',128);
   const old=store.pullQueue.row(identity.request_id),oldOptions=old?JSON.parse(old.options):null;
+  // A retry that omits the consumer keeps the admitted one, so an exact retry returns its original receipt; a different consumer is changed intent.
+  const consumer=old&&sentConsumer===undefined?null:admissionConsumer(sentConsumer,body.assignment.schema_version);
+  if(old) assertSameConsumer(oldOptions?.consumer??null,consumer);
   // A retry that omits the action keeps the admitted one, so an exact retry returns its original receipt; a different action is changed intent.
   const action=old&&(body.action===undefined||body.action===null)?null:admissionAction(body.action,body.assignment.schema_version);
   if(old&&action!==null&&(oldOptions?.action??null)!==action) throw Object.assign(new Error('action_changed: this request ID was admitted with a different action; send a new request ID for changed intent'),{code:'action_changed'});
@@ -2802,7 +2805,9 @@ const adminServer=http.createServer(async(req,res)=>{
       const quietRoute=delivery.mode==='none'||(delivery.mode==='resume'&&resumeIsQuiet({configDir,dataDir,...delivery}));
       const privateOwnerProse=quietRoute&&subagentGrant!==null&&req.headers['x-owner-capability']===owner;
       requireSupportedAssignmentVersion(body.assignment);
-      const consumer=admissionConsumer(typeof body.consumer==='string'?body.consumer:undefined,body.assignment.schema_version);
+      // A retry that omits the consumer keeps the admitted one, so an exact retry returns its original receipt (the store refuses a changed one).
+      const sentConsumer=typeof body.consumer==='string'?body.consumer:undefined;
+      const consumer=sentConsumer===undefined&&store.hasAssignment(body.assignment.request_id)?null:admissionConsumer(sentConsumer,body.assignment.schema_version);
       // A retry that omits the action keeps the admitted one, so an exact retry returns its original receipt (the store refuses a changed one).
       const action=(body.action===undefined||body.action===null)&&store.hasAssignment(body.assignment.request_id)?null:admissionAction(body.action,body.assignment.schema_version);
       let payload=renderAssignment(body.assignment);
@@ -3690,7 +3695,7 @@ const adminServer=http.createServer(async(req,res)=>{
     }
     if(e.code===ASSIGNMENT_VERSION_REFUSAL&&e.refusal)return json(res,400,{...e.refusal,request_certainty:'declined'});
     if(['confirmation_required','confirmation_stale','confirmation_declined'].includes(e.code)&&e.confirmation!==undefined)return json(res,409,{code:e.code,error:e.message,confirmation:e.confirmation,request_certainty:'declined'});
-    if(e.code===CONSUMER_REQUIRED||e.code==='invalid_consumer'||e.code===ACTION_REQUIRED||e.code==='invalid_action'||e.code==='action_changed')return json(res,400,{code:e.code,error:e.message,fix:e.fix??[],request_certainty:'declined'});
+    if(e.code===CONSUMER_REQUIRED||e.code==='invalid_consumer'||e.code===ACTION_REQUIRED||e.code==='invalid_action'||e.code==='action_changed'||e.code===CONSUMER_CHANGED)return json(res,400,{code:e.code,error:e.message,fix:e.fix??[],request_certainty:'declined'});
     if(e.code==='unknown_request')return json(res,404,{code:'unknown_request',error:e.message,request_certainty:'not_sent'});
     if(e.code==='owner_unattributable')return json(res,400,{code:'owner_unattributable',error:e.message,request_certainty:'not_sent'});
     if(e.code==='subagent_offer_unresolved')return json(res,409,{code:e.code,error:e.message,unresolved_request_id:e.unresolved_request_id,remedies:e.remedies,request_certainty:'declined'});

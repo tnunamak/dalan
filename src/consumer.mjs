@@ -36,6 +36,14 @@ export const consumerRequiredError = () => Object.assign(
   new Error(`${CONSUMER_REQUIRED}: this job names no consumer, so nobody is expected to take its result`),
   { code: CONSUMER_REQUIRED, fix: [CONSUMER_FIX] });
 
+export const CONSUMER_CHANGED = 'consumer_changed';
+// A retry under an admitted request ID that names a different consumer is changed intent (as a changed action is).
+// A retry that omits the consumer keeps the admitted one. A job admitted before consumers were stored (NULL) accepts any.
+export function assertSameConsumer(admitted, sent) {
+  if (admitted != null && sent != null && admitted !== sent)
+    throw Object.assign(new Error(`${CONSUMER_CHANGED}: this request ID was admitted with a different consumer; send a new request ID for changed intent`), { code: CONSUMER_CHANGED });
+}
+
 // The consumer a request on the wire stores, or a refusal. `version` is the assignment contract version the request uses.
 export function admissionConsumer(sent, version) {
   if (sent !== undefined && sent !== null) {

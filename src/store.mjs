@@ -59,6 +59,7 @@ import {ownerInboxStream} from './w2-owner-inbox-stream.mjs';
 import {migrateW2OwnerPolicy} from './w2-owner-policy.mjs';
 import {migrateW2Installation} from './w2-installation.mjs';
 import {createW2Effects,migrateW2Effects,recordJobChain,walkChain} from './w2-effects.mjs';
+import {assertSameConsumer} from './consumer.mjs';
 import {migrateW2HostReceipt} from './w2-host-receipt.mjs';
 import {migrateConsumption,consumptionOf,recordReceipt,settleConsumedWaitNotices,unreceiptedResults} from './consumption.mjs';
 import {backfillAttentionReceipts} from './owner-attention.mjs';
@@ -2603,7 +2604,8 @@ export class Store {
     const retry=this.checkRetry(payload,deliveryOrThreadId,environmentId,ownerToken,review,priority,meta,identity,targetWorker,execution,requiredCapabilities,commandKey,supersedes,destinationRevision,revises,follows,callerWaiting,w2Horizon,returnRequest);
     if(retry) {
       // A changed action under the same request ID is changed intent, as a changed payload is. An omitted action keeps the admitted one.
-      const was=this.db.prepare('SELECT action FROM assignments WHERE request_id=?').get(payload.request_id);
+      const was=this.db.prepare('SELECT action,consumer FROM assignments WHERE request_id=?').get(payload.request_id);
+      if(was) assertSameConsumer(was.consumer,consumer);
       if(was&&action!=null&&(was.action??null)!==action) throw Object.assign(new Error('action_changed: this request ID was admitted with a different action; send a new request ID for changed intent'),{code:'action_changed'});
       return subagent?{...retry,subagent_id:subagent.id}:retry;
     }
