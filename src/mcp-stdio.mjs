@@ -91,13 +91,6 @@ export const TOOLS = [
       reason: { type: 'string', minLength: 1, maxLength: REQUESTER_CANCEL_REASON_MAX_BYTES,
         description: `Optional free-text cancellation note, stored with the job. Use at most ${REQUESTER_CANCEL_REASON_MAX_BYTES} UTF-8 bytes, or omit it.` } } },
     annotations: { title: 'Cancel a job', readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false } },
-  { name: 'dalan_note', title: 'Add a job note',
-    description: 'Append an owner note to a job you submitted. This does not answer a question or change the job scope.',
-    inputSchema: { type: 'object', additionalProperties: false, required: ['request_id', 'text'], properties: {
-      request_id: existingRequestId,
-      text: { ...inboxText, maxLength: submissionLimits.note,
-        description: `Note text, at most ${submissionLimits.note} UTF-8 bytes. The CLI does not accept a leading dash.` } } },
-    annotations: { title: 'Add a job note', readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false } },
   { name: 'dalan_tell', title: 'Message a worker',
     description: 'Queue a worker-inbox message. Optionally link it to an open job you submitted. Repeating the call can create another message.',
     inputSchema: { type: 'object', additionalProperties: false, required: ['text'], properties: {
@@ -457,7 +450,6 @@ const handlers = {
     return value!==undefined?asResult({value}):asResult(cliError(run,'recent-jobs'));
   },
   dalan_cancel: args => ownerTransition('cancel', args.request_id, '--reason', args.reason),
-  dalan_note: args => cliMutation('note', [args.request_id, messagingArg('note text', args.text, submissionLimits.note)], args.request_id),
   dalan_tell: args => cliMutation('tell', [...messageWorkerFlags(args.worker),
     ...(args.request_id === undefined ? [] : ['--work', args.request_id]), messagingArg('message text', args.text)], args.request_id),
   dalan_untell: args => cliMutation('untell', [args.message_id, ...messageWorkerFlags(args.worker)]),
