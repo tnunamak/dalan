@@ -121,10 +121,7 @@ const restoreTripwires = 'data:text/javascript,' + encodeURIComponent(`
   const NativeDatabase = sqlite.DatabaseSync;
   sqlite.DatabaseSync = class extends NativeDatabase {
     constructor(file, options) {
-<<<<<<< HEAD
-=======
       if (process.env.DALAN_TEST_FORBID_RESTORE_OPEN === '1') trip('SQLite before refusing the archive');
->>>>>>> origin/main
       if (file !== path.join(process.argv[2], 'bridge.db') || options?.readOnly !== true) {
         trip('an unexpected or writable SQLite open');
       }
@@ -172,8 +169,6 @@ test('MissingOrStaleWitnessIsArchiveOnly: a successful restore check is not acti
   }
 });
 
-<<<<<<< HEAD
-=======
 test('RestoreCheckRefusesSQLiteSidecarsBeforeOpeningAnyDatabase', t => {
   const root = makeHome(t), data = path.join(root, 'data'), config = path.join(root, 'config');
   fs.mkdirSync(data); fs.mkdirSync(config);
@@ -203,7 +198,6 @@ test('RestoreCheckRefusesSQLiteSidecarsBeforeOpeningAnyDatabase', t => {
   }
 });
 
->>>>>>> origin/main
 test('DoctorReadsImmutableProjectionWithoutEffects', t => {
   const home = makeHome(t);
   const file = receipt(home, record(home));
