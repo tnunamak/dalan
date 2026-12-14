@@ -155,6 +155,22 @@ test('the candidate migrates a private copy; the copy is deleted and the live da
   assert.equal(await rehearseMigration({ home: mk(t), candidate: root }), null, 'no database, nothing to rehearse');
 });
 
+test('an older-schema database with its storage key present migrates on the copy to the current schema; the live file and update-backup/ are left as they were', async t => {
+  const home = mk(t);
+  seedDatabase(home);
+  // Schema 70 is the oldest the current Store can migrate from this way. The file is a current database relabelled as schema 70, so the
+  // migrations above 70 run again over tables that already have their shape; it is not a database written by a release from that time.
+  const OLD = 70;
+  const { DatabaseSync } = await import('node:sqlite');
+  const db = new DatabaseSync(liveDb(home)); db.exec(`PRAGMA user_version=${OLD}`); db.close();
+  assert.ok(fs.existsSync(`${liveDb(home)}.secrets/storage.key`), 'the storage key is present');
+  const before = fs.readFileSync(liveDb(home));
+  const result = await rehearseMigration({ home, candidate: root });
+  assert.deepEqual(result, { schema_from: OLD, schema_to: SUPPORTED_SCHEMA_VERSION, ok: true });
+  assert.deepEqual(fs.readFileSync(liveDb(home)), before, 'the live database is byte-identical');
+  assert.deepEqual(leftovers(home), [], 'no rehearsal folder is left under update-backup/');
+});
+
 test('a candidate that cannot open the copy fails the rehearsal and the copy is deleted', async t => {
   const home = mk(t), bad = mk(t);
   seedDatabase(home);
