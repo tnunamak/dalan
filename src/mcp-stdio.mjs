@@ -28,7 +28,7 @@ import { writeAtomic } from './as-files.mjs';
 import { serviceHomeFor } from './default-home.mjs';
 import { ownerToken, readOrCreateSecret, workOfferFingerprint } from './owner-capability.mjs';
 import { captureRequesterLocalContext, requesterAdvertisedContextLimit, withRequesterLocalContext } from './requester-local-context.mjs';
-import { isLiteralScopePath, sensitivePolicyPaths } from './submission-policy.mjs';
+import { isLiteralScopePath, sensitivePolicyPaths, submissionLimits } from './submission-policy.mjs';
 import { createTaskRoute, TaskError, TASKS_CAPABILITIES, TASKS_EXTENSION } from './mcp-tasks.mjs';
 
 const MODERN_VERSION = '2026-07-28';
@@ -120,6 +120,13 @@ export const TOOLS = [
       question_id: { type: 'string', pattern: '^(?!-)[A-Za-z0-9_.:-]{1,128}$' },
       text: { type: 'string', description: `Nonblank answer, at most ${MAX_ANSWER_BYTES} UTF-8 bytes. Text beginning with a dash is not supported by the CLI.` } } },
     annotations: { title: 'Answer a job question', readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false } },
+  { name: 'dalan_note', title: 'Add an owner note to a job',
+    description: 'Add context to a job you submitted using its saved owner receipt in this bridge home. A note is not an answer to an identified question; use dalan_answer for that.',
+    inputSchema: { type: 'object', additionalProperties: false, required: ['request_id', 'text'], properties: {
+      request_id: existingRequestId,
+      text: { type: 'string', minLength: 1, maxLength: submissionLimits.note,
+        description: `Nonblank note, at most ${submissionLimits.note} UTF-8 bytes. Text beginning with a dash is not supported by the CLI.` } } },
+    annotations: { title: 'Add an owner note to a job', readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false } },
   { name: 'dalan_status', title: 'Bridge status',
     description: 'Show the bridge status (`dalan status --json`): queue, workers and health.',
     inputSchema: { type: 'object', additionalProperties: false, properties: {} },
@@ -444,6 +451,21 @@ const handlers = {
     const run = await runCli(['answer', args.id, args.question_id, args.text]);
     const value = run.code === 0 ? parseJson(run.stdout) : undefined;
     return value !== undefined ? asResult({ value }) : asResult(cliError(run, 'answer', args.id));
+  },
+  async dalan_note(args) {
+    if (!args.text.trim()) throw fail('note text must not be blank');
+    if (Buffer.byteLength(args.text) > submissionLimits.note) throw fail(`note text exceeds ${submissionLimits.note} UTF-8 bytes; nothing was sent`);
+    if (args.text.startsWith('-') || args.text.includes('\u0000')) throw fail('note text must not start with a dash or contain NUL');
+    const run = await runCli(['note', args.request_id, args.text]);
+    if (run.code !== 0) return asResult(cliError(run, 'note', args.request_id));
+    const value = parseJson(run.stdout);
+    // A note appends. If the write reply is uncertain, read the original job before considering another.
+    if (value?.request_id !== args.request_id || typeof value.id !== 'string' || !value.id.startsWith('note_owner_') ||
+        typeof value.at !== 'string' || !Number.isFinite(Date.parse(value.at))) {
+      return asResult({ isError: true, value: { code: 'note_reply_invalid', request_id: args.request_id,
+        error: 'The note reply did not identify the requested job. Read its notes before trying another write.' } });
+    }
+    return asResult({ value: pick(value, ['request_id', 'id', 'at']) });
   },
   async dalan_status() {
     const run = await runCli(['status']);
