@@ -18,7 +18,9 @@ function setup(t) {
   t.after(()=>db.close());
   db.exec(`PRAGMA foreign_keys=ON;
     CREATE TABLE assignments(request_id TEXT PRIMARY KEY,status TEXT NOT NULL DEFAULT 'queued');
-    CREATE TABLE artifacts(id TEXT PRIMARY KEY,request_id TEXT,kind TEXT,path TEXT,size INTEGER,sha256 TEXT,sealed INTEGER,retention_until TEXT);`);
+    CREATE TABLE artifacts(id TEXT PRIMARY KEY,request_id TEXT,kind TEXT,path TEXT,size INTEGER,sha256 TEXT,sealed INTEGER,retention_until TEXT);
+    CREATE TABLE reports(request_id TEXT PRIMARY KEY REFERENCES assignments(request_id),receipt_id TEXT NOT NULL UNIQUE,
+      outcome TEXT NOT NULL,created_at TEXT NOT NULL,late INTEGER NOT NULL DEFAULT 0,workspace_evidence TEXT);`);
   assert.equal(typeof journal.migrateW2ReturnJournal,'function','the new Store journal must exist');
   journal.migrateW2ReturnJournal(db);
   const tx=fn=>{
@@ -34,6 +36,9 @@ function setup(t) {
   const record=(values={})=>{
     const observation={requestId:job,receiptId:receipt,outcome:'completed',archive:artifact,at:now,reader,...values};
     journal.recordW2Terminal(db,observation);
+    if(observation.outcome!=='cancelled')db.prepare('INSERT OR IGNORE INTO reports VALUES(?,?,?,?,0,?)')
+      .run(job,observation.receiptId,observation.outcome,new Date(observation.at).toISOString(),
+        JSON.stringify({owner_report_artifact:observation.archive}));
     // Model the ordinary Store finish/cancel status write in the same transaction.
     db.prepare('UPDATE assignments SET status=? WHERE request_id=?')
       .run(observation.outcome==='cancelled'?'cancelled':'finished',job);
@@ -90,6 +95,38 @@ test('W2 distinguishes a real cancellation from a cancellation row under a finis
   f.db.prepare("UPDATE assignments SET status='finished' WHERE request_id=?").run(job);
   assert.deepEqual(read(),{state:'gap',reason:'terminal_journal_conflict',horizon:frozen});
   assert.equal(f.db.prepare('SELECT outcome FROM w2_return_terminal WHERE request_id=?').get(job).outcome,'cancelled');
+});
+
+test('W2 never substitutes a journal receipt or archive for the original non-late report',t=>{
+  const f=setup(t);
+  f.tx(()=>{f.insertJob();f.bind();f.insertArtifact();f.record();});
+  const original={receiptId:receipt,artifactId:artifact.artifact_id,size:artifact.size,sha256:artifact.sha256};
+  const gap={state:'gap',reason:'terminal_journal_conflict',horizon:frozen};
+  let opens=0;
+  const reader=()=>{opens++;return Buffer.from(body);};
+  const archive=ref=>journal.readW2Archive(f.db,job,ref,{at:now,reader});
+  const expectGap=(name,sql,args,ref=original)=>{
+    f.db.exec('SAVEPOINT w2_original_witness_fixture');
+    try {
+      f.db.prepare(sql).run(...args);
+      assert.deepEqual(f.project(now,reader),gap,name);
+      assert.equal(archive(ref),null,name+' archive');
+    } finally {f.db.exec('ROLLBACK TO w2_original_witness_fixture; RELEASE w2_original_witness_fixture');}
+  };
+  expectGap('a different journal receipt is not the original report',
+    'UPDATE w2_return_terminal SET receipt_id=?',['fixture-different-receipt'],{...original,receiptId:'fixture-different-receipt'});
+  expectGap('shifting both journal timestamps cannot extend or replace the promise',
+    'UPDATE w2_return_terminal SET occurred_ms=?,expires_ms=?',[now-1000,now-1000+30*DAY_MS]);
+  expectGap('original outcome must agree', 'UPDATE reports SET outcome=?',['blocked']);
+  expectGap('a late report is not original terminal evidence','UPDATE reports SET late=1',[]);
+  expectGap('the original archive reference must agree','UPDATE reports SET workspace_evidence=?',[
+    JSON.stringify({owner_report_artifact:{...artifact,artifact_id:'art_fixture_unrelated_report'}})]);
+  expectGap('malformed original evidence does not leak journal bytes','UPDATE reports SET workspace_evidence=?',['{']);
+  expectGap('a missing original report does not leak journal bytes','DELETE FROM reports',[]);
+  assert.equal(opens,0,'reject every mismatch before opening a report');
+  assert.equal(f.project(now,reader).receipt_id,receipt);
+  assert.deepEqual(archive(original),body);
+  assert.equal(opens,2,'only the exact restored original pair is opened');
 });
 
 test('W2 recovery never serves bytes if the recorded deadline disagrees with the accepted horizon',t=>{
