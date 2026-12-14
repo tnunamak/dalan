@@ -910,7 +910,8 @@ try {
       const unknownCode = tls.cli(['connect', 'approve', 'ZZZZ-ZZZZ', '--worker', 'lark', '--confirm-redirect', native.redirect]);
       assert.notEqual(unknownCode.code, 0, 'an unknown code was approved');
       assert.match(unknownCode.stderr + unknownCode.stdout, /start the sign-in again in the client, then compare codes with dalan connect pending/i);
-      assert.ok((unknownCode.stderr + unknownCode.stdout).includes(flow.code) && (unknownCode.stderr + unknownCode.stdout).includes(flowB.code));
+      // 880568ba: a refused approval names no pending code, so a typo cannot be used to read the codes of other attempts.
+      assert.ok(!(unknownCode.stderr + unknownCode.stdout).includes(flow.code) && !(unknownCode.stderr + unknownCode.stdout).includes(flowB.code), 'the no-match answer must not list other pending codes');
       const lookalikePort = tls.cli(['connect', 'approve', flow.code, '--worker', 'lark', '--confirm-redirect', 'http://127.0.0.1:43211/callback']);
       assert.notEqual(lookalikePort.code, 0, 'a look-alike callback port was accepted');
       const nativeApproval = tls.cli(['connect', 'approve', flow.code, '--worker', 'lark', '--confirm-redirect', native.redirect, '--replace', '--json']);
