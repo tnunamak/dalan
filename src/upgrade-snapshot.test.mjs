@@ -67,8 +67,8 @@ test('the owner key is read only from a private 32-byte file the owner holds', (
 
 const database = file => {
   const db = new DatabaseSync(file);
-  db.exec('CREATE TABLE assignments (request_id TEXT PRIMARY KEY, payload_hash TEXT, created_at TEXT, cancelled_at TEXT); CREATE TABLE claims (claim_id TEXT PRIMARY KEY, request_id TEXT); CREATE TABLE reports (receipt_id TEXT PRIMARY KEY, request_id TEXT, outcome TEXT); PRAGMA user_version=83');
-  db.prepare("INSERT INTO assignments VALUES ('a','h1','2026-12-01T00:00:00Z',NULL),('b','h2','2026-12-02T00:00:00Z',NULL)").run();
+  db.exec('CREATE TABLE assignments (request_id TEXT PRIMARY KEY, payload_hash TEXT, created_at TEXT, cancelled_at TEXT, target_worker TEXT); CREATE TABLE claims (claim_id TEXT PRIMARY KEY, request_id TEXT); CREATE TABLE reports (receipt_id TEXT PRIMARY KEY, request_id TEXT, outcome TEXT); PRAGMA user_version=83');
+  db.prepare("INSERT INTO assignments (request_id,payload_hash,created_at,cancelled_at,target_worker) VALUES ('a','h1','2026-12-01T00:00:00Z',NULL,'dot'),('b','h2','2026-12-02T00:00:00Z',NULL,'dot')").run();
   return db;
 };
 
@@ -78,9 +78,9 @@ test('the history digest changes for a new row, an in-place change, a reused id,
   assert.equal(historyState(file).high_water.assignments, 2);
   assert.equal(historyState(file).high_water.newest_created_at, '2026-12-02T00:00:00Z');
   const mutations = [
-    ["INSERT INTO assignments VALUES ('c','h3','2026-12-03T00:00:00Z',NULL)", "DELETE FROM assignments WHERE request_id='c'"],
+    ["INSERT INTO assignments (request_id,payload_hash,created_at,cancelled_at,target_worker) VALUES ('c','h3','2026-12-03T00:00:00Z',NULL,'dot')", "DELETE FROM assignments WHERE request_id='c'"],
     ["UPDATE assignments SET payload_hash='other' WHERE request_id='a'", "UPDATE assignments SET payload_hash='h1' WHERE request_id='a'"],
-    ["DELETE FROM assignments WHERE request_id='b'; INSERT INTO assignments VALUES ('b','h2-reused','2026-12-02T00:00:00Z',NULL)", "UPDATE assignments SET payload_hash='h2' WHERE request_id='b'"],
+    ["DELETE FROM assignments WHERE request_id='b'; INSERT INTO assignments (request_id,payload_hash,created_at,cancelled_at,target_worker) VALUES ('b','h2-reused','2026-12-02T00:00:00Z',NULL,'dot')", "UPDATE assignments SET payload_hash='h2' WHERE request_id='b'"],
     ["UPDATE assignments SET cancelled_at='2026-12-05T00:00:00Z' WHERE request_id='a'", "UPDATE assignments SET cancelled_at=NULL WHERE request_id='a'"],
     ["INSERT INTO claims VALUES ('k1','a')", "DELETE FROM claims"],
     ["INSERT INTO reports VALUES ('r1','a','done')", "DELETE FROM reports"],
@@ -101,7 +101,7 @@ test('witness checkpoints are signed and chained, and a restore must match the n
   const db = database(file), home = homeIdOf(file), state = () => historyState(file);
   const one = writeWitness(root, home, { kind: 'backup', state: state(), issuer: 'g1', copy: 'one' });
   assert.equal(one.witness_generation, 1);
-  db.exec("INSERT INTO assignments VALUES ('c','h3','2026-12-03T00:00:00Z',NULL)");
+  db.exec("INSERT INTO assignments (request_id,payload_hash,created_at,cancelled_at,target_worker) VALUES ('c','h3','2026-12-03T00:00:00Z',NULL,'dot')");
   const stale = { ...state(), history_digest: one.history_digest };
   const two = writeWitness(root, home, { kind: 'backup', state: state(), issuer: 'g1', copy: 'two' });
   assert.equal(two.witness_generation, 2);
@@ -113,7 +113,7 @@ test('witness checkpoints are signed and chained, and a restore must match the n
   assert.throws(check(state(), null), error => error.code === 'restore_unverified' && error.reason === 'live_state_unreadable');
   assert.throws(check(stale, state()), error => error.code === 'restore_unverified' && error.reason === 'restore_witness_mismatch');
   assert.throws(check(state(), state(), 'g2'), error => error.code === 'restore_unverified' && error.reason === 'restore_issuer_mismatch');
-  db.exec("INSERT INTO assignments VALUES ('d','h4','2026-12-04T00:00:00Z',NULL)");
+  db.exec("INSERT INTO assignments (request_id,payload_hash,created_at,cancelled_at,target_worker) VALUES ('d','h4','2026-12-04T00:00:00Z',NULL,'dot')");
   assert.throws(check(stale, state()), error => error.code === 'restore_unverified' && error.reason === 'restore_witness_mismatch');
   assert.throws(check({ ...state(), history_digest: two.history_digest }, state()), error => error.code === 'restore_unverified' && error.reason === 'rollback_past_new_commit');
   // Removing the newest checkpoint to expose an older one breaks the chain only when the older one was pruned; here it makes generation 1 the newest and valid,
