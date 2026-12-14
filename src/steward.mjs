@@ -29,10 +29,11 @@ const head12 = sha => String(sha).slice(0, 12);
 // One check of one workflow: the name of a job alone is not unique across workflows.
 export const checkKey = (workflow, name) => `${workflow ?? ''}\t${name ?? ''}`;
 
-// steward-<kind>-<owner>-<repo>-<pr>-<head12>: unique per repository, so two repositories never share a job ID. The repository part
-// is clipped, never the tail, so the whole ID fits the limit.
+// steward-<kind>-<owner>-<repo>-<repohash8>-<pr>-<head12>: unique per repository, so two repositories never share a job ID. The
+// repository part is clipped, never the tail, so the whole ID fits the limit.
 export function requestIdFor(kind, repo, pr, head) {
-  const prefix = `steward-${kind}-`, tail = `-${pr}-${head12(head)}`;
+  // `a-b/c` and `a/b-c` share a slug, so the first 8 hex of the exact repository name follows it: no two repositories share an ID.
+  const prefix = `steward-${kind}-`, tail = `-${sha256(String(repo)).slice(0, 8)}-${pr}-${head12(head)}`;
   const slug = String(repo).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, MAX_REQUEST_ID - prefix.length - tail.length).replace(/-+$/, '');
   return `${prefix}${slug}${tail}`;
 }
@@ -160,7 +161,8 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
       const pr = pullNumber(result.pr_url);
       if (pr && result.verified_head_sha) record.addPushed(entry.name, pr, result.verified_head_sha);
       record.settle(key, 'done', JSON.stringify({ url: result.pr_url, pr, branch: result.branch, head: result.verified_head_sha }));
-      act(id, 'publish', key, `published ${result.pr_url}`, 'published');
+      // A leftover the publication step could not clean up is said out loud, not dropped.
+      act(id, 'publish', key, `published ${result.pr_url}${result.warnings?.length ? ` (warning: ${result.warnings.join('; ')})` : ''}`, 'published');
       return;
     }
     const reason = result?.decision?.reason ?? result?.reason ?? 'not_published';
@@ -296,7 +298,7 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     act(obj, 'blocked_by_default_branch', `pr:${obj}`, `${failed.map(check => check.name).join(', ')} also fail on the base branch`, 'waiting');
   }
 
-  // A job's request ID is recoverable from its key: fix:<repo>#<pr>:<head12> -> steward-fix-<repo>-<pr>-<head12>.
+  // A job's request ID is recoverable from its key: fix:<repo>#<pr>:<head12> -> steward-fix-<repo>-<repohash8>-<pr>-<head12>.
   function fixIdOf(key, obj) {
     const [kind, , head] = key.split(':'), [repo, pr] = obj.split('#');
     return requestIdFor(kind, repo, Number(pr), head);

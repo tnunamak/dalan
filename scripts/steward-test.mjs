@@ -990,7 +990,12 @@ test('request IDs are unique per repository and always fit the limit, and a job 
   const head = sha('same head');
   const a = requestIdFor('fix', 'acme/widget', 1, head), b = requestIdFor('fix', 'Other/Widget', 1, head);
   assert.notEqual(a, b);
-  assert.equal(a, `steward-fix-acme-widget-1-${head.slice(0, 12)}`);
+  assert.equal(a, `steward-fix-acme-widget-${createHash('sha256').update('acme/widget').digest('hex').slice(0, 8)}-1-${head.slice(0, 12)}`);
+  // Names that differ only in where the dashes fall have the same slug and still get different IDs.
+  const x = requestIdFor('fix', 'a-b/c', 1, head), y = requestIdFor('fix', 'a/b-c', 1, head);
+  assert.ok(x.includes('-a-b-c-') && y.includes('-a-b-c-'));
+  assert.notEqual(x, y);
+  assert.notEqual(requestIdFor('merge', 'Acme/Widget', 1, head), requestIdFor('merge', 'acme/widget', 1, head), 'the hash covers the exact name');
   const long = requestIdFor('merge', `${'o'.repeat(39)}/${'r'.repeat(100)}`, 123456789, head);
   assert.match(long, /^[-\w]{8,128}$/);
   assert.equal(long.length, 128);
@@ -1005,6 +1010,16 @@ test('request IDs are unique per repository and always fit the limit, and a job 
   await w.pass();
   const ids = w.calls.submit.map(call => JSON.parse(call.payload).request_id);
   assert.deepEqual(ids.sort(), [jobId('fix', head, 1, REPO), jobId('fix', head, 1, 'other/widget')].sort());
+  // Repositories whose slugs are the same, with the same pull request number and head, each get their own job too.
+  const twins = world({ repos: { 'a-b/c': repoEntry({ repair: repair() }), 'a/b-c': repoEntry({ repair: repair() }) } });
+  twins.owned.add('job-twins-1');
+  for (const repo of ['a-b/c', 'a/b-c']) {
+    twins.record.addPushed(repo, 1, head);
+    twins.pulls.set(repo, [pull('job-twins-1', head, { checks: [check('unit')] })]);
+  }
+  const twinPass = await twins.pass();
+  assert.deepEqual(twinPass.errors, []);
+  assert.equal(new Set(twins.calls.submit.map(call => JSON.parse(call.payload).request_id)).size, 2);
   // A job whose repository name is too long to fit whole is still found from its key alone.
   const LONG = `${'o'.repeat(39)}/${'r'.repeat(100)}`;
   const v = world({ repos: { [LONG]: repoEntry({ repair: repair() }) } });
@@ -1130,6 +1145,26 @@ test('an error the bridge gives for one receipt is written down, reported once, 
   assert.match((await stewardCommand(['status'], deps)).result, new RegExp(`${ids[1]}  owner_state_error: not_owned`));
 });
 
+test('a read-only open refuses a symlinked directory or record, and an empty record reads as empty', () => {
+  const real = scratch('ro-real'), link = path.join(scratch('ro-links'), 'steward');
+  fs.symlinkSync(real, link);
+  assert.throws(() => openRecord(link, { readOnly: true }), /must be a real directory/);
+  const dir = scratch('ro-file');
+  fs.writeFileSync(path.join(dir, 'elsewhere.sqlite'), '');
+  fs.symlinkSync(path.join(dir, 'elsewhere.sqlite'), path.join(dir, 'steward.sqlite'));
+  assert.throws(() => openRecord(dir, { readOnly: true }), /must be a regular file/);
+  // A record file with no tables (never written to) is empty, not an error.
+  const empty = scratch('ro-empty');
+  fs.writeFileSync(path.join(empty, 'steward.sqlite'), '');
+  const record = openRecord(empty, { readOnly: true });
+  assert.deepEqual(record.all(), []);
+  assert.deepEqual(record.stateCounts(), {});
+  assert.equal(record.get('x'), null);
+  assert.equal(record.isPushed(REPO, 1, 'a'), false);
+  record.close();
+  assert.equal(fs.statSync(path.join(empty, 'steward.sqlite')).size, 0);
+});
+
 test('a crash loop reaches the caps, and a refused fix shows in the record', async () => {
   // A row still in `intent` was begun by a pass that died; each new begin counts it.
   const dir = scratch('begin'), record = openRecord(dir);
@@ -1246,11 +1281,13 @@ test('log text keeps no secrets or machine paths, in an excerpt or in the stand-
   const { cleanLogText, checkLogExcerpt } = await import('../src/steward-github.mjs');
   const dirty = [
     'error: API_TOKEN=abc123xyz failed', 'error: password: hunter2 rejected', 'failed with DB_PASSWORD="two words" and my_secret=s3cr3t', 'error NPM_CONFIG_API_KEY: k-1', 'fail PRIVATE_KEY_PATH=/root/.ssh/id',
+    'curl -H "Authorization: Bearer abc.def-ghi" and Authorization: Basic dXNlcjpwYXNz', 'sent Bearer zzTOPzz9 to the server', '{"token": "json secret", "api_key":"json-key"}',
+    'git clone https://deploy:s3cretpw@github.com/a/b.git', 'fetch https://onlytoken9@github.com/a/b',
     'error at /usr/lib/node_modules/pkg/lib/x.js:3', 'error at C:\\Users\\ann\\proj\\src\\a.js:9', 'error at D:\\a\\widget\\widget\\src\\b.js:4', 'error at /home/runner/work/widget/widget/src/c.js:5',
   ].join('\n');
   const clean = cleanLogText(dirty);
-  for (const leak of ['abc123xyz', 'hunter2', 'two words', 's3cr3t', 'k-1', '/usr/lib', '/root', 'ann', 'C:\\', 'D:\\', '/home/runner']) assert.ok(!clean.includes(leak), `${leak} leaked: ${clean}`);
-  for (const kept of ['x.js:3', 'a.js:9', 'src\\b.js:4', 'src/c.js:5', 'API_TOKEN=[redacted]', 'password: [redacted]']) assert.ok(clean.includes(kept), `${kept} lost: ${clean}`);
+  for (const leak of ['abc123xyz', 'hunter2', 'two words', 's3cr3t', 'k-1', 'abc.def-ghi', 'dXNlcjpwYXNz', 'zzTOPzz9', 'json secret', 'json-key', 's3cretpw', 'deploy', 'onlytoken9', '/usr/lib', '/root', 'ann', 'C:\\', 'D:\\', '/home/runner']) assert.ok(!clean.includes(leak), `${leak} leaked: ${clean}`);
+  for (const kept of ['x.js:3', 'a.js:9', 'src\\b.js:4', 'src/c.js:5', 'API_TOKEN=[redacted]', 'password: [redacted]', 'Authorization: [redacted]', 'Bearer [redacted]', 'https://[redacted]@github.com/a/b.git']) assert.ok(clean.includes(kept), `${kept} lost: ${clean}`);
   // The line that stands in for a log that could not be read repeats gh's own error, so it is cleaned the same way.
   const gh = fakeGh([{ match: ['run'], status: 1, stderr: 'HTTP 403: token=ghs_abcdefghijklmnopqrstuvwx1234 denied for /home/ann/secret-dir/x.log' }]);
   const standIn = await gh.use(() => checkLogExcerpt(REPO, { jobId: '5' }));
@@ -1423,6 +1460,25 @@ test('a merge patch that leaves out a change of the branch is refused before any
   assert.equal(git(bare, 'show', `${ok.sha}:b.txt`), 'only on the branch');
 });
 
+test('a merge is refused when the merge base cannot be found, not let through unchecked', () => {
+  const { bare, clone } = repoFixture('nobase');
+  const baseTip = git(clone, 'rev-parse', 'HEAD');
+  // A branch with its own history: it shares no commit with the base branch.
+  git(clone, 'checkout', '-q', '--orphan', 'unrelated');
+  fs.writeFileSync(path.join(clone, 'z.txt'), 'unrelated\n');
+  git(clone, 'add', 'z.txt'); git(clone, 'commit', '-qm', 'unrelated root');
+  const head = git(clone, 'rev-parse', 'HEAD');
+  git(clone, 'push', '-q', 'origin', `${head}:refs/heads/dalan/job-orphan-1`);
+  git(clone, 'checkout', '-q', 'main');
+  const patch = patchOf(clone, () => fs.writeFileSync(path.join(clone, 'z.txt'), 'unrelated\n'));
+  const seen = [];
+  assert.throws(() => applySealedPatchToBranch({ clone, remote: 'origin', branch: 'dalan/job-orphan-1', expectedSha: head, treeBase: baseTip, parents: [head, baseTip], patchBytes: patch,
+    message: 'Merge main', commitDate: '1760000000 +0000', beforePush: value => seen.push(value) }),
+  error => error.local_code === 'merge_drops_changes' && error.message === 'the merge base could not be found');
+  assert.deepEqual(seen, []);
+  assert.equal(git(bare, 'rev-parse', 'refs/heads/dalan/job-orphan-1'), head);
+});
+
 // ---------------------------------------------------------------- materialize into a named base branch
 
 function materializeFixture() {
@@ -1448,6 +1504,9 @@ function materializeFixture() {
     const {spawnSync}=require('node:child_process'); const args=process.argv.slice(2);
     const network=args.some(a=>['push','fetch','ls-remote'].includes(a));
     const mapped=args.map(a=>network&&(a==='origin'||/github\\.com[:\\/]acme\\/widget(\\.git)?$/.test(a))?${JSON.stringify(bare)}:a);
+    const flag=name=>require('node:fs').existsSync(__dirname+'/'+name);
+    if(flag('fail-update-ref')&&args.includes('update-ref')) process.exit(1);
+    if(flag('fail-base-fetch')&&args.some(a=>a.startsWith('+refs/heads/'))) process.exit(1);
     process.exit(spawnSync('git',mapped,{stdio:'inherit'}).status??1);`);
   executable(path.join(dir, 'gh'), `
     const fs=require('node:fs'),{execFileSync}=require('node:child_process'); const args=process.argv.slice(2);
@@ -1465,17 +1524,17 @@ function materializeFixture() {
     assignment: { title: 'Add new file', inputs: [{ github_repo: REPO, base_sha: base }], execution_scope: 'implementation', scope_paths: ['.'] },
     report: { outcome: 'completed', created_at: '2026-12-14T00:00:00.000Z', receipt_id: 'receipt-1', summary: 'Added a file.',
       workspace_evidence: { base_sha: base, patch_artifact: { artifact_id: 'art_fixture1', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex') } } } });
-  const publish = async (id, base, prBase) => {
+  const publish = async (id, base, prBase, extra = {}) => {
     const previous = { git: process.env.DALAN_GIT, gh: process.env.DALAN_GH };
     process.env.DALAN_GIT = path.join(dir, 'git'); process.env.DALAN_GH = path.join(dir, 'gh');
     try {
       const got = job(id, base, patchAtShip);
-      return await materialize({ id, got, grantFile, dir: clone, standingOnly: true, fetchBase: true, prBase, recheck: async () => structuredClone(got), download: async () => patchAtShip });
+      return await materialize({ id, got, grantFile, dir: clone, standingOnly: true, fetchBase: true, prBase, ...extra, recheck: async () => structuredClone(got), download: async () => patchAtShip });
     } finally {
       for (const [name, value] of [['DALAN_GIT', previous.git], ['DALAN_GH', previous.gh]]) { if (value === undefined) delete process.env[name]; else process.env[name] = value; }
     }
   };
-  return { bare, clone, main, shipBase, trace, publish };
+  return { bare, clone, main, shipBase, trace, publish, dir };
 }
 
 test('materialize opens the pull request against a named base branch', async () => {
@@ -1512,6 +1571,53 @@ test('materialize tells a base commit it cannot find from one that is not on the
   assert.equal(result.published, true);
   assert.equal(fs.readFileSync(fetchHead, 'utf8'), 'the owner\'s own fetch\n');
   assert.equal(git(f.clone, 'for-each-ref', '--format=%(refname)', 'refs/dalan'), '');
+});
+
+test('the private base ref is removed with hooks off, and a ref that stays is reported', async () => {
+  const f = materializeFixture();
+  const marker = path.join(f.dir, 'hook-ran');
+  const hook = path.join(f.clone, '.git', 'hooks', 'reference-transaction');
+  fs.mkdirSync(path.dirname(hook), { recursive: true });
+  fs.writeFileSync(hook, `#!/bin/sh\necho ran >> ${marker}\n`, { mode: 0o755 });
+  // The hook is real: plain git runs it on a ref update.
+  git(f.clone, 'update-ref', 'refs/dalan/probe', f.main);
+  assert.equal(fs.existsSync(marker), true, 'the fixture hook fires under plain git');
+  git(f.clone, 'update-ref', '-d', 'refs/dalan/probe');
+  fs.rmSync(marker);
+  const result = await f.publish('job-hooks-1', f.shipBase, 'ship');
+  assert.equal(result.published, true);
+  assert.equal(fs.existsSync(marker), false, 'no hook of the clone ran');
+  assert.equal(result.warnings, undefined);
+  // A delete that fails is part of the result, and the leftover ref is named.
+  fs.writeFileSync(path.join(f.dir, 'fail-update-ref'), '');
+  const warned = await f.publish('job-hooks-2', f.shipBase, 'ship');
+  assert.equal(warned.warnings.length, 1);
+  assert.match(warned.warnings[0], /private ref refs\/dalan\/materialize-base\/.* could not be removed/);
+  assert.notEqual(git(f.clone, 'for-each-ref', '--format=%(refname)', 'refs/dalan'), '');
+});
+
+test('an unattended publication leaves FETCH_HEAD alone, and a base branch that cannot be fetched is a wait', async () => {
+  const f = materializeFixture();
+  // The job's base commit is only on the remote: drop it from the clone so the publication has to fetch it.
+  const forget = fixture => { git(fixture.clone, 'branch', '-D', 'ship'); git(fixture.clone, 'update-ref', '-d', 'refs/remotes/origin/ship'); git(fixture.clone, 'reflog', 'expire', '--expire=now', '--all'); git(fixture.clone, 'gc', '-q', '--prune=now'); };
+  forget(f);
+  assert.notEqual(spawnSync('git', ['-C', f.clone, 'cat-file', '-e', `${f.shipBase}^{commit}`]).status, 0);
+  const fetchHead = path.join(f.clone, '.git', 'FETCH_HEAD');
+  fs.writeFileSync(fetchHead, 'the owner\'s own fetch\n');
+  const result = await f.publish('job-quiet-1', f.shipBase, null, { quietFetch: true });
+  assert.equal(result.published, true);
+  assert.equal(fs.readFileSync(fetchHead, 'utf8'), 'the owner\'s own fetch\n');
+  // Without the option the manual path is as it was: the fetch writes FETCH_HEAD.
+  const g = materializeFixture();
+  forget(g);
+  fs.writeFileSync(path.join(g.clone, '.git', 'FETCH_HEAD'), 'the owner\'s own fetch\n');
+  await g.publish('job-loud-1', g.shipBase, null);
+  assert.notEqual(fs.readFileSync(path.join(g.clone, '.git', 'FETCH_HEAD'), 'utf8'), 'the owner\'s own fetch\n');
+  // A transient failure fetching the base branch is not the job's fault: it can be tried again.
+  const h = materializeFixture();
+  fs.writeFileSync(path.join(h.dir, 'fail-base-fetch'), '');
+  await assert.rejects(() => h.publish('job-flaky-base-1', h.shipBase, 'ship'), error => error.local_code === 'base_commit_unavailable' && /could not be fetched/.test(error.message));
+  assert.equal(git(h.bare, 'for-each-ref', '--format=%(refname)', 'refs/heads/dalan'), '');
 });
 
 test('materialize still targets the default branch when no base is named', async () => {

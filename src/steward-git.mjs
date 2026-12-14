@@ -136,8 +136,9 @@ function changedNames(clone, env, a, b) {
 // Paths the pull request changed (since it left the base branch) that `tree` holds exactly as the base tip does, though the branch
 // holds something else, and that are not in the conflict list.
 function pathsDropped({ clone, env, head, baseTip, tree }) {
+  // Without a merge base nothing can be said about what the branch changed, so the merge is refused rather than let through.
   const fork = run(clone, ['merge-base', head, baseTip], { env, label: 'find the merge base' });
-  if (fork.status !== 0) return [];
+  if (fork.status !== 0 || !sha40.test(String(fork.stdout).trim())) throw Object.assign(new Error('the merge base could not be found'), { local_code: 'merge_drops_changes', paths: [] });
   const mergeBase = String(fork.stdout).trim();
   const changedByBranch = changedNames(clone, env, mergeBase, head), branchVsBase = changedNames(clone, env, baseTip, head), treeVsBase = changedNames(clone, env, baseTip, tree);
   const conflicts = new Set(conflictPathsBetween(clone, baseTip, head, Infinity));

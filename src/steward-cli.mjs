@@ -37,7 +37,7 @@ export function createStewardOps(deps, { policy, grantFile = defaultPath(deps.ho
     grantFingerprint() { try { return sha256(fs.readFileSync(grantFile)); } catch { return ''; } },
     async materialize({ id, clone, prBase }) {
       const got = await getJob(id), h = headers(id);
-      return materialize({ id, got, grantFile, dir: clone, standingOnly: true, fetchBase: true, prBase,
+      return materialize({ id, got, grantFile, dir: clone, standingOnly: true, fetchBase: true, quietFetch: true, prBase,
         recheck: () => getJob(id), download: art => deps.downloadBytes(art.artifact_id, h) });
     },
     // The grant that lets materialize publish this repository also lets the steward push a fix onto the branch it published.

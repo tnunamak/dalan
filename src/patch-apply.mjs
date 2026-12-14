@@ -120,7 +120,7 @@ function publicationBudget(timeoutMs) {
 
 // Shared owner-side publication path. Approval and formatting belong to the caller.
 export async function materialize({id, got, dir, grantFile, download, recheck,
-  dryRun=false, approve=false, standingOnly=false, fetchBase=false, prBase=null, timeoutMs=30000}) {
+  dryRun=false, approve=false, standingOnly=false, fetchBase=false, quietFetch=false, prBase=null, timeoutMs=30000}) {
   if(got?.request_id!==id) throw new Error('materialize result does not match the requested work');
   if(prBase!==null&&!validPrBase(prBase)) throw new Error('materialize: the pull request base must be one branch name such as main');
   const grant=readMaterializeGrant(grantFile);
@@ -211,7 +211,7 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
       if (exits.length) evidence.push('Worker-reported exit codes: '+exits.join(', ')+'.');
       const description=[introduction,...evidence].join('\n\n');
       Object.assign(result,await materializePatch({dir,temp,body,sha256:art.sha256,baseSha:base_sha,files:result.files,commitDate,
-        repo,branch:decision.branch,title,description,introduction,fetchBase,prBase,budget,
+        repo,branch:decision.branch,title,description,introduction,fetchBase,quietFetch,prBase,budget,
         rememberCleanup:()=>{ cleanupPending=true; },recheck:async(phase='push')=>{
           const current=await budget.read(signal=>recheck({signal}));
           const after=phase==='pr' ? 'the branch was pushed, so it exists, but no draft pull request was opened' : 'nothing pushed';
@@ -370,7 +370,7 @@ function verifyPreparedCommit(worktree,{head,tree,parent,title,introduction,env,
   scanPublicationText(read.stdout,budget);
 }
 
-async function materializePatch({dir, temp, body, sha256, baseSha, files, commitDate, repo, branch, title, description, introduction, recheck, fetchBase, prBase, budget, rememberCleanup}) {
+async function materializePatch({dir, temp, body, sha256, baseSha, files, commitDate, repo, branch, title, description, introduction, recheck, fetchBase, quietFetch=false, prBase, budget, rememberCleanup}) {
   if(typeof dir!=='string' || !path.isAbsolute(dir)) throw new Error('materialize requires a checkout directory');
   const ref = 'refs/heads/' + branch;
   if (!materializeRepo.test(repo) || !/^dalan\/[-\w]{8,128}$/.test(branch) || !/^[a-f0-9]{40}$/.test(baseSha)) {
@@ -429,10 +429,12 @@ async function materializePatch({dir, temp, body, sha256, baseSha, files, commit
   }
   if (urls.size !== 1) throw new Error('materialize requires one matching GitHub push URL');
   const [[, remote]] = urls;
+  const warnings=[];
   const haveBase=()=>budget.git(dir,['cat-file','-e',baseSha+'^{commit}']).status===0;
   if((fetchBase||prBase) && !haveBase()) {
     // Fetch only from the already matched push URL, even if the remote's fetch URL differs. With a named base, FETCH_HEAD (the owner's own) is not written.
-    try { gitCmd(dir,['fetch','--no-tags',...(prBase?['--no-write-fetch-head']:[]),remote,baseSha],'fetch pinned base commit',undefined,true); }
+    // A caller that runs unattended (the steward) asks for `quietFetch`, as a named base does: the owner's FETCH_HEAD stays theirs.
+    try { gitCmd(dir,['fetch','--no-tags',...(prBase||quietFetch?['--no-write-fetch-head']:[]),remote,baseSha],'fetch pinned base commit',undefined,true); }
     catch(error) { if(!prBase||error.publicationCode) throw error; }
   }
   // A repository that builds on a branch other than its default names it; the pinned base must already be part of that branch.
@@ -445,13 +447,20 @@ async function materializePatch({dir, temp, body, sha256, baseSha, files, commit
     const unavailable=reason=>Object.assign(new Error(`materialize: ${reason}; try again later`),{local_code:'base_commit_unavailable'});
     if(!haveBase()) throw unavailable(`the job's base commit ${baseSha.slice(0,12)} could not be fetched from ${ghRepo}`);
     const privateRef=`refs/dalan/materialize-base/${process.pid}-${randomBytes(6).toString('hex')}`;
-    let verdict;
+    let verdict, failure;
     try {
-      gitCmd(dir,['fetch','--no-tags','--no-write-fetch-head',remote,`+refs/heads/${prBase}:${privateRef}`],'fetch pull request base branch',undefined,true);
+      try { gitCmd(dir,['fetch','--no-tags','--no-write-fetch-head',remote,`+refs/heads/${prBase}:${privateRef}`],'fetch pull request base branch',undefined,true); }
+      catch(error) { if(error.publicationCode) throw error; throw unavailable(`the ${prBase} branch of ${ghRepo} could not be fetched`); }
       verdict=budget.git(dir,['merge-base','--is-ancestor',baseSha,privateRef],undefined,privateEnv).status;
-    } finally { spawnSync(process.env.DALAN_GIT||'git',['-C',dir,'update-ref','-d',privateRef],{stdio:'ignore',timeout:5000,killSignal:'SIGKILL'}); }
-    if(verdict===1) throw Object.assign(new Error(`materialize: the job's base commit ${baseSha.slice(0,12)} is not part of the ${prBase} branch of ${ghRepo}, so a pull request into ${prBase} would carry unrelated history. Pin the job to a commit on ${prBase}, or publish without --base`),{local_code:'base_not_on_pr_base'});
-    if(verdict!==0) throw unavailable(`git could not compare the job's base commit with the ${prBase} branch of ${ghRepo}`);
+    } catch(error) { failure=error; }
+    // Removed with the same hardened git as every other step here (no hooks, no fsmonitor, no inherited GIT_DIR). A ref that stays is
+    // reported, not hidden.
+    try { prepGit(dir,['update-ref','-d',privateRef],'remove the private base ref',true); }
+    catch(error) { warnings.push(`the private ref ${privateRef} could not be removed (${String(error.message).slice(0,150)}); delete it with git update-ref -d`); }
+    if(failure) { if(warnings.length) failure.warnings=warnings; throw failure; }
+    const withWarnings=error=>{ if(warnings.length) error.warnings=warnings; return error; };
+    if(verdict===1) throw withWarnings(Object.assign(new Error(`materialize: the job's base commit ${baseSha.slice(0,12)} is not part of the ${prBase} branch of ${ghRepo}, so a pull request into ${prBase} would carry unrelated history. Pin the job to a commit on ${prBase}, or publish without --base`),{local_code:'base_not_on_pr_base'}));
+    if(verdict!==0) throw withWarnings(unavailable(`git could not compare the job's base commit with the ${prBase} branch of ${ghRepo}`));
   }
   const worktree = path.join(temp,'checkout');
   // The receipt survives a failed removal. It names only this checkout and its linked worktree.
@@ -581,7 +590,7 @@ async function materializePatch({dir, temp, body, sha256, baseSha, files, commit
       throw publicationError('identity','materialize published head changed; draft may exist, publication not verified');
     }
     budget.remaining();
-    return {branch,pr_url,verified_head_sha:head};
+    return {branch,pr_url,verified_head_sha:head,...(warnings.length?{warnings}:{})};
   } catch (error) {
     // These are local observations, not authorship, approval or a durable action receipt.
     if (branchState) error.remote_effect = Object.freeze({

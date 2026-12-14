@@ -87,10 +87,16 @@ export function stripAbsolutePaths(text) {
 }
 
 // NAME=value and NAME: value where the name says it holds a secret.
-const secretPair = /\b([A-Za-z0-9_.-]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API[_-]?KEY|PRIVATE|CREDENTIAL)[A-Za-z0-9_.-]*)(\s*[=:]\s*)("[^"\n]*"|'[^'\n]*'|[^\s"',;]+)/gi;
+// A name may be quoted, as in JSON: "token": "abc".
+const secretPair = /\b([A-Za-z0-9_.-]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API[_-]?KEY|PRIVATE|CREDENTIAL)[A-Za-z0-9_.-]*)(["']?\s*[=:]\s*)("[^"\n]*"|'[^'\n]*'|[^\s"',;]+)/gi;
+const authorizationHeader = /\b(Authorization["']?\s*[=:]\s*["']?)(?:[A-Za-z][\w-]*\s+)?[^\s"',;]+/gi;
+const bearerValue = /\bBearer\s+[A-Za-z0-9._~+\/=-]+/gi;
+const urlUserinfo = /\b([a-z][a-z0-9+.-]*:\/\/)[^\s\/@]+@/gi;
 // Secrets, then runner paths. The one place any text from a log or from `gh` is cleaned for a worker.
 export function cleanLogText(text) {
-  return stripAbsolutePaths(redactSinkText(String(text).replace(secretPair, '$1$2[redacted]')));
+  return stripAbsolutePaths(redactSinkText(String(text)
+    .replace(urlUserinfo, '$1[redacted]@').replace(authorizationHeader, '$1[redacted]').replace(bearerValue, 'Bearer [redacted]')
+    .replace(secretPair, '$1$2[redacted]')));
 }
 
 const interesting = /\b(error|errors|fail|failed|failure|assert|assertion|expected|panic|exception|cannot|unable|not ok|✗|✖)\b/i;

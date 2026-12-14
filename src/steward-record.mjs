@@ -26,20 +26,35 @@ export function acquirePassLock(dir) {
   return acquirePrivateLock(path.join(dir, 'pass.lock'), 'another steward pass is running');
 }
 
+const SCHEMA = `CREATE TABLE IF NOT EXISTS actions(key TEXT PRIMARY KEY, object TEXT, action TEXT, input_sha TEXT,
+  state TEXT CHECK(state IN ('intent','done','retry','terminal')), detail TEXT, payload TEXT, attempts INTEGER, created_at TEXT, updated_at TEXT);
+CREATE TABLE IF NOT EXISTS pushed(repo TEXT, pr INTEGER, sha TEXT, PRIMARY KEY(repo,pr,sha));`;
+const lstatOrNull = target => { try { return fs.lstatSync(target); } catch (error) { if (error.code === 'ENOENT') return null; throw error; } };
+
 // A preview (`dryRun`) or a read (`readOnly`) of a home with no record yet reads an empty one in memory and creates no file. With a
 // record, `readOnly` opens the file read-only: nothing can be written, not even by mistake. A dry run has its own in-memory copy.
+// A read-only open refuses a symlinked directory or record, as the write path does, and treats a record with no tables as empty.
 export function openRecord(dir, { now = () => new Date(), dryRun = false, readOnly = false } = {}) {
   const file = path.join(dir, 'steward.sqlite');
-  const exists = fs.existsSync(file);
-  const volatile = (dryRun || readOnly) && !exists;
+  let exists;
+  if (readOnly) {
+    const folder = lstatOrNull(dir);
+    if (folder && (!folder.isDirectory() || folder.isSymbolicLink())) throw new Error(`steward directory ${dir} must be a real directory`);
+    const record = folder ? lstatOrNull(file) : null;
+    if (record && (!record.isFile() || record.isSymbolicLink())) throw new Error(`steward record ${file} must be a regular file`);
+    exists = !!record;
+  } else exists = fs.existsSync(file);
+  let volatile = (dryRun || readOnly) && !exists;
   if (!volatile && !readOnly) privateDir(dir);
-  const db = new DatabaseSync(volatile ? ':memory:' : file, readOnly && exists ? { readOnly: true } : {});
+  let db = new DatabaseSync(volatile ? ':memory:' : file, readOnly && exists ? { readOnly: true } : {});
+  if (readOnly && exists && db.prepare("SELECT count(*) n FROM sqlite_master WHERE type='table' AND name IN ('actions','pushed')").get().n < 2) {
+    db.close();
+    db = new DatabaseSync(':memory:');
+    volatile = true;
+  }
   if (!volatile && !readOnly) fs.chmodSync(file, 0o600);
-  if (readOnly && exists) db.exec('PRAGMA busy_timeout=5000;');
-  else db.exec(`PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;${volatile ? '' : ' PRAGMA journal_mode=WAL;'}
-    CREATE TABLE IF NOT EXISTS actions(key TEXT PRIMARY KEY, object TEXT, action TEXT, input_sha TEXT,
-      state TEXT CHECK(state IN ('intent','done','retry','terminal')), detail TEXT, payload TEXT, attempts INTEGER, created_at TEXT, updated_at TEXT);
-    CREATE TABLE IF NOT EXISTS pushed(repo TEXT, pr INTEGER, sha TEXT, PRIMARY KEY(repo,pr,sha));`);
+  if (readOnly && !volatile) db.exec('PRAGMA busy_timeout=5000;');
+  else db.exec(`PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;${volatile ? '' : ' PRAGMA journal_mode=WAL;'} ${SCHEMA}`);
   if (!volatile && !readOnly) for (const suffix of ['-wal', '-shm']) try { fs.chmodSync(file + suffix, 0o600); } catch { /* not created yet */ }
   const stamp = () => now().toISOString();
   const get = key => db.prepare('SELECT * FROM actions WHERE key=?').get(key) ?? null;
