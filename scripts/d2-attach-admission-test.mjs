@@ -113,8 +113,10 @@ function verifyReservationContention() {
     } finally { reopened.db.close(); }
     now=Date.parse(admitted.reserved_until);
     assert.equal(answer(first).start,'queued');
-    assert.equal(claim(waiting,'dot').request_id,waiting);
-    assert.throws(()=>claim(first,'dot'),/capacity_full/);
+    // The hold has ended, so the lane is an ordinary free lane again: the job first in the fair order takes it,
+    // and the lane is then full for the waiting job.
+    assert.equal(claim(first,'dot').request_id,first);
+    assert.throws(()=>claim(waiting,'dot'),/capacity_full/);
     store.cancel(waiting);
     store.cancel(first);
     store.capacity=3;
@@ -170,7 +172,7 @@ try {
   await mkdir(data,{recursive:true});
   const store=new Store(dbPath);
   try {
-    for(const id of ['admission_ahead_fixture','admission_censored_fixture','admission_finished_fixture',target]) {
+    for(const id of ['admission_finished_fixture','admission_ahead_fixture','admission_censored_fixture',target]) {
       const work=payload(id);
       store.submit(work,{mode:'none'},'',id===target?token:`fixture-${id}`,false,null,'normal',null,work);
     }
