@@ -91,7 +91,9 @@ export function createLentEnvironments({ file, home = accountHome() } = {}) {
       catch (error) { if (error instanceof LentError) throw error; throw new LentError('env_file_unreadable', `env file ${path} cannot be read: ${error.code ?? 'error'}`); }
     }
     const env = {
-      PATH: spec.path ?? '/usr/local/bin:/usr/bin:/bin', HOME: home, LANG: 'C.UTF-8',
+      PATH: spec.path ?? '/usr/local/bin:/usr/bin:/bin',
+      ...(typeof home === 'string' && home.length > 0 ? { HOME: home } : {}),
+      LANG: 'C.UTF-8',
       ...(spec.variables ?? {}), ...secrets,
     };
     const limits = { ...DEFAULT_LIMITS, ...(spec.limits ?? {}) };
