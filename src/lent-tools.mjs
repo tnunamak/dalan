@@ -17,6 +17,38 @@ const PARAM_TYPES = new Set(['string', 'integer', 'number', 'boolean']);
 const CHECKOUT = /^[a-z][a-z0-9_]{0,15}$/;
 export const RUN_ID = /^[a-f0-9]{16}$/;
 export const ATTACH_DAYS = 30;
+
+// Call only with the definitions returned from prepareAttach: every definition already passed
+// the owner/job checks and the registry schema. Return labels, never contents or capabilities.
+export function attachedReferenceNames(prepared, requestId) {
+  const names = new Set();
+  const add = value => {
+    if (typeof value === 'string' && value.length <= 256 && /^[A-Za-z0-9_.@-]+(?:\/[A-Za-z0-9_.@-]+)*$/u.test(value)
+        && !value.split('/').some(part => part === '.' || part === '..')) names.add(value);
+  };
+  for (const spec of prepared ?? []) {
+    const handler = spec.handler;
+    if (handler?.attached_request !== requestId) continue;
+    add(spec.name);
+    if (handler.kind === 'snapshot_read') {
+      add(handler.archive);
+      for (const file of handler.files) add(file.path);
+    } else if (handler.kind === 'command') {
+      for (const [alias, checkout] of Object.entries(handler.checkouts ?? {})) {
+        add(alias);
+        add(checkout.repo);
+      }
+      for (const [key, selector] of Object.entries(spec.inputSchema.properties ?? {})) {
+        if (/^(?:path|file|filename|file_name|file_path|artifact_name|artifact_path)$/u.test(key)
+            && selector?.type === 'string' && Array.isArray(selector.enum)) {
+          for (const value of selector.enum) add(value);
+        }
+      }
+    }
+  }
+  return [...names];
+}
+
 const attachedKind = kind => kind === 'command' || kind === 'snapshot_read';
 const asRegistryError = error => error instanceof LentError ? new RegistryError(error.code, error.message) : error;
 
