@@ -90,7 +90,7 @@ export const TOOLS = [
       filter: { type: 'string', maxLength: 80, description: 'Optional case-insensitive text in the returned fields.' } } },
     annotations: { title: 'Find your recent jobs', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false } },
   { name: 'dalan_cancel', title: 'Cancel a job',
-    description: 'Stop a queued job or ask the worker on a claimed job to stop. Use dalan_jobs first if you do not know the request ID. The reply states the job’s state.',
+    description: 'Stop a queued job or withdraw a claimed one. Use dalan_jobs first if you do not know the request ID. The reply states the job’s state and, in stop_report, what actually stopped: queued work and bridge-side checks, but not a worker’s own compute; a hosted agent may keep thinking until its next call, which is refused.',
     inputSchema: { type: 'object', additionalProperties: false, required: ['request_id'], properties: {
       request_id: existingRequestId,
       reason: { type: 'string', minLength: 1, maxLength: REQUESTER_CANCEL_REASON_MAX_BYTES,
@@ -114,7 +114,7 @@ export const TOOLS = [
       note: { type: 'string', description: 'Optional note explaining the verdict.' } } },
     annotations: { title: 'Accept or reject a job result', readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false } },
   { name: 'dalan_correct', title: 'Correct an earlier job',
-    description: 'Submit a new job to correct an earlier job you submitted. This cancels nothing; the earlier job’s result can no longer be accepted. Returns the new request_id and verdict.',
+    description: 'Submit a new job to correct an earlier job you submitted. This cancels nothing; the earlier job’s result can no longer be accepted. A running worker on the earlier job is sent a note: read dalan_result owner_notes[].receipt to see queued, delivered (with time and claim epoch) or superseded. Returns the new request_id and verdict.',
     inputSchema: { type: 'object', additionalProperties: false, required: ['revises', 'assignment'], properties: {
       revises: existingRequestId, ...submitProperties } },
     annotations: { title: 'Correct an earlier job', readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false } },
@@ -140,7 +140,7 @@ export const TOOLS = [
       text: { type: 'string', description: `Nonblank answer, at most ${MAX_ANSWER_BYTES} UTF-8 bytes. Text beginning with a dash is not supported by the CLI.` } } },
     annotations: { title: 'Answer a job question', readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false } },
   { name: 'dalan_note', title: 'Add an owner note to a job',
-    description: 'Add context to a job you submitted using its saved owner receipt in this bridge home. A note is not an answer to an identified question; use dalan_answer for that.',
+    description: 'Add context to a job you submitted using its saved owner receipt in this bridge home. The reply carries a receipt (state queued). dalan_result shows owner_notes[].receipt turn delivered, with time and claim epoch, once the worker’s response carried it, or superseded if the job ended first. A note on a finished or cancelled job is refused; use dalan_correct. A note is not an answer to an identified question; use dalan_answer for that.',
     inputSchema: { type: 'object', additionalProperties: false, required: ['request_id', 'text'], properties: {
       request_id: existingRequestId,
       text: { type: 'string', minLength: 1, maxLength: submissionLimits.note,
@@ -518,7 +518,7 @@ const handlers = {
       return asResult({ isError: true, value: { code: 'note_reply_invalid', request_id: args.request_id,
         error: 'The note reply did not identify the requested job. Read its notes before trying another write.' } });
     }
-    return asResult({ value: pick(value, ['request_id', 'id', 'at']) });
+    return asResult({ value: { ...pick(value, ['request_id', 'id', 'at']), receipt: { state: 'queued', since: value.at } } });
   },
   async dalan_tools() {
     const run = await runCli(['tool', 'saved']);

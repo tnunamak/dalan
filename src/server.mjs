@@ -649,6 +649,8 @@ function publicWorkerGet(response) {
     const {actor,...approval}=response.destination_approval;
     response={...response,destination_approval:approval};
   }
+  // Delivery receipts are for the sender; the worker reads the notes themselves.
+  if(response.owner_notes) response={...response,owner_notes:response.owner_notes.map(({receipt,...note})=>note)};
   const questions=store.questions(response.request_id).map(({claim_id,subject,...question})=>question);
   if(questions.length) response={...response,questions};
   const {assignment,publication_authority,...rest}=response;

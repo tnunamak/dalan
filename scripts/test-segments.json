@@ -596,5 +596,6 @@
   "node --test scripts/forge-verification-test.mjs",
   "node --test src/refusals-and-upgrade-safety.test.mjs",
   "node --test scripts/backup-restore-test.mjs",
-  "node --test scripts/chain-after-test.mjs"
+  "node --test scripts/chain-after-test.mjs",
+  "node --test scripts/correction-receipts-test.mjs"
 ]
