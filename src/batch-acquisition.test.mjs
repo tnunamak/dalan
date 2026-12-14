@@ -274,3 +274,64 @@ test('StartupCreditGrantRechecksAfterThePlan',async t=>{
   assert.deepEqual(reply.acquisition_receipt.slots,[noGrant(0,'unstarted_claim_limit',candidate)]);
   assert.equal(store.get(candidate).status,'queued');
 });
+
+test('BatchQueueEntryDoesNotReviveAfterRelease',async t=>{
+  for(const [description,tick] of [['same timer tick',0],['later queue entry',1]]) {
+    await t.test(description,async t=>{
+      const a='queue_tenure_first',b='queue_tenure_peer';
+      let now=start;
+      const store=new Store(':memory:',{now:()=>now,limits:{leaseMs:3600000,laneCapacity:6,fairRequeue:true}});
+      t.after(()=>store.db.close());
+      for(const request_id of [a,b]) store.submit({
+        schema_version:1,request_id,brief:'Ordinary queue-tenure fixture.',inputs:[],
+        expected_output:'Result',execution_scope:'read-only',
+      },{mode:'none'},null,'owner');
+      const takeNow=take(store);
+      const original={...options,acquisitionId:'queue-tenure-original'};
+      let held;
+      const reply=await store.claimBatch(original,(id,acquisitionId,mode)=>{
+        if(id===a) {
+          held=takeNow(a,'queue-tenure-intervening',undefined);
+          assert.equal(held.epoch,1);
+          now+=tick;
+          assert.equal(store.releaseWorkerClaim(a,held.claim_id,held.epoch,undefined,{subject,worker}).released,true);
+          assert.equal(store.get(a).status,'queued');
+          if(tick>0) assert.deepEqual(store.listPending(worker,{batch:true}).map(row=>row.request_id),[b,a]);
+        }
+        return takeNow(id,acquisitionId,mode);
+      });
+      assert.deepEqual(reply.acquisition_receipt.slots[0],noGrant(0,'queue_entry_changed',a));
+      assert.deepEqual(reply.claims.map(grant=>grant.request_id),[b]);
+      assert.equal(store.get(a).status,'queued');
+      assert.deepEqual((await store.claimBatch(original,takeNow)).acquisition_receipt,reply.acquisition_receipt);
+
+      const fresh=await store.claimBatch({...original,next:1,acquisitionId:'queue-tenure-fresh'},takeNow);
+      assert.equal(fresh.claims[0].request_id,a);
+      assert.equal(fresh.claims[0].epoch,held.epoch+1);
+    });
+  }
+});
+
+test('BatchQueueEntrySkipsPreparationForAlreadyStaleSlot',async t=>{
+  const ids=['queue_tenure_prepare_first','queue_tenure_prepare_second'];
+  const store=new Store(':memory:',{now:()=>start});
+  t.after(()=>store.db.close());
+  for(const request_id of ids) store.submit({
+    schema_version:1,request_id,brief:'Ordinary queue-tenure prepare fixture.',inputs:[],
+    expected_output:'Result',execution_scope:'read-only',
+  },{mode:'none'},null,'owner');
+
+  const claim=take(store), prepared=[];
+  const result=await store.claimBatch({...options,acquisitionId:'queue-tenure-prepare'},(id,acquisitionId,mode)=>{
+    prepared.push(id);
+    if(id===ids[0]) {
+      const held=claim(ids[1],'queue-tenure-prepare-intervening',undefined);
+      assert.equal(store.releaseWorkerClaim(ids[1],held.claim_id,held.epoch,undefined,{subject,worker}).released,true);
+    }
+    return claim(id,acquisitionId,mode);
+  });
+  assert.deepEqual(prepared,[ids[0]],'a known stale slot must not prepare work');
+  assert.deepEqual(result.claims.map(g=>g.request_id),[ids[0]]);
+  assert.deepEqual(result.acquisition_receipt.slots[1],noGrant(1,'queue_entry_changed',ids[1]));
+  assert.equal(store.get(ids[1]).status,'queued');
+});
