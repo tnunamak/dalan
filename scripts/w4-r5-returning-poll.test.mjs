@@ -23,7 +23,7 @@ function fixture(t, { settlement = {}, returningPoll = {}, builtin = true } = {}
   const auth = new AsStore(path.join(dir, 'as.sqlite'));
   let now = Date.now();
   // builtin: hosted-worker connections (the generation is the connection); otherwise the generation is the subject.
-  const profile = parseWorkers({ workers: { dot: { guidance: 'resume' } } }, { builtin: true, builtinConnectionIds: w => auth.liveConnectionIds(w) });
+  const profile = parseWorkers({ workers: { dot: { guidance: 'resume', unmediated_effects: false } } }, { builtin: true, builtinConnectionIds: w => auth.liveConnectionIds(w) });
   const store = new Store(path.join(dir, 'bridge.db'), { ...(builtin ? { workers: profile, destinationProfile: () => profile, connectionIsLive: c => auth.connectionIsLive(c) } : {}),
     now: () => now, resumeIdleMs: 1, capacity: 100, settlement: { intervalMs: 0, ...settlement }, returningPoll });
   t.after(() => { store.db.close(); auth.close(); fs.rmSync(dir, { recursive: true, force: true }); });

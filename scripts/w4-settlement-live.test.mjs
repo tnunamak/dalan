@@ -197,7 +197,8 @@ test('OtherObligationKindsShareCapacityAndNeverOutliveTheirJob', () => {
   assert.ok(store.settlement.settleObligationInTransaction('proposal', 'p1', 'completed'));
   assert.equal(refusal(() => tx(() => store.settlement.reserveObligationInTransaction({ kind: 'proposal', obligationId: 'p3', dueMs: at(1_000) })))?.code,
     'deadline_unverified', 'an already due obligation is not inserted behind the cursor');
-  // The drain asks the registered handler; a kind with no handler is isolated, not guessed at.
+  // The drain asks the registered handler. An effect the handler cannot find is isolated, not guessed at.
+  // (A row this bridge cannot read at all, kind_unsupported, is covered by the version-skew test in w4-clock.)
   const seen = [];
   store.settlement.registerKind('clarification', e => { seen.push(e.obligation_id); return { outcome: 'expired' }; });
   tx(() => store.settlement.reserveObligationInTransaction({ kind: 'effect_reconcile', obligationId: 'r1', dueMs: at(8 * MIN) }));
@@ -207,7 +208,7 @@ test('OtherObligationKindsShareCapacityAndNeverOutliveTheirJob', () => {
   const kindRow = (kind, id) => store.db.prepare('SELECT state,outcome FROM settlement_envelopes WHERE kind=? AND obligation_id=?').get(kind, id);
   assert.deepEqual({ ...kindRow('clarification', 'q1') }, { state: 'settled', outcome: 'expired' });
   assert.deepEqual({ ...kindRow('effect_reconcile', 'r1') }, { state: 'isolated', outcome: 'settlement_fault' });
-  assert.equal(store.db.prepare("SELECT repair_class FROM settlement_faults WHERE obligation_id='r1'").get().repair_class, 'kind_unsupported');
+  assert.equal(store.db.prepare("SELECT repair_class FROM settlement_faults WHERE obligation_id='r1'").get().repair_class, 'disposition_refused');
   assert.equal(envelope(store, 'host').outcome, 'capacity_timeout');
   store.db.close();
 });
