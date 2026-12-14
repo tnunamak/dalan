@@ -137,11 +137,11 @@ test('admission freezes owner requirements, rejects unauthorized checks, and kee
   const repo='fixture/repository', base_sha='a'.repeat(40);
   let current={};
   const store=new Store(':memory:',{readOwnerVerificationConfig:()=>current});
-  const submit=(request_id,required_acceptance_checks)=> {
+  const submit=(request_id,required_acceptance_checks,execution='host')=> {
     const payload={schema_version:1,request_id,brief:'Validation fixture mentioning a prose-only check',
       inputs:[{github_repo:repo,base_sha}],execution_scope:'implementation',expected_output:'fixture',
       ...(required_acceptance_checks===undefined?{}:{required_acceptance_checks})};
-    return store.submit(payload,{mode:'none'},null,owner,false,null,'normal',null,payload,null,worker,'worker');
+    return store.submit(payload,{mode:'none'},null,owner,false,null,'normal',null,payload,null,worker,execution);
   };
   try {
     submit('pre_plan');
@@ -153,6 +153,10 @@ test('admission freezes owner requirements, rejects unauthorized checks, and kee
     assert.equal(store.hasAssignment('refused'),false);
     assert.equal(readFrozenRequirements(store.db,'refused'),null);
 
+    // W4 whole route: only a host job runs owner acceptance checks, so another route is refused, not spliced.
+    assert.throws(()=>submit('worker_acceptance',['acceptance'],'worker'),
+      error=>error.code==='route_unsupported'&&error.reason==='checks_need_host');
+    assert.equal(store.hasAssignment('worker_acceptance'),false);
     submit('frozen',['acceptance']);
     const frozen=readFrozenRequirements(store.db,'frozen');
     assert.deepEqual(frozen.plan,{id:'pinned',version:1,checks:['unit']});

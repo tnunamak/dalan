@@ -120,7 +120,7 @@ test('the 81-to-82 Store migration retains queue rows and status includes a seco
   const make=()=>new Store(file,{now:()=>now,workers});
   let store=make();
   const submit=(id,worker)=>{
-    const job={schema_version:1,request_id:id,brief:'fixture waiting job',inputs:[],expected_output:'fixture'};
+    const job={schema_version:1,request_id:id,brief:'fixture waiting job',inputs:[],expected_output:'fixture',execution_scope:'read-only'};
     store.submit(job,{mode:'none'},null,'owner',false,null,'normal',null,job,null,worker);
   };
   submit('job-preserve','dot');submit('job-muse','muse');

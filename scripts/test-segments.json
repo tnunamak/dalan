@@ -618,6 +618,7 @@
   "node --test scripts/w4-r5-returning-poll.test.mjs",
   "node --test scripts/w4-obligation-kinds.test.mjs",
   "node --test scripts/w4-http-routes.test.mjs",
+  "node --test scripts/w4-route.test.mjs",
   "node --test scripts/w5-finish-intake.test.mjs",
   "node --test src/sealed-patch-completed.test.mjs",
   "node scripts/worker-add-remove-test.mjs",

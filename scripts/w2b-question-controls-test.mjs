@@ -15,7 +15,7 @@ test('W2b-05: second ordinary clarification is refused before storage or wake',t
   const store=new Store(':memory:');
   t.after(()=>store.db.close());
   const id='req_w2b_one_open_question';
-  store.submit({schema_version:1,request_id:id,brief:'Synthetic fixture'},{mode:'none'},null,'synthetic-owner');
+  store.submit({schema_version:1,request_id:id,brief:'Synthetic fixture',execution_scope:'read-only'},{mode:'none'},null,'synthetic-owner');
   const {claim_id:claim}=store.claim(id,'fixture-worker');
   store.askQuestion(id,claim,'first','Which first option?');
   const notices=()=>store.db.prepare('SELECT id,body FROM notifications WHERE request_id=? ORDER BY id').all(id);
@@ -161,7 +161,7 @@ function newQuestion(t,id,{leaseMs=100}={}){
   let now=Date.parse('2026-01-01T00:00:00.000Z');
   const store=new Store(':memory:',{now:()=>now,limits:{leaseMs},resumeIdleMs:0});
   t.after(()=>store.db.close());
-  store.submit({schema_version:1,request_id:id,brief:'Synthetic fixture'},{mode:'none'},null,'synthetic-owner');
+  store.submit({schema_version:1,request_id:id,brief:'Synthetic fixture',execution_scope:'read-only'},{mode:'none'},null,'synthetic-owner');
   const grant=store.claim(id,'fixture-worker');
   store.askQuestion(id,grant.claim_id,'Q','Which synthetic option?');
   const read=()=>['assignments','claims','job_questions','notifications','question_answer_wakes','lifecycle_events','progress']
@@ -225,7 +225,7 @@ test('an exact stale CLI receipt remains stale and leaves no plaintext in the sa
 });
 
 function answerFixture(store,id) {
-  store.submit({schema_version:1,request_id:id,brief:'Synthetic answer fixture'},{mode:'none'},null,'synthetic-owner');
+  store.submit({schema_version:1,request_id:id,brief:'Synthetic answer fixture',execution_scope:'read-only'},{mode:'none'},null,'synthetic-owner');
   const {claim_id}=store.claim(id,'fixture-worker','local-principal',100);
   store.askQuestion(id,claim_id,'Q','Which fixture choice?');
   return claim_id;

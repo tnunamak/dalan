@@ -33,7 +33,7 @@ const open=()=>new Store(file,{now:()=>now});
 const context=(id,key)=>({key,revision:store.protocolRevision(id)});
 function submit(id) {
   const payload={schema_version:1,request_id:id,brief:'Offline native regression',
-    inputs:[],scope_paths:[],execution_scope:'analysis',expected_output:'test evidence',
+    inputs:[],scope_paths:[],execution_scope:'read-only',expected_output:'test evidence',
     protocol:{profile:'job-v0',source:'offline-source',scope:'offline-scope',
       policy:'offline-policy',destination:'offline-owner',retain_until_ms:now+86400000}};
   store.submit(payload,{mode:'none'},null,token,false,null,'normal',null,payload,null,'dot','worker');

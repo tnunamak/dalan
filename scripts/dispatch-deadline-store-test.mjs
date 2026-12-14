@@ -14,7 +14,7 @@ async function withStore(run) {
   try { await run(store); } finally { store.db.close(); await rm(root,{recursive:true,force:true}); }
 }
 const queue=(store,id,inputs=[])=>store.submit({schema_version:1,request_id:id,brief:'fixture queued work',inputs,expected_output:'report',
-  ...(inputs.length?{execution_scope:'read-only'}:{})},{mode:'none'},null,'owner');
+  execution_scope:'read-only'},{mode:'none'},null,'owner');
 
 test('a start is observable only for a job that can have a workspace: one pinned input, with workspace reads on',()=>withStore(store=>{
   store.workspaceReads=()=>true;

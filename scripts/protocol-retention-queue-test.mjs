@@ -10,7 +10,7 @@ const store=new Store(join(dir,'store.sqlite'),{now:()=>now});
 const id='expired_protocol_queue';
 try {
   store.subscribe('queue-waker','http://127.0.0.1:9/event','secret',new Date(now+10*3600000).toISOString(),'fixture','dot');
-  const payload={schema_version:1,request_id:id,brief:'Expired protocol queue',inputs:[],scope_paths:[],execution_scope:'analysis',expected_output:'proof',
+  const payload={schema_version:1,request_id:id,brief:'Expired protocol queue',inputs:[],scope_paths:[],execution_scope:'read-only',expected_output:'proof',
     protocol:{profile:'job-v0',source:'source',scope:'scope',policy:'policy',destination:'owner',retain_until_ms:now+100}};
   store.submit(payload,{mode:'none'},null,'owner',false,null,'normal',null,payload,null,'dot','worker');
   now+=100;

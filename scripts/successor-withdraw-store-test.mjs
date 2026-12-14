@@ -4,7 +4,7 @@ import {Store} from '../src/store.mjs';
 
 const prior='prior-fixture', successor='successor-fixture';
 const priorToken='prior-owner-fixture', successorToken='successor-owner-fixture';
-const payload=request_id=>({schema_version:1,request_id,brief:'synthetic assignment'});
+const payload=request_id=>({schema_version:1,request_id,brief:'synthetic assignment',execution_scope:'read-only'});
 const delivery={mode:'none'};
 
 function fixture(t) {

@@ -12,7 +12,7 @@ const owner='offline-retention-owner',subject='offline-subject';
 const open=()=>new Store(file,{now:()=>now});
 function payload(id,deadline) {
   return {schema_version:1,request_id:id,brief:'Offline retention regression',inputs:[],scope_paths:[],
-    execution_scope:'analysis',expected_output:'evidence',
+    execution_scope:'read-only',expected_output:'evidence',
     protocol:{profile:'job-v0',source:'source',scope:'scope',policy:'policy',destination:'owner',retain_until_ms:deadline}};
 }
 function submit(p) {

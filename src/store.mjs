@@ -71,6 +71,7 @@ import {createInputs,migrateInputs} from './w4-inputs.mjs';
 import {createInputAuthority,migrateInputAuthority} from './w4-input-authority.mjs';
 import {createReturningPoll,migrateReturningPoll,claimGeneration} from './w4-returning-poll.mjs';
 import {backfillObligationKindsInTransaction,migrateObligationKinds,openNoticeReconcile,terminalizeUncertainNotice,wireObligationKinds} from './w4-obligation-kinds.mjs';
+import {admitWholeRoute} from './w4-route.mjs';
 import {finishProtocol} from './protocol-finish.mjs';
 import {answerProtocolQuestion,cancelProtocolJob} from './protocol-owner-mutations.mjs';
 import {defineProtocolRetentionInTransaction,assertProtocolAvailable as checkProtocolAvailable} from './protocol-retention.mjs';
@@ -2682,6 +2683,7 @@ export class Store {
     // Retry matching has already happened. Preview uses the same pure gate.
     const requirements=acceptedFrozenRequirements===undefined
       ? this.verificationRequirements(payload,execution??defaultExecution) : acceptedFrozenRequirements;
+    admitWholeRoute(payload,{execution:execution??defaultExecution,requirements}); // W4: one whole-route predicate (w4-route.mjs)
     // The target is a column, not payload: an omitted worker means 'dot'.
     this.db.prepare('INSERT INTO assignments(request_id,payload,payload_hash,thread_id,environment_id,status,created_at,owner_hash,review,delivery,priority,objective_key,revision,task_kind,source,target_worker,execution,required_capabilities,delivery_adapter,delivery_address,delivery_adapter_version,caller_waiting,reserve_hold) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id,body,payloadHash,threadId,environmentId??'','queued',this.stamp(),ownerHash,review?1:0,deliveryValue,priority,...metaFields.map(k=>k==='source'?toStoredSource(m[k],this.legacyFixNames):m[k]),targetWorker??'dot',execution??defaultExecution,requiredCapabilities?JSON.stringify(requiredCapabilities):null,deliveryAdapter,deliveryAddress,deliveryAdapterVersion,callerWaiting?1:0,callerWaiting?1:0);
     consumeConfirmation(this.db,id,this.stamp);

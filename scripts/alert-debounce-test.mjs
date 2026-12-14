@@ -50,7 +50,7 @@ async function fixture(run) {
     tick:()=>checkAlerts(store,notice=>logged.push(notice),{alert:(title,message,idempotencyKey)=>
       publishAlert(title,message,notice=>logged.push(notice),{idempotencyKey,skipLog:idempotencyKey.startsWith('alert:uncertain:')})}),
     reopen:()=>{store.db.close();open();},
-    queue:id=>store.submit({schema_version:1,request_id:id,brief:'fixture queued work',inputs:[],expected_output:'report'},{mode:'none'},null,'owner'),
+    queue:id=>store.submit({schema_version:1,request_id:id,brief:'fixture queued work',inputs:[],expected_output:'report',execution_scope:'read-only'},{mode:'none'},null,'owner'),
     count:(title,prefix)=>accepted.filter(n=>n.title===`Dalan ${title}`&&n.body.startsWith(prefix)).length,
     logCount:(title,prefix)=>logged.filter(n=>n.title===`Dalan ${title}`&&n.message.startsWith(prefix)).length,
     row:()=>store.db.prepare("SELECT * FROM alert_episodes WHERE condition='skipped_by_worker'").get()

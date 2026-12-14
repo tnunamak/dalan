@@ -25,7 +25,7 @@ const snapshot = file => {
 };
 const makeFutureDb = file => {
   const store = new Store(file);
-  const assignment = { schema_version: 1, request_id: 'req_future', brief: 'future schema fixture', inputs: [], expected_output: 'report' };
+  const assignment = { schema_version: 1, request_id: 'req_future', brief: 'future schema fixture', inputs: [], expected_output: 'report', execution_scope: 'read-only' };
   store.submit(assignment, { mode: 'none' }, null, 'owner');
   store.claim(assignment.request_id, 'dot', 'owner', 6);
   store.db.exec("CREATE TABLE future_marker(value TEXT NOT NULL); INSERT INTO future_marker VALUES('preserve'); PRAGMA user_version=88;");

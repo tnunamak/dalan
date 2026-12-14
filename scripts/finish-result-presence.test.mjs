@@ -7,7 +7,7 @@ const placeholder='undefined\n\nOnly supplied pinned evidence reviewed; no comma
 function fixture(t){
  const s=new Store(':memory:'), id='finish-output-fixture';
  t.after(()=>s.db.close());
- s.submit({schema_version:1,request_id:id,brief:'Fixture job'},{mode:'none'},null,'fixture-owner');
+ s.submit({schema_version:1,request_id:id,brief:'Fixture job',execution_scope:'read-only'},{mode:'none'},null,'fixture-owner');
  return {s,id,c:s.claim(id,'fixture worker').claim_id};
 }
 test('missing or malformed report keeps its live grant and accepts a concrete retry',t=>{

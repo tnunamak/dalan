@@ -6,7 +6,7 @@ test('sequential question IDs keep answer replay and consumption independent',t=
   const store=new Store(':memory:');
   t.after(()=>store.db.close());
   const id='req_several_questions';
-  store.submit({schema_version:1,request_id:id,brief:'Synthetic fixture'},{mode:'none'},null,'synthetic-owner');
+  store.submit({schema_version:1,request_id:id,brief:'Synthetic fixture',execution_scope:'read-only'},{mode:'none'},null,'synthetic-owner');
   const first=store.claim(id,'fixture-worker');
   store.askQuestion(id,first.claim_id,'first','Which first option?');
   assert.throws(()=>store.finish(id,first.claim_id,'completed','fixture','fixture'),/question_parked/);
