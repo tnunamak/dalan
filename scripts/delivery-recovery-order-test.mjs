@@ -23,7 +23,7 @@ try {
   const f=h.fixture();await h.submit(f);
   const claim=await h.tool('claim',{request_id:f.id,claimant:'order-test',acquisition_id:'order-test-run'});
   await h.tool('finish',{request_id:f.id,claim_id:claim.claim_id,outcome:'completed',summary:'positive evidence',result:'done'});
-  await h.waitFor(async()=>(await h.get(f.id)).delivery.some(n=>n.kind==='t3'&&n.state==='delivered'),'recorded positive ACK');
+  await h.waitFor(async()=>(await h.ownerGet(f)).delivery.some(n=>n.kind==='t3'&&n.state==='delivered'),'recorded positive ACK');
   const queued=h.fixture(),held=h.fixture();
   // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order, so the job to be
   // held is submitted (and claimed) ahead of the one that must stay queued.
@@ -45,7 +45,7 @@ try {
       assert((await stat(logFile)).size>=logSize,'legacy request log disappeared');
       const paths=spawnSync(process.execPath,['bin/dalan.mjs','paths','--workspace-root'],{cwd:new URL('..',import.meta.url),env:{HOME:h.home,PATH:process.env.PATH},encoding:'utf8'});
       assert.equal(paths.status,0,paths.stderr);assert.equal(paths.stdout.trim(),legacyWorkspace);assert.equal(await readFile(join(legacyWorkspace,'host-receipts','continuity'),'utf8'),'retained receipt');
-      const row=await h.get(f.id),delivery=row.delivery.find(n=>n.kind==='t3');
+      const row=await h.ownerGet(f),delivery=row.delivery.find(n=>n.kind==='t3');
       assert.equal(row.status,'finished');
       assert.equal(delivery.state,'delivered','the durable matching positive ACK was discarded by age handling');
       assert.equal(delivery.terminal_at,null);
@@ -62,7 +62,7 @@ try {
     });
     try {
       await h.start();
-      const notice=(await h.get(f.id)).delivery.find(n=>n.kind==='t3');
+      const notice=(await h.ownerGet(f)).delivery.find(n=>n.kind==='t3');
       assert.equal(notice.state,'delivered','local positive proof is independent of permission to send');
       assert.equal(notice.terminal_at,null);
       assert.deepEqual(await h.sends(),sends,'a guarded recovery transmitted a new notice');
@@ -134,7 +134,7 @@ try {
       await h3.start();const f=h3.fixture();await h3.submit(f);
       const claim=await h3.tool('claim',{request_id:f.id,claimant:'fairness-test',acquisition_id:'fairness-test-run'});
       await h3.tool('finish',{request_id:f.id,claim_id:claim.claim_id,outcome:'completed',summary:'fairness',result:'done'});
-      await h3.waitFor(async()=> (await h3.get(f.id)).delivery.some(n=>n.kind==='t3'&&n.state==='delivered'),'initial fairness owner notice');
+      await h3.waitFor(async()=> (await h3.ownerGet(f)).delivery.some(n=>n.kind==='t3'&&n.state==='delivered'),'initial fairness owner notice');
       await h3.stop();
       const age=new Date(Date.now()-31*60000).toISOString();
       const invalidCreated=new Date(Date.now()-2*60*60000).toISOString();
@@ -189,7 +189,7 @@ try {
       await h2.stop();
       const restored=new DatabaseSync(ledgerPath);restored.exec('DROP TABLE acknowledgments');restored.close();
       await h2.start();
-      await h2.waitFor(async()=> (await h2.get(f.id)).delivery.some(n=>n.id===event.id&&n.state==='uncertain_terminal'),'recovered proof store permits age policy');
+      await h2.waitFor(async()=> (await h2.ownerGet(f)).delivery.some(n=>n.id===event.id&&n.state==='uncertain_terminal'),'recovered proof store permits age policy');
       await h2.stop();
       const store=new Store(h2.dbPath);
       const terminal=store.db.prepare('SELECT state,attempt_id,attempt_started_at,terminal_reason FROM notifications WHERE id=?').get(event.id);
@@ -219,13 +219,13 @@ try {
       assert.notEqual(acceptedButReplyLost,source,'synthetic delayed receiver failure installed');await writeFile(fake,acceptedButReplyLost,{mode:0o755});
       const claim=await h4.tool('claim',{request_id:f.id,claimant:'late-notice-test',acquisition_id:'late-notice-run'});
       await h4.tool('finish',{request_id:f.id,claim_id:claim.claim_id,outcome:'completed',summary:'retained owner report',result:'full result remains available'});
-      await h4.waitFor(async()=> (await h4.get(f.id)).delivery.some(n=>n.kind==='t3'&&n.state==='uncertain'),'ambiguous accepted owner notice');
+      await h4.waitFor(async()=> (await h4.ownerGet(f)).delivery.some(n=>n.kind==='t3'&&n.state==='uncertain'),'ambiguous accepted owner notice');
       const accepted=(await h4.sends()).find(message=>message.includes(`dalan get ${f.id} --json`));
       assert.ok(accepted,'fake receiver retained the accepted owner notice');
       await h4.stop();
       h4.inspect(s=>s.db.prepare("UPDATE notifications SET attempt_started_at=?,last_reconciled_at=NULL,next_at=0 WHERE request_id=? AND kind='t3'").run(new Date(Date.now()-31*60000).toISOString(),f.id));
       await h4.start();
-      await h4.waitFor(async()=> (await h4.get(f.id)).delivery.some(n=>n.kind==='t3'&&n.state==='uncertain_terminal'),'automatic terminal no-retry release');
+      await h4.waitFor(async()=> (await h4.ownerGet(f)).delivery.some(n=>n.kind==='t3'&&n.state==='uncertain_terminal'),'automatic terminal no-retry release');
       const snapshot=()=>h4.inspect(s=>({claim:{...s.db.prepare('SELECT claim_id,epoch FROM claims WHERE request_id=?').get(f.id)},report:{...s.db.prepare('SELECT receipt_id FROM reports WHERE request_id=?').get(f.id)},claimed:s.db.prepare("SELECT count(*) n FROM lifecycle_events WHERE request_id=? AND type='claimed'").get(f.id).n,completed:s.db.prepare("SELECT count(*) n FROM lifecycle_events WHERE request_id=? AND type='completed'").get(f.id).n,status:s.get(f.id).status}));
       const before=snapshot();
       // The delayed owner consumes the already-accepted message after release. Its only instruction is read-only report retrieval.

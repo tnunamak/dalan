@@ -45,7 +45,7 @@ try {
     await h.start(); const f=h.fixture(); await h.submit(f);
     const claim=await h.tool('claim',{request_id:f.id,claimant:'age-test',acquisition_id:'age-test-run'});
     await h.tool('finish',{request_id:f.id,claim_id:claim.claim_id,outcome:'completed',summary:'age test',result:'done'});
-    await h.waitFor(async()=>(await h.get(f.id)).delivery.some(n=>n.kind==='t3'&&n.state==='delivered'),'initial owner notice');
+    await h.waitFor(async()=>(await h.ownerGet(f)).delivery.some(n=>n.kind==='t3'&&n.state==='delivered'),'initial owner notice');
     await h.stop();
     const fake=join(h.home,'bin/t3code');
     const originalFakeSource=await readFile(fake,'utf8');
@@ -68,7 +68,7 @@ try {
       h.admin('/reconcile',{id:f.id},{'x-operator-key':operatorKey})
     ]);
     assert.ok(replies.every(response=>response.status===200),'manual reconcile remains available');
-    await h.waitFor(async()=>(await h.get(f.id)).delivery.some(n=>n.kind==='t3'&&n.state==='delivered'),'manual transcript reconciliation');
+    await h.waitFor(async()=>(await h.ownerGet(f)).delivery.some(n=>n.kind==='t3'&&n.state==='delivered'),'manual transcript reconciliation');
     assert.equal((await readFile(join(h.home,'reads.txt'),'utf8')).trim().split('\n').length,1,'startup and concurrent manual probes do not overlap or repeat an observation');
     await h.stop();
     let now=Date.parse('2026-10-27T12:00:00.000Z');
