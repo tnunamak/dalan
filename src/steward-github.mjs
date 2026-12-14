@@ -34,11 +34,12 @@ const jobIdFromUrl = url => /\/job\/(\d+)/.exec(String(url ?? ''))?.[1] ?? null;
 
 export function normalizePull(raw) {
   return { number: raw.number, head: raw.headRefName, headSha: raw.headRefOid, base: raw.baseRefName, state: String(raw.state).toLowerCase(),
-    merged: raw.mergedAt != null || String(raw.state).toUpperCase() === 'MERGED', mergeable: String(raw.mergeable ?? 'UNKNOWN').toLowerCase(), url: raw.url,
+    merged: raw.mergedAt != null || String(raw.state).toUpperCase() === 'MERGED',
+    mergeCommit: /^[a-f0-9]{40}$/.test(raw.mergeCommit?.oid ?? '') ? raw.mergeCommit.oid : null, mergeable: String(raw.mergeable ?? 'UNKNOWN').toLowerCase(), url: raw.url,
     checks: (raw.statusCheckRollup ?? []).map(normalizeCheck).filter(check => check.name) };
 }
 
-const LIST_FIELDS = 'number,headRefName,headRefOid,baseRefName,state,mergedAt,url';
+const LIST_FIELDS = 'number,headRefName,headRefOid,baseRefName,state,mergedAt,mergeCommit,url';
 const PULL_FIELDS = `${LIST_FIELDS},mergeable,statusCheckRollup`;
 
 // One pull request by number, whoever opened it, or null when there is none.

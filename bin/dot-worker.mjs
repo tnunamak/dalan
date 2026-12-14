@@ -1442,7 +1442,7 @@ async function main() {
     }
     case 'steward': {
       const {stewardCommand}=await import('../src/steward-cli.mjs');
-      const outcome=await stewardCommand(args,{home,root,receipts,request,receiptFor:receipt,
+      const outcome=await stewardCommand(args,{home,root,receipts,request,receiptFor:receipt,operatorHeaders:()=>({'x-operator-key':operator()}),
         downloadBytes:async(artifactId,ownerHeaders)=>{
           const temp=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-download-')), file=path.join(temp,'patch.diff');
           try { await download(artifactId,file,ownerHeaders); return fs.readFileSync(file); }

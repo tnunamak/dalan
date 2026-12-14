@@ -96,7 +96,7 @@ const check = (name, state = 'failed', workflow = null) => ({ name, workflow, st
 const pull = (id, headSha, extra = {}) => ({ number: 1, head: `dalan/${id}`, headSha, base: 'main', state: 'open', merged: false, mergeable: 'mergeable', url: `https://github.com/${REPO}/pull/${extra.number ?? 1}`, checks: [], ...extra });
 
 function world({ repos, start = '2026-12-14T00:00:00Z' }) {
-  const w = { clock: new Date(start), jobs: new Map(), owned: new Set(), pulls: new Map(), baseFailing: new Set(), calls: { materialize: [], submit: [], applyFix: [], decide: [], baseFailures: [], failureBrief: 0, getJob: [], scan: [], mergeInputs: [], changesOnBase: [] },
+  const w = { clock: new Date(start), jobs: new Map(), owned: new Set(), pulls: new Map(), baseFailing: new Set(), calls: { materialize: [], submit: [], applyFix: [], decide: [], integrated: [], baseFailures: [], failureBrief: 0, getJob: [], scan: [], mergeInputs: [], changesOnBase: [] },
     baseTip: sha('base-tip-1'), closedBaseTip: sha('closed-base-1'), evidence: true, onBase: false,
     grant: 'grant-1', submitted: new Map(), nextPr: 1, failSubmit: 0 };
   w.policy = policyOf(repos);
@@ -132,6 +132,7 @@ function world({ repos, start = '2026-12-14T00:00:00Z' }) {
       if (!w.jobs.has(body.request_id)) { w.jobs.set(body.request_id, { request_id: body.request_id, status: 'queued', assignment: { inputs: body.inputs } }); w.owned.add(body.request_id); }
     },
     decide: async (id, word, note) => { w.calls.decide.push([id, word, note]); },
+    integrated: async (id, revision, receipt) => { w.calls.integrated.push([id, revision, receipt]); },
   };
   w.pass = (options = {}) => runStewardPass({ policy: w.policy, record: w.record, ops: w.ops, now: () => w.clock, ...options });
   w.finishFix = (fixId, base) => { const job = finishedJob(fixId, { base, at: '2026-12-14T01:00:00.000Z' }); w.jobs.set(fixId, job); };
@@ -433,13 +434,16 @@ test('a merge records applied once for the patch job; a fix kept for the owner i
   w.finishFix(fixId, head);
   await w.pass();
   assert.equal(w.calls.applyFix.length, 1);
-  w.pulls.set(REPO, [pull('job-merge-1', sha('final'), { merged: true, state: 'merged' })]);
+  w.pulls.set(REPO, [pull('job-merge-1', sha('final'), { merged: true, state: 'merged', mergeCommit: sha('merge-commit') })]);
   const merged = await w.pass();
   assert.deepEqual(w.calls.decide.map(call => call[0]), ['job-merge-1']);
+  // H-06: the merge is recorded as a use of the result, with the merge commit and the pull request that shows it, once.
+  assert.deepEqual(w.calls.integrated, [['job-merge-1', sha('merge-commit'), `https://github.com/${REPO}/pull/1`]]);
   assert.ok(w.calls.decide.every(call => call[1] === 'applied' && call[2] === `merged in https://github.com/${REPO}/pull/1`));
   assert.equal(merged.counts.decided, 1);
   await w.pass();
   assert.equal(w.calls.decide.length, 1);
+  assert.equal(w.calls.integrated.length, 1, 'integrated is recorded once');
 
   const off = world({ repos: { [REPO]: repoEntry({ decide_merged: false }) } });
   off.addJob(finishedJob('job-off-1'));

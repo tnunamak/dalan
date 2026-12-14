@@ -399,7 +399,11 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
             }
             note = `pull request #${pull.number} closed; its changes are on ${pull.base}`;
           }
-          for (const jobId of jobs) await decide(jobId, note);
+          for (const jobId of jobs) {
+            // A merge is a use of the result: record it with the merge commit and where it can be seen (H-06).
+            if (pull.merged && pull.mergeCommit) await integrate(jobId, pull.mergeCommit, pull.url);
+            await decide(jobId, note);
+          }
         });
       }
     });
@@ -425,6 +429,18 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
       }
       await decide(id, `branch ${detail.branch} has no pull request; its changes are on ${detail.base}`);
     });
+  }
+
+  // `integrated`, once per job: the merge commit that holds the result and the pull request that shows it.
+  async function integrate(jobId, revision, receipt) {
+    const key = `integrate:${jobId}`;
+    if (record.get(key)?.state === 'done') return;
+    if (dryRun) { act(jobId, 'integrate', key, `would_record_integrated ${revision}`); return; }
+    record.begin({ key, object: jobId, action: 'integrate', input: `${revision} ${receipt}` });
+    try { await ops.integrated(jobId, revision, receipt); }
+    catch (error) { record.settle(key, 'retry', first(error.message)); throw error; }
+    record.settle(key, 'done', `${revision} ${receipt}`);
+    act(jobId, 'integrate', key, `integrated (${revision.slice(0, 12)} in ${receipt})`, 'integrated');
   }
 
   // `applied`, once per job: the pull request merged, or it closed and the base already holds its changes. Decisions are append-only.

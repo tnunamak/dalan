@@ -56,6 +56,8 @@ export function createStewardOps(deps, { policy, grantFile = defaultPath(deps.ho
     },
     submit: ({ payload, worker, execution }) => deps.submitFile(payload, worker, execution),
     decide: (id, decision, note) => deps.request('/decide', 'POST', { id, decision, note }, headers(id)),
+    // The owner's own record that the result was used: the merge commit and the pull request URL (Store.integrated).
+    integrated: (id, revision, receipt) => deps.request('/lifecycle', 'POST', { id, type: 'integrated', revision, receipt }, deps.operatorHeaders()),
   };
 }
 
