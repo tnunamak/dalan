@@ -17,11 +17,7 @@ function setup(t,{originalCommand=true}={}) {
   const db=new DatabaseSync(':memory:');
   t.after(()=>db.close());
   db.exec(`PRAGMA foreign_keys=ON;
-<<<<<<< HEAD
     CREATE TABLE assignments(request_id TEXT PRIMARY KEY,status TEXT NOT NULL DEFAULT 'queued',owner_hash TEXT,cancelled_at TEXT);
-=======
-    CREATE TABLE assignments(request_id TEXT PRIMARY KEY,status TEXT NOT NULL DEFAULT 'queued',owner_hash TEXT);
->>>>>>> origin/main
     CREATE TABLE owner_submit_commands(request_id TEXT PRIMARY KEY,key_digest TEXT,owner_hash TEXT,receipt TEXT);
     CREATE TABLE artifacts(id TEXT PRIMARY KEY,request_id TEXT,kind TEXT,path TEXT,size INTEGER,sha256 TEXT,sealed INTEGER,retention_until TEXT);
     CREATE TABLE reports(request_id TEXT PRIMARY KEY REFERENCES assignments(request_id),receipt_id TEXT NOT NULL UNIQUE,
