@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
+import { migrateW2ReturnJournal } from '../src/w2-return-journal.mjs';
 import { createW2InboxPositions,migrateW2InboxPositions } from '../src/w2-inbox-question.mjs';
 
 test('two installations advance independent owner recovery positions', t=>{
   const db=new DatabaseSync(':memory:');t.after(()=>db.close());
+  db.exec('CREATE TABLE assignments(request_id TEXT PRIMARY KEY)');
+  migrateW2ReturnJournal(db);
   migrateW2InboxPositions(db);
   const scope=(owner,installation,filter='notice')=>({owner,installation,stream:'fixture-stream',filter});
   const first=scope('owner-a','installation-1'),second=scope('owner-a','installation-2'),other=scope('owner-b','installation-1');
@@ -43,4 +46,81 @@ test('two installations advance independent owner recovery positions', t=>{
   events['owner-a'][2].kind='not valid';
   assert.throws(()=>api.read(first),/w2_inbox_bad_source/u);
   assert.equal(tx(()=>api.acknowledge(other,formerlySeen)).position,8);
+});
+
+
+test('native W2 recovery pages survive reopen without acknowledging another installation or arming delivery', async t=>{
+  const {mkdtempSync,rmSync}=await import('node:fs');
+  const {tmpdir}=await import('node:os');
+  const {join}=await import('node:path');
+  const {Store}=await import('../src/store.mjs');
+  const root=mkdtempSync(join(tmpdir(),'w2-inbox-positions-fixture-'));
+  const clock=()=>Date.UTC(2034,0,1);
+  const open=()=>new Store(join(root,'store.sqlite'),{now:clock});
+  let store=open();
+  t.after(()=>{store?.db.close();rmSync(root,{recursive:true,force:true});});
+  function reopen() {store.db.close();store=open();}
+
+  // Exercise the additive migration for an already-current database before native positions existed.
+  store.db.exec('DROP TABLE IF EXISTS w2_inbox_positions');
+  reopen();
+  assert.equal(typeof store.readW2InboxPage,'function','native W2 Store recovery must be wired');
+  assert.equal(store.db.prepare("SELECT count(*) n FROM pragma_table_info('w2_inbox_positions') WHERE name='request_id'").get().n,1);
+  const owner='owner-a-fixture', other='owner-b-fixture', job='w2-inbox-job-a', next='w2-inbox-job-b', legacy='w2-inbox-legacy';
+  function submit(id,token,w2=true) {
+    const payload={schema_version:1,request_id:id,inputs:[],brief:'Fictional recovery page',
+      execution_scope:'read-only',expected_output:'fixture only'};
+    const args=[payload,{mode:'none'},null,token,false,null,'normal',null,payload,null,'dot','worker'];
+    args[15]='fixture-submit';
+    if(w2)args[27]={kind:'owner-report',seconds:60,minimum_seconds:60};
+    store.submit(...args);
+  }
+  submit(job,owner);submit(next,other);submit(legacy,owner,false);
+
+  const first={installation:'install-1',harness:'fixture-harness',kind:'result_accepted'};
+  const second={...first,installation:'install-2'}, otherHarness={...first,harness:'second-harness'};
+  const all={installation:first.installation,harness:first.harness};
+  const utc=new Date(clock()).toISOString();
+  const event=kind=>store.db.prepare(`INSERT INTO continuing_events(request_id,kind,at,source)
+    VALUES(?,?,?,'inert-fixture')`).run(job,kind,utc).lastInsertRowid;
+  event('unknown-detached-v0');
+  const seal=event('accepted'); // Existing owner projection maps this to result_accepted.
+  const notifications=()=>store.db.prepare('SELECT count(*) n FROM notifications').get().n;
+  const positions=()=>store.db.prepare('SELECT count(*) n FROM w2_inbox_positions').get().n;
+  const before=notifications();
+  const read=(binding=first,limit=1)=>store.readW2InboxPage(job,owner,binding,{limit});
+  const ack=(page,binding=first)=>store.acknowledgeW2InboxPage(job,owner,binding,page);
+  assert.throws(()=>store.readW2InboxPage(job,other,first),/invalid owner capability/u);
+  assert.throws(()=>store.readW2InboxPage(legacy,owner,first),/w2_inbox_unavailable/u);
+  assert.throws(()=>store.readW2InboxPage(job,owner,{...first,harness:''}),/w2_inbox_invalid_binding/u);
+  assert.equal(store.continuingEvents(job,owner,{after:0}).events.some(x=>x.kind==='result_accepted'),true);
+  assert.equal(positions(),0,'read-only owner display and page preparation make no position');
+  const filtered=read();
+  assert.deepEqual(filtered.events,[]);
+  assert.equal(filtered.hasMore,true);
+  assert.equal(read(all,12).events.some(x=>x.kind==='unknown'),false);
+  for(const position of [second,otherHarness,all])assert.throws(()=>ack(filtered,position),/w2_inbox_snapshot_changed/u);
+  assert.throws(()=>store.acknowledgeW2InboxPage(next,other,first,filtered),/w2_inbox_snapshot_changed/u);
+  assert.throws(()=>store.inTransaction(()=>{ack(filtered);throw new Error('cut before commit');}),/cut before commit/u);
+  assert.equal(positions(),0);
+
+  assert.equal(ack(filtered).position,filtered.through);
+  const poison=read();
+  assert.deepEqual(poison.events,[]);
+  assert.equal(ack(poison).position,poison.through);
+  const boundary=read();
+  assert.deepEqual(boundary.events.map(x=>[x.sequence,x.kind]),[[Number(seal),'result_accepted']]);
+  event('progress');
+  assert.equal(ack(boundary).position,boundary.through);
+  reopen();
+  assert.equal(read().position,boundary.through);
+  assert.equal(ack(boundary).replayed,true);
+  assert.equal(read(second).position,0);
+  assert.equal(read(otherHarness).position,0);
+  assert.equal(read(all).position,0);
+  assert.equal(store.readW2InboxPage(next,other,first).position,0);
+  assert.equal(notifications(),before,'reading and acknowledging an inbox page must not queue a delivery');
+  store.db.prepare('DELETE FROM w2_return_binding WHERE request_id=?').run(job);
+  assert.equal(positions(),0,'cursor metadata is removed with its original W2 binding');
+  assert.throws(()=>read(),/w2_inbox_unavailable/u);
 });
