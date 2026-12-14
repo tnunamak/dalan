@@ -45,17 +45,9 @@ A hosted worker (ChatGPT, Claude, Muse and so on) cannot reach a computer behind
 
 Gozar supports Linux and macOS. On Windows (outside WSL) every route is refused.
 
-What each route needs, for the Dalan install you run:
+Which routes you see depends on what Dalan asks for and on what is set up on your computer. A service install asks for a stable address, so Gozar offers only routes that keep the same address across restarts. A trial (`dalan try --public`) accepts a temporary address, so its list can differ. Each offer says whether it needs an account, whether a relay can read your traffic, and what must be installed or signed in on this computer. Read that text before you approve. Routes that stop when the starting program stops, that use plain HTTP, or that only your private network can reach are not offered, because a hosted worker could not use them. Gozar's own documentation lists the providers it supports, with the setup and limits of each.
 
-| Route | Where Dalan uses it | What it needs |
-|---|---|---|
-| Tailscale Funnel | `dalan service install` and `dalan try --public` | A Tailscale account, the Tailscale client installed and signed in on this computer, and Funnel allowed on your tailnet. A service uses the first free port of 443, 8443 and 10000 that your Funnel policy allows. Tailscale ends the encrypted connection on your computer, so no relay reads your traffic. |
-| Your own HTTPS address | `dalan service install --public-url https://HOST` | No third-party account. You own the domain, the certificate and the reverse proxy. See [An existing reverse proxy](#an-existing-reverse-proxy) for every step. |
-| tunnl.gg | `dalan try --public` only (a temporary route) | OpenSSH on this computer and an SSH key that is registered to a free tunnl.gg account. The relay can read your traffic. |
-
-The Gozar library also knows other routes: localhost.run, ngrok, Cloudflare named tunnels, Tailscale Serve (your tailnet only) and a local-network interface (plain HTTP only). Dalan 0.9.76 cannot use them: Gozar's own route list, asked with Dalan's requirements, marks them as not met. For a service install, only Tailscale Funnel qualifies, plus your own address, which you give with `--public-url`. For a trial, Tailscale Funnel and tunnl.gg qualify. localhost.run does not provide the sign-in and streaming support Dalan needs. ngrok and Cloudflare routes live only while the app that started them keeps running, which Dalan's service and trial do not do. Tailscale Serve and the local network cannot be reached from the internet. If you need a route that Dalan does not offer, run your own proxy in front of it, as described next.
-
-Pass `--route NAME` to `dalan service install` or `dalan try --public` to choose a route by its name, for example `--route tailscale-funnel`, when more than one fits.
+Pass `--route NAME` to `dalan service install` or `dalan try --public` to choose an offered route by the name Gozar shows. If you already run an HTTPS address and a reverse proxy, you need no third-party route and no account: pass `--public-url https://HOST`, as described in [An existing reverse proxy](#an-existing-reverse-proxy).
 
 ### Optional checks
 
