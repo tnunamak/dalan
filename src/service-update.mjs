@@ -571,5 +571,5 @@ export function serviceStatus({ home }) {
       last_result = { status: 'unavailable', reason: 'malformed' };
     }
   }
-  return { version, auto_update: receipt.auto_update ?? false, steward: receipt.steward ?? false, last_result, failed_release: readFailed(home, { repo, version, receipt })?.version ?? null };
+  return { version, auto_update: receipt.auto_update ?? false, last_result, failed_release: readFailed(home, { repo, version, receipt })?.version ?? null };
 }
