@@ -6,7 +6,10 @@ import { callerRoutes, callerRouteLines } from '../src/caller-route-status.mjs';
 import { formatStatusSummary } from '../src/status-summary.mjs';
 
 const shipped = callerRoutes();
-assert(Array.isArray(shipped) && shipped.length === 4);
+// Each caller pairing qualifies its own route: one entry per shipped route record, none merged or dropped.
+const recordFiles = fs.readdirSync(new URL('../qualification/routes/', import.meta.url)).filter(f => f.endsWith('.json'));
+assert(Array.isArray(shipped) && shipped.length === recordFiles.length && shipped.length > 0);
+assert.equal(new Set(shipped.map(r => r.route_id)).size, shipped.length, 'one status entry per route');
 const codex = shipped.find(r => r.route_id === 'codex-lane');
 assert.equal(codex.qualified, false);
 assert.equal(codex.state, 'not_run');
