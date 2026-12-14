@@ -31,7 +31,7 @@ No file was edited and nothing was run. The only thing written was a temporary c
 - Line 67: "H is priority normal and L is priority background, and `caller_waiting` orders jobs only within H."
 - Line 182: "use outstanding admission sequence then stable ID for FIFO within each authorized class … Explicit request priority needs current operator/owner rules and quotas, not labels."
 - Amendment 1 falsifier, line 30: "Fail … if, within one D, a grant goes out of the order line 104 sets."
-- In code, `caller_waiting` is a flag the requester sets. `bin/dot-acp-agent.mjs:327` always sends `caller_waiting: true`.
+- In code, `caller_waiting` is a flag the requester sets. `bin/dot-acp-agent.mjs` always sends `caller_waiting: true`.
 - Why it matters: newly arriving waiting jobs can keep jumping ahead of a target in H. That breaks the 4(b+1) bound in line 188 ("a successful contender's retry joins behind the target, so it cannot restore b") and directly trips Amendment 1's falsifier.
 - The naming also flips line 182: "H,H,H,L … gives ordinary work every fourth compatible grant" becomes false once "normal" is H.
 - Smallest fix: drop the `caller_waiting` ordering, or make it an owner-ruled class with its own ring position. Map L as the body describes it, or update line 182 and the line 188 bound with a pointer.
@@ -70,7 +70,7 @@ No file was edited and nothing was run. The only thing written was a temporary c
 
 ## P2
 
-- **"Native protocol job" is never defined.** Line 30 refers to it "as Amendment 6 defines them", and line 67 uses it without a definition. It appears only in `scripts/conformance/README.md:41` (the `protocol-v0` profile), yet it decides which jobs need real stop proof. Fix: define it in Amendment 6 or cite that file.
+- **"Native protocol job" is never defined.** Line 30 refers to it "as Amendment 6 defines them", and line 67 uses it without a definition. It appears only in `scripts/conformance/README.md` (its `protocol-v0` profile section), yet it decides which jobs need real stop proof. Fix: define it in Amendment 6 or cite that file.
 - **Amendment 1 is inconsistent on two-principal approval.**
   - Line 27: "Where the pool operator is another principal, line 124 applies unchanged."
   - Line 29: "two-principal approval wait[s]."
@@ -84,7 +84,7 @@ No file was edited and nothing was run. The only thing written was a temporary c
 - **Amendment 5's presence source is not "human presence".** Line 59 uses a `UserPromptSubmit` hook that runs `dalan wake present`. Automated prompt injection fires that hook, and the model can run the CLI under the same user. That conflicts with line 438 ("model activity … is not consent"), line 510 ("positive paired human presence") and line 452 (same-UID is unqualified). Fix: label this source unqualified, or bind it to a credential the model cannot reach.
 - **Amendment 5's `wake on` gate is bridge-wide.** Line 59 says "live on the running bridge", but host receipt is a per-route property (lines 434–436). Fix: gate it per binding.
 - **Amendment 7 defers the clock-fault refusal, which other rules still require.** Lines 75 and 77 defer it "until a second Store or host". But line 716 (b02 632), which Amendment 4 applies to the pairing window, says "rolled-back … clocks leave fresh approval/proof held or return `clock_unverified`". Line 210 freezes rights below the persisted high-water on one Store. Fix: defer only the 30-second cross-component observation bound.
-- **Amendment 7 says slices 1–4 "stay offline fixtures in v1" (line 75), yet the same item requires "a test on live code" for `RollbackPastNewCommit`, `DoctorWritesStore` and `ServeSharedHomeTwice`.** All three are slice-3 mutants (`build-plan-w6.md:58`). Restore is also mandatory now, and #976 is a v1 feature.
+- **Amendment 7 says slices 1–4 "stay offline fixtures in v1" (line 75), yet the same item requires "a test on live code" for `RollbackPastNewCommit`, `DoctorWritesStore` and `ServeSharedHomeTwice`.** All three are slice-3 mutants (`build-plan-w6.md`, slice 3). Restore is also mandatory now, and #976 is a v1 feature.
 - **The execution graph (lines 354–361) is ambiguous (item c).** It groups only T-tests (T8 appears in two groups). It does not map the W1–W6 build-plan slices, Rv3-A–I (which line 411 requires for release), or the "refused until built" gates the amendments add. So "releases the unsettled slices in parallel" can be read in different ways. The four prerequisite receipts named on line 354 were not given to this review.
 
 ## P3
