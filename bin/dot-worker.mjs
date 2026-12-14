@@ -865,7 +865,7 @@ async function main() {
       else if(action==='remove'&&name&&workerArg===undefined) result=await request('/tools/remove','POST',{name},headers);
       else if((action==='grant'||action==='revoke')&&name&&workerArg&&!extra.length) result=await request('/tools/'+action,'POST',{name,worker:workerArg},headers);
       else throw new Error(usage);
-      if(!json&&action==='list') { result=result.tools.length?result.tools.map(t=>`${t.name} [${t.class}${t.enabled?'':', disabled'}] ${t.schema_hash.slice(0,12)} workers: ${t.workers.join(', ')||'none'}${t.uncertain?`, ${t.uncertain} message(s) may have been delivered and are not retried`:''}`).join('\n'):'no registered tools'; plainOutput=true; }
+      if(!json&&action==='list') { result=result.tools.length?result.tools.map(t=>`${t.name} [${t.class}${t.read_only_declaration?', declared read-only; not executable':''}${t.enabled?'':', disabled'}] ${t.schema_hash.slice(0,12)} workers: ${t.workers.join(', ')||'none'}${t.uncertain?`, ${t.uncertain} message(s) may have been delivered and are not retried`:''}`).join('\n'):'no registered tools'; plainOutput=true; }
       break;
     }
     case 'recent-jobs': {

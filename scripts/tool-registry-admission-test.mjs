@@ -94,3 +94,73 @@ test('one worker over its budget does not use up another worker\'s budget', asyn
   assert.equal(await outcome(registry.callTool({ worker: 'quiet', tool: 'missing_tool', class: 'read', args: {} })), 'tool_unavailable');
   assert.equal(refusalCount(store, 'quiet'), 0);
 });
+
+function declarationFixture(t, { omitDeclarationValidator = false } = {}) {
+  const store = new Store(':memory:');
+  t.after(() => store.db.close());
+  const time = Date.parse('2026-12-14T00:00:00Z');
+  const runs = [], logged = [];
+  const command = { effectClass: 'write', commandHandler: true, configKeys: ['argv'],
+    run: async ({ args }) => { runs.push(args); return { echoed: args.text }; } };
+  if (!omitDeclarationValidator) command.validateReadOnlyDeclaration = ({ argv }) => {
+    if (!Array.isArray(argv) || !argv.length) throw new RegistryError('invalid_tool', 'missing declaration argv');
+  };
+  const registry = createToolRegistry({ store, now: () => time, handlers: { command }, audit: row => logged.push(row) });
+  const unchanged = { name: 'fixture_command', description: 'A synthetic handler', class: 'write', inputSchema: schema,
+    handler: { kind: 'command', argv: ['fictional_noop'] } };
+  return { registry, unchanged, runs, logged, time };
+}
+
+test('AnOwnerDeclarationCannotFallBackToRunnableValidation', t => {
+  const { registry, unchanged } = declarationFixture(t, { omitDeclarationValidator: true });
+  assert.throws(() => registry.registerOwner({ ...unchanged, class: 'read' }),
+    error => error instanceof RegistryError && /declaration shape validator is unavailable/.test(error.message));
+  assert.equal(registry.getTool(unchanged.name), null);
+});
+
+test('OwnerDeclaredCommandIsAuditedButNeverRunnable', async t => {
+  const { registry, unchanged, runs, logged, time } = declarationFixture(t);
+  registry.register(unchanged);
+  registry.grant(unchanged.name, 'dot');
+  const oldCatalog = registry.listTools('dot').tools[0];
+  const call = (toolClass, schema_hash, idempotency_key, worker='dot') =>
+    registry.callTool({ tool: unchanged.name, worker, class: toolClass, schema_hash, idempotency_key, args: { text: 'fictional' } });
+  assert.equal((await call('write', oldCatalog.schema_hash, 'already-approved')).result.echoed, 'fictional');
+  registry.remove(unchanged.name);
+
+  const ownerRegister = registry.registerOwner ?? registry.register;
+  const registered = ownerRegister({ ...unchanged, class: 'read',
+    declared_by: 'untrusted-payload', declared_at: 'not-the-server-clock' });
+  const declaration = { status: 'owner_declared_unenforced', declared_class: 'read',
+    declared_by: 'authenticated_operator', declared_at: new Date(time).toISOString() };
+  assert.equal(registered.class, 'write');
+  assert.deepEqual(registered.read_only_declaration, declaration);
+  assert.equal(registry.listTools('dot').tools.length, 0, 'an owner declaration is not a worker grant');
+  assert.equal(registry.getTool(unchanged.name).handler.kind, 'owner_read_only_declaration');
+  assert(!JSON.stringify(registry.getTool(unchanged.name)).includes('fictional_noop'), 'non-executable metadata must not store an argv');
+  registry.grant(unchanged.name, 'dot');
+  const visible = registry.listTools('dot').tools[0];
+  assert.equal(visible.class, 'write');
+  assert.deepEqual(visible.read_only_declaration, declaration);
+  assert.notEqual(visible.schema_hash, oldCatalog.schema_hash);
+  assert.equal(await outcome(call('write', oldCatalog.schema_hash, 'old-catalog')), 'stale_registry');
+  assert.equal(await outcome(call('read', visible.schema_hash)), 'wrong_class');
+  assert.equal(await outcome(call('write', visible.schema_hash)), 'invalid_arguments');
+  assert.equal(await outcome(call('write', visible.schema_hash, 'must-not-run')), 'read_only_not_enforced');
+  assert.equal(await outcome(call('read', visible.schema_hash, undefined, 'other')), 'tool_unavailable');
+  assert.equal(runs.length, 1);
+  assert(logged.some(row => row.kind === 'register' && row.outcome === 'owner_declared_unenforced' &&
+    row.schema_hash === registered.schema_hash));
+  assert(!JSON.stringify(logged).includes('fictional'));
+});
+
+test('OrdinaryRegistryEntryCannotForgeAnOwnerDeclaration', t => {
+  const { registry, unchanged } = declarationFixture(t);
+  assert.throws(() => registry.register({ ...unchanged, class: 'read',
+    read_only_declaration: { declared_by: 'authenticated_operator' } }),
+    error => error instanceof RegistryError && error.code === 'invalid_tool');
+  assert.throws(() => registry.register({ ...unchanged,
+    handler: { kind: 'owner_read_only_declaration', declaration: { declared_class: 'read' } } }),
+    error => error instanceof RegistryError && error.code === 'unknown_handler_kind');
+  assert.equal(registry.getTool(unchanged.name), null);
+});
