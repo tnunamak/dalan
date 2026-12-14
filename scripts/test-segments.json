@@ -564,5 +564,11 @@
   "node --test scripts/w6-r3-direct-intent-w7.test.mjs",
   "node --test scripts/w6-r3-origin-recipient-proof.test.mjs",
   "node --test scripts/w6-r3-tenant-enrollment.test.mjs",
-  "node --test scripts/dalan-service-readiness-test.mjs"
+  "node --test scripts/dalan-service-readiness-test.mjs",
+  "node --test scripts/w1-allocation-test.mjs",
+  "node --test scripts/w1-clock-hold-test.mjs",
+  "node --test scripts/w1-debt-retirement-test.mjs",
+  "node --test scripts/w1-disclosure-fence-test.mjs",
+  "node --test scripts/w1-finish-exchange-test.mjs",
+  "node --test scripts/w1-pickup-observation-test.mjs"
 ]
