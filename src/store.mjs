@@ -692,6 +692,8 @@ export class Store {
     const ms=at===null?NaN:Date.parse(at);
     return Number.isFinite(ms)?ms:null;
   }
+  /** v3:475: retire expired reserved effects; unknown outcomes only get their expiry noted. Called from the bridge maintenance tick. */
+  sweepW2Effects() { return this.w2Effects.retireExpired(); }
   // Join the caller's transaction (touch runs inside claim admission) or open one, so check and write share one snapshot.
   inTransaction(fn) { return this.db.isTransaction?fn():this.transaction(fn); }
   transaction(fn) {

@@ -18,7 +18,7 @@ export const ATTENTION_WINDOW_MS=DAY_MS;
 /** v3:358 states that count against a cap. rejected_before_accept releases credit; held, suppressed and expired never counted. */
 export const COUNTING_STATES=Object.freeze(['reserved','sending','host_accepted','turn_started','used','uncertain']);
 export const ALLOWED_TRANSITIONS=Object.freeze({
-  reserved:['sending','held','suppressed','expired'],
+  reserved:['sending','held','suppressed','expired','retired'],
   sending:['rejected_before_accept','host_accepted','uncertain'],
   host_accepted:['turn_started','uncertain'],
   turn_started:['used'],
@@ -37,10 +37,10 @@ const COUNTING_SQL=COUNTING_STATES.map(s=>`'${s}'`).join(',');
 const requireTransaction=db=>{ if(!db.isTransaction) throw new Error('w2_transaction_required'); };
 
 export function migrateW2Effects(db) {
+  upgradeEffectsTable(db);
   db.exec(`
     CREATE TABLE IF NOT EXISTS w2_bindings(
-      binding_id TEXT PRIMARY KEY, owner_ref TEXT NOT NULL,
-      kind TEXT NOT NULL CHECK(kind IN ('continue','attention')), route TEXT NOT NULL,
+      binding_id TEXT PRIMARY KEY, owner_ref TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('continue','attention')), route TEXT NOT NULL,
       generation INTEGER NOT NULL CHECK(generation>=1), enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),
       max_unit_cost INTEGER NOT NULL CHECK(max_unit_cost>=0), created_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL,
       UNIQUE(owner_ref,kind,route));
@@ -51,8 +51,9 @@ export function migrateW2Effects(db) {
       body_digest TEXT NOT NULL, root_ref TEXT NOT NULL, caller TEXT NOT NULL CHECK(caller IN ('receiver','native')),
       installation_id TEXT, incarnation INTEGER, session_id TEXT, stop_generation TEXT,
       cost INTEGER NOT NULL CHECK(cost>=0),
-      state TEXT NOT NULL CHECK(state IN ('reserved','sending','rejected_before_accept','host_accepted','turn_started','used','uncertain','held','suppressed','expired')),
+      state TEXT NOT NULL CHECK(state IN ('reserved','sending','rejected_before_accept','host_accepted','turn_started','used','uncertain','held','suppressed','expired','retired')),
       reason TEXT, ready_ms INTEGER NOT NULL, expires_ms INTEGER NOT NULL, reserved_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL,
+      expiry_noted_ms INTEGER,
       UNIQUE(owner_ref,request_id,revision,event_id,action_kind));
     CREATE INDEX IF NOT EXISTS w2_effects_window ON w2_effects(owner_ref,action_kind,reserved_ms);
     CREATE INDEX IF NOT EXISTS w2_effects_root ON w2_effects(owner_ref,action_kind,root_ref);
@@ -89,6 +90,29 @@ export function recordJobChain(db,{requestId,parentId=null,now=Date.now()}) {
   const parent=parentId&&db.prepare('SELECT root_id,depth FROM w2_job_chain WHERE request_id=?').get(parentId);
   const {root,depth}=parent?{root:parent.root_id,depth:parent.depth+1}:walkChain(db,requestId);
   db.prepare('INSERT INTO w2_job_chain(request_id,root_id,depth,parent_id,at_ms) VALUES(?,?,?,?,?)').run(requestId,root,depth,parentId,now);
+}
+
+/** A ledger table written before `retired` existed carries the old state CHECK: copy it into the current shape once. */
+function upgradeEffectsTable(db) {
+  const sql=db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='w2_effects'").get()?.sql;
+  if(!sql||sql.includes("'retired'")) return;
+  db.exec('DROP INDEX IF EXISTS w2_effects_window; DROP INDEX IF EXISTS w2_effects_root; ALTER TABLE w2_effects RENAME TO w2_effects_pre_retired');
+  db.exec(`CREATE TABLE w2_effects(
+      effect_key TEXT PRIMARY KEY, owner_ref TEXT NOT NULL, request_id TEXT NOT NULL, revision INTEGER NOT NULL,
+      event_id TEXT NOT NULL, action_kind TEXT NOT NULL CHECK(action_kind IN ('continue','attention')),
+      binding_id TEXT NOT NULL REFERENCES w2_bindings(binding_id), generation INTEGER NOT NULL,
+      body_digest TEXT NOT NULL, root_ref TEXT NOT NULL, caller TEXT NOT NULL CHECK(caller IN ('receiver','native')),
+      installation_id TEXT, incarnation INTEGER, session_id TEXT, stop_generation TEXT,
+      cost INTEGER NOT NULL CHECK(cost>=0),
+      state TEXT NOT NULL CHECK(state IN ('reserved','sending','rejected_before_accept','host_accepted','turn_started','used','uncertain','held','suppressed','expired','retired')),
+      reason TEXT, ready_ms INTEGER NOT NULL, expires_ms INTEGER NOT NULL, reserved_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL,
+      expiry_noted_ms INTEGER,
+      UNIQUE(owner_ref,request_id,revision,event_id,action_kind));
+    INSERT INTO w2_effects(effect_key,owner_ref,request_id,revision,event_id,action_kind,binding_id,generation,body_digest,root_ref,caller,installation_id,
+      incarnation,session_id,stop_generation,cost,state,reason,ready_ms,expires_ms,reserved_ms,updated_ms)
+      SELECT effect_key,owner_ref,request_id,revision,event_id,action_kind,binding_id,generation,body_digest,root_ref,caller,installation_id,
+      incarnation,session_id,stop_generation,cost,state,reason,ready_ms,expires_ms,reserved_ms,updated_ms FROM w2_effects_pre_retired;
+    DROP TABLE w2_effects_pre_retired;`);
 }
 
 const bindingIdOf=(owner,kind,route)=>'bind_'+sha(JSON.stringify([owner,kind,route])).slice(0,32);
@@ -162,6 +186,8 @@ export function createW2Effects({db,clock,rootOf,readyOf,gates=w2Gates}) {
     // upgrade path already does. A continuation never switches.
     const written=db.prepare('SELECT binding_id,state FROM w2_effects WHERE owner_ref=? AND request_id=? AND event_id=? AND action_kind=? ORDER BY revision DESC LIMIT 1')
       .get(owner,requestId,eventId,kind);
+    // v3:475: a retired occurrence keeps its dedup row and is never fresh again, on any route, revision or digest.
+    if(written?.state==='retired') return {state:'refused',reason:'occurrence_retired',replayed:false};
     if(written&&written.binding_id!==binding?.binding_id&&!(kind==='attention'&&written.state==='rejected_before_accept'))
       return {state:'refused',reason:'occurrence_route_switch_refused',replayed:false};
     const existing=db.prepare('SELECT * FROM w2_effects WHERE owner_ref=? AND request_id=? AND revision=? AND event_id=? AND action_kind=?')
@@ -222,10 +248,21 @@ export function createW2Effects({db,clock,rootOf,readyOf,gates=w2Gates}) {
     const now=clock(), current=row(effectKey);
     if(!current||current.state!=='reserved') return false;
     if(now>=current.expires_ms) {
-      db.prepare("UPDATE w2_effects SET state='expired',reason='inbox_only:window_expired',updated_ms=? WHERE effect_key=? AND state='reserved'").run(now,effectKey);
+      db.prepare("UPDATE w2_effects SET state='retired',reason='inbox_only:window_expired',updated_ms=? WHERE effect_key=? AND state='reserved'").run(now,effectKey);
       return false;
     }
     return db.prepare("UPDATE w2_effects SET state='sending',updated_ms=? WHERE effect_key=? AND state='reserved'").run(now,effectKey).changes===1;
+  }
+
+  /** v3:475 sweep, run from the bridge's maintenance tick. A reserved effect past its permit time is retired: an irreversible
+   *  no-dispatch state (no edge leaves it, markSending refuses it). The row stays as the dedup fence. An effect whose acceptance is
+   *  unknown (sending, uncertain) only gets its expiry noted: unknown stays unknown, never a negative. The permit time never moves. */
+  function retireExpired(now=clock()) {
+    const retired=db.prepare("UPDATE w2_effects SET state='retired',reason='inbox_only:window_expired',updated_ms=? WHERE state='reserved' AND expires_ms<=?")
+      .run(now,now).changes;
+    const noted=db.prepare("UPDATE w2_effects SET expiry_noted_ms=? WHERE state IN ('sending','uncertain') AND expires_ms<=? AND expiry_noted_ms IS NULL")
+      .run(now,now).changes;
+    return {retired,noted};
   }
 
   /** Compare-and-set along an allowed edge. False when the row is not in `from`; throws on an edge that does not exist. */
@@ -278,5 +315,5 @@ export function createW2Effects({db,clock,rootOf,readyOf,gates=w2Gates}) {
     return out;
   }
 
-  return {bind,reserve,markSending,transition,startRead,status,get:row};
+  return {bind,reserve,markSending,transition,startRead,status,retireExpired,get:row};
 }

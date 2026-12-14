@@ -115,7 +115,7 @@ test('markSending is durable before invocation; uncertain keeps its credit; reje
 test('a reservation past its window cannot start sending and becomes expired', t => {
   const {effects,state,reserve}=ledger(t);
   const c=reserve({job:4}); state.now+=W2_LIMITS.continue.windowMs;
-  assert.equal(effects.markSending(c.effectKey),false); assert.equal(effects.get(c.effectKey).state,'expired');
+  assert.equal(effects.markSending(c.effectKey),false); assert.equal(effects.get(c.effectKey).state,'retired');
 });
 
 test('refused transitions throw; no edge leaves uncertain to a retry', t => {

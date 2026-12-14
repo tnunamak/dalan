@@ -3720,6 +3720,7 @@ function settleDeadlines() {
 function maintain() {
   if(sealing())return;
   try { settleDeadlines(); } catch(error) { log({kind:'settlement_drain_error',reason:error.message}); }
+  try { store.sweepW2Effects(); } catch(error) { log({kind:'w2_effect_retire_error',reason:String(error?.message).slice(0,200)}); }
   try {
     for(const requestId of store.dueFacadeWithdrawals()) {
       try {

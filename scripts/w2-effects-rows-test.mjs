@@ -92,3 +92,67 @@ test('W2a-33: the chain root follows follows, revises and after links; root and 
   assert.equal(store.w2ChainRoot('job-dddd'),'job-aaaa','a removed link row does not turn the job into a fresh root');
 
 });
+
+test('W2a-62: the sweep retires an expired reserved effect for good, keeps the dedup row and never moves the permit time', t => {
+  const {effects,state,reserve,tx,db}=ledger(t);
+  const a=reserve({job:1}), expires=effects.get(a.effectKey).expires_ms;
+  state.now+=5*MIN; assert.equal(reserve({job:1}).replayed,true);
+  assert.equal(effects.get(a.effectKey).expires_ms,expires,'a replay does not extend the permit time');
+  assert.deepEqual(effects.retireExpired(),{retired:0,noted:0},'nothing is due yet');
+  state.now=expires;
+  assert.deepEqual(effects.retireExpired(),{retired:1,noted:0});
+  const row=effects.get(a.effectKey);
+  assert.deepEqual([row.state,row.reason],['retired','inbox_only:window_expired']);
+  assert.equal(effects.markSending(a.effectKey),false,'a retired effect can never dispatch');
+  for(const to of ['sending','host_accepted','reserved','held']) assert.throws(()=>effects.transition(a.effectKey,'retired',to),/w2_effect_transition_refused/);
+  assert.equal(W.ALLOWED_TRANSITIONS.retired,undefined);
+  for(const over of [{},{route:'r2'},{revision:1},{bodyDigest:digest('other')}]) {
+    const again=reserve({job:1,...over});
+    assert.deepEqual([again.state,again.reason],['refused','occurrence_retired'],'a retired occurrence is never fresh: '+JSON.stringify(over));
+  }
+  assert.equal(db.prepare('SELECT count(*) n FROM w2_effects').get().n,1);
+  assert.deepEqual(effects.retireExpired(),{retired:0,noted:0},'a second sweep changes nothing');
+  void tx;
+});
+
+test('W2a-62: an unknown outcome stays unknown after expiry; only the expiry is noted', t => {
+  const {effects,state,reserve,db}=ledger(t);
+  const unknown=reserve({job:1}); effects.markSending(unknown.effectKey); effects.transition(unknown.effectKey,'sending','uncertain','send_unconfirmed');
+  const sending=reserve({job:2}); effects.markSending(sending.effectKey);
+  const accepted=reserve({job:3}); effects.markSending(accepted.effectKey); effects.transition(accepted.effectKey,'sending','host_accepted');
+  state.now+=W.W2_LIMITS.continue.windowMs;
+  assert.deepEqual(effects.retireExpired(),{retired:0,noted:2});
+  assert.deepEqual([effects.get(unknown.effectKey).state,effects.get(unknown.effectKey).reason],['uncertain','send_unconfirmed']);
+  assert.equal(effects.get(sending.effectKey).state,'sending');
+  assert.equal(effects.get(accepted.effectKey).state,'host_accepted');
+  assert.equal(effects.get(unknown.effectKey).expiry_noted_ms,state.now);
+  const noted=state.now; state.now+=MIN; effects.retireExpired();
+  assert.equal(effects.get(unknown.effectKey).expiry_noted_ms,noted,'the note is written once');
+  assert.equal(effects.status('o').continue.owner_24h.used,3,'unknown outcomes keep their credit');
+  assert.equal(reserve({job:1}).replayed,true,'the unknown effect still replays as itself');
+  void db;
+});
+
+test('W2a-62: the bridge maintenance tick calls the sweep', async () => {
+  const {readFileSync}=await import('node:fs');
+  const server=readFileSync(new URL('../src/server.mjs',import.meta.url),'utf8');
+  const maintain=server.slice(server.indexOf('function maintain()'),server.indexOf('function maintain()')+700);
+  assert.match(maintain,/store\.sweepW2Effects\(\)/);
+});
+
+test('W2a-62: a ledger table from before retired existed is upgraded in place with its rows kept', t => {
+  const db=new DatabaseSync(':memory:'); t.after(()=>db.close());
+  W.migrateW2Effects(db);
+  db.exec('DROP TABLE w2_effects');
+  db.exec(`CREATE TABLE w2_effects(effect_key TEXT PRIMARY KEY, owner_ref TEXT NOT NULL, request_id TEXT NOT NULL, revision INTEGER NOT NULL,
+    event_id TEXT NOT NULL, action_kind TEXT NOT NULL, binding_id TEXT NOT NULL, generation INTEGER NOT NULL, body_digest TEXT NOT NULL, root_ref TEXT NOT NULL,
+    caller TEXT NOT NULL, installation_id TEXT, incarnation INTEGER, session_id TEXT, stop_generation TEXT, cost INTEGER NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('reserved','sending','rejected_before_accept','host_accepted','turn_started','used','uncertain','held','suppressed','expired')),
+    reason TEXT, ready_ms INTEGER NOT NULL, expires_ms INTEGER NOT NULL, reserved_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL,
+    UNIQUE(owner_ref,request_id,revision,event_id,action_kind))`);
+  db.prepare("INSERT INTO w2_bindings VALUES('b','o','continue','r',1,1,5,1,1)").run();
+  db.prepare("INSERT INTO w2_effects VALUES('k','o','r',0,'e','continue','b',1,'d','r','receiver',NULL,NULL,NULL,NULL,1,'reserved',NULL,1,2,1,1)").run();
+  W.migrateW2Effects(db);
+  assert.equal(db.prepare("SELECT state FROM w2_effects WHERE effect_key='k'").get().state,'reserved');
+  db.prepare("UPDATE w2_effects SET state='retired' WHERE effect_key='k'").run();
+});
