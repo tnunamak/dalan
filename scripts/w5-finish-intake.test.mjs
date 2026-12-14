@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { constants as sqlite } from 'node:sqlite';
+import { fixtureEdit } from '../src/test-support/witnessed-db.mjs';
 
 // Model file data and directory entries separately. No disk or host process is started.
 const root='/fixture-w5-artifacts';
@@ -195,8 +196,10 @@ function fixture(t) {
     // seeds fixed keys independently, so replace only those insert conflicts.
     const fresh=new Store(':memory:',opts);
     t.after(()=>fresh.db.close());
-    const applied=fresh.db.applyChangeset(session.changeset(),{onConflict:kind=>kind===sqlite.SQLITE_CHANGESET_CONFLICT
-      ?sqlite.SQLITE_CHANGESET_REPLACE:sqlite.SQLITE_CHANGESET_ABORT});
+    // A restart restores rows the first Store already committed under its witness, so the guard triggers are suspended
+    // for exactly this restore (fixtureEdit) and reinstalled before the fresh Store is used.
+    const applied=fixtureEdit(fresh.db,()=>fresh.db.applyChangeset(session.changeset(),{onConflict:kind=>kind===sqlite.SQLITE_CHANGESET_CONFLICT
+      ?sqlite.SQLITE_CHANGESET_REPLACE:sqlite.SQLITE_CHANGESET_ABORT}));
     assert.equal(applied,true,'the committed rows must restore without a foreign key or data conflict');
     return fresh;
   };
