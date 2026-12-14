@@ -3,6 +3,16 @@
 // (systemMessage) and to Claude (additionalContext). `dalan inbox --notice` decides what is new and records it before it
 // answers. With no dalan on PATH, no bridge, or nothing new, this prints nothing and exits 0, so a session always starts.
 import {execFile} from 'node:child_process';
+import fs from 'node:fs';
+
+// Tell the bridge which session this Claude Code process runs now (it changes on resume, clear and compact), so a finished job
+// can wake it after the process exits. Only the fallback for CLAUDE_CODE_SESSION_ID. Silent on any failure.
+try {
+  const input=JSON.parse(fs.readFileSync(0,'utf8'));
+  if(typeof input.session_id==='string') execFile('dalan',['wake','record','--session',input.session_id,
+    ...(typeof input.transcript_path==='string'?['--transcript',input.transcript_path]:[]),
+    ...(typeof input.cwd==='string'?['--cwd',input.cwd]:[]),'--json'],{timeout:5000},()=>{});
+} catch {}
 
 execFile('dalan',['inbox','--notice','--json'],{timeout:10_000,maxBuffer:1<<20},(_error,stdout)=>{
   let notice=null;
