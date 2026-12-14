@@ -27,6 +27,10 @@ const at = (now,offset=0,uncertainty=0) => ({trusted:true,now,offset,uncertainty
 const settings = { homes:[home,otherHome],actors:[alice,operator,pool,worker,recipient,requester,bob,otherPool],invitations:[invite,second] };
 const fixture = (settingsOverride={}, journal=createFixtureJournal(), enabled=true) =>
   createEnrollmentFixture({ ...settings,...settingsOverride }, { enabled,journal });
+const availability = (inspected,status,overrides={}) => ({
+  ...worker,status,homeGeneration:plan.generation,inspectedDigest:inspected.digest,
+  observedAt:1998,validUntil:2000,...overrides,
+});
 
 test('EnrollmentKeepsTenantsAndRolesSeparate', () => {
   const harness = fixture();
@@ -52,7 +56,7 @@ test('EnrollmentBindsInspectedPlanAndNamedDefault', () => {
   const harness = fixture();
   const inspected = harness.inspect(alice,plan);
   assert.equal(inspected.status,'inspected');
-  const asleep = [{ id:'worker-a',status:'asleep' },{ id:'worker-b',status:'ready' }];
+  const asleep = [availability(inspected,'asleep'),{ id:'worker-b',status:'ready' }];
   assert.equal(harness.commit(alice,plan,inspected.digest,at(1999),asleep).status,'wait','RerouteSleepingDefault');
   assert.deepEqual(harness.commit(alice,plan,inspected.digest,at(1999),asleep),
     { status:'wait',worker:'worker-a',validUntil:2000 });
@@ -65,7 +69,7 @@ test('EnrollmentBindsInspectedPlanAndNamedDefault', () => {
     const replacement = fixture({ homes:[changed,otherHome] });
     assert.equal(replacement.commit(alice,plan,inspected.digest,at(1999),asleep).status,'refused');
   }
-  const ready = harness.commit(alice,plan,inspected.digest,at(1999),[{ id:'worker-a',status:'ready' }]);
+  const ready = harness.commit(alice,plan,inspected.digest,at(1999),[availability(inspected,'ready')]);
   assert.deepEqual(ready,{ status:'recorded-preview',worker:'worker-a',validUntil:2000 });
   assert.deepEqual(harness.commit(alice,plan,inspected.digest,at(2000),asleep),{ status:'refused' });
 });
@@ -129,4 +133,50 @@ test('A revoked enrollment generation does not restore earlier rights', () => {
   const restarted = fixture({ actors:settings.actors.map(a=>a.id===pool.id?replaced:a) },journal);
   assert.equal(restarted.pairing(replaced,invite.ref).status,'refused');
   assert.equal(restarted.accept(replaced,invite.ref,at(1003)).status,'refused');
+});
+
+test('NamedWorkerReadinessBindsCurrentScopedObservation', () => {
+  const harness=fixture(), inspected=harness.inspect(alice,plan);
+  const clock=at(1999), candidate=availability(inspected,'ready');
+  const attempt=workers=>harness.commit(alice,plan,inspected.digest,clock,workers);
+  assert.deepEqual(attempt([candidate]),{ status:'recorded-preview',worker:worker.id,validUntil:2000 });
+  assert.deepEqual(attempt([{ id:worker.id,status:'ready' }]),{ status:'refused' },
+    'ID-only readiness is not a qualified observation');
+  for(const change of [
+    { tenant:otherHome.tenant },{ home:otherHome.home },{ role:'operator' },{ generation:2 },
+    { homeGeneration:2 },{ inspectedDigest:'another-inspection' },
+  ]) {
+    assert.deepEqual(attempt([{ ...candidate,...change }]),{ status:'refused' },Object.keys(change)[0]);
+  }
+  const updatedWorker={ ...worker,generation:2 };
+  const restarted=fixture({ actors:settings.actors.map(a=>a.id===worker.id?updatedWorker:a) });
+  const updated=restarted.inspect(alice,plan);
+  assert.notEqual(updated.digest,inspected.digest);
+  assert.deepEqual(restarted.commit(alice,plan,updated.digest,clock,[
+    availability(updated,'ready'),
+  ]),{ status:'refused' },'new inspection does not refresh old worker-generation evidence');
+});
+
+test('NamedWorkerReadinessHasStrictWindowAndNoAmbiguousFallback', () => {
+  const harness=fixture(), inspected=harness.inspect(alice,plan);
+  const candidate=availability(inspected,'ready');
+  const now=at(1999), attempt=workers=>harness.commit(alice,plan,inspected.digest,now,workers);
+  for(const row of [
+    { ...candidate,observedAt:2000 },
+    { ...candidate,validUntil:1999 },
+    { ...candidate,validUntil:2001 },
+    { ...candidate,observedAt:undefined },
+    { ...candidate,status:'unknown' },
+  ]) assert.deepEqual(attempt([row]),{ status:'refused' });
+  assert.deepEqual(attempt([candidate,candidate]),{ status:'refused' });
+  assert.deepEqual(attempt([{ ...candidate,id:'worker-b' }]),{ status:'refused' });
+  assert.deepEqual(attempt([availability(inspected,'asleep'),{ ...candidate,id:'worker-b' }]),
+    { status:'wait',worker:worker.id,validUntil:2000 });
+  const earlier=at(1998);
+  const earlierHarness=fixture();
+  assert.deepEqual(earlierHarness.commit(alice,plan,inspected.digest,earlier,[
+    availability(inspected,'asleep',{ validUntil:1999 }),
+  ]),{ status:'wait',worker:worker.id,validUntil:1999 });
+  assert.deepEqual(fixture({},createFixtureJournal(),false).commit(alice,plan,inspected.digest,now,[candidate]),
+    { status:'disabled' });
 });

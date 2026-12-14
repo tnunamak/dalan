@@ -116,9 +116,14 @@ export function createEnrollmentFixture(config, { enabled = false,journal = crea
         const matches = Array.isArray(workers) ? workers.filter(row => row?.id === p.defaultWorker) : [];
         if (matches.length !== 1) return REFUSED;
         const [worker] = matches;
-        if (worker.status === 'asleep') return { status:'wait',worker:p.defaultWorker,validUntil:p.validUntil };
+        // A synthetic availability observation does not qualify by name alone.
+        // Bind it to the currently inspected actor and plan; it is not a grant.
+        if (!sameActor(actors.get(p.defaultWorker),worker) || worker.homeGeneration !== p.generation ||
+            worker.inspectedDigest !== digest || !tick(worker.observedAt) || !tick(worker.validUntil) ||
+            worker.observedAt > clock.now || clock.now >= worker.validUntil || worker.validUntil > p.validUntil) return REFUSED;
+        if (worker.status === 'asleep') return { status:'wait',worker:p.defaultWorker,validUntil:worker.validUntil };
         if (worker.status !== 'ready') return REFUSED;
-        return { status:'recorded-preview',worker:p.defaultWorker,validUntil:p.validUntil };
+        return { status:'recorded-preview',worker:p.defaultWorker,validUntil:worker.validUntil };
       });
     },
     accept(actor,ref,clock,cut) {
