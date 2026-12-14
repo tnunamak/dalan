@@ -12,7 +12,8 @@ import { workGrantProblem } from './publication-authority.mjs';
 import { adviceFor } from './requester-advice.mjs';
 import { writableScope } from './workspace.mjs';
 import { selectUploadedPatch } from './uploaded-apply-patch.mjs';
-import { PUBLICATION_LOG, recordPublication } from './forge-verification.mjs';
+import { PUBLICATION_LOG, nextGeneration, recordPublication } from './forge-verification.mjs';
+import { encodePublicationRef } from './publication-ref.mjs';
 
 // What Dalan itself established at publication, by its closed reason codes only. The forge's CI on this draft is a separate check.
 export function publicationVerificationLine(verification) {
@@ -255,7 +256,8 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
         ...(movedLines??[publicationVerificationLine(got.report?.delegated_result?.verification)])].join('\n\n');
       const baseAdvance=baseAdvanceFor?.(repo);
       Object.assign(result,await materializePatch({dir,temp,body,sha256:art.sha256,baseSha:base_sha,files:result.files,commitDate,
-        repo,branch:decision.branch,title,buildDescription,introduction,fetchBase,quietFetch,prBase,baseAdvance,budget,
+        repo,branch:decision.branch,title,buildDescription,introduction,fetchBase,quietFetch,prBase,baseAdvance,
+        generationFor:head=>nextGeneration(grantFile,{request_id:id,repo,patch_sha256:art.sha256},head),budget,
         rememberCleanup:()=>{ cleanupPending=true; },recheck:async(phase='push')=>{
           const current=await budget.read(signal=>recheck({signal}));
           const after=phase==='pr' ? 'the branch was pushed, so it exists, but no draft pull request was opened' : 'nothing pushed';
@@ -285,7 +287,7 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
     if(result.pr_url) {
       // The binding later reads of the forge's checks use: this job's sealed patch became this exact head SHA.
       // A failed write is reported, never hidden, and never undoes the draft.
-      try { recordPublication(grantFile,{request_id:id,repo,patch_sha256:art.sha256,branch:result.branch,pr_url:result.pr_url,head_sha:result.verified_head_sha,
+      try { recordPublication(grantFile,{request_id:id,repo,patch_sha256:art.sha256,branch:result.branch,pr_url:result.pr_url,head_sha:result.verified_head_sha,generation:result.generation,
         ...(result.base_moved?{base_moved:result.base_moved,verification_current:false}:{})}); }
       catch(error) { result.audit_error='could not write '+PUBLICATION_LOG+': '+error.message; }
     }
@@ -438,9 +440,11 @@ function verifyPreparedCommit(worktree,{head,tree,parent,title,introduction,env,
   scanPublicationText(read.stdout,budget);
 }
 
-async function materializePatch({dir, temp, body, sha256, baseSha, files, commitDate, repo, branch, title, buildDescription, introduction, recheck, fetchBase, quietFetch=false, prBase, baseAdvance, budget, rememberCleanup}) {
+async function materializePatch({dir, temp, body, sha256, baseSha, files, commitDate, repo, branch, title, buildDescription, introduction, recheck, fetchBase, quietFetch=false, prBase, baseAdvance, generationFor, budget, rememberCleanup}) {
   if(typeof dir!=='string' || !path.isAbsolute(dir)) throw new Error('materialize requires a checkout directory');
-  const ref = 'refs/heads/' + branch;
+  // `branch` arrives as the legacy name dalan/<request id>; the branch published is named below, once the commit it holds exists.
+  const legacyBranch = branch;
+  let ref = 'refs/heads/' + branch;
   if (!materializeRepo.test(repo) || !/^dalan\/[-\w]{8,128}$/.test(branch) || !/^[a-f0-9]{40}$/.test(baseSha)) {
     throw new Error('materialize needs a pinned GitHub repo and a scoped branch');
   }
@@ -677,14 +681,30 @@ async function materializePatch({dir, temp, body, sha256, baseSha, files, commit
       if(rebased.outcome) return {branch:null,outcome:rebased.outcome,base_moved:moved,...(warnings.length?{warnings}:{})};
       ({preparedHead}=rebased);
     }
-    const tip = gitCmd(worktree,['ls-remote','--heads',remote,ref],'inspect scoped remote branch',undefined,true);
+    // The branch is named for what it holds: this change, on this base, as this publication of the job (publication-ref).
+    const [namespace,name]=repo.toLowerCase().split('/');
+    let named;
+    try {
+      named=encodePublicationRef([namespace,'github.com',namespace,name,namespace,name,'refs/heads/'+targetBase,
+        moved?moved.observed_tip:baseSha,id,generationFor(preparedHead),preparedHead]);
+    } catch(error) { throw publicationError('selection','materialize cannot name a branch for base '+targetBase+': '+error.message,error); }
+    branch=named.ref.slice('refs/heads/'.length);
+    ref=named.ref;
+    // One read answers two questions: is there already a branch for exactly this commit, and did an earlier version already open dalan/<id>
+    // for this job? A branch of the old name is never given a second pull request.
+    const legacyRef='refs/heads/'+legacyBranch;
+    const listed = gitCmd(worktree,['ls-remote','--heads',remote,ref,legacyRef],'inspect scoped remote branch',undefined,true);
+    const seen = listed ? listed.split(/\r?\n/).map(line=>line.split(/\s+/)) : [];
+    if(seen.some(cols=>cols.length!==2 || !/^[a-f0-9]{40}$/.test(cols[0]) || ![ref,legacyRef].includes(cols[1]))) throw new Error('materialize received an invalid remote ref');
+    if(seen.some(cols=>cols[1]===legacyRef)) {
+      throw publicationError('identity','materialize found '+legacyBranch+' from an earlier publication of this job; it is not replaced and no second pull request is opened');
+    }
+    const tip = seen.find(cols=>cols[1]===ref)?.[0];
     if(tip) {
-      const cols=tip.split(/\s+/);
-      if(cols.length!==2 || !/^[a-f0-9]{40}$/.test(cols[0]) || cols[1]!==ref) throw new Error('materialize received an invalid remote ref');
       branchState = 'observed';
-      initialBranchReadback = cols[0]===preparedHead ? 'exact_prepared_head' : 'different_head';
+      initialBranchReadback = tip===preparedHead ? 'exact_prepared_head' : 'different_head';
       // An equivalent tree is not proof of the prepared commit or a prior dispatch receipt.
-      if(cols[0]!==preparedHead) {
+      if(tip!==preparedHead) {
         throw publicationError('identity','materialize existing branch does not identify the exact prepared commit');
       }
     }
@@ -761,7 +781,7 @@ async function materializePatch({dir, temp, body, sha256, baseSha, files, commit
       throw publicationError('identity','materialize published head changed; draft may exist, publication not verified');
     }
     budget.remaining();
-    return {branch,pr_url,verified_head_sha:head,...(moved?{base_moved:moved}:{}),...(warnings.length?{warnings}:{})};
+    return {branch,pr_url,verified_head_sha:head,generation:generationFor(preparedHead),...(moved?{base_moved:moved}:{}),...(warnings.length?{warnings}:{})};
   } catch (error) {
     // These are local observations, not authorship, approval or a durable action receipt.
     if (branchState) error.remote_effect = Object.freeze({

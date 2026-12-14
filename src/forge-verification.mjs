@@ -29,10 +29,19 @@ function readLog(file) {
 // One line per confirmed draft: the binding from job and sealed patch to the head SHA Dalan verified on the forge.
 // A pull request rebased onto a base that moved also records where the base was, where it is, how far behind, and that the
 // verification of the original candidate is not current for this head.
-export function recordPublication(grantFile, { request_id, repo, patch_sha256, branch, pr_url, head_sha, base_moved, verification_current }, now = new Date()) {
+export function recordPublication(grantFile, { request_id, repo, patch_sha256, branch, pr_url, head_sha, generation, base_moved, verification_current }, now = new Date()) {
   const log = path.join(path.dirname(grantFile), PUBLICATION_LOG);
   if (readLog(log).some(row => row?.request_id === request_id && row.pr_url === pr_url && row.head_sha === head_sha)) return;
-  fs.appendFileSync(log, JSON.stringify({ at: now.toISOString(), request_id, repo, patch_sha256, branch, pr_url, head_sha, ...(base_moved ? { base_moved, verification_current: verification_current === false ? false : undefined } : {}) }) + '\n', { mode: 0o600 });
+  fs.appendFileSync(log, JSON.stringify({ at: now.toISOString(), request_id, repo, patch_sha256, branch, pr_url, head_sha, ...(Number.isSafeInteger(generation) ? { generation } : {}), ...(base_moved ? { base_moved, verification_current: verification_current === false ? false : undefined } : {}) }) + '\n', { mode: 0o600 });
+}
+
+// Which publication of this job and sealed patch a head is: the generation of the record that already holds this head, else one more
+// than the newest. A republication on a moved base is a new commit, so it gets a new generation and a new branch name; the same head
+// asked for again keeps its name.
+export function nextGeneration(grantFile, { request_id, repo, patch_sha256 }, head_sha) {
+  const rows = readLog(path.join(path.dirname(grantFile), PUBLICATION_LOG)).filter(row => row?.request_id === request_id && row.patch_sha256 === patch_sha256
+    && String(row.repo).toLowerCase() === repo.toLowerCase() && Number.isSafeInteger(row.generation) && row.generation >= 1);
+  return rows.find(row => row.head_sha === head_sha)?.generation ?? Math.max(0, ...rows.map(row => row.generation)) + 1;
 }
 
 // The newest record for this job and, when known, this exact repository and sealed patch. A record for another patch is not this result.
@@ -42,6 +51,14 @@ export function readPublication(grantFile, requestId, { repo = null, patchSha256
     prNumber(row.pr_url, row.repo) !== null &&
     (!repo || row.repo.toLowerCase() === repo.toLowerCase()) && (!patchSha256 || row.patch_sha256 === patchSha256);
   return readLog(path.join(path.dirname(grantFile), PUBLICATION_LOG)).filter(valid).at(-1) ?? null;
+}
+
+// The job a branch was published for. A branch Dalan named after the job (dalan/<id>) says so itself; a content-addressed one
+// (dalan/v1/<hash>) says nothing, so only the publication record can answer, and a branch with no record belongs to no known job.
+export function readPublicationByBranch(grantFile, branch, { repo = null } = {}) {
+  const found = readLog(path.join(path.dirname(grantFile), PUBLICATION_LOG)).filter(row => row?.branch === branch && typeof row.request_id === 'string'
+    && (!repo || String(row.repo).toLowerCase() === repo.toLowerCase())).at(-1);
+  return found ? { request_id: found.request_id, repo: found.repo, patch_sha256: found.patch_sha256, head_sha: found.head_sha, generation: found.generation ?? null } : null;
 }
 
 // Two reads by commit SHA with the requester's own gh. Throws a forge_ci_unreadable error with gh's (redacted) words.
