@@ -15,7 +15,7 @@
 | `dalan_note` | Append an owner note to a job you submitted. Pass `request_id` and `text` (at most 4096 UTF-8 bytes). Equivalent to `dalan note`; it does not answer a question. | no |
 | `dalan_tell` | Queue a worker-inbox message, like `dalan tell`. Pass `text` and optionally `worker` or `request_id` (the CLI's `--work` option). A repeated call can send another message. | no |
 | `dalan_untell` | Withdraw an unacknowledged message, like `dalan untell`. Pass the `message_id` from `dalan_tell`, optionally with `worker`. It does not cancel a job. | no |
-| `dalan_wait` | Waits for a finished report, question, blocker, cancellation, worker break or timeout. `timeout_seconds` defaults to 120 and is capped at 300. A timeout returns `status: timeout`; call again to keep waiting. | yes |
+| `dalan_wait` | Waits for a finished report, question, blocker, cancellation, worker break or timeout. The MCP tool’s `timeout_seconds` defaults to 120 and is capped at 1,800. If your client stops the call earlier, use a shorter wait or `dalan_result` with the same request ID. A timeout returns `status: timeout` and does not cancel the job. | yes |
 | `dalan_result` | Returns the job state and, once finished, the report. Secrets are redacted. Output over 32 KiB is cut at 32 KiB and ends with a note on how to read the rest. | yes |
 | `dalan_questions` | Lists identified questions for a job. Pass `id` (the request_id). Human-only questions require operator action. | yes |
 | `dalan_answer` | Answers a question through the answer journal. Pass `id`, `question_id` and `text`. Exact retries reuse the saved attempt; different text is refused. Cannot answer human-only questions with owner authority alone. | no |
@@ -31,6 +31,10 @@ On the CLI, use `dalan submit --follows REQUEST_ID` for the same link. It cannot
 ## Continuing work
 
 Use `dalan_work_offer` to get durable work IDs, `dalan_work_recover` to reconnect, and `dalan_work_artifact` to read a sealed artifact. Use `dalan_work_follow` or `dalan_work_correct` for the next job on that handle, and `dalan_work_questions` and `dalan_work_answer` for clarifications. `dalan_work_withdraw` withdraws only work that has not been accepted.
+
+To continue a finished job, use `dalan_result` to read the predecessor, then submit a new assignment with its own `request_id` and the predecessor’s ID in `follows`. The bridge records the link but does not copy the report. Include only the approved details the next worker needs in its brief. See [chaining two jobs](cookbook/05-chain-two-tasks.md).
+
+## Notes and messages
 
 Note and message text cannot start with a dash, as with the CLI. If a tell call loses its reply, check before sending it again; tell is not idempotent.
 
@@ -110,7 +114,7 @@ Run `dalan setup --client codex-cli` to print a local stdio snippet. It does not
 
 ### Background delegation in Codex
 
-Copy [dalan-requester.toml](examples/dalan-requester.toml) to `~/.codex/agents/dalan-requester.toml` and increase the Dalan MCP tool timeout as shown above. Ask Codex to spawn `dalan_requester` for the requested hosted job. The native subagent submits the work and holds a wait while the parent continues.
+Copy [dalan-requester.toml](examples/dalan-requester.toml) to `~/.codex/agents/dalan-requester.toml`. The example asks for a 300-second wait; the [Codex MCP setup](clients/codex-cli.md#2-add-only-the-dalan-entry) shows how to set the client timeout to allow it. Ask Codex to spawn `dalan_requester` for the requested hosted job. The native subagent submits the work and holds a wait while the parent continues.
 
 For a completion that starts a new turn in an idle parent, start Codex CLI 0.174.0 with its opt-in agent wake feature:
 

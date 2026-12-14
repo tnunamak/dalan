@@ -4,10 +4,10 @@ Use this when the next job depends on what the previous job found — a survey b
 
 ## Link the jobs with `--follows`
 
-Finish the first job and read its report ([the first recipe](01-delegate-and-wait.md)):
+Finish the first job and read its report ([the first recipe](01-delegate-and-wait.md)). Replace `FIRST_REQUEST_ID` in both commands with the first job’s ID:
 
 ```sh
-dalan wait REQUEST_ID
+dalan wait FIRST_REQUEST_ID
 dalan get FIRST_REQUEST_ID --json
 ```
 
@@ -23,7 +23,9 @@ Rules, from the command's own checks:
 - The predecessor's result is **not copied** into the new job. Put what the second job needs into its brief or assignment yourself — paste or summarize the relevant part of `report.result`.
 - `--follows` cannot be combined with routing (`--eligible`, `--policy`) or with `--revises`.
 
-The link records that the second job continues the first, so the history and metrics show the pair.
+The link records that the second job continues the first, so the history and metrics show the pair. Give `second-job.json` a fresh `request_id`. Save the ID returned by this submit, then prompt the worker, wait, and read the result using that second ID.
+
+In a local MCP client, use `dalan_result` to read the first report. In the next `dalan_submit` call, pass the first ID in the top-level `follows` field and use a fresh `assignment.request_id`. Copy only the approved details the next worker needs into `assignment.brief`.
 
 ## Correcting instead of continuing: `--revises`
 
