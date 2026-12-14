@@ -16,7 +16,7 @@ import {parseWorkers} from '../src/workers.mjs';
 import {
   ROUTE_IDS, PACKET, loadRouteRecords, qualificationDecision, stateProblems, routeClaimViolations, changelogSection,
 } from '../qualification/route-records.mjs';
-import {ingest, pairings, wavePlan} from './live-trial/route-wave.mjs';
+import {ingest, pairings, wavePlan, mergeReceipts, liveReceipts} from './live-trial/route-wave.mjs';
 import {checkRelease} from './check-release-route-claims.mjs';
 
 const root = new URL('..', import.meta.url);
@@ -209,18 +209,49 @@ test('dry run against the existing fixtures writes valid fixture receipts and qu
   assert(new Set(written[0].receipts.map(x => x.work_id)).size > 1);
 });
 
+test('required scope is pinned in code, not read from the record', () => {
+  const live = qualifiedRecords();
+  const shrunk = structuredClone(byId(live, 'muse-hosted'));
+  shrunk.route.required_scenarios = ['submit']; shrunk.route.pairing = ['codex-lane'];
+  assert.match(qualificationDecision(shrunk).reasons.join(), /required scenarios must be exactly/);
+  assert.match(qualificationDecision(shrunk).reasons.join(), /pairing must be every requester route/);
+  const dodge = structuredClone(byId(live, 'muse-hosted')); dodge.route.required_scenarios = ['activation'];
+  assert(!qualificationDecision(dodge).qualified);
+  const wrongRole = structuredClone(byId(live, 'muse-hosted')); wrongRole.route.role = 'requester';
+  assert.match(qualificationDecision(wrongRole).reasons.join(), /not a selected requester route/);
+});
+
+test('a live receipt cannot be replaced by a later wave reusing its id', () => {
+  const failed = ingest({observation: observation({runs: runs.map((r, i) => i === 0 ? {...r, outcome: 'failed'} : r)}), dbFile}).records;
+  assert.throws(() => mergeReceipts(byId(failed, 'claude-code-terminal'),
+    liveReceipts(records, observation(), new DatabaseSync(dbFile, {readOnly: true})).get('claude-code-terminal')), /already exists with different content/);
+});
+
 test('release notes cannot call a route supported or qualified without receipts', () => {
   const none = records, live = qualifiedRecords();
-  const say = (text, recs) => routeClaimViolations(text, recs).map(v => v.route);
+  const say = (text, recs, db) => routeClaimViolations(text, recs, {db}).map(v => v.route).sort();
   assert.deepEqual(say('Claude Code is supported through MCP Tasks.', none), ['claude-code-terminal']);
   assert.deepEqual(say('The Muse worker is now qualified.', none), ['muse-hosted']);
-  assert.deepEqual(say('Codex lanes are supported, and so are ChatGPT Dots.', none).sort(), ['chatgpt-dots', 'codex-lane']);
-  assert.deepEqual(say('Claude Code is not supported yet.', none), []);
-  assert.deepEqual(say('Codex stays unqualified for this release.', none), []);
-  assert.deepEqual(say('Cursor is supported.', none), []);
-  assert.deepEqual(say('Claude Code is supported.', live), []);
+  assert.deepEqual(say('Codex lanes are supported, and so are ChatGPT Dots.', none), ['chatgpt-dots', 'codex-lane']);
+  // Wording that is easy to miss.
+  for (const [text, route] of [
+    ['ChatGPT is supported.', 'chatgpt-dots'], ['dots are supported', 'chatgpt-dots'], ['Claude is supported', 'claude-code-terminal'],
+    ['Claude-Code is supported', 'claude-code-terminal'], ['**Claude** **Code** is supported', 'claude-code-terminal'],
+    ['Claude Code is\nsupported', 'claude-code-terminal'], ['We support Claude Code', 'claude-code-terminal'],
+    ['Claude Code support ships', 'claude-code-terminal'], ['Muse is now fully qualified', 'muse-hosted']])
+    assert.deepEqual(say(text, none), [route], text);
+  // Denials and other products pass.
+  for (const text of ['Claude Code is not supported yet.', 'Codex stays unqualified for this release.', 'Cursor is supported.',
+    'Cursor is supported; Muse is not.', 'No route is supported, including Muse.', 'Claude Desktop is supported.', 'Muse is unsupported.'])
+    assert.deepEqual(say(text, none), [], text);
+  // A route marked qualified is believed only when its receipts are re-read from a bridge database.
+  open(db => assert.deepEqual(say('Claude Code is supported.', live, db), []));
+  assert.deepEqual(say('Claude Code is supported.', live), ['claude-code-terminal'], 'no database: fail closed');
   const oneStripped = live.map(r => r.route.route_id === 'claude-code-terminal' ? {...r, receipts: []} : r);
-  assert.deepEqual(say('Claude Code is supported.', oneStripped), ['claude-code-terminal']);
+  open(db => assert.deepEqual(say('Claude Code is supported.', oneStripped, db), ['claude-code-terminal']));
+  const fabricated = structuredClone(byId(live, 'muse-hosted'));
+  fabricated.receipts = [{...fabricated.receipts[0], work_id: 'does-not-exist'}];
+  open(db => assert.deepEqual(say('Muse is supported.', [fabricated], db), ['muse-hosted']));
   assert.match(changelogSection('# C\n\n## 1.0\nA\n\n## 0.9\nB\n', '1.0'), /^## 1\.0\nA/);
   assert.equal(changelogSection('# C\n## 0.9\nB', '1.0'), null);
 });

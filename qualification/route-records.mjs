@@ -7,6 +7,8 @@ import {createHash} from 'node:crypto';
 import {attemptRef} from '../src/continuing-events.mjs';
 
 export const ROUTE_IDS = ['chatgpt-dots', 'muse-hosted', 'claude-code-terminal', 'codex-lane'];
+export const WORKER_ROUTES = ['chatgpt-dots', 'muse-hosted'];
+export const REQUESTER_ROUTES = ['claude-code-terminal', 'codex-lane'];
 // The v3 coordinated-wave packet, in the order the wave runs it.
 export const PACKET = ['submit', 'end_turn', 'recover', 'clarification', 'restart_recovery'];
 export const SCENARIOS = [...PACKET, 'activation'];
@@ -68,14 +70,21 @@ export function qualificationDecision(record, opts = {}) {
   const live = receipts.filter(r => r.outcome_kind === 'live' && r.outcome === 'passed' && !/^fixture/i.test(r.issuer));
   // A failed, blocked or inconclusive live receipt is not outweighed by a passing one for another pairing.
   for (const r of receipts) if (r.outcome_kind === 'live' && r.outcome !== 'passed') reasons.push(`${route.route_id}/${r.receipt_id}: live outcome ${r.outcome}`);
-  const required = route.required_scenarios;
+  // The scope is pinned here, not read from the record: a record cannot shrink its own packet or pairing.
+  const required = [...PACKET, ...(route.activation_claimed ? ['activation'] : [])];
+  if (JSON.stringify([...route.required_scenarios].sort()) !== JSON.stringify([...required].sort()))
+    reasons.push(`required scenarios must be exactly ${required.join(', ')}`);
+  const partners = route.role === 'worker' ? REQUESTER_ROUTES : WORKER_ROUTES;
+  if (!ROUTE_IDS.includes(route.route_id) || (WORKER_ROUTES.includes(route.route_id) ? 'worker' : 'requester') !== route.role)
+    reasons.push(`${route.route_id} is not a selected ${route.role} route`);
+  if (JSON.stringify([...route.pairing].sort()) !== JSON.stringify([...partners].sort()))
+    reasons.push(`pairing must be every ${route.role === 'worker' ? 'requester' : 'worker'} route: ${partners.join(', ')}`);
   if (!DIGEST.test(route.serving_release_id ?? '')) reasons.push('no exact serving release id');
   for (const scenario of required) {
     if (scenario === 'activation') continue;
     if (!live.some(r => r.scenario === scenario)) reasons.push(`no live receipt for ${scenario}`);
   }
   if (route.activation_claimed) {
-    if (!required.includes('activation')) reasons.push('activation is claimed but not a required scenario');
     const submits = new Set(live.filter(r => r.scenario === 'submit').map(r => r.work_id));
     const activated = live.filter(r => r.scenario === 'activation' && r.wake_enabled === true && r.activated_run);
     if (!activated.length) reasons.push('activation is claimed with no live activated-run receipt (polling or fixture evidence gives no activation credit)');
@@ -88,7 +97,7 @@ export function qualificationDecision(record, opts = {}) {
   } else if (record.activation !== 'unknown' && record.activation !== 'manual') {
     reasons.push('record names an activation mechanism but does not claim activation');
   }
-  for (const partner of route.pairing)
+  for (const partner of partners)
     if (!live.some(r => r.paired_route === partner)) reasons.push(`no live receipt paired with ${partner}`);
   return {qualified: reasons.length === 0, reasons};
 }
@@ -106,27 +115,45 @@ export const sha256 = value => createHash('sha256').update(value).digest('hex');
 
 // ---- release notes -------------------------------------------------------------------------------------------
 const ROUTE_NAMES = {
-  'chatgpt-dots': /\bDots?\b/,
+  'chatgpt-dots': /\bChatGPT\b|\bDots\b|\bDot\b|\bdots\b/,
   'muse-hosted': /\bMuse\b/i,
-  'claude-code-terminal': /\bClaude Code\b/i,
+  'claude-code-terminal': /\bClaude[\s-]*Code\b|\bClaude\b(?![\s-]*(?:Desktop|Opus|Sonnet|Haiku|Fable|\d))/i,
   'codex-lane': /\bCodex\b/i,
 };
-const CLAIM = /\b(supported|qualified)\b/gi;
-const NEGATED = /(\bnot|\bnever|\bno longer|\bnot yet|\bun)\s*$/i;
+const CLAIM = /\b(support(?:s|ed|ing)?|qualif(?:ied|ies|y))\b/gi;
+const NEGATION = /\b(?:not|never|no|none|cannot|can't|isn't|aren't|wasn't|without|nor)\b|n't\b/i;
 
-/** Lines of release notes that call a route supported or qualified while its record lacks the receipts. */
-export function routeClaimViolations(markdown, records, opts = {}) {
-  const earned = new Set(records.filter(r => stateProblems(r, opts).length === 0 &&
-    r.qualification.state === 'passed_for_declared_scope').map(r => r.route.route_id));
+// Markdown and line wrapping must not hide a claim: drop emphasis marks, join wrapped lines, then split into clauses.
+function clauses(markdown) {
+  const text = markdown.replace(/[*_`~]/g, '').replace(/\r/g, '');
   const out = [];
-  markdown.split(/\r?\n/).forEach((line, i) => {
-    for (const m of line.matchAll(CLAIM)) {
-      if (NEGATED.test(line.slice(0, m.index))) continue;
+  let offset = 0;
+  for (const paragraph of text.split(/\n\s*\n/)) {
+    const lineAt = text.slice(0, text.indexOf(paragraph, offset)).split('\n').length;
+    offset = text.indexOf(paragraph, offset) + paragraph.length;
+    const flat = paragraph.split('\n').map((l, i) => (i && /^\s*(?:[-+]|\d+\.)\s/.test(l) ? '\u0000' : ' ') + l.trim()).join('');
+    for (const sentence of flat.split(/\u0000|(?<=[.!?])\s+/))
+      for (const clause of sentence.split(/[;]/)) if (clause.trim()) out.push({line: lineAt, text: clause.trim()});
+  }
+  return out;
+}
+
+/**
+ * Clauses of release notes that call a route supported or qualified while its record lacks the receipts. A route is
+ * earned only if its record is marked qualified AND was re-read against a bridge database (opts.db): without one the
+ * receipts are the issuer's word, so every claim fails closed.
+ */
+export function routeClaimViolations(markdown, records, opts = {}) {
+  const earned = new Set(!opts.db ? [] : records.filter(r => r.qualification.state === 'passed_for_declared_scope' &&
+    stateProblems(r, {...opts, records}).length === 0).map(r => r.route.route_id));
+  const out = [];
+  for (const {line, text} of clauses(markdown)) {
+    for (const m of text.matchAll(CLAIM)) {
+      if (NEGATION.test(text.slice(Math.max(0, m.index - 40), m.index))) continue;
       for (const [id, name] of Object.entries(ROUTE_NAMES))
-        if (name.test(line) && !earned.has(id))
-          out.push({line: i + 1, route: id, text: line.trim().slice(0, 160)});
+        if (name.test(text) && !earned.has(id)) out.push({line, route: id, text: text.slice(0, 160)});
     }
-  });
+  }
   return out;
 }
 

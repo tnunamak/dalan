@@ -147,8 +147,13 @@ export function applyMeta(record, observation) {
 }
 
 export function mergeReceipts(record, receipts) {
-  const next = structuredClone(record), ids = new Set(receipts.map(r => r.receipt_id));
-  next.receipts = [...next.receipts.filter(r => !ids.has(r.receipt_id)), ...receipts];
+  // Receipts are append-only: a later wave cannot replace a failed receipt by reusing its id.
+  const next = structuredClone(record);
+  for (const r of receipts) {
+    const old = next.receipts.find(x => x.receipt_id === r.receipt_id);
+    if (old && JSON.stringify(old) !== JSON.stringify(r)) throw new Error(`receipt ${r.receipt_id} already exists with different content`);
+  }
+  next.receipts = [...next.receipts, ...receipts.filter(r => !next.receipts.some(x => x.receipt_id === r.receipt_id))];
   return next;
 }
 
