@@ -9,7 +9,7 @@ import {adminRequestContext,requesterTransportFields,safeRequesterAdvice} from '
 // The CLI entry point has side effects on load; evaluate only its transport
 // and long-poll helpers with a local fake request object and no socket/service.
 const source=readFileSync(new URL('../bin/dot-worker.mjs',import.meta.url),'utf8');
-function fakeSocket(writeFileSync=()=>{}) {
+function fakeSocket(writeFileSync=()=>{}, {supportMode=false}={}) {
   const req=new EventEmitter();
   let respond, timer;
   req.end=()=>{};
@@ -23,7 +23,7 @@ function fakeSocket(writeFileSync=()=>{}) {
     socket:'/tmp/synthetic-admin.sock',
     http:{request:(_options,response)=>{respond=response;return req;}},
     adminSocketPathError:()=>null, bridgeNotRunning:error=>error,
-    adminRequestContext,requesterTransportFields,safeRequesterAdvice,
+    adminRequestContext,requesterTransportFields,safeRequesterAdvice, supportMode,
     receipt:()=>({token:'fixture-only'}), Buffer, createHash,
     artifactIdPattern:/^art_[-\w]{8,128}$/, fs:{writeFileSync(...args){writes+=1;writeFileSync(...args);}},
   });
@@ -102,6 +102,20 @@ test('ordinary admin requests time out on a stalled fake socket by default',asyn
   assert.equal(fake.timer()?.ms,30000);
   fake.timer().expire();
   await assert.rejects(pending,{code:'owner_response_unavailable',request_certainty:'not_sent',kind:'transport'});
+});
+
+test('support status timeout and socket failure report a generic error without the socket diagnostic',async()=>{
+  const stalled=fakeSocket(undefined,{supportMode:true});
+  const timedOut=assert.rejects(stalled.request('/status'),{message:'support status unavailable'});
+  stalled.timer().expire();
+  await timedOut;
+
+  const fake=fakeSocket(undefined,{supportMode:true});
+  const pending=fake.request('/status');
+  assert.equal(fake.timer()?.ms,30000);
+  const rejected=assert.rejects(pending,{message:'support status unavailable'});
+  fake.req.emit('error',Object.assign(new Error('synthetic private socket location'),{code:'ECONNREFUSED',syscall:'connect'}));
+  await rejected;
 });
 
 test('assignment wait opts out of the default timeout and resolves only on response',async()=>{

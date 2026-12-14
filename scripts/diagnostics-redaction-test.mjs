@@ -154,6 +154,131 @@ await rows('4b', {
   },
 });
 
+await rows('5 support status', {
+  async actualCliUsesOnlyItsExistingLocalStatusRead() {
+    const { spawnSync } = await import('node:child_process');
+    const preload = path.join(tmp,'support-fixture.cjs');
+    // The CLI starts for real, but the admin socket, response and failure are
+    // all in memory. Record startup file calls and prohibit any extra I/O.
+    fs.writeFileSync(preload, `
+      const {EventEmitter}=require('node:events');
+      const fs=require('node:fs'), http=require('node:http'), net=require('node:net'), https=require('node:https');
+      const {syncBuiltinESMExports}=require('node:module');
+      const body=process.env.FIXTURE_STATUS, scenario=process.env.FIXTURE_SCENARIO;
+      const support=process.argv.includes('--support');
+      let statusReads=0, extra=0;
+      const startup=[];
+      const deny=()=>{extra++;throw Error('fixture attempted extra I/O');};
+      for(const method of ['accessSync','existsSync','lstatSync','statSync','readdirSync','readFileSync','openSync','readlinkSync','realpathSync']) {
+        const original=fs[method];
+        const wrap=(name,fn)=>function(...args) {
+          if(statusReads&&support)return deny();
+          if(!statusReads)startup.push([name,String(args[0])]);
+          return Reflect.apply(fn,this,args);
+        };
+        const replacement=wrap(method,original);
+        if(original.native)replacement.native=wrap(method+'.native',original.native);
+        fs[method]=replacement;
+      }
+      net.connect=net.createConnection=http.get=https.get=https.request=globalThis.fetch=deny;
+      http.request=(options,respond)=>{
+        if(++statusReads!==1||options.path!=='/status'||options.method!=='GET'||typeof options.socketPath!=='string'||
+          options.hostname!==undefined||options.host!==undefined||options.port!==undefined)return deny();
+        const req=new EventEmitter();
+        req.setTimeout=()=>req;
+        req.end=data=>{
+          if(data!=='')return deny();
+          queueMicrotask(()=>{
+            if(scenario==='socket_failed') {
+              req.emit('error',Object.assign(Error('private fixture socket path'),{syscall:'connect',code:'ENOENT'}));
+              return;
+            }
+            const res=new EventEmitter();
+            res.statusCode=scenario==='http_failed'?503:200;
+            respond(res);
+            res.emit('data',scenario==='bad_json'?'private fixture invalid response':body);
+            res.emit('end');
+          });
+        };
+        return req;
+      };
+      syncBuiltinESMExports();
+      process.on('exit',()=>fs.writeSync(3, JSON.stringify({statusReads,extra,startup})));
+    `);
+    const ago = minutes => new Date(Date.now()-minutes*60_000).toISOString();
+    const payload={version:'2.3.4',paused:false,default_worker:null,dispatch:{scope:'none',state:'full',free_lanes:0},
+      owner_alert_channel:'t3',owner_attention:{state:'written',items:[{path:'/private/fixture'}]},subscription:{state:'active',principal:'fixture-private-principal'},
+      priority_counts_scope:'global',priority_counts:{normal:{queued:7},background:{queued:2}},claimed_outer_count:2,max_claimed_outer_assignments:8,
+      last_claim_at:ago(1), last_start_at:ago(1), pause_reason:'fixture-private-pause',
+      by_worker:{'fixture-private-worker':{report:'fixture-private-text'}}, url:'https://fixture.invalid/not-for-support'};
+    const expected={
+      schema_version:1,read_state:'available',server_version:'2.3.4',profile_kind:'named_worker',
+      route:{status_transport:'local_admin_socket',owner_alert:'t3',public_kind:'unknown'},
+      capacity:{queued_global:9,claimed_default_scope:2,free_lanes_default_scope:0,max_claims_per_lane:8},
+      timing:{last_verified_pickup:'under_5m',last_verified_start:'unknown'},
+      health:{bridge:'running',dispatch:'full',subscription:'active',owner_attention:'written'},
+    };
+    const unavailable={
+      schema_version:1,read_state:'unavailable',server_version:'unknown',profile_kind:'unknown',
+      route:{status_transport:'local_admin_socket',owner_alert:'unknown',public_kind:'unknown'},
+      capacity:{queued_global:null,claimed_default_scope:null,free_lanes_default_scope:null,max_claims_per_lane:null},
+      timing:{last_verified_pickup:'unknown',last_verified_start:'unknown'},
+      health:{bridge:'unknown',dispatch:'unknown',subscription:'unknown',owner_attention:'unknown'},
+    };
+    const run=(args,scenario='ok',fixture=payload)=>{
+      const raw=spawnSync(process.execPath,['--require',preload,path.join(repo,'bin/dalan.mjs'),'status',...args],{
+        env:{HOME:tmp,DALAN_HOME:tmp,XDG_CONFIG_HOME:path.join(tmp,'config'),XDG_DATA_HOME:path.join(tmp,'data'),
+          PATH:process.env.PATH,FIXTURE_STATUS:JSON.stringify(fixture),FIXTURE_SCENARIO:scenario},
+        encoding:'utf8',stdio:['ignore','pipe','pipe','pipe'],timeout:10_000,
+      });
+      if(raw.error)throw raw.error;
+      return {...raw,observed:JSON.parse(raw.output[3])};
+    };
+    const ordinary=run(['--json']);
+    assert.equal(ordinary.status,0,ordinary.stderr);
+    assert.deepEqual(JSON.parse(ordinary.stdout),payload,'ordinary status is unchanged');
+    const safe=run(['--support','--json']);
+    assert.equal(safe.status,0,safe.stderr);
+    assert.equal(safe.stderr,'');
+    assert.deepEqual(JSON.parse(safe.stdout),expected);
+    assert.deepEqual(safe.observed,{statusReads:1,extra:0,startup:ordinary.observed.startup});
+    assert.doesNotMatch(safe.stdout,/fixture-private|fixture\.invalid|last_claim_at/);
+    for(const scenario of ['socket_failed','http_failed','bad_json']) {
+      const refused=run(['--json','--support'],scenario);
+      assert.equal(refused.status,1,scenario);
+      assert.equal(refused.stderr,'',scenario);
+      assert.deepEqual(JSON.parse(refused.stdout),unavailable,scenario);
+      assert.deepEqual(refused.observed,{statusReads:1,extra:0,startup:ordinary.observed.startup},scenario);
+    }
+    for(const [minutes,bucket] of [[8,'5m_to_1h'],[90,'1h_to_24h'],[1550,'24h_or_more']]) {
+      const sample=run(['--support','--json'],'ok',{...payload,last_claim_at:ago(minutes)});
+      assert.equal(sample.status,0,sample.stderr);
+      assert.equal(JSON.parse(sample.stdout).timing.last_verified_pickup,bucket);
+    }
+    const broken={version:'2.3.4+fixture-private',paused:'false',default_worker:'fixture-private-worker',
+      dispatch:{scope:'dot',state:'/private/home',free_lanes:-1}, subscription:{state:['active']},
+      owner_alert_channel:'/private/socket',owner_attention:{state:'https://fixture.invalid/private'},
+      claimed_outer_count:10001,max_claimed_outer_assignments:1.5,
+      priority_counts_scope:'global',priority_counts:{normal:{queued:'0'},background:{queued:3}},
+      last_claim_at:ago(-60),last_worker_call_at:ago(1)};
+    const malformed=run(['--support','--json'],'ok',broken);
+    assert.equal(malformed.status,0,malformed.stderr);
+    assert.deepEqual(JSON.parse(malformed.stdout),{...unavailable,read_state:'available'});
+    const newline=run(['--support','--json'],'ok',{version:'2.3.4\\n',
+      priority_counts_scope:'global',priority_counts:{normal:{queued:0},background:{queued:0}}});
+    assert.equal(newline.status,0,newline.stderr);
+    const checked=JSON.parse(newline.stdout);
+    assert.equal(checked.server_version,'unknown');
+    assert.equal(checked.capacity.queued_global,0);
+    const bad=run(['--support','--json','--request','fixture-private-id']);
+    assert.equal(bad.status,1);
+    assert.equal(bad.stdout,'');
+    assert.match(bad.stderr,/usage: dalan status --support --json/);
+    assert.doesNotMatch(bad.stderr,/fixture-private-id/);
+    assert.equal(bad.observed.statusReads,0);
+  },
+});
+
 // Row 5: a malformed health response reaches stderr, ntfy and the saved failure state.
 if (failures.length) { console.error(failures.join('\n')); process.exit(1); }
 console.log('PASS diagnostics redaction');
