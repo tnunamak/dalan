@@ -110,7 +110,7 @@ try {
   assert.equal(store.readW2Inbox('req_keyed_default', owner).outcome, 'cancelled');
   assert.equal(store.continuingEvents('req_plain_default', owner, {}).w2_return.mode, 'inbox_only');
 
-  // 4. A promised archive whose bytes cannot be verified never wedges finish: the typed unavailable state is what a read says.
+  // 4. A promised archive whose bytes cannot be verified never wedges finish: the typed broken recovery contract is what a read says.
   {
     const db = new DatabaseSync(':memory:');
     db.exec(`PRAGMA foreign_keys=ON;
@@ -141,7 +141,7 @@ try {
     run(false, lost, { withArtifact: false });
     const read = journal.readW2Return(db, id, { at: at + 1000, reader: lost });
     assert.equal(read.state, 'terminal');
-    assert.equal(read.artifact.state, 'unavailable', 'inside the horizon a missing promised artifact is the typed broken recovery contract');
+    assert.equal(read.artifact.state, 'broken_recovery_contract', 'inside the horizon a missing promised artifact is the typed broken recovery contract');
     run(false, () => body);
     assert.equal(journal.readW2Return(db, id, { at: at + 1000, reader: () => body }).artifact.state, 'ready');
     assert.equal(journal.readW2Return(db, id, { at: at + floor * 1000 + 1, reader: () => body }).artifact.state, 'expired', 'a read after the horizon is the typed expired state');

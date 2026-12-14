@@ -5,6 +5,8 @@ import {ORDINARY_RETENTION_DAYS} from './ordinary-retention.mjs';
 
 // v3 W2.1: every admitted job seals a return record. v1 offers exactly these two; receiver_actuated has no v1 record.
 export const W2_RETURN_MODES=Object.freeze(['inbox_only','native_followed']);
+// v3:379: a promised artifact missing inside its horizon is a broken recovery contract, never metadata-only success.
+export const ARTIFACT_BROKEN_RECOVERY='broken_recovery_contract';
 export const W2_DEFAULT_RETURN_MODE='inbox_only';
 // v3 W2.2: the metadata/result-receipt floor, 30 days after terminal settlement, stated at submit. Same number as the
 // ordinary-retention floor; one definition.
@@ -263,7 +265,7 @@ export function readW2Return(db,id,{at,reader,now=()=>at}={}) {
   const checkedAt=verified?now():null;
   const verifiedTime=epochMs(checkedAt)&&checkedAt>=at;
   const artifact=ref===null?{state:'not_applicable'}:(expired||verifiedTime&&checkedAt>=cutoff)?{state:'expired'}:verifiedTime&&sameBinding
-    ?{state:'ready',...ref,expires_at:new Date(cutoff).toISOString()}:{state:'unavailable'};
+    ?{state:'ready',...ref,expires_at:new Date(cutoff).toISOString()}:{state:ARTIFACT_BROKEN_RECOVERY};
   // Historical cancellation journals sampled the clock later. The ordinary durable cancellation,
   // not that secondary sample, is the timestamp we can report without rewriting history.
   const occurredAt=row.outcome==='cancelled'?row.assignment_cancelled_at:new Date(row.occurred_ms).toISOString();

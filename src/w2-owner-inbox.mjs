@@ -1,7 +1,7 @@
 import {createHash} from 'node:crypto';
 import {ownerAccessError} from './requester-advice.mjs';
 import {expectedW2ReadbackHorizon} from './w2-submit-consent.mjs';
-import {W2_RETURN_MODES} from './w2-return-journal.mjs';
+import {W2_RETURN_MODES,ARTIFACT_BROKEN_RECOVERY} from './w2-return-journal.mjs';
 
 // Read-only recovery of one original request. No cursor, installation claim, notification or legacy fallback.
 const jobPath='/owner/v1/job';
@@ -20,7 +20,7 @@ function validHorizon(h) {
     positive(h.seconds)&&positive(h.minimum_seconds)&&h.minimum_seconds>=h.seconds;
 }
 function validArtifact(a) {
-  if(a?.state!=='ready')return exact(a,['state'])&&['unavailable','expired','not_applicable'].includes(a.state);
+  if(a?.state!=='ready')return exact(a,['state'])&&[ARTIFACT_BROKEN_RECOVERY,'unavailable','expired','not_applicable'].includes(a.state);
   return exact(a,['state','kind','artifact_id','size','sha256','expires_at'])&&a.kind==='owner-report'&&
     shortId(a.artifact_id)&&positive(a.size)&&typeof a.sha256==='string'&&/^[a-f0-9]{64}$/.test(a.sha256)&&iso(a.expires_at);
 }
@@ -125,6 +125,7 @@ export function formatW2Inbox({w2_return:row}) {
   const details={
     ready:()=>`verified report bytes available until ${a.expires_at}`,
     expired:()=>'the promised report lifetime ended',
+    [ARTIFACT_BROKEN_RECOVERY]:()=>'the promised report bytes are missing or could not be verified inside their lifetime (broken recovery contract)',
     unavailable:()=>'the report bytes could not be verified',
     not_applicable:()=>'no report artifact was promised for this outcome',
   };

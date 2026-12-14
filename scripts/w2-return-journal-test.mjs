@@ -236,13 +236,13 @@ test('W2 recovery never serves bytes if the recorded deadline disagrees with the
   const valid=now+60_000;
   for(const cutoff of [now+120_000,now+1]) {
     setCutoff(cutoff);
-    assert.equal(project(now),'unavailable','a false longer or shorter cutoff is not verified metadata');
+    assert.equal(project(now),'broken_recovery_contract','a false longer or shorter cutoff is not verified metadata');
     assert.equal(archive(now),null,'retained legacy bytes do not repair a wrong W2 cutoff');
   }
   setCutoff(valid);
-  assert.equal(project(now-1),'unavailable','a clock before the receipt is not a valid observation');
+  assert.equal(project(now-1),'broken_recovery_contract','a clock before the receipt is not a valid observation');
   assert.equal(archive(now-1),null);
-  assert.equal(project(NaN),'unavailable','an unusable clock cannot advertise ready bytes');
+  assert.equal(project(NaN),'broken_recovery_contract','an unusable clock cannot advertise ready bytes');
   assert.equal(reads,0,'none of the false observations may even open the archive');
 
   assert.equal(project(valid-1),'ready');
@@ -273,8 +273,8 @@ test('W2 inbox metadata never promises availability past verification cutoff',t=
   assert.deepEqual(project(before,before),{state:'ready',...artifact,expires_at:new Date(cutoff).toISOString()});
   assert.deepEqual(project(before,cutoff),{state:'expired'});
   assert.deepEqual(project(before,cutoff+1),{state:'expired'});
-  assert.deepEqual(project(before,before-1),{state:'unavailable'});
-  assert.deepEqual(project(before,NaN),{state:'unavailable'});
+  assert.deepEqual(project(before,before-1),{state:'broken_recovery_contract'});
+  assert.deepEqual(project(before,NaN),{state:'broken_recovery_contract'});
   assert.deepEqual(project(cutoff,cutoff+1),{state:'expired'});
 });
 
@@ -297,7 +297,7 @@ test('W2 inbox cannot advertise an artifact binding that changed while it verifi
       assert.equal(changed,1,'the disposable mutation happened during the exact read');
       assert.equal(observed.state,'terminal');
       assert.equal(observed.receipt_id,receipt);
-      assert.deepEqual(observed.artifact,{state:'unavailable'});
+      assert.deepEqual(observed.artifact,{state:'broken_recovery_contract'});
     } finally { f.db.exec('ROLLBACK TO fictional_index_retirement; RELEASE fictional_index_retirement'); }
     assert.deepEqual(f.project().artifact,ready,'unchanged current artifact remains available');
   }
@@ -483,8 +483,8 @@ test('artifact horizon is verified as bytes, not metadata',t=>{
   f.tx(()=>{f.insertJob();f.bind(accepted);f.insertArtifact();f.record();});
   assert.equal(f.project(now+59_999).artifact.state,'ready');
   assert.equal(f.project(now+60_000).artifact.state,'expired');
-  assert.equal(f.project(now+10,()=>null).artifact.state,'unavailable');
-  assert.equal(f.project(now+10,()=>Buffer.from('different')).artifact.state,'unavailable');
+  assert.equal(f.project(now+10,()=>null).artifact.state,'broken_recovery_contract');
+  assert.equal(f.project(now+10,()=>Buffer.from('different')).artifact.state,'broken_recovery_contract');
   assert.equal(f.db.prepare('SELECT retention_until FROM artifacts').get().retention_until,new Date(now+14*DAY_MS).toISOString());
   assert.equal(readVerifiedOwnerBytes(f.db.prepare('SELECT * FROM artifacts').get(),()=>Buffer.from(body)).length,body.length);
 });
@@ -617,7 +617,7 @@ test('native ordinary Store keeps one return through rollback, owner re-open and
         const observed=readProjection();
         assert.equal(changed,1,'retirement/rebind happened during the protected read');
         assert.equal(observed.receipt_id,resultReceipt.receipt_id);
-        assert.deepEqual(observed.artifact,{state:'unavailable'});
+        assert.deepEqual(observed.artifact,{state:'broken_recovery_contract'});
       } finally {
         fs.default.readSync=originalRead;
         store.db.exec('ROLLBACK TO fictional_artifact_change; RELEASE fictional_artifact_change');
