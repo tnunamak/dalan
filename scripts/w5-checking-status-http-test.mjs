@@ -1,0 +1,74 @@
+// v3 Amendment 3 item 4: no route receives a pending verification promise. While a finished job's owner check is open,
+// the requester's status reads (/owner-states, /get) say checking, and the continuing feed stops before the completion.
+// Real Store and real bridge process.
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { Store } from '../src/store.mjs';
+import { continuingPage } from '../src/continuing-events.mjs';
+import { freezeRequirements, recordFrozenRequirements } from '../src/delegated-frozen-requirements.mjs';
+
+const repo = path.resolve(new URL('..', import.meta.url).pathname);
+const tmp = fs.mkdtempSync(path.join(process.env.TMPDIR ?? os.tmpdir(), 'dalan-w5-checking-'));
+process.on('exit', () => fs.rmSync(tmp, { recursive: true, force: true }));
+const id = 'w5-checking-1', owner = 'fixture-owner', repoName = 'fixture/repo';
+
+function finishedCheckedJob(store) {
+  const payload = { schema_version: 1, request_id: id, brief: 'checked fixture', inputs: [{ github_repo: repoName, base_sha: 'a'.repeat(40) }],
+    execution_scope: 'implementation', expected_output: 'fixture', scope_paths: ['src'] };
+  store.submit(payload, { mode: 'none' }, null, owner, false, null, 'normal', null, payload, null, 'dot', 'worker');
+  store.transaction(() => recordFrozenRequirements(store.db, id, freezeRequirements(payload, { [repoName]: {
+    verification_plan: { id: 'plan', version: 1, checks: ['unit'] }, checks: { unit: { argv: ['node', '--test', 'x.mjs'] } } } })));
+  const claim = store.claim(id, 'fixture', 'fixture-subject', 10, null, 'dot', 'first', 10000);
+  const call = () => store.finish(id, claim.claim_id, 'blocked', 'reason: tests_not_runnable, diagnostic fixture', 'exact result', 'fixture-subject', null, 'dot');
+  if (call()?.reason === 'sealed_patch_is_completed') call();
+}
+const setCheck = (file, state) => { const s = new Store(file); try {
+  s.db.prepare("UPDATE delegated_result_obligations SET state=? WHERE request_id=? AND kind='verification'").run(state, id);
+} finally { s.db.close(); } };
+
+test('a finished job reads as checking, and its completion is held, until its owner check settles', async () => {
+  const home = path.join(tmp, 'home'), dir = path.join(home, '.local/share/dalan'), file = path.join(dir, 'bridge.db');
+  fs.mkdirSync(dir, { recursive: true });
+  const prepared = new Store(file); finishedCheckedJob(prepared); prepared.db.close();
+  const env = { ...process.env, HOME: home, NO_COLOR: '1', DALAN_LEGACY_PROFILE: '1', DALAN_PORT: '0', DALAN_ALLOW_INSECURE_PUBLIC: '1',
+    DALAN_BIND_HOST: '127.0.0.1', DALAN_T3_DRY_RUN: '1', DALAN_HOST_CHECKS: '0' };
+  for (const k of ['DALAN_HOME', 'DALAN_WORKERS_FILE']) delete env[k];
+  const service = spawn(process.execPath, ['src/server.mjs'], { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'] });
+  let output = '', errors = '';
+  await new Promise((resolve, reject) => {
+    service.stdout.on('data', b => { output += b; if (output.includes('admin socket')) resolve(); });
+    service.stderr.on('data', b => { errors += b; });
+    service.on('exit', () => reject(new Error(`server exited early: ${errors}`)));
+  });
+  const call = (route, method = 'GET', payload, headers = {}) => new Promise((resolve, reject) => {
+    const req = http.request({ socketPath: path.join(dir, 'admin.sock'), path: route, method, headers: { 'content-type': 'application/json', ...headers } }, res => {
+      let text = ''; res.on('data', b => { text += b; }); res.on('end', () => resolve({ status: res.statusCode, body: text ? JSON.parse(text) : null }));
+    });
+    req.on('error', reject); req.end(payload === undefined ? undefined : JSON.stringify(payload));
+  });
+  try {
+    const statuses = async () => [
+      (await call('/owner-states', 'POST', { items: [{ id, capability: owner }] })).body.states[0].status,
+      (await call(`/get?id=${id}&peek=1`, 'GET', undefined, { 'x-owner-capability': owner })).body.status,
+    ];
+    const completion = () => { const s = new Store(file); try { return continuingPage(s.db, id); } finally { s.db.close(); } };
+    // Startup recovery settles a check it finds open; reopen it as a check still in flight.
+    setCheck(file, 'open');
+    assert.deepEqual(await statuses(), ['checking', 'checking']);
+    const held = completion();
+    assert.equal(held.events.some(e => e.kind === 'completed'), false, 'completion not readable while the check is open');
+    assert.deepEqual(held.held, { reason: 'verification_pending' });
+    setCheck(file, 'failed');
+    assert.deepEqual(await statuses(), ['finished', 'finished']);
+    const settled = completion();
+    assert.equal(settled.events.some(e => e.kind === 'completed'), true, 'the held completion is read once the check settles');
+    assert.equal(settled.held, undefined);
+  } finally {
+    await new Promise(resolve => { service.once('exit', resolve); service.kill('SIGTERM'); setTimeout(() => service.kill('SIGKILL'), 3000).unref(); });
+  }
+});

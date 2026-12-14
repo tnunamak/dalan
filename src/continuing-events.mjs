@@ -1,4 +1,5 @@
 import {createHash} from 'node:crypto';
+import {verificationOpen} from './w2-return-journal.mjs';
 const eventKinds=['queued','reserved','accepted','started','progress','blocked','completed','result_accepted','abandoned','cancelled','artifact_ready','question_open','question_answered','question_declined','question_consumed','question_retired','result_expiring','question_parked','input_ready'];
 // artifact_ready carries its identity in `reason`: artifact:<id>:<sha256>:<size>:<revision|->
 const artifactReason=/^artifact:(art_[A-Za-z0-9_-]{8,128}):([a-f0-9]{64}):(\d+):(\d+|-)$/;
@@ -73,10 +74,17 @@ export function artifactReadyEvent(db,id,claim,{artifact_id,sha256,size,revision
   return true;
 }
 
+// v3 Amendment 3 item 4: while a finished job's owner check is open, its completion is not readable yet. A page
+// stops before it, so no cursor passes it and the completion is read once the check settles.
+function untilCheckSettles(db,id,rows){
+  const at=verificationOpen(db,id)?rows.findIndex(row=>row.kind==='completed'):-1;
+  return at<0?{rows,held:false}:{rows:rows.slice(0,at),held:true};
+}
+
 export function continuingPage(db,id,{after=0,limit=50,kind=null}={}){
   if(!Number.isSafeInteger(after)||after<0||!Number.isSafeInteger(limit)||limit<1||limit>100||
       (kind!==null&&!eventKinds.includes(kind)&&!factKinds.includes(kind)))throw Error('invalid_continuing_cursor');
-  const rows=db.prepare('SELECT seq,claim_id,epoch,kind,at,source,reason FROM continuing_events WHERE request_id=? AND seq>? ORDER BY seq LIMIT ?').all(id,after,limit+1);
+  const {rows,held}=untilCheckSettles(db,id,db.prepare('SELECT seq,claim_id,epoch,kind,at,source,reason FROM continuing_events WHERE request_id=? AND seq>? ORDER BY seq LIMIT ?').all(id,after,limit+1));
   const scanned=rows.slice(0,limit), has_more=rows.length>limit;
   const events=scanned.flatMap(row=>{
     const projected=mapped(row,id);
@@ -84,13 +92,13 @@ export function continuingPage(db,id,{after=0,limit=50,kind=null}={}){
     return [{seq:row.seq,job_id:id,attempt_id:attemptRef(id,row.epoch,row.claim_id),epoch:row.epoch,at:row.at,
       source:row.source,...projected}];
   });
-  return {job_id:id,events,next_cursor:scanned.at(-1)?.seq??after,has_more};
+  return {job_id:id,events,next_cursor:scanned.at(-1)?.seq??after,has_more,...(held?{held:{reason:'verification_pending'}}:{})};
 }
 
 /** W2 scans past unprojectable history without delivering poison or materializing a different route. */
 export function readContinuingW2Rows(db,id,{after,limit}) {
-  return db.prepare('SELECT seq,kind,reason FROM continuing_events WHERE request_id=? AND seq>? ORDER BY seq LIMIT ?')
-    .all(id,after,limit).map(row=>{
+  return untilCheckSettles(db,id,db.prepare('SELECT seq,kind,reason FROM continuing_events WHERE request_id=? AND seq>? ORDER BY seq LIMIT ?')
+    .all(id,after,limit)).rows.map(row=>{
       const kind=mapped(row,id).kind, visible=eventKinds.includes(kind);
       const eventId='event_'+createHash('sha256').update(JSON.stringify([id,row.seq])).digest('hex');
       return {sequence:row.seq,kind:visible?kind:'unknown',eventId,visible};

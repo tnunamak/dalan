@@ -737,5 +737,6 @@
   "node scripts/publication-operations-test.mjs",
   "node --test scripts/w5-ended-grant-evidence-test.mjs",
   "node --test scripts/w5-protocol-finish-hold-test.mjs",
-  "node scripts/webhook-retry-test.mjs"
+  "node scripts/webhook-retry-test.mjs",
+  "node --test scripts/w5-checking-status-http-test.mjs"
 ]
