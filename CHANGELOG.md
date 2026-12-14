@@ -10,12 +10,12 @@ You can now chain jobs so the next one starts when the first ends, publish a fin
 - Publish a finished job from any agent; a failed publish names the fix, for example `gh auth login` (#945). A finished job shows who checked its change, or why nobody did (#974, #958).
 - `dalan checks enable` turns on tested results for a repository; checks run for non-JS repositories (#946, #947).
 - `dalan worker add` and `dalan worker remove` change workers after install; install warns when Linux lingering is off (#943).
-- Opt-in steward: `dalan steward` publishes finished patches, repairs failing pull requests and records merges; `dalan service steward on|off` runs it on a schedule and alerts when it stops (#956, #954).
+- Opt-in steward: `dalan steward` publishes finished patches, repairs failing pull requests and records merges; `dalan service steward on|off` runs it on a schedule and alerts when it stops (#956, #954). Its repair pushes fix commits onto the pull request branch it published, with a compare-and-set push.
 - Any agent can use a saved host tool by name; tool grants can expire (#942, #960).
 - Correction receipts say whether a note landed and what a cancel stopped; decisions record who made them and a digest of the result (#957, #959).
 - Unread results show in your next session; an agent's first calls work in any MCP client (#963, #962).
 - Hosted workers with any name get the same offer treatment, and a delivered patch is filed as completed, not blocked (#955, #952).
-- Refusals name the next step; upgrades keep a pre-upgrade copy; you can go back to an earlier version with your jobs intact and back up your data elsewhere (#951, #976).
+- Refusals name the next step; upgrades keep a pre-upgrade copy; you can go back to an earlier version with your jobs intact and back up your data elsewhere (#951, #976). Limits: the pre-upgrade copy is a private (0600) file but it is not encrypted, and restore does not yet check a backup witness, so treat a copy you did not make yourself with care.
 - Shorter first run, repository tools later with `dalan service workspace on`, no Gozar for your own address, self-update by package name; clients can read which job format versions a bridge accepts (#973, #975). Lent runs are isolated from each other (#961).
 - Docs: design page with status per decision, any-client design, corrected numbers, compatibility, routes and Windows setup (#953, #941, #944).
 - The W1–W6 design modules listed under 0.9.77 are still not called by the running bridge.
