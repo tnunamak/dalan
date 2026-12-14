@@ -191,6 +191,23 @@ In `last_result`, `outcome` is `connector_refresh_required` for a staged release
 
 The `dalan` command on your PATH normally follows the service's current package, so `dalan --version` prints the version it is using. Run `DALAN_NO_FOLLOW=1 dalan --version` to check the copy installed on your PATH instead.
 
+## Steward schedule
+
+The steward publishes finished patches and repairs Dalan's own failing pull requests. `dalan service steward on` installs a systemd user timer that runs one pass (`dalan steward tick`) every five minutes, with up to 30 seconds of random delay. A missed run happens when the user manager next starts. It is Linux only for now; on macOS the command refuses and changes nothing.
+
+```sh
+dalan service steward on
+dalan service steward off
+dalan service status --json
+```
+
+`off` stops the timer and keeps the units and the steward's records. `dalan service uninstall` removes the units. Each pass writes `steward/last-pass.json` in the bridge's data folder. The bridge reads that file, which is how it notices when the passes stop. `dalan status --json` shows `steward: {enabled, last_pass_at, age_seconds, ok, errors}`; nothing is raised while the steward is off.
+
+Two alerts use the same once-per-episode channel as the other bridge alerts (a condition must last 30 minutes before it pages):
+
+- `steward_stale`: the steward is on, but no pass has finished in three periods (15 minutes), or none has ever finished. The timer or the pass is not running. Check `systemctl --user status <unit>-steward.timer` and run `dalan steward status`.
+- `steward_failing`: the last pass finished with an error. The alert names the first one. Run `dalan steward status` for the full list.
+
 ## Remove the service
 
 ```sh
