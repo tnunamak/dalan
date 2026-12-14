@@ -182,6 +182,7 @@ import { cancelHeld, heldOwnerRow, migrateHeldFollowups } from './held-followups
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { assertLinkedReplacementAllowed } from './linked-replacement.mjs';
 
 function canonical(value) {
   if (Array.isArray(value)) return value.map(canonical);
@@ -2159,6 +2160,7 @@ export class Store {
           .get(revises.prior_id,targetWorker??'dot');
         if(!active) throw new Error('revises_prior_not_active: the prior job no longer waits for this worker');
       }
+      if(!old) assertLinkedReplacementAllowed(this.db,revises.prior_id,prior.status,payload.request_id);
       if(!old&&revises.withdraw_prior&&['queued','claimed'].includes(prior.status)&&this.isProtocolJob(revises.prior_id))
         throw new Error('withdraw_prior requires the protocol cancellation path for this prior job');
       // The same revision under another request_id is a duplicate in the metrics, not a correction.
