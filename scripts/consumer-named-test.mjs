@@ -141,10 +141,10 @@ function makeStore(name) {
     store.submit({ ...job(id), ...extra }, 'none', null, 'owner-x', false, null, 'normal', null, undefined, null, 'dot', null, 'none', null, null, null, null, null, null, null, null, null, null, undefined, undefined, false, undefined, null, consumer);
     return id;
   };
-  const finish = (id, { patch = false } = {}) => {
+  const finish = (id, { patch = false, outcome = 'completed' } = {}) => {
     store.db.prepare("UPDATE assignments SET status='finished' WHERE request_id=?").run(id);
     store.db.prepare('INSERT INTO claims(request_id,claimant,claim_id,claimed_at) VALUES(?,?,?,?)').run(id, 'dot', `claim_${id}`, new Date(clock).toISOString());
-    store.db.prepare("INSERT INTO reports(request_id,claim_id,outcome,summary,result,receipt_id,created_at) VALUES(?,?,'completed','s','r',?,?)").run(id, `claim_${id}`, `report_${id}`, new Date(clock).toISOString());
+    store.db.prepare("INSERT INTO reports(request_id,claim_id,outcome,summary,result,receipt_id,created_at) VALUES(?,?,?,'s','r',?,?)").run(id, `claim_${id}`, outcome, `report_${id}`, new Date(clock).toISOString());
     if (patch) store.db.prepare("INSERT INTO artifacts(id,request_id,claim_id,kind,path,size,sha256,sealed,created_at) VALUES(?,?,?,'patch','/x',1,?,1,?)").run(`art_${id}`, id, `claim_${id}`, sha('p' + id), new Date(clock).toISOString());
   };
   return { store, submit, finish, file, tick: ms => { clock += ms; } };
@@ -235,6 +235,29 @@ test('a read-only result its consumer took in is accepted by policy, bound to th
   store.receiveResult(decided, ['steward'], 'steward-pass');
   assert.equal(store.latestDecision(decided).decision, 'not_useful', 'an existing decision is never overwritten');
   assert.equal(store.db.prepare('SELECT count(*) n FROM decisions WHERE request_id=?').get(decided).n, 1);
+});
+
+test('reading a blocked or failed result, or a replaced one, records the receipt but accepts nothing', () => {
+  const { store, submit, finish } = makeStore('store-accept-not');
+  for (const outcome of ['blocked', 'failed']) {
+    const id = submit(`req_acc_${outcome}_0001`, 'session:claude:s1'); finish(id, { outcome });
+    store.receiveResult(id, ['session:claude:s1'], 'get');
+    assert.equal(store.consumptionFor(id).length, 1, `${outcome}: the receipt is recorded`);
+    assert.equal(store.latestDecision(id), null, `${outcome}: read to learn why, not accepted`);
+  }
+  const old = submit('req_acc_revised_001', 'session:claude:s1'); finish(old);
+  store.newerRevision = id => id === old ? 'req_acc_revised_002' : null;
+  store.receiveResult(old, ['session:claude:s1'], 'get');
+  assert.equal(store.consumptionFor(old).length, 1);
+  assert.equal(store.latestDecision(old), null, 'a revised result is stale, so reading it accepts nothing');
+});
+
+test('marking a result read in the inbox is not a receipt and decides nothing', () => {
+  const { store, submit, finish } = makeStore('store-mark-read');
+  const id = submit('req_mark_00000001', 'session:claude:s1'); finish(id);
+  store.markInboxRead(id, 'inbox-mark-read', ['session:claude:s1']);
+  assert.deepEqual(store.consumptionFor(id), []);
+  assert.equal(store.latestDecision(id), null);
 });
 
 test('a policy decision keeps the actor kind it was sent with', () => {
@@ -331,14 +354,13 @@ test('each read path records the receipt for the named consumer only, and a list
     assert.equal((await bridge.call('/owner-mark-read', 'POST', { items: [{ id: ids.inbox, capability: 'owner-x' }], reader: 'session:claude:s1' })).status, 200);
     assert.equal((await bridge.call(`/get?id=${ids.recover}&peek=1&receive=recover&reader=${me}`, 'GET', undefined, owner)).status, 200);
     assert.equal((await bridge.call(`/get?id=${ids.steward}&peek=1&receive=steward-pass&reader=steward`, 'GET', undefined, owner)).status, 200);
-    // Not receipts: a peek that is only a status read, another caller, a listing.
+    // Not receipts: marking read (it fetches no result), a peek that is only a status read, another caller, a listing.
     await bridge.call(`/get?id=${ids.peek}&peek=1&reader=${me}`, 'GET', undefined, owner);
     await bridge.call(`/get?id=${ids.other}&reader=${encodeURIComponent('session:claude:someone-else')}`, 'GET', undefined, owner);
     await bridge.call(`/get?id=${ids.other}&peek=1&receive=recover&reader=${encodeURIComponent('steward')}`, 'GET', undefined, owner);
     await bridge.call('/owner-states', 'POST', { items: [{ id: ids.listing, capability: 'owner-x' }], reader: 'session:claude:s1' });
     assert.deepEqual(receipts(), [
       { request_id: ids.get, consumer: 'session:claude:s1', path: 'get' },
-      { request_id: ids.inbox, consumer: 'session:claude:s1', path: 'inbox-read' },
       { request_id: ids.recover, consumer: 'session:claude:s1', path: 'recover' },
       { request_id: ids.steward, consumer: 'steward', path: 'steward-pass' },
       { request_id: ids.wait, consumer: 'session:claude:s1', path: 'wait' },
@@ -388,7 +410,7 @@ test('no receipt for a submit, a listing, a notice, a wake, another session, or 
   assert.equal(store.consumptionFor(id).length, 1, 'only the real read by the consumer records');
 });
 
-test('a consumed result settles its waiting notice; the migration settles old ones; unread results keep theirs', () => {
+test('a consumed result settles its waiting notice; a one-time migration settles old ones; unread results keep theirs', () => {
   const { store, submit, finish, file } = makeStore('settle-notice');
   const waiting = (id, n) => store.db.prepare("INSERT INTO notifications(id,kind,request_id,body,created_at) VALUES(?,'wait',?,NULL,?)").run(n, id, new Date().toISOString());
   const state = n => ({ ...store.db.prepare('SELECT state,terminal_reason,last_error FROM notifications WHERE id=?').get(n) });
@@ -400,15 +422,22 @@ test('a consumed result settles its waiting notice; the migration settles old on
   // A read by someone other than the named consumer writes the owner-read event but leaves the notice owed.
   store.recordConsumed(unread, 'get', ['session:claude:someone-else']);
   assert.equal(state('n2').state, 'pending', 'a read by another caller does not settle the consumer notice');
-  // A notice left pending by an earlier version: a job from before consumers (unnamed-legacy) with a consumed event.
-  store.db.prepare("UPDATE assignments SET consumer='unnamed-legacy' WHERE request_id=?").run(old);
+  // A notice left pending by an earlier version: the database predates consumers, the job was read once, the notice is still
+  // pending. A fourth job was never read. The backfill runs on the open that adds the consumer column, and only then.
+  const never = submit('req_set_000000004', 'owner-digest'); finish(never); waiting(never, 'n4');
   store.consumeOnce(old, 'get'); store.db.prepare("UPDATE notifications SET state='pending',terminal_reason=NULL WHERE id='n3'").run();
+  store.db.exec('DROP TABLE consumption_receipts; ALTER TABLE assignments DROP COLUMN consumer;');
   store.db.close();
   const reopened = new Store(file);
   assert.deepEqual({ ...reopened.db.prepare('SELECT state,terminal_reason FROM notifications WHERE id=?').get('n3') }, { state: 'delivered', terminal_reason: 'result consumed' });
-  assert.equal(reopened.db.prepare("SELECT state FROM notifications WHERE id='n2'").get().state, 'pending', 'the migration leaves results the consumer has not taken in alone');
+  assert.equal(reopened.db.prepare("SELECT state FROM notifications WHERE id='n4'").get().state, 'pending', 'the migration leaves unread results alone');
+  // Later opens do not run the backfill again.
+  reopened.consumeOnce(never, 'get'); reopened.db.prepare("UPDATE assignments SET consumer='owner-digest' WHERE request_id=?").run(never);
+  reopened.db.prepare("UPDATE assignments SET consumer='unnamed-legacy' WHERE request_id=?").run(never);
+  reopened.db.prepare("UPDATE notifications SET state='pending',terminal_reason=NULL,terminal_at=NULL WHERE id='n4'").run();
+  reopened.db.close();
   const rerun = new Store(file);
-  assert.equal(rerun.db.prepare("SELECT terminal_at FROM notifications WHERE id='n3'").get().terminal_at, reopened.db.prepare("SELECT terminal_at FROM notifications WHERE id='n3'").get().terminal_at, 'running it again changes nothing');
+  assert.equal(rerun.db.prepare("SELECT state FROM notifications WHERE id='n4'").get().state, 'pending', 'the backfill does not run on every open');
 });
 
 test('status counts finished results with no receipt, per consumer kind, with the oldest age', () => {

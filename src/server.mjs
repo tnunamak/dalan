@@ -3032,7 +3032,7 @@ const adminServer=http.createServer(async(req,res)=>{
       const results=body.items.map(item=>{
         const requestId=id(item?.id);
         try { store.owner(requestId,item.capability); } catch { return {request_id:requestId,error:'not_owned'}; }
-        return {request_id:requestId,marked:store.markInboxRead(requestId,'inbox-mark-read',readersOf(body.reader))};
+        return {request_id:requestId,marked:store.markInboxRead(requestId,'inbox-mark-read')};
       });
       return json(res,200,{results,marked:results.filter(r=>r.marked).length});
     }

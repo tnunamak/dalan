@@ -1440,8 +1440,8 @@ export class Store {
       migrateRequesterAllowance(this.db);
       // Additive pickup evidence columns and notice episodes; an older binary ignores them.
       migratePickupEvidence(this.db);
-      migrateConsumption(this.db);
-      settleConsumedWaitNotices(this.db,new Date().toISOString());
+      // The backfill of notices left pending by earlier versions runs once, when the consumer column is first added.
+      if(migrateConsumption(this.db)) settleConsumedWaitNotices(this.db,new Date().toISOString());
       guardDelegatedDeliveryStates(this.db);
       // The lifecycle type list grows without a schema step of its own (work_started joined after 72). A table built
       // before a type was added rejects every write of it, so widen it on every open; a current table is left as it is.
@@ -6265,10 +6265,11 @@ export class Store {
     return {kind:row.held_kind,reason:event?.reason??'parent_stopped',detail:row.last_error||null,since:event?.at??null,notification_id:row.id};
   }
   // Owner action for `dalan inbox --mark-read`: the same read marker as get, without fetching the result. True when it was unread.
-  markInboxRead(id,via,readers=[]) { return this.transaction(() => {
+  markInboxRead(id,via) { return this.transaction(() => {
     const status=this.get(id).status, v=this.ownerInbox(id);
     const unread=status==='finished'?!v.consumed:status==='cancelled'?!v.read:false;
-    this.consumeOnce(id,via); this.receiveInTransaction(id,readers,'inbox-read'); return unread;
+    // Marking read moves the inbox marker only. It fetches no result, so it is not a consumption receipt.
+    this.consumeOnce(id,via); return unread;
   }); }
   recordConsumed(id,via,readers=[]) { return this.transaction(() => { const first=this.consumeOnce(id,via); this.receiveInTransaction(id,readers,via); return first; }); }
   // The named consumer of a job takes in its result by one of the read paths. Only a caller that speaks as the stored
@@ -6281,7 +6282,11 @@ export class Store {
     if(!readers?.length) return null;
     const receipt=recordReceipt(this.db,{id,readers,path,at:this.stamp(),digest:()=>this.resultDigest(id)});
     if(receipt) settleConsumedWaitNotices(this.db,this.stamp(),id);
-    if(receipt&&!this.producesPatch(id)&&!this.latestDecision(id)) this.recordDecision(id,'accepted',{actor:'system',via:'consumed',actorKind:'policy'});
+    // DD5: a read-only result its consumer took in is accepted by rule, but only a completed one that nothing replaced. A blocked
+    // or failed result was read to learn why, and a revised one is stale; neither is accepted by reading it.
+    if(receipt&&!this.producesPatch(id)&&!this.latestDecision(id)&&!this.newerRevision(id)&&
+      this.db.prepare('SELECT outcome FROM reports WHERE request_id=?').get(id)?.outcome==='completed')
+      this.recordDecision(id,'accepted',{actor:'system',via:'consumed',actorKind:'policy'});
     return receipt;
   }
   producesPatch(id) {

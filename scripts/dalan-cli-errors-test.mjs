@@ -28,7 +28,7 @@ fs.writeFileSync(job, JSON.stringify({ schema_version: 1, request_id: 'req_error
 const quote = value => `'${value}'`;
 
 test('a stopped trial bridge is reported as not running, with the command that starts it', () => {
-  for (const args of [['status'], ['submit', '--file', job]]) {
+  for (const args of [['status'], ['submit', '--file', job, '--consumer', 'owner-digest']]) {
     const run = dalan(args);
     assert.equal(run.status, 1, run.stderr);
     assert.match(run.stderr, /^dalan: cannot reach the bridge: the trial bridge in .* is not running \(connect (ENOENT|ECONNREFUSED) /m, args[0]);

@@ -4,15 +4,19 @@
 import { isConsumerName, UNNAMED_LEGACY } from './consumer.mjs';
 
 // The read paths that can be a receipt. Anything else is a listing or a notice and records nothing.
-export const RECEIPT_PATHS = Object.freeze(['get', 'wait', 'inbox-read', 'recover', 'steward-pass']);
+export const RECEIPT_PATHS = Object.freeze(['get', 'wait', 'recover', 'steward-pass']);
 
+// Returns true only on the open that adds the consumer column, so a one-time backfill can run then and never again.
 export function migrateConsumption(db) {
+  let added = false;
   if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='assignments'").get() &&
-      !db.prepare("SELECT 1 FROM pragma_table_info('assignments') WHERE name='consumer'").get())
-    db.exec(`ALTER TABLE assignments ADD COLUMN consumer TEXT NOT NULL DEFAULT '${UNNAMED_LEGACY}'`);
+      !db.prepare("SELECT 1 FROM pragma_table_info('assignments') WHERE name='consumer'").get()) {
+    db.exec(`ALTER TABLE assignments ADD COLUMN consumer TEXT NOT NULL DEFAULT '${UNNAMED_LEGACY}'`); added = true;
+  }
   db.exec(`CREATE TABLE IF NOT EXISTS consumption_receipts(
     request_id TEXT NOT NULL REFERENCES assignments(request_id), consumer TEXT NOT NULL, at TEXT NOT NULL,
     result_digest TEXT NOT NULL, path TEXT NOT NULL, PRIMARY KEY(request_id, consumer)) WITHOUT ROWID`);
+  return added;
 }
 
 export const consumptionOf = (db, id) => db.prepare('SELECT consumer,at,result_digest,path FROM consumption_receipts WHERE request_id=? ORDER BY at').all(id);
@@ -32,7 +36,7 @@ export function recordReceipt(db, { id, readers, path, at, digest }) {
 // A result its consumer took in no longer owes its waiting notice. For a job that names a consumer only that consumer's
 // receipt counts, so a read by anyone else (a `get`, a listing) leaves the notice owed. A job from before consumers existed
 // (unnamed-legacy) keeps its old rule: the first owner read settles it (v3: legacy callers keep their negotiated behavior).
-// The same statement runs at each read and, once, as a migration over notices left pending before this existed.
+// The same statement runs at each receipt and, once, as a migration over notices left pending before this existed.
 export const CONSUMED_REASON = 'result consumed';
 const TAKEN_IN = `(EXISTS(SELECT 1 FROM consumption_receipts c JOIN assignments a ON a.request_id=c.request_id
     WHERE c.request_id=notifications.request_id AND c.consumer=a.consumer)

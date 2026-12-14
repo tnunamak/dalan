@@ -13,7 +13,7 @@ import { Store } from '../src/store.mjs';
 const repo = path.resolve(new URL('..', import.meta.url).pathname);
 const home = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'dalan-work-order-'));
 const fixture = path.join(home, 'fixture');
-const env = { ...process.env, HOME: home, CLAUDE_CODE_SESSION_ID: '', CODEX_THREAD_ID: '', DOT_BRIDGE_PORT: '0', DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1', DOT_BRIDGE_BIND_HOST: '127.0.0.1', DOT_BRIDGE_T3_DRY_RUN: '1', DOT_BRIDGE_GITHUB_URL_TEST_FIXTURE: fixture, PATH: `${path.join(home, 'bin')}:${process.env.PATH}` };
+const env = { ...process.env, HOME: home, CLAUDE_CODE_SESSION_ID: '', CODEX_THREAD_ID: '', DALAN_CONSUMER: 'owner-digest', DOT_BRIDGE_PORT: '0', DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1', DOT_BRIDGE_BIND_HOST: '127.0.0.1', DOT_BRIDGE_T3_DRY_RUN: '1', DOT_BRIDGE_GITHUB_URL_TEST_FIXTURE: fixture, PATH: `${path.join(home, 'bin')}:${process.env.PATH}` };
 const dbFile = path.join(home, '.local/share/dot-bridge/bridge.db');
 const assignment = (extra = {}) => ({ schema_version: 1, request_id: `req_${randomUUID()}`, brief: 'Inspect bounded input', inputs: [], expected_output: 'findings', execution_scope: 'read-only', ...extra });
 const sleep = ms => new Promise(r => setTimeout(r, ms));

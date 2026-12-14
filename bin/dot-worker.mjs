@@ -477,7 +477,7 @@ function explicitConsumer() {
   return value;
 }
 const consumerNames=()=>consumerCandidates({explicit:explicitConsumer(),thread:readerThread});
-// The names a read speaks as, sent with get, wait and inbox --mark-read. The bridge records a receipt only when one of them is the job's consumer.
+// The names a read speaks as, sent with get and wait. The bridge records a receipt only when one of them is the job's consumer.
 const readerQuery=()=>{ const names=consumerNames(); return names.length?'&reader='+encodeURIComponent(names.join(',')):''; };
 const drainedDir=defaultPath(home,'.local/state/dot-bridge/drained');
 function drainedPidfile(producer) { return path.join(drainedDir,createHash('sha256').update(producer).digest('hex').slice(0,32)+'.json'); }
@@ -612,7 +612,7 @@ async function inboxNotice() {
 async function markInboxRead(items) {
   let marked=0, unknown=[];
   for(let i=0;i<items.length;i+=500) {
-    let part; try { part=await request('/owner-mark-read','POST',{items:items.slice(i,i+500).map(x=>({id:x.id,capability:x.token})),reader:consumerNames().join(',')}); }
+    let part; try { part=await request('/owner-mark-read','POST',{items:items.slice(i,i+500).map(x=>({id:x.id,capability:x.token}))}); }
     catch(e) { if(e.http_status===404) throw new Error('this bridge predates dalan inbox --mark-read; update and restart it'); throw e; }
     marked+=part.marked; unknown.push(...part.results.filter(r=>r.error).map(r=>r.request_id));
   }

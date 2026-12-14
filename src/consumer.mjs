@@ -9,6 +9,8 @@
 //   owner-digest             the owner, by explicit choice only
 //   unnamed-legacy           jobs admitted before consumers existed, or by a client on an older contract version
 export const UNNAMED_LEGACY = 'unnamed-legacy';
+// A reader name is asserted by the caller that holds the owner capability; the bridge does not authenticate it. A receipt is
+// therefore the owner's own evidence that its named reader took the result in, not proof against the owner.
 // Contract version 2 is the first that must name a consumer. Version 1 keeps its negotiated behavior.
 export const CONSUMER_CONTRACT_VERSION = 2;
 export const CONSUMER_REQUIRED = 'consumer_required';
@@ -44,9 +46,3 @@ export function admissionConsumer(sent, version) {
   throw consumerRequiredError();
 }
 
-// The readers a request names (a comma-separated list), checked against the stored consumer.
-export function readerMatches(consumer, readers) {
-  if (!isConsumerName(consumer)) return false;
-  const list = Array.isArray(readers) ? readers : typeof readers === 'string' ? readers.split(',') : [];
-  return list.includes(consumer);
-}
