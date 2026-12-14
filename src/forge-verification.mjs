@@ -94,6 +94,7 @@ const FIXES = {
   host_execution_not_used: ['The job ran without owner host execution; resubmit with --execution host to use owner checks.', publish],
   worker_started_check_only: ['Only the worker ran checks, which Dalan does not count as verification.', publish, hostPlan],
   dependency_preparation_timed_out: ['The owner host ran out of time preparing dependencies; run dalan prepare-deps on a checkout of {repo}, then resubmit.', publish],
+  dependency_preparation_failed: ['The owner host could not prepare the check\'s dependencies (its setup command or a tool failed); this is not a test failure. Read the setup output with dalan get {id}, fix the setup entry for {repo} in checks.json, then resubmit.', publish],
   scope_paths_read_isolation_unavailable: ['A check needs to read the whole checkout; grant a repository-wide read for {repo} if you mean to.', publish],
   no_check_for_changed_paths: ['No owner check covers the changed files; add one for {repo} (dalan checks enable {repo} --check CHECK --argv JSON).', publish],
   check_not_allowlisted: ['The check is not allowed on the owner host; allow it with dalan checks enable {repo}.', publish],

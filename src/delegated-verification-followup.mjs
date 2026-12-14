@@ -6,7 +6,7 @@ import { verifyMaterializedCandidate } from './delegated-candidate-verifier.mjs'
 // current repository metadata, or an opt-in supplied by the worker.
 export const readCommittedVerificationRequirements=()=>null;
 // Exported for the per-reason fixes in src/forge-verification.mjs.
-export const typedReasons=new Set(['host_busy','host_execution_not_admitted','verification_install_unsupported','verification_definition_changed','host_execution_input_mismatch','check_not_allowlisted','host_immutable_snapshot_unavailable','scope_paths_read_isolation_unavailable','host_stop_unverified','host_execution_unavailable','candidate_changed']);
+export const typedReasons=new Set(['host_busy','host_execution_not_admitted','verification_install_unsupported','verification_definition_changed','host_execution_input_mismatch','check_not_allowlisted','host_immutable_snapshot_unavailable','scope_paths_read_isolation_unavailable','host_stop_unverified','host_execution_unavailable','candidate_changed','dependency_preparation_failed','dependency_preparation_timed_out']);
 const inFlightByStore=new WeakMap();
 export function scheduleCommittedVerification(store,{requestId,reportId,readRequirements=readCommittedVerificationRequirements,
   stillPermitted,canConsumeReceipts=checkIds=>checkIds.every(checkId=>stillPermitted(checkId)===true),
@@ -50,6 +50,12 @@ export function scheduleCommittedVerification(store,{requestId,reportId,readRequ
       for(const check of [...verification.checks,...verification.acceptance])
         if(check?.state==='not_run'&&absent.has(check.check_id)) check.reason=absent.get(check.check_id);
     }
+    for(const receipt of receipts)
+      if(receipt.state==='not_run'&&receipt.exit_code===null&&absent.has(receipt.check_id)) receipt.reason=absent.get(receipt.check_id);
+    // Each check says which dependencies it ran with (v3 Amendment 3 item 3), from its own receipt.
+    const dependencies=new Map(receipts.filter(receipt=>receipt.dependencies).map(receipt=>[receipt.check_id,receipt.dependencies]));
+    for(const check of [...verification.checks,...verification.acceptance])
+      if(check&&dependencies.has(check.check_id)) check.dependencies=dependencies.get(check.check_id);
 
     return store.transaction(()=>{
       const exact=privateCandidate();

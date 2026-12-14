@@ -25,7 +25,7 @@ export function formatGetSummary(job, { id, cli }) {
   if (workerRuns.length) lines.push('', ...workerRuns);
   const checked = verificationLines(job.verification_evidence);
   if (checked.length) lines.push('', ...checked);
-  const verification = checkEvidenceLines(report?.delegated_result?.verification);
+  const verification = checkEvidenceLines(report?.delegated_result?.verification, report?.delegated_result?.receipts?.e5_check_runs, cli);
   if (verification.length) lines.push('', ...verification);
   if (!report?.retention?.retain_until && (state === 'queued' || state === 'claimed')) lines.push('', ordinaryRetentionStatement);
   if (report?.retention?.retain_until) lines.push('', `Result kept until: ${report.retention.retain_until} (${report.retention.days}-day floor after completion)`);
@@ -58,7 +58,13 @@ function runFactLine(check) {
   const { plan } = check.selector, tool = check.toolchain ?? {};
   return `    plan ${plan.id} v${plan.version}; ${testWords(check.test_count)}; node ${tool.node ?? 'unknown'}; environment lock ${tool.environment_lock_sha256 ?? 'none'}; candidate ${check.candidate?.tree_digest ?? 'unknown'}; ${check.started_at} to ${check.finished_at}`;
 }
-function checkEvidenceLines(verification) {
+// v3 Amendment 3 item 3: a result whose check ran an owner setup command says its dependencies are not pinned and not offline.
+const DEPENDENCY_WORDS = {
+  owner_setup: "installed by the owner's setup command at the base commit; not pinned, not offline.",
+  base_lockfile: "prepared by the bridge from the base commit's lockfile; not offline.",
+  none: 'none (the owner check has no setup command).'
+};
+function checkEvidenceLines(verification, receipts, cli = 'dalan') {
   if (!verification?.checks?.length) return [];
   const ran = verification.checks.filter(check => check.state === 'passed' || check.state === 'failed').length;
   const evidence = verification.evidence === 'attested_exit' && ran < verification.checks.length
@@ -71,9 +77,21 @@ function checkEvidenceLines(verification) {
     `  Checks covered: ${coverage.covered.join(', ') || 'none'}.`,
     `  Checks omitted: ${coverage.omitted.join(', ') || 'none'}.`
   ] : [];
+  // The newest run of each check is the one the verification used.
+  const runOf = new Map((Array.isArray(receipts) ? receipts : []).filter(run => run?.check_id).map(run => [run.check_id, run]));
   return [`Verification: ${verification.state}${reason ? ` (${reason})` : ''}. Evidence: ${evidence}.`,
     ...coverageLines,
-    ...verification.checks.flatMap(check => [`  ${check.check_id}: ${checkWords(check)}; evidence ${check.evidence ?? 'none'}${check.evidence_required === 'observed_cases' ? '; independently observed test cases required' : ''}`, runFactLine(check)].filter(Boolean))];
+    ...verification.checks.flatMap(check => {
+      const run = runOf.get(check.check_id), dependencies = check.dependencies ?? run?.dependencies;
+      const lines = [`  ${check.check_id}: ${checkWords(check)}; evidence ${check.evidence ?? 'none'}${check.evidence_required === 'observed_cases' ? '; independently observed test cases required' : ''}`, runFactLine(check)].filter(Boolean);
+      if (DEPENDENCY_WORDS[dependencies]) lines.push(`    dependencies: ${DEPENDENCY_WORDS[dependencies]}`);
+      if (check.state !== 'passed' && run?.output_artifact_id) {
+        const tail = typeof run.output_tail === 'string' && run.output_tail ? run.output_tail.split('\n') : [];
+        if (tail.length) lines.push(`    last ${tail.length} line${tail.length === 1 ? '' : 's'} of ${run.phase ?? 'check'} output (redacted):`, ...tail.map(line => `      ${line}`));
+        lines.push(`    full output: ${cli} artifact ${run.output_artifact_id} --output FILE`);
+      }
+      return lines;
+    })];
 }
 
 function partialPatch(job) {

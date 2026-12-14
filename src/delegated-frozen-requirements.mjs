@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { normalizeCheck, isNamedCheck } from './projects.mjs';
+import { normalizeOwnerCheck, isNamedCheck } from './projects.mjs';
 import { DEFAULT_MIN_EVIDENCE } from './delegated-result-fields.mjs';
 
 const safeId = value => typeof value === 'string' && /^[A-Za-z0-9_.\/-]{1,128}$/.test(value) &&
@@ -64,8 +64,13 @@ function pinnedImplementationRepo(assignment) {
     /^[a-f0-9]{40}$/i.test(inputs[0].base_sha??'')&&assignment.execution_scope==='implementation'
     ? inputs[0].github_repo:null;
 }
+// The definition a launch compares with (hostCheckAuthorization), so an owner setup command is part of the frozen digest.
+// first_party_build stays out of it: verification still refuses such a check as a changed definition, as before.
 function normalizedDefinition(catalog, checkId) {
-  try { return normalizeCheck(own(catalog,checkId),checkId); }
+  try {
+    const { first_party_build, ...definition } = normalizeOwnerCheck(own(catalog,checkId),checkId);
+    return definition;
+  }
   catch { return null; } // raw argv and config errors are never requester text
 }
 export function freezeRequirements(assignment, ownerConfig) {

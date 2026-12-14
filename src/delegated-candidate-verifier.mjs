@@ -24,6 +24,17 @@ function withRunFacts(check, receipt, seal) {
   };
 }
 
+// Bridge-owned facts a runner may add to its receipt: where its output is kept and what dependencies it ran with.
+const RECEIPT_FACTS = Object.freeze({
+  phase: value => ['setup', 'check', 'not_started'].includes(value),
+  dependencies: value => ['none', 'owner_setup', 'base_lockfile'].includes(value),
+  output_artifact_id: value => typeof value === 'string' && /^art_[A-Za-z0-9_-]{8,128}$/.test(value),
+  output_sha256: sha256,
+  output_tail: value => typeof value === 'string' && value.length <= 8192
+});
+const receiptFacts = output => Object.fromEntries(Object.entries(RECEIPT_FACTS)
+  .filter(([key, valid]) => output && Object.hasOwn(output, key) && valid(output[key])).map(([key]) => [key, output[key]]));
+
 const notRun = (check_id, reason) => ({
   check_id, state: 'not_run', reason, check_run_id: null, receipt_ids: []
 });
@@ -172,6 +183,8 @@ export async function verifyMaterializedCandidate({frozen, candidate, stillPermi
       toolchain: { node: output?.toolchain?.node ?? null, environment_lock_sha256: output?.toolchain?.environment_lock_sha256 ?? null },
       output_sha256: output?.output == null ? null : createHash('sha256').update(output.output).digest('hex'),
       started_at, finished_at,
+      // A saved output artifact's digest replaces the raw one: it names bytes the owner can read.
+      ...receiptFacts(output),
       state, reason
     });
   }

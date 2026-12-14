@@ -445,6 +445,16 @@ function applyPatchToTree(dir,patch,scope=null,implementation=false,onAdmit=null
   return files;
 }
 // Failures land at the end of test output; keep both ends within the 8 KiB preview.
+// The dependency modes an owner-plan verification result names. owner_setup: what the owner's setup command installed at the base
+// commit, not pinned and not offline (v3 Amendment 3 item 3). base_lockfile: no setup, but the host mounted dependencies the bridge
+// had already prepared from the base commit's lockfile (v3 is silent on this case; the smallest honest label).
+export const VERIFICATION_DEPENDENCIES=Object.freeze({none:'none',owner_setup:'owner_setup',base_lockfile:'base_lockfile'});
+// The redacted last lines of a verification's output, kept in its receipt so `dalan get` can show why a check failed.
+export const VERIFICATION_OUTPUT_TAIL_LINES=40, VERIFICATION_OUTPUT_TAIL_BYTES=4096;
+function outputTail(bytes) {
+  const text=redactSecrets(Buffer.from(bytes).toString('utf8')).text.replace(/\n$/,'');
+  return text.split('\n').slice(-VERIFICATION_OUTPUT_TAIL_LINES).join('\n').slice(-VERIFICATION_OUTPUT_TAIL_BYTES);
+}
 function previewHeadTail(text,head=2048,tail=6144) {
   if (text.length<=head+tail) return text;
   return `${text.slice(0,head)}\n…[${text.length-head-tail} chars omitted; full output in the check artifact]…\n${text.slice(-tail)}`;
@@ -1464,6 +1474,20 @@ export class Workspace {
     this.store.assertClaim(requestId,claimId,grant.subject,grant.worker);
     const current=this.store.get(requestId);
     if(current.status!=='claimed'||current.cancelled_at) throw closedWorkspace(current,requestId,claimId);
+    return this.writeArtifactInTransaction(requestId,claimId,kind,bytes,id,onRollback);
+  }
+  // Owner-plan verification runs after the finish, so no claim is current. Its output belongs to the finished report's claim.
+  saveVerificationOutput(requestId,reportId,bytes) {
+    const rollback=[];
+    try { return this.store.transaction(()=>{
+      const report=this.store.db.prepare('SELECT claim_id FROM reports WHERE request_id=? AND receipt_id=?').get(requestId,reportId);
+      if(!report) throw new Error('verification report not found');
+      return this.writeArtifactInTransaction(requestId,report.claim_id,'check-output',Buffer.from(redactSecrets(bytes.toString('utf8')).text),
+        `art_${randomUUID()}`,cleanup=>rollback.push(cleanup));
+    }); }
+    catch(error) { for(const cleanup of rollback) cleanup();throw error; }
+  }
+  writeArtifactInTransaction(requestId,claimId,kind,bytes,id,onRollback) {
     const file=path.join(artifacts,id);
     // Every kind is durable on disk (file and directory entries synced) before the caller's terminal transaction can commit.
     writeArtifactDurably({file,bytes,io:this.artifactIo??fs,alsoSync:[root]});
@@ -2275,7 +2299,8 @@ export class Workspace {
     return scheduleCommittedVerification(this.store,{requestId,reportId,readRequirements:()=>frozen,
       stillPermitted,canConsumeReceipts,readTreeDigest,
       runCheck:async ({check_id,run_id,materialized_path})=>{
-        const notRun=reason=>({state:'not_run',reason});
+        const facts={};
+        const notRun=reason=>({state:'not_run',reason,...facts});
         if(!recheckDelegatedCandidate(materializedCandidates,candidate).ok) return notRun('candidate_changed');
         const job=this.store.get(requestId);
         const admissionRefusal=verificationLaunchRefusal(frozen,check_id,job.execution);
@@ -2295,15 +2320,39 @@ export class Workspace {
         if(executionRefusal) return notRun(executionRefusal);
         const refusal=hostCheckRefusal(assignment,frozen.repo,check_id,spec);
         if(refusal) return notRun(refusal.startsWith('scope_paths')?'scope_paths_read_isolation_unavailable':'host_execution_unavailable');
+        // What the result says about its dependencies (v3 Amendment 3 item 3) and where its output is kept.
+        Object.assign(facts,{dependencies:spec.setup?VERIFICATION_DEPENDENCIES.owner_setup:VERIFICATION_DEPENDENCIES.none});
+        const keepOutput=(phase,bytes,cap)=>{
+          const capped=Buffer.from(bytes??[]).subarray(0,cap);
+          try {
+            const saved=this.saveVerificationOutput(requestId,reportId,capped);
+            Object.assign(facts,{phase,output_artifact_id:saved.artifact_id,output_sha256:saved.sha256,output_tail:outputTail(capped)});
+          } catch { Object.assign(facts,{phase}); } // Losing the output must not change what the check showed.
+        };
         const scratch=fs.mkdtempSync(path.join(root,'candidate-check-'));
         try {
           const mask=sensitiveMasks(materialized_path,frozen.repo,scratch);
           if(mask.policyError||mask.paths.length||mask.sourceExemptions.length)
             return notRun('scope_paths_read_isolation_unavailable');
-          const hosted=await this.runConfined(requestId,materialized_path,spec.argv,{...spec,maskPaths:[],sourceExemptions:[]},{
-            repo:frozen.repo,checkId:check_id,expectedSpec:spec,checkRunId:'check_'+run_id,executionInputSha256:input,
-            cancelled:()=>!stillPermitted(check_id)||
-              readPrivateMaterializedCandidate(this.store.db,requestId)?.tree_digest!==candidate.tree_digest});
+          const cancelled=()=>!stillPermitted(check_id)||
+            readPrivateMaterializedCandidate(this.store.db,requestId)?.tree_digest!==candidate.tree_digest;
+          const budgets=parseHostBudget(spec.host_budget);
+          // Prepare the environment as the ordinary host check does: the owner's setup command runs on the base commit's
+          // files (never the candidate's), and toolchains outside /usr are bound. Nothing from the candidate runs before this.
+          let environment;
+          try {
+            environment=await this.prepareEnvironment(materialized_path,candidate.base_sha,spec,spec,{repo:frozen.repo,budgets,cancelled});
+          } catch(error) {
+            keepOutput('setup',Buffer.from(String(error?.message??error)),Math.min(spec.output_bytes??budgets.output_bytes,budgets.output_bytes));
+            return notRun(/\(budget exceeded: wall\)/.test(String(error?.message))?'dependency_preparation_timed_out':'dependency_preparation_failed');
+          }
+          if(!recheckDelegatedCandidate(materializedCandidates,candidate).ok) return notRun('candidate_changed');
+          const hosted=await this.runConfined(requestId,materialized_path,spec.argv,{...spec,maskPaths:[],sourceExemptions:[],
+            toolchain:environment.toolchain,preparedEnv:environment.preparedEnv},{
+            repo:frozen.repo,checkId:check_id,expectedSpec:spec,checkRunId:'check_'+run_id,executionInputSha256:input,cancelled});
+          const checkPhase=hosted.phases?.find(item=>item.name==='check');
+          if(!hosted.notStarted&&hosted.check_busy!==true) keepOutput(checkPhase?'check':'not_started',checkPhase?.bytes??hosted.bytes,Math.min(spec.output_bytes??budgets.output_bytes,hosted.budgets?.output_bytes??budgets.output_bytes));
+          if(!spec.setup&&(hosted.dependencies||hosted.go_modules)) facts.dependencies=VERIFICATION_DEPENDENCIES.base_lockfile;
           if(!recheckDelegatedCandidate(materializedCandidates,candidate).ok) return notRun('candidate_changed');
           if(!stillPermitted(check_id)) return notRun('check_not_allowlisted');
           const current=hostCheckAuthorization(frozen.repo,check_id,spec,assignment);
@@ -2319,7 +2368,7 @@ export class Workspace {
             return notRun('host_execution_unavailable');
           // The host saw the command exit. That says nothing about whether any test ran (v3 W5: attested exit).
           return {state:'exited',exit_code:phase.exit.code,execution_input_sha256:input,evidence:'attested_exit',
-            output:phase.bytes,toolchain:{node:runtimeVersions().node,environment_lock_sha256:hosted.dependencies?.lock_sha256??null}};
+            output:phase.bytes,toolchain:{node:runtimeVersions().node,environment_lock_sha256:hosted.dependencies?.lock_sha256??null},...facts};
         } finally {fs.rmSync(scratch,{recursive:true,force:true});}
       }});
   }
