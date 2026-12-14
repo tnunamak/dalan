@@ -135,6 +135,7 @@
   "node scripts/durability-e2e.mjs",
   "node scripts/liveness-e2e.mjs",
   "node scripts/fault-cancel-finish-e2e.mjs",
+  "node scripts/protocol-cancellation-revisions-test.mjs",
   "node scripts/narrow-supersede-http-e2e.mjs",
   "node scripts/narrow-supersede-cap-http-e2e.mjs",
   "node scripts/fault-restore-replay-e2e.mjs",
