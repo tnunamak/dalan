@@ -2,6 +2,25 @@
 
 This file lists user-visible changes, newest first. Check the section for your target release before you upgrade.
 
+## 0.9.78
+
+You can now chain jobs so the next one starts when the first ends, publish a finished job as a pull request from any agent, turn on tested results for a repository with one command, and add or remove workers after install. Checks can test Python, Rust and other non-JS repositories. An opt-in steward can publish finished patches, repair failing pull requests and record merges on a schedule.
+
+- Chain jobs: `--after` starts the next job when the first ends and can pass its result; held follow-up bodies are stored sealed (#948).
+- Publish a finished job from any agent; a failed publish names the fix, for example `gh auth login` (#945). A finished job shows who checked its change, or why nobody did (#974, #958).
+- `dalan checks enable` turns on tested results for a repository; checks run for non-JS repositories (#946, #947).
+- `dalan worker add` and `dalan worker remove` change workers after install; install warns when Linux lingering is off (#943).
+- Opt-in steward: `dalan steward` publishes finished patches, repairs failing pull requests and records merges; `dalan service steward on|off` runs it on a schedule and alerts when it stops (#956, #954).
+- Any agent can use a saved host tool by name; tool grants can expire (#942, #960).
+- Correction receipts say whether a note landed and what a cancel stopped; decisions record who made them and a digest of the result (#957, #959).
+- Unread results show in your next session; an agent's first calls work in any MCP client (#963, #962).
+- Hosted workers with any name get the same offer treatment, and a delivered patch is filed as completed, not blocked (#955, #952).
+- Refusals name the next step; upgrades keep a pre-upgrade copy; you can go back to an earlier version with your jobs intact and back up your data elsewhere (#951, #976).
+- Shorter first run, repository tools later with `dalan service workspace on`, no Gozar for your own address, self-update by package name; clients can read which job format versions a bridge accepts (#973, #975). Lent runs are isolated from each other (#961).
+- Docs: design page with status per decision, any-client design, corrected numbers, compatibility, routes and Windows setup (#953, #941, #944).
+- The W1–W6 design modules listed under 0.9.77 are still not called by the running bridge.
+- The bridge database moves to schema 83 (held follow-ups, decision actor and digest, note delivery receipts). The upgrade writes a `bridge.db.pre-v82-*.bak` copy first. 0.9.77 and earlier refuse a schema 83 database, so to go back, restore that copy with the previous installation. Keep a verified backup until post-upgrade checks pass.
+
 ## 0.9.77
 
 Hosted workers no longer stall on a job that is waiting for its checks: `get` says the checks are pending and what to do next, the release instructions arrive once instead of on every reply, and jobs whose lease ran out are offered to workers again. This release also folds today's queue of owner-facing fixes: clearer status, health, update and chaining answers, safer Git ref and check selection, and installed agent guidance whose frontmatter parses.
