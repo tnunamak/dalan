@@ -633,5 +633,6 @@
   "node scripts/ordinary-retention-backfill-test.mjs",
   "node --test src/w1-pickup-notices.test.mjs",
   "node --test scripts/release-crosswalk-test.mjs",
-  "node --test scripts/home-storage.test.mjs"
+  "node --test scripts/home-storage.test.mjs",
+  "node scripts/w1-edge-inventory-test.mjs"
 ]
