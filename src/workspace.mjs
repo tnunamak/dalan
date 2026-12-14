@@ -1269,7 +1269,18 @@ export class Workspace {
     if(current.status!=='claimed'||current.cancelled_at) throw closedWorkspace(current,requestId,claimId);
     const file=path.join(artifacts,id),fd=fs.openSync(file,'wx',0o600);
     onRollback(()=>fs.rmSync(file,{force:true}));
-    try {fs.writeFileSync(fd,bytes);} finally {fs.closeSync(fd);}
+    try {
+      fs.writeFileSync(fd,bytes);
+      if(kind==='patch') fs.fsyncSync(fd);
+    } finally {fs.closeSync(fd);}
+    if(kind==='patch') {
+      // A sealed candidate must have both its bytes and directory entries
+      // durable before the caller may commit the artifact and result rows.
+      for(const directory of [artifacts,root]) {
+        const dirFd=fs.openSync(directory,fs.constants.O_RDONLY|fs.constants.O_DIRECTORY);
+        try {fs.fsyncSync(dirFd);} finally {fs.closeSync(dirFd);}
+      }
+    }
     this.store.db.prepare('INSERT INTO artifacts(id,request_id,claim_id,kind,path,size,sha256,sealed,created_at,retention_until,origin_claim_id,origin_epoch) VALUES(?,?,?,?,?,?,?,?,?,?,?,(SELECT epoch FROM claims WHERE request_id=?))')
       .run(id,requestId,claimId,kind,file,bytes.length,sha(bytes),1,new Date().toISOString(),this.retention(requestId),claimId,requestId);
     return {artifact_id:id,size:bytes.length,sha256:sha(bytes),kind};
