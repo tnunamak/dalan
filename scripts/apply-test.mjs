@@ -254,6 +254,11 @@ const server = http.createServer((req, res) => {
     if (corrected) return refuse();
     decided.push({ ...body, token: req.headers['x-owner-capability'] }); json(200, { request_id: RID, decision: body.decision });
   }); return; }
+  // The publication record the CLI reserves with before it sends anything: this stand-in always answers positively.
+  if (url.pathname.startsWith('/publication/') && req.method === 'POST') { let b = ''; req.on('data', c => b += c); req.on('end', () => {
+    const body = JSON.parse(b || '{}'); res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify(url.pathname === '/publication/reserve' ? { ok: true, claim: 'claim-' + body.stage, epoch: 1, op: { op_id: body.id + '~1' } } : { ok: true, recorded: true, op: { op_id: body.op_id } }));
+  }); return; }
   res.statusCode = 404; res.end('{"error":"nope"}');
 });
 await new Promise(r => server.listen(path.join(root, 'admin.sock'), r));

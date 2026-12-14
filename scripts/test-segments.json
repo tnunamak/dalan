@@ -732,5 +732,6 @@
   "node scripts/human-approval-test.mjs",
   "node --test scripts/dd5-policy-acceptance-test.mjs",
   "node scripts/owner-unseen-alerts-test.mjs",
-  "node --test scripts/check-companions-binding-test.mjs"
+  "node --test scripts/check-companions-binding-test.mjs",
+  "node scripts/publication-operations-test.mjs"
 ]

@@ -4,6 +4,7 @@ import {skippedCheckActivity} from './check-response.mjs';
 import { asFreshAcpIntent, workOfferFingerprint, readOwnerSecret } from './owner-capability.mjs';
 import { isProblemCandidate, problemDocument, PROBLEM_CONTENT_TYPE } from './http-problems.mjs';
 import { resolveRequesterRoute } from './requester-route.mjs';
+import { publicationRequestOf } from './publication-operations.mjs';
 import { bindOwnerProblemResponse, ownerOperation, tryWriteOwnerProblem } from './owner-http-problems.mjs';
 import { createWorkerListenBoundary, isWorkerListen, writeWorkerListen } from './mcp-worker-listen.mjs';
 import { writeOwnerCloudEventsPage, ownerCloudEventsMediaType } from './owner-feed-cloud-events.mjs';
@@ -3423,6 +3424,24 @@ const adminServer=http.createServer(async(req,res)=>{
         return json(res,200,store.confirmApply(requestId,{attempt,note:body.note===undefined||body.note===null?null:str(body.note,'note',4096),via,actor_kind,expected_result_digest}));
       }
       return json(res,200,store.decide(requestId,String(body.decision),{note:body.note===undefined||body.note===null?null:str(body.note,'note',4096),via,actor_kind,expected_result_digest}));
+    }
+    // The publication ledger (v3 W3): the owner's own capability, one short Store transaction per call. A caller sends to the forge only
+    // after a positive reply from /publication/reserve.
+    if(url.pathname==='/publication/show'&&req.method==='GET') {
+      const opId=str(url.searchParams.get('op'),'op',160), requestId=publicationRequestOf(opId); if(!requestId) throw new Error('invalid op');
+      adminOwner(req,requestId); const op=store.publication.show(opId);
+      if(!op) throw new Error('publication operation not found');
+      return json(res,200,{ok:true,op});
+    }
+    if(url.pathname==='/publication/reserve'&&req.method==='POST') {
+      const requestId=id(body.id); adminOwner(req,requestId);
+      return json(res,200,store.publication.reserve({request_id:requestId,stage:body.stage,repo:body.repo,fields:body.fields}));
+    }
+    if(['/publication/settle','/publication/observe','/publication/complete','/publication/resolve'].includes(url.pathname)&&req.method==='POST') {
+      const opId=str(body.op_id,'op_id',160), requestId=publicationRequestOf(opId); if(!requestId) throw new Error('invalid op_id');
+      adminOwner(req,requestId);
+      const action=url.pathname.slice('/publication/'.length), ledger=store.publication;
+      return json(res,200,ledger[action]({...body,op_id:opId}));
     }
     if(url.pathname==='/lifecycle'&&req.method==='POST') {
       adminOperator(req);

@@ -13,6 +13,7 @@ import { adviceFor } from './requester-advice.mjs';
 import { writableScope } from './workspace.mjs';
 import { selectUploadedPatch } from './uploaded-apply-patch.mjs';
 import { PUBLICATION_LOG, nextGeneration, recordPublication } from './forge-verification.mjs';
+import { publicationOperationId } from './publication-operations.mjs';
 import { encodePublicationRef } from './publication-ref.mjs';
 import { publicationRouteQualified } from '../qualification/publication-routes.mjs';
 
@@ -142,7 +143,27 @@ function publicationError(publicationCode, message, cause) {
   return Object.assign(new Error(message,{cause}),{publicationCode});
 }
 
+// A refusal from the publication record: nothing was sent. Each says what Dalan holds and what the owner can do.
+function ledgerRefusal(reply,stage) {
+  const code=reply?.code??'ledger_refused', op=reply?.op?.op_id;
+  const words={
+    branch_drifted:'the branch Dalan published for this job is no longer on GitHub (deleted outside Dalan?); it is not pushed again and no pull request is opened',
+    dispatch_uncertain:'an earlier attempt may have reached GitHub and is being checked read-only; nothing is sent again',
+    claim_active:'another publication of this job is in flight or was cut off; nothing is sent until it settles or is read back',
+    terminal:'this publication already ended as '+reply?.terminal,
+    tombstoned:'the owner ended reconciliation of this publication and kept its branch name fenced',
+    issue_deadline_passed:'the time allowed to start this publication has passed',
+    ref_held_by_other_intent:'this branch name is held by a different publication',
+    generation_conflict:'another change already holds this publication number',
+  };
+  return Object.assign(publicationError(code==='branch_drifted'?'drifted':['dispatch_uncertain','claim_active','terminal','tombstoned'].includes(code)?'uncertain':'ledger_refused',
+    'materialize: '+(words[code]??('the publication record refused the '+stage+' ('+code+')'))+'; nothing was sent'+(op?' (operation '+op+')':'')),{local_code:code,...(op?{operation:op}:{})});
+}
+
 export function publicationFailureText(error) {
+  if(error?.publicationCode==='drifted') return 'the published branch is gone from GitHub; not recreated';
+  if(error?.publicationCode==='uncertain') return 'an earlier publication attempt is unconfirmed; nothing sent again';
+  if(error?.publicationCode==='ledger_unconfirmed'||error?.publicationCode==='ledger_refused') return 'publication record did not allow the send';
   if(error?.publicationCode==='deadline') return 'publication deadline reached';
   if(error?.publicationCode==='identity') return 'draft identity or state changed; publication not verified';
   if(error?.publicationCode==='authority') return 'publication authority changed';
@@ -190,7 +211,7 @@ function publicationBudget(timeoutMs) {
 
 // Shared owner-side publication path. Approval and formatting belong to the caller.
 export async function materialize({id, got, dir, grantFile, download, recheck,
-  dryRun=false, approve=false, standingOnly=false, fetchBase=false, quietFetch=false, prBase=null, baseAdvanceFor=null, requireDraft=false, branchOnly=false, timeoutMs=30000, routeQualified=undefined, routeRecordFile=undefined}) {
+  dryRun=false, approve=false, standingOnly=false, fetchBase=false, quietFetch=false, prBase=null, baseAdvanceFor=null, requireDraft=false, branchOnly=false, timeoutMs=30000, routeQualified=undefined, routeRecordFile=undefined, ledger=null}) {
   if(got?.request_id!==id) throw new Error('materialize result does not match the requested work');
   if(prBase!==null&&!validPrBase(prBase)) throw new Error('materialize: the pull request base must be one branch name such as main');
   const grant=readMaterializeGrant(grantFile);
@@ -316,7 +337,7 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
         ...(movedLines??[]),publicationVerificationLine(got.report?.delegated_result?.verification)].join('\n\n');
       const baseAdvance=baseAdvanceFor?.(repo);
       Object.assign(result,await materializePatch({publisher,dir,temp,body,sha256:art.sha256,baseSha:base_sha,files:result.files,commitDate,
-        repo,branch:decision.branch,draft:decision.draft_pr&&!branchOnly,requireDraft:requireDraft&&!branchOnly,title,buildDescription,introduction,fetchBase,quietFetch,prBase,baseAdvance,
+        repo,branch:decision.branch,draft:decision.draft_pr&&!branchOnly,requireDraft:requireDraft&&!branchOnly,ledger,title,buildDescription,introduction,fetchBase,quietFetch,prBase,baseAdvance,
         generationFor:head=>nextGeneration(grantFile,{request_id:id,repo,patch_sha256:art.sha256},head),budget,
         rememberCleanup:()=>{ cleanupPending=true; },recheck:async(phase='push')=>{
           const current=await budget.read(signal=>recheck({signal}));
@@ -501,7 +522,7 @@ function verifyPreparedCommit(worktree,{head,tree,parent,title,introduction,env,
   scanPublicationText(read.stdout,budget);
 }
 
-async function materializePatch({publisher, dir, temp, body, sha256, baseSha, files, commitDate, repo, branch, title, buildDescription, introduction, recheck, fetchBase, quietFetch=false, prBase, baseAdvance, generationFor, draft=false, requireDraft=false, budget, rememberCleanup}) {
+async function materializePatch({publisher, dir, temp, body, sha256, baseSha, files, commitDate, repo, branch, title, buildDescription, introduction, recheck, fetchBase, quietFetch=false, prBase, baseAdvance, generationFor, draft=false, requireDraft=false, ledger=null, budget, rememberCleanup}) {
   if(typeof dir!=='string' || !path.isAbsolute(dir)) throw new Error('materialize requires a checkout directory');
   // `branch` arrives as the legacy name dalan/<request id>; the branch published is named below, once the commit it holds exists.
   const legacyBranch = branch;
@@ -628,6 +649,23 @@ async function materializePatch({publisher, dir, temp, body, sha256, baseSha, fi
   // publisher login, so a url.insteadOf to ssh or an ssh key can never stand in for it.
   const remote = publisherRemote(repo);
   const warnings=[];
+  // The durable record of this publication (v3 W3.3). Reserve is the one call that gates a write: no positive reply, no send. Settling and
+  // observing after a send are evidence only; a lost reply there is kept as a warning and read back later, never retried as a write.
+  let operation=null, intent=null;
+  const ledgerCall=async(action,payload)=>budget.read(signal=>ledger[action]({...payload,...(action==='reserve'?intent:{op_id:operation})},{signal}));
+  const reserveWrite=async stage=>{
+    let reply;
+    try { reply=await ledgerCall('reserve',{stage}); }
+    catch(error) { throw Object.assign(publicationError('ledger_unconfirmed','materialize could not confirm the publication record, so nothing was sent for the '+stage+' ('+String(error.message).slice(0,200)+')',error),{local_code:'ledger_unconfirmed'}); }
+    if(reply?.ok!==true) throw ledgerRefusal(reply,stage);
+    operation=reply.op.op_id;
+    return reply.claim;
+  };
+  const evidence=async(action,payload)=>{
+    if(!ledger) return null;
+    try { return await ledgerCall(action,payload); }
+    catch(error) { warnings.push('the publication record could not take '+action+' ('+String(error.message).slice(0,120)+'); it will be read back later'); return null; }
+  };
   const haveBase=()=>budget.git(dir,['cat-file','-e',baseSha+'^{commit}']).status===0;
   if((fetchBase||prBase) && !haveBase()) {
     // Fetch only from the already matched push URL, even if the remote's fetch URL differs. With a named base, FETCH_HEAD (the owner's own) is not written.
@@ -751,13 +789,15 @@ async function materializePatch({publisher, dir, temp, body, sha256, baseSha, fi
     }
     // The branch is named for what it holds: this change, on this base, as this publication of the job (publication-ref).
     const [namespace,name]=repo.toLowerCase().split('/');
-    let named;
+    let named, refFields;
     try {
-      named=encodePublicationRef([namespace,'github.com',namespace,name,namespace,name,'refs/heads/'+targetBase,
-        baseSha,id,generationFor(preparedHead),preparedHead]);
+      refFields=[namespace,'github.com',namespace,name,namespace,name,'refs/heads/'+targetBase,
+        baseSha,id,generationFor(preparedHead),preparedHead];
+      named=encodePublicationRef(refFields);
     } catch(error) { throw publicationError('selection','materialize cannot name a branch for base '+targetBase+': '+error.message,error); }
     branch=named.ref.slice('refs/heads/'.length);
     ref=named.ref;
+    if(ledger) { intent={request_id:id,repo,fields:refFields}; operation=publicationOperationId(id,refFields[9]); }
     // One read answers two questions: is there already a branch for exactly this commit, and did an earlier version already open dalan/<id>
     // for this job? A branch of the old name is never given a second pull request.
     const legacyRef='refs/heads/'+legacyBranch;
@@ -771,6 +811,7 @@ async function materializePatch({publisher, dir, temp, body, sha256, baseSha, fi
     if(tip) {
       branchState = 'observed';
       initialBranchReadback = tip===preparedHead ? 'exact_prepared_head' : 'different_head';
+      if(ledger) await evidence('observe',{kind:'branch_head',head:tip});
       // An equivalent tree is not proof of the prepared commit or a prior dispatch receipt.
       if(tip!==preparedHead) {
         throw publicationError('identity','materialize existing branch does not identify the exact prepared commit');
@@ -782,10 +823,21 @@ async function materializePatch({publisher, dir, temp, body, sha256, baseSha, fi
     await recheck('push');
     requireCurrentScan();
     // Expect absence at the server, even if another publisher races this push.
+    const headOf=out=>{ const [h,r,...more]=String(out).split(/\s+/); return r===ref&&more.length===0&&/^[a-f0-9]{40}$/.test(h)?h:null; };
     if (!tip) {
+      // The record is reserved, and answered positively, before the first byte leaves. A lost or refused reply sends nothing.
+      const claim=ledger?await reserveWrite('branch'):null;
       branchState = 'push_unconfirmed';
-      gitCmd(worktree,['push','--no-follow-tags','--force-with-lease='+ref+':',remote,preparedHead+':'+ref],'create scoped remote branch',undefined,true);
+      try { gitCmd(worktree,['push','--no-follow-tags','--force-with-lease='+ref+':',remote,preparedHead+':'+ref],'create scoped remote branch',undefined,true); }
+      catch(error) { if(ledger) await evidence('settle',{claim,outcome:'unknown'}); throw error; }
       branchState = 'push_succeeded';
+      if(ledger) {
+        await evidence('settle',{claim,outcome:'sent'});
+        // The draft needs the branch seen first, so read it back now rather than only at the end.
+        let seenNow=null;
+        try { seenNow=headOf(gitCmd(worktree,['ls-remote','--heads',remote,ref],'verify pushed branch',undefined,true)); } catch { /* the final read-back decides */ }
+        await evidence('observe',{kind:'branch_head',head:seenNow});
+      }
     }
     const expectedHead=preparedHead;
     const findDraft=cause=>{
@@ -810,12 +862,15 @@ async function materializePatch({publisher, dir, temp, body, sha256, baseSha, fi
         // Observation does not authorize a fresh effect. Only reconcile an already visible draft.
         pr_url=findDraft();
       } else {
+        const claim=ledger?await reserveWrite('draft'):null;
         draftAttempted = true;
         try {
           pr_url=ghCmd(['pr','create','--repo',ghRepo,'--draft','--base',targetBase,'--head',branch,
             '--title',title,'--body',description],'open draft pull request');
+          if(ledger) await evidence('settle',{claim,outcome:'sent'});
         } catch(error) {
           // A lost create reply is evidence only: look up, never repeat the create.
+          if(ledger) await evidence('settle',{claim,outcome:'unknown'});
           pr_url=findDraft(error);
         }
         if(!pr_url) pr_url=findDraft();
@@ -834,9 +889,11 @@ async function materializePatch({publisher, dir, temp, body, sha256, baseSha, fi
            (prState==='open'||prState==='closed') && (isDraft==='true'||isDraft==='false')) {
           draftReadback = 'different_identity_or_state';
         }
+        if(ledger) await evidence('observe',{kind:'draft',exact:false,state:prState});
         throw publicationError('identity','draft identity or state changed; publication not verified');
       }
       draftReadback = 'exact_open_draft';
+      if(ledger) await evidence('observe',{kind:'draft',exact:true,pr_url,state:'open'});
       }
     } catch(error) {
       throw Object.assign(new Error('materialize branch '+branch+' exists; draft pull request not confirmed. '+error.message,
@@ -850,11 +907,13 @@ async function materializePatch({publisher, dir, temp, body, sha256, baseSha, fi
     if(remoteRef===ref && extra.length===0 && /^[a-f0-9]{40}$/.test(head)) {
       finalBranchReadback = head===expectedHead ? 'exact_prepared_head' : 'different_head';
     }
+    if(ledger) await evidence('observe',{kind:'branch_head',head:remoteRef===ref&&extra.length===0&&/^[a-f0-9]{40}$/.test(head??'')?head:null});
     if(head!==expectedHead || remoteRef!==ref || extra.length) {
       throw publicationError('identity','materialize published head changed; draft may exist, publication not verified');
     }
     budget.remaining();
-    return {branch,pr_url,verified_head_sha:head,target_base:targetBase,generation:generationFor(preparedHead),...(moved?{base_moved:moved}:{}),...(stale?{stale:true}:{}),...(draftRefused?{draft_refused:draftRefused}:{}),...(warnings.length?{warnings}:{})};
+    if(ledger) await evidence('complete',{});
+    return {...(ledger?{operation}:{}),branch,pr_url,verified_head_sha:head,target_base:targetBase,generation:generationFor(preparedHead),...(moved?{base_moved:moved}:{}),...(stale?{stale:true}:{}),...(draftRefused?{draft_refused:draftRefused}:{}),...(warnings.length?{warnings}:{})};
   } catch (error) {
     // These are local observations, not authorship, approval or a durable action receipt.
     if (branchState) error.remote_effect = Object.freeze({

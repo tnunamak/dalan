@@ -4,10 +4,15 @@ const eventKinds=['queued','reserved','accepted','started','progress','blocked',
 const artifactReason=/^artifact:(art_[A-Za-z0-9_-]{8,128}):([a-f0-9]{64}):(\d+):(\d+|-)$/;
 // Facts observed on their own, apart from the job's lifecycle: the requester's use of a result, a provider call that timed out,
 // and a claim holder's connection that was revoked. They carry a short typed detail and are not part of the W2 return stream.
-const factKinds=['requester_use','provider_timeout','credential_revoked'];
+const factKinds=['requester_use','provider_timeout','credential_revoked','publication_evidence'];
 export const SUBAGENT_OFFER_UNRESOLVED='subagent_offer_unresolved', OVERLAP_REASON='overlap';
 export const SUBAGENT_OFFER_REMEDIES=Object.freeze(['wait','stop','overlap']);
 const mapped=(row,id)=>{
+  // Later evidence about one publication of this job (v3:495). It names the operation and revision only; it is no terminal and wakes nobody.
+  if(row.kind==='publication_evidence'){
+    const note=/^op:([-\w]{8,128}~[1-9]\d{0,8}):r(\d{1,9})$/.exec(row.reason??'');
+    return note?{kind:'publication_evidence',operation:note[1],revision:Number(note[2])}:{kind:'publication_evidence'};
+  }
   if(factKinds.includes(row.kind)){
     const detail=/^[\w.:-]{1,64}$/.test(row.reason??'')?row.reason:null;
     return {kind:row.kind,...(detail?{detail}:{})};

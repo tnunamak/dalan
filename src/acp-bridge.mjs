@@ -740,12 +740,12 @@ export const decideHint = rid => `decide: dalan decide ${rid} accepted|applied|u
 // A build answer includes the worker's result, patch evidence and owner-decision instructions.
 // patch is the artifact's bytes (Buffer or string) or null when it could not be read.
 // Publication is best effort: keep all build evidence and the patch on every failure.
-export async function materializeBuildResult(row, text, patch, proseCheck, {cwd, getCurrent, timeoutMs}) {
+export async function materializeBuildResult(row, text, patch, proseCheck, {cwd, getCurrent, timeoutMs, ledger}) {
   let publication;
   try {
     const result=await materialize({id:row.request_id, got:row, dir:cwd, recheck:getCurrent,
       grantFile:defaultPath(os.homedir(),'.config/dot-bridge/materialize.json'),
-      download:async()=>patch, standingOnly:true, fetchBase:true, timeoutMs});
+      download:async()=>patch, standingOnly:true, fetchBase:true, timeoutMs, ledger});
     publication=result;
   } catch(error) {
     publication={published:false,reason:publicationFailureText(error),

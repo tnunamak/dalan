@@ -80,7 +80,7 @@ const NON_WORKER_HTTP=new Set(['/workers/modes','/settlement','/retire/reviews',
   '/connect/approved','/connect/list','/connect/pending','/connect/remove-client','/connect/reset','/connect/revoke','/connect/signal-token',
   '/connect/start','/connect/stop','/continuing/decline','/continuing/events','/continuing/inbox','/continuing/inbox/ack','/continuing/questions','/decide','/doctor/snapshot','/get','/grants',
   '/learned','/lifecycle','/metrics','/note','/notify-pending','/notify-reconcile','/owner-mark-read','/owner-recent-jobs',
-  '/owner-states','/pause','/pool','/protocol/inbox','/protocol/wait','/questions','/quiesce','/relationships','/relationships/end',
+  '/owner-states','/pause','/pool','/publication/complete','/publication/observe','/publication/reserve','/publication/resolve','/publication/settle','/publication/show','/protocol/inbox','/protocol/wait','/questions','/quiesce','/relationships','/relationships/end',
   '/relationships/publish','/requester-capabilities','/result-ack','/resume','/runs','/runs/','/service-check','/status',
   '/subagent','/submit','/submit-preview','/tell','/tools','/tools/','/tools/save','/tools/saved','/tools/unsave','/untell','/use','/w2/wake/','/confirmation',
   '/verify-stops','/wait','/.well-known/oauth-protected-resource']);

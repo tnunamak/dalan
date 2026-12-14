@@ -14,6 +14,7 @@ import { sessionPath, readJsonPrivate, writeJsonPrivate } from '../integrations/
 import { acquireLock, LockBusyError } from '../integrations/t3/acp-kit/src/lock.mjs';
 import { createRefuse, cancelBudgetMs, CANCEL_CLEANUP_MS } from '../integrations/t3/acp-kit/src/errors.mjs';
 import { detectPresentPatches } from '../src/patch-apply.mjs';
+import { publicationLedgerOver } from '../src/publication-operations-client.mjs';
 import {
   buildExecution, paths, adminRequest, adminRequestThroughRestart, transient, sha256, parsePrompt, attemptId, ownerToken, readOrCreateSecret, bridgeRefusal, resolveAcpDefaultWorker,
   prepareAssignmentWithContext, correctionRepositoryContext, explicitReadIntent, nativeContinuingHandle, parseNativeFollow, sizeRefusal, withoutNote, Refusal, verdictRefusal, CONTINUE_PROMPT, promptText, isBuild, materializeBuildResult, decideHint, runBuildProseCheck, adminArtifact, withExpectedWait, workerRunEvidenceLines,
@@ -468,6 +469,7 @@ async function resultText(row, s, observeOnly = false) {
   const patch = art?.artifact_id && art.size ? await adminArtifact(P.socket, art.artifact_id, tokenFor(row.request_id)) : null;
   const proseCheck = await runBuildProseCheck(row.assignment?.inputs?.[0]?.github_repo, patch);
   return materializeBuildResult(row, text, patch, proseCheck, {cwd:s.cwd,
+    ledger:publicationLedgerOver((route,payload,{signal}={})=>call(route,row.request_id,{method:'POST',payload,signal})),
     getCurrent:({signal})=>call('/get?id='+encodeURIComponent(row.request_id)+'&peek=1',row.request_id,{signal})});
 }
 

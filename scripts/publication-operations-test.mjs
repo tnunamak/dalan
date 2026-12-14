@@ -1,0 +1,425 @@
+#!/usr/bin/env node
+// The W3 publication ledger (v3 W3.3/W3.4): one durable record per publication, called from the one publication path.
+// Real bridge Store in a private TMPDIR, real local git with a bare remote standing in for GitHub, and a stub gh that records its calls.
+// One named test per row: W3-15, W3-31, W3-32, W3-36, W3-40, W3-43, W3-44, W3-45, W3-48.
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { materialize, publicationFailureText as publicationFailure } from '../src/patch-apply.mjs';
+import { Store } from '../src/store.mjs';
+import { continuingPage } from '../src/continuing-events.mjs';
+import { encodePublicationRef } from '../src/publication-ref.mjs';
+import { PUBLICATION_ISSUE_MS, PUBLICATION_RECONCILE_MS, PUBLICATION_CLAIM_MS } from '../src/publication-operations.mjs';
+
+const REPO = 'example-owner/example-repo', REMOTE = 'https://github.com/' + REPO + '.git';
+const executable = (file, body) => fs.writeFileSync(file, '#!' + process.execPath + '\n' + body, { mode: 0o700 });
+const lines = n => Array.from({ length: n }, (_, i) => 'line ' + (i + 1)).join('\n') + '\n';
+const gitIn = (dir, ...args) => { const r = spawnSync('git', ['-C', dir, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', ...args], { encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
+
+// A child process of this very file publishes once and kills itself between the push and the settle (W3-48).
+const childRoot = process.env.W3_LEDGER_CHILD;
+
+function fixture(root) {
+  process.env.HOME = path.join(root, 'home'); fs.mkdirSync(process.env.HOME, { recursive: true });
+  const bare = path.join(root, 'remote.git'), work = path.join(root, 'work'), trace = path.join(root, 'trace.log');
+  gitIn(root, 'init', '--bare', '-b', 'main', bare); gitIn(root, 'init', '-b', 'main', work);
+  gitIn(work, 'config', 'user.name', 'Fixture'); gitIn(work, 'config', 'user.email', 'fixture@example.invalid');
+  fs.writeFileSync(path.join(work, 'a.txt'), lines(10)); gitIn(work, 'add', '.'); gitIn(work, 'commit', '-m', 'base');
+  gitIn(work, 'remote', 'add', 'origin', bare); gitIn(work, 'push', 'origin', 'main');
+  const base = gitIn(work, 'rev-parse', 'HEAD');
+  fs.writeFileSync(path.join(work, 'a.txt'), lines(10).replace('line 5\n', 'line five\n'));
+  const patch = Buffer.from(gitIn(work, 'diff') + '\n'); gitIn(work, 'checkout', '--', 'a.txt');
+  gitIn(work, 'remote', 'set-url', 'origin', REMOTE);
+  process.env.DALAN_GIT = path.join(root, 'git-stub'); process.env.DALAN_GH = path.join(root, 'gh-stub');
+  executable(process.env.DALAN_GIT, `const fs=require('node:fs'),{spawnSync}=require('node:child_process');const args=process.argv.slice(2);
+    fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(['git',...args])+'\\n');
+    const r=spawnSync('git',args.map(a=>a===${JSON.stringify(REMOTE)}?${JSON.stringify(bare)}:a),{stdio:'inherit'});process.exit(r.status??1);`);
+  executable(process.env.DALAN_GH, `const fs=require('node:fs'),{spawnSync}=require('node:child_process');const a=process.argv.slice(2);
+    fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(['gh',...a])+'\\n');
+    if(a[0]==='auth') process.exit(0);
+    if(a[0]==='repo') console.log('main');
+    else if(a[1]==='create') console.log('https://github.com/${REPO}/pull/'+(1+fs.readFileSync(${JSON.stringify(trace)},'utf8').split('\\n').filter(l=>l.startsWith('["gh","pr","create"')).length));
+    else if(a[0]==='api') {
+      const created=fs.readFileSync(${JSON.stringify(trace)},'utf8').trim().split('\\n').map(x=>JSON.parse(x)).filter(x=>x[0]==='gh'&&x[2]==='create').at(-1);
+      const name=created[created.indexOf('--head')+1];
+      const sha=spawnSync('git',['--git-dir',${JSON.stringify(bare)},'rev-parse','refs/heads/'+name],{encoding:'utf8'}).stdout.trim();
+      console.log(['${REPO}',sha,name,'${REPO}','main','open','true'].join(' '));
+    } else process.exit(1);`);
+  const grantFile = path.join(process.env.HOME, 'materialize.json');
+  fs.writeFileSync(grantFile, JSON.stringify({ mode: 'standing', draft: true, grant: ['org:example-owner'] }), { mode: 0o600 });
+  const authority = { relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner'] };
+  const makeRow = id => ({ request_id: id, status: 'finished', publication_authority: authority,
+    assignment: { execution_scope: 'implementation', scope_paths: ['a.txt'], title: 'Change line five', inputs: [{ github_repo: REPO, base_sha: base }] },
+    report: { outcome: 'completed', summary: 'Changed a.txt', created_at: '2026-12-14T10:00:00.000Z', receipt_id: 'receipt_' + id,
+      delegated_result: { verification: { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] } },
+      workspace_evidence: { patch_artifact: { artifact_id: 'artifact-test', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex') } } } });
+  const calls = pattern => fs.existsSync(trace) ? fs.readFileSync(trace, 'utf8').split('\n').filter(l => l && pattern.test(l)).map(l => JSON.parse(l)) : [];
+  const pushes = () => calls(/^\["git".*"push"/).length, creates = () => calls(/^\["gh","pr","create"/).length;
+  const publish = (row, extra = {}) => materialize({ id: row.request_id, got: row, dir: work, grantFile, download: async () => patch, recheck: async () => row,
+    fetchBase: true, routeQualified: () => true, ...extra });
+  return { root, bare, work, trace, base, patch, makeRow, calls, pushes, creates, publish, grantFile,
+    remoteBranches: () => gitIn(bare, 'for-each-ref', '--format=%(refname)', 'refs/heads/dalan').split('\n').filter(Boolean) };
+}
+
+// The bridge's own Store, reached the way the owner routes reach it: one JSON round trip per call, no shared object between caller and Store.
+function ledgerOver(store, { trace, hooks = {}, before = {} } = {}) {
+  const call = (name, fn) => async payload => {
+    await before[name]?.(payload);
+    if (trace) fs.appendFileSync(trace, JSON.stringify(['ledger', name, payload.stage ?? payload.outcome ?? payload.kind ?? null]) + '\n');
+    const reply = JSON.parse(JSON.stringify(fn(payload)));
+    await hooks[name]?.(payload, reply);
+    return reply;
+  };
+  return { reserve: call('reserve', p => store.publication.reserve(p)), settle: call('settle', p => store.publication.settle(p)),
+    observe: call('observe', p => store.publication.observe(p)), complete: call('complete', p => store.publication.complete(p)) };
+}
+const openStore = (dir, clock) => new Store(path.join(dir, 'bridge.db'), { now: () => clock.t });
+const tmp = name => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), name)));
+const payload = id => ({ schema_version: 1, request_id: id, brief: 'Synthetic case', inputs: [], execution_scope: 'read-only', expected_output: 'text' });
+const sha = n => String(n).repeat(40).slice(0, 40);
+const intent = (id, { head = sha(2), generation = 1, base = sha(1) } = {}) =>
+  ({ request_id: id, repo: REPO, fields: ['example-owner', 'github.com', 'example-owner', 'example-repo', 'example-owner', 'example-repo', 'refs/heads/main', base, id, generation, head] });
+const reserveBranch = (store, id, extra) => store.publication.reserve({ stage: 'branch', ...intent(id, extra) });
+
+if (childRoot) {
+  // Child: publish through the shared Store file and die between the push and its settle (the reply to the push is never recorded).
+  const spec = JSON.parse(fs.readFileSync(path.join(childRoot, 'child.json'), 'utf8'));
+  const store = new Store(path.join(childRoot, 'bridge.db'));
+  const ledger = ledgerOver(store, { trace: spec.trace, before: { settle: () => process.kill(process.pid, 'SIGKILL') } });
+  await materialize({ id: spec.row.request_id, got: spec.row, dir: spec.work, grantFile: spec.grantFile, download: async () => Buffer.from(spec.patch, 'base64'),
+    recheck: async () => spec.row, fetchBase: true, routeQualified: () => true, ledger });
+  process.exit(0);
+}
+
+test('W3-15 one durable intent per publication and one dispatch per stage', async () => {
+  const root = tmp('w3-15-'), clock = { t: Date.parse('2026-12-14T10:00:00Z') };
+  try {
+    const f = fixture(root), store = openStore(root, clock);
+    const row = f.makeRow('ledger_one_1');
+    const result = await f.publish(row, { ledger: ledgerOver(store, { trace: f.trace }) });
+    assert.equal(result.published, true); assert.ok(result.pr_url);
+    const ops = store.publication.forRequest('ledger_one_1');
+    assert.equal(ops.length, 1, 'one row for the publication');
+    const [op] = ops;
+    assert.equal(op.op_id, result.operation);
+    // The immutable intent: all eleven fields and the full digest, from which the branch name follows.
+    assert.equal(op.intent_fields.length, 11);
+    const encoded = encodePublicationRef(op.intent_fields);
+    assert.equal(op.intent_sha256, encoded.sha256); assert.equal(op.intent_sha256.length, 64);
+    assert.equal(op.branch_ref, encoded.ref); assert.equal('refs/heads/' + result.branch, op.branch_ref);
+    assert.equal(op.commit_oid, result.verified_head_sha); assert.equal(op.terminal, 'published'); assert.equal(op.stage, 'observed_draft');
+    assert.equal(f.pushes(), 1); assert.equal(f.creates(), 1);
+    // One dispatch per stage: no second claim for either stage, on this run's record or any later one.
+    assert.equal(reserveBranch(store, 'ledger_one_1', { head: op.commit_oid, generation: 1, base: f.base }).ok, false);
+    assert.equal(store.publication.reserve({ stage: 'draft', ...{ request_id: 'ledger_one_1', repo: REPO, fields: op.intent_fields } }).ok, false);
+    // A different intent for the same job and generation is refused, never given a second row.
+    const other = intent('ledger_one_1', { head: sha(5), generation: 1, base: f.base });
+    assert.equal(store.publication.reserve({ stage: 'branch', ...other }).code, 'generation_conflict');
+    assert.equal(store.publication.forRequest('ledger_one_1').length, 1);
+    // Two reserves in a row for a fresh intent: only the first gets a claim.
+    const first = reserveBranch(store, 'ledger_two_1'), second = reserveBranch(store, 'ledger_two_1');
+    assert.equal(first.ok, true); assert.equal(second.ok, false); assert.equal(second.code, 'claim_active');
+    store.db.close();
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+const steps = f => f.calls(/./).map(c => c[0] === 'ledger' ? 'ledger:' + c[1] + ':' + c[2] : c[0] === 'git' ? (c.includes('push') ? 'git:push' : null) : (c[1] === 'pr' && c[2] === 'create' ? 'gh:create' : null)).filter(Boolean);
+const refused = async promise => { try { await promise; } catch (error) { return error; } assert.fail('expected the publication to be refused'); };
+const ledgerLines = f => f.calls(/^\["ledger"/);
+
+test('W3-31 reserve before write: the push and the draft are sent only after a positive reply', async () => {
+  const root = tmp('w3-31-'), clock = { t: Date.parse('2026-12-14T10:00:00Z') };
+  try {
+    const f = fixture(root), store = openStore(root, clock);
+    const result = await f.publish(f.makeRow('ledger_order_1'), { ledger: ledgerOver(store, { trace: f.trace }) });
+    assert.equal(result.published, true);
+    const seq = steps(f);
+    const at = name => seq.indexOf(name);
+    assert.ok(at('ledger:reserve:branch') >= 0 && at('ledger:reserve:branch') < at('git:push'), 'the branch is reserved before the push: ' + seq);
+    assert.ok(at('git:push') < at('ledger:settle:sent'), 'settle follows the send');
+    assert.ok(at('ledger:reserve:draft') >= 0 && at('ledger:reserve:draft') < at('gh:create'), 'the draft is reserved before the pull request is created: ' + seq);
+    // A reply that is not positive sends nothing: for the branch, and for the draft after the branch.
+    const second = tmp('w3-31b-');
+    try {
+      const g = fixture(second), s2 = openStore(second, clock);
+      const denying = ledgerOver(s2, { trace: g.trace });
+      const refusing = { ...denying, reserve: async () => ({ ok: false, code: 'claim_unavailable' }) };
+      const error = await refused(g.publish(g.makeRow('ledger_order_2'), { ledger: refusing }));
+      assert.equal(error.publicationCode, 'ledger_refused');
+      assert.equal(g.pushes(), 0); assert.equal(g.creates(), 0); assert.deepEqual(g.remoteBranches(), []);
+      const h = fixture(tmp('w3-31c-'));
+      const s3 = openStore(h.root, clock);
+      const again = ledgerOver(s3, { trace: h.trace });
+      const refuseDraft = { ...again, reserve: async p => p.stage === 'draft' ? { ok: false, code: 'issue_deadline_passed' } : again.reserve(p) };
+      const e2 = await refused(h.publish(h.makeRow('ledger_order_3'), { ledger: refuseDraft }));
+      assert.equal(e2.publicationCode, 'ledger_refused');
+      assert.equal(h.pushes(), 1, 'the branch had a positive reply'); assert.equal(h.creates(), 0, 'the draft had none');
+      s3.db.close(); fs.rmSync(h.root, { recursive: true, force: true });
+      s2.db.close();
+    } finally { fs.rmSync(second, { recursive: true, force: true }); }
+    store.db.close();
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('W3-32 a lost reserve acknowledgement sends nothing, now or on any later run', async () => {
+  const root = tmp('w3-32-'), clock = { t: Date.parse('2026-12-14T10:00:00Z') };
+  try {
+    const f = fixture(root), store = openStore(root, clock);
+    // The Store commits the reservation, then the reply is lost on its way back.
+    const lossy = ledgerOver(store, { trace: f.trace, hooks: { reserve: () => { throw new Error('socket closed before the reply'); } } });
+    const error = await refused(f.publish(f.makeRow('ledger_lost_1'), { ledger: lossy }));
+    assert.equal(error.publicationCode, 'ledger_unconfirmed');
+    assert.equal(f.pushes(), 0); assert.equal(f.creates(), 0); assert.deepEqual(f.remoteBranches(), []);
+    const [held] = store.publication.forRequest('ledger_lost_1');
+    assert.equal(held.stage, 'reserved_branch', 'the row exists with its claim');
+    // Rerun while the claim lives: refused, nothing sent.
+    const live = await refused(f.publish(f.makeRow('ledger_lost_1'), { ledger: ledgerOver(store, { trace: f.trace }) }));
+    assert.equal(live.publicationCode, 'uncertain');
+    assert.equal(f.pushes(), 0);
+    // Rerun after the claim lapsed: the unsettled claim is an uncertain dispatch, still nothing sent.
+    clock.t += PUBLICATION_CLAIM_MS + 1000;
+    const later = await refused(f.publish(f.makeRow('ledger_lost_1'), { ledger: ledgerOver(store, { trace: f.trace }) }));
+    assert.equal(later.publicationCode, 'uncertain');
+    assert.equal(f.pushes(), 0); assert.equal(f.creates(), 0); assert.deepEqual(f.remoteBranches(), []);
+    assert.equal(store.publication.show(held.op_id).stage, 'dispatch_uncertain');
+    // A reserve that never answers positively at all (the call itself fails) also sends nothing.
+    const g = fixture(tmp('w3-32b-')); const s2 = openStore(g.root, clock);
+    const down = { reserve: async () => { throw new Error('bridge unreachable'); }, settle: async () => ({}), observe: async () => ({}), complete: async () => ({}) };
+    const e2 = await refused(g.publish(g.makeRow('ledger_lost_2'), { ledger: down }));
+    assert.equal(e2.publicationCode, 'ledger_unconfirmed'); assert.equal(g.pushes(), 0); assert.equal(g.creates(), 0);
+    s2.db.close(); fs.rmSync(g.root, { recursive: true, force: true });
+    store.db.close();
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('W3-36 a branch the ledger saw published and that is gone is reported as drifted, not pushed again', async () => {
+  const root = tmp('w3-36-'), clock = { t: Date.parse('2026-12-14T10:00:00Z') };
+  try {
+    const f = fixture(root), store = openStore(root, clock);
+    const row = f.makeRow('ledger_drift_1');
+    const first = await f.publish(row, { ledger: ledgerOver(store, { trace: f.trace }) });
+    assert.equal(first.published, true); assert.equal(f.pushes(), 1); assert.equal(f.creates(), 1);
+    gitIn(f.bare, 'update-ref', '-d', 'refs/heads/' + first.branch);   // someone deletes the branch on GitHub
+    assert.deepEqual(f.remoteBranches(), []);
+    const error = await refused(f.publish(row, { ledger: ledgerOver(store, { trace: f.trace }) }));
+    assert.equal(error.publicationCode, 'drifted');
+    assert.match(publicationFailure(error), /gone from GitHub; not recreated/);
+    assert.equal(f.pushes(), 1, 'no second push'); assert.equal(f.creates(), 1, 'no second pull request'); assert.deepEqual(f.remoteBranches(), []);
+    const [op] = store.publication.forRequest('ledger_drift_1');
+    assert.equal(op.terminal, 'published', 'what was published stays recorded');
+    assert.ok(op.observations.some(o => o.kind === 'branch_head' && o.data.drifted === true && o.data.head === null), 'the drift is an observation');
+    // And again: the same report, still no write.
+    await refused(f.publish(row, { ledger: ledgerOver(store, { trace: f.trace }) }));
+    assert.equal(f.pushes(), 1); assert.equal(f.creates(), 1);
+    store.db.close();
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+const MINUTE = 60_000;
+const admitJob = (store, id) => {   // a job admitted the ordinary way, so it carries the default W2 return binding
+  const a = { schema_version: 1, request_id: id, brief: 'Inbox default', inputs: [], scope_paths: [], execution_scope: 'read-only', expected_output: 'one answer' };
+  store.submit(a, { mode: 'none' }, null, 'ledger-owner', false, null, 'normal', null, a, null, 'dot', 'worker', 'worker', null, null, null, null, null, null, null, null, null, null,
+    undefined, undefined, false, undefined, null, null, null, null);
+};
+const uncertain = (store, id, extra) => { const r = reserveBranch(store, id, extra); assert.equal(r.ok, true); assert.equal(store.publication.settle({ op_id: r.op.op_id, claim: r.claim, outcome: 'unknown' }).ok, true); return r.op.op_id; };
+
+test('W3-40 the deadlines are persisted at reservation, never reset, and at most fifteen minutes', async () => {
+  const root = tmp('w3-40-'), clock = { t: Date.parse('2026-12-14T10:00:00Z') };
+  try {
+    assert.ok(PUBLICATION_RECONCILE_MS <= 15 * MINUTE && PUBLICATION_ISSUE_MS <= PUBLICATION_RECONCILE_MS);
+    let store = openStore(root, clock);
+    const r = reserveBranch(store, 'ledger_dead_1');
+    const born = clock.t, op = r.op;
+    assert.equal(op.created_ms, born); assert.ok(op.reconcile_deadline_ms - born <= 15 * MINUTE); assert.ok(op.issue_deadline_ms <= op.reconcile_deadline_ms);
+    // Every later touch and a reopened Store (a restart) show the same two instants.
+    clock.t += 3 * MINUTE; reserveBranch(store, 'ledger_dead_1'); store.publication.settle({ op_id: op.op_id, claim: r.claim, outcome: 'sent' });
+    store.db.close(); store = openStore(root, clock);
+    const again = store.publication.show(op.op_id);
+    assert.equal(again.issue_deadline_ms, op.issue_deadline_ms); assert.equal(again.reconcile_deadline_ms, op.reconcile_deadline_ms);
+    // The Store itself refuses to move them, or to lengthen the bound past fifteen minutes.
+    for (const sql of ['UPDATE publication_operations SET reconcile_deadline_ms=reconcile_deadline_ms+1000 WHERE op_id=?', 'UPDATE publication_operations SET issue_deadline_ms=0 WHERE op_id=?',
+      'UPDATE publication_operations SET created_ms=created_ms+1000 WHERE op_id=?', 'DELETE FROM publication_operations WHERE op_id=?']) {
+      assert.throws(() => store.db.prepare(sql).run(op.op_id), /./, sql);
+    }
+    assert.equal(store.publication.show(op.op_id).reconcile_deadline_ms, op.reconcile_deadline_ms);
+    // After the issue deadline no new dispatch is granted: the branch is sent and seen, the draft is late.
+    store.publication.observe({ op_id: op.op_id, kind: 'branch_head', head: sha(2) });
+    clock.t = born + PUBLICATION_ISSUE_MS + 1;
+    const late = store.publication.reserve({ stage: 'draft', ...intent('ledger_dead_1') });
+    assert.equal(late.ok, false); assert.equal(late.code, 'issue_deadline_passed');
+    // At the reconcile deadline an uncertain stage ends as one terminal, and a later touch cannot extend or change it.
+    const id2 = uncertain(store, 'ledger_dead_2');
+    clock.t += PUBLICATION_RECONCILE_MS - 1;
+    assert.equal(store.publication.show(id2).terminal, null);
+    clock.t += 2;
+    const ended = store.publication.show(id2);
+    assert.equal(ended.terminal, 'publication_indeterminate');
+    const at = ended.terminal_detail;
+    clock.t += 60 * MINUTE;
+    assert.deepEqual(store.publication.show(id2).terminal_detail, at); assert.equal(store.publication.show(id2).reconcile_deadline_ms, ended.reconcile_deadline_ms);
+    store.db.close();
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('W3-43 a dispatch with no settle is uncertain and is read back read-only, never sent again', async () => {
+  const root = tmp('w3-43-'), clock = { t: Date.parse('2026-12-14T10:00:00Z') };
+  try {
+    const f = fixture(root), store = openStore(root, clock);
+    // The process dies after the push: every call to the Store after the reserve is lost.
+    const inner = ledgerOver(store, { trace: f.trace });
+    let reserved = false;
+    const dying = { reserve: async p => { if (reserved) throw new Error('process gone'); const r = await inner.reserve(p); reserved = true; return r; },
+      settle: async () => { throw new Error('process gone'); }, observe: async () => { throw new Error('process gone'); }, complete: async () => { throw new Error('process gone'); } };
+    const first = await refused(f.publish(f.makeRow('ledger_crash_1'), { ledger: dying }));
+    assert.ok(reserved); assert.equal(f.pushes(), 1); assert.equal(f.creates(), 0);
+    assert.equal(first.publicationCode, 'ledger_unconfirmed', 'the draft is not reserved, so it is not created');
+    const [held] = store.publication.forRequest('ledger_crash_1');
+    assert.equal(held.stage, 'reserved_branch');
+    // The claim lapses: the stage is uncertain, and the next run only reads the remote.
+    clock.t += PUBLICATION_CLAIM_MS + 1000;
+    assert.equal(store.publication.show(held.op_id).stage, 'dispatch_uncertain');
+    assert.equal(store.publication.show(held.op_id).uncertain_stage, 'branch');
+    await refused(f.publish(f.makeRow('ledger_crash_1'), { ledger: ledgerOver(store, { trace: f.trace }) }));
+    assert.equal(f.pushes(), 1, 'read-only: no second push'); assert.equal(f.creates(), 0, 'read-only: no pull request');
+    const after = store.publication.show(held.op_id);
+    assert.ok(after.observations.some(o => o.kind === 'dispatch_uncertain'), 'the uncertain dispatch is on the record');
+    assert.ok(after.observations.some(o => o.kind === 'branch_head' && o.data.exact === true), 'the exact head read back is on the record');
+    assert.equal(after.stage, 'observed_branch', 'the read-back settles the stage');
+    // The other half: the remote shows nothing. The refusal is the answer; the absence decides nothing and is recorded.
+    const g = fixture(tmp('w3-43b-')); const s2 = openStore(g.root, clock);
+    const lost = ledgerOver(s2, { trace: g.trace, hooks: { reserve: () => { throw new Error('reply lost'); } } });
+    await refused(g.publish(g.makeRow('ledger_crash_2'), { ledger: lost }));
+    clock.t += PUBLICATION_CLAIM_MS + 1000;
+    const err = await refused(g.publish(g.makeRow('ledger_crash_2'), { ledger: ledgerOver(s2, { trace: g.trace }) }));
+    assert.equal(err.publicationCode, 'uncertain'); assert.equal(g.pushes(), 0); assert.equal(g.creates(), 0);
+    const [two] = s2.publication.forRequest('ledger_crash_2');
+    assert.equal(two.stage, 'dispatch_uncertain'); assert.equal(two.terminal, null);
+    assert.ok(two.observations.some(o => o.kind === 'branch_head' && o.data.head === null), 'absence is an observation, not a conclusion');
+    s2.db.close(); fs.rmSync(g.root, { recursive: true, force: true });
+    store.db.close();
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('W3-44 an uncertain stage ends once as indeterminate, and late evidence is a notice, not a new terminal', async () => {
+  const root = tmp('w3-44-'), clock = { t: Date.parse('2026-12-14T10:00:00Z') };
+  try {
+    const store = openStore(root, clock);
+    admitJob(store, 'ledger_note_1');
+    const opId = uncertain(store, 'ledger_note_1');
+    clock.t += PUBLICATION_RECONCILE_MS + 1;
+    const ended = store.publication.show(opId);
+    assert.equal(ended.terminal, 'publication_indeterminate');
+    assert.deepEqual(ended.terminal_detail, { stage: 'branch', target: ended.branch_ref, prior_effect: 'none', fence: 'retained' });
+    const lifecycle = () => store.db.prepare("SELECT count(*) AS n FROM continuing_events WHERE request_id=? AND kind<>'publication_evidence'").get('ledger_note_1').n;
+    const before = lifecycle();
+    const events = () => continuingPage(store.db, 'ledger_note_1', { limit: 100 }).events.filter(e => e.kind === 'publication_evidence');
+    assert.equal(events().length, 0);
+    // The remote answers late with exactly the intended head.
+    const late = store.publication.observe({ op_id: opId, kind: 'branch_head', head: sha(2) });
+    assert.equal(late.ok, true);
+    const last = late.op.observations.at(-1);
+    assert.equal(last.notice, 'enqueued'); assert.equal(last.data.exact, true);
+    assert.equal(late.op.terminal, 'publication_indeterminate', 'no new terminal'); assert.deepEqual(late.op.terminal_detail, ended.terminal_detail);
+    assert.equal(events().length, 1); assert.equal(events()[0].operation, opId);
+    assert.equal(lifecycle(), before, 'nothing else woke or changed in the job');
+    // The same fact again appends an observation and no second notice.
+    const again = store.publication.observe({ op_id: opId, kind: 'branch_head', head: sha(2) });
+    assert.equal(again.op.observations.length, late.op.observations.length + 1); assert.equal(again.op.observations.at(-1).notice, 'already_noticed');
+    assert.equal(events().length, 1);
+    // A job with no return binding: the evidence is kept and says the notice had nowhere to go.
+    const bare = uncertain(store, 'ledger_note_2');
+    clock.t += PUBLICATION_RECONCILE_MS + 1;
+    store.publication.show(bare);
+    const none = store.publication.observe({ op_id: bare, kind: 'branch_head', head: sha(2) });
+    assert.equal(none.op.observations.at(-1).notice, 'no_destination');
+    assert.equal(none.op.terminal, 'publication_indeterminate');
+    store.db.close();
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('W3-45 the owner settles an uncertain stage with three commands, each with its refusals', async () => {
+  const root = tmp('w3-45-'), clock = { t: Date.parse('2026-12-14T10:00:00Z') };
+  try {
+    const store = openStore(root, clock), P = store.publication;
+    const resolve = (op_id, action, reason = 'owner checked the repository') => P.resolve({ op_id, action, reason });
+    // Refusals common to all three.
+    const live = reserveBranch(store, 'ledger_res_0');
+    assert.equal(resolve(live.op.op_id, 'accept_observed').code, 'nothing_to_resolve', 'a stage in flight is not uncertain');
+    const a = uncertain(store, 'ledger_res_1');
+    assert.equal(resolve(a, 'accept_observed', '').code, 'reason_required');
+    assert.equal(resolve(a, 'delete_it').code, 'resolution_invalid');
+    assert.equal(resolve('missing~1', 'abandon_with_tombstone').code, 'no_operation');
+    // accept_observed needs an exact stored observation; absence and look-alikes do not count.
+    assert.equal(resolve(a, 'accept_observed').code, 'observation_does_not_match');
+    clock.t += PUBLICATION_RECONCILE_MS + 1;
+    P.observe({ op_id: a, kind: 'branch_head', head: null });
+    P.observe({ op_id: a, kind: 'branch_head', head: sha(9) });   // a different head: a conflict can not be accepted
+    assert.equal(P.show(a).terminal, 'publication_indeterminate');
+    assert.equal(resolve(a, 'accept_observed').code, 'observation_does_not_match');
+    P.observe({ op_id: a, kind: 'branch_head', head: sha(2) });
+    const accepted = resolve(a, 'accept_observed');
+    assert.equal(accepted.ok, true); assert.equal(accepted.op.stage, 'observed_branch'); assert.equal(accepted.op.resolution.action, 'accept_observed');
+    assert.equal(resolve(a, 'accept_observed').repeated, true, 'the same command again changes nothing');
+    assert.equal(resolve(a, 'abandon_with_tombstone').code, 'already_resolved');
+    // proved_nonapplication needs the provider's own statement; a missing record is not one.
+    const b = uncertain(store, 'ledger_res_2');
+    assert.equal(resolve(b, 'proved_nonapplication').code, 'no_affirmative_observation');
+    P.observe({ op_id: b, kind: 'branch_head', head: null });
+    assert.equal(resolve(b, 'proved_nonapplication').code, 'no_affirmative_observation', 'absence is not proof');
+    assert.equal(P.observe({ op_id: b, kind: 'provider_nonapplication', stage: 'branch' }).code, 'observation_invalid', 'the statement must say what it is');
+    P.observe({ op_id: b, kind: 'provider_nonapplication', stage: 'branch', evidence: 'repository audit log shows no push by this token' });
+    const proved = resolve(b, 'proved_nonapplication');
+    assert.equal(proved.ok, true); assert.equal(proved.op.terminal, 'refused_before_write'); assert.equal(proved.op.resolution.action, 'proved_nonapplication');
+    // abandon_with_tombstone ends reconciliation, keeps the ref fenced, and names the residual risk.
+    const c = uncertain(store, 'ledger_res_3');
+    const gone = resolve(c, 'abandon_with_tombstone', 'the repository was deleted');
+    assert.equal(gone.ok, true); assert.equal(gone.op.tombstone, true); assert.equal(gone.op.terminal, 'publication_indeterminate');
+    assert.equal(gone.op.resolution.residual_risk, 'late_effect_or_duplicate'); assert.equal(gone.op.terminal_detail.abandoned, true);
+    assert.equal(reserveBranch(store, 'ledger_res_3').code, 'tombstoned', 'the fenced ref is never reserved again');
+    // None of the three writes to the forge: the Store has no such path, and nothing here ran git or gh.
+    store.db.close();
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('W3-48 a process killed between the push and the settle can never lead to a second push or a pull request', async () => {
+  const root = tmp('w3-48-'), clock = { t: Date.now() };
+  try {
+    const f = fixture(root);
+    const store = new Store(path.join(root, 'bridge.db'), { now: () => clock.t });
+    const killChild = row => {
+      fs.writeFileSync(path.join(root, 'child.json'), JSON.stringify({ row, work: f.work, grantFile: f.grantFile, trace: f.trace, patch: f.patch.toString('base64') }));
+      const r = spawnSync(process.execPath, [new URL(import.meta.url).pathname], { env: { ...process.env, W3_LEDGER_CHILD: root }, encoding: 'utf8', timeout: 120000 });
+      assert.equal(r.signal, 'SIGKILL', 'the child died between the push and the settle: ' + r.stderr);
+    };
+    // Case 1: the pushed branch is still on the remote.
+    const one = f.makeRow('ledger_kill_1');
+    killChild(one);
+    assert.equal(f.pushes(), 1); assert.equal(f.creates(), 0);
+    const [opOne] = store.publication.forRequest('ledger_kill_1');
+    assert.equal(opOne.stage, 'reserved_branch', 'the dead process left a claim and no receipt');
+    clock.t += PUBLICATION_CLAIM_MS + 5000;
+    await refused(f.publish(one, { ledger: ledgerOver(store, { trace: f.trace }) }));
+    await refused(f.publish(one, { ledger: ledgerOver(store, { trace: f.trace }) }));
+    assert.equal(f.pushes(), 1, 'rerun: zero further pushes'); assert.equal(f.creates(), 0, 'rerun: zero pull requests');
+    assert.equal(store.publication.show(opOne.op_id).stage, 'observed_branch');
+    // Case 2: the remote shows nothing after the kill (a lost push, or a deleted branch). No receipt is not permission.
+    const two = f.makeRow('ledger_kill_2');
+    clock.t = Date.now();
+    killChild(two);
+    assert.equal(f.pushes(), 2);
+    const [opTwo] = store.publication.forRequest('ledger_kill_2');
+    gitIn(f.bare, 'update-ref', '-d', opTwo.branch_ref);
+    clock.t += PUBLICATION_CLAIM_MS + 5000;
+    for (let i = 0; i < 2; i++) await refused(f.publish(two, { ledger: ledgerOver(store, { trace: f.trace }) }));
+    clock.t += PUBLICATION_RECONCILE_MS + 5000;
+    const final = await refused(f.publish(two, { ledger: ledgerOver(store, { trace: f.trace }) }));
+    assert.equal(final.publicationCode, 'uncertain');
+    assert.equal(store.publication.show(opTwo.op_id).terminal, 'publication_indeterminate');
+    assert.equal(f.pushes(), 2, 'no push after the kill, with or without a receipt'); assert.equal(f.creates(), 0);
+    store.db.close();
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});

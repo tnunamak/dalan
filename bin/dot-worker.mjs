@@ -57,6 +57,8 @@ import {w2ReturnStatement} from '../src/w2-return-journal.mjs';
 import {parseW2SubmitConsent,reconcileW2SubmitConsent,w2SubmitEnvelope,assertW2SubmitReceipt,assertW2OrdinarySubmission} from '../src/w2-submit-consent.mjs';
 import { parseDelivery, routeQualification } from '../src/destinations/index.mjs';
 import { cliCommand } from '../src/cli-name.mjs';
+import { publicationLedgerOver } from '../src/publication-operations-client.mjs';
+import { PUBLICATION_RESOLUTIONS, publicationRequestOf } from '../src/publication-operations.mjs';
 import { applyPatch, listPatchFiles, materialize, publicationReasonHelp, readMaterializeGrant, patchMatchesWorktree, worktreeRoot, resolveUploadedApplyPatch } from '../src/patch-apply.mjs';
 import { terminalSafe, jsonTerminalSafe } from '../src/terminal-safe.mjs';
 import { hasInstalledDatabase, legacyMarkerPath, loadOwnerWorkers, parseWorkers, submitTarget, submitFreshExplicitTarget, updateWorkerRepoPolicy, addWorker, removeWorker, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT, LEGACY_PROFILE } from '../src/workers.mjs';
@@ -1410,6 +1412,26 @@ async function main() {
       if(!json&&process.stdout.isTTY) { result=`Recorded ${id} as ${decision}.`; plainOutput=true; }
       break;
     }
+    // The owner's view of one publication, and the three ways to settle one the bridge could not confirm (v3:496). Neither writes to the forge.
+    case 'publication': {
+      const usage='usage: dalan publication show OPERATION_ID [--json] | dalan publication resolve OPERATION_ID accept_observed|proved_nonapplication|abandon_with_tombstone --reason TEXT [--json]';
+      const [sub,opId,action]=args, requestId=publicationRequestOf(opId);
+      if(!requestId||!['show','resolve'].includes(sub)) throw new Error(usage);
+      const headers={'x-owner-capability':receipt(requestId).token};
+      if(sub==='show') {
+        if(args.slice(2).some(a=>a!=='--json')) throw new Error(usage);
+        result=(await request('/publication/show?op='+encodeURIComponent(opId),'GET',null,headers)).op;
+      } else {
+        if(!PUBLICATION_RESOLUTIONS.includes(action)||!option('--reason')||option('--reason').startsWith('--')) throw new Error(usage);
+        const reply=await request('/publication/resolve','POST',{op_id:opId,action,reason:option('--reason')},headers);
+        if(reply.ok!==true) throw Object.assign(new Error('publication not resolved: '+reply.code),{local_code:reply.code});
+        result=reply.op;
+      }
+      if(!json) { plainOutput=true; result=[result.op_id+'  '+(result.terminal??result.stage)+(result.tombstone?'  (ref fenced)':''),'  branch '+result.branch_ref+' at '+result.commit_oid,
+        ...(result.resolution?['  resolved: '+result.resolution.action+' ('+result.resolution.reason+')']:[]),
+        ...result.observations.map(o=>'  #'+o.revision+' '+o.kind+' '+JSON.stringify(o.data)+(o.notice?' notice:'+o.notice:''))].join('\n'); }
+      break;
+    }
     case 'materialize': {
       const id=args[0], flags=args.slice(1), parsed=new Map();
       const usage='usage: dalan materialize ID [--dir PATH] [--base BRANCH] [--approve | --standing-only] [--require-draft | --branch-only] [--dry-run] [--json]';
@@ -1430,7 +1452,7 @@ async function main() {
       result=await materialize({id, got:await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,headers), grantFile:defaultPath(home,'.config/dot-bridge/materialize.json'),
         dir:path.resolve(parsed.get('--dir')||process.cwd()), dryRun:parsed.has('--dry-run'), approve:parsed.has('--approve'),
         standingOnly:parsed.has('--standing-only'), fetchBase:parsed.has('--standing-only'), prBase:parsed.get('--base')??null,
-        baseAdvanceFor, requireDraft:parsed.has('--require-draft'), branchOnly:parsed.has('--branch-only'),
+        baseAdvanceFor, ledger:publicationLedgerOver((route,payload)=>request(route,'POST',payload,headers)), requireDraft:parsed.has('--require-draft'), branchOnly:parsed.has('--branch-only'),
         recheck:()=>request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,headers),
         download:async art=>{
           const temp=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-download-')), file=path.join(temp,'patch.diff');

@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { defaultPath, ownerReceiptFile } from './paths.mjs';
 import { materialize, materializeDecision, readMaterializeGrant } from './patch-apply.mjs';
+import { publicationLedgerOver } from './publication-operations-client.mjs';
 import { readPublicationByBranch } from './forge-verification.mjs';
 import { isDalanBranch, legacyRequestId } from './publication-ref.mjs';
 import { loadStewardPolicy, repoPolicy } from './steward-policy.mjs';
@@ -42,7 +43,7 @@ export function createStewardOps(deps, { policy, grantFile = defaultPath(deps.ho
     grantFingerprint() { try { return sha256(fs.readFileSync(grantFile)); } catch { return ''; } },
     async materialize({ id, clone, prBase }) {
       const got = await getJob(id), h = headers(id);
-      return materialize({ id, got, grantFile, dir: clone, standingOnly: true, fetchBase: true, quietFetch: true, prBase, baseAdvanceFor: baseAdvanceOf(policy),
+      return materialize({ id, got, grantFile, dir: clone, standingOnly: true, fetchBase: true, quietFetch: true, prBase, baseAdvanceFor: baseAdvanceOf(policy), ledger: publicationLedgerOver((route, payload) => deps.request(route, 'POST', payload, h)),
         recheck: () => getJob(id), download: art => deps.downloadBytes(art.artifact_id, h) });
     },
     // The job a content-addressed branch was published for, from the publication record.
