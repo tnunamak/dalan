@@ -26,12 +26,20 @@ function unsupported(reason) {
   return Object.assign(new Error(reason), { code: WEBHOOK_TRANSPORT_UNSUPPORTED });
 }
 
-// Certificate-chain failures occur before the hostname callback.
-const unqualifiedTls = new Set([
-  'ERR_TLS_CERT_ALTNAME_INVALID', 'DEPTH_ZERO_SELF_SIGNED_CERT', 'SELF_SIGNED_CERT_IN_CHAIN',
-  'UNABLE_TO_VERIFY_LEAF_SIGNATURE', 'UNABLE_TO_GET_ISSUER_CERT', 'UNABLE_TO_GET_ISSUER_CERT_LOCALLY',
-  'CERT_HAS_EXPIRED', 'CERT_NOT_YET_VALID',
-]);
+// Only a name mismatch is a transport this code cannot qualify. Chain-validity failures (expired,
+// not yet valid, unknown issuer, self-signed, revoked) and DNS failures can clear on their own, so
+// they stay ordinary errors and the delivery is retried with the usual backoff.
+const unqualifiedTls = new Set(['ERR_TLS_CERT_ALTNAME_INVALID']);
+
+// The one URL shape that cannot be name-bound: an https address with no DNS name to carry SNI.
+export function httpsIpLiteral(raw) {
+  try { const url = new URL(raw); return url.protocol === 'https:' && net.isIP(url.hostname.replace(/^\[|\]$/g, '')) !== 0; }
+  catch { return false; }
+}
+export const HTTPS_IP_LITERAL_REASON = 'unsupported: https IP literal cannot be name-bound; re-subscribe with a hostname';
+
+// The delivery state a failed send ends in: only an unqualified transport is terminal.
+export const webhookFailureState = error => error?.code === WEBHOOK_TRANSPORT_UNSUPPORTED ? 'suppressed' : 'failed';
 
 async function destination(raw) {
   let url;
@@ -43,7 +51,7 @@ async function destination(raw) {
   // TLS SNI is a DNS name, not an IP address; don't claim the required binding for a literal.
   if (url.protocol === 'https:' && literalFamily) throw unsupported('HTTPS callback requires a DNS hostname');
   const addresses = literalFamily ? [{ address: hostname }] : await dns.lookup(hostname, { all: true });
-  if (!addresses.length || addresses.some(a => !net.isIP(a.address) || !publicIp(a.address))) throw unsupported('non-public callback address');
+  if (!addresses.length || addresses.some(a => !net.isIP(a.address) || !publicIp(a.address))) throw new Error('non-public callback address');
   return { url, hostname, address: addresses[0].address };
 }
 
@@ -62,7 +70,7 @@ export function signature(secret, id, timestamp, body) {
 // The deadline bounds the whole request, response body included, because delivery drains subscribers one at a time.
 export const WEBHOOK_DEADLINE_MS = 15000;
 
-export async function sendWebhook(rawUrl, secret, id, subId, body, { deadlineMs = WEBHOOK_DEADLINE_MS, ca } = {}) {
+export async function sendWebhook(rawUrl, secret, id, subId, body, { deadlineMs = WEBHOOK_DEADLINE_MS, testOnlyCa } = {}) {
   // The deadline also covers the DNS lookup, whose hostname the subscriber controls.
   const started = Date.now();
   let lookupTimer;
@@ -91,7 +99,7 @@ export async function sendWebhook(rawUrl, secret, id, subId, body, { deadlineMs 
     resolve = settle(resolve); reject = settle(reject);
     const req = lib.request(dest.url, {
       method: 'POST', headers: { ...headers, host: dest.url.host }, timeout: 10000, agent,
-      ...(secure && { servername: dest.hostname, rejectUnauthorized: true, ca,
+      ...(secure && { servername: dest.hostname, rejectUnauthorized: true, ca: testOnlyCa,
         checkServerIdentity: (_hostname, cert) => tls.checkServerIdentity(dest.hostname, cert)
           ? unsupported('callback TLS identity does not match the approved origin') : undefined }),
       lookup: (hostname, opts, cb) => {

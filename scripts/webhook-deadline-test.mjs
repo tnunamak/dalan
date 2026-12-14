@@ -88,7 +88,7 @@ try {
    lookupNames.push(hostname);
    return [{address:'127.0.0.1',family:4}];
   };
-  const call=(name,id)=>sendWebhook('https://'+name+':'+tlsPort+'/hook',secret,id,'sub_1','{}',{ca:cert,deadlineMs:1800});
+  const call=(name,id)=>sendWebhook('https://'+name+':'+tlsPort+'/hook',secret,id,'sub_1','{}',{testOnlyCa:cert,deadlineMs:1800});
   strictAssert.equal((await call(goodName,'msg_tls')).status,200);
   strictAssert.deepEqual(lookupNames,[goodName],'the socket must not resolve the destination again');
   strictAssert.deepEqual(seen,[{host:goodName+':'+tlsPort,sni:goodName,local:'127.0.0.1'}]);
@@ -109,9 +109,9 @@ try {
 
   delete process.env.DALAN_ALLOW_PRIVATE_WEBHOOKS;
   delete process.env.DOT_BRIDGE_ALLOW_PRIVATE_WEBHOOKS;
-  await strictAssert.rejects(call(goodName,'msg_unsupported'),{code:'WEBHOOK_TRANSPORT_UNSUPPORTED'});
+  await strictAssert.rejects(call(goodName,'msg_unsupported'),{message:'non-public callback address'});
   strictAssert.equal(seen.length,2,'a rejected egress decision cannot start delivery');
-  console.log('PASS an unapproved transport is typed unsupported and sends nothing');
+  console.log('PASS a non-public address is refused (retryable) and sends nothing');
  } finally {
   restoreProxy?.();
   dns.lookup=previousLookup;
