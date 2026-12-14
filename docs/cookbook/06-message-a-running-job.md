@@ -10,7 +10,9 @@ An owner note goes to the job itself. The worker sees it the next time it reads 
 dalan note REQUEST_ID "Prefer the staging database for this run." --json
 ```
 
-Limits: at most 4096 UTF-8 bytes per note, 16384 bytes total per assignment. On a claimed job the note also shows under `attention` in the worker's `list_pending` until the worker reads it.
+In any ordinary MCP client using `dalan mcp`, call `dalan_note` with `request_id` and `text`. It uses your saved owner receipt, just as the CLI does. If the acknowledgment is lost, read the job with `dalan_result` before sending more: each accepted note is a new entry. The worker can post `progress` on its current claim; read it with `dalan get REQUEST_ID --json` or `dalan_result`.
+
+Limits: at most 4096 UTF-8 bytes per note, 16384 bytes total per assignment. On a claimed job the note also shows under `attention` in the worker's `list_pending` until the worker reads it. An identified worker question needs `dalan answer` or `dalan_answer`, not a note.
 
 ## Send a message to the worker's inbox
 

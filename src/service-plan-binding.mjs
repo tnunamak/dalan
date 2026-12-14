@@ -1,0 +1,25 @@
+// Canonical scope of an install receipt. This is a local consistency check,
+// not a signature, external provenance, or proof of an authorization decision.
+import { createHash } from 'node:crypto';
+
+export const installPlanFields = Object.freeze([
+  'schema_version', 'home', 'origin', 'port', 'target', 'enable_workspace', 'enable_t3', 'unit', 'workers',
+]);
+
+export function serviceInstallPlanDigest(receipt) {
+  if (receipt?.schema_version !== 1 || !['home', 'origin', 'target', 'unit'].every(key =>
+    typeof receipt[key] === 'string' && receipt[key].length > 0) ||
+    !Number.isSafeInteger(receipt.port) || receipt.port < 1024 || receipt.port > 65535 ||
+    typeof receipt.enable_workspace !== 'boolean' || typeof receipt.enable_t3 !== 'boolean' ||
+    !Array.isArray(receipt.workers) || receipt.workers.length === 0 ||
+    !receipt.workers.every(worker => typeof worker === 'string' && worker.length > 0) ||
+    new Set(receipt.workers).size !== receipt.workers.length) return null;
+  const scope = ['dalan-install-scope-v1', ...installPlanFields.map(key => receipt[key])];
+  return createHash('sha256').update(JSON.stringify(scope)).digest('hex');
+}
+
+export function installPlanBindingMatches(receipt) {
+  if (!Object.hasOwn(receipt, 'install_plan_sha256')) return true; // Existing unbound receipts remain readable.
+  const expected = serviceInstallPlanDigest(receipt);
+  return expected !== null && receipt.install_plan_sha256 === expected;
+}
