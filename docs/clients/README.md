@@ -19,17 +19,17 @@ A requester is the agent that sends work: your coding agent, or you at a termina
 
 | Client | Connect with | Delegate | Learn it finished | Answer questions | Host tools | Chain jobs | Notes and messages | Publish PR | Guide |
 |---|---|---|---|---|---|---|---|---|---|
-| Claude Code | Plugin (MCP, subagent, skill) | Yes | **Push**: background task (Claude Code 2.1.332+) | Yes | CLI | Yes | CLI | CLI | [Claude Code](claude-code.md) |
-| T3 Code | Plugin or CLI, plus thread delivery | Yes | **Push**: result posted to the thread | Yes, in the thread | CLI | Yes | CLI | CLI | [T3 Code](../t3-integration.md) |
-| Codex CLI | Plugin (MCP, agent, skill) | Yes | Wait | Yes | CLI | Yes | CLI | CLI | [Codex CLI](codex-cli.md) |
-| Cursor | MCP, agent and skill files | Yes | Wait | Yes | CLI | Yes | CLI | CLI | [Cursor](cursor.md) |
-| Gemini CLI | MCP | Yes | Wait | Yes | CLI | Yes | CLI | CLI | [Gemini CLI](gemini-cli.md) |
-| VS Code Copilot | MCP and agent file | Yes | Wait | Yes | CLI | Yes | CLI | CLI | [VS Code Copilot](vscode-copilot.md) |
-| Claude Desktop | MCP | Yes | Wait | Yes | Owner terminal | Yes | Owner terminal | Owner terminal | [Claude Desktop](claude-desktop.md) |
-| Windsurf | MCP | Yes | Wait | Yes | CLI | Yes | CLI | CLI | [Windsurf](windsurf.md) |
-| Zed | MCP | Yes | Wait | Yes | CLI | Yes | CLI | CLI | [Zed](zed.md) |
-| OpenCode | MCP and agent file | Yes | Wait | Yes | CLI | Yes | CLI | CLI | [OpenCode](opencode.md) |
-| Any MCP client | MCP | Yes | Push if it supports MCP Tasks, otherwise wait | Yes | CLI if it has a shell | Yes | CLI if it has a shell | CLI if it has a shell | [Local MCP tools](../local-agent-mcp.md) |
+| Claude Code | Plugin (MCP, subagent, skill) | Yes | **Push**: background task (Claude Code 2.1.332+) | Yes | CLI | Yes | Yes | CLI | [Claude Code](claude-code.md) |
+| T3 Code | Plugin or CLI, plus thread delivery | Yes | **Push**: result posted to the thread | Yes, in the thread | CLI | Yes | Yes | CLI | [T3 Code](../t3-integration.md) |
+| Codex CLI | Plugin (MCP, agent, skill) | Yes | Wait | Yes | CLI | Yes | Yes | CLI | [Codex CLI](codex-cli.md) |
+| Cursor | MCP, agent and skill files | Yes | Wait | Yes | CLI | Yes | Yes | CLI | [Cursor](cursor.md) |
+| Gemini CLI | MCP | Yes | Wait | Yes | CLI | Yes | Yes | CLI | [Gemini CLI](gemini-cli.md) |
+| VS Code Copilot | MCP and agent file | Yes | Wait | Yes | CLI | Yes | Yes | CLI | [VS Code Copilot](vscode-copilot.md) |
+| Claude Desktop | MCP | Yes | Wait | Yes | Owner terminal | Yes | Yes | Owner terminal | [Claude Desktop](claude-desktop.md) |
+| Windsurf | MCP | Yes | Wait | Yes | CLI | Yes | Yes | CLI | [Windsurf](windsurf.md) |
+| Zed | MCP | Yes | Wait | Yes | CLI | Yes | Yes | CLI | [Zed](zed.md) |
+| OpenCode | MCP and agent file | Yes | Wait | Yes | CLI | Yes | Yes | CLI | [OpenCode](opencode.md) |
+| Any MCP client | MCP | Yes | Push if it supports MCP Tasks, otherwise wait | Yes | CLI if it has a shell | Yes | Yes | CLI if it has a shell | [Local MCP tools](../local-agent-mcp.md) |
 | A terminal or script | CLI | Yes | Wait, or `dalan inbox --all` | Yes | Yes | Yes | Yes | Yes | [README](../../README.md#quickstart) |
 
 ## Local MCP profiles: what each client row says
@@ -57,7 +57,7 @@ A requester is the agent that sends work: your coding agent, or you at a termina
 
 How to read the table:
 
-- **Push** means the client is told when the job finishes, without asking. **Wait** means the agent calls `dalan_wait` (or runs `dalan wait`), which holds for up to 300 seconds and can be called again. Nothing is lost if the agent stops waiting: the result stays in Dalan, and `dalan_jobs` finds it later.
+- **Push** means the client is told when the job finishes, without asking. **Wait** means the agent calls `dalan_wait` (or runs `dalan wait`). `dalan_wait` holds 120 seconds by default and at most 1800; `dalan wait` holds 300 by default and at most 3600. Either can be called again. Nothing is lost if the agent stops waiting: the result stays in Dalan, and `dalan_jobs` finds it later.
 - **CLI** means the feature works when the agent runs the `dalan` command in its shell. The MCP tools do not cover it yet.
 - **Owner terminal** means the client has no shell, so you run that step yourself in a terminal on the bridge computer.
 
@@ -75,8 +75,41 @@ Ready-made setups for more clients ship in the `integrations/harnesses` folder: 
 | Cancel or withdraw | `dalan_cancel`, `dalan_work_withdraw` | `dalan cancel`, `dalan cancel-if-queued` | |
 | Accept or reject | `dalan_accept` | `dalan decide` | |
 | Attach a host tool | none yet | `dalan submit --tool FILE` | [Host tool calls](../features/host-tools.md) |
-| Note to a job, message to a worker | none yet | `dalan note`, `dalan tell` | [Questions and messages](../features/messaging.md) |
+| Note to a job, message to a worker | `dalan_note`, `dalan_tell`, `dalan_untell` | `dalan note`, `dalan tell`, `dalan untell` | [Questions and messages](../features/messaging.md) |
 | Apply or publish a patch | none yet | `dalan apply`, `dalan materialize` | [Publish a pull request](../features/publish-pr.md) |
+
+## Windows: a Windows app with Dalan inside WSL
+
+Dalan runs inside WSL (Windows Subsystem for Linux), not natively on Windows. A client that runs on Windows itself (Claude Desktop, Cursor, VS Code) cannot start a Linux program directly. Start it through `wsl.exe`, which runs a command inside your Linux distribution.
+
+1. Inside WSL, install Dalan and set up your bridge as in the [README](../../README.md#quickstart).
+2. Find the absolute path of `dalan` inside WSL. Run this in PowerShell or a Command Prompt:
+
+   ```text
+   wsl -e which dalan
+   ```
+
+   It prints a path such as `/home/you/.nvm/versions/node/v24.0.0/bin/dalan`. Use the path your command prints.
+3. In the client's MCP settings on Windows, use `wsl.exe` as the command. Put the path from step 2 in `args`. Use the client's own id after `--client` (`claude-desktop`, `cursor` or `vscode-copilot`):
+
+   ```json
+   {
+     "mcpServers": {
+       "dalan": {
+         "command": "wsl.exe",
+         "args": ["-e", "/home/you/.nvm/versions/node/v24.0.0/bin/dalan", "mcp", "--client", "claude-desktop"]
+       }
+     }
+   }
+   ```
+
+   VS Code's own `mcp.json` uses the top-level key `servers` instead of `mcpServers`; see [VS Code with GitHub Copilot](vscode-copilot.md).
+
+`dalan setup --write` run inside WSL edits files inside WSL, not the Windows client's settings file. Paste the entry into the Windows file yourself. For Claude Desktop that file is `%APPDATA%\Claude\claude_desktop_config.json`.
+
+A bridge installed with `dalan service install` is found without extra settings. For a trial bridge, start the command with `env DALAN_HOME=/path/inside/wsl` before the `dalan` path (`"args": ["-e", "env", "DALAN_HOME=/path/inside/wsl", "/path/to/dalan", "mcp", ...]`).
+
+This follows Microsoft's documented `wsl.exe -e` behavior. Dalan's CI does not test it on Windows. The bridge stops when its WSL distribution stops; see [service setup](../service-setup.md).
 
 ## Telling your agent to use Dalan
 

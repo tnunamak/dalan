@@ -49,4 +49,4 @@ The worker sees the message in `list_pending`, reads it with `get`, and confirms
 
 ## Where each client stands
 
-The CLI does everything on this page. MCP requesters can answer questions; notes and messages are CLI only today. See the [requester matrix](../clients/README.md).
+The CLI does everything on this page. MCP requesters can do the same: `dalan_questions` and `dalan_answer` for questions, `dalan_note` for a note, `dalan_tell` and `dalan_untell` for worker messages. See the [requester matrix](../clients/README.md).

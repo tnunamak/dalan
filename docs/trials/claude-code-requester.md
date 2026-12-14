@@ -53,7 +53,7 @@ Only the exact synthetic briefs and their answers may reach the selected perform
 
 ## Cadence and timeouts
 
-Record the granted claim lease from `dalan get REQUEST_ID --json`; never infer it from the wait timeout. Target five minutes per job. CLI wait defaults to 300 seconds; after two further timeouts declare a stall at fifteen minutes. MCP wait defaults to 120 seconds, capped at 300. Inspect at each timeout. Stop on cancellation, usage break or authority loss. Source: src/mcp-stdio.mjs#TOOLS.
+Record the granted claim lease from `dalan get REQUEST_ID --json`; never infer it from the wait timeout. Target five minutes per job. CLI wait defaults to 300 seconds; after two further timeouts declare a stall at fifteen minutes. MCP wait defaults to 120 seconds, capped at 1800. Inspect at each timeout. Stop on cancellation, usage break or authority loss. Source: src/mcp-stdio.mjs#TOOLS.
 
 ## Spend ceiling
 

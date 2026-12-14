@@ -42,6 +42,8 @@ npm install -g @tnunamak/dalan
 dalan --version
 ```
 
+Not sure your system can run everything? See [what runs where](docs/compatibility.md) for Linux, macOS and Windows (WSL).
+
 If npm installs successfully but `dalan` is not found, add npm's executable directory to your shell's PATH:
 
 ```sh

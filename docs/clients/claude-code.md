@@ -29,8 +29,10 @@ Ask Claude in plain words, for example: "Use Dalan to have assistant review src/
 
 When the worker asks a question, Claude shows it to you and sends your answer with `dalan_answer`. It should not invent an answer.
 
+Notes and worker messages are MCP tools too: `dalan_note`, `dalan_tell`, `dalan_untell` ([messages](../features/messaging.md)).
+
 ## The rest, through the CLI
 
-Claude Code can run these in its shell: `dalan submit --tool FILE` ([host tools](../features/host-tools.md)), `dalan note` and `dalan tell` ([messages](../features/messaging.md)), `dalan apply` and `dalan materialize` ([pull requests](../features/publish-pr.md)).
+Claude Code can run these in its shell: `dalan submit --tool FILE` ([host tools](../features/host-tools.md)), `dalan apply` and `dalan materialize` ([pull requests](../features/publish-pr.md)).
 
 Full tool reference: [local MCP tools](../local-agent-mcp.md). All clients: [requester matrix](README.md).

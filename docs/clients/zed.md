@@ -8,11 +8,12 @@ Zed gets the plain-tool path: it has no native MCP Tasks and no push, so Dalan o
 
 | Capability | Zed | What Dalan offers instead |
 |---|---|---|
-| MCP tools | Yes | `dalan_submit`, `dalan_forecast`, `dalan_wait`, `dalan_result`, `dalan_questions`, `dalan_answer`, `dalan_cancel`, `dalan_accept`, `dalan_jobs`, `dalan_status` |
+| MCP tools | Yes | `dalan_submit`, `dalan_forecast`, `dalan_wait`, `dalan_result`, `dalan_questions`, `dalan_answer`, `dalan_cancel`, `dalan_accept`, `dalan_jobs`, `dalan_status`, `dalan_note`, `dalan_tell`, `dalan_untell` |
 | Native MCP Tasks | No | `dalan_delegate` is not offered; use `dalan_submit`, then `dalan_wait` |
-| Push (told when a job finishes) | No | The agent calls `dalan_wait`, which holds up to 300 seconds and can be called again |
+| Push (told when a job finishes) | No | The agent calls `dalan_wait`, which holds 120 seconds by default (at most 1800) and can be called again |
 | Elicitation (server asks you questions) | No | The agent shows a waiting question with `dalan_questions` and sends your answer with `dalan_answer` |
-| Host tools, notes, messages, apply, publish | Via Zed's terminal tool | The agent runs `dalan submit --tool FILE`, `dalan note`, `dalan tell`, `dalan apply`, `dalan materialize` in its shell |
+| Notes and worker messages | Yes | `dalan_note`, `dalan_tell`, `dalan_untell` |
+| Host tools, apply, publish | Via Zed's terminal tool | The agent runs `dalan submit --tool FILE`, `dalan apply`, `dalan materialize` in its shell |
 
 Source note: Zed configures MCP servers under `context_servers` in its settings file (`~/.config/zed/settings.json` on Linux and macOS, `%APPDATA%\Zed\settings.json` on Windows). A local server is a `command` with `args` and an optional `env` object. Per the Zed documentation, Zed currently supports MCP's Tools and Prompts features and welcomes contributions toward Discovery, Sampling and Elicitation; it handles `notifications/tools/list_changed`. MCP Tasks are not part of its client support. See [zed.dev/docs/ai/mcp](https://zed.dev/docs/ai/mcp).
 
@@ -55,6 +56,6 @@ Zed has no elicitation, so questions travel through ordinary tool calls: the age
 - No background delegation: without MCP Tasks there is no `dalan_delegate` and no `/tasks`-style view; the agent's wait holds the turn. The job itself is durable — closing Zed does not lose it, and `dalan_jobs` finds it later.
 - No push: Zed is not told when the job finishes; the agent must call `dalan_wait` or `dalan_result`.
 - No elicitation: the agent must relay questions and answers through `dalan_questions` and `dalan_answer`.
-- Host tools, notes, messages, applying patches and publishing pull requests are not MCP tools yet; they work when the agent runs the `dalan` CLI in Zed's terminal tool, or in your own terminal.
+- Host tools, applying patches and publishing pull requests are not MCP tools yet; they work when the agent runs the `dalan` CLI in Zed's terminal tool, or in your own terminal.
 
 Full tool reference: [local MCP tools](../local-agent-mcp.md). Requester walkthroughs: [send jobs from a local coding agent](../local-agent-requester.md).
