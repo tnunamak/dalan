@@ -86,5 +86,8 @@ try {
   store.acknowledgeOwnerInboxPage(receipt(gapPage));
   assert.equal(consumed(),before+1);
   assert.equal(store.readOwnerInboxPage().events.length,0);
+  const dispositions=store.db.prepare('SELECT disposition,reason FROM w2_inbox_dispositions').all();
+  assert.deepEqual(dispositions.filter(d=>d.disposition==='parked').map(d=>d.reason).sort(),['job_expired','malformed_event'],'gaps are parked with their reason');
+  assert.ok(dispositions.some(d=>d.disposition==='accepted')&&dispositions.some(d=>d.disposition==='suppressed'),'read items are accepted, audience-filtered ones suppressed');
   console.log('PASS owner inbox stream');
 } finally { rmSync(dir,{recursive:true,force:true}); }

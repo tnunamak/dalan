@@ -66,35 +66,30 @@ test('the W2 archive read refuses while the check is open',t=>{
   assert.ok(queries.some(q=>q.includes('w2_return_terminal')),'once settled the read reaches the journal as before');
 });
 
-test('the owner inbox stops before a job whose check is open, lists it held, and never passes it',t=>{
+test('the owner inbox lists a job whose check is open as held, never shows it as finished, and does not pass it unseen',t=>{
   const store=fixture(t);
   const finish=id=>{const c=start(store,id);store.finish(id,c.claim_id,'completed','done','done',subject,null,worker);};
   finish('gate_a');
   const receipt=finishChecked(store,'gate_b');
   finish('gate_c');
-  const page=store.readOwnerInboxPage();
-  assert.deepEqual(ids(page),['gate_a'],'the page ends just before the held event');
-  assert.deepEqual(page.held,[{request_id:'gate_b',reason:'verification_pending'}]);
-  assert.equal(page.hasMore,true);
-  assert.ok(!(page.skipped??[]).length&&!(page.gaps??[]).length);
   const receiptOf=p=>({position:p.position,through:p.through,limit:p.limit,witness:p.witness});
+  const page=store.readOwnerInboxPage();
+  assert.deepEqual(ids(page),['gate_a','gate_c'],'the held job is not shown as finished; the later job is');
+  assert.ok(page.events.every(e=>e.requestId!=='gate_b'));
+  assert.deepEqual(page.held,[{request_id:'gate_b',reason:'verification_pending'}],'and it is listed, not skipped silently');
+  assert.ok(!(page.skipped??[]).length&&!(page.gaps??[]).length);
   store.acknowledgeOwnerInboxPage(receiptOf(page));
   const second=store.readOwnerInboxPage();
-  assert.deepEqual(ids(second),[],'position stopped at the held event, even after an ack');
-  assert.deepEqual(second.held,[{request_id:'gate_b',reason:'verification_pending'}]);
-  assert.equal(second.position,page.through);
-  assert.equal(second.through,second.position);
-  // An acknowledgement of the held page moves nothing.
-  store.acknowledgeOwnerInboxPage(receiptOf(second));
-  assert.equal(store.readOwnerInboxPage().position,page.through);
-  // Held entry is in the witness: a read taken while held cannot acknowledge once the hold clears.
+  assert.deepEqual(ids(second),[]);
+  assert.deepEqual(second.held,[{request_id:'gate_b',reason:'verification_pending'}],'listed first on every later page while open');
+  // The held entry is part of the witness: a read taken while held cannot acknowledge once the hold clears.
   settle(store,'gate_b',receipt);
   assert.throws(()=>store.acknowledgeOwnerInboxPage(receiptOf(second)),/w2_inbox_snapshot_changed/);
   const third=store.readOwnerInboxPage();
   assert.equal(third.held,undefined);
-  // The blocked-outcome fixture records its own two events (blocked, then completed); each appears once, in order.
-  assert.deepEqual(ids(third),['gate_b','gate_b','gate_c'],'after the check settles the result appears, in order');
-  assert.equal(new Set(third.events.map(e=>e.eventId)).size,3);
+  // The blocked-outcome fixture records its own two events (blocked, then completed); each appears once.
+  assert.deepEqual(ids(third),['gate_b','gate_b'],'after the check settles the result appears once per event');
+  assert.equal(new Set(third.events.map(e=>e.eventId)).size,2);
   store.acknowledgeOwnerInboxPage(receiptOf(third));
   assert.deepEqual(ids(store.readOwnerInboxPage()),[],'and exactly once');
 });

@@ -3,7 +3,7 @@
 import {createHash} from 'node:crypto';
 import {continuingKindOf} from './continuing-events.mjs';
 import {inboxItem} from './inbox.mjs';
-import {createW2InboxPositions} from './w2-inbox-question.mjs';
+import {createW2InboxPositions,INBOX_DISPOSITION_MAP} from './w2-inbox-question.mjs';
 import {readW2Return} from './w2-return-journal.mjs';
 
 // One-owner bridge: the local operator-authenticated admin is the owner of the stream.
@@ -16,7 +16,10 @@ export const OWNER_INBOX_PAGE_LIMIT=64;
 const STREAM=`w2-owner-inbox-v1:g${OWNER_INBOX_SCOPE_GENERATION}`;
 const INBOX_KINDS=['completed','cancelled','blocked','question_open'];
 
-/** A job whose owner check is still open is held, not shown and not passed (v3 Amendment 3 item 4). */
+/** How a scanned event maps to a stored disposition (the ledger written in the acknowledging transaction). */
+export const OWNER_INBOX_DISPOSITION_MAP=INBOX_DISPOSITION_MAP;
+
+/** A job whose owner check is still open is held: not shown, but the cursor passes it and the page lists it until it settles (v3 Amendment 3 item 4). */
 export const OWNER_INBOX_HELD='verification_pending';
 
 /** Typed gap reasons: an item the owner may need that cannot be shown. Never skipped silently, never invented. */
@@ -28,7 +31,7 @@ function classify(store,row) {
   const kind=continuingKindOf(row,id);
   if(!INBOX_KINDS.includes(kind)) return {...base,kind:'unknown',visible:false,gap:'malformed_event'};
   if(!store.hasAssignment(id)&&!store.pullQueue.row(id)) return {...base,kind,visible:false,gap:'job_expired'};
-  // The owner's check is still open: the result is not terminal. Hold the event; the position must not pass it.
+  // The owner's check is still open: the result is not terminal. Hold the event: it is recorded as held and listed.
   if(store.verificationSettling(id)) return {...base,kind,visible:false,held:OWNER_INBOX_HELD};
   let item;
   try {
@@ -42,7 +45,15 @@ function classify(store,row) {
 
 export function ownerInboxStream(store) {
   const scope={owner:OWNER_INBOX_OWNER,installation:OWNER_INBOX_INSTALLATION,stream:createHash('sha256').update(STREAM).digest('hex').slice(0,40),filter:'*'};
-  const positions=createW2InboxPositions({db:store.db,authorize:bound=>bound===scope,
+  const sql=`SELECT seq,request_id,kind,reason FROM continuing_events
+      WHERE seq>? AND (kind IN ('completed','cancelled','blocked') OR reason GLOB 'question:ask:*') ORDER BY seq LIMIT ?`;
+  const positions=createW2InboxPositions({db:store.db,authorize:bound=>bound===scope,now:()=>store.nowMs(),
+    // A held event comes back through its stored sequence: classify it again against the current state of its job.
+    recheck:(_,{sequence})=>{
+      const row=store.db.prepare(sql).get(sequence-1,1);
+      if(row?.seq!==sequence) return {sequence,kind:'unknown',eventId:'event_'+createHash('sha256').update(JSON.stringify(['gone',sequence])).digest('hex'),visible:false,gap:'job_expired'};
+      return classify(store,row);
+    },
     readRows:(_,{after,limit})=>store.db.prepare(`SELECT seq,request_id,kind,reason FROM continuing_events
       WHERE seq>? AND (kind IN ('completed','cancelled','blocked') OR reason GLOB 'question:ask:*') ORDER BY seq LIMIT ?`)
       .all(after,limit).map(row=>classify(store,row))});

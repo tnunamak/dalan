@@ -564,11 +564,14 @@ async function readOwnerInboxStream() {
     for(let i=0;i<inboxStreamPageCap;i++) {
       const got=await request('/owner-inbox','GET',null,headers);
       const page=got.page;
-      if(page.events.length||page.gaps?.length||page.held?.length||!page.hasMore) {
+      // Held entries and standing parked entries come back on every page; they alone do not stop the walk.
+      const seen=new Set(out.held.map(h=>h.request_id));
+      if(page.events.length||page.gaps?.some(g=>!g.standing)||!page.hasMore) {
         // Shown page: acknowledged only after the listing is built, so a crash before display loses nothing.
-        out.pages.push(page); out.states.push(...got.states); out.gaps.push(...(page.gaps??[])); out.held.push(...(page.held??[])); out.more=page.hasMore;
+        out.pages.push(page); out.states.push(...got.states); out.gaps.push(...(page.gaps??[])); out.held.push(...(page.held??[]).filter(h=>!seen.has(h.request_id))); out.more=page.hasMore;
         break;
       }
+      out.held.push(...(page.held??[]).filter(h=>!seen.has(h.request_id)));
       // Rows the audience filter hides: advance the stored position over them, nobody has anything to read there.
       if(!await acknowledgeOwnerInboxPage(page,headers)) break;
     }
