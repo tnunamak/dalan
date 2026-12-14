@@ -2298,7 +2298,8 @@ export class Workspace {
           if(!phase||hosted.error||hosted.cancelled||hosted.timedOut||!Number.isInteger(phase.exit?.code))
             return notRun('host_execution_unavailable');
           // The host saw the command exit. That says nothing about whether any test ran (v3 W5: attested exit).
-          return {state:'exited',exit_code:phase.exit.code,execution_input_sha256:input,evidence:'attested_exit'};
+          return {state:'exited',exit_code:phase.exit.code,execution_input_sha256:input,evidence:'attested_exit',
+            output:phase.bytes,toolchain:{node:runtimeVersions().node,environment_lock_sha256:hosted.dependencies?.lock_sha256??null}};
         } finally {fs.rmSync(scratch,{recursive:true,force:true});}
       }});
   }

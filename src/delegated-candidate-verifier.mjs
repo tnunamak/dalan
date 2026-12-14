@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { isAbsolute } from 'node:path';
 import { deriveResultFields } from './delegated-result-fields.mjs';
 
@@ -7,9 +7,43 @@ const digest = value => typeof value === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{
 const sha256 = value => digest(value) && value.length === 64;
 const list = value => Array.isArray(value) && Array.from(value).every(id) && new Set(value).size === value.length;
 
+// The facts a reader needs to tie a pass to what ran: issuer, selector, test count, toolchain, candidate, times.
+function withRunFacts(check, receipt, seal) {
+  if (!receipt || check.check_run_id !== receipt.run_id) return check;
+  const plan = { id: receipt.plan_id, version: receipt.plan_version };
+  return {
+    ...check,
+    issuer: { kind: 'owner_host_check', plan },
+    selector: { check_id: receipt.check_id, plan },
+    result: { state: check.state, reason: check.reason, exit_code: receipt.exit_code },
+    test_count: receipt.test_count, test_count_reason: receipt.test_count_reason,
+    toolchain: receipt.toolchain,
+    candidate: { tree_digest: seal.tree_digest, patch_sha256: seal.patch_sha256, base_sha: seal.base_sha },
+    output_sha256: receipt.output_sha256,
+    started_at: receipt.started_at, finished_at: receipt.finished_at
+  };
+}
+
 const notRun = (check_id, reason) => ({
   check_id, state: 'not_run', reason, check_run_id: null, receipt_ids: []
 });
+
+const ANSI = /\u001b\[[0-9;]*m/g;
+const SUMMARY_LINE = /^\s*(?:ℹ|#)\s+(tests|pass|fail|skipped)\s+(\d+)\s*$/gm;
+/**
+ * Read the runner's own summary ("ℹ tests 2 / ℹ pass 2 / ℹ fail 0 / ℹ skipped 0"
+ * from the node test runner, or the same "# tests" lines of TAP). Returns
+ * {test_count,test_count_reason}: a count only when every figure was printed;
+ * otherwise null with reason no_test_summary. A count is never guessed.
+ */
+export function parseTestSummary(output) {
+  const text = Buffer.isBuffer(output) ? output.toString('utf8') : typeof output === 'string' ? output : '';
+  const seen = {};
+  for (const [, name, value] of text.replace(ANSI, '').matchAll(SUMMARY_LINE)) seen[name] = Number(value);
+  const complete = ['tests', 'pass', 'fail', 'skipped'].every(name => Number.isSafeInteger(seen[name]));
+  return complete ? { test_count: { tests: seen.tests, pass: seen.pass, fail: seen.fail, skipped: seen.skipped }, test_count_reason: null }
+    : { test_count: null, test_count_reason: 'no_test_summary' };
+}
 
 /**
  * Internal bridge-only stage; not wired to finish. None of these inputs may
@@ -106,10 +140,12 @@ export async function verifyMaterializedCandidate({frozen, candidate, stillPermi
     }
 
     const run_id = randomUUID();
+    const started_at = new Date().toISOString();
     let output;
     try {
       output = await runCheck({ check_id, run_id, materialized_path: seal.materialized_path });
     } catch { /* infrastructure failure is not a product check failure */ }
+    const finished_at = new Date().toISOString();
     const end = await readDigest();
     treeProblem = compare(end);
     const observedExit = output?.state === 'exited' && Number.isSafeInteger(output.exit_code) &&
@@ -119,8 +155,11 @@ export async function verifyMaterializedCandidate({frozen, candidate, stillPermi
     const attestationReason=observedExit!==null&&!attest
       ? sha256(output?.execution_input_sha256)?'host_execution_input_mismatch':'host_immutable_snapshot_unavailable'
       : null;
-    const reason = treeProblem ?? attestationReason ?? (exit === null ? 'bridge_check_not_run' : exit === 0 ? null : 'bridge_check_failed');
-    const state = treeProblem || exit === null ? 'not_run' : exit === 0 ? 'passed' : 'failed';
+    const summary = parseTestSummary(output?.output);
+    // A zero exit that ran no tests is not a pass (only when the summary was read and says zero).
+    const noTests = exit === 0 && !treeProblem && summary.test_count?.tests === 0;
+    const reason = treeProblem ?? attestationReason ?? (exit === null ? 'bridge_check_not_run' : noTests ? 'no_tests_ran' : exit === 0 ? null : 'bridge_check_failed');
+    const state = treeProblem || exit === null ? 'not_run' : exit === 0 && !noTests ? 'passed' : 'failed';
     receipts.push({
       request_id: seal.request_id, report_id: seal.report_id,
       plan_id: planInput.id, plan_version: planInput.version,
@@ -129,6 +168,10 @@ export async function verifyMaterializedCandidate({frozen, candidate, stillPermi
       ...(exit!==null&&typeof candidate.execution_input_sha256==='string'&&
         output.execution_input_sha256===candidate.execution_input_sha256?
         {execution_input_sha256:output.execution_input_sha256,immutable_input_snapshot:'verified'}:{}),
+      ...summary,
+      toolchain: { node: output?.toolchain?.node ?? null, environment_lock_sha256: output?.toolchain?.environment_lock_sha256 ?? null },
+      output_sha256: output?.output == null ? null : createHash('sha256').update(output.output).digest('hex'),
+      started_at, finished_at,
       state, reason
     });
   }
@@ -144,7 +187,8 @@ export async function verifyMaterializedCandidate({frozen, candidate, stillPermi
       planVersion: receipt.plan_version, state: receipt.state, reason: receipt.reason
     }))
   });
-  const byId = new Map(verification.checks.map(check => [check.check_id, check]));
+  const runs = new Map(receipts.map(receipt => [receipt.check_id, receipt]));
+  const byId = new Map(verification.checks.map(check => [check.check_id, withRunFacts(check, runs.get(check.check_id), seal)]));
   const row = check_id => comments.has(check_id) ? notRun(check_id, comments.get(check_id)) : byId.get(check_id);
   return {
     verification: {
