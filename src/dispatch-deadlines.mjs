@@ -76,8 +76,58 @@ function settlementRecord(raw) {
     ...(milestones===undefined?{}:{milestones})};
 }
 
+// Private bounded reader for the existing legacy lapse records. It does not make work due.
+const roundIndexes=`
+  CREATE INDEX IF NOT EXISTS pickup_lapsed_round ON pickup_deadlines(worker,lapsed_at,opened_at,id)
+    WHERE closed_at IS NULL AND lapsed_at IS NOT NULL;
+  CREATE INDEX IF NOT EXISTS start_lapsed_round ON start_deadlines(worker,lapsed_at,opened_at,claim_id)
+    WHERE closed_at IS NULL AND started_at IS NULL AND observable=1 AND lapsed_at IS NOT NULL;`;
+const roundSelection=`
+  WITH pickup_prefix AS (
+    SELECT 'pickup' AS kind,id AS pickup_id,NULL AS claim_id,request_id,opened_at,lapsed_at
+    FROM pickup_deadlines INDEXED BY pickup_lapsed_round
+    WHERE worker=$worker AND closed_at IS NULL AND lapsed_at IS NOT NULL AND lapsed_at<=$cutoff
+    ORDER BY lapsed_at,opened_at,id LIMIT $lookahead
+  ), start_prefix AS (
+    SELECT 'start' AS kind,NULL AS pickup_id,claim_id,request_id,opened_at,lapsed_at
+    FROM start_deadlines INDEXED BY start_lapsed_round
+    WHERE worker=$worker AND closed_at IS NULL AND started_at IS NULL AND observable=1
+      AND lapsed_at IS NOT NULL AND lapsed_at<=$cutoff
+    ORDER BY lapsed_at,opened_at,claim_id LIMIT $lookahead
+  )
+  SELECT * FROM pickup_prefix UNION ALL SELECT * FROM start_prefix
+  ORDER BY lapsed_at,opened_at,kind,pickup_id,claim_id LIMIT $lookahead;`;
+function canonicalRoundStamp(value) {
+  return stamp(value)&&new Date(value).toISOString()===value;
+}
+const hasId=value=>typeof value==='string'&&value.trim().length>0;
+
 export class DispatchDeadlines {
-  constructor(db,{observeSettlements=false}={}) { this.db=db; this.observeSettlements=observeSettlements===true; }
+  constructor(db,{observeSettlements=false}={}) {
+    this.db=db;
+    this.observeSettlements=observeSettlements===true;
+    if(this.observeSettlements) this.db.exec(roundIndexes);
+  }
+  selectLapsedRound({worker,limit,cutoff,observedAt}) {
+    if(!this.observeSettlements) return {status:'disabled'};
+    if(this.db.isTransaction) return {status:'unverified_transaction'};
+    if(!hasId(worker)) return {status:'unverified_scope'};
+    if(!Number.isSafeInteger(limit)||limit<1||limit>64||
+      !canonicalRoundStamp(cutoff)||!canonicalRoundStamp(observedAt)||cutoff>observedAt) return {status:'unverified_bounds'};
+    let rows;
+    try {
+      // Both prefixes come from one SQLite statement snapshot; even the merge sorts only two bounded sets.
+      rows=this.db.prepare(roundSelection).all({$worker:worker,$cutoff:cutoff,$lookahead:limit+1});
+    } catch { return {status:'unverified_storage'}; }
+    if(rows.some(row=>!hasId(row.request_id)||!canonicalRoundStamp(row.opened_at)||!canonicalRoundStamp(row.lapsed_at)||
+      row.opened_at>row.lapsed_at||
+      (row.kind==='pickup'?!(Number.isSafeInteger(row.pickup_id)&&row.pickup_id>0):!hasId(row.claim_id)))) {
+      return {status:'unverified_storage'};
+    }
+    // Empty here means only no matching legacy index rows. Neither a timer nor this read can settle or release anything.
+    return {status:'local_candidates',qualification:'not_qualified',basis:'recorded_legacy_lapse',
+      worker,cutoff,more:rows.length>limit,items:rows.slice(0,limit).map(row=>({...row}))};
+  }
   #settlementRecord() {
     return settlementRecord(this.db.prepare('SELECT value FROM bridge_state WHERE key=?').get(settlementKey)?.value);
   }

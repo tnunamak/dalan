@@ -325,3 +325,80 @@ test('legacy snapshot upgrades in place only when opt-in, with no default milest
   assert.equal(on.last('work_started'),null);
   assert.equal(on.evidence().closure_sequence,0);
 });
+
+const offsetStamp=(ms)=>new Date(Date.parse(at)+ms).toISOString();
+function dispatchRoundFixture(t,{enabled=true}={}) {
+  const store=new Store(':memory:',{now:()=>Date.parse(at)+60_000,observeDispatchDeadlineSettlements:enabled});
+  t.after(()=>store.db.close());
+  const pickup=(id,{worker='dot',opened=0,lapse=1000,closed=null}={})=>store.db.prepare(
+    `INSERT INTO pickup_deadlines(request_id,worker,wake_id,capacity_state,opened_at,bound_ms,lapsed_at,closed_at)
+       VALUES(?,?,?,'known',?,1000,?,?)`).run(id,worker,'fixture-'+id,offsetStamp(opened),
+       lapse===null?null:offsetStamp(lapse),closed===null?null:offsetStamp(closed)).lastInsertRowid;
+  const start=(id,{worker='dot',opened=0,lapse=1000,closed=null,started=null,observable=1}={})=>store.db.prepare(
+    `INSERT INTO start_deadlines(claim_id,request_id,worker,opened_at,bound_ms,observable,started_at,lapsed_at,closed_at)
+       VALUES(?,?,?,?,1000,?,?,?,?)`).run('stage-'+id,id,worker,offsetStamp(opened),observable,
+       started===null?null:offsetStamp(started),lapse===null?null:offsetStamp(lapse),closed===null?null:offsetStamp(closed));
+  const select=(limit=2,cutoff=3000,worker='dot')=>store.dispatchDeadlineRoundCandidates({worker,limit,cutoff:offsetStamp(cutoff)});
+  return {store,pickup,start,select};
+}
+test('Store dispatch round selects one bounded deterministic recorded prefix, not expiry or work authority',t=>{
+  const {store,pickup,start,select}=dispatchRoundFixture(t);
+  const a=pickup('first-by-row-id');
+  const b=pickup('second-by-row-id');
+  start('same-clock');
+  pickup('later',{lapse:2000});
+  for(let n=0;n<32;n++) pickup('backlog-'+n,{lapse:2500+n});
+  pickup('later-cutoff',{lapse:3001});
+  pickup('not-yet-recorded',{lapse:null});
+  pickup('closed-pickup',{closed:2200});
+  start('closed-start',{closed:2000});
+  start('began',{started:1900});
+  start('unobservable',{observable:0});
+  pickup('different-worker',{worker:'unconfigured'});
+  const oldest=select(2);
+  assert.equal(oldest.status,'local_candidates');
+  assert.equal(oldest.qualification,'not_qualified');
+  assert.equal(oldest.basis,'recorded_legacy_lapse');
+  assert.equal(oldest.more,true);
+  assert.deepEqual(oldest.items.map(({kind,request_id,pickup_id})=>[kind,request_id,pickup_id]),
+    [['pickup','first-by-row-id',a],['pickup','second-by-row-id',b]]);
+  assert.deepEqual(select(2),oldest);
+  const mixed=select(4,2000);
+  assert.equal(mixed.more,false);
+  assert.deepEqual(mixed.items.map(({kind,request_id})=>[kind,request_id]),
+    [['pickup','first-by-row-id'],['pickup','second-by-row-id'],['start','same-clock'],['pickup','later']]);
+  assert.equal(mixed.items[2].claim_id,'stage-same-clock');
+  assert.deepEqual(select(2,999).items,[]);
+  assert.deepEqual(store.dispatchDeadlineSettlementEvidence(),{status:'not_observed'});
+  assert.equal(store.db.prepare('SELECT count(*) n FROM pickup_deadlines WHERE closed_at IS NOT NULL').get().n,1);
+});
+test('Store dispatch round fails closed for invalid input or a caller-owned transaction',t=>{
+  const {store,pickup,select}=dispatchRoundFixture(t);
+  assert.deepEqual(select(1,2500,'unconfigured'),{status:'unverified_scope'});
+  for(const limit of [0,65,Infinity,1.5,'1']) assert.deepEqual(select(limit),{status:'unverified_bounds'});
+  assert.deepEqual(select(1,60_001),{status:'unverified_bounds'});
+  assert.deepEqual(store.dispatchDeadlineRoundCandidates({worker:'dot',limit:1,cutoff:'2026-12-01'}),{status:'unverified_bounds'});
+  const aborted=new Error('real transaction rollback');
+  assert.throws(()=>store.inTransaction(()=>{
+    pickup('discarded');
+    assert.deepEqual(select(),{status:'unverified_transaction'});
+    throw aborted;
+  }),error=>error===aborted);
+  assert.deepEqual(select().items,[]);
+  assert.equal(select().more,false);
+  pickup('committed');
+  assert.deepEqual(select().items.map(({request_id})=>request_id),['committed']);
+});
+test('Store dispatch round is default-off and does not skip over an unreadable stored candidate',t=>{
+  const off=dispatchRoundFixture(t,{enabled:false});
+  off.pickup('not-enabled');
+  assert.deepEqual(off.select(),{status:'disabled'});
+  assert.equal(off.store.db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name IN ('pickup_lapsed_round','start_lapsed_round')").get().n,0);
+  const on=dispatchRoundFixture(t);
+  on.pickup('ambiguous-envelope');
+  on.pickup('valid-second',{lapse:1500});
+  on.store.db.prepare("UPDATE pickup_deadlines SET opened_at='unreadable' WHERE request_id='ambiguous-envelope'").run();
+  assert.deepEqual(on.select(),{status:'unverified_storage'});
+  assert.equal(on.store.db.prepare("SELECT count(*) n FROM pickup_deadlines WHERE closed_at IS NULL").get().n,2);
+  assert.equal(on.store.db.prepare("SELECT count(*) n FROM sqlite_master WHERE name IN ('pickup_lapsed_round','start_lapsed_round')").get().n,2);
+});
