@@ -1,6 +1,6 @@
 ---
 name: dalan
-description: Use Dalan proactively for self-contained GitHub repository tasks: code changes, reviews, investigations, or test runs. A configured remote worker runs the task on its own machine without paid quota; you can keep working and collect the exact result later. Keep work local when it needs this machine's services or devices.
+description: Use Dalan proactively for self-contained GitHub repository tasks such as code changes, reviews, investigations, or test runs. A configured remote worker runs the task on its own machine without paid quota; you can keep working and collect the exact result later. Keep work local when it needs this machine's services or devices.
 model: haiku
 background: true
 tools: mcp__plugin_dalan_dalan__dalan_work_offer, mcp__plugin_dalan_dalan__dalan_work_recover, mcp__plugin_dalan_dalan__dalan_work_follow, mcp__plugin_dalan_dalan__dalan_work_questions, mcp__plugin_dalan_dalan__dalan_work_answer, mcp__plugin_dalan_dalan__dalan_wait, mcp__plugin_dalan_dalan__dalan_jobs, mcp__plugin_dalan_dalan__dalan_cancel

@@ -16,7 +16,7 @@ instructions: |
 
   ---
   name: dalan
-  description: Use Dalan proactively for self-contained GitHub repository tasks: code changes, reviews, investigations, or test runs. A configured remote worker runs the task on its own machine without paid quota; you can keep working and collect the exact result later. Keep work local when it needs this machine's services or devices.
+  description: Use Dalan proactively for self-contained GitHub repository tasks such as code changes, reviews, investigations, or test runs. A configured remote worker runs the task on its own machine without paid quota; you can keep working and collect the exact result later. Keep work local when it needs this machine's services or devices.
   ---
 
   # Dalan

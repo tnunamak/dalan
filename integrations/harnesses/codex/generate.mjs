@@ -19,7 +19,7 @@ args = ["mcp"]
 tool_timeout_sec = ${toolTimeoutSec}
 enabled_tools = ${JSON.stringify(c.tools)}
 `;
-  const description="Use Dalan proactively for self-contained GitHub repository tasks: code changes, reviews, investigations, or test runs. A configured remote worker runs the task on its own machine without paid quota; you can keep working and collect the exact result later. Keep work local when it needs this machine's services or devices.";
+  const description="Use Dalan proactively for self-contained GitHub repository tasks such as code changes, reviews, investigations, or test runs. A configured remote worker runs the task on its own machine without paid quota; you can keep working and collect the exact result later. Keep work local when it needs this machine's services or devices.";
   return {
     '.codex-plugin/plugin.json':json({name:'dalan',version:'1.0.0',description,skills:'./skills/',mcpServers:'./.mcp.json'}),
     '.mcp.json':json({mcpServers:{dalan:server}}),
