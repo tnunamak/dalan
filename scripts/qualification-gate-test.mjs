@@ -10,7 +10,6 @@ import Ajv from 'ajv/dist/2020.js';
 import addFormats from 'ajv-formats';
 import {CAPABILITY_NAMES,ADAPTER_CAPABILITY_NAMES,ADAPTER_QUALIFICATIONS} from '../src/execution.mjs';
 import {ROUTE_IDS,loadRouteRecords,stateProblems} from '../qualification/route-records.mjs';
-import {cancellationProblems,caseId,expectedCancellation} from '../qualification/cancellation-cases.mjs';
 
 const root=new URL('..',import.meta.url);
 const ajv=new Ajv({allErrors:true});addFormats(ajv);
@@ -74,26 +73,8 @@ const bridgeDb=process.env.DALAN_BRIDGE_DB?new DatabaseSync(process.env.DALAN_BR
 for(const record of routeRecords) {
   assert(validate(record),JSON.stringify(validate.errors));
   assert.deepEqual(stateProblems(record,{db:bridgeDb,records:routeRecords}),[]);
-  // Per-revision cancellation: "observed" must name a case the cancellation test defines (it runs them all).
-  assert.deepEqual(cancellationProblems(record),[],`${record.route.route_id} cancellation map`);
 }
 bridgeDb?.close();
-{
-  const base=routeRecords[0],cancelled=changes=>{const r=structuredClone(base);changes(r.cancellation);return r;};
-  const refused=(changes,pattern)=>{const r=cancelled(changes);assert.match(cancellationProblems(r).join('\n'),pattern);};
-  refused(m=>{m['2025-11-25'].explicit_cancel.case='2025-11-25/no-such-case';},/names case/);
-  refused(m=>{m['2025-11-25'].explicit_cancel={state:'observed',case:caseId('2025-11-25','explicit_cancel'),reason:'x'};},/carries no reason/);
-  refused(m=>{m['2025-06-18'].shared_stream_loss={state:'observed',case:caseId('2025-06-18','shared_stream_loss')};},/does not exist|cannot observe/);
-  refused(m=>{m['2024-11-05'].shared_stream_loss={state:'unqualified'};},/needs a reason/);
-  refused(m=>{delete m['2026-07-28'];},/exactly the advertised revisions/);
-  refused(m=>{m['2023-01-01']=m['2025-11-25'];},/exactly the advertised revisions/);
-  refused(m=>{delete m['2025-03-26'].resumption;},/must name exactly/);
-  assert.match(cancellationProblems((()=>{const r=structuredClone(base);delete r.cancellation;return r;})()).join(),/no cancellation map/);
-  assert.equal(validate(cancelled(m=>{m['2025-11-25'].explicit_cancel={state:'observed'};})),false,'schema refuses an observed entry with no case');
-  assert.equal(validate(cancelled(m=>{m['2025-11-25'].explicit_cancel={state:'unqualified'};})),false,'schema refuses an unqualified entry with no reason');
-  assert.equal(validate(cancelled(m=>{delete m['2025-11-25'];})),false,'schema refuses a map missing an advertised revision');
-  assert.deepEqual(base.cancellation,expectedCancellation());
-}
 const protocol=records.find(r=>r.adapter_id==='protocol-v0');
 const observation={adapter:'protocol-v0',name:'identified_questions',declared:'yes',status:0,script:'scripts/question-lifecycle-http-e2e.mjs'};
 // Exercise the release decision on real receipt rows in a disposable store. A

@@ -1,16 +1,16 @@
-// Wake on result: which Claude Code session asked for a job and whether it can be resumed now. Plain files in the bridge folders;
-// no network, no model. How often a wake may spend the owner's plan is not decided here: the Store's W2 action ledger
-// (src/w2-effects.mjs, v3:347/360) owns every permit and counter. The bridge, the MCP server, the hook and the CLI share this.
+// Wake on result: which Claude Code session asked for a job, whether it can be resumed now, and how often a wake may spend the
+// owner's plan. Plain files in the bridge folders; no network, no model. The bridge, the MCP server, the hook and the CLI share it.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 
 const sessionPattern=/^[A-Za-z0-9._:%-]{8,128}$/;
 export const wakeDir=dataDir=>path.join(dataDir,'wake');
 const sessionsDir=dataDir=>path.join(wakeDir(dataDir),'sessions');
 export const wakeConfigFile=configDir=>path.join(configDir,'wake.json');
+export const defaultCaps=Object.freeze({chain:2,binding:6,owner:12,windowMs:24*3600*1000});
 
 function writePrivate(file,text) {
   fs.mkdirSync(path.dirname(file),{recursive:true,mode:0o700});
@@ -163,10 +163,12 @@ export function inspectClaudeSession({dataDir,sessionId}) {
   return createdAt===null?{state:'unknown'}:{state:'active',createdAt,record:{cwd:record.cwd,config_dir:record.config_dir,transcript_path:found.file}};
 }
 
-// --- the owner's switch ---------------------------------------------------------------------------------------------------
+// --- the owner's switch and caps --------------------------------------------------------------------------------------------
 export function readWakeConfig(configDir) {
   const saved=readJson(wakeConfigFile(configDir))??{};
-  return {harnesses:Object.fromEntries(Object.entries(saved.harnesses??{}).filter(([,v])=>v?.enabled===true).map(([k])=>[k,{enabled:true}]))};
+  const caps={...defaultCaps};
+  for(const key of Object.keys(defaultCaps)) if(Number.isSafeInteger(saved.caps?.[key])&&saved.caps[key]>=0) caps[key]=saved.caps[key];
+  return {harnesses:Object.fromEntries(Object.entries(saved.harnesses??{}).filter(([,v])=>v?.enabled===true).map(([k])=>[k,{enabled:true}])),caps};
 }
 export const wakeEnabled=(configDir,harness)=>readWakeConfig(configDir).harnesses[harness]?.enabled===true;
 export function setWake(configDir,harness,enabled) {
@@ -176,15 +178,90 @@ export function setWake(configDir,harness,enabled) {
   writePrivate(wakeConfigFile(configDir),JSON.stringify({...saved,harnesses},null,2)+'\n');
 }
 
-/** The wake gate the resume destination calls. It only reads the owner's switch and the interim refusal. Permits, caps, the
- *  window and every typed refusal are the Store ledger's (store.w2Effects.reserve), called by the destination. */
-export function createWakeGate({configDir,qualified=continuationPartsLive}) {
+const logFile=dataDir=>path.join(wakeDir(dataDir),'log.jsonl');
+export function readWakeLog(dataDir) {
+  try { return fs.readFileSync(logFile(dataDir),'utf8').split('\n').filter(Boolean).map(l=>JSON.parse(l)); } catch { return []; }
+}
+const appendLog=(dataDir,entry)=>{
+  fs.mkdirSync(wakeDir(dataDir),{recursive:true,mode:0o700});
+  fs.appendFileSync(logFile(dataDir),JSON.stringify(entry)+'\n',{mode:0o600});
+};
+/** The newest wake and how it ended, for `dalan status`. */
+export function lastWake(dataDir) {
+  const log=readWakeLog(dataDir), last=log.filter(e=>e.kind==='wake').at(-1);
+  if(!last) return null;
+  const outcome=log.filter(e=>e.kind==='outcome'&&e.effect===last.effect).at(-1);
+  return {at:new Date(last.at).toISOString(),request_id:last.request_id,session:last.session,outcome:outcome?.state??'sent'};
+}
+export function recordWakeOutcome(dataDir,effect,state,now=Date.now()) { appendLog(dataDir,{kind:'outcome',effect,state,at:now}); }
+
+/** Chain root: follow the job back through the jobs it follows or revises. */
+export function chainRoot(get,row) {
+  let current=row;
+  for(let i=0;i<32;i++) {
+    const prior=current?.follows?.request_id??current?.revises?.request_id;
+    if(!prior) break;
+    try { current=get(prior); } catch { break; }
+    if(!current) break;
+    row=current;
+  }
+  return row.request_id;
+}
+
+// --- one effect per result ------------------------------------------------------------------------------------------------
+const permitFile=(dataDir,requestId)=>path.join(wakeDir(dataDir),'permits',createHash('sha256').update(requestId).digest('hex'));
+/** One permit per job. The resume send and a native MCP Tasks follower each try to take it; the first wins and the other
+ *  does nothing. Taking it again as the same holder is allowed. */
+export function takePermit(dataDir,requestId,holder) {
+  const file=permitFile(dataDir,requestId);
+  fs.mkdirSync(path.dirname(file),{recursive:true,mode:0o700});
+  try { fs.writeFileSync(file,JSON.stringify({holder,at:Date.now()})+'\n',{flag:'wx',mode:0o600}); return {ok:true}; }
+  catch(error) { if(error.code!=='EEXIST') throw error; }
+  const held=readJson(file)?.holder;
+  return held===holder?{ok:true}:{ok:false,holder:held??'unknown'};
+}
+export function permitHolder(dataDir,requestId) { return readJson(permitFile(dataDir,requestId))?.holder??null; }
+
+/** The wake gate the resume destination calls. check() only reads. claim() runs once, right before the send: it counts the wake
+ *  against the caps and takes the permit. A wake that is sent but unconfirmed still counts. */
+export function createWakeGate({dataDir,configDir,get,now=Date.now,qualified=continuationPartsLive}) {
   const harnessOf=row=>String(row.thread_id??'').split(':',1)[0];
+  const sessionOf=row=>String(row.thread_id??'').slice(harnessOf(row).length+1);
+  const effectOf=item=>JSON.stringify([item.request_id,item.id]);
+  function capReason(row) {
+    const {caps}=config(), since=now()-caps.windowMs;
+    const wakes=readWakeLog(dataDir).filter(e=>e.kind==='wake'&&e.at>=since), chain=chainRoot(get,row);
+    const tests=[['chain',wakes.filter(e=>e.chain===chain).length,'per chain'],
+      ['binding',wakes.filter(e=>e.session===sessionOf(row)).length,'per session'],['owner',wakes.length,'per owner']];
+    for(const [key,count,label] of tests) if(count>=caps[key]) return `wake cap reached: ${caps[key]} ${label} in 24 h; the result stays in the inbox`;
+    return null;
+  }
+  const config=()=>readWakeConfig(configDir);
+  const taken=row=>{ const holder=permitHolder(dataDir,row.request_id); return holder&&holder!=='resume'?holder:null; };
   return {
     check(row) {
       if(!qualified()) return {ok:false,reason:continuationUnavailableReason};
       if(!wakeEnabled(configDir,harnessOf(row))) return {ok:false,reason:'wake on result is off for this harness'};
-      return {ok:true};
+      const holder=taken(row);
+      if(holder) return {ok:false,retire:true,reason:`result already taken by ${holder}`};
+      const reason=capReason(row);
+      return reason?{ok:false,reason}:{ok:true};
     },
+    claim(row,item) {
+      if(!qualified()) return {ok:false,reason:continuationUnavailableReason};
+      const effect=effectOf(item);
+      const holder=taken(row);
+      if(holder) return {ok:false,retire:true,reason:`result already taken by ${holder}`};
+      const counted=readWakeLog(dataDir).some(e=>e.kind==='wake'&&e.effect===effect);
+      if(!counted) {
+        const reason=capReason(row);
+        if(reason) return {ok:false,reason};
+      }
+      const permit=takePermit(dataDir,row.request_id,'resume');
+      if(!permit.ok) return {ok:false,retire:true,reason:`result already taken by ${permit.holder}`};
+      if(!counted) appendLog(dataDir,{kind:'wake',effect,request_id:row.request_id,chain:chainRoot(get,row),session:sessionOf(row),at:now()});
+      return {ok:true,effect};
+    },
+    done:(effect,state)=>recordWakeOutcome(dataDir,effect,state,now()),
   };
 }

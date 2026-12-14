@@ -1,6 +1,4 @@
-// W4 gate-two service health. The Store's settlement adapter (src/w4-settlement.mjs) runs createW4ServiceReference
-// on the bridge: each drain round is checked against an independent due-index read, and claims and submits consult
-// admission(). The clock and incident references below remain test-only.
+// W4 gate-two reference only. No default enablement, Store, scheduling, sender or effect execution.
 const isTick=n=>Number.isSafeInteger(n)&&n>=0;
 const integer=(n,lower,upper)=>Number.isSafeInteger(n)&&n>=lower&&n<=upper;
 const identity=n=>typeof n==='string'&&/^[a-z0-9][a-z0-9-]{0,47}$/u.test(n);

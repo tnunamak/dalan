@@ -1,5 +1,4 @@
-// Disabled, isolated SQLite reference for W4 slice 1: the Gate 1 test oracle. The bridge's own Store adapter is
-// src/w4-settlement.mjs; this file is not imported by Store or dispatch.
+// Disabled, isolated SQLite reference for W4 slice 1. Not imported by Store or dispatch.
 // Every identity, clock tick, and effect here is a disposable fixture witness.
 const bounded=(value,lo,hi)=>Number.isSafeInteger(value)&&value>=lo&&value<=hi;
 const name=(value)=>typeof value==='string'&&/^[a-z0-9][a-z0-9-]{0,47}$/u.test(value);
@@ -155,9 +154,8 @@ export function createW4SettlementReference(db,{enabled=false}={}) {
         }
         if(!additions.length) return {status:'existing'};
         if(profile(tenant).paused) return refuses('profile-paused');
-        // Occupancy is reserved entries only (v3 W4.1): open and repair-held isolated rows. A settled row releases its charge.
-        const ownCount=db.prepare("SELECT count(*) AS n FROM w4r_envelope WHERE tenant=? AND state IN ('open','isolated')").get(tenant).n;
-        const relationCount=db.prepare("SELECT count(*) AS n FROM w4r_envelope WHERE tenant=? AND relationship=? AND state IN ('open','isolated')")
+        const ownCount=db.prepare('SELECT count(*) AS n FROM w4r_envelope WHERE tenant=?').get(tenant).n;
+        const relationCount=db.prepare('SELECT count(*) AS n FROM w4r_envelope WHERE tenant=? AND relationship=?')
           .get(tenant,scope.relationship).n;
         if(ownCount+additions.length>p.cap) return refuses('tenant-full');
         if(relationCount+additions.length>relation.cap) return refuses('relationship-full');

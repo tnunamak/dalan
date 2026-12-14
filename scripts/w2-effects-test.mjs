@@ -234,33 +234,3 @@ test('the Store derives the chain root and the readiness time itself', async t =
   assert.equal(store.w2Effects.get(r.effectKey).root_ref,'job-a');
   assert.equal(store.w2Effects.get(r.effectKey).ready_ms,T0-5*MIN);
 });
-
-test('a bridge restart neither repeats a wake nor resets its caps (V2 P6/T14, v3:56)', t => {
-  const dir=mkdtempSync(join(tmpdir(),'w2-effects-restart-')); t.after(()=>rmSync(dir,{recursive:true,force:true}));
-  const file=join(dir,'ledger.sqlite');
-  const open=()=>{
-    const db=new DatabaseSync(file); migrateW2Effects(db);
-    const effects=createW2Effects({db,clock:()=>T0,rootOf:()=>'root-1',readyOf:()=>T0,gates:{check:()=>null}});
-    const tx=fn=>{ db.exec('BEGIN IMMEDIATE'); try { const out=fn(); db.exec('COMMIT'); return out; } catch(e) { db.exec('ROLLBACK'); throw e; } };
-    const reserve=(job,over={})=>tx(()=>effects.reserve({owner:'o',requestId:job,revision:0,eventId:`ev-${job}`,kind:'continue',
-      route:'resume:claude:s1',caller:'receiver',bodyDigest:digest('b'),cost:1,...over}));
-    return {db,effects,reserve};
-  };
-  let b=open();
-  b.effects.bind({owner:'o',kind:'continue',route:'resume:claude:s1',enabled:true,maxUnitCost:10});
-  const first=b.reserve('job-1');
-  assert.equal(first.state,'reserved');
-  assert.equal(b.effects.markSending(first.effectKey),true);
-  assert.equal(b.reserve('job-2').state,'reserved');
-  b.db.close();
-  b=open(); t.after(()=>b.db.close());
-  const again=b.reserve('job-1');
-  assert.equal(again.replayed,true,'the same wake after a restart is the same effect, not a second start');
-  assert.equal(again.effectKey,first.effectKey);
-  assert.equal(b.effects.get(first.effectKey).state,'sending','a restart does not roll the effect back to reserved');
-  assert.notEqual(b.reserve('job-1',{caller:'native'}).state,'reserved','the other caller cannot start it after a restart either');
-  const third=b.reserve('job-3');
-  assert.equal(third.state,'suppressed','the per-chain cap of 2 survives the restart');
-  assert.match(third.reason,/budget_exhausted:chain/);
-  assert.equal(b.db.prepare("SELECT count(*) n FROM w2_effects WHERE state IN ('reserved','sending')").get().n,2);
-});

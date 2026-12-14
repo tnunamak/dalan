@@ -17,9 +17,7 @@ export function inboxItem(state) {
   const item=ownerItem(state,v), held=v.held_wake;
   // Additive JSON: independent observations; null means the owner-state source did not supply that fact.
   const evidence=state.status==='finished'?{
-    // A notice that could not be confirmed is unknown, not false: it keeps its reason and the way to recover it.
-    notice_delivered:v.delivered_t3!==true&&v.delivery_unknown?null:typeof v.delivered_t3==='boolean'?v.delivered_t3:null,
-    ...(v.delivered_t3!==true&&v.delivery_unknown?{notice_delivery:v.delivery_unknown}:{}),
+    notice_delivered:typeof v.delivered_t3==='boolean'?v.delivered_t3:null,
     result_consumed:typeof v.consumed==='boolean'?v.consumed:null,
   }:{};
   if(!held) return item?{...item,...evidence}:item;
@@ -114,14 +112,11 @@ export async function readInboxPages(receipts,readPage,{budgetMs=3000,concurrenc
 export function formatInbox(inbox) {
   const hidden=inbox.hidden_older?`${inbox.hidden_older} older item${inbox.hidden_older===1?'':'s'} hidden (--since all to show)`:'';
   const partial=inbox.partial_read?`Inbox partially read: could not check ${inbox.partial_read.unresolved_receipts} receipt(s) on ${inbox.partial_read.failed_pages.length} page(s). Try again for the full inbox.`:'';
-  const gaps=(inbox.inbox_gaps??[]).map(g=>terminalSafeLine(`gap  ${g.requestId??'-'}  ${g.reason}  (an item the bridge could not show; it is not lost)`));
-  if(!inbox.total) return [partial||(gaps.length?'':'inbox empty'),...gaps,hidden].filter(Boolean).join('\n');
+  if(!inbox.total) return [partial||'inbox empty',hidden].filter(Boolean).join('\n');
   const lines=partial?[partial]:[];
-  lines.push(...gaps);
   for(const g of inboxGroups) for(const i of inbox.items.filter(x=>x.group===g)) {
     const held=i.wake_held?` [wake held: ${i.wake_held.reason}${i.wake_held.detail?`, ${i.wake_held.detail}`:''}; it sends when the parent runs again]`:'';
-    const delivered=i.group==='finished_unread'&&i.notice_delivered===true?' [notice delivered; result read not observed]':
-      i.group==='finished_unread'&&i.notice_delivery?` [notice delivery unknown: ${i.notice_delivery.uncertain_reason??'no reason recorded'}; the result is recoverable here]`:'';
+    const delivered=i.group==='finished_unread'&&i.notice_delivered===true?' [notice delivered; result read not observed]':'';
     const why=(i.group==='cancelled_unread'?` (${i.reason??'cancelled'})`:i.group==='question'?` ${i.text}`:'')+delivered+held;
     lines.push(terminalSafeLine(`${g}  ${i.request_id}  ${i.worker}  ${i.status}  ${i.updated_at??''}  ${i.title}${why}  -> ${i.next.join(' | ')}`));
   }

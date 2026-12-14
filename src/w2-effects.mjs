@@ -10,8 +10,6 @@ export const W2_LIMITS=Object.freeze({
   continue:Object.freeze({chain:2,binding24h:4,owner24h:8,windowMs:15*60*1000}),
   attention:Object.freeze({chain24h:2,binding24h:6,owner24h:12}),
 });
-/** The bridge has one owner (v3 one-owner bridge); every ledger row names it. */
-export const W2_OWNER='owner';
 export const DAY_MS=24*60*60*1000;
 /** v3-silent default (named): how long an attention effect stays valid after it is raised. */
 export const ATTENTION_WINDOW_MS=DAY_MS;
@@ -61,7 +59,7 @@ const effectKeyOf=(owner,requestId,revision,eventId,kind,generation)=>
   'eff_'+sha(JSON.stringify([owner,requestId,revision,eventId,kind,generation])).slice(0,32);
 
 /** The reservation gates, wired to the owner policy and the paired installation (both transaction-only, both return {ok}|{ok:false,reason}).
- *  Continuation needs quiet hours/presence and a verified installation. Attention is an alert, not a start: only the
+ *  Continuation needs quiet hours/presence and a verified, qualified installation. Attention is an alert, not a start: only the
  *  quiet-hours part of the policy applies and no installation is needed. */
 export const w2Gates=Object.freeze({
   check(db,{binding,installationId=null,incarnation=null,credential=null,now}) {
@@ -75,7 +73,7 @@ export const w2Gates=Object.freeze({
     const installation=verifyInstallation(db,{installationId,incarnation,credential,now});
     if(!installation.ok) return {state:'held',reason:`inbox_only:${installation.reason}`};
     if(installation.owner!==binding.owner_ref) return {state:'held',reason:'inbox_only:installation_owner_mismatch'};
-    // Same-UID is visibly unqualified but still allowed to continue (v3:374 ruling); the continuation owner checks qualification at accept.
+    if(!installation.qualified) return {state:'held',reason:'inbox_only:installation_unqualified'};
     return null;
   },
 });

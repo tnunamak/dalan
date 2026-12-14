@@ -9,7 +9,7 @@ import { writeOwnerCloudEventsPage, ownerCloudEventsMediaType } from './owner-fe
 import { ACCOUNT as builtinAccount } from './as.mjs';
 import { createWorkerInstructionRelease, releaseMetadataKey, builtinReleaseTargets, compatibleReleaseReply } from './worker-release-instructions.mjs';
 import { createA2aOwnerWorker, loadA2aOwnerConfig } from './a2a-owner-worker.mjs';
-import { createA2aRequester, assertA2aRequesterConfig } from './a2a-requester.mjs';
+import { createA2aRequester } from './a2a-requester.mjs';
 import { adminRequest } from './admin-http-client.mjs';
 import { describePullOffer, maxBatchPull, ownerBoundPullWorker } from './pull-pacing.mjs';
 import { updateWindowOpen, refuseDuringUpdate } from './service-update-gate.mjs';
@@ -28,7 +28,6 @@ import { issuerGeneration } from './restore-witness.mjs';
 import http from 'node:http';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createWakeGate, inspectClaudeSession } from './wake.mjs';
-import { W2_OWNER } from './w2-effects.mjs';
 import { createBuiltinHttpServer } from './builtin-http.mjs';
 import { createProtocolOwnerWaiters } from './protocol-owner-waiters.mjs';
 import {createProtocolServices} from './protocol-services.mjs';
@@ -59,7 +58,7 @@ import {assertW2PrivateSubmission} from './w2-submit-consent.mjs';
 import {serveW2InboxProjection,serveW2ReportProjection} from './w2-owner-inbox.mjs';
 import { loadMainThreadIds, t3ReadToolsOff } from './limits.mjs';
 import { backfillOrdinaryRetention } from './ordinary-retention.mjs';
-import { assertRequesterAllowance, describeRequesterAllowance, isTextJob, loadRequesterAllowance, recordRequesterJob } from './requester-allowance.mjs';
+import { assertRequesterAllowance, isTextJob, loadRequesterAllowance, recordRequesterJob } from './requester-allowance.mjs';
 import { parseDelivery } from './delivery.mjs';
 import { createDestinations, maxT3ThreadIdLength, routeQualifications } from './destinations/index.mjs';
 import { AckLedger } from './ack-ledger.mjs';
@@ -97,7 +96,7 @@ import { normalizeMeta } from './objectives.mjs';
 import { createRequestLog } from './request-log.mjs';
 import { createLoopbackProbe } from './loopback-probe.mjs';
 import { logShutdownSignals } from './shutdown-signal.mjs';
-import { canonicalScopes, offeredScopes, legacyScopeNames, wireScope } from './scopes.mjs';
+import { ADVERTISED_SCOPES, canonicalScopes, legacyScopeNames, wireScope } from './scopes.mjs';
 import { acquireAsOwner, loadAsConfig, loadKeys } from './as-files.mjs';
 import { observeHomeStorage, homeStorageRefusal } from './home-storage.mjs';
 import { createSignal } from './signal.mjs';
@@ -180,8 +179,6 @@ const batchClaimProfile=catalogProfile==='batch-claim-v1';
 const t3ToolsSetting=readEnv('DALAN_ENABLE_T3_TOOLS')??'0';
 if(!['0','1'].includes(t3ToolsSetting))throw new Error('DALAN_ENABLE_T3_TOOLS must be 0 or 1');
 const t3ToolsEnabled=t3ToolsSetting==='1';
-// Scope offers follow the same setting: one read of the env, handed to the AS and the metadata config.
-for(const config of [oauth,oauthMetadata]) if(config) config.t3Tools=t3ToolsEnabled;
 if(!['stable','questions-v1','protocol-v0','legacy-v46','batch-claim-v1'].includes(catalogProfile)) throw new Error('DALAN_CATALOG_PROFILE must be stable, questions-v1, protocol-v0, legacy-v46 or batch-claim-v1');
 if(protocolServiceAdapters&&catalogProfile!=='protocol-v0')throw new Error('protocol dependencies require protocol-v0 profile');
 const port=Number(readEnv('DALAN_PORT')||8787);
@@ -544,7 +541,7 @@ if(builtinMode) {
   const { createAs } = await import('./as.mjs');
   const testHttp=process.env.NODE_ENV!=='production'&&readEnv('DALAN_TEST_OAUTH')==='1';
   const mcpUrl=oauth.OAUTH_AUDIENCE;
-  as=createAs({owner:asOwner,dir:configDir,resource:mcpUrl,allowHttp:testHttp,loopback,workerNames:()=>[...workers.workers.keys()],log,t3Tools:t3ToolsEnabled,
+  as=createAs({owner:asOwner,dir:configDir,resource:mcpUrl,allowHttp:testHttp,loopback,workerNames:()=>[...workers.workers.keys()],log,
     onConnectionRevoked:(connectionId,reason)=>store.retireConnectionSubscriptions(connectionId,`connection ${reason}`)});
   oauth.OAUTH_ISSUER=as.issuer; oauth.OAUTH_AUDIENCE=as.resource;
   store.connectionIsLive=connectionId=>as.store.connectionIsLive(connectionId);
@@ -740,11 +737,6 @@ function cancelOwner(req,requestId) {
       {code:'owner_unattributable'});
     throw e;
   }
-}
-function ownerStateRow(requestId) {
-  const row=store.db.prepare('SELECT status,target_worker FROM assignments WHERE request_id=?').get(requestId)??(store.pullQueue.row(requestId)?store.get(requestId):null);
-  const blockers=store.db.prepare('SELECT note FROM progress WHERE request_id=? ORDER BY id').all(requestId).map(p=>p.note).filter(note=>/^\s*(?:BLOCKED:|QUESTION:)/im.test(note));
-  return {request_id:requestId,status:row.status,worker_break:!!activeBreakWait({...row,request_id:requestId}),blocker_count:blockers.length,last_blocker:blockers.at(-1)??null,inbox:store.ownerInbox(requestId)};
 }
 function adminOperator(req) { authorize(req.headers['x-operator-key'],operatorKey,'operator key'); }
 const questionPurpose=value=>{
@@ -1169,13 +1161,13 @@ store.onSessionLost=(requestId,receiptId)=>{
   } catch(error) { log({kind:'session_lost_followup_failed',request_id:requestId,reason:error.message}); }
 };
 // Wake on result: a finished job resumes the Claude Code session that asked for it, once its process has exited. The runner is
-// `dalan resume-run`; the owner's switch lives in wake.json and is read on every check; caps and permits live in the Store's W2 ledger.
+// `dalan resume-run`; the owner's switch and caps live in wake.json and are read on every check, so no restart is needed.
 const resumeRunner=fileURLToPath(new URL('../bin/dalan.mjs',import.meta.url));
 const destinations=createDestinations({store,ackLedger,notify:notifyAttachedWaiter,log,crashAt,exit:code=>process.exit(code),
   resumeBridgeHome:dataDir,
   resumeCommands:{claude:[process.execPath,resumeRunner,'resume-run','claude','{session_id}','{effect_id}','{prompt}']},
   inspectResumeSession:async({harness,sessionId,bridgeHome})=>harness==='claude'?{harness,sessionId,bridgeHome,...inspectClaudeSession({dataDir,sessionId})}:null,
-  wakeGate:createWakeGate({configDir})});
+  wakeGate:createWakeGate({dataDir,configDir,get:id=>store.get(id)})});
 // Each worker notification has one durable delivery owner. Extra HTTP waits
 // observe the same terminal row without competing to settle that delivery.
 const terminalWaiters=new Map();
@@ -1445,10 +1437,6 @@ async function handOffOnPoll(principal,connectionId,freeSlots,signal) {
     return offer?.grant?{replay:{...offer.grant,replay:true}}:offer;
   }
   const offer=async()=>{
-    // W1: while a failure exchange waits for ready_at, the pull gets no grant. Inside the window the grant is the exchange's.
-    const exchange=store.w1Exchanges.openFor(worker,subject,connectionId);
-    if(exchange&&Date.now()<Date.parse(exchange.ready_at)) return null;
-    if(exchange&&!store.w1Exchanges.mayGrant(exchange)) store.w1Exchanges.dispose(exchange.finish_key,'expired');
     const pending=store.db.prepare(`SELECT c.* FROM claims c JOIN assignments a USING(request_id)
       JOIN pending_handoff_starts p ON p.request_id=c.request_id AND p.claim_id=c.claim_id AND p.epoch=c.epoch
       WHERE c.worker=? AND c.subject=? AND c.connection_id IS ? AND c.state='active'
@@ -1456,15 +1444,14 @@ async function handOffOnPoll(principal,connectionId,freeSlots,signal) {
       ORDER BY +c.claimed_at,c.rowid`).all(worker,subject,connectionId).find(c=>!store.leaseExpired(c));
     if(pending) return {replay:handoffReplay(pending,store)};
     const pickup=batchRoom(principal,freeSlots);
-    if(pickup.next<=0||phaseTrace.handoffBackingOff(worker)) { if(exchange) store.w1Exchanges.dispose(exchange.finish_key,'held'); return null; }
+    if(pickup.next<=0||phaseTrace.handoffBackingOff(worker)) return null;
     const next=pickup.ready.find(row=>!store.handoffLapsed(row.request_id,worker));
-    if(!next) { if(exchange) store.w1Exchanges.dispose(exchange.finish_key,'no_matching_work'); return null; }
+    if(!next) return null;
     try {
       const runCap=store.pollHandoffRunCap(worker,subject);
       const grant=await tool('claim',{request_id:next.request_id,claimant:worker,
         acquisition_id:`${HANDOFF_ACQUISITION_PREFIX}poll-${randomUUID()}`,lease_ms:store.handoffWorkingLeaseMs(worker)},
         principal,undefined,signal,null,null,Math.min(HANDOFF_START_MS,setting.idleLeaseMs??Infinity),runCap);
-      if(exchange&&store.w1Exchanges.mayGrant(exchange)) store.w1Exchanges.dispose(exchange.finish_key,grant?.claim_id?'granted':'no_matching_work',grant?.claim_id?grant.request_id:null);
       return grant?.claim_id?{grant:{request_id:grant.request_id,claim_id:grant.claim_id,lease_expires_at:grant.lease_expires_at,...runCapFields(grant)}}:null;
     } catch(error) {
       log({kind:'poll_handoff_error',worker,reason:redactNote(String(error?.message??error))});
@@ -1544,32 +1531,7 @@ async function runHandoff({principal,requestId,claimId,waitMs,maxJobs=1,maxNewJo
     }
   } catch(error) { log({kind:'finish_handoff_error',request_id:requestId,reason:redactNote(String(error?.message??error))}); return jobs.length?{jobs}:{}; }
 }
-// W1 finish exchange (v3 W1.1). The ledger records one exchange per accepted finish; grants still run through claim().
-// W1 v3-silent: "safely resolved job-local failure" is a finish with outcome 'failed'; its exchange opens 30 s later.
-function openFinishExchange({principal,requestId,claimId,outcome,signal}) {
-  try {
-    const held=store.db.prepare('SELECT epoch,connection_id FROM claims WHERE request_id=? AND claim_id=?').get(requestId,claimId);
-    if(!held) return null;
-    const connectionId=principal.builtin?(principal.connection_id??''):null;
-    const row=store.w1Exchanges.open({requestId,claimId,epoch:held.epoch,worker:principal.worker,subject:principal.subject,connectionId,
-      jobLocalFailure:outcome==='failed'});
-    if(row.disposition===null&&(signal?.aborted||(connectionId&&!store.connectionIsLive?.(connectionId))))
-      store.w1Exchanges.dispose(row.finish_key,'departed');
-    return store.w1Exchanges.get(row.finish_key);
-  } catch(error) { log({kind:'w1_exchange_error',request_id:requestId,reason:redactNote(String(error?.message??error))}); return null; }
-}
-const exchangeField=row=>row?{finish_exchange:store.w1Exchanges.view(store.w1Exchanges.get(row.finish_key))}:{};
-// No grant at this point is a typed zero, not another tenant's job or a second exchange. A failure retry before ready_at stays open.
-function disposeFinishExchange(row,{job,empty,principal,signal}) {
-  const key=row.finish_key,x=store.w1Exchanges;
-  if(job) return x.dispose(key,'granted',job.request_id);
-  if(signal?.aborted) return x.dispose(key,'departed');
-  if(store.paused()||quiescing()) return x.dispose(key,'stopped');
-  if(empty) return x.dispose(key,'no_matching_work');
-  const free=store.laneState(principal.subject,principal.worker,redeliveryLimits.laneCapacity,claimCapacity).free_lanes;
-  return x.dispose(key,free<=0||(batchClaimProfile&&phaseTrace.handoffBackingOff(principal.worker))?'held':'no_matching_work');
-}
-async function finishReply(reply,{principal,requestId,claimId,outcome,signal}) {
+async function finishReply(reply,{principal,requestId,claimId,signal}) {
   const pausedReply = () => {
     if (!store.paused() && !quiescing()) return null;
     const {next_queued,next_action,...rest}=reply;
@@ -1582,15 +1544,10 @@ async function finishReply(reply,{principal,requestId,claimId,outcome,signal}) {
     // A batch worker can opt into multiple successors with its normal working lease.
     // Short idle-lease handoffs still award only one fresh job.
     const workingBatch=batchClaimProfile&&setting.maxJobs>1&&setting.lease==='working';
-    // W1: one exchange per accepted finish. A replayed finish reads the original row and grants nothing more.
-    const exchange=openFinishExchange({principal,requestId,claimId,outcome,signal});
-    const exchangeOpen=!!exchange&&store.w1Exchanges.mayGrant(exchange);
-    const recoverOnly=reply.duplicate===true||!!exchange&&!exchangeOpen||(batchClaimProfile&&setting.maxJobs>1&&!workingBatch);
+    const recoverOnly=reply.duplicate===true||(batchClaimProfile&&setting.maxJobs>1&&!workingBatch);
     // Poll refill can add the next job after a start. Preserve replay of earlier larger cohorts.
     const maxNewJobs=setting.onPoll?1:setting.maxJobs;
     const {jobs,replays,empty,waited_ms}=await handOffNextJob({principal,requestId,claimId,waitMs:setting.waitMs,maxJobs:setting.maxJobs,maxNewJobs,idleLeaseMs:setting.idleLeaseMs,onlyWhenEmpty:setting.onlyWhenEmpty,recoverOnly,signal}),job=jobs?.[0];
-    if(exchangeOpen) disposeFinishExchange(exchange,{job:job??replays?.[0],empty,principal,signal});
-    reply={...reply,...exchangeField(exchange)};
     log({kind:'finish_handoff',request_id:requestId,next_request_id:job?.request_id??null,jobs:jobs?.length??0,result:job?'claimed':empty?'empty':'none',waited_ms:waited_ms??0});
     const {next_queued,next_action,...rest}=reply;
     const recovered=replays?.length?{handoff_replays:replays}:{};
@@ -2271,7 +2228,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
           cleanupFinishedWorkspace(requestId);
         }
         return finishReply({...receipt,...repaired.marks,...(busyIntake&&!receipt.duplicate&&!receipt.late
-          ?{verification_state:'not_run',verification_reason:'host_busy'}:{})},{principal,requestId,claimId,outcome:a.outcome,signal});
+          ?{verification_state:'not_run',verification_reason:'host_busy'}:{})},{principal,requestId,claimId,signal});
       }
     case 'list_files': await workspace.makeRoom(id(a.request_id));workspaceFence();return workspace.list(id(a.request_id),id(a.claim_id,'claim_id'),subject,a.path,a.limit??200,worker,a.cursor);
     case 'read_file': await workspace.makeRoom(id(a.request_id));workspaceFence();return workspace.read(id(a.request_id),id(a.claim_id,'claim_id'),subject,a.path,a.start_line??1,a.max_lines??200,worker);
@@ -2431,7 +2388,9 @@ const requesterConnection=readEnv('DALAN_A2A_REQUESTER_CONNECTION');
 const requesterTarget=readEnv('DALAN_A2A_REQUESTER_TARGET');
 let a2aRequester=null;
 if(requesterWorker||requesterConnection||requesterTarget){
-  assertA2aRequesterConfig({builtin:!!as,worker:requesterWorker,connection:requesterConnection,target:requesterTarget,workers});
+  if(!as||!requesterWorker||!requesterConnection||!requesterTarget||requesterWorker===requesterTarget||
+    !workers.workers.has(requesterWorker)||!workers.workers.has(requesterTarget))
+    throw Error('A2A requester requires built-in auth, one pinned requester connection and a separate configured worker');
   a2aRequester=createA2aRequester({db:store.db,endpoint:new URL('/a2a',as.publicUrl).href,worker:requesterTarget,
     authorize:p=>p?.builtin===true&&p.connection?.worker===requesterWorker&&p.connection_id===requesterConnection&&
       p.scopes.has('dalan.read')&&p.scopes.has('dalan.work')&&as.store.connectionIsLive(p.connection_id),
@@ -2476,7 +2435,7 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
     if(signal&&signal.handle(req,res)) return;
     if(as&&req.url!==publicPath&&await trackRestartEffect(()=>as.handle(req,res))) return;
     if(req.url!==publicPath) { log({kind:'mcp_inbound',status:404,route:'other',http_method:req.method,path_shape:pathShape(req.url),auth_header_present:(req.headers.authorization??'').startsWith('Bearer '),ua:uaToken(req)}); res.writeHead(404); res.end(); return; }
-    let principal={local:true,subject:'local-principal',scopes:new Set(offeredScopes(t3ToolsEnabled))};
+    let principal={local:true,subject:'local-principal',scopes:new Set(ADVERTISED_SCOPES)};
     if(oauth) { try { principal=as?await as.verifyBearer(req.headers.authorization,outcome.state):await verifyBearer(req.headers.authorization,oauth,outcome.state); } catch { res.writeHead(401,{'WWW-Authenticate':challenge(oauth)});res.end();return; } }
     try { principal.worker=resolveWorker(workers,principal); } catch(error) {
       outcome.state.auth_reason=error.code??'unknown_connection';
@@ -2696,7 +2655,7 @@ const adminServer=http.createServer(async(req,res)=>{
         if(catalogProfile!=='protocol-v0')throw new Error('protocol jobs require DALAN_CATALOG_PROFILE=protocol-v0');
         validateProtocol(body.assignment.protocol);
       }
-      const subagentOptions={id:body.subagent_id,credential:req.headers['x-subagent-owner-capability'],offerFingerprint,overlap:body.overlap};
+      const subagentOptions={id:body.subagent_id,credential:req.headers['x-subagent-owner-capability'],offerFingerprint};
       if(body.subagent_id!==undefined&&Object.hasOwn(body.assignment,'protocol')) throw ownerAccessError('subagent_unavailable');
       const subagentGrant=store.checkSubagentSubmission(body.assignment.request_id,owner,subagentOptions,
         [follows?.prior_id,revises?.prior_id,supersedes?.target_id]);
@@ -2886,11 +2845,6 @@ const adminServer=http.createServer(async(req,res)=>{
       const {environmentId,generation}=(dryRun&&order&&order.verdict!=='admissible')?{}:await destination.validate(delivery);
       // An awaited repository/destination lookup may outlive a host policy edit.
       assertRepoAllowed(storedTarget??target??'dot',existingRequest?.assignment??payload);
-      // Who the requester allowance applies to (v3 W6.2): a continuing offer for a text job from a caller without the owner key.
-      const heldToRequesterAllowance=()=>continuingSelection&&!Object.hasOwn(payload,'protocol')&&isTextJob(payload)&&supersedes===null&&revises===null&&follows===null&&
-        (()=>{try{adminOperator(req);return false;}catch{return true;}})();
-      // A preview never says "admissible" for a submit the real call would refuse; it checks the allowance and records nothing.
-      if(dryRun&&payload&&!store.hasAssignment(payload.request_id)&&heldToRequesterAllowance()) assertRequesterAllowance(store.db,loadRequesterAllowance(),store.nowMs());
       if(dryRun) store.checkRetry(submitted,delivery,environmentId,owner,body.review===true,body.background===true?'background':'normal',meta,submitted,target,explicitExecution,requiredCapabilities,commandKey,supersedes,destinationRevision,revises,follows,body.caller_waiting,w2Horizon);
       if(dryRun&&payload&&order&&!['reject','clarify'].includes(order.verdict)&&!order.blocking&&
           !(order.verdict==='defer'&&body.refuse_defer===true&&body.queue_anyway!==true)&&
@@ -2944,7 +2898,8 @@ const adminServer=http.createServer(async(req,res)=>{
       // The requester surface is the continuing offer (dalan_work_offer over MCP), which never holds the owner key; the owner's own CLI
       // and scripts submit without continuing_worker_selection. Corrections and follow-ups continue a job already started.
       // Check and record happen in this synchronous step.
-      const heldToAllowance=!committedAtSubmit&&heldToRequesterAllowance();
+      const heldToAllowance=!committedAtSubmit&&continuingSelection&&!Object.hasOwn(payload,'protocol')&&isTextJob(payload)&&supersedes===null&&revises===null&&follows===null&&
+        (()=>{try{adminOperator(req);return false;}catch{return true;}})();
       if(heldToAllowance){assertRequesterAllowance(store.db,loadRequesterAllowance(),store.nowMs());recordRequesterJob(store.db,payload.request_id,store.nowMs());}
       mutationMayHaveCommitted=true;
       let result;
@@ -3052,8 +3007,6 @@ const adminServer=http.createServer(async(req,res)=>{
       if(!operatorPeek)Object.assign(got,store.continuingAttribution(requestId));
       const offer=operatorPeek?store.offerView(requestId):store.ownerOfferView(requestId);
       if(offer)got.offer=offer;
-      const finishExchange=store.w1Exchanges.viewFor(requestId);
-      if(finishExchange)got.finish_exchange=finishExchange;
       const manifests=store.scopedInputManifests(requestId);
       if(manifests.length) got.scoped_input_manifests=manifests;
       if(req.method==='GET'&&url.searchParams.get('admission')==='1'&&got.status==='queued') {
@@ -3110,19 +3063,6 @@ const adminServer=http.createServer(async(req,res)=>{
       if(heldView(store.db,requestId)) return await waitHeld(req,res,requestId,seconds*1000,url.searchParams.get('peek')!=='1');
       return await attachWaiter(req,res,requestId,seconds*1000,url.searchParams.get('peek')!=='1');
     }
-    // The owner's inbox stream: the bridge keeps one position; a read returns the next page and the states of its jobs.
-    // Reading acknowledges nothing and consumes nothing. The operator key is the one-owner bridge's owner proof.
-    if(url.pathname==='/owner-inbox'&&req.method==='GET') {
-      adminOperator(req); res.setHeader('Cache-Control','no-store');
-      const limit=url.searchParams.get('limit');
-      const page=store.readOwnerInboxPage(limit===null?{}:{limit:Number(limit)});
-      const ids=[...new Set(page.events.map(e=>e.requestId))];
-      return json(res,200,{page,states:ids.map(ownerStateRow)});
-    }
-    if(url.pathname==='/owner-inbox/ack'&&req.method==='POST') {
-      adminOperator(req);
-      return json(res,200,store.acknowledgeOwnerInboxPage(body.receipt));
-    }
     // `dalan inbox --mark-read`: record the owner read (the same marker as /get) for each owned request, returning no results.
     if(url.pathname==='/owner-mark-read'&&req.method==='POST') {
       if(!Array.isArray(body.items)||body.items.length>500) throw new Error('items must be an array of at most 500');
@@ -3145,7 +3085,9 @@ const adminServer=http.createServer(async(req,res)=>{
       const states=body.items.map(item=>{
         const requestId=id(item?.id);
         try { store.owner(requestId,item.capability); } catch { return {request_id:requestId,error:'not_owned'}; }
-        return ownerStateRow(requestId);
+        const row=store.db.prepare('SELECT status,target_worker FROM assignments WHERE request_id=?').get(requestId)??(store.pullQueue.row(requestId)?store.get(requestId):null);
+        const blockers=store.db.prepare('SELECT note FROM progress WHERE request_id=? ORDER BY id').all(requestId).map(p=>p.note).filter(note=>/^\s*(?:BLOCKED:|QUESTION:)/im.test(note));
+        return {request_id:requestId,status:row.status,worker_break:!!activeBreakWait({...row,request_id:requestId}),blocker_count:blockers.length,last_blocker:blockers.at(-1)??null,inbox:store.ownerInbox(requestId)};
       });
       // Only evidence holds refill: a pause or an owner-confirmed break. throttled stays false for older readers.
       const paused=store.paused(), dotBreak=!!store.holdingBreak();
@@ -3195,7 +3137,7 @@ const adminServer=http.createServer(async(req,res)=>{
         if(action==='revoke') { toolRegistry.revoke(body.name,body.worker); return json(res,200,{name:body.name,worker:body.worker,granted:false}); }
       } catch(error) { if(error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
     }
-    if(url.pathname==='/status') return json(res,200,{unconsumed_results:store.unreceiptedResults(),...ownerWorkerDestinations(),routes:routeQualifications(),worker_pull_offers:ownerOfferStatus(),owner_alert_channel:ownerNotices.status().channel,owner_attention:ownerNotices.status(),owner_features:{continuing_subagents:1,active_correction:1},requester_allowance:describeRequesterAllowance(),effects:store.w2Effects.status(W2_OWNER,store.nowMs()),worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : workers.workers.size === 1 ? [...workers.workers.keys()][0] : null,...store.status({limits:redeliveryLimits,capacity:claimCapacity}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,supported_assignment_versions:[...SUPPORTED_ASSIGNMENT_VERSIONS],owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null});
+    if(url.pathname==='/status') return json(res,200,{unconsumed_results:store.unreceiptedResults(),...ownerWorkerDestinations(),routes:routeQualifications(),worker_pull_offers:ownerOfferStatus(),owner_alert_channel:ownerNotices.status().channel,owner_attention:ownerNotices.status(),owner_features:{continuing_subagents:1,active_correction:1},worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : workers.workers.size === 1 ? [...workers.workers.keys()][0] : null,...store.status({limits:redeliveryLimits,capacity:claimCapacity}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,supported_assignment_versions:[...SUPPORTED_ASSIGNMENT_VERSIONS],owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null});
     if(metricsRead) {
       if(process.env.DALAN_METRICS_DISABLED==='1')return json(res,503,{error:'metrics_disabled',
         reason:'The owner turned metrics off on this bridge because computing them stops it from serving workers. Unset DALAN_METRICS_DISABLED to turn them on again.'});
@@ -3491,7 +3433,6 @@ const adminServer=http.createServer(async(req,res)=>{
     if(e.code===CONSUMER_REQUIRED||e.code==='invalid_consumer')return json(res,400,{code:e.code,error:e.message,fix:e.fix??[],request_certainty:'declined'});
     if(e.code==='unknown_request')return json(res,404,{code:'unknown_request',error:e.message,request_certainty:'not_sent'});
     if(e.code==='owner_unattributable')return json(res,400,{code:'owner_unattributable',error:e.message,request_certainty:'not_sent'});
-    if(e.code==='subagent_offer_unresolved')return json(res,409,{code:e.code,error:e.message,unresolved_request_id:e.unresolved_request_id,remedies:e.remedies,request_certainty:'declined'});
     if(e.owner_access_unavailable===true) return json(res,400,publicOwnerDenial());
     if(e.code==='stale_question')return json(res,400,{code:'stale_question',error:e.message});
     // A pin the worker mirror cannot materialize is the requester's input to fix: a typed refusal, not a bridge outage.
@@ -3514,7 +3455,7 @@ const adminServer=http.createServer(async(req,res)=>{
     if(infrastructure&&!rejected) log({kind:'admin_infrastructure_error',route:String(req.url).split('?')[0],code:e.code??null,reason:e.message.slice(0,300)});
     const shown=publicErrorText(e,'admin request');
     const advice=e.owner_access_unavailable===true?[adviceFor('owner_access_unavailable')]:adviceFromVerdict({verdict,reasons});
-    json(res,infrastructure?503:400,{...(advice.length?{requester_advice:advice}:{}),...(Number.isFinite(e.retry_after_seconds)&&reasons?{retry_after_seconds:e.retry_after_seconds}:{}),...(e.continuing_selection_code?{code:e.continuing_selection_code,selected_worker:null,...(e.continuing_selection_detail?{detail:e.continuing_selection_detail}:{})}:{}),
+    json(res,infrastructure?503:400,{...(advice.length?{requester_advice:advice}:{}),...(e.continuing_selection_code?{code:e.continuing_selection_code,selected_worker:null,...(e.continuing_selection_detail?{detail:e.continuing_selection_detail}:{})}:{}),
       ...(rejected?{request_certainty:infrastructure||mutationMayHaveCommitted?'unconfirmed':'declined'}:{}),error:infrastructure?'admin service unavailable':shown,...(e.destination?{destination:e.destination}:{}),...(e.stale?{stale:e.stale}:{}),...(infrastructure?{code:e.code??null,reason:shown.slice(0,300)}:{}),...(!infrastructure&&e.suggested_scope_paths?{suggested_scope_paths:e.suggested_scope_paths}:{}),...(reasons?{verdict,reasons,...(e.bytes?{bytes:e.bytes}:{})}:{})});
   } finally { if(tracked)admittedInFlight--; }
 });
@@ -3652,17 +3593,8 @@ async function drain() {
     }
   } finally { delivering=false; }
 }
-// W4: one deadline-drain round per maintenance tick (the Store spaces rounds by its interval). It ends jobs whose
-// original settlement deadline passed and answers an attached owner waiter, as the expiry sweep does.
-function settleDeadlines() {
-  const round=store.settlement.drain();
-  if(round.status==='unverified') log({kind:'settlement_drain_error',reason:round.reason});
-  if(round.ended.length) log({kind:'settlement_deadline',count:round.ended.length,request_ids:round.ended.slice(0,20)});
-  for(const requestId of round.ended) { const waiter=waiters.get(requestId); if(waiter) { waiters.delete(requestId); clearTimeout(waiter.timer); json(waiter.res,200,waitSummary(requestId)); } }
-}
 function maintain() {
   if(sealing())return;
-  try { settleDeadlines(); } catch(error) { log({kind:'settlement_drain_error',reason:error.message}); }
   try {
     for(const requestId of store.dueFacadeWithdrawals()) {
       try {
@@ -3676,7 +3608,6 @@ function maintain() {
     sweepSkipped();
     sweepStaleLeases();
     store.expireAllocatorHolds();
-    store.w1Exchanges.sweep(id=>!store.connectionIsLive||store.connectionIsLive(id));
     store.retireUnknownSubscriptions();
   } catch(error) { log({kind:'maintenance_error',reason:error.message}); }
 }

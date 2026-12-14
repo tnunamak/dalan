@@ -15,10 +15,8 @@ const root = path.resolve(new URL('..', import.meta.url).pathname);
 const tempRoot = process.env.DOT_BRIDGE_TEST_TMP ?? path.join(os.homedir(), '.tmp');
 fs.mkdirSync(tempRoot, { recursive: true });
 const homes = [];
-// With T3 tools off (the default) the t3.* scopes are not offered; DALAN_ENABLE_T3_TOOLS=1 adds them.
-const LEGACY = ['dot-bridge.read', 'dot-bridge.work'];
-const NEUTRAL = ['dalan.read', 'dalan.work'];
-const T3 = ['t3.read', 't3.write'];
+const LEGACY = ['dot-bridge.read', 'dot-bridge.work', 't3.read', 't3.write'];
+const NEUTRAL = ['dalan.read', 'dalan.work', 't3.read', 't3.write'];
 
 async function run({ extraEnv = '', env = {} }) {
   const home = fs.mkdtempSync(path.join(tempRoot, 'scope-names-'));
@@ -56,11 +54,6 @@ try {
   assert.deepEqual(external.pathScopes, LEGACY);
   console.log('PASS external issuer defaults to the legacy scope names in the challenge and metadata');
 
-  const withT3 = await run({ extraEnv: 'OAUTH_SCOPE_NAMES=neutral\n', env: { DALAN_ENABLE_T3_TOOLS: '1' } });
-  assert.deepEqual(withT3.rootScopes, [...NEUTRAL, ...T3]);
-  assert.deepEqual(withT3.pathScopes, [...NEUTRAL, ...T3]);
-  console.log('PASS DALAN_ENABLE_T3_TOOLS=1 adds t3.read and t3.write to the metadata');
-
   const optIn = await run({ extraEnv: 'OAUTH_SCOPE_NAMES=neutral\n' });
   assert.equal(optIn.scope, 'dalan.read');
   assert.deepEqual(optIn.rootScopes, NEUTRAL);
@@ -92,7 +85,6 @@ try {
   const builtin = { builtin: true, OAUTH_AUDIENCE: 'https://bridge.example/s/mcp', OAUTH_ISSUER: 'https://bridge.example', OAUTH_CHALLENGE_SCOPE: 'dalan.read dalan.work' };
   assert.match(challenge(builtin), /scope="dalan\.read dalan\.work"/);
   assert.deepEqual(protectedResource(builtin).scopes_supported, NEUTRAL);
-  assert.deepEqual(protectedResource({ ...builtin, t3Tools: true }).scopes_supported, [...NEUTRAL, ...T3]);
   const frozenBuiltin = { ...builtin, legacyScopeNames: true };
   assert.match(challenge(frozenBuiltin), /scope="dot-bridge\.read dot-bridge\.work"/);
   assert.match(challenge(frozenBuiltin, 'dalan.work'), /scope="dot-bridge\.work"/);

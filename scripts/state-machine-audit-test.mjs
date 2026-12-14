@@ -80,10 +80,9 @@ test('C2: committed finish retry survives expiry and reopen without granting new
   assert.equal(duplicate.receipt_id,receipt.receipt_id);assert.equal(duplicate.duplicate,true);
   now++;
   assert.equal(finish(store,id,claim).receipt_id,receipt.receipt_id);
-  assert.throws(()=>store.finish(id,claim.claim_id,'failed','done','report'),/"error":"already_accepted"/);
-  assert.equal(store.finish(id,claim.claim_id,'completed','changed','report').receipt_id,receipt.receipt_id,'a display-only change replays');
-  assert.equal(store.get(id).report.summary,'done');
-  assert.throws(()=>store.finish(id,claim.claim_id,'completed','done','changed'),/"error":"already_accepted"/);
+  assert.throws(()=>store.finish(id,claim.claim_id,'failed','done','report'),/contradictory report/);
+  assert.throws(()=>store.finish(id,claim.claim_id,'completed','changed','report'),/contradictory report/);
+  assert.throws(()=>store.finish(id,claim.claim_id,'completed','done','changed'),/contradictory report/);
   assert.throws(()=>store.finish(id,'wrong-claim','completed','done','report'),/invalid claim|claim_superseded/);
   assert.throws(()=>finish(store,id,original),/claim_superseded/);
   assert.throws(()=>store.finish(id,claim.claim_id,'completed','done','report','other-subject'),/invalid claim/);
@@ -125,7 +124,7 @@ test('C2: MCP returns the committed receipt after reopening beyond the lease',as
   const reply=await call();assert.equal(reply.isError,false,JSON.stringify(reply));
   const duplicate=JSON.parse(reply.content[0].text);
   assert.equal(duplicate.receipt_id,receipt.receipt_id);assert.equal(duplicate.duplicate,true);
-  const changed=await call({result:'changed'});assert.equal(changed.isError,true);assert.match(changed.content[0].text,/"error":"already_accepted"/);
+  const changed=await call({result:'changed'});assert.equal(changed.isError,true);assert.match(changed.content[0].text,/contradictory report/);
   assert.equal((await call({claim_id:'wrong-claim'})).isError,true);
   reopened=new Store(path.join(data,'bridge.db'));
   assert.deepEqual(counts(reopened,id),{reports:1,completed:1,results:1});

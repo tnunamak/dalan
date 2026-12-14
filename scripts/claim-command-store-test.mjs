@@ -120,11 +120,7 @@ try {
     assert.equal(report('patch-all-rejected').outcome,'failed');
     assert.match(report('patch-all-rejected').summary,/every apply_patch was rejected; last: last rejection/);
     assert.equal(finishBuild('patch-all-rejected',a).receipt_id,failed.receipt_id);
-    // The submitted outcome is the replay identity; a summary-only change keeps the first report.
-    const replayed=finishBuild('patch-all-rejected',a,'completed','Different summary');
-    assert.equal(replayed.receipt_id,failed.receipt_id);assert.equal(replayed.duplicate,true);
-    assert.match(report('patch-all-rejected').summary,/every apply_patch was rejected/);
-    assert.throws(()=>finishBuild('patch-all-rejected',a,'failed'),/"error":"already_accepted"/);
+    assert.throws(()=>finishBuild('patch-all-rejected',a,'completed','Different summary'),/contradictory/);
     const mixed=build('patch-mixed');
     attempt('patch-mixed',mixed,'rejected');attempt('patch-mixed',mixed,'applied');
     finishBuild('patch-mixed',mixed);

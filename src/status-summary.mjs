@@ -78,7 +78,6 @@ export function formatStatusSummary(status, { home, url = null, trial = false, n
   }
   for(const route of status?.routes??[]) lines.push(routeLine(route));
   if(status?.owner_attention) lines.push(ownerAttentionLine(status.owner_attention));
-  if(typeof status?.requester_allowance==='string') lines.push(`Requester allowance: ${terminalSafeLine(status.requester_allowance)}`);
   for (const [name, offer] of Object.entries(status?.worker_pull_offers ?? {})) {
     const hint = offer.last_observed_hint?.recommended_claims;
     lines.push(`${name} pull: ${offer.free_lanes} free lanes, ${offer.ready_queued} ready, last hint ${hint ?? 'unknown'}`);

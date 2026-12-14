@@ -11,12 +11,9 @@ export function formatGetSummary(job, { id, cli }) {
   if (job.revised_by?.request_id) lines.push(`Correction: ${job.revised_by.request_id}`);
   if (job.target_worker) lines.push(`Worker: ${job.target_worker}`);
   if (job.timing?.first_substantive_at) lines.push(`Work started: ${job.timing.first_substantive_at}`);
-  else if (job.timing) lines.push('Work started: unknown (no start receipt observed)');
   if (job.timing?.ended_at) lines.push(`Job ended: ${job.timing.ended_at}`);
   if (job.host_check_availability?.cause === 'job_execution_mode')
     lines.push(`Owner-host checks: not requested (execution=${job.host_check_availability.execution}). ${job.host_check_availability.owner_action}`);
-  if (job.result_delivery?.delivery === 'unknown')
-    lines.push(`Result delivery: unknown (${job.result_delivery.uncertain_reason ?? 'no reason recorded'}). The result is recoverable: ${cli} inbox`);
   if (report?.outcome && report.outcome !== 'done') lines.push(`Outcome: ${report.outcome}`);
   if (report?.refusal_notice) lines.push(report.refusal_notice);
   if (report?.summary) lines.push(`Summary: ${report.summary}`);

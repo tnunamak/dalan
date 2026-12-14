@@ -376,69 +376,6 @@ test('FinishCanonicalReplayMatrix: changed outcome, result bytes or attachment s
   assert.equal(f.captured.length,1);
 });
 
-// The ordinary (not busy) intake path: the same replay identity as the busy path.
-const ordinaryFinish=(f,options={})=>(options.target??f.store).finish('fixture-finisher-b',f.b.claim_id,options.outcome??'completed',
-  options.summary??'An offline candidate',options.result??'Exact fictional result',SUBJECT,null,'dot',null,
-  rollback=>f.workspace.snapshotInTransaction('fixture-finisher-b',f.b.claim_id,SUBJECT,'dot',rollback),null,options.artifactIds??[]);
-const alreadyAccepted=receipt=>error=>{
-  const reply=JSON.parse(error.message);
-  return reply.error==='already_accepted'&&reply.request_id==='fixture-finisher-b'&&reply.receipt_id===receipt&&
-    /do not call finish again with other text; call list_pending/i.test(reply.message);
-};
-
-test('FinishCanonicalReplayMatrix: SummaryOnlyChangeIsExactReplay on the ordinary path keeps the first summary',t=>{
-  const f=fixture(t),ids=['art_fixture_declared_a','art_fixture_declared_b'];
-  const accepted=ordinaryFinish(f,{artifactIds:ids});
-  assert.equal(accepted.duplicate,false);
-  const fresh=f.reopen();
-  const replay=ordinaryFinish(f,{target:fresh,summary:'Regenerated display wording',artifactIds:ids});
-  assert.equal(replay.duplicate,true);
-  assert.equal(replay.receipt_id,accepted.receipt_id);
-  assert.equal(fresh.get('fixture-finisher-b').report.summary,'An offline candidate');
-  assert.equal(fresh.db.prepare("SELECT count(*) n FROM reports WHERE request_id='fixture-finisher-b'").get().n,1);
-  assert.equal(f.captured.length,1);
-});
-
-test('FinishCanonicalReplayMatrix: AttachmentReorderIsReplay on the ordinary path',t=>{
-  const f=fixture(t),a='art_fixture_declared_a',b='art_fixture_declared_b';
-  const accepted=ordinaryFinish(f,{artifactIds:[a,b]});
-  for(const artifactIds of [[b,a],[a,b,a]]) {
-    const replay=ordinaryFinish(f,{artifactIds});
-    assert.equal(replay.duplicate,true);
-    assert.equal(replay.receipt_id,accepted.receipt_id);
-  }
-  for(const artifactIds of [[a],[],[a,b,'art_fixture_other']])
-    assert.throws(()=>ordinaryFinish(f,{artifactIds}),alreadyAccepted(accepted.receipt_id));
-});
-
-test('FinishCanonicalReplayMatrix: ResultChangeIsTypedAlreadyAccepted on the ordinary path',t=>{
-  const f=fixture(t),ids=['art_fixture_declared_a'];
-  const accepted=ordinaryFinish(f,{artifactIds:ids});
-  for(const result of ['Exact fictional result\n','Another fictional result'])
-    assert.throws(()=>ordinaryFinish(f,{artifactIds:ids,result,summary:'Regenerated display wording'}),alreadyAccepted(accepted.receipt_id));
-  assert.equal(f.store.get('fixture-finisher-b').report.result,'Exact fictional result');
-  assert.equal(f.store.get('fixture-finisher-b').report.summary,'An offline candidate');
-});
-
-test('FinishCanonicalReplayMatrix: OutcomeChangeIsTypedAlreadyAccepted on the ordinary path',t=>{
-  const f=fixture(t),ids=['art_fixture_declared_a'];
-  const accepted=ordinaryFinish(f,{artifactIds:ids});
-  for(const outcome of ['blocked','failed'])
-    assert.throws(()=>ordinaryFinish(f,{artifactIds:ids,outcome}),alreadyAccepted(accepted.receipt_id));
-  assert.equal(f.store.get('fixture-finisher-b').report.outcome,'completed');
-});
-
-test('FinishCanonicalReplayMatrix: a report stored before its attachment set was kept replays on outcome and result',t=>{
-  const f=fixture(t);
-  const accepted=ordinaryFinish(f,{artifactIds:['art_fixture_declared_a']});
-  f.store.db.prepare("UPDATE delegated_results SET fields=json_remove(fields,'$._busy_finish_replay')").run();
-  const replay=ordinaryFinish(f,{summary:'Regenerated display wording'});
-  assert.equal(replay.duplicate,true);
-  assert.equal(replay.receipt_id,accepted.receipt_id);
-  assert.throws(()=>ordinaryFinish(f,{result:'Another fictional result'}),alreadyAccepted(accepted.receipt_id));
-  assert.throws(()=>ordinaryFinish(f,{outcome:'failed'}),alreadyAccepted(accepted.receipt_id));
-});
-
 function uploadStorage(t) {
   const {store,a,b,workspace,reopen}=fixture(t);
   workspace.retention=()=>null;

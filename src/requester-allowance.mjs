@@ -63,13 +63,3 @@ export function assertRequesterAllowance(db, allowance, nowMs) {
 export function recordRequesterJob(db, requestId, nowMs) {
   db.prepare('INSERT OR IGNORE INTO requester_allowance_events VALUES(?,?)').run(requestId, nowMs);
 }
-
-// One plain line for `dalan status`: what a requester without the owner key may do right now. A bad setting shows its error.
-export function describeRequesterAllowance(file) {
-  try {
-    const allowance = loadRequesterAllowance(file);
-    if (allowance === null) return 'off (the owner lifted the cap)';
-    const jobs = n => `${n} text job${n === 1 ? '' : 's'}`;
-    return `${allowance.maxLive} live ${jobs(allowance.maxLive).replace(/^\d+ /, '')}, ${allowance.maxPerWindow} new per ${allowance.windowMs / 60_000} minutes (the owner key is exempt)`;
-  } catch (error) { return `unreadable (${String(error.message).slice(0, 120)})`; }
-}

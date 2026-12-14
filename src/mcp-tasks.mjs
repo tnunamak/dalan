@@ -88,9 +88,9 @@ const complete = { resultType: 'complete' };
 const jobStatuses = new Set(['queued', 'claimed', 'finished', 'cancelled']);
 const terminal = row => ['finished', 'cancelled'].includes(row.status);
 
-// A native follow never starts a turn here and never takes a ledger permit; its submit is marked `return_to: none` by the caller
-// so the bridge arms no receiver continuation for the same events (v3:434, exclusive native compatibility).
-export function createTaskRoute({ submit, readJob, readQuestions, answer, cancel, asResult }) {
+// claimFollow(requestId) takes the job's one wake permit for this native follower, so the bridge does not also resume a session
+// for a result the follower is already handing over.
+export function createTaskRoute({ submit, readJob, readQuestions, answer, cancel, asResult, claimFollow = () => {} }) {
   const questionsFor = async row => row.claim?.state === 'active'
     ? liveClaimQuestions(row, checkRead(await readQuestions(row.request_id)).questions) : [];
 
@@ -142,6 +142,7 @@ export function createTaskRoute({ submit, readJob, readQuestions, answer, cancel
         const questions = terminal(row) ? [] : await questionsFor(row);
         const task = { ...complete, ...describeJob(row, params.taskId, questions.map(question => question.asked_at)) };
         if (task.status === 'completed') {
+          try { claimFollow(requestId); } catch { /* the inbox still has the result */ }
           // Put the report ahead of the assignment and progress history so the tool cap preserves its opening.
           const { request_id, status, target_worker, report, ...history } = row;
           return { ...task, result: { ...complete, ...asResult({ value: { request_id, status, target_worker, report, ...history } }) } };

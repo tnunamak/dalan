@@ -60,7 +60,7 @@ export const ERROR_MAP = [
   [/^EXISTS:/, 'EXISTS'],
   [/^KEY_CONFLICT:/, 'KEY_CONFLICT'],
   [/request_id conflict/, 'KEY_CONFLICT'],
-  [/^\{"error":"already_accepted"/, 'KEY_CONFLICT'],
+  [/contradictory report/, 'KEY_CONFLICT'],
   [/^invalid claim$/, 'STALE_EPOCH'],
   [/^\{"error":"lease_expired"/, 'LEASE_EXPIRED'],
   [/^\{"error":"assignment_cancelled"/, 'TERMINAL'],
