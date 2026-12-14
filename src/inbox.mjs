@@ -4,6 +4,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { terminalSafeLine } from './terminal-safe.mjs';
+// How many unrecognised receipt IDs the plain-text inbox names; the JSON form lists all of them.
+export const UNKNOWN_IDS_SHOWN=5;
 export const inboxGroups=['finished_unread','question','undecided','cancelled_unread','held_wake'];
 export const decideWords='accepted|applied|useful_no_change|useful_negative|not_useful';
 const firstLine=text=>{ const line=String(text).split('\n').find(l=>l.trim())?.trim()??''; return line.length>100?line.slice(0,97)+'...':line; };
@@ -115,7 +117,10 @@ export function formatInbox(inbox) {
   const hidden=inbox.hidden_older?`${inbox.hidden_older} older item${inbox.hidden_older===1?'':'s'} hidden (--since all to show)`:'';
   const partial=inbox.partial_read?`Inbox partially read: could not check ${inbox.partial_read.unresolved_receipts} receipt(s) on ${inbox.partial_read.failed_pages.length} page(s). Try again for the full inbox.`:'';
   const gaps=(inbox.inbox_gaps??[]).map(g=>terminalSafeLine(`gap  ${g.requestId??'-'}  ${g.reason}  (an item the bridge could not show; it is not lost)`));
-  if(!inbox.total) return [partial||(gaps.length?'':'inbox empty'),...gaps,hidden].filter(Boolean).join('\n');
+  // A receipt the bridge no longer recognises (for example after its retention ended) is a stated limit, never an empty inbox.
+  const shown=(inbox.unknown??[]).slice(0,UNKNOWN_IDS_SHOWN), more=(inbox.unknown?.length??0)-shown.length;
+  const unrecognised=shown.length?`${inbox.unknown.length} receipt${inbox.unknown.length===1?'':'s'} the bridge does not recognise, so ${inbox.unknown.length===1?'its':'their'} work is not listed: ${shown.join(', ')}${more>0?` and ${more} more`:''}`:'';
+  if(!inbox.total) return [partial||(gaps.length||unrecognised?'':'inbox empty'),...gaps,unrecognised,hidden].filter(Boolean).join('\n');
   const lines=partial?[partial]:[];
   lines.push(...gaps);
   for(const g of inboxGroups) for(const i of inbox.items.filter(x=>x.group===g)) {
@@ -125,7 +130,7 @@ export function formatInbox(inbox) {
     const why=(i.group==='cancelled_unread'?` (${i.reason??'cancelled'})`:i.group==='question'?` ${i.text}`:'')+delivered+held;
     lines.push(terminalSafeLine(`${g}  ${i.request_id}  ${i.worker}  ${i.status}  ${i.updated_at??''}  ${i.title}${why}  -> ${i.next.join(' | ')}`));
   }
-  lines.push(`${inbox.total} item${inbox.total===1?'':'s'}: ${inboxGroups.map(g=>`${inbox.counts[g]} ${g}`).join(', ')}${hidden?`; ${hidden}`:''}`);
+  lines.push(`${inbox.total} item${inbox.total===1?'':'s'}: ${inboxGroups.map(g=>`${inbox.counts[g]} ${g}`).join(', ')}${hidden?`; ${hidden}`:''}${unrecognised?`; ${unrecognised}`:''}`);
   return lines.join('\n');
 }
 

@@ -55,6 +55,14 @@ import { startAdapter } from './acp-client.mjs';
   assert.equal(projected.delivered_t3,3,'legacy aggregate still includes old and decided transport-only rows');
   assert.deepEqual(projected.unknown,['unavailable-owner-state']);
   assert.match(formatInbox(projected),/notice-only .*notice delivered; result read not observed/);
+  // T9: outside what the bridge still knows, the limit is stated, never "inbox empty".
+  assert.match(formatInbox(projected),/1 receipt the bridge does not recognise, so its work is not listed: unavailable-owner-state/);
+  const lost=buildInbox([{request_id:'gone-1',error:'not_owned'},{request_id:'gone-2',error:'not_owned'}],'owner fixture');
+  assert.equal(lost.total,0);
+  assert.match(formatInbox(lost),/^2 receipts the bridge does not recognise, so their work is not listed: gone-1, gone-2$/);
+  assert.notEqual(formatInbox(lost),'inbox empty');
+  const many=buildInbox(Array.from({length:7},(_,i)=>({request_id:`gone-${i}`,error:'not_owned'})),'owner fixture');
+  assert.match(formatInbox(many),/7 receipts .*: gone-0, gone-1, gone-2, gone-3, gone-4 and 2 more$/);
 }
 
 const repo=resolve(new URL('..',import.meta.url).pathname);
