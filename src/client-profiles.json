@@ -1,0 +1,46 @@
+{
+  "schemaVersion": 1,
+  "clients": [
+    {
+      "id": "opencode",
+      "name": "OpenCode",
+      "configFile": {
+        "name": "opencode.json",
+        "key": "mcp.dalan",
+        "globalRelPath": ".config/opencode/opencode.json"
+      },
+      "capabilities": {
+        "delegate": true,
+        "nativeTasks": false,
+        "push": false,
+        "questions": "tools",
+        "hostTools": true,
+        "chaining": true,
+        "messaging": true
+      },
+      "mcpEntry": {
+        "type": "local",
+        "command": ["dalan", "mcp"],
+        "enabled": true,
+        "timeout": 305000
+      },
+      "featureNotes": [
+        "Delegate: yes. dalan_submit queues a job and dalan_forecast previews it.",
+        "Learn it finished: the dalan_wait tool holds for up to 300 seconds and can be called again; dalan_result reads the report. OpenCode has no MCP Tasks and no push, so nothing arrives on its own.",
+        "Questions: dalan_questions lists them and dalan_answer sends your reply.",
+        "Host tools, chaining and messaging: OpenCode has a shell, so the dalan command covers them (dalan follow, dalan note, dalan apply, dalan materialize)."
+      ],
+      "setupHints": [
+        "Run dalan setup --client opencode --write to merge the entry into your global opencode.json; it keeps the servers already there.",
+        "Or merge only the mcp.dalan object into the \"mcp\" block of opencode.json by hand; never replace the whole block.",
+        "Check the result with `opencode mcp list`; the Dalan tools then appear with the dalan_ prefix.",
+        "Use an absolute binary path in \"command\" if OpenCode cannot start `dalan` from its PATH."
+      ],
+      "evidence": {
+        "sourceUrl": "https://opencode.ai/docs/mcp-servers/",
+        "checkedAt": "2026-12-14",
+        "runtimeTested": false
+      }
+    }
+  ]
+}

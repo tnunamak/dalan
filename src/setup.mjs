@@ -5,28 +5,57 @@ import {
 } from './gozar-routes.mjs';
 import { cancelRouteSetup, muteableTerminal, runRouteSetup, safeRouteOutput } from './route-setup.mjs';
 import { inspectRouteSetting, writeRouteSetting } from './route-setting.mjs';
+import { configEntryFor, defaultConfigPath, knownProfileIds, writeConfigEntry } from './client-profiles.mjs';
 
 export const SWITCH_NOTE = 'Next: run `dalan try --public`, then in your MCP client remove the trial connector and add the new URL it prints; a new address cannot reuse the trial sign-in.';
 export const ROUTE_ID = 'dalan-main';
 const DEFAULT_PORT = 8789;
 
 export function parseSetupArgs(argv) {
-  const out = { route: undefined, cancel: undefined };
+  const out = { route: undefined, cancel: undefined, client: undefined, write: false, json: false };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--route') { out.route = argv[++i]; if (out.route === undefined) throw new Error('--route needs a name'); } else if (arg.startsWith('--route=')) out.route = arg.slice(8);
     else if (arg === '--cancel') { out.cancel = argv[++i]; if (!out.cancel) throw new Error('--cancel needs the setup operation ID'); }
-    else throw new Error(`unknown option ${arg}; usage: dalan setup [--route NAME | --cancel OPERATION_ID]`);
+    else if (arg === '--client') { out.client = argv[++i]; if (!out.client) throw new Error('--client needs a name'); } else if (arg.startsWith('--client=')) out.client = arg.slice(9);
+    else if (arg === '--write') out.write = true;
+    else if (arg === '--json') out.json = true;
+    else throw new Error(`unknown option ${arg}; usage: dalan setup [--route NAME | --cancel OPERATION_ID | --client NAME]`);
   }
   if (out.cancel && out.route !== undefined) throw new Error('Choose either --cancel or --route.');
+  if (out.client !== undefined && (out.route !== undefined || out.cancel !== undefined)) throw new Error('--client is a separate mode; choose it without --route or --cancel.');
+  if (out.write && out.client === undefined) throw new Error('--write needs --client NAME.');
   return out;
+}
+
+// The --client mode: print one client's Dalan MCP config entry and, with --write, merge only its `mcp` key into the
+// client's own config file. It never asks Gozar, never touches the route setting and never overwrites the user's
+// other servers.
+export function runClientSetup({ client, write, json, env = process.env, say }) {
+  const info = configEntryFor(client);
+  if (!info) {
+    say(`Unknown client "${client}". Known clients: ${knownProfileIds().join(', ')}.`);
+    return { client: null, changed: false };
+  }
+  if (json) { say(JSON.stringify(info, null, 2)); return { client: info.client, changed: false, json: true }; }
+  say(`${info.name}: Dalan MCP setup (${info.configFile.name}, key "${info.configFile.key}")`);
+  for (const note of info.featureNotes) say(`- ${note}`);
+  say('Setup hints:');
+  for (const hint of info.setupHints) say(`- ${hint}`);
+  say(`Merge this entry into the "mcp" block of ${info.configFile.name} by hand, or run \`dalan setup --client ${info.client} --write\` to merge it into ${defaultConfigPath(env)} without touching the other servers:`);
+  say(JSON.stringify({ mcp: { dalan: info.entry } }, null, 2));
+  if (!write) return { client: info.client, changed: false };
+  const result = writeConfigEntry(info.client, { env });
+  say(result.created ? `Wrote ${result.path}.` : `Updated the dalan entry in ${result.path}; every other server and setting kept its place.`);
+  return { client: info.client, changed: true, path: result.path };
 }
 
 export async function runSetup({
   argv = [], env = process.env, out = process.stdout, input = process.stdin, interactive = Boolean(process.stdin.isTTY), gozar, gozarHome, answers, port = DEFAULT_PORT,
 } = {}) {
   const say = safeRouteOutput(out);
-  const { route: routeName, cancel } = parseSetupArgs(argv);
+  const { route: routeName, cancel, client, write, json } = parseSetupArgs(argv);
+  if (client !== undefined) return runClientSetup({ client, write, json, env, say });
   const found = inspectRouteSetting(env);
   if (!cancel && found.state === 'legacy') {
     say('A saved 0.6 route setting exists. It is left untouched. Moving it to Gozar is a separate, journaled step that keeps the same address; setup never rewrites it.');

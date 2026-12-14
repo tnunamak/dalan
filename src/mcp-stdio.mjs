@@ -30,10 +30,12 @@ import { ownerToken, readOrCreateSecret, workOfferFingerprint } from './owner-ca
 import { captureRequesterLocalContext, requesterAdvertisedContextLimit, withRequesterLocalContext } from './requester-local-context.mjs';
 import { isLiteralScopePath, sensitivePolicyPaths } from './submission-policy.mjs';
 import { createTaskRoute, TaskError, TASKS_CAPABILITIES, TASKS_EXTENSION } from './mcp-tasks.mjs';
+import { delegationNoteFor } from './client-profiles.mjs';
 
 const MODERN_VERSION = '2026-07-28';
 const VERSION_META = 'io.modelcontextprotocol/protocolVersion';
 const CLIENT_CAPABILITIES = 'io.modelcontextprotocol/clientCapabilities';
+const CLIENT_INFO = 'io.modelcontextprotocol/clientInfo';
 const SERVER_INFO = { name: 'dalan-mcp', version: '1' };
 const INSTRUCTIONS = 'Local requester tools for a Dalan bridge: dalan_submit queues a job, dalan_wait waits for it; on a waiting question call dalan_questions, dalan_answer, then dalan_wait again. dalan_result reads the report, dalan_status shows the bridge. For reconnectable ordinary work, start with dalan_work_offer and save the two returned IDs.';
 const isRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -845,11 +847,11 @@ export async function handleFrame(message, {requesterWork=localRequesterWork,sig
       case 'server/discover': {
         try {return {jsonrpc:'2.0',id,result:await sdkDiscovery({identity:SERVER_INFO,
           capabilities:{tools:{},...TASKS_CAPABILITIES},params,
-          instructions:`${INSTRUCTIONS} Use dalan_delegate to follow a job as an MCP task when the client supports the Tasks extension.`})};}
+          instructions:`${INSTRUCTIONS} ${delegationNoteFor(meta?.[CLIENT_INFO])}`})};}
         catch(error){return rpcError(id,error.code??-32603,error.message,error.data);}
       }
       case 'initialize': return ok({ protocolVersion: PROTOCOL_VERSIONS.includes(params?.protocolVersion) ? params.protocolVersion : PROTOCOL_VERSIONS[0],
-        capabilities: { tools: {} }, serverInfo: SERVER_INFO, instructions: INSTRUCTIONS });
+        capabilities: { tools: {} }, serverInfo: SERVER_INFO, instructions: `${INSTRUCTIONS} ${delegationNoteFor(params?.clientInfo)}` });
       case 'ping': return ok({});
       case 'tools/list': return ok(modern ? {tools:[...TOOLS,...workTools,delegateTool],ttlMs:0,cacheScope:'private'} : {tools:[...TOOLS,...workTools]});
       case 'tools/call': {
