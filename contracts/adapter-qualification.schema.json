@@ -215,6 +215,7 @@
         "input_stop_recovery",
         "required_scenarios",
         "pairing",
+        "adapter_cases",
         "worker_name",
         "serving_release_id",
         "outcomes",
@@ -351,6 +352,29 @@
             ]
           }
         },
+        "adapter_cases": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "capability",
+              "kind"
+            ],
+            "properties": {
+              "capability": {
+                "type": "string",
+                "minLength": 1
+              },
+              "kind": {
+                "enum": [
+                  "observation",
+                  "refusal"
+                ]
+              }
+            }
+          }
+        },
         "worker_name": {
           "type": [
             "string",
@@ -433,7 +457,10 @@
           "paired_route",
           "wake_enabled",
           "activated_run",
-          "store_binding"
+          "store_binding",
+          "scenario_id",
+          "red_mutation",
+          "adapter_case"
         ],
         "properties": {
           "receipt_id": {
@@ -552,8 +579,64 @@
                 "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
               }
             }
+          },
+          "scenario_id": {
+            "type": "string",
+            "pattern": "^T([1-9]|1[0-7])$"
+          },
+          "red_mutation": {
+            "anyOf": [
+              {
+                "type": "null"
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "description",
+                  "evidence_ref"
+                ],
+                "properties": {
+                  "description": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "evidence_ref": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                }
+              }
+            ]
+          },
+          "adapter_case": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
-        }
+        },
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "outcome_kind": {
+                  "const": "live"
+                }
+              },
+              "required": [
+                "outcome_kind"
+              ]
+            },
+            "then": {
+              "properties": {
+                "red_mutation": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        ]
       }
     },
     "cancellation": {

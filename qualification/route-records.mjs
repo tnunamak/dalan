@@ -29,6 +29,12 @@ export const partnersOf = (routeId, role) => role === 'worker'
 // subset, never a name outside its row. The routes of the first wave claim none: they qualify by receipts alone.
 const ACP = ['submit_work', 'hold_turn_until_result', 'progress_relay', 'question_answer', 'cancel_work', 'resume_after_restart'];
 const OWNER_API = ['submit_work', 'wait_for_result', 'read_result', 'question_answer', 'cancel_work', 'recover_unread', 'accept_result'];
+// The adapter record each route is judged against (qualification/<id>.json). Pinned here so a record cannot rename its
+// adapter to escape that adapter's cases. An adapter with no record file declares no case.
+export const ROUTE_ADAPTER_IDS = {
+  'chatgpt-dots': 'mcp', 'muse-hosted': 'mcp', 'claude-code-terminal': 'mcp', 'codex-lane': 'mcp', 'mcp-stdio': 'mcp',
+  'cli': 'cli', 't3-child-worker-a': 't3-acp-facade', 't3-child-worker-b': 't3-acp-facade',
+};
 export const ROUTE_CAPABILITIES = {
   't3-child-worker-a': ACP, 't3-child-worker-b': ACP, 'cli': OWNER_API, 'mcp-stdio': [...OWNER_API, 'native_tasks_delegate'],
 };
@@ -41,12 +47,33 @@ export const CAPABILITY_SCENARIOS = {
 // The v3 coordinated-wave packet, in the order the wave runs it.
 export const PACKET = ['submit', 'end_turn', 'recover', 'clarification', 'restart_recovery'];
 export const SCENARIOS = [...PACKET, 'activation'];
+// The v3 scenario table (T1-T17) is silent on which T-ID each wave scenario exercises, so this map is the smallest
+// default that names one. Each receipt carries its scenario's T-ID; a receipt with any other T-ID is refused.
+export const SCENARIO_T_IDS = {submit: 'T1', end_turn: 'T5', recover: 'T9', clarification: 'T7', restart_recovery: 'T9', activation: 'T14'};
+const T_ID = /^T([1-9]|1[0-7])$/;
 export const LIVE_STORE_METHOD = 'bridge_db_readonly';
 const DIGEST = /^[a-f0-9]{64}$/;
 
 export function loadRouteRecords(dir = new URL('./routes/', import.meta.url)) {
   return fs.readdirSync(dir).filter(f => f.endsWith('.json')).sort()
     .map(f => JSON.parse(fs.readFileSync(new URL(f, dir), 'utf8')));
+}
+
+/** An adapter record, read from qualification/<adapter_id>.json; null when the adapter has no record. */
+export function loadAdapterRecord(adapterId) {
+  if (!/^[a-z0-9][a-z0-9-]*$/.test(adapterId ?? '')) return null;
+  try { return JSON.parse(fs.readFileSync(new URL(`./${adapterId}.json`, import.meta.url), 'utf8')); } catch { return null; }
+}
+
+/**
+ * The adapter-specific cases an adapter record declares (v3: "Run adapter-specific observation and refusal cases
+ * against every selected route"). A capability declared "yes" is an observation case; one declared "no" is a refusal
+ * case; "unknown" declares nothing, so it is no case.
+ */
+export function adapterCases(adapterRecord) {
+  const kinds = {yes: 'observation', no: 'refusal'};
+  return (adapterRecord?.capabilities ?? []).filter(c => kinds[c.declared]).map(c => ({capability: c.name, kind: kinds[c.declared]}))
+    .sort((a, b) => a.capability.localeCompare(b.capability));
 }
 
 /** Work ids and attempt ids as the bridge exposes them: assignments.request_id and the continuing-event attempt ref. */
@@ -64,6 +91,16 @@ const workerNameFor = routeId => WORKER_NAMES[routeId] ?? null;
 export function receiptProblems(record, receipt, {db = null, records = []} = {}) {
   const out = [], tag = `${record.route.route_id}/${receipt.receipt_id}`;
   if (!SCENARIOS.includes(receipt.scenario)) out.push(`${tag}: unknown scenario ${receipt.scenario}`);
+  const tId = SCENARIO_T_IDS[receipt.scenario];
+  if (!T_ID.test(receipt.scenario_id ?? '') || (tId && receipt.scenario_id !== tId))
+    out.push(`${tag}: scenario_id must be ${tId ?? 'a T-ID'} for ${receipt.scenario}, not ${receipt.scenario_id ?? 'missing'}`);
+  const red = receipt.red_mutation;
+  if (red != null || receipt.outcome_kind === 'live') {
+    if (!red || typeof red.description !== 'string' || !red.description.trim() || typeof red.evidence_ref !== 'string' || !red.evidence_ref.trim())
+      out.push(`${tag}: ${receipt.outcome_kind} receipt needs a red mutation with a description and the evidence_ref of its red run`);
+    else if (red.evidence_ref === receipt.evidence_ref)
+      out.push(`${tag}: the red run must be recorded apart from the passing run (same evidence_ref)`);
+  }
   if (receipt.scenario !== 'submit' && receipt.attempt_id == null) out.push(`${tag}: ${receipt.scenario} needs an attempt id`);
   const stamp = receipt.store_binding;
   if (!stamp) out.push(`${tag}: no store binding`);
@@ -97,6 +134,8 @@ export function qualificationDecision(record, opts = {}) {
   const receipts = record.receipts ?? [];
   for (const r of receipts) reasons.push(...receiptProblems(record, r, opts));
   const live = receipts.filter(r => r.outcome_kind === 'live' && r.outcome === 'passed' && !/^fixture/i.test(r.issuer));
+  // A receipt for an adapter case is its own evidence: it never stands in for a packet scenario.
+  const packetLive = live.filter(r => r.adapter_case == null);
   // A failed, blocked or inconclusive live receipt is not outweighed by a passing one for another pairing.
   for (const r of receipts) if (r.outcome_kind === 'live' && r.outcome !== 'passed') reasons.push(`${route.route_id}/${r.receipt_id}: live outcome ${r.outcome}`);
   // The scope is pinned here, not read from the record: a record cannot shrink its own packet or pairing.
@@ -105,6 +144,18 @@ export function qualificationDecision(record, opts = {}) {
   if (JSON.stringify([...route.required_scenarios].sort()) !== JSON.stringify([...required].sort()))
     reasons.push(`required scenarios must be exactly ${required.join(', ')}`);
   if (route.role === 'worker' && route.worker_name !== workerNameFor(route.route_id)) reasons.push(`worker_name must be ${workerNameFor(route.route_id)}`);
+  // Adapter cases are pinned the same way: the adapter record decides them, the route record only lists them.
+  const adapter = (opts.adapters ?? {})[record.adapter_id] ?? loadAdapterRecord(record.adapter_id);
+  const cases = adapterCases(adapter), listed = route.adapter_cases;
+  const show = list => list.length ? list.map(c => `${c.capability} (${c.kind})`).join(', ') : 'none';
+  if (record.adapter_id !== ROUTE_ADAPTER_IDS[route.route_id]) reasons.push(`adapter_id must be ${ROUTE_ADAPTER_IDS[route.route_id]}`);
+  else if (!Array.isArray(listed)) reasons.push('record lacks adapter_cases');
+  else if (JSON.stringify([...listed].sort((a, b) => String(a?.capability).localeCompare(String(b?.capability)))) !== JSON.stringify(cases))
+    reasons.push(`adapter_cases must be exactly the cases the ${record.adapter_id} adapter declares: ${show(cases)}`);
+  for (const c of cases)
+    if (!live.some(r => r.adapter_case === c.capability)) reasons.push(`no live receipt for adapter ${c.kind} case ${c.capability}`);
+  for (const r of receipts) if (r.adapter_case != null && !cases.some(c => c.capability === r.adapter_case))
+    reasons.push(`${route.route_id}/${r.receipt_id}: adapter case ${r.adapter_case} is not declared by the ${record.adapter_id} adapter`);
   const partners = partnersOf(route.route_id, route.role);
   if (RESERVED_ROUTES[route.route_id]) reasons.push(`reserved: ${RESERVED_ROUTES[route.route_id]}`);
   if (!ROUTE_IDS.includes(route.route_id) || (WORKER_ROUTES.includes(route.route_id) ? 'worker' : 'requester') !== route.role)
@@ -117,15 +168,15 @@ export function qualificationDecision(record, opts = {}) {
   for (const partner of partners)
     for (const scenario of required) {
       if (scenario === 'activation') continue;
-      if (!live.some(r => r.scenario === scenario && r.paired_route === partner)) reasons.push(`no live receipt for ${scenario} paired with ${partner}`);
+      if (!packetLive.some(r => r.scenario === scenario && r.paired_route === partner)) reasons.push(`no live receipt for ${scenario} paired with ${partner}`);
     }
   // One job cannot stand in for several scenarios: each scenario needs its own run of work.
   const scenariosByWork = new Map();
   for (const r of live) if (r.scenario !== 'activation') (scenariosByWork.get(r.work_id) ?? scenariosByWork.set(r.work_id, new Set()).get(r.work_id)).add(r.scenario);
   for (const [work, set] of scenariosByWork) if (set.size > 1) reasons.push(`work ${work} is cited for more than one scenario (${[...set].join(', ')})`);
   if (route.activation_claimed) {
-    const submits = new Set(live.filter(r => r.scenario === 'submit').map(r => r.work_id));
-    const activated = live.filter(r => r.scenario === 'activation' && r.wake_enabled === true && r.activated_run);
+    const submits = new Set(packetLive.filter(r => r.scenario === 'submit').map(r => r.work_id));
+    const activated = packetLive.filter(r => r.scenario === 'activation' && r.wake_enabled === true && r.activated_run);
     if (!activated.length) reasons.push('activation is claimed with no live activated-run receipt (polling or fixture evidence gives no activation credit)');
     for (const r of activated) {
       const a = r.activated_run;
@@ -210,6 +261,34 @@ export function stateProblems(record, opts = {}) {
   const claimed = record.qualification.state === 'passed_for_declared_scope';
   if (claimed && !qualified) out.push(`${record.route.route_id} is marked qualified without its receipts: ${reasons.join('; ')}`);
   if (!claimed && qualified) out.push(`${record.route.route_id} has complete receipts but is not marked qualified`);
+  return out;
+}
+
+// ---- old parity rows ------------------------------------------------------------------------------------------
+// v3 ("Broad host behaviors claimed by old parity rows require a route record"). v2 section 1.1 rows 1, 3, 4, 5, 6, 7
+// and 11 each claim a behavior of a named host (T3, Claude Code, Codex): the call, the wake on result and on question,
+// steering, cancel, live progress and recovery. v3 does not list the rows, so this constant is the smallest default.
+export const HOST_PARITY_ROWS = [1, 3, 4, 5, 6, 7, 11];
+
+/** Rows of the v2 parity table (markdown) that claim a host behavior without a route record or an "unqualified" mark. */
+export function parityRowProblems(markdown) {
+  const out = [];
+  const start = markdown.indexOf('### 1.1 Parity table');
+  if (start < 0) return ['no "1.1 Parity table" section'];
+  const section = markdown.slice(start).split(/\n#{2,3} /)[0].split('\n');
+  const rows = new Map();
+  for (const line of section) {
+    const cells = line.split(/(?<!\\)\|/).slice(1, -1).map(c => c.trim());
+    if (cells.length >= 6 && /^\d+$/.test(cells[0])) rows.set(Number(cells[0]), cells);
+  }
+  for (const n of HOST_PARITY_ROWS) {
+    const cells = rows.get(n);
+    if (!cells) { out.push(`parity row ${n} is missing from the table`); continue; }
+    const [, property, , , kind, claim] = cells;
+    if (!/\b(?:V2|NATIVE)\b/.test(kind)) continue; // the row claims nothing
+    const cited = ROUTE_IDS.some(id => claim.includes(`\`${id}\``));
+    if (!cited && !/\bunqualified\b/i.test(claim)) out.push(`parity row ${n} (${property}) claims a host behavior with no route record id and no "unqualified" mark`);
+  }
   return out;
 }
 

@@ -14,7 +14,8 @@ import addFormats from 'ajv-formats';
 import {Store} from '../src/store.mjs';
 import {parseWorkers} from '../src/workers.mjs';
 import {
-  ROUTE_IDS, PACKET, ROUTE_CAPABILITIES, REQUESTER_PAIRINGS, loadRouteRecords, capabilityProblems, qualificationDecision, stateProblems, routeClaimViolations, changelogSection,
+  ROUTE_IDS, PACKET, SCENARIO_T_IDS, HOST_PARITY_ROWS, ROUTE_CAPABILITIES, REQUESTER_PAIRINGS, loadRouteRecords, capabilityProblems, qualificationDecision, stateProblems, routeClaimViolations, changelogSection,
+  adapterCases, loadAdapterRecord, parityRowProblems,
 } from '../qualification/route-records.mjs';
 import {ingest, pairings, wavePlan, mergeReceipts, liveReceipts, probesFor, runProbes} from './live-trial/route-wave.mjs';
 import {checkRelease} from './check-release-route-claims.mjs';
@@ -48,7 +49,8 @@ const owner = 'fixture-owner', runs = [];
       }
       const attempt = store.continuingEvents(id, owner).events.find(e => e.attempt_id)?.attempt_id;
       assert(attempt, `no attempt id for ${id}`);
-      runs.push({requester, worker, scenario, work_id: id, attempt_id: attempt, outcome: 'passed', evidence_ref: `wave-log#${id}`, wake_enabled: false});
+      runs.push({requester, worker, scenario, work_id: id, attempt_id: attempt, outcome: 'passed', evidence_ref: `wave-log#${id}`, wake_enabled: false,
+        red_mutation: {description: `${scenario} case run with the broken path restored`, evidence_ref: `wave-log#${id}-red`}});
     }
   }
   store.db.close();
@@ -134,6 +136,117 @@ test('every applicable scenario and every pairing needs a live receipt', () => {
   assert.match(qualificationDecision(byId(noMuse.records, 'claude-code-terminal')).reasons.join(), /no live receipt for submit paired with muse-hosted/);
   const failed = runs.map((r, i) => i === 0 ? {...r, outcome: 'failed'} : r);
   assert.equal(byId(ingest({observation: observation({runs: failed}), dbFile}).records, 'claude-code-terminal').qualification.state, 'failed');
+});
+
+const PROBE = {...loadAdapterRecord('mcp'), capabilities: [
+  {name: 'identified_questions', declared: 'yes', observed: 'passed', required: false},
+  {name: 'lan_denied', declared: 'no', observed: 'passed', required: false},
+  {name: 'private_loopback', declared: 'unknown', observed: 'not_tested', required: false}]};
+const probed = {mcp: PROBE};
+// A case run is a run of its pairing's submit job, named for the adapter capability it exercises.
+const caseRun = (cap, pair = {requester: 'claude-code-terminal', worker: 'muse-hosted'}) => ({...runs.find(r => r.scenario === 'submit' && r.requester === pair.requester && r.worker === pair.worker), adapter_case: cap});
+
+test('every receipt carries its scenario T-ID, and a live receipt carries a red mutation', () => {
+  assert.deepEqual(SCENARIO_T_IDS, {submit: 'T1', end_turn: 'T5', recover: 'T9', clarification: 'T7', restart_recovery: 'T9', activation: 'T14'});
+  assert.deepEqual(Object.keys(SCENARIO_T_IDS).sort(), [...PACKET, 'activation'].sort());
+  const live = qualifiedRecords();
+  for (const r of live) for (const x of r.receipts) {
+    assert.equal(x.scenario_id, SCENARIO_T_IDS[x.scenario]);
+    assert(x.red_mutation.description && x.red_mutation.evidence_ref);
+  }
+  const edit = (id, fn) => { const r = structuredClone(byId(live, id)); fn(r.receipts[0]); return qualificationDecision(r).reasons.join(); };
+  assert.match(edit('muse-hosted', x => { delete x.red_mutation; }), /needs a red mutation/);
+  assert.match(edit('muse-hosted', x => { x.red_mutation = null; }), /needs a red mutation/);
+  assert.match(edit('muse-hosted', x => { x.red_mutation.description = ' '; }), /needs a red mutation/);
+  assert.match(edit('muse-hosted', x => { x.red_mutation.evidence_ref = ''; }), /needs a red mutation/);
+  assert.match(edit('muse-hosted', x => { x.red_mutation.evidence_ref = x.evidence_ref; }), /red run must be recorded apart/);
+  assert.match(edit('muse-hosted', x => { delete x.scenario_id; }), /scenario_id must be T1 for submit, not missing/);
+  assert.match(edit('muse-hosted', x => { x.scenario_id = 'T5'; }), /scenario_id must be T1 for submit, not T5/);
+  assert.match(edit('muse-hosted', x => { x.scenario_id = 'T18'; }), /scenario_id must be T1/);
+  const dropped = structuredClone(byId(live, 'muse-hosted')); delete dropped.receipts[0].red_mutation;
+  assert.equal(validate(dropped), false, 'the schema also requires a red mutation on a live receipt');
+  const badId = structuredClone(byId(live, 'muse-hosted')); badId.receipts[0].scenario_id = 'T18';
+  assert.equal(validate(badId), false);
+  // The ingest refuses a run that names no red mutation, and carries a named one into the receipt.
+  assert.throws(() => ingest({observation: observation({runs: [{...runs[0], red_mutation: undefined}]}), dbFile}), /lacks red_mutation/);
+  assert.throws(() => ingest({observation: observation({runs: [{...runs[0], red_mutation: {description: 'x', evidence_ref: runs[0].evidence_ref}}]}), dbFile}), /red run must be recorded apart/);
+  assert.throws(() => ingest({observation: observation({runs: [{...runs[0], scenario_id: 'T5'}]}), dbFile}), /scenario_id must be T1 for submit/);
+  assert.deepEqual(byId(live, 'claude-code-terminal').receipts.find(x => x.work_id === runs[0].work_id).red_mutation, runs[0].red_mutation);
+});
+
+test('adapter cases come from the adapter record and are pinned in code', () => {
+  assert.deepEqual(adapterCases(loadAdapterRecord('mcp')), [], 'the mcp adapter declares no case yet, so its routes list none');
+  assert.deepEqual(adapterCases(PROBE), [{capability: 'identified_questions', kind: 'observation'}, {capability: 'lan_denied', kind: 'refusal'}]);
+  const live = qualifiedRecords();
+  const pinned = id => { const r = structuredClone(byId(live, id)); r.route.adapter_cases = adapterCases(PROBE); return r; };
+  const reasons = (r, extra = []) => qualificationDecision({...r, receipts: [...r.receipts, ...extra]}, {adapters: probed}).reasons.join();
+  const share = (r, cap, over = {}) => ({...r.receipts[0], receipt_id: `case/${cap}`, adapter_case: cap, ...over});
+  const route = pinned('muse-hosted');
+  // Each declared case needs its own passing live receipt on the route.
+  assert.match(reasons(route), /no live receipt for adapter observation case identified_questions/);
+  assert.match(reasons(route), /no live receipt for adapter refusal case lan_denied/);
+  const both = [share(route, 'identified_questions'), share(route, 'lan_denied')];
+  assert.equal(reasons(route, both), '');
+  for (const bad of [{outcome: 'failed'}, {outcome_kind: 'fixture', issuer: 'fixture:x'}, {outcome: 'blocked'}]) {
+    const r = reasons(route, [share(route, 'identified_questions'), share(route, 'lan_denied', bad)]);
+    assert.match(r, /no live receipt for adapter refusal case lan_denied/, JSON.stringify(bad));
+  }
+  // A case receipt does not stand in for a packet scenario, and a packet receipt does not stand in for a case.
+  const onlyCases = {...route, receipts: both.map(x => ({...x, paired_route: 'codex-lane'}))};
+  assert.match(qualificationDecision(onlyCases, {adapters: probed}).reasons.join(), /no live receipt for submit paired with claude-code-terminal/);
+  // The record cannot shrink, extend or rename its own case list.
+  const shrunk = structuredClone(route); shrunk.route.adapter_cases = [];
+  assert.match(reasons(shrunk, both), /adapter_cases must be exactly the cases the mcp adapter declares: identified_questions \(observation\), lan_denied \(refusal\)/);
+  const renamed = structuredClone(route); renamed.route.adapter_cases[1].kind = 'observation';
+  assert.match(reasons(renamed, both), /adapter_cases must be exactly/);
+  const padded = structuredClone(route); padded.route.adapter_cases.push({capability: 'private_loopback', kind: 'observation'});
+  assert.match(reasons(padded, both), /adapter_cases must be exactly/);
+  const missing = structuredClone(route); delete missing.route.adapter_cases;
+  assert.match(reasons(missing, both), /record lacks adapter_cases/);
+  // The committed records list the cases of the committed adapter record: none today. A record cannot rename its adapter.
+  assert.match(qualificationDecision(byId(live, 'muse-hosted'), {adapters: probed}).reasons.join(), /adapter_cases must be exactly/);
+  const unknownAdapter = structuredClone(byId(live, 'muse-hosted')); unknownAdapter.adapter_id = 'no-such-adapter';
+  assert.match(qualificationDecision(unknownAdapter).reasons.join(), /adapter_id must be mcp/);
+  assert.deepEqual(adapterCases(loadAdapterRecord('t3-acp-facade')), [], 'an adapter with no record file declares no case');
+  // A receipt that names a case the adapter does not declare is refused.
+  assert.match(qualificationDecision(live[0]).reasons.join(), /^$/);
+  assert.match(qualificationDecision({...live[0], receipts: [...live[0].receipts, {...live[0].receipts[0], receipt_id: 'x', adapter_case: 'lan_denied'}]}).reasons.join(), /adapter case lan_denied is not declared by the mcp adapter/);
+});
+
+test('the ingest sends a case run only to the routes that list the case, and a qualified record keeps its case receipts', () => {
+  const withCases = records.map(r => { const c = structuredClone(r); c.route.adapter_cases = adapterCases(PROBE); return c; });
+  const cases = ['identified_questions', 'lan_denied'].map(cap => caseRun(cap));
+  const more = ['identified_questions', 'lan_denied'].map(cap => caseRun(cap, {requester: 'claude-code-terminal', worker: 'chatgpt-dots'}));
+  const out = ingest({records: withCases, observation: observation({runs: [...runs, ...cases, ...more]}), dbFile, adapters: probed});
+  // Case runs borrow a job from the submit run of their pairing, so those pairings now cite two receipts for one job.
+  const ran = ['claude-code-terminal', 'muse-hosted', 'chatgpt-dots'];
+  for (const r of out.records.filter(r => ran.includes(r.route.route_id))) assert(r.receipts.some(x => x.adapter_case === 'lan_denied'), r.route.route_id);
+  for (const r of out.records.filter(r => !ran.includes(r.route.route_id))) assert(!r.receipts.some(x => x.adapter_case), r.route.route_id);
+  const none = ingest({records: withCases, observation: observation({runs}), dbFile, adapters: probed});
+  for (const r of none.records.filter(r => ran.includes(r.route.route_id))) assert.match(qualificationDecision(r, {adapters: probed}).reasons.join(), /no live receipt for adapter observation case identified_questions/);
+  assert.throws(() => ingest({records, observation: observation({runs: [...runs, caseRun('lan_denied')]}), dbFile}), /listed by neither route/);
+});
+
+test('every host behavior claimed by an old parity row cites a route record or says unqualified', () => {
+  const v2 = fs.readFileSync(new URL('docs/design/target-architecture-v2.md', root), 'utf8');
+  assert.deepEqual(parityRowProblems(v2), []);
+  assert.deepEqual(HOST_PARITY_ROWS, [1, 3, 4, 5, 6, 7, 11]);
+  // Red: strip the mark from a row, and the lint names that row.
+  const row = n => v2.split('\n').find(l => l.startsWith(`| ${n} | `));
+  const bareRow = n => row(n).replace(/ Unqualified: no route record[^|]*/, '');
+  for (const n of HOST_PARITY_ROWS) {
+    const bare = v2.replace(row(n), bareRow(n));
+    assert.notEqual(bare, v2);
+    assert.match(parityRowProblems(bare).join(), new RegExp(`parity row ${n} \\(`));
+    assert.equal(parityRowProblems(bare).length, 1, 'only the stripped row is named');
+    // A route record id is as good as the unqualified mark; an unknown id is not.
+    const withCell = text => v2.replace(row(n), bareRow(n).replace(/\|\s*$/, `${text} |`));
+    assert.deepEqual(parityRowProblems(withCell(' Route record `codex-lane`.')), [], `row ${n} cited`);
+    assert.deepEqual(parityRowProblems(withCell(' Unqualified.')), [], `row ${n} marked`);
+    assert.equal(parityRowProblems(withCell(' Route record `cursor-lane`.')).length, 1, `row ${n} with an unknown id`);
+  }
+  assert.match(parityRowProblems('# no table').join(), /no "1.1 Parity table"/);
+  assert.match(parityRowProblems('### 1.1 Parity table\n\n| # | a | b | c | d | e |\n|---|---|---|---|---|---|\n| 1 | x | y | z | V2 | yes |\n').join(), /parity row 3 is missing/);
 });
 
 test('a missing exact serving release leaves a route unqualified', () => {
@@ -266,6 +379,7 @@ test('dry run against the existing fixtures writes valid fixture receipts and qu
     assert.equal(r.route.outcomes.live, 'not_run');
     assert.equal(r.qualification.state, 'not_run');
     assert.equal(r.qualification.evidence_level, reserved ? 'documentation' : 'actual_store_integration');
+    for (const x of r.receipts) { assert.equal(x.scenario_id, SCENARIO_T_IDS[x.scenario]); assert.equal(x.red_mutation, null); assert.equal(x.adapter_case, null); }
     assert.equal(r.receipts.length, r.route.route_id === 'codex-lane' ? 0 : PACKET.length * r.route.pairing.length);
     assert(r.receipts.every(x => x.outcome_kind === 'fixture' && x.issuer.startsWith('fixture:') && x.store_binding.method === 'fixture_db_copy'));
     if (r.receipts.length) assert.deepEqual(new Set(r.receipts.map(x => x.paired_route)), new Set(r.route.pairing));

@@ -262,6 +262,7 @@
       "chatgpt-dots",
       "muse-hosted"
     ],
+    "adapter_cases": [],
     "worker_name": null,
     "serving_release_id": null,
     "outcomes": {

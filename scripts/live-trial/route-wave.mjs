@@ -21,7 +21,7 @@ import path from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {DatabaseSync} from 'node:sqlite';
 import {
-  PACKET, LIVE_STORE_METHOD, RESERVED_ROUTES, loadRouteRecords, receiptProblems, qualificationDecision, repoRoot,
+  PACKET, SCENARIO_T_IDS, LIVE_STORE_METHOD, RESERVED_ROUTES, loadRouteRecords, receiptProblems, qualificationDecision, repoRoot,
 } from '../../qualification/route-records.mjs';
 
 const FIXTURES = ['scripts/t3-wake-fence-e2e.mjs', 'scripts/durability-e2e.mjs'];
@@ -108,6 +108,8 @@ export function fixtureReceipts(records, evidences, date = today()) {
           receipt_id: `${requester}+${worker}/${scenario}/fixture`, scenario, outcome_kind: 'fixture', outcome: 'passed',
           issuer: `fixture:${e.fixture}`, issued_on: date, evidence_ref: `${e.fixture}#${scenario}`, work_id, attempt_id,
           paired_route: partner, wake_enabled: false, activated_run: null,
+          // A fixture names its scenario but no red run: it never qualifies, so it owes no red mutation.
+          scenario_id: SCENARIO_T_IDS[scenario], red_mutation: null, adapter_case: null,
           store_binding: {method: 'fixture_db_copy', verified_on: date},
         };
         const problems = withDb(e.db_copy, db => receiptProblems(record, receipt, {db, records}));
@@ -119,7 +121,7 @@ export function fixtureReceipts(records, evidences, date = today()) {
   return out;
 }
 
-const REQUIRED_RUN = ['requester', 'worker', 'scenario', 'work_id', 'outcome', 'evidence_ref'];
+const REQUIRED_RUN = ['requester', 'worker', 'scenario', 'work_id', 'outcome', 'evidence_ref', 'red_mutation'];
 /** Live receipts from the observations of the sanctioned wave, each re-read from the bridge database. */
 export function liveReceipts(records, observation, db) {
   for (const key of ['wave_id', 'issuer', 'observed_on', 'serving_release_id', 'runs'])
@@ -129,14 +131,21 @@ export function liveReceipts(records, observation, db) {
   for (const [i, run] of observation.runs.entries()) {
     for (const key of REQUIRED_RUN) if (run[key] == null) throw new Error(`run ${i} lacks ${key}`);
     if (!PACKET.includes(run.scenario) && run.scenario !== 'activation') throw new Error(`run ${i}: unknown scenario ${run.scenario}`);
-    for (const [self, partner] of [[run.requester, run.worker], [run.worker, run.requester]]) {
+    const sides = [[run.requester, run.worker], [run.worker, run.requester]].map(([self, partner]) => {
       const record = records.find(r => r.route.route_id === self);
       if (!record) throw new Error(`run ${i}: unknown route ${self}`);
+      return {self, partner, record};
+    });
+    // A run for an adapter case belongs to the routes whose adapter declares that case.
+    const takers = run.adapter_case == null ? sides : sides.filter(s => (s.record.route.adapter_cases ?? []).some(c => c.capability === run.adapter_case));
+    if (!takers.length) throw new Error(`run ${i}: adapter case ${run.adapter_case} is listed by neither route`);
+    for (const {self, partner, record} of takers) {
       const receipt = {
-        receipt_id: `${observation.wave_id}/${run.requester}+${run.worker}/${run.scenario}`, scenario: run.scenario,
+        receipt_id: `${observation.wave_id}/${run.requester}+${run.worker}/${run.scenario}${run.adapter_case == null ? '' : `/${run.adapter_case}`}`, scenario: run.scenario,
         outcome_kind: 'live', outcome: run.outcome, issuer: observation.issuer, issued_on: observation.observed_on,
         evidence_ref: run.evidence_ref, work_id: run.work_id, attempt_id: run.attempt_id ?? null, paired_route: partner,
         wake_enabled: run.wake_enabled === true, activated_run: run.activated_run ?? null,
+        scenario_id: run.scenario_id ?? SCENARIO_T_IDS[run.scenario], red_mutation: run.red_mutation, adapter_case: run.adapter_case ?? null,
         store_binding: {method: LIVE_STORE_METHOD, verified_on: today()},
       };
       const problems = receiptProblems(record, receipt, {db, records});
@@ -210,12 +219,12 @@ export function dryRun({records = loadRouteRecords(), evidences, outDir}) {
   return {records: settled, decisions};
 }
 
-export function ingest({records = loadRouteRecords(), observation, dbFile, outDir}) {
+export function ingest({records = loadRouteRecords(), observation, dbFile, outDir, adapters}) {
   return withDb(dbFile, db => {
     const receipts = liveReceipts(records, observation, db);
-    const settled = records.map(r => settle(mergeReceipts(applyMeta(r, observation), receipts.get(r.route.route_id)), {db, records}));
+    const settled = records.map(r => settle(mergeReceipts(applyMeta(r, observation), receipts.get(r.route.route_id)), {db, records, adapters}));
     if (outDir) write(outDir, settled);
-    return {records: settled, decisions: settled.map(r => ({route: r.route.route_id, ...qualificationDecision(r, {db, records})}))};
+    return {records: settled, decisions: settled.map(r => ({route: r.route.route_id, ...qualificationDecision(r, {db, records, adapters})}))};
   });
 }
 

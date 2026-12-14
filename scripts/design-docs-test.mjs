@@ -4,6 +4,7 @@ import { readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parityRowProblems } from '../qualification/route-records.mjs';
 
 const root = realpathSync(resolve(dirname(fileURLToPath(import.meta.url)), '..'));
 const design = resolve(root, 'docs/design');
@@ -160,6 +161,9 @@ if (tlaPins.length !== 1) {
     }
   }
 }
+
+// v3: broad host behaviors claimed by old parity rows need a route record id or an "unqualified" mark.
+for (const problem of parityRowProblems(documents.get('target-architecture-v2.md') ?? '')) fail('target-architecture-v2.md: ' + problem);
 
 if (errors.length) {
   for (const error of errors) console.error(error);

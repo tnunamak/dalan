@@ -260,6 +260,7 @@
       "mcp-stdio",
       "cli"
     ],
+    "adapter_cases": [],
     "worker_name": "muse",
     "serving_release_id": null,
     "outcomes": {

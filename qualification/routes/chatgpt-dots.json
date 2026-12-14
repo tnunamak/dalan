@@ -260,6 +260,7 @@
       "mcp-stdio",
       "cli"
     ],
+    "adapter_cases": [],
     "worker_name": "dot",
     "serving_release_id": null,
     "outcomes": {
