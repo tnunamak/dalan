@@ -42,7 +42,10 @@ This meets D16: at most one notice per finished job, several jobs in one line, n
 
 The likeliest wrong assumption is that a new session can see a job from an earlier one. The receipt is written to the bridge home, not to the session, and `--all` reads every receipt in the home (`bin/dot-worker.mjs#function producerReceipts`). The test `scripts/result-return-e2e.mjs` proves it end to end against a real bridge: it submits under session A, finishes the job, then starts new processes as session B. The new session gets the notice once, a second session start gets none, three concurrent session starts name each job in exactly one notice, a job already read or already listed is not announced, the Claude Code hook script shows the line once, `dalan_inbox` over MCP stdio lists the job unread, `dalan_result` reads it, and after that neither the tool nor the notice lists it.
 
-## Wake on result (built, off by default)
+## Wake on result (built, off by default, not available yet)
+
+Not available yet: `dalan wake on` is refused until Dalan can prove a resumed session accepted the wake and quiet hours are built (v3 W2, Amendment 5). Until then every result waits in the inbox and no session is started.
+
 
 `dalan wake on` turns the resume adapter on for Claude Code. A job submitted from a Claude Code session then carries the route `resume:claude:<session-id>` (`return_to` on `dalan_submit` and `dalan_work_offer` sets or clears it). The session id is `CLAUDE_CODE_SESSION_ID` when the MCP server has it, else the session the `SessionStart` hook recorded for that Claude Code process. When the job finishes, the bridge inspects the session: still running, unknown or not resumable keeps the wake pending; the process has exited and its transcript exists, so it runs `dalan resume-run`, which starts `claude --resume <id> -p <message>` in the recorded folder with the recorded `CLAUDE_CONFIG_DIR`, and prints the delivered receipt only after the transcript shows a new user record carrying the effect id. No receipt in 25 seconds is recorded as uncertain and is never sent again. Only a transcript positively known to have existed and now gone ends the wake; the result stays in the inbox either way.
 

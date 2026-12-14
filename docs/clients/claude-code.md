@@ -29,7 +29,10 @@ Ask Claude in plain words, for example: "Use Dalan to have assistant review src/
 
 When the worker asks a question, Claude shows it to you and sends your answer with `dalan_answer`. It should not invent an answer.
 
-## Wake on result (optional, off by default)
+## Wake on result (optional, off by default, not available yet)
+
+Not available yet: `dalan wake on` is refused until Dalan can prove a resumed session accepted the wake and quiet hours are built (v3 W2, Amendment 5). Until then every result waits in the inbox and no session is started.
+
 
 If you close Claude Code before a job finishes, the result waits in your inbox. To have Dalan reopen that conversation once with the result instead, run:
 

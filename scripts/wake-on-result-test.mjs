@@ -16,7 +16,7 @@ const fixture=path.join(repo,'scripts/fixtures/wake-fake-claude.mjs'), callLog=p
 for(const dir of [home,binDir,configDir,dataDir,claudeConfig]) fs.mkdirSync(dir,{recursive:true});
 fs.writeFileSync(path.join(binDir,'claude'),`#!/bin/sh\nexec "${process.execPath}" "${fixture}" "$@"\n`,{mode:0o755});
 Object.assign(process.env,{HOME:home,DALAN_HOME:home,PATH:`${binDir}${path.delimiter}${process.env.PATH}`,CLAUDE_CONFIG_DIR:claudeConfig,
-  FAKE_CLAUDE_LOG:callLog,DALAN_RESUME_RUN_TIMEOUT_MS:'1500',WAKE_CONFIG:configDir,WAKE_DATA:dataDir});
+  FAKE_CLAUDE_LOG:callLog,DALAN_RESUME_RUN_TIMEOUT_MS:'1500',WAKE_CONFIG:configDir,WAKE_DATA:dataDir,WAKE_TEST_QUALIFIED:'1'});
 delete process.env.CLAUDE_CODE_SESSION_ID;
 const wake=await import('../src/wake.mjs');
 const {createDestinations,parseDelivery}=await import('../src/destinations/index.mjs');
@@ -37,14 +37,14 @@ async function session(id,steps,env={}) {
 const wakeOn=on=>wake.setWake(configDir,'claude',on);
 
 // The bridge side: a fake store and ledger around the real resume destination, inspector, gate and runner.
-function bridge({now=Date.now}={}) {
+function bridge({now=Date.now,qualified=()=>true}={}) {
   const held=new Map(), retired=[], entries=new Set(), rows=new Map();
   const store={get:id=>rows.get(id),paused:()=>false,deliveryAttemptIsCurrent:()=>true,
     holdDelivery:(id,reason)=>held.set(id,{...held.get(id),id,request_id:id.replace(/^n_/,''),kind:'resume',held_kind:'resume',created_at:'1',reason}),
     quietDelivery(){},heldDeliveries:()=>[...held.values()],retireHeld:(id,reason,opts)=>{retired.push([id,reason,opts]);held.delete(id);},
     releaseHeld:id=>held.delete(id)};
   const ledger={key:(...p)=>JSON.stringify(p),has:k=>entries.has(k),record:k=>entries.add(k)};
-  const gate=wake.createWakeGate({dataDir,configDir,get:id=>rows.get(id),now});
+  const gate=wake.createWakeGate({dataDir,configDir,get:id=>rows.get(id),now,qualified});
   const dest=createDestinations({store,ackLedger:ledger,resumeBridgeHome:dataDir,now,wakeGate:gate,
     resumeCommands:{claude:[process.execPath,path.join(repo,'bin/dalan.mjs'),'resume-run','claude','{session_id}','{effect_id}','{prompt}']},
     inspectResumeSession:async({harness,sessionId,bridgeHome})=>({harness,sessionId,bridgeHome,...wake.inspectClaudeSession({dataDir,sessionId})})});
@@ -205,8 +205,25 @@ test('turning wake off holds a pending wake; status shows the switch and the las
   assert.equal((await b.send(job)).state,'pending');
   assert.equal(b.held.get(job.item.id).reason,'wake on result is off for this harness');
   assert.equal(calls().length,0);
-  const {wakeStatus}=await import('../src/wake-cli.mjs');
-  assert.equal(wakeStatus({configDir,dataDir}).enabled,false);
   wakeOn(true);
-  assert.equal(wakeStatus({configDir,dataDir}).enabled,true);
+});
+
+// v3 Amendment 5: no automatic start until host receipt and quiet hours are live. The shipped default refuses everywhere.
+test('until continuation is qualified, wake on is refused, the route stays none and a saved switch starts nothing',async()=>{
+  const {wakeCommand,wakeStatus}=await import('../src/wake-cli.mjs');
+  assert.equal(wake.continuationPartsLive(),false);
+  assert.throws(()=>wakeCommand(['on'],{configDir,dataDir}),e=>e.code==='continuation_unavailable'&&e.message.startsWith('continuation_unavailable:host_receipt,installation,quiet_hours_not_live (v3 Amendment 5)')&&/inbox/.test(e.message)&&e.fix.length>0);
+  assert.equal(wakeCommand(['off'],{configDir,dataDir}).enabled,false,'off still works');
+  wakeOn(true); // a switch saved by an earlier build
+  assert.equal(wakeStatus({configDir,dataDir}).enabled,false);
+  assert.equal(wakeStatus({configDir,dataDir}).qualified,false);
+  assert.equal(wake.returnRoute({configDir,dataDir,env:{CLAUDE_CODE_SESSION_ID:'sess-unq-00001'}}),'none');
+  assert.equal(wake.returnRoute({returnTo:'resume:claude:sess-unq-00002',configDir,dataDir}),'none','an explicit return_to cannot start one either');
+  resetCalls();
+  const s=await session('sess-unq-00003',[{transcript:'sess-unq-00003'}]);
+  const b=bridge({qualified:wake.continuationPartsLive}), job=await b.submit('req_unq_00001','resume:claude:sess-unq-00003'); await s.end();
+  assert.equal((await b.send(job)).state,'pending');
+  assert.match(b.held.get(job.item.id).reason,/not available yet/);
+  assert.equal(calls().length,0,'no claude process was started');
+  assert.equal(b.gate.claim(job.row,job.item).ok,false);
 });

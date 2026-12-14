@@ -116,9 +116,18 @@ export function currentSession({dataDir,env=process.env,cwd=process.cwd(),now=Da
     source:same?same.source:fromEnv?'env':'hook',written_at:now});
 }
 
-/** The route to put on a job: none while wake is off; else an explicit return_to, else this session, else none. */
-export function returnRoute({returnTo,configDir,dataDir,env=process.env,cwd,start}) {
-  if(!wakeEnabled(configDir,'claude')) return 'none';
+// Automatic continuation is refused until v3 W2's host receipt, installation proof and quiet hours are live (v3 Amendment 5:
+// "Enabling an automatic continuation on any binding is refused until host receipt and quiet hours have ended this way").
+// Until then a finished result waits in the inbox and no session is started. The parts that lift this are owned by
+// the W2 continuation-parts build; they replace this constant with a check of their live gates.
+export const continuationPartsLive=()=>false;
+export const CONTINUATION_UNAVAILABLE='continuation_unavailable';
+export const continuationUnavailableDetail='host_receipt,installation,quiet_hours_not_live (v3 Amendment 5)';
+export const continuationUnavailableReason=`continuation_unavailable:${continuationUnavailableDetail}: automatic continuation is not available yet, because Dalan cannot yet prove a resumed session accepted the wake and quiet hours are not built; the result stays in your inbox`;
+
+/** The route to put on a job: none while wake is off or unqualified; else an explicit return_to, else this session, else none. */
+export function returnRoute({returnTo,configDir,dataDir,env=process.env,cwd,start,qualified=continuationPartsLive}) {
+  if(!qualified()||!wakeEnabled(configDir,'claude')) return 'none';
   if(returnTo!==undefined) return returnTo;
   const session=currentSession({dataDir,env,cwd,start});
   return session?`resume:claude:${session.session_id}`:'none';
@@ -215,7 +224,7 @@ export function permitHolder(dataDir,requestId) { return readJson(permitFile(dat
 
 /** The wake gate the resume destination calls. check() only reads. claim() runs once, right before the send: it counts the wake
  *  against the caps and takes the permit. A wake that is sent but unconfirmed still counts. */
-export function createWakeGate({dataDir,configDir,get,now=Date.now}) {
+export function createWakeGate({dataDir,configDir,get,now=Date.now,qualified=continuationPartsLive}) {
   const harnessOf=row=>String(row.thread_id??'').split(':',1)[0];
   const sessionOf=row=>String(row.thread_id??'').slice(harnessOf(row).length+1);
   const effectOf=item=>JSON.stringify([item.request_id,item.id]);
@@ -231,6 +240,7 @@ export function createWakeGate({dataDir,configDir,get,now=Date.now}) {
   const taken=row=>{ const holder=permitHolder(dataDir,row.request_id); return holder&&holder!=='resume'?holder:null; };
   return {
     check(row) {
+      if(!qualified()) return {ok:false,reason:continuationUnavailableReason};
       if(!wakeEnabled(configDir,harnessOf(row))) return {ok:false,reason:'wake on result is off for this harness'};
       const holder=taken(row);
       if(holder) return {ok:false,retire:true,reason:`result already taken by ${holder}`};
@@ -238,6 +248,7 @@ export function createWakeGate({dataDir,configDir,get,now=Date.now}) {
       return reason?{ok:false,reason}:{ok:true};
     },
     claim(row,item) {
+      if(!qualified()) return {ok:false,reason:continuationUnavailableReason};
       const effect=effectOf(item);
       const holder=taken(row);
       if(holder) return {ok:false,retire:true,reason:`result already taken by ${holder}`};

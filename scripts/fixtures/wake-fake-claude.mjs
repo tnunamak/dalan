@@ -33,7 +33,8 @@ for(const step of steps) {
   }
   if(step.probe) {
     const run=spawnSync(process.execPath,['--input-type=module','-e',`import {returnRoute} from ${JSON.stringify(path.join(repo,'src/wake.mjs'))};
-      process.stdout.write(returnRoute({returnTo:${JSON.stringify(step.returnTo)},configDir:process.env.WAKE_CONFIG,dataDir:process.env.WAKE_DATA}));`],{encoding:'utf8',env:process.env});
+      process.stdout.write(returnRoute({returnTo:${JSON.stringify(step.returnTo)},configDir:process.env.WAKE_CONFIG,dataDir:process.env.WAKE_DATA,
+        ...(process.env.WAKE_TEST_QUALIFIED==='1'?{qualified:()=>true}:{})}));`],{encoding:'utf8',env:process.env});
     out.route=run.stdout; out.error=run.stderr.slice(0,400);
   }
 }
