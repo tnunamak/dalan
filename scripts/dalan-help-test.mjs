@@ -205,3 +205,73 @@ test('submit help lists --brief with an example, and inbox help explains "produc
   assert.equal(inbox.split('the shell or agent session that submitted the job').length, 2, 'explained once');
   assert.match(inbox, /--producer ID/);
 });
+
+test('Gemini CLI setup prints only a mergeable stdio server and never edits the client settings', () => {
+  const cliHome = fs.mkdtempSync(path.join(home, 'gemini-fixture-'));
+  const fixtureDir = path.join(cliHome, '.gemini');
+  fs.mkdirSync(fixtureDir);
+  const settings = path.join(fixtureDir, 'settings.json');
+  const existing = '{"mcpServers":{"fictional":{"command":"do-not-run"}}}\n';
+  fs.writeFileSync(settings, existing);
+  const guard = 'data:text/javascript,' + encodeURIComponent(`
+    import { Socket } from 'node:net';
+    Socket.prototype.connect = function () { process.exit(89); };
+  `);
+  const run = (args, bridgeHome='') => spawnSync(process.execPath, ['--import', guard, 'bin/dalan.mjs', 'setup', ...args], {
+    env: { ...process.env, HOME: cliHome, DALAN_HOME: bridgeHome }, encoding: 'utf8', timeout: 10_000,
+  });
+  const expected = { command: 'dalan', args: ['mcp','--client','gemini-cli'] };
+  const printed = run(['--client','gemini-cli']);
+  assert.equal(printed.status, 0, printed.stderr);
+  assert.equal(printed.stderr, '');
+  assert.deepEqual(JSON.parse(printed.stdout), { mcpServers: { dalan: expected } });
+  const selected = path.join(cliHome, 'bridge home');
+  assert.deepEqual(JSON.parse(run(['--client','gemini-cli'], selected).stdout),
+    { mcpServers: { dalan: { ...expected, env: { DALAN_HOME: selected } } } });
+  for (const denied of [['--client','gemini-cli','--route','fixture'], ['--client','gemini-cli','--cancel','fixture'],
+    ['--client','gemini-cli','--client','gemini-cli'], ['--client','unknown']]) {
+    const failure = run(denied);
+    assert.notEqual(failure.status, 0, denied.join(' '));
+    assert.notEqual(failure.status, 89, 'invalid profile flag must not try a connection');
+    assert.equal(failure.stdout, '');
+  }
+  assert.equal(fs.readFileSync(settings, 'utf8'), existing);
+  assert.deepEqual(fs.readdirSync(fixtureDir), ['settings.json']);
+});
+
+test('Gemini CLI requester profile uses ordinary tools and does not acquire native Tasks from wire metadata', () => {
+  const meta = { 'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+    'io.modelcontextprotocol/clientCapabilities': { extensions: { 'io.modelcontextprotocol/tasks': {} } } };
+  const req = (id, method, params) => JSON.stringify({jsonrpc:'2.0',id,method,params});
+  const stdin = [
+    req(1, 'initialize', {protocolVersion:'2025-11-25', capabilities:{roots:{listChanged:true}},
+      clientInfo:{name:'fictional-gemini-cli',version:'0'}}),
+    req(2, 'tools/list', {_meta:meta}),
+    req(3, 'tools/list', {}),
+  ].join('\n')+'\n';
+  const run = args => spawnSync(process.execPath, ['bin/dalan.mjs','mcp',...args],
+    { env:{...process.env,HOME:home,DALAN_HOME:''},input:stdin,encoding:'utf8',timeout:10_000 });
+  const replies = args => {
+    const child=run(args);
+    assert.equal(child.status,0,child.stderr);
+    const frames=child.stdout.trim().split('\n').map(line=>JSON.parse(line));
+    return id=>frames.find(x=>x.id===id).result;
+  };
+  const generic=replies([]), gemini=replies(['--client','gemini-cli']);
+  assert.equal(gemini(1).protocolVersion,'2025-11-25');
+  assert.match(gemini(1).instructions,/Gemini CLI/);
+  assert.match(gemini(1).instructions,/dalan_wait.*dalan_result/u);
+  const names = cap=>cap.tools.map(x=>x.name);
+  for (const key of ['dalan_submit','dalan_wait','dalan_result','dalan_questions','dalan_answer','dalan_work_follow']) {
+    assert.ok(names(gemini(2)).includes(key), key);
+  }
+  assert.deepEqual(names(gemini(2)),names(gemini(3)));
+  assert.ok(!names(gemini(2)).includes('dalan_delegate'));
+  assert.ok(names(generic(2)).includes('dalan_delegate'), 'generic requester still uses negotiated Tasks');
+  const denied=spawnSync(process.execPath,['bin/dalan.mjs','mcp','--client','gemini-cli'],{
+    env:{...process.env,HOME:home,DALAN_HOME:''},
+    input:req(4,'tasks/get',{_meta:meta,taskId:'fictional-task'})+'\n',encoding:'utf8',timeout:10_000,
+  });
+  assert.equal(denied.status,0,denied.stderr);
+  assert.equal(JSON.parse(denied.stdout).error.code,-32021);
+});
