@@ -56,7 +56,9 @@ function probeCli(home,args,input) {
   return result.stderr;
 }
 
-test('CLI reports an unconfigured bridge home before creating anything or inventing dot',t=>{
+const legacyName=LEGACY_PROFILE.workers.keys().next().value;
+
+test('CLI reports an unconfigured bridge home before creating anything or inventing a worker',t=>{
   const home=probeHome(t,'fresh');
   for(const args of [['status'],['status','--json'],['submit','--worker','assistant','--brief','fixture']]) {
     const error=probeCli(home,args);
@@ -64,8 +66,12 @@ test('CLI reports an unconfigured bridge home before creating anything or invent
     assert.ok(error.includes(home),'diagnostic must identify the selected bridge home');
     assert.match(error,/dalan service install --worker NAME/u);
     assert.match(error,/dalan init --worker NAME --public-url URL/u);
-    assert.doesNotMatch(error,/configured workers: dot/u);
+    assert.ok(!error.includes('configured workers: '+legacyName));
   }
+  assert.match(probeCli(home,['submit','--stdin'],Buffer.from([0xff])),/not valid UTF-8/u,
+    'reject malformed input before diagnosing worker setup');
+  assert.match(probeCli(home,['status','--request','req_fixture_setup_missing','--json']),/no job.+req_fixture_setup_missing/u,
+    'targeted status must keep its receipt diagnostic on an unconfigured home');
   assert.deepEqual(fs.readdirSync(home),[],'the check may not bootstrap a profile, database or owner receipt');
   const data=path.join(home,'.local/share/dalan');
   fs.mkdirSync(data,{recursive:true});
@@ -74,7 +80,7 @@ test('CLI reports an unconfigured bridge home before creating anything or invent
   assert.deepEqual(fs.readdirSync(data),['bridge.db'],'an empty database placeholder is not installed');
 });
 
-test('CLI keeps the dot fallback for genuinely installed and explicitly legacy homes',t=>{
+test('CLI keeps the legacy worker fallback for genuinely installed and explicitly legacy homes',t=>{
   for(const kind of ['database','marker','managed']) {
     const home=probeHome(t,kind), config=path.join(home,'.config/dalan'), data=path.join(home,'.local/share/dalan');
     if(kind==='database') {
@@ -87,12 +93,12 @@ test('CLI keeps the dot fallback for genuinely installed and explicitly legacy h
       else fs.writeFileSync(path.join(config,'workers.json'),JSON.stringify({workers:{captain:{connections:[]}}}),{mode:0o600});
     }
     const bad=probeCli(home,['submit','--worker','assistant','--brief','fixture']);
-    assert.match(bad,kind==='managed'?/configured workers: captain/u:/configured workers: dot/u);
+    assert.ok(bad.includes('configured workers: '+(kind==='managed'?'captain':legacyName)),bad);
     assert.doesNotMatch(bad,/no worker is configured in this bridge home/i);
     if(kind!=='managed') {
-      const accepted=probeCli(home,['submit','--worker','dot','--stdin'],JSON.stringify(assignment('fixture_existing_dot',true)));
-      assert.match(accepted,/repository acme\/project is not allowed for worker "dot"/u,
-        'dot must resolve before the existing fail-closed repository policy');
+      const accepted=probeCli(home,['submit','--worker',legacyName,'--stdin'],JSON.stringify(assignment('fixture_existing_legacy',true)));
+      assert.ok(accepted.includes(`repository acme/project is not allowed for worker "${legacyName}"`),
+        'the legacy identity must resolve before the existing fail-closed repository policy');
       assert.doesNotMatch(accepted,/unknown worker/u);
     }
   }
