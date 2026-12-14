@@ -2134,14 +2134,18 @@ export class Workspace {
   verifyCommittedMaterialization(requestId,reportId,candidate) {
     const frozen=readFrozenRequirements(this.store.db,requestId);
     if(!frozen) return null;
-    const stillPermitted=checkId=>isCheckStillPermitted(frozen,this.store.readOwnerVerificationConfig(),checkId);
+    const canConsumeReceipts=checkIds=>{
+      const current=this.store.readOwnerVerificationConfig();
+      return checkIds.every(checkId=>isCheckStillPermitted(frozen,current,checkId));
+    };
+    const stillPermitted=checkId=>canConsumeReceipts([checkId]);
     const readTreeDigest=seal=>{
       if(seal.request_id!==requestId||seal.report_id!==reportId||seal.tree_digest!==candidate.tree_digest||
         seal.materialized_path!==candidate.materialized_path) return null;
       return recheckDelegatedCandidate(materializedCandidates,candidate).tree_digest;
     };
     return scheduleCommittedVerification(this.store,{requestId,reportId,readRequirements:()=>frozen,
-      stillPermitted,readTreeDigest,
+      stillPermitted,canConsumeReceipts,readTreeDigest,
       runCheck:async ({check_id,run_id,materialized_path})=>{
         const notRun=reason=>({state:'not_run',reason});
         if(!recheckDelegatedCandidate(materializedCandidates,candidate).ok) return notRun('candidate_changed');

@@ -70,6 +70,8 @@ for(const cut of ['write','file sync','artifact dir sync','workspace dir sync','
 // All check facts are inserted as fictional DB observations. Nothing launches a
 // subprocess, talks to a supervisor, reads real credentials, or opens a socket.
 const { Store }=await import('../src/store.mjs');
+const { freezeRequirements, isCheckStillPermitted, recordFrozenRequirements }=await import('../src/delegated-frozen-requirements.mjs');
+const { scheduleCommittedVerification }=await import('../src/delegated-verification-followup.mjs');
 const BASE='1'.repeat(40), DIFF='2'.repeat(64), SEAL='art_fixture_patch';
 const SUBJECT='fixture-subject';
 const STAMP='2026-01-01T00:00:00.000Z';
@@ -159,6 +161,66 @@ function fixture(t) {
   };
   return {store,a,b,add,finish,attempt,workspace,captured,upload,reopen};
 }
+
+test('RevocationAndTerminalCommitOrder: a copied candidate exit is usable only under commit-time owner authority',async t=>{
+  for(const change of ['withdraw','definition','unavailable','after commit']) await t.test(change,async sub=>{
+    const f=fixture(sub), requestId='fixture-finisher-b', repo='fixture/patches';
+    const ownerConfig=(firstArg='fixture-first.test.mjs',first=true)=>({
+      [repo]:{verification_plan:{id:'fixture-plan',version:1,checks:first?['first','last']:['last']},
+        checks:{first:{argv:['node','--test',firstArg]},last:{argv:['node','--test','fixture-last.test.mjs']}}}
+    });
+    const frozen=freezeRequirements(f.store.get(requestId).assignment,ownerConfig());
+    f.store.transaction(()=>recordFrozenRequirements(f.store.db,requestId,frozen));
+    const reportId=f.finish().receipt_id, tree='4'.repeat(64), input='5'.repeat(64);
+    const candidate={state:'materialized',request_id:requestId,report_id:reportId,
+      base_sha:BASE,patch_sha256:DIFF,tree_digest:tree,execution_input_sha256:input,
+      materialized_path:'/fictional-w5/candidate'};
+    f.store.db.prepare(`UPDATE delegated_results SET fields=json_set(fields,'$.candidate',json(?))
+      WHERE request_id=? AND report_id=?`).run(JSON.stringify(candidate),requestId,reportId);
+    let current=ownerConfig();
+    const changePolicy=()=>{
+      current=change==='definition'?ownerConfig('fixture-replacement.test.mjs'):
+        change==='unavailable'?null:ownerConfig(undefined,false);
+    };
+    const view=()=>f.store.get(requestId).report.delegated_result;
+    assert.equal(view().verification.reason,'verification_pending');
+    const calls=[];
+    const result=await scheduleCommittedVerification(f.store,{requestId,reportId,readRequirements:()=>frozen,
+      stillPermitted:check=>{
+        if(!current) throw new Error('synthetic owner policy unreadable');
+        return isCheckStillPermitted(frozen,current,check);
+      },
+      readTreeDigest:()=>tree,
+      runCheck:async ({check_id})=>{
+        calls.push(check_id);
+        assert.equal(view().verification.reason,'verification_pending');
+        // Both exact synthetic exits have been produced. The preceding check
+        // may no longer be authorized when the aggregate is consumed.
+        if(check_id==='last'&&change!=='after commit') changePolicy();
+        return {state:'exited',exit_code:0,execution_input_sha256:input};
+      }
+    });
+    assert.deepEqual(calls,['first','last']);
+    const saved=view(), replay=f.store.get(requestId).report.receipt_id;
+    const obligation=saved.obligations.find(o=>o.kind==='verification');
+    assert.equal(replay,reportId);
+    if(change==='after commit') {
+      assert.equal(result.verification.state,'passed');
+      assert.equal(saved.verification.state,'passed');
+      assert.equal(obligation.state,'done');
+      assert.equal(saved.receipts.e5_check_runs.length,2);
+      changePolicy();
+      assert.deepEqual(view(),saved,'a lawful earlier commit remains historical');
+    } else {
+      assert.equal(saved.verification.state,'not_run');
+      assert.equal(saved.verification.reason,change==='unavailable'?
+        'verification_permission_unavailable':'verification_permission_changed');
+      assert.equal(obligation.state,'unresolved');
+      assert.deepEqual(saved.receipts.e5_check_runs??[],[]);
+    }
+    assert.equal(f.store.db.prepare('SELECT count(*) n FROM check_runs').get().n,0);
+  });
+});
 
 test('BusyVerifierDoesNotLoseOtherFinish: a proved no-start accepts while a different job is busy',t=>{
   const f=fixture(t);
