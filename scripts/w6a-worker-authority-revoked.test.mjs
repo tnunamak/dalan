@@ -62,3 +62,22 @@ test('the start-time sweep settles a job left queued for a worker removed while 
   assert.equal(store.get(orphan).cancelled_reason,'worker_authority_revoked');
   assert.equal(store.get(kept).status,'queued');
 });
+
+// Falsifier for a boot crash loop: the bridge settles removed workers' jobs at every start. A job whose cancel throws
+// must stay queued and be reported, never undo the other settlements or throw out of the settle (which would stop the boot).
+test('a queued job that cannot settle stays queued and is reported, and the others still settle',t=>{
+  const {store,queue}=fixture(t);
+  const good=queue('req_revoked_settles','gone'), bad=queue('req_revoked_cannot_cancel','gone'), kept=queue('req_kept_worker','kept');
+  const cancel=store.cancelInTransaction.bind(store);
+  store.cancelInTransaction=(id,...rest)=>{ if(id===bad) throw new Error('fixture cancel refused'); return cancel(id,...rest); };
+  let report;
+  assert.doesNotThrow(()=>{ report=store.settleRevokedWorkerJobsReport({keep:['kept']}); });
+  assert.deepEqual(report.settled,[good]);
+  assert.deepEqual(report.held.map(h=>[h.request_id,h.worker]),[[bad,'gone']]);
+  assert.match(report.held[0].error,/fixture cancel refused/);
+  const status=id=>store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id).status;
+  assert.equal(status(good),'cancelled');
+  assert.equal(status(bad),'queued','the job that could not settle stays queued for the owner');
+  assert.equal(status(kept),'queued');
+  assert.deepEqual(store.settleRevokedWorkerJobs({keep:['kept']}),[],'the array form never throws either');
+});

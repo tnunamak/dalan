@@ -6373,13 +6373,20 @@ export class Store {
   // Owner removed a worker (v3 W6.1 revocation): every job still queued for it settles `worker_authority_revoked`, through the
   // same cancel path as an owner cancel but with actor system, so the requester reads the reason. Pass `worker` for one removed
   // name, or `keep` (the loaded worker names) to settle queued jobs bound to any name not in it. Claimed rows are never touched.
-  // Returns the settled request ids.
-  settleRevokedWorkerJobs({worker,keep}) { return this.transaction(() => {
+  // Returns the settled request ids; settleRevokedWorkerJobsReport also returns the jobs it could not settle.
+  settleRevokedWorkerJobs(scope) { return this.settleRevokedWorkerJobsReport(scope).settled; }
+  // Each job settles in its own transaction. A job whose cancel throws stays queued (no worker can claim it, since its
+  // worker is gone) and is returned in `held` with the error, so one bad row can neither undo the others nor stop a boot.
+  settleRevokedWorkerJobsReport({worker,keep}) {
     const rows=this.db.prepare("SELECT request_id,target_worker FROM assignments WHERE status='queued' AND target_worker IS NOT NULL").all()
       .filter(row=>worker!==undefined?row.target_worker===worker:!keep.includes(row.target_worker));
-    for(const {request_id} of rows) this.cancelInTransaction(request_id,'worker_authority_revoked','system');
-    return rows.map(row=>row.request_id);
-  }); }
+    const settled=[], held=[];
+    for(const {request_id,target_worker} of rows) {
+      try { this.transaction(()=>this.cancelInTransaction(request_id,'worker_authority_revoked','system')); settled.push(request_id); }
+      catch(error) { held.push({request_id,worker:target_worker,error:String(error?.message??error).slice(0,300)}); }
+    }
+    return {settled,held};
+  }
   cancelIfQueuedInTransaction(id) {
     if(!this.db.isTransaction)throw new Error('transaction_required');
     const pendingWork=this.pullQueue.row(id);

@@ -257,7 +257,16 @@ const workerIdleSourceKey=workerIdle?randomBytes(32):null;
 // An offline worker allow can precede the database. Reconcile named profiles at startup;
 // legacy installations retain their pre-relationship behavior until explicitly enrolled.
 if(!legacyProfile) for(const worker of workers.workers.keys()) ensureWorkerRelationship(store.db,worker);
-if(!legacyProfile) store.settleRevokedWorkerJobs({keep:[...workers.workers.keys()]});
+// A queued job for a removed worker settles at boot. A job that cannot settle stays queued and is reported, never a boot failure.
+let bootRevokedHeld=[];
+if(!legacyProfile) {
+  try {
+    const {settled,held}=store.settleRevokedWorkerJobsReport({keep:[...workers.workers.keys()]});
+    if(settled.length) log({kind:'worker_authority_revoked',count:settled.length,request_ids:settled.slice(0,20)});
+    bootRevokedHeld=held;
+  } catch(error) { bootRevokedHeld=[{request_id:null,worker:null,error:String(error?.message??error).slice(0,300)}]; }
+  for(const item of bootRevokedHeld) log({kind:'worker_authority_revoked_held',...item});
+}
 const ackLedger=new AckLedger(path.join(dataDir,'delivery-acks.db'));
 const notifyLedger=new NotifyLedger(path.join(dataDir,'notify-sent.db'));
 process.on('exit',()=>{try{ackLedger.close();}catch{}try{notifyLedger.close();}catch{}});
@@ -294,6 +303,11 @@ const ownerNotices=ownerAttention({db:store.db,threadId:redeliveryLimits.ownerTh
   // callT3 resolves only on the thread command's own ok:true reply (it throws on a non-zero exit or ok:false), so a resolved
   // send is the thread service's acceptance of the message; its data has no state field of its own.
   send:async({threadId,message,mode})=>({accepted:true,data:await ownerT3.callT3(ownerT3.threadSendArgs({thread:threadId,if_busy:mode}),message)})});
+if(bootRevokedHeld.length) {
+  const lines=bootRevokedHeld.map(h=>`${h.request_id??'(scan)'}${h.worker?` (worker ${h.worker})`:''}: ${h.error}`);
+  void ownerNotices.alert('Dalan attention',`${bootRevokedHeld.length} queued job(s) for a removed worker could not be settled at startup and stay queued. No worker can claim them. Cancel each with \`dalan cancel <id>\`:\n${lines.join('\n')}`,
+    `worker_authority_revoked_held:${bootRevokedHeld.map(h=>h.request_id??'scan').join(',')}`).catch(error=>log({kind:'worker_authority_revoked_alert_failed',error:String(error?.message??error).slice(0,200)}));
+}
 const guardArtifactDownload = createArtifactDownloadGuard({log});
 // Hosted claim credentials currently attest claim identity, not an independently
 // registered attachment recipient route/address. Do not fall back to a published
@@ -1145,8 +1159,9 @@ function sweepSkipped() {
 }
 // A worker removed from workers.json (live, or while the service was stopped) loses its queued jobs: they settle worker_authority_revoked.
 function settleRevokedWorkerJobs(scope) {
-  const ids=store.settleRevokedWorkerJobs(scope);
+  const {settled:ids,held}=store.settleRevokedWorkerJobsReport(scope);
   if(ids.length) log({kind:'worker_authority_revoked',count:ids.length,request_ids:ids.slice(0,20)});
+  for(const item of held) log({kind:'worker_authority_revoked_held',...item});
   for(const requestId of ids) { const waiter=waiters.get(requestId); if(waiter) { waiters.delete(requestId); clearTimeout(waiter.timer); json(waiter.res,200,waitSummary(requestId)); } }
   return ids;
 }
