@@ -48,7 +48,7 @@ async function main() {
       s.db.prepare('VACUUM INTO ?').run(snapshot);
     });
     releaseFirst();releaseFirst=null;
-    await h.waitFor(async()=>(await h.get(f.id)).delivery.some(n=>n.id===eventId&&n.state==='delivered'),'first delivery receipt');
+    await h.waitFor(async()=>(await h.ownerGet(f)).delivery.some(n=>n.id===eventId&&n.state==='delivered'),'first delivery receipt');
     const oldClaim=await h.tool('claim',{request_id:f.id,claimant:'restore-worker',acquisition_id:'restore-before-snapshot'});
     assert.ok(oldClaim.claim_id,'post-snapshot claim failed');
     await h.stop();
@@ -57,7 +57,7 @@ async function main() {
     await h.start();
     await h.waitFor(async()=>{
       if(callbackError)throw callbackError;
-      return (await h.get(f.id)).delivery.some(n=>n.id===eventId&&n.state==='delivered');
+      return (await h.ownerGet(f)).delivery.some(n=>n.id===eventId&&n.state==='delivered');
     },'restored in-flight event replay');
     assert.equal(deliveries.length,1,'durable positive ACK must prevent replay after main DB restore');
     h.inspect(s=>assert.deepEqual({...s.db.prepare('SELECT auth_failures,last_event_2xx_at FROM subscriptions WHERE id=?').get(subscription.id)},callbackSnapshot,'recovering an old ACK must not invent a fresh callback or clear newer failure evidence'));
@@ -71,14 +71,14 @@ async function main() {
     const eventId2=deliveries[1].body.eventId;
     h.inspect(s=>{assert.equal(s.db.prepare('SELECT state FROM notifications WHERE id=?').get(eventId2).state,'sending');s.db.prepare('VACUUM INTO ?').run(snapshot2);});
     releaseFirst();releaseFirst=null;
-    await h.waitFor(async()=>(await h.get(second.id)).delivery.some(n=>n.id===eventId2&&n.state==='delivered'),'second ACK receipt');
+    await h.waitFor(async()=>(await h.ownerGet(second)).delivery.some(n=>n.id===eventId2&&n.state==='delivered'),'second ACK receipt');
     await h.stop();
     await rm(h.dbPath+'-wal',{force:true});await rm(h.dbPath+'-shm',{force:true});
     await rm(join(h.home,'.local/share/dalan/delivery-acks.db'),{force:true});
     await rm(join(h.home,'.local/share/dalan/delivery-acks.db-wal'),{force:true});
     await rm(join(h.home,'.local/share/dalan/delivery-acks.db-shm'),{force:true});
     await copyFile(snapshot2,h.dbPath); await h.start();
-    await h.waitFor(async()=>deliveries.length>=3&&(await h.get(second.id)).delivery.some(n=>n.id===eventId2&&n.state==='delivered'),'ACK-loss retry');
+    await h.waitFor(async()=>deliveries.length>=3&&(await h.ownerGet(second)).delivery.some(n=>n.id===eventId2&&n.state==='delivered'),'ACK-loss retry');
     assert.equal(deliveries.length,3,'losing both DB state and ACK evidence remains at-least-once');
     assert.equal(deliveries[2].body.eventId,eventId2,'ACK-loss retry keeps event ID');
     assert.equal(logicalWakes.size,2,'receiver callback counts are not mock-deduplicated');
@@ -100,7 +100,7 @@ async function main() {
     assert.match((await h.tool('claim',{request_id:f.id,claimant:'rival',acquisition_id:'restore-rival'})).error,/"error":"claim_busy"/,'an independent run must remain fenced');
     const args={request_id:f.id,claim_id:claim.claim_id,outcome:'completed',summary:'restored',result:'one authoritative report'};
     const report=await h.tool('finish',args);assert.ok(report.receipt_id);
-    await h.waitFor(async()=>(await h.get(f.id)).delivery.some(n=>n.kind==='t3'&&n.state==='delivered'),'restored report delivery');
+    await h.waitFor(async()=>(await h.ownerGet(f)).delivery.some(n=>n.kind==='t3'&&n.state==='delivered'),'restored report delivery');
     assert.equal((await h.tool('finish',args)).receipt_id,report.receipt_id);
     h.inspect(s=>{
       for(const table of ['assignments','claims','reports'])assert.equal(s.db.prepare('SELECT count(*) n FROM '+table+' WHERE request_id=?').get(f.id).n,1);
