@@ -156,6 +156,8 @@
   "scripts/upgrade-drain-quiescent-test.mjs": [2,70],
   "scripts/upgrade-release-fixture-test.mjs": [1,50],
   "scripts/w5-admission-contribution-test.mjs": [1,25],
+  "scripts/w6a-bridge-fixture.mjs": [1,50],
+  "scripts/w6a-requester-default-authority.test.mjs": [1,50],
   "scripts/wait-e2e.mjs": [2,50],
   "scripts/work-order-e2e.mjs": [1,25],
   "scripts/worker-break-e2e.mjs": [1,25],
@@ -172,7 +174,5 @@
   "src/get-summary-revisions.test.mjs": [1,10],
   "src/lent-attach.test.mjs": [1,50],
   "src/lent-run.test.mjs": [3,120150],
-  "src/lent-tools.test.mjs": [1,100],
-  "scripts/w6a-bridge-fixture.mjs": [1,50],
-  "scripts/w6a-requester-default-authority.test.mjs": [1,50]
+  "src/lent-tools.test.mjs": [1,100]
 }
