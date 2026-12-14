@@ -80,7 +80,7 @@ try {
   // Only the backups this command made are pruned, to five; hand-named ones stay.
   fs.writeFileSync(path.join(config, 'checks.json.bak-hand'), '{}');
   for (let i = 0; i < 8; i++) applyEnable(planEnable({ repo: 'o/other', checkId: 'unit', argv: ['pytest', `-k${i}`] }), files);
-  const backups = fs.readdirSync(config).filter(n => /^checks\.json\.bak-\d{8}T\d{9}Z$/.test(n));
+  const backups = fs.readdirSync(config).filter(n => /^checks\.json\.bak-\d{8}T\d{9}Z(?:-\d+)?$/.test(n));
   assert.equal(backups.length, 5);
   assert.ok(fs.existsSync(path.join(config, 'checks.json.bak-hand')));
 
