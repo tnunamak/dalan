@@ -9,7 +9,7 @@ import { materialize } from '../src/patch-apply.mjs';
 import { loadStewardPolicy, validateStewardPolicy } from '../src/steward-policy.mjs';
 import { acquirePassLock, openRecord, readLastPass } from '../src/steward-record.mjs';
 import { checkKey, requestIdFor, runStewardPass } from '../src/steward.mjs';
-import { buildFixCommit } from '../src/steward-git.mjs';
+import { buildFixCommit, changesOnBase } from '../src/steward-git.mjs';
 import { failureBrief, failureExcerpt, isStandIn, normalizeCheck, stripAbsolutePaths } from '../src/steward-github.mjs';
 import { createStewardOps, stewardCommand } from '../src/steward-cli.mjs';
 import { ownerStatuses, scanOwnerReceipts } from '../src/steward-receipts.mjs';
@@ -95,8 +95,8 @@ const check = (name, state = 'failed', workflow = null) => ({ name, workflow, st
 const pull = (id, headSha, extra = {}) => ({ number: 1, head: `dalan/${id}`, headSha, base: 'main', state: 'open', merged: false, mergeable: 'mergeable', url: `https://github.com/${REPO}/pull/${extra.number ?? 1}`, checks: [], ...extra });
 
 function world({ repos, start = '2026-12-14T00:00:00Z' }) {
-  const w = { clock: new Date(start), jobs: new Map(), owned: new Set(), pulls: new Map(), baseFailing: new Set(), calls: { materialize: [], submit: [], applyFix: [], decide: [], baseFailures: [], failureBrief: 0, getJob: [], scan: [], mergeInputs: [] },
-    baseTip: sha('base-tip-1'), evidence: true,
+  const w = { clock: new Date(start), jobs: new Map(), owned: new Set(), pulls: new Map(), baseFailing: new Set(), calls: { materialize: [], submit: [], applyFix: [], decide: [], baseFailures: [], failureBrief: 0, getJob: [], scan: [], mergeInputs: [], changesOnBase: [] },
+    baseTip: sha('base-tip-1'), evidence: true, onBase: false,
     grant: 'grant-1', submitted: new Map(), nextPr: 1, failSubmit: 0 };
   w.policy = policyOf(repos);
   w.dir = scratch('record');
@@ -117,6 +117,7 @@ function world({ repos, start = '2026-12-14T00:00:00Z' }) {
     listPulls: async repo => structuredClone(w.pulls.get(repo) ?? []),
     baseFailures: async (repo, branch) => { w.calls.baseFailures.push([repo, branch]); return w.baseFailing; },
     failureBrief: async () => { w.calls.failureBrief++; return w.evidence ? { text: 'FAILED: expected 1 to equal 2 at src/a.test.js:3', evidence: true } : { text: '### unit\n(the log could not be read: HTTP 404)', evidence: false }; },
+    changesOnBase: async (repo, entry, item) => { w.calls.changesOnBase.push(item.number); return w.onBase; },
     grantFingerprint: () => w.grant,
     materialize: async args => { w.calls.materialize.push(args); return w.materializeImpl(args); },
     buildFix: async args => { w.calls.applyFix.push(args); return w.applyImpl(args); },
@@ -440,7 +441,7 @@ test('a merge records applied once for the patch job; a fix kept for the owner i
   assert.deepEqual(off.calls.decide, []);
 });
 
-test('a close without a merge records not_useful once for the patch; a later merge still records applied', async () => {
+test('a close without a merge records applied only when the base already holds the changes, and otherwise records nothing', async () => {
   const w = world({ repos: { [REPO]: repoEntry({ repair: repair() }) } });
   const head = await publishAndWatch(w, 'job-closed-1', { checks: [check('unit')] });
   await w.pass();
@@ -448,37 +449,49 @@ test('a close without a merge records not_useful once for the patch; a later mer
   w.finishFix(fixId, head);
   await w.pass();
   assert.equal(w.calls.applyFix.length, 1);
+  // Closed, and its changes are not on the base (or git cannot tell): no decision, now or on a later pass.
   w.pulls.set(REPO, [pull('job-closed-1', sha('x'), { state: 'closed' })]);
-  const closed = await w.pass();
-  const note = 'pull request #1 closed without merge';
-  assert.deepEqual(w.calls.decide.map(call => [call[0], call[1], call[2]]).sort(), [['job-closed-1', 'not_useful', note]]);
-  assert.equal(closed.counts.decided, 1);
-  // A repeat pass writes nothing.
+  for (const answer of [false, null, false]) {
+    w.onBase = answer;
+    const closed = await w.pass();
+    assert.deepEqual(closed.actions, []);
+  }
+  assert.deepEqual(w.calls.decide, []);
+  assert.deepEqual(w.calls.changesOnBase, [1, 1, 1]);
+  // The changes reach the base later (folded into another pull request that merged): applied, for the patch job.
+  w.onBase = true;
+  const landed = await w.pass();
+  const note = 'pull request #1 closed; its changes are on main';
+  assert.deepEqual(w.calls.decide.map(call => [call[0], call[1], call[2]]), [['job-closed-1', 'applied', note]]);
+  assert.equal(landed.counts.decided, 1);
+  // A repeat pass asks git nothing and writes nothing.
   const rows = JSON.stringify(w.record.all());
   const again = await w.pass();
-  assert.equal(w.calls.decide.length, 1);
   assert.deepEqual(again.actions, []);
+  assert.equal(w.calls.changesOnBase.length, 4);
+  assert.equal(w.calls.decide.length, 1);
   assert.equal(JSON.stringify(w.record.all()), rows);
-  // Reopened and merged: applied is appended, once.
+  // Reopened and merged later: nothing more, applied is already recorded.
   w.pulls.set(REPO, [pull('job-closed-1', sha('y'), { merged: true, state: 'merged' })]);
   await w.pass();
-  await w.pass();
-  assert.deepEqual(w.calls.decide.slice(1).map(call => [call[0], call[1]]), [['job-closed-1', 'applied']]);
-  assert.equal(w.calls.decide.length, 2);
+  assert.equal(w.calls.decide.length, 1);
 
-  // A pull request the steward never published or fixed gets no decision when it closes.
+  // A pull request the steward never published or fixed gets no decision when it closes, and git is not asked.
   const other = world({ repos: { [REPO]: repoEntry() } });
+  other.onBase = true;
   other.pulls.set(REPO, [pull('job-unknown-1', sha('z'), { state: 'closed' })]);
   await other.pass();
   assert.deepEqual(other.calls.decide, []);
+  assert.deepEqual(other.calls.changesOnBase, []);
 
   // A dry run reports and writes nothing.
   const dry = world({ repos: { [REPO]: repoEntry() } });
   dry.addJob(finishedJob('job-dry-close-1'));
   await dry.pass();
   dry.pulls.set(REPO, [pull('job-dry-close-1', sha('q'), { state: 'closed' })]);
-  const preview = await dry.pass({ dryRun: true });
-  assert.deepEqual(preview.actions.map(item => item.result), ['would_record_not_useful']);
+  assert.deepEqual((await dry.pass({ dryRun: true })).actions.map(item => item.result), ['would_leave_undecided (closed; its changes are not on the base)']);
+  dry.onBase = true;
+  assert.deepEqual((await dry.pass({ dryRun: true })).actions.map(item => item.result), ['would_record_applied']);
   assert.deepEqual(dry.calls.decide, []);
 });
 
@@ -1385,6 +1398,38 @@ test('a sealed patch that does not apply, changes nothing or carries a secret is
   assert.throws(() => buildFixCommit({ ...input, patchBytes: secret }), /scan/);
   assert.equal(git(bare, 'rev-parse', 'refs/heads/dalan/job-refuse-1'), base);
   assert.equal(git(clone, 'for-each-ref', 'refs/dalan/fix-ready'), '', 'nothing was kept');
+});
+
+test('a closed pull request counts as landed only when merging it into the base would change nothing', () => {
+  const { bare, clone } = repoFixture('onbase');
+  // Work made in another clone, pushed only as the pull request ref GitHub keeps after a branch is deleted.
+  const other = scratch('onbase-other');
+  spawnSync('git', ['clone', '-q', bare, other]);
+  for (const [key, value] of [['user.name', 'Fixture Owner'], ['user.email', 'owner@example.test']]) git(other, 'config', key, value);
+  fs.writeFileSync(path.join(other, 'b.txt'), 'new file\n');
+  git(other, 'add', '-A'); git(other, 'commit', '-qm', 'work');
+  fs.writeFileSync(path.join(other, 'a.txt'), 'one\ntwo\n');
+  git(other, 'commit', '-qam', 'more work');
+  const head = git(other, 'rev-parse', 'HEAD');
+  git(other, 'push', '-q', 'origin', 'HEAD:refs/pull/7/head');
+  const ask = () => changesOnBase({ clone, remote: 'origin', base: 'main', number: 7, headSha: head });
+  assert.equal(ask(), false, 'the base does not hold the work yet');
+  // The same changes land on main as one squashed commit made elsewhere, after other work.
+  fs.writeFileSync(path.join(clone, 'c.txt'), 'unrelated\n');
+  git(clone, 'add', '-A'); git(clone, 'commit', '-qm', 'unrelated');
+  fs.writeFileSync(path.join(clone, 'b.txt'), 'new file\n');
+  fs.writeFileSync(path.join(clone, 'a.txt'), 'one\ntwo\n');
+  git(clone, 'add', '-A'); git(clone, 'commit', '-qm', 'squashed');
+  git(clone, 'push', '-q', 'origin', 'HEAD:refs/heads/main');
+  assert.equal(ask(), true);
+  // Main then changes one of those lines again: the work is no longer all there.
+  fs.writeFileSync(path.join(clone, 'a.txt'), 'one\nthree\n');
+  git(clone, 'commit', '-qam', 'changed again');
+  git(clone, 'push', '-q', 'origin', 'HEAD:refs/heads/main');
+  assert.equal(ask(), false);
+  // A head that cannot be fetched, or a bad input: git cannot tell.
+  assert.equal(changesOnBase({ clone, remote: 'origin', base: 'main', number: 8, headSha: 'f'.repeat(40) }), null);
+  assert.equal(changesOnBase({ clone, remote: 'origin', base: 'main', number: 7, headSha: 'nope' }), null);
 });
 
 // ---------------------------------------------------------------- materialize into a named base branch
