@@ -725,10 +725,34 @@ async function main() {
         if(!json) { result=`Verified ${work}: input ${result.input_tree}, output ${result.output_tree} (${result.verification_id}). Accept it with dalan accept ${work}.`; plainOutput=true; }
         break;
       }
-      result=localAttachmentCommand(args);
-      if(!json) {
-        const lines=[`Local preview for ${result.repo}. Nothing sent; sending is not available.`,
+      const operatorHeaders=()=>({'x-operator-key':operator()});
+      let routeAvailable=false,recipient=null;
+      if(args[0]==='preview') {
+        // A bridge that is down or older only means the preview says sending is unavailable.
+        try { routeAvailable=(await request('/requester-capabilities','GET',undefined,{},5000)).local_attachment_route==='bridge-workspace'; } catch {}
+        const named=args.indexOf('--worker');
+        if(routeAvailable&&named>0&&typeof args[named+1]==='string')
+          try { recipient=(await request(`/local-attachments/recipient?worker=${encodeURIComponent(args[named+1])}`,'GET',undefined,operatorHeaders(),5000)).recipient; } catch {}
+      }
+      const bridge={request:(route,method,payload)=>request(route,method,payload,operatorHeaders()),
+        // The same owner receipt submit writes, so get, wait and result work for the sent job.
+        ownerToken:(id,body)=>{
+          let saved=null;try{saved=receipt(id);}catch(error){if(error.code!=='ENOENT')throw error;}
+          if(saved&&saved.body!==undefined&&JSON.stringify(canonical(JSON.parse(saved.body)))!==JSON.stringify(canonical(body)))
+            throw Object.assign(new Error('request_id conflict with local receipt'),{local_code:'receipt_conflict'});
+          return (saved??writeReceipt(id,randomBytes(32).toString('hex'),JSON.stringify(body),'none',false,false,{source:'agent'},producerId())).token;
+        }};
+      result=await localAttachmentCommand(args,{routeAvailable,recipient,bridge});
+      if(!json&&args[0]==='send') {
+        result=[`Sent ${result.request_id} to ${result.worker} with local changes. Binding ${result.binding_sha256}, readable until ${new Date(result.expires_at).toISOString()}.`,
+          ...result.selected.map(({path,disposition})=>`Include ${path}: ${disposition}`),
+          ...result.omitted.map(({path,reason})=>`Omit ${path}: ${reason.replaceAll('_',' ')}`)].join('\n');plainOutput=true;
+      } else if(!json&&args[0]!=='preview') {
+        result=JSON.stringify(result,null,2);plainOutput=true;
+      } else if(!json) {
+        const lines=[`Local preview for ${result.repo}. Nothing sent; ${result.send_available?'this bridge can send it with dalan attachment send':'sending is not available'}.`,
           `Manifest ${result.manifest_sha256} (${result.patch_bytes} patch bytes)`,
+          ...(result.recipient_principal?[`Recipient ${result.worker}: ${result.recipient_principal}`]:[]),
           ...result.selected.map(({path,disposition})=>`Include ${path}: ${disposition}`),
           ...result.omitted.map(({path,reason})=>`Omit ${path}: ${reason.replaceAll('_',' ')}`)];
         result=lines.join('\n');plainOutput=true;

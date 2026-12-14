@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import { localAttachmentCommand } from '../src/local-attachment-cli.mjs';
 
 const tree='a'.repeat(40), manifestHash='b'.repeat(64);
-test('explicit preview captures once; a send is typed unavailable without touching capture or policy',()=>{
+test('explicit preview captures once; a send is typed unavailable without touching capture or policy',async()=>{
   let reads=0,captures=0;
   const deps={cwd:'/fixture',readPolicy(){reads++;return {paths:['local-config']};},capture(options){
     captures++;assert.deepEqual(options,{checkout:'/fixture',repo:'example/repo',publishedBase:tree,
@@ -21,11 +21,15 @@ test('explicit preview captures once; a send is typed unavailable without touchi
   assert.deepEqual(preview.selected,[{path:'note.txt',disposition:'modified'}]);
   assert.deepEqual(preview.omitted,[{path:'local-config/settings.json',reason:'withheld_path'}]);
   assert.doesNotMatch(JSON.stringify(preview),/ordinary fixture bytes/);
-  assert.throws(()=>localAttachmentCommand(['send','--work','req_fixture','--confirm-manifest',manifestHash],deps),
+  const fullSend=['send','--work','req_fixture','--file','job.json','--worker','dot','--repo','example/repo','--base',tree,
+    '--path','note.txt','--confirm-manifest',manifestHash,'--confirm-recipient','principal-0'];
+  await assert.rejects(localAttachmentCommand(fullSend,deps),
     error=>error.local_code==='local_attachment_send_unavailable'&&
       /Nothing was read or sent\. No fallback was attempted\./.test(error.message)&&
       /published commit and worker you have explicitly approved/.test(error.message));
   assert.throws(()=>localAttachmentCommand(['send','--work','req_fixture'],deps),{local_code:'invalid_attachment_arguments'});
+  assert.throws(()=>localAttachmentCommand(['send','--work','req_fixture','--confirm-manifest',manifestHash],deps),{local_code:'invalid_attachment_arguments'});
+  assert.throws(()=>localAttachmentCommand(['revoke','--work','req_fixture'],deps),{local_code:'local_attachment_send_unavailable'});
   assert.throws(()=>localAttachmentCommand(['preview','--repo','example/repo','--base',tree],deps),{local_code:'invalid_attachment_arguments'});
   assert.equal(reads,1);assert.equal(captures,1);
 });
@@ -65,7 +69,7 @@ test('CLI preview produces only metadata from a real inert Git fixture',t=>{
   assert.doesNotMatch(empty.stdout,/stone/);
   assert.equal(empty.stdout.includes(repo),false);
   const send=cli('send','--work','req_fixture','--confirm-manifest',p.manifest_sha256,'--json');
-  assert.equal(send.status,1);assert.equal(JSON.parse(send.stderr).code,'local_attachment_send_unavailable');
+  assert.equal(send.status,1);assert.equal(JSON.parse(send.stderr).code,'invalid_attachment_arguments');
   assert.equal(git('rev-parse','HEAD'),base);
 });
 
@@ -106,4 +110,37 @@ test('preview guidance counts only kept manifest rows and never turns them into 
     assert.doesNotMatch(JSON.stringify(outcome),/fixture text kept local|private-fixture-checkout|authorization/);
     assert.doesNotMatch(JSON.stringify(outcome.guidance),/note\.txt|local-settings\.txt|example\/repo/);
   }
+});
+
+test('send captures twice around the recipient lookup and submits only the confirmed snapshot',async()=>{
+  const job={schema_version:1,request_id:'req_fixture',brief:'b',expected_output:'e',execution_scope:'read-only',inputs:[{github_repo:'example/repo',base_sha:tree}]};
+  const snapshots=[];
+  const deps=(manifests,principal='principal-1')=>{
+    const calls=[];
+    return {calls,cwd:'/private-fixture-checkout',now:()=>1_000,readPolicy:()=>({paths:[]}),readFile:()=>Buffer.from(JSON.stringify(job)),
+      capture(){const m=manifests.shift();snapshots.push(m);return {patch:Buffer.from('fixture patch bytes'),manifest_sha256:m,
+        manifest:{patch_sha256:'c'.repeat(64),entries:[{path:'note.txt',disposition:'modified'}],omissions:[]}};},
+      bridge:{request:async(route,method,payload)=>{calls.push({route,method,payload});
+        if(route.startsWith('/local-attachments/recipient'))return {recipient:{principal,route:'bridge-workspace'},max_expires_in_ms:48*3600000};
+        return {request_id:'req_fixture',local_attachment:{binding_sha256:'d'.repeat(64),expires_at:1_000+3600000}};},
+        ownerToken:async()=>'owner-token'}};
+  };
+  const argv=hours=>['send','--work','req_fixture','--file','job.json','--worker','dot','--repo','example/repo','--base',tree,
+    '--path','note.txt','--confirm-manifest',manifestHash,'--confirm-recipient','principal-1',...(hours?['--expires-in-hours',hours]:[])];
+  const ok=deps([manifestHash,manifestHash]);
+  const sent=await localAttachmentCommand(argv('1'),ok);
+  assert.equal(sent.sent,true);assert.equal(sent.binding_sha256,'d'.repeat(64));
+  const submit=ok.calls.find(c=>c.route==='/local-attachments/submit').payload;
+  assert.equal(submit.execution,'host');assert.equal(submit.approval.expires_at,1_000+3600000);
+  assert.equal(Buffer.from(submit.patch_base64,'base64').toString(),'fixture patch bytes');
+  assert.doesNotMatch(JSON.stringify(sent),/fixture patch bytes|private-fixture-checkout/);
+  const changed=deps([manifestHash,'e'.repeat(64)]);
+  await assert.rejects(localAttachmentCommand(argv(),changed),{local_code:'attachment_snapshot_changed'});
+  assert.equal(changed.calls.some(c=>c.route==='/local-attachments/submit'),false);
+  const stranger=deps([manifestHash,manifestHash],'principal-2');
+  await assert.rejects(localAttachmentCommand(argv(),stranger),{local_code:'attachment_recipient_mismatch'});
+  assert.equal(stranger.calls.some(c=>c.route==='/local-attachments/submit'),false);
+  const tooLong=deps([manifestHash,manifestHash]);
+  await assert.rejects(localAttachmentCommand(argv('49'),tooLong),{local_code:'attachment_invalid_expiry'});
+  assert.equal(tooLong.calls.some(c=>c.route==='/local-attachments/submit'),false);
 });
