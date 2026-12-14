@@ -1,0 +1,130 @@
+// The witness checkpoint (docs/design/target-architecture-v3.md, W6.4 "Deprovision and disaster recovery"). A checkpoint is a small signed record of
+// what the bridge database held when a copy was made: the issuer key generation, the schema, and a digest of the committed history. It is kept in a
+// folder outside the bridge home (DALAN_WITNESS_DIR), signed with a key that lives only there, and chained to the checkpoint before it.
+// A restore is allowed only when the copy matches the newest checkpoint exactly, so a stale copy, a copy from another issuer, or a copy made
+// before newer history was committed is refused ("archive only") instead of becoming the current database.
+//
+// What the digest covers: assignments (id, payload hash, creation time, whether cancelled), claims and reports (the result receipts). It does not
+// cover grants and revocations kept in as.sqlite, owner receipts or artifacts; the docs say so.
+import fs from 'node:fs';
+import path from 'node:path';
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
+import { readEnv } from './env.mjs';
+
+const KEEP = 200;
+// Where checkpoints live: DALAN_WITNESS_DIR, which should be on another disk or under another account to be a separate custody. The default is a
+// folder beside the Dalan folders, outside every one of them, and is enough to refuse a stale or foreign copy but not to survive losing the disk.
+export const witnessRootFor = home => readEnv('DALAN_WITNESS_DIR') || path.join(home, '.local/share/dalan-witness');
+const TABLES = [
+  ['assignments', ['request_id', 'payload_hash', 'created_at', 'cancelled_at IS NOT NULL'], 'request_id'],
+  ['claims', ['claim_id', 'request_id'], 'claim_id'],
+  ['reports', ['receipt_id', 'request_id', 'outcome'], 'receipt_id'],
+];
+const refuse = (code, message) => Object.assign(new Error(`${code}: ${message}`), { code });
+
+// What a database file holds, read without changing it. `digest` changes if any covered row is added, removed or changed.
+export function historyState(file) {
+  const db = new DatabaseSync(file, { readOnly: true });
+  try {
+    const hash = createHash('sha256'), counts = {};
+    let newest = null;
+    for (const [table, columns, order] of TABLES) {
+      counts[table] = 0;
+      if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table)) continue;
+      for (const row of db.prepare(`SELECT ${columns.map((c, i) => `${c} AS c${i}`).join(',')} FROM ${table} ORDER BY ${order}`).iterate()) {
+        hash.update(`${table}\x1f${columns.map((_, i) => String(row[`c${i}`])).join('\x1f')}\n`);
+        counts[table] += 1;
+        if (table === 'assignments' && (newest === null || row.c2 > newest)) newest = row.c2;
+      }
+    }
+    return { schema: db.prepare('PRAGMA user_version').get().user_version, high_water: { ...counts, newest_created_at: newest }, history_digest: hash.digest('hex') };
+  } finally { db.close(); }
+}
+
+// The issuer key generation: the id of the signing key the built-in authorization server uses now. Null when there is none to name.
+export function issuerGeneration(configRoot) {
+  if (!configRoot) return null;
+  try { const kid = JSON.parse(fs.readFileSync(path.join(configRoot, 'as-jwks.json'), 'utf8')).signing_kid; return typeof kid === 'string' ? kid : null; } catch { return null; }
+}
+
+export const defaultWitnessRoot = dbFile => `${path.dirname(path.resolve(dbFile))}-witness`;
+export const homeIdOf = dbFile => createHash('sha256').update(path.join(fs.realpathSync(path.dirname(path.resolve(dbFile))), path.basename(dbFile))).digest('hex').slice(0, 16);
+
+const sha = text => createHash('sha256').update(text).digest('hex');
+const sign = (key, record) => createHmac('sha256', key).update(JSON.stringify(record)).digest('base64');
+const nameOf = generation => `checkpoint-${String(generation).padStart(10, '0')}.json`;
+const listNames = dir => { try { return fs.readdirSync(dir).filter(name => /^checkpoint-\d{10}\.json$/.test(name)).sort(); } catch { return []; } };
+
+function witnessKey(dir, create) {
+  const file = path.join(dir, 'witness.key');
+  if (!fs.existsSync(file)) {
+    if (!create) return null;
+    fs.writeFileSync(file, randomBytes(32), { flag: 'wx', mode: 0o600 });
+  }
+  const stat = fs.lstatSync(file);
+  if (!stat.isFile() || (stat.mode & 0o777) !== 0o600 || fs.statSync(file).size !== 32) return null;
+  return fs.readFileSync(file);
+}
+
+function readRecord(dir, name, key) {
+  let text, parsed;
+  try { text = fs.readFileSync(path.join(dir, name), 'utf8'); parsed = JSON.parse(text); } catch { return null; }
+  const { mac, ...record } = parsed;
+  if (typeof mac !== 'string') return null;
+  const want = Buffer.from(sign(key, record)), have = Buffer.from(mac);
+  if (want.length !== have.length || !timingSafeEqual(want, have) || nameOf(record.witness_generation) !== name) return null;
+  return { record, text };
+}
+
+// Write the next checkpoint for the home. `state` is `historyState` of the copy that was just made. Throws `witness_unavailable` when the
+// folder cannot be used; the caller must then discard the copy, because a copy without a checkpoint could never be restored.
+export function writeWitness(witnessRoot, homeId, { kind, state, issuer, copy }) {
+  const dir = path.join(witnessRoot, homeId);
+  try {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const key = witnessKey(dir, true);
+    if (!key) throw new Error('the witness key is damaged or not mode 0600');
+    const names = listNames(dir), last = names.length ? readRecord(dir, names.at(-1), key) : null;
+    if (names.length && !last) throw new Error(`the newest checkpoint ${names.at(-1)} does not verify`);
+    const record = { v: 1, home_id: homeId, witness_generation: (last?.record.witness_generation ?? 0) + 1, prev: last ? sha(last.text) : null, at: new Date().toISOString(), kind,
+      schema: state.schema, issuer_generation: issuer, high_water: state.high_water, history_digest: state.history_digest, copy };
+    const file = path.join(dir, nameOf(record.witness_generation)), temp = `${file}.tmp-${process.pid}`;
+    fs.writeFileSync(temp, JSON.stringify({ ...record, mac: sign(key, record) }), { flag: 'wx', mode: 0o600 });
+    const fd = fs.openSync(temp, 'r'); try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+    fs.renameSync(temp, file);
+    const dirFd = fs.openSync(dir, 'r'); try { fs.fsyncSync(dirFd); } finally { fs.closeSync(dirFd); }
+    for (const old of listNames(dir).slice(0, -KEEP)) fs.unlinkSync(path.join(dir, old));
+    return record;
+  } catch (error) {
+    throw refuse('witness_unavailable', `could not record the witness checkpoint in ${dir}: ${error.message}. Make ${witnessRoot} writable (set DALAN_WITNESS_DIR to move it), then try again.`);
+  }
+}
+
+// The newest checkpoint, after checking its signature and its link to the one before it.
+export function latestWitness(witnessRoot, homeId) {
+  const dir = path.join(witnessRoot, homeId), names = listNames(dir);
+  if (!names.length) throw refuse('restore_witness_missing', `there is no witness checkpoint for this home in ${dir}. Without one Dalan cannot show that this copy is the latest state, so it is archive-only: nothing was changed. Open it read-only with \`dalan restore FILE --archive OUT\`, or take a new checkpoint with \`dalan backup\` while the database is healthy.`);
+  const key = witnessKey(dir, false);
+  const newest = key ? readRecord(dir, names.at(-1), key) : null;
+  if (!newest) throw refuse('restore_witness_invalid', `the newest witness checkpoint in ${dir} is missing its signing key, damaged or not signed by it; it is not trusted. Nothing was changed.`);
+  if (newest.record.prev !== null && names.length > 1) {
+    const before = readRecord(dir, names.at(-2), key);
+    if (!before || sha(before.text) !== newest.record.prev || before.record.witness_generation + 1 !== newest.record.witness_generation) throw refuse('restore_witness_invalid', `the witness checkpoints in ${dir} do not chain (one is missing or changed); the newest is not trusted. Nothing was changed.`);
+  }
+  return newest.record;
+}
+
+// Decide whether `candidate` (a `historyState`) may replace the live database. `live` is the live database's state, or null when it is gone
+// or unreadable (disaster recovery). Returns the checkpoint used, or throws a typed refusal; the files are never touched here.
+export function checkRestore({ witnessRoot, homeId, candidate, issuer, live }) {
+  const witness = latestWitness(witnessRoot, homeId);
+  if (witness.issuer_generation !== issuer) throw refuse('restore_issuer_mismatch', `this home's issuer key generation is ${issuer ?? 'none'}, but the checkpoint was taken at ${witness.issuer_generation ?? 'none'}. A copy from another issuer generation cannot carry the old authority forward. Nothing was changed.`);
+  if (candidate.history_digest !== witness.history_digest) {
+    throw refuse('restore_witness_mismatch', `this copy is not the state the newest checkpoint (generation ${witness.witness_generation}, ${witness.at}) recorded: it holds ${candidate.high_water.assignments} jobs and the checkpoint ${witness.high_water.assignments}. A stale or foreign copy is archive-only, never the current database. Nothing was changed. Open it read-only with \`dalan restore FILE --archive OUT\`.`);
+  }
+  if (live && live.history_digest !== witness.history_digest) {
+    throw refuse('rollback_past_new_commit', `the live database holds history newer than this copy (${live.high_water.assignments} jobs, ${live.high_water.claims} claims, ${live.high_water.reports} reports now; ${witness.high_water.assignments}, ${witness.high_water.claims}, ${witness.high_water.reports} in the copy). Going back would discard accepted rows, which Dalan never does. Nothing was changed. Keep the new version and repair forward, or read the old copy with \`dalan restore FILE --archive OUT\`.`);
+  }
+  return witness;
+}

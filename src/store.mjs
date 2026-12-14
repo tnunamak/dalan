@@ -24,6 +24,7 @@ import { LEGACY_PROFILE, canSee, resolveWorker, destinationDisclosure, destinati
 import { TRUST } from './execution.mjs';
 import { inferWorkerReport, observeTransition } from './failure-type.mjs';
 import { backupBeforeMigration } from './pre-migration-backup.mjs';
+import { ownerKeyRequired, snapshotKey } from './upgrade-snapshot.mjs';
 import { schemaRefusalFix } from './db-backup.mjs';
 import { ownerAccessError, refusalText } from './requester-advice.mjs';
 import { homeOwnerTokens, readOwnerSecret } from './owner-capability.mjs';
@@ -561,14 +562,22 @@ export class Store {
       this.db.exec('PRAGMA busy_timeout=30000');
       const version = this.db.prepare('PRAGMA user_version').get().user_version;
       if (version > SUPPORTED_SCHEMA_VERSION) throw unsupportedSchemaVersion(version,this.dbPath);
-      // An upgrade of an existing database keeps a consistent pre-upgrade copy first; a new or in-memory one has nothing to keep.
+      // An upgrade of an existing database keeps a consistent pre-upgrade copy first, encrypted to the owner's storage key; a new or in-memory one has nothing to keep.
+      // The storage lock comes first so the key is read (or, for a database old enough to have none, created) before the copy is made.
       const filename=databasePath(file);
-      if (version > 0 && version < SUPPORTED_SCHEMA_VERSION && filename) backupBeforeMigration(this.db,filename,version);
       storage = acquireSubscriptionStorage(file);
       const current = this.db.prepare('PRAGMA user_version').get().user_version;
       if (current > SUPPORTED_SCHEMA_VERSION) throw unsupportedSchemaVersion(current,this.dbPath);
       const hasStorage = !!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='subscription_storage_meta'").get();
-      this.subscriptionCodec = new SubscriptionCodec(storage.key ?? storage.loadKey(current >= 52 || hasStorage));
+      const upgrading = current > 0 && current < SUPPORTED_SCHEMA_VERSION && !!filename;
+      let storageKey;
+      try { storageKey = storage.key ?? storage.loadKey(current >= 52 || hasStorage); }
+      catch (error) { if (upgrading) throw ownerKeyRequired(`${error.message}, so the database was not upgraded.`); throw error; }
+      if (upgrading) {
+        const { configDir, witnessDir } = options.upgradeSnapshot ?? {};
+        backupBeforeMigration(this.db,filename,current,{key:snapshotKey(storageKey),witnessRoot:witnessDir,configRoot:configDir});
+      }
+      this.subscriptionCodec = new SubscriptionCodec(storageKey);
       this.db.exec(`PRAGMA secure_delete=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA recursive_triggers=ON; PRAGMA busy_timeout=5000;
         CREATE TABLE IF NOT EXISTS assignments (request_id TEXT PRIMARY KEY, payload TEXT NOT NULL, payload_hash TEXT NOT NULL, thread_id TEXT NOT NULL, environment_id TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'queued', created_at TEXT NOT NULL, cancelled_at TEXT);
         CREATE TABLE IF NOT EXISTS claims (request_id TEXT PRIMARY KEY REFERENCES assignments(request_id), claimant TEXT NOT NULL, claim_id TEXT NOT NULL UNIQUE, claimed_at TEXT NOT NULL);

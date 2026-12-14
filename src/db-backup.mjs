@@ -1,12 +1,16 @@
 // Backup and restore of the bridge database file (`dalan backup`, `dalan restore`). No server, no network.
-// A copy is made with VACUUM INTO, so it is complete and consistent while the bridge runs. A restore only ever moves the
-// current database aside under a kept name; nothing here deletes a database.
+// A copy is made with VACUUM INTO, so it is complete and consistent while the bridge runs, and a witness checkpoint of its state is recorded outside
+// the home (restore-witness.mjs). A restore stages the copy, checks it, and only then moves the current database aside under a kept name and swaps
+// the copy in, while a fence keeps every other writer out of the Store; nothing here deletes a database.
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { PRE_UPGRADE_SUFFIX, stampOf } from './pre-migration-backup.mjs';
+import { isSealed, openSealed, readOwnerKey, readSealedHeader, snapshotKey } from './upgrade-snapshot.mjs';
+import { checkRestore, defaultWitnessRoot, historyState, homeIdOf, issuerGeneration, writeWitness } from './restore-witness.mjs';
+import { acquireSubscriptionStorage } from './subscription-storage.mjs';
 
 const MANUAL_SUFFIX = /\.backup-(\d{8}T\d{6}Z)(?:-(\d+))?\.bak$/;
 const SIDECARS = ['-wal', '-shm', '-journal'];
@@ -17,6 +21,8 @@ const fail = (code, message) => Object.assign(new Error(message), { code });
 export function inspectDatabase(file, { integrity = false } = {}) {
   let db;
   try {
+    const sealed = readSealedHeader(file);
+    if (sealed) return { schema: sealed.header.schema, has_jobs_table: true, size: fs.statSync(file).size, encrypted: true };
     db = new DatabaseSync(file, { readOnly: true });
     const schema = db.prepare('PRAGMA user_version').get().user_version;
     const tables = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(row => row.name));
@@ -29,7 +35,7 @@ export function inspectDatabase(file, { integrity = false } = {}) {
 }
 
 // `dalan backup`: a consistent copy of the live database at `out`, mode 0600.
-export function backupDatabase(dbFile, { out, now = Date.now() } = {}) {
+export function backupDatabase(dbFile, { out, now = Date.now(), witnessRoot, configRoot = null } = {}) {
   if (!fs.existsSync(dbFile)) throw fail('no_database', `there is no bridge database at ${dbFile}; check DALAN_HOME`);
   const dir = path.dirname(dbFile), base = path.basename(dbFile), stamp = stampOf(now);
   let dest = out ? path.resolve(out) : path.join(dir, `${base}.backup-${stamp}.bak`);
@@ -52,7 +58,11 @@ export function backupDatabase(dbFile, { out, now = Date.now() } = {}) {
     try { fs.unlinkSync(dest); } catch { /* ignore */ }
     throw fail('backup_failed', `the copy at ${dest} did not pass its own check (${info.error ?? info.integrity}); it was removed. Try again.`);
   }
-  return { path: dest, size: info.size, schema: info.schema };
+  // A copy with no checkpoint could never be restored, so a checkpoint that cannot be recorded removes the copy.
+  let witness;
+  try { witness = writeWitness(witnessRoot ?? defaultWitnessRoot(dbFile), homeIdOf(dbFile), { kind: 'backup', state: historyState(dest), issuer: issuerGeneration(configRoot), copy: path.basename(dest) }); }
+  catch (error) { try { fs.unlinkSync(dest); } catch { /* ignore */ } throw fail(error.code ?? 'backup_failed', `${error.message} The copy at ${dest} was removed.`); }
+  return { path: dest, size: info.size, schema: info.schema, witness_generation: witness.witness_generation };
 }
 
 // Pre-upgrade copies and manual backups beside the database (and in `extraDirs`), newest first.
@@ -75,7 +85,7 @@ export function listCopies(dbFile, supported, { extraDirs = [] } = {}) {
       if (anyName && !readable) continue;
       const at = match ? isoOfStamp(match[pre ? 2 : 1]) : stat.mtime.toISOString().replace(/\.\d+Z$/, 'Z');
       entries.push({ path: file, kind: pre ? 'pre-upgrade' : 'backup', at, seq: Number(match?.[pre ? 3 : 2] ?? 0),
-        size: stat.size, schema: info.error ? null : info.schema,
+        size: stat.size, schema: info.error ? null : info.schema, ...(info.encrypted ? { encrypted: true } : {}),
         openable: readable && info.schema <= supported,
         ...(!readable ? { problem: 'not a readable Dalan database' } : info.schema > supported ? { problem: `schema ${info.schema} is newer than this Dalan supports (${supported})` } : {}) });
     }
@@ -102,46 +112,112 @@ function countJobs(file, newerThan) {
   } catch { return null; } finally { db?.close(); }
 }
 
+// Hold the Store still while a restore compares and swaps. The storage lock is the one every Store takes to open, so a bridge that starts now waits
+// for it; the write transaction on the live database keeps out a writer that already has the Store open. Both are held until `release()`.
+function takeFence(dbFile, waitMs) {
+  const storage = acquireSubscriptionStorage(dbFile);
+  let live = null;
+  if (fs.existsSync(dbFile)) {
+    try { live = new DatabaseSync(dbFile); live.exec(`PRAGMA busy_timeout=${waitMs}`); live.exec('BEGIN IMMEDIATE'); }
+    catch (error) {
+      try { live?.close(); } catch { /* ignore */ }
+      live = null;
+      // An unreadable database is the disaster this tool exists for; only a writer that will not let go is a refusal.
+      if (/locked|busy/i.test(error.message)) { storage.release(); throw fail('restore_fence_busy', `restore_fence_busy: another process is writing to ${dbFile}, so nothing was changed. Stop the Dalan service and any other program using this home, then run this command again.`); }
+    }
+  }
+  return { release() { try { live?.exec('ROLLBACK'); } catch { /* ignore */ } try { live?.close(); } catch { /* ignore */ } storage.release(); } };
+}
+
+// The copy as a plain file in a private folder beside the database (so the final step is a rename), whether it was sealed or not.
+function stageCopy(file, dbFile) {
+  const dir = path.dirname(dbFile), stageDir = fs.mkdtempSync(path.join(dir, '.restore-stage-')), staged = path.join(stageDir, 'bridge.db');
+  const discard = () => fs.rmSync(stageDir, { recursive: true, force: true });
+  try {
+    if (isSealed(file)) openSealed(file, snapshotKey(readOwnerKey(dbFile)), staged);
+    else { fs.copyFileSync(file, staged, fs.constants.COPYFILE_EXCL); fs.chmodSync(staged, 0o600); }
+  } catch (error) {
+    discard();
+    if (error.code) throw error;
+    throw fail('restore_copy_failed', `could not copy ${file} into ${dir}: ${error.message}; nothing was changed`);
+  }
+  return { stageDir, staged, discard };
+}
+
+const liveState = dbFile => { try { return historyState(dbFile); } catch { return null; } };
+
 // `dalan restore FILE`: check it and describe the plan; with `apply`, put it in place and keep the database it replaces.
-// `isRunning`, `stopHelp` and `startHelp` come from the caller, which knows how this home is served.
-export function restoreDatabase(dbFile, source, { supported, apply = false, isRunning = () => false, stopHelp = '', startHelp = '', configRoot = null, now = Date.now() } = {}) {
+// A copy is restored only when it matches the newest witness checkpoint and the live database holds nothing newer (see restore-witness.mjs);
+// otherwise it is archive-only, and `archive` writes it read-only to a folder outside the home. Every check runs against a staged copy before
+// anything is moved. `isRunning`, `stopHelp` and `startHelp` come from the caller, which knows how this home is served.
+export function restoreDatabase(dbFile, source, { supported, apply = false, archive = null, isRunning = () => false, stopHelp = '', startHelp = '', configRoot = null, witnessRoot = null, fenceWaitMs = 5000, now = Date.now() } = {}) {
   const file = path.resolve(source);
   if (!fs.statSync(file, { throwIfNoEntry: false })?.isFile()) throw fail('restore_no_file', `${file} is not a file; run \`dalan restore --list\` to see the copies`);
   if (fs.existsSync(dbFile) && fs.realpathSync(file) === fs.realpathSync(dbFile)) throw fail('restore_is_live', 'that file is the live database; choose a backup copy');
-  const found = inspectDatabase(file, { integrity: true });
-  if (found.error) throw fail('restore_unreadable', `${file} is not a readable SQLite database (${found.error}); nothing was changed`);
-  if (found.integrity !== 'ok') throw fail('restore_corrupt', `${file} failed SQLite integrity_check (${String(found.integrity).split('\n')[0]}); nothing was changed. Try an older copy: dalan restore --list`);
-  if (!found.has_jobs_table || found.schema < 1) throw fail('restore_not_bridge', `${file} is a SQLite database but not a Dalan bridge database; nothing was changed`);
-  if (found.schema > supported) throw fail('restore_too_new', `${file} is schema ${found.schema}, newer than this Dalan supports (${supported}); nothing was changed. Install the Dalan version that created it, or pick an older copy: dalan restore --list`);
-  const backup = { path: file, schema: found.schema, size: found.size, ...countJobs(file) };
-  const current = fs.existsSync(dbFile) ? { path: dbFile, ...countJobs(dbFile) } : null;
-  const plan = { backup, current, jobs_not_in_backup: current && current.jobs != null ? (backup.newest ? countJobs(dbFile, backup.newest) : current.jobs) : null, applied: false };
-  if (!apply) return plan;
-  if (isRunning()) throw fail('restore_service_running', `the Dalan service for this home is running, and it must be stopped before its database is replaced. ${stopHelp} Then run this command again.`);
-  const dir = path.dirname(dbFile), base = path.basename(dbFile), stamp = stampOf(now);
-  let aside = path.join(dir, `${base}.replaced-${stamp}`);
-  for (let n = 1; fs.existsSync(aside); n++) aside = path.join(dir, `${base}.replaced-${stamp}-${n}`);
-  const temp = path.join(dir, `${base}.restoring-${process.pid}`);
-  // Copy first: a failed copy leaves the current database exactly where it was.
-  try { fs.copyFileSync(file, temp, fs.constants.COPYFILE_EXCL); fs.chmodSync(temp, 0o600); }
-  catch (error) { try { fs.unlinkSync(temp); } catch { /* none */ } throw fail('restore_copy_failed', `could not copy ${file} into ${dir}: ${error.message}; nothing was changed`); }
-  const moved = [];
+  const dir = path.dirname(dbFile), base = path.basename(dbFile), stamp = stampOf(now), root = witnessRoot ?? defaultWitnessRoot(dbFile);
+  const stage = stageCopy(file, dbFile);
   try {
-    for (const tail of ['', ...SIDECARS]) {
-      if (fs.existsSync(dbFile + tail)) { fs.renameSync(dbFile + tail, aside + tail); moved.push(tail); }
+    const found = inspectDatabase(stage.staged, { integrity: true });
+    if (found.error) throw fail('restore_unreadable', `${file} is not a readable SQLite database (${found.error}); nothing was changed`);
+    if (found.integrity !== 'ok') throw fail('restore_corrupt', `${file} failed SQLite integrity_check (${String(found.integrity).split('\n')[0]}); nothing was changed. Try an older copy: dalan restore --list`);
+    if (!found.has_jobs_table || found.schema < 1) throw fail('restore_not_bridge', `${file} is a SQLite database but not a Dalan bridge database; nothing was changed`);
+    if (found.schema > supported) throw fail('restore_too_new', `${file} is schema ${found.schema}, newer than this Dalan supports (${supported}); nothing was changed. Install the Dalan version that created it, or pick an older copy: dalan restore --list`);
+    const candidate = historyState(stage.staged), header = readSealedHeader(file)?.header;
+    if (header && header.history_digest !== candidate.history_digest) throw fail('restore_unreadable', `${file} does not hold the history its header records; nothing was changed. Try an older copy: dalan restore --list`);
+    const backup = { path: file, schema: found.schema, size: fs.statSync(file).size, encrypted: !!header, jobs: candidate.high_water.assignments, newest: candidate.high_water.newest_created_at };
+    if (archive) return archiveCopy(stage, backup, path.resolve(archive), dir);
+    const current = fs.existsSync(dbFile) ? { path: dbFile, ...countJobs(dbFile) } : null;
+    const plan = { backup, current, jobs_not_in_backup: current && current.jobs != null ? (backup.newest ? countJobs(dbFile, backup.newest) : current.jobs) : null, applied: false };
+    const issuer = issuerGeneration(configRoot), homeId = homeIdOf(dbFile);
+    const verdict = live => { try { const witness = checkRestore({ witnessRoot: root, homeId, candidate, issuer, live }); return { ok: true, generation: witness.witness_generation, at: witness.at }; } catch (error) { if (!error.code) throw error; return { ok: false, code: error.code, message: error.message, error }; } };
+    if (!apply) {
+      const seen = verdict(fs.existsSync(dbFile) ? liveState(dbFile) : null);
+      plan.witness = { ok: seen.ok, ...(seen.ok ? { generation: seen.generation, at: seen.at } : { code: seen.code, message: seen.message }) };
+      return plan;
     }
-    fs.renameSync(temp, dbFile);
-  } catch (error) {
-    for (const tail of moved.reverse()) try { fs.renameSync(aside + tail, dbFile + tail); } catch { /* the message below still names the kept files */ }
-    try { fs.unlinkSync(temp); } catch { /* none */ }
-    throw fail('restore_failed', `could not put the backup in place: ${error.message}. The current database was put back; nothing was lost.`);
-  }
-  plan.applied = true;
-  plan.moved_aside = moved.length ? aside : null;
-  plan.start_help = startHelp;
-  if (configRoot) {
-    const check = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', fileURLToPath(new URL('./restore-check.mjs', import.meta.url)), dir, configRoot], { encoding: 'utf8' });
-    plan.restore_check = { ok: check.status === 0, output: (check.status === 0 ? check.stdout : check.stderr || check.stdout).trim() };
-  }
-  return plan;
+    if (isRunning()) throw fail('restore_service_running', `the Dalan service for this home is running, and it must be stopped before its database is replaced. ${stopHelp} Then run this command again.`);
+    const fence = takeFence(dbFile, fenceWaitMs);
+    try {
+      // The decision and the swap happen under the fence, so no row can be committed between them.
+      const seen = verdict(liveState(dbFile));
+      if (!seen.ok) throw seen.error;
+      plan.witness = { ok: true, generation: seen.generation, at: seen.at };
+      if (configRoot) {
+        // Verify the staged copy with the same detached, read-only check a restored home gets, before the current database moves.
+        const keyFile = `${path.join(fs.realpathSync(dir), base)}.secrets/storage.key`;
+        if (fs.existsSync(keyFile)) { fs.mkdirSync(`${stage.staged}.secrets`, { mode: 0o700 }); fs.copyFileSync(keyFile, path.join(`${stage.staged}.secrets`, 'storage.key')); fs.chmodSync(path.join(`${stage.staged}.secrets`, 'storage.key'), 0o600); }
+        const check = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', fileURLToPath(new URL('./restore-check.mjs', import.meta.url)), stage.stageDir, configRoot], { encoding: 'utf8' });
+        const output = (check.status === 0 ? check.stdout : check.stderr || check.stdout).trim();
+        if (check.status !== 0) throw fail('restore_check_failed', `restore_check_failed: restore-check FAILED on the copy: ${output}\nNothing was changed; the current database is still in place. Fix what the check names (a missing or wrong key, a damaged authorization store), or try another copy.`);
+        plan.restore_check = { ok: true, output };
+        fs.rmSync(`${stage.staged}.secrets`, { recursive: true, force: true });
+      }
+      let aside = path.join(dir, `${base}.replaced-${stamp}`);
+      for (let n = 1; fs.existsSync(aside); n++) aside = path.join(dir, `${base}.replaced-${stamp}-${n}`);
+      const moved = [];
+      try {
+        for (const tail of ['', ...SIDECARS]) {
+          if (fs.existsSync(dbFile + tail)) { fs.renameSync(dbFile + tail, aside + tail); moved.push(tail); }
+        }
+        fs.renameSync(stage.staged, dbFile);
+      } catch (error) {
+        for (const tail of moved.reverse()) try { fs.renameSync(aside + tail, dbFile + tail); } catch { /* the message below still names the kept files */ }
+        throw fail('restore_failed', `could not put the backup in place: ${error.message}. The current database was put back; nothing was lost.`);
+      }
+      plan.applied = true;
+      plan.moved_aside = moved.length ? aside : null;
+      plan.start_help = startHelp;
+    } finally { fence.release(); }
+    return plan;
+  } finally { stage.discard(); }
+}
+
+// `dalan restore FILE --archive OUT`: the copy, opened for reading only, outside the home. It is never the current database, takes no witness
+// and changes nothing in the home.
+function archiveCopy(stage, backup, out, dir) {
+  if (out === dir || out.startsWith(`${dir}${path.sep}`)) throw fail('restore_archive_inside_home', `${out} is inside the bridge data folder ${dir}; choose a folder outside the home. Nothing was written.`);
+  if (!fs.statSync(path.dirname(out), { throwIfNoEntry: false })?.isDirectory()) throw fail('restore_archive_failed', `the folder ${path.dirname(out)} does not exist; create it first`);
+  try { fs.copyFileSync(stage.staged, out, fs.constants.COPYFILE_EXCL); fs.chmodSync(out, 0o400); }
+  catch (error) { throw fail('restore_archive_failed', `could not write ${out}: ${error.message}; nothing was changed`); }
+  return { backup, current: null, jobs_not_in_backup: null, applied: false, archived: out };
 }
