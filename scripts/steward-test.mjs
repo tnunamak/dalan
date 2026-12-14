@@ -9,7 +9,7 @@ import { materialize } from '../src/patch-apply.mjs';
 import { loadStewardPolicy, validateStewardPolicy } from '../src/steward-policy.mjs';
 import { acquirePassLock, openRecord, readLastPass } from '../src/steward-record.mjs';
 import { checkKey, requestIdFor, runStewardPass } from '../src/steward.mjs';
-import { buildFixCommit, changesOnBase } from '../src/steward-git.mjs';
+import { baseTipOrNull, buildFixCommit, changesOnBase } from '../src/steward-git.mjs';
 import { failureBrief, failureExcerpt, isStandIn, normalizeCheck, stripAbsolutePaths } from '../src/steward-github.mjs';
 import { createStewardOps, stewardCommand } from '../src/steward-cli.mjs';
 import { ownerStatuses, scanOwnerReceipts } from '../src/steward-receipts.mjs';
@@ -96,7 +96,7 @@ const pull = (id, headSha, extra = {}) => ({ number: 1, head: `dalan/${id}`, hea
 
 function world({ repos, start = '2026-12-14T00:00:00Z' }) {
   const w = { clock: new Date(start), jobs: new Map(), owned: new Set(), pulls: new Map(), baseFailing: new Set(), calls: { materialize: [], submit: [], applyFix: [], decide: [], baseFailures: [], failureBrief: 0, getJob: [], scan: [], mergeInputs: [], changesOnBase: [] },
-    baseTip: sha('base-tip-1'), evidence: true, onBase: false,
+    baseTip: sha('base-tip-1'), closedBaseTip: sha('closed-base-1'), evidence: true, onBase: false,
     grant: 'grant-1', submitted: new Map(), nextPr: 1, failSubmit: 0 };
   w.policy = policyOf(repos);
   w.dir = scratch('record');
@@ -117,7 +117,8 @@ function world({ repos, start = '2026-12-14T00:00:00Z' }) {
     listPulls: async repo => structuredClone(w.pulls.get(repo) ?? []),
     baseFailures: async (repo, branch) => { w.calls.baseFailures.push([repo, branch]); return w.baseFailing; },
     failureBrief: async () => { w.calls.failureBrief++; return w.evidence ? { text: 'FAILED: expected 1 to equal 2 at src/a.test.js:3', evidence: true } : { text: '### unit\n(the log could not be read: HTTP 404)', evidence: false }; },
-    changesOnBase: async (repo, entry, item) => { w.calls.changesOnBase.push(item.number); return w.onBase; },
+    baseTip: async () => { w.calls.baseTip = (w.calls.baseTip ?? 0) + 1; return w.closedBaseTip; },
+    changesOnBase: async (repo, entry, item, tip) => { w.calls.changesOnBase.push(item.number); assert.equal(tip, w.closedBaseTip); return w.onBase; },
     grantFingerprint: () => w.grant,
     materialize: async args => { w.calls.materialize.push(args); return w.materializeImpl(args); },
     buildFix: async args => { w.calls.applyFix.push(args); return w.applyImpl(args); },
@@ -451,16 +452,23 @@ test('a close without a merge records applied only when the base already holds t
   assert.equal(w.calls.applyFix.length, 1);
   // Closed, and its changes are not on the base (or git cannot tell): no decision, now or on a later pass.
   w.pulls.set(REPO, [pull('job-closed-1', sha('x'), { state: 'closed' })]);
-  for (const answer of [false, null, false]) {
+  for (const answer of [null, false, false, false]) {
     w.onBase = answer;
     const closed = await w.pass();
     assert.deepEqual(closed.actions, []);
   }
   assert.deepEqual(w.calls.decide, []);
-  assert.deepEqual(w.calls.changesOnBase, [1, 1, 1]);
-  // The changes reach the base later (folded into another pull request that merged): applied, for the patch job.
+  // "Cannot tell" is asked again; "not on the base" is not asked again while the base tip and the head stay the same.
+  assert.deepEqual(w.calls.changesOnBase, [1, 1]);
+  // A base branch that cannot be read asks nothing more.
+  w.closedBaseTip = null;
+  await w.pass();
+  assert.deepEqual(w.calls.changesOnBase, [1, 1]);
+  // The base moves on (the pull request was folded into another one that merged): applied, for the patch job.
+  w.closedBaseTip = sha('closed-base-2');
   w.onBase = true;
   const landed = await w.pass();
+  assert.deepEqual(w.calls.changesOnBase, [1, 1, 1]);
   const note = 'pull request #1 closed; its changes are on main';
   assert.deepEqual(w.calls.decide.map(call => [call[0], call[1], call[2]]), [['job-closed-1', 'applied', note]]);
   assert.equal(landed.counts.decided, 1);
@@ -468,7 +476,7 @@ test('a close without a merge records applied only when the base already holds t
   const rows = JSON.stringify(w.record.all());
   const again = await w.pass();
   assert.deepEqual(again.actions, []);
-  assert.equal(w.calls.changesOnBase.length, 4);
+  assert.equal(w.calls.changesOnBase.length, 3);
   assert.equal(w.calls.decide.length, 1);
   assert.equal(JSON.stringify(w.record.all()), rows);
   // Reopened and merged later: nothing more, applied is already recorded.
@@ -490,6 +498,7 @@ test('a close without a merge records applied only when the base already holds t
   await dry.pass();
   dry.pulls.set(REPO, [pull('job-dry-close-1', sha('q'), { state: 'closed' })]);
   assert.deepEqual((await dry.pass({ dryRun: true })).actions.map(item => item.result), ['would_leave_undecided (closed; its changes are not on the base)']);
+  assert.deepEqual((await dry.pass({ dryRun: true })).actions.map(item => item.result), ['would_leave_undecided (closed; its changes are not on the base)'], 'a dry run stores no check');
   dry.onBase = true;
   assert.deepEqual((await dry.pass({ dryRun: true })).actions.map(item => item.result), ['would_record_applied']);
   assert.deepEqual(dry.calls.decide, []);
@@ -1412,7 +1421,7 @@ test('a closed pull request counts as landed only when merging it into the base 
   git(other, 'commit', '-qam', 'more work');
   const head = git(other, 'rev-parse', 'HEAD');
   git(other, 'push', '-q', 'origin', 'HEAD:refs/pull/7/head');
-  const ask = () => changesOnBase({ clone, remote: 'origin', base: 'main', number: 7, headSha: head });
+  const ask = () => changesOnBase({ clone, remote: 'origin', baseTip: baseTipOrNull({ clone, remote: 'origin', base: 'main' }), number: 7, headSha: head });
   assert.equal(ask(), false, 'the base does not hold the work yet');
   // The same changes land on main as one squashed commit made elsewhere, after other work.
   fs.writeFileSync(path.join(clone, 'c.txt'), 'unrelated\n');
@@ -1428,8 +1437,10 @@ test('a closed pull request counts as landed only when merging it into the base 
   git(clone, 'push', '-q', 'origin', 'HEAD:refs/heads/main');
   assert.equal(ask(), false);
   // A head that cannot be fetched, or a bad input: git cannot tell.
-  assert.equal(changesOnBase({ clone, remote: 'origin', base: 'main', number: 8, headSha: 'f'.repeat(40) }), null);
-  assert.equal(changesOnBase({ clone, remote: 'origin', base: 'main', number: 7, headSha: 'nope' }), null);
+  const tip = baseTipOrNull({ clone, remote: 'origin', base: 'main' });
+  assert.equal(changesOnBase({ clone, remote: 'origin', baseTip: tip, number: 8, headSha: 'f'.repeat(40) }), null);
+  assert.equal(changesOnBase({ clone, remote: 'origin', baseTip: tip, number: 7, headSha: 'nope' }), null);
+  assert.equal(baseTipOrNull({ clone, remote: 'origin', base: 'gone' }), null);
 });
 
 // ---------------------------------------------------------------- materialize into a named base branch

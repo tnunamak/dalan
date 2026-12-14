@@ -65,7 +65,7 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
   const settleRetry = (key, reason, extra = {}) => record.settle(key, 'retry', JSON.stringify({ reason, fingerprint, ...extra }));
   // A refusal that waits for the grant or the policy to change. It is no failed attempt, so it starts the count again.
   const waitRetry = (key, reason, extra = {}) => { settleRetry(key, reason, extra); record.resetAttempts(key); };
-  const pullsByRepo = new Map(), baseFailuresByRepo = new Map();
+  const pullsByRepo = new Map(), baseFailuresByRepo = new Map(), baseTips = new Map();
   const pullsOf = async repo => { if (!pullsByRepo.has(repo)) pullsByRepo.set(repo, await ops.listPulls(repo)); return pullsByRepo.get(repo); };
   const baseFailures = async (repo, branch) => {
     const key = `${repo}@${branch ?? ''}`;
@@ -382,8 +382,18 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
             // Closed without a merge. The changes may still have landed (folded into another pull request, or squashed by hand), so
             // the steward records `applied` only when the base already holds them, and otherwise records nothing: whether closed work
             // was useful is the owner's call, and the bridge's own sweep marks it stale.
-            const onBase = await ops.changesOnBase(name, entry, pull);
-            if (onBase !== true) { if (dryRun) act(obj, 'decide', `decide:${obj}`, onBase === false ? 'would_leave_undecided (closed; its changes are not on the base)' : 'would_leave_undecided (closed; git could not tell)'); return; }
+            // The base tip is read once per pass for each base branch, and a pull request is merged against it only when the base tip
+            // or its head changed since the last check, so closed pull requests cost one remote read per base branch per pass.
+            const tipKey = `${name}\0${pull.base}`;
+            if (!baseTips.has(tipKey)) baseTips.set(tipKey, await ops.baseTip(name, entry, pull.base));
+            const baseTip = baseTips.get(tipKey), checkKey = `onbase:${obj}`, seen = `${baseTip} ${pull.headSha}`;
+            const onBase = baseTip == null ? null
+              : record.get(checkKey)?.detail === seen ? false : await ops.changesOnBase(name, entry, pull, baseTip);
+            if (onBase !== true) {
+              if (onBase === false && !dryRun && record.get(checkKey)?.detail !== seen) write(() => record.note(checkKey, obj, 'onbase_checked', seen));
+              if (dryRun) act(obj, 'decide', `decide:${obj}`, onBase === false ? 'would_leave_undecided (closed; its changes are not on the base)' : 'would_leave_undecided (closed; git could not tell)');
+              return;
+            }
             note = `pull request #${pull.number} closed; its changes are on ${pull.base}`;
           }
           for (const jobId of jobs) await decide(jobId, note);
