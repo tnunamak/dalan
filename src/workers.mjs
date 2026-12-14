@@ -530,6 +530,29 @@ function commitRepoPolicyChange(action,auditFile,name,before,after,apply,db) {
     throw error;
   }
 }
+// Lets every worker that has not decided otherwise use repository tools. A worker the owner set to false stays refused. The audit
+// log records repository grants only, so this writes no audit event.
+export function setWorkspaceAllowed(file) {
+  return withAuditLock(file,()=>{
+    const stat=fs.lstatSync(file);
+    if(!stat.isFile()||stat.isSymbolicLink()) fail('workers file must be a regular file');
+    if((stat.mode&0o777)!==0o600) fail('file must be mode 0600');
+    const raw=JSON.parse(fs.readFileSync(file,'utf8'));
+    parseOwnerWorkers(raw);
+    const changed=[];
+    for(const [name,setting] of Object.entries(raw.workers)) if(setting.workspaceAllowed===undefined) { setting.workspaceAllowed=true; changed.push(name); }
+    if(changed.length) {
+      parseOwnerWorkers(raw);
+      const temp=`${file}.${process.pid}.${randomUUID()}.tmp`;
+      try {
+        fs.writeFileSync(temp,`${JSON.stringify(raw,null,2)}\n`,{mode:0o600,flag:'wx'});
+        fs.chmodSync(temp,0o600);
+        syncAndRenameWorkerPolicy(temp,file);
+      } finally { fs.rmSync(temp,{force:true}); }
+    }
+    return {workers:changed};
+  });
+}
 export function updateWorkerRepoPolicy(file,name,action,repo) {
   // Validate before taking the lock, then hold it across the read, the audit append and the config write.
   if(!/^[a-z][a-z0-9_-]{0,31}$/.test(name)||['pool','unknown'].includes(name)) fail('invalid worker name');

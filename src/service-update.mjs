@@ -7,7 +7,8 @@ import { acquireUpdateLock } from './service-update-lock.mjs';
 import { writeAtomic } from './as-files.mjs';
 import { latestRelease as defaultLatest, installRelease as defaultInstall, probeService as defaultProbe, probeCandidate as defaultCandidate, controlService as defaultControl, sealServiceRestart } from './service-update-runtime.mjs';
 
-const PACKAGE = '@tnunamak/dalan';
+// The package this install came from. A fork or renamed package updates itself from its own name.
+const PACKAGE = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).name;
 const HEALTH_TIMEOUT_MS = 30_000;
 const fail = message => { throw new Error(message); };
 const privateDir = dir => fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -417,7 +418,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
     phase = 'install';
     const installed = await install(home, r);
     const candidate = path.resolve(installed), versions = path.resolve(home, 'versions');
-    if (candidate !== path.join(versions, r.version, 'node_modules', '@tnunamak', 'dalan') || !candidate.startsWith(`${versions}${path.sep}`) || fs.realpathSync(candidate) !== candidate) fail('candidate repository does not match exact package version path');
+    if (candidate !== path.join(versions, r.version, 'node_modules', ...PACKAGE.split('/')) || !candidate.startsWith(`${versions}${path.sep}`) || fs.realpathSync(candidate) !== candidate) fail('candidate repository does not match exact package version path');
     const packageInfo = JSON.parse(fs.readFileSync(path.join(candidate, 'package.json'), 'utf8'));
     if (packageInfo.name !== PACKAGE || packageInfo.version !== r.version) fail('installed candidate package identity does not match registry release');
     phase = 'verify_candidate';

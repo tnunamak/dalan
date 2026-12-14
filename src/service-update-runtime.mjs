@@ -12,7 +12,8 @@ import { defaultPath } from './paths.mjs';
 import { adminSocketPath } from './admin-socket.mjs';
 import { initAsFiles } from './as-files.mjs';
 
-const PACKAGE = '@tnunamak/dalan';
+// The package this install came from. A fork or renamed package updates itself from its own name.
+const PACKAGE = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).name;
 const PUBLIC_REGISTRY = 'https://registry.npmjs.org';
 const REPO = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 const TIMEOUT = 30_000;
@@ -165,11 +166,11 @@ function run(command, args, { cwd, env, timeout = TIMEOUT } = {}) {
 export async function latestRelease(_receipt, { registry = PUBLIC_REGISTRY } = {}) {
   const localTestRegistry = /^http:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?$/.test(registry);
   if (!/^https:\/\//.test(registry) && !localTestRegistry) fail('npm registry must use HTTPS');
-  const metadata = await requestJson(`${registry.replace(/\/$/, '')}/@tnunamak%2fdalan/latest`, { allowHttp: localTestRegistry });
+  const metadata = await requestJson(`${registry.replace(/\/$/, '')}/${PACKAGE.replace('/', '%2f')}/latest`, { allowHttp: localTestRegistry });
   return validRelease(metadata, { allowLocalTarball: localTestRegistry });
 }
 
-function packageAt(home, version) { return path.join(home, 'versions', version, 'node_modules', '@tnunamak', 'dalan'); }
+function packageAt(home, version) { return path.join(home, 'versions', version, 'node_modules', ...PACKAGE.split('/')); }
 function installEnv(dir) {
   const env = { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: dir, npm_config_userconfig: path.join(dir, '.npmrc'), npm_config_cache: path.join(dir, '.cache') };
   if (process.platform === 'win32') env.SystemRoot = process.env.SystemRoot;
