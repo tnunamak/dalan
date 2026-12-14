@@ -58,6 +58,12 @@ export function fullSnapshot(db,id) {
       :'rowid';
     const key=columns.includes('request_id')?'request_id':columns.includes('job')?'job':workScoped.has(name)&&columns.includes('work')?'work':null;
     if(key) { out[name]=db.prepare(`SELECT * FROM ${quote(name)} WHERE ${key}=? ORDER BY ${order}`).all(id); continue; }
+    if(name==='input_artifact_generations') {
+      out[name]=db.prepare(`SELECT g.* FROM ${quote(name)} g
+        WHERE EXISTS(SELECT 1 FROM artifacts a WHERE a.request_id=? AND a.id=g.artifact_id)
+        ORDER BY ${order}`).all(id);
+      continue;
+    }
     if(effectScoped.has(name)) {
       out[name]=db.prepare(`SELECT * FROM ${quote(name)} WHERE effect_key IN (SELECT effect_key FROM w2_effects WHERE request_id=?) ORDER BY ${order}`).all(id);
       continue;
