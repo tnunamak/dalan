@@ -3,7 +3,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { randomUUID, createHash } from 'node:crypto';
 import { defaultPath } from './paths.mjs';
-import { rehearseMigration as defaultRehearse } from './service-update-rehearsal.mjs';
+import { rehearseMigration as defaultRehearse, carriedUncertain as defaultCarried } from './service-update-rehearsal.mjs';
 import { trustFromReceipt } from './service-trust.mjs';
 import { acquireUpdateLock } from './service-update-lock.mjs';
 import { MANIFEST_SCHEMA, managedEntries, mergeManagedEntries, verifyManagedEntries, handEdited, driftRefusal } from './service-manifest.mjs';
@@ -397,7 +397,7 @@ export function cutoverMismatch(live, { schemaTo, issuer, workspace }) {
 }
 function failedUpdate(error, phase) {
   const outcome = UPDATE_FAILURES.has(error.updateOutcome) ? error.updateOutcome : 'failed';
-  return { outcome, phase, error: `service update failed during ${phase.replaceAll('_', ' ')}`, ...(outcome === 'candidate_migration_failed' && error.detail ? { message: error.detail } : {}) };
+  return { outcome, phase, error: `service update failed during ${phase.replaceAll('_', ' ')}`, ...(outcome === 'candidate_migration_failed' && error.detail ? { message: error.detail } : {}), ...(error.drain ? { drain: error.drain } : {}), ...(error.carried_uncertain ? { carried_uncertain: error.carried_uncertain } : {}) };
 }
 
 export async function updateService({ home, check = false, yes = false, retry = false }, seams = {}) {
@@ -408,7 +408,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
   const latest = seams.latestRelease ?? defaultLatest, install = seams.installRelease ?? defaultInstall;
   const probe = seams.probeService ?? defaultProbe, candidateProbe = seams.probeCandidate ?? defaultCandidate;
   const control = seams.controlService ?? defaultControl, pruneVersions = seams.pruneVersions ?? prune;
-  const sealRestart = seams.sealServiceRestart ?? sealServiceRestart, rehearseMigration = seams.rehearseMigration ?? defaultRehearse;
+  const sealRestart = seams.sealServiceRestart ?? sealServiceRestart, rehearseMigration = seams.rehearseMigration ?? defaultRehearse, readCarried = seams.carriedUncertain ?? defaultCarried;
   const healthTimeoutMs = seams.healthTimeoutMs ?? HEALTH_TIMEOUT_MS;
   if (!Number.isFinite(healthTimeoutMs) || healthTimeoutMs <= 0) fail('healthTimeoutMs must be a positive finite duration');
   if (check) {
@@ -512,14 +512,15 @@ export async function updateService({ home, check = false, yes = false, retry = 
     const tx = { home, oldRepo, candidate, snapshot: path.join(txDir, 'snapshot'), unitFile, oldUnit: unitFile && fs.existsSync(unitFile) ? fs.readFileSync(unitFile, 'utf8') : null, oldCatalogs: base.catalogs ?? {}, oldVersion, oldReceipt: { ...receipt }, phase: 'prepared', fence_release: oldVersion };
     if (unitFile && tx.oldUnit == null) fail(`service unit is missing: ${unitFile}`);
     atomic(path.join(home, 'update-transaction.json'), JSON.stringify(tx));
-    let stopRequested=false;
+    let stopRequested=false, drain, carried;
     try {
       // Older bridges still use the complete process stop as their snapshot barrier.
       if(liveAgain.restart_drain===true) {
         phase='drain';
-        await sealRestart(home);
+        drain = await sealRestart(home) ?? undefined;
         phase='switch';
       }
+      try { carried = readCarried(home) ?? undefined; } catch { /* the count is advisory */ }
       stopRequested=true;
       await control(receipt, 'stop');
       if (configurationDigest(home, receipt) !== configBeforeCandidate) fail('service configuration changed while stopping; update cancelled');
@@ -558,7 +559,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
         throw error;
       }
       tx.phase = 'committed';
-      result = { outcome: 'updated', previous_version: oldVersion, version: r.version, ...(rehearsal ? { migration_rehearsal: rehearsal } : {}), ...(legacy ? { adopted_legacy_server: true } : {}) };
+      result = { outcome: 'updated', previous_version: oldVersion, version: r.version, ...(rehearsal ? { migration_rehearsal: rehearsal } : {}), ...(drain ? { drain } : {}), ...(carried ? { carried_uncertain: carried } : {}), ...(legacy ? { adopted_legacy_server: true } : {}) };
       const cleanupWarnings = [];
       clearFailedReleaseMarker(home, cleanupWarnings);
       try { fs.rmSync(path.join(home, 'update-transaction.json'), { force: true }); } catch { cleanupWarnings.push('transaction marker cleanup failed'); }
@@ -566,6 +567,8 @@ export async function updateService({ home, check = false, yes = false, retry = 
       try { pruneVersions(home, r.version, oldVersion, receipt.repo); } catch { cleanupWarnings.push('version pruning failed'); }
       if (cleanupWarnings.length) result.cleanup_warning = cleanupWarnings.join('; ');
     } catch (error) {
+      if (drain) error.drain = drain;
+      if (carried) error.carried_uncertain = carried;
       if(!stopRequested) {
         discardJournal(home,tx);
         throw error;
@@ -619,7 +622,7 @@ const UPDATE_RESULT_OUTCOMES = new Set([
 const UPDATE_RESULT_FIELDS = [
   'outcome', 'current_version', 'latest_version', 'candidate_version', 'failed_version',
   'previous_version', 'version', 'connector_refresh_required', 'adopted_legacy_server',
-  'cleanup_warning', 'error', 'phase', 'message', 'migration_rehearsal', 'timestamp',
+  'cleanup_warning', 'error', 'phase', 'message', 'migration_rehearsal', 'drain', 'carried_uncertain', 'timestamp',
 ];
 
 export function serviceStatus({ home }) {

@@ -87,9 +87,13 @@ async function main() {
     if(mode&&cli('quiesce',mode)?.on!==true)fail(`dalan quiesce ${mode} did not report the gate as closed.`);
     console.log('Admission is quiesced. Live leases survive a restart using the same database and are not waited on.');
     const names=gateCounters;
+    const pick=status=>Object.fromEntries(gateCounters.map(name=>[name,Number.isSafeInteger(status?.[name])?status[name]:null]));
+    const startedWith=pick(initial);
+    let lastStatus=initial;
     let sealRequested=false;
     for(;;) {
       const status=cli('quiesce','status');
+      lastStatus=status;
       if(!status||typeof status!=='object'||names.some(name=>!Number.isSafeInteger(status[name])||status[name]<0))
         fail('dalan quiesce status returned invalid in-flight counters.');
       if(status.on!==true)fail('dalan quiesce status says admission is open after quiesce on.');
@@ -106,6 +110,8 @@ async function main() {
       await delay(Math.min(1000,Math.max(0,deadline-Date.now())));
     }
     gateClosed=false;
+    // One machine-readable line for the updater: what was in flight when the drain began and at the barrier.
+    console.log(`DRAIN_RESULT ${JSON.stringify({phase:lastStatus?.phase??null,already_quiesced:alreadyClosed,in_flight_at_start:startedWith,in_flight_at_seal:pick(lastStatus)})}`);
     console.log('No admitted calls, deliveries or unverified host checks remain. Restart with the same HOME and database; the new process starts with admission open. If you do not restart, run `dalan quiesce off` to reopen it.');
     return;
   }

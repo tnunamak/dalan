@@ -61,3 +61,17 @@ export async function rehearseMigration({ home, candidate, node = process.execPa
     return { schema_from, schema_to: out.schema_to, ok: true };
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 }
+
+// What the old bridge already holds as unresolved, which stays fenced across the cutover: notifications whose delivery is uncertain.
+// Read-only and best effort; an unreadable database gives null and never blocks an update.
+export function carriedUncertain(home) {
+  const live = path.join(defaultPath(home, '.local/share/dot-bridge'), 'bridge.db');
+  if (!fs.existsSync(live)) return null;
+  let db;
+  try {
+    db = new DatabaseSync(live, { readOnly: true });
+    db.exec('PRAGMA busy_timeout=5000');
+    const count = state => db.prepare('SELECT COUNT(*) AS n FROM notifications WHERE state = ?').get(state).n;
+    return { uncertain_deliveries: count('uncertain'), uncertain_deliveries_terminal: count('uncertain_terminal') };
+  } catch { return null; } finally { try { db?.close(); } catch { /* nothing to close */ } }
+}
