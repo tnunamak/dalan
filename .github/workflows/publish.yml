@@ -45,10 +45,10 @@ jobs:
             echo "Tag $GITHUB_REF_NAME does not match package.json version ($expected)." >&2
             exit 1
           fi
-      # A release is cut only from a commit whose full Tests run passed. The tag push
-      # starts its own Tests run of this commit; a main run that was skipped for a newer
-      # merge ends cancelled and is ignored. Wait while a run is still going; any other
-      # conclusion stops the release.
+      # A release is cut only from a commit with a passing full Tests run of that exact
+      # commit, from main or from the tag push. A main run skipped for a newer merge
+      # ends cancelled and is ignored; the tag push always starts its own run. Wait
+      # while a run is still going; a failed run stops the release.
       - name: Tagged commit passed Tests on main
         if: github.ref_type == 'tag'
         env:

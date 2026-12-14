@@ -10,11 +10,11 @@ on:
   workflow_dispatch:
 
 concurrency:
-  # A newer PR push cancels the older PR run. Main keeps at most one run going
-  # and one waiting: a burst of merges tests the newest main once, and a run in
-  # progress always finishes. A release tag gets its own run of the exact tagged commit.
+  # Only a newer push to the same PR cancels a run. Main keeps at most one run
+  # going and one waiting: a burst of merges tests the newest main once, and a
+  # run in progress always finishes. A release tag gets its own run of the exact tagged commit.
   group: tests-${{ github.event.pull_request.number || (github.ref == 'refs/heads/main' && github.event_name == 'push' && 'main') || github.ref }}
-  cancel-in-progress: ${{ github.event_name != 'push' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
