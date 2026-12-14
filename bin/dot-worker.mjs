@@ -9,6 +9,7 @@ import net from 'node:net';
 import { DatabaseSync } from 'node:sqlite';
 import { prepareNodeModules } from '../src/prepared-node-modules.mjs';
 import { prepareGoModules, pruneGoStore } from '../src/prepared-go-modules.mjs';
+import { prunePreparedEnvStore } from '../src/prepared-env.mjs';
 import { preparePnpm } from '../src/prepared-pnpm.mjs';
 import { pruneNodeStore } from '../src/prepared-store-prune.mjs';
 import fs from 'node:fs';
@@ -1388,7 +1389,7 @@ async function main() {
       if(args.includes('--prune')) {
         const at=args.indexOf('--keep'),keep=at<0?4:Number(args[at+1]);
         if(args.some((a,i)=>!['--prune','--json','--keep'].includes(a)&&!(at>=0&&i===at+1))||!Number.isInteger(keep)||keep<1) throw new Error(usage);
-        result={...pruneNodeStore({keep}),go:pruneGoStore({keep})};
+        result={...pruneNodeStore({keep}),go:pruneGoStore({keep}),env:prunePreparedEnvStore({keep})};
         break;
       }
       const positional=args.filter(a=>!['--json','--replace-invalid','--go','--pnpm'].includes(a));

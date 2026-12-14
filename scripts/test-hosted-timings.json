@@ -80,5 +80,6 @@
   "timeout --kill-after=5s 240s nice -n 10 node --test scripts/prepared-pnpm-test.mjs": 16.5,
   "timeout --kill-after=5s 360s nice -n 10 node --test --test-force-exit scripts/dalan-try-hosted-test.mjs": 91.5,
   "timeout --kill-after=5s 90s nice -n 10 node --test --test-timeout=60000 scripts/claim-statechart-http-test.mjs": 15.2,
-  "timeout --kill-after=5s 90s nice -n 10 node --test --test-timeout=60000 scripts/claim-statechart-test.mjs": 15.7
+  "timeout --kill-after=5s 90s nice -n 10 node --test --test-timeout=60000 scripts/claim-statechart-test.mjs": 15.7,
+  "timeout --kill-after=5s 300s nice -n 10 node --test scripts/prepared-env-test.mjs": 30
 }

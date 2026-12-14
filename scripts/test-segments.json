@@ -590,5 +590,6 @@
   "node --test src/sealed-patch-completed.test.mjs",
   "node scripts/worker-add-remove-test.mjs",
   "node scripts/ecosystem-checks-test.mjs",
-  "node scripts/checks-enable-test.mjs"
+  "node scripts/checks-enable-test.mjs",
+  "timeout --kill-after=5s 300s nice -n 10 node --test scripts/prepared-env-test.mjs"
 ]
