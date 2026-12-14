@@ -23,7 +23,9 @@ export class Bridge {
   }
   get env() {
     const env = { ...process.env, HOME: this.home, DOT_BRIDGE_PORT: String(this.port), DOT_BRIDGE_AUTH_MODE: 'builtin', DOT_BRIDGE_TEST_OAUTH: '1',
-      NODE_ENV: 'test', DOT_BRIDGE_ALLOW_PRIVATE_WEBHOOKS: '1', DALAN_HOST_CHECKS: '1', DALAN_T3CODE_BIN: path.join(this.home, 'no-t3') };
+      NODE_ENV: 'test', DOT_BRIDGE_ALLOW_PRIVATE_WEBHOOKS: '1', DALAN_HOST_CHECKS: '1', DALAN_T3CODE_BIN: path.join(this.home, 'no-t3'),
+      // The test stands in for the person at the terminal who types the digest (src/human-confirmation.mjs).
+      DALAN_HUMAN_SEAM: 'parent' };
     for (const key of Object.keys(env)) if (key.startsWith('DALAN_HOST_CHECK_UNIT')) delete env[key];
     return env;
   }
