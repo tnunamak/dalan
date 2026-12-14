@@ -63,6 +63,7 @@ import {migrateConsumption,consumptionOf,recordReceipt,settleConsumedWaitNotices
 import {backfillAttentionReceipts} from './owner-attention.mjs';
 import {createSettlement,limitsSettlement,migrateSettlement} from './w4-settlement.mjs';
 import { migrateW5Admission, recordW5AdmissionInTransaction, w5AdmissionContribution } from './w5-admission-contribution.mjs';
+import {createInputs,migrateInputs} from './w4-inputs.mjs';
 import {finishProtocol} from './protocol-finish.mjs';
 import {answerProtocolQuestion,cancelProtocolJob} from './protocol-owner-mutations.mjs';
 import {defineProtocolRetentionInTransaction,assertProtocolAvailable as checkProtocolAvailable} from './protocol-retention.mjs';
@@ -673,6 +674,7 @@ export class Store {
       this.initializeLeaseClock();
       this.initializeSubscriptionStorage();
       this.settlement=createSettlement(this,{...limitsSettlement(this.limits),...options.settlement});
+      this.inputs=createInputs(this);
       this.transaction(()=>this.settlement.backfillInTransaction());
       this.settlement.onJobDeadline(envelope=>this.heldJobDeadline(envelope));
     } catch(error) { this.db.close(); throw error; } finally { storage?.release(); }
@@ -715,6 +717,8 @@ export class Store {
     try { result=fn(); this.db.exec('COMMIT'); } catch(error) {
       this.afterCommitQueue=[];
       const rolledBack=this.afterRollbackQueue; this.afterRollbackQueue=[];
+    this.beforeCommitQueue=[];
+      this.afterCommitQueue=[];this.beforeCommitQueue=null;
       // A failed COMMIT may already have ended the SQLite transaction. In
       // that case we can close descriptors, but cannot remove a file safely.
       this.completeArtifactTransaction(this.db.isTransaction?'rolling_back':'unknown');
@@ -740,6 +744,8 @@ export class Store {
       try { effect(state); } catch { /* Do not obscure the result; leave uncertain bytes for the fenced sweep. */ }
     }
   }
+  // Runs `check` just before the outermost Store transaction commits; a throw rolls the whole transaction back.
+  beforeCommit(check) { if(!this.db.isTransaction||!Array.isArray(this.beforeCommitQueue)) throw new Error('transaction_required'); this.beforeCommitQueue.push(check); }
   // Runs `effect` once the open transaction commits (never on rollback); at once when none is open. For in-memory state that must not outlive a rolled-back write.
   // Run effect once the current transaction has rolled back, or at once outside a transaction. Not run on commit.
   afterRollback(effect) { if(this.db.isTransaction) (this.afterRollbackQueue??=[]).push(effect); else try { effect(); } catch {} }
@@ -1497,6 +1503,7 @@ export class Store {
       // W4 settlement envelopes: additive, after assignments, claims and reports exist (its triggers read them).
       migrateSettlement(this.db);
       migrateW5Admission(this.db);
+      migrateInputs(this.db);
       guardDelegatedDeliveryStates(this.db);
       // The lifecycle type list grows without a schema step of its own (work_started joined after 72). A table built
       // before a type was added rejects every write of it, so widen it on every open; a current table is left as it is.
@@ -2630,6 +2637,8 @@ export class Store {
     if(requesterRoute)this.db.prepare('UPDATE assignments SET requester_route=? WHERE request_id=?').run(requesterRoute,id);
     if(typeof parentGeneration==='string')this.db.prepare('UPDATE assignments SET parent_generation=? WHERE request_id=?').run(parentGeneration,id);
     if(relationship) this.db.prepare('UPDATE assignments SET relationship_id=? WHERE request_id=?').run(relationship.relationship_id,id);
+    // W4.3: typed inputs are checked and their manifest recorded before the envelope; a refused input leaves no job.
+    this.inputs.admitInTransaction({id,payload,ownerHash});
     // W4: the job's settlement envelope commits with its admission, or the whole submit is refused.
     this.settlement.reserveInTransaction(id);
     if(subagent) {

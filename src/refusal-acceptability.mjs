@@ -16,7 +16,7 @@ const classes = {
     'invalid_work_assignment','implementation_worker_required','implementation_source_required','implementation_writable_scope_required',
     'invalid_repository_inputs','multiple_repository_inputs','invalid_repo','invalid_base','base_unresolved','request_incomplete',
     'note_too_large','output_paths_in_review','output_paths_with_patch','output_path_taken','invalid_input_patch','symlink_in_scope','unknown_override',
-    'work_offer_conflict','owner_approval_required'],
+    'work_offer_conflict','owner_approval_required','input_ref_required','input_unverified','immutable_input_unsupported'],
   no: ['sensitive_path_hard','secret_content','output_path_sensitive','provider_refused','owner_access_unavailable','owner_cancelled',
     'context_sensitive_content_withheld','context_path_withheld','context_local_requester_required'],
   unknown: ['skipped_by_bridge','check_failed','worker_blocked','lease_expired','delivery_unconfirmed','delivery_failed','owner_response_unavailable',
