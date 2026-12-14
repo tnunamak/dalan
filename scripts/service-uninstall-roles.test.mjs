@@ -46,8 +46,9 @@ function seedStore(home) {
     store.pairingFor(uid, { client_id: 'dcr_client_1', client_name: 'Hosted app', redirect_uri: 'https://claude.ai/cb', resource: 'https://r.example.test/x/mcp',
       scopes: 'dalan.work', interaction_expires_at: Date.now() + 600000 }, store.window());
     const row = store.db.prepare('SELECT code FROM pairings WHERE uid=?').get(uid);
-    assert.ok(store.reserve(row.code));
-    store.commitApproval({ code: row.code, worker, grantId, snapshot: { client_id: 'dcr_client_1', redirect_uri: 'https://claude.ai/cb', resource: 'https://r.example.test/x/mcp', scopes: 'dalan.work' }, replace: false });
+    const plan = { expected: 'seed', digestOf: () => 'seed' };
+    assert.ok(store.reserve(row.code, plan));
+    store.commitApproval({ code: row.code, worker, grantId, snapshot: { client_id: 'dcr_client_1', redirect_uri: 'https://claude.ai/cb', resource: 'https://r.example.test/x/mcp', scopes: 'dalan.work' }, replace: false, plan });
     store.closeWindow();
   };
   pair('dot', 'uid-dot', 'x', 'g1');
